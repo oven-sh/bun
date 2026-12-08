@@ -1,4 +1,23 @@
-import { applyReplacements, function_replacements } from "./replacements";
+import { registerNativeCall } from "./generate-js2native.ts";
+import { replacements } from "./replacements.ts";
+
+export interface MacroOptions {
+  debug: boolean;
+  /** Schemas this build only takes types from (`isCompiled` in scripts/build/codegen.ts). `$bindgen` of one is `void 0`, which the minifier folds. */
+  typesOnly: ReadonlySet<string>;
+}
+
+const function_replacements = [
+  "$debug",
+  "$assert",
+  "$cpp",
+  "$newCppFunction",
+  "$isPromiseFulfilled",
+  "$isPromiseRejected",
+  "$isPromisePending",
+  "$bindgen",
+];
+const function_regexp = new RegExp(`__intrinsic__(${function_replacements.join("|").replaceAll("$", "")})`);
 
 function escapeRegex(str: string) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -23,11 +42,11 @@ const stop_regex_no_comma = createStopRegex(false);
  *
  * Used to extract function bodies without parsing the code.
  *
- * If you pass replace=true, it will run replacements on the code
+ * With `replace`, it will run replacements on the code
  */
 export function sliceSourceCode(
   contents: string,
-  replace: boolean,
+  replace?: MacroOptions,
   replaceRequire?: (specifier: string) => string,
   endOnComma = false,
 ): { result: string; rest: string } {
@@ -41,7 +60,7 @@ export function sliceSourceCode(
       i += match[2].length - 1;
     }
     bracketCount += [...contents.slice(0, i).matchAll(/[({]/g)].length;
-    const chunk = replace ? applyReplacements(contents, i) : [contents.slice(0, i), contents.slice(i)];
+    const chunk = replace ? applyReplacements(contents, i, replace) : [contents.slice(0, i), contents.slice(i)];
     result += chunk[0];
     contents = chunk[1] as string;
     if (chunk[2]) {
@@ -51,10 +70,7 @@ export function sliceSourceCode(
       if (match[1].startsWith("(") || match[1].startsWith(",")) {
         bracketCount++;
       }
-      const { result: result2, rest } = sliceRegularExpressionSourceCode(
-        contents.slice(match?.[1].length + 1),
-        replace,
-      );
+      const { result: result2, rest } = sliceRegularExpressionSourceCode(contents.slice(match?.[1].length + 1));
       result += contents.slice(0, match?.[1].length + 1) + result2;
       contents = rest;
       continue;
@@ -129,7 +145,7 @@ export function sliceSourceCode(
   return { result, rest: contents };
 }
 
-function sliceTemplateLiteralSourceCode(contents: string, replace: boolean) {
+function sliceTemplateLiteralSourceCode(contents: string, replace?: MacroOptions) {
   let i = 0;
   let result = "";
   while (contents.length) {
@@ -154,7 +170,7 @@ function sliceTemplateLiteralSourceCode(contents: string, replace: boolean) {
   return { result, rest: contents };
 }
 
-function sliceRegularExpressionSourceCode(contents: string, replace: boolean) {
+function sliceRegularExpressionSourceCode(contents: string) {
   let i = 0;
   let result = "";
   while (contents.length) {
@@ -197,4 +213,130 @@ function getEndOfBasicString(str: string, quote: "'" | '"') {
     i++;
   }
   throw new Error("String did not end");
+}
+
+const anyReplacement = new RegExp(replacements.map(replacement => replacement.from.source).join("|"));
+
+/** Applies source code replacements as defined in `replacements` */
+function applyReplacements(src: string, length: number, options: MacroOptions) {
+  let slice = src.slice(0, length);
+  let rest = src.slice(length);
+  slice = slice.replace(/([^a-zA-Z0-9_\$])\$([a-zA-Z0-9_]+\b)/gm, `$1__intrinsic__$2`);
+  if (anyReplacement.test(slice)) {
+    for (const replacement of replacements) {
+      slice = slice.replace(
+        replacement.from,
+        replacement.toRaw ?? replacement.to!.replaceAll("$", "__intrinsic__").replaceAll("%", "$"),
+      );
+    }
+  }
+  let match;
+  if ((match = slice.match(function_regexp)) && rest.startsWith("(")) {
+    const name = match[1];
+    if (name === "debug") {
+      const innerSlice = sliceSourceCode(rest, options);
+      return [
+        slice.slice(0, match.index) + "(IS_BUN_DEVELOPMENT?$debug_log" + innerSlice.result + ":void 0)",
+        innerSlice.rest,
+        true,
+      ];
+    } else if (name === "assert") {
+      const checkSlice = sliceSourceCode(rest, options, undefined, true);
+      let rest2 = checkSlice.rest;
+      let extraArgs = "";
+      if (checkSlice.result.at(-1) === ",") {
+        const sliced = sliceSourceCode("(" + rest2.slice(1), options);
+        extraArgs = ", " + sliced.result.slice(1, -1);
+        rest2 = sliced.rest;
+      }
+      return [
+        slice.slice(0, match.index) +
+          "!(IS_BUN_DEVELOPMENT?$assert(" +
+          checkSlice.result.slice(1, -1) +
+          "," +
+          JSON.stringify(
+            checkSlice.result
+              .slice(1, -1)
+              .replace(/__intrinsic__/g, "$")
+              .trim(),
+          ) +
+          extraArgs +
+          "):void 0)",
+        rest2,
+        true,
+      ];
+    } else if (["cpp", "newCppFunction"].includes(name)) {
+      const is_create_fn = name.startsWith("new");
+
+      const inner = sliceSourceCode(rest, options);
+      let args;
+      try {
+        const str =
+          "[" +
+          inner.result
+            .slice(1, -1)
+            .replaceAll("'", '"')
+            .replace(/,[\s\n]*$/s, "") +
+          "]";
+        args = JSON.parse(str);
+      } catch {
+        throw new Error(`Call is not known at bundle-time: '$${name}${inner.result}'`);
+      }
+      if (
+        args.length != (is_create_fn ? 3 : 2) ||
+        typeof args[0] !== "string" ||
+        typeof args[1] !== "string" ||
+        (is_create_fn && typeof args[2] !== "number")
+      ) {
+        if (is_create_fn) {
+          throw new Error(`$${name} takes three arguments, but got '$${name}${inner.result}'`);
+        } else {
+          throw new Error(`$${name} takes two string arguments, but got '$${name}${inner.result}'`);
+        }
+      }
+
+      const id = registerNativeCall("cpp", args[0], args[1], is_create_fn ? args[2] : null);
+
+      return [slice.slice(0, match.index) + "__intrinsic__lazy(" + id + ")", inner.rest, true];
+    } else if (name === "isPromiseFulfilled" || name === "isPromiseRejected" || name === "isPromisePending") {
+      const inner = sliceSourceCode(rest, options);
+      // JSC::JSPromise::Status: Pending = 0, Fulfilled = 1, Rejected = 2.
+      const status = name === "isPromisePending" ? 0 : name === "isPromiseFulfilled" ? 1 : 2;
+      let args;
+      if (options.debug) {
+        // use a property on @lazy as a temporary holder for the expression. only in debug!
+        args = `($assert(__intrinsic__isPromise(__intrinsic__lazy.temp=${inner.result.slice(0, -1)}))),__intrinsic__peekPromiseStatus(__intrinsic__lazy.temp) === (__intrinsic__lazy.temp = undefined, ${status}))`;
+      } else {
+        args = `(__intrinsic__peekPromiseStatus${inner.result} === ${status})`;
+      }
+      return [slice.slice(0, match.index) + args, inner.rest, true];
+    } else if (name === "bindgen") {
+      const inner = sliceSourceCode(rest, options);
+      let args;
+      try {
+        const str =
+          "[" +
+          inner.result
+            .slice(1, -1)
+            .replaceAll("'", '"')
+            .replace(/,[\s\n]*$/s, "") +
+          "]";
+        args = JSON.parse(str);
+      } catch {
+        throw new Error(`Call is not known at bundle-time: '$${name}${inner.result}'`);
+      }
+      if (args.length != 2 || typeof args[0] !== "string" || typeof args[1] !== "string") {
+        throw new Error(`$${name} takes two string arguments, but got '$${name}${inner.result}'`);
+      }
+
+      if (options.typesOnly.has(args[0])) return [slice.slice(0, match.index) + "void 0", inner.rest, true];
+
+      const id = registerNativeCall("bind", args[0], args[1], null);
+
+      return [slice.slice(0, match.index) + "__intrinsic__lazy(" + id + ")", inner.rest, true];
+    } else {
+      throw new Error("Unknown preprocessor macro " + name);
+    }
+  }
+  return [slice, rest, false];
 }

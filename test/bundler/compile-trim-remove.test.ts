@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tls } from "harness";
+import { bunEnv, bunExe, isArm64, isLinux, isMacOS, isWindows, tls } from "harness";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/compiler";
@@ -265,6 +265,8 @@ const leavesItsNeighbor: [name: string, entry: string, kept: object, cut: object
   ["http3", "fetches.ts", {}, { remove: ["http3"] }, 256],
   ["bundled-root-certs", "fetches.ts", {}, { remove: ["bundled-root-certs"] }, 96],
 ];
+// Only whole pages leave the file. They have 64 KB there, and the one at each end of what is removed may stay.
+const lostToPages = isLinux && isArm64 ? 128 : 0;
 
 const tlsClients: Record<string, string> = {
   "fetch": `await fetch(address);`,
@@ -401,7 +403,7 @@ try { ${call.replace("imported", "imported" + index) || "throw { code: 'ERR_FEAT
       { stdout: "built\n", exitCode: 0 },
       { stdout: "built\n", exitCode: 0 },
     ]);
-    expect(sizeOf(both[0]!) - sizeOf(both[1]!)).toBeGreaterThan(atLeastOnLinux(least * 1024));
+    expect(sizeOf(both[0]!) - sizeOf(both[1]!)).toBeGreaterThan(atLeastOnLinux((least - lostToPages) * 1024));
   });
 
   test.each([

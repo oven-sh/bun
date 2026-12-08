@@ -762,8 +762,7 @@ pub(crate) fn post_process_js_chunk(
         line_offset.advance(b"\n");
     }
 
-    // The loader calls the completion value of a `@bun-cjs` file as the module function, so
-    // the wrapper closes after the footer: code behind `})` would replace that value.
+    // `})` comes last: the loader calls the file's completion value, which code behind it would replace.
     if is_bun_cjs {
         j.push_static(b"})\n");
         line_offset.advance(b"})\n");

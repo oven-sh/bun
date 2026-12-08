@@ -209,7 +209,7 @@ describe("bundler", () => {
   });
 
   // --bytecode with no --format and no --target selects the wrapped CommonJS output.
-  test("footer/CodeFooterWithBytecodeCLI", async () => {
+  test.concurrent("footer/CodeFooterWithBytecodeCLI", async () => {
     using dir = tempDir("footer-bytecode-cli", {
       "entry.ts": `console.log("main ran");`,
     });
@@ -248,7 +248,7 @@ describe("bundler", () => {
   });
 
   // The browser chunks of an HTML import have no wrapper: the footer stays at their top level.
-  test("footer/CodeFooterWithCJSTargetBunAndHTMLImport", async () => {
+  test.concurrent("footer/CodeFooterWithCJSTargetBunAndHTMLImport", async () => {
     using dir = tempDir("footer-html-import", {
       "server.ts": `import page from "./index.html";\nconsole.log("server ran", typeof page);`,
       "index.html": `<!doctype html><html><head><script type="module" src="./client.ts"></script></head><body></body></html>`,
@@ -283,7 +283,7 @@ describe("bundler", () => {
 
   // An order file (--bytecode-order) names the functions of a file that is one function, the
   // wrapper, by their place in it. A `/*!` comment is a statement to the reader of that file.
-  test("footer/LegalCommentFooterKeepsBytecodeOrderNames", async () => {
+  test.concurrent("footer/LegalCommentFooterKeepsBytecodeOrderNames", async () => {
     using dir = tempDir("footer-bytecode-order-names", {
       "entry.js": `
         var count = 0, step = 2;

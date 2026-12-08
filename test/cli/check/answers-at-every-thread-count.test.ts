@@ -857,6 +857,19 @@ const programs: Record<string, { files: Record<string, string>; options?: object
     },
     errors: ["b.ts(2,14): error TS2322: Type 'number' is not assignable to type 'string'."],
   },
+  "a function whose parameter's default leads to another function that calls it": {
+    files: {
+      "a.ts": 'import { total } from "./b";\nexport class Cart { total() { return total(1); } }\n',
+      "b.ts":
+        'import { Cart } from "./a";\nexport const total = (n: number, all = prices(n) as any) => all;\nexport function prices(n: number, first = new Cart().total()) { return [first]; }\n',
+    },
+    errors: [
+      "a.ts(2,21): error TS7023: 'total' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+      "b.ts(2,14): error TS7022: 'total' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+      "b.ts(3,17): error TS7023: 'prices' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
+      "b.ts(3,35): error TS7022: 'first' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+    ],
+  },
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

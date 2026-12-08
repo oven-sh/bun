@@ -78,7 +78,7 @@ impl FileBinder<'_, '_> {
         }
         let patterns = &mut self.imports.patterns_of_import_calls;
         patterns.shared_sort_unstable_by_key(|&(pattern, _)| pattern);
-        self.imports.members_of_import_calls.sort_unstable();
+        self.imports.members_of_import_calls.shared_sort_unstable();
     }
 
     /// The options may ask for another type when the program runs, and then the file is another module.

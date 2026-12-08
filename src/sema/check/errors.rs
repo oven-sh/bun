@@ -75,7 +75,7 @@ impl Program<'_> {
     /// The files that `Requested::All` left without `GetDeclarationDiagnostics`, in program order.
     pub fn take_declarations_left(&self) -> Vec<FileId> {
         let mut left = std::mem::take(&mut *self.declarations_left.lock());
-        left.sort_unstable_by_key(|&file| self.files.rank_of_file(file));
+        left.shared_sort_unstable_by_key(|&file| self.files.rank_of_file(file));
         left
     }
 
@@ -1932,7 +1932,7 @@ impl Checker<'_, '_> {
         if missing.is_empty() {
             return first_marks;
         }
-        missing.sort_by_key(|it| hir[it.0].pos);
+        missing.shared_sort_by_key(|it| hir[it.0].pos);
         for e in (0..hir.exprs.len()).map(|i| ExprId(i as u32)) {
             let symbol = bound.symbol_of_expr(e);
             if !matches!(hir[e].kind, ExprKind::Ident(_))

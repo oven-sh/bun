@@ -10,6 +10,7 @@ use super::infer::Inference;
 use super::shape::{Access, Found, SymbolOfSpread};
 use super::*;
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId, SymbolId};
+use crate::util::SharedSort;
 use smallvec::SmallVec;
 use std::ops::ControlFlow;
 
@@ -2718,7 +2719,7 @@ impl<'p, 's> Checker<'p, 's> {
             let statements = (modules.map(|(module, _)| module.stmt))
                 .chain(enums.map(|(declaration, _)| declaration.stmt));
             let mut ranges: Vec<_> = statements.map(|statement| hir[statement].loc).collect();
-            ranges.sort_unstable_by_key(|loc| (loc.pos, std::cmp::Reverse(loc.end)));
+            ranges.shared_sort_unstable_by_key(|loc| (loc.pos, std::cmp::Reverse(loc.end)));
             ranges.dedup_by(|inner, outer| inner.end <= outer.end);
             ranges.into_boxed_slice()
         });

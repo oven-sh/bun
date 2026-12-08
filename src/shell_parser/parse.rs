@@ -2516,8 +2516,10 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             {
                                 break 'escaped;
                             }
+                            // Escaped whitespace is part of the word, except a newline.
                             let whitespace_preceding = if let Some(prev) = self.chars.prev {
                                 ShellCharIter::<ENCODING>::is_whitespace(prev)
+                                    && (!prev.escaped || prev.char == u32::from(b'\n'))
                             } else {
                                 true
                             };
@@ -3392,7 +3394,10 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         // Eat until special character
         while let Some(result) = self.peek() {
             let char = result.char;
-            let escaped = result.escaped;
+            // An escaped character does not start or continue a name.
+            if result.escaped {
+                return Ok(TextRange { start, end: self.j });
+            }
 
             if i == 0 {
                 match char {
@@ -3426,13 +3431,11 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                     return Ok(TextRange { start, end: self.j });
                 }
                 _ => {
-                    if !escaped
-                        && ((self.in_subshell == Some(SubShellKind::Dollar)
+                    if (self.in_subshell == Some(SubShellKind::Dollar) && char == u32::from(b')'))
+                        || (self.in_subshell == Some(SubShellKind::Backtick)
+                            && char == u32::from(b'`'))
+                        || (self.in_subshell == Some(SubShellKind::Normal)
                             && char == u32::from(b')'))
-                            || (self.in_subshell == Some(SubShellKind::Backtick)
-                                && char == u32::from(b'`'))
-                            || (self.in_subshell == Some(SubShellKind::Normal)
-                                && char == u32::from(b')')))
                     {
                         return Ok(TextRange { start, end: self.j });
                     }

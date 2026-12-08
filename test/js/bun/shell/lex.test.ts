@@ -821,6 +821,85 @@ describe("lex shell", () => {
     expect(JSON.parse(lex({ raw: [source] }))).toEqual(expected);
   });
 
+  // An escaped character is not part of a variable name: after a `$` it starts
+  // no name, and after a name it ends the name. dash and bash agree on each row.
+  const wordEnd = [{ Delimit: {} }, { Eof: {} }];
+  test.each([
+    ["a letter after a name", "$S\\a", [{ Var: "S" }, { Text: "a" }, ...wordEnd]],
+    ["a digit after a name", "$S\\1", [{ Var: "S" }, { Text: "1" }, ...wordEnd]],
+    ["an underscore after a name", "$S\\_", [{ Var: "S" }, { Text: "_" }, ...wordEnd]],
+    ["the word goes on after it", "pre$S\\a\\b.post", [{ Text: "pre" }, { Var: "S" }, { Text: "ab.post" }, ...wordEnd]],
+    ["a letter after the $", "$\\a", [{ Text: "$" }, { Text: "a" }, ...wordEnd]],
+    ["a digit after the $", "$\\1", [{ Text: "$" }, { Text: "1" }, ...wordEnd]],
+    ["an underscore after the $", "$\\_", [{ Text: "$" }, { Text: "_" }, ...wordEnd]],
+    ["a digit after a positional parameter", "$1\\2", [{ VarArgv: 1 }, { Text: "2" }, ...wordEnd]],
+    [
+      "in a command line",
+      "echo $HOME\\foo $\\x",
+      [
+        { Text: "echo" },
+        { Delimit: {} },
+        { Var: "HOME" },
+        { Text: "foo" },
+        { Delimit: {} },
+        { Text: "$" },
+        { Text: "x" },
+        ...wordEnd,
+      ],
+    ],
+    [
+      "in a source that is not ASCII",
+      "é$S\\a $\\a",
+      [{ Text: "é" }, { Var: "S" }, { Text: "a" }, { Delimit: {} }, { Text: "$" }, { Text: "a" }, ...wordEnd],
+    ],
+    [
+      "in a command substitution",
+      "$(echo $S\\a)",
+      [
+        { CmdSubstBegin: {} },
+        { Text: "echo" },
+        { Delimit: {} },
+        { Var: "S" },
+        { Text: "a" },
+        { Delimit: {} },
+        { CmdSubstEnd: {} },
+        { Eof: {} },
+      ],
+    ],
+    [
+      "an escaped ) in a command substitution",
+      "$(echo $S\\))",
+      [
+        { CmdSubstBegin: {} },
+        { Text: "echo" },
+        { Delimit: {} },
+        { Var: "S" },
+        { Text: ")" },
+        { Delimit: {} },
+        { CmdSubstEnd: {} },
+        { Eof: {} },
+      ],
+    ],
+    ["in double quotes the backslash is text", '"$S\\a"', [{ Var: "S" }, { DoubleQuotedText: "\\a" }, { Eof: {} }]],
+  ])("an escaped character is not part of a variable name: %s", (_name, source, expected) => {
+    expect(JSON.parse(lex({ raw: [source] }))).toEqual(expected);
+  });
+
+  // An escaped space or tab is part of the word, so a `#` after it starts no
+  // comment. dash and bash agree on each row.
+  test.each([
+    ["not after an escaped space", "a\\ #b", [{ Text: "a #b" }, ...wordEnd]],
+    ["not after an escaped space that starts the word", "\\ #b", [{ Text: " #b" }, ...wordEnd]],
+    ["not after an escaped tab", "echo a\\\t#b", [{ Text: "echo" }, { Delimit: {} }, { Text: "a\t#b" }, ...wordEnd]],
+    ["not after an escaped space that follows a variable", "$S\\ #b", [{ Var: "S" }, { Text: " #b" }, ...wordEnd]],
+    ["not after an escaped space in a source that is not ASCII", "é\\ #b", [{ Text: "é #b" }, ...wordEnd]],
+    ["after a space", "a #b", [{ Text: "a" }, ...wordEnd]],
+    ["after a space that follows an escaped backslash", "a\\\\ #b", [{ Text: "a\\" }, ...wordEnd]],
+    ["after an escaped newline that follows a space", "a \\\n#b", [{ Text: "a" }, ...wordEnd]],
+  ])("a comment starts %s", (_name, source, expected) => {
+    expect(JSON.parse(lex({ raw: [source] }))).toEqual(expected);
+  });
+
   describe("errors", async () => {
     // This is disallowed because the js object references get turned into special vars: $__bun_0, $__bun_1, etc.
     // this will break things inside of a quote.

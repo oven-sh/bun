@@ -277,6 +277,25 @@ describe("bunshell", () => {
         expect(stdout.toString()).toBe("$SHELL_TEST_SECRET\n");
         expect(exitCode).toBe(0);
       });
+
+      test("does not extend a variable name that an escaped character ended", async () => {
+        const { stdout, stderr, exitCode } = await $`FOOaBAR=long && FOO=short && echo $FOO\a${"BAR"}`.env({
+          ...bunEnv,
+        });
+        expect(stderr.toString()).toBe("");
+        expect(stdout.toString()).toBe("shortaBAR\n");
+        expect(exitCode).toBe(0);
+      });
+
+      test("does not name a variable from the environment after an escaped character", async () => {
+        const { stdout, stderr, exitCode } = await $`echo $\SHELL_TEST_${"SECRET"}`.env({
+          ...bunEnv,
+          SHELL_TEST_SECRET: "hunter2",
+        });
+        expect(stderr.toString()).toBe("");
+        expect(stdout.toString()).toBe("$SHELL_TEST_SECRET\n");
+        expect(exitCode).toBe(0);
+      });
     });
 
     test("can't escape a js string/obj ref", async () => {
@@ -732,6 +751,9 @@ describe("bunshell", () => {
     TestBuilder.command`echo foo||echo hi`.stdout("foo\n").runAsTest("||");
     TestBuilder.command`echo foo>hi.txt`.ensureTempDir().fileEquals("hi.txt", "foo\n").runAsTest("||");
     TestBuilder.command`echo hifriends#lol`.stdout("hifriends#lol\n").runAsTest("#");
+    TestBuilder.command`echo hi\ #lol && echo friends`
+      .stdout("hi #lol\nfriends\n")
+      .runAsTest("# after an escaped space");
   });
 
   test("cmd subst", async () => {
@@ -1646,6 +1668,20 @@ describe("deno_task", () => {
     TestBuilder.command`VAR=$(echo a && echo b) && echo "$VAR"`
       .stdout("a\nb\n")
       .runAsTest("assignment keeps command substitution newlines");
+
+    // An escaped character is not part of a variable name. dash and bash print the same lines.
+    TestBuilder.command`VAR=1 && VAR_new=no && echo dist/$VAR\_old $VAR\_new "$VAR"\_old "$(echo $VAR\_old)"`
+      .stdout("dist/1_old 1_new 1_old 1_old\n")
+      .runAsTest("an escaped character ends a variable name");
+
+    TestBuilder.command`a=no && echo $\a $\1`
+      .stdout("$a $1\n")
+      .runAsTest("an escaped character after a $ starts no variable name");
+
+    TestBuilder.command`VAR=1 && VARa=no && echo hi > out_$VAR\a`
+      .ensureTempDir()
+      .fileEquals("out_1a", "hi\n")
+      .runAsTest("an escaped character ends a variable name in a redirect target");
   });
 
   describe("env variables", async () => {

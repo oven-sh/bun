@@ -1,6 +1,6 @@
 import { heapStats } from "bun:jsc";
 import { afterAll, beforeEach, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, expectMaxObjectTypeCount, expectRssDeltaBelow, tempDir } from "harness";
+import { bunEnv, bunExe, expectMaxObjectTypeCount, expectRssDeltaBelow, isDebug, tempDir } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 
 async function run(script: string) {
@@ -1247,12 +1247,14 @@ test.concurrent.each([
   ["Baseline", { BUN_JSC_useDFGJIT: "0" }],
   ["DFG", { BUN_JSC_useFTLJIT: "0" }],
   ["FTL", {}],
-])("the active span is the same in every tier: %s", async (tier, env) => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `const { AsyncLocalStorage } = require("node:async_hooks");
+])(
+  "the active span is the same in every tier: %s",
+  async (tier, env) => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const { AsyncLocalStorage } = require("node:async_hooks");
        const { numberOfDFGCompiles } = require("bun:jsc");
        const als = new AsyncLocalStorage();
        let wrong = 0, exported = 0;
@@ -1270,20 +1272,23 @@ test.concurrent.each([
        for (let i = 0; i < 600; i += 3) { await Promise.all([job(i), job(i + 1), job(i + 2)]); check(undefined, undefined); }
        await Bun.otel.forceFlush();
        console.log(wrong, exported, numberOfDFGCompiles(check) > 0);`,
-    ],
-    env: {
-      ...bunEnv,
-      BUN_JSC_useConcurrentJIT: "0",
-      BUN_JSC_jitPolicyScale: "0.01",
-      ...env,
-    },
-    stderr: "inherit",
-  });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(stdout.trim().split(" ").slice(0, 2)).toEqual(["0", "600"]);
-  if (tier === "DFG" || tier === "FTL") expect(stdout.trim()).toEndWith("true");
-  expect(exitCode).toBe(0);
-});
+      ],
+      env: {
+        ...bunEnv,
+        BUN_JSC_useConcurrentJIT: "0",
+        BUN_JSC_jitPolicyScale: "0.01",
+        ...env,
+      },
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout.trim().split(" ").slice(0, 2)).toEqual(["0", "600"]);
+    if (tier === "DFG" || tier === "FTL") expect(stdout.trim()).toEndWith("true");
+    expect(exitCode).toBe(0);
+  },
+  // The FTL of a debug build of JavaScriptCore compiles for 20 seconds.
+  isDebug ? 90_000 : undefined,
+);
 
 describe("memory", () => {
   test("spans, ended or abandoned, are collected, and survive collections while they are in use", async () => {

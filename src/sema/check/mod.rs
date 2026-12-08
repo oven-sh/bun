@@ -310,8 +310,9 @@ pub struct Program<'s> {
     /// file doesn't see what other tasks have marked, so `finish_file` retracts what that task reported.
     /// Being a union, it doesn't depend on task order. Tasks write to this set directly.
     properties_referenced_before: Guarded<crate::util::FxHashSet<Sym>>,
-    /// The unresolved identifiers, and the errors in JSDoc types that `checkSourceFile` doesn't reach, that the check of an
-    /// earlier file than theirs got to first, by file and position: that file's rank, and true if the error was discarded.
+    /// Each misplaced `export =` of a name that isn't found, and each error in a JSDoc type that `checkSourceFile` doesn't
+    /// reach, that the check of an earlier file than theirs got to first, by file and position: that file's rank, and true
+    /// if the error was discarded.
     errors_met_by_earlier_files: Guarded<FxHashMap<(FileId, u32), (u32, bool)>>,
     /// The files whose `GetDeclarationDiagnostics` wait until every file is checked. See `Checker::leave_declaration`.
     declarations_left: Guarded<Vec<FileId>>,
@@ -1316,8 +1317,6 @@ impl<'s> Program<'s> {
             deferred_nodes: Default::default(),
             deferred_type_parameters: Vec::new(),
             unresolved_identifiers: Vec::new(),
-            unknown_symbols: Default::default(),
-            functions_marked_in_messages: Default::default(),
             aliases_looked_up: Default::default(),
             withheld_until_the_file_ends: Vec::new(),
             files_with_errors: Default::default(),
@@ -2372,11 +2371,6 @@ pub struct Checker<'p, 's> {
     /// `iterationTypesCache`, keyed by the type and `IterationUse::cache_flags`. The flag is true
     /// if tsgo has the entry too (`iterable_types`).
     iteration_types_cache: FxHashMap<(TypeId, u8), (symbols::Iter3, bool)>,
-    /// `links.resolvedSymbol == c.unknownSymbol` for identifiers in the file being checked, meaning
-    /// the `onFailedToResolveSymbol` error has been created. `true` if it was also discarded.
-    unknown_symbols: FxHashMap<ExprId, bool>,
-    /// The functions in the file being checked that `isPastLastAssignment` was called for while a type was printed.
-    functions_marked_in_messages: crate::util::FxHashSet<crate::node::Node>,
     /// The aliases in the file being checked that were resolved by the lookup of a name that isn't a
     /// reference. `true` if `addDiagnostic` discarded the errors.
     aliases_looked_up: FxHashMap<Sym, bool>,

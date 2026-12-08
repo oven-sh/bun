@@ -53296,6 +53296,10 @@
     "windows": 130,
     "windows-aarch64": 160
   },
+  "cli/check/undeclared-names-in-messages.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/unfinished-type-arguments.test.ts": {
     "default": 800,
     "asan": 3500

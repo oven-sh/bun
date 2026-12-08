@@ -354,9 +354,7 @@ impl Checker<'_, '_> {
         self.aliases_of_properties.0 = FileId(u32::MAX);
         self.find_left_out_ranges(file);
         self.clear_dead_code_ranges();
-        self.unknown_symbols.clear();
         self.discards_errors_of_export_equals = None;
-        self.functions_marked_in_messages.clear();
         self.aliases_looked_up.clear();
         self.alias_targets_reported.clear();
         self.signatures_resolved_with_errors_discarded.clear();
@@ -1606,10 +1604,9 @@ impl Checker<'_, '_> {
 
     // ───────────────────────────── unresolved names ─────────────────────────────
 
-    /// `getResolvedSymbol`, where `resolveName` finds nothing for the identifier `e`. The error is created on the first
-    /// call, so that call's state determines whether `addDiagnostic` discards it. For an identifier in another file
-    /// that would depend on the order of the checks, so that file's `check_file` decides, unless the check of an earlier file
-    /// got to it first and discarded it (`Program::errors_met_by_earlier_files`).
+    /// `getResolvedSymbol`, where `resolveName` finds nothing for the identifier `e`. The check of the file that `e` is in
+    /// always reports it. TypeScript 7.0 reports it on the first call, and loses it if that's while a type is printed two
+    /// messages deep.
     pub(super) fn note_unresolved_identifier(&mut self, file: FileId, e: ExprId, name: Atom) {
         // `checkExportAssignment` doesn't check the expression if the statement is misplaced.
         let (hir, bound) = (self.hir(file), self.bound(file));
@@ -1624,18 +1621,8 @@ impl Checker<'_, '_> {
         }
         self.keep_unreached_jsdoc_until_checked(file, hir[e].pos);
         self.note_look_for_identifier(file, e, name);
-        if self.task.file == Some(file) {
-            let is_discarded = self.serialization_level >= MAX_SERIALIZATION_LEVEL;
-            let key = (file, hir[e].pos);
-            let is_discarded = is_discarded || self.was_discarded_by_earlier_file(key);
-            if *self.unknown_symbols.entry(e).or_insert(is_discarded) {
-                // The check of an earlier file may have printed this type, and then this one doesn't get here.
-                self.discard_task_unless_first();
-                return;
-            }
-        } else {
+        if self.task.file != Some(file) {
             self.note_error_in(file);
-            self.note_error_met_in_later_file(file, hir[e].pos);
             // `checkWithStatement` doesn't check the body, so that file's `check_file` only evaluates `e` if it's told.
             if hir.is_in_with(hir[e].pos) {
                 (self.p.deferred_nodes).insert(&self.task, (file, e), (), Stored::new());
@@ -2116,7 +2103,7 @@ impl Checker<'_, '_> {
             && !self.was_discarded_by_earlier_file((file, hir[e].pos))
     }
 
-    /// True if the check of an earlier file got to an unresolved identifier first, and discarded the error.
+    /// True if the check of an earlier file got to the error at this position first, and discarded it.
     #[cold]
     pub(super) fn was_discarded_by_earlier_file(&self, name: (FileId, u32)) -> bool {
         let met = self
@@ -2129,9 +2116,9 @@ impl Checker<'_, '_> {
             .is_some_and(|it| it.1)
     }
 
-    /// Records how the check of an earlier file gets to an error at `pos` in `file`: an unresolved identifier, or an error
-    /// in a JSDoc type that `checkSourceFile` doesn't reach. tsc drops the error if it gets there two messages deep, and
-    /// the check of `file` then doesn't report it.
+    /// Records how the check of an earlier file gets to an error at `pos` in `file`: a misplaced `export =` of a name that
+    /// isn't found, or an error in a JSDoc type that `checkSourceFile` doesn't reach. tsc drops the error if it gets there
+    /// two messages deep, and the check of `file` then doesn't report it.
     #[cold]
     pub(super) fn note_error_met_in_later_file(&mut self, file: FileId, pos: u32) {
         let ranks = |f: FileId| self.p.files.rank_of_file(f);
@@ -2433,7 +2420,6 @@ impl Checker<'_, '_> {
             if let ExprKind::Ident(name) = hir[e].kind
                 && is_never_checked(self, e)
                 && bound.get_assignment_target_kind(hir, e) != AssignmentKind::None
-                && self.unknown_symbols.get(&e) != Some(&true)
                 && matches!(self.resolve_identifier(file, e, name, true), Ok(None))
                 && !(name == known::arguments && bound.is_arguments_object(e))
             {
@@ -2634,93 +2620,6 @@ impl Checker<'_, '_> {
             may_be_marked.insert(function);
         }
         (marked, may_be_marked)
-    }
-
-    /// `isPastLastAssignment` for `symbol` while a type is printed. The first time, `markNodeAssignments` looks up all names that are
-    /// assigned in the function that declares `symbol`. Two messages deep, `addDiagnostic` discards the errors of those that aren't
-    /// found, and nothing looks them up again.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn look_up_assigned_names_in_message(
-        &mut self,
-        file: FileId,
-        symbol: crate::bind::SymbolId,
-        reference: ExprId,
-    ) {
-        if self.task.file != Some(file) {
-            return;
-        }
-        let (hir, bound) = (self.hir(file), self.bound(file));
-        let Some(function) = self.function_that_declares(file, symbol) else {
-            return;
-        };
-        let is_discarded = self.serialization_level >= MAX_SERIALIZATION_LEVEL;
-        if !self.functions_marked_in_messages.insert(function) || !is_discarded {
-            return;
-        }
-        let marked = crate::util::FxHashSet::from_iter([function]);
-        let mut names = Vec::new();
-        for &(e, _) in bound.free_idents.iter() {
-            if let ExprKind::Ident(name) = hir[e].kind
-                && bound.get_assignment_target_kind(hir, e) != AssignmentKind::None
-                && !self.unknown_symbols.contains_key(&e)
-                && super::flow::is_marked(hir, &marked, hir.node(e))
-                && matches!(self.resolve_identifier(file, e, name, true), Ok(None))
-                && !(name == known::arguments && bound.is_arguments_object(e))
-            {
-                names.push((e, name));
-            }
-        }
-        if names.is_empty()
-            || self.is_parent_marked_in_message(file, function)
-            || self.is_marked_by_earlier_reference(file, function, reference)
-        {
-            return;
-        }
-        for (e, name) in names {
-            self.unknown_symbols.insert(e, true);
-            self.report_unresolved_identifier_if(file, e, name, !bound.is_unchecked(e.idx()));
-        }
-    }
-
-    /// `hasParentWithAssignmentsMarked`
-    fn is_parent_marked_in_message(&self, file: FileId, function: Node) -> bool {
-        let (hir, marked) = (self.hir(file), &self.functions_marked_in_messages);
-        hir.find_ancestor(hir.parent(function), |n| marked.contains(&n))
-            .is_some()
-    }
-
-    /// True if `markNodeAssignments` was called for `function`, or for a function around it, for an identifier above what's being
-    /// checked or for one before `reference` in the same function expression.
-    fn is_marked_by_earlier_reference(
-        &self,
-        file: FileId,
-        function: Node,
-        reference: ExprId,
-    ) -> bool {
-        let (hir, bound) = (self.hir(file), self.bound(file));
-        let start = match self.current_source_element {
-            Some(super::CurrentNode::Node(_, current)) => hir.start(current),
-            _ => 0,
-        };
-        let container = |e| self.get_control_flow_container(file, bound.parent_of_expr(e));
-        let around = container(reference);
-        (0..hir.exprs.len()).map(|i| ExprId(i as u32)).any(|e| {
-            let symbol = bound.symbol_of_expr(e);
-            matches!(hir[e].kind, ExprKind::Ident(_))
-                && symbol.is_some()
-                && hir[e].pos < hir[reference].pos.max(start)
-                && !bound.is_unchecked(e.idx())
-                && !self.is_never_checked(hir[e].pos)
-                && bound.get_assignment_target_kind(hir, e) != AssignmentKind::Definite
-                && (self.is_declared_without_initializer(file, e)
-                    || self.is_captured_with_outer_flow(file, symbol, e))
-                && (hir[e].pos < start && self.deferral_depth(file, e) == 0
-                    || hir[e].pos < hir[reference].pos && container(e) == around)
-                && self
-                    .function_that_declares(file, symbol)
-                    .is_some_and(|marked| hir.find_ancestor(function, |n| n == marked).is_some())
-        })
     }
 
     /// `MarkLinkedReferencesRecursively`, which `ImportElisionTransformer` runs before a file is emitted.

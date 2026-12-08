@@ -1867,3 +1867,38 @@ test.concurrent("an eval Worker runs its ticks ahead of the error of its script"
   await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], argv0: "node", env: bunEnv });
   expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["tick\n", 0]);
 });
+
+test.concurrent.each([
+  ["terminate() ends it", "", `worker.terminate().then(() => console.log("done"))`],
+  [
+    "the process exits although the main thread compiled the loop",
+    "new WebAssembly.Instance(wasm, { m: { f: () => 0 } }).exports.spin();",
+    `(console.log("done"), process.exit())`,
+  ],
+])("a Worker in a loop of compiled WebAssembly: %s", async (_, before, whenInLoop) => {
+  // (import "m" "f" (func $f (result i32))) (func (export "spin") (if (call $f) (then (loop (br 0)))))
+  const hex =
+    "0061736d010000000108026000017f600000020701016d0166000003020101070801047370696e00010a0e010c001000044003400c000b0b0b";
+  const inWorker = `const { parentPort, workerData } = require("worker_threads");
+    new WebAssembly.Instance(workerData, { m: { f: () => (parentPort.postMessage(0), 1) } }).exports.spin();`;
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const wasm = new WebAssembly.Module(Buffer.from("${hex}", "hex")); ${before}
+       const worker = new (require("worker_threads").Worker)(${JSON.stringify(inWorker)}, { eval: true, workerData: wasm });
+       worker.on("message", () => ${whenInLoop});`,
+    ],
+    argv0: "node",
+    // Destroying the VM waits for every Worker.
+    env: {
+      ...bunEnv,
+      BUN_JSC_useWasmIPInt: "0",
+      BUN_DESTRUCT_VM_ON_EXIT: "0",
+      ASAN_OPTIONS: `${bunEnv.ASAN_OPTIONS ?? ""}:detect_leaks=0`,
+    },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
+});

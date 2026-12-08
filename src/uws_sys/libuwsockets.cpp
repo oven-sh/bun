@@ -950,6 +950,7 @@ __attribute__((callback (corker, ctx)))
       && uWS::HttpResponseData<false>::HTTP_RESPONSE_PENDING == 8
       && uWS::HttpResponseData<false>::HTTP_CONNECTION_CLOSE == 16
       && uWS::HttpResponseData<false>::HTTP_REQUEST_BODY_TOO_LARGE == 128
+      && uWS::HttpResponseData<false>::HTTP_BODY_MASK == 3 << 9
       && uWS::HttpResponseData<false>::HTTP_NODE_RECEIVED_FIN == 1 << 15
       && uWS::HttpResponseData<false>::HTTP_NODE_CLOSE_AFTER_MESSAGE == 1 << 20
       && uWS::HttpResponseData<false>::HTTP_WROTE_CONNECTION_HEADER == 1 << 27,

@@ -1,187 +1,194 @@
-// The `@begin name … @end` blocks of a source file, as JavaScriptCore's static hash tables (runtime/Lookup.h).
-//
-// Ported from Source/JavaScriptCore/create_hash_table:
-//
-// (c) 2000-2002 by Harri Porten <porten@kde.org> and
-//                  David Faure <faure@kde.org>
-// Modified (c) 2004 by Nikolas Zimmermann <wildfox@kde.org>
-// Copyright (C) 2007-2023 Apple Inc. All rights reserved.
-//
-// This library is free software; you can redistribute it and/or
-// modify it under the terms of the GNU Lesser General Public
-// License as published by the Free Software Foundation; either
-// version 2 of the License, or (at your option) any later version.
-//
-// This library is distributed in the hope that it will be useful,
-// but WITHOUT ANY WARRANTY; without even the implied warranty of
-// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
-// Lesser General Public License for more details.
-//
-// You should have received a copy of the GNU Lesser General Public
-// License along with this library; if not, write to the Free Software
-// Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
-
+// The `@begin name … @end` tables of a C++ file, as the structs of JavaScriptCore's runtime/Lookup.h.
+// A row is `key value Attribute|Attribute`; that of a function goes on with `length [intrinsic]`.
 import { readFileSync } from "node:fs";
-import { BuildError } from "../../scripts/build/error.ts";
+import { assert, BuildError } from "../../scripts/build/error.ts";
 import { fail, readOptions, writeOutputs } from "./generator.ts";
 
-const secret = [3257665815644502181n, 10067880064238660809n, 5418857496715711651n] as const;
-
-function multiply(a: bigint, b: bigint): [low: bigint, high: bigint] {
-  const product = a * b;
-  return [BigInt.asUintN(64, product), product >> 64n];
-}
+const [secret0, secret1, secret2] = [0x2d358dccaa6c78a5n, 0x8bb84b93962eacc9n, 0x4b33a62ed433d4a3n];
 
 function mix(a: bigint, b: bigint): bigint {
-  const [low, high] = multiply(a, b);
-  return low ^ high;
+  const product = a * b;
+  return BigInt.asUintN(64, product) ^ (product >> 64n);
 }
 
-/** What `StringImpl::hash()` answers: wtf/text/RapidHash.h. */
-export function hashOf(key: string): number {
-  const bytes = Buffer.from(key, "latin1");
-  const length = bytes.length;
-  const read64 = (at: number) => bytes.readBigUInt64LE(at);
-  const read32 = (at: number) => BigInt(bytes.readUInt32LE(at));
-  let seed = mix(secret[0], secret[1]) ^ BigInt(length);
+/** `Bun.hash.rapidhash`, which node does not have. */
+function rapidhash(bytes: Buffer): bigint {
+  const { length } = bytes;
+  const u8 = (at: number) => BigInt(bytes.readUInt8(at));
+  const u32 = (at: number) => BigInt(bytes.readUInt32LE(at));
+  const u64 = (at: number) => bytes.readBigUInt64LE(at);
+
+  let state = mix(secret0, secret1) ^ BigInt(length);
   let a = 0n;
   let b = 0n;
   if (length > 16) {
-    let left = length;
     let at = 0;
-    if (left > 48) {
-      let [second, third] = [seed, seed];
-      for (; left >= 48; at += 48, left -= 48) {
-        seed = mix(read64(at) ^ secret[0], read64(at + 8) ^ seed);
-        second = mix(read64(at + 16) ^ secret[1], read64(at + 24) ^ second);
-        third = mix(read64(at + 32) ^ secret[2], read64(at + 40) ^ third);
+    if (length > 48) {
+      let [x, y, z] = [state, state, state];
+      for (; length - at >= 48; at += 48) {
+        x = mix(u64(at) ^ secret0, u64(at + 8) ^ x);
+        y = mix(u64(at + 16) ^ secret1, u64(at + 24) ^ y);
+        z = mix(u64(at + 32) ^ secret2, u64(at + 40) ^ z);
       }
-      seed ^= second ^ third;
+      state = x ^ y ^ z;
     }
-    if (left > 16) seed = mix(read64(at) ^ secret[2], read64(at + 8) ^ seed ^ secret[1]);
-    if (left > 32) seed = mix(read64(at + 16) ^ secret[2], read64(at + 24) ^ seed);
-    a = read64(length - 16);
-    b = read64(length - 8);
+    if (length - at > 16) state = mix(u64(at) ^ secret2, u64(at + 8) ^ state ^ secret1);
+    if (length - at > 32) state = mix(u64(at + 16) ^ secret2, u64(at + 24) ^ state);
+    a = u64(length - 16);
+    b = u64(length - 8);
   } else if (length >= 4) {
-    const delta = length >= 8 ? 4 : 0;
-    a = (read32(0) << 32n) | read32(length - 4);
-    b = (read32(delta) << 32n) | read32(length - 4 - delta);
+    const step = (length & 24) >> (length >> 3);
+    a = (u32(0) << 32n) | u32(length - 4);
+    b = (u32(step) << 32n) | u32(length - 4 - step);
   } else if (length > 0) {
-    a = (BigInt(bytes[0]) << 56n) | (BigInt(bytes[length >> 1]) << 32n) | BigInt(bytes[length - 1]);
+    a = (u8(0) << 56n) | (u8(length >> 1) << 32n) | u8(length - 1);
   }
-  [a, b] = multiply(a ^ secret[1], b ^ seed);
-  // The top 8 bits of 32 are StringImpl's flags, and 0 means that it has not been computed.
-  return Number(BigInt.asUintN(24, mix(a ^ secret[0] ^ BigInt(length), b ^ secret[1]))) || 0x800000;
+  const product = (a ^ secret1) * (b ^ state);
+  return mix(BigInt.asUintN(64, product) ^ secret0 ^ BigInt(length), (product >> 64n) ^ secret1);
+}
+
+/** The hash that the engine has for the same string (wtf/text/RapidHash.h), where 0 is no hash. */
+export function hashOf(key: string): number {
+  return Number(BigInt.asUintN(24, rapidhash(Buffer.from(key)))) || 0x800000;
 }
 
 interface Row {
   key: string;
-  value: string;
   attributes: string;
-  length: string | undefined;
-  intrinsic: string | undefined;
+  intrinsic: string;
+  /** The arguments of a constructor of `HashTableValue::ValueStorage`. */
+  storage: string[];
 }
 
-const capitalized = (text: string) => text[0].toUpperCase() + text.slice(1);
-/** For `seenPropertyAttributes`. The engine's script writes this too, though `true` is the bit of no attribute. */
-const isAccessor = ({ attributes }: Row) =>
-  !/Function|CellProperty|ClassStructure|PropertyCallback|ConstantInteger/.test(attributes);
+function readRow(table: string, line: string): Row {
+  const unreadable = `${table}: cannot read \`${line}\``;
+  const [, key, value, list, length, intrinsic = "NoIntrinsic"] =
+    /^([\w$][\w$./-]*)\s+(\S+)\s+(\w+(?:\|\w+)*)(?:\s+(0|[1-9]\d*)(?:\s+(\w+))?)?$/.exec(line) ?? [];
+  assert(key && value && list, unreadable);
 
-function offsetOf(member: string): string {
-  const [, owner, name] = /^(\w+)::(.*)$/.exec(member) ?? [];
-  if (!owner) throw new Error(`${member} is not Class::member`);
-  return `OBJECT_OFFSETOF(${owner}, ${name})`;
-}
-
-function entryOf(table: string, row: Row): string {
-  const { key, value, attributes, length } = row;
-  let flags = `static_cast<unsigned>(${attributes.replace(/^|(?<=\|)/g, "PropertyAttribute::")})`;
-  let intrinsic = "NoIntrinsic";
-  let content: string;
-  if (attributes.includes("Function")) {
-    if (length === undefined) throw new Error(`${table}: the function ${key} has no length`);
-    intrinsic = row.intrinsic ?? intrinsic;
-    if (value === "JSBuiltin") {
-      flags = `((${flags}) & ~PropertyAttribute::Function) | PropertyAttribute::Builtin`;
-      content = `BuiltinGeneratorType, ${table.replace(/Table$/, "")}${capitalized(key)}CodeGenerator, ${length}`;
-    } else {
-      content = `NativeFunctionType, ${value.startsWith("&") ? "" : "&"}${value}, ${length}`;
-    }
-  } else if (attributes.includes("CellProperty")) content = `LazyCellPropertyType, ${offsetOf(value)}`;
-  else if (attributes.includes("ClassStructure")) content = `LazyClassStructureType, ${offsetOf(value)}`;
-  else if (attributes.includes("PropertyCallback")) content = `LazyPropertyType, ${value}`;
-  else if (attributes.includes("ConstantInteger")) content = `ConstantType, ${value}`;
-  else {
-    const setter = `set${value.includes("js") ? value.replace("js", "JS") : capitalized(value)}`;
-    content = `GetterSetterType, ${value}, ${attributes.includes("ReadOnly") ? "0" : setter}`;
-  }
-  return `   { "${key}"_s, ${flags}, ${intrinsic}, { HashTableValue::${content} } },\n`;
-}
-
-function tableOf(name: string, rows: Row[]): string {
-  let buckets = 1;
-  while (buckets < 2 * rows.length) buckets *= 2;
-  // A key whose bucket is taken goes behind the buckets, at the end of the chain.
-  const index = Array.from({ length: buckets }, () => ({ row: -1, next: -1 }));
-  rows.forEach(({ key }, row) => {
-    let slot = index[hashOf(key) % buckets];
-    if (slot.row !== -1) {
-      while (slot.next !== -1) slot = index[slot.next];
-      slot.next = index.length;
-      index.push((slot = { row, next: -1 }));
-    }
-    slot.row = row;
-  });
-  return (
-    `static constinit const struct CompactHashIndex ${name}Index[${index.length}] = {\n` +
-    index.map(({ row, next }) => `    { ${row}, ${next} },\n`).join("") +
-    `};\n\nstatic constinit const struct HashTableValue ${name}Values[${rows.length}] = {\n` +
-    rows.map(row => entryOf(name, row)).join("") +
-    `};\n\nstatic constinit const struct HashTable ${name} =\n` +
-    `    { ${rows.length}, ${buckets - 1}, ${rows.some(isAccessor)}, nullptr, ${name}Values, ${name}Index };`
+  const names = list.split("|");
+  const has = (name: string) => names.includes(name);
+  const isBuiltin = value === "JSBuiltin";
+  assert(
+    !["Accessor", "DOMJITAttribute", "DOMJITFunction"].some(has) && (isBuiltin || !has("Builtin")),
+    `${table}: the engine takes ${key} for a kind of value that is not generated`,
   );
-}
+  const attributes = `static_cast<unsigned>(${names.map(name => `PropertyAttribute::${name}`).join("|")})`;
+  const row = (...storage: string[]): Row => ({ key, attributes, intrinsic, storage });
+  const offset = () => {
+    const [, owner, member] = /^(.+)::(\w+)$/.exec(value) ?? [];
+    assert(owner && member, `${table}: ${value} is not Class::member`);
+    return `OBJECT_OFFSETOF(${owner}, ${member})`;
+  };
 
-/** As the engine's reader of these tables has them (aot/builtins/generator/collect-static-tables.ts). */
-const platformsOf = { WINDOWS: ["win32"], DARWIN: ["darwin"], LINUX: ["linux", "android"] };
-
-function rowsOf(table: string, body: string, platform: string): Row[] {
-  const rows: Row[] = [];
-  let holds: boolean | undefined;
-  let isElse = false;
-  for (const line of body.split("\n").map(line => line.trim())) {
-    const condition = /^#if\s+(!?)OS\((WINDOWS|DARWIN|LINUX)\)$/.exec(line);
-    const columns = /^([\w$][\w$./:-]*)\s+(\S+)\s+([A-Z]\w*(?:\|[A-Z]\w*)*)(?:\s+(\d+)(?:\s+(\w+))?)?$/.exec(line);
-    if (columns) {
-      const [, key, value, attributes, length, intrinsic] = columns;
-      if (holds === false) continue;
-      if (rows.some(row => row.key === key)) throw new Error(`${table}: ${key} is there twice`);
-      rows.push({ key, value, attributes, length, intrinsic });
-    } else if (condition && holds === undefined) {
-      holds = platformsOf[condition[2] as keyof typeof platformsOf].includes(platform) === (condition[1] === "");
-    } else if (line === "#else" && holds !== undefined && !isElse) [holds, isElse] = [!holds, true];
-    else if (line === "#endif" && holds !== undefined) [holds, isElse] = [undefined, false];
-    else if (line !== "") throw new Error(`${table}: cannot read \`${line}\``);
+  if (isBuiltin || has("Function")) {
+    assert(length, `${table}: the function ${key} has no length`);
+    if (!isBuiltin) return row("NativeFunctionType", value.replace(/^&?/, "&"), length);
+    const generator = `${table.replace(/Table$/, "")}${key.charAt(0).toUpperCase()}${key.slice(1)}CodeGenerator`;
+    return {
+      ...row("BuiltinGeneratorType", generator, length),
+      attributes: `((${attributes}) & ~PropertyAttribute::Function) | PropertyAttribute::Builtin`,
+    };
   }
-  if (holds !== undefined) throw new Error(`${table}: #if without #endif`);
-  return rows;
+  assert(!length, unreadable);
+  if (has("ConstantInteger")) return row("ConstantType", value);
+  if (has("CellProperty")) return row("LazyCellPropertyType", offset());
+  if (has("ClassStructure")) return row("LazyClassStructureType", offset());
+  if (has("PropertyCallback")) return row("LazyPropertyType", value);
+  if (has("ReadOnly")) return row("GetterSetterType", value, "0");
+  // thing -> setThing, jsThing -> setJSThing
+  const setter = value.replace(/\b(js(?=[A-Z])|\w)(?=\w*$)/, start => `set${start.toUpperCase()}`);
+  assert(setter !== value, `${table}: ${value} gives no name for a setter`);
+  return row("GetterSetterType", value, setter);
 }
+
+function readRows(table: string, lines: string[], os: string): Row[] {
+  const rows = new Map<string, Row>();
+  let open: "#if" | "#else" | undefined;
+  let holds = true;
+  for (const line of lines) {
+    const condition = /^#if\s+(!?)OS\((WINDOWS|DARWIN|LINUX)\)$/.exec(line);
+    if (condition && !open) {
+      open = "#if";
+      holds = condition[1] ? condition[2] !== os : condition[2] === os;
+    } else if (line === "#else" && open === "#if") {
+      open = "#else";
+      holds = !holds;
+    } else if (line === "#endif" && open) {
+      open = undefined;
+      holds = true;
+    } else if (line) {
+      const row = readRow(table, line);
+      if (!holds) continue;
+      assert(!rows.has(row.key), `${table}: ${row.key} is there twice`);
+      rows.set(row.key, row);
+    }
+  }
+  assert(!open, `${table}: #if without #endif`);
+  return [...rows.values()];
+}
+
+function printTable(table: string, rows: Row[]): string {
+  let buckets = 1;
+  while (buckets < rows.length * 2) buckets *= 2;
+  const index = Array.from({ length: buckets }, () => ({ value: -1, next: -1 }));
+  rows.forEach(({ key }, value) => {
+    let entry = index[hashOf(key) & (buckets - 1)]!;
+    while (entry.next !== -1) entry = index[entry.next]!;
+    if (entry.value === -1) entry.value = value;
+    else entry.next = index.push({ value, next: -1 }) - 1;
+  });
+  // `seenPropertyAttributes` is a mask in the engine. `true` is 1 there, which is the bit of no attribute.
+  const seen = rows.some(row => row.storage[0] === "GetterSetterType");
+  return [
+    `static constinit const struct CompactHashIndex ${table}Index[${index.length}] = {`,
+    ...index.map(({ value, next }) => `    { ${value}, ${next} },`),
+    "};",
+    "",
+    `static constinit const struct HashTableValue ${table}Values[${rows.length}] = {`,
+    ...rows.map(
+      ({ key, attributes, intrinsic, storage }) =>
+        `   { "${key}"_s, ${attributes}, ${intrinsic}, { HashTableValue::${storage.join(", ")} } },`,
+    ),
+    "};",
+    "",
+    `static constinit const struct HashTable ${table} =`,
+    `    { ${rows.length}, ${buckets - 1}, ${seen}, nullptr, ${table}Values, ${table}Index };`,
+    "",
+  ].join("\n");
+}
+
+const osOfPlatform = new Map([
+  ["win32", "WINDOWS"],
+  ["darwin", "DARWIN"],
+  ["linux", "LINUX"],
+  ["android", "LINUX"],
+  ["freebsd", "FREEBSD"],
+]);
 
 export function createHashTables(source: string, platform: string): string {
-  const tables = Array.from(source.matchAll(/^\s*@begin\s+(\w+)\s*?\n(.*?)^\s*@end\s*?$/gms), ([, name, body]) =>
-    tableOf(name, rowsOf(name, body, platform)),
-  );
-  if (tables.length === 0 || tables.length !== source.split("@begin").length - 1) {
-    throw new Error("a table is `@begin name`, rows and `@end`");
-  }
-  return `#pragma once\n// File generated via \`create-hash-table.ts\`\n${tables.join("\n\n")}\n`;
+  const os = osOfPlatform.get(platform);
+  assert(os, `${platform} is not one of ${[...osOfPlatform.keys()].join(", ")}`);
+  const shape = "a table is `@begin name`, rows and `@end`, each on a line of its own";
+  const [, ...tables] = source.split(/^[ \t]*@begin\b/m);
+  assert(tables.length > 0, shape);
+  const printed = tables.map(text => {
+    const [table, ...lines] = text.split("\n").map(line => line.trim());
+    const end = lines.indexOf("@end");
+    assert(table && /^\w+$/.test(table) && end !== -1, shape);
+    return printTable(table, readRows(table, lines.slice(0, end), os));
+  });
+  return `#pragma once\n// File generated via \`create-hash-table.ts\`\n${printed.join("\n")}`;
 }
 
 if (import.meta.main) {
   const { input, output, platform } = readOptions({ input: "path", output: "path", platform: "text" });
+  let header: string;
   try {
-    writeOutputs(new Map([[output, createHashTables(readFileSync(input, "utf8"), platform)]]));
+    header = createHashTables(readFileSync(input, "utf8"), platform);
   } catch (error) {
-    fail(new BuildError((error as Error).message, { file: input }));
+    if (!(error instanceof BuildError)) throw error;
+    fail(new BuildError(error.message, { file: input }));
   }
+  writeOutputs(new Map([[output, header]]));
 }

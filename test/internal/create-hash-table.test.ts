@@ -11,6 +11,19 @@ test("the hash is rapidhash in 24 bits, at every length that it treats different
   expect(keys.map(hashOf)).toEqual(keys.map(key => Number(Bun.hash.rapidhash(key) & 0xffffffn)));
 });
 
+test("a hash of 0 has a stand-in", () => {
+  expect([Bun.hash.rapidhash("k13394162") & 0xffffffn, hashOf("k13394162")]).toEqual([0n, 0x800000]);
+});
+
+test.each([
+  ["thing", "setThing"],
+  ["jsThing", "setJSThing"],
+  ["jsonThing", "setJsonThing"],
+  ["WebCore::jsThing", "WebCore::setJSThing"],
+])("the setter for %s is %s", (getter, setter) => {
+  expect(createHashTables(`@begin t\na ${getter} CustomAccessor\n@end`, "linux")).toContain(`, ${getter}, ${setter} }`);
+});
+
 test("every kind of row", () => {
   expect(
     createHashTables(
@@ -100,6 +113,12 @@ test("every kind of row", () => {
   `);
 });
 
+test("a mention of @begin in the code around a table is no table", () => {
+  const table = "/*\n@begin t\na b Function 1\n@end\n*/\n";
+  const mention = "int a; // see @begin t\n";
+  expect(createHashTables(mention + table + mention, "linux")).toBe(createHashTables(table, "linux"));
+});
+
 test("a lookup finds every key", () => {
   const keys = Array.from({ length: 300 }, (_, i) => `key${i}`);
   const text = createHashTables(`@begin t\n${keys.map(key => `${key} a PropertyCallback\n`).join("")}@end`, "linux");
@@ -146,11 +165,22 @@ test.each([
   ["@begin t\né b Function 1\n@end", "t: cannot read `é b Function 1`"],
   ["@begin t\na b Function| 1\n@end", "t: cannot read `a b Function| 1`"],
   ["@begin t\na b Function 1\na c Function 1\n@end", "t: a is there twice"],
+  ["@begin t\na b PropertyCallback 1\n@end", "t: cannot read `a b PropertyCallback 1`"],
+  ["@begin t\na b Function 010\n@end", "t: cannot read `a b Function 010`"],
+  ["@begin t\na get<T> CustomAccessor\n@end", "t: get<T> gives no name for a setter"],
+  ["@begin t\na b Accessor\n@end", "t: the engine takes a for a kind of value that is not generated"],
+  ["@begin t\na b DOMJITFunction 1\n@end", "t: the engine takes a for a kind of value that is not generated"],
+  ["@begin t\na b Function|Builtin 1\n@end", "t: the engine takes a for a kind of value that is not generated"],
+  ["@begin t\n@begin u\n@end", "a table is `@begin name`"],
   ["int a;", "a table is `@begin name`"],
   ["@begin t\na b Function 1\n", "a table is `@begin name`"],
   ["@begin\na b Function 1\n@end", "a table is `@begin name`"],
 ])("%j is refused", (source, message) => {
   expect(() => createHashTables(source, "linux")).toThrow(message);
+});
+
+test("an unknown platform is refused", () => {
+  expect(() => createHashTables("@begin t\n@end", "macos")).toThrow("macos is not one of");
 });
 
 test.concurrent.each([

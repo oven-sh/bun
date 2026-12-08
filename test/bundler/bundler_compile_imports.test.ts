@@ -209,11 +209,12 @@ describe("bundler", () => {
     import doc from "./doc.md";
     import asset from "./asset.file" with { type: "file" };
     import { readdirSync, readFileSync } from "node:fs";
-    import { join } from "node:path";
+    import { dirname, join } from "node:path";
 
     // No top-level await: the bytecode variant is CommonJS output.
     async function main() {
-      const root = import.meta.dir;
+      // The embedded root.
+      const root = dirname(Bun.main);
       const expected = {
         ascii: "hello world\\nline 2\\n",
         latin1: "caf\\u00e9 na\\u00efve\\n",

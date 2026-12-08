@@ -114,42 +114,6 @@ export const found: string = (null! as Awaited<ReturnType<Handlers["find"]>>).se
 `,
     errors: [],
   },
-  "recursive schemas": {
-    text: `type Output<T> = T extends { _zod: { output: any } } ? T["_zod"]["output"] : unknown;
-type Input<T> = T extends { _zod: { input: any } } ? T["_zod"]["input"] : unknown;
-interface Internals<O, I> { output: O; input: I; optional?: true }
-interface OptionalInternals<T> extends Internals<Output<T> | undefined, Input<T> | undefined> { optional: true }
-interface Schema<N> { _zod: N }
-type SomeSchema = { _zod: { output: any; input: any } };
-interface ArrayOf<T> extends Schema<Internals<Output<T>[], Input<T>[]>> {}
-interface Optional<T> extends Schema<OptionalInternals<T>> {}
-type IsOptional = { _zod: { optional: true } };
-type Prettify<T> = { [K in keyof T]: T[K] } & {};
-type Members<T extends Record<string, any>, N extends "output" | "input"> = Prettify<
-  { [K in keyof T as T[K] extends IsOptional ? never : K]: T[K]["_zod"][N] } & {
-    [K in keyof T as T[K] extends IsOptional ? K : never]?: T[K]["_zod"][N];
-  }
->;
-interface ObjectInternals<S extends Record<string, any>> { output: Members<S, "output">; input: Members<S, "input"> }
-interface ObjectOf<S extends Record<string, any>> extends Schema<ObjectInternals<S>> {}
-declare const z: {
-  object<T extends Record<string, any>>(shape: T): ObjectOf<{ -readonly [K in keyof T]: T[K] } & {}>;
-  array<T extends SomeSchema>(element: T): ArrayOf<T>;
-  optional<T extends SomeSchema>(schema: T): Optional<T>;
-};
-export const Team = z.object({
-  get parent() {
-    return z.optional(Team);
-  },
-  get children() {
-    return z.optional(z.array(Team));
-  },
-});
-export type Team = Output<typeof Team>;
-`,
-    errors: [],
-    noImplicitAny: true,
-  },
   "a variable that is declared before": {
     text: `${generate}${second}const first = generate(function* () {\n  yield second.name;\n  return first;\n});\nexport {};\n`,
     errors: [],

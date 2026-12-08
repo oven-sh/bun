@@ -113,6 +113,24 @@ try {
 }
 ```
 
+The error's `position` property says where in the document the error is:
+
+```ts
+try {
+  Bun.TOML.parse("[server]\nport = ");
+} catch (error) {
+  console.log(error.position);
+  // { line: 2, column: 7, offset: 16, lineText: "port = " }
+}
+```
+
+- `line` and `column` start at 1. `column` counts UTF-16 code units.
+- `offset` is a byte offset in the UTF-8 form of the input. A byte order mark at the start of the input counts.
+- `lineText` is the text of the line, or a part of it when the line is long.
+
+`position` is separate from the error's own `line` and `column`, which do not describe the TOML document. `position`
+is absent when the parser has no line and column for the error, so check it before you read its fields.
+
 ### `Bun.TOML.stringify()`
 
 Serialize a JavaScript object to a TOML document. Scalar keys come first,

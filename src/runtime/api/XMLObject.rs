@@ -89,27 +89,31 @@ pub(crate) fn parse<'a>(
             };
             result = XML::parse(&utf8_source, log, arena, options);
         }
-        let root = match result {
-            Ok(root) => root,
-            Err(bun_parsers::Error::StackOverflow) => {
-                return Err(global.throw_stack_overflow());
-            }
-            Err(bun_parsers::Error::Alloc(_)) => {
-                return Err(JsError::OutOfMemory);
-            }
-            Err(_) => {
-                if let Some(first_msg) = log.msgs.get_mut().first() {
+        let root =
+            match result {
+                Ok(root) => root,
+                Err(bun_parsers::Error::StackOverflow) => {
+                    return Err(global.throw_stack_overflow());
+                }
+                Err(bun_parsers::Error::Alloc(_)) => {
+                    return Err(JsError::OutOfMemory);
+                }
+                Err(_) => {
+                    if let Some(first_msg) = log.msgs.get_mut().first() {
+                        // No location for a UTF-16 string, and one in Latin-1 units for a
+                        // Latin-1 string: https://github.com/oven-sh/bun/issues/49029
+                        return Err(super::throw_parse_syntax_error(
+                            global,
+                            "XML",
+                            first_msg,
+                            super::ParsePosition::Withhold,
+                        ));
+                    }
                     return Err(global.throw_value(global.create_syntax_error_instance(
-                        format_args!("XML Parse error: {}", bstr::BStr::new(&first_msg.data.text),),
+                        format_args!("XML Parse error: Unable to parse XML"),
                     )));
                 }
-                return Err(
-                    global.throw_value(global.create_syntax_error_instance(format_args!(
-                        "XML Parse error: Unable to parse XML"
-                    ))),
-                );
-            }
-        };
+            };
 
         root.to_js(global)
             .map_err(|e| bun_js_parser_jsc::to_js_error(e, global))

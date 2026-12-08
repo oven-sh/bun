@@ -549,6 +549,113 @@ name = "banana"
   });
 });
 
+describe("error position", () => {
+  function position(input: string | Uint8Array | Blob) {
+    let err: unknown;
+    try {
+      TOML.parse(input);
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(SyntaxError);
+    return (err as { position?: Bun.ParseErrorPosition }).position;
+  }
+
+  // https://github.com/oven-sh/bun/issues/50259
+  test("line and column are the place in the TOML text, and move with it", () => {
+    expect(position("[a]\nb = ")).toEqual({ line: 2, column: 4, offset: 8, lineText: "b = " });
+    expect(position("\n\n\n[a]\nb = ")).toEqual({ line: 5, column: 4, offset: 11, lineText: "b = " });
+    expect(position("= 1")).toEqual({ line: 1, column: 1, offset: 0, lineText: "= 1" });
+    expect(position("a = 1\r\nb = = 2\r\nc = 3\r\n")).toEqual({ line: 2, column: 5, offset: 11, lineText: "b = = 2" });
+  });
+
+  test("is the same for a string, bytes and a Blob", () => {
+    const doc = "\n\n\n[a]\nb = ";
+    const expected = { line: 5, column: 4, offset: 11, lineText: "b = " };
+    expect(position(doc)).toEqual(expected);
+    expect(position(new TextEncoder().encode(doc))).toEqual(expected);
+    expect(position(new Blob([doc]))).toEqual(expected);
+  });
+
+  test("is an own enumerable property of a SyntaxError with the same message", () => {
+    const err = syntaxError("[a]\nb = ");
+    expect(Object.getPrototypeOf(err)).toBe(SyntaxError.prototype);
+    expect(err.message).toBe("TOML Parse error: Missing value after '='");
+    expect(Object.getOwnPropertyDescriptor(err, "position")).toEqual({
+      value: { line: 2, column: 4, offset: 8, lineText: "b = " },
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+  });
+
+  test("column counts UTF-16 code units and offset counts UTF-8 bytes", () => {
+    const doc = 'a = "\u{1F600}\u{1F600}" = 1';
+    expect(position(doc)).toEqual({ line: 1, column: 12, offset: 15, lineText: doc });
+    expect(doc[12 - 1]).toBe("=");
+    expect(new TextEncoder().encode(doc)[15]).toBe("=".charCodeAt(0));
+  });
+
+  test("a byte order mark counts in column and offset", () => {
+    expect(position("\uFEFFa = = 1")).toEqual({ line: 1, column: 6, offset: 7, lineText: "\uFEFFa = = 1" });
+  });
+
+  test("invalid UTF-8 in the line becomes U+FFFD in lineText", () => {
+    expect(position(new Uint8Array([0x61, 0x20, 0x3d, 0x20, 0xff, 0xfe]))).toEqual({
+      line: 1,
+      column: 5,
+      offset: 4,
+      lineText: "a = \uFFFD\uFFFD",
+    });
+  });
+
+  test("lineText of a long line is that line or a part of it", () => {
+    // An astral filler: a cut in the middle of a character would put U+FFFD in lineText.
+    for (const filler of ["x", "\u{1F600}"]) {
+      const long = Buffer.alloc(1000, filler).toString();
+      const units = long.length;
+      for (const { doc, column, offset } of [
+        { doc: `a = = '${long}'`, column: 5, offset: 4 },
+        { doc: `a = '${long}' = '${long}'`, column: units + 8, offset: 1007 },
+        { doc: `a = '${long}' =`, column: units + 8, offset: 1007 },
+      ]) {
+        const { lineText, ...place } = position(doc)!;
+        expect(place).toEqual({ line: 1, column, offset });
+        expect(lineText).not.toBe("");
+        expect(doc).toContain(lineText);
+      }
+    }
+  });
+
+  test("an error at the end of a document that ends in CRLF has a position from column 1 or none", () => {
+    expect(syntaxError("a = [1,\r\n").message).toBe("TOML Parse error: Unterminated array; expected ']'");
+    const crlf = position("a = [1,\r\n");
+    if (crlf !== undefined) expect(crlf).toEqual({ line: 1, column: 8, offset: 9, lineText: "a = [1," });
+    expect(position("a = [1,\n")).toEqual({ line: 1, column: 8, offset: 8, lineText: "a = [1," });
+  });
+
+  test.concurrent.each([
+    ["an uncaught error", `Bun.TOML.parse("\\n\\n\\n[a]\\nb = ");`, 1],
+    ["console.error", `try { Bun.TOML.parse("\\n\\n\\n[a]\\nb = "); } catch (e) { console.error(e); }`, 0],
+  ])("%s prints the position", async (_, script, expectedExitCode) => {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout).toBe("");
+    expect(stderr).toContain("SyntaxError: TOML Parse error: Missing value after '='");
+    expect(stderr).toContain(
+      [" position: {", "  line: 5,", "  column: 4,", "  offset: 11,", '  lineText: "b = ",', "},"].join("\n"),
+    );
+    // The only frame is the caller's.
+    expect(stderr.match(/^\s+at .*$/gm)).toEqual([expect.stringContaining("[eval]:1:")]);
+    expect(exitCode).toBe(expectedExitCode);
+  });
+});
+
 describe("robustness", () => {
   // Recursion-overflow depths must hold on every build: release frames are
   // much smaller than debug/ASAN frames, so a depth that overflows locally

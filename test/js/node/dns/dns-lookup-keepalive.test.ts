@@ -79,8 +79,9 @@ describe("a settled query does not keep the event loop alive", () => {
       const outcome = await (async () => { ${query} })().catch(e => e.code);
       // Closing the resolver's sockets can take several event loop iterations. The resolver's timer runs for 1000 ms.
       const deadline = performance.now() + 500;
+      let iterations = 0;
       do await new Promise(resolve => setImmediate(resolve));
-      while (getEventLoopStats().loopActive && performance.now() < deadline);
+      while (getEventLoopStats().loopActive && (++iterations < 10 || performance.now() < deadline));
       console.log(JSON.stringify({ outcome, loopActive: getEventLoopStats().loopActive }));
     });
   `;

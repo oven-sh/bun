@@ -841,6 +841,15 @@ impl ByteStream {
 
     /// The JS stream was errored with `reason`. A native reader that waits now fails with it.
     pub(crate) fn error_native_consumer(self: &Source, reason: JSValue) {
+        // The last chunk came to a pull too small for it: `done`, with its tail still buffered. `on_data` drops the error of a stream that is done.
+        if self.done.get() && !self.buffered.is_empty() {
+            self.buffered.clear();
+            self.pending_error
+                .set(Some(streams::StreamError::AbortReason(
+                    jsc::CommonAbortReason::UserAbort,
+                )));
+            return;
+        }
         let waiting = self.sink.get().is_some()
             || self.buffer_action.get().is_some()
             || self.pending.is_pending();

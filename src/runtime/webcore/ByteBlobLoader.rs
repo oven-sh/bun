@@ -15,6 +15,8 @@ pub struct ByteBlobLoader {
     pub(crate) chunk_size: blob::SizeType,
     pub(crate) remain: Cell<blob::SizeType>,
     pub(crate) done: Cell<bool>,
+    /// Set by [`Self::error_native_consumer`]: the next pull fails.
+    failed: Cell<bool>,
 
     /// https://github.com/oven-sh/bun/issues/14988
     /// Necessary for converting a ByteBlobLoader from a Blob -> back into a Blob
@@ -30,6 +32,7 @@ impl Default for ByteBlobLoader {
             chunk_size: 1024 * 1024 * 2,
             remain: Cell::new(1024 * 1024 * 2),
             done: Cell::new(false),
+            failed: Cell::new(false),
             content_type: JsCell::new(blob::BlobContentType::default()),
         }
     }
@@ -49,6 +52,11 @@ impl readable_stream::SourceContext for ByteBlobLoader {
     fn on_pull<'a>(self: &'a Source, buffer: &mut [u8], array: JSValue) -> streams::Result<'a> {
         array.ensure_still_alive();
         let _keep = bun_jsc::EnsureStillAlive(array);
+        if self.failed.get() {
+            return streams::Result::Err(streams::StreamError::AbortReason(
+                bun_jsc::CommonAbortReason::UserAbort,
+            ));
+        }
         if self.store.get().is_none() || self.done.get() {
             return streams::Result::Done;
         }
@@ -151,6 +159,7 @@ impl ByteBlobLoader {
             .min(1024 * 1024 * 2),
             remain: Cell::new(size),
             done: Cell::new(false),
+            failed: Cell::new(false),
             content_type: JsCell::new(content_type),
         }
     }
@@ -163,6 +172,13 @@ impl ByteBlobLoader {
         let view = store.shared_view();
         let view = &view[(self.offset.get() as usize).min(view.len())..];
         &view[..view.len().min(self.remain.get() as usize)]
+    }
+
+    /// The JS stream was errored, and the cancel that follows drops the store. A reader that holds this source and has bytes left to pull fails, where a cancelled source reports a clean end.
+    pub(crate) fn error_native_consumer(&self) {
+        if !self.remaining().is_empty() {
+            self.failed.set(true);
+        }
     }
 
     pub(crate) fn to_any_blob(self: &Source, global: &JSGlobalObject) -> Option<blob::Any> {

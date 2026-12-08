@@ -8870,11 +8870,16 @@ impl<'p, 's> Checker<'p, 's> {
             Some(member) if self.is_assignable(assigned, member) => member,
             Some(_) => TypeId::NEVER,
             None => {
-                // FOR SPEED. Two unions with the same members list them in the same order.
-                let mut next = 0;
+                // FOR SPEED. Two unions with the same members list them in the same order, or in the opposite order.
+                let mut next = 0usize;
                 self.filter(declared, |c, m| {
                     let parts = c.parts(assigned);
-                    let mut places = (next..parts.len()).chain(0..next);
+                    let mut places = (0..parts.len())
+                        .flat_map(|distance| {
+                            [Some(next + distance), next.checked_sub(distance + 1)]
+                        })
+                        .flatten()
+                        .filter(|&place| place < parts.len());
                     let found = places.find(|&place| c.is_assignable(parts[place], m));
                     next = found.map_or(next, |place| place + 1);
                     found.is_some()

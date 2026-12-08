@@ -664,7 +664,11 @@ impl<'s> Builder<'s> {
         self.position(name).is_some()
     }
     fn reserve(&mut self, more: usize) {
-        self.shape.props.reserve_exact(more);
+        // Each declaration, base type or constituent adds its own, and the arena keeps what is reallocated.
+        match self.shape.props.is_empty() {
+            true => self.shape.props.reserve_exact(more),
+            false => self.shape.props.reserve(more),
+        }
         let all = self.shape.props.len() + more;
         if all > FEW && all * 2 > self.names.slots.len() {
             self.reserve_names(all);

@@ -144,7 +144,7 @@ PerformanceObserverEntryList.prototype : @@toStringTag/c constructor/wc getEntri
 PerformanceResourceTiming.prototype : @@toStringTag/c connectEnd/ac connectStart/ac constructor/wc decodedBodySize/ac domainLookupEnd/ac domainLookupStart/ac encodedBodySize/ac fetchStart/ac initiatorType/ac nextHopProtocol/ac redirectEnd/ac redirectStart/ac requestStart/ac responseEnd/ac responseStart/ac secureConnectionStart/ac serverTiming/ac toJSON/wc transferSize/ac workerStart/ac
 PerformanceServerTiming.prototype : @@toStringTag/c constructor/wc description/ac duration/ac name/ac toJSON/wc
 PerformanceTiming.prototype : @@toStringTag/c constructor/wc
-Promise : @@species/ac all/wc allSettled/wc any/wc length/? name/? prototype/- race/wc reject/wc resolve/wc try/wc withResolvers/wc
+Promise : @@species/ac all/wc allKeyed/wc allSettled/wc allSettledKeyed/wc any/wc length/? name/? prototype/- race/wc reject/wc resolve/wc try/wc withResolvers/wc
 Promise.prototype : @@toStringTag/c catch/wc constructor/wc finally/wc then/wc
 Proxy : length/? name/? revocable/wc
 RangeError : length/? name/? prototype/-

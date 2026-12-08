@@ -627,10 +627,10 @@ describe("error position", () => {
     }
   });
 
-  test("an error at the end of a document that ends in CRLF has a position from column 1 or none", () => {
+  test("an error at the end of a document that ends in CRLF has no position", () => {
+    // The parser's location there is column 0 of the line after the last one, which is no place in the text.
     expect(syntaxError("a = [1,\r\n").message).toBe("TOML Parse error: Unterminated array; expected ']'");
-    const crlf = position("a = [1,\r\n");
-    if (crlf !== undefined) expect(crlf).toEqual({ line: 1, column: 8, offset: 9, lineText: "a = [1," });
+    expect(position("a = [1,\r\n")).toBeUndefined();
     expect(position("a = [1,\n")).toEqual({ line: 1, column: 8, offset: 8, lineText: "a = [1," });
   });
 

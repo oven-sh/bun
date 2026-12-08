@@ -190,6 +190,7 @@ fn with_text_format_source<R>(
 
 /// Whether the `SyntaxError` of a text-format parser has a `position`, the place of the error in the document:
 /// `{ line, column, offset, lineText }`, `Bun.ParseErrorPosition` in bun-types.
+#[derive(Clone, Copy)]
 enum ParsePosition {
     Attach,
     Withhold,

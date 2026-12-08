@@ -220,11 +220,12 @@ test("Bun.JSONC.parse SyntaxError has the position of the error in the document"
     message: "JSONC Parse error: Unexpected end of file",
     position: { line: 1, column: 10, offset: 10, lineText: '{"a": [1,' },
   });
-  // An error right after a carriage return has a position from column 1 or none.
-  for (const input of ['{"a": [1,\r\n', '{"a":\r}']) {
-    const { position } = thrown(input);
-    if (position !== undefined) expect(position.column).toBeGreaterThanOrEqual(1);
-  }
+  // The parser's location right after a carriage return is column 0, which is no place in the text.
+  expect(thrown('{"a": [1,\r\n')).toEqual({
+    message: "JSONC Parse error: Unexpected end of file",
+    position: undefined,
+  });
+  expect(thrown('{"a":\r}')).toEqual({ message: "JSONC Parse error: Unexpected }", position: undefined });
   // No document, so no place in it.
   expect(thrown("")).toEqual({ message: "JSONC Parse error: Unexpected end of input", position: undefined });
 });

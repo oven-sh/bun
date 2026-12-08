@@ -851,7 +851,7 @@ pub(crate) enum HTTPServerWritableState {
 /// runtime through `uws::AnyResponse`, so one instantiation serves HTTP/1.1,
 /// HTTP/2 and HTTP/3 alike.
 pub(crate) struct HTTPServerWritable<const SSL: bool> {
-    pub(crate) res: Option<uws::AnyResponse>,
+    pub(crate) res: Option<uws::StoredResponse>,
     pub(crate) buffer: Vec<u8>,
     /// `finalize` or `Drop` returns it to `ByteListPool`.
     pub(crate) pooled_buffer: ManuallyDrop<Option<Box<ByteListPoolNode>>>,
@@ -908,7 +908,7 @@ impl<const SSL: bool> Drop for HTTPServerWritable<SSL> {
 }
 
 impl<const SSL: bool> HTTPServerWritable<SSL> {
-    pub(crate) fn new(res: uws::AnyResponse, global_this: &JSGlobalObject) -> Self {
+    pub(crate) fn new(res: uws::StoredResponse, global_this: &JSGlobalObject) -> Self {
         Self {
             res: Some(res),
             buffer: Vec::<u8>::default(),
@@ -949,8 +949,8 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
 
 impl<const SSL: bool> HTTPServerWritable<SSL> {
     #[inline]
-    fn any_res(&self) -> Option<uws::AnyResponse> {
-        self.res
+    fn any_res(&self) -> Option<uws::AnyResponse<'_>> {
+        self.res.as_ref().map(uws::StoredResponse::get)
     }
 
     fn handle_wrote(&mut self, amount1: usize) {
@@ -995,11 +995,13 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         self.has_backpressure && self.end_len > 0
     }
 
-    /// uWS `end()`/`try_end()` just completed; `res` is still live here, so release the request-body pause too.
-    fn mark_response_ended(&mut self, res: uws::AnyResponse) {
+    /// uWS `end()`/`try_end()` just completed; the response is still live here, so release the request-body pause too.
+    fn mark_response_ended(&mut self) {
         self.has_backpressure = false;
         self.ended_response = true;
-        res.resume();
+        if let Some(res) = self.any_res() {
+            res.resume();
+        }
     }
 
     /// `len` bytes were accepted by `send`/`send_readable`. When uWS reports
@@ -1028,7 +1030,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
     fn send_without_auto_flusher(&mut self, buf: &[u8]) -> bool {
         debug_assert!(!self.is_done());
 
-        let Some(res) = self.any_res() else {
+        let Some(res) = self.res.as_ref().map(uws::StoredResponse::get) else {
             bun_core::scoped_log!(
                 HTTPServerWritableLog,
                 "send: {} bytes (backpressure: {})",
@@ -1041,7 +1043,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         if self.requested_end && !res.state().is_http_write_called() {
             let success = res.try_end(buf, self.end_len, false);
             if success {
-                self.mark_response_ended(res);
+                self.mark_response_ended();
                 self.handle_wrote(self.end_len);
             } else if self.res.is_some() {
                 self.has_backpressure = true;
@@ -1063,7 +1065,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         // `on_writable()` below.
         if self.requested_end {
             res.end(buf, false);
-            self.mark_response_ended(res);
+            self.mark_response_ended();
         } else {
             self.has_backpressure = matches!(res.write(buf), uws::WriteResult::Backpressure(_));
         }
@@ -1095,7 +1097,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         debug_assert!(!self.is_done());
         let base = self.offset as usize + from;
 
-        let Some(res) = self.any_res() else {
+        let Some(res) = self.res.as_ref().map(uws::StoredResponse::get) else {
             bun_core::scoped_log!(
                 HTTPServerWritableLog,
                 "send: {} bytes (backpressure: {})",
@@ -1112,7 +1114,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             let end_len = self.end_len;
             let success = res.try_end(&self.buffer[base..], end_len, false);
             if success {
-                self.mark_response_ended(res);
+                self.mark_response_ended();
                 self.handle_wrote(end_len);
             } else if self.res.is_some() {
                 self.has_backpressure = true;
@@ -1131,7 +1133,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         // See `send_without_auto_flusher`.
         if self.requested_end {
             res.end(&self.buffer[base..], false);
-            self.mark_response_ended(res);
+            self.mark_response_ended();
         } else {
             self.has_backpressure = matches!(
                 res.write(&self.buffer[base..]),
@@ -1560,7 +1562,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             }
         } else if let Some(res) = self.any_res() {
             res.end(b"", false);
-            self.mark_response_ended(res);
+            self.mark_response_ended();
         }
 
         debug_assert!(self.ended_response);

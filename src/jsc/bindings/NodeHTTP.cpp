@@ -802,11 +802,11 @@ extern "C" void WebCore__FetchHeaders__toUWSResponse(WebCore::FetchHeaders* arg0
     }
 }
 
-extern "C" void WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade(WebCore::FetchHeaders* arg0, bool isSSL, void* arg1)
+extern "C" void WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade(WebCore::FetchHeaders* arg0, UWSResponseKind kind, void* arg1)
 {
-    if (isSSL) {
+    if (kind == UWSResponseKind::SSL) {
         writeFetchHeadersToUWSResponse<true>(*arg0, reinterpret_cast<uWS::HttpResponse<true>*>(arg1));
-    } else {
+    } else if (kind == UWSResponseKind::TCP) {
         writeFetchHeadersToUWSResponse<true>(*arg0, reinterpret_cast<uWS::HttpResponse<false>*>(arg1));
     }
 }

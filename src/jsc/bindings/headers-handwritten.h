@@ -76,7 +76,7 @@ enum class BunErrorKind : uint8_t {
     RangeError = 3,
 };
 
-/// Mirrors `ResponseKind` in src/uws/lib.rs.
+/// Mirrors `Kind` in src/uws_sys/Response.rs.
 enum class UWSResponseKind : int32_t {
     TCP = 0,
     SSL = 1,

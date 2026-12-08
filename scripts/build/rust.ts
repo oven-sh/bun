@@ -404,6 +404,8 @@ export function cargoBuildInvocation(cfg: Config): CargoInvocation {
   // loses some at-exit allocations it previously found (bun-info, bun-audit,
   // issue 30205), turning benign at-exit state into reported leaks.
   if (!cfg.asan) rustflags.push("-Zshare-generics=y");
+  // The release profile has crates at opt-level s and z.
+  else if (cfg.release) rustflags.push("-Zshare-generics=n");
   rustflags.push(...rustCpuTargetFlags(cfg));
   // `bun_core::build_options::ENABLE_ASAN = cfg!(bun_asan)` — must agree with
   // the C++ `ASAN_ENABLED` macro so Global::exit() picks the same libc exit

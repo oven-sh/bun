@@ -460,7 +460,10 @@ impl DispatchedRequest<'_> {
             js_request: jsc::Strong::create(self.to_js(), global),
             request: bun_ptr::BackRef::new(&self),
             ctx,
-            response: resp,
+            // SAFETY: `defer_request` checked that `resp` is open. While this `SavedRequest` is queued, the context
+            // drops it through `deferred_request` when the response aborts or ends. Code that removes it from the
+            // list uses the response only within the same tick.
+            response: unsafe { uws::StoredResponse::new(resp) },
         }
     }
 }
@@ -638,9 +641,6 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
     /// Invoke the user's route handler for a
     /// request that was deferred (bake bundle-then-serve flow).
-    ///
-    /// # Safety
-    /// `resp` must be the live response handle for the request being resumed.
     fn on_saved_request<const ARG_COUNT: usize>(
         &self,
         req: SavedRequestUnion<'_>,
@@ -712,7 +712,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     pub(crate) fn on_node_http_request(
         &self,
         req: &uws_sys::Request,
-        resp: &mut uws_sys::NewAppResponse<SSL>,
+        resp: &uws_sys::NewAppResponse<SSL>,
     ) {
         use bun_http_jsc::method_jsc::MethodJsc as _;
         use node_http_response::Flags as NhrFlags;
@@ -760,7 +760,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         // Computed once in `init()` (stable heap address) — just load it.
         let any_server_packed = self.any_server_packed;
 
-        let span = HandledRequest::begin(global, &req.into(), (&mut *resp).into(), SSL);
+        let span = HandledRequest::begin(global, &req.into(), resp.into(), SSL);
         let active = span.enter(global);
         let callback = active.adopt(callback);
         let mut creation = node_http_response::Creation {
@@ -782,7 +782,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 callback,
                 method_string,
                 req,
-                std::ptr::from_mut::<uws_sys::NewAppResponse<SSL>>(resp).cast(),
+                std::ptr::from_ref(resp).cast_mut().cast(),
                 &mut creation,
             )
         })
@@ -890,7 +890,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
         let nhr_flags = nhr.flags.get();
         if nhr_flags.contains(NhrFlags::ASKS_TO_LEAVE_HTTP | NhrFlags::SOCKET_CLOSED) {
-            nhr.span.end_after_hand_off(std::ptr::from_mut(resp).cast());
+            nhr.span.end_after_hand_off(std::ptr::from_ref(resp).cast());
         } else if nhr_flags.contains(NhrFlags::ASKS_TO_LEAVE_HTTP | NhrFlags::HOLDS)
             && (nhr.reader())
                 .is_some_and(|raw| raw.state().contains(uws::State::HTTP_NODE_PARSER_DETACHED))
@@ -1738,10 +1738,10 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         route_list_value
     }
 
-    fn on_404(&self, req: &uws_sys::Request, resp: &mut uws_sys::NewAppResponse<SSL>) {
+    fn on_404(&self, req: &uws_sys::Request, resp: &uws_sys::NewAppResponse<SSL>) {
         let mut span = AnyServer::from(core::ptr::from_ref(self)).begin_span(
             &req.into(),
-            (&mut *resp).into(),
+            resp.into(),
             core::ptr::null(),
         );
         span.set_status(404);
@@ -2907,7 +2907,7 @@ pub(crate) struct SavedRequest {
     /// What `js_request` wraps.
     pub(crate) request: bun_ptr::BackRef<crate::webcore::Request>,
     pub(crate) ctx: any_request_context::AnyRequestContextRef,
-    pub(crate) response: uws::AnyResponse,
+    pub(crate) response: uws::StoredResponse,
 }
 
 #[derive(Clone, Copy)]

@@ -80,15 +80,17 @@ impl ResponseRoot {
 }
 
 /// The response until it ends, aborts or upgrades, with the base ref: what keeps the context alive for uWS.
-pub(crate) struct AttachedResponse<T: AnyRefCounted>(JsCell<Option<(uws::AnyResponse, RefPtr<T>)>>);
+pub(crate) struct AttachedResponse<T: AnyRefCounted>(
+    JsCell<Option<(uws::StoredResponse, RefPtr<T>)>>,
+);
 
 impl<T: AnyRefCounted> AttachedResponse<T> {
-    pub(crate) fn get(&self) -> Option<uws::AnyResponse> {
-        self.0.get().as_ref().map(|(resp, _)| *resp)
+    pub(crate) fn get(&self) -> Option<uws::AnyResponse<'_>> {
+        self.0.get().as_ref().map(|(resp, _)| resp.get())
     }
 
     #[must_use = "dropping it releases the base ref"]
-    pub(crate) fn take(&self) -> Option<(uws::AnyResponse, RefPtr<T>)> {
+    pub(crate) fn take(&self) -> Option<(uws::StoredResponse, RefPtr<T>)> {
         self.0.take()
     }
 }
@@ -531,7 +533,6 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             Self::on_abort(self.as_ctx_ptr(), resp);
             return;
         }
-        // SAFETY: FFI handle valid while resp is Some
         resp.on_aborted(Self::on_close, self.as_ctx_ptr());
     }
 
@@ -954,7 +955,6 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         }
 
         let resp = self.resp.get().expect("infallible: resp bound");
-        // SAFETY: FFI handle, just checked Some
         let has_responded = resp.has_responded();
 
         // The status line is already committed (a direct stream's pull() threw
@@ -986,7 +986,6 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             return;
         }
 
-        // SAFETY: FFI handle
         if !resp.has_responded()
             && !self.flags.has_marked_pending()
             && self.deferred_error.get().is_none()
@@ -1099,7 +1098,6 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             self.render_metadata();
 
             let mut buffer = self.response_buf_owned.replace(Vec::new());
-            // SAFETY: FFI handle
             resp.write(&buffer);
             buffer.clear();
             self.response_buf_owned.set(buffer);
@@ -1113,7 +1111,6 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         if let Some(resp) = self.resp.get() {
             let _base_ref = self.detach_response();
             self.reclaim_promise_cell();
-            // SAFETY: FFI handle
             resp.end(data, close_connection);
             // end_request_streaming_and_drain() must run after the last
             // `resp` access: its drain_microtasks() can re-enter lsquic (H3)
@@ -1225,7 +1222,6 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         if let Some(resp) = self.resp.get() {
             let _base_ref = self.detach_response();
             self.reclaim_promise_cell();
-            // SAFETY: FFI handle
             resp.force_close();
             // end_request_streaming_and_drain() must run after the last
             // `resp` access: its drain_microtasks() can re-enter lsquic (H3)
@@ -1273,6 +1269,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
 
     /// SAFETY: once an HTTP/1 `req` is destroyed, either `detach_request` has run or `req()` is never called
     /// again, and no reference returned by `req()` is live.
+    /// The handler that received `resp` ends it, upgrades it or calls `to_async`.
     pub(crate) unsafe fn create(
         slot: HiveSlot<'_, Self, REQUEST_CONTEXT_POOL_CAPACITY>,
         server: &NewServer<SSL_ENABLED, DEBUG_MODE>,
@@ -1286,6 +1283,10 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         let root = slot.addr().as_ptr();
         // SAFETY: adopts the initial ref of the value written below. `from_raw` does not read the slot.
         let base_ref = unsafe { RefPtr::from_raw(root) };
+        // SAFETY: unchecked invariant of this type: code that ends, aborts or upgrades the response must clear the
+        // `resp` field. A sink that ends it with `end` or `try_end` sets `ended_response` instead. After `to_async`,
+        // a close invokes the abort handler, or the call that disabled that handler also ends the response.
+        let resp = unsafe { uws::StoredResponse::new(resp) };
         let this = slot.write(Self {
             root: Cell::new(root),
             resp: AttachedResponse(JsCell::new(Some((resp, base_ref)))),
@@ -1364,7 +1365,6 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         // Only the sink ends a response without `detach_response()`, and its
         // reaction does nothing once `resp` is gone, so end the request here.
         if MUX {
-            // SAFETY: FFI handle
             if resp.has_responded() {
                 // The sink can outlive this call; `resp` dies with the stream.
                 if let Some(sink) = this.sink_mut() {
@@ -1614,14 +1614,12 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         let write_offset: usize = write_offset_ as usize;
 
         let bytes = &bytes_[bytes_.len().min(write_offset)..];
-        // SAFETY: FFI handle
         if resp.try_end(bytes, bytes_.len(), self.should_close_connection()) {
             let _base_ref = self.detach_response();
             self.end_request_streaming_and_drain();
             true
         } else {
             self.flags.set_has_marked_pending(true);
-            // SAFETY: FFI handle
             resp.on_writable(Self::on_writable_bytes, self.as_ctx_ptr());
             true
         }
@@ -1639,7 +1637,6 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         let buffer = self.response_buf_owned.replace(Vec::new());
         let total_len = buffer.len();
         let bytes = &buffer[total_len.min(write_offset)..];
-        // SAFETY: FFI handle
         let done = resp.try_end(bytes, total_len, close_connection);
         if done {
             drop(buffer);
@@ -1648,7 +1645,6 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         } else {
             self.response_buf_owned.set(buffer);
             self.flags.set_has_marked_pending(true);
-            // SAFETY: FFI handle
             resp.on_writable(
                 Self::on_writable_complete_response_buffer,
                 self.as_ctx_ptr(),
@@ -1835,10 +1831,8 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
                 // A pipe or a device has no length to report.
                 return self.end_head_without_length();
             }
-            // SAFETY: FFI handle
             let close = resp.should_close_connection();
             let _base_ref = self.detach_response();
-            // SAFETY: FFI handle
             resp.end(b"", close);
             self.end_request_streaming_and_drain();
             return;
@@ -1869,7 +1863,9 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         let server = self.server();
         FileResponseStream::start(file_response_stream::StartOptions {
             fd: opened.map_or_else(|| file_response_stream::StreamFd::borrowed(fd), Into::into),
-            resp,
+            // SAFETY: the file stream is responsible for ending `resp`. An HTTP/1 socket is open (checked above).
+            // For HTTP/2 and HTTP/3, this relies on the rule documented on `AnyResponse`.
+            resp: unsafe { uws::StoredResponse::new(resp) },
             vm: bun_ptr::BackRef::new(server.vm()),
             file_type,
             pollable,
@@ -1997,7 +1993,12 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
 
         stream.value().ensure_still_alive();
 
-        let sink = AliasableBox::new(ResponseStream::<SSL_ENABLED>::new(resp, global_this));
+        let sink = AliasableBox::new(ResponseStream::<SSL_ENABLED>::new(
+            // SAFETY: `on_abort` and `detach_response` clear the sink's `res`, and its `is_done()` is true once
+            // the call in which the sink ends the response has returned.
+            unsafe { uws::StoredResponse::new(resp) },
+            global_this,
+        ));
         // SAFETY: just allocated, and `this.sink` only frees it.
         let response_stream = unsafe { &mut *sink.as_ptr() };
         this.sink.set(Some(sink));
@@ -2090,7 +2091,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
                 match promise.unwrap(global_this.vm(), jsc::PromiseUnwrapMode::MarkHandled) {
                     jsc::PromiseResult::Pending => {
                         stream_log!("promise still Pending");
-                        // The sink now owns a raw `resp` pointer and the pump
+                        // The sink now stores `resp` and the pump
                         // promise holds a ref on this context. Marking pending
                         // keeps `handle_reject` from ending the response out
                         // from under the sink while the stream is in flight.
@@ -2268,6 +2269,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
     #[must_use = "dropping it releases the base ref"]
     pub(crate) fn detach_response(&self) -> Option<RefPtr<Self>> {
         let (resp, base_ref) = self.resp.take()?;
+        let resp = resp.get();
         self.request_body_buf.set(Vec::new());
         // The sink writes through its own handle to the response.
         if let Some(sink) = self.sink_mut() {
@@ -2354,7 +2356,6 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
                     // A value that is not a length is not forwarded.
                     if let Some(len) = len {
                         this.render_metadata();
-                        // SAFETY: FFI handle
                         resp.write_header_int(b"content-length", len);
                         this.end_without_body(this.should_close_connection());
                         return;
@@ -2409,7 +2410,6 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
                 if !is_empty {
                     return this.end_head_without_length();
                 }
-                // SAFETY: FFI handle
                 resp.write_header_int(b"content-length", 0);
                 this.end_without_body(this.should_close_connection());
             }
@@ -2789,7 +2789,6 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         .render();
 
         if let Some(resp) = self.resp.get() {
-            // SAFETY: FFI handle
             resp.write(&bb);
         }
 
@@ -3058,12 +3057,10 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         // we can't do buffering ourselves here or it won't work
         // uSockets will append and manage the buffer
         // so any write will buffer if the write fails
-        // SAFETY: FFI handle
         match resp.write(chunk) {
             uws::WriteResult::WantMore(n) => WebCore::streams::Writable::Owned(n as BlobSizeType),
             uws::WriteResult::Backpressure(n) => {
                 this.flags.set_has_marked_pending(true);
-                // SAFETY: FFI handle
                 resp.on_writable(Self::on_writable_byte_stream, this.as_ctx_ptr());
                 WebCore::streams::Writable::Backpressure(n as BlobSizeType)
             }
@@ -3340,7 +3337,6 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
     #[inline]
     pub(crate) fn should_close_connection(&self) -> bool {
         if let Some(resp) = self.resp.get() {
-            // SAFETY: FFI handle
             return resp.should_close_connection();
         }
         false
@@ -3557,8 +3553,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             let resp = self.resp.get().expect("infallible: resp bound");
             // The status line is already written, so report the error and send the response
             // without that Set-Cookie header.
-            if let Err(err) = cookies.write(global_this, uws::ResponseKind::of(resp), resp.as_ptr())
-            {
+            if let Err(err) = cookies.write(global_this, resp) {
                 server
                     .vm()
                     .run_error_handler(global_this.take_exception(err), None);
@@ -3656,17 +3651,15 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
     fn do_write_headers(&self, headers: &mut FetchHeaders) {
         ctx_log!("writeHeaders");
         if let Some(resp) = self.resp.get() {
-            headers.to_uws_response(uws::ResponseKind::of(resp), resp.as_ptr());
+            headers.to_uws_response(resp);
         }
     }
 
     pub(crate) fn render_bytes(&self) {
         let Some(resp) = self.resp.get() else { return };
         let bytes: &[u8] = self.blob.get().slice();
-        // SAFETY: FFI handle
         if !resp.try_end(bytes, bytes.len(), self.should_close_connection()) {
             self.flags.set_has_marked_pending(true);
-            // SAFETY: FFI handle
             resp.on_writable(Self::on_writable_bytes, self.as_ctx_ptr());
             return;
         }
@@ -3877,7 +3870,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
     /// has set `ended_response`, after which `resp` may point at a freed
     /// `us_socket_t` (see `end_already_responded_stream`; the sink resumed it).
     #[inline]
-    fn live_resp(&self) -> Option<uws::AnyResponse> {
+    fn live_resp(&self) -> Option<uws::AnyResponse<'_>> {
         if let Some(sink) = self.sink.get() {
             // SAFETY: `sink` is owned by this context and freed in `handle_resolve_stream`/`deinit`.
             if unsafe { (*sink.as_ptr()).ended_response } {
@@ -4020,7 +4013,6 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         let resp = self.live_resp()?;
         // `AnyResponse::get_remote_socket_info` returns the uws_sys
         // variant; convert to the owned `bun_uws::SocketAddress`.
-        // SAFETY: FFI handle
         let info = resp.get_remote_socket_info()?;
         Some(uws::SocketAddress {
             ip: info.ip().to_vec().into_boxed_slice(),
@@ -4031,10 +4023,8 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
 
     pub(crate) fn set_timeout(&self, seconds: c_uint) -> bool {
         if let Some(resp) = self.live_resp() {
-            // SAFETY: FFI handle
             resp.timeout(seconds.min(255) as u8);
             if seconds == 0 {
-                // SAFETY: FFI handle
                 resp.clear_timeout();
             }
             return true;

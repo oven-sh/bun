@@ -43,7 +43,7 @@ use bun_resolver::fs::FileSystem;
 use bun_standalone_graph::StandaloneModuleGraph;
 use bun_sys as sys;
 use bun_url::URL;
-use bun_uws::{self as uws, ResponseKind, WebSocketUpgradeContext};
+use bun_uws::{self as uws, WebSocketUpgradeContext};
 use bun_uws_sys as uws_sys;
 use bun_uws_sys::app::WebSocketUpgrade;
 use bun_uws_sys::router::{Router, clear_routes, with_router};
@@ -1336,19 +1336,10 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             if options.headers.is_some() || cookies_to_write.is_some() {
                 resp.write_status(b"101 Switching Protocols");
                 if let Some(headers) = options.headers() {
-                    headers
-                        .to_uws_response_for_websocket_upgrade(SSL, resp.socket().cast::<c_void>());
+                    headers.to_uws_response_for_websocket_upgrade(resp);
                 }
                 if let Some(c) = &cookies_to_write
-                    && let Err(err) = c.write(
-                        global,
-                        if SSL {
-                            ResponseKind::Ssl
-                        } else {
-                            ResponseKind::Tcp
-                        },
-                        resp.socket().cast::<c_void>(),
-                    )
+                    && let Err(err) = c.write(global, resp)
                 {
                     upgraded = Err(err);
                     return;
@@ -1374,7 +1365,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 &self.config.get().websocket.as_ref().unwrap().handler,
                 options.data,
                 signal,
-                super::server_web_socket::Flags::default(),
+                super::server_web_socket::Flags::UNOPENED,
             )
             .payload_guard();
             options.data.ensure_still_alive();
@@ -1392,13 +1383,19 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             upgrader.span.end(false);
             drop(detached);
 
-            if !resp.upgrade(
-                ws.as_ptr(),
-                sec_websocket_key.slice(),
-                sec_websocket_protocol,
-                sec_websocket_extensions.slice(),
-                &upgrade_ctx,
-            ) {
+            // SAFETY: `upgrade_ctx` is the context that `set_routes` registered for this request's route. `ws` is
+            // rooted by `init` until `on_close` returns, then by the stack frame of any event that `Close` is nested
+            // in. The response is detached from `upgrader`, and `corked` does not access it after the upgrade.
+            let is_upgraded = unsafe {
+                resp.assert_http1::<SSL>().upgrade(
+                    ws.as_ptr().cast(),
+                    sec_websocket_key.slice(),
+                    sec_websocket_protocol,
+                    sec_websocket_extensions.slice(),
+                    &upgrade_ctx,
+                )
+            };
+            if !is_upgraded {
                 ws.discard_unopened();
                 return;
             }
@@ -1930,18 +1927,14 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
     /// Route handler for the HTTP/2 and HTTP/3 apps (`R` = `uws::H2::Response`
     /// or `uws::H3::Response`); both hand us the same decoded-header request.
-    pub(super) fn on_mux_request<R>(&self, req: &uws::H3::Request, resp: &mut R)
+    pub(super) fn on_mux_request<R>(&self, req: &uws::H3::Request, resp: &R)
     where
-        uws::AnyResponse: From<*mut R>,
+        for<'a> uws::AnyResponse<'a>: From<&'a R>,
     {
         if self.config.get().on_request.is_empty() {
             return Self::on_mux_404(self, req, resp);
         }
-        self.on_request::<true>(
-            req.into(),
-            uws::AnyResponse::from(std::ptr::from_mut(resp)),
-            None,
-        );
+        self.on_request::<true>(req.into(), resp.into(), None);
     }
 
     pub(super) fn upgrade_web_socket_user_route(
@@ -1975,11 +1968,11 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         self.on_request::<false>(req.into(), resp, Some(upgrade_ctx));
     }
 
-    pub(super) fn on_mux_404<R>(this: &Self, req: &uws::H3::Request, resp: &mut R)
+    pub(super) fn on_mux_404<R>(this: &Self, req: &uws::H3::Request, resp: &R)
     where
-        uws::AnyResponse: From<*mut R>,
+        for<'a> uws::AnyResponse<'a>: From<&'a R>,
     {
-        let resp = uws::AnyResponse::from(std::ptr::from_mut(resp));
+        let resp = uws::AnyResponse::from(resp);
         let mut span = super::AnyServer::from(std::ptr::from_ref(this)).begin_span(
             &req.into(),
             resp,
@@ -2004,7 +1997,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     pub(crate) fn on_bun_info_request(
         &self,
         req: &uws::Request,
-        resp: &mut uws_sys::NewAppResponse<SSL>,
+        resp: &uws_sys::NewAppResponse<SSL>,
     ) {
         bun_removable_features::removable_definition!(BunInfo, Self::on_bun_info_request);
         jsc::mark_binding!();
@@ -2186,6 +2179,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         // SAFETY: each caller wraps the returned `Request` in a `DispatchedRequest`, whose `Drop` calls
         // `detach_request`. Code that resets `Request::request_context` first removes the response from the context,
         // and every other path to `req()` starts by checking for a response. No reference from `req()` is stored.
+        // Each caller then calls `respond` and `to_async`, or `save`.
         let ctx = unsafe { ServerRequestContext::create(slot, self, req, resp, method) };
         let ctx_ptr = ctx.as_non_null();
         if let Some(upgrade_ctx) = upgrade_ctx {
@@ -2260,7 +2254,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     pub(super) fn on_chrome_dev_tools_json_request(
         &self,
         req: &uws::Request,
-        resp: &mut uws_sys::NewAppResponse<SSL>,
+        resp: &uws_sys::NewAppResponse<SSL>,
     ) {
         if cfg!(debug_assertions) {
             httplog!("{} - {}", BStr::new(req.method()), BStr::new(req.url()));

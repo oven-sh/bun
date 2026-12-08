@@ -442,7 +442,8 @@ impl Drop for DevServer {
             socket.release(self);
             socket.dev = ::core::ptr::null_mut();
             if let Some(websocket) = socket.underlying {
-                websocket.close();
+                // SAFETY: `on_open` stored this upgraded socket, and the `Close` event removes its entry from the map.
+                unsafe { bun_uws::AnyWebSocket::from_us_socket(websocket) }.close();
             }
         }
 

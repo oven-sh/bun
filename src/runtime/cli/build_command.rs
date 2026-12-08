@@ -301,6 +301,7 @@ impl BuildCommand {
             } else {
                 options::AllowUnresolved::All
             };
+        this_transpiler.options.alias = ctx.bundler_options.alias;
         this_transpiler.options.css_chunking = ctx.bundler_options.css_chunking;
         this_transpiler.options.min_chunk_size = ctx.bundler_options.min_chunk_size;
         this_transpiler.options.module_preload = ctx.bundler_options.module_preload;
@@ -464,13 +465,18 @@ impl BuildCommand {
         }
 
         let mut src_root_dir_buf = bun_paths::path_buffer_pool::get();
+        let root_entry_points = options::entry_points_after_alias(
+            ctx.bundler_options.alias,
+            None,
+            &this_transpiler.options.entry_points,
+        );
         let src_root_dir: &[u8] = 'brk1: {
             let path: &[u8] = 'brk2: {
                 if !ctx.bundler_options.root_dir.is_empty() {
                     break 'brk2 &ctx.bundler_options.root_dir;
                 }
 
-                options::default_root_dir(&this_transpiler.options.entry_points)
+                options::default_root_dir(&root_entry_points)
             };
 
             // `bun_sys::Dir` is the owning RAII

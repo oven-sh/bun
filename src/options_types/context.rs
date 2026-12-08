@@ -157,6 +157,8 @@ pub struct BundlerOptions {
     pub trim: crate::trim::TrimRequest,
     pub windows: bundle_enums::WindowsOptions,
     pub allow_unresolved: Option<Vec<Box<[u8]>>>,
+    /// `--alias`. The map lives for the process, and the bundler's options borrow it.
+    pub alias: Option<&'static crate::alias::AliasMap>,
 }
 
 impl Default for BundlerOptions {
@@ -221,6 +223,7 @@ impl Default for BundlerOptions {
             trim: Default::default(),
             windows: bundle_enums::WindowsOptions::default(),
             allow_unresolved: None,
+            alias: None,
         }
     }
 }

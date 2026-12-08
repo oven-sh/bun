@@ -51,6 +51,56 @@ pub fn default_root_dir(entry_points: &[Box<[u8]>]) -> &[u8] {
     }
 }
 
+/// What `alias` has for an entry point. esbuild's rule: an entry point that names a file is that file.
+pub fn alias_match_of_entry_point<'m, 'e>(
+    alias: &'m bun_options_types::AliasMap,
+    files: Option<&crate::bundle_v2::FileMap>,
+    entry_point: &'e [u8],
+) -> Option<bun_options_types::AliasMatch<'m, 'e>> {
+    let found = alias.find(entry_point)?;
+    if files.is_some_and(|files| files.contains(entry_point)) {
+        return None;
+    }
+    let on_disk = bun_paths::Path::resolve(&[Fs::FileSystem::get().top_level_dir(), entry_point]);
+    let kind = bun_sys::exists_at_type(bun_sys::Fd::cwd(), &on_disk);
+    (!matches!(kind, Ok(bun_sys::ExistsAtType::File))).then_some(found)
+}
+
+/// The entry points that `default_root_dir` reads: the root of an aliased one is where its substitution is.
+pub fn entry_points_after_alias<'e>(
+    alias: Option<&bun_options_types::AliasMap>,
+    files: Option<&crate::bundle_v2::FileMap>,
+    entry_points: &'e [Box<[u8]>],
+) -> Cow<'e, [Box<[u8]>]> {
+    let Some(alias) = alias else {
+        return Cow::Borrowed(entry_points);
+    };
+    let top_level_dir = Fs::FileSystem::get().top_level_dir();
+    let has_dir_on_disk = |path: &[u8]| {
+        let dir = bun_paths::dirname(path).unwrap_or(b".");
+        let on_disk = bun_paths::Path::resolve(&[top_level_dir, dir]);
+        let kind = bun_sys::exists_at_type(bun_sys::Fd::cwd(), &on_disk);
+        matches!(kind, Ok(bun_sys::ExistsAtType::Directory))
+    };
+    let mut aliased = Cow::Borrowed(entry_points);
+    for (index, entry_point) in entry_points.iter().enumerate() {
+        let Some(found) = alias_match_of_entry_point(alias, files, entry_point) else {
+            continue;
+        };
+        let substitution = [found.substitution, found.tail].concat();
+        let kind = bun_ast::ImportKind::EntryPointBuild;
+        let in_memory =
+            files.and_then(|files| files.key_in_dir(top_level_dir, &substitution, kind));
+        aliased.to_mut()[index] = match in_memory {
+            Some(key) => key.into(),
+            None if has_dir_on_disk(&substitution) => substitution.into(),
+            // A package has no directory of the project: the other entry points or the working directory give the root.
+            None => bun_paths::basename(&substitution).into(),
+        };
+    }
+    aliased
+}
+
 /// Compares the entry points as they are written, so it is not always a directory that holds them all.
 fn shared_root_dir<'a>(first: &'a [u8], rest: &'a [Box<[u8]>]) -> Option<&'a [u8]> {
     let all = || core::iter::once(first).chain(rest.iter().map(|it| &it[..]));
@@ -1347,6 +1397,9 @@ pub struct BundleOptions<'a> {
     /// that are actually imported. Also, any file with sideEffects: false
     /// in its package.json is automatically a barrel candidate.
     pub optimize_imports: Option<&'a StringSet>,
+
+    /// `alias`, `--alias`. `BundleV2` applies it, and the resolver does not have it: the runtime and macros resolve without it.
+    pub alias: Option<&'a bun_options_types::AliasMap>,
 }
 
 // B-3 UNIFIED: was a local dup of `bun_options_types::bundle_enums::ForceNodeEnv`
@@ -1526,6 +1579,7 @@ impl<'a> BundleOptions<'a> {
             force_node_env: self.force_node_env,
             ignore_module_resolution_errors: self.ignore_module_resolution_errors,
             optimize_imports: self.optimize_imports,
+            alias: self.alias,
         }
     }
 
@@ -1753,6 +1807,7 @@ impl<'a> BundleOptions<'a> {
             force_node_env: ForceNodeEnv::Unspecified,
             ignore_module_resolution_errors: false,
             optimize_imports: None,
+            alias: None,
         };
 
         {

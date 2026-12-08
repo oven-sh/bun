@@ -6353,7 +6353,7 @@ describe.concurrent("bundler", () => {
         import "@scope/prefix-foo"
       `,
       "/nested3/index.js": `import "pkg3"`,
-      "/nested3/node_modules/alias3/index.js": `test failure`,
+      "/nested3/node_modules/alias3/index.js": `console.log("test failure")`,
       "/node_modules/alias1/index.js": `console.log(1)`,
       "/node_modules/alias2/foo.js": `console.log(2)`,
       "/node_modules/alias3/index.js": `console.log(3)`,
@@ -6372,12 +6372,15 @@ describe.concurrent("bundler", () => {
       "pkg3": "alias3",
       "@scope/pkg4": "alias4",
       "@scope/pkg5": "alias5",
-      "@abs-path/pkg6": `/alias6/dir`,
-      "@abs-path/pkg7": `/alias7/dir`,
-      "@scope-only": "/alias8/dir",
-      "slash": "/alias9/some/file.js",
+      "@abs-path/pkg6": `{{root}}/alias6/dir`,
+      "@abs-path/pkg7": `{{root}}/alias7/dir`,
+      "@scope-only": "{{root}}/alias8/dir",
+      "slash": "{{root}}/alias9/some/file.js",
       "prefix": "alias10",
       "@scope/prefix": "alias11",
+    },
+    run: {
+      stdout: "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11",
     },
   });
   itBundled("default/PackageAliasMatchLongest", {
@@ -6395,6 +6398,19 @@ describe.concurrent("bundler", () => {
       pkg: "alias/pkg",
       "pkg/foo": "alias/pkg_foo",
       "pkg/foo/bar": "alias/pkg_foo_bar",
+    },
+    // esbuild's own test marks the package "alias" as external and compares the printed paths.
+    external: ["alias"],
+    onAfterBundle(api) {
+      const imports = [...api.readFile("/out.js").matchAll(/^import ?"(.*)";$/gm)].map(match => match[1]);
+      expect(imports).toEqual([
+        "alias/pkg",
+        "alias/pkg_foo",
+        "alias/pkg_foo_bar",
+        "alias/pkg_foo_bar/baz",
+        "alias/pkg/bar/baz",
+        "alias/pkg/baz",
+      ]);
     },
   });
   // itBundled("default/ErrorsForAssertTypeJSON", {

@@ -107,13 +107,16 @@ ExceptionOr<Ref<Cookie>> Cookie::parse(StringView cookieString)
             // RFC 6265 5.2: each attribute is recorded independently, last occurrence wins.
             // Max-Age's precedence over Expires (5.3) governs the computed expiry time, so it
             // must not drop the Expires attribute, and must not depend on attribute order.
+            // RFC 6265bis 5.6 records every Domain, Path and SameSite, so one with an unusable
+            // value still replaces an earlier one and selects the default. Only an unparseable
+            // Expires or Max-Age is ignored.
             if (attributeName == "domain"_s) {
                 if (!attributeValue.isEmpty()) {
                     domain = attributeValue.convertToASCIILowercase();
+                } else {
+                    domain = String();
                 }
             } else if (attributeName == "path"_s) {
-                // 5.2.4: unlike an empty Domain or a bad Expires, which are ignored, an empty or
-                // relative Path still counts and selects the default-path.
                 if (!attributeValue.isEmpty() && attributeValue.startsWith('/'))
                     path = attributeValue;
                 else
@@ -143,8 +146,6 @@ ExceptionOr<Ref<Cookie>> Cookie::parse(StringView cookieString)
             } else if (attributeName == "partitioned"_s) {
                 partitioned = true;
             } else if (attributeName == "samesite"_s) {
-                // RFC 6265bis 5.6.7: an unknown or empty value records "Default" enforcement (Lax
-                // here) rather than being ignored, so it still overrides an earlier SameSite.
                 if (WTF::equalIgnoringASCIICase(attributeValue, "strict"_s))
                     sameSite = CookieSameSite::Strict;
                 else if (WTF::equalIgnoringASCIICase(attributeValue, "none"_s))

@@ -6,9 +6,12 @@ import { join } from "node:path";
 import { spawned, unsupported } from "../aot/harness/commands";
 import { canTrim, featureNamed, getMappedSegments, model, tempDirForAotBuilds } from "./compile-trim-features";
 
-// An AOT-compiled program never runs the CLI or the JIT, so --aot removes the code that only those two need.
+// An AOT-compiled program never runs the CLI or the JIT, so --aot removes the code that only those two need. Decimal goes with them, unless
+// the build has its option.
 const removedByAot = new Set(
-  model.features.filter(each => each.enteredFrom === "command-line" || each.name === "JIT").map(each => each.index),
+  model.features
+    .filter(each => each.enteredFrom === "command-line" || each.name === "JIT" || each.name === "Decimal")
+    .map(each => each.index),
 );
 
 function measureFeature(name: string) {
@@ -124,6 +127,12 @@ describe.skipIf(!canTrim)("bun build --compile --aot", () => {
     const { totalBytes, removedBytes } = measureFeature(feature);
     expect(totalBytes).toBeGreaterThan(0);
     expect(removedBytes / totalBytes).toBeGreaterThanOrEqual(minimumShare);
+  });
+
+  test("removes the run time of Decimal", () => {
+    const { removedBytes } = measureFeature("Decimal");
+    console.log("with Decimal go", removedBytes, "bytes");
+    expect(removedBytes).toBeGreaterThan(20_000);
   });
 
   test.skipIf(!isGlibc || process.arch !== "x64")("the compiler takes no more bytes of Bun than it did", () => {

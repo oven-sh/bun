@@ -1,14 +1,15 @@
 // The tests of Decimal that build executables. By the name of this file, CI builds a few at a time, and with the Bun that
 // has no debug information (buildsManyExecutables in scripts/runner.node.ts).
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isMacOS, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { isHardened, locksEnvironment } from "../aot/hardened";
 import { unsupported } from "../aot/harness/compiler";
 import { raiseDefaultTimeout } from "../aot/harness/default-timeout";
 import "../aot/harness/real-executables";
-import { canTrim, getMappedSegments } from "./compile-trim-features";
+import { readRemovedFeatures, sayFeaturesAreRemoved } from "../aot/trimmed-against-whole/removed-features";
+import { canTrim, getMappedSegments, model } from "./compile-trim-features";
 
 raiseDefaultTimeout(120_000);
 
@@ -51,6 +52,9 @@ async function runCompiled(sources: Record<string, string>, variables: typeof of
   await compile(["--aot"], String(dir), variables, entry);
   return await spawn([path.join(String(dir), executable)], String(dir), off);
 }
+
+const featureOfDecimal = model.features.find(feature => feature.name === "Decimal")!.index;
+const lacksDecimal = (cwd: string) => readRemovedFeatures(path.join(cwd, executable))!.includes(featureOfDecimal);
 
 describe.concurrent("an executable", () => {
   test("has Decimal without the variable", async () => {
@@ -245,6 +249,73 @@ describe.concurrent("an executable", () => {
     const result = await compileAndRun(["--aot", "--trim"], { "main.js": `console.log(${expression});` }, env);
     expect(result).toEqual({ stdout: "1.234,5\n", stderr: "", exitCode: 0 });
   });
+
+  // The compiler does not see the name. What follows asks whether a value is a Decimal, and enters its code if it is.
+  const asksForDecimals = {
+    "main.js": `
+      const D = eval("globalThis.Decimal");
+      const value = D ? new D("15") : new (class { valueOf() { return 15; } })();
+      const texts = [Number(value), BigInt(value), new Intl.NumberFormat("en").format(value)];
+      texts.push(new Intl.PluralRules("en").selectRange(value, value), Bun.deepEquals(value, value));
+      texts.push(Bun.inspect(value).length, require("node:util").inspect(value));
+      texts.push(require("node:vm").runInNewContext("typeof Decimal"), Bun.generateHeapSnapshot().type);
+      try { texts.push(eval("1m")); } catch (error) { texts.push(error.name); }
+      Bun.gc(true);
+      console.log(texts.join());
+    `,
+  };
+  const ofDecimal = (literal: string) => `15,15,15,other,true,13,[Decimal: 15],function,Inspector,${literal}\n`;
+  const ofObject = "15,15,15,other,true,35,{},undefined,Inspector,SyntaxError\n";
+
+  test.skipIf(!canTrim || locksEnvironment).concurrent.each(
+    (
+      [
+        [["--aot"], "without", false, off, ofObject],
+        [["--aot", "--trim"], "without", false, off, ofObject],
+        [["--aot"], "with", true, env, ofDecimal("SyntaxError")],
+        [["--aot", "--trim"], "with", true, env, ofDecimal("SyntaxError")],
+        [["--trim"], "without", true, off, ofDecimal("1")],
+        [["--trim-without=JIT"], "without", true, off, ofDecimal("1")],
+      ] as const
+    ).filter(([flags]) => !unsupported || flags[0] !== "--aot"),
+  )("%j %s the variable has the code of Decimal: %p", async (flags, _, hasCode, variables, stdout) => {
+    using dir = tempDir("decimal-executable", asksForDecimals);
+    await compile([...flags], String(dir), variables);
+    expect(lacksDecimal(String(dir))).toBe(!hasCode);
+    if (isMacOS && hasCode && flags[0] !== "--trim") return;
+    const result = await spawn([path.join(String(dir), executable)], String(dir), literals);
+    expect(result).toEqual({ stdout, stderr: "", exitCode: 0 });
+  });
+
+  test.skipIf(isHardened || (canTrim ? !!unsupported || isMacOS : !isLinux))(
+    "that is written onto one without the code of Decimal refuses the variable",
+    async () => {
+      const sources = { "main.js": `console.log(typeof Decimal);` };
+      using dir = tempDir("decimal-executable", { ...sources, base: sources });
+      const [cwd, base] = [String(dir), path.join(String(dir), "base")];
+      const program = path.join(cwd, executable);
+      const onBase = canTrim ? ["--compile-executable-path", path.join(base, executable)] : [];
+      const refused = {
+        stdout: "",
+        stderr: expect.stringContaining("doesn't include Decimal, and BUN_JSC_useDecimal was set"),
+        exitCode: 1,
+      };
+      if (canTrim) await compile(["--aot"], base, off);
+      const [, ...others] = await Promise.all([
+        compile(onBase, cwd, env),
+        ...(canTrim
+          ? [compileAndRun(["--aot", ...onBase], sources, env), compileAndRun(onBase, sources, off, env)]
+          : []),
+      ]);
+      if (!canTrim) sayFeaturesAreRemoved(program, [featureOfDecimal]);
+      for (const result of [await spawn([program], cwd, off), ...others]) expect(result).toEqual(refused);
+      expect(await spawn([program], cwd, { ...off, BUN_JSC_useDecimal: "0" })).toEqual({
+        stdout: "undefined\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+  );
 
   /** By how much the first program is larger than the second, which is only measured. */
   async function trimmedExcess(source: string, yardstick: string, variables: typeof off) {

@@ -1,7 +1,7 @@
 #pragma once
 
 #include <JavaScriptCore/DecimalObject.h>
-#include <JavaScriptCore/DecimalPrototype.h>
+#include <JavaScriptCore/JSGlobalObject.h>
 
 // A Decimal is a plain ObjectType with its value in an internal slot, so whatever walks properties takes it for {}.
 
@@ -12,9 +12,12 @@ inline bool isDecimal(JSC::JSValue value)
     return JSC::DecimalObject::tryCast(value);
 }
 
+// Not by its ClassInfo, which would keep the methods in every executable.
 inline bool isPrototypeOfDecimal(JSC::JSObject* object)
 {
-    return object->inherits<JSC::DecimalPrototype>();
+    auto* realm = object->structure()->realm();
+    auto* structure = realm ? realm->decimalStructureConcurrently() : nullptr;
+    return structure && structure->storedPrototype() == object;
 }
 
 // Both have to be Decimals. NaN is itself, and 0 and -0 differ.

@@ -14,14 +14,12 @@
 #include <string.h>
 // clang-format on
 
-extern "C" size_t Bun__formatIpAddress(char (&buffer)[64], bool is_ipv6);
-
 using uWS::H3App;
 using uWS::Http3Request;
 using uWS::Http3Response;
 using uWS::Http3ResponseData;
 
-static inline std::string_view sv(const char* p, size_t n) { return p ? std::string_view { p, n } : std::string_view {}; }
+static inline std::string_view sv(const us_iovec_t* bytes) { return { (const char*)bytes->iov_base, bytes->iov_len }; }
 
 extern "C" {
 
@@ -74,11 +72,11 @@ void uws_h3_listen_socket_close(us_quic_udp_t* ls) { us_quic_listen_socket_close
 
 int uws_h3_res_state(uws_h3_res_t* res) { return ((Http3Response*)res)->getHttpResponseData()->state; }
 
-void uws_h3_res_end(uws_h3_res_t* res, const char* data, size_t length, bool close_connection)
+void uws_h3_res_end(uws_h3_res_t* res, const us_iovec_t* data, bool close_connection)
 {
     Http3Response* r = (Http3Response*)res;
     r->clearOnWritableAndAborted();
-    r->end(sv(data, length), close_connection);
+    r->end(sv(data), close_connection);
 }
 
 void uws_h3_res_end_stream(uws_h3_res_t* res, bool close_connection)
@@ -95,9 +93,9 @@ void uws_h3_res_force_close(uws_h3_res_t* res)
     us_quic_stream_reset((us_quic_stream_t*)res, US_QUIC_H3_INTERNAL_ERROR);
 }
 
-bool uws_h3_res_try_end(uws_h3_res_t* res, const char* bytes, size_t len, size_t total_len, bool close)
+bool uws_h3_res_try_end(uws_h3_res_t* res, const us_iovec_t* bytes, size_t total_len, bool close)
 {
-    return ((Http3Response*)res)->tryEnd(sv(bytes, len), total_len, close).first;
+    return ((Http3Response*)res)->tryEnd(sv(bytes), total_len, close).first;
 }
 
 bool uws_h3_res_accept_request_body(uws_h3_res_t* res) { return ((Http3Response*)res)->acceptRequestBody(); }
@@ -112,30 +110,26 @@ void uws_h3_res_end_without_body(uws_h3_res_t* res)
 void uws_h3_res_pause(uws_h3_res_t* res) { ((Http3Response*)res)->pause(); }
 void uws_h3_res_resume(uws_h3_res_t* res) { ((Http3Response*)res)->resume(); }
 
-void uws_h3_res_write_status(uws_h3_res_t* res, const char* status, size_t length)
+void uws_h3_res_write_status(uws_h3_res_t* res, const us_iovec_t* status)
 {
-    ((Http3Response*)res)->writeStatus(sv(status, length));
+    ((Http3Response*)res)->writeStatus(sv(status));
 }
 
-void uws_h3_res_write_header(uws_h3_res_t* res, const char* key, size_t key_len,
-    const char* value, size_t value_len)
+void uws_h3_res_write_header(uws_h3_res_t* res, const us_iovec_t* key, const us_iovec_t* value)
 {
-    ((Http3Response*)res)->writeHeader(sv(key, key_len), sv(value, value_len));
+    ((Http3Response*)res)->writeHeader(sv(key), sv(value));
 }
 
-void uws_h3_res_write_header_int(uws_h3_res_t* res, const char* key, size_t key_len, uint64_t value)
+void uws_h3_res_write_header_int(uws_h3_res_t* res, const us_iovec_t* key, uint64_t value)
 {
-    ((Http3Response*)res)->writeHeader(sv(key, key_len), value);
+    ((Http3Response*)res)->writeHeader(sv(key), value);
 }
 
 void uws_h3_res_flush_headers(uws_h3_res_t* res, bool) { ((Http3Response*)res)->flushHeaders(); }
 
-bool uws_h3_res_write(uws_h3_res_t* res, const char* data, size_t* length)
+bool uws_h3_res_write(uws_h3_res_t* res, const us_iovec_t* data, size_t* written)
 {
-    size_t written = 0;
-    bool ok = ((Http3Response*)res)->write(sv(data, *length), &written);
-    *length = written;
-    return ok;
+    return ((Http3Response*)res)->write(sv(data), written);
 }
 
 bool uws_h3_res_has_responded(uws_h3_res_t* res) { return ((Http3Response*)res)->hasResponded(); }
@@ -178,27 +172,14 @@ void uws_h3_res_cork(uws_h3_res_t* res, void* ctx, void (*corker)(void*))
     ((Http3Response*)res)->cork([ctx, corker]() { corker(ctx); });
 }
 
-uint64_t uws_h3_res_get_remote_address_info(uws_h3_res_t* res, const char** dest, int* port, bool* is_ipv6)
+int uws_h3_res_get_remote_address_info(uws_h3_res_t* res, char (&ip)[16], uint16_t* port)
 {
-    /* Mirror uws_res_get_remote_address_info: the caller gets text, not raw in_addr bytes. */
-    static thread_local char b[64];
-    int len = 0, ipv6 = 0;
     us_quic_socket_t* qs = us_quic_stream_socket((us_quic_stream_t*)res);
-    if (!qs) {
-        *dest = b;
-        *port = 0;
-        *is_ipv6 = false;
-        return 0;
-    }
-    us_quic_socket_remote_address(qs, b, &len, port, &ipv6);
-    if (len == 0) {
-        *dest = b;
-        *is_ipv6 = false;
-        return 0;
-    }
-    *dest = b;
-    *is_ipv6 = len != 4;
-    return Bun__formatIpAddress(b, *is_ipv6);
+    if (!qs) return 0;
+    int len, wide_port, ipv6;
+    us_quic_socket_remote_address(qs, ip, &len, &wide_port, &ipv6);
+    *port = wide_port;
+    return len;
 }
 
 /* ───── request ───── */
@@ -226,7 +207,7 @@ uint64_t uws_h3_req_get_content_length(uws_h3_req_t* req) { return ((Http3Reques
 
 void uws_h3_req_get_header(uws_h3_req_t* req, const us_iovec_t* lower, us_iovec_t* dest)
 {
-    ffi_sv(((Http3Request*)req)->getHeader(sv((const char*)lower->iov_base, lower->iov_len)), dest);
+    ffi_sv(((Http3Request*)req)->getHeader(sv(lower)), dest);
 }
 
 #pragma clang attribute pop
@@ -237,7 +218,7 @@ void uws_h3_app_route(uws_h3_app_t* app, uws_route_kind_t kind, const us_iovec_t
     uWS::MoveOnlyFunction<void(Http3Response*, Http3Request*)> route = [handler, user_data](auto* res, auto* req) {
         handler((uws_h3_res_t*)res, (uws_h3_req_t*)req, user_data);
     };
-    uws_add_route((H3App*)app, kind, sv((const char*)pattern->iov_base, pattern->iov_len), std::move(route));
+    uws_add_route((H3App*)app, kind, sv(pattern), std::move(route));
 }
 
 } // extern "C"

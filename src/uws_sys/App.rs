@@ -1,11 +1,11 @@
 use core::ffi::{c_int, c_void};
 use core::marker::PhantomData;
+use core::pin::Pin;
 use core::ptr::{self, NonNull};
 
 use bun_boringssl_sys::OwnedSslCtx;
 use bun_core::CStrRef;
 use bun_http_types::Method::Method;
-use bun_ptr::AliasableBox;
 
 use crate::response::Response;
 use crate::router::sealed::{Clear, Sealed};
@@ -13,7 +13,7 @@ use crate::router::{RouteKind, Router, Routes};
 use crate::web_socket::{WebSocketHandler, WebSockets, prepare_upgrade};
 use crate::{
     LIBUS_SOCKET_DESCRIPTOR, OwnedListenSocket, Request, SslCtx, UsIoVec, WebSocketBehavior,
-    WebSocketUpgradeContext, h2, thunk, us_socket_t, uws_res,
+    WebSocketUpgradeContext, h2, thunk, us_socket_t,
 };
 
 // This file provides Rust bindings for the uWebSockets App class.
@@ -50,7 +50,7 @@ use crate::{
 /// Owns a `uWS::TemplatedApp<SSL>`.
 pub struct App<const SSL: bool> {
     raw: NonNull<uws_app_s>,
-    web_sockets: AliasableBox<WebSockets>,
+    web_sockets: Pin<Box<WebSockets>>,
     http2: Option<h2::OwnedApp>,
 }
 
@@ -77,9 +77,9 @@ impl<const SSL: bool> AppBuilder<SSL> {
     /// `ctx` is what every accepted socket starts from, verify mode included. `Some` exactly when `SSL`.
     pub fn new(ctx: Option<&SslCtx>) -> Self {
         assert!(SSL == ctx.is_some());
-        let web_sockets = AliasableBox::new(WebSockets::default());
+        let web_sockets = WebSockets::new();
         // SAFETY: `web_sockets` is dropped after `App::drop` has destroyed the C++ app.
-        let app = unsafe { c::uws_create_app(ctx, web_sockets.as_ptr().cast()) };
+        let app = unsafe { c::uws_create_app(ctx, (&raw const *web_sockets).cast()) };
         Self(App {
             raw: NonNull::new(app).expect("`new` does not return null"),
             web_sockets,
@@ -268,17 +268,19 @@ impl<const SSL: bool> Clear for Router<'_, App<SSL>> {
 impl<const SSL: bool> Sealed for Router<'_, App<SSL>> {}
 impl<'r, const SSL: bool> Routes<'r> for Router<'r, App<SSL>> {
     type Request = Request;
-    type Response<'a> = &'a mut Response<SSL>;
+    type Response<'a> = &'a Response<SSL>;
 
     fn route_raw<U, H>(self, method: Option<Method>, pattern: &[u8], data: *mut U, _handler: H)
     where
-        H: Fn(*mut U, &Request, &mut Response<SSL>) + Copy + 'static,
+        H: Fn(*mut U, &Request, &Response<SSL>) + Copy + 'static,
     {
-        extern "C" fn cb<U, H, const SSL: bool>(res: &mut uws_res, req: &Request, data: *mut c_void)
+        extern "C" fn cb<U, H, const SSL: bool>(res: &us_socket_t, req: &Request, data: *mut c_void)
         where
-            H: Fn(*mut U, &Request, &mut Response<SSL>) + Copy + 'static,
+            H: Fn(*mut U, &Request, &Response<SSL>) + Copy + 'static,
         {
-            thunk::zst::<H>()(data.cast(), req, Response::from_raw(res))
+            // SAFETY: `cb` is only registered on an `App<SSL>`, so `res` is a `Response<SSL>`.
+            let res = unsafe { &*ptr::from_ref(res).cast() };
+            thunk::zst::<H>()(data.cast(), req, res)
         }
         self.method(method, pattern, cb::<U, H, SSL>, data.cast())
     }
@@ -359,8 +361,7 @@ impl<'r, const SSL: bool> Router<'r, App<SSL>> {
     // directly.
 }
 
-pub type WebSocketUpgrade<'a, const SSL: bool> =
-    (&'a mut Response<SSL>, &'a WebSocketUpgradeContext);
+pub type WebSocketUpgrade<'a, const SSL: bool> = (&'a Response<SSL>, &'a WebSocketUpgradeContext);
 
 /// Routes WebSocket handshakes. Each is a GET, so `method` is ignored.
 #[derive(Clone, Copy)]
@@ -380,7 +381,7 @@ impl<'r, const SSL: bool> Routes<'r> for WebSocketRouter<'r, SSL> {
     {
         extern "C" fn cb<U, H, const SSL: bool>(
             data: *mut c_void,
-            res: &mut uws_res,
+            res: &us_socket_t,
             req: &Request,
             context: *const c_void,
         ) where
@@ -389,7 +390,9 @@ impl<'r, const SSL: bool> Routes<'r> for WebSocketRouter<'r, SSL> {
             if prepare_upgrade(req) {
                 // SAFETY: `context` comes from `for_web_sockets`, and lives as long as the app.
                 let context = unsafe { &*context.cast() };
-                thunk::zst::<H>()(data.cast(), req, (Response::from_raw(res), context))
+                // SAFETY: `cb` is only registered on an `App<SSL>`, so `res` is a `Response<SSL>`.
+                let res = unsafe { &*ptr::from_ref(res).cast() };
+                thunk::zst::<H>()(data.cast(), req, (res, context))
             }
         }
         self.ws(pattern, cb::<U, H, SSL>, data.cast())
@@ -418,9 +421,9 @@ type uws_app_t = uws_app_s;
 mod c {
     use super::*;
 
-    pub(super) type uws_method_handler = extern "C" fn(&mut uws_res, &Request, *mut c_void);
+    pub(super) type uws_method_handler = extern "C" fn(&us_socket_t, &Request, *mut c_void);
     pub(super) type uws_websocket_upgrade_handler =
-        extern "C" fn(*mut c_void, &mut uws_res, &Request, *const c_void);
+        extern "C" fn(*mut c_void, &us_socket_t, &Request, *const c_void);
     pub(super) type uws_filter_handler = extern "C" fn(*mut us_socket_t, i32, *mut c_void);
 
     unsafe extern "C" {

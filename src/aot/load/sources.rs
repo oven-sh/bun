@@ -97,6 +97,8 @@ pub(crate) struct ParsedSource {
     pub refused_at: Option<(Loader, Location)>,
     pub said_where_type_is_written: Option<LoadMessages>,
     pub is_language_assumed: bool,
+    /// The function of a bundle in the commonjs format has the parameter for `import.meta`: `Body::names_import_meta`.
+    pub is_passed_import_meta: bool,
     pub builtins: ResolvedBuiltins,
     pub library_modules_named_in_text_left_to_run_time: Vec<RuntimeModule>,
     pub manual_mocks: Vec<Vec<u8>>,
@@ -120,6 +122,7 @@ impl ParsedSource {
             refused_at: None,
             said_where_type_is_written: None,
             is_language_assumed: false,
+            is_passed_import_meta: false,
             builtins: ResolvedBuiltins::default(),
             library_modules_named_in_text_left_to_run_time: Vec::new(),
             manual_mocks: Vec::new(),

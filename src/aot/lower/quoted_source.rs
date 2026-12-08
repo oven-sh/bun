@@ -18,6 +18,7 @@ use std::cell::Cell;
 use super::expression::is_link_in_brackets;
 use super::{FileLowering, FunctionLowering};
 use crate::ir::generated::QuotedSource;
+use crate::load::bundled_commonjs::written_import_meta;
 use crate::load::hoisted_mocks::is_namespace_of_hoisted_import;
 use crate::load::objects_created_below::{is_created_below, written_name_of_prototype};
 use crate::load::test_runner_names::{skip_to_written_use, written_name_of_local};
@@ -890,7 +891,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 whole(self)
             }
             ExprKind::ImportMeta => {
-                self.word(b"import.meta");
+                self.word(written_import_meta(hir, expression));
                 whole(self)
             }
             ExprKind::NewTarget(_) => {

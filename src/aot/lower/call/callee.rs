@@ -11,6 +11,7 @@ use super::Callee;
 use crate::builtins::Resolved;
 use crate::builtins::id::BuiltinId;
 use crate::ir::{BlockId, StringId, ValueId};
+use crate::load::bundled_commonjs::written_import_meta;
 use crate::load::test_runner_names::skip_to_written_use;
 use crate::lower::commonjs::BodyForm;
 use crate::lower::expression::is_link_in_brackets;
@@ -390,7 +391,7 @@ impl FileLowering<'_, '_, '_, '_> {
             ExprKind::Ident(name) => self.append_identifier(inner, name, path),
             ExprKind::This => path.extend_from_slice(b"this"),
             ExprKind::Super => path.extend_from_slice(b"super"),
-            ExprKind::ImportMeta => path.extend_from_slice(b"import.meta"),
+            ExprKind::ImportMeta => path.extend_from_slice(written_import_meta(hir, inner)),
             ExprKind::Await(mut awaited) => {
                 path.extend_from_slice(b"(await ");
                 while let ExprKind::Await(next) = hir[self.skip_type_syntax(awaited)].kind {

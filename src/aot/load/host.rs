@@ -322,6 +322,18 @@ fn is_javascript_too(typescript_options: &CompileParseOptions<'_>, text: &[u8]) 
         && diagnostics.all(|it| it.class != hir::DiagnosticClass::EarlyError)
 }
 
+/// `bun build --format=cjs --target=bun` prints `import.meta` as this parameter of the function and lets no
+/// binding of the chunk have the name.
+fn read_wrapper_parameter_as_import_meta(hir: &mut File<'_>, atoms: &Interner<'_>) {
+    let parameter = atoms.intern(bun_ast::E::ImportMeta::CJS_WRAPPER_ARG);
+    for expression in hir.exprs.iter_mut() {
+        if matches!(expression.kind, ExprKind::Ident(name) if name == parameter) {
+            expression.kind = ExprKind::ImportMeta;
+            hir.rare_syntax |= hir::rare::IMPORT_META;
+        }
+    }
+}
+
 fn find_tail_of_bundled_function(
     options: &CompileParseOptions<'_>,
     text: &[u8],
@@ -1916,7 +1928,7 @@ impl CodeHost for LoadHost<'_> {
             true => blank_commonjs_wrapper(text),
             false => None,
         };
-        let parsed_text = body_of_bundle.as_deref().unwrap_or(text);
+        let parsed_text = body_of_bundle.as_ref().map_or(text, |body| &body.text);
         let mut hir = parse_for_compile(arena, &compile_options, parsed_text, atoms);
         // A last line that begins with `//` may be a comment or the rest of a template, so then the parser finds the end.
         if is_bundled_commonjs
@@ -1924,10 +1936,16 @@ impl CodeHost for LoadHost<'_> {
             && let Some(tail) = find_tail_of_bundled_function(&compile_options, text)
             && let Some(body) = blank_commonjs_wrapper_with_tail(text, tail)
         {
-            hir = parse_for_compile(arena, &compile_options, &body, atoms);
+            hir = parse_for_compile(arena, &compile_options, &body.text, atoms);
             body_of_bundle = Some(body);
         }
-        let parsed_text = body_of_bundle.as_deref().unwrap_or(text);
+        let is_passed_import_meta = body_of_bundle
+            .as_ref()
+            .is_some_and(|body| body.names_import_meta);
+        if is_passed_import_meta {
+            read_wrapper_parameter_as_import_meta(&mut hir, atoms);
+        }
+        let parsed_text = body_of_bundle.as_ref().map_or(text, |body| &body.text);
         let is_entry_text = self.plugins.loader_of_entry_text(path).is_some();
         let is_language_assumed = is_entry_text
             || (matches!(served_by, ServedBy::Disk)
@@ -1969,6 +1987,7 @@ impl CodeHost for LoadHost<'_> {
             payload: Some(Box::new(ParsedSource {
                 plugin_module,
                 file_with_query: self.file_with_query(path),
+                is_passed_import_meta: is_passed_import_meta && parse_failure.is_none(),
                 parse_failure,
                 is_language_assumed,
                 byte_count: text.len(),

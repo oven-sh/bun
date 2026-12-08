@@ -366,10 +366,17 @@ function dialHelper(client: string) {
     }
     // A listener on \`address\` plus take(port) on the same port of another address.
     // Another process can own the number there, so take a new port on a clash.
-    async function listenWith(address, take) {
+    // Linux hands out a port that is free for a moment, and lets a listener in beside a hold: with
+    // \`staysHeld\` the port is still taken when the listener stops.
+    async function listenWith(address, take, staysHeld) {
       for (let i = 0; ; i++) {
-        const server = listen(address);
+        let server = listen(address);
         try {
+          if (staysHeld) {
+            server.stop();
+            await hold(address, server.port);
+            server = listen(address, server.port);
+          }
           return [server, await take(server.port)];
         } catch (e) {
           server.stop();
@@ -456,7 +463,7 @@ describe.concurrent.each(["fetch()", "Bun.connect()"])("connection attempt delay
         const host = "he-refused-" + v4.port + ".test";
         dnsCacheSeed(host, ["::1", "127.0.0.1"]);
         const first = await dial(host, v4.port);
-        await release();
+        if (process.platform !== "linux") await release();
         const v6 = listen("::1", v4.port);
         const second = await dial(host, v4.port);
         console.log(JSON.stringify({ first, second, v6: await v6.accepted() }));
@@ -482,14 +489,13 @@ describe.concurrent.each(["fetch()", "Bun.connect()"])("connection attempt delay
       const [remembered, [sameFamily, otherFamily]] = await listenWith("127.0.0.1", async port => {
         await hold("::1", port);
         return [listen("127.0.0.2", port), listen("127.0.0.3", port)];
-      });
+      }, true);
       dnsCacheSeed("he-mapped.test", ["::ffff:127.0.0.3"]);
       const mapped = await dial("he-mapped.test", remembered.port);
       const host = "he-alternate-" + remembered.port + ".test";
       const order = dnsCacheSeed(host, ["::1", "127.0.0.1", "::ffff:127.0.0.3", "127.0.0.2"]);
       const first = await dial(host, remembered.port);
       remembered.stop();
-      await hold("127.0.0.1", remembered.port);
       const second = await dial(host, remembered.port);
       const accepted = [await sameFamily.accepted(), await otherFamily.accepted()];
       console.log(JSON.stringify({ mapped, order, first, second, accepted }));
@@ -516,14 +522,12 @@ describe.concurrent.each(["fetch()", "Bun.connect()"])("connection attempt delay
     const result = await run(
       /* js */ `
       ${dialHelper(client)}
-      const [remembered, release] = await listenWith("127.0.0.1", port => hold("127.0.0.2", port));
+      const [remembered] = await listenWith("127.0.0.1", port => hold("127.0.0.2", port), true);
       const host = "he-in-front-" + remembered.port + ".test";
       dnsCacheSeed(host, ["127.0.0.2", "127.0.0.1"]);
       const first = await dial(host, remembered.port);
-      await release();
       listen("127.0.0.2", remembered.port);
       remembered.stop();
-      await hold("127.0.0.1", remembered.port);
       const second = await dial(host, remembered.port);
       console.log(JSON.stringify({ first, second }));
       process.exit(0);

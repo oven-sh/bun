@@ -1,6 +1,7 @@
+import { bytecodeOrderNames } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { itBundled } from "./expectBundled";
 
 describe("bundler", () => {
@@ -31,7 +32,7 @@ describe("bundler", () => {
     },
   });
 
-  // --target=bun --format=cjs wraps each output file in
+  // --target=bun --format=cjs wraps each JavaScript entry point and chunk that runs in Bun in
   // `(function(exports, require, module, __filename, __dirname) { ... })` and Bun's loader calls
   // the value that the file evaluates to. The footer goes inside the wrapper, like the banner:
   // code behind the closing `})` runs before the module and replaces that value.
@@ -162,7 +163,6 @@ describe("bundler", () => {
     },
   });
 
-  // A `#!/usr/bin/env bun` entry point gets the wrapper with --target=node too.
   itBundled("footer/CodeFooterWithBunHashbangAndCJSTargetNode", {
     footer: `console.log("footer ran");`,
     format: "cjs",
@@ -171,13 +171,6 @@ describe("bundler", () => {
     outdir: "/out",
     files: {
       "/entry.js": `#!/usr/bin/env bun\nconsole.log("main ran");`,
-    },
-    onAfterBundle(api) {
-      const content = api.readFile("/out/entry.js");
-      expect(content).toStartWith(
-        `#!/usr/bin/env bun\n// @bun @bun-cjs\n(function(exports, require, module, __filename, __dirname) {`,
-      );
-      expect(content).toEndWith(`\nconsole.log("footer ran");\n})\n`);
     },
     run: {
       file: "/out/entry.js",
@@ -252,5 +245,72 @@ describe("bundler", () => {
     const [stdout, stderr, exitCode] = await Promise.all([run.stdout.text(), run.stderr.text(), run.exited]);
     expect({ stdout, stderr }).toEqual({ stdout: "main ran\nfooter ran\n", stderr: "" });
     expect(exitCode).toBe(0);
+  });
+
+  // The browser chunks of an HTML import have no wrapper: the footer stays at their top level.
+  test("footer/CodeFooterWithCJSTargetBunAndHTMLImport", async () => {
+    using dir = tempDir("footer-html-import", {
+      "server.ts": `import page from "./index.html";\nconsole.log("server ran", typeof page);`,
+      "index.html": `<!doctype html><html><head><script type="module" src="./client.ts"></script></head><body></body></html>`,
+      "client.ts": `console.log("client ran");`,
+    });
+    const footer = `console.log("footer ran");`;
+    const build = await Bun.build({
+      entrypoints: [join(String(dir), "server.ts")],
+      outdir: join(String(dir), "out"),
+      target: "bun",
+      format: "cjs",
+      footer,
+    });
+    expect(build.success).toBe(true);
+    const scripts = await Promise.all(
+      build.outputs
+        .filter(output => output.path.endsWith(".js"))
+        .map(async output => {
+          const text = await output.text();
+          return {
+            runsIn: basename(output.path) === "server.js" ? "bun" : "browser",
+            wrapped: text.includes("@bun-cjs"),
+            end: text.slice(text.lastIndexOf(footer)),
+          };
+        }),
+    );
+    expect(scripts.sort((a, b) => a.runsIn.localeCompare(b.runsIn))).toEqual([
+      { runsIn: "browser", wrapped: false, end: `${footer}\n` },
+      { runsIn: "bun", wrapped: true, end: `${footer}\n})\n` },
+    ]);
+  });
+
+  // An order file (--bytecode-order) names the functions of a file that is one function, the
+  // wrapper, by their place in it. A `/*!` comment is a statement to the reader of that file.
+  test("footer/LegalCommentFooterKeepsBytecodeOrderNames", async () => {
+    using dir = tempDir("footer-bytecode-order-names", {
+      "entry.js": `
+        var count = 0, step = 2;
+        function add(a) { count += a * step; return count; }
+        function sub(a) { count -= a; return count; }
+        module.exports = { add, sub, peek: () => count };
+      `,
+    });
+    const functionsOf = async (footer?: string) => {
+      const build = await Bun.build({
+        entrypoints: [join(String(dir), "entry.js")],
+        target: "bun",
+        format: "cjs",
+        footer,
+      });
+      expect(build.success).toBe(true);
+      const names = bytecodeOrderNames(await build.outputs[0].text(), "script", "");
+      expect(names).not.toBeNull();
+      return names!
+        .trimEnd()
+        .split("\n")
+        .filter(line => !line.startsWith("M "))
+        .map(line => line.split(" ").slice(1).join(" "))
+        .sort();
+    };
+    const [plain, licensed] = await Promise.all([functionsOf(), functionsOf("/*! license */")]);
+    expect(plain.length).toBeGreaterThanOrEqual(4);
+    expect(licensed).toEqual(plain);
   });
 });

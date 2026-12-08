@@ -3677,9 +3677,10 @@ declare module "bun" {
      *
      * `// made with bun!`
      *
-     * The footer can also be code. With `format: "cjs"` and `target: "bun"`,
-     * the banner and the footer go inside the function that wraps each output
-     * file, so footer code runs after the module.
+     * With `format: "cjs"` and `target: "bun"`, the banner and the footer go
+     * inside the function that wraps each JavaScript entry point and chunk
+     * that runs in Bun, so footer code runs after the module. The browser
+     * chunks of an HTML import have no wrapper.
      */
     footer?: string;
 

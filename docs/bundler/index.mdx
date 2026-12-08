@@ -1280,7 +1280,7 @@ A footer added to the final bundle. This can be a comment block for a license or
   </Tab>
 </Tabs>
 
-The footer can also be code. With `format: "cjs"` and `target: "bun"`, Bun wraps each output file in a function, and the banner and the footer go inside that function. Footer code runs after the module and can use `module`, `exports` and `require`.
+With `format: "cjs"` and `target: "bun"`, Bun wraps each JavaScript entry point and chunk that runs in Bun in a function. The banner and the footer go inside that function, so footer code runs after the module and can use `module`, `exports` and `require`. The browser chunks of an HTML import have no wrapper. Bun adds the same banner and footer to them at the top level.
 
 ### drop
 

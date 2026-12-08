@@ -25,7 +25,7 @@ const server = http.createServer((req, res) => {
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 for (way of ["writeHead amid end", "writeHead in front", "_trailer", "strictContentLength", "in front"]) {
   let seen = "no body";
-  try { seen = await (await fetch("http://127.0.0.1:" + server.address().port, { signal: AbortSignal.timeout(3000) })).text(); } catch {}
+  try { seen = await (await fetch("http://127.0.0.1:" + server.address().port)).text(); } catch {}
   console.log(way + ": " + line + " . " + seen);
 }
 server.closeAllConnections();

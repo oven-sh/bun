@@ -2729,23 +2729,30 @@ export function readElf64ProgramHeaders(path: string): Elf64ProgramHeader[] {
 
 const dtUnknownReaddirMarker = "dt-unknown-readdir-shim: rewrote getdents64 d_type";
 let dtUnknownReaddirShim: Promise<string> | undefined;
+let libcAccessShim: Promise<string> | undefined;
 
-async function compileDtUnknownReaddirShim(): Promise<string> {
+/** Compiles `fixtures/${name}-shim.c` into a library for `LD_PRELOAD`. */
+async function compilePreloadShim(name: string, ...flags: string[]): Promise<string> {
   const cc = which("cc") || which("clang") || which("gcc");
-  if (!cc) throw new Error("dtUnknownReaddir: no C compiler (cc/clang/gcc) found in $PATH");
-  const shim = join(tmpdirSync("dt-unknown-readdir-"), "shim.so");
-  const source = join(import.meta.dir, "fixtures", "dt-unknown-readdir-shim.c");
+  if (!cc) throw new Error(`${name}-shim: no C compiler (cc/clang/gcc) found in $PATH`);
+  const shim = join(tmpdirSync(`${name}-`), "shim.so");
+  const source = join(import.meta.dir, "fixtures", `${name}-shim.c`);
   const proc = Bun.spawn({
-    cmd: [cc, "-shared", "-fPIC", "-O2", `-DMARKER="${dtUnknownReaddirMarker}"`, "-o", shim, source, "-ldl"],
+    cmd: [cc, "-shared", "-fPIC", "-O2", ...flags, "-o", shim, source, "-ldl"],
     env: bunEnv,
     stdout: "pipe",
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   if (exitCode !== 0)
-    throw new Error(`dtUnknownReaddir: compiling the shim failed (exit ${exitCode}):\n${stderr || stdout}`);
+    throw new Error(`${name}-shim: compiling the shim failed (exit ${exitCode}):\n${stderr || stdout}`);
   return shim;
 }
+
+const withPreloaded = (shim: string): NodeJS.Dict<string> => ({
+  ...bunEnv,
+  LD_PRELOAD: bunEnv.LD_PRELOAD ? `${shim}:${bunEnv.LD_PRELOAD}` : shim,
+});
 
 /**
  * Runs bun as if on a filesystem whose readdir does not report entry types
@@ -2767,8 +2774,34 @@ export const dtUnknownReaddir = {
    * with the returned env.
    */
   async env(): Promise<NodeJS.Dict<string>> {
-    const shim = await (dtUnknownReaddirShim ??= compileDtUnknownReaddirShim());
-    return { ...bunEnv, LD_PRELOAD: bunEnv.LD_PRELOAD ? `${shim}:${bunEnv.LD_PRELOAD}` : shim };
+    const flag = `-DMARKER="${dtUnknownReaddirMarker}"`;
+    return withPreloaded(await (dtUnknownReaddirShim ??= compilePreloadShim("dt-unknown-readdir", flag)));
+  },
+};
+
+/**
+ * Shows which paths bun passes to libc's `access()`, which is how it asks
+ * whether a path exists: `env()` preloads a shim that prints each path to
+ * stderr. Have the child call `fs.existsSync()` on two paths of its own around
+ * what a test measures, and assert on `between()` with both of them in it.
+ * Otherwise the test passes vacuously if bun ever stops asking through libc.
+ * Linux only: the shim is not written for macOS, where a preloaded library
+ * replaces a function through an interpose section and `DYLD_INSERT_LIBRARIES`.
+ */
+export const libcAccessCalls = {
+  /** Linux with a C compiler; `skipIf(!libcAccessCalls.available)`. */
+  get available(): boolean {
+    return isLinux && !!(which("cc") || which("clang") || which("gcc"));
+  },
+  /** Compiles the shim the first time it is called. Spawn bun with the returned env. */
+  async env(): Promise<NodeJS.Dict<string>> {
+    return withPreloaded(await (libcAccessShim ??= compilePreloadShim("access")));
+  },
+  /** The paths in the child's stderr, in the order of the calls, from `begin` to `end`. */
+  between(stderr: string, begin: string, end: string): string[] {
+    const mark = "[access] ";
+    const paths = stderr.split("\n").flatMap(line => (line.startsWith(mark) ? [line.slice(mark.length)] : []));
+    return paths.slice(paths.indexOf(begin), paths.indexOf(end) + 1);
   },
 };
 

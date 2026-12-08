@@ -8,9 +8,12 @@ import {
   exampleSite,
   gcTick,
   isASAN,
+  isCI,
+  isDebug,
   isLinux,
   isMacOS,
   isWindows,
+  libcAccessCalls,
   tempDir,
   withoutAggressiveGC,
 } from "harness";
@@ -880,6 +883,93 @@ int posix_fadvise(int fd, off_t offset, off_t len, int advice) {
         expect(fs.readFileSync(join(String(dir), "dst.bin"))).toEqual(Buffer.alloc(128 * 1024, 0x41));
         expect(exitCode).toBe(0);
       },
+    );
+
+    // CI has its own time for each test. A local debug build is 1.8 GB, and `bun build --compile` copies it
+    // into the standalone executable, so the default 5 s cannot hold.
+    const timeout = (isASAN || isDebug) && !isCI ? 90_000 : undefined;
+    it.skipIf(!libcAccessCalls.available).each(["a script", "a standalone executable"])(
+      "makes no access() call for its destination, in %s",
+      async form => {
+        using dir = tempDir("bun-write-access", {
+          "fixture.js": `
+const fs = require("fs");
+const { join } = require("path");
+const folder = process.argv[2];
+process.chdir(folder);
+const file = join(folder, "file.txt");
+const one = Bun.file(file);
+const fd = fs.openSync(join(folder, "by-fd.txt"), "w");
+const writes = {
+  "a string": () => Bun.write(file, "a string"),
+  "a Uint8Array": () => Bun.write(file, new Uint8Array(3)),
+  "a Blob": () => Bun.write(file, new Blob(["a blob"])),
+  "a Response": () => Bun.write(file, new Response("a response")),
+  "a stream": () => Bun.write(file, new Response(new ReadableStream({ start(it) { it.enqueue("a stream"); it.close(); } }))),
+  "an empty Blob": () => Bun.write(file, new Blob([])),
+  "a copy": () => Bun.write(file, Bun.file(join(folder, "sub", "source.txt"))),
+  "a large string": () => Bun.write(file, Buffer.alloc(300 * 1024, "a").toString()),
+  "to a file: URL": () => Bun.write(Bun.pathToFileURL(file), "a string"),
+  "to a relative path": () => Bun.write("sub/file.txt", "a string"),
+  "to a bare name": () => Bun.write("bare.txt", "a string"),
+  "to a Bun.file": () => Bun.write(Bun.file(file), "a string"),
+  "by a Bun.file": () => one.write("a string"),
+  "by it again": () => one.write("a string"),
+  "into a folder that it makes": () => Bun.write(join(folder, "made", "file.txt"), "a string"),
+  "into a missing folder": () => Bun.write(join(folder, "missing", "file.txt"), "a string", { createPath: false }),
+  "to a file descriptor": () => Bun.write(fd, "a string"),
+};
+fs.existsSync(join(folder, "begin"));
+const said = [];
+for (const [name, write] of Object.entries(writes)) said.push(name + ": " + (await write().catch(error => error.code)));
+fs.existsSync(join(folder, "end"));
+console.log(said.join("\\n"));
+`,
+          "folder/sub/source.txt": "a copy",
+        });
+        const [fixture, folder] = ["fixture.js", "folder"].map(name => join(String(dir), name));
+        let cmd = [bunExe(), fixture, folder];
+        if (form === "a standalone executable") {
+          // It has a module graph, and no program that was compiled ahead of time.
+          const executable = join(String(dir), "fixture");
+          await using build = Bun.spawn({
+            cmd: [bunExe(), "build", "--compile", fixture, "--outfile", executable],
+            env: bunEnv,
+            stderr: "pipe",
+            stdout: "ignore",
+          });
+          const [buildErr, buildExit] = await Promise.all([build.stderr.text(), build.exited]);
+          expect({ stderr: buildExit ? buildErr : "", exitCode: buildExit }).toEqual({ stderr: "", exitCode: 0 });
+          cmd = [executable, folder];
+        }
+
+        await using proc = Bun.spawn({ cmd, env: await libcAccessCalls.env(), stderr: "pipe", stdout: "pipe" });
+        const [stderr, stdout, exitCode] = await Promise.all([proc.stderr.text(), proc.stdout.text(), proc.exited]);
+        const [begin, end] = ["begin", "end"].map(name => join(folder, name));
+        expect({ asked: libcAccessCalls.between(stderr, begin, end), stdout }).toEqual({
+          asked: [begin, end],
+          stdout: `a string: 8
+a Uint8Array: 3
+a Blob: 6
+a Response: 10
+a stream: 8
+an empty Blob: 0
+a copy: 6
+a large string: 307200
+to a file: URL: 8
+to a relative path: 8
+to a bare name: 8
+to a Bun.file: 8
+by a Bun.file: 8
+by it again: 8
+into a folder that it makes: 8
+into a missing folder: ENOENT
+to a file descriptor: 8
+`,
+        });
+        expect(exitCode).toBe(0);
+      },
+      timeout,
     );
   }
 

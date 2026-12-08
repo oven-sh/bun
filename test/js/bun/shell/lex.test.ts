@@ -134,6 +134,13 @@ describe("lex shell", () => {
     ["after an assignment", "FOO=bar # note\necho $FOO", "FOO=bar \necho $FOO"],
     ["with a quote in it", "echo one # it's \"here\necho two", "echo one \necho two"],
     ["with a carriage return in it", "echo one # note\r\necho two", "echo one \necho two"],
+    // A tab in front of a comment ends the word, as a space does.
+    ["after a tab", "echo one\t# note\necho two", "echo one \necho two"],
+    ["after two tabs", "echo one\t\t# note\necho two", "echo one \necho two"],
+    ["after a space and a tab", "echo one \t# note\necho two", "echo one \necho two"],
+    ["after `&&` and a tab", "echo a &&\t# note\necho b", "echo a && \necho b"],
+    ["after an escaped tab and a tab", "echo a\\\t\t# note\necho b", "echo a\\\t \necho b"],
+    ["after a variable and a tab, at the end of the script", "echo $X\t# note", "echo $X "],
     [
       "after `fi`, before `else`",
       "if a; then\nif b; then\nc\nfi # note\nelse\nd\nfi",

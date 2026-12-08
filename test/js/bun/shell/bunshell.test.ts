@@ -1026,6 +1026,9 @@ ls`
         "a\nd\n",
       ],
       ["a comment line in a continued command", "echo a \\\n# note\necho b", "a\nb\n"],
+      ["a tab before the comment", "echo a\t# note\necho b", "a\nb\n"],
+      ["`&&`, a tab and a comment", "false &&\t# note\necho b\necho end", "end\n"],
+      ["`||`, a tab and a comment", "true ||\t# note\necho b\necho end", "end\n"],
       // bash rejects an empty clause body. Bun takes it on one line (`then else`), and the same over several lines.
       ["an empty `then` body, condition true", "if true; then # note\nelse\n  echo no\nfi\necho tail", "tail\n"],
       ["an empty `then` body, condition false", "if false; then # note\nelse\n  echo yes\nfi", "yes\n"],

@@ -2561,8 +2561,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             if !whitespace_preceding {
                                 break 'escaped;
                             }
-                            self.break_word(AddDelimiter::AfterText)?;
-                            self.eat_comment();
+                            self.eat_comment()?;
                             fell_through = true;
                         }
                         c if c == u32::from(b';') => {
@@ -3498,10 +3497,35 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         self.chars.peek()
     }
 
-    /// Stops at the newline that ends the comment and leaves it for the `\n` arm of `lex`.
+    /// A tab in front of a comment ends the word, as a space does. A tab is text to the rest of
+    /// the lexer, so it is in the pending word.
+    fn drop_tabs_before_comment(&mut self) {
+        let src = self.chars.src_bytes();
+        let hash = self.chars.cursor_pos().min(src.len()) - 1;
+        debug_assert!(src[hash] == b'#');
+        let mut first_tab = hash;
+        while first_tab > 0 && src[first_tab - 1] == b'\t' {
+            first_tab -= 1;
+        }
+        let mut backslashes = 0;
+        while backslashes < first_tab && src[first_tab - 1 - backslashes] == b'\\' {
+            backslashes += 1;
+        }
+        // An odd number of backslashes escapes the first tab, which is text then.
+        let unescaped = (hash - first_tab).saturating_sub(backslashes % 2);
+        let pending = (self.j - self.word_start) as usize;
+        let tabs = unescaped.min(pending);
+        self.strpool.truncate(self.strpool.len() - tabs);
+        self.j -= tabs as u32;
+    }
+
+    /// Ends the word in front of the comment. Stops at the newline that ends the comment and
+    /// leaves it for the `\n` arm of `lex`.
     // Not inlined: inside `lex` it costs the WTF-8 loop about 2 instructions for each character of a script.
     #[inline(never)]
-    fn eat_comment(&mut self) {
+    fn eat_comment(&mut self) -> Result<(), LexerError> {
+        self.drop_tabs_before_comment();
+        self.break_word(AddDelimiter::AfterWord)?;
         let rest = self.chars.src_bytes_at_cursor();
         let len = if self.in_backquote {
             Self::backquoted_comment_len(rest)
@@ -3513,6 +3537,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             self.peek()
                 .is_none_or(|next| !next.escaped && next.char == u32::from(b'\n'))
         );
+        Ok(())
     }
 
     /// bash and dash remove a backslash-newline pair inside backquotes, so there it continues a comment.

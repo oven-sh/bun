@@ -966,7 +966,8 @@ pub(crate) fn lint(
     on_circular_fixes: &dyn Fn(&[u8]),
 ) -> Vec<Result<FileResult, Option<JsDone>>> {
     let mut done: Vec<Option<FileResult>> = files.iter().map(|_| None).collect();
-    let mut js_done_without_types: Vec<Option<JsDone>> = files.iter().map(|_| None).collect();
+    // By index in `files`.
+    let mut js_done_without_types: FxHashMap<usize, JsDone> = FxHashMap::default();
     let state = |file: &Typed| Fixing {
         current: file.text.clone(),
         ..Fixing::default()
@@ -1022,7 +1023,8 @@ pub(crate) fn lint(
                     Some(current.clone()),
                 ),
                 (None, None) => {
-                    js_done_without_types[index] = js_done.get_mut(index).and_then(OnceLock::take);
+                    let kept = js_done.get_mut(index).and_then(OnceLock::take);
+                    js_done_without_types.extend(kept.map(|it| (index, it)));
                     continue;
                 }
             };
@@ -1120,6 +1122,8 @@ pub(crate) fn lint(
         }
         pending = next;
     }
-    let results = done.into_iter().zip(js_done_without_types);
-    results.map(|(result, js_done)| result.ok_or(js_done)).collect()
+    let results = done.into_iter().enumerate();
+    results
+        .map(|(index, result)| result.ok_or_else(|| js_done_without_types.remove(&index)))
+        .collect()
 }

@@ -123,7 +123,7 @@ pub struct LintOptions<'o> {
     pub rule_filter: Option<&'o (dyn Fn(&RuleId, Severity) -> bool + Sync)>,
     /// Runs JavaScript plugins' rules. They're skipped if it's `None`.
     pub js_plugins: Option<&'o js_plugin::Host<'o>>,
-    /// When they run.
+    /// When their rules run.
     pub js_rules: JsRules<'o>,
     /// For [`Host::run_block`](js_plugin::Host::run_block).
     pub parse_again: Option<&'o js_plugin::ParseAgain<'o>>,

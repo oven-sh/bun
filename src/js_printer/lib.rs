@@ -4452,19 +4452,6 @@ pub(crate) mod __gated_printer {
             }
         }
 
-        pub(crate) fn print_namespace_alias(&mut self, namespace: &G::NamespaceAlias) {
-            self.print_symbol(namespace.namespace_ref);
-
-            if lexer::is_identifier(namespace.alias.slice()) {
-                self.print(b".");
-                self.print_identifier(namespace.alias.slice());
-            } else {
-                self.print(b"[");
-                self.print_string_literal_utf8(namespace.alias.slice(), false);
-                self.print(b"]");
-            }
-        }
-
         /// The target of a call, or the tag of a template.
         #[inline(always)] // Not one more stack frame for each link of "a()()()"
         fn print_callee(&mut self, callee: Expr, flags: ExprFlagSet) {
@@ -5507,52 +5494,6 @@ pub(crate) mod __gated_printer {
                         return Ok(());
                     }
 
-                    // No need to copy the items: build a Vec of arena
-                    // borrows instead and swap-remove the borrows; the printer is
-                    // the only consumer of the filtered list, and a re-print
-                    // recomputes the identical filtering, so the AST write-back
-                    // is unnecessary.
-                    let mut array: Vec<&js_ast::ClauseItem> = slice_of(s.items).iter().collect();
-                    {
-                        let mut i: usize = 0;
-                        while i < array.len() {
-                            let item = array[i];
-
-                            if !item.original_name.slice().is_empty() {
-                                let symbol = self.symbols().get_const(item.name.ref_);
-                                if let Some(symbol) = symbol {
-                                    if let Some(namespace) = &symbol.namespace_alias {
-                                        if namespace.was_originally_property_access {
-                                            self.print(b"var ");
-                                            self.print_symbol(item.name.ref_);
-                                            self.print_equals();
-                                            self.print_namespace_alias(namespace);
-                                            self.print_semicolon_after_statement();
-                                            array.swap_remove(i);
-
-                                            if i < array.len() {
-                                                self.print_indent();
-                                                self.print_space_before_identifier();
-                                                self.print(b"export");
-                                                self.print_space();
-                                            }
-
-                                            continue;
-                                        }
-                                    }
-                                }
-                            }
-
-                            i += 1;
-                        }
-
-                        if array.is_empty() {
-                            self.prev_stmt_tag = new_tag;
-                            return Ok(());
-                        }
-                        // The write-back into the AST is intentionally skipped (see note above).
-                    }
-
                     self.print(b"{");
 
                     if !s.is_single_line {
@@ -5561,7 +5502,7 @@ pub(crate) mod __gated_printer {
                         self.print_space();
                     }
 
-                    for (i, item) in array.iter().enumerate() {
+                    for (i, item) in slice_of(s.items).iter().enumerate() {
                         if i != 0 {
                             self.print(b",");
                             if s.is_single_line {

@@ -315,7 +315,6 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, '_, TS, SCAN> {
                     namespace_ref: import.namespace_ref,
                     alias,
                     import_record_index: import.import_record_index,
-                    was_originally_property_access: false,
                 }));
         }
         MockHoistOrder::LoweredImport

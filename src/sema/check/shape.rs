@@ -3755,7 +3755,7 @@ impl<'p, 's> Checker<'p, 's> {
         // `resolveStructuredTypeMembers`: the members of a class need its base constructor type, so
         // a cycle is detected here.
         let _ = self.members(constructor);
-        self.quick_initializers.pop();
+        self.pop_quick_initializer();
         let is_frame_cacheable = self.leave(Query::BaseConstructor(class)).is_ok();
         if self.left_a_cycle {
             let stored = (self.end_scope_as(scope, false)).unwrap_or_else(|_| self.cycle_result());

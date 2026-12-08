@@ -3001,7 +3001,7 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(Some(pushed_at)) = entered {
             self.taint_from(pushed_at);
         }
-        self.quick_initializers.pop();
+        self.pop_quick_initializer();
         if entered?.is_none() {
             return Some(TypeId::UNRESOLVED);
         }
@@ -3112,7 +3112,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.quick_initializers.push(resolutions);
                 let entered = self.enter_again_in_flow_loop(Query::Expr(file, e));
                 if entered.is_none() {
-                    self.quick_initializers.pop();
+                    self.pop_quick_initializer();
                 }
                 entered
             }
@@ -3126,7 +3126,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             let quick = self.quick_type_of_expr(file, e);
             self.check_callee_in_flow_loop(file, e);
-            self.quick_initializers.pop();
+            self.pop_quick_initializer();
             let _ = self.leave(Query::Expr(file, e));
             if let Some(quick) = quick {
                 return quick;
@@ -3425,7 +3425,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
                 if is_uncached {
-                    self.quick_initializers.pop();
+                    self.pop_quick_initializer();
                 }
                 // A destructured value isn't widened, but the elements extracted from it are, once
                 // bound to a name.
@@ -4110,7 +4110,7 @@ impl<'p, 's> Checker<'p, 's> {
         let resolutions = self.resolutions_below(self.stack.len());
         self.quick_initializers.push(resolutions);
         let checked = check(self);
-        self.quick_initializers.pop();
+        self.pop_quick_initializer();
         checked
     }
 
@@ -5312,7 +5312,7 @@ impl<'p, 's> Checker<'p, 's> {
                     ty = self.check_expression_uncached(file, value, check_mode);
                 }
                 if is_resolving {
-                    self.quick_initializers.pop();
+                    self.pop_quick_initializer();
                 }
                 self.regular_in_const_context(file, value, ty)
             };

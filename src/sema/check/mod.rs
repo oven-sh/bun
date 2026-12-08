@@ -1761,6 +1761,8 @@ mod marks {
         /// The frames in `tainted_by_incomplete_flow` that aren't marked, in ascending order: their positions and serial
         /// numbers.
         left_out: Vec<(usize, u64)>,
+        /// The same for those that are no longer left out. The next call that marks frames from there or below marks them.
+        to_mark: Vec<(usize, u64)>,
         /// No frame below this position is tainted.
         lowest_tainted: usize,
         /// No frame below this position has `incomplete_flow`.
@@ -1803,6 +1805,7 @@ mod marks {
             fully_marked.with_both_marks.clear();
             fully_marked.tainted_by_incomplete_flow.clear();
             fully_marked.left_out.clear();
+            fully_marked.to_mark.clear();
         }
 
         pub(super) fn set_drops_reported(&mut self, drops: bool, fully_marked: &mut FullyMarked) {
@@ -1826,7 +1829,8 @@ mod marks {
             self.lowest_tainted = self.lowest_tainted.min(from);
         }
 
-        /// Marks every frame from `from` up that isn't known to be marked, except those that `is_left_out` is true of.
+        /// Marks every frame from `from` up that isn't known to be marked, except those that `is_left_out` is true of. Call
+        /// `end_leaving_out_from` when it's no longer true of one of them.
         pub(super) fn taint_by_incomplete_flow_from(
             &mut self,
             frames: &mut [QueryFrame],
@@ -1848,6 +1852,22 @@ mod marks {
                 }
                 self.left_out.pop();
             }
+            while let Some(&(at, serial)) = self.to_mark.last() {
+                if let Some(frame) = frames.get_mut(at)
+                    && frame.serial == serial
+                {
+                    if at < from {
+                        break;
+                    }
+                    if is_left_out(at) {
+                        let behind = self.left_out.partition_point(|it| it.0 < at);
+                        self.left_out.insert(behind, (at, serial));
+                    } else {
+                        taint(frame);
+                    }
+                }
+                self.to_mark.pop();
+            }
             let mut unmarked: SmallVec<[Range<usize>; 2]> = SmallVec::new();
             (self.tainted_by_incomplete_flow).add_from(frames, from, |new| unmarked.push(new));
             let highest = self.left_out.last().copied();
@@ -1864,6 +1884,27 @@ mod marks {
             }
             self.lowest_tainted = self.lowest_tainted.min(from);
             self.lowest_incomplete_flow = self.lowest_incomplete_flow.min(from);
+        }
+
+        /// True if a frame from `from` up may be left out.
+        #[inline]
+        pub(super) fn may_leave_out_from(&self, from: usize) -> bool {
+            self.left_out.last().is_some_and(|last| last.0 >= from)
+        }
+
+        /// Call when no frame from `from` up is left out any longer.
+        pub(super) fn end_leaving_out_from(&mut self, frames: &[QueryFrame], from: usize) {
+            let is_on_stack = |&(at, serial): &(usize, u64)| {
+                (frames.get(at)).is_some_and(|frame: &QueryFrame| frame.serial == serial)
+            };
+            while self.to_mark.last().is_some_and(|last| !is_on_stack(last)) {
+                self.to_mark.pop();
+            }
+            let first = self.left_out.partition_point(|it| it.0 < from);
+            for left_out in self.left_out.drain(first..).filter(is_on_stack) {
+                let behind = self.to_mark.partition_point(|it| it.0 < left_out.0);
+                self.to_mark.insert(behind, left_out);
+            }
         }
 
         pub(super) fn taint(&mut self, frames: &mut [QueryFrame], at: usize) {

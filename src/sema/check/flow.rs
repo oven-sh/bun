@@ -2618,6 +2618,24 @@ impl<'p, 's> Checker<'p, 's> {
         first.is_some_and(|&(from, _)| from <= at)
     }
 
+    /// The resolutions in the last of `quick_initializers` may stay on `stack`, and from now on `taint_from` taints them like
+    /// any other.
+    #[inline]
+    pub(super) fn pop_quick_initializer(&mut self) {
+        let Some((from, to)) = self.quick_initializers.pop() else {
+            return;
+        };
+        let may_leave_out = self.fully_marked.may_leave_out_from(from);
+        if from < to && may_leave_out {
+            cold_path();
+            // The others have nothing above the end of the last one that isn't empty.
+            let mut others = self.quick_initializers.iter().rev();
+            let last = others.find(|&&(from, to)| from < to);
+            let end = last.map_or(0, |&(_, to)| to);
+            self.fully_marked.end_leaving_out_from(&self.frames, end);
+        }
+    }
+
     /// Returns the `quick_initializers` entry for a declaration whose resolutions are right below
     /// `stack[to]`.
     pub(super) fn resolutions_below(&self, to: usize) -> (usize, usize) {

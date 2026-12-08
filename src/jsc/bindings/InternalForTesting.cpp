@@ -1,5 +1,4 @@
 #include "root.h"
-#include "streams/JSReadableStream.h"
 
 #include "ZigGlobalObject.h"
 #include "ErrorCode.h"

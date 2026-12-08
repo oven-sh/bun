@@ -990,13 +990,9 @@ static String headerOfStack(JSGlobalObject* globalObject, JSObject* object)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue nameValue = object->get(globalObject, vm.propertyNames->name);
+    String name = stackTraceHeaderName(vm, globalObject, object);
     RETURN_IF_EXCEPTION(scope, {});
-    String name = nameValue.isUndefined() ? "Error"_s : nameValue.toWTFString(globalObject);
-    RETURN_IF_EXCEPTION(scope, {});
-    JSValue messageValue = object->get(globalObject, vm.propertyNames->message);
-    RETURN_IF_EXCEPTION(scope, {});
-    String message = messageValue.isUndefined() ? emptyString() : messageValue.toWTFString(globalObject);
+    String message = stackTraceHeaderMessage(vm, globalObject, object);
     RETURN_IF_EXCEPTION(scope, {});
     if (name.isEmpty())
         return message;

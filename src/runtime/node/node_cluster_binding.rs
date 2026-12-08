@@ -631,18 +631,8 @@ pub(crate) fn release_named_pipe(handle: f64) {
 }
 
 pub(crate) fn cluster_sock_name(cx: &mut JsScope<'_>, fd: f64) -> JsResult<JSValue> {
-    let Ok(addr) = bun_sys::net::getsockname(bun_sys::Fd::from_native(fd as _)) else {
-        return Ok(JSValue::UNDEFINED);
-    };
-    let (bytes, port): (&[u8], u16) = if let Some(addr4) = addr.as_in4() {
-        (bun_core::bytes_of(&addr4.addr), u16::from_be(addr4.port))
-    } else if let Some(addr6) = addr.as_in6() {
-        (&addr6.addr, u16::from_be(addr6.port))
-    } else {
-        return Ok(JSValue::UNDEFINED);
-    };
-    match crate::socket::SocketAddress::init(bytes, port) {
-        Ok(address) => address.into_dto(cx.global()),
-        Err(_) => Ok(JSValue::UNDEFINED),
-    }
+    let address = bun_sys::net::getsockname(bun_sys::Fd::from_native(fd as _)).ok();
+    (address.as_ref().and_then(|it| it.octets_and_port()))
+        .and_then(|(ip, port)| crate::socket::SocketAddress::init(ip, port).ok())
+        .map_or(Ok(JSValue::UNDEFINED), |it| it.into_dto(cx.global()))
 }

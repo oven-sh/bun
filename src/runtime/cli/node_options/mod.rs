@@ -53,6 +53,7 @@ impl NodeOption {
     }
 }
 
+pub(crate) use bun_options_types::node_module_flags::pretends_to_be_node as is_node;
 pub(crate) use help::print_help;
 
 pub(crate) fn all() -> &'static [NodeOption] {
@@ -163,13 +164,9 @@ fn bun_param_takes_next_word(word: &[u8]) -> Option<bool> {
     bun_param(word).map(|param| matches!(param.takes_value, Values::One | Values::Many))
 }
 
-pub(crate) fn is_node() -> bool {
-    super::PRETEND_TO_BE_NODE.load(Ordering::Relaxed)
-}
-
 /// Whether Node has the option that `word` names, and Bun's own parser has not.
 pub(crate) fn is_flag_of_node_alone(word: &[u8]) -> bool {
-    let name = &word[..strings::index_of_char_usize(word, b'=').unwrap_or(word.len())];
+    let name = without_value(word);
     if !name.starts_with(b"--") || bun_param(name).is_some() {
         return false;
     }
@@ -246,6 +243,10 @@ fn repeats_exec_argv_of_process(word: &[u8], source: Source) -> bool {
         && !normalize(word).starts_with(b"--disallow-code-generation-from-strings")
         && runs_among_processes_of_bun()
         && process_exec_argv().contains(&word)
+}
+
+pub(crate) fn without_value(word: &[u8]) -> &[u8] {
+    strings::index_of_char_usize(word, b'=').map_or(word, |end| &word[..end])
 }
 
 pub(crate) fn normalize(name: &[u8]) -> Vec<u8> {
@@ -766,8 +767,7 @@ pub(crate) fn load(only_launches: impl FnOnce() -> bool) -> &'static [&'static [
     if IGNORES_ENVIRONMENT.load(Ordering::Relaxed) {
         return &[];
     }
-    let variable = (env_var::NODE_OPTIONS.get())
-        .filter(|_| BUN_READS_ENVIRONMENT || super::PRETEND_TO_BE_NODE.load(Ordering::Relaxed));
+    let variable = (env_var::NODE_OPTIONS.get()).filter(|_| BUN_READS_ENVIRONMENT || is_node());
     let names_file = argv.iter().skip(1).any(|word| {
         let word = word.as_bytes();
         word.starts_with(b"--env-file") || config_file::is_flag(word)
@@ -962,8 +962,7 @@ pub(crate) fn script_among<'a>(words: &[&'a [u8]]) -> Option<&'a [u8]> {
 /// Whether V8 takes the flag, which is then not a mistake.
 fn is_v8_flag(word: &[u8]) -> bool {
     let name = word.strip_prefix(b"-").unwrap_or(word);
-    let name = name.strip_prefix(b"-").unwrap_or(name);
-    let name = &name[..strings::index_of_char_usize(name, b'=').unwrap_or(name.len())];
+    let name = without_value(name.strip_prefix(b"-").unwrap_or(name));
     let name = &normalize(&[b"--", name].concat())[2..];
     let positive = (name.strip_prefix(b"no-")).or_else(|| name.strip_prefix(b"no"));
     strings::split(include_bytes!("v8_flags.txt"), b"\n")
@@ -1001,7 +1000,7 @@ pub(crate) fn load_as_node() -> CommandLineOfNode {
         (of_bun_options.iter()).filter_map(|word| word.strip_prefix(b"--")),
     );
     let is_known = |word: &[u8]| {
-        let name = &word[..strings::index_of_char_usize(word, b'=').unwrap_or(word.len())];
+        let name = without_value(word);
         is_v8_flag(word) || find(&normalize(name)).is_some() || of_bun_options.contains(&word)
     };
     let mut bad = (parsed.unhandled.iter())
@@ -1420,8 +1419,7 @@ fn settings_after_command() -> Vec<Setting> {
     };
     let mut settings = Vec::new();
     for (index, &word) in rest.iter().enumerate().take_while(|(_, it)| **it != b"--") {
-        let name = strings::index_of_char_usize(word, b'=').map_or(word, |end| &word[..end]);
-        let name = &*normalize(name);
+        let name = &*normalize(without_value(word));
         let negated = name.strip_prefix(b"--no-").map(|it| [b"--", it].concat());
         let positive = negated.as_deref().unwrap_or(name);
         if !is_node()

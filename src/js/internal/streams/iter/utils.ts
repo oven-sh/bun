@@ -62,6 +62,26 @@ function onSignalAbort(signal: AbortSignal, handler: () => void) {
   }
 }
 
+function raceWithSignal(promise, signal) {
+  if (signal === undefined) return promise;
+  if (signal.aborted) return Promise.$reject(signal.reason);
+
+  const { promise: signaledPromise, resolve, reject } = Promise.withResolvers();
+  const onAbort = () => reject(signal.reason);
+  signal.addEventListener("abort", onAbort, { __proto__: null, once: true });
+  promise.$then(
+    value => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(value);
+    },
+    reason => {
+      signal.removeEventListener("abort", onAbort);
+      reject(reason);
+    },
+  );
+  return signaledPromise;
+}
+
 function getOnAbort(reject, signal) {
   return () => reject(signal.reason);
 }
@@ -368,10 +388,7 @@ function concatBytes(chunks) {
  * @returns {Uint8Array[]}
  */
 function convertChunks(chunks): Uint8Array[] {
-  chunks = require("internal/streams/iter/webidl").converters.WriterChunkSequence(chunks, {
-    __proto__: null,
-    context: "chunks",
-  });
+  chunks = require("internal/streams/iter/webidl").converters.WriterChunkSequence(chunks);
   const len = chunks.length;
   const result = new Array(len);
   for (let i = 0; i < len; i++) {
@@ -386,19 +403,11 @@ function convertChunks(chunks): Uint8Array[] {
  * @returns {AbortSignal|undefined}
  */
 function getWriterSignal(options) {
-  return require("internal/streams/iter/webidl").converters.WriteOptions(options, {
-    __proto__: null,
-    context: "options",
-  }).signal;
+  return require("internal/streams/iter/webidl").converters.WriteOptions(options).signal;
 }
 
 function toWriterUint8Array(chunk) {
-  return toUint8Array(
-    require("internal/streams/iter/webidl").converters.WriterChunk(chunk, {
-      __proto__: null,
-      context: "chunk",
-    }),
-  );
+  return toUint8Array(require("internal/streams/iter/webidl").converters.WriterChunk(chunk));
 }
 
 /**
@@ -509,6 +518,7 @@ export default {
   isTransformObject,
   onSignalAbort,
   parsePullArgs,
+  raceWithSignal,
   snapshotTransform,
   toUint8Array,
   toWriterUint8Array,

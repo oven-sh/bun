@@ -260,38 +260,18 @@ public:
         return m_uncaughtExceptionCaptureCallback.get();
     }
 
-    inline void setDomainErrorHandler(JSC::JSValue callback)
-    {
-        m_domainErrorHandler.set(vm(), this, callback);
-    }
-
     void noteAsyncContextOfThrow(JSC::Exception*, JSC::JSValue context);
     JSC::JSValue takeAsyncContextOfThrow(JSC::JSValue thrown);
 
-    inline JSC::JSValue getDomainErrorHandler()
+    void setDomainHandlers(JSC::JSValue errorHandler, JSC::JSValue wouldClaim, JSC::JSValue rejectionHandler)
     {
-        return m_domainErrorHandler.get();
+        m_domainErrorHandler.set(vm(), this, errorHandler);
+        m_domainWouldClaim.set(vm(), this, wouldClaim);
+        m_domainRejectionHandler.set(vm(), this, rejectionHandler);
     }
-
-    inline void setDomainWouldClaim(JSC::JSValue callback)
-    {
-        m_domainWouldClaim.set(vm(), this, callback);
-    }
-
-    inline JSC::JSValue getDomainWouldClaim()
-    {
-        return m_domainWouldClaim.get();
-    }
-
-    inline void setDomainRejectionHandler(JSC::JSValue callback)
-    {
-        m_domainRejectionHandler.set(vm(), this, callback);
-    }
-
-    inline JSC::JSValue getDomainRejectionHandler()
-    {
-        return m_domainRejectionHandler.get();
-    }
+    JSC::JSValue getDomainErrorHandler() { return m_domainErrorHandler.get(); }
+    JSC::JSValue getDomainWouldClaim() { return m_domainWouldClaim.get(); }
+    JSC::JSValue getDomainRejectionHandler() { return m_domainRejectionHandler.get(); }
 
     inline void setRunsWhenProcessExits(JSC::JSObject* function)
     {

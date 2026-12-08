@@ -5,7 +5,7 @@ const {
   ArrayPrototypeSlice,
   NumberMAX_SAFE_INTEGER,
   Symbol,
-} = require("internal/test_runner/primordials");
+} = require("internal/node_primordials");
 const Readable = require("internal/streams/readable");
 
 const kEmitMessage = Symbol("kEmitMessage");
@@ -196,7 +196,6 @@ class TestsStream extends Readable {
 
   [kEmitMessage](type, data) {
     this.emit(type, data);
-    // Disabling as this going to the user-land
 
     this.#tryPush({ type, data });
   }

@@ -71,7 +71,7 @@ public:
     using Operation = JSC::EncodedJSValue(JSC::JSGlobalObject*, JSC::CallFrame*, ClassParameter);
 
     template<Operation operation, CastedThisErrorBehavior = CastedThisErrorBehavior::Throw>
-    static JSC::EncodedJSValue call(JSC::JSGlobalObject& lexicalGlobalObject, JSC::CallFrame& callFrame, ASCIILiteral)
+    static JSC::EncodedJSValue call(JSC::JSGlobalObject& lexicalGlobalObject, JSC::CallFrame& callFrame, ASCIILiteral operationName)
     {
         auto& vm = JSC::getVM(&lexicalGlobalObject);
         auto throwScope = DECLARE_THROW_SCOPE(vm);
@@ -79,7 +79,7 @@ public:
         auto thisValue = callFrame.thisValue().toThis(&lexicalGlobalObject, JSC::ECMAMode::strict());
         auto thisObject = jsEventTargetCast(vm, thisValue.isUndefinedOrNull() && !Bun__pretendsToBeNode ? JSC::JSValue(&lexicalGlobalObject) : thisValue);
         if (thisObject.isNull()) [[unlikely]]
-            return throwValueOfThisError(lexicalGlobalObject, throwScope, "EventTarget"_s);
+            return throwThisTypeError(lexicalGlobalObject, throwScope, "EventTarget", operationName);
 
         // Note: WebKit Ref-protects thisObject.wrapped() here, but Bun's req.signal lifecycle
         // depends on exact ref-counting; the JS cell already keeps wrapped alive via JSDOMWrapper.

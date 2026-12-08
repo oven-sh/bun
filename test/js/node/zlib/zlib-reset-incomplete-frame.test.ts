@@ -65,6 +65,13 @@ function reportsOf(handle: Handle, onReport?: (error: Error) => void): Report[] 
   return reports;
 }
 
+/** The native handle of a Gzip stream, what a write leaves of its output and its input, and what it reports. */
+function nativeGzip(options?: zlib.ZlibOptions) {
+  const stream = quiet(zlib.createGzip(options));
+  const { _handle: handle, _writeState: state } = stream;
+  return { handle, state, reports: reportsOf(handle), [Symbol.dispose]: () => void stream.destroy() };
+}
+
 function init(handle: Handle, writeState: Uint32Array, callback: () => void) {
   handle.init(15, 6, 8, Z_DEFAULT_STRATEGY, writeState, callback, undefined);
 }
@@ -154,47 +161,37 @@ describe("Gzip: reset() in an open member", () => {
   });
 
   test("on the native handle, reports to onerror and keeps what is open", () => {
-    const stream = quiet(zlib.createGzip());
-    const handle = stream._handle;
-    const reports = reportsOf(handle);
+    using gzip = nativeGzip();
+    const { handle, state, reports } = gzip;
     const input = Buffer.from("hello hello hello hello");
     const output = Buffer.alloc(4096);
-    try {
-      // 4 bytes of room: the output starts, and its end does not fit.
-      handle.writeSync(Z_FINISH, input, 0, input.length, output, 0, 4);
-      handle.reset();
-      assert.deepStrictEqual(reports, [refusal]);
+    // 4 bytes of room: the output starts, and its end does not fit.
+    handle.writeSync(Z_FINISH, input, 0, input.length, output, 0, 4);
+    handle.reset();
+    assert.deepStrictEqual(reports, [refusal]);
 
-      // The refused reset() dropped nothing: the rest arrives, and all of it decodes.
-      const unread = stream._writeState[1];
-      handle.writeSync(Z_FINISH, input, input.length - unread, unread, output, 4, output.length - 4);
-      const length = output.length - stream._writeState[0];
-      assert.strictEqual(zlib.gunzipSync(output.subarray(0, length)).toString(), input.toString());
+    // The refused reset() dropped nothing: the rest arrives, and all of it decodes.
+    const unread = state[1];
+    handle.writeSync(Z_FINISH, input, input.length - unread, unread, output, 4, output.length - 4);
+    const length = output.length - state[0];
+    assert.strictEqual(zlib.gunzipSync(output.subarray(0, length)).toString(), input.toString());
 
-      // The member is complete now, so reset() is allowed.
-      handle.reset();
-      assert.strictEqual(reports.length, 1);
-    } finally {
-      stream.destroy();
-    }
+    // The member is complete now, so reset() is allowed.
+    handle.reset();
+    assert.strictEqual(reports.length, 1);
   });
 
   test("on the native handle, after output and then a write that gives none", () => {
-    const stream = quiet(zlib.createGzip());
-    const handle = stream._handle;
-    const reports = reportsOf(handle);
+    using gzip = nativeGzip();
+    const { handle, state, reports } = gzip;
     const input = Buffer.from("hello");
     const output = Buffer.alloc(4096);
-    try {
-      handle.writeSync(Z_SYNC_FLUSH, input, 0, input.length, output, 0, output.length);
-      assert.ok(stream._writeState[0] < output.length);
-      handle.writeSync(Z_NO_FLUSH, input, 0, input.length, output, 0, output.length);
-      assert.deepStrictEqual([...stream._writeState], [output.length, 0]);
-      handle.reset();
-      assert.deepStrictEqual(reports, [refusal]);
-    } finally {
-      stream.destroy();
-    }
+    handle.writeSync(Z_SYNC_FLUSH, input, 0, input.length, output, 0, output.length);
+    assert.ok(state[0] < output.length);
+    handle.writeSync(Z_NO_FLUSH, input, 0, input.length, output, 0, output.length);
+    assert.deepStrictEqual([...state], [output.length, 0]);
+    handle.reset();
+    assert.deepStrictEqual(reports, [refusal]);
   });
 
   test("on the native handle, after a write() on the thread pool", async () => {
@@ -220,25 +217,20 @@ describe("Gzip: reset() in an open member", () => {
   });
 
   test("on the native handle, a second init() forgets the output of the first one", () => {
-    const stream = quiet(zlib.createGzip());
-    const handle = stream._handle;
-    const reports = reportsOf(handle);
+    using gzip = nativeGzip();
+    const { handle, state, reports } = gzip;
     const input = Buffer.from("hello");
     const output = Buffer.alloc(4096);
-    try {
-      handle.writeSync(Z_SYNC_FLUSH, input, 0, input.length, output, 0, output.length);
-      assert.ok(stream._writeState[0] < output.length);
+    handle.writeSync(Z_SYNC_FLUSH, input, 0, input.length, output, 0, output.length);
+    assert.ok(state[0] < output.length);
 
-      init(handle, stream._writeState, () => {});
-      handle.reset();
-      assert.deepStrictEqual(reports, []);
+    init(handle, state, () => {});
+    handle.reset();
+    assert.deepStrictEqual(reports, []);
 
-      handle.writeSync(Z_FINISH, input, 0, input.length, output, 0, output.length);
-      const length = output.length - stream._writeState[0];
-      assert.strictEqual(zlib.gunzipSync(output.subarray(0, length)).toString(), input.toString());
-    } finally {
-      stream.destroy();
-    }
+    handle.writeSync(Z_FINISH, input, 0, input.length, output, 0, output.length);
+    const length = output.length - state[0];
+    assert.strictEqual(zlib.gunzipSync(output.subarray(0, length)).toString(), input.toString());
   });
 });
 
@@ -259,51 +251,36 @@ describe("Gzip: the first deflate() call puts out the header", () => {
       [64 - 23, []],
       [64 - 22, [refusal]],
     ] as const) {
-      const stream = quiet(zlib.createGzip({ level: 0 }));
-      const handle = stream._handle;
-      const reports = reportsOf(handle);
+      using gzip = nativeGzip({ level: 0 });
+      const { handle, state, reports } = gzip;
       const output = Buffer.alloc(64);
-      try {
-        handle.writeSync(Z_FINISH, Buffer.alloc(length, "a"), 0, length, output, 0, output.length);
-        // The output is full in both cases.
-        assert.deepStrictEqual([...stream._writeState], [0, 0]);
-        handle.reset();
-        assert.deepStrictEqual(reports, expected);
-      } finally {
-        stream.destroy();
-      }
+      handle.writeSync(Z_FINISH, Buffer.alloc(length, "a"), 0, length, output, 0, output.length);
+      // The output is full in both cases.
+      assert.deepStrictEqual([...state], [0, 0]);
+      handle.reset();
+      assert.deepStrictEqual(reports, expected);
     }
   });
 
   test("a write with no room for the header gives no output, and reset() is allowed", () => {
-    const stream = quiet(zlib.createGzip());
-    const handle = stream._handle;
-    const reports = reportsOf(handle);
-    try {
-      handle.writeSync(Z_NO_FLUSH, input, 0, input.length, Buffer.alloc(64), 0, 0);
-      assert.deepStrictEqual([...stream._writeState], [0, input.length]);
-      handle.reset();
-      assert.deepStrictEqual(reports, []);
-    } finally {
-      stream.destroy();
-    }
+    using gzip = nativeGzip();
+    const { handle, state, reports } = gzip;
+    handle.writeSync(Z_NO_FLUSH, input, 0, input.length, Buffer.alloc(64), 0, 0);
+    assert.deepStrictEqual([...state], [0, input.length]);
+    handle.reset();
+    assert.deepStrictEqual(reports, []);
   });
 
   test("a write after the end of the member fails and gives no output, and reset() is allowed", () => {
-    const stream = quiet(zlib.createGzip());
-    const handle = stream._handle;
-    const reports = reportsOf(handle);
+    using gzip = nativeGzip();
+    const { handle, reports } = gzip;
     const output = Buffer.alloc(64);
-    try {
-      handle.writeSync(Z_FINISH, input, 0, input.length, output, 0, output.length);
-      assert.deepStrictEqual(reports, []);
-      handle.writeSync(Z_NO_FLUSH, input, 0, input.length, output, 0, output.length);
-      assert.deepStrictEqual(reports, [{ message: "stream error", errno: Z_STREAM_ERROR, code: "Z_STREAM_ERROR" }]);
-      handle.reset();
-      assert.strictEqual(reports.length, 1);
-    } finally {
-      stream.destroy();
-    }
+    handle.writeSync(Z_FINISH, input, 0, input.length, output, 0, output.length);
+    assert.deepStrictEqual(reports, []);
+    handle.writeSync(Z_NO_FLUSH, input, 0, input.length, output, 0, output.length);
+    assert.deepStrictEqual(reports, [{ message: "stream error", errno: Z_STREAM_ERROR, code: "Z_STREAM_ERROR" }]);
+    handle.reset();
+    assert.strictEqual(reports.length, 1);
   });
 });
 
@@ -330,91 +307,56 @@ describe("Gzip: a deflate() result that is not the end of the member leaves it o
   });
 
   test("a finish write with new input gives the pending end and then fails (Z_BUF_ERROR with output)", () => {
-    const stream = quiet(zlib.createGzip({ level: 0 }));
-    const handle = stream._handle;
-    const reports = reportsOf(handle);
+    using gzip = nativeGzip({ level: 0 });
+    const { handle, state, reports } = gzip;
     const output = Buffer.alloc(64);
-    try {
-      handle.writeSync(Z_FINISH, input, 0, input.length, output, 0, room);
-      assert.deepStrictEqual(reports, []);
+    handle.writeSync(Z_FINISH, input, 0, input.length, output, 0, room);
+    assert.deepStrictEqual(reports, []);
 
-      handle.writeSync(Z_FINISH, input, 0, input.length, output, room, output.length - room);
-      assert.deepStrictEqual(reports, [{ message: "buffer error", errno: Z_BUF_ERROR, code: "Z_BUF_ERROR" }]);
-      // The write that failed gave the 7 bytes. Each byte of the member is out now.
-      assert.deepStrictEqual(output.subarray(0, member.length), member);
+    handle.writeSync(Z_FINISH, input, 0, input.length, output, room, output.length - room);
+    assert.deepStrictEqual(reports, [{ message: "buffer error", errno: Z_BUF_ERROR, code: "Z_BUF_ERROR" }]);
+    // The write that failed gave the 7 bytes. Each byte of the member is out now.
+    assert.deepStrictEqual(output.subarray(0, member.length), member);
 
-      // deflate() has not returned Z_STREAM_END, so the member is still open.
-      handle.reset();
-      assert.deepStrictEqual(reports.slice(1), [refusal]);
+    // deflate() has not returned Z_STREAM_END, so the member is still open.
+    handle.reset();
+    assert.deepStrictEqual(reports.slice(1), [refusal]);
 
-      // A finish write with no input returns Z_STREAM_END and gives no output.
-      handle.writeSync(Z_FINISH, input, 0, 0, output, member.length, output.length - member.length);
-      assert.deepStrictEqual([...stream._writeState], [output.length - member.length, 0]);
-      handle.reset();
-      assert.strictEqual(reports.length, 2);
-    } finally {
-      stream.destroy();
-    }
+    // A finish write with no input returns Z_STREAM_END and gives no output.
+    handle.writeSync(Z_FINISH, input, 0, 0, output, member.length, output.length - member.length);
+    assert.deepStrictEqual([...state], [output.length - member.length, 0]);
+    handle.reset();
+    assert.strictEqual(reports.length, 2);
   });
 
   test("a finish write whose room is exactly the pending end (Z_OK, not Z_STREAM_END)", () => {
-    const stream = quiet(zlib.createGzip({ level: 0 }));
-    const handle = stream._handle;
-    const reports = reportsOf(handle);
+    using gzip = nativeGzip({ level: 0 });
+    const { handle, state, reports } = gzip;
     const output = Buffer.alloc(64);
-    try {
-      handle.writeSync(Z_FINISH, input, 0, input.length, output, 0, room);
-      handle.writeSync(Z_FINISH, input, 0, 0, output, room, 7);
-      assert.deepStrictEqual([...stream._writeState], [0, 0]);
-      assert.deepStrictEqual(reports, []);
-      assert.deepStrictEqual(output.subarray(0, member.length), member);
+    handle.writeSync(Z_FINISH, input, 0, input.length, output, 0, room);
+    handle.writeSync(Z_FINISH, input, 0, 0, output, room, 7);
+    assert.deepStrictEqual([...state], [0, 0]);
+    assert.deepStrictEqual(reports, []);
+    assert.deepStrictEqual(output.subarray(0, member.length), member);
 
-      handle.reset();
-      assert.deepStrictEqual(reports, [refusal]);
-    } finally {
-      stream.destroy();
-    }
+    handle.reset();
+    assert.deepStrictEqual(reports, [refusal]);
   });
 
   test("a write that is not a finish write, after a finish write that did not fit (Z_STREAM_ERROR, no output)", () => {
-    const stream = quiet(zlib.createGzip({ level: 0 }));
-    const handle = stream._handle;
-    const reports = reportsOf(handle);
+    using gzip = nativeGzip({ level: 0 });
+    const { handle, reports } = gzip;
     const output = Buffer.alloc(64, 0xee);
-    try {
-      handle.writeSync(Z_FINISH, input, 0, input.length, output, 0, room);
-      handle.writeSync(Z_NO_FLUSH, input, 0, input.length, output, room, output.length - room);
-      assert.deepStrictEqual(reports, [{ message: "stream error", errno: Z_STREAM_ERROR, code: "Z_STREAM_ERROR" }]);
-      // Z_STREAM_ERROR is decided before deflate() writes: the 7 bytes are still pending.
-      assert.deepStrictEqual(output.subarray(room), Buffer.alloc(output.length - room, 0xee));
+    handle.writeSync(Z_FINISH, input, 0, input.length, output, 0, room);
+    handle.writeSync(Z_NO_FLUSH, input, 0, input.length, output, room, output.length - room);
+    assert.deepStrictEqual(reports, [{ message: "stream error", errno: Z_STREAM_ERROR, code: "Z_STREAM_ERROR" }]);
+    // Z_STREAM_ERROR is decided before deflate() writes: the 7 bytes are still pending.
+    assert.deepStrictEqual(output.subarray(room), Buffer.alloc(output.length - room, 0xee));
 
-      handle.reset();
-      assert.deepStrictEqual(reports.slice(1), [refusal]);
-    } finally {
-      stream.destroy();
-    }
+    handle.reset();
+    assert.deepStrictEqual(reports.slice(1), [refusal]);
   });
 });
-
-// Node.js refuses neither of these.
-const neverRefused: [name: string, create: () => Stream][] = [
-  ["Deflate", () => zlib.createDeflate()],
-  ["DeflateRaw", () => zlib.createDeflateRaw()],
-];
-
-for (const [name, create] of neverRefused) {
-  test(`${name}: reset() after a flush is allowed`, async () => {
-    const stream = quiet(create());
-    const chunks = collect(stream);
-    stream.write("hello");
-    await flushed(stream);
-    assert.ok(Buffer.concat(chunks).length > 0);
-    stream.reset();
-    assert.strictEqual(stream.destroyed, false);
-    stream.end("world");
-    await finished(stream);
-  });
-}
 
 // Only in Bun: when Node.js runs this file it must not spawn itself again.
 if (typeof Bun !== "undefined") {

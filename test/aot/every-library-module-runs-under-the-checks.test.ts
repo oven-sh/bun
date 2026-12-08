@@ -47,7 +47,6 @@ const heldByNoExecutable = new Set<string>([
   "internal:debugger/inspect_helpers",
   "internal:debugger/inspect_probe",
   "internal:debugger/inspect_repl",
-  "internal:debugger/primordials",
   // Started as `node`.
   "internal:console/global",
   "internal:inspector/console_require",
@@ -55,7 +54,6 @@ const heldByNoExecutable = new Set<string>([
   "internal:main/syntax",
   "internal:process/fatal_exception",
   "internal:util/inspect_like_node",
-  "internal:util/syntax_error",
   // --process-timeout
   "internal:process/describe_resources",
   // --build-snapshot and --snapshot-blob
@@ -92,7 +90,6 @@ const heldByNoExecutable = new Set<string>([
   "internal:bench_runner/harness",
   "internal:bench_runner/reporter/json",
   "internal:bench_runner/reporter/spec",
-  "internal:bench_runner/runner",
   "node:dtls",
   "internal:dtls/dtls",
   "internal:dtls/stats",

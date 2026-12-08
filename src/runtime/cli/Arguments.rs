@@ -1313,11 +1313,6 @@ pub(crate) fn disallow_code_generation_from_strings_as_compiled(embedded: &[&bun
     }
 }
 
-/// Parse `argv` into `api::TransformOptions` for the given subcommand.
-///
-/// `command::tag_params(cmd)` does a runtime lookup of the per-subcommand
-/// param table, and the per-`cmd` blocks below are guarded by
-/// `if matches!(cmd, …)`.
 /// Whether this command line starts other processes, or works for a command that runs no program.
 #[cold]
 #[inline(never)]
@@ -1367,6 +1362,11 @@ fn only_launches(cmd: CommandTag) -> bool {
     }
 }
 
+/// Parse `argv` into `api::TransformOptions` for the given subcommand.
+///
+/// `command::tag_params(cmd)` does a runtime lookup of the per-subcommand
+/// param table, and the per-`cmd` blocks below are guarded by
+/// `if matches!(cmd, …)`.
 pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::TransformOptions> {
     let mut diag = clap::Diagnostic::default();
     let table = tag_table(cmd);
@@ -1450,10 +1450,8 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         crate::permission::refuse_flag_among_quotes(unknown_long_flags.iter().map(|it| it.name));
         compile_options::reject_unknown_flags(cmd, &unknown_long_flags);
     }
-    if takes_node_options
-        && as_node.is_none()
-        && !(unknown_long_flags.is_empty() && preset_args.is_empty())
-    {
+    let has_node_flags = !(unknown_long_flags.is_empty() && preset_args.is_empty());
+    if takes_node_options && as_node.is_none() && has_node_flags {
         node_options::check_command_line();
     }
 
@@ -1724,8 +1722,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             | CommandTag::RunAsNodeCommand
     ) {
         let has_node_flag = |name: &'static str| {
-            !(unknown_long_flags.is_empty() && preset_args.is_empty())
-                && node_options::flag_of_process(name) == Some(true)
+            has_node_flags && node_options::flag_of_process(name) == Some(true)
         };
         // `--watch-path` implies it.
         let is_watched = env_var::BUN_INTERNAL_WATCHER_PID
@@ -1769,7 +1766,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         if node_options::is_node() && !has_node_flag("--experimental-quic") {
             bun_resolve_builtins::Gate::Quic.set_open(false);
         }
-        if !(unknown_long_flags.is_empty() && preset_args.is_empty()) {
+        if has_node_flags {
             use bun_resolve_builtins::Gate;
             for gate in [Gate::Ffi, Gate::Sqlite] {
                 if node_options::flag_of_process(gate.option()) == Some(false) {
@@ -1780,7 +1777,6 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         {
             use bun_options_types::node_module_flags::{HAS_LOCAL_STORAGE_FILE, WEB_STORAGE};
             use core::sync::atomic::Ordering::Relaxed;
-            let has_node_flags = !(unknown_long_flags.is_empty() && preset_args.is_empty());
             let has_file =
                 has_node_flags && node_options::text_of_process("--localstorage-file").is_some();
             // On by default in Node.js. Libraries take them for the signs of a browser, so `bun` has to be asked.
@@ -2292,15 +2288,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             Some(b"on") => {
                 bun_core::pretty_errorln!("--use-largepages is no longer supported.");
             }
-            Some(_) => {
-                let argv0 = bun_core::argv().get(0).unwrap_or(bun_core::zstr!("bun"));
-                bun_core::pretty_errorln!(
-                    "{}: invalid value for --use-largepages",
-                    BStr::new(argv0.as_bytes()),
-                );
-                Output::flush();
-                Global::exit(9);
-            }
+            Some(_) => refuse_value("invalid value for --use-largepages"),
         }
 
         if args.flag(b"--experimental-dtls")
@@ -3679,6 +3667,14 @@ fn parse_build_command_options(
     compile_options::parse_build_flags(cmd, args, ctx);
 }
 
+#[cold]
+fn refuse_value(message: &str) -> ! {
+    let argv0 = bun_core::argv().get(0).unwrap_or(bun_core::zstr!("bun"));
+    bun_core::pretty_errorln!("{}: {}", BStr::new(argv0.as_bytes()), message);
+    Output::flush();
+    Global::exit(9);
+}
+
 fn parse_node_module_flags(args: &clap::Args<clap::Help>, cwd: &[u8]) {
     use bun_options_types::node_module_flags::*;
     use core::sync::atomic::Ordering::Relaxed;
@@ -3705,14 +3701,6 @@ fn parse_node_module_flags(args: &clap::Args<clap::Help>, cwd: &[u8]) {
 fn parse_flags_for_uncompiled_code(args: &clap::Args<clap::Help>, cwd: &[u8]) {
     use bun_options_types::node_module_flags::*;
     use core::sync::atomic::Ordering::Relaxed;
-    let refuse = |message: &str| -> ! {
-        let argv0 = bun_core::argv()
-            .get(0)
-            .map_or(&b"bun"[..], |it| it.as_bytes());
-        bun_core::pretty_errorln!("{}: {}", BStr::new(argv0), message);
-        Output::flush();
-        Global::exit(9);
-    };
 
     if let Some(path) = args.option(b"--experimental-package-map") {
         let _ = PACKAGE_MAP.set(bun_paths::Path::resolve(&[cwd, path])[..].into());
@@ -3731,7 +3719,7 @@ fn parse_flags_for_uncompiled_code(args: &clap::Args<clap::Help>, cwd: &[u8]) {
         None => {}
         Some(b"all") => Bun__Node__TraceRequireModule.store(1, Relaxed),
         Some(b"no-node-modules") => Bun__Node__TraceRequireModule.store(2, Relaxed),
-        Some(_) => refuse("invalid value for --trace-require-module"),
+        Some(_) => refuse_value("invalid value for --trace-require-module"),
     }
     match args.option(b"--disable-proto") {
         None => {}
@@ -3753,8 +3741,8 @@ fn parse_flags_for_uncompiled_code(args: &clap::Args<clap::Help>, cwd: &[u8]) {
             b"module" => (true, false),
             b"commonjs-typescript" => (false, true),
             b"module-typescript" => (true, true),
-            _ => refuse(
-                "--input-type must be \"commonjs\", \"module\",\"commonjs-typescript\" or \"module-typescript\"",
+            _ => refuse_value(
+                "--input-type must be \"module\",\"commonjs\", \"module-typescript\" or \"commonjs-typescript\"",
             ),
         };
         let _ = INPUT_TYPE.set(InputType {

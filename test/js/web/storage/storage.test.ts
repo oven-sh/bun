@@ -1,12 +1,6 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunRun, tempDir } from "harness";
 import { join } from "node:path";
-
-async function evaluate(flags: string[], code: string) {
-  await using proc = Bun.spawn({ cmd: [bunExe(), ...flags, "-p", code], env: bunEnv, stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  return { stdout: stdout.trim(), stderr, exitCode };
-}
 
 const types = "[typeof Storage, typeof sessionStorage, 'localStorage' in globalThis].join()";
 
@@ -17,7 +11,7 @@ test.concurrent.each([
   [["--localstorage-file=unused"], "function,object,true"],
   [["--localstorage-file=unused", "--no-webstorage"], "undefined,undefined,false"],
 ])("the globals with %j", async (flags, stdout) => {
-  expect(await evaluate(flags, types)).toEqual({ stdout, stderr: "", exitCode: 0 });
+  expect(await bunRun([...flags, "-p", types])).toSpawn(stdout);
 });
 
 test.concurrent("items are properties, and inherited properties hide them", async () => {
@@ -37,7 +31,7 @@ test.concurrent("items are properties, and inherited properties hide them", asyn
       "a" in sessionStorage,
       require("util").inspect(sessionStorage),
     ])`;
-  const { stdout, stderr, exitCode } = await evaluate(["--webstorage"], code);
+  const { stdout, stderr, exitCode } = await bunRun(["--webstorage", "-p", code]);
   expect(stderr).toBe("");
   expect(JSON.parse(stdout)).toEqual([
     2,
@@ -56,6 +50,6 @@ test.concurrent("items are properties, and inherited properties hide them", asyn
 test.concurrent("localStorage outlives the process", async () => {
   using dir = tempDir("local-storage", {});
   const flags = ["--localstorage-file", join(String(dir), "file")];
-  expect(await evaluate(flags, "localStorage.a = 'b'")).toEqual({ stdout: "b", stderr: "", exitCode: 0 });
-  expect(await evaluate(flags, "localStorage.a")).toEqual({ stdout: "b", stderr: "", exitCode: 0 });
+  expect(await bunRun([...flags, "-p", "localStorage.a = 'b'"])).toSpawn("b");
+  expect(await bunRun([...flags, "-p", "localStorage.a"])).toSpawn("b");
 });

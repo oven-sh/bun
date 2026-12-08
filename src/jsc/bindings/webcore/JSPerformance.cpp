@@ -45,7 +45,6 @@
 #include "JSPerformanceMark.h"
 #include "JSPerformanceResourceTiming.h"
 #include "MessagePort.h"
-#include "ErrorCode.h"
 #include "JSPerformanceMarkOptions.h"
 #include "JSPerformanceMeasure.h"
 #include "JSPerformanceMeasureOptions.h"

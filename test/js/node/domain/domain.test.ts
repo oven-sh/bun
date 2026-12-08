@@ -1,24 +1,12 @@
 // Bun-specific node:domain tests that are not upstream Node tests.
-import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { expect, test } from "bun:test";
+import { bunRun } from "harness";
 
-async function run(
-  src: string,
-  extraArgs: string[] = [],
-): Promise<{ stdout: string; stderr: string; exitCode: number | null; signalCode: string | null }> {
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), ...extraArgs, "-e", src],
-    env: bunEnv,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  return { stdout, stderr, exitCode, signalCode: proc.signalCode };
-}
+const run = (source: string) => bunRun(["-e", source]);
 
 test.concurrent("a non-Domain process.domain does not mask the original error in the fatal path", async () => {
   const r = await run(`require("domain"); process.domain = {}; setTimeout(() => { throw new Error("boom") }, 0)`);
-  expect(r.stderr).toContain("boom");
+  expect(r.stderr).toContain("error: boom");
   expect(r.stderr).not.toContain("listenerCount");
   expect(r.exitCode).toBe(1);
 });
@@ -33,7 +21,7 @@ test.concurrent("a non-Domain process.domain is never pushed onto the stack by a
       d.run(() => { throw new Error("boom"); });
     }, 0);
   `);
-  expect(r.stderr).toContain("from handler");
+  expect(r.stderr).toContain("error: from handler");
   expect(r.stderr).not.toContain("_errorHandler is not a function");
   expect(r.exitCode).toBe(7);
 });
@@ -47,8 +35,8 @@ test.concurrent("a non-Domain process.domain is never assigned to a new EventEmi
     ee.emit("data");
     ee.emit("error", new Error("boom"));
   `);
-  expect(r.stdout.trim()).toBe("ok");
-  expect(r.stderr).toContain("boom");
+  expect(r.stdout).toBe("ok");
+  expect(r.stderr).toContain("error: boom");
   expect(r.stderr).not.toContain("enter is not a function");
   expect(r.stderr).not.toContain("emit is not a function");
   expect(r.exitCode).toBe(1);
@@ -63,7 +51,7 @@ test.concurrent("a null entry in a userland-assigned _stack does not mask the or
     domain._stack = [null, d];
     setTimeout(() => { throw new Error("boom") }, 0);
   `);
-  expect(r.stdout.trim()).toBe("caught:boom");
+  expect(r.stdout).toBe("caught:boom");
   expect(r.stderr).not.toContain("listenerCount");
   expect(r.exitCode).toBe(0);
 });
@@ -79,7 +67,7 @@ test.concurrent(
     AsyncLocalStorage.prototype.getStore = function () { throw new Error("hijacked"); };
     d.run(() => setTimeout(() => { throw new Error("boom") }, 0));
   `);
-    expect(r.stdout.trim()).toBe("caught:boom");
+    expect(r.stdout).toBe("caught:boom");
     expect(r.exitCode).toBe(0);
   },
 );
@@ -97,8 +85,8 @@ test.concurrent("an unbalanced enter() does not leak the previous stack into lat
       }, 1);
     }, 1));
   `);
-  expect(r.stdout.trim()).toBe("stack:d2");
-  expect(r.stderr).toContain("boom");
+  expect(r.stdout).toBe("stack:d2");
+  expect(r.stderr).toContain("error: boom");
   expect(r.exitCode).toBe(1);
 });
 
@@ -113,7 +101,7 @@ test.concurrent("_errorHandler terminates when the domain is active via the proc
     process.domain = d;
     console.log("result:" + d._errorHandler(new Error("boom")));
   `);
-  expect(r.stdout.trim().split("\n")).toEqual(["error-listener:boom", "result:true"]);
+  expect(r.stdout.split("\n")).toEqual(["error-listener:boom", "result:true"]);
   expect(r.exitCode).toBe(0);
 });
 
@@ -124,10 +112,10 @@ test.concurrent("a synchronous throw right after the process.domain setter is no
     const d = require("domain").create();
     d.on("error", e => console.log("handled", e.message));
     process.domain = d;
-    throw new Error("x");
+    throw new Error("boom");
   `);
-  expect(r.stdout.trim()).toBe("");
-  expect(r.stderr).toContain("x");
+  expect(r.stdout).toBe("");
+  expect(r.stderr).toContain("error: boom");
   expect(r.exitCode).toBe(1);
 });
 
@@ -143,7 +131,7 @@ test.concurrent(
     process.on("uncaughtException", e => console.log("UNCAUGHT:" + e.message));
     parent.run(() => child.run(() => { throw new Error("boom"); }));
   `);
-    expect(r.stdout.trim()).toBe("parent-handled:boom");
+    expect(r.stdout).toBe("parent-handled:boom");
     expect(r.exitCode).toBe(0);
   },
 );
@@ -159,7 +147,7 @@ test.concurrent(
        Object.getOwnPropertyDescriptor(d, "active").configurable,
      );`,
     );
-    expect(r.stdout.trim()).toBe("true true true");
+    expect(r.stdout).toBe("true true true");
     expect(r.exitCode).toBe(0);
   },
 );
@@ -174,42 +162,24 @@ test.concurrent(
     d.on("error", er => console.log("domain:" + er.message));
     d.run(() => { process.nextTick(() => { throw new Error("boom"); }); });
   `);
-    expect(r.stdout.trim()).toBe("domain:boom");
+    expect(r.stdout).toBe("domain:boom");
     expect(r.exitCode).toBe(0);
   },
 );
 
-test.concurrent("Worker: throwing domain error handler emits parent 'error' and exits 1", async () => {
+test.concurrent.each([
+  ["the 'error' listener of a domain", `require("domain").create().on("error", handler).run(throwLater)`],
+  ["a capture callback", `process.setUncaughtExceptionCaptureCallback(handler); throwLater()`],
+])("a Worker ends with what %s throws", async (_, start) => {
   const r = await run(`
-    const { Worker } = require("worker_threads");
-    const w = new Worker(
-      \`const d = require("domain").create();
-       d.on("error", () => { throw new Error("from handler") });
-       d.run(() => process.nextTick(() => { throw new Error("original") }));\`,
+    new (require("worker_threads").Worker)(
+      \`const handler = () => { throw new Error("from handler") };
+       const throwLater = () => process.nextTick(() => { throw new Error("original") });
+       ${start}\`,
       { eval: true },
-    );
-    let sawError = false;
-    w.on("error", e => { sawError = true; console.log("error:" + e.message); });
-    w.on("exit", code => { console.log("exit:" + code + ":" + sawError); });
+    ).on("error", e => console.log("error:" + e.message)).on("exit", code => console.log("exit:" + code));
   `);
-  expect(r.stdout.trim().split("\n")).toEqual(["error:from handler", "exit:1:true"]);
-  expect(r.exitCode).toBe(0);
-});
-
-test.concurrent("Worker: throwing capture callback emits parent 'error' and exits 1", async () => {
-  const r = await run(`
-    const { Worker } = require("worker_threads");
-    const w = new Worker(
-      \`process.setUncaughtExceptionCaptureCallback(() => { throw new Error("from capture") });
-       process.nextTick(() => { throw new Error("original") });\`,
-      { eval: true },
-    );
-    let sawError = false;
-    w.on("error", e => { sawError = true; console.log("error:" + e.message); });
-    w.on("exit", code => { console.log("exit:" + code + ":" + sawError); });
-  `);
-  expect(r.stdout.trim().split("\n")).toEqual(["error:from capture", "exit:1:true"]);
-  expect(r.exitCode).toBe(0);
+  expect(r).toSpawn("error:from handler\nexit:1");
 });
 
 test.concurrent("an emitter that captures rejections and is older than node:domain emits in its domain", async () => {
@@ -222,7 +192,7 @@ test.concurrent("an emitter that captures rejections and is older than node:doma
     e.on("x", async () => { console.log("active=" + (process.domain === d)); throw new Error("boom") });
     e.emit("x");
   `);
-  expect(r.stdout.trim().split("\n")).toEqual(["active=true", "domain:boom"]);
+  expect(r.stdout.split("\n")).toEqual(["active=true", "domain:boom"]);
   expect(r.exitCode).toBe(0);
 });
 
@@ -238,7 +208,7 @@ test.concurrent(
     d2.run(() => process.nextTick(() => d2.run(() => {})));
     d1.run(() => { throw new Error("sync"); });
   `);
-    expect(r.stdout.trim()).toBe("d1:sync");
+    expect(r.stdout).toBe("d1:sync");
     expect(r.exitCode).toBe(0);
   },
 );
@@ -254,28 +224,21 @@ test.concurrent(
     throw new Error("after await");
   `);
     expect(r.stdout).toBe("");
-    expect(r.stderr).toContain("after await");
+    expect(r.stderr).toContain("error: after await");
     expect(r.exitCode).toBe(1);
   },
 );
 
-// Node routes unhandled rejections to domain 'error' via promiseInfo.domain
-describe("unhandled-rejections × domain (promiseInfo.domain)", () => {
-  for (const mode of ["strict", "throw", "warn", "warn-with-error-code", "none"] as const) {
-    test.todo(`--unhandled-rejections=${mode}: rejection inside d.run() is delivered to domain 'error'`, async () => {
-      const r = await run(
-        `
-        const d = require("domain").create();
-        d.on("error", er => { console.log("domain:" + er.message); process.exit(0); });
-        d.run(() => Promise.reject(new Error("boom")));
-      `,
-        [`--unhandled-rejections=${mode}`],
-      );
-      expect(r.stdout.trim()).toBe("domain:boom");
-      expect(r.exitCode).toBe(0);
-    });
-  }
-});
+test.concurrent.each(["throw", "warn", "warn-with-error-code", "none"])(
+  "a rejection inside d.run() goes to the domain with --unhandled-rejections=%s",
+  async mode => {
+    const source = `
+      const d = require("domain").create();
+      d.on("error", er => { console.log("domain:" + er.message); process.exit(0); });
+      d.run(() => Promise.reject(new Error("boom")));`;
+    expect(await bunRun([`--unhandled-rejections=${mode}`, "-e", source])).toSpawn("domain:boom");
+  },
+);
 
 test.concurrent.each([
   `new AsyncResource("a").runInAsyncScope(emit)`,
@@ -298,6 +261,6 @@ test.concurrent.each([
     console.log(process.domain === d, domain._stack.length);
     setImmediate(() => { throw new Error("outside"); });
   `);
-  expect(r.stdout).toBe("true 1\nfalse 0\n");
+  expect(r.stdout).toBe("true 1\nfalse 0");
   expect(r.exitCode).toBe(1);
 });

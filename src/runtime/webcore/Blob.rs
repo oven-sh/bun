@@ -2324,9 +2324,8 @@ impl BlobExt for Blob {
         let mut joiner = bun_core::string_joiner::StringJoiner::default();
         let mut could_have_non_ascii = false;
         let mut part_ends: Vec<SizeType> = Vec::new();
-        let streams_by_part = REQUIRE_ARRAY
-            && bun_options_types::node_module_flags::PRETEND_TO_BE_NODE
-                .load(core::sync::atomic::Ordering::Relaxed);
+        let streams_by_part =
+            REQUIRE_ARRAY && bun_options_types::node_module_flags::pretends_to_be_node();
 
         loop {
             match current.js_type_loose() {

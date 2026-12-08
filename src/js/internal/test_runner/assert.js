@@ -1,5 +1,5 @@
 // Ported from Node.js v26.12.1 lib/internal/test_runner/assert.js
-const { SafeMap } = require("internal/test_runner/primordials");
+const { SafeMap } = require("internal/node_primordials");
 const { validateFunction, validateInteger, validateString } = require("internal/test_runner/shims");
 const { isDeepStrictEqual } = require("internal/util/comparisons");
 const assert = require("node:assert");

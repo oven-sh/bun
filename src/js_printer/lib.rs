@@ -7707,10 +7707,7 @@ pub fn print_ast<'a, const ASCII_ONLY: bool, const GENERATE_SOURCE_MAP: bool>(
         source_map_builder,
     );
     printer.was_lazy_export = tree.has_lazy_export;
-    if ASCII_ONLY
-        && bun_options_types::node_module_flags::PRETEND_TO_BE_NODE
-            .load(core::sync::atomic::Ordering::Relaxed)
-    {
+    if ASCII_ONLY && bun_options_types::node_module_flags::pretends_to_be_node() {
         printer.source_of_node = source.contents();
     }
     // Borrowck: `opts` was moved into `Printer::init`; populate

@@ -22,7 +22,7 @@ const {
   SetPrototypeClear,
   SetPrototypeValues,
   Symbol,
-} = require("internal/test_runner/primordials");
+} = require("internal/node_primordials");
 const { Readable } = require("node:stream");
 const { deserializeError, serializeError } = require("internal/error_serdes");
 const { isError } = require("internal/test_runner/shims");

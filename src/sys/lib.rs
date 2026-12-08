@@ -7061,6 +7061,13 @@ pub mod net {
             Some(SocketAddrV6::new(v6.addr.into(), port, flowinfo, v6.scope_id).into())
         }
 
+        pub fn octets_and_port(&self) -> Option<(&[u8], u16)> {
+            if let Some(v4) = self.as_in4() {
+                return Some((bun_core::bytes_of(&v4.addr), u16::from_be(v4.port)));
+            }
+            (self.as_in6()).map(|v6| (&v6.addr[..], u16::from_be(v6.port)))
+        }
+
         /// `None` unless the family is `AF_INET` or `AF_INET6`.
         #[cfg(unix)]
         pub fn port(&self) -> Option<u16> {

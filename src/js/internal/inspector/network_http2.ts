@@ -2,9 +2,9 @@
 // http2 client's diagnostics_channel events into inspector Network events.
 const {
   kInspectorRequestId,
-  kResourceType,
   getMonotonicTime,
   getNextRequestId,
+  headerValueToString,
   registerDiagnosticChannels,
   sniffMimeType,
 } = require("internal/inspector/network");
@@ -12,21 +12,16 @@ const { Network } = require("node:inspector");
 const {
   HTTP2_HEADER_AUTHORITY,
   HTTP2_HEADER_CONTENT_TYPE,
-  HTTP2_HEADER_COOKIE,
   HTTP2_HEADER_METHOD,
   HTTP2_HEADER_PATH,
   HTTP2_HEADER_SCHEME,
-  HTTP2_HEADER_SET_COOKIE,
   HTTP2_HEADER_STATUS,
   NGHTTP2_NO_ERROR,
 } = require("node:http2").constants;
 const EventEmitter = require("node:events");
-const { Buffer } = require("node:buffer");
 
 const kRequestUrl = Symbol("kRequestUrl");
 
-// Convert a Headers object (Map<string, number | string | string[]>) to a
-// plain object (Map<string, string>).
 function convertHeaderObject(headers: Record<string, unknown> = {}) {
   let scheme: string | undefined;
   let authority: string | undefined;
@@ -57,17 +52,7 @@ function convertHeaderObject(headers: Record<string, unknown> = {}) {
       mimeType = result.mimeType;
     }
 
-    if (typeof value === "string") {
-      dict[key] = value;
-    } else if ($isArray(value)) {
-      if (lowerCasedKey === HTTP2_HEADER_COOKIE) dict[key] = value.join("; ");
-      // ChromeDevTools frontend treats 'set-cookie' as a special case
-      // https://github.com/ChromeDevTools/devtools-frontend/blob/4275917f84266ef40613db3c1784a25f902ea74e/front_end/core/sdk/NetworkRequest.ts#L1368
-      else if (lowerCasedKey === HTTP2_HEADER_SET_COOKIE) dict[key] = value.join("\n");
-      else dict[key] = value.join(", ");
-    } else {
-      dict[key] = String(value);
-    }
+    dict[key] = headerValueToString(lowerCasedKey, value);
   }
 
   const url = `${scheme}://${authority}${path}`;
@@ -106,7 +91,7 @@ function onClientStreamError({ stream, error }: any) {
   Network.loadingFailed({
     requestId: stream[kInspectorRequestId],
     timestamp: getMonotonicTime(),
-    type: kResourceType.Other,
+    type: "Other",
     errorText: error.message,
   });
 }
@@ -149,7 +134,6 @@ function onClientStreamBodyChunkSent({ stream, writev, data, encoding }: any) {
   });
 }
 
-// Mark a request body as fully sent.
 function onClientStreamBodySent({ stream }: any) {
   if (typeof stream[kInspectorRequestId] !== "string") {
     return;
@@ -172,7 +156,7 @@ function onClientStreamFinish({ stream, headers }: any) {
   Network.responseReceived({
     requestId: stream[kInspectorRequestId],
     timestamp: getMonotonicTime(),
-    type: kResourceType.Other,
+    type: "Other",
     response: {
       url: stream[kRequestUrl],
       status: statusCode,

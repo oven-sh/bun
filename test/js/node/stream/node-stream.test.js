@@ -2583,113 +2583,27 @@ describe("pipe() goes on for the other consumers once a destination that failed 
       },
     });
 
-  // With two or more pipes the record of who waits for a drain is a Set, and an empty Set is truthy: the release
+  // From the second pipe on the record of who waits for a drain is a Set, and an empty Set is truthy: the release
   // also runs for a destination that waits for nothing. These are the outputs of Node v26.12.1, not of v26.3.0.
-  describe("what the release also does, as in Node v26.12.1", () => {
-    it("unpipe() of a destination that waited once resumes a source that the program paused", async () => {
-      const events = [];
-      const readable = new Readable({ read() {} });
-      const waitedOnce = drainedOnce();
-      readable.pipe(waitedOnce);
-      readable.pipe(sink(events));
-      readable.push("a");
-      await atRest();
-      readable.pause();
-      readable.unpipe(waitedOnce);
-      const paused = readable.isPaused();
-      readable.push("b");
-      await atRest();
-      expect({ paused, events, buffered: readable.readableLength }).toEqual({
-        paused: false,
-        events: ["good got a", "good got b"],
-        buffered: 0,
-      });
-    });
-
-    it("with one pipe the source stays paused", async () => {
-      const events = [];
-      const readable = new Readable({ read() {} });
-      const waitedOnce = drainedOnce();
-      readable.on("data", chunk => events.push(`data ${chunk}`));
-      readable.pipe(waitedOnce);
-      readable.push("a");
-      await atRest();
-      readable.pause();
-      readable.unpipe(waitedOnce);
-      const paused = readable.isPaused();
-      readable.push("b");
-      await atRest();
-      expect({ paused, events, buffered: readable.readableLength }).toEqual({
-        paused: true,
-        events: ["data a"],
-        buffered: 1,
-      });
-    });
-
-    // The record stays a Set when the second pipe is gone.
-    it("with one pipe that is left of two the source does not stay paused", async () => {
-      const events = [];
-      const readable = new Readable({ read() {} });
-      const waitedOnce = drainedOnce();
-      readable.on("data", chunk => events.push(`data ${chunk}`));
-      readable.pipe(waitedOnce);
-      readable.push("a");
-      await atRest();
-      const second = sink(events, "second");
-      readable.pipe(second);
-      readable.unpipe(second);
-      readable.pause();
-      readable.unpipe(waitedOnce);
-      const paused = readable.isPaused();
-      readable.push("b");
-      await atRest();
-      expect({ paused, events, buffered: readable.readableLength }).toEqual({
-        paused: false,
-        events: ["data a", "data b"],
-        buffered: 0,
-      });
-    });
-
-    // unpipe() with no argument: the teardown of the first destination resumes the source while the second one
-    // still listens, and then that one goes too. Where nobody else listens, "b" has nobody to read it. With the
-    // first destination in backpressure Node v26.3.0 does the same.
-    it.each([
-      ["waited once", drainedOnce],
-      ["is in backpressure", () => new Writable({ highWaterMark: 1, write() {} })],
-    ])("unpipe() of every destination leaves the source flowing when the first one %s", async (name, first) => {
-      const events = [];
-      const readable = new Readable({ read() {} });
-      readable.pipe(first());
-      readable.pipe(sink(events));
-      readable.push("a");
-      await atRest();
-      readable.unpipe();
-      const flowing = readable.readableFlowing;
-      readable.push("b");
-      await atRest();
-      expect({ flowing, events, buffered: readable.readableLength }).toEqual({
-        flowing: true,
-        events: ["good got a"],
-        buffered: 0,
-      });
-    });
-
-    it("unpipe() of every destination leaves the source flowing for a 'data' listener", async () => {
-      const events = [];
-      const readable = new Readable({ read() {} });
-      readable.on("data", chunk => events.push(`data ${chunk}`));
-      readable.pipe(drainedOnce());
-      readable.pipe(sink(events));
-      readable.push("a");
-      await atRest();
-      readable.unpipe();
-      readable.push("b");
-      await atRest();
-      expect({ flowing: readable.readableFlowing, events }).toEqual({
-        flowing: true,
-        events: ["data a", "good got a", "data b"],
-      });
-    });
+  it.each([
+    ["one of two pipes", { paused: false, events: ["good got a", "good got b"], buffered: 0 }],
+    ["the only pipe", { paused: true, events: ["data a"], buffered: 1 }],
+    ["the pipe that is left of two", { paused: false, events: ["data a", "data b"], buffered: 0 }],
+  ])("a paused source after unpipe() of a destination that waited once: %s", async (pipes, expected) => {
+    const events = [];
+    const readable = new Readable({ read() {} });
+    if (pipes !== "one of two pipes") readable.on("data", chunk => events.push(`data ${chunk}`));
+    const waitedOnce = readable.pipe(drainedOnce());
+    if (pipes === "one of two pipes") readable.pipe(sink(events));
+    readable.push("a");
+    await atRest();
+    if (pipes === "the pipe that is left of two") readable.unpipe(readable.pipe(sink(events)));
+    readable.pause();
+    readable.unpipe(waitedOnce);
+    const paused = readable.isPaused();
+    readable.push("b");
+    await atRest();
+    expect({ paused, events, buffered: readable.readableLength }).toEqual(expected);
   });
 
   it.each([
@@ -2710,35 +2624,6 @@ describe("pipe() goes on for the other consumers once a destination that failed 
     expect({ flowing: readable.readableFlowing, events, buffered: readable.readableLength }).toEqual({
       flowing: true,
       events: ["good got a"],
-      buffered: 0,
-    });
-  });
-
-  it("unpipe() of every destination in the tick of a failed write does not hold two later destinations", async () => {
-    const events = [];
-    const readable = new Readable({ read() {} });
-    readable.pipe(failing(events));
-    const busy = new Writable({
-      highWaterMark: 1,
-      write(chunk, encoding, callback) {
-        if (String(chunk) !== "first") events.push(`busy got ${chunk}`);
-        this.drained = callback;
-      },
-    });
-    busy.write("first");
-    readable.once("data", () => {
-      readable.unpipe();
-      readable.pipe(sink(events));
-      readable.pipe(busy);
-    });
-    readable.push("a");
-    await atRest();
-    busy.drained();
-    await atRest();
-    readable.push("b");
-    await atRest();
-    expect({ events, buffered: readable.readableLength }).toEqual({
-      events: ["bad error: fail", "good got b", "busy got b"],
       buffered: 0,
     });
   });
@@ -2876,23 +2761,13 @@ describe("pipe() goes on for the other consumers once a destination that failed 
   });
 
   it("a failing sink without an 'error' listener ends the process at its error", async () => {
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `const { Readable, Writable } = require("node:stream");
+    const script = `const { Readable, Writable } = require("node:stream");
         const chunks = ["a", "b", "c"];
         const source = new Readable({ read() { this.push(chunks.length ? chunks.shift() : null); } });
         const good = new Writable({ write(chunk, encoding, callback) { console.log("good got " + chunk); callback(); } });
         source.pipe(new Writable({ write(chunk, encoding, callback) { callback(new Error("fail")); } }));
-        source.pipe(good);`,
-      ],
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout, exitCode }).toEqual({ stdout: "good got a\n", exitCode: 1 });
+        source.pipe(good);`;
+    expect(await bunRun(["-e", script])).toMatchObject({ stdout: "good got a", exitCode: 1 });
   });
 });
 

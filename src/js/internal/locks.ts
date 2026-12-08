@@ -111,7 +111,6 @@ const kMode = Symbol("kMode");
 const kConstructLock = Symbol("kConstructLock");
 const kConstructLockManager = Symbol("kConstructLockManager");
 
-// WebIDL dictionary LockOptions
 const convertLockOptions = createDictionaryConverter([
   { key: "ifAvailable", converter: converters.boolean, defaultValue: false },
   { key: "mode", converter: createEnumConverter("LockMode", ["shared", "exclusive"]), defaultValue: "exclusive" },
@@ -156,12 +155,10 @@ Object.defineProperties(Lock.prototype, {
   },
 });
 
-// Helper to create Lock objects from internal C++ lock data
 function createLock(internalLock) {
   return internalLock === null ? null : new Lock(kConstructLock, internalLock.name, internalLock.mode);
 }
 
-// Convert LOCK_STOLEN_ERROR to AbortError DOMException
 function convertLockError(error) {
   if (error?.message === locks.LOCK_STOLEN_ERROR) {
     return $makeAbortError("The operation was aborted");
@@ -215,7 +212,6 @@ class LockManager {
       options = kEmptyObject;
     }
 
-    // Convert LockOptions dictionary
     options = convertLockOptions(options);
 
     const { mode, ifAvailable, steal, signal } = options;
@@ -227,37 +223,24 @@ class LockManager {
     }
 
     if (name[0] === "-") {
-      // If name starts with U+002D HYPHEN-MINUS (-), then reject promise with a
-      // "NotSupportedError" DOMException.
       throw new DOMException("Lock name may not start with hyphen", "NotSupportedError");
     }
 
     if (ifAvailable === true && steal === true) {
-      // If both options' steal dictionary member and option's
-      // ifAvailable dictionary member are true, then reject promise with a
-      // "NotSupportedError" DOMException.
       throw new DOMException("ifAvailable and steal are mutually exclusive", "NotSupportedError");
     }
 
     if (mode !== locks.LOCK_MODE_EXCLUSIVE && steal === true) {
-      // If options' steal dictionary member is true and options' mode
-      // dictionary member is not "exclusive", then return a promise rejected
-      // with a "NotSupportedError" DOMException.
       throw new DOMException(`mode: "${locks.LOCK_MODE_SHARED}" and steal are mutually exclusive`, "NotSupportedError");
     }
 
     if (signal && (steal === true || ifAvailable === true)) {
-      // If options' signal dictionary member is present, and either of
-      // options' steal dictionary member or options' ifAvailable dictionary
-      // member is true, then return a promise rejected with a
-      // "NotSupportedError" DOMException.
       throw new DOMException("signal cannot be used with steal or ifAvailable", "NotSupportedError");
     }
 
     const clientId = `node-${process.pid}-${threadId()}`;
     publishLockRequestStart(name, mode);
 
-    // Handle requests with AbortSignal
     if (signal) {
       return new Promise((resolve, reject) => {
         let lockGranted = false;
@@ -285,7 +268,6 @@ class LockManager {
         try {
           const released = locks.request(name, clientId, mode, steal, ifAvailable, wrappedCallback);
 
-          // When released promise settles, clean up listener and resolve main promise
           released
             .then(
               result => {
@@ -319,7 +301,6 @@ class LockManager {
       return callback(lock);
     };
 
-    // Standard request without signal
     try {
       const result = await locks.request(name, clientId, mode, steal, ifAvailable, wrapCallback);
       publishLockRequestEnd(name, mode, ifAvailable, steal, undefined);

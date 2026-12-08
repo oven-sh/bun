@@ -5,10 +5,11 @@
 
 #include "BunClientData.h"
 #include "BunProcess.h"
+#include "ErrorCode.h"
 #include "ErrorStackFrame.h"
 #include "ErrorStackTrace.h"
 #include "InternalModuleRegistry.h"
-#include "ModuleLoader.h"
+#include "ModuleHooks.h"
 #include "NodeVM.h"
 #include "PathInlines.h"
 #include "ZigGlobalObject.h"
@@ -277,21 +278,6 @@ static bool isThrownByNativeCodeOfNode(VM& vm, ErrorInstance* error, StringView 
         "ERR_CLOSED_MESSAGE_PORT"_s,
         "ERR_CONSTRUCT_CALL_INVALID"_s,
         "ERR_CPU_PROFILE_TOO_MANY"_s,
-        "ERR_CRYPTO_INVALID_AUTH_TAG"_s,
-        "ERR_CRYPTO_INVALID_CURVE"_s,
-        "ERR_CRYPTO_INVALID_IV"_s,
-        "ERR_CRYPTO_INVALID_KEYLEN"_s,
-        "ERR_CRYPTO_INVALID_KEYPAIR"_s,
-        "ERR_CRYPTO_INVALID_KEYTYPE"_s,
-        "ERR_CRYPTO_INVALID_MESSAGELEN"_s,
-        "ERR_CRYPTO_INVALID_SCRYPT_PARAMS"_s,
-        "ERR_CRYPTO_JWK_UNSUPPORTED_CURVE"_s,
-        "ERR_CRYPTO_JWK_UNSUPPORTED_KEY_TYPE"_s,
-        "ERR_CRYPTO_OPERATION_FAILED"_s,
-        "ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH"_s,
-        "ERR_CRYPTO_UNKNOWN_CIPHER"_s,
-        "ERR_CRYPTO_UNKNOWN_DH_GROUP"_s,
-        "ERR_CRYPTO_UNSUPPORTED_OPERATION"_s,
         "ERR_DLOPEN_DISABLED"_s,
         "ERR_DLOPEN_FAILED"_s,
         "ERR_HEAP_PROFILE_HAVE_BEEN_STARTED"_s,
@@ -304,18 +290,15 @@ static bool isThrownByNativeCodeOfNode(VM& vm, ErrorInstance* error, StringView 
         "ERR_MEMORY_ALLOCATION_FAILED"_s,
         "ERR_MESSAGE_TARGET_CONTEXT_UNAVAILABLE"_s,
         "ERR_MISSING_PASSPHRASE"_s,
-        "ERR_OSSL_EVP_INVALID_DIGEST"_s,
         "ERR_PROTO_ACCESS"_s,
         "ERR_SCRIPT_EXECUTION_TIMEOUT"_s,
         "ERR_STRING_TOO_LONG"_s,
-        "ERR_TLS_INVALID_PROTOCOL_METHOD"_s,
-        "ERR_TLS_PSK_SET_IDENTITY_HINT_FAILED"_s,
         "ERR_VM_MODULE_CACHED_DATA_REJECTED"_s,
         "ERR_WASI_NOT_STARTED"_s,
         "ERR_ZLIB_INITIALIZATION_FAILED"_s,
     };
     if (code != "ERR_ACCESS_DENIED"_s)
-        return std::ranges::any_of(codes, [&](auto it) { return code == it; });
+        return isThrownOnlyByNativeCryptoOfNode(code) || std::ranges::any_of(codes, [&](auto it) { return code == it; });
     JSValue message = error->getDirect(vm, vm.propertyNames->message);
     auto text = message && message.isString() ? asString(message)->tryGetValueImpl() : nullptr;
     return text && text->startsWith("Access to this API has been restricted. "_s);
@@ -465,17 +448,6 @@ static JSFunction* createCheckSyntax(JSGlobalObject* globalObject)
     return JSFunction::create(getVM(globalObject), globalObject, 3, "checkSyntax"_s, jsFunctionCheckSyntax, ImplementationVisibility::Private);
 }
 
-static JSValue callFatalExceptionModule(Zig::GlobalObject* globalObject, ASCIILiteral name, const ArgList& arguments)
-{
-    auto& vm = getVM(globalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue module = DeclaredModuleLoad::requireForCommandLine(globalObject, InternalModuleRegistry::InternalProcessFatalException);
-    RETURN_IF_EXCEPTION(scope, {});
-    JSValue function = module.get(globalObject, Identifier::fromString(vm, name));
-    RETURN_IF_EXCEPTION(scope, {});
-    RELEASE_AND_RETURN(scope, JSC::call(globalObject, function, getCallData(function), jsUndefined(), arguments));
-}
-
 NEVER_INLINE String textOfUnsettledAwait(Zig::GlobalObject* globalObject, const String& key, int line, int column)
 {
     BUN_REMOVABLE_DEFINITION(Tools, textOfUnsettledAwait);
@@ -486,7 +458,7 @@ NEVER_INLINE String textOfUnsettledAwait(Zig::GlobalObject* globalObject, const 
     arguments.append(jsString(vm, isFile ? URL::fileURLWithFileSystemPath(key).string() : key));
     arguments.append(jsNumber(line));
     arguments.append(jsNumber(column));
-    JSValue text = callFatalExceptionModule(globalObject, "textOfUnsettledAwait"_s, arguments);
+    JSValue text = callExportForCommandLine(globalObject, InternalModuleRegistry::InternalProcessFatalException, "textOfUnsettledAwait"_s, arguments);
     RETURN_IF_EXCEPTION(scope, {});
     RELEASE_AND_RETURN(scope, text.toWTFString(globalObject));
 }
@@ -500,7 +472,7 @@ extern "C" EncodedJSValue Bun__buildErrorAsSyntaxError(JSGlobalObject* lexicalGl
     MarkedArgumentBuffer arguments;
     arguments.append(JSValue::decode(error));
     arguments.append(createCheckSyntax(globalObject));
-    JSValue result = callFatalExceptionModule(globalObject, "asSyntaxError"_s, arguments);
+    JSValue result = callExportForCommandLine(globalObject, InternalModuleRegistry::InternalProcessFatalException, "asSyntaxError"_s, arguments);
     if (scope.exception()) [[unlikely]] {
         (void)scope.tryClearException();
         return error;
@@ -528,7 +500,7 @@ extern "C" bool Bun__printFatalException(JSGlobalObject* lexicalGlobalObject, En
     arguments.append(value);
     arguments.append(JSValue::decode(frames));
     arguments.append(jsBoolean(isDecorated));
-    JSValue result = callFatalExceptionModule(globalObject, "textOfFatalException"_s, arguments);
+    JSValue result = callExportForCommandLine(globalObject, InternalModuleRegistry::InternalProcessFatalException, "textOfFatalException"_s, arguments);
     String text = scope.exception() ? String() : result.toWTFString(globalObject);
     if (scope.exception()) [[unlikely]] {
         (void)scope.tryClearException();

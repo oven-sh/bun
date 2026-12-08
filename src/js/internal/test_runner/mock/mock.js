@@ -7,14 +7,10 @@ const {
   FunctionPrototypeBind,
   FunctionPrototypeCall,
   ObjectAssign,
-  ObjectDefineProperties,
   ObjectDefineProperty,
   ObjectGetOwnPropertyDescriptor,
-  ObjectGetOwnPropertyDescriptors,
   ObjectGetPrototypeOf,
   ObjectKeys,
-  ObjectSetPrototypeOf,
-  ObjectValues,
   Proxy,
   ReflectApply,
   ReflectConstruct,
@@ -23,28 +19,25 @@ const {
   StringPrototypeIncludes,
   StringPrototypeSlice,
   StringPrototypeStartsWith,
-} = require("internal/test_runner/primordials");
-const esmLoader = require("internal/test_runner/shims").esmLoader;
-const { getOptionValue } = require("internal/test_runner/shims");
+  copyOwnProperties,
+} = require("internal/node_primordials");
+const { Module, cascadedLoader, getOptionValue } = require("internal/test_runner/shims");
 const { fileURLToPath, isURL, pathToFileURL, URLParse } = require("internal/test_runner/shims");
 const {
   deprecateProperty,
   emitExperimentalWarning,
   getCallerLocation,
   kEmptyObject,
-} = require("internal/test_runner/shims");
-let debug = require("internal/test_runner/shims").debuglog("test_runner", fn => {
-  debug = fn;
-});
-const {
   validateBoolean,
   validateFunction,
   validateInteger,
   validateObject,
   validateOneOf,
 } = require("internal/test_runner/shims");
+let debug = require("internal/test_runner/shims").debuglog("test_runner", fn => {
+  debug = fn;
+});
 const { MockTimers } = require("internal/test_runner/mock_timers");
-const { Module } = require("internal/test_runner/shims");
 const { _nodeModulePaths, _resolveFilename, isBuiltin } = Module;
 function kDefaultFunction() {}
 const enableModuleMocking = getOptionValue("--experimental-test-module-mocks");
@@ -79,36 +72,19 @@ class MockFunctionContext {
     this.#times = times;
   }
 
-  /**
-   * Gets an array of recorded calls made to the mock function.
-   * @returns {Array} An array of recorded calls.
-   */
   get calls() {
     return ArrayPrototypeSlice(this.#calls, 0);
   }
 
-  /**
-   * Retrieves the number of times the mock function has been called.
-   * @returns {number} The call count.
-   */
   callCount() {
     return this.#calls.length;
   }
 
-  /**
-   * Sets a new implementation for the mock function.
-   * @param {Function} implementation - The new implementation for the mock function.
-   */
   mockImplementation(implementation) {
     validateFunction(implementation, "implementation");
     this.#implementation = implementation;
   }
 
-  /**
-   * Replaces the implementation of the function only once.
-   * @param {Function} implementation - The substitute function.
-   * @param {number} [onCall] - The call index to be replaced.
-   */
   mockImplementationOnce(implementation, onCall) {
     validateFunction(implementation, "implementation");
     const nextCall = this.#calls.length;
@@ -117,14 +93,10 @@ class MockFunctionContext {
     this.#mocks.set(call, implementation);
   }
 
-  /**
-   * Restores the original function that was mocked.
-   */
   restore() {
     const { descriptor, object, original, methodName } = this.#restore;
 
     if (typeof methodName === "string") {
-      // This is an object method spy.
       ObjectDefineProperty(object, methodName, { __proto__: null, ...descriptor });
     } else {
       // This is a bare function spy. There isn't much to do here but make
@@ -133,25 +105,14 @@ class MockFunctionContext {
     }
   }
 
-  /**
-   * Resets the recorded calls to the mock function
-   */
   resetCalls() {
     this.#calls = [];
   }
 
-  /**
-   * Tracks a call made to the mock function.
-   * @param {object} call - The call details.
-   */
   trackCall(call) {
     ArrayPrototypePush(this.#calls, call);
   }
 
-  /**
-   * Gets the next implementation to use for the mock function.
-   * @returns {Function} The next implementation.
-   */
   nextImpl() {
     const nextCall = this.#calls.length;
     const mock = this.#mocks.get(nextCall);
@@ -318,27 +279,14 @@ class MockPropertyContext {
     });
   }
 
-  /**
-   * Gets an array of recorded accesses (get/set) to the property.
-   * @returns {Array} An array of access records.
-   */
   get accesses() {
     return ArrayPrototypeSlice(this.#accesses, 0);
   }
 
-  /**
-   * Retrieves the number of times the property was accessed (get or set).
-   * @returns {number} The total number of accesses.
-   */
   accessCount() {
     return this.#accesses.length;
   }
 
-  /**
-   * Sets a new value for the property.
-   * @param {any} value - The new value to be set.
-   * @throws {Error} If the property is not writable.
-   */
   mockImplementation(value) {
     if (!this.#descriptor.writable) {
       throw $ERR_INVALID_ARG_VALUE("propertyName", this.#propertyName, "cannot be set");
@@ -367,11 +315,6 @@ class MockPropertyContext {
     return accessValue;
   }
 
-  /**
-   * Sets a value to be used only for the next access (get or set), or a specific access index.
-   * @param {any} value - The value to be used once.
-   * @param {number} [onAccess] - The access index to be replaced.
-   */
   mockImplementationOnce(value, onAccess) {
     const nextAccess = this.#accesses.length;
     const accessIndex = onAccess ?? nextAccess;
@@ -379,16 +322,10 @@ class MockPropertyContext {
     this.#onceValues.set(accessIndex, value);
   }
 
-  /**
-   * Resets the recorded accesses to the property.
-   */
   resetAccesses() {
     this.#accesses = [];
   }
 
-  /**
-   * Restores the original value of the property that was mocked.
-   */
   restore() {
     ObjectDefineProperty(this.#object, this.#propertyName, {
       __proto__: null,
@@ -404,23 +341,11 @@ class MockTracker {
   #mocks = [];
   #timers;
 
-  /**
-   * Returns the mock timers of this MockTracker instance.
-   * @returns {MockTimers} The mock timers instance.
-   */
   get timers() {
     this.#timers ??= new MockTimers();
     return this.#timers;
   }
 
-  /**
-   * Creates a mock function tracker.
-   * @param {Function} [original] - The original function to be tracked.
-   * @param {Function} [implementation] - An optional replacement function for the original one.
-   * @param {object} [options] - Additional tracking options.
-   * @param {number} [options.times] - The maximum number of times the mock function can be called.
-   * @returns {ProxyConstructor} The mock function tracker.
-   */
   fn(original = function () {}, implementation = original, options = kEmptyObject) {
     if (original !== null && typeof original === "object") {
       options = original;
@@ -440,17 +365,6 @@ class MockTracker {
     return this.#setupMock(ctx, original);
   }
 
-  /**
-   * Creates a method tracker for a specified object or function.
-   * @param {(object | Function)} objectOrFunction - The object or function containing the method to be tracked.
-   * @param {string} methodName - The name of the method to be tracked.
-   * @param {Function} [implementation] - An optional replacement function for the original method.
-   * @param {object} [options] - Additional tracking options.
-   * @param {boolean} [options.getter] - Indicates whether this is a getter method.
-   * @param {boolean} [options.setter] - Indicates whether this is a setter method.
-   * @param {number} [options.times] - The maximum number of times the mock method can be called.
-   * @returns {ProxyConstructor} The mock method tracker.
-   */
   method(objectOrFunction, methodName, implementation = kDefaultFunction, options = kEmptyObject) {
     validateStringOrSymbol(methodName, "methodName");
     if (typeof objectOrFunction !== "function") {
@@ -516,18 +430,6 @@ class MockTracker {
     return mock;
   }
 
-  /**
-   * Mocks a getter method of an object.
-   * This is a syntax sugar for the MockTracker.method with options.getter set to true
-   * @param {object} object - The target object.
-   * @param {string} methodName - The name of the getter method to be mocked.
-   * @param {Function} [implementation] - An optional replacement function for the targeted method.
-   * @param {object} [options] - Additional tracking options.
-   * @param {boolean} [options.getter] - Indicates whether this is a getter method.
-   * @param {boolean} [options.setter] - Indicates whether this is a setter method.
-   * @param {number} [options.times] - The maximum number of times the mock method can be called.
-   * @returns {ProxyConstructor} The mock method tracker.
-   */
   getter(object, methodName, implementation = kDefaultFunction, options = kEmptyObject) {
     if (implementation !== null && typeof implementation === "object") {
       options = implementation;
@@ -549,18 +451,6 @@ class MockTracker {
     });
   }
 
-  /**
-   * Mocks a setter method of an object.
-   * This function is a syntax sugar for MockTracker.method with options.setter set to true.
-   * @param {object} object - The target object.
-   * @param {string} methodName - The setter method to be mocked.
-   * @param {Function} [implementation] - An optional replacement function for the targeted method.
-   * @param {object} [options] - Additional tracking options.
-   * @param {boolean} [options.getter] - Indicates whether this is a getter method.
-   * @param {boolean} [options.setter] - Indicates whether this is a setter method.
-   * @param {number} [options.times] - The maximum number of times the mock method can be called.
-   * @returns {ProxyConstructor} The mock method tracker.
-   */
   setter(object, methodName, implementation = kDefaultFunction, options = kEmptyObject) {
     if (implementation !== null && typeof implementation === "object") {
       options = implementation;
@@ -599,11 +489,10 @@ class MockTracker {
       : specifier;
 
     const filename = getCallerLocation()?.[2];
-    // If the caller is already a file URL, use it as is. Otherwise, convert it.
     const hasFileProtocol = StringPrototypeStartsWith(filename, "file://");
     const caller = hasFileProtocol ? filename : pathToFileURL(filename).href;
     const request = { __proto__: null, specifier: mockSpecifier, attributes: kEmptyObject };
-    const { format, url } = sharedState.moduleLoader.resolveSync(caller, request);
+    const { format, url } = cascadedLoader.resolveSync(caller, request);
     debug('module mock, url = "%s", format = "%s", caller = "%s"', url, format, caller);
     if (format) {
       // Format is not yet known for ambiguous files when detection is enabled.
@@ -620,12 +509,6 @@ class MockTracker {
     }
 
     const fullPath = StringPrototypeStartsWith(url, "file://") ? fileURLToPath(url) : null;
-    // For dual packages, the ESM resolver may return a different file than
-    // CJS require() would for the same specifier (e.g., when a package's
-    // "exports" field points to different files for the "import" and
-    // "require" conditions). Compute the CJS-resolved path so that
-    // require() of a mocked module also picks up the mock.
-    // See https://github.com/nodejs/node/issues/58231.
     const cjsPath = resolveAsCJS(mockSpecifier, caller, fullPath);
     const ctx = new MockModuleContext({
       __proto__: null,
@@ -648,13 +531,6 @@ class MockTracker {
     return ctx;
   }
 
-  /**
-   * Creates a property tracker for a specified object.
-   * @param {(object)} object - The object whose value is being tracked.
-   * @param {string} propertyName - The identifier of the property on object to be tracked.
-   * @param {any} value - An optional replacement value used as the mock value for object[valueName].
-   * @returns {ProxyConstructor} The mock property tracker.
-   */
   property(object, propertyName, value) {
     validateObject(object, "object");
     validateStringOrSymbol(propertyName, "propertyName");
@@ -680,18 +556,12 @@ class MockTracker {
     });
   }
 
-  /**
-   * Resets the mock tracker, restoring all mocks and clearing timers.
-   */
   reset() {
     this.restoreAll();
     this.#timers?.reset();
     this.#mocks = [];
   }
 
-  /**
-   * Restore all mocks created by this MockTracker instance.
-   */
   restoreAll() {
     for (let i = 0; i < this.#mocks.length; i++) {
       const { ctx, restore } = this.#mocks[i];
@@ -805,11 +675,11 @@ function normalizeModuleMockOptions(options) {
   }
 
   if (hasExports) {
-    copyOwnProperties(options.exports, moduleExports);
+    copyOwnProperties(moduleExports, options.exports);
   }
 
   if (hasNamedExports) {
-    copyOwnProperties(options.namedExports, moduleExports);
+    copyOwnProperties(moduleExports, options.namedExports);
   }
 
   if (hasDefaultExport) {
@@ -827,31 +697,17 @@ function normalizeModuleMockOptions(options) {
   };
 }
 
-function copyOwnProperties(from, to) {
-  const descriptors = ObjectGetOwnPropertyDescriptors(from);
-
-  const descValues = ObjectValues(descriptors);
-  for (let i = 0; i < descValues.length; ++i) {
-    ObjectSetPrototypeOf(descValues[i], null);
-  }
-
-  ObjectDefineProperties(to, descriptors);
-}
-
 function setupSharedModuleState() {
   if (sharedModuleState === undefined) {
     const { mock } = require("node:test");
     const mockExports = new SafeMap();
-    const { registerHooks } = require("internal/test_runner/shims");
-    const moduleLoader = esmLoader.getOrInitializeCascadedLoader();
 
-    registerHooks(mockHooks);
+    require("internal/modules/hooks").registerHooks(mockHooks);
 
     sharedModuleState = {
       __proto__: null,
       mockExports,
       mockMap: new SafeMap(),
-      moduleLoader,
     };
     mock._mockExports = mockExports;
     $putByIdDirectPrivate($requireMap, "requireMock", FunctionPrototypeBind(cjsMockModuleLoad, sharedModuleState));
@@ -868,9 +724,6 @@ function cjsMockModuleLoad(request, parent) {
 
   // Imported mocked URLs may re-enter Module._load with the mock query attached.
   // Strip it to pass into methods that expect a normal request.
-  // TODO(joyeecheung): it might be better to strip the search params from the filename in
-  // the translator but that might have a bigger blast radius as other mocker might have also
-  // come to rely on this to create multiple cache identities for the same module.
   try {
     const parsedRequest = URLParse(request);
     if (parsedRequest?.searchParams.has(kMockSearchParam)) {

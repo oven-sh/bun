@@ -462,7 +462,6 @@ function startHeapProfile(options?) {
   return new SyncHeapProfileHandle(stopSampling);
 }
 
-let didWarnOfQueryObjects = false;
 function queryObjects(ctor, options = kEmptyObject) {
   validateFunction(ctor, "constructor");
   validateObject(options, "options");
@@ -470,13 +469,7 @@ function queryObjects(ctor, options = kEmptyObject) {
   if (format !== "count" && format !== "summary") {
     throw $ERR_INVALID_ARG_VALUE("options.format", format);
   }
-  if (!didWarnOfQueryObjects) {
-    didWarnOfQueryObjects = true;
-    process.emitWarning(
-      "v8.queryObjects() is an experimental feature and might change at any time",
-      "ExperimentalWarning",
-    );
-  }
+  require("internal/shared").emitExperimentalWarning("v8.queryObjects()");
   const objects = objectsInheritingFrom(ctor.prototype);
   if (format === "count") return objects.length;
   const { inspect } = require("node:util");

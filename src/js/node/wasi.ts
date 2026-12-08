@@ -14,7 +14,7 @@ const {
   validateObject,
   validateString,
 } = require("internal/validators");
-const { kEmptyObject, optionOf } = require("internal/shared");
+const { emitExperimentalWarning, kEmptyObject, optionOf } = require("internal/shared");
 
 const nodeFsConstants: typeof $processBindingConstants.fs & { O_RSYNC?: number } = $processBindingConstants.fs;
 const fillRandom = $bindgen("CryptoInternals.bind.ts", "fillRandom");
@@ -659,8 +659,6 @@ function wasiReturnOnProcExit(this: WASI, rval: number) {
   throw kExitCode;
 }
 
-let hasWarned = false;
-
 type WASIInstance = { exports: { memory?: WebAssembly.Memory; _start?: () => void; _initialize?: () => void } };
 
 // https://github.com/nodejs/node/blob/v26.12.1/lib/wasi.js
@@ -685,10 +683,7 @@ class WASI {
 
   constructor(wasiConfig: WASIConfig = kEmptyObject) {
     // Here and not on load, because `bun -e` and the REPL load this module by looking at globalThis.
-    if (!hasWarned && !Bun.main.endsWith(".wasm")) {
-      hasWarned = true;
-      process.emitWarning("WASI is an experimental feature and might change at any time", "ExperimentalWarning");
-    }
+    if (!Bun.main.endsWith(".wasm")) emitExperimentalWarning("WASI");
     validateObject(wasiConfig, "options");
     const { version } = wasiConfig;
     validateString(version, "options.version");

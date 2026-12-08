@@ -47,63 +47,6 @@ function decorateErrorStack<E extends { stack?: unknown } | null | undefined>(er
   return err;
 }
 
-const syntaxErrorMessages: [v8: string, jsc: RegExp][] = [
-  ["Cannot use import statement outside a module", /^.*import call expects .*$/s],
-  ["Unexpected token 'export'", /^.*export declarations? .*$/is],
-  ["Unexpected end of input", /^Unexpected end of script.*$/s],
-  ["Unexpected identifier $1", /^Unexpected identifier ('.+?')(?:\. .*)?$/s],
-  ["Unexpected identifier '$1'", /^Unexpected private name (\S+?)(?:\. .*)?$/s],
-  ["Unexpected token $1", /^Unexpected (?:token|keyword) ('.+?')(?:\. .*)?$/s],
-  ["Unexpected number", /^Unexpected number '.*$/s],
-  ["Unexpected string", /^Unexpected string literal .*$/s],
-  ["Unexpected strict mode reserved word", /^Unexpected use of reserved word '.+?' in strict mode.*$/s],
-  ["Unexpected reserved word", /^Unexpected use of reserved word .*$/s],
-  [
-    "Invalid or unexpected token",
-    /^(?:Unexpected EOF|Invalid character|Unrecognized token|No identifiers allowed directly after numeric).*$/s,
-  ],
-  ["Invalid regular expression: missing /", /^Unterminated regular expression literal .*$/s],
-  ["Illegal return statement", /^Return statements are only valid inside functions.*$/s],
-  ["Illegal break statement", /^'break' is only valid inside .*$/s],
-  ["Illegal continue statement: no surrounding iteration statement", /^'continue' is only valid inside .*$/s],
-  ["Undefined label $1", /^Cannot use the undeclared label ('.+').*$/s],
-  [
-    "Identifier $1 has already been declared",
-    /^(?:Cannot declare .* (?:twice|that shadows .* variable)|Can't create duplicate variable.*?):? ('.+?').*$/s,
-  ],
-  [
-    "Duplicate parameter name not allowed in this context",
-    /^Cannot declare a parameter named .* already been declared.*$/s,
-  ],
-  [
-    "Unexpected eval or arguments in strict mode",
-    /^Cannot (?:modify|declare|name) .*'(?:eval|arguments)' in strict mode.*$/s,
-  ],
-  ["Delete of an unqualified identifier in strict mode.", /^Cannot delete unqualified property .*$/s],
-  ["Strict mode code may not include a with statement", /^'with' statements are not valid in strict mode.*$/s],
-  ["Octal literals are not allowed in strict mode.", /^Decimal integer literals with a leading zero .*$/s],
-  [
-    "In strict mode code, functions can only be declared at top level or inside a block.",
-    /^Function declarations are only allowed inside blocks? .* in strict mode.*$/s,
-  ],
-  ["Invalid left-hand side in assignment", /^Left (?:hand )?side of (?:assignment|operator '.+?') .*$/s],
-  ["Missing initializer in const declaration", /^const declared variable .* must have an initializer.*$/s],
-];
-
-/** Words a syntax error of JSC the way V8 does. */
-function rewordSyntaxError(err: Error) {
-  const { message, stack } = err;
-  if (typeof message !== "string") return;
-  for (let i = 0; i < syntaxErrorMessages.length; i++) {
-    const pattern = syntaxErrorMessages[i][1];
-    if (RegExpPrototypeExec(pattern, message) === null) continue;
-    const reworded = RegExpPrototypeSymbolReplace(pattern, message, syntaxErrorMessages[i][0]);
-    err.message = reworded;
-    err.stack = StringPrototypeReplaceAll(stack!, `SyntaxError: ${message}`, () => `SyntaxError: ${reworded}`);
-    return;
-  }
-}
-
 function isNativeFunction(fn: Function) {
   return StringPrototypeIncludes(Function.prototype.toString.$call(fn), "[native code]");
 }
@@ -408,7 +351,6 @@ export default {
   SideEffectFreeRegExpPrototypeSymbolSplit,
   decorateErrorStack,
   prepareStackWithoutReplFrames,
-  rewordSyntaxError,
   deprecate: util.deprecate,
   isError,
   // internal/util/colors

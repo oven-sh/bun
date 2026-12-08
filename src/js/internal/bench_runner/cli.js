@@ -36,20 +36,18 @@ const {
   StringPrototypeToUpperCase,
   SymbolDispose,
   uncurryThis,
-} = require("internal/test_runner/primordials");
+} = require("internal/node_primordials");
 const BufferToString = uncurryThis(Buffer.prototype.toString);
 const { isGeneratorFunction } = require("node:util/types");
 const { spawn } = require("node:child_process");
 const { statSync } = require("node:fs");
 const { Glob } = require("internal/fs/glob");
-const { getValidatedPath } = require("internal/test_runner/shims");
+const { TIMEOUT_MAX, getValidatedPath, kEmptyObject, pathToFileURL } = require("internal/test_runner/shims");
 const { BenchmarksStream } = require("internal/bench_runner/benchmarks_stream");
 const { configureRunScope, createRunId, runInFileScope, runBenchmarks } = require("internal/bench_runner/harness");
 const { deserializeError, serializeError } = require("internal/error_serdes");
 const { addAbortListener } = require("internal/abort_listener");
 const { getCLIOptionsInfo, getOptionValue, getOptionsAsFlagsFromBinding } = require("internal/test_runner/shims");
-const { TIMEOUT_MAX } = require("internal/test_runner/shims");
-const { kEmptyObject } = require("internal/test_runner/shims");
 const {
   validateAbortSignal,
   validateArray,
@@ -57,12 +55,11 @@ const {
   validateStringWithoutNullBytes,
   validateUint32,
 } = require("internal/test_runner/shims");
-const { pathToFileURL } = require("internal/test_runner/shims");
 const { pipeline } = require("node:stream/promises");
 const { resolve, sep } = require("node:path");
 
 const console = require("node:console");
-const esmLoader = require("internal/test_runner/shims").esmLoader;
+const { cascadedLoader } = require("internal/test_runner/shims");
 const { bigint: hrtime } = process.hrtime;
 
 const kBuiltinDestinations = new SafeMap([
@@ -247,8 +244,7 @@ async function loadReporter(name) {
     } catch {
       parentURL = "file:///";
     }
-    const loader = esmLoader.getOrInitializeCascadedLoader();
-    reporter = await loader.import(name, parentURL, kEmptyObject);
+    reporter = await cascadedLoader.import(name, parentURL, kEmptyObject);
   }
 
   reporter = reporter?.default ?? reporter;
@@ -325,30 +321,10 @@ function emitRecordAndWait(stream, record) {
   return stream.waitForDrain();
 }
 
-function serializeRecord(record) {
-  if (record.data.error === undefined) return record;
-  return {
-    __proto__: null,
-    type: record.type,
-    data: {
-      __proto__: null,
-      ...record.data,
-      error: serializeError(record.data.error),
-    },
-  };
-}
-
-function deserializeRecord(record) {
-  if (record.data.error === undefined) return record;
-  return {
-    __proto__: null,
-    type: record.type,
-    data: {
-      __proto__: null,
-      ...record.data,
-      error: deserializeError(record.data.error),
-    },
-  };
+function convertError(record, convert) {
+  const { type, data } = record;
+  if (data.error === undefined) return record;
+  return { __proto__: null, type, data: { __proto__: null, ...data, error: convert(data.error) } };
 }
 
 function isStringArray(value) {
@@ -507,7 +483,7 @@ function sendRecord(record) {
         __proto__: null,
         id,
         type: kChildMessageType,
-        record: serializeRecord(record),
+        record: convertError(record, serializeError),
       },
       undefined,
       undefined,
@@ -540,21 +516,21 @@ function sendAck(child, id) {
 
 async function loadUserImports(options) {
   const parentURL = pathToFileURL(`${options.cwd}${sep}`).href;
-  const loader = esmLoader.getOrInitializeCascadedLoader();
   const userImports = getOptionValue("--import");
   for (let i = 0; i < userImports.length; i++) {
-    await loader.import(userImports[i], parentURL, kEmptyObject);
+    await cascadedLoader.import(userImports[i], parentURL, kEmptyObject);
   }
-  return { __proto__: null, loader, parentURL };
+  return parentURL;
 }
 
-async function loadBenchmarkFiles(files, options, modules, onRecord) {
-  const { loader, parentURL } = modules;
+async function loadBenchmarkFiles(files, options, parentURL, onRecord) {
   let loadFailed = false;
   for (let i = 0; i < files.length; i++) {
     const file = resolve(options.cwd, files[i]);
     try {
-      await runInFileScope(options.fileScopes[i], () => loader.import(pathToFileURL(file), parentURL, kEmptyObject));
+      await runInFileScope(options.fileScopes[i], () =>
+        cascadedLoader.import(pathToFileURL(file), parentURL, kEmptyObject),
+      );
     } catch (error) {
       loadFailed = true;
       await onRecord({
@@ -776,13 +752,7 @@ async function runChild(path, options, scope, onRecord) {
     });
   } catch (error) {
     terminateChild();
-    if (closeTracked) {
-      try {
-        await closed.promise;
-      } catch {
-        // Preserve the setup error.
-      }
-    }
+    if (closeTracked) await closed.promise;
     throw error;
   }
   let protocolError;
@@ -793,8 +763,11 @@ async function runChild(path, options, scope, onRecord) {
   let recordPending = false;
   let summaryReceived = false;
   let abortListener;
-  const closeListener = () => {
-    terminateChild();
+  const releaseChild = () => {
+    childClosed = true;
+    if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
+    abortListener?.[SymbolDispose]();
+    options.output?.removeListener("close", terminateChild);
   };
   try {
     if (options.signal !== undefined) {
@@ -807,19 +780,12 @@ async function runChild(path, options, scope, onRecord) {
         terminateChild();
       });
     }
-    options.output?.once("close", closeListener);
-    if (options.output?.destroyed) closeListener();
+    options.output?.once("close", terminateChild);
+    if (options.output?.destroyed) terminateChild();
   } catch (error) {
     terminateChild();
-    try {
-      await closed.promise;
-    } catch {
-      // Preserve the setup error.
-    }
-    childClosed = true;
-    if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
-    abortListener?.[SymbolDispose]();
-    options.output?.removeListener("close", closeListener);
+    await closed.promise;
+    releaseChild();
     throw error;
   }
   const pendingRecords = new SafeSet();
@@ -881,7 +847,7 @@ async function runChild(path, options, scope, onRecord) {
           throw $ERR_INVALID_ARG_VALUE("benchmark child message", message, "does not have a valid record sequence");
         }
         recordPending = true;
-        const record = deserializeRecord(validateRecord(message.record));
+        const record = convertError(validateRecord(message.record), deserializeError);
         const contextDiagnostic = isContextDiagnostic(record);
         if (
           summaryReceived ||
@@ -925,25 +891,15 @@ async function runChild(path, options, scope, onRecord) {
     });
   } catch (error) {
     terminateChild();
-    try {
-      await closed.promise;
-    } catch {
-      // Preserve the setup error.
-    }
-    childClosed = true;
-    if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
-    abortListener?.[SymbolDispose]();
-    options.output?.removeListener("close", closeListener);
+    await closed.promise;
+    releaseChild();
     throw error;
   }
   let status;
   try {
     status = await closed.promise;
   } finally {
-    childClosed = true;
-    if (forceKillTimer !== undefined) clearTimeout(forceKillTimer);
-    abortListener?.[SymbolDispose]();
-    options.output?.removeListener("close", closeListener);
+    releaseChild();
   }
   const { 0: code, 1: signal } = status;
   await SafePromiseAllReturnVoid(ArrayFrom(pendingRecords));
@@ -979,6 +935,19 @@ async function runIsolated(files, options, output) {
       skipped: 0,
       total: 0,
     };
+    const addObservedCounts = () => {
+      const { completed, failed, skipped, total } = observedCounts;
+      counts.completed += completed;
+      counts.failed += failed;
+      counts.skipped += skipped;
+      counts.total += MathMax(total, completed + failed + skipped);
+    };
+    const reportFailure = details =>
+      emitRecordAndWait(output, {
+        __proto__: null,
+        type: "bench:diagnostic",
+        data: { __proto__: null, runId: options.runId, ...scope, ...details, level: "error", file: path },
+      });
     let childSummary;
     let result;
     try {
@@ -1001,44 +970,14 @@ async function runIsolated(files, options, output) {
       });
     } catch (error) {
       success = false;
-      await emitRecordAndWait(output, {
-        __proto__: null,
-        type: "bench:diagnostic",
-        data: {
-          __proto__: null,
-          runId: options.runId,
-          ...scope,
-          message: error.message,
-          error,
-          level: "error",
-          file: path,
-        },
-      });
-      counts.completed += observedCounts.completed;
-      counts.failed += observedCounts.failed;
-      counts.skipped += observedCounts.skipped;
-      counts.total += MathMax(
-        observedCounts.total,
-        observedCounts.completed + observedCounts.failed + observedCounts.skipped,
-      );
+      await reportFailure({ message: error.message, error });
+      addObservedCounts();
       continue;
     }
 
     if (result.aborted) {
       success = false;
-      await emitRecordAndWait(output, {
-        __proto__: null,
-        type: "bench:diagnostic",
-        data: {
-          __proto__: null,
-          runId: options.runId,
-          ...scope,
-          message: result.error.message,
-          error: result.error,
-          level: "error",
-          file: path,
-        },
-      });
+      await reportFailure({ message: result.error.message, error: result.error });
     }
     if (childSummary !== undefined) {
       success &&= childSummary.success;
@@ -1047,30 +986,13 @@ async function runIsolated(files, options, output) {
       counts.skipped += childSummary.counts.skipped;
       counts.total += childSummary.counts.total;
     } else {
-      counts.completed += observedCounts.completed;
-      counts.failed += observedCounts.failed;
-      counts.skipped += observedCounts.skipped;
-      counts.total += MathMax(
-        observedCounts.total,
-        observedCounts.completed + observedCounts.failed + observedCounts.skipped,
-      );
+      addObservedCounts();
     }
     if (!result.aborted && (childSummary === undefined || result.code !== 0 || result.signal !== null)) {
       success = false;
       if (childSummary === undefined || childSummary.success) {
         const status = result.signal === null ? `exit code ${result.code}` : `signal ${result.signal}`;
-        await emitRecordAndWait(output, {
-          __proto__: null,
-          type: "bench:diagnostic",
-          data: {
-            __proto__: null,
-            runId: options.runId,
-            ...scope,
-            message: `Benchmark file '${path}' failed with ${status}`,
-            level: "error",
-            file: path,
-          },
-        });
+        await reportFailure({ message: `Benchmark file '${path}' failed with ${status}` });
       }
     }
   }
@@ -1219,8 +1141,8 @@ async function run(patterns) {
 
   if (options.isChild) {
     try {
-      const modules = await loadUserImports(options);
-      return await loadBenchmarkFiles(files, options, modules, sendRecord);
+      const parentURL = await loadUserImports(options);
+      return await loadBenchmarkFiles(files, options, parentURL, sendRecord);
     } finally {
       if (process.connected) process.disconnect();
     }
@@ -1231,12 +1153,12 @@ async function run(patterns) {
   let reporterState;
   let summary;
   try {
-    options.modules = await loadUserImports(options);
+    const parentURL = await loadUserImports(options);
     reporterState = await setupReporters(output, options.reporters, options.destinations);
     if (options.isolation === "process") {
       summary = await runIsolated(files, options, output);
     } else {
-      summary = await loadBenchmarkFiles(files, options, options.modules, record => emitRecordAndWait(output, record));
+      summary = await loadBenchmarkFiles(files, options, parentURL, record => emitRecordAndWait(output, record));
     }
   } catch (error) {
     executionError = error;

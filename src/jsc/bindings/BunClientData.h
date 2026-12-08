@@ -1,9 +1,10 @@
 #pragma once
 
+#include "HeapLimit.h"
+
 // A counted reference to a VM's handle (bun_jsc::VmHandle): what any thread other than the
 // VM's own uses to post work to it, keep its loop alive, or ask whether it may still run
 // script. Valid however long it is held.
-#include "HeapLimit.h"
 #include <wtf/SharedTask.h>
 struct BunVmHandleRef;
 extern "C" const BunVmHandleRef* Bun__VmHandle__retain(void* bunVM); // JS thread

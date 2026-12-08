@@ -1117,8 +1117,7 @@ impl<'a> Transpiler<'a> {
             {
                 // wasm magic number
                 if source.is_web_assembly()
-                    && !bun_options_types::node_module_flags::PRETEND_TO_BE_NODE
-                        .load(core::sync::atomic::Ordering::Relaxed)
+                    && !bun_options_types::node_module_flags::pretends_to_be_node()
                 {
                     return Some(ParseResult::empty_with(
                         arena,

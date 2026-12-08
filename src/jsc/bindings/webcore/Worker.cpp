@@ -200,8 +200,6 @@ extern "C" void WebWorker__workerGlobalScopeStarted(WorkerMessagingProxy* proxy,
     proxy->workerGlobalScopeStarted(*globalObject);
 }
 
-extern "C" void Bun__closeTransferredDescriptor(int64_t descriptor, bool isSocket);
-
 extern "C" void WebWorker__workerGlobalScopeDestroyed(WorkerMessagingProxy* proxy, int32_t exitCode, bool stoppedByParent)
 {
     for (int fd : std::exchange(proxy->unmanagedFds, {}))

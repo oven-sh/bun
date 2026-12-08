@@ -1280,9 +1280,6 @@ pub struct PropertyOpts {
     pub(crate) has_argument_decorators: bool,
     pub(crate) has_class_decorators: bool,
 
-    /// Strip mode: byte offset of this class member's first token, so
-    /// fully-erased members blank their leading modifiers too.
-    pub(crate) ts_strip_member_lo: Option<u32>,
     /// Strip mode: position of the first blanked accessibility modifier of
     /// this member, for swc's computed-key/generator `;` hazard fix.
     pub(crate) ts_strip_modifier_lo: Option<u32>,
@@ -1302,7 +1299,6 @@ impl Default for PropertyOpts {
             ts_decorators: js_ast::StoreSlice::EMPTY,
             has_argument_decorators: false,
             has_class_decorators: false,
-            ts_strip_member_lo: None,
             ts_strip_modifier_lo: None,
         }
     }

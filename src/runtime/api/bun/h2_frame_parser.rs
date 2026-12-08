@@ -971,7 +971,6 @@ impl H2FrameParser {
         block.deflate_bound() + PRIORITY_SPEC_LEN > self.max_send_header_block_length.get() as usize
     }
 
-    /// Encodes `scratch.block` into `scratch.encoded`.
     fn encode_header_list(&self, scratch: &mut H2HeaderScratch) {
         let H2HeaderScratch { block, encoded } = scratch;
         bun_output::scoped_log!(H2FrameParser, "encode header block: {} fields", block.len());

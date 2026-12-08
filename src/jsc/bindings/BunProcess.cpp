@@ -1,4 +1,5 @@
 #include "ModuleLoader.h"
+#include "ModuleHooks.h"
 #include "NodeCommandLine.h"
 #include "NodeRequireModule.h"
 #include "napi.h"
@@ -1053,11 +1054,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_addUncaughtExceptionCaptureCallback, (JSC::JSGl
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionSetDomainErrorHandler, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    auto* process = globalObject->processObject();
-    process->setDomainErrorHandler(callFrame->argument(0));
-    process->setDomainWouldClaim(callFrame->argument(1));
-    process->setDomainRejectionHandler(callFrame->argument(2));
+    defaultGlobalObject(lexicalGlobalObject)->processObject()->setDomainHandlers(callFrame->argument(0), callFrame->argument(1), callFrame->argument(2));
     return JSC::JSValue::encode(jsUndefined());
 }
 
@@ -1488,8 +1485,9 @@ enum class UncaughtExceptionOrigin : int {
     EntryPointException = 3,
 };
 
-[[noreturn]] static void abortOnUncaughtException([[maybe_unused]] UncaughtExceptionOrigin origin)
+[[noreturn]] static void abortOnUncaughtException(JSValue exception, [[maybe_unused]] UncaughtExceptionOrigin origin)
 {
+    Bun__logUnhandledException(JSValue::encode(exception));
 #if OS(WINDOWS)
     // V8 aborts at a throw, with a breakpoint. Node does at a rejection, with ABORT() of src/util.h.
     bool isRejection = origin == UncaughtExceptionOrigin::Rejection || origin == UncaughtExceptionOrigin::EntryPointRejection;
@@ -1502,10 +1500,15 @@ enum class UncaughtExceptionOrigin : int {
 #endif
 }
 
+static bool isHandlerSet(JSValue handler)
+{
+    return handler && !handler.isUndefinedOrNull();
+}
+
 static bool domainWouldClaim(Zig::GlobalObject* globalObject, Process* process, bool atEntryPoint)
 {
     auto wouldClaim = process->getDomainWouldClaim();
-    if (wouldClaim.isEmpty() || wouldClaim.isUndefinedOrNull())
+    if (!isHandlerSet(wouldClaim))
         return false;
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(JSC::getVM(globalObject));
     MarkedArgumentBuffer args;
@@ -1554,17 +1557,16 @@ extern "C" bool Bun__hasUncaughtExceptionHandler(JSC::JSGlobalObject* lexicalGlo
     if (!globalObject->hasProcessObject())
         return false;
     auto* process = globalObject->processObject();
-    auto capture = process->getUncaughtExceptionCaptureCallback();
-    return (!capture.isEmpty() && !capture.isUndefinedOrNull())
+    return isHandlerSet(process->getUncaughtExceptionCaptureCallback())
         || process->auxiliaryCaptureCallbacks()
         || process->wrapped().listenerCount(Identifier::fromString(JSC::getVM(globalObject), "uncaughtException"_s)) > 0
         || domainWouldClaim(globalObject, process, atEntryPoint);
 }
 
-// substituteError out-param: a domain handler / capture callback throw in a
-// Worker is routed to the parent 'error' + exit 1 instead of exit 7.
 static void writeReportOfUncaughtException(Zig::GlobalObject*, JSValue);
 
+// substituteError out-param: a domain handler / capture callback throw in a
+// Worker is routed to the parent 'error' + exit 1 instead of exit 7.
 extern "C" int Bun__handleUncaughtException(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSValue exception, int originValue, JSC::EncodedJSValue* substituteError)
 {
     const auto origin = static_cast<UncaughtExceptionOrigin>(originValue);
@@ -1580,29 +1582,18 @@ extern "C" int Bun__handleUncaughtException(JSC::JSGlobalObject* lexicalGlobalOb
     // The process's handlers are the realm's: they run as it, whichever Bun.ModuleGraph's error this is.
     Bun::ErrorHandlerContextScope inRealmsContext(globalObject, nullptr);
 
-    auto domainHandler = process->getDomainErrorHandler();
-    const JSValue captureAtThrow = process->auxiliaryCaptureCallbacks() ? JSValue(process->auxiliaryCaptureCallbacks()) : process->getUncaughtExceptionCaptureCallback();
-    bool domainClaimsAtThrow = false;
+    const bool capturesAtThrow = process->auxiliaryCaptureCallbacks() || isHandlerSet(process->getUncaughtExceptionCaptureCallback());
     // An entry-point throw is still the module's own synchronous execution:
     // node:domain must not treat its async-context box as a restored pairing.
     const bool atEntryPoint = origin == UncaughtExceptionOrigin::EntryPointRejection
         || origin == UncaughtExceptionOrigin::EntryPointException;
 
-    if (shouldAbortOnUncaughtException() && origin != UncaughtExceptionOrigin::Rejection
-        && !domainHandler.isEmpty() && !domainHandler.isUndefinedOrNull()) {
-        domainClaimsAtThrow = domainWouldClaim(globalObject, process, atEntryPoint);
-        if (!domainClaimsAtThrow
-            && (captureAtThrow.isEmpty() || captureAtThrow.isUndefinedOrNull())) {
-            Bun__logUnhandledException(JSValue::encode(exception));
-            abortOnUncaughtException(origin);
-        }
-    }
-    if (shouldAbortOnUncaughtException()
-        && (origin == UncaughtExceptionOrigin::Rejection
-            || ((domainHandler.isEmpty() || domainHandler.isUndefinedOrNull())
-                && (captureAtThrow.isEmpty() || captureAtThrow.isUndefinedOrNull())))) {
-        Bun__logUnhandledException(JSValue::encode(exception));
-        abortOnUncaughtException(origin);
+    if (shouldAbortOnUncaughtException()) {
+        if (origin == UncaughtExceptionOrigin::Rejection)
+            abortOnUncaughtException(exception, origin);
+        bool domainClaims = isHandlerSet(process->getDomainErrorHandler()) && domainWouldClaim(globalObject, process, atEntryPoint);
+        if (!domainClaims && !capturesAtThrow)
+            abortOnUncaughtException(exception, origin);
     }
 
     // Node exits with code 6 (InvalidFatalExceptionMonkeyPatching) when process._fatalException
@@ -1640,46 +1631,39 @@ extern "C" int Bun__handleUncaughtException(JSC::JSGlobalObject* lexicalGlobalOb
 
     auto uncaughtExceptionIdent = Identifier::fromString(JSC::getVM(globalObject), "uncaughtException"_s);
 
-    domainHandler = process->getDomainErrorHandler();
-    if (!domainHandler.isEmpty() && !domainHandler.isUndefinedOrNull()) {
+    auto didThrowInHandler = [&](JSC::TopExceptionScope& scope, JSC::Exception* thrown) {
+        (void)scope.tryClearException();
+        if (vm.hasPendingTerminationException()) [[unlikely]]
+            return true;
+        if (shouldAbortOnUncaughtException())
+            abortOnUncaughtException(thrown, origin);
+        if (!Bun__isMainThreadVM()) {
+            if (substituteError) *substituteError = JSValue::encode(thrown);
+            return false;
+        }
+        Bun__logUnhandledException(JSValue::encode(thrown));
+        Bun__Process__exit(globalObject, 7);
+        RELEASE_ASSERT_NOT_REACHED();
+    };
+
+    if (auto domainHandler = process->getDomainErrorHandler(); isHandlerSet(domainHandler)) {
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
         MarkedArgumentBuffer domainArgs;
         domainArgs.append(exception);
         domainArgs.append(jsBoolean(atEntryPoint));
         JSValue handled = call(globalObject, domainHandler, domainArgs, "domainErrorHandler"_s);
-        if (auto ex = scope.exception()) {
-            (void)scope.tryClearException();
-            if (vm.hasPendingTerminationException()) [[unlikely]]
-                return true;
-            if (shouldAbortOnUncaughtException()) {
-                Bun__logUnhandledException(JSValue::encode(JSValue(ex)));
-                abortOnUncaughtException(origin);
-            }
-            if (!Bun__isMainThreadVM()) {
-                if (substituteError) *substituteError = JSValue::encode(JSValue(ex));
-                return false;
-            }
-            Bun__logUnhandledException(JSValue::encode(JSValue(ex)));
-            Bun__Process__exit(globalObject, 7);
-            RELEASE_ASSERT_NOT_REACHED();
-        }
+        if (auto* thrown = scope.exception())
+            return didThrowInHandler(scope, thrown);
         if (handled.toBoolean(globalObject)) {
             return true;
         }
-    }
-
-    if (origin != UncaughtExceptionOrigin::Rejection && shouldAbortOnUncaughtException()
-        && !domainClaimsAtThrow
-        && (captureAtThrow.isEmpty() || captureAtThrow.isUndefinedOrNull())) {
-        Bun__logUnhandledException(JSValue::encode(exception));
-        abortOnUncaughtException(origin);
     }
 
     auto capture = process->getUncaughtExceptionCaptureCallback();
 
     // The primary callback always handles the exception, an auxiliary one by answering true.
     MarkedArgumentBuffer callbacks;
-    const bool hasPrimary = !capture.isEmpty() && !capture.isUndefinedOrNull();
+    const bool hasPrimary = isHandlerSet(capture);
     if (hasPrimary) {
         callbacks.append(capture);
     } else if (auto* auxiliary = process->auxiliaryCaptureCallbacks()) {
@@ -1689,22 +1673,8 @@ extern "C" int Bun__handleUncaughtException(JSC::JSGlobalObject* lexicalGlobalOb
     for (size_t i = 0; i < callbacks.size(); i++) {
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
         JSValue handled = call(globalObject, callbacks.at(i), args, "uncaughtExceptionCaptureCallback"_s);
-        if (auto ex = scope.exception()) {
-            (void)scope.tryClearException();
-            if (vm.hasPendingTerminationException()) [[unlikely]]
-                return true;
-            if (shouldAbortOnUncaughtException()) {
-                Bun__logUnhandledException(JSValue::encode(JSValue(ex)));
-                abortOnUncaughtException(origin);
-            }
-            if (!Bun__isMainThreadVM()) {
-                if (substituteError) *substituteError = JSValue::encode(JSValue(ex));
-                return false;
-            }
-            Bun__logUnhandledException(JSValue::encode(JSValue(ex)));
-            Bun__Process__exit(globalObject, 7);
-            RELEASE_ASSERT_NOT_REACHED();
-        }
+        if (auto* thrown = scope.exception())
+            return didThrowInHandler(scope, thrown);
         if (hasPrimary || handled.isTrue())
             return true;
     }
@@ -1831,7 +1801,7 @@ extern "C" int Bun__handleUnhandledRejection(JSC::JSGlobalObject* lexicalGlobalO
         return true;
     };
 
-    if (auto handler = process->getDomainRejectionHandler(); !handler.isEmpty() && !handler.isUndefinedOrNull()) [[unlikely]] {
+    if (auto handler = process->getDomainRejectionHandler(); isHandlerSet(handler)) [[unlikely]] {
         MarkedArgumentBuffer args;
         args.append(reason);
         // undefined: it was rejected outside any domain.
@@ -5815,22 +5785,14 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionLinkedBinding, (JSGlobalObject * global
     return Bun::throwError(globalObject, scope, ErrorCode::ERR_INVALID_MODULE, makeString("No such binding was linked: "_s, name));
 }
 
-extern "C" void Bun__Permission__publish(JSGlobalObject* lexicalGlobalObject, EncodedJSValue channel, EncodedJSValue permission, EncodedJSValue resource, bool isDrop)
+extern "C" void Bun__Permission__publish(JSGlobalObject* globalObject, EncodedJSValue channel, EncodedJSValue permission, EncodedJSValue resource, bool isDrop)
 {
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    auto& vm = JSC::getVM(globalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue module = Bun::DeclaredModuleLoad::requireForCommandLine(globalObject, InternalModuleRegistry::InternalProcessPermission);
-    RETURN_IF_EXCEPTION(scope, );
-    JSValue publish = module.get(globalObject, Identifier::fromString(vm, "publish"_s));
-    RETURN_IF_EXCEPTION(scope, );
     MarkedArgumentBuffer arguments;
     arguments.append(JSValue::decode(channel));
     arguments.append(JSValue::decode(permission));
     arguments.append(JSValue::decode(resource));
     arguments.append(jsBoolean(isDrop));
-    scope.release();
-    JSC::call(globalObject, publish, JSC::getCallData(publish), jsUndefined(), arguments);
+    callExportForCommandLine(globalObject, InternalModuleRegistry::InternalProcessPermission, "publish"_s, arguments);
 }
 
 JSC_DEFINE_HOST_FUNCTION(Process_functionBinding, (JSGlobalObject * jsGlobalObject, CallFrame* callFrame))
@@ -6727,14 +6689,7 @@ static EncodedJSValue listActiveResources(JSGlobalObject* lexicalGlobalObject, A
     // The library of a compiled program keeps no list of them.
     if (hasCompiledModules())
         return JSValue::encode(JSC::constructEmptyArray(lexicalGlobalObject, nullptr));
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    auto& vm = JSC::getVM(globalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue module = Bun::DeclaredModuleLoad::requireForCommandLine(globalObject, InternalModuleRegistry::InternalProcessActiveResources);
-    RETURN_IF_EXCEPTION(scope, {});
-    JSValue list = module.get(globalObject, Identifier::fromString(vm, name));
-    RETURN_IF_EXCEPTION(scope, {});
-    RELEASE_AND_RETURN(scope, JSValue::encode(JSC::call(globalObject, list, JSC::getCallData(list), jsUndefined(), ArgList())));
+    return JSValue::encode(callExportForCommandLine(lexicalGlobalObject, InternalModuleRegistry::InternalProcessActiveResources, name, ArgList()));
 }
 
 JSC_DEFINE_HOST_FUNCTION(Process_functionGetActiveHandles, (JSGlobalObject * globalObject, CallFrame*))

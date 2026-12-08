@@ -8,7 +8,6 @@
 #include "CryptoKeyEC.h"
 #include "OpenSSLUtilities.h"
 #include <openssl/digest.h>
-#include <wtf/text/Base64.h>
 #include <wtf/text/MakeString.h>
 
 namespace WebCore::CryptoAlgorithmValidation {

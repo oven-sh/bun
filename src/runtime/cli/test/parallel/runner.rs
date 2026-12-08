@@ -395,12 +395,8 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
             Some(true) => name.to_owned(),
             _ => format!("--no-{}", &name[2..]),
         };
-        let is_it = |arg| {
-            matches!(
-                node_options::normalize(arg).strip_prefix(word.as_bytes()),
-                Some([] | [b'=', ..])
-            )
-        };
+        let is_it =
+            |arg| node_options::normalize(node_options::without_value(arg)) == word.as_bytes();
         argv.flag(&word, bun_core::argv().iter().any(is_it));
     }
     argv.flag(

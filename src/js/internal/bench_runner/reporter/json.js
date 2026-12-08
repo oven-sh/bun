@@ -6,7 +6,7 @@ const {
   ObjectKeys,
   SafeWeakSet,
   String,
-} = require("internal/test_runner/primordials");
+} = require("internal/node_primordials");
 const { isError } = require("internal/test_runner/shims");
 
 function toJSONValue(value, seen) {

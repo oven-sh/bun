@@ -5,6 +5,7 @@ use bun_core;
 
 use crate::lexer as js_lexer;
 use crate::p::P;
+use crate::ts_strip::{EntryKind, UnsupportedKind};
 use bun_ast as js_ast;
 
 use js_ast::op::Level;
@@ -442,7 +443,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     let colon_lo = p.lexer.start as u32;
                     p.lexer.expect(T::TColon)?;
                     p.skip_type_script_type(Level::Lowest)?;
-                    p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, colon_lo);
+                    p.ts_strip_blank_from(colon_lo);
                 }
 
                 p.lexer.expect(T::TCloseParen)?;
@@ -870,18 +871,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         match p.lexer.token {
             T::TClass | T::TConst | T::TFunction | T::TVar | T::TAt => {
                 opts.is_export = true;
-                let stmt = p.parse_stmt(opts)?;
-                p.ts_strip_forward_export(loc.start as u32, &stmt);
-                Ok(stmt)
+                p.parse_exported_stmt(loc, opts)
             }
 
             T::TImport => {
                 // "export import foo = bar"
                 if Self::IS_TYPESCRIPT_ENABLED && opts.scope != StatementScope::Nested {
                     opts.is_export = true;
-                    let stmt = p.parse_stmt(opts)?;
-                    p.ts_strip_forward_export(loc.start as u32, &stmt);
-                    return Ok(stmt);
+                    return p.parse_exported_stmt(loc, opts);
                 }
 
                 p.lexer.unexpected()?;
@@ -895,9 +892,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 }
 
                 opts.is_export = true;
-                let stmt = p.parse_stmt(opts)?;
-                p.ts_strip_forward_export(loc.start as u32, &stmt);
-                Ok(stmt)
+                p.parse_exported_stmt(loc, opts)
             }
 
             T::TIdentifier => {
@@ -934,7 +929,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
 
                     p.lexer.expect(T::TFunction)?;
                     opts.is_export = true;
-                    return p.parse_fn_stmt(async_range.loc, opts, Some(async_range));
+                    let stmt = p.parse_fn_stmt(async_range.loc, opts, Some(async_range))?;
+                    p.ts_strip_forward_export(loc.start as u32, &stmt);
+                    return Ok(stmt);
                 }
 
                 if Self::IS_TYPESCRIPT_ENABLED {
@@ -963,11 +960,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                                     ..Default::default()
                                 };
                                 p.skip_type_script_type_stmt(&mut skipper)?;
-                                p.ts_strip_record_to_here(
-                                    crate::ts_strip::EntryKind::BlankStmt,
-                                    loc.start as u32,
-                                );
-                                return Ok(p.s(S::TypeScript {}, loc));
+                                return Ok(p.erased_stmt(loc));
                             }
                             StmtIdentifier::SNamespace
                             | StmtIdentifier::SAbstract
@@ -978,17 +971,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                                 // "export module Foo {}"
                                 // "export interface Foo {}"
                                 opts.is_export = true;
-                                let stmt = p.parse_stmt(opts)?;
-                                p.ts_strip_forward_export(loc.start as u32, &stmt);
-                                return Ok(stmt);
+                                return p.parse_exported_stmt(loc, opts);
                             }
                             StmtIdentifier::SDeclare => {
                                 // "export declare class Foo {}"
                                 opts.is_export = true;
                                 opts.lexical_decl = LexicalDecl::AllowAll;
-                                let stmt = p.parse_stmt(opts)?;
-                                p.ts_strip_forward_export(loc.start as u32, &stmt);
-                                return Ok(stmt);
+                                return p.parse_exported_stmt(loc, opts);
                             }
                         }
                     }
@@ -1156,10 +1145,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     && !p.lexer.has_newline_before
                     && matches!(expr.data, js_ast::ExprData::EIdentifier(_))
                 {
-                    p.ts_strip_record_to_here(
-                        crate::ts_strip::EntryKind::Blank,
-                        expr.loc.start as u32,
-                    );
+                    p.ts_strip_blank_from(expr.loc.start as u32);
                     let mut stmt_opts = ParseStatementOptions {
                         ts_decorators: opts.ts_decorators.take(),
                         is_name_optional: true,
@@ -1415,12 +1401,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     p.lexer.next()?;
                     let value = p.parse_expr(Level::Lowest)?;
                     p.lexer.expect_or_insert_semicolon()?;
-                    p.ts_strip_record_to_here(
-                        crate::ts_strip::EntryKind::Unsupported(
-                            crate::ts_strip::UnsupportedKind::ExportAssignment,
-                        ),
-                        loc.start as u32,
-                    );
+                    p.ts_strip_reject(UnsupportedKind::ExportAssignment, loc.start as u32);
                     return Ok(p.s(S::ExportEquals { value }, loc));
                 }
                 p.lexer.unexpected()?;
@@ -1656,11 +1637,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                                         p.lexer.expect_contextual_keyword(b"from")?;
                                         let _ = p.parse_path()?;
                                         p.lexer.expect_or_insert_semicolon()?;
-                                        p.ts_strip_record_to_here(
-                                            crate::ts_strip::EntryKind::BlankStmt,
-                                            loc.start as u32,
-                                        );
-                                        return Ok(p.s(S::TypeScript {}, loc));
+                                        return Ok(p.erased_stmt(loc));
                                     }
                                 }
                             }
@@ -1672,11 +1649,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                                 p.lexer.expect_contextual_keyword(b"from")?;
                                 let _ = p.parse_path()?;
                                 p.lexer.expect_or_insert_semicolon()?;
-                                p.ts_strip_record_to_here(
-                                    crate::ts_strip::EntryKind::BlankStmt,
-                                    loc.start as u32,
-                                );
-                                return Ok(p.s(S::TypeScript {}, loc));
+                                return Ok(p.erased_stmt(loc));
                             }
 
                             T::TOpenBrace => {
@@ -1685,11 +1658,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                                 p.lexer.expect_contextual_keyword(b"from")?;
                                 let _ = p.parse_path()?;
                                 p.lexer.expect_or_insert_semicolon()?;
-                                p.ts_strip_record_to_here(
-                                    crate::ts_strip::EntryKind::BlankStmt,
-                                    loc.start as u32,
-                                );
-                                return Ok(p.s(S::TypeScript {}, loc));
+                                return Ok(p.erased_stmt(loc));
                             }
                             _ => {}
                         }
@@ -1874,11 +1843,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                         ..Default::default()
                     };
                     p.skip_type_script_type_stmt(&mut stmt_opts)?;
-                    p.ts_strip_record_to_here(
-                        crate::ts_strip::EntryKind::BlankStmt,
-                        loc.start as u32,
-                    );
-                    return Ok(Some(p.s(S::TypeScript {}, loc)));
+                    return Ok(Some(p.erased_stmt(loc)));
                 }
             }
             js_lexer::TypescriptStmtKeyword::TsStmtNamespace
@@ -1906,11 +1871,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     };
 
                     p.skip_type_script_interface_stmt(&mut stmt_opts)?;
-                    p.ts_strip_record_to_here(
-                        crate::ts_strip::EntryKind::BlankStmt,
-                        loc.start as u32,
-                    );
-                    return Ok(Some(p.s(S::TypeScript {}, loc)));
+                    return Ok(Some(p.erased_stmt(loc)));
                 }
                 // "interface \n Foo {}"
                 // "export interface \n Foo {}"
@@ -1927,7 +1888,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 {
                     // swc strips the `abstract` keyword itself (visit_class).
                     p.ts_strip_record_span(
-                        crate::ts_strip::EntryKind::Blank,
+                        EntryKind::Blank,
                         loc.start as u32,
                         loc.start as u32 + b"abstract".len() as u32,
                     );
@@ -1950,11 +1911,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     opts.ts_decorators = None;
                     let _ = p.parse_stmts_up_to(T::TCloseBrace, opts)?;
                     p.lexer.next()?;
-                    p.ts_strip_record_to_here(
-                        crate::ts_strip::EntryKind::BlankStmt,
-                        loc.start as u32,
-                    );
-                    return Ok(Some(p.s(S::TypeScript {}, loc)));
+                    return Ok(Some(p.erased_stmt(loc)));
                 }
             }
             js_lexer::TypescriptStmtKeyword::TsStmtDeclare => {
@@ -1990,11 +1947,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     p.lexer.next()?;
                     // The statements inside are dropped, so discard any scopes they recorded.
                     p.discard_scopes_up_to(scope_index);
-                    p.ts_strip_record_to_here(
-                        crate::ts_strip::EntryKind::BlankStmt,
-                        loc.start as u32,
-                    );
-                    return Ok(Some(p.s(S::TypeScript {}, loc)));
+                    return Ok(Some(p.erased_stmt(loc)));
                 }
 
                 // "declare const x: any"
@@ -2078,8 +2031,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     }
                 }
 
-                p.ts_strip_record_to_here(crate::ts_strip::EntryKind::BlankStmt, loc.start as u32);
-                return Ok(Some(p.s(S::TypeScript {}, loc)));
+                return Ok(Some(p.erased_stmt(loc)));
             }
         }
         Ok(None)

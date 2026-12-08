@@ -158,13 +158,6 @@ describe("V8's wire format", () => {
     expect(v8.deserialize(bytes)).toStrictEqual(new Uint16Array([2]));
   });
 
-  test.each(["ff0f", "ff0fee", "ff0f6f", "ff0f4102490249", "ff0f22ff", "ff0f5e00", "ff0f41ffffffff0f"])(
-    "refuses %s",
-    hex => {
-      expect(() => v8.deserialize(Buffer.from(hex, "hex"))).toThrow("Unable to deserialize cloned data.");
-    },
-  );
-
   test("refuses what cannot be cloned", () => {
     expect(() => new v8.Serializer().writeValue(Promise.resolve())).toThrow("#<Promise> could not be cloned.");
     expect(() => new v8.Serializer().writeValue(Symbol("x"))).toThrow("Symbol(x) could not be cloned.");
@@ -309,6 +302,13 @@ describe("V8's wire format", () => {
   });
 
   test.each([
+    "ff0f",
+    "ff0fee",
+    "ff0f6f",
+    "ff0f4102490249",
+    "ff0f22ff",
+    "ff0f5e00",
+    "ff0f41ffffffff0f",
     "ff0f5c0e00",
     "ff0f5c0a05",
     "ff0f5c0303000000",

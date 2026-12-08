@@ -294,11 +294,6 @@ JSC_DEFINE_HOST_FUNCTION(jsAbortSignalPrototypeFunction_throwIfAborted, (JSGloba
     return IDLOperation<JSAbortSignal>::call<jsAbortSignalPrototypeFunction_throwIfAbortedBody>(*lexicalGlobalObject, *callFrame, "throwIfAborted");
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionIsAbortSignal, (JSGlobalObject*, CallFrame* callFrame))
-{
-    return JSValue::encode(jsBoolean(callFrame->argument(0).inherits<JSAbortSignal>()));
-}
-
 JSC_DEFINE_HOST_FUNCTION(jsFunctionAbortSignalWithReason, (JSGlobalObject*, CallFrame* callFrame))
 {
     if (auto* signal = dynamicDowncast<JSAbortSignal>(callFrame->argument(0)))

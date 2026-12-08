@@ -3,7 +3,6 @@
 #include "AsyncContextFrame.h"
 #include "ModuleGraph.h"
 #include "WebCoreJSBuiltins.h"
-#include <JavaScriptCore/DeferTermination.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSPromisePrototype.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>

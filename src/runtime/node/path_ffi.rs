@@ -110,7 +110,6 @@ pub(super) fn call_cwd<'a>(cx: &mut JsScope<'a>) -> bindgen::Result<'a, JsLocal<
     call(cx, Bun__Process__callCwd)
 }
 
-/// The original `process.cwd()`.
 pub(super) fn call_original_cwd<'a>(cx: &mut JsScope<'a>) -> bindgen::Result<'a, JsLocal<'a>> {
     call(cx, Process__getCachedCwd)
 }

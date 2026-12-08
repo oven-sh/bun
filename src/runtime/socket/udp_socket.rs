@@ -1842,11 +1842,7 @@ pub(crate) fn dgram_get_sock_name_fd<'a>(
     let addr = bun_sys::net::getsockname(fd).map_err(|err| {
         bun_sys::Error::from_code_int(err.errno.into(), bun_sys::Tag::open).into_error(&cx.heap)
     })?;
-    let (bytes, port): (&[u8], u16) = if let Some(addr4) = addr.as_in4() {
-        (bun_core::bytes_of(&addr4.addr), u16::from_be(addr4.port))
-    } else if let Some(addr6) = addr.as_in6() {
-        (&addr6.addr, u16::from_be(addr6.port))
-    } else {
+    let Some((bytes, port)) = addr.octets_and_port() else {
         return Err(bun_sys::Error::from_code_int(
             SystemErrno::EINVAL as c_int,
             bun_sys::Tag::open,

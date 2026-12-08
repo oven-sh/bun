@@ -1,15 +1,12 @@
 // Port of https://github.com/nodejs/node/blob/v26.12.1/lib/internal/vfs/streams.js
-const { MathMin } = require("internal/vfs/primordials");
+const { MathMin } = require("internal/node_primordials");
 
 const { Readable, Writable } = require("node:stream");
 const { createEBADF } = require("internal/vfs/errors");
 const { getVirtualFd } = require("internal/vfs/fd");
-const { kEmptyObject } = require("internal/vfs/util");
-const { validateInteger } = require("internal/vfs/util");
+const { kEmptyObject } = require("internal/shared");
+const { validateInteger } = require("internal/validators");
 
-/**
- * A readable stream for virtual files.
- */
 class VirtualReadStream extends Readable {
   #vfs;
   #path;
@@ -19,27 +16,13 @@ class VirtualReadStream extends Readable {
   #content = null;
   #autoClose;
 
-  /**
-   * Number of bytes read so far.
-   * @type {number}
-   */
   bytesRead = 0;
 
-  /**
-   * True until the first read completes.
-   * @type {boolean}
-   */
   pending = true;
 
-  /**
-   * @param {VirtualFileSystem} vfs The VFS instance
-   * @param {string} filePath The path to the file
-   * @param {object} [options] Stream options
-   */
   constructor(vfs, filePath, options = kEmptyObject) {
     const { start, end, highWaterMark = 64 * 1024, encoding, fd, ...streamOptions } = options;
 
-    // Validate start/end matching real ReadStream behavior
     if (start !== undefined) {
       validateInteger(start, "start", 0);
     }
@@ -63,10 +46,6 @@ class VirtualReadStream extends Readable {
     }
   }
 
-  /**
-   * Gets the file path.
-   * @returns {string}
-   */
   get path() {
     return this.#path;
   }
@@ -84,17 +63,12 @@ class VirtualReadStream extends Readable {
     }
   }
 
-  /**
-   * Implements the readable _read method.
-   * @param {number} size Number of bytes to read
-   */
   _read(size) {
     if (this.destroyed || this.#fd === null) {
       this.destroy(createEBADF("read"));
       return;
     }
 
-    // Load content on first read (lazy loading)
     if (this.#content === null) {
       try {
         const vfd = getVirtualFd(this.#fd);
@@ -102,7 +76,6 @@ class VirtualReadStream extends Readable {
           this.destroy(createEBADF("read"));
           return;
         }
-        // Use the file handle's readFileSync to get content
         this.#content = vfd.entry.readFileSync();
         this.pending = false;
       } catch (err) {
@@ -111,8 +84,7 @@ class VirtualReadStream extends Readable {
       }
     }
 
-    // Calculate how much to read
-    // Note: end is inclusive, so we use end + 1 for the upper bound
+    // `end` is inclusive.
     const endPos = this.#end === Infinity ? this.#content.length : this.#end + 1;
     const remaining = MathMin(endPos, this.#content.length) - this.#pos;
     if (remaining <= 0) {
@@ -127,32 +99,20 @@ class VirtualReadStream extends Readable {
 
     this.push(chunk);
 
-    // Check if we've reached the end
     if (this.#pos >= endPos || this.#pos >= this.#content.length) {
       this.push(null);
     }
   }
 
-  /**
-   * Closes the file descriptor.
-   * Note: Does not emit 'close' - the base Readable class handles that.
-   */
   #close() {
     if (this.#fd !== null) {
       try {
         this.#vfs.closeSync(this.#fd);
-      } catch {
-        // Ignore close errors
-      }
+      } catch {}
       this.#fd = null;
     }
   }
 
-  /**
-   * Implements the readable _destroy method.
-   * @param {Error|null} err The error
-   * @param {Function} callback Callback
-   */
   _destroy(err, callback) {
     if (this.#autoClose) {
       this.#close();
@@ -161,9 +121,6 @@ class VirtualReadStream extends Readable {
   }
 }
 
-/**
- * A writable stream for virtual files.
- */
 class VirtualWriteStream extends Writable {
   #vfs;
   #path;
@@ -171,27 +128,13 @@ class VirtualWriteStream extends Writable {
   #autoClose;
   #start;
 
-  /**
-   * Number of bytes written so far.
-   * @type {number}
-   */
   bytesWritten = 0;
 
-  /**
-   * True until the first write completes.
-   * @type {boolean}
-   */
   pending = true;
 
-  /**
-   * @param {VirtualFileSystem} vfs The VFS instance
-   * @param {string} filePath The path to the file
-   * @param {object} [options] Stream options
-   */
   constructor(vfs, filePath, options = kEmptyObject) {
     const { highWaterMark = 64 * 1024, ...streamOptions } = options;
 
-    // Validate start matching real WriteStream behavior
     if (options.start !== undefined) {
       validateInteger(options.start, "start", 0);
     }
@@ -205,7 +148,6 @@ class VirtualWriteStream extends Writable {
 
     const fd = options.fd;
     if (fd !== null && fd !== undefined) {
-      // Use the already-open file descriptor
       this.#fd = fd;
       if (this.#start !== undefined) {
         this.#setPosition(this.#start);
@@ -234,10 +176,6 @@ class VirtualWriteStream extends Writable {
     }
   }
 
-  /**
-   * Sets the file handle position for the given fd.
-   * @param {number} pos The position to set
-   */
   #setPosition(pos) {
     const vfd = getVirtualFd(this.#fd);
     if (vfd) {
@@ -245,20 +183,10 @@ class VirtualWriteStream extends Writable {
     }
   }
 
-  /**
-   * Gets the file path.
-   * @returns {string}
-   */
   get path() {
     return this.#path;
   }
 
-  /**
-   * Implements the writable _write method.
-   * @param {Buffer|string} chunk Data to write
-   * @param {string} encoding Encoding
-   * @param {Function} callback Callback
-   */
   _write(chunk, encoding, callback) {
     if (this.destroyed || this.#fd === null) {
       callback(createEBADF("write"));
@@ -276,33 +204,19 @@ class VirtualWriteStream extends Writable {
     }
   }
 
-  /**
-   * Implements the writable _final method (flush before close).
-   * @param {Function} callback Callback
-   */
   _final(callback) {
     callback();
   }
 
-  /**
-   * Closes the file descriptor.
-   */
   #close() {
     if (this.#fd !== null) {
       try {
         this.#vfs.closeSync(this.#fd);
-      } catch {
-        // Ignore close errors
-      }
+      } catch {}
       this.#fd = null;
     }
   }
 
-  /**
-   * Implements the writable _destroy method.
-   * @param {Error|null} err The error
-   * @param {Function} callback Callback
-   */
   _destroy(err, callback) {
     if (this.#autoClose) {
       this.#close();

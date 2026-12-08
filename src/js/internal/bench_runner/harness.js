@@ -19,24 +19,22 @@ const {
   SafePromiseRace,
   String,
   SymbolDispose,
-} = require("internal/test_runner/primordials");
-const { getCallerLocation } = require("internal/test_runner/shims");
+} = require("internal/node_primordials");
 const {
-  exitCodes: { kGenericUserError },
-} = require("internal/test_runner/shims");
-const { AsyncLocalStorage } = require("node:async_hooks");
-const { subscribe: subscribeToChannel, unsubscribe: unsubscribeFromChannel } = require("node:diagnostics_channel");
-const { addAbortListener } = require("internal/abort_listener");
-const { kEmptyObject } = require("internal/test_runner/shims");
-const { isRegExp } = require("node:util/types");
-const {
+  getCallerLocation,
+  getOptionValue,
+  kEmptyObject,
+  kGenericUserError,
   validateAbortSignal,
   validateBoolean,
   validateFunction,
   validateObject,
   validateUint32,
 } = require("internal/test_runner/shims");
-const { getOptionValue } = require("internal/test_runner/shims");
+const { AsyncLocalStorage } = require("node:async_hooks");
+const { subscribe: subscribeToChannel, unsubscribe: unsubscribeFromChannel } = require("node:diagnostics_channel");
+const { addAbortListener } = require("internal/abort_listener");
+const { isRegExp } = require("node:util/types");
 const { Bench, BenchContext, Suite, normalizeArgs, summarizeSamples } = require("internal/bench_runner/benchmark");
 const { BenchmarksStream } = require("internal/bench_runner/benchmarks_stream");
 
@@ -229,9 +227,7 @@ class Harness {
     let nextWarmup = this.warmup;
     let nextYieldBetweenSamples = this.#yieldBetweenSamples;
     if (namePattern !== undefined) {
-      if (typeof namePattern === "string") {
-        nextNamePattern = new RegExp(namePattern);
-      } else if (isRegExp(namePattern)) {
+      if (typeof namePattern === "string" || isRegExp(namePattern)) {
         nextNamePattern = new RegExp(namePattern);
       } else {
         throw $ERR_INVALID_ARG_TYPE("options.namePattern", ["string", "RegExp"], namePattern);

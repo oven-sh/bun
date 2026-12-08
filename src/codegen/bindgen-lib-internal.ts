@@ -3395,9 +3395,9 @@ export interface ClassOptions extends ClassTableColumns {
   final?: boolean;
   /** `impl bun_jsc::JsClass` is not generated: write it by hand, calling `js_Name::to_js` and `js_Name::from_js`. With `refCounted`. */
   overridesToJS?: boolean;
-  /** JavaScript only sees a function bound to the instance. Members are called with that function as `this` and get its `boundThis`. */
   /** Every function and getter throws the `ERR_INVALID_THIS` of Node.js for what is no instance. */
   nodeInvalidThis?: boolean;
+  /** JavaScript only sees a function bound to the instance. Members are called with that function as `this` and get its `boundThis`. */
   forBind?: boolean;
   /** A getter throws `ERR_INVALID_THIS` when `this` is not an instance, as those of a class that Node.js writes in JavaScript do. */
   gettersThrowInvalidThis?: boolean;

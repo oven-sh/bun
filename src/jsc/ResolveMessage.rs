@@ -303,7 +303,7 @@ impl ResolveMessage {
             requirers: OnceCell::new(),
         };
         let value = resolve_error.to_js(global);
-        if crate::virtual_machine::pretends_to_be_node() {
+        if bun_options_types::node_module_flags::pretends_to_be_node() {
             crate::cpp::Bun__captureFramesOfResolveMessage(global, value);
         }
         Ok(value)

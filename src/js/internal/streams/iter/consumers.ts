@@ -154,10 +154,7 @@ const kNullPrototype: ConsumerOptions = { __proto__: null };
  * @returns {Uint8Array}
  */
 function bytesSync(source, options = kNullPrototype) {
-  options = converters.ConsumeSyncOptions(options, {
-    __proto__: null,
-    context: "options",
-  });
+  options = converters.ConsumeSyncOptions(options);
   return concatBytes(collectSync(source, options.limit));
 }
 
@@ -168,10 +165,7 @@ function bytesSync(source, options = kNullPrototype) {
  * @returns {string}
  */
 function textSync(source, options = kNullPrototype) {
-  options = converters.TextConsumeSyncOptions(options, {
-    __proto__: null,
-    context: "options",
-  });
+  options = converters.TextConsumeSyncOptions(options);
   try {
     new TextDecoder(options.encoding);
   } catch {
@@ -192,10 +186,7 @@ function textSync(source, options = kNullPrototype) {
  * @returns {ArrayBuffer}
  */
 function arrayBufferSync(source, options = kNullPrototype) {
-  options = converters.ConsumeSyncOptions(options, {
-    __proto__: null,
-    context: "options",
-  });
+  options = converters.ConsumeSyncOptions(options);
   return toArrayBuffer(concatBytes(collectSync(source, options.limit)));
 }
 
@@ -206,10 +197,7 @@ function arrayBufferSync(source, options = kNullPrototype) {
  * @returns {Uint8Array[]}
  */
 function arraySync(source, options = kNullPrototype) {
-  options = converters.ConsumeSyncOptions(options, {
-    __proto__: null,
-    context: "options",
-  });
+  options = converters.ConsumeSyncOptions(options);
   return collectSync(source, options.limit);
 }
 
@@ -220,19 +208,14 @@ function arraySync(source, options = kNullPrototype) {
  * @returns {undefined}
  */
 function dumpSync(source, options = kNullPrototype) {
-  options = converters.ConsumeSyncOptions(options, {
-    __proto__: null,
-    context: "options",
-  });
+  options = converters.ConsumeSyncOptions(options);
 
   const limit = options.limit;
   const normalized = fromSync(source);
   let totalBytes = 0;
 
   for (const batch of normalized) {
-    // With no limit, just iterate through the stream completely.
     if (limit === undefined) continue;
-    // Otherwise, calculate totalBytes and track the limit.
     for (let i = 0; i < batch.length; i++) {
       totalBytes += batch[i].byteLength;
       if (totalBytes > limit) {
@@ -253,10 +236,7 @@ function dumpSync(source, options = kNullPrototype) {
  * @returns {Promise<Uint8Array>}
  */
 async function bytes(source, options = kNullPrototype) {
-  options = converters.ConsumeOptions(options, {
-    __proto__: null,
-    context: "options",
-  });
+  options = converters.ConsumeOptions(options);
   const chunks = await collectAsync(source, options.signal, options.limit);
   return concatBytes(chunks);
 }
@@ -268,10 +248,7 @@ async function bytes(source, options = kNullPrototype) {
  * @returns {Promise<string>}
  */
 async function text(source, options = kNullPrototype) {
-  options = converters.TextConsumeOptions(options, {
-    __proto__: null,
-    context: "options",
-  });
+  options = converters.TextConsumeOptions(options);
   try {
     new TextDecoder(options.encoding);
   } catch {
@@ -293,10 +270,7 @@ async function text(source, options = kNullPrototype) {
  * @returns {Promise<ArrayBuffer>}
  */
 async function arrayBuffer(source, options = kNullPrototype) {
-  options = converters.ConsumeOptions(options, {
-    __proto__: null,
-    context: "options",
-  });
+  options = converters.ConsumeOptions(options);
   const chunks = await collectAsync(source, options.signal, options.limit);
   return toArrayBuffer(concatBytes(chunks));
 }
@@ -308,10 +282,7 @@ async function arrayBuffer(source, options = kNullPrototype) {
  * @returns {Promise<Uint8Array[]>}
  */
 async function array(source, options = kNullPrototype) {
-  options = converters.ConsumeOptions(options, {
-    __proto__: null,
-    context: "options",
-  });
+  options = converters.ConsumeOptions(options);
   return collectAsync(source, options.signal, options.limit);
 }
 
@@ -322,10 +293,7 @@ async function array(source, options = kNullPrototype) {
  * @returns {Promise<undefined>}
  */
 async function dump(source, options = kNullPrototype) {
-  options = converters.ConsumeOptions(options, {
-    __proto__: null,
-    context: "options",
-  });
+  options = converters.ConsumeOptions(options);
   const signal = options.signal;
   const limit = options.limit;
 
@@ -339,9 +307,7 @@ async function dump(source, options = kNullPrototype) {
 
   for await (const batch of iterable) {
     signal?.throwIfAborted();
-    // With no limit, just iterate through the stream completely.
     if (limit === undefined) continue;
-    // Otherwise, calculate totalBytes and track the limit.
     for (let i = 0; i < batch.length; i++) {
       totalBytes += batch[i].byteLength;
       if (totalBytes > limit) {
@@ -430,10 +396,7 @@ function merge(...args: unknown[]) {
     sources = args;
   }
 
-  options = converters.MergeOptions(options, {
-    __proto__: null,
-    context: "options",
-  });
+  options = converters.MergeOptions(options);
 
   // Normalize each source via from()
   const normalized = sources.map(source => from(source));
@@ -597,7 +560,6 @@ async function cleanupIterators(iterators, primaryError, pendingPulls) {
       // Both a primary error and a cleanup error occurred.
       // Wrap in SuppressedError so neither is lost:
       // .error = primaryError, .suppressed = cleanupError.
-      // eslint-disable-next-line no-restricted-syntax
       throw new SuppressedError(primaryError, cleanupError);
     }
     // No primary error - the cleanup error is the only error.

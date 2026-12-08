@@ -263,8 +263,8 @@ const groups: [title: string, args: string[], rows: [source: string, result: str
   ]],
   ["snapshots and newer members", [], [
     [`test("1",t=>{t.assert.snapshot({a:1})})`, "(fail) 1"],
-    [`test("1",t=>{const f=t.mock.fn();t.assert.callCount?.(f,1)??boom()()})`, "(fail) 1"],
-    [`test.expectFailure("1",boom());test("2",t=>{t.log?.("x")})`, "(pass) 1, (pass) 2"],
+    [`test("1",t=>{const f=t.mock.fn();t.assert.callCount(f,1)});test("2",t=>{t.assert.callCount(t.mock.fn(),0)})`, "(fail) 1, (pass) 2"],
+    [`test.expectFailure("1",boom());test("2",t=>{t.log("x")})`, "(pass) 1, (pass) 2"],
   ]],
   ["arguments", [], [
     [`test("a",undefined,boom());test("b",null,boom());test(undefined,boom());test(undefined,undefined,boom());test("",boom());test({name:"o",fn:boom()});test("c",{fn:boom()});test(7,boom())`, "(fail) a, (fail) b, (fail) <anonymous>, (fail) <anonymous>, (fail) <anonymous>, (fail) o, (fail) c, (fail) <anonymous>"],

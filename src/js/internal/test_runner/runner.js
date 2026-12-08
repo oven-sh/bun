@@ -31,20 +31,19 @@ const {
   Symbol,
   TypedArrayPrototypeGetLength,
   TypedArrayPrototypeSubarray,
-} = require("internal/test_runner/primordials");
+} = require("internal/node_primordials");
 
 const { spawn } = require("node:child_process");
 const { statSync } = require("node:fs");
 const { finished } = require("internal/streams/end-of-stream");
 const { resolve, sep, isAbsolute } = require("node:path");
 const { DefaultDeserializer, DefaultSerializer } = require("internal/v8/serdes");
-const { getOptionValue, getOptionsAsFlagsFromBinding } = require("internal/test_runner/shims");
+const { ERR_TEST_FAILURE, getOptionValue, getOptionsAsFlagsFromBinding } = require("internal/test_runner/shims");
 const { Interface } = require("internal/readline/interface");
 const { deserializeError } = require("internal/error_serdes");
 const { FilesWatcher } = require("internal/watch_mode/files_watcher");
 const console = require("node:console");
-const { ERR_TEST_FAILURE } = require("internal/test_runner/shims");
-const esmLoader = require("internal/test_runner/shims").esmLoader;
+const { cascadedLoader, emitExperimentalWarning, kEmptyObject, pathToFileURL } = require("internal/test_runner/shims");
 const {
   validateArray,
   validateBoolean,
@@ -56,10 +55,8 @@ const {
   validateString,
   validateStringArray,
 } = require("internal/test_runner/shims");
-const { getInspectPort, isUsingInspector, isInspectorMessage } = require("internal/test_runner/shims");
+const { getInspectPort, isUsingInspector } = require("internal/util/inspector");
 const { isRegExp } = require("node:util/types");
-const { pathToFileURL } = require("internal/test_runner/shims");
-const { emitExperimentalWarning, kEmptyObject } = require("internal/test_runner/shims");
 const { kEmitMessage } = require("internal/test_runner/tests_stream");
 const { createTestTree, startSubtestAfterBootstrap } = require("internal/test_runner/harness");
 const {
@@ -81,16 +78,15 @@ const { parseTagFilterExpression } = require("internal/test_runner/tag_filter");
 const { Glob } = require("internal/fs/glob");
 const { once } = require("node:events");
 const { resistStopPropagation } = require("internal/shared");
-const { validatePath } = require("internal/test_runner/shims");
-const { loadPreloadModules } = require("internal/test_runner/shims");
-const {
-  triggerUncaughtException,
-  exitCodes: { kGenericUserError },
-} = require("internal/test_runner/shims");
+const { isBunTest, loadPreloadModules, validatePath } = require("internal/test_runner/shims");
+const { reportUncaughtException, kGenericUserError } = require("internal/test_runner/shims");
 let debug = require("internal/test_runner/shims").debuglog("test_runner", fn => {
   debug = fn;
 });
 
+const kInspectMsgRegex = new RegExp(
+  "Debugger listening on ws://\\[?(.+?)\\]?:(\\d+)/|For help, see: https://nodejs\\.org/en/docs/inspector|Debugger attached|Waiting for the debugger to disconnect\\.\\.\\.",
+);
 const kIsolatedProcessName = Symbol("kIsolatedProcessName");
 const kFilterArgs = [
   "--test",
@@ -119,7 +115,6 @@ const kExecutionOrderedEvents = new SafeSet()
   .add("test:complete")
   .add("test:log");
 
-// Worker ID pool management for concurrent test execution
 class WorkerIdPool {
   #acquiredIds = new SafeSet();
 
@@ -211,7 +206,6 @@ function getRunArgs(
     randomize,
     randomSeed,
     root: { timeout },
-    cwd,
   },
 ) {
   const processNodeOptions = getOptionsAsFlagsFromBinding();
@@ -281,7 +275,6 @@ function getRunArgs(
 }
 
 const { importInScope } = require("internal/test_runner/scope");
-const { isBunTest } = require("internal/test_runner/shims");
 const serializer = new DefaultSerializer();
 serializer.writeHeader();
 const v8Header = serializer.releaseBuffer();
@@ -450,25 +443,23 @@ class FileTest extends Test {
       this.#processRawBuffer();
 
       if (this.#rawBuffer.length === prevBufferLength && this.#rawBufferSize === prevBufferSize) {
-        const bufferHead = this.#rawBuffer[0];
-        this.addToReport({
-          __proto__: null,
-          type: "test:stdout",
-          data: {
-            __proto__: null,
-            file: this.name,
-            message: StringFromCharCode(bufferHead[0]),
-          },
-        });
-
-        if (TypedArrayPrototypeGetLength(bufferHead) === 1) {
-          ArrayPrototypeShift(this.#rawBuffer);
-        } else {
-          this.#rawBuffer[0] = TypedArrayPrototypeSubarray(bufferHead, 1);
-        }
-        this.#rawBufferSize--;
+        this.#reportStrayByte();
       }
     }
+  }
+  #reportStrayByte() {
+    const bufferHead = this.#rawBuffer[0];
+    this.addToReport({
+      __proto__: null,
+      type: "test:stdout",
+      data: { __proto__: null, file: this.name, message: StringFromCharCode(bufferHead[0]) },
+    });
+    if (TypedArrayPrototypeGetLength(bufferHead) === 1) {
+      ArrayPrototypeShift(this.#rawBuffer);
+    } else {
+      this.#rawBuffer[0] = TypedArrayPrototypeSubarray(bufferHead, 1);
+    }
+    this.#rawBufferSize--;
   }
   #processRawBuffer() {
     // This method is called when it is known that there is at least one message.
@@ -529,17 +520,7 @@ class FileTest extends Test {
         fullMessageSize - kSerializedSizeHeader < kV8HeaderLength ||
         concatenatedBuffer.indexOf(v8Header, kSerializedSizeHeader) !== kSerializedSizeHeader
       ) {
-        this.addToReport({
-          __proto__: null,
-          type: "test:stdout",
-          data: { __proto__: null, file: this.name, message: StringFromCharCode(bufferHead[0]) },
-        });
-        if (TypedArrayPrototypeGetLength(bufferHead) === 1) {
-          ArrayPrototypeShift(this.#rawBuffer);
-        } else {
-          this.#rawBuffer[0] = TypedArrayPrototypeSubarray(bufferHead, 1);
-        }
-        this.#rawBufferSize--;
+        this.#reportStrayByte();
         continue;
       }
 
@@ -568,7 +549,6 @@ function runTestFile(path, filesWatcher, opts) {
     const stdio = ["pipe", "pipe", "pipe"];
     const env = { __proto__: null, NODE_TEST_CONTEXT: "child-v8", ...(opts.env || process.env) };
 
-    // Acquire a worker ID from the pool for process isolation mode
     let workerId;
     if (opts.workerIdPool) {
       workerId = opts.workerIdPool.acquire();
@@ -612,7 +592,7 @@ function runTestFile(path, filesWatcher, opts) {
 
       const rl = new Interface({ __proto__: null, input: child.stderr });
       rl.on("line", line => {
-        if (isInspectorMessage(line)) {
+        if (isUsingInspector() && kInspectMsgRegex.test(line)) {
           process.stderr.write(line + "\n");
           return;
         }
@@ -634,7 +614,6 @@ function runTestFile(path, filesWatcher, opts) {
         finished(child.stdout, { __proto__: null, signal: t.signal }),
       ]);
 
-      // Close readline interface to prevent memory leak
       rl.close();
 
       if (watchMode) {
@@ -697,7 +676,6 @@ function watchFiles(testFiles, opts) {
       await once(runningProcess, "exit");
     }
     if (!runningSubtests.size) {
-      // Reset the topLevel counter
       opts.root.harness.counters.topLevel = 0;
     }
 
@@ -705,7 +683,6 @@ function watchFiles(testFiles, opts) {
     runningSubtests.set(file, runTestFile(file, filesWatcher, opts));
   }
 
-  // Watch for changes in current filtered files
   const onChanged = ({ owners, eventType }) => {
     if (!opts.hasFiles && (eventType === "rename" || eventType === "change")) {
       const updatedTestFiles = createTestFileList(opts.globPatterns, opts.cwd);
@@ -725,15 +702,12 @@ function watchFiles(testFiles, opts) {
         return; // Avoid rerunning files when file deleted
       }
     }
-    // Reset the root start time to recalculate the duration
-    // of the run
     opts.root.clearExecutionTime();
     opts.root.reporter[kEmitMessage]("test:watch:restarted");
 
-    // Restart test files
     if (opts.isolation === "none") {
       PromisePrototypeThen(restartTestFile(kIsolatedProcessName), undefined, error => {
-        triggerUncaughtException(error, true /* fromPromise */);
+        reportUncaughtException(error);
       });
     } else {
       watcher.unfilterFilesOwnedBy(owners);
@@ -749,7 +723,7 @@ function watchFiles(testFiles, opts) {
           },
           undefined,
           error => {
-            triggerUncaughtException(error, true /* fromPromise */);
+            reportUncaughtException(error);
           },
         ),
       );
@@ -758,7 +732,6 @@ function watchFiles(testFiles, opts) {
 
   watcher.on("changed", onChanged);
 
-  // Cleanup function to remove event listener and prevent memory leak
   const cleanup = () => {
     watcher.removeListener("changed", onChanged);
     opts.root.harness.watching = false;
@@ -768,9 +741,6 @@ function watchFiles(testFiles, opts) {
   if (opts.signal) {
     opts.signal.addEventListener("abort", cleanup, resistStopPropagation({ __proto__: null, once: true }));
   }
-
-  // Expose cleanup method for proper resource management
-  filesWatcher.cleanup = cleanup;
 
   return filesWatcher;
 }
@@ -848,8 +818,6 @@ function run(options = kEmptyObject) {
   }
   if (rerunFailuresFilePath) {
     validatePath(rerunFailuresFilePath, "options.rerunFailuresFilePath");
-    // TODO(pmarchini): Support rerun-failures with randomization by
-    // persisting the randomization seed in the rerun state file.
     if (randomSeed != null) {
       throw $ERR_INVALID_ARG_VALUE("options.randomSeed", randomSeed, "is not supported with rerun failures mode");
     }
@@ -1095,7 +1063,6 @@ function run(options = kEmptyObject) {
       });
     };
   } else if (isolation === "none") {
-    // For isolation=none, set worker ID to 1 in the current process
     process.env.NODE_TEST_WORKER_ID = "1";
     debug("Set NODE_TEST_WORKER_ID=1 for isolation=none");
 
@@ -1115,7 +1082,6 @@ function run(options = kEmptyObject) {
 
         await root.runInAsyncScope(async () => {
           const parentURL = pathToFileURL(cwd + sep).href;
-          const cascadedLoader = esmLoader.getOrInitializeCascadedLoader();
           let topLevelTestCount = 0;
 
           root.harness.bootstrapPromise = root.harness.bootstrapPromise

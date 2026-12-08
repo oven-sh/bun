@@ -115,6 +115,5 @@ export default {
   setSourceOfModule,
   setupCoverageHooks,
   startCoverage,
-  stopCoverage,
   takeCoverage,
 };

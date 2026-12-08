@@ -147,10 +147,7 @@ class BroadcastImpl {
   push(...args) {
     const parsed = parsePullArgs(args);
     const { transforms } = parsed;
-    const options = converters.PullOptions(parsed.options, {
-      __proto__: null,
-      context: "options",
-    });
+    const options = converters.PullOptions(parsed.options);
     const { signal } = options;
 
     // Avoid registering a consumer that the pre-aborted pipeline will never
@@ -877,10 +874,7 @@ function wireBroadcastWriteSignal(
  * @returns {{ writer: Writer, broadcast: Broadcast }}
  */
 function broadcast(options: StreamOptions = { __proto__: null }) {
-  options = converters.BroadcastOptions(options, {
-    __proto__: null,
-    context: "options",
-  });
+  options = converters.BroadcastOptions(options);
   const { budget = kMultiConsumerDefaultBudget, backpressure = "strict", signal } = options;
   validateBudget(budget);
 
@@ -920,10 +914,7 @@ const Broadcast = {
       throw $ERR_INVALID_ARG_TYPE("input", ["Broadcastable", "AsyncIterable", "Iterable"], input);
     }
 
-    options = converters.BroadcastOptions(options, {
-      __proto__: null,
-      context: "options",
-    });
+    options = converters.BroadcastOptions(options);
     const result = broadcast(options);
     const { signal } = options;
     const controller = new AbortController();

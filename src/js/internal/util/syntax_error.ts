@@ -1,3 +1,8 @@
+// Input of the REPL can replace these.
+const RegExpPrototypeExec = RegExp.prototype.exec;
+const RegExpPrototypeSymbolReplace: Function = RegExp.prototype[Symbol.replace];
+const StringPrototypeReplaceAll: Function = String.prototype.replaceAll;
+
 const syntaxErrorMessages: [v8: string, jsc: RegExp][] = [
   ["Cannot use import statement outside a module", /^.*import call expects .*$/s],
   ["Unexpected token 'export'", /^.*export declarations? .*$/is],
@@ -52,10 +57,11 @@ function rewordSyntaxError(error: Error) {
   if (typeof message !== "string") return;
   for (let i = 0; i < syntaxErrorMessages.length; i++) {
     const { 0: v8, 1: jsc } = syntaxErrorMessages[i];
-    if (!jsc.test(message)) continue;
-    const reworded = message.replace(jsc, v8);
+    if (RegExpPrototypeExec.$call(jsc, message) === null) continue;
+    const reworded = RegExpPrototypeSymbolReplace.$call(jsc, message, v8);
     error.message = reworded;
-    error.stack = stack?.replaceAll(`SyntaxError: ${message}`, () => `SyntaxError: ${reworded}`);
+    error.stack =
+      stack && StringPrototypeReplaceAll.$call(stack, `SyntaxError: ${message}`, () => `SyntaxError: ${reworded}`);
     return;
   }
 }

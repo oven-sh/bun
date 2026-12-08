@@ -4,7 +4,7 @@ const {
   NumberIsInteger,
   StringPrototypeCharCodeAt,
   StringPrototypeSplit,
-} = require("internal/vfs/primordials");
+} = require("internal/node_primordials");
 
 const { relative, resolve, sep, toNamespacedPath } = require("node:path");
 
@@ -26,12 +26,6 @@ function getNormalizedVfsRoot() {
   return normalizedVfsRoot;
 }
 
-/**
- * Returns the reserved mount point for a VFS layer:
- * `${os.devNull}/vfs/<id>`.
- * @param {number} layerId
- * @returns {string}
- */
 function getLayerRoot(layerId) {
   return getVfsRoot() + sep + layerId;
 }
@@ -41,8 +35,6 @@ function getLayerRoot(layerId) {
  * returns -1 when the path does not carry a well-formed `.../vfs/<id>`
  * segment. The caller must have verified that `normalizedPath` starts
  * with the normalized VFS root plus a separator.
- * @param {string} normalizedPath
- * @returns {number}
  */
 function getLayerIdFromPath(normalizedPath) {
   const start = getNormalizedVfsRoot().length + 1;
@@ -53,7 +45,7 @@ function getLayerIdFromPath(normalizedPath) {
   for (; i < len; i++) {
     const c = StringPrototypeCharCodeAt(normalizedPath, i);
     if (c === 47 || c === 92) break; // '/' or '\\'
-    if (c < 48 || c > 57) return -1; // not a digit
+    if (c < 48 || c > 57) return -1;
     id = id * 10 + (c - 48);
   }
   if (i === start) return -1;
@@ -64,8 +56,6 @@ function getLayerIdFromPath(normalizedPath) {
  * Returns true if `segment`, a single segment below the VFS root, is
  * spelled the way a layer id is: a non-negative integer in its canonical
  * form.
- * @param {string} segment
- * @returns {boolean}
  */
 function isLayerId(segment) {
   const n = +segment;

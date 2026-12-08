@@ -11,6 +11,7 @@ use bun_bundler::Transpiler;
 use bun_core::StringView;
 use bun_core::scoped::{ScopedCell as _, ScopedFlag as _, SetForScope};
 use bun_io as Async;
+use bun_options_types::node_module_flags::pretends_to_be_node;
 use bun_resolver::StandaloneModuleGraph as _;
 use bun_resolver::node_error::NodeError;
 use bun_uws as uws;
@@ -964,11 +965,6 @@ impl ExitHandler {
         });
         let _ = global.handle_rejected_promises();
     }
-}
-
-pub(crate) fn pretends_to_be_node() -> bool {
-    bun_options_types::node_module_flags::PRETEND_TO_BE_NODE
-        .load(core::sync::atomic::Ordering::Relaxed)
 }
 
 unsafe extern "C" {

@@ -75,10 +75,8 @@ class SocketListReceive extends EventEmitter {
       if (msg.key !== this.key) return;
 
       if (msg.cmd === "NODE_SOCKET_NOTIFY_CLOSE") {
-        // Already empty
         if (this.connections === 0) return onempty(this);
 
-        // Wait for sockets to get closed
         this.once("empty", onempty);
       } else if (msg.cmd === "NODE_SOCKET_GET_COUNT") {
         if (!child.connected) return;

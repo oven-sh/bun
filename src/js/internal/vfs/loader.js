@@ -1,10 +1,10 @@
 // The files and folders that require() and import try in a mounted file system, which Bun's resolver cannot list.
 // https://github.com/nodejs/node/blob/v26.12.1/lib/internal/modules/cjs/loader.js
 const { readFileSync, realpathSync, statSync } = require("node:fs");
-const { basename, delimiter, dirname, isAbsolute, normalize, resolve } = require("node:path");
+const { basename, delimiter, dirname, isAbsolute, normalize, resolve, sep } = require("node:path");
 const { fileURLToPath, pathToFileURL } = require("node:url");
 const Module = require("node:module");
-const { resolveInPackageJSON } = require("internal/modules/defaults");
+const { resolveInPackageJSON, withoutQuery } = require("internal/modules/defaults");
 const { getNormalizedVfsRoot } = require("internal/vfs/router");
 
 const statOnDisk = $bindgen("NodeModuleModule.bind.ts", "_stat");
@@ -14,11 +14,6 @@ let findVFSOrRoot;
 let replacedStat;
 /** The keys that the registries of modules may hold. */
 const loadedKeys = new Set();
-
-function withoutQuery(key) {
-  const query = key.indexOf("?");
-  return query === -1 ? key : key.slice(0, query);
-}
 
 function isMounted(path) {
   return findVFSOrRoot !== undefined && findVFSOrRoot(withoutQuery(path)) !== null;
@@ -283,7 +278,7 @@ function replaceStat(stat) {
 }
 
 function purgeCaches(mountPoint) {
-  const prefix = mountPoint + require("node:path").sep;
+  const prefix = mountPoint + sep;
   const cache = Module._cache;
   for (const key of loadedKeys) {
     if (!key.startsWith(prefix)) continue;

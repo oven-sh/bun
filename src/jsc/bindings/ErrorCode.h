@@ -100,6 +100,9 @@ JSObject* createInvalidThisError(JSGlobalObject* globalObject, const String& mes
 
 JSC_DECLARE_HOST_FUNCTION(jsFunctionMakeErrorWithCode);
 
+// Only in src/node_errors.h of Node.js: plain errors with a `code`.
+bool isThrownOnlyByNativeCryptoOfNode(WTF::StringView code);
+
 // Appends Node's `determineSpecificType()` rendering of a value ("type number (5)",
 // "an instance of Foo", ...) — the "Received ..." part of ERR_INVALID_ARG_TYPE messages.
 void determineSpecificType(JSC::VM& vm, JSC::JSGlobalObject* globalObject, MessageBuilder& builder, JSC::JSValue value);

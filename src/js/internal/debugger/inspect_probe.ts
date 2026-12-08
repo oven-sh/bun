@@ -1,6 +1,5 @@
 // Port of Node.js lib/internal/debugger/inspect_probe.js (v26.12.1) for the
 // `bun inspect` / `node inspect` CLI debugger.
-"use strict";
 
 const {
   ArrayFrom,
@@ -17,6 +16,7 @@ const {
   ObjectEntries,
   PromiseWithResolvers,
   RegExpPrototypeExec,
+  RegExpPrototypeSymbolReplace,
   RegExpPrototypeSymbolSplit,
   SafeMap,
   SafeSet,
@@ -25,8 +25,7 @@ const {
   StringPrototypeStartsWith,
   StringPrototypeTrim,
   Symbol,
-  SideEffectFreeRegExpPrototypeSymbolReplace,
-} = require("internal/debugger/primordials");
+} = require("internal/node_primordials");
 
 const { clearTimeout, setTimeout } = require("node:timers");
 const debug = require("node:util").debuglog("inspect_probe");
@@ -54,39 +53,6 @@ const kReviewProbeExprAdvice = "If the failure repeats, review the probe express
 const kDigitsRegex = /^\d+$/;
 const kInspectPortRegex = /^--inspect-port=(\d+)$/;
 
-/**
- * The probe request specified by --probe, serialized into the public report.
- * @typedef {object} ProbeTarget
- * @property {string} suffix The raw suffix supplied by the user.
- * @property {number} line 1-based line number.
- * @property {number} [column] 1-based column number.
- */
-
-/**
- * Location where the probe was evaluated, serialized into the public report.
- * @typedef {object} Location
- * @property {string} [url] V8-reported script URL, if known.
- * @property {number} line 1-based line number.
- * @property {number} column 1-based column number.
- */
-
-/**
- * Per-breakpoint state keyed by V8 `breakpointId` from `Debugger.setBreakpointByUrl`.
- * @typedef {object} BreakpointDefinition
- * @property {number[]} probeIndices Indices into probes that bound to this breakpoint.
- */
-
-/**
- * Per-probe state corresponds to each --probe --expr pair.
- * @typedef {object} Probe
- * @property {string} expr Expression to evaluate on hit.
- * @property {ProbeTarget} target User's original --probe request shape.
- * @property {string} [condition] Condition from --cond. V8 only breaks when it is truthy.
- *   Scoped to the location, so probes sharing a location all carry the same value.
- * @property {number} maxHit Per-probe hit limit from --max-hit. Infinity when unlimited.
- * @property {number} hits Count of hits observed.
- */
-
 function probeReachedLimit(probe) {
   return probe.hits >= probe.maxHit;
 }
@@ -102,10 +68,6 @@ function parseUnsignedInteger(value, name, allowZero = false) {
   return parsed;
 }
 
-/**
- * @param {string} text Raw `--probe` argument.
- * @returns {ProbeTarget}
- */
 function parseProbeTarget(text) {
   // Accepts file:line or file:line:column formats.
   // Non-greedy (.+?) allows Windows drive-letter paths like C:\foo.js:10.
@@ -116,7 +78,6 @@ function parseProbeTarget(text) {
 
   const suffix = match[1];
   const line = parseUnsignedInteger(match[2], "probe location");
-  // Column is left as undefined if the user does not supply one.
   const column = match[3] !== undefined ? parseUnsignedInteger(match[3], "probe location") : undefined;
   return { suffix, line, column };
 }
@@ -140,7 +101,6 @@ function formatPendingProbeLocations(probes, pending) {
   return ArrayPrototypeJoin(ArrayFrom(seen), ", ");
 }
 
-// Trim inspector-side noise lines from stderr for reporting child errors.
 function trimProbeChildStderr(stderr) {
   const lines = RegExpPrototypeSymbolSplit(/\r\n|\r|\n/g, stderr);
   const kept = [];
@@ -188,45 +148,25 @@ function formatPreviewPropertyValue(property) {
   return property.value ?? property.type;
 }
 
-function trimRemoteObject(result) {
-  if (result === undefined || result === null || typeof result !== "object") {
-    return result;
-  }
-
-  if (ArrayIsArray(result)) {
-    return ArrayPrototypeMap(result, trimRemoteObject);
-  }
-
-  const trimmed = { __proto__: null };
-  for (const { 0: key, 1: value } of ObjectEntries(result)) {
-    if (key === "objectId" || key === "className") {
-      continue;
-    }
-    trimmed[key] = trimRemoteObject(value);
-  }
-  return trimmed;
-}
-
-function stripProbePreviews(value) {
-  if (value === undefined || value === null || typeof value !== "object") {
+function withoutKeys(value, isDropped) {
+  if (value === null || typeof value !== "object") {
     return value;
   }
 
   if (ArrayIsArray(value)) {
-    return ArrayPrototypeMap(value, stripProbePreviews);
+    return ArrayPrototypeMap(value, entry => withoutKeys(entry, isDropped));
   }
 
-  const stripped = { __proto__: null };
+  const copy = { __proto__: null };
   for (const { 0: key, 1: entry } of ObjectEntries(value)) {
-    if (key === "preview") {
-      continue;
-    }
-    stripped[key] = stripProbePreviews(entry);
+    if (!isDropped(key)) copy[key] = withoutKeys(entry, isDropped);
   }
-  return stripped;
+  return copy;
 }
 
-// Format CDP RemoteObject values into more readable formats.
+const trimRemoteObject = result => withoutKeys(result, key => key === "objectId" || key === "className");
+const stripProbePreviews = report => withoutKeys(report, key => key === "preview");
+
 function formatRemoteObject(result) {
   if (result === undefined) {
     return "undefined";
@@ -285,7 +225,6 @@ function formatHitLocation(location) {
   return `${location.url}:${location.line}:${location.column}`;
 }
 
-// Built human-readable text output for probe reports.
 function buildProbeTextReport(report) {
   const lines = [];
 
@@ -542,9 +481,7 @@ class ProbeInspectorSession {
     this.started = false;
     // A sliding buffer of at most kProbeDisconnectSentinel.length to detect disconnect.
     this.disconnectSentinelBuffer = "";
-    /** @type {Map<string, BreakpointDefinition>} keyed by V8 breakpointId. */
     this.breakpointDefinitions = new SafeMap();
-    /** @type {Map<string, string>} scriptId -> URL. */
     this.scriptIdToUrl = new SafeMap();
     this.results = [];
     this.timeout = null;
@@ -556,7 +493,6 @@ class ProbeInspectorSession {
     const { promise, resolve } = PromiseWithResolvers();
     this.completionPromise = promise;
     this.resolveCompletion = resolve;
-    /** @type {Probe[]} */
     this.probes = ArrayPrototypeMap(options.probes, ({ expr, target, maxHit, condition }) => ({
       expr,
       target,
@@ -623,7 +559,6 @@ class ProbeInspectorSession {
     this.childStderr += text;
 
     const combined = this.disconnectSentinelBuffer + text;
-    // Detect the disconnect sentinel.
     if (this.connected && StringPrototypeIncludes(combined, kProbeDisconnectSentinel)) {
       debug("disconnect sentinel detected, resetting client");
       this.disconnectRequested = true;
@@ -633,7 +568,6 @@ class ProbeInspectorSession {
     const combinedLength = combined.length;
     const sentinelLength = kProbeDisconnectSentinel.length;
     if (combinedLength > sentinelLength) {
-      // Slide the buffer.
       this.disconnectSentinelBuffer = StringPrototypeSlice(combined, combinedLength - sentinelLength);
     } else {
       this.disconnectSentinelBuffer = combined;
@@ -793,8 +727,6 @@ class ProbeInspectorSession {
 
     // Finish proactively as soon as any probe reaches its hit limit. All probes
     // hit in this pause are recorded first, then the session ends.
-    // TODO(joyeecheung): When we implement attach mode, this teardown must
-    // resume-and-detach rather than kill, since the target is not ours.
     if (!this.finished && ArrayPrototypeSome(this.probes, probeReachedLimit)) {
       this.finishWithTrustedResult({ event: "completed" });
       return;
@@ -856,7 +788,6 @@ class ProbeInspectorSession {
       return result;
     } catch (err: any) {
       if (err !== kInspectorFailedSentinel) {
-        // Already handled.
         debug("CDP <- %s error: %s", method, err?.code);
       }
       if (this.disconnectRequested) {
@@ -933,7 +864,7 @@ class ProbeInspectorSession {
 
     const failedCdpMethod = this.inFlight === null ? null : this.inFlight.method;
     let protocolError: any = null;
-    // // `ERR_DEBUGGER_ERROR` is a Node-internal code, not a CDP-level protocol code
+    // `ERR_DEBUGGER_ERROR` is a Node-internal code, not a CDP-level protocol code
     const cdpErrorCode = cdpError?.code;
     if (cdpError !== undefined && cdpErrorCode !== "ERR_DEBUGGER_ERROR") {
       protocolError = { __proto__: null, message: cdpError.message, code: cdpErrorCode };
@@ -1068,16 +999,12 @@ class ProbeInspectorSession {
       // On Windows, normalize backslashes to forward slashes so the regex matches
       // V8 script URLs which always use forward slashes.
       const normalizedFile =
-        process.platform === "win32"
-          ? SideEffectFreeRegExpPrototypeSymbolReplace(/\\/g, target.suffix, "/")
-          : target.suffix;
-      const escapedPath = SideEffectFreeRegExpPrototypeSymbolReplace(/([/\\.?*()^${}|[\]])/g, normalizedFile, "\\$1");
+        process.platform === "win32" ? RegExpPrototypeSymbolReplace(/\\/g, target.suffix, "/") : target.suffix;
+      const escapedPath = RegExpPrototypeSymbolReplace(/([/\\.?*()^${}|[\]])/g, normalizedFile, "\\$1");
       // Let separators inside a multi-segment suffix match "\" too on win32
       // (on POSIX a backslash is a legal filename character, so stays literal).
       const pathPattern =
-        process.platform === "win32"
-          ? SideEffectFreeRegExpPrototypeSymbolReplace(/\\\//g, escapedPath, "[\\/\\\\]")
-          : escapedPath;
+        process.platform === "win32" ? RegExpPrototypeSymbolReplace(/\\\//g, escapedPath, "[\\/\\\\]") : escapedPath;
       const params: any = {
         urlRegex: `^(.*[\\/\\\\])?${pathPattern}$`,
         // CDP locations are 0-based, the probe target from CLI is 1-based.
@@ -1149,8 +1076,6 @@ class ProbeInspectorSession {
       return;
     }
 
-    // TODO(joyeecheung): When we implement attach mode, this teardown must
-    // resume-and-detach rather than kill, since the target is not ours.
     if (this.child.exitCode === null && this.child.signalCode === null) {
       this.child.kill();
     }

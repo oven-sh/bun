@@ -243,10 +243,6 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionPreviewEntries, (JSGlobalObject * globalObjec
     RELEASE_AND_RETURN(scope, JSValue::encode(constructArrayPair(globalObject, array, jsBoolean(isKeyValue))));
 }
 
-// Port of V8's `internalBinding('util').getOwnNonIndexProperties(object, filter)` used by
-// util.inspect and the REPL completer: own keys minus array indices, without materializing
-// a name (or descriptor) per element the way Object.getOwnPropertyNames() on an array would.
-// `filter` is Node's PropertyFilter bitmask: ONLY_ENUMERABLE = 2, SKIP_STRINGS = 8, SKIP_SYMBOLS = 16.
 JSC_DEFINE_HOST_FUNCTION(jsFunctionGetSourceConstructorName, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     JSObject* object = callFrame->argument(0).getObject();
@@ -254,6 +250,10 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionGetSourceConstructorName, (JSGlobalObject * g
     return JSValue::encode(name.isEmpty() ? jsUndefined() : jsString(globalObject->vm(), name));
 }
 
+// Port of V8's `internalBinding('util').getOwnNonIndexProperties(object, filter)` used by
+// util.inspect and the REPL completer: own keys minus array indices, without materializing
+// a name (or descriptor) per element the way Object.getOwnPropertyNames() on an array would.
+// `filter` is Node's PropertyFilter bitmask: ONLY_ENUMERABLE = 2, SKIP_STRINGS = 8, SKIP_SYMBOLS = 16.
 JSC_DEFINE_HOST_FUNCTION(jsFunctionGetOwnNonIndexProperties, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(globalObject);

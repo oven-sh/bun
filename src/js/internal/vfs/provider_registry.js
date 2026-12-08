@@ -4,8 +4,8 @@
 // from the source itself (a stat, or a trial open) rather than its file
 // extension. Any other source type is added via node:vfs's registerProvider().
 
-const { ArrayPrototypeUnshift } = require("internal/vfs/primordials");
-const { validateFunction, validateObject, validateString } = require("internal/vfs/util");
+const { ArrayPrototypeUnshift } = require("internal/node_primordials");
+const { validateFunction, validateObject, validateString } = require("internal/validators");
 
 // A source is claimed by the first provider whose canHandle() returns true.
 // Registered providers are unshifted ahead of these built-ins so a custom
@@ -56,12 +56,6 @@ const providers = [
  * recognizes. The newest registration is consulted first, and all registered
  * providers outrank the built-in directory provider, so a custom provider can
  * back, wrap, or vet any mount.
- * @param {object} entry
- * @param {string} entry.name A short identifier, used in diagnostics.
- * @param {(resolvedPath: string, stats: object) => boolean} entry.canHandle
- *   Returns `true` if this provider should back `resolvedPath`.
- * @param {(resolvedPath: string, stats: object) => object} entry.create
- *   Returns the VirtualProvider backing `resolvedPath`.
  */
 function registerProvider(entry) {
   validateObject(entry, "entry");

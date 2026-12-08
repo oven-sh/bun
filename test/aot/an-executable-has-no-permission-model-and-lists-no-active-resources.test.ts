@@ -2,6 +2,7 @@ import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
 import { test } from "./harness/default-timeout";
+import { run } from "./harness/run";
 
 // The compiler leaves out what the library does for the two.
 const program = `
@@ -21,26 +22,20 @@ const program = `
     require("node:dns").lookup("127.0.0.1", (error, address) => console.log(code, address, fs.existsSync("."), typeof process.permission));
   });`;
 
-async function run(cmd: string[], cwd: string, env = {}) {
-  await using proc = Bun.spawn({ cmd, cwd, env: { ...bunEnv, ...env }, stdout: "pipe", stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  return { lines: stdout.split("\n").filter(Boolean), stderr, exitCode };
-}
-
 test("--aot", async () => {
   using dir = tempDir("no-permission-model", { "program.cjs": program });
   const cwd = String(dir);
   const executable = join(cwd, "program");
-  const last = "0 127.0.0.1 true undefined";
+  const last = "0 127.0.0.1 true undefined\n";
   expect(await run([bunExe(), "run", "program.cjs", bunExe()], cwd)).toMatchObject({
-    lines: ["TCPServerWrap,TCPServerWrap,UDPWrap,FSEventWrap,StatWatcher,ProcessWrap 6", last],
+    stdout: "TCPServerWrap,TCPServerWrap,UDPWrap,FSEventWrap,StatWatcher,ProcessWrap 6\n" + last,
     exitCode: 0,
   });
   const build = [bunExe(), "build", "--compile", "--aot", "program.cjs", "--outfile", executable];
   expect(await run(build, cwd)).toMatchObject({ exitCode: 0 });
-  expect(await run([executable, bunExe()], cwd)).toMatchObject({ lines: ["none 0", last], exitCode: 0 });
-  expect(await run([executable, bunExe()], cwd, { BUN_OPTIONS: "--permission" })).toMatchObject({
-    lines: [],
+  expect(await run([executable, bunExe()], cwd)).toMatchObject({ stdout: "none 0\n" + last, exitCode: 0 });
+  expect(await run([executable, bunExe()], cwd, { ...bunEnv, BUN_OPTIONS: "--permission" })).toMatchObject({
+    stdout: "",
     stderr: expect.stringContaining("--permission"),
     exitCode: 1,
   });

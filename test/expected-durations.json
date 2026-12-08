@@ -16085,34 +16085,6 @@
     "windows": 78,
     "windows-aarch64": 32
   },
-  "js/node/test/parallel/test-assert-calltracker-calls.js": {
-    "default": 31,
-    "asan": 3,
-    "musl": 10,
-    "windows": 26,
-    "windows-aarch64": 61
-  },
-  "js/node/test/parallel/test-assert-calltracker-getCalls.js": {
-    "default": 15,
-    "asan": 4,
-    "musl": 45,
-    "windows": 8,
-    "windows-aarch64": 74
-  },
-  "js/node/test/parallel/test-assert-calltracker-report.js": {
-    "default": 35,
-    "asan": 2,
-    "musl": 19,
-    "windows": 43,
-    "windows-aarch64": 56
-  },
-  "js/node/test/parallel/test-assert-calltracker-verify.js": {
-    "default": 20,
-    "asan": 3,
-    "musl": 42,
-    "windows": 52,
-    "windows-aarch64": 42
-  },
   "js/node/test/parallel/test-assert-checktag.js": {
     "default": 12,
     "asan": 2,
@@ -16147,13 +16119,6 @@
     "musl": 43,
     "windows": 39,
     "windows-aarch64": 24
-  },
-  "js/node/test/parallel/test-assert-fail-deprecation.js": {
-    "default": 20,
-    "asan": 2,
-    "musl": 15,
-    "windows": 69,
-    "windows-aarch64": 58
   },
   "js/node/test/parallel/test-assert-fail.js": {
     "default": 23,
@@ -25346,119 +25311,119 @@
     "windows": 69,
     "windows-aarch64": 93
   },
-  "js/node/test/parallel/test-http-proxy-request-connection-refused.mjs": {
+  "js/node/test/client-proxy/test-http-proxy-request-connection-refused.mjs": {
     "default": 26,
     "asan": 47,
     "musl": 36,
     "windows": 13,
     "windows-aarch64": 16
   },
-  "js/node/test/parallel/test-http-proxy-request-https-proxy.mjs": {
+  "js/node/test/client-proxy/test-http-proxy-request-https-proxy.mjs": {
     "default": 23,
     "asan": 127,
     "musl": 25,
     "windows": 53,
     "windows-aarch64": 67
   },
-  "js/node/test/parallel/test-http-proxy-request-invalid-char-in-options.mjs": {
+  "js/node/test/client-proxy/test-http-proxy-request-invalid-char-in-options.mjs": {
     "default": 37,
     "asan": 254,
     "musl": 15,
     "windows": 80,
     "windows-aarch64": 89
   },
-  "js/node/test/parallel/test-http-proxy-request-invalid-char-in-url.mjs": {
+  "js/node/test/client-proxy/test-http-proxy-request-invalid-char-in-url.mjs": {
     "default": 38,
     "asan": 102,
     "musl": 44,
     "windows": 79,
     "windows-aarch64": 52
   },
-  "js/node/test/parallel/test-http-proxy-request-invalid-credentials.mjs": {
+  "js/node/test/client-proxy/test-http-proxy-request-invalid-credentials.mjs": {
     "default": 42,
     "asan": 245,
     "musl": 24,
     "windows": 51,
     "windows-aarch64": 16
   },
-  "js/node/test/parallel/test-http-proxy-request-invalid-proxy.mjs": {
+  "js/node/test/client-proxy/test-http-proxy-request-invalid-proxy.mjs": {
     "default": 31,
     "asan": 247,
     "musl": 18,
     "windows": 64,
     "windows-aarch64": 70
   },
-  "js/node/test/parallel/test-http-proxy-request-invalid-url.mjs": {
+  "js/node/test/client-proxy/test-http-proxy-request-invalid-url.mjs": {
     "default": 21,
     "asan": 212,
     "musl": 55,
     "windows": 45,
     "windows-aarch64": 26
   },
-  "js/node/test/parallel/test-http-proxy-request-ipv6.mjs": {
+  "js/node/test/client-proxy/test-http-proxy-request-ipv6.mjs": {
     "default": 16,
     "asan": 83,
     "musl": 53,
     "windows": 142,
     "windows-aarch64": 170
   },
-  "js/node/test/parallel/test-http-proxy-request-max-sockets.mjs": {
+  "js/node/test/client-proxy/test-http-proxy-request-max-sockets.mjs": {
     "default": 15,
     "asan": 127,
     "musl": 24,
     "windows": 96,
     "windows-aarch64": 121
   },
-  "js/node/test/parallel/test-http-proxy-request-no-proxy-asterisk.mjs": {
+  "js/node/test/client-proxy/test-http-proxy-request-no-proxy-asterisk.mjs": {
     "default": 43,
     "asan": 415,
     "musl": 28,
     "windows": 106,
     "windows-aarch64": 163
   },
-  "js/node/test/parallel/test-http-proxy-request-no-proxy-domain.mjs": {
+  "js/node/test/client-proxy/test-http-proxy-request-no-proxy-domain.mjs": {
     "default": 16,
     "asan": 213,
     "musl": 33,
     "windows": 68,
     "windows-aarch64": 99
   },
-  "js/node/test/parallel/test-http-proxy-request-no-proxy-ip.mjs": {
+  "js/node/test/client-proxy/test-http-proxy-request-no-proxy-ip.mjs": {
     "default": 113,
     "asan": 64,
     "musl": 26,
     "windows": 49,
     "windows-aarch64": 55
   },
-  "js/node/test/parallel/test-http-proxy-request-no-proxy-port-specific.mjs": {
+  "js/node/test/client-proxy/test-http-proxy-request-no-proxy-port-specific.mjs": {
     "default": 49,
     "asan": 99,
     "musl": 96,
     "windows": 204,
     "windows-aarch64": 245
   },
-  "js/node/test/parallel/test-http-proxy-request-no-proxy.mjs": {
+  "js/node/test/client-proxy/test-http-proxy-request-no-proxy.mjs": {
     "default": 41,
     "asan": 65,
     "musl": 42,
     "windows": 43,
     "windows-aarch64": 122
   },
-  "js/node/test/parallel/test-http-proxy-request-proxy-failure-500.mjs": {
+  "js/node/test/client-proxy/test-http-proxy-request-proxy-failure-500.mjs": {
     "default": 90,
     "asan": 149,
     "musl": 48,
     "windows": 34,
     "windows-aarch64": 44
   },
-  "js/node/test/parallel/test-http-proxy-request-socket-keep-alive.mjs": {
+  "js/node/test/client-proxy/test-http-proxy-request-socket-keep-alive.mjs": {
     "default": 48,
     "asan": 60,
     "musl": 32,
     "windows": 84,
     "windows-aarch64": 112
   },
-  "js/node/test/parallel/test-http-proxy-request.mjs": {
+  "js/node/test/client-proxy/test-http-proxy-request.mjs": {
     "default": 21,
     "asan": 500,
     "musl": 102,
@@ -25584,14 +25549,14 @@
     "windows": 18,
     "windows-aarch64": 50
   },
-  "js/node/test/parallel/test-http-request-proxy-post-server-failure.mjs": {
+  "js/node/test/client-proxy/test-http-request-proxy-post-server-failure.mjs": {
     "default": 44,
     "asan": 23,
     "musl": 105,
     "windows": 41,
     "windows-aarch64": 75
   },
-  "js/node/test/parallel/test-http-request-proxy-post.mjs": {
+  "js/node/test/client-proxy/test-http-request-proxy-post.mjs": {
     "default": 13,
     "asan": 40,
     "musl": 74,
@@ -26067,77 +26032,77 @@
     "windows": 72,
     "windows-aarch64": 94
   },
-  "js/node/test/parallel/test-http-set-global-proxy-from-env-fetch-empty.mjs": {
+  "js/node/test/client-proxy/test-http-set-global-proxy-from-env-fetch-empty.mjs": {
     "default": 22,
     "asan": 360,
     "musl": 48,
     "windows": 90,
     "windows-aarch64": 113
   },
-  "js/node/test/parallel/test-http-set-global-proxy-from-env-fetch-no-proxy.mjs": {
+  "js/node/test/client-proxy/test-http-set-global-proxy-from-env-fetch-no-proxy.mjs": {
     "default": 65,
     "asan": 308,
     "musl": 58,
     "windows": 84,
     "windows-aarch64": 119
   },
-  "js/node/test/parallel/test-http-set-global-proxy-from-env-http-request-default.mjs": {
+  "js/node/test/client-proxy/test-http-set-global-proxy-from-env-http-request-default.mjs": {
     "default": 16,
     "asan": 100,
     "musl": 101,
     "windows": 125,
     "windows-aarch64": 170
   },
-  "js/node/test/parallel/test-http-set-global-proxy-from-env-http-request-empty.mjs": {
+  "js/node/test/client-proxy/test-http-set-global-proxy-from-env-http-request-empty.mjs": {
     "default": 81,
     "asan": 143,
     "musl": 37,
     "windows": 127,
     "windows-aarch64": 160
   },
-  "js/node/test/parallel/test-http-set-global-proxy-from-env-http-request-restore.mjs": {
+  "js/node/test/client-proxy/test-http-set-global-proxy-from-env-http-request-restore.mjs": {
     "default": 39,
     "asan": 53,
     "musl": 61,
     "windows": 129,
     "windows-aarch64": 182
   },
-  "js/node/test/parallel/test-http-set-global-proxy-from-env-http-request.mjs": {
+  "js/node/test/client-proxy/test-http-set-global-proxy-from-env-http-request.mjs": {
     "default": 27,
     "asan": 238,
     "musl": 35,
     "windows": 126,
     "windows-aarch64": 169
   },
-  "js/node/test/parallel/test-http-set-global-proxy-from-env-https-request.mjs": {
+  "js/node/test/client-proxy/test-http-set-global-proxy-from-env-https-request.mjs": {
     "default": 16,
     "asan": 50,
     "musl": 90,
     "windows": 151,
     "windows-aarch64": 184
   },
-  "js/node/test/parallel/test-http-set-global-proxy-from-env-invalid-type.mjs": {
+  "js/node/test/client-proxy/test-http-set-global-proxy-from-env-invalid-type.mjs": {
     "default": 36,
     "asan": 280,
     "musl": 65,
     "windows": 61,
     "windows-aarch64": 73
   },
-  "js/node/test/parallel/test-http-set-global-proxy-from-env-invalid-url.mjs": {
+  "js/node/test/client-proxy/test-http-set-global-proxy-from-env-invalid-url.mjs": {
     "default": 30,
     "asan": 60,
     "musl": 39,
     "windows": 55,
     "windows-aarch64": 71
   },
-  "js/node/test/parallel/test-http-set-global-proxy-from-env-no-proxy.mjs": {
+  "js/node/test/client-proxy/test-http-set-global-proxy-from-env-no-proxy.mjs": {
     "default": 78,
     "asan": 70,
     "musl": 80,
     "windows": 112,
     "windows-aarch64": 152
   },
-  "js/node/test/parallel/test-http-set-global-proxy-from-env-override-http.mjs": {
+  "js/node/test/client-proxy/test-http-set-global-proxy-from-env-override-http.mjs": {
     "default": 89,
     "asan": 48,
     "musl": 91,
@@ -28594,112 +28559,112 @@
     "windows": 49,
     "windows-aarch64": 38
   },
-  "js/node/test/parallel/test-https-proxy-request-auth-failure.mjs": {
+  "js/node/test/client-proxy/test-https-proxy-request-auth-failure.mjs": {
     "default": 49,
     "asan": 136,
     "musl": 30,
     "windows": 58,
     "windows-aarch64": 44
   },
-  "js/node/test/parallel/test-https-proxy-request-connection-refused.mjs": {
+  "js/node/test/client-proxy/test-https-proxy-request-connection-refused.mjs": {
     "default": 63,
     "asan": 74,
     "musl": 79,
     "windows": 108,
     "windows-aarch64": 38
   },
-  "js/node/test/parallel/test-https-proxy-request-handshake-failure.mjs": {
+  "js/node/test/client-proxy/test-https-proxy-request-handshake-failure.mjs": {
     "default": 35,
     "asan": 168,
     "musl": 31,
     "windows": 129,
     "windows-aarch64": 156
   },
-  "js/node/test/parallel/test-https-proxy-request-https-proxy.mjs": {
+  "js/node/test/client-proxy/test-https-proxy-request-https-proxy.mjs": {
     "default": 88,
     "asan": 157,
     "musl": 65,
     "windows": 41,
     "windows-aarch64": 58
   },
-  "js/node/test/parallel/test-https-proxy-request-incomplete-headers.mjs": {
+  "js/node/test/client-proxy/test-https-proxy-request-incomplete-headers.mjs": {
     "default": 500,
     "asan": 80,
     "musl": 30,
     "windows": 130,
     "windows-aarch64": 172
   },
-  "js/node/test/parallel/test-https-proxy-request-invalid-char-in-options.mjs": {
+  "js/node/test/client-proxy/test-https-proxy-request-invalid-char-in-options.mjs": {
     "default": 31,
     "asan": 15,
     "musl": 47,
     "windows": 67,
     "windows-aarch64": 92
   },
-  "js/node/test/parallel/test-https-proxy-request-invalid-char-in-url.mjs": {
+  "js/node/test/client-proxy/test-https-proxy-request-invalid-char-in-url.mjs": {
     "default": 51,
     "asan": 82,
     "musl": 90,
     "windows": 108,
     "windows-aarch64": 141
   },
-  "js/node/test/parallel/test-https-proxy-request-invalid-credentials.mjs": {
+  "js/node/test/client-proxy/test-https-proxy-request-invalid-credentials.mjs": {
     "default": 37,
     "asan": 208,
     "musl": 20,
     "windows": 35,
     "windows-aarch64": 72
   },
-  "js/node/test/parallel/test-https-proxy-request-invalid-url.mjs": {
+  "js/node/test/client-proxy/test-https-proxy-request-invalid-url.mjs": {
     "default": 17,
     "asan": 82,
     "musl": 43,
     "windows": 40,
     "windows-aarch64": 42
   },
-  "js/node/test/parallel/test-https-proxy-request-ipv6.mjs": {
+  "js/node/test/client-proxy/test-https-proxy-request-ipv6.mjs": {
     "default": 130,
     "asan": 34,
     "musl": 144,
     "windows": 32,
     "windows-aarch64": 39
   },
-  "js/node/test/parallel/test-https-proxy-request-max-sockets.mjs": {
+  "js/node/test/client-proxy/test-https-proxy-request-max-sockets.mjs": {
     "default": 42,
     "asan": 238,
     "musl": 54,
     "windows": 64,
     "windows-aarch64": 85
   },
-  "js/node/test/parallel/test-https-proxy-request-no-proxy.mjs": {
+  "js/node/test/client-proxy/test-https-proxy-request-no-proxy.mjs": {
     "default": 91,
     "asan": 15,
     "musl": 149,
     "windows": 100,
     "windows-aarch64": 22
   },
-  "js/node/test/parallel/test-https-proxy-request-socket-keep-alive.mjs": {
+  "js/node/test/client-proxy/test-https-proxy-request-socket-keep-alive.mjs": {
     "default": 65,
     "asan": 74,
     "musl": 67,
     "windows": 93,
     "windows-aarch64": 119
   },
-  "js/node/test/parallel/test-https-proxy-request-tunnel-timeout-agent.mjs": {
+  "js/node/test/client-proxy/test-https-proxy-request-tunnel-timeout-agent.mjs": {
     "default": 36,
     "asan": 44,
     "musl": 66,
     "windows": 89,
     "windows-aarch64": 62
   },
-  "js/node/test/parallel/test-https-proxy-request-tunnel-timeout.mjs": {
+  "js/node/test/client-proxy/test-https-proxy-request-tunnel-timeout.mjs": {
     "default": 40,
     "asan": 35,
     "musl": 500,
     "windows": 35,
     "windows-aarch64": 175
   },
-  "js/node/test/parallel/test-https-proxy-request.mjs": {
+  "js/node/test/client-proxy/test-https-proxy-request.mjs": {
     "default": 57,
     "asan": 90,
     "musl": 24,
@@ -28713,7 +28678,7 @@
     "windows": 75,
     "windows-aarch64": 99
   },
-  "js/node/test/parallel/test-https-request-proxy-post.mjs": {
+  "js/node/test/client-proxy/test-https-request-proxy-post.mjs": {
     "default": 16,
     "asan": 164,
     "musl": 47,
@@ -29840,7 +29805,7 @@
     "windows": 46,
     "windows-aarch64": 55
   },
-  "js/node/test/parallel/test-net-listen-ipv6only.js": {
+  "js/node/test/sequential/test-net-listen-ipv6only.js": {
     "default": 37,
     "asan": 101,
     "musl": 32,
@@ -32820,13 +32785,6 @@
     "windows": 81,
     "windows-aarch64": 97
   },
-  "js/node/test/parallel/test-quic-stream-iteration-destroyed.mjs": {
-    "default": 48,
-    "asan": 93,
-    "musl": 59,
-    "windows": 70,
-    "windows-aarch64": 90
-  },
   "js/node/test/parallel/test-quic-stream-iteration-double.mjs": {
     "default": 44,
     "asan": 66,
@@ -34493,7 +34451,7 @@
     "windows": 95,
     "windows-aarch64": 113
   },
-  "js/node/test/parallel/test-sqlite-database-sync.js": {
+  "js/node/test/parallel/test-sqlite-database.js": {
     "default": 123,
     "asan": 98,
     "musl": 174,
@@ -34528,7 +34486,7 @@
     "windows": 110,
     "windows-aarch64": 113
   },
-  "js/node/test/parallel/test-sqlite-statement-sync-columns.js": {
+  "js/node/test/parallel/test-sqlite-statement-columns.js": {
     "default": 43,
     "asan": 35,
     "musl": 50,
@@ -38224,7 +38182,7 @@
     "windows": 47,
     "windows-aarch64": 24
   },
-  "js/node/test/parallel/test-trace-events-all.js": {
+  "js/node/test/trace_events/test-trace-events-all.js": {
     "default": 48,
     "asan": 38,
     "musl": 18,
@@ -38238,7 +38196,7 @@
     "windows": 61,
     "windows-aarch64": 39
   },
-  "js/node/test/parallel/test-trace-events-api.js": {
+  "js/node/test/trace_events/test-trace-events-api.js": {
     "default": 110,
     "asan": 47,
     "musl": 23,
@@ -38252,14 +38210,14 @@
     "windows": 37,
     "windows-aarch64": 69
   },
-  "js/node/test/parallel/test-trace-events-async-hooks-worker.js": {
+  "js/node/test/trace_events/test-trace-events-async-hooks-worker.js": {
     "default": 38,
     "asan": 97,
     "musl": 36,
     "windows": 53,
     "windows-aarch64": 51
   },
-  "js/node/test/parallel/test-trace-events-async-hooks.js": {
+  "js/node/test/trace_events/test-trace-events-async-hooks.js": {
     "default": 44,
     "asan": 36,
     "musl": 19,
@@ -38273,7 +38231,7 @@
     "windows": 55,
     "windows-aarch64": 53
   },
-  "js/node/test/parallel/test-trace-events-bootstrap.js": {
+  "js/node/test/trace_events/test-trace-events-bootstrap.js": {
     "default": 17,
     "asan": 80,
     "musl": 11,
@@ -38308,14 +38266,14 @@
     "windows": 69,
     "windows-aarch64": 43
   },
-  "js/node/test/parallel/test-trace-events-environment.js": {
+  "js/node/test/trace_events/test-trace-events-environment.js": {
     "default": 58,
     "asan": 49,
     "musl": 12,
     "windows": 20,
     "windows-aarch64": 79
   },
-  "js/node/test/parallel/test-trace-events-file-pattern.js": {
+  "js/node/test/trace_events/test-trace-events-file-pattern.js": {
     "default": 50,
     "asan": 15,
     "musl": 57,
@@ -38329,7 +38287,7 @@
     "windows": 81,
     "windows-aarch64": 69
   },
-  "js/node/test/parallel/test-trace-events-fs-sync.js": {
+  "js/node/test/trace_events/test-trace-events-fs-sync.js": {
     "default": 21,
     "asan": 101,
     "musl": 12,
@@ -38343,7 +38301,7 @@
     "windows": 54,
     "windows-aarch64": 98
   },
-  "js/node/test/parallel/test-trace-events-http.js": {
+  "js/node/test/trace_events/test-trace-events-http.js": {
     "default": 21,
     "asan": 72,
     "musl": 69,
@@ -38357,56 +38315,56 @@
     "windows": 59,
     "windows-aarch64": 41
   },
-  "js/node/test/parallel/test-trace-events-net-abstract-socket.js": {
+  "js/node/test/trace_events/test-trace-events-net-abstract-socket.js": {
     "default": 32,
     "asan": 231,
     "musl": 56,
     "windows": 40,
     "windows-aarch64": 22
   },
-  "js/node/test/parallel/test-trace-events-net.js": {
+  "js/node/test/trace_events/test-trace-events-net.js": {
     "default": 49,
     "asan": 57,
     "musl": 54,
     "windows": 82,
     "windows-aarch64": 99
   },
-  "js/node/test/parallel/test-trace-events-none.js": {
+  "js/node/test/trace_events/test-trace-events-none.js": {
     "default": 46,
     "asan": 111,
     "musl": 51,
     "windows": 41,
     "windows-aarch64": 61
   },
-  "js/node/test/parallel/test-trace-events-process-exit.js": {
+  "js/node/test/trace_events/test-trace-events-process-exit.js": {
     "default": 47,
     "asan": 33,
     "musl": 51,
     "windows": 19,
     "windows-aarch64": 42
   },
-  "js/node/test/parallel/test-trace-events-promises.js": {
+  "js/node/test/trace_events/test-trace-events-promises.js": {
     "default": 42,
     "asan": 49,
     "musl": 48,
     "windows": 76,
     "windows-aarch64": 115
   },
-  "js/node/test/parallel/test-trace-events-threadpool.js": {
+  "js/node/test/trace_events/test-trace-events-threadpool.js": {
     "default": 75,
     "asan": 137,
     "musl": 73,
     "windows": 69,
     "windows-aarch64": 84
   },
-  "js/node/test/parallel/test-trace-events-v8.js": {
+  "js/node/test/trace_events/test-trace-events-v8.js": {
     "default": 45,
     "asan": 174,
     "musl": 45,
     "windows": 83,
     "windows-aarch64": 94
   },
-  "js/node/test/parallel/test-trace-events-vm.js": {
+  "js/node/test/trace_events/test-trace-events-vm.js": {
     "default": 21,
     "asan": 30,
     "musl": 23,
@@ -53980,7 +53938,7 @@
     "windows": 50,
     "windows-aarch64": 20
   },
-  "js/node/test/parallel/test-https-proxy-request-invalid-tls-options.mjs": {
+  "js/node/test/client-proxy/test-https-proxy-request-invalid-tls-options.mjs": {
     "default": 20,
     "asan": 7,
     "musl": 50,

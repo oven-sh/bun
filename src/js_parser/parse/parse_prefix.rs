@@ -7,6 +7,7 @@ use crate::parser::{
     AsyncPrefixExpression, AwaitOrYield, DeferredErrors, FnOrArrowDataParse, ParenExprOpts,
     ParseClassOptions, PropertyOpts, SkipTypeParameterResult, TypeParameterFlag, prefill,
 };
+use crate::ts_strip::{EntryKind, UnsupportedKind};
 use bun_ast::e::UnaryFlags;
 use bun_ast::expr::EFlags;
 use bun_ast::g::{Arg, PropertyKind};
@@ -570,12 +571,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
 
         // Even anonymous classes can have TypeScript type parameters
         if Self::IS_TYPESCRIPT_ENABLED {
-            let type_params_lo = p.lexer.start as u32;
-            let _ = p.skip_type_script_type_parameters(
+            let _ = p.erase_type_parameters(
                 TypeParameterFlag::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS
                     | TypeParameterFlag::ALLOW_CONST_MODIFIER,
             )?;
-            p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, type_params_lo);
         }
 
         let class = p.parse_class(
@@ -634,12 +633,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
 
         // Even anonymous classes can have TypeScript type parameters
         if Self::IS_TYPESCRIPT_ENABLED {
-            let type_params_lo = p.lexer.start as u32;
-            let _ = p.skip_type_script_type_parameters(
+            let _ = p.erase_type_parameters(
                 TypeParameterFlag::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS
                     | TypeParameterFlag::ALLOW_CONST_MODIFIER,
             )?;
-            p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, type_params_lo);
         }
 
         let class = p.parse_class(
@@ -685,10 +682,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         if Self::IS_TYPESCRIPT_ENABLED {
             // Skip over TypeScript type arguments here if there are any
             if p.lexer.token == T::TLessThan {
-                let type_args_lo = p.lexer.start as u32;
-                if p.try_skip_type_script_type_arguments_with_backtracking()? {
-                    p.ts_strip_record_to_here(crate::ts_strip::EntryKind::Blank, type_args_lo);
-                }
+                let _ = p.try_skip_type_script_type_arguments_with_backtracking()?;
             }
         }
 
@@ -962,7 +956,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 SkipTypeParameterResult::DidNotSkipAnything => {}
                 result => {
                     p.ts_strip_record_to_here(
-                        crate::ts_strip::EntryKind::ArrowTypeParams { is_async: false },
+                        EntryKind::ArrowTypeParams { is_async: false },
                         type_params_lo,
                     );
                     p.lexer.expect(T::TOpenParen)?;
@@ -979,7 +973,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                         && (value.loc.start != loc.start
                             || !matches!(value.data, js_ast::ExprData::EArrow(_)))
                     {
-                        p.ts_strip_reject_cast(type_params_lo);
+                        p.ts_strip_reject(UnsupportedKind::TypeAssertion, type_params_lo);
                     }
                     return Ok(value);
                 }
@@ -991,7 +985,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             p.lexer.expect_greater_than::<false>()?;
             if p.ts_strip_active() {
                 let value = p.parse_expr(Level::Prefix)?;
-                p.ts_strip_reject_cast(type_params_lo);
+                p.ts_strip_reject(UnsupportedKind::TypeAssertion, type_params_lo);
                 return Ok(value);
             }
             return p.parse_prefix(level, errors, flags);

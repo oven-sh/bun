@@ -137,7 +137,12 @@ function adopt() {
   }
 }
 
-ObjectDefineProperty(process, "domain", {
+function defineDomain(object: object, value: Domain | null) {
+  const descriptor = { __proto__: null, configurable: true, enumerable: false, value, writable: true };
+  ObjectDefineProperty(object, "domain", descriptor);
+}
+
+const activeDescriptor = {
   __proto__: null,
   configurable: true,
   enumerable: true,
@@ -148,7 +153,8 @@ ObjectDefineProperty(process, "domain", {
     adopt();
     setActive(arg);
   },
-} as PropertyDescriptor);
+} as PropertyDescriptor;
+ObjectDefineProperty(process, "domain", activeDescriptor);
 
 ObjectDefineProperty(exports, "_stack", {
   __proto__: null,
@@ -163,18 +169,7 @@ ObjectDefineProperty(exports, "_stack", {
 } as PropertyDescriptor);
 
 // The active domain is always the one that we're currently in.
-ObjectDefineProperty(exports, "active", {
-  __proto__: null,
-  configurable: true,
-  enumerable: true,
-  get: function () {
-    return currentActive();
-  },
-  set: function (arg: any) {
-    adopt();
-    setActive(arg);
-  },
-} as PropertyDescriptor);
+ObjectDefineProperty(exports, "active", activeDescriptor);
 
 // node installs its capture callback only while a domain on the stack has an
 // 'error' listener: https://github.com/nodejs/node/blob/v26.3.0/lib/domain.js#L158
@@ -246,13 +241,7 @@ class Domain extends EventEmitter {
     let caught = false;
 
     if ((typeof er === "object" && er !== null) || typeof er === "function") {
-      ObjectDefineProperty(er, "domain", {
-        __proto__: null,
-        configurable: true,
-        enumerable: false,
-        value: this,
-        writable: true,
-      } as PropertyDescriptor);
+      defineDomain(er, this);
       er.domainThrown = true;
     }
     while (currentActive() === this && ArrayPrototypeLastIndexOf.$call(stack, this) !== -1) {
@@ -309,13 +298,7 @@ class Domain extends EventEmitter {
       }
     }
 
-    ObjectDefineProperty(ee, "domain", {
-      __proto__: null,
-      configurable: true,
-      enumerable: false,
-      value: this,
-      writable: true,
-    } as PropertyDescriptor);
+    defineDomain(ee, this);
     ArrayPrototypePush.$call(this.members, ee);
   }
 
@@ -350,13 +333,7 @@ class Domain extends EventEmitter {
       return bound(this, self, cb, arguments);
     }
 
-    ObjectDefineProperty(runBound, "domain", {
-      __proto__: null,
-      configurable: true,
-      enumerable: false,
-      value: this,
-      writable: true,
-    } as PropertyDescriptor);
+    defineDomain(runBound, this);
 
     return runBound;
   }
@@ -368,13 +345,7 @@ function intercepted(_this: any, self: any, cb: any, fnargs: IArguments) {
     const er: DomainError = fnargs[0];
     er.domainBound = cb;
     er.domainThrown = false;
-    ObjectDefineProperty(er, "domain", {
-      __proto__: null,
-      configurable: true,
-      enumerable: false,
-      value: self,
-      writable: true,
-    } as PropertyDescriptor);
+    defineDomain(er, self);
     self.emit("error", er);
     return;
   }
@@ -425,13 +396,7 @@ function emitInDomain(emit: Function, emitter: any, args: ArrayLike<any>) {
 
     if (typeof er === "object") {
       er.domainEmitter = emitter;
-      ObjectDefineProperty(er, "domain", {
-        __proto__: null,
-        configurable: true,
-        enumerable: false,
-        value: domain,
-        writable: true,
-      } as PropertyDescriptor);
+      defineDomain(er, domain);
       er.domainThrown = false;
     }
 
@@ -467,13 +432,7 @@ function emitInDomain(emit: Function, emitter: any, args: ArrayLike<any>) {
 
 // What node's replaced EventEmitter.init does first: https://github.com/nodejs/node/blob/v26.3.0/lib/domain.js#L446
 domainHooks.bindEmitter = function bindEmitter(emitter: any) {
-  ObjectDefineProperty(emitter, "domain", {
-    __proto__: null,
-    configurable: true,
-    enumerable: false,
-    value: null,
-    writable: true,
-  } as PropertyDescriptor);
+  defineDomain(emitter, null);
   const active = currentActive();
   if (active && typeof active._errorHandler === "function" && !(emitter instanceof Domain)) {
     emitter.domain = active;

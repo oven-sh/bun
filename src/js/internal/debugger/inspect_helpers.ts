@@ -1,6 +1,5 @@
 // Port of Node.js lib/internal/debugger/inspect_helpers.js (v26.12.1) for the
 // `bun inspect` / `node inspect` CLI debugger.
-"use strict";
 
 const {
   ArrayPrototypePop,
@@ -17,7 +16,7 @@ const {
   StringPrototypeIndexOf,
   StringPrototypeSlice,
   StringPrototypeStartsWith,
-} = require("internal/debugger/primordials");
+} = require("internal/node_primordials");
 
 const { spawn } = require("node:child_process");
 const net = require("node:net");

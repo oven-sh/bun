@@ -97,11 +97,11 @@ public:
     // from outside this file.
     static ExceptionOr<CryptoAlgorithmParameters> normalizeImportParameters(JSC::JSGlobalObject&, const AlgorithmIdentifier&);
 
-    // KeyObject.prototype.toCryptoKey also reuses the usage-bitmap mapping.
     // [EnforceRange] with Node's errors. The message starts with the three strings.
     static uint32_t convertEnforcingRange(JSC::JSGlobalObject&, JSC::JSValue, uint32_t maximum, ASCIILiteral prefix, ASCIILiteral name, ASCIILiteral suffix = ""_s);
     // BufferSource with Node's errors. Like Node, it takes a resizable buffer.
     static std::variant<RefPtr<JSC::ArrayBufferView>, RefPtr<JSC::ArrayBuffer>> convertBufferSource(JSC::JSGlobalObject&, JSC::JSValue, ASCIILiteral prefix, ASCIILiteral name, ASCIILiteral suffix = ""_s);
+    // KeyObject.prototype.toCryptoKey also reuses the usage-bitmap mapping.
     static CryptoKeyUsageBitmap toCryptoKeyUsageBitmap(const Vector<CryptoKeyUsage>&);
 
 private:

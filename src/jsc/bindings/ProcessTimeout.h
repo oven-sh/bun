@@ -10,7 +10,6 @@ class GlobalObject;
 
 namespace Bun {
 
-// --process-timeout
 bool hasProcessTimeout();
 void handleProcessTimeoutIfExpired(JSC::VM&);
 bool didWorkerRespondToProcessTimeout(WebCore::ScriptExecutionContextIdentifier);

@@ -1,48 +1,40 @@
 // What `const h = vfsState.handlers` does at the head of the functions of Node's lib/fs.js, lib/internal/fs/promises.js and
 // lib/internal/fs/dir.js. Only `--experimental-vfs` loads this module, before node:fs binds the methods of its binding.
+const { getOptions, stringToFlags, toUnixTimestamp, vfsState } = require("internal/vfs/util");
+const { kEmptyObject } = require("internal/shared");
 const {
-  getOptions,
-  getValidatedPath,
-  kEmptyObject,
+  getValidatedFsPath,
   parseFileMode,
-  stringToFlags,
-  toUnixTimestamp,
   validateBoolean,
+  validateBuffer,
   validateFunction,
   validateInteger,
   validateObject,
   validateString,
-  vfsState,
-} = require("internal/vfs/util");
-const { validateBuffer } = require("internal/validators");
+} = require("internal/validators");
 const { getVirtualFd } = require("internal/vfs/fd");
 const { isArrayBufferView } = require("node:util/types");
 
 const kMaxUserId = 2 ** 32 - 1;
 const nextTick = process.nextTick;
 
-function abortErrorOf(signal) {
-  if (signal?.aborted) return $makeAbortError(undefined, { cause: signal.reason });
-}
-
 function rejectIfAborted(signal) {
-  const error = abortErrorOf(signal);
-  if (error !== undefined) return Promise.$reject(error);
+  if (signal?.aborted) return Promise.$reject($makeAbortError(undefined, { cause: signal.reason }));
 }
 
 function owner(path, uid, gid) {
   validateInteger(uid, "uid", -1, kMaxUserId);
   validateInteger(gid, "gid", -1, kMaxUserId);
-  return [getValidatedPath(path), uid, gid];
+  return [getValidatedFsPath(path), uid, gid];
 }
 
 function times(path, atime, mtime) {
-  return [getValidatedPath(path), toUnixTimestamp(atime), toUnixTimestamp(mtime)];
+  return [getValidatedFsPath(path), toUnixTimestamp(atime), toUnixTimestamp(mtime)];
 }
 
 function readdirArgs(path, options) {
   options = getOptions(options);
-  path = getValidatedPath(path);
+  path = getValidatedFsPath(path);
   if (options.recursive != null) validateBoolean(options.recursive, "options.recursive");
   return [path, options];
 }
@@ -126,7 +118,7 @@ const operations = {
   __proto__: null,
   access: { result: nothing },
   appendFile: { args: appendFileArgs, result: nothing, signalAt: 2, syncOnFd: true },
-  chmod: { args: (path, mode) => [getValidatedPath(path), parseFileMode(mode, "mode")], result: nothing },
+  chmod: { args: (path, mode) => [getValidatedFsPath(path), parseFileMode(mode, "mode")], result: nothing },
   chown: { args: owner, result: nothing },
   close: { fd: true, result: nothing },
   copyFile: { result: nothing },
@@ -378,7 +370,7 @@ function install() {
   }
   hookExport(fs, "openAsBlobSync", function (path, options) {
     validateBlobOptions(options);
-    return box(this.openAsBlobSync(getValidatedPath(path), options));
+    return box(this.openAsBlobSync(getValidatedFsPath(path), options));
   });
   hookExport(fs, "openAsBlob", function (path, options) {
     validateBlobOptions(options);

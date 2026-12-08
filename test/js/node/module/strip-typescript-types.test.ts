@@ -13,8 +13,11 @@ describe("stripTypeScriptTypes", () => {
     expect(stripTypeScriptTypes("let x: Ту = 1;")).toBe("let x  \u00a0\u00a0 = 1;");
   });
 
-  test("mode: 'strip' explicit", () => {
-    expect(stripTypeScriptTypes("const x: number = 1;", { mode: "strip" })).toBe("const x         = 1;");
+  test.each([
+    ["", "export async function f(): void;", "\nexport async function f() {}"],
+    ["abstract class C { ", "@d abstract x: T", " }"],
+  ])("erases %j%j", (before, erased, after) => {
+    expect(stripTypeScriptTypes(before + erased + after).slice(before.length)).toBe(" ".repeat(erased.length) + after);
   });
 
   test("erased statements", () => {
@@ -109,10 +112,7 @@ describe("stripTypeScriptTypes", () => {
     );
   });
 
-  test("sourceUrl appends a sourceURL comment", () => {
-    expect(stripTypeScriptTypes("const x: number = 1;", { mode: "strip", sourceUrl: "foo.ts" })).toBe(
-      "const x         = 1;\n\n//# sourceURL=foo.ts",
-    );
+  test("sourceUrl is appended to an empty source", () => {
     expect(stripTypeScriptTypes("", { sourceUrl: "foo.ts" })).toBe("\n\n//# sourceURL=foo.ts");
   });
 

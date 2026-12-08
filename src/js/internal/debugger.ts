@@ -137,8 +137,6 @@ function allocateRemoteBackendId() {
   return id;
 }
 
-function discardSessionClientMessage() {}
-
 function cdpAdapterConstructor() {
   return (lazyInspectorCDPAdapter ??= require("internal/inspector/cdp").InspectorCDPAdapter);
 }
@@ -165,8 +163,19 @@ export default function (
 ): void {
   const reportNodeInspectorServerStarted = reportNodeInspectorServerStartedFor.bind(undefined, executionContextId);
   const isWaitingForDebugger = isWaitingForDebuggerFor.bind(undefined, executionContextId);
-  const isAcceptingConnections = isAcceptingConnectionsFor.bind(undefined, executionContextId);
-  const willBreakOnStart = willBreakOnStartFor.bind(undefined, executionContextId);
+  const createDebugger = (url: string, isNodeInspector: boolean, enableNodeCDP: boolean) =>
+    new Debugger(
+      executionContextId,
+      url,
+      createBackend,
+      send,
+      close,
+      isNodeInspector,
+      enableNodeCDP,
+      isWaitingForDebugger,
+      isAcceptingConnectionsFor.bind(undefined, executionContextId),
+      willBreakOnStartFor.bind(undefined, executionContextId),
+    );
   if (urlIsServer) {
     connectToUnixServer(executionContextId, url, createBackend, send, close);
     return;
@@ -223,18 +232,7 @@ export default function (
           // start a new server on this already-running debugger thread and
           // report its URL back.
           try {
-            debug = new Debugger(
-              executionContextId,
-              parsed.url,
-              createBackend,
-              send,
-              close,
-              true,
-              false,
-              isWaitingForDebugger,
-              isAcceptingConnections,
-              willBreakOnStart,
-            );
+            debug = createDebugger(parsed.url, true, false);
             reportNodeInspectorServerStarted(debug.url!.href, control, undefined);
           } catch (error) {
             reportNodeInspectorServerStarted("", control, nodeInspectorListenErrorDetail(error));
@@ -242,23 +240,21 @@ export default function (
           return;
         }
         case "command": {
-          // CDP command forwarded from in-process inspector.Session (fire-and-forget; responses
-          // stay here). https://github.com/nodejs/node/blob/main/lib/inspector.js
+          // A CDP command forwarded from the inspected thread's in-process
+          // inspector.Session (e.g. Debugger.setBreakpointByUrl from vitest
+          // --inspect-brk). Responses stay on this thread; the in-process
+          // Session treats these as fire-and-forget.
           if (!debug) return;
           if (!sessionAdapter) {
             let adapter: InspectorCDPAdapter;
-            function handleSessionBackendMessages(...messages: string[]) {
+            sessionBackend = debug.createSessionBackend((...messages: string[]) => {
               for (const backendMessage of messages) {
                 adapter.handleBackendMessage(backendMessage);
               }
-            }
-            function writeSessionCommandToBackend(backendMessage: string) {
-              void sessionBackend?.write(backendMessage);
-            }
-            sessionBackend = debug.createSessionBackend(handleSessionBackendMessages);
+            });
             adapter = new (cdpAdapterConstructor())(
-              writeSessionCommandToBackend,
-              discardSessionClientMessage,
+              (backendMessage: string) => void sessionBackend?.write(backendMessage),
+              () => {},
               allocateRemoteBackendId,
               isWaitingForDebugger,
             );
@@ -281,18 +277,7 @@ export default function (
     // callback so the inspected thread can close the server / forward commands.
     let debug: Debugger | undefined;
     try {
-      debug = new Debugger(
-        executionContextId,
-        url,
-        createBackend,
-        send,
-        close,
-        true,
-        false,
-        isWaitingForDebugger,
-        isAcceptingConnections,
-        willBreakOnStart,
-      );
+      debug = createDebugger(url, true, false);
     } catch (error) {
       // Register the control callback even though the server failed to start
       // (e.g. the port is in use), so a later inspector.open() can retry with
@@ -311,18 +296,7 @@ export default function (
 
   let debug: Debugger | undefined;
   try {
-    debug = new Debugger(
-      executionContextId,
-      url,
-      createBackend,
-      send,
-      close,
-      false,
-      enableNodeCDP,
-      isWaitingForDebugger,
-      isAcceptingConnections,
-      willBreakOnStart,
-    );
+    debug = createDebugger(url, false, enableNodeCDP);
   } catch (error) {
     if (!enableNodeCDP || (error as any)?.code !== "EADDRINUSE") exit("Failed to start inspector:\n", error);
     // Like Node: report it, and let the program run without an inspector.
@@ -416,46 +390,18 @@ function unescapeUnixSocketUrl(href: string) {
   return href;
 }
 
-class BackendHandle {
-  #backend;
-  #send;
-  #close;
-
-  constructor(backend: unknown, send: (message: string | string[]) => void, close: () => void) {
-    this.#backend = backend;
-    this.#send = send;
-    this.#close = close;
-  }
-
-  write(message: string | string[]) {
-    this.#send.$call(this.#backend, message);
-    return true;
-  }
-
-  close() {
-    this.#close.$call(this.#backend);
-  }
-}
-
 class Debugger {
   #url?: URL;
-  #backendFactory: CreateBackendFn;
-  #backendSend: (message: string | string[]) => void;
-  #backendClose: () => void;
-  #executionContextId: number;
-
-  #createBackend(
+  #createBackend: (
     refEventLoop: boolean,
     receive: (...messages: string[]) => void,
-    isCDP = false,
-    preventShutdown = false,
-  ): Backend {
-    const backend = this.#backendFactory(this.#executionContextId, refEventLoop, receive, isCDP, preventShutdown);
-    return new BackendHandle(backend, this.#backendSend, this.#backendClose);
-  }
+    isCDP?: boolean,
+    preventShutdown?: boolean,
+  ) => Backend;
   // node:inspector mode: connections speak the V8 Chrome DevTools Protocol and
   // /json discovery endpoints are served.
   #nodeInspector = false;
+  #executionContextId: number;
   #openedBySignal = false;
   #cdpPathname?: string;
   #cdpHost?: string;
@@ -463,12 +409,7 @@ class Debugger {
   #isWaitingForDebugger: () => boolean;
   #isAcceptingConnections: () => boolean;
   #willBreakOnStart: () => boolean;
-  #disconnectNotify: { handshakeStarted: boolean; retaining: number; adapters: Set<InspectorCDPAdapter> | undefined } =
-    {
-      handshakeStarted: false,
-      retaining: 0,
-      adapters: undefined,
-    };
+  #disconnectNotify = { handshakeStarted: false, retaining: 0, adapters: undefined };
   #cdpClients = new Set<ConnectionOwner>();
   #server?: $Node.NativeHTTPServer;
   #loopbackServer?: $Node.NativeHTTPServer;
@@ -480,20 +421,27 @@ class Debugger {
     send: (message: string | string[]) => void,
     close: () => void,
     isNodeInspector: boolean = false,
-    enableNodeCDP: boolean = false,
-    isWaitingForDebugger: () => boolean = () => false,
-    isAcceptingConnections: () => boolean = () => true,
-    willBreakOnStart: () => boolean = () => false,
+    enableNodeCDP: boolean,
+    isWaitingForDebugger: () => boolean,
+    isAcceptingConnections: () => boolean,
+    willBreakOnStart: () => boolean,
   ) {
     this.#nodeInspector = isNodeInspector;
     this.#enableNodeCDP = enableNodeCDP;
     this.#isWaitingForDebugger = isWaitingForDebugger;
     this.#isAcceptingConnections = isAcceptingConnections;
     this.#willBreakOnStart = willBreakOnStart;
-    this.#backendFactory = createBackend;
-    this.#backendSend = send;
-    this.#backendClose = close;
     this.#executionContextId = executionContextId;
+    this.#createBackend = (refEventLoop, receive, isCDP = false, preventShutdown = false) => {
+      const backend = createBackend(executionContextId, refEventLoop, receive, isCDP, preventShutdown);
+      return {
+        write: (message: string | string[]) => {
+          send.$call(backend, message);
+          return true;
+        },
+        close: () => close.$call(backend),
+      };
+    };
 
     if (url.startsWith("unix://")) {
       this.#connectOverSocket({
@@ -693,8 +641,11 @@ class Debugger {
     };
   }
 
-  // Node-shaped /json/list payload. `host` is the request's Host header so tunneled clients get
-  // reachable URLs (rejected hosts filtered in #fetch). https://github.com/nodejs/node/tree/main/src/inspector
+  // Node-shaped /json/list payload describing the single debuggable target.
+  // `host` is the request's Host header: a client reaching the server through a
+  // tunnel or port-forward needs URLs for the address it actually connected to,
+  // not the bind address, matching Node's discovery endpoints. Disallowed Host
+  // values are rejected in #fetch before this is called.
   #nodeInspectorTargets(host: string | null): unknown[] {
     const { hostname, port } = this.#url!;
     const pathname = this.#cdpPathname ?? this.#url!.pathname;
@@ -806,21 +757,15 @@ class Debugger {
       // CDP adapter between WebSocket and JSC backend. Never ref the event loop (`true` = no ref):
       // Node exits with a debugger attached. https://github.com/nodejs/node/blob/main/src/inspector_agent.cc
       let adapter: InspectorCDPAdapter;
-      function deliverToRemoteAdapter(...messages: string[]) {
+      const receive = (...messages: string[]) => {
         for (const message of messages) {
           adapter.handleBackendMessage(message);
         }
-      }
-      function writeToRemoteBackend(message: string) {
-        void backend.write(message);
-      }
-      function writeToRemoteClient(message: string) {
-        void client.write(message);
-      }
-      const backend = this.#createBackend(true, deliverToRemoteAdapter, true, true);
+      };
+      const backend = this.#createBackend(true, receive, true, true);
       adapter = new (cdpAdapterConstructor())(
-        writeToRemoteBackend,
-        writeToRemoteClient,
+        (message: string) => void backend.write(message),
+        (message: string) => void client.write(message),
         allocateRemoteBackendId,
         this.#isWaitingForDebugger,
         this.#disconnectNotify,
@@ -894,8 +839,14 @@ async function connectToUnixServer(
   send: (message: string | string[]) => void,
   close: () => void,
 ) {
-  // Windows: TCP (VSCode/Node Unix-socket support is poor). POSIX: Unix sockets (no port
-  // conflicts, no TCP-bind restrictions).
+  // Windows uses TCP.
+  // POSIX uses Unix sockets.
+  //
+  // We use TCP on Windows because VSCode/Node doesn't seem to support Unix sockets very well.
+  //
+  // Unix sockets are preferred because there's less of a risk of conflicting
+  // with other tools or a port already being used + sometimes machines don't
+  // allow binding to TCP ports.
   let connectionOptions: ConnectTarget;
   if (unix.startsWith("unix:")) {
     unix = unescapeUnixSocketUrl(unix);

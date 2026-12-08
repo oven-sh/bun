@@ -1,6 +1,7 @@
 #pragma once
 
 #include "root.h"
+#include "InternalModuleRegistry.h"
 #include "ModuleLoader.h"
 #include <JavaScriptCore/ScriptFetchParameters.h>
 
@@ -24,8 +25,11 @@ CodeString codeOfLoadResult(Zig::GlobalObject*, JSValue result);
 
 // Answers the function to call after the preloads of the thread.
 JSValue setUpModuleHooksThread(Zig::GlobalObject*, JSValue workerData);
-JSValue callModuleHooksExport(JSC::JSGlobalObject*, ASCIILiteral name, const JSC::ArgList&);
-JSValue callModuleDefaultsExport(JSC::JSGlobalObject*, ASCIILiteral name, const JSC::ArgList&);
+
+// These load the module by DeclaredModuleLoad::requireNamedAtRunTime() and requireForCommandLine().
+JSValue callExportOfInternalModule(JSC::JSGlobalObject*, InternalModuleRegistry::Field, ASCIILiteral name, const JSC::ArgList&);
+JSValue callExportForCommandLine(JSC::JSGlobalObject*, InternalModuleRegistry::Field, ASCIILiteral name, const JSC::ArgList&);
+
 // What `import source` binds.
 JSValue loadModuleSourceObject(Zig::GlobalObject*, JSString* key);
 // In the shape of what loadImportWithHooks() answers.

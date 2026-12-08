@@ -1,5 +1,5 @@
 // Ported from Node.js v26.12.1 lib/internal/test_runner/reporter/rerun.js
-const { ArrayPrototypeMap, ArrayPrototypePush, JSONStringify } = require("internal/test_runner/primordials");
+const { ArrayPrototypeMap, ArrayPrototypePush, JSONStringify } = require("internal/node_primordials");
 const { relative } = require("node:path");
 const { writeFileSync } = require("node:fs");
 
@@ -8,7 +8,6 @@ function reportReruns(previousRuns, globalOptions) {
     const obj = { __proto__: null };
     const disambiguator = { __proto__: null };
     let currentSuite = null;
-    const roots = [];
 
     function getTestId(data) {
       return `${relative(globalOptions.cwd, data.file)}:${data.line}:${data.column}`;
@@ -25,9 +24,6 @@ function reportReruns(previousRuns, globalOptions) {
       };
       if (originalSuite?.children) {
         ArrayPrototypePush(originalSuite.children, currentSuite);
-      }
-      if (!currentSuite.parent) {
-        ArrayPrototypePush(roots, currentSuite);
       }
     }
 

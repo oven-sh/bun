@@ -2,9 +2,9 @@
 
 #include "BunProcess.h"
 #include "ErrorCode.h"
-#include "InternalModuleRegistry.h"
 #include "JSCommonJSModule.h"
 #include "ModuleGraph.h"
+#include "ModuleHooks.h"
 #include "PathInlines.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/JSMapInlines.h>
@@ -29,20 +29,9 @@ static String filenameOf(JSCommonJSModule* module)
     return filename ? filename->tryGetValue().data : String();
 }
 
-static JSValue resultOfHelper(Zig::GlobalObject* globalObject, ASCIILiteral name, const ArgList& args, InternalModuleRegistry::Field module = InternalModuleRegistry::InternalModulesRequireModule)
-{
-    auto& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue helpers = DeclaredModuleLoad::requireNamedAtRunTime(globalObject, module, ErrorCode::MODULE_NOT_FOUND);
-    RETURN_IF_EXCEPTION(scope, {});
-    JSValue function = asObject(helpers)->get(globalObject, Identifier::fromString(vm, name));
-    RETURN_IF_EXCEPTION(scope, {});
-    RELEASE_AND_RETURN(scope, call(globalObject, function, getCallData(function), jsUndefined(), args));
-}
-
 static void callHelper(Zig::GlobalObject* globalObject, ASCIILiteral name, const ArgList& args)
 {
-    resultOfHelper(globalObject, name, args);
+    callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesRequireModule, name, args);
 }
 
 static void throwRequiredInCycle(Zig::GlobalObject* globalObject, ThrowScope& scope, const String& filename, const String& parentFilename)
@@ -337,7 +326,7 @@ JSValue loadWithRelativeResolveCache(Zig::GlobalObject* globalObject, JSValue re
     args.append(require);
     args.append(request);
     args.append(parent);
-    return resultOfHelper(globalObject, "load"_s, args);
+    return callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesRequireModule, "load"_s, args);
 }
 
 URL willImportWithDefaultLoaderOfVM(Zig::GlobalObject* globalObject, const URL& referrer)
@@ -354,7 +343,7 @@ URL willImportWithDefaultLoaderOfVM(Zig::GlobalObject* globalObject, const URL& 
     }
     MarkedArgumentBuffer args;
     args.append(jsString(vm, referrer.string()));
-    JSValue result = resultOfHelper(globalObject, "willImportWithDefaultLoaderOfVM"_s, args);
+    JSValue result = callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesRequireModule, "willImportWithDefaultLoaderOfVM"_s, args);
     RETURN_IF_EXCEPTION(scope, {});
     String url = result.toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
@@ -377,7 +366,7 @@ NEVER_INLINE void didRequireInCycle(Zig::GlobalObject* globalObject, JSCommonJSM
     module->wasRequiredInCycle = true;
     MarkedArgumentBuffer args;
     args.append(exports);
-    resultOfHelper(globalObject, "warnAboutMissingProperties"_s, args, InternalModuleRegistry::InternalModulesCircularRequire);
+    callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesCircularRequire, "warnAboutMissingProperties"_s, args);
 }
 
 NEVER_INLINE void didLoadModuleOfCycle(Zig::GlobalObject* globalObject, JSCommonJSModule* module)
@@ -390,7 +379,7 @@ NEVER_INLINE void didLoadModuleOfCycle(Zig::GlobalObject* globalObject, JSCommon
         return;
     MarkedArgumentBuffer args;
     args.append(exports);
-    JSValue warns = resultOfHelper(globalObject, "warnsAboutMissingProperties"_s, args, InternalModuleRegistry::InternalModulesCircularRequire);
+    JSValue warns = callExportOfInternalModule(globalObject, InternalModuleRegistry::InternalModulesCircularRequire, "warnsAboutMissingProperties"_s, args);
     RETURN_IF_EXCEPTION(scope, );
     // The module may have frozen its exports meanwhile.
     if (warns.isTrue())

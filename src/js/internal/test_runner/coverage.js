@@ -17,12 +17,12 @@ const {
   StringPrototypeLocaleCompare,
   StringPrototypeStartsWith,
   StringPrototypeTrim,
-} = require("internal/test_runner/primordials");
+} = require("internal/node_primordials");
 const { copyFileSync, globSync, mkdirSync, mkdtempSync, opendirSync, readFileSync, rmSync } = require("node:fs");
 const { endCoverage, setupCoverageHooks, startCoverage, takeCoverage } = require("internal/v8/coverage");
 const { tmpdir } = require("node:os");
 const { join, resolve, relative } = require("node:path");
-const { fileURLToPath, pathToFileURL, URL } = require("internal/test_runner/shims");
+const { fileURLToPath, pathToFileURL } = require("internal/test_runner/shims");
 const { SourceMap } = require("node:module");
 const { createMatcher } = require("internal/fs/glob");
 const {
@@ -114,7 +114,6 @@ class TestCoverage {
 
       offset += line.length;
 
-      // Determine if this line is being ignored.
       if (ignoreCount > 0) {
         ignoreCount--;
         coverageLine.ignore = true;
@@ -123,8 +122,6 @@ class TestCoverage {
       }
 
       if (!coverageLine.ignore) {
-        // If this line is not already being ignored, check for ignore
-        // comments.
         const match = RegExpPrototypeExec(kIgnoreRegex, line);
 
         if (match !== null) {
@@ -375,9 +372,7 @@ class TestCoverage {
 
     try {
       rmSync(this.coverageDirectory, { __proto__: null, recursive: true });
-    } catch {
-      // Ignore cleanup errors.
-    }
+    } catch {}
   }
 
   getCoverageFromDirectory() {
@@ -559,7 +554,6 @@ class TestCoverage {
     const line = MathMax(entry.originalLine, 0);
     const mappedLine = lines[line];
     if (!mappedLine) {
-      // Return -1 if the line is not mappable.
       return -1;
     }
     return MathMin(mappedLine.startOffset + entry.originalColumn, mappedLine.endOffset);
@@ -600,24 +594,18 @@ class TestCoverage {
 
     const absolutePath = fileURLToPath(url);
     const relativePath = relative(this.options.cwd, absolutePath);
-    // The exclude/include globs are fixed for the lifetime of this
-    // TestCoverage instance, so compile each glob to a matcher once and reuse
-    // it for every file. Building a fresh Minimatch per call (the previous
-    // behavior) dominated the coverage report time, scaling with
-    // files * globs. Each glob compiles to a matcher pair: `relative` enables
+    // Each glob compiles to a matcher pair: `relative` enables
     // dot:true so globs match dotfiles within the project, while `absolute`
     // keeps the default behavior to avoid misinterpreting dot segments in the
     // absolute filesystem path (e.g. tmp dirs like `test/.tmp.0`).
     this.#excludeMatchers ??= ArrayPrototypeMap(this.options.coverageExcludeGlobs ?? [], createCoverageMatcher);
     this.#includeMatchers ??= ArrayPrototypeMap(this.options.coverageIncludeGlobs ?? [], createCoverageMatcher);
 
-    // This check filters out files that match the exclude globs.
     for (let i = 0; i < this.#excludeMatchers.length; ++i) {
       const matcher = this.#excludeMatchers[i];
       if (matcher.relative.match(relativePath) || matcher.absolute.match(absolutePath)) return true;
     }
 
-    // This check filters out files that do not match the include globs.
     if (this.#includeMatchers.length > 0) {
       for (let i = 0; i < this.#includeMatchers.length; ++i) {
         const matcher = this.#includeMatchers[i];
@@ -631,7 +619,6 @@ class TestCoverage {
       return true;
     }
 
-    // This check filters out the node_modules/ directory, unless it is explicitly included.
     return StringPrototypeIncludes(url, "/node_modules/");
   }
 }
@@ -737,8 +724,6 @@ function mapRangeToLines(range, lines) {
 }
 
 function mergeCoverageScripts(oldScript, newScript) {
-  // Merge the functions from the new coverage into the functions from the
-  // existing (merged) coverage.
   for (let i = 0; i < newScript.functions.length; ++i) {
     const newFn = newScript.functions[i];
     let found = false;
@@ -751,7 +736,6 @@ function mergeCoverageScripts(oldScript, newScript) {
         newFn.ranges?.[0].startOffset === oldFn.ranges?.[0].startOffset &&
         newFn.ranges?.[0].endOffset === oldFn.ranges?.[0].endOffset
       ) {
-        // These are the same functions.
         found = true;
 
         // If newFn is block level coverage, then it will:
@@ -760,10 +744,8 @@ function mergeCoverageScripts(oldScript, newScript) {
         // If newFn is not block level coverage, then it has no new data.
         if (newFn.isBlockCoverage) {
           if (oldFn.isBlockCoverage) {
-            // Merge the oldFn ranges with the newFn ranges.
             mergeCoverageRanges(oldFn, newFn);
           } else {
-            // Replace oldFn with newFn.
             oldFn.isBlockCoverage = true;
             oldFn.ranges = newFn.ranges;
           }

@@ -1,14 +1,7 @@
 // Ported from Node.js v26.12.1 lib/internal/watch_mode/files_watcher.js
-const {
-  SafeMap,
-  SafeSet,
-  StringPrototypeEndsWith,
-  StringPrototypeStartsWith,
-} = require("internal/test_runner/primordials");
+const { SafeMap, SafeSet, StringPrototypeEndsWith, StringPrototypeStartsWith } = require("internal/node_primordials");
 
-const { validateNumber, validateOneOf } = require("internal/test_runner/shims");
-const { kEmptyObject } = require("internal/test_runner/shims");
-const { TIMEOUT_MAX } = require("internal/test_runner/shims");
+const { TIMEOUT_MAX, kEmptyObject, validateNumber, validateOneOf } = require("internal/test_runner/shims");
 
 const EventEmitter = require("node:events");
 const { addAbortListener } = require("internal/abort_listener");
@@ -36,7 +29,6 @@ class FilesWatcher extends EventEmitter {
   #ownerDependencies = new SafeMap();
   #debounceOwners = new SafeSet();
   #debounceTimer;
-  #debounceTrigger;
   #debounce;
   #mode;
   #signal;
@@ -93,25 +85,21 @@ class FilesWatcher extends EventEmitter {
         this.#debounceOwners.add(owner);
       }
     }
-    this.#debounceTrigger = trigger;
     clearTimeout(this.#debounceTimer);
     this.#debounceTimer = setTimeout(() => {
       this.#debounceTimer = null;
-      this.emit("changed", { owners: this.#debounceOwners, eventType, trigger: this.#debounceTrigger });
+      this.emit("changed", { owners: this.#debounceOwners, eventType });
       this.#debounceOwners.clear();
-      this.#debounceTrigger = undefined;
     }, this.#debounce).unref();
   }
 
-  watchPath(path, recursive = true, options = kEmptyObject) {
+  // `watchEntries`: `path` is a directory whose entries are reported by name, as opposed to a single watched file.
+  watchPath(path, recursive = true, watchEntries = recursive) {
     if (this.#isPathWatched(path)) {
       return;
     }
-    // `watchEntries` tells that `path` is a directory whose entries are
-    // reported by name, as opposed to a single watched file.
-    const { allowMissing = false, watchEntries = recursive } = options;
 
-    const watcher = watch(path, { recursive, signal: this.#signal, throwIfNoEntry: !allowMissing });
+    const watcher = watch(path, { recursive, signal: this.#signal });
     watcher.on("change", (eventType, fileName) => {
       // `fileName` can be `null` if it cannot be determined. See
       // https://github.com/nodejs/node/pull/49891#issuecomment-1744673430.
@@ -123,10 +111,10 @@ class FilesWatcher extends EventEmitter {
     }
   }
 
-  filterFile(file, owner, options = kEmptyObject) {
+  filterFile(file, owner) {
     if (!file) return;
     if (supportsRecursiveWatching) {
-      this.watchPath(dirname(file), true, options);
+      this.watchPath(dirname(file), true);
     } else if (supportsDirectoryWatching) {
       // Watch the parent directory non-recursively rather than the file
       // itself. A watch bound to the file's inode stops receiving events once
@@ -134,9 +122,9 @@ class FilesWatcher extends EventEmitter {
       // Compose watch, ...), so only the first replacement would be detected.
       // Watching the directory keeps working across replacements, and unrelated
       // siblings are discarded by the `filter` mode check in `#onChange`.
-      this.watchPath(dirname(file), false, { __proto__: null, ...options, watchEntries: true });
+      this.watchPath(dirname(file), false, true);
     } else {
-      this.watchPath(file, false, options);
+      this.watchPath(file, false);
     }
     this.#filteredFiles.add(file);
     if (owner) {
@@ -188,7 +176,6 @@ class FilesWatcher extends EventEmitter {
     clearTimeout(this.#debounceTimer);
     this.#debounceTimer = null;
     this.#debounceOwners.clear();
-    this.#debounceTrigger = undefined;
     this.#watchers.forEach(this.#unwatch);
     this.#watchers.clear();
     this.#filteredFiles.clear();

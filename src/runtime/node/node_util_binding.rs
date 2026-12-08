@@ -273,8 +273,7 @@ extern "C" fn Bun__scriptOfURL(
     allows_blob_without_type: bool,
 ) -> BunString {
     use crate::webcore::BlobExt as _;
-    let decode =
-        |bytes: &[u8]| BunString::clone_utf8(bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes));
+    let decode = |bytes: &[u8]| BunString::clone_utf8(strings::without_utf8_bom(bytes));
     let url = url.to_utf8();
     let Some(blob_id) = url.slice().strip_prefix(b"blob:") else {
         return process_data_url(url.slice())

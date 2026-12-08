@@ -38,16 +38,13 @@ const {
   StringPrototypeTrim,
   Symbol,
   SymbolDispose,
-} = require("internal/test_runner/primordials");
-const { getCallerLocation } = require("internal/test_runner/shims");
-const {
-  exitCodes: { kGenericUserError },
-} = require("internal/test_runner/shims");
+  setOwnProperty,
+} = require("internal/node_primordials");
+const { ERR_TEST_FAILURE, TIMEOUT_MAX, getCallerLocation, kGenericUserError } = require("internal/test_runner/shims");
 const { addAbortListener } = require("internal/abort_listener");
 const { ScopedResource } = require("internal/test_runner/scope");
 const { AsyncResource } = require("node:async_hooks");
 const { resistStopPropagation } = require("internal/shared");
-const { ERR_TEST_FAILURE } = require("internal/test_runner/shims");
 const {
   evaluateTagFilters,
   kEmptyTagArray,
@@ -62,7 +59,7 @@ const {
   reporterScope,
   testChannel,
 } = require("internal/test_runner/utils");
-const { kEmptyObject, once: runOnce, setOwnProperty } = require("internal/test_runner/shims");
+const { fileURLToPath, kEmptyObject, once: runOnce } = require("internal/test_runner/shims");
 const { isPromise, isRegExp } = require("node:util/types");
 const {
   validateAbortSignal,
@@ -73,8 +70,6 @@ const {
   validateString,
   validateUint32,
 } = require("internal/test_runner/shims");
-const { TIMEOUT_MAX } = require("internal/test_runner/shims");
-const { fileURLToPath } = require("internal/test_runner/shims");
 const { relative } = require("node:path");
 const { innerOk } = require("internal/assert/utils");
 const { bigint: hrtime } = process.hrtime;
@@ -97,18 +92,9 @@ const kUnwrapErrors = new SafeSet()
   .add("uncaughtException")
   .add("unhandledRejection");
 let assertObj;
-let findSourceMap;
 let noopTestStream;
 
 const kRunOnceOptions = { __proto__: null, preserveReturnValue: true };
-
-function lazyFindSourceMap(file) {
-  if (findSourceMap === undefined) {
-    ({ findSourceMap } = require("internal/test_runner/shims"));
-  }
-
-  return findSourceMap(file);
-}
 
 function lazyAssertObject(harness) {
   if (assertObj === undefined) {
@@ -740,7 +726,7 @@ class Test extends ScopedResource {
       };
 
       if (this.config.sourceMaps === true) {
-        const map = lazyFindSourceMap(this.loc.file);
+        const map = require("node:module").findSourceMap(this.loc.file);
         const entry = map?.findEntry(this.loc.line - 1, this.loc.column - 1);
 
         if (entry?.originalSource !== undefined) {
@@ -860,7 +846,6 @@ class Test extends ScopedResource {
    * Ex."grandparent parent test"
    *
    * It's needed to match a single test with non-unique name by pattern
-   * @returns {string}
    */
   getTestNameWithAncestors() {
     if (!this.parent) return "";
@@ -868,17 +853,10 @@ class Test extends ScopedResource {
     return `${this.parent.getTestNameWithAncestors()} ${this.name}`;
   }
 
-  /**
-   * @returns {boolean}
-   */
   hasConcurrency() {
     return this.concurrency > this.activeSubtests;
   }
 
-  /**
-   * @param {any} deferred
-   * @returns {void}
-   */
   addPendingSubtest(deferred) {
     ArrayPrototypePush(this.pendingSubtests, deferred);
   }
@@ -899,8 +877,6 @@ class Test extends ScopedResource {
    * Ensure each subtest has a contiguous, per-parent reporting order.
    * This is assigned at dequeue time for randomized runs, but tests that are
    * cancelled before dequeue still need an order to be reported.
-   * @param {Test} subtest
-   * @returns {void}
    */
   assignReportOrder(subtest) {
     if (subtest.reportOrder === 0) {
@@ -913,14 +889,10 @@ class Test extends ScopedResource {
       return ArrayPrototypeShift(this.pendingSubtests);
     }
 
-    // Pick a uniformly random pending sibling when randomization is enabled.
     const index = MathFloor(this.subtestQueueRandom() * this.pendingSubtests.length);
     return ArrayPrototypeSplice(this.pendingSubtests, index, 1)[0];
   }
 
-  /**
-   * @returns {Promise<void>}
-   */
   async processPendingSubtests() {
     while (this.pendingSubtests.length > 0 && this.hasConcurrency()) {
       const deferred = this.dequeuePendingSubtest();
@@ -932,10 +904,6 @@ class Test extends ScopedResource {
     }
   }
 
-  /**
-   * @param {any} subtest
-   * @returns {void}
-   */
   addReadySubtest(subtest) {
     this.assignReportOrder(subtest);
     this.readySubtests.set(subtest.reportOrder, subtest);
@@ -945,10 +913,6 @@ class Test extends ScopedResource {
     }
   }
 
-  /**
-   * @param {boolean} canSend
-   * @returns {void}
-   */
   processReadySubtestRange(canSend) {
     const start = this.waitingOn;
     const end = start + this.readySubtests.size;
@@ -973,7 +937,6 @@ class Test extends ScopedResource {
         return;
       }
 
-      // Report the subtest's results and remove it from the ready map.
       subtest.finalize();
       this.readySubtests.delete(i);
     }
@@ -1113,17 +1076,6 @@ class Test extends ScopedResource {
       return;
     }
     if (this.error !== null) {
-      return;
-    }
-
-    if (this.skipped || this.isTodo) {
-      this.passed = true;
-      return;
-    }
-
-    if (this.expectFailure) {
-      this.passed = false;
-      this.error = new ERR_TEST_FAILURE("Test passed but was expected to fail", kTestCodeFailure);
       return;
     }
 
@@ -1344,14 +1296,12 @@ class Test extends ScopedResource {
           ArrayPrototypePush(promises, PromiseResolve(promise));
         }
       } else {
-        // This test is synchronous or using Promises.
         const promise = ReflectApply(this.runInAsyncScope, this, runArgs);
         ArrayPrototypePush(promises, PromiseResolve(promise));
       }
 
       ArrayPrototypePush(promises, stopPromise);
 
-      // Wait for the race to finish
       await SafePromiseRace(promises);
 
       this[kShouldAbort]();
@@ -1392,9 +1342,7 @@ class Test extends ScopedResource {
       }
       try {
         await after();
-      } catch {
-        /* Ignore error. */
-      }
+      } catch {}
     } finally {
       stopPromise?.[SymbolDispose]();
 
@@ -1404,7 +1352,6 @@ class Test extends ScopedResource {
         this.abortController.abort();
       }
 
-      // Publish diagnostics_channel end event if the channel has subscribers (in both success and error cases)
       if (channelContext !== null && testChannel.end.hasSubscribers) {
         publishEnd();
       }
@@ -1595,7 +1542,6 @@ class Test extends ScopedResource {
     // processReadySubtestRange(), which will finalize all remaining subtests.
     this.processReadySubtestRange(true);
 
-    // Output this test's results and update the parent's waiting counter.
     this.report();
     this.parent.waitingOn++;
     this.finished = true;
@@ -1610,7 +1556,6 @@ class Test extends ScopedResource {
   }
 
   duration() {
-    // Duration is recorded in BigInt nanoseconds. Convert to milliseconds.
     return Number(this.endTime - this.startTime) / 1_000_000;
   }
 
@@ -1640,7 +1585,6 @@ class Test extends ScopedResource {
       details.passed_on_attempt = this.passedAttempt;
     }
 
-    // Generate classname from suite hierarchy for JUnit reporter
     if (this.parent && this.parent !== this.root) {
       const parts = [];
       for (let t = this.parent; t !== t.root; t = t.parent) {
@@ -1808,11 +1752,6 @@ class Suite extends Test {
     try {
       const { ctx, args } = this.getRunArgs();
 
-      // Wrap the suite function with runStores if the channel has subscribers.
-      // The wrapped function is what gets passed to runInAsyncScope, ensuring that
-      // the suite runs within both the runStores context (for AsyncLocalStorage/bindStore)
-      // AND the AsyncResource scope. It's critical that runStores wraps the function,
-      // not the runInAsyncScope call itself, to maintain AsyncLocalStorage bindings.
       let suiteFn = this.fn;
       if (testChannel.start.hasSubscribers) {
         const baseFn = this.fn;

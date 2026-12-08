@@ -695,11 +695,6 @@ pub fn will_wait_for_debugger(ctx_id: u32) {
     BunDebugger__notifyWaitingForDebugger(ctx_id);
 }
 
-// HOST_EXPORT(Debugger__didWaitForDebugger, c)
-pub fn did_wait_for_debugger(ctx_id: u32) {
-    clear_waiting_context(ctx_id);
-}
-
 /// No frontend can end the wait of `--inspect-wait` anymore.
 // HOST_EXPORT(Debugger__abandonNodeInspectorWait, c)
 pub fn abandon_node_inspector_wait() {
@@ -714,7 +709,8 @@ pub fn abandon_node_inspector_wait() {
     clear_waiting_context(dbg.script_execution_context_id.get());
 }
 
-fn clear_waiting_context(ctx_id: u32) {
+// HOST_EXPORT(Debugger__didWaitForDebugger, c)
+pub fn clear_waiting_context(ctx_id: u32) {
     for contexts in [&WAITING_FOR_DEBUGGER, &BREAKING_ON_START] {
         contexts.lock().retain(|&waiting| waiting != ctx_id);
     }

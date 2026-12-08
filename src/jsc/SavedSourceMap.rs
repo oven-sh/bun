@@ -11,6 +11,7 @@ use bun_core::StringView;
 use bun_sourcemap::parsed_source_map::AnySourceProvider;
 use bun_sourcemap::{self as SourceMap, InternalSourceMap, ParsedSourceMap};
 use bun_threading::Guarded;
+use bun_watcher::Watcher;
 use bun_wyhash::hash;
 
 use crate::resolved_source::OwnSourceMapBinding;
@@ -312,15 +313,7 @@ pub fn read_own_source_map(
 }
 
 /// Gives the file of a module's own source map to the watcher of `--hot` and `--watch`. The map is read once for each load of the module, so a change of that file has to load the module again.
-pub fn watch_own_source_map(
-    watcher: &bun_watcher::Watcher,
-    source: &bun_ast::Source,
-    url: bun_ast::Range,
-    own_source_map: OwnSourceMapBinding,
-) {
-    if own_source_map != OwnSourceMapBinding::Kept {
-        return;
-    }
+fn watch_own_source_map(watcher: &Watcher, source: &bun_ast::Source, url: bun_ast::Range) {
     let Some(url) = url_of_comment(source.contents(), url) else {
         return;
     };
@@ -363,11 +356,12 @@ fn url_of_comment(contents: &[u8], url: bun_ast::Range) -> Option<&[u8]> {
     bun_core::strings::is_all_js_whitespace(rest_of_line).then_some(text)
 }
 
-/// What [`SavedSourceMap::put_mappings`] does with the `sourceMappingURL` comment at `url` in `source` while the switch is `support`.
+/// What [`SavedSourceMap::put_mappings`] does with the `sourceMappingURL` comment at `url` in `source` while the switch is `support`. A map that is kept is given to `watcher`.
 pub fn own_source_map_binding(
     source: &bun_ast::Source,
     url: bun_ast::Range,
     support: SourceMapsSupport,
+    watcher: Option<&Watcher>,
 ) -> OwnSourceMapBinding {
     let path = source.path.text;
     let is_file = source.path.namespace.is_empty() || source.path.namespace == b"file";
@@ -375,6 +369,9 @@ pub fn own_source_map_binding(
     if !has_url || !is_file || !bun_paths::is_absolute(path) {
         OwnSourceMapBinding::None
     } else if support.applies_to(path) {
+        if let Some(watcher) = watcher {
+            watch_own_source_map(watcher, source, url);
+        }
         OwnSourceMapBinding::Kept
     } else {
         OwnSourceMapBinding::NotKept
@@ -387,7 +384,7 @@ fn own_source_map_url<'a>(
     url: bun_ast::Range,
     support: SourceMapsSupport,
 ) -> Option<&'a [u8]> {
-    if own_source_map_binding(source, url, support) != OwnSourceMapBinding::Kept {
+    if own_source_map_binding(source, url, support, None) != OwnSourceMapBinding::Kept {
         return None;
     }
     url_of_comment(source.contents(), url)

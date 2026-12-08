@@ -244,12 +244,12 @@ function loadImpl(): Loaded {
   const {
     decorateErrorStack,
     prepareStackWithoutReplFrames,
-    rewordSyntaxError,
     isError,
     deprecate,
     SideEffectFreeRegExpPrototypeSymbolReplace,
     SideEffectFreeRegExpPrototypeSymbolSplit,
   } = require("internal/repl/node-shims");
+  const { rewordSyntaxError } = require("internal/util/syntax_error");
   const { inspect } = require("internal/repl/node-inspect");
   const vm = require("node:vm");
 

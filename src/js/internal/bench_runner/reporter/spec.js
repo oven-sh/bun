@@ -10,7 +10,7 @@ const {
   ObjectEntries,
   String,
   StringPrototypeReplaceAll,
-} = require("internal/test_runner/primordials");
+} = require("internal/node_primordials");
 const Transform = require("internal/streams/transform");
 
 const kHeader = "benchmark | samples | mean rate | 95% CI | median rate | warning\n";

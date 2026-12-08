@@ -3,7 +3,6 @@ import * as b from "../codegen/bindgen-lib.ts";
 export default b.module({ rustPath: "crate::permission" });
 
 export const isEnabled = b.fn({ returns: b.bool });
-export const isAudit = b.fn({ returns: b.bool });
 
 /** Empty for the whole scope. */
 const reference = b.bytes({ from: ["string", "buffer"], held: "copied" });

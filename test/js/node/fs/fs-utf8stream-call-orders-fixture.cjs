@@ -116,15 +116,12 @@ const rows = {
       "'finish'",
       "'close'",
     ],
-    async run() {
-      const w = world();
+    async run(w) {
       const stream = w.stream({ fd: 99, fsync: true, minLength: 10 });
       await w.settle();
       stream.write("abc");
       stream.flush(w.flushed("cb"));
       stream.end();
-      await w.settle();
-      return w.trace;
     },
   },
   "a write() made while a flush waits is written before the callback": {
@@ -141,15 +138,12 @@ const rows = {
       "  fsync -> ok",
       "cb(ok)",
     ],
-    async run() {
-      const w = world();
+    async run(w) {
       const stream = w.stream({ fd: 99, minLength: 10 });
       await w.settle();
       stream.write("a");
       stream.flush(w.flushed("cb"));
       stream.write("b");
-      await w.settle();
-      return w.trace;
     },
   },
   "flushSync() with a write in flight writes the queue only": {
@@ -163,16 +157,13 @@ const rows = {
       "'write' 9",
       "'drain'",
     ],
-    async run() {
-      const w = world();
+    async run(w) {
       const stream = w.stream({ fd: 99 });
       await w.settle();
       stream.write("in flight");
       stream.write("queued");
       stream.flushSync();
       w.note("flushSync() returned");
-      await w.settle();
-      return w.trace;
     },
   },
   "flushSync() in a 'write' listener writes the rest of a short write first": {
@@ -187,8 +178,8 @@ const rows = {
       "flushSync() returned",
       "'drain'",
     ],
-    async run() {
-      const w = world({ write: i => (i === 0 ? 2 : undefined) });
+    answers: { write: i => (i === 0 ? 2 : undefined) },
+    async run(w) {
       const stream = w.stream({ fd: 99 });
       await w.settle();
       stream.once("write", () => {
@@ -197,8 +188,6 @@ const rows = {
       });
       stream.write("abcdef");
       stream.write("ghi");
-      await w.settle();
-      return w.trace;
     },
   },
   "buffer mode: flushSync() in a 'write' listener keeps the lengths of the queued groups": {
@@ -213,8 +202,8 @@ const rows = {
       "flushSync() returned",
       "'drain'",
     ],
-    async run() {
-      const w = world({ write: i => (i === 0 ? 2 : undefined), writeSync: i => (i === 1 ? 1 : undefined) });
+    answers: { write: i => (i === 0 ? 2 : undefined), writeSync: i => (i === 1 ? 1 : undefined) },
+    async run(w) {
       const stream = w.stream({ fd: 99, contentMode: "buffer", maxWrite: 8 });
       await w.settle();
       stream.once("write", () => {
@@ -224,8 +213,6 @@ const rows = {
       stream.write(Buffer.from("abcdef"));
       stream.write(Buffer.from("gh"));
       stream.write(Buffer.from("ij"));
-      await w.settle();
-      return w.trace;
     },
   },
   "flushSync() while a write waits to be tried again takes that write over": {
@@ -239,8 +226,8 @@ const rows = {
       "flushSync() returned",
       "'drain'",
     ],
-    async run() {
-      const w = world({ write: i => (i === 0 ? "EAGAIN" : undefined) });
+    answers: { write: i => (i === 0 ? "EAGAIN" : undefined) },
+    async run(w) {
       const stream = w.stream({ fd: 99 });
       await w.settle();
       stream.write("abc");
@@ -248,8 +235,6 @@ const rows = {
       stream.write("def");
       stream.flushSync();
       w.note("flushSync() returned");
-      await w.settle();
-      return w.trace;
     },
   },
   "reopen(), then flushSync() while a write waits to be tried again, opens the new file": {
@@ -269,8 +254,8 @@ const rows = {
       "'drain'",
       "  close -> ok",
     ],
-    async run() {
-      const w = world({ write: i => (i === 0 ? "EAGAIN" : undefined) });
+    answers: { write: i => (i === 0 ? "EAGAIN" : undefined) },
+    async run(w) {
       const stream = w.stream({ dest: "a.log" });
       await w.settle();
       stream.write("abc");
@@ -278,14 +263,12 @@ const rows = {
       stream.reopen();
       stream.flushSync();
       w.note("flushSync() returned");
-      await w.settle();
-      return w.trace;
     },
   },
   "flushSync() throws a writeSync error that is not EAGAIN or EBUSY": {
     expected: ["'ready'", 'writeSync(99, "abc") throws EIO', "flushSync() threw EIO"],
-    async run() {
-      const w = world({ writeSync: i => (i === 0 ? "EIO" : undefined) });
+    answers: { writeSync: i => (i === 0 ? "EIO" : undefined) },
+    async run(w) {
       const stream = w.stream({ fd: 99, minLength: 10 });
       await w.settle();
       stream.write("abc");
@@ -295,13 +278,12 @@ const rows = {
       } catch (err) {
         w.note(`flushSync() threw ${codeOf(err)}`);
       }
-      return w.trace;
     },
   },
   "buffer mode: flushSync() throws a writeSync error that is not EAGAIN or EBUSY": {
     expected: ["'ready'", 'writeSync(99, "abc") throws EIO', "flushSync() threw EIO"],
-    async run() {
-      const w = world({ writeSync: i => (i === 0 ? "EIO" : undefined) });
+    answers: { writeSync: i => (i === 0 ? "EIO" : undefined) },
+    async run(w) {
       const stream = w.stream({ fd: 99, minLength: 10, contentMode: "buffer" });
       await w.settle();
       stream.write(Buffer.from("abc"));
@@ -311,7 +293,6 @@ const rows = {
       } catch (err) {
         w.note(`flushSync() threw ${codeOf(err)}`);
       }
-      return w.trace;
     },
   },
   "reopen() and destroy() while the file opens: the file is closed and not opened again": {
@@ -325,13 +306,10 @@ const rows = {
       "  close -> ok",
       "'close'",
     ],
-    async run() {
-      const w = world();
+    async run(w) {
       const stream = w.stream({ dest: "a.log" });
       stream.reopen();
       stream.destroy();
-      await w.settle();
-      return w.trace;
     },
   },
   "destroy() while the file opens tells a pending flush": {
@@ -347,14 +325,11 @@ const rows = {
       "  close -> ok",
       "'close'",
     ],
-    async run() {
-      const w = world();
+    async run(w) {
       const stream = w.stream({ dest: "a.log" });
       stream.write("abc");
       stream.flush(w.flushed("cb"));
       stream.destroy();
-      await w.settle();
-      return w.trace;
     },
   },
   "destroy() with a write in flight and a flush pending: the flush is answered": {
@@ -370,15 +345,12 @@ const rows = {
       "  close -> ok",
       "'close'",
     ],
-    async run() {
-      const w = world();
+    async run(w) {
       const stream = w.stream({ fd: 99 });
       await w.settle();
       stream.write("abc");
       stream.flush(w.flushed("cb"));
       stream.destroy();
-      await w.settle();
-      return w.trace;
     },
   },
   "destroy() with a write in flight, text queued and a flush pending: the flush gets the error": {
@@ -398,8 +370,8 @@ const rows = {
       "  close -> ok",
       "'close'",
     ],
-    async run() {
-      const w = world({ write: i => (i === 0 ? 1 : undefined) });
+    answers: { write: i => (i === 0 ? 1 : undefined) },
+    async run(w) {
       const stream = w.stream({ fd: 99, sync: false });
       await w.settle();
       stream.write("abc");
@@ -407,8 +379,6 @@ const rows = {
       stream.flush(w.flushed("cb"));
       await w.step();
       stream.destroy();
-      await w.settle();
-      return w.trace;
     },
   },
   "a flush that a write error answers, then end()": {
@@ -428,16 +398,14 @@ const rows = {
       "'finish'",
       "'close'",
     ],
-    async run() {
-      const w = world({ write: i => (i === 0 ? "EIO" : undefined) });
+    answers: { write: i => (i === 0 ? "EIO" : undefined) },
+    async run(w) {
       const stream = w.stream({ fd: 99 });
       await w.settle();
       stream.write("abc");
       stream.flush(w.flushed("cb"));
       await w.settle();
       stream.end();
-      await w.settle();
-      return w.trace;
     },
   },
   "sync stream: each flush(cb) is answered, with no 'drain' listener": {
@@ -454,8 +422,7 @@ const rows = {
       "  fsync -> ok",
       "cb2(ok)",
     ],
-    async run() {
-      const w = world();
+    async run(w) {
       const stream = w.stream({ fd: 99, sync: true, minLength: 10 });
       stream.removeAllListeners("drain");
       await w.settle();
@@ -464,20 +431,25 @@ const rows = {
       await w.settle();
       stream.write("def");
       stream.flush(w.flushed("cb2"));
-      await w.settle();
-      return w.trace;
     },
   },
 };
 
-module.exports = { rows };
+async function traceOf(row) {
+  const w = world(row.answers);
+  await row.run(w);
+  await w.settle();
+  return w.trace;
+}
+
+module.exports = { rows, traceOf };
 
 if (require.main === module) {
   (async () => {
     const print = process.argv.includes("--print");
     const traces = {};
     for (const [name, row] of Object.entries(rows)) {
-      traces[name] = await row.run();
+      traces[name] = await traceOf(row);
       if (!print) assert.deepStrictEqual(traces[name], row.expected, name);
     }
     console.log(print ? JSON.stringify(traces, null, 2) : `${Object.keys(rows).length} rows equal their traces`);

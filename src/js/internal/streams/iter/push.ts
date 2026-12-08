@@ -16,6 +16,7 @@ const {
   convertChunks,
   getWriterSignal,
   parsePullArgs,
+  raceWithSignal,
   validateBatchEntry,
   validateBudget,
 } = require("internal/streams/iter/utils");
@@ -32,30 +33,6 @@ const consumerReturnErrors = new WeakSet();
 
 function isConsumerReturnError(error) {
   return consumerReturnErrors.has(error);
-}
-
-function raceEndWithSignal(promise, signal) {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.$reject(signal.reason);
-
-  const { promise: signaledPromise, resolve, reject } = Promise.withResolvers();
-  const onAbort = () => reject(signal.reason);
-
-  signal.addEventListener("abort", onAbort, {
-    __proto__: null,
-    once: true,
-  });
-  promise.$then(
-    value => {
-      signal.removeEventListener("abort", onAbort);
-      resolve(value);
-    },
-    reason => {
-      signal.removeEventListener("abort", onAbort);
-      reject(reason);
-    },
-  );
-  return signaledPromise;
 }
 
 // =============================================================================
@@ -121,10 +98,7 @@ class PushQueue {
   #bufferedBytes = 0;
 
   constructor(options: StreamOptions = { __proto__: null }) {
-    options = converters.PushStreamOptions(options, {
-      __proto__: null,
-      context: "options",
-    });
+    options = converters.PushStreamOptions(options);
     const { budget = kPushDefaultBudget, backpressure = "strict", signal } = options;
     validateBudget(budget);
     this.#budget = budget;
@@ -682,7 +656,7 @@ class PushWriter {
       return Promise.$reject(this.#queue.error);
     }
     if (result === -3) {
-      return raceEndWithSignal(this.#queue.getPendingEndPromise(), signal);
+      return raceWithSignal(this.#queue.getPendingEndPromise(), signal);
     }
     // >= 0: byte count (immediate close or idempotent)
     return Promise.$resolve(result);

@@ -1,22 +1,18 @@
 // Port of https://github.com/nodejs/node/blob/v26.12.1/lib/internal/vfs/providers/real.js
-const { ArrayPrototypePush, MathMin, Promise, StringPrototypeStartsWith } = require("internal/vfs/primordials");
+const { ArrayPrototypePush, MathMin, StringPrototypeStartsWith, setOwnProperty } = require("internal/node_primordials");
 
 const fs = require("node:fs");
 const path = require("node:path");
 const { VirtualProvider } = require("internal/vfs/provider");
 const { VirtualFileHandle } = require("internal/vfs/file_handle");
-const {
-  constants: { kWriteFileMaxChunkSize },
-  getOptions,
-  getValidatedPath,
-} = require("internal/vfs/util");
+const { getOptions } = require("internal/vfs/util");
 const { isIterable } = require("internal/streams/utils");
 const { isArrayBufferView } = require("node:util/types");
-const { setOwnProperty } = require("internal/vfs/util");
-const { parseFileMode, validateBoolean } = require("internal/vfs/util");
+const { getValidatedFsPath, parseFileMode, validateBoolean } = require("internal/validators");
 const { createEACCES, createEBADF, createENOENT } = require("internal/vfs/errors");
 
 const kReadFileUnknownBufferLength = 8192;
+const kWriteFileMaxChunkSize = 512 * 1024;
 
 function isCustomIterable(obj) {
   return isIterable(obj) && !isArrayBufferView(obj) && typeof obj !== "string";
@@ -28,13 +24,6 @@ function checkAborted(signal) {
   }
 }
 
-/**
- * A file handle that wraps a real file descriptor.
- */
-// TODO(mcollina): reuse FileHandle from internal/fs/promises for the async
-// methods instead of manually wrapping fs.read/write/fstat/ftruncate/close in
-// Promises. Blocked on a way to wrap an existing numeric fd in a FileHandle so
-// sync-opened handles can still share one underlying handle for async ops.
 class RealFileHandle extends VirtualFileHandle {
   #fd;
 
@@ -57,12 +46,6 @@ class RealFileHandle extends VirtualFileHandle {
     return this.#readFileResult(Buffer.concat(buffers, totalRead), totalRead, options);
   }
 
-  /**
-   * @param {string} path The VFS path
-   * @param {string} flags The open flags
-   * @param {number} mode The file mode
-   * @param {number} fd The real file descriptor
-   */
   constructor(path, flags, mode, fd) {
     super(path, flags, mode);
     this.#fd = fd;
@@ -277,47 +260,27 @@ class RealFileHandle extends VirtualFileHandle {
   }
 }
 
-/**
- * A provider that wraps a real filesystem directory.
- * Allows mounting a real directory at a different VFS path.
- */
 class RealFSProvider extends VirtualProvider {
   #rootPath;
 
-  /**
-   * @param {string} rootPath The real filesystem path to use as root
-   */
   constructor(rootPath) {
     super();
-    // Resolve to absolute path and normalize
-    this.#rootPath = path.resolve(getValidatedPath(rootPath, "rootPath"));
+    this.#rootPath = path.resolve(getValidatedFsPath(rootPath, "rootPath"));
     setOwnProperty(this, "readonly", false);
     setOwnProperty(this, "supportsSymlinks", true);
   }
 
-  /**
-   * Gets the root path of this provider.
-   * @returns {string}
-   */
   get rootPath() {
     return this.#rootPath;
   }
 
-  /**
-   * Resolves a VFS path to a real filesystem path.
-   * Ensures the path doesn't escape the root directory.
-   * @param {string} vfsPath The VFS path (relative to provider root)
-   * @returns {string} The real filesystem path
-   * @private
-   */
+  /** Resolves a VFS path to a real filesystem path. Ensures the path doesn't escape the root directory. */
   #resolvePath(vfsPath, followSymlinks = true) {
-    // Normalize the VFS path (remove leading slash, handle . and ..)
     let normalized = vfsPath;
     if (normalized.startsWith("/")) {
       normalized = normalized.slice(1);
     }
 
-    // Join with root and resolve
     const realPath = path.resolve(this.#rootPath, normalized);
 
     // Security check: ensure the resolved path is within rootPath
@@ -348,12 +311,6 @@ class RealFSProvider extends VirtualProvider {
     return realPath;
   }
 
-  /**
-   * Verifies that the deepest existing ancestor of a path is within rootPath.
-   * @param {string} realPath The real filesystem path
-   * @param {string} rootWithSep The rootPath with trailing separator
-   * @param {string} vfsPath The original VFS path (for error messages)
-   */
   #verifyAncestorInRoot(realPath, rootWithSep, vfsPath) {
     let current = path.dirname(realPath);
     while (current.length >= this.#rootPath.length) {

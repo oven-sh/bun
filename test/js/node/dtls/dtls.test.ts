@@ -1,14 +1,8 @@
 import { socketFaultInjection } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isIPv6, isWindows } from "harness";
+import { bunRun, isIPv6, isWindows } from "harness";
 import { join } from "node:path";
 import { cases } from "./dtls-fixture.mjs";
-
-async function run(args: string[], env: Record<string, string> = {}) {
-  await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env: { ...bunEnv, ...env }, stderr: "pipe" });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  return { stdout: stdout.trim(), stderr, exitCode };
-}
 
 describe.concurrent("node:dtls", () => {
   const names = Object.keys(cases)
@@ -18,11 +12,7 @@ describe.concurrent("node:dtls", () => {
   test.each(names)("%s", async name => {
     const fixture = join(import.meta.dir, "dtls-fixture.mjs");
     const flags = name.match(/^\[(.+)\]/)?.slice(1) ?? [];
-    expect(await run(["--experimental-dtls", "--no-warnings", ...flags, fixture, name])).toEqual({
-      stdout: "done",
-      stderr: "",
-      exitCode: 0,
-    });
+    expect(await bunRun(["--experimental-dtls", "--no-warnings", ...flags, fixture, name])).toSpawn("done");
   });
 });
 
@@ -46,12 +36,12 @@ describe.concurrent("--experimental-dtls", () => {
     ["in the execArgv of a worker", [], {}, inWorker(`execArgv: ["--experimental-dtls"]`), on],
     ["is left out of the execArgv of a worker", ["--experimental-dtls"], {}, inWorker("execArgv: []"), off],
   ])("%s", async (_, flags, env, script, expected) => {
-    const { stdout, exitCode } = await run([...flags, "--no-warnings", "-e", script], env);
+    const { stdout, exitCode } = await bunRun([...flags, "--no-warnings", "-e", script], env);
     expect({ stdout, exitCode }).toEqual({ stdout: expected, exitCode: 0 });
   });
 
   test("importing the module warns", async () => {
-    const { stderr, exitCode } = await run(["--experimental-dtls", "-e", `require("node:dtls")`]);
+    const { stderr, exitCode } = await bunRun(["--experimental-dtls", "-e", `require("node:dtls")`]);
     expect(stderr).toContain("ExperimentalWarning: dtls is an experimental feature");
     expect(exitCode).toBe(0);
   });

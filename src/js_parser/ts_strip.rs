@@ -2,7 +2,12 @@
 //! Port of https://github.com/nodejs/amaro/blob/main/deps/swc/crates/swc_ts_fast_strip/src/lib.rs —
 //! the parser records type-only spans (`P::ts_strip`); this module blanks them to whitespace.
 
+use bun_ast::{Loc, S, Stmt};
+
+use crate::Error;
 use crate::lexer::{Lexer, T};
+use crate::p::P;
+use crate::parser::{ParseStatementOptions, SkipTypeParameterResult, TypeParameterFlag};
 
 /// One token as the parser read it; mirrors
 /// swc's `TokenAndSpan` (exact boundaries + newline-before for ASI fixes).
@@ -100,7 +105,6 @@ pub struct Entry {
     pub hi: u32,
 }
 
-/// Spans recorded by the parser while `Features::ts_strip_mode` is on.
 #[derive(Default)]
 pub struct Recorder {
     pub entries: Vec<Entry>,
@@ -112,7 +116,7 @@ impl Recorder {
         self.entries.push(Entry { kind, lo, hi });
     }
 
-    fn forward_export(&mut self, export_lo: u32, stmt: &bun_ast::Stmt) {
+    fn forward_export(&mut self, export_lo: u32, stmt: &Stmt) {
         if matches!(stmt.data, bun_ast::StmtData::STypeScript(_))
             && let Some(last) = self.entries.last_mut()
             && matches!(last.kind, EntryKind::BlankStmt)
@@ -151,7 +155,7 @@ impl Strip<'_> {
 
     /// Index of the token at `pos`, or the nearest token before it.
     fn prev_token_index(&self, pos: u32) -> usize {
-        let idx = self.tokens.partition_point(|t| t.start < pos);
+        let idx = self.next_token_index(pos);
         match self.tokens.get(idx) {
             Some(t) if t.start == pos => idx,
             _ => idx.saturating_sub(1),
@@ -162,7 +166,7 @@ impl Strip<'_> {
     /// token that begins inside `[lo, hi)`, so trailing trivia (comments)
     /// after the construct survives.
     fn snap_hi(&self, lo: u32, hi: u32) -> u32 {
-        let idx = self.tokens.partition_point(|t| t.start < hi);
+        let idx = self.next_token_index(hi);
         if idx == 0 {
             return hi;
         }
@@ -483,29 +487,11 @@ pub fn apply(
                 | '\u{3000}' => continue,
                 // https://262.ecma-international.org/#sec-line-terminators
                 '\u{000A}' | '\u{000D}' | '\u{2028}' | '\u{2029}' => continue,
-                _ => match c.len_utf8() {
-                    1 => out[i] = 0x20,
-                    2 => {
-                        // No-Break Space U+00A0
-                        out[i] = 0xc2;
-                        out[i + 1] = 0xa0;
-                    }
-                    3 => {
-                        // En Space U+2002
-                        out[i] = 0xe2;
-                        out[i + 1] = 0x80;
-                        out[i + 2] = 0x82;
-                    }
-                    4 => {
-                        // Space + ZWNBSP U+FEFF (no 4-byte space exists)
-                        out[i] = 0x20;
-                        out[i + 1] = 0xef;
-                        out[i + 2] = 0xbb;
-                        out[i + 3] = 0xbf;
-                    }
-                    _ => unreachable!(),
-                },
+                _ => {}
             }
+            // There is no space of 4 bytes.
+            let space = [" ", "\u{00A0}", "\u{2002}", " \u{FEFF}"][c.len_utf8() - 1];
+            out[i..i + space.len()].copy_from_slice(space.as_bytes());
         }
     }
 
@@ -575,12 +561,7 @@ pub(crate) fn tokens_of(
     tokens
 }
 
-// ─── Parser-side recording helpers ───
-
-use crate::p::P;
-
 impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
-    /// Whether strip-mode span recording is enabled for this parse.
     #[inline]
     pub fn ts_strip_active(&self) -> bool {
         self.ts_strip.is_some()
@@ -600,7 +581,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         }
     }
 
-    /// Record a construct with an explicit span.
     #[inline]
     pub fn ts_strip_record_span(&mut self, kind: EntryKind, lo: u32, hi: u32) {
         if let Some(r) = &mut self.ts_strip {
@@ -610,7 +590,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
 
     /// Consumes the current token, which is blanked.
     #[inline]
-    pub(crate) fn ts_strip_blank_token(&mut self) -> Result<(), crate::Error> {
+    pub(crate) fn ts_strip_blank_token(&mut self) -> Result<(), Error> {
         let (lo, hi) = (self.lexer.start, self.lexer.end);
         self.lexer.next()?;
         if let Some(r) = &mut self.ts_strip {
@@ -637,23 +617,53 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             _ => return,
         };
         if bun_ast::op::TABLE.get_ptr_const(binary.op).level.lt(next) {
-            self.ts_strip_record_to_here(
-                EntryKind::Unsupported(UnsupportedKind::BinaryGrouping),
-                asserted.loc.start as u32,
-            );
+            self.ts_strip_reject(UnsupportedKind::BinaryGrouping, asserted.loc.start as u32);
         }
     }
 
-    /// `<T>(x)` was taken for the start of an arrow function, and is not one.
-    #[cold]
-    pub(crate) fn ts_strip_reject_cast(&mut self, lo: u32) {
-        self.ts_strip_record_to_here(EntryKind::Unsupported(UnsupportedKind::TypeAssertion), lo);
+    #[inline]
+    pub(crate) fn ts_strip_reject(&mut self, kind: UnsupportedKind, lo: u32) {
+        self.ts_strip_record_to_here(EntryKind::Unsupported(kind), lo);
+    }
+
+    #[inline]
+    pub(crate) fn ts_strip_blank_from(&mut self, lo: u32) {
+        self.ts_strip_record_to_here(EntryKind::Blank, lo);
+    }
+
+    /// For a statement that was parsed from `loc` to here and declares only types.
+    #[inline]
+    pub(crate) fn erased_stmt(&mut self, loc: Loc) -> Stmt {
+        self.ts_strip_record_to_here(EntryKind::BlankStmt, loc.start as u32);
+        self.s(S::TypeScript {}, loc)
+    }
+
+    #[inline]
+    pub(crate) fn erase_type_parameters(
+        &mut self,
+        flags: TypeParameterFlag,
+    ) -> Result<SkipTypeParameterResult, Error> {
+        let lo = self.lexer.start as u32;
+        let result = self.skip_type_script_type_parameters(flags)?;
+        self.ts_strip_blank_from(lo);
+        Ok(result)
+    }
+
+    #[inline]
+    pub(crate) fn parse_exported_stmt(
+        &mut self,
+        export_loc: Loc,
+        opts: &mut ParseStatementOptions<'a>,
+    ) -> Result<Stmt, Error> {
+        let stmt = self.parse_stmt(opts)?;
+        self.ts_strip_forward_export(export_loc.start as u32, &stmt);
+        Ok(stmt)
     }
 
     /// `export interface I {}` re-enters `parse_stmt`, so the erased span starts
     /// at the inner keyword; extend it to cover `export` (swc blanks the whole span).
     #[inline]
-    pub fn ts_strip_forward_export(&mut self, export_lo: u32, stmt: &bun_ast::Stmt) {
+    pub fn ts_strip_forward_export(&mut self, export_lo: u32, stmt: &Stmt) {
         if let Some(r) = &mut self.ts_strip {
             r.forward_export(export_lo, stmt);
         }

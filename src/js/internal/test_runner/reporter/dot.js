@@ -1,5 +1,5 @@
 // Ported from Node.js v26.12.1 lib/internal/test_runner/reporter/dot.js
-const { ArrayPrototypePush, MathMax } = require("internal/test_runner/primordials");
+const { ArrayPrototypePush, MathMax } = require("internal/node_primordials");
 const colors = require("internal/util/colors");
 const { getCoverageReport } = require("internal/test_runner/utils");
 const { formatTestReport, reporterColorMap, reporterUnicodeSymbolMap } = require("internal/test_runner/reporter/utils");
@@ -39,7 +39,7 @@ export default async function* dot(source) {
       yield `${color}${reporterUnicodeSymbolMap["test:diagnostic"]}${diagnostic.message}${colors.white}\n`;
     }
     if (coverage) {
-      yield getCoverageReport("", coverage.summary, reporterUnicodeSymbolMap["test:coverage"], colors.blue, true);
+      yield getCoverageReport("", coverage.summary, reporterUnicodeSymbolMap["test:coverage"], colors.blue);
     }
   }
   if (failedTests.length > 0) {

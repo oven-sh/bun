@@ -1341,16 +1341,6 @@ console.log("survived", require("./late.js"));`,
 
   // Each script prints the same under node v26.13.0 with the same flags.
   describe("getSourceMapsSupport() and setSourceMapsSupport()", () => {
-    async function run(flags, script) {
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), ...flags, "-e", script],
-        env: bunEnv,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      return { stdout: stdout.trim(), stderr, exitCode };
-    }
     const support = (enabled, nodeModules, generatedCode) => ({ enabled, nodeModules, generatedCode });
 
     test.each([
@@ -1369,17 +1359,15 @@ console.log("survived", require("./late.js"));`,
           }),
         );
       `;
-      expect(await run(flags, script)).toEqual({
-        stdout: JSON.stringify({
+      expect(await bunRun([...flags, "-e", script])).toSpawn(
+        JSON.stringify({
           support: initial,
           keys: ["enabled", "nodeModules", "generatedCode"],
           isFrozen: true,
           prototype: null,
           enabled: initial.enabled,
         }),
-        stderr: "",
-        exitCode: 0,
-      });
+      );
     });
 
     test("setSourceMapsSupport() sets all three, and an option that is left out is false", async () => {
@@ -1406,11 +1394,9 @@ console.log("survived", require("./late.js"));`,
         ${steps.map(([call]) => `seen.push([String(${call}), process.sourceMapsEnabled, getSourceMapsSupport()]);`).join("\n")}
         console.log(JSON.stringify(seen));
       `;
-      expect(await run([], script)).toEqual({
-        stdout: JSON.stringify(steps.map(([, after]) => ["undefined", after.enabled, after])),
-        stderr: "",
-        exitCode: 0,
-      });
+      expect(await bunRun(["-e", script])).toSpawn(
+        JSON.stringify(steps.map(([, after]) => ["undefined", after.enabled, after])),
+      );
     });
 
     test("getSourceMapsSupport() gives one object until the switch is set again", async () => {
@@ -1427,16 +1413,14 @@ console.log("survived", require("./late.js"));`,
         const afterProcessSetSourceMapsEnabled = getSourceMapsSupport() === second;
         console.log(JSON.stringify({ again, afterARefusedSet, afterASetToTheSameValues, afterProcessSetSourceMapsEnabled }));
       `;
-      expect(await run([], script)).toEqual({
-        stdout: JSON.stringify({
+      expect(await bunRun(["-e", script])).toSpawn(
+        JSON.stringify({
           again: true,
           afterARefusedSet: true,
           afterASetToTheSameValues: false,
           afterProcessSetSourceMapsEnabled: false,
         }),
-        stderr: "",
-        exitCode: 0,
-      });
+      );
     });
 
     test("setSourceMapsSupport() refuses what Node refuses and leaves the switch as it was", async () => {
@@ -1483,15 +1467,13 @@ console.log("survived", require("./late.js"));`,
           .join("\n")}
         console.log(JSON.stringify({ thrown, read, support: getSourceMapsSupport() }));
       `;
-      expect(await run(["--enable-source-maps"], script)).toEqual({
-        stdout: JSON.stringify({
+      expect(await bunRun(["--enable-source-maps", "-e", script])).toSpawn(
+        JSON.stringify({
           thrown: refused.map(([, message]) => ["TypeError", "ERR_INVALID_ARG_TYPE", message]),
           read: ["nodeModules", "generatedCode"],
           support: support(true, true, true),
         }),
-        stderr: "",
-        exitCode: 0,
-      });
+      );
     });
   });
 

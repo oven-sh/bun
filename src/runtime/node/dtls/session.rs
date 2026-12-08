@@ -356,20 +356,9 @@ impl Session {
     }
 
     fn emit(&self, event: Event, argument: JSValue) {
-        let Some(this_value) = self.this_value.get().try_get() else {
-            return;
-        };
-        let owner = js::owner_get_cached(this_value);
-        let (Some(dispatch), Some(owner)) = (js::dispatch_get_cached(this_value), owner) else {
-            return;
-        };
-        self.global().bun_vm().event_loop().run_callback(
-            self.script_context,
-            dispatch,
-            self.global(),
-            JSValue::UNDEFINED,
-            &[JSValue::js_number_from_int32(event as i32), owner, argument],
-        );
+        let this = self.this_value.get().try_get();
+        let target = this.and_then(|it| js::dispatch_get_cached(it).zip(js::owner_get_cached(it)));
+        event.emit(self.global(), self.script_context, target, argument);
     }
 
     fn emit_made(&self, event: Event, make: impl FnOnce(&JSGlobalObject) -> JsResult<JSValue>) {

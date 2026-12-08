@@ -2,12 +2,11 @@
 const {
   debuglog,
   emitExperimentalWarning,
-  exitCodes: { kGenericUserError },
+  kGenericUserError,
   exitWithFatalError,
   getOptionValue,
-  isUsingInspector,
   loadPreloadModules,
-  triggerUncaughtException,
+  reportUncaughtException,
 } = require("internal/test_runner/shims");
 
 function runTests() {
@@ -17,7 +16,7 @@ function runTests() {
   // Without isolation run() loads them, once the root test exists.
   if (options.isolation !== "none") loadPreloadModules();
 
-  if (isUsingInspector() && options.isolation === "process") {
+  if (require("internal/util/inspector").isUsingInspector() && options.isolation === "process") {
     process.emitWarning(
       "Using the inspector with --test forces running at a concurrency of 1. " +
         "Use the inspectPort option to run with concurrency",
@@ -45,7 +44,7 @@ function runBenchmarks() {
     .run(process.argv.slice(1))
     .$then(({ success }) => {
       if (!success) process.exitCode = kGenericUserError;
-    }, triggerUncaughtException);
+    }, reportUncaughtException);
 }
 
 try {

@@ -217,7 +217,6 @@ interface FalsyValueRejectionError extends Error {
 function callbackifyOnRejected(reason: unknown, cb: (reason: unknown) => void) {
   if (!reason) {
     const newReason: FalsyValueRejectionError = $ERR_FALSY_VALUE_REJECTION("Promise was rejected with falsy value");
-    Error.captureStackTrace(newReason, callbackifyOnRejected);
     newReason.reason = reason;
     Error.captureStackTrace(newReason, callbackifyOnRejected);
     reason = newReason;

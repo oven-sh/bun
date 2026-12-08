@@ -92,7 +92,6 @@ function getOptionsAsFlagsFromBinding() {
 }
 
 export default {
-  envSettings,
   types,
   getCLIOptionsInfo,
   getOptionNames,

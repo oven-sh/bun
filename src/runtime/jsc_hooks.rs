@@ -2985,13 +2985,9 @@ fn bind_own_source_map(
     source: &bun_ast::Source,
     url: bun_ast::Range,
 ) -> bun_jsc::resolved_source::OwnSourceMapBinding {
-    use bun_jsc::saved_source_map::{own_source_map_binding, watch_own_source_map};
     let support = jsc_vm.source_mappings.source_maps_support();
-    let binding = own_source_map_binding(source, url, support);
-    if let Some(watcher) = jsc_vm.bun_watcher.get() {
-        watch_own_source_map(watcher, source, url, binding);
-    }
-    binding
+    let watcher = jsc_vm.bun_watcher.get().as_deref().map(AsRef::as_ref);
+    bun_jsc::saved_source_map::own_source_map_binding(source, url, support, watcher)
 }
 
 /// Like `maybe_watch_file`, for a file the transpiler didn't open itself.

@@ -53104,6 +53104,10 @@
     "default": 600,
     "asan": 3000
   },
+  "cli/check/parenthesized-literals-in-a-cycle.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/patterns-in-loops.test.ts": {
     "default": 40,
     "asan": 410,

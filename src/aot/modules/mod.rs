@@ -13,6 +13,7 @@ mod kept_frames_tests;
 mod known_members;
 mod link_lookups;
 mod module_set;
+mod names_of_import_calls;
 mod names_of_mocks;
 mod namespace_members;
 mod order;
@@ -52,6 +53,7 @@ pub use graph::ModuleGraph;
 pub use instances::InstanceLayout;
 pub use interop::{ImportPhase, Interop, ModuleKind, RequireResult, SyntheticExportRule};
 pub(crate) use known_members::{KnownMemberValues, KnownObjects, Validity, is_enum};
+pub(crate) use names_of_import_calls::{calls_promise_all, find_method_of_promise};
 pub use plan::{Member, ModuleRef, Shape, Site, View};
 pub use reexport_paths::{PathStep, ReexportPath};
 pub use referents::{Library, LinkedProject, find_name_stored_as_module_exports};
@@ -784,6 +786,7 @@ fn bind_scanned_modules(
             evaluating_sites,
             unread_sites: imports.unread_sites,
             destructured_holders: imports.destructured_holders,
+            patterns_of_import_calls: imports.patterns_of_import_calls,
             holders: imports.holders,
             holders_by_call: OnceLock::new(),
             answer_members: imports.answer_members,

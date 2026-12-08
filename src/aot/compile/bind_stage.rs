@@ -1730,6 +1730,8 @@ impl Build<'_> {
                     admits_inspector: self.options.aot.admits_inspector,
                     isolates_code_from_disk: self.options.aot.isolates_code_from_disk,
                     mocks_any_module: contents.mocks_any_module || contents.stores_loader_functions,
+                    makes_executable: !self.options.load.runs_tests
+                        && !self.options.aot.runs_in_place,
                     files_started_by_runner: &files_started_by_runner,
                     files_with_kept_imports: &files_with_kept_imports,
                     starts_of_workers: &starts_of_workers,

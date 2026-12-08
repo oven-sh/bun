@@ -282,13 +282,11 @@ impl Tu {
             S_NOP | S_LABEL | S_JMP | S_SCOPE => true,
             S_RET2 => !self.names_table_of_labels(s.a) && !self.names_table_of_labels(s.b),
             S_IJMP => {
-                let (target, is_table) = (self.nd(s.a), |n| {
-                    self.nd(n).op == GADDR && self.names_table_of_labels(n)
-                });
-                let at = self.nd(target.a);
-                target.op == LOAD
-                    && (is_table(target.a)
-                        || (at.op == ADD && is_table(at.a) && !self.names_table_of_labels(at.b)))
+                let is_table = |n| self.nd(n).op == GADDR && self.names_table_of_labels(n);
+                let is_element =
+                    |at: &Node| at.op == ADD && is_table(at.a) && !self.names_table_of_labels(at.b);
+                let target = self.nd(s.a);
+                target.op == LOAD && (is_table(target.a) || is_element(self.nd(target.a)))
             }
             _ => !self.names_table_of_labels(s.a),
         })

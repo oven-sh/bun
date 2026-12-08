@@ -112,6 +112,8 @@ pub(crate) struct Stmt {
     pub(crate) b: u32,
     pub(crate) c: u32,
 }
+/// Of an evaluation. It puts an element of an initializer in its place.
+pub(crate) const INITIALIZES: u8 = 1;
 /// Of a label. What follows is called like a function, and uses the frame of the one in which it lies. In `extra` at `c`: a `Handler`.
 pub(crate) const BEGINS_HANDLER: u8 = 3;
 /// Of a label. No call returns to it.

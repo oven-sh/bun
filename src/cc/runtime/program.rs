@@ -46,6 +46,8 @@ impl<S: core::ops::Deref<Target: System> + Send + Sync> Host for HostOf<S> {
         support::resolve(&|name| self.0.symbol(name), name)
     }
     fn link_with(&self, library: &[u8], directories: &[&[u8]]) -> bool {
+        #[cfg(unix)]
+        let _kept = crate::loader::ErrorKept::begin();
         self.0.link_with(library, directories)
     }
 }

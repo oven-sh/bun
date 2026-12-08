@@ -122,6 +122,8 @@ pub(super) fn start(code: &Interface, arguments: Option<Arguments>) -> Vec<NapiM
     (AT_EXIT.lock()).extend(destructors.map(Handler::without_argument));
     #[cfg(windows)]
     os::add_callbacks_for_threads(&code.callbacks_for_threads);
+    #[cfg(unix)]
+    os::forget_error_of_loader();
     let outer = REGISTERED.take();
     let arguments = arguments.unwrap_or_else(os::no_arguments);
     for &constructor in &code.constructors {
@@ -199,6 +201,15 @@ mod os {
     pub(super) fn prepare(at_exit: extern "C" fn()) {
         // SAFETY: a function without parameters.
         unsafe { libc::atexit(at_exit) };
+    }
+
+    /// Bun has looked for symbols that may be missing.
+    pub(super) fn forget_error_of_loader() {
+        thread_local! { static IS_DONE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) }; }
+        if !IS_DONE.replace(true) {
+            // SAFETY: no parameters.
+            unsafe { libc::dlerror() };
+        }
     }
 
     pub(super) fn flush_streams() {

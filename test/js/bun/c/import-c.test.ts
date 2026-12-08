@@ -390,6 +390,22 @@ describe.skipIf(!isSupported).concurrent("import", () => {
     expect(stdout).toBe("abc");
     expect(exitCode).toBe(0);
   });
+
+  test.skipIf(isWindows)("dlerror() tells of what C has asked for", async () => {
+    const files = {
+      "a.c": `
+        #include <dlfcn.h>
+        void fail(void) { dlopen("./no-such-library", RTLD_NOW); }
+        int has_failed(void) { return dlerror() != 0; }`,
+      "add.c": add,
+      "index.js": `
+        const { fail, has_failed } = require("./a.c"), atFirst = has_failed();
+        fail();
+        require("./add.c");
+        console.log(atFirst, has_failed(), has_failed());`,
+    };
+    expect(await run(files, "index.js")).toMatchObject({ stdout: "0 1 0", stderr: "", exitCode: 0 });
+  });
 });
 
 describe.skipIf(!isSupported).concurrent("Node-API", () => {
@@ -1585,6 +1601,7 @@ describe.skipIf(!isSupported).concurrent("a crash", () => {
       #include <assert.h>
       #include <node_api.h>
       #include <stdio.h>
+      #include <stdlib.h>
       #include <string.h>
       #include "leaf.h"
       #ifndef _WIN32
@@ -1602,6 +1619,28 @@ describe.skipIf(!isSupported).concurrent("a crash", () => {
       int divides_more(void) { volatile __int128 a = 1, b = 0; return a / b + 1; }
       int count; __attribute__((noinline)) size_t passes_on(const char *s) { count++; return strlen(s); }
       int tails(void) { return passes_on((char *)8) + passes_on((char *)16); }
+      int scans(void) { return sscanf("1", "%d", (int *)8) + 1; }
+      static int order(const void *a, const void *b) { return *(volatile int *)8; }
+      int sorts(void) { int all[] = { 3, 1, 2 }; qsort(all, 3, sizeof *all, order); return *all; }
+      #ifdef __linux__
+      #include <pthread.h>
+      #include <signal.h>
+      #include <sys/mman.h>
+      #include <unistd.h>
+      static void handles(int number) { *(volatile int *)8; }
+      int signals(void) { signal(SIGALRM, handles); return raise(SIGALRM) + 1; }
+      int dl_iterate_phdr(int (*)(void *, size_t, void *), void *);
+      static _Atomic int is_held;
+      static int stays(void *library, size_t size, void *data) { for (is_held = 1;;) pause(); }
+      static void *holds_loader(void *unused) { dl_iterate_phdr(stays, 0); return 0; }
+      int is_locked_out(void) { pthread_t t; pthread_create(&t, 0, holds_loader, 0); while (!is_held); return measures() + 1; }
+      int calls_stranger(void) {
+        // push %rbp; mov $1, %ebp; call 1f; 1: push %rbp; mov %rsp, %rbp; sub $256, %rsp; mov 8, %eax
+        static const char code[] = "\\x55\\xbd\\1\\0\\0\\0\\xe8\\0\\0\\0\\0\\x55\\x48\\x89\\xe5\\x48\\x81\\xec\\0\\1\\0\\0\\x8b\\4\\x25\\10\\0\\0\\0";
+        char *page = mmap(0, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        return ((int (*)(void))(char *)memcpy(page + 64, code, sizeof code))() + 1;
+      }
+      #endif
       int jumps(void) { int (*volatile f)(void) = (void *)16; return f() + 1; }
       int misleads(napi_env env) { return napi_get_undefined((napi_env)64, (napi_value *)8) + 1; }
       int misleads_further(napi_env env) { return napi_throw_error(env, (char *)8, "message") + 1; }`,
@@ -1654,6 +1693,17 @@ describe.skipIf(!isSupported).concurrent("a crash", () => {
       ...(isArm64 ? [] : ["divides", "divides_more"]).map(it => [it, {}, [it + " (<dir>/lib.c)"]] as const),
       ["prints", {}, expect.arrayContaining(["prints (<dir>/lib.c)"])],
       ...(isWindows ? [] : [["asserts", {}, ["asserts (<dir>/lib.c)"]] as const]),
+      // There the library says nothing about its frames.
+      ...(isMusl && !isArm64
+        ? []
+        : ([
+            ["scans", {}, expect.arrayContaining(["scans (<dir>/lib.c)"])],
+            ["sorts", plain, ["order (<dir>/lib.c)", "sorts (<dir>/lib.c)"]],
+          ] as const)),
+      ...(isLinux ? [["is_locked_out", {}, expect.arrayContaining(["measures (<dir>/lib.c)"])] as const] : []),
+      ...(isLinux && !isMusl && !isArm64
+        ? [["signals", plain, ["handles (<dir>/lib.c)", "signals (<dir>/lib.c)"]] as const]
+        : []),
     ] as const)("%s %j", async (name, env, frames) => {
       const result = await crash([bunExe(), "index.js", name], env);
       expect(result).toMatchObject({ blames, frames });
@@ -1672,6 +1722,13 @@ describe.skipIf(!isSupported).concurrent("a crash", () => {
       expect(await crash([bunExe(), "index.js", "misleads_further"], { BUN_CRASH_REPORT_URL: "" })).toMatchObject({
         blames: "Bun has crashed. This indicates a bug in Bun, or in the C code that has called it.",
         frames: ["misleads_further (<dir>/lib.c)"],
+      });
+    });
+
+    test.skipIf(!isLinux || isArm64)("below code that says nothing about its frames", async () => {
+      expect(await crash([bunExe(), "index.js", "calls_stranger"], { BUN_CRASH_REPORT_URL: "" })).toMatchObject({
+        blames: "Bun has crashed. This indicates a bug in Bun, or in the C code that has called it.",
+        frames: ["calls_stranger (<dir>/lib.c)"],
       });
     });
 

@@ -43,6 +43,8 @@ mod compiled_frames;
 ))]
 mod fault_registers;
 mod stopped_builds;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod unwind_tables;
 pub use c_code::{CCode, report_crashes_in_c};
 pub use compiled_frames::{DecodedReport, ShortBuildId, keep_own_segments, report_compiled_frames};
 pub use stopped_builds::{BuildDescribers, DescribeBuild, report_stopped_builds};
@@ -747,6 +749,20 @@ mod draft {
     }
 
     impl TraceSeed<'_> {
+        pub(crate) fn callers_through_libraries(self, room: &mut [usize]) -> &[usize] {
+            match self {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                TraceSeed::FaultOnStack {
+                    behind_pc, fp, sp, ..
+                } => {
+                    let pc = behind_pc.wrapping_sub(1);
+                    let at = crate::unwind_tables::Registers { pc, sp, fp };
+                    crate::c_code::callers_through_libraries(at, room)
+                }
+                _ => &room[..0],
+            }
+        }
+
         /// The return address that the trace lacks where the function that has been called keeps no frame record.
         pub(crate) fn caller_without_record(self) -> Option<crate::c_code::Caller> {
             match self {

@@ -47,6 +47,13 @@ one: return 2;
 high: return 3;
 }
 
+NOINLINE long behind_many_variables(void) {
+  int a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p;
+  void *to = &&there;
+  goto *to;
+there: return 4;
+}
+
 static struct instruction program[] = { { (void *)0, 4 }, { (void *)1, 3 }, { (void *)0, 2 }, { (void *)2, 0 } };
 static u64 run_threaded(void) { return threaded(program, 0); }
 static u64 run_patched(void) { return patched((unsigned char[]){ 0, 1, 0, 2 }, 0); }
@@ -57,4 +64,5 @@ int main(void) {
   for (int i = 0; i < 2; i++) printf("%ld\n", through_table((unsigned char[]){ 0, 1, 0, 2, 3 }, 200000));
   threaded(program, 4); patched((unsigned char[]){ 2 }, 1);
   REPEAT(run_threaded); REPEAT(run_patched); REPEAT(run_relative); REPEAT(run_ranges);
+  printf("%ld\n", behind_many_variables());
 }

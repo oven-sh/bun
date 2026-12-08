@@ -71,11 +71,12 @@ impl MemoryAccessor {
         mem: -1,
     };
 
-    fn read(&mut self, address: usize, buf: &mut [u8]) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+    /// `None` if it cannot be asked.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn read_through_kernel(&mut self, address: usize, buf: &mut [u8]) -> Option<bool> {
         loop {
             match self.mem {
-                -2 => break,
+                -2 => return None,
                 -1 => {
                     // Not cached: after fork() a stale pid would target the wrong process.
                     let pid = crate::ffi::getpid();
@@ -92,10 +93,10 @@ impl MemoryAccessor {
                         libc::process_vm_readv(pid, &raw const local, 1, &raw const remote, 1, 0)
                     };
                     if bytes_read >= 0 {
-                        return bytes_read as usize == buf.len();
+                        return Some(bytes_read as usize == buf.len());
                     }
                     match crate::ffi::errno() {
-                        libc::EFAULT => return false,
+                        libc::EFAULT => return Some(false),
                         // EPERM (containers), ENOMEM, ENOSYS (qemu) → fall through to /proc/pid/mem
                         _ => {}
                     }
@@ -111,11 +112,7 @@ impl MemoryAccessor {
                     let fd = unsafe {
                         libc::open(path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC)
                     };
-                    if fd < 0 {
-                        self.mem = -2;
-                        break;
-                    }
-                    self.mem = fd;
+                    self.mem = if fd < 0 { -2 } else { fd };
                 }
                 fd => {
                     // SAFETY: fd is a valid open file descriptor; buf is writable.
@@ -127,9 +124,16 @@ impl MemoryAccessor {
                             address as libc::off_t,
                         )
                     };
-                    return n >= 0 && n as usize == buf.len();
+                    return Some(n >= 0 && n as usize == buf.len());
                 }
             }
+        }
+    }
+
+    fn read(&mut self, address: usize, buf: &mut [u8]) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(is_read) = self.read_through_kernel(address, buf) {
+            return is_read;
         }
         if !is_valid_memory(address) {
             return false;
@@ -344,6 +348,29 @@ fn is_behind_call(address: usize, mut load: impl FnMut(usize) -> Option<usize>) 
     let calls_through =
         |length: usize| bytes[8 - length] == OPCODE_OF_GROUP_5 && bytes[9 - length] >> 3 & 7 == 2;
     bytes[3] == OPCODE_OF_NEAR_CALL || [2, 3, 4, 6, 7].into_iter().any(calls_through)
+}
+
+/// No address makes it fault.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub struct DistrustedMemory(MemoryAccessor);
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl DistrustedMemory {
+    pub const INIT: Self = Self(MemoryAccessor::INIT);
+
+    pub fn read<'a>(&mut self, address: usize, into: &'a mut [u8]) -> Option<&'a [u8]> {
+        self.0.read_through_kernel(address, into)?.then_some(into)
+    }
+
+    pub fn word(&mut self, address: usize) -> Option<usize> {
+        let mut bytes = [0; 8];
+        self.read(address, &mut bytes)?;
+        Some(usize::from_le_bytes(bytes))
+    }
+
+    pub fn is_behind_call(&mut self, address: usize) -> bool {
+        address >= 8 && is_behind_call(address, |address| self.word(address))
+    }
 }
 
 /// Among so many bytes of the stack. `is_wanted` gets the words below it too.

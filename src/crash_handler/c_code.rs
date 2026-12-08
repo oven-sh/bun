@@ -5,6 +5,8 @@ use std::sync::OnceLock;
 
 use crate::compiled_frames::{describe_or_end_process, is_own_code, keep_own_segments};
 use crate::draft::TraceSeed;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use crate::unwind_tables::{Registers, Unwinder};
 
 type Write<'a> = &'a mut dyn FnMut(&[u8]);
 
@@ -45,36 +47,75 @@ pub(crate) struct Caller {
     pub(crate) is_a_guess: bool,
 }
 
-/// In C or in Bun. Where `fp` holds something else than the address of a frame record, a few pages are searched.
+/// In C or in Bun. Where no frame record leads there, a few pages are searched.
 #[cfg(all(unix, target_arch = "x86_64"))]
 pub(crate) fn caller_below_record(pc: usize, sp: usize, fp: usize) -> Option<Caller> {
+    use bun_core::debug::{StackIterator, lowest_return_address};
     const BYTES_OF_LEAF: usize = 64;
     const BYTES_OF_FUNCTION: usize = 4 << 10;
     const BYTES_SEARCHED: usize = 16 << 10;
-    let lowest = |most: usize, is_a_guess, is_wanted: &dyn Fn(usize, &[usize]) -> bool| {
-        let bytes = fp.wrapping_sub(sp).min(most);
-        bun_core::debug::lowest_return_address(sp, bytes, is_wanted).map(|return_address| Caller {
+    let mut records = StackIterator::init(fp);
+    let below_record = core::iter::from_fn(|| Some((records.fp.wrapping_sub(sp), records.next()?)))
+        .take_while(|it| it.0 < BYTES_SEARCHED)
+        .find(|it| cfg!(target_os = "macos") || is_known(it.1))
+        .map_or(BYTES_SEARCHED, |it| it.0);
+    let lowest = |most: usize, is_wanted: &dyn Fn(usize, &[usize]) -> bool| {
+        lowest_return_address(sp, below_record.min(most), is_wanted)
+    };
+    let caller = |is_a_guess| {
+        move |return_address| Caller {
             return_address,
             is_a_guess,
-        })
+        }
     };
     // Only there can any address be read without harm.
     let is_looked_at = |it, _: &_| (cfg!(target_os = "linux") && it >= 8) || is_known(it);
-    let of_leaf =
-        lowest(BYTES_OF_LEAF, false, &is_looked_at).filter(|it| is_known(it.return_address));
-    if of_leaf.is_some() || is_own_code(pc) {
-        return of_leaf;
-    }
+    let of_leaf = lowest(BYTES_OF_LEAF, &is_looked_at).filter(|&it| is_known(it));
     let awaits_result = |it: usize, below: &[usize]| {
         let target = is_known(it).then(|| target_of_call(it)).flatten();
         target.filter(|&it| !is_c_code(it)).is_some_and(|target| {
-            (below.iter().chain([&pc]))
-                .any(|place| (1..BYTES_OF_FUNCTION).contains(&place.wrapping_sub(target)))
+            (below.iter().chain([&pc])).any(|place| place.wrapping_sub(target) < BYTES_OF_FUNCTION)
         })
     };
-    lowest(BYTES_SEARCHED, false, &awaits_result)
-        .filter(|it| is_c_code(it.return_address))
-        .or_else(|| lowest(BYTES_SEARCHED, true, &|it, _| is_c_code(it)))
+    if is_own_code(pc)
+        || lowest(8, &|it, _| is_known(it)).is_some()
+        || of_leaf.is_some_and(|it| awaits_result(it, &[]))
+    {
+        return of_leaf.map(caller(false));
+    }
+    let likely = [
+        lowest(BYTES_SEARCHED, &|it, _| awaits_result(it, &[])),
+        of_leaf,
+        lowest(BYTES_SEARCHED, &awaits_result),
+    ];
+    (likely.into_iter().flatten().find(|&it| is_c_code(it)))
+        .map(caller(false))
+        .or_else(|| lowest(BYTES_SEARCHED, &|it, _| is_c_code(it)).map(caller(true)))
+        .or_else(|| of_leaf.map(caller(false)))
+}
+
+/// Those in C or in Bun. None if the frames between `at` and the first of them have no tables.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub(crate) fn callers_through_libraries(mut at: Registers, out: &mut [usize]) -> &[usize] {
+    const MOST_FRAMES: usize = 1 << 10;
+    let (mut unwinder, mut count, mut has_met_one) = (Unwinder::INIT, 0, false);
+    for _ in 0..MOST_FRAMES {
+        let caller = match is_known(at.pc) {
+            true => unwinder.caller_by_record(at),
+            false => (unwinder.caller_by_table(at))
+                .or_else(|| has_met_one.then(|| unwinder.caller_by_record(at))?),
+        };
+        has_met_one |= is_known(at.pc);
+        let Some(caller) = caller.filter(|_| count < out.len()) else {
+            break;
+        };
+        at = caller;
+        if is_known(at.pc) {
+            out[count] = at.pc + 1;
+            count += 1;
+        }
+    }
+    &out[..count]
 }
 
 /// The frames of a trace that are in C, from the innermost on.
@@ -92,12 +133,15 @@ impl Frames {
         let (Some(known), [pc, callers @ ..]) = (KNOWN.get(), trace) else {
             return it;
         };
+        let mut room = [0; 20];
+        let exact = seed.callers_through_libraries(&mut room);
+        let callers = if exact.is_empty() { callers } else { exact };
         // A call may be the last instruction of a function.
         let recorded = callers.iter().map(|it| it.wrapping_sub(1));
         let called_by_record = (recorded.clone().find(|&it| is_known(it)))
             .filter(|&it| is_c_code(it) && !is_known(*pc))
             .and_then(|it| target_of_call(it + 1));
-        let missed = (!is_c_code(*pc))
+        let missed = (!is_c_code(*pc) && (exact.is_empty() || is_known(*pc)))
             .then(|| seed.caller_without_record())
             .flatten()
             .filter(|it| !it.is_a_guess || called_by_record.is_none_or(is_c_code));

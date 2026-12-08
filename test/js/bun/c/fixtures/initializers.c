@@ -35,6 +35,19 @@ static int scopes(void) {
 }
 void declared(int k, int a[1 + k]);
 
+#define NOTHING for (;;) break;
+static int behind_many_labels(void) {
+  NOTHING NOTHING NOTHING NOTHING NOTHING NOTHING NOTHING NOTHING NOTHING NOTHING NOTHING NOTHING
+  struct { int a, b, c; } it = { ({ NOTHING 6; }) };
+  return it.a + it.c;
+}
+
+static int stores_of_its_own(int never) {
+  struct { int a, b, c; } small = { ({ small.b = 5; int seen = small.b; small.b = 0; seen + small.b; }) };
+  struct { int v[14], last; } large = { { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14 }, ({ if (never) large.v[0] = 77; 3; }) };
+  return small.a * 100 + small.b * 10 + large.v[0];
+}
+
 int main(void) {
   printf("%d %d %s %c%d%c %d\n", without_braces.bytes[0], without_braces.bytes[1], again.bytes, unordered.bytes[0],
          unordered.bytes[1], unordered.bytes[2], behind);
@@ -52,4 +65,5 @@ int main(void) {
   (void)sizeof(int (*)[++i]), (void)_Alignof(int[++i]), (void)sizeof(int[++i]);
   printf("%d %d %d %d\n", i, j, k, (int)sizeof *q);
   printf("%d %d %d\n", outlives(48), scopes(), ({ __label__ here; here: &&here; }) != 0);
+  printf("%d %d\n", behind_many_labels(), stores_of_its_own(0));
 }

@@ -224,7 +224,11 @@ impl Tu {
                 d.constants += (e.k == E_RV && self.is_const(e.n)) as u32;
             }
             let s = self.assign(l, e)?;
+            let at = self.ir.stmts.n();
             self.discard(s)?;
+            if self.ir.stmts.n() == at + 1 {
+                self.ir.stmts[at].x = INITIALIZES;
+            }
             return Ok(0);
         }
         let p = d.at + off as u32;
@@ -695,8 +699,11 @@ impl Tu {
         if !d.revisits && base.op == LADDR {
             for i in slot + 1..self.ir.stmts.n() {
                 let s = self.ir.stmts[i];
+                if (s.op, s.x) != (S_EVAL, INITIALIZES) {
+                    continue;
+                }
                 let n = *self.nd(s.a);
-                if s.op != S_EVAL || n.op != STORE || n.fl & F_VOL != 0 || !self.is_const(n.b) {
+                if n.op != STORE || n.fl & F_VOL != 0 || !self.is_const(n.b) {
                     continue;
                 }
                 let a = *self.nd(n.a);

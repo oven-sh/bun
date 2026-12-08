@@ -71,7 +71,10 @@ const textsOfLibraries: Record<string, string[]> = {
   ],
   "the compiler of regular expressions": ["back reference of subpattern #", "<unicode non-word ignore case>"],
   SQLite: ["malformed database schema", "unable to open database file", "SQLite format 3"],
-  "the C compiler": ["too many levels of pointers in one declarator", "called object is not a function"],
+  "the C compiler": [
+    "too many levels of pointers in one declarator",
+    "jump into the scope of an array of variable length",
+  ],
   "lol-html": ["The selector is empty", "Unexpected token in selector"],
 };
 const linkedLibraries = Object.keys(textsOfLibraries).filter(library => !(isMacOS && library === "SQLite"));

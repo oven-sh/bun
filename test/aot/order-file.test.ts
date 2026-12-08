@@ -455,8 +455,8 @@ test.skipIf(!isSupported)(
         .split("\n")
         .filter(line => line.startsWith("F "))
         .map(line => line.split(" ").at(-1));
-    expect(namesIn("plain")).toContain("helper");
-    expect(namesIn("minified")).not.toContain("helper");
+    expect(namesIn("plain")).toContain("work");
+    expect(namesIn("minified")).not.toContain("work");
     for (const flags of [["--minify"], ["--minify", "--obfuscate"]]) {
       const start = async (order: string) =>
         codeOfStart((await build(String(dir), "program", order, flags)).executable).size;

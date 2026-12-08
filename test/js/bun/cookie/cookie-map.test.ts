@@ -150,32 +150,70 @@ describe("Bun.Cookie and Bun.CookieMap", () => {
     expect(cookie.expires).toEqual(new Date("Thu, 02 Jan 2031 00:00:00 GMT"));
   });
 
-  // RFC 6265bis records a Domain (5.6.3), Path (5.6.4) or SameSite (5.6.7) attribute whatever
-  // its value is, and the storage model (5.7) reads the last one of each.
-  describe("Cookie.parse takes the last Domain, Path and SameSite, usable or not", () => {
+  // RFC 6265bis 5.6 and 5.7: of a repeated Domain, Path or SameSite, the last one whose value is
+  // at most 1024 octets counts.
+  describe("Cookie.parse takes the last Domain, Path and SameSite", () => {
     type Parsed = { domain: string | null; path: string; sameSite: Bun.CookieSameSite };
     // What a line with none of the three attributes parses to.
     const unset: Parsed = { domain: null, path: "/", sameSite: "lax" };
+    const parse = (line: string): Parsed => {
+      const { domain, path, sameSite } = Bun.Cookie.parse(line);
+      return { domain: domain ?? null, path, sameSite };
+    };
 
+    // An empty, relative or unknown value counts, and selects the default.
     test.each<[string, Parsed]>([
-      // An empty Domain makes the cookie host-only.
+      // WPT cookies/attributes/resources/domain-child.sub.html: "Empty domain treated as host cookie 2"
       ["a=b; Domain=example.com; Domain=", unset],
       ["a=b; Domain=example.com; Domain", unset],
       ["a=b; Domain=; Domain=example.com", { ...unset, domain: "example.com" }],
-      // An empty or relative Path selects the default-path.
+      // WPT cookies/attributes/path.html: "Return cookie for bare path= (after mismatched path)"
       ["a=b; Path=/first; Path=", unset],
       ["a=b; Path=/first; Path", unset],
       ["a=b; Path=/first; Path=relative", unset],
       ["a=b; Path=; Path=/second", { ...unset, path: "/second" }],
-      // An unknown or empty SameSite selects the default enforcement.
       ["a=b; SameSite=Strict; SameSite=Whatever", unset],
       ["a=b; SameSite=Strict; SameSite=", unset],
       ["a=b; SameSite=Strict; SameSite", unset],
       ["a=b; Secure; SameSite=None; SameSite=Whatever", unset],
       ["a=b; SameSite=Whatever; SameSite=Strict", { ...unset, sameSite: "strict" }],
     ])("%j", (line, expected) => {
-      const { domain, path, sameSite } = Bun.Cookie.parse(line);
-      expect({ domain: domain ?? null, path, sameSite }).toEqual(expected);
+      expect(parse(line)).toEqual(expected);
+    });
+
+    // A value over 1024 characters does not count: it neither replaces an earlier value nor
+    // selects the default. WPT cookies/size/attributes.www.sub.html: "Too long path attribute
+    // (>1024 bytes) is ignored; previous valid path wins."
+    const x = (length: number) => Buffer.alloc(length, "x").toString();
+    test.each<[string, string, Parsed]>([
+      ["Path=/first; Path=<1024 x>", `a=b; Path=/first; Path=${x(1024)}`, unset],
+      ["Path=/first; Path=<1025 x>", `a=b; Path=/first; Path=${x(1025)}`, { ...unset, path: "/first" }],
+      ["Path=/first; Path=/<1023 x>", `a=b; Path=/first; Path=/${x(1023)}`, { ...unset, path: `/${x(1023)}` }],
+      ["Path=/first; Path=/<1024 x>", `a=b; Path=/first; Path=/${x(1024)}`, { ...unset, path: "/first" }],
+      ["Path=/<1024 x>", `a=b; Path=/${x(1024)}`, unset],
+      ["SameSite=Strict; SameSite=<1024 x>", `a=b; SameSite=Strict; SameSite=${x(1024)}`, unset],
+      [
+        "SameSite=Strict; SameSite=<1025 x>",
+        `a=b; SameSite=Strict; SameSite=${x(1025)}`,
+        { ...unset, sameSite: "strict" },
+      ],
+      [
+        "Secure; SameSite=None; SameSite=<1025 x>",
+        `a=b; Secure; SameSite=None; SameSite=${x(1025)}`,
+        { ...unset, sameSite: "none" },
+      ],
+      [
+        "Domain=example.com; Domain=<1024 x>",
+        `a=b; Domain=example.com; Domain=${x(1024)}`,
+        { ...unset, domain: x(1024) },
+      ],
+      [
+        "Domain=example.com; Domain=<1025 x>",
+        `a=b; Domain=example.com; Domain=${x(1025)}`,
+        { ...unset, domain: "example.com" },
+      ],
+    ])("%s", (_label, line, expected) => {
+      expect(parse(line)).toEqual(expected);
     });
   });
 

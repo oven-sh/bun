@@ -104,12 +104,15 @@ ExceptionOr<Ref<Cookie>> Cookie::parse(StringView cookieString)
                 attributeValue = emptyString();
             }
 
+            if (attributeValue.length() > maxAttributeValueLength)
+                continue;
+
             // RFC 6265 5.2: each attribute is recorded independently, last occurrence wins.
             // Max-Age's precedence over Expires (5.3) governs the computed expiry time, so it
             // must not drop the Expires attribute, and must not depend on attribute order.
-            // RFC 6265bis 5.6 records every Domain, Path and SameSite, so one with an unusable
-            // value still replaces an earlier one and selects the default. Only an unparseable
-            // Expires or Max-Age is ignored.
+            // RFC 6265bis 5.6 records a Domain, Path or SameSite even when its value is empty,
+            // relative or unknown, so it replaces an earlier one and selects the default. An
+            // unparseable Expires or Max-Age is ignored instead.
             if (attributeName == "domain"_s) {
                 if (!attributeValue.isEmpty()) {
                     domain = attributeValue.convertToASCIILowercase();

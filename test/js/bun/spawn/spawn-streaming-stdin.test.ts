@@ -1,11 +1,10 @@
 import { spawn } from "bun";
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, dumpStats, expectMaxObjectTypeCount, getMaxFD, isASAN } from "harness";
+import { bunEnv, bunExe, dumpStats, expectMaxObjectTypeCount, getMaxFD } from "harness";
 import { join } from "path";
 
 const N = 50;
 const concurrency = 16;
-const delay = isASAN ? 500 : 150;
 
 test("spawn can write to stdin multiple chunks", async () => {
   const interval = setInterval(dumpStats, 1000).unref();
@@ -25,12 +24,14 @@ test("spawn can write to stdin multiple chunks", async () => {
           env: { ...bunEnv },
         });
 
+        let echoed = Promise.withResolvers<void>();
         const prom2 = (async function () {
           let inCounter = 0;
           while (true) {
             proc.stdin!.write("Wrote to stdin!\n");
             await proc.stdin!.flush();
-            await Bun.sleep(delay);
+            await Promise.race([echoed.promise, proc.exited]);
+            echoed = Promise.withResolvers();
 
             if (inCounter++ === 6) break;
           }
@@ -44,6 +45,7 @@ test("spawn can write to stdin multiple chunks", async () => {
           try {
             for await (var chunk of proc.stdout) {
               chunks.push(chunk);
+              echoed.resolve();
             }
           } catch (e: any) {
             console.log(e.stack);

@@ -13,7 +13,7 @@ async function nodeRun(callback, clients = 1) {
   const server = net.createServer({ allowHalfOpen: true }, socket => {
     // Listen for data from the client
     socket.on("data", data => {
-      console.log(data.toString());
+      process.stdout.write(data);
     });
 
     socket.on("end", () => {
@@ -69,14 +69,14 @@ async function doHalfOpenRequest(port, allowHalfOpen) {
   const { promise, resolve, reject } = Promise.withResolvers();
 
   const client = net.connect({ host: "127.0.0.1", port, allowHalfOpen }, () => {
-    client.write("Hello, World");
+    client.write("Hello, World\n");
   });
   client.on("error", reject);
   client.on("close", resolve);
   client.on("end", () => {
     // delay the write response
     setTimeout(() => {
-      client.write("Write after end");
+      client.write("Write after end\n");
       client.end();
     }, 10);
   });

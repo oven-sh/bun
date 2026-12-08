@@ -19,41 +19,46 @@ import { join } from "path";
 
 const { parseLockfile } = install_test_helpers;
 
+// Goes on only when both scripts have started.
+const meet = (name: string) => `
+  await Bun.write("../${name}.started", "");
+  const both = () => ["x", "y"].every(name => require("fs").existsSync("../" + name + ".started"));
+  for (const deadline = Date.now() + 20_000; !both() && Date.now() < deadline; ) await Bun.sleep(5);
+  console.log("${name}", both() ? "met the other" : "was alone");
+`;
+
 const cwd_root = tempDirWithFiles("testworkspace", {
   packages: {
     pkga: {
       "index.js": "console.log('pkga');",
-      "sleep.js":
-        "for (let i = 0; i < 3; i++) { await new Promise(resolve => setTimeout(resolve, 100)); console.log('x'); }",
+      "meet.js": meet("x"),
       "package.json": JSON.stringify({
         name: "pkga",
         scripts: {
           present: "echo scripta",
-          long: `${bunExe()} run sleep.js`,
+          long: `${bunExe()} run meet.js`,
         },
       }),
     },
     scoped: {
       "index.js": "console.log('pkga');",
-      "sleep.js":
-        "for (let i = 0; i < 3; i++) { await new Promise(resolve => setTimeout(resolve, 100)); console.log('x'); }",
+      "meet.js": meet("x"),
       "package.json": JSON.stringify({
         name: "@scoped/scoped",
         scripts: {
           present: "echo scriptd",
-          long: `${bunExe()} run sleep.js`,
+          long: `${bunExe()} run meet.js`,
         },
       }),
     },
     pkgb: {
       "index.js": "console.log('pkgb');",
-      "sleep.js":
-        "for (let i = 0; i < 3; i++) { await new Promise(resolve => setTimeout(resolve, 100)); console.log('y'); }",
+      "meet.js": meet("y"),
       "package.json": JSON.stringify({
         name: "pkgb",
         scripts: {
           present: "echo scriptb",
-          long: `${bunExe()} run sleep.js`,
+          long: `${bunExe()} run meet.js`,
         },
       }),
     },
@@ -300,7 +305,7 @@ describe("bun", () => {
     runInCwdSuccess({
       cwd: cwd_root,
       pattern: "pkg*",
-      target_pattern: [/x[\s\S]*y[\s\S]*x/],
+      target_pattern: [/x met the other/, /y met the other/],
       antipattern: [/scripta/, /scriptb/, /scriptc/],
       command: ["long"],
     });

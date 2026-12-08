@@ -6,7 +6,7 @@ use crate::cli::Options;
 use crate::embedded::Framework;
 use crate::lint::{Context, Fixes};
 use crate::paths::{self, Style};
-use crate::run::{Environment, Pool, Timing};
+use crate::run::{Environment, Pool, Realms, Timing};
 use crate::typed::{self, Typed};
 use bun_lint::context::Severity;
 use bun_lint::js_plugin;
@@ -137,12 +137,11 @@ impl Host for Tester<'_> {
                     path: case.path,
                     config: &config,
                     text: Some(case.code.to_vec()),
+                    size: case.code.len() as u64,
                 };
-                Some(
-                    typed::lint(&context, &environment, &[file], &|_| ())
-                        .pop()??
-                        .messages,
-                )
+                let realms = Realms::default();
+                let linted = typed::lint(&context, &environment, &[file], &realms, &|_| ());
+                Some(linted.into_iter().next()?.ok()?.messages)
             }
         }
     }

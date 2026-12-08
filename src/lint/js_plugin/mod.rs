@@ -40,7 +40,7 @@ pub use engine::{
     is_same_for_all_files, realms_for, rules_in_message,
 };
 pub use eslint::{Configuration, EslintFailure, Linted, Text};
-pub use host::{Failure, Host, Loading, ParseAgain, Report, Suggested, ThrownAt};
+pub use host::{Failure, Host, Loading, ParseAgain, Report, RunKey, Suggested, ThrownAt};
 pub use prettier::Unformatted;
 pub use processor::{Block, Processor, Route, read_messages, write_messages};
 pub(crate) use rules::has_non_json_value;

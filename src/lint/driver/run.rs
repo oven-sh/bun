@@ -19,10 +19,11 @@ use bun_lint::formats::Reason;
 use bun_lint::js_plugin::{Engine, HEAVY, Host, Loading, Route, Work, realms_for};
 use bun_lint::language::Parser;
 use bun_lint::linter::{
-    FileConfig, LintMessage, Registry, ResolvedConfig, RuleId, formatting_rule, is_parse_error,
+    FileConfig, JsDone, LintMessage, Registry, ResolvedConfig, RuleId, formatting_rule,
+    is_parse_error,
 };
 use bun_sema::resolve::ScriptKind;
-use bun_sema::util::FxHashSet;
+use bun_sema::util::{FxHashMap, FxHashSet};
 use bun_threading::Guarded;
 use std::io::Write;
 use std::num::NonZeroUsize;
@@ -213,12 +214,25 @@ enum Needs {
     Program,
 }
 
-/// The files that are linted without types, as a work queue for the threads that have a VM.
-struct Files<'f> {
-    heavy: &'f [&'f Target],
+/// What decides how the files of a run that need a VM are shared out among the VMs.
+#[derive(Copy, Clone, Default)]
+pub(crate) struct Realms {
+    /// The total size of those files, without the [`HEAVY`] ones.
+    pub(crate) size: u64,
+    /// `--threads`
+    pub(crate) threads: usize,
+    /// [`Host::expect_rules`]
+    pub(crate) has_memory_to_spare: bool,
+    /// `--fix` or `--fix-dry-run`
+    pub(crate) fixes: bool,
+}
+
+/// Files as a work queue for the threads that have a VM.
+pub(crate) struct Files<'f, T> {
+    heavy: &'f [T],
     /// Files that need a VM, largest first.
-    with_engine: &'f [&'f Target],
-    plain: &'f [&'f Target],
+    with_engine: &'f [T],
+    plain: &'f [T],
     next_heavy: AtomicUsize,
     /// `handed_out` counts the `with_engine` files handed out so far. `ends` counts how many of them came from the
     /// start and how many from the end.
@@ -226,24 +240,76 @@ struct Files<'f> {
     ends: [AtomicUsize; 2],
     next_plain: AtomicUsize,
     realms_with_helpers: std::ops::Range<usize>,
-    lint: &'f (dyn Fn(&Target) + Sync),
+    lint: &'f (dyn Fn(T) + Sync),
 }
 
-impl Files<'_> {
+impl<'f, T: Copy + Sync> Files<'f, T> {
+    /// `with_engine` are the files that need a VM: first `programs` files that take one's whole memory, then the other
+    /// files of at least [`HEAVY`] bytes, which end before `heavy`, then the rest. Each of the three parts is sorted
+    /// largest first. `are_linted_once` is false if the rules may run more than once on one of them. `plain` are the
+    /// files that don't need a VM. `lint` is called with each file.
+    pub(crate) fn new(
+        host: &Host,
+        realms: &Realms,
+        with_engine: &'f [T],
+        (programs, heavy): (usize, usize),
+        size_of: impl Fn(T) -> u64,
+        are_linted_once: bool,
+        plain: &'f [T],
+        lint: &'f (dyn Fn(T) + Sync),
+    ) -> Files<'f, T> {
+        let Realms { size, threads, .. } = *realms;
+        let count = realms_for(size, threads);
+        let sharing = count.min(host.realms_that_fit());
+        let has_memory_to_spare = realms.has_memory_to_spare;
+        let with_extra = count + usize::from(heavy > 0) + usize::from(has_memory_to_spare);
+        // They take a few megabytes.
+        let can_have_helpers = (has_memory_to_spare || size >= 1 << 20)
+            && count < 5
+            && 3 * with_extra <= threads
+            && !realms.fixes
+            && are_linted_once;
+        // Two such files at once would take more.
+        let has_huge = with_engine.first().is_some_and(|&it| size_of(it) >= 1 << 20);
+        let for_one = with_engine.get(programs..heavy).unwrap_or_default();
+        let sizes = for_one.iter().map(|&it| size_of(it));
+        let for_one = programs + count_for_one_realm(sizes, size, sharing);
+        let (heavy, with_engine) = (with_engine.split_at_checked(for_one)).unwrap_or((with_engine, &[]));
+        Files {
+            heavy,
+            with_engine,
+            plain,
+            next_heavy: AtomicUsize::new(0),
+            handed_out: AtomicUsize::new(0),
+            ends: Default::default(),
+            next_plain: AtomicUsize::new(0),
+            realms_with_helpers: match can_have_helpers {
+                true => usize::from(has_huge)..with_extra,
+                false => 0..0,
+            },
+            lint,
+        }
+    }
+
+    /// True if no file needs a VM.
+    fn are_all_plain(&self) -> bool {
+        self.heavy.is_empty() && self.with_engine.is_empty()
+    }
+
     fn lint_plain(&self) -> bool {
         let next = (self.plain).get(self.next_plain.fetch_add(1, Ordering::Relaxed));
-        next.map(|target| (self.lint)(target)).is_some()
+        next.map(|&file| (self.lint)(file)).is_some()
     }
 }
 
-impl Work for Files<'_> {
+impl<T: Copy + Sync> Work for Files<'_, T> {
     fn has_heavy(&self) -> bool {
         self.next_heavy.load(Ordering::Relaxed) < self.heavy.len()
     }
 
     fn heavy(&self) -> bool {
         let next = (self.heavy).get(self.next_heavy.fetch_add(1, Ordering::Relaxed));
-        next.map(|target| (self.lint)(target)).is_some()
+        next.map(|&file| (self.lint)(file)).is_some()
     }
 
     fn light(&self, realm: usize) -> bool {
@@ -257,8 +323,8 @@ impl Work for Files<'_> {
             0 => Some(first.fetch_add(1, Ordering::Relaxed)),
             _ => (self.with_engine.len() - 1).checked_sub(last.fetch_add(1, Ordering::Relaxed)),
         };
-        if let Some(target) = at.and_then(|at| self.with_engine.get(at)) {
-            (self.lint)(target);
+        if let Some(&file) = at.and_then(|at| self.with_engine.get(at)) {
+            (self.lint)(file);
         }
         true
     }
@@ -302,19 +368,24 @@ fn needs(target: &Target) -> Needs {
     }
 }
 
-/// How many of the `heavy` files, largest first, go to the first realm. With many realms it would still be busy with them long
-/// after the others have linted their `light` bytes, so it gets its share of the work, and the rest is linted like other files.
-fn count_for_one_realm(heavy: &[&Target], light: u64, realms: usize) -> usize {
+/// How many of the heavy files, whose sizes are `heavy`, largest first, go to the first realm. With many realms it would still
+/// be busy with them long after the others have linted their `light` bytes, so it gets its share of the work, and the rest is
+/// linted like other files.
+fn count_for_one_realm(
+    heavy: impl Iterator<Item = u64> + Clone,
+    light: u64,
+    realms: usize,
+) -> usize {
     if realms < 5 {
-        return heavy.len();
+        return heavy.count();
     }
-    let mut left = (light + heavy.iter().map(|it| it.size).sum::<u64>()) / realms as u64;
-    let mut fits = |it: &&&Target| {
+    let mut left = (light + heavy.clone().sum::<u64>()) / realms as u64;
+    let mut fits = |size: &u64| {
         let has_room = left > 0;
-        left = left.saturating_sub(it.size);
+        left = left.saturating_sub(*size);
         has_room
     };
-    heavy.iter().take_while(&mut fits).count()
+    heavy.take_while(&mut fits).count()
 }
 
 /// True if a rule that's on for the file can hand the file back to its package's JavaScript version.
@@ -770,11 +841,18 @@ impl Run<'_> {
             let file = Typed {
                 path: &path,
                 config,
+                size: text.len() as u64,
                 text: Some(text.clone()),
             };
-            if let Some(Some(result)) =
-                typed::lint(context, self.environment, &[file], &on_circular_fixes).pop()
-            {
+            let realms = Realms::default();
+            let linted = typed::lint(
+                context,
+                self.environment,
+                &[file],
+                &realms,
+                &on_circular_fixes,
+            );
+            if let Some(Ok(result)) = linted.into_iter().next() {
                 return Ok(Linted {
                     results: vec![result],
                     files: 1,
@@ -937,6 +1015,7 @@ impl Run<'_> {
                             path: &target.path,
                             config,
                             text: None,
+                            size: target.size,
                         },
                     )),
                     false => without_types.push(target),
@@ -988,16 +1067,33 @@ impl Run<'_> {
         let count = with_engine.count() + may_need_realm.clone().count();
         (context.js_plugins).expect(count, size, pool.threads());
         (context.js_plugins).may_need_realm(may_need_realm.map(|it| it.size).sum());
+        let realms = Realms {
+            size,
+            threads: pool.threads(),
+            has_memory_to_spare,
+            fixes: self.options.fix || self.options.fix_dry_run,
+        };
+        // What the rules of JavaScript plugins did on a file that turned out to be in no program, by its path.
+        let mut js_done: FxHashMap<&[u8], JsDone> = FxHashMap::default();
         if !with_types.is_empty() {
             if !is_oxlint {
                 loader.advise_about_typescript();
             }
             let (targets, files): (Vec<&Target>, Vec<Typed>) = with_types.into_iter().unzip();
-            let linted = typed::lint(context, self.environment, &files, &on_circular_fixes);
+            let linted = typed::lint(
+                context,
+                self.environment,
+                &files,
+                &realms,
+                &on_circular_fixes,
+            );
             for (target, result) in targets.into_iter().zip(linted) {
                 match result {
-                    Some(result) => results.push(result),
-                    None => without_types.push(target),
+                    Ok(result) => results.push(result),
+                    Err(done) => {
+                        without_types.push(target);
+                        js_done.extend(done.map(|it| (&target.path[..], it)));
+                    }
                 }
             }
             results.append(&mut context.invalid_tsconfigs.lock().results);
@@ -1012,46 +1108,30 @@ impl Run<'_> {
         });
         let count = |least: Needs| without_types.partition_point(|target| needs(target) >= least);
         let (with_engine, plain) = without_types.split_at(count(Needs::Engine));
-        let (programs, heavy) = (count(Needs::Program), count(Needs::Heavy));
-        let realms = realms_for(size, pool.threads());
-        let sharing = realms.min(context.js_plugins.realms_that_fit());
         let is_linted_once = |it: &&Target| it.route() == Route::Native && it.framework().is_none();
-        let with_extra = realms + usize::from(heavy > 0) + usize::from(has_memory_to_spare);
-        // They take a few megabytes.
-        let can_have_helpers = (has_memory_to_spare || size >= 1 << 20)
-            && realms < 5
-            && 3 * with_extra <= pool.threads()
-            && !(self.options.fix || self.options.fix_dry_run)
-            && with_engine.iter().all(is_linted_once);
-        // Two such files at once would take more.
-        let has_huge = with_engine.first().is_some_and(|it| it.size >= 1 << 20);
-        let realms_with_helpers = match can_have_helpers {
-            true => usize::from(has_huge)..with_extra,
-            false => 0..0,
-        };
-        let heavy = programs + count_for_one_realm(&with_engine[programs..heavy], size, sharing);
-        let (heavy, with_engine) = with_engine.split_at(heavy);
         pool.expect_files(without_types.iter().map(|it| it.size).sum());
         let (mut results, mut failure) = (Guarded::new(results), Guarded::new(None));
-        let lint = |target: &Target| match context.lint_file(target, &on_circular_fixes) {
-            Ok(Some(result)) => results.lock().push(result),
-            Ok(None) => {}
-            Err(error) => {
-                failure.lock().get_or_insert(error);
+        let lint = |target: &Target| {
+            let js_done = js_done.get(&target.path[..]);
+            match context.lint_file(target, &on_circular_fixes, js_done) {
+                Ok(Some(result)) => results.lock().push(result),
+                Ok(None) => {}
+                Err(error) => {
+                    failure.lock().get_or_insert(error);
+                }
             }
         };
-        let files = Files {
-            heavy,
+        let files = Files::new(
+            context.js_plugins,
+            &realms,
             with_engine,
+            (count(Needs::Program), count(Needs::Heavy)),
+            |it| it.size,
+            with_engine.iter().all(is_linted_once),
             plain,
-            next_heavy: AtomicUsize::new(0),
-            handed_out: AtomicUsize::new(0),
-            ends: Default::default(),
-            next_plain: AtomicUsize::new(0),
-            realms_with_helpers,
-            lint: &lint,
-        };
-        let workers = match heavy.is_empty() && with_engine.is_empty() {
+            &lint,
+        );
+        let workers = match files.are_all_plain() {
             true => pool.threads_for(plain.iter().map(|it| it.size).sum()),
             false => pool.threads(),
         };
@@ -1068,7 +1148,7 @@ impl Run<'_> {
                 while worker + context.js_plugins.busy() < pool.threads() && files.lint_plain() {}
             });
         };
-        match heavy.is_empty() && with_engine.is_empty() {
+        match files.are_all_plain() {
             true => lint_plain(),
             // No VM could start. Lint them here anyway, so that each one fails with the reason.
             false
@@ -1991,11 +2071,12 @@ impl Run<'_> {
         );
         let _ = write!(
             self.out.stderr,
-            "  JavaScript: {} engines loaded {} modules, {:.1} MB of source, in {:.1}ms",
+            "  JavaScript: {} engines loaded {} modules, {:.1} MB of source, in {:.1}ms; parsed {} files again",
             loading.realms,
             loading.modules,
             loading.bytes as f64 / 1e6,
             loading.milliseconds,
+            loading.parsed_again,
         );
         for (i, plugin) in loading.need_config_file.iter().enumerate() {
             let before = match i {

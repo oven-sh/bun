@@ -6,6 +6,12 @@
 //! it's checked, by the same thread, while its types are still in memory. Type errors aren't reported, because that's
 //! what `bun check` is for, unless oxlint's `--type-check` is passed.
 //!
+//! # Rules of JavaScript plugins
+//!
+//! They don't get types, and a thread that checks types has no realm to run them in. So the threads that have one run
+//! them on every file before it's checked ([`run_js_rules_first`]), and the thread that lints the file with types
+//! takes what they reported from there.
+//!
 //! # Fixes
 //!
 //! ESLint lints a file again after fixing it, up to ten times. This does the same for all files at once: changed files
@@ -14,16 +20,17 @@
 
 use crate::lint::Context;
 use crate::results::{Counts, FileResult};
-use crate::run::Environment;
+use crate::run::{self, Environment, Realms};
 use bun_core::strings;
 use bun_lint::ast::File;
 use bun_lint::context::Severity;
 use bun_lint::glob::Picomatch;
+use bun_lint::js_plugin::HEAVY;
 use bun_lint::linter::config::strings_of;
 use bun_lint::linter::globals::{InferredGlobal, InferredGlobals, ProgramGlobals};
 use bun_lint::linter::{
-    Details, LintMessage, LintOptions, LintResult, MAX_AUTOFIX_PASSES, ResolvedConfig, RuleId,
-    apply_fixes, breaks_syntax,
+    Details, JsDone, JsRules, LintMessage, LintOptions, LintResult, MAX_AUTOFIX_PASSES,
+    ResolvedConfig, RuleId, apply_fixes, breaks_syntax,
 };
 use bun_sema::json::Json;
 use bun_sema::program::{FileId, Files};
@@ -32,6 +39,7 @@ use bun_sema::util::{FxHashMap, FxHashSet};
 use bun_sema_driver::host::{AlreadyRead, Provided, as_read, from_native, is_bundled, to_native};
 use bun_sema_driver::{Category, Diagnostic, Libs, RejectedProgram, WithoutInclude};
 use bun_threading::Guarded;
+use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 /// A file to lint.
@@ -40,13 +48,15 @@ pub(crate) struct Typed<'t> {
     pub(crate) config: &'t Arc<ResolvedConfig>,
     /// Its text, if it comes from standard input instead of the disk.
     pub(crate) text: Option<Vec<u8>>,
+    /// Its size in bytes.
+    pub(crate) size: u64,
 }
 
 /// A file's lint result, and its text if that's needed.
 type Linted = (LintResult, Option<Vec<u8>>);
 
 /// Type checks the programs that `files` belong to and lints the files at `indices`. `None` for a file that's in no
-/// program, or that can't be linted there.
+/// program, or that can't be linted there. `js_done` is what [`run_js_rules_first`] returned.
 fn check_and_lint(
     context: &Context,
     environment: &Environment,
@@ -54,6 +64,7 @@ fn check_and_lint(
     indices: &[usize],
     already_read: AlreadyRead,
     is_first_pass: bool,
+    js_done: &[OnceLock<JsDone>],
 ) -> Vec<Option<Linted>> {
     // tsgolint picks each file's project itself. oxlint doesn't pass it `--tsconfig`.
     let (like_oxlint, others): (Vec<usize>, Vec<usize>) =
@@ -67,6 +78,7 @@ fn check_and_lint(
             already_read,
             Project::Nearest,
             is_first_pass,
+            js_done,
         )
         .0;
     }
@@ -82,6 +94,7 @@ fn check_and_lint(
             already_read,
             project,
             is_first_pass,
+            js_done,
         );
         let (mut in_no_project, mut has_unlinted) = (Vec::new(), false);
         for ((&at, linted_file), program_kind) in
@@ -352,6 +365,7 @@ fn check_and_lint_in(
     already_read: AlreadyRead,
     project: Project<'_>,
     is_first_pass: bool,
+    js_done: &[OnceLock<JsDone>],
 ) -> (Vec<Option<Linted>>, Vec<ProgramKind>) {
     // What an earlier pass of `--fix`, or another program, couldn't check is checked again.
     {
@@ -443,7 +457,9 @@ fn check_and_lint_in(
                 let parse_again = |then: &mut dyn for<'f> FnMut(&'f File<'f>)| {
                     context.parse_again(path, text, config, then);
                 };
+                let js_done = js_done.get(indices[at]).and_then(OnceLock::get);
                 let options = LintOptions {
+                    js_rules: js_done.map_or(JsRules::Run, JsRules::Done),
                     parse_again: Some(&parse_again),
                     ..options
                 };
@@ -890,14 +906,67 @@ struct Fixing {
     tolerated_before: usize,
 }
 
-/// Lints `files` with types. `None` for a file that has to be linted without them.
+/// Runs the rules of JavaScript plugins on the `pending` files whose config has any, on the threads that have a realm.
+/// A file's text is the one in `already_read`, or else the one on disk, as the type checker reads it.
+///
+/// Returns what the rules did on each of `files`. It's empty if none of them has such a rule.
+fn run_js_rules_first(
+    context: &Context,
+    files: &[Typed],
+    states: &[Fixing],
+    pending: &[usize],
+    already_read: &AlreadyRead,
+    realms: &Realms,
+) -> Vec<OnceLock<JsDone>> {
+    let has_js_rules = |&index: &usize| {
+        let mut rules = files[index].config.js_rules.iter();
+        rules.any(|it| it.severity != Severity::Off)
+    };
+    let mut with_rules: Vec<usize> = pending.iter().copied().filter(has_js_rules).collect();
+    if with_rules.is_empty() {
+        return Vec::new();
+    }
+    let size_of = |index: usize| match &states[index].current {
+        Some(text) => text.len() as u64,
+        None => files[index].size,
+    };
+    bun_lint::utils::sort::sort_by_cached_key(&mut with_rules, |&index| {
+        std::cmp::Reverse(size_of(index))
+    });
+    let heavy = with_rules.partition_point(|&index| size_of(index) >= HEAVY as u64);
+    let done: Vec<OnceLock<JsDone>> = files.iter().map(|_| OnceLock::new()).collect();
+    let run = |index: usize| {
+        let file = &files[index];
+        let started = context.timing.now();
+        let text = match already_read.get(&from_native(file.path)) {
+            Some(text) => Cow::Borrowed(&text[..]),
+            None => match crate::git::read(context.only, file.path) {
+                Ok(text) => Cow::Owned(as_read(file.path, text, true)),
+                // The type checker can't read it either, so it's linted without types.
+                Err(_) => return,
+            },
+        };
+        context.timing.add(&context.timing.read, started);
+        context.run_js_rules(file.path, &text, file.config, &done[index]);
+    };
+    let host = context.js_plugins;
+    let work = run::Files::new(host, realms, &with_rules, (0, heavy), size_of, true, &[], &run);
+    // If no realm could start, each file fails with the reason when it's linted.
+    let _ = host.work_off(&work, &mut || ());
+    done
+}
+
+/// Lints `files` with types. `Err` for a file that has to be linted without them, with what the rules of JavaScript
+/// plugins did on it, if they ran.
 pub(crate) fn lint(
     context: &Context,
     environment: &Environment,
     files: &[Typed],
+    realms: &Realms,
     on_circular_fixes: &dyn Fn(&[u8]),
-) -> Vec<Option<FileResult>> {
+) -> Vec<Result<FileResult, Option<JsDone>>> {
     let mut done: Vec<Option<FileResult>> = files.iter().map(|_| None).collect();
+    let mut js_done_without_types: Vec<Option<JsDone>> = files.iter().map(|_| None).collect();
     let state = |file: &Typed| Fixing {
         current: file.text.clone(),
         ..Fixing::default()
@@ -924,7 +993,8 @@ pub(crate) fn lint(
             .iter()
             .zip(files)
             .filter_map(|(state, file)| Some((from_native(file.path), state.current.clone()?)));
-        let changed = staged.clone().into_iter().chain(changed).collect();
+        let changed: AlreadyRead = staged.clone().into_iter().chain(changed).collect();
+        let mut js_done = run_js_rules_first(context, files, &states, &pending, &changed, realms);
         let linted = check_and_lint(
             context,
             environment,
@@ -932,6 +1002,7 @@ pub(crate) fn lint(
             &pending,
             changed,
             is_first_pass,
+            &js_done,
         );
         is_first_pass = false;
         let mut next = Vec::new();
@@ -941,10 +1012,19 @@ pub(crate) fn lint(
                 (Some(linted), _) => linted,
                 // It was in a program before it was fixed.
                 (None, Some(current)) => (
-                    context.verify_pass(file.path, current, file.config, state.previous.is_some()),
+                    context.verify_pass_after_js(
+                        file.path,
+                        current,
+                        file.config,
+                        state.previous.is_some(),
+                        js_done.get(index).and_then(OnceLock::get),
+                    ),
                     Some(current.clone()),
                 ),
-                (None, None) => continue,
+                (None, None) => {
+                    js_done_without_types[index] = js_done.get_mut(index).and_then(OnceLock::take);
+                    continue;
+                }
             };
             // Revert the last pass's fixes.
             if breaks_syntax(&result, state.tolerated_before)
@@ -1040,5 +1120,6 @@ pub(crate) fn lint(
         }
         pending = next;
     }
-    done
+    let results = done.into_iter().zip(js_done_without_types);
+    results.map(|(result, js_done)| result.ok_or(js_done)).collect()
 }

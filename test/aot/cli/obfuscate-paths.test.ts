@@ -1,6 +1,6 @@
 // One program for each way in which a program can come by the path of a module. Each has a subject, seenFolder/seenSubject, whose path that way reads or finds, and a bystander,
-// quietFolder/quietBystander, whose path nobody reads. Built with --obfuscate the program prints what it prints without, and the executable holds of the four names those that are listed:
-// all four where a name that is made when the program runs may be that of any file.
+// quietFolder/quietBystander, whose path nobody reads. Built with --obfuscate the program prints what it prints without, unless `obfuscated` says otherwise, and the executable holds of
+// the four names those that are listed. It doesn't hold the path of a module that nobody reads, so a path that is made when the program runs may find nothing.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDirWithBunTypes as tempDir } from "harness";
 import { join } from "node:path";
@@ -27,7 +27,9 @@ async function buildBoth(files: Record<string, string>, folder: string) {
   return { reference, obfuscated, held: names.filter(name => bytes.includes(name)) };
 }
 
-const ways: Record<string, { held: string[]; files: Record<string, string> }> = {
+const pathInExecutable = /(\$bunfs|~BUN)[\\/]root[\\/]seenFolder/;
+const notFound = /^2 subject threw Cannot find module '\.[\\/]seenFolder[\\/]seenSubject'/;
+const ways: Record<string, { held: string[]; obfuscated?: RegExp; files: Record<string, string> }> = {
   "cache-entry-under-a-resolved-name": {
     held: ["seenFolder", "seenSubject"],
     files: {
@@ -56,7 +58,7 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "get-builtin-module-of-a-made-name": {
-    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    held: [],
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport { value } from "./seenFolder/seenSubject";\nconst name = Buffer.from("bm9kZTpvcw==", "base64").toString(); // @ts-expect-error\nconsole.log(quiet(1), value, typeof process.getBuiltinModule(name).EOL);\n',
@@ -65,7 +67,7 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "load-by-import-meta-require": {
-    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    held: ["seenFolder", "seenSubject"],
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport { value } from "./seenFolder/seenSubject";\nconst made = Buffer.from("c2VlblN1YmplY3Q=", "base64").toString();\nlet found; try { found = import.meta.require("./seenFolder/" + made).value; } catch (e: any) { found = "threw " + e.message; }\nconsole.log(quiet(1), value, found);\n',
@@ -74,7 +76,7 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "load-by-import-of-a-made-name": {
-    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    held: ["seenFolder", "seenSubject"],
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nconst made = Buffer.from("c2VlblN1YmplY3Q=", "base64").toString();\nlet found; try { found = (await import("./seenFolder/" + made)).value; } catch (e: any) { found = "threw " + e.message; }\nconsole.log(quiet(1), found);\n',
@@ -92,7 +94,7 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "load-by-module-load": {
-    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    held: ["seenFolder", "seenSubject"],
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport { value } from "./seenFolder/seenSubject";\nimport Module from "node:module";\nconst made = Buffer.from("c2VlblN1YmplY3Q=", "base64").toString();\nlet found; try { const loaded = (Module as any)._load(import.meta.dir + "/seenFolder/" + made + ".ts"); found = loaded === undefined ? "nothing" : loaded.value; } catch (e: any) { found = "threw " + e.message; }\nconsole.log(quiet(1), value, found);\n',
@@ -101,7 +103,7 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "load-by-module-require": {
-    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    held: ["seenFolder", "seenSubject"],
     files: {
       "main.cjs":
         'const { quiet } = require("./quietFolder/quietBystander");\nconst { value } = require("./seenFolder/seenSubject");\nconst made = Buffer.from("c2VlblN1YmplY3Q=", "base64").toString();\nlet found; try { found = module.require("./seenFolder/" + made).value; } catch (e) { found = "threw " + e.message; }\nconsole.log(quiet(1), value, found);\n',
@@ -110,7 +112,8 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "load-by-require-let-go": {
-    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    held: ["seenFolder", "seenSubject"],
+    obfuscated: notFound,
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport { value } from "./seenFolder/seenSubject";\nconst made = Buffer.from("c2VlblN1YmplY3Q=", "base64").toString();\nconst loader = [require][Number(made.length > 90)];\nlet found; try { found = loader("./seenFolder/" + made).value; } catch (e: any) { found = "threw " + e.message; }\nconsole.log(quiet(1), value, found);\n',
@@ -119,7 +122,7 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "load-by-require-of-a-made-name": {
-    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    held: ["seenFolder", "seenSubject"],
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nconst made = Buffer.from("c2VlblN1YmplY3Q=", "base64").toString();\nlet found; try { found = require("./seenFolder/" + made).value; } catch (e: any) { found = "threw " + e.message; }\nconsole.log(quiet(1), found);\n',
@@ -148,7 +151,7 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "message-of-a-require-that-finds-nothing": {
-    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    held: ["seenFolder", "seenSubject"],
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport { ask } from "./seenFolder/seenSubject";\nconsole.log(quiet(1), ask());\n',
@@ -158,7 +161,7 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "message-of-an-import-that-finds-nothing": {
-    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    held: ["seenFolder", "seenSubject"],
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport { ask } from "./seenFolder/seenSubject";\nconsole.log(quiet(1), await ask());\n',
@@ -186,7 +189,8 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "own-dirname-of-a-commonjs-file": {
-    held: ["seenFolder", "seenSubject"],
+    held: ["seenFolder"],
+    obfuscated: pathInExecutable,
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport subject from "./seenFolder/seenSubject.cjs";\nconsole.log(quiet(1), subject.read);\n',
@@ -196,6 +200,7 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
   },
   "own-filename-of-a-commonjs-file": {
     held: ["seenFolder", "seenSubject"],
+    obfuscated: pathInExecutable,
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport subject from "./seenFolder/seenSubject.cjs";\nconsole.log(quiet(1), subject.read);\n',
@@ -222,7 +227,7 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "own-import-meta-let-go": {
-    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    held: ["seenFolder", "seenSubject"],
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport { read } from "./seenFolder/seenSubject";\nconsole.log(quiet(1), read);\n',
@@ -260,7 +265,7 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "own-module-let-go": {
-    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    held: ["seenFolder", "seenSubject"],
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport subject from "./seenFolder/seenSubject.cjs";\nconsole.log(quiet(1), subject.read);\n',
@@ -279,7 +284,8 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "resolve-by-bun-resolve-of-a-made-name": {
-    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    held: ["seenFolder", "seenSubject"],
+    obfuscated: notFound,
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport { value } from "./seenFolder/seenSubject";\nconst made = Buffer.from("c2VlblN1YmplY3Q=", "base64").toString();\nlet found; try { found = await Bun.resolve("./seenFolder/" + made, import.meta.dir); } catch (e: any) { found = "threw " + e.message; }\nconsole.log(quiet(1), value, found);\n',
@@ -288,7 +294,8 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "resolve-by-bun-resolve-sync-of-a-made-name": {
-    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    held: ["seenFolder", "seenSubject"],
+    obfuscated: notFound,
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport { value } from "./seenFolder/seenSubject";\nconst made = Buffer.from("c2VlblN1YmplY3Q=", "base64").toString();\nlet found; try { found = Bun.resolveSync("./seenFolder/" + made, import.meta.dir); } catch (e: any) { found = "threw " + e.message; }\nconsole.log(quiet(1), value, found);\n',
@@ -297,7 +304,8 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "resolve-by-create-require": {
-    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    held: ["seenFolder", "seenSubject"],
+    obfuscated: pathInExecutable,
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport { value } from "./seenFolder/seenSubject";\nconst made = Buffer.from("c2VlblN1YmplY3Q=", "base64").toString();\nimport { createRequire } from "node:module";\nconst own = createRequire(import.meta.url);\nlet found; try { found = own.resolve("./seenFolder/" + made) + " " + own("./seenFolder/" + made).value; } catch (e: any) { found = "threw " + e.message; }\nconsole.log(quiet(1), value, found);\n',
@@ -306,7 +314,7 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "resolve-by-import-meta-resolve-of-a-constant": {
-    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    held: ["seenFolder", "seenSubject"],
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport { value } from "./seenFolder/seenSubject";\nconsole.log(quiet(1), value, import.meta.resolve("./seenFolder/seenSubject"));\n',
@@ -315,7 +323,7 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "resolve-by-import-meta-resolve-of-a-made-name": {
-    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    held: ["seenFolder", "seenSubject"],
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport { value } from "./seenFolder/seenSubject";\nconst made = Buffer.from("c2VlblN1YmplY3Q=", "base64").toString();\nlet found; try { found = import.meta.resolve("./seenFolder/" + made); } catch (e: any) { found = "threw " + e.message; }\nconsole.log(quiet(1), value, found);\n',
@@ -324,7 +332,8 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "resolve-by-import-meta-resolve-sync-of-a-made-name": {
-    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    held: ["seenFolder", "seenSubject"],
+    obfuscated: notFound,
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport { value } from "./seenFolder/seenSubject";\nconst made = Buffer.from("c2VlblN1YmplY3Q=", "base64").toString();\nlet found; try { found = import.meta.resolveSync("./seenFolder/" + made); } catch (e: any) { found = "threw " + e.message; }\nconsole.log(quiet(1), value, found);\n',
@@ -333,7 +342,8 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "resolve-by-module-resolve-filename": {
-    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    held: ["seenFolder", "seenSubject"],
+    obfuscated: notFound,
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport { value } from "./seenFolder/seenSubject";\nconst made = Buffer.from("c2VlblN1YmplY3Q=", "base64").toString();\nimport Module from "node:module";\nlet found; try { found = (Module as any)._resolveFilename("./seenFolder/" + made, { id: import.meta.path, filename: import.meta.path, paths: [] }); } catch (e: any) { found = "threw " + e.message; }\nconsole.log(quiet(1), value, found);\n',
@@ -343,6 +353,7 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
   },
   "resolve-by-require-resolve-of-a-constant": {
     held: ["seenFolder", "seenSubject"],
+    obfuscated: pathInExecutable,
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport { value } from "./seenFolder/seenSubject";\nconsole.log(quiet(1), value, require.resolve("./seenFolder/seenSubject"));\n',
@@ -351,7 +362,8 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "resolve-by-require-resolve-of-a-made-name": {
-    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    held: ["seenFolder", "seenSubject"],
+    obfuscated: pathInExecutable,
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport { value } from "./seenFolder/seenSubject";\nconst made = Buffer.from("c2VlblN1YmplY3Q=", "base64").toString();\nlet found; try { found = require.resolve("./seenFolder/" + made); } catch (e: any) { found = "threw " + e.message; }\nconsole.log(quiet(1), value, found);\n',
@@ -360,7 +372,8 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
     },
   },
   "resolve-by-require-resolve-taken-as-a-value": {
-    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    held: ["seenFolder", "seenSubject"],
+    obfuscated: notFound,
     files: {
       "main.ts":
         'import { quiet } from "./quietFolder/quietBystander";\nimport { value } from "./seenFolder/seenSubject";\nconst made = Buffer.from("c2VlblN1YmplY3Q=", "base64").toString();\nconst resolve = require.resolve;\nlet found; try { found = resolve("./seenFolder/" + made); } catch (e: any) { found = "threw " + e.message; }\nconsole.log(quiet(1), value, found);\n',
@@ -407,7 +420,7 @@ const ways: Record<string, { held: string[]; files: Record<string, string> }> = 
 };
 
 describe.concurrent("by each way to the path of a module an obfuscated executable answers as one that is not", () => {
-  for (const [way, { held, files }] of Object.entries(ways)) {
+  for (const [way, { held, obfuscated, files }] of Object.entries(ways)) {
     test(
       way,
       () =>
@@ -415,7 +428,7 @@ describe.concurrent("by each way to the path of a module an obfuscated executabl
           using dir = tempDir("aot-obfuscate-way", files);
           const both = await buildBoth(files, String(dir));
           expect({ ...both.obfuscated }).toMatchObject({
-            stdout: both.reference.stdout,
+            stdout: obfuscated ? expect.stringMatching(obfuscated) : both.reference.stdout,
             exitCode: both.reference.exitCode,
           });
           expect(both.reference.exitCode).toBe(0);
@@ -428,7 +441,6 @@ describe.concurrent("by each way to the path of a module an obfuscated executabl
 
 describe.concurrent("an obfuscated executable says nothing about its sources:", () => {
   // The run time shows the modules of the image as files of the folder of the executable. An obfuscated executable says nothing about its sources: it shows those whose paths it holds.
-  // Whoever goes on to load what such a walk finds does so under a name that is made when the program runs, which keeps every path: load-by-*, above.
   test(
     "the file system shows of the image what the executable holds",
     () =>

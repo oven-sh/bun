@@ -74,6 +74,9 @@ impl Checker<'_, '_> {
                         hir[m].loc.end
                     }
                     _ if hir.is_missing(name) => start,
+                    _ if decl.flags.contains(Flags::REPARSED) => {
+                        self.error_range_of_fn(file, func).1
+                    }
                     FnOwner::Member(m) => self.end_of_member_name(file, m),
                     _ => self.end_of_name_at(file, start),
                 };

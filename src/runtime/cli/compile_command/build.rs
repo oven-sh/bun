@@ -972,7 +972,6 @@ fn add_data_files_under_root(
             modified_at: modified_at(&spelled).unwrap_or(0),
             is_folder: false,
             is_asset: false,
-            size_without_bytes: None,
         });
         file.dest_path = under_root.into_boxed_slice();
         add_asset(file, &mut modules_without_text, output_files);
@@ -994,7 +993,6 @@ fn add_data_files_under_root(
         modified_at: 0,
         is_folder: true,
         is_asset: false,
-        size_without_bytes: None,
     }));
     fs_only_paths
 }
@@ -1181,7 +1179,6 @@ fn push_asset_paths(
         is_folder: false,
         // `Bun.embeddedFiles` lists only explicit assets.
         is_asset: is_explicit,
-        size_without_bytes: None,
     });
     if is_above_root {
         return;
@@ -1192,7 +1189,6 @@ fn push_asset_paths(
             modified_at: 0,
             is_folder: true,
             is_asset: true,
-            size_without_bytes: None,
         }),
     );
 }

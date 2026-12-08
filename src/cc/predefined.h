@@ -443,7 +443,7 @@
 #define __builtin_FUNCTION() ((const char*)__func__)
 #define __builtin_LINE() __LINE__
 #ifdef __x86_64__
-typedef char *__builtin_ms_va_list;
+typedef char* __builtin_ms_va_list;
 #define __builtin_ms_va_start __builtin_va_start
 #define __builtin_ms_va_copy __builtin_va_copy
 #define __builtin_ms_va_end __builtin_va_end

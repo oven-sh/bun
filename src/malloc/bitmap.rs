@@ -57,7 +57,8 @@ fn add_chunk() -> Option<&'static Chunk> {
         USAGES.set(Some(meta::zeroed()?));
         NEXT.set(0);
     }
-    let chunk: &Chunk = meta::zeroed_slice(1, REMOTE * size_of::<u64>())?.first()?;
+    let align = os::page_size().max(REMOTE * size_of::<u64>());
+    let chunk: &Chunk = meta::zeroed_slice(1, align)?.first()?;
     let usage = &USAGES.get()?[NEXT.get()];
     NEXT.set(NEXT.get() + 1);
     let bucket = &CHUNKS[chunk_number(&chunk.0) % CHUNKS.len()];
@@ -91,7 +92,7 @@ fn count_use(bitmap: &Bitmap, change: i8) {
 
 /// Gives the system the pages in which every bitmap is on a shelf.
 pub(crate) fn purge() {
-    let pieces = os::page_size() / size_of::<u64>() / PIECE;
+    let pieces = REMOTE.min(os::page_size() / size_of::<u64>()) / PIECE;
     while IDLE.get().is_some() {
         let _guard = LOCK.lock();
         let Some((usage, Some(chunk))) = IDLE.get().map(|it| (it, it.chunk.get())) else {
@@ -104,7 +105,10 @@ pub(crate) fn purge() {
             .map(|it| 1 << it)
             .sum();
         for run in bits::runs(bits::whole_groups(unused, pieces)) {
-            if bits::range(run.start, run.end) & u64::from(usage.emptied.get()) != 0 {
+            if run.len() == usage.counts.len() {
+                // A system page of 64 KiB has both halves.
+                meta::discard(&chunk.0[..2 * REMOTE]);
+            } else if bits::range(run.start, run.end) & u64::from(usage.emptied.get()) != 0 {
                 for half in [0, REMOTE] {
                     meta::discard(&chunk.0[half + run.start * PIECE..half + run.end * PIECE]);
                 }

@@ -1,14 +1,12 @@
 //! Memory for the allocator's own records: between guard pages, never unmapped, never reused for another type.
 
 use core::mem::MaybeUninit;
-use core::ops::Range;
 use core::ptr;
 use core::sync::atomic::{AtomicU32, AtomicUsize};
 
 use crate::cell::{Link, Plain};
-use crate::class::SLICE;
 use crate::lock::Lock;
-use crate::{arena, os, stats};
+use crate::{os, stats};
 
 pub(crate) trait Record: Sized + Sync + 'static {
     // SAFETY: the compiler rejects this constant for a type of which all zeros is not a value.
@@ -16,40 +14,43 @@ pub(crate) trait Record: Sized + Sync + 'static {
 }
 
 const CHUNK: usize = 1 << 20;
+/// Behind the first chunk, for when address space runs out. Free slices will not do: a dangling pointer reaches those.
+const SPARE: usize = 4 * CHUNK;
 
 pub(crate) static LOCK: Lock = Lock::new();
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 static END: AtomicUsize = AtomicUsize::new(0);
+static SPARE_END: AtomicUsize = AtomicUsize::new(0);
+static SPARE_LEFT: AtomicUsize = AtomicUsize::new(0);
 
-fn map_between_guards(size: usize) -> Option<Range<usize>> {
-    let guard = os::page_size();
-    let start = os::reserve(0, size + 2 * guard, false)?;
+fn map_between_guards(size: usize) -> Option<usize> {
+    let (guard, is_first) = (os::page_size(), END.get() == 0);
+    let mapped = size + 2 * guard + if is_first { SPARE } else { 0 };
+    let start = os::reserve(0, mapped, false)?;
     // SAFETY: both ranges are in the mapping that was just made.
     unsafe {
         if !os::commit(start + guard, size) {
-            os::release(start, size + 2 * guard);
+            os::release(start, mapped);
             return None;
         }
     }
-    stats::did_map(size + 2 * guard);
-    stats::COMMITTED.add(size);
-    Some(start + guard..start + guard + size)
+    if is_first {
+        SPARE_END.set(start + mapped - guard);
+        SPARE_LEFT.set(SPARE);
+    }
+    stats::did_map(mapped);
+    Some(start + guard)
 }
 
-/// For a process without address space left, whose free slices are of no use without records.
 #[cold]
-fn claim_between_guards(size: usize) -> Option<Range<usize>> {
-    let guard = os::page_size();
-    let claim = arena::claim_for_records(size + 2 * guard)?;
-    let (start, end) = (claim.span.start, claim.span.start + claim.span.size());
-    os::asan::unpoison(start, end - start);
-    // SAFETY: the span was just claimed, and is never released.
-    unsafe {
-        ptr::with_exposed_provenance_mut::<u8>(start).write_bytes(0, claim.nonzero_slices * SLICE);
-        os::protect(start, guard);
-        os::protect(end - guard, guard);
-    }
-    Some(start + guard..end - guard)
+fn take_spare(size: usize) -> Option<usize> {
+    let left = SPARE_LEFT.get().checked_sub(size)?;
+    let start = SPARE_END.get() - SPARE_LEFT.get();
+    // SAFETY: the range is in the first mapping, and not yet in use.
+    unsafe { os::commit(start, size) }.then(|| {
+        SPARE_LEFT.set(left);
+        start
+    })
 }
 
 fn carve<T>(count: usize, align: usize) -> Option<*mut T> {
@@ -61,9 +62,10 @@ fn carve<T>(count: usize, align: usize) -> Option<*mut T> {
     let _guard = LOCK.lock();
     if NEXT.get().next_multiple_of(align) + size > END.get() {
         let length = (size + align).next_multiple_of(CHUNK);
-        let room = map_between_guards(length).or_else(|| claim_between_guards(size + align))?;
-        NEXT.set(room.start);
-        END.set(room.end);
+        let start = map_between_guards(length).or_else(|| take_spare(length))?;
+        stats::COMMITTED.add(length);
+        NEXT.set(start);
+        END.set(start + length);
     }
     let start = NEXT.get().next_multiple_of(align);
     NEXT.set(start + size);

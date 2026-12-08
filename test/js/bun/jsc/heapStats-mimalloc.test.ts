@@ -1,7 +1,7 @@
 import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, isWindows, tempDir, tls } from "harness";
-import { statSync, symlinkSync } from "node:fs";
+import { linkSync, statSync, symlinkSync } from "node:fs";
 
 describe("heapStats() mimalloc integration", () => {
   test("mimalloc aggregate stats are present", () => {
@@ -563,9 +563,10 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
     expect(exitCode).toBe(0);
   });
 
-  test.skipIf(isWindows)("writes a heap profile for its owner alone, and not through a symbolic link", async () => {
+  test.skipIf(isWindows)("writes a heap profile for its owner alone, and not through a link", async () => {
     using dir = tempDir("native-heap-profile", { other: "intact" });
     symlinkSync("other", `${dir}/native.0001.heap`);
+    linkSync(`${dir}/other`, `${dir}/native.0002.heap`);
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", `console.log(Array.from({ length: 9 }, () => new ArrayBuffer(32 << 20)).length)`],
       cwd: String(dir),

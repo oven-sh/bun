@@ -5,7 +5,7 @@ use core::ptr::{self, with_exposed_provenance_mut as at};
 
 use crate::arena::{self, Contents};
 use crate::cell::Plain;
-use crate::class::{self, MAX_SLAB_BLOCK, SLABS};
+use crate::class::{self, MAX_SLAB_BLOCK, SLABS, Slab};
 use crate::heap::{Heap, MAIN};
 use crate::page::{Found, Kind, Page};
 use crate::report::{self, Misuse, misuse};
@@ -230,11 +230,19 @@ pub(crate) unsafe fn free_unless_foreign(block: *mut c_void) {
     }
 }
 
+/// For a live block in a slab of this thread. `None` if another thread may have freed it.
+#[inline(always)]
+fn find_quickly(address: usize) -> Option<(&'static Page, Slab)> {
+    let page = free::Local::find(address)?.page;
+    let slab = *SLABS.get(page.class())?;
+    (!IS_CHECKED && !page.has_remote.get()).then_some((page, slab))
+}
+
 #[inline(always)]
 fn block_size(address: usize) -> usize {
-    match free::Local::find(address).and_then(|it| SLABS.get(it.page.class())) {
-        Some(slab) if !IS_CHECKED => slab.size(),
-        _ => find_slowly(address).size,
+    match find_quickly(address) {
+        Some((_, slab)) => slab.size(),
+        None => find_slowly(address).size,
     }
 }
 
@@ -312,10 +320,7 @@ pub(crate) unsafe fn reallocate(
     size: usize,
     align: usize,
 ) -> *mut c_void {
-    if !IS_CHECKED
-        && let Some(free::Local { page, .. }) = free::Local::find(block.addr())
-        && let Some(slab) = SLABS.get(page.class())
-    {
+    if let Some((page, slab)) = find_quickly(block.addr()) {
         let stays = (slab.size() / 2..=slab.size()).contains(&size)
             && block.addr() & (align - 1) == 0
             && ptr::eq(page.heap(), heap.unwrap_or(&MAIN));

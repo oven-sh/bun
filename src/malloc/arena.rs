@@ -781,15 +781,6 @@ pub(crate) fn claim_as_last_resort() -> Option<Claim> {
     claim(Some(LAST_RESORT.get()?), 1, 1, false)
 }
 
-/// Takes no lock, since it maps nothing.
-#[cold]
-pub(crate) fn claim_for_records(size: usize) -> Option<Claim> {
-    let slices = size.div_ceil(SLICE);
-    let take = |only| search(only, slices, slices);
-    let (arena, (index, _)) = take(None).or_else(|| take(LAST_RESORT.get()))?;
-    arena.prepare(index, slices)
-}
-
 /// `align` is more than a slice.
 #[cold]
 pub(crate) fn claim_aligned(

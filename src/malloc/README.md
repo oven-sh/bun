@@ -59,8 +59,8 @@ zeros. The records of heaps and threads are only kept for reuse.
 ## Running out of address space
 
 4 MiB of the first arena are kept for slabs, and used when nothing else is left. JavaScript can catch the failure of a large
-buffer, and the garbage collector then needs small blocks that it cannot do without. New records then come from free
-slices, between guard pages.
+buffer, and the garbage collector then needs small blocks that it cannot do without. Another 4 MiB are kept for records,
+which are never put in an arena.
 
 ## Locks
 
@@ -93,6 +93,10 @@ the places that give memory away.
 A failed check panics. The executable's `free` and `operator delete` let memory that is not the allocator's pass, because
 shared libraries allocate some of what they are given. If another thread frees a block and its own thread frees it again, that is caught later, when the
 remote bits are merged, and before the block is handed out again.
+
+Two threads that free one block at the same moment may both pass. A release build leaves a freed block as it was, and can
+hand it out again at once. A block outside the arenas, such as one of over 2 GiB, is unmapped, and the system can map anything
+there. The page records of the first 4 GiB are a `static`, without guard pages.
 
 ## Not carried over from mimalloc
 

@@ -485,11 +485,12 @@ impl File {
         File::with_flags(path, libc::O_RDONLY)
     }
 
+    /// Replaces a file or link that has the name, which may be another user's.
     pub(crate) fn create(path: &CStr) -> Option<File> {
-        File::with_flags(
-            path,
-            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW,
-        )
+        let _errno = keep_errno();
+        // SAFETY: the path is a C string.
+        unsafe { libc::unlink(path.as_ptr()) };
+        File::with_flags(path, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
     }
 
     /// Empty at the end of the file, or after an error.

@@ -560,6 +560,10 @@ mod misuse {
         SIZES
             .into_iter()
             .for_each(|size| with_heap(Some(arena), |heap| body(heap, size)));
+        // The fast paths are for slabs outside an exclusive arena. Such a page stays its heap's current one.
+        for size in SIZES.into_iter().filter(|&it| it < 16 * KIB) {
+            with_heap(None, |heap| body(heap, size));
+        }
     }
 
     fn on_another_thread<T: Send>(p: *mut c_void, body: fn(*mut c_void) -> T) -> T {
@@ -610,20 +614,22 @@ mod misuse {
 
     #[test]
     fn use_of_a_freed_block() {
-        for_each_size(|heap, size| {
-            let p = mi_heap_malloc(heap, size);
-            free(p);
-            // SAFETY: it does not get as far as the block.
-            let message = message_of(|| _ = unsafe { mi_heap_realloc_aligned(heap, p, size, 1) });
-            assert_eq!(
-                message,
-                if size > 512 * KIB {
-                    NOT_A_BLOCK
-                } else {
-                    NOT_LIVE
-                }
-            );
-        });
+        for free in [free, |p| on_another_thread(p, free)] {
+            for_each_size(|heap, size| {
+                let p = mi_heap_malloc(heap, size);
+                free(p);
+                // SAFETY: it does not get as far as the block.
+                let reallocate = || _ = unsafe { mi_heap_realloc_aligned(heap, p, size, 1) };
+                assert_eq!(
+                    message_of(reallocate),
+                    if size > 512 * KIB {
+                        NOT_A_BLOCK
+                    } else {
+                        NOT_LIVE
+                    }
+                );
+            });
+        }
     }
 
     #[test]
@@ -761,33 +767,78 @@ mod system {
         free_all(slots);
     }
 
-    #[test]
     #[cfg(target_os = "linux")]
-    fn purged_memory_can_be_reused_without_any_address_space_left() {
-        let body = || {
-            let blocks: Vec<_> = (0..12_000).map(|_| mi_malloc(16_000)).collect();
+    mod without_address_space {
+        use super::*;
+
+        /// Asks a child that can map nothing more once it has run `prepare`.
+        fn check<T>(prepare: impl FnOnce() -> T, holds: impl FnOnce(T) -> bool) {
             let nothing = libc::rlimit {
                 rlim_cur: 0,
                 rlim_max: 0,
             };
-            // SAFETY: the pointer outlives the call.
-            unsafe { libc::setrlimit(libc::RLIMIT_AS, &raw const nothing) };
-            // Uses up the room for records.
-            _ = (0..2000).all(|_| mi_heap_new().is_some());
+            free(mi_malloc(8));
+            let mut status = -1;
+            // SAFETY: the pointers outlive the calls, and the child exits without unwinding.
+            unsafe {
+                let child = libc::fork();
+                if child == 0 {
+                    let prepared = prepare();
+                    libc::setrlimit(libc::RLIMIT_AS, &raw const nothing);
+                    libc::_exit((!holds(prepared)).into());
+                }
+                libc::waitpid(child, &raw mut status, 0);
+            }
+            assert_eq!(status, 0);
+        }
+
+        fn buffers() -> Vec<*mut c_void> {
+            (0..256).map(|_| mi_malloc(MIB)).collect()
+        }
+
+        fn purge(blocks: &[*mut c_void]) {
             blocks.iter().copied().for_each(free);
             mi_collect(true);
-            (0..blocks.len() * 9 / 10).all(|_| !mi_malloc(16_000).is_null())
-        };
-        free(mi_malloc(8));
-        let mut status = -1;
-        // SAFETY: the child exits without unwinding.
-        unsafe {
-            match libc::fork() {
-                0 => libc::_exit((!body()).into()),
-                child => libc::waitpid(child, &raw mut status, 0),
-            }
-        };
-        assert_eq!(status, 0);
+        }
+
+        #[test]
+        fn purged_memory_can_be_reused() {
+            check(buffers, |buffers| {
+                purge(&buffers);
+                // Their bitmaps take more than one chunk of records.
+                (0..13_000).all(|_| !mi_malloc(16_000).is_null())
+            });
+        }
+
+        #[test]
+        fn no_record_is_put_in_an_arena() {
+            check(buffers, |buffers| {
+                purge(&buffers);
+                let mut heaps = (0..2000).map_while(|_| mi_heap_new());
+                heaps.all(|heap| !mi_is_in_heap_region(ptr::from_ref(heap).cast()))
+            });
+        }
+
+        #[test]
+        fn a_purge_loses_no_bitmap() {
+            let prepare = || {
+                let (size, mut arena) = (256 * MIB, None);
+                let start = vec![0u8; size].leak().as_mut_ptr().cast();
+                // SAFETY: the memory is leaked.
+                unsafe {
+                    mi_manage_os_memory_ex(start, size, true, false, true, -1, true, &mut arena)
+                };
+                let heap = mi_heap_new_in_arena(arena).unwrap();
+                let allocate = move |_| mi_heap_malloc(heap, 16_000);
+                (allocate, (0..12_000).map(allocate).collect::<Vec<_>>())
+            };
+            check(prepare, |(allocate, blocks)| {
+                // Uses up the room for records.
+                _ = (0..2000).all(|_| mi_heap_new().is_some());
+                purge(&blocks);
+                (0..11_000).map(allocate).all(|p| !p.is_null())
+            });
+        }
     }
 
     #[cfg(target_os = "linux")]

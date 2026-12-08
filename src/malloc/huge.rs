@@ -82,7 +82,7 @@ pub(crate) fn allocate(
 
 /// A block that ends where memory that faults begins. `align` is at most a system page.
 pub(crate) fn allocate_guarded(shard: &Shard, size: usize, align: usize) -> Option<Block> {
-    let size = size.clamp(1, MAX_SIZE).next_multiple_of(align.max(16));
+    let size = (size <= MAX_SIZE).then(|| size.max(1).next_multiple_of(align.max(16)))?;
     let accessible = size.next_multiple_of(os::page_size());
     create(
         shard,

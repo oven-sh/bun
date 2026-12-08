@@ -1,4 +1,4 @@
-//! Where code lies, for the report of a crash.
+//! Where programs lie, for the report of a crash and for those who would ask the loader.
 use crate::stack::{is_in_the_compiler, with_compiler_at_rest};
 use bun_threading::Guarded;
 use core::ops::Range;
@@ -16,8 +16,17 @@ struct Entry {
     start: AtomicUsize,
     end: AtomicUsize,
     find_function: Guarded<Option<FindFunction>>,
+    /// Of all its memory.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    base: AtomicUsize,
+    /// Of the code first, then of variables.
+    #[cfg(target_os = "linux")]
+    in_use: [[AtomicUsize; 2]; MOST_PARTS],
     next: OnceLock<Box<Entry>>,
 }
+
+#[cfg(target_os = "linux")]
+pub(crate) const MOST_PARTS: usize = 1 + bun_cc::VARIABLES.len();
 
 impl Entry {
     const fn new() -> Entry {
@@ -25,6 +34,10 @@ impl Entry {
             start: AtomicUsize::new(0),
             end: AtomicUsize::new(0),
             find_function: Guarded::new(None),
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            base: AtomicUsize::new(0),
+            #[cfg(target_os = "linux")]
+            in_use: [const { [const { AtomicUsize::new(0) }; 2] }; MOST_PARTS],
             next: OnceLock::new(),
         }
     }
@@ -36,28 +49,92 @@ static FIRST: Entry = Entry::new();
 pub(crate) struct Known(&'static Entry);
 
 impl Known {
-    pub(crate) fn new(code: Range<usize>, find_function: FindFunction) -> Known {
+    pub(crate) fn new(_base: usize, code: Range<usize>, find_function: FindFunction) -> Known {
         let mut it = &FIRST;
         while (it.start.compare_exchange(0, code.start, SeqCst, SeqCst)).is_err() {
             it = it.next.get_or_init(|| Box::new(Entry::new()));
         }
         *it.find_function.lock() = Some(find_function);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        it.base.store(_base, SeqCst);
         it.end.store(code.end, SeqCst);
         Known(it)
     }
+
+    /// For memory of which the loader knows nothing. A part only grows.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn note_use(&self, part: usize, addresses: Range<usize>) {
+        let [start, end] = &self.0.in_use[part];
+        start.store(addresses.start, SeqCst);
+        end.fetch_max(addresses.end, SeqCst);
+        CHANGES.fetch_add(1, SeqCst);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) static CHANGES: AtomicUsize = AtomicUsize::new(0);
+
+/// By program, in the order of `note_use`. Takes no lock.
+#[cfg(target_os = "linux")]
+pub(crate) fn parts_in_use() -> impl Iterator<Item = [Range<usize>; MOST_PARTS]> {
+    entries().map(|it| {
+        (it.in_use.each_ref()).map(|[start, end]| match end.load(SeqCst) {
+            0 => 0..0,
+            end => start.load(SeqCst)..end,
+        })
+    })
 }
 
 impl Drop for Known {
     fn drop(&mut self) {
         self.0.end.store(0, SeqCst);
+        #[cfg(target_os = "linux")]
+        {
+            (self.0.in_use.iter()).for_each(|[_, end]| end.store(0, SeqCst));
+            CHANGES.fetch_add(1, SeqCst);
+        }
         *self.0.find_function.lock() = None;
         self.0.start.store(0, SeqCst);
     }
 }
 
-fn entry_for(address: usize) -> Option<&'static Entry> {
+/// The functions that are called around `fork` go away with the program, as those of a library do.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) mod forks {
+    use super::*;
+    use core::ffi::c_int;
+    use core::sync::atomic::AtomicBool;
+
+    unsafe extern "C" {
+        fn __register_atfork(before: usize, parent: usize, child: usize, owner: usize) -> c_int;
+        fn __cxa_finalize(owner: usize);
+    }
+
+    static HAS_ANY: AtomicBool = AtomicBool::new(false);
+
+    pub(crate) unsafe extern "C" fn register(before: usize, parent: usize, child: usize) -> c_int {
+        let mut all = entries().map(|it| it.base.load(SeqCst)..it.end.load(SeqCst));
+        let owner = all.find(|it| [before, parent, child].iter().any(|f| it.contains(f)));
+        HAS_ANY.store(true, SeqCst);
+        // SAFETY: passed on from the caller. The owner is only compared.
+        unsafe { __register_atfork(before, parent, child, owner.map_or(0, |it| it.start)) }
+    }
+
+    /// The caller holds no lock that `fork` waits for.
+    pub(crate) fn forget(owner: usize) {
+        if owner != 0 && HAS_ANY.load(SeqCst) {
+            // SAFETY: as above, and nothing that is to run at the exit has this one.
+            unsafe { __cxa_finalize(owner) };
+        }
+    }
+}
+
+fn entries() -> impl Iterator<Item = &'static Entry> {
     core::iter::successors(Some(&FIRST), |it| it.next.get().map(|it| &**it))
-        .find(|it| (it.start.load(SeqCst)..it.end.load(SeqCst)).contains(&address))
+}
+
+fn entry_for(address: usize) -> Option<&'static Entry> {
+    entries().find(|it| (it.start.load(SeqCst)..it.end.load(SeqCst)).contains(&address))
 }
 
 /// Takes no lock.

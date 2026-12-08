@@ -229,6 +229,8 @@ pub(crate) const FN_CALLS: u32 = 1 << 22;
 pub(crate) const FN_ASKS: u32 = 1 << 23; // calls a function without arguments for a word
 pub(crate) const FN_COMPARES_WORDS: u32 = 1 << 24; // for being equal
 pub(crate) const FN_ONE_CODE: u32 = 1 << 25; // for the addresses of its labels get around
+pub(crate) const FN_ADDS_TO_SET: u32 = 1 << 26; // by its assembly
+pub(crate) const FN_FLOATS: u32 = 1 << 27; // may compute with floating point numbers
 pub(crate) const FN_STRICT: u32 = 1 << 19; // looks at the state of the unit for floating point numbers
 
 #[derive(Copy, Clone, Default)]
@@ -258,6 +260,13 @@ pub(crate) fn resolve(alias: &UVec<u32>, mut l: u32) -> u32 {
         l = alias[l];
     }
     l
+}
+// In `back`.
+pub(crate) const HAS_ADDRESS: u8 = 2;
+/// With the one ahead of it, for nothing is written between them.
+pub(crate) const SHARES_ADDRESS: u8 = 4;
+pub(crate) fn has_address_of_its_own(back: u8) -> bool {
+    back & (HAS_ADDRESS | SHARES_ADDRESS) == HAS_ADDRESS
 }
 /// Whether nothing but labels lies between here and the label.
 #[inline(always)]
@@ -331,6 +340,17 @@ impl Ir {
         let nodes = self.nodes.all().iter();
         let named = nodes.filter(|d| d.op == GADDR || (d.op == CALL && d.x & CALL_DIRECT != 0));
         named.map(|d| d.a)
+    }
+    /// All others have their own, for interpreters tell from an address which label it is.
+    pub(crate) fn find_labels_that_share_addresses(&mut self) {
+        let mut follows_one = false;
+        for s in self.stmts.all() {
+            if s.op == S_LABEL && self.back[s.a] & HAS_ADDRESS != 0 {
+                self.back[s.a] |= follows_one as u8 * SHARES_ADDRESS;
+                follows_one = true;
+            }
+            follows_one &= matches!(s.op, S_LABEL | S_NOP | S_SCOPE);
+        }
     }
     /// Each `&&` of a chain adds a link.
     pub(crate) fn shorten_chains_of_labels(&mut self) {

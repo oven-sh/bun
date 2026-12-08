@@ -440,7 +440,8 @@ impl Tu {
             self.stmt(S_SCOPE, 0, outer, 0);
             if rmt < AGG { self.var_node(result) } else { 0 }
         };
-        const PASSED_ON: u32 = FN_LOOPS | FN_ASM | FN_NO_TIER | FN_PUTS_OFF | FN_MAY_NOT_END;
+        const PASSED_ON: u32 =
+            FN_LOOPS | FN_ASM | FN_NO_TIER | FN_PUTS_OFF | FN_MAY_NOT_END | FN_ADDS_TO_SET;
         self.f.flags |= t.f.flags & PASSED_ON | FN_INLINED;
         self.f.folds = self.f.folds.wrapping_add(1);
         self.subst.truncate(map);

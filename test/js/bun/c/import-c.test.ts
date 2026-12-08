@@ -984,6 +984,14 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       '#pragma comment(lib, "nothing")\nint nowhere(void); int main(void) { return nowhere(); }',
       'undefined symbol "nowhere"; could not load the library "nothing"',
     ],
+    [
+      "section that comes too late",
+      `static long a;
+       __attribute__((section("${isWindows ? "s$a" : isMacOS ? "__DATA,s" : "s"}"))) static long a = 1;
+       extern long first[] asm("${isMacOS ? "section$start$__DATA$s" : "__start_s"}");
+       int main(void) { return *first; }`,
+      "has first been defined without it",
+    ],
     ["duplicate case", "int f(int x) { switch (x) { case 1: case 0 ... 2: return 1; } }", "duplicate case value"],
     ["recursive include", '#include "main.c"', "nested too deeply"],
     ["deep expression", `int x = ${Buffer.alloc(200_000, "(")}1;`, "nesting is too deep"],
@@ -1389,6 +1397,67 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 30 });
   });
 
+  test.skipIf(!isLinux || isMusl || isASAN).each([
+    ["gets hot", "for (int i = 0; i < 100000; i++) x = f(x);", 0, ""],
+    ["is compiled", "x = f(1);", 1 << 20, ""],
+    ["is compiled in a child", "x = f(1);", 1 << 20, "if (fork()) return status_of_child(); start();"],
+  ])("a signal arrives while malloc is locked, and the handler %s", async (_, statement, padding, fork) => {
+    const source = `
+      #define _GNU_SOURCE
+      #include <malloc.h>
+      #include <pthread.h>
+      #include <signal.h>
+      #include <stdio.h>
+      #include <sys/prctl.h>
+      #include <sys/wait.h>
+      #include <unistd.h>
+      static volatile unsigned x;
+      extern int absent __attribute__((weak));
+      __attribute__((noinline)) static unsigned f(unsigned x) { return x * 31 + !&absent; }
+      static void handle(int number) { ${statement} }
+      static ssize_t interrupt(void *unused, const char *text, size_t size) { raise(SIGUSR1); return size; }
+      static void *nothing(void *it) { return it; }
+      __attribute__((noinline)) static void start(void) { x = 0; }
+      static int status_of_child(void) { int status; prctl(PR_SET_PDEATHSIG, SIGKILL); wait(&status); return WEXITSTATUS(status); }
+      int main(void) {
+        pthread_t thread;
+        pthread_create(&thread, 0, nothing, 0);
+        pthread_join(thread, 0);
+        signal(SIGUSR1, handle);
+        ${fork}
+        FILE *former = stderr;
+        stderr = fopencookie(0, "w", (cookie_io_functions_t){ .write = interrupt });
+        setvbuf(stderr, 0, _IONBF, 0);
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        malloc_stats();
+        stderr = former;
+        return 3;
+      }${Buffer.alloc(padding, "\n")}`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 3 });
+  });
+
+  test.skipIf(!isLinux).each(["unshare(CLONE_VM)", "syscall(SYS_unshare, CLONE_VM)"])(
+    "%s finds no thread that the program has not started",
+    async call => {
+      const source = `
+        #define _GNU_SOURCE
+        #include <errno.h>
+        #include <sched.h>
+        #include <signal.h>
+        #include <sys/syscall.h>
+        #include <unistd.h>
+        static void handle(int number) {}
+        __attribute__((noinline)) static unsigned f(unsigned x) { return x * 31 + 1; }
+        int main(void) {
+          volatile unsigned x = 0;
+          signal(SIGUSR1, handle);
+          for (int i = 0; i < 100000; i++) x = f(x);
+          return ${call} == 0 || errno != EINVAL ? 3 : 4;
+        }`;
+      expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 3 });
+    },
+  );
+
   test.skipIf(!isLinux)("the main thread takes no signals after its end", async () => {
     const source = `#include <pthread.h>
       #include <signal.h>
@@ -1642,7 +1711,7 @@ describe.skipIf(!isSupported).concurrent("a crash", () => {
       __attribute__((optnone)) static int middle(void) { return leaf((int *)8) + 1; }
       __attribute__((optnone)) int reads(void) { return middle() + 1; }
       int hot(void) { unsigned s = 0; for (unsigned i = 0; i < 1000; i++) s += i ^ s; return s ? *(volatile int *)8 : 0; }
-      int measures(void) { const char *volatile s = (char *)8; return strlen(s) + 1; }
+      __attribute__((noinline)) int measures(void) { const char *volatile s = (char *)8; return strlen(s) + 1; }
       int asserts(void) { volatile int one = 1; assert(!one); return 1; }
       int prints(napi_env env) { napi_value v; napi_get_global(env, &v); return printf("%s %d", (char *)8, 1) + 1; }
       int compares(void) { volatile size_t n = 40; return memcmp((char *)8, "0123456789012345678901234567890123456789", n) + 1; }

@@ -1203,6 +1203,9 @@ impl Tu {
         if code.as_ref().is_ok_and(Assembled::names_code) {
             self.f.flags |= FN_FRAME | FN_NO_TIER;
         }
+        if (code.as_ref()).is_ok_and(|it| self.g.link.would_add_to_set(it)) {
+            self.f.flags |= FN_ADDS_TO_SET | FN_NO_TIER;
+        }
         let all = &mut self.g.link.statements;
         all.push(Statement {
             origin,

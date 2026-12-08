@@ -41,6 +41,7 @@ pub(crate) struct FnState {
     pub(crate) default: u32,
     pub(crate) switch_ty: Ty,
     pub(crate) switch_depth: u32,
+    pub(crate) is_as_on_windows: bool,
     pub(crate) gprs: u32,
     pub(crate) fprs: u32,
     pub(crate) stack: u32,
@@ -387,7 +388,7 @@ impl Tu {
     }
     pub(crate) fn user_label(&mut self, id: u32) -> Res<u32> {
         let e = self.label_entry(id)?;
-        self.ir.back[self.labels[e].label] |= 2;
+        self.ir.back[self.labels[e].label] |= HAS_ADDRESS;
         Ok(self.labels[e].label)
     }
     fn unwind_to(&mut self, depth: u32) {
@@ -868,7 +869,7 @@ impl Tu {
     }
     fn return_statement(&mut self) -> Res {
         self.next()?;
-        let ret = self.f.ret;
+        let (ret, convention) = (self.f.ret, self.convention_of_function());
         let t = *self.t(ret);
         let (mut a, mut more) = (0, [0; 3]);
         if self.tok.k() != SEMI {
@@ -878,7 +879,8 @@ impl Tu {
             } else if t.mt < AGG {
                 a = self.conv(e, ret)?;
                 if t.kind >= KVECTOR && !self.f.template {
-                    a = self.same_bits(a, self.type_in_calls(ret));
+                    let mt = self.following(convention, |it| it.type_in_calls(ret));
+                    a = self.same_bits(a, mt);
                 }
                 // Both sides of a choice return on their own.
                 let ([v, slot, end], d) = (self.f.choice, *self.nd(a));
@@ -910,7 +912,8 @@ impl Tu {
                     0
                 };
             } else {
-                let (mut e, abi) = (self.cast(e, ret)?, self.classify_result(ret));
+                let mut e = self.cast(e, ret)?;
+                let abi = self.following(convention, |it| it.classify_result(ret));
                 if t.kind == KCOMPLEX && abi != ABI_X87_TWICE {
                     e = self.complex_in_memory(e)?;
                 }
@@ -1348,12 +1351,17 @@ impl Tu {
         let (syms, gotos) = (self.syms.n(), self.gotos.n());
         self.enter_scope()?;
         let base = self.args.n();
-        let mut places = self.places();
+        let mut places = self.places_for(&ft)?;
+        let convention = places.convention;
+        self.f.is_as_on_windows = ft.fl & TF_AS_ON_WINDOWS != 0;
+        places.stack += self.f.is_as_on_windows as u32 * crate::x64::BYTES_OF_BRIDGE_FROM_WINDOWS;
         if ft.fl & TF_VARIADIC != 0 {
             places.begin_variadic_function();
         }
         let template = self.f.template;
-        if self.t(ft.base).mt == AGG && (template || self.classify_result(ft.base) == ABI_MEM) {
+        if self.t(ft.base).mt == AGG
+            && (template || self.following(convention, |it| it.classify_result(ft.base)) == ABI_MEM)
+        {
             self.f.ret_ptr = self.named_var(I64, 8, 8);
             let place = places.address_of_result();
             self.args.extend(&[self.f.ret_ptr, place, 0, I64 as u32]);
@@ -1391,13 +1399,13 @@ impl Tu {
                     )?;
                     self.discard(s)?;
                 }
-                if !template && self.is_vector_by_reference(p.ty) {
+                if !template && self.following(convention, |it| it.is_value_by_reference(p.ty)) {
                     (mt, v) = (I64, self.new_var(I64, 8, 8));
                     let address = self.var_node(v);
                     let s = self.assign(l, memx(address, p.ty))?;
                     self.discard(s)?;
                 } else if t.kind >= KVECTOR && !template {
-                    mt = self.type_of_argument(p.ty, &places);
+                    mt = self.following(convention, |it| it.type_of_argument(p.ty, &places));
                     if mt != t.mt {
                         v = self.new_var(mt, 8, 8);
                         let n = self.var_node(v);
@@ -1407,7 +1415,9 @@ impl Tu {
                     }
                 }
                 let place = match t.kind {
-                    KVECTOR.. => self.place_of_rare_argument(p.ty, mt, &mut places),
+                    KVECTOR.. => self.following(convention, |it| {
+                        it.place_of_rare_argument(p.ty, mt, &mut places)
+                    }),
                     _ => places.scalar(if is_promoted { mt.max(I32) } else { mt }),
                 };
                 self.args.extend(&[v, place, 0, mt as u32]);
@@ -1416,7 +1426,8 @@ impl Tu {
             if t.size < 0 {
                 return self.err_about("incomplete type", p.ty);
             }
-            let passed = (!template).then(|| self.pass(&mut places, p.ty));
+            let passed =
+                (!template).then(|| self.following(convention, |it| it.pass(&mut places, p.ty)));
             if let Some(Passed::ByReference) = passed {
                 let v = self.named_var(I64, 8, 8);
                 self.declare(p.name, SY_VLA, p.ty, v);
@@ -1461,7 +1472,7 @@ impl Tu {
         if ft.fl & TF_VARIADIC != 0 {
             self.f.flags |= FN_VARARG;
             fir.gprs = places.gpr;
-            if self.bytes_of_save_area() != 0 {
+            if self.bytes_of_save_area() != 0 && !self.f.is_as_on_windows {
                 self.f.save_area = self.named_var(AGG, self.bytes_of_save_area(), 16);
                 self.ir.vars[self.f.save_area].fl |= V_ADDR;
                 fir.save_area = self.f.save_area;
@@ -1508,8 +1519,9 @@ impl Tu {
         }
         self.user_labels.clear();
         if self.f.flags & FN_LABELADDR != 0 {
+            self.ir.find_labels_that_share_addresses();
             for l in self.labels.slice(self.f.label_base, self.labels.n()) {
-                if self.ir.back[l.label] & 2 != 0 {
+                if self.ir.back[l.label] & HAS_ADDRESS != 0 {
                     self.user_labels.push(l.label);
                 }
             }
@@ -1560,10 +1572,12 @@ impl Tu {
         self.next()
     }
     /// Up to the `}`.
-    fn define_function(&mut self, sym: u32, ty: Ty, storage: u8, at: &Attr) -> Res {
+    fn define_function(&mut self, mut sym: u32, ty: Ty, storage: u8, at: &Attr) -> Res {
         if at.fl & A_NAKED != 0 {
             self.f.flags |= FN_NAKED | FN_NO_TIER;
             self.syms[sym].fl |= SF_NOINLINE;
+        } else if self.t(ty).fl & TF_AS_ON_WINDOWS != 0 {
+            sym = self.behind_bridge_from_windows(sym, ty, at)?;
         }
         let s = self.syms[sym];
         let inline = at.fl & A_INLINE != 0;
@@ -1660,6 +1674,24 @@ impl Tu {
             self.compile(g, sym, ty, 0)?;
         }
         Ok(())
+    }
+    /// What is defined in place of a function that has to keep more registers for its callers.
+    #[cold]
+    fn behind_bridge_from_windows(&mut self, sym: u32, ty: Ty, at: &Attr) -> Res<u32> {
+        let (d, g) = (self.syms[sym], self.gsym_of(sym));
+        let fl = d.fl | SF_STATIC | SF_NOINLINE;
+        let inner = self.syms.add(Sym { fl, v: 0, ..d });
+        self.pass_features_on(sym, inner, 0);
+        if !self.g.link.defines(g) {
+            let to = self.gsym_of(inner);
+            self.g.link.define_as_bridge_from_windows(g, to);
+            if d.fl & SF_STATIC == 0 {
+                self.g.exported.push([g, self.index, ty]);
+            }
+        } else if at.fl & A_INLINE == 0 || d.fl & SF_STATIC != 0 {
+            return self.redefinition(d.ident);
+        }
+        Ok(inner)
     }
     /// By a declaration behind it.
     pub(crate) fn make_inline_definition_external(&mut self, sym: u32) {
@@ -1895,17 +1927,39 @@ impl Tu {
     /// Errors count even where nothing calls the function.
     pub(crate) fn check_what_is_unused(&mut self) -> Res {
         for body in core::mem::take(&mut self.g.to_check) {
-            let b = self.g.bodies[body];
-            if b.state & crate::inline::B_READ == 0 {
-                self.turn_into(b.tu);
-                let outer = self.begin_late(&b)?;
-                self.begin_body(&b);
-                self.function_body(b.sym, b.ty, body)?;
-                self.g.link.labels.clear();
-                self.end_late(outer);
+            if self.g.bodies[body].state & crate::inline::B_READ == 0 {
+                self.check_body(body)?;
             }
         }
         Ok(())
+    }
+    /// So that all objects are there.
+    pub(crate) fn check_what_has_been_named(&mut self) -> Res {
+        let mut g = 1;
+        while g < self.g.link.syms.n() {
+            let s = self.g.link.syms[g];
+            let b = &self.g.bodies[s.body];
+            if s.body != 0
+                && s.fl & G_DEFINED == 0
+                && self.unit(b.tu).syms[b.sym].fl & SF_ALWAYS_INLINE == 0
+                && self.check_body(s.body)? & FN_ADDS_TO_SET != 0
+            {
+                self.compile_late(g)?;
+            }
+            g += 1;
+        }
+        Ok(())
+    }
+    /// Returns the flags of the function.
+    fn check_body(&mut self, body: u32) -> Res<u32> {
+        let b = self.g.bodies[body];
+        self.turn_into(b.tu);
+        let outer = self.begin_late(&b)?;
+        self.begin_body(&b);
+        let f = self.function_body(b.sym, b.ty, body)?;
+        self.g.link.labels.clear();
+        self.end_late(outer);
+        Ok(f.flags)
     }
     pub(crate) fn translation_unit(&mut self) -> Res {
         self.next()?;

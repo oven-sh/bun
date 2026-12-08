@@ -217,7 +217,7 @@ pub(crate) fn changed_by(list: &[u8], mut features: Features, arch: Arch) -> Fea
             b"O0" | b"-O0" | b"0" => features |= UNOPTIMIZED,
             [b'O', ..] | [b'-', b'O', ..] => features &= !UNOPTIMIZED,
             b"wrapv" | b"no-strict-overflow" => features |= WRAPS,
-            b"rounding-math" => features |= STRICT,
+            b"rounding-math" | b"trapping-math" | b"signaling-nans" => features |= STRICT,
             b"noipa" => features |= OPAQUE,
             _ => {}
         }
@@ -353,8 +353,8 @@ impl Tu {
         (self.features.of_functions).push((sym, features | self.features.now));
     }
 
-    pub(crate) fn pass_features_on(&mut self, from: u32, to: u32) {
-        let features = self.features_for(from);
+    pub(crate) fn pass_features_on(&mut self, from: u32, to: u32, more: Features) {
+        let features = self.features_for(from) | more;
         if features != self.g.options.features {
             self.features.of_functions.push((to, features));
         }
@@ -450,7 +450,8 @@ impl Tu {
         let makes_strict = names.eq_ignore_ascii_case(b"fenv_access on ")
             || names.starts_with(b"float_control except on ")
             || names.starts_with(b"FENV_ROUND ")
-            || names == b"fp exceptions strict ";
+            || names == b"fp exceptions strict "
+            || names == b"fp exceptions maytrap ";
         self.f.flags |= makes_strict as u32 * crate::ir::FN_STRICT;
         if self.mac_limit != u32::MAX {
             return;

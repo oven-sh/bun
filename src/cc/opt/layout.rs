@@ -35,7 +35,7 @@ impl Code {
         }
     }
     /// Returns the block that stands for each.
-    fn skip_empty_blocks(&mut self) -> Vec<B> {
+    fn skip_empty_blocks(&mut self, places_of_labels: &[u32]) -> Vec<B> {
         let mut target: Vec<B> = (0..self.blocks.len() as B).collect();
         for b in (1..self.blocks.len() as B).rev() {
             if self.is_empty(b) && self.blocks[b as usize].frame & !HAS_FRAME == 0 {
@@ -48,6 +48,29 @@ impl Code {
                 (to, steps) = (target[to as usize], steps + 1);
             }
             target[b] = to;
+        }
+        let labelled = self.blocks.iter().zip(0..).filter(|it| it.0.label != 0);
+        let mut labelled: Vec<(bool, u32, B)> = labelled
+            .map(|(it, b)| {
+                (
+                    target[b as usize] != b,
+                    places_of_labels[it.label as usize - 1],
+                    b,
+                )
+            })
+            .collect();
+        labelled.sort_unstable();
+        let (mut place_at, mut kept) = (vec![NONE; target.len()], [NONE; 3]);
+        for (_, place, b) in labelled {
+            let to = target[b as usize];
+            if [NONE, place].contains(&place_at[to as usize]) {
+                place_at[to as usize] = place;
+                continue;
+            }
+            if kept[..2] != [place, to] {
+                kept = [place, to, b];
+            }
+            target[b as usize] = kept[2];
         }
         let all = self.blocks.iter_mut().flat_map(|it| &mut it.succs);
         let all = all.chain(self.tables.iter_mut().flat_map(|it| &mut it.1));
@@ -185,12 +208,14 @@ pub(super) struct Layout {
     /// By label, from 1 on.
     pub(super) block_of_label: Vec<B>,
     pub(super) is_aligned: Vec<bool>,
+    /// For it has an address of its own.
+    pub(super) takes_room: Vec<bool>,
 }
 
-pub(super) fn lay_out(code: &mut Code, m: &Machine, labels: u32) -> Layout {
+pub(super) fn lay_out(code: &mut Code, m: &Machine, places_of_labels: &[u32]) -> Layout {
     code.place_frame(m);
-    let target = code.skip_empty_blocks();
-    let mut block_of_label = vec![NONE; labels as usize + 1];
+    let target = code.skip_empty_blocks(places_of_labels);
+    let mut block_of_label = vec![NONE; places_of_labels.len() + 1];
     for (it, &to) in code.blocks.iter().zip(&target).filter(|it| it.0.label != 0) {
         block_of_label[it.label as usize] = to;
     }
@@ -212,7 +237,10 @@ pub(super) fn lay_out(code: &mut Code, m: &Machine, labels: u32) -> Layout {
         let is_jumped_back_to = it.preds.iter().any(|&p| place[p as usize] >= i);
         is_aligned[b as usize] = is_jumped_back_to && it.often >= 2.0 && falls * 4.0 <= it.often;
     }
+    let mut takes_room = vec![false; code.blocks.len()];
+    (block_of_label.iter().filter(|&&b| b != NONE)).for_each(|&b| takes_room[b as usize] = true);
     Layout {
+        takes_room,
         order,
         block_of_label,
         is_aligned,

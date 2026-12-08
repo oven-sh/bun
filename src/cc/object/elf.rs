@@ -162,8 +162,12 @@ pub(super) fn read(bytes: &[u8], arch: Arch) -> Result<Object<'_>, Unreadable> {
             if info & 15 == STT_GNU_IFUNC {
                 return Err(Unreadable::Unsupported("indirect functions".into()));
             }
+            let name = names.string(it.u32(0).sound()? as u64).sound()?;
             object.symbols.push(Symbol {
-                name: names.string(it.u32(0).sound()? as u64).sound()?,
+                name: match (Version::of(name), place) {
+                    ((plain, Version::Default), _) | ((plain, _), Place::Undefined) => plain,
+                    _ => name,
+                },
                 binding: match info >> 4 {
                     0 => Binding::Local,
                     1 => Binding::Global,

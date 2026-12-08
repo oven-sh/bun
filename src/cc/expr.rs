@@ -468,6 +468,16 @@ impl Tu {
             false => stays,
         }
     }
+    /// Of a tree that takes one register, so that it goes on at one side only.
+    fn may_raise_exception(&self, mut n: u32) -> bool {
+        let computes = |n: u32| (ADD..=BITCAST).contains(&self.nd(n).op);
+        while self.nd(n).ty <= I64 && computes(n) {
+            let d = self.nd(n);
+            let has_two = matches!(d.op, ADD..=UMULHI | CMP);
+            n = if has_two && computes(d.b) { d.b } else { d.a };
+        }
+        self.nd(n).ty > I64
+    }
     fn may_fold_to_integer(&self, ty: u8, v: f64) -> bool {
         !self.is_strict() || v.abs() < (1u64 << (MT_SIZE[ty as usize] * 8 - 1)) as f64
     }
@@ -1863,6 +1873,8 @@ impl Tu {
                 && (fx | fy) & INHERITED == 0
                 && fx.max(fy) < 0x20
                 && c.fl & (X_LIKELY | X_UNLIKELY) == 0
+                && !self.may_raise_exception(x)
+                && !self.may_raise_exception(y)
             {
                 self.drop_code_since(mark);
                 if !had_scope {
@@ -2892,7 +2904,8 @@ impl Tu {
             }
         }
         let base = self.args.n();
-        let mut places = self.places();
+        let mut places = self.places_for(&ft)?;
+        let convention = places.convention;
         places.begin_call(ft.fl);
         let ret = ft.base & !3;
         let rmt = self.t(ret).mt;
@@ -2900,7 +2913,7 @@ impl Tu {
         let (mut result, mut abi, mut in_memory) = (0, 0, 0);
         if rmt == AGG {
             self.require_object_type(ret)?;
-            abi = self.classify_result(ret);
+            abi = self.following(convention, |it| it.classify_result(ret));
             if (ABI_HALVES..ABI_MEM).contains(&abi) {
                 result = self.room_for_halves();
             } else if abi != ABI_MEM {
@@ -2978,20 +2991,23 @@ impl Tu {
                 slot = u32::MAX;
             }
             if mt < AGG {
-                if self.kind(pty) >= KVECTOR {
-                    (n, mt) = self.rare_argument(n, pty, &places);
+                if self.kind(pty) >= KVECTOR || mt == F80 {
+                    (n, mt) = self.following(convention, |it| it.rare_argument(n, pty, &places));
                 }
                 if mt > I64 && mt < V128 && places.floats != Floats::OwnRegisters {
                     (n, mt) = self.pass_float_like_integer(n, mt, &places);
                 }
                 held = self.args.add(n);
-                self.args.push(match self.kind(pty) >= KVECTOR {
-                    true => self.place_of_rare_argument(pty, mt, &mut places),
+                let place = match self.kind(pty) >= KVECTOR {
+                    true => self.following(convention, |it| {
+                        it.place_of_rare_argument(pty, mt, &mut places)
+                    }),
                     false => places.scalar(mt),
-                });
+                };
+                self.args.push(place);
                 slot = self.hold(n);
             } else {
-                self.pass_aggregate(a, &mut places)?;
+                self.following(convention, |it| it.pass_aggregate(a, &mut places))?;
             }
             i += 1;
             if self.tok.k() != lex::COMMA {
@@ -3042,7 +3058,7 @@ impl Tu {
             x |= CALL_MULTI;
         }
         let comes_as = match self.kind(ret) {
-            KVECTOR.. => self.type_in_calls(ret),
+            KVECTOR.. => self.following(convention, |it| it.type_in_calls(ret)),
             _ => rmt,
         };
         let mut stack_pointer = 0;
@@ -3117,7 +3133,7 @@ impl Tu {
     }
     #[cold]
     fn rare_argument(&mut self, n: u32, ty: Ty, places: &Places) -> (u32, u8) {
-        if self.is_vector_by_reference(ty) {
+        if self.is_value_by_reference(ty) {
             return (self.address_of_copy(n, ty), I64);
         }
         let mt = self.type_of_argument(ty, places);

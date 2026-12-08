@@ -4,6 +4,7 @@ use super::func::*;
 use super::splice::*;
 use super::traits::*;
 use super::{Wish, World};
+use crate::features::STRICT;
 use crate::ir::*;
 
 /// A function that may be inlined. Its blocks are in order.
@@ -195,10 +196,15 @@ impl Func {
             };
             self.replace(result, value);
         }
-        self.flags |=
-            callee.flags & (FN_256 | FN_512 | FN_LOOPS | FN_ASM | FN_MAY_NOT_END | FN_FRAME);
+        self.flags |= callee.flags & (FN_256 | FN_512 | FN_STRICT | FN_FLOATS)
+            | callee.flags & (FN_LOOPS | FN_ASM | FN_MAY_NOT_END | FN_FRAME);
         Some(first)
     }
+}
+
+/// With floating point numbers.
+fn is_lax(f: &Func) -> bool {
+    f.flags & (FN_STRICT | FN_FLOATS) == FN_FLOATS
 }
 
 pub(super) fn inline_calls<'a>(
@@ -236,8 +242,8 @@ pub(super) fn inline_calls<'a>(
         let levels = core::iter::successors(Some(origin), |&it| (it != 0).then(|| history[it].1));
         let bytes = callee.f.bytes_of_slots();
         if callee.wish == Wish::Never
-            || callee.f.features & !f.features != 0
-            || (callee.f.flags ^ f.flags) & FN_STRICT != 0
+            || callee.f.features & !(f.features | STRICT) != 0
+            || (callee.f.flags | f.flags) & FN_STRICT != 0 && (is_lax(&callee.f) || is_lax(f))
             || f.insts.n() > MOST_VALUES
             || ((bytes > most_bytes || (bytes != 0 && f.bytes_of_slots() > most_bytes_together))
                 && !f.makes_one_call_that_may_lead_back(world))

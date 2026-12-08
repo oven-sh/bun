@@ -6,6 +6,7 @@ mod elf;
 mod far;
 mod macho;
 mod relocation;
+mod sets;
 
 use crate::decl::Section as Purpose;
 use crate::link::*;
@@ -17,6 +18,7 @@ use archive::Archive;
 pub(crate) use assembled::{Assembled, OwnSection, OwnSymbol, Surroundings};
 pub(crate) use relocation::Kind;
 use relocation::Relocation;
+pub(crate) use sets::Sets;
 
 /// Little-endian numbers that may lie beyond the end.
 #[derive(Copy, Clone)]
@@ -65,6 +67,24 @@ pub(crate) enum Contents {
     /// `.eh_frame`
     Frames,
     ForEachThread,
+}
+
+/// Of a symbol in ELF.
+pub(crate) enum Version {
+    Default,
+    Other,
+}
+
+impl Version {
+    /// With the name that is left.
+    pub(crate) fn of(name: &[u8]) -> (&[u8], Version) {
+        let (plain, rest) =
+            name.split_at(bun_highway::index_of_char(name, b'@').unwrap_or(name.len()));
+        match rest {
+            [b'@', next, ..] if *next != b'@' => (plain, Version::Other),
+            _ => (plain, Version::Default),
+        }
+    }
 }
 
 struct Section<'a> {
@@ -396,6 +416,14 @@ impl Link {
             | if is_code { G_FUNC | G_OPTIMIZED } else { 0 };
     }
 
+    pub(crate) fn define_as_bridge_from_windows(&mut self, g: u32, to: u32) {
+        self.syms[to].fl |= G_POINTED_TO;
+        self.want(to);
+        let (word, align) = (self.word_with_address(to, 0), self.syms[g].align);
+        let at = x64::write_bridge_from_windows(self, word, align);
+        self.define_at(g, at, true);
+    }
+
     fn place_section(&mut self, section: &Section<'_>) -> Result<u32, Unreadable> {
         const LARGEST_ALIGNMENT: u64 = 1 << 21;
         let align = section.align.max(1);
@@ -408,7 +436,13 @@ impl Link {
                 .iter()
                 .any(|it| it.kind == Kind::Address64)
         };
+        let purpose = self.section_of_object(&section.name, section.contents);
+        let set = match purpose {
+            Purpose::OfSet(set) if self.has_room_in_sets(section.size, align) => Some(set),
+            _ => None,
+        };
         let area = match section.contents {
+            _ if set.is_some() => ASIDE,
             Contents::Code => CODE,
             Contents::Constants | Contents::Frames if !self.runs_here() && has_addresses() => FIXED,
             Contents::Constants | Contents::Functions | Contents::Frames => LITERALS,
@@ -421,8 +455,11 @@ impl Link {
             return Ok(at);
         }
         self.write(at, section.bytes);
-        let list = match Purpose::named(&section.name) {
-            Purpose::Other => None,
+        if let Some(set) = set {
+            self.add_to_set(set, at, section.size as u32, align as u32);
+        }
+        let list = match purpose {
+            Purpose::Other | Purpose::OfSet(_) => None,
             Purpose::OfConstructors(priority) => Some((priority, 0)),
             Purpose::OfDestructors(priority) => Some((priority, 1)),
             Purpose::OfCallbacksForThreads(order) => Some((order, 2)),
@@ -461,7 +498,7 @@ impl Link {
         let (section, offset) = match symbol.place {
             Place::Absolute(number) => return Ok(Resolved::Number(number)),
             Place::Undefined if is_local => return Ok(Resolved::Dropped),
-            Place::Undefined if matches!(symbol.name, b"__ImageBase" | b"__dso_handle") => {
+            Place::Undefined if symbol.name == b"__ImageBase" => {
                 return Ok(Resolved::At(self.symbol_at(0), 0));
             }
             Place::InProgram(g, offset) => return Ok(Resolved::At(g, offset as i64)),
@@ -509,7 +546,11 @@ impl Link {
             self.objects.starts_of_code.extend(at);
         }
         if is_local {
-            return Ok(at.map_or(Resolved::Dropped, |at| Resolved::At(0, at as i64)));
+            return Ok(match at {
+                Some(at) if area_of(at) == ASIDE => Resolved::At(self.symbol_at(at), 0),
+                Some(at) => Resolved::At(0, at as i64),
+                None => Resolved::Dropped,
+            });
         }
         let g = self.global(symbol.name, is_code);
         let yields = is_weak || within.group.is_some();

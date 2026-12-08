@@ -131,10 +131,16 @@ static u64 no_constant_expressions(void) {
   return h;
 }
 
-struct far_apart { _Alignas(16384) char c; };
-_Alignas(65536) char with_value = 1; _Alignas(1 << 20) char without_value; static struct far_apart by_type; _Alignas(8192) const char never_changes = 4;
+// Elsewhere an executable may be loaded at any page.
+#ifdef __linux__
+#define FAR(n) (n)
+#else
+#define FAR(n) 4096
+#endif
+struct far_apart { _Alignas(FAR(16384)) char c; };
+_Alignas(FAR(65536)) char with_value = 1; _Alignas(FAR(1 << 20)) char without_value; static struct far_apart by_type; _Alignas(FAR(8192)) const char never_changes = 4;
 static _Thread_local _Alignas(32768) char for_thread = 5; static _Thread_local struct far_apart for_thread_by_type = { 6 };
-__attribute__((aligned(8192))) int function(void) { return 9; }
+__attribute__((aligned(FAR(8192)))) int function(void) { return 9; }
 static volatile u64 address;
 static u64 rest(const void *p, u64 alignment) { address = (u64)p; return address % alignment; }
 #define FOUR(f, x) f(x##0) f(x##1) f(x##2) f(x##3)
@@ -153,10 +159,10 @@ extern _Thread_local int another_name __attribute__((alias("one_name")));
 #define another_name one_name
 #endif
 static u64 places(void) {
-  static _Alignas(131072) char in_function = 3;
+  static _Alignas(FAR(131072)) char in_function = 3;
   one_name++, another_name--;
-  return rest(&with_value, 65536) + rest(&without_value, 1 << 20) + rest(&by_type, 16384) + rest(&never_changes, 8192) + rest(&in_function, 131072) + rest((void *)function, 8192)
-    + rest(&for_thread, 32768) + rest(&for_thread_by_type, 16384) + for_thread + for_thread_by_type.c + one_name SIXTEEN(1) SIXTEEN(2) SIXTEEN(3) SIXTEEN(4) SIXTEEN(5);
+  return rest(&with_value, FAR(65536)) + rest(&without_value, FAR(1 << 20)) + rest(&by_type, FAR(16384)) + rest(&never_changes, FAR(8192)) + rest(&in_function, FAR(131072)) + rest((void *)function, FAR(8192))
+    + rest(&for_thread, 32768) + rest(&for_thread_by_type, FAR(16384)) + for_thread + for_thread_by_type.c + one_name SIXTEEN(1) SIXTEEN(2) SIXTEEN(3) SIXTEEN(4) SIXTEEN(5);
 }
 
 struct spaced { char a; int b __attribute__((aligned(16))); _Alignas(32) char c; struct { char e; _Alignas(8) char f; }; } spaced;

@@ -2,6 +2,7 @@ use super::expr::{Operator, Part, Value, parse_number};
 use super::macros::Block;
 use super::text::{Lower, Text};
 use super::*;
+use crate::object::Version;
 
 fn has(flags: &[u8], flag: u8) -> bool {
     bun_highway::index_of_char(flags, flag).is_some()
@@ -218,6 +219,23 @@ impl Assembler {
             let symbol = self.symbol(t.name()?);
             self.symbols[symbol as usize].binding = binding;
             t.eat(b',');
+        }
+        Ok(())
+    }
+
+    fn name_version(&mut self, t: &mut Text<'_>) -> Res {
+        let name = t.name()?;
+        t.expect(b',')?;
+        let (plain, version) = Version::of(t.item());
+        t.0 = &[];
+        match version {
+            _ if plain == name => {}
+            Version::Default => {
+                let (alias, value) = (self.symbol(plain), Value::of_symbol(self.symbol(name)));
+                let it = &mut self.symbols[alias as usize];
+                (it.binding, it.meaning) = (Binding::Global, Meaning::Equal(value));
+            }
+            Version::Other => self.alternates.push([name, plain].map(<[u8]>::to_vec)),
         }
         Ok(())
     }
@@ -489,6 +507,7 @@ impl Assembler {
                 }
                 self.assign(symbol, t)?;
             }
+            b".symver" => self.name_version(t)?,
             b".linker_option" => {
                 let first = t.string()?;
                 if let Some(library) = first.strip_prefix(b"-l") {
@@ -539,7 +558,6 @@ impl Assembler {
             | b".internal"
             | b".private_extern"
             | b".extern"
-            | b".symver"
             | b".def"
             | b".scl"
             | b".endef"

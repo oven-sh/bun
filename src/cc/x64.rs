@@ -368,6 +368,42 @@ pub(crate) fn write_jump_through(l: &mut Link, area: usize, slot: u32) -> u32 {
     l.note_distance(at + 2, Depends::Distance32, slot);
     at
 }
+/// By which it moves the arguments on the stack away from the function that it calls.
+pub(crate) const BYTES_OF_BRIDGE_FROM_WINDOWS: u32 = 192;
+/// Keeps the registers that System V leaves to the callee, and puts those for arguments ahead of the ones on the stack.
+pub(crate) fn write_bridge_from_windows(l: &mut Link, slot: u32, align: u32) -> u32 {
+    let move_vectors = |opcode: u8| {
+        (0..10).flat_map(move |i: u8| {
+            let (register, place) = (i + 6, i * 16);
+            [
+                0x40 | register >> 3 << 2,
+                0x0f,
+                opcode,
+                0x84 | (register & 7) << 3,
+                0x24,
+                place,
+                0,
+                0,
+                0,
+            ]
+        })
+    };
+    let mut code =
+        b"\x48\x89\x4c\x24\x08\x48\x89\x54\x24\x10\x4c\x89\x44\x24\x18\x4c\x89\x4c\x24\x20"
+            .to_vec();
+    code.extend(b"\x55\x48\x89\xe5\x56\x57\x48\x81\xec\xa0\0\0\0");
+    code.extend(move_vectors(0x29));
+    code.extend(b"\xff\x15\0\0\0\0");
+    let behind_call = code.len() as u32;
+    code.extend(move_vectors(0x28));
+    code.extend(b"\x48\x81\xc4\xa0\0\0\0\x5f\x5e\x5d\xc3");
+    let at = l.bump(CODE, code.len() as u64, align.max(16) as u64);
+    l.write(at, &code);
+    let distance = slot.wrapping_sub(at + behind_call);
+    l.write(at + behind_call - 4, &distance.to_le_bytes());
+    l.note_distance(at + behind_call - 4, Depends::Distance32, slot);
+    at
+}
 /// `lea rdi, argument; jmp [slot]`
 pub(crate) fn write_jump_with_argument(l: &mut Link, argument: u32, slot: u32) -> u32 {
     let at = l.bump(CODE, 8, 8);
@@ -3244,7 +3280,7 @@ impl<'a> Gen<'a> {
             self.bytes(0xec8148, 7);
             frame = self.here() - 4;
         }
-        if f.flags & FN_VARARG != 0 {
+        if f.flags & FN_VARARG != 0 && (f.save_area != 0 || self.rules.is_windows) {
             let area = match f.save_area {
                 0 => mem(RBP, incoming),
                 v => mem(RBP, self.vars[v].off),
@@ -3273,7 +3309,7 @@ impl<'a> Gen<'a> {
         self.free = self.pool;
         self.spill_max = bytes;
         self.live = true;
-        let (mut i, mut behind_needless_jump) = (0, 0);
+        let (mut i, mut behind_needless_jump, mut last_address) = (0, 0, 0);
         while i < stmts.len() {
             let s = stmts[i];
             i += 1;
@@ -3283,8 +3319,12 @@ impl<'a> Gen<'a> {
                     || back[s.a] != 0
                     || (s.b != 0 && self.labels[self.resolve(s.b)] != 0);
                 if self.live {
-                    if s.x == BOUNDS_TRY {
+                    let is_taken = has_address_of_its_own(back[s.a]) && last_address == self.here();
+                    if s.x == BOUNDS_TRY || is_taken {
                         self.b(0x90);
+                    }
+                    if back[s.a] & HAS_ADDRESS != 0 {
+                        last_address = self.here();
                     }
                     self.place(s.a);
                     if s.x == BEGINS_HANDLER {

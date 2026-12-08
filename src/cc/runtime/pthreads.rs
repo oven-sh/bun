@@ -1,5 +1,6 @@
 //! Where the copies of thread-local variables are kept, and the count of the threads that C code has started.
 use crate::os::{is_main_thread, take_no_signals};
+use crate::stack::aides;
 use crate::thread_local::{Copies, free};
 use core::ffi::{CStr, c_int, c_void};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering::SeqCst};
@@ -101,6 +102,7 @@ unsafe extern "C" fn run(note: *mut c_void) -> usize {
 
 fn count(start: Start, argument: *mut c_void, create: impl FnOnce(*mut c_void) -> c_int) -> c_int {
     key();
+    aides::engage();
     let layout = Layout::new::<(Start, *mut c_void)>();
     // SAFETY: returns null or that many bytes.
     let note = unsafe { libc::malloc(layout.size()) };
@@ -200,7 +202,36 @@ unsafe extern "C" fn thrd_exit(result: c_int) -> ! {
     unsafe { pthread_exit(result as usize) }
 }
 
-/// They copy the process without telling `pthread_atfork`.
+static SIGACTION: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn sigaction(
+    signal: c_int,
+    new: *const libc::sigaction,
+    old: *mut libc::sigaction,
+) -> c_int {
+    type Set = unsafe extern "C" fn(c_int, *const libc::sigaction, *mut libc::sigaction) -> c_int;
+    // SAFETY: as the caller promises, and `replacement_of` has stored the function of this name.
+    unsafe {
+        if let Some(it) = new.as_ref() {
+            aides::expect_handler(it.sa_sigaction, it.sa_flags & libc::SA_NODEFER == 0);
+        }
+        core::mem::transmute::<usize, Set>(SIGACTION.load(SeqCst))(signal, new, old)
+    }
+}
+
+const BSD: usize = 0;
+const SIGSET: usize = 1;
+const SYSTEM_V: usize = 2;
+static SIGNAL: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+
+unsafe extern "C" fn signal<const KIND: usize>(signal: c_int, handler: usize) -> usize {
+    type Set = unsafe extern "C" fn(c_int, usize) -> usize;
+    aides::expect_handler(handler, KIND != SYSTEM_V);
+    // SAFETY: as above.
+    unsafe { core::mem::transmute::<usize, Set>(SIGNAL[KIND].load(SeqCst))(signal, handler) }
+}
+
+/// They copy the process without telling `pthread_atfork`, or want it to have but one thread.
 #[cfg(target_os = "linux")]
 mod unannounced {
     use super::*;
@@ -253,6 +284,8 @@ mod unannounced {
             libc::SYS_clone | libc::SYS_clone3 => stop_working_aside(),
             #[cfg(target_arch = "x86_64")]
             libc::SYS_fork => stop_working_aside(),
+            libc::SYS_unshare => return unshare(a as c_int) as usize,
+            libc::SYS_setns => return setns(a as c_int, b as c_int) as usize,
             _ => {}
         }
         // SAFETY: as above.
@@ -261,6 +294,31 @@ mod unannounced {
                 number, a, b, c, d, e, f,
             )
         }
+    }
+
+    /// It takes the threads of the compiler a moment to go.
+    fn without_compiler(call: impl Fn() -> c_int) -> c_int {
+        stop_working_aside();
+        let is_refused = || std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL);
+        let mut result = call();
+        for _ in 0..200 {
+            if result == 0 || !is_refused() {
+                break;
+            }
+            std::thread::sleep(core::time::Duration::from_micros(100));
+            result = call();
+        }
+        result
+    }
+
+    pub(super) extern "C" fn unshare(flags: c_int) -> c_int {
+        // SAFETY: takes no pointer.
+        without_compiler(|| unsafe { libc::unshare(flags) })
+    }
+
+    pub(super) extern "C" fn setns(file: c_int, kind: c_int) -> c_int {
+        // SAFETY: as above.
+        without_compiler(|| unsafe { libc::setns(file, kind) })
     }
 }
 
@@ -274,6 +332,23 @@ pub(crate) fn replacement_of(symbol: crate::support::Lookup<'_>, name: &[u8]) ->
         b"thrd_create" => (c"thrd_create", &THRD_CREATE, thrd_create as *const ()),
         b"pthread_exit" => (c"pthread_exit", &PTHREAD_EXIT, pthread_exit as *const ()),
         b"thrd_exit" => (c"pthread_exit", &PTHREAD_EXIT, thrd_exit as *const ()),
+        b"sigaction" => (c"sigaction", &SIGACTION, sigaction as *const ()),
+        b"signal" | b"bsd_signal" => (c"signal", &SIGNAL[BSD], signal::<BSD> as *const ()),
+        b"sigset" => (c"sigset", &SIGNAL[SIGSET], signal::<SIGSET> as *const ()),
+        #[cfg(target_env = "gnu")]
+        b"sysv_signal" | b"__sysv_signal" => (
+            c"__sysv_signal",
+            &SIGNAL[SYSTEM_V],
+            signal::<SYSTEM_V> as *const (),
+        ),
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        b"pthread_atfork" | b"__register_atfork" => {
+            return crate::known::forks::register as *const ();
+        }
+        #[cfg(target_os = "linux")]
+        b"unshare" => return unannounced::unshare as *const (),
+        #[cfg(target_os = "linux")]
+        b"setns" => return unannounced::setns as *const (),
         #[cfg(target_os = "linux")]
         b"_Fork" => (c"_Fork", &unannounced::FORK, unannounced::fork as *const ()),
         #[cfg(target_os = "linux")]

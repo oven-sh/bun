@@ -61,6 +61,7 @@ pub(crate) const A_NO_TYPE: u32 = 1 << 28;
 /// In `mode`, beside the number of bytes.
 const MODE_OF_FLOAT: u8 = 32;
 const MODE_OF_VECTOR: u8 = 64;
+const MODE_OF_CALLS: u8 = 128;
 
 #[derive(Copy, Clone, Default)]
 pub(crate) struct Attr {
@@ -76,13 +77,14 @@ pub(crate) struct Attr {
     pub(crate) target: u32,
     pub(crate) priority: Option<NonZeroU16>,
 }
-/// Only those make a difference in which the system finds functions to call.
+/// Only those make a difference in which the system finds functions to call, or the program what it has put there.
 #[derive(Copy, Clone)]
 pub(crate) enum Section {
     Other,
     OfConstructors(u16),
     OfDestructors(u16),
     OfCallbacksForThreads(u16),
+    OfSet(u16),
 }
 impl Section {
     pub(crate) fn named(name: &[u8]) -> Section {
@@ -325,7 +327,7 @@ impl Tu {
                 let mut name = Vec::new();
                 self.string_bytes(&mut name)?;
                 name.pop();
-                at.section = Some(Section::named(&name));
+                at.section = Some(self.g.link.section_named(&name));
                 self.expect(RP)?;
             }
             AT_CLEANUP => {
@@ -397,9 +399,8 @@ impl Tu {
             }
             AT_MS_STRUCT => at.fl |= A_MS_STRUCT,
             AT_GCC_STRUCT => at.fl |= A_GCC_STRUCT,
-            AT_MS_ABI | AT_SYSV_ABI
-                if (sp == AT_MS_ABI) != self.g.options.target.follows_microsoft() =>
-            {
+            AT_MS_ABI if self.convention == Convention::SystemV => at.mode |= MODE_OF_CALLS,
+            AT_SYSV_ABI if self.convention == Convention::WindowsX64 => {
                 return self.err("unsupported: the calling convention of another system");
             }
             AT_SSO => return self.err("unsupported: scalar_storage_order"),
@@ -423,6 +424,15 @@ impl Tu {
     fn apply_mode(&mut self, ty: Ty, at: &mut Attr) -> Res<Ty> {
         self.check_depth()?;
         let t = *self.t(ty);
+        if at.mode & MODE_OF_CALLS != 0 {
+            at.mode &= !MODE_OF_CALLS;
+            let ty = if at.mode != 0 {
+                self.apply_mode(ty, at)?
+            } else {
+                ty
+            };
+            return self.called_as_on_windows(ty);
+        }
         if at.mode & MODE_OF_VECTOR != 0 && (KPTR..=KFUNC).contains(&t.kind) && !self.is_record(ty)
         {
             let base = self.apply_mode(t.base, at)?;
@@ -476,6 +486,35 @@ impl Tu {
             self.tm(vector).fl |= TF_SPREADS;
         }
         Ok(vector | ty & 3)
+    }
+    fn called_as_declared(&mut self, name: u32, ty: Ty) -> Res<Ty> {
+        let former = self.t(self.syms[self.idents[name].sym].ty);
+        match former.kind == KFUNC && former.fl & TF_AS_ON_WINDOWS != 0 {
+            true => self.called_as_on_windows(ty),
+            false => Ok(ty),
+        }
+    }
+    /// The function to which the type leads.
+    fn called_as_on_windows(&mut self, ty: Ty) -> Res<Ty> {
+        self.check_depth()?;
+        let t = *self.t(ty);
+        let new = match t.kind {
+            KPTR if t.fl & TF_BLOCK == 0 => {
+                let base = self.called_as_on_windows(t.base)?;
+                self.ptr_to(base)
+            }
+            KARRAY => {
+                let base = self.called_as_on_windows(t.base)?;
+                self.array_of(base, t.len)?
+            }
+            KFUNC => {
+                let function = self.clone_type(ty);
+                self.tm(function).fl |= TF_AS_ON_WINDOWS;
+                function
+            }
+            _ => ty,
+        };
+        Ok(new | ty & 3)
     }
     fn aligned_type(&mut self, ty: Ty, align: u32) -> Ty {
         let t = self.clone_type(ty);
@@ -681,8 +720,11 @@ impl Tu {
         if atomic {
             s.ty = self.atomic_type(s.ty)?;
         }
-        if s.at.mode != 0 {
+        if s.at.mode & !MODE_OF_CALLS != 0 {
+            let of_calls = s.at.mode & MODE_OF_CALLS;
+            s.at.mode &= !MODE_OF_CALLS;
             s.ty = self.apply_mode(s.ty, &mut s.at)?;
+            s.at.mode = of_calls;
         }
         s.ty |= q;
         Ok(s)
@@ -1295,14 +1337,20 @@ impl Tu {
             at.fl &= !A_PTR32;
             stars += 1;
         }
-        let mut open = false;
+        let (mut open, mut convention) = (false, 0);
         if *name == 0 {
             if self.tok.k() == IDENT {
                 *name = self.tok.v();
                 self.next()?;
             } else if self.tok.k() == LP {
                 self.next()?;
+                let outside = at.mode & MODE_OF_CALLS;
+                at.mode &= !MODE_OF_CALLS;
                 self.attributes(at)?;
+                if at.mode & MODE_OF_CALLS != 0 && self.tok.k() == STAR {
+                    (at.mode, convention) = (at.mode & !MODE_OF_CALLS, TF_AS_ON_WINDOWS);
+                }
+                at.mode |= outside;
                 if self.tok.k() == RP || self.tok.k() == ELLIPSIS || self.starts_type(self.tok) {
                     open = true;
                 } else {
@@ -1319,6 +1367,7 @@ impl Tu {
                 open = false;
                 let may_be_defined = self.depth == 0 && *name != 0 && self.ops.is_empty();
                 let f = self.parameters(may_be_defined)?;
+                self.tm(f).fl |= convention;
                 self.ops.push(DeclOp::Function(f));
             } else if self.tok.k() == LB {
                 self.next()?;
@@ -1553,6 +1602,7 @@ impl Tu {
                 }
                 let (d, newer) = (self.syms[s], self.declare(id, SY_GLOBAL, ty, 0));
                 self.syms[newer] = Sym { prev: s, ty, ..d };
+                self.pass_features_on(s, newer, 0);
                 return newer;
             }
             let v = self.gsym_of(s);
@@ -1560,6 +1610,11 @@ impl Tu {
             let inner = self.declare(id, d.kind, if keep { d.ty } else { ty }, v);
             self.syms[inner].fl = d.fl;
             return inner;
+        }
+        if storage == K_EXTERN {
+            let name = self.name(id);
+            self.g.declares_bound |=
+                matches!(name, b"end" | b"_end") || name.starts_with(b"__start_");
         }
         let s = self.declare(id, SY_GLOBAL, ty, 0);
         self.syms[s].fl = fl | if storage == K_STATIC { SF_STATIC } else { 0 };
@@ -1724,13 +1779,24 @@ impl Tu {
             return self.err_about("incomplete type", ty);
         }
         let declared = t.align.max(at.align).max(self.g.link.syms[g].align);
+        let section = (at.section).or_else(|| self.sections_declared.get(&g).copied());
+        let has_value = !matches!(initializer, Initializer::Absent) && self.init_depth == 0;
+        let set = match section.or_else(|| has_value.then_some(self.section)) {
+            Some(Section::OfSet(set)) if self.syms[s].kind != SY_TLS => Some(set),
+            _ => None,
+        };
+        let is_in_set = set.is_some();
+        let set = set.filter(|&it| (self.g.link).can_join(g, it, t.size, declared));
         let is_large_array = t.kind == KARRAY && (t.size >= 16 || t.size < 0);
-        let align = declared.max(if is_large_array { 16 } else { 1 });
-        let constants = self.constants_in(ty).filter(|_| at.section.is_none());
+        let align = declared.max(if is_large_array && !is_in_set { 16 } else { 1 });
+        let constants = match set {
+            Some(_) => Some(Holds::PartOfSet),
+            None => self.constants_in(ty).filter(|_| section.is_none()),
+        };
         if !matches!(initializer, Initializer::Absent) {
             let l = &mut self.g.link;
-            match at.section.unwrap_or(self.section) {
-                Section::Other => {}
+            match section.unwrap_or(self.section) {
+                Section::Other | Section::OfSet(_) => {}
                 Section::OfConstructors(priority) => l.ctors.push((priority, g)),
                 Section::OfDestructors(priority) => l.dtors.push((priority, g)),
                 Section::OfCallbacksForThreads(order) => l.callbacks_for_threads.push((order, g)),
@@ -1748,6 +1814,7 @@ impl Tu {
             self.syms[s].ty = ty;
             // A function that has been read without the value has to look the same when it is read again.
             let is_constant = g == first_unused
+                && !is_in_set
                 && self.qualifiers_of_elements(ty) == Q_CONST
                 && noted == self.g.link.noted();
             self.g.link.syms[g].fl |= G_INIT | if is_constant { G_CONSTANT } else { 0 };
@@ -1759,7 +1826,7 @@ impl Tu {
                 return self.err_about("incomplete type", ty);
             }
             self.tentative.push(s);
-        } else if self.g.options.common && self.syms[s].fl & SF_STATIC == 0 {
+        } else if self.g.options.common && self.syms[s].fl & SF_STATIC == 0 && !is_in_set {
             self.g.link.common.push((g, t.size as u64, align));
         } else if !(self.g.link).place_unless_placed(
             g,
@@ -1767,6 +1834,7 @@ impl Tu {
             align as u64,
             self.init_depth,
             match constants {
+                _ if set.is_some() => Holds::PartOfSet,
                 _ if self.depth != 0 => Holds::Zeros,
                 Some(constants) if t.size < 4096 => constants,
                 _ => Holds::ZerosSoFar,
@@ -1775,9 +1843,13 @@ impl Tu {
         {
             return self.err(DOES_NOT_FIT);
         }
-        let s = &mut self.g.link.syms[g];
+        let l = &mut self.g.link;
+        if let Some(set) = set.filter(|_| l.defines(g)) {
+            l.add_to_set(set, (l.syms[g].addr - l.base) as u32, l.syms[g].size, align);
+        }
+        let s = &mut l.syms[g];
         s.align = declared;
-        if at.fl & A_USED != 0 || at.section.is_some() {
+        if at.fl & A_USED != 0 || section.is_some() || is_in_set {
             s.fl |= G_POINTED_TO;
         }
         Ok(())
@@ -1828,11 +1900,14 @@ impl Tu {
             return it.sym;
         }
         l.syms[of].fl |= G_PROVISIONAL;
-        let fl = d.fl & !SF_WEAK | SF_STATIC;
+        let fl = d.fl & !SF_WEAK | SF_STATIC | SF_NOINLINE;
         let sym = self.syms.add(Sym { fl, v: 0, ..d });
         let stand_in = self.gsym_of(sym);
         self.g.link.syms[stand_in].align = self.g.link.syms[of].align;
-        self.pass_features_on(s, sym);
+        if self.kind(d.ty) == KFUNC {
+            // Programs count on that to keep what is handed to it from being left out.
+            self.pass_features_on(s, sym, crate::features::OPAQUE);
+        }
         self.g.link.provisional.push(Provisional {
             of,
             stand_in,
@@ -1986,6 +2061,9 @@ impl Tu {
                 if is_fn && at.fl & A_THREAD != 0 {
                     return self.err("a function cannot be thread-local");
                 }
+                if is_fn {
+                    ty = self.called_as_declared(name, ty)?;
+                }
                 self.check_global(name, ty, s.storage, &at)?;
                 if at.fl & A_INLINE != 0 && s.storage != K_STATIC {
                     self.declared_inline.push(name);
@@ -2066,6 +2144,10 @@ impl Tu {
                         let g = self.gsym_of(sym);
                         let it = &mut self.g.link.syms[g];
                         it.align = it.align.max(at.align);
+                    }
+                    if let (Some(section), K_EXTERN) = (at.section, s.storage) {
+                        let g = self.gsym_of(sym);
+                        self.sections_declared.insert(g, section);
                     }
                     self.note_alignment(sym, at.align);
                 }

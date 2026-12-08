@@ -236,6 +236,10 @@ impl Target {
         self.system == System::Windows
     }
 
+    pub(crate) fn is_linux(self) -> bool {
+        matches!(self.system, System::LinuxGnu | System::LinuxMusl)
+    }
+
     /// None if it is `double`.
     pub(crate) fn long_double(self) -> Option<Format> {
         match self.convention() {

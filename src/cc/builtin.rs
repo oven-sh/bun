@@ -3,7 +3,7 @@ use crate::features::{FMA, SSE4_1};
 use crate::float::LongDouble;
 use crate::ir::{self, *};
 use crate::lex::{self, *};
-use crate::target::{Arch, System};
+use crate::target::{Arch, Convention, System};
 use crate::types::*;
 use crate::util::*;
 use crate::*;
@@ -645,17 +645,20 @@ impl Tu {
     fn may_leave_errno(&self) -> bool {
         self.g.options.no_math_errno || self.g.options.target.system == System::MacOs
     }
-    /// The address of a `va_list`.
-    fn list_arg(&mut self) -> Res<u32> {
-        if self.kind(self.t_valist) == KARRAY {
-            return Ok(self.pointer_arg()?.n);
-        }
+    /// The address of a `va_list`, and what it follows.
+    fn list_arg(&mut self) -> Res<(u32, Convention)> {
         let e = self.assignment()?;
-        if !self.compatible(e.ty & !3, self.t_valist) {
-            return self.err("va_list required");
-        }
         self.end_of_arg()?;
-        Ok(self.address_of(e)?.n)
+        if self.kind(self.t_valist) != KARRAY {
+            if !self.compatible(e.ty & !3, self.t_valist) {
+                return self.err("va_list required");
+            }
+            return Ok((self.address_of(e)?.n, self.convention));
+        } else if self.kind(e.ty) == KPTR && self.kind(self.t(e.ty).base) == KCHAR {
+            return Ok((self.address_of(e)?.n, Convention::WindowsX64));
+        }
+        let e = self.rv(e)?;
+        Ok((self.pointer(e)?.n, self.convention))
     }
     /// The strongest if it is not known.
     fn order_arg(&mut self) -> Res<i64> {
@@ -957,27 +960,34 @@ impl Tu {
                 if self.f.flags & FN_VARARG == 0 {
                     return self.err("va_start in a function without variable arguments");
                 }
-                let ap = self.list_arg()?;
+                let (ap, convention) = self.list_arg()?;
+                if convention != self.convention_of_function() {
+                    return self.err("the list is for another calling convention");
+                }
                 let ap = self.stash(ap);
                 let mark = self.mark();
                 self.drop_args()?;
                 self.rewind(mark);
-                self.va_start(ap);
+                self.following(convention, |it| it.va_start(ap));
                 Ok(void(0))
             }
             VA_ARG => {
-                let ap = self.list_arg()?;
+                let (ap, convention) = self.list_arg()?;
                 let ap = if self.is_simple(ap) {
                     ap
                 } else {
                     self.stash(ap)
                 };
                 let ty = self.type_name()?;
-                self.va_arg(ap, ty)
+                self.following(convention, |it| it.va_arg(ap, ty))
             }
             VA_COPY => {
-                let (d, s) = (self.list_arg()?, self.list_arg()?);
-                Ok(void(self.copy(d, s, self.t(self.t_valist).size)))
+                let ((d, convention), (s, _)) = (self.list_arg()?, self.list_arg()?);
+                let size = match convention {
+                    Convention::WindowsX64 => 8,
+                    _ => self.t(self.t_valist).size,
+                };
+                Ok(void(self.copy(d, s, size)))
             }
             CLEAR_CACHE if self.g.options.target.arch == Arch::Arm64 => {
                 let range = [self.kept_pointer_arg()?.n, self.kept_pointer_arg()?.n];

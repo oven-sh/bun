@@ -442,6 +442,18 @@
 #define __builtin_FILE() ((const char*)__FILE__)
 #define __builtin_FUNCTION() ((const char*)__func__)
 #define __builtin_LINE() __LINE__
+#ifdef __x86_64__
+typedef char *__builtin_ms_va_list;
+#define __builtin_ms_va_start __builtin_va_start
+#define __builtin_ms_va_copy __builtin_va_copy
+#define __builtin_ms_va_end __builtin_va_end
+#ifndef _WIN32
+typedef __builtin_va_list __builtin_sysv_va_list;
+#define __builtin_sysv_va_start __builtin_va_start
+#define __builtin_sysv_va_copy __builtin_va_copy
+#define __builtin_sysv_va_end __builtin_va_end
+#endif
+#endif
 typedef __int128 __int128_t;
 typedef unsigned __int128 __uint128_t;
 typedef float _Float32;

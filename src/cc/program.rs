@@ -69,6 +69,8 @@ pub trait Memory: Send + Sync {
     fn base(&self) -> u64;
     /// All that lies in there is about to be used. False if there is not enough.
     fn provide(&mut self, part: core::ops::Range<u32>) -> bool;
+    /// What has not been provided.
+    fn let_gaps_be_read(&mut self, _part: core::ops::Range<u32>) {}
     fn read(&self, at: u32, into: &mut [u8]);
     fn write(&mut self, at: u32, bytes: &[u8]);
     /// All at once, and after all that has been written.
@@ -174,6 +176,7 @@ pub struct Options {
     pub(crate) ms_extensions: bool,
     pub(crate) no_builtin: bool,
     pub(crate) no_math_errno: bool,
+    pub(crate) reasons_to_be_strict: u8,
     pub(crate) no_system_headers: bool,
     pub(crate) pack: u8,
     pub(crate) prefers_archives: bool,
@@ -302,6 +305,10 @@ pub(crate) struct Global {
     pub(crate) heads: Vec<stmt::Head>,
     pub(crate) templates: Vec<Arc<inline::Template>>,
     pub(crate) templates_being_read: u32,
+    /// Of all variables or of a set, which the linker defines.
+    pub(crate) declares_bound: bool,
+    /// For exceptions of floating point arithmetic.
+    pub(crate) has_traps: bool,
     pub(crate) has_wide_vectors: bool,
     /// A packed structure may have some.
     pub(crate) misplaces_vectors: bool,
@@ -434,7 +441,10 @@ impl Tu {
             _ => v,
         };
         Signature {
-            result: self.value_type(t.base),
+            result: match t.fl & TF_AS_ON_WINDOWS {
+                0 => self.value_type(t.base),
+                _ => ValueType::Other,
+            },
             parameters: self
                 .params
                 .slice(t.first, t.first + t.nall)
@@ -704,6 +714,12 @@ impl Tu {
             }
         }
     }
+    /// The header has it once.
+    fn is_mentioned_beside(&self, header: &[u8], name: &[u8]) -> bool {
+        let find = |from: usize| Some(from + bun_highway::memmem(&self.g.text[from..], name)?);
+        self.g.files.iter().any(|it| it.path.ends_with(header))
+            && find(0).and_then(|at| find(at + 1)).is_some()
+    }
     fn export_main_of_object(&mut self) {
         let main = self.g.link.global(b"main", true);
         if self.g.link.syms[main].fl & G_OF_OBJECT != 0 {
@@ -720,6 +736,18 @@ impl Tu {
         self.g.link.add_given_objects();
         self.g.link.place_common();
         self.choose_among_weak_definitions();
+        let may_enable_traps = self.is_mentioned_beside(b"fenv.h", b"feenableexcept");
+        self.g.has_traps = self.is_mentioned_beside(b"mmintrin.h", b"_MM_SET_EXCEPTION_MASK");
+        if may_enable_traps
+            || self.g.declares_bound
+            || self.g.link.may_walk_through_sets(&self.g.text)
+        {
+            self.check_what_has_been_named()?;
+            self.g.link.take_members_for_what_has_been_named();
+            let first_unused = self.g.link.syms.n();
+            self.g.has_traps |= self.g.link.global(b"feenableexcept", true) < first_unused;
+        }
+        self.g.link.gather_sets();
         self.export_main_of_object();
         let mut entries = Vec::new();
         if let Some(engine) = self.g.options.entries_for {

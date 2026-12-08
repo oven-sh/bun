@@ -79,8 +79,11 @@ impl Tu {
                         .map(|it| self.declaration_of(it.ty, depth + 1))
                         .collect();
                     all.extend((t.fl & TF_VARIADIC != 0).then(|| "...".into()));
-                    all.extend((t.fl == 0 && t.n == 0).then(|| "void".into()));
+                    all.extend((t.fl & !TF_AS_ON_WINDOWS == 0 && t.n == 0).then(|| "void".into()));
                     inner += &format!("({})", all.join(", "));
+                    if t.fl & TF_AS_ON_WINDOWS != 0 {
+                        inner += " __attribute__((ms_abi))";
+                    }
                     ty = t.base;
                     continue;
                 }

@@ -85,7 +85,9 @@ pub(crate) struct Places {
     pub(crate) floats: Floats,
     /// What lies on the stack takes no more than its size.
     packs: bool,
-    convention: Convention,
+    pub(crate) convention: Convention,
+    /// By position.
+    numbers_of_gprs: [u8; 8],
 }
 /// Where floating point numbers go.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -116,6 +118,14 @@ impl Places {
             in_fpr: !(((convention == SystemV) as u16) << F80),
             packs: convention == AppleArm64,
             convention,
+            numbers_of_gprs: [0, 1, 2, 3, 4, 5, 6, 7],
+        }
+    }
+    /// For code generators that count the registers of System V.
+    fn as_on_windows() -> Places {
+        Places {
+            numbers_of_gprs: [3, 2, 4, 5, 0, 0, 0, 0],
+            ..Places::new(WindowsX64)
         }
     }
     pub(crate) fn address_of_result(&mut self) -> u32 {
@@ -144,7 +154,7 @@ impl Places {
     }
     /// The register for integers at the position that comes next.
     pub(crate) fn next_gpr(&self) -> Option<u32> {
-        (self.gpr < self.gprs).then_some(A_GPR | self.gpr)
+        (self.gpr < self.gprs).then(|| A_GPR | self.numbers_of_gprs[self.gpr as usize] as u32)
     }
     /// What follows stands for `...`.
     pub(crate) fn begin_unnamed(&mut self) {
@@ -161,7 +171,7 @@ impl Places {
             if self.gpr < self.gprs {
                 self.gpr += 1;
                 self.fpr += self.of_other_kind;
-                return A_GPR | (self.gpr - 1);
+                return A_GPR | self.numbers_of_gprs[(self.gpr as usize - 1) & 7] as u32;
             }
         } else if self.in_fpr >> mt & 1 != 0 && self.fpr < self.fprs {
             self.fpr += 1;
@@ -193,6 +203,28 @@ impl Places {
 impl Tu {
     pub(crate) fn places(&self) -> Places {
         Places::new(self.convention)
+    }
+    pub(crate) fn places_for(&mut self, function: &Type) -> Res<Places> {
+        if function.fl & TF_AS_ON_WINDOWS == 0 {
+            return Ok(self.places());
+        } else if self.is_wide(function.base) || self.t(function.base).mt == F80 {
+            return self.err_about("unsupported: with ms_abi a result of type", function.base);
+        }
+        Ok(Places::as_on_windows())
+    }
+    /// The one that is being read.
+    pub(crate) fn convention_of_function(&self) -> Convention {
+        match self.f.is_as_on_windows {
+            true => WindowsX64,
+            false => self.convention,
+        }
+    }
+    #[inline(always)]
+    pub(crate) fn following<T>(&mut self, it: Convention, work: impl FnOnce(&mut Tu) -> T) -> T {
+        let own = core::mem::replace(&mut self.convention, it);
+        let result = work(self);
+        self.convention = own;
+        result
     }
     /// The classes of the eightbytes.
     fn classes_of(&self, ty: Ty, off: u32, steps: &mut Steps) -> [u8; 8] {
@@ -298,17 +330,17 @@ impl Tu {
     /// How a struct, a union or an __int128 is passed.
     pub(crate) fn classify(&mut self, ty: Ty) -> u8 {
         let t = self.t(ty);
-        if t.abi != 0 {
-            return t.abi & !ABI_KNOWN;
-        }
-        let abi = if self.convention == WindowsX64 {
+        if self.convention == WindowsX64 {
             let members = self.members.slice(t.first, t.first + t.n);
             let is_flexible = members.last().is_some_and(|m| self.t(m.ty).size < 0);
-            match t.size {
+            return match t.size {
                 1 | 2 | 4 | 8 if !is_flexible => CL_INT,
                 _ => ABI_MEM,
-            }
-        } else if self.convention != SystemV {
+            };
+        } else if t.abi != 0 {
+            return t.abi & !ABI_KNOWN;
+        }
+        let abi = if self.convention != SystemV {
             match self.floats_in(ty, &mut Steps::new()) {
                 Some((U16, count @ 1..)) => ABI_HALVES | (count as u8 - 1),
                 Some((mt, count @ 1..)) => {
@@ -397,12 +429,10 @@ impl Tu {
         }
     }
     /// Though it is a value, which comes back in a register.
-    pub(crate) fn is_vector_by_reference(&self, ty: Ty) -> bool {
+    pub(crate) fn is_value_by_reference(&self, ty: Ty) -> bool {
         let t = self.t(ty);
         self.convention == WindowsX64
-            && t.kind == KVECTOR
-            && t.mt > I64
-            && t.size > self.t(t.base).size
+            && (t.mt == F80 || (t.kind == KVECTOR && t.mt > I64 && t.size > self.t(t.base).size))
     }
     /// On the stack. An aggregate has been classified.
     fn alignment_of_argument(&self, ty: Ty) -> u32 {
@@ -549,7 +579,7 @@ impl Tu {
                 (I32, 24, self.iconst(I32, (gprs - 8) * 8)),
                 (I32, 28, self.iconst(I32, (fprs - 8) * 16)),
             ],
-            WindowsX64 if gprs < 4 => &[(I64, 0, self.add_off(frame, 16 + gprs * 8))],
+            WindowsX64 if gprs < 4 => &[(I64, 0, self.add_off(frame, stack - 32 + gprs * 8))],
             AppleArm64 | WindowsX64 | WindowsArm64 => &[(I64, 0, self.add_off(frame, stack))],
         };
         for &(mt, off, v) in fields {
@@ -659,7 +689,7 @@ impl Tu {
             return self.err_about("no argument is of type", ty);
         }
         let abi = match (self.type_in_calls(ty), self.convention) {
-            _ if self.is_vector_by_reference(ty) => ABI_MEM,
+            _ if self.is_value_by_reference(ty) => ABI_MEM,
             _ if t.kind == KVECTOR && self.is_sole_double(ty) => ABI_MEM,
             (AGG, SystemV) => match self.classify(ty) {
                 ABI_FLOATS..ABI_MEM if t.size == 16 => CL_SSE,

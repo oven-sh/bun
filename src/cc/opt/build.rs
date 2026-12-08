@@ -645,14 +645,37 @@ impl Builder<'_> {
     }
 }
 
+/// Those that are followed by nothing but a jump come last.
+fn places_of_labels(input: &Input) -> Vec<u32> {
+    if input.labels.is_empty() {
+        return Vec::new();
+    }
+    let (ir, mut place) = (&input.ir, 0);
+    let mut of_label = vec![0; ir.back.n() as usize];
+    for (i, s) in ir.stmts.all().iter().enumerate().rev() {
+        match s.op {
+            S_LABEL => of_label[s.a as usize] = place,
+            S_NOP | S_SCOPE => {}
+            S_JMP => place = (ir.stmts.n() as usize + i) as u32,
+            _ => place = i as u32,
+        }
+    }
+    input.labels.iter().map(|&l| of_label[l as usize]).collect()
+}
+
 pub(super) fn build(input: &Input, world: &World<'_>) -> Option<Func> {
     let (ir, header) = (&input.ir, &input.header);
     let (variables, labels) = (header.var1 as usize + 1, header.label1 as usize);
     let mut f = Func::new(header.node1 as usize + 64);
     (f.flags, f.features, f.symbol) = (header.flags, input.features, header.func);
+    let may_float = |d: &Node| (F32..=V512).contains(&d.ty) || matches!(d.op, INSN | ASM);
+    match ir.nodes.all().iter().any(may_float) {
+        true => f.flags |= FN_FLOATS,
+        false => f.flags &= !FN_STRICT,
+    }
     f.flags |= ir.symbols_named().any(|g| world.traits.makes_strict(g)) as u32 * FN_STRICT;
     (f.target, f.is_arm64) = (world.link.target, world.link.target.arch == Arch::Arm64);
-    f.labels = input.labels.len() as u32;
+    f.places_of_labels = places_of_labels(input);
     f.vars = ir
         .vars
         .slice(0, header.var1)

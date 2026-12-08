@@ -88,6 +88,20 @@ static u64 getting_around(void) {
   return h;
 }
 
+static void *found[8];
+NOINLINE static int told_apart(int which) {
+  static void *const all[] = { &&a, &&b, &&c, &&d, &&e, &&f, &&g, &&h };
+  if (which < 0) { for (int i = 0; i < 8; i++) found[i] = all[i]; return 0; }
+  goto *all[which];
+  a: goto out; b: goto out; c: goto d; d: return 3; e: goto d; f: __builtin_unreachable(); g: __builtin_unreachable(); h: goto a;
+  out: return found[0] != 0;
+}
+static int are_told_apart(void) {
+  int same = told_apart(-1);
+  for (int i = 0; i < 8; i++) for (int j = 0; j < i; j++) same += found[i] == found[j];
+  return same * 100 + told_apart(0) + told_apart(1) + told_apart(2) + told_apart(3) + told_apart(4) + told_apart(7);
+}
+
 static struct instruction program[] = { { (void *)0, 4 }, { (void *)1, 3 }, { (void *)0, 2 }, { (void *)2, 0 } };
 static u64 run_threaded(void) { return threaded(program, 0); }
 static u64 run_patched(void) { return patched((unsigned char[]){ 0, 1, 0, 2 }, 0); }
@@ -99,4 +113,5 @@ int main(void) {
   threaded(program, 4); patched((unsigned char[]){ 2 }, 1);
   REPEAT(run_threaded); REPEAT(run_patched); REPEAT(run_relative); REPEAT(run_ranges); REPEAT(getting_around);
   printf("%ld\n", behind_many_variables());
+  printf("%d\n", are_told_apart());
 }

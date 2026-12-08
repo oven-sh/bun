@@ -1,4 +1,4 @@
-use super::{Bytes, OrDamaged, Unreadable, macho, up_to_zero};
+use super::{Bytes, OrDamaged, Unreadable, Version, macho, up_to_zero};
 use crate::link::hash;
 use crate::target::{System, Target};
 use core::ops::Range;
@@ -128,6 +128,11 @@ impl Archive {
             index = Some(found.sound()?);
         }
         let mut index = index.unwrap_or_default();
+        for it in index.iter_mut().filter(|_| target.is_linux()) {
+            if let (plain, Version::Default) = Version::of(&bytes[it.name.clone()]) {
+                (it.hash, it.name.end) = (hash(plain), it.name.start + plain.len());
+            }
+        }
         index.sort_by_key(|it| it.hash);
         Ok(Archive {
             path: path.to_vec(),
@@ -146,7 +151,11 @@ impl Archive {
             b".CRT$X",
             b"_personality",
         ];
-        (names.iter()).any(|name| bun_highway::memmem(&self.bytes, name).is_some())
+        names.iter().any(|name| self.mentions(name))
+    }
+
+    pub(super) fn mentions(&self, name: &[u8]) -> bool {
+        bun_highway::memmem(&self.bytes, name).is_some()
     }
 
     fn describe(&self, name: &[u8]) -> Vec<u8> {

@@ -1819,7 +1819,10 @@ impl Tu {
                     loop {
                         let t = self.lex_d();
                         match t.k() {
-                            STR => break self.section = Section::named(&self.unquoted(t)),
+                            STR => {
+                                let name = self.unquoted(t);
+                                break self.section = self.g.link.section_named(&name);
+                            }
                             RP | EOL => break,
                             _ => {}
                         }

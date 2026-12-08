@@ -526,6 +526,7 @@ impl Assembler {
             index_of: vec![0; self.symbols.len()],
         };
         output.object.libraries = core::mem::take(&mut self.libraries);
+        output.object.alternates = core::mem::take(&mut self.alternates);
         for (i, it) in self.sections.iter().enumerate() {
             output.object.sections.push(OwnSection {
                 name: it.name.clone(),

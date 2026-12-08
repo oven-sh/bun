@@ -1787,7 +1787,7 @@ pub(in crate::opt) fn emit(
     clear_upper_halves(f, code);
     let frame = frame_of(f, code, allocation, &variables);
     let (is_windows, machine) = (f.target.follows_microsoft(), machine(f));
-    let layout = lay_out(code, &machine, f.labels);
+    let layout = lay_out(code, &machine, &f.places_of_labels);
     let code = &*code;
     let mut e = Emitter {
         f,
@@ -1871,6 +1871,9 @@ pub(in crate::opt) fn emit(
                 Vec::new()
             }
         };
+        if layout.takes_room[b as usize] && jumps.is_empty() && e.here() == start {
+            e.bytes(&[0x90]);
+        }
         let mut known = [e.known; 2];
         if last.op == BRANCH
             && block.succs[0] != block.succs[1]
@@ -2037,11 +2040,11 @@ pub(in crate::opt) fn emit(
             .sum();
         at - it.bytes[0] + it.at + added
     };
+    let size_of_code = bytes.len() as u32;
     let label = |number: u32| match layout.block_of_label[number as usize] {
-        NONE => 0,
+        NONE => size_of_code + number,
         b => place_of(b),
     };
-    let size_of_code = bytes.len() as u32;
     let mut tables = Vec::new();
     for (_, blocks) in &code.tables {
         bytes.resize(bytes.len().next_multiple_of(4), 0xcc);
@@ -2100,7 +2103,7 @@ pub(in crate::opt) fn emit(
             16
         },
         references,
-        offsets_of_labels: (1..=f.labels).map(label).collect(),
+        offsets_of_labels: (1..layout.block_of_label.len() as u32).map(label).collect(),
         literals: code.literals(),
         prologue: match is_windows && (description.len() > 4 || f.flags & FN_ENTRY_POINT != 0) {
             true => Prologue::X64(description),

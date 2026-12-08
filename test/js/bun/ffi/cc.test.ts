@@ -10,6 +10,7 @@ import {
   isArm64,
   isLinux,
   isMacOS,
+  isMusl,
   isWindows,
   makeTreeSync,
   normalizeBunSnapshot,
@@ -1207,6 +1208,64 @@ describe("several files", () => {
 const compiler = Bun.which("clang") ?? Bun.which("cc");
 const ofCpp = Bun.which("clang++") ?? Bun.which("c++");
 const archiver = Bun.which("llvm-ar") ?? Bun.which("ar");
+it.skipIf(!isLinux || isMusl).each(["-ftrapping-math", "-ffp-exception-behavior=strict", "-ffp-model=strict"])(
+  "%s keeps a division behind its condition",
+  async flags => {
+    using dir = tempDir("bun-ffi-cc-traps", {
+      "a.c": `
+        #define _GNU_SOURCE
+        #include <dlfcn.h>
+        #include <fenv.h>
+        __attribute__((noinline)) float sum(const float *a, float by, int n) {
+          float all = 0;
+          for (int i = 0; i < n; i++) if (a[i] > 5) all += 1 / by; else all += a[i];
+          return all;
+        }
+        int f(void) {
+          static const float a[64] = { 1, 2 }; volatile float zero = 0;
+          ((int (*)(int))dlsym(RTLD_DEFAULT, "feenable" "except"))(FE_DIVBYZERO);
+          int result = sum(a, zero, 64);
+          ((int (*)(int))dlsym(RTLD_DEFAULT, "fedisable" "except"))(FE_DIVBYZERO);
+          return result;
+        }`,
+      "index.js": `
+        const symbols = { f: { returns: "int" } };
+        console.log(require("bun:ffi").cc({ source: "a.c", flags: "${flags}", symbols }).symbols.f());`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "index.js"],
+      cwd: String(dir),
+      env: { ...bunEnv, BUN_DEBUG_C_OPTIMIZE_AFTER: "1" },
+      stderr: "inherit",
+    });
+    expect(await proc.stdout.text()).toBe("3\n");
+    expect(await proc.exited).toBe(0);
+  },
+);
+
+it.skipIf(!isLinux || isMusl)("close() takes back what pthread_atfork has been given", async () => {
+  using dir = tempDir("bun-ffi-cc-atfork", {
+    "handles.c": `
+      #include <pthread.h>
+      #include <time.h>
+      static void handle(void) {}
+      int f(void) { return pthread_atfork(handle, handle, handle) + pthread_atfork(handle, tzset, 0); }`,
+    "forks.c": `
+      #include <sys/wait.h>
+      #include <unistd.h>
+      int f(void) { int status, child = fork(); if (!child) _exit(7); waitpid(child, &status, 0); return WEXITSTATUS(status); }`,
+    "index.js": `
+      const [handles, forks] = ["handles.c", "forks.c"].map(source =>
+        require("bun:ffi").cc({ source, symbols: { f: { returns: "int" } } }));
+      console.log(handles.symbols.f(), forks.symbols.f());
+      handles.close();
+      console.log(forks.symbols.f());`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "index.js"], cwd: String(dir), env: bunEnv, stderr: "inherit" });
+  expect(await proc.stdout.text()).toBe("0 7\n7\n");
+  expect(await proc.exited).toBe(0);
+});
+
 describe("assembly", () => {
   const name = isMacOS ? "_f" : "f";
   const returns = (value: string) =>
@@ -1239,6 +1298,10 @@ describe("assembly", () => {
 
 describe.skipIf(!compiler || !archiver)("what another compiler has made", () => {
   let files: ReturnType<typeof tempDir>, dir: string;
+  const run = async (...cmd: string[]) => {
+    await using proc = Bun.spawn({ cmd, cwd: dir, env: bunEnv, stdio: ["ignore", "inherit", "inherit"] });
+    expect(await proc.exited).toBe(0);
+  };
   beforeAll(async () => {
     files = tempDir("bun-ffi-cc-objects", {
       "a.c": `
@@ -1295,6 +1358,45 @@ describe.skipIf(!compiler || !archiver)("what another compiler has made", () => 
         console.log(again()());
         copyFileSync("empty.a", "libchanges.a");
         try { again(); } catch (error) { console.log(error.message); }`,
+      "walks.c": `
+        extern int __start_set[], __stop_set[];
+        int member(void), versioned(void);
+        static int own __attribute__((used, section("set"))) = 1;
+        int walks(void) { int sum = member() + versioned(); for (int *it = __start_set; it < __stop_set; it++) sum += *it; return sum; }`,
+      "member.c": `
+        static volatile int own __attribute__((section("set"))) = 10, *volatile again = &own;
+        int member(void) { own += 4; *again += 6; return 300; }`,
+      "versioned.c": `int newer(void) { return 4000; } asm(".symver newer, versioned@@V2");`,
+      "unwanted.c": `static int own __attribute__((used, section("set"))) = 50000; int unwanted;`,
+      "adds.c": `int own __attribute__((section("set"))) = 600000, walks(void); int f(void) { return walks(); }`,
+      "calls-back.c": `
+        #include <stdlib.h>
+        __attribute__((constructor)) static void start(void) { ((void (*)(void))strtoull(getenv("CALLBACK"), 0, 10))(); }`,
+      "loads.c": `
+        #include <dlfcn.h>
+        #include <signal.h>
+        #include <stdio.h>
+        #include <stdlib.h>
+        #include <unistd.h>
+        #ifdef __linux__
+        #include <sys/prctl.h>
+        #endif
+        static int result;
+        static void handle(int number) {}
+        static void callback(void) { result = 2 + (getppid() != 0); }
+        int main(void) {
+          char address[32];
+          sigset_t one;
+          snprintf(address, sizeof address, "%llu", (unsigned long long)callback);
+          setenv("CALLBACK", address, 1);
+          signal(SIGUSR1, handle);
+          sigemptyset(&one), sigaddset(&one, SIGUSR1), sigprocmask(SIG_BLOCK, &one, 0);
+          #ifdef __linux__
+          prctl(PR_SET_PDEATHSIG, SIGKILL);
+          #endif
+          dlopen("./calls-back.so", RTLD_NOW);
+          return result;
+        }${Buffer.alloc(1 << 20, "\n")}`,
       "damaged.a": "!<arch>\n/               0",
       "helpers.c": `
         volatile unsigned __int128 x = (unsigned __int128)6 << 100, y = (unsigned __int128)1 << 100;
@@ -1318,16 +1420,16 @@ describe.skipIf(!compiler || !archiver)("what another compiler has made", () => 
         extern "C" int f() { try { thrower(40); } catch (int n) { return n + unwound; } return 0; }`,
     });
     dir = String(files);
-    const run = async (...cmd: string[]) => {
-      await using proc = Bun.spawn({ cmd, cwd: dir, env: bunEnv, stdio: ["ignore", "inherit", "inherit"] });
-      expect(await proc.exited).toBe(0);
-    };
     await Promise.all([
       ...["a", "b", "unused", "names"].map(name => run(compiler!, "-O1", "-w", "-c", name + ".c", "-o", name + ".o")),
       run(compiler!, "-O1", "-fstack-protector-all", "-c", "helpers.c", "-o", "helpers.o"),
       ...["statics", "throws"].map(name => ofCpp && run(ofCpp, "-O1", "-c", name + ".cpp", "-o", name + ".o")),
     ]);
     await run(archiver!, "rcs", "libsome.a", "a.o", "b.o", "unused.o", "names.o");
+    if (!isLinux) return;
+    const ofSet = ["walks", "member", "versioned", "unwanted"];
+    await Promise.all(ofSet.map(name => run(compiler!, "-O1", "-fPIC", "-c", name + ".c", "-o", name + ".o")));
+    await run(archiver!, "rcs", "libset.a", ...ofSet.map(name => name + ".o"));
   });
   afterAll(() => files[Symbol.dispose]());
 
@@ -1368,6 +1470,24 @@ describe.skipIf(!compiler || !archiver)("what another compiler has made", () => 
     const { symbols, close } = link(["source.c", "a.s", "b.s"]);
     expect(symbols.f()).toBe(102345110);
     close();
+  });
+
+  it
+    .skipIf(!isLinux)
+    .each([
+      [["adds.c", "libset.a"]],
+      [["adds.c", "walks.c", "libset.a"]],
+      [["adds.c", "walks.o", "member.c", "versioned.o"]],
+    ])("adds to the sections that a program walks through: %j", names => {
+    const { symbols, close } = link(names);
+    expect(symbols.f()).toBe(604321);
+    close();
+  });
+
+  it.skipIf(isWindows)("may call back from a constructor while signals are held back", async () => {
+    await run(compiler!, "-shared", "-fPIC", "calls-back.c", "-o", "calls-back.so");
+    await using proc = Bun.spawn({ cmd: [bunExe(), "loads.c"], cwd: dir, env: bunEnv, stderr: "inherit" });
+    expect(await proc.exited).toBe(3);
   });
 
   it("finds what comes with its compiler", () => {

@@ -894,7 +894,7 @@ pub(in crate::opt) fn emit(
     if frame.end_of_slots > MOST_BYTES_UP_TO_END_OF_SLOTS {
         return None;
     }
-    let layout = lay_out(code, &machine(f, code), f.labels);
+    let layout = lay_out(code, &machine(f, code), &f.places_of_labels);
     let code = &*code;
     let in_loops = (layout.order.iter()).filter(|&&b| code.blocks[b as usize].is_in_loop);
     let moves = (in_loops.flat_map(|&b| code.insts_of(b))).filter(|d| d.op == MOVE);
@@ -979,6 +979,9 @@ pub(in crate::opt) fn emit(
                 Vec::new()
             }
         };
+        if layout.takes_room[b as usize] && jumps.is_empty() && e.here() == start {
+            e.put(NO_OPERATION);
+        }
         let mut known = [e.known; 2];
         if last.op == BRANCH
             && succs[0] != succs[1]
@@ -1037,8 +1040,9 @@ pub(in crate::opt) fn emit(
         let it = &placed[placed.partition_point(|it| it.words[1] <= at)];
         at - it.words[0] + it.at
     };
+    let size_of_code = words.len() as u32 * 4;
     let label = |number: u32| match layout.block_of_label[number as usize] {
-        NONE => 0,
+        NONE => size_of_code + number,
         b => place_of(b),
     };
     let mut tables = Vec::new();
@@ -1081,7 +1085,7 @@ pub(in crate::opt) fn emit(
         size_of_code: end * 4,
         alignment: 16,
         references,
-        offsets_of_labels: (1..=f.labels).map(label).collect(),
+        offsets_of_labels: (1..layout.block_of_label.len() as u32).map(label).collect(),
         literals: code.literals(),
         prologue: match end_of_prologue {
             0 => Prologue::None,

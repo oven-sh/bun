@@ -116,6 +116,19 @@ impl Region {
     }
 }
 
+/// Zeros, or null. The handler of a signal may ask for them.
+pub(crate) fn take_pages(len: usize) -> *mut u8 {
+    let region = Region::map_at(0, len, READ_WRITE, 0).map(core::mem::ManuallyDrop::new);
+    region.map_or(core::ptr::null_mut(), |it| it.ptr)
+}
+
+/// # Safety
+/// As `take_pages` has returned them, and nothing uses them any more.
+pub(crate) unsafe fn give_back_pages(start: *mut u8, len: usize) {
+    // SAFETY: as the caller says.
+    unsafe { libc::munmap(start.cast(), len) };
+}
+
 pub(crate) fn bytes_of_page() -> u32 {
     // SAFETY: takes no pointer.
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u32 }
@@ -287,6 +300,16 @@ impl Region {
         self.make_accessible(part.start as usize, part.len())
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn let_gaps_be_read(&self, part: Range<u32>) {
+        for at in (part.start as usize..part.end as usize).step_by(BYTES_OF_UNIT) {
+            if let Some(unit) = self.first_inaccessible_unit(at, 1) {
+                let start = unit * BYTES_OF_UNIT;
+                self.protect(start..start + BYTES_OF_UNIT, libc::PROT_READ);
+            }
+        }
+    }
+
     pub(crate) fn read(&self, at: u32, into: &mut [u8]) {
         let from = self.part(at as usize, into.len());
         if self
@@ -391,6 +414,11 @@ pub(crate) fn take_no_signals() {
     }
 }
 
+#[cfg(target_os = "macos")]
+type Signals = u32;
+#[cfg(not(target_os = "macos"))]
+type Signals = u64;
+
 /// Holds back the signals whose handler could be C code that has yet to be compiled, and leaves `errno` as it was.
 pub(crate) struct Undisturbed {
     errno: c_int,
@@ -401,7 +429,7 @@ impl Undisturbed {
     pub(crate) fn begin() -> Undisturbed {
         let (mut all, mut mask) = (
             core::mem::MaybeUninit::uninit(),
-            core::mem::MaybeUninit::uninit(),
+            core::mem::MaybeUninit::zeroed(),
         );
         // SAFETY: `sigfillset` initializes `all`, and `pthread_sigmask` initializes `mask`.
         unsafe {
@@ -420,6 +448,11 @@ impl Undisturbed {
     pub(crate) fn keep_latest_error(&mut self) {
         // SAFETY: it is this thread's.
         self.errno = unsafe { *errno_location() };
+    }
+
+    pub(crate) fn were_some_held_back(&self) -> bool {
+        // SAFETY: the first bytes, which have all that there are.
+        unsafe { self.mask.as_ptr().cast::<Signals>().read() != 0 }
     }
 }
 

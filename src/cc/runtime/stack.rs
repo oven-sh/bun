@@ -25,6 +25,8 @@ static STACK: Mutex<Option<Stack>> = Mutex::new(None);
 static WORK: Mutex<()> = Mutex::new(());
 /// The thread that holds `STACK`, or zero.
 static OCCUPANT: AtomicUsize = AtomicUsize::new(0);
+/// That thread.
+static MAY_BE_IN_HANDLER: AtomicBool = AtomicBool::new(false);
 static PROCESS: AtomicU32 = AtomicU32::new(0);
 
 static IS_AT_WORK: AtomicBool = AtomicBool::new(false);
@@ -81,21 +83,34 @@ pub(crate) fn this_process() -> Option<u32> {
 }
 
 /// On another thread, until it returns false. The caller is in the compiler. False if there is no thread.
-pub(crate) fn work_aside(mut step: impl FnMut() -> bool + Send + 'static) -> bool {
+pub(crate) fn work_aside(step: Step) -> bool {
+    match aides::take(step) {
+        Ok(()) => true,
+        Err(step) => !MAY_BE_IN_HANDLER.load(Relaxed) && start_thread(|| repeat(step)),
+    }
+}
+
+type Step = Box<dyn FnMut() -> bool + Send>;
+
+fn repeat(mut step: Step) {
+    let mut goes_on = true;
+    while goes_on {
+        let _held = lock_work();
+        IS_AT_WORK.store(true, SeqCst);
+        goes_on = !IS_TO_STOP.load(SeqCst) && step();
+        IS_AT_WORK.store(false, SeqCst);
+    }
+}
+
+fn start_thread(run: impl FnOnce() + Send + 'static) -> bool {
     let thread = std::thread::Builder::new().name("C compiler".into());
-    let run = move || {
+    take_no_signals();
+    let started = thread.stack_size(BYTES).spawn(|| {
         let _rounding = DefaultRounding::begin();
         IS_IN_THE_COMPILER.set(true);
-        let mut goes_on = true;
-        while goes_on {
-            let _held = lock_work();
-            IS_AT_WORK.store(true, SeqCst);
-            goes_on = !IS_TO_STOP.load(SeqCst) && step();
-            IS_AT_WORK.store(false, SeqCst);
-        }
-    };
-    take_no_signals();
-    thread.stack_size(BYTES).spawn(run).is_ok()
+        run();
+    });
+    started.is_ok()
 }
 
 pub(crate) fn works_aside() -> bool {
@@ -112,7 +127,170 @@ pub(crate) fn stop_working_aside() {
             std::thread::sleep(core::time::Duration::from_micros(50));
         }
         HAS_STOPPED.store(true, SeqCst);
+        aides::dismiss();
     }
+}
+
+/// A signal may interrupt an allocator. One thread gets in for the code that handles it, and one stays to work aside, for none can be started then.
+#[cfg(unix)]
+pub(crate) mod aides {
+    use super::*;
+    use bun_threading::{Futex, Guarded};
+    use core::sync::atomic::AtomicPtr;
+
+    const IS_IDLE: u32 = 0;
+    const IS_ASKED: u32 = 1;
+    const IS_DISMISSED: u32 = 2;
+    static STATE: AtomicU32 = AtomicU32::new(IS_IDLE);
+    static WORK: AtomicPtr<c_void> = AtomicPtr::new(core::ptr::null_mut());
+    /// For the holder of `STACK`.
+    static STEPS: Guarded<Vec<Step>> = Guarded::new(Vec::new());
+    static NEWS_ABOUT_STEPS: AtomicU32 = AtomicU32::new(0);
+    static ENGAGED_BY: AtomicU32 = AtomicU32::new(0);
+    static LIVE_IN: AtomicU32 = AtomicU32::new(0);
+    static HAS_HANDLERS: AtomicBool = AtomicBool::new(false);
+    static ONE_HOLDS_NOTHING_BACK: AtomicBool = AtomicBool::new(false);
+
+    fn change_to(state: u32) {
+        STATE.store(state, SeqCst);
+        Futex::wake(&STATE, u32::MAX);
+    }
+
+    fn wait_while(state: u32) {
+        while STATE.load(SeqCst) == state {
+            Futex::wait_forever(&STATE, state);
+        }
+    }
+
+    fn tell_about_steps() {
+        NEWS_ABOUT_STEPS.fetch_add(1, SeqCst);
+        Futex::wake(&NEWS_ABOUT_STEPS, 1);
+    }
+
+    /// While nothing waits.
+    fn prepare_allocators() {
+        drop(core::hint::black_box(Box::new(0)));
+        // SAFETY: what has just been allocated.
+        unsafe { libc::free(core::hint::black_box(libc::malloc(1))) };
+    }
+
+    fn take_steps() {
+        prepare_allocators();
+        loop {
+            let news = NEWS_ABOUT_STEPS.load(SeqCst);
+            match enter_from_aside(|_| STEPS.lock().pop()) {
+                Some(step) => repeat(step),
+                None if STATE.load(SeqCst) == IS_DISMISSED => return,
+                None => Futex::wait_forever(&NEWS_ABOUT_STEPS, news),
+            }
+        }
+    }
+
+    fn serve() {
+        prepare_allocators();
+        loop {
+            wait_while(IS_IDLE);
+            if STATE.load(SeqCst) == IS_DISMISSED {
+                return;
+            }
+            // SAFETY: `ask` has stored this type, and waits.
+            let work = unsafe { &mut *WORK.load(SeqCst).cast::<&mut dyn FnMut(usize)>() };
+            occupy(work);
+            change_to(IS_IDLE);
+        }
+    }
+
+    pub(super) fn may_be_in_handler(undisturbed: &Undisturbed) -> bool {
+        HAS_HANDLERS.load(Relaxed)
+            && (ONE_HOLDS_NOTHING_BACK.load(Relaxed) || undisturbed.were_some_held_back())
+    }
+
+    fn are_there() -> bool {
+        works_aside() && this_process() == Some(LIVE_IN.load(Relaxed))
+    }
+
+    /// False if it has not been done. The caller holds `STACK`.
+    pub(super) fn ask(mut work: &mut dyn FnMut(usize)) -> bool {
+        if !are_there() || crate::loader::is_held_by_this_thread() {
+            return false;
+        }
+        WORK.store((&raw mut work).cast(), SeqCst);
+        change_to(IS_ASKED);
+        wait_while(IS_ASKED);
+        true
+    }
+
+    pub(super) fn take(step: Step) -> Result<(), Step> {
+        if !are_there() {
+            return Err(step);
+        }
+        STEPS.lock().push(step);
+        tell_about_steps();
+        Ok(())
+    }
+
+    /// The caller handles no signal.
+    pub(crate) fn engage() {
+        if !is_in_the_compiler() && process_without().is_some() {
+            let _undisturbed = Undisturbed::begin();
+            engage_with(&lock());
+        }
+    }
+
+    fn process_without() -> Option<u32> {
+        let process = HAS_HANDLERS.load(Relaxed).then(this_process)?;
+        process.filter(|&it| it != ENGAGED_BY.load(Relaxed))
+    }
+
+    pub(super) fn engage_with(_: &Held) {
+        if let Some(process) = process_without()
+            && works_aside()
+        {
+            ENGAGED_BY.store(process, Relaxed);
+            if start_thread(take_steps) && start_thread(serve) {
+                LIVE_IN.store(process, Relaxed);
+            }
+        }
+    }
+
+    /// Ahead of the call that sets it. `holds_back`: its signal has to wait while it runs.
+    pub(crate) fn expect_handler(handler: usize, holds_back: bool) {
+        if [libc::SIG_DFL, libc::SIG_IGN].contains(&handler) {
+            return;
+        }
+        let is_in_none = !may_be_in_handler(&Undisturbed::begin());
+        HAS_HANDLERS.store(true, Relaxed);
+        ONE_HOLDS_NOTHING_BACK.fetch_or(!holds_back, Relaxed);
+        if is_in_none {
+            engage();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn dismiss() {
+        if !is_in_the_compiler() && this_process() == Some(ENGAGED_BY.load(Relaxed)) {
+            let _held = lock();
+            change_to(IS_DISMISSED);
+            tell_about_steps();
+        }
+    }
+}
+
+#[cfg(windows)]
+mod aides {
+    pub(super) fn take(step: super::Step) -> Result<(), super::Step> {
+        Err(step)
+    }
+
+    pub(super) fn may_be_in_handler(_: &super::Undisturbed) -> bool {
+        false
+    }
+
+    pub(super) fn ask(_: &mut dyn FnMut(usize)) -> bool {
+        false
+    }
+
+    pub(super) fn engage_with(_: &super::Held) {}
 }
 
 fn new_stack() -> Option<Stack> {
@@ -161,8 +339,8 @@ pub(crate) fn enter<R>(work: impl FnOnce(usize) -> Result<R, Diagnostic>) -> Res
         )
         .into());
     }
-    let _undisturbed = Undisturbed::begin();
-    run_with(lock(), work)
+    let undisturbed = Undisturbed::begin();
+    run_with(lock(), &undisturbed, work)
 }
 
 pub(crate) fn is_in_the_compiler() -> bool {
@@ -181,9 +359,14 @@ pub(crate) fn with_compiler_at_rest(work: impl FnOnce()) {
 
 /// For a step of the work aside, which has a stack of the same size to itself.
 pub(crate) fn enter_from_aside<R>(work: impl FnOnce(usize) -> R) -> R {
-    let held = lock();
+    let _held = lock();
+    occupy(work)
+}
+
+fn occupy<R>(work: impl FnOnce(usize) -> R) -> R {
     OCCUPANT.store(this_thread(), Relaxed);
-    let result = work((&raw const held).addr() - (BYTES - BYTES_KEPT_FREE));
+    let stack_limit = (&raw const work).addr() - (BYTES - BYTES_KEPT_FREE);
+    let result = work(stack_limit);
     OCCUPANT.store(0, Relaxed);
     result
 }
@@ -195,26 +378,35 @@ pub(crate) fn enter_unless_occupied<R: Default>(
     if OCCUPANT.load(Relaxed) != 0 {
         return Ok(R::default());
     }
-    let _undisturbed = Undisturbed::begin();
+    let undisturbed = Undisturbed::begin();
     match STACK.try_lock() {
-        Ok(stack) => run_with(stack, work),
-        Err(TryLockError::Poisoned(it)) => run_with(it.into_inner(), work),
+        Ok(stack) => run_with(stack, &undisturbed, work),
+        Err(TryLockError::Poisoned(it)) => run_with(it.into_inner(), &undisturbed, work),
         Err(TryLockError::WouldBlock) => Ok(R::default()),
     }
 }
 
 fn run_with<R>(
-    stack: Held,
+    mut stack: Held,
+    undisturbed: &Undisturbed,
     work: impl FnOnce(usize) -> Result<R, Diagnostic>,
 ) -> Result<R, Diagnostic> {
     let (mut work, mut result) = (Some(work), None);
-    run_on_stack(stack, &mut |stack_limit| {
-        result = work.take().map(|it| it(stack_limit));
-    });
+    let mut run = |stack_limit| result = work.take().map(|it| it(stack_limit));
+    let may_be_in_handler = aides::may_be_in_handler(undisturbed);
+    if !may_be_in_handler {
+        // The child of a `fork` has the handlers of its parent.
+        aides::engage_with(&stack);
+    }
+    if !may_be_in_handler || !aides::ask(&mut run) {
+        MAY_BE_IN_HANDLER.store(may_be_in_handler, Relaxed);
+        run_on_stack(&mut stack, &mut run);
+        MAY_BE_IN_HANDLER.store(false, Relaxed);
+    }
     result.unwrap_or_else(|| Err(no_address_space()))
 }
 
-fn run_on_stack(mut stack: Held, work: &mut dyn FnMut(usize)) {
+fn run_on_stack(stack: &mut Option<Stack>, work: &mut dyn FnMut(usize)) {
     let _rounding = DefaultRounding::begin();
     if stack.is_none() {
         *stack = new_stack();

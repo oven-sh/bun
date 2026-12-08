@@ -183,6 +183,12 @@ impl Options {
         }
     }
 
+    fn be_strict(&mut self, reasons: u8, is_on: bool) {
+        self.reasons_to_be_strict = self.reasons_to_be_strict & !reasons | (is_on as u8 * reasons);
+        self.features =
+            self.features & !STRICT | ((self.reasons_to_be_strict != 0) as Features * STRICT);
+    }
+
     fn take_feature(&mut self, name: &[u8]) {
         let without = name.strip_prefix(b"no-");
         let is_on = without.is_none();
@@ -195,9 +201,14 @@ impl Options {
                 self.features &= !WRAPS;
                 self.features |= (is_on == (name == b"wrapv")) as Features * WRAPS;
             }
-            b"rounding-math" => {
-                self.features = self.features & !STRICT | (is_on as Features * STRICT)
+            b"rounding-math" => self.be_strict(1, is_on),
+            b"trapping-math" => self.be_strict(2, is_on),
+            b"signaling-nans" => self.be_strict(4, is_on),
+            b"fp-exception-behavior=strict" | b"fp-exception-behavior=maytrap" => {
+                self.be_strict(2, true)
             }
+            b"fp-exception-behavior=ignore" => self.be_strict(2, false),
+            b"fp-model=strict" => self.be_strict(3, true),
             b"math-errno" => self.no_math_errno = !is_on,
             b"ms-extensions" => self.ms_extensions = is_on,
             b"pack-struct" => self.pack = is_on as u8,

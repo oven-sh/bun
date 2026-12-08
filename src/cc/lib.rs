@@ -47,7 +47,7 @@ mod x64;
 pub use entries::Engine;
 pub use features::{this_machine_has, this_machine_has_avx2};
 pub use float::{float_from_half, half_from_double, half_from_long_double};
-pub use link::{BYTES_OF_PROGRAM, EXECUTABLE};
+pub use link::{BYTES_OF_PROGRAM, EXECUTABLE, VARIABLES};
 #[cfg(debug_assertions)]
 pub use opt::debug::debug_optimizer;
 pub use opt::{Name, function_being_optimized};

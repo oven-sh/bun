@@ -79,6 +79,8 @@ pub(crate) struct Tu {
     pub(crate) is_type_of_member: bool,
     /// Of `#pragma data_seg`.
     pub(crate) section: decl::Section,
+    /// By symbol, for the definition that follows.
+    pub(crate) sections_declared: BTreeMap<u32, decl::Section>,
     pub(crate) table_mask: u32,
     pub(crate) mac_limit: u32,
     pub(crate) hide0: u32,
@@ -212,6 +214,7 @@ impl Tu {
             in_directive: false,
             is_type_of_member: false,
             section: decl::Section::Other,
+            sections_declared: BTreeMap::new(),
             table_mask: entries - 1,
             mac_limit: u32::MAX,
             hide0: 0,

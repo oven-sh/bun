@@ -17,7 +17,7 @@
 //! `@` is the word, in which `*` is `s`, `u`, `p` or `f`. An operand gets the arrangement of its type, or with `.B` bytes, with `.H` half of the lanes,
 //! with `.T` even one lane, and with `.E` the size alone. Scalars are in vector registers unless `%e`, `%w` or `%x` names them.
 use super::*;
-use crate::target::{System, Target};
+use crate::target::Target;
 
 static TABLE: &[u8] = include_bytes!("arm64.txt");
 
@@ -77,7 +77,7 @@ impl Operand {
             let name = ["int", "uint", "poly", "float", "bfloat"][at];
             return format!("{name}{bits}x{lanes}x{}_t", self.count);
         }
-        let has_long = matches!(target.system, System::LinuxGnu | System::LinuxMusl);
+        let has_long = target.is_linux();
         let of_64_bits = if has_long { "long" } else { "long long" };
         let integer = ["char", "short", "int", of_64_bits, "__int128"][self.size.ilog2() as usize];
         let element = match (self.class, self.size) {

@@ -23,6 +23,8 @@ pub(crate) struct Assembled {
     pub(crate) sections: Vec<OwnSection>,
     pub(crate) symbols: Vec<OwnSymbol>,
     pub(crate) libraries: Vec<Vec<u8>>,
+    /// A name, and what it stands for unless it is defined.
+    pub(crate) alternates: Vec<[Vec<u8>; 2]>,
     /// The index of a local symbol, and a symbol of the program that it defines as well.
     pub(crate) known_as: Vec<(usize, u32)>,
 }
@@ -60,7 +62,7 @@ impl Link {
     pub(crate) fn complete_statement(&mut self, index: u32, within: Surroundings<'_>) {
         let all = core::mem::take(&mut self.statements);
         if let Ok(code) = &all[index as usize].code
-            && !(code.symbols.is_empty() && code.sections.len() == 1)
+            && !(code.symbols.is_empty() && code.sections.len() == 1 && code.alternates.is_empty())
         {
             self.place_assembled(b"asm", code, Some(within));
         }
@@ -76,6 +78,7 @@ impl Link {
         let mut object = Object::default();
         object.libraries.clone_from(&it.libraries);
         object.known_as = &it.known_as;
+        (object.alternates).extend(it.alternates.iter().map(|[name, to]| [&name[..], to]));
         for section in &it.sections {
             if section.name == b".drectve" {
                 coff::read_directives(&section.bytes, &mut object);

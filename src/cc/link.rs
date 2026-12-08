@@ -36,6 +36,8 @@ pub(crate) struct GSym {
     len: u32,
     pub(crate) addr: u64,
     pub(crate) fl: u16,
+    /// To which its address leads.
+    pub(crate) has_neighbours: bool,
     pub(crate) size: u32,
     pub(crate) align: u32,
     pub(crate) slot: u32, // holds the address
@@ -67,6 +69,12 @@ pub const EXECUTABLE: [core::ops::Range<usize>; 2] = [
     AREAS[STUBS] as usize..AREAS[STUBS + 1] as usize,
     AREAS[CODE] as usize..BYTES_OF_PROGRAM,
 ];
+/// Those that hold variables.
+pub const VARIABLES: [core::ops::Range<usize>; 3] = [
+    AREAS[DATA] as usize..AREAS[DATA + 1] as usize,
+    AREAS[NESTED] as usize..AREAS[NESTED + 1] as usize,
+    AREAS[BSS] as usize..AREAS[BSS + 1] as usize,
+];
 /// In place of a place that is not to be written to after all.
 pub(crate) const UNUSED: u32 = MARGIN + 8;
 pub(crate) const DOES_NOT_FIT: &str =
@@ -92,8 +100,8 @@ pub(crate) const FIXED: usize = 2;
 pub(crate) const DATA: usize = 3;
 /// What is defined within the initializer of an object whose size is yet to be found out.
 pub(crate) const NESTED: usize = 4;
-/// Where that is put together if it has no size either.
-const ASIDE: usize = 5;
+/// Where that is put together if it has no size either, and where the members of sets wait.
+pub(crate) const ASIDE: usize = 5;
 pub(crate) const STUBS: usize = 6;
 pub(crate) const BSS: usize = 7;
 pub(crate) const SLOTS: usize = 8;
@@ -112,6 +120,7 @@ pub(crate) enum Holds {
     Variables,
     Constants,
     ConstantAddresses,
+    PartOfSet,
 }
 
 /// How what has been written depends on the place of an area.
@@ -248,6 +257,7 @@ pub(crate) struct Link {
     /// By ascending symbol.
     thread_locals: Vec<[u32; 2]>,
     thread_locals_without_size: Vec<[u32; 2]>,
+    pub(crate) sets: object::Sets,
     pub(crate) provisional: Vec<Provisional>,
     /// With the size and the alignment.
     pub(crate) common: Vec<(u32, u64, u32)>,
@@ -548,7 +558,8 @@ impl Link {
         let at = self.syms[g].addr.wrapping_sub(self.base);
         let place = addend.wrapping_add(at as i64);
         let area = area_near(place)?;
-        (g == 0 || (at != 0 && area == area_of(at as u32))).then_some(place as u32)
+        let is_near = at != 0 && area == area_of(at as u32) && area != ASIDE;
+        (g == 0 || is_near).then_some(place as u32)
     }
     pub(crate) fn symbol_at(&mut self, place: u32) -> u32 {
         let g = self.local(b"", false);
@@ -653,6 +664,7 @@ impl Link {
             addr: 0,
             len: name.len() as u32,
             fl: G_LOCAL | if is_fn { G_FUNC } else { 0 },
+            has_neighbours: false,
             size: 0,
             align: 0,
             slot: 0,
@@ -775,6 +787,7 @@ impl Link {
     }
     pub(crate) fn place(&mut self, g: u32, size: u64, align: u64, depth: u32, holds: Holds) {
         let area = match holds {
+            Holds::PartOfSet => ASIDE,
             _ if depth != 0 => NESTED,
             _ if self.runs_here() => [DATA, BSS][(size >= 4096) as usize],
             Holds::Zeros => BSS,
@@ -816,6 +829,15 @@ impl Link {
         }
         self.zero(from, size as usize);
         self.top[ASIDE] = from;
+    }
+    pub(crate) fn leave_no_gap(&mut self, part: core::ops::Range<u32>) {
+        if let Some(memory) = &mut self.memory {
+            memory.let_gaps_be_read(part);
+        }
+    }
+    pub(crate) fn empty_aside(&mut self) {
+        self.pieces[ASIDE].bytes = Vec::new();
+        self.top[ASIDE] = AREAS[ASIDE];
     }
     /// False if an earlier definition has given it a place that does not do.
     pub(crate) fn place_unless_placed(
@@ -859,8 +881,9 @@ impl Link {
     }
     pub(crate) fn extend(&mut self, g: u32, size: u64) {
         self.syms[g].size = size as u32;
-        let area = area_of((self.syms[g].addr - self.base) as u32);
-        self.bump(area, size.max(1), 1);
+        let at = (self.syms[g].addr - self.base) as u32;
+        self.top[area_of(at)] = at;
+        self.bump(area_of(at), size.max(1), 1);
     }
     pub(crate) fn aliased(&self, mut g: u32) -> u32 {
         while self.syms[g].alias != 0 {
@@ -948,7 +971,7 @@ impl Link {
         let known = s.addr != 0
             && s.fl & G_IMPORT == 0
             && match self.runs_here() {
-                true => s.fl & G_FUNC == 0,
+                true => s.fl & G_FUNC == 0 && area_of((s.addr - self.base) as u32) != ASIDE,
                 false => self.place_beside(g, addend).is_some(),
             };
         let value = addend.wrapping_add(if known { s.addr as i64 } else { 0 });
@@ -1026,6 +1049,7 @@ impl Link {
         if self.objects.may_define_more() {
             self.define_ahead_of_host(g);
         }
+        self.define_if_linker_does(g);
         let mut a = if self.defines(g) || self.syms[g].alias != 0 {
             return self.final_address(g);
         } else {

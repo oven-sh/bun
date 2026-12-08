@@ -21,6 +21,7 @@ text ── lex.rs, pp.rs ── decl.rs, stmt.rs, expr.rs, init.rs ── IR of
 - **The baseline** (`x64.rs`, `arm64.rs`) selects instructions over the trees. `frame.rs` gives the most used variables registers, scope by scope.
 - **The platform is a value** (`target.rs`), so code can be built for any of them. `abi.rs` has the calling conventions: the IR names the register or the place on the stack of each argument, and the code generators follow it. The headers of the C library have to be installed, see `Target::directories_of_headers`, or be named in `C_INCLUDE_PATH`.
 - **No object files.** `link.rs` places code and data where they run, in one reservation, so that everything is within reach of a 32-bit displacement. What the program does not define comes from the `Host`, or from what other compilers have made: `object/` reads ELF, Mach-O, COFF and archives, and `library.rs` finds them.
+- **Sections only count where something is looked for in them**: the lists of constructors, and sets that have names for their bounds, like `__start_x` (`object/sets.rs`). The optimizer reaches the members of a set through a pointer about which it knows nothing.
 - **The assembler** (`asm/`) reads the language of GNU `as`: `asm` in C, `.s` and `.S`. `x64.txt` and `arm64.txt` list the instructions. What it makes is linked like an object file. `statement.rs` chooses the registers of the operands while the function is parsed, and ties variables to them in a scope of their own. For the optimizing code generator, `late.rs` leaves the choice to it.
 - **Patterns** (`asm/pattern.rs`) are lines of assembly with holes for the operands. The node `INSN` names one, and either code generator has it assembled once it knows the registers. That is all they know about vectors (`vector/`), numbers of 16 bits (`half.rs`) and intrinsics.
 - **Intrinsics have no headers to read** (`intrinsic/`). A name that has not been declared is taken apart and looked up in a table, which has a pattern or a line of C for each family. `generic.txt` has the builtin functions that depend on the types of their arguments, and with them what is atomic but does not fit a register.
@@ -35,7 +36,7 @@ text ── lex.rs, pp.rs ── decl.rs, stmt.rs, expr.rs, init.rs ── IR of
 
 Everything is an index: a token holds a place in the one buffer that has the text of all files, a node the number of another. `Tu` is a translation unit, and `Tu::g` what they share, which the unit holds whose turn it is.
 
-One thread at a time is in the compiler, on a stack that the runtime gives it. `Work` is what the optimizer does outside of it, with a copy of what it needs to know. What calls itself for nested text looks at how much of the stack is left. What walks the IR does not have to, since `function_body` has looked at the depth.
+One thread at a time is in the compiler, on a stack that the runtime gives it. What may be the handler of a signal, which may have interrupted an allocator, leaves that to another thread (`aides` in `runtime/stack.rs`). `Work` is what the optimizer does outside of it, with a copy of what it needs to know. What calls itself for nested text looks at how much of the stack is left. What walks the IR does not have to, since `function_body` has looked at the depth.
 
 ## The optimizer
 
@@ -57,7 +58,7 @@ IR ── build, rename ── Func ── the passes in mod.rs ── lower ─
 - **Registers** (`alloc/`) are chosen greedily, with eviction and splitting by regions. The stack of the x87 counts as six registers.
 - **The frame exists where it has to** (`borders.rs`), but for Windows. It may be set up and taken down at several places, each of which saves the registers that are used in between. A first guess tells the allocator where to do without them.
 - **It counts on** signed integers not overflowing (unless `-fwrapv` or `optimize("wrapv")` is given), on pointers staying within their object, and on those loops ending of which C says so, as when one that counts bits becomes an instruction (`bits.rs`).
-- **Floating-point arithmetic stays where it is** in functions that call what `<fenv.h>` declares, and with `FENV_ACCESS` or `-frounding-math`.
+- **Floating-point arithmetic stays where it is** in functions that call what `<fenv.h>` declares, in programs that call `feenableexcept`, and with `FENV_ACCESS`, `-frounding-math` or `-ftrapping-math`.
 - **A function that it cannot handle is left to the baseline.**
 
 With debug assertions, `verify.rs` checks the `Func` between passes and `alloc/check.rs` the registers.
@@ -76,6 +77,7 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 
 ## What is missing
 
+- `sysv_abi` on Windows, and results of 16 bytes that are numbers with `ms_abi` elsewhere.
 - `__float128`, `_BitInt`, `_Decimal32` and its like, nested functions, trigraphs and warnings.
 - Errors for what only the newer versions of GCC and Clang refuse (implicit declarations, conversions between integers and pointers or between pointers to different types, `return` that does not go with the type), in macros and `inline` functions that are never used, and for many arguments of builtins and attributes.
 - Literals of blocks, and the intrinsics of AMX, SVE and SME.
@@ -90,11 +92,11 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 ## Debt
 
 - An index that is out of bounds is a panic, which ends the process.
-- A signal handler that is compiled or becomes hot while it runs has the compiler allocate memory, which the code that was interrupted may be doing too.
+- The compiler looks up symbols, so it waits for a `dlopen` on another thread, which may be waiting for the compiler if a constructor calls back.
 - The child of a system call that forks, if it is made in assembly, cannot compile if the thread that optimizes has been in the compiler.
 - On Apple's processors a thread cannot run such code while it writes some, and a signal may find a thread of JavaScriptCore doing that.
 - A program that is compiled while it runs reserves 1.5 GB of address space, and its code is writable.
-- `dl_iterate_phdr` does not know where the segments of an executable have moved, and libraries do not see the symbols of a program.
+- Shared libraries see neither the symbols of a program nor, with `dl_iterate_phdr`, its memory. A collector of garbage has to be compiled or linked statically.
 - Frames change their size when a function is optimized, which a program can tell in other ways than the one that is looked for.
 - A thread keeps its copies of the thread-local variables of a program that is gone.
 - In an object file `__ImageBase` is the start of the program, which is no module.

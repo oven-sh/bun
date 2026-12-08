@@ -20,7 +20,23 @@ unsafe impl Send for Segments {}
 // SAFETY: as above.
 unsafe impl Sync for Segments {}
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl Drop for Segments {
+    fn drop(&mut self) {
+        crate::known::forks::forget(self.base.addr());
+    }
+}
+
 impl Segments {
+    #[cfg(target_os = "linux")]
+    fn note_use(&self, known: &Known) {
+        let (base, it) = (self.base.addr(), self.layout);
+        if self._room.is_some() {
+            known.note_use(0, base + it.code as usize..base + it.data as usize);
+            known.note_use(1, base + it.data as usize..base + it.end as usize);
+        }
+    }
+
     fn within(room: Room, layout: Layout) -> Segments {
         Segments {
             _known: None,
@@ -30,7 +46,7 @@ impl Segments {
         }
     }
 
-    pub(crate) fn known(self) -> Segments {
+    pub(crate) fn known(mut self) -> Segments {
         let (base, Layout { code, data, .. }) = (self.base.expose_provenance(), self.layout);
         let find_function = move |address: usize, found: Found<'_>| {
             let constants = core::ptr::with_exposed_provenance(base);
@@ -41,8 +57,11 @@ impl Segments {
             }
         };
         let code = base + code as usize..base + data as usize;
-        let _known = Some(Known::new(code, Box::new(find_function)));
-        Segments { _known, ..self }
+        let known = Known::new(base, code, Box::new(find_function));
+        #[cfg(target_os = "linux")]
+        self.note_use(&known);
+        self._known = Some(known);
+        self
     }
 
     /// # Safety

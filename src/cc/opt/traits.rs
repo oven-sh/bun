@@ -144,6 +144,8 @@ impl Table {
             let mut nodes = it.ir.nodes.all().iter();
             nodes.any(|d| (ADD..=BITCAST).contains(&d.op) && d.ty > I64)
         };
+        let has_assembly =
+            |it: &Input| (it.ir.nodes.all().iter()).any(|d| matches!(d.op, INSN | ASM));
         let is_candidate =
             |it: &&&Input| it.place == 0 && it.header.node1 <= MOST_NODES && !computes(it);
         let candidates: Vec<_> = inputs.iter().filter(is_candidate).collect();
@@ -151,7 +153,7 @@ impl Table {
         while core::mem::take(&mut has_more) {
             for it in &candidates {
                 if !self.makes_strict(it.header.func)
-                    && (it.header.flags & FN_STRICT != 0
+                    && ((it.header.flags & FN_STRICT != 0 && has_assembly(it))
                         || it.ir.symbols_named().any(|g| self.makes_strict(g)))
                 {
                     self.at_mut(it.header.func).fl |= LOOKS_AT_FLOATING_POINT_STATE;
@@ -343,7 +345,7 @@ impl Summary {
             it.own.fl |= ACTS;
         }
         // What it finds out may depend on the place of the call.
-        it.own.fl |= (f.flags & FN_FRAME != 0) as u16 * ACTS;
+        it.own.fl |= (f.flags & (FN_FRAME | FN_STRICT) != 0) as u16 * ACTS;
         it.own.keeps |= ELSEWHERE;
         // It finds all its arguments on the stack.
         if f.flags & FN_VARARG != 0 && f.target.convention() == Convention::WindowsArm64 {

@@ -511,12 +511,24 @@ impl Tu {
             self.f.flags |= traits.makes_strict(d.a) as u32 * FN_STRICT;
         }
         match d.op {
+            GADDR if l.leads_to_neighbours(d.a) => return self.hide_address(n),
             GADDR if d.a != 0 && d.x != THROUGH_WORD => l.aim_address(d),
             CALL if d.x & (CALL_DIRECT | THROUGH_WORD) == CALL_DIRECT => l.aim_call(d, caller),
             _ => {}
         }
         let d = *d;
         each_child!(d, self.ir.extra, |c| self.aim_references(c, caller));
+    }
+    /// So that the optimizer takes it for a pointer to anything.
+    #[cold]
+    fn hide_address(&mut self, n: u32) {
+        let (d, l) = (*self.nd(n), &mut self.g.link);
+        let word = l.bump(SLOTS, 8, 8);
+        l.pointer(word, d.a, d.imm());
+        let at = self.gaddr(0, word as i64);
+        let address = self.load(I64, at, false);
+        self.ir.nodes[n] = *self.nd(address);
+        self.aim_references(at, 0);
     }
     fn read_body_to_optimize(&mut self, g: u32, body: u32, place: u32) -> Res<Option<Job>> {
         let b = self.g.bodies[body];
@@ -555,7 +567,7 @@ impl Tu {
                 self.aim_references(s.b, f.func);
             }
         }
-        f.flags |= self.f.flags & FN_STRICT;
+        f.flags |= self.f.flags & FN_STRICT | (self.g.has_traps as u32 * FN_STRICT);
         Ok(Some(Job {
             g,
             input: Input {

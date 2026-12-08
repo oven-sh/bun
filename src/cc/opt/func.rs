@@ -354,7 +354,8 @@ pub(super) struct Func {
     pub(super) ways_past_heads: Vec<[B; 3]>,
     /// By access: another one that may follow at once.
     pub(super) partners: Vec<V>,
-    pub(super) labels: u32,
+    /// Of those whose address is taken. The same for neighbours.
+    pub(super) places_of_labels: Vec<u32>,
     pub(super) target: Target,
     pub(super) is_arm64: bool,
     /// The slot by way of which values get to the x87 and back.

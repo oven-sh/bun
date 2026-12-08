@@ -1,5 +1,4 @@
 use crate::ir::*;
-use crate::target::System;
 use crate::{Res, Tu};
 
 /// Index << 2 | qualifiers.
@@ -42,6 +41,8 @@ pub(crate) const TF_HAS_POINTERS: u8 = 128;
 /// Of a pointer.
 pub(crate) const TF_BLOCK: u8 = 32;
 pub(crate) const TF_TRANSPARENT: u8 = 64;
+/// Of a function, on another system.
+pub(crate) const TF_AS_ON_WINDOWS: u8 = 64;
 /// Of a vector: a scalar that is converted to it goes to every element.
 pub(crate) const TF_SPREADS: u8 = 128;
 
@@ -308,10 +309,7 @@ impl Tu {
         Ok(atomic)
     }
     fn make_atomic(&mut self, ty: Ty) {
-        let follows_gcc = matches!(
-            self.g.options.target.system,
-            System::LinuxGnu | System::LinuxMusl
-        );
+        let follows_gcc = self.g.options.target.is_linux();
         let t = self.tm(ty);
         t.fl |= TF_ATOMIC;
         if let 1..=16 = t.size {
@@ -427,7 +425,8 @@ impl Tu {
             KHALF | KCOMPLEX => x.base == y.base,
             KSTRUCT | KUNION => x.origin == y.origin || self.are_defined_alike(x, y, steps),
             KFUNC => {
-                self.alike(x.base & !3, y.base & !3, steps)
+                (x.fl ^ y.fl) & TF_AS_ON_WINDOWS == 0
+                    && self.alike(x.base & !3, y.base & !3, steps)
                     && match (x.fl & TF_OLD, y.fl & TF_OLD) {
                         (0, 0) => x.fl == y.fl && self.take_alike(x, y, steps),
                         (0, _) => self.goes_with_prototype(y, x, steps),

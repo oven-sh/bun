@@ -654,7 +654,10 @@ mod tests {
         write_command(&mut template, 0, &header);
         template[SIGNATURE_OFFSET..].fill(0);
         let mut macho = MachoFile::init(&template, PAYLOAD.len()).unwrap();
-        assert_eq!(macho.add_symbols(&toy_table(), IMAGE_OFFSET), Some(()));
+        assert_eq!(
+            macho.add_symbols(&toy_table(), IMAGE_OFFSET, None),
+            Some(())
+        );
         macho.write_section(&PAYLOAD, true).unwrap();
         let mut signed = Vec::new();
         macho.build_and_sign(&mut signed).unwrap();

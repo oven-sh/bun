@@ -52,26 +52,49 @@ impl<S: core::ops::Deref<Target: System> + Send + Sync> Host for HostOf<S> {
     }
 }
 
-struct Shared(Arc<Guarded<Region>>);
+struct Occupied {
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
+    known: Known,
+    region: Guarded<Region>,
+}
+
+struct Shared(Arc<Occupied>);
 
 impl Memory for Shared {
     fn base(&self) -> u64 {
-        self.0.lock().base()
+        self.0.region.lock().base()
     }
     fn provide(&mut self, part: Range<u32>) -> bool {
-        self.0.lock().provide(part)
+        let mut region = self.0.region.lock();
+        let is_done = region.provide(part.clone());
+        #[cfg(target_os = "linux")]
+        for (i, area) in [&EXECUTABLE[1]]
+            .into_iter()
+            .chain(&bun_cc::VARIABLES)
+            .enumerate()
+        {
+            if is_done && area.contains(&(part.start as usize)) {
+                let base = region.base() as usize;
+                (self.0.known).note_use(i, base + area.start..base + part.end as usize);
+            }
+        }
+        is_done
+    }
+    #[cfg(target_os = "linux")]
+    fn let_gaps_be_read(&mut self, part: Range<u32>) {
+        self.0.region.lock().let_gaps_be_read(part);
     }
     fn read(&self, at: u32, into: &mut [u8]) {
-        self.0.lock().read(at, into);
+        self.0.region.lock().read(at, into);
     }
     fn write(&mut self, at: u32, bytes: &[u8]) {
-        self.0.lock().write(at, bytes);
+        self.0.region.lock().write(at, bytes);
     }
     fn store(&mut self, at: u32, word: u64) {
-        self.0.lock().store(at, word);
+        self.0.region.lock().store(at, word);
     }
     fn add_functions(&mut self, functions: &[u32]) -> bool {
-        self.0.lock().add_functions(functions)
+        self.0.region.lock().add_functions(functions)
     }
     fn share(&self) -> Box<dyn Memory> {
         Box::new(Shared(Arc::clone(&self.0)))
@@ -123,7 +146,8 @@ impl Context {
             return true;
         }
         let itself = Weak::clone(&self.itself);
-        let has_started = work_aside(move || itself.upgrade().is_some_and(|it| it.work()));
+        let step = move || itself.upgrade().is_some_and(|it| it.work());
+        let has_started = work_aside(Box::new(step));
         self.at_work_in
             .store(has_started as u32 * this_process, Relaxed);
         has_started
@@ -176,10 +200,16 @@ pub enum Purpose {
 
 /// Its code may run for as long as it lives.
 pub struct Program {
-    _known: Option<Known>,
     context: Arc<Context>,
     interface: Interface,
     base: usize,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+impl Drop for Program {
+    fn drop(&mut self) {
+        crate::known::forks::forget(self.base);
+    }
 }
 
 impl Program {
@@ -221,8 +251,19 @@ impl Program {
         if let Purpose::Run = purpose {
             let memory = Region::for_program_that_grows().ok_or_else(no_address_space)?;
             base = memory.base() as usize;
+            let itself = Arc::downgrade(&context);
+            let find_function = move |address, found: Found<'_>| {
+                if let Some(context) = itself.upgrade() {
+                    context.with_compiler(|it| it.function_at(address).map(|it| found(it.0, it.1)));
+                }
+            };
+            let code = base + EXECUTABLE[1].start..base + EXECUTABLE[1].end;
+            let occupied = Occupied {
+                known: Known::new(base, code, Box::new(find_function)),
+                region: Guarded::init(memory),
+            };
             machine = Some(Machine {
-                memory: Box::new(Shared(Arc::new(Guarded::init(memory)))),
+                memory: Box::new(Shared(Arc::new(occupied))),
                 first_call: cpu::address_for_first_calls(),
                 counter_ran_out: cpu::counter_ran_out as *const () as u64,
                 context: Arc::as_ptr(&context) as u64,
@@ -240,15 +281,7 @@ impl Program {
             *context.compiler.lock() = Some(compiler);
             Ok(interface)
         })?;
-        let itself = Arc::downgrade(&context);
-        let find_function = move |address, found: Found<'_>| {
-            if let Some(context) = itself.upgrade() {
-                context.with_compiler(|it| it.function_at(address).map(|it| found(it.0, it.1)));
-            }
-        };
-        let code = base + EXECUTABLE[1].start..base + EXECUTABLE[1].end;
         Ok(Program {
-            _known: runs.then(|| Known::new(code, Box::new(find_function))),
             context,
             interface,
             base,

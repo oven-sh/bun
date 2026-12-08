@@ -219,6 +219,18 @@ impl Region {
     }
 }
 
+/// Zeros, or null.
+pub(crate) fn take_pages(len: usize) -> *mut u8 {
+    // SAFETY: the system picks an address that nothing uses.
+    unsafe { VirtualAlloc(null_mut(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }
+}
+
+/// # Safety
+/// As `take_pages` has returned them, and nothing uses them any more.
+pub(crate) unsafe fn give_back_pages(start: *mut u8, _: usize) {
+    drop(Reservation(start));
+}
+
 pub(crate) fn bytes_of_page() -> u32 {
     4096
 }

@@ -2599,7 +2599,7 @@ impl<'a> Gen<'a> {
         self.spill_max = bytes;
         self.live = true;
         let exit = self.s.exit;
-        let (mut i, mut behind_needless_jump) = (0, 0);
+        let (mut i, mut behind_needless_jump, mut last_address) = (0, 0, 0);
         while i < stmts.len() {
             let s = stmts[i];
             i += 1;
@@ -2609,6 +2609,12 @@ impl<'a> Gen<'a> {
                     || back[s.a] != 0
                     || (s.b != 0 && self.s.labels[self.resolve(s.b)] != 0);
                 if self.live {
+                    if has_address_of_its_own(back[s.a]) && last_address == self.here() {
+                        self.ins(NO_OPERATION);
+                    }
+                    if back[s.a] & HAS_ADDRESS != 0 {
+                        last_address = self.here();
+                    }
                     self.place(s.a);
                     if s.x == BEGINS_HANDLER {
                         bytes = self.spill_max;

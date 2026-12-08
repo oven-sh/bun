@@ -2550,6 +2550,16 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             self.tokens.push(Token::Newline);
                             fell_through = true;
                         }
+                        // Own arm: `||` on the space guard adds a compare per quoted character.
+                        c if c == u32::from(b'\t') => {
+                            const _: () = assert!(SPECIAL_CHARS_TABLE.is_set(b'\t' as usize));
+                            if self.chars.state == CharState::Normal {
+                                self.break_word(AddDelimiter::AfterWord)?;
+                                fell_through = true;
+                                break 'escaped;
+                            }
+                            break 'escaped;
+                        }
                         // glob asterisks
                         c if c == u32::from(b'*') => {
                             const _: () = assert!(SPECIAL_CHARS_TABLE.is_set(b'*' as usize));

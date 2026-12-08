@@ -7432,7 +7432,12 @@ impl<'p, 's> Checker<'p, 's> {
             else {
                 continue;
             };
-            if self.is_same_property_symbol((sp, source_mapper), (tp, tm.mapper)) {
+            // `getWidenedProperty` creates a symbol if the widened type is another one. Only a subtype relation tells them apart:
+            // of the members of a union with `{}` that leaves `{}`, to which no object literal is a subtype.
+            let is_widened = (sp.flags ^ tp.flags).contains(PropFlags::WIDEN);
+            if (!is_widened || r.relation.is_lenient())
+                && self.is_same_property_symbol((sp, source_mapper), (tp, tm.mapper))
+            {
                 continue;
             }
             let related = self.property_related_to::<REPORT>(

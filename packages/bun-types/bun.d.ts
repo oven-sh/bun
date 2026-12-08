@@ -10145,13 +10145,13 @@ declare module "bun" {
      * @example
      * ```js
      * const glob = new Glob("*.{ts,tsx}");
-     * const scannedFiles = Array.from(glob.scan({ cwd: './src' }))
+     * const scannedFiles = Array.from(glob.scanSync({ cwd: './src' }))
      * ```
      *
      * @example
      * ```js
      * const glob = new Glob("*.{ts,tsx}");
-     * for (const path of glob.scan()) {
+     * for (const path of glob.scanSync()) {
      *   // do something
      * }
      * ```

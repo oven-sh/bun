@@ -6218,9 +6218,41 @@ impl<'p, 's> Checker<'p, 's> {
         file: FileId,
         e: ExprId,
     ) -> TypeId {
+        if !self.provisional.is_empty() {
+            self.forget_provisional_types_within(file, e);
+        }
         match self.quick_type_of_expr(file, e) {
             Some(quick) => quick,
             None => self.check_expression_cached_ex(file, e, CheckMode::REST_BINDING_ELEMENT),
+        }
+    }
+
+    /// `checkExpression` stores no type. So if `e` depends on a cycle, checking it again leads around that cycle again, from the
+    /// calls in it.
+    #[cold]
+    #[inline(never)]
+    fn forget_provisional_types_within(&mut self, file: FileId, e: ExprId) {
+        let hir = self.hir(file);
+        let mut pending: SmallVec<[Node; 8]> = SmallVec::from_slice(&[hir.node(e)]);
+        while let Some(at) = pending.pop() {
+            if let NodeData::Expr(inner) = hir.data(at) {
+                self.provisional.remove(&Query::Expr(file, inner));
+                // `resolvedSignature` and `resolvedReturnType` are stored.
+                if matches!(
+                    hir[inner].kind,
+                    ExprKind::Call(_)
+                        | ExprKind::New(_)
+                        | ExprKind::TaggedTemplate(_)
+                        | ExprKind::Fn(_)
+                        | ExprKind::Class(_)
+                ) {
+                    continue;
+                }
+            }
+            hir.for_each_child(at, &mut |child| {
+                pending.push(child);
+                false
+            });
         }
     }
 

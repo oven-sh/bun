@@ -1,7 +1,7 @@
-// Hands one 64 MiB body to a QUIC stream and waits until the peer has seen the
-// stream, so lsquic was written to at least once with the body still queued.
-// Prints how far that raised the peak RSS of this process as { peakGrowth }.
-// argv[2] picks how the body is handed over.
+// Hands one body of argv[3] MiB to a QUIC stream and waits until the peer has
+// seen the stream, so lsquic was written to at least once with the body still
+// queued. Prints how far that raised the peak RSS of this process as
+// { peakGrowth }. argv[2] picks how the body is handed over.
 import { createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -16,8 +16,8 @@ const cert = readFileSync(join(keysDir, "agent1-cert.pem"));
 // with this process.
 function peakRSS(): number {
   if (process.platform === "linux") {
-    const status = readFileSync("/proc/self/status", "utf8");
-    return Number(/^VmHWM:\s+(\d+) kB$/m.exec(status)![1]) * 1024;
+    const peak = /^VmHWM:\s+(\d+) kB$/m.exec(readFileSync("/proc/self/status", "utf8"));
+    if (peak) return Number(peak[1]) * 1024;
   }
   return process.resourceUsage().maxRSS * 1024;
 }
@@ -43,10 +43,9 @@ await client.opened;
 
 // Both peaks are read in this process. The RSS counts the pages of the bun
 // binary that are mapped, and two processes of a debug build differ by up to
-// 20 MiB in those. Between the two reads, code that runs for the first time
-// maps a few MiB more, which is small next to this body. The body is new
-// memory, so the RSS is at its peak at the first read.
-const body = Buffer.alloc(64 * 1024 * 1024, "body");
+// 20 MiB in those. The body is new memory, so the RSS is at its peak at the
+// first read.
+const body = Buffer.alloc(Number(process.argv[3]) * 1024 * 1024, "body");
 const before = peakRSS();
 let stream: any;
 switch (mode) {

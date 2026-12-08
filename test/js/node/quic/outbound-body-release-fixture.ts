@@ -50,8 +50,9 @@ async function fetchOne() {
 // about 160 MiB too little.
 function residentBytes(): number {
   if (process.platform === "linux") {
-    const status = readFileSync("/proc/self/status", "utf8");
-    return Number(/^RssAnon:\s+(\d+) kB$/m.exec(status)![1]) * 1024;
+    // Linux 4.5 and later have it. gVisor does not.
+    const anonymous = /^RssAnon:\s+(\d+) kB$/m.exec(readFileSync("/proc/self/status", "utf8"));
+    if (anonymous) return Number(anonymous[1]) * 1024;
   }
   return process.memoryUsage.rss();
 }

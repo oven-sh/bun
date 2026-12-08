@@ -2,7 +2,7 @@
 // `onwanttrailers`, records `trailers_pending` rather than `fin_pending`)
 // must deliver it with a FIN, never retract it with a RESET_STREAM.
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, expectRssDeltaBelow, tempDir, withoutAsanQuarantine } from "harness";
+import { bunEnv, bunExe, expectRssDeltaBelow, isASAN, isDebug, tempDir, withoutAsanQuarantine } from "harness";
 import { createPrivateKey } from "node:crypto";
 import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { once } from "node:events";
@@ -2590,11 +2590,16 @@ test("a stream that reuses a destroyed stream's allocation doesn't get its queue
 }, 30_000);
 
 describe.concurrent("a queued body", () => {
+  // Besides the queue, the peak grows by what runs while the fixture waits for the peer: about 1 MiB on a release
+  // build. A debug or ASAN build also maps a few MiB of its own binary for code that runs for the first time, and a
+  // debug build 16 MiB more if the FTL JIT first compiles then. The body is large next to that.
+  const bodyMiB = isASAN || isDebug ? 64 : 16;
+
   test.each(["open", "setBody", "writer"])(
     "is held once natively while lsquic drains it (%s)",
     async mode => {
       await using proc = Bun.spawn({
-        cmd: [bunExe(), "--no-warnings", join(import.meta.dir, "outbound-body-rss-fixture.ts"), mode],
+        cmd: [bunExe(), "--no-warnings", join(import.meta.dir, "outbound-body-rss-fixture.ts"), mode, String(bodyMiB)],
         env: withoutAsanQuarantine(bunEnv),
         stdout: "pipe",
         stderr: "pipe",
@@ -2603,8 +2608,9 @@ describe.concurrent("a queued body", () => {
       expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
       const { bodyBytes, bytesSent, peakGrowth } = JSON.parse(stdout);
       expect(bytesSent).toBeGreaterThan(0);
-      // About 1 with one queue, about 2 if each write copies the queue first.
-      expect(peakGrowth / bodyBytes).toBeLessThan(1.5);
+      // About 1 with one queue, about 2 if each write copies the queue first, and about 0 if the peak reading
+      // does not show the queue at all.
+      expect(peakGrowth / bodyBytes).toBeWithin(0.5, 1.5);
     },
     20_000,
   );

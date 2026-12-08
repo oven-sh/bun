@@ -17,15 +17,16 @@
  * the bugs we care about.
  *
  * Usage:
- *   bun run rust:miri              # default crate set, crates run concurrently
+ *   bun run rust:miri              # default crate set, crates run concurrently; lists the slow tests
  *   bun run rust:miri -p bun_foo   # extra args go straight to one `cargo miri test`
  */
 
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { resolve } from "node:path";
-import { parseArgs } from "node:util";
+import { createInterface } from "node:readline";
+import { parseArgs, stripVTControlCharacters } from "node:util";
 
 const repo = resolve(import.meta.dirname, "..");
 
@@ -137,6 +138,21 @@ for (const crate of Object.keys(MIRI_UNIT_TESTS)) {
 
 type Result = { crate: string; ok: boolean; seconds: number; output: string };
 
+const SLOW_TEST_SECONDS = 10;
+const slowTests: { name: string; seconds: number }[] = [];
+
+// Miri's clock is virtual, so a test is timed from the result before it to its own.
+function recordSlowTests(crate: string, stdout: NodeJS.ReadableStream) {
+  let previous = performance.now();
+  createInterface({ input: stdout }).on("line", line => {
+    const match = /^running \d+ tests?$|^test (.+) \.\.\. /.exec(stripVTControlCharacters(line));
+    if (!match) return;
+    const seconds = (performance.now() - previous) / 1000;
+    previous = performance.now();
+    if (match[1] && seconds > SLOW_TEST_SECONDS) slowTests.push({ name: `${crate} ${match[1]}`, seconds });
+  });
+}
+
 function testCrate(crate: string): Promise<Result> {
   return new Promise(done => {
     const started = Date.now();
@@ -147,6 +163,7 @@ function testCrate(crate: string): Promise<Result> {
       cwd: repo,
       env: envFor(crate),
     });
+    recordSlowTests(crate, child.stdout);
     child.stdout.on("data", chunk => chunks.push(chunk));
     child.stderr.on("data", chunk => chunks.push(chunk));
     child.on("close", code => {
@@ -179,6 +196,18 @@ async function worker() {
 }
 
 await Promise.all(Array.from({ length: width }, worker));
+
+if (slowTests.length) {
+  const title = `Tests to optimize (over ${SLOW_TEST_SECONDS}s): ${slowTests.length}`;
+  const list = slowTests
+    .sort((a, b) => b.seconds - a.seconds)
+    .map(test => `${test.seconds.toFixed(0).padStart(5)}s ${test.name}`)
+    .join("\n");
+  console.log(`\x1b[33m[miri]\x1b[0m ${title}\n${list}`);
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, [`### ${title}`, "```", list, "```", ""].join("\n"));
+  }
+}
 
 const failed = results.filter(r => !r.ok).map(r => r.crate);
 if (failed.length) {

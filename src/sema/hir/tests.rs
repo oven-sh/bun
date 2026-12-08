@@ -484,6 +484,7 @@ fn file_without_nodes_owns_no_block() {
 
 #[test]
 fn imported_require_is_found_by_its_names() {
+    const ENTRIES: u32 = if cfg!(miri) { 100 } else { 1000 };
     let entry = |specifier: u32, export: u32, path: u32| ImportedRequire {
         specifier: Atom(specifier),
         export: Atom(export),
@@ -492,7 +493,7 @@ fn imported_require_is_found_by_its_names() {
         other_values: OtherValues::None,
     };
     let mut imported: Vec<ImportedRequire> =
-        (0..1000).map(|at| entry(at / 10, at % 10, at)).collect();
+        (0..ENTRIES).map(|at| entry(at / 10, at % 10, at)).collect();
     // The same names once more: the first is found, with the table and without it.
     imported.push(entry(3, 4, 5000));
     let places = ImportedRequire::hash_by_names(&imported);
@@ -501,7 +502,7 @@ fn imported_require_is_found_by_its_names() {
             let names = (Atom(specifier), Atom(export));
             ImportedRequire::find_by_names(&imported, places, names.0, names.1).map(|it| it.path.0)
         };
-        for at in 0..1000 {
+        for at in 0..ENTRIES {
             assert_eq!(find(at / 10, at % 10), Some(at));
         }
         assert_eq!(find(100, 0), None);
@@ -538,10 +539,11 @@ fn freed_block_is_reused() {
 
 #[test]
 fn blocks_keep_contents() {
+    const BLOCKS: u64 = if cfg!(miri) { 25 } else { 2000 };
     let session = Session::new();
     let arena = session.arena();
     let mut held: Vec<(ListBlock<'_>, Fixed<'_, u64>, u64)> = Vec::new();
-    for number in 0..2000u64 {
+    for number in 0..BLOCKS {
         let numbers = vec![number; 1 + (number * 37 % 900) as usize];
         let mut block = ListBlock::new_in(arena, ListBlock::room_for(&numbers));
         let list = block.copy(&numbers, arena);

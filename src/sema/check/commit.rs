@@ -1588,12 +1588,13 @@ mod tests {
 
     #[test]
     fn sorted_keys_find_members() {
-        let held: Vec<(u32, u64)> = (0..1000).map(|at| (at % 7, u64::from(at) * 3)).collect();
+        const KEYS: u32 = if cfg!(miri) { 100 } else { 1000 };
+        let held: Vec<(u32, u64)> = (0..KEYS).map(|at| (at % 7, u64::from(at) * 3)).collect();
         let keys = SortedKeys::new(held.clone());
         for key in with_hashes(held) {
             assert!(keys.contain_any(&[key]));
         }
-        let absent: Vec<(u32, u64)> = (0..1000)
+        let absent: Vec<(u32, u64)> = (0..KEYS)
             .map(|at| (at % 7, u64::from(at) * 3 + 1))
             .collect();
         assert!(!keys.contain_any(&with_hashes(absent)));
@@ -1603,10 +1604,12 @@ mod tests {
 
     #[test]
     fn filter_rejects_absent_keys() {
-        let hashes = |from: u32| (from..from + 4096).map(|at| KeyFilter::hash(&[at % 9, at, 1]));
-        let filter = KeyFilter::new(4096, hashes(0));
+        const KEYS: usize = if cfg!(miri) { 512 } else { 4096 };
+        let hashes =
+            |from: u32| (from..from + KEYS as u32).map(|at| KeyFilter::hash(&[at % 9, at, 1]));
+        let filter = KeyFilter::new(KEYS, hashes(0));
         assert!(hashes(0).all(|hash| filter.may_hold(hash)));
         let accepted = hashes(100_000).filter(|&hash| filter.may_hold(hash));
-        assert!(accepted.count() < 4096 / 16);
+        assert!(accepted.count() < KEYS / 16);
     }
 }

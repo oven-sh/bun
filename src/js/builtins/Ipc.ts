@@ -6,13 +6,18 @@ interface UDPSocket {
 interface IpcSendOptions {
   keepOpen?: boolean;
 }
+/** What this file reads of an `http.Server` (node/_http_server.ts). While it listens, `_handle` is what `Bun.serve` returned. */
+interface HttpServer {
+  [kRealListen: symbol]: unknown;
+  _handle: object | null;
+}
 /**
  * @typedef {Object} Serialized
  * @property {"NODE_HANDLE"} cmd
  * @property {"net.Socket" | "net.Server" | "dgram.Socket"} type
  */
 /**
- * @typedef {import("node:net").Server | import("node:net").Socket | import("node:dgram").Socket} Handle
+ * @typedef {import("node:net").Server | import("node:net").Socket | import("node:dgram").Socket | import("node:http").Server} Handle
  */
 /**
  * @param {unknown} message
@@ -23,8 +28,7 @@ interface IpcSendOptions {
 export function serialize(message: unknown, handle: unknown, options: unknown) {
   const net = require("node:net");
   if (handle instanceof net.Server) {
-    // The handle of an https.Server is none that a net.Server can adopt.
-    if (handle[require("internal/http").kRealListen]) throw $ERR_INVALID_HANDLE_TYPE();
+    // An https.Server is a tls.Server and comes here. Its `_handle` is what Bun.serve returned, as for the http.Server below.
     const native = handle._handle;
     if (!native) return null;
     return [native, { cmd: "NODE_HANDLE", msg: message, type: "net.Server" }];
@@ -55,6 +59,13 @@ export function serialize(message: unknown, handle: unknown, options: unknown) {
     const native = handle[kStateSymbol]?.handle?.socket;
     if (!native) return null;
     return [native, { cmd: "NODE_HANDLE", msg: message, type: "dgram.Socket", dgramType: (handle as UDPSocket).type }];
+  }
+  // Node sends an http.Server as the net.Server that it is there: https://github.com/nodejs/node/blob/v26.3.0/lib/internal/child_process.js#L104-L117
+  // Here it is none. Its listening socket goes out, and the receiver gets a net.Server on it.
+  if ((handle as HttpServer)[require("internal/http").kRealListen]) {
+    const native = (handle as HttpServer)._handle;
+    if (!native) return null;
+    return [native, { cmd: "NODE_HANDLE", msg: message, type: "net.Server" }];
   }
   throw $ERR_INVALID_HANDLE_TYPE();
 }

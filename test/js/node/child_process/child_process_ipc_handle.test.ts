@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isMacOS, isWindows, nodeExe, tempDir, tls } from "harness";
 import { once } from "node:events";
+import http from "node:http";
+import https from "node:https";
 import net, { type AddressInfo } from "node:net";
+import { join } from "node:path";
 
 const node = nodeExe();
 
@@ -889,44 +892,34 @@ server.listen(0, '127.0.0.1', () => {
     },
   );
 
-  // An http.Server and an https.Server listen through Bun.serve and have no handle to pass.
-  test.concurrent.each([
-    ["http", "require('node:http').createServer((req, res) => res.end('ok'))"],
-    ["https", "require('node:https').createServer({ key: fs.readFileSync('key.pem'), cert: fs.readFileSync('cert.pem') }, (req, res) => res.end('ok'))"], // prettier-ignore
-  ])(
-    "sending an %s.Server throws ERR_INVALID_HANDLE_TYPE instead of silently dropping the handle",
-    async (_label, createServer) => {
-      using dir = tempDir("ipc-handle-http-server", {
-        "cert.pem": tls.cert,
-        "key.pem": tls.key,
-        "parent.js": `
+  // send() takes the servers and sockets of node:net, node:http and node:dgram. A server that the program got from
+  // Bun.serve is an object of none of them, although an http.Server listens with one.
+  test.concurrent("sending what Bun.serve returned throws ERR_INVALID_HANDLE_TYPE", async () => {
+    using dir = tempDir("ipc-handle-bun-serve", {
+      "parent.js": `
 const { fork } = require('node:child_process');
-const fs = require('node:fs');
 const child = fork('child.js');
-const finish = out => { console.log(JSON.stringify(out)); server.close(); child.disconnect(); };
+const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => new Response('ok') });
+const finish = out => { console.log(JSON.stringify(out)); server.stop(true); child.disconnect(); };
 child.on('message', m => finish({ childReceived: m }));
-const server = ${createServer};
-server.listen(0, '127.0.0.1', () => {
-  try { child.send('server', server); } catch (err) { finish({ code: err.code, childReceived: null }); }
-});
+try { child.send('server', server); } catch (err) { finish({ code: err.code, childReceived: null }); }
 `,
-        "child.js": `process.on('message', (m, handle) => process.send('unexpected:' + m + ':' + typeof handle));`,
-      });
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "parent.js"],
-        env: bunEnv,
-        cwd: String(dir),
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect({ out: JSON.parse(stdout.trim()), stderr }).toEqual({
-        out: { code: "ERR_INVALID_HANDLE_TYPE", childReceived: null },
-        stderr: expect.any(String),
-      });
-      expect(exitCode).toBe(0);
-    },
-  );
+      "child.js": `process.on('message', (m, handle) => process.send('unexpected:' + m + ':' + typeof handle));`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "parent.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ out: JSON.parse(stdout.trim()), stderr }).toEqual({
+      out: { code: "ERR_INVALID_HANDLE_TYPE", childReceived: null },
+      stderr: expect.any(String),
+    });
+    expect(exitCode).toBe(0);
+  });
 
   // Sockets are not file descriptors on Windows.
   test.concurrent.skipIf(isWindows)("a received handle that lands on fd 0 is adopted", async () => {
@@ -978,6 +971,514 @@ process.on('message', (m, sock) => {
     });
     expect(exitCode).toBe(0);
   });
+});
+
+// An http.Server and an https.Server listen through Bun.serve. What goes out is the listening socket of that server: the
+// receiver gets a plain net.Server on it, as from Node, and the sender keeps listening.
+describe("an http.Server or https.Server as the handle", () => {
+  const fixtures = {
+    "cert.pem": tls.cert,
+    "key.pem": tls.key,
+    // Nobody connects while both processes listen, so each answer names the one process that could accept.
+    "parent.js": `
+const { fork } = require('node:child_process');
+const fs = require('node:fs');
+const net = require('node:net');
+const [childExe, kind] = process.argv.slice(2);
+const mod = require('node:' + kind);
+const options = kind === 'https' ? { key: fs.readFileSync('key.pem'), cert: fs.readFileSync('cert.pem') } : {};
+const server = mod.createServer(options, (req, res) => res.end('parent'));
+const child = fork('child.js', { execPath: childExe });
+let port;
+const replies = [];
+child.on('message', m => replies.shift().resolve(m));
+child.on('exit', (code, signal) => {
+  for (const { reject } of replies) reject(new Error('the child exited with ' + (code ?? signal)));
+});
+const send = message => new Promise((resolve, reject) => {
+  replies.push({ resolve: got => resolve({ sent, ...got, ...('port' in got && { port: got.port === port }) }), reject });
+  const sent = child.send(message, server);
+});
+const request = () => new Promise((resolve, reject) => {
+  mod.get({ port, host: '127.0.0.1', agent: false, rejectUnauthorized: false }, res => {
+    let body = '';
+    res.setEncoding('utf8').on('data', chunk => (body += chunk)).on('end', () => resolve(body));
+  }).on('error', reject);
+});
+// No HTTP server answers this client. It sends a byte because the socket of an HTTP server can hold a connection back
+// until its client has sent something (TCP_DEFER_ACCEPT on Linux), and the child has that socket.
+const connect = () => new Promise((resolve, reject) => {
+  let data = '';
+  const socket = net.connect(port, '127.0.0.1', () => socket.write('x'));
+  socket.setEncoding('utf8').on('data', chunk => (data += chunk)).on('end', () => resolve(data)).on('error', reject);
+});
+(async () => {
+  const out = {};
+  out.beforeListen = await send('report');
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  port = server.address().port;
+  out.closedByChild = await send('close');
+  out.parentStillServes = await request();
+  out.keptByChild = await send('serve');
+  await new Promise(resolve => server.close(resolve));
+  out.childServes = await connect();
+  out.afterClose = await send('report');
+  console.log(JSON.stringify(out));
+  child.disconnect();
+})();
+`,
+    "child.js": `
+const net = require('node:net');
+let kept;
+process.on('message', (message, handle) => {
+  if (handle === undefined) return process.send({ handle: 'undefined' });
+  const got = { handle: handle instanceof net.Server ? 'net.Server' : typeof handle, listening: handle.listening, port: handle.address().port };
+  if (message === 'close') return handle.close(() => process.send(got));
+  kept = handle;
+  handle.on('connection', socket => socket.once('data', () => socket.end('child')));
+  process.send(got);
+});
+process.on('disconnect', () => kept.close());
+`,
+  };
+
+  // NODE_ENV selects which of its server classes Bun.serve returns.
+  describe.each([
+    ["bun", "bun", bunExe(), undefined],
+    ["bun with NODE_ENV=production", "bun", bunExe(), "production"],
+    ...(node ? ([["bun", "node", node, undefined]] as const) : []),
+  ])("%s parent, %s child", (_parent, _child, childExe, NODE_ENV) => {
+    test.concurrent.each(["http", "https"])(
+      "an %s.Server that listens arrives as a net.Server, and one that does not listen as the bare message",
+      async kind => {
+        using dir = tempDir("ipc-handle-http-server", fixtures);
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "parent.js", childExe, kind],
+          env: { ...bunEnv, NODE_ENV },
+          cwd: String(dir),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ stdout: stdout && JSON.parse(stdout), stderr }).toEqual({
+          stdout: {
+            beforeListen: { sent: true, handle: "undefined" },
+            closedByChild: { sent: true, handle: "net.Server", listening: true, port: true },
+            parentStillServes: "parent",
+            keptByChild: { sent: true, handle: "net.Server", listening: true, port: true },
+            childServes: "child",
+            afterClose: { sent: true, handle: "undefined" },
+          },
+          stderr: "",
+        });
+        expect(exitCode).toBe(0);
+      },
+    );
+  });
+
+  // Node's http.Server listens on the handle of the server that it is given. This one cannot yet, and says so. The
+  // child serves HTTP on the socket through the 'connection' event of the server that arrived.
+  test.concurrent(
+    "http.createServer().listen(received) throws in the child, and 'connection' of the received server serves",
+    async () => {
+      using dir = tempDir("ipc-handle-http-server-listen", {
+        "parent.js": `
+const { fork } = require('node:child_process');
+const http = require('node:http');
+const server = http.createServer((req, res) => res.end('parent'));
+const child = fork('child.js');
+let finished = false;
+child.once('exit', (code, signal) => {
+  if (finished) return;
+  console.log(JSON.stringify({ childExit: code ?? signal }));
+  process.exit(1);
+});
+server.listen(0, '127.0.0.1', () => {
+  const { port } = server.address();
+  child.send('server', server);
+  child.once('message', got => {
+    // From here on only the child accepts.
+    server.close(() => {
+      http.get({ port, host: '127.0.0.1', agent: false }, res => {
+        let body = '';
+        res.setEncoding('utf8').on('data', chunk => (body += chunk)).on('end', () => {
+          finished = true;
+          console.log(JSON.stringify({ ...got, answer: body }));
+          child.disconnect();
+        });
+      });
+    });
+  });
+});
+`,
+        "child.js": `
+const http = require('node:http');
+const web = http.createServer((req, res) => res.end('child'));
+let received;
+process.on('message', (message, handle) => {
+  received = handle;
+  let code = 'no error';
+  try { web.listen(handle); } catch (error) { code = error.code; }
+  handle.on('connection', socket => web.emit('connection', socket));
+  process.send({ code, listening: web.listening });
+});
+process.on('disconnect', () => {
+  received.close();
+  if (web.listening) web.close();
+});
+`,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "parent.js"],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: stdout && JSON.parse(stdout), stderr }).toEqual({
+        stdout: { code: "ERR_INVALID_ARG_VALUE", listening: false, answer: "child" },
+        stderr: "",
+      });
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  // Node is the parent here and only receives. As the sender it throws on Windows for a server that does not listen:
+  // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/child_process.js#L834-L842
+  test.concurrent.skipIf(!node).each(["http", "https"])(
+    "node parent, bun child: process.send() takes an %s.Server",
+    async kind => {
+      using dir = tempDir("ipc-handle-http-server-up", {
+        "cert.pem": tls.cert,
+        "key.pem": tls.key,
+        "parent.js": `
+const { fork } = require('node:child_process');
+const net = require('node:net');
+const [childExe, kind] = process.argv.slice(2);
+const child = fork('child.js', [kind], { execPath: childExe });
+let finished = false;
+const finish = got => {
+  if (finished) return;
+  finished = true;
+  console.log(JSON.stringify(got));
+  if (child.connected) child.disconnect();
+};
+child.once('exit', (code, signal) => finish({ childExit: code ?? signal }));
+child.once('message', ({ port }, handle) => {
+  const got = { handle: handle instanceof net.Server ? 'net.Server' : typeof handle, listening: handle?.listening, port: handle?.address().port === port };
+  if (handle) handle.close();
+  finish(got);
+});
+`,
+        "child.js": `
+const fs = require('node:fs');
+const kind = process.argv[2];
+const options = kind === 'https' ? { key: fs.readFileSync('key.pem'), cert: fs.readFileSync('cert.pem') } : {};
+const server = require('node:' + kind).createServer(options, (req, res) => res.end('child'));
+server.listen(0, '127.0.0.1', () => process.send({ port: server.address().port }, server));
+process.once('disconnect', () => server.close());
+`,
+      });
+      await using proc = Bun.spawn({
+        cmd: [node!, "parent.js", bunExe(), kind],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: stdout && JSON.parse(stdout), stderr }).toEqual({
+        stdout: { handle: "net.Server", listening: true, port: true },
+        stderr: "",
+      });
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  // The sender is this process, through Bun.spawn's own send(). Then the child sends its server back with process.send().
+  test.concurrent.each([
+    ["http", http, {}],
+    ["https", https, tls],
+  ] as const)("Bun.spawn: subprocess.send() and process.send() take an %s.Server", async (kind, mod, options) => {
+    using dir = tempDir("ipc-handle-http-server-spawn", {
+      "cert.pem": tls.cert,
+      "key.pem": tls.key,
+      "child.js": `
+const fs = require('node:fs');
+const net = require('node:net');
+const mod = require('node:' + process.argv[2]);
+const options = process.argv[2] === 'https' ? { key: fs.readFileSync('key.pem'), cert: fs.readFileSync('cert.pem') } : {};
+process.on('message', (message, handle) => {
+  const got = { got: handle instanceof net.Server, gotPort: handle.address().port };
+  handle.close();
+  const server = mod.createServer(options).listen(0, '127.0.0.1', () => {
+    process.send({ ...got, port: server.address().port }, server);
+    server.close();
+  });
+});
+`,
+    });
+    await using server = mod.createServer(options, (req, res) => void res.end("parent"));
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const received = Promise.withResolvers<[{ got: boolean; gotPort: number; port: number }, net.Server]>();
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "child.js", kind],
+      env: bunEnv,
+      cwd: String(dir),
+      stdio: ["ignore", "inherit", "inherit"],
+      ipc: (message, _subprocess, handle) => received.resolve([message, handle]),
+    });
+    // bun-types names only the message of send().
+    (proc.send as (message: unknown, handle: unknown) => void)("server", server);
+    const [message, handle] = await Promise.race([
+      received.promise,
+      proc.exited.then(exitCode => {
+        throw new Error(`the child exited with ${exitCode} before it answered`);
+      }),
+    ]);
+    try {
+      expect({
+        ...message,
+        handle: handle instanceof net.Server,
+        handlePort: (handle.address() as AddressInfo).port,
+      }).toEqual({
+        got: true,
+        gotPort: (server.address() as AddressInfo).port,
+        port: message.port,
+        handle: true,
+        handlePort: message.port,
+      });
+    } finally {
+      handle.close();
+    }
+    proc.disconnect();
+    expect(await proc.exited).toBe(0);
+  });
+
+  // An http.Server in a worker listens on a socket of its own process under both policies, so the worker can send it.
+  // (A net.Server in a round-robin worker has no socket. Its send() delivers the message alone.) Node's worker has the
+  // socket under SCHED_NONE only, and crashes under SCHED_RR when it sends the server.
+  describe.each(["rr", "none"])("cluster with NODE_CLUSTER_SCHED_POLICY=%s", policy => {
+    test.concurrent.each([
+      ["worker.send()", "primary"],
+      ["process.send() of a worker", "worker"],
+    ])("%s takes an http.Server", async (_name, sender) => {
+      using dir = tempDir("ipc-handle-http-server-cluster", {
+        "cluster.js": `
+const cluster = require('node:cluster');
+const http = require('node:http');
+const net = require('node:net');
+const sender = process.argv[2];
+const server = http.createServer((req, res) => res.end('ok'));
+const report = (port, handle) => ({ handle: handle instanceof net.Server, port: handle.address().port === port });
+if (cluster.isPrimary) {
+  const worker = cluster.fork();
+  let finished = false;
+  const finish = got => {
+    finished = true;
+    console.log(JSON.stringify(got));
+    server.close();
+    worker.disconnect();
+  };
+  worker.once('exit', (code, signal) => {
+    if (finished) return;
+    console.log(JSON.stringify({ workerExit: code ?? signal }));
+    process.exit(1);
+  });
+  if (sender === 'primary') {
+    server.listen(0, '127.0.0.1', () => {
+      worker.send({ port: server.address().port }, server);
+      worker.once('message', finish);
+    });
+  } else {
+    worker.once('message', ({ port }, handle) => {
+      const got = report(port, handle);
+      handle.close();
+      finish(got);
+    });
+  }
+} else if (sender === 'primary') {
+  process.once('message', ({ port }, handle) => {
+    process.send(report(port, handle));
+    handle.close();
+  });
+} else {
+  server.listen(0, '127.0.0.1', () => process.send({ port: server.address().port }, server));
+  process.once('disconnect', () => server.close());
+}
+`,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "cluster.js", sender],
+        env: { ...bunEnv, NODE_CLUSTER_SCHED_POLICY: policy },
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: stdout && JSON.parse(stdout), stderr }).toEqual({
+        stdout: { handle: true, port: true },
+        stderr: "",
+      });
+      expect(exitCode).toBe(0);
+    });
+  });
+
+  // The net.Server row goes through the same export of the listening socket.
+  test.concurrent.each([
+    ["an http.Server", "http"],
+    ["a net.Server", "net"],
+  ])("%s on a Unix socket arrives as a net.Server on that socket", async (_name, kind) => {
+    // A short name: the path of a Unix socket has about 100 bytes.
+    using dir = tempDir("ipc-ux", {
+      "parent.js": `
+const { fork } = require('node:child_process');
+const fs = require('node:fs');
+const kind = process.argv[2];
+const child = fork('child.js');
+let finished = false;
+child.once('exit', (code, signal) => {
+  if (!finished) process.send({ childExit: code ?? signal }, () => process.exit(1));
+});
+const server = kind === 'http'
+  ? require('node:http').createServer((req, res) => res.end('parent'))
+  : require('node:net').createServer(socket => socket.end('parent'));
+server.listen('h.sock', () => {
+  child.send('server', server);
+  child.once('message', got => {
+    process.send(got, () => {
+      // Both processes listen on the socket, and close() would remove its path. So this process waits outside its
+      // event loop, where it accepts nothing, until the test has had its answer and ends stdin.
+      fs.readSync(0, Buffer.alloc(1));
+      finished = true;
+      server.close();
+      child.disconnect();
+      process.disconnect();
+    });
+  });
+});
+`,
+      "child.js": `
+const net = require('node:net');
+let received;
+process.on('message', (message, handle) => {
+  received = handle;
+  const isServer = handle instanceof net.Server;
+  if (isServer) handle.on('connection', socket => socket.end('child'));
+  process.send({ handle: isServer });
+});
+process.on('disconnect', () => received?.close());
+`,
+    });
+    const reported = Promise.withResolvers<unknown>();
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "parent.js", kind],
+      env: bunEnv,
+      cwd: String(dir),
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+      ipc: message => reported.resolve(message),
+    });
+    const stderrText = proc.stderr.text();
+    const report = await Promise.race([
+      reported.promise,
+      proc.exited.then(async exitCode => ({ exitCode, stderr: await stderrText })),
+    ]);
+    expect(report).toEqual({ handle: true });
+    const client = net.connect(join(String(dir), "h.sock")).setEncoding("utf8");
+    let data = "";
+    client.on("data", chunk => (data += chunk));
+    await once(client, "end");
+    expect(data).toBe("child");
+    proc.stdin.end();
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), stderrText, proc.exited]);
+    expect({ stdout, stderr }).toEqual({ stdout: "", stderr: "" });
+    expect(exitCode).toBe(0);
+  });
+
+  // What goes out is a duplicate of the listening socket, so the send needs one more descriptor. Windows makes no
+  // descriptor for the other process. The net.Server row goes through the same export of the listening socket.
+  test.concurrent.skipIf(isWindows).each([
+    ["an http.Server", "http"],
+    ["an https.Server", "https"],
+    ["a net.Server", "net"],
+  ])(
+    "send() of %s fails with EMFILE when no descriptor is left, and the next send() delivers it",
+    async (_name, kind) => {
+      using dir = tempDir("ipc-handle-http-server-emfile", {
+        "cert.pem": tls.cert,
+        "key.pem": tls.key,
+        "parent.js": `
+const { fork } = require('node:child_process');
+const fs = require('node:fs');
+const kind = process.argv[2];
+const mod = require('node:' + kind);
+const options = kind === 'https' ? { key: fs.readFileSync('key.pem'), cert: fs.readFileSync('cert.pem') } : {};
+const server = kind === 'net' ? mod.createServer() : mod.createServer(options, (req, res) => res.end('parent'));
+const child = fork('child.js');
+const replies = [];
+child.on('message', m => replies.shift().resolve(m));
+child.on('exit', (code, signal) => {
+  for (const { reject } of replies) reject(new Error('the child exited with ' + (code ?? signal)));
+});
+const reply = () => new Promise((resolve, reject) => replies.push({ resolve, reject }));
+(async () => {
+  const out = {};
+  // A debug build reads its internal modules from files. This send loads what send() needs while it still can.
+  const loaded = reply();
+  child.send('before listen()', server);
+  await loaded;
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const held = [];
+  try {
+    for (;;) held.push(fs.openSync(process.execPath, 'r'));
+  } catch (error) {
+    if (error.code !== 'EMFILE') throw error;
+  }
+  const failed = new Promise(resolve => {
+    out.sent = child.send('no descriptor', server, error => resolve(error && error.code));
+  });
+  for (const fd of held) fs.closeSync(fd);
+  out.error = await failed;
+  // Nothing went out for the failed send, so the next answer of the child is for this one.
+  const arrived = reply();
+  out.sentAgain = child.send('again', server);
+  out.childGot = await arrived;
+  console.log(JSON.stringify(out));
+  server.close();
+  child.disconnect();
+})();
+`,
+        "child.js": `
+const net = require('node:net');
+process.on('message', (message, handle) => {
+  process.send({ message, handle: handle === undefined ? 'undefined' : handle instanceof net.Server ? 'net.Server' : typeof handle });
+  handle?.close();
+});
+`,
+      });
+      await using proc = Bun.spawn({
+        cmd: ["/bin/sh", "-c", 'ulimit -n 128 && exec "$@"', "sh", bunExe(), "parent.js", kind],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout: stdout && JSON.parse(stdout), stderr }).toEqual({
+        stdout: {
+          sent: false,
+          error: "EMFILE",
+          sentAgain: true,
+          childGot: { message: "again", handle: "net.Server" },
+        },
+        stderr: "",
+      });
+      expect(exitCode).toBe(0);
+    },
+  );
 });
 
 const runtimes = [["bun", bunExe()], ...(node ? [["node", node]] : [])];

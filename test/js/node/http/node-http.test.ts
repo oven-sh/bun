@@ -36,7 +36,7 @@ import http, {
   validateHeaderValue,
 } from "node:http";
 import https, { createServer as createHttpsServer } from "node:https";
-import type { AddressInfo, Socket as NetSocket } from "node:net";
+import type { AddressInfo, Server as NetServer, Socket as NetSocket } from "node:net";
 import { connect, createServer as createNetServer } from "node:net";
 import { constants, tmpdir } from "node:os";
 import * as path from "node:path";
@@ -697,6 +697,33 @@ describe("node:http", () => {
         await using server = createServer();
         await once(server.listen({ fd: -1, port: 0, host: "127.0.0.1" } as any), "listening");
         expect((server.address() as AddressInfo).address).toBe("127.0.0.1");
+      });
+    });
+
+    // None of these is a handle that Node listens on: https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2301-L2311
+    describe("listen() with a handle that it cannot take", () => {
+      it.each([
+        ["a net.Server that does not listen", () => createNetServer()],
+        ["{ handle: server }", (first: NetServer) => ({ handle: first })],
+        ["{ handle: server, host }", (first: NetServer) => ({ handle: first, host: "127.0.0.1" })],
+        ["{ handle: undefined }", () => ({ handle: undefined })],
+        ["{ _handle: null }", () => ({ _handle: null })],
+      ])("throws for %s and binds no port", async (_name, options) => {
+        const first = createNetServer();
+        await once(first.listen(0, "127.0.0.1"), "listening");
+        const server = createServer();
+        try {
+          expect(() => server.listen(options(first) as any)).toThrow(
+            expect.objectContaining({
+              code: "ERR_INVALID_ARG_VALUE",
+              message: expect.stringContaining(`The argument 'options' must have the property "port" or "path".`),
+            }),
+          );
+          expect(server.listening).toBe(false);
+        } finally {
+          if (server.listening) server.close();
+          first.close();
+        }
       });
     });
 

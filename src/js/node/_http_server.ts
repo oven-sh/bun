@@ -910,6 +910,11 @@ Server.prototype.listen = function () {
     // Bun defaults to port 3000.
     // Node defaults to port 0.
     if (port == null && !socketPath) {
+      // Node listens on the handle of a server given here, or throws: https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L2301-L2311
+      // This listen() takes no handle. It says so, as net.Server does, and binds no other port in silence.
+      if ("_handle" in options || "handle" in options) {
+        throw $ERR_INVALID_ARG_VALUE("options", options, 'must have the property "port" or "path"');
+      }
       port = 0;
     }
 

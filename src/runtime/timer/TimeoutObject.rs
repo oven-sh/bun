@@ -6,7 +6,7 @@ use bun_jsc::virtual_machine::{AsyncHooksEvent, VirtualMachine};
 use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsResult, JsThread, ScriptTimer, WrapperGuard};
 use bun_ptr::{RefCount, RefPtr};
 
-use crate::generated_bindgen::timer::{TimeoutState, js_Timeout as js};
+use crate::generated_bindgen::timer::js_Timeout as js;
 use crate::jsc_hooks::{timer_all, timer_all_of};
 
 use super::js_timer::{self, Armed, WaitsIn};
@@ -142,7 +142,7 @@ impl TimeoutObject {
         });
     }
 
-    fn is_cleared(&self) -> bool {
+    pub(super) fn is_cleared(&self) -> bool {
         matches!(self.phase.get(), Phase::Cleared)
     }
 
@@ -169,12 +169,8 @@ impl TimeoutObject {
         self.phase.set(Phase::Cleared);
     }
 
-    pub(super) fn state(&self) -> TimeoutState {
-        TimeoutState {
-            cleared: self.is_cleared(),
-            delay: self.interval.get(),
-            repeats: self.repeats(),
-        }
+    pub(super) fn delay(&self) -> u32 {
+        self.interval.get()
     }
 
     pub(super) fn mark_as_fired(&self) {

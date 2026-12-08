@@ -28,7 +28,9 @@ function classesOf(namespace: object | undefined, method: string) {
 
 const globalChannel = $bindgen("dns_internals.bind.ts", "globalChannel");
 const markAsFired = $bindgen("Timer.bind.ts", "markAsFired");
-const timeoutState = $bindgen("Timer.bind.ts", "timeoutState");
+const timerDelay = $bindgen("Timer.bind.ts", "timerDelay");
+const timerRepeats = $bindgen("Timer.bind.ts", "timerRepeats");
+const timerWasCleared = $bindgen("Timer.bind.ts", "timerWasCleared");
 let observe: Function;
 const moduleFields = ["id", "filename", "path", "paths", "loaded", "children", "parent", "_compile"];
 const detailOf = (bytes: string) => require("node:v8").deserialize(Buffer.from(bytes, "latin1"));
@@ -159,8 +161,7 @@ function prepare() {
       // What a timer holds may have been made from the timer. StartupSnapshotReader.cpp puts these back.
       const finish = [callback, after, repeat];
       for (let i = 0; i < args.length; i++) $arrayPush(finish, args[i]);
-      const { cleared, delay, repeats } = timeoutState(timer);
-      return ["Timeout", [destroyed, cleared, delay, repeats, hasRef], finish];
+      return ["Timeout", [destroyed, timerWasCleared(timer), timerDelay(timer), timerRepeats(timer), hasRef], finish];
     },
     Immediate: timer => (readImmediate(timer)[0] ? ["Immediate", []] : undefined),
     PerformanceObserver: (_, inner) => ["PerformanceObserver", [inner[0]], [inner[1], inner[2]]],

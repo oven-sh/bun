@@ -105,7 +105,7 @@ export default b.declarations(
       "jsFunctionIsBuildingSnapshot",
       "jsFunctionLoadSnapshotBuilder",
     ),
-    ...nativeBindings("Bindgen", "Timer.bind.ts", "markAsFired", "timeoutState"),
+    ...nativeBindings("Bindgen", "Timer.bind.ts", "markAsFired", "timerDelay", "timerRepeats", "timerWasCleared"),
   ),
   extendAll(externalValueFeatures, ...nativeBindings("Cpp", "NodeV8Serdes.cpp", "Bun::createV8SerdesBinding")),
   extendAll(["ParseArgs"], ...nativeBindings("Bindgen", "parse_args.bind.ts", "parseArgs")),

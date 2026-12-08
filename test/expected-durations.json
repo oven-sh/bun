@@ -25,8 +25,8 @@
     "asan": 800
   },
   "aot/cli/cross-compile.test.ts": {
-    "default": 4700,
-    "asan": 18800
+    "default": 5400,
+    "asan": 21600
   },
   "aot/a-long-chain-of-generic-functions-builds-in-seconds.test.ts": {
     "default": 3000,

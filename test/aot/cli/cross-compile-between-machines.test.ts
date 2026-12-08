@@ -10,10 +10,11 @@ import { dirname, join, resolve } from "path";
 import { canTrim } from "../../bundler/compile-trim-features";
 import { built, slot, spawned } from "../harness/commands";
 import { afterAll } from "../harness/default-timeout";
+import { buildFlags } from "../harness/flags";
 import "../harness/real-executables";
 import { describe, test } from "../supported";
 import { findImage, imageHeader } from "./compiled-image";
-import { entryPoints, outputOn, project } from "./cross-compile-project";
+import { entryPoints, outputOn, project, projectToObfuscate } from "./cross-compile-project";
 
 const listIn = (name: string) => process.env[`BUN_TEST_CROSS_COMPILE_${name}`]?.split(",").filter(Boolean) ?? [];
 const [phase] = listIn("PHASE");
@@ -23,7 +24,9 @@ const hosts = listIn("HOSTS");
 const targets = listIn("TARGETS");
 
 // Below test/aot/parallel. None holds a path of the machine that builds it, or the time of a file.
-const programs = [
+const plainPrograms = [
+  "byte-literals/buffer-from-every-encoding.ts",
+  "byte-literals/hex-strings.ts",
   "gc/old-owners-take-new-cells.mjs",
   "gc/arrays-change-their-storage-in-every-way.cjs",
   "gc/a-timeout-stops-loops-and-recursions-of-setters.mjs",
@@ -33,6 +36,7 @@ const programs = [
   "webassembly/branch-tables/main.ts",
   "webassembly/exceptions/main.ts",
   "webassembly/gc-objects/main.ts",
+  "webassembly/inlined-as-text/main.js",
   "webassembly/javascript-imports/main.ts",
   "webassembly/shared-memory-atomics/main.ts",
   "webassembly/six-arguments-through-a-table/main.ts",
@@ -41,6 +45,13 @@ const programs = [
   "what-bun-ffi-hands-out/functions-of-the-c-library-are-asked.js",
   "workers/file-two-folders-above-entry/app/src/main.js",
 ];
+const obfuscatedPrograms = [
+  "modules/of-few-names-asked-require-resolve/main.cjs",
+  "modules/paths-with-spaces-and-letters-outside-ascii/main.js",
+  "what-grows-with-its-data/getters-setters-and-private-names.ts",
+  "who-has-a-private-name/asked-beside-another-name-in-the-loops-of-two-functions.mjs",
+];
+const programs = [...plainPrograms, ...obfuscatedPrograms];
 
 const suite = join(import.meta.dir, "cross-compile-suite.mjs");
 
@@ -88,7 +99,8 @@ describe(`on ${self}`, () => {
     const files: Record<string, Uint8Array | string> = {};
     const compileOne = async (program: string, index: number) => {
       const path = join(import.meta.dir, "..", "parallel", program);
-      const file = await compile(target, dirname(path), String(index), path, ...(index % 2 ? trim : []));
+      const obfuscate = obfuscatedPrograms.includes(program) ? [buildFlags.obfuscate] : [];
+      const file = await compile(target, dirname(path), String(index), path, ...obfuscate, ...(index % 2 ? trim : []));
       const at = findImage(file);
       const size = Number(file.readBigUInt64LE(at + imageHeader.size));
       files[`${program}.sha256`] = Bun.SHA256.hash(file, "hex");
@@ -105,9 +117,11 @@ describe(`on ${self}`, () => {
     async target => {
       await sendPrograms(target, await compilePrograms(target));
       using dir = tempDirWithBunTypes("cross-compile-project", project);
+      using toObfuscate = tempDirWithBunTypes("cross-compile-obfuscated", projectToObfuscate);
       const sendExecutable = async (what: string, cwd: string, ...args: string[]) =>
         send(what, target, Bun.gzipSync(await compile(target, cwd, what, ...args, ...trim), { level: 1 }));
       await sendExecutable("project", join(String(dir), "app"), ...entryPoints);
+      await sendExecutable("obfuscated", join(String(toObfuscate), "app"), ...entryPoints, buildFlags.obfuscate);
       await sendExecutable("suite", dirname(suite), suite);
       rmSync(join(folder, target), { recursive: true });
     },
@@ -124,11 +138,11 @@ describe(`on ${self}`, () => {
     return { stdout, stderr, exitCode };
   }
 
-  test.skipIf(phase !== "check").each(hosts)(
-    "the project that %s builds runs",
-    async host => {
+  test.skipIf(phase !== "check").each(hosts.flatMap(host => ["project", "obfuscated"].map(what => [host, what])))(
+    "what %s builds runs: %s",
+    async (host, what) => {
       const stdout = outputOn(process.platform, process.arch);
-      expect(await runBuiltBy(host, "project")).toEqual({ stdout, stderr: "", exitCode: 0 });
+      expect(await runBuiltBy(host, what)).toEqual({ stdout, stderr: "", exitCode: 0 });
     },
     600_000,
   );

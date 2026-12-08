@@ -135,6 +135,15 @@ exports.startWorkerOfText = () =>
   "shared/note.txt": "note",
 };
 
+/** With --obfuscate, the build writes the path of its machine into the text of a worker that holds __filename, and the executable interprets the worker. */
+export const projectToObfuscate = {
+  ...project,
+  "app/node_modules/tool/lib/index.cjs": project["app/node_modules/tool/lib/index.cjs"].replace(
+    `" + __filename + "`,
+    "index.cjs",
+  ),
+};
+
 /** In the folder `app`. */
 export const entryPoints = ["src/main.ts", "src/lib/answer.ts", "node_modules/tool/lib/plugin.cjs"];
 

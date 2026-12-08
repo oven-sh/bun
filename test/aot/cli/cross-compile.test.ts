@@ -3,15 +3,16 @@
 import { expect } from "bun:test";
 import { chmodSync, existsSync, readFileSync, realpathSync, renameSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isArm64, isLinux, isMusl, isWindows, tempDirWithBunTypes as tempDir } from "harness";
-import { join } from "path";
+import { basename, dirname, join } from "path";
 import { skipOrFail, testaot, toolEnv, whyNoTestaot } from "../engine/testaot";
 import "../hardened";
 import { without } from "../harness/capabilities";
 import { built, spawned } from "../harness/commands";
+import { buildFlags } from "../harness/flags";
 import "../harness/real-executables";
 import { describe, test, unsupported } from "../supported";
 import { findImage, imageHeader } from "./compiled-image";
-import { entryPoints, outputOn, project } from "./cross-compile-project";
+import { entryPoints, outputOn, project, projectToObfuscate } from "./cross-compile-project";
 
 const env = { ...bunEnv, NO_COLOR: "1" };
 const interpreterForbidden = { ...env, BUN_JSC_crashIfInterpreterIsUsed: "1" };
@@ -112,6 +113,15 @@ function readImage(path: string) {
   };
 }
 
+/** Some strings are coded, so their characters aren't in the file. */
+async function readStoredStrings(path: string) {
+  const cmd = [bunExe(), "build", "--aot-stored-strings", path];
+  const { stdout, exitCode } = await spawned(cmd, dirname(path), { ...env, BUN_OPTIONS: undefined });
+  // 2: it couldn't read all of the image.
+  expect(exitCode).toBeOneOf([0, 1]);
+  return stdout;
+}
+
 /** The paths of the entry points, in the order in which the executable searches them (append_record() in src/standalone_graph/compiled_program.rs). */
 function readEntryPointsInOrder(path: string) {
   const { file, image, behind } = readImage(path);
@@ -206,14 +216,29 @@ describe.skipIf(!without("hardened build")).concurrent("--target", () => {
     expect(names).toEqual(namesBehindImage("here", /\/\$bunfs\//));
     expect(names).toContain("_.._/_.._/shared/job.ts");
 
-    const { image, behind } = readImage(join(folder, "there", "out.exe"));
+    const { file, image, behind } = readImage(join(folder, "there", "out.exe"));
+    const strings = await readStoredStrings(join(folder, "there", "out.exe"));
     const root = "C:" + realpathSync(app).replaceAll("/", "\\");
     expect({
       root: behind.includes(root),
       dirname: image.includes(String.raw`${root}\node_modules\tool\lib`),
       codeOfWorker: image.includes(String.raw`${root}\node_modules\tool\lib\index.cjs` + "`));"),
-      pathOfThisMachine: image.includes(realpathSync(app)) || behind.includes(realpathSync(app)),
+      pathOfThisMachine: file.includes(realpathSync(app)) || strings.includes(realpathSync(app)),
     }).toEqual({ root: true, dirname: true, codeOfWorker: true, pathOfThisMachine: false });
+  });
+
+  test.skipIf(isWindows)("an obfuscated executable for Windows holds no folder of the build", async () => {
+    using dir = tempDir("cross-compile-obfuscated", projectToObfuscate);
+    const folder = String(dir);
+    writeExecutableOfWindows(recordAt(findEngine()), join(folder, "template.exe"));
+    const flags = [`--target=bun-windows-${process.arch}`, "--compile-executable-path=../template.exe"];
+    built(await compile(join(folder, "app"), ...entryPoints, ...flags, buildFlags.obfuscate, "--outfile=../out.exe"));
+    const [file, strings] = [readFileSync(join(folder, "out.exe")), await readStoredStrings(join(folder, "out.exe"))];
+    expect({
+      dirname: strings.includes(String.raw`B:\~BUN\root\node_modules\tool\lib`),
+      pathOfAnotherSystem: file.includes("/$bunfs/") || strings.includes("/$bunfs/"),
+      folderOfBuild: file.includes(basename(folder)) || strings.includes(basename(folder)),
+    }).toEqual({ dirname: true, pathOfAnotherSystem: false, folderOfBuild: false });
   });
 
   if (whyNoTestaot) return void skipOrFail(whyNoTestaot);

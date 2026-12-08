@@ -1014,7 +1014,7 @@ function getCrossCompileSteps(
         isWindows ? `if not exist ${folder} mkdir ${folder}` : `mkdir -p ${folder}`,
         ...buildsFor.map(target => download(`bun-${target}.zip`, `${target}-build-bun`)),
         ...hostsToCompareWith.flatMap(host => buildsFor.map(target => downloadBuilt("programs", host, target))),
-        ...otherHosts.flatMap(host => [downloadBuilt("project", host, key), downloadBuilt("suite", host, key)]),
+        ...otherHosts.flatMap(host => ["project", "obfuscated", "suite"].map(what => downloadBuilt(what, host, key))),
         ...(isWindows
           ? [runTest, "set status=%errorlevel%", `cd ${folder}`, `${upload} || exit /b 1`, "exit /b %status%"]
           : ["status=0", `${runTest} || status=$$?`, `cd ${folder}`, upload, "exit $$status"]),

@@ -1646,12 +1646,12 @@ pub struct BoundIn<S: Storage> {
     /// `node.Symbol` of a `Decl::Expando` and of an object literal, where `NONE` means it hasn't
     /// been created yet. See `symbol_of_expando_initializer`.
     pub expr_symbol: S::Ids<SymbolId>,
-    pub expr_parent: S::List<PackedParent>,
+    pub expr_parent: S::Trimmable<PackedParent>,
     /// The flow node at a name, a `this`, a `super`, and a narrowable `a.b` or `a[b]`
     /// (`isNarrowableReference`).
     /// `UNREACHABLE` for everything else.
     pub expr_flow: S::Ids<FlowId>,
-    pub stmt_parent: S::List<PackedParent>,
+    pub stmt_parent: S::Trimmable<PackedParent>,
     /// The enclosing scope of a statement.
     pub stmt_scope: S::Ids<ScopeId>,
     /// The enclosing scope of a type.
@@ -1779,7 +1779,7 @@ pub struct BoundIn<S: Storage> {
     /// nothing in this file declares it.
     pub names_resolved_for_arguments: S::Few<(Node, ScopeId, SymbolId)>,
 
-    pub flow: S::List<Flow>,
+    pub flow: S::Trimmable<Flow>,
     pub flow_edges: S::List<FlowId>,
     /// `FlowFlagsShared`, one bit per node of `flow`. Set if the node is the antecedent of more
     /// than one node.
@@ -1923,14 +1923,14 @@ impl<S: Storage> BoundIn<S> {
     /// Returns the parent of `e`, or `Parent::None` if `e` isn't an expression of this file.
     #[inline]
     pub fn parent_of_expr(&self, e: ExprId) -> Parent {
-        let parent = self.expr_parent.get(e.idx()).copied();
+        let parent = self.expr_parent.item(e.idx()).copied();
         parent.unwrap_or_default().get()
     }
 
     /// Returns the parent of `s`, or `Parent::None` if `s` isn't a statement of this file.
     #[inline]
     pub fn parent_of_stmt(&self, s: StmtId) -> Parent {
-        let parent = self.stmt_parent.get(s.idx()).copied();
+        let parent = self.stmt_parent.item(s.idx()).copied();
         parent.unwrap_or_default().get()
     }
 
@@ -3079,6 +3079,14 @@ impl BoundBuilder {
         room += Narrow::room_for(&self.stmt_scope) + Narrow::room_for(&self.stmt_flow);
         let mut block = ListBlock::new_in(arena, room);
         let mut bound = Bound {
+            // First in the block, next to the HIR's, so that `Files::trim_bodies` frees whole pages.
+            expr_parent: block.take(&mut self.expr_parent, arena).into(),
+            stmt_parent: block.take(&mut self.stmt_parent, arena).into(),
+            flow: block.take(&mut self.flow, arena).into(),
+            expr_symbol: Narrow::moved_into(&mut block, arena, &mut self.expr_symbol),
+            expr_flow: Narrow::moved_into(&mut block, arena, &mut self.expr_flow),
+            stmt_scope: Narrow::moved_into(&mut block, arena, &mut self.stmt_scope),
+            stmt_flow: Narrow::moved_into(&mut block, arena, &mut self.stmt_flow),
             block: ListBlock::default(),
             ran_out_of_stack: self.ran_out_of_stack,
             is_unbound: self.is_unbound,
@@ -3119,11 +3127,6 @@ impl BoundBuilder {
             ambient_specifiers: few_in_arena(std::mem::take(&mut self.ambient_specifiers), arena),
             commonjs_indicator: self.commonjs_indicator,
             module_exports_property: self.module_exports_property,
-            expr_symbol: Narrow::moved_into(&mut block, arena, &mut self.expr_symbol),
-            expr_parent: block.take(&mut self.expr_parent, arena),
-            expr_flow: Narrow::moved_into(&mut block, arena, &mut self.expr_flow),
-            stmt_parent: block.take(&mut self.stmt_parent, arena),
-            stmt_scope: Narrow::moved_into(&mut block, arena, &mut self.stmt_scope),
             type_scope: block.take(&mut self.type_scope, arena),
             type_by_alias: block.take(&mut self.type_by_alias, arena),
             this_in_type_literal: ArenaFewMap::from_iter_in(
@@ -3175,7 +3178,6 @@ impl BoundBuilder {
             ),
             computed_symbols: few_in_arena(std::mem::take(&mut self.computed_symbols), arena),
             case_stmt: block.take(&mut self.case_stmt, arena),
-            stmt_flow: Narrow::moved_into(&mut block, arena, &mut self.stmt_flow),
             case_fallthrough: block.take(&mut self.case_fallthrough, arena),
             hoisted_vars: few_in_arena(std::mem::take(&mut self.hoisted_vars), arena),
             rejected_decorators: few_in_arena(std::mem::take(&mut self.rejected_decorators), arena),
@@ -3205,7 +3207,6 @@ impl BoundBuilder {
                 std::mem::take(&mut self.names_resolved_for_arguments),
                 arena,
             ),
-            flow: block.take(&mut self.flow, arena),
             flow_edges: block.take(&mut self.flow_edges, arena),
             flow_shared: block.take(&mut self.flow_shared, arena),
             flow_depth: self.flow_depth,
@@ -3262,9 +3263,9 @@ impl Bound<'_> {
             commonjs_indicator: self.commonjs_indicator,
             module_exports_property: self.module_exports_property,
             expr_symbol: self.expr_symbol.shared(),
-            expr_parent: Fixed::shared(&self.expr_parent),
+            expr_parent: Fixed::shared(&self.expr_parent).into(),
             expr_flow: self.expr_flow.shared(),
-            stmt_parent: Fixed::shared(&self.stmt_parent),
+            stmt_parent: Fixed::shared(&self.stmt_parent).into(),
             stmt_scope: self.stmt_scope.shared(),
             type_scope: Fixed::shared(&self.type_scope),
             type_by_alias: Fixed::shared(&self.type_by_alias),
@@ -3368,7 +3369,7 @@ impl Bound<'_> {
                 self.names_resolved_for_arguments.iter().cloned(),
                 arena,
             ),
-            flow: Fixed::shared(&self.flow),
+            flow: Fixed::shared(&self.flow).into(),
             flow_edges: Fixed::shared(&self.flow_edges),
             flow_shared: Fixed::shared(&self.flow_shared),
             flow_depth: self.flow_depth,
@@ -3404,7 +3405,7 @@ impl<'s> Bound<'s> {
         macro_rules! empty {
             ($($list:ident),*) => {
                 return Bound {
-                    $($list: Fixed::default(),)*
+                    $($list: Default::default(),)*
                     block: ListBlock::default(),
                     ran_out_of_stack: false,
                     is_unbound: false,

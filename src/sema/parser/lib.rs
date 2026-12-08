@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+mod head;
 mod lexer;
 mod names;
 mod parser;
@@ -27,7 +28,7 @@ use parser::ahead::Ahead;
 pub use summarize::{
     COUNTS, CompileParseOptions, Counts, PartError, Parts, Summary, ThreadCaches,
     parse_appended_expressions, parse_for_compile, parse_for_compile_in, summarize, summarize_as,
-    summarize_in, summarize_top_level, summarize_without_comments, with_summary,
+    summarize_head, summarize_in, summarize_top_level, summarize_without_comments, with_summary,
     with_summary_in_place,
 };
 
@@ -165,6 +166,8 @@ pub struct Options {
     /// Of a TypeScript module only the `import` and `export` statements in front of the others are parsed. A text whose
     /// other statements may name a file, or declare what other files see, is rejected (`parser/skipped_blocks.rs`).
     pub reads_module_statements_alone: bool,
+    /// The top-level statements that start after this position are left out.
+    pub end_of_head: Option<u32>,
     /// The caller doesn't read `hir::File::comments`, which may be incomplete.
     pub drops_comments: bool,
     /// The interner gives all threads the same atoms, so those of `util::with_helpers` can parse parts of the text.

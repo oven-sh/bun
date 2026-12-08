@@ -147,6 +147,10 @@ impl Session {
         self.are_readers_tasks.store(false, Ordering::Relaxed);
     }
 
+    pub(crate) fn number(&self) -> u64 {
+        self.number
+    }
+
     pub(crate) fn number_if_readers_are_tasks(&self) -> Option<u64> {
         (self.are_readers_tasks.load(Ordering::Relaxed)).then_some(self.number)
     }

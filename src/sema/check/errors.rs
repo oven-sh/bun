@@ -41,6 +41,10 @@ pub struct Checked {
 }
 
 impl Checked {
+    pub fn has_syntax_errors(&self) -> bool {
+        !self.syntactic.is_empty()
+    }
+
     /// True if `finish_file` only returns what is in the file's buffer (`Program::has_buffered_diagnostics`).
     pub fn has_no_diagnostics(&self) -> bool {
         let Checked {

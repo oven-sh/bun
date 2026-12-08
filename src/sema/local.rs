@@ -775,7 +775,11 @@ impl<'s> Half<'s> {
     #[cold]
     #[inline(never)]
     fn grow_row(&mut self, index: u32) {
-        let cells = (self.nodes as usize).max(index as usize + 1);
+        // `nodes` is too low for a leaf that's parsed in its task.
+        let cells = match index < self.nodes {
+            true => self.nodes as usize,
+            false => (index as usize + 1).next_power_of_two().max(64),
+        };
         match self.dense.is_empty() {
             true => self.dense = vec![0; cells],
             false => self.dense.resize(cells, 0),

@@ -2554,14 +2554,14 @@ impl Bits {
 /// record that references a node or a symbol in one is bound, like a record of a file that nothing imports.
 ///
 /// An expression body isn't one, because `elaborateArrowFunction` checks it for whoever resolves the call around it.
-struct PrivateBodies<'s> {
+pub(crate) struct PrivateBodies<'s> {
     trees: &'s ModuleTrees<'s>,
     /// Positions in the text. Sorted, and none inside another.
     ranges: Vec<(u32, u32)>,
 }
 
 impl<'s> PrivateBodies<'s> {
-    fn of(trees: &'s ModuleTrees<'s>) -> Option<PrivateBodies<'s>> {
+    pub(crate) fn of(trees: &'s ModuleTrees<'s>) -> Option<PrivateBodies<'s>> {
         let ModuleTrees { hir, bound, .. } = trees;
         // In JavaScript an assignment in any function can declare a property.
         if hir.is_js || bound.has_signature_that_names_a_local {
@@ -2605,6 +2605,26 @@ impl<'s> PrivateBodies<'s> {
         }
         bodies.ranges.retain(|range| range.1 != 0);
         (!bodies.ranges.is_empty()).then_some(bodies)
+    }
+
+    /// How much text they have.
+    pub(crate) fn bytes(&self) -> u32 {
+        self.ranges.iter().map(|range| range.1 - range.0).sum()
+    }
+
+    pub(crate) fn are_outside(
+        &self,
+        positions: impl Iterator<Item = u32>,
+    ) -> impl Iterator<Item = bool> {
+        let mut last = (0, 0);
+        positions.map(move |position| {
+            if (last.0..last.1).contains(&position) {
+                return false;
+            }
+            let body = self.index_at(position).map(|index| self.ranges[index]);
+            last = body.unwrap_or(last);
+            body.is_none()
+        })
     }
 
     fn index_at(&self, position: u32) -> Option<usize> {

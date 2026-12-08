@@ -330,7 +330,7 @@ macro_rules! finish_list {
         if GENERAL {
             let first = ($p.f.$field.get(start as usize)).and_then(|it| it.as_node(start, &$p.f));
             if first.is_some_and(|(_, node_start, _)| node_start <= $p.lx.max_relevant_node_start) {
-                $p.finish_list_elements(start, len, |file, index| {
+                $p.finish_list_elements(start, len, &|file, index| {
                     (file.$field.get(index as usize)).and_then(|it| it.as_node(index, file))
                 });
             }
@@ -700,7 +700,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         &mut self,
         start: u32,
         len: u32,
-        as_node: impl Fn(&FileBuilder, u32) -> Option<(NodeData, u32, u32)>,
+        as_node: &dyn Fn(&FileBuilder, u32) -> Option<(NodeData, u32, u32)>,
     ) {
         for index in (start..start + len).rev() {
             if let Some((node, node_start, node_end)) = as_node(&self.f, index) {

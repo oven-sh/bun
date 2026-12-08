@@ -1058,7 +1058,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    fn shape_memo(&mut self, key: TypeId, build: impl FnOnce(&mut Self) -> Shape<'s>) -> Built<'p> {
+    fn shape_memo(&mut self, key: TypeId, build: impl FnMut(&mut Self) -> Shape<'s>) -> Built<'p> {
         self.shape_memo_or(key, build, |_| Shape::new_in(self.arena))
     }
 
@@ -1151,10 +1151,10 @@ impl<'p, 's> Checker<'p, 's> {
     fn shape_memo_or(
         &mut self,
         key: TypeId,
-        build: impl FnOnce(&mut Self) -> Shape<'s>,
-        meanwhile: impl FnOnce(&mut Self) -> Shape<'s>,
+        mut build: impl FnMut(&mut Self) -> Shape<'s>,
+        mut meanwhile: impl FnMut(&mut Self) -> Shape<'s>,
     ) -> Built<'p> {
-        self.shape_memo_bound(MemberBinding::Late, key, build, meanwhile)
+        self.shape_memo_bound(MemberBinding::Late, key, &mut build, &mut meanwhile)
     }
 
     /// `binding` is `MemberBinding::Early` if `build` resolves the members from `earlySymbols` and
@@ -1163,8 +1163,8 @@ impl<'p, 's> Checker<'p, 's> {
         &mut self,
         binding: MemberBinding,
         key: TypeId,
-        build: impl FnOnce(&mut Self) -> Shape<'s>,
-        meanwhile: impl FnOnce(&mut Self) -> Shape<'s>,
+        build: &mut dyn FnMut(&mut Self) -> Shape<'s>,
+        meanwhile: &mut dyn FnMut(&mut Self) -> Shape<'s>,
     ) -> Built<'p> {
         if let Some(shape_handle) = self.p.shapes.handle(&self.task, &key) {
             return Built {
@@ -1758,7 +1758,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let mut resolved = self.shape_memo_bound(
                     binding,
                     key,
-                    |c| {
+                    &mut |c| {
                         if are_provisional && key == ty {
                             c.mark_tainted_from(c.frames.len() - 1);
                         }
@@ -1768,7 +1768,7 @@ impl<'p, 's> Checker<'p, 's> {
                         let bases = BaseMembers::Inherited;
                         c.build_declared_shape(target, under, binding, bases, Some(key), Some(ty))
                     },
-                    |c| {
+                    &mut |c| {
                         // `resolveObjectTypeMembers`: the declared members, then the base types,
                         // then the members of those.
                         let is_bound = !c.is_late_binding(key);
@@ -9800,7 +9800,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn resolve_union_type_members(
         &mut self,
         ty: TypeId,
-        meanwhile: impl FnOnce(&mut Self) -> Shape<'s>,
+        meanwhile: impl FnMut(&mut Self) -> Shape<'s>,
     ) -> Members<'p> {
         let built = self.shape_memo_or(
             ty,

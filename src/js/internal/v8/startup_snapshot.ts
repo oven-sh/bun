@@ -77,6 +77,7 @@ function requireForUserSnapshot(id: string) {
     const name = id.startsWith("node:") ? id.slice(5) : id;
     if (!verifiedModules.$has(name) && !warnedModules.$has(name)) {
       warnedModules.$add(name);
+      // Without Node's last line, which points to its issue tracker.
       process.emitWarning(
         `It's not yet fully verified whether built-in module "${id}" works in user snapshot builder scripts.\n` +
           "It may still work in some cases, but in other cases certain run-time states may be out-of-sync after snapshot deserialization.",

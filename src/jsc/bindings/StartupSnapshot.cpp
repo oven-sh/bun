@@ -529,7 +529,9 @@ static JSValue callExport(Zig::GlobalObject* globalObject, ASCIILiteral name)
     RETURN_IF_EXCEPTION(scope, {});
     JSValue function = module.get(globalObject, Identifier::fromString(vm, name));
     RETURN_IF_EXCEPTION(scope, {});
-    RELEASE_AND_RETURN(scope, JSC::call(globalObject, function, ArgList(), "not a function"_s));
+    JSValue result = JSC::call(globalObject, function, ArgList(), "not a function"_s);
+    RETURN_IF_EXCEPTION(scope, {});
+    return result;
 }
 
 extern "C" void Bun__StartupSnapshot__willBuild() { g_isBuilding = true; }
@@ -577,7 +579,7 @@ extern "C" NEVER_INLINE bool Bun__StartupSnapshot__runSerializeCallbacks(Zig::Gl
     return false;
 }
 
-extern "C" NEVER_INLINE bool Bun__StartupSnapshot__write(Zig::GlobalObject* globalObject, bool withCodeCache, bool* hasMainFunction, void* out, void (*append)(void*, const uint8_t*, size_t))
+extern "C" NEVER_INLINE bool Bun__StartupSnapshot__write(Zig::GlobalObject* globalObject, bool withCodeCache, bool* hasMainFunction, void* out, void (*append)(void*, FfiSlice<uint8_t>))
 {
     BUN_REMOVABLE_DEFINITION(Tools, Bun__StartupSnapshot__write);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(globalObject->vm());
@@ -588,7 +590,7 @@ extern "C" NEVER_INLINE bool Bun__StartupSnapshot__write(Zig::GlobalObject* glob
     Vector<uint8_t> heap;
     if (!write(globalObject, withCodeCache, heap))
         return false;
-    append(out, heap.span().data(), heap.size());
+    append(out, { heap.span().data(), heap.size() });
     return true;
 }
 

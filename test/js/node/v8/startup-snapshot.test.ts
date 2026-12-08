@@ -220,6 +220,31 @@ describe.each([undefined, "node"])("startup snapshot (argv0: %p)", argv0 => {
     expect(exitCode).toBe(1);
   });
 
+  test.concurrent("a deserialize callback that throws ends the process", async () => {
+    using dir = tempDir("snapshot", {
+      "builder.js": withMain(
+        `require("v8").startupSnapshot.addDeserializeCallback(() => { throw new Error("a" + "b"); });`,
+        `return 1`,
+      ),
+    });
+    expect((await build(String(dir))).exitCode).toBe(0);
+    expect(await run(String(dir), ["--snapshot-blob", "a.blob"], argv0)).toEqual({
+      stdout: "",
+      stderr: expect.stringMatching(/^error: ab$/im),
+      exitCode: 1,
+      signal: null,
+    });
+  });
+
+  test.concurrent("only node writes a blob that NODE_OPTIONS names", async () => {
+    using dir = tempDir("snapshot", { "builder.js": `` });
+    const env = { NODE_OPTIONS: "--snapshot-blob a.blob" };
+    const { exitCode } = await run(String(dir), ["--build-snapshot", "builder.js"], argv0, env);
+    const written = ["a.blob", "snapshot.blob"].filter(name => existsSync(join(String(dir), name)));
+    expect(written).toEqual([argv0 ? "a.blob" : "snapshot.blob"]);
+    expect(exitCode).toBe(0);
+  });
+
   test.concurrent("only node loads a blob that NODE_OPTIONS names", async () => {
     using dir = tempDir("snapshot", { "builder.js": `globalThis.value = 1;`, "main.js": `console.log(typeof value);` });
     expect((await build(String(dir))).exitCode).toBe(0);

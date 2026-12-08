@@ -558,7 +558,7 @@ bun --snapshot-blob app.blob index.js
 - A blob works with one build of Bun, on one platform and architecture, and under the command that built it (`bun` or `node`). Bun and Node.js cannot read each other's blobs.
 - The builder is a CommonJS script in JavaScript. Its `require()` loads built-in modules only.
 - A value that Bun cannot save ends the build with exit code `14`, and the message says what refers to the value. Among these are open handles, most instances of native classes, unfinished generators, and pending promises that an `await` or a callback under `AsyncLocalStorage` waits for. Under `bun`, end each `console.count()`, `console.time()` and `console.group()` before the builder ends.
-- `bun` ignores a `--snapshot-blob` in `NODE_OPTIONS`, and `bun test` ignores both flags.
+- `bun` ignores a `--snapshot-blob` in `NODE_OPTIONS` or a config file, and `bun test` ignores both flags.
 
 ## Permission model
 

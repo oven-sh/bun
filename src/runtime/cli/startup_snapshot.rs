@@ -2,11 +2,11 @@
 //! The heap is written and read by `src/jsc/bindings/StartupSnapshot*.cpp`.
 //! <https://github.com/nodejs/node/blob/v26.12.1/src/node_snapshotable.cc>
 
-use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use bstr::BStr;
 use bun_ast::E::JsonValue;
+use bun_core::ffi::FfiSlice;
 use bun_core::{Global, Output, env_var, strings};
 use bun_jsc::JSGlobalObject;
 use bun_jsc::virtual_machine::{NodeMain, VirtualMachine};
@@ -28,12 +28,13 @@ unsafe extern "C" {
     /// False if one threw, and the rest are still to run.
     safe fn Bun__StartupSnapshot__runSerializeCallbacks(global: &JSGlobalObject) -> bool;
     fn Bun__StartupSnapshot__setHeap(bytes: *const u8, length: usize, logs_code_cache: bool);
-    fn Bun__StartupSnapshot__write(
+    #[expect(improper_ctypes, reason = "C++ only passes `out` back to `append`")]
+    safe fn Bun__StartupSnapshot__write(
         global: &JSGlobalObject,
         with_code_cache: bool,
         has_main_function: &mut bool,
-        out: *mut c_void,
-        append: extern "C" fn(*mut c_void, *const u8, usize),
+        out: &mut Vec<u8>,
+        append: extern "C" fn(&mut Vec<u8>, FfiSlice<'_>),
     ) -> bool;
     safe fn Bun__StartupSnapshot__builtinsStamp() -> u32;
 }
@@ -261,24 +262,18 @@ pub(crate) fn write(vm: &VirtualMachine) {
     if vm.exit_handler.exit_code.get() != 0 {
         return;
     }
-    extern "C" fn append(out: *mut c_void, bytes: *const u8, length: usize) {
-        // SAFETY: `out` is `body` below, and the callee lends `length` bytes for the call.
-        unsafe {
-            (*out.cast::<Vec<u8>>()).extend_from_slice(core::slice::from_raw_parts(bytes, length))
-        };
+    extern "C" fn append(out: &mut Vec<u8>, bytes: FfiSlice<'_>) {
+        out.extend_from_slice(bytes.as_slice());
     }
     let mut body = vec![0u8];
     let mut has_main_function = false;
-    // SAFETY: `body` outlives the call.
-    let is_written = unsafe {
-        Bun__StartupSnapshot__write(
-            vm.global(),
-            !WITHOUT_CODE_CACHE.load(Ordering::Relaxed),
-            &mut has_main_function,
-            (&raw mut body).cast(),
-            append,
-        )
-    };
+    let is_written = Bun__StartupSnapshot__write(
+        vm.global(),
+        !WITHOUT_CODE_CACHE.load(Ordering::Relaxed),
+        &mut has_main_function,
+        &mut body,
+        append,
+    );
     if !is_written {
         vm.exit_handler.exit_code.set(FAILURE as u8);
         return;
@@ -300,6 +295,7 @@ pub(crate) fn write(vm: &VirtualMachine) {
 
     let path = node_options::process()
         .text("--snapshot-blob")
+        .filter(|_| node_options::is_snapshot_blob_for_this_process())
         .unwrap_or(b"snapshot.blob");
     if File::write_file(Fd::cwd(), &bun_core::ZBox::from_bytes(path), &blob).is_err() {
         Output::print_errorln(format_args!(

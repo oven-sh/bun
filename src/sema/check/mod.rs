@@ -6684,6 +6684,7 @@ impl<'p, 's> Checker<'p, 's> {
             Some(from)
                 if !flow
                     && from != 0
+                    && self.rejected_at < frame.serial
                     && scope == Some(from)
                     && self.is_assigned_in_expression(q) =>
             {

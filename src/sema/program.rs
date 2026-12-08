@@ -3,6 +3,7 @@
 //! resolves to.
 
 mod aliases_in_progress;
+mod aliases_in_walk_order;
 mod code_barrels;
 mod code_file;
 mod code_finish;
@@ -2238,6 +2239,14 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
     /// Records that a `FailedLookup` for the identifier `e` of `file` begins.
     fn note_failed_lookup(&self, file: FileId, e: ExprId);
 
+    /// True if the aliases are entered in the order of tsgo's walk: see `Files::resolve_in_walk_order`.
+    fn is_in_walk_order(&self) -> bool {
+        false
+    }
+
+    /// Records a step of tsgo that can ask for an alias and that the link step has no part for.
+    fn note_step_not_followed(&self) {}
+
     /// `getSymbol`: true if `sym`, found under a name, matches the requested `meaning`. An alias
     /// has the combined meanings of itself and of every symbol on the chain to its target.
     fn means(&self, sym: Sym, meaning: SymFlags) -> bool {
@@ -2921,6 +2930,10 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
             return;
         }
         let name = (name, self.atoms.bytes(name));
+        // tsgo reports a name that a library would declare without this search.
+        if crate::check::errors::has_suggested_lib(name.1) {
+            self.note_step_not_followed();
+        }
         // Only called for the aliases that the search resolves. The suggestion itself is for the
         // error, which the checker reports.
         let _ = self.suggested_symbol_for_nonexistent_symbol(
@@ -3218,6 +3231,16 @@ trait Resolve<'s>: std::ops::Deref<Target = Files<'s>> {
                         all
                     };
                     let scope = bound.import_equals_scope[import.idx()];
+                    if self.is_in_walk_order() {
+                        let is_type_only =
+                            self.is_type_only_import_or_export_declaration(file, decl);
+                        let name = (file, scope, &names[..]);
+                        return aliases_in_walk_order::target_of_entity_name(
+                            self,
+                            name,
+                            is_type_only,
+                        );
+                    }
                     // `resolveEntityName` resolves each alias it finds, also one that is merged with a namespace, and
                     // marks `getAliasDeclarationFromName(name)`.
                     for n in 1..=names.len() {
@@ -3477,6 +3500,10 @@ struct AliasResolver<'a, 's> {
     members_resolved: std::cell::RefCell<FxHashSet<Sym>>,
     /// The identifiers passed to `get_resolved_symbol` that have a `resolvedSymbol`.
     resolved_symbols: std::cell::RefCell<FxHashSet<(FileId, ExprId)>>,
+    /// See `Resolve::is_in_walk_order`.
+    is_in_walk_order: bool,
+    /// `Resolve::note_step_not_followed` was called: tsgo can have asked for aliases in an order unknown here.
+    has_step_not_followed: std::cell::Cell<bool>,
     /// The plan and the component this resolver links, if other components are linked and published concurrently.
     /// `None` if no other thread writes to the tables while this resolver is in use.
     scope: Option<(&'a LinkPlan<'s>, u32)>,
@@ -11029,15 +11056,20 @@ impl<'s> Files<'s> {
     /// Runs one task of the link step. First it computes the links of every alias of `files`, file
     /// by file in symbol order, because the order determines where a cycle is entered. Then, with
     /// nothing in progress, it computes everything else.
+    /// Where that order ends in a cycle, `Files::resolve_in_walk_order` tries the order of tsgo's walk.
     fn resolve_files(
         &self,
         files: &[FileId],
         scope: Option<(&LinkPlan<'s>, u32)>,
         share: u32,
     ) -> Resolved<'s> {
-        let mut resolver = AliasResolver::new(self, Some(Resolved::default()));
-        resolver.scope = scope;
-        resolver.share = share;
+        let new_resolver = || {
+            let mut resolver = AliasResolver::new(self, Some(Resolved::default()));
+            resolver.scope = scope;
+            resolver.share = share;
+            resolver
+        };
+        let mut resolver = new_resolver();
         let arena = resolver.arena();
         let symbols = |&file: &FileId| {
             let symbols = self.bound(file).symbols.iter();
@@ -11056,15 +11088,15 @@ impl<'s> Files<'s> {
             if !symbol.flags.contains(SymFlags::ALIAS) {
                 continue;
             }
-            // This is where the walk reaches an `ExportAssignment`, which declares one of these names.
-            if symbol.name == known::default || symbol.name == known::export_equals {
-                for &decl in symbol.decls {
-                    if let Decl::ExportExpr(stmt) = decl {
-                        resolver.check_export_assignment(sym.file, stmt);
-                    }
-                }
-            }
-            resolver.alias_links(sym);
+            resolver.enter_alias(sym, symbol.name, symbol.decls);
+        }
+        // A file that imports no file that imports it is a component of its own.
+        if let [file] = *files
+            && share == WHOLE_COMPONENT
+            && resolver.cycles.get() > 0
+            && let Some(in_walk_order) = self.resolve_in_walk_order(file, &resolver, new_resolver())
+        {
+            resolver = in_walk_order;
         }
         let mut decls = Vec::new();
         let mut decl_buffer = Vec::new();
@@ -11575,6 +11607,20 @@ impl<'s> Files<'s> {
 }
 
 impl<'a, 's> AliasResolver<'a, 's> {
+    /// Enters the alias `sym` where `Files::resolve_files` reaches its symbol, which has `name` and `decls`.
+    #[inline(always)]
+    fn enter_alias(&self, sym: Sym, name: Atom, decls: &[Decl]) {
+        // This is where the walk reaches an `ExportAssignment`, which declares one of these names.
+        if name == known::default || name == known::export_equals {
+            for &decl in decls {
+                if let Decl::ExportExpr(stmt) = decl {
+                    self.check_export_assignment(sym.file, stmt);
+                }
+            }
+        }
+        self.alias_links(sym);
+    }
+
     fn new(files: &'a Files<'s>, buffer: Option<Resolved<'s>>) -> AliasResolver<'a, 's> {
         AliasResolver {
             files,
@@ -11585,6 +11631,8 @@ impl<'a, 's> AliasResolver<'a, 's> {
             arena: Default::default(),
             members_resolved: Default::default(),
             resolved_symbols: Default::default(),
+            is_in_walk_order: false,
+            has_step_not_followed: Default::default(),
             scope: None,
             share: WHOLE_COMPONENT,
         }
@@ -11784,6 +11832,14 @@ impl<'s> Resolve<'s> for AliasResolver<'_, 's> {
 
     fn set_resolved_symbol(&self, file: FileId, e: ExprId) {
         self.resolved_symbols.borrow_mut().insert((file, e));
+    }
+
+    fn is_in_walk_order(&self) -> bool {
+        self.is_in_walk_order
+    }
+
+    fn note_step_not_followed(&self) {
+        self.has_step_not_followed.set(true);
     }
 
     /// Only the link step records them.

@@ -1856,7 +1856,7 @@ fn statement_of_alias_declaration(hir: &hir::File, decl: Decl) -> Option<StmtId>
 }
 
 /// `isInAppropriateContext` of `checkGrammarModuleElementContext` for the statement `s`.
-fn is_in_appropriate_context(bound: &Bound, s: StmtId) -> bool {
+pub(crate) fn is_in_appropriate_context(bound: &Bound, s: StmtId) -> bool {
     matches!(bound.parent_of_stmt(s), Parent::File | Parent::Module(_))
 }
 

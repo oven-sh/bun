@@ -606,19 +606,7 @@ impl Checker<'_, '_> {
     /// `checkExportsOnMergedDeclarations` for the local symbol `symbol` of `file`, which has an `ExportSymbol`.
     fn check_exports_on_merged_declarations(&mut self, file: FileId, symbol: SymbolId) {
         let (hir, declarations) = (self.hir(file), self.bound(file).symbol(symbol).decls);
-        // The declaration kinds that run this check: a class, an interface, an enum, a namespace, a variable, a type
-        // alias. Not a function or an import.
-        let runs_this_check = |decl: &Decl| {
-            matches!(
-                decl,
-                Decl::Class(_)
-                    | Decl::Interface(_)
-                    | Decl::Enum(_)
-                    | Decl::Module(_)
-                    | Decl::Var(_)
-                    | Decl::Alias(_)
-            )
-        };
+        let runs_this_check = |decl: &Decl| decl.runs_check_of_merged_declarations();
         if !declarations.iter().any(runs_this_check) {
             return;
         }

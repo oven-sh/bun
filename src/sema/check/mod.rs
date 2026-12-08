@@ -6780,12 +6780,21 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline(never)]
     fn stored_in_cycle(&self) -> Option<Stored> {
         let frame = self.left_frame.as_ref()?;
-        let since = |at: u64| at >= frame.serial;
+        match frame.incomplete_flow {
+            true => None,
+            false => self.stored_in_cycle_since(frame.serial),
+        }
+    }
+
+    /// `stored_in_cycle` for a result whose first query had the serial number `serial`.
+    #[cold]
+    #[inline(never)]
+    fn stored_in_cycle_since(&self, serial: u64) -> Option<Stored> {
+        let since = |at: u64| at >= serial;
         if since(self.limit_at)
             || since(self.rejected_at)
             || since(self.any_signature_read_at)
             || self.eager.len() > self.loop_values.len()
-            || frame.incomplete_flow
             || self.is_in_flow_loop()
         {
             return None;

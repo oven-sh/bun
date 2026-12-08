@@ -6420,6 +6420,7 @@ impl<'p, 's> Checker<'p, 's> {
                                 *sym,
                                 outer,
                                 target_type,
+                                work,
                             );
                         }
                         target_type

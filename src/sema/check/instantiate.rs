@@ -1217,8 +1217,9 @@ impl<'p, 's> Checker<'p, 's> {
         sym: Sym,
         outer: MapperId,
         target_type: TypeId,
+        work: u64,
     ) {
-        let Some(stored) = self.stored_in_cycle() else {
+        let Some(stored) = self.stored_in_cycle_since(work + 1) else {
             return;
         };
         if prop.flags.contains(PropFlags::THISLESS) {
@@ -1234,8 +1235,8 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// The assignment in `getTypeOfInstantiatedSymbol`, after a `getTypeOfSymbol(links.target)`
-    /// that made a query. When `pushTypeResolution` fails, `getTypeOfAccessors` returns `errorType`
-    /// without assigning it.
+    /// that made a query. `self.work` was `work` before. When `pushTypeResolution` fails,
+    /// `getTypeOfAccessors` returns `errorType` without assigning it.
     #[inline(never)]
     pub(super) fn assign_resolved_type_of_instantiated_symbol(
         &mut self,
@@ -1243,10 +1244,11 @@ impl<'p, 's> Checker<'p, 's> {
         sym: Sym,
         outer: MapperId,
         target_type: TypeId,
+        work: u64,
     ) {
         let assigned = self.p.symbol_types.get(&self.task, &sym);
         if assigned.is_some_and(|assigned| assigned != target_type) {
-            self.keep_type_of_instantiated_symbol(prop, sym, outer, target_type);
+            self.keep_type_of_instantiated_symbol(prop, sym, outer, target_type, work);
             return;
         }
         let is_unassigned =

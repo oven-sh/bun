@@ -2079,7 +2079,9 @@ impl<'s> Checker<'_, 's> {
                     .is_some()
                 {
                     self.check_node_deferred(file, e);
-                } else if ty == TypeId::SILENT_NEVER && self.is_silent_never_signature(file, e) {
+                } else if ty == TypeId::SILENT_NEVER && self.is_silent_never_signature(file, e)
+                    || self.is_super_call_without_candidates(file, e, callee)
+                {
                     for x in hir.ids(hir[c].args) {
                         self.leave_unvisited(file, x);
                     }

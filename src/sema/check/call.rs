@@ -1387,6 +1387,13 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let class = self.class_sym(file, class);
         let sigs = self.super_constructor_sigs(class);
+        // `resolveCall` returns `unknownSignature` before `getEffectiveCallArguments`.
+        if sigs.is_empty() {
+            return ResolvedCall {
+                sig: None,
+                ret: TypeId::ERROR,
+            };
+        }
         let args = self.effective_args(file, args);
         self.resolve_call(
             file,

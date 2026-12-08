@@ -319,6 +319,25 @@ impl Checker<'_, '_> {
         resolved.sig.is_none() && resolved.ret == TypeId::SILENT_NEVER
     }
 
+    /// `getResolvedSignature(node) == unknownSignature`, if `e` is a call of `super`: no constructor of the base class
+    /// accepts as many type arguments as the `extends` clause has, and `resolveCall` returned before checking any argument.
+    pub(super) fn is_super_call_without_candidates(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        callee: ExprId,
+    ) -> bool {
+        let hir = self.hir(file);
+        callee.is_some()
+            && matches!(hir[callee].kind, ExprKind::Super)
+            && matches!(hir[e].kind, ExprKind::Call(_))
+            && self.resolved_signature(file, e).sig.is_none()
+            && {
+                let called = self.type_of_expr(file, callee);
+                !self.is_any(called)
+            }
+    }
+
     /// `invocationError`. `head` is the head message that `resolveDecorator` chains on top of `invocationErrorDetails`,
     /// before `invocationErrorRecovery`.
     pub(super) fn invocation_error(

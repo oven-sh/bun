@@ -682,7 +682,8 @@ impl<'p, 's> Checker<'p, 's> {
             self.resolution_start = self.stack.len();
         }
         let serial = self.work;
-        if !is_in_progress {
+        let is_call = |it: &mut (FileId, ExprId)| *it == (file, call);
+        if !is_in_progress && self.signature_resolved_in_callee.take_if(is_call).is_none() {
             // Drop what a resolution inside `re_resolve_signature` left behind.
             self.forget_signature_resolved_within(file, call);
         }
@@ -3310,12 +3311,16 @@ impl<'p, 's> Checker<'p, 's> {
         let resolution_start = self.resolution_start;
         if !is_in_progress {
             self.resolution_start = self.stack.len();
+            self.forget_signature_resolved_within(file, e);
         }
         let defers = self.is_call_of_generic_function_returning_function(file, e);
         self.resolution_start = resolution_start;
         self.settle_reported_without_entry();
         if !is_in_progress {
             self.store_errors_of_nested_resolutions(file, e);
+            if self.signatures_resolved_within.contains_key(&(file, e)) {
+                self.signature_resolved_in_callee = Some((file, e));
+            }
         }
         let _ = self.leave(Query::Call(file, e));
         defers

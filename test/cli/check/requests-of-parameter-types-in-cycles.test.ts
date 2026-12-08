@@ -24,6 +24,19 @@ async function check(files: Record<string, string>, threads: number) {
 // [title, program, errors]
 const programs: [string, string | Record<string, string>, string[]][] = [
   [
+    "a call that the check of its callee resolves",
+    `interface Box<A, E = never> { readonly value: A; readonly error: E }
+declare function wrap<A>(f: () => A): Box<{ a: A }, unknown>;
+declare function only<A>(box: Box<A>): Box<A>;
+declare function make<T extends Record<string, () => Box<any, any>>>(create: () => T): T;
+export const service = make(() => ({
+  first: () => only(service.second()),
+  second: () => wrap(() => service.first()),
+}));
+`,
+    ["a.ts(5,14) TS7022", "a.ts(6,3) TS7023"],
+  ],
+  [
     "a call with the wrong argument after the cycle is found in a pattern's default",
     "function f1({ q0 = f4(f2(f1())) } = {}) { return q0 ? q0 : f1(1); }",
     ["a.ts(1,10) TS7023", "a.ts(1,15) TS7022", "a.ts(1,20) TS2304", "a.ts(1,23) TS2304", "a.ts(1,63) TS2559"],

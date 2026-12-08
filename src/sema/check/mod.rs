@@ -1355,6 +1355,7 @@ impl<'s> Program<'s> {
             resolutions_marked_circular: Default::default(),
             frames_with_result: Default::default(),
             signatures_resolved_within: Default::default(),
+            signature_resolved_in_callee: None,
             signatures_assigned_within: Default::default(),
             min_argument_counts: Default::default(),
             return_types_assigned_within: Default::default(),
@@ -3071,6 +3072,8 @@ pub struct Checker<'p, 's> {
     /// nested in the outermost one that returns, if `Program::calls` doesn't accept that result.
     /// `getResolvedSignature` returns it instead of the result of each enclosing resolution.
     signatures_resolved_within: FxHashMap<(FileId, ExprId), call::ResolvedCall>,
+    /// The call that was resolved inside itself while `defers_call_of_generic_function` checked its callee.
+    signature_resolved_in_callee: Option<(FileId, ExprId)>,
     /// Those that aren't from a resolution that tsgo doesn't make there.
     signatures_assigned_within: FxHashMap<(FileId, ExprId), call::ResolvedCall>,
     /// `signature.resolvedMinArgumentCount` of the signatures whose parameters aren't stored yet, and the `serial` of the

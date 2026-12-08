@@ -1590,7 +1590,8 @@ fn outermost_tainted_frame_is_found() {
             8..=10 => frames.truncate(height.saturating_sub(next(8))),
             11 => marked.mark_from(&mut frames, height - next(height.min(4) + 1)),
             12 => {
-                marked.taint_by_incomplete_flow_from(&mut frames, height - next(height.min(4) + 1));
+                let from = height - next(height.min(4) + 1);
+                marked.taint_by_incomplete_flow_from(&mut frames, from, |_| false);
             }
             13 if height > 0 => marked.taint(&mut frames, next(height)),
             14 if height > 0 => frames[next(height)].marks.clear_tainted(&mut marked),

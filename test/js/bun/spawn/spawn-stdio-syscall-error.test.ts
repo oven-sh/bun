@@ -116,7 +116,7 @@ ssize_t recv(int fd, void *buf, size_t len, int flags) {
     }
     if (recv_cap > 0 && len > (size_t)recv_cap) len = (size_t)recv_cap;
     ssize_t n = real_recv(fd, buf, len, flags);
-    if (n > 0) recv_bytes[fd] += (unsigned long)n;
+    if (n > 0 && !(flags & MSG_PEEK)) recv_bytes[fd] += (unsigned long)n;
     recv_had_bytes[fd] = n > 0;
     return n;
   }

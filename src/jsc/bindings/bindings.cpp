@@ -2116,6 +2116,9 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
                 if (!sameLastIndex) {
                     return false;
                 }
+                if (!hasExtraOwnProperties(c1->structure()) && !hasExtraOwnProperties(c2->structure())) {
+                    return true;
+                }
                 break;
             }
             return true;

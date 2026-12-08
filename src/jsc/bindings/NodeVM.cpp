@@ -2032,7 +2032,7 @@ bool BaseVMOptions::fromJS(JSC::JSGlobalObject* globalObject, JSC::VM& vm, JSC::
     JSObject* options = nullptr;
     bool any = false;
 
-    this->filename = "evalmachine.<anonymous>"_s;
+    this->filename = MAKE_STATIC_STRING_IMPL("evalmachine.<anonymous>");
 
     if (!optionsArg.isUndefined()) {
         V::validateObject(scope, globalObject, optionsArg, "options"_s);

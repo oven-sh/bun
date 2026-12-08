@@ -55,6 +55,56 @@ export function f5(a: number) { return a ? v5 : [1, "a"]; }
     },
     ["g.ts(5,4): error TS2345"],
   ],
+  // `getTypePredicateOfSignature` doesn't search the body of a function whose return type is known and isn't `boolean`.
+  [
+    "the function never returns, which is known before the statement",
+    {
+      "a.ts": `export function loop(n: any) { return loop(find(n)); }
+export function find(n: any) { loop(n); return [n]; }
+export const list: any[] = find(1);
+`,
+    },
+    [],
+  ],
+  [
+    "the function in a condition never returns",
+    {
+      "a.ts": `export function loop(n: any) { return loop(find(n)); }
+export function find(n: any) { if (loop(n)) return loop(1); return { n }; }
+export const { n } = find(1);
+`,
+    },
+    [],
+  ],
+  [
+    "the function never returns, and a default leads to the condition",
+    {
+      "a.ts": `interface Item { next: Item }
+export function first(item: Item = find(1)) { return find(); }
+export function find(n = last(n)) { if (loop(n)) return loop(); return { n }; }
+export function last(item = {}): ReturnType<typeof first> { return null!; }
+export function loop(n?: any) { return loop(first()); }
+`,
+    },
+    [
+      "a.ts(2,17): error TS7023",
+      "a.ts(3,17): error TS7023",
+      "a.ts(3,22): error TS7022",
+      "a.ts(3,31): error TS2372",
+      "a.ts(4,34): error TS2577",
+    ],
+  ],
+  // `true | false` is `boolean`.
+  [
+    "the function returns true or false",
+    {
+      "a.ts": `export function check(x: string, c: boolean) { if (typeof x === "string") throw 1; return c ? true : false; }
+export const result = check("", true);
+export const guard: (x: string, c: boolean) => x is never = check;
+`,
+    },
+    [],
+  ],
 ] as const)(
   "%s",
   async (_, files, expected) => {

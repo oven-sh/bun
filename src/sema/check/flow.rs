@@ -10992,6 +10992,15 @@ impl<'p, 's> Checker<'p, 's> {
             return cached_predicate;
         }
         let (body, before) = self.returned_expression_of_type_guard(file, func)?;
+        // `getTypePredicateOfSignature` tests `sig.resolvedReturnType`. In a file that's checked later, another task may have
+        // resolved it.
+        let current = self.task.file;
+        if let Some((known, _)) = self.p.fn_return_types.get(&self.task, &(file, func))
+            && !self.is_boolean(known)
+            && current.is_some_and(|current| self.is_checked_no_later_than(file, current))
+        {
+            return None;
+        }
         // `sig.resolvedTypePredicate = c.noTypePredicate // avoid infinite loop`. A condition
         // evaluated below may call this function.
         let in_progress = &self.flow_memo.type_predicates_in_progress;

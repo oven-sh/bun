@@ -345,10 +345,11 @@ impl<'p, 's> Checker<'p, 's> {
             return;
         }
         let outermost = self.frames.first().map_or(serial, |frame| frame.serial);
-        if (self.cached_in_cycles.last()).is_some_and(|it| it.0 < outermost) {
-            self.cached_in_cycles.clear();
+        let cached = self.cached_in_cycles.entry(file).or_default();
+        if cached.last().is_some_and(|it| it.0 < outermost) {
+            cached.clear();
         }
-        (self.cached_in_cycles).push((serial, file, CachedInCycle::Expr(e), ty));
+        cached.push((serial, CachedInCycle::Expr(e), ty));
     }
 
     /// `note_cached_in_cycle` for a member of an object literal in a JavaScript file.
@@ -361,7 +362,8 @@ impl<'p, 's> Checker<'p, 's> {
             && hir[p].value.is_some()
             && self.is_in_cached_expression(file, hir[p].value)
         {
-            (self.cached_in_cycles).push((serial, file, CachedInCycle::Member(p), ty));
+            let cached = self.cached_in_cycles.entry(file).or_default();
+            cached.push((serial, CachedInCycle::Member(p), ty));
         }
     }
 
@@ -410,13 +412,22 @@ impl<'p, 's> Checker<'p, 's> {
             )
     }
 
+    /// Removes the `cached_in_cycles` of `file` whose frames began after `serial`. They're the last ones, because frames nest.
+    pub(super) fn take_cached_in_cycle(
+        &mut self,
+        file: FileId,
+        serial: u64,
+    ) -> Vec<(u64, CachedInCycle, TypeId)> {
+        let Some(cached) = self.cached_in_cycles.get_mut(&file) else {
+            return Vec::new();
+        };
+        let before = cached.iter().rposition(|it| it.0 <= serial);
+        cached.split_off(before.map_or(0, |i| i + 1))
+    }
+
     /// Stores the `cached_in_cycles` of `file` whose frames began after `serial`. The first type wins.
     pub(super) fn cache_types_of_exprs_in_cycle(&mut self, file: FileId, serial: u64) {
-        for i in 0..self.cached_in_cycles.len() {
-            let (at, of, node, ty) = self.cached_in_cycles[i];
-            if at <= serial || of != file {
-                continue;
-            }
+        for (_, node, ty) in self.take_cached_in_cycle(file, serial) {
             let e = match node {
                 CachedInCycle::Expr(e) => e,
                 CachedInCycle::Member(p) => self.hir(file)[p].value,

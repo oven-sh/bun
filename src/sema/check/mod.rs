@@ -1052,7 +1052,7 @@ impl<'s> Program<'s> {
             found_cycle: false,
             left_a_cycle: false,
             stale_resolutions: Vec::new(),
-            cached_in_cycles: Vec::new(),
+            cached_in_cycles: Default::default(),
             checked_for_predicates: Default::default(),
             provisional_aliases: Default::default(),
             unpopped_resolutions: Default::default(),
@@ -2830,7 +2830,7 @@ pub struct Checker<'p, 's> {
     /// The expressions of JavaScript files for which `checkExpressionCached` has stored a type in a
     /// cycle that's in progress, with the serial of their frame. This checker checks them again
     /// instead, which gives the same type unless an alias gets another one (`reassign_type_of_alias`).
-    cached_in_cycles: Vec<(u64, FileId, CachedInCycle, TypeId)>,
+    cached_in_cycles: crate::util::FxHashMap<FileId, Vec<(u64, CachedInCycle, TypeId)>>,
     /// The functions whose return type is being resolved and whose body `getTypePredicateFromBody` has checked where that
     /// resolution isn't found.
     checked_for_predicates: crate::util::FxHashSet<(FileId, FnId)>,

@@ -5011,9 +5011,8 @@ impl<'p, 's> Checker<'p, 's> {
         {
             // They're checked once more: in the resolution around it, which overwrites `links.resolvedType`, or here after
             // the cycle, with the types that `getTypePredicateFromBody` found.
-            return self
-                .cached_in_cycles
-                .retain(|it| it.0 <= serial || it.1 != file);
+            self.take_cached_in_cycle(file, serial);
+            return;
         }
         self.cache_types_of_exprs_in_cycle(file, serial);
         // `popTypeResolution` has popped one of the `stale_resolutions`, so it isn't circular.

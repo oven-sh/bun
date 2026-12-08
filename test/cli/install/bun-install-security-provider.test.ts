@@ -1398,7 +1398,8 @@ describe.concurrent("where the scanner is looked up", () => {
 });
 
 // The question shares its terminal with the shell that started `bun install`. The shell reads next, and gets
-// what the answer leaves. A `Bun.Terminal` has no raw mode on Windows, and its line ends differ there.
+// what the answer leaves. Not on Windows: a `Bun.Terminal` has no termios there, and ConPTY redraws the output
+// that this test matches.
 describe.skipIf(isWindows).concurrent("the question after a warning takes one line of the terminal", () => {
   const scanner = `export const scanner = {
   version: "1",
@@ -1410,8 +1411,10 @@ describe.skipIf(isWindows).concurrent("the question after a warning takes one li
     const next = Buffer.alloc(64);
     const length = require("fs").readSync(0, next);
     console.log("NEXT=" + JSON.stringify(next.toString("latin1", 0, length)) + ";");`;
+  const ICRNL = 0x100;
 
-  async function answer(line: string, { raw }: { raw: boolean }) {
+  /** `enter` is what the terminal hands over for the Enter key. */
+  async function answer(keys: string, enter: "\n" | "\r\n" | "\r") {
     using dir = tempDir("scanner-question", {
       "package.json": JSON.stringify({ name: "app", version: "1.0.0", dependencies: { dep: "file:./dep" } }),
       "dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0" }),
@@ -1427,7 +1430,7 @@ describe.skipIf(isWindows).concurrent("the question after a warning takes one li
         output += decoder.decode(chunk, { stream: true });
         if (step === 0 && output.includes("Continue anyway? [y/N] ")) {
           step = 1;
-          terminal.write(line);
+          terminal.write(keys + enter);
         }
         if (step === 1 && output.includes("EXIT=")) {
           step = 2;
@@ -1437,7 +1440,9 @@ describe.skipIf(isWindows).concurrent("the question after a warning takes one li
       },
       exit: () => done.resolve(),
     });
-    if (raw) terminal.setRawMode(true);
+    // A terminal in line mode turns CR into LF. Without that it is like a Windows console, where a line ends with CR LF.
+    if (enter === "\r\n") terminal.inputFlags &= ~ICRNL;
+    if (enter === "\r") terminal.setRawMode(true);
     await using proc = Bun.spawn({ cmd: [bunExe(), "-e", shell], cwd: String(dir), env: bunEnv, terminal });
     await done.promise;
     await proc.exited;
@@ -1450,26 +1455,22 @@ describe.skipIf(isWindows).concurrent("the question after a warning takes one li
 
   const yes = { exitCode: 0, next: "shell\n", continued: true };
   const no = { exitCode: 1, next: "shell\n", continued: false };
+  const answers = [
+    ["y", yes],
+    ["Y", yes],
+    ["", no],
+    ["n", no],
+    ["yes", no],
+    ["nope", no],
+  ] as const;
 
-  it.each([
-    ["y\n", yes],
-    ["Y\n", yes],
-    ["\n", no],
-    ["n\n", no],
-    ["yes\n", no],
-    ["nope\n", no],
-  ])("%j", async (line, expected) => {
-    expect(await answer(line, { raw: false })).toEqual(expected);
-  });
-
-  // In raw mode the terminal does not turn CR into LF, so these lines arrive as they are.
-  it.each([
-    ["y\r\n", yes],
-    ["\r\n", no],
-    ["n\r\n", no],
-    ["yes\r\n", no],
-    ["\rx\n", no],
-  ])("%j as it is", async (line, expected) => {
-    expect(await answer(line, { raw: true })).toEqual(expected);
+  describe.each([
+    ["line mode", "\n"],
+    ["line mode with CR LF", "\r\n"],
+    ["raw mode", "\r"],
+  ] as const)("in %s", (_, enter) => {
+    it.each(answers)("%j and Enter", async (keys, expected) => {
+      expect(await answer(keys, enter)).toEqual(expected);
+    });
   });
 });

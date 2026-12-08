@@ -80,6 +80,24 @@ impl Drop for RawModeGuard {
     }
 }
 
+/// Whether `fd` is a terminal that hands over each key as it is typed. Enter is a CR there, and
+/// no LF follows it.
+pub fn is_raw(fd: crate::Fd) -> bool {
+    #[cfg(unix)]
+    {
+        let mut termios: libc::termios = crate::ffi::zeroed();
+        // SAFETY: `termios` is valid for writes of one `termios`.
+        let is_terminal = unsafe { libc::tcgetattr(fd.native(), &raw mut termios) } == 0;
+        is_terminal && termios.c_lflag & libc::ICANON == 0
+    }
+    #[cfg(windows)]
+    {
+        use crate::windows_sys as w;
+        let mut mode: w::DWORD = 0;
+        w::kernel32::GetConsoleMode(fd.native(), &mut mode) != 0 && mode & w::ENABLE_LINE_INPUT == 0
+    }
+}
+
 unsafe extern "C" {
     safe fn Bun__ttySetMode(fd: c_int, mode: Mode, state: &mut State, drain: c_int) -> c_int;
 }

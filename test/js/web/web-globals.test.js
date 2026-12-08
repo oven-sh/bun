@@ -623,47 +623,6 @@ describe("confirm reads one line", () => {
   test.concurrent.each(["", "N", "y", "N\r", "y\r"])("%j then end of stdin is false", async stdin => {
     expect(await dialogs(`[confirm("Q1?"), confirm("Q2?")]`, stdin)).toEqual({ result: [false, false], exitCode: 0 });
   });
-
-  // On a terminal in raw mode Enter is a lone CR, which does not end a line. `setRawMode` of a
-  // `Bun.Terminal` does nothing on Windows.
-  test.skipIf(isWindows)("on a raw terminal the answer ends at LF, not at CR", async () => {
-    const decoder = new TextDecoder();
-    let output = "";
-    let step = 0;
-    const done = Promise.withResolvers();
-    await using terminal = new Bun.Terminal({
-      data(terminal, chunk) {
-        output += decoder.decode(chunk, { stream: true });
-        if (step === 0 && output.includes("Q? [y/N] ")) {
-          step = 1;
-          terminal.write("n\rX\n");
-        }
-        if (step === 1 && output.includes("CONFIRMED")) {
-          step = 2;
-          terminal.write("REST\n");
-        }
-        if (/RESULT=.*;/.test(output)) done.resolve();
-      },
-      exit: () => done.resolve(),
-    });
-    terminal.setRawMode(true);
-    await using proc = spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `const answer = confirm("Q?");
-         console.log("CONFIRMED");
-         const rest = Buffer.alloc(16);
-         const length = require("fs").readSync(0, rest);
-         console.log("RESULT=" + JSON.stringify([answer, rest.toString("latin1", 0, length)]) + ";");`,
-      ],
-      env: bunEnv,
-      terminal,
-    });
-    await done.promise;
-    expect(output.match(/RESULT=(.*);/)?.[1]).toBe(JSON.stringify([false, "REST\n"]));
-    expect(await proc.exited).toBe(0);
-  });
 });
 
 test.skipIf(!isWindows)("prompt retries the read when it is cancelled", async () => {

@@ -2476,34 +2476,43 @@ impl StdinReader {
         }
     }
 
-    /// Consume one line, through its LF. Stops early on EOF or an I/O error.
-    pub fn skip_line(&mut self) {
-        while !matches!(self.take_byte(), Ok(b'\n') | Err(_)) {}
+    /// A line ends at its LF. A terminal in raw mode sends a lone CR for
+    /// Enter, so there the line ends at the CR.
+    fn ends_line(&self, byte: u8) -> bool {
+        byte == b'\n' || (byte == b'\r' && crate::tty::is_raw(self.fd))
     }
 
-    /// Consume one line, through its LF, and return whether it is `y` or `Y`.
-    /// One CR before the LF is part of the line end. A line that EOF or an
-    /// I/O error cuts short is not a yes.
+    /// Consume one line, through its end. Stops early on EOF or an I/O error.
+    pub fn skip_line(&mut self) {
+        while let Ok(byte) = self.take_byte() {
+            if self.ends_line(byte) {
+                break;
+            }
+        }
+    }
+
+    /// Consume one line, through its end, and return whether it is `y` or `Y`.
+    /// A CR directly before the LF is part of the line end. A line that EOF or
+    /// an I/O error cuts short is not a yes.
     pub fn read_yes(&mut self) -> bool {
         let mut line = [0u8; 2];
         let mut len: usize = 0;
         loop {
-            match self.take_byte() {
-                Ok(b'\n') => {
-                    return matches!(
-                        (len, line),
-                        (1, [b'y' | b'Y', _]) | (2, [b'y' | b'Y', b'\r'])
-                    );
-                }
-                Ok(byte) => {
-                    if let Some(slot) = line.get_mut(len) {
-                        *slot = byte;
-                    }
-                    len = len.saturating_add(1);
-                }
-                Err(_) => return false,
+            let Ok(byte) = self.take_byte() else {
+                return false;
+            };
+            if self.ends_line(byte) {
+                break;
             }
+            if let Some(slot) = line.get_mut(len) {
+                *slot = byte;
+            }
+            len = len.saturating_add(1);
         }
+        matches!(
+            (len, line),
+            (1, [b'y' | b'Y', _]) | (2, [b'y' | b'Y', b'\r'])
+        )
     }
 }
 

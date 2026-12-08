@@ -172,7 +172,7 @@ macro_rules! buffered_fields {
     ($each:ident) => {
         $each!(
             type_node_types fn_return_types pat_types literal_prop_types symbol_types
-            circular_base_types circular_alias_targets alias_target_owners circular_mapped_constraints circular_write_types
+            circular_base_types circular_alias_targets circular_mapped_constraints circular_write_types
             base_constructor_types symbol_reference_links mapped_types_with_errors declared_types shapes
             distributed_intersections sig_params
             sig_type_params resolved_return_types call_signatures construct_signatures candidate_orders members
@@ -363,9 +363,6 @@ pub struct Program<'s> {
     /// The aliases whose `aliasTarget` is `unknownSymbol` because `resolveAlias` found a cycle
     /// through a type (2303).
     circular_alias_targets: ByNode<Sym, (), buffered!(circular_alias_targets), &'s Session>,
-    /// For each alias in a JavaScript file that's declared by a property access, if `resolveAlias` resolved it while something
-    /// that it depends on was in progress: the type whose property `aliasTarget` is, or the error type if it's none.
-    alias_target_owners: ByNode<Sym, TypeId, buffered!(alias_target_owners), &'s Session>,
     /// The mapped types whose key has a circular constraint (2313), keyed by node and mapper. Their
     /// `constraintType` is `errorType`.
     circular_mapped_constraints: ByKey<
@@ -789,7 +786,6 @@ impl<'s> Program<'s> {
             circular_initializers: ByNode::new_in(&pats, session),
             circular_base_types: ByNode::new_in(&symbols, session),
             circular_alias_targets: ByNode::new_in(&symbols, session),
-            alias_target_owners: ByNode::new_in(&symbols, session),
             circular_mapped_constraints: ByKey::new_in(session),
             circular_write_types: ByKey::new_in(session),
             members_bound_in_several_calls: ByKey::new_in(session),

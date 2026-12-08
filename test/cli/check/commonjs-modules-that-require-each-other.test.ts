@@ -1,11 +1,11 @@
-// CommonJS modules that require each other. `exports.y = Q.B` is an alias, and its target is the one that's found first.
+// CommonJS modules that require each other. `module.exports` keeps the type that's found first, and so does the alias
+// `exports.y = Q.B` with its target.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
 
 const compilerOptions = {
   strict: true,
-  noImplicitAny: false,
   noEmit: true,
   target: "esnext",
   module: "nodenext",
@@ -17,7 +17,7 @@ const compilerOptions = {
 const circular = "b.js(2,1): error TS2303: Circular definition of import alias 'y'.";
 
 // The errors are those of TypeScript 7.0.2.
-test.concurrent.each<[string, string, string, string[]]>([
+test.concurrent.each<[string, string, string, string[], boolean?]>([
   [
     "a defined property",
     "module.exports = { ...R, B: {} };",
@@ -29,6 +29,13 @@ test.concurrent.each<[string, string, string, string[]]>([
     "module.exports = { ...R, B: {} };",
     "exports.y = Q.B;\nObject.defineProperty(exports, 'z', { get() { return exports.y; } });",
     [],
+  ],
+  [
+    "a defined getter that reads the other module",
+    "module.exports = { ...R, B: {} };",
+    "exports.y = Q.B;\nObject.defineProperty(exports, 'z', { enumerable: true, get: () => Q.B });",
+    [],
+    true,
   ],
   [
     "a missing property",
@@ -49,11 +56,11 @@ test.concurrent.each<[string, string, string, string[]]>([
     "exports.y = Q.B;\nexports.w = () => exports.y;",
     [circular],
   ],
-])("%s", async (_, a, b, errors) => {
+])("%s", async (_, a, b, errors, noImplicitAny = false) => {
   using dir = tempDir("check-commonjs", {
     "a.js": `const R = require("./b");\n${a}\n`,
     "b.js": `const Q = require("./a");\n${b}\n`,
-    "tsconfig.json": JSON.stringify({ compilerOptions }),
+    "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, noImplicitAny } }),
   });
   const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {
     ...bunEnv,

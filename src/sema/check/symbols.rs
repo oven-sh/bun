@@ -1263,37 +1263,15 @@ impl<'p, 's> Checker<'p, 's> {
         let Some(e) = alias_like_expression(self.hir(file), decl) else {
             return AliasTarget::Unknown;
         };
-        // `links.aliasTarget`
-        let is_js = self.hir(file).is_js;
-        if is_js
-            && let Some(owner) = self.p.alias_target_owners.get(&self.task, &alias)
-            && let ExprKind::Dot { name, .. } = self.hir(file).checked_kind(e)
-        {
-            return self.property_of_alias_target_owner(owner, name);
-        }
         // `resolveAlias`: `e` is checked while every one of them is being resolved.
         if !self.enter_alias_targets(resolving) {
             return AliasTarget::Unknown;
         }
-        let limits = self.limits;
         let target = self.resolved_symbol_of_checked_expression(file, e);
-        if !self.leave_alias_targets(resolving) {
-            return AliasTarget::Unknown;
+        match self.leave_alias_targets(resolving) {
+            true => target,
+            false => AliasTarget::Unknown,
         }
-        if is_js
-            && !resolving.is_empty()
-            && self.limits == limits
-            && self.cached_type_of_expr(file, e).is_none()
-        {
-            let owner = match target {
-                AliasTarget::Property(owner, ..) => owner,
-                _ => TypeId::ERROR,
-            };
-            // As in `cycle_result`.
-            self.task.stop_writing_immediately();
-            (self.p.alias_target_owners).insert(&self.task, alias, owner, Stored::new());
-        }
-        target
     }
 
     /// `checkExpressionCached(e)`, then `getResolvedSymbolOrNil(e)`, for an entity name expression
@@ -1313,46 +1291,36 @@ impl<'p, 's> Checker<'p, 's> {
             // `checkPropertyAccessExpressionOrQualifiedName` records a property, never an index
             // signature, and nothing for `any`.
             ExprKind::Dot { obj, name, .. } => {
-                // `getResolvedSymbolOrNil` evaluates nothing. The type of `obj` isn't cached if it depends on something in
-                // progress.
+                // `getResolvedSymbolOrNil` evaluates nothing. The type of `obj` isn't cached if it depends on a
+                // resolution in progress, and in that case it's `any` or an error, for which nothing is recorded.
                 let object = match self.cached_type_of_expr(file, obj) {
                     Some(object) => object,
-                    None if self.non_cacheable_mark() != before => {
-                        match self.provisional(Query::Expr(file, obj)) {
-                            Some(raw) => TypeId(raw as u32),
-                            None => return AliasTarget::Unknown,
-                        }
-                    }
+                    None if self.non_cacheable_mark() != before => return AliasTarget::Unknown,
                     None => self.type_of_expr(file, obj),
                 };
                 // `checkNonNullExpression`
                 let object = self.non_null_type(object);
-                self.property_of_alias_target_owner(object, name)
+                if self.is_any(object) {
+                    return AliasTarget::Unknown;
+                }
+                if let Some((property, _)) = self.declared_property(object, name) {
+                    return AliasTarget::Property(object, name, Some(property));
+                }
+                // `getPropertyOfTypeEx` also finds the members of `Object` and `Function`, except on a `const enum` object.
+                let apparent = self.reduced_apparent_type(object);
+                if !self.is_union(apparent)
+                    && !self.is_const_enum_object(apparent)
+                    && let Some(members) = self.members(apparent)
+                    && members.resolved.prop(name).is_none()
+                    && let Some((prop, mapper)) = self.property_in_type(apparent, &members, name)
+                {
+                    let ty = self.type_of_prop(prop, mapper);
+                    return AliasTarget::Property(object, name, Some(ty));
+                }
+                AliasTarget::Unknown
             }
             _ => AliasTarget::Unknown,
         }
-    }
-
-    /// The symbol that `checkPropertyAccessExpressionOrQualifiedName` records for `object.name`.
-    fn property_of_alias_target_owner(&mut self, object: TypeId, name: Atom) -> AliasTarget {
-        if self.is_any(object) {
-            return AliasTarget::Unknown;
-        }
-        if let Some((property, _)) = self.declared_property(object, name) {
-            return AliasTarget::Property(object, name, Some(property));
-        }
-        // `getPropertyOfTypeEx` also finds the members of `Object` and `Function`, except on a `const enum` object.
-        let apparent = self.reduced_apparent_type(object);
-        if !self.is_union(apparent)
-            && !self.is_const_enum_object(apparent)
-            && let Some(members) = self.members(apparent)
-            && members.resolved.prop(name).is_none()
-            && let Some((prop, mapper)) = self.property_in_type(apparent, &members, name)
-        {
-            let ty = self.type_of_prop(prop, mapper);
-            return AliasTarget::Property(object, name, Some(ty));
-        }
-        AliasTarget::Unknown
     }
 
     /// `resolveAlias(alias)`, where `alias` or an alias on the chain to its target may refer to a property of the value
@@ -4966,18 +4934,20 @@ impl<'p, 's> Checker<'p, 's> {
         ty
     }
 
-    /// True if `links.resolvedType` of the element of a pattern is assigned `ty`, which depends on queries in progress.
+    /// True if `links.resolvedType` of `module.exports` or of the element of a pattern is assigned `ty`, which depends on
+    /// queries in progress.
     #[cold]
     #[inline(never)]
     fn is_assigned_in_cycle(&self, declaration: Option<(FileId, Decl)>, ty: TypeId) -> bool {
-        let Some((file, Decl::Var(pat) | Decl::Param(pat))) = declaration else {
-            return false;
-        };
         ty != TypeId::UNRESOLVED
-            && matches!(
-                self.bound(file).pat_parent[pat.idx()],
-                PatParent::Prop(..) | PatParent::Elem(..)
-            )
+            && match declaration {
+                Some((_, Decl::ModuleExports(_))) => true,
+                Some((file, Decl::Var(pat) | Decl::Param(pat))) => matches!(
+                    self.bound(file).pat_parent[pat.idx()],
+                    PatParent::Prop(..) | PatParent::Elem(..)
+                ),
+                _ => false,
+            }
     }
 
     /// Call when a resolution of the return type of `func` ends that depends on queries in progress. If another one encloses it,

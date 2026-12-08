@@ -3380,6 +3380,7 @@ declare module "bun" {
       | "bun-jsc"
       | "serialize"
       | "shadow-realm"
+      | "module-graph"
       | "mmap"
       | "alloc-unsafe"
       | "plugin"

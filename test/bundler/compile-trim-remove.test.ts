@@ -321,6 +321,9 @@ console.log(server.port);`,
 Bun.gc(true);
 const { nodeClassNames } = Bun.generateHeapSnapshot();
 console.log(["Blob", "Request", "Response", "Glob", "Timeout"].filter(name => !nodeClassNames.includes(name)).join(), Bun.generateHeapSnapshot("v8").length > 0, held.filter(Boolean).length);`,
+    // Not among the parts: to read the class counts as loading code by name, which keeps much of what the others do without.
+    "makes-a-graph.ts": `console.log(typeof Bun.ModuleGraph, Bun.ModuleGraph.current);
+try { using graph = new Bun.ModuleGraph(); console.log(graph.run(() => "made")); } catch (error: any) { console.log(error.code); }`,
     "spawns.ts": `console.log(Bun.spawnSync([process.argv[2]!]).exitCode);`,
     "fetches.ts": `const response = await fetch(process.argv[2]!, { protocol: "http3", tls: { rejectUnauthorized: false } });
 console.log(await response.text());`,
@@ -452,6 +455,21 @@ try { ${call.replace("imported", "imported" + index) || "throw { code: 'ERR_FEAT
     expect(await response.text()).toBe("over HTTP/2");
   });
 
+  test.each([
+    ["aot", {}, "made"],
+    ["aot", { remove: ["module-graph"] }, "ERR_FEATURE_REMOVED"],
+    ["plain", {}, "made"],
+    ["plain", { remove: ["module-graph"] }, "ERR_FEATURE_REMOVED"],
+  ] as const)("%s, %j: new Bun.ModuleGraph() answers %s", async (how, trim, answer) => {
+    const built = await build("makes-a-graph.ts", trim, how);
+    expect(built).toMatchObject({ stdout: "built\n", exitCode: 0 });
+    expect(await run([built.executable], folder)).toEqual({
+      stdout: `function undefined\n${answer}\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test("without bun-info the request for /bun:info is the program's to answer", async () => {
     const built = await build("serves-bun-info.ts", { remove: ["bun-info"] });
     expect(await run([built.executable], folder)).toEqual({ stdout: "fallback\n", stderr: "", exitCode: 0 });
@@ -474,6 +492,19 @@ try { ${call.replace("imported", "imported" + index) || "throw { code: 'ERR_FEAT
       expect(isRemovedFrom(built, "BundledRootCerts")).toBe(false);
     },
   );
+
+  test("the bytes of the certificates are gone without bundled-root-certs", async () => {
+    const certificates = readFileSync(join(import.meta.dir, "../../packages/bun-usockets/root_certs.der"));
+    const pieces = [1024, certificates.length >> 1, certificates.length - 256].map(at =>
+      certificates.subarray(at, at + 256),
+    );
+    const found = async (trim: object) => {
+      const file = readFileSync(fileOf((await build("fetches.ts", trim)).executable));
+      return pieces.map(piece => file.includes(piece));
+    };
+    expect(await found({})).toEqual([true, true, true]);
+    expect(await found({ remove: ["bundled-root-certs"] })).toEqual([false, false, false]);
+  });
 
   test("--use-bundled-ca is refused where the certificates were asked to go, and changes nothing without TLS", async () => {
     const startedWith = { ...bunEnv, BUN_OPTIONS: "--use-bundled-ca" };

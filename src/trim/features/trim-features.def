@@ -251,6 +251,10 @@ trim-feature shadow-realm : ShadowRealm
   about "`ShadowRealm`. Without it, the global isn't defined, as in an executable built with `aot`."
   saves 0.0 0.0
 
+trim-feature module-graph : ModuleGraph
+  about "`Bun.ModuleGraph`."
+  saves 0.0 0.0
+
 trim-feature mmap : Mmap
   about "`Bun.mmap()`."
   saves 0.0 0.0

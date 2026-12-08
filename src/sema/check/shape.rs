@@ -8724,15 +8724,15 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// True if `ty` is an intersection that `getApparentTypeOfIntersectionType` passes to one of its members as the `this`
+    /// True if `this` is an intersection that `getApparentTypeOfIntersectionType` passes to one of its members as the `this`
     /// argument.
-    fn has_member_with_this_type(&mut self, ty: TypeId) -> bool {
-        let TypeData::Intersection(parts) = self.data(ty) else {
+    fn has_member_with_this_type(&mut self, this: TypeId) -> bool {
+        let TypeData::Intersection(parts) = self.data(this) else {
             return false;
         };
         parts.iter().any(|&part| {
             matches!(self.data(part), TypeData::Tuple { .. })
-                || self.type_with_this_argument(part, ty) != part
+                || self.type_with_this_argument(part, this) != part
         })
     }
 

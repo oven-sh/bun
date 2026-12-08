@@ -51828,6 +51828,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/arrays-that-a-loop-searches-and-fills.test.ts": {
+    "default": 600,
+    "asan": 3000
+  },
   "cli/check/awaited-imports-of-commonjs-packages.test.ts": {
     "default": 1500,
     "asan": 6000

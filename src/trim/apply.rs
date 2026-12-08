@@ -414,11 +414,13 @@ fn write_removal_state(
     for feature in plan.removed().iter() {
         removal[usize::from(feature.index())] = plan.removal_of(feature) as u8;
     }
-    let is_test_runner_taken =
-        plan.removed().contains(Feature::Test) && !plan.decision.unretained.contains(Feature::Test);
+    let is_taken =
+        |feature| plan.removed().contains(feature) && !plan.decision.unretained.contains(feature);
+    let of_modules = Feature::all_that_leave_with_their_module();
     // A trimmed process looks up the native code of each built-in in the removed ranges.
     let is_trimmed = u32::from(
-        is_test_runner_taken
+        is_taken(Feature::Test)
+            || of_modules.iter().any(is_taken)
             || !plan
                 .removed()
                 .is_subset_of(&Feature::all_that_leave_unasked()),

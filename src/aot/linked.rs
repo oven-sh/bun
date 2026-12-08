@@ -39,6 +39,7 @@ fn wrap_compilation(compilation: Compilation) -> interface::Compilation {
         holds_source_paths: compilation.holds_source_paths,
         program_files: compilation.started_workers.program_files,
         names_added_to_builtins: compilation.names_added_to_builtins,
+        features_of_modules: compilation.features_of_modules,
         engine: interface::engine::EngineResult(Opaque::new(compilation.engine)),
         summary: interface::compile::ProgramSummary {
             entry_points: summary.entry_points,

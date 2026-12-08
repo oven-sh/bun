@@ -20,6 +20,7 @@ pub struct Compilation {
     pub engine: EngineResult,
     pub summary: ProgramSummary,
     pub starts_workers_from_unseen_code: bool,
+    pub features_of_modules: bun_trim::FeatureSet,
     pub names_of_worker_files: Vec<EntryPointPaths>,
     pub names_followed: Vec<FollowedName>,
     pub names_plugin: bool,

@@ -1,5 +1,6 @@
 // An executable compiled ahead of time never starts the JIT and never acts as `bun`, so `bun build --compile --aot` leaves both out, with or without --trim.
 // So does the test runner where nothing in the executable can come by it: trim-keeps-the-test-runner-only-when-named.test.ts.
+// So does the native code of a few large built-in modules, where nothing in the executable can load them.
 // What the program itself can use stays. Each way into what was left out answers with a sentence.
 import { describe, expect } from "bun:test";
 import { bunEnv, bunExe, isWindows } from "harness";
@@ -11,8 +12,44 @@ import { run } from "./harness/run";
 import { sharedBuilds, sizeOf, type Build } from "./harness/shared-builds";
 import { readRemovedFeatures } from "./trimmed-against-whole/removed-features";
 
+// None of these reads what it imports, so the compiler reports no use. The module is loaded all the same.
+const unreadImports: Record<string, string> = {};
+const reexports: Record<string, string> = {};
+for (const [module, name] of [
+  ["node:sqlite", "DatabaseSync"],
+  ["bun:sqlite", "Database"],
+  ["node:quic", "QuicEndpoint"],
+  ["bun", "SQL"],
+] as const) {
+  const of = module.replace(":", "-");
+  reexports[`reexports-${of}.js`] = `export { ${name} } from "${module}";`;
+  reexports[`reexports-all-of-${of}.js`] = `export * from "${module}";`;
+  for (const [form, text] of Object.entries({
+    "bare": `import "${module}";`,
+    "unread": `import { ${name} } from "${module}"; function nobodyCalls() { return new ${name}(); }`,
+    "namespace": `import * as namespace from "${module}";`,
+    "reexported": `import "./reexports-${of}.js";`,
+    "star-reexported": `import "./reexports-all-of-${of}.js";`,
+  })) {
+    unreadImports[`${form}-import-of-${of}.js`] = `${text}\nconsole.log("started");`;
+  }
+}
+
 const programs = {
+  ...unreadImports,
+  ...reexports,
   "hello.ts": `console.log("hello world");`,
+  "names-a-module.ts": `
+    import { DatabaseSync } from "node:sqlite";
+    console.log(new DatabaseSync(":memory:").prepare("select 7 x").get()!.x);
+  `,
+  "loads-a-module-by-a-computed-key.ts": `
+    const { DatabaseSync } = (process as any)[process.argv[2]!](process.argv[3]);
+    console.log(new DatabaseSync(":memory:").prepare("select 7 x").get().x);
+  `,
+  "connects-to-a-computed-url.ts": `
+    console.log((await new Bun.SQL(process.argv[2]!).unsafe("select 7 x"))[0].x);
+  `,
   "evaluates-text.ts": `
     const text = process.argv[2]!;
     console.log((0, eval)(text), new Function("return " + text)(), new RegExp(process.argv[3]!).test("aaa"));
@@ -117,6 +154,7 @@ const commandLineAndJit = model.features
   .map(each => each.name)
   .sort();
 const commandLineJitAndTestRunner = [...commandLineAndJit, "Test"].sort();
+const ofModules = ["NodeDtls", "NodeQuic", "Sqlite"];
 const compilers = ["AotCompiler", "Check", "ImageCompiler", "JIT"];
 const lacks = (option: string, part: string, name: string) =>
   `${option}: this executable doesn't include ${part}. To keep ${part}, build it with trim: { allow: ["bundler", "${name}"] }`;
@@ -144,10 +182,38 @@ function removedFeaturesOf(executable: Build): string[] {
 
   test("leaves out the command line and the JIT, and nothing a program can use", async () => {
     const hello = await built("hello");
-    expect(removedFeaturesOf(hello)).toEqual(commandLineJitAndTestRunner);
+    expect(removedFeaturesOf(hello)).toEqual([...commandLineJitAndTestRunner, ...ofModules].sort());
     expect(await run([hello.executable], folder)).toEqual({ stdout: "hello world\n", stderr: "", exitCode: 0 });
     expect(sizeOf(await shared.build("hello.ts")) - sizeOf(hello)).toBeGreaterThan(30_000_000);
   }, 600_000);
+
+  test.each([
+    ["names-a-module", []],
+    ["loads-a-module-by-a-computed-key", ["getBuiltinModule", "node:sqlite"]],
+    ["connects-to-a-computed-url", ["sqlite://:memory:"]],
+  ])(
+    "a program that %s keeps SQLite",
+    async (program, args) => {
+      const executable = await built(program);
+      expect(removedFeaturesOf(executable)).not.toContain("Sqlite");
+      expect(await run([executable.executable, ...args], folder)).toEqual({ stdout: "7\n", stderr: "", exitCode: 0 });
+    },
+    600_000,
+  );
+
+  test.each(Object.keys(unreadImports))(
+    "%s starts",
+    async program => {
+      const build = await shared.build(program, "--aot");
+      expect(build.stderr).not.toMatch(/^error\b/m);
+      expect(await run([build.executable], folder, { ...bunEnv, NODE_NO_WARNINGS: "1" })).toEqual({
+        stdout: "started\n",
+        stderr: "",
+        exitCode: 0,
+      });
+    },
+    600_000,
+  );
 
   test("install.auto in a bunfig.toml beside the program doesn't stop it", async () => {
     const hello = await built("hello");

@@ -15,6 +15,8 @@ The build prints the size of the executable and how much it removed. In `Bun.bui
 
 Even without `--trim`, `bun compile` leaves out the `bun` CLI and the JIT, unless your code calls `Bun.build` with an option that needs them, like `compile`. `bun build --compile` keeps both, and `--trim` only removes the CLI there.
 
+`bun compile` also leaves out the native code of `bun:sqlite`, `node:sqlite`, `node:quic` and `node:dtls` when nothing in your program can load the module.
+
 A trimmed executable doesn't read `bunfig.toml` at startup unless you pass `--compile-autoload-bunfig`.
 
 ## See what the compiler found

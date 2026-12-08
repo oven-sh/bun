@@ -11,6 +11,8 @@ use smallvec::SmallVec;
 pub(super) struct SkippedInstantiations {
     numbers: crate::util::FxHashMap<TypeId, u32>,
     words: crate::util::FxHashMap<(MapperId, u32), u64>,
+    /// The entry of `words` that was read last. It may lack the bits that were added since.
+    last_read: Option<((MapperId, u32), u64)>,
 }
 
 impl SkippedInstantiations {
@@ -21,16 +23,22 @@ impl SkippedInstantiations {
     }
 
     #[inline]
-    fn contains(&self, function: TypeId, mapper: MapperId) -> bool {
-        self.numbers.get(&function).is_some_and(|number| {
-            let word = self.words.get(&(mapper, number / 64));
-            word.is_some_and(|word| word & (1 << (number % 64)) != 0)
-        })
+    fn contains(&mut self, function: TypeId, mapper: MapperId) -> bool {
+        let Some(&number) = self.numbers.get(&function) else {
+            return false;
+        };
+        let (key, bit) = ((mapper, number / 64), 1 << (number % 64));
+        let has_bit = |(of, word): (_, u64)| of == key && word & bit != 0;
+        self.last_read.is_some_and(has_bit) || {
+            self.last_read = self.words.get(&key).map(|&word| (key, word));
+            self.last_read.is_some_and(has_bit)
+        }
     }
 
     pub(super) fn clear(&mut self) {
         self.numbers.clear();
         self.words.clear();
+        self.last_read = None;
     }
 }
 

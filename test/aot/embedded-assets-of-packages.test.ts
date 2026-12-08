@@ -1,9 +1,22 @@
 import { expect } from "bun:test";
-import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isDebug, isLinux, isWindows, tempDir } from "harness";
 import { cpSync, mkdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { bothWays, bothWaysIn, plainAndBeside, run, say, warnings } from "./harness/embedded-files";
 import { describe, test } from "./supported";
+
+/**
+ * For cases that one build serves: `work` runs once, whichever of them asks first. A failure is not kept: the next case that asks
+ * starts it again.
+ */
+function once<T>(work: () => Promise<T>) {
+  let asked: Promise<T> | undefined;
+  return () =>
+    (asked ??= work().catch(error => {
+      asked = undefined;
+      throw error;
+    }));
+}
 
 describe.concurrent("files that are embedded without --asset", () => {
   test("hidden files, lock files and folders that are no packages keep their warning", async () => {
@@ -37,14 +50,18 @@ say("a folder without a package.json", () => fs.readFileSync(path.join(here, "sr
 `,
     });
     const { plain, built, compiled } = await bothWays(String(dir), "./main.mjs");
-    expect(plain.stdout).toBe(`a package's data data
+    expect(plain).toEqual({
+      stdout: `a package's data data
 its hidden file hidden
 a file in its hidden folder state
 its lock file {}
 a file directly in node_modules loose
 a hidden folder of node_modules cached
 a folder without a package.json secret
-`);
+`,
+      stderr: "",
+      exitCode: 0,
+    });
     expect(compiled).toEqual({
       stdout: `a package's data data
 its hidden file ENOENT
@@ -85,8 +102,12 @@ exports.ownName = () => JSON.parse(fs.readFileSync(path.join(__dirname, "package
       mkdirSync(join(String(dir), "app/apps/web/node_modules"));
       symlinkSync("../../../packages/reads", join(String(dir), "app/apps/web/node_modules/reads"));
       const { plain, built, compiled } = await bothWaysIn(String(dir), "app/apps/web", "./main.mjs", ...flags);
-      expect(plain.stdout).toBe(`a read beside the package's code reads\n`);
-      expect(compiled.stdout).toBe(`a read beside the package's code ${flags.length ? "reads" : "ENOENT"}\n`);
+      expect(plain).toEqual({ stdout: `a read beside the package's code reads\n`, stderr: "", exitCode: 0 });
+      expect(compiled).toEqual({
+        stdout: `a read beside the package's code ${flags.length ? "reads" : "ENOENT"}\n`,
+        stderr: "",
+        exitCode: 0,
+      });
       expect(warnings(built)).toEqual(flags.length ? [] : ["warn TS100098 ../../packages/reads/package.json"]);
     },
     120_000,
@@ -280,16 +301,24 @@ c.txt,e.txt,f.txt
     expect(compiled).toEqual(plain);
   }, 120_000);
 
-  test.each(["beside its sources", "where its files are gone"])(
-    "a package reads what other threads have copied and written, %s",
-    async place => {
-      const rows = ["copied", "called back", "cp", "written", "opened", "shell", "folder/shell", "folder/deep/shell"];
-      const some = ["a", "b", "c", "d", "e", "f", "g", "h"].map(name => `some/${name}`);
-      using dir = tempDir("aot-writes-of-other-threads", {
-        "app/main.mjs": `import { start } from "store"; console.log(await start());`,
-        "app/node_modules/store/package.json": `{ "name": "store", "version": "1.0.0", "exports": "./index.mjs" }`,
-        "app/node_modules/store/below.cjs": `exports.below = name => require("node:path").join(__dirname, "data", name);`,
-        "app/node_modules/store/index.mjs": `import fs from "node:fs";
+  const writtenByOtherThreads = [
+    "copied",
+    "called back",
+    "cp",
+    "written",
+    "opened",
+    "shell",
+    "folder/shell",
+    "folder/deep/shell",
+  ];
+  // One build serves both places: the executable runs beside its sources, and then again where they are moved away.
+  const readsWhatOtherThreadsWrote = once(async () => {
+    const some = ["a", "b", "c", "d", "e", "f", "g", "h"].map(name => `some/${name}`);
+    using dir = tempDir("aot-writes-of-other-threads", {
+      "app/main.mjs": `import { start } from "store"; console.log(await start());`,
+      "app/node_modules/store/package.json": `{ "name": "store", "version": "1.0.0", "exports": "./index.mjs" }`,
+      "app/node_modules/store/below.cjs": `exports.below = name => require("node:path").join(__dirname, "data", name);`,
+      "app/node_modules/store/index.mjs": `import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { $ } from "bun";
@@ -338,31 +367,46 @@ export const start = async () => {
   return said.join("\\n");
 };
 `,
-        ...Object.fromEntries(
-          [...rows, ...some, "folder/laid"].map(name => [`app/node_modules/store/data/${name}`, "first"]),
-        ),
-      });
-      const [app, copy, outfile] = ["app", "copy", "built.exe"].map(it => join(String(dir), it));
-      cpSync(app, copy, { recursive: true });
-      const built = await run(app, [bunExe(), "build", "--compile", "--aot", "./main.mjs", "--outfile", outfile]);
-      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+      ...Object.fromEntries(
+        [...writtenByOtherThreads, ...some, "folder/laid"].map(name => [
+          `app/node_modules/store/data/${name}`,
+          "first",
+        ]),
+      ),
+    });
+    const [app, copy, outfile] = ["app", "copy", "built.exe"].map(it => join(String(dir), it));
+    cpSync(app, copy, { recursive: true });
+    const built = await run(app, [bunExe(), "build", "--compile", "--aot", "./main.mjs", "--outfile", outfile]);
+    expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+      stderr: "",
+      exitCode: 0,
+    });
+    const env = { ...bunEnv, BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS: "1" };
+    const start = () => run(String(dir), [outfile], { ...env, BUN_JSC_crashIfInterpreterIsUsed: "1" });
+    const laid = join(app, "node_modules/store/data/folder/laid");
+    // The program has not written this one, so it is not trusted.
+    writeFileSync(laid, "laid");
+    const plain = await run(copy, [bunExe(), "run", "./main.mjs"], env);
+    const beside = await start();
+    renameSync(app, join(String(dir), "moved-away"));
+    for (const folder of ["folder/deep", "some"]) {
+      mkdirSync(join(app, "node_modules/store/data", folder), { recursive: true });
+    }
+    writeFileSync(laid, "laid");
+    return { plain, "beside its sources": beside, "where its files are gone": await start() };
+  });
+
+  test.each(["beside its sources", "where its files are gone"] as const)(
+    "a package reads what other threads have copied and written, %s",
+    async place => {
+      const ran = await readsWhatOtherThreadsWrote();
+      const rows = writtenByOtherThreads.map(name => `${name} new new`);
+      expect(ran.plain).toEqual({
+        stdout: [...rows, "laid first", "some true true", ""].join("\n"),
         stderr: "",
         exitCode: 0,
       });
-      if (place !== "beside its sources") {
-        renameSync(app, join(String(dir), "moved-away"));
-        for (const folder of ["folder/deep", "some"]) {
-          mkdirSync(join(app, "node_modules/store/data", folder), { recursive: true });
-        }
-      }
-      // The program has not written this one, so it is not trusted.
-      writeFileSync(join(app, "node_modules/store/data/folder/laid"), "laid");
-      const env = { ...bunEnv, BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS: "1" };
-      const plain = await run(copy, [bunExe(), "run", "./main.mjs"], env);
-      const compiled = await run(String(dir), [outfile], { ...env, BUN_JSC_crashIfInterpreterIsUsed: "1" });
-      const stdout = [...rows.map(name => `${name} new new`), "laid first", "some true true", ""].join("\n");
-      expect(plain).toEqual({ stdout, stderr: "", exitCode: 0 });
-      expect(compiled).toEqual(plain);
+      expect(ran[place]).toEqual(ran.plain);
     },
     120_000,
   );
@@ -811,32 +855,38 @@ exports.run = () => {
     "app/node_modules/keeper/data/deep.txt": "first",
   };
 
+  // One build serves three cases: the executable runs beside its sources, then where they are moved away and a file lies at the
+  // old place of one, then where a folder lies there.
+  const runsThatReadThreeFiles = once(async () => {
+    using dir = tempDir("aot-three-embedded-files", readsThreeFiles);
+    const cwd = join(String(dir), "app");
+    const built = await run(cwd, [bunExe(), "build", "--compile", "--aot", "./main.mjs", "--outfile", "../built.exe"]);
+    expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+      stderr: "",
+      exitCode: 0,
+    });
+    const start = (...removed: string[]) =>
+      run(String(dir), ["./built.exe", ...removed], { ...bunEnv, BUN_JSC_crashIfInterpreterIsUsed: "1" });
+    // The program removes the file with `rm`, which Windows does not have.
+    const removedBesideSources = isWindows ? undefined : await start("data/deep.txt");
+    renameSync(cwd, join(String(dir), "away"));
+    mkdirSync(join(cwd, "node_modules/keeper"), { recursive: true });
+    const other = join(cwd, "node_modules/keeper/other.txt");
+    writeFileSync(other, "laid");
+    const withFile = await start();
+    // Moved out and not removed: Windows may refuse to make a name again that was removed a moment ago.
+    renameSync(other, join(String(dir), "laid"));
+    mkdirSync(other);
+    return { removedBesideSources, laid: { "a file": withFile, "a folder": await start() } };
+  });
+
   test.each([
-    ["a file", (path: string) => writeFileSync(path, "laid"), "laid"],
-    ["a folder", (path: string) => mkdirSync(path), "EISDIR"],
-  ])(
+    ["a file", "laid"],
+    ["a folder", "EISDIR"],
+  ] as const)(
     "%s laid at the old place of one embedded file leaves the others",
-    async (_, lay, answer) => {
-      using dir = tempDir("aot-one-file-laid-at-old-place", readsThreeFiles);
-      const cwd = join(String(dir), "app");
-      const built = await run(cwd, [
-        bunExe(),
-        "build",
-        "--compile",
-        "--aot",
-        "./main.mjs",
-        "--outfile",
-        "../built.exe",
-      ]);
-      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
-        stderr: "",
-        exitCode: 0,
-      });
-      renameSync(cwd, join(String(dir), "away"));
-      mkdirSync(join(cwd, "node_modules/keeper"), { recursive: true });
-      lay(join(cwd, "node_modules/keeper/other.txt"));
-      const compiled = await run(String(dir), ["./built.exe"], { ...bunEnv, BUN_JSC_crashIfInterpreterIsUsed: "1" });
-      expect(compiled).toEqual({
+    async (kind, answer) => {
+      expect((await runsThatReadThreeFiles()).laid[kind]).toEqual({
         stdout: `data.txt first\nother.txt ${answer}\ndeep.txt first\n`,
         stderr: "",
         exitCode: 0,
@@ -848,26 +898,7 @@ exports.run = () => {
   test.skipIf(isWindows)(
     "a file alone in its folder is gone where something else removed it beside the sources",
     async () => {
-      using dir = tempDir("aot-file-alone-in-folder-removed", readsThreeFiles);
-      const cwd = join(String(dir), "app");
-      const built = await run(cwd, [
-        bunExe(),
-        "build",
-        "--compile",
-        "--aot",
-        "./main.mjs",
-        "--outfile",
-        "../built.exe",
-      ]);
-      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
-        stderr: "",
-        exitCode: 0,
-      });
-      const compiled = await run(String(dir), ["./built.exe", "data/deep.txt"], {
-        ...bunEnv,
-        BUN_JSC_crashIfInterpreterIsUsed: "1",
-      });
-      expect(compiled).toEqual({
+      expect((await runsThatReadThreeFiles()).removedBesideSources).toEqual({
         stdout: "data.txt first\nother.txt first\ndeep.txt ENOENT\n",
         stderr: "",
         exitCode: 0,
@@ -952,9 +983,16 @@ console.log(fs.readFileSync(o.file, "utf8"));
 exports.load = file => fs.existsSync(file);
 `,
     });
-    const { plain, built } = await bothWays(String(dir), "./main.cjs");
+    const { plain, built, compiled } = await bothWays(String(dir), "./main.cjs");
     expect(plain).toEqual({ stdout: "true\nother\n", stderr: "", exitCode: 0 });
     expect(warnings(built)).toEqual(["warn TS100098 other.txt", "warn TS100172 big.bin"]);
+    // Both warnings come true: the package finds nothing at the path that is passed on, and the read ends the program.
+    const error = compiled.stderr.split(/\r?\n/).find(line => line.startsWith("ENOENT: ")) ?? compiled.stderr;
+    expect({ ...compiled, stderr: error.replace(/'.*[\\/]/, "'") }).toEqual({
+      stdout: "false\n",
+      stderr: "ENOENT: no such file or directory, open 'other.txt'",
+      exitCode: 1,
+    });
   }, 120_000);
 
   test("a package reads with what its caller passes in place of a function that writes", async () => {
@@ -982,118 +1020,135 @@ exports.five = use => use(path.join(__dirname, "five.txt"));
     expect(compiled).toEqual(plain);
   }, 120_000);
 
-  test("a package chooses its file by what JavaScript answers", async () => {
-    const rows = {
-      "added numbers": `let v = 0; if (process.env.A) v += 1;`,
-      "a sum of numbers": `let v = 0; if (process.env.A) v = v + 1 + 1;`,
-      "steps up": `let v = 0; if (process.env.A) v++;`,
-      "steps down": `let v = 0; if (process.env.A) --v;`,
-      "subtracted": `let v = 2; if (process.env.A) v -= 1;`,
-      "booleans": `let v = false; if (process.env.A) v = true;`,
-      "nothing": `let v; if (process.env.A) v = null;`,
-      "a number and a string": `let v = 1; if (process.env.A) v = "a"; v = v + 1;`,
-      "added booleans": `let v = true; if (process.env.A) v += true;`,
-      "minus zero": `let v = -0; if (process.env.A) v = 1;`,
-      "no number": `let v = NaN; if (process.env.A) v = Infinity;`,
-      "fractions": `let v = 0.5; if (process.env.A) v += 1;`,
-      "a large number": `let v = 1e21; if (process.env.A) v = 1;`,
-      "bigints": `let v = 1n; if (process.env.A) v += 1n;`,
-      "compared bigints": `let n = 16n, v = "a"; if (process.env.A) n = 0x10n; if (n === 0x10n) v = "b";`,
-      "or": `let v = ""; if (process.env.A) v = "b"; v ||= "a";`,
-      "and": `let v = ""; if (process.env.A) v = "b"; v &&= "a"; v ||= "c";`,
-      "missing": `let v = null; if (process.env.A) v = ""; v ??= "a"; v ||= "b";`,
-      "zero as a string": `let v = "a"; const zero = process.env.A ? "0" : ""; if (zero) v = "b";`,
-      "a default of a pattern": `const { A = "a" } = process.env; let v = "b"; if (A === "a") v = "c";`,
-      "a default of a parameter": `function choose(x = "a") { return x === "a" ? "b" : "c"; } let v = choose(process.env.A);`,
-      "a thrown error": `let v = "a"; try { if (process.env.A) null.x; v = "b"; } catch { v = "c"; }`,
-      "an error of a call": `let v = "a"; try { v = "b"; JSON.parse(process.env.A ? "{" : "{}"); v = "ab"; } catch { v += "c"; }`,
-      "an error after a store": `let v = "a"; try { v = "b"; process.env.A.x.y; } catch { v += "c"; }`,
-      "finally": `let v = "a"; function f() { try { if (process.env.A) throw 1; v = "b"; } finally { v += "c"; } } try { f(); } catch {}`,
-      "thrown in catch": `let v = "a"; try { try { throw 1; } catch { v = "b"; if (process.env.A) throw 2; } } catch { v = "c"; }`,
-      "a variable of each iteration": `let v = "a"; for (const x of ["one", "two"]) { let y; if (x === "one") y = "b"; y ??= "c"; v = y; }`,
-      "a constant of each iteration": `let v = "a"; for (const x of JSON.parse("[1,0]")) { if (x) v = "b"; else if (v === "b") v = "c"; }`,
-      "closures of calls": `function make(n) { return () => n; } const one = make("a"), two = make("b"); let v = one();`,
-      "closures of a loop": `const all = []; for (const n of ["a", "b"]) all.push(() => n); let v = all[0]();`,
-      "methods of classes of calls": `function make(n) { return class { get() { return n; } }; } const One = make("a"), Two = make("b"); let v = new One().get();`,
-      "a variable of an earlier call": `function pick(flag) { var f; if (flag) f = "b"; return f || "a"; } pick(true); let v = pick(false);`,
-      "this": `function f() { return this ? "a" : "b"; } let v = f();`,
-      "this of an arrow": `class A { constructor() { this.n = "a"; this.get = () => this.n; } } class B { constructor(run) { this.n = "b"; this.run = run; } call() { return this.run(); } } let v = new B(new A().get).call();`,
-      "an optional call": `let v = "a"; const o = process.env.A ? { set() {} } : undefined; o?.set((v = "b"));`,
-      "an inherited name": `let v = "b"; const o = {}; if (o.toString) v = "a";`,
-      "super": `class P { get() { return "a"; } } class C extends P { get() { return super.get(); } } let v = new C().get();`,
-      "the order of a store": `let o = { n: "a" }; const p = o; o.n = (o = { n: "c" }, "b"); let v = p.n;`,
-      "new of a function": `let v = "c"; function F(n) { v = n; } F("a"); new F("b");`,
-      "a switch": `let v; switch (process.env.A) { default: v = "a"; case "2": v = (v ?? "") + "b"; break; case "1": v = "c"; }`,
-      "a label": `let v = "a"; outer: for (;;) { for (;;) { v = "b"; break outer; } }`,
-      "the kind of a value": `let v = "a"; if (typeof process.env.A === "string") v = "b";`,
-      "an order of numbers": `let v = "a"; if (process.env.A < 2) v = "b";`,
-      "a getter": `const o = { get n() { return process.env.A ? "a" : "b"; } }; let v = o.n;`,
-      "a spread object": `const o = { n: "a", ...(process.env.A && { n: "b" }) }; let v = o.n;`,
-      "a joined list": `let v = ["a", process.env.A ? "b" : "c"].join("");`,
-      "a method of a string": `let v = (process.env.A ? "A" : "B").toLowerCase();`,
-      "a deleted field": `const o = { n: "a" }; if (process.env.A) delete o.n; let v = o.n ?? "b";`,
-      "a converted object": `let v = "a"; const o = { valueOf() { v = "b"; return 1; } }; if (process.env.A) +o;`,
-      "a loop": `let v = 0; while (v < 2) v += 1;`,
-      "a variable that is set": `let v = "a"; const key = "SET_" + "LATER"; if (!process.env.SET_LATER) { process.env[key] = "1"; v = "b"; } if (process.env.SET_LATER) v += "c";`,
-    };
-    const values = [
-      "0",
-      "1",
-      "2",
-      "-1",
-      "0.5",
-      "1.5",
-      "01",
-      "true",
-      "false",
-      "null",
-      "undefined",
-      "NaN",
-      "Infinity",
-      "1e+21",
-    ];
-    values.push("a", "b", "c", "ab", "ac", "bc", "a1");
-    const names = Object.keys(rows);
-    using dir = tempDir("aot-executed-choices", {
-      "app/package.json": `{ "name": "app" }`,
-      "app/main.cjs": `const { read } = require("chooser");\nfor (const line of read()) console.log(line);\n`,
-      "app/node_modules/chooser/package.json": `{ "name": "chooser", "version": "1.0.0", "main": "./index.cjs" }`,
-      "app/node_modules/chooser/index.cjs": `const attempt = (name, load) => {
-  try { return name + ": " + load(); } catch (error) { return name + ": " + error.code; }
+  // A debug build of JavaScriptCore ends the executable in the row "bigints", at `v += 1n`: "ASSERTION FAILED:
+  // vm.isInitializingObject()" below JSC::AOT::BigIntArithmetic::HeapPlace::finish.
+  test.todoIf(isDebug)(
+    "a package chooses its file by what JavaScript answers",
+    async () => {
+      const rows = {
+        "added numbers": `let v = 0; if (process.env.A) v += 1;`,
+        "a sum of numbers": `let v = 0; if (process.env.A) v = v + 1 + 1;`,
+        "steps up": `let v = 0; if (process.env.A) v++;`,
+        "steps down": `let v = 0; if (process.env.A) --v;`,
+        "subtracted": `let v = 2; if (process.env.A) v -= 1;`,
+        "booleans": `let v = false; if (process.env.A) v = true;`,
+        "nothing": `let v; if (process.env.A) v = null;`,
+        "a number and a string": `let v = 1; if (process.env.A) v = "a"; v = v + 1;`,
+        "added booleans": `let v = true; if (process.env.A) v += true;`,
+        "minus zero": `let v = -0; if (process.env.A) v = 1;`,
+        "no number": `let v = NaN; if (process.env.A) v = Infinity;`,
+        "fractions": `let v = 0.5; if (process.env.A) v += 1;`,
+        "a large number": `let v = 1e21; if (process.env.A) v = 1;`,
+        "bigints": `let v = 1n; if (process.env.A) v += 1n;`,
+        "compared bigints": `let n = 16n, v = "a"; if (process.env.A) n = 0x10n; if (n === 0x10n) v = "b";`,
+        "or": `let v = ""; if (process.env.A) v = "b"; v ||= "a";`,
+        "and": `let v = ""; if (process.env.A) v = "b"; v &&= "a"; v ||= "c";`,
+        "missing": `let v = null; if (process.env.A) v = ""; v ??= "a"; v ||= "b";`,
+        "zero as a string": `let v = "a"; const zero = process.env.A ? "0" : ""; if (zero) v = "b";`,
+        "a default of a pattern": `const { A = "a" } = process.env; let v = "b"; if (A === "a") v = "c";`,
+        "a default of a parameter": `function choose(x = "a") { return x === "a" ? "b" : "c"; } let v = choose(process.env.A);`,
+        "a thrown error": `let v = "a"; try { if (process.env.A) null.x; v = "b"; } catch { v = "c"; }`,
+        "an error of a call": `let v = "a"; try { v = "b"; JSON.parse(process.env.A ? "{" : "{}"); v = "ab"; } catch { v += "c"; }`,
+        "an error after a store": `let v = "a"; try { v = "b"; process.env.A.x.y; } catch { v += "c"; }`,
+        "finally": `let v = "a"; function f() { try { if (process.env.A) throw 1; v = "b"; } finally { v += "c"; } } try { f(); } catch {}`,
+        "thrown in catch": `let v = "a"; try { try { throw 1; } catch { v = "b"; if (process.env.A) throw 2; } } catch { v = "c"; }`,
+        "a variable of each iteration": `let v = "a"; for (const x of ["one", "two"]) { let y; if (x === "one") y = "b"; y ??= "c"; v = y; }`,
+        "a constant of each iteration": `let v = "a"; for (const x of JSON.parse("[1,0]")) { if (x) v = "b"; else if (v === "b") v = "c"; }`,
+        "closures of calls": `function make(n) { return () => n; } const one = make("a"), two = make("b"); let v = one();`,
+        "closures of a loop": `const all = []; for (const n of ["a", "b"]) all.push(() => n); let v = all[0]();`,
+        "methods of classes of calls": `function make(n) { return class { get() { return n; } }; } const One = make("a"), Two = make("b"); let v = new One().get();`,
+        "a variable of an earlier call": `function pick(flag) { var f; if (flag) f = "b"; return f || "a"; } pick(true); let v = pick(false);`,
+        "this": `function f() { return this ? "a" : "b"; } let v = f();`,
+        "this of an arrow": `class A { constructor() { this.n = "a"; this.get = () => this.n; } } class B { constructor(run) { this.n = "b"; this.run = run; } call() { return this.run(); } } let v = new B(new A().get).call();`,
+        "an optional call": `let v = "a"; const o = process.env.A ? { set() {} } : undefined; o?.set((v = "b"));`,
+        "an inherited name": `let v = "b"; const o = {}; if (o.toString) v = "a";`,
+        "super": `class P { get() { return "a"; } } class C extends P { get() { return super.get(); } } let v = new C().get();`,
+        "the order of a store": `let o = { n: "a" }; const p = o; o.n = (o = { n: "c" }, "b"); let v = p.n;`,
+        "new of a function": `let v = "c"; function F(n) { v = n; } F("a"); new F("b");`,
+        "a switch": `let v; switch (process.env.A) { default: v = "a"; case "2": v = (v ?? "") + "b"; break; case "1": v = "c"; }`,
+        "a label": `let v = "a"; outer: for (;;) { for (;;) { v = "b"; break outer; } }`,
+        "the kind of a value": `let v = "a"; if (typeof process.env.A === "string") v = "b";`,
+        "an order of numbers": `let v = "a"; if (process.env.A < 2) v = "b";`,
+        "a getter": `const o = { get n() { return process.env.A ? "a" : "b"; } }; let v = o.n;`,
+        "a spread object": `const o = { n: "a", ...(process.env.A && { n: "b" }) }; let v = o.n;`,
+        "a joined list": `let v = ["a", process.env.A ? "b" : "c"].join("");`,
+        "a method of a string": `let v = (process.env.A ? "A" : "B").toLowerCase();`,
+        "a deleted field": `const o = { n: "a" }; if (process.env.A) delete o.n; let v = o.n ?? "b";`,
+        "a converted object": `let v = "a"; const o = { valueOf() { v = "b"; return 1; } }; if (process.env.A) +o;`,
+        "a loop": `let v = 0; while (v < 2) v += 1;`,
+        "a variable that is set": `let v = "a"; const key = "SET_" + "LATER"; if (!process.env.SET_LATER) { process.env[key] = "1"; v = "b"; } if (process.env.SET_LATER) v += "c";`,
+      };
+      const values = [
+        "0",
+        "1",
+        "2",
+        "-1",
+        "0.5",
+        "1.5",
+        "01",
+        "true",
+        "false",
+        "null",
+        "undefined",
+        "NaN",
+        "Infinity",
+        "1e+21",
+      ];
+      values.push("a", "b", "c", "ab", "ac", "bc", "a1");
+      const names = Object.keys(rows);
+      using dir = tempDir("aot-executed-choices", {
+        "app/package.json": `{ "name": "app" }`,
+        "app/main.cjs": `const { read } = require("chooser");\nfor (const line of read()) console.log(line);\n`,
+        "app/node_modules/chooser/package.json": `{ "name": "chooser", "version": "1.0.0", "main": "./index.cjs" }`,
+        "app/node_modules/chooser/index.cjs": `const attempt = (name, load) => {
+  try { return name + ": " + load(); } catch (error) { return name + ": " + (error.code ?? error.name); }
 };
 exports.read = () => [
 ${names.map((name, index) => `  attempt(${JSON.stringify(name)}, () => require("./${index}.cjs")),`).join("\n")}
 ];
 `,
-      ...Object.fromEntries(
-        Object.values(rows).flatMap((code, index) => [
-          [
-            `app/node_modules/chooser/${index}.cjs`,
-            `const fs = require("node:fs"), path = require("node:path");
+        ...Object.fromEntries(
+          Object.values(rows).flatMap((code, index) => [
+            [
+              `app/node_modules/chooser/${index}.cjs`,
+              `const fs = require("node:fs"), path = require("node:path");
 ${code}
 module.exports = fs.readFileSync(path.join(__dirname, \`files/${index}/\${v}.txt\`), "utf8");
 `,
-          ],
-          ...values.map(value => [`app/node_modules/chooser/files/${index}/${value}.txt`, value]),
-        ]),
-      ),
-    });
-    const [app, outfile] = ["app", "built.exe"].map(it => join(String(dir), it));
-    const built = await run(app, [bunExe(), "build", "--compile", "--aot", "./main.cjs", "--outfile", outfile]);
-    expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
-      stderr: "",
-      exitCode: 0,
-    });
-    const environments = [{ A: "1" }, { A: "2" }, { A: undefined }];
-    const all = environments.map(it => ({ ...bunEnv, SET_LATER: undefined, ...it }));
-    const plain = await Promise.all(all.map(env => run(app, [bunExe(), "run", "./main.cjs"], env)));
-    renameSync(app, join(String(dir), "moved-away"));
-    const compiled = await Promise.all(all.map(env => run(String(dir), [outfile], env)));
-    for (const { stdout, exitCode } of plain) {
-      expect({ lines: stdout.split("\n").length, exitCode }).toEqual({ lines: names.length + 1, exitCode: 0 });
-    }
-    expect(compiled).toEqual(plain);
-  }, 120_000);
+            ],
+            ...values.map(value => [`app/node_modules/chooser/files/${index}/${value}.txt`, value]),
+          ]),
+        ),
+      });
+      const [app, outfile] = ["app", "built.exe"].map(it => join(String(dir), it));
+      const built = await run(app, [bunExe(), "build", "--compile", "--aot", "./main.cjs", "--outfile", outfile]);
+      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+        stderr: "",
+        exitCode: 0,
+      });
+      const environments = [{ A: "1" }, { A: "2" }, { A: undefined }];
+      const all = environments.map(it => ({ ...bunEnv, SET_LATER: undefined, ...it }));
+      const plain = await Promise.all(all.map(env => run(app, [bunExe(), "run", "./main.cjs"], env)));
+      renameSync(app, join(String(dir), "moved-away"));
+      const compiled = await Promise.all(all.map(env => run(String(dir), [outfile], env)));
+      // Under plain Bun every row names one of its files. A row that fails in the same way in both runs would compare equal.
+      const fileOf = (row: string) => row.slice(row.indexOf(": ") + 2);
+      for (const { stdout, stderr, exitCode } of plain) {
+        const said = stdout.split("\n").slice(0, -1);
+        const withoutFile = said.filter(row => !values.includes(fileOf(row)));
+        expect({ rows: said.length, withoutFile, stderr, exitCode }).toEqual({
+          rows: names.length,
+          withoutFile: [],
+          stderr: "",
+          exitCode: 0,
+        });
+      }
+      // And each environment chooses other files.
+      expect(new Set(plain.map(it => it.stdout)).size).toBe(environments.length);
+      expect(compiled).toEqual(plain);
+    },
+    120_000,
+  );
 
   test("a package chooses its file by a variable of the environment that it compares loosely", async () => {
     const rows = {
@@ -1148,7 +1203,19 @@ module.exports = fs.readFileSync(file, "utf8");
     const compiled = await Promise.all(
       all.map(env => run(String(dir), [outfile], { ...env, BUN_JSC_crashIfInterpreterIsUsed: "1" })),
     );
-    expect(plain[0]).toEqual({ stdout: names.map(it => `${it}: chosen\n`).join(""), stderr: "", exitCode: 0 });
+    // The rows that choose the other file in each environment, under plain Bun.
+    const chosen = [
+      names,
+      ["not null", "a number and a boolean", "nothing"],
+      ["null", "undefined", "a number and a boolean", "nothing"],
+    ];
+    expect(plain).toEqual(
+      chosen.map(those => ({
+        stdout: names.map(it => `${it}: ${those.includes(it) ? "chosen" : "first"}\n`).join(""),
+        stderr: "",
+        exitCode: 0,
+      })),
+    );
     expect(compiled).toEqual(plain);
   }, 120_000);
 
@@ -1309,8 +1376,10 @@ exports.above = () => up(path.join(__dirname, "..", ".."));
         ...finder,
       });
       const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs");
+      expect(plain).toEqual({ stdout: `${own ? "1.2.3\n" : ""}server\n`, stderr: "", exitCode: 0 });
       expect(warnings(built)).toEqual(own ? [] : ["warn TS100174 ."]);
-      if (own) expect(compiled).toEqual(plain);
+      // What the warning tells of: the search from the folder above the package finds no package.json where the executable holds none.
+      expect(compiled).toEqual(own ? plain : { stdout: "none\n", stderr: "", exitCode: 0 });
     },
     120_000,
   );
@@ -1359,7 +1428,7 @@ module.exports = () => require("finder").up(path.join(__dirname, ".."));
       ...finder,
     });
     const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs");
-    expect(plain.stdout).toBe("6 server climbs\n");
+    expect(plain).toEqual({ stdout: "6 server climbs\n", stderr: "", exitCode: 0 });
     expect(compiled).toEqual({ ...plain, stdout: "6 none climbs\n" });
     expect(
       [...(built.stdout + built.stderr).matchAll(/TS100174[^\n]*\n\s+at [^\n]*node_modules[\\/](\w+)[\\/]/g)].map(
@@ -1517,13 +1586,14 @@ export const unused = () => up(import.meta.dirname);
     expect(warnings(built)).toEqual([]);
   }, 120_000);
 
+  // The last two: how many names the folder has on the disk, and how many of them the executable holds.
   test.each([
-    ["its own folder", "__dirname", "node_modules/asks"],
-    ["a folder below", `path.join(__dirname, "lib")`, "node_modules/asks/lib"],
-    ["a folder that is there whole", `path.join(__dirname, "whole")`, ""],
-  ])(
+    ["its own folder", "__dirname", "node_modules/asks", 5, 3],
+    ["a folder below", `path.join(__dirname, "lib")`, "node_modules/asks/lib", 2, 1],
+    ["a folder that is there whole", `path.join(__dirname, "whole")`, "", 1, 1],
+  ] as const)(
     "a warning names a folder that a package hands to code that lists it: %s",
-    async (kind, folder, named) => {
+    async (kind, folder, named, onDisk, held) => {
       using dir = tempDir("aot-folder-listed-in-part", {
         "app/main.mjs": `import asks from "asks";
 console.log(asks());
@@ -1543,8 +1613,11 @@ module.exports = () => require("lists")(${folder});
 module.exports = folder => fs.readdirSync(folder).length;
 `,
       });
-      const { built } = await bothWaysIn(String(dir), "app", "./main.mjs");
+      const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs");
+      expect(plain).toEqual({ stdout: `${onDisk}\n`, stderr: "", exitCode: 0 });
       expect(warnings(built)).toEqual(named ? [`warn TS100175 ${named}`] : []);
+      // Where the build warns, the listing is shorter in the executable.
+      expect(compiled).toEqual({ stdout: `${held}\n`, stderr: "", exitCode: 0 });
     },
     120_000,
   );

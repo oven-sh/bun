@@ -729,6 +729,11 @@ function reachThroughName(name: string, addresses: string[]) {
     const name = ${JSON.stringify(name)};
     const bound = [];
     const results = [];
+    const answers = (host, port) => new Promise(resolve => {
+      const socket = net.connect({ host, port });
+      socket.once("connect", () => { socket.destroy(); resolve(true); });
+      socket.once("error", () => resolve(false));
+    });
     for (const address of ${JSON.stringify(addresses)}) {
       const other = address.includes(":") ? "127.0.0.1" : "::1";
       const serve = () => Bun.serve({
@@ -753,7 +758,7 @@ function reachThroughName(name: string, addresses: string[]) {
         helper = Bun.listen({ hostname: other, port: 0, socket: { open() {}, data() {} } });
       } catch {}
       let guard;
-      while (helper && !guard) {
+      while (helper) {
         try {
           guard = await new Promise((resolve, reject) => {
             const socket = net.connect({ host: other, port: helper.port, localAddress: other, localPort: server.port });
@@ -762,9 +767,13 @@ function reachThroughName(name: string, addresses: string[]) {
           });
         } catch (e) {
           if (e.code !== "EADDRINUSE") throw e;
-          server.stop(true);
-          server = serve();
         }
+        // macOS and Windows bind it beside a listener on the wildcard address.
+        if (guard && !(await answers(other, server.port))) break;
+        guard?.destroy();
+        guard = undefined;
+        server.stop(true);
+        server = serve();
       }
       bound.push(address);
       const result = { address };

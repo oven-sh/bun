@@ -309,11 +309,7 @@ pub(crate) fn fingerprint(ctx: &ContextData, vm: &VirtualMachine) -> Vec<u8> {
     let runtime = &ctx.runtime_options;
     let _ = writeln!(out, "smol={}", runtime.smol);
     let _ = writeln!(out, "exposeGc={}", runtime.expose_gc);
-    let _ = writeln!(
-        out,
-        "consoleDepth={}",
-        bun_options_types::context::CONSOLE_DEPTH.load()
-    );
+    let _ = writeln!(out, "consoleDepth={:?}", ctx.args.console_depth);
     let _ = writeln!(
         out,
         "preserveSymlinksMain={}",
@@ -1077,7 +1073,8 @@ impl<'a> Validator<'a> {
             let header = self.header_why(state);
             match self.inputs_why(state) {
                 None => {
-                    return header.map_or_else(|| Ok(state.header.outcome.unwrap_or_default()), Err);
+                    return header
+                        .map_or_else(|| Ok(state.header.outcome.unwrap_or_default()), Err);
                 }
                 Some(why) => {
                     if newest.is_none() {

@@ -1044,6 +1044,7 @@ pub mod O {
 pub mod close_on_fork;
 pub mod file;
 mod iovec;
+pub mod memory_limit;
 pub use iovec::{IoVec, IoVecMut};
 mod mmap;
 pub use mmap::Mmap;
@@ -3092,6 +3093,21 @@ mod posix_impl {
     pub(crate) fn recv_non_block_uninit(fd: Fd, buf: &mut [MaybeUninit<u8>]) -> Maybe<usize> {
         recv_uninit(fd, buf, MSG_DONTWAIT)
     }
+    /// What a `recv` of one byte would return, with the byte left in the socket.
+    pub fn peek_non_block(fd: Fd) -> Maybe<usize> {
+        let mut byte = [MaybeUninit::uninit()];
+        recv_uninit(fd, &mut byte, MSG_DONTWAIT | libc::MSG_PEEK)
+    }
+    /// `FIONREAD`.
+    pub fn readable_bytes(fd: Fd) -> Maybe<usize> {
+        let mut count: libc::c_int = 0;
+        check!(
+            // SAFETY: FIONREAD writes one `int`.
+            unsafe { libc::ioctl(fd.native(), libc::FIONREAD, &raw mut count) },
+            Tag::ioctl
+        );
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
     /// `MSG_DONTWAIT | MSG_NOSIGNAL` so a broken-pipe write
     /// returns EPIPE instead of raising SIGPIPE.
     pub fn send_non_block(fd: Fd, buf: &[u8]) -> Maybe<usize> {
@@ -3760,9 +3776,21 @@ fn pread_no_restore_buf(fd: Fd, mut cursor: BorrowedCursor<'_, u8>, off: i64) ->
 }
 
 #[cfg(unix)]
-pub fn recv_non_block_buf(fd: Fd, mut cursor: BorrowedCursor<'_, u8>) -> Maybe<usize> {
+pub fn recv_non_block_buf(fd: Fd, cursor: BorrowedCursor<'_, u8>) -> Maybe<usize> {
+    recv_non_block_buf_max(fd, cursor, usize::MAX)
+}
+
+#[cfg(unix)]
+pub fn recv_non_block_buf_max(
+    fd: Fd,
+    mut cursor: BorrowedCursor<'_, u8>,
+    max: usize,
+) -> Maybe<usize> {
+    let len = cursor.capacity().min(max);
     // SAFETY: as in `read_buf`.
-    unsafe { recv_non_block_uninit(fd, cursor.as_mut()).inspect(|&n| _ = cursor.advance(n)) }
+    unsafe {
+        recv_non_block_uninit(fd, &mut cursor.as_mut()[..len]).inspect(|&n| _ = cursor.advance(n))
+    }
 }
 
 /// Shared inner loop for `read_to_end_into` / `read_to_end_with_array_list`:
@@ -4411,6 +4439,7 @@ pub mod linux {
         pub const MOVE_SELF: u32 = libc::IN_MOVE_SELF;
         pub const ONLYDIR: u32 = libc::IN_ONLYDIR;
         pub const EXCL_UNLINK: u32 = libc::IN_EXCL_UNLINK;
+        pub const MASK_ADD: u32 = libc::IN_MASK_ADD;
         pub const ISDIR: u32 = libc::IN_ISDIR;
         pub const IGNORED: u32 = libc::IN_IGNORED;
         pub const Q_OVERFLOW: u32 = libc::IN_Q_OVERFLOW;
@@ -4584,7 +4613,7 @@ pub mod darwin {
     use core::ffi::{c_char, c_int, c_void};
     use core::sync::atomic::AtomicU32;
 
-    bun_opaque::opaque_ffi! {
+    bun_opaque::opaque_handle! {
         /// Opaque `os_log_t` handle (`<os/log.h>`).
         pub struct OSLog;
     }
@@ -6753,6 +6782,8 @@ pub mod posix {
     #[repr(i32)]
     pub enum RlimitResource {
         NOFILE = libc::RLIMIT_NOFILE as _,
+        AS = libc::RLIMIT_AS as _,
+        DATA = libc::RLIMIT_DATA as _,
         /// FreeBSD changes the protection of the pages between the old limit and the new one.
         #[cfg(not(target_os = "freebsd"))]
         STACK = libc::RLIMIT_STACK as _,

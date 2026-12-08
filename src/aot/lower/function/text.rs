@@ -89,6 +89,7 @@ impl FileLowering<'_, '_, '_, '_> {
             })
         });
         let mut replaced: Vec<ReplacedText> = replaced.collect();
+        replaced.append(&mut self.find_private_names_in_text());
         let has_enum_in_function = !self.enums_written_as_code.is_empty();
         replaced.append(&mut self.enums_written_as_code);
         let written_by_loader = hir.texts_written_by_loader.iter();

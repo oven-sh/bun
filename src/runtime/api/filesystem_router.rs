@@ -85,7 +85,7 @@ fn load_router(
     let loaded = transpiler.with_mut(|t| {
         router.load_routes(
             vm.log,
-            &root_dir_info,
+            root_dir_info,
             &mut RouterResolver(&mut t.resolver),
             &config_dir,
         )

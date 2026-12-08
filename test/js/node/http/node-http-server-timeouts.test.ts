@@ -1006,6 +1006,44 @@ describe("node:http server timeout enforcement", () => {
         expect(periods).toBeGreaterThanOrEqual(2);
         expect(periods).toBeLessThanOrEqual(atMost);
       });
+
+      test.each([undefined, "late"])(
+        "'timeout' fires once when its listener calls res.end(%p) behind a write that the peer doesn't take",
+        async chunk => {
+          let timeouts = 0;
+          await exchange("res.setTimeout()", get, async (req, res, client) => {
+            res.on("timeout", () => {
+              if (++timeouts === 1) res.end(chunk);
+            });
+            client.pause();
+            setSocketOptions(client, 2, 65536);
+            setSocketOptions(req.socket, 1, 65536);
+            res.write(big);
+            for (let i = 0; i < 9; i++) jest.advanceTimersByTime(60_000);
+            req.socket.destroy();
+            client.resume();
+          });
+          expect(timeouts).toBe(1);
+        },
+      );
+    });
+
+    test("'timeout' fires once when its listener answers on a socket that 'clientError' ended", async () => {
+      let timeouts = 0;
+      const chunked = "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n";
+      await exchange("res.setTimeout()", chunked, async (req, res, client) => {
+        res.on("timeout", () => {
+          if (++timeouts === 1) res.writeHead(503).end("late");
+        });
+        client.allowHalfOpen = true;
+        client.write("zz\r\n");
+        await once((req.socket as any).server, "clientError");
+        req.socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
+        await next(client, "end", client);
+        for (let i = 0; i < 3; i++) jest.advanceTimersByTime(60_000);
+        client.destroy();
+      });
+      expect(timeouts).toBe(1);
     });
 
     // Like Node's test-http-keep-alive-large-write.js where no queue forms.

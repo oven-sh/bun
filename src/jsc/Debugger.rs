@@ -14,6 +14,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use bun_core::{String as BunString, StringView};
 use bun_io::KeepAlive;
 use bun_io::js_vm_ctx;
+use bun_options_types::schema::api::TransformOptions;
+use std::sync::Arc;
 
 use crate::virtual_machine::{VirtualMachine, runtime_hooks};
 use crate::{self as jsc, JSGlobalObject, ZigException};
@@ -326,6 +328,7 @@ impl Debugger {
             // That includes the environment: the debugger VM builds its
             // `process.env` from this copy, not from this thread's loader.
             let env_map = this.env_loader().map.clone_with_allocator()?;
+            let cli_args = Arc::clone(this.transpiler.get().options.cli_args());
             let init = DebuggerThreadInit {
                 debuggee: this.handle(),
                 ctx_id: dbg.script_execution_context_id.get(),
@@ -341,8 +344,9 @@ impl Debugger {
                 .name("Debugger".to_string())
                 .stack_size(16 * 1024 * 1024)
                 .spawn(move || {
-                    bun_ast::Log::default()
-                        .with_static(|log| Debugger::start_js_debugger_thread(log, env_map, init))
+                    bun_ast::Log::default().with_static(|log| {
+                        Debugger::start_js_debugger_thread(log, env_map, cli_args, init)
+                    })
                 })
                 .map_err(|_| crate::CrateError::ThreadSpawnFailed)?;
             // The `JoinHandle` is dropped here, detaching the thread.
@@ -367,6 +371,7 @@ impl Debugger {
     fn start_js_debugger_thread(
         log: &'static bun_ast::Log,
         env_map: bun_dotenv::Map,
+        cli_args: Arc<TransformOptions>,
         init: DebuggerThreadInit,
     ) -> ! {
         // This thread serves the inspector up to (and during) `process.exit()`,
@@ -378,6 +383,7 @@ impl Debugger {
 
         let mut env_loader = bun_dotenv::Loader::init_with_map(env_map);
         let options = crate::virtual_machine::InitOptions {
+            cli_args: Some(cli_args),
             env_loader: Some(core::ptr::NonNull::from(&mut env_loader)),
             is_main_thread: false,
             ..Default::default()

@@ -1,5 +1,6 @@
 import { afterAll, expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { locksEnvironment } from "./hardened";
 import { withoutCoreDump } from "./harness/commands";
@@ -10,6 +11,7 @@ import { beforeAll, describe, test } from "./supported";
 raiseDefaultTimeout(120_000);
 
 const canLimitAddressSpace = isLinux && !isASAN && !isDebug;
+const isOvercommitted = canLimitAddressSpace && readFileSync("/proc/sys/vm/overcommit_memory", "utf8") !== "2\n";
 const canMount =
   canLimitAddressSpace &&
   !!Bun.which("unshare") &&
@@ -90,6 +92,17 @@ await server.stop(true);
 import { readFileSync } from "node:fs";
 console.log(Number(/^VmData:\\s+(\\d+) kB$/m.exec(readFileSync("/proc/self/status", "utf8"))![1]) >> 10);
 `,
+      // A private mapping of a file takes all but 16 MB, as an arena of malloc may. The shapes take about 50 MB of Structures.
+      "crowded.ts": `
+import { readFileSync, truncateSync, writeFileSync } from "node:fs";
+Bun.gc(true);
+const left = Number(process.argv[2]) - (Number(/^VmData:\\s+(\\d+) kB$/m.exec(readFileSync("/proc/self/status", "utf8"))![1]) >> 10);
+writeFileSync("sparse", "");
+truncateSync("sparse", (left - 16) * 2 ** 20);
+const kept: object[] = [Bun.mmap("sparse", { shared: false })];
+for (let i = 1; i < 300000; i++) kept.push({ ["a" + (i & 1023)]: 1, ["b" + (i >> 10)]: 2 });
+console.log(kept.length);
+`,
       // Each thread keeps about 25 MB of Structures, and a read caches an answer for each.
       "shapes.js": `
 function tagOf(object) { return object.tag; }
@@ -129,6 +142,7 @@ if (Bun.isMainThread) {
       canLimitAddressSpace && build([], join(cwd, "server"), "server.ts"),
       canLimitAddressSpace && build([], join(cwd, "writable"), "writable.ts"),
       canLimitAddressSpace && build([], join(cwd, "shapes"), "shapes.js"),
+      canLimitAddressSpace && build([], join(cwd, "crowded"), "crowded.ts"),
     ]);
   });
   afterAll(() => folder?.[Symbol.dispose]());
@@ -213,11 +227,11 @@ if (Bun.isMainThread) {
     "sh",
   ];
 
-  // Each left room for the heap of Structures at a power of two, writable as a whole, and too little beside it.
+  // Each left room for the heap of Structures at a power of two, or for the first gigabyte of cells, and too little beside it.
   test.skipIf(!canLimitAddressSpace).each(["narrow", "wide", "server"])(
     "%s runs within a limit on data",
     async name => {
-      const limits = [440, 700, 1335, 1600, 3200, 4200, 5300, 6300];
+      const limits = [440, 700, 1335, 1600, 2115, 2136, 3200, 4200, 5300, 6300];
       expect(
         await Promise.all(
           limits.map(async limit => ({
@@ -229,10 +243,26 @@ if (Bun.isMainThread) {
     },
   );
 
+  // The cells of a thread take a gigabyte if it fits.
+  test.skipIf(!canLimitAddressSpace)("threads start within a low limit on data", async () => {
+    const limits = [3180, 3190, 3200, 3210, 3220, 3230];
+    const endings = [];
+    for (const limit of limits)
+      endings.push({ limit, ...(await run([...withLimitOnData(limit), join(cwd, "shapes")], cwd, bunEnv)) });
+    expect(endings).toEqual(limits.map(limit => ({ limit, ...printsProgramOutput, stdout: "200000 200000 200000\n" })));
+  });
+
+  test.skipIf(!isOvercommitted)("a heap of Structures that fits a limit on data keeps its room", async () => {
+    expect(await run([...withLimitOnData(4600), join(cwd, "crowded"), "4600"], cwd, bunEnv)).toEqual({
+      ...printsProgramOutput,
+      stdout: "300000\n",
+    });
+  });
+
   // Both charge a process for what VmData counts. The heap of Structures has 4096 MB, and its table of rows 256 MB.
   describe.each([
     // malloc and the cells take a gigabyte each.
-    { where: "within a limit on data", isPossible: canLimitAddressSpace, under: withLimitOnData(16384), most: 2300 },
+    { where: "within a low limit on data", isPossible: canLimitAddressSpace, under: withLimitOnData(5300), most: 2300 },
     { where: "where nothing is overcommitted", isPossible: canMount, under: toldThatNothingIsOvercommitted, most: 350 },
   ])("$where", ({ isPossible, under, most }) => {
     test.skipIf(!isPossible)("what no Structure uses is not writable", async () => {
@@ -241,13 +271,8 @@ if (Bun.isMainThread) {
       expect(Number(stdout)).toBeWithin(1, most);
     });
 
-    test.skipIf(!isPossible).each([
-      ["its usual size", undefined],
-      ["256 MB", "262144"],
-    ])("a heap of Structures of %s grows on several threads", async (_, size) => {
-      expect(
-        await run([...under, join(cwd, "shapes")], cwd, { ...bunEnv, BUN_JSC_structureHeapSizeInKB: size }),
-      ).toEqual({
+    test.skipIf(!isPossible)("the heap of Structures grows on several threads", async () => {
+      expect(await run([...under, join(cwd, "shapes")], cwd, bunEnv)).toEqual({
         ...printsProgramOutput,
         stdout: "200000 200000 200000\n",
       });

@@ -1,6 +1,7 @@
 import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, tempDir, tls } from "harness";
+import { readFileSync } from "node:fs";
 
 describe("heapStats() mimalloc integration", () => {
   test("mimalloc aggregate stats are present", () => {
@@ -142,27 +143,59 @@ describe("heapStats() mimalloc integration", () => {
     expect(exitCode).toBe(0);
   });
 
-  // The limit counts what is writable, used or not. malloc and the JIT take a gigabyte each at most, and the structure heap has four.
-  // Not ASAN: its shadow memory is beyond any such limit.
-  test.skipIf(!isLinux || isASAN)("a limit on data is not spent on the unused part of the structure heap", async () => {
-    await using proc = Bun.spawn({
-      cmd: [
-        ...["sh", "-c", `ulimit -d ${16 * 1024 * 1024} && exec "$@"`, "sh", bunExe(), "-e"],
-        `
-        const kept = [];
-        for (let i = 0; i < 100000; i++) kept.push({ ["a" + (i & 511)]: 1, ["b" + (i >> 9)]: 2 });
-        const status = require("fs").readFileSync("/proc/self/status", "utf8");
-        console.log(kept.length, Number(/^VmData:\\s+(\\d+) kB$/m.exec(status)[1]) >> 20);
-        `,
-      ],
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "inherit",
-    });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout).toMatch(/^100000 [0-3]\n$/);
-    expect(exitCode).toBe(0);
-  });
+  // The limit counts what is writable, used or not. Beside malloc's first arena, of 128 MB or 1 GB, these left room for a structure heap
+  // of 32 MB, which the allocator refuses. Not ASAN: its shadow memory is beyond any such limit. Not debug: its engine has another allocator.
+  test.concurrent.skipIf(!isLinux || isASAN || isDebug).each([260, 1160])(
+    "the structure heap grows within a limit of %d MB on data",
+    async limit => {
+      await using proc = Bun.spawn({
+        cmd: [
+          ...["sh", "-c", `ulimit -d ${limit * 1024} && exec "$@"`, "sh", bunExe(), "-e"],
+          `
+          const kept = [];
+          for (let i = 0; i < 50000; i++) kept.push({ ["a" + (i & 511)]: 1, ["b" + (i >> 9)]: 2 });
+          console.log(kept.length);
+          `,
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe("50000\n");
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  // A private mapping of a file takes all but 16 MB, as an arena of malloc may. The shapes take about 50 MB of the heap.
+  const isOvercommitted = isLinux && readFileSync("/proc/sys/vm/overcommit_memory", "utf8") !== "2\n";
+  test.concurrent.skipIf(!isOvercommitted || isASAN || isDebug)(
+    "a structure heap that fits a limit on data keeps its room",
+    async () => {
+      using dir = tempDir("structure-heap-room", { sparse: "" });
+      await using proc = Bun.spawn({
+        cmd: [
+          ...["sh", "-c", `ulimit -d ${3000 * 1024} && exec "$@"`, "sh", bunExe(), "-e"],
+          `
+          const fs = require("fs");
+          Bun.gc(true);
+          const left = 3000 - (Number(/^VmData:\\s+(\\d+) kB$/m.exec(fs.readFileSync("/proc/self/status", "utf8"))[1]) >> 10);
+          fs.truncateSync("sparse", (left - 16) * 2 ** 20);
+          const kept = [Bun.mmap("sparse", { shared: false })];
+          for (let i = 1; i < 300000; i++) kept.push({ ["a" + (i & 1023)]: 1, ["b" + (i >> 10)]: 2 });
+          console.log(kept.length);
+          `,
+        ],
+        env: bunEnv,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(stdout).toBe("300000\n");
+      expect(exitCode).toBe(0);
+    },
+  );
 
   // The allocator's purge thread takes back what was freed 100 ms after the free. What a thread freed while the purge thread
   // was in the middle of a pass was left out for good: it stayed resident until the event loop went idle or something forced

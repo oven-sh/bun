@@ -51884,6 +51884,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/generic-classes-that-inject-each-other.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/getters-that-read-themselves.test.ts": {
     "default": 1500,
     "asan": 6000

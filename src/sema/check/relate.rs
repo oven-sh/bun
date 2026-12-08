@@ -3201,6 +3201,10 @@ impl<'p, 's> Checker<'p, 's> {
             self.variances_measured.clear();
             self.measured_before_crossing = 0;
             self.crossed_before_measuring = self.measurements_crossed;
+        }
+        // A restart measures types that are already being measured. So it can request the type of a member that's being resolved,
+        // which `getVariancesWorker` wouldn't. That's not a cycle.
+        if !was_computing || !self.suspended_variances.is_empty() {
             self.resolution_start = self.stack.len();
         }
         let scope = self.begin_scope();

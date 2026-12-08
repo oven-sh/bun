@@ -344,13 +344,6 @@ fn list_folder(folder: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
     Some((files, folders))
 }
 
-/// `path` lies below the folder of `manifest` with no `node_modules` above it. Files in hidden folders need `--asset`, as in a package.
-fn is_application_file_under(manifest: &[u8], path: &[u8]) -> bool {
-    let folder = bun_paths::dirname(manifest).unwrap_or_default();
-    let mut below = path[folder.len()..].split(|&byte| bun_paths::is_sep(byte));
-    find_node_modules_parent(path).is_none() && !below.any(|it| it.first() == Some(&b'.'))
-}
-
 /// A program or a library of machine code. A process is started from it, or it is loaded.
 fn is_native_program(path: &[u8]) -> bool {
     const ELF: &[u8] = b"\x7fELF";
@@ -508,8 +501,7 @@ impl BundlerServices {
     }
 
     /// `SourceProvider::embed_file_implicitly()` for a file of a kind that may be embedded.
-    fn embed_eligible_file(&self, module_path: &[u8], source_path: &[u8], is_query: bool) -> bool {
-        let reads_unknown_paths = self.files_for_file_system.lock().reads_unknown_paths;
+    fn embed_eligible_file(&self, module_path: &[u8], source_path: &[u8]) -> bool {
         let written_path = source_path;
         let module_path = &*bun_paths::to_native(module_path);
         let source_path = &*bun_paths::to_native(source_path);
@@ -531,96 +523,11 @@ impl BundlerServices {
         let highest = count_lexical_levels_above(root, module_path).max(1);
         let is_embedded = count_lexical_levels_above(root, source_path) <= highest
             && is_regular_file(source_path)
-            && match is_query {
-                // What finds it there may read it. A program of machine code is started, which needs the disk.
-                true if reads_unknown_paths => {
-                    is_readable(source_path) && !is_native_program(source_path)
-                }
-                is_query => is_query || is_readable(source_path),
-            };
+            && is_readable(source_path);
         if is_embedded {
-            let has_no_bytes = is_query && !reads_unknown_paths;
-            (self.files_for_file_system.lock()).embed(source_path, has_no_bytes);
+            (self.files_for_file_system.lock()).embed(source_path);
         }
         is_embedded
-    }
-
-    /// `SourceProvider::fill_package_json_gaps()` for the modules in `folder`. A folder in `closed` is done, and so are those above it. A `package.json` between compiled code and one that is embedded may be the application's own.
-    fn fill_gaps_above(
-        &self,
-        folder: &[u8],
-        closed: &mut FxHashSet<Vec<u8>>,
-        added: &mut Vec<(Vec<u8>, Vec<u8>)>,
-    ) {
-        let is_above = |path: &[u8]| {
-            let above = bun_paths::dirname(path).filter(|_| is_package_json(path));
-            above.is_some_and(|above| is_at_or_below(folder, above))
-        };
-        let files = self.files_for_file_system.lock();
-        let embedded = files.embedded_manifests.iter().filter(|it| is_above(it));
-        let mut embedded: Vec<Box<[u8]>> = embedded.cloned().collect();
-        drop(files);
-        embedded.sort_unstable_by_key(|it| it.len());
-        let Some(farthest) = embedded.first() else {
-            return;
-        };
-        let mut current = Some(folder);
-        while let Some(here) = current {
-            let path = in_folder(here, b"package.json");
-            if path.len() <= farthest.len() || !closed.insert(here.to_vec()) {
-                return;
-            }
-            current = bun_paths::dirname(here).filter(|above| above.len() < here.len());
-            let is_present = embedded.iter().any(|it| **it == **path)
-                || self.assets.iter().any(|asset| is_at_or_below(&path, asset));
-            let kind = bun_sys::exists_at_type(bun_sys::Fd::cwd(), &path);
-            if is_present || kind.is_err() {
-                continue;
-            }
-            let is_eligible =
-                is_installed_package_file(&path) || is_application_file_under(farthest, &path);
-            if !is_eligible || !self.embed_eligible_file(folder, &path, false) {
-                let mut files = self.files_for_file_system.lock();
-                files.take_out(|it| it.len() < path.len() && embedded.contains(it));
-                return;
-            }
-            let found = embedded.iter().rfind(|it| it.len() < path.len());
-            added.extend(found.map(|found| (path.to_vec(), found.to_vec())));
-        }
-    }
-
-    /// A search may start in any folder of a package, as in `find(path.join(__dirname, "esm"))`. So each `package.json` below one of a package that is embedded is embedded too, whether or not code lies beside it. Another package in a `node_modules` below has its own.
-    fn fill_gaps_in_packages(&self, added: &mut Vec<(Vec<u8>, Vec<u8>)>) {
-        let files = self.files_for_file_system.lock();
-        let of_packages = files
-            .embedded_manifests
-            .iter()
-            .filter(|it| is_installed_package_file(it));
-        let mut embedded: Vec<Box<[u8]>> = of_packages.cloned().collect();
-        drop(files);
-        // The farthest first, so that a folder is listed once.
-        embedded.sort_unstable_by_key(|it| it.len());
-        let mut listed: Vec<&[u8]> = Vec::new();
-        for manifest in &embedded {
-            let Some(folder) = bun_paths::dirname(manifest) else {
-                continue;
-            };
-            // The walk below a folder stops at a `node_modules`, so a package in there is walked for itself.
-            let is_listed = |above: &&[u8]| {
-                find_package_root(above) == find_package_root(folder)
-                    && is_at_or_below(folder, above)
-            };
-            if listed.iter().any(is_listed) {
-                continue;
-            }
-            listed.push(folder);
-            for path in list_files_below(folder) {
-                let is_new = is_package_json(&path) && !embedded.iter().any(|it| **it == *path);
-                if is_new && self.embed_eligible_file(manifest, &path, false) {
-                    added.push((path, manifest.to_vec()));
-                }
-            }
-        }
     }
 
     fn is_found_by_pattern(&self, source_path: &[u8]) -> bool {
@@ -655,12 +562,10 @@ impl BundlerServices {
     pub(crate) fn take_files_for_file_system(&self) -> FilesForFileSystem {
         let mut files = core::mem::take(&mut *self.files_for_file_system.lock());
         let (found, seen) = (&mut files.data_found_by_patterns, &mut files.code_seen);
-        let (embedded, asked_about) = (&mut files.implicitly_embedded, &mut files.asked_about);
-        for paths in [found, seen, &mut *embedded, &mut *asked_about] {
+        for paths in [found, seen, &mut files.implicitly_embedded] {
             paths.sort_unstable();
             paths.dedup();
         }
-        asked_about.retain(|path| embedded.binary_search(path).is_err());
         let key = |kept: &(Box<[u8]>, Msg)| {
             let place = kept.1.data.location.as_ref();
             let place = place.map(|it| (it.file.clone(), it.line, it.column));
@@ -690,40 +595,21 @@ pub struct FilesForFileSystem {
     pub code_seen: Vec<Box<[u8]>>,
     /// `SourceProvider::embed_file_implicitly`.
     pub implicitly_embedded: Vec<Box<[u8]>>,
-    /// Those that the program only asks about. None is in `implicitly_embedded`.
-    pub asked_about: Vec<Box<[u8]>>,
-    /// What both lists hold, and each `package.json` of the first.
+    /// What that list holds, and each `package.json` of it.
     embedded_index: FxHashSet<Box<[u8]>>,
-    asked_about_index: FxHashSet<Box<[u8]>>,
     embedded_manifests: Vec<Box<[u8]>>,
-    /// `SourceProvider::note_reads_of_unknown_paths`.
-    reads_unknown_paths: bool,
     /// A data file's path and the warning if `node:fs` can't find it. Sorted, without duplicates.
     pub warnings_if_not_embedded: Vec<(Box<[u8]>, Msg)>,
 }
 
 impl FilesForFileSystem {
-    fn is_embedded(&self, path: &[u8], is_query: bool) -> bool {
-        self.embedded_index.contains(path) || is_query && self.asked_about_index.contains(path)
-    }
-
-    fn embed(&mut self, path: &[u8], is_query: bool) {
-        let (paths, index) = match is_query {
-            true => (&mut self.asked_about, &mut self.asked_about_index),
-            false => (&mut self.implicitly_embedded, &mut self.embedded_index),
-        };
-        if index.insert(path.into()) {
-            paths.push(path.into());
-            if !is_query && is_package_json(path) {
+    fn embed(&mut self, path: &[u8]) {
+        if self.embedded_index.insert(path.into()) {
+            self.implicitly_embedded.push(path.into());
+            if is_package_json(path) {
                 self.embedded_manifests.push(path.into());
             }
         }
-    }
-
-    fn take_out(&mut self, is_out: impl Fn(&Box<[u8]>) -> bool) {
-        self.implicitly_embedded.retain(|it| !is_out(it));
-        self.embedded_index.retain(|it| !is_out(it));
-        self.embedded_manifests.retain(|it| !is_out(it));
     }
 }
 
@@ -1054,60 +940,19 @@ impl SourceProvider for BundlerServices {
             && kind().is_ok()
     }
 
-    fn is_searched_for(&self, source_path: &[u8]) -> bool {
-        is_package_json(source_path)
-    }
-
-    fn is_embedded_implicitly(&self, source_path: &[u8], is_query: bool) -> bool {
+    fn is_embedded_implicitly(&self, source_path: &[u8]) -> bool {
         let source_path = &*bun_paths::to_native(source_path);
         let files = self.files_for_file_system.lock();
-        files.is_embedded(source_path, is_query)
+        files.embedded_index.contains(source_path)
     }
 
     fn list_files_embedded_implicitly(&self) -> Vec<Vec<u8>> {
         let files = self.files_for_file_system.lock();
-        let embedded = files.implicitly_embedded.iter().chain(&files.asked_about);
+        let embedded = files.implicitly_embedded.iter();
         let mut paths: Vec<Vec<u8>> = embedded.map(|it| it.to_vec()).collect();
         paths.sort_unstable();
         paths.dedup();
         paths
-    }
-
-    fn fill_package_json_gaps(&self, module_paths: &[&[u8]]) -> Vec<(Vec<u8>, Vec<u8>)> {
-        let has_any = !(self.files_for_file_system.lock().embedded_manifests).is_empty();
-        let (mut added, mut closed) = (Vec::new(), FxHashSet::default());
-        let mut asked: FxHashSet<Vec<u8>> = FxHashSet::default();
-        for path in module_paths.iter().filter(|_| has_any) {
-            let path = bun_paths::to_native(path);
-            // Whatever is added has an embedded `package.json` above it, so a folder that had none above it still has none.
-            if let Some(folder) = bun_paths::dirname(&path).filter(|it| !asked.contains(*it)) {
-                asked.insert(folder.to_vec());
-                if !closed.contains(folder) {
-                    self.fill_gaps_above(folder, &mut closed, &mut added);
-                }
-            }
-        }
-        self.fill_gaps_in_packages(&mut added);
-        added
-    }
-
-    fn embed_package_json_files(&self, module_path: &[u8]) -> Vec<Vec<u8>> {
-        let mut added = Vec::new();
-        let mut folder =
-            bun_paths::dirname(module_path).filter(|_| is_installed_package_file(module_path));
-        while let Some(current) = folder.filter(|it| bun_paths::basename(it) != b"node_modules") {
-            let path = in_folder(current, b"package.json");
-            let is_new = !self.is_embedded_implicitly(&path, false);
-            if is_new && self.embed_file_implicitly(b"", module_path, &path, false) {
-                added.push(path.to_vec());
-            }
-            folder = bun_paths::dirname(current).filter(|above| above.len() < current.len());
-        }
-        added
-    }
-
-    fn note_reads_of_unknown_paths(&self) {
-        self.files_for_file_system.lock().reads_unknown_paths = true;
     }
 
     fn embed_file_implicitly(
@@ -1115,12 +960,11 @@ impl SourceProvider for BundlerServices {
         entry_path: &[u8],
         module_path: &[u8],
         source_path: &[u8],
-        is_query: bool,
     ) -> bool {
         let entry = &*bun_paths::to_native(entry_path);
         let source = &*bun_paths::to_native(source_path);
         (is_installed_package_file(source) || is_nearest_package_json(entry, source))
-            && self.embed_eligible_file(module_path, source_path, is_query)
+            && self.embed_eligible_file(module_path, source_path)
     }
 
     fn read_web_assembly(&self, source_path: &[u8]) -> Option<Vec<u8>> {
@@ -1135,8 +979,9 @@ impl SourceProvider for BundlerServices {
     fn embed_named_file(&self, module_path: &[u8], source_path: &[u8]) -> bool {
         let source = &*bun_paths::to_native(source_path);
         is_installed_package_file(source)
+            && !is_package_json(source)
             && !is_native_program(source)
-            && self.embed_eligible_file(module_path, source_path, false)
+            && self.embed_eligible_file(module_path, source_path)
     }
 
     fn list_files_to_embed(&self, folder: &[u8], reaches_below: bool) -> Vec<Vec<u8>> {

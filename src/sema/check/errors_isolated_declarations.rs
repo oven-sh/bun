@@ -15,6 +15,7 @@ use super::sink::held;
 use super::*;
 use crate::bind::{Decl, MemberOwner, Parent, PatParent};
 use crate::util::SharedSort;
+use bun_core::strings;
 use smallvec::SmallVec;
 use std::ops::ControlFlow;
 
@@ -983,14 +984,122 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// Where the first syntax error that starts between `from` and `to` starts.
+    fn iso_first_syntax_error(&mut self, file: FileId, from: u32, to: u32) -> Option<u32> {
+        if self.syntax_errors.as_ref().is_none_or(|it| it.0 != file) {
+            let mut starts: Vec<u32> = (self.hir(file).diagnostics.iter())
+                .filter(|it| it.kind == hir::DiagnosticKind::Parse)
+                .map(|it| it.start)
+                .collect();
+            starts.shared_sort_unstable();
+            self.syntax_errors = Some((file, starts));
+        }
+        let (_, starts) = self.syntax_errors.as_ref()?;
+        let first = starts.get(starts.partition_point(|&start| start < from));
+        first.copied().filter(|&start| start <= to)
+    }
+
+    /// `prop.Flags&NodeFlagsThisNodeHasError != 0`: an accessor or a method that ends in its parameter list.
+    #[cold]
+    fn iso_has_error_at_end(&mut self, file: FileId, p: PropId) -> bool {
+        let hir = self.hir(file);
+        let end = hir[p].end;
+        if !matches!(
+            hir[p].kind,
+            PropKind::Getter | PropKind::Setter | PropKind::Method
+        ) {
+            return false;
+        }
+        let Some(func) = hir.function_of(hir.node(p)).some() else {
+            return false;
+        };
+        if !matches!(hir[func].body, FnBody::None)
+            || hir[func].ret.is_some()
+            || hir.text[..end as usize].ends_with(b")")
+        {
+            return false;
+        }
+        // `canParseSemicolon`. At another token there is a missing body, which is the node that is marked.
+        let next = self.skip_trivia_from(file, end);
+        let can_parse_semicolon = matches!(hir.text.get(next as usize), None | Some(b';' | b'}'))
+            || strings::contains_char(&hir.text[end as usize..next as usize], b'\n');
+        can_parse_semicolon && self.iso_first_syntax_error(file, next, next).is_some()
+    }
+
+    /// `prop.Name().Flags&NodeFlagsThisNodeHasError != 0`. The parser marks the node that it finishes next after a syntax
+    /// error. `previous` is the property in front of `p` in `literal`.
+    #[cold]
+    fn iso_has_error_in_name(
+        &mut self,
+        file: FileId,
+        literal: ExprId,
+        previous: Option<PropId>,
+        p: PropId,
+    ) -> bool {
+        let hir = self.hir(file);
+        let (text, prop) = (&hir.text[..], &hir[p]);
+        let name = self.skip_trivia_from(file, prop.pos);
+        // The expression in a computed name is a node. The name is marked if the `]` is missing.
+        if text.get(name as usize) == Some(&b'[') {
+            let value = hir
+                .exprs
+                .get(prop.value.idx())
+                .map_or(prop.end, |it| it.pos);
+            return self
+                .iso_first_syntax_error(file, name + 1, value)
+                .is_some_and(|at| {
+                    let before = self.end_of_token_before(file, at) as usize;
+                    let last = text[..before].last();
+                    last.is_some_and(|it| {
+                        it.is_ascii_alphanumeric() || matches!(it, b'\'' | b'"' | b'`' | b'.')
+                    })
+                });
+        }
+        // A modifier and a `*` are nodes.
+        let is_accessor = matches!(prop.kind, PropKind::Getter | PropKind::Setter);
+        if !is_accessor && prop.start < prop.pos {
+            return false;
+        }
+        let from = match previous {
+            Some(previous) => {
+                let delimiter = self.skip_trivia_from(file, hir[previous].end);
+                delimiter + u32::from(text.get(delimiter as usize) == Some(&b','))
+            }
+            None => {
+                let mut from = hir[literal].pos;
+                loop {
+                    let before = self.end_of_token_before(file, from) as usize;
+                    match before.checked_sub(1).map(|it| (it, text[it])) {
+                        Some((open, b'(' | b'[' | b'{')) => from = open as u32,
+                        _ => break from,
+                    }
+                }
+            }
+        };
+        self.iso_first_syntax_error(file, from, name).is_some()
+    }
+
     /// `typeFromObjectLiteral`, `canGetTypeFromObjectLiteral`
     fn iso_pseudo_of_object(&mut self, file: FileId, e: ExprId, props: Span<PropId>) -> Pseudo {
         let hir = self.hir(file);
         let mut errors = Vec::new();
+        let mut previous = None;
         for p in props.iter() {
             let prop = &hir[p];
+            let before = previous.replace(p);
             match (prop.kind, prop.key) {
-                (PropKind::Shorthand | PropKind::Spread, _) | (_, PropKey::Private(_)) => {
+                (PropKind::Shorthand | PropKind::Spread, _) => errors.push(hir.node(p)),
+                _ if hir.has_parse_diagnostics && self.iso_has_error_at_end(file, p) => {
+                    errors.push(hir.node(p))
+                }
+                _ if hir.has_parse_diagnostics
+                    && self.iso_has_error_in_name(file, e, before, p) =>
+                {
+                    errors.push(hir.node(p).with(Part::Name))
+                }
+                (_, PropKey::Private(_)) => errors.push(hir.node(p)),
+                // A private name outside a class doesn't declare anything.
+                (_, PropKey::None) if hir.text.get(prop.pos as usize) == Some(&b'#') => {
                     errors.push(hir.node(p))
                 }
                 (_, PropKey::Computed(name))
@@ -1510,7 +1619,11 @@ impl<'p, 's> Checker<'p, 's> {
                     return None;
                 };
                 self.report_discarded_errors_of(file, e);
-                let ty = self.type_of_expr(file, e);
+                // A message of the check that's in progress prints this type.
+                let ty = match self.is_in_flight(Query::Expr(file, e)) {
+                    true => self.check_expression_uncached(file, e, CheckMode::TYPE_ONLY),
+                    false => self.type_of_expr(file, e),
+                };
                 let ty = self.regular(ty);
                 self.get_widened_type(ty)
             }
@@ -1595,6 +1708,42 @@ impl<'p, 's> Checker<'p, 's> {
                 .map(|p| self.iso_declaration_count(p))
                 .sum(),
             PropSource::Type(_) => 0,
+        }
+    }
+
+    /// `iso_declaration_count`, where an object literal of `file` may assign the name more than once. `counts` has what each
+    /// literal assigns.
+    fn iso_declaration_count_with_repeated(
+        &mut self,
+        prop: &Prop,
+        file: FileId,
+        counts: &mut FxHashMap<ExprId, FxHashMap<Atom, usize>>,
+    ) -> usize {
+        match &prop.source {
+            &PropSource::Literal(of, p)
+                if of == file && self.hir(file)[p].kind == PropKind::Init =>
+            {
+                let literal = self.bound(file).prop_owner[p.idx()];
+                let hir = self.hir(file);
+                let assigned = counts.entry(literal).or_insert_with(|| {
+                    let mut assigned = FxHashMap::default();
+                    if let ExprKind::Object(written) = hir[literal].kind {
+                        for p in written.iter().filter(|&p| hir[p].kind == PropKind::Init) {
+                            if let Some(name) = self.member_name(file, hir[p].key) {
+                                *assigned.entry(name).or_default() += 1;
+                            }
+                        }
+                    }
+                    assigned
+                });
+                assigned.get(&prop.name).copied().unwrap_or(1)
+            }
+            PropSource::Copy(_, of, _)
+            | PropSource::ReverseMapped(_, of)
+            | PropSource::Intersected(_, of) => (of.iter())
+                .map(|p| self.iso_declaration_count_with_repeated(p, file, counts))
+                .sum(),
+            _ => self.iso_declaration_count(prop),
         }
     }
 
@@ -1818,6 +1967,11 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> bool {
         let file = tx.file;
         let hir = self.hir(file);
+        // `getPropertiesOfType`. A literal has a primitive type if the one around it assigns its name again.
+        let ty = match self.flags(ty) & tf::PRIMITIVE != 0 {
+            true => self.apparent_type(ty),
+            false => ty,
+        };
         let (props, mapper): (&[Prop], MapperId) = match self.members(ty) {
             Some(members) => (&members.shape().props[..], members.mapper),
             None => (&[], MapperId::IDENTITY),
@@ -1827,8 +1981,21 @@ impl<'p, 's> Checker<'p, 's> {
         for prop in props {
             declared += self.iso_declaration_count(prop);
         }
-        if elements.len() != declared {
-            return false;
+        let owners = &self.bound(file).prop_owner;
+        let literal = elements.first().map(|it| owners[it.prop.idx()]);
+        let is_of_another = |prop: &Prop| match prop.source {
+            PropSource::Literal(f, p) => f == file && Some(owners[p.idx()]) != literal,
+            _ => false,
+        };
+        if elements.len() != declared || props.iter().any(is_of_another) {
+            let mut counts = FxHashMap::default();
+            declared = 0;
+            for prop in props {
+                declared += self.iso_declaration_count_with_repeated(prop, file, &mut counts);
+            }
+            if elements.len() != declared {
+                return false;
+            }
         }
         let silent = EquivalenceOptions {
             is_optional_annotated: false,

@@ -527,7 +527,7 @@ impl Checker<'_, '_> {
         let ty = self.jsx_effective_first_argument(file, e, signature);
         // Cacheable only if computed from the cached signature.
         if self.p.calls.get(&self.task, &(file, e)) == Some(resolved) {
-            (self.p.jsx_attributes_types).insert(&self.task, (file, j), ty);
+            (self.p.jsx_attributes_types).insert(&mut self.task, (file, j), ty);
         }
         Some(ty)
     }

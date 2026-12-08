@@ -1780,10 +1780,7 @@ pub mod bv2_impl {
             ct.options.conditions = options::ESMConditions::init(
                 Target::Browser.default_conditions(),
                 false,
-                &options::ESMConditions::for_other_graph(
-                    &ct.options.custom_conditions,
-                    this_transpiler.options.target,
-                ),
+                &options::ESMConditions::for_other_graph(&ct.options.custom_conditions),
             )?;
 
             // We need to make sure it has [hash] in the names so we don't get conflicts.

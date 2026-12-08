@@ -446,7 +446,10 @@ impl DispatchedRequest<'_> {
             js_request: jsc::Strong::create(self.to_js(), global),
             request: bun_ptr::BackRef::new(&self),
             ctx,
-            response: resp,
+            // SAFETY: `defer_request` checked that `resp` is open. While this `SavedRequest` is queued, the context
+            // drops it through `deferred_request` when the response aborts or ends. Code that removes it from the
+            // list uses the response only within the same tick.
+            response: unsafe { uws::StoredResponse::new(resp) },
         }
     }
 }
@@ -629,9 +632,6 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
     /// Invoke the user's route handler for a
     /// request that was deferred (bake bundle-then-serve flow).
-    ///
-    /// # Safety
-    /// `resp` must be the live response handle for the request being resumed.
     fn on_saved_request<const ARG_COUNT: usize>(
         &self,
         req: SavedRequestUnion<'_>,
@@ -706,7 +706,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     pub(crate) fn on_node_http_request(
         &self,
         req: &uws_sys::Request,
-        resp: &mut uws_sys::NewAppResponse<SSL>,
+        resp: &uws_sys::NewAppResponse<SSL>,
     ) {
         use bun_http_jsc::method_jsc::MethodJsc as _;
         use node_http_response::Flags as NhrFlags;
@@ -770,7 +770,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 callback,
                 method_string,
                 req,
-                std::ptr::from_mut::<uws_sys::NewAppResponse<SSL>>(resp).cast(),
+                std::ptr::from_ref(resp).cast_mut().cast(),
                 &mut node_http_response,
             )
         })
@@ -1715,7 +1715,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         route_list_value
     }
 
-    fn on_404(&self, _req: &uws_sys::Request, resp: &mut uws_sys::NewAppResponse<SSL>) {
+    fn on_404(&self, _req: &uws_sys::Request, resp: &uws_sys::NewAppResponse<SSL>) {
         resp.write_status(b"404 Not Found");
         resp.end(b"", false);
     }
@@ -2850,7 +2850,7 @@ pub(crate) struct SavedRequest {
     /// What `js_request` wraps.
     pub(crate) request: bun_ptr::BackRef<crate::webcore::Request>,
     pub(crate) ctx: any_request_context::AnyRequestContextRef,
-    pub(crate) response: uws::AnyResponse,
+    pub(crate) response: uws::StoredResponse,
 }
 
 #[derive(Clone, Copy)]

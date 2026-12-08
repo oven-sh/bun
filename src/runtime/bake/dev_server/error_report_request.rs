@@ -47,11 +47,7 @@ impl BodyReaderHandler for ErrorReportRequest {
 }
 
 impl ErrorReportRequest {
-    pub(crate) fn run<const SSL: bool>(
-        dev: &mut DevServer,
-        _req: &Request,
-        resp: &mut Response<SSL>,
-    ) {
+    pub(crate) fn run<const SSL: bool>(dev: &mut DevServer, _req: &Request, resp: &Response<SSL>) {
         let dev = PendingRequest::new(bun_ptr::BackRef::new(dev));
         uws::BodyReaderMixin::read_body(ErrorReportRequest { dev }, resp);
     }

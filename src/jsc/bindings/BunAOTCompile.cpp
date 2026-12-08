@@ -169,10 +169,10 @@ extern "C" void Bun__AOT__relocateImage(uint8_t* image, size_t size, uint64_t ad
     JSC::AOT::relocateImage({ image, size }, address);
 }
 
-extern "C" uint32_t Bun__AOT__readStoredStrings(const uint8_t* file, size_t size, uint8_t form, void* stored, void (*take)(void* stored, const uint8_t* strings, size_t sizeOfStrings, const uint8_t* report, size_t sizeOfReport))
+extern "C" uint32_t Bun__AOT__readStoredStrings(const uint8_t* file, size_t size, uint8_t form, void* stored, void (*take)(void* stored, BunAOTBytes strings, BunAOTBytes report))
 {
     JSC::AOT::StoredStrings read = JSC::AOT::readStoredStrings({ file, size }, static_cast<JSC::AOT::StoredStringsForm>(form));
-    take(stored, read.strings.span().data(), read.strings.size(), read.report.span().data(), read.report.size());
+    take(stored, { read.strings.span().data(), read.strings.size() }, { read.report.span().data(), read.report.size() });
     return static_cast<uint32_t>(read.verdict);
 }
 

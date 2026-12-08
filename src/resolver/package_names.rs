@@ -609,7 +609,7 @@ impl Resolver<'_> {
             .iter()
             .filter_map(|&place| {
                 let directory = self.read_dir_info_ignore_error(place.source_path)?;
-                Some((place, self.enclosing_tsconfig_json(&directory)?))
+                Some((place, self.enclosing_tsconfig_json(directory)?))
             })
             .collect();
         let mut aliases: Vec<PathAlias> = Vec::new();

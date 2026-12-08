@@ -110,14 +110,14 @@ impl DeferredRequest {
 
 impl Handler {
     /// Dropping `self` completes the request, so the caller responds first.
-    pub(super) fn detach_response_for_error_page(&self) -> Option<AnyResponse> {
+    pub(super) fn detach_response_for_error_page(&self) -> Option<AnyResponse<'_>> {
         match self {
             Handler::Aborted => None,
             Handler::ServerHandler(saved) => {
                 saved.ctx.detach_response();
-                Some(saved.response)
+                Some(saved.response.get())
             }
-            Handler::BundledHtmlPage(ram) => Some(ram.response),
+            Handler::BundledHtmlPage(ram) => Some(ram.response.get()),
         }
     }
 
@@ -147,18 +147,18 @@ impl Handler {
                 // bundle-completion OOM cleanup), so end_without_body
                 // alone cannot close the socket; write Content-Length so the
                 // client has framing.
-                r.response.write_status(b"500 Internal Server Error");
-                r.response.write_header_int(b"Content-Length", 0);
-                r.response.end_without_body(true);
+                let response = r.response.get();
+                response.write_status(b"500 Internal Server Error");
+                response.write_header_int(b"Content-Length", 0);
+                response.end_without_body(true);
             }
             Handler::Aborted => {}
         }
     }
 }
 
-#[derive(Copy, Clone)]
 pub(crate) struct ResponseAndMethod {
-    pub response: AnyResponse,
+    pub response: uws::StoredResponse,
     pub method: Method,
 }
 

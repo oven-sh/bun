@@ -2126,7 +2126,7 @@ pub mod ffi {
     }
 
     /// A borrowed `&'a [T]` in C layout (`struct { const T* ptr; size_t len; }`)
-    /// for passing slices *into* `extern "C"` functions by value. Carries the
+    /// for slice arguments of `extern "C"` functions, in both directions. Carries the
     /// borrow's lifetime, so an import taking `FfiSlice<'_, T>` can be declared
     /// `safe fn`: the callee may read `len` elements at `ptr` for the duration
     /// of the call and nothing else.
@@ -2138,6 +2138,8 @@ pub mod ffi {
         _borrow: core::marker::PhantomData<&'a [T]>,
     }
 
+    const _: () = assert!(size_of::<FfiSlice<'_>>() == 2 * size_of::<usize>());
+
     impl<'a, T> FfiSlice<'a, T> {
         #[inline]
         pub const fn new(s: &'a [T]) -> Self {
@@ -2146,6 +2148,12 @@ pub mod ffi {
                 len: s.len(),
                 _borrow: core::marker::PhantomData,
             }
+        }
+
+        pub fn as_slice(&self) -> &'a [T] {
+            // SAFETY: `new` stores the parts of a slice. An argument from C is `(null, 0)`, or aligned, initialized and
+            // not written or freed during the call, which is the safety contract of the `extern` signature.
+            unsafe { slice(self.ptr, self.len) }
         }
     }
 

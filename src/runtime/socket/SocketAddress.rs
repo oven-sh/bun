@@ -862,21 +862,6 @@ pub(crate) extern "C" fn Bun__parseIpAddress(
     1
 }
 
-/// Replaces the octets at the start of `buffer` with their NUL-terminated text, and returns its length.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__formatIpAddress(buffer: &mut [u8; 64], is_ipv6: bool) -> usize {
-    let octets: [u8; 16] = core::array::from_fn(|i| buffer[i]);
-    let [a, b, c, d, ..] = octets;
-    let text = IpText::new(if is_ipv6 {
-        octets.into()
-    } else {
-        [a, b, c, d].into()
-    });
-    buffer[..text.len()].copy_from_slice(&text);
-    buffer[text.len()] = 0;
-    text.len()
-}
-
 /// A `%zone` is an interface name (`en0`) everywhere but Windows, where it is already the index.
 pub(crate) fn scope_index(zone: &[u8]) -> u32 {
     #[cfg(not(windows))]

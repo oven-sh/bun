@@ -1,6 +1,6 @@
 import type { Subprocess } from "bun";
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, normalizeBunSnapshot, tempDir } from "harness";
 import { rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -377,9 +377,33 @@ test.concurrent("bun bake --help", async () => {
   await using proc = spawnBake(String(dir), ["bake", "--help"]);
   const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
-  expect(stdout).toContain("bun bake [options]");
-  expect(stdout).toContain("app/pages/**/*.html");
-  expect(stdout).toContain("--check");
+  expect(normalizeBunSnapshot(stdout)).toMatchInlineSnapshot(`
+    "Bun v<bun-version>
+
+    Usage:
+      bun bake [options]
+
+    Serves the app in the working directory, with hot reloading:
+
+      app/pages/**/*.html   Pages. The path is the URL: app/pages/docs/index.html is /docs.
+      bake.config.ts        Optional. Build plugins, as Bun plugins:
+                            export default defineConfig({ plugins: [...] }), with
+                            defineConfig from "bun:bake". "bun bake" starts again when it changes.
+      app/server.ts         Optional. Its default export holds options of Bun.serve(), as
+                            for "export default" in "bun app.ts" (a Hono app works). "fetch"
+                            gets the requests that no page and no route matched.
+
+    Changes to app/server.ts and the files it imports apply without a restart.
+
+    Options:
+
+      --port <NUM>
+      --host <STR>, --hostname <STR>
+      --console # print console logs from browser
+      --no-console # don't print console logs from browser
+      --check # type check the project first, and again after each change. With errors, do not serve it
+      --no-clear-screen # do not clear the terminal on a reload"
+  `);
   expect(exitCode).toBe(0);
 });
 

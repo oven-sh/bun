@@ -280,7 +280,7 @@ fn env_is_null() -> napi_status {
 /// a Rust API that uses a never-null napi_env, use `&NapiEnv`; an entry point written in Rust takes `Option<&NapiEnv>`.
 pub(super) type napi_env = *mut NapiEnv;
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Contents are not used by any Rust code
     pub struct Ref;
 }
@@ -2169,7 +2169,7 @@ static NAPI_NODE_VERSION_GLOBAL: napi_node_version = napi_node_version {
     release: b"node\0",
 };
 
-bun_opaque::opaque_ffi! { pub struct struct_napi_async_cleanup_hook_handle__; }
+bun_opaque::opaque_handle! { pub struct struct_napi_async_cleanup_hook_handle__; }
 type napi_async_cleanup_hook_handle = *mut struct_napi_async_cleanup_hook_handle__;
 type napi_async_cleanup_hook = Option<extern "C" fn(napi_async_cleanup_hook_handle, *mut c_void)>;
 

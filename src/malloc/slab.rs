@@ -1,78 +1,46 @@
 //! Blocks of up to 16 KiB: a slice of equal blocks, with a bit for each that is set while it is live.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, AtomicUsize};
+use core::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize};
 
 use crate::arena::LIGHT_UNITS;
 use crate::cell::{Link, Plain};
-use crate::class::{self, PADDED_CLASSES, SLICE, Slab, UNIT};
+use crate::class::{self, SLICE, Slab, UNIT};
 use crate::list::List;
 use crate::page::Page;
 use crate::shard::Shard;
-use crate::{bits, os};
+use crate::{bits, cpu, os};
 
 const ALL_UNITS: u64 = bits::below(SLICE / UNIT);
 
 pub(crate) static ORDER_KEY: AtomicU64 = AtomicU64::new(0);
 
-/// Where a shard allocates the blocks of each class. The fast path's fields are arrays, which the class indexes as is.
+/// Where a shard allocates the blocks of one class.
 #[repr(C, align(64))]
-pub(crate) struct Cursors {
+pub(crate) struct Cursor {
     /// The blocks of `word` that are handed out next.
-    free: [AtomicU64; PADDED_CLASSES],
-    word: [Link<AtomicU64>; PADDED_CLASSES],
+    free: AtomicU64,
+    word: Link<AtomicU64>,
     /// The address of the first block of `word`.
-    base: [AtomicUsize; PADDED_CLASSES],
-    positions: [Position; PADDED_CLASSES],
-}
-
-pub(crate) struct Position {
+    base: AtomicUsize,
     pub(crate) page: Link<Page>,
     /// The blocks of `word` that lie in open units.
     usable: AtomicU64,
-    /// The blocks of `free` that hold zeros.
-    zeroed: AtomicU64,
     /// How many blocks were ever in `free`.
     pub(crate) offered: AtomicU64,
+    size: AtomicU32,
     /// The units of the page that are allocated from. Fewer units touched is less memory resident.
     open: AtomicU16,
+    /// The blocks before the first unit that is not open.
+    before_closed: AtomicU16,
     /// The blocks from this index on hold zeros.
     untouched: AtomicU16,
+    /// The blocks of `free` from this bit on hold zeros.
+    zeroed: AtomicU8,
     next_word: AtomicU8,
     /// New pages since the cursor last had none.
     pub(crate) pages_added: AtomicU8,
-    /// The page was on a list of this shard.
-    pub(crate) is_reusing: AtomicBool,
 }
-
-#[derive(Clone, Copy)]
-pub(crate) struct Cursor<'a> {
-    free: &'a AtomicU64,
-    word: &'a Link<AtomicU64>,
-    base: &'a AtomicUsize,
-    size: usize,
-    position: &'a Position,
-}
-
-impl core::ops::Deref for Cursor<'_> {
-    type Target = Position;
-    #[inline(always)]
-    fn deref(&self) -> &Position {
-        self.position
-    }
-}
-
-impl Cursors {
-    #[inline(always)]
-    pub(crate) fn of(&self, class: usize) -> Cursor<'_> {
-        Cursor {
-            free: &self.free[class],
-            word: &self.word[class],
-            base: &self.base[class],
-            size: class::BLOCK_SIZES[class],
-            position: &self.positions[class],
-        }
-    }
-}
+const _: () = assert!(size_of::<Cursor>() == 64);
 
 #[inline(always)]
 pub(crate) fn index_of(slab: Slab, address: usize) -> Option<u16> {
@@ -82,7 +50,7 @@ pub(crate) fn index_of(slab: Slab, address: usize) -> Option<u16> {
 /// How many of `blocks` have to be free to be worth looking for.
 #[inline(always)]
 pub(crate) fn worthwhile(blocks: usize) -> usize {
-    (blocks / 32).max(1)
+    (blocks / 64).max(1)
 }
 
 /// The blocks that overlap the units `start..end`.
@@ -118,10 +86,10 @@ pub(crate) fn idle_units(page: &Page, slab: Slab) -> u64 {
     resident.filter(is_idle).map(|unit| 1 << unit).sum()
 }
 
-impl Cursor<'_> {
+impl Cursor {
     /// The address of a block, and whether it holds zeros.
     #[inline(always)]
-    pub(crate) fn pop<const ZERO: bool>(self) -> Option<(usize, bool)> {
+    pub(crate) fn pop<const ZERO: bool>(&self) -> Option<(usize, bool)> {
         let free = self.free.get();
         let mut index = bits::first(free)?;
         let word = self.word.get_relaxed()?;
@@ -132,41 +100,50 @@ impl Cursor<'_> {
             index = ((free.rotate_right(turn).trailing_zeros() + turn) % 64) as usize;
             rest = free ^ (1 << index);
         }
+        // The store between them keeps the load and the store of `word` two instructions: see `cpu::in_register`.
+        let live = word.get();
         self.free.set(rest);
-        word.set(word.get() | (free ^ rest));
-        let is_zero = ZERO && self.zeroed.get() & (free ^ rest) != 0;
-        let offset = index.wrapping_mul(self.size);
-        Some((base.wrapping_add(offset), is_zero))
+        word.set(live | (1 << index));
+        let is_zero = ZERO && index >= self.zeroed.get().into();
+        let address = base.wrapping_add(index.wrapping_mul(self.size.get() as usize));
+        cpu::will_write(address);
+        Some((address, is_zero))
     }
 
     #[inline(always)]
-    pub(crate) fn remaining(self) -> usize {
+    pub(crate) fn remaining(&self) -> usize {
         bits::count(self.free.get())
     }
 
     #[inline]
-    pub(crate) fn is_heavy(self) -> bool {
+    pub(crate) fn is_heavy(&self) -> bool {
         u64::from(self.open.get()) > LIGHT_UNITS
     }
 
     /// Leaves at most `count` blocks to hand out before the next refill.
     #[inline(always)]
-    pub(crate) fn limit(self, count: usize) {
+    pub(crate) fn limit(&self, count: usize) {
         let withdrawn = (0..count).fold(self.free.get(), |it, _| it & it.wrapping_sub(1));
         self.free.set(self.free.get() ^ withdrawn);
         (self.offered).set(self.offered.get() - u64::from(withdrawn.count_ones()));
     }
 
     #[inline(always)]
-    fn offer(&self, free: u64, zeroed: u64) {
+    fn offer(&self, free: u64) {
         self.free.set(free);
-        self.zeroed.set(zeroed);
+        self.zeroed.set(u8::MAX);
         (self.offered).set(self.offered.get() + u64::from(free.count_ones()));
+    }
+
+    #[inline(always)]
+    fn set_open(&self, slab: Slab, units: u16) {
+        self.open.set(units);
+        (self.before_closed).set(slab.block_at(units.trailing_ones() as usize * UNIT) as u16);
     }
 
     /// The common refills: the same word if half of it is free again, or else a later one before any closed unit.
     #[inline(always)]
-    pub(crate) fn refill_quickly(self, slab: Slab) -> bool {
+    pub(crate) fn refill_quickly(&self) -> bool {
         let (Some(page), Some(word)) = (self.page.get_relaxed(), self.word.get_relaxed()) else {
             return false;
         };
@@ -176,96 +153,98 @@ impl Cursor<'_> {
         let usable = self.usable.get();
         let free = usable & !word.get();
         if 2 * free.count_ones() >= usable.count_ones() {
-            self.offer(free, 0);
+            self.offer(free);
             return true;
         }
         let Some((_, words)) = page.countdown_and_words() else {
             return false;
         };
-        let before_closed = slab.block_at(self.open.get().trailing_ones() as usize * UNIT);
-        (self.next_word.get() as usize..before_closed.div_ceil(64)).any(|index| {
-            let usable = bits::below(before_closed - index * 64);
-            self.take_word(page, &words[index], index, usable)
-        })
+        let (mut index, end) = (self.next_word.get(), self.before_closed.get() as usize);
+        while let left @ 1.. = end.saturating_sub(index as usize * 64) {
+            if self.take_word(
+                page,
+                &words[index as usize],
+                index.into(),
+                bits::below(left),
+            ) {
+                return true;
+            }
+            index += 1;
+        }
+        false
     }
 
     #[inline(always)]
-    fn try_word(self, page: &'static Page, slab: Slab, index: usize) -> bool {
-        if page.has_remote.get() {
-            page.merge(index);
-        }
-        let word = page.word(index);
-        let first = index * 64;
-        let mut usable = bits::below(slab.count() - first);
-        if usable & !word.get() == 0 {
-            return false;
-        }
-        for closed in bits::runs((!self.open.get()).into()) {
-            let blocks = blocks_touching(slab, closed.start, closed.end);
-            usable &= !bits::range(
-                blocks.start.saturating_sub(first),
-                blocks.end.saturating_sub(first),
-            );
-        }
-        self.take_word(page, word, index, usable)
-    }
-
-    #[inline(always)]
-    fn take_word(self, page: &Page, word: &'static AtomicU64, index: usize, usable: u64) -> bool {
+    fn take_word(&self, page: &Page, word: &'static AtomicU64, index: usize, usable: u64) -> bool {
         let (free, first) = (usable & !word.get(), index * 64);
         if free == 0 {
             return false;
         }
-        self.offer(free, 0);
         let untouched = self.untouched.get() as usize;
+        self.offer(free);
         if untouched < first + 64 {
-            self.zeroed
-                .set(free & !bits::below(untouched.saturating_sub(first)));
+            self.zeroed.set(untouched.saturating_sub(first) as u8);
             (self.untouched).set(untouched.max(first + bits::width(free)) as u16);
         }
         self.usable.set(usable);
         self.word.set_relaxed(Some(word));
-        self.base.set(page.start() + first * self.size);
+        (self.base).set(page.start() + first * self.size.get() as usize);
         self.next_word.set(index as u8 + 1);
         true
     }
 
     /// Moves to the next word of the page that has free blocks.
     #[inline(always)]
-    fn advance(self, page: &'static Page, slab: Slab, has_other_page: bool) -> bool {
+    fn advance(&self, page: &'static Page, slab: Slab, has_other_page: bool) -> bool {
         let mut from = self.next_word.get() as usize;
+        if has_other_page && from * 64 >= slab.count() {
+            return false;
+        }
         loop {
             let open = u64::from(self.open.get());
-            let words = slab.block_at(bits::width(open) * UNIT).div_ceil(64);
-            if (from..words).any(|index| self.try_word(page, slab, index)) {
-                return true;
+            let end = slab.block_at(bits::width(open) * UNIT);
+            let holes = || {
+                let units = bits::runs(open ^ bits::below(bits::width(open)));
+                units.map(|it| blocks_touching(slab, it.start, it.end))
+            };
+            for index in from..end.div_ceil(64) {
+                if page.has_remote.get() {
+                    page.merge(index);
+                }
+                let first = index * 64;
+                let usable = holes().fold(bits::below(end - first), |usable, it| {
+                    usable
+                        & !bits::range(it.start.saturating_sub(first), it.end.saturating_sub(first))
+                });
+                if self.take_word(page, page.word(index), index, usable) {
+                    return true;
+                }
             }
             page.merge_all();
             if has_other_page && self.next_word.get() > 0 {
                 return false;
             }
-            let closed =
-                || bits::runs(open ^ ALL_UNITS).map(|it| blocks_touching(slab, it.start, it.end));
-            let (mut capacity, mut counted) = (slab.count(), 0);
-            for blocks in closed() {
-                capacity -= (blocks.start.max(counted)..blocks.end).len();
+            let (mut capacity, mut counted) = (end, 0);
+            for blocks in holes() {
+                capacity -= (blocks.start.max(counted)..blocks.end.min(end)).len();
                 counted = blocks.end;
             }
-            let next_closed = closed().next().and_then(|mut blocks| blocks.next());
-            let enough =
-                next_closed.map_or_else(|| worthwhile(capacity), |_| (capacity / 8).max(1));
-            if capacity >= page.count_used(words) + enough {
+            let block = self.before_closed.get() as usize;
+            let enough = match block < slab.count() {
+                true => (capacity / 8).max(1),
+                false => worthwhile(capacity),
+            };
+            if capacity >= page.count_used(end.div_ceil(64)) + enough {
                 from = 0;
                 continue;
             }
-            let Some(block) = next_closed else {
+            if block == slab.count() {
                 return false;
-            };
+            }
             let start = block * slab.size();
-            let units = bits::range(start / UNIT, (start + slab.size()).div_ceil(UNIT)) as u16;
-            self.open.set(self.open.get() | units);
-            page.resident()
-                .set(page.resident().get() | u64::from(units));
+            let units = bits::range(start / UNIT, (start + slab.size()).div_ceil(UNIT));
+            self.set_open(slab, (open | units) as u16);
+            page.resident().set(page.resident().get() | units);
             from = block / 64;
         }
     }
@@ -297,16 +276,17 @@ fn will_be_filled(slab: Slab, pages_filled: u8) -> bool {
 #[inline(never)]
 fn next_page(shard: &Shard, class: usize, slab: Slab) -> Option<()> {
     let cursor = shard.cursor(class);
+    cursor.size.set(slab.size() as u32);
     cursor.next_word.set(0);
     cursor.untouched.set(u16::MAX);
     if let Some(page) = shard.switch_page(class, [List::of_slabs(class)].into_iter(), |_| true) {
-        cursor.open.set(page.resident().get() as u16);
+        cursor.set_open(slab, page.resident().get() as u16);
         return Some(());
     }
     let filled = cursor.pages_added.get();
     let (page, contents) = shard.add_page(class, 1, 1)?;
     let is_all_open = filled >= 4 || (filled > 0 && contents.resident != 0 && !contents.is_light);
-    cursor.open.set(if is_all_open { !0 } else { 0 });
+    cursor.set_open(slab, if is_all_open { !0 } else { 0 });
     page.resident().set(match contents {
         _ if is_all_open => ALL_UNITS,
         _ if contents.resident == 0 => 0,

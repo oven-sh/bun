@@ -10,7 +10,7 @@ use crate::page::{Found, Kind, Page};
 use crate::report::{Misuse, misuse};
 use crate::shard::Shard;
 use crate::thread::Thread;
-use crate::{bits, map, orphans, os, scavenger, slab};
+use crate::{bits, cpu, map, orphans, os, scavenger, slab};
 
 /// A live block in a slab of this thread.
 pub(crate) struct Local {
@@ -55,7 +55,8 @@ impl Local {
 
     #[inline(always)]
     pub(crate) fn free(self) {
-        self.word.set(self.without_block);
+        // Not the load too: the core then takes consecutive frees to be of one word, and pays for each that is not.
+        cpu::in_register(self.word).set(self.without_block);
         let countdown = self.countdown.get().wrapping_sub(1);
         self.countdown.set(countdown);
         if countdown == 0 {
@@ -81,7 +82,7 @@ fn refile(page: &'static Page) {
     if page.list() != List::CURRENT
         && let Some(shard) = page.heap().shard(os::tls::get())
     {
-        shard.file(page);
+        shard.refile(page);
     }
 }
 
@@ -178,13 +179,20 @@ fn take_over(page: &'static Page, kind: Kind, heap: &'static Heap) -> Option<&'s
     let shard = heap.find_shard_quickly(me)?;
     let was_mine = orphans::was_left_by(page, me);
     if !was_mine {
-        let Kind::Slab(_) = kind else { return None };
+        let Kind::Slab(slab) = kind else { return None };
         let last = &shard.last_foreign[page.class()];
+        let streak = &shard.streaks[page.class()];
         if !last.is(page) {
             last.get_relaxed()
                 .inspect(|last| shard.return_borrowed(last));
             last.set_relaxed(Some(page));
-            // A second free in a row says that more will follow.
+            streak.set(0);
+            return None;
+        }
+        streak.set(streak.get().saturating_add(1));
+        // A thread that still allocates would miss the free blocks, so it takes more of a sign that the page will empty.
+        let enough = if slab.words() == 1 { 1 } else { 15 };
+        if streak.get() < enough && !orphans::was_left_for_good(page) {
             return None;
         }
     }

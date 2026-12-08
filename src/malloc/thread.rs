@@ -24,7 +24,8 @@ pub(crate) struct Thread {
     pub(crate) number: AtomicU32,
     pub(crate) park: AtomicU8,
     pub(crate) spares: Spares,
-    pub(crate) home: arena::Home,
+    /// For single slices and for runs of them, so that the two take new memory in different places.
+    pub(crate) homes: [arena::Home; 2],
     /// The classes that needed more than a light slice since the last sweep.
     pub(crate) heavy_classes: AtomicU64,
     /// Shards of heaps in which this was not the first thread to allocate. They may have been reused since.
@@ -138,7 +139,7 @@ impl Thread {
             HEAPS.put(heap);
         }
         self.spares.release_all();
-        self.home.leave();
+        self.homes.iter().for_each(arena::Home::leave);
         sweep::forget(self);
         stats::THREADS.sub(1);
         os::tls::set(&ENDED);

@@ -2,18 +2,18 @@
 
 use core::num::NonZeroUsize;
 use core::sync::atomic::Ordering::SeqCst;
-use core::sync::atomic::{AtomicU32, AtomicU64};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64};
 
 use crate::arena::{self, Contents, Span};
 use crate::cell::{Link, Plain};
-use crate::class::{self, CLASSES, HUGE, RUN_CLASSES, SLAB_CLASSES, SLABS};
+use crate::class::{self, CLASSES, HUGE, PADDED_CLASSES, RUN_CLASSES, SLAB_CLASSES, SLABS};
 use crate::heap::{Heap, MAIN};
 use crate::list::{List, Ring};
 use crate::meta::{Pool, PoolLinks, Pooled, Record};
 use crate::page::Page;
-use crate::slab::{Cursor, Cursors};
+use crate::slab::Cursor;
 use crate::thread::Thread;
-use crate::{bitmap, bits, huge, orphans, os, run, slab};
+use crate::{bitmap, bits, cpu, huge, orphans, os, run, slab};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Block {
@@ -32,7 +32,7 @@ impl Block {
 
 #[repr(C)]
 pub(crate) struct Shard {
-    cursors: Cursors,
+    cursors: [Cursor; PADDED_CLASSES],
     pub(crate) thread: Link<Thread>,
     pub(crate) heap: Link<Heap>,
     pub(crate) next_of_heap: Link<Shard>,
@@ -43,9 +43,13 @@ pub(crate) struct Shard {
     pub(crate) sample_due: AtomicU64,
     /// The classes that have a current page.
     active: AtomicU64,
+    /// The current page was on a list of this shard.
+    is_reusing: [AtomicBool; CLASSES],
     rings: [Ring; List::IN_SHARD],
     /// The last orphan of each class that the thread freed in. The record may be another page's by now.
     pub(crate) last_foreign: [Link<Page>; CLASSES],
+    /// How many frees in a row followed the first in each of those.
+    pub(crate) streaks: [AtomicU8; CLASSES],
     pub(crate) pages_created: [AtomicU32; HUGE + 1],
     pub(crate) large_bytes_allocated: [AtomicU64; RUN_CLASSES + 1],
 }
@@ -61,8 +65,8 @@ pub(crate) static SHARDS: Pool<Shard> = Pool::ZERO;
 
 impl Shard {
     #[inline(always)]
-    pub(crate) fn cursor(&self, class: usize) -> Cursor<'_> {
-        self.cursors.of(class)
+    pub(crate) fn cursor(&self, class: usize) -> &Cursor {
+        cpu::in_register(&self.cursors[class])
     }
 
     #[inline(always)]
@@ -121,11 +125,10 @@ impl Shard {
         mut lists: impl Iterator<Item = List> + Clone,
         fits: impl Fn(&'static Page) -> bool + Copy,
     ) -> Option<&'static Page> {
-        let cursor = self.cursor(class);
         if let Some(page) = self.take_current(class) {
             // Another thread may free all of a page that was filled in one go, while this one sleeps.
             let is_filled = |(list, _)| class >= SLAB_CLASSES || list == List::FULL;
-            match !cursor.is_reusing.get() && page.destination().is_some_and(is_filled) {
+            match !self.is_reusing[class].get() && page.destination().is_some_and(is_filled) {
                 true => orphans::abandon_for_now(page, os::tls::get().number.get()),
                 false => self.file(page),
             }
@@ -133,7 +136,7 @@ impl Shard {
         let first = |list| self.ring(list).first().filter(|&page| fits(page));
         let pick = || lists.clone().find_map(first);
         let own = pick().or_else(|| os::tls::get().read_inbox().then(pick)?);
-        cursor.is_reusing.set(own.is_some());
+        self.is_reusing[class].set(own.is_some());
         let page = match own {
             Some(page) => self.remove(page),
             None => self.adopt(lists.find_map(|it| orphans::hold_first(self.heap(), it, fits))?),
@@ -176,6 +179,8 @@ impl Shard {
         };
         if contents.resident == 0 && most > 1 {
             me.spares.release_all();
+            // Single slices start again from the lowest addresses, where they split the fewest runs.
+            me.homes[0].leave();
         }
         let page = self.adopt(self.create_page(class, span)?);
         let added = &self.cursor(class).pages_added;
@@ -237,10 +242,10 @@ impl Shard {
         page
     }
 
-    /// Pages that were only taken over to free in them go back to whoever allocates, except a few that may yet empty.
+    /// Pages that were only taken over to free in them go back to whoever allocates, except one that may yet empty.
     #[inline]
     pub(crate) fn return_borrowed(&self, last: &'static Page) {
-        const KEPT: usize = 4;
+        const KEPT: usize = 1;
         let is_own = self
             .thread
             .get_relaxed()
@@ -258,7 +263,30 @@ impl Shard {
                 .filter(|it| it.is_borrowed.get())
                 .or(Some(last)),
         };
-        surplus.inspect(|page| orphans::abandon(self.remove(page)));
+        surplus.inspect(|page| orphans::abandon_for_good(self.remove(page)));
+    }
+
+    #[inline(always)]
+    fn put(&self, page: &'static Page, list: List, countdown: usize) {
+        page.countdown().set(countdown as u64);
+        page.is_swept.set(false);
+        if list != page.list() {
+            self.unlink(page);
+            self.ring(list).push(page);
+            page.set_list(list);
+        }
+    }
+
+    /// Like `file`, but a full slab whose countdown ended need not be counted.
+    #[inline(always)]
+    pub(crate) fn refile(&self, page: &'static Page) {
+        match SLABS.get(page.class()) {
+            Some(slab) if page.list() == List::FULL && !page.has_remote.get() => {
+                let used = slab.count() - slab::worthwhile(slab.count());
+                self.put(page, List::of_slabs(page.class()), used);
+            }
+            _ => self.file(page),
+        }
     }
 
     /// Puts a page that is not current where it belongs now.
@@ -270,13 +298,7 @@ impl Shard {
                 self.remove(page).release_if_empty();
                 return;
             };
-            page.countdown().set(countdown as u64);
-            page.is_swept.set(false);
-            if list != page.list() {
-                self.unlink(page);
-                self.ring(list).push(page);
-                page.set_list(list);
-            }
+            self.put(page, list, countdown);
             if !is_shared {
                 return;
             }

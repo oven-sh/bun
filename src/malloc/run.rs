@@ -4,7 +4,7 @@ use core::sync::atomic::AtomicU64;
 
 use crate::arena::Contents;
 use crate::cell::Plain;
-use crate::class::{SLAB_CLASSES, SLICE, SLICE_SHIFT, unit_shift};
+use crate::class::{SLAB_CLASSES, SLICE_SHIFT, unit_shift};
 use crate::list::List;
 use crate::page::{Found, Page};
 use crate::shard::{Block, Shard};
@@ -138,9 +138,6 @@ impl Runs {
             unit << self.shift(),
         );
         let address = self.page.start() + offset;
-        if offset >= SLICE {
-            map::find(address)?.slices.set((offset / SLICE) as u8);
-        }
         let nonzero = words[NONZERO].get();
         words[STARTS].set(starts | first);
         words[CONTINUES].set(continues | (mask ^ first));
@@ -246,6 +243,10 @@ fn next_page(shard: &Shard, class: usize, length: usize) -> Option<()> {
     let least = length.div_ceil(per_slice);
     let growth = shard.cursor(class).pages_added.get().min(4);
     let (page, contents) = shard.add_page(class, least, (least << growth).min(64 / per_slice))?;
+    let records = map::records(page.start(), page.slices.get().into());
+    for (back, record) in records.enumerate().skip(1) {
+        record.slices.set(back as u8);
+    }
     let spread = |slices| -> u64 {
         let runs = bits::runs(slices & bits::below(page.slices.get().into()));
         runs.map(|it| bits::range(it.start * per_slice, it.end * per_slice))

@@ -65,6 +65,14 @@ pub(crate) fn abandon(page: &'static Page) {
     abandon_for_now(page, 0);
 }
 
+/// In place of a thread's number.
+const FOR_GOOD: u32 = u32::MAX;
+
+/// For a page of a thread that ends, or one that was only borrowed.
+pub(crate) fn abandon_for_good(page: &'static Page) {
+    abandon_for_now(page, FOR_GOOD);
+}
+
 /// The thread with that number takes the page back if it frees in it.
 pub(crate) fn abandon_for_now(page: &'static Page, thread_number: u32) {
     let heap = page.heap();
@@ -98,6 +106,11 @@ pub(crate) fn abandon_for_now(page: &'static Page, thread_number: u32) {
 #[inline]
 pub(crate) fn was_left_by(page: &Page, thread: &Thread) -> bool {
     page.countdown().get() == thread.number.get().into()
+}
+
+#[inline]
+pub(crate) fn was_left_for_good(page: &Page) -> bool {
+    page.countdown().get() == FOR_GOOD.into()
 }
 
 /// Gets hold of the page if it is an orphan of `heap`. It need not be the page that the caller last saw there.

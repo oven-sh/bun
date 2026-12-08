@@ -142,7 +142,7 @@ impl Heap {
         if !(shard.heap.is(self) && shard.thread.is(thread)) {
             return;
         }
-        thread.detach(shard, &orphans::abandon);
+        thread.detach(shard, &orphans::abandon_for_good);
         let mut link = &self.others;
         while let Some(other) = link.get() {
             if ptr::eq(other, shard) {

@@ -100,7 +100,7 @@ fn shard_of_started_thread(heap: &'static Heap) -> Option<&'static Shard> {
 }
 
 #[inline(always)]
-fn pop<const ZERO: bool>(cursor: Cursor<'_>, size: usize) -> Option<*mut c_void> {
+fn pop<const ZERO: bool>(cursor: &Cursor, size: usize) -> Option<*mut c_void> {
     let (address, is_zero) = cursor.pop::<ZERO>()?;
     if ZERO && !is_zero {
         // SAFETY: the block was just allocated, for at least `size` bytes.
@@ -123,9 +123,10 @@ pub(crate) fn allocate<const ZERO: bool>(heap: Target, size: usize, align: usize
         && let Some(class) = class::slab_class(class::round_up(size, align))
         && let Some(shard) = shard_quickly(heap)
     {
-        return pop::<ZERO>(shard.cursor(class), size).unwrap_or_else(|| {
+        let cursor = shard.cursor(class);
+        return pop::<ZERO>(cursor, size).unwrap_or_else(|| {
             core::hint::cold_path();
-            allocate_again::<ZERO>(size, class, shard, align)
+            allocate_again::<ZERO>(size, heap, cursor, align)
         });
     }
     core::hint::cold_path();
@@ -135,19 +136,18 @@ pub(crate) fn allocate<const ZERO: bool>(heap: Target, size: usize, align: usize
 #[inline(never)]
 fn allocate_again<const ZERO: bool>(
     size: usize,
-    class: usize,
-    shard: &Shard,
+    heap: Target,
+    cursor: &Cursor,
     align: usize,
 ) -> *mut c_void {
     if sample::RATE.get() == 0
         && !os::tls::get().inbox.is_pressing()
-        && let Some(&slab) = SLABS.get(class)
-        && shard.cursor(class).refill_quickly(slab)
-        && let Some(block) = pop::<ZERO>(shard.cursor(class), size)
+        && cursor.refill_quickly()
+        && let Some(block) = pop::<ZERO>(cursor, size)
     {
         return block;
     }
-    allocate_slowly(size, ZERO, shard.heap.get_relaxed(), align)
+    allocate_slowly(size, ZERO, heap, align)
 }
 
 #[inline(never)]

@@ -17,7 +17,7 @@ const SAMPLE: usize = 5;
 const GUARDED: u64 = 1;
 
 const MAX_SIZE: usize = arena::ADDRESS_LIMIT / 2;
-const COLOR: usize = 128;
+const COLOR: usize = 1024;
 
 pub(crate) fn address(page: &Page) -> usize {
     page.start() + page.word(OFFSET).get() as u16 as usize

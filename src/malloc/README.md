@@ -73,8 +73,8 @@ Records live in memory that is never unmapped and never reused for another type 
 an atomic (`cell.rs`). So a record is a plain `&'static`, and a race or a stale reference is not undefined behavior. `lib.rs`
 marks the modules that cannot have `unsafe`. A logic error in them can still hand out a block twice.
 
-What is left is system calls (`os/`), the C interface (`capi.rs`, `global.rs`), touching a block's bytes (`block.rs`), and
-the places that give memory away.
+What is left is system calls (`os/`), the C interface (`capi.rs`, `global.rs`), touching a block's bytes (`block.rs`), two
+hints to the processor (`cpu.rs`), and the places that give memory away.
 
 ## Hardening
 

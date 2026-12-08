@@ -16,6 +16,7 @@ mod capi;
 mod cell;
 #[forbid(unsafe_code)]
 mod class;
+mod cpu;
 #[forbid(unsafe_code)]
 mod free;
 mod global;

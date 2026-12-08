@@ -84,24 +84,15 @@ pub(crate) static SLABS: [Slab; SLAB_CLASSES] = {
     slabs
 };
 
-/// `Slab::size`, as an operand of the fast path's multiplication.
-pub(crate) static BLOCK_SIZES: [usize; PADDED_CLASSES] = {
-    let (mut sizes, mut class) = ([0; PADDED_CLASSES], 0);
-    while class < SLAB_CLASSES {
-        sizes[class] = SLABS[class].size();
-        class += 1;
-    }
-    sizes
-};
-
-static CLASS_OF_WORDS: [u8; MAX_SLAB_BLOCK / 8 + 1] = {
+/// Times the size of a cursor, which saves the fast path a shift.
+static CLASS_OF_WORDS: [u16; MAX_SLAB_BLOCK / 8 + 1] = {
     let mut table = [0; MAX_SLAB_BLOCK / 8 + 1];
     let (mut words, mut class) = (0, 0);
     while words < table.len() {
         if words * 8 > SLABS[class].size() {
             class += 1;
         }
-        table[words] = class as u8;
+        table[words] = class as u16 * 64;
         words += 1;
     }
     table
@@ -109,7 +100,7 @@ static CLASS_OF_WORDS: [u8; MAX_SLAB_BLOCK / 8 + 1] = {
 
 #[inline(always)]
 pub(crate) fn slab_class(size: usize) -> Option<usize> {
-    (size <= MAX_SLAB_BLOCK).then(|| CLASS_OF_WORDS[(size + 7) >> 3] as usize % PADDED_CLASSES)
+    (size <= MAX_SLAB_BLOCK).then(|| CLASS_OF_WORDS[(size + 7) >> 3] as usize / 64 % PADDED_CLASSES)
 }
 
 /// A page of this run class has up to 64 units of `1 << unit_shift` bytes.

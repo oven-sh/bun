@@ -182,8 +182,6 @@ impl Home {
 
     #[inline]
     fn take(&self, least: usize, most: usize, first: Want) -> Option<Taken> {
-        /// Another thread's home is only worth sharing for this many resident slices.
-        const WORTH_SHARING: usize = 6;
         [first, Want::Any].into_iter().find_map(|want| {
             let take = |arena: &'static Arena, index: usize| loop {
                 let group = &arena.groups[index];
@@ -197,12 +195,10 @@ impl Home {
             };
             let move_to = |arena: &'static Arena, index: usize| {
                 let group = &arena.groups[index];
-                let available = group.available(want);
-                bits::first(bits::run_starts(available, least))?;
+                bits::first(bits::run_starts(group.available(want), least))?;
                 if group.is_a_home.get() || group.is_a_home.swap(true, Relaxed) {
-                    let is_worth_it =
-                        want == Want::Dirty && bits::count(available) >= WORTH_SHARING;
-                    return is_worth_it.then(|| take(arena, index))?;
+                    // Another home is only worth sharing for resident slices.
+                    return (want == Want::Dirty).then(|| take(arena, index))?;
                 }
                 self.leave();
                 self.arena.set(Some(arena));
@@ -766,8 +762,8 @@ pub(crate) fn claim(
     } else {
         Want::Dirty
     };
-    let at_home =
-        (only.is_none() && least <= 8).then(|| os::tls::get().home.take(least, most, first));
+    let home = &os::tls::get().homes[usize::from(most > 1)];
+    let at_home = (only.is_none() && least <= 8).then(|| home.take(least, most, first));
     let taken = at_home.flatten().or_else(|| search(only, least, most));
     match taken.or_else(|| search_again_or_grow(only, least)) {
         Some((arena, (index, slices))) => arena.prepare(index, slices),

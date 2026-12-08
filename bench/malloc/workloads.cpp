@@ -256,6 +256,49 @@ static void phases()
     }
 }
 
+static void replace(size_t size, size_t live, size_t count)
+{
+    Random random(0);
+    std::vector<void*> blocks(live);
+    std::generate(blocks.begin(), blocks.end(), [&] { return touch(mi_malloc(size)); });
+    while (count--) {
+        void*& block = blocks[random.below(live)];
+        mi_free(block);
+        block = touch(mi_malloc(size));
+    }
+}
+
+static void heapsWithBuffers(unsigned)
+{
+    for (int round = 0; round < 10000; round++) {
+        Heap* heap = mi_heap_new();
+        for (size_t i = 0; i < 16; i++)
+            touch(mi_heap_malloc(heap, i < 2 ? 100 * KB : 4 * i * i));
+        mi_heap_destroy(heap);
+    }
+}
+
+// Another thread frees a whole result while the one that made it waits.
+static void handOver()
+{
+    std::vector<void*> blocks(1'000'000);
+    for (int round = 0; round < 10; round++) {
+        std::generate(blocks.begin(), blocks.end(), [] { return touch(mi_malloc(32)); });
+        std::thread([&] { std::for_each(blocks.begin(), blocks.end(), mi_free); }).join();
+    }
+}
+
+// Other threads empty and refill pages, between which the thread that filled them frees a little in each.
+static void sharedPages()
+{
+    std::vector<void*> blocks(500'000);
+    std::generate(blocks.begin(), blocks.end(), [] { return touch(mi_malloc(256)); });
+    std::thread([&] { for (size_t i = 0; i < blocks.size(); i++) if (i % 16) mi_free(blocks[i]); }).join();
+    for (size_t i = 0; i < blocks.size(); i += 256)
+        mi_free(blocks[i]);
+    std::thread([&] { std::generate(blocks.begin(), blocks.end(), [] { return touch(mi_malloc(256)); }); }).join();
+}
+
 static const std::pair<const char*, void (*)()> workloads[] = {
     { "startup", [] { for (size_t size = 8; size <= MB; size += size / 4) touch(mi_malloc(size)); } },
     { "pair-16", [] { pairs(16, 60'000'000); } },
@@ -273,6 +316,7 @@ static const std::pair<const char*, void (*)()> workloads[] = {
     { "churn-small-1k-live", [] { churn(1000, 3, 9, 20'000'000); } },
     { "churn-small-100k-live", [] { churn(100'000, 3, 9, 8'000'000); } },
     { "churn-small-2m-live", [] { churn(2'000'000, 3, 9, 6'000'000); } },
+    { "churn-256-500k-live", [] { replace(256, 500'000, 3'000'000); } },
     { "churn-medium", [] { churn(10'000, 9, 14, 3'000'000); } },
     { "churn-large", [] { churn(1000, 14, 19, 500'000); } },
     { "churn-huge", [] { churn(20, 20, 25, 5000); } },
@@ -292,8 +336,12 @@ static const std::pair<const char*, void (*)()> workloads[] = {
     { "mt-churn-small", [] { onThreads(16, [](unsigned i) { churn(10'000, 3, 9, 10'000'000, i); }); } },
     { "mt-churn-large", [] { onThreads(16, [](unsigned i) { churn(100, 14, 20, 200'000, i); }); } },
     { "mt-batch-4k", [] { onThreads(16, [](unsigned) { batches(4 * KB, 500, 3'000'000); }); } },
+    { "mt-batch-16k", [] { onThreads(8, [](unsigned) { batches(16 * KB, 64, 1'000'000); }); } },
     { "mt-heap-tiny", [] { onThreads(16, [](unsigned i) { heaps(20, 10'000, i); }); } },
     { "mt-heap-parse", [] { onThreads(16, [](unsigned i) { heaps(20'000, 400, i); }); } },
+    { "mt-heap-buffers", [] { onThreads(8, heapsWithBuffers); } },
+    { "mt-hand-over", handOver },
+    { "mt-shared-pages", sharedPages },
     { "mt-larson", [] { larson(16); } },
     { "mt-producer-consumer-1", [] { producersAndConsumers(1, 64, 10'000); } },
     { "mt-producer-consumer-8", [] { producersAndConsumers(8, 64, 4000); } },

@@ -3,6 +3,7 @@
 use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::Ordering::Relaxed;
 
+use crate::arena::Home;
 use crate::cell::Plain;
 use crate::class::SLAB_CLASSES;
 use crate::list::List;
@@ -60,7 +61,7 @@ pub(crate) fn run(thread: &'static Thread, is_busy: bool, should_stop: &dyn Fn()
         orphans::for_each(shard.heap(), should_stop, is_due, punch_holes);
     }
     thread.spares.release_all();
-    thread.home.leave();
+    thread.homes.iter().for_each(Home::leave);
     if sweep.ends_epoch && !is_busy {
         count_epoch(thread);
     }

@@ -534,7 +534,7 @@ const owed: Record<string, number> = {
   "ahead-of-time/internal/streams/state.ts": 3,
   "ahead-of-time/internal/streams/transform.ts": 1,
   "ahead-of-time/internal/streams/utils.ts": 1,
-  "node/async_hooks.ts": 3,
+  "node/async_hooks.ts": 2,
   "ahead-of-time/node/events.ts": 9,
 };
 

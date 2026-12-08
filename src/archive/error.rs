@@ -43,6 +43,8 @@ pub enum Failure {
     ArchiveShrank,
     #[error("The archive can be read as a tarball and as a zip archive")]
     TarOrZip,
+    #[error("The {0} option is for zip archives, and this is a tarball")]
+    OptionForZip(&'static str),
     #[error("The archive has too many symlinks")]
     TooManySymlinks,
     #[error("The archive has too many directories")]

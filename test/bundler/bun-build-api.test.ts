@@ -565,8 +565,7 @@ describe("Bun.build", () => {
 
   // A `define:` value that isn't valid JSON or a JS identifier is auto-quoted
   // (treated as a string literal). The JSON lexer must not error eagerly on the
-  // first character — a raw minified CSS string starts with `*{...}`, which
-  // src/codegen/bake-codegen.ts passes verbatim as `OVERLAY_CSS`.
+  // first character — a raw minified CSS string starts with `*{...}`.
   describe.each([
     "*{box-sizing:border-box}.root{all:initial}",
     "?foo",
@@ -1384,6 +1383,17 @@ describe("Bun.build", () => {
         ],
       }),
     ).toThrow();
+  });
+
+  test.concurrent("a plugin's namespace can have @ and not $, and the error says so", async () => {
+    const build = async (namespace: string) =>
+      Bun.build({
+        entrypoints: ["/a.js"],
+        files: { "/a.js": "" },
+        plugins: [{ name: "a", setup: build => void build.onLoad({ filter: /(?!)/, namespace }, () => undefined) }],
+      });
+    expect((await build("@scope/a_b-1")).success).toBe(true);
+    await expect(build("$a")).rejects.toThrow('namespace can only contain letters, digits, "/", "@", "_" and "-"');
   });
 
   test.concurrent("non-object plugins throw invalid argument errors", () => {
@@ -3202,6 +3212,22 @@ describe.concurrent("Bun.build while another build waits for its plugins", () =>
       "imports.ts": `import "./lib/written";`,
       "lib/listed.ts": ``,
     };
+    expect(await run(script, files)).toEqual(printed("true\n"));
+  });
+
+  test.each([
+    ["that it started", `const outer = start(() => build("lists.ts"));`],
+    ["that was asked for after its own", `const outer = start(() => other), other = build("lists.ts");`],
+  ])("a build finds the file that its plugin wrote after waiting for a build %s", async (_, order) => {
+    const script = `
+      const start = wait => build("entry.ts", b => b.onLoad({ filter: /embedded/ }, async () => {
+        await wait();
+        writeFileSync("gen/late.ts", "export default 'inner code';");
+        return { contents: "export { default } from './gen/late';", loader: "js" };
+      }));
+      ${order}
+      await hasInner(outer);`;
+    const files = { "lists.ts": `import "./gen/early";`, "gen/early.ts": `console.log("early");` };
     expect(await run(script, files)).toEqual(printed("true\n"));
   });
 

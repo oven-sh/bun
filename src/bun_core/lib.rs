@@ -590,79 +590,6 @@ macro_rules! from_field_ptr {
     };
 }
 
-/// Stamp container-of-style back-reference accessors on a child type that
-/// is **only ever constructed as the `$field` field of `$Parent`** (a port of
-/// Zig's `@fieldParentPtr`).
-///
-/// ```ignore
-/// bun_core::impl_field_parent! { CapturedWriter => PipeReader.captured_writer;
-///     fn parent;             // (&mut self) -> &PipeReader
-///     fn mut parent_mut;     // (&mut self) -> *mut PipeReader
-/// }
-/// ```
-///
-/// Either arm, or both.
-///
-/// ## Why the receivers are what they are
-///
-/// The parent pointer is computed from `self`, so it is only as capable as
-/// the reference it came from:
-///
-/// - From `&mut self` (the plain and `mut` arms) the whole parent may be read
-///   and written for as long as that `&mut self` is usable. Under Tree Borrows
-///   the locations outside `self` are initialised lazily for the `&mut`'s tag,
-///   and LLVM sees the parent pointer as *based on* the argument, so parent
-///   code that comes back and touches `self`'s bytes (through a `JsCell`, say)
-///   is correctly treated as aliasing. This is what makes the container-of
-///   form preferable to a stored back-pointer for `&mut self` methods: a
-///   pointer loaded from a field is *not* based on the argument, and `&mut
-///   self` is `noalias`.
-///
-/// No arm hands out `&mut $Parent`: `self` is inside it, so that would be two
-/// live `&mut` to the same bytes. The pointer-returning arm is dereferenced
-/// at the point of use.
-///
-/// None of this is defined under Stacked Borrows, which is why
-/// `scripts/rust-miri.ts` runs Tree Borrows; `bun_ptr`'s tests exercise both
-/// arms under Miri.
-///
-/// # Safety
-/// Expanding this macro asserts that **every** `$Child` instance lives at
-/// `$Parent.$field` for its entire lifetime. If `$Child` can exist
-/// standalone, the generated accessors are unsound; keep a hand-rolled
-/// `unsafe fn(*mut $Child) -> *mut $Parent` over [`from_field_ptr!`] instead.
-#[macro_export]
-macro_rules! impl_field_parent {
-    ($Child:ty => $Parent:ident . $field:ident ; $($arms:tt)+) => {
-        $crate::impl_field_parent!(@arm [$Child] [$Parent] [$field] $($arms)+);
-    };
-    (@arm [$Child:ty] [$Parent:ident] [$field:ident]) => {};
-    // (&mut self) -> *mut $Parent
-    (@arm [$Child:ty] [$Parent:ident] [$field:ident] $v:vis fn mut $name:ident ; $($rest:tt)*) => {
-        impl $Child {
-            #[inline]
-            $v fn $name(&mut self) -> *mut $Parent {
-                // SAFETY: macro contract — `self` is `$Parent.$field`.
-                unsafe { $crate::from_field_ptr!($Parent, $field, ::core::ptr::from_mut(self)) }
-            }
-        }
-        $crate::impl_field_parent!(@arm [$Child] [$Parent] [$field] $($rest)*);
-    };
-    // (&mut self) -> &$Parent
-    (@arm [$Child:ty] [$Parent:ident] [$field:ident] $v:vis fn $name:ident ; $($rest:tt)*) => {
-        impl $Child {
-            #[inline]
-            $v fn $name(&mut self) -> &$Parent {
-                // SAFETY: macro contract — `self` is `$Parent.$field`; the
-                // returned borrow keeps `self` mutably borrowed, so no `&mut`
-                // to any part of `$Parent` is usable while it lives.
-                unsafe { &*$crate::from_field_ptr!($Parent, $field, ::core::ptr::from_mut(self)) }
-            }
-        }
-        $crate::impl_field_parent!(@arm [$Child] [$Parent] [$field] $($rest)*);
-    };
-}
-
 // ─── IntrusiveField<F> ──────────────────────────────────────────────────────
 
 /// Declares that `Self` embeds exactly one intrusive `F` field at byte
@@ -2188,7 +2115,7 @@ pub mod ffi {
     }
 
     /// A borrowed `&'a [T]` in C layout (`struct { const T* ptr; size_t len; }`)
-    /// for passing slices *into* `extern "C"` functions by value. Carries the
+    /// for slice arguments of `extern "C"` functions, in both directions. Carries the
     /// borrow's lifetime, so an import taking `FfiSlice<'_, T>` can be declared
     /// `safe fn`: the callee may read `len` elements at `ptr` for the duration
     /// of the call and nothing else.
@@ -2200,6 +2127,8 @@ pub mod ffi {
         _borrow: core::marker::PhantomData<&'a [T]>,
     }
 
+    const _: () = assert!(size_of::<FfiSlice<'_>>() == 2 * size_of::<usize>());
+
     impl<'a, T> FfiSlice<'a, T> {
         #[inline]
         pub const fn new(s: &'a [T]) -> Self {
@@ -2208,6 +2137,12 @@ pub mod ffi {
                 len: s.len(),
                 _borrow: core::marker::PhantomData,
             }
+        }
+
+        pub fn as_slice(&self) -> &'a [T] {
+            // SAFETY: `new` stores the parts of a slice. An argument from C is `(null, 0)`, or aligned, initialized and
+            // not written or freed during the call, which is the safety contract of the `extern` signature.
+            unsafe { slice(self.ptr, self.len) }
         }
     }
 

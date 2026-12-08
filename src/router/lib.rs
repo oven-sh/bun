@@ -490,7 +490,7 @@ impl<'a> RouteLoader<'a> {
                         .build_abs_path()
                         .and_then(|path| resolver.read_dir_info_ignore_error(&path));
                     if let Some(dir_info) = dir_info {
-                        self.load(resolver, &dir_info, base_dir);
+                        self.load(resolver, dir_info, base_dir);
                     }
                 }
 
@@ -868,8 +868,6 @@ pub trait ResolverLike {
     // `bun_resolver::fs::FileSystem` is a process-global singleton, so `'static`
     // here is faithful and avoids threading the resolver borrow into RouteLoader<'a>.
     fn fs(&self) -> &'static FileSystem;
-    /// Returns an arena handle (not a borrow) so the resolver's `&mut self`
-    /// borrow ends before the recursive `load()` re-borrows it.
     fn read_dir_info_ignore_error(&mut self, path: &[u8]) -> Option<DirInfoRef>;
 }
 

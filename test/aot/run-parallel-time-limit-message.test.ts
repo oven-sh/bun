@@ -11,7 +11,8 @@ test.skipIf(!isLinux || !isCanary)(
   async () => {
     using dir = tempDir("run-parallel-time-limit-message", {
       "tsconfig.json": "{}",
-      "sleeps.js": `console.log("begun");\nawait Bun.sleep(600_000);\n`,
+      // Not in the event loop of the program, which has timers of its own to wake up for.
+      "sleeps.js": `console.log("begun");\nBun.spawnSync(["sleep", "599"], { stdout: "pipe", stderr: "ignore" });\n`,
       "spins.js": `console.log("begun");\nfor (let i = 0; ; i++) if (i === process.argv.length - 100) break;\n`,
     });
     const root = String(dir);
@@ -19,8 +20,7 @@ test.skipIf(!isLinux || !isCanary)(
     const { stdout, exitCode } = await run(
       [bunExe(), join(import.meta.dir, "run-parallel.ts"), `--root=${root}`, "--jobs=2", "--seconds=8", ...files],
       root,
-      // The timer of the collector wakes a program once a second, so also when its 8 are over.
-      { ...bunEnv, BUN_GC_TIMER_DISABLE: "1" },
+      bunEnv,
     );
     const failures = stdout
       .split("\n")

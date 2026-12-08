@@ -2372,9 +2372,12 @@ it("a TLS close that waits for unsent ciphertext ends at a fixed deadline", asyn
   const openAfterDestroy = fdIsOpen(destroyedFd);
   if (refuses) refuseSilent();
   await once(destroyed, "close");
-  // The kernel takes the unsent rest after a while, and the next write with it. The close_notify then goes out too, and
-  // all that this close waits for is the reply of a peer that reads none of it.
-  for (let tries = 0; tries < 200 && late.write("a") !== 1; tries++) await Bun.sleep(10);
+  // With nothing ahead of it the close_notify goes out at once, and all that this close waits for is the reply of a
+  // peer that doesn't read it.
+  while (missing(LATE) > 0) {
+    peers[LATE].resume();
+    await Bun.sleep(1);
+  }
   // With no timeout of the owner's that could end the wait by chance.
   late.end();
 

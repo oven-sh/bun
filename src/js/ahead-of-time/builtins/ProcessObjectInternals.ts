@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 7ddfd14f4f0543a604b9c8464b7ddb9a1655e99b2a764d5b03c251b77c4077c1.
+// Written against that file with the SHA-256 a0ca4ed32292bf4cd2a40fef6a821268228ec9c3f22cd6b046f31120f990d0a0.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -121,7 +121,8 @@ export function getStdioWriteStream(
     stream._handle = {
       fd,
       setBlocking: (blocking: boolean) => setStdioBlocking(fd, !!blocking),
-      // An idle stream never holds the event loop, and a pending write always does.
+      // Dummies, so that code written for Node does not throw: they only keep the flag that hasRef() returns, and nothing else
+      // reads it. An idle stream never holds the event loop, and a pending write always does.
       ref: () => void (hasRef = true),
       unref: () => void (hasRef = false),
       hasRef: () => hasRef,

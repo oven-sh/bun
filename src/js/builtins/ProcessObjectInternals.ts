@@ -97,7 +97,8 @@ export function getStdioWriteStream(
     stream._handle = {
       fd,
       setBlocking: (blocking: boolean) => setStdioBlocking(fd, !!blocking),
-      // An idle stream never holds the event loop, and a pending write always does.
+      // Dummies, so that code written for Node does not throw: they only keep the flag that hasRef() returns, and nothing else
+      // reads it. An idle stream never holds the event loop, and a pending write always does.
       ref: () => void (hasRef = true),
       unref: () => void (hasRef = false),
       hasRef: () => hasRef,

@@ -71,9 +71,7 @@ impl Files<'_> {
         let inputs: FxHashSet<FileId> = inputs.collect();
         let of_project = declaring.iter().copied().filter(|&file| {
             let module = self.module(file);
-            !module.is_lib
-                && !module.is_from_external_library
-                && !self.is_in_node_modules(module.file_name())
+            !module.is_lib && !self.is_in_node_modules(module.file_name())
         });
         let (scripts, typed): (Vec<FileId>, Vec<FileId>) =
             of_project.partition(|&it| self.module(it).facts.is_js);

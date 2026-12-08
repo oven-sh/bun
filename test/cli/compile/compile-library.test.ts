@@ -726,6 +726,46 @@ export = twice;
         [`${folder}plugin.d.ts`]: `export type { Shape } from "${specifier}";\n`,
       },
     ]),
+    ...(
+      [
+        ["shapes", "/plugin", { "./plugin": "./lib/plugin.js" }, true],
+        ["@acme/shapes", "/plugin", { "./plugin": "./lib/plugin.js" }, true],
+        ["shapes", "/plugin", { "./*": "./lib/*.js" }, true],
+        ["shapes", "/extra", { "./extra": { types: "./lib/plugin.d.ts", default: "./src/plugin.ts" } }, true],
+        ["shapes", "/extra", { "./extra": "./lib/plugin.js" }, false],
+        ["shapes", "", { ".": "./lib/plugin.js", "./all": "./src/index.ts" }, false],
+      ] as const
+    ).map(([name, subpath, exports, stays]): [string, string[], Record<string, string>, Record<string, string>] => [
+      `"${name}${subpath}" ${stays ? "stays" : "does not stay"} with the exports ${JSON.stringify(exports)}`,
+      ["src/index.ts", "src/plugin.ts"],
+      {
+        "tsconfig.json": JSON.stringify({ ...JSON.parse(tsconfig), include: ["src"] }),
+        "package.json": JSON.stringify({ name, version: "1.0.0", exports }),
+        "src/index.ts": `export type { Shape } from "${name}${subpath}";\n`,
+        "src/plugin.ts": `export interface Shape {}\n`,
+        "lib/plugin.d.ts": `export interface Shape { earlier: true }\n`,
+      },
+      {
+        ...(!stays && { "_.._/lib/plugin.d.ts": `export interface Shape { earlier: true }\n` }),
+        "index.d.ts": `export type { Shape } from "${stays ? name + subpath : "./_.._/lib/plugin.js"}";\n`,
+        "plugin.d.ts": `export interface Shape {\n}\n`,
+      },
+    ]),
+    [
+      "the name of a package among the sources does not stay",
+      ["src/index.ts"],
+      {
+        "src/index.ts": `export type { Shape } from "./inner/shape";\n`,
+        "src/inner/package.json": JSON.stringify({ name: "inner", exports: "./main.js" }),
+        "src/inner/shape.ts": `export type { Shape } from "inner";\n`,
+        "src/inner/main.d.ts": `export interface Shape {}\n`,
+      },
+      {
+        "index.d.ts": `export type { Shape } from "./inner/shape.js";\n`,
+        "inner/main.d.ts": `export interface Shape {}\n`,
+        "inner/shape.d.ts": `export type { Shape } from "./main.js";\n`,
+      },
+    ],
     [
       "a file with a default export keeps its format, although an .mts file takes the module for the default",
       ["src/index.ts"],
@@ -1027,6 +1067,34 @@ export = twice;
     expect(readFileSync(join(String(dir), "dist/_.png.d.ts"), "utf8")).toBe(
       `export type Image = import("images/image.js").Image;\nexport {};\n`,
     );
+  });
+
+  test("the link of a workspace leads to the files of the package itself", async () => {
+    const imports = (...names: string[]) => names.map(it => `export type * from "${it}";\n`).join("");
+    using dir = tempDir("library-linked-to-itself", {
+      "node_modules": {},
+      "shapes/tsconfig.json": JSON.stringify({ ...JSON.parse(tsconfig), include: ["src/index.ts"] }),
+      "shapes/package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
+      "shapes/src/index.ts": imports("shapes/plugin", "shapes/dist/plugin", "shapes/src/area", "shapes/unit"),
+      "shapes/src/plugin.ts": `export type Plugin = 1;\n`,
+      "shapes/src/area.ts": `export type Area = 1;\n`,
+      "shapes/plugin.d.ts": `export type Stub = 1;\n`,
+      "shapes/dist/plugin.d.ts": `export type Earlier = 1;\n`,
+      "shapes/unit.d.ts": `export type Unit = 1;\n`,
+    });
+    const shapes = join(String(dir), "shapes");
+    symlinkSync(shapes, join(String(dir), "node_modules/shapes"), "junction");
+    const built = await bun(shapes, "build", "--library", "src/index.ts", "src/plugin.ts");
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(text(join(shapes, "dist/index.d.ts"))).toBe(
+      imports("shapes/plugin", "./plugin.js", "./area.js", "./_.._/unit.js"),
+    );
+    expect(filesIn(join(shapes, "dist")).filter(it => it.endsWith(".d.ts"))).toEqual([
+      "_.._/unit.d.ts",
+      "area.d.ts",
+      "index.d.ts",
+      "plugin.d.ts",
+    ]);
   });
 
   test("a type error in a file that only a global imports fails the build", async () => {

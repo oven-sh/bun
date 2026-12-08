@@ -8,14 +8,17 @@ use bun_options_types::Format;
 use bun_paths::Path;
 use bun_sema::check::ExportKind;
 use bun_sema::program::written_by_build;
-use bun_sema::resolve::{get_declaration_file_extension, is_declaration_file_name, is_javascript};
+use bun_sema::resolve::{
+    get_declaration_file_extension, is_declaration_file_name, is_javascript, is_relative,
+    match_pattern,
+};
 use bun_sema::util::SharedSort;
 use bun_sema_driver::declaration_imports::{
     Declarations, Described, Import, ImportedDefault, Target, Written, write_imports,
 };
 use bun_sema_driver::host::package_around;
 
-use super::package_files::subpath_of;
+use super::package_files::find_own_names;
 use super::typed_files::is_typed_file;
 use crate::cli::check_command::{DeclarationFile, Origin};
 
@@ -62,10 +65,22 @@ pub(crate) fn add_declaration_files(
     root_directory: &[u8],
     outdir: Option<&[u8]>,
     format: Option<Format>,
+    writes_package_json: bool,
     log: &Log,
     output_files: &mut Vec<OutputFile>,
 ) -> Vec<Vec<u8>> {
     let cwd = bun_resolver::fs::FileSystem::get().top_level_dir();
+    let entry_point = declarations.iter().find_map(|it| it.entry_points.first());
+    let of_entry_point = entry_point.and_then(|it| bun_paths::dirname(it));
+    let own_names = find_own_names(
+        of_entry_point
+            .filter(|_| !writes_package_json)
+            .unwrap_or(cwd),
+        writes_package_json,
+        &Path::resolve(&[cwd, outdir.unwrap_or_default()]),
+        root_directory,
+        output_files,
+    );
     // With `allowJs`, a bundle that exports nothing has the globals of the scripts in it.
     let bundles_a_script = (declarations.iter())
         .any(|it| !it.declarations.is_module && (it.is_in_bundle || !it.entry_points.is_empty()));
@@ -101,10 +116,7 @@ pub(crate) fn add_declaration_files(
         .filter(|it| it.output_kind == OutputKind::EntryPoint && it.loader.is_javascript_like())
         .filter(|it| it.input_loader != Loader::Html)
         .collect();
-    let is_main = |it: &&OutputFile| subpath_of(it, root_directory) == b".";
-    if bundles.len() == 1 || bundles.iter().any(is_main) {
-        keep_name_of_package(&mut placed);
-    }
+    keep_own_names(&mut placed, &own_names, root_directory);
     keep_what_is_imported(&mut placed);
     name_by_format(&mut placed, &bundles, format);
     if let Some(format) = format {
@@ -362,8 +374,8 @@ pub(super) fn name_source(
     text.push(b'\n');
 }
 
-/// It can lead to the types of an earlier build, and it's going to lead to those of this one.
-fn keep_name_of_package(placed: &mut [Placed]) {
+/// They can lead to the types of an earlier build, and they're going to lead to those that are published.
+fn keep_own_names(placed: &mut [Placed], names: &[Vec<u8>], root_directory: &[u8]) {
     let earlier: BTreeSet<Vec<u8>> = (placed.iter())
         .filter(|it| it.file.origin == Origin::HandWritten && it.reason == Reason::None)
         .map(|it| it.file.source.clone())
@@ -372,10 +384,13 @@ fn keep_name_of_package(placed: &mut [Placed]) {
         let Declarations { text, imports, .. } = &mut file.declarations;
         for import in imports.iter_mut().filter(|it| !it.is_reference) {
             let specifier = &text[import.start as usize + 1..import.end as usize - 1];
-            if import.source().is_some_and(|it| earlier.contains(it))
-                && !specifier.starts_with(b".")
-                && package_around(&file.source).is_some_and(|it| it.1 == specifier)
-            {
+            let Some(source) = import.source().filter(|it| earlier.contains(*it)) else {
+                continue;
+            };
+            // `publishConfig` can replace `./src/*` with `./dist/*`, where the file has to be then.
+            let is_source = bun_paths::strip_prefix(source, root_directory).is_some();
+            let matches = |name: &[u8]| !is_source && match_pattern(name, specifier).is_some();
+            if !is_relative(specifier) && names.iter().any(|it| it == specifier || matches(it)) {
                 import.target = Target::Package(None);
             }
         }

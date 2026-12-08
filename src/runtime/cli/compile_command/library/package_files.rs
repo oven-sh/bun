@@ -2,7 +2,7 @@ use core::fmt;
 
 use bstr::BStr;
 use bun_alloc::Arena;
-use bun_ast::{E, Expr, Loc, Log};
+use bun_ast::{E, Expr, ExprData, Loc, Log};
 use bun_bundler::options::{OutputFile, OutputKind};
 use bun_core::strings::index_of_any;
 use bun_core::{Global, Output, UnwrapOrOom};
@@ -137,7 +137,7 @@ fn posix_dest_path(file: &OutputFile) -> Vec<u8> {
 }
 
 /// By the source, because `--entry-naming` can add or drop a folder, or add a hash.
-pub(super) fn subpath_of(bundle: &OutputFile, root_directory: &[u8]) -> Vec<u8> {
+fn subpath_of(bundle: &OutputFile, root_directory: &[u8]) -> Vec<u8> {
     let in_root = bun_paths::strip_prefix(&bundle.src_path, root_directory).map(to_portable);
     let path = in_root.map_or_else(|| posix_dest_path(bundle), |it| it.to_vec());
     let stem = &path[..path.len() - bun_paths::extension(&path).len()];
@@ -148,10 +148,7 @@ pub(super) fn subpath_of(bundle: &OutputFile, root_directory: &[u8]) -> Vec<u8> 
     }
 }
 
-fn find_exported_files(
-    request: &PackageRequest<'_>,
-    output_files: &[OutputFile],
-) -> Vec<ExportedFile> {
+fn find_exported_files(root_directory: &[u8], output_files: &[OutputFile]) -> Vec<ExportedFile> {
     let declarations = output_files.iter().filter(|file| is_declaration_file(file));
     let declarations: Vec<Vec<u8>> = declarations.map(posix_dest_path).collect();
     let typed_files = output_files.iter().filter(|file| is_typed_file(file));
@@ -163,7 +160,7 @@ fn find_exported_files(
         .map(|file| {
             let javascript = posix_dest_path(file);
             ExportedFile {
-                subpath: subpath_of(file, request.root_directory),
+                subpath: subpath_of(file, root_directory),
                 source: file.src_path.to_vec(),
                 declarations: Some(declaration_path_beside(&javascript))
                     .filter(|path| declarations.contains(path)),
@@ -459,7 +456,22 @@ impl WrittenFiles<'_> {
         }
     }
 
-    fn write_exports(&self, authored: Option<Expr>, warnings: &mut Warnings<'_>) -> WrittenExports {
+    fn write_exports(
+        &self,
+        existing: Option<&Expr>,
+        warnings: &mut Warnings<'_>,
+    ) -> WrittenExports {
+        let field = |name: &[u8]| existing.and_then(|it| it.get(name));
+        let is_built =
+            |it: &Expr| (it.as_utf8_string_literal()).is_some_and(|it| self.find(it).is_some());
+        let main = || {
+            [&b"module"[..], b"main"]
+                .into_iter()
+                .filter_map(field)
+                .find(is_built)
+        };
+        let authored = field(b"exports")
+            .or_else(|| main().filter(|_| self.exported.iter().all(|it| it.subpath != b".")));
         let mut exports = E::Object::default();
         let mut is_in_exports = vec![false; self.exported.len()];
         let mut subpaths = Vec::new();
@@ -624,6 +636,45 @@ pub(super) fn valid_package_name(folder: &[u8]) -> Vec<u8> {
     }
 }
 
+/// What the package in `directory` can import itself as once it's published: `a` for `"."`, and `a/b` for `"./b"`.
+pub(super) fn find_own_names(
+    directory: &[u8],
+    writes_package_json: bool,
+    outdir: &[u8],
+    root_directory: &[u8],
+    output_files: &[OutputFile],
+) -> Vec<Vec<u8>> {
+    let (project, arena, log) = (Project::find(directory), Arena::new(), Log::init());
+    let Ok(Some(existing)) = project.parse_package_json(&arena) else {
+        return Vec::new();
+    };
+    let json = JsonBuilder { arena: &arena };
+    let written = WrittenFiles {
+        json,
+        exported: &find_exported_files(root_directory, output_files),
+        project_directory: &project.directory,
+        outdir,
+        is_commonjs: false,
+        paths: &[],
+    };
+    let mut unheard = Warnings {
+        log: &log,
+        package_json: Vec::new(),
+    };
+    let exports = written.write_exports(Some(&existing), &mut unheard).exports;
+    let mut subpaths = authored_subpaths(Some(json.object(exports)));
+    if !writes_package_json {
+        let published = (existing.get(b"exports")).unwrap_or_else(|| json.string(b"."));
+        subpaths.extend(authored_subpaths(Some(published)));
+        subpaths.retain(|it| !matches!(it.1.data, ExprData::ENull(_)));
+    }
+    let name = existing.get(b"name");
+    let name = name.as_ref().and_then(Expr::as_utf8_string_literal);
+    name.map_or_else(Vec::new, |name| {
+        (subpaths.iter().map(|it| [name, &it.0[1..]].concat())).collect()
+    })
+}
+
 pub(super) fn write_package_json(
     request: &PackageRequest<'_>,
     output_files: &[OutputFile],
@@ -633,7 +684,7 @@ pub(super) fn write_package_json(
     let arena = Arena::new();
     let json = JsonBuilder { arena: &arena };
     let existing = request.project.parse_package_json(&arena).ok().flatten();
-    let exported = find_exported_files(request, output_files);
+    let exported = find_exported_files(request.root_directory, output_files);
     let mut paths = exported.iter().flat_map(|it| [&it.javascript, &it.subpath]);
     if let Some(path) = paths.find(|it| index_of_any(it, b"#?%*").is_some()) {
         LibraryError::UrlSyntaxInExport { path: path.clone() }.exit();
@@ -673,19 +724,8 @@ pub(super) fn write_package_json(
         false => b"module",
     };
     json.put(&mut package, b"type", json.string(module_type));
-    let field = |name: &[u8]| existing.as_ref().and_then(|it| it.get(name));
-    let is_built =
-        |it: &Expr| (it.as_utf8_string_literal()).is_some_and(|it| written.find(it).is_some());
-    let main = || {
-        [&b"module"[..], b"main"]
-            .into_iter()
-            .filter_map(field)
-            .find(is_built)
-    };
-    let authored_exports = field(b"exports")
-        .or_else(|| main().filter(|_| exported.iter().all(|it| it.subpath != b".")));
     let WrittenExports { exports, subpaths } =
-        written.write_exports(authored_exports, &mut warnings);
+        written.write_exports(existing.as_ref(), &mut warnings);
     let main = subpaths.iter().find(|it| it.0 == b".");
     if let Some(main) = main.map(|it| &exported[it.1]).or_else(|| exported.first()) {
         let javascript = json.relative_path(&main.javascript);

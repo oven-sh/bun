@@ -199,6 +199,52 @@ export { greet } from "./greet.js";
 `);
   });
 
+  test.each([
+    "build ./shapes/src/plugin.ts --outdir shapes/out --dts",
+    "build ./shapes/src/plugin.ts --outdir shapes/out --dts --no-bundle",
+    "build.js",
+  ])("bun %s keeps the names that the package exports", async args => {
+    const imports = (...copied: string[]) =>
+      ["shapes", "shapes/core", "shapes/lib/area", ...copied].map(it => `export type * from "${it}";\n`).join("");
+    using dir = tempDir("build-dts-own-names", {
+      "package.json": JSON.stringify({ name: "workspace" }),
+      "build.js": `await Bun.build({ entrypoints: ["./shapes/src/plugin.ts"], outdir: "shapes/out", dts: true });`,
+      "shapes/tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          ...JSON.parse(project["tsconfig.json"]).compilerOptions,
+          paths: { "shapes/hidden": ["./src/hidden.d.ts"] },
+        },
+      }),
+      "shapes/package.json": JSON.stringify({
+        name: "shapes",
+        exports: {
+          ".": "./lib/index.js",
+          "./core": "./lib/core.js",
+          "./lib/*": "./lib/*.js",
+          "./plugin": "./src/plugin.ts",
+          "./hidden": null,
+          "./*": "./src/*.js",
+        },
+      }),
+      "shapes/src/plugin.ts": imports("shapes/hidden", "shapes/unit"),
+      "shapes/src/hidden.d.ts": `export type Hidden = 1;\n`,
+      "shapes/src/unit.d.ts": `export type Unit = 1;\n`,
+      "shapes/lib/index.d.ts": `export type Index = 1;\n`,
+      "shapes/lib/core.d.ts": `export type Core = 1;\n`,
+      "shapes/lib/area.d.ts": `export type Area = 1;\n`,
+    });
+    const built = await bun(String(dir), ...args.split(" "));
+    expect(built.stderr).not.toContain("error");
+    const out = join(String(dir), "shapes/out");
+    expect(readFileSync(join(out, "plugin.d.ts"), "utf8")).toBe(imports("./hidden.js", "./unit.js"));
+    expect(
+      readdirSync(out)
+        .filter(it => !/\.(js|aot\.ts)$/.test(it))
+        .sort(),
+    ).toEqual(["hidden.d.ts", "plugin.d.ts", "unit.d.ts"]);
+    expect(built.exitCode).toBe(0);
+  });
+
   test.each(["src", "link"])("--outdir %s: the declaration files that are there", async outdir => {
     const handWritten = `import "./a.css";\nexport type { Options } from "./index";\n`;
     using dir = tempDir("build-dts-into-sources", {
@@ -304,11 +350,18 @@ export interface Shape {}
     }
   });
 
-  test("builds again when the name of the package leads to the globals it published", async () => {
+  test.each([
+    ["exports", "**/*"],
+    ["main", "src"],
+  ])("builds again when %s leads to the globals it published", async (field, include) => {
+    const { exports, ...rest } = JSON.parse(rebuilt["package.json"]);
     using dir = tempDir("build-dts-again-by-name", {
       ...rebuilt,
+      "tsconfig.json": JSON.stringify({ ...JSON.parse(rebuilt["tsconfig.json"]), include: [include] }),
+      "package.json": JSON.stringify({ ...rest, [field]: exports }),
       "src/plugin.ts": `export type { Shape } from "shapes";\n`,
     });
+    symlinkSync(String(dir), join(String(dir), "node_modules/shapes"), "junction");
     const flags = ["--outdir", "out", "--dts", "--packages=external", "--minify"];
     expect((await bun(String(dir), "build", "./src/index.ts", ...flags)).stderr).toBe(noTypedFiles);
     expect(readFileSync(join(String(dir), "out/index.d.ts"), "utf8")).toEndWith(

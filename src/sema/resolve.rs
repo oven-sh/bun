@@ -5145,7 +5145,7 @@ fn compare_pattern_keys(a: &[u8], b: &[u8]) -> Ordering {
         .then(b.len().cmp(&a.len()))
 }
 
-fn match_pattern<'a>(pattern: &[u8], text: &'a [u8]) -> Option<&'a [u8]> {
+pub fn match_pattern<'a>(pattern: &[u8], text: &'a [u8]) -> Option<&'a [u8]> {
     let star = strings::index_of_char_usize(pattern, b'*')?;
     let (prefix, suffix) = (&pattern[..star], &pattern[star + 1..]);
     if text.len() >= prefix.len() + suffix.len()

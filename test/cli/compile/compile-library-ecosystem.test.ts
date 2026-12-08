@@ -800,6 +800,18 @@ const webpack = (() => {
   } catch {}
 })();
 
+const npmPack = async (folder: string, cache: string) =>
+  await run(folder, [Bun.which("npm")!, "pack", "--dry-run", "--json"], {
+    npm_config_cache: cache,
+    npm_config_update_notifier: "false",
+  });
+// An npm that cannot pack any package says nothing about these.
+const npmPacks = await (async () => {
+  if (!Bun.which("npm")) return false;
+  using dir = tempDir("npm-packs", { "package.json": JSON.stringify({ name: "empty", version: "1.0.0" }) });
+  return (await npmPack(String(dir), join(String(dir), "npm-cache"))).stdout.includes('"files"');
+})();
+
 describe.each(Object.entries(makers))("a package from %s", (_, maker) => {
   const inPackage = (...paths: string[]) => paths.map(path => `node_modules/@acme/shapes/${maker.folder}${path}`);
   const readByBundlers = inPackage("index.js", "version.js");
@@ -826,14 +838,10 @@ describe.each(Object.entries(makers))("a package from %s", (_, maker) => {
       expect(json(join(folder, "package.json"))).toEqual(json(join(made, "package.json")));
     });
 
-    test.skipIf(!Bun.which("npm"))("npm packs the same files", async () => {
+    test.skipIf(!npmPacks)("npm packs the same files", async () => {
       const { dir, made } = await installed();
-      const packed = await run(made, [Bun.which("npm")!, "pack", "--dry-run", "--json"], {
-        npm_config_cache: join(dir, "npm-cache"),
-        npm_config_update_notifier: "false",
-      });
-      // An npm that cannot pack any package says nothing about this one.
-      if (packed.exitCode !== 0 && !packed.stdout.includes('"files"')) return;
+      const packed = await npmPack(made, join(dir, "npm-cache"));
+      expect(packed.stdout).toContain('"files"');
       const [{ files }] = Object.values<{ files: { path: string }[] }>(JSON.parse(packed.stdout));
       expect(files.map(file => file.path).sort()).toEqual(published);
     });

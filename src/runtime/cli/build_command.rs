@@ -801,6 +801,7 @@ impl BuildCommand {
                 src_root_dir,
                 Some(&ctx.bundler_options.outdir),
                 (!ctx.bundler_options.transform_only).then_some(ctx.bundler_options.output_format),
+                ctx.bundler_options.library,
                 log,
                 &mut output_files,
             );

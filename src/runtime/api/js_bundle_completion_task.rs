@@ -290,6 +290,7 @@ impl JSBundleCompletionTask {
                 &config.rootdir.list,
                 (!config.outdir.list.is_empty()).then_some(&outdir),
                 Some(config.format),
+                false,
                 &self.log,
                 output_files,
             );

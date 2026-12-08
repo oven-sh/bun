@@ -83,9 +83,14 @@ impl<'p, 's> Checker<'p, 's> {
     pub fn is_installed(&self, file: FileId) -> bool {
         let files = self.files();
         let module = files.module(file);
-        module.is_from_external_library
-            || matches!(module.facts.kind, FileKind::Declaration | FileKind::Json)
-                && files.is_in_node_modules(module.file_name())
+        if files.is_in_node_modules(module.file_name()) {
+            return module.is_from_external_library
+                || matches!(module.facts.kind, FileKind::Declaration | FileKind::Json);
+        }
+        // A workspace links the package that's being built into `node_modules` too.
+        let name = || (self.package_json_field(file, b"name")).and_then(Json::as_str);
+        let is_built = |name| (files.options.build_files.packages.iter()).any(|it| it == name);
+        module.is_from_external_library && !name().is_some_and(is_built)
     }
 
     /// True if `import a from` in `file` gets the whole module, which only a CommonJS file gives.

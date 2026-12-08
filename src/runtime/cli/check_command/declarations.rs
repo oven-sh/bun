@@ -405,9 +405,14 @@ pub(super) fn build_files(
     let inputs = (entry_points.iter().map(|it| from_native(it)))
         .chain(sources)
         .collect();
+    let mut packages: Vec<Vec<u8>> = (entry_points.iter())
+        .map(|it| package_around(it).unwrap_or_default().1)
+        .collect();
+    packages.dedup();
     if outdir.is_empty() {
         return BuildFiles {
             inputs,
+            packages,
             ..Default::default()
         };
     }
@@ -420,10 +425,6 @@ pub(super) fn build_files(
     let above = bun_paths::ancestors::<u8>(&written).skip(1);
     let outermost = above.take_while(may_only_have_outputs).last();
     let real = real_directory(&written);
-    let mut packages: Vec<Vec<u8>> = (entry_points.iter())
-        .map(|it| package_around(it).unwrap_or_default().1)
-        .collect();
-    packages.dedup();
     BuildFiles {
         output_directories: (real.iter().map(|it| from_native(it)))
             .chain([from_native(outermost.unwrap_or(&written))])

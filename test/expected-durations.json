@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/bun-write-asks-for-a-folder-once.test.ts": {
+    "default": 1100,
+    "asan": 4400
+  },
   "aot/a-long-chain-of-generic-functions-builds-in-seconds.test.ts": {
     "default": 3000,
     "asan": 12000

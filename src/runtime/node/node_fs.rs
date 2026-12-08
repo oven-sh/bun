@@ -427,7 +427,7 @@ pub(crate) fn refuse_open_for_write(path: &[u8], flags: i32) -> Option<sys::Erro
 
 /// Where the disk lacks the folder of a path that is opened for writing.
 enum MissingFolder {
-    /// The caller makes it. What the executable holds at the path is refused instead: EROFS.
+    /// `Bun.write()` makes it unless `createPath` is false. With either, what the executable holds at the path is refused: EROFS.
     Made,
     /// The open fails with ENOENT.
     NotMade,

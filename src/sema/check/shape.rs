@@ -3428,7 +3428,12 @@ impl<'p, 's> Checker<'p, 's> {
         let parts: &[TypeId] = match self.data(ty) {
             TypeData::Cond { .. } | TypeData::IndexedAccess { .. } => return true,
             TypeData::Union(parts) | TypeData::Intersection(parts) => parts,
-            TypeData::Ref { .. } | TypeData::Tuple { .. } => self.type_arguments(ty),
+            // A deferred reference stays deferred. Its arguments aren't evaluated, and they can lead back to it.
+            TypeData::Ref { .. } | TypeData::Tuple { .. }
+                if self.types().deferred(ty).is_none() =>
+            {
+                self.type_arguments(ty)
+            }
             _ => &[],
         };
         (parts.iter()).any(|&part| self.is_evaluated_if_instantiated(part))

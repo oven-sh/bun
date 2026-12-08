@@ -121,5 +121,51 @@ describe.concurrent("bundler", () => {
         stdout: "Home status: 200\nHome has content: true\nAbout status: 200\nAbout has content: true",
       },
     });
+
+    // The page's scripts are bundled for the browser with the build's conditions.
+    // "react-server" and "node" name the server side only.
+    itBundled(`compile/${backend}/HTMLServerConditions`, {
+      compile: true,
+      backend: backend,
+      conditions: ["custom", "react-server", "node"],
+      files: {
+        "/entry.ts": /* js */ `
+        import custom from "custom";
+        import rsc from "rsc";
+        import runtime from "runtime";
+        import index from "./index.html";
+
+        using server = Bun.serve({ port: 0, routes: { "/": index } });
+        const page = await fetch(server.url).then(res => res.text());
+        const script = await fetch(new URL(page.match(/<script[^>]*src="([^"]+)"/)[1], server.url)).then(res => res.text());
+        console.log("server:", custom, rsc, runtime);
+        console.log("client:", ...script.match(/(custom|rsc|runtime)=[a-z-]+/g).sort());
+      `,
+        "/index.html": /* html */ `<!DOCTYPE html><html><head><script type="module" src="./app.js"></script></head><body></body></html>`,
+        "/app.js": /* js */ `
+        import custom from "custom";
+        import rsc from "rsc";
+        import runtime from "runtime";
+        console.log(custom, rsc, runtime);
+      `,
+        ...Object.fromEntries(
+          [
+            ["custom", ["custom", "browser", "default"]],
+            ["rsc", ["react-server", "browser", "default"]],
+            ["runtime", ["node", "browser", "default"]],
+          ].flatMap(([name, conditions]: [string, string[]]) => [
+            [
+              `/node_modules/${name}/package.json`,
+              JSON.stringify({ name, exports: { ".": Object.fromEntries(conditions.map(c => [c, `./${c}.js`])) } }),
+            ],
+            ...conditions.map(c => [`/node_modules/${name}/${c}.js`, `export default "${name}=${c}";`]),
+          ]),
+        ),
+      },
+      run: {
+        stdout:
+          "server: custom=custom rsc=react-server runtime=node\nclient: custom=custom rsc=browser runtime=browser",
+      },
+    });
   }
 });

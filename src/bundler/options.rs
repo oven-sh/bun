@@ -716,6 +716,20 @@ impl ESMConditions {
         })
     }
 
+    /// The user conditions that also hold in a graph other than `origin`, the one the user gave
+    /// them to (the client graph of an HTML import, bake's graphs). A default condition of
+    /// `origin` names that runtime. `aot` (`bun run --aot`) and `react-server` (bake's server
+    /// graph) name one graph each, and bun assigns them itself.
+    pub fn for_other_graph(user: &[Box<[u8]>], origin: Target) -> Vec<&[u8]> {
+        user.iter()
+            .map(|condition| &**condition)
+            .filter(|condition| {
+                !matches!(*condition, b"aot" | b"react-server")
+                    && !origin.default_conditions().contains(condition)
+            })
+            .collect()
+    }
+
     pub fn append_slice(&mut self, conditions: &[&[u8]]) -> Result<(), bun_alloc::AllocError> {
         self.default.reserve(conditions.len());
         self.import.reserve(conditions.len());
@@ -730,6 +744,28 @@ impl ESMConditions {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn for_other_graph_keeps_the_conditions_that_name_no_graph() {
+    let user: Vec<Box<[u8]>> = [&b"custom"[..], b"aot", b"bun", b"react-server", b"node"]
+        .map(Box::from)
+        .into();
+    assert_eq!(
+        ESMConditions::for_other_graph(&user, Target::Bun),
+        [&b"custom"[..]]
+    );
+    // "bun" is not a default of a build for Node, so there the user asked for it.
+    assert_eq!(
+        ESMConditions::for_other_graph(&user, Target::Node),
+        [&b"custom"[..], b"bun"]
+    );
+    // A process without `--conditions` allocates nothing here.
+    assert_eq!(
+        ESMConditions::for_other_graph(&[], Target::Bun).capacity(),
+        0
+    );
 }
 
 // D042: canonical `jsx::{Runtime, ImportSource, Pragma, RuntimeDevelopmentPair,

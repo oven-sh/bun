@@ -101,7 +101,7 @@ pub(crate) fn add_declaration_files(
         .filter(|it| it.output_kind == OutputKind::EntryPoint && it.loader.is_javascript_like())
         .filter(|it| it.input_loader != Loader::Html)
         .collect();
-    let is_main = |it: &&OutputFile| subpath_of(&Path::join(&[&it.dest_path])) == b".";
+    let is_main = |it: &&OutputFile| subpath_of(it, root_directory) == b".";
     if bundles.len() == 1 || bundles.iter().any(is_main) {
         keep_name_of_package(&mut placed);
     }

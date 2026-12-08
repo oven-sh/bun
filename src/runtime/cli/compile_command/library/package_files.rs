@@ -136,8 +136,11 @@ fn posix_dest_path(file: &OutputFile) -> Vec<u8> {
     path
 }
 
-pub(super) fn subpath_of(javascript: &[u8]) -> Vec<u8> {
-    let stem = &javascript[..javascript.len() - bun_paths::extension(javascript).len()];
+/// By the source, because `--entry-naming` can add or drop a folder, or add a hash.
+pub(super) fn subpath_of(bundle: &OutputFile, root_directory: &[u8]) -> Vec<u8> {
+    let in_root = bun_paths::strip_prefix(&bundle.src_path, root_directory).map(to_portable);
+    let path = in_root.map_or_else(|| posix_dest_path(bundle), |it| it.to_vec());
+    let stem = &path[..path.len() - bun_paths::extension(&path).len()];
     match stem.strip_suffix(b"index") {
         Some([]) => b".".to_vec(),
         Some([folder @ .., b'/']) => [&b"./"[..], folder].concat(),
@@ -158,12 +161,10 @@ fn find_exported_files(
     });
     let mut exported: Vec<ExportedFile> = entry_points
         .map(|file| {
-            let (javascript, source) = (posix_dest_path(file), &*file.src_path);
-            // `--entry-naming` can add a folder or a hash.
-            let in_root = bun_paths::strip_prefix(source, request.root_directory).map(to_portable);
+            let javascript = posix_dest_path(file);
             ExportedFile {
-                subpath: subpath_of(in_root.as_deref().unwrap_or(&javascript)),
-                source: source.to_vec(),
+                subpath: subpath_of(file, request.root_directory),
+                source: file.src_path.to_vec(),
                 declarations: Some(declaration_path_beside(&javascript))
                     .filter(|path| declarations.contains(path)),
                 typed: typed_path_beside(&javascript).filter(|path| typed_files.contains(path)),

@@ -707,6 +707,25 @@ export = twice;
         "plugin.d.ts": `export type { Shape } from "${earlier === "dist" ? "./index.js" : "shapes"}";\n`,
       },
     ]),
+    ...[
+      ["index.ts", "out/", "shapes"],
+      ["a/index.ts", "", "./lib/index.js"],
+    ].map(([main, folder, specifier]): [string, string[], Record<string, string>, Record<string, string>] => [
+      `the name of the package follows the source, ${main}, and not --entry-naming`,
+      [`--entry-naming=${folder}[name].js`, main, "plugin.ts"],
+      {
+        "tsconfig.json": JSON.stringify({ ...JSON.parse(tsconfig), include: ["*.ts", "a"] }),
+        "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", exports: "./lib/index.js" }),
+        [main]: `export interface Shape {}\n`,
+        "plugin.ts": `export type { Shape } from "shapes";\n`,
+        "lib/index.d.ts": `export interface Shape { earlier: true }\n`,
+      },
+      {
+        [`${folder}index.d.ts`]: `export interface Shape {\n}\n`,
+        ...(specifier !== "shapes" && { "lib/index.d.ts": `export interface Shape { earlier: true }\n` }),
+        [`${folder}plugin.d.ts`]: `export type { Shape } from "${specifier}";\n`,
+      },
+    ]),
     [
       "a file with a default export keeps its format, although an .mts file takes the module for the default",
       ["src/index.ts"],

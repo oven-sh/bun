@@ -1,9 +1,21 @@
 import { spawn } from "bun";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
-import { existsSync, lstatSync, readFileSync, readlinkSync, statSync } from "fs";
+import {
+  copyFileSync,
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  statSync,
+  symlinkSync,
+} from "fs";
 import { mkdir, rm, writeFile } from "fs/promises";
-import { bunExe, bunEnv as env, isWindows, readdirSorted } from "harness";
-import { dirname, join } from "path";
+import { bunExe, bunEnv as env, isLinux, isWindows, readdirSorted, tempDir } from "harness";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "path";
 import {
   dummyAfterAll,
   dummyAfterEach,
@@ -445,3 +457,172 @@ it.each(Object.keys(spellings) as (keyof typeof spellings)[])(
     expect(existsSync(join(desktopNm, "bar", "package.json"))).toBeTrue();
   },
 );
+
+// The recipe of "Deploy one workspace from a monorepo" in docs/guides/ecosystem/docker.mdx:
+// in a copy of the checkout, give the self-contained workspace its production tree, then
+// copy the workspace with the links that leave it resolved. The copy has to run on its own.
+describe("a self-contained workspace exported to a folder of its own", () => {
+  async function run(cmd: string[], cwd: string) {
+    await using proc = spawn({ cmd, cwd, env, stdout: "pipe", stderr: "pipe" });
+    const [out, err, code] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { out, err, code };
+  }
+
+  // `api` and `worker` share the workspace package `@acme/database`, which reads a file of
+  // its own at run time and has a registry dependency. `baz` has a bin. `qux` is dev-only
+  // and `@barn/moo` is worker-only.
+  async function writeMonorepo() {
+    setHandler(
+      dummyRegistry([], {
+        "0.0.2": {},
+        "0.0.3": { bin: { "baz-run": "index.js" } },
+        "0.1.0": { dependencies: { bar: "0.0.2" } },
+      }),
+    );
+    await writeFile(
+      join(package_dir, "bunfig.toml"),
+      Bun.TOML.stringify({ install: { cache: false, registry: root_url + "/", saveTextLockfile: true } }),
+    );
+    const files = {
+      "package.json": JSON.stringify({
+        name: "monorepo",
+        private: true,
+        workspaces: { packages: ["apps/*", "packages/*"], selfContained: ["apps/api"] },
+      }),
+      "apps/api/package.json": JSON.stringify({
+        name: "api",
+        version: "1.0.0",
+        dependencies: { "@acme/database": "workspace:*", baz: "0.0.3" },
+        devDependencies: { qux: "0.0.2" },
+      }),
+      "apps/api/index.js": `const db = require("@acme/database");\nconsole.log("api", db.schema(), db.bar);\n`,
+      "apps/worker/package.json": JSON.stringify({
+        name: "worker",
+        version: "1.0.0",
+        dependencies: { "@acme/database": "workspace:*", "@barn/moo": "0.1.0" },
+      }),
+      "apps/worker/index.js": `const db = require("@acme/database");\nconsole.log("worker", db.schema(), require("@barn/moo/package.json").version);\n`,
+      "packages/database/package.json": JSON.stringify({
+        name: "@acme/database",
+        version: "1.0.0",
+        main: "index.js",
+        dependencies: { bar: "0.0.2" },
+      }),
+      "packages/database/index.js": [
+        `const { readFileSync } = require("fs");`,
+        `exports.schema = () => readFileSync(require("path").join(__dirname, "schema.sql"), "utf8").trim();`,
+        `exports.bar = "bar@" + require("bar/package.json").version;`,
+        ``,
+      ].join("\n"),
+      "packages/database/schema.sql": "CREATE TABLE t (id INT);\n",
+    };
+    for (const [path, content] of Object.entries(files)) {
+      await mkdir(dirname(join(package_dir, path)), { recursive: true });
+      await writeFile(join(package_dir, path), content);
+    }
+  }
+
+  // What `rsync -a --copy-unsafe-links from/ to/` does: a symlink that points outside the
+  // copied tree becomes a copy of its target, and every other symlink stays a symlink.
+  function copyUnsafeLinks(from: string, to: string, root = to) {
+    mkdirSync(to, { recursive: true });
+    for (const entry of readdirSync(from, { withFileTypes: true })) {
+      const source = join(from, entry.name);
+      const dest = join(to, entry.name);
+      if (entry.isSymbolicLink()) {
+        const target = readlinkSync(source);
+        if (!isAbsolute(target) && !relative(root, resolve(to, target)).startsWith("..")) {
+          symlinkSync(target, dest);
+          continue;
+        }
+        const real = realpathSync(source);
+        if (statSync(real).isDirectory()) copyUnsafeLinks(real, dest, root);
+        else copyFileSync(real, dest);
+      } else if (entry.isDirectory()) {
+        copyUnsafeLinks(source, dest, root);
+      } else {
+        copyFileSync(source, dest);
+      }
+    }
+  }
+
+  const productionTrees = {
+    "bun install --production --filter": (repo: string) =>
+      install(repo, ["--frozen-lockfile", "--production", "--filter", "api", "--linker", "hoisted"]),
+    "a full install, then bun prune --production --filter": async (repo: string) => {
+      const full = await install(repo, ["--frozen-lockfile", "--linker", "hoisted"]);
+      if (full.code !== 0) return full;
+      // the full install has what the prune is there to remove
+      expect(existsSync(join(repo, "apps", "api", "node_modules", "qux", "package.json"))).toBeTrue();
+      return await run([bunExe(), "prune", "--production", "--filter", "api"], repo);
+    },
+  };
+  const copies = {
+    // the command of the guide, where the machine has it. The guide runs it in a Linux image.
+    "rsync --copy-unsafe-links": async (from: string, to: string) => {
+      const r = await run(["rsync", "-a", "--copy-unsafe-links", from + "/", to + "/"], from);
+      expect(r.err).toBe("");
+      expect(r.code).toBe(0);
+    },
+    "the same copy with node:fs": async (from: string, to: string) => copyUnsafeLinks(from, to),
+  };
+  const hasRsync = isLinux && Bun.which("rsync") !== null;
+
+  describe.each(Object.keys(productionTrees) as (keyof typeof productionTrees)[])("after %s", tree => {
+    describe.each(Object.keys(copies) as (keyof typeof copies)[])("and %s", copy => {
+      it.skipIf(copy.startsWith("rsync") && !hasRsync)("runs without the monorepo", async () => {
+        await writeMonorepo();
+        // the checkout the developers work in: the isolated linker and every dependency
+        let r = await install(package_dir, ["--linker", "isolated"]);
+        expect(r.err).not.toContain("error:");
+        expect(r.code).toBe(0);
+        const lockfile = await Bun.file(join(package_dir, "bun.lock")).text();
+
+        using stage = tempDir("self-contained-export", {});
+        const repo = join(stage, "repo");
+        const out = join(stage, "out");
+        cpSync(package_dir, repo, { recursive: true, filter: source => basename(source) !== "node_modules" });
+
+        r = await productionTrees[tree](repo);
+        expect(r.err).not.toContain("error:");
+        expect(r.code).toBe(0);
+        expect(await Bun.file(join(repo, "bun.lock")).text()).toBe(lockfile);
+
+        await copies[copy](join(repo, "apps", "api"), out);
+        await rm(repo, { recursive: true, force: true });
+
+        // the service, the workspace package with its resource, and the production
+        // packages of both: nothing dev-only (`qux`) and nothing worker-only (`@barn/moo`)
+        expect(await readdirSorted(out)).toEqual(["index.js", "node_modules", "package.json"]);
+        expect(await readdirSorted(join(out, "node_modules"))).toEqual([".bin", "@acme", "bar", "baz"]);
+        const database = join(out, "node_modules", "@acme", "database");
+        expect(lstatSync(database).isSymbolicLink()).toBeFalse();
+        expect(await readdirSorted(database)).toEqual(["index.js", "package.json", "schema.sql"]);
+
+        // the links that are left point into the folder
+        const links = readdirSync(out, { recursive: true, withFileTypes: true })
+          .filter(entry => entry.isSymbolicLink())
+          .map(entry => join(entry.parentPath, entry.name));
+        for (const link of links) {
+          expect(realpathSync(link)).toStartWith(realpathSync(out) + sep);
+        }
+        if (!isWindows) {
+          expect(links.map(link => relative(out, link))).toEqual([join("node_modules", ".bin", "baz-run")]);
+          expect(readlinkSync(links[0])).toBe(join("..", "baz", "index.js"));
+        }
+
+        r = await run([bunExe(), "index.js"], out);
+        expect(r.err).toBe("");
+        expect(r.out).toBe("api CREATE TABLE t (id INT); bar@0.0.2\n");
+        expect(r.code).toBe(0);
+
+        // the checkout is as it was
+        expect(await Bun.file(join(package_dir, "bun.lock")).text()).toBe(lockfile);
+        r = await run([bunExe(), "index.js"], join(package_dir, "apps", "worker"));
+        expect(r.err).toBe("");
+        expect(r.out).toBe("worker CREATE TABLE t (id INT); 0.1.0\n");
+        expect(r.code).toBe(0);
+      });
+    });
+  });
+});

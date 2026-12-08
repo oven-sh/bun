@@ -1158,6 +1158,9 @@ impl<'s> Program<'s> {
             has_uncommitted_measurement_cycle: false,
             variances_awaiting_commit: Default::default(),
             in_progress_variance_reads: 0,
+            assumed_comparisons: Vec::new(),
+            decisive_symbols: Vec::new(),
+            has_other_assumptions: false,
             measurements_crossed: 0,
             undecided_variances: Vec::new(),
             variances_measured: Vec::new(),
@@ -2581,6 +2584,13 @@ pub struct Checker<'p, 's> {
     size_refusals_in_queries: u64,
     /// Counts requests for the variances of a symbol that is still being measured.
     in_progress_variance_reads: u64,
+    /// The comparisons that the outermost measurement assumed to hold, because it was measuring the variances that decide
+    /// them.
+    assumed_comparisons: Vec<(TypeId, TypeId)>,
+    /// The symbols whose variances did more in that measurement than to let a comparison hold.
+    decisive_symbols: Vec<Sym>,
+    /// True if that measurement assumed anything else.
+    has_other_assumptions: bool,
     /// Counts what makes the measurement of one symbol depend on that of another that's still in progress: reads of its
     /// variances, and comparisons of its marker types.
     measurements_crossed: u64,

@@ -790,6 +790,10 @@ impl<'s> Program<'s> {
         let mut table = claims.table.lock();
         {
             let mut serial = self.serial_variances.lock();
+            // If another task has measured one of them differently, those that depend on it are different too.
+            let conflicts =
+                |&(sym, own): &(Sym, &[u8])| serial.get(&sym).is_some_and(|it| *it != own);
+            let may_share = may_share && !measured.iter().any(conflicts);
             for &(sym, variances) in measured {
                 match serial.get(&sym) {
                     Some(&first) if first == variances => {}

@@ -1,3 +1,4 @@
+use bun_core::strings;
 use rustc_hash::FxHashMap;
 
 use crate::lower::MARK_OF_MINIFIED_NAME;
@@ -7,9 +8,14 @@ const WORDS_IN_FRONT_OF_NAME: usize = 6;
 
 /// `F <file> <number> <kind> <hash> <position> <name>`
 fn find_name_in_line(line: &[u8]) -> Option<usize> {
-    let mut spaces = line.iter().enumerate().filter(|it| *it.1 == b' ');
-    let last_in_front = spaces.nth(WORDS_IN_FRONT_OF_NAME - 1)?.0;
-    line.starts_with(b"F ").then_some(last_in_front + 1)
+    if !line.starts_with(b"F ") {
+        return None;
+    }
+    let mut name = 0;
+    for _ in 0..WORDS_IN_FRONT_OF_NAME {
+        name = strings::index_of_char_pos(line, b' ', name)? + 1;
+    }
+    Some(name)
 }
 
 fn rename_functions<'n>(
@@ -17,13 +23,14 @@ fn rename_functions<'n>(
     find_name: &dyn Fn(&[u8]) -> Option<&'n [u8]>,
 ) -> Vec<u8> {
     let mut renamed = Vec::with_capacity(order_files.len());
-    for line in order_files.split_inclusive(|&byte| byte == b'\n') {
-        let text = line.strip_suffix(b"\n").unwrap_or(line);
-        let place = find_name_in_line(text).unwrap_or(text.len());
-        let name = &text[place..];
-        renamed.extend_from_slice(&text[..place]);
+    for (index, line) in strings::split(order_files, b"\n").enumerate() {
+        if index > 0 {
+            renamed.push(b'\n');
+        }
+        let place = find_name_in_line(line).unwrap_or(line.len());
+        let (before, name) = line.split_at(place);
+        renamed.extend_from_slice(before);
         renamed.extend_from_slice(find_name(name).unwrap_or(name));
-        renamed.extend_from_slice(&line[text.len()..]);
     }
     renamed
 }

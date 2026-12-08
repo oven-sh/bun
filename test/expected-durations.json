@@ -53224,6 +53224,10 @@
     "windows": 190,
     "windows-aarch64": 200
   },
+  "cli/check/super-of-generic-class-in-javascript.test.ts": {
+    "default": 600,
+    "asan": 3000
+  },
   "cli/check/surrogate-pairs-in-constants.test.ts": {
     "default": 90,
     "asan": 345,

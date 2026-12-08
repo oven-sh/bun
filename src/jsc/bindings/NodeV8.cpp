@@ -112,7 +112,7 @@ JSC_DEFINE_HOST_FUNCTION(functionQueryObjects, (JSGlobalObject * globalObject, C
 
     MarkedArgumentBuffer objects;
     if (prototype.isObject()) {
-        vm.heap.collectNow(Sync, CollectionScope::Full);
+        JSC__VM__runGC(&vm, true);
         HeapIterationScope iterationScope(vm.heap);
         vm.heap.objectSpace().forEachLiveCell(iterationScope, [&](HeapCell* cell, HeapCell::Kind kind) {
             if (!isJSCellKind(kind))

@@ -1,5 +1,5 @@
 // After type argument inference, the contextual type of `x => x` is an intersection of its own type and another function type. Combining their signatures
-// led back to the `this` parameter of `x => x`, without end.
+// led back to the `this` parameter or the type parameters of `x => x`, without end.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -54,15 +54,13 @@ export type T = typeof a extends (...a: infer P) => infer R ? R : any;
     ...files,
   });
   for (const threads of [1, 2, 8, 64]) {
-    const { stdout } = await run([bunExe(), "check", "--no-pretty", `--threads=${threads}`, "-p", "."], String(dir), {
-      ...bunEnv,
-      NO_COLOR: "1",
-    });
-    expect(
-      stdout
-        .split("\n")
-        .filter(line => line.includes("error TS"))
-        .sort(),
-    ).toEqual([...expected]);
+    const command = [bunExe(), "check", "--no-pretty", `--threads=${threads}`, "-p", "."];
+    const { stdout, stderr } = await run(command, String(dir), { ...bunEnv, NO_COLOR: "1" });
+    const errors = stdout
+      .split("\n")
+      .filter(line => line.includes("error TS"))
+      .sort();
+    const ranOutOfStack = stderr.includes("ran out of stack");
+    expect({ errors, ranOutOfStack }).toEqual({ errors: [...expected], ranOutOfStack: false });
   }
 });

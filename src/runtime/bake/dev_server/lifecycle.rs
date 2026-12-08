@@ -47,6 +47,7 @@ pub(crate) fn init(options: Options) -> JsResult<Box<DevServer>> {
                 renderer,
                 &unresolved_view,
                 bundler_options,
+                global.bun_vm().transpiler.get().options.cli_args(),
             )
             .map_err(|err| global.throw_error(err, generic_action))
     };

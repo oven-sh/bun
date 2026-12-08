@@ -9,7 +9,7 @@ function read() {
 console.log(typeof $Bun_import_meta, read() === basename(__filename), $Bun_import_meta.path === __filename);
 console.log($Bun_import_meta.url === pathToFileURL(__filename).href, typeof $Bun_import_meta.resolve);
 console.log(arguments.length, arguments[5] === $Bun_import_meta, arguments[4] === __dirname);
-console.log((function () { return this; })() === undefined, String(read).includes("$Bun_import_meta.file"), "$Bun_import_meta");
+console.log(typeof this, (function () { return this; })() === undefined, String(read).includes("$Bun_import_meta.file"), "$Bun_import_meta");
 try {
   $Bun_import_meta.nothing();
 } catch (error) {

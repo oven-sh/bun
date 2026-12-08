@@ -476,12 +476,21 @@ impl<'p, 's> Checker<'p, 's> {
                 let is_assigned_to_alias = table_flags.contains(SymFlags::ALIAS)
                     && !self.hir(sym.file).is_js
                     && (self.left_frame.as_ref()).is_some_and(|frame| frame.keeps_reported);
-                if (is_assigned_to_alias || self.is_assigned_in_cycle(value_declaration, ty))
+                let is_pattern_element = self.is_assigned_in_cycle(value_declaration, ty);
+                if (is_assigned_to_alias || is_pattern_element)
                     && let Some(stored) = self.stored_in_cycle()
                 {
                     self.p.symbol_types.insert(&self.task, sym, ty, stored);
                     return ty;
                 }
+                let left_frame = self.left_frame;
+                if is_pattern_element
+                    && let Some(stored) = self.incomplete_flow_result(Query::Symbol(sym))
+                {
+                    self.p.symbol_types.insert(&self.task, sym, ty, stored);
+                    return ty;
+                }
+                self.left_frame = left_frame;
                 self.cache_provisionally(Query::Symbol(sym), u64::from(ty.0), open);
                 let assigned = self.p.symbol_types.get(&self.task, &sym);
                 if assigned.is_none()

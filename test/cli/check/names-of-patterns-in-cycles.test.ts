@@ -76,6 +76,22 @@ export async function a() {
       `a.ts(10,7): ${circularReturn("c")}`,
     ],
   ],
+  [
+    "a parameter whose default leads back to it through a loop",
+    `declare function id<T>(x: T): T;
+function walk(a: number) {
+  let x = null;
+  while (a) x = read(a);
+  return x;
+}
+const first = (a: number) => id(walk(a));
+const value = (a: number, b: any = first(a)) => b;
+export function read(a: number, { p = value(1), q = p } = {}) {
+  return p;
+}
+`,
+    [],
+  ],
 ])("%s", async (_, text, errors) => {
   using dir = tempDir("check-names-of-patterns-in-cycles", {
     "a.ts": text,
@@ -88,5 +104,5 @@ export async function a() {
   const told = (stdout + stderr).matchAll(/^a\.ts\((\d+),(\d+)\): error .*$/gm);
   const sorted = [...told].sort((a, b) => +a[1] - +b[1] || +a[2] - +b[2]);
   expect(sorted.map(([line]) => line)).toEqual(errors);
-  expect(exitCode).toBe(1);
+  expect(exitCode).toBe(errors.length > 0 ? 1 : 0);
 });

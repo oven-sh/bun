@@ -729,9 +729,12 @@ describe("aborting mid-body fails every reader of res.body with signal.reason", 
         const readable = Readable.fromWeb(res.body!);
         const told = outcome(readable);
         if (timing === "it waits for more") {
-          // The 40 bytes arrived, and one turn later the next pull is parked.
           await once(readable, "data");
-          await new Promise(resolve => setImmediate(resolve));
+          // The 40 bytes are out and the server sends no more: the next read stays pending on the source.
+          const pending = () =>
+            (readable as Readable & { _readableState: { reading: boolean } })._readableState.reading;
+          for (let turns = 0; turns < 100 && !pending(); turns++) await new Promise(resolve => setImmediate(resolve));
+          expect(pending()).toBe(true);
         }
         if (timing === "it starts to read in the turn of the abort") {
           setImmediate(() => {

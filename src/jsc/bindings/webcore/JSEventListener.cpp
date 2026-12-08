@@ -95,6 +95,13 @@ Ref<JSEventListener> JSEventListener::create(JSC::JSObject& listener, JSC::JSObj
     return adoptRef(*new JSEventListener(&listener, &wrapper, isAttribute, CreatedFromMarkup::No, world));
 }
 
+Ref<JSEventListener> JSEventListener::createForComparison(JSC::JSObject& listener, DOMWrapperWorld& world)
+{
+    Ref result = adoptRef(*new JSEventListener(nullptr, nullptr, false, CreatedFromMarkup::No, world));
+    result->m_jsFunction = JSC::Weak<JSC::JSObject>(&listener);
+    return result;
+}
+
 JSObject* JSEventListener::initializeJSFunction(ScriptExecutionContext&) const
 {
     return nullptr;

@@ -42,6 +42,8 @@ class JSEventListener : public EventListener, public JSVMClientDataClient {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED(JSEventListener); // both bases declare allocators
 public:
     WEBCORE_EXPORT static Ref<JSEventListener> create(JSC::JSObject& listener, JSC::JSObject& wrapper, bool isAttribute, DOMWrapperWorld&);
+    // Only good for operator==. It has no wrapper, which saves a weak handle.
+    static Ref<JSEventListener> createForComparison(JSC::JSObject& listener, DOMWrapperWorld&);
 
     virtual ~JSEventListener();
 

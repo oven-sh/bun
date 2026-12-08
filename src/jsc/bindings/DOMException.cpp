@@ -82,7 +82,7 @@ auto DOMException::description(ExceptionCode ec) -> const Description&
 static DOMException::LegacyCode legacyCodeFromName(const String& name)
 {
     for (auto& description : descriptions) {
-        if (description.name == name)
+        if (description.name.length() == name.length() && description.name == name)
             return description.legacyCode;
     }
     return 0;

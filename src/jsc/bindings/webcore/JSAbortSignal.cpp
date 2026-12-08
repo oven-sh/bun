@@ -234,7 +234,7 @@ static void exposeDependentSignals(Zig::GlobalObject& globalObject, AbortSignal&
         return;
     if (!globalObject.m_dependentSignalsSymbol)
         globalObject.m_dependentSignalsSymbol.set(vm, &globalObject, Symbol::createWithDescription(vm, "kDependantSignals"_s));
-    auto name = Identifier::fromUid(globalObject.m_dependentSignalsSymbol->privateName());
+    PropertyName name { &globalObject.m_dependentSignalsSymbol->uid() };
     if (!wrapper->getDirect(vm, name))
         wrapper->putDirectCustomAccessor(vm, name, CustomGetterSetter::create(vm, jsAbortSignal_dependentSignals, nullptr), PropertyAttribute::DontEnum | PropertyAttribute::ReadOnly | PropertyAttribute::CustomAccessor);
 }
@@ -251,7 +251,7 @@ static inline JSC::EncodedJSValue jsAbortSignalConstructorFunction_anyBody(JSC::
     EnsureStillAliveScope argument0 = callFrame->argument(0);
 
     // manual conversion to nodejs error handling
-    Vector<RefPtr<AbortSignal>> signals;
+    Vector<RefPtr<AbortSignal>, 4> signals;
     auto* array = dynamicDowncast<JSArray>(argument0.value());
     bool isSequence = (array && array->isIteratorProtocolFastAndNonObservable()) || (argument0.value().isObject() && hasIteratorMethod(lexicalGlobalObject, argument0.value()));
     RETURN_IF_EXCEPTION(throwScope, {});

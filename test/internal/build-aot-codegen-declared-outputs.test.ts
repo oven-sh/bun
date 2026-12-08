@@ -10,7 +10,7 @@
 import { describe, expect, test } from "bun:test";
 import { bunExe, bunRun, tempDir } from "harness";
 import { readdirSync } from "node:fs";
-import { resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 
 import {
   builtinTableRust,
@@ -166,10 +166,10 @@ const prebuilt = engineAt(undefined);
 function noSources(lists: Partial<Sources> = {}): Sources {
   return sourceLists({
     removableFeatures: [],
-    builtinsTableCodegen: [],
+    builtinsTableDeclarations: [],
     bindgen: [],
     js: [],
-    jsCodegen: [],
+    bunTypes: [],
     aotPrelude: [],
     nativeModuleLoadSites: [],
     nativeCallSites: [],
@@ -211,7 +211,7 @@ describe("emitRemovableFeatures", () => {
       emitRemovableFeatures({ n, cfg, sources: noSources(), o });
 
       const script = resolve(cfg.cwd, "src", "codegen", "generate-removable-features.ts");
-      expect(await bunRun(["run", script, cfg.cwd, cfg.codegenDir])).toSpawn("");
+      expect(await bunRun(["run", script, `--root=${cfg.cwd}`, `--codegen-path=${cfg.codegenDir}`])).toSpawn("");
 
       expect(edgeOutputs(n, removableFeaturesJson(cfg))).toEqual(inCodegenDir(c, readdirSync(cfg.codegenDir)));
     },
@@ -279,25 +279,15 @@ describe("emitBuiltinsTable", () => {
     using dir = tempDir("build-aot-builtins-table", {});
     const { cfg, n, o } = configure(String(dir));
     const script = resolve(cfg.cwd, "src", "codegen", "builtins", "index.ts");
-    const prelude = resolve(cfg.cwd, "src", "aot", "prelude", "map-set.ts");
 
-    emitBuiltinsTable({
-      n,
-      cfg,
-      sources: noSources({ builtinsTableCodegen: [script], aotPrelude: [prelude] }),
-      o,
-      engine: checkout,
-    });
+    emitBuiltinsTable({ n, cfg, sources: noSources(), o, engine: checkout });
 
     const inDir = namesInCodegenDir.map(name => resolve(cfg.codegenDir, name));
     const cpp = resolve(cfg.codegenDir, "BunAOTHostBindings.cpp");
     expect(
       [builtinTableRust(cfg), builtinUsesJson(cfg), engineFunctionsJson(cfg)].filter(p => !inDir.includes(p)),
     ).toEqual([]);
-    expect(normalized(n.target(cpp).outputs)).toEqual(
-      expect.arrayContaining(normalized([...inDir, ...checkout.builtinTableOutputs])),
-    );
-    expect(normalized(o.all)).toEqual(normalized([...inDir, ...checkout.builtinTableOutputs]));
+    expect(normalized(n.target(cpp).outputs)).toEqual(normalized([...inDir, ...checkout.builtinTableOutputs]));
     expect(normalized(o.rustInputs)).toEqual(normalized(inDir.filter(p => p.endsWith(".rs"))));
     const table = inDir.filter(p => /AOTBuiltinTable\w+\.cpp$/.test(p));
     expect(o.cppSources).toEqual([cpp, ...table]);
@@ -306,18 +296,34 @@ describe("emitBuiltinsTable", () => {
 
     const inputs = edgeInputs(n, cpp);
     expect(inputs).toEqual(
-      expect.arrayContaining(
-        [
-          prelude,
-          ...checkout.schemaInputs,
-          ...checkout.builtinTableInputs,
-          resolve(cfg.cwd, "src", "jsc", "bindings", "ZigGlobalObject.lut.txt"),
-        ].map(p => n.rel(p)),
-      ),
+      expect.arrayContaining([...checkout.schemaInputs, ...checkout.builtinTableInputs].map(p => n.rel(p))),
     );
     expect(inputs.filter(input => input === n.rel(script))).toHaveLength(1);
     expect(edgeArgs(n, cpp)).toContain(`--javascriptcore=${checkout.javaScriptCore}`);
     expect(edgeArgs(n, cpp)).not.toContain("--prebuilt-generated");
+  });
+
+  test("the sources are inputs of the steps that read them, and the table waits for none that reads Rust", () => {
+    using dir = tempDir("build-aot-builtins-table-steps", {});
+    const { cfg, n, o } = configure(String(dir));
+    const [js, cpp, rust] = ["a.ts", "a.cpp", "a.rs"].map(name => resolve(cfg.cwd, "src", name));
+    const sources = noSources({ js: [js], nativeModuleLoadSites: [cpp], nativeCallSites: [rust] });
+
+    emitBuiltinsTable({ n, cfg, sources, o, engine: checkout });
+
+    const readersOf = (file: string) =>
+      n.edges.filter(edge => edge.inputs.includes(file)).map(edge => basename(edge.outputs[0]));
+    expect({ js: readersOf(js), cpp: readersOf(cpp), rust: readersOf(rust) }).toEqual({
+      js: ["aot_host_declarations.json", "aot_syntax_uses.json"],
+      cpp: ["aot_host_declarations.json", "aot_native_calls.checked"],
+      rust: ["aot_native_calls.checked"],
+    });
+    const table = n.target(builtinTableRust(cfg));
+    expect(table.inputs.filter(file => dirname(file) === cfg.codegenDir).map(file => basename(file))).toEqual([
+      "aot_host_declarations.json",
+      "aot_syntax_uses.json",
+    ]);
+    expect(table.validations.map(file => basename(file))).toEqual(["aot_native_calls.checked"]);
   });
 
   test("with a prebuilt engine it is told where that engine's generated files lie", () => {
@@ -343,7 +349,8 @@ describe("emitBuiltinSources", () => {
     using dir = tempDir("build-aot-builtin-sources", {});
     const { cfg, n, o } = configure(String(dir));
 
-    emitBuiltinSources({ n, cfg, sources: noSources(), o, engine: checkout });
+    const declarations = resolve(cfg.cwd, "packages", "bun-types", "new", "index.d.ts");
+    emitBuiltinSources({ n, cfg, sources: noSources({ bunTypes: [declarations] }), o, engine: checkout });
 
     const manifest = resolve(cfg.codegenDir, "builtins.manifest");
     const archive = resolve(cfg.codegenDir, "builtin_sources.bin");
@@ -353,6 +360,8 @@ describe("emitBuiltinSources", () => {
     // A file that the table's step writes: this step runs behind it.
     expect(edgeInputs(n, archive)).toContain(n.rel(engineFunctionsJson(cfg)));
     expect(edgeArgs(n, archive)).toContain(`--engine-functions=${engineFunctionsJson(cfg)}`);
+    // Its directory may be one that the last run took nothing from.
+    expect(edgeInputs(n, archive)).toContain(n.rel(declarations));
     // Files that the steps of src/js and of src/runtime.bun.js write.
     expect(edgeInputs(n, archive)).toEqual(
       expect.arrayContaining([o.internalModulesBin, o.bundledHelpers].map(p => n.rel(p))),

@@ -258,6 +258,7 @@ struct SourceEntry {
     loader: Loader,
     byte_count: u64,
     depends_on_more_than_source: bool,
+    is_second_form: bool,
     public_path: Box<[u8]>,
     display_path: OnceLock<Box<[u8]>>,
     diagnostic_path: Box<[u8]>,
@@ -278,6 +279,8 @@ pub struct Sources {
     entry_points_found_by_computed_names: Vec<FileId>,
     found_entry_point_count: usize,
     manifest: &'static Manifest,
+    /// `--obfuscate`: the program sees the paths that its files have in the executable, and no path of the machine that built it.
+    hides_source_paths: bool,
     holds_source_paths: Arc<AtomicBool>,
 }
 
@@ -293,6 +296,10 @@ impl Sources {
 
     pub fn depends_on_more_than_source(&self, file: FileId) -> bool {
         self.entries[file.idx()].depends_on_more_than_source
+    }
+
+    pub fn is_second_form(&self, file: FileId) -> bool {
+        self.entries[file.idx()].is_second_form
     }
 
     pub fn is_data(&self, file: FileId) -> bool {
@@ -358,7 +365,7 @@ impl Sources {
 
     fn find_source_path(&self, file: FileId) -> Option<Vec<u8>> {
         let entry = &self.entries[file.idx()];
-        if is_name_of_text(&entry.diagnostic_path) {
+        if self.hides_source_paths || is_name_of_text(&entry.diagnostic_path) {
             return None;
         }
         let path = bun_paths::to_native(&entry.diagnostic_path).into_owned();
@@ -376,7 +383,8 @@ impl Sources {
     }
 
     pub fn note_source_paths_at_run_time(&self) {
-        self.holds_source_paths.store(true, Ordering::Relaxed);
+        self.holds_source_paths
+            .store(!self.hides_source_paths, Ordering::Relaxed);
     }
 
     pub fn holds_source_paths(&self) -> bool {

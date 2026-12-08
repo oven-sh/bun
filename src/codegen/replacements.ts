@@ -1,9 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import NodeErrors from "../jsc/bindings/ErrorCode.ts";
-import jsclasses from "./../jsc/bindings/js_classes";
-import { sliceSourceCode } from "./builtin-parser";
-import { registerNativeCall } from "./generate-js2native";
+import jsclasses from "../jsc/bindings/js_classes.ts";
 
 // This is a list of extra syntax replacements to do. Kind of like macros
 // These are only run on code itself, not string contents or comments.
@@ -103,7 +101,7 @@ replacements.push({
 // Classes and objects in ZigGlobalObject.lut.txt. `Blob` becomes `@natives.Blob` (NativeGlobals, ZigGlobalObject.cpp).
 // Its functions are left out, except nativeFunctions: the one in `@natives` is not the one on globalThis.
 export const nativeGlobals = Array.from(
-  readFileSync(join(import.meta.dir, "../jsc/bindings/ZigGlobalObject.lut.txt"), "utf8").matchAll(
+  readFileSync(join(import.meta.dirname, "../jsc/bindings/ZigGlobalObject.lut.txt"), "utf8").matchAll(
     /^ +(\w+) +(\S+) +(\S+)$/gm,
   ),
 )
@@ -187,13 +185,14 @@ export const enums = {
   ],
 };
 
-// These are passed to --define to the bundler
-const debug = process.argv[2] === "--debug=ON";
-/** Schemas this build only takes types from (`isCompiled` in scripts/build/codegen.ts). `$bindgen` of one is `void 0`, which the minifier folds. */
-const typesOnly = (process.argv.find(arg => arg.startsWith("--types-only=")) ?? "=").split("=")[1].split(",");
-export const define: Record<string, string> = {
-  "process.env.NODE_ENV": JSON.stringify(debug ? "development" : "production"),
-  "IS_BUN_DEVELOPMENT": String(debug),
+export interface Target {
+  debug: boolean;
+  /** As `process.platform` and `process.arch` have them. */
+  platform: string;
+  arch: string;
+}
+
+const constants = {
   // `bun compile` replaces the value: false in an executable that refuses code that was not compiled into it.
   "CAN_LOAD_CODE_AT_RUN_TIME": "true",
   "CAN_LOAD_ADDONS_AT_RUN_TIME": "true",
@@ -211,180 +210,36 @@ export const define: Record<string, string> = {
   "CAN_LOAD_NODE_PATH": "true",
   // `bun compile` replaces the value: true where these files are compiled ahead of time.
   "IS_COMPILED_AHEAD_OF_TIME": "false",
-
-  "process.platform": JSON.stringify(Bun.env.TARGET_PLATFORM ?? process.platform),
-  "process.arch": JSON.stringify(Bun.env.TARGET_ARCH ?? process.arch),
 };
 
-// ------------------------------ //
+/** What the enums define, by the name without the `$`. */
+export const enumDefines: Record<string, string> = Object.fromEntries(
+  Object.entries(enums).flatMap(([name, keys]) => [
+    [`${name}IdToLabel`, "[" + keys.map(k => `"${k}"`).join(", ") + "]"],
+    [`${name}LabelToId`, "{" + keys.map((k, i) => `"${k}": ${i + 1}`).join(", ") + "}"],
+  ]),
+);
 
-for (const [name, keys] of Object.entries(enums)) {
-  define[`$${name}IdToLabel`] = "[" + keys.map(k => `"${k}"`).join(", ") + "]";
-  define[`$${name}LabelToId`] = "{" + keys.map((k, i) => `"${k}": ${i + 1}`).join(", ") + "}";
-}
-
-for (const name of globalsToPrefix) {
-  define[name] = "__intrinsic__" + name;
-}
-
-for (const name of nativeGlobals) {
-  define[name] = define["globalThis." + name] = "__intrinsic__natives." + name;
-}
-
-for (const name of nativeFunctions) {
-  define[name] = "__intrinsic__natives." + name;
-}
-
-for (const key in define) {
-  if (key.startsWith("$")) {
-    define["__intrinsic__" + key.slice(1)] = define[key];
-    delete define[key];
-  }
+/** The bundler's `define`. */
+export function definesFor({ debug, platform, arch }: Target): Record<string, string> {
+  const define: Record<string, string> = {
+    "process.env.NODE_ENV": JSON.stringify(debug ? "development" : "production"),
+    "IS_BUN_DEVELOPMENT": String(debug),
+    ...constants,
+    "process.platform": JSON.stringify(platform),
+    "process.arch": JSON.stringify(arch),
+  };
+  for (const name of globalsToPrefix) define[name] = "__intrinsic__" + name;
+  for (const name of nativeGlobals) define[name] = define["globalThis." + name] = "__intrinsic__natives." + name;
+  for (const name of nativeFunctions) define[name] = "__intrinsic__natives." + name;
+  for (const [name, value] of Object.entries(enumDefines)) define["__intrinsic__" + name] = value;
+  return define;
 }
 
 export interface ReplacementRule {
   from: RegExp;
   to?: string;
   toRaw?: string;
-}
-
-export const function_replacements = [
-  "$debug",
-  "$assert",
-  "$cpp",
-  "$newCppFunction",
-  "$isPromiseFulfilled",
-  "$isPromiseRejected",
-  "$isPromisePending",
-  "$bindgen",
-];
-const function_regexp = new RegExp(`__intrinsic__(${function_replacements.join("|").replaceAll("$", "")})`);
-
-/** Applies source code replacements as defined in `replacements` */
-let anyReplacement: RegExp | undefined;
-
-export function applyReplacements(src: string, length: number) {
-  let slice = src.slice(0, length);
-  let rest = src.slice(length);
-  slice = slice.replace(/([^a-zA-Z0-9_\$])\$([a-zA-Z0-9_]+\b)/gm, `$1__intrinsic__$2`);
-  anyReplacement ??= new RegExp(replacements.map(replacement => replacement.from.source).join("|"));
-  if (anyReplacement.test(slice)) {
-    for (const replacement of replacements) {
-      slice = slice.replace(
-        replacement.from,
-        replacement.toRaw ?? replacement.to!.replaceAll("$", "__intrinsic__").replaceAll("%", "$"),
-      );
-    }
-  }
-  let match;
-  if ((match = slice.match(function_regexp)) && rest.startsWith("(")) {
-    const name = match[1];
-    if (name === "debug") {
-      const innerSlice = sliceSourceCode(rest, true);
-      return [
-        slice.slice(0, match.index) + "(IS_BUN_DEVELOPMENT?$debug_log" + innerSlice.result + ":void 0)",
-        innerSlice.rest,
-        true,
-      ];
-    } else if (name === "assert") {
-      const checkSlice = sliceSourceCode(rest, true, undefined, true);
-      let rest2 = checkSlice.rest;
-      let extraArgs = "";
-      if (checkSlice.result.at(-1) === ",") {
-        const sliced = sliceSourceCode("(" + rest2.slice(1), true, undefined, false);
-        extraArgs = ", " + sliced.result.slice(1, -1);
-        rest2 = sliced.rest;
-      }
-      return [
-        slice.slice(0, match.index) +
-          "!(IS_BUN_DEVELOPMENT?$assert(" +
-          checkSlice.result.slice(1, -1) +
-          "," +
-          JSON.stringify(
-            checkSlice.result
-              .slice(1, -1)
-              .replace(/__intrinsic__/g, "$")
-              .trim(),
-          ) +
-          extraArgs +
-          "):void 0)",
-        rest2,
-        true,
-      ];
-    } else if (["cpp", "newCppFunction"].includes(name)) {
-      const is_create_fn = name.startsWith("new");
-
-      const inner = sliceSourceCode(rest, true);
-      let args;
-      try {
-        const str =
-          "[" +
-          inner.result
-            .slice(1, -1)
-            .replaceAll("'", '"')
-            .replace(/,[\s\n]*$/s, "") +
-          "]";
-        args = JSON.parse(str);
-      } catch {
-        throw new Error(`Call is not known at bundle-time: '$${name}${inner.result}'`);
-      }
-      if (
-        args.length != (is_create_fn ? 3 : 2) ||
-        typeof args[0] !== "string" ||
-        typeof args[1] !== "string" ||
-        (is_create_fn && typeof args[2] !== "number")
-      ) {
-        if (is_create_fn) {
-          throw new Error(`$${name} takes three arguments, but got '$${name}${inner.result}'`);
-        } else {
-          throw new Error(`$${name} takes two string arguments, but got '$${name}${inner.result}'`);
-        }
-      }
-
-      const id = registerNativeCall("cpp", args[0], args[1], is_create_fn ? args[2] : null);
-
-      return [slice.slice(0, match.index) + "__intrinsic__lazy(" + id + ")", inner.rest, true];
-    } else if (name === "isPromiseFulfilled" || name === "isPromiseRejected" || name === "isPromisePending") {
-      const inner = sliceSourceCode(rest, true);
-      // JSC::JSPromise::Status: Pending = 0, Fulfilled = 1, Rejected = 2.
-      const status = name === "isPromisePending" ? 0 : name === "isPromiseFulfilled" ? 1 : 2;
-      let args;
-      if (debug) {
-        // use a property on @lazy as a temporary holder for the expression. only in debug!
-        args = `($assert(__intrinsic__isPromise(__intrinsic__lazy.temp=${inner.result.slice(0, -1)}))),__intrinsic__peekPromiseStatus(__intrinsic__lazy.temp) === (__intrinsic__lazy.temp = undefined, ${status}))`;
-      } else {
-        args = `(__intrinsic__peekPromiseStatus${inner.result} === ${status})`;
-      }
-      return [slice.slice(0, match.index) + args, inner.rest, true];
-    } else if (name === "bindgen") {
-      const inner = sliceSourceCode(rest, true);
-      let args;
-      try {
-        const str =
-          "[" +
-          inner.result
-            .slice(1, -1)
-            .replaceAll("'", '"')
-            .replace(/,[\s\n]*$/s, "") +
-          "]";
-        args = JSON.parse(str);
-      } catch {
-        throw new Error(`Call is not known at bundle-time: '$${name}${inner.result}'`);
-      }
-      if (args.length != 2 || typeof args[0] !== "string" || typeof args[1] !== "string") {
-        throw new Error(`$${name} takes two string arguments, but got '$${name}${inner.result}'`);
-      }
-
-      if (typesOnly.includes(args[0])) return [slice.slice(0, match.index) + "void 0", inner.rest, true];
-
-      const id = registerNativeCall("bind", args[0], args[1], null);
-
-      return [slice.slice(0, match.index) + "__intrinsic__lazy(" + id + ")", inner.rest, true];
-    } else {
-      throw new Error("Unknown preprocessor macro " + name);
-    }
-  }
-  return [slice, rest, false];
 }
 
 /** Applies source code replacements as defined in `globalReplacements` */

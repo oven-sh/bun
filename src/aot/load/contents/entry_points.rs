@@ -138,12 +138,19 @@ pub(crate) struct NameOfLoad {
     pub leads_to: FileId,
 }
 
+/// `@scope/name` of `@scope/name/file`.
+fn package_of(name: &[u8]) -> &[u8] {
+    let after_scope = match name.starts_with(b"@") {
+        true => strings::index_of_char_usize(name, b'/').map_or(name.len(), |at| at + 1),
+        false => 0,
+    };
+    let end = strings::index_of_char_pos(name, b'/', after_scope);
+    &name[..end.unwrap_or(name.len())]
+}
+
 /// `path` lies in `node_modules/<the package of name>` beside the file or further up: no link leads there.
 fn lies_where_name_is_looked_for(file_name: &[u8], name: &[u8], path: &[u8]) -> bool {
-    let parts = if name.starts_with(b"@") { 2 } else { 1 };
-    let mut ends = (0..name.len()).filter(|&at| name[at] == b'/');
-    let package = &name[..ends.nth(parts - 1).unwrap_or(name.len())];
-    let folder = [&b"/node_modules/"[..], package, b"/"].concat();
+    let folder = [&b"/node_modules/"[..], package_of(name), b"/"].concat();
     let mut looked_up_to = 0;
     while let Some(at) = strings::index_of(&path[looked_up_to..], &folder) {
         let above = &path[..looked_up_to + at];
@@ -643,11 +650,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 let folders: Vec<Vec<u8>> = folders.collect();
                 let name = code.atoms().bytes(of_site[0].0);
                 let host = self.input.host;
-                let package = bun_paths::is_package_path(name).then(|| {
-                    let parts = if name.starts_with(b"@") { 2 } else { 1 };
-                    let end = name.iter().enumerate().filter(|it| *it.1 == b'/');
-                    &name[..end.map(|it| it.0).nth(parts - 1).unwrap_or(name.len())]
-                });
+                let package = bun_paths::is_package_path(name).then(|| package_of(name));
                 let holds_package = |folder: &[u8]| {
                     package.is_some_and(|it| host.is_dir(&[folder, b"/node_modules/", it].concat()))
                 };

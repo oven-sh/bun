@@ -203,9 +203,10 @@ impl StandaloneModuleGraph {
             .filter(|file| !self.has_file_vanished(file.name))
     }
 
-    /// What a program reads as data: not the file of a compiled entry point or a file that the program only asks about, which are in the graph for their names alone.
+    /// What a program reads as data: not the file of a compiled entry point, which is in the graph for its name alone.
     pub fn find_data(&self, name: &[u8]) -> Option<&File> {
-        self.find_ref(name).filter(|file| self.has_data(file))
+        self.find_ref(name)
+            .filter(|file| !self.is_file_of_compiled_entry_point(file))
     }
 
     /// What a program loads as a library. What the program itself has written is on the disk: `find_written_code`. What another process has written there is not trusted, so the embedded file is loaded.
@@ -214,11 +215,7 @@ impl StandaloneModuleGraph {
             return None;
         }
         self.find_embedded_file(name)
-            .filter(|file| self.has_data(file))
-    }
-
-    fn has_data(&self, file: &File) -> bool {
-        !self.is_file_of_compiled_entry_point(file) && !self.has_no_file_contents(file)
+            .filter(|file| !self.is_file_of_compiled_entry_point(file))
     }
 
     pub fn contains_file(&self, name: &[u8]) -> bool {
@@ -567,8 +564,7 @@ impl StandaloneModuleGraph {
 /// This crate depends on `bun_resolver`, so the resolver stores the graph as a `&'static` trait object.
 impl bun_resolver::StandaloneModuleGraph for StandaloneModuleGraph {
     fn find_assume_standalone_path(&self, name: &[u8]) -> Option<&'static [u8]> {
-        let file = self.lookup_file(name)?;
-        (!self.has_no_file_contents(file)).then_some(file.name)
+        self.lookup_file(name).map(|file| file.name)
     }
 
     fn base_public_path_with_default_suffix(&self) -> &'static [u8] {

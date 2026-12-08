@@ -40,6 +40,7 @@ use crate::diagnostics::{
     FileDiagnostic, LoadMessages, log_diagnostic, range_of_node, syntax_errors_of,
 };
 use crate::load::builtin_uses::{self, BuiltinUseInput};
+use crate::load::bun_run_parser::parses_in_bun_run;
 use crate::load::bundled_commonjs::{
     blank_commonjs_wrapper, blank_commonjs_wrapper_with_tail, is_bundled_commonjs,
 };
@@ -1944,6 +1945,9 @@ impl CodeHost for LoadHost<'_> {
             true => describe_parse_failure(&hir, text),
             false => None,
         };
+        let parse_failure = parse_failure.filter(|_| {
+            !fails_where_loaded || !parses_in_bun_run(path, text, loader, request.settings)
+        });
         if parse_failure.is_some()
             && !self.input.options.aot.runs_in_place
             && request.loader == BY_NAME

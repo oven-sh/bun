@@ -384,7 +384,7 @@ impl<'a> Transpiler<'a> {
 }
 
 // ══════════════════════════════════════════════════════════════════════════
-// `configure_linker` / `run_env_loader`
+// `configure_from_tsconfig` / `run_env_loader`
 // ══════════════════════════════════════════════════════════════════════════
 
 use bun_resolver::tsconfig_json::TSConfigJSON;
@@ -430,12 +430,12 @@ fn merge_tsconfig_jsx_into(tsconfig: &TSConfigJSON, out: &mut crate::options_imp
 }
 
 impl<'a> Transpiler<'a> {
-    /// Configures JSX from the nearest `tsconfig.json`.
-    pub fn configure_linker(&mut self) {
+    /// Configures JSX, decorators and class fields from the top-level directory's `tsconfig.json`.
+    pub fn configure_from_tsconfig(&mut self) {
         // Most of the time, this will already be cached
         let top_level_dir = Fs::FileSystem::get().top_level_dir();
         if let Ok(Some(root_dir)) = self.resolver.read_dir_info(top_level_dir) {
-            if let Some(tsconfig) = self.resolver.tsconfig_json(&root_dir) {
+            if let Some(tsconfig) = self.resolver.tsconfig_json(root_dir) {
                 // If we don't explicitly pass JSX, try to get it from the root tsconfig
                 if self.options.transform_options.jsx.is_none() {
                     self.options.jsx = jsx_pragma_from_resolver(&tsconfig.jsx);
@@ -502,7 +502,7 @@ impl<'a> Transpiler<'a> {
                     _ => return Ok(()),
                 };
 
-                if let Some(tsconfig) = self.resolver.tsconfig_json(&dir_info) {
+                if let Some(tsconfig) = self.resolver.tsconfig_json(dir_info) {
                     merge_tsconfig_jsx_into(&tsconfig, &mut self.options.jsx);
                 }
 

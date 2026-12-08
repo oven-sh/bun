@@ -233,6 +233,9 @@ fn retain_all_a_program_can_enter(retained: &mut RetainedFeatures, input: &TrimI
         features.subtract(&Feature::all_entered_from(EnteredFrom::CompiledCode));
         if !builds_executables && !can_enter_test_runner(input.used) {
             features.subtract(&FeatureSet::from_features(&[Feature::Test]));
+            // What could load any module by name could load "bun:test" too.
+            features.subtract(&Feature::all_that_leave_with_their_module());
+            features.union_with(&input.used.of_modules_in_image);
         }
     }
     retained.insert_set(&features, RetainReason::NotRequested);
@@ -876,6 +879,33 @@ mod tests {
         }
         let option = decide_with_option(RuntimeRequirement::RuntimeCode, &whole);
         assert!(!option.unused.contains(Feature::Test));
+    }
+
+    #[test]
+    fn feature_of_a_module_stays_where_program_can_load_it() {
+        let whole = TrimRequest::default();
+        for feature in Feature::all_that_leave_with_their_module().iter() {
+            let keeps =
+                |used: UsedFeatures| !decide_request(&used, &whole).unused.contains(feature);
+            assert!(!keeps(using(&[])), "{feature:?}");
+            for used in [
+                feature,
+                Feature::ShadowRealm,
+                Feature::WorkerConstructor,
+                Feature::Bundler,
+            ] {
+                assert!(keeps(using(&[used])), "{feature:?} {used:?}");
+            }
+            for cause in UnseenCodeCause::ALL {
+                assert!(keeps(UsedFeatures::with_cause(cause)), "{cause:?}");
+            }
+            assert!(keeps(UsedFeatures {
+                of_modules_in_image: FeatureSet::from_features(&[feature]),
+                ..using(&[])
+            }));
+            let option = decide_with_option(RuntimeRequirement::RuntimeCode, &whole);
+            assert!(!option.unused.contains(feature), "{feature:?}");
+        }
     }
 
     #[test]

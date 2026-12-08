@@ -37,6 +37,7 @@
 // A `bun build --compile` executable may carry ahead-of-time bytecode for the internal modules the app uses
 // (StandaloneModuleGraph, Flags::HAS_BUILTIN_BYTECODE); those bytes live in the executable for the life of the process.
 extern "C" bool Bun__standaloneInternalModuleBytecode(void* bunVM, uint32_t id, const uint8_t** bytes, size_t* size, uint32_t* entryOffset);
+extern "C" bool Bun__decompressInternalModule(const char* frame, size_t frameLength, Latin1Character* source, size_t sourceLength);
 extern "C" JSC::EncodedJSValue Bun__createModuleNotCompiledInError(JSC::JSGlobalObject*, Bun::ErrorCode, const BunString* specifier);
 
 namespace Bun {
@@ -221,7 +222,13 @@ static String internalModuleSource(uint32_t id)
 static String internalModuleSource(uint32_t id)
 {
     const auto& m = internalModuleRecord(id);
-    return internalModuleString(m.codeOffset, m.codeLength);
+    uint32_t decompressedLength = InternalModuleRegistryConstants::decompressedLengths[id];
+    if (!decompressedLength || !m.codeLength)
+        return internalModuleString(m.codeOffset, m.codeLength);
+    std::span<Latin1Character> characters;
+    String source = String::createUninitialized(decompressedLength, characters);
+    RELEASE_ASSERT(Bun__decompressInternalModule(bun_internal_modules_data + m.codeOffset, m.codeLength, characters.data(), characters.size()));
+    return source;
 }
 #endif
 
@@ -744,7 +751,7 @@ static String checkLazyFunctionTable(JSC::VM& vm, uint32_t id, unsigned& lazyFun
     JSC::SourceProviderCache* parsedCache = vm.addSourceProviderCache(parsed.provider());
     JSC::SourceProviderCache* prefilledCache = vm.addSourceProviderCache(prefilled.provider());
     unsigned found = 0;
-    for (unsigned offset = 0; offset < m.codeLength; ++offset) {
+    for (unsigned offset = 0; offset < parsed.provider()->source().length(); ++offset) {
         const JSC::SourceProviderCacheItem* expected = parsedCache->get(offset);
         const JSC::SourceProviderCacheItem* actual = prefilledCache->get(offset);
         if (!actual)

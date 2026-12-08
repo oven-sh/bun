@@ -9,13 +9,15 @@
 //! [`Builtins::parse`]; the accessors cannot panic on a validated view.
 
 use core::mem::size_of;
+use std::borrow::Cow;
 
 use crate::image::KnownSection;
 use crate::read_struct;
 use crate::section::{SectionError, find_known_section};
 
 const MAGIC: &[u8; 8] = b"BUNBLTNS";
-const FORMAT_VERSION: u32 = 2;
+const FORMAT_VERSION: u32 = 3;
+const ZSTD_FRAME_MAGIC: &[u8; 4] = b"\x28\xB5\x2F\xFD";
 pub const HEADER_SIZE: usize = 48;
 const RECORD_SIZE: usize = 6 * 4;
 
@@ -53,8 +55,20 @@ pub struct Module<'a> {
     pub name: &'a [u8],
     /// `builtin://node/fs`
     pub url: &'a [u8],
-    /// Latin-1 module source as InternalModuleRegistry compiles it.
-    pub source: &'a [u8],
+    /// The source, or a zstd frame of it (src/codegen/compressed-modules.ts).
+    code: &'a [u8],
+}
+
+impl<'a> Module<'a> {
+    /// Latin-1 module source as InternalModuleRegistry compiles it. Empty if `--trim` removed it.
+    pub fn source(&self) -> Result<Cow<'a, [u8]>, BuiltinsError> {
+        if !self.code.starts_with(ZSTD_FRAME_MAGIC) {
+            return Ok(Cow::Borrowed(self.code));
+        }
+        bun_zstd::decompress_alloc(self.code)
+            .map(Cow::Owned)
+            .map_err(|_| BuiltinsError::Invalid)
+    }
 }
 
 /// A validated view over one executable's builtins section.
@@ -146,6 +160,13 @@ impl<'a> Builtins<'a> {
         }
     }
 
+    /// Fails if a compressed module does not decompress, which [`Builtins::parse`] does not look at.
+    pub fn check_sources(&self) -> Result<(), BuiltinsError> {
+        (0..self.count)
+            .filter_map(|id| self.module(id))
+            .try_for_each(|module| module.source().map(drop))
+    }
+
     pub fn module(&self, id: u32) -> Option<Module<'a>> {
         if id >= self.count {
             return None;
@@ -156,7 +177,7 @@ impl<'a> Builtins<'a> {
         Some(Module {
             name: span(0),
             url: span(1),
-            source: span(2),
+            code: span(2),
         })
     }
 

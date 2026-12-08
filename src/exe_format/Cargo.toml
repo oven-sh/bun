@@ -17,6 +17,7 @@ libc.workspace = true
 bun_core.workspace = true
 bun_sha_hmac.workspace = true
 bun_sys.workspace = true
+bun_zstd.workspace = true
 
 [dev-dependencies]
 bun_sema_standalone = { path = "../sema/standalone" }

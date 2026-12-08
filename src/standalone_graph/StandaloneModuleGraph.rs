@@ -3141,7 +3141,7 @@ pub fn target_builtins(
             if !(image.read)(offset, &mut section) {
                 return Err(BuiltinsError::Invalid);
             }
-            Builtins::parse(&section)?;
+            Builtins::parse(&section)?.check_sources()?;
             Ok(section)
         })
     }) {

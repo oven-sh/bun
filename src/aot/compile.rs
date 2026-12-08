@@ -105,6 +105,8 @@ pub struct Compilation {
     pub(crate) holds_source_paths: bool,
     #[cfg(not(test))]
     pub(crate) names_added_to_builtins: Vec<(u32, Vec<u8>)>,
+    #[cfg(not(test))]
+    pub(crate) features_of_modules: bun_trim::FeatureSet,
 }
 
 #[derive(Copy, Clone, Default, PartialEq, Eq, Debug)]
@@ -415,6 +417,11 @@ pub fn compile(
     };
     #[cfg(not(test))]
     let names_added_to_builtins = collect_names_added_to_builtins(&output.program);
+    #[cfg(not(test))]
+    let features_of_modules = {
+        let modules = output.program.modules.iter();
+        engine::features_of_modules(modules.filter_map(|module| module.runtime_module))
+    };
     let (bytes, mut output) = match build.emit(output) {
         Ok(emitted) => emitted,
         Err(stage) => return Err(build.finish::<()>(Err(stage), log).unwrap_err()),
@@ -451,6 +458,8 @@ pub fn compile(
         holds_source_paths,
         #[cfg(not(test))]
         names_added_to_builtins,
+        #[cfg(not(test))]
+        features_of_modules,
     };
     match has_errors {
         false => Ok(compilation),

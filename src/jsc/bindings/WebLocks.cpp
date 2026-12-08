@@ -61,11 +61,12 @@ struct LockManager {
     // Calls `visit(index, isGrantable)` for the requests that can make progress, until it answers true.
     void forEachRequestThatCanProceed(NOESCAPE const auto& visit) WTF_REQUIRES_LOCK(lock)
     {
-        HashMap<String, bool> firstIsShared;
+        HashMap<String, bool> allAreShared;
         for (size_t i = 0; i < pending.size(); i++) {
             auto& request = pending[i];
-            auto first = firstIsShared.add(request.name, request.shared);
-            bool waitsForEarlier = !first.isNewEntry && !(request.shared && first.iterator->value);
+            auto soFar = allAreShared.add(request.name, true);
+            soFar.iterator->value &= request.shared;
+            bool waitsForEarlier = !soFar.isNewEntry && !soFar.iterator->value;
             bool grantable = !waitsForEarlier && isGrantable(request);
             if ((grantable || request.ifAvailable) && visit(i, grantable))
                 return;

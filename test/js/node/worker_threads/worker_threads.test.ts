@@ -3804,3 +3804,31 @@ test("the module loads where the first tries find no room on the stack", async (
       console.log(atTheBrink(() => typeof process.nextTick), atTheBrink(() => typeof require("node:worker_threads").Worker));`;
   expect(await bunRun(["-e", script])).toSpawn("function function");
 });
+
+test("a shared lock waits for an exclusive request that is queued behind another thread's shared one", async () => {
+  const { locks } = navigator;
+  const blocked = new Int32Array(new SharedArrayBuffer(4));
+  const order: string[] = [];
+  let finished!: Promise<unknown>;
+  await locks.request("a", async () => {
+    const worker = new Worker(
+      `const { parentPort, workerData } = require("worker_threads");
+      const alive = setInterval(() => {}, 1e6);
+      navigator.locks.request("a", { mode: "shared" }, () => clearInterval(alive));
+      parentPort.postMessage("requested");
+      Atomics.wait(workerData, 0, 0);`,
+      { eval: true, workerData: blocked },
+    );
+    await once(worker, "message");
+    finished = Promise.all([
+      locks.request("a", () => order.push("exclusive")),
+      locks.request("a", { mode: "shared" }, () => order.push("shared")),
+      once(worker, "exit"),
+    ]);
+  });
+  await locks.request("b", () => {});
+  Atomics.store(blocked, 0, 1);
+  Atomics.notify(blocked, 0);
+  await finished;
+  expect(order).toEqual(["exclusive", "shared"]);
+});

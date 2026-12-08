@@ -607,7 +607,7 @@ impl Checker<'_, '_> {
         s: StmtId,
         decls: Span<VarDeclId>,
     ) {
-        if !self.check_grammar_modifiers(file, s)
+        if (self.hir(file).stmt_modifiers(s).is_empty() || !self.check_grammar_modifiers(file, s))
             && !self.check_grammar_variable_declaration_list(file, s, decls)
         {
             self.check_grammar_for_disallowed_block_scoped_variable_statement(file, s, decls);

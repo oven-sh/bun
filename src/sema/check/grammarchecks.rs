@@ -191,7 +191,13 @@ impl Checker<'_, '_> {
         func: FnId,
     ) -> bool {
         let hir = self.hir(file);
-        self.check_grammar_modifiers(file, func)
+        // FOR SPEED: most functions have no modifiers.
+        let may_have_modifiers = match hir[func].kind {
+            FnKind::Expr | FnKind::Arrow => hir[func].flags.contains(Flags::ASYNC),
+            FnKind::FunctionType | FnKind::ConstructorType => false,
+            _ => true,
+        };
+        may_have_modifiers && self.check_grammar_modifiers(file, func)
             || self.check_grammar_type_parameter_list(hir, file, func)
             || self.check_grammar_parameter_list(hir, file, func)
             || self.check_grammar_arrow_function(hir, file, func)

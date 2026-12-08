@@ -1169,7 +1169,7 @@ impl<'s> Checker<'_, 's> {
             self.check_private_name_in_signature(file, m);
             match member.kind {
                 MemberKind::Property => {
-                    if !self.check_grammar_modifiers(file, m)
+                    if (member.modifiers.is_empty() || !self.check_grammar_modifiers(file, m))
                         && !self.check_grammar_property(file, m)
                     {
                         self.check_grammar_computed_property_name(file, member.key);

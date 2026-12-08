@@ -1,8 +1,9 @@
 use std::borrow::Cow;
 use std::iter::successors;
 
+use bun_core::strings::index_of_char_usize;
 use bun_sema::atom::{Atom, written_name};
-use bun_sema::bind::{Bound, PrivateNameId, ScopeId, SymbolId};
+use bun_sema::bind::{Bound, PrivateNameId, ScopeId, ScopeKind, SymbolId};
 use bun_sema::erasure::ReplacedText;
 use bun_sema::hir::{ClassId, ExprFlags, ExprId, ExprKind, File, MemberId};
 use bun_sema::program::FileId;
@@ -13,14 +14,43 @@ use super::shown_names::append_number;
 use crate::ir::{PropertyKeyId, StringId};
 use crate::load::SourceKind;
 
-/// The eval looks for the names that its text spells.
-fn has_eval_inside(hir: &File<'_>, bound: &Bound<'_>, class: ClassId) -> bool {
-    let scope_of_class = bound.class_scope[class.idx()];
+/// A direct eval finds private names as they are written. Every class that has the same outermost class around it as the eval
+/// keeps its names: a short one could be the written name of a class around it.
+fn keeps_private_names(hir: &File<'_>, bound: &Bound<'_>, class: ClassId) -> bool {
+    let evals = bound.runtime.eval_scopes();
+    if evals.is_empty() {
+        return false;
+    }
     let parent_of = |&scope: &ScopeId| bound.runtime_parent_scope(hir, scope).some();
-    let mut evals = bound.runtime.eval_scopes().iter();
-    evals.any(|(_, eval)| {
-        successors(eval.scope.some(), parent_of).any(|scope| scope == scope_of_class)
-    })
+    let scopes_around = |scope: ScopeId| successors(scope.some(), parent_of);
+    let is_of_class =
+        |scope: &ScopeId| matches!(bound.scopes[scope.idx()].kind, ScopeKind::Class(_));
+    let outermost = scopes_around(bound.class_scope[class.idx()])
+        .filter(is_of_class)
+        .last();
+    let mut evals = evals.iter();
+    evals.any(|(_, eval)| scopes_around(eval.scope).any(|scope| Some(scope) == outermost))
+}
+
+fn length_of_private_name(text: &[u8]) -> usize {
+    let mut length = 1;
+    loop {
+        length += match text.get(length..) {
+            Some([b'\\', b'u', b'{', rest @ ..]) => {
+                let Some(end) = index_of_char_usize(rest, b'}') else {
+                    return length;
+                };
+                end + 4
+            }
+            Some([b'\\', b'u', ..]) => 6,
+            Some([byte, ..])
+                if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || *byte >= 0x80 =>
+            {
+                1
+            }
+            _ => return length,
+        };
+    }
 }
 
 impl<'p> FileLowering<'_, '_, 'p, '_> {
@@ -50,7 +80,7 @@ impl<'p> FileLowering<'_, '_, 'p, '_> {
         let files = self.queries.files();
         let (hir, bound) = (files.hir(home), files.bound(home));
         let class = bound.private_name(name).class;
-        if hir.is_in_known_evaluation(hir[class].start) || has_eval_inside(hir, bound, class) {
+        if hir.is_in_known_evaluation(hir[class].start) || keeps_private_names(hir, bound, class) {
             return None;
         }
         let mut text = SmallVec::from_slice(b"#");
@@ -170,9 +200,13 @@ impl<'p> FileLowering<'_, '_, 'p, '_> {
             let written = self.written_private_name(self.file, name);
             let text = hir.text.get(start as usize..)?;
             let short = self.short_private_name(self.file, name)?;
-            text.starts_with(written).then(|| ReplacedText {
+            let length = match text.starts_with(written) {
+                true => written.len(),
+                false => length_of_private_name(text),
+            };
+            text.starts_with(b"#").then(|| ReplacedText {
                 start,
-                end: start + written.len() as u32,
+                end: start + length as u32,
                 text: short.into_boxed_slice(),
             })
         });

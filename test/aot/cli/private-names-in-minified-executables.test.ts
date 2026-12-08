@@ -277,11 +277,12 @@ export class Copied {
   #copiedFieldQ37 = 37;
   static  async  #copiedMethodQ38 ( value ) { return #copiedFieldQ37 in value && value.#copiedFieldQ37; }
   #copiedArrowQ39 = value => value.#copiedFieldQ37 + 1;
+  #copied\\u0045scapeQ42 = 42;
   get #copiedAccessorQ40() {
     return class { #copiedInnerQ41 = 41; static read(of) { return new this().#copiedInnerQ41 + of.#copiedFieldQ37; } }.read(this);
   }
   read() {
-    return [this.#copiedArrowQ39(this), this.#copiedAccessorQ40, typeof Copied.#copiedMethodQ38].join();
+    return [this.#copiedEscapeQ42, this.#copied\\u{45}scapeQ42, this.#copiedArrowQ39(this), this.#copiedAccessorQ40, typeof Copied.#copiedMethodQ38].join();
   }
 }
 `,
@@ -291,6 +292,14 @@ export class Evaluates {
   static #seenByEvalK02 = 2;
   #seenByEvalK03(): number {
     return 3;
+  }
+  inside() {
+    return class {
+      #besideEvalK04 = 4;
+      read(of: Evaluates): number {
+        return of.#seenByEvalK01 + this.#besideEvalK04;
+      }
+    };
   }
   read(number: number): unknown {
     return eval((number === 2 ? "Evaluates" : "this") + ".#seenBy" + "EvalK0" + number + (number === 3 ? "()" : ""));
@@ -351,7 +360,7 @@ console.log("decorated", new Decorated().values(), contexts.join(" "));
 const counter = new Counter();
 console.log("compiled", counter.next(), counter.next());
 const evaluates = new Evaluates();
-console.log("eval", evaluates.read(1), evaluates.read(2), evaluates.read(3));
+console.log("eval", evaluates.read(1), evaluates.read(2), evaluates.read(3), new (evaluates.inside())().read(evaluates));
 const typed: OnlyAType | undefined = JSON.parse("null") ?? undefined;
 console.log("type", typed?.shown);
 console.log("own keys", Reflect.ownKeys(base).length, JSON.stringify(base));
@@ -378,7 +387,7 @@ const written = [
 ];
 // The text of a function has the names of its variables.
 const variables = ["_Counter_countV30", "_Counter_stepV31"];
-const seenByEval = ["seenByEvalK01", "seenByEvalK02", "seenByEvalK03"];
+const seenByEval = ["seenByEvalK01", "seenByEvalK02", "seenByEvalK03", "besideEvalK04"];
 
 const folder = String(tempDir("aot-private-names", sources));
 afterAll(() => rmSync(folder, { recursive: true, force: true }));
@@ -457,7 +466,8 @@ describe("compile/aot/private names", () => {
       expect(new Set(ofFunctions).size).toBe(shown === "short" ? 6 : 1);
     });
 
-    test.skipIf(!/external|obfuscate/.test(flags))("the map has them as they are written", () => {
+    if (flags === "--minify" || flags === "--minify-identifiers") return;
+    test("the map has them as they are written", () => {
       const map: { names: string[] } = JSON.parse(readFileSync(short.executable + ".map", "utf8"));
       const shownOfMethods = map.names.filter(name => name.startsWith("#"));
       expect(shownOfMethods).toEqual(expect.arrayContaining(["#throwingMethodQ14", "#throwingArrowQ15", "#methodQ06"]));
@@ -465,5 +475,22 @@ describe("compile/aot/private names", () => {
         shownOfMethods.filter(name => !written.includes(name.slice(1)) && !seenByEval.includes(name.slice(1))),
       ).toEqual([]);
     });
+  });
+
+  // There is no field that the decorator could be given. The build panicked.
+  test.each(["declare", "abstract"])("a decorator of a name behind `%s` is an error", async modifier => {
+    using dir = tempDir("aot-declared-private-name", {
+      "main.ts": `
+function decorator(..._: unknown[]): any {}
+abstract class Declares {
+  // @ts-ignore
+  @decorator ${modifier} #name: number;
+}
+console.log(Declares.name);
+`,
+    });
+    const run = await spawned([bunExe(), ...compileCommand, "./main.ts", "--outfile", "program"], String(dir), bunEnv);
+    expect(run.stderr).toContain(`TS18019: '${modifier}' modifier cannot be used with a private identifier.`);
+    expect(run.exitCode).toBe(1);
   });
 });

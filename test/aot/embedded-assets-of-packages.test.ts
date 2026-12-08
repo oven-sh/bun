@@ -6,16 +6,21 @@ import { bothWays, bothWaysIn, plainAndBeside, run, say, warnings } from "./harn
 import { describe, test } from "./supported";
 
 /**
- * For cases that one build serves: `work` runs once, whichever of them asks first. A failure is not kept: the next case that asks
+ * For cases that one build serves: `work` runs once, whichever of them asks first, and each case holds its part of the result to
+ * what it expects in `check`. A result that a case fails on is not kept, nor is a failure of the work: the next case that asks
  * starts it again.
  */
 function once<T>(work: () => Promise<T>) {
   let asked: Promise<T> | undefined;
-  return () =>
-    (asked ??= work().catch(error => {
-      asked = undefined;
+  return async (check: (result: T) => void) => {
+    const mine = (asked ??= work());
+    try {
+      check(await mine);
+    } catch (error) {
+      if (asked === mine) asked = undefined;
       throw error;
-    }));
+    }
+  };
 }
 
 describe.concurrent("files that are embedded without --asset", () => {
@@ -398,16 +403,16 @@ export const start = async () => {
 
   test.each(["beside its sources", "where its files are gone"] as const)(
     "a package reads what other threads have copied and written, %s",
-    async place => {
-      const ran = await readsWhatOtherThreadsWrote();
-      const rows = writtenByOtherThreads.map(name => `${name} new new`);
-      expect(ran.plain).toEqual({
-        stdout: [...rows, "laid first", "some true true", ""].join("\n"),
-        stderr: "",
-        exitCode: 0,
-      });
-      expect(ran[place]).toEqual(ran.plain);
-    },
+    place =>
+      readsWhatOtherThreadsWrote(ran => {
+        const rows = writtenByOtherThreads.map(name => `${name} new new`);
+        expect(ran.plain).toEqual({
+          stdout: [...rows, "laid first", "some true true", ""].join("\n"),
+          stderr: "",
+          exitCode: 0,
+        });
+        expect(ran[place]).toEqual(ran.plain);
+      }),
     120_000,
   );
 
@@ -885,25 +890,27 @@ exports.run = () => {
     ["a folder", "EISDIR"],
   ] as const)(
     "%s laid at the old place of one embedded file leaves the others",
-    async (kind, answer) => {
-      expect((await runsThatReadThreeFiles()).laid[kind]).toEqual({
-        stdout: `data.txt first\nother.txt ${answer}\ndeep.txt first\n`,
-        stderr: "",
-        exitCode: 0,
-      });
-    },
+    (kind, answer) =>
+      runsThatReadThreeFiles(ran =>
+        expect(ran.laid[kind]).toEqual({
+          stdout: `data.txt first\nother.txt ${answer}\ndeep.txt first\n`,
+          stderr: "",
+          exitCode: 0,
+        }),
+      ),
     120_000,
   );
 
   test.skipIf(isWindows)(
     "a file alone in its folder is gone where something else removed it beside the sources",
-    async () => {
-      expect((await runsThatReadThreeFiles()).removedBesideSources).toEqual({
-        stdout: "data.txt first\nother.txt first\ndeep.txt ENOENT\n",
-        stderr: "",
-        exitCode: 0,
-      });
-    },
+    () =>
+      runsThatReadThreeFiles(ran =>
+        expect(ran.removedBesideSources).toEqual({
+          stdout: "data.txt first\nother.txt first\ndeep.txt ENOENT\n",
+          stderr: "",
+          exitCode: 0,
+        }),
+      ),
     120_000,
   );
 
@@ -1021,134 +1028,139 @@ exports.five = use => use(path.join(__dirname, "five.txt"));
   }, 120_000);
 
   // A debug build of JavaScriptCore ends the executable in the row "bigints", at `v += 1n`: "ASSERTION FAILED:
-  // vm.isInitializingObject()" below JSC::AOT::BigIntArithmetic::HeapPlace::finish.
-  test.todoIf(isDebug)(
-    "a package chooses its file by what JavaScript answers",
-    async () => {
-      const rows = {
-        "added numbers": `let v = 0; if (process.env.A) v += 1;`,
-        "a sum of numbers": `let v = 0; if (process.env.A) v = v + 1 + 1;`,
-        "steps up": `let v = 0; if (process.env.A) v++;`,
-        "steps down": `let v = 0; if (process.env.A) --v;`,
-        "subtracted": `let v = 2; if (process.env.A) v -= 1;`,
-        "booleans": `let v = false; if (process.env.A) v = true;`,
-        "nothing": `let v; if (process.env.A) v = null;`,
-        "a number and a string": `let v = 1; if (process.env.A) v = "a"; v = v + 1;`,
-        "added booleans": `let v = true; if (process.env.A) v += true;`,
-        "minus zero": `let v = -0; if (process.env.A) v = 1;`,
-        "no number": `let v = NaN; if (process.env.A) v = Infinity;`,
-        "fractions": `let v = 0.5; if (process.env.A) v += 1;`,
-        "a large number": `let v = 1e21; if (process.env.A) v = 1;`,
-        "bigints": `let v = 1n; if (process.env.A) v += 1n;`,
-        "compared bigints": `let n = 16n, v = "a"; if (process.env.A) n = 0x10n; if (n === 0x10n) v = "b";`,
-        "or": `let v = ""; if (process.env.A) v = "b"; v ||= "a";`,
-        "and": `let v = ""; if (process.env.A) v = "b"; v &&= "a"; v ||= "c";`,
-        "missing": `let v = null; if (process.env.A) v = ""; v ??= "a"; v ||= "b";`,
-        "zero as a string": `let v = "a"; const zero = process.env.A ? "0" : ""; if (zero) v = "b";`,
-        "a default of a pattern": `const { A = "a" } = process.env; let v = "b"; if (A === "a") v = "c";`,
-        "a default of a parameter": `function choose(x = "a") { return x === "a" ? "b" : "c"; } let v = choose(process.env.A);`,
-        "a thrown error": `let v = "a"; try { if (process.env.A) null.x; v = "b"; } catch { v = "c"; }`,
-        "an error of a call": `let v = "a"; try { v = "b"; JSON.parse(process.env.A ? "{" : "{}"); v = "ab"; } catch { v += "c"; }`,
-        "an error after a store": `let v = "a"; try { v = "b"; process.env.A.x.y; } catch { v += "c"; }`,
-        "finally": `let v = "a"; function f() { try { if (process.env.A) throw 1; v = "b"; } finally { v += "c"; } } try { f(); } catch {}`,
-        "thrown in catch": `let v = "a"; try { try { throw 1; } catch { v = "b"; if (process.env.A) throw 2; } } catch { v = "c"; }`,
-        "a variable of each iteration": `let v = "a"; for (const x of ["one", "two"]) { let y; if (x === "one") y = "b"; y ??= "c"; v = y; }`,
-        "a constant of each iteration": `let v = "a"; for (const x of JSON.parse("[1,0]")) { if (x) v = "b"; else if (v === "b") v = "c"; }`,
-        "closures of calls": `function make(n) { return () => n; } const one = make("a"), two = make("b"); let v = one();`,
-        "closures of a loop": `const all = []; for (const n of ["a", "b"]) all.push(() => n); let v = all[0]();`,
-        "methods of classes of calls": `function make(n) { return class { get() { return n; } }; } const One = make("a"), Two = make("b"); let v = new One().get();`,
-        "a variable of an earlier call": `function pick(flag) { var f; if (flag) f = "b"; return f || "a"; } pick(true); let v = pick(false);`,
-        "this": `function f() { return this ? "a" : "b"; } let v = f();`,
-        "this of an arrow": `class A { constructor() { this.n = "a"; this.get = () => this.n; } } class B { constructor(run) { this.n = "b"; this.run = run; } call() { return this.run(); } } let v = new B(new A().get).call();`,
-        "an optional call": `let v = "a"; const o = process.env.A ? { set() {} } : undefined; o?.set((v = "b"));`,
-        "an inherited name": `let v = "b"; const o = {}; if (o.toString) v = "a";`,
-        "super": `class P { get() { return "a"; } } class C extends P { get() { return super.get(); } } let v = new C().get();`,
-        "the order of a store": `let o = { n: "a" }; const p = o; o.n = (o = { n: "c" }, "b"); let v = p.n;`,
-        "new of a function": `let v = "c"; function F(n) { v = n; } F("a"); new F("b");`,
-        "a switch": `let v; switch (process.env.A) { default: v = "a"; case "2": v = (v ?? "") + "b"; break; case "1": v = "c"; }`,
-        "a label": `let v = "a"; outer: for (;;) { for (;;) { v = "b"; break outer; } }`,
-        "the kind of a value": `let v = "a"; if (typeof process.env.A === "string") v = "b";`,
-        "an order of numbers": `let v = "a"; if (process.env.A < 2) v = "b";`,
-        "a getter": `const o = { get n() { return process.env.A ? "a" : "b"; } }; let v = o.n;`,
-        "a spread object": `const o = { n: "a", ...(process.env.A && { n: "b" }) }; let v = o.n;`,
-        "a joined list": `let v = ["a", process.env.A ? "b" : "c"].join("");`,
-        "a method of a string": `let v = (process.env.A ? "A" : "B").toLowerCase();`,
-        "a deleted field": `const o = { n: "a" }; if (process.env.A) delete o.n; let v = o.n ?? "b";`,
-        "a converted object": `let v = "a"; const o = { valueOf() { v = "b"; return 1; } }; if (process.env.A) +o;`,
-        "a loop": `let v = 0; while (v < 2) v += 1;`,
-        "a variable that is set": `let v = "a"; const key = "SET_" + "LATER"; if (!process.env.SET_LATER) { process.env[key] = "1"; v = "b"; } if (process.env.SET_LATER) v += "c";`,
-      };
-      const values = [
-        "0",
-        "1",
-        "2",
-        "-1",
-        "0.5",
-        "1.5",
-        "01",
-        "true",
-        "false",
-        "null",
-        "undefined",
-        "NaN",
-        "Infinity",
-        "1e+21",
-      ];
-      values.push("a", "b", "c", "ab", "ac", "bc", "a1");
-      const names = Object.keys(rows);
-      using dir = tempDir("aot-executed-choices", {
-        "app/package.json": `{ "name": "app" }`,
-        "app/main.cjs": `const { read } = require("chooser");\nfor (const line of read()) console.log(line);\n`,
-        "app/node_modules/chooser/package.json": `{ "name": "chooser", "version": "1.0.0", "main": "./index.cjs" }`,
-        "app/node_modules/chooser/index.cjs": `const attempt = (name, load) => {
+  // vm.isInitializingObject()" below JSC::AOT::BigIntArithmetic::HeapPlace::finish. There the case runs without that row, and the
+  // whole table is a case that does not pass.
+  const choosesByWhatJavaScriptAnswers = (withBigInts: boolean) => async () => {
+    const rows = {
+      "added numbers": `let v = 0; if (process.env.A) v += 1;`,
+      "a sum of numbers": `let v = 0; if (process.env.A) v = v + 1 + 1;`,
+      "steps up": `let v = 0; if (process.env.A) v++;`,
+      "steps down": `let v = 0; if (process.env.A) --v;`,
+      "subtracted": `let v = 2; if (process.env.A) v -= 1;`,
+      "booleans": `let v = false; if (process.env.A) v = true;`,
+      "nothing": `let v; if (process.env.A) v = null;`,
+      "a number and a string": `let v = 1; if (process.env.A) v = "a"; v = v + 1;`,
+      "added booleans": `let v = true; if (process.env.A) v += true;`,
+      "minus zero": `let v = -0; if (process.env.A) v = 1;`,
+      "no number": `let v = NaN; if (process.env.A) v = Infinity;`,
+      "fractions": `let v = 0.5; if (process.env.A) v += 1;`,
+      "a large number": `let v = 1e21; if (process.env.A) v = 1;`,
+      ...(withBigInts && { "bigints": `let v = 1n; if (process.env.A) v += 1n;` }),
+      "compared bigints": `let n = 16n, v = "a"; if (process.env.A) n = 0x10n; if (n === 0x10n) v = "b";`,
+      "or": `let v = ""; if (process.env.A) v = "b"; v ||= "a";`,
+      "and": `let v = ""; if (process.env.A) v = "b"; v &&= "a"; v ||= "c";`,
+      "missing": `let v = null; if (process.env.A) v = ""; v ??= "a"; v ||= "b";`,
+      "zero as a string": `let v = "a"; const zero = process.env.A ? "0" : ""; if (zero) v = "b";`,
+      "a default of a pattern": `const { A = "a" } = process.env; let v = "b"; if (A === "a") v = "c";`,
+      "a default of a parameter": `function choose(x = "a") { return x === "a" ? "b" : "c"; } let v = choose(process.env.A);`,
+      "a thrown error": `let v = "a"; try { if (process.env.A) null.x; v = "b"; } catch { v = "c"; }`,
+      "an error of a call": `let v = "a"; try { v = "b"; JSON.parse(process.env.A ? "{" : "{}"); v = "ab"; } catch { v += "c"; }`,
+      "an error after a store": `let v = "a"; try { v = "b"; process.env.A.x.y; } catch { v += "c"; }`,
+      "finally": `let v = "a"; function f() { try { if (process.env.A) throw 1; v = "b"; } finally { v += "c"; } } try { f(); } catch {}`,
+      "thrown in catch": `let v = "a"; try { try { throw 1; } catch { v = "b"; if (process.env.A) throw 2; } } catch { v = "c"; }`,
+      "a variable of each iteration": `let v = "a"; for (const x of ["one", "two"]) { let y; if (x === "one") y = "b"; y ??= "c"; v = y; }`,
+      "a constant of each iteration": `let v = "a"; for (const x of JSON.parse("[1,0]")) { if (x) v = "b"; else if (v === "b") v = "c"; }`,
+      "closures of calls": `function make(n) { return () => n; } const one = make("a"), two = make("b"); let v = one();`,
+      "closures of a loop": `const all = []; for (const n of ["a", "b"]) all.push(() => n); let v = all[0]();`,
+      "methods of classes of calls": `function make(n) { return class { get() { return n; } }; } const One = make("a"), Two = make("b"); let v = new One().get();`,
+      "a variable of an earlier call": `function pick(flag) { var f; if (flag) f = "b"; return f || "a"; } pick(true); let v = pick(false);`,
+      "this": `function f() { return this ? "a" : "b"; } let v = f();`,
+      "this of an arrow": `class A { constructor() { this.n = "a"; this.get = () => this.n; } } class B { constructor(run) { this.n = "b"; this.run = run; } call() { return this.run(); } } let v = new B(new A().get).call();`,
+      "an optional call": `let v = "a"; const o = process.env.A ? { set() {} } : undefined; o?.set((v = "b"));`,
+      "an inherited name": `let v = "b"; const o = {}; if (o.toString) v = "a";`,
+      "super": `class P { get() { return "a"; } } class C extends P { get() { return super.get(); } } let v = new C().get();`,
+      "the order of a store": `let o = { n: "a" }; const p = o; o.n = (o = { n: "c" }, "b"); let v = p.n;`,
+      "new of a function": `let v = "c"; function F(n) { v = n; } F("a"); new F("b");`,
+      "a switch": `let v; switch (process.env.A) { default: v = "a"; case "2": v = (v ?? "") + "b"; break; case "1": v = "c"; }`,
+      "a label": `let v = "a"; outer: for (;;) { for (;;) { v = "b"; break outer; } }`,
+      "the kind of a value": `let v = "a"; if (typeof process.env.A === "string") v = "b";`,
+      "an order of numbers": `let v = "a"; if (process.env.A < 2) v = "b";`,
+      "a getter": `const o = { get n() { return process.env.A ? "a" : "b"; } }; let v = o.n;`,
+      "a spread object": `const o = { n: "a", ...(process.env.A && { n: "b" }) }; let v = o.n;`,
+      "a joined list": `let v = ["a", process.env.A ? "b" : "c"].join("");`,
+      "a method of a string": `let v = (process.env.A ? "A" : "B").toLowerCase();`,
+      "a deleted field": `const o = { n: "a" }; if (process.env.A) delete o.n; let v = o.n ?? "b";`,
+      "a converted object": `let v = "a"; const o = { valueOf() { v = "b"; return 1; } }; if (process.env.A) +o;`,
+      "a loop": `let v = 0; while (v < 2) v += 1;`,
+      "a variable that is set": `let v = "a"; const key = "SET_" + "LATER"; if (!process.env.SET_LATER) { process.env[key] = "1"; v = "b"; } if (process.env.SET_LATER) v += "c";`,
+    };
+    const values = [
+      "0",
+      "1",
+      "2",
+      "-1",
+      "0.5",
+      "1.5",
+      "01",
+      "true",
+      "false",
+      "null",
+      "undefined",
+      "NaN",
+      "Infinity",
+      "1e+21",
+    ];
+    values.push("a", "b", "c", "ab", "ac", "bc", "a1");
+    const names = Object.keys(rows);
+    using dir = tempDir("aot-executed-choices", {
+      "app/package.json": `{ "name": "app" }`,
+      "app/main.cjs": `const { read } = require("chooser");\nfor (const line of read()) console.log(line);\n`,
+      "app/node_modules/chooser/package.json": `{ "name": "chooser", "version": "1.0.0", "main": "./index.cjs" }`,
+      "app/node_modules/chooser/index.cjs": `const attempt = (name, load) => {
   try { return name + ": " + load(); } catch (error) { return name + ": " + (error.code ?? error.name); }
 };
 exports.read = () => [
 ${names.map((name, index) => `  attempt(${JSON.stringify(name)}, () => require("./${index}.cjs")),`).join("\n")}
 ];
 `,
-        ...Object.fromEntries(
-          Object.values(rows).flatMap((code, index) => [
-            [
-              `app/node_modules/chooser/${index}.cjs`,
-              `const fs = require("node:fs"), path = require("node:path");
+      ...Object.fromEntries(
+        Object.values(rows).flatMap((code, index) => [
+          [
+            `app/node_modules/chooser/${index}.cjs`,
+            `const fs = require("node:fs"), path = require("node:path");
 ${code}
 module.exports = fs.readFileSync(path.join(__dirname, \`files/${index}/\${v}.txt\`), "utf8");
 `,
-            ],
-            ...values.map(value => [`app/node_modules/chooser/files/${index}/${value}.txt`, value]),
-          ]),
-        ),
-      });
-      const [app, outfile] = ["app", "built.exe"].map(it => join(String(dir), it));
-      const built = await run(app, [bunExe(), "build", "--compile", "--aot", "./main.cjs", "--outfile", outfile]);
-      expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+          ],
+          ...values.map(value => [`app/node_modules/chooser/files/${index}/${value}.txt`, value]),
+        ]),
+      ),
+    });
+    const [app, outfile] = ["app", "built.exe"].map(it => join(String(dir), it));
+    const built = await run(app, [bunExe(), "build", "--compile", "--aot", "./main.cjs", "--outfile", outfile]);
+    expect({ stderr: built.exitCode ? built.stderr : "", exitCode: built.exitCode }).toEqual({
+      stderr: "",
+      exitCode: 0,
+    });
+    const environments = [{ A: "1" }, { A: "2" }, { A: undefined }];
+    const all = environments.map(it => ({ ...bunEnv, SET_LATER: undefined, ...it }));
+    const plain = await Promise.all(all.map(env => run(app, [bunExe(), "run", "./main.cjs"], env)));
+    renameSync(app, join(String(dir), "moved-away"));
+    const compiled = await Promise.all(all.map(env => run(String(dir), [outfile], env)));
+    // Under plain Bun every row names one of its files. A row that fails in the same way in both runs would compare equal.
+    const fileOf = (row: string) => row.slice(row.indexOf(": ") + 2);
+    for (const { stdout, stderr, exitCode } of plain) {
+      const said = stdout.split("\n").slice(0, -1);
+      const withoutFile = said.filter(row => !values.includes(fileOf(row)));
+      expect({ rows: said.length, withoutFile, stderr, exitCode }).toEqual({
+        rows: names.length,
+        withoutFile: [],
         stderr: "",
         exitCode: 0,
       });
-      const environments = [{ A: "1" }, { A: "2" }, { A: undefined }];
-      const all = environments.map(it => ({ ...bunEnv, SET_LATER: undefined, ...it }));
-      const plain = await Promise.all(all.map(env => run(app, [bunExe(), "run", "./main.cjs"], env)));
-      renameSync(app, join(String(dir), "moved-away"));
-      const compiled = await Promise.all(all.map(env => run(String(dir), [outfile], env)));
-      // Under plain Bun every row names one of its files. A row that fails in the same way in both runs would compare equal.
-      const fileOf = (row: string) => row.slice(row.indexOf(": ") + 2);
-      for (const { stdout, stderr, exitCode } of plain) {
-        const said = stdout.split("\n").slice(0, -1);
-        const withoutFile = said.filter(row => !values.includes(fileOf(row)));
-        expect({ rows: said.length, withoutFile, stderr, exitCode }).toEqual({
-          rows: names.length,
-          withoutFile: [],
-          stderr: "",
-          exitCode: 0,
-        });
-      }
-      // And each environment chooses other files.
-      expect(new Set(plain.map(it => it.stdout)).size).toBe(environments.length);
-      expect(compiled).toEqual(plain);
-    },
-    120_000,
-  );
+    }
+    // And each environment chooses other files.
+    expect(new Set(plain.map(it => it.stdout)).size).toBe(environments.length);
+    expect(compiled).toEqual(plain);
+  };
+  test("a package chooses its file by what JavaScript answers", choosesByWhatJavaScriptAnswers(!isDebug), 120_000);
+  if (isDebug) {
+    test.todo(
+      "a package chooses its file by what JavaScript answers, also where it adds bigints",
+      choosesByWhatJavaScriptAnswers(true),
+      120_000,
+    );
+  }
 
   test("a package chooses its file by a variable of the environment that it compares loosely", async () => {
     const rows = {
@@ -1360,22 +1372,27 @@ exports.readUp = ({ cwd }) => exports.up(cwd);
   test.each([[false], [true]])(
     "a warning names a folder outside its package that a package hands to a search, package.json read: %j",
     async own => {
+      // The search looks into `app` and the seven folders above it. All of them are this test's, so that no package.json of the
+      // machine answers where the executable holds none.
+      const above = "1/2/3/4/5/6/7";
       using dir = tempDir("aot-search-starts-outside-the-package", {
-        "app/package.json": `{ "name": "server", "version": "1.2.3" }`,
-        "app/main.mjs": `import fs from "node:fs";
+        [above]: {
+          "app/package.json": `{ "name": "server", "version": "1.2.3" }`,
+          "app/main.mjs": `import fs from "node:fs";
 import path from "node:path";
 import asks from "asks";
 ${!own ? "" : `console.log(JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "package.json"), "utf8")).version);`}
 console.log(asks.above());
 `,
-        "app/node_modules/asks/package.json": `{ "name": "asks", "main": "index.js" }`,
-        "app/node_modules/asks/index.js": `const path = require("node:path");
+          "app/node_modules/asks/package.json": `{ "name": "asks", "main": "index.js" }`,
+          "app/node_modules/asks/index.js": `const path = require("node:path");
 const { up } = require("finder");
 exports.above = () => up(path.join(__dirname, "..", ".."));
 `,
-        ...finder,
+          ...finder,
+        },
       });
-      const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs");
+      const { plain, built, compiled } = await bothWaysIn(join(String(dir), above), "app", "./main.mjs");
       expect(plain).toEqual({ stdout: `${own ? "1.2.3\n" : ""}server\n`, stderr: "", exitCode: 0 });
       expect(warnings(built)).toEqual(own ? [] : ["warn TS100174 ."]);
       // What the warning tells of: the search from the folder above the package finds no package.json where the executable holds none.
@@ -1529,8 +1546,8 @@ module.exports = () => {
   // One project for the rows, and two builds of it: without the manifests, and with all of them. A row keeps to packages of its
   // own, `asks<row>` and a copy of `finder`, and it only reads. So the build and the executable say of it what they say where it
   // has a project of its own. A row that writes, changes the working folder or loads code by a computed name would not keep to that.
-  const bothBuildsOfTheSearches = once(() =>
-    Promise.all(
+  const bothBuildsOfTheSearches = once(async () => {
+    const both = await Promise.allSettled(
       [false, true].map(async isEmbedded => {
         using dir = tempDir("aot-search-for-own-manifest", {
           "app/package.json": `{ "name": "server" }`,
@@ -1558,22 +1575,27 @@ exports.isText = it => it.node?.nodeType === 3 || it.node.nodeType === 8;
         const flags = isEmbedded ? manifests.flatMap(manifest => ["--asset", manifest]) : [];
         return await bothWaysIn(String(dir), "app", "./main.mjs", ...flags);
       }),
-    ),
-  );
+    );
+    // Both builds have ended before a failure of one is told, so a case that asks again starts beside none.
+    return both.map(build => {
+      if (build.status === "rejected") throw build.reason;
+      return build.value;
+    });
+  });
 
   test.each(searchesForOwnManifest.map(([from], row) => [from, row] as const))(
     "a warning names the folder that a package searches for its own package.json from: %s",
-    async (_, row) => {
-      const { said, warned } = partOf(row, searchesForOwnManifest.length);
-      const [bare, embedded] = await bothBuildsOfTheSearches();
-      const found = { stdout: `asks${row} asks${row}\n`, stderr: "", exitCode: 0 };
-      expect(said(bare.plain)).toEqual(found);
-      expect(warned(bare.built)).toEqual([`warn TS100174 node_modules/asks${row}/lib`]);
-      expect(said(bare.compiled)).toEqual({ ...found, stdout: `asks${row} none\n` });
-      expect(said(embedded.plain)).toEqual(found);
-      expect(warned(embedded.built)).toEqual([]);
-      expect(said(embedded.compiled)).toEqual(found);
-    },
+    (_, row) =>
+      bothBuildsOfTheSearches(([bare, embedded]) => {
+        const { said, warned } = partOf(row, searchesForOwnManifest.length);
+        const found = { stdout: `asks${row} asks${row}\n`, stderr: "", exitCode: 0 };
+        expect(said(bare.plain)).toEqual(found);
+        expect(warned(bare.built)).toEqual([`warn TS100174 node_modules/asks${row}/lib`]);
+        expect(said(bare.compiled)).toEqual({ ...found, stdout: `asks${row} none\n` });
+        expect(said(embedded.plain)).toEqual(found);
+        expect(warned(embedded.built)).toEqual([]);
+        expect(said(embedded.compiled)).toEqual(found);
+      }),
     120_000,
   );
 
@@ -1678,14 +1700,14 @@ module.exports = folder => fs.readdirSync(folder).length;
     foldersHandedToALister.map(([kind, , named, onDisk, held], row) => [kind, row, named, onDisk, held] as const),
   )(
     "a warning names a folder that a package hands to code that lists it: %s",
-    async (_, row, named, onDisk, held) => {
-      const { said, warned } = partOf(row, foldersHandedToALister.length);
-      const { plain, built, compiled } = await buildOfTheListedFolders();
-      expect(said(plain)).toEqual({ stdout: `asks${row} ${onDisk}\n`, stderr: "", exitCode: 0 });
-      expect(warned(built)).toEqual(named === undefined ? [] : [`warn TS100175 node_modules/asks${row}${named}`]);
-      // Where the build warns, the listing is shorter in the executable.
-      expect(said(compiled)).toEqual({ stdout: `asks${row} ${held}\n`, stderr: "", exitCode: 0 });
-    },
+    (_, row, named, onDisk, held) =>
+      buildOfTheListedFolders(({ plain, built, compiled }) => {
+        const { said, warned } = partOf(row, foldersHandedToALister.length);
+        expect(said(plain)).toEqual({ stdout: `asks${row} ${onDisk}\n`, stderr: "", exitCode: 0 });
+        expect(warned(built)).toEqual(named === undefined ? [] : [`warn TS100175 node_modules/asks${row}${named}`]);
+        // Where the build warns, the listing is shorter in the executable.
+        expect(said(compiled)).toEqual({ stdout: `asks${row} ${held}\n`, stderr: "", exitCode: 0 });
+      }),
     120_000,
   );
 });

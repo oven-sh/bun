@@ -83,6 +83,22 @@ const programs: Record<string, { text: string; imported?: string; errors: string
     text: `${generate}const first = generate(function* () {\n  yield second.name;\n});\n${second}export {};\n`,
     errors: ["a.ts(3,9): error TS18046: 'second' is of type 'unknown'."],
   },
+  "an import that the cycle resolves twice": {
+    text: `import { third } from "./b";
+type Task<R> = { result: R };
+declare function task<R>(run: () => R): Task<R>;
+export const first = task(() => ({ id: 1, value: third.result }));
+export const second = task(() => [third.result]);
+`,
+    imported: `import { first, second } from "./a";
+type Task<R> = { result: R };
+declare function task<R>(run: () => R): Task<R>;
+declare function start<T extends Task<any>>(task: T): T extends Task<infer R> ? R : never;
+export const third = task(() => ({ a: second.result, b: first.result }));
+export const id = task(() => start(first).id);
+`,
+    errors: [],
+  },
   "handlers that are called by name": {
     text: `type Handlers = typeof handlers;
 declare function invoke<K extends keyof Handlers>(k: K, n: number): Promise<Awaited<ReturnType<Handlers[K]>>>;

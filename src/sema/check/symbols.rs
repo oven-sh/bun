@@ -472,14 +472,16 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
             Err(open) => {
-                // `getTypeOfAlias` assigns a type that its target isn't assigned.
-                let is_assigned_to_alias = table_flags.contains(SymFlags::ALIAS)
+                // As above.
+                if table_flags.contains(SymFlags::ALIAS)
                     && !self.hir(sym.file).is_js
-                    && (self.left_frame.as_ref()).is_some_and(|frame| frame.keeps_reported);
-                let is_pattern_element = self.is_assigned_in_cycle(value_declaration, ty);
-                if (is_assigned_to_alias || is_pattern_element)
+                    && ty != TypeId::UNRESOLVED
                     && let Some(stored) = self.stored_in_cycle()
                 {
+                    return self.assign_type_of_alias(sym, ty, stored, serial);
+                }
+                let is_pattern_element = self.is_assigned_in_cycle(value_declaration, ty);
+                if is_pattern_element && let Some(stored) = self.stored_in_cycle() {
                     self.p.symbol_types.insert(&self.task, sym, ty, stored);
                     return ty;
                 }

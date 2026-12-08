@@ -1313,8 +1313,12 @@ describe.each([
     expect((await new Bun.Archive(Bun.file(join(String(dir), "out"))).files()).get("in")?.size).toBe(300_000);
   });
 
-  test.concurrent.skipIf(!isPosix).each([">", ">>"])("to /dev/stdout, with %s", async redirect => {
-    using dir = tempDir("archive-dev", { in: noise(300_000), out: "before" });
+  test.concurrent.skipIf(!isPosix).each([
+    [">", "before"],
+    [">>", "before"],
+    [">>", ""],
+  ])("to /dev/stdout, with %s to %j", async (redirect, before) => {
+    using dir = tempDir("archive-dev", { in: noise(MiB + 1), out: before });
     const script = `
       const archive = new Bun.Archive({ in: Bun.file("in") }, ${JSON.stringify(options)});
       for (let i = 0; i < 2; i++) await Bun.Archive.write("/dev/stdout", archive);`;
@@ -1322,7 +1326,7 @@ describe.each([
     expect(result).toEqual({ stdout: "", stderr: "", exitCode: 0 });
     const bytes = await new Bun.Archive({ in: Bun.file(join(String(dir), "in")) }, options).bytes();
     // Linux opens the file anew.
-    const parts = isLinux || isAndroid ? [bytes] : [Buffer.from(redirect === ">" ? "" : "before"), bytes, bytes];
+    const parts = isLinux || isAndroid ? [bytes] : [Buffer.from(redirect === ">" ? "" : before), bytes, bytes];
     expect(readFileSync(join(String(dir), "out")).equals(Buffer.concat(parts))).toBe(true);
   });
 
@@ -4092,6 +4096,23 @@ describe.concurrent("a file system that cannot do everything", () => {
     expect(result).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
     expect(parse(readFileSync(join(String(dir), name)))[0].data.equals(Buffer.alloc(MiB + 1, "a"))).toBe(true);
     expect(listing(String(dir))).toEqual([...new Set([name, "old"])]);
+  });
+
+  it.each([
+    [">>", ""],
+    [">", `fs.writeSync(0, "before");`],
+    [">", `fs.writeSync(0, "before"), fs.ftruncateSync(0);`],
+  ])("answers with a descriptor that is in use, with %s after %j", async (redirect, first) => {
+    using dir = tempDir("zip-limited", {});
+    const script = `
+      const archive = new Bun.Archive({ a: Buffer.alloc(${MiB + 1}, "a") }, { format: "zip", compress: "store" });
+      ${first}
+      restrict();
+      await Bun.Archive.write("any", archive);`;
+    const command = ["/bin/sh", "-c", `exec "$@" 0${redirect} out`, "sh", ...commandWith({ openat: 0 }, script)];
+    expect(await run(command, String(dir))).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+    const written = readFileSync(join(String(dir), "out")).subarray(first ? "before".length : 0);
+    expect(parse(written).map(it => it.data.equals(Buffer.alloc(MiB + 1, "a")))).toEqual([true]);
   });
 
   it("does not pack what it has no place for", async () => {

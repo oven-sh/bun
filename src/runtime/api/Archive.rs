@@ -1583,9 +1583,10 @@ impl NewArchiveFile<'_> {
             true => self.stat(),
             false => file.stat().ok(),
         };
-        // There, /dev/stdout is the descriptor itself, with what has been written to it.
-        if cfg!(any(target_os = "macos", target_os = "freebsd"))
-            && stat.is_some_and(|it| it.st_size != 0)
+        // On macOS and FreeBSD, to open /dev/stdout is to duplicate it.
+        if cfg!(unix)
+            && (file.get_pos().is_ok_and(|at| at != 0)
+                || bun_sys::get_fcntl_flags(file.fd()).is_ok_and(|it| it as i32 & O::APPEND != 0))
         {
             return Ok(None);
         }

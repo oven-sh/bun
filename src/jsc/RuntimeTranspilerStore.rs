@@ -719,16 +719,9 @@ impl TranspilerJob {
 
         if !matches!(parse_result.already_bundled, AlreadyBundled::None) {
             let already_bundled = core::mem::take(&mut parse_result.already_bundled);
-            let is_commonjs_module = already_bundled.is_common_js();
-            let bytecode_cache =
-                crate::resolved_source::Bytecode::owned(already_bundled.into_bytecode());
             this.resolved_source = ResolvedSource {
-                source_code: String::clone_latin1(&parse_result.source.contents),
-                already_bundled: true,
-                bytecode_cache,
-                is_commonjs_module,
                 tag: this_tag,
-                ..Default::default()
+                ..ResolvedSource::already_bundled(&parse_result.source.contents, already_bundled)
             };
             this.resolved_source.source_code.ensure_hash();
             return;

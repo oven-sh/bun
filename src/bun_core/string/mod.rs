@@ -473,6 +473,28 @@ impl String {
         }
     }
 
+    /// [`Self::from_owned_utf8`] of `bytes` the caller keeps: the same string, copied. All-ASCII `bytes` take one
+    /// pass, because the copy is the check.
+    pub fn decode_utf8(bytes: &[u8]) -> Self {
+        use strings::DecodedUtf8;
+        if bytes.is_empty() {
+            return Self::EMPTY;
+        }
+        let (ascii, copy) = Self::create_uninitialized_latin1(bytes.len());
+        if !copy.is_empty() && crate::strings_impl::copy_ascii_prefix(copy, bytes) == bytes.len() {
+            return ascii;
+        }
+        drop(ascii);
+        match strings::decode_utf8_alloc(bytes, false) {
+            Ok(DecodedUtf8::Ascii) => Self::clone_latin1(bytes),
+            Ok(DecodedUtf8::Latin1(latin1)) => {
+                Self::create_external_globally_allocated_latin1(latin1)
+            }
+            Ok(DecodedUtf8::Utf16(utf16)) => Self::create_external_globally_allocated_utf16(utf16),
+            Err(_) => Self::utf16_transcode_failure(bytes),
+        }
+    }
+
     /// A UTF-8 → UTF-16 transcode of `utf8` whose output could not be
     /// allocated: `DEAD` when the result could not have fit in a string anyway,
     /// `OUT_OF_MEMORY` otherwise.

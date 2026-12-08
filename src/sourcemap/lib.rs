@@ -1096,7 +1096,10 @@ fn find_source_mapping_url_u8(source: &[u8]) -> Option<bun_core::Utf8Bytes<'_>> 
     let start = found + NEEDLE.len();
     let end = bun_core::strings::index_of_char_pos(source, b'\n', start).unwrap_or(source.len());
     let url = bun_core::strings::trim_right(&source[start..end], b" \r");
-    Some(bun_core::Utf8Bytes::Borrowed(url))
+    Some(match bun_core::strings::to_utf8_from_latin1(url) {
+        Some(utf8) => bun_core::Utf8Bytes::Owned(utf8),
+        None => bun_core::Utf8Bytes::Borrowed(url),
+    })
 }
 
 fn find_source_mapping_url_u16(source: &[u16]) -> Option<bun_core::Utf8Bytes<'static>> {

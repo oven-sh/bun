@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
+import { join } from "node:path";
 
 test("use strict causes CommonJS", () => {
   const { stdout, exitCode } = Bun.spawnSync({
@@ -47,6 +48,142 @@ describe("// @bun", () => {
     });
     expect(stdout.toString()).toBe("Hello world!\n");
     expect(exitCode).toBe(0);
+  });
+
+  // https://github.com/oven-sh/bun/issues/37161
+  describe("text that is not ASCII is read as UTF-8", () => {
+    const codeUnits = (text: string) => Array.from({ length: text.length }, (_, i) => text.charCodeAt(i).toString(16));
+
+    // JavaScriptCore gets the module as an 8-bit string if nothing in it is above U+00FF, else as a UTF-16 string.
+    // The text of a function is a piece of the text of its module, in the same width.
+    describe.each([
+      ["nothing above U+00FF", "K\u00e4ufer \u00b7 \u00a9 caf\u00e9", 8],
+      ["U+00FF", "\u00ff", 8],
+      ["U+0100", "\u0100", 16],
+      ["above U+00FF", "\u2014\u00b7\u2713 K\u00e4ufer", 16],
+      ["outside the BMP", "\u{1F430} \u4e2d caf\u00e9", 16],
+    ] as const)("%s", (name, text, width) => {
+      const source = `// @bun\nexport const text = "${text}";\nexport function ascii() {}\n`;
+      const expectWidth = (ascii: () => void) =>
+        width === 8 ? expect(ascii.toString()).toBeLatin1String() : expect(ascii.toString()).toBeUTF16String();
+
+      test("import()", async () => {
+        using dir = tempDir("bun-pragma-utf8-import", { "pragma.js": source });
+        const module = await import(`${dir}/pragma.js`);
+        expect(codeUnits(module.text)).toEqual(codeUnits(text));
+        expectWidth(module.ascii);
+      });
+
+      test("require()", () => {
+        using dir = tempDir("bun-pragma-utf8-require", { "pragma.js": source });
+        const module = require(`${dir}/pragma.js`);
+        expect(codeUnits(module.text)).toEqual(codeUnits(text));
+        expectWidth(module.ascii);
+      });
+
+      test("contents of a plugin", async () => {
+        const specifier = `bun-pragma-utf8:${name}`;
+        Bun.plugin({
+          name: specifier,
+          setup(build) {
+            build.module(specifier, () => ({ contents: source, loader: "js" }));
+          },
+        });
+        expect(codeUnits((await import(specifier)).text)).toEqual(codeUnits(text));
+      });
+
+      test("entry point", async () => {
+        using dir = tempDir("bun-pragma-utf8-entry", {
+          "pragma.js": `// @bun\nconst text = "${text}";\nconsole.log(JSON.stringify(Array.from({ length: text.length }, (_, i) => text.charCodeAt(i).toString(16))));\n`,
+        });
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "pragma.js"],
+          env: bunEnv,
+          cwd: String(dir),
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect(stderr).toBe("");
+        expect(JSON.parse(stdout)).toEqual(codeUnits(text));
+        expect(exitCode).toBe(0);
+      });
+
+      test("an error shows its source line", async () => {
+        using dir = tempDir("bun-pragma-utf8-error", {
+          "pragma.js": `// @bun\nthrow new Error("${text}");\n`,
+        });
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "pragma.js"],
+          env: bunEnv,
+          cwd: String(dir),
+          stderr: "pipe",
+        });
+        const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+        expect(stderr).toContain(`2 | throw new Error("${text}");\n          ^\nerror: ${text}\n`);
+        expect(exitCode).toBe(1);
+      });
+
+      // A legal comment is in a bundle as it was written, and in a minified bundle the code after it is on its line.
+      test("a position after the text is the one that the source map has", async () => {
+        using dir = tempDir("bun-pragma-utf8-position", {
+          "entry.js": `/*! ${text} */\nfunction thrower() {\n  throw new Error("boom");\n}\nthrower();\n`,
+        });
+        const { success } = await Bun.build({
+          entrypoints: [join(String(dir), "entry.js")],
+          outdir: join(String(dir), "out"),
+          target: "bun",
+          minify: { whitespace: true },
+          sourcemap: "inline",
+        });
+        expect(success).toBe(true);
+        const bundle = await Bun.file(join(String(dir), "out", "entry.js")).text();
+        expect(bundle).toContain(`/*! ${text} */function thrower(){`);
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), join("out", "entry.js")],
+          env: bunEnv,
+          cwd: String(dir),
+          stderr: "pipe",
+        });
+        const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+        expect(Array.from(stderr.matchAll(/entry\.js:\d+:\d+/g), ([frame]) => frame)).toEqual([
+          "entry.js:3:9",
+          "entry.js:5:1",
+        ]);
+        expect(exitCode).toBe(1);
+      });
+    });
+
+    test("bytes that are not UTF-8 are read as TextDecoder and Node read them", () => {
+      const bytes = Buffer.from([0x61, 0xff, 0xe2, 0x82, 0x62, 0xed, 0xa0, 0xbd]);
+      using dir = tempDir("bun-pragma-utf8-ill-formed", {
+        "pragma.js": Buffer.concat([Buffer.from('// @bun\nexport const text = "'), bytes, Buffer.from('";\n')]),
+      });
+      expect(codeUnits(require(`${dir}/pragma.js`).text)).toEqual(["61", "fffd", "fffd", "62", "fffd", "fffd", "fffd"]);
+    });
+
+    // In an 8-bit module the URL of the source map is Latin-1 text, and the map in it has to be parsed as UTF-8.
+    test("a source map in a data: URL that is not base64", async () => {
+      const map = {
+        version: 3,
+        sources: ["caf\u00e9.ts"],
+        sourcesContent: ["// caf\u00e9\n\n\nthrow new Error('from the source map');\n"],
+        names: [],
+        // Line 2 of the module is line 4 of the source.
+        mappings: ";AAGA",
+      };
+      using dir = tempDir("bun-pragma-utf8-source-map", {
+        "pragma.js": `// @bun\nthrow new Error("from the source map");\n//# sourceMappingURL=data:application/json,${JSON.stringify(map)}\n`,
+      });
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "pragma.js"],
+        env: bunEnv,
+        cwd: String(dir),
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect(stderr).toContain("caf\u00e9.ts:4:");
+      expect(exitCode).toBe(1);
+    });
   });
 });
 

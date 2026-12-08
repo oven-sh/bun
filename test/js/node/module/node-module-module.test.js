@@ -329,6 +329,24 @@ console.log("survived", require("./late.js"));`,
     }
   });
 
+  test("compile cache bytecode of a module with a comment that is not ASCII is used on re-run", async () => {
+    using dir = tempDir("compile-cache-non-ascii", {
+      "main.js": `console.log(typeof require("./dep.js"));`,
+      // The transpiler prints a preserved comment as written.
+      "dep.js": `module.exports = function legal() {\n  /*! \u00a9 caf\u00e9 \u4e2d */\n};\n`,
+    });
+    const env = { ...bunEnv, NODE_COMPILE_CACHE: path.join(String(dir), "cc"), BUN_JSC_verboseDiskCache: "1" };
+    const run = async () => {
+      await using proc = Bun.spawn({ cmd: [bunExe(), "main.js"], env, cwd: String(dir), stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const hits = stderr.split("\n").filter(line => line === "[Disk Cache] Cache hit for sourceCode").length;
+      return { stdout, hits, exitCode };
+    };
+    expect(await run()).toEqual({ stdout: "function\n", hits: 0, exitCode: 0 });
+    // JavaScriptCore takes the bytecode only if it was generated from the string that the module loader builds.
+    expect(await run()).toEqual({ stdout: "function\n", hits: 2, exitCode: 0 });
+  });
+
   test("compile cache writes do not run the bytecode optimizer", async () => {
     // The optimizer is for `bun build --bytecode`, where it runs once. A compile cache
     // write runs on every cold start, after `exit`, so it must skip the optimizer.

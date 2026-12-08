@@ -1,4 +1,5 @@
 use bun_bundler::analyze_transpiled_module::ModuleInfoDeserialized;
+use bun_bundler::transpiler::AlreadyBundled;
 
 use bun_core::String as BunString;
 
@@ -86,6 +87,23 @@ impl ResolvedSource {
             source_code,
             is_commonjs_module: ast.is_commonjs_module,
             depends_on_more_than_source: ast.depends_on_more_than_source,
+            ..Default::default()
+        }
+    }
+
+    /// The text of a `// @bun` module, which Bun does not print, as JavaScriptCore gets it. The module loader and the
+    /// generator of a `.jsc` next to a bundle both call this: JavaScriptCore takes the bytecode for an equal string only.
+    pub fn bundled_source_code(utf8: &[u8]) -> BunString {
+        BunString::decode_utf8(utf8)
+    }
+
+    /// A module behind the `// @bun` pragma, with the bytecode of its `.jsc` if it has one.
+    pub fn already_bundled(utf8: &[u8], already_bundled: AlreadyBundled) -> Self {
+        Self {
+            source_code: Self::bundled_source_code(utf8),
+            already_bundled: true,
+            is_commonjs_module: already_bundled.is_common_js(),
+            bytecode_cache: Bytecode::owned(already_bundled.into_bytecode()),
             ..Default::default()
         }
     }

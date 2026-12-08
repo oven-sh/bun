@@ -1530,8 +1530,9 @@ pub(crate) mod strings_impl {
         true
     }
 
+    /// Copies `src` up to its first byte that is not ASCII and returns how many bytes that is.
     #[inline]
-    fn copy_ascii_prefix(dst: &mut [u8], src: &[u8]) -> usize {
+    pub(crate) fn copy_ascii_prefix(dst: &mut [u8], src: &[u8]) -> usize {
         debug_assert_eq!(dst.len(), src.len());
 
         const HIGHWAY_MIN_LEN: usize = 64;

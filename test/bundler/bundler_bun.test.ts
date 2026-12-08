@@ -78,6 +78,40 @@ describe("bundler", () => {
     },
     run: { stdout: "RedisClient\nRedisClient\nRedisClient\n" },
   });
+  // A preserved comment is copied into the output as written (UTF-8). The
+  // module loader and the generator of the `.jsc` next to the file have to
+  // decode it alike, or JSC ignores the bytecode.
+  for (const [name, text] of [
+    // Nothing above U+00FF: an 8-bit source string.
+    ["bun/BytecodeSidecarLatin1Comment", "\u00a9 caf\u00e9"],
+    // A UTF-16 source string.
+    ["bun/BytecodeSidecarNonAsciiComment", "\u00a9 caf\u00e9-\u4e2d-\u{1F430}"],
+  ]) {
+    itBundled(name, {
+      target: "bun",
+      format: "cjs",
+      bytecode: true,
+      outdir: "/out",
+      files: {
+        "/entry.ts": /* js */ `
+          function legal() {
+            /*! ${text} */
+          }
+          const text = legal.toString().split("/*! ")[1].split(" */")[0];
+          console.log(JSON.stringify([text, text.length]));
+        `,
+      },
+      run: {
+        stdout: JSON.stringify([text, text.length]),
+        env: {
+          BUN_JSC_verboseDiskCache: "1",
+        },
+        validate({ stderr }) {
+          expect(stderr).toContain("[Disk Cache] Cache hit for sourceCode");
+        },
+      },
+    });
+  }
   itBundled("bun/embedded-sqlite-file", {
     target: "bun",
     outfile: "",
@@ -354,6 +388,36 @@ error: Hello World`,
     onAfterBundle(api) {
       expect(api.readFile("/out.js")).toContain(`import fromImport from "bun:not-a-builtin";`);
     },
+  });
+  // https://github.com/oven-sh/bun/issues/25767
+  // Only the entry point is a file for bun: the output has the "// @bun" pragma, and the string of the other module is
+  // in it as written.
+  itBundled("bun/NonAsciiStringInModuleOfShebangEntry", {
+    files: {
+      "/entry.js": `#!/usr/bin/env bun\nimport { text } from "./dep.js";\nconsole.log(JSON.stringify([text, text.length]));`,
+      "/dep.js": `export const text = "\u2713 K\u00e4ufer \u4e2d";`,
+    },
+    onAfterBundle(api) {
+      const out = api.readFile("/out.js");
+      expect(out).toStartWith("#!/usr/bin/env bun\n// @bun\n");
+      expect(out).toContain(`"\u2713 K\u00e4ufer \u4e2d"`);
+    },
+    run: { stdout: JSON.stringify(["\u2713 K\u00e4ufer \u4e2d", 10]) },
+  });
+  // A chunk has the paths of the chunks and of the assets that it imports as written.
+  itBundled("bun/NonAsciiChunkAndAssetNames", {
+    target: "bun",
+    splitting: true,
+    outdir: "/out",
+    files: {
+      "/entry.js": `import asset from "./caf\u00e9.txt" with { type: "file" };
+const [latin1, cjk] = await Promise.all([import("./caf\u00e9.js"), import("./\u6a21\u5757.js")]);
+console.log(latin1.default, cjk.default, await Bun.file(new URL(asset, import.meta.url)).text());`,
+      "/caf\u00e9.js": `export default "one";`,
+      "/\u6a21\u5757.js": `export default "two";`,
+      "/caf\u00e9.txt": "three",
+    },
+    run: { file: "/out/entry.js", stdout: "one two three" },
   });
   itBundled("bun/UnknownBunSpecifierInExecutable", {
     backend: "cli",

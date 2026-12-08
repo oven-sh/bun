@@ -2262,15 +2262,9 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     // Move the variant out and `heap::alloc` so ownership
                     // transfers to C++ exactly as in the spec.
                     let already_bundled = core::mem::take(&mut parse_result.already_bundled);
-                    let is_commonjs_module = already_bundled.is_common_js();
-                    let bytecode_cache = Bytecode::owned(already_bundled.into_bytecode());
                     return Ok(ResolvedSource {
-                        source_code: bun_core::String::clone_latin1(&source.contents),
                         source_url: input_specifier.create_if_different(path.text),
-                        already_bundled: true,
-                        bytecode_cache,
-                        is_commonjs_module,
-                        ..Default::default()
+                        ..ResolvedSource::already_bundled(&source.contents, already_bundled)
                     });
                 }
 

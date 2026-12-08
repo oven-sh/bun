@@ -232,4 +232,43 @@ console.log("bun!");`,
       stdout: "bun!\n",
     },
   });
+
+  // https://github.com/oven-sh/bun/issues/37161
+  // A banner and a footer are copied into the output as written, so the file Bun then loads is not ASCII.
+  const nonAscii = (from: string) =>
+    `console.log("${from}: r\u00e9sum\u00e9 \u3053\u3093\u306b\u3061\u306f", "\u3053\u3093\u306b\u3061\u306f".length);`;
+  itBundled("banner/NonAsciiBannerAndFooterWithESMAndTargetBun", {
+    banner: nonAscii("banner"),
+    footer: nonAscii("footer"),
+    format: "esm",
+    target: "bun",
+    backend: "api",
+    files: {
+      "/a.js": `console.log("main");`,
+    },
+    run: {
+      stdout:
+        "banner: r\u00e9sum\u00e9 \u3053\u3093\u306b\u3061\u306f 5\nmain\nfooter: r\u00e9sum\u00e9 \u3053\u3093\u306b\u3061\u306f 5\n",
+    },
+  });
+  itBundled("banner/NonAsciiBannerWithBytecodeAndCJSTargetBun", {
+    banner: nonAscii("banner"),
+    format: "cjs",
+    target: "bun",
+    bytecode: true,
+    backend: "api",
+    outdir: "/out",
+    files: {
+      "/a.js": `console.log("main");`,
+    },
+    run: {
+      stdout: "banner: r\u00e9sum\u00e9 \u3053\u3093\u306b\u3061\u306f 5\nmain\n",
+      env: {
+        BUN_JSC_verboseDiskCache: "1",
+      },
+      validate({ stderr }) {
+        expect(stderr).toContain("[Disk Cache] Cache hit for sourceCode");
+      },
+    },
+  });
 });

@@ -15,12 +15,18 @@ export function low(str: string) {
   return str[0].toLowerCase() + str.slice(1);
 }
 
-/** Every file under `root`, sorted by name in each directory. */
+/** Like the patterns of scripts/glob-sources.ts, which the build goes by. */
+export const isHidden = (name: string) => name.startsWith(".");
+
+export const isTypeScriptSource = (name: string) => !isHidden(name) && name.endsWith(".ts") && !name.endsWith(".d.ts");
+
+/** Every file under `root` that is not hidden, sorted by name in each directory. */
 export function readdirRecursive(root: string): string[] {
   // The order of readdirSync() depends on the runtime and the file system:
   // node sorts the entries, and bun does not.
   const files = fs
     .readdirSync(root, { withFileTypes: true })
+    .filter(file => !isHidden(file.name))
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   return files.flatMap(file => {
     const fullPath = path.join(root, file.name);
@@ -59,45 +65,6 @@ export function engineStamp(webkitVersion: string, privateNames: Iterable<string
   return sourceStamp([webkitVersion, ...[...privateNames].sort()].map(part => part + "\n")) || 1;
 }
 
-export function writeIfNotChanged(file: string, contents: string) {
-  if (Array.isArray(contents)) contents = contents.join("");
-  contents = contents.replaceAll("\r\n", "\n").trim() + "\n";
-
-  try {
-    const oldContents = fs.readFileSync(file, "utf8");
-    if (oldContents === contents) {
-      return;
-    }
-  } catch (e) {}
-
-  // Through a rename, so a reader never sees half a file: the build directories of two profiles both write the
-  // declarations in build/types, and tsc or an editor may be reading them.
-  const temporary = `${file}.${process.pid}.tmp`;
-  try {
-    fs.writeFileSync(temporary, contents);
-  } catch (error) {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(temporary, contents);
-  }
-  fs.renameSync(temporary, file);
-
-  if (fs.readFileSync(file, "utf8") !== contents) {
-    throw new Error(`Failed to write file ${file}`);
-  }
-}
-
-export function writeIfNotChangedBinary(file: string, contents: Buffer) {
-  try {
-    if (fs.readFileSync(file).equals(contents)) return;
-  } catch {}
-  try {
-    fs.writeFileSync(file, contents);
-  } catch {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, contents);
-  }
-}
-
 export function readdirRecursiveWithExclusionsAndExtensionsSync(
   dir: string,
   exclusions: string[],
@@ -115,38 +82,15 @@ export function readdirRecursiveWithExclusionsAndExtensionsSync(
   });
 }
 
+/** What build/types imports `file` by. Not a relative path: build may be a link, and tsc goes up from where it leads. */
+export function importPath(file: string): string {
+  return file.replaceAll("\\", "/");
+}
+
 export function pathToUpperSnakeCase(filepath: string) {
   return filepath
     .replace(/^.*?:/, "")
     .split(/[-_./\\]/g)
     .join("_")
     .toUpperCase();
-}
-
-export function argParse(keys: string[]): any {
-  const options: { [key: string]: boolean | string } = {};
-  for (const arg of process.argv.slice(2)) {
-    if (!arg.startsWith("--")) {
-      console.error("error: unknown argument: " + arg);
-      process.exit(1);
-    }
-    const splitPos = arg.indexOf("=");
-    let name = arg;
-    let value: boolean | string = true;
-    if (splitPos !== -1) {
-      name = arg.slice(0, splitPos);
-      value = arg.slice(splitPos + 1);
-    }
-    options[name.slice(2)] = value;
-  }
-
-  const unknown = new Set(Object.keys(options));
-  for (const key of keys) {
-    unknown.delete(key);
-  }
-  for (const key of unknown) {
-    console.error("error: unknown argument: --" + key);
-  }
-  if (unknown.size > 0) process.exit(1);
-  return options;
 }

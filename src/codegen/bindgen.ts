@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// Usage: bindgen.ts --sources=<crate>=<a.bind.ts>,.. --types-only=<b.bind.ts>,.. --codegen-path=<dir> --types-path=<dir> [--engine-directory=<Source/JavaScriptCore/aot> --builtin-uses=<builtin-uses.json>] (emitBindgen in scripts/build/codegen.ts)
+// emitBindgen() in scripts/build/codegen.ts runs it.
 
 import assert from "node:assert";
 import path from "node:path";
@@ -17,22 +17,25 @@ import {
 } from "./bindgen-emit.ts";
 import { loadSchemaFile, sortTypes } from "./bindgen-load.ts";
 import { Guards } from "./builtins/guards.ts";
-import { argParse, writeIfNotChanged } from "./helpers.ts";
+import { readOptions, writeOutputs, type Outputs } from "./generator.ts";
 
-const args = argParse(["sources", "types-only", "codegen-path", "types-path", "engine-directory", "builtin-uses"]);
-const codegenPath: string = args["codegen-path"];
-const sources = (args.sources as string)
-  .split(",")
-  .filter(source => source.length > 0)
-  .sort();
-const builtinUses: string | undefined = args["builtin-uses"];
+const { sources, typesOnly, codegenPath, typesPath, builtinUses } = readOptions({
+  /** `<crate>=<a.bind.ts>` */
+  sources: "list",
+  /** `<b.bind.ts>` */
+  typesOnly: "list?",
+  codegenPath: "path",
+  typesPath: "path",
+  /** engine-directory.ts reads it. */
+  engineDirectory: "path?",
+  builtinUses: "path?",
+});
 /** Without the table of built-ins nothing is guarded, and nothing compiles the C++. */
 const guards = new Guards(builtinUses ? readBuiltinUses(builtinUses) : { entries: [] });
 
 const allFiles: SchemaFile[] = [];
-for (const source of sources) allFiles.push(await loadSchemaFile(source));
+for (const source of sources.sort()) allFiles.push(await loadSchemaFile(source));
 allFiles.forEach(sortTypes);
-const typesOnly = ((args["types-only"] as string | undefined) ?? "").split(",");
 /** What this build compiles. The types describe every schema. */
 const files = allFiles.filter(file => !typesOnly.includes(`${file.origin.stem}.bind.ts`));
 const owners = new Map<string, string>();
@@ -60,14 +63,16 @@ function emit<T>(file: SchemaFile, text: (file: SchemaFile, guards: Guards) => T
     throw new Error(`${file.origin.stem}.bind.ts: ${(error as Error).message}`, { cause: error });
   }
 }
+const outputs: Outputs = new Map();
 for (const file of files) {
-  writeIfNotChanged(path.join(codegenPath, `Generated${file.origin.namespace}.h`), emit(file, cppHeader));
-  writeIfNotChanged(path.join(codegenPath, `Generated${file.origin.namespace}.cpp`), emit(file, cppSource));
+  outputs.set(path.join(codegenPath, `Generated${file.origin.namespace}.h`), emit(file, cppHeader));
+  outputs.set(path.join(codegenPath, `Generated${file.origin.namespace}.cpp`), emit(file, cppSource));
 }
-writeIfNotChanged(path.join(codegenPath, "GeneratedBindings+Tables.h"), cppTables(tables));
-writeIfNotChanged(path.join(codegenPath, "GeneratedBindings+Counts.h"), cppCounts(tables));
-writeIfNotChanged(path.join(codegenPath, "GeneratedBindings+Classes.h"), cppClasses(tables));
+outputs.set(path.join(codegenPath, "GeneratedBindings+Tables.h"), cppTables(tables));
+outputs.set(path.join(codegenPath, "GeneratedBindings+Counts.h"), cppCounts(tables));
+outputs.set(path.join(codegenPath, "GeneratedBindings+Classes.h"), cppClasses(tables));
 for (const [crate, crateFiles] of Map.groupBy(files, file => file.origin.crate)) {
-  writeIfNotChanged(path.join(codegenPath, `generated_bindgen_${crate}.rs`), rustForCrate(crateFiles));
+  outputs.set(path.join(codegenPath, `generated_bindgen_${crate}.rs`), rustForCrate(crateFiles));
 }
-writeIfNotChanged(path.join(args["types-path"], "Bindgen.d.ts"), dts(allFiles));
+outputs.set(path.join(typesPath, "Bindgen.d.ts"), dts(allFiles));
+writeOutputs(outputs);

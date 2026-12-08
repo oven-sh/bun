@@ -1,24 +1,27 @@
 /**
- * The bindgen step in scripts/build/codegen.ts has to declare every file its
- * script writes, the Generated*.h headers included, not only the .cpp files
- * that get compiled.
- *
- * A file that no edge declares is not written again when it goes missing, and
- * a depfile that names it does not lead the build to the step that writes it.
- *
- * The step is checked twice: what its emitter declares, and what its script
- * writes when run for real into a scratch dir.
+ * A step in scripts/build/codegen.ts has to declare every file its script writes. A file that no edge declares is not
+ * written again when it goes missing, and a depfile that names it does not lead the build to the step that writes it.
+ * src/codegen/generator.ts holds a script to its step.
  */
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, bunRun, tempDir } from "harness";
-import { readdirSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readdirSync, readFileSync, statSync, symlinkSync, utimesSync } from "node:fs";
+import { join, resolve } from "node:path";
 
-import { emitBindgen, registerCodegenRules, type CodegenOutputs } from "../../scripts/build/codegen.ts";
+import {
+  emitBake,
+  emitBindgen,
+  generate,
+  registerCodegenRules,
+  type CodegenOutputs,
+} from "../../scripts/build/codegen.ts";
 import { resolveConfig, type Config, type Toolchain } from "../../scripts/build/config.ts";
 import { Graph } from "../../scripts/build/graph.ts";
 import { quote } from "../../scripts/build/shell.ts";
 import type { Sources } from "../../scripts/glob-sources.ts";
+import { builtinFunctionFiles } from "../../src/codegen/builtin-function-ids.ts";
+import { bundleEach } from "../../src/codegen/bundle-each.ts";
+import { readdirRecursive } from "../../src/codegen/helpers.ts";
 
 /** A fully-populated fake toolchain. */
 function mockToolchain(): Toolchain {
@@ -137,7 +140,7 @@ describe("emitBindgen", () => {
       resolve(cfg.cwd, "src", "jsc", "fmt_jsc.bind.ts"),
     ];
 
-    emitBindgen({ n, cfg, sources: sourceLists({ bindgen, bindgenCodegen: [] }), o });
+    emitBindgen({ n, cfg, sources: sourceLists({ bindgen }), o });
 
     const inDir = (name: string) => resolve(cfg.codegenDir, name);
     const cpp = ["GeneratedFmtJsc.cpp", "GeneratedNodeOs.cpp"].map(inDir);
@@ -167,7 +170,7 @@ describe("emitBindgen", () => {
       const bindgen = repoBindFiles(cfg);
       expect(bindgen).not.toBeEmpty();
 
-      emitBindgen({ n, cfg, sources: sourceLists({ bindgen, bindgenCodegen: [] }), o });
+      emitBindgen({ n, cfg, sources: sourceLists({ bindgen }), o });
 
       const script = resolve(cfg.cwd, "src", "codegen", "bindgen.ts");
       const typesDir = resolve(String(dir), "types");
@@ -193,24 +196,209 @@ describe("emitBindgen", () => {
   );
 });
 
-test("bake-codegen.ts writes generated.ts before it bundles anything", async () => {
-  const copied = ["src/codegen/bake-codegen.ts", "src/codegen/helpers.ts", "src/runtime/bake/dev_server/protocol.rs"];
-  using dir = tempDir("build-bake-codegen", {
-    ...Object.fromEntries(
-      copied.map(file => [file, readFileSync(resolve(import.meta.dirname, "../..", file), "utf8")]),
-    ),
-    "preload.ts": `Bun.build = () => {
-      console.log(require("node:fs").existsSync(import.meta.dirname + "/src/runtime/bake/generated.ts"));
-      process.exit(0);
-    };`,
+async function run(cwd: string, args: string[], env: Record<string, string> = {}) {
+  await using proc = Bun.spawn({ cmd: [bunExe(), ...args], cwd, env: { ...bunEnv, ...env }, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+
+const codegen = resolve(import.meta.dirname, "..", "..", "src", "codegen");
+const generator = JSON.stringify(join(codegen, "generator.ts"));
+
+describe.concurrent("generator.ts", () => {
+  const options = `import { readOptions } from ${generator};
+    console.log(JSON.stringify(readOptions({ outDir: "path", extra: "path?", name: "text", names: "list?", debug: "flag", files: "paths" })));`;
+  const usage =
+    "  hint: usage: a.ts --out-dir=<path> [--extra=<path>] --name=<text> [--names=<list>] [--debug] [<files>…]\n";
+
+  test("reads what generate() passes", async () => {
+    using dir = tempDir("build-generator-options", { "a.ts": options });
+    const { cfg, n, o } = configure(String(dir));
+    const given = { outDir: "out", extra: undefined, name: "a=b", names: ["c", "d"], debug: true };
+    generate({ n, cfg, o }, { script: "a.ts", desc: "", outputs: ["out"], options: given, paths: ["e"] });
+    const { args } = n.edges[0].vars;
+    const { stdout } = await run(String(dir), args.slice(args.indexOf("a.ts")).replaceAll(/['"]/g, "").split(" "));
+    expect(JSON.parse(stdout)).toEqual({ ...given, outDir: join(String(dir), "out"), files: [join(String(dir), "e")] });
   });
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "--preload=./preload.ts", copied[0], `--codegen-root=${dir}`],
-    env: bunEnv,
-    cwd: String(dir),
-    stderr: "inherit",
+
+  test("makes paths absolute and has a value for what is left out", async () => {
+    using dir = tempDir("build-generator-defaults", { "a.ts": options });
+    const { stdout } = await run(String(dir), ["a.ts", "--out-dir=out", "--name=a"]);
+    expect(JSON.parse(stdout)).toEqual({
+      outDir: join(String(dir), "out"),
+      name: "a",
+      names: [],
+      debug: false,
+      files: [],
+    });
   });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(stdout).toBe("true\n");
-  expect(exitCode).toBe(0);
+
+  test("refuses a missing option and an unknown one", async () => {
+    using dir = tempDir("build-generator-usage", { "a.ts": options });
+    const [missing, unknown] = await Promise.all([
+      run(String(dir), ["a.ts", "--out-dir=out"]),
+      run(String(dir), ["a.ts", "--out-dir=out", "--name=a", "--other"]),
+    ]);
+    expect(missing).toEqual({ stdout: "", stderr: `error: --name=<text> is missing\n${usage}`, exitCode: 1 });
+    expect(unknown.stderr).toStartWith("error: Unknown option '--other'");
+    expect(unknown.exitCode).toBe(1);
+  });
+
+  test("prints all of a long error", async () => {
+    using dir = tempDir("build-generator-long-error", {
+      "a.ts": `import { fail } from ${generator};
+        fail({ format: () => Buffer.alloc(2_000_000, "line\\n").toString() + "last\\n" });`,
+    });
+    const { stderr, exitCode } = await run(String(dir), ["a.ts"]);
+    expect([stderr.length, stderr.slice(-10)]).toEqual([2_000_005, "line\nlast\n"]);
+    expect(exitCode).toBe(1);
+  });
+
+  const writes = `import { writeOutputs } from ${generator};
+    const at = name => require("node:path").join(import.meta.dirname, "out", name);
+    writeOutputs(new Map([[at("same"), "\\r\\na\\r\\nb\\n\\n"], [at("other"), "c"], [at("deep/bytes"), Buffer.from(" d ")]]));`;
+
+  test("writes what differs", async () => {
+    using dir = tempDir("build-generator-writes", { "a.ts": writes, "out/same": "a\nb\n", "out/other": "" });
+    const at = (name: string) => join(String(dir), "out", name);
+    utimesSync(at("same"), 1, 1);
+    expect(await run(String(dir), ["a.ts"])).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+    expect(statSync(at("same")).mtimeMs).toBe(1000);
+    expect([readFileSync(at("other"), "utf8"), readFileSync(at("deep/bytes"), "utf8")]).toEqual(["c\n", " d "]);
+    expect(readdirSync(at("")).sort()).toEqual(["deep", "other", "same"]);
+  });
+
+  test("writes nothing unless the step declares these files", async () => {
+    using dir = tempDir("build-generator-declared", { "a.ts": writes });
+    const { cfg, n, o } = configure(String(dir));
+    const at = (name: string) => join(String(dir), "out", name);
+    const outputs = [at("same"), at("deep/bytes"), at("never")];
+    generate({ n, cfg, o }, { script: join(String(dir), "a.ts"), desc: "", outputs, options: {} });
+    n.writeFiles();
+    expect(await run(String(dir), ["a.ts"], n.edges[0].env)).toEqual({
+      stdout: "",
+      stderr:
+        "error: a.ts and the build disagree about its outputs\n" +
+        `  not declared: ${at("other")}\n` +
+        `  not generated: ${at("never")}\n` +
+        "  hint: The step is in scripts/build/codegen.ts or scripts/build/aot.ts\n",
+      exitCode: 1,
+    });
+    expect(readdirSync(String(dir)).sort()).toEqual(["a.ts", "generators"]);
+  });
+});
+
+test("what an editor leaves in src/js is no built-in, as the steps do not know of it", () => {
+  using dir = tempDir("build-hidden-files", {
+    "node/a.ts": "",
+    "node/.#a.ts": "",
+    "node/.history/a.ts": "",
+    "builtins/C.ts": "",
+    "builtins/._C.ts": "",
+    "ahead-of-time/builtins/.#D.ts": "",
+  });
+  expect(readdirRecursive(join(String(dir), "node"))).toEqual([join(String(dir), "node", "a.ts")]);
+  expect([...builtinFunctionFiles(join(String(dir), "builtins")).keys()]).toEqual(["C.ts"]);
+});
+
+describe("bundleEach", () => {
+  test("takes the text it is given, whether or not there is such a file", async () => {
+    using dir = tempDir("build-bundle-each", { "a/same.ts": "disk();", "b/same.js": "disk();" });
+    const names = ["a/same.ts", "b/same.js", "nowhere/same.ts", "c.d.e.ts"];
+    const texts = new Map(names.map((name, i) => [name, `call(${i} as number, VALUE);`]));
+    const bundled = await bundleEach(String(dir), texts, { define: { VALUE: "true" } });
+    expect(Array.from(bundled, ([name, text]) => [name, text.replace(/^\/\/.*\n/, "")])).toEqual(
+      names.map((name, i) => [name, `call(${i}, true);\n`]),
+    );
+  });
+
+  test("puts no text into another", async () => {
+    using dir = tempDir("build-bundle-each-import", {});
+    const texts = new Map([
+      ["a.ts", `import { b } from "./b.ts"; b();`],
+      ["b.ts", `export function b() {}`],
+    ]);
+    await expect(bundleEach(String(dir), texts, {})).rejects.toThrow("a built-in cannot import");
+  });
+
+  test("refuses syntax that needs a helper of the bundler", async () => {
+    using dir = tempDir("build-bundle-each-helper", {});
+    const texts = new Map([["a.ts", `call(class { @decorator method() {} });`]]);
+    await expect(bundleEach(String(dir), texts, {})).rejects.toThrow("needs a helper of the bundler");
+  });
+});
+
+describe.concurrent("bake", () => {
+  test("the runtimes are bundled after generated.ts is there, and the types need no bundle", () => {
+    using dir = tempDir("build-bake-steps", {});
+    const { cfg, n, o } = configure(String(dir));
+    emitBake({ n, cfg, sources: sourceLists({ bakeRuntime: [] }), o });
+    const protocol = resolve(cfg.cwd, "src", "runtime", "bake", "generated.ts");
+    expect(n.target(protocol).outputs).toEqual([protocol]);
+    expect(n.target(resolve(cfg.codegenDir, "bake.client.js")).inputs).toContain(protocol);
+    expect(o.generatedTypes).toEqual([protocol]);
+  });
+
+  async function bake(files: Record<string, string>, options = ["--sources=src"]) {
+    using dir = tempDir("build-bake", {
+      "src/client/overlay.css": "a{color:red}",
+      "src/hmr-runtime-client.ts": "console.log(config, OVERLAY_CSS);",
+      "src/hmr-runtime-server.ts": "server_exports = { config };",
+      "src/hmr-runtime-error.ts": "console.log(OVERLAY_CSS);",
+      "out/.keep": "",
+      ...files,
+    });
+    const sources = () => readdirSync(join(String(dir), "src"), { recursive: true }).sort();
+    const before = sources();
+    symlinkSync(join(String(dir), "src"), join(String(dir), "link"), "junction");
+    // A file that comes and goes changes it.
+    utimesSync(join(String(dir), "src"), 1, 1);
+    const ran = await run(String(dir), [join(codegen, "bake-codegen.ts"), ...options, "--codegen-path=out"]);
+    expect(sources()).toEqual(before);
+    expect(statSync(join(String(dir), "src")).mtimeMs).toBe(1000);
+    const written = readdirSync(join(String(dir), "out")).filter(name => name !== ".keep");
+    const read = (name: string) => readFileSync(join(String(dir), "out", name), "utf8");
+    return { ...ran, written: Object.fromEntries(written.map(name => [name, read(name)])) };
+  }
+
+  test("leaves the sources alone, and the escapes of the stylesheet", async () => {
+    const css = String.raw`.w-1\/2{width:50%}.sm\:b:after{content:"\\"}`;
+    const { stderr, exitCode, written } = await bake({ "src/client/overlay.css": css });
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(Object.keys(written).sort()).toEqual(["bake.client.js", "bake.error.js", "bake.server.js"]);
+    let logged = "";
+    new Function("console", written["bake.error.js"])({ log: (text: string) => (logged = text) });
+    expect(logged.trim()).toBe(css);
+  });
+
+  test("writes the same by another name of the directory", async () => {
+    const [direct, linked] = await Promise.all([
+      bake({}, ["--sources=src", "--debug"]),
+      bake({}, ["--sources=link", "--debug"]),
+    ]);
+    expect(linked).toEqual(direct);
+    expect(direct.exitCode).toBe(0);
+  });
+
+  test("refuses a runtime that became a module", async () => {
+    const { stderr, exitCode, written } = await bake({ "src/hmr-runtime-server.ts": "module.exports = 1;" });
+    expect(stderr).toContain("but it exports default");
+    expect({ exitCode, written }).toEqual({ exitCode: 1, written: {} });
+  });
+
+  test("prints each error once, with the runtimes that have it", async () => {
+    const { stderr, exitCode } = await bake({
+      "src/shared.ts": `import "./missing-shared";`,
+      "src/hmr-runtime-client.ts": `import "./shared";`,
+      "src/hmr-runtime-error.ts": `import "./shared";`,
+      "src/hmr-runtime-server.ts": `import "./missing-server";`,
+    });
+    expect(stderr.split("\n").filter(line => /^(While|error:)/.test(line))).toEqual([
+      "While bundling the client and error runtime of Bake:",
+      `error: Could not resolve: "./missing-shared"`,
+      "While bundling the server runtime of Bake:",
+      `error: Could not resolve: "./missing-server"`,
+    ]);
+    expect(exitCode).toBe(1);
+  });
 });

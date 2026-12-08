@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import { builtinFunctionFiles, builtinFunctionIds } from "./builtin-function-ids";
-import { registerNativeCall } from "./generate-js2native";
-import { createInternalModuleRegistry } from "./internal-module-registry-scanner";
+import { builtinFunctionFiles, builtinFunctionIds } from "./builtin-function-ids.ts";
+import { registerNativeCall } from "./generate-js2native.ts";
+import { isTypeScriptSource } from "./helpers.ts";
+import { createInternalModuleRegistry } from "./internal-module-registry-scanner.ts";
 
-const BASE = path.join(import.meta.dir, "../js");
+const BASE = path.join(import.meta.dirname, "../js");
 export const { moduleList, nativeStartIndex } = createInternalModuleRegistry(BASE);
 export const sourceFiles = moduleList.slice(0, nativeStartIndex);
 
@@ -79,17 +80,6 @@ export interface NativeCall {
   namedBy: string[];
 }
 
-export function typesOnlySchemas(argv: readonly string[]): ReadonlySet<string> {
-  const prefix = "--types-only=";
-  const flag = argv.find(argument => argument.startsWith(prefix));
-  return new Set(
-    flag
-      ?.slice(prefix.length)
-      .split(",")
-      .filter(schema => schema !== ""),
-  );
-}
-
 const nativeMacros: Record<NativeCall["macro"], { kind: "cpp" | "bind"; takesLength: boolean }> = {
   cpp: { kind: "cpp", takesLength: false },
   newCppFunction: { kind: "cpp", takesLength: true },
@@ -109,8 +99,7 @@ export function nativeCalls(typesOnly: ReadonlySet<string>): NativeCall[] {
   const secondTexts = files.map(file => path.join(BASE, "ahead-of-time", file)).filter(file => fs.existsSync(file));
   // So is what only a helper of the compiler calls.
   const prelude = path.join(BASE, "../aot/prelude");
-  const isText = (file: string) => file.endsWith(".ts") && !file.endsWith(".d.ts");
-  const helpers = fs.readdirSync(prelude).filter(isText).sort();
+  const helpers = fs.readdirSync(prelude).filter(isTypeScriptSource).sort();
   secondTexts.push(...helpers.map(file => path.join(prelude, file)));
   const firstTexts = files.map(file => path.join(BASE, file)).filter(file => fs.existsSync(file));
   for (const file of [...firstTexts, ...secondTexts]) {
@@ -119,7 +108,13 @@ export function nativeCalls(typesOnly: ReadonlySet<string>): NativeCall[] {
       .relative(BASE, file)
       .replaceAll("\\", "/")
       .replace(/^ahead-of-time\//, "");
-    const calls = new Set(transpiler.transformSync(source).matchAll(nativeCall).map(keyOf));
+    let code: string;
+    try {
+      code = transpiler.transformSync(source);
+    } catch (cause) {
+      throw new Error(`While reading ${file}`, { cause });
+    }
+    const calls = new Set(code.matchAll(nativeCall).map(keyOf));
     for (const match of source.matchAll(nativeCall)) {
       const key = keyOf(match);
       if (!calls.has(key)) continue;

@@ -5951,6 +5951,9 @@ impl<'p, 's> Checker<'p, 's> {
         func.is_some_and(|func| {
             let known = self.p.fn_return_types.get(&self.task, &(file, func));
             known.is_some()
+                || self
+                    .return_types_assigned_within
+                    .contains_key(&(file, func))
         })
     }
 

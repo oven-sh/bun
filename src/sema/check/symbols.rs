@@ -4961,11 +4961,34 @@ impl<'p, 's> Checker<'p, 's> {
     fn note_return_type_assigned_within(&mut self, file: FileId, func: FnId, ty: TypeId) {
         if ty != TypeId::UNRESOLVED
             && self.is_in_flight(Query::Return(file, func))
-            && self.stored_in_cycle().is_some()
+            && !self
+                .return_types_assigned_within
+                .contains_key(&(file, func))
+            && let Some(stored) = self.stored_in_cycle()
         {
-            (self.return_types_assigned_within)
-                .entry((file, func))
-                .or_insert(ty);
+            (self.return_types_assigned_within).insert((file, func), ty);
+            self.keep_types_of_literal_members(ty, stored);
+        }
+    }
+
+    /// Stores the provisional types of the members of the object literal type `ty`.
+    fn keep_types_of_literal_members(&mut self, ty: TypeId, stored: Stored) {
+        let TypeData::Anon {
+            origin: Origin::ObjectLiteral(file, e, ..) | Origin::WidenedLiteral(file, e, ..),
+            ..
+        } = *self.data(ty)
+        else {
+            return;
+        };
+        let hir = self.hir(file);
+        let ExprKind::Object(members) = hir[e].kind else {
+            return;
+        };
+        for member in members.iter() {
+            if let Some(entry) = self.provisional.get(&Query::LiteralProp(file, member)) {
+                let ty = TypeId(entry.raw as u32);
+                (self.p.literal_prop_types).insert(&self.task, (file, member), ty, stored);
+            }
         }
     }
 

@@ -53,6 +53,18 @@ export const k = useFiles().file.value.name;
 `,
     ["a.ts(11,40) TS2339"],
   ],
+  [
+    "a function in a variable that calls itself",
+    `interface ComputedRef<T> { readonly value: T }
+declare function computed<T>(f: () => T): ComputedRef<T>;
+export const useFiles = () => {
+  const file = computed(() => { const c = useFiles().file.value; const r = { ...file.value, id: 1, v: [c].map(x => x.id) }; return r; });
+  return { file };
+};
+export const k = useFiles().file.name;
+`,
+    [],
+  ],
 ])("%s", async (_, source, errors) => {
   const compilerOptions = {
     strict: true,

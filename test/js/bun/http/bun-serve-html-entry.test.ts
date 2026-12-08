@@ -675,6 +675,37 @@ test("importing bun:main from HTML entry preload does not crash", async () => {
   await proc.exited;
 });
 
+// https://github.com/oven-sh/bun/issues/18499
+test.concurrent.each([
+  ["development", {}],
+  ["production", { NODE_ENV: "production" }],
+])("bun --conditions custom ./index.html resolves the export of that condition in %s", async (_, env) => {
+  using dir = tempDir("html-entry-conditions", {
+    "index.html": `<!DOCTYPE html><html><head><script type="module" src="./app.js"></script></head><body></body></html>`,
+    "app.js": `import value from "only-custom";\nconsole.log(value);`,
+    "node_modules/only-custom/package.json": JSON.stringify({
+      name: "only-custom",
+      exports: { ".": { custom: "./custom.js" } },
+    }),
+    "node_modules/only-custom/custom.js": `export default "resolved-with-the-custom-condition";`,
+  });
+
+  await using process = Bun.spawn({
+    cmd: [bunExe(), "--conditions", "custom", "./index.html", "--port=0"],
+    env: { ...bunEnv, ...env },
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+
+  const serverUrl = await getServerUrl(process);
+  const page = await fetch(serverUrl).then(res => res.text());
+  const src = page.match(/<script[^>]*src="([^"]+)"/)?.[1];
+  expect(src).toBeString();
+  const script = await fetch(new URL(src!, serverUrl)).then(res => res.text());
+  expect(script).toContain("resolved-with-the-custom-condition");
+});
+
 // https://github.com/oven-sh/bun/issues/24031
 test.concurrent("subdirectory routes use forward slashes on Windows", async () => {
   await using dir = tempDir("html-subdir-routes", {

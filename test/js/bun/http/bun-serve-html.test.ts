@@ -738,9 +738,9 @@ test("serve html whose file is deleted before its first bundle", async () => {
 });
 
 /** Runs the `serve.ts` of a fixture directory to completion. */
-async function runServeFixture(dir: { toString(): string }, env: Record<string, string> = {}) {
+async function runServeFixture(dir: { toString(): string }, env: Record<string, string> = {}, args: string[] = []) {
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "serve.ts"],
+    cmd: [bunExe(), ...args, "serve.ts"],
     env: { ...bunEnv, ...env },
     cwd: String(dir),
     stdout: "pipe",
@@ -2411,6 +2411,64 @@ test.concurrent.each(["true", "false"])(
     });
     const { stdout, stderr, exitCode } = await runServeFixture(dir);
     expect({ stdout, exitCode }, stderr).toEqual({ stdout: `"values:",TOP_LEVEL,"serve")`, exitCode: 0 });
+  },
+);
+
+// `--conditions` selects a package export for the code that runs on the server. An html route's
+// scripts import the same packages, so the flag selects their exports too. "react-server" and
+// "node" name the server side only, so the browser never gets them.
+test.concurrent.each([
+  [
+    [],
+    { custom: "default", rsc: "default", runtime: "node" },
+    { custom: "browser", rsc: "browser", runtime: "browser" },
+  ],
+  [
+    ["--conditions=custom", "--conditions=react-server", "--conditions=node"],
+    { custom: "custom", rsc: "react-server", runtime: "node" },
+    { custom: "custom", rsc: "browser", runtime: "browser" },
+  ],
+])(
+  "an html route's scripts resolve package exports with the process's conditions: %j",
+  async (args, server, client) => {
+    const packageWithExports = (name: string, conditions: string[]) => ({
+      [`node_modules/${name}/package.json`]: JSON.stringify({
+        name,
+        version: "1.0.0",
+        exports: { ".": Object.fromEntries(conditions.map(condition => [condition, `./${condition}.js`])) },
+      }),
+      ...Object.fromEntries(
+        conditions.map(condition => [`node_modules/${name}/${condition}.js`, `export default "${name}=${condition}";`]),
+      ),
+    });
+    using dir = tempDir("bun-serve-html-conditions", {
+      ...packageWithExports("custom", ["custom", "browser", "default"]),
+      ...packageWithExports("rsc", ["react-server", "browser", "default"]),
+      ...packageWithExports("runtime", ["node", "browser", "default"]),
+      "index.html": `<!DOCTYPE html><html><head><script type="module" src="./app.ts"></script></head><body></body></html>`,
+      "app.ts": `import custom from "custom";\nimport rsc from "rsc";\nimport runtime from "runtime";\nconsole.log(custom, rsc, runtime);`,
+      "serve.ts": /*ts*/ `
+        import custom from "custom";
+        import rsc from "rsc";
+        import runtime from "runtime";
+        import html from "./index.html";
+
+        const resolved = text => Object.fromEntries(text.match(/(custom|rsc|runtime)=[a-z-]+/g).map(pair => pair.split("=")));
+        const result = { server: resolved([custom, rsc, runtime].join(" ")) };
+        for (const [name, development] of [["hmr", { hmr: true }], ["noHmr", { hmr: false }], ["production", false]]) {
+          using server = Bun.serve({ port: 0, development, routes: { "/": html } });
+          const page = await fetch(server.url).then(res => res.text());
+          const script = await fetch(new URL(page.match(/<script[^>]*src="([^"]+)"/)[1], server.url)).then(res => res.text());
+          result[name] = resolved(script);
+        }
+        console.log(JSON.stringify(result));
+      `,
+    });
+    const { stdout, stderr, exitCode } = await runServeFixture(dir, {}, args);
+    expect({ stdout: stdout && JSON.parse(stdout), exitCode }, stderr).toEqual({
+      stdout: { server, hmr: client, noHmr: client, production: client },
+      exitCode: 0,
+    });
   },
 );
 

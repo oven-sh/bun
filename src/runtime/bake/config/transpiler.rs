@@ -60,7 +60,10 @@ impl Framework {
         out.options.conditions = bun_bundler::options::ESMConditions::init(
             out.options.target.default_conditions(),
             out.options.target.is_server_side(),
-            &[],
+            &bun_bundler::options::ESMConditions::for_other_graph(
+                &cli_args.conditions,
+                bun_ast::Target::Bun,
+            ),
         )?;
         if renderer == Graph::Server && self.server_components.is_some() {
             out.options.conditions.append_slice(&[b"react-server"])?;

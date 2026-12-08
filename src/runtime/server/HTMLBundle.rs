@@ -413,6 +413,12 @@ impl Route {
             }
         }
 
+        for condition in
+            bundler_options::ESMConditions::for_other_graph(&args.conditions, bun_ast::Target::Bun)
+        {
+            config.conditions.insert(condition)?;
+        }
+
         if !is_development {
             config
                 .define

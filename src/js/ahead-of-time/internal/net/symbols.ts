@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/net/symbols.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 68278ecc376b3bd41400268dbc119ad722f6223c350d5d40a28de750a28dd09b.
+// Written against that file with the SHA-256 bee23a6b51043405ebb6a0b9de56cf3ae230c2499bba1f01c3e296229a884093.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 export default {
@@ -18,6 +18,8 @@ export default {
   kPreHandshakeWrite: Symbol("kPreHandshakeWrite"),
   // What readPskOptions() of internal/tls answered, on a TLSSocket and on the options of a listener.
   kPsk: Symbol("kPsk"),
+  // http.Server.prototype method that starts the native server. process.send() asks a net.Server for it, and that loads none of node:http.
+  kRealListen: Symbol("kRealListen"),
   // net.Socket.prototype method for child_process: Node's handle.readStop().
   kReadStop: Symbol("kReadStop"),
   // Internal handshake-settled signal: server-side sockets emit no user
@@ -57,6 +59,7 @@ export default {
   readonly kHandleClosed: unique symbol;
   readonly kPreHandshakeWrite: unique symbol;
   readonly kPsk: unique symbol;
+  readonly kRealListen: unique symbol;
   readonly kReadStop: unique symbol;
   readonly kSecureConnectDone: unique symbol;
   readonly kSNIError: unique symbol;

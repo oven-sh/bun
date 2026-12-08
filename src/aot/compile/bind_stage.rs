@@ -1098,10 +1098,11 @@ fn may_search_from(files: &Files<'_>, graph: &ModuleGraph, file: FileId, start: 
         return false;
     };
     let written = &hir.text[hir[around].pos as usize..hir[around].end as usize];
-    // What finds an addon does without a `package.json`.
+    // Code that looks for an addon, by `name + ".node"` or `/\.node$/`, needs no `package.json`.
+    let addon_endings = [&b".node\""[..], b".node'", b".node`", b".node$"];
     [written, &files.hir(called).text].iter().any(|text| {
-        bun_core::strings::contains(text, b"package.json")
-            && !bun_core::strings::contains(text, b".node")
+        let contains = |part: &[u8]| bun_core::strings::contains(text, part);
+        contains(b"package.json") && !addon_endings.into_iter().any(contains)
     })
 }
 

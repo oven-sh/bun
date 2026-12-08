@@ -1415,6 +1415,11 @@ module.exports = () => up(__dirname);
 `,
     ],
     [
+      "__dirname, passed to a package that reads properties called node and nodeType",
+      "index.cjs",
+      `module.exports = () => require("finds-in-trees").up(__dirname);`,
+    ],
+    [
       "__dirname, in a loop",
       "index.cjs",
       `const fs = require("node:fs"), path = require("node:path");
@@ -1438,6 +1443,10 @@ exports.findUp = (name, { cwd }) => {
   ${loop("cwd", "name")}
 };
 `,
+          "app/node_modules/finds-in-trees/package.json": `{ "name": "finds-in-trees", "main": "index.js" }`,
+          "app/node_modules/finds-in-trees/index.js": `${finder["app/node_modules/finder/index.js"]}
+exports.isText = it => it.node?.nodeType === 3 || it.node.nodeType === 8;
+`,
           ...finder,
         });
         const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs", ...flags);
@@ -1451,33 +1460,37 @@ exports.findUp = (name, { cwd }) => {
   );
 
   test("no warning where a package passes its folder to code that needs no package.json", async () => {
+    const loaders = {
+      "bindings": "name + '.node'",
+      "node-gyp-build": "/\\.node$/.test(name) ? name : 'none'",
+      "node-pre-gyp": 'name + ".node"',
+      "prebuild-install": "`${name}.node`",
+    };
+    const loaderFiles = Object.entries(loaders).flatMap(([loader, addon]) => [
+      [`app/node_modules/${loader}/package.json`, `{ "name": "${loader}", "main": "index.js" }`],
+      [
+        `app/node_modules/${loader}/index.js`,
+        `const fs = require("node:fs"), path = require("node:path");
+module.exports = folder => {
+  let name = "none";
+  try { name = JSON.parse(fs.readFileSync(path.join(folder, "package.json"), "utf8")).name; } catch {}
+  return ${addon};
+};
+`,
+      ],
+    ]);
+    const loads = Object.keys(loaders).map(loader => `require("${loader}")(__dirname)`);
     using dir = tempDir("aot-folder-of-package-without-search", {
       "app/package.json": `{ "name": "server" }`,
       "app/main.mjs": `import addon from "addon";
 import joins from "joins";
 import reads from "reads";
 import { used } from "unused";
-console.log(typeof addon(), joins(), reads(), used);
+console.log(addon(), joins(), reads(), used);
 `,
       "app/node_modules/addon/package.json": `{ "name": "addon", "main": "lib/index.js" }`,
-      "app/node_modules/addon/lib/index.js": `module.exports = () => require("bindings")(__dirname) + require("node-gyp-build")(__dirname);
-`,
-      "app/node_modules/bindings/package.json": `{ "name": "bindings", "main": "index.js" }`,
-      "app/node_modules/bindings/index.js": `const fs = require("node:fs"), path = require("node:path");
-module.exports = start => {
-  for (let folder = start, steps = 0; steps < 8; folder = path.dirname(folder), steps++)
-    if (fs.existsSync(path.join(folder, "package.json"))) return path.join(folder, "addon" + ".node");
-  return "none";
-};
-`,
-      "app/node_modules/node-gyp-build/package.json": `{ "name": "node-gyp-build", "main": "index.js" }`,
-      "app/node_modules/node-gyp-build/index.js": `const fs = require("node:fs"), path = require("node:path");
-module.exports = folder => {
-  let name = "";
-  try { name = JSON.parse(fs.readFileSync(path.join(folder, "package.json"), "utf8")).name; } catch {}
-  return /\\.node$/.test(name) ? name : "none";
-};
-`,
+      "app/node_modules/addon/lib/index.js": `module.exports = () => ${loads.join(" + ")};\n`,
+      ...Object.fromEntries(loaderFiles),
       "app/node_modules/joins/package.json": `{ "name": "joins", "main": "lib/index.js" }`,
       "app/node_modules/joins/lib/index.js": `const path = require("node:path");
 module.exports = () => require("takes")(__dirname, path.join(__dirname, "data"));
@@ -1499,7 +1512,7 @@ export const unused = () => up(import.meta.dirname);
       ...finder,
     });
     const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs");
-    expect(plain).toEqual({ stdout: "string lib,data reads 1\n", stderr: "", exitCode: 0 });
+    expect(plain).toEqual({ stdout: "none.nodenonenone.nodenone.node lib,data reads 1\n", stderr: "", exitCode: 0 });
     expect(compiled).toEqual(plain);
     expect(warnings(built)).toEqual([]);
   }, 120_000);

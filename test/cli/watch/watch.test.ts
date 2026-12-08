@@ -1,6 +1,6 @@
 import type { Subprocess } from "bun";
 import { spawn } from "bun";
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, describe, expect, it } from "bun:test";
 import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir, tmpdirSync } from "harness";
 import {
   copyFileSync,
@@ -19,7 +19,11 @@ import { basename, join } from "node:path";
 let watchee: Subprocess;
 
 function stdoutWaiter(proc: Subprocess<"ignore", "pipe", any>) {
-  const reader = proc.stdout.getReader();
+  return outputWaiter(proc.stdout);
+}
+
+function outputWaiter(stream: ReadableStream<Uint8Array>) {
+  const reader = stream.getReader();
   const decoder = new TextDecoder();
   let output = "";
   return {
@@ -80,6 +84,78 @@ afterEach(async () => {
     await watchee.exited;
     watchee = undefined!;
   }
+});
+
+describe.concurrent("a file that a macro uses", () => {
+  const entry = `
+    import { value } from "./macro.ts" with { type: "macro" };
+    console.log("value: " + value());
+    globalThis.interval ??= setInterval(() => {}, 1e6);`;
+  const files = {
+    "macro.ts": `import { imported } from "./imported.ts"; export const value = () => "macro-1 " + imported();`,
+    "imported.ts": `export const imported = () => "imported-1 " + import.meta.require("./required.cjs");`,
+    "required.cjs": `module.exports = "required-1";`,
+  };
+
+  function start(dir: string, args: readonly string[]) {
+    return spawn({
+      cwd: dir,
+      cmd: [bunExe(), ...args],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+      stdin: "ignore",
+      killSignal: "SIGKILL",
+    });
+  }
+
+  it.each([
+    ["macro.ts", ["--watch", "entry.ts"]],
+    ["imported.ts", ["--watch", "entry.ts"]],
+    ["required.cjs", ["--watch", "entry.ts"]],
+    ["macro.ts", ["--watch", "index.ts"]],
+    ["macro.ts", ["--watch", "build.ts"]],
+    ["macro.ts", ["--hot", "entry.ts"]],
+    ["macro.ts", ["test", "--watch", "./entry.test.ts"]],
+    ["macro.ts", ["build", "--watch", "entry.ts"]],
+  ] as const)("%s of %j warns when it changes", async (edited, args) => {
+    using dir = tempDir("watch-macro", {
+      ...files,
+      "entry.ts": entry,
+      "entry.test.ts": entry,
+      "index.ts": `import "./entry.ts";`,
+      "build.ts": `
+        const { outputs } = await Bun.build({ entrypoints: ["./entry.ts"] });
+        console.log(await outputs[0].text());
+        setInterval(() => {}, 1e6);`,
+    });
+    await using proc = start(String(dir), args);
+    const stdout = outputWaiter(proc.stdout);
+    const stderr = outputWaiter(proc.stderr);
+    await stdout.waitFor("macro-1 imported-1 required-1");
+    const path = join(String(dir), edited);
+    save(path, files[edited].replace("-1", "-2"));
+    const warning = `warn: A macro uses "${edited}", which has changed. Restart to apply the change.`;
+    await stderr.waitFor(warning);
+
+    if (args[0] !== "--watch") return;
+    // The second edit doesn't warn again, and the restart for the other file applies it.
+    save(path, files[edited].replace("-1", "-3"));
+    save(join(String(dir), args[1]), readFileSync(join(String(dir), args[1]), "utf8"));
+    await stdout.waitFor(edited.split(".")[0] + "-3");
+    expect(stdout.output()).not.toContain("-2");
+    expect(stderr.output().split(warning)).toHaveLength(2);
+  });
+
+  it("warns when it is replaced", async () => {
+    using dir = tempDir("watch-macro-replaced", { ...files, "entry.ts": entry, "new.ts": files["macro.ts"] });
+    await using proc = start(String(dir), ["--watch", "entry.ts"]);
+    await outputWaiter(proc.stdout).waitFor("macro-1");
+    // Windows doesn't replace an open file.
+    if (isWindows) rmSync(join(String(dir), "macro.ts"));
+    renameSync(join(String(dir), "new.ts"), join(String(dir), "macro.ts"));
+    await outputWaiter(proc.stderr).waitFor(`A macro uses "macro.ts"`);
+  });
 });
 
 it.skipIf(isWindows)(

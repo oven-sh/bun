@@ -251,6 +251,9 @@ fn start_thread(mut env: DotEnvLoader, cli_args: TransformOptions) -> crate::Res
             Output::Source::configure_named_thread(bun_core::zstr!("Bun Macros"));
             Log::init().with_static(|log| match init_vm(log, &mut env, cli_args) {
                 Ok(vm) => {
+                    let watcher = jsc::hot_reloader::watch_macros();
+                    vm.transpiler
+                        .with_mut(|t| t.resolver.watcher = watcher.as_deref().cloned());
                     let _ = started.send(Ok(vm.handle()));
                     vm.run_with_api_lock(|| {
                         loop {

@@ -1,4 +1,4 @@
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use bun_bundler::Transpiler;
@@ -55,6 +55,76 @@ pub fn enable_hot_module_reloading_for_bundler(transpiler: &mut Transpiler<'_>) 
     let watcher = HotReloader::new(transpiler).start();
     transpiler.resolver.watcher = Some(Arc::clone(&watcher));
     watcher
+}
+
+static RELOADS: AtomicBool = AtomicBool::new(false);
+
+/// For the VM that runs macros, if the program or the build reloads. It only tells the user to restart.
+pub fn watch_macros() -> Option<OwnedWatcher> {
+    if !RELOADS.load(Ordering::Relaxed) {
+        return None;
+    }
+    let top_level_dir = FileSystem::get().top_level_dir();
+    let watcher = Watcher::init(Box::new(MacroWatcher), top_level_dir).ok()?;
+    watcher.start().ok()?;
+    Some(watcher)
+}
+
+struct MacroWatcher;
+
+impl bun_watcher::WatcherContext for MacroWatcher {
+    fn on_error(&mut self, _: bun_sys::Error) {}
+
+    fn on_file_update(
+        &mut self,
+        events: &[bun_watcher::WatchEvent],
+        changed_files: &[&[u8]],
+        watchlist: &bun_watcher::WatchList,
+        evictions: &mut bun_watcher::Evictions,
+    ) {
+        let paths = watchlist.items_file_path();
+        // Each file warns once.
+        let mut evict = |index: usize| {
+            let index = index as bun_watcher::WatchItemIndex;
+            if !evictions.as_slice().contains(&index) {
+                evictions.append_assume_capacity(index);
+            }
+        };
+        for event in events {
+            let index = event.index as usize;
+            // See `HotReloader::on_file_update`.
+            let Some(path) = paths.get(index) else {
+                continue;
+            };
+            if watchlist.items_kind()[index] == bun_watcher::Kind::File {
+                if (event.op).intersects(WatchOp::WRITE | WatchOp::DELETE | WatchOp::RENAME) {
+                    evict(index);
+                }
+                continue;
+            }
+            // While a file is open, inotify sends it no event if another one is renamed to its path.
+            for name in event.names(changed_files) {
+                let mut file = Path::from(&**path);
+                file.push(name);
+                if let Some(index) = paths.iter().position(|it| **it == *file.as_bytes()) {
+                    evict(index);
+                }
+            }
+        }
+        if evictions.as_slice().is_empty() {
+            return;
+        }
+        // `--watch` may be about to replace the process for the same edit, and `--hot` to clear the screen.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let top_level_dir = FileSystem::get().top_level_dir();
+        for index in evictions.as_slice() {
+            let path = Path::relative(top_level_dir, &paths[*index as usize]);
+            bun_core::warn!(
+                "A macro uses \"{}\", which has changed. Restart to apply the change.",
+                bstr::BStr::new(path.as_bytes())
+            );
+        }
+    }
 }
 
 /// `bun test --changed --watch` reruns for these only, not for every change git knows of.
@@ -333,6 +403,7 @@ impl HotReloader {
             Output::flush();
             bun_core::Global::exit(1);
         }
+        RELOADS.store(true, Ordering::Relaxed);
         watcher
     }
 

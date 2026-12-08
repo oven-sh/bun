@@ -10,7 +10,7 @@ use super::enclosing_declaration::Enclosing;
 use super::errors::is_close;
 use super::errors_names_and_exports::fully_qualified_name;
 use super::explain::Line;
-use super::sink::held;
+use super::sink::{Reported, held};
 use super::*;
 use crate::atom::written_name;
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId};
@@ -594,11 +594,12 @@ impl<'p> Checker<'p, '_> {
             return false;
         }
         let statics = self.type_of_symbol(target);
-        // `prototype`, and the exports of a namespace merged with the class, aren't declared `static`.
+        // `IsStatic(prop.ValueDeclaration)`. `prototype`, the exports of a namespace merged with the class, and the
+        // members of an interface that the class inherits from, aren't declared `static`.
         self.prop_ref(statics, name).is_some_and(|(prop, _)| {
             matches!(
                 self.value_declaration_of_prop(prop),
-                Some((_, Decl::Member(_)))
+                Some((file, Decl::Member(m))) if self.hir(file)[m].flags.contains(Flags::STATIC)
             )
         })
     }
@@ -626,8 +627,13 @@ impl<'p> Checker<'p, '_> {
             };
             for prop in &members.shape().props {
                 let candidate = written_name(self.atoms().bytes(prop.name));
-                if candidate.starts_with(crate::atom::SYMBOL_NAME_PREFIX)
-                    || !is_close(text, candidate)
+                let is_candidate = !candidate.starts_with(crate::atom::SYMBOL_NAME_PREFIX)
+                    && is_close(text, candidate);
+                // `isValidPropertyAccessForCompletions` comes before the names are compared. For a protected property it
+                // requests the base types of the classes around the access.
+                let requests_base_types =
+                    access.is_some() && prop.flags.contains(PropFlags::PROTECTED);
+                if !is_candidate && !requests_base_types
                     || self.is_union(object)
                         && !self.get_property_of_type(object, prop.name).is_some()
                 {
@@ -664,7 +670,7 @@ impl<'p> Checker<'p, '_> {
                         }
                     }
                 };
-                if !is_within_reach {
+                if !is_candidate || !is_within_reach {
                     continue;
                 }
                 // `compareSymbols` breaks ties between equally close candidates.
@@ -941,11 +947,10 @@ impl<'p> Checker<'p, '_> {
         is_unchecked_js: bool,
     ) {
         // `NodeCheckFlagsTypeChecked`: the error is already being built.
-        if self
-            .reporting_nonexistent
-            .iter()
-            .any(|r| r.0 == file && r.1 == e)
+        if let Some(&(_, _, depth)) =
+            (self.reporting_nonexistent.iter()).find(|r| r.0 == file && r.1 == e)
         {
+            self.discard_task_unless_first_at(depth);
             return;
         }
         // `typeToStringEx` returns "?" and `addDiagnostic` discards the diagnostic. TypeScript 7.0 never reports it
@@ -964,6 +969,24 @@ impl<'p> Checker<'p, '_> {
             self.non_existent_properties.insert((file, e), true);
             return;
         }
+        let at = self.span_of_token(file, start);
+        // The first message stays as it is, unless a query in progress drops it.
+        let is_first = |it: &&Reported| {
+            (it.file, it.start) == (at.0, at.1)
+                && matches!(it.code, 2339 | 2550 | 2551 | 2568 | 2576 | 2812)
+        };
+        if created.is_some() && !self.is_in_flow_loop() {
+            if let Some(first) = self.reported.iter().find(is_first).cloned() {
+                self.add_diagnostic(first);
+                return;
+            }
+            // A query that has stored its result has reported it.
+            let mut kept = self.task.diagnostics.iter();
+            if self.task.file == Some(file) && kept.any(|(_, it)| is_first(&it)) {
+                self.non_existent_properties.insert((file, e), true);
+                return;
+            }
+        }
         self.reporting_nonexistent.push((file, e, self.stack.len()));
         let dropped = self.save_drops_reported();
         // In tsgo printing a type can close a cycle, so the first time this message is built `with_printer` isn't a
@@ -971,7 +994,6 @@ impl<'p> Checker<'p, '_> {
         // again here, which tsgo never has to do. That second time (`reprinting`) its types are printed behind the
         // barrier and don't count as a serialization level.
         let reprinting = std::mem::replace(&mut self.reprinting, created.is_some());
-        let at = self.span_of_token(file, start);
         let missing = self.declaration_name_at(file, start);
         // The static side and the promised type are queried for a `#x` by its source text, which isn't any property's
         // name.
@@ -1325,22 +1347,33 @@ impl<'p> Checker<'p, '_> {
     ) -> Flags {
         match (Self::value_declaration(prop), &prop.source) {
             (Some(&PropSource::Symbol(sym)), _) => {
-                let flags = match self.files().value_declaration(sym) {
-                    Some((f, Decl::ParameterProperty(p))) => self.hir(f)[p].flags,
+                let files = self.files();
+                let (symbol_flags, value_declaration) = if files.symbol(sym).name == known::computed
+                {
+                    let (flags, declaration, _) = self.merged_symbol_of_property(sym);
+                    (flags, declaration)
+                } else {
+                    (files.flags(sym), files.value_declaration(sym))
+                };
+                let flags = match value_declaration {
                     // Only accessors need the declaration list, because the accessor in use determines the flags.
-                    Some((f, Decl::Member(m)))
-                        if self.files().flags(sym).intersects(SymFlags::ACCESSOR) =>
+                    Some((f, declaration @ (Decl::Member(_) | Decl::ParameterProperty(_))))
+                        if symbol_flags.intersects(SymFlags::ACCESSOR) =>
                     {
                         let declared = self.members_of_symbol(sym);
                         let accessor_of_kind = |kind: MemberKind| {
                             (declared.iter().copied()).find(|&(f, m)| self.hir(f)[m].kind == kind)
                         };
                         let setter = accessor_of_kind(MemberKind::Setter).filter(|_| writing);
-                        let (f, m) = setter
-                            .or_else(|| accessor_of_kind(MemberKind::Getter))
-                            .unwrap_or((f, m));
-                        self.hir(f)[m].flags
+                        let accessor = setter.or_else(|| accessor_of_kind(MemberKind::Getter));
+                        match (accessor, declaration) {
+                            (Some((f, m)), _) => self.hir(f)[m].flags,
+                            (None, Decl::ParameterProperty(p)) => self.hir(f)[p].flags,
+                            (None, Decl::Member(m)) => self.hir(f)[m].flags,
+                            _ => Flags::empty(),
+                        }
                     }
+                    Some((f, Decl::ParameterProperty(p))) => self.hir(f)[p].flags,
                     Some((f, Decl::Member(m))) => self.hir(f)[m].flags,
                     // JSDoc modifiers of the first assignment.
                     Some((f, Decl::ThisProperty(first) | Decl::Expando(first))) => {

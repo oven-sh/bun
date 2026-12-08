@@ -6666,10 +6666,9 @@ export function f<O>(x: { t?: string } & { a: { code: number } }) {
       expect(stdout).toBe("");
     });
 
-    // TypeScript caches the variances it measures while another measurement is still in progress. 7.1 restarts from the cycle's
-    // first-declared type, so here the result doesn't depend on check order. In 7.0 it does: `tsc --singleThreaded` reports the
-    // error in model.ts only if global.ts is checked first. For a type in two cycles it can still depend on it, in 7.1 too.
-    describe("variances of these mutually recursive types don't depend on check order", () => {
+    // TypeScript caches the variances it measures while another measurement is still in progress, so they depend on which type of
+    // a cycle is compared first. Here it reports the error in model.ts only if global.ts is checked first.
+    describe("variances of mutually recursive types depend on check order", () => {
       const files = {
         "directives.ts": `
 export interface Binding<Value = any, Modifiers extends string = string> {
@@ -6716,22 +6715,26 @@ dynamic.getSSRProps = binding => {
 `,
       };
 
-      const { "global.ts": _, ...withoutGlobal } = files;
-      for (const [name, program] of [
-        ["reports the error when an earlier file compares another type first", files],
-        ["reports the same error without that file", withoutGlobal],
-      ] as const) {
-        test.each([1, 8])(`${name}, on %d threads`, async threads => {
-          using dir = project(program);
+      test.each([1, 8])(
+        "reports the error when an earlier file compares another type first, on %d threads",
+        async threads => {
+          using dir = project(files);
           const { stdout } = await check(dir, ["--threads", String(threads)]);
           expect(stdout).toMatchInlineSnapshot(`
-            "model.ts(11,48): error TS2345: Argument of type 'Binding<any, string>' is not assignable to parameter of type 'Binding<any, "number">'.
-              Types of property 'dir' are incompatible.
-                Type 'ObjectDirective<any, any, string>' is not assignable to type 'ObjectDirective<any, any, "number">'.
-                  Type 'string' is not assignable to type '"number"'."
-          `);
-        });
-      }
+          "model.ts(11,48): error TS2345: Argument of type 'Binding<any, string>' is not assignable to parameter of type 'Binding<any, "number">'.
+            Types of property 'dir' are incompatible.
+              Type 'ObjectDirective<any, any, string>' is not assignable to type 'ObjectDirective<any, any, "number">'.
+                Type 'string' is not assignable to type '"number"'."
+        `);
+        },
+      );
+
+      test.each([1, 8])("reports nothing without that file, on %d threads", async threads => {
+        const { "global.ts": _, ...withoutGlobal } = files;
+        using dir = project(withoutGlobal);
+        const { stdout } = await check(dir, ["--threads", String(threads)]);
+        expect(stdout).toBe("");
+      });
     });
 
     // The argument is wrong: without the cycle through `keyof typeof shapes`, TypeScript reports TS2345. Inside the initializer
@@ -6769,8 +6772,6 @@ export {};
       expect(stdout).toBe("");
     });
 
-    // The restart from T3 caches that `T0<sub, X>` is assignable to `T0<super, X>`. The suspended measurement of T0 then finds that
-    // it isn't, and that result has to replace the cached one before T2 is measured.
     test.each([1, 8])(
       "reports a wrong assignment to a type that points into a cycle of generic types, on %d threads",
       async threads => {
@@ -6793,9 +6794,9 @@ export {};
       },
     );
 
-    // The expected output is TypeScript 7.1's. 7.0 misses the errors in issue_v0.ts and issue_v1.ts and some in order_b.ts.
+    // TypeScript 7.1 also reports errors in issue_v0.ts and issue_v1.ts, and more in order_b.ts.
     test.each([1, 8])(
-      "reports the errors of TypeScript 7.1 in cycles of generic types, on %d threads",
+      "reports the errors of TypeScript 7.0 in cycles of generic types, on %d threads",
       async threads => {
         using dir = project({
           "issue_v0.ts": `interface Box<N extends Record<string, Box<any, any> | undefined>, X> {
@@ -6943,30 +6944,6 @@ export const sentinel: number = '';
         const { stdout } = await check(dir, ["--threads", String(threads)]);
         expect(stdout).toBe(
           `
-issue_v0.ts(8,14): error TS2322: Type 'B<Fn<{}, {}>>' is not assignable to type 'B<any>'.
-  The types returned by 'get()' are incompatible between these types.
-    Type 'Fn<{}, {}>' is not assignable to type 'Fn<{}, unknown>'.
-      Types of parameters 'p' and 'p' are incompatible.
-        Type '{ n: Wrap<{}>; x: unknown; }' is not assignable to type '{ n: Wrap<{}>; x: {}; }'.
-          Types of property 'x' are incompatible.
-            Type 'unknown' is not assignable to type '{}'.
-issue_v1.ts(21,6): error TS2345: Argument of type 'Entry<Comp<{}, {}>>' is not assignable to parameter of type 'Entry<any>'.
-  The types returned by 'root()' are incompatible between these types.
-    Type 'Comp<{}, {}>' is not assignable to type 'Comp<Record<string, Entry<any>>, unknown>'.
-      Types of parameters 'props' and 'props' are incompatible.
-        Type '{ nested: { [x: string]: any; }; extra: unknown; }' is not assignable to type '{ nested: {}; extra: {}; }'.
-          Types of property 'extra' are incompatible.
-            Type 'unknown' is not assignable to type '{}'.
-issue_v1.ts(27,8): error TS2345: Argument of type '{ root: () => Comp<{ a: typeof inner; }, {}>; nested: { a: Entry<Comp<{}, {}>>; }; }' is not assignable to parameter of type 'never'.
-issue_v1.ts(28,18): error TS2344: Type '{ a: Entry<Comp<{}, {}>>; }' does not satisfy the constraint 'Record<string, Entry<any>>'.
-  Property 'a' is incompatible with index signature.
-    Type 'Entry<Comp<{}, {}>>' is not assignable to type 'Entry<any>'.
-      The types returned by 'root()' are incompatible between these types.
-        Type 'Comp<{}, {}>' is not assignable to type 'Comp<Record<string, Entry<any>>, unknown>'.
-          Types of parameters 'props' and 'props' are incompatible.
-            Type '{ nested: { [x: string]: any; }; extra: unknown; }' is not assignable to type '{ nested: {}; extra: {}; }'.
-              Types of property 'extra' are incompatible.
-                Type 'unknown' is not assignable to type '{}'.
 order_a.ts(7,14): error TS2322: Type 'B<any>' is not assignable to type 'never'.
 order_a.ts(9,14): error TS2322: Type 'unknown' is not assignable to type 'never'.
 order_a.ts(11,1): error TS2322: Type 'Box<{}, {}>' is not assignable to type 'Box<{}, unknown>'.
@@ -7021,34 +6998,6 @@ order_b.ts(8,28): error TS2322: Type 'Fn<{}, string>' is not assignable to type 
     Type '{ n: Wrap<{}>; x: number; }' is not assignable to type '{ n: Wrap<{}>; x: string; }'.
       Types of property 'x' are incompatible.
         Type 'number' is not assignable to type 'string'.
-order_b.ts(10,1): error TS2322: Type 'Box<{}, {}>' is not assignable to type 'Box<{}, unknown>'.
-  The types returned by 'get()' are incompatible between these types.
-    Type 'Fn<{}, {}>' is not assignable to type 'Fn<{}, unknown>'.
-      Types of parameters 'p' and 'p' are incompatible.
-        Type '{ n: Wrap<{}>; x: unknown; }' is not assignable to type '{ n: Wrap<{}>; x: {}; }'.
-          Types of property 'x' are incompatible.
-            Type 'unknown' is not assignable to type '{}'.
-order_b.ts(10,31): error TS2322: Type 'Box<{}, number>' is not assignable to type 'Box<{}, string>'.
-  The types returned by 'get()' are incompatible between these types.
-    Type 'Fn<{}, number>' is not assignable to type 'Fn<{}, string>'.
-      Types of parameters 'p' and 'p' are incompatible.
-        Type '{ n: Wrap<{}>; x: string; }' is not assignable to type '{ n: Wrap<{}>; x: number; }'.
-          Types of property 'x' are incompatible.
-            Type 'string' is not assignable to type 'number'.
-order_b.ts(10,42): error TS2322: Type 'Box<{}, string>' is not assignable to type 'Box<{}, number>'.
-  The types returned by 'get()' are incompatible between these types.
-    Type 'Fn<{}, string>' is not assignable to type 'Fn<{}, number>'.
-      Types of parameters 'p' and 'p' are incompatible.
-        Type '{ n: Wrap<{}>; x: number; }' is not assignable to type '{ n: Wrap<{}>; x: string; }'.
-          Types of property 'x' are incompatible.
-            Type 'number' is not assignable to type 'string'.
-order_b.ts(11,14): error TS2322: Type 'B<Fn<{}, {}>>' is not assignable to type 'B<any>'.
-  The types returned by 'get()' are incompatible between these types.
-    Type 'Fn<{}, {}>' is not assignable to type 'Fn<{}, unknown>'.
-      Types of parameters 'p' and 'p' are incompatible.
-        Type '{ n: Wrap<{}>; x: unknown; }' is not assignable to type '{ n: Wrap<{}>; x: {}; }'.
-          Types of property 'x' are incompatible.
-            Type 'unknown' is not assignable to type '{}'.
 order_b.ts(12,14): error TS2322: Type 'string' is not assignable to type 'number'.
 `.slice(1, -1),
         );

@@ -1858,7 +1858,7 @@ fn normalized_url(rest: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// `HasTrailingDirectorySeparator`
-fn has_trailing_directory_separator(path: &[u8]) -> bool {
+pub(crate) fn has_trailing_directory_separator(path: &[u8]) -> bool {
     matches!(path.last(), Some(b'/' | b'\\'))
 }
 

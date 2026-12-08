@@ -342,6 +342,8 @@ pub(super) struct Binder<'f, 's> {
     by_alias: bool,
     /// Type literal nesting depth of the type being bound.
     type_literal_depth: u32,
+    /// Same for conditional types.
+    conditional_type_depth: u32,
     /// The function whose parameters are being visited, with no node in between that
     /// `requiresScopeChangeWorker` doesn't descend into.
     scope_change_of: FnId,
@@ -443,6 +445,7 @@ impl<'f, 's> Binder<'f, 's> {
             flow_after_name: FlowId::NONE,
             by_alias: false,
             type_literal_depth: 0,
+            conditional_type_depth: 0,
             scope_change_of: FnId::NONE,
             associated_declaration: PatId::NONE,
             instance_states: Vec::new(),
@@ -2687,7 +2690,12 @@ impl<'f, 's> Binder<'f, 's> {
                 }
                 self.pop_scope();
             }
-            StmtKind::Module(m) => self.module(m),
+            StmtKind::Module(m) => {
+                let outside = self.returns.len();
+                self.module(m);
+                // `forEachReturnStatement` doesn't visit a namespace.
+                self.returns.truncate(outside);
+            }
             StmtKind::Return(e) => {
                 self.returns.push(id.0);
                 let is_reached = self.flow != UNREACHABLE;
@@ -3968,9 +3976,15 @@ impl<'f, 's> Binder<'f, 's> {
         if this_ty.is_some() {
             self.ty(this_ty);
         }
+        let mut may_infer_parameter_types = false;
         for p in f.params.iter() {
             self.b.param_fn[p.idx()] = id;
             let param = &self.f[p];
+            may_infer_parameter_types |= param.flags.contains(Flags::REST)
+                && !matches!(f.body, FnBody::None)
+                || param.ty.is_none()
+                    && (param.default.is_some()
+                        || !matches!(self.f[param.pat].kind, PatKind::Ident(_) | PatKind::Missing));
             // `bindParameterFlow`: the modifiers come first.
             let modifiers = self.f.param_modifiers(p);
             if self.has_decorators(modifiers) {
@@ -4073,11 +4087,13 @@ impl<'f, 's> Binder<'f, 's> {
             end,
             exit,
             contains_this: self.seen_this,
+            is_in_conditional_type: self.conditional_type_depth > 0,
             is_context_sensitive: Some(self.is_context_sensitive_function(
                 f,
                 IdList::new(rs, rl),
                 IdList::new(ys, yl),
             )),
+            may_infer_parameter_types,
         };
         // `ContainerFlagsPropagatesThisKeyword`. An index signature isn't a control flow container
         // at all.
@@ -4849,6 +4865,7 @@ impl<'f, 's> Binder<'f, 's> {
                 {
                     self.note_infer(self.f[expected].ty, InferPosition::MappedTemplate(checked));
                 }
+                self.conditional_type_depth += 1;
                 self.ty(check);
                 // `Resolve`: the `infer` type parameters can only be referenced in the true branch.
                 // Types in the `extends` type are still generic in them (`getOuterTypeParameters`),
@@ -4862,6 +4879,7 @@ impl<'f, 's> Binder<'f, 's> {
                 self.ty(yes);
                 self.pop_scope();
                 self.ty(no);
+                self.conditional_type_depth -= 1;
             }
             TypeNodeKind::Infer(param) => {
                 // It belongs to the conditional type whose `extends` type contains it, regardless

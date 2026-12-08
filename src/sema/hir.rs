@@ -947,6 +947,8 @@ pub struct LazyCells {
     pub(crate) type_query_ranges: OnceLock<RangeSet<Box<[TextRange]>>>,
     /// `File::is_in_class_extends`
     pub(crate) class_extends_ranges: OnceLock<RangeSet<Box<[TextRange]>>>,
+    /// `File::unchecked_jsdoc_types`
+    pub(crate) unchecked_jsdoc_ranges: OnceLock<RangeSet<Box<[TextRange]>>>,
     /// `File::keyword_identifiers`
     pub(crate) keyword_identifiers: OnceLock<Box<[Node]>>,
     pub(crate) has_ambient_nodes: OnceLock<bool>,
@@ -968,6 +970,7 @@ static EMPTY_FILE_CELLS: LazyCells = LazyCells {
     ambient_or_type_ranges: OnceLock::new(),
     type_query_ranges: OnceLock::new(),
     class_extends_ranges: OnceLock::new(),
+    unchecked_jsdoc_ranges: OnceLock::new(),
     keyword_identifiers: OnceLock::new(),
     has_ambient_nodes: OnceLock::new(),
     ambient_ranges_hold_every_ambient_node: OnceLock::new(),

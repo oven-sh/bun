@@ -20,7 +20,6 @@
 use crate::table::Prepared;
 use crate::util::{LocalVec, Placement, free_slot, is_too_full, slot_value, slots_for};
 use std::cell::{Cell, RefCell};
-use std::hint::cold_path;
 use std::marker::PhantomData;
 use std::ops::Range;
 
@@ -374,10 +373,16 @@ pub fn spread_word(word: u64) -> u64 {
 #[inline]
 fn cell_at<C: Copy + Default>(cells: &mut Vec<C>, index: usize) -> &mut C {
     if index >= cells.len() {
-        cold_path();
-        cells.resize(index + 1, C::default());
+        grow_cells(cells, index);
     }
     &mut cells[index]
+}
+
+/// Ids are assigned in order, so the cells of the next ones are added too.
+#[cold]
+#[inline(never)]
+fn grow_cells<C: Copy + Default>(cells: &mut Vec<C>, index: usize) {
+    cells.resize((index + 1).next_multiple_of(64), C::default());
 }
 
 #[inline]

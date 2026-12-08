@@ -10,12 +10,12 @@ use bun_sema::bind::{Bound, Parent};
 use bun_sema::hir::{ExprId, File, NodeData};
 use bun_sema::program::{CodeAnswer, ComputedTargets, FileId, Files};
 use bun_sema::resolve::{FinishedFile, parent_directory};
-use bun_sema::util::SharedSort;
+use bun_sema::util::{FxHashSet, SharedSort};
 use bun_sema_driver::host::from_native;
 
 use self::changed_on_disk::{
-    ChangedOnDisk, FilesNamedWithQueries, find_file_in_front_of_query, names_file_with_query,
-    write_whole_start,
+    ChangedOnDisk, FilesNamedWithQueries, add_paths_with_query, find_file_in_front_of_query,
+    names_file_with_query, write_whole_start,
 };
 use self::factories_in_flight::{
     find_files_taken_out_behind_factories, look_at_factories_that_may_wait,
@@ -252,6 +252,17 @@ fn read_text_of_run(files: &Files<'_>, file: FileId, text: &TextOfRun) -> Option
         }
         TextOfRun::Separator => b"/".to_vec(),
     })
+}
+
+pub(crate) fn add_paths_read_under_queries(
+    files: &Files<'_>,
+    file: FileId,
+    loads: &LoadsOfFile,
+    paths: &mut FxHashSet<Vec<u8>>,
+) {
+    for &(text, _) in &loads.paths_in_front_of_queries {
+        add_paths_with_query(files, file, text, paths);
+    }
 }
 
 pub(crate) fn collect_loads_of_run(files: &Files<'_>, options: &Options<'_>) -> LoadsOfRun {

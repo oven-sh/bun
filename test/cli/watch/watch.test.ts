@@ -1080,6 +1080,20 @@ describe.concurrent("bun --watch <file> runs the file in a child process", () =>
     },
   );
 
+  it("restarts for each file of --env-file=a,b", async () => {
+    using dir = tempDir("watch-env-list", {
+      "a.env": "A=1",
+      "sub/b.env": "B=1",
+      "main.ts": `console.log(process.env.A, process.env.B);`,
+    });
+    await using bun = watch(String(dir), ["--watch", "--env-file=a.env,sub/b.env", "main.ts"]);
+    await bun.waitFor("1 1\n");
+    await bun.write("a.env", "A=22");
+    await bun.waitFor("22 1\n");
+    await bun.write("sub/b.env", "B=33");
+    await bun.waitFor("22 33\n");
+  });
+
   it.each([
     ["a syntax error is fixed", { "dep.ts": "export const = ;" }],
     ["a missing file is made", {}],

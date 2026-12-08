@@ -500,7 +500,12 @@ impl Supervisor {
         });
 
         let watched_paths: Vec<Path> = options.list("--watch-path").map(absolute).collect();
-        let env_files = (options.list("--env-file")).chain(options.list("--env-file-if-exists"));
+        // Only Bun's own loader takes a list.
+        let delimiter: &[u8] = if node_options::is_node() { b"\0" } else { b"," };
+        let env_files = (options.list("--env-file"))
+            .flat_map(|it| strings::split(it, delimiter))
+            .filter(|it| !it.is_empty())
+            .chain(options.list("--env-file-if-exists"));
         Supervisor {
             watchers: RefCell::new(vec![watcher]),
             sender,

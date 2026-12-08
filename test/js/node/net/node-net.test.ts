@@ -6359,6 +6359,28 @@ it("a SocketAddress is cloneable", () => {
 });
 
 // Like the one of handle-thing (spdy), which Node.js 24 gives a request with each write. Node.js 26.12 gives it null.
+it("a handle that writes asynchronously does not hold up the writes of another", async () => {
+  const { streamBaseState, kLastWriteWasAsync } = (process as any).binding("stream_wrap");
+  const socketWith = (writeUtf8String: () => number) => {
+    const methods = {
+      readStart: () => 0,
+      readStop: () => 0,
+      close: (callback: () => void) => callback(),
+      writeUtf8String,
+    };
+    return new Socket({ handle: methods, manualStart: true } as any);
+  };
+  const slow = socketWith(() => ((streamBaseState[kLastWriteWasAsync] = 1), 0));
+  const fast = socketWith(() => 0);
+  slow.write("a");
+  let isWritten = false;
+  fast.write("b", () => (isWritten = true));
+  await new Promise(resolve => setImmediate(resolve));
+  expect(isWritten).toBe(true);
+  slow.destroy();
+  fast.destroy();
+});
+
 it("a socket reads and writes through a handle of the program's", async () => {
   const { streamBaseState, kReadBytesOrError } = (process as any).binding("stream_wrap");
   const { UV_EOF } = (process as any).binding("uv");

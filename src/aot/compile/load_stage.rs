@@ -712,13 +712,10 @@ impl<'a> Build<'a> {
         self.clock.start(Stage::Load);
         let mut steps = StepClock::new(Stage::Load);
         let options = self.options;
-        self.chosen_threads = match options.aot.thread_count {
-            None => {
-                fit_threads_to_sources();
-                None
-            }
-            Some(_) => Some(ChosenThreads::new(self.threads)),
-        };
+        self.chosen_threads = Some(match options.aot.thread_count {
+            None => fit_threads_to_sources(),
+            Some(_) => ChosenThreads::new(self.threads),
+        });
         let mut disk = create_disk(options, self.threads);
         if self.provider.has_resolve_plugins() {
             // A plugin may wait for another build.

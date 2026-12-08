@@ -48,8 +48,7 @@ unsafe extern "C" {
         values: FfiSlice<'_, StringPointer>,
         buf: FfiSlice<'_>,
     ) -> HeadersRef;
-    // safe: `arg1` is an opaque handle to a C++-owned uWS HttpRequest, never dereferenced here.
-    safe fn WebCore__FetchHeaders__createFromUWS(arg1: *mut c_void) -> HeadersRef;
+    safe fn WebCore__FetchHeaders__createFromUWS(arg1: &bun_uws::Request) -> HeadersRef;
     fn WebCore__FetchHeaders__deref(arg0: *mut FetchHeaders);
     safe fn WebCore__FetchHeaders__fastGet_(arg0: &FetchHeaders, arg1: u8, arg2: &mut EncodedSlice);
     safe fn WebCore__FetchHeaders__fastHas_(arg0: &FetchHeaders, arg1: u8) -> bool;
@@ -77,7 +76,7 @@ unsafe extern "C" {
         ssl: bool,
         arg1: *mut c_void,
     );
-    safe fn WebCore__FetchHeaders__createFromH3(arg0: *mut c_void) -> HeadersRef;
+    safe fn WebCore__FetchHeaders__createFromH3(arg0: &bun_uws::H3::Request) -> HeadersRef;
 
     safe fn WebCore__FetchHeaders__createFromJS(
         arg0: &JSGlobalObject,
@@ -121,11 +120,11 @@ impl HeadersRef {
         })
     }
 
-    pub fn create_from_uws(uws_request: *mut c_void) -> Self {
+    pub fn create_from_uws(uws_request: &bun_uws::Request) -> Self {
         WebCore__FetchHeaders__createFromUWS(uws_request)
     }
 
-    pub fn create_from_h3(h3_request: *mut c_void) -> Self {
+    pub fn create_from_h3(h3_request: &bun_uws::H3::Request) -> Self {
         WebCore__FetchHeaders__createFromH3(h3_request)
     }
 

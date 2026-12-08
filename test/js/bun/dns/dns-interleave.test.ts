@@ -171,7 +171,7 @@ describe.concurrent.each([
   test("resolver's first address stays first", async () => {
     const { out, stderr, exitCode, signal } = await run(
       /* js */ `
-      using server = Bun.serve({ port: 0, fetch: () => new Response("ok") });
+      using server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
       const port = server.port;
       // v4-first input stays v4-first.
       const order = dnsCacheSeed("he-v4first-" + port + ".test", [

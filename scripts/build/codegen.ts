@@ -830,14 +830,14 @@ function emitObjectLuts(ctx: Ctx): void {
     "modules/NodeModuleModule.cpp",
     "bindings/webcore/JSEvent.cpp",
   ]) {
+    const input = resolve(cfg.cwd, "src", "jsc", source);
     const output = resolve(cfg.codegenDir, basename(source).replace(/\..*/, ".lut.h"));
     generate(ctx, {
       script: "src/codegen/create-hash-table.ts",
       desc: basename(output),
       outputs: [output],
-      // perl reads it.
-      inputs: [resolve(cfg.cwd, "src", "codegen", "create_hash_table")],
-      options: { input: resolve(cfg.cwd, "src", "jsc", source), output, platform: codegenTarget(cfg).platform },
+      inputs: [input],
+      options: { input, output, platform: codegenTarget(cfg).platform },
     });
     o.cppHeaders.push(output);
   }

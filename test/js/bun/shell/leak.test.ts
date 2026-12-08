@@ -1,7 +1,7 @@
 import { $ } from "bun";
 import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, isASAN, isPosix, tempDir } from "harness";
+import { bunEnv, isASAN, isPosix, tempDir, withoutAsanQuarantine } from "harness";
 import { join } from "path";
 import { bunExe } from "./test_builder";
 import { createTestBuilder } from "./util";
@@ -84,6 +84,10 @@ describe.concurrent("fd leak", () => {
               // Run the GC, because the interpreter closes file descriptors when it
               // deinitializes when its finalizer is called
               Bun.gc(true);
+              // The thread pool closes them.
+              for (const end = Date.now() + 10_000; getFDCount() - baseline > threshold && Date.now() < end; ) {
+                await Bun.sleep(1);
+              }
               const after = getFDCount();
               if (after - baseline > threshold) {
                 console.error('FD leak detected:', after - baseline, 'leaked (threshold:', threshold, ')');
@@ -119,7 +123,7 @@ describe.concurrent("fd leak", () => {
       const impl = /* ts */ `
               import { heapStats } from "bun:jsc";
               const TestBuilder = createTestBuilder(import.meta.path);
-              const rss = process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function" ? Bun.unsafe.memoryFootprint : process.memoryUsage.rss;
+              const rss = process.memoryUsage.rss;
 
               const threshold = ${threshold}
               let prev: number | undefined = undefined;
@@ -155,7 +159,7 @@ describe.concurrent("fd leak", () => {
       });
 
       const { exited, stderr: stream } = Bun.spawn([process.argv0, "--smol", "test", join(dir, "script.ts")], {
-        env: bunEnv,
+        env: withoutAsanQuarantine(bunEnv),
         stderr: "pipe",
       });
       const [exitCode, stderr] = await Promise.all([exited, stream.text()]);
@@ -409,7 +413,7 @@ describe.concurrent("fd leak", () => {
           "input.txt": Array(2048).fill("a").join(""),
         });
         for (let j = 0; j < 10; j++) {
-          const promises = [];
+          const promises: $.ShellPromise[] = [];
           for (let i = 0; i < 10; i++) {
             if (builtin) {
               promises.push($`cat ${files}/input.txt`.quiet());
@@ -455,7 +459,7 @@ describe.concurrent("fd leak", () => {
         // this causes the array to be kept alive for the scope
         function run() {
           for (let j = 0; j < 10; j++) {
-            const promises = [];
+            const promises: $.ShellPromise[] = [];
             for (let i = 0; i < 10; i++) {
               if (builtin) {
                 promises.push($`cat ${files}/input.txt`);

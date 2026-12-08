@@ -73,7 +73,7 @@ class BunFrontendDevServerSession extends InspectorSession {
 }
 
 describe.if(isPosix)("BunFrontendDevServer inspector protocol", () => {
-  let devServerProcess: Subprocess;
+  let devServerProcess: Subprocess<"ignore", "pipe", "pipe">;
   let serverUrl: URL;
   let session: BunFrontendDevServerSession;
   let tempdir: string;
@@ -881,7 +881,7 @@ function decodeGraphUpdate(buffer) {
 
   // Parse the files from the buffer
   function parseFiles(buffer, count, offset) {
-    const files = [];
+    const files: typeof clientFiles = [];
 
     for (let i = 0; i < count; i++) {
       const nameLength = readUint32(buffer, offset);
@@ -921,7 +921,7 @@ function decodeGraphUpdate(buffer) {
 
   // Parse the edges from the buffer
   function parseEdges(buffer, count, offset) {
-    const edges = [];
+    const edges: typeof clientEdges = [];
     for (let i = 0; i < count; i++) {
       const from = readUint32(buffer, offset);
       offset += 4;
@@ -1062,11 +1062,13 @@ test("BunFrontendDevServer and HTTPServer domains keep emitting after an inspect
     const pending = new Map<number, (msg: any) => void>();
     const firstDevServerEvent = Promise.withResolvers<string>();
     const firstHttpServerEvent = Promise.withResolvers<string>();
+    const clientDisconnected = Promise.withResolvers<void>();
     ws.addEventListener("message", ({ data }) => {
       const msg = JSON.parse(String(data));
       if (msg.id !== undefined) pending.get(msg.id)?.(msg);
       else if (msg.method?.startsWith("BunFrontendDevServer.")) firstDevServerEvent.resolve(msg.method);
       else if (msg.method?.startsWith("HTTPServer.")) firstHttpServerEvent.resolve(msg.method);
+      if (msg.method === "BunFrontendDevServer.clientDisconnected") clientDisconnected.resolve();
     });
     const send = (method: string) => {
       const id = nextId++;
@@ -1098,7 +1100,9 @@ test("BunFrontendDevServer and HTTPServer domains keep emitting after an inspect
       devServer: await Promise.race([firstDevServerEvent.promise, timeout]),
       httpServer: await Promise.race([firstHttpServerEvent.promise, timeout]),
     };
+    // Otherwise it can be the first event of the next session.
     hmr.close();
+    await Promise.race([clientDisconnected.promise, timeout]);
 
     const closed = Promise.withResolvers<void>();
     ws.addEventListener("close", () => closed.resolve());

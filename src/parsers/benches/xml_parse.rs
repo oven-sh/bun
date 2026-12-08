@@ -183,6 +183,7 @@ fn bench_xml(c: &mut Criterion) {
                         panic!(
                             "{name}: {}",
                             log.msgs
+                                .get_mut()
                                 .first()
                                 .map(|m| String::from_utf8_lossy(&m.data.text).into_owned())
                                 .unwrap_or_default()

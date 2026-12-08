@@ -1,8 +1,7 @@
-use core::ffi::{c_uint, c_void};
-use core::mem::ManuallyDrop;
+use core::ffi::c_uint;
 
-use crate::{JSCell, JSGlobalObject, JSValue, JsError, JsResult};
-use bun_core::{EncodedSlice, String as BunString};
+use crate::{JSCell, JSGlobalObject, JSValue, JsResult};
+use bun_core::String as BunString;
 
 unsafe extern "C" {
     // safe: read-only `const unsigned` exported by C++ (link-time constant).
@@ -20,19 +19,10 @@ unsafe extern "C" {
         length: u32,
         names: *mut ExternColumnIdentifier,
     ) -> JSValue;
-    // safe: `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle (`&` is
-    // ABI-identical to non-null `*const`); `ctx` is an opaque round-trip pointer
-    // C++ only forwards to `initializer` (never dereferenced as Rust data).
-    safe fn JSC__JSObject__create(
-        global_object: &JSGlobalObject,
-        length: usize,
-        ctx: *mut c_void,
-        initializer: InitializeCallback,
-    ) -> JSValue;
 }
 
-bun_opaque::opaque_ffi! {
-    /// Opaque JSC `JSObject` cell handle. Always borrowed (`&JSObject` / `&mut JSObject`).
+bun_opaque::opaque_handle! {
+    /// `JSC::JSObject`. A reference keeps the cell alive only from the stack, whatever its lifetime.
     pub struct JSObject;
 }
 
@@ -53,10 +43,7 @@ impl JSObject {
     ///
     /// This method is equivalent to `Object.create(...)` + setting properties,
     /// and is only intended for creating POJOs.
-    pub fn create<T: PojoFields>(
-        pojo: &T,
-        global: &JSGlobalObject,
-    ) -> JsResult<&'static mut JSObject> {
+    pub fn create<T: PojoFields>(pojo: &T, global: &JSGlobalObject) -> JsResult<JSValue> {
         Self::create_from_struct_with_prototype::<T, false>(pojo, global)
     }
 
@@ -71,7 +58,7 @@ impl JSObject {
     pub fn create_null_proto<T: PojoFields>(
         pojo: &T,
         global: &JSGlobalObject,
-    ) -> JsResult<&'static mut JSObject> {
+    ) -> JsResult<JSValue> {
         Self::create_from_struct_with_prototype::<T, true>(pojo, global)
     }
 
@@ -90,25 +77,18 @@ impl JSObject {
     fn create_from_struct_with_prototype<T: PojoFields, const NULL_PROTOTYPE: bool>(
         pojo: &T,
         global: &JSGlobalObject,
-    ) -> JsResult<&'static mut JSObject> {
+    ) -> JsResult<JSValue> {
         // Rust has no field reflection; `PojoFields` impls are hand-written
         // (see trait docs) and emit an inline
         // `put(b"name", JSValue::from_any(global, &self.name)?)?;` per field.
 
-        let val = if NULL_PROTOTYPE {
+        let cell = if NULL_PROTOTYPE {
             JSValue::create_empty_object_with_null_prototype(global)
         } else {
             JSValue::create_empty_object(global, T::FIELD_COUNT)
         };
-        debug_assert!(val.is_object());
-        // `val.is_object()` asserted above in debug; JSC guarantees these
-        // constructors return a JSObject cell. A cell-tagged JSValue's payload
-        // IS the cell pointer (NotCellMask bits are zero). `JSObject` is an
-        // `opaque_ffi!` ZST handle; `opaque_mut` is the centralised
-        // non-null-ZST deref proof (zero-byte `&mut` cannot alias).
-        let obj = JSObject::opaque_mut(val.0 as *mut JSObject);
+        debug_assert!(cell.is_object());
 
-        let cell = obj.to_js();
         // Each `fromAny` result is `put()` immediately before the next field
         // is encoded. The callback shape preserves that ordering and keeps
         // every intermediate JSValue on the stack (never collected into a Vec).
@@ -117,15 +97,7 @@ impl JSObject {
             Ok(())
         })?;
 
-        Ok(obj)
-    }
-
-    pub fn get(
-        &self,
-        global: &JSGlobalObject,
-        prop: impl AsRef<[u8]>,
-    ) -> JsResult<Option<JSValue>> {
-        self.to_js().get(global, prop.as_ref())
+        Ok(cell)
     }
 
     /// # Safety
@@ -152,25 +124,6 @@ impl JSObject {
         unsafe { JSC__createStructure(global.as_ptr(), owner_cell, length, names) }
     }
 
-    /// The C++ side returns the object even when `creator` threw inside
-    /// `initializer_call`, so the exception state is checked explicitly.
-    pub fn create_with_initializer<Ctx: ObjectInitializer>(
-        creator: &mut Ctx,
-        global: &JSGlobalObject,
-        length: usize,
-    ) -> JsResult<JSValue> {
-        // `ctx` is the `&mut Ctx` round-tripped through `*mut c_void`;
-        // `initializer_call::<Ctx>` casts it back. C++ only forwards it.
-        crate::call_check_slow(global, || {
-            JSC__JSObject__create(
-                global,
-                length,
-                std::ptr::from_mut::<Ctx>(creator).cast::<c_void>(),
-                initializer_call::<Ctx>,
-            )
-        })
-    }
-
     #[track_caller]
     pub fn get_index(this: JSValue, global_this: &JSGlobalObject, i: u32) -> JsResult<JSValue> {
         // we don't use `call_zero_is_throw`, because it would assert that if there is an
@@ -184,31 +137,8 @@ impl JSObject {
         Ok(value)
     }
 
-    #[track_caller]
-    pub fn put_record(
-        &mut self,
-        global: &JSGlobalObject,
-        key: &mut EncodedSlice,
-        values: &mut [EncodedSlice],
-    ) -> JsResult<()> {
-        // SAFETY: pointers are valid for the duration of the call; C++ does not
-        // retain them.
-        unsafe {
-            crate::cpp::JSC__JSObject__putRecord(
-                self,
-                global,
-                key,
-                values.as_mut_ptr(),
-                values.len(),
-            )
-        }
-    }
-
     /// This will not call getters or be observable from JavaScript.
-    pub(crate) fn get_code_property_vm_inquiry(
-        &mut self,
-        global: &JSGlobalObject,
-    ) -> Option<JSValue> {
+    pub(crate) fn get_code_property_vm_inquiry(&self, global: &JSGlobalObject) -> Option<JSValue> {
         let v = Bun__JSObject__getCodePropertyVMInquiry(global, self);
         if v.is_empty() {
             return None;
@@ -217,70 +147,13 @@ impl JSObject {
     }
 }
 
-#[repr(C)]
-pub struct ExternColumnIdentifier {
-    pub tag: u8,
-    pub value: ExternColumnIdentifierValue,
+/// `ExternColumnIdentifier` in SQLClient.cpp.
+#[repr(C, u8)]
+pub enum ExternColumnIdentifier {
+    Index(u32) = 1,
+    Name(BunString) = 2,
 }
-
-#[repr(C)]
-pub union ExternColumnIdentifierValue {
-    pub index: u32,
-    pub name: ManuallyDrop<BunString>,
-}
-
-impl Default for ExternColumnIdentifier {
-    fn default() -> Self {
-        Self {
-            tag: 0,
-            value: ExternColumnIdentifierValue { index: 0 },
-        }
-    }
-}
-
-impl Drop for ExternColumnIdentifier {
-    fn drop(&mut self) {
-        if self.tag == 2 {
-            // SAFETY: tag == 2 means `value.name` is the active union field.
-            unsafe { core::mem::ManuallyDrop::drop(&mut self.value.name) };
-        }
-    }
-}
-
-type InitializeCallback =
-    extern "C" fn(ctx: *mut c_void, obj: *mut JSObject, global: &JSGlobalObject);
-
-/// Object-initializer contract: implement `create` on your context type and
-/// pass it to `JSObject::create_with_initializer`.
-pub trait ObjectInitializer {
-    fn create(&mut self, obj: &mut JSObject, global: &JSGlobalObject) -> JsResult<()>;
-}
-
-extern "C" fn initializer_call<Ctx: ObjectInitializer>(
-    this: *mut c_void,
-    obj: *mut JSObject,
-    global: &JSGlobalObject,
-) {
-    // SAFETY: `this` was produced from `&mut Ctx` in `create_with_initializer`;
-    // `obj` is a live JSC pointer for the duration of the callback. `global` is
-    // taken by reference at the C ABI (`&T` ≡ non-null `*const T`).
-    let result = unsafe { Ctx::create(&mut *this.cast::<Ctx>(), &mut *obj, global) };
-    if let Err(err) = result {
-        // Mirrors `host_fn::void_from_js_error` — OOM throws,
-        // anything else asserts an exception is already pending.
-        match err {
-            JsError::OutOfMemory => {
-                global.throw_out_of_memory_value();
-            }
-            _ => {
-                debug_assert!(
-                    global.has_exception(),
-                    "ObjectInitializer: JsError without pending exception"
-                );
-            }
-        }
-    }
-}
+bun_opaque::assert_ffi_layout!(ExternColumnIdentifier, 32, 8);
 
 /// Compile-time field enumeration for POJO marshalling.
 ///

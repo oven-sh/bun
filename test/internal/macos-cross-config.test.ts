@@ -7,39 +7,45 @@
  * cover the "darwin target on a non-darwin host" path are skipped on macOS,
  * where the same inputs intentionally resolve to the native toolchain instead.
  */
-import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isMacOS, tempDir } from "harness";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { bunEnv, bunExe, isMacOS, isWindows, tempDir } from "harness";
+import { existsSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import * as os from "node:os";
+import { join, relative } from "node:path";
 
 import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../scripts/build/config.ts";
+import { provision } from "../../scripts/build/configure.ts";
 import { webkit } from "../../scripts/build/deps/webkit.ts";
 import { parsePackedFeaturesList } from "../../scripts/build/features-json.ts";
 import { computeFlags, DARWIN_STACK_SIZE } from "../../scripts/build/flags.ts";
-import { MACOS_SDK_VERSION, macosSdkCachePath, resolveMacosSdkPath } from "../../scripts/build/macos-sdk.ts";
-import { rustTarget } from "../../scripts/build/rust.ts";
 import {
-  elfDebugCompressPostlinkCommand,
-  machoEntitlementsPlist,
-  machoPostlinkCommand,
-} from "../../scripts/build/shims.ts";
+  MACOS_SDK_VERSION,
+  macosSdkCachePath,
+  resolveMacosSdkPath,
+  resolveNativeMacosSdkPath,
+} from "../../scripts/build/macos-sdk.ts";
+import { rustTarget } from "../../scripts/build/rust.ts";
+import { machoEntitlementsPlist, machoPostlinkCommand } from "../../scripts/build/shims.ts";
 
 /** A fully-populated fake toolchain — resolveConfig never spawns any of these. */
 function mockToolchain(overrides: Partial<Toolchain> = {}): Toolchain {
   return {
     cc: "/fake/llvm/bin/clang",
     cxx: "/fake/llvm/bin/clang++",
-    clangVersion: "21.1.8",
-    clangResourceDir: "/fake/llvm/lib/clang/21",
+    clangVersion: "23.1.1",
+    clangResourceDir: "/fake/llvm/lib/clang/23",
     ar: "/fake/llvm/bin/llvm-ar",
-    ranlib: "/fake/llvm/bin/llvm-ranlib",
     ld: "/fake/llvm/bin/ld.lld",
     ld64Lld: "/fake/llvm/bin/ld64.lld",
-    rustLld: undefined,
-    rustLlvmVersion: "22.1.4",
+    rustLlvmVersion: "23.1.1",
+    rustSysroot: undefined,
+    rustHostTriple: undefined,
     strip: "/fake/bin/strip",
     llvmStrip: "/fake/llvm/bin/llvm-strip",
     nm: "/fake/llvm/bin/llvm-nm",
+    readobj: "/fake/llvm/bin/llvm-readobj",
+    objdump: "/fake/llvm/bin/llvm-objdump",
+    cxxfilt: "/fake/llvm/bin/llvm-cxxfilt",
     dsymutil: "/fake/llvm/bin/dsymutil",
     bun: "/fake/bin/bun",
     jsRuntime: "/fake/bin/bun",
@@ -51,10 +57,9 @@ function mockToolchain(overrides: Partial<Toolchain> = {}): Toolchain {
     rustupHome: undefined,
     msvcLinker: undefined,
     rc: undefined,
-    mt: undefined,
     nasm: undefined,
     ...overrides,
-  };
+  } as Toolchain;
 }
 
 /** Shorthand: resolve a config for a darwin target (cross on non-darwin hosts). */
@@ -81,20 +86,11 @@ describe.skipIf(isMacOS)("macOS cross-compile config (non-darwin host)", () => {
     // No darwin ASAN runtime dylibs in a Linux LLVM install.
     expect(cfg.asan).toBe(false);
     expect(cfg.lto).toBe(true);
-    // Cross-language LTO tracks lto, same as Linux: rustc's gcc-ld/ld64.lld
-    // (the Mach-O flavor of rust-lld) handles the bitcode-version skew.
-    expect(cfg.crossLangLto).toBe(true);
   });
 
   test("requires ld64.lld and llvm-strip from the toolchain", () => {
     expect(() => resolveDarwin({}, mockToolchain({ ld64Lld: undefined }))).toThrow(/ld64\.lld/);
     expect(() => resolveDarwin({}, mockToolchain({ llvmStrip: undefined }))).toThrow(/llvm-strip/);
-  });
-
-  test("rust-only mode skips SDK resolution (no Mach-O tools needed)", () => {
-    const cfg = resolveDarwin({ mode: "rust-only" }, mockToolchain({ ld64Lld: undefined, llvmStrip: undefined }));
-    expect(cfg.crossTarget).toBe("arm64-apple-macosx");
-    expect(cfg.osxSysroot).toBeUndefined();
   });
 
   test("deployment target is overridable", () => {
@@ -204,41 +200,34 @@ describe.skipIf(isMacOS)("macOS cross-compile config (non-darwin host)", () => {
   });
 
   test("WebKit prebuilt resolves to the macOS tarball with a macos-keyed cache dir", () => {
-    const cfg = resolveDarwin();
+    const cfg = resolveDarwin({ lto: false });
     const source = webkit.source(cfg);
     if (source.kind !== "prebuilt") throw new Error(`expected prebuilt WebKit source, got ${source.kind}`);
     expect(source.url).toContain("bun-webkit-macos-arm64.tar.gz");
     expect(source.destDir).toContain("-macos-arm64");
 
-    const x64 = webkit.source(resolveDarwin({ arch: "x64" }));
+    const x64 = webkit.source(resolveDarwin({ arch: "x64", lto: false }));
     if (x64.kind !== "prebuilt") throw new Error(`expected prebuilt WebKit source, got ${x64.kind}`);
     expect(x64.url).toContain("bun-webkit-macos-amd64.tar.gz");
+
+    // Release defaults to LTO, which selects the bitcode (-lto) tarball.
+    const lto = webkit.source(resolveDarwin());
+    if (lto.kind !== "prebuilt") throw new Error(`expected prebuilt WebKit source, got ${lto.kind}`);
+    expect(lto.url).toContain("bun-webkit-macos-arm64-lto.tar.gz");
   });
 
-  test("rust-lld links compress ELF debug sections post-link, not at link time", () => {
-    // rust-lld (built without LLVM_ENABLE_ZLIB) can't take
-    // --compress-debug-sections=zlib, so when the crosslang-LTO swap picks it
-    // the flag is dropped and llvm-objcopy compresses after the link instead.
+  test("ELF links compress debug sections at link time, with and without LTO", () => {
     // Uncompressed DWARF roughly doubles bun-profile, which every `--compile`
     // test copies — the size is a CI-timeout regression, not just cosmetic.
-    const rustLld = "/fake/rust/lib/rustlib/x86_64-unknown-linux-gnu/bin/gcc-ld/ld.lld";
     const linux = { os: "linux", arch: "x64", abi: "gnu", buildType: "Release", linuxSysroot: "/fake" } as const;
-    const withRustLld = resolveConfig(
-      { ...linux, lto: true },
-      mockToolchain({ ld64Lld: undefined, llvmStrip: undefined, dsymutil: undefined, rustLld }),
-    );
-    expect(withRustLld.ld).toBe(rustLld);
-    expect(computeFlags(withRustLld).ldflags).not.toContain("-Wl,--compress-debug-sections=zlib");
-    expect(elfDebugCompressPostlinkCommand(withRustLld)).toContain("--compress-debug-sections=zlib $out");
-
-    // System lld (no swap): compress at link time, no postlink pass.
-    const systemLld = resolveConfig(
-      linux,
-      mockToolchain({ ld64Lld: undefined, llvmStrip: undefined, dsymutil: undefined, rustLld }),
-    );
-    expect(systemLld.ld).toBe("/fake/llvm/bin/ld.lld");
-    expect(computeFlags(systemLld).ldflags).toContain("-Wl,--compress-debug-sections=zlib");
-    expect(elfDebugCompressPostlinkCommand(systemLld)).toBe("");
+    for (const lto of [true, false]) {
+      const cfg = resolveConfig(
+        { ...linux, lto },
+        mockToolchain({ ld64Lld: undefined, llvmStrip: undefined, dsymutil: undefined }),
+      );
+      expect(cfg.ld).toBe("/fake/llvm/bin/ld.lld");
+      expect(computeFlags(cfg).ldflags).toContain("-Wl,--compress-debug-sections=zlib");
+    }
   });
 
   test("linux configs don't pick up darwin cross machinery", () => {
@@ -303,6 +292,105 @@ describe("macOS SDK resolution", () => {
     expect(() => resolveMacosSdkPath(join(String(dir), "nope"), join(String(dir), "cache"), String(dir))).toThrow(
       /macOS SDK not found/,
     );
+  });
+
+  describe("on a Mac", () => {
+    const [major, minor] = MACOS_SDK_VERSION.split(".").map(Number) as [number, number];
+    const pinned = `MacOSX${MACOS_SDK_VERSION}.sdk`;
+    const { DEVELOPER_DIR, MACOS_SDK_PATH } = process.env;
+    beforeEach(() => void delete process.env.MACOS_SDK_PATH);
+    afterEach(() => {
+      for (const [name, value] of Object.entries({ DEVELOPER_DIR, MACOS_SDK_PATH })) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    });
+    /** What a build takes where `version` is installed, from the test's directory. */
+    function taken(version: string | undefined, { beside = false, lto = true, explicit = false } = {}) {
+      using dir = tempDir("macos-sdk-native", {});
+      const installed = makeFakeSdk(join(String(dir), "SDKs"), "MacOSX.sdk");
+      if (version !== undefined)
+        writeFileSync(join(installed, "SDKSettings.json"), JSON.stringify({ Version: version }));
+      if (beside) makeFakeSdk(join(String(dir), "SDKs"), pinned);
+      const sdk = resolveNativeMacosSdkPath({
+        installed,
+        explicit: explicit ? makeFakeSdk(String(dir), "Mine.sdk") : undefined,
+        linksPrebuiltBitcode: lto,
+        cacheDir: join(String(dir), "cache"),
+        cwd: String(dir),
+      });
+      return relative(String(dir), sdk).replaceAll("\\", "/");
+    }
+
+    test.each([`${major + 1}.0`, `${major}.${minor + 1}`, `${major}.${minor}0`])(
+      "what is linked with the prebuilt bitcode takes the pinned SDK over %s",
+      version => {
+        expect(taken(version)).toBe(`cache/${pinned}`);
+        expect(taken(version, { beside: true })).toBe(`SDKs/${pinned}`);
+        expect(taken(version, { lto: false })).toBe("SDKs/MacOSX.sdk");
+        expect(taken(version, { explicit: true })).toBe("Mine.sdk");
+      },
+    );
+
+    test.each([MACOS_SDK_VERSION, `${major}.${minor - 1}`, `${major - 1}.9`, "9.0", undefined])(
+      "and the installed one when that is %p",
+      version => {
+        expect(taken(version, { beside: true })).toBe("SDKs/MacOSX.sdk");
+      },
+    );
+
+    test.skipIf(isWindows).each([
+      [{}, `cache/${pinned}`, `${major}`],
+      [{ ci: true }, `cache/${pinned}`, "13.0"],
+      [{ osxDeploymentTarget: "14.0" }, `cache/${pinned}`, "14.0"],
+      [{ lto: false }, "SDKs/MacOSX.sdk", `${major + 1}`],
+      [{ buildType: "Debug" }, "SDKs/MacOSX.sdk", `${major + 1}`],
+      [{ webkit: "local", lto: true }, "SDKs/MacOSX.sdk", `${major + 1}`],
+    ] as const)("%p under a newer SDK is built with %s for macOS %s", (partial, sdk, target) => {
+      using dir = tempDir("macos-sdk-config", {});
+      const installed = makeFakeSdk(join(String(dir), "SDKs"), `MacOSX${major + 1}.0.sdk`);
+      writeFileSync(join(installed, "SDKSettings.json"), JSON.stringify({ Version: `${major + 1}.0` }));
+      symlinkSync(installed, join(String(dir), "SDKs", "MacOSX.sdk"));
+      using host = spyOn(os, "platform").mockReturnValue("darwin");
+      process.env.DEVELOPER_DIR = String(dir);
+      const cfg = resolveDarwin({ cacheDir: join(String(dir), "cache"), ...partial });
+      expect(cfg.crossTarget).toBeUndefined();
+      expect([relative(String(dir), cfg.osxSysroot!), cfg.osxDeploymentTarget]).toEqual([sdk, target]);
+    });
+
+    test.skipIf(isWindows).each([
+      ["installed", "12.3", undefined],
+      ["asked for", MACOS_SDK_VERSION, "12.3"],
+    ])("an SDK older than Bun supports is refused: %s", (_, installed, requested) => {
+      using dir = tempDir("macos-sdk-old", {});
+      const sdk = (parent: string, version: string) => {
+        const path = makeFakeSdk(join(String(dir), parent), `MacOSX${version}.sdk`);
+        writeFileSync(join(path, "SDKSettings.json"), JSON.stringify({ Version: version }));
+        return path;
+      };
+      symlinkSync(sdk("SDKs", installed), join(String(dir), "SDKs", "MacOSX.sdk"));
+      using host = spyOn(os, "platform").mockReturnValue("darwin");
+      process.env.DEVELOPER_DIR = String(dir);
+      expect(() => resolveDarwin({ macosSdk: requested && sdk("old", requested) })).toThrow(
+        "macOS SDK 12 is older than minimum supported 13.0",
+      );
+    });
+
+    test("an SDK that cannot be fetched stops a cross build only", async () => {
+      using dir = tempDir("macos-sdk-unfetchable", {});
+      const cacheDir = String(dir);
+      const cfg = { darwin: true, cacheDir, bun: join(cacheDir, "no-bun"), osxSysroot: macosSdkCachePath(cacheDir) };
+      using log = spyOn(console, "error").mockImplementation(() => {});
+      using stderr = spyOn(process.stderr, "write").mockImplementation(() => true);
+      await expect(provision(cfg as Config)).rejects.toThrow(`Failed to fetch ${pinned}`);
+      expect((await provision({ ...cfg, osxInstalledSysroot: "/installed" } as Config)).osxSysroot).toBe("/installed");
+      expect(stderr.mock.calls.join()).toContain("note: building with /installed");
+
+      writeFileSync(join(cacheDir, "file"), "");
+      const inFile = join(cacheDir, "file", "cache");
+      const unwritable = { ...cfg, cacheDir: inFile, osxSysroot: macosSdkCachePath(inFile), osxInstalledSysroot: "/i" };
+      expect((await provision(unwritable as Config)).osxSysroot).toBe("/i");
+    });
   });
 
   test("MACOS_SDK_PATH is honored", () => {

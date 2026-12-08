@@ -3,7 +3,7 @@ use bun_collections::VecExt;
 use core::cmp::Ordering;
 
 use crate::p::P;
-use crate::parser::{ExprIn, float_to_int32, prefill};
+use crate::parser::{UsedAs, float_to_int32, prefill};
 use crate::scan::scan_side_effects::SideEffects;
 use bun_ast::fold_string_addition::{FoldStringAdditionKind, fold_string_addition};
 use bun_ast::{
@@ -15,9 +15,13 @@ use bun_ast::{
 /// Returns the optimized expression if successful, None otherwise
 fn try_optimize_typeof_undefined<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool>(
     e_: &mut E::Binary,
-    p: &mut P<'a, TYPESCRIPT, SCAN_ONLY>,
+    p: &mut P<'a, '_, TYPESCRIPT, SCAN_ONLY>,
     replacement_op: js_ast::op::Code,
 ) -> Option<Expr> {
+    if p.options.features.is_library {
+        return None;
+    }
+
     // Check if this is a typeof comparison with "undefined"
     let (typeof_expr, string_expr, flip_comparison) = 'exprs: {
         // Try left side as typeof, right side as string
@@ -80,7 +84,7 @@ fn try_optimize_typeof_undefined<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bo
 fn data_eql<'a, const STRICT: bool, const TYPESCRIPT: bool, const SCAN_ONLY: bool>(
     left: &ExprData,
     right: &ExprData,
-    p: &mut P<'a, TYPESCRIPT, SCAN_ONLY>,
+    p: &mut P<'a, '_, TYPESCRIPT, SCAN_ONLY>,
 ) -> Equality {
     if STRICT {
         ExprData::eql::<_, StrictEql>(left, right, p)
@@ -97,14 +101,13 @@ pub struct BinaryExpressionVisitor {
     pub(crate) e: StoreRef<E::Binary>,
     pub(crate) loc: bun_ast::Loc,
 
-    /// Input for visiting the left child
-    pub(crate) left_in: ExprIn,
+    pub(crate) left_used_as: UsedAs,
 }
 
 impl BinaryExpressionVisitor {
     pub(crate) fn visit_right_and_finish<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool>(
         v: &mut Self,
-        p: &mut P<'a, TYPESCRIPT, SCAN_ONLY>,
+        p: &mut P<'a, '_, TYPESCRIPT, SCAN_ONLY>,
     ) -> Expr {
         // `v.e: StoreRef<E::Binary>` is the safe arena back-reference (Copy).
         // Snapshot the handle for the identity check / tail re-wrap, then take
@@ -115,8 +118,9 @@ impl BinaryExpressionVisitor {
         let e_ptr: *mut E::Binary = e_handle.as_ptr();
         let e_ = &mut *v.e;
 
-        let is_call_target =
-            matches!(p.call_target, ExprData::EBinary(ptr) if core::ptr::eq(ptr.as_ptr(), e_ptr));
+        let is_call_target = p
+            .called_binary
+            .is_some_and(|it| core::ptr::eq(it.as_ptr(), e_ptr));
         let was_anonymous_named_expr = e_.right.is_anonymous_named();
         let prev_decorator_class_name = p.decorator_class_name;
 
@@ -682,14 +686,9 @@ impl BinaryExpressionVisitor {
             Op::Code::BinAssign => {
                 // Optionally preserve the name
                 if let ExprData::EIdentifier(ident) = e_.left.data {
-                    // reshaped for borrowck — copy the `StoreStr` out of
-                    // `p.symbols` before taking `&mut self` for `maybe_keep_expr_symbol_name`.
                     let name = p.symbols[ident.ref_.inner_index() as usize].original_name;
-                    e_.right = p.maybe_keep_expr_symbol_name(
-                        e_.right,
-                        name.slice(),
-                        was_anonymous_named_expr,
-                    );
+                    e_.right =
+                        p.maybe_keep_expr_symbol_name(e_.right, name, was_anonymous_named_expr);
                 }
             }
             Op::Code::BinNullishCoalescingAssign | Op::Code::BinLogicalOrAssign => {
@@ -718,7 +717,7 @@ impl BinaryExpressionVisitor {
 
     pub(crate) fn check_and_prepare<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool>(
         v: &mut Self,
-        p: &mut P<'a, TYPESCRIPT, SCAN_ONLY>,
+        p: &mut P<'a, '_, TYPESCRIPT, SCAN_ONLY>,
     ) -> Option<Expr> {
         // Snapshot the `Copy` arena handle before taking the working `&mut`
         // via `StoreRef::DerefMut`, so the early-return re-wrap below does not
@@ -766,10 +765,7 @@ impl BinaryExpressionVisitor {
             _ => {}
         }
 
-        v.left_in = ExprIn {
-            assign_target: Op::Code::binary_assign_target(e_.op),
-            ..ExprIn::default()
-        };
+        v.left_used_as = Op::Code::binary_assign_target(e_.op).into();
 
         None
     }

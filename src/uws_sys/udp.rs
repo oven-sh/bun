@@ -1,147 +1,172 @@
-use core::ffi::{c_char, c_int, c_uint, c_ushort, c_void};
+use core::ffi::{c_char, c_int, c_ushort, c_void};
+use core::marker::PhantomData;
+use core::ops::Range;
 
-use crate::{LIBUS_SOCKET_DESCRIPTOR, Loop};
+use bun_core::ffi::FfiSlice;
+use bun_core::{CStrRef, ZStr, cast_fn_ptr};
+
+use crate::{LIBUS_SOCKET_DESCRIPTOR, Loop, thunk};
 // `sockaddr_storage` is not in `libc` on Windows; route through the leaf
 // ws2_32 shim there. Both definitions are 128-byte 8-aligned POD.
 #[cfg(windows)]
-use bun_windows_sys::ws2_32::sockaddr_storage;
+pub use bun_windows_sys::ws2_32::sockaddr_storage;
 #[cfg(not(windows))]
-use libc::sockaddr_storage;
+pub use libc::sockaddr_storage;
 
-bun_opaque::opaque_ffi! {
-    /// Opaque uSockets UDP socket handle (`us_udp_socket_t`).
+bun_opaque::opaque_handle! {
+    /// An open `us_udp_socket_t`. uSockets frees a closed one at the end of the tick.
     pub struct Socket;
 }
 
-impl Socket {
-    pub fn create(
-        loop_: *mut Loop,
-        data_cb: extern "C" fn(*mut Socket, *mut PacketBuffer, c_int),
-        drain_cb: extern "C" fn(*mut Socket),
-        close_cb: extern "C" fn(*mut Socket),
-        recv_error_cb: extern "C" fn(*mut Socket, c_int, c_int),
-        host: *const c_char,
+bun_opaque::owned_handle! {
+    /// Closed on drop, which runs its close callback.
+    pub OwnedSocket(Socket) => us_udp_socket_close;
+}
+
+/// The socket passed to callbacks. It can be closed during the callback, so only the user data is exposed.
+#[repr(transparent)]
+pub struct WithUser<U>(Socket, PhantomData<U>);
+
+impl<U> WithUser<U> {
+    pub fn user(&self) -> &U {
+        // SAFETY: a `&WithUser<U>` only comes from C, in the callbacks of a socket whose user data is a `*const U`.
+        unsafe { &*us_udp_socket_user(&self.0).cast() }
+    }
+}
+
+pub(crate) type DataCb<U> = extern "C" fn(&WithUser<U>, &PacketBuffer, c_int);
+type EventCb<U> = extern "C" fn(&WithUser<U>);
+pub(crate) type RecvErrorCb<U> = extern "C" fn(&WithUser<U>, c_int, c_int);
+
+#[derive(Clone, Copy)]
+pub enum HostOrFd<'a> {
+    Host {
+        host: &'a ZStr,
         port: c_ushort,
         options: c_int,
-        err: Option<&mut c_int>,
-        user_data: *mut c_void,
-    ) -> *mut Socket {
-        // SAFETY: thin wrapper over us_create_udp_socket; all pointer args are
-        // forwarded as-is from the caller, who upholds uSockets' contract.
+    },
+    /// Already created, and usually bound. See `us_create_udp_socket_from_fd`.
+    Fd { fd: c_int, shared: bool },
+}
+
+/// Mirrors `struct us_udp_datagram_t`.
+#[repr(C)]
+pub struct Datagram<'a> {
+    pub payload: FfiSlice<'a>,
+    pub address: Peer<'a>,
+}
+bun_opaque::assert_ffi_layout!(Datagram<'static>, 24, 8; address @ 16);
+
+#[repr(C)]
+pub union Peer<'a> {
+    /// `None` sends to the peer of a connected socket.
+    pub storage: Option<&'a sockaddr_storage>,
+    pub inet: &'a InetSockaddr,
+}
+
+/// A `sockaddr` with its family set, in a buffer at least as large as `sockaddr_in6`.
+#[repr(C)]
+pub struct InetSockaddr([u32; 0]);
+
+impl OwnedSocket {
+    /// SAFETY: `user` is valid until `close_cb` has run, and while a callback uses it. `close_cb`
+    /// calls [`into_raw`](Self::into_raw) unless the result is already being dropped. A callback
+    /// calls [`user`](WithUser::user) only on entry.
+    pub unsafe fn create<U, H: Fn(&WithUser<U>, Packets<'_>) + Copy + 'static>(
+        loop_: &'static Loop,
+        _data_cb: H,
+        drain_cb: EventCb<U>,
+        close_cb: EventCb<U>,
+        recv_error_cb: RecvErrorCb<U>,
+        host_or_fd: HostOrFd<'_>,
+        err: &mut c_int,
+        user: *const U,
+    ) -> Option<Self> {
+        let user = user.cast_mut().cast();
+        // SAFETY: the casts only erase `U`. C reads `host` and writes `err` during the call.
+        // `user` is the caller's contract.
         unsafe {
-            us_create_udp_socket(
-                loop_,
-                data_cb,
-                drain_cb,
-                close_cb,
-                recv_error_cb,
-                host,
-                port,
-                options,
-                match err {
-                    Some(e) => std::ptr::from_mut::<c_int>(e),
-                    None => core::ptr::null_mut(),
-                },
-                user_data,
-            )
+            let data_cb = cast_fn_ptr::<DataCb<U>, DataCb<c_void>>(on_data::<U, H>);
+            let drain_cb = cast_fn_ptr::<EventCb<U>, EventCb<c_void>>(drain_cb);
+            let close_cb = cast_fn_ptr::<EventCb<U>, EventCb<c_void>>(close_cb);
+            let recv_error_cb = cast_fn_ptr::<RecvErrorCb<U>, RecvErrorCb<c_void>>(recv_error_cb);
+            match host_or_fd {
+                HostOrFd::Host {
+                    host,
+                    port,
+                    options,
+                } => us_create_udp_socket(
+                    loop_,
+                    data_cb,
+                    drain_cb,
+                    close_cb,
+                    Some(recv_error_cb),
+                    host.as_ptr(),
+                    port,
+                    options,
+                    err,
+                    user,
+                ),
+                HostOrFd::Fd { fd, shared } => us_create_udp_socket_from_fd(
+                    loop_,
+                    data_cb,
+                    drain_cb,
+                    close_cb,
+                    recv_error_cb,
+                    fd as LIBUS_SOCKET_DESCRIPTOR,
+                    shared as c_int,
+                    err,
+                    user,
+                ),
+            }
         }
     }
 
-    /// Adopts an already created (and usually bound) UDP socket descriptor
-    /// instead of creating a new one. See `us_create_udp_socket_from_fd`.
-    pub fn create_from_fd(
-        loop_: *mut Loop,
-        data_cb: extern "C" fn(*mut Socket, *mut PacketBuffer, c_int),
-        drain_cb: extern "C" fn(*mut Socket),
-        close_cb: extern "C" fn(*mut Socket),
-        recv_error_cb: extern "C" fn(*mut Socket, c_int, c_int),
-        fd: c_int,
-        shared: bool,
-        err: Option<&mut c_int>,
-        user_data: *mut c_void,
-    ) -> *mut Socket {
-        #[cfg(not(windows))]
-        let fd_native: LIBUS_SOCKET_DESCRIPTOR = fd;
-        #[cfg(windows)]
-        let fd_native = fd as LIBUS_SOCKET_DESCRIPTOR;
-        // SAFETY: thin wrapper over us_create_udp_socket_from_fd; all pointer
-        // args are forwarded as-is from the caller, who upholds uSockets'
-        // contract.
-        unsafe {
-            us_create_udp_socket_from_fd(
-                loop_,
-                data_cb,
-                drain_cb,
-                close_cb,
-                recv_error_cb,
-                fd_native,
-                shared as c_int,
-                err.map_or(core::ptr::null_mut(), core::ptr::from_mut),
-                user_data,
-            )
-        }
+    /// For the close callback, where uSockets is already closing the socket.
+    pub fn into_raw(self) -> *mut Socket {
+        core::mem::ManuallyDrop::new(self).as_mut_ptr()
     }
+}
 
-    pub fn send(
-        &mut self,
-        payloads: &[*const u8],
-        lengths: &[usize],
-        addresses: &[*const c_void],
-    ) -> c_int {
-        debug_assert!(payloads.len() == lengths.len() && payloads.len() == addresses.len());
-        // SAFETY: slices share length (asserted above); self is a live us_udp_socket_t.
-        unsafe {
-            us_udp_socket_send(
-                self,
-                payloads.as_ptr(),
-                lengths.as_ptr(),
-                addresses.as_ptr(),
-                c_int::try_from(payloads.len()).expect("int cast"),
-            )
-        }
-    }
-
-    pub fn user(&mut self) -> *mut c_void {
-        us_udp_socket_user(self)
+impl Socket {
+    pub fn send(&self, datagrams: &[Datagram<'_>]) -> c_int {
+        let num = c_int::try_from(datagrams.len()).expect("int cast");
+        // SAFETY: `datagrams` has `num` elements, and C only reads them during the call.
+        unsafe { us_udp_socket_send(self, datagrams.as_ptr(), num) }
     }
 
     /// Get the bound port in host byte order
-    pub fn bound_port(&mut self) -> c_int {
+    pub fn bound_port(&self) -> c_int {
         us_udp_socket_bound_port(self)
     }
 
-    pub fn bound_ip(&mut self, buf: *mut u8, length: &mut i32) {
-        // SAFETY: buf must point to at least *length bytes; thin FFI passthrough.
-        unsafe { us_udp_socket_bound_ip(self, buf, length) }
+    /// Returns the number of bytes written: 4, 16, or 0 on error or for a non-IP family.
+    pub fn bound_ip(&self, buf: &mut [u8; 16]) -> usize {
+        us_udp_socket_bound_ip(self, buf)
     }
 
-    pub fn remote_ip(&mut self, buf: *mut u8, length: &mut i32) {
-        // SAFETY: buf must point to at least *length bytes; thin FFI passthrough.
-        unsafe { us_udp_socket_remote_ip(self, buf, length) }
+    /// Returns the number of bytes written: 4, 16, or 0 on error or for a non-IP family.
+    pub fn remote_ip(&self, buf: &mut [u8; 16]) -> usize {
+        us_udp_socket_remote_ip(self, buf)
     }
 
-    pub fn close(&mut self) {
-        us_udp_socket_close(self)
+    pub fn connect(&self, hostname: &ZStr, port: c_ushort) -> c_int {
+        us_udp_socket_connect(self, hostname.into(), port)
     }
 
-    pub fn connect(&mut self, hostname: *const c_char, port: c_uint) -> c_int {
-        // SAFETY: thin FFI passthrough; hostname must be NUL-terminated per uSockets.
-        unsafe { us_udp_socket_connect(self, hostname, port) }
-    }
-
-    pub fn disconnect(&mut self) -> c_int {
+    pub fn disconnect(&self) -> c_int {
         us_udp_socket_disconnect(self)
     }
 
     /// SO_RCVBUF / SO_SNDBUF. `size == 0` reads the current value, non-zero sets
     /// it (without re-reading, like libuv). Returns 0 and writes the resulting
     /// value to `out`, or the failing setsockopt/getsockopt result.
-    pub fn buffer_size(&mut self, is_recv: bool, size: i32, out: &mut c_int) -> c_int {
+    pub fn buffer_size(&self, is_recv: bool, size: i32, out: &mut c_int) -> c_int {
         us_udp_socket_buffer_size(self, is_recv as c_int, size, out)
     }
 
     /// Underlying socket descriptor.
-    pub fn fd(&mut self) -> c_int {
+    pub fn fd(&self) -> c_int {
         let raw: LIBUS_SOCKET_DESCRIPTOR = us_udp_socket_fd(self);
         #[cfg(not(windows))]
         {
@@ -155,28 +180,28 @@ impl Socket {
         }
     }
 
-    pub fn set_broadcast(&mut self, enabled: bool) -> c_int {
+    pub fn set_broadcast(&self, enabled: bool) -> c_int {
         us_udp_socket_set_broadcast(self, enabled as c_int)
     }
 
-    pub fn set_unicast_ttl(&mut self, ttl: i32) -> c_int {
+    pub fn set_unicast_ttl(&self, ttl: i32) -> c_int {
         us_udp_socket_set_ttl_unicast(self, ttl as c_int)
     }
 
-    pub fn set_multicast_ttl(&mut self, ttl: i32) -> c_int {
+    pub fn set_multicast_ttl(&self, ttl: i32) -> c_int {
         us_udp_socket_set_ttl_multicast(self, ttl as c_int)
     }
 
-    pub fn set_multicast_loopback(&mut self, enabled: bool) -> c_int {
+    pub fn set_multicast_loopback(&self, enabled: bool) -> c_int {
         us_udp_socket_set_multicast_loopback(self, enabled as c_int)
     }
 
-    pub fn set_multicast_interface(&mut self, iface: &sockaddr_storage) -> c_int {
+    pub fn set_multicast_interface(&self, iface: &sockaddr_storage) -> c_int {
         us_udp_socket_set_multicast_interface(self, iface)
     }
 
     pub fn set_membership(
-        &mut self,
+        &self,
         address: &sockaddr_storage,
         iface: Option<&sockaddr_storage>,
         drop: bool,
@@ -185,7 +210,7 @@ impl Socket {
     }
 
     pub fn set_source_specific_membership(
-        &mut self,
+        &self,
         source: &sockaddr_storage,
         group: &sockaddr_storage,
         iface: Option<&sockaddr_storage>,
@@ -197,55 +222,49 @@ impl Socket {
 
 unsafe extern "C" {
     fn us_create_udp_socket(
-        loop_: *mut Loop,
-        data_cb: extern "C" fn(*mut Socket, *mut PacketBuffer, c_int),
-        drain_cb: extern "C" fn(*mut Socket),
-        close_cb: extern "C" fn(*mut Socket),
-        recv_error_cb: extern "C" fn(*mut Socket, c_int, c_int),
+        loop_: &Loop,
+        data_cb: DataCb<c_void>,
+        drain_cb: EventCb<c_void>,
+        close_cb: EventCb<c_void>,
+        recv_error_cb: Option<RecvErrorCb<c_void>>,
         host: *const c_char,
         port: c_ushort,
         options: c_int,
         err: *mut c_int,
         user_data: *mut c_void,
-    ) -> *mut Socket;
-    fn us_udp_socket_connect(socket: *mut Socket, hostname: *const c_char, port: c_uint) -> c_int;
-    safe fn us_udp_socket_disconnect(socket: &mut Socket) -> c_int;
-    fn us_udp_socket_send(
-        socket: *mut Socket,
-        payloads: *const *const u8,
-        lengths: *const usize,
-        addresses: *const *const c_void,
-        num: c_int,
-    ) -> c_int;
-    safe fn us_udp_socket_user(socket: &mut Socket) -> *mut c_void;
-    safe fn us_udp_socket_bound_port(socket: &mut Socket) -> c_int;
-    fn us_udp_socket_bound_ip(socket: *mut Socket, buf: *mut u8, length: *mut i32);
-    fn us_udp_socket_remote_ip(socket: *mut Socket, buf: *mut u8, length: *mut i32);
-    safe fn us_udp_socket_close(socket: &mut Socket);
-    safe fn us_udp_socket_set_broadcast(socket: &mut Socket, enabled: c_int) -> c_int;
+    ) -> Option<OwnedSocket>;
+    safe fn us_udp_socket_connect(socket: &Socket, hostname: CStrRef<'_>, port: c_ushort) -> c_int;
+    safe fn us_udp_socket_disconnect(socket: &Socket) -> c_int;
+    fn us_udp_socket_send(socket: &Socket, datagrams: *const Datagram<'_>, num: c_int) -> c_int;
+    safe fn us_udp_socket_user(socket: &Socket) -> *mut c_void;
+    safe fn us_udp_socket_bound_port(socket: &Socket) -> c_int;
+    safe fn us_udp_socket_bound_ip(socket: &Socket, buf: &mut [u8; 16]) -> usize;
+    safe fn us_udp_socket_remote_ip(socket: &Socket, buf: &mut [u8; 16]) -> usize;
+    fn us_udp_socket_close(socket: *mut Socket);
+    safe fn us_udp_socket_set_broadcast(socket: &Socket, enabled: c_int) -> c_int;
     safe fn us_udp_socket_buffer_size(
-        socket: &mut Socket,
+        socket: &Socket,
         is_recv: c_int,
         size: c_int,
         out: &mut c_int,
     ) -> c_int;
-    safe fn us_udp_socket_fd(socket: &mut Socket) -> LIBUS_SOCKET_DESCRIPTOR;
+    safe fn us_udp_socket_fd(socket: &Socket) -> LIBUS_SOCKET_DESCRIPTOR;
     fn us_create_udp_socket_from_fd(
-        loop_: *mut Loop,
-        data_cb: extern "C" fn(*mut Socket, *mut PacketBuffer, c_int),
-        drain_cb: extern "C" fn(*mut Socket),
-        close_cb: extern "C" fn(*mut Socket),
-        recv_error_cb: extern "C" fn(*mut Socket, c_int, c_int),
+        loop_: &Loop,
+        data_cb: DataCb<c_void>,
+        drain_cb: EventCb<c_void>,
+        close_cb: EventCb<c_void>,
+        recv_error_cb: RecvErrorCb<c_void>,
         fd: LIBUS_SOCKET_DESCRIPTOR,
         shared: c_int,
         err: *mut c_int,
         user_data: *mut c_void,
-    ) -> *mut Socket;
-    safe fn us_udp_socket_set_ttl_unicast(socket: &mut Socket, ttl: c_int) -> c_int;
-    safe fn us_udp_socket_set_ttl_multicast(socket: &mut Socket, ttl: c_int) -> c_int;
-    safe fn us_udp_socket_set_multicast_loopback(socket: &mut Socket, enabled: c_int) -> c_int;
+    ) -> Option<OwnedSocket>;
+    safe fn us_udp_socket_set_ttl_unicast(socket: &Socket, ttl: c_int) -> c_int;
+    safe fn us_udp_socket_set_ttl_multicast(socket: &Socket, ttl: c_int) -> c_int;
+    safe fn us_udp_socket_set_multicast_loopback(socket: &Socket, enabled: c_int) -> c_int;
     safe fn us_udp_socket_set_multicast_interface(
-        socket: &mut Socket,
+        socket: &Socket,
         iface: &sockaddr_storage,
     ) -> c_int;
     // `Option<&sockaddr_storage>` is FFI-safe (null-pointer niche → `*const`);
@@ -253,13 +272,13 @@ unsafe extern "C" {
     // arg either a reference or a niche-optimized `Option<&T>`, the validity
     // proof is in the type signature — no remaining preconditions, so `safe fn`.
     safe fn us_udp_socket_set_membership(
-        socket: &mut Socket,
+        socket: &Socket,
         address: &sockaddr_storage,
         iface: Option<&sockaddr_storage>,
         drop: c_int,
     ) -> c_int;
     safe fn us_udp_socket_set_source_specific_membership(
-        socket: &mut Socket,
+        socket: &Socket,
         source: &sockaddr_storage,
         group: &sockaddr_storage,
         iface: Option<&sockaddr_storage>,
@@ -268,7 +287,7 @@ unsafe extern "C" {
 }
 
 /// Raw-descriptor helpers exposed for `internal/dgram`'s UDP wrap so it does
-/// not hand-roll socket()/bind()/setsockopt() and diverge from bsd.c's
+/// not hand-roll socket()/bind()/setsockopt() and diverge from bsd.cpp's
 /// platform gates (SO_REUSEPORT vs SO_REUSEADDR, CLOEXEC, EINTR retry).
 /// POSIX-only; the JS layer reports ENOTSUP on Windows.
 #[cfg(not(windows))]
@@ -295,46 +314,67 @@ pub mod raw {
     }
 }
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque uSockets UDP packet buffer (`us_udp_packet_buffer_t`).
-    pub struct PacketBuffer;
+    pub(crate) struct PacketBuffer;
 }
 
-impl PacketBuffer {
-    pub fn get_peer(&mut self, index: c_int) -> &mut sockaddr_storage {
-        // SAFETY: uSockets guarantees a non-null, properly-aligned peer pointer for
-        // indices < packet count. The returned storage lives inside the C-owned packet
-        // buffer, which is exclusively loaned to the data callback for its duration; no
-        // other Rust or C path holds a reference to it. The reborrow of `&mut self`
-        // ties the returned lifetime to this handle, so the borrow checker prevents
-        // obtaining a second overlapping `&mut` via `get_peer`/`get_payload`.
-        unsafe { &mut *us_udp_packet_buffer_peer(self, index) }
+pub(crate) extern "C" fn on_data<U, H: Fn(&WithUser<U>, Packets<'_>) + Copy + 'static>(
+    socket: &WithUser<U>,
+    buf: &PacketBuffer,
+    count: c_int,
+) {
+    let indices = 0..count;
+    thunk::zst::<H>()(socket, Packets { buf, indices });
+}
+
+/// The packets of one read, borrowed by the data callback.
+pub struct Packets<'a> {
+    buf: &'a PacketBuffer,
+    indices: Range<c_int>,
+}
+
+impl<'a> Iterator for Packets<'a> {
+    type Item = Packet<'a>;
+
+    fn next(&mut self) -> Option<Packet<'a>> {
+        let buf = self.buf;
+        self.indices.next().map(|index| Packet { buf, index })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Packet<'a> {
+    buf: &'a PacketBuffer,
+    index: c_int,
+}
+
+impl<'a> Packet<'a> {
+    /// On Windows the bytes past the address are uninitialized: the storage must not be copied.
+    pub fn peer(self) -> &'a sockaddr_storage {
+        // SAFETY: `index` is below the count that came with `buf`. The address is a part of `buf`,
+        // which only the frame that calls `on_data` has.
+        unsafe { &*us_udp_packet_buffer_peer(self.buf, self.index) }
     }
 
-    pub fn get_payload(&mut self, index: c_int) -> &mut [u8] {
-        // SAFETY: for `index < packet_count`, uSockets returns a non-null
-        // pointer to `len` initialized bytes inside the C-owned packet buffer,
-        // exclusively loaned to the data callback for its duration. The
-        // returned borrow is tied to `&mut self`, so the borrow checker
-        // prevents overlapping `&mut` via `get_peer`/`get_payload`.
+    pub fn payload(self) -> &'a [u8] {
+        // SAFETY: `index` is below the count that came with `buf`, so the read wrote `len` bytes there.
         unsafe {
-            let payload = us_udp_packet_buffer_payload(self, index);
-            let len = us_udp_packet_buffer_payload_length(self, index);
-            core::slice::from_raw_parts_mut(payload, usize::try_from(len).expect("int cast"))
+            let payload = us_udp_packet_buffer_payload(self.buf, self.index);
+            let len = us_udp_packet_buffer_payload_length(self.buf, self.index);
+            core::slice::from_raw_parts(payload, usize::try_from(len).expect("int cast"))
         }
     }
 
-    pub fn get_truncated(&mut self, index: c_int) -> bool {
-        us_udp_packet_buffer_truncated(self, index) != 0
+    pub fn is_truncated(self) -> bool {
+        // SAFETY: `index` is below the count that came with `buf`.
+        unsafe { us_udp_packet_buffer_truncated(self.buf, self.index) != 0 }
     }
 }
 
 unsafe extern "C" {
-    safe fn us_udp_packet_buffer_peer(
-        buf: &mut PacketBuffer,
-        index: c_int,
-    ) -> *mut sockaddr_storage;
-    safe fn us_udp_packet_buffer_payload(buf: &mut PacketBuffer, index: c_int) -> *mut u8;
-    safe fn us_udp_packet_buffer_payload_length(buf: &mut PacketBuffer, index: c_int) -> c_int;
-    safe fn us_udp_packet_buffer_truncated(buf: &mut PacketBuffer, index: c_int) -> c_int;
+    fn us_udp_packet_buffer_peer(buf: &PacketBuffer, index: c_int) -> *const sockaddr_storage;
+    fn us_udp_packet_buffer_payload(buf: &PacketBuffer, index: c_int) -> *const u8;
+    fn us_udp_packet_buffer_payload_length(buf: &PacketBuffer, index: c_int) -> c_int;
+    fn us_udp_packet_buffer_truncated(buf: &PacketBuffer, index: c_int) -> c_int;
 }

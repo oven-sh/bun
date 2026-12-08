@@ -3,7 +3,7 @@ title: Image
 description: Decode, transform, and encode images with a fast native pipeline
 ---
 
-`Bun.Image` is a chainable image pipeline for decoding, resizing, rotating, and re-encoding JPEG, PNG, WebP, HEIC, and AVIF. It is built on libjpeg-turbo, spng, libwebp, and SIMD geometry kernels, with zero npm dependencies and no native addon build step.
+`Bun.Image` is a chainable image pipeline for decoding, resizing, rotating, and re-encoding JPEG, PNG, WebP, HEIC, and AVIF. It is built on Bun's own JPEG, PNG and WebP codecs and SIMD geometry kernels, with zero npm dependencies and no native addon build step.
 
 ```ts
 await Bun.file("photo.jpg").image().resize(400, 400, { fit: "inside" }).webp({ quality: 80 }).write("thumb.webp");
@@ -29,6 +29,16 @@ Bun sniffs the format from the bytes and ignores extensions and `Content-Type`.
 
 When passing a `TypedArray`/`ArrayBuffer`, don't mutate it while a terminal is pending — decode runs off-thread and borrows the bytes. Bun refuses `SharedArrayBuffer` and resizable buffers; use `buf.slice()` to pass a fixed view.
 
+Bun decodes a damaged JPEG when it can still get to the end of the image, for example with stray bytes between segments, a missing end-of-image marker or truncated scan data:
+
+- In a Huffman-coded JPEG, the most common kind, blocks that have no data are flat grey, and the pixels at their edges can take some color from their neighbors.
+- A progressive JPEG that is cut off in a later scan comes back whole, with less detail.
+- In an arithmetic-coded JPEG, the part that has no data can come back as noise.
+
+When Bun can't finish the decode, or the file has more than 100 scans, the terminal rejects with `ERR_IMAGE_DECODE_FAILED`. `metadata()` only reads the header, so it can resolve for a file that a terminal rejects.
+
+Bun doesn't verify the checksums in a PNG, the CRC of each chunk and the Adler-32 of the pixel data, so a file with damaged bytes can decode to different pixels. Bun stops reading after the `IDAT` chunk that completes the last row. If the file ends before that chunk does, or the pixel data ends before the last row, the terminal rejects with `ERR_IMAGE_DECODE_FAILED`.
+
 A second `options` argument guards against decompression bombs and controls EXIF handling:
 
 ```ts
@@ -40,6 +50,8 @@ new Bun.Image(input, {
   autoOrient: true,
 });
 ```
+
+A decoded image takes 4 bytes per pixel, so the default `maxPixels` allows 1 GiB for one image. A PNG of 32 KiB can decode to that size. The decode needs more memory while it runs: up to 20 bytes per pixel for a PNG that is one very wide row, which is 5 GiB at the default. For untrusted input, set `maxPixels` to the largest image your application accepts.
 
 ## Metadata
 
@@ -182,7 +194,7 @@ For a passive "image in clipboard, press ⌘V" hint, poll `clipboardChangeCount(
 
 |                        | Linux                             | macOS               | Windows      |
 | ---------------------- | --------------------------------- | ------------------- | ------------ |
-| JPEG / PNG / WebP      | libjpeg-turbo · spng · libwebp    | same                | same         |
+| JPEG / PNG / WebP      | built-in                          | same                | same         |
 | BMP / GIF (decode)     | built-in                          | ImageIO             | WIC          |
 | TIFF (decode)          | ❌                                | ImageIO             | WIC          |
 | Resize / rotate / flip | Highway SIMD                      | Accelerate vImage ³ | Highway SIMD |

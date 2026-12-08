@@ -333,6 +333,7 @@ bool _mi_os_has_overcommit(void);
 extern "C" void* Bun__getVM();
 extern "C" void WebWorker__endForExhaustedHeap(void* bunVM);
 extern "C" bool Bun__Node__Jitless;
+extern "C" bool Bun__Node__ProcessTimeout;
 
 static bool locksBuiltinsWithoutImage;
 
@@ -433,6 +434,8 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
             JSC::Options::useShadowRealm() = true;
 #endif
             JSC::Options::useV8DateParser() = true;
+            if (Bun__pretendsToBeNode || Bun__Node__ProcessTimeout) [[unlikely]]
+                JSC::Options::useWasmLoopPolling() = true;
             if (Bun__pretendsToBeNode && !runsCompiledCode) [[unlikely]] {
                 JSC::Options::useTailCalls() = false;
                 JSC::Options::useV8ErrorMessages() = true;

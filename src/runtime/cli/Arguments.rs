@@ -1744,6 +1744,8 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         if has_node_flag("--process-timeout") {
             ctx.runtime_options.process_timeout =
                 node_options::text_of_process("--process-timeout");
+            bun_options_types::node_module_flags::Bun__Node__ProcessTimeout
+                .store(true, core::sync::atomic::Ordering::Relaxed);
         }
         if cmd != CommandTag::TestCommand
             && (has_node_flag("--build-snapshot")

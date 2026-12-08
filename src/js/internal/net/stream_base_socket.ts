@@ -56,6 +56,9 @@ function onWriteComplete(this: any, status: number) {
 }
 
 function createWriteWrap(handle: any, buffer: unknown, callback: Function) {
+  // A handle that was written to before may have left these set.
+  streamBaseState[kBytesWritten] = 0;
+  streamBaseState[kLastWriteWasAsync] = 0;
   const req = new WriteWrap();
   req.handle = handle;
   req.oncomplete = onWriteComplete;

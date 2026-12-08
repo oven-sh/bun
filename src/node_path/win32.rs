@@ -228,6 +228,7 @@ impl<'s, U: CodeUnit> Padded<'s, U> {
         // The root is rewritten to `padded[start..tail_start]`.
         let (mut start, mut tail_start) = (Self::START, Self::START);
         let (mut is_absolute, mut has_root) = (true, true);
+        let mut is_on_namespace = false;
         match Root::parse(path) {
             Root::Rooted => tail_start += 1,
             Root::Drive {
@@ -238,6 +239,7 @@ impl<'s, U: CodeUnit> Padded<'s, U> {
             }
             Root::UncOrDevice { server, share } if is_namespace_root(path, &server, &share) => {
                 tail_start += NAMESPACE_LEN;
+                is_on_namespace = true;
             }
             Root::UncOrDevice { server, share } => {
                 let is_bare_device = is_bare_device(path, &server, &share);
@@ -256,7 +258,12 @@ impl<'s, U: CodeUnit> Padded<'s, U> {
 
         let tail = &mut padded[tail_start.min(end)..end];
         let had_colon_at_segment_end = !has_root && has_colon_before_sep_or_end(tail);
-        let mut written = tail_start + normalize_string::<U, BACKSLASH>(tail, None, !is_absolute);
+        let mut written = tail_start
+            + if is_on_namespace {
+                normalize_device_tail(tail)
+            } else {
+                normalize_string::<U, BACKSLASH>(tail, None, !is_absolute)
+            };
         if written == tail_start && !is_absolute {
             padded[written] = U::from_u8(DOT);
             written += 1;
@@ -291,6 +298,43 @@ impl<'s, U: CodeUnit> Padded<'s, U> {
     fn into_path(self) -> &'s [U] {
         &self.0[Self::START..self.0.len() - 1]
     }
+}
+
+/// Normalizes what follows `\\.\` or `\\?\`. No `..` leads from one device to another.
+#[inline(never)]
+fn normalize_device_tail<U: CodeUnit>(tail: &mut [U]) -> usize {
+    let mut device: Option<Range<usize>> = None;
+    let (mut depth, mut at) = (0usize, 0);
+    let (mut has_left_device, mut leads_to_device) = (false, true);
+    for segment in tail.split(|unit| unit.eq_ascii(BACKSLASH)) {
+        let range = at..at + segment.len();
+        at = range.end + 1;
+        match dot_segment_len::<U, BACKSLASH>(segment) {
+            0 if segment.is_empty() => {}
+            0 => {
+                if depth == 0 {
+                    // No device has a `?` in its name.
+                    leads_to_device = byte_at(segment, 0) != QUESTION_MARK;
+                    device.get_or_insert(range);
+                }
+                depth += 1;
+            }
+            1 => {}
+            _ => {
+                has_left_device |= depth == 1;
+                leads_to_device |= depth == 1;
+                depth = depth.saturating_sub(1);
+            }
+        }
+    }
+    let Some(device) = device.filter(|_| has_left_device && leads_to_device) else {
+        return normalize_string::<U, BACKSLASH>(tail, None, false);
+    };
+    let len = device.len();
+    tail.copy_within(device.start.., 0);
+    let end = tail.len() - device.start;
+    let rest = normalize_string::<U, BACKSLASH>(&mut tail[len + 1..end], None, false);
+    if rest == 0 { len } else { len + 1 + rest }
 }
 
 #[inline(always)]
@@ -580,7 +624,14 @@ fn resolve_in_place<U: CodeUnit>(path: &mut [U], root_end: usize, is_absolute: b
     debug_assert!(!path.is_empty());
     let tail = &mut path[root_end..];
     strings::replace_char_in_place(tail, SLASH, BACKSLASH);
-    let mut end = root_end + normalize_string::<U, BACKSLASH>(tail, None, !is_absolute);
+    // No other root has this length.
+    let is_on_namespace = root_end == NAMESPACE_LEN;
+    let mut end = root_end
+        + if is_on_namespace {
+            normalize_device_tail(tail)
+        } else {
+            normalize_string::<U, BACKSLASH>(tail, None, !is_absolute)
+        };
     if end == 0 {
         path[0] = U::from_u8(DOT);
         end = 1;

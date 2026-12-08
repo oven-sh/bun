@@ -59,6 +59,24 @@ describe("path.normalize", () => {
     }
   });
 
+  test("win32 devices", () => {
+    const { join, normalize, resolve } = path.win32;
+    for (const [base, up, expected] of [
+      ["\\\\.\\pipe\\", "..\\C:\\s", "\\\\.\\pipe\\C:\\s"],
+      ["\\\\.\\pipe\\a", "..\\..\\C:\\s", "\\\\.\\pipe\\C:\\s"],
+      ["\\\\?\\Volume{x}\\a", "../../../UNC/host/share", "\\\\?\\Volume{x}\\UNC\\host\\share"],
+      ["\\\\?\\.\\\\pipe", ".././../PhysicalDrive0", "\\\\?\\pipe\\PhysicalDrive0"],
+      ["\\\\?\\pipe", "..\\?\\..\\C:\\s", "\\\\?\\pipe\\C:\\s"],
+      ["\\\\.\\pipe\\a", "..\\..", "\\\\.\\pipe"],
+      ["\\\\.\\pipe\\a", "..\\b", "\\\\.\\pipe\\b"],
+    ]) {
+      for (const form of [base, ("\u65e5" + base).slice(1)]) {
+        const results = [join(form, up), normalize(`${form}\\${up}`), resolve(form, up)];
+        assert.deepStrictEqual(results, [expected, expected, expected]);
+      }
+    }
+  });
+
   test("win32 server names", () => {
     const { dirname, join, normalize, parse, resolve } = path.win32;
     for (const [input, expected] of [

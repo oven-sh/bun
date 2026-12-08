@@ -1546,7 +1546,9 @@ impl<'p, 's> Checker<'p, 's> {
         // Anything derived from this result is only valid until that `compose` returns.
         self.lowest_unresolved_members_hit = self.lowest_unresolved_members_hit.min(at as u32);
         self.unresolved_members_hits += 1;
-        self.mark_tainted_by_pattern_from(self.unresolved_members[at].1 as usize);
+        let height = self.unresolved_members[at].1 as usize;
+        self.close_cycle_above(height);
+        self.mark_tainted_by_pattern_from(height);
         self.note_members_in_place();
         let shape = self.resolve_declared_members(target);
         Some(Members {
@@ -1804,6 +1806,14 @@ impl<'p, 's> Checker<'p, 's> {
                     true => (resolved, outer),
                     false => self.instantiate_declared_index_infos(ty, target, resolved, outer),
                 };
+                let props = &resolved.resolved.shape.props;
+                // The inherited members come last.
+                if outer != MapperId::IDENTITY
+                    && (props.last()).is_some_and(|prop| prop.mapper != MapperId::IDENTITY)
+                    && self.evaluates_base_types(target)
+                {
+                    self.instantiate_base_types(ty, props, outer);
+                }
                 self.references_in_resolution.pop();
                 for reference in &mut self.references_in_resolution {
                     reference.1 |= reference.0 == ty;
@@ -3366,6 +3376,62 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         false
+    }
+
+    /// `instantiateType(baseType, mapper)` in `resolveObjectTypeMembers` of `ty`, a reference to a class or interface with the
+    /// members `props`. Here that's the `compose` for an inherited member.
+    ///
+    /// FOR SPEED, a reader of the member does that, unless a conditional type or an indexed access is evaluated.
+    #[cold]
+    #[inline(never)]
+    fn instantiate_base_types(&mut self, ty: TypeId, props: &[Prop], mapper: MapperId) {
+        let outer = self.references_in_resolution.split_last();
+        if outer.is_some_and(|(_, outer)| outer.iter().any(|it| it.0 == ty)) {
+            return;
+        }
+        // What is found may depend on which task is the first to resolve the members.
+        self.task.stop_writing_immediately();
+        let mut last = MapperId::IDENTITY;
+        for prop in props {
+            if prop.mapper != last && prop.mapper != MapperId::IDENTITY {
+                last = prop.mapper;
+                self.compose_for_member(prop, last, mapper);
+            }
+        }
+    }
+
+    /// True if a conditional type or an indexed access is evaluated when the base types of the class or interface `sym`, or
+    /// their base types, are instantiated.
+    fn evaluates_base_types(&mut self, sym: Sym) -> bool {
+        if let Some(&known) = self.evaluated_base_types.get(&sym) {
+            return known;
+        }
+        self.evaluated_base_types.insert(sym, false);
+        let evaluates = self.base_types(sym).iter().any(|&base| {
+            let &TypeData::Ref { target, .. } = self.data(base) else {
+                return false;
+            };
+            self.is_evaluated_if_instantiated(base)
+                || self.has_type_variables(base) && self.evaluates_base_types(target)
+        });
+        match self.base_types_so_far.is_empty() {
+            true => self.evaluated_base_types.insert(sym, evaluates),
+            false => self.evaluated_base_types.remove(&sym),
+        };
+        evaluates
+    }
+
+    fn is_evaluated_if_instantiated(&mut self, ty: TypeId) -> bool {
+        if self.types().instantiation_class(ty) != InstantiationClass::Other {
+            return false;
+        }
+        let parts: &[TypeId] = match self.data(ty) {
+            TypeData::Cond { .. } | TypeData::IndexedAccess { .. } => return true,
+            TypeData::Union(parts) | TypeData::Intersection(parts) => parts,
+            TypeData::Ref { .. } | TypeData::Tuple { .. } => self.type_arguments(ty),
+            _ => &[],
+        };
+        (parts.iter()).any(|&part| self.is_evaluated_if_instantiated(part))
     }
 
     /// True if a mapped type whose members are being resolved is a base type of the class or interface `sym`, or of one

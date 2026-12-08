@@ -1017,6 +1017,7 @@ impl<'s> Program<'s> {
             anonymous_members_in_place: Vec::new(),
             index_infos_in_instantiation: Vec::new(),
             references_in_resolution: Vec::new(),
+            evaluated_base_types: FxHashMap::default(),
             enum_values_in_progress: Vec::new(),
             inheriting: Vec::new(),
             base_types_so_far: Vec::new(),
@@ -2739,6 +2740,8 @@ pub struct Checker<'p, 's> {
     /// `t` of each `resolveObjectTypeMembers` call in progress for a reference that is its own `this`, with a flag that's
     /// true once a call inside it has assigned the members of `t`.
     references_in_resolution: Vec<(TypeId, bool)>,
+    /// `evaluates_base_types`
+    evaluated_base_types: FxHashMap<Sym, bool>,
     /// The enum declarations that `computeEnumMemberValues` is working on, which have
     /// `NodeCheckFlagsEnumValuesComputed`. Each comes with `enumMemberLinks.Get(member).value` of
     /// the members reached so far.

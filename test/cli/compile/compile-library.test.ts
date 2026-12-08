@@ -456,7 +456,8 @@ export = twice;
     expect(existsSync(join(String(dir), "dist/shared/value.d.ts"))).toBe(true);
   });
 
-  test.each<[string, string[], Record<string, string>, Record<string, string>]>([
+  type Case = [string, string[], Record<string, string>, Record<string, string>, omittedExport?: string];
+  test.each<Case>([
     [
       "a hand-written .d.ts outside the root directory is written inside the package",
       ["src/index.ts"],
@@ -610,7 +611,7 @@ export = twice;
         `const a: 1;\n  export default a;\n  export const b: 2;`,
         `export default function c(): void;`,
       ],
-    }).map(([how, blocks]): [string, string[], Record<string, string>, Record<string, string>] => [
+    }).map(([how, blocks]): Case => [
       `two blocks of a pattern are not written to one file if ${how}`,
       ["src/index.ts"],
       {
@@ -692,7 +693,7 @@ export = twice;
         "v__.d.ts": `export interface A { a: 1 }\nexport {};\n`,
       },
     ],
-    ...["dist", "lib"].map((earlier): [string, string[], Record<string, string>, Record<string, string>] => [
+    ...["dist", "lib"].map((earlier): Case => [
       `the name of the package, which leads to an earlier build in ${earlier}, leads to this build`,
       ["index.ts", "plugin.ts"],
       {
@@ -710,7 +711,7 @@ export = twice;
     ...[
       ["index.ts", "out/", "shapes"],
       ["a/index.ts", "", "./lib/index.js"],
-    ].map(([main, folder, specifier]): [string, string[], Record<string, string>, Record<string, string>] => [
+    ].map(([main, folder, specifier]): Case => [
       `the name of the package follows the source, ${main}, and not --entry-naming`,
       [`--entry-naming=${folder}[name].js`, main, "plugin.ts"],
       {
@@ -725,17 +726,18 @@ export = twice;
         ...(specifier !== "shapes" && { "lib/index.d.ts": `export interface Shape { earlier: true }\n` }),
         [`${folder}plugin.d.ts`]: `export type { Shape } from "${specifier}";\n`,
       },
+      specifier === "shapes" ? "" : ".",
     ]),
     ...(
       [
-        ["shapes", "/plugin", { "./plugin": "./lib/plugin.js" }, true],
-        ["@acme/shapes", "/plugin", { "./plugin": "./lib/plugin.js" }, true],
-        ["shapes", "/plugin", { "./*": "./lib/*.js" }, true],
-        ["shapes", "/extra", { "./extra": { types: "./lib/plugin.d.ts", default: "./src/plugin.ts" } }, true],
-        ["shapes", "/extra", { "./extra": "./lib/plugin.js" }, false],
-        ["shapes", "", { ".": "./lib/plugin.js", "./all": "./src/index.ts" }, false],
+        ["shapes", "/plugin", { "./plugin": "./lib/plugin.js" }, true, ""],
+        ["@acme/shapes", "/plugin", { "./plugin": "./lib/plugin.js" }, true, ""],
+        ["shapes", "/plugin", { "./*": "./lib/*.js" }, true, "./*"],
+        ["shapes", "/extra", { "./extra": { types: "./lib/plugin.d.ts", default: "./src/plugin.ts" } }, true, ""],
+        ["shapes", "/extra", { "./extra": "./lib/plugin.js" }, false, "./extra"],
+        ["shapes", "", { ".": "./lib/plugin.js", "./all": "./src/index.ts" }, false, "."],
       ] as const
-    ).map(([name, subpath, exports, stays]): [string, string[], Record<string, string>, Record<string, string>] => [
+    ).map(([name, subpath, exports, stays, omitted]): Case => [
       `"${name}${subpath}" ${stays ? "stays" : "does not stay"} with the exports ${JSON.stringify(exports)}`,
       ["src/index.ts", "src/plugin.ts"],
       {
@@ -750,6 +752,7 @@ export = twice;
         "index.d.ts": `export type { Shape } from "${stays ? name + subpath : "./_.._/lib/plugin.js"}";\n`,
         "plugin.d.ts": `export interface Shape {\n}\n`,
       },
+      omitted,
     ]),
     [
       "the name of a package among the sources does not stay",
@@ -859,6 +862,7 @@ export = twice;
         "src/old.d.ts": `export declare const old: number;\n`,
       },
       { "index.d.ts": `export { old } from "./old.js";\n`, "old.d.ts": `export declare const old: number;\n` },
+      "./*",
     ],
     [
       "the name of the package can lead to a hand-written .d.ts",
@@ -1033,15 +1037,17 @@ export = twice;
         "index.d.ts": `export declare const read: () => typeof import("./_.._/packages/other/named.js").named;\n`,
       },
     ],
-  ])("%s", async (_, entryPoints, files, expected) => {
+  ])("%s", async (_, entryPoints, files, expected, omitted = "") => {
     using dir = tempDir("library-declarations", {
       "tsconfig.json": tsconfig,
       "package.json": JSON.stringify({ name: "shapes", version: "1.0.0" }),
       ...files,
     });
     const built = await bun(String(dir), "build", "--library", ...entryPoints);
-    const stderr = built.stderr.replace(/^warn: .*\n/, "");
-    expect({ stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    const stderr =
+      (entryPoints.includes("--format=cjs") ? NO_TYPED_FILES_WITHOUT_ESM : "") +
+      (omitted && `warn: dist/package.json has no "${omitted}" export, because no entry point builds it\n`);
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr, exitCode: 0 });
     const dist = join(String(dir), "dist");
     const declarations = filesIn(dist).filter(path => /\.d\.[cm]?ts$/.test(path));
     expect(Object.fromEntries(declarations.map(path => [path, readFileSync(join(dist, path), "utf8")]))).toEqual(
@@ -1380,11 +1386,14 @@ export = twice;
     `error: --library writes a package.json into --outdir, so --outdir can't be the project folder (${dir}). Use a folder inside it, such as --outdir=dist\n`;
 
   test.each([
-    ["a#b.ts", "a#b.js"],
-    ["c%d/index.ts", "c%d/index.js"],
-  ])("the entry point src/%s is refused", async (source, output) => {
+    ["a#b.ts", "a#b.ts"],
+    ["c%d/index.ts", "c%d/index.ts"],
+    ["e%f/g.ts", "./e%f/g", "--entry-naming=[name].js"],
+  ])("the entry point src/%s is refused", async (source, output, ...flags) => {
     using dir = tempDir("library-url-syntax", { ...sources, [`src/${source}`]: `export const a = 1;\n` });
-    const { stderr, exitCode } = await bun(String(dir), "build", "--library", "src/index.ts", `src/${source}`);
+    const args = ["build", "--library", ...flags, "src/index.ts", `src/${source}`];
+    const { stderr, exitCode } = await bun(String(dir), ...args);
+    if (!flags.length) expect(existsSync(join(String(dir), "dist"))).toBe(false);
     expect({ stderr, exitCode }).toEqual({
       stderr: `error: could not add "${output}" to "exports" in package.json: #, ?, % and * have a special meaning there\nnote: Rename the entry point or its folder\n`,
       exitCode: 1,

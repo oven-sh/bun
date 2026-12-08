@@ -530,6 +530,10 @@ impl BuildCommand {
             break 'brk1 &*result;
         };
 
+        if ctx.bundler_options.library {
+            super::compile_command::check_names_of_entry_points(ctx, src_root_dir);
+        }
+
         this_transpiler.options.root_dir = src_root_dir.into();
         this_transpiler.options.code_splitting = ctx.bundler_options.code_splitting;
         this_transpiler.options.transform_only = ctx.bundler_options.transform_only;

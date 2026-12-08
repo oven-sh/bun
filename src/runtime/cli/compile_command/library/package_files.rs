@@ -16,7 +16,7 @@ use bun_sema_driver::typed_files::typed_path_beside;
 
 use super::declarations::{declaration_path_beside, is_declaration_file};
 use super::typed_files::is_typed_file;
-use super::{LibraryError, Project, absolute_path};
+use super::{LibraryError, Project, URL_SYNTAX, absolute_path};
 use crate::cli::check_command::{CompilerOptions, declaration_file_beside};
 use crate::cli::compile_command::build::asset_output_file;
 
@@ -686,7 +686,7 @@ pub(super) fn write_package_json(
     let existing = request.project.parse_package_json(&arena).ok().flatten();
     let exported = find_exported_files(request.root_directory, output_files);
     let mut paths = exported.iter().flat_map(|it| [&it.javascript, &it.subpath]);
-    if let Some(path) = paths.find(|it| index_of_any(it, b"#?%*").is_some()) {
+    if let Some(path) = paths.find(|it| index_of_any(it, URL_SYNTAX).is_some()) {
         LibraryError::UrlSyntaxInExport { path: path.clone() }.exit();
     }
     let mut paths: Vec<Vec<u8>> = output_files.iter().map(posix_dest_path).collect();

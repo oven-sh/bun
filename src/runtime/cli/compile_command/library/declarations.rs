@@ -579,7 +579,7 @@ fn path_inside(root_directory: &[u8], path: &[u8]) -> Vec<u8> {
     inside
 }
 
-fn declaration_path(source: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn declaration_path(source: &[u8]) -> Option<Vec<u8>> {
     if is_declaration_file_name(source) {
         return Some(source.to_vec());
     }

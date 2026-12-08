@@ -450,13 +450,15 @@ struct NativeCall {
 struct Activity {
     ASCIILiteral owner, start, end;
     bool endsAll { false };
+    // Each label is an activity of its own.
+    bool takesLabel { false };
 };
 static constexpr Activity activities[] = {
     { "URL"_s, "createObjectURL"_s, "revokeObjectURL"_s },
     { "console"_s, "group"_s, "groupEnd"_s },
     { "console"_s, "groupCollapsed"_s, "groupEnd"_s },
-    { "console"_s, "time"_s, "timeEnd"_s },
-    { "console"_s, "count"_s, "countReset"_s },
+    { "console"_s, "time"_s, "timeEnd"_s, true, true },
+    { "console"_s, "count"_s, "countReset"_s, true, true },
     { "Bun"_s, "plugin"_s, "clearAll"_s, true },
     { "Bun"_s, "registerMacro"_s, {} },
     { "Module"_s, "register"_s, {} },
@@ -467,6 +469,12 @@ static constexpr Activity activities[] = {
     { {}, "dispatchInProcessInspectorMessage"_s, "disconnectInProcessInspector"_s, true },
     { {}, "openNodeInspector"_s, "closeNodeInspector"_s },
 };
+
+static const Activity* activityOf(const String& name)
+{
+    auto* found = std::ranges::find_if(activities, [&](auto& it) { return name == it.start || name == it.end; });
+    return found == std::end(activities) ? nullptr : found;
+}
 
 static JSC_DECLARE_HOST_FUNCTION(callAndRecord);
 
@@ -495,8 +503,8 @@ public:
     HashMap<std::pair<UniquedStringImpl*, void*>, unsigned> ownerOfAccessor;
     BitVector wasLoadedAtStart;
     Vector<NativeCall> calls;
-    // By the name of the function that ends them.
-    HashMap<String, Vector<String>> openActivities;
+    // By the name of the function that ends them, and the label.
+    HashMap<std::pair<String, String>, Vector<String>> openActivities;
     HashSet<JSCell*> keptByRecorder;
     // Stands for a value of the baseline that only this process has.
     JSValue unknown;
@@ -566,14 +574,16 @@ public:
     {
         if (m_depth || m_isReifying)
             return;
-        if (!isNativeSetter(function)) {
-            String name = function->name(vm);
-            for (auto& activity : activities) {
-                if (name == activity.start)
-                    return openActivities.add(activity.end.isNull() ? emptyString() : String(activity.end), Vector<String>()).iterator->value.append(name);
-            }
-            if (auto open = openActivities.find(name); open != openActivities.end() && !open->value.isEmpty())
-                open->value.shrink(std::ranges::find(activities, name, &Activity::end)->endsAll ? 0 : open->value.size() - 1);
+        String name = function->name(vm);
+        if (auto* activity = activityOf(name)) {
+            String label = "default"_s;
+            if (activity->takesLabel && callFrame->argument(0).isString())
+                label = asString(callFrame->argument(0))->tryGetValue().data;
+            auto& open = openActivities.add({ activity->end.isNull() ? emptyString() : String(activity->end), label }, Vector<String>()).iterator->value;
+            if (name == activity->start)
+                open.append(name);
+            else if (!open.isEmpty())
+                open.shrink(activity->endsAll ? 0 : open.size() - 1);
             return;
         }
         NativeCall call { function, callFrame->thisValue() };
@@ -583,7 +593,7 @@ public:
             call.arguments.append(jsUndefined());
         if (call.thisValue.inherits<JSScope>())
             call.thisValue = jsUndefined();
-        bool isIdempotent = function->name(vm).containsIgnoringASCIICase("set"_s);
+        bool isIdempotent = name.containsIgnoringASCIICase("set"_s);
         for (unsigned i = calls.size(); isIdempotent && i--;) {
             if (calls[i].function != function)
                 continue;
@@ -1035,6 +1045,12 @@ JSC_DEFINE_HOST_FUNCTION(callAndRecord, (JSGlobalObject * globalObject, CallFram
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     auto* function = uncheckedDowncast<JSFunction>(callFrame->jsCallee());
+    // The function and the recorder both need the label, and its toString() runs once.
+    if (auto* activity = activityOf(function->name(globalObject->vm())); activity && activity->takesLabel && !callFrame->argument(0).isUndefined()) {
+        JSString* label = callFrame->argument(0).toString(globalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        callFrame->setArgument(0, label);
+    }
     EncodedJSValue result = originalFunctions().get(function)(globalObject, callFrame);
     RETURN_IF_EXCEPTION(scope, {});
     if (auto* recorder = recorderOf(globalObject))
@@ -1652,6 +1668,11 @@ private:
         JSCell* cell = m_items[item].cell;
         MarkedArgumentBuffer inner;
         if (auto* timer = dynamicDowncast<Bindgen::Generated::JSTimeout>(cell)) {
+            // A timer's frame can hold the promise of Bun.sleep() or any `_onTimeout`. Record::AsyncContextFrame takes functions only.
+            auto* frame = dynamicDowncast<AsyncContextFrame>(timer->m_callback.get());
+            inner.append(frame ? frame->context.get() : jsUndefined());
+            if (frame)
+                m_isHandedOverAgain.add(frame);
             JSValue arguments = timer->m_arguments.get();
             if (auto* several = dynamicDowncast<JSCellButterfly>(arguments)) {
                 for (unsigned i = 0; i < several->length(); ++i)

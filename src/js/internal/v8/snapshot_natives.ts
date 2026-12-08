@@ -44,6 +44,14 @@ function whole(kind: string, object: object, name: string, part: object, create:
   return [kind, create, [part]] as Description;
 }
 
+// Copies a chain of the `Frame`s of node:async_hooks without the stores that disable() hides.
+function withoutDisabledStores(frame, masked = frame?.masked) {
+  if (!frame || !masked) return frame;
+  const prev = withoutDisabledStores(frame.prev, masked);
+  for (let i = 0; i < masked.length; i++) if (masked[i] === frame.storage) return prev;
+  return { __proto__: null, storage: frame.storage, value: frame.value, prev, masked: undefined };
+}
+
 function prepare() {
   const simple = (kind: string, prototype: object, ...names: string[]) => {
     const read = reader(prototype, ...names);
@@ -156,11 +164,11 @@ function prepare() {
       for (let i = 0; lastNeed && i < lastTotal - lastNeed; i++) $arrayPush(description[1], lastChar[i]);
       return description;
     },
-    Timeout(timer, args) {
+    Timeout(timer, contextAndArgs) {
       const { 0: destroyed, 1: callback, 2: after, 3: repeat, 4: hasRef } = readTimeout(timer);
       // What a timer holds may have been made from the timer. StartupSnapshotReader.cpp puts these back.
-      const finish = [callback, after, repeat];
-      for (let i = 0; i < args.length; i++) $arrayPush(finish, args[i]);
+      const finish = [callback, after, repeat, destroyed ? undefined : withoutDisabledStores(contextAndArgs[0])];
+      for (let i = 1; i < contextAndArgs.length; i++) $arrayPush(finish, contextAndArgs[i]);
       return ["Timeout", [destroyed, timerWasCleared(timer), timerDelay(timer), timerRepeats(timer), hasRef], finish];
     },
     Immediate: timer => (readImmediate(timer)[0] ? ["Immediate", []] : undefined),

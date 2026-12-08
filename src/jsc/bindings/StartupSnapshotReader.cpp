@@ -796,14 +796,17 @@ private:
             arguments.appendWithCrashOnOverflow(object);
         for (unsigned count = readCount(); count-- && !hasFailed();)
             arguments.appendWithCrashOnOverflow(readValue());
-        if (auto* timer = object ? dynamicDowncast<Bindgen::Generated::JSTimeout>(object) : nullptr; timer && arguments.size() >= 4) {
-            timer->m_callback.set(vm, timer, arguments.at(1));
+        if (auto* timer = object ? dynamicDowncast<Bindgen::Generated::JSTimeout>(object) : nullptr; timer && arguments.size() >= 5) {
+            JSValue callback = arguments.at(1);
+            if (JSValue context = arguments.at(4); !context.isUndefined())
+                callback = AsyncContextFrame::create(vm, globalObject->AsyncContextFrameStructure(), callback, context);
+            timer->m_callback.set(vm, timer, callback);
             timer->m_idleTimeout.set(vm, timer, arguments.at(2));
             timer->m_repeat.set(vm, timer, arguments.at(3));
-            if (arguments.size() > 4) {
-                auto* rest = JSCellButterfly::create(vm, CopyOnWriteArrayWithContiguous, arguments.size() - 4);
+            if (arguments.size() > 5) {
+                auto* rest = JSCellButterfly::create(vm, CopyOnWriteArrayWithContiguous, arguments.size() - 5);
                 for (unsigned i = 0; i < rest->length(); ++i)
-                    rest->setIndex(vm, i, arguments.at(i + 4));
+                    rest->setIndex(vm, i, arguments.at(i + 5));
                 timer->m_arguments.set(vm, timer, rest);
             }
         }

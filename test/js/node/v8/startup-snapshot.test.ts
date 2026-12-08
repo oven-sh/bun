@@ -83,6 +83,13 @@ const settings: [name: string, builder: string, main: string, expected: unknown]
     [2, 3],
   ],
   [
+    "the AsyncLocalStorage store of a pending timer",
+    `let fire = () => {}; const storage = new (require("async_hooks").AsyncLocalStorage)(), store = {};
+    const timer = storage.run(store, () => setInterval(() => fire(storage.getStore() === store), 1).unref());`,
+    `timer.ref(); return new Promise(resolve => (fire = resolve)).finally(() => timer.close())`,
+    true,
+  ],
+  [
     "an interval that is pending",
     `let fire = () => {}; const timer = setInterval(() => fire(), 1).unref();`,
     `let count = 0; timer.ref(); await new Promise(resolve => (fire = () => ++count === 2 && resolve(timer.close()))); return count`,
@@ -236,6 +243,38 @@ describe.each([undefined, "node"])("startup snapshot (argv0: %p)", argv0 => {
       return [count, a._idleTimeout, b._repeat === b, c._onTimeout === null, c._destroyed]`,
       [0, -1, true, true, false],
     ],
+    [
+      "leaves timers without a function under an AsyncLocalStorage store",
+      `process.removeAllListeners("warning");
+      const storage = new (require("async_hooks").AsyncLocalStorage)(), timer = setTimeout(() => {}, 1);
+      const thrown = new Promise(resolve => process.once("uncaughtException", ({ name }) => resolve([name, storage.getStore()])));
+      let sleeping;
+      process.once("exit", () => storage.run("a", () => {
+        sleeping = Bun.sleep(1);
+        timer._onTimeout = 1;
+        timer.refresh();
+      }));`,
+      `return [await sleeping.then(() => "awake"), timer._onTimeout, await thrown]`,
+      ["awake", 1, ["TypeError", "a"]],
+    ],
+    [
+      "keeps a fired timer of a Bun.ModuleGraph",
+      `const timer = new Bun.ModuleGraph().run(() => setTimeout(() => {}, 1));`,
+      `return timer._destroyed`,
+      true,
+    ],
+    [
+      "leaves a timer under a disabled store that cannot be saved",
+      `process.removeAllListeners("warning");
+      let fire = () => {};
+      const storages = [0, 1, 2].map(() => new (require("async_hooks").AsyncLocalStorage)()), [a, b, c] = storages;
+      const timer = a.run("a", () => b.run([require("crypto").createHash("sha1"), () => {}], () => c.run("c", () => {
+        b.disable();
+        return setInterval(() => fire(storages.map(storage => storage.getStore())), 1).unref();
+      })));`,
+      `timer.ref(); return new Promise(resolve => (fire = resolve)).finally(() => timer.close())`,
+      ["a", null, "c"],
+    ],
   ])("a builder that %s", async (_, builder, main, expected) => {
     using dir = tempDir("snapshot", { "builder.js": withMain(builder, main) });
     expect(await build(String(dir))).toMatchObject({ stderr: "", exitCode: 0 });
@@ -303,7 +342,28 @@ test.concurrent("bun run builds and loads a snapshot", async () => {
   expect(await bunRun("a", "b")).toMatchObject({ stdout: '["a","b"]', exitCode: 0 });
 });
 
+test.concurrent("one call ends the counter or timer of a console label", async () => {
+  using dir = tempDir("snapshot", {
+    "builder.js": withMain(
+      `let conversions = 0;
+      const object = { toString: () => (conversions++, "b") };
+      for (const [start, end] of [[console.count, console.countReset], [console.time, console.timeEnd]]) {
+        for (const label of ["a", "a", undefined, 1, object]) start(label);
+        for (const label of ["a", "default", "1", "b"]) end(label);
+      }`,
+      `console.count("a"); return conversions`,
+    ),
+  });
+  expect(await run(String(dir), ["--build-snapshot", "builder.js"])).toMatchObject({ exitCode: 0 });
+  expect(await run(String(dir), ["--snapshot-blob", "snapshot.blob"])).toMatchObject({
+    stdout: "a: 1\n2",
+    exitCode: 0,
+  });
+});
+
 test.concurrent.each([
+  [`console.count("a"); console.countReset("b");`, "A call of count() whose effect lasts is not supported"],
+  [`console.time("a"); console.timeEnd("b");`, "A call of time() whose effect lasts is not supported"],
   [
     `globalThis.kept = require("crypto").createHash("sha1");`,
     "An instance of Hash is not supported. It is reached through globalThis > kept",
@@ -318,6 +378,10 @@ test.concurrent.each([
   [
     `(globalThis.kept = new TextDecoder()).decode(new Uint8Array([0xe2]), { stream: true });`,
     "An instance of TextDecoder is not supported",
+  ],
+  [
+    `new (require("async_hooks").AsyncLocalStorage)().run(require("crypto").createHash("sha1"), () => setInterval(() => {}, 1e6).unref());`,
+    "An instance of Hash is not supported. It is reached through the event loop",
   ],
 ])("refuses to build from %s", async (builder, message) => {
   using dir = tempDir("snapshot", { "builder.js": builder });

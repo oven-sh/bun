@@ -2550,16 +2550,6 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             self.tokens.push(Token::Newline);
                             fell_through = true;
                         }
-                        // Own arm: `||` on the space guard adds a compare per quoted character.
-                        c if c == u32::from(b'\t') => {
-                            const _: () = assert!(SPECIAL_CHARS_TABLE.is_set(b'\t' as usize));
-                            if self.chars.state == CharState::Normal {
-                                self.break_word(AddDelimiter::AfterWord)?;
-                                fell_through = true;
-                                break 'escaped;
-                            }
-                            break 'escaped;
-                        }
                         // glob asterisks
                         c if c == u32::from(b'*') => {
                             const _: () = assert!(SPECIAL_CHARS_TABLE.is_set(b'*' as usize));
@@ -2862,12 +2852,12 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                         // 3. Word breakers
                         c if c == u32::from(b' ') => {
                             const _: () = assert!(SPECIAL_CHARS_TABLE.is_set(b' ' as usize));
-                            if self.chars.state == CharState::Normal {
-                                self.break_word(AddDelimiter::AfterWord)?;
-                                fell_through = true;
-                                break 'escaped;
-                            }
-                            break 'escaped;
+                            fell_through = self.break_word_at_blank()?;
+                        }
+                        // Own arm: `||` on the space guard adds a compare per quoted character.
+                        c if c == u32::from(b'\t') => {
+                            const _: () = assert!(SPECIAL_CHARS_TABLE.is_set(b'\t' as usize));
+                            fell_through = self.break_word_at_blank()?;
                         }
                         _ => break 'escaped,
                     }
@@ -3004,6 +2994,15 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
         }
         self.word_start = self.j;
         Ok(())
+    }
+
+    /// An unquoted blank ends the word. In quotes it is text, and this returns `false`.
+    fn break_word_at_blank(&mut self) -> Result<bool, LexerError> {
+        if self.chars.state != CharState::Normal {
+            return Ok(false);
+        }
+        self.break_word(AddDelimiter::AfterWord)?;
+        Ok(true)
     }
 
     fn eat_simple_redirect(&mut self, dir: RedirectDirection) -> ast::RedirectFlags {

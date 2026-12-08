@@ -4,7 +4,7 @@ use core::ffi::c_int;
 use core::fmt;
 
 use crate::SystemError;
-use bun_core::String as BunString;
+use bun_core::{String as BunString, StringView};
 
 use crate::{E, Fd, SystemErrno, Tag, coreutils_error_map, libuv_error_map};
 
@@ -59,19 +59,10 @@ impl IntoErrnoInt for E {
         self as Int
     }
 }
-// On POSIX `E` is a `type` alias for `SystemErrno` (same type → duplicate impl);
-// on Windows they are distinct enums, so the second impl is required.
-#[cfg(windows)]
-impl IntoErrnoInt for SystemErrno {
-    #[inline]
-    fn into_errno_int(self) -> Int {
-        self as Int
-    }
-}
 
 impl Error {
     /// `Error::new(errno, tag)` — dispatches via `IntoErrnoInt` so a single
-    /// constructor covers `E`, `SystemErrno` and (Windows) `NTSTATUS`.
+    /// constructor covers `E` and (Windows) `NTSTATUS`.
     #[inline]
     pub fn new<C: IntoErrnoInt>(errno: C, syscall_tag: Tag) -> Error {
         Error {
@@ -118,6 +109,29 @@ impl Error {
     #[inline]
     pub fn is_retry(&self) -> bool {
         self.get_errno() == E::EAGAIN
+    }
+
+    #[inline]
+    pub fn is_directory(&self) -> bool {
+        self.get_errno() == E::EISDIR
+    }
+
+    /// Whether this error from reading `path` means the file exists but could not be read, as
+    /// opposed to not existing. A directory at `path` counts as not existing.
+    pub fn is_unreadable_file(&self, path: &[u8]) -> bool {
+        let is_there = || {
+            crate::lstat(&bun_core::ZBox::from_bytes(path)).is_ok_and(|stat| {
+                crate::kind_from_mode(stat.st_mode as crate::Mode) != crate::FileKind::Directory
+            })
+        };
+        match self.get_errno() {
+            E::ENOENT | E::ENOTDIR | E::ENAMETOOLONG | E::EISDIR => false,
+            // Also what a directory on the way gives when it cannot be searched, which says nothing about the file.
+            E::EACCES | E::EPERM => is_there(),
+            // Windows has many more error codes for a path that cannot exist, so there the file
+            // counts only if `lstat` finds it.
+            _ => cfg!(unix) || is_there(),
+        }
     }
 
     /// `bun.sys.Error.oom` — `ENOMEM` with no syscall context. (The `Box<[u8]>`
@@ -236,8 +250,7 @@ impl Error {
         self.resolve_system_errno().unwrap_or(SystemErrno::EIO)
     }
 
-    /// 1. Convert libuv errno values into libc ones.
-    /// 2. Get the tag name as a string for printing.
+    /// Returns the errno's printable name and the errno.
     pub fn get_error_code_tag_name(&self) -> Option<(&'static str, SystemErrno)> {
         let e = self.resolve_system_errno()?;
         // strum::IntoStaticStr — variant name (e.g., "ENOENT").
@@ -258,6 +271,15 @@ impl Error {
         Some(coreutils_error_map::COREUTILS_ERROR_MAP[system_errno].as_bytes())
     }
 
+    /// Node reports libuv's codes in `err.errno` on every platform. On POSIX that is just the negated host errno.
+    pub fn js_errno(&self) -> c_int {
+        #[cfg(windows)]
+        if let Some(errno) = E::from_repr(self.errno).and_then(bun_errno::try_errno_to_uv) {
+            return errno;
+        }
+        c_int::from(self.errno).wrapping_neg()
+    }
+
     /// Shared scaffolding for [`to_shell_system_error`] and [`to_system_error`].
     /// Fills `errno`/`syscall`/`code`/`path`/`dest`/`fd`, leaves `message` empty,
     /// and returns the looked-up `(code, label)` so each caller can build its own
@@ -266,23 +288,16 @@ impl Error {
         &self,
         map: &enum_map::EnumMap<SystemErrno, &'static str>,
     ) -> (SystemError, Option<(&'static str, &'static str)>) {
-        // Node reports libuv's codes in `err.errno` on every platform. On POSIX
-        // that is just the negated host errno; on Windows the discriminant maps
-        // back to its `UV_E*` value.
-        #[cfg(windows)]
-        let js_errno = crate::windows::libuv::e_discriminant_to_uv(self.errno)
-            .unwrap_or_else(|| c_int::from(self.errno).wrapping_neg());
-        #[cfg(not(windows))]
-        let js_errno = c_int::from(self.errno).wrapping_neg();
-
         let mut err = SystemError {
-            errno: js_errno,
+            errno: self.js_errno(),
             syscall: BunString::static_(<&'static str>::from(self.syscall).as_bytes()),
             ..Default::default()
         };
 
         // both maps are total (`initFull("unknown error")`).
-        let looked_up = self.get_error_code_tag_name().map(|(code, system_errno)| {
+        let looked_up = (self.errno != 0).then(|| {
+            let system_errno = self.resolve_system_errno().unwrap_or(SystemErrno::EUNKNOWN);
+            let code = <&'static str>::from(system_errno);
             err.code = BunString::static_(code.as_bytes());
             (code, map[system_errno])
         });
@@ -298,12 +313,12 @@ impl Error {
         if let Some(valid) = fd_unwrap_valid(self.fd) {
             // When the FD is a windows handle, there is no sane way to report this.
             #[cfg(windows)]
-            if valid.kind() == crate::FdKind::Uv {
-                err.fd = Some(valid.uv());
+            if valid.kind() == crate::FdKind::Crt {
+                err.fd = Some(valid.crt());
             }
             #[cfg(not(windows))]
             {
-                err.fd = Some(valid.uv());
+                err.fd = Some(valid.crt());
             }
         }
 
@@ -400,22 +415,15 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // We want to reuse the code from SystemError for formatting.
-        // But, we do not want to call String.createUTF8 on the path/dest strings
-        // because we're intending to pass them to writer.print()
-        // which will convert them back into UTF*.
-        let mut that = self.without_path().to_shell_system_error();
-        debug_assert!(that.path.tag() != bun_core::Tag::WTFStringImpl);
-        debug_assert!(that.dest.tag() != bun_core::Tag::WTFStringImpl);
-        that.path = BunString::borrow_utf8(&self.path);
-        that.dest = BunString::borrow_utf8(&self.dest);
-        debug_assert!(that.path.tag() != bun_core::Tag::WTFStringImpl);
-        debug_assert!(that.dest.tag() != bun_core::Tag::WTFStringImpl);
-
-        fmt::Display::fmt(&that, f)
+        // But, we do not want to call String.createUTF8 on the path
+        // because we're intending to pass it to writer.print()
+        // which will convert it back into UTF*.
+        let that = self.without_path().to_shell_system_error();
+        that.fmt_with_path(&StringView::borrow_utf8(&self.path), f)
     }
 }
 
-// `toJS` / `toJSWithAsyncStack` / `TestingAPIs` live as extension-trait
+// `toJS` / `toJSWithAsyncStack` live as extension-trait
 // methods in the `bun_sys_jsc` crate per PORTING.md.
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -442,40 +450,5 @@ impl bun_core::output::ErrName for &Error {
     }
     fn as_sys_err_info(&self) -> Option<bun_core::output::SysErrInfo> {
         (**self).as_sys_err_info()
-    }
-}
-
-// ──────────────────────────────────────────────────────────────────────────
-// `ReturnCodeExt` — `ReturnCode::to_error(tag) -> Option<Error>` lives here (not
-// in `bun_libuv_sys`) because `Error`/`Tag` are higher-tier types.
-// ──────────────────────────────────────────────────────────────────────────
-#[cfg(windows)]
-pub trait ReturnCodeExt: Sized {
-    /// `Some(errno)` when the return code is negative; `None` on success.
-    fn errno(self) -> Option<crate::E>;
-    #[inline]
-    fn to_error(self, syscall_tag: Tag) -> Option<Error> {
-        self.errno().map(|e| Error::from_code(e, syscall_tag))
-    }
-    #[inline]
-    fn to_result(self, syscall_tag: Tag) -> crate::Result<()> {
-        match self.to_error(syscall_tag) {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    }
-}
-#[cfg(windows)]
-impl ReturnCodeExt for crate::windows::libuv::ReturnCode {
-    #[inline]
-    fn errno(self) -> Option<crate::E> {
-        (self.int() < 0).then(|| crate::windows::translate_uv_error_to_e(self.int()))
-    }
-}
-#[cfg(windows)]
-impl ReturnCodeExt for crate::windows::libuv::ReturnCodeI64 {
-    #[inline]
-    fn errno(self) -> Option<crate::E> {
-        (self.int() < 0).then(|| crate::windows::translate_uv_error_to_e(self.int() as c_int))
     }
 }

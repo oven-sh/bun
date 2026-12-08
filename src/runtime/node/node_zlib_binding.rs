@@ -1,75 +1,81 @@
 use core::cell::Cell;
-use core::ffi::{c_char, c_int};
-use core::marker::PhantomData;
-use core::ptr::NonNull;
+use core::ffi::{CStr, c_int};
+use core::ops::Range;
+use std::collections::VecDeque;
+use std::sync::Arc;
 
-use bun_ptr::{ParentRef, RefPtr};
+use scopeguard::ScopeGuard;
 
-use bun_core::Utf8Bytes;
-use bun_event_loop::Taskable;
-use bun_io::KeepAlive;
-use bun_jsc::ConcurrentTask::{ConcurrentTask, Task};
+use bun_core::vec::{BorrowedBuf, BorrowedCursor, append_with};
+use bun_jsc::bindgen::{
+    self, BufferSource, JsHeap, JsLocal, JsPayload, JsScope, JsWrapper, PinnedBytes, StrongWrapper,
+};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
-    self as jsc, CallFrame, ErrorCode, JSGlobalObject, JSValue, JsCell, JsResult, StrongOptional,
-    WorkPoolTask,
+    ArrayBuffer, Completion, ErrorCode, JSGlobalObject, JSValue, Job, JobContext, JsError,
+    JsResult, JsThread, PinnedArrayBuffer, Strong, ThreadIsolated, ThreadIsolatedArg,
 };
-use bun_threading::work_pool::WorkPool;
-use bun_zlib;
 
-bun_output::declare_scope!(zlib, hidden);
+use crate::node::util::validators;
 
 // ─── type defs ────────────────────────────────────────────────────────────
 
-/// This is a mixin: methods all take `this: *T` and access fields on `T`
-/// (write_in_progress, pending_close, closed, stream, this_value,
-/// write_result, task, poll_ref, globalThis) plus `T.js.*` codegen accessors and
-/// `T.ref()/deref()`.
-// Expressed as a marker struct + trait bound. Field accesses on
-// `T` go through the [`CompressionStreamImpl`] trait below.
-pub(crate) struct CompressionStream<T>(PhantomData<T>);
-
-#[derive(Default)]
-pub struct CountedKeepAlive {
-    pub(crate) keep_alive: KeepAlive,
-    pub(crate) ref_count: u32,
-}
-
-impl Drop for CountedKeepAlive {
-    fn drop(&mut self) {
-        self.keep_alive.disable();
-    }
-}
-
-/// `msg` / `code` are nullable NUL-terminated C strings.
-/// Kept as raw `*const c_char` (not `&'static str`) because zlib (`z_stream.msg`)
-/// and zstd (`ZSTD_getErrorString`) hand back runtime C pointers.
 #[derive(Clone, Copy)]
-pub struct Error {
-    pub(crate) msg: *const c_char,
+pub(crate) struct Error {
+    pub(crate) msg: &'static [u8],
     pub(crate) err: c_int,
-    pub(crate) code: *const c_char,
+    pub(crate) code: &'static CStr,
 }
 
 impl Error {
-    pub(crate) const OK: Error = Error {
-        msg: core::ptr::null(),
-        err: 0,
-        code: core::ptr::null(),
-    };
+    pub(crate) const fn init(msg: &'static CStr, err: c_int, code: &'static CStr) -> Error {
+        Error {
+            msg: msg.to_bytes(),
+            err,
+            code,
+        }
+    }
+}
 
+pub(crate) const Z_BUF_ERROR: c_int = -5;
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(non_camel_case_types)] // names mirror Node.js zlib mode constants
+pub(crate) enum NodeMode {
+    NONE = 0,
+    DEFLATE = 1,
+    INFLATE = 2,
+    GZIP = 3,
+    GUNZIP = 4,
+    DEFLATERAW = 5,
+    INFLATERAW = 6,
+    UNZIP = 7,
+    BROTLI_DECODE = 8,
+    BROTLI_ENCODE = 9,
+    ZSTD_COMPRESS = 10,
+    ZSTD_DECOMPRESS = 11,
+}
+
+impl NodeMode {
+    /// The `NativeZlib`/`NativeBrotli`/`NativeZstd` constructors have validated the range.
     #[inline]
-    pub(crate) const fn ok() -> Error {
-        Self::OK
-    }
-
-    pub(crate) const fn init(msg: *const c_char, err: c_int, code: *const c_char) -> Error {
-        Error { msg, err, code }
-    }
-
-    pub(crate) fn is_error(&self) -> bool {
-        !self.msg.is_null()
+    pub(crate) const fn from_int(n: u8) -> Self {
+        match n {
+            1 => Self::DEFLATE,
+            2 => Self::INFLATE,
+            3 => Self::GZIP,
+            4 => Self::GUNZIP,
+            5 => Self::DEFLATERAW,
+            6 => Self::INFLATERAW,
+            7 => Self::UNZIP,
+            8 => Self::BROTLI_DECODE,
+            9 => Self::BROTLI_ENCODE,
+            10 => Self::ZSTD_COMPRESS,
+            11 => Self::ZSTD_DECOMPRESS,
+            _ => Self::NONE,
+        }
     }
 }
 
@@ -82,233 +88,766 @@ fn jsv_to_u32(v: JSValue) -> u32 {
     v.as_number() as u32
 }
 
-impl CountedKeepAlive {
-    fn ref_(&mut self, _vm: &VirtualMachine) {
-        if self.ref_count == 0 {
-            self.keep_alive.ref_(bun_io::js_vm_ctx());
-        }
-        self.ref_count += 1;
-    }
-
-    fn unref(&mut self, _vm: &VirtualMachine) {
-        self.ref_count -= 1;
-        if self.ref_count == 0 {
-            self.keep_alive.unref(bun_io::js_vm_ctx());
-        }
-    }
-}
-
-#[bun_jsc::host_fn]
-pub(crate) fn crc32(global_this: &JSGlobalObject, callframe: &CallFrame) -> JsResult<JSValue> {
-    let arguments = callframe.arguments_as_array::<2>();
-
-    let data_view;
-    let data_buffer;
-    let data: Utf8Bytes = 'blk: {
-        let data: JSValue = arguments[0];
-
-        if callframe.arguments_count() < 1 {
-            return Err(global_this.throw_invalid_argument_type_value(
-                b"data",
-                b"string or an instance of Buffer, TypedArray, or DataView",
-                JSValue::UNDEFINED,
-            ));
-        }
-        if data.is_string_literal() {
-            data_view = data.as_string().view(global_this)?;
-            break 'blk data_view.to_utf8();
-        }
-        let Some(buffer) = data.as_array_buffer(global_this) else {
-            let ty_str = data.js_type_string(global_this);
-            return Err(global_this
-                .err(
-                    ErrorCode::INVALID_ARG_TYPE,
-                    format_args!(
-                        "The \"data\" property must be an instance of Buffer, TypedArray, DataView, or ArrayBuffer. Received {}",
-                        ty_str,
-                    ),
-                )
-                .throw());
-        };
-        data_buffer = buffer;
-        break 'blk Utf8Bytes::Borrowed(data_buffer.byte_slice());
-    };
-
-    let value: u32 = 'blk: {
-        let value: JSValue = arguments[1];
-        if callframe.arguments_count() < 2 {
-            break 'blk 0;
-        }
-        if !value.is_number() {
-            return Err(global_this.throw_invalid_argument_type_value(b"value", b"number", value));
-        }
-        let valuef = value.as_number();
-        let min: u32 = 0;
-        let max: u32 = u32::MAX;
-
-        if valuef.floor() != valuef {
-            return Err(global_this
-                .err(
-                    ErrorCode::OUT_OF_RANGE,
-                    format_args!(
-                        "The value of \"{}\" is out of range. It must be an integer. Received {}",
-                        "value", valuef,
-                    ),
-                )
-                .throw());
-        }
-        if valuef < min as f64 || valuef > max as f64 {
-            return Err(global_this
-                .err(
-                    ErrorCode::OUT_OF_RANGE,
-                    format_args!(
-                        "The value of \"{}\" is out of range. It must be >= {} and <= {}. Received {}",
-                        "value", min, max, valuef,
-                    ),
-                )
-                .throw());
-        }
-        break 'blk valuef as u32;
-    };
-
-    let crc = bun_zlib::crc32_bytes(value, data.slice());
-    Ok(JSValue::js_number(f64::from(crc)))
+pub(crate) fn crc32(data: &[u8], value: u32) -> u32 {
+    bun_highway::crc32(value, data)
 }
 
 // ─── CompressionStream mixin trait ────────────────────────────────────────
 // Each `Native{Zlib,Brotli,Zstd}` implements this
 // trait to expose its fields + per-class codegen accessors.
 
-/// Backing-stream surface used by [`CompressionStream`] (zlib / brotli / zstd
+/// Backing-stream surface used by [`CompressionStreamImpl`] (zlib / brotli / zstd
 /// `Context` types).
-pub(crate) trait CompressionContext {
-    fn set_buffers(&mut self, in_: Option<&[u8]>, out: Option<&mut [u8]>);
+pub(crate) trait CompressionContext: Send + 'static {
+    const SWAPS_MEMORY: bool = true;
+    /// An encoder that has a `quick_input_len` puts about so much aside before it gets to work.
+    const FIRST_BLOCK_LEN: usize = 16 * 1024;
     fn set_flush(&mut self, flush: i32);
     fn flush_value_is_valid(flush: u32) -> bool;
-    fn do_work(&mut self);
-    fn reset(&mut self) -> Error;
-    fn close(&mut self);
-    fn get_error_info(&mut self) -> Error;
-    fn update_write_result(&mut self, avail_in: &mut u32, avail_out: &mut u32);
+    fn do_work(&mut self, input: &[u8], out: BorrowedCursor<'_, u8>);
+    fn reset(&mut self, dropped: Unseen) -> Result<(), Error>;
+    /// `[avail_out, avail_in]`, the order `_writeState` holds them in, or why `do_work` failed.
+    fn write_result(&self) -> Result<[usize; 2], Error>;
+    fn can_do_all_work(&self, _in_len: usize) -> bool {
+        true
+    }
+    /// What `input` claims to be decoded to, or 0.
+    fn announced_len(&self, _input: &[u8]) -> usize {
+        0
+    }
+    /// Right after `init()`: appends a whole stream's output and returns `avail_in`. After `None` it is as it was.
+    fn do_all_work(
+        &mut self,
+        input: &[u8],
+        out: &mut Vec<u8>,
+        max: usize,
+    ) -> Option<Result<usize, Error>>;
+    /// About how much input it works through in the time that it takes to get to another thread and back.
+    fn quick_input_len(&self) -> Option<usize>;
+    /// If so, the next `do_work` does nothing else.
+    fn can_just_copy(&mut self, in_len: usize, out_len: usize) -> bool;
+    /// It compresses all it is given, as if each write were flushed.
+    fn is_eager(&self) -> bool {
+        false
+    }
+    /// More is too much for one job.
+    fn long_input_len(&self) -> usize {
+        2048 * self.quick_input_len().unwrap_or(256)
+    }
+    /// `do_work` does not stop when `out` is full.
+    fn fills_window_first(&self) -> bool {
+        false
+    }
+    fn is_encoder(&self) -> bool;
+    /// Before the first write, and again when it is done.
+    fn swap_memory(&mut self, spare: &mut SpareCodecMemory);
+    /// Until the next `init()`.
+    fn free_state(&mut self);
 }
 
-// R-2 (host-fn re-entrancy): every JS-exposed mixin method takes `&T`; per-field
-// interior mutability via `Cell` (Copy) / `JsCell` (non-Copy). Accessors return the
-// cell wrapper so the mixin can `.get()`/`.set()`/`.with_mut()` as needed.
-pub(crate) trait CompressionStreamImpl:
-    Sized + Taskable + bun_ptr::CellRefCounted + bun_ptr::AnyRefCounted + 'static
-{
-    type Stream: CompressionContext;
+/// What `do_work` came to, and nobody has asked for.
+pub(crate) struct Unseen {
+    pub(crate) output: bool,
+    pub(crate) error: bool,
+}
 
-    // Field accessors (interior-mutability cells; all `&self`).
-    /// JSC_BORROW backref — the global outlives this m_ctx payload.
-    /// Implementations store a `BackRef<JSGlobalObject>`; the single unsafe
-    /// deref lives in `BackRef::get`, so callers and impls are safe.
-    fn global_this(&self) -> &JSGlobalObject;
-    /// The in-flight write's ticket: set in `write` before the task leaves
-    /// the thread, moved out by the pool thread before it posts back.
-    fn ticket(&self) -> &Cell<Option<bun_jsc::Ticket>>;
-    fn stream(&self) -> &JsCell<Self::Stream>;
+/// What the codecs of a VM pass on to each other. Setting it up takes long compared to a short stream.
+#[derive(Default)]
+pub(crate) struct SpareCodecMemory {
+    pub(crate) brotli_decoder: bun_brotli::SpareTables,
+    pub(crate) brotli_encoder: bun_brotli::SpareMemory,
+    pub(crate) zstd_decoder: bun_zstd::SpareTables,
+    pub(crate) zstd_encoder: bun_zstd::Spare,
+    loans: Loan,
+}
+
+/// For a stream that has spare memory. It may be more than it needs, for any length of time.
+pub(crate) type Loan = Arc<()>;
+
+impl SpareCodecMemory {
+    /// `f` runs no JavaScript.
+    pub(crate) fn with<R>(f: impl FnOnce(&mut Self) -> R) -> R {
+        (crate::jsc_hooks::runtime_state().spare_codec_memory).with_mut(f)
+    }
+
+    pub(crate) fn free() {
+        Self::with(|spare| {
+            let loans = Arc::clone(&spare.loans);
+            *spare = Self {
+                loans,
+                ..Self::default()
+            };
+        });
+        bun_zlib::inflate::free_spare_memory();
+    }
+
+    pub(crate) fn lend(take: impl FnOnce(&mut Self)) -> Option<Loan> {
+        const MAX_LOANS: usize = 4;
+        Self::with(|spare| {
+            (Arc::strong_count(&spare.loans) <= MAX_LOANS).then(|| {
+                take(spare);
+                Arc::clone(&spare.loans)
+            })
+        })
+    }
+}
+
+/// More output than this is not made on the JS thread for an asynchronous call.
+pub(crate) const QUICK_OUTPUT_LEN: usize = 32 * 1024;
+
+/// A Worker that is terminated waits for a job, and chunks do not have to move when a guess was too low.
+const LONG_OUTPUT_LEN: usize = 64 * 1024 * 1024;
+
+type WriteResult = Result<[usize; 2], Error>;
+
+struct DoneWrite {
+    out: Vec<u8>,
+    read: usize,
+    result: WriteResult,
+}
+
+/// Writes that are yet to be asked for: those that go on with the input of one that filled its output.
+#[derive(Default)]
+struct WorkAhead {
+    /// All but the last filled their output.
+    writes: VecDeque<DoneWrite>,
+    flush: u32,
+    last_count: usize,
+}
+
+impl WorkAhead {
+    const MAX_LEN: usize = 128 * 1024;
+
+    /// Twice as far each time, so that it is for streams whose reader keeps up.
+    fn fill(&mut self, context: &mut impl CompressionContext, input: &[u8], out_len: usize) {
+        self.last_count = (2 * self.last_count.max(1)).min(Self::MAX_LEN / out_len);
+        if self.writes.try_reserve(self.last_count).is_err() {
+            return;
+        }
+        for _ in 0..self.last_count {
+            let (mut out, Ok([0, avail_in])) = (Vec::new(), context.write_result()) else {
+                break;
+            };
+            if out.try_reserve_exact(out_len).is_err() {
+                break;
+            }
+            let input = &input[input.len() - avail_in..];
+            append_with(&mut out, out_len, |out| context.do_work(input, out));
+            let result = context.write_result().inspect_err(|_| out.clear());
+            let read = result.map_or(0, |[_, left]| avail_in - left);
+            self.writes.push_back(DoneWrite { out, read, result });
+        }
+    }
+
+    fn take_full(&mut self, out_len: usize) -> Option<DoneWrite> {
+        (self.writes).pop_front_if(|it| it.out.len() == out_len && matches!(it.result, Ok([0, _])))
+    }
+
+    /// Whatever room there is. `None` if the context has to go on. Both have been advanced then.
+    fn take(&mut self, flush: u32, input: &mut &[u8], out: &mut &mut [u8]) -> Option<WriteResult> {
+        while let Some(DoneWrite { out: written, .. }) = self.writes.front_mut() {
+            let len = written.len().min(out.len());
+            out.split_off_mut(..len)?.copy_from_slice(&written[..len]);
+            if len < written.len() {
+                written.drain(..len);
+                return Some(Ok([0, input.len()]));
+            }
+            let DoneWrite { read, result, .. } = self.writes.pop_front()?;
+            let Ok([avail_out, avail_in]) = result else {
+                return Some(result);
+            };
+            *input = input.get(read..).unwrap_or_default();
+            let is_as_expected = (flush, input.len()) == (self.flush, avail_in);
+            if out.is_empty() || (avail_out != 0 && is_as_expected) {
+                return Some(Ok([out.len(), input.len()]));
+            }
+        }
+        None
+    }
+
+    fn unseen(&self) -> Unseen {
+        Unseen {
+            output: self.writes.iter().any(|it| !it.out.is_empty()),
+            error: self.writes.iter().any(|it| it.result.is_err()),
+        }
+    }
+}
+
+/// Stores a stream's copy of an input that `can_be_freed_while_pinned`.
+/// Empty when the stream has no copy.
+#[derive(Default)]
+struct InputCopy {
+    bytes: Vec<u8>,
+    /// The copied view's address and length.
+    from: (usize, usize),
+}
+
+impl InputCopy {
+    /// `processCallback` resends one view with a growing `in_off`, so all of it is copied, once.
+    fn fill(&mut self, global: &JSGlobalObject, view: &[u8]) -> JsResult<()> {
+        let from = (view.as_ptr().addr(), view.len());
+        if self.from != from {
+            self.from = (0, 0);
+            self.bytes.clear();
+            self.bytes
+                .try_reserve_exact(view.len())
+                .map_err(|_| global.throw_out_of_memory())?;
+            self.bytes.extend_from_slice(view);
+            self.from = from;
+            global.vm().report_extra_memory(self.bytes.len());
+        }
+        Ok(())
+    }
+}
+
+/// The part of a handle that an async `write()` moves to the thread pool.
+pub(crate) struct Stream<C> {
+    pub(crate) context: C,
+    input_copy: InputCopy,
+    ahead: WorkAhead,
+    /// The input since the last flush, which an encoder may have put aside.
+    unflushed: usize,
+    /// The output since a write last left room.
+    unbroken: usize,
+    /// Since `init()`.
+    has_begun: bool,
+    loan: Option<Loan>,
+    is_set_up: bool,
+}
+
+impl<C> Stream<C> {
+    pub(crate) fn new(context: C) -> Box<Self> {
+        Box::new(Self {
+            context,
+            input_copy: InputCopy::default(),
+            ahead: WorkAhead::default(),
+            unflushed: 0,
+            unbroken: 0,
+            has_begun: false,
+            loan: None,
+            is_set_up: false,
+        })
+    }
+
+    fn forget_writes(&mut self) {
+        (self.ahead, self.unflushed, self.unbroken) = (WorkAhead::default(), 0, 0);
+        self.is_set_up = false;
+    }
+
+    pub(crate) fn context_to_init(&mut self) -> &mut C {
+        self.forget_writes();
+        (self.has_begun, self.loan) = (false, None);
+        &mut self.context
+    }
+}
+
+impl<C: CompressionContext> Stream<C> {
+    fn swap_memory(&mut self) {
+        SpareCodecMemory::with(|spare| self.context.swap_memory(spare));
+    }
+
+    /// Returns whether it had not.
+    fn begin(&mut self) -> bool {
+        let is_first = !core::mem::replace(&mut self.has_begun, true);
+        if is_first && C::SWAPS_MEMORY {
+            self.loan = SpareCodecMemory::lend(|spare| self.context.swap_memory(spare));
+            self.is_set_up = self.loan.is_some();
+        }
+        is_first
+    }
+
+    fn end_loan(&mut self) {
+        if self.loan.take().is_some() {
+            self.swap_memory();
+        }
+    }
+
+    fn can_do_all_work(&self, input: &[u8], max: usize) -> bool {
+        let needed = match self.context.is_encoder() {
+            // It does not stop at `max`.
+            true => input.len() + input.len() / 4 + 1024,
+            false => self.context.announced_len(input),
+        };
+        needed <= max && self.context.can_do_all_work(input.len())
+    }
+
+    fn is_short(&self, in_len: usize, out_len: usize) -> bool {
+        (self.context.quick_input_len())
+            .is_some_and(|len| self.unflushed.saturating_add(in_len) <= len)
+            && match self.context.is_encoder() {
+                true => !C::SWAPS_MEMORY || self.is_set_up,
+                false => self.unbroken + out_len <= QUICK_OUTPUT_LEN,
+            }
+    }
+
+    /// The first write, in case it is a whole stream whose output fits.
+    fn try_whole_stream(&mut self, flush: u32, input: &[u8], out_len: usize) {
+        let mut out = Vec::new();
+        if let Some(Ok(avail_in)) = self.context.do_all_work(input, &mut out, out_len) {
+            let (read, result) = (input.len() - avail_in, Ok([out_len - out.len(), avail_in]));
+            self.ahead.flush = flush;
+            self.ahead.writes.push_back(DoneWrite { out, read, result });
+        }
+    }
+
+    fn count(
+        &mut self,
+        flushes: bool,
+        [out_len, in_len]: [usize; 2],
+        [avail_out, avail_in]: [usize; 2],
+    ) {
+        let (is_full, flushes) = (avail_out == 0, flushes || self.context.is_eager());
+        self.is_set_up |= flushes;
+        self.unbroken = if is_full { self.unbroken + out_len } else { 0 };
+        self.unflushed = match self.context.is_encoder() && (is_full || !flushes) {
+            true => self.unflushed + in_len.saturating_sub(avail_in),
+            false => 0,
+        };
+    }
+
+    /// `next_out_len` is 0 if nothing is known about the next write.
+    fn work(
+        context: &mut C,
+        ahead: &mut WorkAhead,
+        flush: u32,
+        mut input: &[u8],
+        mut out: &mut [u8],
+        next_out_len: usize,
+    ) -> WriteResult {
+        if let Some(result) = ahead.take(flush, &mut input, &mut out) {
+            return result;
+        }
+        ahead.flush = flush;
+        context.do_work(input, BorrowedBuf::from(out).unfilled());
+        let result = context.write_result();
+        if let (Ok([0, _]), 1..) = (result, next_out_len) {
+            ahead.fill(context, input, next_out_len);
+        }
+        result
+    }
+}
+
+/// Where a synchronous call writes its result.
+pub(crate) struct OutputScratch(pub(crate) Vec<u8>);
+
+impl OutputScratch {
+    /// An encoder asks for much more room than it fills.
+    pub(crate) fn for_encoder() -> Self {
+        Self(VirtualMachine::get().rare_data().take_compression_scratch())
+    }
+
+    /// A decoder gets on while it waits for new memory, which a copy does not.
+    pub(crate) fn for_decoder(input: &[u8]) -> Self {
+        match input.len() {
+            ..=512 => Self::for_encoder(),
+            _ => Self(Vec::new()),
+        }
+    }
+
+    pub(crate) fn finish<R>(
+        mut self,
+        copy: impl FnOnce(&[u8]) -> R,
+        adopt: impl FnOnce(Box<[u8]>) -> R,
+    ) -> R {
+        /// Cheaper than an `ArrayBuffer`.
+        const ALWAYS_COPIED: usize = 2048;
+        // The allocator moves what fills less than half of its block, which may be an eighth larger than asked for.
+        if self.0.len() <= ALWAYS_COPIED.max(self.0.capacity() / 16 * 9) {
+            return copy(&self.0);
+        }
+        adopt(core::mem::take(&mut self.0).into_boxed_slice())
+    }
+}
+
+impl Drop for OutputScratch {
+    fn drop(&mut self) {
+        if self.0.capacity() != 0 {
+            let rare = VirtualMachine::get().rare_data();
+            rare.put_back_compression_scratch(core::mem::take(&mut self.0));
+        }
+    }
+}
+
+/// So small that two can be added.
+fn usize_from_js(value: JsLocal<'_>) -> usize {
+    (value.to_js().as_number() as usize).min(1 << f64::MANTISSA_DIGITS)
+}
+
+/// `_writeState` has to be able to count it.
+fn out_len_from_js(global: &JSGlobalObject, value: JsLocal<'_>) -> JsResult<usize> {
+    let len = usize_from_js(value);
+    if len > u32::MAX as usize {
+        return Err(global
+            .err(
+                ErrorCode::OUT_OF_RANGE,
+                format_args!("out_len must be <= {}", u32::MAX),
+            )
+            .throw());
+    }
+    Ok(len)
+}
+
+/// The codecs `memcpy` from `in` to `out`.
+fn throw_if_overlapping(
+    global: &JSGlobalObject,
+    in_buf: &ArrayBuffer,
+    out_buf: &ArrayBuffer,
+) -> JsResult<()> {
+    if in_buf.overlaps(out_buf) {
+        return Err(global
+            .err(
+                ErrorCode::INVALID_ARG_VALUE,
+                format_args!("The \"in\" and \"out\" ranges must not overlap"),
+            )
+            .throw());
+    }
+    Ok(())
+}
+
+fn throw_invalid_state(global: &JSGlobalObject, message: &str) -> JsError {
+    global
+        .err(ErrorCode::INVALID_STATE, format_args!("{message}"))
+        .throw()
+}
+
+enum PendingInput {
+    Empty,
+    Pinned(PinnedArrayBuffer),
+    /// In the stream's [`InputCopy`].
+    Copied(Range<usize>),
+}
+
+/// The ranges an async `write()` reads and fills. They do not overlap.
+struct PendingBuffers {
+    input: PendingInput,
+    out: PinnedArrayBuffer,
+}
+
+// SAFETY: `pin` pins both views, or copies the input. The handle's `pendingInput` and `pendingOutput` root them.
+unsafe impl ThreadIsolatedArg for PendingBuffers {}
+
+impl PendingBuffers {
+    /// Materializing a FastTypedArray's backing store can fail on OOM.
+    fn pin(
+        global: &JSGlobalObject,
+        in_js: JSValue,
+        in_range: Range<usize>,
+        out_js: JSValue,
+        out_range: Range<usize>,
+        input_copy: &mut InputCopy,
+    ) -> JsResult<Self> {
+        let pin = |value| {
+            PinnedArrayBuffer::pin(global, value).ok_or_else(|| global.throw_out_of_memory())
+        };
+        let mut out = pin(out_js)?;
+        out.narrow(out_range.start, out_range.len());
+        if in_range.is_empty() {
+            return Ok(Self {
+                input: PendingInput::Empty,
+                out,
+            });
+        }
+        let mut in_buf = pin(in_js)?;
+        // The pool thread reads the input later: it gets a copy if the pin can't keep the bytes mapped.
+        let input = if in_buf.can_be_freed_while_pinned() {
+            input_copy.fill(global, in_buf.byte_slice())?;
+            PendingInput::Copied(in_range)
+        } else {
+            in_buf.narrow(in_range.start, in_range.len());
+            throw_if_overlapping(global, &in_buf, &out)?;
+            PendingInput::Pinned(in_buf)
+        };
+        Ok(Self { input, out })
+    }
+
+    fn slices<'a>(&'a mut self, input_copy: &'a InputCopy) -> (&'a [u8], &'a mut [u8]) {
+        let input = match &self.input {
+            PendingInput::Empty => &[],
+            PendingInput::Pinned(buffer) => buffer.byte_slice(),
+            PendingInput::Copied(range) => &input_copy.bytes[range.clone()],
+        };
+        (input, self.out.slice_mut())
+    }
+}
+
+/// An async `write()`. It owns the handle's stream until it completes.
+struct PendingWrite<T: CompressionStreamImpl> {
+    stream: Box<Stream<T::Context>>,
+    buffers: ThreadIsolated<PendingBuffers>,
+    flush: u32,
+    is_short: bool,
+    next_out_len: usize,
+    result: WriteResult,
+    /// In the place of what goes to `buffers`.
+    output: Option<Vec<u8>>,
+}
+
+impl<T: CompressionStreamImpl> JobContext for PendingWrite<T> {
+    type OffThread = Self;
+    type Js = StrongWrapper<T>;
+
+    /// The handle needs its stream back, and the callbacks carry their own context.
+    const OUTLIVES_SCRIPT: bool = true;
+
+    fn run(write: &mut Self, done: Completion<Self>) -> Option<Completion<Self>> {
+        if done.ticket().script_allowed() {
+            let stream = &mut *write.stream;
+            let (input, out) = write.buffers.slices(&stream.input_copy);
+            let (context, ahead) = (&mut stream.context, &mut stream.ahead);
+            let lens = [out.len(), input.len()];
+            let full = (write.next_out_len == out.len()).then(|| ahead.take_full(out.len()));
+            (write.output, write.result) = match full.flatten() {
+                Some(it) => (Some(it.out), Ok([0, input.len().saturating_sub(it.read)])),
+                None => {
+                    let next_out_len = if write.is_short {
+                        0
+                    } else {
+                        write.next_out_len
+                    };
+                    if write.next_out_len == 0 {
+                        ahead.last_count = 0;
+                    }
+                    let result =
+                        Stream::work(context, ahead, write.flush, input, out, next_out_len);
+                    (None, result)
+                }
+            };
+            if let Ok(left) = write.result {
+                stream.count(write.flush != 0, lens, left);
+            }
+        }
+        Some(done)
+    }
+
+    fn then(write: Self, handle: StrongWrapper<T>, cx: &JsThread<'_>) -> JsResult<()> {
+        let (global, this, this_value) = (handle.global(), handle.payload(), handle.to_js());
+        let Self {
+            mut stream,
+            buffers,
+            result,
+            output,
+            ..
+        } = write;
+
+        drop(buffers);
+        T::pending_input_set_cached(this_value, global, JSValue::ZERO);
+        T::pending_output_set_cached(this_value, global, JSValue::ZERO);
+
+        // The copy is only read again if some input is unconsumed, because JS then resends it.
+        if let Ok([_, 0]) = result {
+            stream.input_copy = InputCopy::default();
+        }
+        this.stream().set(Some(stream));
+
+        let uncounted = match result {
+            Ok(result) => T::flush_write_result(global, this_value, result),
+            Err(err) => {
+                this.emit_error(global, this_value, &err);
+                return Ok(());
+            }
+        };
+
+        let arguments = [
+            uncounted.map_or(JSValue::UNDEFINED, JSValue::js_number),
+            output.map_or(Ok(JSValue::UNDEFINED), |output| {
+                JSValue::create_buffer(global, output)
+            })?,
+        ];
+
+        // A handle whose `init()` was never called has no write callback.
+        if let Some(write_callback) = T::write_callback_get_cached(this_value) {
+            cx.vm().event_loop().run_callback(
+                bun_event_loop::ContextId::NONE,
+                write_callback,
+                global,
+                this_value,
+                &arguments,
+            );
+        }
+
+        if this.pending_close().get() {
+            this.close();
+        }
+        Ok(())
+    }
+}
+
+/// A `writeAll()`.
+struct PendingWriteAll<T: CompressionStreamImpl> {
+    stream: Box<Stream<T::Context>>,
+    input: PinnedBytes,
+    max: usize,
+    /// The output and `avail_in`.
+    result: Option<Result<(Vec<u8>, usize), Error>>,
+}
+
+impl<T: CompressionStreamImpl> PendingWriteAll<T> {
+    fn work(&mut self, max: usize) {
+        let mut out = Vec::new();
+        let result = (self.stream.context).do_all_work(&self.input, &mut out, max.min(self.max));
+        self.result = result.map(|result| {
+            let (avail_in, mut exact) = (result?, Vec::new());
+            if out.len() < out.capacity() / 2 && exact.try_reserve_exact(out.len()).is_ok() {
+                exact.extend_from_slice(&out);
+                out = exact;
+            }
+            Ok((out, avail_in))
+        });
+    }
+}
+
+impl<T: CompressionStreamImpl> JobContext for PendingWriteAll<T> {
+    type OffThread = Self;
+    type Js = (StrongWrapper<T>, Strong);
+
+    /// As for [`PendingWrite`].
+    const OUTLIVES_SCRIPT: bool = true;
+
+    fn run(write: &mut Self, done: Completion<Self>) -> Option<Completion<Self>> {
+        if done.ticket().script_allowed() && write.result.is_none() {
+            write.work(write.max);
+        }
+        Some(done)
+    }
+
+    fn then(write: Self, (handle, callback): Self::Js, cx: &JsThread<'_>) -> JsResult<()> {
+        let (global, this, this_value) = (handle.global(), handle.payload(), handle.to_js());
+        let input_len = write.input.len();
+        drop(write.input);
+        this.stream().set(Some(write.stream));
+
+        let arguments = match write.result {
+            Some(Ok((out, avail_in))) => [
+                JSValue::create_buffer(global, out)?,
+                JSValue::js_number((input_len - avail_in) as f64),
+            ],
+            None => [JSValue::UNDEFINED; 2],
+            Some(Err(err)) => {
+                this.emit_error(global, this_value, &err);
+                return Ok(());
+            }
+        };
+        cx.vm().event_loop().run_callback(
+            bun_event_loop::ContextId::NONE,
+            callback.get(),
+            global,
+            this_value,
+            &arguments,
+        );
+
+        if this.pending_close().get() {
+            this.close();
+        }
+        Ok(())
+    }
+}
+
+pub(crate) trait CompressionStreamImpl: JsPayload {
+    type Context: CompressionContext;
+
+    /// `None` while a write has it, and once the handle is closed.
+    fn stream(&self) -> &Cell<Option<Box<Stream<Self::Context>>>>;
 
     /// Write `(avail_out, avail_in)` into the JS-owned 2-element `Uint32Array`
     /// (`this._writeState`), re-resolving the cached `writeResult` typed array
     /// on every call so a detached, resized, or replaced backing store is
     /// skipped instead of written through a stale pointer.
+    ///
+    /// An input can be longer than the array can count. Returns what to add to `avail_in` then.
     #[inline]
-    fn flush_write_result(&self, global: &JSGlobalObject, this_value: JSValue) {
-        let Some(write_result_value) = Self::write_result_get_cached(this_value) else {
-            return;
-        };
+    fn flush_write_result(
+        global: &JSGlobalObject,
+        this_value: JSValue,
+        result: [usize; 2],
+    ) -> Option<f64> {
+        let write_result_value = Self::write_result_get_cached(this_value)?;
         if !write_result_value.is_cell() {
-            return;
+            return None;
         }
-        let Some(mut write_result_buf) = write_result_value.as_array_buffer(global) else {
-            return;
-        };
-        let write_result = write_result_buf.as_u32();
-        if write_result.len() < 2 {
-            return;
-        }
-        let (r0, r1) = write_result.split_at_mut(1);
-        self.stream()
-            .with_mut(|s| s.update_write_result(&mut r1[0], &mut r0[0]));
+        let mut write_result_buf = write_result_value.as_array_buffer(global)?;
+        let counted = result.map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+        (write_result_buf.as_u32().get_mut(..2)?)
+            .copy_from_slice(&counted.map(bun_core::Unaligned::new));
+        let uncounted = result[1] - counted[1] as usize;
+        (uncounted != 0).then_some(uncounted as f64)
     }
 
-    fn poll_ref(&self) -> &JsCell<CountedKeepAlive>;
-    fn this_value(&self) -> &JsCell<StrongOptional>;
-    fn task(&self) -> &JsCell<WorkPoolTask>;
-    fn write_in_progress(&self) -> &Cell<bool>;
-    fn pinned_buffers(&self) -> &Cell<u8>;
     fn pending_close(&self) -> &Cell<bool>;
     fn closed(&self) -> &Cell<bool>;
-
-    /// Recover `*mut Self` from the embedded `WorkPoolTask`.
-    /// SAFETY: caller guarantees `task` points at the `task` field of a live `Self`.
-    unsafe fn from_task(task: *mut WorkPoolTask) -> *mut Self;
 
     // Per-class codegen (`T.js.*` cached-property accessors).
     fn write_result_get_cached(this_value: JSValue) -> Option<JSValue>;
     fn write_callback_get_cached(this_value: JSValue) -> Option<JSValue>;
+    fn write_callback_set_cached(this_value: JSValue, global: &JSGlobalObject, cb: JSValue);
     fn error_callback_get_cached(this_value: JSValue) -> Option<JSValue>;
     fn error_callback_set_cached(this_value: JSValue, global: &JSGlobalObject, cb: JSValue);
     fn pending_input_set_cached(this_value: JSValue, global: &JSGlobalObject, value: JSValue);
     fn pending_output_set_cached(this_value: JSValue, global: &JSGlobalObject, value: JSValue);
-    fn pending_input_get_cached(this_value: JSValue) -> Option<JSValue>;
-    fn pending_output_get_cached(this_value: JSValue) -> Option<JSValue>;
-}
 
-impl<T: CompressionStreamImpl> CompressionStream<T> {
-    /// Rejects a call on a handle that cannot accept a new operation: an async
-    /// write still holds `&mut Context` on a worker thread, a pending close is
-    /// about to tear it down, or a closed one already did (`mode` is `NONE`).
-    pub(crate) fn throw_unless_idle(this: &T, global_this: &JSGlobalObject) -> JsResult<()> {
-        if this.write_in_progress().get() {
-            return Err(global_this
-                .err(
-                    ErrorCode::INVALID_STATE,
-                    format_args!("Write already in progress"),
-                )
-                .throw());
+    // Members shared by the classes in `node_zlib_binding.bind.ts`, with their helpers.
+    #[inline]
+    fn set_onerror(
+        &self,
+        this_value: JsWrapper<'_, Self>,
+        cx: &mut JsScope<'_>,
+        value: JsLocal<'_>,
+    ) {
+        let (global, value) = (cx.global(), value.to_js());
+        if value.is_function() {
+            Self::error_callback_set_cached(
+                this_value.to_js(),
+                global,
+                value.with_async_context_if_needed(global),
+            );
         }
-        if this.pending_close().get() {
-            return Err(global_this
-                .err(ErrorCode::INVALID_STATE, format_args!("Pending close"))
-                .throw());
-        }
-        if this.closed().get() {
-            return Err(global_this
-                .err(
-                    ErrorCode::INVALID_STATE,
-                    format_args!("zlib binding closed"),
-                )
-                .throw());
-        }
-        Ok(())
+    }
+    #[inline]
+    fn get_onerror(&self, this_value: JsWrapper<'_, Self>) -> JSValue {
+        Self::error_callback_get_cached(this_value.to_js()).unwrap_or(JSValue::UNDEFINED)
     }
 
-    pub(crate) fn write(
-        this: &T,
+    /// Takes the stream until the guard drops. Throws if a write has it, or the handle is closing or closed.
+    fn borrow_idle_stream(
+        &self,
         global_this: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args = callframe.arguments_undef::<7>();
-        let arguments = args.slice();
-
-        if arguments.len() != 7 {
-            return Err(global_this
-                .err(
-                    ErrorCode::MISSING_ARGS,
-                    format_args!("write(flush, in, in_off, in_len, out, out_off, out_len)"),
-                )
-                .throw());
+    ) -> JsResult<ScopeGuard<Box<Stream<Self::Context>>, impl FnOnce(Box<Stream<Self::Context>>)>>
+    {
+        let Some(stream) = self.stream().take() else {
+            let message = if self.closed().get() {
+                "zlib binding closed"
+            } else {
+                "Write already in progress"
+            };
+            return Err(throw_invalid_state(global_this, message));
+        };
+        let stream = scopeguard::guard(stream, |stream| self.stream().set(Some(stream)));
+        if self.pending_close().get() {
+            return Err(throw_invalid_state(global_this, "Pending close"));
         }
+        Ok(stream)
+    }
 
-        let in_off: u32;
-        let in_len: u32;
+    fn throw_unless_idle(&self, global_this: &JSGlobalObject) -> JsResult<()> {
+        self.borrow_idle_stream(global_this).map(drop)
+    }
 
-        let this_value = callframe.this();
+    fn write(
+        &self,
+        this_value: JsWrapper<'_, Self>,
+        cx: &mut JsScope<'_>,
+        flush: JsLocal<'_>,
+        in_: JsLocal<'_>,
+        in_off: JsLocal<'_>,
+        in_len: JsLocal<'_>,
+        out: JsLocal<'_>,
+        out_off: JsLocal<'_>,
+        out_len: JsLocal<'_>,
+        next_out_len: f64,
+    ) -> JsResult<()> {
+        let global_this = cx.global();
+        let (flush, in_js, out_js) = (flush.to_js(), in_.to_js(), out.to_js());
 
-        if arguments[0].is_undefined() {
+        if flush.is_undefined() {
             return Err(global_this
                 .err(
                     ErrorCode::INVALID_ARG_VALUE,
@@ -316,8 +855,8 @@ impl<T: CompressionStreamImpl> CompressionStream<T> {
                 )
                 .throw());
         }
-        let flush: u32 = jsv_to_u32(arguments[0]);
-        if !<T::Stream as CompressionContext>::flush_value_is_valid(flush) {
+        let flush: u32 = jsv_to_u32(flush);
+        if !<Self::Context as CompressionContext>::flush_value_is_valid(flush) {
             return Err(global_this
                 .err(
                     ErrorCode::INVALID_ARG_VALUE,
@@ -326,12 +865,11 @@ impl<T: CompressionStreamImpl> CompressionStream<T> {
                 .throw());
         }
 
-        if arguments[1].is_null() {
+        let (in_off, in_len): (usize, usize) = if in_js.is_null() {
             // just a flush
-            in_len = 0;
-            in_off = 0;
+            (0, 0)
         } else {
-            let in_buf = match arguments[1].as_array_buffer(global_this) {
+            let in_buf = match in_js.as_array_buffer(global_this) {
                 Some(b) => b,
                 None => {
                     return Err(global_this
@@ -354,23 +892,23 @@ impl<T: CompressionStreamImpl> CompressionStream<T> {
                     )
                     .throw());
             }
-            in_off = jsv_to_u32(arguments[2]);
-            in_len = jsv_to_u32(arguments[3]);
-            if in_buf.byte_len < in_off as usize + in_len as usize {
+            let (in_off, in_len) = (usize_from_js(in_off), usize_from_js(in_len));
+            if in_buf.byte_len < in_off + in_len {
                 return Err(global_this
                     .err(
                         ErrorCode::OUT_OF_RANGE,
                         format_args!(
                             "in_off + in_len ({}) exceeds input buffer length ({})",
-                            in_off as usize + in_len as usize,
+                            in_off + in_len,
                             in_buf.byte_len,
                         ),
                     )
                     .throw());
             }
-        }
+            (in_off, in_len)
+        };
 
-        let Some(out_buf) = arguments[4].as_array_buffer(global_this) else {
+        let Some(out_buf) = out_js.as_array_buffer(global_this) else {
             return Err(global_this
                 .err(
                     ErrorCode::INVALID_ARG_TYPE,
@@ -378,245 +916,104 @@ impl<T: CompressionStreamImpl> CompressionStream<T> {
                 )
                 .throw());
         };
-        let out_off: u32 = jsv_to_u32(arguments[5]);
-        let out_len: u32 = jsv_to_u32(arguments[6]);
-        if out_buf.byte_len < out_off as usize + out_len as usize {
+        let out_off = usize_from_js(out_off);
+        let out_len = out_len_from_js(global_this, out_len)?;
+        if out_buf.byte_len < out_off + out_len {
             return Err(global_this
                 .err(
                     ErrorCode::OUT_OF_RANGE,
                     format_args!(
                         "out_off + out_len ({}) exceeds output buffer length ({})",
-                        out_off as usize + out_len as usize,
+                        out_off + out_len,
                         out_buf.byte_len,
                     ),
                 )
                 .throw());
         }
-        if out_buf.resizable && !out_buf.shared {
+        // The pool thread writes to `out` after this call returns.
+        if out_buf.can_be_freed_while_pinned() {
             return Err(global_this
                 .err(
                     ErrorCode::INVALID_ARG_VALUE,
                     format_args!(
-                        "The \"out\" argument must not be backed by a resizable ArrayBuffer"
+                        "The \"out\" argument must not be backed by a resizable ArrayBuffer or a WebAssembly.Memory"
                     ),
                 )
                 .throw());
         }
-        let _ = (in_off, in_len, out_off, out_len);
 
-        Self::throw_unless_idle(this, global_this)?;
-        // Pin both buffers before mutating any state: materializing a
-        // FastTypedArray's backing store can fail on OOM, and failing here
-        // leaves nothing to unwind.
-        let in_buf: Option<jsc::ArrayBuffer> = if arguments[1].is_null() {
-            None
+        let mut stream = self.borrow_idle_stream(global_this)?;
+        let buffers = PendingBuffers::pin(
+            global_this,
+            in_js,
+            in_off..in_off + in_len,
+            out_js,
+            out_off..out_off + out_len,
+            &mut stream.input_copy,
+        )?;
+        stream
+            .context
+            .set_flush(i32::try_from(flush).expect("int cast"));
+
+        Self::pending_input_set_cached(this_value.to_js(), global_this, in_js);
+        Self::pending_output_set_cached(this_value.to_js(), global_this, out_js);
+
+        let is_first = stream.begin();
+        let mut is_short = stream.is_short(in_len, out_len);
+        if is_short && stream.context.fills_window_first() && in_len + stream.unbroken != 0 {
+            is_short = false;
+            if let (true, PendingInput::Pinned(input)) = (is_first, &buffers.input) {
+                stream.try_whole_stream(flush, input.byte_slice(), out_len);
+            }
+        }
+        is_short |= out_len <= WorkAhead::MAX_LEN && stream.context.can_just_copy(in_len, out_len);
+        is_short |= is_first
+            && stream.is_set_up
+            && flush == 0
+            && in_len <= Self::Context::FIRST_BLOCK_LEN
+            && stream.context.is_encoder()
+            && !stream.context.is_eager()
+            && stream.context.quick_input_len().is_some();
+        let is_done = !stream.ahead.writes.is_empty();
+        let thread = global_this.js_thread(global_this.bun_vm().root_context());
+        let write = PendingWrite {
+            flush,
+            next_out_len: next_out_len as usize,
+            is_short,
+            output: None,
+            result: stream.context.write_result(),
+            stream: ScopeGuard::into_inner(stream),
+            // SAFETY: the job roots the handle, whose fields root both buffers until `then`
+            // has dropped this: no other write sets them while the job has the stream. A job
+            // is dropped on the JS thread, and `run` makes no reference to the bytes.
+            buffers: unsafe { ThreadIsolated::new(buffers) },
+        };
+        let handle = StrongWrapper::new(this_value, global_this);
+        if is_short || is_done {
+            Job::<PendingWrite<Self>>::run_inline(&thread, write, handle);
         } else {
-            let Some(buf) = arguments[1].as_pinned_arraybuffer(global_this) else {
-                return Err(global_this.throw_out_of_memory());
-            };
-            Some(buf)
-        };
-        let in_: Option<&[u8]> = in_buf
-            .as_ref()
-            .map(|b| &b.byte_slice()[in_off as usize..in_off as usize + in_len as usize]);
-        let Some(mut out_buf) = arguments[4].as_pinned_arraybuffer(global_this) else {
-            if let Some(buf) = &in_buf {
-                buf.unpin();
-            }
-            return Err(global_this.throw_out_of_memory());
-        };
-        this.pinned_buffers().set(
-            u8::from(in_buf.as_ref().is_some_and(|b| b.pinned)) | (u8::from(out_buf.pinned) << 1),
-        );
-        let out: Option<&mut [u8]> = Some(
-            &mut out_buf.byte_slice_mut()[out_off as usize..out_off as usize + out_len as usize],
-        );
+            Job::<PendingWrite<Self>>::schedule(&thread, write, handle);
+        }
 
-        this.write_in_progress().set(true);
-        this.ref_();
-
-        T::pending_input_set_cached(this_value, global_this, arguments[1]);
-        T::pending_output_set_cached(this_value, global_this, arguments[4]);
-
-        this.stream().with_mut(|s| {
-            s.set_buffers(in_, out);
-            s.set_flush(i32::try_from(flush).expect("int cast"));
-        });
-
-        // Only create the strong handle when we have a pending write
-        // And make sure to clear it when we are done.
-        this.this_value()
-            .with_mut(|v| v.set(global_this, this_value));
-
-        // SAFETY: `bun_vm()` never returns null for a Bun-owned global.
-        let vm = global_this.bun_vm();
-        this.task().set(WorkPoolTask {
-            node: Default::default(),
-            callback: Self::async_job_run_task,
-        });
-        this.poll_ref().with_mut(|p| p.ref_(vm));
-        this.ticket().set(Some(vm.ticket()));
-        WorkPool::schedule(this.task().as_ptr());
-
-        Ok(JSValue::UNDEFINED)
+        Ok(())
     }
 
-    // Safe fn: coerces to the `WorkPoolTask.callback` field type at the
-    // struct-init site in `write` above.
-    fn async_job_run_task(task: *mut WorkPoolTask) {
-        // SAFETY: `task` points to `T.task` — only ever invoked by the thread
-        // pool against a `T` scheduled in `write`, so provenance covers the
-        // full `T` allocation. Recover *mut T via container_of
-        // (`CompressionStreamImpl::from_task`). The task field is a
-        // `JsCell<WorkPoolTask>` — `#[repr(transparent)]` over the value, so
-        // `offset_of!(T, task)` is the value's offset.
-        let this: *mut T = unsafe { T::from_task(task) };
-        Self::async_job_run(this);
-    }
+    fn write_sync(
+        &self,
+        this_value: JsWrapper<'_, Self>,
+        cx: &mut JsScope<'_>,
+        flush: JsLocal<'_>,
+        in_: JsLocal<'_>,
+        in_off: JsLocal<'_>,
+        in_len: JsLocal<'_>,
+        out: JsLocal<'_>,
+        out_off: JsLocal<'_>,
+        out_len: JsLocal<'_>,
+    ) -> JsResult<Option<f64>> {
+        let global_this = cx.global();
+        let (flush, in_js, out_js) = (flush.to_js(), in_.to_js(), out.to_js());
 
-    fn async_job_run(this: *mut T) {
-        // BACKREF — `this` is the live heap m_ctx payload (kept alive by the
-        // `ref_()` in `write()`); bodies use the `&self` accessor surface
-        // (R-2). `ParentRef` Deref collapses the per-site raw deref.
-        let this_ref = ParentRef::from(NonNull::new(this).expect("async_job_run: this"));
-
-        // The stream reads and writes JS ArrayBuffer backing stores, alive
-        // while the ticket is held; skip the work once the VM is stopping.
-        // Either way the completion goes back to the JS thread, which finishes
-        // or releases the write there.
-        let ticket = this_ref
-            .ticket()
-            .take()
-            .expect("scheduled zlib write holds a ticket");
-        if ticket.script_allowed() {
-            this_ref.stream().with_mut(|s| s.do_work());
-        }
-        // `this` may be freed by the JS thread the moment this is queued.
-        ticket.post(ConcurrentTask::create(Task::init(this)));
-    }
-
-    /// Releases the pins `write()` took; the cached slots keep rooting the values either way.
-    fn unpin_pending_buffers(this: &T, this_value: JSValue) {
-        let pinned = this.pinned_buffers().replace(0);
-        if pinned & 1 != 0 {
-            if let Some(value) = T::pending_input_get_cached(this_value) {
-                value.unpin_array_buffer();
-            }
-        }
-        if pinned & 2 != 0 {
-            if let Some(value) = T::pending_output_get_cached(this_value) {
-                value.unpin_array_buffer();
-            }
-        }
-    }
-
-    /// VM teardown, JS thread, heap alive: a completion that was queued but
-    /// will not run. The cleanup half of `run_from_js_thread`, no callbacks.
-    ///
-    /// # Safety
-    /// As [`run_from_js_thread`](Self::run_from_js_thread).
-    pub(crate) unsafe fn release_unrun(this_ptr: *mut T) {
-        let this = ParentRef::from(NonNull::new(this_ptr).expect("release_unrun: this"));
-        let global: &JSGlobalObject = this.global_this();
-        let vm = global.bun_vm();
-        this.write_in_progress().set(false);
-        if let Some(this_value) = this.this_value().with_mut(|v| v.try_swap()) {
-            Self::unpin_pending_buffers(&this, this_value);
-        }
-        this.poll_ref().with_mut(|p| p.unref(vm));
-        // SAFETY: fn contract — the write's ref.
-        unsafe { T::deref(this_ptr) };
-    }
-
-    /// Dispatched from `dispatch.rs` when the worker-thread `do_work()` posts
-    /// the completion task back to the JS thread.
-    ///
-    /// R-2: takes `*mut T` (full allocation provenance from `Task.ptr`) so the
-    /// trailing `T::deref(this_ptr)` may free the box if it hits zero. All
-    /// field access goes through `&*this_ptr` and the `&self` accessor surface;
-    /// every accessed field is `Cell`/`JsCell`-backed so re-entry via the
-    /// onerror / write callbacks is sound (no `noalias` to violate, no
-    /// `black_box` launders needed).
-    ///
-    /// SAFETY: `this_ptr` is the live heap m_ctx payload; the matching
-    /// `ref_()` in `write()` keeps it alive until the trailing `deref()`.
-    pub(crate) unsafe fn run_from_js_thread(this_ptr: *mut T) {
-        // BACKREF — see fn-level contract; `ParentRef` Deref gives safe `&T`
-        // for the `&self` accessor surface (R-2).
-        let this = ParentRef::from(NonNull::new(this_ptr).expect("run_from_js_thread: this"));
-        let global: &JSGlobalObject = this.global_this();
-        // SAFETY: `bun_vm()` never returns null for a Bun-owned global.
-        let vm = global.bun_vm();
-        // `this.deref()` and `this.poll_ref.unref(vm)` must run on every
-        // return path; we call them explicitly.
-
-        this.write_in_progress().set(false);
-
-        // Clear the strong handle before we call any callbacks.
-        let Some(this_value) = this.this_value().with_mut(|v| v.try_swap()) else {
-            bun_output::scoped_log!(zlib, "this_value is null in runFromJSThread");
-            this.poll_ref().with_mut(|p| p.unref(vm));
-            // SAFETY: matching `ref_()` in `write()`; `this_ptr` is the heap
-            // payload and is not accessed after this call.
-            unsafe { T::deref(this_ptr) };
-            return;
-        };
-
-        this_value.ensure_still_alive();
-
-        Self::unpin_pending_buffers(&this, this_value);
-        T::pending_input_set_cached(this_value, global, JSValue::ZERO);
-        T::pending_output_set_cached(this_value, global, JSValue::ZERO);
-
-        if !Self::check_error(&this, global, this_value) {
-            this.poll_ref().with_mut(|p| p.unref(vm));
-            // SAFETY: see above.
-            unsafe { T::deref(this_ptr) };
-            return;
-        }
-
-        this.flush_write_result(global, this_value);
-        this_value.ensure_still_alive();
-
-        // `init()` caches the JS write callback; a handle whose `init()` was
-        // never called has none, so there is nothing to notify.
-        if let Some(write_callback) = T::write_callback_get_cached(this_value) {
-            vm.event_loop_ref()
-                .run_callback(write_callback, global, this_value, &[]);
-        }
-
-        if this.pending_close().get() {
-            Self::close_internal(&this);
-        }
-
-        this.poll_ref().with_mut(|p| p.unref(vm));
-        // SAFETY: matching `ref_()` in `write()`; `this_ptr` is the heap payload
-        // and is not accessed after this call.
-        unsafe { T::deref(this_ptr) };
-    }
-
-    pub(crate) fn write_sync(
-        this: &T,
-        global_this: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        let args = callframe.arguments_undef::<7>();
-        let arguments = args.slice();
-
-        if arguments.len() != 7 {
-            return Err(global_this
-                .err(
-                    ErrorCode::MISSING_ARGS,
-                    format_args!("writeSync(flush, in, in_off, in_len, out, out_off, out_len)"),
-                )
-                .throw());
-        }
-
-        let in_off: u32;
-        let in_len: u32;
-        let in_: Option<&[u8]>;
-
-        if arguments[0].is_undefined() {
+        if flush.is_undefined() {
             return Err(global_this
                 .err(
                     ErrorCode::INVALID_ARG_VALUE,
@@ -624,8 +1021,8 @@ impl<T: CompressionStreamImpl> CompressionStream<T> {
                 )
                 .throw());
         }
-        let flush: u32 = jsv_to_u32(arguments[0]);
-        if !<T::Stream as CompressionContext>::flush_value_is_valid(flush) {
+        let flush: u32 = jsv_to_u32(flush);
+        if !<Self::Context as CompressionContext>::flush_value_is_valid(flush) {
             return Err(global_this
                 .err(
                     ErrorCode::INVALID_ARG_VALUE,
@@ -634,45 +1031,36 @@ impl<T: CompressionStreamImpl> CompressionStream<T> {
                 .throw());
         }
 
-        // Hoisted so `in_` can borrow it past the `else` arm (mirrors `out_buf`).
-        let in_buf: jsc::ArrayBuffer;
-        if arguments[1].is_null() {
+        let in_buf = if in_js.is_null() {
             // just a flush
-            in_ = None;
-            in_len = 0;
-            in_off = 0;
+            ArrayBuffer::default()
         } else {
-            in_buf = match arguments[1].as_array_buffer(global_this) {
-                Some(b) => b,
-                None => {
-                    return Err(global_this
-                        .err(
-                            ErrorCode::INVALID_ARG_TYPE,
-                            format_args!("The \"in\" argument must be a TypedArray or DataView"),
-                        )
-                        .throw());
-                }
+            let Some(mut in_buf) = in_js.as_array_buffer(global_this) else {
+                return Err(global_this
+                    .err(
+                        ErrorCode::INVALID_ARG_TYPE,
+                        format_args!("The \"in\" argument must be a TypedArray or DataView"),
+                    )
+                    .throw());
             };
-            in_off = jsv_to_u32(arguments[2]);
-            in_len = jsv_to_u32(arguments[3]);
-            if in_buf.byte_len < in_off as usize + in_len as usize {
+            let (in_off, in_len) = (usize_from_js(in_off), usize_from_js(in_len));
+            if in_buf.byte_len < in_off + in_len {
                 return Err(global_this
                     .err(
                         ErrorCode::OUT_OF_RANGE,
                         format_args!(
                             "in_off + in_len ({}) exceeds input buffer length ({})",
-                            in_off as usize + in_len as usize,
+                            in_off + in_len,
                             in_buf.byte_len,
                         ),
                     )
                     .throw());
             }
-            // Bounds checked above; `byte_slice` is the safe accessor for the JS
-            // ArrayBuffer's backing store (rooted via `arguments[1]` on the call stack).
-            in_ = Some(&in_buf.byte_slice()[in_off as usize..in_off as usize + in_len as usize]);
-        }
+            in_buf.narrow(in_off, in_len);
+            in_buf
+        };
 
-        let Some(mut out_buf) = arguments[4].as_array_buffer(global_this) else {
+        let Some(mut out_buf) = out_js.as_array_buffer(global_this) else {
             return Err(global_this
                 .err(
                     ErrorCode::INVALID_ARG_TYPE,
@@ -680,184 +1068,184 @@ impl<T: CompressionStreamImpl> CompressionStream<T> {
                 )
                 .throw());
         };
-        let out_off: u32 = jsv_to_u32(arguments[5]);
-        let out_len: u32 = jsv_to_u32(arguments[6]);
-        if out_buf.byte_len < out_off as usize + out_len as usize {
+        let out_off = usize_from_js(out_off);
+        let out_len = out_len_from_js(global_this, out_len)?;
+        if out_buf.byte_len < out_off + out_len {
             return Err(global_this
                 .err(
                     ErrorCode::OUT_OF_RANGE,
                     format_args!(
                         "out_off + out_len ({}) exceeds output buffer length ({})",
-                        out_off as usize + out_len as usize,
+                        out_off + out_len,
                         out_buf.byte_len,
                     ),
                 )
                 .throw());
         }
-        // Bounds checked above; `byte_slice_mut` is the safe accessor for the JS
-        // ArrayBuffer's backing store (rooted via `arguments[4]` on the call stack).
-        let out: Option<&mut [u8]> = Some(
-            &mut out_buf.byte_slice_mut()[out_off as usize..out_off as usize + out_len as usize],
-        );
-        let _ = (in_off, in_len, out_off, out_len);
+        out_buf.narrow(out_off, out_len);
+        throw_if_overlapping(global_this, &in_buf, &out_buf)?;
 
-        Self::throw_unless_idle(this, global_this)?;
-        this.write_in_progress().set(true);
-        // Can never hit zero while the JS wrapper's +1 is live (we are
-        // synchronously inside a host-fn invoked through that wrapper).
-        // SAFETY: `this` is the live m_ctx payload.
-        let _guard = unsafe { RefPtr::init_ref(std::ptr::from_ref::<T>(this).cast_mut()) };
+        let mut stream = self.borrow_idle_stream(global_this)?;
+        stream.begin();
+        let Stream { context, ahead, .. } = &mut **stream;
+        context.set_flush(i32::try_from(flush).expect("int cast"));
+        let (input, out) = (in_buf.byte_slice(), out_buf.byte_slice_mut());
+        let result = Stream::work(context, ahead, flush, input, out, 0);
+        drop(stream);
 
-        this.stream().with_mut(|s| {
-            s.set_buffers(in_, out);
-            s.set_flush(i32::try_from(flush).expect("int cast"));
-        });
-        let this_value = callframe.this();
-
-        this.stream().with_mut(|s| s.do_work());
-        if Self::check_error(this, global_this, this_value) {
-            this.flush_write_result(global_this, this_value);
-            this.write_in_progress().set(false);
-        }
-        Ok(JSValue::UNDEFINED)
+        Ok(match result {
+            Ok(result) => Self::flush_write_result(global_this, this_value.to_js(), result),
+            Err(err) => {
+                self.emit_error(global_this, this_value.to_js(), &err);
+                None
+            }
+        })
     }
 
-    pub(crate) fn reset(
-        this: &T,
-        global_this: &JSGlobalObject,
-        callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        // reset() destroys and re-creates the brotli/zstd encoder state (or
-        // mutates the z_stream). Doing so while an async write is running on
-        // the threadpool would be a use-after-free / data race, so node throws
-        // a plain Error here rather than touching live state.
-        if this.write_in_progress().get() {
+    /// Calls back with the output and the number of bytes read, or with nothing if it takes writes after all.
+    fn write_all(
+        &self,
+        this_value: JsWrapper<'_, Self>,
+        cx: &mut JsScope<'_>,
+        input: PinnedBytes,
+        max_output_length: f64,
+        callback: JsLocal<'_>,
+    ) -> JsResult<bool> {
+        let global_this = cx.global();
+        let callback = validators::validate_function(global_this, "callback", callback.to_js())?;
+        let callback = callback.with_async_context_if_needed(global_this);
+        let max = (max_output_length as usize).min(LONG_OUTPUT_LEN);
+        let mut stream = self.borrow_idle_stream(global_this)?;
+        let quick_len = stream.context.quick_input_len();
+        if input.len() > stream.context.long_input_len()
+            || input.is_copy()
+            || !stream.can_do_all_work(&input, max)
+            || !stream.begin()
+        {
+            return Ok(false);
+        }
+        let mut write = PendingWriteAll::<Self> {
+            stream: ScopeGuard::into_inner(stream),
+            input,
+            max,
+            result: None,
+        };
+        if quick_len.is_some_and(|len| write.input.len() <= len)
+            && write.stream.can_do_all_work(&write.input, QUICK_OUTPUT_LEN)
+        {
+            write.work(QUICK_OUTPUT_LEN);
+        }
+        let thread = global_this.js_thread(global_this.bun_vm().root_context());
+        let js = (
+            StrongWrapper::new(this_value, global_this),
+            Strong::create(callback, global_this),
+        );
+        if write.result.is_some() {
+            write.stream.end_loan();
+            write.stream.context.free_state();
+            Job::<PendingWriteAll<Self>>::run_inline(&thread, write, js);
+        } else {
+            Job::<PendingWriteAll<Self>>::schedule(&thread, write, js);
+        }
+        Ok(true)
+    }
+
+    /// The output, or nothing if it takes writes. The handle keeps nothing of the call.
+    fn write_all_sync<'a>(
+        &self,
+        this_value: JsWrapper<'a, Self>,
+        heap: &JsHeap<'a>,
+        input: &[u8],
+        max_output_length: f64,
+    ) -> bindgen::Result<'a, Option<JsLocal<'a, BufferSource>>> {
+        // SAFETY: it is for a throw, which is returned at once, and for a write barrier.
+        let global_this = unsafe { heap.global() };
+        let max = (max_output_length as usize).min(ArrayBuffer::MAX_SIZE);
+        let mut stream = self.borrow_idle_stream(global_this)?;
+        if stream.has_begun {
+            return Ok(None);
+        }
+        Self::write_callback_set_cached(this_value.to_js(), global_this, JSValue::ZERO);
+        let mut out = match stream.context.is_encoder() {
+            true => OutputScratch::for_encoder(),
+            false => OutputScratch::for_decoder(input),
+        };
+        let mut result = None;
+        if stream.can_do_all_work(input, max) {
+            let likely = input.len().saturating_mul(32).max(LONG_OUTPUT_LEN);
+            let max = max.min(likely.max(stream.context.announced_len(input)));
+            stream.swap_memory();
+            result = stream.context.do_all_work(input, &mut out.0, max);
+            stream.swap_memory();
+        }
+        stream.context.free_state();
+        drop(stream);
+        if !matches!(result, Some(Ok(_))) || out.0.len() > max {
+            return Ok(None);
+        }
+        out.finish(
+            |out| heap.create_buffer(out),
+            |out| heap.create_buffer_from_box(out),
+        )
+        .map(Some)
+    }
+
+    fn reset(&self, this_value: JsWrapper<'_, Self>, cx: &mut JsScope<'_>) -> JsResult<()> {
+        let global_this = cx.global();
+        if self.closed().get() {
+            return Ok(());
+        }
+        let Some(mut stream) = self.stream().take() else {
+            // Node throws a plain `Error` here.
             return Err(
                 global_this.throw_value(global_this.create_error_instance(format_args!(
                     "Cannot reset zlib stream while a write is in progress"
                 ))),
             );
-        }
-        Self::reset_internal(this, global_this, callframe.this());
-        Ok(JSValue::UNDEFINED)
-    }
-
-    fn reset_internal(this: &T, global_this: &JSGlobalObject, this_value: JSValue) {
-        if this.closed().get() {
-            return;
-        }
-        let err = this.stream().with_mut(|s| s.reset());
-        if err.is_error() {
-            Self::emit_error(this, global_this, this_value, err);
-        }
-    }
-
-    pub(crate) fn close(
-        this: &T,
-        _global_this: &JSGlobalObject,
-        _callframe: &CallFrame,
-    ) -> JsResult<JSValue> {
-        Self::close_internal(this);
-        Ok(JSValue::UNDEFINED)
-    }
-
-    fn close_internal(this: &T) {
-        if this.write_in_progress().get() {
-            this.pending_close().set(true);
-            return;
-        }
-        this.pending_close().set(false);
-        this.closed().set(true);
-        this.this_value().with_mut(|v| v.deinit());
-        this.stream().with_mut(|s| s.close());
-    }
-
-    pub(crate) fn set_on_error(
-        _this: &T,
-        this_value: JSValue,
-        global_object: &JSGlobalObject,
-        value: JSValue,
-    ) {
-        if value.is_function() {
-            T::error_callback_set_cached(
-                this_value,
-                global_object,
-                value.with_async_context_if_needed(global_object),
-            );
-        }
-    }
-
-    pub(crate) fn get_on_error(
-        _this: &T,
-        this_value: JSValue,
-        _global: &JSGlobalObject,
-    ) -> JSValue {
-        T::error_callback_get_cached(this_value).unwrap_or(JSValue::UNDEFINED)
-    }
-
-    /// returns true if no error was detected/emitted
-    fn check_error(this: &T, global_this: &JSGlobalObject, this_value: JSValue) -> bool {
-        let err = this.stream().with_mut(|s| s.get_error_info());
-        if !err.is_error() {
-            return true;
-        }
-        Self::emit_error(this, global_this, this_value, err);
-        false
-    }
-
-    pub(crate) fn emit_error(
-        this: &T,
-        global_this: &JSGlobalObject,
-        this_value: JSValue,
-        err_: Error,
-    ) {
-        // R-2: `&T` over `Cell`/`JsCell`-backed fields — the onerror
-        // `run_callback` below runs user JS which can re-enter via a fresh
-        // `&T` from the wrapper's `m_ctx` (e.g. `write()` flips
-        // `write_in_progress` / `pending_*`). Interior mutability makes the
-        // re-entry sound and the post-callback reads observe the updated
-        // values without `noalias`-laundering.
-
-        // Clear write_in_progress *before* invoking the onerror callback.
-        // The callback may re-enter write(), which sets write_in_progress=true
-        // and schedules a WorkPool task. If we cleared the flag after the
-        // callback, we would clobber that state and closeInternal()/resetInternal()
-        // below could free the native zlib/brotli/zstd state while a task is
-        // still queued, leading to a use-after-free when the worker thread
-        // runs doWork().
-        this.write_in_progress().set(false);
-
-        let msg_bytes: &[u8] = if err_.msg.is_null() {
-            b""
-        } else {
-            // SAFETY: `err_.msg` is non-null (checked above) and points at a NUL-terminated
-            // C string (static literal or zlib/zstd-owned buffer valid for this call).
-            unsafe { bun_core::ffi::cstr(err_.msg) }.to_bytes()
         };
-        let msg_value = match bun_string_jsc::create_utf8_for_js(global_this, msg_bytes) {
-            Ok(v) => v,
-            Err(_) => return,
+        let result = stream.context.reset(stream.ahead.unseen());
+        stream.input_copy = InputCopy::default();
+        if result.is_ok() {
+            stream.forget_writes();
+        }
+        self.stream().set(Some(stream));
+        if let Err(err) = result {
+            self.emit_error(global_this, this_value.to_js(), &err);
+        }
+        Ok(())
+    }
+
+    fn close(&self) {
+        let stream = self.stream().take();
+        if stream.is_none() && !self.closed().get() {
+            self.pending_close().set(true);
+            return;
+        }
+        self.pending_close().set(false);
+        self.closed().set(true);
+        if let Some(mut stream) = stream {
+            stream.end_loan();
+        }
+    }
+
+    /// The callback can re-enter any member, so the stream has to be back in its cell.
+    fn emit_error(&self, global_this: &JSGlobalObject, this_value: JSValue, err_: &Error) {
+        let Ok(msg_value) = bun_string_jsc::create_utf8_for_js(global_this, err_.msg) else {
+            return;
         };
         let err_value: JSValue = JSValue::js_number(f64::from(err_.err));
-        let code_bytes: &[u8] = if err_.code.is_null() {
-            b""
-        } else {
-            // SAFETY: `err_.code` is non-null (checked above) and points at a NUL-terminated
-            // C string (static literal or zlib/zstd-owned buffer valid for this call).
-            unsafe { bun_core::ffi::cstr(err_.code) }.to_bytes()
-        };
-        let code_value = match bun_string_jsc::create_utf8_for_js(global_this, code_bytes) {
-            Ok(v) => v,
-            Err(_) => return,
+        let Ok(code_value) = bun_string_jsc::create_utf8_for_js(global_this, err_.code.to_bytes())
+        else {
+            return;
         };
 
         // The `zlib.ts` wrapper installs `onerror` right after construction,
         // but a handle driven directly has none; there is nobody to notify.
         // The pending close handling below still runs either way.
-        if let Some(callback) = T::error_callback_get_cached(this_value) {
-            // SAFETY: `bun_vm()` and `event_loop()` are non-null for a Bun-owned global.
+        if let Some(callback) = Self::error_callback_get_cached(this_value) {
             let vm = global_this.bun_vm();
-            vm.event_loop_ref().run_callback(
+            vm.event_loop().run_callback(
+                bun_event_loop::ContextId::NONE,
                 callback,
                 global_this,
                 this_value,
@@ -865,191 +1253,91 @@ impl<T: CompressionStreamImpl> CompressionStream<T> {
             );
         }
 
-        if this.pending_close().get() {
-            Self::close_internal(this);
+        if self.pending_close().get() {
+            self.close();
         }
     }
 }
 
-/// Expose the [`CompressionStream<T>`] mixin entry points as inherent
-/// associated fns on `T` so the per-class C-ABI thunks emitted by
-/// `generated_classes.rs` (which call `T::write(&mut *this, …)` etc.) resolve.
+/// Implements [`CompressionStreamImpl`] for a `Native*` struct by delegating to its fields.
+///
+/// All three `Native{Zlib,Brotli,Zstd}` structs have `stream`, `pending_close` and `closed`.
+///
+/// `$js` is the class's generated module, which has the accessors for its internal fields.
 #[macro_export]
 #[doc(hidden)]
-macro_rules! __compression_stream_mixin_reexports {
-    ($native:ty) => {
-        impl $native {
-            // R-2: `this: &Self` — see CompressionStreamImpl note above.
+macro_rules! __impl_compression_stream {
+    ($native:ident, $ctx:ty, $js:ident) => {
+        use $crate::generated_bindgen::node_zlib_binding::$js as js;
+
+        impl $crate::node::node_zlib_binding::CompressionStreamImpl for $native {
+            type Context = $ctx;
+
             #[inline]
-            pub fn write(
-                this: &Self,
-                global: &::bun_jsc::JSGlobalObject,
-                frame: &::bun_jsc::CallFrame,
-            ) -> ::bun_jsc::JsResult<::bun_jsc::JSValue> {
-                $crate::node::node_zlib_binding::CompressionStream::<Self>::write(
-                    this, global, frame,
-                )
+            fn stream(
+                &self,
+            ) -> &::core::cell::Cell<Option<Box<$crate::node::node_zlib_binding::Stream<$ctx>>>>
+            {
+                &self.stream
             }
             #[inline]
-            pub fn write_sync(
-                this: &Self,
-                global: &::bun_jsc::JSGlobalObject,
-                frame: &::bun_jsc::CallFrame,
-            ) -> ::bun_jsc::JsResult<::bun_jsc::JSValue> {
-                $crate::node::node_zlib_binding::CompressionStream::<Self>::write_sync(
-                    this, global, frame,
-                )
+            fn pending_close(&self) -> &::core::cell::Cell<bool> {
+                &self.pending_close
             }
             #[inline]
-            pub fn reset(
-                this: &Self,
-                global: &::bun_jsc::JSGlobalObject,
-                frame: &::bun_jsc::CallFrame,
-            ) -> ::bun_jsc::JsResult<::bun_jsc::JSValue> {
-                $crate::node::node_zlib_binding::CompressionStream::<Self>::reset(
-                    this, global, frame,
-                )
+            fn closed(&self) -> &::core::cell::Cell<bool> {
+                &self.closed
+            }
+
+            #[inline]
+            fn write_result_get_cached(
+                this_value: ::bun_jsc::JSValue,
+            ) -> Option<::bun_jsc::JSValue> {
+                js::write_result_get_cached(this_value)
             }
             #[inline]
-            pub fn close(
-                this: &Self,
-                global: &::bun_jsc::JSGlobalObject,
-                frame: &::bun_jsc::CallFrame,
-            ) -> ::bun_jsc::JsResult<::bun_jsc::JSValue> {
-                $crate::node::node_zlib_binding::CompressionStream::<Self>::close(
-                    this, global, frame,
-                )
+            fn write_callback_get_cached(
+                this_value: ::bun_jsc::JSValue,
+            ) -> Option<::bun_jsc::JSValue> {
+                js::write_callback_get_cached(this_value)
             }
             #[inline]
-            pub fn set_on_error(
-                this: &Self,
+            fn write_callback_set_cached(
+                this_value: ::bun_jsc::JSValue,
+                global: &::bun_jsc::JSGlobalObject,
+                cb: ::bun_jsc::JSValue,
+            ) {
+                js::write_callback_set_cached(this_value, global, cb)
+            }
+            #[inline]
+            fn error_callback_get_cached(
+                this_value: ::bun_jsc::JSValue,
+            ) -> Option<::bun_jsc::JSValue> {
+                js::error_callback_get_cached(this_value)
+            }
+            #[inline]
+            fn error_callback_set_cached(
+                this_value: ::bun_jsc::JSValue,
+                global: &::bun_jsc::JSGlobalObject,
+                cb: ::bun_jsc::JSValue,
+            ) {
+                js::error_callback_set_cached(this_value, global, cb)
+            }
+            #[inline]
+            fn pending_input_set_cached(
                 this_value: ::bun_jsc::JSValue,
                 global: &::bun_jsc::JSGlobalObject,
                 value: ::bun_jsc::JSValue,
             ) {
-                $crate::node::node_zlib_binding::CompressionStream::<Self>::set_on_error(
-                    this, this_value, global, value,
-                )
-            }
-            #[inline]
-            pub fn get_on_error(
-                this: &Self,
-                this_value: ::bun_jsc::JSValue,
-                global: &::bun_jsc::JSGlobalObject,
-            ) -> ::bun_jsc::JSValue {
-                $crate::node::node_zlib_binding::CompressionStream::<Self>::get_on_error(
-                    this, this_value, global,
-                )
-            }
-        }
-    };
-}
-
-// The per-class `JS*` codegen submodules collapse into the generic
-// `jsc::codegen::js::get_constructor::<T>` helper (see src/jsc/lib.rs `pub mod codegen`).
-#[inline]
-pub(crate) fn native_zlib(global: &JSGlobalObject) -> JSValue {
-    jsc::codegen::js::get_constructor::<crate::node::zlib::native_zlib::NativeZlib>(global)
-}
-#[inline]
-pub(crate) fn native_brotli(global: &JSGlobalObject) -> JSValue {
-    jsc::codegen::js::get_constructor::<crate::node::zlib::native_brotli::NativeBrotli>(global)
-}
-#[inline]
-pub(crate) fn native_zstd(global: &JSGlobalObject) -> JSValue {
-    jsc::codegen::js::get_constructor::<crate::node::zlib::native_zstd::NativeZstd>(global)
-}
-
-/// Implements [`CompressionContext`] for a `Context` type and
-/// [`CompressionStreamImpl`] for its owning `Native*` struct by delegating to
-/// the inherent methods / fields that already exist on each.
-///
-/// All three `Native{Zlib,Brotli,Zstd}` structs share the exact field layout
-/// (`global_this`, `stream`, `poll_ref`, `this_value`,
-/// `write_in_progress`, `pending_close`, `closed`, `task`,
-/// `ref_count`), so the macro can stamp the impls uniformly.
-///
-/// `$type_name` is the C++-side class name (matches `.classes.ts`); the macro
-/// emits a `pub mod js { … }` with the cached-property accessors
-/// (`writeCallback` / `errorCallback` / …) wired to the
-/// `${TypeName}Prototype__${prop}{Get,Set}CachedValue` extern symbols.
-#[macro_export]
-#[doc(hidden)]
-macro_rules! __impl_compression_stream {
-    ($native:ident, $ctx:ty, $type_name:literal) => {
-        impl ::bun_event_loop::Taskable for $native {
-            const TAG: ::bun_event_loop::TaskTag = ::bun_event_loop::task_tag::$native;
-            /// An async write whose completion will not run: unpin, unref, drop
-            /// the write's ref — no callbacks.
-            unsafe fn release_unrun(this: *mut Self) {
-                // SAFETY: fn contract — the stream the pool posted (write's ref held).
-                unsafe { $crate::node::node_zlib_binding::CompressionStream::<$native>::release_unrun(this) }
-            }
-        }
-
-        /// `T.js.*` — cached-property accessors emitted by
-        /// `generate-classes.ts` for the `values:` list in `zlib.classes.ts`.
-        #[allow(unused)]
-        pub(crate) mod js {
-            ::bun_jsc::codegen_cached_accessors!($type_name; writeCallback, errorCallback, pendingInput, pendingOutput, writeResult);
-        }
-
-        impl $crate::node::node_zlib_binding::CompressionContext for $ctx {
-            #[inline] fn set_buffers(&mut self, in_: Option<&[u8]>, out: Option<&mut [u8]>) { Self::set_buffers(self, in_, out) }
-            #[inline] fn set_flush(&mut self, flush: i32) { Self::set_flush(self, flush) }
-            #[inline] fn flush_value_is_valid(flush: u32) -> bool { Self::flush_value_is_valid(flush) }
-            #[inline] fn do_work(&mut self) { Self::do_work(self) }
-            #[inline] fn reset(&mut self) -> $crate::node::node_zlib_binding::Error { Self::reset(self) }
-            #[inline] fn close(&mut self) { Self::close(self) }
-            #[inline] fn get_error_info(&mut self) -> $crate::node::node_zlib_binding::Error { Self::get_error_info(self) }
-            #[inline] fn update_write_result(&mut self, avail_in: &mut u32, avail_out: &mut u32) { Self::update_write_result(self, avail_in, avail_out) }
-        }
-
-        impl $crate::node::node_zlib_binding::CompressionStreamImpl for $native {
-            type Stream = $ctx;
-
-            #[inline] fn global_this(&self) -> &::bun_jsc::JSGlobalObject { self.global_this.get() }
-            #[inline] fn ticket(&self) -> &::core::cell::Cell<Option<::bun_jsc::Ticket>> { &self.ticket }
-            #[inline] fn stream(&self) -> &::bun_jsc::JsCell<Self::Stream> { &self.stream }
-            #[inline] fn poll_ref(&self) -> &::bun_jsc::JsCell<$crate::node::node_zlib_binding::CountedKeepAlive> { &self.poll_ref }
-            #[inline] fn this_value(&self) -> &::bun_jsc::JsCell<::bun_jsc::StrongOptional> { &self.this_value }
-            #[inline] fn task(&self) -> &::bun_jsc::JsCell<::bun_jsc::WorkPoolTask> { &self.task }
-            #[inline] fn write_in_progress(&self) -> &::core::cell::Cell<bool> { &self.write_in_progress }
-            #[inline] fn pinned_buffers(&self) -> &::core::cell::Cell<u8> { &self.pinned_buffers }
-            #[inline] fn pending_close(&self) -> &::core::cell::Cell<bool> { &self.pending_close }
-            #[inline] fn closed(&self) -> &::core::cell::Cell<bool> { &self.closed }
-
-            #[inline]
-            unsafe fn from_task(task: *mut ::bun_jsc::WorkPoolTask) -> *mut Self {
-                // SAFETY: `task` points at the `task` field of a live `Self`;
-                // `from_field_ptr!`
-                // computes the byte offset via `offset_of!(Self, task)`.
-                unsafe { ::bun_core::from_field_ptr!(Self, task, task) }
-            }
-
-            #[inline] fn write_result_get_cached(this_value: ::bun_jsc::JSValue) -> Option<::bun_jsc::JSValue> {
-                js::write_result_get_cached(this_value)
-            }
-            #[inline] fn write_callback_get_cached(this_value: ::bun_jsc::JSValue) -> Option<::bun_jsc::JSValue> {
-                js::write_callback_get_cached(this_value)
-            }
-            #[inline] fn error_callback_get_cached(this_value: ::bun_jsc::JSValue) -> Option<::bun_jsc::JSValue> {
-                js::error_callback_get_cached(this_value)
-            }
-            #[inline] fn error_callback_set_cached(this_value: ::bun_jsc::JSValue, global: &::bun_jsc::JSGlobalObject, cb: ::bun_jsc::JSValue) {
-                js::error_callback_set_cached(this_value, global, cb)
-            }
-            #[inline] fn pending_input_set_cached(this_value: ::bun_jsc::JSValue, global: &::bun_jsc::JSGlobalObject, value: ::bun_jsc::JSValue) {
                 js::pending_input_set_cached(this_value, global, value)
             }
-            #[inline] fn pending_output_set_cached(this_value: ::bun_jsc::JSValue, global: &::bun_jsc::JSGlobalObject, value: ::bun_jsc::JSValue) {
+            #[inline]
+            fn pending_output_set_cached(
+                this_value: ::bun_jsc::JSValue,
+                global: &::bun_jsc::JSGlobalObject,
+                value: ::bun_jsc::JSValue,
+            ) {
                 js::pending_output_set_cached(this_value, global, value)
-            }
-            #[inline] fn pending_input_get_cached(this_value: ::bun_jsc::JSValue) -> Option<::bun_jsc::JSValue> {
-                js::pending_input_get_cached(this_value)
-            }
-            #[inline] fn pending_output_get_cached(this_value: ::bun_jsc::JSValue) -> Option<::bun_jsc::JSValue> {
-                js::pending_output_get_cached(this_value)
             }
         }
     };

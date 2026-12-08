@@ -1,0 +1,10 @@
+import { beforeEach, vi } from "bun:test";
+
+let hooks = 0;
+beforeEach(() => {
+  const hook = ++hooks;
+  vi.doMock("./price.cjs", () => {
+    console.log("the factory of hook", hook);
+    return { price: () => "price of hook " + hook };
+  });
+});

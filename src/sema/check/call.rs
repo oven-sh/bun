@@ -1834,18 +1834,10 @@ impl<'p, 's> Checker<'p, 's> {
         let resolved = self.resolved_to(file, call, sig, expects_return);
         if !is_chosen {
             // `resolvedSignature = result`, before the errors are reported.
-            let is_decorator = matches!(node, CallLike::Decorator(_));
-            let outer = match is_decorator {
-                true => self.replace_resolved_decorator(file, call, Some(resolved)),
-                false => None,
-            };
             self.push_resolved_meanwhile(file, call, resolved, true);
             let since = self.reported.len();
             self.report_call_resolution_errors(&s, signatures, head_message);
             self.pop_resolved_meanwhile();
-            if is_decorator {
-                self.replace_resolved_decorator(file, call, outer);
-            }
             // Another checker may be the one to report it.
             let reported = self.take_reported_from(since);
             // If `addDiagnostic` discarded them, the entry still records that

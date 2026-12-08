@@ -544,25 +544,20 @@ impl<'s> Checker<'_, 's> {
     }
 
     /// `checkDecorators`
-    fn check_decorators(
-        &mut self,
-        file: FileId,
-        owner: DecoratorOwner,
-        modifiers: Span<ModifierId>,
-    ) {
+    fn check_decorators(&mut self, file: FileId, modifiers: Span<ModifierId>) {
         for modifier in self.hir(file).modifier_list(modifiers) {
             if let ModifierKind::Decorator(e) = modifier.kind {
-                self.check_decorator_if_allowed(file, owner, e);
+                self.check_decorator_expression(file, e);
             }
         }
     }
 
     /// `checkDecorators` returns before it checks the decorators of a node that can't be decorated.
-    fn check_decorator_if_allowed(&mut self, file: FileId, owner: DecoratorOwner, e: ExprId) {
+    fn check_decorator_expression(&mut self, file: FileId, e: ExprId) {
         if self.bound(file).rejected_decorators.contains(&e) {
             self.never_check(file, self.start_of(file, e), self.end_of_expr(file, e));
         } else {
-            self.check_decorator(file, owner, e);
+            self.check_expression(file, e);
         }
     }
 
@@ -692,7 +687,7 @@ impl<'s> Checker<'_, 's> {
         }
         for &(owner, decorator) in hir.decorators.iter() {
             if owner == DecoratorOwner::Param(p) {
-                self.check_decorator_if_allowed(file, owner, decorator);
+                self.check_decorator_expression(file, decorator);
             }
         }
         self.check_type_node(file, node.ty);
@@ -1073,7 +1068,7 @@ impl<'s> Checker<'_, 's> {
     /// `checkClassLikeDeclaration`
     pub(super) fn check_class_like_declaration(&mut self, file: FileId, class: ClassId) {
         let decl = &self.hir(file)[class];
-        self.check_decorators(file, DecoratorOwner::Class(class), decl.modifiers);
+        self.check_decorators(file, decl.modifiers);
         self.check_collisions_for_declaration_name(file, class, decl.name);
         self.check_type_parameters(file, decl.type_params);
         let symbol = self.bound(file).class_symbol[class.idx()];
@@ -1209,7 +1204,7 @@ impl<'s> Checker<'_, 's> {
                 }
                 _ => {}
             }
-            self.check_decorators(file, DecoratorOwner::Member(m), member.modifiers);
+            self.check_decorators(file, member.modifiers);
             // `checkVariableLikeDeclaration`. The type of an index signature is the return type of
             // its signature, the same node.
             if member.kind != MemberKind::IndexSignature {

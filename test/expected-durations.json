@@ -51876,10 +51876,6 @@
     "default": 1500,
     "asan": 6000
   },
-  "cli/check/decorators-of-class-expressions-in-cycles.test.ts": {
-    "default": 1500,
-    "asan": 6000
-  },
   "cli/check/destructured-calls-in-cycles.test.ts": {
     "default": 1500,
     "asan": 6000

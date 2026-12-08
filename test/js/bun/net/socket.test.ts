@@ -1,4 +1,4 @@
-import type { Socket } from "bun";
+import type { Socket, TCPSocketListener } from "bun";
 import { connect, fileURLToPath, SocketHandler, spawn } from "bun";
 import {
   createSocketPair,
@@ -45,45 +45,37 @@ const refusedShape: ErrorShape = { name: "Error", code: "ECONNREFUSED", message:
 // so a concurrent `port: 0` listener can't be assigned the same port. `localAddress` makes the
 // holder bind() first. Linux can reuse a port that connect() picked as the local port of a later
 // connect(), and a connect to its own port succeeds.
-async function holdPort(hostname: string, localPort = 0) {
-  const sink = Bun.listen({ hostname, port: 0, socket: { data() {} } });
-  try {
-    const holder = await Bun.connect({
-      hostname,
-      port: sink.port,
-      localAddress: hostname,
-      localPort,
-      socket: { data() {} },
-    } as any);
-    return {
-      port: holder.localPort,
-      [Symbol.dispose]() {
-        holder.terminate();
-        sink.stop(true);
-      },
-    };
-  } catch (error) {
-    sink.stop(true);
-    throw error;
-  }
-}
-// On both addresses of "localhost".
+// It is held on both addresses of "localhost". The listeners at the other end share a number, so
+// that neither answers for a server that has it on the other address.
 async function refusedPort() {
   for (;;) {
-    const v4 = await holdPort("127.0.0.1");
+    using stack = new DisposableStack();
     try {
-      const v6 = await holdPort("::1", v4.port);
-      return {
-        port: v4.port,
-        [Symbol.dispose]() {
-          v4[Symbol.dispose]();
-          v6[Symbol.dispose]();
-        },
-      };
+      const sinks: TCPSocketListener[] = [];
+      for (const hostname of ["127.0.0.1", "::1"]) {
+        try {
+          sinks.push(stack.use(Bun.listen({ hostname, port: sinks[0]?.port ?? 0, socket: { data() {} } })));
+        } catch (error: any) {
+          // Anything else: there is no ::1.
+          if (error.code === "EADDRINUSE" || !sinks.length) throw error;
+        }
+      }
+      let localPort = 0;
+      for (const { hostname, port } of sinks) {
+        const holder = await Bun.connect({
+          hostname,
+          port,
+          localAddress: hostname,
+          localPort,
+          socket: { data() {} },
+        } as any);
+        stack.defer(() => holder.terminate());
+        localPort = holder.localPort;
+      }
+      const held = stack.move();
+      return { port: localPort, [Symbol.dispose]: () => held.dispose() };
     } catch (error: any) {
-      // Anything else: there is no ::1.
-      if (error.code !== "EADDRINUSE") return v4;
-      v4[Symbol.dispose]();
+      if (error.code !== "EADDRINUSE") throw error;
     }
   }
 }

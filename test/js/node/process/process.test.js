@@ -4378,3 +4378,15 @@ describe.concurrent("active resources", () => {
     expect(await run(script)).toEqual({ lines: ["FSReqCallback,FSReqPromise", "0"], exitCode: 0 });
   });
 });
+
+it.concurrent("rejections are reported behind the jobs of a callback that threw", async () => {
+  const source = `
+    process.on("uncaughtException", e => console.log("caught", e));
+    process.on("unhandledRejection", e => console.log("unhandled", e));
+    setTimeout(() => {
+      (async () => Promise.reject("a"))().catch(e => console.log("handled", e));
+      Promise.reject("b");
+      throw "c";
+    });`;
+  expect(await bunRun(["-e", source])).toSpawn("caught c\nhandled a\nunhandled b");
+});

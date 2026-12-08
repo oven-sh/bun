@@ -330,7 +330,7 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
                 .is_some_and(|program| program.allows_code_from_disk)
         });
         if reads_tsconfig {
-            t.configure_linker();
+            t.configure_from_tsconfig();
         }
     });
 
@@ -998,6 +998,7 @@ fn auto_tick_active(vm: &VirtualMachine) {
     vm.on_after_event_loop();
     // A listener can keep the loop alive.
     if vm.global().has_rejected_promises() {
+        let _entered = vm.event_loop().hold_checkpoints();
         let _ = vm.global().handle_rejected_promises();
     }
 }

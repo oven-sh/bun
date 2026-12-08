@@ -7,11 +7,11 @@ use bstr::BStr;
 use bun_core::{Global, Output, ZStr};
 use bun_lint_driver::cli::{Options, UsageError};
 use bun_lint_driver::{Environment, Outcome, Script, Stream, bunfig, git};
-use bun_options_types::context::set_shared_args;
 use bun_sys::{Fd, File};
 
 use super::check_command::working_directory;
 use super::command::{ContextData, Tag};
+use super::lint_js::Engines;
 use super::script_or_command::{arguments_before, directory_of_cwd, place_of_command};
 use bun_bunfig::Above;
 
@@ -68,6 +68,7 @@ fn bunfig_before(command: &[u8]) -> Option<&'static [u8]> {
 /// this after applying `--cwd`.
 pub(crate) fn read_bunfigs(
     ctx: &mut ContextData,
+    js_engine: &Engines,
     tag: Tag,
     command: &[u8],
     read: &mut dyn FnMut(&bun_ast::Expr, &[u8], bool) -> Result<Above, bunfig::BunfigError>,
@@ -89,7 +90,7 @@ pub(crate) fn read_bunfigs(
     if config_path.is_none() && above != Above::Unwanted {
         bun_bunfig::load_config_above_for_tool(tag, ctx, above, &mut read);
     }
-    set_shared_args(core::mem::take(&mut ctx.args).into());
+    js_engine.set_cli_args(core::mem::take(&mut ctx.args));
 }
 
 /// Applies `--disallow-code-generation-from-strings` from `bun`'s own flags, which precede `command`. It also covers
@@ -296,7 +297,7 @@ pub(crate) fn print(stdout: &[u8], stderr: &[u8], exit_code: u8) -> u8 {
 pub(crate) fn run_and_exit(
     command: &[u8],
     cwd: Option<&[u8]>,
-    run: impl FnOnce(&Environment) -> Outcome,
+    run: impl FnOnce(&Environment, &Engines) -> Outcome,
 ) -> ! {
     disallow_code_generation_before(command);
     super::short_run::expect_many_threads();
@@ -317,7 +318,7 @@ pub(crate) fn run_and_exit(
         run_git(command)
     };
     let command_line: Vec<&[u8]> = bun_core::argv().iter().skip(1).collect();
-    let js_engine = super::lint_js::Engines::default();
+    let js_engine = Engines::default();
     // `path.win32.resolve` needs it when a path is on a different drive than its base.
     bun_paths::fs::FileSystem::init(&working_directory());
     let environment = Environment {
@@ -341,7 +342,7 @@ pub(crate) fn run_and_exit(
         version: Global::package_json_version.as_bytes(),
         memory: super::lint_js::memory(),
     };
-    let outcome = run(&environment);
+    let outcome = run(&environment, &js_engine);
     // The report is the output. Everything else is printed separately.
     let exit_code = print(&outcome.stdout, &outcome.stderr, outcome.exit_code);
     js_engine.end_all();
@@ -358,8 +359,7 @@ impl LintCommand {
     pub(crate) fn exec(ctx: &mut ContextData, args: &[&ZStr]) -> ! {
         let args: Vec<&[u8]> = args.iter().map(|arg| arg.as_bytes()).collect();
         if HAS_TEST_RUNNER && let [b"--run-eslint-tests", rest @ ..] = &args[..] {
-            set_shared_args(Default::default());
-            run_and_exit(b"lint", None, |environment| Outcome {
+            run_and_exit(b"lint", None, |environment, _| Outcome {
                 exit_code: u8::from(!bun_lint_driver::for_tests::run_eslint_tests(
                     rest,
                     environment,
@@ -368,7 +368,7 @@ impl LintCommand {
             })
         }
         if HAS_TEST_RUNNER && let [b"--print-markdown-trees", rest @ ..] = &args[..] {
-            run_and_exit(b"lint", None, |_| {
+            run_and_exit(b"lint", None, |_, _| {
                 let trees = bun_lint_driver::for_tests::print_markdown_trees(rest);
                 Outcome {
                     exit_code: u8::from(trees.is_none()),
@@ -378,7 +378,7 @@ impl LintCommand {
             })
         }
         if HAS_TEST_RUNNER && let [b"--run-path-tests", rest @ ..] = &args[..] {
-            run_and_exit(b"lint", None, |_| {
+            run_and_exit(b"lint", None, |_, _| {
                 let answers = bun_lint_driver::for_tests::run_path_tests(rest);
                 Outcome {
                     exit_code: u8::from(answers.is_none()),
@@ -389,7 +389,7 @@ impl LintCommand {
         }
         let options = match Options::parse(&args) {
             Ok(options) => options,
-            Err(UsageError(message)) => run_and_exit(b"lint", None, |environment| {
+            Err(UsageError(message)) => run_and_exit(b"lint", None, |environment, _| {
                 bun_lint_driver::reject_command_line(&message, environment)
             }),
         };
@@ -397,12 +397,13 @@ impl LintCommand {
             crate::cli::command::tag_print_help(Tag::LintCommand, options.all);
             Global::exit(0);
         }
-        run_and_exit(b"lint", options.cwd.as_deref(), |environment| {
+        run_and_exit(b"lint", options.cwd.as_deref(), |environment, js_engine| {
             // `[fmt]` is for the rule that compares a file with `bun fmt`'s output. It's the same `[fmt]` that
             // `bun fmt` would read.
             let (mut defaults, mut bun_format_defaults) = (None, None);
             read_bunfigs(
                 ctx,
+                js_engine,
                 Tag::LintCommand,
                 b"lint",
                 &mut |file, path, is_named| {

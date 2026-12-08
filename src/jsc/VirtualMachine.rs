@@ -99,12 +99,14 @@ pub struct EntryPointResult {
 pub struct InitOptions {
     /// The CLI's `api.TransformOptions`, for `Transpiler::init`.
     pub transform_options: bun_options_types::schema::api::TransformOptions,
+    /// `BundleOptions::cli_args`
+    pub cli_args: Option<std::sync::Arc<bun_options_types::schema::api::TransformOptions>>,
     /// Consumed by `RuntimeHooks::init_runtime_state` → `configureDebugger`.
     pub debugger: bun_options_types::context::Debugger,
     /// Used instead of `bun_dotenv::instance()`. Outlives the VM.
     pub env_loader: Option<NonNull<bun_dotenv::Loader>>,
     pub graph: Option<&'static bun_standalone_graph::Graph>,
-    /// `--install=...`; the resolver needs it before `configure_linker()` caches package.json.
+    /// `--install=...`; the resolver needs it before `configure_from_tsconfig()` caches package.json.
     pub global_cache: bun_options_types::global_cache::GlobalCache,
     pub smol: bool,
     pub eval_mode: bool,
@@ -137,6 +139,7 @@ impl Default for InitOptions {
     fn default() -> Self {
         Self {
             transform_options: Default::default(),
+            cli_args: None,
             debugger: Default::default(),
             env_loader: None,
             graph: None,
@@ -3304,6 +3307,7 @@ impl VirtualMachine {
         let console = crate::console_object::ConsoleObject::new(
             bun_core::Output::raw_error_writer(),
             bun_core::Output::raw_writer(),
+            (opts.cli_args.as_deref().unwrap_or(&opts.transform_options)).console_depth,
         );
 
         let context_id = opts
@@ -3470,11 +3474,10 @@ impl VirtualMachine {
         vm.reach_milestone(Milestone::NodeStart);
         if opts.is_main_thread {
             MAIN_THREAD_VM.store(this.as_ptr(), core::sync::atomic::Ordering::Release);
-            let args = &vm.transpiler.get().options.transform_options;
-            bun_options_types::context::set_shared_args(std::sync::Arc::clone(args));
         }
 
         vm.transpiler.with_mut(|t| {
+            t.options.cli_args = opts.cli_args.take();
             t.options.emit_dce_annotations = false;
             t.options.global_cache = opts.global_cache;
             t.resolver.opts.global_cache = opts.global_cache;
@@ -3859,7 +3862,11 @@ impl VirtualMachine {
         if let MainEntryPoint::Node(main) = self.main_entry_point.get() {
             let global = self.global();
             self.has_loaded.set(true);
-            let promise = match jsc::from_js_host_call(global, || Bun__runNodeMain(global, main)) {
+            let result = jsc::from_js_host_call(global, || {
+                let _entered = self.event_loop().hold_checkpoints();
+                Bun__runNodeMain(global, main)
+            });
+            let promise = match result {
                 Ok(result) => match result.as_promise() {
                     // SAFETY: a live cell, which the pending promise keeps alive from here on.
                     Some(of_module) => unsafe { &*core::ptr::from_ref(of_module) },
@@ -3900,14 +3907,19 @@ impl VirtualMachine {
                 self.has_loaded.set(true);
             }
             let promise = jsc::from_js_host_call_generic(global, || {
+                let _entered = matches!(builtin, BuiltinEntryPoint::NodeWorker)
+                    .then(|| self.event_loop().hold_checkpoints());
                 Bun__loadBuiltinEntryPoint(global, builtin)
             })?
             .ok_or(crate::CrateError::JSError)?;
             if matches!(builtin, BuiltinEntryPoint::NodeWorker) {
                 // The Worker reports it. Rejected already: a script threw.
                 promise.set_handled();
-                (self.entry_point_result.evaluated_as_cjs)
-                    .set(promise.status() == crate::js_promise::Status::Rejected);
+                let threw = promise.status() == crate::js_promise::Status::Rejected;
+                self.entry_point_result.evaluated_as_cjs.set(threw);
+                if threw {
+                    self.drain_microtasks();
+                }
             }
             promise
         } else if self.main_entry_point.get() != MainEntryPoint::File
@@ -4175,6 +4187,7 @@ impl RuntimeSourceMapHandler<'_> {
 #[derive(Default)]
 pub struct Options {
     pub args: bun_options_types::schema::api::TransformOptions,
+    pub cli_args: Option<std::sync::Arc<bun_options_types::schema::api::TransformOptions>>,
     // BORROW_PARAM (`&'a mut bun_dotenv::Loader`) — caller-owned; the loader
     // outlives the VM, so the inner lifetime is erased to `'static`.
     pub env_loader: Option<NonNull<bun_dotenv::Loader>>,
@@ -5128,6 +5141,7 @@ impl VirtualMachine {
     ) -> crate::CrateResult<&'static VirtualMachine> {
         let init_opts = InitOptions {
             transform_options: opts.args,
+            cli_args: opts.cli_args,
             graph: opts.graph,
             env_loader: opts.env_loader,
             smol: opts.smol,
@@ -5156,7 +5170,7 @@ impl VirtualMachine {
             // Without it `/$bunfs/...` specifiers resolve against the real filesystem.
             t.resolver.standalone_module_graph = opts.graph.map(|graph| graph as _);
             if opts.graph.is_none() {
-                t.configure_linker();
+                t.configure_from_tsconfig();
             }
         });
         Ok(vm)

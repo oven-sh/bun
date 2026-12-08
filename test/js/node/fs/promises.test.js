@@ -1,4 +1,5 @@
-import { bunEnv, bunExe, tempDir, tempDirWithFiles } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir, tempDirWithFiles } from "harness";
+import { mkfifo } from "mkfifo";
 import { join } from "path";
 const assert = require("assert");
 const os = require("os");
@@ -583,4 +584,120 @@ describe("AbortSignal rejections use node's AbortError shape", () => {
     const writeErr = await new Promise(resolve => fs.writeFile(join(String(dir), "o.txt"), "x", { signal }, resolve));
     expectNodeAbortError(writeErr, signal.reason);
   });
+});
+
+describe("a call that takes a FileHandle", () => {
+  it("does not let it be collected", async () => {
+    using dir = tempDir("fs-promises-handle-held", {});
+    const { promise: gate, resolve: openGate } = Promise.withResolvers();
+    const start = async index => {
+      const handle = await open(join(String(dir), "file" + index), "w");
+      async function* chunks() {
+        await gate;
+        yield "chunk";
+      }
+      return { weak: new WeakRef(handle), call: fsPromises.writeFile(handle, chunks()) };
+    };
+    const started = await Promise.all(Array.from({ length: 20 }, (_, index) => start(index)));
+    for (let turn = 0; turn < 3; turn++) {
+      await new Promise(resolve => setImmediate(resolve));
+      Bun.gc(true);
+    }
+    const handles = started.map(({ weak }) => weak.deref());
+    openGate();
+    const results = await Promise.allSettled(started.map(({ call }) => call));
+    await Promise.all(handles.map(handle => handle?.close()));
+    expect(handles.filter(Boolean).length).toBe(20);
+    expect(results.filter(({ status }) => status === "rejected")).toEqual([]);
+  });
+
+  // Each call waits for the other end of a FIFO.
+  const data = Buffer.alloc(1024 * 1024, "x");
+  it.skipIf(isWindows).each([
+    ["readFile", "r", []],
+    ["writeFile", "w", [data]],
+    ["appendFile", "w", [data]],
+  ])("does not let it be collected: %s of a FIFO", async (name, flags, args) => {
+    using dir = tempDir("fs-promises-handle-fifo", {});
+    const path = join(String(dir), "fifo");
+    mkfifo(path);
+    // Non-blocking, so that draining it ends once the call settles, even if it fails early.
+    const otherEnd = fs.openSync(path, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+    let otherEndIsOpen = true;
+    let handle;
+    let result;
+    let drained = 0;
+    try {
+      const start = async () => {
+        const handle = await open(path, flags);
+        return { weak: new WeakRef(handle), call: fsPromises[name](handle, ...args) };
+      };
+      const { weak, call } = await start();
+      let settled = false;
+      const outcome = Promise.allSettled([call]).finally(() => {
+        settled = true;
+      });
+      for (let turn = 0; turn < 3; turn++) {
+        await new Promise(resolve => setImmediate(resolve));
+        Bun.gc(true);
+      }
+      handle = weak.deref();
+
+      if (name === "readFile") {
+        fs.writeSync(otherEnd, "x");
+        fs.closeSync(otherEnd);
+        otherEndIsOpen = false;
+      } else {
+        const buffer = Buffer.alloc(64 * 1024);
+        while (true) {
+          const last = settled;
+          try {
+            drained += fs.readSync(otherEnd, buffer);
+          } catch (error) {
+            if (error.code !== "EAGAIN") throw error;
+            // Nothing left to read, and the call had already settled.
+            if (last) break;
+            await new Promise(resolve => setImmediate(resolve));
+          }
+        }
+      }
+      [result] = await outcome;
+    } finally {
+      if (otherEndIsOpen) fs.closeSync(otherEnd);
+      await handle?.close();
+    }
+    expect(handle).toBeDefined();
+    expect(result).toEqual({
+      status: "fulfilled",
+      value: name === "readFile" ? Buffer.from("x") : undefined,
+    });
+    expect(drained).toBe(name === "readFile" ? 0 : data.length);
+  });
+
+  it("does not make close() wait for it", async () => {
+    using dir = tempDir("fs-promises-handle-closed", {});
+    const path = join(String(dir), "file");
+    const handle = await open(path, "w");
+    // The write goes to a duplicate of the descriptor.
+    async function* chunks() {
+      try {
+        yield "chunk";
+      } finally {
+        await handle.close();
+      }
+    }
+    await fsPromises.writeFile(handle, chunks());
+    expect(handle.fd).toBe(-1);
+    expect(fs.readFileSync(path, "utf8")).toBe("chunk");
+  });
+});
+
+it.each([
+  ["URL", Bun.pathToFileURL],
+  ["Buffer", path => Buffer.from(path)],
+])("appendFile() appends an iterable to a path given as a %s", async (_, convert) => {
+  using dir = tempDir("append-iterable", { "file.txt": "0123" });
+  const path = join(String(dir), "file.txt");
+  await fs.promises.appendFile(convert(path), ["a", "b"]);
+  expect(fs.readFileSync(path, "utf8")).toBe("0123ab");
 });

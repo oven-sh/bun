@@ -27,7 +27,8 @@ use bun_jsc::{
     ZigStackFramePosition, ZigStackTrace,
 };
 use bun_uws::{self as uws, AnyResponse, Request};
-use bun_uws_sys::body_reader_mixin::{BodyReaderHandler, BodyResponse};
+use bun_uws_sys::body_reader_mixin::BodyReaderHandler;
+use bun_uws_sys::response::Response;
 
 use super::source_map_store::{self, GetResult, Key as SourceMapKey};
 use super::{CLIENT_PREFIX, DevServer};
@@ -46,7 +47,11 @@ impl BodyReaderHandler for ErrorReportRequest {
 }
 
 impl ErrorReportRequest {
-    pub(crate) fn run<R: BodyResponse>(dev: &mut DevServer, _req: &mut Request, resp: &mut R) {
+    pub(crate) fn run<const SSL: bool>(
+        dev: &mut DevServer,
+        _req: &Request,
+        resp: &mut Response<SSL>,
+    ) {
         let dev = PendingRequest::new(bun_ptr::BackRef::new(dev));
         uws::BodyReaderMixin::read_body(ErrorReportRequest { dev }, resp);
     }

@@ -5795,6 +5795,14 @@ JSC::EncodedJSValue JSC__JSValue__toError_(JSC::EncodedJSValue JSValue0)
 
 #pragma mark - JSC::VM
 
+// The collector scans its own frames. Their unwritten words, such as the home space of Windows x64, hold what earlier calls left there.
+static NEVER_INLINE void clearUnusedStack()
+{
+    volatile uintptr_t words[1024];
+    for (auto& word : words)
+        word = 0;
+}
+
 size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
 {
     JSC::JSLockHolder lock(vm);
@@ -5815,6 +5823,7 @@ size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
         vm->heap.completeAllJITPlans();
         vm->heap.deleteAllUnlinkedCodeBlocks(JSC::PreventCollectionAndDeleteAllCode);
         SetForScope isForcingCollection(WebCore::clientData(*vm)->isForcingCollection, true);
+        clearUnusedStack();
         vm->heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
 #if IS_MALLOC_DEBUGGING_ENABLED && OS(DARWIN)
         malloc_zone_pressure_relief(nullptr, 0);

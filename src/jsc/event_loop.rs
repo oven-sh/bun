@@ -366,6 +366,15 @@ impl EventLoop {
         self.owes_checkpoint.set(true);
     }
 
+    /// [`Self::enter_scope_without_checkpoint`] that leaves a deferred checkpoint deferred.
+    #[inline]
+    pub fn hold_checkpoints(&self) -> EventLoopEnterNoCheckpointGuard<'_> {
+        let defers_checkpoint = self.defers_checkpoint.get();
+        let entered = self.enter_scope_without_checkpoint();
+        self.defers_checkpoint.set(defers_checkpoint);
+        entered
+    }
+
     pub fn defers_checkpoint(&self) -> bool {
         self.defers_checkpoint.get()
     }
@@ -490,7 +499,12 @@ impl EventLoop {
     ) -> Result<bool, Stopped> {
         jsc_vm.release_weak_refs();
 
-        match JSC__JSGlobalObject__drainMicrotasks(global_object) {
+        let drained = {
+            // `bun test` and `maybe_drain_microtasks` get here with a count of zero.
+            let _entered = self.enter_scope_without_checkpoint();
+            JSC__JSGlobalObject__drainMicrotasks(global_object)
+        };
+        match drained {
             drain_result::SUCCESS => self.defers_checkpoint.set(false),
             drain_result::INTERRUPTED => return Ok(false),
             drain_result::STOPPED => return Err(Stopped),
@@ -835,9 +849,7 @@ impl EventLoop {
         jsc::mark_binding();
         debug_assert!(self.is_at_top_level());
         crate::top_scope!(scope, self.global_ref());
-        let defers_checkpoint = self.defers_checkpoint.get();
-        let _entered = self.enter_scope_without_checkpoint();
-        self.defers_checkpoint.set(defers_checkpoint);
+        let _entered = self.hold_checkpoints();
         // `Err(Stopped)`: a fold or checkpoint met the VM's termination; the turn is over.
         let _ = self.tick_turn(&mut scope);
     }

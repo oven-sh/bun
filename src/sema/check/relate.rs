@@ -5365,21 +5365,41 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let identity = self.recursion_identity_as(t, data);
         let bit = identity_bit(identity);
-        let mut count = 0;
-        let mut last = None;
+        let mut matching: SmallVec<[TypeId; 16]> = SmallVec::new();
         for (i, &(on_stack, _)) in stack.iter().enumerate() {
             if known.get(i).is_some_and(|known| known.may_match & bit == 0) {
                 continue;
             }
             if self.has_matching_recursion_identity(on_stack, identity) {
-                if last.is_none_or(|last| self.is_at_least_as_new(on_stack, last, identity, stacks)) {
-                    count += 1;
-                    if count >= max_depth {
-                        return true;
-                    }
-                }
-                last = Some(on_stack);
+                matching.push(on_stack);
             }
+        }
+        self.has_as_many_newer(&matching, identity, stacks, max_depth)
+    }
+
+    /// The count of `isDeeplyNestedType`. `matching` has the entries of a stack with `identity`, in the order of the
+    /// stack. True if `max_depth` of them are each at least as new as the one before. No two are ordered once too few
+    /// are left for that.
+    fn has_as_many_newer(
+        &self,
+        matching: &[TypeId],
+        identity: RecursionId,
+        stacks: [&[(TypeId, u32)]; 2],
+        max_depth: usize,
+    ) -> bool {
+        let mut count = 0;
+        let mut last = None;
+        for (i, &on_stack) in matching.iter().enumerate() {
+            if count + matching.len() - i < max_depth {
+                return false;
+            }
+            if last.is_none_or(|last| self.is_at_least_as_new(on_stack, last, identity, stacks)) {
+                count += 1;
+                if count >= max_depth {
+                    return true;
+                }
+            }
+            last = Some(on_stack);
         }
         false
     }
@@ -5435,15 +5455,18 @@ impl<'p, 's> Checker<'p, 's> {
             let file = match self.data(before) {
                 TypeData::Ref { target, .. } => {
                     let declared = self.p.declared_types.get(&self.task, target);
-                    declared.is_some_and(|it| it.0 == before).then_some(target.file)
+                    declared
+                        .is_some_and(|it| it.0 == before)
+                        .then_some(target.file)
                 }
                 &TypeData::Anon {
                     origin: Origin::TypeLiteral(file, _),
                     mapper,
                 } => is_identity(mapper).then_some(file),
-                TypeData::Fns { decls, mapper } => {
-                    decls.first().filter(|_| is_identity(*mapper)).map(|it| it.0)
-                }
+                TypeData::Fns { decls, mapper } => decls
+                    .first()
+                    .filter(|_| is_identity(*mapper))
+                    .map(|it| it.0),
                 _ => None,
             };
             file.is_some_and(|file| self.reports_semantic_errors(file))
@@ -5542,8 +5565,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let identity = self.current_recursion_identity(t, cached_value);
         let bit = identity_bit(identity);
-        let mut count = 0;
-        let mut last = None;
+        let mut matching: SmallVec<[TypeId; 16]> = SmallVec::new();
         for (&(on_stack, _), known) in stack.iter().zip(identities.iter()) {
             if known.may_match & bit == 0 {
                 continue;
@@ -5556,16 +5578,10 @@ impl<'p, 's> Checker<'p, 's> {
                     && self.current_recursion_identity(on_stack, cached_value) == identity
             };
             if matches {
-                if last.is_none_or(|last| self.is_at_least_as_new(on_stack, last, identity, stacks)) {
-                    count += 1;
-                    if count >= max_depth {
-                        return true;
-                    }
-                }
-                last = Some(on_stack);
+                matching.push(on_stack);
             }
         }
-        false
+        self.has_as_many_newer(&matching, identity, stacks, max_depth)
     }
 
     /// See `OnStack::may_match`.

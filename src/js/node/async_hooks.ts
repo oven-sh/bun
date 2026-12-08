@@ -109,8 +109,9 @@ let isTrackingEnabled = false;
 let hasConstructorRun = false;
 
 function constructorRunsForFirstTime() {
+  if (!IS_COMPILED_AHEAD_OF_TIME) setAsyncHooksEnabled(true);
+  else if (!isTrackingEnabled) setAsyncHooksEnabled(false);
   hasConstructorRun = true;
-  if (!isTrackingEnabled) setAsyncHooksEnabled(false);
 }
 
 function set(frame: Frame | undefined) {
@@ -239,8 +240,7 @@ class AsyncLocalStorage<T = any> {
         this.#name = `${name}`;
       }
     }
-    if (!IS_COMPILED_AHEAD_OF_TIME) setAsyncHooksEnabled(true);
-    else if (!hasConstructorRun) constructorRunsForFirstTime();
+    if (!hasConstructorRun) constructorRunsForFirstTime();
 
     // In debug mode assign every AsyncLocalStorage a unique ID
     if (IS_BUN_DEVELOPMENT) {
@@ -402,8 +402,7 @@ class AsyncResource {
     if (!Number.isSafeInteger(triggerAsyncId) || triggerAsyncId < -1) {
       throw $ERR_INVALID_ASYNC_ID("triggerAsyncId", triggerAsyncId);
     }
-    if (!IS_COMPILED_AHEAD_OF_TIME) setAsyncHooksEnabled(true);
-    else if (!hasConstructorRun) constructorRunsForFirstTime();
+    if (!hasConstructorRun) constructorRunsForFirstTime();
     this.#snapshot = get();
     const asyncId = (this.#asyncId = newAsyncId());
     this.#triggerAsyncId = triggerAsyncId;

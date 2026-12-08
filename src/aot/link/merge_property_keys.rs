@@ -73,6 +73,7 @@ fn unite_runs(runs: &[Vec<PropertyKey>], in_parallel: InParallel<'_>) -> Vec<Pro
     parts.concat()
 }
 
+#[optimize(speed)]
 fn merge_key_lists(
     lists: &[&[PropertyKey]],
     ids: &[TableIds],

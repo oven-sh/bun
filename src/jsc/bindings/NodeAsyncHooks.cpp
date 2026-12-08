@@ -237,7 +237,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__emitAsyncHooksEvent(
     return JSValue::encode(emitAsyncHooksEventSlow(defaultGlobalObject(globalObject), static_cast<AsyncHooksEvent>(event), JSValue::decode(value), JSValue::decode(second)));
 }
 
-// True: this is called when AsyncLocalStorage or AsyncResource is constructed; in an executable that was compiled ahead of time, when a frame is put in place for the first time.
+// True: this is called when the first AsyncLocalStorage or AsyncResource is constructed; in an executable that was compiled ahead of time, when a frame is put in place for the first time.
 // False: only in such an executable, when one of the two is constructed for the first time.
 JSC_DEFINE_HOST_FUNCTION(jsSetAsyncHooksEnabled, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {

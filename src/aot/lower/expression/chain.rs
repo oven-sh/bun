@@ -11,6 +11,7 @@ pub(in crate::lower) enum ShortCircuit {
 }
 
 impl FileLowering<'_, '_, '_, '_> {
+    #[optimize(speed)]
     pub(in crate::lower) fn is_chain_root(&self, expression: ExprId) -> bool {
         let hir = self.hir;
         let chain = match hir[expression].kind {

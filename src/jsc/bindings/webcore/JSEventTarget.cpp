@@ -196,8 +196,11 @@ static inline JSC::EncodedJSValue jsEventTargetPrototypeFunction_removeEventList
     auto type = convert<IDLAtomStringAdaptor<IDLDOMString>>(*lexicalGlobalObject, argument0.value());
     RETURN_IF_EXCEPTION(throwScope, {});
     EnsureStillAliveScope argument1 = callFrame->uncheckedArgument(1);
-    auto listener = convert<IDLNullable<IDLEventListener<JSEventListener>>>(*lexicalGlobalObject, argument1.value(), *castedThis, [&](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { Bun::ERR::INVALID_ARG_INSTANCE(scope, &lexicalGlobalObject, "listener"_s, "EventListener"_s, argument1.value()); });
-    RETURN_IF_EXCEPTION(throwScope, {});
+    RefPtr<JSEventListener> listener;
+    if (auto* function = argument1.value().getObject()) [[likely]]
+        listener = JSEventListener::createForComparison(*function, currentWorld(*lexicalGlobalObject));
+    else if (!argument1.value().isUndefinedOrNull())
+        return Bun::ERR::INVALID_ARG_INSTANCE(throwScope, lexicalGlobalObject, "listener"_s, "EventListener"_s, argument1.value());
     EnsureStillAliveScope argument2 = callFrame->argument(2);
     auto options = argument2.value().isUndefined() ? false : convert<IDLUnion<IDLDictionary<EventListenerOptions>, IDLBoolean>>(*lexicalGlobalObject, argument2.value());
     RETURN_IF_EXCEPTION(throwScope, {});

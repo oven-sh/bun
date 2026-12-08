@@ -68,6 +68,7 @@ impl Walker<'_, '_> {
         self.push_function_code(function, context);
     }
 
+    #[optimize(speed)]
     pub(super) fn push_function_code(&mut self, function: FnId, context: Context) {
         let hir = self.hir;
         for parameter in hir[function].params.iter() {

@@ -560,6 +560,7 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
         self.fragment.strings.intern(bytes)
     }
 
+    #[optimize(speed)]
     pub(crate) fn intern_atom(&mut self, atom: Atom) -> StringId {
         debug_assert!(atom != Atom::NONE, "a name was expected");
         if let Some(&id) = self.task.atoms.get(&atom) {
@@ -595,6 +596,7 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
             .intern(PropertyKey::from_text(text))
     }
 
+    #[optimize(speed)]
     pub(crate) fn atom_key(&mut self, atom: Atom) -> PropertyKeyId {
         if let Some(&key) = self.task.atom_keys.get(&atom) {
             return key;

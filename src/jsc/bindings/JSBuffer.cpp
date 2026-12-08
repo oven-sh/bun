@@ -1566,11 +1566,15 @@ static JSC::EncodedJSValue jsBufferPrototypeFunction_fillBody(JSC::JSGlobalObjec
     // even if valueOf detached or resized the buffer.
     size_t limit = castedThis->byteLength();
     bool hasOwnLength = false;
-    if (castedThis->structure() != defaultGlobalObject(lexicalGlobalObject)->JSBufferSubclassStructure()) [[unlikely]] {
+    if (castedThis->structure()->maxOffset() != invalidOffset) [[unlikely]] {
         if (JSValue length = castedThis->getDirect(vm, vm.propertyNames->length); length && length.isUInt32()) {
             limit = length.asUInt32();
             hasOwnLength = true;
         }
+    } else if (value.isInt32() && callFrame->argumentCount() == 1 && limit) {
+        // Nothing is coerced here, so `limit` is still the length.
+        memset(castedThis->typedVector(), static_cast<uint8_t>(value.asInt32()), limit);
+        return JSValue::encode(castedThis);
     }
     size_t offset = 0;
     size_t end = limit;

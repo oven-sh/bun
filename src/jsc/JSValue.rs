@@ -1788,7 +1788,7 @@ impl FromAny for &[u8] {
 }
 impl FromAny for Box<[bun_core::String]> {
     fn into_js_value(self, global: &JSGlobalObject) -> JsResult<JSValue> {
-        bun_string_jsc::to_js_array(global, &self)
+        JSValue::create_array_from_iter(global, self.into_iter(), |text| text.into_js(global))
     }
 }
 

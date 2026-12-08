@@ -69,6 +69,7 @@ pub(in crate::lower) struct CallOptions<'t> {
 }
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
+    #[optimize(speed)]
     pub(crate) fn lower_arguments(&mut self, arguments: IdList<ExprId>) -> Arguments {
         let hir = self.file.hir;
         let mut has_spread = false;

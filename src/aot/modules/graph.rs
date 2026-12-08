@@ -273,6 +273,7 @@ impl ModuleGraph {
         answer.expect("no live import site at this node")
     }
 
+    #[optimize(speed)]
     pub fn find_site_answer(&self, file: FileId, site: ImportSiteKind) -> Option<SiteAnswer<'_>> {
         let row = self.find_row(file)?;
         let sites = &row.sites;
@@ -288,6 +289,7 @@ impl ModuleGraph {
         })
     }
 
+    #[optimize(speed)]
     pub fn import_binding(&self, file: FileId, symbol: SymbolId) -> ImportBinding {
         let imports = &self.row(file).imports;
         let (Some(first), Some(last)) = (imports.first(), imports.last()) else {
@@ -302,6 +304,7 @@ impl ModuleGraph {
         }
     }
 
+    #[optimize(speed)]
     pub fn member_binding(&self, file: FileId, member: ExprId) -> Option<ImportBinding> {
         let row = self.row(file);
         let members = &row.members;
@@ -328,6 +331,7 @@ impl ModuleGraph {
         Some(accessed[index].1.module)
     }
 
+    #[optimize(speed)]
     pub(super) fn find_stored_site(&self, file: FileId, key: SiteKey) -> Option<StoredSite> {
         find(&self.find_row(file)?.evaluating_sites, key)
     }
@@ -1035,6 +1039,7 @@ impl ModuleGraph {
         Some(&self.rows[index as usize])
     }
 
+    #[optimize(speed)]
     pub(super) fn row(&self, file: FileId) -> &FileRow {
         self.find_row(file).expect("a file without a module record")
     }

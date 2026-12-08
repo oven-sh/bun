@@ -853,6 +853,7 @@ const runsAsNode = new Set([
   "test-runner/test-output-timeout-in-before-each.mjs",
   "test-runner/test-run-watch-different-cwd-dependency.mjs",
   "test-runner/test-run-watch-different-cwd-rename.mjs",
+  "wasi/test-wasi-worker-terminate.js",
 ]);
 
 /**

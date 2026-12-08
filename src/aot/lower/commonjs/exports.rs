@@ -977,6 +977,7 @@ pub(in crate::lower) fn lower_export_reference(
     })
 }
 
+#[optimize(speed)]
 fn find_plain_store(
     file: &FileLowering<'_, '_, '_, '_>,
     expression: ExprId,

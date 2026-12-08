@@ -14,6 +14,9 @@ import type { Dependency, DirectBuild } from "../source.ts";
 
 const TINYCC_COMMIT = "05f0fafaa3be31e31d7b4b5c17dc60f62c991171";
 
+/** At -Os these make `cc()` 10 to 15% slower. The other sources are compiled for size, which halves them. */
+const hotSources = new Set(["tccpp.c", "tccelf.c", "x86_64-gen.c"]);
+
 export const tinycc: Dependency = {
   name: "tinycc",
   versionMacro: "TINYCC",
@@ -64,7 +67,7 @@ export const tinycc: Dependency = {
 
     const spec: DirectBuild = {
       kind: "direct",
-      sources,
+      sources: sources.map(path => (cfg.release && !hotSources.has(path) ? { path, cflags: ["-Os"] } : path)),
       defines,
       includes: [".", "include"],
       cflags: ["-fno-strict-aliasing"],
@@ -81,9 +84,6 @@ export const tinycc: Dependency = {
         output: "tccdefs_.h",
       },
     };
-
-    // Half the size of -O3. The code that TinyCC generates is the same.
-    if (cfg.release) spec.cflags!.push("-Os");
 
     // clang-cl is noisy about tinycc's old-C idioms.
     if (cfg.windows) spec.cflags!.push("-w");

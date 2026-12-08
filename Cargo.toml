@@ -591,5 +591,6 @@ opt-level = "z"
 opt-level = "z"
 
 # 3 MB smaller. Most of the time of `--aot` goes into the type checker and the engine, which keep their own levels.
+# The crate's hottest functions are marked `#[optimize(speed)]`.
 [profile.release.package.bun_aot]
 opt-level = "z"

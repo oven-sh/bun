@@ -4873,12 +4873,7 @@ pub(crate) mod ret {
                     }
                     Ok(array)
                 }
-                Readdir::Files(items) => {
-                    // Converted to a JS array, then every element is
-                    // deref'd and the slice freed (handled by the `FromAny
-                    // for Box<[bun_core::String]>` impl).
-                    JSValue::from_any(global_object, items)
-                }
+                Readdir::Files(items) => JSValue::from_any(global_object, items),
             }
         }
     }
@@ -9112,10 +9107,10 @@ impl MkdirCtx for () {}
 
 /// The entries of a directory in the order of `uv_fs_scandir`: sorted by name, except on Windows.
 struct Scandir {
-    /// Each with its NUL.
+    /// Each with its NUL, and then padding for `ScannedName::word`.
     names: Vec<u8>,
     entries: Vec<ScannedName>,
-    /// The low half of each is an index into `entries`.
+    /// Indices into `entries`.
     order: std::vec::IntoIter<u64>,
     error: Option<sys::Error>,
 }
@@ -9129,6 +9124,13 @@ struct ScannedName {
 impl ScannedName {
     fn of<'a>(&self, names: &'a [u8]) -> &'a [u8] {
         &names[self.start..][..self.len as usize]
+    }
+
+    /// The eight bytes at `offset`, big-endian, with zeros past the end of the name.
+    fn word(&self, names: &[u8], offset: u32) -> u64 {
+        let bytes = names[self.start + offset as usize..].first_chunk();
+        u64::from_be_bytes(*bytes.expect("padded"))
+            & !u64::MAX.unbounded_shr(8 * (self.len - offset))
     }
 }
 
@@ -9159,7 +9161,8 @@ impl Scandir {
             }
         };
         let mut order: Vec<u64> = (0..entries.len() as u64).collect();
-        if !cfg!(windows) {
+        if !cfg!(windows) && order.len() > 1 {
+            names.extend_from_slice(&[0; 7]);
             Self::sort(&mut order, &entries, &names, 0);
         }
         Self {
@@ -9170,32 +9173,37 @@ impl Scandir {
         }
     }
 
-    /// Sorts names that agree before `offset`, four bytes at a time: integers sort much faster than slices.
-    fn sort(order: &mut [u64], entries: &[ScannedName], names: &[u8], offset: usize) {
+    /// Sorts names that agree before `offset`. Integers sort much faster than slices, so each index gets the next bytes of its name in front.
+    fn sort(order: &mut [u64], entries: &[ScannedName], names: &[u8], mut offset: u32) {
+        let word = |index: u64, offset| entries[index as usize].word(names, offset);
+        let first = word(order[0], offset);
+        let differing = (order.iter()).fold(0, |bits, &index| bits | (word(index, offset) ^ first));
+        if differing != 0 {
+            offset += differing.leading_zeros() / 8;
+        }
+        let index_bits = (entries.len().ilog2() + 1).next_multiple_of(8);
+        let index_mask = (1 << index_bits) - 1;
         for key in order.iter_mut() {
-            let index = *key as u32;
-            let bytes = match entries[index as usize].of(names)[offset..] {
-                [a, b, c, d, ..] => [a, b, c, d],
-                [a, b, _] => [a, b, 0, 0],
-                [a, _] => [a, 0, 0, 0],
-                _ => [0; 4],
-            };
-            *key = u64::from(u32::from_be_bytes(bytes)) << 32 | u64::from(index);
+            *key |= word(*key, offset) & !index_mask;
         }
         order.sort_unstable();
-        for run in order.chunk_by_mut(|a, b| a >> 32 == b >> 32) {
-            let has_ended = (run[0] >> 32) as u8 == 0;
+        for run in order.chunk_by_mut(|a, b| (a ^ b) <= index_mask) {
+            let has_ended = (run[0] >> index_bits) as u8 == 0;
+            for key in run.iter_mut() {
+                *key &= index_mask;
+            }
             if run.len() > 1 && !has_ended {
-                Self::sort(run, entries, names, offset + 4);
+                Self::sort(run, entries, names, offset + (u64::BITS - index_bits) / 8);
             }
         }
     }
 
+    #[inline(always)]
     fn next(&mut self) -> Maybe<Option<ScandirEntry<'_>>> {
-        let Some(key) = self.order.next() else {
+        let Some(index) = self.order.next() else {
             return self.error.take().map_or(Ok(None), Err);
         };
-        let entry = &self.entries[key as u32 as usize];
+        let entry = &self.entries[index as usize];
         Ok(Some(ScandirEntry {
             name: ZStr::from_slice_with_nul(entry.of(&self.names)),
             kind: entry.kind,

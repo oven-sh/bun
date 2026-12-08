@@ -198,6 +198,7 @@ impl FileLowering<'_, '_, '_, '_> {
 }
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
+    #[optimize(speed)]
     pub(crate) fn find_expected_result(&mut self, call: ExprId) -> Option<ExpectedResultId> {
         self.file.find_expected_result(call)
     }

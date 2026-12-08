@@ -2116,6 +2116,9 @@ static std::optional<bool> specialObjectsDequalSlow(const DeepEqualsMode& mode, 
                 if (!sameLastIndex) {
                     return false;
                 }
+                if (!hasExtraOwnProperties(c1->structure()) && !hasExtraOwnProperties(c2->structure())) {
+                    return true;
+                }
                 break;
             }
             return true;
@@ -4678,9 +4681,12 @@ CPP_DECL JSC::EncodedJSValue JSC__JSValue__createEmptyArray(JSC::JSGlobalObject*
 }
 CPP_DECL void JSC__JSValue__putIndex(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, uint32_t arg2, JSC::EncodedJSValue JSValue3)
 {
-    JSC::JSValue value = JSC::JSValue::decode(JSValue0);
-    JSC::JSValue value2 = JSC::JSValue::decode(JSValue3);
-    asObject(value)->putDirectIndex(arg1, arg2, value2);
+    JSC::JSObject* object = asObject(JSC::JSValue::decode(JSValue0));
+    JSC::JSValue value = JSC::JSValue::decode(JSValue3);
+    if (object->indexingMode() == JSC::ArrayWithContiguous && arg2 < object->butterfly()->publicLength())
+        object->butterfly()->contiguous().at(object, arg2).set(JSC::getVM(arg1), object, value);
+    else
+        object->putDirectIndex(arg1, arg2, value);
 }
 
 CPP_DECL void JSC__JSValue__push(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1, JSC::EncodedJSValue JSValue3)
@@ -5803,6 +5809,12 @@ static NEVER_INLINE void clearUnusedStack()
         word = 0;
 }
 
+// The request that collectNow() takes lies in its caller's frame. Over an old pointer, its padding would keep a cell alive.
+static NEVER_INLINE void collectInClearedFrame(JSC::Heap& heap)
+{
+    heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
+}
+
 size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
 {
     JSC::JSLockHolder lock(vm);
@@ -5822,10 +5834,9 @@ size_t JSC__VM__runGC(JSC::VM* vm, bool sync)
         // A compilation that is under way, or done and not installed yet, holds the values it was started with.
         vm->heap.completeAllJITPlans();
         vm->heap.deleteAllUnlinkedCodeBlocks(JSC::PreventCollectionAndDeleteAllCode);
-        // Not SetForScope: its bool overwrites one byte of a word in this frame, and the collector takes the rest for a pointer.
         WebCore::clientData(*vm)->isForcingCollection = true;
         clearUnusedStack();
-        vm->heap.collectNow(JSC::Sync, JSC::CollectionScope::Full);
+        collectInClearedFrame(vm->heap);
         WebCore::clientData(*vm)->isForcingCollection = false;
 #if IS_MALLOC_DEBUGGING_ENABLED && OS(DARWIN)
         malloc_zone_pressure_relief(nullptr, 0);

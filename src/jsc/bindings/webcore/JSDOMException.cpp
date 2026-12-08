@@ -85,7 +85,7 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSDOMExceptionDOMConstru
     auto message = argument0.value().isUndefined() ? emptyString() : convert<IDLDOMString>(*lexicalGlobalObject, argument0.value());
     RETURN_IF_EXCEPTION(throwScope, {});
 
-    String name = "Error"_s;
+    String name;
     JSValue cause = {};
 
     EnsureStillAliveScope argument1 = callFrame->argument(1);
@@ -107,6 +107,8 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSDOMExceptionDOMConstru
         name = convert<IDLDOMString>(*lexicalGlobalObject, argument1.value());
         RETURN_IF_EXCEPTION(throwScope, {});
     }
+    if (name.isNull())
+        name = "Error"_s;
 
     auto* structure = structureForNewTarget<DOMException>(lexicalGlobalObject, callFrame);
     RETURN_IF_EXCEPTION(throwScope, {});

@@ -828,7 +828,8 @@ static bool ensureBufferCapacity(Vector<uint8_t>& buffer, size_t needed)
     constexpr size_t maxCapacity = std::numeric_limits<unsigned>::max() >> 1;
     if (needed > maxCapacity) [[unlikely]]
         return false;
-    size_t grown = std::min(std::max(needed, buffer.capacity() + buffer.capacity() / 2), maxCapacity);
+    constexpr size_t minCapacity = 128;
+    size_t grown = std::clamp(std::max(needed, buffer.capacity() + buffer.capacity() / 2), minCapacity, maxCapacity);
     return buffer.tryReserveCapacity(grown) || buffer.tryReserveCapacity(needed);
 }
 

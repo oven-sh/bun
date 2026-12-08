@@ -1143,6 +1143,7 @@ impl ModuleGraph {
         (!holders[at].is_needed_as_value).then_some(holders[at].call)
     }
 
+    #[optimize(speed)]
     fn holder_of_unmarked_copy(
         &self,
         file: FileId,
@@ -1186,6 +1187,7 @@ impl ModuleGraph {
         &names[start..start + count]
     }
 
+    #[optimize(speed)]
     pub fn answer_member(&self, file: FileId, access: ExprId) -> Option<AnswerMember> {
         let member = find(&self.row(file).answer_members, access)?;
         let is_read_on_answer = self.holder_of_answer(file, member.holder).is_some()
@@ -1193,6 +1195,7 @@ impl ModuleGraph {
         is_read_on_answer.then_some(member)
     }
 
+    #[optimize(speed)]
     pub fn member(&self, file: FileId, access: ExprId) -> Option<Member> {
         let row = self.row(file);
         if let Some((module, member)) = find(&row.fixed_members, access) {
@@ -1357,6 +1360,7 @@ impl ModuleGraph {
         self.plan.variables.get(&(module, name)).copied()
     }
 
+    #[optimize(speed)]
     pub fn erased(&self, file: FileId, statement: StmtId) -> bool {
         let erased_statements = &self.plan.erased_statements;
         erased_statements.binary_search(&(file, statement)).is_ok()

@@ -261,6 +261,8 @@ WTF::String formatStackTrace(
     auto scope = DECLARE_THROW_SCOPE(vm);
     // The message and each frame's source URL come from JS. Past `String::MaxLength` a default `StringBuilder` calls `CRASH()`.
     WTF::StringBuilder sb { WTF::OverflowPolicy::RecordOverflow };
+    if (!stackTrace.isEmpty())
+        sb.reserveCapacity(512);
 
     if (!name.isEmpty()) {
         sb.append(name);
@@ -391,11 +393,12 @@ WTF::String formatStackTrace(
         }
 #endif
 
-        originalLineColumns[i] = Zig::lineAndColumn(frame);
-        if ((Bun__pretendsToBeNode || isOfNodeVM(frame.codeBlock())) && frame.codeBlock() && frame.hasBytecodeIndex()) [[unlikely]] {
+        bool isInNodeVM = isOfNodeVM(frame.codeBlock());
+        if ((Bun__pretendsToBeNode || isInNodeVM) && frame.codeBlock() && frame.hasBytecodeIndex()) [[unlikely]] {
             auto position = getAdjustedPositionForBytecode(frame.codeBlock(), frame.bytecodeIndex());
             originalLineColumns[i] = { static_cast<unsigned>(position.line().oneBasedInt()), static_cast<unsigned>(position.column().oneBasedInt()) };
-        }
+        } else
+            originalLineColumns[i] = Zig::lineAndColumn(frame);
 
         JSC::JSGlobalObject* globalObjectForFrame = lexicalGlobalObject;
         if (auto* callee = frame.callee()) {
@@ -405,7 +408,7 @@ WTF::String formatStackTrace(
         }
 
         sourceURLs[i] = Zig::sourceURL(vm, frame);
-        if (sourceURLs[i] == "file:///"_s && isOfNodeVM(frame.codeBlock())) [[unlikely]]
+        if (isInNodeVM && sourceURLs[i] == "file:///"_s) [[unlikely]]
             sourceURLs[i] = String();
 
         bool isDefinitelyNotRunninginNodeVMGlobalObject = globalObject == globalObjectForFrame;
@@ -432,7 +435,10 @@ WTF::String formatStackTrace(
         ZigStackFrame& remappedFrame = remappedFrames[i];
         unsigned int flags = static_cast<unsigned int>(FunctionNameFlags::AddNewKeyword);
 
-        WTF::String functionName = Zig::functionName(vm, frame, &flags);
+        // frameNames() replaces the name. Until then it only matters for a frame without a URL.
+        WTF::String functionName;
+        if (!JSC::Options::useReceiverInStackTrace() || sourceURLs[i].isEmpty()) [[likely]]
+            functionName = Zig::functionName(vm, frame, &flags);
         OrdinalNumber originalLine = {};
         OrdinalNumber originalColumn = {};
         OrdinalNumber displayLine = {};
@@ -1169,8 +1175,12 @@ JSC_DEFINE_HOST_FUNCTION(errorConstructorFuncCaptureStackTrace, (JSC::JSGlobalOb
         } else
             result = computeErrorInfoToJSValue(vm, stackTrace, line, column, sourceURL, errorObject);
         RETURN_IF_EXCEPTION(scope, {});
-        putDirectOrThrow(lexicalGlobalObject, errorObject, vm.propertyNames->stack, result, JSC::PropertyAttribute::DontEnum | 0);
-        RETURN_IF_EXCEPTION(scope, {});
+        // Deleting a property that is not enumerable makes a new Structure every time.
+        bool addsOnlyAccessor = defersHeader && !errorObject->structure()->mayHaveImmutableProperties() && !errorObject->getDirect(vm, vm.propertyNames->stack);
+        if (!addsOnlyAccessor) {
+            putDirectOrThrow(lexicalGlobalObject, errorObject, vm.propertyNames->stack, result, JSC::PropertyAttribute::DontEnum | 0);
+            RETURN_IF_EXCEPTION(scope, {});
+        }
         if (defersHeader) [[unlikely]] {
             constexpr unsigned lengthOfDefaultHeader = "Error"_s.length();
             JSString* frames = jsSubstring(globalObject, asString(result), lengthOfDefaultHeader, asString(result)->length() - lengthOfDefaultHeader);

@@ -1118,7 +1118,20 @@ impl Valid {
     }
 
     /// Sync bindings throw; async ones get it as `arguments.deferred_error` and a placeholder path.
+    #[inline]
     pub(crate) fn path_length(
+        path: PathLike<'static>,
+        ctx: &JSGlobalObject,
+        arguments: &mut ArgumentsSlice,
+    ) -> JsResult<PathLike<'static>> {
+        if path.slice().len() < MAX_PATH_BYTES {
+            return Ok(path);
+        }
+        Self::path_length_slow(path, ctx, arguments)
+    }
+
+    #[cold]
+    fn path_length_slow(
         path: PathLike<'static>,
         ctx: &JSGlobalObject,
         arguments: &mut ArgumentsSlice,
@@ -1423,6 +1436,7 @@ pub(crate) fn mode_from_js(ctx: &JSGlobalObject, value: JSValue) -> JsResult<Opt
 pub(crate) use bun_jsc::node_path::PathOrFileDescriptorSerializeTag;
 
 impl PathOrFdExt for PathOrFileDescriptor<'_> {
+    #[inline]
     fn from_js(
         ctx: &JSGlobalObject,
         arguments: &mut ArgumentsSlice,

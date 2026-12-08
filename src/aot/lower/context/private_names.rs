@@ -158,6 +158,7 @@ impl<'p> FileLowering<'_, '_, 'p, '_> {
     }
 
     /// What is shown of the name at `reference`, which may be a property's too.
+    #[optimize(speed)]
     pub(in crate::lower) fn name_shown_at(
         &self,
         reference: ExprId,

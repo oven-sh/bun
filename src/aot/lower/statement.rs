@@ -20,6 +20,7 @@ pub(in crate::lower) fn statements_behind(list: IdList<StmtId>, index: u32) -> I
 }
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
+    #[optimize(speed)]
     pub(crate) fn lower_statements(&mut self, statements: IdList<StmtId>) {
         let hir = self.file.hir;
         let typeof_variables_around = self.typeof_variables.len();

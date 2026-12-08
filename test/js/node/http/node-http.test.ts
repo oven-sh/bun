@@ -9410,6 +9410,29 @@ describe.each([
     }
   });
 
+  it.each<[string, (res: ServerResponse, write: () => void) => unknown]>([
+    ["end() and destroy()", (res, write) => (write(), res.end(), res.destroy())],
+    ["end() and destroy(error)", (res, write) => (write(), res.end(), res.destroy(new Error("late")))],
+    ["uncork() and destroy()", (res, write) => (res.cork(), write(), res.uncork(), res.destroy())],
+    ["destroy() in an earlier callback", (res, write) => (res.write("a", () => res.destroy()), write())],
+  ])("a write() with a callback before %s is sent and succeeds", async (_, respond) => {
+    const written = Promise.withResolvers<NodeJS.ErrnoException | null | undefined>();
+    const server = createServer((req, res) => respond(res, () => res.write("payload", written.resolve)));
+    const listener = emitted ? createNetServer(socket => server.emit("connection", socket)) : server;
+    await once(listener.listen(0, "127.0.0.1"), "listening");
+    const client = connect((listener.address() as AddressInfo).port, "127.0.0.1");
+    try {
+      let received = "";
+      client.on("error", () => {}).on("data", chunk => (received += chunk));
+      client.write("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+      const [error] = await Promise.all([written.promise, new Promise(resolve => client.on("close", resolve))]);
+      expect([error ?? null, received]).toEqual([null, expect.stringContaining("payload")]);
+    } finally {
+      client.destroy();
+      listener.close();
+    }
+  });
+
   it("write() fails its callback, end() drops it and emits no 'finish' when the connection was gone before them", async () => {
     const events: string[] = [];
     const { promise: closed, resolve: onClosed } = Promise.withResolvers<void>();
@@ -11178,4 +11201,12 @@ it("a request emits 'drain' once a connecting socket with more room has taken wh
   await once(req, "drain");
   const [res] = await once(req.end(), "response");
   expect(Buffer.concat(await res.toArray())).toHaveLength(100);
+});
+
+it("a write() from the callback of a write() is a chunk of its own", async () => {
+  await using server = createServer((req, res) => res.write("a", () => res.write("b", () => res.end("c"))));
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const client = connect((server.address() as AddressInfo).port, "127.0.0.1");
+  client.write("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+  expect((await client.toArray()).join("")).toEndWith("\r\n\r\n1\r\na\r\n1\r\nb\r\n1\r\nc\r\n0\r\n\r\n");
 });

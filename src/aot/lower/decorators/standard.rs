@@ -237,7 +237,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         member: MemberId,
     ) -> (ValueId, Option<PropertyKeyId>) {
         let name = match self.file.hir.runtime_member_key(member) {
-            PropKey::Private(name) => {
+            PropKey::Private(_) => {
+                let name = self.file.bound.private_name_of_member(member);
+                let name = name.expect("the binder records the name of a private member");
                 let key = layouts::private_key(self.file, evaluation.layout, name);
                 let text = self
                     .file

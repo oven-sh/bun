@@ -260,8 +260,9 @@ pub fn has_runtime_member(hir: &File, member: MemberId) -> bool {
     let is_declaration_only = node.flags.intersects(Flags::AMBIENT | Flags::ABSTRACT);
     match node.kind {
         MemberKind::Property => {
-            let is_field = !node.flags.contains(Flags::ACCESSOR);
-            !is_declaration_only || (is_field && has_decorator(hir, node.modifiers))
+            let is_public_field =
+                !node.flags.contains(Flags::ACCESSOR) && !matches!(node.key, PropKey::Private(_));
+            !is_declaration_only || (is_public_field && has_decorator(hir, node.modifiers))
         }
         MemberKind::StaticBlock => !is_declaration_only,
         MemberKind::Method | MemberKind::Getter | MemberKind::Setter | MemberKind::Constructor => {

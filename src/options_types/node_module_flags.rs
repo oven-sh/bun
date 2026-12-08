@@ -60,6 +60,8 @@ pub static Bun__Node__ExperimentalShadowRealm: AtomicBool = AtomicBool::new(fals
 
 #[unsafe(no_mangle)]
 pub static Bun__Node__Jitless: AtomicBool = AtomicBool::new(false);
+#[unsafe(no_mangle)]
+pub static Bun__Node__ProcessTimeout: AtomicBool = AtomicBool::new(false);
 
 pub static PRESERVE_SYMLINKS_MAIN: AtomicBool = AtomicBool::new(false);
 

@@ -28,6 +28,7 @@ function classesOf(namespace: object | undefined, method: string) {
 
 const globalChannel = $bindgen("dns_internals.bind.ts", "globalChannel");
 const markAsFired = $bindgen("Timer.bind.ts", "markAsFired");
+const timeoutState = $bindgen("Timer.bind.ts", "timeoutState");
 let observe: Function;
 const moduleFields = ["id", "filename", "path", "paths", "loaded", "children", "parent", "_compile"];
 const detailOf = (bytes: string) => require("node:v8").deserialize(Buffer.from(bytes, "latin1"));
@@ -155,10 +156,11 @@ function prepare() {
     },
     Timeout(timer, args) {
       const { 0: destroyed, 1: callback, 2: after, 3: repeat, 4: hasRef } = readTimeout(timer);
-      // What a timer that has fired holds may have been made from the timer.
-      const finish = [callback];
+      // What a timer holds may have been made from the timer. StartupSnapshotReader.cpp puts these back.
+      const finish = [callback, after, repeat];
       for (let i = 0; i < args.length; i++) $arrayPush(finish, args[i]);
-      return ["Timeout", [destroyed, callback == null, after, repeat, hasRef], finish];
+      const { cleared, delay, repeats } = timeoutState(timer);
+      return ["Timeout", [destroyed, cleared, delay, repeats, hasRef], finish];
     },
     Immediate: timer => (readImmediate(timer)[0] ? ["Immediate", []] : undefined),
     PerformanceObserver: (_, inner) => ["PerformanceObserver", [inner[0]], [inner[1], inner[2]]],
@@ -225,8 +227,8 @@ export default {
       decoder.write(new Uint8Array(pending));
       return decoder;
     },
-    Timeout(isDestroyed, isCleared, after, repeat, hasRef) {
-      const timer = (repeat == null ? setTimeout : setInterval)(() => {}, repeat ?? after);
+    Timeout(isDestroyed, isCleared, delay, repeats, hasRef) {
+      const timer = (repeats ? setInterval : setTimeout)(() => {}, delay);
       if (isCleared) clearTimeout(timer);
       else if (isDestroyed) markAsFired(timer as unknown as $Bindgen.Timeout);
       return hasRef ? timer : timer.unref();
@@ -255,10 +257,6 @@ export default {
       const entryTypes = ["navigation", "mark", "measure", "resource"].filter((_, bit) => types & (1 << bit));
       if (isTypeObserver) for (const type of entryTypes) observe.$call(observer, { type });
       else if (types) observe.$call(observer, { entryTypes });
-    },
-    // The reader sets the arguments.
-    Timeout(timer, callback) {
-      if (callback != null) timer._onTimeout = callback;
     },
     Module(module, ...values) {
       for (let i = 0; i < moduleFields.length; i++) {

@@ -49,7 +49,9 @@ export const Timeout = b.class({
   },
 });
 
-/** For a timer that a startup snapshot restores. */
+// For a timer that a startup snapshot saves and restores.
+export const TimeoutState = b.dictionary({ cleared: b.bool, delay: b.u32, repeats: b.bool });
+export const timeoutState = b.fn({ args: { timer: Timeout }, returns: TimeoutState });
 export const markAsFired = b.fn({ args: { timer: Timeout } });
 
 export const Immediate = b.class({

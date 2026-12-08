@@ -83,6 +83,12 @@ const settings: [name: string, builder: string, main: string, expected: unknown]
     [2, 3],
   ],
   [
+    "an interval that is pending",
+    `let fire = () => {}; const timer = setInterval(() => fire(), 1).unref();`,
+    `let count = 0; timer.ref(); await new Promise(resolve => (fire = () => ++count === 2 && resolve(timer.close()))); return count`,
+    2,
+  ],
+  [
     "AbortSignal.any()",
     `const controller = new AbortController(); const signal = AbortSignal.any([controller.signal]);`,
     `controller.abort(1); return signal.reason`,
@@ -205,6 +211,30 @@ describe.each([undefined, "node"])("startup snapshot (argv0: %p)", argv0 => {
       process.addUncaughtExceptionCaptureCallback(capture);`,
       `setImmediate(() => { throw new Error("a"); }); await new Promise(setImmediate); return count`,
       2,
+    ],
+    [
+      "stops its timers",
+      `let count = 0;
+      const cleared = setTimeout(() => count++, 1).close();
+      const closed = setTimeout(() => { count++; setImmediate(() => closed.close()); }, 1);
+      const stopped = setInterval(() => { count++; stopped._idleTimeout = -1; }, 1);`,
+      `let warning;
+      process.removeAllListeners("warning").on("warning", ({ name }) => (warning = name));
+      const delays = [cleared, closed, stopped].map(timer => timer.refresh()._idleTimeout);
+      await new Promise(resolve => setTimeout(() => setTimeout(resolve, 1), -1));
+      return [count, delays, warning]`,
+      [2, [-1, 1, -1], "TimeoutNegativeWarning"],
+    ],
+    [
+      "overwrites the fields of its timers",
+      `let count = 0;
+      const [a, b, c] = [setTimeout, setInterval, setTimeout].map(set => set(() => count++, 1e6).unref());
+      a._idleTimeout = -1;
+      b._repeat = b;
+      c._onTimeout = null;`,
+      `await new Promise(resolve => setTimeout(() => setTimeout(resolve, 1), 1));
+      return [count, a._idleTimeout, b._repeat === b, c._onTimeout === null, c._destroyed]`,
+      [0, -1, true, true, false],
     ],
   ])("a builder that %s", async (_, builder, main, expected) => {
     using dir = tempDir("snapshot", { "builder.js": withMain(builder, main) });

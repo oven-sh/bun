@@ -796,11 +796,16 @@ private:
             arguments.appendWithCrashOnOverflow(object);
         for (unsigned count = readCount(); count-- && !hasFailed();)
             arguments.appendWithCrashOnOverflow(readValue());
-        if (auto* timer = object ? dynamicDowncast<Bindgen::Generated::JSTimeout>(object) : nullptr; timer && arguments.size() > 2) {
-            auto* rest = JSCellButterfly::create(vm, CopyOnWriteArrayWithContiguous, arguments.size() - 2);
-            for (unsigned i = 0; i < rest->length(); ++i)
-                rest->setIndex(vm, i, arguments.at(i + 2));
-            timer->m_arguments.set(vm, timer, rest);
+        if (auto* timer = object ? dynamicDowncast<Bindgen::Generated::JSTimeout>(object) : nullptr; timer && arguments.size() >= 4) {
+            timer->m_callback.set(vm, timer, arguments.at(1));
+            timer->m_idleTimeout.set(vm, timer, arguments.at(2));
+            timer->m_repeat.set(vm, timer, arguments.at(3));
+            if (arguments.size() > 4) {
+                auto* rest = JSCellButterfly::create(vm, CopyOnWriteArrayWithContiguous, arguments.size() - 4);
+                for (unsigned i = 0; i < rest->length(); ++i)
+                    rest->setIndex(vm, i, arguments.at(i + 4));
+                timer->m_arguments.set(vm, timer, rest);
+            }
         }
         JSValue functions = hasFailed() ? JSValue() : nativesExport(globalObject, table);
         JSValue function = !hasFailed() ? asObject(functions)->getDirect(vm, kind) : JSValue();

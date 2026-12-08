@@ -562,6 +562,7 @@ pub(crate) fn clear_interval_export(global: &JSGlobalObject, id: JSValue) -> JsR
 
 pub(crate) mod internal_bindings {
     use super::*;
+    use crate::generated_bindgen::timer::TimeoutState;
 
     /// Node.js has some tests that check whether timers fire at the right time. They check this
     /// with the internal binding `getLibuvNow()`, which returns an integer in milliseconds. This
@@ -581,6 +582,10 @@ pub(crate) mod internal_bindings {
     /// Unlike `Date.now()` and `performance.now()`, this ignores bun:test's fake timers.
     pub(crate) fn monotonic_now_ms() -> f64 {
         Timespec::now(TimespecMockMode::ForceRealTime).ms() as f64
+    }
+
+    pub(crate) fn timeout_state(timer: &TimeoutObject) -> TimeoutState {
+        timer.state()
     }
 
     pub(crate) fn mark_as_fired(timer: &TimeoutObject) {

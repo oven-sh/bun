@@ -16,11 +16,14 @@ export declare function wrap<T>(f: () => T): T;
 // No other platform has been read.
 const isRead = isGlibc && process.arch === "x64" && !isDebug && !isASAN;
 
-async function check(main: string, threads: number) {
+/** `addressSpace`: in kilobytes. No thread can have the stack for a ring in 2,250,000 of them. */
+async function check(main: string, threads: number, addressSpace?: number) {
   const compilerOptions = { strict: true, noEmit: true, target: "esnext", module: "preserve" };
   const tsconfig = JSON.stringify({ compilerOptions });
   using dir = tempDir("check-ring-of-calls", { "tsconfig.json": tsconfig, "util.ts": util, "main.ts": main });
-  const command = [bunExe(), "check", "--no-pretty", "--all", `--threads=${threads}`];
+  const limited = ["sh", "-c", `ulimit -v ${addressSpace}; exec "$0" "$@"`];
+  const prefix = addressSpace === undefined ? [] : limited;
+  const command = [...prefix, bunExe(), "check", "--no-pretty", "--all", `--threads=${threads}`];
   const { stdout, stderr, exitCode } = await run(command, String(dir), { ...bunEnv, NO_COLOR: "1" });
   const errors = new Set(
     Array.from(
@@ -32,13 +35,7 @@ async function check(main: string, threads: number) {
   return { errors: errors.size, isTold, exitCode };
 }
 
-// The last column is what TypeScript reports.
-const rings: [size: number, threads: number, expected: number][] = [
-  [700, 1, 527],
-  [1000, 8, 758],
-];
-
-test.skipIf(!isRead).each(rings)("%d functions with two calls each, %d threads", async (size, threads, expected) => {
+function ringOfCalls(size: number) {
   let seed = size;
   const next = () => {
     seed = Number((BigInt(seed) * 1103515245n + 12345n) % 2147483648n);
@@ -46,8 +43,23 @@ test.skipIf(!isRead).each(rings)("%d functions with two calls each, %d threads",
   };
   const link = (i: number) =>
     `export const f${i} = (a: number) => pick(f${next()}, f${next()}(a), (p, q) => [p, q]);\n`;
-  const main = 'import { pick } from "./util";\n' + Array.from({ length: size }, (_, i) => link(i)).join("");
-  expect(await check(main, threads)).toEqual({ errors: expected, isTold: false, exitCode: 1 });
+  return 'import { pick } from "./util";\n' + Array.from({ length: size }, (_, i) => link(i)).join("");
+}
+
+// The last column is what TypeScript reports.
+const rings: [size: number, threads: number, expected: number][] = [
+  [700, 1, 527],
+  [1000, 8, 758],
+];
+
+test.skipIf(!isRead).each(rings)("%d functions with two calls each, %d threads", async (size, threads, expected) => {
+  expect(await check(ringOfCalls(size), threads)).toEqual({ errors: expected, isTold: false, exitCode: 1 });
+});
+
+// The smaller stack doesn't answer it, and nothing said so.
+test.skipIf(!isRead)("1,400 functions with two calls each in little address space", async () => {
+  const { isTold, exitCode } = await check(ringOfCalls(1400), 1, 2_000_000);
+  expect({ isTold, exitCode }).toEqual({ isTold: true, exitCode: 1 });
 });
 
 // Every function is declared in the argument of a call that's being checked, so none of them can start over where there is

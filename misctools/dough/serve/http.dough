@@ -1,0 +1,121 @@
+// The head of a request. What is out of the ordinary is left to the older parser, which starts over.
+chars token = 'a'-'z' 'A'-'Z' '0'-'9' "!#$%&'*+-.^_`|~"
+chars visible = '!'-0xff
+chars content = ' '-0xff
+chars segment = visible except "/?"
+
+record Head { method: Method, route: Route, rest: text, target_length: u32, length: u32, host_at: u32, host_length: u32, body: u32 }
+
+enum Method { GET = 0, POST = 1, PUT = 2, DELETE = 3, PATCH = 4, OPTIONS = 5 }
+strings method_text { 0: "GET" 1: "POST" 2: "PUT" 3: "DELETE" 4: "PATCH" 5: "OPTIONS" 6: "GET" 7: "GET" }
+
+fn method() reads -> Method or fail {
+  return match input {
+    "GET " => GET
+    "POST " => POST
+    "PUT " => PUT
+    "DELETE " => DELETE
+    "PATCH " => PATCH
+    "OPTIONS " => OPTIONS
+  }
+}
+
+fn hash_of(name: bytes +32) -> word requires name.len >= 1 {
+  if name.len > 8 { return name.u64(0) +% name.u64(name.len - 8) *% 31 }
+  return low(name.u64(0), name.len * 8)
+}
+fn edge_for(server: Published, step: Step, name: bytes +32) -> Edge requires name.len >= 1 {
+  return server.edges[server.slots[step.slots + (int((hash_of(name) *% step.seed) >> 48) & step.mask)]]
+}
+
+fn route(server: Published, method: Method) reads -> Route or fail {
+  var step = server.steps[server.first_steps[method]]
+  loop {
+    if step.settled != 0 { return server.routes[step.settled] }
+    eat "/" else return server.routes[step.end]
+    let name = ahead(32)
+    let n = first(outside(name, segment))
+    if n == 0 {
+      step = server.steps[step.empty]
+    } else if n == 32 {
+      cold
+      let long = take segment
+      if long.len < 32 { fail }
+      let edge = edge_for(server, step, long)
+      step = server.steps[if same(name_of_node(server, server.nodes[edge.node]), long) { edge.to } else { step.other }]
+    } else {
+      let from = here
+      advance(n)
+      let edge = edge_for(server, step, since from)
+      step = server.steps[if edge.length == n && low(differ(edge.name.v32(0), name), n) == 0 { edge.to } else { step.other }]
+    }
+  }
+}
+
+fn field_value() reads or fail {
+  loop {
+    skip content
+    if eat "\r\n" { return }
+    cold
+    eat "\t"
+  }
+}
+
+const A_HOST: word = 1 << 16
+const A_LENGTH: word = 1 << 32
+
+fn head(server: Published) reads -> Head or fail {
+  let method = method()
+  let start = here
+  if !(next "/") { fail }
+  let route = route(server, method)
+  if !(next " ") { skip visible }
+  let target = since start
+  eat " HTTP/1.1\r\n"
+  var host_at: u32 = 0
+  var host_length: u32 = 0
+  var body: u32 = 0
+  var seen: word = 0
+  loop {
+    let from = here
+    let n = first(outside(ahead(32), token))
+    if n == 0 { break }
+    seen = seen +% 1
+    if n == 32 {
+      cold
+      skip token
+      eat ":"
+      field_value()
+      continue
+    }
+    advance(n)
+    let name = since from
+    eat ":"
+    match name caseless {
+      "host" => {
+        let host = here
+        field_value()
+        host_at = host - start
+        host_length = here - host
+        seen = seen +% A_HOST
+      }
+      "connection" => eat_caseless(" keep-alive\r\n")
+      "content-length" => {
+        eat " "
+        body = number()
+        eat "\r\n"
+        seen = seen +% A_LENGTH
+      }
+      "transfer-encoding" | "expect" | "upgrade" | "sec-websocket-key" => fail
+      "if-match" | "if-none-match" | "if-modified-since" | "if-unmodified-since" => {
+        if route is Fixed { fail }
+        field_value()
+      }
+      else => field_value()
+    }
+  }
+  eat "\r\n"
+  // One host, no more than one length, and no more than 198 fields.
+  if !((seen & ~A_LENGTH) in A_HOST + 1...A_HOST + 198) { fail }
+  return Head { method, route, rest: from_mark(start), target_length: target.len, length: (since start).len, host_at, host_length, body }
+}

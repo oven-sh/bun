@@ -1,0 +1,910 @@
+// Finds the paths that match, one directory after the other.
+enum Hint { GENERAL = 0, ANY_NAME = 1, ANY_DEPTH = 2, ENDING = 3, WHOLE = 4, HERE = 5, ABOVE = 6 }
+// What is between two `/` of the pattern.
+layout Part lives row {
+  // ENDING, WHOLE: the last bytes that are compared, and how many there are at all.
+  last: v32
+  shift: u8 in 0...32
+  compared: u32
+  start: u32
+  end: u32
+  // The last `**` of those that follow each other from here.
+  settled: u32
+  hint: Hint
+  closed: bool
+  dotted: bool
+  shape: inline Shape
+}
+layout Active lives row { it: u32 }
+layout Skipped lives row {
+  name: v32
+  size: u8 in 0...32
+}
+enum Known { NO_LINK = 0, BY_PATH = 1, BY_NODE = 2, BY_TARGET = 3 }
+layout Link lives row {
+  known: Known
+  start: u64 in 0...1099511627776
+  end: u64 in 0...1099511627776
+  device: word
+  node: word
+}
+// Its path, what is known of its link and its parts lie on stacks of their own.
+layout Work lives row {
+  path: u64 in 0...1099511627776
+  path_end: u64 in 0...1099511627776
+  name: u64 in 0...1099511627776
+  device: word
+  node: word
+  parts: u32
+  links: u32
+  known: Known
+  is_link: bool
+}
+layout Found lives row {
+  start: u64 in 0...1099511627776
+  size: u32
+  hash: u32
+}
+flags Options { dot = 1, absolute = 2, follow_symlinks = 4, error_on_broken_symlinks = 8, only_files = 16, follow_matched_symlinks = 32 }
+enum Result { DONE = 0, FOUND = 1, TROUBLE = 2 }
+enum Pending { NOT_PENDING = 0, LAST_FOUND = 1, THE_PATTERN = 2 }
+
+layout Walk lives owner {
+  options: word
+  access: inline Access
+  collects: bool
+  // What has been found twice is looked for at the end.
+  defers: bool
+  pending: Pending
+  pattern: pile bytes room 95
+  cwd: pile bytes room 191
+  parts: pile Part room 5
+  skipped: pile Skipped
+  // The pattern is literal up to here.
+  literal_end: u32
+  literal_part: u32
+
+  root: Directory
+  open: Directory
+  // Belongs to the work on top.
+  ready: Directory
+  work: pile Work room 9
+  work_paths: pile bytes room 479
+  work_parts: pile Active room 31
+  links: pile Link
+  link_paths: pile bytes
+
+  // What is being looked at.
+  path: pile bytes room 255
+  path_end: u64 in 0...1099511627776
+  name: u64 in 0...1099511627776
+  dotted: bool
+  climbs: bool
+  active: pile Active room 15
+  files_match: bool
+  listing: bool
+  listed: bool
+  // From what is no disk, all at once.
+  entries: inline Entries
+  records: pile outside bytes room 8193
+  at: u64 in 0...1099511627776
+  // What comes in front of the names.
+  front: pile bytes room 255
+  front_hash: v16
+  joined: pile bytes room 255
+  status: inline Status
+
+  found: pile bytes room 735
+  spans: pile Found room 33
+  slots: pile bytes room 513
+  key: mut bytes[16]
+  trouble: inline Trouble
+}
+fn wants(it: Walk, option: word) -> bool { return (it.options & option) != 0 }
+
+// ── The pattern ──
+chars part_syntax = "*[{?!"
+chars ends_no_ending = "[{?*("
+proc hint_for(pattern: bytes, start: int, end: int) -> Hint requires 0 <= start && start < end && end <= pattern.len {
+  let size = end - start
+  if size == 1 && pattern[start] == '.' { return HERE }
+  if size == 2 && pattern[start] == '.' && pattern[start + 1] == '.' { return ABOVE }
+  let part = pattern[start..end]
+  if first_among(part, part_syntax, 0) == size && !has_extglob_prefix(part) { return WHOLE }
+  if pattern[start] != '*' { return GENERAL }
+  if size == 1 { return ANY_NAME }
+  if size == 2 && pattern[start + 1] == '*' { return ANY_DEPTH }
+  if pattern[start + 1] == '.' && start + 2 < pattern.len && first_among(pattern, ends_no_ending, start + 2) == pattern.len { return ENDING }
+  return GENERAL
+}
+fn add_part(it: mut Walk, pattern: bytes lead 64, start: int, written_end: int) -> Hint requires 0 <= start && start < written_end && written_end <= pattern.len && pattern.len < 1073741824 {
+  let hint = hint_for(pattern, start, written_end)
+  let closed = pattern[written_end - 1] == '/'
+  let end = written_end - int(closed)
+  let compared = max(end - start - int(hint == ENDING), 0)
+  prove compared <= end
+  add(it.parts, Part { last: last_of(pattern.v32(end - 32), min(compared, 32)), shift: 32 - min(compared, 32), compared, start, end, settled: it.parts.count, hint, closed, dotted: start < end && pattern[start] == '.' })
+  return hint
+}
+open primitive address_of(it: Walk) -> word { return bits(it) }
+proc walk_new(it: mut Walk, written: bytes, cwd: bytes, options: Options) as "Walk::new" makes it {
+  if written.len >= 1073741824 {
+    out_of_memory()
+    trap
+  }
+  it.options = options
+  furnish(it)
+  write more(it.cwd, cwd.len) { put loose cwd else trap }
+  write more(it.pattern, written.len) { put loose written else trap }
+  let pattern: bytes lead 64 = whole(it.pattern)
+  if pattern.len >= 1073741824 { trap }
+  var literal = true
+  var start = 0
+  while start < pattern.len {
+    let slash = index_of(pattern, '/', start)
+    // The last part keeps its `/`.
+    let end = if slash + 1 == pattern.len { pattern.len } else { slash }
+    if end > start {
+      literal = add_part(it, pattern, start, end) == WHOLE && literal
+      if literal {
+        it.literal_part = max(it.parts.count - 1, 0)
+        it.literal_end = min(slash + 1, pattern.len)
+      }
+    }
+    start = slash + 1
+  }
+  let parts = it.parts
+  var i = parts.count - 2
+  while i >= 0 {
+    if parts[i].hint == ANY_DEPTH && parts[i + 1].hint == ANY_DEPTH { parts[i].settled = parts[i + 1].settled }
+    i -= 1
+  }
+  // Who names the files does not know where this is.
+  it.key.u64(0) = address_of(it) *% 0x9e3779b97f4a7c15
+  it.key.u64(8) = address_of(it) ^ 0xc2b2ae3d27d4eb4f
+}
+// What has this name is neither found nor looked into.
+proc skip(it: mut Walk, name: bytes) as "Walk::skip" {
+  if !(name.len in 1...32) { trap }
+  less(it.joined, 0)
+  let copy = more(it.joined, name.len)
+  write copy { put loose name else trap }
+  add(it.skipped, Skipped { name: first_of(copy.v32(0), name.len), size: name.len })
+}
+fn is_skipped(it: Walk, name: bytes +32) -> bool {
+  let all = it.skipped
+  for i in 0..all.count { if all[i].size == name.len && low(differ(name.v32(0), all[i].name), all[i].size) == 0 { return true } }
+  return false
+}
+
+proc ends_like(it: Walk, part: Part, name: bytes) -> bool {
+  let pattern = it.pattern
+  let size = part.compared
+  if size > name.len || size > part.end || part.end > pattern.len { return false }
+  for i in 1..size + 1 { if name[name.len - i] != pattern[part.end - i] { return false } }
+  return true
+}
+proc matches_part(it: Walk, part: Part, name: bytes lead 64) -> u8 {
+  let plan = kept_in(part.shape) else {
+    cold
+    let pattern = it.pattern
+    if part.start > part.end || part.end > pattern.len { trap }
+    return not_yet(pattern[part.start..part.end], name, MATCH, part.shape)
+  }
+  if name.len - plan.tail_size < plan.first || has_other_ends(plan, name) { return plan.no }
+  return decide(plan, name, MATCH)
+}
+fn fits(it: Walk, part: Part, name: bytes lead 64, hidden: bool) -> bool {
+  if hidden && !part.dotted { return false }
+  match part.hint {
+    ANY_NAME | ANY_DEPTH => return true
+    ENDING | WHOLE => {
+      if name.len + part.shift < 32 || (part.hint == WHOLE && name.len != part.compared) || (differ(name.v32(name.len - 32), part.last) >> part.shift) != 0 { return false }
+      return part.shift != 0 || ends_like(it, part, name)
+    }
+    else => return (matches_part(it, part, name) & 1) != 0
+  }
+}
+proc fits_part(it: Walk, part: Part, name: bytes lead 64, hidden: bool) -> bool { return fits(it, part, name, hidden) }
+fn is_hidden(it: Walk, name: bytes) -> bool { return !wants(it, DOT) && is_at(name, 0, '.') }
+
+// ── Which parts are active. They are kept in order, and none twice. ──
+proc activate(it: mut Walk, base: int in 0...2147483648, index: u32) {
+  let before = it.work_parts
+  var at = before.count
+  while at > base && before[at - 1].it > index { at -= 1 }
+  if at > base && before[at - 1].it == index { return }
+  add(it.work_parts, Active { it: index })
+  let all = it.work_parts
+  var hole = all.count - 1
+  while hole > at {
+    all[hole].it = all[hole - 1].it
+    hole -= 1
+  }
+  all[hole].it = index
+}
+// Adds what is active inside a directory. True if the directory itself matches.
+proc look_inside(it: mut Walk, name: bytes lead 64) -> bool {
+  let parts = it.parts
+  let active = it.active
+  let base = it.work_parts.count
+  let hidden = is_hidden(it, name)
+  var matched = false
+  for k in 0..active.count {
+    let index = active[k].it
+    if index >= parts.count { trap }
+    let part = parts[index]
+    if part.hint == ANY_DEPTH {
+      if index + 1 < parts.count && fits_part(it, parts[index + 1], name, hidden) {
+        if index + 2 >= parts.count {
+          matched = true
+          if !hidden { activate(it, base, part.settled) }
+        } else {
+          if !hidden && parts[index + 2].hint != ANY_DEPTH { activate(it, base, index) }
+          activate(it, base, parts[index + 2].settled)
+        }
+      } else if !hidden {
+        if index + 1 == parts.count { matched = true }
+        activate(it, base, part.settled)
+      }
+    } else if fits_part(it, part, name, hidden) {
+      if index + 1 < parts.count { activate(it, base, parts[index + 1].settled) } else { matched = true }
+    }
+  }
+  return matched
+}
+proc concerns(it: Walk, name: bytes lead 64) -> bool {
+  let parts = it.parts
+  let active = it.active
+  let hidden = is_hidden(it, name)
+  for k in 0..active.count {
+    let index = active[k].it
+    if index >= parts.count { trap }
+    if fits_part(it, parts[index], name, hidden) || (parts[index].hint == ANY_DEPTH && index + 1 < parts.count && fits_part(it, parts[index + 1], name, hidden)) { return true }
+  }
+  return false
+}
+// Adds what a link is followed for.
+proc follow_for(it: mut Walk, name: bytes lead 64) {
+  let parts = it.parts
+  let active = it.active
+  let all = wants(it, FOLLOW_SYMLINKS)
+  if all && !concerns(it, name) { return }
+  for k in 0..active.count {
+    let index = active[k].it
+    if index >= parts.count { trap }
+    let part = parts[index]
+    if all || ((part.hint == WHOLE || (part.hint != ANY_DEPTH && wants(it, FOLLOW_MATCHED_SYMLINKS))) && fits_part(it, part, name, is_hidden(it, name))) { add(it.work_parts, Active { it: index }) }
+  }
+}
+// Only the last part is ever compared with the name of a file.
+fn can_files_match(it: Walk) -> bool {
+  let parts = it.parts
+  let active = it.active
+  for k in 0..active.count {
+    let index = active[k].it
+    if index >= parts.count { trap }
+    if !parts[index].closed && (index + 1 == parts.count || (index + 2 == parts.count && parts[index].hint == ANY_DEPTH && parts[index + 1].hint != ANY_DEPTH)) { return true }
+  }
+  return false
+}
+
+// ── Paths ──
+fn ends_with_slash(path: bytes) -> bool { return path.len > 0 && path[path.len - 1] == '/' }
+// Like path.posix.normalize().
+proc tidy(it: mut Walk) {
+  let path = it.joined
+  let root = int(is_at(path, 0, '/'))
+  let closed = path.len > root && ends_with_slash(path)
+  var to = root
+  var floor = root
+  var from = root
+  while from < path.len {
+    let end = index_of(path, '/', from)
+    let size = end - from
+    let above = size == 2 && path[from] == '.' && path[from + 1] == '.'
+    if above && to > floor {
+      to -= 1
+      while to > floor && path[to] != '/' { to -= 1 }
+    } else if size > 0 && !(size == 1 && path[from] == '.') && !(above && root == 1) {
+      if to > root && to < from {
+        path[to] = '/'
+        to += 1
+      }
+      for i in 0..size { path[to + i] = path[from + i] }
+      to += size
+      if above { floor = to }
+    }
+    from = end + 1
+    prove 0 <= floor && floor <= to && to <= from && to <= path.len
+  }
+  less(it.joined, to)
+  if to == 0 { more(it.joined, 1)[0] = '.' }
+  if closed && it.joined.len > root { more(it.joined, 1)[0] = '/' }
+}
+// The path of what has that name in the directory, whatever the name is like.
+proc join(it: mut Walk, name: bytes) {
+  let directory: bytes = it.path
+  let parted = name.len > 0 && directory.len > 0 && !ends_with_slash(directory)
+  less(it.joined, 0)
+  write more(it.joined, directory.len + int(parted) + name.len) {
+    put loose directory else trap
+    if parted { put "/" else trap }
+    put loose name else trap
+  }
+  if wants(it, ABSOLUTE) { tidy(it) }
+}
+proc blame(it: mut Walk, path: bytes) -> Result {
+  less(it.trouble.path.bytes, 0)
+  append_to(it.trouble.path, path)
+  return TROUBLE
+}
+fn too_long(it: mut Walk, path: bytes) -> Result {
+  failed(it.trouble, ENAMETOOLONG, OPENING)
+  return blame(it, path)
+}
+
+// ── What has been found, none of it twice ──
+fn mixed(it: Walk, from: v16, text: bytes +32) -> v16 {
+  var state = from
+  var at = 0
+  while at + 16 < text.len {
+    state = scrambled(scrambled(unlike(state, text.v16(at)), it.key.v16(0)), it.key.v16(0))
+    at += 16
+  }
+  let last = both(text.v16(at), "\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".v16(16 - (text.len - at)))
+  return scrambled(scrambled(unlike(state, last), it.key.v16(0)), it.key.v16(0))
+}
+proc widen(it: mut Walk) {
+  let size = max(it.slots.len * (if it.slots.len < 524288 { 4 } else { 2 }), 512)
+  less(it.slots, 0)
+  let slots = more(it.slots, size)
+  let last: int in 0...4398046511104 = size - 8
+  let spans = it.spans
+  for i in 0..spans.count {
+    var place = bits(spans[i].hash) << 3
+    for tried in 0..size {
+      let at = int(place & bits(last))
+      if slots.u64(at) == 0 {
+        slots.u64(at) = (bits(spans[i].hash) << 32) | bits(i + 1)
+        break
+      }
+      place = place +% 8
+    }
+  }
+}
+proc is_found_at(it: Walk, index: int, start: int, size: int) -> bool requires 0 <= start && 0 <= size && size <= 4294967296 {
+  if index < 0 || index >= it.spans.count { trap }
+  let span = it.spans[index]
+  let found = it.found
+  if span.size != size || span.start > start || start > found.len - size { return false }
+  for i in 0..size { if found[span.start + i] != found[start + i] { return false } }
+  return true
+}
+// `front` ends with the last `/` of the path, and has been mixed.
+proc record(it: mut Walk, front: bytes +32, name: bytes +32) -> Result {
+  let size = front.len + name.len
+  if size >= 4294967296 { trap }
+  let hash = first_word(scrambled(mixed(it, it.front_hash, name), it.key.v16(0))) >> (if FAULTS { 61 } else { 32 })
+  let start = it.found.len
+  write more(it.found, size) { put front name else trap }
+  if it.defers {
+    add(it.spans, Found { start, size, hash: int(hash) })
+    return DONE
+  }
+  if it.slots.len < it.spans.count * 16 + 16 {
+    cold
+    widen(it)
+  }
+  let slots = it.slots
+  if slots.len < 16 { trap }
+  let last: int in 0...1099511627776 = slots.len - 8
+  var place = hash << 3
+  for tried in 0..slots.len {
+    let at = int(place & bits(last))
+    let slot = slots.u64(at)
+    if slot == 0 {
+      slots.u64(at) = (hash << 32) | bits(it.spans.count + 1)
+      add(it.spans, Found { start, size, hash: int(hash) })
+      return if it.collects { DONE } else { FOUND }
+    }
+    if (slot >> 32) == hash && is_found_at(it, int(slot & 0xffffffff) - 1, start, size) {
+      less(it.found, min(start, it.found.len))
+      return DONE
+    }
+    place = place +% 8
+  }
+  trap
+}
+// All at once, so that the processor waits for many slots at a time. A slot has the number of a span, and as much of its hash as fits.
+proc drop_repeated(it: mut Walk) {
+  let spans = it.spans
+  let size = int((bits(8) << min(64 - clz(bits(spans.count)), 32)) & 0xffffffffff)
+  if size < 8 { trap }
+  var kept = 0
+  scratch slots: zeroed bytes[size] frame 1024 {
+    let last: int in 0...1099511627776 = size - 4
+    let number = bits(last) >> 2
+    each_span: for i in 0..spans.count {
+      let span = spans[i]
+      let hash = bits(span.hash)
+      var place = hash << 2
+      for tried in 0..size {
+        let at = int(place & bits(last))
+        let slot = bits(slots.u32(at))
+        if slot == 0 {
+          slots.u32(at) = (hash & ~number) | bits(kept + 1)
+          if kept < i {
+            cold
+            spans[kept].start = span.start
+            spans[kept].size = span.size
+            spans[kept].hash = span.hash
+          }
+          kept += 1
+          continue each_span
+        }
+        if ((slot ^ hash) & ~number) == 0 && is_found_at(it, int(slot & number & 0xffffffff) - 1, span.start, span.size) { continue each_span }
+        place = place +% 4
+      }
+    }
+  }
+  less(it.spans, kept)
+  less(it.slots, 0)
+}
+proc record_path(it: mut Walk, path: bytes +32) -> Result {
+  let name = last_index_of(path, '/') + 1
+  it.front_hash = mixed(it, it.key.v16(0), path[..name])
+  return record(it, path[..name], path[name..])
+}
+
+// ── What is left to do ──
+// The parts from `parts` on have been added.
+fn add_work(it: mut Walk, front: bytes +32, name: bytes +32, link: bytes +32, parts: int in 0...2147483648, name_at: int in 0...1099511627776, is_link: bool, known: Known) {
+  let path = it.work_paths.len
+  write more(it.work_paths, front.len + name.len + link.len) { put front name link else trap }
+  add(it.work, Work { path, path_end: it.work_paths.len - link.len, name: name_at, device: it.status.device, node: it.status.node, parts, links: it.links.count, known, is_link })
+}
+proc add_entry(it: mut Walk, front: bytes +32, name: bytes +32, parts_and_kind: int in 0...4294967297) {
+  add_work(it, front, name, name[..0], parts_and_kind >> 1, front.len, (parts_and_kind & 1) != 0, NO_LINK)
+}
+fn has_been_followed(it: mut Walk, known: Known, target: bytes +32) -> bool {
+  let paths = whole(it.link_paths)
+  let links = it.links
+  for i in 0..links.count {
+    let link = links[i]
+    if link.known == known && (if known == BY_NODE { link.device == it.status.device && link.node == it.status.node } else { link.start <= link.end && link.end <= paths.len && same(paths[link.start..link.end], target) }) { return true }
+  }
+  return false
+}
+// `.` and `..` are added to the path. What is active then can be nothing.
+proc settle_active(it: mut Walk) or fail {
+  it.dotted = false
+  it.climbs = false
+  it.path_end = it.path.len
+  if it.active.count == 1 {
+    let parts = it.parts
+    var index = it.active[0].it
+    while index < parts.count && (parts[index].hint == HERE || parts[index].hint == ABOVE) {
+      if it.path.len > 0 && !(wants(it, ABSOLUTE) && ends_with_slash(it.path)) { more(it.path, 1)[0] = '/' }
+      more(it.path, 1)[0] = '.'
+      if parts[index].hint == ABOVE {
+        more(it.path, 1)[0] = '.'
+        it.climbs = true
+      }
+      it.dotted = true
+      index += 1
+    }
+    if it.dotted && it.path.len >= LONGEST_PATH {
+      too_long(it, it.path)
+      fail
+    }
+    if index >= parts.count {
+      less(it.active, 0)
+      return
+    }
+    it.active[0].it = parts[index].settled
+  }
+  it.files_match = can_files_match(it)
+}
+enum Taken { NOTHING_TO_DO = 0, A_DIRECTORY = 1, A_LINK = 2, NOT_TAKEN = 3 }
+proc take_work(it: mut Walk) -> Taken {
+  let left = it.work.count - 1
+  if left < 0 { return NOTHING_TO_DO }
+  let work = it.work[left]
+  let paths: bytes +32 = whole(it.work_paths)
+  if work.path > work.path_end || work.path_end > paths.len || work.parts > it.work_parts.count { trap }
+  if work.links < it.links.count {
+    less(it.link_paths, min(it.links[work.links].start, it.link_paths.len))
+    less(it.links, work.links)
+  }
+  if work.known != NO_LINK {
+    let start = it.link_paths.len
+    write more(it.link_paths, paths.len - work.path_end + 1) { put paths[work.path_end..] "\0" else trap }
+    add(it.links, Link { known: work.known, start, end: it.link_paths.len - 1, device: work.device, node: work.node })
+  }
+  less(it.path, 0)
+  write more(it.path, work.path_end - work.path) { put paths[work.path..work.path_end] else trap }
+  less(it.work_paths, min(work.path, it.work_paths.len))
+  less(it.active, 0)
+  let parts = it.work_parts
+  for i in work.parts..parts.count { add(it.active, Active { it: parts[i].it }) }
+  less(it.work_parts, min(work.parts, it.work_parts.count))
+  less(it.work, min(left, it.work.count))
+  it.name = work.name
+  if withdraw(it.ready) is there held { it.open = held }
+  if it.path.len >= LONGEST_PATH {
+    it.open = none
+    too_long(it, it.path)
+    return NOT_TAKEN
+  }
+  settle_active(it) else {
+    it.open = none
+    return NOT_TAKEN
+  }
+  if it.active.count == 0 {
+    it.open = none
+    return NOTHING_TO_DO
+  }
+  return if work.is_link { A_LINK } else { A_DIRECTORY }
+}
+fn path_for_system(it: mut Walk) -> text {
+  let path = whole(it.path)
+  path.u8(path.len) = 0
+  return ended_by_zero(path)
+}
+fn where(it: Walk) -> lent Directory { return it.open else it.root else trap }
+
+// What a directory is searched for has a name that is known.
+proc look_for(it: mut Walk, part: Part) -> Result {
+  let pattern = it.pattern
+  if part.start > part.end || part.end > pattern.len { trap }
+  let name: bytes = pattern[part.start..part.end]
+  less(it.joined, 0)
+  let copy = more(it.joined, name.len)
+  write copy { put loose name else trap }
+  copy.u8(copy.len) = 0
+  let path = ended_by_zero(copy)
+  look(where(it), path, true, it.status, it.trouble) else {
+    it.open = none
+    if it.trouble.errno == ENOENT { return DONE }
+    join(it, name)
+    return blame(it, it.joined)
+  }
+  it.open = none
+  if wants(it, ONLY_FILES) && (it.status.mode & 0xf000) != 0x8000 { return DONE }
+  join(it, name)
+  return record_path(it, whole(it.joined))
+}
+proc find_front(it: mut Walk, first: bool) {
+  less(it.front, 0)
+  if wants(it, ABSOLUTE) && (first || it.dotted) {
+    join(it, "x")
+    let joined: bytes +32 = whole(it.joined)
+    if joined.len < 1 { trap }
+    write more(it.front, joined.len - 1) { put joined[..joined.len - 1] else trap }
+  } else {
+    let path: bytes +32 = whole(it.path)
+    let parted = path.len > 0 && !ends_with_slash(path)
+    write more(it.front, path.len + int(parted)) {
+      put path else trap
+      if parted { put "/" else trap }
+    }
+  }
+  it.front_hash = mixed(it, it.key.v16(0), whole(it.front))
+}
+fn stop_listing(it: mut Walk) {
+  it.listing = false
+  it.open = none
+}
+open primitive read_records(it: mut Walk, directory: lent Directory) -> int {
+  less(it.records, 0)
+  let got = sys raw read_entries(directory, more(it.records, 8192))
+  less(it.records, if got in 0...8192 { got } else { 0 })
+  return got
+}
+fn fill_from(it: mut Walk, directory: lent Directory) or fail {
+  if it.access.source != DISK {
+    fill(directory, it.entries, it.trouble) else fail
+    return
+  }
+  let got = read_records(it, directory)
+  if got in 0...8192 { return }
+  failed(it.trouble, error_in(got), LISTING)
+  fail
+}
+proc list_more(it: mut Walk) or fail {
+  it.at = 0
+  it.listed = true
+  fill_from(it, where(it)) else {
+    stop_listing(it)
+    blame(it, it.path)
+    fail
+  }
+}
+fn entering(it: mut Walk, first: bool, opens: bool) -> Result {
+  if opens && it.open is none {
+    let directory = opened(it.access, it.root, path_for_system(it), it.trouble) else return blame(it, it.path)
+    it.open = directory
+  }
+  let parts = it.parts
+  if it.active.count == 1 && parts.count > 0 && it.active[0].it + 1 == parts.count && parts[parts.count - 1].hint == WHOLE { return look_for(it, parts[parts.count - 1]) }
+  find_front(it, first)
+  it.listing = true
+  if first {
+    it.listed = false
+    return DONE
+  }
+  list_more(it) else return TROUBLE
+  return DONE
+}
+proc enter(it: mut Walk) -> Result { return entering(it, false, true) }
+
+proc learn_links(it: mut Walk) {
+  let paths = whole(it.link_paths)
+  let links = it.links
+  let root = it.root else trap
+  own status: Status {
+    for i in 0..links.count {
+      let link = links[i]
+      if link.known != BY_PATH { continue }
+      if link.start > link.end || link.end >= paths.len { trap }
+      paths[link.end] = 0
+      look(root, ended_by_zero(paths[link.start..link.end]), true, status, it.trouble) else continue
+      link.known = BY_NODE
+      link.device = status.device
+      link.node = status.node
+    }
+  }
+}
+fn name_of_link(it: mut Walk) -> bytes +32 lead 64 {
+  let path = whole(it.path)
+  return path[min(it.name, path.len)..]
+}
+proc follow(it: mut Walk) -> Result {
+  let directory = opened(it.access, it.root, path_for_system(it), it.trouble) else {
+    if it.trouble.fatal { return TROUBLE }
+    if it.trouble.errno != ENOTDIR {
+      if wants(it, ERROR_ON_BROKEN_SYMLINKS) { return blame(it, it.path) }
+      if wants(it, ONLY_FILES) { return DONE }
+    }
+    let parts = it.parts
+    let name = name_of_link(it)
+    if !it.files_match || parts.count == 0 || is_skipped(it, name) || !fits_part(it, parts[parts.count - 1], name, is_hidden(it, name)) { return DONE }
+    return record_path(it, whole(it.path))
+  }
+  let base = it.work_parts.count
+  let name = name_of_link(it)
+  let matched = !is_skipped(it, name) && look_inside(it, name)
+  var known: Known = BY_PATH
+  if it.work_parts.count > base && it.links.count > 0 {
+    known = NO_LINK
+    if look(directory, ".", true, it.status, it.trouble) is there {
+      known = BY_NODE
+      learn_links(it)
+      if has_been_followed(it, BY_NODE, "") { less(it.work_parts, min(base, it.work_parts.count)) }
+    }
+  }
+  if it.work_parts.count > base {
+    let path: bytes +32 = whole(it.path)
+    add_work(it, path[..min(it.path_end, path.len)], path[..0], path[..if known == BY_PATH { path.len } else { 0 }], base, 0, false, known)
+    it.ready = directory
+  } else {
+    close_directory(directory)
+  }
+  if !matched || wants(it, ONLY_FILES) { return DONE }
+  return record_path(it, whole(it.path))
+}
+
+// An entry that does not come from a disk can have any name.
+proc take_offer(it: mut Walk, name: bytes +32 lead 64, target: bytes +32, type: u8) -> Result {
+  if is_skipped(it, name) { return DONE }
+  let parts = it.parts
+  let base = it.work_parts.count
+  var matched = false
+  if type == IS_DIRECTORY { matched = look_inside(it, name) && !wants(it, ONLY_FILES) }
+  if type == IS_LINK { follow_for(it, name) }
+  if type == IS_DIRECTORY && target.len > 0 && has_been_followed(it, BY_TARGET, target) { less(it.work_parts, min(base, it.work_parts.count)) }
+  let goes_on = it.work_parts.count > base
+  if type == IS_FILE || (type == IS_LINK && !goes_on && !wants(it, ONLY_FILES)) { matched = it.files_match && parts.count > 0 && fits_part(it, parts[parts.count - 1], name, is_hidden(it, name)) }
+  if !matched && !goes_on { return DONE }
+  join(it, name)
+  let path: bytes +32 = whole(it.joined)
+  if goes_on {
+    var end = path.len
+    while end > 0 && path[end - 1] == '/' { end -= 1 }
+    let by_target = type == IS_DIRECTORY && target.len > 0
+    add_work(it, path, path[..0], target[..if by_target { target.len } else { 0 }], base, path.len - (end - last_index_of(path[..end], '/') - 1), type == IS_LINK, if by_target { BY_TARGET } else { NO_LINK })
+  }
+  if !matched { return DONE }
+  return record_path(it, path)
+}
+proc list_offers(it: mut Walk) -> Result {
+  if !it.listed { list_more(it) else return TROUBLE }
+  let entries: bytes +32 lead 64 = whole(it.entries.bytes)
+  var at = it.at
+  while at + 19 <= entries.len {
+    let name = at + 19 + entries.u32(at + 8)
+    let end = name + entries.u32(at + 12)
+    if end > entries.len { trap }
+    it.at = end
+    let outcome = take_offer(it, entries[at + 19..name], entries[name..end], entries[at + 18])
+    if outcome != DONE { return outcome }
+    at = end
+  }
+  stop_listing(it)
+  return DONE
+}
+
+// Some file systems do not tell.
+chars told = "\x01\x02\x04\x06\x08\x0a\x0c"
+proc type_of(it: mut Walk, from: int, to: int) -> u8 requires 0 <= from && from <= to {
+  if to >= it.records.len { trap }
+  let entries = padded(it.records)
+  if !concerns(it, entries[from..to]) { return 0 }
+  entries[to] = 0
+  let name = ended_by_zero(entries[from..to])
+  look(where(it), name, false, it.status, it.trouble) else return 0
+  return (it.status.mode >> 12) & 15
+}
+proc malformed(it: mut Walk) -> Result {
+  failed(it.trouble, EIO, LISTING)
+  stop_listing(it)
+  return blame(it, it.path)
+}
+proc list_disk(it: mut Walk) -> Result {
+  let parts = it.parts
+  if parts.count == 0 { trap }
+  let last = parts[parts.count - 1]
+  let front: bytes +32 = whole(it.front)
+  let hides = !wants(it, DOT)
+  loop {
+    let entries = whole(it.records)
+    var at = it.at
+    while at < entries.len {
+      let from = at + 19
+      if from > entries.len { return malformed(it) }
+      let after = at + entries.u16(at + 16)
+      var to = from + ctz(alike(entries.v32(from), splat(0, 32)) | (bits(1) << min(entries.len - from, 32)))
+      if to == from + 32 { to = index_of(entries, 0, to) }
+      if after > entries.len || to >= after || to == from { return malformed(it) }
+      var type = entries[at + 18]
+      at = after
+      let dotted = entries[from] == '.'
+      if dotted && (to == from + 1 || (to == from + 2 && entries[from + 1] == '.')) { continue }
+      if is_skipped(it, entries[from..to]) { continue }
+      if !(type in told) {
+        cold
+        type = type_of(it, from, to)
+      }
+      let name: bytes +32 lead 64 = entries[from..to]
+      if type != IS_FILE {
+        let base = it.work_parts.count
+        if type == IS_DIRECTORY {
+          let matched = look_inside(it, name)
+          if it.work_parts.count > base { add_entry(it, front, name, base * 2) }
+          if matched && !wants(it, ONLY_FILES) && record(it, front, name) == FOUND {
+            it.at = at
+            return FOUND
+          }
+          continue
+        }
+        if type != IS_LINK { continue }
+        follow_for(it, name)
+        if it.work_parts.count > base {
+          add_entry(it, front, name, base * 2 + 1)
+          continue
+        }
+        if wants(it, ONLY_FILES) { continue }
+      }
+      if it.files_match && fits(it, last, name, dotted && hides) && record(it, front, name) == FOUND {
+        it.at = at
+        return FOUND
+      }
+    }
+    if it.listed && entries.len == 0 { break }
+    list_more(it) else return TROUBLE
+  }
+  stop_listing(it)
+  return DONE
+}
+
+proc proceed(it: mut Walk) -> Result {
+  loop {
+    if it.listing {
+      let listed = if it.access.source == DISK { list_disk(it) } else { list_offers(it) }
+      if listed != DONE { return listed }
+    }
+    var taken: Taken = NOTHING_TO_DO
+    for i in 0..it.work.count {
+      taken = take_work(it)
+      if taken != NOTHING_TO_DO { break }
+    }
+    let outcome = match taken {
+      NOTHING_TO_DO => return DONE
+      NOT_TAKEN => return TROUBLE
+      A_DIRECTORY => enter(it)
+      A_LINK => follow(it)
+    }
+    if outcome != DONE { return outcome }
+  }
+}
+
+// ── What is called from outside ──
+fn set_path(it: mut Walk, path: bytes) {
+  less(it.path, 0)
+  write more(it.path, path.len) { put loose path else trap }
+}
+proc begin(it: mut Walk) -> Result {
+  let pattern: bytes = it.pattern
+  let absolute = is_at(pattern, 0, '/')
+  var first = 0
+  if !absolute {
+    set_path(it, it.cwd)
+  } else if it.literal_end == 0 {
+    set_path(it, "/")
+    first = it.literal_part
+  } else {
+    set_path(it, pattern[..min(it.literal_end, pattern.len)])
+    first = it.literal_part + 1
+    if first >= it.parts.count {
+      if opened(it.access, none, path_for_system(it), it.trouble) is there directory {
+        close_directory(directory)
+      } else if it.trouble.fatal {
+        return TROUBLE
+      } else if it.trouble.errno != ENOTDIR {
+        return if it.trouble.errno == ENOENT { DONE } else { blame(it, it.path) }
+      }
+      it.pending = THE_PATTERN
+      return DONE
+    }
+  }
+  if it.path.len >= LONGEST_PATH { return too_long(it, it.path) }
+  let root = opened(it.access, none, path_for_system(it), it.trouble) else return blame(it, it.path)
+  it.root = root
+  if !absolute && !wants(it, ABSOLUTE) { less(it.path, 0) }
+  add(it.active, Active { it: first & 0x7fffffff })
+  settle_active(it) else return TROUBLE
+  if it.active.count == 0 { return DONE }
+  return entering(it, true, absolute || it.climbs)
+}
+proc start(it: mut Walk) or fail as "Walk::start" reports trouble {
+  let outcome = begin(it)
+  if outcome == TROUBLE { fail }
+  if outcome == FOUND { it.pending = LAST_FOUND }
+}
+fn found_at(it: Walk, index: int) -> bytes or fail {
+  if index < 0 || index >= it.spans.count { fail }
+  let span = it.spans[index]
+  if span.start > it.found.len - span.size { trap }
+  return it.found[span.start..span.start + span.size]
+}
+proc next_found(it: mut Walk) -> bytes? or fail as "Walk::next" reports trouble {
+  let pending = it.pending
+  it.pending = NOT_PENDING
+  if pending == THE_PATTERN { return it.path }
+  if pending == NOT_PENDING {
+    let outcome = proceed(it)
+    if outcome == TROUBLE { fail }
+    if outcome == DONE { return none }
+  }
+  return found_at(it, it.spans.count - 1) else trap
+}
+// All of it. `found` has the paths then.
+proc walk(it: mut Walk) or fail as "Walk::walk" reports trouble {
+  if it.parts.count == 0 { return }
+  it.collects = true
+  // Without `.` and `..` there is hardly any.
+  it.defers = true
+  for i in 0..it.parts.count { if it.parts[i].hint == HERE || it.parts[i].hint == ABOVE { it.defers = false } }
+  let troubled = begin(it) == TROUBLE || proceed(it) == TROUBLE
+  if it.defers { drop_repeated(it) }
+  it.defers = false
+  less(it.work, 0)
+  stop_listing(it)
+  it.ready = none
+  it.root = none
+  if troubled { fail }
+}
+proc found_count(it: Walk) -> int in 0...2147483648 { return it.spans.count }
+proc found(it: Walk, index: int in 0...2147483648) -> bytes or fail as "Walk::found" counted by found_count { return found_at(it, index) }
+proc followed_link(it: Walk) -> bool as "Walk::followed_link" { return it.links.count > 0 }

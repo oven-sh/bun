@@ -1,0 +1,102 @@
+// Reading and writing bytes.
+fn skip_over(set: chars) reads {
+  loop {
+    let n = first(outside(ahead(32), set))
+    advance(n)
+    if n < 32 { break }
+  }
+}
+
+primitive copy(to: mut bytes spill 32, from: bytes) requires to.len == from.len {
+  if slack(from) >= 32 {
+    var at = 0
+    loop {
+      to.v32(at) = from.v32(at)
+      at += 32
+      if at >= from.len { break }
+    }
+  } else {
+    prove false
+  }
+}
+
+// So many bytes of the vector, and zeros.
+fn first_of(v: v32, n: int in 0...32) -> v32 { return both(v, "\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0".v32(32 - n)) }
+fn last_of(v: v32, n: int in 0...32) -> v32 { return both(v, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff".v32(n)) }
+
+// For bytes that nothing can be read behind.
+primitive put_loose(from: bytes) writes or fail { put_some(from, false) else fail }
+// The same, with zeros behind them.
+primitive put_tidy(from: bytes) writes or fail { put_some(from, true) else fail }
+primitive put_some(from: bytes, tidy: bool) writes or fail {
+  let n = from.len
+  let to = room(n) else fail
+  if n < 32 {
+    if n == 0 { return }
+    let v = within_page(from) else {
+      cold
+      for i in 0..n { to[i] = from[i] }
+      return
+    }
+    to.v32(0) = if tidy { first_of(v, n) } else { v }
+    return
+  }
+  to.v32(n - 32) = from.v32(n - 32)
+  var at = 0
+  while at < n - 32 {
+    to.v32(at) = from.v32(at)
+    at += 32
+  }
+}
+
+fn same(a: bytes +32, b: bytes +32) -> bool {
+  if a.len != b.len { return false }
+  var at = 0
+  while at + 32 < a.len {
+    if differ(a.v32(at), b.v32(at)) != 0 { return false }
+    at += 32
+  }
+  return low(differ(a.v32(at), b.v32(at)), a.len - at) == 0
+}
+
+chars digit = '0'-'9'
+
+// ── What the compiler puts into loops that have nothing to do for most bytes ──
+// The bytes that are among `set`, if there are `some`, or are `c`, if that is a byte.
+fn standing_out(v: v32, set: chars, some: bool, c: int in -1...255) -> word {
+  if !some { return alike(v, splat(max(c, 0), 32)) }
+  if c < 0 { return inside(v, set) }
+  return inside(v, set) | alike(v, splat(c, 32))
+}
+fn next_standing_out(text: bytes, at: int, end: int, set: chars, some: bool, c: int in -1...255) -> int requires 0 <= at && at < end && end <= text.len {
+  let v = within_page(text[at..]) else {
+    cold
+    return at
+  }
+  return at + min(ctz(standing_out(v, set, some, c) | 0x100000000), end - at)
+}
+fn last_standing_out(text: bytes, at: int, least: int, set: chars, some: bool, c: int in -1...255) -> int requires 0 <= least && least <= at && at < text.len {
+  let base = max(at - 31, 0)
+  let v = within_page(text[base..]) else {
+    cold
+    return at
+  }
+  let found = low(standing_out(v, set, some, c), at - base + 1)
+  if found == 0 { return max(base, least) - 1 }
+  return max(base + 63 - clz(found), least - 1)
+}
+// The blocks are counted from the start of the text.
+fn end_of_block(at: int, end: int) -> int requires 0 <= at { return min((at >> 5) * 32 + 32, end) }
+fn standing_out_in_block(text: bytes, at: int, until: int, set: chars, some: bool, c: int in -1...255) -> word requires 0 <= at && at < until && until <= text.len && until <= (at >> 5) * 32 + 32 {
+  let base = (at >> 5) * 32
+  let v = within_page(text[base..]) else {
+    cold
+    return 0xffffffff
+  }
+  return low(standing_out(v, set, some, c), until - base)
+}
+fn next_of_block(marks: word, at: int) -> int requires 0 <= at && at <= 1125899906842624 { return at + ctz(marks >> (at & 31)) }
+fn not_beyond(at: int, to: int, stop: int) -> int {
+  if stop >= at && stop < to { return stop }
+  return to
+}

@@ -1,0 +1,149 @@
+// All that glob takes from outside: memory.
+foreign mi_malloc(size: int) -> word quiet = "mi_malloc"
+foreign mi_zalloc(size: int) -> word quiet = "mi_zalloc"
+foreign mi_rezalloc(at: word, size: int) -> word quiet = "mi_rezalloc"
+foreign mi_free(at: word) quiet = "mi_free"
+open foreign out_of_memory() quiet = "Bun__outOfMemory"
+
+primitive take_memory(size: int, zeroed: bool) -> word {
+  let at = if zeroed { mi_zalloc(size) } else { mi_malloc(size) }
+  if at == 0 {
+    out_of_memory()
+    trap
+  }
+  return at
+}
+primitive give_memory(at: word) { mi_free(at) }
+
+// A pile has 64 bytes in front of what it holds, and 32 behind its room. What has never been written is zero.
+trusted layout Pile lives thread size 24 {
+  at: word at 0
+  count: u64 in 0...1099511627776 at 8
+  room: u64 at 16 // odd as long as it shares its memory with other piles
+}
+primitive take_furniture(size: int) -> word { return take_memory(size, true) +% 64 }
+primitive room_for(total: int in 0...8796093022208, room: int, most: int in 0...1099511627776) -> int in 0...1099511627776 {
+  let more = int(bits(min(max(total + 33, min(room, most) * 2), most)) & 0x1fffffffffe)
+  trust more <= most
+  return more
+}
+// Where it is once it has room for `room`.
+primitive take_room(was: word, count: int in 0...1099511627776, shares: bool, room: int, scale: int in 1...4096, fits: bool) -> word {
+  let at = if fits { mi_rezalloc(pick(was == 0 || shares, bits(0), was -% 64), int(bits(room) *% bits(scale) & 0xfffffffffffff) + 96) } else { bits(0) }
+  if at == 0 {
+    out_of_memory()
+    trap
+  }
+  if shares {
+    let size = int(bits(count) *% bits(scale) & 0xffffff)
+    write bytes_at(32, at +% 64, size) { put loose bytes_at(0, was, size) else trap }
+    bytes_at(32, at +% 64 +% bits(size), 0).v32(0) = splat(0, 32)
+  }
+  return at +% 64
+}
+primitive proc grow_pile(address: word, total: int in 0...8796093022208, scale: int in 1...4096, most: int in 0...1099511627776) {
+  let pile = object(Pile, address)
+  let room = room_for(total, pile.room, most)
+  pile.at = take_room(pile.at, pile.count, (pile.room & 1) != 0, room, scale, total < most)
+  pile.room = room
+}
+primitive free_pile(at: word, room: int) { if at != 0 && (room & 1) == 0 { mi_free(at -% 64) } }
+
+primitive clear(to: mut bytes +32 spill 32) {
+  var at = 0
+  while at < to.len {
+    to.v32(at) = splat(0, 32)
+    at += 32
+  }
+}
+
+// ── Characters ──
+// How many bytes the first one announces.
+fn announced(c: int in 0...255) -> int in 1...4 {
+  if c < 0xc0 || c > 0xf7 { return 1 }
+  if c < 0xe0 { return 2 }
+  if c < 0xf0 { return 3 }
+  return 4
+}
+// What is ill-formed counts as one character for as long as it could have become one.
+proc wide_size(text: bytes, at: int) -> int in 1...4 requires 0 <= at && at < text.len ensures at + result <= text.len {
+  let c = text[at]
+  if !(c in 0xc2...0xf4) || at + 1 >= text.len { return 1 }
+  let d = text[at + 1]
+  if !(d in 0x80...0xbf) || (c == 0xe0 && d < 0xa0) || (c == 0xed && d > 0x9f) || (c == 0xf0 && d < 0x90) || (c == 0xf4 && d > 0x8f) { return 1 }
+  if c < 0xe0 || at + 2 >= text.len || !(text[at + 2] in 0x80...0xbf) { return 2 }
+  if c < 0xf0 || at + 3 >= text.len || !(text[at + 3] in 0x80...0xbf) { return 3 }
+  return 4
+}
+fn size_at(text: bytes, at: int) -> int in 1...4 requires 0 <= at && at < text.len {
+  if text[at] < 128 { return 1 }
+  return wide_size(text, at)
+}
+proc wide_code(text: bytes, at: int, size: int in 1...4) -> int in 0...2097151 requires 0 <= at && at <= text.len - size {
+  let c = text[at]
+  if size == 1 || size != announced(c) { return 0xfffd }
+  var code = bits(c) & (bits(0x7f) >> size)
+  for i in 1..size { code = (code << 6) | (bits(text[at + i]) & 63) }
+  return int(code & 0x1fffff)
+}
+fn code_at(text: bytes, at: int, size: int in 1...4) -> int in 0...2097151 requires 0 <= at && at + size <= text.len {
+  if text[at] < 128 { return text[at] }
+  return wide_code(text, at, size)
+}
+fn is_at(text: bytes, at: int, c: int) -> bool requires 0 <= at { return at < text.len && text[at] == c }
+fn separates(c: int) -> bool { return c == '/' || (WINDOWS && c == '\\') }
+
+// ── Looking for bytes that have nothing around them ──
+fn first_among(text: bytes, set: chars, from: int) -> int requires 0 <= from && from <= text.len {
+  var at = from
+  while at + 32 <= text.len {
+    let found = inside(text.v32(at), set)
+    if found != 0 { return at + ctz(found) }
+    at += 32
+  }
+  while at < text.len && !(text[at] in set) { at += 1 }
+  return at
+}
+// The length, if it is not there.
+proc index_of(text: bytes, c: int in 0...255, start: int) -> int requires 0 <= start ensures 0 <= result && result <= text.len && min(start, text.len) <= result {
+  var at = min(start, text.len)
+  while at + 32 <= text.len {
+    let found = alike(text.v32(at), splat(c, 32))
+    if found != 0 { return at + ctz(found) }
+    at += 32
+  }
+  while at < text.len && text[at] != c { at += 1 }
+  return at
+}
+proc is_ascii(text: bytes) -> bool {
+  let n = text.len
+  if n < 32 {
+    if n == 0 { return true }
+    let v = within_page(text) else {
+      cold
+      for i in 0..n { if text[i] > 127 { return false } }
+      return true
+    }
+    return low(highs(v), n) == 0
+  }
+  var all = text.v32(n - 32)
+  var at = 0
+  while at < n - 32 {
+    all = either(all, text.v32(at))
+    at += 32
+  }
+  return highs(all) == 0
+}
+// -1, if it is not there.
+fn last_index_of(text: bytes, c: int) -> int {
+  var at = text.len - 1
+  while at >= 0 && text[at] != c { at -= 1 }
+  return at
+}
+fn contains(text: bytes, c: int in 0...255) -> bool { return index_of(text, c, 0) < text.len }
+
+// ── Bytes that an object owns ──
+layout Text lives owner shows text_of { bytes: pile bytes }
+proc text_of(text: Text) -> bytes { return text.bytes }
+proc append_to(text: mut Text, from: bytes) { write more(text.bytes, from.len) { put loose from else trap } }
+fn append_byte(text: mut Text, c: int in 0...255) { more(text.bytes, 1)[0] = c }

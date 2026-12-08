@@ -1,0 +1,459 @@
+// The objects of the JavaScript engine, as they are laid out today.
+include "root.h"
+include "ZigGlobalObject.h"
+include "BunClientData.h"
+include "headers-handwritten.h"
+include "JSNextTickQueue.h"
+include "<JavaScriptCore/AOTObject.h>"
+include "<JavaScriptCore/FunctionExecutable.h>"
+include "<JavaScriptCore/InternalFieldTuple.h>"
+include "<JavaScriptCore/JSCellButterfly.h>"
+include "<JavaScriptCore/JSONObject.h>"
+include "<JavaScriptCore/JSPromise.h>"
+include "<JavaScriptCore/JSRawJSONObject.h>"
+include "<JavaScriptCore/LocalAllocator.h>"
+include "<JavaScriptCore/MicrotaskQueue.h>"
+include "<JavaScriptCore/PropertyTable.h>"
+include "<JavaScriptCore/StructureInlines.h>"
+include "<JavaScriptCore/VMEntryRecord.h>"
+include "<JavaScriptCore/VMEntryScope.h>"
+include "<JavaScriptCore/VMTrapsInlines.h>"
+include "<wtf/SIMDUTF.h>"
+include "<sys/mman.h>"
+
+tagged js {
+  undefined when self == 0x0a
+  null when self == 0x02
+  nullish when self & ~8 == 2
+  int32: i32 when self >= 0xfffe000000000000 = sext32(self)
+  cell: Cell when self & 0xfffe000000000002 == 0
+}
+tagged slot {
+  empty when self == 0
+  value: js when self != 0
+}
+
+trusted layout Construction = "JSC::CallFrame" extends CallFrame lives scope size 112 {}
+cell Cell = "JSC::JSCell" is value {
+  shape: u32 = "m_structureID"
+  kind: fixed u8 = "m_type"
+  color: u8 = "m_cellState"
+  state Text: String when kind == c"JSC::StringType"
+  state Huge when kind == c"JSC::HeapBigIntType"
+  state Later: Promise when kind == c"JSC::JSPromiseType"
+  state Plain: Object when kind == c"JSC::FinalObjectType"
+  state Record: Compiled_object when kind == c"JSC::CompiledObjectType"
+  state Function: Closure when kind == c"JSC::JSFunctionType"
+  state Wrapper: Wrapped when kind == c"WebCore::JSDOMWrapperType"
+}
+cell Wrapped = "JSC::JSDestructibleObject" extends Cell is object { class: fixed word = "m_classInfo" }
+
+open primitive small_number(n: int in 0...0x7fffffff) -> js { return tagged(js, bits(n) | 0xfffe000000000000) }
+
+// What has just been allocated owes its content.
+linear Blank
+
+// ── Strings ──
+cell String = "JSC::JSString" extends Cell is value {
+  fiber: word = "m_fiber"
+  state Flat when fiber & 1 == 0 { characters: Characters = "m_fiber" }
+  state Joined: Rope when fiber & 3 == 1
+  state Cut: Rope when fiber & 3 == 3
+}
+trusted layout Characters = "WTF::StringImpl" lives alloc {
+  length: fixed u32 in 0...0x7fffffff = "m_length"
+  flags: fixed w32 = "m_hashAndFlags"
+  start: fixed word = "m_data16Char"
+  state Latin1 when flags & c"WTF::StringImpl::flagIs8Bit()" != 0 { bytes: fixed bytes of length = "m_data8" }
+  state Wide when flags & c"WTF::StringImpl::flagIs8Bit()" == 0
+  state Symbol when flags & c"WTF::StringImpl::s_hashFlagStringKindIsSymbol" != 0
+}
+open primitive pairs_of(c: Characters.Wide) -> bytes { return region_of(c, c.start, c.length * 2) }
+cell Rope = "JSC::JSRopeString" extends Cell {
+  first: word = "m_fiber"
+  length: fixed u32 in 1...0x7fffffff at c"JSC::JSRopeString::offsetOfLength()"
+  low: word at c"JSC::JSRopeString::offsetOfFiber1Lower()"
+  high: word at c"JSC::JSRopeString::offsetOfFiber2()"
+}
+open primitive first_part(r: Rope) -> String { return object(String, r.first & ~7) }
+open primitive second_part(r: Rope) -> String { return object(String, r.low & 0xffffffffffff) }
+open primitive third_part(r: Rope) -> String or fail {
+  let p = r.high >> 16
+  if p == 0 { fail }
+  return object(String, p)
+}
+open primitive cut_at(r: Rope) -> int in 0...0xffffffffffff { return int(r.high >> 16) }
+open foreign flatten(s: String) gc writes String.fiber = cpp `static_cast<JSRopeString*>(s)->resolveRope(nullptr)`
+fn characters_of(s: String) -> Characters or fail {
+  if !(s is Flat) { flatten(s) }
+  return (s as Flat).characters
+}
+owned Text = cpp "WTF::StringImpl" rust "bun_alloc::WTFStringImpl"
+open foreign share(c: Characters) -> Text quiet = cpp `*c`
+open foreign utf8_of_latin1(from: bytes, into: mut bytes) -> int reads requires into.len >= from.len * 2 ensures 0 <= result && result <= into.len = cpp `simdutf::convert_latin1_to_utf8((const char*) from.data(), from.size(), (char*) into.data())`
+// 0 if a surrogate stands alone.
+open foreign utf8_of_pairs(from: bytes, into: mut bytes) -> int reads requires into.len * 2 >= from.len * 3 ensures 0 <= result && result <= into.len = cpp `simdutf::convert_utf16le_to_utf8((const char16_t*) from.data(), from.size() / 2, (char*) into.data())`
+// Empty if there is nothing to write, or if something has been thrown.
+open foreign stringify(global: Global, value: js) -> String js = cpp `jsString(global->vm(), JSONStringify(global, value, jsUndefined()))`
+open foreign as_it_is(global: Global, json: String) -> slot gc = cpp `JSRawJSONObject::tryCreate(global->vm(), global->rawJSONObjectStructure(), json)`
+
+// Characters that no string owns yet.
+trusted layout Unowned = "WTF::StringImpl" lives alloc {
+  owners: w32 = "m_refCount"
+  length: u32 = "m_length"
+  start: word = "m_data8"
+  flags: w32 = "m_hashAndFlags"
+}
+cell Newborn size 16 { header: word at 0; fiber: word at 8 }
+linear Orphan
+record Draft { characters: Unowned, bytes: mut bytes +32 spill 32, blank: Blank, orphan: Orphan }
+const TAIL = c"WTF::StringImpl::tailOffset<Latin1Character>()"
+foreign characters(size: int) -> word quiet = cpp `WTF::StringImplMalloc::malloc(size)`
+foreign report(vm: Machine, cell: Cell, size: int) gc = cpp `vm->heap.reportExtraMemoryAllocated(cell, size)`
+open primitive draft(length: int in 2...65536) -> Draft {
+  let at = characters(length + TAIL + 32)
+  let c = fresh(Unowned, at)
+  c.owners = c"WTF::StringImpl::s_refCountIncrement"
+  c.length = length
+  c.start = at +% TAIL
+  c.flags = c"WTF::StringImpl::s_hashFlag8BitBuffer | WTF::StringImpl::s_hashFlagDidReportCost"
+  return Draft { characters: c, bytes: region(c, TAIL, length, 32), blank: owing(Blank, c), orphan: owing(Orphan, c) }
+}
+open primitive adopted(realm: Realm, d: Draft) -> String {
+  let fiber = bits(d.characters)
+  let length = d.bytes.len
+  let at = allocate(realm, realm.string_cells, 16)
+  let cell = fresh(Newborn, at)
+  cell.header = realm.string_header
+  cell.fiber = fiber
+  settle(d.orphan)
+  let s = object(String, at)
+  if length > c"JSC::Heap::minExtraMemory" { cold; report(realm.vm, s, length) }
+  return s
+}
+
+// ── Promises ──
+cell Promise = "JSC::JSPromise" extends Cell is object ours from realm.promise_cells {
+  header: fixed word at 0 init realm.promise_header
+  butterfly: word at 8 init 0
+  packed: word = "m_packed"
+  state Open when (packed >> 48) & 3 == 0 { reaction: slot = "m_slot" }
+  state Kept when (packed >> 48) & 3 == 1 { value: js = "m_slot" }
+}
+open primitive mark_handled(p: Promise) { p.packed = p.packed | (4 << 48) }
+
+open foreign then(global: Global, promise: Promise, kept: js, broken: js, context: js) gc writes Promise.all = cpp `promise->performPromiseThenWithContext(global->vm(), global, kept, broken, jsUndefined(), context)`
+
+// ── Objects ──
+cell Object = "JSC::JSObject" extends Cell is object { butterfly: word at 8 }
+cell Values = "JSC::JSCellButterfly" extends Cell {
+  count: fixed u32 in 0...4096 at 8
+  items: inline mut values of count at 16
+}
+cell Molten extends Cell size 16 { header: word at 0; second: word at 8 }
+record Casting { cell: Cell, values: mut values, blank: Blank }
+foreign room_for_values(vm: Machine, count: int) -> word gc = cpp `JSCellButterfly::create(*vm, CopyOnWriteArrayWithContiguous, count)`
+open primitive new_values(vm: Machine, count: int in 1...4096) -> Casting {
+  let at = room_for_values(vm, count)
+  let c = fresh(Molten, at)
+  return Casting { cell: object(Cell, at), values: blank_slots(c, 16, count), blank: owing(Blank, c) }
+}
+open primitive values_in(c: Casting) -> Values { return object(Values, bits(c.cell)) }
+
+cell Shape = "JSC::Structure" extends Cell {
+  blob: fixed w32 = "m_blob.u.word"
+  home: fixed word = "m_realm"
+  prototype: slot = "m_prototype"
+  facts: w32 = "m_bitField"
+  indexing: w8 = "m_blob.u.fields.indexingModeIncludingHistory"
+  capacity: fixed u8 = "m_inlineCapacity"
+}
+open foreign shape_of(c: Cell) -> Shape reads = cpp `c->structure()`
+// What the cells of this shape start with.
+open primitive header_for(shape: Shape) -> word { return (bits(shape) & 0xffffffff) | (shape.blob << 32) }
+const CHANGES: word = c"JSC::Structure::s_dictionaryKindBits"
+const ACCESSORS: word = c"JSC::Structure::s_hasAnyKindOfGetterSetterPropertiesBits"
+const ELEMENTS: word = c"JSC::IndexingShapeMask"
+const HIDDEN = c"JSC::PropertyAttribute::DontEnum"
+
+cell Table = "JSC::PropertyTable" extends Cell {
+  index_size: u32 = "m_indexSize"
+  index: word = "m_indexVector"
+  count: u32 in 0...0xffffff = "m_keyCount"
+  removed: u32 = "m_deletedCount"
+  state Small when index & 1 == 1 && removed == 0
+}
+foreign table_of(vm: Machine, shape: Shape) -> Table gc = cpp `shape->ensurePropertyTable(*vm)`
+// The properties that all objects of a shape have, in the order in which they were added.
+sealed record Listing { shape: Shape, table: Table.Small }
+open primitive listing(vm: Machine, shape: Shape) -> Listing or fail {
+  if shape.facts & (CHANGES | ACCESSORS) != 0 { fail }
+  return Listing { shape, table: table_of(vm, shape) as Small }
+}
+trusted layout Entry size 8 { packed: word at 0 }
+sealed record Property { of: Shape, name: Characters, place: int in 0...255, attributes: int in 0...255 }
+open primitive property(all: Listing, i: int) -> Property requires 0 <= i && i < all.table.count {
+  let packed = object(Entry, (all.table.index -% 1) +% all.table.index_size +% bits(i) *% 8).packed
+  return Property { of: all.shape, name: object(Characters, packed & 0xffffffffffff), place: int(packed >> 56), attributes: int((packed >> 48) & 255) }
+}
+const OUTSIDE = c"JSC::firstOutOfLineOffset"
+open foreign has_iterator(vm: Machine, object: Cell) -> bool gc = cpp `asObject(object)->hasNonReifiedStaticProperties() || asObject(object)->getDirect(*vm, vm->propertyNames->iteratorSymbol)`
+open foreign empty_object(global: Global) -> js gc = cpp `constructEmptyObject(global->vm(), global->nullPrototypeObjectStructure())`
+
+// What `bun build --compile` makes of an object literal. Its shape and its order say which fields it has.
+cell Compiled_object = "JSC::AOT::Object" extends Cell size 12 { order: w32 at c"JSC::AOT::offsetOfOrderWord" }
+trusted layout Field = "JSC::AOT::FieldAsProperty" { name: Characters }
+open foreign is_listed(o: Compiled_object) -> bool gc = cpp `!o->layout().hasFieldsWithSymbolKeys && !o->hasFlagsInOrderWord() && o->fieldsInKeyOrder()`
+open foreign fields_of(o: Compiled_object) -> bytes gc = cpp `asBytes(o->fieldsInKeyOrder().value_or(std::span<const AOT::FieldAsProperty> {}))`
+open primitive field_in(fields: bytes, i: int in 0...15) -> Field requires (i + 1) * size_of(Field) <= fields.len { return object(Field, bits(fields.address + i * size_of(Field))) }
+open foreign value_of(o: Compiled_object, field: Field) -> slot gc = cpp `o->readListedField(*field)`
+
+// ── The heap ──
+trusted layout Cells = "JSC::LocalAllocator" lives thread {
+  next: cache word = "m_freeList.m_intervalStart"
+  end: cache word = "m_freeList.m_intervalEnd"
+  later: cache word = "m_freeList.m_nextInterval"
+  secret: word = "m_freeList.m_secret"
+  size: fixed u32 = "m_freeList.m_cellSize"
+}
+trusted layout Gap = "JSC::FreeCell" { scrambled: word = "scrambledBits" }
+foreign clear_stack(vm: Machine) gc = cpp `sanitizeStackForVM(*vm)`
+foreign new_block(vm: Machine, cells: Cells) -> word gc writes Cells.all = cpp `cells->allocateSlowCase(vm->heap, cells->cellSize(), nullptr, AllocationFailureMode::Assert)`
+open primitive next_gap(vm: Machine, cells: Cells) -> word {
+  let gap = cells.later
+  if gap & 1 != 0 {
+    clear_stack(vm)
+    return new_block(vm, cells)
+  }
+  let both = object(Gap, gap).scrambled ^ cells.secret
+  cells.next = gap +% cells.size
+  cells.end = gap +% (both >> 32)
+  cells.later = gap +% bits(sext32(both))
+  return gap
+}
+proc more_cells(vm: Machine, cells: Cells) -> word { return next_gap(vm, cells) }
+primitive allocate(realm: Realm, cells: Cells, size: int) -> word {
+  let at = cells.next
+  if at < cells.end {
+    cells.next = at +% size
+    return at
+  }
+  cold
+  return more_cells(realm.vm, cells)
+}
+foreign remember(vm: Machine, cell: Cell) quiet writes Cell.color = cpp `vm->heap.writeBarrierSlowPath(cell)`
+
+// Memory that is all 0 and costs nothing until it is touched.
+linear Pages
+sys map(size: int) = 9 (0, size, c"PROT_READ | PROT_WRITE", c"MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE", -1, 0)
+sys unmap(at: word, size: int) = 11 (at, size)
+primitive pages(size: int) -> word or fail { return bits(sys map(size)) }
+
+// ── The machine ──
+cell Global = "Zig::GlobalObject" rust "bun_jsc::JSGlobalObject" extends Cell ours {
+  vm: fixed Machine = "m_vm"
+  host: fixed Host = "m_bunVM"
+  debugger: word = "m_debugger"
+  graphs: word = "m_moduleGraphs"
+  context: fixed Pair = "m_asyncContextData"
+  ticks: Ticks? = "m_nextTickQueue"
+  held: Values? = "m_doughHeld"
+  ready: u64 in 0...1 = "m_dough[0]"
+  state Ready: Realm when ready != 0 for good
+}
+cell Pair = "JSC::InternalFieldTuple" extends Cell { current: js = "m_internalFields[0]" }
+cell Ticks = "Bun::JSNextTickQueue" extends Cell { scheduled: word = "m_internalFields[0]" }
+trusted layout Gate lives thread size 1 { closed: u8 at 0 }
+trusted layout Epoch lives thread size 8 { now: word at 0 }
+global time_zone: Epoch = own "Dough__timeZoneEpoch"
+global languages: Epoch = "_ZN3JSC9IntlCache16s_languagesEpochE"
+
+trusted layout Machine = "JSC::VM" lives thread ours {
+  scope: EntryScope? = "entryScope"
+  exception: word = "m_exception"
+  last_exception: word = "m_lastException"
+  deferrals: w32 = "heap.m_deferralDepth"
+  traps_deferred: bool at c"JSC::VM::offsetOfTraps() + OFFSET((JSC::VMTraps), m_trapsDeferred)"
+  stack_top: word = "m_lastStackTop"
+  traps: w32 at c"JSC::VM::offsetOfTraps() + JSC::VMTraps::offsetOfTrapsBits()"
+  stack_limit: word at c"JSC::VM::offsetOfSoftStackLimit()"
+  services: w16 = "m_entryScopeServicesRawBits"
+  no_entry: w32 = "disallowVMEntryCount"
+  forbidden: w8 = "m_executionForbidden"
+  did_enter: bool = "didEnterVM"
+  entries: word = "m_outermostEntryCount"
+  outside_entries: w32 = "m_entryCountFromOutside"
+  weak_version: word = "m_currentWeakRefVersion"
+  tainted: bool = "m_mightBeExecutingTaintedCode"
+  drain_delay: word = "m_drainMicrotaskDelayScopeCount"
+  filling: w8 = "m_aotState.hasObjectsBeingFilled"
+  eager_loads: word = "m_aotState.modulesWithEagerLoads"
+  rejected: w32 = "m_aboutToBeNotifiedRejectedPromises.m_size"
+  microtasks: fixed Microtasks = "m_defaultMicrotaskQueue"
+  black: u32 = "heap.m_barrierThreshold"
+  nothing: fixed String = "smallStrings.m_emptyString"
+  letters: fixed String[256] = "smallStrings.m_singleCharacterStrings"
+}
+trusted layout Microtasks = "JSC::MicrotaskQueue" lives thread {
+  start: word = "m_queue.m_queue.m_start"
+  end: word = "m_queue.m_queue.m_end"
+  kept_start: word = "m_toKeep.m_queue.m_start"
+  kept_end: word = "m_toKeep.m_queue.m_end"
+}
+trusted layout EntryScope lives scope { vm: Machine; realm: Global }
+
+trusted layout Host = rust "bun_jsc::VirtualMachineRef" lives thread ours {
+  context: word = "entered_context"
+  root: fixed u32 = "root_context.id"
+  graph_count: word = "graph_contexts.keys.len"
+  no_drain: w8 = "suppress_microtask_drain"
+  deferred_called: w8 = "deferred_task_called_js"
+  in_deferred: w8 = "is_inside_deferred_task_queue"
+  test_step: w8 = "has_pending_test_step"
+  entered: counting word = "event_loop.entered_event_loop_count"
+  owes_checkpoint: bool = "event_loop.owes_checkpoint"
+  deferred_count: word = "event_loop.deferred_tasks.map.keys.len"
+  deferred_posted: bool = "event_loop.deferred_tasks.posted_since_run"
+  deferred_passes: w32 = "event_loop.deferred_tasks.passes"
+}
+fn root_context(host: Host) -> word { return bits(host.root) << (rust"bun_jsc::VirtualMachineRef.entered_context.Some.__0" - rust"bun_jsc::VirtualMachineRef.entered_context") * 8 | rust"tag bun_jsc::VirtualMachineRef.entered_context.Some" }
+
+// For a while nothing is collected, nothing interrupts, and nothing has been thrown.
+linear Hush
+record Hushed { deferred: bool, exception: word, last: word, hush: Hush }
+foreign forget_exception(vm: Machine) quiet writes Machine.traps = cpp `vm->traps().clearTrap(VMTraps::NeedExceptionHandling)`
+foreign recall_exception(vm: Machine) quiet writes Machine.traps = cpp `vm->traps().fireTrap(VMTraps::NeedExceptionHandling)`
+open primitive hush(vm: Machine) -> Hushed {
+  let before = Hushed { deferred: vm.traps_deferred, exception: vm.exception, last: vm.last_exception, hush: owing(Hush, vm) }
+  vm.deferrals = (vm.deferrals +% 1) & 0xffffffff
+  vm.traps_deferred = true
+  vm.exception = 0
+  vm.last_exception = 0
+  if before.exception != 0 { forget_exception(vm) }
+  return before
+}
+open primitive speak(vm: Machine, before: Hushed) {
+  if before.exception != 0 { recall_exception(vm) }
+  vm.exception = before.exception
+  vm.last_exception = before.last
+  vm.traps_deferred = before.deferred
+  vm.deferrals = (vm.deferrals -% 1) & 0xffffffff
+  settle(before.hush)
+}
+
+// ── Calls ──
+trusted layout CallFrame = "JSC::CallFrame" lives scope size 112 {
+  callee: fixed js at 24
+  count: fixed u32 at 32
+  this: fixed js at 40
+  arguments: js[8] at 48
+}
+primitive argument(caller: CallFrame, i: int) -> js {
+  if i + 1 < caller.count { return caller.arguments[i] }
+  return undefined
+}
+
+open primitive replace_argument(caller: CallFrame, i: int in 0...7, value: js) requires i + 1 < caller.count { caller.arguments[i] = value }
+
+cell Closure = "JSC::JSFunction" extends Cell is object {}
+cell Executable = "JSC::FunctionExecutable" extends Cell {
+  compiled: Compiled? = "m_jitCodeForCall"
+  block: word = "m_codeBlockForCall"
+}
+trusted layout Compiled = "JSC::JITCode" { entry: word = "m_addressForCall" }
+open foreign is_native(f: Closure) -> bool reads = cpp `f->isHostFunction()`
+open foreign code_of(f: Closure) -> Executable reads = cpp `f->jsExecutable()`
+open foreign parameters_of(code: Executable) -> int reads = cpp `code->parameterCount()`
+open foreign home_of(f: Closure) -> Global reads = cpp `static_cast<Zig::GlobalObject*>(f->scope()->realm())`
+open foreign is_compiled(f: js) -> bool reads = cpp `getCallData(f).type == CallData::Type::Compiled`
+open foreign entry_of(f: js) -> word reads = cpp `getCallData(f).compiled.entrypoint`
+open foreign home_of_compiled(f: js) -> Global reads = cpp `static_cast<Zig::GlobalObject*>(getCallData(f).compiled.realm)`
+foreign new_function(global: Global, entry: word) -> js gc = cpp `JSFunction::create(global->vm(), global, 2, String(), (EncodedJSValue (*)(JSGlobalObject*, CallFrame*)) entry, ImplementationVisibility::Public)`
+
+within "src/runtime/server/server_body.rs"
+open foreign call_from_outside(global: Global, f: js, this: js, a: js, b: js) -> js js = rust `f.call(global, this, &[a, b]).unwrap_or_else(|e| global.take_exception(e))`
+open foreign take_thrown(global: Global) -> js js = rust `bun_jsc::from_js_host_call(global, || JSValue::ZERO).unwrap_or_else(|e| global.take_exception(e))`
+open foreign drain(host: Host) -> bool js = rust `host.event_loop().drain_microtasks().is_ok()`
+open foreign decoded(global: Global, utf8: bytes) -> String gc = rust `bun_jsc::StringJsc::to_js(&BunString::clone_utf8(utf8), global).unwrap().encoded()`
+within anything
+open foreign has_thrown(vm: Machine) -> bool js = cpp `vm->hasExceptionsAfterHandlingTraps()`
+open foreign on_the_way_out(vm: Machine) js = cpp `vm->executeEntryScopeServicesOnExit()`
+
+open primitive may_run(realm: Realm) -> bool {
+  return realm.gate.closed == 0 && realm.host.graph_count == 0
+}
+
+// An entry from outside sees to what has changed until now.
+proc call_slowly(realm: Realm, f: js, this: js, a: js, b: js) -> js {
+  if COUNTING { note(SLOW_CALL) }
+  if realm.vm.scope is none { realm.epoch = time_zone.now +% languages.now }
+  return call_from_outside(realm, f, this, a, b)
+}
+proc leave_slowly(realm: Realm, result: js) -> js {
+  if realm.vm.services != 0 { on_the_way_out(realm.vm) }
+  if has_thrown(realm.vm) { return take_thrown(realm) }
+  return result
+}
+
+record Way { entry: word, block: word }
+primitive way_into(f: Route.Runs) -> Way or fail {
+  if f.code is some code { return Way { entry: (code.compiled as some).entry, block: code.block } }
+  if f.entry == 0 { fail }
+  return Way { entry: f.entry, block: 0 }
+}
+// What is thrown comes back as the result.
+primitive call_with_2(realm: Realm, f: Route.Runs, this: js, a: js, b: js) -> js {
+  let vm = realm.vm
+  if way_into(f) is there way && vm.scope is none
+    && (vm.services | vm.no_entry | vm.traps | vm.forbidden | realm.debugger | ((time_zone.now +% languages.now) ^ realm.epoch)) == 0
+    && vm.stack_limit < stack_pointer() {
+    frame scope = EntryScope { vm, realm: f.home }
+    vm.scope = scope
+    vm.entries = vm.entries +% 1
+    vm.outside_entries = vm.outside_entries +% 1
+    vm.last_exception = 0
+    let result = enter_js(way.entry, vm, way.block, f.callee, this, a, b)
+    vm.scope = none
+    vm.did_enter = true
+    if (vm.services | vm.traps) == 0 { return result }
+    cold
+    return leave_slowly(realm, result)
+  }
+  cold
+  return call_slowly(realm, f.callee, this, a, b)
+}
+
+primitive nothing_waits(realm: Realm) -> bool {
+  let vm = realm.vm
+  let host = realm.host
+  let tasks = vm.microtasks
+  if realm.ticks is some ticks && ticks.scheduled != 0xfffe000000000000 && ticks.scheduled != 0 { return false }
+  return vm.scope is none && (vm.rejected | vm.traps | vm.no_entry | (tasks.start ^ tasks.end) | (tasks.kept_start ^ tasks.kept_end) | vm.drain_delay | vm.eager_loads
+    | realm.graphs | host.deferred_count | realm.loop.quic | vm.filling | vm.forbidden | host.no_drain | host.deferred_called | host.test_step | bits(realm.gate.closed)) == 0
+}
+// Runs what waits for the end of a turn. Fails if that is not the end of it.
+primitive run_checkpoint(realm: Realm) or fail {
+  if !nothing_waits(realm) {
+    if !drain(realm.host) || !nothing_waits(realm) { fail }
+  }
+  let vm = realm.vm
+  let host = realm.host
+  vm.weak_version = vm.weak_version +% 1
+  vm.tainted = false
+  realm.context.current = undefined
+  host.deferred_passes = host.deferred_passes +% 1
+  host.deferred_posted = false
+  host.owes_checkpoint = false
+}
+
+// ── A piece of the stack on which other code can be left standing ──
+trusted layout Context lives scope { stack: word; next: word; first: word; frame: word; second: word; code: word; then: word; unused: word }
+foreign swap(from: Context, to: Context, value: word) -> word js prompt = "Dough_swap"
+foreign swap_in_silence(from: Context, to: Context, value: word) hushed = "Dough_swap"
+const SPARE = c"ASAN_ENABLED || ASSERT_ENABLED ? 262144 : 32768"
+open primitive spare_piece() -> word { return spare_stack(SPARE) }
+open primitive has_room(vm: Machine) -> bool { return vm.stack_limit +% SPARE +% 4096 < stack_pointer() }
+
+// What the sequence that enters JavaScript is written for.
+const TOP_CALL_FRAME = c"OFFSET((JSC::VM), topCallFrame)"
+const ENTRY_AS_EXPECTED = c"sizeof(JSC::VMEntryScope) == 16 && OFFSET((JSC::VMEntryScope), m_globalObject) == 8 && OFFSET((JSC::VM), topEntryFrame) == OFFSET((JSC::VM), topCallFrame) + 8 && OFFSET((JSC::VMEntryRecord), m_vm) == 0 && OFFSET((JSC::VMEntryRecord), m_context) == 8 && OFFSET((JSC::VMEntryRecord), m_prevTopCallFrame) == 16 && OFFSET((JSC::VMEntryRecord), m_prevTopEntryFrame) == 24 && (sizeof(JSC::VMEntryRecord) + 15) / 16 * 16 == 0x50"

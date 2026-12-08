@@ -1,0 +1,311 @@
+// What reads patterns and matches nothing.
+fn is_escaped(text: bytes, at: int) -> bool requires 0 <= at && at <= text.len {
+  var from = at
+  while from > 0 && text[from - 1] == '\\' { from -= 1 }
+  return ((at - from) & 1) != 0
+}
+// If it has `@(`, `+(` or `!(`. The other signs are glob syntax by themselves.
+proc has_extglob_prefix(text: bytes) -> bool as "has_extglob_prefix" {
+  var from = 0
+  while from < text.len {
+    let at = index_of(text, '(', from)
+    if at == text.len { break }
+    if at > 0 && text[at - 1] in plain_sign && !is_escaped(text, at - 1) { return true }
+    from = at + 1
+  }
+  return false
+}
+chars syntax = "*{[?"
+proc detect_glob_syntax(text: bytes) -> bool as "detect_glob_syntax" {
+  if is_at(text, 0, '!') { return true }
+  var from = 0
+  while from < text.len {
+    let at = first_among(text, syntax, from)
+    prove from <= at
+    if at == text.len { break }
+    if !is_escaped(text, at) { return true }
+    from = at + 1
+  }
+  return has_extglob_prefix(text)
+}
+// The index behind the class, and 0 if it is not closed.
+fn behind_class(glob: bytes, open: int) -> int requires 0 <= open && open < glob.len { return class_with(glob, open, 0) >> 1 }
+proc class_end(glob: bytes, open: int in 0...1099511627776) -> int in 1...2199023255552 or fail as "matcher::class_end" {
+  if open >= glob.len { fail }
+  let end = behind_class(glob, open)
+  if end == 0 { fail }
+  return end
+}
+proc is_sequence(written: bytes) -> bool as "matcher::is_sequence" { return sequence_at(written, 0) is there sequence && sequence.end == written.len }
+
+// ── The packages is-glob 4.0.3 and glob-parent 6.0.2 ──
+// What has been found serves every later question that starts before it.
+layout Next lives scope {
+  from: u64
+  found: u64 in 0...1099511627776
+}
+fn next_of(next: Next, text: bytes, c: int in 0...255, start: int) -> int requires 0 <= start {
+  let from = min(start, text.len)
+  if from < next.from || next.found < from {
+    next.from = from
+    next.found = index_of(text, c, from)
+  }
+  return next.found
+}
+const NEVER_ASKED = 1099511627777
+fn breaks_line(text: bytes, at: int) -> bool requires 0 <= at {
+  return is_at(text, at, '\n') || is_at(text, at, '\r') || (is_at(text, at, 0xe2) && is_at(text, at + 1, 0x80) && (is_at(text, at + 2, 0xa8) || is_at(text, at + 2, 0xa9)))
+}
+// /(\\).|([@?!+*]\(.*\))/
+fn is_extglob(text: bytes) -> bool {
+  frame closes = Next { from: NEVER_ASKED, found: 0 }
+  var line_end = -1
+  var at = 0
+  while at < text.len {
+    let c = text[at]
+    if c == '\\' && at + 1 < text.len && !breaks_line(text, at + 1) {
+      at += 2
+      continue
+    }
+    if c in signs && is_at(text, at + 1, '(') {
+      let inside = at + 2
+      if line_end < inside {
+        line_end = inside
+        while line_end < text.len && !breaks_line(text, line_end) { line_end += 1 }
+      }
+      if next_of(closes, text, ')', inside) < line_end { return true }
+    }
+    at += 1
+  }
+  return false
+}
+chars before_question = "].+)"
+chars after_question = ":!="
+proc is_glob(text: bytes) -> bool as "scan::is_glob" {
+  if text.len == 0 { return false }
+  if text[0] == '!' || is_extglob(text) { return true }
+  frame squares = Next { from: NEVER_ASKED, found: 0 }
+  frame curlies = Next { from: NEVER_ASKED, found: 0 }
+  frame parens = Next { from: NEVER_ASKED, found: 0 }
+  frame pipes = Next { from: NEVER_ASKED, found: 0 }
+  frame backslashes = Next { from: NEVER_ASKED, found: 0 }
+  // -1: not looked for yet. The length: there is none.
+  let none_left = text.len
+  var pipe: int in -1...1099511627776 = -1
+  var square: int in -1...1099511627776 = -1
+  var curly: int in -1...1099511627776 = -1
+  var paren: int in -1...1099511627776 = -1
+  var backslash: int in -1...1099511627776 = -1
+  var at = 0
+  while at < text.len {
+    let c = text[at]
+    if c == '*' || (is_at(text, at + 1, '?') && c in before_question) { return true }
+    if c == '[' && square != none_left && !is_at(text, at + 1, ']') {
+      if square < at { square = next_of(squares, text, ']', at) }
+      if square != none_left && square > at {
+        if backslash > square { return true }
+        backslash = next_of(backslashes, text, '\\', at)
+        if backslash > square { return true }
+      }
+    }
+    if c == '{' && curly != none_left && !is_at(text, at + 1, '}') {
+      curly = next_of(curlies, text, '}', at)
+      if curly != none_left && curly > at {
+        backslash = next_of(backslashes, text, '\\', at)
+        if backslash > curly { return true }
+      }
+    }
+    if c == '(' && paren != none_left && is_at(text, at + 1, '?') && at + 2 < text.len && text[at + 2] in after_question && !is_at(text, at + 3, ')') {
+      paren = next_of(parens, text, ')', at)
+      if paren != none_left && paren > at {
+        backslash = next_of(backslashes, text, '\\', at)
+        if backslash > paren { return true }
+      }
+    }
+    if c == '(' && pipe != none_left && !is_at(text, at + 1, '|') {
+      if pipe < at { pipe = next_of(pipes, text, '|', at) }
+      if pipe != none_left && pipe >= 0 && !is_at(text, pipe + 1, ')') {
+        paren = next_of(parens, text, ')', pipe)
+        if paren != none_left && paren > pipe {
+          backslash = next_of(backslashes, text, '\\', pipe)
+          if backslash > paren { return true }
+        }
+      }
+    }
+    if c != '\\' {
+      at += 1
+      continue
+    }
+    if at + 1 == text.len { break }
+    let escaped = text[at + 1]
+    // The backslash and one unit of UTF-16.
+    at += if escaped < 0xc0 { 2 } else if escaped in 0xe0...0xef { 4 } else { 3 }
+    var close = none_left
+    if escaped == '{' { close = next_of(curlies, text, '}', at) }
+    if escaped == '(' { close = next_of(parens, text, ')', at) }
+    if escaped == '[' { close = next_of(squares, text, ']', at) }
+    if close != none_left { at = max(close + 1, at) }
+    if is_at(text, at, '!') { return true }
+  }
+  return false
+}
+chars opening = "{["
+fn is_globby(text: bytes) -> bool {
+  let open = last_index_of(text, '(')
+  if open >= 0 && open + 1 < text.len && index_of(text, ')', open) == text.len { return true }
+  var from = 0
+  while from < text.len {
+    let at = first_among(text, opening, from)
+    if at == text.len { break }
+    if at == 0 || text[at - 1] != '\\' { return true }
+    from = at + 1
+  }
+  return is_glob(text)
+}
+// Where path.posix.dirname() cuts. Below 1, there is no name in front of a `/`.
+fn directory_end(path: bytes) -> int {
+  var at = path.len - 1
+  while at >= 1 && path[at] == '/' { at -= 1 }
+  while at >= 1 && path[at] != '/' { at -= 1 }
+  return at
+}
+chars escaped_in_parent = "!*?|[](){}"
+// The directory that everything is in that the pattern matches.
+proc glob_parent(parent: mut Text, pattern: bytes) as "scan::glob_parent" makes parent {
+  let size = pattern.len
+  var end = directory_end(pattern)
+  // A name is put behind it first, and a `/` before that if it ends with brackets that have one.
+  var closed = size > 0 && pattern[size - 1] == '/'
+  if size > 0 && (pattern[size - 1] == '}' || pattern[size - 1] == ']') {
+    let open = index_of(pattern, pattern[size - 1] - 2, 0)
+    if open < size && index_of(pattern, '/', open + 1) < size {
+      closed = true
+      end = size
+    }
+  } else if closed {
+    end = size - 1
+  }
+  while end >= 1 && !(end == 1 && pattern[0] == '/') && is_globby(pattern[..end]) { end = directory_end(pattern[..end]) }
+  if end < 1 || (end == 1 && pattern[0] == '/') {
+    if !is_at(pattern, 0, '/') { append_byte(parent, '.') } else if end == 1 { append_to(parent, "//") } else { append_byte(parent, '/') }
+    return
+  }
+  var at = 0
+  while at < end {
+    if pattern[at] == '\\' && at + 1 < end && pattern[at + 1] in escaped_in_parent { at += 1 }
+    append_byte(parent, pattern[at])
+    at += 1
+  }
+}
+
+// ── The crate fast-glob 1.1.1 ──
+enum UnclosedKind { CLASS_OPEN = 0, BRACES_OPEN = 1, ESCAPE_OPEN = 2 }
+layout Unclosed lives owner open {
+  kind: UnclosedKind
+  at: u64
+}
+// Four times the index, and the kind. -1 if all is closed.
+fn first_unclosed(pattern: bytes) -> int {
+  var depth = 0
+  var outermost = 0
+  var at = 0
+  while at < pattern.len {
+    let c = pattern[at]
+    if c == '\\' {
+      if at + 1 == pattern.len { return at * 4 + ESCAPE_OPEN }
+      at += 1
+    } else if c == '[' {
+      var end = at + 1
+      if is_at(pattern, end, '!') || is_at(pattern, end, '^') { end += 1 }
+      if is_at(pattern, end, ']') { end += 1 }
+      loop {
+        if end >= pattern.len { return at * 4 + CLASS_OPEN }
+        if pattern[end] == ']' { break }
+        end += 1 + int(pattern[end] == '\\')
+      }
+      at = end
+    } else if c == '{' {
+      if depth == 0 { outermost = at }
+      depth += 1
+    } else if c == '}' && depth > 0 {
+      depth -= 1
+    }
+    at += 1
+    prove depth <= at && outermost <= at
+  }
+  if depth > 0 { return outermost * 4 + BRACES_OPEN }
+  return -1
+}
+proc unclosed(found: mut Unclosed, pattern: bytes) or fail as "pattern::unclosed" makes found {
+  let first = first_unclosed(pattern)
+  if first < 0 { fail }
+  found.kind = min(first & 3, 2)
+  found.at = first >> 2
+}
+
+layout Index lives row { at: u64 in 0...1099511627776 }
+// Marks the `(` of every group like `@(a|b)` that is closed, and closed before the braces around it are.
+fn mark_groups(written: bytes, from: int, starts: mut bytes) requires 0 <= from && written.len <= starts.len {
+  scratch space: Index[written.len] frame 64 {
+    var open = none_in(space)
+    var braces = 0
+    var at = from
+    while at < written.len {
+      let c = written[at]
+      if c == '\\' {
+        at += 1
+      } else if c == '[' {
+        at = max(behind_class(written, at) - 1, at)
+      } else if c == '{' {
+        add(open, space, Index { at })
+        braces += 1
+      } else if c == '}' && braces > 0 {
+        while open.count > 0 {
+          let last = open[open.count - 1].at
+          open = open[..open.count - 1]
+          if !is_at(written, last, '(') { break }
+        }
+        braces -= 1
+      } else if c in signs && is_at(written, at + 1, '(') {
+        at += 1
+        add(open, space, Index { at })
+      } else if c == ')' && open.count > 0 && is_at(written, open[open.count - 1].at, '(') {
+        starts[open[open.count - 1].at] = 1
+        open = open[..open.count - 1]
+      }
+      at += 1
+      prove open.count + from <= at && braces + from <= at
+    }
+  }
+}
+fn bangs(text: bytes) -> int {
+  var n = 0
+  while is_at(text, n, '!') { n += 1 }
+  return n
+}
+fn has_two_dots(text: bytes) -> bool {
+  var from = 0
+  while from < text.len {
+    let at = index_of(text, '.', from)
+    if is_at(text, at + 1, '.') { return true }
+    from = at + 1
+  }
+  return false
+}
+// It has no sequences like {1..3}. Groups like `@(a|b)` count from the index `groups_from` on.
+proc add_fast_glob(to: mut Text, written: bytes, groups_from: int in 0...1099511627776) {
+  scratch starts: zeroed bytes[written.len] +32 spill 32 frame 128 {
+    if groups_from < written.len { mark_groups(written, groups_from, starts) }
+    var at = 0
+    while at < written.len {
+      let c = written[at]
+      if (c == '(' && starts[at] == 0) || (c == '.' && is_at(written, at + 1, '.')) { append_byte(to, '\\') }
+      var end = at + 1
+      if c == '\\' { end = min(at + 2, written.len) }
+      if c == '[' { end = max(behind_class(written, at), end) }
+      for i in at..end { append_byte(to, written[i]) }
+      at = end
+    }
+  }
+}
+proc of_fast_glob(to: mut Text, written: bytes) as "pattern::of_fast_glob" makes to { add_fast_glob(to, written, written.len) }

@@ -1,0 +1,87 @@
+// What glob knows of the JavaScript engine, as it is laid out today.
+include "root.h"
+include "ZigGlobalObject.h"
+include "ErrorCode.h"
+include "GeneratedGlob.h"
+include "<JavaScriptCore/StringObject.h>"
+
+tagged js {
+  undefined when self == 0x0a
+  cell: Cell when self & 0xfffe000000000002 == 0
+}
+tagged slot {
+  hidden empty when self == 0
+  value: js when self != 0
+}
+// `this` can be a scope, which JavaScript must not get hold of.
+tagged receiver { cell: Cell when self & 0xfffe000000000002 == 0 }
+tagged made {}
+tagged raised {}
+cell Cell = "JSC::JSCell" {
+  kind: fixed u8 = "m_type"
+  state Text: String when kind == c"JSC::StringType"
+  state Wrapper: Wrapped when kind == c"WebCore::JSDOMWrapperType"
+}
+cell Wrapped = "JSC::JSDestructibleObject" extends Cell is object { class: fixed word = "m_classInfo" }
+trusted layout Machine = "JSC::VM" lives thread { exception: hidden word = "m_exception" }
+cell Global = "Zig::GlobalObject" extends Cell { vm: fixed Machine = "m_vm" }
+// Nothing but an exception excuses a function from giving a value.
+open primitive thrown(global: Global) -> raised {
+  if global.vm.exception == 0 { trap }
+  return tagged(raised, 0)
+}
+trusted layout CallFrame = "JSC::CallFrame" lives scope size 112 {
+  count: fixed u32 at 32
+  this: fixed receiver at 40
+  arguments: hidden js[8] at 48
+}
+trusted layout Construction = "JSC::CallFrame" extends CallFrame lives scope size 112 {}
+primitive argument(caller: CallFrame, i: int in 0...7) -> js {
+  if i + 1 < caller.count { return caller.arguments[i] }
+  return undefined
+}
+
+cell String = "JSC::JSString" extends Cell is value {
+  fiber: word = "m_fiber"
+  state Flat when fiber & 1 == 0 { characters: Characters = "m_fiber" }
+  state Tied when fiber & 1 == 1
+  state Cut: Rope when fiber & 3 == 3
+}
+trusted layout Characters = "WTF::StringImpl" lives alloc {
+  length: fixed u32 in 0...0x7fffffff = "m_length"
+  flags: fixed w32 = "m_hashAndFlags"
+  start: fixed word = "m_data16Char"
+  state Latin1 when flags & c"WTF::StringImpl::flagIs8Bit()" != 0 { bytes: fixed bytes of length = "m_data8" }
+  state Wide when flags & c"WTF::StringImpl::flagIs8Bit()" == 0
+}
+open primitive pairs_of(c: Characters.Wide) -> bytes { return region_of(c, c.start, c.length * 2) }
+cell Rope = "JSC::JSRopeString" extends Cell {
+  length: fixed u32 in 0...0x7fffffff at c"JSC::JSRopeString::offsetOfLength()"
+  low: word at c"JSC::JSRopeString::offsetOfFiber1Lower()"
+  high: word at c"JSC::JSRopeString::offsetOfFiber2()"
+}
+open primitive cut_from(r: Rope) -> String { return object(String, r.low & 0xffffffffffff) }
+open primitive cut_at(r: Rope) -> int in 0...0xffffffffffff { return int(r.high >> 16) }
+open foreign flatten(global: Global, s: String.Tied) -> String? gc throws writes String.fiber, Machine.exception = cpp `(static_cast<JSRopeString*>(s)->resolveRope(global), s->isRope() ? nullptr : s)`
+open foreign unwrapped(global: Global, str: js, name: bytes) -> String? js throws prompt = cpp `str.inherits<StringObject>() ? (scope.release(), str.toStringOrNull(global)) : (Bun::throwError(global, scope, Bun::ErrorCode::ERR_INVALID_ARG_TYPE, makeString(byteCast<Latin1Character>(name), " must be a string"_s)), nullptr)`
+open foreign refuse_this(global: Global, caller: CallFrame) js throws = cpp `Bun::throwInvalidThisCallError(global, caller, "Glob"_s)`
+
+primitive pattern glob_of(v: receiver) -> Glob {
+  let c = v as cell.Wrapper
+  if c.class != address("_ZN3Bun7Bindgen9Generated6JSGlob6s_infoE") { fail }
+  return object(Glob, bits(c) +% c"sizeof(Bun::Bindgen::Generated::JSGlob)", c)
+}
+cell Structure = "JSC::Structure" extends Cell {}
+open foreign structure_for(global: Global, caller: Construction) -> Structure? js throws = cpp `Bun::Bindgen::structureForNewTarget(global, caller, Bun::Bindgen::Generated::JSGlob::classIndex)`
+// Only what has just been made can be changed.
+cell Made = "Bun::Bindgen::Generated::JSGlob" extends Cell is object swept "_ZN3Bun7Bindgen9Generated6JSGlob7destroyEPN3JSC6JSCellE" { glob: inline Glob at c"sizeof(Bun::Bindgen::Generated::JSGlob)" }
+cell Blank = "Bun::Bindgen::Generated::JSGlob" extends Cell { rest: mut bytes[size_of(Glob)] at c"sizeof(Bun::Bindgen::Generated::JSGlob)" }
+foreign allocate_glob(global: Global, structure: Structure) -> Blank gc = cpp `Bun::Bindgen::Generated::JSGlob::create(global->vm(), structure)`
+open primitive new_glob(global: Global, structure: Structure) -> Made {
+  let blank = allocate_glob(global, structure)
+  blank.rest.v32(0) = splat(0, 32)
+  blank.rest.v32(32) = splat(0, 32)
+  blank.rest.u64(size_of(Glob) - 8) = 0
+  prove size_of(Glob) <= 72
+  return object(Made, bits(blank))
+}

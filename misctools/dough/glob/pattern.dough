@@ -1,0 +1,274 @@
+// A pattern for many paths, and what can be told of directories.
+layout Mark lives row {
+  // At a bracket: one more than the index of the one that closes it, and of the one that it is in.
+  close: u32
+  outer: upto
+  // At a `,` or `|`: one more than the index of the bracket whose alternatives it parts.
+  parts: u32
+}
+fn mark_brackets(glob: bytes, marks: mut rows(Mark)) requires glob.len < marks.count && marks.count <= 1073741824 {
+  var inner = 0
+  var braces = bits(0)
+  var parentheses = bits(0)
+  var escaped = -1
+  var no_class_from = glob.len
+  var i = 0
+  while i < glob.len {
+    let c = glob[i]
+    if c == '{' || (c == '(' && i > 0 && escaped != i - 1 && glob[i - 1] in signs) {
+      marks[i].outer = inner
+      inner = i + 1
+      if c == '{' { braces = braces +% 1 } else { parentheses = parentheses +% 1 }
+    } else if c == ',' || c == '|' {
+      if inner > 0 && (glob[inner - 1] == '{') == (c == ',') { marks[i].parts = inner }
+    } else if (c == '}' && braces != 0) || (c == ')' && parentheses != 0) {
+      while inner > 0 && (glob[inner - 1] == '{') != (c == '}') {
+        if c == '}' { parentheses = parentheses -% 1 } else { braces = braces -% 1 }
+        inner = marks[inner - 1].outer
+      }
+      if c == '}' { braces = braces -% 1 } else { parentheses = parentheses -% 1 }
+      if inner > 0 {
+        marks[inner - 1].close = i + 1
+        inner = marks[inner - 1].outer
+      }
+    } else if c == '\\' {
+      i += 1
+      escaped = i
+      if i < glob.len { i += announced(glob[i]) - 1 }
+    } else if c > 127 {
+      i += announced(c) - 1
+    } else if c == '[' && i < no_class_from {
+      let end = behind_class(glob, i)
+      if end > i { i = end - 1 } else { no_class_from = i }
+    }
+    i += 1
+    prove inner <= i
+  }
+}
+
+enum Sort { LITERAL = 0, ESCAPE = 1, ONE = 2, SOME_NAME = 3, GLOBSTAR = 4, SET = 5, GROUP = 6 }
+// For a group, `first` is where its first alternative starts.
+record Token { sort: Sort, end: int, first: int }
+fn token_at(glob: bytes, marks: mut rows(Mark), at: int) -> Token requires 0 <= at && at < glob.len && glob.len < marks.count {
+  let c = glob[at]
+  let bracket = at + int(c != '{')
+  if c == '{' || (c in signs && is_at(glob, at + 1, '(')) {
+    let close = marks[bracket].close
+    if close > bracket + 1 && close <= glob.len { return Token { sort: GROUP, end: close, first: bracket + 1 } }
+  }
+  if c == '\\' && at + 1 < glob.len { return Token { sort: ESCAPE, end: at + 2, first: at } }
+  if c == '?' { return Token { sort: ONE, end: at + 1, first: at } }
+  if c == '*' {
+    if is_at(glob, at + 1, '*') && !is_at(glob, at + 2, '(') { return Token { sort: GLOBSTAR, end: at + 2, first: at } }
+    return Token { sort: SOME_NAME, end: at + 1, first: at }
+  }
+  if c == '[' {
+    let end = behind_class(glob, at)
+    if end > at { return Token { sort: SET, end, first: at } }
+  }
+  return Token { sort: LITERAL, end: at + 1, first: at }
+}
+chars bound = 'a'-'z' 'A'-'Z' '0'-'9'
+// Letters, digits and ranges of them.
+fn is_plain_class(glob: bytes, open: int, end: int) -> bool requires 0 <= open && end <= glob.len {
+  for at in open + 1..end - 1 {
+    if !(glob[at] in bound || (glob[at] == '-' && at > open + 1 && at + 2 < end && glob[at - 1] in bound && glob[at + 1] in bound)) { return false }
+  }
+  return true
+}
+// If this part matches within one name only. What is in a group in a group is not looked at.
+proc stays_in_a_name(glob: bytes, marks: mut rows(Mark), from: int, to: int) -> bool requires 0 <= from && to <= glob.len && glob.len < marks.count {
+  if is_at(glob, from, '!') { return false }
+  var at = from
+  var group_end = 0
+  while at < to {
+    if at + 1 == group_end {
+      group_end = 0
+      at += 1
+      continue
+    }
+    let token = token_at(glob, marks, at)
+    match token.sort {
+      LITERAL => if glob[at] == '/' { return false }
+      ONE | SOME_NAME => {}
+      SET => if !is_plain_class(glob, at, token.end) { return false }
+      GROUP => {
+        if group_end != 0 { return false }
+        group_end = token.end
+        at = token.first
+        continue
+      }
+      else => return false
+    }
+    at = token.end
+  }
+  return true
+}
+proc literal_end(glob: bytes, marks: mut rows(Mark), from: int) -> int requires 0 <= from && from <= glob.len && glob.len < marks.count ensures from <= result && result <= glob.len {
+  var at = from
+  while at < glob.len && token_at(glob, marks, at).sort == LITERAL { at += 1 }
+  return at
+}
+
+layout Name lives row {
+  start: u32
+  end: u32
+  shape: inline Shape
+}
+layout Pattern lives owner {
+  shape: inline Shape
+  text: inline Text
+  dots: Dots
+  // The first segments, as far as each matches one name.
+  names: pile Name
+  names_only: bool
+  // Every match starts with one of these, and a `/` or the end of the path follows.
+  heads: pile bytes
+  head_ends: pile Index
+}
+
+fn add_head(it: mut Pattern, start: bytes, middle: bytes, end: bytes, whole: bool) or fail {
+  let from = it.heads.len
+  write more(it.heads, start.len + middle.len + end.len) { put loose start loose middle loose end else trap }
+  if !whole {
+    var at = it.heads.len
+    while at > from && it.heads[at - 1] != '/' { at -= 1 }
+    if at <= from { fail }
+    less(it.heads, at - 1)
+  }
+  if it.heads.len <= from { fail }
+  add(it.head_ends, Index { at: it.heads.len })
+}
+fn find_heads(it: mut Pattern, glob: bytes, marks: mut rows(Mark)) or fail requires glob.len < marks.count {
+  let start = literal_end(glob, marks, 0)
+  if start < glob.len && (glob[start] == '{' || glob[start] == '@') {
+    let group = token_at(glob, marks, start)
+    if group.sort == GROUP {
+      let close = group.end - 1
+      if literal_end(glob, marks, group.first) < close || (glob[start] == '{' && sequence_at(glob, group.first) is there sequence && sequence.end == close) { fail }
+      let after = if is_at(glob, group.end, '/') { group.end } else { literal_end(glob, marks, group.end) }
+      var from = group.first
+      for at in group.first..group.end {
+        if at == close || marks[at].parts == group.first {
+          add_head(it, glob[..start], glob[from..at], glob[group.end..after], after == glob.len)
+          from = at + 1
+        }
+        prove from <= at + 1
+      }
+      return
+    }
+  }
+  add_head(it, glob[..start], glob[..0], glob[..0], start == glob.len)
+}
+// The text is there.
+proc outline(it: mut Pattern) {
+  let glob: bytes = it.text.bytes
+  if glob.len >= 1073741824 {
+    out_of_memory()
+    trap
+  }
+  if negations(glob) > 0 { return }
+  scratch marks: zeroed Mark[glob.len + 1] frame 96 {
+    mark_brackets(glob, marks)
+    find_heads(it, glob, marks) else less(it.head_ends, 0)
+    var start = 0
+    var at = 0
+    while at < glob.len {
+      let token = token_at(glob, marks, at)
+      var end = token.end
+      var parted = token.sort == LITERAL && glob[at] == '/'
+      // The `/` behind `**` or `{**,a}` can match nothing.
+      if (token.sort == GLOBSTAR || token.sort == GROUP) && is_at(glob, end, '/') {
+        end += 1
+        parted = true
+      }
+      if parted {
+        if !stays_in_a_name(glob, marks, start, end - 1) { return }
+        add(it.names, Name { start, end: end - 1 })
+        start = end
+      }
+      at = end
+    }
+    if !stays_in_a_name(glob, marks, start, glob.len) { return }
+    add(it.names, Name { start, end: glob.len })
+    it.names_only = true
+  }
+}
+
+proc pattern_new(it: mut Pattern, pattern: bytes) as "Pattern::new" makes it {
+  append_to(it.text, pattern)
+  outline(it)
+}
+proc pattern_with_dots(it: mut Pattern, pattern: bytes, dots: Dots) as "Pattern::with_dots" makes it {
+  it.dots = dots
+  pattern_new(it, pattern)
+}
+// A leading `./` is dropped, and a pattern without `/` matches in any directory.
+record Placed { rest: bytes, anywhere: bool }
+fn placed(it: mut Pattern, written: bytes) -> Placed {
+  if is_at(written, 0, '.') && is_at(written, 1, '/') { return Placed { rest: written[2..], anywhere: false } }
+  if contains(written, '/') { return Placed { rest: written, anywhere: false } }
+  append_to(it.text, "**/")
+  return Placed { rest: written, anywhere: true }
+}
+proc of_oxfmt(it: mut Pattern, written: bytes) as "Pattern::of_oxfmt" makes it {
+  let rest = placed(it, written).rest
+  add_fast_glob(it.text, rest, rest.len)
+  outline(it)
+}
+proc of_oxlint(it: mut Pattern, written: bytes) as "Pattern::of_oxlint" makes it {
+  let place = placed(it, written)
+  add_fast_glob(it.text, place.rest, if place.anywhere { 0 } else { bangs(place.rest) })
+  outline(it)
+}
+proc of_bunfig(it: mut Pattern, written: bytes) as "Pattern::of_bunfig" makes it {
+  let top = negations(written)
+  append_to(it.text, written[..top])
+  append_to(it.text, placed(it, written[top..]).rest)
+  outline(it)
+}
+
+proc pattern_matches(it: Pattern, path: bytes) -> u8 as "Pattern::matches" gives MatchResult.matches {
+  let plan = kept_in(it.shape) else {
+    cold
+    return not_yet(it.text.bytes, path, it.dots, it.shape)
+  }
+  return decide_on(plan, path, it.dots)
+}
+// False only if nothing in the directory can match.
+proc may_match_inside(it: Pattern, directory: bytes) -> bool as "Pattern::may_match_inside" {
+  if directory.len == 0 { return true }
+  let glob = it.text.bytes
+  let names = it.names
+  var from = 0
+  for i in 0..names.count {
+    if from > directory.len { return true }
+    let end = index_of(directory, '/', from)
+    let name = names[i]
+    if name.start > name.end || name.end > glob.len { return true }
+    if (match_again(glob[name.start..name.end], directory[from..end], it.dots, name.shape) & 1) == 0 { return false }
+    from = end + 1
+  }
+  return !it.names_only
+}
+proc head_count(it: Pattern) -> int in 0...2147483648 { return it.head_ends.count }
+proc head(it: Pattern, index: int in 0...2147483648) -> bytes or fail as "Pattern::heads" counted by head_count {
+  let ends = it.head_ends
+  if index >= ends.count { fail }
+  let from = if index == 0 { 0 } else { ends[index - 1].at }
+  let to = ends[index].at
+  if from > to || to > it.heads.len { fail }
+  return it.heads[from..to]
+}
+
+// A pattern with something that is not closed matches nothing there.
+fn like_fast_glob(pattern: bytes, text: bytes, groups_from: int in 0...1099511627776) -> bool {
+  if first_unclosed(pattern) >= 0 { return false }
+  if !contains(pattern, '(') && !has_two_dots(pattern) { return (match_once(pattern, text) & 1) != 0 }
+  own converted: Text {
+    add_fast_glob(converted, pattern, groups_from)
+    return (match_once(converted.bytes, text) & 1) != 0
+  }
+}
+proc fast_glob_match(pattern: bytes, text: bytes) -> bool as "pattern::fast_glob_match" { return like_fast_glob(pattern, text, pattern.len) }
+proc fast_glob_match_with_groups(pattern: bytes, text: bytes) -> bool as "pattern::fast_glob_match_with_groups" { return like_fast_glob(pattern, text, bangs(pattern)) }

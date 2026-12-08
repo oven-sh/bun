@@ -1,0 +1,95 @@
+// More of it.
+// Copies characters that are their own UTF-8, and fails on the others.
+primitive put_ascii(from: bytes) writes or fail {
+  let n = from.len
+  let to = room(n) else fail
+  if n < 32 {
+    if n == 0 { return }
+    let v = within_page(from) else {
+      cold
+      for i in 0..n {
+        let c = from[i]
+        if c > 127 { fail }
+        to[i] = c
+      }
+      return
+    }
+    to.v32(0) = v
+    if low(highs(v), n) != 0 { fail }
+    return
+  }
+  var seen = from.v32(n - 32)
+  to.v32(n - 32) = seen
+  var at = 0
+  while at < n - 32 {
+    let v = from.v32(at)
+    to.v32(at) = v
+    seen = either(seen, v)
+    at += 32
+  }
+  if highs(seen) != 0 { fail }
+}
+
+// For bytes that nothing can be read behind.
+fn only(from: bytes, set: chars) -> bool {
+  let n = from.len
+  if n < 32 {
+    if n == 0 { return true }
+    let v = within_page(from) else {
+      cold
+      for i in 0..n { if !(from[i] in set) { return false } }
+      return true
+    }
+    return low(outside(v, set), n) == 0
+  }
+  var wrong = outside(from.v32(n - 32), set)
+  var at = 0
+  while at < n - 32 {
+    wrong |= outside(from.v32(at), set)
+    at += 32
+  }
+  return wrong == 0
+}
+
+fn string_of(realm: Realm, from: bytes +32) -> String requires 1 <= from.len && from.len <= 65536 {
+  if from.len == 1 { return realm.vm.letters[from[0]] }
+  let d = draft(from.len)
+  fill d.bytes settles d.blank { put from }
+  return adopted(realm, d)
+}
+
+fn number() reads -> int in 0...99999999 or fail {
+  let n = first(outside(ahead(16), digit))
+  if !(n in 1...8) { fail }
+  // Eight digits at once: 8 times 1, 4 times 2, 2 times 4.
+  let ones = (rest.u64(0) << (64 - n * 8)) & 0x0f0f0f0f0f0f0f0f
+  let twos = (ones *% 10 +% (ones >> 8)) & 0x00ff00ff00ff00ff
+  let fours = (twos *% 100 +% (twos >> 16)) & 0x0000ffff0000ffff
+  let all = int((fours *% 10000 +% (fours >> 32)) & 0xffffffff)
+  advance(n)
+  if all > 99999999 { fail }
+  return all
+}
+
+primitive put_date(date: bytes +3) writes or fail requires date.len == 29 {
+  room(29).v32(0) = date.v32(0)
+}
+
+table pairs: u16 = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+primitive put_decimal(n: int in 0...99999999) writes or fail {
+  if n < 10 {
+    room(1)[0] = n + '0'
+  } else if n < 100 {
+    room(2).u16(0) = pairs[n]
+  } else {
+    // Eight digits at once: 2 times 4, 4 times 2, 8 times 1.
+    let fours = bits(n / 10000) | (bits(n % 10000) << 32)
+    let hundreds = ((fours *% 10486) >> 20) & 0x7f0000007f
+    let twos = hundreds | ((fours -% hundreds *% 100) << 16)
+    let tens = ((twos *% 103) >> 10) & 0x000f000f000f000f
+    let ones = tens | ((twos -% tens *% 10) << 8)
+    let zeros = ctz(ones | (1 << 56)) & 56
+    room(8 - (zeros >> 3)).u64(0) = (ones | 0x3030303030303030) >> zeros
+  }
+}

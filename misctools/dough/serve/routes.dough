@@ -1,0 +1,550 @@
+// The server and its routes. Everything points to everything else by number, and 0 is a way to the older code.
+trusted layout Server from pages {
+  realm: fixed borrowed Realm
+  older: fixed borrowed Older
+  development: fixed bool
+  number: fixed word
+  open: bool
+  state Open: Published when open for good
+}
+trusted layout Published extends Server {
+  wrapper: borrowed js
+  context: word
+  patience: u8
+  unsure: bool
+  timeout: w32
+  timeout_since: word
+  longest_body: u64
+  on_timeout: word
+  parked: w32
+  first_steps: u16[8] in 0...4095
+  steps: inline Step[4096] align 64
+  routes: inline Route[2048]
+  out: mut bytes[24576] +32 spill 32 align 64
+  spare: mut bytes[49152] +32 spill 32 align 64
+  edges: inline Edge[4096] align 64
+  slots: u16[131072] in 0...4095
+  fixed_bytes: mut bytes[4194304] +32 spill 32
+  nodes: inline Node[4096]
+  names: mut bytes[262400] +32 spill 32
+  possible: mut bytes[131072] +32 spill 32
+  route_of: u16[4096] in 0...2047
+  used: inline Used
+}
+trusted layout Used {
+  steps: u16 in 0...4096
+  routes: u16 in 0...2048
+  edges: u16 in 0...4096
+  nodes: u16 in 0...4096
+  slots: u32 in 0...65535
+  names: u32 in 0...262143
+  fixed_bytes: u32 in 0...4177920
+}
+
+// An automaton over the segments of the path.
+trusted layout Step size 32 {
+  settled: u16 in 0...2047
+  end: u16 in 0...2047
+  other: u16 in 0...4095
+  empty: u16 in 0...4095
+  slots: u16
+  mask: u16
+  seed: word
+}
+trusted layout Edge size 64 {
+  name: mut bytes[32]
+  hash: word
+  length: u8
+  to: u16 in 0...4095
+  node: u16 in 0...4095
+}
+// The older server keeps what a route names for as long as the routes are published.
+trusted layout Route size 128 {
+  kind: u8
+  state Other when kind == 0
+  state Fixed when kind == 1 {
+    start: u32 in 0...4177920
+    length: u16 in 0...16384
+    date_at: u16 in 0...16384
+    second: cache word
+  }
+  state Runs when kind >= 2 {
+    callee: borrowed js
+    code: borrowed Executable?
+    entry: word
+    home: borrowed Global
+  }
+  state Script when kind == 2 includes Runs
+  state Plain when kind == 3 includes Runs
+  state Parameters when kind == 4 includes Runs {
+    segments: w32
+    count: u8 in 1...16
+    header: hidden word
+    cells: Cells
+  }
+}
+open primitive blank_parameters(realm: Realm, route: Route.Parameters) -> Casting {
+  let cells = route.cells
+  let at = allocate(realm, cells, cells.size)
+  let c = fresh(Molten, at)
+  c.header = route.header
+  c.second = 0
+  return Casting { cell: object(Cell, at), values: blank_slots(c, 16, route.count), blank: owing(Blank, c) }
+}
+
+// ── The tree of the patterns ──
+enum Matches { NAME = 0, ANY_NAME = 1, ALL = 2 }
+trusted layout Node size 32 {
+  matches: Matches
+  length: u8
+  depth: u8 in 0...31
+  route: u16 in 0...2047
+  first: u16 in 0...4095
+  count: u16 in 0...4095
+  name_at: u32 in 0...262143
+  segments: w32
+}
+fn name_of_node(server: Published, node: Node) -> bytes +32 { return server.names[node.name_at..node.name_at + node.length] }
+
+trusted layout Twig = "uWS::HttpRouter<uWS::HttpContextData<false>::RouterData>::Node" {}
+open foreign root_of(group: Group) -> Twig reads = cpp `&group->data.router.root`
+open foreign name_of_twig(twig: Twig) -> bytes reads = cpp `std::string_view(twig->name)`
+open foreign twig_count(twig: Twig) -> int in 0...0x7fffffff reads = cpp `twig->children.size()`
+open foreign twig_at(twig: Twig, i: int) -> Twig reads = cpp `twig->children.at(i).get()`
+open foreign handler_count(twig: Twig) -> int in 0...0x7fffffff reads = cpp `twig->handlers.size()`
+open foreign handler_at(twig: Twig, i: int) -> int in 0...0xfffffff reads = cpp `twig->handlers.at(i) & 0xfffffff`
+open foreign kind_of(group: Group, handler: int) -> int reads = cpp `group->data.router.tags.at(handler).kind`
+open foreign index_of(group: Group, handler: int) -> int reads = cpp `(uintptr_t) group->data.router.tags.at(handler).data`
+open foreign static_of(group: Group, handler: int) -> Static reads = cpp `group->data.router.tags.at(handler).data`
+
+trusted layout Older rust "NewServer<false, $>" size 8 {}
+trusted layout Static rust "super::StaticRoute" size 8 {}
+within "src/runtime/server/server_body.rs"
+open foreign wrapper_of(older: Older, development: bool) -> slot reads = rust `older.js_value_for_dispatch().unwrap_or(JSValue::ZERO)`
+open foreign fetch_of(older: Older, development: bool) -> slot reads = rust `older.config.get().on_request`
+open foreign functions_of(wrapper: js, development: bool) -> slot reads = rust `NewServer::<false, $>::js_route_list_get_cached(wrapper).unwrap_or(JSValue::ZERO)`
+open foreign warns(older: Older, development: bool) -> bool reads = rust `older.should_warn_about_idle_timeout()`
+open foreign is_simple(older: Older, development: bool) -> bool reads = rust `older.context.get() == older.vm().root_context().id() && older.has_listener() && !older.config.get().is_node_http_server && older.dev_server.get().is_none() && older.h2_app().is_none() && older.h3_alt_svc().is_none()`
+open foreign is_in_root(older: Older, development: bool) -> bool reads = rust `core::ptr::eq(older.vm().global(), older.global_this()) && !older.vm().test_isolation_enabled.get()`
+open foreign warn_about_timeout() quiet = rust `warn_about_idle_timeout_once()`
+open foreign status_of(route: Static) -> int reads = rust `route.status_code`
+open foreign content_of(route: Static) -> bytes reads = rust `route.blob.slice()`
+open foreign line_count(route: Static) -> int in 0...0x7fffffff reads = rust `route.headers.entries.len()`
+open foreign line_name(route: Static, i: int) -> bytes reads = rust `route.headers.as_str(bun_http_types::ETag::HeaderEntryColumns::items_name(&route.headers.entries)[i as usize])`
+open foreign line_value(route: Static, i: int) -> bytes reads = rust `route.headers.as_str(bun_http_types::ETag::HeaderEntryColumns::items_value(&route.headers.entries)[i as usize])`
+within "src/jsc/bindings/ServerRouteList.cpp"
+open foreign function_at(list: js, i: int) -> js reads = cpp `uncheckedDowncast<Bun::ServerRouteList>(list)->m_routes.at(i).get()`
+open foreign parameter_count(list: js, i: int) -> int reads = cpp `uncheckedDowncast<Bun::ServerRouteList>(list)->m_pathIdentifierRanges.at(i).count`
+open foreign shape_of_parameters(global: Global, list: js, i: int) -> Shape gc = cpp `uncheckedDowncast<Bun::ServerRouteList>(list)->structureForParamsObject(global->vm(), global, i, uncheckedDowncast<Bun::ServerRouteList>(list)->m_pathIdentifiers.subspan(uncheckedDowncast<Bun::ServerRouteList>(list)->m_pathIdentifierRanges.at(i).start, uncheckedDowncast<Bun::ServerRouteList>(list)->m_pathIdentifierRanges.at(i).count))`
+within anything
+open foreign cells_for_objects(vm: Machine, properties: int) -> Cells gc = cpp `subspaceFor<JSFinalObject>(*vm)->allocatorFor(JSFinalObject::allocationSize(properties), AllocatorForMode::EnsureAllocator).localAllocator()`
+
+record Callback { code: Executable?, entry: word, home: Global }
+fn callback(realm: Realm, f: js) -> Callback {
+  if f is cell.Function closure {
+    if !is_native(closure) && parameters_of(code_of(closure)) <= 2 { return Callback { code: code_of(closure), entry: 0, home: home_of(closure) } }
+  } else if is_compiled(f) {
+    return Callback { code: none, entry: entry_of(f), home: home_of_compiled(f) }
+  }
+  return Callback { code: none, entry: 0, home: realm }
+}
+
+open primitive become_parameters(route: Route, f: js, way: Callback, segments: any word, all: Listing, count: int in 1...16, cells: Cells) requires count == all.shape.capacity && count == all.table.count {
+  become route Parameters { kind: 4, callee: f, code: way.code, entry: way.entry, home: way.home, segments, count, header: header_for(all.shape), cells }
+}
+
+fn describe_function(server: Published, route: Route, list: js, index: int, segments: w32) or fail {
+  let realm = server.realm
+  let f = function_at(list, index)
+  let way = callback(realm, f)
+  let count = parameter_count(list, index)
+  if count == 0 {
+    become route Plain { kind: 3, callee: f, code: way.code, entry: way.entry, home: way.home }
+    return
+  }
+  if !(count in 1...16) || count != popcnt(segments) { fail }
+  let cells = cells_for_objects(realm.vm, count)
+  let all = listing(realm.vm, shape_of_parameters(realm, list, index))
+  if count != all.shape.capacity || count != all.table.count { fail }
+  become_parameters(route, f, way, segments, all, count, cells)
+}
+
+fn describe_fixed(server: Published, route: Route, older: Static) or fail {
+  let at = server.used.fixed_bytes
+  let status = status_of(older)
+  let content = content_of(older)
+  if status == 204 || content.len > 15000 || !(status in 200...599) { fail }
+  let left = server.fixed_bytes[at..]
+  write left {
+    put "HTTP/1.1 " status_line[status] "\r\n"
+    for i in 0..line_count(older) {
+      let line = here
+      put loose line_name(older, i)
+      let name = since line
+      if name.len < 32 {
+        match name caseless {
+          "content-length" | "transfer-encoding" => { rewind(line); continue }
+          "date" | "connection" => fail
+          else => {}
+        }
+      }
+      put ": " else fail
+      put loose line_value(older, i)
+      put "\r\n" else fail
+    }
+    put "Date: " else fail
+    let date_at = written.len
+    put "Thu, 01 Jan 1970 00:00:00 GMT\r\nContent-Length: " else fail
+    if written.len + 8 > left.len { fail }
+    put decimal content.len
+    put "\r\n\r\n" else fail
+    put loose content
+    if written.len > 16384 || at + written.len > 4177920 { fail }
+    server.used.fixed_bytes = at + written.len
+    become route Fixed { kind: 1, start: at, length: written.len, date_at, second: ~0 }
+  }
+}
+
+// 1 is the route that the older code takes.
+proc describe(server: Published, group: Group, handler: int, segments: w32) -> int in 1...2047 {
+  let number = server.used.routes
+  if !(number in 2...2047) { return 1 }
+  let route = server.routes[number]
+  let kind = kind_of(group, handler)
+  if kind == c"uWS::RouteTag::Fetch" {
+    let f = fetch_of(server.older, server.development) as value else return 1
+    let way = callback(server.realm, f)
+    become route Script { kind: 2, callee: f, code: way.code, entry: way.entry, home: way.home }
+  } else if kind == c"uWS::RouteTag::Function" {
+    let list = functions_of(server.wrapper, server.development) as value else return 1
+    describe_function(server, route, list, index_of(group, handler), segments) else return 1
+  } else if kind == c"uWS::RouteTag::Fixed" {
+    describe_fixed(server, route, static_of(group, handler)) else return 1
+  } else {
+    return 1
+  }
+  server.used.routes = number + 1
+  return number
+}
+
+// No request that gets here is a WebSocket handshake, so those handlers pass it on.
+fn route_at(server: Published, group: Group, twig: Twig, segments: w32) -> int in 0...2047 or fail {
+  for i in 0..handler_count(twig) {
+    let handler = handler_at(twig, i)
+    if handler > 4095 { fail }
+    if kind_of(group, handler) == c"uWS::RouteTag::WebSocket" { continue }
+    if server.route_of[handler] == 0 { server.route_of[handler] = describe(server, group, handler, segments) }
+    return server.route_of[handler]
+  }
+  return 0
+}
+
+// Below the root are the methods, and below these the segments.
+proc copy_tree(server: Published, group: Group) or fail {
+  stack twigs: Twig[4096]
+  stack places: int[4096] in 0...4095
+  push(twigs, root_of(group))
+  push(places, 1)
+  server.used.nodes = 2
+  for round in 0..4096 {
+    let twig = pop(twigs) else return
+    let place = pop(places)
+    let parent = server.nodes[place]
+    let first = server.used.nodes
+    let count = twig_count(twig)
+    if first + count > 4095 { fail }
+    server.used.nodes = first + count
+    parent.first = first
+    parent.count = count
+    for i in 0..count {
+      let child = twig_at(twig, i)
+      let node = server.nodes[first + i]
+      let name = name_of_twig(child)
+      let at = server.used.names
+      if name.len > 255 || at + name.len > 262143 || parent.depth == 31 { fail }
+      write server.names[at..] { put loose name }
+      server.used.names = at + name.len
+      node.name_at = at
+      node.length = name.len
+      node.matches = NAME
+      node.segments = parent.segments
+      node.depth = if place == 1 { 0 } else { parent.depth + 1 }
+      if name.len > 0 && name[0] == '*' { node.matches = ALL }
+      if name.len > 0 && name[0] == ':' {
+        node.matches = ANY_NAME
+        node.segments = (parent.segments | (bits(1) << parent.depth)) & 0xffffffff
+      }
+      node.route = route_at(server, group, child, node.segments)
+      push(twigs, child)
+      push(places, first + i)
+    }
+  }
+  fail
+}
+
+// ── From the tree, in which the router goes back and tries again, to the automaton ──
+// What is still possible is up to 15 nodes, in the order in which they would be tried. One that matches all ends it.
+trusted layout Possible lives scope { nodes: mut bytes[32] }
+fn node_in(possible: bytes, i: int in 0...15) -> int in 0...4095 requires possible.len == 32 { return possible.u16(i * 2) & 4095 }
+fn matches_all(node: Node) -> bool { return node.matches == ALL && node.depth > 0 }
+
+proc step_for(server: Published, possible: bytes) -> int in 1...4095 or fail requires possible.len == 32 {
+  let count = server.used.steps
+  for i in 1..count { if differ(server.possible.v32(i * 32), possible.v32(0)) == 0 { return i } }
+  if !(count in 1...4095) { fail }
+  server.used.steps = count + 1
+  server.possible.v32(count * 32) = possible.v32(0)
+  let step = server.steps[count]
+  step.mask = 0
+  step.slots = 0
+  step.end = 1
+  for i in 0..15 {
+    let node = server.nodes[node_in(possible, i)]
+    if node.route != 0 {
+      step.end = node.route
+      break
+    }
+  }
+  step.settled = if node_in(possible, 0) == 0 || matches_all(server.nodes[node_in(possible, 0)]) { step.end } else { 0 }
+  return count
+}
+
+// The segment is called like the node `named`. With 0 it is not empty, and no pattern names it. With 1 it is empty.
+proc step_after(server: Published, from: int in 0...4095, named: int in 0...4095) -> int in 1...4095 or fail {
+  frame next = Possible {}
+  var count = 0
+  tried: {
+    for i in 0..15 {
+      let number = node_in(server.possible[from * 32..from * 32 + 32], i)
+      let node = server.nodes[number]
+      if number == 0 { break tried }
+      let all = matches_all(node)
+      for k in 0..(if all { 1 } else { node.count }) {
+        let candidate = if all { number } else { (node.first + k) & 4095 }
+        let child = server.nodes[candidate]
+        let fits = match child.matches {
+          ALL => child.route != 0
+          ANY_NAME => named != 1
+          NAME => if named == 1 { child.length == 0 } else { named != 0 && same(name_of_node(server, child), name_of_node(server, server.nodes[named])) }
+        }
+        if !fits { continue }
+        if count >= 15 { fail }
+        next.nodes.u16(count * 2) = candidate
+        count += 1
+        if child.matches == ALL { break tried }
+      }
+    }
+  }
+  return step_for(server, next.nodes)
+}
+
+// No two names of a step end up in the same slot.
+fn spread(server: Published, step: Step, first: int in 0...4096, end: int in 0...4096) or fail {
+  let base = server.used.slots
+  var size = 1
+  var seed: word = 0x9e3779b97f4a7c15
+  for attempt in 0..32000 {
+    if attempt % 2000 == 0 || size < end - first {
+      if base + size * 2 > 65535 { fail }
+      size = size * 2
+    }
+    seed = (seed *% 6364136223846793005 +% 1442695040888963407) | 1
+    clashed: {
+      if base + size > 65535 || size < 1 { fail }
+      for i in 0..size { server.slots[base + i] = 0 }
+      for e in first..end {
+        let slot = base + (int((server.edges[e].hash *% seed) >> 48) & (size - 1))
+        if server.slots[slot] != 0 { break clashed }
+        server.slots[slot] = e
+      }
+      step.seed = seed
+      step.slots = base
+      step.mask = size - 1
+      server.used.slots = base + size
+      return
+    }
+  }
+  fail
+}
+
+proc lead_on(server: Published, number: int in 0...4095) or fail {
+  let step = server.steps[number]
+  if step.settled != 0 { return }
+  step.other = step_after(server, number, 0)
+  step.empty = step_after(server, number, 1)
+  let first = server.used.edges
+  for i in 0..15 {
+    let node = server.nodes[node_in(server.possible[number * 32..number * 32 + 32], i)]
+    if matches_all(node) { break }
+    for k in 0..node.count {
+      let named = (node.first + k) & 4095
+      let child = server.nodes[named]
+      if child.matches != NAME || child.length == 0 { continue }
+      let end = server.used.edges
+      known: {
+        for e in first..end { if same(name_of_node(server, server.nodes[server.edges[e].node]), name_of_node(server, child)) { break known } }
+        if end > 4095 { fail }
+        let edge = server.edges[end]
+        let name = name_of_node(server, child)
+        if name.len < 1 { fail }
+        edge.name.v32(0) = name.v32(0)
+        edge.hash = hash_of(name)
+        edge.length = name.len
+        edge.node = named
+        edge.to = step_after(server, number, named)
+        server.used.edges = end + 1
+      }
+    }
+  }
+  if server.used.edges != first { spread(server, step, first, server.used.edges) }
+}
+
+fn build(server: Published, group: Group) or fail {
+  let used = server.used
+  for i in 0..used.routes { become server.routes[i] Other { kind: 0 } }
+  used.steps = 1
+  used.routes = 2
+  used.edges = 1
+  used.slots = 1
+  used.names = 0
+  used.fixed_bytes = 0
+  for i in 0..4096 { server.route_of[i] = 0 }
+  copy_tree(server, group)
+  let root = server.nodes[1]
+  for method in 0..6 {
+    frame trees = Possible {}
+    var count = 0
+    for k in 0..root.count {
+      let number = (root.first + k) & 4095
+      let tree = server.nodes[number]
+      if count < 2 && (same(name_of_node(server, tree), method_text[method]) || (k + 1 == root.count && same(name_of_node(server, tree), "*"))) {
+        trees.nodes.u16(count * 2) = number
+        count += 1
+      }
+    }
+    server.first_steps[method] = step_for(server, trees.nodes)
+  }
+  for number in 1..4096 {
+    if number >= used.steps { break }
+    lead_on(server, number)
+  }
+  // Every path starts with a slash, so the end of a first step is never reached.
+  for method in 0..6 {
+    let step = server.steps[server.first_steps[method]]
+    if step.settled == 0 && step.mask == 0 && step.other == step.empty { step.settled = server.steps[step.other].settled }
+  }
+}
+
+open primitive timeout_warning() -> word { return address("Dough_warn") }
+event warn() = "Dough_warn" { warn_about_timeout() }
+open primitive show(group: Group, server: Published) { group.server = server }
+
+// The first request after a change.
+proc publish(group: Group) {
+  group.waiting = false
+  let owner = group.owner else return
+  let wrapper = wrapper_of(owner.older, owner.development) as value else return
+  if !is_simple(owner.older, owner.development) || !is_strict(group) || group.longest_head != 0 || group.most_fields != 0 { return }
+  let server = become owner Open { open: true, wrapper }
+  server.context = root_context(server.realm.host)
+  server.patience = group.patience
+  server.timeout_since = ~0
+  server.longest_body = if group.longest_body < 65536 { int(group.longest_body) } else { 65536 }
+  server.on_timeout = if warns(server.older, server.development) { timeout_warning() } else { bits(0) }
+  build(server, group) else return
+  show(group, server)
+}
+
+// ── What the older server says ──
+open foreign is_wanted() -> bool reads = cpp `strcmp(getenv("BUN_DOUGH") ?: "1", "0") && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2")`
+open primitive hand_out(group: Group, server: Server, pages: Pages) -> word {
+  group.owner = server
+  settle(pages)
+  return bits(server)
+}
+open primitive number_for(older: Older) -> word { return bits(older) }
+open primitive give_back(server: Server) { sys raw unmap(bits(server), size_of(Published)) }
+
+event started(global: Global, app: App, loop: Loop, older: Older, for_development: word) -> word = "Dough__createServer" {
+  let development = for_development != 0
+  if !is_wanted() || !is_in_root(older, development) { return 0 }
+  let realm = global as Ready else { prepare(global, loop) else return 0 }
+  let server = new Server { realm, older, development, number: number_for(older) } else return 0
+  let group = group_of(app)
+  group.waiting = true
+  loop.serves = true
+  return hand_out(group, server, pages)
+}
+event ended(server: Server) = "Dough__destroyServer" { give_back(server) }
+trusted layout Settings = "uWS::HttpContextData<false>" {}
+open primitive group_with(settings: Settings) -> Group { return object(Group, bits(settings) -% c"OFFSET((uWS::HttpContext<false>), data)") }
+fn take_down(group: Group) {
+  group.server = none
+  group.waiting = true
+}
+event changed(settings: Settings) = "Dough__changed" { take_down(group_with(settings)) }
+event configured(app: App) = "Dough__configured" { take_down(group_of(app)) }
+event next_route(app: App, kind: int in 0...255, data: word) = "Dough__tag" {
+  let group = group_of(app)
+  group.next_kind = kind
+  group.next_data = data
+}
+
+// ── What there is once ──
+open foreign cells_for_bytes(vm: Machine, size: int) -> Cells gc = cpp `subspaceFor<JSCellButterfly>(*vm)->allocatorFor(size, AllocatorForMode::EnsureAllocator).localAllocator()`
+open foreign cells_for_requests(vm: Machine) -> Cells gc = cpp `subspaceFor<Bun::Bindgen::Generated::JSRequest>(*vm)->allocatorFor(sizeof(Bun::Bindgen::Generated::JSRequest), AllocatorForMode::EnsureAllocator).localAllocator()`
+open foreign cells_for_routed(vm: Machine) -> Cells gc = cpp `subspaceFor<Bun::JSBunRequest>(*vm)->allocatorFor(sizeof(Bun::JSBunRequest), AllocatorForMode::EnsureAllocator).localAllocator()`
+open foreign cells_for_responses(vm: Machine) -> Cells gc = cpp `subspaceFor<Bun::Bindgen::Generated::JSResponse>(*vm)->allocatorFor(sizeof(Bun::Bindgen::Generated::JSResponse), AllocatorForMode::EnsureAllocator).localAllocator()`
+open foreign cells_for_headers(vm: Machine) -> Cells gc = cpp `subspaceFor<WebCore::JSFetchHeaders>(*vm)->allocatorFor(sizeof(WebCore::JSFetchHeaders), AllocatorForMode::EnsureAllocator).localAllocator()`
+open foreign cells_for_strings(vm: Machine) -> Cells gc = cpp `subspaceFor<JSString>(*vm)->allocatorFor(sizeof(JSString), AllocatorForMode::EnsureAllocator).localAllocator()`
+open foreign cells_for_promises(vm: Machine) -> Cells gc = cpp `subspaceFor<JSPromise>(*vm)->allocatorFor(sizeof(JSPromise), AllocatorForMode::EnsureAllocator).localAllocator()`
+open foreign request_shape(global: Global) -> Shape gc = cpp `global->m_bindgenAdditions.m_classes[Bun::Bindgen::Generated::JSRequest::classIndex].get(global)`
+open foreign routed_shape(global: Global) -> Shape gc = cpp `global->m_JSBunRequestStructure.get(global)`
+open foreign response_shape(global: Global) -> Shape gc = cpp `global->m_bindgenAdditions.m_classes[Bun::Bindgen::Generated::JSResponse::classIndex].get(global)`
+open foreign headers_shape(global: Global) -> Shape gc = cpp `WebCore::getDOMStructure<WebCore::JSFetchHeaders>(global->vm(), *global)`
+open foreign string_shape(vm: Machine) -> Shape reads = cpp `vm->stringStructure.get()`
+open foreign promise_shape(global: Global) -> Shape reads = cpp `global->promiseStructure()`
+open foreign bytes_shape(vm: Machine) -> Shape reads = cpp `vm->cellButterflyStructure(CopyOnWriteArrayWithInt32)`
+open foreign object_prototype(global: Global) -> lasting Cell reads = cpp `global->objectPrototype()`
+open foreign gate_of(vm: Machine) -> Gate reads = cpp `(void*) WebCore::clientData(*vm)->vmHandleState`
+within "src/runtime/server/server_body.rs"
+open foreign method_name(global: Global, text: bytes) -> lasting js gc = rust `method_jsc::MethodJsc::to_js(Method::which(text).unwrap(), global)`
+within anything
+
+record Held { parked: lasting Values, learned: lasting Values, on_kept: lasting js, on_broken: lasting js }
+open primitive hold(realm: Global, parked: Values, learned: Values) -> Held {
+  let on_kept = new_function(realm, address("Dough_kept"))
+  let on_broken = new_function(realm, address("Dough_broken"))
+  let all = new_values(realm.vm, 4)
+  fill all.values settles all.blank { put value parked value learned value on_kept value on_broken }
+  realm.held = values_in(all)
+  return Held { parked: lasting(parked), learned: lasting(learned), on_kept: lasting(on_kept), on_broken: lasting(on_broken) }
+}
+fn text_of_method(method: int in 0...7) -> bytes +32 { return method_text[method] else trap }
+
+proc prepare(global: Global, loop: Loop) -> Realm or fail {
+  if global is Ready realm { return realm }
+  let vm = global.vm
+  let places = new_values(vm, 4096)
+  fill places.values settles places.blank { for i in 0..4096 { put value small_number(i + 1) } }
+  let parked = values_in(places)
+  let nothing = new_values(vm, LEARNED)
+  fill nothing.values settles nothing.blank { for i in 0..LEARNED { put value undefined } }
+  let held = hold(global, parked, values_in(nothing))
+  let responses = header_for(response_shape(global))
+  let request_header = header_for(request_shape(global))
+  let routed_header = header_for(routed_shape(global))
+  let headers_header = header_for(headers_shape(global))
+  let tables = new Tables { raw_cells: each i => cells_for_bytes(vm, min(i + 1, 125) * 64) }
+  return become global Ready {
+    ready: 1, gate: gate_of(vm), loop, epoch: ~0, tables, pages
+    request_cells: cells_for_requests(vm), routed_cells: cells_for_routed(vm), response_cells: cells_for_responses(vm)
+    headers_cells: cells_for_headers(vm), string_cells: cells_for_strings(vm), promise_cells: cells_for_promises(vm)
+    request_header, routed_header, headers_header, response_header: responses, response_shape: int(responses & 0xffffffff)
+    string_header: header_for(string_shape(vm)), promise_header: header_for(promise_shape(global)), raw_header: header_for(bytes_shape(vm))
+    objects: object_prototype(global), parked: held.parked, learned: held.learned, on_kept: held.on_kept, on_broken: held.on_broken
+    method_names: each i => method_name(global, text_of_method(i))
+  }
+}
+open primitive give_tables_back(realm: Realm) { sys raw unmap(bits(realm.tables), size_of(Tables)) }
+event destroyed(global: Global) = "Dough__destroyRealm" { if global is Ready realm { give_tables_back(realm) } }

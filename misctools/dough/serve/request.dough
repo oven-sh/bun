@@ -1,0 +1,267 @@
+// What a handler asks of its request.
+fn message_of(request: Request) -> Message or fail {
+  return match request {
+    Live live => exchange_of(live).message
+    Parked parked => parked.raw.message
+    After after => after.raw.message
+  }
+}
+
+trusted getter Request.method = "Dough_Request_method" else "Legacy_Request_method" {
+  let request = known_request(this)
+  if request is Over over { return realm.method_names[int((over.native >> 8) & 7)] }
+  let message = message_of(request) else legacy
+  return realm.method_names[int((message.facts >> 8) & 7)]
+}
+
+// What a URL parser leaves as it is.
+chars verbatim = '!'-'~' except "\"#<>\\^`{}|'"
+chars slash = "/"
+chars dot = ".%"
+
+fn is_canonical(target: bytes +32, rest: text) -> bool requires target.len >= 1 && target.len < rest.len {
+  var at = 0
+  loop {
+    let wrong = outside(target.v32(at), verbatim) | (inside(target.v32(at), slash) & inside(rest.v32(at + 1), dot))
+    if at + 32 >= target.len { return low(wrong, target.len - at) == 0 }
+    if wrong != 0 { return false }
+    at += 32
+  }
+}
+
+chars authority = 'a'-'z' 'A'-'Z' '0'-'9' "-._~%!$&'()*+,;=:[]"
+within "src/runtime/server/server_body.rs"
+// Empty if it is no URL.
+open foreign href(global: Global, utf8: bytes) -> String gc = rust `bun_jsc::StringJsc::to_js(&bun_url::href_from_string(&BunString::clone_utf8(utf8)), global).unwrap().encoded()`
+within anything
+
+// The host is what stands between the colon and the next line.
+record Address { host: bytes +32, target: bytes +32 }
+fn address_in(message: Message) -> Address or fail {
+  let rest = message.rest
+  if message.host_length < 2 || message.host_at + message.host_length > rest.len || message.target_length < 1 || message.target_length >= rest.len { fail }
+  return Address { host: rest[message.host_at..message.host_at + message.host_length], target: rest[..message.target_length] }
+}
+fn origin_for(realm: Realm, host: bytes) -> Origin requires host.len >= 3 { return realm.tables.origins[(host.len + host[host.len - 3]) & 3] }
+
+// No host has a slash in it, and every target starts with one.
+fn learn_origin(realm: Realm, host: bytes +32, url: String, from: int in 0...7) or fail {
+  let all = ((url as Flat).characters as Latin1).bytes
+  if !(host.len in 3...64) { fail }
+  for end in from..min(all.len, 97) {
+    if all[end] == '/' {
+      let origin = origin_for(realm, host)
+      write origin.host { put host }
+      write origin.text { put loose all[..end] }
+      origin.host_length = host.len
+      origin.length = end
+      return
+    }
+  }
+}
+
+proc parsed_url(realm: Realm, message: Message) -> String {
+  if COUNTING { note(PARSED_URL) }
+  let address = address_in(message) else trap
+  var from = 0
+  var end = address.host.len - 2
+  while from < end && address.host[from] in blank { from += 1 }
+  while end > from && address.host[end - 1] in blank { end -= 1 }
+  let host = address.host[from..end]
+  if host.len == 0 || !only(host, authority) {
+    let alone = decoded(realm, address.target)
+    learn_origin(realm, address.host, alone, 0) else {}
+    return alone
+  }
+  write realm.tables.scratch {
+    put "http://" host address.target else trap
+    var url = href(realm, written)
+    if url == realm.vm.nothing { url = decoded(realm, written) }
+    learn_origin(realm, address.host, url, 7) else {}
+    return url
+  }
+}
+
+fn known_url(realm: Realm, message: Message) -> String or fail {
+  let address = address_in(message)
+  if address.host.len < 3 { fail }
+  let origin = origin_for(realm, address.host)
+  if address.target.len > LONGEST || origin.length + address.target.len < 2 { fail }
+  if !same(origin.host[..origin.host_length], address.host) || !is_canonical(address.target, message.rest) { fail }
+  let d = draft(origin.length + address.target.len)
+  fill d.bytes settles d.blank { put origin.text[..origin.length] address.target }
+  return adopted(realm, d)
+}
+
+trusted getter Request.url = "Dough_Request_url" else "Legacy_Request_url" {
+  let request = known_request(this)
+  if request.url is value url { return url }
+  let message = message_of(request) else legacy
+  let url = known_url(realm, message) else { cold; parsed_url(realm, message) }
+  request.url = url
+  return url
+}
+
+trusted getter Routed.params = "Dough_Routed_params" else "Legacy_Routed_params" {
+  let request = this as request_of else legacy
+  let routed = is_routed(request) else legacy
+  if routed.params is value params { return params }
+  if request is Made { legacy }
+  let nothing = empty_object(realm)
+  routed.params = nothing
+  return nothing
+}
+
+fn head_of(realm: Realm, message: Message) -> Raw or fail {
+  if !(message.head_length in 1...LONGEST_RAW) || message.head_length > message.rest.len { fail }
+  return copy_of(realm, message, message.head_length)
+}
+
+trusted getter Request.headers = "Dough_Request_headers" else "Legacy_Request_headers" {
+  let request = known_request(this)
+  if request.headers is value headers { return headers }
+  let raw = match request {
+    Live live => {
+      let copy = head_of(realm, exchange_of(live).message) else legacy
+      live.kept = copy
+      copy
+    }
+    Parked parked => parked.raw
+    After after => after.raw
+    else => legacy
+  }
+  let headers = new Headers.Unmade { native: 0, raw }
+  request.headers = headers
+  return headers
+}
+
+// ── Headers ──
+// Setting one bit makes these small, and turns nothing else that a line can start with into one of them.
+chars simple = 'a'-'z' 'A'-'Z' '0'-'9' "-_"
+chars newline = "\n"
+chars colon = ":"
+chars blank = " \t"
+chars before_return = 1-0xff except "\r"
+
+record Name { letters: v32, length: int in 1...31 }
+fn name_of(v: js) -> Name or fail {
+  let name = ((v as cell.Text.Flat).characters as Latin1).bytes
+  if !(name.len in 1...31) { fail }
+  let letters = within_page(name)
+  if low(outside(letters, simple), name.len) != 0 { fail }
+  let small = folded(letters)
+  if name.len == 10 && low(differ(small, "set-cookie".v32(0)), 10) == 0 { fail }
+  return Name { letters: small, length: name.len }
+}
+
+// Where the value starts, or 0. Fails if there are two.
+fn find(name: Name, head: Message) -> int or fail {
+  let all = head.rest
+  let end = min(head.head_length, all.len)
+  var found = 0
+  var at = 0
+  while at + name.length + 1 < end {
+    var hits = inside(all.v32(at), newline) & inside(all.v32(at + name.length + 1), colon)
+    while hits != 0 {
+      let line = at + ctz(hits) + 1
+      if line + name.length < end && low(differ(folded(all.v32(line)), name.letters), name.length) == 0 {
+        if found != 0 { fail }
+        found = line + name.length + 1
+      }
+      hits = hits & (hits -% 1)
+    }
+    at += 32
+  }
+  return found
+}
+
+trusted method Headers.get(name) = "Dough_Headers_get" else "Legacy_Headers_get" {
+  let head = (this as Headers.Unmade else legacy).raw.message
+  let wanted = name_of(name) else legacy
+  let at = find(wanted, head) else legacy
+  if at == 0 { return null }
+  if at < 0 || at > head.rest.len { legacy }
+  read head.rest[at..] {
+    while eat blank {}
+    let line = take before_return
+    var n = line.len
+    while n > 0 && line[n - 1] in blank { n -= 1 }
+    if n == 0 || n > LONGEST { legacy }
+    return string_of(realm, line[..n])
+  }
+}
+
+trusted method Headers.has(name) = "Dough_Headers_has" else "Legacy_Headers_has" {
+  let head = (this as Headers.Unmade else legacy).raw.message
+  let wanted = name_of(name) else legacy
+  let at = find(wanted, head) else return boolean(true)
+  return boolean(at != 0)
+}
+
+// ── The body ──
+fn body_of(message: Message) -> bytes {
+  let all = message.rest
+  return all[min(message.head_length, all.len)..]
+}
+
+within "src/runtime/server/server_body.rs"
+open foreign settle_json(global: Global, promise: js, body: bytes) js prompt = rust `promise.as_any_promise().unwrap().wrap(global, |global| bun_jsc::EncodedSliceJsc::to_json_object(&EncodedSlice::utf8(strings::without_utf8_bom(body)), global))`
+open foreign settle_text(global: Global, promise: js, body: bytes) js prompt = rust `promise.as_any_promise().unwrap().wrap(global, |global| crate::webcore::blob::Internal::from(body.to_vec()).to_string_owned(global))`
+within anything
+fn settle_reader(realm: Realm, promise: js, how: word, body: bytes) {
+  if how & AS_JSON != 0 { settle_json(realm, promise, body) } else { settle_text(realm, promise, body) }
+}
+
+fn read_kept(realm: Realm, raw: Raw, how: word) -> js or fail {
+  if raw.message.facts & BODY != WAITS { fail }
+  let body = body_of(raw.message)
+  let promise = new Promise.Open { packed: 0, reaction: empty }
+  raw.message.facts = raw.message.facts ^ (WAITS ^ USED)
+  settle_reader(realm, promise, how, body)
+  return promise
+}
+
+// While the handler runs, the body is only promised. It arrives when nothing else is left to do.
+fn read_body(realm: Realm, this: js, how: word) -> js or fail {
+  match this as request_of {
+    Live live => {
+      let exchange = exchange_of(live) as Ours
+      if exchange.message.facts & BODY != WAITS { fail }
+      let promise = new Promise.Open { packed: 0, reaction: empty }
+      exchange.reader = promise
+      exchange.message.facts = exchange.message.facts | ASKED | how
+      return promise
+    }
+    Parked parked => return read_kept(realm, parked.raw, how)
+    After after => return read_kept(realm, after.raw, how)
+  }
+}
+
+trusted method Request.json() = "_Z31jsRequestPrototypeFunction_jsonPN3JSC14JSGlobalObjectEPNS_9CallFrameE" else "Legacy_Request_json" { return read_body(realm, this, AS_JSON) else legacy }
+trusted method Request.text() = "_Z31jsRequestPrototypeFunction_textPN3JSC14JSGlobalObjectEPNS_9CallFrameE" else "Legacy_Request_text" { return read_body(realm, this, 0) else legacy }
+
+// ── The parameters of a route ──
+chars undecoded = segment except 0x80-0xff "%"
+
+fn parameters(realm: Realm, route: Route.Parameters, rest: text) -> js or fail {
+  let object = blank_parameters(realm, route)
+  fill object.values settles object.blank {
+    for i in 0..object.values.count { put value undefined }
+  }
+  read rest {
+    var left = route.segments
+    var i = 0
+    while left != 0 {
+      eat "/"
+      let part = take undecoded
+      if !(next " " || next "/" || next "?") { fail }
+      if left & 1 != 0 {
+        if i >= object.values.count || part.len == 0 || part.len > LONGEST { fail }
+        object.values[i] = string_of(realm, part)
+        i += 1
+      }
+      left = left >> 1
+    }
+  }
+  return object.cell
+}

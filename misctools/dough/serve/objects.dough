@@ -1,0 +1,392 @@
+// `Request`, `Response` and `Headers`. Their native halves are only made if something asks for them.
+include "GeneratedResponse.h"
+include "JSBunRequest.h"
+include "JSFetchHeaders.h"
+
+// What there is once for every global object, from the first server on.
+cell Realm extends Global in "m_dough" {
+  gate: fixed Gate
+  loop: fixed Loop
+  epoch: word
+  request_cells: fixed Cells
+  routed_cells: fixed Cells
+  response_cells: fixed Cells
+  headers_cells: fixed Cells
+  string_cells: fixed Cells
+  promise_cells: fixed Cells
+  request_header: fixed word
+  routed_header: fixed word
+  response_header: fixed word
+  headers_header: fixed word
+  string_header: fixed word
+  promise_header: fixed word
+  raw_header: fixed word
+  response_shape: fixed u32
+  plain_shape: u32
+  free_place: u32 in 0...4096
+  objects: fixed lasting Cell
+  parked: fixed lasting Values
+  learned: fixed lasting Values
+  on_kept: fixed lasting js
+  on_broken: fixed lasting js
+  method_names: fixed lasting js[8]
+  tables: fixed Tables
+  feeding: Exchange? until js
+  pages: Pages
+}
+
+cell Request = "Bun::Bindgen::Generated::JSRequest" extends Wrapped ours from realm.request_cells {
+  header: fixed word at 0 init realm.request_header
+  butterfly: word at 8 init 0
+  class: fixed word = "m_classInfo" init address("_ZN3Bun7Bindgen9Generated9JSRequest6s_infoE")
+  stream: slot = "m_stream" init empty
+  body: slot = "m_body" init empty
+  headers: cache slot = "m_headers" init empty
+  signal: slot = "m_signal" init empty
+  url: cache slot = "m_url" init empty
+  native: word = "m_wrapped"
+  state Live when native & 7 == 1 owes Lease unless Handover { kept: Raw? = "m_kept" init none }
+  state Over when native & 7 == 3
+  state Parked when native & 7 == 5 owes Tie ends on kept, broken, abort { raw: Raw = "m_kept" }
+  state After when native & 7 == 7 { raw: Raw = "m_kept" }
+  state Made when native & 1 == 0 for good { made: lent NativeRequest = "m_wrapped"; reaction: slot = "m_kept" }
+}
+cell Routed = "Bun::JSBunRequest" extends Request ours from realm.routed_cells {
+  header: fixed word at 0 init realm.routed_header
+  class: fixed word = "m_classInfo" init address("_ZN3Bun12JSBunRequest6s_infoE")
+  params: slot = "m_params"
+  cookies: slot = "m_cookies" init empty
+}
+linear Lease
+linear Tie
+const AFTER: word = 7
+const ABORTED: word = 15
+primitive pattern request_of(v: js) -> Request {
+  let c = v as cell.Wrapper
+  if c.class != address("_ZN3Bun7Bindgen9Generated9JSRequest6s_infoE") && c.class != address("_ZN3Bun12JSBunRequest6s_infoE") { fail }
+  return object(Request, bits(c))
+}
+// The engine has looked at the class of what a getter is called on.
+open primitive known_request(v: js) -> Request { return object(Request, bits(v)) }
+open primitive on_loan(exchange: Exchange.Ours) -> word { return bits(exchange) | 1 }
+open primitive exchange_of(request: Request.Live) -> Exchange { return object(Exchange, request.native -% 1) }
+// The request is only taken over together with its exchange.
+open primitive still_live(request: Request, exchange: Exchange.Ours) -> Request.Live { return assumed(request, Live) }
+
+open primitive is_routed(request: Request) -> Routed or fail {
+  if request.class != address("_ZN3Bun12JSBunRequest6s_infoE") { fail }
+  return object(Routed, bits(request))
+}
+
+// What is known of a request, wherever its bytes are. They start with the target.
+trusted layout Message {
+  rest: text to end until js
+  end: u64 in 4096...0xffffffffffffff
+  target_length: u32
+  head_length: u32
+  host_at: u32
+  host_length: u32
+  facts: w32
+}
+const BODY: word = 0x3000
+const WAITS: word = 0x1000
+const USED: word = 0x2000
+const ASKED: word = 0x3000
+const AS_JSON: word = 0x4000
+
+// A request for as long as its handler runs. The older code takes it over if it has to.
+trusted layout Exchange extends Batch lives scope {
+  turn: u8 init 0
+  reader: js init undefined
+  request: Request unset
+  message: inline Message unset
+  spare: fixed word
+  deep: hidden inline Context
+  paused: hidden inline Context
+  owner: hidden inline Context
+  state Ours when turn == 0 at rest backed by Answer, Lease
+  state Expecting when turn == 1 { answer: Answer; lease: Lease }
+  state Answered when turn == 2
+  state Theirs when turn == 3 gives Handover needs Finished
+}
+linear Handover
+linear Finished
+open primitive connection_in(exchange: Exchange) -> Connection { return object(Connection, exchange.lent) }
+// Whatever closes, pauses or writes to the connection takes the exchange over first.
+primitive pattern still_busy(exchange: Exchange.Ours) -> Connection.Busy { return connection_in(exchange) as Busy }
+primitive pattern busy_meanwhile(exchange: Exchange.Expecting) -> Connection.Busy { return connection_in(exchange) as Busy }
+open primitive awaited(exchange: Exchange.Expecting) -> Request.Live { return assumed(exchange.request, Live) }
+fn anyhow(exchange: Exchange) -> Exchange { return exchange }
+
+// The bytes of a request, for as long as something wants them. The collector does not look into it.
+cell Raw extends Cell {
+  header: word at 0
+  lengths: word at 8
+  message: inline Message
+  place: u32 in 0...4096
+  body_length: u32 in 0...65536
+  method: hidden word
+}
+const RAW = size_of(Raw)
+const LONGEST_RAW = 7168
+open primitive copy_of(realm: Realm, from: Message, length: int in 1...LONGEST_RAW) -> Raw requires length <= from.rest.len {
+  let cells = realm.tables.raw_cells[(length + RAW + 32) >> 6]
+  let at = allocate(realm, cells, cells.size)
+  let raw = fresh(Raw, at)
+  raw.header = realm.raw_header
+  raw.lengths = 0
+  raw.place = 0
+  raw.body_length = 0
+  let bytes = region(raw, RAW, length, 32)
+  copy(bytes, from.rest[..length])
+  bytes.u8(length) = 0
+  raw.message.rest = ended_by_zero(bytes)
+  raw.message.target_length = from.target_length
+  raw.message.head_length = from.head_length
+  raw.message.host_at = from.host_at
+  raw.message.host_length = from.host_length
+  raw.message.facts = from.facts
+  return raw
+}
+
+// The lines of the head of a response.
+cell Lines extends Cell {
+  header: word at 0
+  lengths: word at 8
+  length: fixed u32 in 0...LONGEST_RAW
+  typed: fixed bool
+  bytes: inline text of length
+}
+cell Unsealed extends Cell { header: word at 0; lengths: word at 8; length: u32; typed: bool }
+sealed record Sheet { cell: Unsealed, bytes: mut bytes +32 spill 32 }
+open primitive sheet(realm: Realm, length: int in 0...LONGEST_RAW) -> Sheet {
+  let cells = realm.tables.raw_cells[(length + size_of(Lines) + 32) >> 6]
+  let cell = fresh(Unsealed, allocate(realm, cells, cells.size))
+  cell.header = realm.raw_header
+  cell.lengths = 0
+  return Sheet { cell, bytes: region(cell, size_of(Lines), length, 32) }
+}
+open primitive sealed(sheet: Sheet, written: bytes, typed: bool) -> Lines {
+  prove written.address == sheet.bytes.address && written.len <= sheet.bytes.len && written.len <= LONGEST_RAW
+  sheet.bytes.u8(written.len) = 0
+  sheet.cell.length = written.len
+  sheet.cell.typed = typed
+  return object(Lines, bits(sheet.cell))
+}
+
+// A place keeps a request for as long as its connection points to it.
+linear Place
+open primitive take_place(realm: Realm, server: Published, request: Request, raw: Raw) -> Place or fail {
+  let places = realm.parked.items
+  let free = realm.free_place
+  if free >= places.count { fail }
+  let after = int(bits(places[free]) & 0x1fff)
+  trust after <= 4096
+  realm.free_place = after
+  places[free] = request
+  raw.place = free
+  server.parked = (server.parked +% 1) & 0xffffffff
+  return owing(Place, request)
+}
+open primitive leave_place(realm: Realm, server: Published, raw: Raw, place: Place) {
+  let places = realm.parked.items
+  let mine = raw.place
+  trust mine < places.count
+  places[mine] = small_number(realm.free_place)
+  realm.free_place = mine
+  server.parked = (server.parked -% 1) & 0xffffffff
+  settle(place)
+}
+open primitive parked_at(connection: Connection) -> word { return (bits(connection) & ~7) | 5 }
+open primitive abort_handler() -> word { return address("Dough_aborted") }
+// The connection says when it goes, and that ends the state.
+open primitive connection_of(request: Request.Parked) -> Connection.Waiting { return assumed(object(Connection, request.native -% 5), Waiting) }
+
+cell Headers = "WebCore::JSFetchHeaders" extends Wrapped ours from realm.headers_cells {
+  header: fixed word at 0 init realm.headers_header
+  butterfly: word at 8 init 0
+  class: fixed word = "m_classInfo" init address("_ZN7WebCore14JSFetchHeaders6s_infoE")
+  native: word = "m_wrapped"
+  cost: word = "m_memoryCost" init 0
+  state Unmade when native == 0 { raw: Raw = "m_raw" }
+  state Listed when native != 0 for good { list: lent List = "m_wrapped"; nothing: word = "m_raw" }
+}
+primitive pattern headers_of(v: js) -> Headers {
+  let c = v as cell.Wrapper
+  if c.class != address("_ZN7WebCore14JSFetchHeaders6s_infoE") { fail }
+  return object(Headers, bits(c))
+}
+
+cell Response = "Bun::Bindgen::Generated::JSResponse" extends Wrapped ours from realm.response_cells {
+  header: fixed word at 0 init realm.response_header
+  butterfly: word at 8 init 0
+  class: fixed word = "m_classInfo" init address("_ZN3Bun7Bindgen9Generated10JSResponse6s_infoE")
+  body: slot = "m_body" init empty
+  headers: slot = "m_headers" init empty
+  status_text: slot = "m_statusText" init empty
+  url: slot = "m_url" init empty
+  native: word = "m_wrapped"
+  state Unsent when native & 3 == 1 { text: js = "m_stream"; lines: Lines? = "m_transform" }
+  state Sent when native & 3 == 3
+  state Built when native & 1 == 0 for good { built: lent NativeResponse = "m_wrapped"; stream: slot = "m_stream"; transform: slot = "m_transform" }
+}
+primitive pattern response_of(v: js, realm: Realm) -> Response {
+  let c = v as cell
+  if c.shape != realm.response_shape { fail }
+  return object(Response, bits(c))
+}
+const JSON: word = 4
+const WITH_LINES: word = 8
+
+// ── What has been learned of the shapes that the program hands over ──
+trusted layout Tables lives thread from pages {
+  raw_cells: fixed Cells[128]
+  inits: inline Init[32]
+  origins: inline Origin[4]
+  plans: inline Plan[64]
+  scratch: mut bytes[65792] +32 spill 32
+  zeros: bytes[16384] +32
+}
+// `learned` keeps the shapes, so their numbers are not given to others: one for every `Init`, and for every plan its shape, its last lines and the values in them.
+const PLANS_AT = 32
+const LEARNED = PLANS_AT + 64 * 17 + 1
+open primitive learned_in(realm: Realm) -> mut values { let all = realm.learned.items; trust all.count == LEARNED; return all }
+open primitive is_from(shape: Shape, realm: Realm) -> bool { return shape.home == bits(realm) }
+open primitive realm_of(c: Wrapped) -> Realm { return object(Global, shape_of(c).home) as Ready else trap }
+open primitive keep_plain(realm: Realm, shape: Shape) {
+  caching {
+    learned_in(realm)[LEARNED - 1] = shape
+    realm.plain_shape = int(bits(shape) & 0xffffffff)
+  }
+}
+
+trusted layout Init size 8 {
+  shape: hidden u32
+  status: hidden u8
+  headers: hidden u8
+  usable: hidden bool
+}
+trusted layout Member lives scope size 8 { value: js at 0 }
+record Parts { status: js, headers: js }
+primitive member(c: Cell, at: int) -> js { return pick(at == 0, undefined, object(Member, bits(c) +% at).value) }
+open primitive known_parts(realm: Realm, c: Cell) -> Parts or fail {
+  let known = realm.tables.inits[(c.shape >> 4) & 31]
+  if known.shape != c.shape || !known.usable { fail }
+  return Parts { status: member(c, known.status), headers: member(c, known.headers) }
+}
+open primitive is_known(realm: Realm, c: Cell) -> bool { return realm.tables.inits[(c.shape >> 4) & 31].shape == c.shape }
+// How far into an object of a shape one of its properties is, or 0.
+sealed record Inside { of: Shape, at: int in 0...136 }
+open primitive nowhere(shape: Shape) -> Inside { return Inside { of: shape, at: 0 } }
+open primitive inside_of(it: Property) -> Inside or fail {
+  if it.place > 15 { fail }
+  return Inside { of: it.of, at: 16 + it.place * 8 }
+}
+open primitive keep_init(realm: Realm, status: Inside, headers: Inside, usable: bool) requires status.of == headers.of {
+  let number = int(bits(status.of) & 0xffffffff)
+  let known = realm.tables.inits[(number >> 4) & 31]
+  caching {
+    learned_in(realm)[(number >> 4) & 31] = status.of
+    known.shape = number
+    known.status = status.at
+    known.headers = headers.at
+    known.usable = usable
+  }
+}
+
+// How an object of a shape is written as lines. The lowest bit of the key is set for `Response.json`.
+trusted layout Plan size 2112 {
+  key: hidden word
+  inner: hidden u8 in 0...15
+  outer: hidden u8 in 0...15
+  has_last: hidden bool
+  usable: cache bool
+  typed: cache bool
+  misses: cache w8
+  text_length: cache u16 in 0...1536
+  pieces: inline Piece[16]
+}
+trusted layout Piece size 128 {
+  length: cache u8 in 0...94
+  value: cache u8 in 0...15
+  text: mut bytes[94] +32 spill 32
+}
+fn first_place(key: word) -> int in 0...63 { return int(((key >> 4) ^ (key << 5) ^ (key >> 32)) & 63) }
+primitive place_of(realm: Realm, key: word) -> int in 0...63 or fail {
+  if realm.tables.plans[first_place(key)].key == key { return first_place(key) }
+  cold
+  let second = int((key >> 10) & 63)
+  if realm.tables.plans[second].key != key { fail }
+  return second
+}
+sealed record Shaped { plan: Plan, kept: int in PLANS_AT...LEARNED - 18, inner: values, outer: values }
+open primitive shaped(realm: Realm, object: Object, json: any word) -> Shaped or fail {
+  let place = place_of(realm, bits(object.shape) | (json & 1))
+  let plan = realm.tables.plans[place]
+  trust plan.inner + plan.outer <= 15
+  return Shaped { plan, kept: PLANS_AT + place * 17, inner: slots(object, 16, plan.inner), outer: slots(object, object.butterfly -% 8 -% plan.outer * 8, plan.outer) }
+}
+trusted layout Gathered lives scope { values: js[15] }
+fn key_of(record: Compiled_object, json: word) -> word { return bits(record.shape) | (record.order << 32) | (json & 1) | 2 }
+open primitive gathered(realm: Realm, record: Compiled_object, fields: Gathered, json: any word) -> Shaped or fail {
+  let place = place_of(realm, key_of(record, json))
+  let plan = realm.tables.plans[place]
+  return Shaped { plan, kept: PLANS_AT + place * 17, inner: slots(fields, 0, plan.inner), outer: slots(fields, 0, 0) }
+}
+primitive new_plan(realm: Realm, key: word, shape: Shape, inner: int in 0...15, outer: int in 0...15) -> Plan {
+  let place = if realm.tables.plans[first_place(key)].key == 0 { first_place(key) } else { int((key >> 10) & 63) }
+  let plan = realm.tables.plans[place]
+  caching {
+    learned_in(realm)[PLANS_AT + place * 17] = shape
+    plan.key = key
+    plan.inner = inner
+    plan.outer = outer
+    plan.has_last = false
+  }
+  plan.usable = false
+  return plan
+}
+sealed record Planned { plan: Plan, inner: int in 0...15, count: int in 0...15 }
+// No place is left out, so every one has a value.
+open primitive plan_for_shape(realm: Realm, all: Listing, json: any word) -> Planned or fail {
+  var inner: int in 0...256 = 0
+  var outer: int in 0...256 = 0
+  for i in 0..all.table.count {
+    let place = property(all, i).place
+    if place < OUTSIDE { inner = max(inner, place + 1) } else { outer = max(outer, place - OUTSIDE + 1) }
+  }
+  let key = (bits(all.shape) & 0xffffffff) | (json & 1)
+  if inner + outer != all.table.count || inner + outer > 15 {
+    new_plan(realm, key, all.shape, 0, 0)
+    fail
+  }
+  return Planned { plan: new_plan(realm, key, all.shape, inner, outer), inner, count: inner + outer }
+}
+open primitive plan_for_record(realm: Realm, record: Compiled_object, count: int in 0...15, json: any word) -> Plan { return new_plan(realm, key_of(record, json), shape_of(record), count, 0) }
+open primitive last_lines(realm: Realm, now: Shaped) -> Lines or fail {
+  if !now.plan.has_last { fail }
+  return object(Lines, bits(learned_in(realm)[now.kept + 1]))
+}
+open primitive keep_last(realm: Realm, now: Shaped, lines: Lines) requires now.inner.count + now.outer.count <= 15 {
+  let learned = learned_in(realm)
+  caching {
+    learned[now.kept + 1] = lines
+    for i in 0..now.inner.count { learned[now.kept + 2 + i] = now.inner[i] }
+    for i in 0..now.outer.count { learned[now.kept + 2 + now.inner.count + i] = now.outer[i] }
+    now.plan.has_last = true
+  }
+}
+
+trusted layout Origin size 256 {
+  host_length: cache u8 in 0...64
+  length: cache u8 in 0...96
+  host: mut bytes[64] +32 spill 32
+  text: mut bytes[96] +32 spill 32
+}
+
+// ── The native halves ──
+owned NativeRequest = rust "RefPtr<Request>"
+owned NativeResponse = rust "RefPtr<Response>"
+owned List = cpp "WebCore::FetchHeaders" rust "HeadersRef"
+owned Signal = rust "AbortSignalRef"
+owned Body = rust "BodyHiveHandle"

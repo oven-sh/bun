@@ -1,0 +1,920 @@
+// JavaScript (ES2023, no JSX, no TypeScript) as a `lexer` and a `grammar`.
+// Nothing here says how to scan, dispatch, look up keywords, pass state, check bounds or unwind. That is the schedule's job.
+
+lexer js {
+  class blank = ' ' '\t' 0x0b 0x0c
+  class eol = '\n' '\r'
+  class digit = '0'-'9'
+  class first = 'a'-'z' 'A'-'Z' '_' '$'
+  class part = first digit
+  class hex = digit 'a'-'f' 'A'-'F' '_'
+  class digits = digit '_'
+  class wide = 0x80-0xff
+  class odd_name = wide '\\'
+  class pragma = '_' 'j' ' '
+
+  flags newline decode
+  state lines
+
+  tokens End CloseBrace Semicolon CloseParen CloseBracket Colon Comma
+    Number BigInt String Regex TemplateWhole TemplateHead TemplateMiddle TemplateTail PrivateName Hashbang At
+    OpenBrace OpenBracket OpenParen Dot QuestionDot Ellipsis Arrow Question Bang Tilde PlusPlus MinusMinus
+    Plus Minus Star Slash Percent StarStar Shl Shr UShr Less Greater LessEq GreaterEq EqEq NotEq EqEqEq NotEqEq
+    Amp Bar Caret AmpAmp BarBar QuestionQuestion
+    Eq PlusEq MinusEq StarEq SlashEq PercentEq StarStarEq ShlEq ShrEq UShrEq AmpEq BarEq CaretEq AmpAmpEq BarBarEq QuestionQuestionEq
+
+  words Name {
+    async Async  await Await  yield Yield  let Let  static Static  get Get  set Set  of Of  as As  from From
+    in In  instanceof Instanceof
+    break Break  case Case  catch Catch  class Class  const Const  continue Continue  debugger Debugger  default Default
+    delete Delete  do Do  else Else  enum Enum  export Export  extends Extends  false False  finally Finally  for For
+    function Function  if If  import Import  new New  null Null  return Return  super Super  switch Switch  this This
+    throw Throw  true True  try Try  typeof Typeof  var Var  void Void  while While  with With
+  }
+
+  // The cold paths that are still C++. What is said about them here is taken on trust.
+  foreign name consumes part odd_name makes Name
+  foreign wide_trivia consumes wide
+  foreign wide_eol
+  foreign number
+  foreign legal
+  foreign pragma
+
+  trivia blank
+  trivia eol sets newline counts lines '\n'
+
+  fixed {
+    "{" OpenBrace  "}" CloseBrace  "(" OpenParen  ")" CloseParen  "[" OpenBracket  "]" CloseBracket
+    ";" Semicolon  "," Comma  ":" Colon  "~" Tilde  "@" At
+    "." Dot  "..." Ellipsis  "." digit => { advance; fraction() }
+    "?" Question  "?." QuestionDot unless digit  "??" QuestionQuestion  "??=" QuestionQuestionEq
+    "=" Eq  "==" EqEq  "===" EqEqEq  "=>" Arrow
+    "!" Bang  "!=" NotEq  "!==" NotEqEq
+    "+" Plus  "++" PlusPlus  "+=" PlusEq  "-" Minus  "--" MinusMinus  "-=" MinusEq
+    "*" Star  "**" StarStar  "*=" StarEq  "**=" StarStarEq  "%" Percent  "%=" PercentEq
+    "<" Less  "<=" LessEq  "<<" Shl  "<<=" ShlEq
+    ">" Greater  ">=" GreaterEq  ">>" Shr  ">>=" ShrEq  ">>>" UShr  ">>>=" UShrEq
+    "&" Amp  "&&" AmpAmp  "&=" AmpEq  "&&=" AmpAmpEq  "|" Bar  "||" BarBar  "|=" BarEq  "||=" BarBarEq
+    "^" Caret  "^=" CaretEq  "/" Slash  "/=" SlashEq
+    "//" => { advance 2; line_comment(); again }
+    "/*" => { advance 2; block_comment(); again }
+  }
+
+  on first {
+    skip part
+    if byte in odd_name { foreign name(); done }
+    word
+  }
+  on '"' { advance; quoted_double(); token String }
+  on '\'' { advance; quoted_single(); token String }
+  on '`' { advance; if template_text() { token TemplateHead } else { token TemplateWhole } }
+  on '1'-'9' { decimal() }
+  on '0' {
+    match byte+1 {
+      'x' 'X' 'o' 'O' 'b' 'B' => {
+        advance 2
+        skip hex
+        if byte == 'n' { advance; token BigInt }
+        foreign number()
+        token Number
+      }
+      digits => { skip digits; foreign number(); token Number }
+      else => decimal()
+    }
+  }
+  on '#' {
+    if byte+1 == '!' && here == 0 { advance 2; until eol; token Hashbang }
+    advance
+    skip part
+    if byte in odd_name { foreign name() }
+    token PrivateName
+  }
+  on '\\' { foreign name(); done }
+  on wide { if foreign wide_trivia() { again } else { foreign name(); done } }
+
+  scan decimal() {
+    let value = 0
+    loop {
+      match byte {
+        digit => { value = value * 10 + (byte - '0'); advance }
+        '.' => { advance; fraction() }
+        'e' 'E' => fraction()
+        '_' => { skip digits; if byte == 'n' { advance; token BigInt }; if byte == '.' { advance }; fraction() }
+        'n' => { advance; token BigInt }
+        else => break
+      }
+    }
+    if length > 15 { foreign number(); token Number }
+    if byte in first { fail "An identifier cannot follow a number" }
+    number value
+    token Number
+  }
+
+  scan fraction() {
+    skip digits
+    if byte == 'e' || byte == 'E' {
+      advance
+      if byte == '+' || byte == '-' { advance }
+      if !(byte in digit) { fail "An exponent needs a digit" }
+      skip digits
+    }
+    foreign number()
+    token Number
+  }
+
+  scan escape() {
+    match byte {
+      '\r' => { advance; if byte == '\n' { lines += 1; advance } }
+      '\n' => { lines += 1; advance }
+      0 => if at_end { fail "Unterminated escape" } else { advance }
+      else => advance
+    }
+  }
+
+  scan quoted_double() {
+    loop {
+      until '"' '\\' eol wide
+      match byte {
+        '"' => { advance; return }
+        '\\' => { set decode; advance; escape() }
+        wide => { set decode; skip wide }
+        0 => if at_end { fail "Unterminated string" } else { advance }
+        else => fail "Unterminated string"
+      }
+    }
+  }
+
+  scan quoted_single() {
+    loop {
+      until '\'' '\\' eol wide
+      match byte {
+        '\'' => { advance; return }
+        '\\' => { set decode; advance; escape() }
+        wide => { set decode; skip wide }
+        0 => if at_end { fail "Unterminated string" } else { advance }
+        else => fail "Unterminated string"
+      }
+    }
+  }
+
+  // Returns 1 at `${` and 0 at the closing backtick.
+  scan template_text() {
+    loop {
+      until '`' '\\' '$' eol wide
+      match byte {
+        '`' => { advance; return 0 }
+        '$' => { advance; if byte == '{' { advance; return 1 } }
+        '\\' => { set decode; advance; escape() }
+        '\n' => { lines += 1; advance }
+        '\r' => { set decode; advance }
+        wide => { set decode; skip wide }
+        else => if at_end { fail "Unterminated template" } else { advance }
+      }
+    }
+  }
+
+  scan line_comment() {
+    if byte == '!' { foreign legal() }
+    loop {
+      until eol '@' '#' wide
+      match byte {
+        eol => return
+        '@' '#' => { advance; if byte in pragma { foreign pragma() } }
+        wide => { if foreign wide_eol() { return }; advance }
+        else => if at_end { return } else { advance }
+      }
+    }
+  }
+
+  scan block_comment() {
+    if byte == '!' { foreign legal() }
+    loop {
+      until '*' eol '@' '#' wide
+      match byte {
+        '*' => { advance; if byte == '/' { advance; return } }
+        '\n' => { set newline; lines += 1; advance }
+        '\r' => { set newline; advance }
+        '@' '#' => { advance; if byte in pragma { foreign pragma() } }
+        wide => { if foreign wide_eol() { set newline }; advance }
+        else => if at_end { fail "Unterminated comment" } else { advance }
+      }
+    }
+  }
+
+  rescan regex {
+    loop {
+      until '/' '[' '\\' eol
+      match byte {
+        '/' => { advance; skip part; token Regex }
+        '\\' => { advance; if byte in eol || at_end { fail "Unterminated regular expression" }; advance }
+        '[' => {
+          advance
+          loop {
+            until ']' '\\' eol
+            match byte {
+              ']' => { advance; break }
+              '\\' => { advance; if byte in eol || at_end { fail "Unterminated regular expression" }; advance }
+              eol => fail "Unterminated regular expression"
+              else => if at_end { fail "Unterminated regular expression" } else { advance }
+            }
+          }
+        }
+        eol => fail "Unterminated regular expression"
+        else => if at_end { fail "Unterminated regular expression" } else { advance }
+      }
+    }
+  }
+
+  rescan template_rest {
+    if template_text() { token TemplateMiddle } else { token TemplateTail }
+  }
+}
+
+grammar program over js {
+  set Binding = Name..From
+  set AnyName = Name..With
+  set AssignOp = Eq..QuestionQuestionEq
+  set EndsExpression = End..Comma
+  set StartsBinding = Binding | OpenBrace | OpenBracket
+  set EndsMemberName = OpenParen | Eq | Semicolon | CloseBrace | Comma | Colon | End
+
+  const Lowest = 0  const Spread_ = 1  const Yield_ = 2  const Assign_ = 3  const Cond_ = 4
+  const Exponent = 15  const Prefix = 16  const Postfix = 17  const Call_ = 18  const Member_ = 19
+  const InAsync = 1  const InGenerator = 2
+
+  table precedence {
+    QuestionQuestion 5  BarBar 5  AmpAmp 6  Bar 7  Caret 8  Amp 9
+    EqEq 10  NotEq 10  EqEqEq 10  NotEqEq 10
+    Less 11  Greater 11  LessEq 11  GreaterEq 11  Instanceof 11  In 11
+    Shl 12  Shr 12  UShr 12  Plus 13  Minus 13  Star 14  Slash 14  Percent 14
+  }
+
+  nodes Nop Program Ident Number BigInt String Regex Template TemplateElement Tagged This Super Null True False
+    Array Object Property Spread Function Arrow Class Method Field StaticBlock Private Member Call New Unary Update
+    Binary Assign Cond Sequence Yield Await ImportCall Meta Block ExprStmt Empty If For ForIn While DoWhile Return
+    Break Continue Throw Try Catch Switch Case Labeled With Debugger Var Declarator Import ImportSpec Export ExportSpec
+
+  state function_kind
+  state no_in
+
+  start program
+
+  rule program() {
+    let m = mark
+    if token == Hashbang { next }
+    while token != End { statement() }
+    node Program from m at 0
+  }
+
+  rule semicolon() {
+    if token == Semicolon { next; return }
+    if token == CloseBrace || token == End || newline { return }
+    fail "Expected \";\""
+  }
+
+  rule block() {
+    let m = mark
+    let at = here
+    expect OpenBrace
+    while token != CloseBrace { statement() }
+    next
+    node Block from m at at
+  }
+
+  rule parenthesized() {
+    expect OpenParen
+    expr(Lowest)
+    expect CloseParen
+  }
+
+  rule statement() {
+    let m = mark
+    let at = here
+    match token {
+      OpenBrace => block()
+      Semicolon => { next; node Empty from m at at }
+      Var | Const => { next; declarations(); semicolon(); node Var from m at at }
+      Let => {
+        leaf Ident
+        next
+        if token in StartsBinding {
+          rewind m
+          declarations(); semicolon(); node Var from m at at
+        } else {
+          suffix(m, at, Lowest); semicolon(); node ExprStmt from m at at
+        }
+      }
+      Function => { next; function(m, at, 0) }
+      Class => { next; class(m, at) }
+      If => {
+        next; parenthesized(); statement()
+        if eat Else { statement() }
+        node If from m at at
+      }
+      Return => {
+        next
+        if !(token in EndsExpression) && !newline { expr(Lowest) }
+        semicolon(); node Return from m at at
+      }
+      For => { next; for_loop(m, at) }
+      While => { next; parenthesized(); statement(); node While from m at at }
+      Do => { next; statement(); expect While; parenthesized(); eat Semicolon; node DoWhile from m at at }
+      Break => { next; if token in Binding && !newline { leaf Ident; next }; semicolon(); node Break from m at at }
+      Continue => { next; if token in Binding && !newline { leaf Ident; next }; semicolon(); node Continue from m at at }
+      Throw => { next; expr(Lowest); semicolon(); node Throw from m at at }
+      Try => {
+        next; block()
+        if token == Catch {
+          let c = mark
+          let catch_at = here
+          next
+          if eat OpenParen { binding(); expect CloseParen }
+          block()
+          node Catch from c at catch_at
+        }
+        if eat Finally { block() }
+        node Try from m at at
+      }
+      Switch => { next; switch_cases(); node Switch from m at at }
+      With => { next; parenthesized(); statement(); node With from m at at }
+      Debugger => { next; semicolon(); node Debugger from m at at }
+      Import => {
+        next
+        if token == OpenParen || token == Dot {
+          import_expression(m, at); suffix(m, at, Lowest); semicolon(); node ExprStmt from m at at
+        } else {
+          import_clause(); node Import from m at at
+        }
+      }
+      Export => { next; export_clause(); node Export from m at at }
+      Async => {
+        leaf Ident
+        next
+        if token == Function && !newline {
+          rewind m
+          next; function(m, at, InAsync)
+        } else {
+          if !after_async(m, at) { suffix(m, at, Lowest) } else { rest_of_sequence(m, at) }
+          semicolon(); node ExprStmt from m at at
+        }
+      }
+      else => {
+        expr(Lowest)
+        if token == Colon && only Ident since m {
+          next; statement(); node Labeled from m at at
+        } else {
+          semicolon(); node ExprStmt from m at at
+        }
+      }
+    }
+  }
+
+  rule rest_of_sequence(m, at) {
+    if token == Comma {
+      while eat Comma { expr(Spread_) }
+      node Sequence from m at at
+    }
+  }
+
+  rule switch_cases() {
+    parenthesized()
+    expect OpenBrace
+    while token != CloseBrace {
+      let m = mark
+      let at = here
+      if eat Default { } else { expect Case; expr(Lowest) }
+      expect Colon
+      while token != Case && token != Default && token != CloseBrace { statement() }
+      node Case from m at at
+    }
+    next
+  }
+
+  rule declarations() {
+    loop {
+      let m = mark
+      let at = here
+      binding()
+      if eat Eq { expr(Spread_) }
+      node Declarator from m at at
+      if !eat Comma { return }
+    }
+  }
+
+  rule binding() {
+    match token {
+      Binding => { leaf Ident; next }
+      OpenBracket | OpenBrace => expr(Member_)
+      else => fail "Expected a binding"
+    }
+  }
+
+  rule for_loop(m, at) {
+    if token == Await { next }
+    expect OpenParen
+    let init = mark
+    let init_at = here
+    no_in = 1
+    match token {
+      Semicolon => { }
+      Var | Const => { next; declarations(); node Var from init at init_at }
+      Let => {
+        leaf Ident
+        next
+        if token in StartsBinding && token != Of { rewind init; declarations(); node Var from init at init_at }
+        else { suffix(init, init_at, Lowest) }
+      }
+      else => expr(Lowest)
+    }
+    no_in = 0
+    match token {
+      Of => { next; expr(Spread_); expect CloseParen; statement(); node ForIn from m at at }
+      In => { next; expr(Lowest); expect CloseParen; statement(); node ForIn from m at at }
+      else => {
+        expect Semicolon
+        if token != Semicolon { expr(Lowest) }
+        expect Semicolon
+        if token != CloseParen { expr(Lowest) }
+        expect CloseParen
+        statement()
+        node For from m at at
+      }
+    }
+  }
+
+  rule module_name() {
+    match token {
+      String => { leaf String; next }
+      AnyName => { leaf Ident; next }
+      else => fail "Expected a name"
+    }
+  }
+
+  rule from_clause() {
+    if token != String { fail "Expected a string" }
+    leaf String
+    next
+    if token == With && !newline { let skipped = mark; next; expr(Member_); rewind skipped }
+    semicolon()
+  }
+
+  rule import_clause() {
+    if token == String { from_clause(); return }
+    loop {
+      let m = mark
+      let at = here
+      match token {
+        Binding => { leaf Ident; next; node ImportSpec from m at at }
+        Star => { next; expect As; binding(); node ImportSpec from m at at }
+        OpenBrace => {
+          next
+          while token != CloseBrace {
+            let s = mark
+            let s_at = here
+            module_name()
+            if eat As { binding() }
+            node ImportSpec from s at s_at
+            if !eat Comma { break }
+          }
+          expect CloseBrace
+        }
+        else => fail "Expected an import clause"
+      }
+      if !eat Comma { break }
+    }
+    expect From
+    from_clause()
+  }
+
+  rule export_clause() {
+    match token {
+      Default => {
+        next
+        let m = mark
+        let at = here
+        match token {
+          Function => { next; function(m, at, 0) }
+          Class => { next; class(m, at) }
+          Async => {
+            leaf Ident
+            next
+            if token == Function && !newline { rewind m; next; function(m, at, InAsync) }
+            else { if !after_async(m, at) { suffix(m, at, Spread_) }; semicolon() }
+          }
+          else => { expr(Spread_); semicolon() }
+        }
+      }
+      Star => { next; if eat As { module_name() }; expect From; from_clause() }
+      OpenBrace => {
+        next
+        while token != CloseBrace {
+          let s = mark
+          let s_at = here
+          module_name()
+          if eat As { module_name() }
+          node ExportSpec from s at s_at
+          if !eat Comma { break }
+        }
+        expect CloseBrace
+        if eat From { from_clause() } else { semicolon() }
+      }
+      else => statement()
+    }
+  }
+
+  // After `function`.
+  rule function(m, at, kind) {
+    if eat Star { kind = kind | InGenerator }
+    if token in Binding { leaf Ident; next }
+    parameters_and_body(m, at, kind)
+  }
+
+  rule parameters_and_body(m, at, kind) {
+    let outer = function_kind | (no_in << 2)
+    function_kind = kind
+    no_in = 0
+    expect OpenParen
+    list(CloseParen)
+    block()
+    function_kind = outer & 3
+    no_in = outer >> 2
+    node Function from m at at
+  }
+
+  rule arrow_body(m, at, kind) {
+    let outer = function_kind
+    function_kind = kind
+    expect Arrow
+    if token == OpenBrace {
+      let outer_no_in = no_in
+      no_in = 0
+      block()
+      no_in = outer_no_in
+    } else {
+      expr(Spread_)
+    }
+    function_kind = outer
+    node Arrow from m at at
+  }
+
+  // Items up to and including `close`. Returns how many there are.
+  rule list(close) {
+    let outer = no_in
+    let count = 0
+    no_in = 0
+    loop {
+      if token == close { break }
+      if token == Ellipsis { spread() } else { expr(Spread_) }
+      count = count + 1
+      if !eat Comma { break }
+    }
+    expect close
+    no_in = outer
+    return count
+  }
+
+  rule spread() {
+    let m = mark
+    let at = here
+    expect Ellipsis
+    expr(Spread_)
+    node Spread from m at at
+  }
+
+  rule property_key() {
+    match token {
+      AnyName => { leaf Ident; next }
+      String => { leaf String; next }
+      Number => { leaf Number; next }
+      BigInt => { leaf BigInt; next }
+      PrivateName => { leaf Private; next }
+      OpenBracket => {
+        next
+        let outer = no_in
+        no_in = 0
+        expr(Spread_)
+        no_in = outer
+        expect CloseBracket
+      }
+      else => fail "Expected a property name"
+    }
+  }
+
+  // `get`, `set`, `async` and `*` in front of a key, and the key. Returns the kind of function.
+  rule modifiers_and_key(m) {
+    let kind = 0
+    match token {
+      Get | Set => {
+        leaf Ident
+        next
+        if token in EndsMemberName { return 0 }
+        rewind m
+      }
+      Async => {
+        leaf Ident
+        next
+        if token in EndsMemberName || newline { return 0 }
+        rewind m
+        kind = InAsync
+      }
+      else => { }
+    }
+    if eat Star { kind = kind | InGenerator }
+    property_key()
+    return kind
+  }
+
+  rule object(m, at) {
+    let outer = no_in
+    no_in = 0
+    while token != CloseBrace {
+      let p = mark
+      let p_at = here
+      if eat Ellipsis {
+        expr(Spread_)
+        node Spread from p at p_at
+      } else {
+        let kind = modifiers_and_key(p)
+        match token {
+          Colon => { next; expr(Spread_) }
+          OpenParen => parameters_and_body(mark, here, kind)
+          Eq => { next; expr(Spread_); node Assign(Eq) from p at p_at }
+          else => { }
+        }
+        node Property from p at p_at
+      }
+      if !eat Comma { break }
+    }
+    expect CloseBrace
+    no_in = outer
+    node Object from m at at
+  }
+
+  // After `class`.
+  rule class(m, at) {
+    if token in Binding { leaf Ident; next }
+    if eat Extends { expr(Postfix) }
+    expect OpenBrace
+    while token != CloseBrace {
+      if !eat Semicolon { class_member() }
+    }
+    next
+    node Class from m at at
+  }
+
+  rule class_member() {
+    let m = mark
+    let at = here
+    let kind = 0
+    let has_key = 0
+    if token == Static {
+      leaf Ident
+      next
+      if token == OpenBrace {
+        rewind m
+        next
+        while token != CloseBrace { statement() }
+        next
+        node StaticBlock from m at at
+        return
+      }
+      if token in EndsMemberName { has_key = 1 } else { rewind m }
+    }
+    if has_key == 0 { kind = modifiers_and_key(m) }
+    if token == OpenParen {
+      parameters_and_body(mark, here, kind)
+      node Method from m at at
+      return
+    }
+    if eat Eq {
+      let outer = function_kind
+      function_kind = 0
+      expr(Spread_)
+      function_kind = outer
+    }
+    semicolon()
+    node Field from m at at
+  }
+
+  rule template(m, at) {
+    leaf TemplateElement at here + 1
+    if token == TemplateWhole { next; node Template from m at at; return }
+    expect TemplateHead
+    let outer = no_in
+    no_in = 0
+    loop {
+      expr(Lowest)
+      if token != CloseBrace { fail "Expected \"}\"" }
+      rescan template_rest
+      leaf TemplateElement at here + 1
+      if token == TemplateTail { break }
+      expect TemplateMiddle
+    }
+    next
+    no_in = outer
+    node Template from m at at
+  }
+
+  rule import_expression(m, at) {
+    if eat Dot {
+      if !(token in AnyName) { fail "Expected \"meta\"" }
+      next
+      node Meta from m at at
+    } else {
+      expect OpenParen
+      list(CloseParen)
+      node ImportCall from m at at
+    }
+  }
+
+  // `async` is on the tape as a name. Returns 1 if it started an arrow function.
+  rule after_async(m, at) {
+    if token == Arrow { arrow_body(m, at, 0); return 1 }
+    if newline { return 0 }
+    if token in Binding && token != Of {
+      rewind m
+      leaf Ident
+      next
+      arrow_body(m, at, InAsync)
+      return 1
+    }
+    if token == OpenParen {
+      next
+      list(CloseParen)
+      if token == Arrow { patch m as Nop; arrow_body(m, at, InAsync); return 1 }
+      node Call from m at at
+    }
+    return 0
+  }
+
+  rule expr(level) {
+    let m = mark
+    let at = here
+    match token {
+      Name | Let | Static | Get | Set | Of | As | From => {
+        leaf Ident
+        next
+        if token == Arrow { arrow_body(m, at, 0); if level < Spread_ { rest_of_sequence(m, at) }; return }
+      }
+      This => { leaf This; next }
+      String => { leaf String; next }
+      Number => { leaf Number; next }
+      BigInt => { leaf BigInt; next }
+      Null => { leaf Null; next }
+      True => { leaf True; next }
+      False => { leaf False; next }
+      Super => { leaf Super; next }
+      PrivateName => { leaf Private; next }
+      OpenParen => {
+        next
+        let inner = here
+        let count = list(CloseParen)
+        if token == Arrow { arrow_body(m, at, 0); if level < Spread_ { rest_of_sequence(m, at) }; return }
+        if count == 0 { fail "Expected \"=>\"" }
+        if count > 1 { node Sequence from m at inner }
+      }
+      OpenBracket => {
+        next
+        let outer = no_in
+        no_in = 0
+        while token != CloseBracket {
+          if token == Comma { next; continue }
+          if token == Ellipsis { spread() } else { expr(Spread_) }
+          if !eat Comma { break }
+        }
+        expect CloseBracket
+        no_in = outer
+        node Array from m at at
+      }
+      OpenBrace => { next; object(m, at) }
+      Function => { next; function(m, at, 0) }
+      Class => { next; class(m, at) }
+      Bang | Tilde | Plus | Minus | Typeof | Void | Delete => { let op = token; next; expr(Prefix); node Unary(op) from m at at }
+      PlusPlus | MinusMinus => { let update = token; next; expr(Prefix); node Update(update) from m at at }
+      Slash | SlashEq => { rescan regex; leaf Regex; next }
+      TemplateWhole | TemplateHead => template(m, at)
+      New => {
+        next
+        if eat Dot {
+          if !(token in AnyName) { fail "Expected \"target\"" }
+          next
+          node Meta from m at at
+        } else {
+          expr(Call_)
+          if eat OpenParen { list(CloseParen) }
+          node New from m at at
+        }
+      }
+      Import => { next; import_expression(m, at) }
+      Async => {
+        leaf Ident
+        next
+        if token == Function && !newline { rewind m; next; function(m, at, InAsync) }
+        else if after_async(m, at) { if level < Spread_ { rest_of_sequence(m, at) }; return }
+      }
+      Await => {
+        if function_kind & InAsync { next; expr(Prefix); node Await from m at at }
+        else { leaf Ident; next }
+      }
+      Yield => {
+        if function_kind & InGenerator {
+          next
+          if !newline {
+            if eat Star { expr(Spread_) }
+            else if !(token in EndsExpression) && token != In { expr(Spread_) }
+          }
+          node Yield from m at at
+          if level < Spread_ { rest_of_sequence(m, at) }
+          return
+        }
+        leaf Ident
+        next
+      }
+      else => fail "Unexpected token"
+    }
+    suffix(m, at, level)
+  }
+
+  rule suffix(m, at, level) {
+    loop {
+      match token {
+        End | CloseBrace | Semicolon | CloseParen | CloseBracket | Colon => return
+        Dot => {
+          next
+          match token {
+            AnyName => { leaf Ident; next }
+            PrivateName => { leaf Private; next }
+            else => fail "Expected a name"
+          }
+          node Member from m at at
+        }
+        OpenParen => {
+          if level >= Call_ { return }
+          next; list(CloseParen); node Call from m at at
+        }
+        OpenBracket => {
+          if level >= Member_ { return }
+          next
+          let outer = no_in
+          no_in = 0
+          expr(Lowest)
+          no_in = outer
+          expect CloseBracket
+          node Member from m at at
+        }
+        Comma => {
+          if level >= Spread_ { return }
+          rest_of_sequence(m, at)
+          return
+        }
+        AssignOp => {
+          if level >= Assign_ { return }
+          let assign = token
+          next; expr(Yield_); node Assign(assign) from m at at
+        }
+        Question => {
+          if level >= Cond_ { return }
+          next
+          let outer_no_in = no_in
+          no_in = 0
+          expr(Spread_)
+          no_in = outer_no_in
+          expect Colon
+          expr(Spread_)
+          node Cond from m at at
+        }
+        QuestionDot => {
+          next
+          match token {
+            OpenParen => { next; list(CloseParen); node Call from m at at }
+            OpenBracket => { next; expr(Lowest); expect CloseBracket; node Member from m at at }
+            AnyName => { leaf Ident; next; node Member from m at at }
+            PrivateName => { leaf Private; next; node Member from m at at }
+            else => fail "Expected a name"
+          }
+        }
+        PlusPlus | MinusMinus => {
+          if newline || level >= Postfix { return }
+          let update = token
+          next; node Update(update) from m at at
+        }
+        TemplateWhole | TemplateHead => { template(mark, here); node Tagged from m at at }
+        StarStar => {
+          if level >= Exponent { return }
+          next; expr(Exponent - 1); node Binary(StarStar) from m at at
+        }
+        In => {
+          if level >= 11 || no_in { return }
+          next; expr(11); node Binary(In) from m at at
+        }
+        Plus..Percent | Shl..QuestionQuestion | Instanceof => {
+          let p = precedence[token]
+          if level >= p { return }
+          let op = token
+          next; expr(p); node Binary(op) from m at at
+        }
+        else => return
+      }
+    }
+  }
+}

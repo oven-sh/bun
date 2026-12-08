@@ -1,0 +1,153 @@
+// Bun.Glob, as JavaScript calls it.
+proc from_latin1(utf8: mut bytes, text: bytes) -> int requires text.len <= 2147483647 && text.len * 2 <= utf8.len ensures 0 <= result && result <= utf8.len {
+  var to = 0
+  for i in 0..text.len {
+    prove to <= i * 2
+    let c = bits(text[i])
+    utf8.u16(to) = pick(c < 128, c, 0x80c0 | (c >> 6) | ((c & 63) << 8))
+    to += 1 + int(c >> 7)
+  }
+  return to
+}
+// A surrogate that stands alone counts as U+FFFD.
+proc from_pairs(utf8: mut bytes, pairs: bytes) -> int requires pairs.len <= 4294967294 && pairs.len * 2 <= utf8.len ensures 0 <= result && result <= utf8.len {
+  var to = 0
+  var at = 0
+  while at + 2 <= pairs.len {
+    prove to <= at * 2
+    var c = bits(pairs.u16(at))
+    at += 2
+    if c < 0x80 {
+      utf8.u8(to) = c
+      to += 1
+    } else if c < 0x800 {
+      utf8.u16(to) = 0x80c0 | (c >> 6) | ((c & 63) << 8)
+      to += 2
+    } else if (c & 0xfc00) == 0xd800 && at + 2 <= pairs.len && (pairs.u16(at) & 0xfc00) == 0xdc00 {
+      let code = 0x10000 +% ((c & 0x3ff) << 10) +% (bits(pairs.u16(at)) & 0x3ff)
+      utf8.u32(to) = 0x808080f0 | (code >> 18) | (((code >> 12) & 63) << 8) | (((code >> 6) & 63) << 16) | ((code & 63) << 24)
+      at += 2
+      to += 4
+    } else {
+      if (c & 0xf800) == 0xd800 { c = bits(0xfffd) }
+      utf8.u32(to) = 0x8080e0 | (c >> 12) | (((c >> 6) & 63) << 8) | ((c & 63) << 16)
+      to += 3
+    }
+  }
+  return to
+}
+proc match_latin1(glob: Glob, text: bytes) -> u8 requires text.len <= 2147483647 {
+  if is_ascii(text) { return glob_match(glob, text) }
+  scratch room: zeroed bytes[text.len * 2 + 64] +32 spill 32 frame 576 {
+    let utf8 = behind(room, 64)
+    return glob_match(glob, utf8[..from_latin1(utf8, text)])
+  }
+}
+proc match_transcoded(glob: Glob, pairs: bytes) -> u8 requires pairs.len <= 4294967294 {
+  scratch room: zeroed bytes[pairs.len * 2 + 64] +32 spill 32 frame 576 {
+    let utf8 = behind(room, 64)
+    return glob_match(glob, utf8[..from_pairs(utf8, pairs)])
+  }
+}
+table one_byte: u8 = [255, 0]
+// One byte for every unit is enough if all are ASCII, or if it does not matter which the others are.
+proc match_pairs(glob: Glob, pairs: bytes) -> u8 requires pairs.len <= 4294967294 {
+  scratch room: zeroed bytes[pairs.len + 128] +32 spill 32 frame 640 {
+    let copy = behind(room, 64)
+    write copy { put tidy pairs else trap }
+    var high = bits(0)
+    var at = 0
+    while at * 2 < pairs.len {
+      let narrow = middle_swapped(pairs_packed(smaller_pairs(copy.v32(at * 2), each_lane(32, one_byte)), smaller_pairs(copy.v32(at * 2 + 32), each_lane(32, one_byte))))
+      copy.v32(at) = narrow
+      high |= low(highs(narrow), min((pairs.len >> 1) - at, 32))
+      at += 32
+    }
+    if high == 0 || (kept_in(glob.shape) is there plan && plan.by_byte) { return glob_match(glob, copy[..pairs.len >> 1]) }
+  }
+  return match_transcoded(glob, pairs)
+}
+fn match_bytes(glob: Glob, text: bytes) -> u8 requires text.len <= 2147483647 {
+  if kept_in(glob.shape) is there plan && plan.by_byte { return decide_on(plan, text, MATCH) }
+  return match_latin1(glob, text)
+}
+fn match_part(glob: Glob, all: Characters, from: int, size: int) -> slot requires 0 <= from && 0 <= size && from + size <= all.length {
+  let result = match all {
+    Latin1 narrow => match_bytes(glob, narrow.bytes[from..from + size])
+    Wide wide => match_pairs(glob, pairs_of(wide)[from * 2..(from + size) * 2])
+    else => trap
+  }
+  return boolean((result & 1) != 0)
+}
+// It fails if something has been thrown.
+fn flat(global: Global, value: js, name: bytes) -> String.Flat or fail {
+  let text = if value is cell.Text it { it } else {
+    cold
+    unwrapped(global, value, name) else fail
+  }
+  if text is Tied rope {
+    cold
+    flatten(global, rope) else fail
+  }
+  return text as Flat else trap
+}
+proc match_unusual(global: Global, caller: CallFrame, str: js) -> slot {
+  let all = (flat(global, str, "str") else return thrown(global)).characters
+  let glob = caller.this as Glob else trap
+  return match_part(glob, all, 0, all.length)
+}
+method Glob.match(str) {
+  let glob = this as Glob else {
+    cold
+    refuse_this(global, caller)
+    return thrown(global)
+  }
+  var text = str as cell.Text else return match_unusual(global, caller, str)
+  var from = 0
+  var size = 0
+  if text is Cut part {
+    from = cut_at(part)
+    size = part.length
+    text = cut_from(part)
+  } else {
+    size = -1
+  }
+  let all = (text as Flat else return match_unusual(global, caller, str)).characters
+  if size < 0 { size = all.length }
+  if from + size > all.length { trap }
+  return match_part(glob, all, from, size)
+}
+proc fill_unusual(glob: mut Glob, all: Characters) {
+  if all is Latin1 narrow && is_ascii(narrow.bytes) {
+    glob_new(glob, narrow.bytes)
+    return
+  }
+  scratch utf8: zeroed bytes[all.length * 4] +32 spill 32 frame 512 {
+    let size = match all {
+      Latin1 narrow => from_latin1(utf8, narrow.bytes)
+      Wide wide => from_pairs(utf8, pairs_of(wide))
+      else => trap
+    }
+    glob_new(glob, utf8[..size])
+  }
+}
+constructor Glob(pattern) {
+  let structure = structure_for(global, caller) else {
+    cold
+    return thrown(global)
+  }
+  let text = flat(global, pattern, "pattern") else {
+    cold
+    return thrown(global)
+  }
+  let made = new_glob(global, structure)
+  let all = text.characters
+  let size = all.length
+  if all is Latin1 narrow && 0 < size && size <= 31 && within_page(narrow.bytes) is there first && low(highs(first), size) == 0 {
+    fill_short(made.glob, first, size)
+  } else {
+    cold
+    fill_unusual(made.glob, all)
+  }
+  return made
+}

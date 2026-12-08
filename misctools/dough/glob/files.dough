@@ -1,0 +1,124 @@
+// All that the walk takes from outside: directories.
+layout Trouble lives owner {
+  path: inline Text
+  errno: u16
+  call: u8
+  // It is no error of the system, and Rust has kept it.
+  fatal: bool
+}
+const ENOENT = 2 like "bun_sys::E::ENOENT"
+const EINTR = 4 like "bun_sys::E::EINTR"
+const EIO = 5 like "bun_sys::E::EIO"
+const ENOTDIR = 20 like "bun_sys::E::ENOTDIR"
+const ENAMETOOLONG = 36 like "bun_sys::E::ENAMETOOLONG"
+const LOOKING = 17 like "bun_sys::Tag::fstatat.0"
+const LISTING = 21 like "bun_sys::Tag::getdents64.0"
+const OPENING = 35 like "bun_sys::Tag::open.0"
+const LONGEST_PATH = 4096 like "bun_core::MAX_PATH_BYTES"
+const TO_LIST = by_cpu(0x90000, 0x84000) like "bun_sys::O::DIRECTORY | bun_sys::O::RDONLY | bun_sys::O::CLOEXEC"
+fn failed(why: mut Trouble, errno: int, during: u8) {
+  why.errno = errno & 0xffff
+  why.call = during
+  why.fatal = false
+}
+// A sandbox can stand in for the system, and answer anything.
+fn error_in(answer: int) -> int { return if answer in -4095...-1 { -answer } else { EIO } }
+fn refused(why: mut Trouble, answer: int) requires answer < 0 {
+  let code = ~bits(answer)
+  failed(why, int(code & 0xffff), int((code >> 16) & 255))
+  why.fatal = (code >> 24) != 0
+}
+
+layout Status lives owner size 144 open {
+  device: word at 0
+  node: word at 8
+  mode: u32 at by_cpu(24, 16)
+}
+// As getdents64 writes them: the size at 16, the type at 18 and the name at 19.
+layout Entries lives owner { bytes: pile bytes }
+
+enum Source { DISK = 0, CACHED = 1, EMBEDDED = 2 }
+// Who makes the object says this.
+layout Access lives owner { source: fixed Source }
+service Files of Source {
+  open(path: text) -> handle
+  open_at(base: handle, path: text) -> handle
+  look_at(base: handle, path: text, into: mut Status)
+  list(directory: handle, into: mut Entries)
+}
+
+// A descriptor is kept as (number + 512) * 8.
+owned Directory ends close_directory
+primitive number_of(directory: lent Directory) -> int { return pick((bits(directory) & 7) == 0, int(bits(directory) >> 3) - 512, -1) }
+const OPENAT = by_cpu(257, 56)
+const FSTATAT = by_cpu(262, 79)
+const GETDENTS = by_cpu(217, 61)
+const CLOSE_IT = by_cpu(3, 57)
+sys open_here(path: text) asks = OPENAT (-100, path.address, TO_LIST, 0)
+sys open_at(base: lent Directory, path: text) asks = OPENAT (number_of(base), path.address, TO_LIST, 0)
+sys look_at(base: lent Directory, path: text, into: mut Status, follows: bool) asks = FSTATAT (number_of(base), path.address, bits(into), pick(follows, 0, 0x100))
+sys read_entries(directory: lent Directory, into: mut bytes) asks = GETDENTS (number_of(directory), into.address, into.len)
+sys close(directory: word) = CLOSE_IT (int(directory >> 3) - 512)
+
+open primitive proc close_directory(directory: Directory) {
+  settle(directory.token)
+  if (directory.bits & 7) == 0 { sys raw close(directory.bits) } else { files_close(directory.bits) }
+}
+// Without a base, in the working directory.
+open primitive proc opened(access: Access, base: lent Directory?, path: text, why: mut Trouble) -> Directory or fail {
+  if access.source != DISK {
+    let made = if base is some held { files_open_at(bits(held), path) } else { files_open(access.source, path) }
+    if made >= 0 { return owning(Directory, bits(made)) }
+    refused(why, made)
+    fail
+  }
+  loop {
+    let made = if base is some held { sys raw open_at(held, path) } else { sys raw open_here(path) }
+    if 0 <= made && made <= 0x7fffffff { return owning(Directory, (bits(made) +% 512) << 3) }
+    if made != -EINTR {
+      failed(why, error_in(made), OPENING)
+      fail
+    }
+  }
+}
+open primitive proc look(base: lent Directory, path: text, follows: bool, into: mut Status, why: mut Trouble) or fail {
+  if (bits(base) & 7) != 0 {
+    let answer = files_look_at(bits(base), path, into)
+    if answer >= 0 { return }
+    refused(why, answer)
+    fail
+  }
+  loop {
+    let answer = sys raw look_at(base, path, into, follows)
+    if answer >= 0 { return }
+    if answer != -EINTR {
+      failed(why, error_in(answer), LOOKING)
+      fail
+    }
+  }
+}
+open primitive list_outside(directory: lent Directory, into: mut Entries) -> int { return files_list(bits(directory), into) }
+
+proc fill(directory: lent Directory, into: mut Entries, why: mut Trouble) or fail {
+  less(into.bytes, 0)
+  let answer = list_outside(directory, into)
+  if answer >= 0 { return }
+  refused(why, answer)
+  fail
+}
+
+enum EntryKind { FILE_ENTRY = 0, DIRECTORY_ENTRY = 1, LINK_ENTRY = 2 }
+const IS_DIRECTORY = 4
+const IS_FILE = 8
+const IS_LINK = 10
+table types: u8 = [IS_FILE, IS_DIRECTORY, IS_LINK]
+// What is no disk has the sizes of the name and of where a link leads at 8 and 12, and puts the one behind the other.
+proc offer(into: mut Entries, name: bytes, kind: EntryKind, target: bytes) as "Entries::offer" {
+  if name.len + target.len > 65000 { return }
+  let size = 19 + name.len + target.len
+  let record = more(into.bytes, 19)
+  record.u64(8) = bits(name.len) | (bits(target.len) << 32)
+  record.u16(16) = bits(size)
+  record[18] = types[kind]
+  write more(into.bytes, name.len + target.len) { put loose name loose target else trap }
+}

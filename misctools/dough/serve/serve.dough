@@ -1,0 +1,301 @@
+// `Bun.serve`: from a socket that can be read to the response on the wire.
+fn deliver(connection: Connection.Done, bytes: bytes, reply: Reply) {
+  connection.idle = true
+  let sent = sys raw send(connection, bytes, reply)
+  if sent < bytes.len {
+    cold
+    send_later(connection, bytes[max(sent, 0)..])
+  }
+}
+
+fn settled(result: js, realm: Realm) -> Response.Unsent or fail {
+  if result is Response.Unsent response { return response }
+  let promise = result as cell.Later
+  let value = (promise as Kept).value
+  mark_handled(promise)
+  return value as Response.Unsent
+}
+
+record Asked { request: Request, lease: Lease }
+fn ask(realm: Realm, route: Route, exchange: Exchange.Ours, params: slot) -> Asked {
+  if route is Script {
+    let plain = new Request.Live { native: on_loan(exchange) }
+    return Asked { request: plain, lease }
+  }
+  let routed = new Routed.Live { native: on_loan(exchange), params }
+  return Asked { request: routed, lease }
+}
+
+fn wait_for(realm: Realm, promise: Promise, request: Request) { then(realm, promise, realm.on_kept, realm.on_broken, request) }
+
+// A body that has not been read has to be kept with the head.
+fn to_keep(realm: Realm, request: Request.Live, message: Message) -> Raw or fail {
+  if message.facts & BODY == WAITS {
+    if !(message.rest.len in 1...LONGEST_RAW) { fail }
+    return copy_of(realm, message, message.rest.len)
+  }
+  if request.kept is some raw {
+    raw.message.facts = message.facts
+    return raw
+  }
+  return head_of(realm, message)
+}
+
+fn park(server: Published, loop: Loop, exchange: Exchange, live: Request.Live, busy: Connection.Busy, raw: Raw, place: Place, answer: Answer, lease: Lease) {
+  let realm = server.realm
+  raw.body_length = min(body_of(exchange.message).len, 65536)
+  let parked = become live Parked { native: parked_at(busy), raw, lease }
+  let patient = become busy Waiting { on_aborted: abort_handler(), on_timeout: server.on_timeout, user: parked, place, tie, answer }
+  if raw.message.facts & BODY == 0 {
+    set_timeout(patient, server, loop, exchange)
+  } else {
+    patient.patience = server.patience
+    patient.timeout = NEVER
+  }
+}
+
+record Concluded { connection: Connection.Done, reply: Reply }
+fn conclude(server: Published, loop: Loop, exchange: Exchange, live: Request.Live, busy: Connection.Busy, answer: Answer, lease: Lease) -> Concluded {
+  become live Over { native: (exchange.message.facts & 0xfff8) | 3, lease }
+  let connection = become busy Done { progress: DONE, answer }
+  set_timeout(connection, server, loop, exchange)
+  return Concluded { connection, reply }
+}
+
+// The handler waits for the body, which is here. Fails if the older code has to finish.
+fn feed(server: Published, loop: Loop, waiting: Exchange.Ours, promise: Promise, answer: Answer, lease: Lease) or fail {
+  let realm = server.realm
+  let host = realm.host
+  let facts = waiting.message.facts
+  waiting.message.facts = facts ^ (ASKED ^ USED)
+  let exchange = anyhow(become waiting Expecting { turn: 1, answer, lease })
+  wait_for(realm, promise, exchange.request)
+  settle_reader(realm, exchange.reader, facts, body_of(exchange.message))
+  if host.entered == 1 && host.in_deferred == 0 { drain(host) }
+  let unanswered = exchange as Expecting else {
+    reclaim become (exchange as Answered) Ours { turn: 0 }
+    return
+  }
+  ours: {
+    let busy = unanswered as busy_meanwhile else break ours
+    let live = awaited(unanswered)
+    let raw = to_keep(realm, live, unanswered.message) else break ours
+    let place = take_place(realm, server, live, raw) else break ours
+    let mine = become unanswered Ours { turn: 0 }
+    park(server, loop, exchange, live, busy, raw, place, answer, lease)
+    reclaim mine
+    return
+  }
+  take_over(exchange, TAKEN_FOR_RESULT)
+  if exchange is Expecting { trap }
+  fail
+}
+
+fn run(connection: Connection.Free, server: Published, loop: Loop, exchange: Exchange, head: Head, route: Route.Runs, params: slot) {
+  let realm = server.realm
+  let host = realm.host
+  let asked = become connection Busy { progress: BUSY, idle: false }
+  exchange.message.rest = head.rest
+  exchange.message.target_length = head.target_length
+  exchange.message.head_length = head.length
+  exchange.message.host_at = head.host_at
+  exchange.message.host_length = head.host_length
+  exchange.message.facts = bits(head.method << 8) | pick(head.body > 0, WAITS | 3, 3)
+  let made = ask(realm, route, resting(exchange), params)
+  let request = made.request
+  exchange.request = request
+  lending exchange.lent = asked keeping server {
+    var result = undefined
+    with host.entered += 1, host.context = server.context {
+      result = call route(this: server.wrapper, request, server.wrapper)
+      theirs: {
+        ours: {
+          checkpoint else break ours
+          let mine = exchange as Ours else break ours
+          let busy = mine as still_busy else break ours
+          let live = still_live(request, mine)
+          if mine.message.facts & BODY == ASKED {
+            let promise = result as cell.Later else break ours
+            if !(promise is Open) { break ours }
+            feed(server, loop, mine, promise, answer, made.lease) else break theirs
+            return
+          }
+          if settled(result, realm) is there response {
+            write server.out {
+              let had_body = render(response, server, loop) else break ours
+              use_up(realm, response, had_body)
+              let done = conclude(server, loop, exchange, live, busy, answer, made.lease)
+              reclaim mine
+              if COUNTING { note(SERVED) }
+              deliver(done.connection, written, done.reply)
+            }
+            return
+          }
+          let promise = result as cell.Later else break ours
+          if !(promise is Open) { break ours }
+          let raw = to_keep(realm, live, mine.message) else break ours
+          let place = take_place(realm, server, request, raw) else break ours
+          park(server, loop, exchange, live, busy, raw, place, answer, made.lease)
+          reclaim mine
+          wait_for(realm, promise, request)
+          return
+        }
+        cold
+        take_over(exchange, TAKEN_FOR_RESULT)
+        written_off((exchange as Theirs else trap), answer, made.lease)
+      }
+    }
+    let finished = resume((exchange as Theirs else trap), result)
+    reclaim become (exchange as Theirs else trap) Ours { turn: 0, finished }
+  }
+}
+
+fn server_of(connection: Connection) -> Published or fail {
+  if connection.group.server is some server { return server }
+  if !connection.group.waiting { fail }
+  cold
+  publish(connection.group)
+  return connection.group.server as some
+}
+
+fn serve(connection: Connection.Free, loop: Loop, exchange: Exchange) {
+  var length = NOT_READ
+  ours: {
+    let server = server_of(connection) else break ours
+    let buffer = loop.buffer else break ours
+    length = sys raw receive(connection, buffer.bytes)
+    if !(length in 1...65536) { break ours }
+    read buffer.bytes[..length] {
+      let start = here
+      let head = head(server) else break ours
+      if rest.len != head.body || here - start > connection.longest_head { break ours }
+      if head.route is Runs route {
+        let realm = server.realm
+        if !may_run(realm) { break ours }
+        if head.body > 0 && (head.method == GET || head.body > server.longest_body) { break ours }
+        var params: slot = empty
+        if head.route is Parameters named { params = parameters(realm, named, head.rest) else break ours }
+        run(connection, server, loop, exchange, head, route, params)
+      } else {
+        let fixed = head.route as Fixed else break ours
+        if head.body > 0 { break ours }
+        let bytes = server.fixed_bytes[fixed.start..fixed.start + fixed.length]
+        if fixed.second != loop.second {
+          cold
+          if fixed.date_at + 29 > bytes.len { break ours }
+          for i in 0..29 { bytes[fixed.date_at + i] = loop.date[i] }
+          fixed.second = loop.second
+        }
+        let done = become connection Done { progress: DONE }
+        set_timeout(done, server, loop, exchange)
+        if COUNTING { note(SERVED) }
+        deliver(done, bytes, reply)
+      }
+    }
+    return
+  }
+  cold
+  if COUNTING { if length > 0 { note(NOT_PARSED) } else if length == NOT_READ { note(NOT_LOOKED_AT) } }
+  go_on_reading(connection, length)
+}
+
+// What happens to a connection whose response is still to come is for the older code to see to.
+fn hand_on(loop: Loop, i: int in 0...1023) {
+  if loop.ready[i].to is own.Connected.Served.Waiting connection { cold; take_parked(connection.user) }
+  dispatch(loop, i)
+}
+
+proc serve_all(loop: Loop, first: int in 0...1024) {
+  frame exchange = Exchange { outer: loop.batch, alone: false, spare: spare_piece() }
+  with loop.batch = exchange {
+    var i = first
+    while i < loop.count {
+      loop.current = i
+      if loop.ready[i] is Readable event && event.to is own.Reading.Http.Free connection { serve(connection, loop, exchange) } else { hand_on(loop, i) }
+      // A handler that waited for the loop has had the rest dispatched.
+      if loop.current != i { break }
+      i += 1
+    }
+    loop.current = 1024
+  }
+  confirm_timeouts(loop, exchange)
+}
+
+event ready(loop: Loop, first: int in 0...1024) = "Dough_ready" {
+  if has_room(loop.vm) {
+    serve_all(loop, first)
+    return
+  }
+  cold
+  var i = first
+  while i < loop.count {
+    loop.current = i
+    hand_on(loop, i)
+    if loop.current != i { break }
+    i += 1
+  }
+  loop.current = 1024
+}
+
+proc serve_one(loop: Loop, connection: Connection.Free) {
+  frame exchange = Exchange { outer: loop.batch, alone: true, spare: spare_piece() }
+  with loop.batch = exchange { serve(connection, loop, exchange) }
+  confirm_timeouts(loop, exchange)
+}
+
+event accepted(loop: Loop, poll: Poll) -> bool = "Dough_accepted" {
+  let connection = poll as Reading.Http.Free else return false
+  if !has_room(loop.vm) { return false }
+  serve_one(loop, connection)
+  return true
+}
+
+// ── A handler that has returned a promise ──
+fn answering(request: Request) -> Published or fail {
+  if request is Live live { return owner_of((exchange_of(live) as Expecting) as busy_meanwhile) }
+  return owner_of(connection_of(request as Parked))
+}
+
+trusted static Handler.kept(value, context) ends Request.Parked on kept = "Dough_kept" else "Dough_keptForOlder" {
+  let request = known_request(context)
+  let response = value as Response.Unsent else legacy
+  let server = answering(request) else legacy
+  write server.out {
+    let had_body = render(response, server, realm.loop) else legacy
+    if request is Parked parked {
+      let connection = connection_of(parked)
+      if !undisturbed(connection) { legacy }
+      let raw = parked.raw
+      use_up(realm, response, had_body)
+      let done = become connection Done { progress: DONE, on_aborted: 0, on_timeout: 0 }
+      become parked After { native: AFTER, raw, tie }
+      leave_place(realm, server, raw, place)
+      done.patience = server.patience
+      done.timeout = timeout_now(server, realm.loop)
+      if COUNTING { note(SERVED_LATER) }
+      deliver(done, written, reply)
+      return undefined
+    }
+    let live = request as Live else legacy
+    let exchange = exchange_of(live) as Expecting else legacy
+    let busy = exchange as busy_meanwhile else legacy
+    use_up(realm, response, had_body)
+    let over = become exchange Answered { turn: 2 }
+    let done = conclude(server, realm.loop, over, live, busy, answer, lease)
+    if COUNTING { note(SERVED) }
+    deliver(done.connection, written, done.reply)
+  }
+  return undefined
+}
+
+// Nothing has asked for the signal, so nothing listens to it.
+fn abandon(connection: Connection.Waiting, request: Request.Parked) {
+  let server = owner_of(connection)
+  let realm = server.realm
+  let raw = request.raw
+  if COUNTING { note(ABANDONED) }
+  become connection Lost { on_aborted: 0, on_timeout: 0, nobody: 0 }
+  become request After { native: ABORTED, raw, tie }
+  leave_place(realm, server, raw, place)
+}
+event aborted(connection: Connection.Waiting, request: Request.Parked) ends Request.Parked on abort = "Dough_aborted" { abandon(connection, request) }

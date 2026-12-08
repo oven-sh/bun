@@ -1,0 +1,141 @@
+// glob has always missed some matches: where a class takes a separator behind a `*`, where `[(` or `?(` takes a dot that `**` cannot pass,
+// and where `**` runs into `/**` from the middle of a name. This tells which.
+chars not_plain = "*?[{\\/!+@" 0x80-0xff
+
+fn may_start(glob: bytes, from: int, to: int, path: bytes, at: int) -> bool requires 0 <= from && to <= glob.len && 0 <= at && at <= path.len {
+  if from >= to { return true }
+  if glob[from] == '[' && at < path.len {
+    let class = class_with(glob, from, code_at(path, at, size_at(path, at)))
+    return class == 0 || (class & 1) != 0
+  }
+  var i = 0
+  while from + i < to && !(glob[from + i] in not_plain) {
+    if !is_at(path, at + i, glob[from + i]) { return false }
+    i += 1
+  }
+  return true
+}
+proc group_may_start(plan: Plan, path: bytes, at: int) -> bool requires 0 <= at && at <= path.len {
+  let steps = plan.steps
+  let group = plan.group
+  if group >= steps.count { return true }
+  let open = steps[group]
+  if open.kind != OPEN || (open.flags & OPTIONAL) != 0 { return true }
+  var from = open.at + 1
+  for i in group + 1..steps.count {
+    let step = steps[i]
+    if (step.kind == OTHER || step.kind == CLOSE) && step.link == group {
+      if may_start(plan.text, from, min(step.at, plan.text.len), path, at) { return true }
+      if step.kind == CLOSE { break }
+      from = step.at + 1
+    }
+  }
+  return false
+}
+
+// It goes back to the last `*` and the last `**/` only. PERHAPS: it has got to a group.
+proc as_ever(plan: Plan, path: bytes, dots: Dots) -> int in 0...2 {
+  let glob = plan.text
+  // Where the attempt starts in the pattern and in the path.
+  var deep = 0
+  var deep_at = 0
+  segments: loop {
+    // Where the next one starts in the path.
+    var deep_next = 0
+    if deep > 0 {
+      if deep_at == path.len {
+        deep_next = deep_at + 2
+      } else {
+        var end = deep_at
+        while end < path.len && !separates(path[end]) { end += 1 }
+        deep_next = end + int(deep <= glob.len || end != path.len)
+      }
+      if dots != MATCH && is_closed_at(path, deep_at, dots) { deep_next = 0 }
+    }
+    var star = min(deep, glob.len)
+    var star_at = deep_at
+    var after_star = false
+    stars: loop {
+      var star_next = 0
+      if after_star {
+        star_next = star_at + 1
+        if star_at < path.len {
+          star_next = star_at + size_at(path, star_at)
+          if separates(path[star_at]) { star_next = 0 }
+        }
+      }
+      var g = star
+      var p = star_at
+      fails: {
+        while g < glob.len {
+          let c = glob[g]
+          let closed = dots != MATCH && is_closed_at(path, p, dots)
+          let before_bracket = is_at(glob, g + 1, '(')
+          if closed && (c == '?' || c == '[' || (c == '*' && !is_at(glob, g + 1, '*'))) && !before_bracket { break fails }
+          if g == plan.group_at {
+            if group_may_start(plan, path, p) { return PERHAPS }
+            break fails
+          }
+          if c == '*' {
+            var after = g + 1
+            if is_at(glob, g + 1, '*') && !is_at(glob, g + 2, '(') {
+              let at = last_pair(glob, g)
+              after = at + 2
+              if p == path.len && after + 2 == glob.len && separates(glob[after]) && glob[after + 1] == '*' { return NO }
+              if (at == 0 || glob[at - 1] == '/') && (after == glob.len || glob[after] == '/') {
+                deep = after + 1
+                deep_at = p
+                continue segments
+              }
+            }
+            if closed { break fails }
+            star = after
+            star_at = p
+            after_star = true
+            continue stars
+          }
+          if p >= path.len { break fails }
+          if c == '?' {
+            if separates(path[p]) { break fails }
+            g += 1
+            p += size_at(path, p)
+            continue
+          }
+          if c == '[' {
+            let size = size_at(path, p)
+            let class = class_with(glob, g, code_at(path, p, size))
+            if class != 0 {
+              if (class & 1) == 0 { break fails }
+              g = max(class >> 1, g + 1)
+              p += size
+              continue
+            }
+          }
+          var wanted = c
+          if c == '\\' && g + 1 < glob.len {
+            g += 1
+            wanted = unescaped(glob[g])
+          }
+          if wanted == '/' {
+            if !separates(path[p]) { break fails }
+            star_next = 0
+          } else if path[p] != wanted {
+            break fails
+          }
+          let size = announced(wanted)
+          if g + size > glob.len || p + size > path.len { break fails }
+          for i in 1..size { if glob[g + i] != path[p + i] { break fails } }
+          g += size
+          p += size
+        }
+        if p == path.len { return YES }
+      }
+      if star_next > path.len { return NO }
+      if star_next <= star_at { break }
+      star_at = star_next
+    }
+    if deep_next <= deep_at || deep_next > path.len { return NO }
+    if deep + 1 == glob.len && deep_next == path.len && glob[deep] == '*' { return NO }
+    deep_at = deep_next
+  }
+}

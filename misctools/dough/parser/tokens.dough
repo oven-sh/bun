@@ -1,0 +1,31 @@
+// The driver of the lexer-only race: the same work as `lab_lex` does around Bun's lexer.
+grammar tokens over js {
+  foreign dump
+  state token_count
+  state token_hash
+  rule tokens() { run(End) }
+  rule note() { token_count += 1; token_hash += here + end * 3 + newline }
+  rule run(close) {
+    loop {
+      match token {
+        End => return
+        OpenBrace => { note(); next; run(CloseBrace); if token == End { return }; note(); next }
+        TemplateHead => {
+          note(); next
+          loop {
+            run(CloseBrace)
+            if token == End { return }
+            rescan template_rest
+            note()
+            if token == TemplateTail { break }
+            next
+          }
+          next
+        }
+        CloseBrace => return
+        Slash | SlashEq => { if regex_here { rescan regex }; note(); next }
+        else => { note(); next }
+      }
+    }
+  }
+}

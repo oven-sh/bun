@@ -1,0 +1,589 @@
+// From the pattern to its steps.
+chars special = "*?[{\\(),|}" 0x80-0xff
+chars special_on_windows = special "/"
+chars signs = "?*+@!"
+chars plain_sign = "+@!"
+chars letter = 'a'-'z' 'A'-'Z'
+
+fn negations(glob: bytes) -> int {
+  var n = 0
+  while is_at(glob, n, '!') { n += 1 }
+  if n > 0 && is_at(glob, n, '(') { return n - 1 }
+  return n
+}
+
+fn next_special(glob: bytes lead 64, from: int) -> int requires 0 <= from && from <= glob.len {
+  var at = from
+  loop {
+    let end = min(at + 32, glob.len)
+    let v = glob.v32(end - 32)
+    let found = (if WINDOWS { inside(v, special_on_windows) } else { inside(v, special) }) >> (32 - (end - at))
+    if found != 0 { return min(at + ctz(found), end) }
+    if end == glob.len { return end }
+    at = end
+  }
+}
+
+fn unescaped(c: int in 0...255) -> int in 0...255 {
+  if c == 'b' { return 8 }
+  if c == 'n' { return '\n' }
+  if c == 'r' { return '\r' }
+  if c == 't' { return '\t' }
+  return c
+}
+
+// ── Classes ──
+record Member { code: int in 0...2097151, next: int }
+fn member_at(glob: bytes, at: int) -> Member or fail requires 0 <= at && at < glob.len {
+  let c = glob[at]
+  if c < 128 && c != '\\' { return Member { code: c, next: at + 1 } }
+  cold
+  let from = at + int(c == '\\')
+  if from >= glob.len { fail }
+  if glob[from] < 128 { return Member { code: unescaped(glob[from]), next: from + 1 } }
+  let size = wide_size(glob, from)
+  return Member { code: wide_code(glob, from, size), next: from + size }
+}
+record Span { low: int in 0...2097151, high: int in 0...2097151, next: int }
+fn span_at(glob: bytes, at: int) -> Span or fail requires 0 <= at && at < glob.len {
+  let low = member_at(glob, at)
+  if low.next + 1 < glob.len && glob[low.next] == '-' && glob[low.next + 1] != ']' {
+    let high = member_at(glob, low.next + 1)
+    return Span { low: low.code, high: high.code, next: high.next }
+  }
+  return Span { low: low.code, high: low.code, next: low.next }
+}
+fn is_negated(glob: bytes, open: int) -> bool requires 0 <= open { return is_at(glob, open + 1, '^') || is_at(glob, open + 1, '!') }
+
+record Class { low: word, high: word, flags: word, end: int }
+fn class_at(glob: bytes, open: int) -> Class or fail requires 0 <= open && open < glob.len {
+  let negated = is_negated(glob, open)
+  let first = open + 1 + int(negated)
+  var at = first
+  var below = bits(0)
+  var above = bits(0)
+  var flags = bits(0)
+  loop {
+    if at >= glob.len { fail }
+    if at > first && glob[at] == ']' { break }
+    let span = span_at(glob, at)
+    at = span.next
+    if span.high > 127 { flags = WIDE }
+    if span.low <= span.high && span.low < 128 {
+      let to = min(span.high, 127) + 1
+      below |= low(~0, to) ^ low(~0, span.low)
+      above |= low(~0, max(to - 64, 0)) ^ low(~0, max(span.low - 64, 0))
+    }
+  }
+  if negated { return Class { low: ~below, high: ~above, flags: flags | NEGATED, end: at + 1 } }
+  return Class { low: below, high: above, flags, end: at + 1 }
+}
+// Twice the index behind the class, and 1 if it has the character. 0 if it is not closed.
+proc class_with(glob: bytes, open: int, code: int) -> int in 0...4398046511104 requires 0 <= open && open < glob.len ensures result <= glob.len * 2 + 1 {
+  let negated = is_negated(glob, open)
+  let first = open + 1 + int(negated)
+  var at = first
+  var found = false
+  loop {
+    if at >= glob.len { return 0 }
+    if at > first && glob[at] == ']' { break }
+    let span = span_at(glob, at) else return 0
+    at = span.next
+    if span.low <= code && code <= span.high { found = true }
+  }
+  return at * 2 + 2 + int(found != negated)
+}
+
+// ── Sequences like {1..3} ──
+// Numbers have their sign bit flipped, and so compare like words.
+const BIAS: word = 0x8000000000000000
+record Number { value: word, end: int }
+fn number_at(text: bytes, from: int) -> Number or fail requires 0 <= from {
+  let negative = is_at(text, from, '-')
+  let first = from + int(negative)
+  var at = first
+  var value = bits(0)
+  while at < text.len && text[at] in digit {
+    if value > 922337203685477580 { fail }
+    value = value *% 10 +% bits(text[at] - '0')
+    at += 1
+  }
+  if at == first || value > BIAS || (value == BIAS && !negative) { fail }
+  return Number { value: pick(negative, BIAS -% value, BIAS +% value), end: at }
+}
+fn is_padded(text: bytes, from: int, end: int) -> bool requires 0 <= from && end <= text.len {
+  let first = from + int(is_at(text, from, '-'))
+  return first + 1 < end && text[first] == '0'
+}
+record Sequence { from: word, to: word, step: word, width: int, longest: int, flags: word, end: int }
+// `end` is the index of what follows it.
+fn sequence_at(text: bytes, first: int) -> Sequence or fail requires 0 <= first {
+  if first + 3 >= text.len { fail }
+  var from = bits(text[first])
+  var to = bits(text[first + 3])
+  var width = 0
+  var longest = 1
+  var flags = LETTERS
+  var at = first + 4
+  if text[first] in letter {
+    if text[first + 1] != '.' || text[first + 2] != '.' || !(text[first + 3] in letter) { fail }
+  } else {
+    let x = number_at(text, first)
+    if !is_at(text, x.end, '.') || !is_at(text, x.end + 1, '.') { fail }
+    let y = number_at(text, x.end + 2)
+    from = x.value
+    to = y.value
+    longest = max(x.end - first, y.end - x.end - 2)
+    if is_padded(text, first, x.end) || is_padded(text, x.end + 2, y.end) { width = longest }
+    flags = 0
+    at = y.end
+  }
+  var step = bits(1)
+  if is_at(text, at, '.') && is_at(text, at + 1, '.') {
+    let z = number_at(text, at + 2)
+    if z.value == 0 { fail }
+    step = pick(z.value < BIAS, BIAS -% z.value, z.value -% BIAS)
+    if step == 0 { step = 1 }
+    at = z.end
+  }
+  return Sequence { from, to, step, width, longest, flags, end: at }
+}
+
+// The last `**` of `**/**/**`.
+fn last_pair(glob: bytes, from: int) -> int requires 0 <= from && from + 2 <= glob.len {
+  var at = from + 2
+  while at + 3 <= glob.len && glob[at] == '/' && glob[at + 1] == '*' && glob[at + 2] == '*' && (at + 3 == glob.len || glob[at + 3] == '/') { at += 3 }
+  return at - 2
+}
+
+fn kind_for(size: int) -> Kind { return SHORT + int(size > 8) }
+fn shift_for(size: int in 1...23) -> int in 0...63 {
+  if size <= 8 { return 64 - size * 8 }
+  return 32 - size
+}
+fn append(step: mut Step, c: int in 0...255) or fail {
+  let size = step.size + 1
+  if size > LONGEST { fail }
+  let first = step.first
+  step.a = (step.a >> 8) | (step.b << 56)
+  step.b = (step.b >> 8) | (step.c << 56)
+  step.c = (step.c >> 8) | (bits(c) << 56)
+  step.first = first
+  step.size = size
+  step.kind = kind_for(size)
+  step.shift = shift_for(size)
+}
+fn without_eight(step: mut Step) requires step.size > 8 {
+  let size = step.size - 8
+  step.c = step.b
+  step.b = step.a
+  step.size = size
+  step.kind = kind_for(size)
+  step.shift = shift_for(size)
+}
+// If an alternative of the group `open` ends here.
+fn ends_part(glob: bytes, at: int, steps: mut rows(Step), inner: int, open: int) -> bool requires 0 <= at && 0 <= open && open <= steps.count {
+  if open == 0 || at >= glob.len { return false }
+  if steps[open - 1].bracket == '{' { return glob[at] == '}' || (glob[at] == ',' && inner == open) }
+  return glob[at] == ')' || (glob[at] == '|' && inner == open)
+}
+
+const STARS: word = 1
+const GROUPS: word = 2
+const DENSE_INSIDE: word = 4
+const ONE_SUSPECT: word = 8
+const IRREGULAR: word = 16
+const BY_LETTER: word = 32
+const HAS_NOT: word = 64
+const NEEDS_ALL: word = 128
+const ILL_FORMED: word = 256
+const UNCLOSED: word = 512
+const REPEATING: word = 1024
+const GOES_BACK: word = 2048
+const CROSSES: word = 4096
+const SLASH_TO_CHOOSE: word = 8192
+record Reading { steps: mut rows(Step), found: word, dense: word, depth: word, group_at: word, group: word }
+
+fn mask_for(size: int in 0...8) -> word { return ~low(~0, 64 - size * 8) }
+fn has_zero(bytes: word) -> bool { return ((bytes -% 0x0101010101010101) & ~bytes & 0x8080808080808080) != 0 }
+// The size of the longest alternative of the group that opens at `open`, if each is a short literal.
+fn longest_choice(steps: mut rows(Step), open: int) -> int in 0...8 or fail requires 0 <= open && open < steps.count {
+  if steps[open].kind != OPEN || (steps[open].flags & REPEATS) != 0 { fail }
+  var longest: int in 0...8 = 0
+  for i in open + 1..steps.count {
+    let step = steps[i]
+    if step.kind != OTHER {
+      if step.kind != SHORT || step.size > 8 || steps[i - 1].kind == SHORT || has_zero(step.c | low(~0, step.shift)) { fail }
+      longest = max(longest, step.size)
+    }
+  }
+  return longest
+}
+record Packed { steps: mut rows(Step), slash: bool }
+// The alternatives, three to a step, in the place of the group. Each gets the literal `before` in front of it.
+fn packed(whole: mut rows(Step), space: room(Step), open: int, to: int, before: word, before_size: int in 0...8, link: int) -> Packed
+    requires 0 <= link && link <= to && to <= open && open < whole.count && whole.count <= space.count {
+  let optional = (whole[open].flags & OPTIONAL) != 0
+  var steps = whole[..to]
+  var text = before
+  var size: int in 0...16 = before_size
+  var lane = 0
+  var slash = false
+  if optional {
+    add(steps, space, Step { all: splat(0, 32), kind: SOME, size: before_size, shift: before_size, flags: bits(before_size), link, a: before, b: before, c: before })
+    lane = 1
+  }
+  for i in open + 1..whole.count + 1 {
+    if i < whole.count && whole[i].kind == SHORT {
+      let more = min(whole[i].size, 8)
+      text = (whole[i].c & mask_for(more)) | ((before >> 1) >> max(more * 8 - 1, 0))
+      size = before_size + more
+      continue
+    }
+    if has_zero(text ^ 0x2f2f2f2f2f2f2f2f) || (WINDOWS && has_zero(text ^ 0x5c5c5c5c5c5c5c5c)) { slash = true }
+    if lane == 0 || steps.count == 0 {
+      if steps.count >= i { break }
+      add(steps, space, Step { all: splat(0, 32), kind: pick(steps.count == to, SOME, MORE), size, shift: size, flags: bits(size), link, a: text, b: text, c: text })
+      lane = 1
+    } else if lane == 1 {
+      steps[steps.count - 1].b = text
+      steps[steps.count - 1].shift = size
+      lane = 2
+    } else {
+      steps[steps.count - 1].c = text
+      steps[steps.count - 1].flags = bits(size)
+      lane = 0
+    }
+    text = before
+    size = before_size
+  }
+  return Packed { steps, slash }
+}
+
+fn is_marked(marks: mut bytes, at: int) -> bool requires 0 <= at { return at < marks.len && marks[at] != 0 }
+fn mark(marks: mut bytes, at: int) requires 0 <= at { if at < marks.len { marks[at] = 1 } }
+
+// A bracket that is not closed is a literal. That shows late, so `marks` has those that an earlier reading has found.
+fn read(glob: bytes lead 64, from: int, space: room(Step), marks: mut bytes) -> Reading
+    requires 0 <= from && from <= glob.len && glob.len < space.count && space.count <= 1073741824 {
+  let nothing = splat(0, 32)
+  var steps = none_in(space)
+  var i = from
+  // One more than the index of a step, and 0 for none: the innermost bracket, the innermost group, where this alternative starts, the last `**` that waits.
+  var inner = 0
+  var open = 0
+  var boundary = 0
+  var waiting = 0
+  var part: int in 0...1073741824 = 0
+  var joint = -1
+  var escaped = -1
+  var no_class_from = glob.len
+  var braces = bits(0)
+  var parentheses = bits(0)
+  var depth = bits(0)
+  var deepest = bits(0)
+  var found = bits(0)
+  var dense = bits(0)
+  var group_at = bits(glob.len) +% 1
+  var group = bits(0)
+  tokens: while i < glob.len {
+    let token = i
+    var c = glob[i]
+    var bracket = i + 1
+    opens: {
+      // How far the literal bytes go that start here.
+      var end = i + 1
+      dense_step: {
+        match c {
+          '*' => {
+            found |= STARS
+            if is_at(glob, i + 1, '(') && !is_marked(marks, i + 1) { break opens }
+            if !is_at(glob, i + 1, '*') || is_at(glob, i + 2, '(') {
+              add(steps, space, Step { all: nothing, kind: STAR, size: 0, shift: 0, link: boundary })
+              i += 1
+              break dense_step
+            }
+            let at = last_pair(glob, i)
+            let after = at + 2
+            if at > i && i > 0 && glob[i - 1] != '/' && (found & GROUPS) == 0 { found |= IRREGULAR }
+            i = after
+            if ends_part(glob, after, steps, inner, open) && (if at == part { steps[open - 1].starts != 0 } else { at > 0 && glob[at - 1] == '/' }) {
+              // What it is depends on what follows the group.
+              add(steps, space, Step { all: nothing, kind: WAITING, size: 0, shift: 0, link: waiting })
+              waiting = steps.count
+              found |= CROSSES
+            } else if at > part && glob[at - 1] != '/' {
+              add(steps, space, Step { all: nothing, kind: STAR, size: 0, shift: 0, link: boundary })
+            } else if after == glob.len {
+              add(steps, space, Step { all: nothing, kind: REST, size: 0, shift: 0, link: boundary })
+              found |= CROSSES
+            } else if glob[after] == '/' {
+              let step = add(steps, space, Step { all: nothing, kind: DEEP, size: 0, shift: 0, link: boundary })
+              if after + 2 == glob.len && glob[after + 1] == '*' { step.flags = NOT_AT_END }
+              i = after + 1
+              found |= CROSSES
+            } else {
+              add(steps, space, Step { all: nothing, kind: STAR, size: 0, shift: 0, link: boundary })
+            }
+            break dense_step
+          }
+          '?' => {
+            let before_bracket = is_at(glob, i + 1, '(')
+            if before_bracket && !is_marked(marks, i + 1) { break opens }
+            add(steps, space, Step { all: nothing, kind: ANY, size: 1, shift: 0, flags: pick(before_bracket, TAME, bits(0)), link: boundary })
+            found |= BY_LETTER
+            if before_bracket && (found & (STARS | GROUPS)) == STARS { found |= ONE_SUSPECT }
+            i += 1
+            continue tokens
+          }
+          '[' => {
+            if i < no_class_from {
+              if class_at(glob, i) is there class {
+                var flags = class.flags
+                if glob[i + 1] == '(' { flags |= TAME }
+                if has(class.low, '/') || (WINDOWS && has(class.high, '\\' - 64)) {
+                  found |= CROSSES
+                  if (found & (STARS | GROUPS)) == STARS {
+                    flags |= SUSPECT
+                    found |= ONE_SUSPECT | ((found & ONE_SUSPECT) << 1)
+                  }
+                }
+                if (flags & TAME) != 0 && (found & (STARS | GROUPS)) == STARS { found |= ONE_SUSPECT }
+                add(steps, space, Step { kind: CLASS, size: 1, shift: 0, flags, link: boundary, a: bits(i), b: class.low, c: class.high, all: nothing })
+                found |= BY_LETTER
+                i = class.end
+                continue tokens
+              }
+              no_class_from = i
+            }
+          }
+          '{' => {
+            if sequence_at(glob, i + 1) is there sequence && is_at(glob, sequence.end, '}') {
+              cold
+              if (found & GROUPS) == 0 {
+                group_at = bits(i)
+                group = bits(steps.count)
+              }
+              found |= GROUPS | NEEDS_ALL
+              let numbers = steps.count
+              add(steps, space, Step { all: nothing, kind: NOTHING, size: 0, shift: 0, link: boundary, a: bits(sequence.width), b: bits(sequence.longest) })
+              // No number has that many digits, so all are padded to the same length.
+              var left = sequence.longest
+              while left > LONGEST && steps.count + 6 < sequence.end {
+                add(steps, space, Step { all: nothing, kind: SKIP, size: LONGEST, shift: 0, link: boundary })
+                left -= LONGEST
+              }
+              add(steps, space, Step { kind: SEQUENCE, size: min(left, LONGEST), shift: 0, flags: sequence.flags | pick(sequence.longest > LONGEST, LONG, bits(0)), link: numbers, a: sequence.from, b: sequence.to, c: sequence.step, all: nothing })
+              part = sequence.end
+              i = sequence.end + 1
+              continue tokens
+            }
+            bracket = i
+            if !is_marked(marks, i) { break opens }
+            add(steps, space, Step { all: nothing, kind: SHORT, size: 1, shift: 56, link: boundary, at: i, outer: inner, bracket: c, last: c })
+            inner = steps.count
+            braces = braces +% 1
+            i += 1
+            continue tokens
+          }
+          '(' => {
+            if i > 0 && glob[i - 1] in signs && escaped != i - 1 {
+              add(steps, space, Step { all: nothing, kind: SHORT, size: 1, shift: 56, link: boundary, at: i, outer: inner, bracket: c, last: c })
+              inner = steps.count
+              parentheses = parentheses +% 1
+              i += 1
+              continue tokens
+            }
+          }
+          ',' | '|' => {
+            if open > 0 && inner == open && (steps[open - 1].bracket == '{') == (c == ',') {
+              add(steps, space, Step { all: nothing, kind: OTHER, size: 0, shift: 0, link: open - 1, at: i })
+              boundary = steps.count
+              i += 1
+              part = i
+              continue tokens
+            }
+          }
+          '}' | ')' => {
+            if pick(c == '}', braces, parentheses) != 0 {
+              // Brackets of the other kind that are still open inside stay open.
+              while inner > 0 && (steps[inner - 1].bracket == '{') != (c == '}') {
+                cold
+                let left = steps[inner - 1]
+                if inner == open {
+                  found |= UNCLOSED
+                  mark(marks, left.at)
+                  boundary = left.link
+                  open = min(left.outer_real, inner - 1)
+                }
+                if c == '}' { parentheses = parentheses -% 1 } else { braces = braces -% 1 }
+                inner = min(left.outer, inner - 1)
+              }
+              if c == '}' { braces = braces -% 1 } else { parentheses = parentheses -% 1 }
+              if inner > 0 {
+                let start = steps[inner - 1]
+                let real = inner == open
+                let index = inner - 1
+                inner = min(start.outer, index)
+                if real {
+                  boundary = start.link
+                  open = min(start.outer_real, index)
+                  depth = depth -% 1
+                  part = i
+                  i += 1
+                  if (found & (ONE_SUSPECT | IRREGULAR)) == 0 && !is_at(glob, i, '*') && longest_choice(steps, index) is there longest {
+                    var to = index
+                    var before = bits(0)
+                    var before_size: int in 0...8 = 0
+                    if (found & STARS) != 0 && boundary < index && inner != index {
+                      let last = steps[index - 1]
+                      if last.kind == SHORT && last.size + longest <= 8 && !has_zero(last.c | low(~0, last.shift)) {
+                        before_size = last.size
+                        before = last.c & mask_for(before_size)
+                        to = index - 1
+                      }
+                    }
+                    inner = min(start.outer, to)
+                    open = min(start.outer_real, to)
+                    waiting = min(waiting, to)
+                    let choice = packed(steps, space, index, to, before, before_size, boundary)
+                    steps = choice.steps
+                    if choice.slash { found |= SLASH_TO_CHOOSE }
+                    prove to <= steps.count
+                    continue tokens
+                  }
+                  let close = add(steps, space, Step { all: nothing, kind: CLOSE, size: 0, shift: 0, flags: start.flags, link: index, at: part })
+                  if (start.flags & REPEATS) != 0 { found &= ~REPEATING }
+                  if waiting > start.waiting && !ends_part(glob, i, steps, inner, open) {
+                    var kind: Kind = STAR
+                    if i == glob.len { kind = REST }
+                    if is_at(glob, i, '/') {
+                      kind = WAITING
+                      close.flags = close.flags | WITH_SLASH
+                      found |= pick(open == 0 && (start.flags & REPEATS) == 0, GOES_BACK, NEEDS_ALL)
+                      i += 1
+                    }
+                    while waiting > start.waiting {
+                      let step = steps[waiting - 1]
+                      waiting = step.link
+                      step.kind = kind
+                    }
+                  }
+                  if open == 0 && (found & DENSE_INSIDE) != 0 {
+                    found &= ~DENSE_INSIDE
+                    dense = bits(steps.count)
+                  }
+                  continue tokens
+                }
+              }
+            }
+          }
+          '\\' => {
+            if i + 1 < glob.len {
+              i += 1
+              escaped = i
+              c = unescaped(glob[i])
+              end = i + announced(c)
+              if c > 127 && (c < 0xc2 || wide_size(glob, i) != end - i) { found |= NEEDS_ALL | ILL_FORMED }
+            }
+            if WINDOWS && c == '\\' && (found & (STARS | GROUPS)) == STARS { found |= IRREGULAR }
+          }
+          else => {
+            end = i
+            // What a first byte announces is taken, whatever it is.
+            var taken = i
+            loop {
+              end = next_special(glob, end)
+              if end == glob.len || glob[end] < 128 { break }
+              let size = announced(glob[end])
+              if glob[end] < 0xc2 || wide_size(glob, end) != size { found |= NEEDS_ALL | ILL_FORMED }
+              end += size
+              taken = end
+              if end > glob.len { break }
+            }
+            if is_at(glob, end, '(') && end > taken && glob[end - 1] in plain_sign && !is_marked(marks, end) {
+              end -= 1
+              if end == i { break opens }
+            }
+            if end <= i { end = i + 1 }
+          }
+        }
+        prove end > token
+        if end > glob.len {
+          cold
+          add(steps, space, Step { all: nothing, kind: NEVER, size: 0, shift: 0, link: boundary })
+          break tokens
+        }
+        if WINDOWS && c == '/' {
+          add(steps, space, Step { all: nothing, kind: SLASH, size: 0, shift: 0, link: boundary })
+          i += 1
+          break dense_step
+        }
+        if end - i <= 8 && escaped != i && joint != i {
+          add(steps, space, Step { all: last_of(glob.v32(end - 32), end - i), kind: SHORT, size: end - i, shift: 64 - (end - i) * 8, link: boundary, first: c })
+          i = end
+          joint = i
+          continue tokens
+        }
+        if joint == i - int(escaped == i) && steps.count > 0 {
+          let last = steps[steps.count - 1]
+          while i < end {
+            append(last, if escaped == i { c } else { glob[i] }) else break
+            i += 1
+          }
+        }
+        while i < end {
+          let size = min(end - i, LONGEST)
+          let step = add(steps, space, Step { all: last_of(glob.v32(i + size - 32), size), kind: kind_for(size), size, shift: shift_for(size), link: boundary, first: glob[i] })
+          if escaped == i {
+            if size == 1 { step.last = c }
+            step.first = c
+          }
+          i += size
+        }
+        joint = i
+        continue tokens
+      }
+      if open == 0 {
+        dense = bits(steps.count)
+      } else {
+        found |= DENSE_INSIDE
+      }
+      continue tokens
+    }
+    // A group starts.
+    if (found & GROUPS) == 0 {
+      group_at = bits(i)
+      group = bits(steps.count)
+    }
+    found |= GROUPS
+    let starts = if open > 0 && i == part { steps[open - 1].starts != 0 } else { i <= part || glob[i - 1] == '/' }
+    let step = add(steps, space, Step { all: nothing, kind: OPEN, size: 0, shift: 0, link: boundary, at: bracket, outer: inner, outer_real: open, bracket: pick(c == '{', '{', '('), starts: int(starts), sign: c, waiting })
+    if c == '{' { braces = braces +% 1 } else { parentheses = parentheses +% 1 }
+    if c == '?' { step.flags = OPTIONAL }
+    if c == '*' || c == '+' {
+      step.flags = pick(c == '*', OPTIONAL | REPEATS, REPEATS)
+      if (found & REPEATING) != 0 { found |= NEEDS_ALL }
+      found |= REPEATING | GOES_BACK | DENSE_INSIDE
+    }
+    if c == '!' {
+      step.kind = NOT
+      found |= HAS_NOT | BY_LETTER | DENSE_INSIDE
+    }
+    inner = steps.count
+    open = inner
+    boundary = inner
+    depth = depth +% 1
+    deepest = pick(depth > deepest, depth, deepest)
+    i = bracket + 1
+    part = i
+  }
+  while open > 0 {
+    cold
+    let left = steps[open - 1]
+    found |= UNCLOSED
+    mark(marks, left.at)
+    open = min(left.outer_real, open - 1)
+  }
+  return Reading { steps, found, dense, depth: deepest, group_at, group }
+}

@@ -1,0 +1,102 @@
+// A pattern is a row of steps. They are taken from the last to the first, each on all the places at once from which the rest of the pattern matches.
+enum Kind { NOTHING = 0, SHORT = 1, TEXT = 2, ANY = 3, CLASS = 4, STAR = 5, DEEP = 6, REST = 7, CLOSE = 8, OTHER = 9, OPEN = 10, NOT = 11, NEVER = 12, SLASH = 13, WAITING = 14, SEQUENCE = 15, SKIP = 16, SOME = 17, MORE = 18 }
+layout Step lives row size 32 {
+  all: under v32 at 0
+  kind: Kind at 0
+  size: u8 in 0...23 at 1
+  shift: u8 in 0...63 at 2
+  flags: w8 at 3
+  // Where it goes on if no place is left. For CLOSE and OTHER their OPEN, for SEQUENCE the rest of its numbers.
+  link: upto at 4
+  a: word at 8
+  b: word at 16
+  c: word at 24
+  // SHORT, TEXT: the bytes end with the step.
+  first: u8 at 8
+  last: u8 at 31
+  // SOME, MORE: a, b and c are alternatives, with zeros in front of them. These are their sizes. MORE goes on with the step below.
+  sizes: under u32 at 0
+  // CLASS
+  members: v16 at 16
+  // Where it is in the pattern.
+  at: u32 at 8
+  // While a group is being read.
+  outer: u32 at 12
+  outer_real: u32 at 16
+  bracket: u8 at 20
+  starts: u8 at 21
+  sign: u8 at 22
+  waiting: u32 at 24
+}
+const LONGEST = 23
+// ANY, CLASS
+const TAME: word = 1
+const NEGATED: word = 2
+const WIDE: word = 4
+const SUSPECT: word = 8
+// STAR
+const ALL_BEFORE: word = 1
+// DEEP
+const NOT_AT_END: word = 1
+// OPEN, CLOSE
+const OPTIONAL: word = 1
+const REPEATS: word = 2
+const WITH_SLASH: word = 4
+// SEQUENCE
+const LETTERS: word = 1
+const LONG: word = 2
+
+enum How { EXACT = 0, ALWAYS = 1, ONE_NAME = 2, AFTER_SLASH = 3, NO_SLASH = 4, STEPS = 5, THOROUGH = 6, ENDS_ALWAYS = 7, ENDS_ONE_NAME = 8, ENDS_STEPS = 9, INSIDE = 10, NEEDLE_STEPS = 11, TAILS_STEPS = 12, ONE_OF = 13 }
+enum Doubt { NONE = 0, IF_TAKEN = 1, EVERY_TIME = 2 }
+enum Dots { MATCH = 0, SKIP_TRAVERSAL = 1, HIDE = 2 }
+// Once it is kept, other threads see it.
+layout Plan lives scope settled {
+  // The last bytes of the literal start of the pattern, and of its literal end.
+  tail: word
+  front: word
+  tail_mask: fixed word
+  front_mask: fixed word
+  first: fixed u32
+  // No shorter path is looked at this way.
+  least: fixed u32 in 1...4294967295
+  tail_size: fixed u8 in 0...8
+  front_size: fixed u8 in 0...8
+  always first + tail_size <= least
+  always front_size <= first
+  always low(tail_mask, 64 - tail_size * 8) == 0
+  always low(front_mask, 64 - front_size * 8) == 0
+  how: How
+  no: u8
+  yes: u8
+  fronts: u32
+  steps: rows(Step) of count
+  count: u32
+  // The steps from `from` on are the alternatives that the pattern ends with.
+  from: u32
+  // The steps below `floor` are the literal start. Those below `fronts` have to be compared, from `known` on.
+  floor: u32
+  known: u32
+  // From this step down it takes all bytes at once.
+  dense: u32
+  depth: u32
+  by_letter: bool
+  // All characters that are not ASCII are the same to it, however many bytes they have. Only told of what is kept.
+  by_byte: bool
+  has_not: bool
+  doubt: Doubt
+  // Nothing behind the literal start takes a separator.
+  single: bool
+  // The end of a long path may be enough to tell.
+  local: bool
+  // What leads back cannot be handed on from block to block.
+  goes_back: bool
+  // INSIDE, NEEDLE_STEPS: a literal step that no match is without.
+  needle: u32
+  // TAILS_STEPS: how the alternatives of the last group end, with zeros in front.
+  tails: mut bytes[32]
+  // For the older loop.
+  text: bytes of length
+  length: u32
+  group_at: u32
+  group: u32
+}

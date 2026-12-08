@@ -1,0 +1,72 @@
+// Sets of places in a path, 64 at a time and counted from the end. Place 0 is behind byte 0, and place 1 in front of it.
+
+// One byte on, where the byte is among `over`.
+fn across(from: word, over: word) -> word { return (from & over) << 1 }
+// As many bytes on as are among `over`, or none.
+fn through(from: word, over: word) -> word { return (((from & over) +% over) ^ over) | from }
+// Every place from the first on.
+fn onward(from: word) -> word { return from | (0 -% from) }
+fn several(places: word) -> bool { return (places & (places -% 1)) != 0 }
+fn has(places: word, place: int in 0...63) -> bool { return ((places >> place) & 1) != 0 }
+
+// The bytes in front of `end`, the last one first.
+record Block { near: v32, far: v32 }
+table backwards: u8 = [15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
+table one_bit: u8 = [1, 2, 4, 8, 16, 32, 64, 128]
+fn turned(v: v32) -> v32 { return halves_swapped(look_up(v, each_lane(32, backwards))) }
+fn block_before(path: bytes lead 64, end: int, width: int) -> Block requires 0 <= end && end <= path.len {
+  let near = turned(path.v32(end - 32))
+  if width == 32 { return Block { near, far: near } }
+  return Block { near, far: turned(path.v32(end - 64)) }
+}
+fn equal_to(block: Block, c: int in 0...255, width: int) -> word {
+  let wanted = splat(c, 32)
+  if width == 32 { return alike(block.near, wanted) }
+  return alike(block.near, wanted) | (alike(block.far, wanted) << 32)
+}
+fn not_ascii(block: Block, width: int) -> word {
+  if width == 32 { return highs(block.near) }
+  return highs(block.near) | (highs(block.far) << 32)
+}
+fn separators(block: Block, width: int) -> word {
+  if WINDOWS { return equal_to(block, '/', width) | equal_to(block, '\\', width) }
+  return equal_to(block, '/', width)
+}
+fn among(block: Block, set: chars) -> word { return inside(block.near, set) | (inside(block.far, set) << 32) }
+// `members` has a bit for every ASCII character.
+fn missing_in(v: v32, members: v32) -> word {
+  let eight = look_up(members, both(pairs_shifted(v, 3), splat(15, 32)))
+  return alike(both(eight, look_up(each_lane(32, one_bit), v)), splat(0, 32))
+}
+fn not_members(block: Block, members: v16, width: int) -> word {
+  let all = twice(members)
+  if width == 32 { return missing_in(block.near, all) }
+  return missing_in(block.near, all) | (missing_in(block.far, all) << 32)
+}
+
+// The bytes that go on a character which starts before them.
+chars goes_on = 0x80-0xbf
+chars below_a0 = 0x80-0x9f
+chars below_90 = 0x80-0x8f
+chars starts_two = 0xc2-0xf4
+chars starts_three = 0xe0-0xf4
+chars starts_four = 0xf0-0xf4
+record Letters { inner: word, first: word }
+fn letters_of(block: Block, valid: word) -> Letters {
+  let more = among(block, goes_on) & valid
+  let low_a = among(block, below_a0)
+  let low_9 = among(block, below_90)
+  let wrong = ((equal_to(block, 0xe0, 64) >> 1) & low_a) | ((equal_to(block, 0xed, 64) >> 1) & ~low_a) | ((equal_to(block, 0xf0, 64) >> 1) & low_9) | ((equal_to(block, 0xf4, 64) >> 1) & ~low_9)
+  let second = more & ((among(block, starts_two) & valid) >> 1) & ~wrong
+  let third = more & (second >> 1) & (among(block, starts_three) >> 2)
+  let fourth = more & (third >> 1) & (among(block, starts_four) >> 3)
+  return Letters { inner: second | third | fourth, first: second << 1 }
+}
+// The bytes at which a character starts that ends at one of the places. `within` has the places inside a character.
+fn starts_before(from: word, letters: Letters, within: word) -> word {
+  return (from & ~letters.first) | (((from & ~within & letters.inner) +% letters.inner) & ~letters.inner)
+}
+// As many characters on as are among `over`. From inside a character that leads no further than to its second byte.
+fn through_letters(from: word, over: word, letters: Letters, within: word) -> word {
+  return through(from & ~within, over) | through(from & within, letters.inner)
+}

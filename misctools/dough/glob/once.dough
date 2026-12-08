@@ -1,0 +1,398 @@
+// A pattern that is asked once. The common shapes are read off its bytes, 32 at a time.
+
+chars odd_one = "*?[]{}()\\,|" 0x80-0xff
+chars odd_on_windows = odd_one "/"
+chars odd_first = "*?[{\\!+@" 0x80-0xff
+chars odd_first_on_windows = odd_first "/"
+fn odd_in(v: v32) -> word { return if WINDOWS { inside(v, odd_on_windows) } else { inside(v, odd_one) } }
+fn highest(places: word) -> int requires places != 0 { return 63 - clz(places) }
+fn same_end(glob: bytes lead 64, end: int, path: bytes lead 64, at: int, size: int) -> bool requires 0 <= end && end <= glob.len && 0 <= at && at <= path.len && 0 <= size && size <= 32 {
+  return (differ(glob.v32(end - 32), path.v32(at - 32)) >> (32 - size)) == 0
+}
+fn starting(known: int, no: int in 0...3) -> int requires 0 <= known && known <= 32 { return known * 8 + (no & 2) * 2 }
+
+// A bit for every byte of a pattern of up to 64 bytes.
+fn marked(near: word, far: word, size: int in 1...64) -> word { return ((near << 32) | far) >> (64 - size) }
+fn found_in(glob: bytes lead 64, c: int in 0...255) -> word requires 0 < glob.len && glob.len <= 64 {
+  return marked(alike(glob.v32(glob.len - 32), splat(c, 32)), alike(glob.v32(glob.len - 64), splat(c, 32)), glob.len)
+}
+chars turns_class = "!^-"
+// It takes a plan, unless the pattern is for one segment and the path has more.
+proc by_plan(glob: bytes lead 64, path: bytes lead 64, no: int in 0...3, known: int in 0...32) -> u8 requires known < glob.len && glob.len <= 64 && known <= path.len {
+  let stars = found_in(glob, '*')
+  if ((stars & (stars >> 1)) | (found_in(glob, '/') >> known)) == 0 && !(WINDOWS && found_in(glob, '\\') != 0) && has_separator(path, path.len, path.len - known) {
+    if found_in(glob, '[') == 0 || marked(inside(glob.v32(glob.len - 32), turns_class), inside(glob.v32(glob.len - 64), turns_class), glob.len) == 0 { return no }
+  }
+  return afresh(glob, path, starting(known, no), none)
+}
+
+// The places among `from` that have the `size` bytes in front of them with which `text` ends.
+fn with_text(text: v32, size: int in 1...23, path: bytes lead 64, left: int, from: word) -> word requires 0 <= left && left <= path.len {
+  var todo = from
+  var found = bits(0)
+  while todo != 0 {
+    let place = ctz(todo)
+    if place + size > left { break }
+    if (differ(text, path.v32(path.len - place - 32)) >> (32 - size)) == 0 { found |= bits(1) << place }
+    todo = todo & (todo -% 1)
+  }
+  return found << size
+}
+// Of many places, those with the right byte at either end.
+fn narrowed(glob: bytes lead 64, to: int, size: int in 1...23, path: bytes lead 64, from: word) -> word requires size <= to && to <= glob.len {
+  if !several(from) { return from }
+  let block = block_before(path, path.len, 64)
+  let valid = low(~0, min(path.len, 64))
+  return from & valid & equal_to(block, glob[to - 1], 64) & ~(~(equal_to(block, glob[to - size], 64) & valid) >> (size - 1))
+}
+
+// The places among `from` that have one of the `members` of `near` in front of them, or a byte from `least` to `most`. It fails if that is a separator.
+fn with_member(near: v32, members: word, least: int, most: int, negated: bool, path: bytes lead 64, left: int, from: word) -> word or fail requires 0 <= left && left <= path.len {
+  var todo = from
+  var found = bits(0)
+  while todo != 0 {
+    let place = ctz(todo)
+    if place >= left { break }
+    let c = path[path.len - place - 1]
+    if ((alike(near, splat(c, 32)) & members) != 0 || (least <= c && c <= most)) != negated {
+      if separates(c) { fail }
+      found |= bits(2) << place
+    }
+    todo = todo & (todo -% 1)
+  }
+  return found
+}
+chars spoils_class = "|" 0x80-0xff
+chars negates = "!^"
+
+// It has literals, `*`, `**`, `?`, groups like `{a,b}` or `@(a|b)` of literals, and classes like `[ab]` or `[a-z]`. These need no plan: what `quickly` does with steps is done with the text.
+// Like the places of the path, its bytes count from the end.
+proc by_text(glob: bytes lead 64, path: bytes lead 64, no: int in 0...3, all_odd: word) -> u8 requires 0 < glob.len && glob.len <= 64 {
+  let n = glob.len
+  let odd = low(all_odd, n)
+  if odd == 0 { return no }
+  let front = ctz(odd)
+  let left = path.len - front
+  let span = n - front
+  if left < 0 || front > 32 { return no }
+  if span > 63 { return by_plan(glob, path, no, front) }
+  let near = turned(last_of(glob.v32(n - 32), min(n, 32)))
+  var stars = alike(near, splat('*', 32))
+  var anys = alike(near, splat('?', 32))
+  var opens = alike(near, splat('{', 32))
+  var closes = alike(near, splat('}', 32))
+  var commas = alike(near, splat(',', 32))
+  var parts = alike(near, splat('/', 32))
+  if span > 31 {
+    let far = turned(last_of(glob.v32(n - 64), n - 32))
+    stars |= alike(far, splat('*', 32)) << 32
+    anys |= alike(far, splat('?', 32)) << 32
+    opens |= alike(far, splat('{', 32)) << 32
+    closes |= alike(far, splat('}', 32)) << 32
+    commas |= alike(far, splat(',', 32)) << 32
+    parts |= alike(far, splat('/', 32)) << 32
+  }
+  stars = low(stars, span)
+  anys = low(anys, span)
+  opens = low(opens, span)
+  closes = low(closes, span)
+  // From each `}` to its `{`, if they take turns.
+  var within = opens -% closes
+  commas &= within
+  var tokens = stars | anys | opens | closes | commas
+  let pairs = stars & (stars >> 1)
+  let single = (pairs | low(parts, span)) == 0
+  let parted = single && has_separator(path, path.len, left)
+  // What is in front of each `(`, and every `]`.
+  var signs = bits(0)
+  var squares = bits(0)
+  if popcnt(tokens) != popcnt(odd) {
+    if parted || span > 31 || opens != 0 { return by_plan(glob, path, no, front) }
+    let rounds = low(alike(near, splat('(', 32)), span)
+    squares = low(alike(near, splat(']', 32)), span)
+    opens = rounds | low(alike(near, splat('[', 32)), span)
+    closes = squares | low(alike(near, splat(')', 32)), span)
+    within = opens -% closes
+    commas = alike(near, splat('|', 32)) & within
+    tokens = stars | anys | opens | closes | commas
+    signs = rounds << 1
+    let carried = within +% squares
+    // The first `]` of a class is a member.
+    let first = (squares << 1) | (((squares << 1) & inside(near, negates)) << 1)
+    if ((signs & ~(alike(near, splat('@', 32)) | anys)) | ((carried & opens) ^ opens ^ rounds) | ((carried ^ within) & inside(near, spoils_class)) | (first & opens)) != 0 || popcnt(tokens) != popcnt(odd) { return by_plan(glob, path, no, front) }
+    if squares != 0 && (not_ascii(block_before(path, path.len, 64), 64) & low(~0, min(left, 64))) != 0 { return by_plan(glob, path, no, front) }
+  }
+  if (((stars | anys | opens) & within) | (closes & ~within) | (pairs & ((pairs >> 1) | (pairs >> 3)))) != 0 || opens < closes { return by_plan(glob, path, no, front) }
+  if parted { return no }
+  let wholes = pairs & ((if front == 0 { low(parts, span) | (bits(1) << span) } else { parts }) >> 2)
+  // The `/` of every `**/`.
+  let deeps = (wholes >> 1) & parts
+  let stops = low(tokens | deeps, span)
+  var slashes = bits(0)
+  var names = bits(0)
+  var here = bits(1)
+  var seen = here
+  var done: int in 0...66 = 0
+  while done < span {
+    let todo = stops >> done
+    if todo == 0 { break }
+    let run = ctz(todo)
+    if run > 0 {
+      if run > LONGEST { return by_plan(glob, path, no, front) }
+      here = with_text(glob.v32(n - done - 32), run, path, left, narrowed(glob, n - done, run, path, here))
+      if here == 0 { break }
+      seen |= here
+      done += run
+    }
+    if has(closes, done) {
+      let later = opens >> done
+      if later == 0 { return no }
+      let open = done + ctz(later)
+      if has(squares, done) {
+        let negated = is_at(glob, n - open, '!') || is_at(glob, n - open, '^')
+        let top = max(open - int(negated), 0)
+        var members = low(~1 << done, top)
+        var least = 1
+        var most = 0
+        let dash = alike(near, splat('-', 32)) & members
+        if members == 0 { return by_plan(glob, path, no, front) }
+        if dash != 0 {
+          if top != done + 4 || dash != bits(4) << done { return by_plan(glob, path, no, front) }
+          members = 0
+          least = glob[n - top]
+          most = glob[n - done - 2]
+        }
+        here = with_member(near, members, least, most, negated, path, left, here) else return by_plan(glob, path, no, front)
+        done = open + 1
+        seen |= here
+        if here == 0 { break }
+        continue
+      }
+      let starts = commas | opens
+      var ends = low(((commas >> done) | 1) << done, open)
+      if signs == 0 && !several(ends) { return by_plan(glob, path, no, front) }
+      let rest = here
+      let place = min(ctz(rest), left)
+      // With one place, only those have a chance that are empty or have the right last byte.
+      if !several(rest) { ends &= (alike(near, splat(pick(place < left, path.u8(path.len - place - 1), 0), 32)) | starts | 0xffffffff00000000) >> 1 }
+      here = 0
+      while ends != 0 {
+        let end = ctz(ends) + 1
+        ends = ends & (ends -% 1)
+        let ahead = low(starts, span) >> end
+        if ahead == 0 { break }
+        let size = ctz(ahead)
+        if size > LONGEST { return by_plan(glob, path, no, front) }
+        here |= if size == 0 { rest } else { with_text(glob.v32(n - end - 32), size, path, left, narrowed(glob, n - end, size, path, rest)) }
+      }
+      done = open + 1
+      if signs != 0 {
+        if has(anys, done) { here |= rest }
+        done += 1
+      }
+    } else {
+      let star = has(stars, done)
+      let at = done
+      done += if star { 1 + int(has(pairs, at)) } else { pick(has(anys, at), 1, 3) }
+      if star {
+        if done == span && single { return no ^ 1 }
+        // What is in front of a name that has been found does not matter to `**/*`.
+        if done + 3 == span && at > 0 && has(deeps, done) { return no ^ 1 }
+      }
+      if (names | slashes) == 0 {
+        let block = block_before(path, path.len, 64)
+        let valid = low(~0, min(left, 64))
+        if anys != 0 && (not_ascii(block, 64) & valid) != 0 { return by_plan(glob, path, no, front) }
+        slashes = separators(block, 64) & valid
+        names = valid ^ slashes
+      }
+      if star {
+        here = if at == 0 && (wholes & 1) != 0 { here | onward(across(here, slashes | (names & 1))) } else { through(here, names) }
+      } else if done == at + 1 {
+        here = across(here, names)
+      } else {
+        if at == 1 { here &= ~(stars & 1) }
+        let seeds = across(here, slashes)
+        if done == span && seeds != 0 { return no ^ 1 }
+        here |= onward(seeds)
+      }
+    }
+    seen |= here
+    if here == 0 { break }
+  }
+  if left < 64 { return no ^ int(has(here, left)) }
+  if (seen >> FAR) == 0 { return no }
+  return afresh(glob, path, starting(front, no), none)
+}
+
+// `tail` literal bytes end the pattern.
+fn has_first_of_tail(glob: bytes lead 64, path: bytes lead 64, tail: int) -> bool requires 0 <= tail && tail <= glob.len && tail <= path.len {
+  return tail == 0 || path[path.len - tail] == glob[glob.len - tail]
+}
+// All but the first byte of the literal end has been compared.
+proc by_shape(glob: bytes lead 64, path: bytes lead 64, no: int in 0...3, all_odd: word) -> u8 requires 0 < glob.len && glob.len <= 64 {
+  let n = glob.len
+  let odd = low(all_odd, n)
+  if odd == 0 { return no ^ int(path.len == n && path[0] == glob[0]) }
+  let front = ctz(odd)
+  let c = glob[front]
+  if front > 0 {
+    let known = front - int(c == '(')
+    if known > 32 || known > path.len || !same_end(glob, known, path, known, known) { return no }
+    if known < front { return by_plan(glob, path, no, known) }
+  }
+  if c != '*' { return by_text(glob, path, no, odd) }
+  let wild = odd >> front
+  var tail = n - front - 1
+  if wild != 1 {
+    let whole = front == 0 || glob[front - 1] == '/'
+    if wild == 11 && whole && tail >= 3 && glob.u32(front) == 0x2a2f2a2a {
+      if tail == 3 { return no ^ int(path.len > front && path[path.len - 1] != '/') }
+      return no ^ int(path.len - front >= tail - 3 && has_first_of_tail(glob, path, tail - 3))
+    }
+    if wild != 3 || !is_at(glob, front + 1, '*') { return by_text(glob, path, no, odd) }
+    tail -= 1
+    if whole {
+      if tail == 0 { return no ^ 1 }
+      if glob[front + 2] == '/' { return no ^ int(path.len - front == tail - 1 || (path.len - front >= tail && path[path.len - tail] == '/')) }
+    }
+  }
+  let left = path.len - front - tail
+  if left < 0 || !has_first_of_tail(glob, path, tail) { return no }
+  return no ^ int(!has_separator(path, front + left, left))
+}
+
+// Where the path has other bytes than `v` ends with, or none.
+fn unlike_end(v: v32, path: bytes lead 64) -> word { return highs(last_of(bytes_alike(v, path.v32(path.len - 32)), min(path.len, 32))) ^ 0xffffffff }
+
+// If every first byte is followed by what it announces, these are literals like others.
+chars announces_two = 0xc0-0xff
+chars announces_three = 0xe0-0xff
+chars announces_four = 0xf0-0xff
+chars announces_more = 0xf8-0xff
+proc with_letters(glob: bytes lead 64, path: bytes lead 64, no: int in 0...3, odd: word) -> u8 requires 0 < glob.len && glob.len <= 32 {
+  let v = glob.v32(glob.len - 32)
+  let unused = 32 - glob.len
+  let high = highs(v) >> unused
+  let two = inside(v, announces_two) >> unused
+  let announced = (two << 1) | ((inside(v, announces_three) >> unused) << 2) | ((inside(v, announces_four) >> unused) << 3)
+  if announced != (high ^ two) || (inside(v, announces_more) >> unused) != 0 { return afresh(glob, path, starting(0, no), none) }
+  let ascii = odd & ~high
+  if (((unlike_end(v, path) >> unused) >> 1) & ~ascii) > ascii { return no }
+  return by_shape(glob, path, no, ascii)
+}
+
+proc at_length(glob: bytes lead 64, path: bytes lead 64, no: int in 0...3) -> u8 requires glob.len > 32 {
+  let early = odd_in(glob.v32(0))
+  let last = glob.v32(glob.len - 32)
+  let late = odd_in(last)
+  if glob.len <= 64 && early != 0 && late != 0 && (highs(glob.v32(0)) | highs(last)) == 0 { return by_shape(glob, path, no, early | (late << (glob.len - 32))) }
+  let known = max(ctz(early | 0x80000000) - 1, 0)
+  if known > path.len || !same_end(glob, known, path, known, known) { return no }
+  return afresh(glob, path, starting(known, no), none)
+}
+
+fn at_sight(glob: bytes lead 64, path: bytes lead 64, no: int in 0...3) -> u8 requires glob.len > 0 {
+  let v = glob.v32(glob.len - 32)
+  let unused = max(32 - glob.len, 0)
+  let odd = odd_in(v) >> unused
+  // The first byte behind the last odd one may be escaped, or belong to a `**`.
+  if (((unlike_end(v, path) >> unused) >> 1) & ~odd) > odd { return no }
+  if glob.len > 32 { return at_length(glob, path, no) }
+  if (highs(v) >> unused) != 0 { return with_letters(glob, path, no, odd) }
+  return by_shape(glob, path, no, odd)
+}
+
+proc afresh_on_copy(glob: bytes, path: bytes, mode: int in 0...7, shape: Shape?) -> u8 {
+  scratch copy: zeroed bytes[glob.len + 64] +32 spill 32 frame 256 {
+    let moved = behind(copy, 64)
+    write moved { put loose glob else return 0 }
+    return afresh(moved, path, mode, shape)
+  }
+}
+proc planned(all: bytes, path: bytes, dots: Dots, shape: Shape?) -> u8 {
+  let top = negations(all)
+  let glob = all[top..]
+  let mode = (top & 1) * 4 + dots
+  if glob.len == 0 { return ((top & 1) * 3) ^ int(path.len == 0) }
+  let led = with_lead(glob, 64) else {
+    cold
+    return afresh_on_copy(glob, path, mode, shape)
+  }
+  return afresh(led, path, mode, shape)
+}
+proc once_on_copy(glob: bytes, path: bytes, no: int in 0...3) -> u8 requires glob.len > 0 {
+  if path.len > 0 && within_page(glob) is there wanted && within_page(path) is there found {
+    // The last byte in front of the first odd one may open a group.
+    let known = ctz(odd_in(wanted) | (bits(1) << min(glob.len, 32)))
+    if known > path.len + 1 || (known > 0 && low(differ(wanted, found), known - 1) != 0) { return no }
+  }
+  scratch copy: zeroed bytes[glob.len + path.len + 64] +32 spill 32 frame 512 {
+    let moved = behind(copy, 64)
+    write moved { put tidy glob loose path else return no }
+    return at_sight(moved[..glob.len], moved[glob.len..], no)
+  }
+}
+fn once(glob: bytes, path: bytes, no: int in 0...3) -> u8 requires glob.len > 0 {
+  if path.len == 0 {
+    cold
+    return once_on_copy(glob, path, no)
+  }
+  let led_glob = with_lead(glob, 64) else {
+    cold
+    return once_on_copy(glob, path, no)
+  }
+  let led_path = with_lead(path, 64) else {
+    cold
+    return once_on_copy(glob, path, no)
+  }
+  return at_sight(led_glob, led_path, no)
+}
+proc negated_once(all: bytes, path: bytes) -> u8 {
+  let top = negations(all)
+  if top == all.len { return ((top & 1) * 3) ^ int(path.len == 0) }
+  return once(all[top..], path, (top & 1) * 3)
+}
+
+proc plain_once(glob: bytes, path: bytes) -> u8 requires glob.len > 0 { return once(glob, path, 0) }
+
+// ── What is called from outside ──
+flags MatchResult { matches = 1, is_negated = 2 }
+proc match_once(glob: bytes, path: bytes) -> u8 = "Dough_glob_match" as "r#match" gives MatchResult {
+  if glob.len == 0 { return int(path.len == 0) }
+  let c = glob[0]
+  if !(if WINDOWS { c in odd_first_on_windows } else { c in odd_first }) {
+    if !is_at(path, 0, c) { return 0 }
+  } else if c == '!' {
+    return negated_once(glob, path)
+  }
+  return plain_once(glob, path)
+}
+// To keep a plan costs about as much as this many matches without.
+const OFTEN = 8
+proc not_yet(glob: bytes, path: bytes, dots: Dots, shape: Shape) -> u8 {
+  let asked = shape.asked
+  if asked >= OFTEN { return planned(glob, path, dots, shape) }
+  shape.asked = asked + 1
+  if dots == MATCH { return match_once(glob, path) }
+  return planned(glob, path, dots, none)
+}
+event match_again(glob: bytes, path: bytes, dots: Dots, shape: Shape) -> u8 = "Dough_glob_match_again" {
+  let plan = kept_in(shape) else {
+    cold
+    return not_yet(glob, path, dots, shape)
+  }
+  return decide_on(plan, path, dots)
+}
+proc match_with_dots(glob: bytes, path: bytes, dots: Dots) -> u8 as "match_with_dots" gives MatchResult {
+  if dots == MATCH { return match_once(glob, path) }
+  return planned(glob, path, dots, none)
+}
+bundle Prepared { pattern: bytes, shape: Shape }
+proc match_prepared(pattern: bytes, path: bytes, shape: Shape) -> u8 as "Prepared::r#match" gives MatchResult {
+  let plan = kept_in(shape) else {
+    cold
+    return not_yet(pattern, path, MATCH, shape)
+  }
+  return decide_on(plan, path, MATCH)
+}

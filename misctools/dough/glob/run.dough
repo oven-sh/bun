@@ -1,0 +1,545 @@
+// The steps on a path.
+const NO = 0
+const YES = 1
+// Yes, but a class has taken a separator for it.
+const PERHAPS = 2
+// It takes more than this.
+const HARDER = 3
+// It takes more of the path.
+const LONGER = 4
+// A place from here on may lead out of the block.
+const FAR = 40
+
+// How long a step is, as its shift tells.
+fn short_size(step: Step) -> int { return 8 - (step.shift >> 3) }
+fn text_size(step: Step) -> int { return 32 - (step.shift & 31) }
+fn ends_with_short(path: bytes lead 64, at: int, step: Step) -> bool requires 0 <= at && at <= path.len { return ((path.u64(at - 8) ^ step.c) >> step.shift) == 0 }
+fn ends_with_text(path: bytes lead 64, at: int, step: Step) -> bool requires 0 <= at && at <= path.len { return (differ(path.v32(at - 32), step.all) >> (step.shift & 31)) == 0 }
+fn ends_with(path: bytes lead 64, at: int, step: Step) -> bool requires 0 <= at && at <= path.len {
+  if step.kind == SHORT { return at >= short_size(step) && ends_with_short(path, at, step) }
+  return at >= text_size(step) && ends_with_text(path, at, step)
+}
+// The last eight bytes, with zeros for those that are not there.
+fn last_eight(path: bytes lead 64, at: int) -> v32 requires 0 <= at && at <= path.len {
+  return both(in_lanes(path.u64(at - 8)), in_lanes("\0\0\0\0\0\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff".u64(min(at, 8))))
+}
+// The places among `from` that have the bytes of the step in front of them.
+fn having(path: bytes lead 64, end: int, left: int, from: word, step: Step, short: bool) -> word requires 0 <= left && left <= end && end <= path.len {
+  let most = left - (if short { short_size(step) } else { text_size(step) })
+  var rest = from
+  var found = bits(0)
+  while rest != 0 {
+    let place = ctz(rest)
+    if place > most { break }
+    if (if short { ends_with_short(path, end - place, step) } else { ends_with_text(path, end - place, step) }) { found |= bits(1) << place }
+    rest = rest & (rest -% 1)
+  }
+  return found
+}
+fn likely(block: Block, valid: word, from: word, step: Step, width: int) -> word {
+  if !several(from) { return from }
+  let ending = from & valid & equal_to(block, step.last, width)
+  if step.size < 2 || !several(ending) { return ending }
+  return ending & ~(~(equal_to(block, step.first, width) & valid) >> (step.size - 1))
+}
+// The places in front of those alternatives of the step that end at `place`.
+fn chosen(step: Step, last: v32, place: int in 0...63, most: int) -> word requires most < 64 {
+  var lanes = highs(lanes_alike(smaller(unlike(last, step.all), step.all), splat(0, 32))) & 0x01010100
+  var found = bits(0)
+  while lanes != 0 {
+    let to = place + int((bits(step.sizes) >> ctz(lanes)) & 15)
+    if to <= most { found |= bits(1) << to }
+    lanes = lanes & (lanes -% 1)
+  }
+  return found
+}
+record Choice { places: word, at: int }
+fn choose(steps: rows(Step), top: int, path: bytes lead 64, end: int, left: int, from: word) -> Choice requires 0 <= top && top < steps.count && 0 <= left && left <= end && end <= path.len {
+  var todo = from
+  var found = bits(0)
+  var at = top
+  while todo != 0 {
+    let place = ctz(todo)
+    if place > left { break }
+    let last = last_eight(path, end - place)
+    at = top
+    loop {
+      found |= chosen(steps[at], last, place, min(left, 63))
+      if steps[at].kind != MORE || at == 0 { break }
+      at -= 1
+    }
+    todo = todo & (todo -% 1)
+  }
+  return Choice { places: found, at }
+}
+fn is_member(step: Step, c: int in 0...127) -> bool { return has(pick(c < 64, step.b, step.c), c & 63) }
+
+record Outcome { result: int in 0...4, at: int, places: word, taken: word }
+fn over(result: int in 0...4) -> Outcome { return Outcome { result, at: 0, places: 0, taken: 0 } }
+// It looks at one block, the end of the path. With a width of 0 it looks at single places only, and stops at the step `stop`.
+fn quickly(steps: rows(Step), from: int, stop: int, path: bytes lead 64, end: int, left: int, start: word, taken_before: word, by_letter: bool, width: int) -> Outcome
+    requires 0 <= stop && 0 <= from && from <= steps.count && 0 <= left && left <= end && end <= path.len {
+  let block = block_before(path, end, max(width, 32))
+  let valid = low(~0, min(left, 64))
+  if width > 0 && by_letter && (not_ascii(block, width) & valid) != 0 { return over(HARDER) }
+  let slashes = if width > 0 { separators(block, width) & valid } else { bits(0) }
+  let names = valid ^ slashes
+  stack saved: word[32]
+  var at = from
+  var here = start
+  var taken = taken_before
+  var seen = start
+  // Of the innermost group: from where the rest matches, and from where an alternative does.
+  var rest = bits(0)
+  var any = bits(0)
+  // Of the group that repeats, and of the one whose `/` belongs to a `**` in it.
+  var again = 0
+  var tried = bits(0)
+  var after = bits(0)
+  rounds: for round in 0..64 {
+    while at > stop {
+      at -= 1
+      let step = steps[at]
+      match step.kind {
+        SHORT => {
+          if width > 0 && step.size == 1 {
+            here = across(here, equal_to(block, step.last, width) & valid)
+          } else {
+            here = having(path, end, left, if width > 0 { likely(block, valid, here, step, width) } else { here }, step, true) << step.size
+          }
+        }
+        TEXT => here = having(path, end, left, if width > 0 { likely(block, valid, here, step, width) } else { here }, step, false) << step.size
+        SOME | MORE => {
+          let choice = choose(steps, at, path, end, left, here)
+          here = choice.places
+          if here != 0 { at = choice.at }
+        }
+        ANY | CLASS => {
+          if width == 0 {
+            var todo = here
+            here = 0
+            while todo != 0 {
+              let place = ctz(todo)
+              if place >= left { break }
+              let c = path[end - place - 1]
+              if c > 127 { return over(HARDER) }
+              if step.kind == ANY {
+                if !separates(c) { here |= bits(2) << place }
+              } else if is_member(step, c) {
+                here |= bits(2) << place
+                if separates(c) { taken |= step.flags & SUSPECT }
+              }
+              todo = todo & (todo -% 1)
+            }
+          } else if step.kind == ANY {
+            here = across(here, names)
+          } else {
+            here = here & valid & ~not_members(block, step.members, width)
+            if (step.flags & SUSPECT) != 0 { taken |= here & slashes }
+            here = here << 1
+          }
+        }
+        STAR => {
+          if width == 0 || (step.flags & ALL_BEFORE) != 0 { return Outcome { result: YES, at: 0, places: 0, taken } }
+          here = through(here, names)
+          if width != 32 { seen |= here }
+          continue
+        }
+        DEEP => {
+          if width == 0 {
+            while here != 0 {
+              let place = ctz(here)
+              if place >= left || separates(path[end - place - 1]) { return Outcome { result: YES, at: 0, places: 0, taken } }
+              here = here & (here -% 1)
+            }
+          } else {
+            here = here & ~(step.flags & NOT_AT_END)
+            let seeds = across(here, slashes)
+            if width == 64 && at == stop && seeds != 0 { return Outcome { result: YES, at: 0, places: 0, taken } }
+            here = here | onward(seeds)
+          }
+        }
+        REST => {
+          here = here | onward(across(here, slashes | (valid & 1)))
+          if width != 32 { seen |= here }
+          continue
+        }
+        WAITING => {
+          here = after | onward(across(after, slashes))
+        }
+        SLASH => here = across(here, slashes)
+        CLOSE => {
+          push(saved, rest) else return over(HARDER)
+          push(saved, any) else return over(HARDER)
+          if width > 0 && (step.flags & (REPEATS | WITH_SLASH)) != 0 {
+            if (step.flags & REPEATS) != 0 {
+              again = at
+              tried = here
+            } else {
+              after = here
+              here = across(here, slashes)
+            }
+          }
+          rest = here
+          any = here & (0 -% (step.flags & OPTIONAL))
+          continue
+        }
+        OTHER => {
+          any |= here
+          here = rest
+          continue
+        }
+        OPEN | NOT => {
+          here |= any
+          if width > 0 && step.kind == NOT {
+            let skipped = through(rest, names)
+            if width != 32 { seen |= skipped }
+            here = skipped & ~here
+          }
+          if width > 0 && (step.flags & REPEATS) != 0 && (here & ~tried) != 0 {
+            any = here
+            rest = here & ~tried
+            tried |= here
+            here = rest
+            at = again
+            continue rounds
+          }
+          any = pop(saved) else return over(HARDER)
+          rest = pop(saved) else return over(HARDER)
+        }
+        else => here = 0
+      }
+      if width != 32 { seen |= here }
+      if here == 0 { at = step.link }
+    }
+    if width != 32 && left > 63 && (seen >> FAR) != 0 { return over(LONGER) }
+    return Outcome { result: NO, at, places: here, taken }
+  }
+  return over(HARDER)
+}
+
+// ── Any length, and all there is ──
+// A block has 56 places of its own. What is found in the 8 behind them is handed to the next.
+const OWN = 56
+const OWN_PLACES: word = 0x00ffffffffffffff
+layout Carry lives row {
+  old: word
+  new: word
+  again: word
+}
+layout Level lives row {
+  entry: word
+  rest: word
+  rest_idle: word
+  any: word
+  any_idle: word
+  after: word
+  after_idle: word
+}
+
+// No wildcard matches inside or right behind `.` and `..`, or with HIDE where a segment starts with a dot.
+fn is_closed_at(path: bytes, index: int, dots: Dots) -> bool requires 0 <= index && index <= path.len {
+  if dots == HIDE && is_at(path, index, '.') && (index == 0 || separates(path[index - 1])) { return true }
+  var start = index
+  if start > 0 && path[start - 1] == '.' { start -= 1 }
+  if start > 0 && start < index && path[start - 1] == '.' { start -= 1 }
+  if start > 0 && !separates(path[start - 1]) { return false }
+  if !is_at(path, start, '.') { return false }
+  let end = start + 1 + int(is_at(path, start + 1, '.'))
+  return end >= path.len || separates(path[end])
+}
+fn closed_places(path: bytes lead 64, end: int, block: Block, places: word, dots: Dots) -> word requires 0 <= end && end <= path.len {
+  let dot = equal_to(block, '.', 64) & low(~0, min(end, 64))
+  var todo = (dot | (dot << 1) | 1) & places
+  var closed = bits(0)
+  while todo != 0 {
+    let place = ctz(todo)
+    if place > end { break }
+    if is_closed_at(path, end - place, dots) { closed |= bits(1) << place }
+    todo = todo & (todo -% 1)
+  }
+  return closed
+}
+
+fn has_value(step: Step, value: word) -> bool {
+  let up = step.a <= step.b
+  if value < pick(up, step.a, step.b) || value > pick(up, step.b, step.a) { return false }
+  if step.c == 1 { return true }
+  let distance = pick(up, value -% step.a, step.a -% value)
+  var rest = bits(0)
+  for i in 0..64 {
+    rest = (rest << 1) | ((distance >> (63 - i)) & 1)
+    if rest >= step.c { rest = rest -% step.c }
+  }
+  return rest == 0
+}
+// If `text` is spelled like one of the values.
+proc spells(step: Step, width: word, text: bytes) -> bool requires text.len > 0 {
+  if (step.flags & LETTERS) != 0 { return text[0] != '\\' && has_value(step, bits(text[0])) }
+  let number = number_at(text, 0) else return false
+  if number.end != text.len || (number.value == BIAS && text[0] == '-') { return false }
+  if is_padded(text, 0, text.len) { return bits(text.len) == width && has_value(step, number.value) }
+  return bits(text.len) >= width && has_value(step, number.value)
+}
+
+// With `all`, groups repeat, characters have several bytes and places are closed.
+// A repeat leads back to places of this block, so what has one is gone through until nothing changes. Every round settles one more place.
+// "Idle" is what matches without a repeat before the next byte is taken.
+fn thoroughly(plan: Plan, path: bytes lead 64, dots: Dots, from: int, start: word, stop: int, all: bool) -> int in 0...3 requires 0 <= stop && stop <= path.len {
+  let steps = plan.steps
+  let floor = plan.floor
+  let first = plan.first
+  scratch carries: zeroed Carry[steps.count] frame 48 {
+    scratch space: Level[plan.depth] frame 12 {
+      var levels = none_in(space)
+      var end = stop
+      var high = min(from, steps.count)
+      var low_live = high
+      var begin = start
+      var at_end = bits(1)
+      var inner_before = bits(0)
+      var first_before = bits(0)
+      var taken = bits(0)
+      loop {
+        let left = end - first
+        if left < 0 { return NO }
+        let block = block_before(path, end, 64)
+        let valid = low(~0, min(left, 64))
+        let places = low(~0, min(left, 64) + 1)
+        let slashes = separators(block, 64) & valid
+        let high_bytes = not_ascii(block, 64) & valid
+        if !all && high_bytes != 0 && plan.by_letter { return HARDER }
+        var letters = Letters { inner: 0, first: 0 }
+        if all && high_bytes != 0 { letters = letters_of(block, low(~0, min(end, 64))) }
+        // What the bytes of the block before have shown.
+        letters = Letters { inner: letters.inner, first: letters.first | first_before }
+        let within = (letters.inner << 1) | inner_before
+        inner_before = (letters.inner >> (OWN - 1)) & 1
+        first_before = (letters.first >> OWN) & 1
+        var free = ~0
+        if all && dots != MATCH { free = ~closed_places(path, end, block, places, dots) }
+        let names = valid ^ slashes
+        let onto_free = ~(~free >> 1)
+        var at = high
+        var here = begin
+        var idle = begin
+        var next_high = 0
+        var next_low = 0
+        var entry = bits(0)
+        var rest = bits(0)
+        var rest_idle = bits(0)
+        var any = bits(0)
+        var any_idle = bits(0)
+        var after = bits(0)
+        var after_idle = bits(0)
+        while at > floor {
+          if (here | idle) == 0 && at <= low_live { break }
+          // A step, or a group with all that is in it.
+          let top = at
+          let here_before = here
+          let idle_before = idle
+          var round = 0
+          var later = bits(0)
+          loop {
+            at = top
+            here = here_before
+            idle = idle_before
+            var changed = bits(0)
+            var live = bits(0)
+            loop {
+              at -= 1
+              let step = steps[at]
+              let carry = carries[at]
+              let old = carry.old
+              var spill = bits(0)
+              match step.kind {
+                SHORT | TEXT | SKIP => {
+                  var found = here
+                  if step.kind == SHORT { found = having(path, end, left, likely(block, valid, here, step, 64), step, true) }
+                  if step.kind == TEXT { found = having(path, end, left, likely(block, valid, here, step, 64), step, false) }
+                  spill = found >> (OWN - step.size)
+                  here = ((found << step.size) & OWN_PLACES) | old
+                  idle = here
+                }
+                SOME | MORE => {
+                  let choice = choose(steps, at, path, end, left, here)
+                  spill = choice.places >> OWN
+                  here = (choice.places & OWN_PLACES) | old
+                  idle = here
+                  while at > 0 && steps[at].kind == MORE { at -= 1 }
+                }
+                ANY | CLASS | SLASH => {
+                  var bytes = here & valid
+                  if all && step.kind != SLASH { bytes = starts_before(bytes, letters, within) & valid }
+                  if step.kind == ANY { bytes &= names }
+                  if step.kind == SLASH { bytes &= slashes }
+                  if step.kind == CLASS {
+                    var wide = bytes & high_bytes
+                    bytes &= ~not_members(block, step.members, 64)
+                    if (step.flags & SUSPECT) != 0 { taken |= bytes & slashes }
+                    if all && (step.flags & WIDE) == 0 {
+                      if (step.flags & NEGATED) != 0 { bytes |= wide }
+                    } else if all {
+                      while wide != 0 {
+                        let place = ctz(wide)
+                        if place >= end || step.at >= plan.text.len { break }
+                        let index = end - place - 1
+                        if (class_with(plan.text, step.at, wide_code(path, index, wide_size(path, index))) & 1) != 0 { bytes |= bits(1) << place }
+                        wide = wide & (wide -% 1)
+                      }
+                    }
+                  }
+                  here = (bytes << 1) | old
+                  if all && step.kind != SLASH && (step.flags & TAME) == 0 { here &= free }
+                  spill = here >> OWN
+                  here &= OWN_PLACES
+                  idle = here
+                }
+                STAR => {
+                  if !all && (step.flags & ALL_BEFORE) != 0 && here != 0 { return pick(taken == 0, YES, PERHAPS) }
+                  if all {
+                    here = through_letters((here | old) & free, names & onto_free, letters, within)
+                    idle = (idle | old | ((starts_before(here, letters, within) & names) << 1)) & free & OWN_PLACES
+                  } else {
+                    here = through(here | old, names)
+                  }
+                  spill = here >> OWN
+                  here &= OWN_PLACES
+                }
+                DEEP | REST | WAITING => {
+                  if step.kind == DEEP {
+                    here &= ~(step.flags & at_end)
+                    idle &= ~(step.flags & at_end)
+                  }
+                  if all && step.kind == WAITING {
+                    here = after
+                    idle = after_idle
+                  }
+                  var seeds = across(here, slashes) | old
+                  if step.kind == REST { seeds |= across(here, valid & at_end) }
+                  if !all && at == floor && seeds != 0 { return pick(taken == 0, YES, PERHAPS) }
+                  let skipped = if all { through(seeds & free, valid & onto_free) } else { onward(seeds) & places }
+                  spill = skipped >> OWN
+                  here = (here | skipped) & OWN_PLACES
+                  idle = (idle | skipped) & OWN_PLACES
+                }
+                CLOSE => {
+                  if levels.count >= space.count { return NO }
+                  add(levels, space, Level { entry, rest, rest_idle, any, any_idle, after, after_idle })
+                  if all && (step.flags & WITH_SLASH) != 0 {
+                    after = here
+                    after_idle = idle
+                    here = across(here, slashes) | old
+                    spill = here >> OWN
+                    here &= OWN_PLACES
+                    idle = here
+                  }
+                  rest = here
+                  rest_idle = idle
+                  if all { here |= carries[step.link].again & later }
+                  entry = here
+                  any = 0
+                  any_idle = 0
+                }
+                OTHER => {
+                  any |= here
+                  any_idle |= idle
+                  here = entry
+                  idle = rest_idle
+                }
+                OPEN | NOT => {
+                  here |= any
+                  idle |= any_idle
+                  if step.kind == NOT {
+                    let skipped = if all { through_letters(rest | old, names, letters, within) } else { through(rest | old, names) }
+                    spill = skipped >> OWN
+                    here = skipped & ~here & free & OWN_PLACES
+                    idle = (rest_idle | old | ((starts_before(skipped, letters, within) & names) << 1)) & ~idle & free & OWN_PLACES
+                  } else {
+                    if all && (step.flags & REPEATS) != 0 {
+                      changed |= idle ^ (carry.again & later)
+                      carry.again = idle
+                    }
+                    if (step.flags & OPTIONAL) != 0 {
+                      here |= rest
+                      idle |= rest_idle
+                    }
+                  }
+                  if levels.count == 0 { return NO }
+                  let outer = levels[levels.count - 1]
+                  entry = outer.entry
+                  rest = outer.rest
+                  rest_idle = outer.rest_idle
+                  any = outer.any
+                  any_idle = outer.any_idle
+                  after = outer.after
+                  after_idle = outer.after_idle
+                  levels = levels[..levels.count - 1]
+                }
+                SEQUENCE => {
+                  if all {
+                    let numbers = steps[step.link]
+                    let longest = int(numbers.b & 0x3fffffff)
+                    var todo = here
+                    var found = old
+                    while todo != 0 {
+                      let place = ctz(todo)
+                      var size = if (step.flags & LONG) != 0 { max(longest, 1) } else { 1 }
+                      while size <= longest && place + size <= left {
+                        if spells(step, numbers.a, path[end - place - size..end - place]) {
+                          let to = place + min(size, step.size)
+                          if to < OWN { found |= bits(1) << to } else { spill |= bits(1) << (to - OWN) }
+                        }
+                        let c = path[end - place - size]
+                        if !(c in digit) { break }
+                        size += 1
+                      }
+                      todo = todo & (todo -% 1)
+                    }
+                    // bash makes nothing of the `\` in {A..z}.
+                    if (step.flags & LETTERS) != 0 && has_value(step, '\\') {
+                      here |= found
+                      idle |= found
+                    } else {
+                      here = found
+                      idle = found
+                    }
+                  }
+                }
+                NEVER => {
+                  here = 0
+                  idle = 0
+                }
+                NOTHING => {}
+              }
+              if !all { idle = 0 }
+              if all { carry.new = spill } else { carry.old = spill }
+              live |= spill
+              if levels.count == 0 || at <= floor { break }
+            }
+            round += 1
+            if !all || changed == 0 || round > OWN + 1 {
+              if all { for i in at..top { carries[i].old = carries[i].new } }
+              if live != 0 {
+                next_high = max(next_high, top)
+                next_low = at
+              }
+              break
+            }
+            later = ~0
+          }
+        }
+        if left < OWN {
+          if !has(here, left) { return NO }
+          return pick(taken == 0, YES, PERHAPS)
+        }
+        if next_high == 0 { return NO }
+        end -= OWN
+        high = next_high
+        low_live = next_low
+        begin = 0
+        at_end = 0
+      }
+    }
+  }
+}

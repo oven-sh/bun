@@ -1,0 +1,200 @@
+// `new Response()`, `Response.json()`, and what goes on the wire.
+const LONGEST = 16384
+const LONGEST_HEAD = 7936
+
+fn length_of(s: String) -> int in 0...0x7fffffff {
+  return match s {
+    Flat flat => flat.characters.length
+    Joined rope => rope.length
+    Cut rope => rope.length
+    else => 0x7fffffff
+  }
+}
+
+fn sendable(body: js) or fail {
+  if body is cell.Text text {
+    if length_of(text) > LONGEST { fail }
+  } else if !(body is nullish) { fail }
+}
+
+const OK: word = (200 << 16) | 1
+
+fn response(realm: Realm, text: js, status: js, headers: js, json: word) -> js or fail {
+  var number = 200
+  if !(status is undefined) {
+    number = status as int32
+    if !(number in 200...599) { fail }
+  }
+  let lines = heading(realm, headers, json)
+  return new Response.Unsent { native: bits(number << 16) | pick(headers == undefined, bits(0), WITH_LINES) | ((json & 1) << 2) | 1, text, lines }
+}
+
+trusted constructor Response(body, init) = "Dough_constructResponse" else "Legacy_constructResponse" {
+  if this != caller.callee { legacy }
+  sendable(body) else legacy
+  if init is nullish { return new Response.Unsent { native: OK, text: body, lines: none } }
+  let given = parts(realm, init) else legacy
+  return response(realm, body, given.status, given.headers, 0) else legacy
+}
+
+trusted direct Response.from_parts(body, status, status_text, headers) = "Response__createFromParts" else "Legacy_Response_createFromParts" {
+  if !(status_text is undefined) { legacy }
+  sendable(body) else legacy
+  return response(realm, body, status, headers, 0) else legacy
+}
+
+within "src/runtime/webcore/Response.rs"
+open foreign refuse_value(global: Global) gc writes Machine.all = rust `global.throw_type_error(format_args!("Value is not JSON serializable"))`
+within anything
+open foreign older_json(global: Global, caller: CallFrame) -> slot js = "Legacy_Response_json"
+open foreign older_json_from_parts(global: Global, value: js, status: js, status_text: js, headers: js) -> slot js = "Legacy_Response_jsonFromParts"
+
+// Fails if something has been thrown.
+fn serialized(realm: Realm, value: js) -> String or fail {
+  let text = stringify(realm, value)
+  if text != realm.vm.nothing { return text }
+  cold
+  if realm.vm.exception == 0 { refuse_value(realm) }
+  fail
+}
+
+trusted static Response.json(value, init) = "Dough_Response_json" else "Legacy_Response_json" {
+  if caller.count < 2 || value is cell.Huge { legacy }
+  let text = serialized(realm, value) else return empty
+  if length_of(text) <= LONGEST {
+    if init is nullish { return new Response.Unsent { native: OK | JSON, text, lines: none } }
+    if parts(realm, init) is there given && response(realm, text, given.status, given.headers, 1) is there made { return made }
+  }
+  cold
+  replace_argument(caller, 0, (as_it_is(realm, text) as value else trap))
+  return older_json(realm, caller)
+}
+
+trusted direct Response.json_from_parts(value, status, status_text, headers) = "Response__jsonFromParts" else "Legacy_Response_jsonFromParts" {
+  if value is cell.Huge { legacy }
+  let text = serialized(realm, value) else return empty
+  if length_of(text) <= LONGEST && status_text is undefined && response(realm, text, status, headers, 1) is there made { return made }
+  cold
+  return older_json_from_parts(realm, (as_it_is(realm, text) as value else trap), status, status_text, headers)
+}
+
+strings status_line {
+  200: "200 OK" 201: "201 Created" 202: "202 Accepted" 203: "203 Non-Authoritative Information" 204: "204 No Content" 206: "206 Partial Content"
+  207: "207 Multi-Status" 208: "208 Already Reported" 226: "226 IM Used" 300: "300 Multiple Choices" 301: "301 Moved Permanently"
+  302: "302 Found" 303: "303 See Other" 305: "305 Use Proxy" 306: "306 Switch Proxy" 307: "307 Temporary Redirect"
+  308: "308 Permanent Redirect" 400: "400 Bad Request" 401: "401 Unauthorized" 402: "402 Payment Required" 403: "403 Forbidden"
+  404: "404 Not Found" 405: "405 Method Not Allowed" 406: "406 Not Acceptable" 407: "407 Proxy Authentication Required"
+  408: "408 Request Timeout" 409: "409 Conflict" 410: "410 Gone" 411: "411 Length Required" 412: "412 Precondition Failed"
+  413: "413 Payload Too Large" 414: "414 URI Too Long" 415: "415 Unsupported Media Type" 416: "416 Range Not Satisfiable"
+  417: "417 Expectation Failed" 418: "418 I'm a Teapot" 421: "421 Misdirected Request" 422: "422 Unprocessable Entity" 423: "423 Locked"
+  424: "424 Failed Dependency" 425: "425 Too Early" 426: "426 Upgrade Required" 428: "428 Precondition Required"
+  429: "429 Too Many Requests" 431: "431 Request Header Fields Too Large" 451: "451 Unavailable For Legal Reasons"
+  500: "500 Internal Server Error" 501: "501 Not Implemented" 502: "502 Bad Gateway" 503: "503 Service Unavailable"
+  504: "504 Gateway Timeout" 505: "505 HTTP Version Not Supported" 506: "506 Variant Also Negotiates" 507: "507 Insufficient Storage"
+  508: "508 Loop Detected" 510: "510 Not Extended" 511: "511 Network Authentication Required"
+}
+
+fn put_text(whole: String) writes or fail {
+  stack later: String[32]
+  var s = whole
+  for step in 0..4096 {
+    match s {
+      Flat flat => put ascii (flat.characters as Latin1).bytes
+      Joined rope => {
+        if third_part(rope) is there third { push(later, third) }
+        push(later, second_part(rope))
+        s = first_part(rope)
+        continue
+      }
+      Cut rope => {
+        let all = ((second_part(rope) as Flat).characters as Latin1).bytes
+        let from = cut_at(rope)
+        if from + rope.length > all.len { fail }
+        put ascii all[from..from + rope.length]
+      }
+    }
+    s = pop(later) else return
+  }
+  fail
+}
+
+proc transcode(text: String, into: mut bytes) -> int in 1...LONGEST or fail ensures result <= into.len {
+  let c = characters_of(text)
+  if c.length * 3 > into.len { fail }
+  let n = if c is Latin1 narrow { utf8_of_latin1(narrow.bytes, into) } else { utf8_of_pairs(pairs_of(c as Wide), into) }
+  if !(n in 1...LONGEST) { fail }
+  return n
+}
+
+// Says if one of the lines names the type.
+fn put_head(response: Response.Unsent) writes -> bool or fail {
+  let status = int((response.native >> 16) & 0x3ff)
+  if status == 200 { put "HTTP/1.1 200 OK\r\n" } else { put "HTTP/1.1 " status_line[status] "\r\n" }
+  if response.lines is some lines {
+    put lines.bytes else fail
+    return lines.typed
+  }
+  if response.native & JSON == 0 { return false }
+  put "Content-Type: application/json;charset=utf-8\r\n"
+  return true
+}
+
+chars magic = "BIMG"
+
+// Says if there is a body.
+fn render(response: Response.Unsent, server: Published, loop: Loop) writes -> bool or fail {
+  if response.text is cell.Text text {
+    let length = length_of(text)
+    if length > LONGEST { fail }
+    if length > 0 {
+      var typed = false
+      if response.native == OK {
+        put "HTTP/1.1 200 OK\r\ncontent-type: text/plain;charset=utf-8\r\nDate: "
+      } else {
+        if (response.native >> 16) & 0x3ff == 204 { fail }
+        typed = put_head(response)
+        if typed { put "Date: " } else { put "content-type: text/plain;charset=utf-8\r\nDate: " }
+      }
+      put date loop.date "\r\nContent-Length: "
+      let number = here
+      prove written.len <= LONGEST_HEAD + 128
+      put decimal length "\r\n\r\n"
+      var start = here
+      put_text(text) else {
+        cold
+        rewind(number)
+        let n = transcode(text, server.spare)
+        put decimal n "\r\n\r\n"
+        start = here
+        put server.spare[..n]
+        if !typed { not_a_picture(since start) }
+        return true
+      }
+      let body = since start
+      if body.len != length { fail }
+      if !typed { not_a_picture(body) }
+      return true
+    }
+  }
+  put_head(response)
+  put "Date: " date loop.date
+  if (response.native >> 16) & 0x3ff == 204 { put "\r\n\r\n" } else { put "\r\nContent-Length: 0\r\n\r\n" }
+  return false
+}
+
+// One without a body can be sent again, but the headers have gone with it.
+fn use_up(realm: Realm, response: Response.Unsent, had_body: bool) {
+  if had_body {
+    become response Sent { native: response.native | 2 }
+  } else {
+    become response Unsent { native: (response.native & 0x3ff0000) | 1, text: response.text, lines: none }
+  }
+}
+
+// The older code names the type of what starts like a picture.
+fn not_a_picture(body: bytes +32) or fail requires body.len >= 1 {
+  if body[0] in magic {
+    let two = body.u16(0)
+    if two == 0x4d42 || two == 0x4949 || two == 0x4d4d || two == 0x4947 { fail }
+  }
+}

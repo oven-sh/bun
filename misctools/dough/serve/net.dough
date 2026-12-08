@@ -1,0 +1,180 @@
+// The event loop and its sockets, as they are laid out today.
+include "<bun-uws/src/App.h>"
+include "<fcntl.h>"
+include "<sys/socket.h>"
+include "<time.h>"
+
+trusted layout Loop = (loop: "us_loop_t", uws: "uWS::LoopData") lives thread ours {
+  count: i32 in -1...1024 = "loop.num_ready_polls"
+  current: i32 = "loop.current_ready_poll"
+  ready: inline Event[1024] = "loop.ready_polls"
+  buffer: Buffer? = "loop.data.recv_buf"
+  swept: word = "loop.data.sweep_time_ms"
+  sweeps: w32 = "loop.data.sweep_tick"
+  sweepers: w32 = "loop.data.sweep_timer_count"
+  sweeping: word = "loop.data.iterator"
+  sweeping_more: word = "loop.data.low_prio_iterator"
+  quic: word = "loop.data.quic_head"
+  vm: fixed Machine = "loop.data.jsc_vm"
+  serves: bool = "loop.data.dough"
+  batch: Batch? = "loop.data.dough_batch"
+  date: bytes[29] +3 = "uws.date"
+  second: word = "uws.dateSecond"
+}
+trusted layout Buffer size 524352 { bytes: mut bytes[524288] +32 spill 32 at 32 }
+trusted layout Event = "epoll_event" {
+  events: w32
+  to: polled = "data.u64"
+  state Readable when events == c"EPOLLIN"
+}
+tagged polled { own: Poll when self -% 1 < 0xffffffffffff }
+
+trusted layout Poll = "us_poll_t" lives tick {
+  descriptor: w32 = "state"
+  state Reading: Socket when descriptor >> 27 == c"POLL_TYPE_SOCKET | POLL_TYPE_POLLING_IN" stays
+  state Connected: Socket when (descriptor >> 27) & c"POLL_TYPE_KIND_MASK" == c"POLL_TYPE_SOCKET" stays
+}
+// The bits from `flags` on that have to be 0, and the kind.
+const CALM: word = c"BITS(us_socket_t, flags.is_paused, flags, 1) | BITS(us_socket_t, flags.is_ipc, flags, 1) | BITS(us_socket_t, flags.is_closed, flags, 1) | BITS(us_socket_t, flags.adopted, flags, 1) | BITS(us_socket_t, flags.last_write_failed, flags, 1) | BITS(us_socket_t, flags.low_prio_state, flags, 3) | BITS(us_socket_t, kind, flags, 255) | BITS(us_socket_t, lingering, flags, 1) | BITS(us_socket_t, send_rejected, flags, 1) | BITS(us_socket_t, read_eof, flags, 1) | BITS(us_socket_t, ssl_close_after_spill, flags, 1) | BITS(us_socket_t, unclassified_send_failures, flags, 255) | BITS(us_socket_t, low_prio_ticks, flags, 255)"
+const OPEN: word = c"BITS(us_socket_t, flags.is_closed, flags, 1) | BITS(us_socket_t, flags.adopted, flags, 1) | BITS(us_socket_t, kind, flags, 255)"
+const HTTP: word = rust"tag bun_uws_sys::SocketKind.UwsHttp" * c"BITS(us_socket_t, kind, flags, 1)"
+trusted layout Socket = "us_socket_t" extends Poll lives tick ours {
+  timeout: w32
+  facts: word at c"OFFSET((us_socket_t), flags)"
+  state Http: Connection when facts & CALM == HTTP stays
+  state Served: Connection when facts & OPEN == HTTP stays
+}
+const PARSER = c"OFFSET((Dough_Connection), http.sawConnectionClose)"
+const NOT_FREE: word = c"uWS::HttpResponseData<false>::HTTP_RESPONSE_PENDING | uWS::HttpResponseData<false>::HTTP_CONNECTION_CLOSE | uWS::HttpResponseData<false>::HTTP_CONNECTION_SCOPED"
+const BUSY: word = c"uWS::HttpResponseData<false>::HTTP_RESPONSE_PENDING | uWS::HttpResponseData<false>::HTTP_SEND_WHEN_COMPLETE"
+const DONE: word = c"uWS::HttpResponseData<false>::HTTP_STATUS_CALLED | uWS::HttpResponseData<false>::HTTP_END_CALLED | uWS::HttpResponseData<false>::HTTP_WROTE_DATE_HEADER | uWS::HttpResponseData<false>::HTTP_FRAMING_DECIDED"
+const BETWEEN: word = 0xffffff | (255 << rust"bun_http1::request::RequestParser.body" * 8)
+const NO_BODY: word = rust"tag bun_http1::request::RequestParser.body.None" << rust"bun_http1::request::RequestParser.body" * 8
+trusted layout Connection = (socket: "us_socket_t", http: "uWS::HttpResponseData<false>") extends Socket lives tick ours {
+  group: fixed Group = "socket.group"
+  unsent: word = "http.buffer.tail"
+  idle: bool = "http.isIdle"
+  parser: word at PARSER
+  partial: word at PARSER + rust"bun_http1::request::RequestParser.partial_head.len"
+  longest_head: fixed u64 at PARSER + rust"bun_http1::request::RequestParser.default_max_head_len"
+  progress: w32 = "http.state"
+  patience: u8 = "http.idleTimeout"
+  paused: w8 = "http.readPauseReasons"
+  parked: w32 = "http.parkedRequestBytes.m_size"
+  on_aborted: word = "http.onAborted"
+  on_timeout: word = "http.onTimeout"
+  state Free when (progress & NOT_FREE | parked | unsent | partial | (parser & BETWEEN ^ NO_BODY) | paused) == 0
+  state Busy when progress == BUSY hidden owes Answer
+  state Waiting when on_aborted == address("Dough_aborted") { user: Request.Parked = "http.userData"; place: Place; tie: Tie }
+  state Done when progress == DONE gives Reply
+  state Lost when on_aborted == 0 { nobody: word = "http.userData" }
+}
+linear Answer
+linear Reply
+fn undisturbed(c: Connection) -> bool { return ((c.progress ^ BUSY) | c.parked | c.unsent | c.paused | (c.facts & CALM ^ HTTP)) == 0 }
+fn descriptor_of(p: Poll) -> int { return int(p.descriptor & 0x7ffffff) }
+
+trusted layout Group = "uWS::HttpContext<false>" ours {
+  server: Published? = "data.dough"
+  waiting: bool = "data.doughWaits"
+  owner: Server? = "data.doughServer"
+  loop: fixed Loop = "group.loop"
+  replay: Replay? until js = "data.doughReplay"
+  next_kind: u8 = "data.nextTag.kind"
+  next_data: word = "data.nextTag.data"
+  patience: u8 = "data.idleTimeout"
+  longest_body: word = "data.maxRequestBodySize"
+  longest_head: word = "data.maxHeaderSize"
+  most_fields: w32 = "data.maxHeadersCount"
+}
+trusted layout App = "uWS::App" {}
+open foreign group_of(app: App) -> Group reads = cpp `app->httpContext.get()`
+open foreign is_strict(group: Group) -> bool reads = cpp `!group->data.onHttp2 && !group->data.flags.useInsecureHTTPParser && !group->data.flags.useLenientTransferEncoding && !group->isNodeHttp()`
+// What dough has answered or is answering came through a server that had been published.
+open primitive owner_of(connection: Connection) -> Published { return object(Published, bits(connection.group.owner)) }
+
+open sys receive(socket: Socket, into: mut bytes) ensures result <= into.len = 45 (descriptor_of(socket), into.address, into.len, c"MSG_DONTWAIT", 0)
+open sys send(socket: Socket, from: bytes, reply: Reply) ensures result <= from.len = 44 (descriptor_of(socket), from.address, from.len, c"MSG_DONTWAIT | MSG_NOSIGNAL", 0)
+
+open foreign dispatch(loop: Loop, index: int) js = "us_internal_dispatch_ready_poll_at"
+open foreign go_on_reading(socket: Socket, result: int) js = "us_internal_dispatch_received"
+open foreign send_later(s: Connection, bytes: bytes) js prompt = cpp `((uWS::AsyncSocket<false>*) s)->write((const char*) bytes.data(), bytes.size()), ((uWS::HttpResponse<false>*) s)->resetTimeout()`
+const NOT_READ = c"INT_MIN"
+
+// ── Timeouts ──
+const NEVER: word = c"LIBUS_NO_TIMEOUT"
+const PERIOD = c"LIBUS_TIMEOUT_GRANULARITY * 1000"
+trusted layout Time = "timespec" lives scope ours { seconds: u64 in 0...0xffffffffff = "tv_sec"; nanoseconds: u64 in 0...999999999 = "tv_nsec" }
+open foreign clock(which: int, into: Time) quiet writes Time.all = "clock_gettime"
+open foreign sweep_anew(loop: Loop) quiet writes Loop.swept = "us_internal_restart_sweep_timer"
+
+// The sweep at which a connection has been silent for too long. It only grows until the next sweep.
+proc timeout_now(server: Published, loop: Loop) -> w32 {
+  var more = 0
+  server.timeout_since = loop.swept
+  if loop.sweeping | loop.sweeping_more != 0 {
+    server.timeout_since = ~0
+    if server.patience != 0 && loop.sweepers != 0 { sweep_anew(loop) }
+  } else if server.patience != 0 && loop.sweepers != 0 {
+    frame now = Time { seconds: 0, nanoseconds: 0 }
+    clock(c"CLOCK_MONOTONIC_COARSE", now)
+    let silent = bits(now.seconds * 1000 + now.nanoseconds / 1000000) -% loop.swept +% c"LIBUS_COARSE_CLOCK_LAG_MS"
+    more = if silent < PERIOD { int(silent) } else { PERIOD }
+  }
+  let least = server.patience * 1000 + PERIOD - 1
+  let sweeps = (least + more) / PERIOD
+  server.unsure = server.patience != 0 && sweeps != (least + PERIOD) / PERIOD
+  server.timeout = if server.patience == 0 { NEVER } else { (loop.sweeps +% sweeps) & 0xffffffff }
+  return server.timeout
+}
+
+// The events that the kernel has reported at once. Among them the clock is read once, behind the last.
+trusted layout Batch lives scope {
+  lent: word holds Connection init 0
+  outer: fixed Batch?
+  alone: fixed bool
+  unsure: list Connection[64]
+  guessed: list w32[64]
+  state Lent: Exchange when lent != 0 stays
+}
+// No timeout may come early.
+proc confirm_timeouts(loop: Loop, batch: Batch) {
+  var last: word = 0
+  for i in 0..64 {
+    let connection = pop(batch.unsure) else break
+    let guessed = pop(batch.guessed) else break
+    if connection.timeout == guessed && connection.facts & CALM == HTTP {
+      let server = owner_of(connection)
+      if server.number != last { timeout_now(server, loop) }
+      last = server.number
+      connection.timeout = server.timeout
+    }
+  }
+}
+fn set_timeout(connection: Connection, server: Published, loop: Loop, batch: Batch) {
+  connection.patience = server.patience
+  if batch.alone || server.timeout_since != loop.swept {
+    connection.timeout = timeout_now(server, loop)
+    return
+  }
+  connection.timeout = server.timeout
+  if server.unsure {
+    push(batch.unsure, connection) else { connection.timeout = timeout_now(server, loop); return }
+    push(batch.guessed, server.timeout) else trap
+  }
+}
+
+// For the tests: what went which way, added up in a file.
+enum Note { SERVED = 0, SERVED_LATER = 1, NOT_LOOKED_AT = 2, NOT_PARSED = 3, TAKEN_FOR_REQUEST = 4, TAKEN_FOR_TICK = 5, TAKEN_FOR_CLOSE = 6, TAKEN_FOR_RESULT = 7, TAKEN_LATE = 8, ABANDONED = 9, MADE_RESPONSE = 10, MADE_HEADERS = 11, SPARE_NOTE = 12, OTHER_SPARE_NOTE = 13, PARSED_URL = 14, SLOW_CALL = 15 }
+trusted layout Counts lives thread size 16 { looked: bool at 0; at: word at 8 }
+global counts: Counts = own "Dough__counts"
+foreign counts_file() -> word reads = cpp `mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, open(getenv("BUN_DOUGH_LOG") ?: "", O_RDWR | O_CLOEXEC), 0)`
+foreign count_up(at: word) -> word reads = cpp `__atomic_fetch_add((uint64_t*) at, 1, __ATOMIC_RELAXED)`
+open primitive count_one(what: int) {
+  caching {
+    if !counts.looked { counts.at = counts_file() }
+    counts.looked = true
+    if counts.at != ~0 { counts.looked = count_up(counts.at +% bits(what) *% 8) != ~0 }
+  }
+}
+proc note(what: int in 0...95) { count_one(what) }

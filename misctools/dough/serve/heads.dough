@@ -1,0 +1,297 @@
+// From what a program gives to `new Response()` to the lines of the head.
+fn is_ordinary(realm: Realm, shape: Shape) -> bool {
+  let above = shape.prototype as value else return false
+  return is_from(shape, realm) && (above is null || above == realm.objects)
+}
+
+// ── `{ status, headers }` ──
+proc learn_init(realm: Realm, object: Object) {
+  let shape = shape_of(object)
+  if !is_ordinary(realm, shape) { return }
+  let all = listing(realm.vm, shape) else return
+  var status = nowhere(all.shape)
+  var headers = nowhere(all.shape)
+  var usable = true
+  for i in 0..all.table.count {
+    let it = property(all, i)
+    if it.name is Symbol { continue }
+    let name = (it.name as Latin1 else return).bytes
+    if name.len > 16 { continue }
+    write realm.tables.scratch {
+      put loose name else return
+      match written {
+        "status" => if inside_of(it) is there at { status = at } else { usable = false }
+        "headers" => if inside_of(it) is there at { headers = at } else { usable = false }
+        "statusText" | "method" => usable = false
+        else => {}
+      }
+    }
+  }
+  keep_init(realm, status, headers, usable)
+}
+
+fn parts(realm: Realm, init: js) -> Parts or fail {
+  let c = init as cell
+  if !is_known(realm, c) {
+    cold
+    learn_init(realm, c as Plain)
+  }
+  return known_parts(realm, c)
+}
+
+// ── The names ──
+strings header_names of "WebCore::HTTPHeaderName" {
+  "Accept" "Accept-Charset" "Accept-Language" "Accept-Encoding" "Accept-Ranges" "Access-Control-Allow-Credentials" "Access-Control-Allow-Headers"
+  "Access-Control-Allow-Methods" "Access-Control-Allow-Origin" "Access-Control-Expose-Headers" "Access-Control-Max-Age" "Access-Control-Request-Headers"
+  "Access-Control-Request-Method" "Age" "Authorization" "Cache-Control" "Connection" "Content-Disposition" "Content-Encoding" "Content-Language"
+  "Content-Length" "Content-Location" "Content-Security-Policy" "Content-Security-Policy-Report-Only" "Content-Type" "Content-Range" "Cookie" "Cookie2"
+  "Cross-Origin-Embedder-Policy" "Cross-Origin-Embedder-Policy-Report-Only" "Cross-Origin-Opener-Policy" "Cross-Origin-Opener-Policy-Report-Only"
+  "Cross-Origin-Resource-Policy" "Date" "DNT" "Default-Style" "ETag" "Expect" "Expires" "Host" "If-Match" "If-Modified-Since" "If-None-Match" "If-Range"
+  "If-Unmodified-Since" "Keep-Alive" "Last-Event-ID" "Last-Modified" "Link" "Location" "Origin" "Ping-From" "Ping-To" "Purpose" "Pragma"
+  "Proxy-Authorization" "Proxy-Connection" "Range" "Referer" "Referrer-Policy" "Refresh" "Report-To" "Sec-Fetch-Dest" "Sec-Fetch-Mode"
+  "Sec-WebSocket-Accept" "Sec-WebSocket-Extensions" "Sec-WebSocket-Key" "Sec-WebSocket-Protocol" "Sec-WebSocket-Version" "Server-Timing"
+  "Service-Worker" "Service-Worker-Allowed" "Service-Worker-Navigation-Preload" "Set-Cookie" "Set-Cookie2" "SourceMap" "Strict-Transport-Security" "TE" "Timing-Allow-Origin"
+  "Trailer" "Transfer-Encoding" "Upgrade" "Upgrade-Insecure-Requests" "User-Agent" "Vary" "Via" "X-Content-Type-Options" "X-DNS-Prefetch-Control"
+  "X-Frame-Options" "X-SourceMap" "X-XSS-Protection" "X-Temp-Tablet" "Icy-MetaInt" "Icy-Metadata"
+}
+const KNOWN = c"WebCore::numHTTPHeaderNames"
+const UNKNOWN = 255
+const SET_COOKIE = c"WebCore::HTTPHeaderName::SetCookie"
+const CONTENT_TYPE = c"WebCore::HTTPHeaderName::ContentType"
+
+// These say how the message is framed, or what becomes of the connection.
+fn is_special(kind: int) -> bool {
+  return match kind {
+    c"WebCore::HTTPHeaderName::Connection" | c"WebCore::HTTPHeaderName::ContentLength" | c"WebCore::HTTPHeaderName::Date" | c"WebCore::HTTPHeaderName::KeepAlive"
+    | c"WebCore::HTTPHeaderName::ProxyConnection" | c"WebCore::HTTPHeaderName::TE" | c"WebCore::HTTPHeaderName::TransferEncoding" | c"WebCore::HTTPHeaderName::Upgrade" => true
+    else => false
+  }
+}
+
+fn same_name(a: bytes +32, b: bytes +32) -> bool {
+  if a.len != b.len { return false }
+  var at = 0
+  while at + 32 < a.len {
+    if differ(folded(a.v32(at)), folded(b.v32(at))) != 0 { return false }
+    at += 32
+  }
+  return low(differ(folded(a.v32(at)), folded(b.v32(at))), a.len - at) == 0
+}
+
+trusted layout Names lives scope {
+  lengths: cache u8[16] in 0...60
+  kinds: cache u8[16]
+  values: cache u8[16] in 0...15
+}
+fn name_in(realm: Realm, names: Names, i: int in 0...15) -> bytes +32 { return realm.tables.scratch[i * 64..i * 64 + names.lengths[i]] }
+
+proc take_name(realm: Realm, names: Names, i: int in 0...15, name: Characters, value: int in 0...15) or fail {
+  if name is Symbol { fail }
+  let text = (name as Latin1).bytes
+  if !(text.len in 1...60) || !only(text, token) || text[0] in digit { fail }
+  write realm.tables.scratch[i * 64..] { put loose text }
+  names.lengths[i] = text.len
+  names.values[i] = value
+  names.kinds[i] = UNKNOWN
+  for k in 0..i { if same_name(name_in(realm, names, i), name_in(realm, names, k)) { fail } }
+  for k in 0..KNOWN { if same_name(name_in(realm, names, i), header_names[k]) { names.kinds[i] = k } }
+  if is_special(names.kinds[i]) { fail }
+}
+
+// Cookies come first, then the names that are known, then the others. The last piece has no value behind it.
+proc lay_out(realm: Realm, plan: Plan, names: Names, count: int in 0...15, json: word) or fail {
+  var typed = false
+  for i in 0..count { if names.kinds[i] == CONTENT_TYPE { typed = true } }
+  var missing = json != 0 && !typed
+  var pieces = 0
+  var length: int in 0...1536 = 0
+  for turn in 0..4 {
+    for i in 0..count + 1 {
+      let kind = names.kinds[i]
+      if turn != (if i == count { 3 } else if kind == SET_COOKIE { 0 } else if kind == UNKNOWN { 2 } else { 1 }) { continue }
+      if pieces > 15 { fail }
+      let piece = plan.pieces[pieces]
+      write piece.text {
+        if pieces > 0 { put "\r\n" }
+        if missing && turn >= 2 {
+          put "Content-Type: application/json;charset=utf-8\r\n"
+          missing = false
+        }
+        if turn == 0 { put "set-cookie" } else if turn == 1 { put header_names[kind] else fail } else if turn == 2 { put name_in(realm, names, i) else fail }
+        if turn < 3 { put ": " else fail }
+        piece.length = written.len
+        piece.value = names.values[i]
+        if length + written.len > 1536 { fail }
+        length += written.len
+      }
+      pieces += 1
+    }
+  }
+  plan.text_length = length
+  plan.typed = typed || json != 0
+  plan.usable = true
+}
+
+proc learn_shape(realm: Realm, object: Object, json: word) {
+  let shape = shape_of(object)
+  if !is_ordinary(realm, shape) || shape.indexing & ELEMENTS != 0 { return }
+  let all = listing(realm.vm, shape) else return
+  let planned = plan_for_shape(realm, all, json) else return
+  frame names = Names { lengths: each i => 0, kinds: each i => 0, values: each i => 0 }
+  for i in 0..planned.count {
+    if i >= all.table.count { return }
+    let it = property(all, i)
+    let value = if it.place < OUTSIDE { it.place } else { planned.count - 1 - (it.place - OUTSIDE) }
+    if it.attributes & HIDDEN != 0 || !(value in 0...15) { return }
+    take_name(realm, names, i, it.name, value) else return
+  }
+  lay_out(realm, planned.plan, names, planned.count, json) else return
+}
+
+fn field_count(fields: bytes) -> int in 0...15 or fail {
+  if fields.len > 15 * size_of(Field) { fail }
+  return fields.len / size_of(Field)
+}
+
+proc learn_record(realm: Realm, record: Compiled_object, json: word) {
+  if (shape_of(record).prototype as value else return) != realm.objects || !is_listed(record) { return }
+  let fields = fields_of(record)
+  let count = field_count(fields) else return
+  let plan = plan_for_record(realm, record, count, json)
+  frame names = Names { lengths: each i => 0, kinds: each i => 0, values: each i => 0 }
+  for i in 0..count { take_name(realm, names, i, field_in(fields, i).name, i) else return }
+  lay_out(realm, plan, names, count, json) else return
+}
+
+// ── The values ──
+fn as_last_time(realm: Realm, now: Shaped) -> Lines or fail {
+  let last = last_lines(realm, now)
+  let before = learned_in(realm)
+  for i in 0..now.inner.count { if now.inner[i] != before[now.kept + 2 + i] { fail } }
+  for i in 0..now.outer.count { if now.outer[i] != before[now.kept + 2 + now.inner.count + i] { fail } }
+  return last
+}
+
+fn value_at(now: Shaped, i: int in 0...15) -> js or fail {
+  if i < now.inner.count { return now.inner[i] }
+  if i - now.inner.count >= now.outer.count { fail }
+  return now.outer[i - now.inner.count]
+}
+
+fn put_line(c: Characters) writes or fail {
+  let start = here
+  put loose (c as Latin1).bytes
+  let field = since start
+  if field.len == 0 || !only(field, content) { fail }
+  if field[0] == ' ' || field[field.len - 1] == ' ' { fail }
+}
+
+// The program can change the object afterwards, so its values are taken now.
+fn written_down(realm: Realm, now: Shaped) -> Lines or fail {
+  let plan = now.plan
+  if !plan.usable { fail }
+  let count = now.inner.count + now.outer.count
+  var length = plan.text_length
+  for i in 0..count {
+    length += characters_of(value_at(now, i) as cell.Text).length
+    if length > LONGEST_RAW { fail }
+  }
+  let page = sheet(realm, length)
+  write page.bytes {
+    for i in 0..count {
+      let piece = plan.pieces[i]
+      put piece.text[..piece.length] else fail
+      put_line((value_at(now, piece.value) as cell.Text.Flat).characters)
+    }
+    let last = plan.pieces[count]
+    put last.text[..last.length] else fail
+    let lines = sealed(page, written, plan.typed)
+    if plan.misses & 15 == 0 { keep_last(realm, now, lines) }
+    plan.misses = (plan.misses +% 1) & 255
+    return lines
+  }
+}
+
+// ── A `Headers` ──
+trusted layout FieldList = "WebCore::FetchHeaders" {
+  facts: u8 = "m_bodyFacts"
+  cookies: word = "m_headers.m_map.m_setCookieHeaders.m_buffer"
+  cookie_count: u32 = "m_headers.m_map.m_setCookieHeaders.m_size"
+  known: word = "m_headers.m_map.m_commonHeaders.m_buffer"
+  known_count: u32 = "m_headers.m_map.m_commonHeaders.m_size"
+  others: word = "m_headers.m_map.m_uncommonHeaders.m_buffer"
+  other_count: u32 = "m_headers.m_map.m_uncommonHeaders.m_size"
+}
+trusted layout Cookie = "WTF::String" { value: Characters? = "m_impl" }
+trusted layout Known = "WebCore::HTTPHeaderMap::CommonHeader" { kind: u8 = "key"; value: Characters? = "value" }
+trusted layout Unknown = "WebCore::HTTPHeaderMap::UncommonHeader" { name: Characters? = "key"; value: Characters? = "value" }
+open primitive cookie_in(list: FieldList, i: int) -> Cookie requires 0 <= i && i < list.cookie_count { return object(Cookie, list.cookies +% bits(i) *% size_of(Cookie)) }
+open primitive known_in(list: FieldList, i: int) -> Known requires 0 <= i && i < list.known_count { return object(Known, list.known +% bits(i) *% size_of(Known)) }
+open primitive other_in(list: FieldList, i: int) -> Unknown requires 0 <= i && i < list.other_count { return object(Unknown, list.others +% bits(i) *% size_of(Unknown)) }
+// None if the program has changed how it is gone through.
+open foreign list_to_copy(headers: js) -> FieldList? gc writes Headers.all = "WebCore__FetchHeaders__castAsInit"
+
+fn lines_of_list(realm: Realm, headers: Cell, json: word) -> Lines or fail {
+  let list = list_to_copy(headers) as some
+  if list.facts != 0 { fail }
+  var typed = false
+  write realm.tables.scratch {
+    for i in 0..list.cookie_count {
+      put "set-cookie: " else fail
+      put_line(cookie_in(list, i).value as some)
+      put "\r\n" else fail
+    }
+    for i in 0..list.known_count {
+      let field = known_in(list, i)
+      if is_special(field.kind) { fail }
+      if field.kind == CONTENT_TYPE { typed = true }
+      put header_names[field.kind] ": " else fail
+      put_line(field.value as some)
+      put "\r\n" else fail
+    }
+    if json != 0 && !typed { put "Content-Type: application/json;charset=utf-8\r\n" else fail }
+    for i in 0..list.other_count {
+      let field = other_in(list, i)
+      put_line(field.name as some)
+      put ": " else fail
+      put_line(field.value as some)
+      put "\r\n" else fail
+    }
+    let all = written
+    if all.len > LONGEST_RAW { fail }
+    let page = sheet(realm, all.len)
+    write page.bytes {
+      put all
+      return sealed(page, written, typed || json != 0)
+    }
+  }
+}
+
+proc new_lines(realm: Realm, headers: Cell, json: word) -> Lines or fail {
+  if headers is Wrapper { return lines_of_list(realm, headers, json) }
+  // With an iterator there, every object is taken for a list.
+  if realm.objects.shape != realm.plain_shape {
+    cold
+    let shape = shape_of(realm.objects)
+    if shape.facts & CHANGES != 0 || has_iterator(realm.vm, realm.objects) { fail }
+    keep_plain(realm, shape)
+  }
+  if headers is Plain object {
+    if !(shaped(realm, object, json) is there) { cold; learn_shape(realm, object, json) }
+    return written_down(realm, shaped(realm, object, json))
+  }
+  let record = headers as Record
+  frame fields = Gathered { values: each i => undefined }
+  if !(gathered(realm, record, fields, json) is there) { cold; learn_record(realm, record, json) }
+  let listed = fields_of(record)
+  for i in 0..field_count(listed) { fields.values[i] = value_of(record, field_in(listed, i)) as value }
+  let now = gathered(realm, record, fields, json)
+  return as_last_time(realm, now) else written_down(realm, now)
+}
+
+fn heading(realm: Realm, headers: js, json: word) -> Lines? or fail {
+  if headers is undefined { return none }
+  let c = headers as cell
+  if c is Plain object && realm.objects.shape == realm.plain_shape && shaped(realm, object, json) is there now && as_last_time(realm, now) is there last { return last }
+  return new_lines(realm, c, json)
+}

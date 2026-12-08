@@ -1,0 +1,36 @@
+// What a Bun.Glob holds.
+layout Glob lives owner shows pattern_of {
+  shape: inline Shape
+  long: pile bytes
+  short: mut bytes[32] // the last says how many
+}
+fn pattern_in(glob: Glob) -> bytes {
+  if glob.long.len > 0 { return glob.long }
+  return glob.short[..int(bits(glob.short[31]) & 31)]
+}
+proc pattern_of(glob: Glob) -> bytes { return pattern_in(glob) }
+fn fill_short(glob: mut Glob, all: v32, size: int in 0...31) {
+  glob.short.v32(0) = first_of(all, size)
+  glob.short[31] = size
+}
+proc glob_new(glob: mut Glob, pattern: bytes) as "Glob::new" makes glob {
+  if pattern.len > 31 {
+    write more(glob.long, pattern.len) { put loose pattern else trap }
+    return
+  }
+  if pattern.len == 0 { return }
+  let all = within_page(pattern) else {
+    cold
+    for i in 0..pattern.len { glob.short[i] = pattern[i] }
+    glob.short[31] = pattern.len
+    return
+  }
+  fill_short(glob, all, pattern.len)
+}
+proc glob_match(glob: Glob, path: bytes) -> u8 as "Glob::matches" gives MatchResult.matches {
+  let plan = kept_in(glob.shape) else {
+    cold
+    return not_yet(pattern_in(glob), path, MATCH, glob.shape)
+  }
+  return decide_on(plan, path, MATCH)
+}

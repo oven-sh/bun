@@ -1,0 +1,397 @@
+// Until all of `Bun.serve` is written in dough, the older code finishes what dough cannot. It reads the request once more, and finds that the handler has been called.
+include "NativePromiseContext.h"
+
+trusted layout Parsed = "uWS::HttpRequest" lives scope {}
+trusted layout Pending rust "crate::webcore::body::PendingValue" size 8 {}
+owned Dispatch = rust "crate::server::request_context::Dispatch<false, $, false>"
+
+within "src/runtime/server/server_body.rs"
+open foreign prepare_request(older: Older, development: bool, parsed: Parsed, s: Connection) -> NativeRequest gives dispatch: Dispatch gc writes Connection.all = rust `NewServer::<false, $>::prepare_js_request_context::<false>(older.as_ctx_ptr(), uws::AnyRequest::H1(parsed.cast()), uws::AnyResponse::TCP(s.cast()), None, None).unwrap()`
+open foreign respond(dispatch: Dispatch, development: bool, parsed: Parsed, cell: js, request: lent NativeRequest, result: js) js = rust `NewServer::<false, $>::handle_request(dispatch.server().as_ctx_ptr(), &DispatchedRequest(bun_jsc::WrapperGuard::from_parts(cell, request.as_non_null())), dispatch, uws::AnyRequest::H1(parsed.cast()), result)`
+open foreign respond_later(dispatch: Dispatch, development: bool, parsed: Parsed, request: lent NativeRequest) gc writes Connection.all = rust `dispatch.to_async(parsed.cast(), &request)`
+within "src/runtime/server/RequestContext.rs"
+open foreign new_reaction(dispatch: lent Dispatch, development: bool, global: Global) -> js gc = rust `dispatch.create_promise_cell(global)`
+open foreign discard(global: Global, value: js) js = rust `RequestContext::<false, false, false>::discard_response_body(global, value)`
+within "src/runtime/webcore/Request.rs"
+open foreign new_signal(global: Global) -> Signal gc = rust `AbortSignal::new(global)`
+open foreign abort(signal: lent Signal, global: Global) gc = rust `signal.signal(global, bun_jsc::CommonAbortReason::ConnectionClosed)`
+open foreign no_body() -> Body quiet = rust `body::hive_alloc(BodyValue::Null)`
+open foreign used_body() -> Body quiet = rust `body::hive_alloc(BodyValue::Used)`
+open foreign lost_body() -> Body quiet = rust `body::hive_alloc(BodyValue::Error(body::ValueError::AbortReason(bun_jsc::CommonAbortReason::ConnectionClosed)))`
+open foreign body_from(bytes: bytes) -> Body quiet = rust `body::hive_alloc(BodyValue::InternalBlob(bytes.to_vec().into()))`
+open foreign new_request(method: bytes, signal: Signal, body: Body) -> NativeRequest quiet = rust `RefPtr::new(Request::init(Method::which(method).unwrap(), AnyRequestContext::NULL, false, Some(signal), body))`
+open foreign set_url(request: lent NativeRequest, url: Text) quiet = rust `request.url.set(BunString::adopt_wtf_impl(url))`
+open foreign set_headers(request: lent NativeRequest, list: List) quiet = rust `request.set_fetch_headers(Some(list))`
+open foreign weigh_request(request: lent NativeRequest) quiet = rust `request.calculate_estimated_byte_size()`
+open foreign name_request(request: lent NativeRequest, cell: js) quiet = rust `bun_jsc::WrapperGuard::from_parts(cell, request.as_non_null()).set_js_ref_weak()`
+open foreign mark_used(request: lent NativeRequest) quiet = rust `*request.body_value_mut() = BodyValue::Used`
+open foreign pending_body(request: lent NativeRequest) -> Pending? reads = rust `if let BodyValue::Locked(it) = request.body_value_mut() { core::ptr::from_mut(it) } else { core::ptr::null_mut() }`
+open foreign want_json(body: mut Pending) quiet = rust `body.action = body::Action::GetJSON`
+open foreign want_text(body: mut Pending) quiet = rust `body.action = body::Action::GetText`
+open foreign promise_to(body: mut Pending, global: Global, promise: js) quiet = rust `body.promise = Some(bun_jsc::Strong::create(promise, global))`
+open foreign start_buffering(body: mut Pending) quiet writes Connection.all = rust `body.on_start_buffering.take().map(|start| start(body.task.unwrap()))`
+within "src/runtime/webcore/Response.rs"
+open foreign new_response(status: int) -> NativeResponse quiet = rust `RefPtr::new(Response { body: JsCell::new(Body::new(BodyValue::Null)), init: JsCell::new(Init { status_code: status as u16, ..Default::default() }), ..Default::default() })`
+open foreign set_text(response: lent NativeResponse, text: Text) quiet = rust `response.body.get().value.set(BodyValue::WTFStringImpl(BunString::adopt_wtf_impl(text).into_wtf().unwrap()))`
+open foreign set_empty(response: lent NativeResponse) quiet = rust `response.body.get().value.set(BodyValue::Empty)`
+open foreign set_used(response: lent NativeResponse) quiet = rust `response.body.get().value.set(BodyValue::Used)`
+open foreign forget_type(response: lent NativeResponse) quiet = rust `response.body.get().value.with_mut(|value| value.to_blob_if_possible())`
+open foreign set_lines(response: lent NativeResponse, list: List) quiet = rust `response.set_init_headers(Some(list))`
+open foreign weigh_response(response: lent NativeResponse) quiet = rust `response.calculate_estimated_byte_size()`
+open foreign name_response(response: lent NativeResponse, cell: js) quiet = rust `bun_jsc::WrapperGuard::from_parts(cell, response.as_non_null()).set_js_ref_weak()`
+within anything
+open foreign new_list() -> List quiet = cpp `WebCore::FetchHeaders::create()`
+open foreign share_list(list: lent List) -> List quiet = cpp `list`
+open foreign add_field(list: lent List, name: bytes, value: bytes) quiet = cpp `list.m_headers.willChange().add(String(byteCast<Latin1Character>(name)), String(byteCast<Latin1Character>(value)))`
+open foreign report_request(vm: Machine, cell: Request.Made) gc = cpp `vm->heap.reportExtraMemoryAllocated(cell, cell->extraMemorySize(cell->m_wrapped))`
+open foreign report_response(vm: Machine, cell: Response.Built) gc = cpp `vm->heap.reportExtraMemoryAllocated(cell, cell->extraMemorySize(cell->m_wrapped))`
+open foreign report_headers(cell: Headers.Listed) gc writes Headers.cost = cpp `cell->computeMemoryCost()`
+open foreign is_for_development(reaction: js) -> bool reads = cpp `uncheckedDowncast<Bun::NativePromiseContext>(reaction)->tag() == Bun::NativePromiseContext::Tag::DebugHTTPServerRequestContext`
+open foreign older_kept(global: Global, caller: CallFrame) -> slot js = "Bun__HTTPRequestContext__onResolve"
+open foreign older_broken(global: Global, caller: CallFrame) -> slot js = "Bun__HTTPRequestContext__onReject"
+open foreign older_kept_in_development(global: Global, caller: CallFrame) -> slot js = "Bun__HTTPRequestContextDebug__onResolve"
+open foreign older_broken_in_development(global: Global, caller: CallFrame) -> slot js = "Bun__HTTPRequestContextDebug__onReject"
+open foreign as_if_read(socket: Socket, bytes: bytes) hushed = "us_dispatch_data"
+
+// ── The native halves ──
+fn add_lines(list: lent List) reads {
+  loop {
+    let name = take token
+    if name.len == 0 { return }
+    eat ":" else trap
+    while eat blank {}
+    let line = take before_return
+    var n = line.len
+    while n > 0 && line[n - 1] in blank { n -= 1 }
+    add_field(list, name, line[..n])
+    eat "\r\n" else trap
+  }
+}
+
+proc list_from(message: Message) -> List {
+  let list = new_list()
+  read message.rest {
+    skip before_return
+    eat "\r\n" else trap
+    add_lines(list)
+  }
+  return list
+}
+
+event make_headers(headers: Headers) = "Dough__makeHeaders" {
+  let unmade = headers as Unmade else return
+  if COUNTING { note(MADE_HEADERS) }
+  let vm = realm_of(headers).vm
+  let before = hush(vm)
+  report_headers(become unmade Listed { list: list_from(unmade.raw.message), nothing: 0 })
+  speak(vm, before)
+}
+
+event make_response(response: Response) -> word = "Dough__makeResponse" {
+  if COUNTING { note(MADE_RESPONSE) }
+  let realm = realm_of(response)
+  let before = hush(realm.vm)
+  let native = new_response(int((response.native >> 16) & 0x3ff))
+  if response is Unsent unsent {
+    let json = unsent.native & JSON != 0
+    if unsent.text is cell.Text text {
+      let c = characters_of(text) else trap
+      if c.length == 0 { set_empty(native) } else { set_text(native, share(c)) }
+      if json { forget_type(native) }
+    }
+    if unsent.lines is some lines {
+      if lines.length > 0 {
+        let list = new_list()
+        read lines.bytes { add_lines(list) }
+        set_lines(native, list)
+      }
+    } else if json {
+      let list = new_list()
+      add_field(list, "Content-Type", "application/json;charset=utf-8")
+      set_lines(native, list)
+    }
+  } else {
+    if !(response is Sent) { trap }
+    set_used(native)
+  }
+  weigh_response(native)
+  name_response(native, response)
+  report_response(realm.vm, become response Built { built: native, stream: empty, transform: empty })
+  speak(realm.vm, before)
+  return response.native
+}
+
+// What the handler has seen stays what it was.
+proc fit_out(realm: Realm, request: Request, native: lent NativeRequest) {
+  if request.url is value.cell.Text url { set_url(native, share((characters_of(url) else trap))) }
+  if request.headers is value seen {
+    let headers = seen as headers_of else trap
+    make_headers(headers)
+    set_headers(native, share_list((headers as Listed else trap).list))
+  }
+  if is_routed(request) is there routed {
+    if routed.params is empty { routed.params = empty_object(realm) }
+  } else {
+    name_request(native, request)
+  }
+  weigh_request(native)
+}
+
+fn too_late(realm: Realm, facts: word, body: Body, aborted: bool) -> NativeRequest {
+  with realm.host.context = root_context(realm.host) {
+    let signal = new_signal(realm)
+    if aborted { abort(signal, realm) }
+    return new_request(text_of_method(int((facts >> 8) & 7)), signal, body)
+  }
+}
+
+fn make_over(realm: Realm, request: Request.Over) {
+  let facts = request.native
+  let native = too_late(realm, facts, if facts & BODY == 0 { no_body() } else if facts & BODY == WAITS { lost_body() } else { used_body() }, false)
+  fit_out(realm, request, native)
+  report_request(realm.vm, become (request as Over else trap) Made { made: native, reaction: empty })
+}
+
+fn make_after(realm: Realm, request: Request.After) {
+  let message = request.raw.message
+  let facts = message.facts
+  let native = too_late(realm, facts, if facts & BODY == 0 { no_body() } else if facts & BODY == WAITS { body_from(body_of(message)) } else { used_body() }, request.native == ABORTED)
+  if request.url is empty { request.url = parsed_url(realm, message) }
+  if request.headers is empty { set_headers(native, list_from(message)) }
+  fit_out(realm, request, native)
+  report_request(realm.vm, become request Made { made: native, reaction: empty })
+}
+
+event make_request(request: Request) -> word = "Dough__makeRequest" {
+  match request {
+    Live live => take_over(exchange_of(live), TAKEN_FOR_REQUEST)
+    Parked parked => take_parked(parked)
+    else => {
+      let realm = realm_of(request)
+      let before = hush(realm.vm)
+      if request is Over over { make_over(realm, over) } else if request is After after { make_after(realm, after) }
+      speak(realm.vm, before)
+    }
+  }
+  return (request as Made else trap).native
+}
+
+// ── Reading once more ──
+trusted layout Replay lives scope {
+  kind: u8 init 0
+  state Over when kind == 0
+  state Early when kind == 1 { exchange: Exchange; waits: bool; handover: Handover }
+  state Late when kind == 2 { request: Request.Parked; tie: Tie }
+}
+open primitive asked_in(replay: Replay.Early) -> Request.Live { return assumed(replay.exchange.request, Live) }
+open primitive written_off(exchange: Exchange.Theirs, answer: Answer, lease: Lease) { settle(answer); settle(lease) }
+
+// Returns what has been said of the connection since the request came.
+open primitive rewind_connection(connection: Connection) -> word {
+  let marks = connection.progress & ~BUSY
+  connection.progress = DONE
+  connection.idle = true
+  return marks
+}
+open primitive mark(connection: Connection, marks: any word) { connection.progress = connection.progress | marks }
+
+// The older code starts below the frame that has called the handler, where it goes on when the handler has returned.
+trusted layout Canary size 8 { value: word at 0 }
+open primitive begin(exchange: Exchange.Theirs, connection: Connection, length: int) {
+  let start = exchange.paused
+  start.stack = exchange.spare
+  start.next = address("Dough_begin")
+  start.frame = 0
+  start.code = address("us_internal_dispatch_received")
+  start.first = bits(connection)
+  start.second = bits(length)
+  start.then = bits(exchange.owner)
+  exchange.owner.next = address("Dough_trap")
+  let lowest = exchange.spare -% SPARE
+  let watched = if COUNTING { SPARE / 8 } else { 32 }
+  for i in 0..watched { object(Canary, lowest +% bits(i) *% 8).value = lowest }
+  swap_in_silence(exchange.deep, start, 0)
+  for i in 0..watched {
+    if object(Canary, lowest +% bits(i) *% 8).value != lowest {
+      if i < 32 { trap }
+      note(32 + min(63, (SPARE - i * 8) >> 9))
+      break
+    }
+  }
+}
+open primitive pause(exchange: Exchange) -> js { return tagged(js, swap(exchange.paused, exchange.deep, 0)) }
+open primitive resume(exchange: Exchange.Theirs, result: js) -> Finished {
+  let_go(exchange)
+  swap(exchange.owner, exchange.paused, bits(result))
+  return owing(Finished, exchange)
+}
+
+proc read_again(exchange: Exchange.Theirs, waits: bool, handover: Handover) {
+  let connection = connection_in(exchange)
+  let group = connection.group
+  let realm = owner_of(connection).realm
+  let vm = realm.vm
+  let marks = rewind_connection(connection)
+  let before = hush(vm)
+  frame replay = Replay {}
+  become (replay as Over else trap) Early { kind: 1, exchange, waits, handover }
+  with group.replay = replay, group.longest_body = ~0, realm.feeding = exchange, vm.stack_top = exchange.spare {
+    begin(exchange, connection, text_of_method(int((exchange.message.facts >> 8) & 7)).len + 1 + exchange.message.rest.len)
+  }
+  if replay is Early { trap }
+  mark(connection, marks)
+  speak(vm, before)
+}
+
+proc take_over(exchange: Exchange, why: Note) {
+  if exchange is Ours ours {
+    if COUNTING { note(why) }
+    read_again(become ours Theirs { turn: 3 }, false, handover)
+  } else if exchange is Expecting expecting {
+    if COUNTING { note(why) }
+    let theirs = become expecting Theirs { turn: 3 }
+    written_off(theirs, answer, lease)
+    read_again(theirs, true, handover)
+  }
+}
+
+open primitive from_the_start(raw: Raw) -> bytes {
+  let method = text_of_method(int((raw.message.facts >> 8) & 7))
+  raw.method = (method.u64(0) | (bits(' ') << (method.len * 8))) << ((7 - method.len) * 8)
+  return region_of(raw, bits(raw) +% (RAW - 1 - method.len), method.len + 1 + raw.message.rest.len)
+}
+
+// The handler has returned long ago, so nothing has to be left standing. A body that has been read is made up.
+proc take_parked(request: Request.Parked) {
+  if COUNTING { note(TAKEN_LATE) }
+  let waiting = connection_of(request)
+  let server = owner_of(waiting)
+  let realm = server.realm
+  let group = waiting.group
+  let raw = request.raw
+  let timeout = waiting.timeout
+  let patience = waiting.patience
+  let used = raw.message.facts & BODY == USED
+  let missing = raw.message.head_length + raw.body_length - raw.message.rest.len
+  let connection = become waiting Lost { on_aborted: 0, on_timeout: 0, nobody: 0 }
+  leave_place(realm, server, raw, place)
+  let marks = rewind_connection(connection)
+  let before = hush(realm.vm)
+  frame replay = Replay {}
+  become (replay as Over else trap) Late { kind: 2, request, tie }
+  let socket = socket_of(connection)
+  with group.replay = replay, group.longest_body = ~0, realm.host.entered += 1 {
+    as_if_read(socket, from_the_start(raw))
+    for i in 0..4 { if missing > i * 16384 { as_if_read(socket, realm.tables.zeros[..min(missing - i * 16384, 16384)]) } }
+  }
+  if replay is Late { trap }
+  if used { mark_used((anyone(request) as Made else trap).made) }
+  socket.timeout = timeout
+  socket.patience = patience
+  mark(socket, marks)
+  speak(realm.vm, before)
+}
+fn socket_of(connection: Connection) -> Connection { return connection }
+fn anyone(request: Request) -> Request { return request }
+
+// Where the older code would look for the route.
+event replayed(connection: Connection, parsed: Parsed) = "Dough_replayed" {
+  let server = owner_of(connection)
+  let realm = server.realm
+  let development = server.development
+  let replay = connection.group.replay else trap
+  let native = prepare_request(server.older, development, parsed, connection)
+  if replay is Late late {
+    let parked = late.request
+    become late Over { kind: 0 }
+    fit_out(realm, parked, native)
+    let taken = become parked Made { made: native, reaction: new_reaction(dispatch, development, realm), tie }
+    report_request(realm.vm, taken)
+    respond_later(dispatch, development, parsed, taken.made)
+    return
+  }
+  let early = replay as Early else trap
+  let exchange = early.exchange
+  let waits = early.waits
+  let live = asked_in(early)
+  become early Over { kind: 0 }
+  fit_out(realm, live, native)
+  if waits {
+    let waited = become live Made { made: native, reaction: new_reaction(dispatch, development, realm), handover }
+    report_request(realm.vm, waited)
+    respond_later(dispatch, development, parsed, waited.made)
+    return
+  }
+  if exchange.message.facts & BODY == ASKED {
+    let body = pending_body(native) else trap
+    if exchange.message.facts & AS_JSON != 0 { want_json(body) } else { want_text(body) }
+    promise_to(body, realm, exchange.reader)
+    start_buffering(body)
+  }
+  let request = become live Made { made: native, reaction: empty, handover }
+  report_request(realm.vm, request)
+  let context = server.context
+  let result = pause(exchange)
+  with realm.host.entered += 1, realm.host.context = context { respond(dispatch, development, parsed, request, request.made, result) }
+}
+
+// Where the older code has handed the body to what waits for it.
+event delivered(global: Global) = "Dough_delivered" {
+  let exchange = (global as Ready else return).feeding else return
+  mark_used((exchange.request as Made else trap).made)
+  pause(exchange)
+}
+
+// ── What the older code is about to do ──
+event closing(loop: Loop, socket: Socket) = "Dough_closing" {
+  let connection = socket as Served else return
+  if connection is Waiting waiting {
+    abandon(waiting, waiting.user)
+  } else if loop.batch is Lent exchange && connection_in(exchange) == connection {
+    take_over(exchange, TAKEN_FOR_CLOSE)
+  }
+}
+
+event ticking(loop: Loop) = "Dough_ticking" {
+  let batch = loop.batch else return
+  confirm_timeouts(loop, batch)
+  if batch is Lent exchange { take_over(exchange, TAKEN_FOR_TICK) }
+}
+
+// The requests that the older server has not counted.
+event untaken(app: App, owner: Server) -> int = "Dough__untaken" {
+  let group = group_of(app)
+  var count: u32 = int((owner as Open else return 0).parked)
+  var inner = group.loop.batch
+  for depth in 0..4096 {
+    let batch = inner else break
+    if batch is Lent exchange && !(exchange is Theirs) && connection_in(exchange).group == group { count = min(count + 1, 0xffffffff) }
+    inner = batch.outer
+  }
+  return count
+}
+
+// ── What becomes of the promise of a handler ──
+fn pass_on(caller: CallFrame, request: Request) -> js or fail {
+  if request is Live live { take_over(exchange_of(live), TAKEN_FOR_RESULT) } else if request is Parked parked { take_parked(parked) }
+  let made = request as Made
+  let reaction = made.reaction as value
+  made.reaction = empty
+  if caller.count < 3 { trap }
+  replace_argument(caller, 1, reaction)
+  return reaction
+}
+
+trusted static Handler.kept_for_older(value, context) = "Dough_keptForOlder" {
+  let reaction = pass_on(caller, known_request(context)) else {
+    discard(realm, value)
+    return undefined
+  }
+  return if is_for_development(reaction) { older_kept_in_development(realm, caller) } else { older_kept(realm, caller) }
+}
+
+trusted static Handler.broken(reason, context) ends Request.Parked on broken = "Dough_broken" else "Dough_brokenForOlder" { legacy }
+trusted static Handler.broken_for_older(reason, context) = "Dough_brokenForOlder" {
+  let reaction = pass_on(caller, known_request(context)) else return undefined
+  return if is_for_development(reaction) { older_broken_in_development(realm, caller) } else { older_broken(realm, caller) }
+}

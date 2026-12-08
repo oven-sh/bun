@@ -1,0 +1,494 @@
+// What is called from outside. The answer has a bit for "matches" and one for "negated".
+fn answer(plan: Plan, yes: bool) -> u8 { return pick(yes, plan.yes, plan.no) }
+
+// If a segment that starts with an index from `from` to `to` is closed.
+fn has_closed_start(path: bytes lead 64, from: int, to: int, dots: Dots) -> bool requires 0 <= from && to < path.len {
+  let second = max(from, 1)
+  var end = to + 1
+  while end > second {
+    var starts = bytes_alike(path.v32(end - 33), splat('/', 32))
+    if WINDOWS { starts = either(starts, bytes_alike(path.v32(end - 33), splat('\\', 32))) }
+    let unused = max(32 - (end - second), 0)
+    var found = highs(both(starts, bytes_alike(path.v32(end - 32), splat('.', 32)))) >> unused
+    while found != 0 {
+      let index = end - 32 + unused + ctz(found)
+      if is_closed_at(path, index, dots) { return true }
+      found = found & (found -% 1)
+    }
+    end -= 32
+  }
+  return false
+}
+fn has_closed_segment(path: bytes lead 64, dots: Dots) -> bool { return is_closed_at(path, 0, dots) || has_closed_start(path, 0, path.len - 1, dots) }
+
+// The places in front of the alternatives that the path ends with.
+fn endings(plan: Plan, path: bytes lead 64, end: int, left: int) -> word requires 0 <= left && left <= end && end <= path.len {
+  let steps = plan.steps
+  let last = last_eight(path, end)
+  var here = bits(0)
+  for i in plan.from..steps.count { here |= chosen(steps[i], last, 0, min(left, 63)) }
+  return here
+}
+fn from_the_end(plan: Plan, path: bytes lead 64, dots: Dots, all: bool) -> int in 0...3 {
+  let end = path.len - plan.tail_size
+  if end < 0 { return NO }
+  return thoroughly(plan, path, dots, plan.count, 1, end, all)
+}
+proc with_all(plan: Plan, dots: Dots, path: bytes lead 64) -> int in 0...3 { return from_the_end(plan, path, dots, true) }
+
+// `result` is what holds if dots are like other characters and nothing is missed.
+proc conclude_with(plan: Plan, so_far: int in 0...3, path: bytes lead 64, dots: Dots) -> u8 {
+  var result = so_far
+  let closed = dots != MATCH && has_closed_segment(path, dots)
+  if closed { result = with_all(plan, dots, path) } else if result == HARDER { result = with_all(plan, MATCH, path) }
+  if result == NO { return plan.no }
+  if plan.doubt == NONE || (plan.doubt == IF_TAKEN && result == YES && !closed) { return plan.yes }
+  let missed = as_ever(plan, path, MATCH)
+  if missed == YES && closed { return answer(plan, as_ever(plan, path, dots) != NO) }
+  return answer(plan, missed != NO)
+}
+fn conclude(plan: Plan, path: bytes lead 64, dots: Dots, result: int in 0...3) -> u8 {
+  if result == NO && (dots == MATCH || !plan.has_not) { return plan.no }
+  if result == YES && dots == MATCH && plan.doubt != EVERY_TIME { return plan.yes }
+  return conclude_with(plan, result, path, dots)
+}
+proc in_blocks(plan: Plan, dots: Dots, path: bytes lead 64) -> u8 {
+  if plan.goes_back { return conclude_with(plan, HARDER, path, dots) }
+  return conclude(plan, path, dots, from_the_end(plan, path, MATCH, false))
+}
+fn conclude_from(plan: Plan, path: bytes lead 64, dots: Dots, outcome: Outcome, left: int) -> u8 requires 0 <= left {
+  if outcome.result == LONGER { return in_blocks(plan, dots, path) }
+  if outcome.result == HARDER { return conclude_with(plan, HARDER, path, dots) }
+  if outcome.result == NO && (left > 63 || !has(outcome.places, left)) { return conclude(plan, path, dots, NO) }
+  if outcome.taken != 0 { return conclude_with(plan, PERHAPS, path, dots) }
+  return conclude(plan, path, dots, YES)
+}
+
+proc by_steps(plan: Plan, rest: int, path: bytes lead 64, dots: Dots, start: word) -> u8 requires 0 <= rest && rest <= path.len - plan.tail_size {
+  let steps = plan.steps
+  var end = path.len - plan.tail_size
+  var left = rest
+  var at = min(plan.from, steps.count)
+  var here = start
+  var taken = bits(0)
+  if plan.dense < at {
+    let few = quickly(steps, at, plan.dense, path, end, left, here, taken, false, 0)
+    if few.result != NO || plan.dense <= plan.floor || few.places == 0 { return conclude_from(plan, path, dots, few, left) }
+    // What is behind the first place plays no part any more.
+    let behind = ctz(few.places)
+    if behind > left { return plan.no }
+    end -= behind
+    left -= behind
+    here = few.places >> behind
+    at = max(min(few.at, steps.count), 0)
+    taken = few.taken
+  }
+  if left < 32 { return conclude_from(plan, path, dots, quickly(steps, at, plan.floor, path, end, left, here, taken, plan.by_letter, 32), left) }
+  if left > 63 && !plan.local { return in_blocks(plan, dots, path) }
+  return conclude_from(plan, path, dots, quickly(steps, at, plan.floor, path, end, left, here, taken, plan.by_letter, 64), left)
+}
+
+fn has_separator(path: bytes lead 64, end: int, size: int) -> bool requires 0 <= size && size <= end && end <= path.len {
+  var at = end
+  var left = size
+  loop {
+    let v = path.v32(at - 32)
+    var found = alike(v, splat('/', 32))
+    if WINDOWS { found |= alike(v, splat('\\', 32)) }
+    if left <= 32 { return (found >> (32 - left)) != 0 }
+    if found != 0 { return true }
+    at -= 32
+    left -= 32
+  }
+}
+
+proc has_separator_from(text: bytes lead 64, from: int in 0...4294967295) -> bool { return from < text.len && has_separator(text, text.len, text.len - from) }
+
+// Wildcards take all from the literal start to the index `to`.
+proc unless_closed(plan: Plan, to: int, path: bytes lead 64, dots: Dots) -> u8 requires to <= path.len {
+  let first = min(plan.first, path.len)
+  return answer(plan, !is_closed_at(path, first, dots) && !has_closed_start(path, first, min(to, path.len - 1), dots))
+}
+
+// With `whole`, a name has to start there.
+fn has_needle(plan: Plan, left: int, path: bytes lead 64, whole: bool) -> bool requires 0 <= left && left <= path.len {
+  if plan.needle >= plan.steps.count { trap }
+  let step = plan.steps[plan.needle]
+  let size = max(step.size, 1)
+  let first = path.len - left
+  var at = path.len
+  while at - first >= size {
+    let early = max(first + size + 31 - at, 0)
+    var ends = (alike(path.v32(at - 32), splat(step.last, 32)) & alike(path.v32(at - 31 - size), splat(step.first, 32))) >> early
+    while ends != 0 {
+      let behind = min(at - 31 + early + ctz(ends), path.len)
+      let there = ends_with(path, behind, step)
+      if there && (!whole || behind - size == first || separates(path.u8(behind - size - 1))) { return true }
+      ends = ends & (ends -% 1)
+    }
+    at -= 32
+  }
+  return false
+}
+proc with_needle(plan: Plan, left: int, path: bytes lead 64, dots: Dots) -> u8 requires 0 <= left && left <= path.len - plan.tail_size {
+  if !has_needle(plan, left, path, plan.how == INSIDE) { return plan.no }
+  if plan.how == INSIDE && dots == MATCH { return plan.yes }
+  if plan.single && has_separator(path, path.len, left) { return plan.no }
+  return by_steps(plan, left, path, dots, 1)
+}
+
+// The literal start and the literal end are there, with `left` bytes between them.
+proc between(plan: Plan, left: int, path: bytes lead 64, dots: Dots) -> u8 requires 0 <= left && left <= path.len - plan.tail_size {
+  let end = path.len - plan.tail_size
+  var to = end
+  match plan.how {
+    EXACT => return answer(plan, left == 0)
+    ALWAYS => {}
+    ONE_NAME => if has_separator(path, end, left) { return plan.no }
+    AFTER_SLASH => {
+      if left == 0 { return plan.yes }
+      if !separates(path[end - 1]) { return plan.no }
+      to = end - 1
+    }
+    NO_SLASH => if left == 0 || separates(path[end - 1]) { return plan.no }
+    STEPS => {
+      if plan.single && has_separator(path, end, left) { return plan.no }
+      return by_steps(plan, left, path, dots, 1)
+    }
+    ONE_OF => {
+      if left > LONGEST { return plan.no }
+      let last = path.v32(end - 32)
+      let steps = plan.steps
+      for i in plan.floor..steps.count { if steps[i].size == left && (differ(last, steps[i].all) >> (32 - left)) == 0 { return plan.yes } }
+      return plan.no
+    }
+    INSIDE | NEEDLE_STEPS => return with_needle(plan, left, path, dots)
+    TAILS_STEPS => {
+      let tails = plan.tails.v32(0)
+      if highs(lanes_alike(smaller(unlike(last_eight(path, end), tails), tails), splat(0, 32))) == 0 { return plan.no }
+      if plan.single && has_separator(path, end, left) { return plan.no }
+      return by_steps(plan, left, path, dots, 1)
+    }
+    THOROUGH => {
+      if plan.single && has_separator(path, end, left) { return plan.no }
+      return conclude_with(plan, HARDER, path, dots)
+    }
+    ENDS_ALWAYS => {
+      let here = endings(plan, path, end, left)
+      if here == 0 { return plan.no }
+      to = end - 63 + clz(here)
+    }
+    ENDS_ONE_NAME => if has_separator(path, end, left) || endings(plan, path, end, left) == 0 { return plan.no }
+    ENDS_STEPS => {
+      let here = endings(plan, path, end, left)
+      if here == 0 { return plan.no }
+      return by_steps(plan, left, path, dots, here)
+    }
+  }
+  if dots == MATCH { return plan.yes }
+  return unless_closed(plan, to, path, dots)
+}
+proc with_front(plan: Plan, left: int, path: bytes lead 64, dots: Dots) -> u8 requires 0 <= left && left <= path.len - plan.tail_size {
+  let steps = plan.steps
+  var at = plan.known
+  for i in 0..min(plan.fronts, steps.count) {
+    let step = steps[i]
+    at += step.size
+    if at > path.len { return plan.no }
+    if !ends_with(path, at, step) { return plan.no }
+  }
+  return between(plan, left, path, dots)
+}
+fn has_other_ends(plan: Plan, path: bytes lead 8) -> bool requires plan.first <= path.len {
+  return (((path.u64(path.len - 8) ^ plan.tail) & plan.tail_mask) | ((path.u64(plan.first - 8) ^ plan.front) & plan.front_mask)) != 0
+}
+fn decide(plan: Plan, path: bytes lead 64, dots: Dots) -> u8 requires plan.first <= path.len - plan.tail_size {
+  let left = path.len - plan.tail_size - plan.first
+  if plan.fronts != 0 { return with_front(plan, left, path, dots) }
+  return between(plan, left, path, dots)
+}
+proc decide_on_copy(plan: Plan, dots: Dots, path: bytes) -> u8 {
+  if path.len - plan.tail_size < plan.first { return plan.no }
+  if path.len >= 8 {
+    let from = max(plan.first - 8, 0)
+    let front = path.u64(from) << ((from + 8 - plan.first) * 8 & 63)
+    if (((path.u64(path.len - 8) ^ plan.tail) & plan.tail_mask) | ((front ^ plan.front) & plan.front_mask)) != 0 { return plan.no }
+  }
+  scratch copy: zeroed bytes[path.len + 64] +32 spill 32 frame 512 {
+    let moved = behind(copy, 64)
+    write moved { put loose path else return plan.no }
+    if has_other_ends(plan, moved) { return plan.no }
+    return decide(plan, moved, dots)
+  }
+}
+fn decide_on(plan: Plan, path: bytes, dots: Dots) -> u8 {
+  if path.len < plan.least {
+    if path.len != 0 { return plan.no }
+    cold
+    return decide_on_copy(plan, dots, path)
+  }
+  let near = with_lead(path, 8) else {
+    cold
+    return decide_on_copy(plan, dots, path)
+  }
+  if has_other_ends(plan, near) { return plan.no }
+  let led = with_lead(path, 64) else {
+    cold
+    return decide_on_copy(plan, dots, path)
+  }
+  return decide(plan, led, dots)
+}
+
+proc by_new_plan(plan: Plan, dots: Dots, path: bytes) -> u8 { return decide_on(plan, path, dots) }
+
+// ── A pattern that is asked often keeps its plan ──
+trusted layout Shape lives owner size 16 ends release {
+  kept: hidden once word at 0
+  asked: shared u8 at 8
+}
+foreign publish(shape: Shape, plan: word) -> word quiet = "Dough_publish"
+open primitive kept_in(shape: Shape) -> Plan or fail {
+  let at = shape.kept
+  if at == 0 { fail }
+  return object(Plan, at, shape)
+}
+open primitive keep(shape: Shape, plan: Plan) {
+  let head = (size_of(Plan) + 31) & 0xffe0
+  let steps = plan.steps.count * size_of(Step)
+  let at = take_memory(head + steps + plan.text.len + 32, false)
+  write bytes_at(32, at, head + steps + plan.text.len) {
+    put tidy bytes_at(0, bits(plan), size_of(Plan)) else trap
+    rewind(put_so_far + (head - size_of(Plan)))
+    put tidy bytes_at(0, bits(plan.steps), steps) tidy plan.text else trap
+  }
+  let kept = changing(Plan, at)
+  kept.steps = rows_at(Step, at +% head, plan.steps.count)
+  kept.text = bytes_at(0, at +% head +% bits(steps), plan.text.len)
+  if publish(shape, at) != 0 { give_memory(at) }
+}
+proc keep_for(shape: Shape, plan: Plan) { keep(shape, plan) }
+primitive release(shape: Shape) {
+  if shape.kept != 0 { give_memory(shape.kept) }
+}
+
+// If the pattern ends with up to four alternatives that end with literals.
+proc note_tails(plan: mut Plan) {
+  let steps = plan.steps
+  let top = steps.count - 1
+  if top < 1 || steps[top].kind != CLOSE || steps[top].flags != 0 { return }
+  let open = steps[top].link
+  if steps[open].kind != OPEN { return }
+  var lane = 0
+  for i in open + 1..steps.count {
+    if (steps[i].kind == OTHER || steps[i].kind == CLOSE) && steps[i].link == open {
+      let last = steps[i - 1]
+      if lane == 4 || !(last.kind in 1...2) { return }
+      for k in lane..4 { plan.tails.u64(k * 8) = last.c & mask_for(min(last.size, 8)) }
+      lane += 1
+    }
+  }
+  plan.how = TAILS_STEPS
+}
+
+// Where the alternative ends that starts at `from`, or with `all` its group.
+fn end_of_choice(glob: bytes, from: int, all: bool) -> int requires 0 <= from {
+  var depth = 0
+  for at in from..glob.len {
+    prove depth <= at
+    if glob[at] == '{' { depth += 1 }
+    if depth == 0 && (glob[at] == '}' || (glob[at] == ',' && !all)) { return at }
+    if glob[at] == '}' { depth -= 1 }
+  }
+  return glob.len
+}
+// Braces in braces with nothing but literals stand for a few texts. These are kept in their place.
+proc keep_spelled(shape: Shape, plan: Plan) or fail {
+  let old = plan.steps
+  if plan.fronts > 8 || plan.fronts > old.count || plan.text.len < plan.tail_size || contains(plan.text, '\\') || contains(plan.text, '(') { fail }
+  for i in 0..old.count { if !(old[i].kind in 1...2 || old[i].kind in 8...10 || old[i].kind == SOME || old[i].kind == MORE) { fail } }
+  let glob = plan.text[..plan.text.len - plan.tail_size]
+  scratch space: Step[24] frame 24 {
+    scratch room: zeroed bytes[96] +32 spill 32 frame 96 {
+      let text = behind(room, 64)
+      var steps = none_in(space)
+      for i in 0..plan.fronts { add(steps, space, Step { all: old[i].all, kind: old[i].kind, size: old[i].size, shift: old[i].shift, link: 0 }) }
+      // Where the alternative starts that has been taken, how long the text was and how deep the group is.
+      stack taken: word[32]
+      var at = plan.first
+      var size: int in 0...23 = 0
+      var depth: int in 0...255 = 0
+      texts: for count in 0..16 {
+        while at < glob.len {
+          let c = glob[at]
+          at += 1
+          if c == '{' {
+            if depth == 255 { fail }
+            depth += 1
+            push(taken, bits(at) | (bits(size) << 32) | (bits(depth) << 40)) else fail
+          } else if depth > 0 && (c == ',' || c == '}') {
+            if c == ',' { at = end_of_choice(glob, at, true) + 1 }
+            depth -= 1
+          } else {
+            if size == LONGEST { fail }
+            text[size] = c
+            size += 1
+          }
+        }
+        add(steps, space, Step { all: text.v32(size - 32), kind: TEXT, size, shift: 0, link: 0 })
+        for tried in 0..33 {
+          let last = pop(taken) else {
+            frame spelled = Plan {
+              tail: plan.tail, tail_mask: plan.tail_mask, front: plan.front, front_mask: plan.front_mask, first: plan.first, least: plan.least, tail_size: plan.tail_size, front_size: plan.front_size, how: ONE_OF, no: plan.no, yes: plan.yes,
+              steps, from: steps.count, floor: plan.fronts, fronts: plan.fronts, known: plan.known, dense: 0, depth: 0, by_letter: false, by_byte: plan.by_byte, has_not: false,
+              needle: 0, doubt: NONE, single: false, local: true, goes_back: false, text: plan.text, group_at: 0, group: 0
+            }
+            keep_for(shape, spelled)
+            return
+          }
+          let end = end_of_choice(glob, int(last & 0xffffffff), false)
+          if is_at(glob, end, ',') {
+            at = end + 1
+            size = min(int((last >> 32) & 255), LONGEST)
+            depth = int((last >> 40) & 255)
+            push(taken, bits(at) | (last & ~0xffffffff)) else fail
+            continue texts
+          }
+        }
+      }
+    }
+  }
+  fail
+}
+
+// Makes the plan. The `!`s are gone, and the first `known` bytes have been compared already.
+proc afresh(glob: bytes lead 64, path: bytes, start: int, shape: Shape?) -> u8 requires 0 <= start && (start >> 3) <= glob.len {
+  if glob.len >= 1073741824 {
+    out_of_memory()
+    trap
+  }
+  let known = start >> 3
+  let no = ((start >> 2) & 1) * 3
+  var dots: Dots = MATCH
+  if (start & 3) == 1 { dots = SKIP_TRAVERSAL }
+  if (start & 3) == 2 { dots = HIDE }
+  var size = 0
+  for attempt in 0..2 {
+    scratch marks: zeroed bytes[size] +32 spill 32 frame 96 {
+      scratch space: Step[glob.len + 1] frame 96 {
+        for round in 0..2 {
+          let reading = read(glob, known, space, marks)
+          var found = reading.found
+          if (found & UNCLOSED) != 0 {
+            cold
+            if size == 0 { break }
+            continue
+          }
+          if (found & (GOES_BACK | HAS_NOT)) == (GOES_BACK | HAS_NOT) { found |= NEEDS_ALL }
+          var steps = reading.steps
+          var dense = reading.dense
+          var floor = 0
+          var first = known
+          while floor < steps.count && steps[floor].kind in 1...2 {
+            first += steps[floor].size
+            if first > glob.len { return no }
+            floor += 1
+          }
+          var tail = bits(0)
+          var tail_size: int in 0...8 = 0
+          if steps.count > floor && steps[steps.count - 1].kind in 1...2 && (found & ILL_FORMED) == 0 {
+            let last = steps[steps.count - 1]
+            tail = last.c
+            if last.size > 8 {
+              tail_size = 8
+              without_eight(last)
+            } else {
+              tail_size = last.size
+              steps = steps[..steps.count - 1]
+            }
+          }
+          var front = bits(0)
+          var front_size: int in 0...8 = 0
+          var fronts = 0
+          if floor > 0 && floor <= steps.count {
+            let last = steps[floor - 1]
+            front = last.c
+            if last.size > 8 {
+              front_size = 8
+              fronts = floor
+              without_eight(last)
+            } else {
+              front_size = last.size
+              fronts = floor - 1
+            }
+          }
+          if front_size > first { trap }
+          var doubt: Doubt = NONE
+          if (found & ONE_SUSPECT) != 0 { doubt = IF_TAKEN }
+          if (found & IRREGULAR) != 0 { doubt = EVERY_TIME }
+          var from = steps.count
+          if (found & NEEDS_ALL) == 0 {
+            while from > floor && steps[from - 1].kind == MORE { from -= 1 }
+            if from > floor && steps[from - 1].kind == SOME { from -= 1 } else { from = steps.count }
+          }
+          var local = true
+          var needle = 0
+          var longest = 1
+          for i in floor + 1..from {
+            let step = steps[i]
+            if step.kind in 6...7 || step.kind == WAITING { local = false }
+            if step.kind in 1...2 && step.size > longest && step.link == 0 {
+              needle = i
+              longest = step.size
+            }
+          }
+          var how: How = STEPS
+          if floor >= from {
+            how = EXACT
+          } else {
+            let step = steps[floor]
+            let alone = floor + 1 == from && doubt == NONE
+            if step.kind == STAR && alone { how = ONE_NAME }
+            if step.kind == REST && alone { how = ALWAYS }
+            if step.kind == DEEP {
+              // What is in front of a name that has been found does not matter to `**/` and `**/*`.
+              if alone { how = AFTER_SLASH }
+              if dense == bits(floor + 1) { dense = bits(floor) }
+              if floor + 1 < from && steps[floor + 1].kind == STAR {
+                let last = floor + 2 == from && doubt == NONE
+                if step.flags == 0 {
+                  steps[floor + 1].flags = ALL_BEFORE
+                  if dense == bits(floor + 2) { dense = bits(floor) }
+                  if last { how = ALWAYS }
+                } else if last {
+                  how = NO_SLASH
+                }
+              }
+            }
+          }
+          if (found & NEEDS_ALL) != 0 && how != EXACT { how = THOROUGH }
+          if from < steps.count { how = if how == ALWAYS { ENDS_ALWAYS } else if how == ONE_NAME && (found & SLASH_TO_CHOOSE) == 0 { ENDS_ONE_NAME } else { ENDS_STEPS } }
+          let single = (how == STEPS || how == THOROUGH) && (found & CROSSES) == 0 && !has_separator_from(glob, first)
+          if how == STEPS && needle > 0 && tail_size == 0 && from > floor && steps[from - 1].kind in 5...7 {
+            how = if needle == floor + 1 && from == floor + 3 && steps[floor].kind == DEEP && steps[from - 1].kind == REST && doubt == NONE { INSIDE } else { NEEDLE_STEPS }
+          }
+          frame plan = Plan {
+            tail, tail_mask: mask_for(tail_size), front, front_mask: mask_for(front_size), first, least: max(first + tail_size, 1), tail_size, front_size, how, no, yes: no ^ 1, steps, from, floor, fronts, known,
+            dense: max(int(dense & 0x7fffffff), floor), depth: int(reading.depth & 0x7fffffff), by_letter: (found & BY_LETTER) != 0, by_byte: false, has_not: (found & HAS_NOT) != 0,
+            needle, doubt, single, local, goes_back: (found & GOES_BACK) != 0, text: glob, group_at: int(reading.group_at & 0x7fffffff), group: int(reading.group & 0x7fffffff)
+          }
+          if shape is some to_keep {
+            plan.by_byte = !plan.by_letter && doubt == NONE && is_ascii(glob)
+            if !(plan.depth > 1 && size == 0 && (found & ~(GROUPS | SLASH_TO_CHOOSE)) == 0 && keep_spelled(to_keep, plan) is there) {
+              if how == STEPS { note_tails(plan) }
+              keep_for(to_keep, plan)
+            }
+          }
+          return by_new_plan(plan, dots, path)
+        }
+      }
+    }
+    size = glob.len
+  }
+  return no
+}
+

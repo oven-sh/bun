@@ -351,11 +351,7 @@ pub(crate) fn is_on_disk_at(cwd: FD, name: &[u8]) -> bool {
 /// `Bun.write()` would make the folder of an embedded file that the disk does not have. The program is refused instead.
 pub(crate) fn refuse_embedded_write(path: &[u8]) -> Option<sys::Error> {
     let truncates = sys::O::WRONLY | sys::O::CREAT | sys::O::TRUNC;
-    refuse_open_for_write(path, truncates).or_else(|| {
-        let is_refused = !has_folder_on_disk(path)
-            && (is_embedded_source_file(path) || is_embedded_folder(path));
-        is_refused.then(|| sys::Error::from_code(E::EROFS, sys::Tag::open).with_path(path))
-    })
+    refuse_write(path, truncates, MissingFolder::Made)
 }
 
 /// The program writes `path`, which the disk has now. What it has open of an embedded file reads there if that is written whole.
@@ -426,6 +422,18 @@ fn has_folder_on_disk(path: &[u8]) -> bool {
 
 /// Called by every open that writes. The executable is read-only. An open that must create a file of the executable fails with EEXIST, and one of a folder with EISDIR.
 pub(crate) fn refuse_open_for_write(path: &[u8], flags: i32) -> Option<sys::Error> {
+    refuse_write(path, flags, MissingFolder::NotMade)
+}
+
+/// Where the disk lacks the folder of a path that is opened for writing.
+enum MissingFolder {
+    /// The caller makes it. What the executable holds at the path is refused instead: EROFS.
+    Made,
+    /// The open fails with ENOENT.
+    NotMade,
+}
+
+fn refuse_write(path: &[u8], flags: i32, missing_folder: MissingFolder) -> Option<sys::Error> {
     if flags & FLAGS_OF_WRITES == 0 {
         return None;
     }
@@ -437,8 +445,14 @@ pub(crate) fn refuse_open_for_write(path: &[u8], flags: i32) -> Option<sys::Erro
     if flags & exclusive == exclusive {
         return creation_over_embedded_file(path, sys::Tag::open);
     }
-    let is_folder = has_folder_on_disk(path) && graph.find_dir(path);
-    is_folder.then(|| sys::Error::from_code(E::EISDIR, sys::Tag::open).with_path(path))
+    let errno = match (has_folder_on_disk(path), missing_folder) {
+        (true, _) => graph.find_dir(path).then_some(E::EISDIR),
+        (false, MissingFolder::Made) => {
+            (graph.contains_file(path) || graph.find_dir(path)).then_some(E::EROFS)
+        }
+        (false, MissingFolder::NotMade) => None,
+    }?;
+    Some(sys::Error::from_code(errno, sys::Tag::open).with_path(path))
 }
 
 /// Whether the executable holds a file at `path` that the disk does not have.

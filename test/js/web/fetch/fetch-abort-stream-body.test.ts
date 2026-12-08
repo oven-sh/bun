@@ -317,48 +317,54 @@ test.failing("abort() errors a fully-buffered fetch response body whose Response
 // pull. A Readable whose source still had bytes then emitted 'end': a download that the abort cut
 // looked complete. A Readable that has every byte of the body is left as it was.
 describe("abort() fails a Readable.fromWeb(res.body) whose source still has bytes", () => {
-  type Held = { controller: AbortController; res: Response; size: number } & Disposable;
+  type Held = { controller: AbortController; res: Response; size: number };
   type State = Held & { readable: Readable; taken: number };
+  type Reach = (cleanup: DisposableStack) => Promise<State>;
 
-  // A response whose body arrived in full before `res.body` is taken: the source of its stream holds all of it.
-  async function bufferedResponse(size: number): Promise<Held> {
+  // A server for one test. `cleanup` closes it and its sockets, whatever the test comes to.
+  async function listen(cleanup: DisposableStack, onRequest: (socket: net.Socket, request: Buffer) => void) {
     const sockets = new Set<net.Socket>();
-    const taken = Promise.withResolvers<void>();
     const server = net.createServer(socket => {
       sockets.add(socket);
       socket.on("error", () => {});
-      socket.once("data", request => {
-        if (request.toString().startsWith("GET /flush")) {
-          socket.end("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-          return;
-        }
-        socket.on("close", () => taken.resolve());
-        socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${size}\r\nConnection: close\r\n\r\n`);
-        socket.end(Buffer.alloc(size, "x"));
-      });
+      socket.once("data", request => onRequest(socket, request));
+    });
+    cleanup.defer(() => {
+      for (const socket of sockets) socket.destroy();
+      server.close();
     });
     await once(server.listen(0, "127.0.0.1"), "listening");
-    const origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+    return `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+  }
+
+  // A response whose body arrived in full before `res.body` is taken: the source of its stream holds all of it.
+  async function bufferedResponse(cleanup: DisposableStack, size: number): Promise<Held> {
+    const taken = Promise.withResolvers<void>();
+    const origin = await listen(cleanup, (socket, request) => {
+      if (request.toString().startsWith("GET /flush")) {
+        socket.end("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+      }
+      socket.on("close", () => taken.resolve());
+      socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${size}\r\nConnection: close\r\n\r\n`);
+      socket.end(Buffer.alloc(size, "x"));
+    });
     const controller = new AbortController();
     const res = await fetch(`${origin}/body`, { signal: controller.signal });
     // The client closed the connection, so it has read the whole body.
     await taken.promise;
     // Responses leave the HTTP thread in order: this later one arrives after the last chunk of the first.
     await (await fetch(`${origin}/flush`)).arrayBuffer();
-    return {
-      controller,
-      res,
-      size,
-      [Symbol.dispose]() {
-        for (const socket of sockets) socket.destroy();
-        server.close();
-      },
-    };
+    return { controller, res, size };
   }
 
   // With `read`, the Readable has made its first read: 16,384 bytes, and one buffer of its highWaterMark.
-  async function buffered(size: number, { read = true, highWaterMark = undefined as number | undefined } = {}) {
-    const held = await bufferedResponse(size);
+  async function buffered(
+    cleanup: DisposableStack,
+    size: number,
+    { read = true, highWaterMark = undefined as number | undefined } = {},
+  ): Promise<State> {
+    const held = await bufferedResponse(cleanup, size);
     const readable = Readable.fromWeb(held.res.body!, highWaterMark === undefined ? undefined : { highWaterMark });
     if (read) readable.read(0);
     return { ...held, readable, taken: 0 };
@@ -370,22 +376,14 @@ describe("abort() fails a Readable.fromWeb(res.body) whose source still has byte
   // A body that is still arriving. Its one chunk meets a read that waits with a buffer of `highWaterMark`
   // bytes, and the source keeps what does not fit. With `takeFirst`, the test takes that buffer, so the
   // Readable pulls once more.
-  async function streamed(size: number, { takeFirst = false } = {}): Promise<State> {
-    const sockets = new Set<net.Socket>();
+  async function streamed(cleanup: DisposableStack, size: number, { takeFirst = false } = {}): Promise<State> {
     const accepted = Promise.withResolvers<net.Socket>();
-    const server = net.createServer(socket => {
-      sockets.add(socket);
-      socket.on("error", () => {});
-      socket.once("data", () => {
-        socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${size}\r\n\r\n`);
-        accepted.resolve(socket);
-      });
+    const origin = await listen(cleanup, socket => {
+      socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${size}\r\n\r\n`);
+      accepted.resolve(socket);
     });
-    await once(server.listen(0, "127.0.0.1"), "listening");
     const controller = new AbortController();
-    const res = await fetch(`http://127.0.0.1:${(server.address() as net.AddressInfo).port}/`, {
-      signal: controller.signal,
-    });
+    const res = await fetch(origin, { signal: controller.signal });
     const readable = Readable.fromWeb(res.body!, { highWaterMark });
     // Starts the read that waits.
     readable.read(0);
@@ -398,17 +396,7 @@ describe("abort() fails a Readable.fromWeb(res.body) whose source still has byte
       taken = readable.read(highWaterMark)!.length;
       expect({ taken, held: readable.readableLength }).toEqual({ taken: highWaterMark, held: size - highWaterMark });
     }
-    return {
-      controller,
-      res,
-      readable,
-      size,
-      taken,
-      [Symbol.dispose]() {
-        for (const socket of sockets) socket.destroy();
-        server.close();
-      },
-    };
+    return { controller, res, readable, size, taken };
   }
 
   // Each reads the Readable to its end.
@@ -433,18 +421,27 @@ describe("abort() fails a Readable.fromWeb(res.body) whose source still has byte
   // [the state of the body at the abort, whether its source still has bytes, how to get there]
   // Where the source has none left, the Readable holds the rest and ends. That is a state Node does not
   // have after a read(0): its adapter reads through a reader, a tick later, so its Readable fails.
-  const states: [string, boolean, () => Promise<State>][] = [
-    ["a buffered body that nothing read", true, () => buffered(100_000, { read: false })],
-    ["a buffered body, a part of it read", true, () => buffered(100_000)],
-    ["a buffered body of 1024 bytes, all of it read", false, () => buffered(1024)],
-    ["a streamed body, most of its last chunk still in the source", true, () => streamed(4 * highWaterMark)],
-    ["a streamed body whose last chunk took two reads", false, () => streamed(2 * highWaterMark, { takeFirst: true })],
+  const states: [string, boolean, Reach][] = [
+    ["a buffered body that nothing read", true, cleanup => buffered(cleanup, 100_000, { read: false })],
+    ["a buffered body, a part of it read", true, cleanup => buffered(cleanup, 100_000)],
+    ["a buffered body of 1024 bytes, all of it read", false, cleanup => buffered(cleanup, 1024)],
+    [
+      "a streamed body, most of its last chunk still in the source",
+      true,
+      cleanup => streamed(cleanup, 4 * highWaterMark),
+    ],
+    [
+      "a streamed body whose last chunk took two reads",
+      false,
+      cleanup => streamed(cleanup, 2 * highWaterMark, { takeFirst: true }),
+    ],
   ];
 
   describe.each(states)("%s", (_state, left, reach) => {
     describe.each(Object.keys(consumers))("read with %s", how => {
       test.concurrent.each(["before the consumer starts", "in its first chunk"])("abort %s", async when => {
-        using state = await reach();
+        using cleanup = new DisposableStack();
+        const state = await reach(cleanup);
         const { controller, res, readable, size } = state;
         if (when === "before the consumer starts") controller.abort();
         let received = state.taken;
@@ -474,23 +471,35 @@ describe("abort() fails a Readable.fromWeb(res.body) whose source still has byte
   }
 
   // One byte decides. The bytes that the Readable took before the abort still come out of it.
-  test.concurrent.each([
-    ["a buffered body as long as the first read", () => buffered(firstRead, { highWaterMark }), "ended", firstRead],
+  const limits: [string, Reach, string, number][] = [
+    [
+      "a buffered body as long as the first read",
+      cleanup => buffered(cleanup, firstRead, { highWaterMark }),
+      "ended",
+      firstRead,
+    ],
     [
       "a buffered body one byte longer than the first read",
-      () => buffered(firstRead + 1, { highWaterMark }),
+      cleanup => buffered(cleanup, firstRead + 1, { highWaterMark }),
       "AbortError",
       firstRead,
     ],
-    ["a streamed body as long as the read that waited", () => streamed(highWaterMark), "ended", highWaterMark],
+    [
+      "a streamed body as long as the read that waited",
+      cleanup => streamed(cleanup, highWaterMark),
+      "ended",
+      highWaterMark,
+    ],
     [
       "a streamed body one byte longer than the read that waited",
-      () => streamed(highWaterMark + 1),
+      cleanup => streamed(cleanup, highWaterMark + 1),
       "AbortError",
       highWaterMark,
     ],
-  ])("%s", async (_state, reach, result, received) => {
-    using state = await reach();
+  ];
+  test.concurrent.each(limits)("%s", async (_state, reach, result, received) => {
+    using cleanup = new DisposableStack();
+    const state = await reach(cleanup);
     state.controller.abort();
     expect(await drain(state.readable)).toEqual({ result, received });
     expect(state.res.status).toBe(200);
@@ -501,7 +510,8 @@ describe("abort() fails a Readable.fromWeb(res.body) whose source still has byte
     ["Duplex.from(res.body)", (body: ReadableStream) => Duplex.from(body)],
     ["compose(res.body)", (body: ReadableStream) => compose(body)],
   ])("%s over a buffered body that nothing read fails too", async (_taker, take) => {
-    using held = await bufferedResponse(100_000);
+    using cleanup = new DisposableStack();
+    const held = await bufferedResponse(cleanup, 100_000);
     const readable = take(held.res.body!);
     held.controller.abort();
     expect(await drain(readable)).toEqual({ result: "AbortError", received: 0 });
@@ -510,7 +520,8 @@ describe("abort() fails a Readable.fromWeb(res.body) whose source still has byte
 
   // Node ends here too: the loop took the last byte before the abort.
   test.concurrent("a for await that aborts once it has the whole body ends", async () => {
-    using state = await buffered(1024, { read: false });
+    using cleanup = new DisposableStack();
+    const state = await buffered(cleanup, 1024, { read: false });
     let received = 0;
     for await (const chunk of state.readable) {
       received += chunk.length;
@@ -524,43 +535,32 @@ describe("abort() fails a Readable.fromWeb(res.body) whose source still has byte
   // nothing read it, so its source tells of the end one pull after the last byte, and the abort stored an
   // error for that pull (the stored error of "that has not read yet" below).
   test.concurrent("a streamed body that arrived with nothing waiting fails after its last byte", async () => {
+    using cleanup = new DisposableStack();
     const size = 1024;
-    const sockets = new Set<net.Socket>();
     const accepted = Promise.withResolvers<net.Socket>();
-    const server = net.createServer(socket => {
-      sockets.add(socket);
-      socket.on("error", () => {});
-      socket.once("data", request => {
-        if (request.toString().startsWith("GET /flush")) {
-          socket.end("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-          return;
-        }
-        socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${size}\r\nConnection: close\r\n\r\n`);
-        accepted.resolve(socket);
-      });
+    const origin = await listen(cleanup, (socket, request) => {
+      if (request.toString().startsWith("GET /flush")) {
+        socket.end("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+      }
+      socket.write(`HTTP/1.1 200 OK\r\nContent-Length: ${size}\r\nConnection: close\r\n\r\n`);
+      accepted.resolve(socket);
     });
-    try {
-      await once(server.listen(0, "127.0.0.1"), "listening");
-      const origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
-      const controller = new AbortController();
-      const res = await fetch(`${origin}/body`, { signal: controller.signal });
-      // Taken while no byte of the body has arrived.
-      const body = res.body!;
-      const socket = await accepted.promise;
-      const closed = once(socket, "close");
-      socket.end(Buffer.alloc(size, "x"));
-      await closed;
-      await (await fetch(`${origin}/flush`)).arrayBuffer();
-      const readable = Readable.fromWeb(body);
-      readable.read(0);
-      expect(readable.readableLength).toBe(size);
-      controller.abort();
-      expect(await drain(readable)).toEqual({ result: "AbortError", received: size });
-      expect(res.status).toBe(200);
-    } finally {
-      for (const socket of sockets) socket.destroy();
-      server.close();
-    }
+    const controller = new AbortController();
+    const res = await fetch(`${origin}/body`, { signal: controller.signal });
+    // Taken while no byte of the body has arrived.
+    const body = res.body!;
+    const socket = await accepted.promise;
+    const closed = once(socket, "close");
+    socket.end(Buffer.alloc(size, "x"));
+    await closed;
+    await (await fetch(`${origin}/flush`)).arrayBuffer();
+    const readable = Readable.fromWeb(body);
+    readable.read(0);
+    expect(readable.readableLength).toBe(size);
+    controller.abort();
+    expect(await drain(readable)).toEqual({ result: "AbortError", received: size });
+    expect(res.status).toBe(200);
   });
 });
 

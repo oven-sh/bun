@@ -5712,10 +5712,12 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getTypeOfVariableOrParameterOrProperty` has returned a type that isn't `links.resolvedType`, which a request in between
     /// has assigned. The caller gets the one type, and the next check of the expressions in progress gets the other. So they
-    /// are stored only where tsgo stores them.
+    /// are stored only where tsgo stores them. What is stored doesn't follow from the assigned type, so another task must see
+    /// both or neither.
     #[cold]
     #[inline(never)]
     fn note_unassigned_type(&mut self) {
+        self.task.keep_results_of_cycle(0);
         self.keep_errors_about_unassigned_type();
         self.mark_unassigned_type();
     }

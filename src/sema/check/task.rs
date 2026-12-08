@@ -522,9 +522,10 @@ impl<'s> Task<'s> {
         }
     }
 
-    /// For a cycle whose members are `stack[from..]`, in a task that isn't discarded because of it.
+    /// For a cycle whose members are `stack[from..]`, in a task that isn't discarded because of it. If `from` is 0, all that
+    /// the task stores until it's idle belongs to the cycle.
     #[inline(never)]
-    fn keep_results_of_cycle(&self, from: usize) {
+    pub(super) fn keep_results_of_cycle(&self, from: usize) {
         if self.cycle_since_idle.get().is_none() {
             let logged = self.buffer().log_lengths();
             self.cycle_since_idle.set(Some(logged));

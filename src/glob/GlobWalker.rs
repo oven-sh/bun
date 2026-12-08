@@ -1256,7 +1256,8 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
         {
             return;
         }
-        let bound = Path::resolve_as_os(working_directory.as_bytes(), &self.cwd);
+        // `resolve` takes a leading `..` out of the text. The working directory can be gone when the walk starts.
+        let bound = Path::resolve(&[working_directory.as_bytes(), &self.cwd]);
         if bound.len() < MAX_PATH_BYTES {
             self.bound_root = Some(bound.to_zbox());
         }

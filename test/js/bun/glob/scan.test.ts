@@ -1447,6 +1447,19 @@ describe.concurrent("scan() with a relative cwd", () => {
           }
         },
 
+        // The scan is of the parent, and the working directory of the call is gone before the walk starts.
+        async left() {
+          fs.mkdirSync("work");
+          const scan = await withPoolHeld(async () => {
+            process.chdir("work");
+            const scan = list(new Bun.Glob("*.js").scan({ cwd: ".." }));
+            process.chdir(path.join(a, "sub"));
+            fs.rmdirSync(path.join(root, "work"));
+            return { listed: scan };
+          });
+          return await scan.listed;
+        },
+
         // More scans than the pool has threads, from a working directory that has no path any more.
         async removed() {
           fs.mkdirSync("gone");
@@ -1553,6 +1566,14 @@ describe.concurrent("scan() with a relative cwd", () => {
 
   test.skipIf(isWindows)("a scan that a Worker starts lists the directory of the call after a chdir", async () => {
     expect(await run(["worker"], { holdPool: true })).toEqual({ result: "in-a.txt", stderr: "", exitCode: 0 });
+  });
+
+  test.skipIf(isWindows)("lists the parent of the call after the working directory is left and removed", async () => {
+    expect(await run(["left"], { holdPool: true })).toEqual({
+      result: "fixture.js,worker.js",
+      stderr: "",
+      exitCode: 0,
+    });
   });
 
   // The ones below are what resolving the cwd at the call must not change.

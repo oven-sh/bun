@@ -3679,8 +3679,9 @@ declare module "bun" {
      *
      * With `format: "cjs"` and `target: "bun"`, the banner and the footer go
      * inside the function that wraps each JavaScript entry point and chunk
-     * that runs in Bun, so footer code runs after the module. The browser
-     * chunks of an HTML import have no wrapper.
+     * that runs in Bun, so footer code runs after the module and a
+     * declaration in the footer does not define a global. The browser chunks
+     * of an HTML import have no wrapper.
      */
     footer?: string;
 

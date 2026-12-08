@@ -3827,11 +3827,11 @@ describe("raw text elements", () => {
   it("the example in the docs", () => {
     const input = "<textarea><img src=x onerror=run()></textarea>";
     expect({
-      removeAndKeepContent: rewrite(input, "textarea", removeAndKeepContent).output,
-      tagName: rewrite(input, "textarea", renameTo("div")).output,
+      removeAndKeepContent: rewrite(input, "textarea", removeAndKeepContent),
+      tagName: rewrite(input, "textarea", renameTo("div")),
     }).toEqual({
-      removeAndKeepContent: "<img src=x onerror=run()>",
-      tagName: "<div><img src=x onerror=run()></div>",
+      removeAndKeepContent: { output: "<img src=x onerror=run()>", calls: [] },
+      tagName: { output: "<div><img src=x onerror=run()></div>", calls: [] },
     });
   });
 });

@@ -76,13 +76,27 @@ describe.each(["allKeyed", "allSettledKeyed"] as const)("Promise.%s", name => {
     expect(Reflect.ownKeys(result)).toEqual(["key"]);
   });
 
-  test("keeps the store of an AsyncLocalStorage across the await", async () => {
+  test.each([
+    ["Promise", Promise],
+    ["a subclass of Promise", class Derived<T> extends Promise<T> {}],
+  ] as const)("on %s, calls then() of a value in the AsyncLocalStorage store of its caller", async (_, constructor) => {
     const storage = new AsyncLocalStorage<string>();
-    const seen = await storage.run("store", async () => {
-      await combinator.call(Promise, { key: Promise.resolve(1), other: new Promise(resolve => setImmediate(resolve)) });
-      return storage.getStore();
+    const seen: (string | undefined)[] = [];
+    const thenable = {
+      then(resolve: (value: number) => void) {
+        seen.push(storage.getStore());
+        resolve(1);
+      },
+    };
+    // run() returns before a job runs: a job that does not carry the store reads undefined in then().
+    const promise = storage.run("store", () => combinator.call(constructor, { thenable }));
+    const outside = promise.then(() => storage.getStore());
+    const other = storage.run("other", () => promise.then(() => storage.getStore()));
+    expect({ outside: await outside, other: await other, seen }).toEqual({
+      outside: undefined,
+      other: "other",
+      seen: ["store"],
     });
-    expect(seen).toBe("store");
   });
 });
 
@@ -187,18 +201,10 @@ describe("useAwaitDictionary", () => {
   };
 
   test.concurrent("is on by default", async () => {
-    expect(await typesWith(undefined)).toEqual({
-      stdout: "function function",
-      stderr: expect.any(String),
-      exitCode: 0,
-    });
+    expect(await typesWith(undefined)).toEqual({ stdout: "function function", stderr: "", exitCode: 0 });
   });
 
   test.concurrent("BUN_JSC_useAwaitDictionary=0 turns both methods off", async () => {
-    expect(await typesWith("0")).toEqual({
-      stdout: "undefined undefined",
-      stderr: expect.any(String),
-      exitCode: 0,
-    });
+    expect(await typesWith("0")).toEqual({ stdout: "undefined undefined", stderr: "", exitCode: 0 });
   });
 });

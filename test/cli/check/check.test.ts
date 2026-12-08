@@ -1,5 +1,16 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, isRoot, isWindows, runCommandMaxRSS, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  isASAN,
+  isDebug,
+  isLinux,
+  isMacOS,
+  isRoot,
+  isWindows,
+  runCommandMaxRSS,
+  tempDir,
+} from "harness";
 import {
   chmodSync,
   existsSync,
@@ -4182,11 +4193,13 @@ const kind: number = Shape.kind;
 
     async function peakMegabytes(files: Record<string, string>) {
       using dir = largeProject(files);
-      const cmd = [bunExe(), "check", "--threads", "1"];
-      const { stdout, exitCode, maxRSS } = await runCommandMaxRSS({ cmd, cwd: String(dir), env });
+      // On macOS, pages that were given back stay resident until they're needed. They only leave the footprint.
+      const cmd = [...(isMacOS ? ["/usr/bin/time", "-l"] : []), bunExe(), "check", "--threads", "1"];
+      const { stdout, stderr, exitCode, maxRSS } = await runCommandMaxRSS({ cmd, cwd: String(dir), env });
       expect(stdout).toBe("");
       expect(exitCode).toBe(0);
-      return maxRSS / 1024 / 1024;
+      const peak = isMacOS ? Number(stderr.match(/(\d+) +peak memory footprint/)![1]) : maxRSS;
+      return peak / 1024 / 1024;
     }
 
     const listing = (files: string[]) => JSON.stringify({ ...JSON.parse(tsconfig), files });

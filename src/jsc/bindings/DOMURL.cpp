@@ -27,6 +27,7 @@
 #include "DOMURL.h"
 
 #include "NodeURLHelpers.h"
+#include "StringSizeLimit.h"
 #include "URLSearchParams.h"
 #include <wtf/text/StringCommon.h>
 
@@ -169,29 +170,71 @@ ExceptionOr<void> DOMURL::setHref(const String& url)
     return {};
 }
 
+// A component setter ignores a value that does not give a valid URL, per the URL spec. This returns a URL that is not valid for it.
+static ALWAYS_INLINE URL parseForSetter(const URL& fullURL)
+{
+    const String& url = fullURL.string();
+    URL completeURL { URL {}, url };
+    if (completeURL.isValid() && !hasValidParsedHost(completeURL, url)) [[unlikely]]
+        completeURL = {};
+    return completeURL;
+}
+
+void DOMURL::setFullURL(const URL& fullURL)
+{
+    ASSERT(!m_searchParamsDirty);
+    URL completeURL = parseForSetter(fullURL);
+    if (completeURL.isValid())
+        m_url = WTF::move(completeURL);
+}
+
+ExceptionOr<void> DOMURL::setFullURLWithNewQuery(const URL& fullURL)
+{
+    URL completeURL = parseForSetter(fullURL);
+    if (!completeURL.isValid())
+        return {};
+    if (m_searchParams) {
+        // The pairs are decoded first, so a setter that throws changes nothing.
+        auto pairs = URLSearchParams::parseURLEncodedForm(completeURL.query());
+        if (pairs.hasException())
+            return pairs.releaseException();
+        m_searchParams->setPairs(pairs.releaseReturnValue());
+    }
+    m_url = WTF::move(completeURL);
+    m_searchParamsDirty = false;
+    return {};
+}
+
 // The update steps invoked on URLSearchParams::{append,set,delete,sort} set
 // m_searchParamsDirty instead of eagerly re-serializing m_url on every call so
-// that N appends through url.searchParams stay O(N) instead of O(N^2). All
-// reads of m_url (href/fullURL) call this first to reconcile.
-void DOMURL::flushPendingSearchParamsUpdate() const
+// that N appends through url.searchParams stay O(N) instead of O(N^2). The
+// readers of the query (href/fullURL) call this first to reconcile.
+// Returns false, and changes nothing, if the URL does not fit in a String with the query of the searchParams.
+bool DOMURL::flushPendingSearchParamsUpdate() const
 {
-    if (!m_searchParamsDirty) [[likely]]
-        return;
-    m_searchParamsDirty = false;
+    ASSERT(m_searchParamsDirty);
     auto* self = const_cast<DOMURL*>(this);
-    if (!self->m_searchParams)
-        return;
-    auto serialized = self->m_searchParams->toString();
-    if (serialized.isEmpty())
-        self->m_url.setQuery({});
-    else
-        self->m_url.setQuery(WTF::move(serialized));
+    if (self->m_searchParams) {
+        auto serialized = self->m_searchParams->toString();
+        if (serialized.hasException()) [[unlikely]]
+            return false;
+        String query = serialized.releaseReturnValue();
+        // The length of what setQuery() parses. The parser escapes no character of the serialized pairs, and adds at most a '/'.
+        size_t length = m_url.pathEnd() + (query.isEmpty() ? 0 : 1 + static_cast<size_t>(query.length())) + m_url.fragmentIdentifierWithLeadingNumberSign().length();
+        if (Bun::exceedsURLLengthLimit(length)) [[unlikely]]
+            return false;
+        self->m_url.setQuery(query.isEmpty() ? StringView() : StringView(query));
+        ASSERT(m_url.isValid());
+        ASSERT(m_url.string().length() >= length && m_url.string().length() - length <= 1);
+    }
+    m_searchParamsDirty = false;
+    return true;
 }
 
 ExceptionOr<URLSearchParams&> DOMURL::searchParams()
 {
     if (!m_searchParams) {
-        auto searchParams = URLSearchParams::create(search(), this);
+        auto searchParams = URLSearchParams::create(m_url.query().isEmpty() ? emptyString() : m_url.queryWithLeadingQuestionMark().toString(), this);
         if (searchParams.hasException())
             return searchParams.releaseException();
         m_searchParams = searchParams.releaseReturnValue();

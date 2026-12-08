@@ -14,7 +14,7 @@ unsafe extern "C" {
         self_: &URLSearchParams,
         ctx: *mut c_void,
         callback: *const c_void,
-    );
+    ) -> bool;
 }
 
 impl URLSearchParams {
@@ -23,11 +23,13 @@ impl URLSearchParams {
         unsafe { WrapperGuard::new(value, URLSearchParams__fromJS(*value)) }
     }
 
+    /// Returns false without a call of `callback` if the pairs are too long for a string.
+    #[must_use]
     pub fn to_string<Ctx>(
         &self,
         ctx: &mut Ctx,
         callback: extern "C" fn(ctx: &mut Ctx, str: &EncodedSlice),
-    ) {
+    ) -> bool {
         let ctx = core::ptr::from_mut(ctx).cast();
         // SAFETY: C++ calls `callback` with `ctx` and a string that it holds meanwhile, and keeps neither.
         unsafe { URLSearchParams__toString(self, ctx, callback as *const c_void) }

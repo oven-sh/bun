@@ -43,6 +43,7 @@
 
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/PropertyNameArray.h>
+#include "StringSizeLimit.h"
 #include "ZigGlobalObject.h"
 #include "streams/WebStreamsInspectCustom.h"
 #include <wtf/Vector.h>
@@ -232,7 +233,11 @@ JSC_DEFINE_HOST_FUNCTION(jsURLSearchParamsPrototypeFunction_inspectCustom, (JSGl
         auto valueStr = valueInspected.toWTFString(lexicalGlobalObject);
         RETURN_IF_EXCEPTION(scope, {});
 
-        auto line = makeString(keyStr, " => "_s, valueStr);
+        auto line = tryMakeString(keyStr, " => "_s, valueStr);
+        if (line.isNull() || Bun::exceedsStringLimit(line.length())) [[unlikely]] {
+            throwOutOfMemoryError(lexicalGlobalObject, scope);
+            return {};
+        }
         totalLength += visibleLengthOf(line);
         output.append(WTF::move(line));
     }
@@ -249,11 +254,17 @@ JSC_DEFINE_HOST_FUNCTION(jsURLSearchParamsPrototypeFunction_inspectCustom, (JSGl
 
     auto name = Bun::WebStreams::constructorNameOf(lexicalGlobalObject, thisValue, "URLSearchParams"_s);
     RETURN_IF_EXCEPTION(scope, {});
-    if (output.isEmpty())
-        return JSValue::encode(jsString(vm, makeString(name, " {}"_s)));
+    if (output.isEmpty()) {
+        auto empty = tryMakeString(name, " {}"_s);
+        if (empty.isNull() || Bun::exceedsStringLimit(empty.length())) [[unlikely]] {
+            throwOutOfMemoryError(lexicalGlobalObject, scope);
+            return {};
+        }
+        return JSValue::encode(jsString(vm, WTF::move(empty)));
+    }
 
     const bool multiLine = static_cast<double>(totalLength) > breakLength;
-    StringBuilder builder;
+    StringBuilder builder { OverflowPolicy::RecordOverflow };
     builder.append(name);
     builder.append(multiLine ? " {\n  "_s : " { "_s);
     ASCIILiteral separator = multiLine ? ",\n  "_s : ", "_s;
@@ -263,6 +274,10 @@ JSC_DEFINE_HOST_FUNCTION(jsURLSearchParamsPrototypeFunction_inspectCustom, (JSGl
         builder.append(output[i]);
     }
     builder.append(" }"_s);
+    if (builder.hasOverflowed() || Bun::exceedsStringLimit(builder.length())) [[unlikely]] {
+        throwOutOfMemoryError(lexicalGlobalObject, scope);
+        return {};
+    }
     return JSValue::encode(jsString(vm, builder.toString()));
 }
 

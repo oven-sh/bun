@@ -90,7 +90,13 @@ ImportMetaObject* ImportMetaObject::create(JSC::JSGlobalObject* globalObject, co
 ImportMetaObject* ImportMetaObject::create(JSC::JSGlobalObject* globalObject, JSValue specifierOrURL)
 {
     if (WebCore::DOMURL* url = WebCoreCast<WebCore::JSDOMURL, WebCore::DOMURL>(JSValue::encode(specifierOrURL))) {
-        return create(globalObject, url->href().string());
+        auto* href = url->href();
+        if (!href) [[unlikely]] {
+            auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+            throwOutOfMemoryError(globalObject, scope);
+            return create(globalObject, url->urlIgnoringSearchParams().string());
+        }
+        return create(globalObject, href->string());
     }
 
     WTF::String specifier = specifierOrURL.toWTFString(globalObject);

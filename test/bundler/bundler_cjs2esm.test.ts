@@ -366,6 +366,102 @@ describe("bundler", () => {
       stdout: "react\nreact\nreact\nreact\nundefined\nreact\nreact\nreact\nreact\nreact\nreact\n1 react\nreact\nreact",
     },
   });
+  // A require() of an unwrapped package becomes an import. A TypeScript file
+  // loses an import that nothing reads, like the one used only as a type here,
+  // but a require() is a call: the package loads.
+  itBundled("cjs2esm/UnwrappedRequireUnusedInTypeScript", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import OnlyAType from "not-installed";
+        const unusedConst = require("react");
+        let unusedLet = require("react-dom");
+        var unusedVar = require("scheduler");
+        function called() {
+          const unusedInFunction = require("react-is");
+        }
+        called();
+        const message: OnlyAType = "entry";
+        console.log(message);
+      `,
+      "/node_modules/react/index.js": `console.log("react"); module.exports = {};`,
+      "/node_modules/react-dom/index.js": `console.log("react-dom"); exports.version = "19.0.0";`,
+      "/node_modules/scheduler/index.js": `console.log("scheduler"); module.exports = {};`,
+      "/node_modules/react-is/index.js": `console.log("react-is"); module.exports = {};`,
+    },
+    run: {
+      stdout: "react\nreact-dom\nscheduler\nreact-is\nentry",
+    },
+  });
+  // `import x = require()` is the same call. As for a package that is not
+  // unwrapped, the package loads when only a type reads `x`.
+  itBundled("cjs2esm/UnwrappedImportEqualsRequireUnusedInTypeScript", {
+    files: {
+      "/entry.ts": /* ts */ `
+        import typeOnly = require("scheduler");
+        const message: typeof typeOnly.version = "entry";
+        console.log(message);
+      `,
+      "/node_modules/scheduler/index.js": `console.log("scheduler"); exports.version = "0.27.0";`,
+    },
+    run: {
+      stdout: "scheduler\nentry",
+    },
+  });
+  // Every require() in a file of an unwrapped package becomes an import too.
+  itBundled("cjs2esm/UnwrappedRequireUnusedInTypeScriptOfUnwrappedPackage", {
+    files: {
+      "/entry.js": /* js */ `
+        const reactIs = require("react-is");
+        console.log(reactIs.name);
+      `,
+      "/node_modules/react-is/package.json": /* json */ `
+        {
+          "name": "react-is",
+          "version": "19.0.0",
+          "main": "index.ts"
+        }
+      `,
+      "/node_modules/react-is/index.ts": /* ts */ `
+        const unused = require("has-side-effect");
+        console.log("react-is");
+        exports.name = "entry";
+      `,
+      "/node_modules/has-side-effect/index.js": `console.log("has-side-effect");`,
+    },
+    run: {
+      stdout: "has-side-effect\nreact-is\nentry",
+    },
+  });
+  // An external package keeps a side-effect import.
+  itBundled("cjs2esm/UnwrappedRequireUnusedInTypeScriptOfExternalPackage", {
+    files: {
+      "/entry.ts": /* ts */ `
+        const unused = require("react");
+        console.log("entry");
+      `,
+    },
+    external: ["react"],
+    target: "bun",
+    runtimeFiles: {
+      "/node_modules/react/index.js": `console.log("react");`,
+    },
+    run: {
+      stdout: "react\nentry",
+    },
+  });
+  // A package that is not installed fails the build, as it does in a
+  // JavaScript file.
+  itBundled("cjs2esm/UnwrappedRequireUnusedInTypeScriptOfMissingPackage", {
+    files: {
+      "/entry.ts": /* ts */ `
+        const unused = require("react");
+        console.log("entry");
+      `,
+    },
+    bundleErrors: {
+      "/entry.ts": [`Could not resolve: "react". Maybe you need to "bun install"?`],
+    },
+  });
   // A require() of an unwrapped package that initializes a destructuring
   // declaration is kept as a require expression that remembers it was
   // unwrapped, and prints as the namespace object. One inside try/catch is

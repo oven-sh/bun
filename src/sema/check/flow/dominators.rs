@@ -34,6 +34,7 @@ pub(in crate::check) struct DominatorIndex {
     tests_by_property: Vec<(u32, u32, u32, u32)>,
     about_anything: Vec<(u32, u32)>,
     conditions: OnceLock<Vec<(u32, u32)>>,
+    loops: OnceLock<Vec<(u32, u32)>>,
     calls: Vec<(u32, u32)>,
     /// Indexed by flow node.
     below: Vec<BelowNode>,
@@ -208,6 +209,17 @@ impl DominatorIndex {
             Some(&(its_start, node)) if its_start == start => node,
             _ => 0,
         }
+    }
+
+    /// The nodes of `starts_of_many` that `is_listed` holds for, each behind its start, for `find_last_of`.
+    fn list(&self, flow: &[Flow], is_listed: impl Fn(&Flow) -> bool) -> Vec<(u32, u32)> {
+        let mut listed: Vec<(u32, u32)> = (flow.iter().zip(&self.nodes).enumerate())
+            .filter(|(_, (node, _))| is_listed(node))
+            .map(|(i, (_, it))| (it.start, i as u32))
+            .filter(|it| self.starts_of_many.binary_search(&it.0).is_ok())
+            .collect();
+        listed.shared_sort_unstable();
+        listed
     }
 }
 
@@ -424,17 +436,17 @@ impl Checker<'_, '_> {
     fn find_last_condition(&mut self, file: FileId, start: u32, up_to: u32) -> u32 {
         let flow = &self.bound(file).flow;
         let index = &self.flow_memo.dominators.index;
-        let (nodes, starts_of_many) = (&index.nodes, &index.starts_of_many);
-        let conditions = index.conditions.get_or_init(|| {
-            let mut conditions: Vec<(u32, u32)> = (flow.iter().zip(nodes).enumerate())
-                .filter(|(_, (node, _))| matches!(node, Flow::Cond { .. }))
-                .map(|(i, (_, it))| (it.start, i as u32))
-                .filter(|it| starts_of_many.binary_search(&it.0).is_ok())
-                .collect();
-            conditions.shared_sort_unstable();
-            conditions
-        });
+        let conditions = (index.conditions)
+            .get_or_init(|| index.list(flow, |node| matches!(node, Flow::Cond { .. })));
         DominatorIndex::find_last_of(conditions, start, up_to)
+    }
+
+    fn find_last_loop_label(&mut self, file: FileId, start: u32, up_to: u32) -> u32 {
+        let flow = &self.bound(file).flow;
+        let index = &self.flow_memo.dominators.index;
+        let loops = (index.loops)
+            .get_or_init(|| index.list(flow, |node| matches!(node, Flow::Loop { .. })));
+        DominatorIndex::find_last_of(loops, start, up_to)
     }
 
     /// Returns the index in `calls` of the last call at or in front of `from` that is not known to be idle, or that
@@ -558,6 +570,9 @@ impl Checker<'_, '_> {
             || self.task.file != Some(file)
             || !walk.reduced.is_empty()
             || self.is_automatic_type(walk.declared)
+            // The name of a type query takes no leap, which can pass a loop label. See
+            // `skip_to_dominator`.
+            || reference.is_type_query_name(self.bound(file))
         {
             return None;
         }
@@ -699,6 +714,12 @@ impl Checker<'_, '_> {
             .max(index.find_last_about_anything(start, up_to));
         let least = match is_automatic {
             true => least.max(self.find_last_condition(file, start, up_to)),
+            false => least,
+        };
+        // The walk for the name of a type query narrows by other rules from its first loop label
+        // on, so it has to get there. Where no loop is in the way, it skips as far as any other.
+        let least = match walk.reference.is_type_query_name(self.bound(file)) {
+            true => least.max(self.find_last_loop_label(file, start, up_to)),
             false => least,
         };
         let index = &self.flow_memo.dominators;

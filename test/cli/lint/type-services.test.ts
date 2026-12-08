@@ -65,6 +65,29 @@ describe("a file that its project has both among its own files and among those o
   });
 });
 
+// In a type, `box.w` after `typeof` is a name, and the chain tells nothing about a name: it can still be undefined.
+test.concurrent("the name in `typeof a.b` keeps `undefined` behind an optional chain", async () => {
+  const { errors, exitCode } = await lint(
+    {
+      "tsconfig.json": JSON.stringify({ compilerOptions: { ...options, strict: true, noEmit: true } }),
+      "a.ts": `type W = { kind: "a"; n: number } | { kind: "b"; s: string };
+type Box = { w?: W };
+export function f(box: Box, other: Box) {
+  if (box.w?.kind === "a") {
+    let v = box.w as typeof box.w;
+    v = other.w as typeof box.w;
+    return v?.n;
+  }
+  return 0;
+}
+`,
+    },
+    [...rule("no-unnecessary-type-assertion", "no-unnecessary-condition"), "a.ts"],
+  );
+  expect(errors).toEqual([]);
+  expect(exitCode).toBe(0);
+});
+
 test.concurrent("the inner part of a dotted namespace is a namespace whatever its name begins with", async () => {
   const handle = "{ interface Handle { id: number } }";
   const { errors, exitCode } = await lint(

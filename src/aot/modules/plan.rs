@@ -27,7 +27,7 @@ use bun_ast::Loader;
 use bun_sema::atom::Atom;
 use bun_sema::bind::SymbolId;
 use bun_sema::components::strongly_connected_components;
-use bun_sema::hir::{ExprId, FnId, ImportEqualsId, StmtId};
+use bun_sema::hir::{ExprId, FnId, ImportEqualsId, PatId, StmtId};
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::program::{FileId, Files, Sym};
 use bun_sema::resolve::ExternalKind;
@@ -1111,6 +1111,16 @@ impl ModuleGraph {
     pub fn module_of_destructured_holder(&self, file: FileId, holder: ExprId) -> Option<ModuleRef> {
         let (symbol, module) = find(&self.row(file).destructured_holders, holder)?;
         self.holder(file, symbol).is_some().then_some(module)
+    }
+
+    /// Sorted. `names.name` with `const names = await import("./module")`, where the name is a variable of the module.
+    pub fn members_of_import_calls(&self, file: FileId) -> &[ExprId] {
+        &self.row(file).members_of_import_calls
+    }
+
+    /// The module of `const { name } = await import("./module")`, where each name is a variable of the module.
+    pub fn module_of_pattern(&self, file: FileId, pattern: PatId) -> Option<ModuleRef> {
+        find(&self.row(file).patterns_of_import_calls, pattern)
     }
 
     pub fn destructured_holders(

@@ -80,7 +80,7 @@ mod tests {
     use super::*;
     use crate::for_each_parallel_in_runs;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Barrier, Once};
+    use std::sync::{Arc, Barrier, Once};
 
     fn set_up_output() {
         static OUTPUT: Once = Once::new();
@@ -124,6 +124,203 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         });
+    }
+
+    fn threads_of_fitted_region(
+        in_run: &(dyn Fn(&crate::FittedThreads, &AtomicUsize) + Sync),
+    ) -> usize {
+        set_up_output();
+        crate::use_dedicated_pool("Bun Compile");
+        let (caches, fitted) = (ThreadCaches::default(), crate::FittedThreads::new(None));
+        let begun = AtomicUsize::new(0);
+        let threads = Guarded::new(Vec::new());
+        crate::for_each_fitted(
+            &caches,
+            &fitted,
+            64,
+            64,
+            1,
+            &|_| {
+                let thread = std::thread::current().id();
+                let mut threads = threads.lock();
+                if !threads.contains(&thread) {
+                    threads.push(thread);
+                }
+                drop(threads);
+                begun.fetch_add(1, Ordering::SeqCst);
+                in_run(&fitted, &begun);
+            },
+            &mut || {},
+        );
+        assert_eq!(begun.into_inner(), 64);
+        threads.lock().len()
+    }
+
+    #[test]
+    fn small_checks_start_few_threads() {
+        set_up_output();
+        const FOR_ANY: usize = crate::FittedThreads::FOR_ANY_CHECK;
+        let pool = pool_of_at_most(64);
+        let checks: &'static crate::PoolOfChecks =
+            Box::leak(Box::new(crate::PoolOfChecks::new(pool)));
+        crate::POOL_OF_TEST.set(Some(pool));
+        let caches = ThreadCaches::default();
+        let check = |runs: usize, work: &(dyn Fn(usize) + Sync)| {
+            let fitted = crate::FittedThreads::new(Some(checks));
+            fitted.did_read(crate::FittedThreads::SOURCE_BYTES_PER_THREAD - 1);
+            for _ in 0..50 {
+                crate::for_each_fitted(&caches, &fitted, 64, runs, 1, work, &mut || {});
+            }
+            assert_eq!(pool.allowed_threads(), FOR_ANY);
+        };
+        for _ in 0..20 {
+            check(1, &|_| {});
+            check(64, &|_| std::thread::yield_now());
+            assert!(pool.started_threads() <= FOR_ANY);
+        }
+        crate::POOL_OF_TEST.set(None);
+    }
+
+    #[test]
+    fn checks_that_run_at_once_add_up_their_threads() {
+        set_up_output();
+        const FOR_ANY: usize = crate::FittedThreads::FOR_ANY_CHECK;
+        let pool = pool_of_at_most(64);
+        let checks: &'static crate::PoolOfChecks =
+            Box::leak(Box::new(crate::PoolOfChecks::new(pool)));
+        let first = crate::FittedThreads::new(Some(checks));
+        assert_eq!(pool.allowed_threads(), FOR_ANY);
+        let second = crate::AllowedThreads::new(Some(checks), 2);
+        assert_eq!(pool.allowed_threads(), FOR_ANY + 2);
+        first.did_read(3 * crate::FittedThreads::SOURCE_BYTES_PER_THREAD);
+        assert_eq!(pool.allowed_threads(), FOR_ANY + 5);
+        drop(first);
+        assert_eq!(pool.allowed_threads(), 2);
+        drop(second);
+        assert_eq!(pool.allowed_threads(), pool.max_threads());
+    }
+
+    #[test]
+    fn a_check_that_begins_while_the_last_ends_keeps_its_release() {
+        let checks = crate::ChecksNow::none();
+        let first = crate::RunsNow::begin(&checks, true);
+        let second = crate::RunsNow::begin(&checks, false);
+        assert_eq!(first.end(), None);
+        assert_eq!(second.end(), Some(true));
+        let third = crate::RunsNow::begin(&checks, true);
+        assert_eq!(third.end(), Some(true));
+        assert_eq!(crate::RunsNow::begin(&checks, false).end(), Some(false));
+
+        let missed = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..20_000 {
+                        if crate::RunsNow::begin(&checks, true).end() == Some(false) {
+                            missed.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(missed.into_inner(), 0);
+    }
+
+    #[test]
+    fn a_check_limits_the_pool_of_builds_only_while_no_build_runs() {
+        set_up_output();
+        const FOR_ANY: usize = crate::FittedThreads::FOR_ANY_CHECK;
+        let pool = pool_of_at_most(64);
+        let checks: &'static crate::PoolOfChecks =
+            Box::leak(Box::new(crate::PoolOfChecks::of_builds(pool)));
+        let build = crate::BuildNow::begin();
+        pool.limit_threads(4);
+        let check = crate::FittedThreads::new(Some(checks));
+        assert_eq!(pool.allowed_threads(), FOR_ANY);
+        check.did_read(3 * crate::FittedThreads::SOURCE_BYTES_PER_THREAD);
+        assert_eq!(pool.allowed_threads(), FOR_ANY + 3);
+        drop(check);
+        assert_eq!(pool.allowed_threads(), FOR_ANY + 3);
+        pool.allow_threads(32);
+        let check = crate::FittedThreads::new(Some(checks));
+        assert_eq!(pool.allowed_threads(), 32);
+        drop(check);
+        drop(build);
+        let check = crate::FittedThreads::new(Some(checks));
+        assert_eq!(pool.allowed_threads(), FOR_ANY);
+        drop(check);
+        assert_eq!(pool.allowed_threads(), pool.max_threads());
+    }
+
+    #[test]
+    fn a_queued_helper_does_not_keep_the_threads_of_its_check() {
+        set_up_output();
+        static HELPERS_MAY_RUN: AtomicBool = AtomicBool::new(false);
+        const FOR_ANY: usize = crate::FittedThreads::FOR_ANY_CHECK;
+        let pool = pool_of_at_most(1);
+        let checks: &'static crate::PoolOfChecks =
+            Box::leak(Box::new(crate::PoolOfChecks::new(pool)));
+        crate::POOL_OF_TEST.set(Some(pool));
+        schedule_on(pool, || {
+            wait_until(|| HELPERS_MAY_RUN.load(Ordering::SeqCst), "nobody let go")
+        });
+        let caches = ThreadCaches::default();
+        let region = crate::Region::new(&caches, 64, 1, &|_| {});
+        let fitted = crate::FittedThreads::new(Some(checks));
+        let end_of_check = crate::ReleaseThreads(Arc::clone(&fitted));
+        let joinable = Arc::new(crate::JoinableRegion {
+            region: std::ptr::from_ref(&region).cast::<crate::Region<'static>>(),
+            state: core::sync::atomic::AtomicU32::new(0),
+            helpers: crate::Helpers::Fitted {
+                fitted: Arc::clone(&fitted),
+                began: std::time::Instant::now(),
+                asked: AtomicUsize::new(1),
+                most: 8,
+            },
+        });
+        joinable.schedule_helpers(2);
+        joinable.close_and_wait_for_helpers();
+        drop(joinable);
+        let kept = Arc::downgrade(&fitted);
+        drop((end_of_check, fitted));
+        assert!(kept.strong_count() > 0, "no helper is queued");
+        assert_eq!(*checks.allowed.lock(), 0);
+        let later = crate::FittedThreads::new(Some(checks));
+        assert_eq!(*checks.allowed.lock(), FOR_ANY);
+        HELPERS_MAY_RUN.store(true, Ordering::SeqCst);
+        wait_until(|| kept.strong_count() == 0, "the helpers did not run");
+        assert_eq!(*checks.allowed.lock(), FOR_ANY);
+        drop(later);
+        assert_eq!(*checks.allowed.lock(), 0);
+        crate::POOL_OF_TEST.set(None);
+    }
+
+    #[test]
+    fn threads_join_a_region_as_its_check_reads_more() {
+        const MORE: usize = 5;
+        let wanted = crate::FittedThreads::FOR_ANY_CHECK + MORE;
+        let threads = threads_of_fitted_region(&|fitted, begun| {
+            if begun.load(Ordering::SeqCst) == crate::FittedThreads::FOR_ANY_CHECK {
+                fitted.did_read(MORE * crate::FittedThreads::SOURCE_BYTES_PER_THREAD);
+            }
+            wait_until(|| begun.load(Ordering::SeqCst) >= wanted, "nobody joined");
+        });
+        assert!(threads >= wanted, "{threads}");
+    }
+
+    #[test]
+    fn threads_join_a_region_that_takes_long() {
+        let wanted = crate::FittedThreads::FOR_ANY_CHECK + 1;
+        let threads = threads_of_fitted_region(&|_, begun| {
+            wait_until(
+                || {
+                    crate::ask_idle_threads_to_join();
+                    begun.load(Ordering::SeqCst) >= wanted
+                },
+                "nobody joined",
+            );
+        });
+        assert!(threads >= wanted, "{threads}");
     }
 
     #[cfg(target_os = "linux")]
@@ -352,8 +549,12 @@ mod tests {
     }
 
     fn pool_without_spare_threads() -> &'static bun_threading::ThreadPool {
+        pool_of_at_most(8)
+    }
+
+    fn pool_of_at_most(max_threads: u32) -> &'static bun_threading::ThreadPool {
         let config = bun_threading::thread_pool::Config {
-            max_threads: 8,
+            max_threads,
             ..Default::default()
         };
         let pool = bun_threading::ThreadPool::init(config).named("Test");

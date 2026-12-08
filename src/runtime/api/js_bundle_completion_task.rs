@@ -4,6 +4,7 @@ use bun_options_types::TargetExt as _;
 use core::cell::Cell;
 use core::ptr::NonNull;
 use std::io::Write as _;
+use std::sync::Arc;
 
 use bun_alloc::Arena;
 use bun_bundler::aot::PluginSetup;
@@ -56,6 +57,7 @@ pub(crate) struct JSBundleCompletionTask {
     context: jsc::ContextId,
     /// This build's copy of the VM's env.
     env: bun_dotenv::Loader,
+    cli_args: Arc<api::TransformOptions>,
     log: bun_ast::Log,
     result: bun_bundler::Result<BuildResult>,
     plugins: Option<JsPtr<Plugin>>,
@@ -191,6 +193,7 @@ impl JSBundleCompletionTask {
             context,
             // Copy on the JS thread because only the JS thread writes to the VM's loader.
             env: bun_core::handle_oom(vm.env_loader().clone_loaded()),
+            cli_args: Arc::clone(vm.transpiler.get().options.cli_args()),
             log: bun_ast::Log::init(),
             result: Err(bun_bundler::Error::BuildFailed),
             plugins,
@@ -1058,7 +1061,7 @@ impl JSBundleCompletionTask {
             transpiler.options.emit_dce_annotations = false;
         }
 
-        transpiler.configure_linker();
+        transpiler.configure_from_tsconfig();
         transpiler.configure_defines()?;
 
         // After configure_defines(): downloading the target reads proxy/TLS settings from the loaded env.
@@ -1186,6 +1189,7 @@ impl JSBundleCompletionTask {
         let opts = Self::transform_options(&self.config);
         let env = Some(&raw mut self.env);
         let transpiler = transpiler.insert(Transpiler::init(heap, log, opts, env)?);
+        transpiler.options.cli_args = Some(Arc::clone(&self.cli_args));
         let config = Self::configure_bundler(&mut self.config, &mut self.declarations, transpiler)?;
         transpiler.resolver.generation = generation;
 

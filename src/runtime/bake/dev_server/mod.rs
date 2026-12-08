@@ -9,7 +9,6 @@
 //! Theorized and designed over 2 years out of pure love —— paper clover <3
 //! For questions about its core philosophy, email `devserver@paperclover.net`
 
-use ::core::ffi::c_void;
 use bun_bundler::mal_prelude::*;
 use std::io::Write as _;
 use std::sync::Arc;
@@ -27,7 +26,7 @@ use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsResult};
 use bun_jsc::{LogJsc as _, StringJsc as _};
 use bun_paths as paths;
 use bun_sys as sys;
-use bun_uws::{self as uws, AnyResponse, Opcode, Request, WebSocketUpgradeContext};
+use bun_uws::{self as uws, AnyResponse, Opcode, Request};
 use bun_watcher::WatchItemColumns as _;
 use bun_wyhash::{Wyhash, hash};
 
@@ -90,15 +89,15 @@ use bundle::{RouteIndexAndRecurseFlag, TestingBatch};
 use deferred_request::{DeferredScriptRequest, Handler, ResponseAndMethod};
 pub(crate) use directory_watch_store::DirectoryWatchStore;
 use ensure_route::{
-    BundleQueueType, HTMLRouter, ReqOrSaved, RequestEnsureRouteBundledCtx, ensure_route_is_bundled,
+    BundleQueueType, HTMLRouter, RequestEnsureRouteBundledCtx, ensure_route_is_bundled,
     trace_route_failures,
 };
 use failures::mark_all_route_children;
 pub(crate) use finalize::{CachedFileIndex, HotUpdateContext};
 pub(crate) use hot_reload_event::{HotReloadEvent, PendingReloadEvent};
 use http::{
-    DevHandlerId, dev_route_tramp, extract_pathname_from_url, host_forbidden,
-    is_allowed_dev_origin, on_outdated_js_corked, origin_forbidden,
+    DevHandlerId, extract_pathname_from_url, host_forbidden, is_allowed_dev_origin, on_dev_route,
+    on_outdated_js_corked, origin_forbidden,
 };
 pub(crate) use http::{is_allowed_dev_host, is_allowed_host_header};
 pub(crate) use lifecycle::init;
@@ -228,32 +227,6 @@ pub(crate) mod serialized_failure;
 pub(crate) mod source_map_store;
 
 pub(crate) use serialized_failure::SerializedFailure;
-
-/// Local response trait — the response type is a generic bound.
-/// Method shapes mirror `bun_uws_sys::Response<SSL>` so the `R`-generic
-/// bodies type-check. `bun_uws` exposes no equivalent trait; if it ever
-/// grows one, this can be replaced by it.
-pub(crate) trait ResponseLike {
-    fn write_status(&mut self, status: &[u8]);
-    fn end(&mut self, data: &[u8], close_connection: bool);
-    fn as_any_response(&mut self) -> bun_uws::AnyResponse;
-}
-
-// `AnyResponse` already type-erases SSL/TCP/H3 — it satisfies `resp: anytype`
-// trivially. The trait methods take `&mut self` (matching `Response<SSL>`'s
-// shape); `AnyResponse` is `Copy`, so the inherent by-value methods are called
-// on `*self`.
-impl ResponseLike for bun_uws::AnyResponse {
-    fn write_status(&mut self, status: &[u8]) {
-        (*self).write_status(status)
-    }
-    fn end(&mut self, data: &[u8], close_connection: bool) {
-        (*self).end(data, close_connection)
-    }
-    fn as_any_response(&mut self) -> bun_uws::AnyResponse {
-        *self
-    }
-}
 
 /// `DevServer.HmrSocket` — per-WebSocket state. Method bodies (open/close/
 /// message handlers) live in [`hmr_socket`].

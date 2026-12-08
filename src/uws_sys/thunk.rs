@@ -36,7 +36,7 @@ use core::ptr::NonNull;
 /// owns no Rust bytes (i.e. an opaque-extern-type stand-in). Both invariants
 /// are additionally enforced at compile time by `const { assert! }` in
 /// [`Self::as_handle`], so a bad impl fails to build rather than causing UB.
-pub unsafe trait OpaqueHandle: Sized {
+pub(crate) unsafe trait OpaqueHandle: Sized {
     /// Re-type a raw uWS handle as `&mut Self` without `unsafe` at the call
     /// site. See the trait docs for why this is sound for ZST opaques.
     #[inline(always)]
@@ -74,7 +74,7 @@ pub unsafe trait OpaqueHandle: Sized {
 /// inline `const { assert!() }`, so a non-ZST `H` is a *compile* error at the
 /// monomorphisation site — which is what lets this be a *safe* fn (S016).
 /// Thin re-export of [`bun_core::ffi::conjure_zst`] kept for the shorter
-/// `thunk::zst::<H>()` spelling at the ~20 uWS trampoline call sites.
+/// `thunk::zst::<H>()` spelling at the uWS trampoline call sites.
 #[inline(always)]
 pub(crate) fn zst<H: Copy>() -> H {
     bun_core::ffi::conjure_zst::<H>()

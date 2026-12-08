@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/net/symbols.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 9dfef12efd4a3f9437fe4f57e51e87ff0d4e0ad9d41aa596743c243155bb677f.
+// Written against that file with the SHA-256 7ea0d6cf8a017df30eb4843b5e7ad1834237617c5a8b98a36bab779b4eb3d57a.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 export default {
@@ -19,11 +19,11 @@ export default {
   kForeignListener: Symbol("kForeignListener"),
   // A function that node:http puts on a socket it handed to 'connect' or 'upgrade'. net.Socket calls it when the connection has closed.
   kHandleClosed: Symbol("kHandleClosed"),
-  // http.Server.prototype method. Here for whoever tells such a server from a net.Server without loading node:http.
-  kHTTPRealListen: Symbol("kRealListen"),
   kPreHandshakeWrite: Symbol("kPreHandshakeWrite"),
   // `{ pskCallback, pskIdentityHint }` on a tls.Server or a TLSSocket that was given them.
   kPsk: Symbol("kPsk"),
+  // http.Server.prototype method that starts the native server. process.send() asks a net.Server for it, and that loads none of node:http.
+  kRealListen: Symbol("kRealListen"),
   // net.Socket.prototype method for child_process: Node's handle.readStop().
   kReadStop: Symbol("kReadStop"),
   // Internal handshake-settled signal: server-side sockets emit no user
@@ -66,10 +66,10 @@ export default {
   readonly kSharesWrites: unique symbol;
   readonly kForeignListener: unique symbol;
   readonly kHandleClosed: unique symbol;
-  readonly kHTTPRealListen: unique symbol;
   readonly kPreHandshakeWrite: unique symbol;
   readonly kEnableTrace: unique symbol;
   readonly kPsk: unique symbol;
+  readonly kRealListen: unique symbol;
   readonly kReadStop: unique symbol;
   readonly kSecureConnectDone: unique symbol;
   readonly kSNIError: unique symbol;

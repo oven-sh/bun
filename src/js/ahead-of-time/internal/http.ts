@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/http.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 3e8ab221ff635feda1b09308b81a1f0eaadfac0617509e4f23c3031697f7cc05.
+// Written against that file with the SHA-256 93ecfe969e1fa4507f2ed8434de44227c7764f80f93e3c91326d1176ed299fdd.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 const { isIPv4 } = require("internal/net/isIP");
@@ -17,8 +17,6 @@ const kMadeOverHandle = Symbol("handle");
 const kLeaveHttp = Symbol("kLeaveHttp");
 // On a server socket: the stream that 'upgrade' got in its place, while the body of the request is incomplete.
 const kUpgradeStream = Symbol("kUpgradeStream");
-const netSymbols = require("internal/net/symbols");
-const kRealListen: typeof netSymbols.kHTTPRealListen = netSymbols.kHTTPRealListen;
 const noBodySymbol = Symbol("noBody");
 const tlsSymbol = Symbol("tls");
 const kAbortController = Symbol.for("kAbortController");
@@ -508,16 +506,6 @@ declare global {
       [kHighWaterMark]: number | undefined;
       [kUniqueHeaders]: Set<string> | null;
       [kIncomingMessage]: IncomingMessageConstructor | undefined;
-      [kRealListen](
-        tls: HttpServerTLSOptions | null,
-        port: number | string | undefined,
-        host: string | undefined,
-        socketPath: string | undefined,
-        reusePort: boolean,
-        ipv6Only: boolean,
-        fd?: number,
-        wildcard?: string,
-      ): void;
       [kLeaveHttp](socket: HttpServerSocket, request: IncomingMessage): void;
     }
 
@@ -732,7 +720,6 @@ export {
   kPendingCallbacks,
   kPerRequestCheckServerIdentity,
   kProxyConfig,
-  kRealListen,
   kRejectNonStandardBodyWrites,
   kReqShouldKeepAlive,
   kSkipPendingData,

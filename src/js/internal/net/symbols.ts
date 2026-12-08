@@ -15,11 +15,11 @@ export default {
   kForeignListener: Symbol("kForeignListener"),
   // A function that node:http puts on a socket it handed to 'connect' or 'upgrade'. net.Socket calls it when the connection has closed.
   kHandleClosed: Symbol("kHandleClosed"),
-  // http.Server.prototype method. Here for whoever tells such a server from a net.Server without loading node:http.
-  kHTTPRealListen: Symbol("kRealListen"),
   kPreHandshakeWrite: Symbol("kPreHandshakeWrite"),
   // `{ pskCallback, pskIdentityHint }` on a tls.Server or a TLSSocket that was given them.
   kPsk: Symbol("kPsk"),
+  // http.Server.prototype method that starts the native server. process.send() asks a net.Server for it, and that loads none of node:http.
+  kRealListen: Symbol("kRealListen"),
   // net.Socket.prototype method for child_process: Node's handle.readStop().
   kReadStop: Symbol("kReadStop"),
   // Internal handshake-settled signal: server-side sockets emit no user

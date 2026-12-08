@@ -124,7 +124,7 @@ public:
             && !HttpContext<SSL>::fromSocket((us_socket_t *) this)->isNodeHttp();
     }
 
-    /* Ends the header section of every HTTP/1 response but one that node:http writes whole (tryWriteWholeResponse() in NodeHTTP.cpp). Decides the framing once, and writes the headers uWS owns unless the caller wrote them. */
+    /* Ends the header section of every HTTP/1 response but one whose head node:http writes itself (tryWriteHeadAndBody() in NodeHTTP.cpp). Decides the framing once, and writes the headers uWS owns unless the caller wrote them. */
     void terminateHeaders(uint64_t bodyLength) {
         using Data = HttpResponseData<SSL>;
         writeStatus(HTTP_200_OK);

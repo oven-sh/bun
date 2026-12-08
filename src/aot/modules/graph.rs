@@ -25,7 +25,7 @@ use crate::ir::parallel::{InParallel, for_each_mut};
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{MemberStores, SymbolId};
 use bun_sema::components::strongly_connected_components;
-use bun_sema::hir::{ExprId, FnId};
+use bun_sema::hir::{ExprId, FnId, PatId};
 use bun_sema::import_sites::{ImportSiteKind, JsxImport};
 use bun_sema::program::{FileId, Sym};
 use bun_sema::resolve::ExternalKind;
@@ -105,6 +105,8 @@ pub(super) struct FileRow {
     pub evaluating_sites: Vec<(SiteKey, StoredSite)>,
     pub unread_sites: Vec<(ExprId, bool)>,
     pub destructured_holders: Vec<(ExprId, (SymbolId, ModuleRef))>,
+    pub patterns_of_import_calls: Vec<(PatId, ModuleRef)>,
+    pub members_of_import_calls: Vec<ExprId>,
     pub holders: Vec<Holder>,
     pub holders_by_call: OnceLock<Vec<u32>>,
     pub answer_members: Vec<(ExprId, AnswerMember)>,

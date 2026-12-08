@@ -37,6 +37,13 @@ export const NodeHTTPResponse = b.class({
     abort: { capability: "js" },
     bufferedAmount: { getter: b.u64, pure: true },
     end: { ...method, ...body, returns: b.any.returning("number", "undefined"), length: 2 },
+    /** `end()` behind a body that has been written whole. `undefined`: nothing was done. */
+    endWrittenBody: {
+      ...method,
+      args: { strictContentLength: b.any },
+      returns: b.any.returning("number", "undefined"),
+      passThis: true,
+    },
     endWrittenElsewhere: { capability: "js" },
     finished: { getter: b.bool, pure: true },
     flags: { getter: b.i32, pure: true },
@@ -61,6 +68,14 @@ export const NodeHTTPResponse = b.class({
     },
     write: { ...method, ...body, returns: b.any.returning("number"), length: 3 },
     writeContinue: { capability: "js", throws: true },
+    /** `writeHeadAndWrite` for the usual arguments, read as they are. `undefined`: nothing was written. */
+    writeFirstChunk: {
+      ...method,
+      args: { args: b.any.variadic },
+      returns: b.any.returning("number", "undefined"),
+      rustName: "write_first_chunk_as_given",
+      length: 8,
+    },
     writeHead: { args: { ...head, ...autoHeaders }, capability: "js", throws: true, length: 3 },
     writeHeadAndEnd: {
       ...method,

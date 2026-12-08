@@ -53,6 +53,7 @@ const {
   kSharesWrites,
   kForeignListener,
   kHandleClosed,
+  kRealListen,
   kSNIContexts,
   kInnerTLSServer,
   readInProgress,
@@ -64,7 +65,6 @@ const {
   kHandle,
   kLeaveHttp,
   httpServerParts,
-  kRealListen,
   kUpgradeStream,
   tlsSymbol,
   kPendingCallbacks,
@@ -3740,14 +3740,10 @@ function failCallbacksStillHeld(res, socket) {
   if (res[kPendingFinish] !== undefined) failHeldCallbacks(res, res[kErrored] ?? socket.errored);
 }
 
-// Node sends the writes of a tick at its end, so a destroy() in that tick fails them.
-function afterWriteNT(res, handle, callback) {
-  if (res.destroyed) return callback(res[kErrored] ?? $ERR_STREAM_DESTROYED("write"));
-  // The callback reports that the bytes reached the socket: uncork them before it can destroy the response.
-  if (!res.finished) handle.flushHeaders();
-  if (handle.bufferedAmount === 0) return callback();
-  res[kPendingCallbacks].push(callback);
-  handle.onwritable ??= allowWritesToContinue.bind(res);
+// What the callback writes is a chunk of its own.
+function afterWriteNT(res, callback) {
+  if (res[kAccountingFlushScheduled]) res[kAccountingFlushScheduled] = false;
+  callback();
 }
 
 ServerResponse.prototype._ended = false;
@@ -4116,6 +4112,16 @@ ServerResponse.prototype.write = function (chunk, encoding, callback) {
 
   noteResponseWrite(this);
   this._callPendingCallbacks();
+  if (callback) {
+    // A write callback reports that its bytes reached the socket: uncork them before the callback can destroy the response.
+    handle.flushHeaders();
+    if (handle.bufferedAmount > 0) {
+      this[kPendingCallbacks].push(callback);
+      handle.onwritable = allowWritesToContinue.bind(this);
+      return false;
+    }
+    process.nextTick(afterWriteNT, this, callback);
+  }
 
   // Like Node.js, writes are accounted against the high water mark even when
   // the transport accepted them synchronously: once the bytes handed off in
@@ -4136,7 +4142,6 @@ ServerResponse.prototype.write = function (chunk, encoding, callback) {
     this[kBytesBuffered] = (this[kBytesBuffered] ?? 0) + written;
     scheduleWriteAccountingFlush(this);
   }
-  if (callback) process.nextTick(afterWriteNT, this, handle, callback);
 
   // An empty chunk reports the count too: Node returns state.length < highWaterMark for every write.
   const buffered = this[kBytesBuffered];

@@ -260,7 +260,7 @@ function readEvaluatedModules(file: string): Buffer[] {
   return Array.from({ length: count }, (_, id) => {
     const [start, length] = [16, 20].map(at => section.readUInt32LE(records + id * 24 + at));
     const code = section.subarray(data + start, data + start + length);
-    return code.readUInt32LE(0) === zstdFrameMagic ? zstdDecompressSync(code) : code;
+    return length >= 4 && code.readUInt32LE(0) === zstdFrameMagic ? zstdDecompressSync(code) : code;
   });
 }
 

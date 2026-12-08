@@ -4948,6 +4948,7 @@ impl<'p, 's> Checker<'p, 's> {
         //   function that gets its type immediately.
         // - It gets the signature that a call has been assigned since, before the call's errors are reported.
         // - It gets no predicate (`noTypePredicate`) from the function whose predicate is being inferred.
+        // - It gets the type that a read through a class has assigned to the property.
         // - It gets the mapped type whose key's constraint is being resolved.
         // - It gets the members that have the error type for the type arguments that are being resolved.
         // - It's below a stale entry, where `findResolutionCycleStartIndex` stops.
@@ -4977,6 +4978,7 @@ impl<'p, 's> Checker<'p, 's> {
                 || self.ends_at_signature_request_for_inference(i)
                 || self.ends_at_resolved_call(q, i)
                 || self.ends_at_predicate_in_progress(i)
+                || self.ends_at_instantiated_property(i)
                 || self.is_below_stale_resolution(i)
                 || self.ends_behind_result(i)
                 || matches!(q, Query::TypeNode(..)) && self.is_below_parameter_with_result(i)
@@ -5057,6 +5059,17 @@ impl<'p, 's> Checker<'p, 's> {
         ) && !self.is_resolution(q);
         // From the top: the innermost resolution is the nearest.
         !(marked && restarts && (self.frames[i + 1..].iter().rev()).any(|frame| frame.circular))
+    }
+
+    /// True if the first resolution above `stack[i]` is that of a property that has since been read through its class.
+    /// `getTypeOfInstantiatedSymbol` has assigned the type then, although the property is still being resolved.
+    fn ends_at_instantiated_property(&self, i: usize) -> bool {
+        if self.instantiated_symbol_links.is_empty() {
+            return false;
+        }
+        let mut above = self.stack[i + 1..].iter();
+        matches!(above.find(|&&q| self.is_resolution(q)), Some(Query::Symbol(property))
+            if self.instantiated_symbol_links.contains_key(property))
     }
 
     /// True if `q` requests the members of a type literal, of a function, class, enum or module as a value,

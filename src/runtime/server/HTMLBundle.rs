@@ -413,9 +413,7 @@ impl Route {
             }
         }
 
-        for condition in
-            bundler_options::ESMConditions::for_other_graph(&args.conditions, bun_ast::Target::Bun)
-        {
+        for condition in bundler_options::ESMConditions::for_other_graph(&args.conditions) {
             config.conditions.insert(condition)?;
         }
 

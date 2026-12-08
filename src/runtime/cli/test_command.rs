@@ -3944,9 +3944,6 @@ impl TestCommand {
                         continue;
                     }
                     vm.event_loop().auto_tick_asleep();
-                    if buntest.phase.get() == bun_test::Phase::Done {
-                        break;
-                    }
                     vm.event_loop().tick();
 
                     while prev_unhandled_count < vm.unhandled_error_counter.get() {

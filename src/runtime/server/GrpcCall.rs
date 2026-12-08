@@ -143,7 +143,7 @@ impl GrpcCall {
         server_js: JSValue,
         method: GrpcMethod,
         start: JSValue,
-        request: &mut h2::Request,
+        request: &h2::Request,
         response: &mut h2::Response,
     ) {
         removable_definition!(ServeHttp2, GrpcCall::accept);
@@ -236,7 +236,7 @@ impl GrpcCall {
         let response = AnyResponse::H2(response);
         response.on_aborted_ref(|call: RefPtr<Self>, _| call.on_aborted(), &call);
         response.on_data(
-            |call: *mut Self, chunk: &[u8], is_last| {
+            |call: *mut Self, _, chunk: &[u8], is_last| {
                 // SAFETY: `Stream` holds a ref until `detach` has cleared this handler.
                 unsafe { RefPtr::init_ref(call) }.on_data(chunk, is_last);
             },
@@ -653,7 +653,7 @@ impl Encoding {
 const NOT_IMPLEMENTED: &[u8] = b"The method is not implemented";
 
 #[inline(never)]
-pub(crate) fn on_unknown_method(request: &mut h2::Request, response: &mut h2::Response) {
+pub(crate) fn on_unknown_method(request: &h2::Request, response: &mut h2::Response) {
     removable_definition!(ServeHttp2, on_unknown_method);
     match request.method() == b"post" && is_grpc(request) {
         true => end_with_status(response, status::UNIMPLEMENTED, NOT_IMPLEMENTED),
@@ -666,7 +666,7 @@ pub(crate) fn refuse_version(response: AnyResponse) {
     response.end(b"gRPC requires HTTP/2", false);
 }
 
-fn is_grpc(request: &mut h2::Request) -> bool {
+fn is_grpc(request: &h2::Request) -> bool {
     const GRPC: &[u8] = b"application/grpc";
     const PROTO: &[u8] = b"+proto";
     let value = request.header(b"content-type").unwrap_or_default();

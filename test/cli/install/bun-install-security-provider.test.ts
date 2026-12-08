@@ -1396,3 +1396,78 @@ describe.concurrent("where the scanner is looked up", () => {
     expect(await install(files)).toEqual({ ran: "the project", exitCode: 0 });
   });
 });
+
+// The question shares its terminal with the shell that started `bun install`. The shell reads next, and gets
+// what the answer leaves. A `Bun.Terminal` has no raw mode on Windows, and its line ends differ there.
+describe.skipIf(isWindows).concurrent("the question after a warning takes one line of the terminal", () => {
+  const scanner = `export const scanner = {
+  version: "1",
+  scan: async ({ packages }) => packages.map(p => ({ package: p.name, level: "warn", description: "a warning", url: null })),
+};`;
+  const shell = `
+    const { exitCode } = Bun.spawnSync({ cmd: [process.execPath, "install"], stdio: ["inherit", "inherit", "inherit"] });
+    console.log("EXIT=" + exitCode + ";");
+    const next = Buffer.alloc(64);
+    const length = require("fs").readSync(0, next);
+    console.log("NEXT=" + JSON.stringify(next.toString("latin1", 0, length)) + ";");`;
+
+  async function answer(line: string, { raw }: { raw: boolean }) {
+    using dir = tempDir("scanner-question", {
+      "package.json": JSON.stringify({ name: "app", version: "1.0.0", dependencies: { dep: "file:./dep" } }),
+      "dep/package.json": JSON.stringify({ name: "dep", version: "1.0.0" }),
+      "bunfig.toml": Bun.TOML.stringify({ install: { security: { scanner: "./scanner.ts" } } }),
+      "scanner.ts": scanner,
+    });
+    const decoder = new TextDecoder();
+    let output = "";
+    let step = 0;
+    const done = Promise.withResolvers<void>();
+    await using terminal = new Bun.Terminal({
+      data(terminal, chunk) {
+        output += decoder.decode(chunk, { stream: true });
+        if (step === 0 && output.includes("Continue anyway? [y/N] ")) {
+          step = 1;
+          terminal.write(line);
+        }
+        if (step === 1 && output.includes("EXIT=")) {
+          step = 2;
+          terminal.write("shell\n");
+        }
+        if (/NEXT=.*;/.test(output)) done.resolve();
+      },
+    });
+    if (raw) terminal.setRawMode(true);
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", shell], cwd: String(dir), env: bunEnv, terminal });
+    await Promise.race([done.promise, proc.exited]);
+    return {
+      exitCode: Number(output.match(/EXIT=(\d+);/)?.[1]),
+      next: JSON.parse(output.match(/NEXT=(.*);/)?.[1] ?? "null"),
+      continued: output.includes("Continuing with installation..."),
+    };
+  }
+
+  const yes = { exitCode: 0, next: "shell\n", continued: true };
+  const no = { exitCode: 1, next: "shell\n", continued: false };
+
+  it.each([
+    ["y\n", yes],
+    ["Y\n", yes],
+    ["\n", no],
+    ["n\n", no],
+    ["yes\n", no],
+    ["nope\n", no],
+  ])("%j", async (line, expected) => {
+    expect(await answer(line, { raw: false })).toEqual(expected);
+  });
+
+  // In raw mode the terminal does not turn CR into LF, so these lines arrive as they are.
+  it.each([
+    ["y\r\n", yes],
+    ["\r\n", no],
+    ["n\r\n", no],
+    ["yes\r\n", no],
+    ["\rx\n", no],
+  ])("%j as it is", async (line, expected) => {
+    expect(await answer(line, { raw: true })).toEqual(expected);
+  });
+});

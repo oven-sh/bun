@@ -566,6 +566,105 @@ test("confirm (no) windows newline", async () => {
   expect(await proc.stderr.text()).toBe("No\n");
 });
 
+async function dialogs(script, stdin) {
+  await using proc = spawn({
+    cmd: [bunExe(), "-e", `console.error(JSON.stringify(${script}))`],
+    stdio: ["pipe", "pipe", "pipe"],
+    env: bunEnv,
+  });
+  proc.stdin.write(stdin);
+  await proc.stdin.end();
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  return { result: stderr.trim() && JSON.parse(stderr), exitCode };
+}
+
+// confirm() takes the whole line of its answer, so that the next reader of stdin starts at the next line.
+describe("confirm reads one line", () => {
+  const answers = [
+    ["", false],
+    ["y", true],
+    ["Y", true],
+    ["n", false],
+    ["N", false],
+    ["yes", false],
+    ["poask", false],
+    ["no\rway", false],
+    ["y\rabc", false],
+    ["\rx", false],
+    ["y ", false],
+    [" y", false],
+    ["yy", false],
+  ];
+  const lines = [
+    ...answers.flatMap(([answer, expected]) => ["\n", "\r\n"].map(eol => [answer, eol, expected])),
+    ["y\r", "\r\n", false],
+  ];
+
+  test.concurrent.each(lines)("%j then %j is %p, and the next readers get the rest", async (answer, eol, expected) => {
+    expect(
+      await dialogs(`[confirm("Q1?"), confirm("Q2?"), await Bun.stdin.text()]`, answer + eol + "y" + eol + "REST\n"),
+    ).toEqual({ result: [expected, true, "REST\n"], exitCode: 0 });
+  });
+
+  test.concurrent("alert after a rejected CRLF answer waits for its own line", async () => {
+    expect(await dialogs(`[confirm("Q1?"), alert("A"), confirm("Q2?")]`, "N\r\n\r\ny\r\n")).toEqual({
+      result: [false, null, true],
+      exitCode: 0,
+    });
+  });
+
+  test.concurrent("prompt after a rejected CRLF answer gets its own line", async () => {
+    expect(await dialogs(`[confirm("Q1?"), prompt("Q2?")]`, "N\r\nanswer\r\n")).toEqual({
+      result: [false, "answer"],
+      exitCode: 0,
+    });
+  });
+
+  test.concurrent.each(["", "N", "y", "N\r", "y\r"])("%j then end of stdin is false", async stdin => {
+    expect(await dialogs(`[confirm("Q1?"), confirm("Q2?")]`, stdin)).toEqual({ result: [false, false], exitCode: 0 });
+  });
+
+  // On a terminal in raw mode Enter is a lone CR, which does not end a line. `setRawMode` of a
+  // `Bun.Terminal` does nothing on Windows.
+  test.skipIf(isWindows)("on a raw terminal the answer ends at LF, not at CR", async () => {
+    const decoder = new TextDecoder();
+    let output = "";
+    let step = 0;
+    const done = Promise.withResolvers();
+    await using terminal = new Bun.Terminal({
+      data(terminal, chunk) {
+        output += decoder.decode(chunk, { stream: true });
+        if (step === 0 && output.includes("Q? [y/N] ")) {
+          step = 1;
+          terminal.write("n\rX\n");
+        }
+        if (step === 1 && output.includes("CONFIRMED")) {
+          step = 2;
+          terminal.write("REST\n");
+        }
+        if (output.includes("RESULT=")) done.resolve();
+      },
+    });
+    terminal.setRawMode(true);
+    await using proc = spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const answer = confirm("Q?");
+         console.log("CONFIRMED");
+         const rest = Buffer.alloc(16);
+         const length = require("fs").readSync(0, rest);
+         console.log("RESULT=" + JSON.stringify([answer, rest.toString("latin1", 0, length)]) + ";");`,
+      ],
+      env: bunEnv,
+      terminal,
+    });
+    await Promise.race([done.promise, proc.exited]);
+    expect(output.match(/RESULT=(.*);/)?.[1]).toBe(JSON.stringify([false, "REST\n"]));
+    expect(await proc.exited).toBe(0);
+  });
+});
+
 test.skipIf(!isWindows)("prompt retries the read when it is cancelled", async () => {
   using dir = tempDir("prompt-cancelled", {
     "forward-fd.js": `process.exitCode = await Bun.spawn([process.execPath, "main.js"], { stdio: [3, "inherit", "inherit"] }).exited;`,

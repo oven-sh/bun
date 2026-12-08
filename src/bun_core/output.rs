@@ -2458,8 +2458,9 @@ impl BufferedStdin {
     }
 }
 
-/// Unbuffered stdin byte reader.
-/// Each `take_byte` is a 1-byte blocking read on the process stdin.
+/// Unbuffered stdin reader.
+/// Each byte is a 1-byte blocking read on the process stdin, so a read never
+/// takes bytes past the ones it returns or skips.
 pub struct StdinReader {
     fd: Fd,
 }
@@ -2474,10 +2475,40 @@ impl StdinReader {
             _ => Ok(one[0]),
         }
     }
+
+    /// Consume one line, through its LF. Stops early on EOF or an I/O error.
+    pub fn skip_line(&mut self) {
+        while !matches!(self.take_byte(), Ok(b'\n') | Err(_)) {}
+    }
+
+    /// Consume one line, through its LF, and return whether it is `y` or `Y`.
+    /// One CR before the LF is part of the line end. A line that EOF or an
+    /// I/O error cuts short is not a yes.
+    pub fn read_yes(&mut self) -> bool {
+        let mut line = [0u8; 2];
+        let mut len: usize = 0;
+        loop {
+            match self.take_byte() {
+                Ok(b'\n') => {
+                    return matches!(
+                        (len, line),
+                        (1, [b'y' | b'Y', _]) | (2, [b'y' | b'Y', b'\r'])
+                    );
+                }
+                Ok(byte) => {
+                    if let Some(slot) = line.get_mut(len) {
+                        *slot = byte;
+                    }
+                    len = len.saturating_add(1);
+                }
+                Err(_) => return false,
+            }
+        }
+    }
 }
 
-/// Fresh, unbuffered stdin
-/// reader. Used by `alert()`/`confirm()` which read a handful of bytes.
+/// Fresh, unbuffered stdin reader. Used by `alert()`, `confirm()` and the
+/// y/N questions of the CLI, which must leave the rest of stdin unread.
 #[inline]
 pub fn stdin_reader() -> StdinReader {
     StdinReader { fd: Fd::stdin() }

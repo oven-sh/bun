@@ -235,6 +235,13 @@ pub(crate) enum AnyGlobWalker {
 }
 
 impl AnyGlobWalker {
+    fn bind_root(&mut self) {
+        match self {
+            AnyGlobWalker::Fs(walker) => walker.bind_root(),
+            AnyGlobWalker::Standalone(walker) => walker.bind_root(),
+        }
+    }
+
     fn walk(&mut self) -> Result<bun_sys::Result<()>, bun_core::Error> {
         match self {
             AnyGlobWalker::Fs(walker) => walker.walk(),
@@ -423,7 +430,8 @@ impl Glob {
         cx: &mut JsScope<'a>,
         options: Option<GlobScanArgument<'a>>,
     ) -> Result<JsLocal<'a>, ScanError<'a>> {
-        let walker = self.make_glob_walker(options, "scan")?;
+        let mut walker = self.make_glob_walker(options, "scan")?;
+        walker.bind_root();
         let promise = JSPromiseStrong::init(cx.global());
         let value = promise.value();
         Job::<WalkTask>::schedule(

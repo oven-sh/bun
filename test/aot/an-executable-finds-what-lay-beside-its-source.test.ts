@@ -3,6 +3,7 @@
 import { expect } from "bun:test";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { mkfifo } from "mkfifo";
 import { join } from "path";
 import { built, spawned, withoutDebugInformation } from "./harness/commands";
 import { afterAll } from "./harness/default-timeout";
@@ -21,7 +22,38 @@ const show = async (what, answer) => {
   console.log(what + ":", value);
 };
 const page = path.join(__dirname, "public", "index.html");
-(async () => {
+// With the FIFOs that it is given: every thread of the pool reads one and waits for its writer, so the scan starts after the second process.chdir().
+const scanBeforeTheThreadsAreFree = async fifos => {
+  const reads = fifos.map(fifo => fs.promises.readFile(fifo));
+  const writers = [];
+  let scan;
+  try {
+    const deadline = Date.now() + 30_000;
+    for (const fifo of fifos) {
+      for (;;) {
+        try {
+          // ENXIO until a thread of the pool has the FIFO open.
+          writers.push(fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK));
+          break;
+        } catch (error) {
+          if (error.code !== "ENXIO" || Date.now() > deadline) throw error;
+          await new Promise(resolve => setImmediate(resolve));
+        }
+      }
+    }
+    process.chdir(__dirname);
+    scan = Array.fromAsync(new Bun.Glob("*.html").scan({ cwd: "public" }));
+    process.chdir(path.join(__dirname, "commands"));
+  } finally {
+    // A read ends when its FIFO has had a writer.
+    const unopened = fifos.slice(writers.length);
+    for (const writer of writers) fs.closeSync(writer);
+    for (const fifo of unopened) fs.closeSync(fs.openSync(fifo, "w"));
+    await Promise.all(reads);
+  }
+  await show("Bun.Glob, a relative folder and then process.chdir()", async () => (await scan).join());
+};
+const everything = async () => {
   await show("__dirname", () => path.basename(__dirname));
   await show("__filename", () => path.relative(__dirname, __filename));
   await show("readFileSync", () => fs.readFileSync(page, "utf8").trim());
@@ -54,7 +86,8 @@ const page = path.join(__dirname, "public", "index.html");
   }));
   await show("a file that nobody embedded", () => fs.readFileSync(path.join(__dirname, "beside", "plain.txt"), "utf8").trim());
   await show("process.chdir(__dirname)", () => (process.chdir(__dirname), fs.readFileSync("public/index.html", "utf8").trim()));
-})();
+};
+process.argv.length > 2 ? scanBeforeTheThreadsAreFree(process.argv.slice(2)) : everything();
 `;
 
 // Its entry point lies in bin/, so the commands lie above the folder in which it is built.
@@ -122,6 +155,29 @@ describe("compile/aot/an executable finds what lay beside its source", () => {
       renameSync(away, source);
     }
   });
+
+  // The working directory is on the disk, and "public" below it is in the executable alone. FIFOs need POSIX.
+  test.skipIf(isWindows)(
+    "a relative folder that it holds is the one of the working directory in which scan() was called",
+    async () => {
+      const poolThreads = 2;
+      const fifos = Array.from({ length: poolThreads }, (_, index) => join(elsewhere, `fifo${index}`));
+      for (const fifo of fifos) mkfifo(fifo);
+      renameSync(join(source, "public"), join(root, "public-moved-away"));
+      try {
+        const environment = { ...bunEnv, UV_THREADPOOL_SIZE: String(poolThreads) };
+        const run = await spawned([executable("compiled"), ...fifos], elsewhere, environment);
+        expect(run).toMatchObject({
+          stdout: "Bun.Glob, a relative folder and then process.chdir(): index.html\n",
+          stderr: "",
+          exitCode: 0,
+        });
+      } finally {
+        renameSync(join(root, "public-moved-away"), join(source, "public"));
+        for (const fifo of fifos) rmSync(fifo);
+      }
+    },
+  );
 
   test("where the folder of the build is gone a tool in bin/ finds the commands beside bin/", async () => {
     const before = await linesOf("tool");

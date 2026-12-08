@@ -1572,6 +1572,7 @@ static JSC::EncodedJSValue jsBufferPrototypeFunction_fillBody(JSC::JSGlobalObjec
             hasOwnLength = true;
         }
     } else if (value.isInt32() && callFrame->argumentCount() == 1 && limit) {
+        // Nothing is coerced here, so `limit` is still the length.
         memset(castedThis->typedVector(), static_cast<uint8_t>(value.asInt32()), limit);
         return JSValue::encode(castedThis);
     }

@@ -4965,6 +4965,7 @@ impl<'p, 's> Checker<'p, 's> {
         // - It gets the signature that a call has been assigned since, before the call's errors are reported.
         // - It gets no predicate (`noTypePredicate`) from the function whose predicate is being inferred.
         // - It gets the type that a read through a class has assigned to the property.
+        // - It gets no variances for the type whose variances are being measured.
         // - It gets the mapped type whose key's constraint is being resolved.
         // - It gets the members that have the error type for the type arguments that are being resolved.
         // - It's below a stale entry, where `findResolutionCycleStartIndex` stops.
@@ -4995,6 +4996,7 @@ impl<'p, 's> Checker<'p, 's> {
                 || self.ends_at_resolved_call(q, i)
                 || self.ends_at_predicate_in_progress(i)
                 || self.ends_at_instantiated_property(i)
+                || self.ends_at_measurement_in_progress(i)
                 || self.is_below_stale_resolution(i)
                 || self.ends_behind_result(i)
                 || matches!(q, Query::TypeNode(..)) && self.is_below_parameter_with_result(i)
@@ -5075,6 +5077,14 @@ impl<'p, 's> Checker<'p, 's> {
         ) && !self.is_resolution(q);
         // From the top: the innermost resolution is the nearest.
         !(marked && restarts && (self.frames[i + 1..].iter().rev()).any(|frame| frame.circular))
+    }
+
+    /// True if `stack[i]` has begun to measure the variances of a type, with no resolution in between. `getVariances` returns an
+    /// empty list until it's done, and types that need it are assumed to be related.
+    fn ends_at_measurement_in_progress(&self, i: usize) -> bool {
+        let mut measurements = self.unfinished_measurements.iter();
+        let first = measurements.find(|it| it.stack_height > i);
+        first.is_some_and(|first| first.stack_height <= self.first_resolution_from(i))
     }
 
     /// True if the first resolution above `stack[i]` is that of a property that has since been read through its class.

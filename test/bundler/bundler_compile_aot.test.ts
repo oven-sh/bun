@@ -177,6 +177,38 @@ test.concurrent("--format has no effect with --aot", async () => {
   expect(await runCommand([join(String(dir), "out")], String(dir))).toMatchObject({ stdout: "1\n", exitCode: 0 });
 });
 
+test.concurrent(
+  "--aot takes a chunk of --format=cjs --target=bun that reads import.meta",
+  async () => {
+    using dir = tempDir("compile-aot-cjs-chunk-import-meta", {
+      "entry.ts": `
+      "use strict";
+      const own = () => import.meta.file;
+      console.log(own(), typeof import.meta.url, typeof import.meta.resolve);
+      console.log(arguments.length, arguments[5] === import.meta, (function () { return this; })() === undefined);
+    `,
+    });
+    const cwd = String(dir);
+    const bundle = await runCommand(
+      [bunExe(), "build", "--format=cjs", "--target=bun", "entry.ts", "--outfile=chunk.cjs"],
+      cwd,
+    );
+    expect(bundle.exitCode).toBe(0);
+    expect(await Bun.file(join(cwd, "chunk.cjs")).text()).toStartWith(
+      "// @bun @bun-cjs\n(function(exports, require, module, __filename, __dirname, $Bun_import_meta) {",
+    );
+    const plain = await runCommand([bunExe(), "chunk.cjs"], cwd);
+    expect(plain).toEqual({ stdout: "chunk.cjs string function\n6 true true\n", stderr: "", exitCode: 0 });
+    const build = await runCommand([bunExe(), "build", "--compile", "--aot", "chunk.cjs", "--outfile", "out"], cwd);
+    expect({ stderr: build.stderr, exitCode: build.exitCode }).toEqual({
+      stderr: expect.not.stringContaining("error"),
+      exitCode: 0,
+    });
+    expect(await runCommand([join(cwd, "out")], cwd)).toEqual(plain);
+  },
+  60_000,
+);
+
 test.concurrent("Bun.ModuleGraph refuses a module that is compiled into the executable", async () => {
   using dir = tempDir("compile-aot-module-graph-refused", {
     "entry.ts": `

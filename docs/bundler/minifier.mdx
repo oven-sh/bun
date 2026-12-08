@@ -967,9 +967,11 @@ x,y,-z
 
 ### Import.meta property inlining
 
-**Mode:** Bundle mode
+**Mode:** Bundle mode, with `--format=cjs` and a `--target` of `node` or `browser`
 
-Inlines `import.meta` properties at build time when values are known.
+CommonJS output for Node.js or the browser has no `import.meta`. The bundler inlines these properties with the paths of the source file at build time.
+
+CommonJS output for `--target=bun` does not inline them. There, `import.meta` is the run-time value of the output file, as in ESM output.
 
 ```ts Input
 import.meta.dir

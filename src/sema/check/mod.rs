@@ -5759,7 +5759,12 @@ impl<'p, 's> Checker<'p, 's> {
         while next != 0 {
             let at = next as usize - 1;
             next = self.frames[at].next_of_class;
-            self.frames[at].is_stored_by_nested_visit |= self.stack[at] == q;
+            if self.stack[at] == q {
+                self.frames[at].is_stored_by_nested_visit = true;
+                // To print the message of an error in this frame, the expression was checked again.
+                self.frames[at].keeps_reported |=
+                    (self.printing_floors.last()).is_some_and(|&floor| at < floor);
+            }
         }
     }
 

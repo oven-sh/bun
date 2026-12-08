@@ -1264,13 +1264,14 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
                 chunk_paths: &chunk_paths,
             })
             .collect();
+        let mut internal_sources = Vec::new();
         if let Some((wanted, builtins)) = &internal_modules {
-            named.extend(wanted.iter().map(|&id| {
-                crate::bytecode_order::Named::InternalModule(
-                    builtins.module(id).map_or(&[][..], |module| module.source),
-                )
-            }));
+            let source_of = |&id: &u32| builtins.module(id)?.source().ok();
+            internal_sources.extend(wanted.iter().map(source_of));
         }
+        named.extend(internal_sources.iter().map(|source| {
+            crate::bytecode_order::Named::InternalModule(source.as_deref().unwrap_or_default())
+        }));
         let mut names = crate::bytecode_order::names_of_all(&named);
         let internal_names = names.split_off(linked_bytecode_chunks.len());
         let mut linked = LinkedBytecode {

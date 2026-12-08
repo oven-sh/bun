@@ -1,4 +1,5 @@
 use bun_exe_format::builtins::Builtins;
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 const HEADER: &[u8] = b"bun-builtins-manifest\t6";
@@ -279,8 +280,8 @@ fn evaluated_texts() -> Option<&'static Builtins<'static>> {
 }
 
 /// What `bun run` evaluates for a module.
-fn evaluated_text(module: u32) -> Option<&'static [u8]> {
-    Some(evaluated_texts()?.module(module)?.source)
+fn evaluated_text(module: u32) -> Option<Cow<'static, [u8]>> {
+    evaluated_texts()?.module(module)?.source().ok()
 }
 
 const NAME_LEN: usize = 63;
@@ -331,7 +332,7 @@ impl Archive {
         match u32_at(&numbers[8..]).checked_sub(1) {
             None => bun_zstd::decompress_alloc(frame).ok(),
             Some(module) => {
-                bun_zstd::decompress_alloc_with_prefix(frame, evaluated_text(module as u32)?).ok()
+                bun_zstd::decompress_alloc_with_prefix(frame, &evaluated_text(module as u32)?).ok()
             }
         }
     }

@@ -142,11 +142,15 @@ function readBuiltinSourceTexts(executable: Buffer): { name: string; text: strin
       dataOffset: field(6),
       dataLength: field(7),
     };
-    if (header.version !== 2 || header.modulesOffset !== builtinModulesHeaderSize) continue;
+    if (header.version !== 3 || header.modulesOffset !== builtinModulesHeaderSize) continue;
     if (header.modulesOffset + header.moduleCount * builtinModuleRecordSize > header.dataOffset) continue;
     if (start + header.dataOffset + header.dataLength > executable.length) continue;
     const data = executable.subarray(start + header.dataOffset, start + header.dataOffset + header.dataLength);
-    const textAt = (offset: number, length: number) => data.toString("latin1", offset, offset + length);
+    const textAt = (offset: number, length: number) => {
+      const bytes = data.subarray(offset, offset + length);
+      const isFrame = length >= 4 && bytes.readUInt32LE(0) === 0xfd2fb528;
+      return (isFrame ? Bun.zstdDecompressSync(bytes) : bytes).toString("latin1");
+    };
     const modules = Array.from({ length: header.moduleCount }, (_, index) => {
       const word = (position: number) =>
         executable.readUInt32LE(start + header.modulesOffset + index * builtinModuleRecordSize + position * 4);

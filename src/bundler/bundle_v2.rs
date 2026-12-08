@@ -1593,17 +1593,17 @@ pub mod bv2_impl {
             ) -> bool {
                 let names = names.into();
                 let ok = match target_source_stamp {
-                    Some(source_stamp) => {
+                    Some(source_stamp) => module.source().is_ok_and(|source| {
                         __bun_jsc_bytecode_link_encoder_add_internal_module_from_source(
                             self.encoder,
-                            module.source,
+                            &source,
                             module.name,
                             module.url,
                             source_stamp,
                             depth,
                             &names,
                         )
-                    }
+                    }),
                     None => __bun_jsc_bytecode_link_encoder_add_internal_module(
                         self.encoder,
                         id,
@@ -1647,7 +1647,7 @@ pub mod bv2_impl {
             external_strings: Option<core::ptr::NonNull<EncoderStringTable>>,
         ) -> Option<Box<[u8]>> {
             __bun_jsc_generate_internal_module_bytecode_from_source(
-                module.source,
+                &module.source().ok()?,
                 module.name,
                 module.url,
                 source_stamp,

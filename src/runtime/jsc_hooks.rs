@@ -4748,6 +4748,26 @@ pub(crate) extern "C" fn Bun__resolveEmbeddedNodeFile(path: &bun_core::String) -
     }
 }
 
+/// Returns whether the zstd frame of a builtin module filled all of `source`.
+///
+/// # Safety
+/// `frame` points to `frame_len` bytes, and `source` to room for `source_len` others.
+#[unsafe(no_mangle)]
+pub(crate) unsafe extern "C" fn Bun__decompressInternalModule(
+    frame: *const u8,
+    frame_len: usize,
+    source: *mut core::mem::MaybeUninit<u8>,
+    source_len: usize,
+) -> bool {
+    // SAFETY: the caller guarantees both ranges.
+    unsafe {
+        bun_zstd::decompress_exact(
+            core::slice::from_raw_parts_mut(source, source_len),
+            bun_core::ffi::slice(frame, frame_len),
+        )
+    }
+}
+
 /// C++ entry point: if `specifier` names a builtin module, writes its resolved
 /// source into `ret` and returns `true`.
 #[unsafe(no_mangle)]

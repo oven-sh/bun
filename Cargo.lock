@@ -662,6 +662,7 @@ dependencies = [
  "bun_sema_standalone",
  "bun_sha_hmac",
  "bun_sys",
+ "bun_zstd",
  "libc",
  "strum",
  "thiserror",

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { constants, zstdCompressSync, type ZstdOptions } from "node:zlib";
+import { constants, zstdCompressSync, zstdDecompressSync, type ZstdOptions } from "node:zlib";
 import base from "../../tsconfig.base.json";
 import own from "../js/tsconfig.json";
 import "./builtin-parser";
@@ -254,11 +254,13 @@ function declarationsOfRuntime(): [string, Buffer][] {
 
 /** The texts that `bun run` evaluates, by the id of the module: the section that bundle-modules.ts writes. */
 function readEvaluatedModules(file: string): Buffer[] {
+  const zstdFrameMagic = 0xfd2fb528;
   const section = fs.readFileSync(file);
   const [count, records, data] = [16, 20, 32].map(at => section.readUInt32LE(at));
   return Array.from({ length: count }, (_, id) => {
     const [start, length] = [16, 20].map(at => section.readUInt32LE(records + id * 24 + at));
-    return section.subarray(data + start, data + start + length);
+    const code = section.subarray(data + start, data + start + length);
+    return code.readUInt32LE(0) === zstdFrameMagic ? zstdDecompressSync(code) : code;
   });
 }
 

@@ -2599,16 +2599,13 @@ test("a stream that reuses a destroyed stream's allocation doesn't get its queue
 }, 30_000);
 
 describe.concurrent("a queued body", () => {
-  // Besides the queue, the peak grows by what runs while the fixture waits for the peer: about 1 MiB on a release
-  // build. A debug or ASAN build also maps a few MiB of its own binary for code that runs for the first time, and a
-  // debug build 16 MiB more if the FTL JIT first compiles then. The body is large next to that.
+  // A debug or ASAN build maps several MiB of its own binary while the fixture waits, so its body is larger.
   const bodyMiB = isASAN || isDebug ? 64 : 16;
 
   test.each(["open", "setBody", "writer"])(
     "is held once natively while lsquic drains it (%s)",
     async mode => {
-      // Where the fixture has to read ru_maxrss, the peak starts at that of the process it is spawned from.
-      // runCommandMaxRSS spawns from a small one.
+      // Spawned from a small process: where the fixture has to read ru_maxrss, that starts at the peak of its parent.
       const { stdout, stderr, exitCode } = await runCommandMaxRSS({
         cmd: [bunExe(), "--no-warnings", join(import.meta.dir, "outbound-body-rss-fixture.ts"), mode, String(bodyMiB)],
         env: withoutAsanQuarantine(bunEnv),
@@ -2616,8 +2613,7 @@ describe.concurrent("a queued body", () => {
       expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
       const { bodyBytes, bytesSent, peakGrowth } = JSON.parse(stdout);
       expect(bytesSent).toBeGreaterThan(0);
-      // About 1 with one queue, about 2 if each write copies the queue first, and about 0 if the peak reading
-      // does not show the queue at all.
+      // About 1 with one queue, about 2 if each write copies it first, about 0 if the reading does not show the queue.
       expect(peakGrowth / bodyBytes).toBeWithin(0.5, 1.5);
     },
     20_000,

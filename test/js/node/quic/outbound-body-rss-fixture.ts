@@ -11,14 +11,11 @@ const keysDir = join(import.meta.dir, "..", "test", "fixtures", "keys");
 const key = createPrivateKey(readFileSync(join(keysDir, "agent1-key.pem")));
 const cert = readFileSync(join(keysDir, "agent1-cert.pem"));
 
-// On Linux ru_maxrss survives exec. It starts at the peak of the process that
-// spawned this one and hides what this process adds below that. VmHWM starts
-// with this process. gVisor has it since google/gvisor 7a15e40b2be3 (2026-11).
-// Without it the peak is ru_maxrss, so the test spawns this from a small
-// process.
+// On Linux ru_maxrss survives exec: it starts at the peak of the parent. VmHWM starts with this process.
 function peakRSS(): number {
   if (process.platform === "linux") {
     const peak = /^VmHWM:\s+(\d+) kB$/m.exec(readFileSync("/proc/self/status", "utf8"));
+    // gVisor has no VmHWM before google/gvisor 7a15e40b2be3.
     if (peak) return Number(peak[1]) * 1024;
   }
   return process.resourceUsage().maxRSS * 1024;
@@ -43,10 +40,7 @@ const client = await connect(server.address!, { alpn: "rss-fixture", verifyPeer:
 client.closed.then(closedEarly("the client session"), closedEarly("the client session"));
 await client.opened;
 
-// Both peaks are read in this process. The RSS counts the pages of the bun
-// binary that are mapped, and two processes of a debug build differ by up to
-// 20 MiB in those. The body is new memory, so the RSS is at its peak at the
-// first read.
+// Both peaks come from this process: two processes of a debug build differ by up to 20 MiB in mapped binary pages.
 const body = Buffer.alloc(Number(process.argv[3]) * 1024 * 1024, "body");
 const before = peakRSS();
 let stream: any;

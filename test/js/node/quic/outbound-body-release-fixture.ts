@@ -39,19 +39,11 @@ async function fetchOne() {
   if (arrived !== body.byteLength) throw new Error(`got ${arrived} of ${body.byteLength} bytes`);
 }
 
-// A queue is anonymous memory. On Linux the RSS also counts the pages of the
-// bun binary that are mapped, and code that runs for the first time maps more
-// of them. In a debug build the first FTL compilation maps about 16 MiB, and
-// most runs get to it after the first stream. RssAnon leaves them out.
-//
-// smaps_rollup has the same number, but Linux 6.1 to 6.9 leave out a mapping
-// when another thread waits for the mmap lock during the read (fixed by
-// torvalds/linux 6d065f507d82). On a busy machine an ASAN build then reads
-// about 160 MiB too little.
+// RssAnon: the RSS also counts binary pages that first-run code maps. Not smaps_rollup: torvalds/linux 6d065f507d82.
 function residentBytes(): number {
   if (process.platform === "linux") {
-    // Linux 4.5 and later have it. gVisor does not.
     const anonymous = /^RssAnon:\s+(\d+) kB$/m.exec(readFileSync("/proc/self/status", "utf8"));
+    // Linux before 4.5 and gVisor have no RssAnon.
     if (anonymous) return Number(anonymous[1]) * 1024;
   }
   return process.memoryUsage.rss();

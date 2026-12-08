@@ -189,10 +189,10 @@ export const answerTLSCallback = b.fn({
   args: { socket: SocketHandle, kind: b.i32, data: b.bytes({ from: ["buffer"] }) },
   returns: b.bool,
 });
-/** False unless all of `data` was written. */
+/** How much of `data` was written, or `US_PLAINTEXT_*`. `tlsCallback` says when to write the rest. */
 export const writeBypassingTLS = b.fn({
   args: { socket: SocketHandle, data: b.bytes({ from: ["buffer"] }) },
-  returns: b.bool,
+  returns: b.i32,
 });
 export const isNamedPipeSocket = b.fn({ args: { socket: SocketHandle }, returns: b.bool });
 /** Node's `handle.hasPendingRead()`: data, a FIN or an error that the loop has not polled for yet. */

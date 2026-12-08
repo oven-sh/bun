@@ -462,6 +462,20 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         )
     }
 
+    /// See `us_socket_write_plaintext`.
+    pub fn write_plaintext(&self, data: &[u8]) -> i32 {
+        const CLOSED: i32 = -1;
+        const CANNOT_WAIT: i32 = -2;
+        let Ok(length) = i32::try_from(data.len()) else {
+            return CANNOT_WAIT;
+        };
+        on_socket!(self.socket;
+            connected s => s.write_plaintext(data),
+            transport t => if t.raw_write(data) == length { length } else { CANNOT_WAIT },
+            else => CLOSED,
+        )
+    }
+
     /// Bypass TLS — raw bytes to the fd even on a TLS socket.
     pub fn raw_write(&self, data: &[u8]) -> i32 {
         on_socket!(self.socket;

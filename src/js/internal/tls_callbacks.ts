@@ -18,6 +18,7 @@ const enum Kind {
   PskIdentity,
   TicketEncrypt,
   TicketDecrypt,
+  PlaintextWritable,
 }
 
 // PSK_MAX_PSK_LEN and PSK_MAX_IDENTITY_LEN
@@ -154,6 +155,9 @@ function dispatch(socket, handle, kind: Kind, a?: Uint8Array, b?: Uint8Array) {
       } catch (err) {
         socket.destroy(err);
       }
+      break;
+    case Kind.PlaintextWritable:
+      socket._parent?._handle?.resumeWrite();
       break;
   }
   return false;

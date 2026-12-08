@@ -287,6 +287,8 @@ struct us_ssl_rare_t : us_allocated_t {
   unsigned char sni_pending : 2;
   /* us_ssl_on_server_name: `bun_socket` has a `serverName` handler. */
   unsigned char sni_resolver : 1;
+  /* us_socket_write_plaintext */
+  unsigned char has_unsent_plaintext : 1;
 };
 
 static void us_ctx_ex_free(void *parent, void *ptr, CRYPTO_EX_DATA *ad,
@@ -714,9 +716,18 @@ static void ssl_discard_spill(struct loop_ssl_data *loop_ssl_data, struct us_soc
   s->ssl_spilled = 0;
 }
 
+static int ssl_has_unsent_plaintext(struct us_socket_t *s) {
+  struct us_ssl_rare_t *rare = s->ssl_handshake_state == HANDSHAKE_PENDING ? us_ssl_rare(s_ssl(s)) : NULL;
+  return rare && rare->has_unsent_plaintext;
+}
+
 /* Every sealed record of `s` leaves through here: to the kernel, or behind what the kernel refused. */
 static void ssl_emit(struct loop_ssl_data *loop_ssl_data, struct us_socket_t *s,
                      const char *data, unsigned int length, int is_batch) {
+  if (ssl_has_unsent_plaintext(s)) {
+    s->ssl_fatal_error = 1;
+    return;
+  }
   if (!s->ssl_spilled) {
     unsigned int written = (unsigned int)ssl_raw_write(s, data, (int)length);
     /* Sealed after our FIN, it can never leave. */
@@ -2215,6 +2226,15 @@ static int ssl_dispatch_parked_reason(struct us_socket_t *s) {
 }
 
 static void ssl_trigger_handshake(struct us_socket_t *s, int success) {
+  if (success && s->ssl && ssl_has_unsent_plaintext(s)) {
+    /* While the handshake is pending, this drops its last flight. */
+    ssl_flush_write_batch((struct loop_ssl_data *)s->group->loop->data.ssl_data, s);
+    s->ssl_fatal_error = 1;
+    s->ssl_handshake_state = HANDSHAKE_COMPLETED;
+    us_dispatch_handshake(s, 0, us_ssl_peer_disconnected_error());
+    if (!ssl_gone(s) && !us_socket_is_closed(s)) us_socket_close(s, 0, NULL);
+    return;
+  }
   /* Read before the state flip below turns tripped() off. */
   int inline_rejected = ssl_inline_reject_tripped(s);
   s->ssl_handshake_state = HANDSHAKE_COMPLETED;
@@ -2432,7 +2452,8 @@ struct us_socket_t *us_internal_ssl_close(struct us_socket_t *s, int code, void 
     return us_internal_socket_close_raw(s, code, reason);
   }
   ssl_set_loop_data(s);
-  ssl_update_handshake(s, 1);
+  if (ssl_has_unsent_plaintext(s)) s->ssl_fatal_error = 1;
+  else ssl_update_handshake(s, 1);
   if (ssl_gone(s)) return s;
 
   if (s->ssl_handshake_state == HANDSHAKE_PENDING) {
@@ -2735,6 +2756,12 @@ struct us_socket_t *us_internal_ssl_on_writable(struct us_socket_t *s) {
     return us_internal_ssl_close(s, s->ssl_pending_close_code, NULL);
   }
   if (ssl_close_waits_for_peer(s)) return s;
+  if (ssl_has_unsent_plaintext(s)) {
+    struct us_ssl_rare_t *rare = us_ssl_rare(s_ssl(s));
+    rare->has_unsent_plaintext = 0;
+    if (rare->bun_socket) us_dispatch_tls_callback(rare->bun_socket, US_TLS_CALLBACK_PLAINTEXT_WRITABLE, NULL, 0, NULL, 0);
+    return s;
+  }
   ssl_update_handshake(s, 0);
   s = ssl_close_if_fatal(s);
   if (!s || ssl_gone(s)) return s;
@@ -2849,7 +2876,7 @@ struct us_socket_t *us_internal_ssl_on_data(struct us_socket_t *socket, char *da
    * NORMAL case for a write()+end() server, because the server finishes its
    * handshake (and ends) one flight before the client can reply. Only bail
    * when reading is genuinely impossible. */
-  if (!s->ssl || !s_ssl(s) || s->ssl_fatal_error) {
+  if (!s->ssl || !s_ssl(s) || s->ssl_fatal_error || ssl_has_unsent_plaintext(s)) {
     ssl_close(s, 0, NULL);
     return NULL;
   }
@@ -3301,6 +3328,8 @@ void us_internal_ssl_shutdown(struct us_socket_t *s) {
 
   if (SSL_in_init(s_ssl(s)) || SSL_get_quiet_shutdown(s_ssl(s))) {
     us_internal_socket_raw_shutdown(s);
+    /* Its retry fails the write. */
+    if (ssl_has_unsent_plaintext(s)) us_internal_rearm_writable(s);
     return;
   }
   if (ret < 0) {
@@ -3813,6 +3842,7 @@ static unsigned us_ssl_psk_client_cb(SSL *ssl, const char *hint, char *identity,
 static int us_ssl_ticket_key_cb(SSL *ssl, uint8_t *name, uint8_t *iv, EVP_CIPHER_CTX *cipher, HMAC_CTX *hmac, int encrypts) {
   constexpr size_t part = 16;
   struct us_ssl_rare_t *rare = us_ssl_rare(ssl);
+  /* To BoringSSL, 0 means no ticket in either direction. It does not look at `cipher` or `hmac` then. */
   if (!rare || !rare->bun_socket) return 0;
   if (!rare->callbacks) rare->callbacks.reset(new us_ssl_callbacks_t());
   if (encrypts) {
@@ -3911,6 +3941,16 @@ static void us_ssl_trace_cb(int is_write, int, int content_type, const void *buf
   } else {
     fprintf(stderr, "    %s\n", us_trace_name(content_type, -1));
   }
+}
+
+int us_socket_write_plaintext(struct us_socket_t *s, const char *data, int length) {
+  if (ssl_gone(s)) return US_PLAINTEXT_CLOSED;
+  int written = ssl_raw_write(s, data, length);
+  if (written == length) return written;
+  if (!us_internal_socket_can_raw_write(s)) return US_PLAINTEXT_CLOSED;
+  if (s->ssl_handshake_state != HANDSHAKE_PENDING) return US_PLAINTEXT_CANNOT_WAIT;
+  us_ssl_rare_ensure(s_ssl(s))->has_unsent_plaintext = 1;
+  return written;
 }
 
 void us_ssl_enable_trace(SSL *ssl) {

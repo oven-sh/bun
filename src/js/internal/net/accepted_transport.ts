@@ -1,9 +1,15 @@
 // The handle of the net.Socket that a TLS server emits as 'connection'. The TLSSocket's own handle has the descriptor, and all its reads.
+const AsyncContextFrame = require("internal/async_context_frame");
 const writeBypassingTLS = $bindgen("socket_body.bind.ts", "writeBypassingTLS");
-const { UV_EBADF, UV_ENOBUFS } = process.binding("uv");
+const { UV_EBADF, UV_ECANCELED, UV_ENOBUFS, UV_EPIPE } = process.binding("uv");
+
+const US_PLAINTEXT_CLOSED = -1;
+const statusOf = (failure: number) => (failure === US_PLAINTEXT_CLOSED ? UV_EPIPE : UV_ENOBUFS);
 
 class TCP {
   #tlsSocket: any;
+  #unsent: { req: any; data: Uint8Array; frame: unknown; onClose: () => void } | undefined;
+  #isUnrefed = false;
   reading = false;
 
   constructor(tlsSocket: any) {
@@ -27,10 +33,40 @@ class TCP {
     return 0;
   }
 
-  writeBuffer(_req: unknown, data: Uint8Array) {
+  writeBuffer(req: any, data: Uint8Array) {
+    const tlsSocket = this.#tlsSocket;
+    if (!tlsSocket._handle) return UV_EBADF;
+    const written = writeBypassingTLS(tlsSocket._handle, data);
+    if (written < 0) return statusOf(written);
+    if (written < data.length) {
+      req.async = true;
+      const onClose = () => process.nextTick(() => this.#cancelWrite());
+      // A copy, because the program can transfer or shrink its buffer.
+      this.#unsent = { req, data: new Uint8Array(data.subarray(written)), frame: AsyncContextFrame.current(), onClose };
+      tlsSocket.prependListener("close", onClose);
+      if (this.#isUnrefed) tlsSocket.ref();
+    }
+    return 0;
+  }
+  resumeWrite() {
+    const unsent = this.#unsent;
     const handle = this.#tlsSocket._handle;
-    if (!handle) return UV_EBADF;
-    return writeBypassingTLS(handle, data) ? 0 : UV_ENOBUFS;
+    if (!unsent || !handle) return;
+    const written = writeBypassingTLS(handle, unsent.data);
+    if (written < 0) return this.#completeWrite(statusOf(written));
+    if (written === unsent.data.length) return this.#completeWrite(0);
+    unsent.data = unsent.data.subarray(written);
+    if (written > 0) this.#tlsSocket._parent._unrefTimer();
+  }
+  #cancelWrite() {
+    if (this.#unsent) this.#completeWrite(UV_ECANCELED);
+  }
+  #completeWrite(status: number) {
+    const { req, frame, onClose } = this.#unsent!;
+    this.#unsent = undefined;
+    this.#tlsSocket.removeListener("close", onClose);
+    if (this.#isUnrefed) this.#tlsSocket.unref();
+    AsyncContextFrame.run(frame, req.oncomplete, req, status);
   }
   writeUtf8String(req: unknown, data: string) {
     return this.writeBuffer(req, Buffer.from(data, "utf8"));
@@ -60,12 +96,16 @@ class TCP {
   }
   close(callback: () => void) {
     this.#tlsSocket.destroy();
-    setImmediate(callback);
+    this.#finishClose(callback);
   }
   reset(callback: () => void) {
     this.#tlsSocket._reset();
-    setImmediate(callback);
+    this.#finishClose(callback);
     return 0;
+  }
+  #finishClose(callback: () => void) {
+    if (this.#unsent) setImmediate(() => this.#cancelWrite());
+    setImmediate(callback);
   }
 
   getpeername(out: object) {
@@ -89,13 +129,15 @@ class TCP {
     return this.#tlsSocket._handle?.getTypeOfService();
   }
   ref() {
+    this.#isUnrefed = false;
     this.#tlsSocket.ref();
   }
   unref() {
-    this.#tlsSocket.unref();
+    this.#isUnrefed = true;
+    if (!this.#unsent) this.#tlsSocket.unref();
   }
   hasRef() {
-    return this.#tlsSocket._handle?.hasRef() ?? false;
+    return !!this.#tlsSocket._handle && !this.#isUnrefed;
   }
 }
 

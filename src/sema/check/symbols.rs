@@ -393,10 +393,19 @@ impl<'p, 's> Checker<'p, 's> {
         let is_hidden_alias = table_flags.contains(SymFlags::ALIAS)
             && self.hir(sym.file).is_js
             && self.is_below_stale_resolution(self.stack.len() - 1);
+        let is_alias_in_cycle = table_flags.contains(SymFlags::ALIAS)
+            && self.frames.last().is_some_and(|frame| frame.circular)
+            && self.hir(sym.file).is_js;
         let left = match is_module_exports {
             true => self.leave_without_pop(sym),
             false => self.leave(Query::Symbol(sym)),
         };
+        // In the cycle the alias had the error type.
+        if is_alias_in_cycle && left.is_ok() {
+            // As in `cycle_result`.
+            self.task.stop_writing_immediately();
+            self.cache_types_of_exprs_in_cycle(sym.file, serial);
+        }
         if self.left_a_cycle && !is_module_exports {
             let ty = self.type_of_circular_symbol(sym, flags, value_declaration, Some(ty));
             let is_unassigned = matches!(value_declaration,

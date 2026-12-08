@@ -146,6 +146,32 @@ test.concurrent.each<[string, Record<string, string>, string[]]>([
     },
     [],
   ],
+  [
+    "a call of a function that only the cycle knows",
+    {
+      "j0.js": 'const j1 = require("./j1");\nconst v = j1.w();\nmodule.exports = { ...j1, v, b: {} };\n',
+      "j1.js": 'const j0 = require("./j0");\nexports.z = j0.b;\nexports.w = () => j0.w();\n',
+    },
+    [],
+  ],
+  [
+    "a loop over what is read in the cycle, beside an export of the module",
+    {
+      "j0.js": 'const j1 = require("./j1");\nmodule.exports = { w: j1.w(), z: j1.z, b: {} };\n',
+      "j1.js":
+        'const j0 = require("./j0");\nj0;\nObject.defineProperty(module.exports, "z", { value: exports });\nexports.w = function () {\n  for (const x of j0) return x;\n};\n',
+    },
+    [],
+  ],
+  [
+    "a spread of what is read in the cycle",
+    {
+      "j0.js": 'const j1 = require("./j1");\nmodule.exports = { b: { c: j1.w(), z: j1.z } };\n',
+      "j1.js":
+        'const j0 = require("./j0");\nclass K {\n  v = j0;\n}\nnew K().v;\nObject.defineProperty(module.exports, "z", { value: exports });\nexports.w = function () {\n  return [...j0];\n};\n',
+    },
+    [],
+  ],
 ])("%s", async (_, files, errors) => {
   using dir = tempDir("check-required-modules", { ...files, "tsconfig.json": JSON.stringify({ compilerOptions }) });
   for (const threads of [1, 2, 8, 64]) {

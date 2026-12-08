@@ -689,7 +689,11 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let outer_errors = self.call_resolution_errors.take();
         let is_re_resolved = std::mem::replace(&mut self.is_call_re_resolved, is_in_progress);
+        let cycles = self.cycles;
         let resolved = self.resolve_signature(file, call);
+        // `resolveUntypedCall`
+        let is_untyped_in_cycle =
+            self.cycles != cycles && resolved.sig.is_none() && resolved.ret == TypeId::ANY;
         self.is_call_re_resolved = is_re_resolved;
         let reported = std::mem::replace(&mut self.call_resolution_errors, outer_errors);
         self.resolution_start = resolution_start;
@@ -742,7 +746,12 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(stored) = stored
             && !self.is_in_flow_loop()
         {
-            // A task that sees the call resolved also sees this, because one commit publishes both.
+            // A task that sees the call resolved also sees these, because one commit publishes them all.
+            if is_untyped_in_cycle
+                && let ExprKind::Call(c) | ExprKind::New(c) = self.hir(file)[call].kind
+            {
+                self.keep_access_of_any(file, self.hir(file)[c].callee, stored);
+            }
             if let Some(reported) = reported {
                 (self.p.call_diagnostics).insert_ref(&self.task, (file, call), reported, stored);
             }
@@ -898,11 +907,15 @@ impl<'p, 's> Checker<'p, 's> {
             };
             let is_any = |entry: &Provisional| entry.raw == u64::from(TypeId::ANY.0);
             if is_access && (self.provisional.get(&Query::Expr(file, e))).is_some_and(is_any) {
-                let p = self.p;
-                (p.has_accesses_of_any_in_cycles).store(true, std::sync::atomic::Ordering::Relaxed);
-                (p.accesses_of_any_in_cycles).insert(&self.task, (file, e), (), stored);
+                self.keep_access_of_any(file, e, stored);
             }
         }
+    }
+
+    fn keep_access_of_any(&self, file: FileId, access: ExprId, stored: Stored) {
+        let p = self.p;
+        (p.has_accesses_of_any_in_cycles).store(true, std::sync::atomic::Ordering::Relaxed);
+        (p.accesses_of_any_in_cycles).insert(&self.task, (file, access), (), stored);
     }
 
     /// What `assignContextualParameterTypes` assigns in a cycle isn't stored, so the next resolution of such a call assigns it

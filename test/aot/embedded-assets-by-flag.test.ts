@@ -1,7 +1,8 @@
-import { afterAll, expect } from "bun:test";
+import { expect } from "bun:test";
 import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
 import { existsSync, mkdirSync, renameSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { afterAll } from "./harness/default-timeout";
 import { bothWays, bothWaysIn, run } from "./harness/embedded-files";
 import { describe, test } from "./supported";
 
@@ -60,7 +61,27 @@ function casesOfOneBuild(name: string, folder: string, kind: "mjs" | "cjs") {
   const owners = new Map<string, Case>();
   let dir: ReturnType<typeof tempDir> | undefined;
   let built: Promise<Awaited<ReturnType<typeof run>>> | undefined;
-  afterAll(() => dir?.[Symbol.dispose]());
+
+  // The folder goes when the cases are over and nothing of the build is under way. A case that passed its time limit goes on, and
+  // so may its child in the folder: bun:test ends no child of a test that runs beside others.
+  const underWay = new Set<Promise<unknown>>();
+  let isOver = false;
+  function removeWhenIdle() {
+    if (isOver && underWay.size === 0) dir?.[Symbol.dispose]();
+  }
+  function held<T>(work: Promise<T>) {
+    const ended = () => {
+      underWay.delete(work);
+      removeWhenIdle();
+    };
+    underWay.add(work);
+    work.then(ended, ended);
+    return work;
+  }
+  afterAll(() => {
+    isOver = true;
+    removeWhenIdle();
+  });
 
   function entryPoint() {
     const modules =
@@ -100,7 +121,7 @@ ${kind === "mjs" ? "await " : ""}cases[process.argv[2]]?.();
   }
   /** The cases that wait for one build fail together. A build that wrote no executable left `app`: the next case that asks builds again. */
   const whenBuilt = () =>
-    (built ??= build().catch(error => {
+    (built ??= held(build()).catch(error => {
       if (existsSync(join(sources(), "app"))) built = undefined;
       throw error;
     }));
@@ -115,14 +136,15 @@ ${kind === "mjs" ? "await " : ""}cases[process.argv[2]]?.();
       owners.set(owned, it);
     }
     const id = String(cases.push(it) - 1);
-    /** `words` follow the number of the case on the command line. */
-    return async (...words: string[]) => {
+    async function bothWaysOf(words: string[]) {
       const root = sources();
-      const inCopy = run(join(root, "plain", folder), [bunExe(), "run", `./main.${kind}`, id, ...words]);
+      const inCopy = held(run(join(root, "plain", folder), [bunExe(), "run", `./main.${kind}`, id, ...words]));
       const [plain, built] = await Promise.all([inCopy, whenBuilt()]);
       const compiled = await run(root, ["./built.exe", id, ...words], onlyCompiledCode);
       return { plain, built, compiled };
-    };
+    }
+    /** `words` follow the number of the case on the command line. */
+    return (...words: string[]) => held(bothWaysOf(words));
   }
 
   return { add };
@@ -555,8 +577,11 @@ if (at("elsewhere")) console.log(fs.readdirSync(path.join(here, "elsewhere")).jo
       [`app/server/unused.${kind === "mjs" ? "cjs" : "mjs"}`]: "// No module imports this file.\n",
     },
     assets: ["../mounted.txt"],
-    body: `console.log(fs.readdirSync(here).sort().join(), fs.readFileSync(path.join(here, "..", "mounted.txt"), "utf8"));
-console.log(Bun.embeddedFiles.map(it => it.name.replaceAll("\\\\", "/")).filter(it => !it.startsWith("main")).sort().join());
+    body: `const tidy = it => it.replaceAll("\\\\", "/");
+console.log(fs.readdirSync(here).sort().join(), fs.readFileSync(path.join(here, "..", "mounted.txt"), "utf8"));
+console.log("embedded", Bun.embeddedFiles.map(it => tidy(it.name)).filter(it => !it.startsWith("main")).sort().join());
+console.log("glob", [...new Bun.Glob("**/*.txt").scanSync({ cwd: here })].map(tidy).sort().join());
+console.log("globSync", fs.globSync("**/*.txt", { cwd: here }).map(tidy).sort().join());
 `,
   }));
   test.each(kinds)(
@@ -566,7 +591,12 @@ console.log(Bun.embeddedFiles.map(it => it.name.replaceAll("\\\\", "/")).filter(
       // Under plain Bun the root has what lies in it on the disk: the entry point, a file that is no part of the program, and the two
       // folders that cases of this build lay below it.
       const unused = `unused.${kind === "mjs" ? "cjs" : "mjs"}`;
-      expect(plain).toEqual({ stdout: `held,main.${kind},pub,${unused} the text\n\n`, stderr: "", exitCode: 0 });
+      const onDisk = "held/folder/in.txt,pub/in.txt,pub/same.txt";
+      expect(plain).toEqual({
+        stdout: `held,main.${kind},pub,${unused} the text\nembedded \nglob ${onDisk}\nglobSync ${onDisk}\n`,
+        stderr: "",
+        exitCode: 0,
+      });
       // In the executable it has what the program holds of that, and one name for each asset from outside, of every case.
       const root = ["alone", "both", "data.txt", "elsewhere", "held", `main.${kind}`, "mounted.txt", "page.txt", "pub"];
       // And these are all the assets. One that the name at the root does not lead to is named by its own path.
@@ -577,7 +607,12 @@ console.log(Bun.embeddedFiles.map(it => it.name.replaceAll("\\\\", "/")).filter(
         [`held/code.${kind}`, "held/file", "held/folder/in.txt", "held/only.txt"],
         ["mounted.txt", "page.txt", "pub/deep/far.txt", "pub/in.txt", "pub/out.txt", "pub/same.txt"],
       ].flat();
-      expect(compiled).toEqual({ ...plain, stdout: `${root} the text\n${embedded}\n` });
+      // A pattern that starts at the root finds each of them that a name at the root leads to.
+      const found = embedded.filter(it => it.endsWith(".txt") && !it.startsWith("_.._/"));
+      expect(compiled).toEqual({
+        ...plain,
+        stdout: `${root} the text\nembedded ${embedded}\nglob ${found}\nglobSync ${found}\n`,
+      });
     },
     120_000,
   );

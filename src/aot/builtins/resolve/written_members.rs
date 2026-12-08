@@ -1872,34 +1872,61 @@ impl Resolver<'_, '_> {
         output.stores_loader_functions = found.stores_loader_functions;
     }
 
-    fn find_names_added_in_executable(&self) -> Vec<(BuiltinId, Atom)> {
-        let mut mentioned = self.output.mentioned.iter();
-        if self.input.dialect != SourceDialect::Program
-            || !mentioned.any(|&id| takes_names_that_a_file_spells(holder_of(id)))
-        {
-            return Vec::new();
+    /// `(root => { root.Promise = other })(globalThis)`
+    fn writes_promise_on_unknown_object(&self, member: ExprId) -> bool {
+        let (hir, bound) = (self.input.hir, self.input.bound);
+        let Some((object, MemberKey::Name(known::Promise))) = hir.member_key(member) else {
+            return false;
+        };
+        let object = hir.skip_type_assertions(object);
+        let may_be_global_object = match hir[object].kind {
+            ExprKind::Ident(name) => {
+                name != known::exports
+                    && matches!(bound.binding(object), Binding::Symbol(_))
+                    && self.find_declaration_behind(object) == (None, None)
+            }
+            ExprKind::Dot { name, .. } => name != known::exports,
+            _ => true,
+        };
+        may_be_global_object
+            && self.find_how_member_is_written(member).is_some()
+            && self.output.exposed.contains(&BuiltinId::GlobalThis)
+    }
+
+    fn collect_writes_in_executable(&mut self) {
+        if self.input.dialect != SourceDialect::Program {
+            return;
         }
         let mut found = WritesFound::default();
-        for &call in self.evaluated_calls() {
-            self.look_at_call_of_writer(call, &mut found);
-        }
-        for expr in self.evaluated_exprs() {
-            if !matches!(self.state(expr), ExprState::NotEvaluated) {
+        self.look_at_stores_to_globals(&mut found);
+        let mut holders = self.output.mentioned.iter().map(|&id| holder_of(id));
+        if holders.any(|it| it == BuiltinId::GlobalThis || takes_names_that_a_file_spells(it)) {
+            for &call in self.evaluated_calls() {
+                self.look_at_call_of_writer(call, &mut found);
+            }
+            for expr in self.evaluated_exprs() {
+                if matches!(self.state(expr), ExprState::NotEvaluated) {
+                    continue;
+                }
                 self.look_at_member_written(expr, &mut found);
+                if self.writes_promise_on_unknown_object(expr) {
+                    found.replace(BuiltinId::Promise);
+                }
             }
         }
+        self.output.replaces_promise = found.members.contains(&BuiltinId::Promise);
         let names = self.input.names;
         found.names.retain(|&(holder, name)| {
             let member = names.get(name).map(|name| table::member(holder, name));
             takes_names_that_a_file_spells(holder)
                 && !matches!(member, Some(MemberLookup::Found(_)))
         });
-        found.names
+        self.output.names_added = found.names;
     }
 
     pub(super) fn collect_names_added(&mut self) {
         if !self.input.runs_tests {
-            self.output.names_added = self.find_names_added_in_executable();
+            self.collect_writes_in_executable();
         }
         let names = &mut self.output.names_added;
         let mut seen = FxHashSet::default();

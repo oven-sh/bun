@@ -3,6 +3,7 @@
 // the four names those that are listed. It doesn't hold the path of a module that nobody reads, so a path that is made when the program runs may find nothing.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDirWithBunTypes as tempDir } from "harness";
+import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { built, slot, spawned } from "../harness/commands";
 import { bytesAndStoredStrings } from "../harness/executable-bytes";
@@ -35,6 +36,23 @@ const ways: Record<string, { held: string[]; obfuscated?: RegExp; files: Record<
     files: {
       "main.cjs":
         'const { quiet } = require("./quietFolder/quietBystander");\nconst { value } = require("./seenFolder/seenSubject");\nconst entry = require.cache[require.resolve("./seenFolder/seenSubject")];\nconsole.log(quiet(1), value, entry && entry.id, entry && entry.filename);\n',
+      "quietFolder/quietBystander.ts": "export const quiet = (n: number) => n + 1;\n",
+      "seenFolder/seenSubject.ts": 'export const value = "subject";\n',
+    },
+  },
+  "cache-entry-stored-under-a-resolved-name": {
+    held: ["seenFolder", "seenSubject", "quietFolder", "quietBystander"],
+    files: {
+      "main.cjs": `const { quiet } = require("./quietFolder/quietBystander");
+const path = require.resolve("./seenFolder/seenSubject");
+const shown = () => [require.cache[path]?.exports.value, path in require.cache, Object.keys(require.cache).includes(path)];
+require.cache[path] = { exports: { value: "stored" } };
+console.log(quiet(1), require("./seenFolder/seenSubject").value, shown());
+delete require.cache[path];
+Object.defineProperty(require.cache, "defined", { value: {}, enumerable: true, configurable: true, writable: true });
+require.cache.defined = {};
+console.log(shown());
+`,
       "quietFolder/quietBystander.ts": "export const quiet = (n: number) => n + 1;\n",
       "seenFolder/seenSubject.ts": 'export const value = "subject";\n',
     },
@@ -351,6 +369,18 @@ const ways: Record<string, { held: string[]; obfuscated?: RegExp; files: Record<
       "seenFolder/seenSubject.ts": 'export const value = "subject";\n',
     },
   },
+  "import-of-a-choice-with-a-type": {
+    held: ["seenSubject"],
+    files: {
+      "main.mjs": `import { quiet } from "./quietFolder/quietBystander";
+const loaded = await import(process.argv[99] ? "./other.json" : "./seenSubject.json", { with: { type: "json" } });
+console.log(quiet(1), loaded.default);
+`,
+      "other.json": '"other"',
+      "quietFolder/quietBystander.ts": "export const quiet = (n: number) => n + 1;\n",
+      "seenSubject.json": '"subject"',
+    },
+  },
   "resolve-by-require-resolve-of-a-constant": {
     held: ["seenFolder", "seenSubject"],
     obfuscated: pathInExecutable,
@@ -455,6 +485,49 @@ describe.concurrent("an obfuscated executable says nothing about its sources:", 
         const both = await buildBoth(files, String(dir));
         expect(both.reference.stdout).toBe("2 subject 0 main.ts,quietFolder,seenFolder true\n");
         expect(both.obfuscated.stdout).toBe("2 subject 0 main.ts false\n");
+      }),
+    buildLimit,
+  );
+
+  test(
+    "require.resolve() gives an absolute path back only for a file outside the root that the executable doesn't hold",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-obfuscate-absolute", {
+          "notes.txt": "notes",
+          "hosts": "127.0.0.1 localhost",
+          "asset.txt": "asset",
+          "shared.cjs": "exports.path = __filename;",
+          "app/seenFolder/seenSubject.ts": 'export const value = "subject";\n',
+        });
+        const [notes, hosts, asset, app] = ["notes.txt", "hosts", "asset.txt", "app"].map(name =>
+          join(String(dir), name),
+        );
+        const paths = [
+          app + "/../notes.txt",
+          hosts,
+          asset,
+          join(app, "seenFolder", "seenSubject.ts"),
+          app + "/../shared.cjs",
+        ];
+        writeFileSync(
+          join(app, "main.cjs"),
+          `const [notes, hosts, asset, subject, shared] = [${paths.map(path => `require.resolve(${JSON.stringify(path)})`)}];
+console.log(notes);
+console.log(hosts);
+console.log(subject);
+console.log(shared === require("../shared.cjs").path);
+console.log([notes, asset].map(path => require("node:fs").readFileSync(path, "utf8")).join());
+`,
+        );
+        const executable = await compile(app, "main.cjs", "obfuscated", buildFlags.obfuscate, "--asset=../asset.txt");
+        rmSync(asset);
+        const { stdout, stderr, exitCode } = await spawned([executable], app, env);
+        expect({ lines: stdout.split("\n"), stderr, exitCode }).toEqual({
+          lines: [notes, hosts, expect.stringMatching(pathInExecutable), "true", "notes,asset", ""],
+          stderr: "",
+          exitCode: 0,
+        });
       }),
     buildLimit,
   );

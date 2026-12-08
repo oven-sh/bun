@@ -133,6 +133,28 @@ const readByName: Record<string, Form> = {
     top: `import * as starOfCallbackOfThenNames from MODULE;`,
     statements: `const load = async () => starOfCallbackOfThenNames; show((await load().then(it => it)).USED());`,
   },
+  keptByThenOfLoader: {
+    statements: `let names; const load = () => import(MODULE); await load().then(it => (names = it)); show(names.USED());`,
+  },
+  givenBackByThenOfConstant: {
+    statements: `function load() { return import(MODULE); } const promise = load(); show((await promise.then(it => it)).USED());`,
+  },
+  loadedBesideStrictArguments: {
+    statements: `function load() { show(arguments.length); return import(MODULE); } show((await load()).USED());`,
+  },
+  allBesideExportedPromise: {
+    top: `import "./allBesideExportedPromiseAlone.cjs";`,
+    files: {
+      "allBesideExportedPromiseAlone.cjs": `(function (root) { function make() {} make.Promise = exports.Promise = root.Promise; })([globalThis][0]);`,
+    },
+    statements: `const [names] = await Promise.all([import(MODULE)]); show(names.USED());`,
+  },
+  givenBackByThenOfAll: {
+    statements: `const names = await Promise.all([import(MODULE)]).then(([it]) => it); show(names.USED());`,
+  },
+  givenBackByThenOfAsyncArrow: {
+    statements: `const names = await (async () => import(MODULE))().catch(show).then(it => it); show(names.USED());`,
+  },
   starInAll: {
     top: `import * as starInAllNames from MODULE;`,
     statements: `const [names] = await Promise.all([starInAllNames]); show(names.USED());`,
@@ -202,6 +224,25 @@ export const ownPromiseSeen = count;`,
   },
   namedArguments: {
     statements: `await import(MODULE).then(function () { show(Object.keys(arguments[0]).length); });`,
+  },
+  calleeOfArguments: {
+    files: {
+      "calleeOfArgumentsAlone.cjs": `function load() { exports.again = arguments.callee; return import(MODULE); }\nload();`,
+    },
+    statements: `show((await require("./calleeOfArgumentsAlone.cjs").again()).USED());`,
+  },
+  declaredInWith: {
+    files: { "declaredInWithAlone.cjs": `exports.load = null;\nwith (exports) { var load = () => import(MODULE); }` },
+    statements: `show((await require("./declaredInWithAlone.cjs").load()).USED());`,
+  },
+  instantiated: {
+    files: { "instantiated.ts": moduleNamed("instantiated", "readingThis") },
+    statements: `const names = await import(MODULE); show((names.USED<number>)());`,
+  },
+  starInstantiated: {
+    top: `import * as starInstantiatedNames from MODULE;`,
+    files: { "starInstantiated.ts": moduleNamed("starInstantiated", "readingThis") },
+    statements: `show((starInstantiatedNames.USED<number>)());`,
   },
   starPassedOn: {
     top: `import * as starPassedOnNames from MODULE;`,

@@ -27,7 +27,7 @@ use crate::load::module_paths::compute_display_path;
 #[cfg(test)]
 use crate::load::project::ProjectId;
 use crate::lower;
-use crate::module_keys::is_name_of_text;
+use crate::module_keys::{is_code, is_name_of_text, loader_by_name};
 use crate::test_runs::FileOfRun;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -279,6 +279,8 @@ pub struct Sources {
     manifest: &'static Manifest,
     /// `--obfuscate`: the program sees the paths that its files have in the executable, and no path of the machine that built it.
     hides_source_paths: bool,
+    /// Sorted. With hidden paths: the files outside the root that are neither modules nor embedded.
+    files_left_on_disk: Vec<FileId>,
     holds_source_paths: Arc<AtomicBool>,
 }
 
@@ -378,6 +380,29 @@ impl Sources {
         let path = self.find_source_path(file)?;
         self.holds_source_paths.store(true, Ordering::Relaxed);
         Some(path)
+    }
+
+    pub(crate) fn find_files_left_on_disk(&mut self, may_be_embedded: &dyn Fn(&[u8]) -> bool) {
+        let (true, Some(root)) = (self.hides_source_paths, &self.root_of_executable) else {
+            return;
+        };
+        let entries = (0..).map(FileId).zip(self.entries.iter());
+        let left = entries.filter(|&(file, entry)| {
+            let loader = loader_by_name(&entry.diagnostic_path);
+            let has_ending = !bun_paths::extension(&entry.diagnostic_path).is_empty();
+            let is_module = has_ending && (is_code(loader) || loader == Loader::Json);
+            !is_module
+                && !bun_paths::to_portable(&entry.public_path).starts_with(root)
+                && !may_be_embedded(&entry.diagnostic_path)
+                && !self.entry_points.iter().any(|it| it.file == file)
+        });
+        self.files_left_on_disk = left.map(|(file, _)| file).collect();
+    }
+
+    pub fn is_path_of_file_left_on_disk(&self, name: &[u8], file: FileId) -> bool {
+        self.files_left_on_disk.binary_search(&file).is_ok()
+            && bun_paths::portable::is_absolute(name)
+            && bun_paths::basename(name) == bun_paths::basename(self.diagnostic_path(file))
     }
 
     pub fn note_source_paths_at_run_time(&self) {

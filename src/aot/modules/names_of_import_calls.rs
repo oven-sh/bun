@@ -9,9 +9,7 @@ use crate::builtins::table::{self, MemberLookup};
 use crate::load::sources::parsed_source;
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{Binding, Parent, SymbolId};
-use bun_sema::hir::{
-    Chain, ExprId, ExprKind, Flags, FnKind, NodeData, PatId, PatKind, PropKey, VarKind,
-};
+use bun_sema::hir::{Chain, ExprId, ExprKind, Flags, FnKind, PatId, PatKind, PropKey, VarKind};
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::program::{FileId, Files};
 use bun_sema::util::SharedSort;
@@ -31,7 +29,10 @@ pub(crate) fn calls_promise_all(files: &Files<'_>, file: FileId, callee: ExprId)
     let callee = files.hir(file).skip_type_assertions(callee);
     let source = parsed_source(files, file);
     let called = source.and_then(|it| it.builtins.builtin_of_expression(callee));
-    called == Some(BuiltinId::PromiseAll)
+    let replaces_promise = |&file: &FileId| {
+        parsed_source(files, file).is_some_and(|it| it.builtins.replaces_promise())
+    };
+    called == Some(BuiltinId::PromiseAll) && !files.compiled_files().iter().any(replaces_promise)
 }
 
 impl FileBinder<'_, '_> {
@@ -213,24 +214,14 @@ impl FileBinder<'_, '_> {
         module: ModuleRef,
         holders: &mut Holders,
     ) {
-        let (hir, bound) = (self.hir, self.bound);
         // An object with a method `then` is no more than the promise of another value.
         if self.resolve_name(module, known::then).is_ok()
             || self.context.tables.has_dynamic_names(module)
         {
             return;
         }
-        match hir[pattern].kind {
-            PatKind::Ident(_) => {
-                if let Binding::Symbol(holder) = bound.initialized_binding(pattern)
-                    && bound.is_stable_binding(holder)
-                    && bound.dynamic_lookup_scope(NodeData::Pat(pattern)).is_none()
-                    && !self.is_exported(holder)
-                    && !bound.is_visible_to_eval(holder)
-                {
-                    holders.push((holder, module));
-                }
-            }
+        match self.hir[pattern].kind {
+            PatKind::Ident(_) => holders.extend(self.find_holder(pattern).map(|it| (it, module))),
             PatKind::Object(_) => self.bind_names_of_pattern(pattern, module),
             PatKind::Missing | PatKind::Array(_) => {}
         }
@@ -267,7 +258,9 @@ impl FileBinder<'_, '_> {
             {
                 self.imports.members_of_import_calls.push(member);
             }
-        } else if let (_, Parent::VarInit(declaration)) = self.find_user(reference) {
+        } else if let (_, Parent::VarInit(declaration)) = self.find_user(reference)
+            && !self.may_be_undefined(reference)
+        {
             self.bind_names_of_pattern(self.hir[declaration].pat, module);
         }
     }

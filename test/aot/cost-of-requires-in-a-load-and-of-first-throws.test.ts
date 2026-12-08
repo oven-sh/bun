@@ -1,3 +1,4 @@
+// Runs alone: it judges by the processor time of loops that take milliseconds.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { join } from "node:path";
@@ -18,7 +19,7 @@ const programs: Record<string, { size: number; files: (size: number) => Record<s
       const files: Record<string, string> = {
         "entry.cjs": `console.log(require("./outer.mjs").line);\n`,
         "outer.mjs": `import requires from "./requires.cjs";\nexport const line = requires.line;\n`,
-        "requires.cjs": `let sum = 0;\nconst before = performance.now();\n${numbers.map(k => `sum += require("./root${k}.mjs").v;\n`).join("")}exports.line = sum + " " + (performance.now() - before) * 1000;\n`,
+        "requires.cjs": `let sum = 0;\nconst before = process.cpuUsage();\n${numbers.map(k => `sum += require("./root${k}.mjs").v;\n`).join("")}const spent = process.cpuUsage(before);\nexports.line = sum + " " + (spent.user + spent.system);\n`,
         "wide.mjs": `${numbers.map(k => `import "./leaf${k}.mjs";\n`).join("")}export const one = 1;\n`,
       };
       for (const k of numbers) {
@@ -45,9 +46,10 @@ function all(k) {
   switch (k) {
 ${cases.join("")}  }
 }
-const before = performance.now();
+const before = process.cpuUsage();
 for (let k = 0; k < ${size}; k++) all(${site});
-console.log(caught + " " + (performance.now() - before) * 1000);
+const spent = process.cpuUsage(before);
+console.log(caught + " " + (spent.user + spent.system));
 `,
   };
 }

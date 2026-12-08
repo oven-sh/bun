@@ -1734,6 +1734,7 @@ pub(super) enum CurrentNode {
 mod marks {
     use super::QueryFrame;
     use super::task::RangesInProgress;
+    use crate::util::SharedSort;
     use smallvec::SmallVec;
     use std::ops::Range;
 
@@ -1753,8 +1754,13 @@ mod marks {
     pub(super) struct FullyMarked {
         with_both_marks: RangesInProgress,
         tainted_by_incomplete_flow: RangesInProgress,
+        /// The frames in `tainted_by_incomplete_flow` that aren't marked, in ascending order: their positions and serial
+        /// numbers.
+        left_out: Vec<(usize, u64)>,
         /// No frame below this position is tainted.
         lowest_tainted: usize,
+        /// No frame below this position has `incomplete_flow`.
+        lowest_incomplete_flow: usize,
     }
 
     impl Marks {
@@ -1792,6 +1798,7 @@ mod marks {
             self.tainted = false;
             fully_marked.with_both_marks.clear();
             fully_marked.tainted_by_incomplete_flow.clear();
+            fully_marked.left_out.clear();
         }
 
         pub(super) fn set_drops_reported(&mut self, drops: bool, fully_marked: &mut FullyMarked) {
@@ -1815,20 +1822,44 @@ mod marks {
             self.lowest_tainted = self.lowest_tainted.min(from);
         }
 
+        /// Marks every frame from `from` up that isn't known to be marked, except those that `is_left_out` is true of.
         pub(super) fn taint_by_incomplete_flow_from(
             &mut self,
             frames: &mut [QueryFrame],
             from: usize,
+            is_left_out: impl Fn(usize) -> bool,
         ) {
+            let taint = |frame: &mut QueryFrame| {
+                frame.marks.tainted = true;
+                frame.incomplete_flow = true;
+            };
+            while let Some(&(at, serial)) = self.left_out.last() {
+                if let Some(frame) = frames.get_mut(at)
+                    && frame.serial == serial
+                {
+                    if at < from || is_left_out(at) {
+                        break;
+                    }
+                    taint(frame);
+                }
+                self.left_out.pop();
+            }
             let mut unmarked: SmallVec<[Range<usize>; 2]> = SmallVec::new();
             (self.tainted_by_incomplete_flow).add_from(frames, from, |new| unmarked.push(new));
-            for new in unmarked {
-                for frame in &mut frames[new] {
-                    frame.marks.tainted = true;
-                    frame.incomplete_flow = true;
+            let highest = self.left_out.last().copied();
+            let known = self.left_out.len();
+            for at in unmarked.into_iter().rev().flatten() {
+                if is_left_out(at) {
+                    self.left_out.push((at, frames[at].serial));
+                } else {
+                    taint(&mut frames[at]);
                 }
             }
+            if (self.left_out.get(known)).is_some_and(|&lowest| Some(lowest) < highest) {
+                self.left_out.shared_sort_unstable();
+            }
             self.lowest_tainted = self.lowest_tainted.min(from);
+            self.lowest_incomplete_flow = self.lowest_incomplete_flow.min(from);
         }
 
         pub(super) fn taint(&mut self, frames: &mut [QueryFrame], at: usize) {
@@ -1845,6 +1876,23 @@ mod marks {
                 |at| self.lowest_tainted + at,
             );
             tainted.map(|_| self.lowest_tainted)
+        }
+
+        /// Returns the position of the outermost frame that has `incomplete_flow`. A frame that's pushed with it is above
+        /// another one.
+        pub(super) fn outermost_with_incomplete_flow(
+            &mut self,
+            frames: &[QueryFrame],
+        ) -> Option<usize> {
+            let above = frames
+                .get(self.lowest_incomplete_flow..)
+                .unwrap_or_default();
+            let found = above.iter().position(|frame| frame.incomplete_flow);
+            self.lowest_incomplete_flow = found.map_or_else(
+                || self.lowest_incomplete_flow.max(frames.len()),
+                |at| self.lowest_incomplete_flow + at,
+            );
+            found.map(|_| self.lowest_incomplete_flow)
         }
     }
 }
@@ -6752,7 +6800,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let scope = if flow {
             let innermost_loop = self.flow_loops.last().map(|in_progress| in_progress.5);
-            let outermost = self.frames.iter().position(|frame| frame.incomplete_flow);
+            let outermost = (self.fully_marked).outermost_with_incomplete_flow(&self.frames);
             (outermost.zip(innermost_loop))
                 .map(|(outermost, innermost_loop)| outermost.max(innermost_loop))
         } else {
@@ -6976,7 +7024,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// True if `mark_cycle_from` rejects a cycle whose head is `stack[from - 1]` because of `eager`.
     fn is_behind_barrier(&self, from: usize) -> bool {
         // Every entry of `loop_values` is an entry of `eager` too.
-        let above = |barriers: &[usize]| barriers.iter().filter(|&&at| at >= from).count();
+        let above = |barriers: &[usize]| barriers.len() - barriers.partition_point(|&at| at < from);
         above(&self.eager) > above(&self.loop_values)
     }
 
@@ -7215,26 +7263,12 @@ impl<'p, 's> Checker<'p, 's> {
         // `getTypeOfVariableOrParameterOrProperty` stores what `getQuickTypeOfExpression` returns,
         // which checks the callee with the loops visible, and the type of a `...rest`. Nothing stores
         // the type of a pattern around a binding element, which is recomputed for the next element.
-        if self.quick_initializers.is_empty() {
-            (self.fully_marked).taint_by_incomplete_flow_from(&mut self.frames, depth);
-        } else {
-            // Those that aren't empty are in the order of their starts.
-            let mut next = 0;
-            let mut quick_to = 0;
-            for at in depth..self.frames.len() {
-                while let Some(&(from, to)) = self.quick_initializers.get(next)
-                    && (from <= at || from >= to)
-                {
-                    quick_to = quick_to.max(if from < to { to } else { 0 });
-                    next += 1;
-                }
-                if at < quick_to && self.is_resolution(self.stack[at]) {
-                    continue;
-                }
-                self.fully_marked.taint(&mut self.frames, at);
-                self.frames[at].incomplete_flow = true;
-            }
-        }
+        let mut frames = std::mem::take(&mut self.frames);
+        let mut fully_marked = std::mem::take(&mut self.fully_marked);
+        fully_marked.taint_by_incomplete_flow_from(&mut frames, depth, |at| {
+            self.is_in_quick_initializer(at) && self.is_resolution(self.stack[at])
+        });
+        (self.frames, self.fully_marked) = (frames, fully_marked);
         self.taints += 1;
         self.incomplete_flow_taints += 1;
         self.note_cycle();

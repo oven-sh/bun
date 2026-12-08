@@ -2594,17 +2594,28 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// The same for what asks from `stack[..below]`.
     pub(super) fn is_flow_loop_visible_below(&self, mut below: usize, depth: usize) -> bool {
+        let mut quick = self.quick_initializers.iter().rev().peekable();
         loop {
             let height = self.height_of_nearest_resolution(below);
             if height <= depth {
                 return true;
             }
-            let is_quick = |&(from, to): &(usize, usize)| (from..to).contains(&(height - 1));
-            if !self.quick_initializers.iter().any(is_quick) {
+            while quick.next_if(|&&(from, _)| from >= height).is_some() {}
+            // They're in the order of their ends.
+            let is_quick = quick.peek().is_some_and(|&&(_, to)| height <= to);
+            if !is_quick {
                 return false;
             }
             below = height - 1;
         }
+    }
+
+    /// True if `stack[at]` is in one of `quick_initializers`.
+    pub(super) fn is_in_quick_initializer(&self, at: usize) -> bool {
+        let quick = &self.quick_initializers;
+        let mut end_above = quick[quick.partition_point(|&(_, to)| to <= at)..].iter();
+        let first = end_above.find(|&&(from, to)| from < to);
+        first.is_some_and(|&(from, _)| from <= at)
     }
 
     /// Returns the `quick_initializers` entry for a declaration whose resolutions are right below

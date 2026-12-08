@@ -1437,6 +1437,34 @@ module.exports = () => require("finder").up(path.join(__dirname, ".."));
     ).toEqual(["asks"]);
   }, 120_000);
 
+  // Each of the two tables below that name a warning has one project for its rows. A row has packages of its own in it, the first
+  // of them `asks<row>`, and the entry point asks these in turn.
+  const askEachPackage = (rows: number) =>
+    [
+      ...Array.from({ length: rows }, (_, row) => `import asks${row} from "asks${row}";`),
+      ...Array.from({ length: rows }, (_, row) => `console.log("asks${row}", asks${row}());`),
+      "",
+    ].join("\n");
+  /**
+   * For the case of one row of such a table: the lines of a run and the warnings of a build that name its package. What names no
+   * package of a row belongs to every row, so that each case fails on it.
+   */
+  const partOf = (row: number, rows: number) => {
+    const isOwn = (named: RegExpExecArray | null) => !named || Number(named[1]) >= rows || Number(named[1]) === row;
+    return {
+      said: ({ stdout, stderr, exitCode }: Awaited<ReturnType<typeof run>>) => ({
+        stdout: stdout
+          .split("\n")
+          .filter(line => isOwn(/^asks(\d+) /.exec(line)))
+          .join("\n"),
+        stderr,
+        exitCode,
+      }),
+      warned: (built: { stdout: string; stderr: string }) =>
+        warnings(built).filter(line => isOwn(/\/asks(\d+)(?:\/|$)/.exec(line))),
+    };
+  };
+
   const loop = (
     start: string,
     name: string,
@@ -1445,7 +1473,7 @@ module.exports = () => require("finder").up(path.join(__dirname, ".."));
     if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, "utf8")).name;
   }
   return "none";`;
-  test.each([
+  const searchesForOwnManifest = [
     ["__dirname", "index.cjs", `module.exports = () => require("finder").up(__dirname);`],
     ["import.meta.dirname", "index.mjs", `import { up } from "finder";\nexport default () => up(import.meta.dirname);`],
     [
@@ -1497,15 +1525,24 @@ module.exports = () => {
 };
 `,
     ],
-  ])(
-    "a warning names the folder that a package searches for its own package.json from: %s",
-    async (_, name, code) => {
-      for (const flags of [[], ["--asset", "./node_modules/asks/package.json"]]) {
+  ];
+  // One project for the rows, and two builds of it: without the manifests, and with all of them. A row keeps to packages of its
+  // own, `asks<row>` and a copy of `finder`, and it only reads. So the build and the executable say of it what they say where it
+  // has a project of its own. A row that writes, changes the working folder or loads code by a computed name would not keep to that.
+  const bothBuildsOfTheSearches = once(() =>
+    Promise.all(
+      [false, true].map(async isEmbedded => {
         using dir = tempDir("aot-search-for-own-manifest", {
           "app/package.json": `{ "name": "server" }`,
-          "app/main.mjs": `import asks from "asks";\nconsole.log(asks());\n`,
-          "app/node_modules/asks/package.json": `{ "name": "asks", "main": "lib/${name}" }`,
-          [`app/node_modules/asks/lib/${name}`]: code,
+          "app/main.mjs": askEachPackage(searchesForOwnManifest.length),
+          ...Object.fromEntries(
+            searchesForOwnManifest.flatMap(([, name, code], row) => [
+              [`app/node_modules/asks${row}/package.json`, `{ "name": "asks${row}", "main": "lib/${name}" }`],
+              [`app/node_modules/asks${row}/lib/${name}`, code.replaceAll(`"finder"`, `"finder${row}"`)],
+              [`app/node_modules/finder${row}/package.json`, `{ "name": "finder${row}", "main": "index.js" }`],
+              [`app/node_modules/finder${row}/index.js`, finder["app/node_modules/finder/index.js"]],
+            ]),
+          ),
           "app/node_modules/finds-any-file/package.json": `{ "name": "finds-any-file", "main": "index.js" }`,
           "app/node_modules/finds-any-file/index.js": `const fs = require("node:fs"), path = require("node:path");
 exports.findUp = (name, { cwd }) => {
@@ -1516,14 +1553,26 @@ exports.findUp = (name, { cwd }) => {
           "app/node_modules/finds-in-trees/index.js": `${finder["app/node_modules/finder/index.js"]}
 exports.isText = it => it.node?.nodeType === 3 || it.node.nodeType === 8;
 `,
-          ...finder,
         });
-        const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs", ...flags);
-        expect(plain).toEqual({ stdout: "asks\n", stderr: "", exitCode: 0 });
-        const isEmbedded = flags.length > 0;
-        expect(warnings(built)).toEqual(isEmbedded ? [] : ["warn TS100174 node_modules/asks/lib"]);
-        expect(compiled).toEqual(isEmbedded ? plain : { ...plain, stdout: "none\n" });
-      }
+        const manifests = searchesForOwnManifest.map((_, row) => `./node_modules/asks${row}/package.json`);
+        const flags = isEmbedded ? manifests.flatMap(manifest => ["--asset", manifest]) : [];
+        return await bothWaysIn(String(dir), "app", "./main.mjs", ...flags);
+      }),
+    ),
+  );
+
+  test.each(searchesForOwnManifest.map(([from], row) => [from, row] as const))(
+    "a warning names the folder that a package searches for its own package.json from: %s",
+    async (_, row) => {
+      const { said, warned } = partOf(row, searchesForOwnManifest.length);
+      const [bare, embedded] = await bothBuildsOfTheSearches();
+      const found = { stdout: `asks${row} asks${row}\n`, stderr: "", exitCode: 0 };
+      expect(said(bare.plain)).toEqual(found);
+      expect(warned(bare.built)).toEqual([`warn TS100174 node_modules/asks${row}/lib`]);
+      expect(said(bare.compiled)).toEqual({ ...found, stdout: `asks${row} none\n` });
+      expect(said(embedded.plain)).toEqual(found);
+      expect(warned(embedded.built)).toEqual([]);
+      expect(said(embedded.compiled)).toEqual(found);
     },
     120_000,
   );
@@ -1586,38 +1635,56 @@ export const unused = () => up(import.meta.dirname);
     expect(warnings(built)).toEqual([]);
   }, 120_000);
 
-  // The last two: how many names the folder has on the disk, and how many of them the executable holds.
-  test.each([
-    ["its own folder", "__dirname", "node_modules/asks", 5, 3],
-    ["a folder below", `path.join(__dirname, "lib")`, "node_modules/asks/lib", 2, 1],
-    ["a folder that is there whole", `path.join(__dirname, "whole")`, "", 1, 1],
-  ] as const)(
-    "a warning names a folder that a package hands to code that lists it: %s",
-    async (kind, folder, named, onDisk, held) => {
-      using dir = tempDir("aot-folder-listed-in-part", {
-        "app/main.mjs": `import asks from "asks";
-console.log(asks());
-`,
-        "app/node_modules/asks/package.json": `{ "name": "asks", "main": "index.js" }`,
-        "app/node_modules/asks/notes.txt": "nobody reads it",
-        "app/node_modules/asks/lib/part.js": `module.exports = 1;`,
-        "app/node_modules/asks/lib/notes.txt": "nobody reads it",
-        "app/node_modules/asks/whole/part.js": `module.exports = 1;`,
-        "app/node_modules/asks/index.js": `const path = require("node:path");
+  // A row: its title, the folder that the package hands on, where below the package the build names that folder, how many names
+  // the folder has on the disk, and how many of them the executable holds.
+  const foldersHandedToALister = [
+    ["its own folder", "__dirname", "", 5, 3],
+    ["a folder below", `path.join(__dirname, "lib")`, "/lib", 2, 1],
+    ["a folder that is there whole", `path.join(__dirname, "whole")`, undefined, 1, 1],
+  ] as const;
+  // One project and one build for the rows, as above: a row has its own `asks<row>` and its own `lists<row>`.
+  const buildOfTheListedFolders = once(async () => {
+    using dir = tempDir("aot-folder-listed-in-part", {
+      "app/main.mjs": askEachPackage(foldersHandedToALister.length),
+      ...Object.fromEntries(
+        foldersHandedToALister.flatMap(([, folder], row) => [
+          [`app/node_modules/asks${row}/package.json`, `{ "name": "asks${row}", "main": "index.js" }`],
+          [`app/node_modules/asks${row}/notes.txt`, "nobody reads it"],
+          [`app/node_modules/asks${row}/lib/part.js`, `module.exports = 1;`],
+          [`app/node_modules/asks${row}/lib/notes.txt`, "nobody reads it"],
+          [`app/node_modules/asks${row}/whole/part.js`, `module.exports = 1;`],
+          [
+            `app/node_modules/asks${row}/index.js`,
+            `const path = require("node:path");
 require("./lib/part.js");
 require("./whole/part.js");
-module.exports = () => require("lists")(${folder});
+module.exports = () => require("lists${row}")(${folder});
 `,
-        "app/node_modules/lists/package.json": `{ "name": "lists", "main": "index.js" }`,
-        "app/node_modules/lists/index.js": `const fs = require("node:fs");
+          ],
+          [`app/node_modules/lists${row}/package.json`, `{ "name": "lists${row}", "main": "index.js" }`],
+          [
+            `app/node_modules/lists${row}/index.js`,
+            `const fs = require("node:fs");
 module.exports = folder => fs.readdirSync(folder).length;
 `,
-      });
-      const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs");
-      expect(plain).toEqual({ stdout: `${onDisk}\n`, stderr: "", exitCode: 0 });
-      expect(warnings(built)).toEqual(named ? [`warn TS100175 ${named}`] : []);
+          ],
+        ]),
+      ),
+    });
+    return await bothWaysIn(String(dir), "app", "./main.mjs");
+  });
+
+  test.each(
+    foldersHandedToALister.map(([kind, , named, onDisk, held], row) => [kind, row, named, onDisk, held] as const),
+  )(
+    "a warning names a folder that a package hands to code that lists it: %s",
+    async (_, row, named, onDisk, held) => {
+      const { said, warned } = partOf(row, foldersHandedToALister.length);
+      const { plain, built, compiled } = await buildOfTheListedFolders();
+      expect(said(plain)).toEqual({ stdout: `asks${row} ${onDisk}\n`, stderr: "", exitCode: 0 });
+      expect(warned(built)).toEqual(named === undefined ? [] : [`warn TS100175 node_modules/asks${row}${named}`]);
       // Where the build warns, the listing is shorter in the executable.
-      expect(compiled).toEqual({ stdout: `${held}\n`, stderr: "", exitCode: 0 });
+      expect(said(compiled)).toEqual({ stdout: `asks${row} ${held}\n`, stderr: "", exitCode: 0 });
     },
     120_000,
   );

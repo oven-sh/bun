@@ -45,6 +45,7 @@ const member: PackageJson = {
   scripts: { postinstall: "echo postinstall" },
   dependencies: { "a-dep": "1.0.1" },
 };
+const shared: PackageJson = { name: "shared", version: "1.0.0" };
 const vendored: PackageJson = { name: "vendored", version: "1.0.0", dependencies: { "a-dep": "1.0.1" } };
 
 async function bun(cwd: string, ...args: string[]) {
@@ -77,7 +78,7 @@ async function installed(
       "package.json": JSON.stringify(rootJson),
       ...(rootJson.workspaces && {
         "packages/member/package.json": JSON.stringify(memberJson),
-        "packages/shared/package.json": JSON.stringify({ name: "shared", version: "1.0.0" }),
+        "packages/shared/package.json": JSON.stringify(shared),
       }),
       "vendor/vendored/package.json": JSON.stringify(vendored),
       "patches/a-dep@1.0.1.patch": patch,
@@ -93,6 +94,8 @@ async function installed(
 const writeRoot = (dir: string, json: PackageJson) => write(join(dir, "package.json"), JSON.stringify(json));
 const writeMember = (dir: string, json: PackageJson) =>
   write(join(dir, "packages", "member", "package.json"), JSON.stringify(json));
+const writeShared = (dir: string, json: PackageJson) =>
+  write(join(dir, "packages", "shared", "package.json"), JSON.stringify(json));
 const writeVendored = (dir: string, json: PackageJson) =>
   write(join(dir, "vendor", "vendored", "package.json"), JSON.stringify(json));
 
@@ -103,14 +106,18 @@ const dependenciesNote = (lockfile: LockfileName = "bun.lock") =>
 type Edit = {
   /** The root package.json the project is installed from, `root` by default. */
   from?: PackageJson;
+  /** The package.json of packages/member the project is installed from, `member` by default. */
+  fromMember?: PackageJson;
   root?: (json: PackageJson) => PackageJson;
   member?: (json: PackageJson) => PackageJson;
+  shared?: (json: PackageJson) => PackageJson;
   vendored?: (json: PackageJson) => PackageJson;
 };
 
 async function apply(dir: string, edit: Edit) {
   if (edit.root) await writeRoot(dir, edit.root(edit.from ?? root));
-  if (edit.member) await writeMember(dir, edit.member(member));
+  if (edit.member) await writeMember(dir, edit.member(edit.fromMember ?? member));
+  if (edit.shared) await writeShared(dir, edit.shared(shared));
   if (edit.vendored) await writeVendored(dir, edit.vendored(vendored));
 }
 
@@ -197,12 +204,130 @@ const packageRows: Record<string, Edit & { names: string }> = {
     member: json => ({ ...json, dependencies: { ...json.dependencies, "basic-1": "1.0.0" } }),
     names: "basic-1 was added in packages/member",
   },
+  "a peer dependency that nothing else needs becomes optional": {
+    from: { name: "root", version: "1.0.0", peerDependencies: { "no-deps": "1.0.1" } },
+    root: json => ({ ...json, peerDependenciesMeta: { "no-deps": { optional: true } } }),
+    names: "no-deps changed in peerDependenciesMeta",
+  },
+  "a dependency's range changes to another version that the lockfile resolves transitively": {
+    from: { ...transitive, dependencies: { ...transitive.dependencies, "no-deps": "^1.1.0" } },
+    root: json => ({ ...json, dependencies: { ...json.dependencies, "no-deps": "1.0.1" } }),
+    names: "no-deps changed from ^1.1.0 to 1.0.1",
+  },
 };
+
+// Each of these is two edits of one checkout. `kept` keeps every package at its locked version, like the edits in
+// `dependencyRows`: a frozen install passes with it alone. `fails` does not, so the error names it.
+// https://github.com/oven-sh/bun/issues/50243
+type MixedEdit = Pick<Edit, "from" | "fromMember"> & { kept: Edit; fails: Edit; names: string };
+const withDependency = (name: string, range: string) => (json: PackageJson) => ({
+  ...json,
+  dependencies: { ...json.dependencies, [name]: range },
+});
+const withoutDependency = (name: string) => (json: PackageJson) => ({
+  ...json,
+  dependencies: without(json.dependencies ?? {}, name),
+});
+const memberOnNoDeps: PackageJson = { ...member, dependencies: { ...member.dependencies, "no-deps": "^1.0.0" } };
+const mixedRows: Record<string, MixedEdit> = {
+  "a range is loosened, and a dependency is added": {
+    kept: { root: withDependency("no-deps", ">=1.0.0") },
+    fails: { root: withDependency("what-bin", "1.0.0") },
+    names: "what-bin was added",
+  },
+  "a workspace's range is loosened, and it adds a dependency": {
+    kept: { member: withDependency("a-dep", "^1.0.1") },
+    fails: { member: withDependency("basic-1", "1.0.0") },
+    names: "basic-1 was added in packages/member",
+  },
+  "the range of a workspace's optional peer that is not installed changes, and it adds a dependency": {
+    fromMember: {
+      ...member,
+      peerDependencies: { "left-pad": "^1.0.0" },
+      peerDependenciesMeta: { "left-pad": { optional: true } },
+    },
+    kept: { member: json => ({ ...json, peerDependencies: { "left-pad": "^1.0.0 || ^2.0.0" } }) },
+    fails: { member: withDependency("basic-1", "1.0.0") },
+    names: "basic-1 was added in packages/member",
+  },
+  "a range is loosened, and a dependency that nothing else needs is removed": {
+    kept: { root: withDependency("a-dep", "^1.0.1") },
+    fails: { root: withoutDependency("no-deps") },
+    names: "no-deps was removed",
+  },
+  "a dependency moves to devDependencies, and a dependency is added": {
+    kept: { root: json => ({ ...withoutDependency("no-deps")(json), devDependencies: { "no-deps": "^1.0.0" } }) },
+    fails: { root: withDependency("what-bin", "1.0.0") },
+    names: "what-bin was added",
+  },
+  "a dependency that stays in the tree transitively is removed, and a dependency is added": {
+    from: withDependency("no-deps", "1.0.1")(transitive),
+    kept: { root: withoutDependency("no-deps") },
+    fails: { root: withDependency("what-bin", "1.0.0") },
+    names: "what-bin was added",
+  },
+  "a dependency that stays in the tree transitively is removed, and the dependency that needs it is removed": {
+    from: withDependency("no-deps", "1.0.1")(transitive),
+    kept: { root: withoutDependency("no-deps") },
+    fails: { root: withoutDependency("one-dep") },
+    names: "one-dep was removed",
+  },
+  "a dependency is added that the lockfile already resolves transitively, and one that it does not resolve": {
+    from: transitive,
+    kept: { root: withDependency("no-deps", "1.0.1") },
+    fails: { root: withDependency("what-bin", "1.0.0") },
+    names: "what-bin was added",
+  },
+  "a peer dependency becomes optional, and a dependency is added": {
+    from: { ...transitive, peerDependencies: { "no-deps": "1.0.1" } },
+    kept: { root: json => ({ ...json, peerDependenciesMeta: { "no-deps": { optional: true } } }) },
+    fails: { root: withDependency("what-bin", "1.0.0") },
+    names: "what-bin was added",
+  },
+  "a workspace's range is loosened, and another workspace adds a dependency": {
+    kept: { member: withDependency("a-dep", "^1.0.1") },
+    fails: { shared: withDependency("basic-1", "1.0.0") },
+    names: "basic-1 was added in packages/shared",
+  },
+  "a range is loosened, and a workspace's range of the same name no longer matches the locked version": {
+    fromMember: memberOnNoDeps,
+    kept: { root: withDependency("no-deps", ">=1.0.0") },
+    fails: { member: withDependency("no-deps", "^2.0.0") },
+    names: "no-deps changed from ^1.0.0 to ^2.0.0 in packages/member",
+  },
+  "a workspace's range is loosened, and the root's range of the same name no longer matches the locked version": {
+    fromMember: memberOnNoDeps,
+    kept: { member: withDependency("no-deps", ">=1.0.0") },
+    fails: { root: withDependency("no-deps", "^2.0.0") },
+    names: "no-deps changed from ^1.0.0 to ^2.0.0",
+  },
+  "a dependency that a workspace keeps is removed, and the workspace's range no longer matches the locked version": {
+    fromMember: memberOnNoDeps,
+    kept: { root: withoutDependency("no-deps") },
+    fails: { member: withDependency("no-deps", "^2.0.0") },
+    names: "no-deps changed from ^1.0.0 to ^2.0.0 in packages/member",
+  },
+  "a range becomes catalog: with the same range, and a workspace's range no longer matches the locked version": {
+    from: { ...root, workspaces: { packages: ["packages/*"], catalog: { "no-deps": "^1.0.0" } } },
+    fromMember: memberOnNoDeps,
+    kept: { root: withDependency("no-deps", "catalog:") },
+    fails: { member: withDependency("no-deps", "1.0.1") },
+    names: "no-deps changed from ^1.0.0 to 1.0.1 in packages/member",
+  },
+};
+type Change = (json: PackageJson) => PackageJson;
+const compose = (first?: Change, second?: Change): Change | undefined =>
+  first && second ? json => second(first(json)) : (first ?? second);
+const both = ({ kept, fails }: MixedEdit): Edit => ({
+  root: compose(kept.root, fails.root),
+  member: compose(kept.member, fails.member),
+  shared: compose(kept.shared, fails.shared),
+});
 
 describe.each(["bun.lock", "bun.lockb"] as const)("%s", lockfile => {
   describe.concurrent("--frozen-lockfile fails when", () => {
     test.each(Object.entries(packageRows))("%s", async (_name, edit) => {
-      const { packageDir, lock } = await installed(root, member, lockfile);
+      const { packageDir, lock } = await installed(edit.from ?? root, member, lockfile);
       await apply(packageDir, edit);
 
       for (const args of [["install", "--frozen-lockfile"], ["ci"]]) {
@@ -210,6 +335,44 @@ describe.each(["bun.lock", "bun.lockb"] as const)("%s", lockfile => {
 
         expect(frozen.stderr).toContain(frozenError);
         expect(frozen.stderr).toContain(`${dependenciesNote(lockfile)}: ${edit.names}\n`);
+        expect(await lockText(packageDir, lockfile)).toBe(lock);
+        expect(frozen.exitCode).toBe(1);
+      }
+    });
+
+    // No dependency is the reason, so the error names none.
+    test("a workspace is added and a range is loosened", async () => {
+      const { packageDir, lock } = await installed(root, member, lockfile);
+      await writeRoot(packageDir, withDependency("no-deps", ">=1.0.0")(root));
+      await write(join(packageDir, "packages", "extra", "package.json"), JSON.stringify({ name: "extra" }));
+
+      const frozen = await bun(packageDir, "install", "--frozen-lockfile");
+
+      expect(frozen.stderr).toContain(frozenError);
+      expect(frozen.stderr).not.toContain(dependenciesNote(lockfile));
+      expect(await lockText(packageDir, lockfile)).toBe(lock);
+      expect(frozen.exitCode).toBe(1);
+    });
+  });
+
+  describe.concurrent("--frozen-lockfile names the edit that changes a package when", () => {
+    test.each(Object.entries(mixedRows))("%s", async (_name, row) => {
+      const { from = root, fromMember = member } = row;
+      const { packageDir, lock } = await installed(from, fromMember, lockfile);
+      await apply(packageDir, { ...row.kept, from, fromMember });
+
+      const kept = await bun(packageDir, "install", "--frozen-lockfile");
+
+      expect(kept.stderr).not.toContain("error:");
+      expect(kept.exitCode).toBe(0);
+
+      await apply(packageDir, { ...both(row), from, fromMember });
+
+      for (const args of [["install", "--frozen-lockfile"], ["ci"]]) {
+        const frozen = await bun(packageDir, ...args);
+
+        expect(frozen.stderr).toContain(frozenError);
+        expect(frozen.stderr).toContain(`${dependenciesNote(lockfile)}: ${row.names}\n`);
         expect(await lockText(packageDir, lockfile)).toBe(lock);
         expect(frozen.exitCode).toBe(1);
       }
@@ -302,6 +465,8 @@ describe.concurrent("--frozen-lockfile fails when", () => {
     for (const args of [["install", "--frozen-lockfile"], ["ci"]]) {
       const frozen = await bun(packageDir, ...args);
       expect(frozen.stderr).toContain(frozenError);
+      // package.json did not change
+      expect(frozen.stderr).not.toContain(dependenciesNote());
       expect(await lockText(packageDir)).toBe(stale);
       expect(frozen.exitCode).toBe(1);
     }
@@ -316,6 +481,68 @@ describe.concurrent("--frozen-lockfile fails when", () => {
     const after = await bun(packageDir, "install", "--frozen-lockfile");
     expect(after.stderr).not.toContain("error:");
     expect(after.exitCode).toBe(0);
+  });
+
+  // The root has no-deps@2.0.0, so a workspace gets its own no-deps@1.0.0. bun.lock records where each package is
+  // installed, and every package stays at its version here.
+  test.each([
+    ["adds a dependency that", {}, { dependencies: { "no-deps": "1.0.0" } }, "no-deps was added in packages/shared"],
+    ["drops a dependency that", { dependencies: { "no-deps": "1.0.0" } }, {}, "no-deps was removed in packages/shared"],
+  ] as const)("a workspace %s another workspace keeps in its own node_modules", async (_, before, after, names) => {
+    const rootJson = {
+      name: "root",
+      version: "1.0.0",
+      workspaces: ["packages/*"],
+      dependencies: { "no-deps": "2.0.0" },
+    };
+    const memberJson = { name: "member", version: "1.0.0", dependencies: { "a-dep": "1.0.1", "no-deps": "1.0.0" } };
+    const { packageDir } = await installed(rootJson, memberJson);
+    await writeShared(packageDir, { ...shared, ...before });
+    const installedBefore = await bun(packageDir, "install");
+    expect(installedBefore.exitCode).toBe(0);
+    const locked = await lockText(packageDir);
+    // The range of packages/member also changes, and keeps its package. It is compared before packages/shared.
+    await writeMember(packageDir, withDependency("a-dep", "^1.0.1")(memberJson));
+    await writeShared(packageDir, { ...shared, ...after });
+
+    const frozen = await bun(packageDir, "install", "--frozen-lockfile");
+
+    expect(frozen.stderr).toContain(frozenError);
+    expect(frozen.stderr).toContain(`${dependenciesNote()}: ${names}\n`);
+    expect(await lockText(packageDir)).toBe(locked);
+    expect(frozen.exitCode).toBe(1);
+  });
+
+  // one-dep stays installed for packages/member. Without the root's dependency on it, its no-deps@1.0.1 moves to
+  // one-dep/node_modules and the no-deps@1.0.0 of one-fixed-dep takes node_modules/no-deps.
+  test("the root drops a dependency that a workspace keeps, and other packages change folders", async () => {
+    const rootJson = { name: "root", version: "1.0.0", workspaces: ["packages/*"] };
+    const { packageDir, lock } = await installed(
+      { ...rootJson, dependencies: { "one-dep": "1.0.0", "one-fixed-dep": "1.0.0" } },
+      { name: "member", version: "1.0.0", dependencies: { "one-dep": "1.0.0" } },
+    );
+    await writeRoot(packageDir, { ...rootJson, dependencies: { "one-fixed-dep": "1.0.0" } });
+
+    const frozen = await bun(packageDir, "install", "--frozen-lockfile");
+
+    expect(frozen.stderr).toContain(frozenError);
+    expect(frozen.stderr).toContain(`${dependenciesNote()}: one-dep was removed\n`);
+    expect(await lockText(packageDir)).toBe(lock);
+    expect(frozen.exitCode).toBe(1);
+  });
+
+  // `bun update` moves a-dep to the newest version in the new range. The locked version is in that range too.
+  test("bun update --frozen-lockfile moves a dependency whose range changed", async () => {
+    const pinned = { name: "root", version: "1.0.0", dependencies: { "a-dep": "1.0.1" } };
+    const { packageDir, lock } = await installed(pinned);
+    await writeRoot(packageDir, { ...pinned, dependencies: { "a-dep": "^1.0.1" } });
+
+    const frozen = await bun(packageDir, "update", "--frozen-lockfile");
+
+    expect(frozen.stderr).toContain(frozenError);
+    expect(frozen.stderr).toContain(`${dependenciesNote()}: a-dep changed from 1.0.1 to ^1.0.1\n`);
+    expect(await lockText(packageDir)).toBe(lock);
+    expect(frozen.exitCode).toBe(1);
   });
 
   test("and prints what changed, also as bun install --production", async () => {

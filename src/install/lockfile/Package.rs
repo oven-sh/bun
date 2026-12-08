@@ -20,11 +20,12 @@ use crate::lockfile_real::{
     StringBuilder, TrustedDependenciesSet,
 };
 use crate::resolution_real::{ResolutionType, Tag as ResolutionTag, TaggedValue};
+use crate::update_transitive::{DirectDependencies, package_after_clean};
 use crate::versioned_url::VersionedURLType;
 use crate::{
-    self as install, Aligner, Bin, Dependency, ExternalStringList, ExternalStringMap, Features,
-    Npm, PackageID, PackageManager, PackageNameHash, TruncatedPackageNameHash, bin,
-    default_trusted_dependencies, dependency, initialize_store, invalid_package_id,
+    self as install, Aligner, Bin, Dependency, DependencyID, ExternalStringList, ExternalStringMap,
+    Features, Npm, PackageID, PackageManager, PackageNameHash, TruncatedPackageNameHash, bin,
+    dedupe, default_trusted_dependencies, dependency, initialize_store, invalid_package_id,
 };
 
 #[path = "Package/Meta.rs"]
@@ -766,6 +767,17 @@ pub(crate) struct DroppedRow {
     pub(crate) package: PackageID,
 }
 
+/// A dependency of the root or of a workspace that differs between package.json and the lockfile.
+/// Only the packages that the install resolves say if the difference changes a package.
+pub(crate) struct ChangedRow {
+    owner: PackageID,
+    name_hash: PackageNameHash,
+    /// Its row in the lockfile and the package of that row. `None` if package.json added it.
+    loaded: Option<(DependencyID, PackageID)>,
+    /// Its group in package.json. `None` if no row of package.json has this name and this group.
+    current: Option<Behavior>,
+}
+
 /// A dependency that differs between package.json and the lockfile.
 pub(crate) struct ChangedDependency {
     name: Box<[u8]>,
@@ -811,9 +823,9 @@ impl core::fmt::Display for ChangedDependency {
 pub struct DiffSummary {
     pub(crate) add: u32,
     pub(crate) remove: u32,
-    /// The first changed dependency, shown in the `--frozen-lockfile` error. Only set for frozen
-    /// installs.
-    pub(crate) first_change: Option<ChangedDependency>,
+    /// The changed dependencies of the root and of each workspace, in the order that they were
+    /// found. Only set for frozen installs, whose error names one of them.
+    pub(crate) changed_rows: Vec<ChangedRow>,
     /// The dependencies removed from the package.json of the root and of each workspace.
     pub(crate) dropped_rows: Vec<DroppedRow>,
     pub(crate) update: u32,
@@ -849,26 +861,166 @@ pub struct DiffSummary {
 }
 
 impl DiffSummary {
-    /// `buf` is the string buffer of the lockfile that `owner` belongs to.
-    fn record_first_change(
-        &mut self,
-        owner: &Package,
-        buf: &[u8],
-        name: &[u8],
-        change: DependencyChange,
-    ) {
-        if self.first_change.is_some() {
-            return;
+    /// The changed dependency that the error of a frozen install names: the first one that got a
+    /// package that the lockfile does not have, or that was the only dependent of a package that
+    /// is gone. A change that keeps its package is named only if every package is kept and some are
+    /// in other folders.
+    ///
+    /// `before_clean` is the lockfile that the install resolved, and `cleaned` is the one that it
+    /// would save. `direct` is from before the install resolved anything. `compares_folders` is
+    /// false if the install compared the packages of the two lockfiles and not their folders.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn first_change(
+        &self,
+        direct: &DirectDependencies,
+        before_clean: &Lockfile,
+        cleaned: &Lockfile,
+        compares_folders: bool,
+    ) -> Option<ChangedDependency> {
+        struct Found<'a> {
+            owner: usize,
+            loaded: Option<&'a Dependency>,
+            current: Option<&'a Dependency>,
+            /// False if the row moved to another group.
+            is_same_group: bool,
+            packages: [Option<PackageID>; 2],
         }
-        let workspace: &[u8] = match owner.resolution.tag {
-            ResolutionTag::Workspace => owner.resolution.workspace().slice(buf),
-            _ => b"",
+
+        let packages = &before_clean.packages;
+        let packages_len = packages.len();
+        let loaded_package_count = before_clean.loaded_package_count as usize;
+        let pkg_res = packages.items_resolution();
+        let name_hashes = packages.items_name_hash();
+        let deps = before_clean.buffers.dependencies.as_slice();
+        let resolutions = before_clean.buffers.resolutions.as_slice();
+        let buf = before_clean.buffers.string_bytes.as_slice();
+
+        let after_clean = |id: PackageID| package_after_clean(before_clean, cleaned, id);
+        let resolved = |id: PackageID| ((id as usize) < packages_len).then_some(id);
+        let describe = |found: &Found| {
+            let change = match (found.loaded, found.current) {
+                (Some(loaded), Some(current)) if found.is_same_group => DependencyChange::Range {
+                    now: current.version.literal.slice(buf).into(),
+                    before: loaded.version.literal.slice(buf).into(),
+                },
+                (Some(loaded), Some(current))
+                    if loaded.behavior.is_peer() && current.behavior.is_peer() =>
+                {
+                    DependencyChange::PeerMeta
+                }
+                (Some(_), Some(_)) => DependencyChange::MovedGroup,
+                (Some(_), None) => DependencyChange::Removed,
+                (None, _) => DependencyChange::Added,
+            };
+            let workspace: &[u8] = match pkg_res[found.owner].tag {
+                ResolutionTag::Workspace => pkg_res[found.owner].workspace().slice(buf),
+                _ => b"",
+            };
+            let named = found.loaded.or(found.current);
+            ChangedDependency {
+                name: named.map_or(&b""[..], |dep| dep.name.slice(buf)).into(),
+                workspace: workspace.into(),
+                change,
+            }
         };
-        self.first_change = Some(ChangedDependency {
-            name: name.into(),
-            workspace: workspace.into(),
-            change,
-        });
+        let has_other_dependents = |id: PackageID| {
+            direct.loaded_dependents(id) > 1
+                || (0..loaded_package_count.min(packages_len)).any(|dependent| {
+                    !matches!(
+                        pkg_res[dependent].tag,
+                        ResolutionTag::Root | ResolutionTag::Workspace
+                    ) && (packages.items_resolutions()[dependent].get(resolutions)).contains(&id)
+                })
+        };
+        // Does the range of `row` accept the package that the lockfile has for it?
+        let accepts_locked = |row: usize, locked: PackageID, now: PackageID| {
+            pkg_res[locked as usize].tag == ResolutionTag::Npm
+                && name_hashes[locked as usize] == name_hashes[now as usize]
+                && dedupe::effective_npm_range(before_clean, row as DependencyID, &deps[row])
+                    .is_some_and(|range| {
+                        let version = pkg_res[locked as usize].npm().version;
+                        range.npm.version.satisfies(version, buf, buf)
+                    })
+        };
+
+        // A row that got a new package although its new range accepts the locked one.
+        let mut moved_in_range: Option<Found> = None;
+        // A row whose package is gone and that was not the only dependent of it.
+        let mut left_shared: Option<Found> = None;
+        // The rows that have a package that stays installed, or no package.
+        let mut kept: Vec<Found> = Vec::new();
+        for row in &self.changed_rows {
+            let owner = row.owner as usize;
+            let Some(rows) = packages.items_dependencies().get(owner) else {
+                continue;
+            };
+            let loaded = row.loaded.and_then(|(id, _)| deps.get(id as usize));
+            let named = |group: &dyn Fn(Behavior) -> bool| {
+                (rows.begin() as usize..rows.end() as usize).find(|&id| {
+                    let dep = &deps[id];
+                    dep.name_hash == row.name_hash
+                        && !dep.behavior.is_workspace()
+                        && group(dep.behavior.difference(Behavior::BUNDLED))
+                })
+            };
+            let current = match row.current {
+                Some(group) => named(&|other| other == group.difference(Behavior::BUNDLED)),
+                None => {
+                    named(&|other| other.is_peer() && loaded.is_some_and(|l| l.behavior.is_peer()))
+                        .or_else(|| named(&|_| true))
+                }
+            };
+            if loaded.is_none() && current.is_none() {
+                continue;
+            }
+            let old_id = row.loaded.and_then(|(_, package)| resolved(package));
+            let new_id = current.and_then(|id| resolved(resolutions[id]));
+            let found = Found {
+                owner,
+                loaded,
+                current: current.map(|id| &deps[id]),
+                is_same_group: row.current.is_some(),
+                packages: [old_id, new_id],
+            };
+
+            let is_new = new_id
+                .is_some_and(|id| id as usize >= loaded_package_count && after_clean(id).is_some());
+            let is_gone = old_id.is_some_and(|id| after_clean(id).is_none());
+            if old_id == new_id || !(is_new || is_gone) {
+                kept.push(found);
+            } else if is_new
+                && let (Some(row), Some(locked), Some(now)) = (current, old_id, new_id)
+                && accepts_locked(row, locked, now)
+            {
+                // `redirect` moved it to the package of another row, or `bun update` moved it.
+                moved_in_range.get_or_insert(found);
+            } else if !is_new && old_id.is_some_and(has_other_dependents) {
+                left_shared.get_or_insert(found);
+            } else {
+                return Some(describe(&found));
+            }
+        }
+        if let Some(found) = moved_in_range.or(left_shared) {
+            return Some(describe(&found));
+        }
+
+        // A workspace that was added or removed changes the packages without a changed row.
+        let same_packages = || {
+            (0..packages_len)
+                .all(|id| (id < loaded_package_count) == after_clean(id as PackageID).is_some())
+        };
+        if !compares_folders || !same_packages() {
+            return None;
+        }
+        let moved = |id: PackageID| {
+            let after = after_clean(id).map(|id| cleaned.folders_of(id));
+            before_clean.folders_of(id) != after.unwrap_or_default()
+        };
+        (kept.iter())
+            .find(|found| found.packages.iter().flatten().any(|&id| moved(id)))
+            .or(kept.first())
+            .map(describe)
     }
 
     #[inline]
@@ -1135,17 +1287,12 @@ impl Diff {
                     to_dep.name_hash == from_dep.name_hash && !to_dep.behavior.is_workspace()
                 });
                 if frozen && !from_dep.behavior.is_workspace() {
-                    let is_still_peer = from_dep.behavior.is_peer()
-                        && to_deps!().iter().any(|to_dep| {
-                            to_dep.name_hash == from_dep.name_hash && to_dep.behavior.is_peer()
-                        });
-                    let change = match (is_still_listed, is_still_peer) {
-                        (_, true) => DependencyChange::PeerMeta,
-                        (true, false) => DependencyChange::MovedGroup,
-                        (false, false) => DependencyChange::Removed,
-                    };
-                    let name = from_dep.name.slice(from_buf!());
-                    summary.record_first_change(from, from_buf!(), name, change);
+                    summary.changed_rows.push(ChangedRow {
+                        owner: from.meta.id,
+                        name_hash: from_dep.name_hash,
+                        loaded: Some((from.dependencies.off + i as u32, from_resolutions[i])),
+                        current: None,
+                    });
                 }
                 // The root's implicit dependency on a workspace listed in "workspaces" is skipped:
                 // the isolated linker creates no link for it, so there is none to remove.
@@ -1345,9 +1492,7 @@ impl Diff {
                         removed_names,
                     )?;
                     summary.dropped_rows.append(&mut diff.dropped_rows);
-                    if summary.first_change.is_none() {
-                        summary.first_change = diff.first_change.take();
-                    }
+                    summary.changed_rows.append(&mut diff.changed_rows);
                     // Both calls may have grown `to_lockfile.buffers.dependencies`.
                     to_deps = to
                         .dependencies
@@ -1430,12 +1575,12 @@ impl Diff {
             let is_equivalent = retyped || recorded_request || range_link;
             summary.script_only_updates += is_equivalent as u32;
             if frozen && !is_equivalent && !from_dep.behavior.is_workspace() {
-                let change = DependencyChange::Range {
-                    now: (to_deps!()[cur_to_i].version.literal.slice(to_buf!())).into(),
-                    before: from_dep.version.literal.slice(from_buf!()).into(),
-                };
-                let name = from_dep.name.slice(from_buf!());
-                summary.record_first_change(from, from_buf!(), name, change);
+                summary.changed_rows.push(ChangedRow {
+                    owner: from.meta.id,
+                    name_hash: from_dep.name_hash,
+                    loaded: Some((from.dependencies.off + i as u32, from_resolutions[i])),
+                    current: Some(to_deps!()[cur_to_i].behavior),
+                });
             }
         }
 
@@ -1485,9 +1630,14 @@ impl Diff {
             .map(|(_, to_dep)| to_dep)
             .collect();
         summary.add = added.len() as u32;
-        if frozen && let Some(added) = added.iter().find(|dep| !dep.behavior.is_workspace()) {
-            let name = added.name.slice(to_buf!());
-            summary.record_first_change(from, from_buf!(), name, DependencyChange::Added);
+        if frozen {
+            let added = added.iter().filter(|dep| !dep.behavior.is_workspace());
+            summary.changed_rows.extend(added.map(|dep| ChangedRow {
+                owner: from.meta.id,
+                name_hash: dep.name_hash,
+                loaded: None,
+                current: Some(dep.behavior),
+            }));
         }
         if is_root {
             summary.remove = removed_names.len() as u32;

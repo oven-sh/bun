@@ -3325,6 +3325,37 @@ impl Lockfile {
         Ok(true)
     }
 
+    /// The folder of each place in the tree that installs `package`, sorted.
+    pub(crate) fn folders_of(&self, package: PackageID) -> Vec<Box<[u8]>> {
+        const STYLE: tree::IteratorPathStyle = tree::IteratorPathStyle::PkgPath;
+        let buffers = &self.buffers;
+        let mut path = Path::new();
+        let mut depth_buf = tree::depth_buf_uninit();
+        let mut folders: Vec<Box<[u8]>> = Vec::new();
+        for node in buffers.trees.iter() {
+            let placed = (node.dependencies)
+                .get(buffers.hoisted_dependencies.as_slice())
+                .iter()
+                .filter(|&&row| buffers.resolutions.get(row as usize) == Some(&package))
+                .count();
+            if placed == 0 {
+                continue;
+            }
+            let (folder, _) = tree::relative_path_and_depth::<STYLE>(
+                buffers.trees.as_slice(),
+                buffers.hoisted_dependencies.as_slice(),
+                buffers.dependencies.as_slice(),
+                buffers.string_bytes.as_slice(),
+                node.id,
+                &mut path,
+                &mut depth_buf,
+            );
+            folders.extend(core::iter::repeat_n(folder.as_bytes(), placed).map(Box::from));
+        }
+        folders.sort_unstable();
+        folders
+    }
+
     pub fn has_meta_hash_changed(
         &mut self,
         print_name_version_string: bool,

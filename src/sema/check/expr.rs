@@ -538,6 +538,15 @@ impl<'p, 's> Checker<'p, 's> {
         frame.may_substitute_constraints
     }
 
+    #[inline(never)]
+    fn known_type_of_rechecked_expr(&mut self, file: FileId, e: ExprId) -> Option<TypeId> {
+        if let Some(&known) = self.rechecked_exprs.get(&(file, e)) {
+            return Some(known);
+        }
+        let raw = self.provisional_unassigned_type(Query::Expr(file, e))?;
+        Some(TypeId(raw as u32))
+    }
+
     /// `checkExpressionWorker` for an `e` that isn't missing and whose type isn't cached or may be
     /// rechecked.
     fn type_of_expr_on_cache_miss(
@@ -551,11 +560,8 @@ impl<'p, 's> Checker<'p, 's> {
         // the pattern implies for its initializer. The pattern's names are typed as any during
         // that, so the result isn't valid for other callers.
         let is_memoised = is_rechecked && self.contextual_binding_patterns.is_empty();
-        if is_memoised && let Some(&known) = self.rechecked_exprs.get(&(file, e)) {
+        if is_memoised && let Some(known) = self.known_type_of_rechecked_expr(file, e) {
             return known;
-        }
-        if is_memoised && let Some(raw) = self.provisional_unassigned_type(Query::Expr(file, e)) {
-            return TypeId(raw as u32);
         }
         let mut is_uncached = is_rechecked;
         let mut visible_from = self.resolution_start;

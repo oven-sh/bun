@@ -760,8 +760,13 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline]
     pub(super) fn are_different_literals(&self, a: TypeId, b: TypeId) -> bool {
         let (a_data, b_data) = (self.data(a), self.data(b));
-        (are_literals_of_one_kind(a_data, b_data)
-            || Self::are_enum_members_with_other_values(a_data, b_data))
+        if let (&TypeData::EnumLit { value: a, .. }, &TypeData::EnumLit { value: b, .. }) =
+            (a_data, b_data)
+        {
+            // A member that is `NaN` is the same type as itself.
+            return a != b && !Self::is_equal_value(a, b);
+        }
+        are_literals_of_one_kind(a_data, b_data)
             && self.regular_as(a, a_data).0 != self.regular_as(b, b_data).0
     }
 

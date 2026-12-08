@@ -608,20 +608,15 @@ impl<'p, 's> Checker<'p, 's> {
                 {
                     self.drop_reported();
                 }
-                let (is_final, may_be_nested, reported_from) = match self.frames.last() {
-                    Some(it) => (
-                        !it.has_read_members_in_place,
-                        it.next_of_class != 0,
-                        it.reported_from as usize,
-                    ),
-                    None => (true, true, 0),
+                let (is_final, may_be_nested) = match self.frames.last() {
+                    Some(it) => (!it.has_read_members_in_place, it.next_of_class != 0),
+                    None => (true, true),
                 };
-                let has_reported = self.reported.len() > reported_from;
                 let left = self.leave(Query::Expr(file, e));
                 if let Err(open) = left {
                     cold_path();
                     if !is_uncached {
-                        if !has_reported {
+                        if !self.is_left_with_errors() {
                             self.note_cached_in_cycle(file, e, ty);
                         }
                         self.cache_provisionally(Query::Expr(file, e), u64::from(ty.0), open);

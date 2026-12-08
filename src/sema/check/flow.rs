@@ -5030,6 +5030,7 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_any(ty) || ty == TypeId::UNKNOWN || ty == candidate {
             return candidate;
         }
+        let maybe_instantiable = self.maybe_type_of_kind(ty, tf::INSTANTIABLE);
         let narrowed = self.map_type(candidate, |c, n| {
             // A union with a key property is reduced to the constituent that has the key of `n`.
             let union = ty;
@@ -5048,6 +5049,8 @@ impl<'p, 's> Checker<'p, 's> {
                     } else {
                         TypeId::NEVER
                     }
+                } else if c.are_different_literals(t, n) {
+                    TypeId::NEVER
                 } else if c.is_strict_subtype(t, n) {
                     t
                 } else if c.is_strict_subtype(n, t) {
@@ -5060,7 +5063,7 @@ impl<'p, 's> Checker<'p, 's> {
                     TypeId::NEVER
                 }
             });
-            if !directly_related.is_never() {
+            if !directly_related.is_never() || !maybe_instantiable {
                 return directly_related;
             }
             // Otherwise, the generic members that may turn out to be a candidate once instantiated.
@@ -7281,11 +7284,14 @@ impl<'p, 's> Checker<'p, 's> {
         flow: FlowId,
         found: FlowType,
     ) -> FlowType {
+        let file = walk.reference.file;
+        if !self.answers_lowering && self.task.file.is_none_or(|it| it == file) {
+            return found;
+        }
         let innermost = self.flow_loops.last().map(|pushed| pushed.5);
         if innermost.is_some_and(|depth| self.is_flow_loop_visible(depth)) {
             return found;
         }
-        let file = walk.reference.file;
         let is_checked_first = self.task.commits()
             && !self.task.was_discarded()
             && (self.task.file)

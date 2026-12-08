@@ -1969,6 +1969,8 @@ struct QueryFrame {
     keeps_reported: bool,
     /// Something was reported while it was the innermost one.
     has_reported: bool,
+    /// It's `left_frame`, and something that was reported under it hadn't been discarded when it was left.
+    is_left_with_errors: bool,
     /// `getNarrowableTypeForReference` reached `isConstraintPosition` under it, so whether the
     /// constraints are substituted depends on the check mode and the contextual type. See `is_rechecked`.
     may_substitute_constraints: bool,
@@ -1999,6 +2001,7 @@ impl QueryFrame {
             has_read_unassigned_type: false,
             keeps_reported: false,
             has_reported: false,
+            is_left_with_errors: false,
             may_substitute_constraints: false,
             is_quick_type: false,
             source_element: None,
@@ -3733,6 +3736,7 @@ impl<'p, 's> Checker<'p, 's> {
             has_read_unassigned_type: false,
             keeps_reported: false,
             has_reported: false,
+            is_left_with_errors: false,
             may_substitute_constraints: false,
             is_quick_type: false,
             source_element: self.current_source_element,
@@ -6242,6 +6246,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.task.leaves_the_cycles_below(self.stack.len());
         self.last_enter = EnterOutcome::Entered;
         let mut frame = self.frames.pop().unwrap();
+        frame.is_left_with_errors = self.reported.len() > frame.reported_from as usize;
         // It's still in progress for what starts over, and circular when it's entered again.
         if frame.circular
             && !self.answers_lowering
@@ -6277,6 +6282,11 @@ impl<'p, 's> Checker<'p, 's> {
             return Err(Open);
         }
         Ok(Stored::since(frame.held_back))
+    }
+
+    /// `leave` has just returned `Err`.
+    fn is_left_with_errors(&self) -> bool {
+        (self.left_frame.as_ref()).is_some_and(|frame| frame.is_left_with_errors)
     }
 
     /// `leave` for `module` or `exports`. The first time, its entry stays on `typeResolutions`. Only its

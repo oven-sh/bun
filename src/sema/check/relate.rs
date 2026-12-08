@@ -752,7 +752,17 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     pub fn are_comparable(&mut self, a: TypeId, b: TypeId) -> bool {
-        self.is_comparable(a, b) || self.is_comparable(b, a)
+        !self.are_different_literals(a, b) && (self.is_comparable(a, b) || self.is_comparable(b, a))
+    }
+
+    /// True if the two types are literals of one kind, or enum members, with different values. Then
+    /// `related` is false for each relation in both directions.
+    #[inline]
+    pub(super) fn are_different_literals(&self, a: TypeId, b: TypeId) -> bool {
+        let (a_data, b_data) = (self.data(a), self.data(b));
+        (are_literals_of_one_kind(a_data, b_data)
+            || Self::are_enum_members_with_other_values(a_data, b_data))
+            && self.regular_as(a, a_data).0 != self.regular_as(b, b_data).0
     }
 
     pub(super) fn is_identical(&mut self, a: TypeId, b: TypeId) -> bool {

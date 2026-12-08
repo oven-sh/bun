@@ -5192,6 +5192,154 @@ describe("the newest run of a Statement owns its cursor", () => {
   });
 });
 
+// A read of the values runs script: a getter, a Proxy trap, an accessor in a list. That script can start a run of the
+// same Statement and leave it on a row. sqlite3_clear_bindings() freed the copies of the text and blob values, which
+// such a run still reads. sqlite3_bind_null() refuses a statement that is on a row.
+describe("a bind that fails keeps the values of a run of the same Statement", () => {
+  const outOfRange = new RangeError("BigInt value '1180591620717411303424' is out of range");
+  const NAMED = "SELECT $p AS p, $s || x AS s, x FROM t";
+  const NUMBERED = "SELECT ?1 AS p, ?2 || x AS s, x FROM t";
+  const innerRow = x => ({ p: "inner", s: "inner" + x, x: BigInt(x) });
+
+  function open() {
+    const db = new Database(":memory:", { safeIntegers: true });
+    db.exec("CREATE TABLE t (x); INSERT INTO t VALUES (1), (2), (3)");
+    return db;
+  }
+
+  // "other" has the length of "inner" and of "outer": it takes the allocation that a clear of the values would free.
+  function bindOther(db) {
+    expect(db.query("SELECT $v AS v").get({ $v: "other" })).toEqual({ v: "other" });
+  }
+
+  it.each([
+    ["get()", (q, values) => q.get(values)],
+    ["all()", (q, values) => q.all(values)],
+    ["values()", (q, values) => q.values(values)],
+    ["raw()", (q, values) => q.raw(values)],
+    ["run()", (q, values) => q.run(values)],
+    ["iterate()", (q, values) => q.iterate(values).next()],
+  ])("%s: a getter leaves an iterator on a row, then a value throws", (_, use) => {
+    using db = open();
+    const q = db.query(NAMED);
+    let iterator;
+    let firstRow;
+    const values = {
+      get $p() {
+        iterator = q.iterate({ $p: "inner", $s: "inner" });
+        firstRow = iterator.next().value;
+        return 2n ** 70n;
+      },
+      $s: "outer",
+    };
+
+    expect(() => use(q, values)).toThrow(outOfRange);
+    bindOther(db);
+    expect(firstRow).toEqual(innerRow(1));
+    expect([...iterator]).toEqual([innerRow(2), innerRow(3)]);
+  });
+
+  // The other reads that run script. `start` leaves an iterator on its first row.
+  it.each([
+    [
+      "an accessor in a list",
+      NUMBERED,
+      ["inner", "inner"],
+      start =>
+        Object.defineProperty([, "outer"], 0, {
+          get() {
+            start();
+            return 2n ** 70n;
+          },
+        }),
+    ],
+    [
+      "a getter of a key that is an index",
+      NUMBERED,
+      ["inner", "inner"],
+      start => ({
+        get 0() {
+          start();
+          return 2n ** 70n;
+        },
+        1: "outer",
+      }),
+    ],
+    [
+      "a trap of a Proxy",
+      NAMED,
+      [{ $p: "inner", $s: "inner" }],
+      start =>
+        new Proxy(
+          { $p: 2n ** 70n, $s: "outer" },
+          {
+            get(target, key) {
+              if (key === "$p") start();
+              return target[key];
+            },
+          },
+        ),
+    ],
+  ])("%s leaves an iterator on a row, then a value throws", (_, sql, innerValues, makeValues) => {
+    using db = open();
+    const q = db.query(sql);
+    let iterator;
+    let firstRow;
+    const values = makeValues(() => {
+      iterator = q.iterate(...innerValues);
+      firstRow = iterator.next().value;
+    });
+
+    expect(() => q.get(values)).toThrow(outOfRange);
+    bindOther(db);
+    expect(firstRow).toEqual(innerRow(1));
+    expect([...iterator]).toEqual([innerRow(2), innerRow(3)]);
+  });
+
+  // In a child: SQLite itself reads the bytes of the freed copy, and a build with ASAN stops there. 5000 bytes is past
+  // SQLite's lookaside of 1200 bytes, so the copy is an allocation of its own.
+  it("an iterator reads the whole text of its own run", async () => {
+    const src = `
+      const { Database } = require("bun:sqlite");
+      const A = Buffer.alloc(5000, "A").toString();
+      const B = Buffer.alloc(5000, "B").toString();
+      const db = new Database(":memory:", { safeIntegers: true });
+      db.exec("CREATE TABLE t (x); INSERT INTO t VALUES (1), (2), (3)");
+      const q = db.query("SELECT $p AS p, $s || x AS s, x FROM t");
+      let iterator;
+      try {
+        q.get({
+          get $p() {
+            iterator = q.iterate({ $p: "inner", $s: A });
+            iterator.next();
+            return 2n ** 70n;
+          },
+          $s: "outer",
+        });
+      } catch (e) {
+        console.log(e.message);
+      }
+      db.query("SELECT $v AS v").get({ $v: B });
+      for (const row of iterator) console.log(String(row.x), row.p, row.s.length, row.s === A + row.x);
+    `;
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", src],
+      // symbolize=0: the report of a build with ASAN comes at once.
+      env: { ...bunEnv, ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "symbolize=0"].filter(Boolean).join(":") },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+
+    expect({ stdout: stdout.split("\n"), stderr, exitCode }).toEqual({
+      stdout: ["BigInt value '1180591620717411303424' is out of range", "2 inner 5001 true", "3 inner 5001 true", ""],
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
 describe("Statement#get", () => {
   it("does not read the rows after the first", () => {
     using db = new Database(":memory:");

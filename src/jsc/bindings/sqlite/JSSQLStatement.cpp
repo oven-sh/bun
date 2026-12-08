@@ -970,11 +970,13 @@ struct SQLiteBinder {
         unsigned count = values->length();
         unsigned required = sqlite3_bind_parameter_count(stmt);
         if (count != required) {
-            // db.prepare() has always dropped a value that is not a list: `texts.map(db.prepare, db)` passes the index.
-            if (count && atPrepare && values == arguments.asCell())
-                return true;
-            if (count)
+            // An empty list is not a mismatch: it gives no parameter a value.
+            if (count) {
+                // db.prepare() has always dropped a value that is not a list: `texts.map(db.prepare, db)` passes the index.
+                if (atPrepare && values == arguments.asCell())
+                    return true;
                 throwException(globalObject, scope, createError(globalObject, makeString("SQLite query expected "_s, required, " values, received "_s, count)));
+            }
             bindNullFrom(1);
             return !count;
         }

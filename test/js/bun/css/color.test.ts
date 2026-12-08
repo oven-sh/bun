@@ -969,6 +969,15 @@ describe("color-mix() constrains the hues to 0..360", () => {
   });
 });
 
+test.each([
+  ["color-mix(in hsl, hwb(none 20% 20%), hsl(120 100% 50%))", "#1ae61a"],
+  ["hsl(from hsl(400 none 50%) calc(h / 2) 100% 50%)", "#ff5500"],
+  ["hsl(calc(infinity) 100% 50%)", "#ff0000"],
+  ["color-mix(in hsl specified hue, red, blue)", null],
+])("%s is %p", (input, expected) => {
+  expect(color(input, "hex")).toBe(expected);
+});
+
 describe("named colors in any letter case", () => {
   test.each([
     ["Red", "#ff0000"],

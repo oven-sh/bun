@@ -3549,8 +3549,7 @@ describe.concurrent("ModuleGraph isolation: competing graphs", () => {
 async function runsFixture(script: string, ...args: string[]) {
   await using proc = Bun.spawn({
     cmd: [bunExe(), join(dir, script), ...args],
-    // Some count objects, and a compilation on another thread keeps the arguments of the call that started it.
-    env: { ...bunEnv, BUN_JSC_useConcurrentJIT: "0" },
+    env: bunEnv,
     stdout: "pipe",
     stderr: "inherit",
     timeout: 30_000,
@@ -3845,7 +3844,7 @@ describe.concurrent("ModuleGraph isolation: a disposed graph leaves nothing behi
     await using proc = Bun.spawn({
       cmd: [bunExe(), join(dir, "disposed-while-building-pages.mjs")],
       cwd: join(dir, "serve-plugin"),
-      env: { ...bunEnv, BUN_JSC_useConcurrentJIT: "0" },
+      env: bunEnv,
       stdout: "pipe",
       stderr: "inherit",
       timeout: 30_000,

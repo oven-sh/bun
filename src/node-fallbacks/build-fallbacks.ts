@@ -17,29 +17,19 @@ for (const name of allFiles) {
 
 for (let fileIndex = 0; fileIndex < allFiles.length; fileIndex++) {
   const name = allFiles[fileIndex];
-  const mod = basename(name, extname(name)).replaceAll(".", "/");
-  const file = allFiles.find(f => f.startsWith(mod));
-  const externals = [...builtins];
-  const i = externals.indexOf(name);
-  if (i !== -1) {
-    externals.splice(i, 1);
-  }
-
-  // Build all files at once with specific options
-  const externalModules = builtins
-    .concat(moduleFiles.filter(f => f !== name))
-    .flatMap(b => [`--external:node:${b}`, `--external:${b}`])
-    .join(" ");
-
-  // Create the build command with all the specified options
-  const buildCommand =
-    Bun.$`bun build --define=process.env.NODE_DEBUG:"false" --define=process.env.READABLE_STREAM="'enable'" --define=global:globalThis --outdir=${outdir} ${name} --minify-syntax --minify-whitespace --format=${name.includes("stream") ? "cjs" : "esm"} --target=node ${{ raw: externalModules }}`.text();
+  const buildCommand = Bun.build({
+    entrypoints: [name],
+    define: { "process.env.NODE_DEBUG": "false", "process.env.READABLE_STREAM": "'enable'", global: "globalThis" },
+    minify: { syntax: true, whitespace: true },
+    format: name.includes("stream") ? "cjs" : "esm",
+    target: "node",
+    external: builtins.concat(moduleFiles.filter(f => f !== name)).flatMap(b => [`node:${b}`, b]),
+  });
 
   commands.push(
-    buildCommand.then(async text => {
+    buildCommand.then(async ({ outputs: [output] }) => {
       // This is very brittle. But that should be okay for our usecase
-      let outfile = fs
-        .readFileSync(`${outdir}/${name}`, "utf8")
+      let outfile = (await output.text())
         .replaceAll("__require(", "require(")
         .replaceAll("import.meta.url", "''")
         .replaceAll("createRequire", "")

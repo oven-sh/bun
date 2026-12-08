@@ -1857,7 +1857,7 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
           // Empty counts as unset, and test/preload.ts leaves it so.
           env.NO_COLOR = "";
         }
-        const faultsOnPurpose = title.endsWith("/ffi/test-ffi-readonly-write.js");
+        const faultsOnPurpose = /\/(?:ffi\/test-ffi-readonly-write|abort\/test-signal-handler)\.js$/.test(title);
         if (faultsOnPurpose) env.BUN_CRASH_REPORT_URL = "";
         if (!isWindows && pathInNodeSuite(title).includes("/sequential/")) {
           // Sequential node tests share common.PORT (12346); a cluster worker
@@ -1883,7 +1883,8 @@ async function runTests(downloaded: Promise<string> | undefined, printed: Promis
         return runTest(
           title,
           async index => {
-            const command = asNode ? linkAsNode(execPath) : execPath;
+            const needsLongMaps = isCI && isMusl && title.endsWith("/parallel/test-fs-readfile-one-roundtrip.js");
+            const command = asNode ? linkAsNode(execPath) : needsLongMaps ? linkAtLongPath(execPath) : execPath;
             const inTerminal = !isWindows && needsTerminal.test(title);
             const startsInCheckout = testsNodeRunner || startsWithLoader || testContent.includes("'test/addons/");
             const file = testContent.includes("requireNoPackageJSONAbove()")
@@ -2901,6 +2902,21 @@ function linkAsNode(execPath: string): string {
     (isWindows ? linkSync : symlinkSync)(realpathSync(execPath), link);
     nodeLinks.set(execPath, link);
   }
+  return link;
+}
+
+/**
+ * With musl, `/proc/self/maps` can be shorter than the page that a test wants to read past.
+ * It repeats the path of the executable for each of its mappings.
+ */
+function linkAtLongPath(execPath: string): string {
+  const real = realpathSync(execPath);
+  const top = mkdtempSync(join(dirname(real), "long-"));
+  process.once("exit", () => rmSync(top, { recursive: true, force: true }));
+  const folder = join(top, ...Array(6).fill("x".repeat(250)));
+  mkdirSync(folder, { recursive: true });
+  const link = join(folder, basename(execPath));
+  linkSync(real, link);
   return link;
 }
 

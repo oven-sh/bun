@@ -1,7 +1,9 @@
 // Input of the REPL can replace these.
 const RegExpPrototypeExec = RegExp.prototype.exec;
-const RegExpPrototypeSymbolReplace: Function = RegExp.prototype[Symbol.replace];
-const StringPrototypeReplaceAll: Function = String.prototype.replaceAll;
+const RegExpPrototypeSymbolReplace: (this: RegExp, string: string, replaceValue: string) => string =
+  RegExp.prototype[Symbol.replace];
+const StringPrototypeReplaceAll: (this: string, searchValue: string, replacer: () => string) => string =
+  String.prototype.replaceAll;
 
 const syntaxErrorMessages: [v8: string, jsc: RegExp][] = [
   ["Cannot use import statement outside a module", /^.*import call expects .*$/s],

@@ -131,6 +131,7 @@ class MemoryProvider extends VirtualProvider {
     return this.#normalizePath(pathPosix.join(parentPath, target));
   }
 
+  /** @returns {{ entry: MemoryEntry|null, resolvedPath: string|null, eloop?: boolean }} */
   #lookupEntry(path, followSymlinks = true, depth = 0) {
     const normalized = this.#normalizePath(path);
 

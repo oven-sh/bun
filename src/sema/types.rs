@@ -4,9 +4,10 @@
 //! enclosing type parameters), not its members. The checker resolves the members on demand, once.
 
 use crate::atom::{Atom, Interner};
-use crate::hir::{ExprId, FnId, ParamId, TypeNodeId, TypeParamId};
+use crate::bind::{Decl, SymbolId};
+use crate::hir::{ExprId, FnBody, FnId, FnKind, ParamId, StmtKind, TypeNodeId, TypeParamId};
 use crate::local::{HashIndex, LOCAL, MaybeLocal};
-use crate::program::{FileId, Sym};
+use crate::program::{FileId, ModuleTrees, Sym};
 use crate::session::{Arena, ArenaVec, Session};
 use crate::table::{ById, Frozen};
 use crate::util::memory::{AppendVec, OWN, Placeholder, Placeholders, Segmented};
@@ -1907,9 +1908,7 @@ impl TypeKey<'_> {
             TypeKey::Union(types) | TypeKey::Intersection(types) => types.is_bound(own),
             TypeKey::Tuple { elems, flags, .. } => elems.is_bound(own) || flags.is_bound(own),
             TypeKey::Ref { target, args } => target.is_bound(own) || args.is_bound(own),
-            TypeKey::Fns { decls, mapper } => {
-                decls.iter().any(|decl| decl.0.is_bound(own)) || mapper.is_bound(own)
-            }
+            TypeKey::Fns { decls, mapper } => decls.is_bound(own) || mapper.is_bound(own),
         }
     }
 
@@ -2551,6 +2550,91 @@ impl Bits {
     }
 }
 
+/// The function bodies of an imported file that only its own check evaluates: blocks behind a declared return type. A
+/// record that references a node or a symbol in one is bound, like a record of a file that nothing imports.
+///
+/// An expression body isn't one, because `elaborateArrowFunction` checks it for whoever resolves the call around it.
+struct PrivateBodies<'s> {
+    trees: &'s ModuleTrees<'s>,
+    /// Positions in the text. Sorted, and none inside another.
+    ranges: Vec<(u32, u32)>,
+}
+
+impl<'s> PrivateBodies<'s> {
+    fn of(trees: &'s ModuleTrees<'s>) -> Option<PrivateBodies<'s>> {
+        let ModuleTrees { hir, bound, .. } = trees;
+        // In JavaScript an assignment in any function can declare a property.
+        if hir.is_js || bound.has_signature_that_names_a_local {
+            return None;
+        }
+        let mut ranges: Vec<(u32, u32)> = (hir.fns.iter().zip(bound.fns.iter()))
+            // With an `exit`, control flow analysis enters the body from outside.
+            .filter(|(function, info)| function.ret.is_some() && info.exit.is_none())
+            .filter_map(|(function, _)| {
+                let FnBody::Block(body) = function.body else {
+                    return None;
+                };
+                let (first, last) = (hir.ids(body).next()?, hir.ids(body).next_back()?);
+                Some((hir[first].start, hir[last].loc.end))
+            })
+            .collect();
+        ranges.sort_by_u32(|range| range.0);
+        ranges.dedup_by(|inner, outer| inner.1 <= outer.1);
+        let mut bodies = (!ranges.is_empty()).then_some(PrivateBodies { trees, ranges })?;
+        // A namespace, an import or an export is an error in a body, but a signature or an importer can still reach it.
+        // `getUndefinedProperty` passes an enum member that is a name, and an accessor, on to any later object type.
+        let statements = hir.stmts.iter().filter(|it| {
+            matches!(
+                it.kind,
+                StmtKind::Module(_)
+                    | StmtKind::Import(_)
+                    | StmtKind::ImportEquals(_)
+                    | StmtKind::ExportNamed(_)
+                    | StmtKind::ExportStar { .. }
+                    | StmtKind::ExportDefault(_)
+                    | StmtKind::ExportAssign(_)
+                    | StmtKind::Enum(_)
+            )
+        });
+        let accessors =
+            (hir.fns.iter()).filter(|it| matches!(it.kind, FnKind::Getter | FnKind::Setter));
+        for position in (statements.map(|it| it.start)).chain(accessors.map(|it| it.start)) {
+            if let Some(index) = bodies.index_at(position) {
+                bodies.ranges[index].1 = 0;
+            }
+        }
+        bodies.ranges.retain(|range| range.1 != 0);
+        (!bodies.ranges.is_empty()).then_some(bodies)
+    }
+
+    fn index_at(&self, position: u32) -> Option<usize> {
+        let begun = self.ranges.partition_point(|range| range.0 <= position);
+        (begun.checked_sub(1)).filter(|&index| position < self.ranges[index].1)
+    }
+
+    fn contains(&self, place: Place) -> bool {
+        let ModuleTrees { hir, bound, .. } = self.trees;
+        let position = match place {
+            Place::Expr(id) => hir.exprs.get(id.idx()).map(|it| it.pos),
+            Place::Fn(id) => hir.fns.get(id.idx()).map(|it| it.start),
+            Place::Member(id) => hir.members.get(id.idx()).map(|it| it.start),
+            Place::Param(id) => hir.params.get(id.idx()).map(|it| it.pos),
+            Place::Prop(id) => hir.props.get(id.idx()).map(|it| it.pos),
+            Place::Type(id) => hir.types.get(id.idx()).map(|it| it.pos),
+            Place::TypeParam(id) => hir.type_params.get(id.idx()).map(|it| it.pos),
+            Place::Symbol(id) => (id.idx() < bound.symbols.len())
+                .then_some(id)
+                .and_then(|id| bound.symbol(id).decls.first())
+                .map(|&decl| match decl {
+                    // Their node is the name's parent, and finding that allocates `File::parents`.
+                    Decl::Var(name) | Decl::Param(name) | Decl::Require(name) => hir[name].pos,
+                    _ => hir.start(hir.node(decl)),
+                }),
+        };
+        position.is_some_and(|position| self.index_at(position).is_some())
+    }
+}
+
 struct IdSet {
     words_of_runs: LocalVec<Cell<u32>>,
     words: LocalVec<Cell<u64>>,
@@ -2717,8 +2801,10 @@ impl Destination<'_> {
 pub struct OwnStore<'s> {
     types: Own<'s, TypeRecord<'s>>,
     /// The files that the task has visited and that nothing imports, indexed by `FileId`. No other
-    /// task can reference a node or a symbol of such a file. If it's empty, nothing is bound.
+    /// task can reference a node or a symbol of such a file.
     unimported_files: Bits,
+    /// False while `unimported_files` and `private_bodies` are empty.
+    may_bind: bool,
     /// Files the task has visited, indexed by `FileId`.
     visited_files: Bits,
     /// Arena of the thread that runs the task. Records and their lists are allocated from it, and
@@ -2737,6 +2823,8 @@ pub struct OwnStore<'s> {
     /// By kind, the records this task published that reference a node or symbol in one of `visited_files`, directly or
     /// through another record. Indexed by id.
     of_visited_files: [IdSet; 5],
+    /// Of those of `visited_files` that have any.
+    private_bodies: FxHashMap<FileId, PrivateBodies<'s>>,
     /// Number of ids the task has used for published records, by kind.
     published: [Cell<u32>; 5],
     sharing: Sharing,
@@ -2762,6 +2850,8 @@ impl<'s> OwnStore<'s> {
             summaries,
             ranks: LocalVec::new_in(arena),
             unimported_files: Bits(Vec::new()),
+            may_bind: false,
+            private_bodies: FxHashMap::default(),
             has_unresolved_names: Cell::new(false),
             first_request: Cell::new(FirstRequest::NONE),
             sharing: Sharing::Finds,
@@ -2802,6 +2892,8 @@ impl<'s> OwnStore<'s> {
             sigs,
             types,
             unimported_files,
+            may_bind,
+            private_bodies,
             has_unresolved_names,
             first_request,
             sharing,
@@ -2820,6 +2912,8 @@ impl<'s> OwnStore<'s> {
         summaries.clear();
         ranks.clear();
         unimported_files.0.clear();
+        *may_bind = false;
+        private_bodies.clear();
         has_unresolved_names.set(false);
         first_request.set(FirstRequest::NONE);
         *sharing = Sharing::Finds;
@@ -2842,6 +2936,8 @@ impl<'s> OwnStore<'s> {
             sigs,
             types,
             unimported_files,
+            may_bind,
+            private_bodies,
             has_unresolved_names,
             first_request,
             sharing,
@@ -2866,6 +2962,8 @@ impl<'s> OwnStore<'s> {
             && summaries.len() == 0
             && ranks.len() == 0
             && unimported_files.0.is_empty()
+            && !may_bind
+            && private_bodies.is_empty()
             && !has_unresolved_names.get()
             && first_request.get() == FirstRequest::NONE
             && *sharing == Sharing::Finds
@@ -2884,11 +2982,25 @@ impl<'s> OwnStore<'s> {
     /// references `file` is bound.
     pub fn add_unimported_file(&mut self, file: FileId) {
         self.unimported_files.set(file.0 as usize);
+        self.may_bind = true;
     }
 
-    #[inline]
-    fn has_unimported_files(&self) -> bool {
-        !self.unimported_files.0.is_empty()
+    /// Call this before the task visits `file`, which is imported. From now on every record that references one of its
+    /// `PrivateBodies` is bound.
+    pub(crate) fn add_private_bodies(&mut self, file: FileId, trees: &'s ModuleTrees<'s>) {
+        if let Some(bodies) = PrivateBodies::of(trees) {
+            self.private_bodies.insert(file, bodies);
+            self.may_bind = true;
+        }
+    }
+
+    pub(crate) fn has_private_bodies(&self, file: FileId) -> bool {
+        self.private_bodies.contains_key(&file)
+    }
+
+    #[inline(never)]
+    fn is_in_private_body(&self, file: FileId, place: Place) -> bool {
+        (self.private_bodies.get(&file)).is_some_and(|bodies| bodies.contains(place))
     }
 
     /// True if nothing has been created.
@@ -4550,7 +4662,7 @@ impl<'p, 's> Types<'p, 's> {
             |own| &own.types,
             (spread, key),
             |(data, provenance)| {
-                self.own.has_unimported_files()
+                self.own.may_bind
                     && (data.is_bound(self.own)
                         || provenance.is_some_and(|it| it.is_bound(self.own)))
             },
@@ -4846,9 +4958,22 @@ impl<'p, 's> Types<'p, 's> {
 
 // ───────────────────────────── references between records: `visit` ─────────────────────────────
 
+/// A node or a symbol of a file.
+#[derive(Copy, Clone)]
+pub enum Place {
+    Expr(ExprId),
+    Fn(FnId),
+    Member(crate::hir::MemberId),
+    Param(ParamId),
+    Prop(crate::hir::PropId),
+    Type(TypeNodeId),
+    TypeParam(TypeParamId),
+    Symbol(SymbolId),
+}
+
 /// Receives what `Follow::visit` reports for a value: every id, every file, and everything else as
 /// data to hash.
-pub trait Visitor {
+pub trait Visitor: Sized {
     fn atom(&mut self, atom: Atom);
     fn components(&mut self, id: ComponentsId);
     fn mapper(&mut self, id: MapperId);
@@ -4857,6 +4982,14 @@ pub trait Visitor {
     /// A node or a symbol of `file` is referenced.
     fn file(&mut self, file: FileId);
     fn plain<T: Hash + ?Sized>(&mut self, value: &T);
+    /// `place` is in the file that was reported last. Its id is reported as data too.
+    #[inline]
+    fn place(&mut self, _place: Place) {}
+    /// The symbols from which a property has only its `Declarations`, not its type.
+    #[inline]
+    fn declarations(&mut self, declared: &impl Follow) {
+        declared.visit(self);
+    }
     /// Reports the number of a `crate::table::Handle`. Two copies of the same value have different
     /// numbers.
     #[inline]
@@ -4889,19 +5022,19 @@ pub trait Follow {
         visitor.is_of_visited_file
     }
 
-    /// True if it references a node or a symbol of a file that nothing imports, or a task-local
+    /// True if it references a node or a symbol of a file that nothing imports or of `PrivateBodies`, or a task-local
     /// record that does. Such a value is never published.
     #[inline]
     fn is_bound(&self, own: &OwnStore) -> bool {
-        own.has_unimported_files() && self.is_bound_to_unimported_file(own)
+        own.may_bind && self.finds_bound(own)
     }
 
-    #[cold]
-    #[inline(never)]
-    fn is_bound_to_unimported_file(&self, own: &OwnStore) -> bool {
+    fn finds_bound(&self, own: &OwnStore) -> bool {
         let mut visitor = IsBound {
             own,
             is_bound: false,
+            visited_file: None,
+            places_bind: true,
         };
         self.visit(&mut visitor);
         visitor.is_bound
@@ -4977,6 +5110,28 @@ follow_id! {
     TypeId: ty;
 }
 
+macro_rules! follow_place {
+    ($($name:ty: $place:ident;)*) => {$(
+        impl Follow for $name {
+            #[inline]
+            fn visit<V: Visitor>(&self, visitor: &mut V) {
+                visitor.plain(self);
+                visitor.place(Place::$place(*self));
+            }
+        }
+    )*};
+}
+
+follow_place! {
+    ExprId: Expr;
+    FnId: Fn;
+    crate::hir::MemberId: Member;
+    ParamId: Param;
+    crate::hir::PropId: Prop;
+    TypeNodeId: Type;
+    TypeParamId: TypeParam;
+}
+
 impl Follow for FileId {
     #[inline]
     fn visit<V: Visitor>(&self, visitor: &mut V) {
@@ -4989,6 +5144,7 @@ impl Follow for Sym {
     fn visit<V: Visitor>(&self, visitor: &mut V) {
         visitor.file(self.file);
         visitor.plain(&self.id);
+        visitor.place(Place::Symbol(self.id));
     }
 }
 
@@ -5096,13 +5252,6 @@ has_no_references!(
     u32,
     u64,
     usize,
-    ExprId,
-    FnId,
-    ParamId,
-    TypeNodeId,
-    TypeParamId,
-    crate::hir::MemberId,
-    crate::hir::PropId,
     crate::node::Node,
     Intrinsic,
     StringMappingKind,
@@ -5192,15 +5341,33 @@ follow_enum!(TypeData<'_> {
     TypeData::Template { texts, types } => (texts, types),
     TypeData::StringMapping { kind, ty } => (kind, ty),
 });
-follow_enum!(PropSource<'_> {
-    PropSource::Type(a) => (a),
-    PropSource::Literal(a, b) => (a, b),
-    PropSource::Symbol(a) => (a),
-    PropSource::Intersected(a, b) => (a, b),
-    PropSource::Mapped(a, b, c) => (a, b, c),
-    PropSource::Copy(a, b, c) => (a, b, c),
-    PropSource::ReverseMapped(a, b) => (a, b),
-});
+impl Follow for PropSource<'_> {
+    fn visit<V: Visitor>(&self, visitor: &mut V) {
+        visitor.plain(&std::mem::discriminant(self));
+        match self {
+            PropSource::Type(ty) => ty.visit(visitor),
+            PropSource::Literal(file, prop) => (*file, *prop).visit(visitor),
+            PropSource::Symbol(symbol) => symbol.visit(visitor),
+            PropSource::Intersected(ty, parts) => {
+                ty.visit(visitor);
+                parts.visit(visitor);
+            }
+            PropSource::Mapped(ty, strips_optional, declared) => {
+                (*ty, *strips_optional).visit(visitor);
+                visitor.declarations(declared);
+            }
+            PropSource::Copy(ty, declared, has_value_declaration) => {
+                ty.visit(visitor);
+                visitor.declarations(declared);
+                has_value_declaration.visit(visitor);
+            }
+            PropSource::ReverseMapped(ty, declared) => {
+                ty.visit(visitor);
+                visitor.declarations(declared);
+            }
+        }
+    }
+}
 follow_struct!(Prop<'_> {
     name,
     flags,
@@ -5675,6 +5842,9 @@ impl Visitor for IsOfVisitedFile<'_, '_> {
 struct IsBound<'a, 's> {
     own: &'a OwnStore<'s>,
     is_bound: bool,
+    /// The file that was reported last, if the task has visited it.
+    visited_file: Option<FileId>,
+    places_bind: bool,
 }
 
 impl Visitor for IsBound<'_, '_> {
@@ -5700,6 +5870,20 @@ impl Visitor for IsBound<'_, '_> {
     #[inline]
     fn file(&mut self, file: FileId) {
         self.is_bound |= self.own.unimported_files.has(file.0 as usize);
+        self.visited_file = (self.own.visited_files.has(file.0 as usize)).then_some(file);
+    }
+    #[inline]
+    fn place(&mut self, place: Place) {
+        if let (Some(file), false, true) = (self.visited_file, self.is_bound, self.places_bind) {
+            self.is_bound = self.own.is_in_private_body(file, place);
+        }
+    }
+    /// An exported type can have some from a private body: `getUndefinedProperty` takes those of the first property of
+    /// that name that it's asked for.
+    fn declarations(&mut self, declared: &impl Follow) {
+        let before = std::mem::replace(&mut self.places_bind, false);
+        declared.visit(self);
+        self.places_bind = before;
     }
     #[inline]
     fn plain<T: Hash + ?Sized>(&mut self, _: &T) {}

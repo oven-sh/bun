@@ -64,6 +64,12 @@ impl<'s> Checker<'_, 's> {
         self.refused_instantiations_tried.clear();
     }
 
+    /// The types made from `PrivateBodies` are freed with the task. Call this after `begin_task`, and only if nothing but
+    /// `check_file` asks about the nodes of any file, in any task. A second copy of such a type would be a different type.
+    pub fn keep_bodies_private(&mut self) {
+        self.keeps_bodies_private = true;
+    }
+
     /// Call after `check_file`. Returns true if the native stack ran out in that file, and resets
     /// the flag, because a task checks several files.
     pub fn take_ran_out_of_stack(&mut self) -> bool {

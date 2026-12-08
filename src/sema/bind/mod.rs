@@ -1591,6 +1591,8 @@ pub struct BoundIn<S: Storage> {
     pub is_unbound: bool,
     /// These are the side tables of `Host::read_part_seen_by_every_file`.
     pub is_bound_in_part: bool,
+    /// A name in front of a function's body resolves to a declaration in it: `function f(): typeof a { const a = 1; }`.
+    pub has_signature_that_names_a_local: bool,
     pub symbols: S::Symbols,
     pub scopes: S::List<Scope>,
     /// Each table is a contiguous range of `entries`, in symbol creation order.
@@ -2871,6 +2873,7 @@ impl BoundBuilder {
             ran_out_of_stack,
             is_unbound,
             is_bound_in_part,
+            has_signature_that_names_a_local,
             symbols,
             scopes,
             tables,
@@ -2968,6 +2971,7 @@ impl BoundBuilder {
         *ran_out_of_stack = Default::default();
         *is_unbound = Default::default();
         *is_bound_in_part = Default::default();
+        *has_signature_that_names_a_local = Default::default();
         symbols.clear();
         scopes.clear();
         tables.clear();
@@ -3079,6 +3083,7 @@ impl BoundBuilder {
             ran_out_of_stack: self.ran_out_of_stack,
             is_unbound: self.is_unbound,
             is_bound_in_part: self.is_bound_in_part,
+            has_signature_that_names_a_local: self.has_signature_that_names_a_local,
             symbols: {
                 let exact = Symbols::of(&self.symbols, arena);
                 self.symbols.clear();
@@ -3224,6 +3229,7 @@ impl Bound<'_> {
             ran_out_of_stack: self.ran_out_of_stack,
             is_unbound: self.is_unbound,
             is_bound_in_part: self.is_bound_in_part,
+            has_signature_that_names_a_local: self.has_signature_that_names_a_local,
             symbols: self.symbols.copy_in(arena),
             scopes: Fixed::shared(&self.scopes),
             tables: Fixed::shared(&self.tables),
@@ -3403,6 +3409,7 @@ impl<'s> Bound<'s> {
                     ran_out_of_stack: false,
                     is_unbound: false,
                     is_bound_in_part: false,
+                    has_signature_that_names_a_local: false,
                     symbols: Symbols::of(&[], arena),
                     large_tables: FixedMap::Arena(ArenaHashMap::with_capacity_and_hasher_in(
                         0, FxBuild, arena,

@@ -263,6 +263,10 @@ impl Checker<'_, '_> {
         self.task
             .begin_file(file, !self.files().module(file).is_leaf);
         self.note_visited_trees(file);
+        if self.keeps_bodies_private && !self.files().module(file).is_leaf {
+            let trees = self.module_trees(file);
+            self.task.own.add_private_bodies(file, trees);
+        }
         self.provisional.clear();
         self.rejected_expressions.clear();
         self.side_effect_free.get_mut().clear();

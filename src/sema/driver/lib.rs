@@ -5091,8 +5091,10 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     let deepest_stack = AtomicUsize::new(0);
     let has_run_out_of_stack = AtomicBool::new(false);
     let queries = AtomicUsize::new(0);
+    // The reason why a file is included can point into any leaf.
+    let frees_texts = file_work.is_none() && program.files.files_with_include_problems().is_empty();
     // `Files::parse_and_bind` retains the text of every file except those of the default library. A leaf without
-    // diagnostics gives its text up (`Files::free_text`), but the reason why a file is included can still point into it.
+    // diagnostics gives its text up (`Files::free_text`).
     let text_of = |file: FileId| {
         let module = &program.files.modules[file.idx()];
         if module.is_lib || module.is_leaf && program.files.hir(file).text.is_empty() {
@@ -5695,6 +5697,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             let reading = bun_sema::program::ReadingTask::begin();
             checker.begin_task(first_round + round as u32, first as u32);
             checker.see_commits(is_last_round);
+            if file_work.is_none() && request.after_file.is_none() {
+                checker.keep_bodies_private();
+            }
             let (mut trees_to_free, mut texts_to_free) = (Vec::new(), Vec::new());
             let (mut spent, mut index) = (0, first);
             let upcoming = loop {
@@ -5913,7 +5918,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                     && file_work.is_none_or(|work| (work.frees_tree)(file))
                 {
                     trees_to_free.push(file);
-                    if file_work.is_none() && checked.has_no_diagnostics() {
+                    if frees_texts && checked.has_no_diagnostics() {
                         texts_to_free.push(file);
                     }
                 }

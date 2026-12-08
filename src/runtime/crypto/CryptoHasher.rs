@@ -1,5 +1,4 @@
 use core::any::Any;
-use core::ffi::c_char;
 
 use bun_boringssl_sys as boring_ssl;
 use bun_jsc::ErrorCode;
@@ -116,41 +115,35 @@ pub(crate) enum CryptoHasher {
     Zig(CryptoHasherZig),
 }
 
+// HOST_EXPORT(Bun__CryptoHasherExtern__getByName, c)
+pub(crate) fn get_by_name(name: &[u8]) -> Option<Box<crate::crypto::crypto_hasher::CryptoHasher>> {
+    if let Some(inner) = CryptoHasherZig::init(name) {
+        return Some(Box::new(CryptoHasher::Zig(inner)));
+    }
+
+    let algorithm = evp::lookup_ignore_case(name)?;
+
+    match algorithm {
+        evp::Algorithm::Ripemd160
+        | evp::Algorithm::Blake2b256
+        | evp::Algorithm::Blake2b512
+        | evp::Algorithm::Sha512_224 => {
+            if let Some(md) = algorithm.md() {
+                return Some(Box::new(CryptoHasher::Evp(Box::new(EVP::init(
+                    algorithm, md,
+                )))));
+            }
+        }
+        _ => {
+            return None;
+        }
+    }
+
+    None
+}
+
 impl CryptoHasher {
     // ── Extern: For using only CryptoHasherZig in c++ ──────────────────────
-
-    #[unsafe(no_mangle)]
-    pub(crate) extern "C" fn Bun__CryptoHasherExtern__getByName(
-        name_bytes: *const c_char,
-        name_len: usize,
-    ) -> Option<Box<CryptoHasher>> {
-        // SAFETY: caller passes a valid (ptr,len) byte slice
-        let name = unsafe { bun_core::ffi::slice(name_bytes.cast::<u8>(), name_len) };
-
-        if let Some(inner) = CryptoHasherZig::init(name) {
-            return Some(Box::new(CryptoHasher::Zig(inner)));
-        }
-
-        let algorithm = evp::lookup_ignore_case(name)?;
-
-        match algorithm {
-            evp::Algorithm::Ripemd160
-            | evp::Algorithm::Blake2b256
-            | evp::Algorithm::Blake2b512
-            | evp::Algorithm::Sha512_224 => {
-                if let Some(md) = algorithm.md() {
-                    return Some(Box::new(CryptoHasher::Evp(Box::new(EVP::init(
-                        algorithm, md,
-                    )))));
-                }
-            }
-            _ => {
-                return None;
-            }
-        }
-
-        None
-    }
 
     #[unsafe(no_mangle)]
     pub(crate) extern "C" fn Bun__CryptoHasherExtern__getFromOther(

@@ -12,7 +12,7 @@ use crate::response::{
 };
 use crate::router::sealed::{Clear, Sealed};
 use crate::router::{RouteKind, Router, Routes};
-use crate::{AnyResponse, SocketAddress, UsIoVec, thunk};
+use crate::{AnyResponse, SocketAddress, UsIoVec, thunk, us_socket_t};
 use bun_http_types::Method::Method;
 
 pub use crate::h3::Request;
@@ -21,96 +21,88 @@ pub use crate::h3::Request;
 // Response
 // ──────────────────────────────────────────────────────────────────────────
 
-bun_opaque::opaque_ffi! { pub struct Response; }
+bun_opaque::opaque_handle! { pub struct Response; }
 
 impl Response {
-    pub fn end(&mut self, data: &[u8], close_connection: bool) {
-        // SAFETY: self is a live FFI handle; data ptr/len valid for read
-        unsafe { c::uws_h2_res_end(self, data.as_ptr(), data.len(), close_connection) }
+    pub fn end(&self, data: &[u8], close_connection: bool) {
+        c::uws_h2_res_end(self, &UsIoVec::new(data), close_connection)
     }
-    pub(crate) fn try_end(&mut self, data: &[u8], total: usize, close_connection: bool) -> bool {
-        // SAFETY: self is a live FFI handle; data ptr/len valid for read
-        unsafe { c::uws_h2_res_try_end(self, data.as_ptr(), data.len(), total, close_connection) }
+    pub(crate) fn try_end(&self, data: &[u8], total: usize, close_connection: bool) -> bool {
+        c::uws_h2_res_try_end(self, &UsIoVec::new(data), total, close_connection)
     }
-    pub(crate) fn accept_request_body(&mut self) -> bool {
+    pub(crate) fn accept_request_body(&self) -> bool {
         c::uws_h2_res_accept_request_body(self)
     }
-    pub fn end_without_body(&mut self, _close_connection: bool) {
+    pub fn end_without_body(&self, _close_connection: bool) {
         c::uws_h2_res_end_without_body(self)
     }
-    pub(crate) fn end_stream(&mut self, close_connection: bool) {
+    pub(crate) fn end_stream(&self, close_connection: bool) {
         c::uws_h2_res_end_stream(self, close_connection)
     }
-    pub(crate) fn end_send_file(&mut self, write_offset: u64, close_connection: bool) {
+    pub(crate) fn end_send_file(&self, write_offset: u64, close_connection: bool) {
         c::uws_h2_res_end_sendfile(self, write_offset, close_connection)
     }
     /// Streams share a connection; the TCP close-when-idle gate has no per-stream equivalent.
-    pub(crate) fn close_if_done_and_marked(&mut self) {}
-    pub(crate) fn write(&mut self, data: &[u8]) -> WriteResult {
-        let mut len: usize = data.len();
-        // SAFETY: self is a live FFI handle; data ptr valid for read; len out-ptr is a valid local
-        if unsafe { c::uws_h2_res_write(self, data.as_ptr(), &raw mut len) } {
+    pub(crate) fn close_if_done_and_marked(&self) {}
+    pub(crate) fn write(&self, data: &[u8]) -> WriteResult {
+        let mut len = 0;
+        if c::uws_h2_res_write(self, &UsIoVec::new(data), &mut len) {
             WriteResult::WantMore(len)
         } else {
             WriteResult::Backpressure(len)
         }
     }
-    pub(crate) fn try_write_body(&mut self, data: &[u8], _is_first: bool) -> usize {
+    pub(crate) fn try_write_body(&self, data: &[u8], _is_first: bool) -> usize {
         // node:http (the only caller) never reaches HTTP/2; fall through to
         // the copying write for AnyResponse dispatch parity.
         let _ = self.write(data);
         data.len()
     }
-    pub(crate) fn spill_body(&mut self, data: &[u8]) {
+    pub(crate) fn spill_body(&self, data: &[u8]) {
         let _ = self.write(data);
     }
-    pub fn write_status(&mut self, status: &[u8]) {
-        // SAFETY: self is a live FFI handle; status ptr/len valid for read
-        unsafe { c::uws_h2_res_write_status(self, status.as_ptr(), status.len()) }
+    pub fn write_status(&self, status: &[u8]) {
+        c::uws_h2_res_write_status(self, &UsIoVec::new(status))
     }
-    pub fn write_header(&mut self, key: &[u8], value: &[u8]) {
-        // SAFETY: self is a live FFI handle; key/value ptr+len valid for read
-        unsafe {
-            c::uws_h2_res_write_header(self, key.as_ptr(), key.len(), value.as_ptr(), value.len())
-        }
+    pub fn write_header(&self, key: &[u8], value: &[u8]) {
+        c::uws_h2_res_write_header(self, &UsIoVec::new(key), &UsIoVec::new(value))
     }
-    pub(crate) fn write_header_int(&mut self, key: &[u8], value: u64) {
-        // SAFETY: self is a live FFI handle; key ptr/len valid for read
-        unsafe { c::uws_h2_res_write_header_int(self, key.as_ptr(), key.len(), value) }
+    pub(crate) fn write_header_int(&self, key: &[u8], value: u64) {
+        c::uws_h2_res_write_header_int(self, &UsIoVec::new(key), value)
     }
-    pub(crate) fn write_informational(&mut self, _data: &[u8]) {
+    pub(crate) fn write_informational(&self, _data: &[u8]) {
         // node:http (the only caller) never reaches HTTP/2; kept for AnyResponse dispatch parity.
     }
-    pub(crate) fn flush_headers(&mut self, immediate: bool) {
+    pub(crate) fn flush_headers(&self, immediate: bool) {
         c::uws_h2_res_flush_headers(self, immediate)
     }
     /// The handler started consuming the request body: widen this stream's
     /// receive window from the small initial value.
-    pub fn grow_request_window(&mut self) {
+    pub fn grow_request_window(&self) {
         c::uws_h2_res_grow_request_window(self)
     }
-    pub(crate) fn pause(&mut self) {
+    pub(crate) fn pause(&self) {
         c::uws_h2_res_pause(self)
     }
-    pub(crate) fn resume(&mut self) {
+    pub(crate) fn resume(&self) {
         c::uws_h2_res_resume(self)
     }
-    pub(crate) fn timeout(&mut self, seconds: u8) {
+    pub(crate) fn timeout(&self, seconds: u8) {
         c::uws_h2_res_timeout(self, seconds)
     }
-    pub(crate) fn reset_timeout(&mut self) {
+    pub(crate) fn reset_timeout(&self) {
         c::uws_h2_res_reset_timeout(self)
     }
-    pub(crate) fn get_buffered_amount(&mut self) -> u64 {
+    pub(crate) fn get_buffered_amount(&self) -> u64 {
         c::uws_h2_res_get_buffered_amount(self)
     }
-    pub(crate) fn has_responded(&mut self) -> bool {
+    pub(crate) fn has_responded(&self) -> bool {
         c::uws_h2_res_has_responded(self)
     }
-    pub(crate) fn state(&mut self) -> State {
+    pub(crate) fn state(&self) -> State {
         c::uws_h2_res_state(self)
     }
-    pub(crate) fn should_close_connection(&mut self) -> bool {
+    pub(crate) fn should_close_connection(&self) -> bool {
         self.state().is_http_connection_close()
     }
     /// True once the stream is retired (peer reset, connection closed, or
@@ -126,76 +118,66 @@ impl Response {
     pub(crate) fn is_corked(&self) -> bool {
         false
     }
-    pub(crate) fn uncork(&mut self) {}
+    pub(crate) fn uncork(&self) {}
     pub(crate) fn is_connect_request(&self) -> bool {
         false
     }
-    pub(crate) fn prepare_for_sendfile(&mut self) {}
-    pub(crate) fn get_remote_socket_info(&mut self) -> Option<SocketAddress> {
-        let mut port: i32 = 0;
-        let mut is_ipv6: bool = false;
-        let mut ip_ptr: *const u8 = ptr::null();
-        let len = c::uws_h2_res_get_remote_address_info(self, &mut ip_ptr, &mut port, &mut is_ipv6);
-        if len == 0 {
-            return None;
-        }
-        // SAFETY: uws returns a pointer+len pair valid until the next address lookup
-        // on this thread; copied before returning.
-        let ip = unsafe { bun_core::ffi::slice(ip_ptr, len) };
-        Some(SocketAddress::new(ip, port, is_ipv6))
+    pub(crate) fn prepare_for_sendfile(&self) {}
+    pub(crate) fn get_remote_socket_info(&self) -> Option<SocketAddress> {
+        c::uws_h2_res_socket(self).remote_endpoint().map(Into::into)
     }
-    pub(crate) fn force_close(&mut self) {
+    pub(crate) fn force_close(&self) {
         c::uws_h2_res_force_close(self)
     }
 
-    pub(crate) fn on_writable<UD, H>(&mut self, _handler: H, ud: *mut UD)
+    pub(crate) fn on_writable<UD, H>(&self, _handler: H, ud: *mut UD)
     where
         H: Fn(*mut UD, u64, AnyResponse) -> bool + Copy + 'static,
     {
-        c::uws_h2_res_on_writable(self, Some(on_writable_thunk::<_, Self, UD, H>), ud.cast())
+        c::uws_h2_res_on_writable(self, Some(on_writable_thunk::<Self, UD, H>), ud.cast())
     }
-    pub(crate) fn clear_on_writable(&mut self) {
+    pub(crate) fn clear_on_writable(&self) {
         c::uws_h2_res_clear_on_writable(self)
     }
-    pub(crate) fn on_aborted<UD, H>(&mut self, _handler: H, ud: *mut UD)
+    pub(crate) fn on_aborted<UD, H>(&self, _handler: H, ud: *mut UD)
     where
         H: Fn(*mut UD, AnyResponse) + Copy + 'static,
     {
         c::uws_h2_res_on_aborted(
             self,
-            Some(on_aborted_or_timeout_thunk::<_, Self, UD, H>),
+            Some(on_aborted_or_timeout_thunk::<Self, UD, H>),
             ud.cast(),
         )
     }
-    pub(crate) fn clear_aborted(&mut self) {
+    pub(crate) fn clear_aborted(&self) {
         c::uws_h2_res_on_aborted(self, None, ptr::null_mut())
     }
-    pub fn on_timeout<UD, H>(&mut self, _handler: H, ud: *mut UD)
+    pub fn on_timeout<UD, H>(&self, _handler: H, ud: *mut UD)
     where
         H: Fn(*mut UD, AnyResponse) + Copy + 'static,
     {
         c::uws_h2_res_on_timeout(
             self,
-            Some(on_aborted_or_timeout_thunk::<_, Self, UD, H>),
+            Some(on_aborted_or_timeout_thunk::<Self, UD, H>),
             ud.cast(),
         )
     }
-    pub(crate) fn clear_timeout(&mut self) {
+    pub(crate) fn clear_timeout(&self) {
         c::uws_h2_res_on_timeout(self, None, ptr::null_mut())
     }
-    pub(crate) fn on_data<UD, H>(&mut self, _handler: H, ud: *mut UD)
+    pub(crate) fn on_data<UD, H>(&self, _handler: H, ud: *mut UD)
     where
         H: Fn(*mut UD, AnyResponse, &[u8], bool) + Copy + 'static,
     {
-        c::uws_h2_res_on_data(self, Some(on_data_thunk::<_, Self, UD, H>()), ud.cast())
+        c::uws_h2_res_on_data(self, Some(on_data_thunk::<Self, UD, H>()), ud.cast())
     }
-    pub(crate) fn clear_on_data(&mut self) {
+    pub(crate) fn clear_on_data(&self) {
         c::uws_h2_res_on_data(self, None, ptr::null_mut())
     }
-    pub(crate) fn corked<F: FnOnce()>(&mut self, f: F) {
+    pub(crate) fn corked<F: FnOnce()>(&self, f: F) {
         CorkContext::with(f, |ctx, callback| c::uws_h2_res_cork(self, ctx, callback))
     }
-    pub(crate) fn run_corked_with_type<UD>(&mut self, handler: fn(&UD), ud: &UD) {
+    pub(crate) fn run_corked_with_type<UD>(&self, handler: fn(&UD), ud: &UD) {
         self.corked(move || handler(ud))
     }
 }
@@ -232,15 +214,15 @@ impl Clear for Router<'_, App> {
 impl Sealed for Router<'_, App> {}
 impl<'r> Routes<'r> for Router<'r, App> {
     type Request = Request;
-    type Response<'a> = &'a mut Response;
+    type Response<'a> = &'a Response;
 
     fn route_raw<U, H>(self, method: Option<Method>, pattern: &[u8], data: *mut U, _handler: H)
     where
-        H: Fn(*mut U, &Request, &mut Response) + Copy + 'static,
+        H: Fn(*mut U, &Request, &Response) + Copy + 'static,
     {
-        extern "C" fn cb<U, H>(res: &mut Response, req: &Request, data: *mut c_void)
+        extern "C" fn cb<U, H>(res: &Response, req: &Request, data: *mut c_void)
         where
-            H: Fn(*mut U, &Request, &mut Response) + Copy + 'static,
+            H: Fn(*mut U, &Request, &Response) + Copy + 'static,
         {
             thunk::zst::<H>()(data.cast(), req, res)
         }
@@ -257,9 +239,6 @@ impl<'r> Routes<'r> for Router<'r, App> {
 mod c {
     use super::*;
 
-    // Opaque handles in this module are `#[repr(C)]` with a zero-sized `UnsafeCell`,
-    // so `&T`/`&mut T` are ABI-identical to a non-null pointer. Shims whose
-    // only pointer arg is the opaque handle (plus value types) are `safe fn`.
     unsafe extern "C" {
         pub(super) fn uws_h2_app_destroy(app: *mut App);
         pub(super) fn uws_h2_app_on_schedule_drain(
@@ -272,84 +251,66 @@ mod c {
             app: Router<'_, App>,
             kind: RouteKind,
             pattern: &UsIoVec<'_>,
-            handler: extern "C" fn(&mut Response, &Request, *mut c_void),
+            handler: extern "C" fn(&Response, &Request, *mut c_void),
             user_data: *mut c_void,
         );
-        pub(super) safe fn uws_h2_res_state(res: &mut Response) -> State;
-        pub(super) fn uws_h2_res_end(res: *mut Response, p: *const u8, n: usize, close: bool);
-        pub(super) safe fn uws_h2_res_end_stream(res: &mut Response, close: bool);
-        pub(super) safe fn uws_h2_res_force_close(res: &mut Response);
+        pub(super) safe fn uws_h2_res_state(res: &Response) -> State;
+        pub(super) safe fn uws_h2_res_end(res: &Response, data: &UsIoVec, close: bool);
+        pub(super) safe fn uws_h2_res_end_stream(res: &Response, close: bool);
+        pub(super) safe fn uws_h2_res_force_close(res: &Response);
         pub(super) safe fn uws_h2_res_is_closed(res: &Response) -> bool;
         pub(super) safe fn uws_h2_res_request_body_ended(res: &Response) -> bool;
-        pub(super) fn uws_h2_res_try_end(
-            res: *mut Response,
-            p: *const u8,
-            n: usize,
+        pub(super) safe fn uws_h2_res_try_end(
+            res: &Response,
+            data: &UsIoVec,
             total: usize,
             close: bool,
         ) -> bool;
-        pub(super) safe fn uws_h2_res_accept_request_body(res: &mut Response) -> bool;
-        pub(super) safe fn uws_h2_res_end_without_body(res: &mut Response);
-        pub(super) safe fn uws_h2_res_grow_request_window(res: &mut Response);
-        pub(super) safe fn uws_h2_res_pause(res: &mut Response);
-        pub(super) safe fn uws_h2_res_resume(res: &mut Response);
-        pub(super) fn uws_h2_res_write_status(res: *mut Response, p: *const u8, n: usize);
-        pub(super) fn uws_h2_res_write_header(
-            res: *mut Response,
-            kp: *const u8,
-            kn: usize,
-            vp: *const u8,
-            vn: usize,
-        );
-        pub(super) fn uws_h2_res_write_header_int(
-            res: *mut Response,
-            kp: *const u8,
-            kn: usize,
-            v: u64,
-        );
-        pub(super) safe fn uws_h2_res_flush_headers(res: &mut Response, immediate: bool);
-        pub(super) fn uws_h2_res_write(res: *mut Response, p: *const u8, len: *mut usize) -> bool;
-        pub(super) safe fn uws_h2_res_has_responded(res: &mut Response) -> bool;
-        pub(super) safe fn uws_h2_res_get_buffered_amount(res: &mut Response) -> u64;
-        pub(super) safe fn uws_h2_res_reset_timeout(res: &mut Response);
-        pub(super) safe fn uws_h2_res_timeout(res: &mut Response, seconds: u8);
-        pub(super) safe fn uws_h2_res_end_sendfile(res: &mut Response, off: u64, close: bool);
-        // safe: `&mut Response` is ABI-identical to a non-null `*mut`;
-        // `cb`/`ud` are stored opaquely (never dereferenced by the C++ shim
-        // itself) — no preconditions on this call. Mirrors `uws_res_on_*`.
+        pub(super) safe fn uws_h2_res_accept_request_body(res: &Response) -> bool;
+        pub(super) safe fn uws_h2_res_end_without_body(res: &Response);
+        pub(super) safe fn uws_h2_res_grow_request_window(res: &Response);
+        pub(super) safe fn uws_h2_res_pause(res: &Response);
+        pub(super) safe fn uws_h2_res_resume(res: &Response);
+        pub(super) safe fn uws_h2_res_write_status(res: &Response, data: &UsIoVec);
+        pub(super) safe fn uws_h2_res_write_header(res: &Response, key: &UsIoVec, value: &UsIoVec);
+        pub(super) safe fn uws_h2_res_write_header_int(res: &Response, key: &UsIoVec, v: u64);
+        pub(super) safe fn uws_h2_res_flush_headers(res: &Response, immediate: bool);
+        pub(super) safe fn uws_h2_res_write(
+            res: &Response,
+            data: &UsIoVec,
+            written: &mut usize,
+        ) -> bool;
+        pub(super) safe fn uws_h2_res_has_responded(res: &Response) -> bool;
+        pub(super) safe fn uws_h2_res_get_buffered_amount(res: &Response) -> u64;
+        pub(super) safe fn uws_h2_res_reset_timeout(res: &Response);
+        pub(super) safe fn uws_h2_res_timeout(res: &Response, seconds: u8);
+        pub(super) safe fn uws_h2_res_end_sendfile(res: &Response, off: u64, close: bool);
         pub(super) safe fn uws_h2_res_on_writable(
-            res: &mut Response,
-            cb: Option<extern "C" fn(&mut Response, u64, *mut c_void) -> bool>,
+            res: &Response,
+            cb: Option<extern "C" fn(&Response, u64, *mut c_void) -> bool>,
             ud: *mut c_void,
         );
-        pub(super) safe fn uws_h2_res_clear_on_writable(res: &mut Response);
+        pub(super) safe fn uws_h2_res_clear_on_writable(res: &Response);
         pub(super) safe fn uws_h2_res_on_aborted(
-            res: &mut Response,
-            cb: Option<extern "C" fn(&mut Response, *mut c_void)>,
+            res: &Response,
+            cb: Option<extern "C" fn(&Response, *mut c_void)>,
             ud: *mut c_void,
         );
         pub(super) safe fn uws_h2_res_on_timeout(
-            res: &mut Response,
-            cb: Option<extern "C" fn(&mut Response, *mut c_void)>,
+            res: &Response,
+            cb: Option<extern "C" fn(&Response, *mut c_void)>,
             ud: *mut c_void,
         );
         pub(super) safe fn uws_h2_res_on_data(
-            res: &mut Response,
+            res: &Response,
             cb: Option<OnDataCallback<Response>>,
             ud: *mut c_void,
         );
         pub(super) safe fn uws_h2_res_cork<'f>(
-            res: &mut Response,
+            res: &Response,
             ctx: CorkContext<'f>,
             callback: CorkCallback<'f>,
         );
-        // Out-params are `&mut` (non-null, valid for write); the C shim only
-        // stores into them and returns a length — no read-through precondition.
-        pub(super) safe fn uws_h2_res_get_remote_address_info(
-            res: &mut Response,
-            ip: &mut *const u8,
-            port: &mut i32,
-            is_ipv6: &mut bool,
-        ) -> usize;
+        pub(super) safe fn uws_h2_res_socket(res: &Response) -> &us_socket_t;
     }
 }

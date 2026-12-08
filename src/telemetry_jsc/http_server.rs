@@ -162,8 +162,12 @@ impl HandledRequest {
     }
 
     #[inline(always)]
-    pub fn enter_route<'a>(&self, global: &'a JSGlobalObject, route: &[u8]) -> Active<'a> {
-        self.0.describe(facts(|f| f.set_route(route)));
+    pub fn enter_route<'a, 'r>(
+        &self,
+        global: &'a JSGlobalObject,
+        route: impl FnOnce() -> &'r [u8],
+    ) -> Active<'a> {
+        self.0.describe(facts(|f| f.set_route(route())));
         self.0.enter(global)
     }
 

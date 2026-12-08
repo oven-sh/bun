@@ -238,7 +238,7 @@ impl FileRoute {
         self.on(req, resp, method);
     }
 
-    pub(crate) fn on(self: RefPtr<Self>, mut req: AnyRequest, resp: AnyResponse, method: Method) {
+    pub(crate) fn on(self: RefPtr<Self>, req: AnyRequest, resp: AnyResponse, method: Method) {
         debug_assert!(self.server.get().is_some());
         let route = PendingRequest::new(self);
         let mut span = route
@@ -263,7 +263,7 @@ impl FileRoute {
         };
         let fd = StreamFd::from(bun_sys::File::from_fd(fd));
 
-        match route.serve(fd.get(), path, &mut req, resp, method, &mut span) {
+        match route.serve(fd.get(), path, &req, resp, method, &mut span) {
             Serve::Done => {}
             Serve::Stream {
                 file_type,
@@ -290,7 +290,7 @@ impl FileRoute {
         &self,
         fd: Fd,
         path: &[u8],
-        req: &mut AnyRequest,
+        req: &AnyRequest,
         resp: AnyResponse,
         method: Method,
         span: &mut AnsweredRequest,

@@ -248,9 +248,9 @@ impl StaticRoute {
     }
 
     // HEAD requests have no body.
-    pub(crate) fn on_head_request(self: RefPtr<Self>, mut req: AnyRequest, resp: AnyResponse) {
+    pub(crate) fn on_head_request(self: RefPtr<Self>, req: AnyRequest, resp: AnyResponse) {
         let mut span = self.begin_span(&req, resp);
-        if let Some(status) = self.render_precondition(Method::HEAD, &mut req, resp) {
+        if let Some(status) = self.render_precondition(Method::HEAD, &req, resp) {
             span.set_status(status);
             return;
         }
@@ -304,15 +304,14 @@ impl StaticRoute {
         } else {
             // For other methods, use the original behavior
             let _span = self.begin_span(&req, resp);
-            let mut req = req;
             req.set_yield(false);
             self.on(resp);
         }
     }
 
-    pub(crate) fn on_get(self: RefPtr<Self>, mut req: AnyRequest, resp: AnyResponse) {
+    pub(crate) fn on_get(self: RefPtr<Self>, req: AnyRequest, resp: AnyResponse) {
         let mut span = self.begin_span(&req, resp);
-        if let Some(status) = self.render_precondition(Method::GET, &mut req, resp) {
+        if let Some(status) = self.render_precondition(Method::GET, &req, resp) {
             span.set_status(status);
             return;
         }
@@ -444,7 +443,7 @@ impl StaticRoute {
     fn render_precondition(
         &self,
         method: Method,
-        req: &mut AnyRequest,
+        req: &AnyRequest,
         resp: AnyResponse,
     ) -> Option<u16> {
         let status = status_for_preconditions(
@@ -466,7 +465,7 @@ impl StaticRoute {
         self.render_bodiless(req, resp, status)
     }
 
-    fn render_bodiless(&self, req: &mut AnyRequest, resp: AnyResponse, status: u16) -> Option<u16> {
+    fn render_bodiless(&self, req: &AnyRequest, resp: AnyResponse, status: u16) -> Option<u16> {
         req.set_yield(false);
         self.on_response_start();
         write_status(resp, status);

@@ -188,7 +188,7 @@ pub(crate) fn drain_send_body(stream: &mut Stream, qs: &mut quic::Stream) {
         } else if !drained {
             qs.want_write();
         } else if data_len > 0 {
-            client.owner.on_drain();
+            client.owner.reborrow().on_drain();
         }
         drop(locked);
         if stream.request_body_done {

@@ -13,6 +13,7 @@ use std::borrow::Cow;
 use bun_dotenv::Loader as DotEnvLoader;
 
 use crate::headers::{self, Headers};
+use crate::request_owner::no_owner;
 use crate::{
     FetchRedirect, FinishedRequest, Flags, HTTPClient, HTTPRequestBody, HTTPVerboseLevel,
     InternalState, Method, MethodRef, Signals,
@@ -124,7 +125,7 @@ fn make_client<'a>(
     redirect_type: FetchRedirect,
 ) -> HTTPClient<'a> {
     HTTPClient {
-        owner: Default::default(),
+        owner: no_owner(),
         async_http_id: crate::ASYNC_HTTP_ID_MONOTONIC.fetch_add(1, Ordering::Relaxed),
         holds_slot: false,
         method,
@@ -273,7 +274,7 @@ pub fn preconnect(href: Cow<'static, [u8]>, tls_props: Option<SSLConfigSharedPtr
         },
     );
     async_http.client.flags.is_preconnect_only = true;
-    crate::HTTPThread::schedule([async_http.with_owner(Box::new(()).into())]);
+    crate::HTTPThread::schedule([async_http.with_owner(no_owner())]);
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -457,10 +458,9 @@ fn send_and_wait<'a>(requests: impl Iterator<Item = Box<AsyncHTTP<'a>>>, slots: 
         // SAFETY: this function returns only after every request has finished. `SyncOwner` is zero-sized, so the
         // `Unique` aliases no bytes of `slot`.
         unsafe {
-            core::mem::transmute::<Box<AsyncHTTP<'a>>, Box<AsyncHTTP<'static>>>(request)
-                .with_owner::<SyncOwner>(Unique::from_raw(
-                    core::ptr::from_ref(slot).cast_mut().cast(),
-                ))
+            core::mem::transmute::<Box<AsyncHTTP<'a>>, Box<AsyncHTTP<'static>>>(request).with_owner(
+                Unique::<SyncOwner>::from_raw(core::ptr::from_ref(slot).cast_mut().cast()),
+            )
         }
     }));
     slots.iter().for_each(SyncResultSlot::wait);
@@ -618,7 +618,7 @@ impl InFlightRequest {
         this.client.custom_ssl_ctx = None;
         this.client.state = InternalState::default();
 
-        core::mem::take(&mut this.client.owner).on_finish(this, result);
+        this.client.take_owner().on_finish(this, result);
     }
 }
 
@@ -650,7 +650,7 @@ impl HTTPClient<'_> {
 
 impl AsyncHTTP<'static> {
     pub(crate) fn release_at_shutdown(mut self: Box<Self>) {
-        let owner = core::mem::take(&mut self.client.owner);
+        let owner = self.client.take_owner();
         drop(self);
         owner.on_shutdown();
     }

@@ -7,14 +7,14 @@ use std::sync::Arc;
 use bun_core::strings;
 use bun_http_types::ETag::{Header, HeaderEntryColumns as _};
 use bun_http1::Response;
-use bun_ptr::RefPtr;
+use bun_ptr::{RefPtr, Unique};
 use bun_threading::Guarded;
 
 use crate::http_context::HTTPSocket;
 use crate::internal_state::RequestStage;
 use crate::{
-    AnyRequestOwner, AsyncHTTP, Carrier, HTTPClient, HTTPRequestBody, HTTPThread, Headers,
-    InFlightRequest, Method, Protocol, Request, headers, signals,
+    AsyncHTTP, Carrier, HTTPClient, HTTPRequestBody, HTTPThread, Headers, InFlightRequest, Method,
+    Protocol, Request, RequestOwner, headers, signals,
 };
 
 /// The first request, or the one that follows a redirect, before it is sent.
@@ -112,9 +112,9 @@ pub(crate) struct Tracing {
 }
 
 impl Tracing {
-    fn emit(&self, owner: &mut AnyRequestOwner, event: Event) {
+    fn emit(&self, owner: &mut Unique<dyn RequestOwner>, event: Event) {
         if self.trace.push(event) {
-            owner.on_trace();
+            owner.reborrow().on_trace();
         }
     }
 }
@@ -224,7 +224,7 @@ impl HTTPClient<'_> {
     #[inline]
     pub(crate) fn trace_received_chunk(
         tracing: Option<&Tracing>,
-        owner: &mut AnyRequestOwner,
+        owner: &mut Unique<dyn RequestOwner>,
         chunk: &[u8],
     ) {
         if let Some(tracing) = tracing

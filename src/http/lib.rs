@@ -67,7 +67,6 @@ pub use http_thread::HttpThread as HTTPThread;
 pub use http_thread::shutdown_for_exit;
 pub use internal_state::InternalState;
 pub use proxy_tunnel::ProxyTunnel;
-pub(crate) use request_owner::AnyRequestOwner;
 pub use request_owner::{ReadyRequest, RequestOwner};
 pub use send_file::SendFile;
 pub use signals::Signals;
@@ -183,7 +182,7 @@ pub use bun_http_types::{ETag, MimeType};
 // ═══════════════════════════════════════════════════════════════════════
 
 use bun_http_types::FetchRedirect::CommonAbortReason;
-use bun_ptr::RefPtr;
+use bun_ptr::{RefPtr, Unique};
 use core::ops::ControlFlow::{self, Break, Continue};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::collections::TryReserveError;
@@ -754,7 +753,7 @@ pub(crate) enum Carrier {
 // `HTTPRequestBody::Bytes` payload — to the caller's storage. The original port erased these to `'static`
 // and lifetime-erased at every call site; threading the lifetime removes that hazard.
 pub struct HTTPClient<'a> {
-    pub(crate) owner: AnyRequestOwner,
+    pub(crate) owner: Unique<dyn RequestOwner>,
     pub async_http_id: u64,
     /// Counted in `ACTIVE_REQUESTS_COUNT`.
     pub(crate) holds_slot: bool,
@@ -3110,7 +3109,7 @@ impl<'a> HTTPClient<'a> {
             } else {
                 // only report drain if we send everything and previous we had something to send
                 if !was_empty && locked.is_empty() {
-                    self.owner.on_drain();
+                    self.owner.reborrow().on_drain();
                 }
                 // release the buffer so main thread can use it to send more data
                 drop(locked);
@@ -3957,7 +3956,7 @@ impl<'a> HTTPClient<'a> {
         result.body = decoded_body.list.as_slice();
         result.fail = None;
         result.has_more = true;
-        self.owner.on_progress(result);
+        self.owner.reborrow().on_progress(result);
         if decoded_body.list.capacity() <= DECODED_BODY_RETAIN_CAP {
             decoded_body.list.clear();
             self.state.decoded_body = decoded_body;

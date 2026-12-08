@@ -1,4 +1,4 @@
-use core::marker::PhantomData;
+use core::marker::{CoercePointee, PhantomData};
 use core::ptr::NonNull;
 
 /// A pointer that an intrusive container keeps as an address.
@@ -28,13 +28,14 @@ unsafe impl<T> IntrusivePtr for Box<T> {
 }
 
 /// Like `&'static mut T`, but the value may be freed before a function that takes a `Unique` argument returns.
+#[derive(CoercePointee)]
 #[repr(transparent)]
-pub struct Unique<T>(NonNull<T>, PhantomData<*mut T>);
+pub struct Unique<T: ?Sized>(NonNull<T>, PhantomData<*mut T>);
 
 // SAFETY: as `&mut T`.
-unsafe impl<T: Send> Send for Unique<T> {}
+unsafe impl<T: ?Sized + Send> Send for Unique<T> {}
 
-impl<T> Unique<T> {
+impl<T: ?Sized> Unique<T> {
     /// SAFETY: the value stays live and in place, and nothing else uses it, for as long as this is used.
     pub unsafe fn from_raw(ptr: *mut T) -> Self {
         // SAFETY: fn contract.
@@ -60,7 +61,7 @@ impl<T> From<Box<T>> for Unique<T> {
     }
 }
 
-impl<T> core::ops::Deref for Unique<T> {
+impl<T: ?Sized> core::ops::Deref for Unique<T> {
     type Target = T;
     fn deref(&self) -> &T {
         // SAFETY: contract of `from_raw`.
@@ -68,7 +69,7 @@ impl<T> core::ops::Deref for Unique<T> {
     }
 }
 
-impl<T> core::ops::DerefMut for Unique<T> {
+impl<T: ?Sized> core::ops::DerefMut for Unique<T> {
     fn deref_mut(&mut self) -> &mut T {
         // SAFETY: contract of `from_raw`.
         unsafe { self.0.as_mut() }
@@ -76,23 +77,24 @@ impl<T> core::ops::DerefMut for Unique<T> {
 }
 
 /// Like `&mut T`, but with the provenance of the whole allocation.
+#[derive(CoercePointee)]
 #[repr(transparent)]
-pub struct UniqueMut<'a, T>(Unique<T>, PhantomData<&'a mut T>);
+pub struct UniqueMut<'a, T: ?Sized>(Unique<T>, PhantomData<&'a mut T>);
 
-impl<T> UniqueMut<'_, T> {
+impl<T: ?Sized> UniqueMut<'_, T> {
     pub fn as_ptr(&self) -> *mut T {
         self.0.as_ptr()
     }
 }
 
-impl<T> core::ops::Deref for UniqueMut<'_, T> {
+impl<T: ?Sized> core::ops::Deref for UniqueMut<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
         &self.0
     }
 }
 
-impl<T> core::ops::DerefMut for UniqueMut<'_, T> {
+impl<T: ?Sized> core::ops::DerefMut for UniqueMut<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
         &mut self.0
     }

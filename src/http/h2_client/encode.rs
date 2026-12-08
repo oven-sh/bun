@@ -359,7 +359,7 @@ fn write_body(
                 stream.sent_end_stream();
                 client.state.request_stage = HTTPStage::Done;
             } else if drained && data_len > 0 {
-                client.owner.on_drain();
+                client.owner.reborrow().on_drain();
             }
             drop(locked);
             if stream.local_closed() {

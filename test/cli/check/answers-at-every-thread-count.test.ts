@@ -885,6 +885,43 @@ const programs: Record<string, { files: Record<string, string>; options?: object
       "b.ts(5,13): error TS2456: Type alias 'First' circularly references itself.",
     ],
   },
+  "an import that keeps its type when the variable becomes any": {
+    files: {
+      "a.ts":
+        'import "./b";\nimport { model, number, ref } from "./lib";\nexport const node = model({ id: number, next: ref(() => node) });\n',
+      "b.ts": `import { node } from "./a";\nimport type { X } from "./c";\nimport type { IsAny } from "./lib";\n${statements}\nexport const value = node.type.id;\nexport const isAny: IsAny<typeof node> = false;\nexport const wrong: string = value;\n`,
+      "c.ts": 'import { value } from "./b";\nexport const x = value;\nexport type X = typeof x;\n',
+      "lib.ts": `export interface Type<O> { output: O }
+export interface Model<S> { type: S }
+export declare const number: Type<number>;
+export declare function model<P extends Record<string, Type<any>>>(props: P): Model<{ [K in keyof P]: P[K]["output"] }>;
+export declare function ref<T extends { type: any }>(f: () => T): Type<T["type"]>;
+export type IsAny<T> = 0 extends 1 & T ? true : false;
+`,
+    },
+    options: { noImplicitAny: false },
+    errors: ["b.ts(7,14): error TS2322: Type 'number' is not assignable to type 'string'."],
+  },
+  "a cycle in a file that the last file of an import cycle imports": {
+    files: {
+      "a.ts":
+        'import { b } from "./b";\nimport type { Outputs } from "./lib";\nimport { routes } from "./c";\nexport const a = () => (null! as Outputs<typeof routes>).list[0];\n',
+      "b.ts": 'import { a } from "./a";\nexport const b = a();\nexport const wrong: string = b;\n',
+      "c.ts":
+        'import { type Outputs, query, router } from "./lib";\nexport const routes = router({ one: query(() => (null! as Outputs<typeof routes>).one), list: query(o => [o.input]) });\n',
+      "lib.ts": `export interface Query<O> { output: O }
+export interface Router<R> { routes: R }
+export type Outputs<R> = R extends Router<infer Q> ? { [K in keyof Q]: Q[K] extends Query<infer O> ? O : never } : never;
+export declare function query<O>(f: (o: { input: number }) => O): Query<O>;
+export declare function router<R extends Record<string, Query<any>>>(r: R): Router<R>;
+`,
+    },
+    options: { noImplicitAny: false },
+    errors: [
+      "b.ts(3,14): error TS2322: Type 'number' is not assignable to type 'string'.",
+      "c.ts(2,83): error TS2339: Property 'one' does not exist on type '{}'.",
+    ],
+  },
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

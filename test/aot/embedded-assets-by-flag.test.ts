@@ -579,6 +579,7 @@ say("CommonJS", path.join(__dirname, "..", "..", "far", "a.txt"));
     );
     expect(warned.length === 0 || warned.every(it => /main\.mjs|below\.mjs|own-dirname\.mjs/.test(it))).toBe(true);
 
+    renameSync(join(String(dir), "moved-away"), join(String(dir), "app"));
     const obfuscated = await bothWaysIn(String(dir), "app/middle/server", "./main.mjs", ...flags, "--obfuscate");
     const isHidden = (label: string) => isOutOfReach(label) || ["__dirname", "CommonJS"].includes(label);
     expect(obfuscated.compiled).toEqual({

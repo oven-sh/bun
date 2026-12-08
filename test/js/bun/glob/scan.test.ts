@@ -1356,6 +1356,7 @@ describe.concurrent("scan() with a relative cwd", () => {
   const files = {
     "a/sub/in-a.txt": "",
     "b/sub/in-b.txt": "",
+    "b/only-in-b/in-only.txt": "",
     "fixture.js": `
       const fs = require("node:fs");
       const path = require("node:path");
@@ -1445,6 +1446,17 @@ describe.concurrent("scan() with a relative cwd", () => {
           } finally {
             worker.terminate();
           }
+        },
+
+        // The directory of the call has no such cwd. The later one has.
+        async missing() {
+          const scan = await withPoolHeld(async () => {
+            process.chdir(a);
+            const scan = list(new Bun.Glob("*").scan({ cwd: "only-in-b" }));
+            process.chdir(b);
+            return { listed: scan.catch(({ code, syscall, path }) => ({ code, syscall, path })) };
+          });
+          return await scan.listed;
         },
 
         // The scan is of the parent, and the working directory of the call is gone before the walk starts.
@@ -1566,6 +1578,14 @@ describe.concurrent("scan() with a relative cwd", () => {
 
   test.skipIf(isWindows)("a scan that a Worker starts lists the directory of the call after a chdir", async () => {
     expect(await run(["worker"], { holdPool: true })).toEqual({ result: "in-a.txt", stderr: "", exitCode: 0 });
+  });
+
+  test.skipIf(isWindows)("a cwd that only the later directory has rejects after a chdir", async () => {
+    expect(await run(["missing"], { holdPool: true })).toEqual({
+      result: { code: "ENOENT", syscall: "open", path: "only-in-b" },
+      stderr: "",
+      exitCode: 0,
+    });
   });
 
   test.skipIf(isWindows)("lists the parent of the call after the working directory is left and removed", async () => {

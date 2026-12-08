@@ -79,12 +79,12 @@ fn classify_request_header(name: &[u8]) -> Option<RequestHeader> {
 /// `Err` leaves the connection and its HPACK table as they were: nothing of the request was queued.
 pub(crate) fn write_request(
     session: &mut ClientSession,
-    client: &mut HTTPClient,
+    client: &HTTPClient,
     stream: &mut Stream,
     request: &Request<'_>,
 ) -> crate::Result<()> {
     let fits = |name: &[u8], value: &[u8]| name.len() + value.len() <= bun_hpack::MAX_FIELD_LEN;
-    let mut authority: &[u8] = client.url.host;
+    let mut authority: &[u8] = client.url.get().host;
     let mut has_expect_continue = false;
     let mut lower_buf = [0u8; 256];
     for h in request.headers {
@@ -197,7 +197,9 @@ pub(crate) fn write_request(
     }
     if has_inline_body {
         stream.pending_body = body;
-        write_body(session, client, stream, usize::MAX);
+        if !stream.awaiting_continue {
+            write_pending_body(session, stream, usize::MAX);
+        }
     } else if !is_streaming {
         stream.sent_end_stream();
     }
@@ -305,6 +307,16 @@ pub(crate) fn drain_send_body(session: &mut ClientSession, stream: &mut Stream, 
     }
 }
 
+fn write_pending_body(session: &mut ClientSession, stream: &mut Stream, cap: usize) {
+    let pending = stream.pending_body;
+    let sent = write_data_windowed(session, stream, pending.slice(), true, cap);
+    // pending_body[sent..] is a suffix of the original slice.
+    stream.pending_body = bun_ptr::RawSlice::new(&pending.slice()[sent..]);
+    if stream.pending_body.is_empty() {
+        stream.sent_end_stream();
+    }
+}
+
 fn write_body(
     session: &mut ClientSession,
     client: &mut HTTPClient,
@@ -316,12 +328,8 @@ fn write_body(
     }
     match &mut client.state.original_request_body {
         HTTPRequestBody::Bytes(_) => {
-            let pending = stream.pending_body;
-            let sent = write_data_windowed(session, stream, pending.slice(), true, cap);
-            // pending_body[sent..] is a suffix of the original slice.
-            stream.pending_body = bun_ptr::RawSlice::new(&pending.slice()[sent..]);
+            write_pending_body(session, stream, cap);
             if stream.pending_body.is_empty() {
-                stream.sent_end_stream();
                 client.state.request_stage = HTTPStage::Done;
             }
         }
@@ -331,7 +339,7 @@ fn write_body(
                 return;
             };
             let mut locked = sb.lock();
-            let buffer = &mut locked.buffer;
+            let buffer = &mut *locked;
             let data_ptr = buffer.list.as_ptr();
             let data_len = buffer.size();
             let cursor = buffer.cursor;
@@ -351,7 +359,7 @@ fn write_body(
                 stream.sent_end_stream();
                 client.state.request_stage = HTTPStage::Done;
             } else if drained && data_len > 0 {
-                locked.report_drain();
+                client.owner.on_drain();
             }
             drop(locked);
             if stream.local_closed() {

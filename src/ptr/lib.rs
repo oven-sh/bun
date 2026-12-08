@@ -34,7 +34,7 @@ mod aliasable_box;
 pub use aliasable_box::AliasableBox;
 
 mod intrusive_ptr;
-pub use intrusive_ptr::{IntrusivePtr, Unique};
+pub use intrusive_ptr::{IntrusivePtr, Unique, UniqueMut};
 
 pub mod weak_ptr;
 

@@ -1,6 +1,6 @@
 //! Resumable, non-blocking tarball extractor for `bun install`.
 //!
-//! The HTTP thread hands each body chunk to `on_chunk`, which appends to a
+//! The HTTP thread hands each body chunk to `Producer`, which appends to a
 //! small pending buffer and (if not already running) schedules
 //! `drain_task` on `THREAD_POOL`. The drain task feeds
 //! whatever is available to a `bun_tar::Decoder`, writing files as their
@@ -26,26 +26,38 @@ use bun_sys::Dir;
 #[cfg(not(windows))]
 use bun_sys::FdDirExt;
 use bun_sys::{self, Fd, File, FileKind, Mode, O};
-use bun_threading::{Guarded, thread_pool};
+use bun_threading::guarded::GuardedLock;
+use bun_threading::{Guarded, Mutex, thread_pool};
 
 use crate::NetworkTask;
 use crate::bun_fs::FileSystem;
 use crate::cache_publish::UnfinishedEntry;
 use crate::integrity::{self, Integrity};
+use crate::network_task::Streaming;
 use crate::package_manager_real::{INBOX, PackageManager, THREAD_POOL};
 
 type OSPathZ<'a> = &'a OSPathSliceZ;
 
-// Crosses threads via `drain_task` and frees itself in `finish()`, so it cannot borrow its tasks.
+/// After `commit`, `Incoming::draining` grants exclusive access to every field except `incoming`.
 pub struct TarballStream {
     incoming: Guarded<Incoming>,
 
     /// Cached response status (metadata only arrives on the first callback).
     pub(crate) status_code: u32,
+    /// `Content-Length` of the response, when the server sent one.
+    pub(crate) content_length: Option<usize>,
 
-    // ---------------------------------------------------------------------
-    // Drain-side state (touched only by one drain task at a time)
-    // ---------------------------------------------------------------------
+    drain: DrainState,
+    /// Carries the final result back to the main thread.
+    pub(crate) extract_task: Unique<Task>,
+    /// Re-enqueued whenever new data arrives and no drain is currently in flight.
+    drain_task: thread_pool::Task,
+}
+
+/// The HTTP thread's handle to a committed stream. The stream is not freed before [`Self::close`].
+pub(crate) struct Producer(*mut TarballStream);
+
+struct DrainState {
     /// Bytes currently being decoded. Populated by swapping with `pending`
     /// under the mutex so the HTTP thread can keep appending while the
     /// decoder works without the lock held.
@@ -58,16 +70,9 @@ pub struct TarballStream {
     /// Incremental SHA over the *compressed* bytes, matching
     /// `Integrity.verify` / `Integrity.forBytes` in the buffered path.
     hasher: integrity::Streaming,
+    bytes_received: usize,
 
-    /// `Content-Length` of the response, when the server sent one.
-    pub(crate) content_length: Option<usize>,
     fail: Option<crate::Error>,
-
-    /// Thread-pool task that runs `drain`. Re-enqueued whenever new data
-    /// arrives and no drain is currently in flight.
-    drain_task: thread_pool::Task,
-
-    network_task: *mut NetworkTask,
 }
 
 /// What the HTTP thread hands to the drain task.
@@ -75,11 +80,10 @@ pub struct TarballStream {
 struct Incoming {
     /// Compressed .tgz bytes that have not yet been moved to `reading`.
     pending: Vec<u8>,
-    /// True once the HTTP thread has delivered the final chunk (or an error).
-    closed: bool,
+    /// Set with the final chunk (or an error).
+    closed: Option<Unique<NetworkTask>>,
     /// The request failed mid-stream, which is the failure unless the archive is whole and verifies.
     http_err: Option<crate::Error>,
-    bytes_received: usize,
     /// A drain task is queued or running. Whoever doesn't own it is done with the stream on unlock.
     draining: bool,
 }
@@ -115,13 +119,6 @@ struct Extraction {
     /// The decoder's message for `fail == Some(Fail)`.
     fail_detail: Vec<u8>,
     invalid_name: bool,
-
-    /// Completion task that carries the final result back to the main
-    /// thread. Populated by `finish()` and pushed onto `resolve_tasks` there.
-    /// BACKREF — `*mut Task` constructed via `ParentRef::from_raw_mut` so the
-    /// read-only `tarball()` accessor in `open_destination` goes
-    /// through safe `Deref`; `finish()` recovers the raw via `as_mut_ptr()`.
-    extract_task: bun_ptr::ParentRef<Task, bun_ptr::Mut>,
 }
 
 impl TarballStream {
@@ -129,7 +126,7 @@ impl TarballStream {
     /// this the whole body is buffered as before; the resumable
     /// state machine is only worth its per-chunk overhead for tarballs that
     /// would otherwise consume a noticeable amount of memory.
-    pub(crate) fn min_size() -> usize {
+    fn min_size() -> usize {
         // env_var.get() returns Option<u64> even when a default
         // is configured; the var has a 2 MiB
         // default so unwrap is infallible here.
@@ -148,18 +145,7 @@ impl TarballStream {
         .expect("int cast")
     }
 
-    pub(crate) fn init(
-        extract_task: *mut Task,
-        network_task: *mut NetworkTask,
-    ) -> Box<TarballStream> {
-        // Caller guarantees `extract_task` is live for the lifetime of this
-        // stream (it is published back to the main thread only in `finish()`).
-        let extract_task =
-            core::ptr::NonNull::new(extract_task).expect("extract_task non-null (Zig *Task)");
-        // SAFETY: `extract_task` is the caller's live task pointer.
-        let extract_task = unsafe {
-            bun_ptr::ParentRef::<Task, bun_ptr::Mut>::from_raw_mut(extract_task.as_ptr())
-        };
+    pub(crate) fn init(extract_task: Unique<Task>) -> Box<TarballStream> {
         let tarball = extract_task.tarball();
 
         // For GitHub/URL/local tarballs we need a SHA-512 to record in the
@@ -188,272 +174,199 @@ impl TarballStream {
         Box::new(TarballStream {
             incoming: Guarded::default(),
             status_code: 0,
-            reading: Vec::new(),
-            read_pos: 0,
-            decoder: None,
-            extraction: Extraction {
-                done: false,
-                out: None,
-                write_strategy: bun_archive::WriteStrategy::default(),
-                dest: None,
-                staging: None,
-                resolved_github_dirname,
-                want_first_dirname,
-                npm_mode,
-                bytes_consumed: 0,
-                entry_count: 0,
-                fail_detail: Vec::new(),
-                invalid_name: false,
-                extract_task,
-            },
-            hasher,
             content_length: None,
-            fail: None,
+            drain: DrainState {
+                reading: Vec::new(),
+                read_pos: 0,
+                decoder: None,
+                extraction: Extraction {
+                    done: false,
+                    out: None,
+                    write_strategy: bun_archive::WriteStrategy::default(),
+                    dest: None,
+                    staging: None,
+                    resolved_github_dirname,
+                    want_first_dirname,
+                    npm_mode,
+                    bytes_consumed: 0,
+                    entry_count: 0,
+                    fail_detail: Vec::new(),
+                    invalid_name: false,
+                },
+                hasher,
+                bytes_received: 0,
+                fail: None,
+            },
+            extract_task,
             drain_task: thread_pool::Task {
                 node: thread_pool::Node::default(),
                 callback: drain_callback,
             },
-            network_task,
         })
     }
 
-    /// Called from the HTTP thread for each response-body chunk. Returns
-    /// without touching the filesystem or the decoder; actual processing is
-    /// deferred to `drain` on a worker so the HTTP event loop stays
-    /// responsive.
-    ///
-    /// # Safety
-    /// `this` must point to the live stream that `init()` boxed. Runs on the
-    /// HTTP thread concurrently with `drain()` on a worker, so this never
-    /// materialises `&mut TarballStream` — all access is via raw-ptr field
-    /// projection.
-    pub(crate) unsafe fn on_chunk(
-        this: *mut Self,
-        chunk: &[u8],
-        is_last: bool,
-        err: Option<crate::Error>,
-    ) {
-        let drain_threshold = Self::drain_threshold();
-        // SAFETY: see fn-level # Safety — `this` is live, raw-ptr field
-        // projection only (no `&mut TarballStream` formed).
-        unsafe {
-            let schedule = {
-                let mut incoming = (*this).incoming.lock();
-                if !chunk.is_empty() {
-                    incoming.pending.extend_from_slice(chunk);
-                    incoming.bytes_received += chunk.len();
-                }
-                if is_last {
-                    incoming.closed = true;
-                }
-                if let Some(e) = err {
-                    incoming.http_err = Some(e);
-                }
-                // One wakeup per batch of small chunks. `finish()` never waits on the threshold.
-                (is_last || err.is_some() || incoming.pending.len() >= drain_threshold)
-                    && !core::mem::replace(&mut incoming.draining, true)
-            };
+    /// A 2xx status, and large enough to be worth the overhead.
+    pub(crate) fn should_stream(&self, result: &bun_http::HTTPClientResult<'_>) -> bool {
+        (200..=299).contains(&self.status_code)
+            && result.fail.is_none()
+            && match result.body_size {
+                bun_http::BodySize::ContentLength(len) => len >= Self::min_size(),
+                // Chunked encoding: streaming avoids an unbounded buffer.
+                _ => true,
+            }
+    }
 
-            if schedule {
-                Self::schedule_drain(this);
+    pub(crate) fn commit(self: Box<Self>, first_chunk: &[u8]) -> Producer {
+        let producer = Producer(bun_core::heap::into_raw(self));
+        producer.push(first_chunk);
+        producer
+    }
+}
+
+impl Producer {
+    pub(crate) fn push(&self, chunk: &[u8]) {
+        // One wakeup per batch of small chunks.
+        let threshold = TarballStream::drain_threshold();
+        self.write(chunk, |incoming| incoming.pending.len() >= threshold);
+    }
+
+    pub(crate) fn close(self, chunk: &[u8], err: Option<crate::Error>, task: Unique<NetworkTask>) {
+        self.write(chunk, |incoming| {
+            incoming.http_err = err;
+            incoming.closed = Some(task);
+            true
+        });
+    }
+
+    /// Touches neither the filesystem nor the decoder.
+    fn write(&self, chunk: &[u8], should_schedule: impl FnOnce(&mut Incoming) -> bool) {
+        let write = |incoming: &mut GuardedLock<'_, Incoming, Mutex>| {
+            incoming.pending.extend_from_slice(chunk);
+            should_schedule(incoming) && !core::mem::replace(&mut incoming.draining, true)
+        };
+        // SAFETY: only a drain task that read `closed` under the lock frees the stream, and none is running if this
+        // call set `draining`.
+        unsafe {
+            if Guarded::with_lock_raw(&raw const (*self.0).incoming, write) {
+                THREAD_POOL.schedule(thread_pool::Batch::from(&raw mut (*self.0).drain_task));
             }
         }
     }
+}
 
-    /// # Safety
-    /// `this` must be live and the caller must have just taken `draining`
-    /// (false -> true) with `incoming` locked, so no worker is inside `drain()`.
-    /// Never forms `&mut TarballStream`.
-    unsafe fn schedule_drain(this: *mut Self) {
-        // SAFETY: see fn-level # Safety — `this` is live. Field
-        // projections via raw ptr — no `&mut TarballStream` is formed.
-        unsafe {
-            // `&raw mut` (not `&mut (*this).drain_task`) so the raw
-            // pointer inherits `this`'s full-struct provenance: the
-            // thread-pool callback recovers the parent `*mut TarballStream`
-            // via `offset_of!`, which is OOB for a
-            // pointer whose provenance is limited to the `drain_task` field
-            // bytes. See ThreadPool.rs:442 for the same pattern.
-            THREAD_POOL.schedule(thread_pool::Batch::from(&raw mut (*this).drain_task));
-        }
-    }
+impl DrainState {
+    /// Decodes and writes to disk until input runs out. Returns `Some` once the stream is closed and processed.
+    fn run(
+        &mut self,
+        incoming: &Guarded<Incoming>,
+        tarball: &crate::ExtractTarball,
+    ) -> Option<Unique<NetworkTask>> {
+        loop {
+            if self.fail.is_none() && !self.extraction.done {
+                // Skipped after EOF or a failure: `reading` would grow for the rest of the download.
+                let more = self.take_pending(incoming);
 
-    /// Feed whatever compressed bytes are available to the decoder, writing
-    /// entries to disk, until it is out of input (yield) or in a terminal
-    /// state (EOF / error — finish).
-    ///
-    /// # Safety
-    /// `this` must point to the live stream that `init()` boxed. Runs on a
-    /// worker thread; the HTTP thread may concurrently call `on_chunk()`
-    /// touching the mutex-guarded producer fields, so this never holds a
-    /// `&mut TarballStream` across those accesses. May free `*this` (via
-    /// `finish`) — caller must not touch `this` after return.
-    unsafe fn drain(this: *mut Self) {
-        Output::Source::configure_thread();
+                if let Err(err) = self.step(incoming, tarball) {
+                    // A transport error is the failure; truncated input is just its symptom.
+                    let http_err = incoming.lock().http_err;
+                    self.fail = Some(match (err, http_err) {
+                        (crate::Error::Fail, Some(http_err)) => http_err,
+                        (err, _) => err,
+                    });
+                    self.extraction.out = None;
+                }
 
-        // SAFETY: see fn-level # Safety — `this` is live; raw-ptr field
-        // projection only. The HTTP thread touches mutex-guarded producer
-        // fields concurrently; everything else is drain-local. `finish` may
-        // free `*this`; each `return` after it touches nothing.
-        unsafe {
-            loop {
-                if (*this).fail.is_none() && !(*this).extraction.done {
-                    // Only pull bytes into `reading` while the decoder is still
-                    // going to consume them. After EOF/failure `step()` is
-                    // never called again, so appending here would let
-                    // `reading` grow by one HTTP chunk per wakeup for the
-                    // remainder of the download.
-                    let more = Self::take_pending(this);
-
-                    if let Err(err) = Self::step(this) {
-                        // If the body was cut short by a transport error,
-                        // that is the failure; the decoder's complaint about
-                        // the truncated input is just its symptom.
-                        let http_err = (*this).incoming.lock().http_err;
-                        (*this).fail = Some(match (err, http_err) {
-                            (crate::Error::Fail, Some(http_err)) => http_err,
-                            (err, _) => err,
-                        });
-                        (*this).extraction.out = None;
-                    }
-
-                    if (*this).fail.is_none() && !(*this).extraction.done {
-                        if more {
-                            continue;
-                        }
-                        // The decoder consumed everything we had. Yield the
-                        // worker until the HTTP thread delivers the next
-                        // chunk.
-                        let mut incoming = (*this).incoming.lock();
-                        if incoming.pending.is_empty() && !incoming.closed {
-                            incoming.draining = false;
-                            return;
-                        }
+                if self.fail.is_none() && !self.extraction.done {
+                    if more {
                         continue;
                     }
-                }
-
-                // Terminal: archive finished or extraction failed. The decoder
-                // will not be called again, so `reading` is dead — drop it
-                // now rather than carrying its capacity until `finish()`.
-                // `reading` is drain-local, so this needs no lock.
-                (*this).reading = Vec::new();
-                (*this).read_pos = 0;
-
-                let mut incoming = (*this).incoming.lock();
-                // Hash any bytes that arrived after the decoder hit
-                // end-of-archive so the integrity digest covers the full
-                // response (tar zero-padding, gzip footer). Skip this once
-                // an error is recorded — the digest won't be checked anyway.
-                if (*this).fail.is_none() && !incoming.pending.is_empty() {
-                    (*this).hasher.update(&incoming.pending);
-                }
-                // After EOF/failure we stop feeding the decoder but must keep
-                // consuming (and discarding) chunks until the HTTP thread
-                // closes the stream; freeing ourselves earlier would let the
-                // next `notify` dereference a dead pointer.
-                incoming.pending.clear();
-                let closed = incoming.closed;
-                drop(incoming);
-                if closed {
-                    Self::finish(this);
-                    // `this` is freed; nothing below may touch it.
-                    return;
-                }
-
-                // Archive is done (or failed) but the HTTP response has not
-                // finished yet. Yield; the next `on_chunk` will reschedule us
-                // to discard the new bytes and eventually observe `closed`.
-                let mut incoming = (*this).incoming.lock();
-                if incoming.pending.is_empty() && !incoming.closed {
-                    incoming.draining = false;
-                    return;
+                    // Yield the worker until the HTTP thread delivers the next chunk.
+                    return None;
                 }
             }
-        } // unsafe
+
+            // The archive is finished or has failed: the decoder will not be called again.
+            self.reading = Vec::new();
+            self.read_pos = 0;
+
+            let mut incoming = incoming.lock();
+            // The integrity digest covers the full response (tar zero-padding, gzip footer).
+            if self.fail.is_none() && !incoming.pending.is_empty() {
+                self.hasher.update(&incoming.pending);
+            }
+            self.bytes_received += incoming.pending.len();
+            // Chunks are discarded until the HTTP thread closes the stream.
+            incoming.pending.clear();
+            return incoming.closed.take();
+        }
     }
 
     /// Move any bytes still sitting in `pending` into `reading` for `step()`.
     /// Returns true if new bytes were added or the stream is now closed.
-    ///
-    /// # Safety
-    /// `this` must be live. The HTTP thread may be inside `on_chunk()`, so
-    /// this must NOT materialise `&mut TarballStream` — all
-    /// access is via raw-ptr field projection. Drain-side fields (`reading`/
-    /// `read_pos`/`hasher`) are owned by the single active drain task.
-    unsafe fn take_pending(this: *mut Self) -> bool {
-        // SAFETY: see fn-level # Safety — raw-ptr field projection only.
-        unsafe {
-            let mut incoming = (*this).incoming.lock();
+    fn take_pending(&mut self, incoming: &Guarded<Incoming>) -> bool {
+        let mut incoming = incoming.lock();
 
-            if incoming.pending.is_empty() {
-                return incoming.closed;
-            }
+        if incoming.pending.is_empty() {
+            return incoming.closed.is_some();
+        }
 
-            // Hash before the decoder sees the bytes so integrity covers exactly
-            // what came off the socket.
-            (*this).hasher.update(&incoming.pending);
+        // Integrity covers exactly what came off the socket.
+        self.hasher.update(&incoming.pending);
+        self.bytes_received += incoming.pending.len();
 
-            if (*this).reading.len() == (*this).read_pos {
-                // Previous buffer fully consumed — swap so the HTTP thread can
-                // reuse its capacity without reallocating.
-                (*this).reading.clear();
-                core::mem::swap(&mut (*this).reading, &mut incoming.pending);
-                (*this).read_pos = 0;
-            } else {
-                // Keep the unconsumed tail in front of the new bytes.
-                let read_pos = (*this).read_pos;
-                (*this).reading.drain_front(read_pos);
-                (*this).read_pos = 0;
-                (*this).reading.extend_from_slice(&incoming.pending);
-                incoming.pending.clear();
-            }
-            true
-        } // unsafe
+        if self.reading.len() == self.read_pos {
+            // Fully consumed: swap, so the HTTP thread can reuse its capacity.
+            self.reading.clear();
+            core::mem::swap(&mut self.reading, &mut incoming.pending);
+            self.read_pos = 0;
+        } else {
+            // Keep the unconsumed tail in front of the new bytes.
+            let read_pos = self.read_pos;
+            self.reading.drain_front(read_pos);
+            self.read_pos = 0;
+            self.reading.extend_from_slice(&incoming.pending);
+            incoming.pending.clear();
+        }
+        true
     }
 
     /// Run the decoder until it needs more input or hits a terminal state.
-    ///
-    /// # Safety
-    /// `this` must be live, and the caller the one active drain task. The
-    /// HTTP thread may be inside `on_chunk()`.
-    unsafe fn step(this: *mut Self) -> crate::Result<()> {
-        // SAFETY: see fn-level # Safety. Everything but `incoming` is drain-local.
-        unsafe {
-            let incoming = (*this).incoming.lock();
-            // Nothing follows `reading` once the body has ended and all of it was taken.
-            let eof = incoming.closed && incoming.pending.is_empty();
-            drop(incoming);
+    fn step(
+        &mut self,
+        incoming: &Guarded<Incoming>,
+        tarball: &crate::ExtractTarball,
+    ) -> crate::Result<()> {
+        let incoming = incoming.lock();
+        // Nothing follows `reading` once the body has ended and all of it was taken.
+        let eof = incoming.closed.is_some() && incoming.pending.is_empty();
+        drop(incoming);
 
-            if (*this).decoder.is_none() {
-                let head: &[u8] = &(*this).reading;
-                if head.len() < 2 && !eof {
-                    // Telling gzip from tar takes two bytes.
-                    return Ok(());
-                }
-                // Plain tar is what a .tgz sent with `Content-Encoding: gzip` arrives as,
-                // because the HTTP client has already decompressed it.
-                let gzip = head.starts_with(&[0x1f, 0x8b]);
-                let dialect = if (*this).extraction.npm_mode {
-                    tar::Dialect::Npm
-                } else {
-                    tar::Dialect::General
-                };
-                (*this).decoder = Some(
-                    tar::Decoder::new(tar::Options::for_host(dialect), gzip)
-                        .map_err(|_| crate::Error::Alloc(bun_alloc::AllocError))?,
-                );
-            }
-            // References to single drain-local fields, never to the whole struct.
-            let extraction = &mut (*this).extraction;
-            if extraction.dest.is_none() {
-                extraction.open_destination()?;
-            }
-            let Some(decoder) = (*this).decoder.as_mut() else {
+        if self.decoder.is_none() {
+            let head: &[u8] = &self.reading;
+            if head.len() < 2 && !eof {
+                // Telling gzip from tar takes two bytes.
                 return Ok(());
+            }
+            // A .tgz sent with `Content-Encoding: gzip` arrives as plain tar.
+            let gzip = head.starts_with(&[0x1f, 0x8b]);
+            let dialect = if self.extraction.npm_mode {
+                tar::Dialect::Npm
+            } else {
+                tar::Dialect::General
             };
-            extraction.run(decoder, &(*this).reading, &mut (*this).read_pos, eof)
+            self.decoder = Some(
+                tar::Decoder::new(tar::Options::for_host(dialect), gzip)
+                    .map_err(|_| crate::Error::Alloc(bun_alloc::AllocError))?,
+            );
         }
+        let extraction = &mut self.extraction;
+        if extraction.dest.is_none() {
+            extraction.open_destination(tarball)?;
+        }
+        let Some(decoder) = self.decoder.as_mut() else {
+            return Ok(());
+        };
+        extraction.run(decoder, &self.reading, &mut self.read_pos, eof)
     }
 }
 
@@ -500,9 +413,7 @@ impl Extraction {
         }
     }
 
-    fn open_destination(&mut self) -> crate::Result<()> {
-        // BACKREF: `extract_task` is live until `finish()` publishes it.
-        let tarball = self.extract_task.tarball();
+    fn open_destination(&mut self, tarball: &crate::ExtractTarball) -> crate::Result<()> {
         let (_, basename) = tarball.name_and_basename();
         let truncated_basename = &basename[0..basename.len().min(32)];
         let tmpname_suffix: &[u8] =
@@ -627,99 +538,60 @@ impl Extraction {
 }
 
 impl TarballStream {
-    /// # Safety
-    /// `this` must point to the live stream that `init()` boxed. Frees `*this`
-    /// — caller must not touch it after return. Takes a raw pointer (not
-    /// `&mut self`) so no Rust reference dangles across the drop of the
-    /// `Box` in `network_task.tarball_stream`.
-    unsafe fn finish(this: *mut Self) {
-        // SAFETY: see fn-level # Safety — `this`/`task`/`network`
-        // are live raw pointers; this fn is the sole owner. After
-        // `tarball_stream.take()` is dropped nothing touches `this`.
-        unsafe {
-            // Fields are already raw pointers (see the struct-level note), so copying
-            // them out before the stream is dropped is just a pointer copy — no
-            // reborrow of `&mut Task` is ever materialised from a stored `&mut`.
-            let task: *mut Task = (*this).extraction.extract_task.as_mut_ptr();
-            let network: *mut NetworkTask = (*this).network_task;
+    fn finish(mut self: Box<Self>, mut network: Unique<NetworkTask>) {
+        let http_err = self.incoming.get_mut().http_err;
+        self.drain.extraction.out = None;
+        network.response_buffer = Default::default();
 
-            (*this).extraction.out = None;
-
-            // The HTTP thread has delivered the final `has_more=false` chunk
-            // (that's the only way `closed` gets set) and `notify()` does not
-            // touch `response_buffer` again after that hand-off, so we own it
-            // now. The main thread reads only `streaming_committed` when it
-            // later processes the NetworkTask, so freeing the buffer here is
-            // safe and matches the `defer buffer.deinit()` in the buffered
-            // `.extract` arm of `Task.callback`.
-            // SAFETY: see comment above; network_task is live until published below.
-            (*network).response_buffer = Default::default();
-
-            // SAFETY: `task` is live until pushed onto `resolve_tasks` below.
-            // `(*this).extraction.extract_task` is a raw `*mut Task` (not `&mut`), so this
-            // is the only writer — no aliasing with a stored reference.
-            // `populate_result` does not touch `(*this).extraction.extract_task`.
-            let Job::Extract {
-                tarball,
-                source,
-                data,
-            } = &mut (*task).job
-            else {
-                unreachable!("`create_extract_task_for_streaming` built it");
-            };
-            match (*this).populate_result(tarball, &(*task).log) {
-                Ok(extracted) => {
-                    *data = Some(extracted);
-                    (*task).err = None;
-                    (*task).status = TaskStatus::Success;
-                }
-                Err(err) => {
-                    (*task).err = Some(err);
-                    (*task).status = TaskStatus::Fail;
-                }
+        let task = &mut *self.extract_task;
+        let Job::Extract {
+            tarball,
+            source,
+            data,
+        } = &mut task.job
+        else {
+            unreachable!("`create_extract_task_for_streaming` built it");
+        };
+        match self
+            .drain
+            .populate_result(http_err, self.content_length, tarball, &task.log)
+        {
+            Ok(extracted) => {
+                *data = Some(extracted);
+                task.err = None;
+                task.status = TaskStatus::Success;
             }
-
-            if let Some(crate::Error::Http(err)) = (*task).err
-                && (*task).status != TaskStatus::Success
-            {
-                // The connection died before the body was complete: a failed
-                // download, not a failed extraction. Hand the NetworkTask back
-                // to `run_tasks` the way `notify()` does for one that failed
-                // before the body started, so it is retried/reported there. The
-                // extract Task stays with the NetworkTask for the next attempt.
-                (*network).response.fail = Some(err);
-                (*network).streaming_committed = false;
-                drop((*network).tarball_stream.take());
-                (INBOX.network_tasks).push(Unique::from_raw(network));
-                INBOX.wake();
-                return;
+            Err(err) => {
+                task.err = Some(err);
+                task.status = TaskStatus::Fail;
             }
+        }
 
-            // The `Box<TarballStream>` lives in `(*network).tarball_stream`
-            // (`generate_network_task_for_tarball` stores `Some(init(..))` there). Take
-            // it out via the Option and drop the Box — this both frees it and
-            // leaves `tarball_stream = None` so `HiveArray::put`'s
-            // `drop_in_place<NetworkTask>` (1e76047) does not double-free a
-            // dangling Box. Before 1e76047 the dangling `Some` was harmless
-            // (overwritten on next `get()`); now it use-after-frees.
-            debug_assert!(
-                (*network).tarball_stream.as_deref().map(std::ptr::from_ref)
-                    == Some(this.cast_const()),
-                "TarballStream::finish: network.tarball_stream != this",
-            );
-            drop((*network).tarball_stream.take());
-            *source = TarballSource::Network(Some(Unique::from_raw(network)));
-
-            // Publish last: once the task is on `resolve_tasks` the main
-            // thread may immediately recycle it *and* the NetworkTask it
-            // references, so nothing below this line may touch either.
-            (INBOX.resolve_tasks).push(Unique::from_raw(task));
-            INBOX.wake();
-        } // unsafe
+        // `{ self }` drops the other fields before the task is pushed to the main thread.
+        if let Some(crate::Error::Http(err)) = task.err {
+            // A failed download, not a failed extraction: `run_tasks` retries or reports it.
+            network.response.fail = Some(err);
+            network.streaming = Streaming::Failed({ self }.extract_task);
+            INBOX.network_tasks.push(network);
+        } else {
+            *source = TarballSource::Network(Some(network));
+            let task = { self }.extract_task;
+            INBOX.resolve_tasks.push(task);
+        }
+        INBOX.wake();
     }
 
+    pub(crate) fn reset_for_retry(&mut self) {
+        self.status_code = 0;
+        self.content_length = None;
+    }
+}
+
+impl DrainState {
     fn populate_result(
         &mut self,
+        http_err: Option<crate::Error>,
+        content_length: Option<usize>,
         tarball: &crate::ExtractTarball,
         log: &bun_ast::Log,
     ) -> Result<crate::ExtractData, crate::Error> {
@@ -750,7 +622,7 @@ impl TarballStream {
                         },
                         bun_fmt::EscapeControlChars(bstr::BStr::new(&self.extraction.fail_detail)),
                         self.extraction.bytes_consumed,
-                        self.content_length
+                        content_length
                             .as_ref()
                             .map_or(&"unknown" as &dyn core::fmt::Display, |n| n),
                     ),
@@ -761,7 +633,7 @@ impl TarballStream {
 
         if !tarball.skip_verify && tarball.integrity.tag.is_supported() {
             if !self.hasher.verify() {
-                if let Some(http_err) = self.incoming.get_mut().http_err {
+                if let Some(http_err) = http_err {
                     // The decoder found the end-of-archive marker but the
                     // body still ended early (gzip trailer, tar padding):
                     // the same failed download as above.
@@ -820,7 +692,7 @@ impl TarballStream {
             bun_core::pretty_errorln!(
                 "[{}] Streamed {} tarball → {} entries<r>",
                 bun_fmt::for_terminal(bstr::BStr::new(name)),
-                bun_fmt::size(self.incoming.get_mut().bytes_received, Default::default()),
+                bun_fmt::size(self.bytes_received, Default::default()),
                 self.extraction.entry_count,
             );
             Output::flush();
@@ -828,35 +700,28 @@ impl TarballStream {
 
         Ok(result)
     }
-
-    /// Prepare this stream for another HTTP attempt after a failed request
-    /// that never scheduled a drain.
-    pub(crate) fn reset_for_retry(&mut self) {
-        let incoming = self.incoming.get_mut();
-        incoming.pending.clear();
-        incoming.closed = false;
-        incoming.http_err = None;
-        incoming.bytes_received = 0;
-        self.status_code = 0;
-        self.content_length = None;
-    }
 }
 
-// Safe-fn: only ever invoked by `ThreadPool` via the `callback` fn-pointer
-// with the `*mut Task` we registered in `init()` (`drain_task.callback =
-// drain_callback`). The thread-pool contract — not the Rust caller —
-// guarantees `task` is live and points at `TarballStream.drain_task`, so the
-// preconditions of both unsafe ops below are discharged locally. Safe `fn`
-// coerces to the `unsafe fn(*mut Task)` field type.
 fn drain_callback(task: *mut thread_pool::Task) {
-    // SAFETY: thread-pool callback contract — `task` points to
-    // `TarballStream.drain_task`; recover the parent via offset_of.
-    let this: *mut TarballStream =
-        unsafe { bun_core::from_field_ptr!(TarballStream, drain_task, task) };
-    // SAFETY: the thread pool guarantees `task` is live for the duration of
-    // the callback, and only one drain runs at a time (see `draining` flag).
-    // `drain` may free `this`; nothing touches it after this call.
-    unsafe { TarballStream::drain(this) };
+    Output::Source::configure_thread();
+    let try_yield = |incoming: &mut GuardedLock<'_, Incoming, Mutex>| {
+        incoming.draining = !incoming.pending.is_empty() || incoming.closed.is_some();
+        !incoming.draining
+    };
+    // SAFETY: `Producer::write` set `draining` to schedule this task, and every borrow ends before it is cleared.
+    // After publishing `closed`, `Producer` accesses the stream only if it set `draining`.
+    unsafe {
+        let this = bun_core::from_field_ptr!(TarballStream, drain_task, task);
+        loop {
+            let tarball = (*this).extract_task.tarball();
+            if let Some(network) = (*this).drain.run(&(*this).incoming, tarball) {
+                return bun_core::heap::take(this).finish(network);
+            }
+            if Guarded::with_lock_raw(&raw const (*this).incoming, try_yield) {
+                return;
+            }
+        }
+    }
 }
 
 fn open_output_file(

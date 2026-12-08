@@ -320,7 +320,7 @@ pub(crate) enum SinkHandle {
     #[default]
     None,
     ServerResponse(crate::server::AnyRequestContext),
-    FetchRequestBody(bun_ptr::BackRef<fetch::FetchRequestBodySink, bun_ptr::Mut>),
+    FetchRequestBody(bun_ptr::BackRef<fetch::FetchRequestBodySink>),
     S3Upload(bun_ptr::BackRef<s3::multipart::NetworkSink>),
     FileSink(bun_ptr::BackRef<file_sink::FileSink>),
     HTMLRewriter(bun_ptr::BackRef<crate::api::html_rewriter::RewriterPipe>),
@@ -346,10 +346,9 @@ impl SinkHandle {
             SinkHandle::ServerResponse(any) => {
                 removable_body!(Serve, Abort, { any.write_chunk(data) })
             }
-            SinkHandle::FetchRequestBody(mut p) => removable_body!(Fetch, Abort, {
-                // SAFETY: live backref; ByteStream clears sink before free.
-                unsafe { p.get_mut() }.write(data).without_promise()
-            }),
+            SinkHandle::FetchRequestBody(p) => {
+                removable_body!(Fetch, Abort, { p.write(data).without_promise() })
+            }
             SinkHandle::S3Upload(p) => {
                 removable_body!(S3Client, Abort, { p.write(data).without_promise() })
             }
@@ -367,10 +366,9 @@ impl SinkHandle {
             SinkHandle::ServerResponse(any) => {
                 removable_body!(Serve, Abort, { any.end_chunk(err.as_ref()) })
             }
-            SinkHandle::FetchRequestBody(mut p) => removable_body!(Fetch, Abort, {
-                // SAFETY: live backref; ByteStream clears sink before free.
-                unsafe { p.get_mut() }.end_from_stream(err)
-            }),
+            SinkHandle::FetchRequestBody(p) => {
+                removable_body!(Fetch, Abort, { drop(p.end_from_stream(err)) })
+            }
             SinkHandle::S3Upload(p) => removable_body!(S3Client, Abort, {
                 if let Some(sink) = p.self_ref() {
                     sink.end_from_stream(err)

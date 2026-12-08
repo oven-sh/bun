@@ -696,7 +696,7 @@ Arguments, results, `capability` and `throws` are those of a function. The gener
 The struct, the _payload_, is stored **inside** the JS object, the _wrapper_, so the
 two have one lifetime and one allocation. It is dropped when the object is
 collected. `Drop` gets no capability, so it cannot touch the JS heap, and no Rust
-runs on the GC's threads, except [`estimated_size`](#memory).
+runs on the GC's threads, except [`estimated_size` and `memory_cost`](#memory).
 
 If a timer, another thread or a C library can still point at the struct after its JS object
 is collected, make the class [`refCounted`](#refcounted).
@@ -1046,7 +1046,8 @@ The GC counts the object. Two keys report the extra memory the struct owns. With
 
 A marking thread calls `estimated_size` while JavaScript runs. It reads only fields that do not
 change once the object is created, or atomics: if the size changes, keep it in an atomic field, like
-`Blob::m_memoryCost` in WebKit. `memory_cost` runs on the JS thread and can read anything.
+`Blob::m_memoryCost` in WebKit. `memory_cost` runs while JavaScript is paused, one call at a time, but not always on
+the JS thread. It cannot use thread-local state, such as the VM.
 
 When the size grows, the member that grew it calls `heap.report_extra_memory(this, grown)`, like
 `JSWebAssemblyMemory::growSuccessCallback` in WebKit. Objects that grow without saying so pile up once they are dropped.

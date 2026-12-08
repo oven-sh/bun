@@ -12,10 +12,9 @@ use bun_threading::Guarded;
 
 use crate::http_context::HTTPSocket;
 use crate::internal_state::RequestStage;
-use crate::thread_safe_stream_buffer::Callback;
 use crate::{
-    AsyncHTTP, Carrier, HTTPClient, HTTPRequestBody, HTTPThread, Headers, InFlightRequest, Method,
-    Protocol, Request, headers, signals,
+    AnyRequestOwner, AsyncHTTP, Carrier, HTTPClient, HTTPRequestBody, HTTPThread, Headers,
+    InFlightRequest, Method, Protocol, Request, headers, signals,
 };
 
 /// The first request, or the one that follows a redirect, before it is sent.
@@ -59,7 +58,6 @@ pub enum Event {
 pub struct RequestTrace {
     /// No other lock is taken while this one is held.
     state: Guarded<State>,
-    on_event: Callback,
     wants_sent_chunks: bool,
     wants_received_chunks: bool,
     ref_count: bun_ptr::ThreadSafeRefCount<RequestTrace>,
@@ -72,16 +70,9 @@ struct State {
 }
 
 impl RequestTrace {
-    /// The HTTP thread calls `on_event(context)` when there is something to [`pop`](Self::pop), up to the last result.
-    pub fn new<T>(
-        on_event: fn(*mut T),
-        context: *mut T,
-        wants_sent_chunks: bool,
-        wants_received_chunks: bool,
-    ) -> RefPtr<Self> {
+    pub fn new(wants_sent_chunks: bool, wants_received_chunks: bool) -> RefPtr<Self> {
         RefPtr::new(Self {
             state: Guarded::new(State::default()),
-            on_event: Callback::init(on_event, context),
             wants_sent_chunks,
             wants_received_chunks,
             ref_count: bun_ptr::ThreadSafeRefCount::init(),
@@ -116,16 +107,14 @@ pub(crate) struct Tracing {
     own_entries: Option<headers::EntryList>,
     own_len: usize,
     own_disable_keepalive: bool,
-    /// Backs `header_buf`. It starts with the caller's, so what points there stays valid.
-    buf: Vec<u8>,
     head: Vec<u8>,
     endpoints: Option<Arc<Endpoints>>,
 }
 
 impl Tracing {
-    fn emit(&self, event: Event) {
+    fn emit(&self, owner: &mut AnyRequestOwner, event: Event) {
         if self.trace.push(event) {
-            self.trace.on_event.call();
+            owner.on_trace();
         }
     }
 }
@@ -142,7 +131,6 @@ impl AsyncHTTP<'_> {
             own_entries: None,
             own_len: self.client.header_buf.len(),
             own_disable_keepalive: self.client.flags.disable_keepalive,
-            buf: Vec::new(),
             head: Vec::new(),
             endpoints: None,
         }));
@@ -176,9 +164,10 @@ impl InFlightRequest {
 
 impl HTTPClient<'_> {
     #[inline]
-    pub(crate) fn trace(&self, event: impl FnOnce(&Self) -> Event) {
+    pub(crate) fn trace(&mut self, event: impl FnOnce(&Self) -> Event) {
         if let Some(tracing) = &self.tracing {
-            tracing.emit(event(self));
+            let event = event(self);
+            tracing.emit(&mut self.owner, event);
         }
     }
 
@@ -208,9 +197,13 @@ impl HTTPClient<'_> {
     }
 
     #[inline]
-    pub(crate) fn trace_head(&mut self, request: &Request<'_>) {
-        if let Some(tracing) = &mut self.tracing {
-            tracing.head = text_of_head(request, self.flags.protocol);
+    pub(crate) fn trace_head(
+        tracing: &mut Option<Box<Tracing>>,
+        request: &Request<'_>,
+        protocol: Protocol,
+    ) {
+        if let Some(tracing) = tracing {
+            tracing.head = text_of_head(request, protocol);
         }
     }
 
@@ -229,12 +222,16 @@ impl HTTPClient<'_> {
     }
 
     #[inline]
-    pub(crate) fn trace_received_chunk(tracing: Option<&Tracing>, chunk: &[u8]) {
+    pub(crate) fn trace_received_chunk(
+        tracing: Option<&Tracing>,
+        owner: &mut AnyRequestOwner,
+        chunk: &[u8],
+    ) {
         if let Some(tracing) = tracing
             && tracing.trace.wants_received_chunks
             && !chunk.is_empty()
         {
-            tracing.emit(Event::BodyChunkReceived(chunk.into()));
+            tracing.emit(owner, Event::BodyChunkReceived(chunk.into()));
         }
     }
 
@@ -259,19 +256,22 @@ impl HTTPClient<'_> {
             && !core::mem::replace(&mut flags.traced_head, true)
         {
             let head = core::mem::take(&mut tracing.head);
-            tracing.emit(Event::HeadSent {
-                head,
-                protocol: self.flags.protocol,
-                endpoints: tracing.endpoints.clone(),
-            });
+            tracing.emit(
+                &mut self.owner,
+                Event::HeadSent {
+                    head,
+                    protocol: self.flags.protocol,
+                    endpoints: tracing.endpoints.clone(),
+                },
+            );
             if let HTTPRequestBody::Bytes(body @ [_, ..]) = self.state.original_request_body
                 && tracing.trace.wants_sent_chunks
             {
-                tracing.emit(Event::BodyChunkSent(body.into()));
+                tracing.emit(&mut self.owner, Event::BodyChunkSent(body.into()));
             }
         }
         if is_done && !core::mem::replace(&mut flags.traced_body, true) {
-            tracing.emit(Event::BodySent);
+            tracing.emit(&mut self.owner, Event::BodySent);
         }
     }
 
@@ -282,14 +282,14 @@ impl HTTPClient<'_> {
         let mut hop = Headers::default();
         bun_core::handle_oom(hop.entries.ensure_total_capacity(headers.entries.len()));
         hop.buf.reserve_exact(tracing.own_len + headers.buf.len());
-        (hop.buf).extend_from_slice(&self.header_buf[..tracing.own_len]);
+        // The original header bytes come first, so existing `StringPointer`s stay valid.
+        hop.buf
+            .extend_from_slice(&self.header_buf[..tracing.own_len]);
         for header in headers.iter() {
             hop.append(header.name(), header.value());
         }
         tracing.own_entries = Some(core::mem::replace(&mut self.header_entries, hop.entries));
-        tracing.buf = hop.buf;
-        // SAFETY: self-borrow. `buf` lives as long as `self`, and only this function replaces it, between two hops.
-        self.header_buf = unsafe { bun_ptr::detach_lifetime(&tracing.buf) };
+        self.header_buf = hop.buf.into();
     }
 
     fn hop(&self, body: &HTTPRequestBody<'_>) -> Hop {
@@ -311,15 +311,16 @@ impl HTTPClient<'_> {
             }
             _ => (true, self.compress.is_none().then_some(body.len() as u64)),
         };
-        let scheme: &[u8] = if self.url.is_https() {
+        let url = self.url.get();
+        let scheme: &[u8] = if url.is_https() {
             b"https://"
         } else {
             b"http://"
         };
         Hop {
-            method: self.method_name().into(),
-            origin: [scheme, self.url.host].concat(),
-            path: self.url.pathname.into(),
+            method: Self::method_name(self.method, &self.header_buf).into(),
+            origin: [scheme, url.host].concat(),
+            path: url.pathname.into(),
             headers,
             has_body,
             content_length,

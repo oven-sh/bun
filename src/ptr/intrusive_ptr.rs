@@ -27,7 +27,8 @@ unsafe impl<T> IntrusivePtr for Box<T> {
     }
 }
 
-/// As `&'static mut T`, but the value may be freed while a function that took this still runs.
+/// Like `&'static mut T`, but the value may be freed before a function that takes a `Unique` argument returns.
+#[repr(transparent)]
 pub struct Unique<T>(NonNull<T>, PhantomData<*mut T>);
 
 // SAFETY: as `&mut T`.
@@ -46,6 +47,10 @@ impl<T> Unique<T> {
 
     pub fn as_ptr(&self) -> *mut T {
         self.0.as_ptr()
+    }
+
+    pub fn reborrow(&mut self) -> UniqueMut<'_, T> {
+        UniqueMut(Self(self.0, PhantomData), PhantomData)
     }
 }
 
@@ -67,6 +72,29 @@ impl<T> core::ops::DerefMut for Unique<T> {
     fn deref_mut(&mut self) -> &mut T {
         // SAFETY: contract of `from_raw`.
         unsafe { self.0.as_mut() }
+    }
+}
+
+/// Like `&mut T`, but with the provenance of the whole allocation.
+#[repr(transparent)]
+pub struct UniqueMut<'a, T>(Unique<T>, PhantomData<&'a mut T>);
+
+impl<T> UniqueMut<'_, T> {
+    pub fn as_ptr(&self) -> *mut T {
+        self.0.as_ptr()
+    }
+}
+
+impl<T> core::ops::Deref for UniqueMut<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> core::ops::DerefMut for UniqueMut<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
     }
 }
 

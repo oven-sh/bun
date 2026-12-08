@@ -76,10 +76,10 @@ impl ClientContext {
     /// Find or open a connection to `port` on the host of `client` and queue `client` on it.
     pub(crate) fn connect(
         &mut self,
-        client: InFlightRequest,
+        mut client: InFlightRequest,
         port: u16,
     ) -> Result<(), (InFlightRequest, crate::Error)> {
-        let hostname = bun_url::strip_ipv6_brackets(client.url.hostname);
+        let hostname = bun_url::strip_ipv6_brackets(client.url.get().hostname);
         let reject = client.flags.reject_unauthorized;
         // Same gate as `HTTPThread::connect`: `rejectUnauthorized` alone stays on the default context.
         let tls_props = client
@@ -105,8 +105,6 @@ impl ClientContext {
             }
         }
 
-        client.trace(|_| crate::request_trace::Event::Connecting);
-
         // Owned NUL-terminated buffer: copy the bytes
         // verbatim (interior NUL allowed) then append a sentinel; lsquic reads
         // it as a C string so an interior NUL truncates on the C side. This is
@@ -116,6 +114,8 @@ impl ClientContext {
         let mut host_buf = hostname.to_vec();
         host_buf.push(0);
         let host_z = std::ffi::CStr::from_bytes_until_nul(&host_buf).expect("nul appended above");
+        let hostname = &host_buf[..host_buf.len() - 1];
+        client.trace(|_| crate::request_trace::Event::Connecting);
         let ssl_ctx = tls_props
             .as_ref()
             .map(|tls| crate::http_thread().quic_ssl_ctx(tls))

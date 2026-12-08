@@ -1026,12 +1026,11 @@ impl<const SSL: bool> HTTPContext<SSL> {
         Self::put_request(Self::ext_slot(&socket).expect("connecting"), client);
     }
 
-    /// Connects to `client.connected_url.hostname`.
+    /// Connects to `client.connected_url().hostname`.
     pub(crate) fn connect(&mut self, mut client: InFlightRequest, port: u16) {
-        let hostname = client.connected_url.hostname;
-
         if SSL {
             if client.can_offer_h2() {
+                let hostname = client.connected_url().hostname;
                 let cfg = SSLConfig::raw_ptr(client.tls_props.as_ref());
                 // Listed sessions are kept alive by the registry's ref. The
                 // scan only reads; `adopt` runs after the iteration is over
@@ -1053,6 +1052,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
                         Err(refused) => client = refused,
                     }
                 }
+                let hostname = client.connected_url().hostname;
                 let cfg_nn = cfg.and_then(|p| NonNull::new(p.cast_mut()));
                 for pc in &mut self.pending_h2_connects {
                     // Same guard as the active-session loop above, applied to
@@ -1069,18 +1069,9 @@ impl<const SSL: bool> HTTPContext<SSL> {
 
         client.flags.reused_socket_verification = PeerVerification::None;
         if client.is_keep_alive_possible() {
-            let want_tunnel = client.http_proxy.is_some() && client.url.is_https();
-            // CONNECT TCP target (writeProxyConnect line 346).
-            let target_hostname: &[u8] = if want_tunnel {
-                client.url.hostname
-            } else {
-                b""
-            };
-            let target_port: u16 = if want_tunnel {
-                client.url.get_port_auto()
-            } else {
-                0
-            };
+            let url = client.url.get();
+            let want_tunnel = client.http_proxy().is_some() && url.is_https();
+            let target_port: u16 = if want_tunnel { url.get_port_auto() } else { 0 };
             let proxy_auth_hash: u64 = if want_tunnel {
                 client.proxy_auth_hash()
             } else {
@@ -1089,11 +1080,16 @@ impl<const SSL: bool> HTTPContext<SSL> {
             while let Some(mut found) = self.existing_socket(
                 client.socket_verification(),
                 client.target_verification(),
-                hostname,
+                client.connected_url().hostname,
                 port,
                 client.tls_props.as_deref(),
                 want_tunnel,
-                target_hostname,
+                // CONNECT TCP target (writeProxyConnect line 346).
+                if want_tunnel {
+                    client.url.get().hostname
+                } else {
+                    b""
+                },
                 target_port,
                 proxy_auth_hash,
                 if SSL {
@@ -1138,6 +1134,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
         }
 
         bun_removable_features::call_removable!(HttpClient, Abort, need_socket_handlers);
+        let hostname = client.connected_url().hostname;
         let target = uws::ConnectTarget::Host(hostname, port as c_int, None);
         let connected = Self::open(&self.group, self.secure.as_deref(), target);
         if SSL {
@@ -1210,7 +1207,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
         }
     }
 
-    /// The last ref is gone. A request gives its ref up in its result
+    /// The last ref is gone. A request gives its ref up just before its result
     /// callback, which runs inside callbacks of this context's own sockets,
     /// and uSockets reads `s->group` (the `group` field here) again when such
     /// a callback returns. So the HTTP thread frees the context between two

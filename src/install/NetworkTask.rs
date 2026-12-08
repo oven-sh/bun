@@ -1,17 +1,17 @@
 use core::mem::ManuallyDrop;
-use core::ptr::{self, NonNull};
-use core::sync::atomic::Ordering;
 
 use crate::bun_fs::{FileSystem, FilenameStore};
+use crate::tarball_stream;
 use bun_collections::HashMap;
 use bun_core::fmt::{quote, redacted_npm_url};
 use bun_core::{self, MutableString, strings};
 use bun_http::{
-    self as http, AsyncHTTP, HTTPClientResult, HTTPClientResultCallback, HTTPVerboseLevel,
-    HeaderBuilder, async_http::Options as AsyncHTTPOptions,
+    self as http, AsyncHTTP, HTTPClientResult, HTTPVerboseLevel, HeaderBuilder,
+    async_http::Options as AsyncHTTPOptions,
 };
-use bun_ptr::Unique;
-use bun_url::{PercentEncoding, URL};
+use bun_ptr::{Unique, UniqueMut};
+use bun_url::{ParsedURL, PercentEncoding, URL};
+use std::borrow::Cow;
 use std::io::Write as _;
 
 use crate::extract_tarball;
@@ -36,45 +36,33 @@ pub(crate) fn stored_string(bytes: &[u8]) -> strings::StringOrTinyString {
 }
 
 pub struct NetworkTask {
-    // Self-referential: borrows `url_buf` / `header_buf` owned by
-    // sibling fields, so the lifetime is erased to `'static`.
     /// `None` while the HTTP thread has it.
     pub(crate) http: Option<Box<AsyncHTTP<'static>>>,
     pub(crate) response: HTTPClientResult<'static>,
     pub(crate) task_id: crate::package_manager_task::Id,
-    // Owned in both `for_manifest` (toOwnedSlice) and `for_tarball`. Aliasing
-    // `tarball.url` in the latter would be a self-reference
-    // into `callback`; owning avoids that at the cost of one copy per tarball download.
-    pub(crate) url_buf: Box<[u8]>,
-    pub(crate) header_buf: Box<[u8]>,
     pub(crate) retried: u16,
     pub(crate) response_buffer: MutableString,
     pub(crate) callback: Callback,
     pub(crate) next: bun_threading::Link<NetworkTask>,
 
-    /// Producer/consumer buffer that feeds tarball bytes from the HTTP thread
-    /// to a worker that extracts them. `None` when streaming extraction is
-    /// disabled or this task is not a tarball download.
-    pub(crate) tarball_stream: Option<Box<TarballStream>>,
-    /// Extract `Task` pre-created on the main thread so the HTTP thread can
-    /// schedule it on the worker pool as soon as the first body chunk arrives.
-    /// A slot of `PreallocatedTaskStore`, which `discard_unused_streaming_state` returns.
-    pub(crate) streaming_extract_task: *mut Task,
-    /// Set by the HTTP thread the first time it commits this request to
-    /// the streaming path. Once true, `notify` never pushes this task to
-    /// `INBOX.network_tasks` — the extract Task published by
-    /// `TarballStream.finish()` owns the NetworkTask's lifetime instead
-    /// (its `resolve_tasks` handler returns it to the pool). Also read by
-    /// the main-thread fallback / retry paths in `run_tasks` to assert
-    /// the stream was never started.
-    pub(crate) streaming_committed: bool,
-    /// Backing store for the streaming signal the HTTP client polls.
-    pub(crate) signal_store: http::signals::Store,
+    pub(crate) streaming: Streaming,
+}
+
+/// Whether a worker extracts the tarball while the HTTP thread receives it.
+pub(crate) enum Streaming {
+    Off,
+    /// Created on the main thread with the extract `Task`, whose pool is not thread-safe.
+    Ready(Box<TarballStream>),
+    /// `Producer::close` moves this task into the stream with the last chunk.
+    Committed(tarball_stream::Producer),
+    /// The connection failed mid-body. The extract `Task` waits for the next attempt.
+    Failed(Unique<Task>),
 }
 
 bun_core::intrusive_field!(NetworkTask, next: bun_threading::Link<Self>);
 
-// SAFETY: the raw pointers lead to this task and to its extract task, which nothing uses without it.
+// SAFETY: a stream's hasher and decoder have no thread affinity. `Producer` accesses `incoming` under its lock, and
+// `drain_task` only after setting `draining`.
 unsafe impl Send for NetworkTask {}
 
 /// What the response is for. A git clone or checkout is never a network task.
@@ -132,144 +120,46 @@ pub(crate) type DedupeMap = HashMap<
     bun_collections::IdentityContext<crate::package_manager_task::Id>,
 >;
 
-impl NetworkTask {
-    fn notify(
-        this: *mut NetworkTask,
-        finished: Option<http::FinishedRequest>,
+impl http::RequestOwner for NetworkTask {
+    /// Only called for a tarball request with response streaming enabled.
+    fn on_progress(mut self: UniqueMut<'_, Self>, mut result: HTTPClientResult<'_>) {
+        let this = &mut *self;
+        this.store_streamed_metadata(&mut result);
+        let chunk = result.body_bytes();
+        if chunk.is_empty() {
+            return;
+        }
+        this.streaming = match core::mem::replace(&mut this.streaming, Streaming::Off) {
+            Streaming::Committed(producer) => {
+                producer.push(chunk);
+                Streaming::Committed(producer)
+            }
+            Streaming::Ready(stream) if stream.should_stream(&result) => {
+                Streaming::Committed(stream.commit(chunk))
+            }
+            // The retry and error-reporting code in `run_tasks` reads `response_buffer`.
+            other => {
+                this.response_buffer.list.extend_from_slice(chunk);
+                other
+            }
+        };
+    }
+
+    fn on_finish(
+        mut self: Unique<Self>,
+        request: http::FinishedRequest,
         mut result: HTTPClientResult<'_>,
     ) {
-        // `this` is the NetworkTask erased into the callback ctx in
-        // `get_completion_callback`; the HTTP thread is the sole writer for
-        // this call. It stays a raw receiver: both exits below (`on_chunk(..,
-        // true, ..)` and the queue push) hand `this` to another thread, so no
-        // `&mut NetworkTask` may outlive them and every pointer handed off is
-        // derived from the raw `this`.
-        if finished.is_some() {
-            // SAFETY: `this` is live; the HTTP thread is its sole writer here.
-            unsafe { (*this).http = finished };
-        }
-        // SAFETY: `this` is live (see above). `on_chunk` takes `*mut Self`
-        // (freely-aliasing) because a worker may be inside `drain()`
-        // concurrently, so `stream` is a raw pointer, never `&mut TarballStream`.
-        // SAFETY: `this` is live and non-null (raw receiver from the completion callback).
-        let stream =
-            unsafe { (*this).tarball_stream.as_deref_mut() }.map(ptr::from_mut::<TarballStream>);
-        if let Some(stream) = stream {
-            // Runs on the HTTP thread. With response-body streaming enabled,
-            // `notify` is called once per body chunk (has_more=true) and once
-            // more at the end (has_more=false). `result.body` borrows the
-            // HTTP client's scratch buffer and is cleared after this callback
-            // returns, so we must consume it before returning.
-
-            // `metadata` is only populated on the first callback that
-            // carries response headers. Cache the status code so both the
-            // main thread and later chunk callbacks can see it.
-            if let Some(m) = result.metadata.take() {
-                // SAFETY: `stream` is the live heap-allocated `TarballStream`.
-                unsafe {
-                    (*stream).status_code = m.status_code();
-                    if let http::BodySize::ContentLength(len) = result.body_size {
-                        (*stream).content_length = Some(len);
-                    }
-                }
-                // New attempt's headers arrived — drop any bytes buffered from
-                // a prior failed attempt (pre-refactor `HTTPClient::start()`
-                // did this via `body_out_str.reset()`).
-                // SAFETY: `this` is live; the HTTP thread is its sole writer here.
-                unsafe {
-                    (*this).response.metadata = Some(m);
-                    (*this).response_buffer.reset();
-                }
+        self.http = Some(request);
+        self.store_streamed_metadata(&mut result);
+        match core::mem::replace(&mut self.streaming, Streaming::Off) {
+            Streaming::Committed(producer) => {
+                let err = result.fail.map(crate::Error::from);
+                return producer.close(result.body_bytes(), err, self);
             }
-
-            let chunk = result.body_bytes();
-
-            // Only commit to streaming extraction once we've seen a 2xx
-            // status *and* the tarball is large enough to be worth the
-            // overhead. For small bodies, or any 4xx/5xx / transport error,
-            // fall back to the buffered path so the existing retry and
-            // error-reporting code in `run_tasks` keeps working.
-            // SAFETY: raw-ptr field reads on the live `stream`/`this`.
-            let status_code = unsafe { (*stream).status_code };
-            let ok_status = status_code >= 200 && status_code <= 299;
-            let big_enough = match result.body_size {
-                http::BodySize::ContentLength(len) => len >= TarballStream::min_size(),
-                // No Content-Length (chunked encoding): we can't know up
-                // front, so stream — it avoids an unbounded buffer.
-                _ => true,
-            };
-            // SAFETY: `this` is live; the HTTP thread is its sole writer here.
-            let committed = unsafe { (*this).streaming_committed };
-
-            if committed || (ok_status && big_enough && result.fail.is_none()) {
-                if result.has_more {
-                    if !chunk.is_empty() {
-                        // The drain task is scheduled by `on_chunk`
-                        // (guarded by its own `draining` flag) so it
-                        // runs at most once at a time, releases the
-                        // worker on ARCHIVE_RETRY, and is re-enqueued by
-                        // the next chunk. Pending-task accounting stays
-                        // balanced: `TarballStream.finish()` publishes
-                        // exactly one of the extract Task (to
-                        // `resolve_tasks`) or, when the connection failed
-                        // mid-body, this NetworkTask (to
-                        // `network_tasks`).
-                        // SAFETY: `this` is live; the HTTP thread is its sole writer here.
-                        unsafe { (*this).streaming_committed = true };
-                        // SAFETY: `stream` is the live heap-allocated
-                        // `TarballStream` owned by this task.
-                        unsafe { TarballStream::on_chunk(stream, chunk, false, None) };
-                    }
-                    return;
-                }
-
-                // Final callback. If we've already started streaming, hand
-                // over the last bytes and close; the drain task will run
-                // once more, finish up and push to `resolve_tasks`. If not
-                // (whole body arrived in one go, or too small), fall through
-                // so the buffered extractor handles it.
-                if committed {
-                    // SAFETY: see the `on_chunk` call above — `stream` is
-                    // live and `on_chunk` takes `*mut Self` per its
-                    // freely-aliasing contract.
-                    unsafe {
-                        TarballStream::on_chunk(
-                            stream,
-                            chunk,
-                            true,
-                            result.fail.map(crate::Error::from),
-                        )
-                    };
-                    // Do NOT touch `this` — or anything it owns — after
-                    // this point: `on_chunk(…, true, …)` sets `closed` and
-                    // schedules a drain that may reach `finish()` on a
-                    // worker thread before we return here. `finish()`
-                    // frees `response_buffer`, publishes the extract Task
-                    // to `resolve_tasks`, and the main thread's processing
-                    // of that Task returns this NetworkTask to
-                    // `preallocated_network_tasks` (poisoning it under
-                    // ASAN). The NetworkTask is therefore *not* pushed to
-                    // `network_tasks` here; the extract Task
-                    // owns its lifetime from now on.
-                    return;
-                }
-            } else if result.has_more {
-                // Non-2xx response (or too small to stream) still
-                // delivering its body: accumulate in `response_buffer` so
-                // the main thread can inspect it. Do not enqueue until the
-                // stream ends.
-                // SAFETY: `this` is live; the HTTP thread is its sole writer here.
-                unsafe { (*this).response_buffer.list.extend_from_slice(chunk) };
-                return;
-            }
-            // Fall through to the normal completion path for anything that
-            // did not commit: the buffered extractor / retry logic in
-            // `run_tasks` handles it exactly as it would without
-            // streaming support.
+            // Not streamed: fall through to the buffered path.
+            other => self.streaming = other,
         }
-
-        // SAFETY: the request is over, and no stream was started.
-        let mut this = unsafe { Unique::from_raw(this) };
 
         // Stash this callback's body bytes into our own accumulation buffer
         // before `without_borrowed_body` drops `result.body`. Covers the
@@ -279,17 +169,34 @@ impl NetworkTask {
             // clear stale bytes from a prior retry. The streaming fall-through
             // already `.take()`d metadata and reset above, so this is a no-op
             // there and accumulated chunks are preserved.
-            this.response_buffer.reset();
+            self.response_buffer.reset();
         }
-        result.body_into(&mut this.response_buffer.list);
+        result.body_into(&mut self.response_buffer.list);
 
         // The final `result` lacks the metadata of an earlier streaming callback.
         if result.metadata.is_none() {
-            result.metadata = this.response.metadata.take();
+            result.metadata = self.response.metadata.take();
         }
-        this.response = result.without_borrowed_body();
-        INBOX.network_tasks.push(this);
+        self.response = result.without_borrowed_body();
+        INBOX.network_tasks.push(self);
         INBOX.wake();
+    }
+}
+
+impl NetworkTask {
+    /// `metadata` is only populated on the first callback that carries response headers.
+    fn store_streamed_metadata(&mut self, result: &mut HTTPClientResult<'_>) {
+        if let Streaming::Ready(stream) = &mut self.streaming
+            && let Some(m) = result.metadata.take()
+        {
+            stream.status_code = m.status_code();
+            if let http::BodySize::ContentLength(len) = result.body_size {
+                stream.content_length = Some(len);
+            }
+            // New attempt's headers arrived — drop any bytes buffered from a prior failed attempt.
+            self.response.metadata = Some(m);
+            self.response_buffer.reset();
+        }
     }
 }
 
@@ -441,11 +348,6 @@ impl NetworkTask {
         else {
             unreachable!("not a manifest task")
         };
-        // The finished request's client borrows these until the assignment below drops it.
-        let _borrowed = (
-            core::mem::take(&mut self.url_buf),
-            core::mem::take(&mut self.header_buf),
-        );
         let request = self.manifest_request(
             pm,
             name.slice(),
@@ -469,7 +371,7 @@ impl NetworkTask {
     ) -> Result<Box<AsyncHTTP<'static>>, ForManifestError> {
         let log = pm.log;
 
-        self.url_buf = 'blk: {
+        let url = 'blk: {
             // Not all registries support scoped package names when fetching the manifest.
             // registry.npmjs.org supports both "@storybook%2Faddons" and "@storybook/addons"
             // Other registries like AWS codeartifact only support the former.
@@ -522,7 +424,7 @@ impl NetworkTask {
             }
 
             // This actually duplicates the string! The WTF managed one above drops at scope exit.
-            let url_bytes = tmp.to_owned_slice().into_boxed_slice();
+            let url_bytes = tmp.to_owned_slice();
 
             if !(tmp.starts_with_ascii(b"https://") || tmp.starts_with_ascii(b"http://")) {
                 add_error_or_warning(
@@ -536,8 +438,9 @@ impl NetworkTask {
                 return Err(ForManifestError::InvalidURL);
             }
 
+            let url = ParsedURL::parse(url_bytes);
             {
-                let joined = URL::parse(&url_bytes);
+                let joined = url.get();
                 // The base the join used, so that ".." cannot escape a slash-less registry path.
                 let registry = URL::parse(base);
                 let registry_dir_end =
@@ -554,7 +457,7 @@ impl NetworkTask {
                         format_args!(
                             "invalid package name {}: manifest URL {} is not on registry {}",
                             quote(name),
-                            quote(&redacted_url(&url_bytes)),
+                            quote(&redacted_url(joined.href)),
                             quote(&redacted_url(scope.url.href())),
                         ),
                     );
@@ -562,7 +465,7 @@ impl NetworkTask {
                 }
             }
 
-            break 'blk url_bytes;
+            break 'blk url;
         };
 
         let mut last_modified: &[u8] = b"";
@@ -574,7 +477,7 @@ impl NetworkTask {
             }
         }
 
-        let authorization = scope.authorization_parts(&URL::parse(&self.url_buf));
+        let authorization = scope.authorization_parts(url.get());
 
         let mut header_builder = HeaderBuilder::default();
 
@@ -586,7 +489,8 @@ impl NetworkTask {
             header_builder.count("If-Modified-Since", last_modified);
         }
 
-        let headers_buf: &'static [u8] = if header_builder.header_count > 0 {
+        let mut if_modified_since = http::headers::api::StringPointer::default();
+        let headers_buf: Cow<'static, [u8]> = if header_builder.header_count > 0 {
             let accept_header = if needs_extended {
                 ACCEPT_HEADER_VALUE_EXTENDED
             } else {
@@ -609,19 +513,13 @@ impl NetworkTask {
 
             header_builder.append("Accept", accept_header);
 
-            let last_modified_start = header_builder.content.len;
             if trailing_last_modified {
+                if_modified_since.offset = header_builder.content.len as u32;
+                if_modified_since.length = last_modified.len() as u32;
                 let _ = header_builder.content.append(last_modified);
             }
             debug_assert_eq!(header_builder.content.len, header_builder.content.cap);
-            self.header_buf = header_builder.content.move_to_slice();
-            if trailing_last_modified {
-                // SAFETY: `self.header_buf` outlives the request; it is freed when the slot returns to the pool.
-                last_modified =
-                    unsafe { bun_ptr::detach_lifetime(&self.header_buf[last_modified_start..]) };
-            }
-            // SAFETY: same invariant as `last_modified` above.
-            unsafe { bun_ptr::detach_lifetime(&*self.header_buf) }
+            header_builder.content.move_to_slice().into_vec().into()
         } else {
             let header_buf: &'static str = if needs_extended {
                 EXTENDED_HEADERS_BUF
@@ -639,26 +537,19 @@ impl NetworkTask {
                 },
             })?;
             header_builder.header_count = 1;
-            self.header_buf = Box::default();
-            header_buf.as_bytes()
+            header_buf.as_bytes().into()
         };
 
         self.response_buffer = MutableString::init(0)?;
 
-        // SAFETY: `self.url_buf` outlives the request, same as `header_buf` above (see `s3/simple_request.rs`).
-        let url = URL::parse(unsafe { bun_ptr::detach_lifetime(&self.url_buf) });
-        let http_proxy = pm.http_proxy(&url);
-        let completion_callback = self.get_completion_callback();
         let mut request = AsyncHTTP::init(
             http::Method::GET,
             url,
             header_builder.entries,
             headers_buf,
             b"",
-            completion_callback,
             http::FetchRedirect::Follow,
             AsyncHTTPOptions {
-                http_proxy,
                 proxy_settings: pm.proxy_settings(),
                 idle_timeout_seconds: pm.idle_timeout_seconds(),
                 ..Default::default()
@@ -685,20 +576,22 @@ impl NetworkTask {
                 .unwrap_or(false)
         {
             request.client.flags.force_last_modified = true;
-            // SAFETY: `last_modified` points into `self.header_buf` or into the manifest `string_buf` cloned into `self.callback`; both outlive the request.
-            request.client.if_modified_since = unsafe { bun_ptr::detach_lifetime(last_modified) };
+            // Empty without an ETag: the client then reads the `If-Modified-Since` header.
+            request.client.if_modified_since = if_modified_since;
         }
 
         Ok(request)
     }
 
-    fn get_completion_callback(&mut self) -> HTTPClientResultCallback {
-        HTTPClientResultCallback::new::<NetworkTask>(self, Self::notify)
+    /// Empty while in flight.
+    pub(crate) fn url(&self) -> &[u8] {
+        self.http
+            .as_ref()
+            .map_or(b"", |request| request.original_url().href)
     }
 
-    /// The request's callback has the task from now on.
-    pub(crate) fn into_request(mut self: Unique<Self>) -> Box<AsyncHTTP<'static>> {
-        self.http.take().expect("not in flight")
+    pub(crate) fn into_request(mut self: Unique<Self>) -> http::ReadyRequest {
+        self.http.take().expect("not in flight").with_owner(self)
     }
 }
 
@@ -758,7 +651,7 @@ impl NetworkTask {
     ) -> Result<(), ForTarballError> {
         let tarball_url = tarball_.url.slice();
         let built_from_registry_url = tarball_url.is_empty();
-        self.url_buf = if built_from_registry_url {
+        let mut url_buf = if built_from_registry_url {
             // SAFETY: `value` is the `Npm` variant on this code path —
             // `for_tarball` is only reached for npm tarball downloads
             // (callers gate on `resolution.tag == .npm`).
@@ -770,8 +663,6 @@ impl NetworkTask {
                 pm.lockfile.buffers.string_bytes.as_slice(),
             )?)
         } else {
-            // Owning the copy (rather than aliasing `tarball.url`)
-            // avoids a self-reference into `callback` (see `url_buf` field doc).
             Box::<[u8]>::from(tarball_url)
         };
         self.callback = Callback::Extract(tarball_);
@@ -779,8 +670,8 @@ impl NetworkTask {
             unreachable!()
         };
 
-        if !(self.url_buf.starts_with(b"https://") || self.url_buf.starts_with(b"http://")) {
-            let redacted_tarball_url = redacted_url(&self.url_buf);
+        if !(url_buf.starts_with(b"https://") || url_buf.starts_with(b"http://")) {
+            let redacted_tarball_url = redacted_url(&url_buf);
             pm.log.add_error_fmt(
                 None,
                 bun_ast::Loc::EMPTY,
@@ -794,11 +685,11 @@ impl NetworkTask {
         }
 
         // Userinfo becomes a header and leaves the URL: `bun_url` keeps it in `origin`, which the redirect same-origin check compares.
-        let url_authorization: Option<Vec<u8>> = match split_url_userinfo(&self.url_buf) {
+        let url_authorization: Option<Vec<u8>> = match split_url_userinfo(&url_buf) {
             Some((userinfo, url_without_userinfo)) => {
                 let value =
                     (!userinfo.is_empty()).then(|| basic_authorization_from_userinfo(userinfo));
-                self.url_buf = url_without_userinfo;
+                url_buf = url_without_userinfo;
                 value
             }
             None => None,
@@ -806,21 +697,22 @@ impl NetworkTask {
 
         // One parse decides the authority, the wire path and the `.npmrc` key.
         let normalized = if built_from_registry_url {
-            npm::registry::is_normalized_tarball_url(&self.url_buf)
-        } else if let Some(normalized) = npm::registry::normalize_tarball_url(&self.url_buf) {
-            self.url_buf = normalized;
+            npm::registry::is_normalized_tarball_url(&url_buf)
+        } else if let Some(normalized) = npm::registry::normalize_tarball_url(&url_buf) {
+            url_buf = normalized;
             true
         } else {
             false
         };
 
+        let url = ParsedURL::parse(url_buf.into_vec());
         let credentials = match authorization {
             Authorization::NoAuthorization => None,
             Authorization::AllowAuthorization => {
-                let url = URL::parse(&self.url_buf);
+                let url = url.get();
                 pm.options
-                    .tarball_credentials(scope, &url, normalized)
-                    .and_then(|credentials| credentials.authorization_parts(&url))
+                    .tarball_credentials(scope, url, normalized)
+                    .and_then(|credentials| credentials.authorization_parts(url))
             }
         };
 
@@ -843,61 +735,20 @@ impl NetworkTask {
             (None, None) => {}
         }
         debug_assert_eq!(header_builder.content.len, header_builder.content.cap);
-        self.header_buf = header_builder.content.move_to_slice();
-        // SAFETY: `self.header_buf` outlives the request; it is freed when the slot returns to the pool.
-        let header_buf: &'static [u8] = unsafe { bun_ptr::detach_lifetime(&*self.header_buf) };
+        let header_buf = header_builder.content.move_to_slice().into_vec().into();
 
-        // SAFETY: lifetime extension — `url_buf` is a heap allocation owned by
-        // `*self`, which outlives the HTTP request. `AsyncHTTP::init` demands a
-        // `'static` borrow because the HTTP thread reads it concurrently. See
-        // the identical pattern in `for_manifest` above.
-        let url = URL::parse(unsafe { bun_ptr::detach_lifetime(&self.url_buf) });
-
-        let mut http_options = AsyncHTTPOptions {
-            http_proxy: pm.http_proxy(&url),
+        let http_options = AsyncHTTPOptions {
             proxy_settings: pm.proxy_settings(),
             idle_timeout_seconds: pm.idle_timeout_seconds(),
             ..Default::default()
         };
 
-        if extract_tarball::uses_streaming_extraction() {
-            // Tell the HTTP client to invoke `notify` for every body chunk
-            // instead of buffering the whole response. `notify` pushes each
-            // chunk into `tarball_stream`, which schedules a drain task on
-            // `THREAD_POOL`; the drain task runs the decoder until it is
-            // out of input, then returns so the
-            // worker can be reused for other install work. The next chunk
-            // reschedules it and the decoder — whose state lives on the heap
-            // — resumes exactly where it stopped.
-            //
-            // The stream itself is created by the caller (see
-            // `generateNetworkTaskForTarball`) because it needs the
-            // pre-allocated `Task` that carries the final result.
-            //
-            // Only wire up the one signal we need; `Signals.Store.to()`
-            // would also publish `aborted`/`cert_errors`/etc., which makes
-            // the HTTP client watch for an abort and changes
-            // keep-alive behaviour we don't want here.
-            self.signal_store = http::signals::Store::default();
-            self.signal_store
-                .response_body_streaming
-                .store(true, Ordering::Relaxed);
-            http_options.signals = Some(http::Signals {
-                response_body_streaming: Some(NonNull::from(
-                    &self.signal_store.response_body_streaming,
-                )),
-                ..Default::default()
-            });
-        }
-
-        let completion_callback = self.get_completion_callback();
         let request = self.http.insert(AsyncHTTP::init(
             http::Method::GET,
             url,
             header_builder.entries,
             header_buf,
             b"",
-            completion_callback,
             http::FetchRedirect::Follow,
             http_options,
         ));
@@ -905,6 +756,8 @@ impl NetworkTask {
         request.client.flags.redirect_credentials = http::RedirectCredentialsPolicy::HttpsUpgrade;
         // A manifest says what else has to be fetched, so a burst of tarballs must not hold it up.
         request.client.flags.yields_to_other_requests = true;
+        // `on_progress` pushes each body chunk into the `TarballStream`, which the caller creates.
+        request.client.is_streaming_response_body = extract_tarball::uses_streaming_extraction();
         if PackageManager::verbose_install() {
             request.client.verbose = HTTPVerboseLevel::Headers;
         }
@@ -916,37 +769,31 @@ impl NetworkTask {
     /// the request errored before a drain was scheduled. Called on the main
     /// thread from `run_tasks` when falling back to the buffered path.
     pub(crate) fn discard_unused_streaming_state(&mut self, manager: &mut PackageManager) {
-        debug_assert!(!self.streaming_committed);
-        if let Some(stream) = self.tarball_stream.take() {
-            drop(stream);
-        }
-        if !self.streaming_extract_task.is_null() {
-            // ARENA: returned to `preallocated_resolve_tasks` pool, not freed.
-            // SAFETY: `streaming_extract_task` was obtained from this same
-            // `preallocated_resolve_tasks` pool via `get_init()` and is not aliased
-            // (cleared immediately below); `put()` runs `Task::drop` on the
-            // slot — the Task was fully initialized via
-            // `enqueue::create_extract_task_for_streaming` so this is sound.
-            unsafe {
-                manager
-                    .preallocated_resolve_tasks
-                    .put(self.streaming_extract_task);
-            }
-            self.streaming_extract_task = ptr::null_mut();
-        }
+        let extract_task = match core::mem::replace(&mut self.streaming, Streaming::Off) {
+            Streaming::Ready(stream) => stream.extract_task,
+            Streaming::Failed(extract_task) => extract_task,
+            _ => return,
+        };
+        // SAFETY: an extract task is only allocated from this pool.
+        unsafe {
+            manager
+                .preallocated_resolve_tasks
+                .put(extract_task.into_raw())
+        };
     }
 
     /// Prepare this task for another HTTP attempt. A stream that never ran is
     /// reused; one consumed by a download that failed mid-body (released in
     /// `TarballStream::finish`) is replaced, keeping the same extract Task.
     pub(crate) fn reset_streaming_for_retry(&mut self) {
-        debug_assert!(!self.streaming_committed);
-        if let Some(stream) = self.tarball_stream.as_deref_mut() {
-            stream.reset_for_retry();
-        } else if !self.streaming_extract_task.is_null() {
-            let this: *mut NetworkTask = self;
-            self.tarball_stream = Some(TarballStream::init(self.streaming_extract_task, this));
-        }
+        self.streaming = match core::mem::replace(&mut self.streaming, Streaming::Off) {
+            Streaming::Ready(mut stream) => {
+                stream.reset_for_retry();
+                Streaming::Ready(stream)
+            }
+            Streaming::Failed(extract_task) => Streaming::Ready(TarballStream::init(extract_task)),
+            other => other,
+        };
         self.response = HTTPClientResult::default();
     }
 
@@ -965,14 +812,9 @@ impl NetworkTask {
             // Struct-default fields.
             addr_of_mut!((*slot).http).write(None);
             addr_of_mut!((*slot).response).write(HTTPClientResult::default());
-            addr_of_mut!((*slot).url_buf).write(Box::default());
-            addr_of_mut!((*slot).header_buf).write(Box::default());
             addr_of_mut!((*slot).retried).write(0);
             addr_of_mut!((*slot).next).write(bun_threading::Link::new());
-            addr_of_mut!((*slot).tarball_stream).write(None);
-            addr_of_mut!((*slot).streaming_extract_task).write(ptr::null_mut());
-            addr_of_mut!((*slot).streaming_committed).write(false);
-            addr_of_mut!((*slot).signal_store).write(http::signals::Store::default());
+            addr_of_mut!((*slot).streaming).write(Streaming::Off);
             // Caller-initialized fields: write drop-safe placeholders so the
             // plain `=` in `for_manifest`/`for_tarball` drops a valid value.
             addr_of_mut!((*slot).response_buffer).write(MutableString::init_empty());

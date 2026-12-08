@@ -565,7 +565,8 @@ private:
     WTF::Vector<String> m_converted;
 };
 
-enum class BodyPart : uint8_t { Whole, First };
+enum class BodyPart : uint8_t { Whole,
+    First };
 
 template<BodyPart part, bool isSSL>
 static bool tryWriteHeadAndBody(uWS::HttpResponse<isSSL>* response, std::string_view status, JSC::JSArray* pairs, uint32_t autoHeaderBits, uint32_t keepAliveTimeoutSecs, std::string_view body)

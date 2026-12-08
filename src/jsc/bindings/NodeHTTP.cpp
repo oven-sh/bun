@@ -11,6 +11,7 @@
 #include <JavaScriptCore/JSFunction.h>
 #include "JSFetchHeaders.h"
 #include "HTTPLatin1String.h"
+#include "_libusockets.h"
 #include <bun-uws/src/App.h>
 #include <bun-uws/src/Http3Response.h>
 #include <bun-uws/src/Http2Context.h>
@@ -221,7 +222,7 @@ static constexpr uWS::NodeHttpSocketHooks nodeHttpSocketHooks = {
     .onReadParsed = [](void* socketData) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onReadParsed(); },
     .onParseFailed = [](void* socketData) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->detachParserIfDue(); },
     .onUnheardRead = [](void* socketData) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onUnheardRead(); },
-    .onUpgradeBodyEnded = [](void* socketData) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onUpgradeBodyEnded(); },
+    .onUpgradeBodyEnded = [](void* socketData, const char* head, size_t headLength) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onUpgradeBodyEnded({ reinterpret_cast<const uint8_t*>(head), headLength }); },
     .onHandshake = [](void* socketData, int success, us_bun_verify_error_t verifyError) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onHandshake(success, verifyError); },
     .onPeerEnded = [](void* socketData) { return reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onPeerEnded(); },
     .halfCloseAfterDrain = [](void* socketData) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->halfCloseAfterDrain(); },
@@ -236,12 +237,12 @@ extern "C" void NodeHTTP_assignOnNodeJSCompat(bool is_ssl, void* uws_app)
     }
 }
 
-extern "C" void NodeHTTP_setUsingCustomExpectHandler(bool is_ssl, void* uws_app, bool value)
+extern "C" void NodeHTTP_setUsingCustomExpectHandler(const uws_any_app_t* app, bool value)
 {
-    if (is_ssl) {
-        reinterpret_cast<uWS::TemplatedApp<true>*>(uws_app)->setUsingCustomExpectHandler(value);
+    if (app->ssl) {
+        reinterpret_cast<uWS::TemplatedApp<true>*>(app->app)->setUsingCustomExpectHandler(value);
     } else {
-        reinterpret_cast<uWS::TemplatedApp<false>*>(uws_app)->setUsingCustomExpectHandler(value);
+        reinterpret_cast<uWS::TemplatedApp<false>*>(app->app)->setUsingCustomExpectHandler(value);
     }
 }
 

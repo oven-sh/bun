@@ -1,18 +1,20 @@
-use core::ffi::{c_char, c_int, c_void};
-use core::ptr::NonNull;
-use std::rc::Rc;
+use core::ffi::{c_int, c_void};
+use core::marker::PhantomData;
+use core::ptr::{self, NonNull};
 
 use bun_boringssl_sys::OwnedSslCtx;
-use bun_core::ZStr;
+use bun_core::CStrRef;
 use bun_http_types::Method::Method;
+use bun_ptr::AliasableBox;
 
 use crate::response::Response;
-use crate::web_socket::{WebSocketHandler, WebSocketUpgradeServer, WebSockets, on_upgrade};
+use crate::router::sealed::{Clear, Sealed};
+use crate::router::{RouteKind, Router, Routes};
+use crate::web_socket::{WebSocketHandler, WebSockets, prepare_upgrade};
 use crate::{
-    AnyRequest, AnyResponse, OwnedListenSocket, Request, SslCtx, WebSocketBehavior, thunk,
-    us_socket_t, uws_res,
+    LIBUS_SOCKET_DESCRIPTOR, OwnedListenSocket, Request, SslCtx, UsIoVec, WebSocketBehavior,
+    WebSocketUpgradeContext, h2, thunk, us_socket_t, uws_res,
 };
-use bun_ptr::{AnyRefCounted, RefPtr};
 
 // This file provides Rust bindings for the uWebSockets App class.
 // It wraps the C API exposed in libuwsockets.cpp which provides a C interface
@@ -27,12 +29,11 @@ use bun_ptr::{AnyRefCounted, RefPtr};
 //    - Provides listen() methods for binding to ports/unix sockets
 //
 // 2. libuwsockets.cpp - C wrapper functions that call the C++ methods
-//    - Exposes C functions like uws_create_app(), uws_app_get(), etc.
+//    - Exposes C functions like uws_create_app(), uws_app_route(), etc.
 //    - Handles SSL/non-SSL branching with if(ssl) checks
 //    - Converts between C types (char*, size_t) and C++ types (string_view)
 //    - Manages memory and object lifetime for C callers
 //    - Provides callback wrappers that convert C function pointers to C++ lambdas
-//    - Functions like uws_app_connect(), uws_app_trace() mirror C++ methods
 //
 // 3. App.rs - Rust bindings that call the C wrapper functions
 //    - App<const SSL: bool> generic struct parameterized by SSL boolean
@@ -46,89 +47,97 @@ use bun_ptr::{AnyRefCounted, RefPtr};
 // The C layer handles the impedance mismatch between Rust and C++, while the
 // Rust layer provides idiomatic APIs for Rust developers.
 
-/// Opaque handle to a uWS::TemplatedApp<SSL>. Always used via `*mut App<SSL>`.
+/// Owns a `uWS::TemplatedApp<SSL>`.
+pub struct App<const SSL: bool> {
+    raw: NonNull<uws_app_s>,
+    web_sockets: AliasableBox<WebSockets>,
+    http2: Option<h2::OwnedApp>,
+}
+
+/// An `App` that cannot listen yet.
+pub struct AppBuilder<const SSL: bool>(App<SSL>);
+
+/// Layout-compatible with `uws_any_app_t` in _libusockets.h: the `SSL` flag and the pointer to the app.
 #[repr(C)]
-pub struct App<const SSL: bool>(uws_app_s);
+struct AnyApp<'a>(bool, NonNull<uws_app_s>, PhantomData<&'a ()>);
 
-/// Stamps one `pub fn $name(&mut self, pattern, handler, user_data)` per HTTP
-/// verb. Bodies are byte-identical modulo the C symbol — see `uws_app_get` &co
-/// in capi.rs. uWS copies `pattern` internally, so the slice need only live for
-/// the call.
-macro_rules! uws_app_route_methods {
-    ($($name:ident => $cfn:ident),* $(,)?) => {$(
-        // The C++ side is always_inline, so without this every caller gets its own copy of the route registration.
-        #[inline(never)]
-        pub fn $name(
-            &mut self,
-            pattern: &[u8],
-            handler: c::uws_method_handler,
-            user_data: *mut c_void,
-        ) {
-            // SAFETY: self is a valid app; pattern outlives the call (uWS copies it).
-            unsafe {
-                c::$cfn(
-                    Self::SSL_FLAG,
-                    std::ptr::from_mut::<Self>(self).cast::<uws_app_t>(),
-                    pattern.as_ptr(),
-                    pattern.len(),
-                    handler,
-                    user_data,
-                )
-            }
-        }
-    )*};
-}
+/// An `AnyApp` that is only constructed from a `Router`.
+#[repr(transparent)]
+struct AnyRouter<'r>(AnyApp<'r>);
 
-pub struct OwnedApp<const SSL: bool> {
-    app: NonNull<App<SSL>>,
-    _web_sockets: Rc<WebSockets>,
-}
-
-impl<const SSL: bool> OwnedApp<SSL> {
-    /// `ctx` is what every accepted socket starts from, verify mode included. `Some` exactly when `SSL`.
-    pub fn new(ctx: Option<&OwnedSslCtx>) -> Self {
-        debug_assert_eq!(SSL, ctx.is_some());
-        let web_sockets = Rc::<WebSockets>::default();
-        let app = c::uws_create_app(ctx.map(|ctx| &**ctx), Rc::as_ptr(&web_sockets).cast());
-        Self {
-            app: NonNull::new(app.cast()).expect("`new` does not return null"),
-            _web_sockets: web_sockets,
-        }
-    }
-
-    pub fn as_ptr(&self) -> *mut App<SSL> {
-        self.app.as_ptr()
-    }
-}
-
-impl<const SSL: bool> Drop for OwnedApp<SSL> {
+impl<const SSL: bool> Drop for App<SSL> {
     fn drop(&mut self) {
-        // SAFETY: created in `new` with the same flag, destroyed once.
-        unsafe { c::uws_app_destroy(App::<SSL>::SSL_FLAG, self.as_ptr().cast()) }
+        self.http2.take();
+        // SAFETY: created in `AppBuilder::new` with the same flag, destroyed once.
+        unsafe { c::uws_app_destroy(Self::SSL_FLAG, self.raw.as_ptr()) }
+    }
+}
+
+impl<const SSL: bool> AppBuilder<SSL> {
+    /// `ctx` is what every accepted socket starts from, verify mode included. `Some` exactly when `SSL`.
+    pub fn new(ctx: Option<&SslCtx>) -> Self {
+        assert!(SSL == ctx.is_some());
+        let web_sockets = AliasableBox::new(WebSockets::default());
+        // SAFETY: `web_sockets` is dropped after `App::drop` has destroyed the C++ app.
+        let app = unsafe { c::uws_create_app(ctx, web_sockets.as_ptr().cast()) };
+        Self(App {
+            raw: NonNull::new(app).expect("`new` does not return null"),
+            web_sockets,
+            http2: None,
+        })
+    }
+
+    /// The returned app serves connections that negotiate "h2" via ALPN or start with the cleartext HTTP/2 preface.
+    pub fn attach_http2(
+        &mut self,
+        allow_http1: bool,
+        idle_timeout_s: u32,
+        max_request_body_size: u64,
+    ) -> Option<&h2::App> {
+        // SAFETY: `raw` is a live `TemplatedApp<SSL>` that has no socket yet and outlives the HTTP/2 app.
+        self.0.http2 = unsafe {
+            c::uws_h2_create_app(
+                App::<SSL>::SSL_FLAG,
+                self.0.raw.as_ptr(),
+                allow_http1,
+                idle_timeout_s,
+                max_request_body_size,
+            )
+        };
+        self.0.http2()
+    }
+
+    pub fn build(self) -> App<SSL> {
+        self.0
     }
 }
 
 impl<const SSL: bool> App<SSL> {
     const SSL_FLAG: i32 = SSL as i32;
 
-    /// `&mut uws_app_s` view of self for `safe fn` shims.
-    #[inline]
-    fn as_raw(&mut self) -> &mut uws_app_s {
-        &mut self.0
+    pub fn as_ptr(&self) -> *mut c_void {
+        self.raw.as_ptr().cast()
     }
 
-    pub fn close(&mut self) {
-        c::uws_app_close(Self::SSL_FLAG, self.as_raw(), 0)
+    fn as_any(&self) -> AnyApp<'_> {
+        AnyApp(SSL, self.raw, PhantomData)
+    }
+
+    pub fn close(&self) {
+        c::uws_app_close(&self.as_any(), 0)
     }
 
     /// [`close`](Self::close) for a thread that ends: see `thread_ends` in libusockets.h.
-    pub fn close_as_thread_ends(&mut self) {
-        c::uws_app_close(Self::SSL_FLAG, self.as_raw(), 1)
+    pub fn close_as_thread_ends(&self) {
+        c::uws_app_close(&self.as_any(), 1)
     }
 
-    pub fn web_sockets(&mut self) -> &WebSockets {
-        // SAFETY: `OwnedApp` owns both.
-        unsafe { &*c::uws_app_web_sockets(Self::SSL_FLAG, self.as_raw()).cast() }
+    pub fn web_sockets(&self) -> &WebSockets {
+        &self.web_sockets
+    }
+
+    pub fn http2(&self) -> Option<&h2::App> {
+        self.http2.as_deref()
     }
 
     /// Close every HTTP connection that is idle (no request being received, no
@@ -136,261 +145,196 @@ impl<const SSL: bool> App<SSL> {
     /// right now are additionally marked to close as soon as their in-flight
     /// work completes. Never touches WebSockets or the listen socket.
     /// Returns the number of connections closed.
-    pub fn close_idle_connections(&mut self, close_when_idle: bool) -> usize {
-        c::uws_app_close_idle(Self::SSL_FLAG, self.as_raw(), i32::from(close_when_idle))
+    pub fn close_idle_connections(&self, close_when_idle: bool) -> usize {
+        c::uws_app_close_idle(&self.as_any(), i32::from(close_when_idle))
     }
 
-    pub fn set_flags(&mut self, lenient_http_flags: u8, http_allow_half_open: bool) {
-        c::uws_app_set_flags(
-            Self::SSL_FLAG,
-            self.as_raw(),
-            lenient_http_flags,
-            http_allow_half_open,
-        )
+    pub fn set_flags(&self, lenient_http_flags: u8, http_allow_half_open: bool) {
+        c::uws_app_set_flags(&self.as_any(), lenient_http_flags, http_allow_half_open)
     }
 
     /// Seconds a connection may stay silent before uWS closes it, 0 for never. `Response::timeout` overrides it for one request.
-    pub fn set_idle_timeout(&mut self, seconds: u8) {
-        c::uws_app_set_idle_timeout(Self::SSL_FLAG, self.as_raw(), seconds)
+    pub fn set_idle_timeout(&self, seconds: u8) {
+        c::uws_app_set_idle_timeout(&self.as_any(), seconds)
     }
 
-    pub fn set_max_http_header_size(&mut self, max_header_size: u64) {
-        c::uws_app_set_max_http_header_size(Self::SSL_FLAG, self.as_raw(), max_header_size)
+    pub fn set_max_http_header_size(&self, max_header_size: u64) {
+        c::uws_app_set_max_http_header_size(&self.as_any(), max_header_size)
     }
 
-    pub fn set_max_request_body_size(&mut self, max_request_body_size: u64) {
-        c::uws_app_set_max_request_body_size(Self::SSL_FLAG, self.as_raw(), max_request_body_size)
+    pub fn set_max_request_body_size(&self, max_request_body_size: u64) {
+        c::uws_app_set_max_request_body_size(&self.as_any(), max_request_body_size)
     }
 
-    pub fn set_max_headers_count(&mut self, max_headers_count: u32) {
-        c::uws_app_set_max_headers_count(Self::SSL_FLAG, self.as_raw(), max_headers_count)
+    pub fn set_max_headers_count(&self, max_headers_count: u32) {
+        c::uws_app_set_max_headers_count(&self.as_any(), max_headers_count)
     }
 
-    pub fn clear_routes(&mut self) {
-        c::uws_app_clear_routes(Self::SSL_FLAG, self.as_raw())
-    }
-
-    // ─────────────────────────────────────────────────────────────────────
-    // RouteHandler
-    //
-    // Rust cannot accept a `fn` as a const-generic parameter, so a type-safe
-    // shim cannot be monomorphized here without a macro. We expose the raw
-    // C handler type directly; callers supply their own `extern "C" fn` (or a
-    // future `route_handler!` macro generates one). The shape of that shim is:
-    //
-    //   extern "C" fn handle<U, const SSL: bool>(
-    //       res: *mut uws_res,
-    //       req: *mut Request,
-    //       user_data: *mut c_void,
-    //   ) {
-    //       let user_data = unsafe { &mut *(user_data as *mut U) };
-    //       HANDLER(user_data, unsafe { &mut *req }, unsafe { &mut *(res as *mut Response<SSL>) });
-    //   }
-    // ─────────────────────────────────────────────────────────────────────
-
-    uws_app_route_methods! {
-        get     => uws_app_get,
-        post    => uws_app_post,
-        options => uws_app_options,
-        delete  => uws_app_delete,
-        patch   => uws_app_patch,
-        put     => uws_app_put,
-        head    => uws_app_head,
-        connect => uws_app_connect,
-        trace   => uws_app_trace,
-        any     => uws_app_any,
-    }
-
-    pub fn method(
-        &mut self,
-        method_: Method,
-        pattern: &[u8],
-        handler: c::uws_method_handler,
-        user_data: *mut c_void,
-    ) {
-        match method_ {
-            Method::GET => self.get(pattern, handler, user_data),
-            Method::POST => self.post(pattern, handler, user_data),
-            Method::PUT => self.put(pattern, handler, user_data),
-            Method::DELETE => self.delete(pattern, handler, user_data),
-            Method::PATCH => self.patch(pattern, handler, user_data),
-            Method::OPTIONS => self.options(pattern, handler, user_data),
-            Method::HEAD => self.head(pattern, handler, user_data),
-            Method::CONNECT => self.connect(pattern, handler, user_data),
-            Method::TRACE => self.trace(pattern, handler, user_data),
-            _ => {}
-        }
-    }
-
-    /// [`method`](Self::method) with an intrusively-refcounted `U` as the
-    /// route userdata. The registrant keeps a ref on `owner` for as long as the
-    /// route is registered, so the trampoline can hand the handler a ref of its own.
-    pub fn method_ref<U: AnyRefCounted + 'static, H>(
-        &mut self,
-        method_: Method,
-        pattern: &[u8],
-        _handler: H,
-        owner: &RefPtr<U>,
-    ) where
-        H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
-    {
-        self.method(
-            method_,
-            pattern,
-            Some(Self::route_ref_thunk::<U, H>),
-            owner.as_ptr().cast(),
-        );
-    }
-
-    /// [`any`](Self::any) counterpart of [`method_ref`](Self::method_ref).
-    pub fn any_ref<U: AnyRefCounted + 'static, H>(
-        &mut self,
-        pattern: &[u8],
-        _handler: H,
-        owner: &RefPtr<U>,
-    ) where
-        H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
-    {
-        self.any(
-            pattern,
-            Some(Self::route_ref_thunk::<U, H>),
-            owner.as_ptr().cast(),
-        );
-    }
-
-    extern "C" fn route_ref_thunk<U: AnyRefCounted + 'static, H>(
-        resp: *mut uws_res,
-        req: *mut Request,
-        user_data: *mut c_void,
-    ) where
-        H: Fn(RefPtr<U>, AnyRequest, AnyResponse) + Copy + 'static,
-    {
-        let resp = Response::<SSL>::res_to_any(resp);
-        // SAFETY: `user_data` is the pointer registered with this thunk; the registrant holds a ref on it while the route is registered.
-        let owner = unsafe { RefPtr::init_ref(user_data.cast::<U>()) };
-        thunk::zst::<H>()(owner, AnyRequest::H1(req), resp)
-    }
-
-    pub fn on_client_error(
-        &mut self,
-        handler: extern "C" fn(*mut c_void, c_int, &us_socket_t, u8, *mut u8, c_int),
-        user_data: *mut c_void,
-    ) {
-        // Callers receive the raw C args and slice raw_packet manually.
-        c::uws_app_set_on_clienterror(Self::SSL_FLAG, self.as_raw(), handler, user_data)
-    }
-
-    pub fn listen_with_config(
-        &mut self,
-        config: c::uws_app_listen_config_t,
-    ) -> Result<OwnedListenSocket, ListenError> {
-        let mut failure = ListenError::default();
-        // SAFETY: self is a valid app; config.host (if non-null) is NUL-terminated and outlives the call.
-        let socket = unsafe {
-            c::uws_app_listen_with_config(
-                Self::SSL_FLAG,
-                std::ptr::from_mut::<Self>(self).cast::<uws_app_t>(),
-                config.host,
-                u16::try_from(config.port).expect("int cast"),
-                config.options,
-                &raw mut failure.error,
-                &raw mut failure.dns_error,
-            )
-        };
-        socket.ok_or(failure)
-    }
-
-    pub fn listen_on_unix_socket(
-        &mut self,
-        domain_name: &ZStr,
-        flags: i32,
-    ) -> Result<OwnedListenSocket, ListenError> {
-        let mut failure = ListenError::default();
-        // SAFETY: self is a valid app; domain_name is NUL-terminated.
-        let socket = unsafe {
-            c::uws_app_listen_domain_with_options(
-                Self::SSL_FLAG,
-                std::ptr::from_mut::<Self>(self).cast::<uws_app_t>(),
-                domain_name.as_ptr().cast(),
-                domain_name.len(),
-                flags,
-                &raw mut failure.error,
-            )
-        };
-        socket.ok_or(failure)
-    }
-
-    /// Listens on a descriptor the caller already bound. On failure the caller keeps `fd`.
-    pub fn listen_fd(
-        &mut self,
-        fd: crate::LIBUS_SOCKET_DESCRIPTOR,
-        options: c_int,
-    ) -> Result<OwnedListenSocket, ListenError> {
-        let mut failure = ListenError::default();
-        let socket = c::uws_app_listen_fd(
-            Self::SSL_FLAG,
-            self.as_raw(),
-            fd,
-            options,
-            &mut failure.error,
-        );
-        socket.ok_or(failure)
+    pub fn set_using_custom_expect_handler(&self, value: bool) {
+        c::NodeHTTP_setUsingCustomExpectHandler(&self.as_any(), value)
     }
 
     /// With `own_client_auth`, a connection that names `hostname_pattern` adds `ctx`'s verify mode to the app's.
     pub fn add_server_name(
-        &mut self,
+        &self,
         hostname_pattern: &core::ffi::CStr,
         ctx: &OwnedSslCtx,
         own_client_auth: bool,
     ) {
         debug_assert!(SSL);
-        // SAFETY: `hostname_pattern` is NUL-terminated and C++ copies it.
-        unsafe {
-            c::uws_add_server_name(
-                self.as_raw(),
-                hostname_pattern.as_ptr(),
-                ctx,
-                own_client_auth,
-            )
-        }
+        c::uws_add_server_name(
+            &self.as_any(),
+            hostname_pattern.into(),
+            ctx,
+            own_client_auth,
+        )
+    }
+
+    /// SAFETY: the app has no open socket when it is dropped. The returned socket is neither used nor dropped
+    /// after the tick in which it is closed. On success it owns an `Address::Fd` descriptor.
+    pub unsafe fn listen(
+        &self,
+        address: Address<'_>,
+        options: i32,
+    ) -> Result<OwnedListenSocket, ListenError> {
+        // SAFETY: guaranteed by the caller.
+        unsafe { self.as_any().listen(address, options) }
     }
 
     /// Register a connection filter: `handler` is invoked with the raw
     /// `us_socket_t*` and `1` when an HTTP connection is opened (for TLS, when
     /// its handshake completes) and `-1` when it closes.
-    pub fn filter(
-        &mut self,
-        handler: extern "C" fn(*mut us_socket_t, i32, *mut c_void),
+    /// SAFETY: `data` outlives the app, the app is not dropped while `handler` is running, and no filter adds a
+    /// filter to its own app.
+    pub unsafe fn filter<U, H>(&self, data: &U, _handler: H)
+    where
+        H: Fn(&U, *mut us_socket_t, i32) + Copy + 'static,
+    {
+        extern "C" fn cb<U, H>(socket: *mut us_socket_t, opened: i32, data: *mut c_void)
+        where
+            H: Fn(&U, *mut us_socket_t, i32) + Copy + 'static,
+        {
+            // SAFETY: `data` is live by the contract of `filter`.
+            thunk::zst::<H>()(unsafe { &*data.cast() }, socket, opened)
+        }
+        let data = ptr::from_ref(data).cast_mut().cast();
+        // SAFETY: guaranteed by the caller.
+        unsafe { c::uws_filter(&self.as_any(), cb::<U, H>, data) }
+    }
+}
+
+impl AnyApp<'_> {
+    /// SAFETY: as [`App::listen`].
+    unsafe fn listen(
+        &self,
+        address: Address<'_>,
+        options: i32,
+    ) -> Result<OwnedListenSocket, ListenError> {
+        let mut failure = ListenError::default();
+        let ListenError { error, dns_error } = &mut failure;
+        // SAFETY: guaranteed by the caller.
+        let socket = unsafe {
+            match address {
+                Address::Tcp { port, host } => {
+                    c::uws_app_listen_with_config(self, host, port, options, error, dns_error)
+                }
+                Address::Unix(path) => {
+                    c::uws_app_listen_domain_with_options(self, &UsIoVec::new(path), options, error)
+                }
+                Address::Fd(fd) => c::uws_app_listen_fd(self, fd, options, error),
+            }
+        };
+        socket.ok_or(failure)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Address<'a> {
+    Tcp {
+        port: u16,
+        host: Option<CStrRef<'a>>,
+    },
+    Unix(&'a [u8]),
+    /// A descriptor the caller already bound. On failure the caller keeps it.
+    Fd(LIBUS_SOCKET_DESCRIPTOR),
+}
+
+impl<const SSL: bool> Clear for Router<'_, App<SSL>> {
+    fn clear(self) {
+        c::uws_app_clear_routes(&self.as_any())
+    }
+}
+
+impl<const SSL: bool> Sealed for Router<'_, App<SSL>> {}
+impl<'r, const SSL: bool> Routes<'r> for Router<'r, App<SSL>> {
+    type Request = Request;
+    type Response<'a> = &'a mut Response<SSL>;
+
+    fn route_raw<U, H>(self, method: Option<Method>, pattern: &[u8], data: *mut U, _handler: H)
+    where
+        H: Fn(*mut U, &Request, &mut Response<SSL>) + Copy + 'static,
+    {
+        extern "C" fn cb<U, H, const SSL: bool>(res: &mut uws_res, req: &Request, data: *mut c_void)
+        where
+            H: Fn(*mut U, &Request, &mut Response<SSL>) + Copy + 'static,
+        {
+            thunk::zst::<H>()(data.cast(), req, Response::from_raw(res))
+        }
+        self.method(method, pattern, cb::<U, H, SSL>, data.cast())
+    }
+}
+
+impl<'r, const SSL: bool> Router<'r, App<SSL>> {
+    fn as_any(self) -> AnyRouter<'r> {
+        AnyRouter(self.0.as_any())
+    }
+
+    // The C++ side is always_inline, so without this every caller gets its own copy of the route registration.
+    #[inline(never)]
+    fn method(
+        self,
+        method: Option<Method>,
+        pattern: &[u8],
+        handler: c::uws_method_handler,
         user_data: *mut c_void,
     ) {
-        c::uws_filter(Self::SSL_FLAG, self.as_raw(), Some(handler), user_data)
+        if let Some(kind) = RouteKind::from_method(method) {
+            let pattern = UsIoVec::new(pattern);
+            c::uws_app_route(&self.as_any(), kind, &pattern, handler, user_data)
+        }
+    }
+
+    pub fn on_client_error<U, H>(self, data: &'r U, _handler: H)
+    where
+        H: Fn(&U, &us_socket_t, u8, &[u8]) + Copy + 'static,
+    {
+        extern "C" fn cb<U, H>(
+            data: *mut c_void,
+            socket: &us_socket_t,
+            error_code: u8,
+            raw_packet: &UsIoVec<'_>,
+        ) where
+            H: Fn(&U, &us_socket_t, u8, &[u8]) + Copy + 'static,
+        {
+            // SAFETY: `data` is live by clause 1 of the contract of `with_router`.
+            let data = unsafe { &*data.cast() };
+            thunk::zst::<H>()(data, socket, error_code, raw_packet.as_slice())
+        }
+        let data = ptr::from_ref(data).cast_mut().cast();
+        c::uws_app_set_on_clienterror(&self.as_any(), cb::<U, H>, data)
     }
 
     /// Calls with the same `context_key` share one context. It keeps the first call's `T` and
     /// the last call's settings. The key is only compared, never dereferenced.
-    #[inline(never)]
-    pub fn ws<Server: WebSocketUpgradeServer<SSL>, T: WebSocketHandler>(
-        &mut self,
-        pattern: &[u8],
-        ctx: *mut c_void,
-        id: usize,
+    pub fn for_web_sockets<T: WebSocketHandler>(
+        self,
         behavior: WebSocketBehavior,
         context_key: *const c_void,
-    ) {
-        let context = self.web_sockets().context::<T>(context_key, behavior);
-        // SAFETY: self is a valid app; pattern valid for the call.
-        unsafe {
-            c::uws_app_ws(
-                Self::SSL_FLAG,
-                self.as_raw(),
-                pattern.as_ptr(),
-                pattern.len(),
-                on_upgrade::<Server, SSL>,
-                ctx,
-                context.as_const_ptr().cast(),
-                id,
-            )
+    ) -> WebSocketRouter<'r, SSL> {
+        let context = self.0.web_sockets.context::<T>(context_key, behavior);
+        WebSocketRouter {
+            router: self,
+            context: context.as_const_ptr().cast(),
         }
     }
 
@@ -415,6 +359,51 @@ impl<const SSL: bool> App<SSL> {
     // directly.
 }
 
+pub type WebSocketUpgrade<'a, const SSL: bool> =
+    (&'a mut Response<SSL>, &'a WebSocketUpgradeContext);
+
+/// Routes WebSocket handshakes. Each is a GET, so `method` is ignored.
+#[derive(Clone, Copy)]
+pub struct WebSocketRouter<'r, const SSL: bool> {
+    router: Router<'r, App<SSL>>,
+    context: *const c_void,
+}
+
+impl<const SSL: bool> Sealed for WebSocketRouter<'_, SSL> {}
+impl<'r, const SSL: bool> Routes<'r> for WebSocketRouter<'r, SSL> {
+    type Request = Request;
+    type Response<'a> = WebSocketUpgrade<'a, SSL>;
+
+    fn route_raw<U, H>(self, _method: Option<Method>, pattern: &[u8], data: *mut U, _handler: H)
+    where
+        H: Fn(*mut U, &Request, WebSocketUpgrade<'_, SSL>) + Copy + 'static,
+    {
+        extern "C" fn cb<U, H, const SSL: bool>(
+            data: *mut c_void,
+            res: &mut uws_res,
+            req: &Request,
+            context: *const c_void,
+        ) where
+            H: Fn(*mut U, &Request, WebSocketUpgrade<'_, SSL>) + Copy + 'static,
+        {
+            if prepare_upgrade(req) {
+                // SAFETY: `context` comes from `for_web_sockets`, and lives as long as the app.
+                let context = unsafe { &*context.cast() };
+                thunk::zst::<H>()(data.cast(), req, (Response::from_raw(res), context))
+            }
+        }
+        self.ws(pattern, cb::<U, H, SSL>, data.cast())
+    }
+}
+
+impl<const SSL: bool> WebSocketRouter<'_, SSL> {
+    #[inline(never)]
+    fn ws(self, pattern: &[u8], handler: c::uws_websocket_upgrade_handler, user_data: *mut c_void) {
+        let (app, pattern) = (self.router.as_any(), UsIoVec::new(pattern));
+        c::uws_app_ws(&app, &pattern, handler, user_data, self.context)
+    }
+}
+
 /// `us_socket_group_listen`'s two out-params after it returned null.
 #[derive(Clone, Copy, Default)]
 pub struct ListenError {
@@ -422,202 +411,99 @@ pub struct ListenError {
     pub dns_error: c_int,
 }
 
-bun_opaque::opaque_ffi! { pub struct uws_app_s; }
-pub(crate) type uws_app_t = uws_app_s;
+bun_opaque::opaque_handle! { struct uws_app_s; }
+type uws_app_t = uws_app_s;
 
 #[allow(non_camel_case_types)]
-pub mod c {
+mod c {
     use super::*;
 
-    pub(crate) type uws_method_handler =
-        Option<extern "C" fn(*mut uws_res, *mut Request, *mut c_void)>;
-    // The C++ shim hands the filter the uws_res_t*, which for HTTP server
-    // sockets is the raw us_socket_t* — typed as such so callers outside this
-    // crate can name the handler signature.
-    pub(crate) type uws_filter_handler = Option<extern "C" fn(*mut us_socket_t, i32, *mut c_void)>;
+    pub(super) type uws_method_handler = extern "C" fn(&mut uws_res, &Request, *mut c_void);
+    pub(super) type uws_websocket_upgrade_handler =
+        extern "C" fn(*mut c_void, &mut uws_res, &Request, *const c_void);
+    pub(super) type uws_filter_handler = extern "C" fn(*mut us_socket_t, i32, *mut c_void);
 
     unsafe extern "C" {
-        pub(crate) safe fn uws_app_close(ssl: i32, app: &mut uws_app_s, thread_ends: i32);
-        pub(crate) safe fn uws_app_web_sockets(ssl: i32, app: &mut uws_app_s) -> *const c_void;
-        pub(crate) safe fn uws_app_close_idle(
-            ssl: i32,
-            app: &mut uws_app_s,
-            close_when_idle: i32,
-        ) -> usize;
-        // safe: `&mut uws_app_s` is ABI-identical to a non-null `*mut`;
-        // `handler`/`user_data` are stored opaquely (never dereferenced by the
-        // C++ shim itself) — no preconditions on this call.
-        pub(crate) safe fn uws_app_set_on_clienterror(
-            ssl: c_int,
-            app: &mut uws_app_s,
-            handler: extern "C" fn(*mut c_void, c_int, &us_socket_t, u8, *mut u8, c_int),
+        pub(super) safe fn uws_app_close(app: &AnyApp<'_>, thread_ends: i32);
+        pub(super) safe fn uws_app_close_idle(app: &AnyApp<'_>, close_when_idle: i32) -> usize;
+        pub(super) safe fn uws_app_set_on_clienterror(
+            app: &AnyRouter<'_>,
+            handler: extern "C" fn(*mut c_void, &us_socket_t, u8, &UsIoVec<'_>),
             user_data: *mut c_void,
         );
-        // safe: C++ up-refs `ssl_ctx` before it stores the pointer, and only hands `web_sockets` back. Never null.
-        pub(crate) safe fn uws_create_app(
+        pub(super) fn uws_create_app(
             ssl_ctx: Option<&SslCtx>,
             web_sockets: *const c_void,
         ) -> *mut uws_app_t;
-        pub(crate) fn uws_app_destroy(ssl: i32, app: *mut uws_app_t);
-        pub(crate) safe fn uws_app_set_flags(
+        pub(super) fn uws_app_destroy(ssl: i32, app: *mut uws_app_t);
+        pub(super) fn uws_h2_create_app(
             ssl: i32,
-            app: &mut uws_app_t,
+            parent: *mut uws_app_t,
+            allow_http1: bool,
+            idle_timeout_s: u32,
+            max_request_body_size: u64,
+        ) -> Option<h2::OwnedApp>;
+        pub(super) safe fn uws_app_set_flags(
+            app: &AnyApp<'_>,
             lenient_http_flags: u8,
             http_allow_half_open: bool,
         );
-        pub(crate) safe fn uws_app_set_idle_timeout(ssl: i32, app: &mut uws_app_t, seconds: u8);
-        pub(crate) safe fn uws_app_set_max_http_header_size(
-            ssl: i32,
-            app: &mut uws_app_t,
-            max_header_size: u64,
-        );
-        pub(crate) safe fn uws_app_set_max_request_body_size(
-            ssl: i32,
-            app: &mut uws_app_t,
+        pub(super) safe fn uws_app_set_idle_timeout(app: &AnyApp<'_>, seconds: u8);
+        pub(super) safe fn uws_app_set_max_http_header_size(app: &AnyApp<'_>, max_header_size: u64);
+        pub(super) safe fn uws_app_set_max_request_body_size(
+            app: &AnyApp<'_>,
             max_request_body_size: u64,
         );
-        pub(crate) safe fn uws_app_set_max_headers_count(
-            ssl: i32,
-            app: &mut uws_app_t,
-            max_headers_count: u32,
-        );
-        pub(crate) fn uws_app_get(
-            ssl: i32,
-            app: *mut uws_app_t,
-            pattern: *const u8,
-            pattern_len: usize,
+        pub(super) safe fn uws_app_set_max_headers_count(app: &AnyApp<'_>, max_headers_count: u32);
+        pub(super) safe fn NodeHTTP_setUsingCustomExpectHandler(app: &AnyApp<'_>, value: bool);
+        pub(super) safe fn uws_app_route(
+            app: &AnyRouter<'_>,
+            kind: RouteKind,
+            pattern: &UsIoVec<'_>,
             handler: uws_method_handler,
             user_data: *mut c_void,
         );
-        pub(crate) fn uws_app_post(
-            ssl: i32,
-            app: *mut uws_app_t,
-            pattern: *const u8,
-            pattern_len: usize,
-            handler: uws_method_handler,
-            user_data: *mut c_void,
-        );
-        pub(crate) fn uws_app_options(
-            ssl: i32,
-            app: *mut uws_app_t,
-            pattern: *const u8,
-            pattern_len: usize,
-            handler: uws_method_handler,
-            user_data: *mut c_void,
-        );
-        pub(crate) fn uws_app_delete(
-            ssl: i32,
-            app: *mut uws_app_t,
-            pattern: *const u8,
-            pattern_len: usize,
-            handler: uws_method_handler,
-            user_data: *mut c_void,
-        );
-        pub(crate) fn uws_app_patch(
-            ssl: i32,
-            app: *mut uws_app_t,
-            pattern: *const u8,
-            pattern_len: usize,
-            handler: uws_method_handler,
-            user_data: *mut c_void,
-        );
-        pub(crate) fn uws_app_put(
-            ssl: i32,
-            app: *mut uws_app_t,
-            pattern: *const u8,
-            pattern_len: usize,
-            handler: uws_method_handler,
-            user_data: *mut c_void,
-        );
-        pub(crate) fn uws_app_head(
-            ssl: i32,
-            app: *mut uws_app_t,
-            pattern: *const u8,
-            pattern_len: usize,
-            handler: uws_method_handler,
-            user_data: *mut c_void,
-        );
-        pub(crate) fn uws_app_connect(
-            ssl: i32,
-            app: *mut uws_app_t,
-            pattern: *const u8,
-            pattern_len: usize,
-            handler: uws_method_handler,
-            user_data: *mut c_void,
-        );
-        pub(crate) fn uws_app_trace(
-            ssl: i32,
-            app: *mut uws_app_t,
-            pattern: *const u8,
-            pattern_len: usize,
-            handler: uws_method_handler,
-            user_data: *mut c_void,
-        );
-        pub(crate) fn uws_app_any(
-            ssl: i32,
-            app: *mut uws_app_t,
-            pattern: *const u8,
-            pattern_len: usize,
-            handler: uws_method_handler,
-            user_data: *mut c_void,
-        );
-        pub(crate) fn uws_app_listen_with_config(
-            ssl: i32,
-            app: *mut uws_app_t,
-            host: *const c_char,
+        pub(super) fn uws_app_listen_with_config(
+            app: &AnyApp<'_>,
+            host: Option<CStrRef<'_>>,
             port: u16,
             options: i32,
-            error: *mut c_int,
-            dns_error: *mut c_int,
+            error: &mut c_int,
+            dns_error: &mut c_int,
         ) -> Option<OwnedListenSocket>;
-        pub(crate) fn uws_app_ws(
-            ssl: i32,
-            app: &mut uws_app_s,
-            pattern: *const u8,
-            pattern_len: usize,
-            handler: extern "C" fn(*mut c_void, *mut uws_res, &mut Request, *const c_void, usize),
+        pub(super) safe fn uws_app_ws(
+            app: &AnyRouter<'_>,
+            pattern: &UsIoVec<'_>,
+            handler: uws_websocket_upgrade_handler,
             user_data: *mut c_void,
             context: *const c_void,
-            id: usize,
         );
-        pub(crate) fn uws_add_server_name(
-            app: &mut uws_app_t,
-            hostname_pattern: *const c_char,
+        pub(super) safe fn uws_add_server_name(
+            app: &AnyApp<'_>,
+            hostname_pattern: CStrRef<'_>,
             ssl_ctx: &SslCtx,
             own_client_auth: bool,
         );
-        pub(crate) safe fn uws_filter(
-            ssl: i32,
-            app: &mut uws_app_t,
+        pub(super) fn uws_filter(
+            app: &AnyApp<'_>,
             handler: uws_filter_handler,
             user_data: *mut c_void,
         );
 
-        pub(crate) fn uws_app_listen_domain_with_options(
-            ssl_flag: c_int,
-            app: *mut uws_app_t,
-            domain: *const c_char,
-            pathlen: usize,
+        pub(super) fn uws_app_listen_domain_with_options(
+            app: &AnyApp<'_>,
+            domain: &UsIoVec<'_>,
             flags: i32,
-            error: *mut c_int,
+            error: &mut c_int,
         ) -> Option<OwnedListenSocket>;
 
-        pub(crate) safe fn uws_app_listen_fd(
-            ssl_flag: c_int,
-            app: &mut uws_app_t,
-            fd: crate::LIBUS_SOCKET_DESCRIPTOR,
+        pub(super) fn uws_app_listen_fd(
+            app: &AnyApp<'_>,
+            fd: LIBUS_SOCKET_DESCRIPTOR,
             options: c_int,
             error: &mut c_int,
         ) -> Option<OwnedListenSocket>;
 
-        pub(crate) safe fn uws_app_clear_routes(ssl_flag: c_int, app: &mut uws_app_t);
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    pub struct uws_app_listen_config_t {
-        pub port: c_int,
-        pub host: *const c_char,
-        pub options: c_int,
+        pub(super) safe fn uws_app_clear_routes(app: &AnyRouter<'_>);
     }
 }

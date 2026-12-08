@@ -188,9 +188,10 @@ pub struct Task<'s> {
     commits_only_between_files: Cell<bool>,
     /// The types, signatures, mappers and component lists the task has created.
     pub(crate) own: OwnStore<'s>,
-    /// Interior-mutable because every table access takes `&Task`, and some happen under `&Checker`. See `Task::buffer`.
+    /// Interior-mutable because `Buffered` tables take `&Task`, sometimes under `&Checker`. See `Task::buffer`.
     buffer: UnsafeCell<Buffer<'s>>,
-    file_local: UnsafeCell<FileLocalTables>,
+    /// The entries of the `FileLocal` tables.
+    pub(crate) file_local: FileLocalTables,
 }
 
 impl<'s> Task<'s> {
@@ -226,7 +227,7 @@ impl<'s> Task<'s> {
             commits_only_between_files: Cell::new(false),
             own: OwnStore::new_in(arena, types),
             buffer: UnsafeCell::new(Buffer::new()),
-            file_local: UnsafeCell::new(FileLocalTables::new()),
+            file_local: FileLocalTables::new(),
         }
     }
 
@@ -609,7 +610,7 @@ impl<'s> Task<'s> {
             self.own.add_unimported_file(file);
         }
         self.buffer.get_mut().begin_file(file.0, is_imported);
-        self.file_local.get_mut().begin_file(file.0);
+        self.file_local.begin_file(file.0);
         if let Some(view) = &self.view {
             view.pin(file);
         }
@@ -674,7 +675,7 @@ impl<'s> Task<'s> {
         commits_only_between_files.set(false);
         own.clear();
         buffer.get_mut().clear();
-        file_local.get_mut().clear();
+        file_local.clear();
     }
 
     /// The task-local parts of the `Buffered` tables.
@@ -686,14 +687,6 @@ impl<'s> Task<'s> {
         // gets the next reference once it's done with this one. References returned by an indirect table point into a
         // `LocalVec`, whose elements don't move until `end`, `begin` or the drop.
         unsafe { &mut *self.buffer.get() }
-    }
-
-    /// The entries of the `FileLocal` tables.
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    pub(crate) fn file_local(&self) -> &mut FileLocalTables {
-        // SAFETY: same as in `buffer`.
-        unsafe { &mut *self.file_local.get() }
     }
 }
 

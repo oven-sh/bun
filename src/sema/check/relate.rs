@@ -2925,7 +2925,7 @@ impl<'p, 's> Checker<'p, 's> {
         if self.variances_in_progress.last() == Some(&sym) {
             return true;
         }
-        if self.variances_in_progress.contains(&sym) || self.suspended_variances.contains(&sym) {
+        if self.variances_in_progress.contains(&sym) {
             self.measurements_crossed += 1;
             return true;
         }
@@ -3082,9 +3082,8 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Called when a symbol's variances are requested while they're being measured.
     ///
-    /// A restart can store "succeeded" for a comparison that a suspended measurement is still
-    /// working on and then fails. typescript-go overwrites the entry. A published entry can't be
-    /// replaced, so until the next commit the task keeps what it stores in its own buffer.
+    /// The results of a cycle of several symbols can depend on where it was entered. A published entry can't be replaced,
+    /// so until the next commit the task keeps what it stores in its own buffer.
     fn note_variance_cycle(&mut self, sym: Sym) {
         self.in_progress_variance_reads += 1;
         if self.variances_in_progress.last() != Some(&sym) {
@@ -3112,50 +3111,11 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return self.take_shared_variances(sym, &[COVARIANT]);
         }
-        if self.variances_marked_empty.contains(&sym) {
+        // `links.variances = []VarianceFlags{}`: `sym` reads as empty until its measurement finishes.
+        if self.variances_in_progress.contains(&sym) {
             self.note_variance_cycle(sym);
             self.close_cycle_through_measurement(sym);
             return &[];
-        }
-        // TypeScript 7.1: variances measured inside a cycle of generic types depend on which type was measured first.
-        // On re-entry, restart from the cycle's first-declared type with an empty stack and keep those results. For a
-        // type in two cycles the result can still depend on which type is compared first, as in 7.1.
-        if let Some(at) = (self.variances_in_progress.iter()).position(|&it| it == sym) {
-            self.note_variance_cycle(sym);
-            let mut first = sym;
-            for &other in &self.variances_in_progress[at + 1..] {
-                if self.compare_symbols(other, first).is_lt() {
-                    first = other;
-                }
-            }
-            // What reads as empty would also do so in a restart, whose results stay.
-            let is_marked = |it: &Sym| self.variances_marked_empty.contains(it);
-            if self.variances_in_progress[at..].iter().any(is_marked) {
-                first = sym;
-            }
-            if first != sym && self.is_half_of_stack_in_use() {
-                // Not enough native stack to nest a restart (typescript-go's stack grows). Fall back to 7.0's
-                // order-dependent result.
-                let cycle = std::iter::once(crate::util::fx_hash(&first));
-                self.task.close_cycle(|| false, cycle);
-            } else if first != sym {
-                let in_progress = std::mem::take(&mut self.variances_in_progress);
-                let resolution_start =
-                    std::mem::replace(&mut self.resolution_start, self.stack.len());
-                let suspended = self.suspended_variances.len();
-                self.suspended_variances.extend_from_slice(&in_progress);
-                self.variances_of(first);
-                self.suspended_variances.truncate(suspended);
-                self.resolution_start = resolution_start;
-                self.variances_in_progress = in_progress;
-            }
-            let known = self.p.variances.get(&self.task, &sym);
-            // `links.variances = []VarianceFlags{}`: `sym` reads as empty until its in-progress measurement finishes.
-            return known.unwrap_or_else(|| {
-                self.variances_marked_empty.push(sym);
-                self.close_cycle_through_measurement(sym);
-                &[]
-            });
         }
         // This has the value from the first valid commit, and what finished measurements have
         // shared. See `commit::Claims`.
@@ -3204,10 +3164,6 @@ impl<'p, 's> Checker<'p, 's> {
             self.variances_measured.clear();
             self.measured_before_crossing = 0;
             self.crossed_before_measuring = self.measurements_crossed;
-        }
-        // A restart measures types that are already being measured. So it can request the type of a member that's being resolved,
-        // which `getVariancesWorker` wouldn't. That's not a cycle.
-        if !was_computing || !self.suspended_variances.is_empty() {
             self.resolution_start = self.stack.len();
         }
         let scope = self.begin_scope();
@@ -3261,41 +3217,29 @@ impl<'p, 's> Checker<'p, 's> {
                 self.reliability = saved;
                 variance
             };
-            // A restart already measured `sym`.
-            if self.p.variances.get(&self.task, &sym).is_some() {
-                break;
-            }
             variances.push(variance);
         }
         self.in_variance_computation = was_computing;
         self.resolution_start = resolution_start;
         self.variances_in_progress.pop();
         self.unfinished_measurements.pop();
-        self.variances_marked_empty.retain(|&it| it != sym);
         // It stays allocated until the check ends, published or not. It's only a few bytes.
         let variances: &'s [u8] = self.arena.alloc_slice_copy(&variances);
         let mut is_open = false;
-        // If a restart already measured `sym`, the loop above stopped early and `variances` is incomplete.
-        let known = self.p.variances.get(&self.task, &sym);
         let has_any_for_return =
             self.any_returns_in_resolution != any_returns && self.lowest_taint == self.frames.len();
-        let variances = match (self.end_scope(scope), known) {
-            (Ok(_), Some(known)) => known,
-            (Err(_), None) if has_any_for_return && self.cuts() == cuts => {
+        let variances = match self.end_scope(scope) {
+            Err(_) if has_any_for_return && self.cuts() == cuts => {
                 self.has_uncommitted_measurement_cycle = true;
                 self.close_cycle(0);
                 self.variances_measured.push((sym, variances));
                 (self.p.variances).insert(&self.task, sym, variances, Stored::new())
             }
-            (Ok(stored), None) => {
+            Ok(stored) => {
                 self.variances_measured.push((sym, variances));
                 self.p.variances.insert(&self.task, sym, variances, stored)
             }
-            (Err(_), Some(known)) => {
-                is_open = true;
-                known
-            }
-            (Err(_), None) => {
+            Err(_) => {
                 is_open = true;
                 if self.cuts() != cuts {
                     self.variances_cut_short.insert(sym, (outermost, variances));
@@ -5057,8 +5001,8 @@ impl<'p, 's> Checker<'p, 's> {
                 && !is_cut_short
                 && cached.is_none()
             {
-                // A variance measurement that restarted during this comparison may have compared the same generic key
-                // and stored its own result. As in typescript-go, this one replaces it (see `note_variance_cycle`).
+                // A variance measurement during this comparison may have compared the same generic key and stored its own
+                // result. As in typescript-go, this one replaces it (see `note_variance_cycle`).
                 // Otherwise the first result stays. That matches typescript-go's output where a comparison re-enters
                 // itself through the type of a variable whose initializer is being checked.
                 match replaces {

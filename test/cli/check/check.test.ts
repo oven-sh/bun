@@ -6305,10 +6305,9 @@ export function f<O>(x: { t?: string } & { a: { code: number } }) {
       expect(stdout).toBe("");
     });
 
-    // TypeScript caches the variances it measures while another measurement is still in progress. 7.1 restarts from the cycle's
-    // first-declared type, so here the result doesn't depend on check order. In 7.0 it does: `tsc --singleThreaded` reports the
-    // error in model.ts only if global.ts is checked first. For a type in two cycles it can still depend on it, in 7.1 too.
-    describe("variances of these mutually recursive types don't depend on check order", () => {
+    // TypeScript caches the variances it measures while another measurement is still in progress, so they depend on which type of
+    // a cycle is compared first. Here it reports the error in model.ts only if global.ts is checked first.
+    describe("variances of mutually recursive types depend on check order", () => {
       const files = {
         "directives.ts": `
 export interface Binding<Value = any, Modifiers extends string = string> {
@@ -6355,22 +6354,26 @@ dynamic.getSSRProps = binding => {
 `,
       };
 
-      const { "global.ts": _, ...withoutGlobal } = files;
-      for (const [name, program] of [
-        ["reports the error when an earlier file compares another type first", files],
-        ["reports the same error without that file", withoutGlobal],
-      ] as const) {
-        test.each([1, 8])(`${name}, on %d threads`, async threads => {
-          using dir = project(program);
+      test.each([1, 8])(
+        "reports the error when an earlier file compares another type first, on %d threads",
+        async threads => {
+          using dir = project(files);
           const { stdout } = await check(dir, ["--threads", String(threads)]);
           expect(stdout).toMatchInlineSnapshot(`
-            "model.ts(11,48): error TS2345: Argument of type 'Binding<any, string>' is not assignable to parameter of type 'Binding<any, "number">'.
-              Types of property 'dir' are incompatible.
-                Type 'ObjectDirective<any, any, string>' is not assignable to type 'ObjectDirective<any, any, "number">'.
-                  Type 'string' is not assignable to type '"number"'."
-          `);
-        });
-      }
+          "model.ts(11,48): error TS2345: Argument of type 'Binding<any, string>' is not assignable to parameter of type 'Binding<any, "number">'.
+            Types of property 'dir' are incompatible.
+              Type 'ObjectDirective<any, any, string>' is not assignable to type 'ObjectDirective<any, any, "number">'.
+                Type 'string' is not assignable to type '"number"'."
+        `);
+        },
+      );
+
+      test.each([1, 8])("reports nothing without that file, on %d threads", async threads => {
+        const { "global.ts": _, ...withoutGlobal } = files;
+        using dir = project(withoutGlobal);
+        const { stdout } = await check(dir, ["--threads", String(threads)]);
+        expect(stdout).toBe("");
+      });
     });
 
     // The argument is wrong: without the cycle through `keyof typeof shapes`, TypeScript reports TS2345. Inside the initializer

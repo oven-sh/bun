@@ -1151,8 +1151,6 @@ impl<'s> Program<'s> {
             is_marker_comparison: false,
             is_trial_comparison: false,
             variances_in_progress: Vec::new(),
-            variances_marked_empty: Vec::new(),
-            suspended_variances: Vec::new(),
             unfinished_measurements: Vec::new(),
             last_measurement_cycle: MeasurementCycle::default(),
             has_uncommitted_measurement_cycle: false,
@@ -2892,10 +2890,6 @@ pub struct Checker<'p, 's> {
     /// What the next probe of `are_variances_order_independent` reuses.
     spare_of_probes: Option<Box<Spare<'s>>>,
     variances_in_progress: Vec<Sym>,
-    /// In-progress symbols that a cycle re-entered. Their variances read as empty until the measurement finishes.
-    variances_marked_empty: Vec<Sym>,
-    /// Measurements suspended by a restart. Their marker types still count as marker types.
-    suspended_variances: Vec<Sym>,
     unfinished_measurements: Vec<UnfinishedMeasurement>,
     last_measurement_cycle: MeasurementCycle,
     has_uncommitted_measurement_cycle: bool,

@@ -2790,15 +2790,6 @@ impl<'p, 's> Checker<'p, 's> {
         })
     }
 
-    /// `compareSymbols`, limited to comparing the first declarations.
-    pub(super) fn compare_symbols(&self, s: Sym, t: Sym) -> std::cmp::Ordering {
-        let program_position = |symbol: Sym| {
-            let (_, file, pos) = self.symbol_position(symbol)?;
-            Some(self.position_in_program_order(file, pos))
-        };
-        some_first(program_position(s), program_position(t))
-    }
-
     /// `compareTypeNames`
     fn compare_type_names(&self, a: TypeId, b: TypeId) -> std::cmp::Ordering {
         // FOR SPEED: the alias type arguments are computed only for two instantiations of one alias.

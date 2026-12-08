@@ -85,6 +85,52 @@ class Orders<T> {
     [],
   ],
   [
+    "a member of a mapped type",
+    `declare function computed<T>(compute: () => T): () => T;
+type Methods<T> = { [K in keyof T as T[K] extends () => unknown ? K : never]: T[K] };
+class Orders<T> {
+  item!: T;
+  billing = inject(Billing);
+  users = computed(() => this.billing.users);
+}
+class Users<T> {
+  item!: T;
+  orders() {
+    return (null! as Methods<Orders<string>>).users;
+  }
+}
+class Billing<T> {
+  item!: T;
+  users = inject(Users<T>);
+}
+`,
+    [],
+  ],
+  [
+    "the name of a member",
+    `declare function computed<T>(compute: () => T): () => T;
+class Orders<T> {
+  item!: T;
+  billing = inject(Billing);
+  users = computed(() => this.billing.users);
+}
+class Users<T> {
+  item!: T;
+  on<K extends keyof Orders<string>>(key: K, listener: (value: Orders<string>[K]) => void) {
+    return this;
+  }
+  onUsers() {
+    return this.on("users", value => void value);
+  }
+}
+class Billing<T> {
+  item!: T;
+  users = inject(Users<T>);
+}
+`,
+    [],
+  ],
+  [
     "fields that are made from each other",
     `class Orders<T> {
   item!: T;

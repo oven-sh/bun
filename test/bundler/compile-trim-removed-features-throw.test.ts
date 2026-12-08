@@ -206,3 +206,38 @@ for (const kind of ["plain", "aot"] as const) {
     },
   );
 }
+
+const callsOfRemovedMembers = [
+  "Bun.FFI.ptr(new Uint8Array(8))",
+  ...Object.keys((Bun as any).FFI.read).map(name => `Bun.FFI.read.${name}(0)`),
+  "Bun.FFI.CString(0)",
+  "new Bun.FFI.CString(0)",
+  `Bun.$.braces("{a,b}")`,
+  `Bun.$.escape("a b")`,
+];
+
+for (const kind of ["plain", "aot"] as const) {
+  test.skipIf(!canTrim || (kind === "aot" && !!unsupported))(
+    `the members of Bun.FFI and Bun.$ throw without ffi and shell${kind === "aot" ? " (--aot)" : ""}`,
+    async () => {
+      using dir = tempDir("compile-trim-removed-members", {
+        "program.js": callsOfRemovedMembers
+          .map(call => `try { console.log(typeof ${call}); } catch (error) { console.log(error.code); }`)
+          .join("\n"),
+      });
+      const cwd = String(dir);
+      const executable = join(cwd, "program");
+      await Bun.build({
+        entrypoints: [join(cwd, "program.js")],
+        compile: { outfile: executable, trim: { remove: ["ffi", "shell"] }, aot: kind === "aot" },
+      });
+      const { stdout, exitCode } = await spawned([executable], cwd);
+      const answers = stdout.split("\n");
+      expect(callsOfRemovedMembers.map((call, index) => `${call}: ${answers[index]}`)).toEqual(
+        callsOfRemovedMembers.map(call => `${call}: ERR_FEATURE_REMOVED`),
+      );
+      expect(exitCode).toBe(0);
+    },
+    120_000,
+  );
+}

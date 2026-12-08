@@ -8,12 +8,18 @@ use crate::model::{
 };
 use crate::settings::collect_requirements;
 
-const ALWAYS_ENTERED: [Feature; 4] = [
+const ALWAYS_ENTERED: [Feature; 5] = [
+    Feature::BundledRootCerts,
     Feature::Bunfig,
     Feature::CliOptions,
     Feature::CrashReport,
     Feature::Profilers,
 ];
+
+// No program names them. Whatever verifies a certificate reads them, so each feature with an edge to them keeps them.
+const RETAINED_BY_EVERY_EDGE: Feature = Feature::BundledRootCerts;
+// Where it has no such edge, what reads them is in code that every executable keeps, or the edges are not known.
+const VERIFIES_CERTIFICATES: Feature = Feature::HttpClient;
 
 const ENGINE_FEATURES_OUTSIDE_LANGUAGE: [Feature; 3] =
     [Feature::WebAssembly, Feature::Inspector, Feature::Profilers];
@@ -86,7 +92,7 @@ impl RetainedFeatures {
 pub fn decide(input: &TrimInput<'_>, edges: &FeatureEdges) -> Decision {
     let request = input.request;
     let requirements = collect_requirements(input.settings);
-    let mut retained = compute_seed(input, &requirements);
+    let mut retained = compute_seed(input, &requirements, edges);
     retain_what_allowed_builtins_need(&mut retained, edges);
     if !request.removes_unused {
         retain_all_a_program_can_enter(&mut retained, input);
@@ -125,7 +131,11 @@ pub fn decide(input: &TrimInput<'_>, edges: &FeatureEdges) -> Decision {
     }
 }
 
-fn compute_seed(input: &TrimInput<'_>, requirements: &[OptionRequirement]) -> RetainedFeatures {
+fn compute_seed(
+    input: &TrimInput<'_>,
+    requirements: &[OptionRequirement],
+    edges: &FeatureEdges,
+) -> RetainedFeatures {
     let mut seed = RetainedFeatures {
         set: FeatureSet::EMPTY,
         reasons: Vec::new(),
@@ -158,8 +168,12 @@ fn compute_seed(input: &TrimInput<'_>, requirements: &[OptionRequirement]) -> Re
         let features = option.requirement.required_features();
         seed.insert_set(&features, RetainReason::RequiredByOption(index));
     }
+    let edges_retain_certificates =
+        (edges.leaving(VERIFIES_CERTIFICATES).iter()).any(|edge| edge.to == RETAINED_BY_EVERY_EDGE);
     for feature in ALWAYS_ENTERED {
-        seed.insert(feature, RetainReason::AlwaysEntered);
+        if feature != RETAINED_BY_EVERY_EDGE || !edges_retain_certificates {
+            seed.insert(feature, RetainReason::AlwaysEntered);
+        }
     }
     for (index, unseen) in input.used.causes.iter().enumerate() {
         let features = features_reachable_by(unseen.cause);
@@ -300,7 +314,7 @@ fn close(retained: &mut RetainedFeatures, edges: &FeatureEdges) {
     let mut worklist: VecDeque<Feature> = retained.set.iter().collect();
     while let Some(feature) = worklist.pop_front() {
         for edge in edges.leaving(feature) {
-            if !edge.is_followed {
+            if !edge.is_followed && edge.to != RETAINED_BY_EVERY_EDGE {
                 continue;
             }
             let reason = RetainReason::NeededBy {
@@ -441,6 +455,48 @@ mod tests {
                 feature: second,
                 strength: Reference,
             })
+        );
+    }
+
+    #[test]
+    fn root_certificates_stay_with_each_feature_that_has_an_edge_to_them() {
+        let certificates = Feature::BundledRootCerts;
+        let readers = edges(&[
+            (Feature::HttpClient, certificates, RecoverableGuard, false),
+            (Feature::Tls, certificates, RecoverableGuard, false),
+            (Feature::Tls, Feature::HotReload, RecoverableGuard, false),
+        ]);
+        for feature in [Feature::HttpClient, Feature::Tls] {
+            let decision = decide_with_edges(&using(&[feature]), &removing_unused(), &readers);
+            assert_eq!(
+                decision.reason_of(certificates),
+                Some(RetainReason::NeededBy {
+                    feature,
+                    strength: RecoverableGuard,
+                })
+            );
+            assert!(decision.unused.contains(Feature::HotReload));
+        }
+        let decision = decide_with_edges(&using(&[Feature::Glob]), &removing_unused(), &readers);
+        assert_eq!(decision.removal_of(certificates), Removal::Unused);
+
+        let request = TrimRequest {
+            remove: vec![TrimFeature::BundledRootCerts],
+            ..removing_unused()
+        };
+        let decision = decide_with_edges(&using(&[Feature::Tls]), &request, &readers);
+        assert_eq!(decision.removal_of(certificates), Removal::Requested);
+    }
+
+    #[test]
+    fn root_certificates_always_stay_where_the_http_client_has_no_edge_to_them() {
+        let certificates = Feature::BundledRootCerts;
+        let readers = edges(&[(Feature::Tls, certificates, RecoverableGuard, false)]);
+        let decision =
+            decide_with_edges(&using(&[Feature::HttpClient]), &removing_unused(), &readers);
+        assert_eq!(
+            decision.reason_of(certificates),
+            Some(RetainReason::AlwaysEntered)
         );
     }
 

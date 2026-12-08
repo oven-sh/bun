@@ -1289,14 +1289,19 @@ pub(crate) extern "C" fn Bun__AOT__runsTestFilesAgain() -> bool {
 pub(crate) extern "C" fn Bun__AOT__isBetweenLoadOfTestFileAndItsCallbacks(
     global: &bun_jsc::JSGlobalObject,
 ) -> bool {
-    let Some(file) = crate::test_runner::bun_test::clone_active_strong() else {
+    if crate::test_runner::jest::Jest::runner().is_none() {
         return false;
-    };
-    file.is_loading.get()
-        && global
-            .bun_vm()
-            .pending_internal_promise()
-            .is_some_and(|load| load.status() != bun_jsc::js_promise::Status::Pending)
+    }
+    bun_removable_features::removable_body_behind_value!(Test, {
+        let Some(file) = crate::test_runner::bun_test::clone_active_strong() else {
+            return false;
+        };
+        file.is_loading.get()
+            && global
+                .bun_vm()
+                .pending_internal_promise()
+                .is_some_and(|load| load.status() != bun_jsc::js_promise::Status::Pending)
+    })
 }
 
 /// BunCompiledModules.cpp. Immediates that were set have yet to run.

@@ -656,7 +656,9 @@ impl FakeTimers {
         u32::from(
             self.active.get()
                 && (self.firing.get() > 0
-                    || self.drives.with_taken(|drives| drives.iter().any(|drive| drive.during_tick))),
+                    || bun_removable_features::removable_body_behind_value!(Test, {
+                        self.drives.with_taken(|drives| drives.iter().any(|drive| drive.during_tick))
+                    })),
         )
     }
 
@@ -751,7 +753,9 @@ impl FakeTimers {
                     tag if tag.is_js_timer() => {
                         discard_js_timer(timer);
                     }
-                    EventLoopTimerTag::CronJob => (*CronJob::from_timer_ptr(timer)).stop_now(),
+                    EventLoopTimerTag::CronJob => bun_removable_features::removable_body_behind_value!(Cron, {
+                        (*CronJob::from_timer_ptr(timer)).stop_now()
+                    }),
                     tag => debug_assert!(
                         false,
                         "{} timer in the fake heap has no release path",

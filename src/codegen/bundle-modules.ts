@@ -21,8 +21,8 @@ import { bundleEach } from "./bundle-each.ts";
 import { bundleBuiltinFunctions } from "./bundle-functions.ts";
 import { createAssertClientJS, createLogClientJS } from "./client-js.ts";
 import { getJS2NativeCPP } from "./generate-js2native.ts";
-import { readOptions, writeOutputs, type Outputs } from "./generator.ts";
-import { checkAscii, engineStamp, importPath, isTypeScriptSource, sourceStamp } from "./helpers.ts";
+import { fail, readOptions, writeOutputs, type Outputs } from "./generator.ts";
+import { checkAscii, engineStamp, errorIn, importPath, isTypeScriptSource, sourceStamp } from "./helpers.ts";
 import { createInternalModuleRegistry, idToEnumName } from "./internal-module-registry-scanner.ts";
 import { encodeLazyFunctionTable, findLazyFunctions } from "./lazy-function-table.ts";
 import { recordedPointer, removableFeatures } from "./removable-entry-points.ts";
@@ -157,8 +157,8 @@ const preprocessed = new Map<string, string>();
 for (const id of jsModules) {
   try {
     preprocessed.set(id, preprocessModule(id));
-  } catch (cause) {
-    throw new Error(`While processing src/js/${id}`, { cause });
+  } catch (thrown) {
+    fail(errorIn(`src/js/${id}`, thrown));
   }
 }
 

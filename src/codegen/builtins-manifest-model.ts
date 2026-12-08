@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { builtinFunctionFiles, builtinFunctionIds } from "./builtin-function-ids.ts";
 import { registerNativeCall } from "./generate-js2native.ts";
-import { isTypeScriptSource } from "./helpers.ts";
+import { errorIn, isTypeScriptSource } from "./helpers.ts";
 import { createInternalModuleRegistry } from "./internal-module-registry-scanner.ts";
 
 const BASE = path.join(import.meta.dirname, "../js");
@@ -111,8 +111,8 @@ export function nativeCalls(typesOnly: ReadonlySet<string>): NativeCall[] {
     let code: string;
     try {
       code = transpiler.transformSync(source);
-    } catch (cause) {
-      throw new Error(`While reading ${file}`, { cause });
+    } catch (thrown) {
+      throw errorIn(file, thrown);
     }
     const calls = new Set(code.matchAll(nativeCall).map(keyOf));
     for (const match of source.matchAll(nativeCall)) {

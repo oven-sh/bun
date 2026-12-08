@@ -2,6 +2,7 @@ import { isAscii } from "buffer";
 import { createHash } from "crypto";
 import fs from "fs";
 import path from "path";
+import { BuildError } from "../../scripts/build/error.ts";
 
 export function cap(str: string) {
   return str[0].toUpperCase() + str.slice(1);
@@ -80,6 +81,11 @@ export function readdirRecursiveWithExclusionsAndExtensionsSync(
         ? fullPath
         : [];
   });
+}
+
+/** Not `{ cause }`: Bun prints none that comes from Bun.Transpiler, which calls every text `input.ts`. */
+export function errorIn(file: string, thrown: unknown): BuildError {
+  return new BuildError(`in ${file}\n${Bun.inspect(thrown).replaceAll(/\binput\.tsx?(?=:)/g, () => file)}`);
 }
 
 /** What build/types imports `file` by. Not a relative path: build may be a link, and tsc goes up from where it leads. */

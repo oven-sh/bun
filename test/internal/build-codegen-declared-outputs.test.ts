@@ -21,7 +21,7 @@ import { quote } from "../../scripts/build/shell.ts";
 import type { Sources } from "../../scripts/glob-sources.ts";
 import { builtinFunctionFiles } from "../../src/codegen/builtin-function-ids.ts";
 import { bundleEach } from "../../src/codegen/bundle-each.ts";
-import { readdirRecursive } from "../../src/codegen/helpers.ts";
+import { errorIn, readdirRecursive } from "../../src/codegen/helpers.ts";
 
 /** A fully-populated fake toolchain. */
 function mockToolchain(): Toolchain {
@@ -299,6 +299,19 @@ test("what an editor leaves in src/js is no built-in, as the steps do not know o
   });
   expect(readdirRecursive(join(String(dir), "node"))).toEqual([join(String(dir), "node", "a.ts")]);
   expect([...builtinFunctionFiles(join(String(dir), "builtins")).keys()]).toEqual(["C.ts"]);
+});
+
+test.each([
+  ["a;\nlet = = 1;", ["error: Unexpected =", "at src/js/a.ts:2:7"]],
+  ["const a = 1;\na = 2;\nconst b = 1;\nb = 2;", ["at src/js/a.ts:2:1", "at src/js/a.ts:4:1"]],
+])("errorIn() says what is wrong with %j, and where", (text, parts) => {
+  let message = "";
+  try {
+    new Bun.Transpiler({ loader: "ts" }).transformSync(text);
+  } catch (thrown) {
+    message = errorIn("src/js/a.ts", thrown).format();
+  }
+  expect(parts.filter(part => !message.includes(part))).toEqual([]);
 });
 
 describe("bundleEach", () => {

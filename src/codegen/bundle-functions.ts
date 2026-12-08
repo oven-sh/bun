@@ -50,7 +50,8 @@ import { sliceSourceCode, type MacroOptions } from "./builtin-parser.ts";
 import { bundleEach } from "./bundle-each.ts";
 import { createAssertClientJS, createLogClientJS } from "./client-js.ts";
 import { getJS2NativeDTS } from "./generate-js2native.ts";
-import { cap, checkAscii, importPath, low } from "./helpers.ts";
+import { fail } from "./generator.ts";
+import { cap, checkAscii, errorIn, importPath, low } from "./helpers.ts";
 import { beginGuardedBody, endGuardedBody, removableFeatures } from "./removable-entry-points.ts";
 import {
   applyGlobalReplacements,
@@ -385,8 +386,8 @@ export async function bundleBuiltinFunctions(args: BundleBuiltinFunctionsArgs) {
   const parsed = Array.from(builtinFunctionFiles(SRC_DIR).values(), filename => {
     try {
       return { basename: path.basename(filename, ".ts"), ...parseFile(filename, args, args.requireTransformer) };
-    } catch (cause) {
-      throw new Error(`While processing ${filename}`, { cause });
+    } catch (thrown) {
+      fail(errorIn(filename, thrown));
     }
   });
 

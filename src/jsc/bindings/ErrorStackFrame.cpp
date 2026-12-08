@@ -115,8 +115,7 @@ static unsigned startOfStatementThatBeginsWithLoad(StringView source, unsigned i
 ZigStackFramePosition getAdjustedPositionForBytecode(JSC::CodeBlock* code, JSC::BytecodeIndex bc)
 {
     auto expr = code->expressionInfoForBytecodeIndex(bc);
-    // Expression info has offsets only. The provider derives the line and the column from the divot.
-    auto lineColumn = code->source().provider()->documentLineColumnForOffset(expr.divot);
+    auto lineColumn = code->lineColumnForBytecodeIndex(bc);
 
     ZigStackFramePosition pos {
         .line_zero_based = OrdinalNumber::fromOneBasedInt(lineColumn.line).zeroBasedInt(),

@@ -1113,6 +1113,11 @@ impl ModuleGraph {
         self.holder(file, symbol).is_some().then_some(module)
     }
 
+    /// Sorted. `names.name` with `const names = await import("./module")`, where the name is a variable of the module.
+    pub fn members_of_import_calls(&self, file: FileId) -> &[ExprId] {
+        &self.row(file).members_of_import_calls
+    }
+
     /// The module of `const { name } = await import("./module")`, where each name is a variable of the module.
     pub fn module_of_pattern(&self, file: FileId, pattern: PatId) -> Option<ModuleRef> {
         find(&self.row(file).patterns_of_import_calls, pattern)

@@ -106,6 +106,7 @@ pub(super) struct FileRow {
     pub unread_sites: Vec<(ExprId, bool)>,
     pub destructured_holders: Vec<(ExprId, (SymbolId, ModuleRef))>,
     pub patterns_of_import_calls: Vec<(PatId, ModuleRef)>,
+    pub members_of_import_calls: Vec<ExprId>,
     pub holders: Vec<Holder>,
     pub holders_by_call: OnceLock<Vec<u32>>,
     pub answer_members: Vec<(ExprId, AnswerMember)>,

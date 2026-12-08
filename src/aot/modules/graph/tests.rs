@@ -68,6 +68,7 @@ fn source_text_file(file: FileId) -> FileRow {
         unread_sites: Vec::new(),
         destructured_holders: Vec::new(),
         patterns_of_import_calls: Vec::new(),
+        members_of_import_calls: Vec::new(),
         holders: Vec::new(),
         holders_by_call: OnceLock::new(),
         answer_members: Vec::new(),

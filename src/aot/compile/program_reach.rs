@@ -387,6 +387,7 @@ struct FileScan<'a, 's> {
     units_placed_by_text: Vec<(u32, u32)>,
     units_of_private_names: FxHashMap<PrivateNameId, u32>,
     units_of_references: RefCell<Vec<u32>>,
+    references: ReferencesOfFile,
     has_compiled_components: bool,
 }
 
@@ -415,6 +416,7 @@ impl<'a, 's> FileScan<'a, 's> {
             units_placed_by_text: Vec::new(),
             units_of_private_names: FxHashMap::default(),
             units_of_references: RefCell::new(Vec::new()),
+            references: ReferencesOfFile::default(),
             has_compiled_components: parsed_source(input.files, file)
                 .is_some_and(|source| source.has_compiled_components),
         }
@@ -1427,7 +1429,6 @@ impl<'a, 's> FileScan<'a, 's> {
         let imports = graph.import_bindings(self.file);
         let has_enums = !hir.enums.is_empty();
         let names_known_objects = has_enums || graph.kind(self.file) == ModuleKind::Data;
-        let references = ReferencesOfFile::default();
         for reference in self.expressions() {
             if !matches!(hir[reference].kind, ExprKind::Ident(_))
                 || !bound.is_evaluated_ident(reference)
@@ -1482,12 +1483,7 @@ impl<'a, 's> FileScan<'a, 's> {
             }
             if let Some(interest) =
                 self.interest_in_symbol_bound_as(symbol, binding, Some(reference))
-                && !self.add_names_read_off_namespace(
-                    &references,
-                    (symbol, reference),
-                    binding,
-                    interest,
-                )
+                && !self.add_names_read_off_namespace((symbol, reference), binding, interest)
             {
                 match self.split_interest_of_heritage(reference, interest) {
                     Some((extending, needed_by_definition)) => {
@@ -1568,6 +1564,8 @@ impl<'a, 's> FileScan<'a, 's> {
     fn add_members(&mut self) {
         let (hir, graph) = (self.hir, self.input.graph);
         let decisions = &self.input.files.analysis(self.file).decisions;
+        // The calls of `import()` say which names are read off what they load.
+        let read_off_import_calls = graph.members_of_import_calls(self.file);
         for access in self.expressions() {
             match hir[access].kind {
                 ExprKind::Dot { .. } | ExprKind::Index { .. }
@@ -1575,7 +1573,7 @@ impl<'a, 's> FileScan<'a, 's> {
                 _ => continue,
             }
             self.add_private_name_of_access(access);
-            if self.is_read_off_import_call(access) {
+            if read_off_import_calls.binary_search(&access).is_ok() {
                 continue;
             }
             let interest = match graph.member(self.file, access) {
@@ -1924,7 +1922,6 @@ impl<'a, 's> FileScan<'a, 's> {
     fn add_loads(&mut self) {
         let graph = self.input.graph;
         let analysis = self.input.files.analysis(self.file);
-        let references = ReferencesOfFile::default();
         for site in analysis.import_sites {
             let (call, is_object_followed) = match site.kind {
                 ImportSiteKind::ImportEquals(declaration) => {
@@ -1991,7 +1988,7 @@ impl<'a, 's> FileScan<'a, 's> {
                         {
                             self.units.interests[region].push(Interest::FileLeftToLoader(file));
                         }
-                        let names = self.find_names_read_off(&references, call, Holds::Promise);
+                        let names = self.find_names_read_off(call, Holds::Promise);
                         if let Some(names) = names {
                             let resolves = Interest::CalledExport(target, known::then);
                             self.units.interests[region].push(resolves);
@@ -2043,7 +2040,7 @@ impl<'a, 's> FileScan<'a, 's> {
                     }
                     let names = match site.kind {
                         ImportSiteKind::ImportCall(call) => {
-                            self.find_names_read_off(&references, call, Holds::Promise)
+                            self.find_names_read_off(call, Holds::Promise)
                         }
                         _ => None,
                     };

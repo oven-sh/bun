@@ -66,16 +66,19 @@ impl FileBinder<'_, '_> {
                 {
                     continue;
                 }
-                let Some(Binding::Symbol(symbol)) = bound.static_binding(reference) else {
+                let Binding::Symbol(symbol) = bound.binding(reference) else {
                     continue;
                 };
-                if let Ok(at) = holders.binary_search_by_key(&symbol, |&(holder, _)| holder) {
+                if let Ok(at) = holders.binary_search_by_key(&symbol, |&(holder, _)| holder)
+                    && bound.static_binding(reference).is_some()
+                {
                     self.bind_name_read_off_holder(reference, holders[at].1);
                 }
             }
         }
         let patterns = &mut self.imports.patterns_of_import_calls;
         patterns.shared_sort_unstable_by_key(|&(pattern, _)| pattern);
+        self.imports.members_of_import_calls.sort_unstable();
     }
 
     /// The options may ask for another type when the program runs, and then the file is another module.
@@ -258,8 +261,11 @@ impl FileBinder<'_, '_> {
 
     fn bind_name_read_off_holder(&mut self, reference: ExprId, module: ModuleRef) {
         if let Some((_, name)) = enclosing_member(self.hir, self.bound, reference) {
-            if self.find_variable_named(module, name).is_some() {
-                self.bind_enclosing_member(reference, StandsFor::ImportedNamespace(module));
+            let namespace = StandsFor::ImportedNamespace(module);
+            if self.find_variable_named(module, name).is_some()
+                && let Some((member, _)) = self.bind_enclosing_member(reference, namespace)
+            {
+                self.imports.members_of_import_calls.push(member);
             }
         } else if let (_, Parent::VarInit(declaration)) = self.find_user(reference) {
             self.bind_names_of_pattern(self.hir[declaration].pat, module);

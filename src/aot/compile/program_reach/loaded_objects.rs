@@ -9,7 +9,6 @@ use bun_sema::hir::{
     BinOp, CallId, ExprId, ExprKind, Flags, FnId, FnKind, MemberKey, NodeData, PatId, PatKind,
     PropKey, PropKind, StmtId, StmtKind, UnOp, VarKind,
 };
-use bun_sema::program::Sym;
 use smallvec::{SmallVec, smallvec};
 
 use super::{FileScan, Interest, is_only_read, module_with_code};
@@ -32,43 +31,67 @@ pub(super) struct NameRead {
     is_variable: bool,
 }
 
+/// What the search asks of a file, found when it is asked for the first time.
 #[derive(Default)]
 pub(super) struct ReferencesOfFile {
-    sorted: OnceCell<Vec<(SymbolId, ExprId)>>,
+    by_symbol: OnceCell<ReferencesBySymbol>,
+    /// Sorted: the variables of the file that other files read, or that no expression names where they are read.
+    read_elsewhere: OnceCell<Vec<SymbolId>>,
 }
 
-impl ReferencesOfFile {
-    fn of(&self, scan: &FileScan<'_, '_>, symbol: SymbolId) -> &[(SymbolId, ExprId)] {
-        let sorted = self.sorted.get_or_init(|| collect_references(scan));
-        let first = sorted.partition_point(|reference| reference.0 < symbol);
-        let count = sorted[first..].partition_point(|reference| reference.0 == symbol);
-        &sorted[first..first + count]
+struct ReferencesBySymbol {
+    /// Where the references to each symbol begin.
+    firsts: Vec<u32>,
+    references: Vec<ExprId>,
+}
+
+impl ReferencesBySymbol {
+    fn collect(scan: &FileScan<'_, '_>) -> ReferencesBySymbol {
+        let (hir, bound) = (scan.hir, scan.bound);
+        let decisions = &scan.input.files.analysis(scan.file).decisions;
+        let named: Vec<(SymbolId, ExprId)> = scan
+            .expressions()
+            .filter(|&reference| {
+                bound.is_evaluated_ident(reference)
+                    && matches!(hir[reference].kind, ExprKind::Ident(_))
+                    && !decisions.is_dead_expr(reference)
+                    && !bound.is_in_type_query(reference)
+            })
+            .filter_map(|reference| match bound.binding(reference) {
+                Binding::Symbol(symbol) => Some((symbol, reference)),
+                _ => None,
+            })
+            .collect();
+        let symbol_count = named.iter().map(|it| it.0.idx() + 1).max().unwrap_or(0);
+        let mut firsts = vec![0u32; symbol_count + 1];
+        for (symbol, _) in &named {
+            firsts[symbol.idx() + 1] += 1;
+        }
+        let mut count = 0;
+        for first in &mut firsts {
+            count += *first;
+            *first = count;
+        }
+        let mut places = firsts.clone();
+        let mut references = vec![ExprId(0); named.len()];
+        for (symbol, reference) in named {
+            let place = &mut places[symbol.idx()];
+            references[*place as usize] = reference;
+            *place += 1;
+        }
+        ReferencesBySymbol { firsts, references }
     }
-}
 
-fn collect_references(scan: &FileScan<'_, '_>) -> Vec<(SymbolId, ExprId)> {
-    let (hir, bound) = (scan.hir, scan.bound);
-    let decisions = &scan.input.files.analysis(scan.file).decisions;
-    let mut references: Vec<(SymbolId, ExprId)> = scan
-        .expressions()
-        .filter(|&reference| {
-            matches!(hir[reference].kind, ExprKind::Ident(_))
-                && bound.is_evaluated_ident(reference)
-                && !decisions.is_dead_expr(reference)
-                && !bound.is_in_type_query(reference)
-        })
-        .filter_map(|reference| match bound.binding(reference) {
-            Binding::Symbol(symbol) => Some((symbol, reference)),
-            _ => None,
-        })
-        .collect();
-    references.sort_unstable();
-    references
+    fn of(&self, symbol: SymbolId) -> &[ExprId] {
+        match self.firsts.get(symbol.idx()..symbol.idx() + 2) {
+            Some(&[first, end]) => &self.references[first as usize..end as usize],
+            _ => &[],
+        }
+    }
 }
 
 struct Search<'f, 'a, 's> {
     scan: &'f FileScan<'a, 's>,
-    references: &'f ReferencesOfFile,
     pending: SmallVec<[(ExprId, Holds); 8]>,
     variables: SmallVec<[(SymbolId, Holds); 4]>,
     functions: SmallVec<[(FnId, Holds); 4]>,
@@ -78,18 +101,12 @@ struct Search<'f, 'a, 's> {
 
 impl FileScan<'_, '_> {
     /// The names read off the object of a module that `value` holds or promises, unless the object goes out of sight.
-    pub(super) fn find_names_read_off(
-        &self,
-        references: &ReferencesOfFile,
-        value: ExprId,
-        holds: Holds,
-    ) -> Option<Vec<NameRead>> {
+    pub(super) fn find_names_read_off(&self, value: ExprId, holds: Holds) -> Option<Vec<NameRead>> {
         if !self.input.makes_executable {
             return None;
         }
         let mut search = Search {
             scan: self,
-            references,
             pending: smallvec![(value, holds)],
             variables: SmallVec::new(),
             functions: SmallVec::new(),
@@ -117,7 +134,6 @@ impl FileScan<'_, '_> {
     /// `import * as names`, where what is read off the object is in sight though the object itself goes somewhere.
     pub(super) fn add_names_read_off_namespace(
         &mut self,
-        references: &ReferencesOfFile,
         (symbol, reference): (SymbolId, ExprId),
         binding: ImportBinding,
         interest: Interest,
@@ -133,7 +149,7 @@ impl FileScan<'_, '_> {
         else {
             return false;
         };
-        let names = self.find_names_read_off(references, reference, Holds::Object);
+        let names = self.find_names_read_off(reference, Holds::Object);
         let Some(names) = names else {
             return false;
         };
@@ -147,42 +163,37 @@ impl FileScan<'_, '_> {
         true
     }
 
-    /// The call says which names are read off what it loads.
-    pub(super) fn is_read_off_import_call(&self, access: ExprId) -> bool {
-        let graph = self.input.graph;
-        if !self.input.makes_executable || graph.member_binding(self.file, access).is_none() {
-            return false;
-        }
-        let Some((object, _)) = self.hir.member_key(access) else {
-            return false;
-        };
-        let object = self.hir.skip_type_assertions(object);
-        let symbol = match self.hir[object].kind {
-            ExprKind::Ident(_) => match self.bound.binding(object) {
-                Binding::Symbol(symbol) => symbol,
-                _ => return false,
-            },
-            _ => return false,
-        };
-        matches!(
-            graph.import_binding(self.file, symbol),
-            ImportBinding::Local
-        ) && !graph
-            .holders(self.file)
-            .iter()
-            .any(|it| it.symbol == symbol)
+    fn references_to(&self, symbol: SymbolId) -> &[ExprId] {
+        let found = &self.references.by_symbol;
+        found
+            .get_or_init(|| ReferencesBySymbol::collect(self))
+            .of(symbol)
     }
 
-    fn is_seen_by_other_files(&self, symbol: SymbolId) -> bool {
-        let named = Sym {
-            file: self.file,
-            id: symbol,
-        };
-        let graph = self.input.graph;
-        let mut exports = graph.exports(self.file).iter();
+    fn list_variables_read_elsewhere(&self) -> Vec<SymbolId> {
+        let exports = self.input.graph.exports(self.file).iter();
+        let exported = exports.filter_map(|export| match export.binding {
+            ExportBinding::Variable(variable) if variable.file == self.file => Some(variable.id),
+            _ => None,
+        });
+        let analysis = self.input.files.analysis(self.file);
+        let without_expression = analysis.bindings_read_without_expression(self.hir, self.bound);
+        let without_expression = without_expression.filter_map(|binding| match binding {
+            Binding::Symbol(symbol) => Some(symbol),
+            _ => None,
+        });
+        let mut found: Vec<SymbolId> = exported.chain(without_expression).collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    fn is_read_elsewhere(&self, symbol: SymbolId) -> bool {
+        let read_elsewhere = &self.references.read_elsewhere;
+        let read_elsewhere = read_elsewhere.get_or_init(|| self.list_variables_read_elsewhere());
         self.bound.is_named_by_export(symbol)
-            || exports.any(|it| matches!(it.binding, ExportBinding::Variable(it) if it == named))
-            || graph.commonjs().is_exported_binding(self.file, symbol)
+            || read_elsewhere.binary_search(&symbol).is_ok()
+            || (self.input.graph.commonjs()).is_exported_binding(self.file, symbol)
     }
 
     fn is_followed_variable(&self, symbol: SymbolId) -> bool {
@@ -204,8 +215,6 @@ impl FileScan<'_, '_> {
             | BindingStability::MappedArgument
             | BindingStability::ContainerMember => false,
         };
-        let analysis = self.input.files.analysis(self.file);
-        let mut without_expression = analysis.bindings_read_without_expression(self.hir, bound);
         let mut functions_of_blocks = bound.runtime.annex_b_functions().iter();
         let mut copied_parameters = bound.runtime.parameter_var_copies().iter();
         is_variable
@@ -213,8 +222,7 @@ impl FileScan<'_, '_> {
             && !functions_of_blocks.any(|it| it.block_symbol == symbol)
             && !copied_parameters.any(|it| it.parameter == symbol)
             && !bound.is_visible_to_eval(symbol)
-            && !self.is_seen_by_other_files(symbol)
-            && !without_expression.any(|binding| binding == Binding::Symbol(symbol))
+            && !self.is_read_elsewhere(symbol)
     }
 
     fn find_function_around(&self, mut statement: StmtId) -> Option<FnId> {
@@ -572,8 +580,9 @@ impl Search<'_, '_, '_> {
         if !self.scan.is_followed_variable(variable) {
             return None;
         }
-        for &(_, reference) in self.references.of(self.scan, variable) {
-            self.scan.bound.static_binding(reference)?;
+        let scan = self.scan;
+        for &reference in scan.references_to(variable) {
+            scan.bound.static_binding(reference)?;
             self.pending.push((reference, holds));
         }
         Some(())
@@ -630,7 +639,8 @@ impl Search<'_, '_, '_> {
         {
             return None;
         }
-        for &(_, reference) in self.references.of(self.scan, name) {
+        let scan = self.scan;
+        for &reference in scan.references_to(name) {
             bound.static_binding(reference)?;
             let (call, _) = self.find_call_of(reference)?;
             self.pending.push((call, result));

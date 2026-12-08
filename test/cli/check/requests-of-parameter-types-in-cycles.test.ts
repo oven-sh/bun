@@ -687,13 +687,49 @@ export {};
     },
     ["a.ts(3,20) TS7024", "a.ts(3,7) TS7022", "a.ts(4,11) TS7024", "a.ts(5,28) TS7018"],
   ],
+  [
+    "a method with a loop in what a callback returns",
+    `declare const rows: number[];
+declare function extend<T extends Record<string, (...args: any[]) => any>>(create: () => T): T;
+export const db = extend(() => ({
+  async find() {
+    let found = null;
+    while (rows.length) {
+      found = await db.get(1);
+    }
+    return { found };
+  },
+  async get(id: number) {
+    return id;
+  },
+}));
+export const found: Promise<{ found: number | null }> = db.find();
+`,
+    [],
+  ],
+  [
+    "a method that calls itself in a loop, in what a callback returns",
+    `declare const rows: number[];
+declare function extend<T extends Record<string, (...args: any[]) => any>>(create: () => T): T;
+export const db = extend(() => ({
+  async find() {
+    let found = null;
+    while (rows.length) {
+      found = await db.find();
+    }
+    return { found };
+  },
+}));
+`,
+    ["a.ts(4,9) TS7023"],
+  ],
 ];
 
 test.concurrent.each(programs.flatMap(program => [1, 8].map(threads => [...program, threads] as const)))(
   "%s",
   async (_title, program, errors, threads) => {
     const files = typeof program === "string" ? { "a.ts": program } : program;
-    expect(await check(files, threads)).toEqual({ errors, exitCode: 1 });
+    expect(await check(files, threads)).toEqual({ errors, exitCode: errors.length ? 1 : 0 });
   },
 );
 

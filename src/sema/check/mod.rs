@@ -5259,7 +5259,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// function. It gets its type immediately, and neither its parameters nor its return type are
     /// requested again. False for a request that tsgo might not make (`eager`).
     fn ends_at_function_in_context_check(&self, i: usize) -> bool {
-        if self.context_checking.is_empty() || self.eager.iter().any(|&from| from > i) {
+        if self.context_checking.is_empty() || self.is_behind_barrier(i + 1) {
             return false;
         }
         let resolution = self.first_resolution_from(i);
@@ -5272,7 +5272,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// for a request that tsgo might not make (`eager`).
     fn ends_at_signature_request_for_inference(&self, i: usize) -> bool {
         if self.signature_requests_for_inference.is_empty()
-            || self.eager.iter().any(|&from| from > i)
+            || self.is_behind_barrier(i + 1)
             || !self.check_mode().is_empty()
         {
             return false;

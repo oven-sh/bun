@@ -4973,6 +4973,7 @@ impl<'p, 's> Checker<'p, 's> {
         // - It gets the type that a read through a class has assigned to the property.
         // - It gets no variances for the type whose variances are being measured.
         // - It gets the mapped type whose key's constraint is being resolved.
+        // - It gets the conditional type that a nested evaluation has cached.
         // - It gets the members that have the error type for the type arguments that are being resolved.
         // - It's below a stale entry, where `findResolutionCycleStartIndex` stops.
         // - It's a type node below a parameter that has its result, where `findResolutionCycleStartIndex` also stops.
@@ -4995,6 +4996,7 @@ impl<'p, 's> Checker<'p, 's> {
                 || self.ends_at_reverse_mapped_inference_in_progress(i)
                 || self.ends_at_default_in_progress(i)
                 || self.ends_at_mapped_type_in_progress(i)
+                || self.ends_at_cached_conditional(i)
                 || self.ends_at_circular_type_arguments(i)
                 || self.ends_at_identical_base_type_in_progress(i)
                 || self.ends_at_function_in_context_check(i)
@@ -5251,6 +5253,23 @@ impl<'p, 's> Checker<'p, 's> {
         let resolution = self.first_resolution_from(i);
         let mut began = self.mapped_type_nodes_in_progress.iter();
         began.any(|&(height, _)| height > i && height <= resolution)
+    }
+
+    /// True if repeating the path from `stack[i]` ends before it reaches a resolution, at a conditional type that has been
+    /// evaluated again since. `getConditionalTypeInstantiation` caches its result when it returns.
+    fn ends_at_cached_conditional(&self, i: usize) -> bool {
+        if self.provisional.is_empty() {
+            return false;
+        }
+        let is_cached = |q: &Query| {
+            matches!(q, Query::Cond(..))
+                && self.provisional.get(q).is_some_and(|entry| {
+                    let frame = self.frames.get(entry.depth as usize);
+                    frame.is_some_and(|frame| frame.serial == entry.serial)
+                })
+        };
+        let resolution = self.first_resolution_from(i);
+        self.stack[i..resolution].iter().any(is_cached)
     }
 
     /// True if the first resolution on the path from `stack[i]` is of type arguments, and the members

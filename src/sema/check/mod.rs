@@ -346,7 +346,8 @@ pub struct Program<'s> {
         ByNode<(FileId, ExprId), TypeId, buffered!(expr_types, of expressions), &'s Session>,
     type_node_types: ByNode<(FileId, TypeNodeId), TypeId, buffered!(type_node_types), &'s Session>,
     /// The flag, here and in `pat_types`, `declared_types` and `constraints`, is true if the type
-    /// is the result of a resolution cycle (`!popTypeResolution()`).
+    /// is the result of a resolution cycle (`!popTypeResolution()`). For an element of a pattern,
+    /// something also has to be reported about it.
     fn_return_types:
         ByNode<(FileId, FnId), (TypeId, bool), buffered!(fn_return_types), &'s Session>,
     pat_types: ByNode<(FileId, PatId), (TypeId, bool), buffered!(pat_types), &'s Session>,

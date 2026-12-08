@@ -2819,6 +2819,13 @@ impl<'p, 's> Checker<'p, 's> {
             let from = (frame.reported_from as usize).min(self.reported.len());
             self.reported_in_cycle = (frame.serial, self.reported[from..].to_vec());
         }
+        // `report_on_circular_pat` evaluates an element of a pattern again only if something is reported here. After the
+        // cycle, the pattern may destructure another type than `any`.
+        let has_errors_to_report = !matches!(
+            self.bound(file).pat_parent[pat.idx()],
+            PatParent::Prop(..) | PatParent::Elem(..)
+        ) || (self.frames.last())
+            .is_some_and(|frame| self.reported.len() > frame.reported_from as usize);
         let left = self.leave(query);
         if self.left_a_cycle {
             let ty = circularity_error_type(self.type_annotation_of_pat(file, pat));
@@ -2832,9 +2839,12 @@ impl<'p, 's> Checker<'p, 's> {
             {
                 self.note_circular_before_parameter_symbol(file, pat);
                 let stored = self.cycle_result();
-                self.p
-                    .pat_types
-                    .insert(&self.task, (file, pat), (ty, true), stored);
+                self.p.pat_types.insert(
+                    &self.task,
+                    (file, pat),
+                    (ty, has_errors_to_report),
+                    stored,
+                );
             }
             if self.is_resolution(query) {
                 self.report_circularity_error_of_pat(query, file, pat);

@@ -51868,6 +51868,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/elements-of-patterns-in-cycles.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/errors-about-types-that-a-cycle-replaces.test.ts": {
     "default": 1500,
     "asan": 6000

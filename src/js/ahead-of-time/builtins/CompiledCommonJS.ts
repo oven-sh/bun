@@ -50,13 +50,10 @@ export function createRequireCacheOverCompiledProgram(requireMap: RequireMap, ow
       return inner[key];
     },
     set(_target, key: string, value) {
-      // The program can read the entry back, and require() never sees it.
-      if (isHidden(key)) {
-        inner[key] = value;
-        return true;
-      }
       $requireCacheWillSet(key, value, owner);
-      requireMap.$set(key, value);
+      // The program can read the entry back, and require() never sees it.
+      if (isHidden(key)) inner[key] = value;
+      else requireMap.$set(key, value);
       return true;
     },
 

@@ -1020,7 +1020,7 @@ impl<'a> Build<'a> {
         let mut sources = self.freeze_projects(shared, programs, &roots, frozen_application)?;
         self.stop_if_errors(Stage::Load)?;
         let provider = self.provider;
-        sources.application.find_files_left_on_disk(&|path| {
+        sources.application.find_files_left_on_disk(files, &|path| {
             provider.is_in_asset(path) || provider.find_package_folder(path).is_some()
         });
         steps.end("freeze the library, paths across the projects");

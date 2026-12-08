@@ -145,9 +145,35 @@ const readByName: Record<string, Form> = {
   allBesideExportedPromise: {
     top: `import "./allBesideExportedPromiseAlone.cjs";`,
     files: {
-      "allBesideExportedPromiseAlone.cjs": `(function (root) { function make() {} make.Promise = exports.Promise = root.Promise; })([globalThis][0]);`,
+      "allBesideExportedPromiseAlone.cjs": `(function (root) { function make() {} make.Promise = exports.Promise = root.Promise; })(globalThis);
+(function (root, factory) { factory(exports, root); })(globalThis, function (exports) { exports.Promise = class {}; });
+exports.Pool = class { constructor(own) { this.Promise = own; } };`,
     },
     statements: `const [names] = await Promise.all([import(MODULE)]); show(names.USED());`,
+  },
+  allBesideEnumWithPromise: {
+    top: `import "./allBesideEnumWithPromiseAlone.cjs";`,
+    files: {
+      "allBesideEnumWithPromiseAlone.cjs": `(function (e) { e[(e.Promise = 1)] = "Promise"; })((exports.Kind = {}));
+(function (e) { e.Promise = "promise"; })((exports.Tag = {}));
+exports.root = globalThis;`,
+    },
+    statements: `const [names] = await Promise.all([import(MODULE)]); show(names.USED());`,
+  },
+  allBesideGuardedPolyfill: {
+    top: `import "./allBesideGuardedPolyfillAlone.cjs";`,
+    files: {
+      "allBesideGuardedPolyfillAlone.cjs": `(function (root) { if (!root.Promise) root.Promise = class {}; root.Promise ??= class {}; })(globalThis);
+if (typeof Promise === "undefined") globalThis.Promise = class {};`,
+    },
+    statements: `const [names] = await Promise.all([import(MODULE)]); show(names.USED());`,
+  },
+  formBesideOptionsWithoutType: {
+    top: `import "./formBesideOptionsWithoutTypeAlone.mjs";`,
+    files: {
+      "formBesideOptionsWithoutTypeAlone.mjs": `import { USED } from MODULE with { type: "tsx" };\nconsole.log(USED());`,
+    },
+    statements: `show((await import(MODULE, { with: {} })).USED());`,
   },
   givenBackByThenOfAll: {
     statements: `const names = await Promise.all([import(MODULE)]).then(([it]) => it); show(names.USED());`,

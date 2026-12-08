@@ -11,8 +11,9 @@ use bun_builtin_sources::{Manifest, VIRTUAL_ROOT};
 use bun_paths::is_absolute;
 use bun_sema::atom::{Atom, known};
 use bun_sema::hir::{CallId, ExprId, ExprKind, File, PropKey, UnOp};
-use bun_sema::program::{CodeView, FileId, Files};
+use bun_sema::program::{CodeAnswer, CodeView, ComputedTargets, FileId, Files};
 use bun_sema::resolve::HostPayload;
+use rustc_hash::FxHashSet;
 
 pub(crate) use self::freeze::{
     FreezeInput, FrozenSources, check_unique_paths_across_projects, count_levels_above_root,
@@ -382,16 +383,36 @@ impl Sources {
         Some(path)
     }
 
-    pub(crate) fn find_files_left_on_disk(&mut self, may_be_embedded: &dyn Fn(&[u8]) -> bool) {
+    pub(crate) fn find_files_left_on_disk(
+        &mut self,
+        files: &Files<'_>,
+        may_be_embedded: &dyn Fn(&[u8]) -> bool,
+    ) {
         let (true, Some(root)) = (self.hides_source_paths, &self.root_of_executable) else {
             return;
         };
+        let path_of = |file: FileId| files.module(file).path.text;
+        // Their `__filename` is their path in the executable. Data is loaded by either path, and `fs` reads it by the one on the disk alone.
+        let mut loaded_as_code = FxHashSet::default();
+        for compiled in (files.compiled_files().iter()).filter_map(|&file| files.compiled(file)) {
+            let sites = (compiled.analysis.import_sites.iter()).zip(compiled.code_answers);
+            for (_, answer) in sites.filter(|(site, _)| site.kind.loads_module()) {
+                let loaded = match answer {
+                    CodeAnswer::File(file) => core::slice::from_ref(file),
+                    CodeAnswer::Computed(ComputedTargets::Modules { files, .. }) => files,
+                    _ => continue,
+                };
+                let code = (loaded.iter()).filter(|&&file| self.kind(file) == SourceKind::Program);
+                loaded_as_code.extend(code.map(|&file| path_of(file)));
+            }
+        }
         let entries = (0..).map(FileId).zip(self.entries.iter());
         let left = entries.filter(|&(file, entry)| {
             let loader = loader_by_name(&entry.diagnostic_path);
             let has_ending = !bun_paths::extension(&entry.diagnostic_path).is_empty();
             let is_module = has_ending && (is_code(loader) || loader == Loader::Json);
             !is_module
+                && !loaded_as_code.contains(path_of(file))
                 && !bun_paths::to_portable(&entry.public_path).starts_with(root)
                 && !may_be_embedded(&entry.diagnostic_path)
                 && !self.entry_points.iter().any(|it| it.file == file)

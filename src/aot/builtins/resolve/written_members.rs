@@ -303,6 +303,7 @@ struct WritesFound {
     hands_mock_on: bool,
     resets_modules: bool,
     stores_loader_functions: bool,
+    replaces_promise: bool,
     followed: Vec<ExprId>,
     runner_objects_out_of_sight: Vec<BuiltinId>,
 }
@@ -1395,6 +1396,9 @@ impl Resolver<'_, '_> {
         let is_added = match name.map(|name| table::member(holder, name)) {
             Some(MemberLookup::Found(member)) => {
                 found.stores_loader_functions |= is_function_that_loader_calls(member);
+                // A store that runs where `Promise` is missing needs another one to take it away first.
+                found.replaces_promise |=
+                    runs == WriteRuns::Always && table::canonical_id(member) == BuiltinId::Promise;
                 if runs == WriteRuns::WhereNothingIsThere && is_there_and_not_falsy(member) {
                     return;
                 }
@@ -1873,24 +1877,73 @@ impl Resolver<'_, '_> {
     }
 
     /// `(root => { root.Promise = other })(globalThis)`
-    fn writes_promise_on_unknown_object(&self, member: ExprId) -> bool {
-        let (hir, bound) = (self.input.hir, self.input.bound);
-        let Some((object, MemberKey::Name(known::Promise))) = hir.member_key(member) else {
+    fn writes_promise_through_variable(&self, member: ExprId) -> bool {
+        let Some((object, MemberKey::Name(name))) = self.input.hir.member_key(member) else {
             return false;
         };
-        let object = hir.skip_type_assertions(object);
-        let may_be_global_object = match hir[object].kind {
-            ExprKind::Ident(name) => {
-                name != known::exports
-                    && matches!(bound.binding(object), Binding::Symbol(_))
-                    && self.find_declaration_behind(object) == (None, None)
+        self.find_how_member_is_written(member) == Some(WriteRuns::Always)
+            && self.may_be_global_promise(object, name)
+            && !self.is_behind_test_that_finds_member_missing(member, BuiltinId::Promise)
+    }
+
+    pub(super) fn may_be_global_promise(&self, object: ExprId, name: Atom) -> bool {
+        self.input.names.get(name) == Some(table::entry(BuiltinId::Promise).name)
+            && self.global_object_flows_to(object)
+    }
+
+    fn global_object_flows_to(&self, object: ExprId) -> bool {
+        let (hir, bound, decisions) = (self.input.hir, self.input.bound, self.input.decisions);
+        let mut followed = FxHashSet::default();
+        let mut pending = vec![object];
+        while let Some(value) = pending.pop() {
+            if self.find_holder_behind(value) == Some(BuiltinId::GlobalThis) {
+                return true;
             }
-            ExprKind::Dot { name, .. } => name != known::exports,
-            _ => true,
-        };
-        may_be_global_object
-            && self.find_how_member_is_written(member).is_some()
-            && self.output.exposed.contains(&BuiltinId::GlobalThis)
+            let value = hir.skip_type_assertions(value);
+            match hir[value].kind {
+                ExprKind::Cond { branches, .. } => {
+                    let branches = hir.branches(branches);
+                    pending.extend([branches.yes, branches.no]);
+                }
+                ExprKind::Binary {
+                    op: BinOp::Or | BinOp::Nullish,
+                    left,
+                    right,
+                }
+                | ExprKind::Assign {
+                    target: left,
+                    value: right,
+                    ..
+                } => pending.extend([left, right]),
+                ExprKind::Binary {
+                    op: BinOp::And | BinOp::Comma,
+                    right,
+                    ..
+                } => pending.push(right),
+                ExprKind::Ident(_)
+                    if let Binding::Symbol(variable) = bound.binding(value)
+                        && followed.insert(variable) =>
+                {
+                    let passed = find_values_passed_for(hir, bound, decisions, value, &|name| {
+                        self.places_that_write(name)
+                    });
+                    pending.extend(passed.into_iter().flatten());
+                    for declaration in bound.symbol(variable).decls.iter() {
+                        if let Decl::Var(pattern) = *declaration {
+                            pending.extend(bound.pat_parent[pattern.idx()].initializer(hir).some());
+                        }
+                    }
+                    for store in bound.stores_to(variable) {
+                        let target = self.outermost_assertion_of(store.target);
+                        if let Parent::Expr(assignment) = bound.parent_of_expr(target) {
+                            pending.push(assignment);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
     }
 
     fn collect_writes_in_executable(&mut self) {
@@ -1909,12 +1962,10 @@ impl Resolver<'_, '_> {
                     continue;
                 }
                 self.look_at_member_written(expr, &mut found);
-                if self.writes_promise_on_unknown_object(expr) {
-                    found.replace(BuiltinId::Promise);
-                }
+                found.replaces_promise |= self.writes_promise_through_variable(expr);
             }
         }
-        self.output.replaces_promise = found.members.contains(&BuiltinId::Promise);
+        self.output.replaces_promise = found.replaces_promise;
         let names = self.input.names;
         found.names.retain(|&(holder, name)| {
             let member = names.get(name).map(|name| table::member(holder, name));

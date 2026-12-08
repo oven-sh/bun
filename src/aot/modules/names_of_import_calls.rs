@@ -11,7 +11,7 @@ use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{Binding, Parent, SymbolId};
 use bun_sema::hir::{Chain, ExprId, ExprKind, Flags, FnKind, PatId, PatKind, PropKey, VarKind};
 use bun_sema::import_sites::ImportSiteKind;
-use bun_sema::program::{FileId, Files};
+use bun_sema::program::{FileId, Files, Sym};
 use bun_sema::util::SharedSort;
 
 type Holders = Vec<(SymbolId, ModuleRef)>;
@@ -80,6 +80,9 @@ impl FileBinder<'_, '_> {
         let patterns = &mut self.imports.patterns_of_import_calls;
         patterns.shared_sort_unstable_by_key(|&(pattern, _)| pattern);
         self.imports.members_of_import_calls.shared_sort_unstable();
+        let owners = &mut self.imports.owners_behind_import_calls;
+        owners.shared_sort_unstable();
+        owners.dedup();
     }
 
     /// The options may ask for another type when the program runs, and then the file is another module.
@@ -104,15 +107,23 @@ impl FileBinder<'_, '_> {
             && !self.context.mocked.contains(module)
     }
 
-    fn find_variable_named(&self, module: ModuleRef, name: Atom) -> Option<PendingBinding> {
+    fn find_variable_named(&self, module: ModuleRef, name: Atom) -> Option<Sym> {
         if name == known::__esModule {
             return None;
         }
         match self.resolve_member(StandsFor::ImportedNamespace(module), name)? {
-            NamedMember::Binding(
-                binding @ PendingBinding::Bound(ImportBinding::Variable(variable)),
-            ) if self.holds_variables(ModuleRef::File(variable.file)) => Some(binding),
+            NamedMember::Binding(PendingBinding::Bound(ImportBinding::Variable(variable)))
+                if self.holds_variables(ModuleRef::File(variable.file)) =>
+            {
+                Some(variable)
+            }
             NamedMember::Binding(_) | NamedMember::Fixed(_) => None,
+        }
+    }
+
+    fn note_owner(&mut self, module: ModuleRef, variable: Sym) {
+        if let ModuleRef::File(imported) = module {
+            (self.imports.owners_behind_import_calls).push((imported, variable.file));
         }
     }
 
@@ -240,12 +251,16 @@ impl FileBinder<'_, '_> {
                 }
                 _ => None,
             };
-            let Some((name, variable)) = variable else {
+            let Some(variable) = variable else {
                 return;
             };
-            found.push(((module, name), NamedMember::Binding(variable)));
+            found.push(variable);
         }
-        self.imports.named_members.extend(found);
+        for (name, variable) in found {
+            let binding = PendingBinding::Bound(ImportBinding::Variable(variable));
+            (self.imports.named_members).push(((module, name), NamedMember::Binding(binding)));
+            self.note_owner(module, variable);
+        }
         let patterns = &mut self.imports.patterns_of_import_calls;
         patterns.push((pattern, module));
     }
@@ -253,10 +268,11 @@ impl FileBinder<'_, '_> {
     fn bind_name_read_off_holder(&mut self, reference: ExprId, module: ModuleRef) {
         if let Some((_, name)) = enclosing_member(self.hir, self.bound, reference) {
             let namespace = StandsFor::ImportedNamespace(module);
-            if self.find_variable_named(module, name).is_some()
+            if let Some(variable) = self.find_variable_named(module, name)
                 && let Some((member, _)) = self.bind_enclosing_member(reference, namespace)
             {
                 self.imports.members_of_import_calls.push(member);
+                self.note_owner(module, variable);
             }
         } else if let (_, Parent::VarInit(declaration)) = self.find_user(reference)
             && !self.may_be_undefined(reference)

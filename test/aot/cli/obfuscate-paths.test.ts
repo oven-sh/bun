@@ -490,7 +490,7 @@ describe.concurrent("an obfuscated executable says nothing about its sources:", 
   );
 
   test(
-    "require.resolve() gives an absolute path back only for a file outside the root that the executable doesn't hold",
+    "require.resolve() gives an absolute path back only for a file outside the root that isn't code, JSON or an asset",
     () =>
       slot(async () => {
         using dir = tempDir("aot-obfuscate-absolute", {
@@ -498,6 +498,11 @@ describe.concurrent("an obfuscated executable says nothing about its sources:", 
           "hosts": "127.0.0.1 localhost",
           "asset.txt": "asset",
           "shared.cjs": "exports.path = __filename;",
+          "tool": "exports.path = __filename;",
+          "typed": "export const path = import.meta.path;",
+          "app/imports.mjs": 'export { path } from "../typed" with { type: "js" };',
+          "settings.toml": "port = 1",
+          "removed.toml": "port = 2",
           "app/seenFolder/seenSubject.ts": 'export const value = "subject";\n',
         });
         const [notes, hosts, asset, app] = ["notes.txt", "hosts", "asset.txt", "app"].map(name =>
@@ -509,22 +514,29 @@ describe.concurrent("an obfuscated executable says nothing about its sources:", 
           asset,
           join(app, "seenFolder", "seenSubject.ts"),
           app + "/../shared.cjs",
+          app + "/../tool",
+          app + "/../typed",
+          app + "/../settings.toml",
+          app + "/../removed.toml",
         ];
         writeFileSync(
           join(app, "main.cjs"),
-          `const [notes, hosts, asset, subject, shared] = [${paths.map(path => `require.resolve(${JSON.stringify(path)})`)}];
+          `const [notes, hosts, asset, subject, shared, tool, typed, settings, removed] = [${paths.map(path => `require.resolve(${JSON.stringify(path)})`)}];
 console.log(notes);
 console.log(hosts);
 console.log(subject);
-console.log(shared === require("../shared.cjs").path);
-console.log([notes, asset].map(path => require("node:fs").readFileSync(path, "utf8")).join());
+console.log(shared === require("../shared.cjs").path, tool === require("../tool").path, typed === require("./imports.mjs").path);
+console.log(require("../settings.toml").port, require("../removed.toml").port, require(removed).port);
+console.log([notes, asset, settings].map(path => require("node:fs").readFileSync(path, "utf8")).join());
 `,
         );
         const executable = await compile(app, "main.cjs", "obfuscated", buildFlags.obfuscate, "--asset=../asset.txt");
         rmSync(asset);
+        rmSync(join(String(dir), "removed.toml"));
         const { stdout, stderr, exitCode } = await spawned([executable], app, env);
+        const subject = expect.stringMatching(pathInExecutable);
         expect({ lines: stdout.split("\n"), stderr, exitCode }).toEqual({
-          lines: [notes, hosts, expect.stringMatching(pathInExecutable), "true", "notes,asset", ""],
+          lines: [notes, hosts, subject, "true true true", "1 2 2", "notes,asset,port = 1", ""],
           stderr: "",
           exitCode: 0,
         });

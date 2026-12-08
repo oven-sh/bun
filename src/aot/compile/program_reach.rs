@@ -20,7 +20,7 @@ use bun_sema::hir::{
 };
 use bun_sema::import_sites::{ImportSite, ImportSiteKind};
 use bun_sema::module_format::{ThisPositions, evaluates_own_this};
-use bun_sema::program::{CodeAnswer, FileId, Files, Sym};
+use bun_sema::program::{CodeAnswer, FileId, Files, Sym, writes_out_options_without_type};
 use bun_sema::resolve::DeclaredSideEffects;
 use bun_sema::util::{ShardedMap, SharedSort};
 use bun_sort_by_number::{SortByNumber, number_of_pair};
@@ -2102,6 +2102,7 @@ impl<'a, 's> FileScan<'a, 's> {
     ) {
         if !self.is_import_call_with_options(site)
             || (self.hir).is_import_attribute_settled(site.attributes, known::r#type)
+            || writes_out_options_without_type(self.hir, site)
         {
             return;
         }

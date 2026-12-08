@@ -1324,6 +1324,14 @@ private:
         if (!startObjectInternal(exception)) // handle duplicates
             return;
 
+        // An older Bun may read this.
+        if (m_forTransfer == SerializationForCrossProcessTransfer::Yes || m_forStorage == SerializationForStorage::Yes) {
+            write(DOMExceptionTag);
+            write(exception->wrapped().message());
+            write(exception->wrapped().name());
+            return;
+        }
+
         JSValue stackValue = exception->get(m_lexicalGlobalObject, vm.propertyNames->stack);
         RETURN_IF_EXCEPTION(scope, );
         String stack = stackValue.isString() ? stackValue.toWTFString(m_lexicalGlobalObject) : String();

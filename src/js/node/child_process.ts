@@ -1495,13 +1495,14 @@ class ChildProcess extends EventEmitter {
     // so we have to set argv0 to spawnargs[0] and cmd[0] to file
 
     try {
+      const env = options[kBunEnv] || parseEnvPairs(options.envPairs) || process.env;
       const spawnargs = options.args ?? [];
       this.#handle = Bun.spawn(
         asOfChildProcess({
           cmd: [options.file, ...Array.prototype.slice.$call(spawnargs, 1)],
           stdio: bunStdio,
           cwd: options.cwd || undefined,
-          env: options[kBunEnv] || parseEnvPairs(options.envPairs) || process.env,
+          env,
           detached: !!options.detached,
           uid: options.uid,
           gid: options.gid,
@@ -1534,11 +1535,9 @@ class ChildProcess extends EventEmitter {
           ipc: has_ipc ? this.#emitIpcMessage.bind(this) : undefined,
           onDisconnect: has_ipc ? ok => this.#onDisconnect(ok) : undefined,
           serialization:
-            serialization !== "advanced"
-              ? serialization
-              : this.spawnfile === process.execPath
-                ? "v8-between-buns"
-                : "v8",
+            serialization === "advanced"
+              ? advancedFormatOf(this.spawnfile!, env.PATH, options.cwd || undefined)
+              : serialization,
           argv0: spawnargs[0],
           windowsHide: !!options.windowsHide,
           windowsVerbatimArguments: !!options.windowsVerbatimArguments,
@@ -1919,6 +1918,20 @@ function createStdin(sink: $Node.FileSink) {
 
 function readOutputPipe(this: { _handle: OutputPipe }, size: number) {
   this._handle.readStart(size);
+}
+
+// Any other program may be an older Bun, or compiled with one, which only reads Bun's format.
+function advancedFormatOf(file: string, PATH: string | undefined, cwd: string | undefined) {
+  if (file === process.execPath) return "v8-between-buns";
+  if (/(?:^|[\\/])node(?:js)?(?:\.exe)?$/i.exec(file) === null) return "advanced";
+  try {
+    // `bun --bun` and the Docker images link `node` to Bun.
+    file = require("node:fs").realpathSync(Bun.which(file, { PATH, cwd }) ?? file);
+  } catch {
+    return "advanced";
+  }
+  const isBun = file === process.execPath || /[\\/]bun(?:-node[^\\/]*[\\/])?[^\\/]*$/i.exec(file) !== null;
+  return isBun ? "advanced" : "v8";
 }
 
 function isRunning(child: ChildProcess) {

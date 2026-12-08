@@ -336,6 +336,29 @@ it("an unused FileHandle.writer() does not prevent close()", async () => {
   expect(fh.fd).toBe(-1);
 });
 
+it("a failed write fails what follows it on a FileHandle.writer()", async () => {
+  await using dir = tempDir("failed-writer", { "x.txt": "hello" });
+  await using fh = await fsPromises.open(join(String(dir), "x.txt"), "r");
+  const w = fh.writer({ start: 0 });
+  const [failed, queued] = await Promise.allSettled([w.write("a"), w.write("b")]);
+  expect(failed.reason).toBeInstanceOf(Error);
+  expect(queued.reason).toBe(failed.reason);
+  await expect(w.write("c")).rejects.toBe(failed.reason);
+  await expect(w.end()).rejects.toBe(failed.reason);
+});
+
+it("a write that is aborted in the queue of a FileHandle.writer() leaves no hole", async () => {
+  await using dir = tempDir("aborted-writer", { "x.txt": "" });
+  const file = join(String(dir), "x.txt");
+  const w = (await fsPromises.open(file, "w")).writer({ start: 0, autoClose: true });
+  const controller = new AbortController();
+  const calls = [w.write("a"), w.write("b", { signal: controller.signal }), w.write("c"), w.end()];
+  controller.abort();
+  const results = await Promise.allSettled(calls);
+  expect(results.map(it => it.reason?.name)).toEqual([undefined, "AbortError", "AbortError", undefined]);
+  expect(await fsPromises.readFile(file, "utf8")).toBe("a");
+});
+
 it("sources created before close() refuse to use the stale fd", async () => {
   await using dir = tempDir("stale-fd", { "x.txt": "hello" });
   const file = join(String(dir), "x.txt");

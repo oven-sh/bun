@@ -1378,7 +1378,7 @@ impl<'s> Program<'s> {
             stack_limit: 6 << 20,
             stack_limit_of_rings: 6 << 20,
             most_stack_of_rings: 6 << 20,
-            has_little_memory: false,
+            memory_for_stack_of_rings: usize::MAX,
             lacks_stack_of_rings: false,
             is_stack_of_rings_known: false,
             resolution_starts: Vec::new(),
@@ -2572,8 +2572,8 @@ pub struct Checker<'p, 's> {
     most_stack_of_rings: usize,
     /// True if `raise_stack_limit_of_rings` has been called for this file.
     is_stack_of_rings_known: bool,
-    /// See `set_has_little_memory`.
-    has_little_memory: bool,
+    /// See `set_memory_for_stack_of_rings`.
+    memory_for_stack_of_rings: usize,
     /// There's no more stack for a ring than for anything else, so the last round restarts where a shorter stack ends. Also true
     /// in every round of a process with little memory.
     lacks_stack_of_rings: bool,
@@ -3512,7 +3512,7 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn begin_stack_of_file(&mut self) {
         self.stack_limit_of_rings = self.stack_limit;
         self.is_stack_of_rings_known = false;
-        self.lacks_stack_of_rings = self.has_little_memory
+        self.lacks_stack_of_rings = self.has_little_memory_for_rings()
             || self.has_stack_of_last_round() && self.most_stack_of_rings == self.stack_limit;
     }
 

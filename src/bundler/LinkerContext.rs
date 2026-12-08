@@ -150,10 +150,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
     /// The targets that the file is minified for, if it is a style sheet.
     pub(crate) fn css_targets(&self, source_index: u32) -> bun_css::Targets {
-        bun_css::Targets::for_bundler(
-            self.graph.ast.items_target()[source_index as usize],
-            self.bundle.transpiler.options.css_target.as_ref(),
-        )
+        let target = self.graph.ast.items_target()[source_index as usize];
+        self.bundle.transpiler.options.css_targets(target)
     }
 
     #[inline]
@@ -1925,7 +1923,8 @@ impl<'a> LinkerContext<'_, 'a> {
                                     [piece.query.index() as usize]
                                     .slice();
                             debug_assert!(!additional_files.is_empty());
-                            if let AdditionalFile::OutputFile(output_file_id) = &additional_files[0]
+                            if let Some(AdditionalFile::OutputFile(output_file_id)) =
+                                additional_files.last()
                             {
                                 let path = &self.graph.additional_output_files
                                     [*output_file_id as usize]

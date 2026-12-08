@@ -1374,8 +1374,14 @@ impl<'a> BundleOptions<'a> {
         self.rewrite_jest_for_tests
     }
 
-    pub(crate) fn css_targets(&self) -> bun_css::Targets {
-        bun_css::Targets::for_bundler(self.target, self.css_target.as_ref())
+    pub(crate) fn css_targets(&self, target: Target) -> bun_css::Targets {
+        // Bake serves every style sheet to the browser, also one that the server imports.
+        let target = if self.framework.is_some() {
+            Target::Browser
+        } else {
+            target
+        };
+        bun_css::Targets::for_bundler(target, self.css_target.as_ref())
     }
 
     pub(crate) fn set_production(&mut self, value: bool) {

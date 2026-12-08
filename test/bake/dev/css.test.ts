@@ -1,7 +1,7 @@
 // CSS tests concern bundling bugs with CSS files
 import { expect } from "bun:test";
 import assert from "node:assert";
-import { devTest, emptyHtmlFile, imageFixtures } from "../bake-harness";
+import { devTest, emptyHtmlFile, imageFixtures, minimalFramework } from "../bake-harness";
 
 devTest("css file with syntax error does not kill old styles", {
   files: {
@@ -162,6 +162,30 @@ devTest("css import another css file", {
     await c.hardReload();
     await c.style("h1").color.expect.toBe("green");
     await c.style("body").color.expect.toBe("red");
+  },
+});
+devTest("css imported on the server is compiled for the browser", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import "../styles.css";
+      export default (req, meta) => Response.json(meta.styles);
+    `,
+    "styles.css": `.a { width: stretch; .b { color: red } }`,
+  },
+  async test(dev) {
+    const served = async () => {
+      const styles = await (await dev.fetch("/")).json();
+      expect(styles).toHaveLength(1);
+      return (await (await dev.fetch(styles[0])).text()).replace(/\s+/g, " ");
+    };
+    const compiled = (color: string) =>
+      `/* styles.css */ .a { width: -webkit-fill-available; width: -moz-available; width: stretch; } .a .b { color: ${color}; } `;
+    expect(await served()).toBe(compiled("red"));
+    await dev.write("styles.css", `.a { width: stretch; .b { color: tan } }`);
+    expect(await served()).toBe(compiled("tan"));
+    await dev.patch("routes/index.ts", { find: "export default", replace: "/* edited */ export default" });
+    expect(await served()).toBe(compiled("tan"));
   },
 });
 devTest("asset referenced in css", {

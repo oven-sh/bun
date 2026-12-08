@@ -1236,7 +1236,7 @@ pub mod parse_worker {
                 let enable_css_modules = source.path.pretty.len() > CSS_MODULE_SUFFIX.len()
                     && &source.path.pretty[source.path.pretty.len() - CSS_MODULE_SUFFIX.len()..]
                         == CSS_MODULE_SUFFIX;
-                let targets = topts.css_targets();
+                let targets = topts.css_targets(topts.target);
                 let parser_options = {
                     let mut parseropts = bun_css::ParserOptions::default(Some(&temp_log));
                     parseropts.flags |= targets.parser_flags();

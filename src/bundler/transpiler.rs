@@ -2612,7 +2612,7 @@ impl<'a> Transpiler<'a> {
             }
         };
 
-        let targets = self.options.css_targets();
+        let targets = self.options.css_targets(self.options.target);
         let mut opts = bun_css::ParserOptions::default(Some(self.log()));
         opts.flags |= targets.parser_flags();
         const CSS_MODULE_SUFFIX: &[u8] = b".module.css";

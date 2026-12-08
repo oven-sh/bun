@@ -84,12 +84,14 @@ enum class UWSResponseKind : int32_t {
     H3 = 3,
 };
 
-// `bun_core::ffi::FfiSlice`
+// `bun_core::ffi::FfiSlice`. An argument for Rust is `{}`, or aligned and not written or freed during the call.
 template<typename T>
 struct FfiSlice {
     const T* ptr;
     size_t len;
 };
+static_assert(sizeof(FfiSlice<uint8_t>) == 2 * sizeof(void*) && alignof(FfiSlice<uint8_t>) == alignof(void*));
+static_assert(std::is_aggregate_v<FfiSlice<uint8_t>> && std::is_trivially_copyable_v<FfiSlice<uint8_t>>);
 #endif
 
 typedef struct BunString {

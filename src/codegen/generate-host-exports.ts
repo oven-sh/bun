@@ -459,7 +459,7 @@ pub extern "Rust" fn ${e.symbol}(${sig}) -> ${e.ret} {
       const body = retIsJsResult && globalParam ? `host_fn::to_js_host_call(${globalParam.name}, || ${inner})` : inner;
       return `
 // ${loc}
-${emitNoMangle(e, sig, cRet, `${binds}    ${body}`)}`;
+${emitNoMangle({ ...e, isUnsafe: e.isUnsafe || binds !== "" }, sig, cRet, `${binds}    ${body}`)}`;
     }
   }
 }

@@ -571,6 +571,96 @@ test("error non-existent cwd", async () => {
   expect(err).toBeDefined();
 });
 
+// The walk starts at the scan() call, so it can fail before anything reads the iterator.
+describe("a scan that fails before it is read", () => {
+  // `missing` does not exist, `below` is a pattern for its entries, and `links` holds one broken link.
+  const scans = [
+    { name: "scan({ cwd }) of a missing directory", call: `new Bun.Glob("*").scan({ cwd: missing })` },
+    { name: "scan(cwd) of a missing directory", call: `new Bun.Glob("*").scan(missing)` },
+    { name: "scan() of an absolute pattern below a missing directory", call: `new Bun.Glob(below).scan()` },
+    {
+      name: "scan() that throws on a broken link",
+      call: `new Bun.Glob("**/*").scan({ cwd: links, followSymlinks: true, throwErrorOnBrokenSymlink: true })`,
+      needsLink: true,
+    },
+  ];
+
+  async function run(program: string) {
+    using dir = tempDir("glob-scan-fails-before-read", { links: {} });
+    const missing = path.join(String(dir), "missing");
+    const links = path.join(String(dir), "links");
+    if (!isWindows) fs.symlinkSync("nothing", path.join(links, "broken"));
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `const [, missing, below, links] = process.argv;\n${program}`,
+        missing,
+        path.join(missing, "*"),
+        links,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  // The programs print from "beforeExit". The event loop is empty only once the walk has failed, and the
+  // listener does not run after an unhandled rejection is reported.
+  for (const { name, call, needsLink } of scans) {
+    const each = test.concurrent.skipIf(!!needsLink && isWindows);
+
+    each(`${name}: nothing reads it`, async () => {
+      const program = `
+        ${call};
+        process.once("beforeExit", () => console.log("exits"));
+      `;
+      expect(await run(program)).toEqual({ stdout: "exits\n", stderr: "", exitCode: 0 });
+    });
+
+    each(`${name}: return() comes before the first next()`, async () => {
+      const program = `
+        console.log(JSON.stringify(await ${call}.return(7)));
+        process.once("beforeExit", () => console.log("exits"));
+      `;
+      expect(await run(program)).toEqual({ stdout: '{"value":7,"done":true}\nexits\n', stderr: "", exitCode: 0 });
+    });
+
+    each(`${name}: a reader that starts after the failure catches it`, async () => {
+      const program = `
+        const scan = ${call};
+        process.once("beforeExit", async () => {
+          try {
+            for await (const entry of scan) console.log("entry", entry);
+            console.log("no error");
+          } catch (e) {
+            console.log("caught", e.code);
+          }
+        });
+      `;
+      expect(await run(program)).toEqual({ stdout: "caught ENOENT\n", stderr: "", exitCode: 0 });
+    });
+  }
+
+  test.concurrent("a reader that does not catch the error is still reported", async () => {
+    const program = `
+      const scan = new Bun.Glob("*").scan({ cwd: missing });
+      process.once("beforeExit", async () => {
+        console.log("reads");
+        for await (const entry of scan) console.log("entry", entry);
+      });
+    `;
+    const { stdout, stderr, exitCode } = await run(program);
+    expect({ stdout, reported: stderr.includes('code: "ENOENT"'), exitCode }).toEqual({
+      stdout: "reads\n",
+      reported: true,
+      exitCode: 1,
+    });
+  });
+});
+
 test("glob.scan(string)", async () => {
   const glob = new Glob("*.md");
   const entries = await Array.fromAsync(glob.scan(path.join(import.meta.dir, "fixtures")));

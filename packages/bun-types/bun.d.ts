@@ -10117,6 +10117,8 @@ declare module "bun" {
     /**
      * Scan a root directory recursively for files that match this glob pattern. Returns an async iterator.
      *
+     * An error from the scan is thrown when the iterator is read. A scan that is never read reports no error.
+     *
      * @throws {ENOTDIR} Given root cwd path must be a directory
      *
      * @example

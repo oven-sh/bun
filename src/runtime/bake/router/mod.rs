@@ -519,7 +519,7 @@ impl FrameworkRouter {
             return Ok(());
         };
         let mut arena_state = Arena::new();
-        self.scan_inner(ty, r, &root_info, &mut arena_state, ctx)
+        self.scan_inner(ty, r, root_info, &mut arena_state, ctx)
     }
 
     fn scan_inner(
@@ -577,7 +577,7 @@ impl FrameworkRouter {
                             .build_abs_path()
                             .and_then(|path| r.read_dir_info_ignore_error(&path));
                         if let Some(child_info) = child_info {
-                            self.scan_inner(t_index, r, &child_info, arena_state, ctx)?;
+                            self.scan_inner(t_index, r, child_info, arena_state, ctx)?;
                         }
                     }
                     bun_resolver::fs::EntryKind::File => {

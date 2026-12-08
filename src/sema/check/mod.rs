@@ -6817,7 +6817,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `stored_in_cycle` for a result whose first query had the serial number `serial`.
     #[cold]
     #[inline(never)]
-    fn stored_in_cycle_since(&self, serial: u64) -> Option<Stored> {
+    pub(super) fn stored_in_cycle_since(&self, serial: u64) -> Option<Stored> {
         let since = |at: u64| at >= serial;
         if since(self.limit_at)
             || since(self.rejected_at)

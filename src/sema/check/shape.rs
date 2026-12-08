@@ -8627,6 +8627,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.close_cycle_above(self.never_in_progress_from[nth.count()]);
             return false;
         }
+        let began_at = self.work;
         let scope = self.begin_scope();
         self.never_in_progress.push(ty);
         self.never_in_progress_from.push(self.stack.len());
@@ -8710,8 +8711,29 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 (self.p.never_intersections).insert(&self.task, ty, is_never, stored)
             }
+            // `ObjectFlagsIsNeverIntersectionComputed` stays set.
+            Err(_) if !self.has_member_with_this_type(ty) => {
+                match self.stored_in_cycle_since(began_at) {
+                    Some(stored) => {
+                        (self.p.never_intersections).insert(&self.task, ty, is_never, stored)
+                    }
+                    None => is_never,
+                }
+            }
             Err(_) => is_never,
         }
+    }
+
+    /// True if `ty` is an intersection that `getApparentTypeOfIntersectionType` passes to one of its members as the `this`
+    /// argument.
+    fn has_member_with_this_type(&mut self, ty: TypeId) -> bool {
+        let TypeData::Intersection(parts) = self.data(ty) else {
+            return false;
+        };
+        parts.iter().any(|&part| {
+            matches!(self.data(part), TypeData::Tuple { .. })
+                || self.type_with_this_argument(part, ty) != part
+        })
     }
 
     /// `getReducedType(getApparentType(ty))` for an intersection `ty` whose properties
@@ -8736,12 +8758,8 @@ impl<'p, 's> Checker<'p, 's> {
         let TypeData::Intersection(parts) = self.data(ty) else {
             return;
         };
-        let this_argument = ty;
-        let is_another_type = parts.iter().any(|&part| {
-            matches!(self.data(part), TypeData::Tuple { .. })
-                || self.type_with_this_argument(part, this_argument) != part
-                || self.apparent_type(part) != part
-        });
+        let is_another_type = self.has_member_with_this_type(ty)
+            || parts.iter().any(|&part| self.apparent_type(part) != part);
         if !is_another_type {
             return;
         }

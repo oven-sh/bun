@@ -83,6 +83,21 @@ const programs: Record<string, { text: string; imported?: string; errors: string
     text: `${generate}const first = generate(function* () {\n  yield second.name;\n});\n${second}export {};\n`,
     errors: ["a.ts(3,9): error TS18046: 'second' is of type 'unknown'."],
   },
+  "handlers that are called by name": {
+    text: `type Handlers = typeof handlers;
+declare function invoke<K extends keyof Handlers>(k: K, n: number): Promise<Awaited<ReturnType<Handlers[K]>>>;
+const handlers = {
+  load: async (n: number) => ({ id: n, ok: true }),
+  find: async (n: number) => {
+    const { id: first, ...other } = await invoke("load", n);
+    const { id: second, ...rest } = await invoke("load", 1);
+    return { first, other, second, rest };
+  },
+};
+export const found: string = (null! as Awaited<ReturnType<Handlers["find"]>>).second;
+`,
+    errors: [],
+  },
   "a variable that is declared before": {
     text: `${generate}${second}const first = generate(function* () {\n  yield second.name;\n  return first;\n});\nexport {};\n`,
     errors: [],

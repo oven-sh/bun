@@ -24,6 +24,8 @@ import { globAllSources } from "../../../scripts/glob-sources.ts";
 //   .iter().any(|&b| b == b'x')               → strings::contains_char(s, b'x')
 //   .iter().all(|&b| b != b'x')               → !strings::contains_char(s, b'x')
 //   .iter().filter(|&&b| b == b'x').count()   → strings::count_char(s, b'x')
+//   .iter().enumerate().filter(|it| *it.1 == b'x')
+//                                             → strings::index_of_char_pos(s, b'x', from) in a loop
 //   .split(|&b| b == b'x')                    → strings::split(s, b"x")
 //
 // A comparand held in a variable (`|&b| b == sep`) is invisible to this lint;
@@ -117,6 +119,15 @@ const BANNED: { name: string; re: RegExp; hint: string }[] = [
     hint: "strings::count_char(s, b)",
   },
   {
+    name: "iter().enumerate().filter(|it| *it.1 == byte)",
+    re: new RegExp(
+      String.raw`\.(?:iter|bytes)\(\)\s*\.enumerate\(\)\s*\.(?:rev\(\)\s*\.)?(?:filter|find)\(\s*` +
+        String.raw`(?:\|\s*(\w+)\s*\|\s*\*{0,2}\1\.1|\|\s*&?\(\s*\w+\s*,\s*&{0,2}(\w+)\s*\)\s*\|\s*\*{0,2}\2)\s*==\s*${BYTE}\s*\)`,
+      "g",
+    ),
+    hint: "strings::index_of_char_pos(s, b, from) in a loop",
+  },
+  {
     name: "<[u8]>::split(|b| b == byte)",
     re: new RegExp(String.raw`\.split\(\s*${PARAM}${BODY_EQ}`, "g"),
     hint: 'strings::split(s, b"x") / strings::split_any(s, b"xy")',
@@ -139,6 +150,10 @@ const ALLOW: Record<string, number> = {
   // `#[cfg(test)]` unit test built only by `cargo test -p bun_collections`,
   // which does not link the highway objects.
   "src/collections/linear_fifo.rs": 1,
+  // What `line_starts` does for short texts.
+  "src/highway/lib.rs": 1,
+  // Stands in for highway where the checker is built by itself.
+  "src/sema/standalone/native.rs": 1,
 };
 
 const counts: Record<string, number> = {};

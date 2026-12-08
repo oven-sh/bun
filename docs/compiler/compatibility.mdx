@@ -104,6 +104,7 @@ Compiled files live in a virtual folder, `/$bunfs/root` (`B:\~BUN\root` on Windo
 | `module.filename`, `module.id`             | `/$bunfs/root/lib/inner.js`             |
 | `process.argv[1]`, `Bun.main`              | `/$bunfs/root/cli.js`, your entry point |
 | `__dirname`, `__filename`                  | Where the file was when you built       |
+| The same, with `--obfuscate`               | `/$bunfs/root/lib` and the file in it   |
 | `process.execPath`                         | The executable                          |
 
 To check whether a file is the entry point, use `import.meta.main` or `require.main === module`. `process.argv[1] === __filename` works too, unless you pass `__filename` to another function that does the comparison.
@@ -112,7 +113,7 @@ To check whether a file is the entry point, use `import.meta.main` or `require.m
 
 More entry points, and `--asset` paths inside the working directory, move the root up to the folder they all share. Anything still above the root, like a `node_modules` next to `src`, lives under `/$bunfs/_.._`.
 
-A path that starts from `import.meta.dir` can only go one folder above the root. To reach further up, pass a higher `--root` or start from `__dirname`.
+A path that starts from `import.meta.dir` can only go one folder above the root. To reach further up, pass a higher `--root` or start from `__dirname`. With `--obfuscate`, `__dirname` can't reach further up either.
 
 ### Start a copy of your program
 

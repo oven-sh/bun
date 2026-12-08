@@ -5,23 +5,27 @@ use crate::link::ProgramModule;
 use crate::load::contents::entry_points::NameOfLoad;
 use crate::load::contents::worker_entries::source_path_of;
 use crate::load::installed_packages::{InstalledPackages, is_loose_in_node_modules};
-use crate::load::sources::SourceKind;
+use crate::load::loaders::{HostLoaderKind, host_loader_kind, loader_by_path, to_host_loader};
+use crate::load::sources::{SourceKind, parsed_source};
 use crate::load::{
     EntryPointKind, PerProject, ProgramFile, ProjectId, Sources, file_size, is_host_path,
     read_file_bytes,
 };
-use crate::module_keys::path_without_form;
-use crate::modules::{ModuleGraph, ModuleRef, SiteAnswer};
+use crate::module_keys::{encode_code_form, encode_prefixed_form, is_code, path_without_form};
+use crate::modules::{ModuleGraph, ModuleRef, SiteAnswer, find_type_attribute};
 use crate::report::{ModuleOrigin, ModuleSource, SourceTexts};
 use crate::statistics::{Stage, StepClock};
+use bun_ast::Loader;
 use bun_sema::check::aot::FileOrigin;
 use bun_sema::erasure::PackedTypeRanges;
 use bun_sema::hir::ExprKind;
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier, ResolvedFrom, is_load_found_late};
-use bun_sema::program::{FileId, Files};
+use bun_sema::program::{CodeAnswer, FileId, Files};
+use bun_sema::resolve::CodeImportKind;
 use bun_sema::util::SharedSort;
 use bun_sema_driver::host::to_native;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::cell::OnceCell;
 use std::ops::Range;
 
 pub(super) fn collect_entry_point_paths(
@@ -74,6 +78,79 @@ pub(super) fn collect_program_file_paths(
             (file, paths)
         })
         .collect()
+}
+
+fn collect_files_imported_with_types(files: &Files<'_>) -> FxHashSet<FileId> {
+    let mut found = FxHashSet::default();
+    for &importer in files.compiled_files() {
+        let answers = files
+            .compiled(importer)
+            .map_or(&[][..], |it| it.code_answers);
+        let sites = files.analysis(importer).import_sites.iter();
+        for (site, answer) in sites.zip(answers) {
+            if let CodeAnswer::File(file) = *answer
+                && find_type_attribute(files, files.hir(importer), site).is_some()
+            {
+                found.insert(file);
+            }
+        }
+    }
+    found
+}
+
+fn find_loader_of_code_form(
+    files: &Files<'_>,
+    sources: &Sources,
+    loaders: &[(Vec<u8>, Loader)],
+    imported_with_types: &OnceCell<FxHashSet<FileId>>,
+    file: FileId,
+) -> Option<Loader> {
+    let asked_for = files.compiled(file)?.loader;
+    let HostLoaderKind::Loader(loader) = host_loader_kind(asked_for)? else {
+        return None;
+    };
+    if !is_code(loader) || !matches!(sources.kind(file), SourceKind::Program) {
+        return None;
+    }
+    let source = parsed_source(files, file)?;
+    let with_query = source.file_with_query.as_ref();
+    let name = with_query.map_or_else(|| files.module(file).file_name(), |it| &*it.file);
+    let kinds = [
+        CodeImportKind::Import,
+        CodeImportKind::Require,
+        CodeImportKind::EntryPoint,
+    ];
+    let has_same_loader_without_attribute = kinds.into_iter().any(|kind| {
+        let by_path = loader_by_path(loaders, name, kind);
+        to_host_loader(by_path, name) == asked_for
+    });
+    let is_form = source.plugin_module.is_none()
+        && (!has_same_loader_without_attribute
+            || imported_with_types
+                .get_or_init(|| collect_files_imported_with_types(files))
+                .contains(&file));
+    is_form.then_some(loader)
+}
+
+pub(super) fn encode_forms(
+    files: &Files<'_>,
+    sources: &Sources,
+    loaders: &[(Vec<u8>, Loader)],
+) -> Vec<u8> {
+    let imported_with_types = OnceCell::new();
+    let forms = files.compiled_files().iter().filter_map(|&file| {
+        let with_query = parsed_source(files, file).and_then(|it| it.file_with_query.as_ref());
+        let query = with_query.map_or(&b""[..], |it| &*it.query);
+        let public_path = sources.public_path(file);
+        match find_loader_of_code_form(files, sources, loaders, &imported_with_types, file) {
+            Some(loader) => {
+                let file_name = files.module(file).file_name();
+                Some(encode_code_form(public_path, file_name, query, loader))
+            }
+            None => encode_prefixed_form(public_path, query),
+        }
+    });
+    forms.flatten().collect()
 }
 
 fn list_folders(path_of_file: &[u8]) -> Vec<&[u8]> {

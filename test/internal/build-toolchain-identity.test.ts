@@ -15,7 +15,7 @@ import { pins } from "../../scripts/build/ci-images/spec.ts";
 import { cc, cxx, link, nasm } from "../../scripts/build/compile.ts";
 import type { Config } from "../../scripts/build/config.ts";
 import { Graph } from "../../scripts/build/graph.ts";
-import { type IdentifiedTool, toolIdentity, toolIdentityFile, writeToolIdentities } from "../../scripts/build/tools.ts";
+import { type IdentifiedTool, toolIdentities, toolIdentity, toolIdentityFile } from "../../scripts/build/tools.ts";
 
 /** A stand-in tool: answers `--version` the way the real one does. */
 const tool = (...lines: string[]) => `#!/bin/sh\n${lines.map(l => `echo '${l}'`).join("\n")}\n`;
@@ -62,7 +62,13 @@ test.skipIf(isWindows)("a file changes when its tool's path resolves to another 
   } as Config;
   const read = (name: "cc" | "cxx" | "hostCc" | "ld") => readFileSync(toolIdentityFile(cfg, name), "utf8");
 
-  writeToolIdentities(cfg);
+  const write = () => {
+    const n = new Graph({ buildDir: cfg.buildDir });
+    for (const identity of toolIdentities(cfg)) n.file(...identity);
+    n.writeFiles();
+  };
+
+  write();
   // Nothing of this machine in it: the same tool gives the same file anywhere.
   expect(read("cc")).toBe("clang version 21.1.8 (https://github.com/llvm/llvm-project 2078da43e25a)\n");
   expect(read("cxx")).toBe(read("cc"));
@@ -73,14 +79,14 @@ test.skipIf(isWindows)("a file changes when its tool's path resolves to another 
 
   // Same tools: every file is left alone, so nothing that depends on one rebuilds.
   const written = (["cc", "cxx", "hostCc", "ld"] as const).map(name => statSync(toolIdentityFile(cfg, name)).mtimeMs);
-  writeToolIdentities(cfg);
+  write();
   expect((["cc", "cxx", "hostCc", "ld"] as const).map(name => statSync(toolIdentityFile(cfg, name)).mtimeMs)).toEqual(
     written,
   );
 
   rmSync(current);
   symlinkSync(join(root, "v23"), current, "dir");
-  writeToolIdentities(cfg);
+  write();
   expect(read("cc")).toBe("clang version 23.1.1 (https://github.com/llvm/llvm-project 6dfe1677ab8d)\n");
   // The linker was not replaced: its file is untouched, and what only it produced stays.
   expect(statSync(toolIdentityFile(cfg, "ld")).mtimeMs).toBe(written[3]);

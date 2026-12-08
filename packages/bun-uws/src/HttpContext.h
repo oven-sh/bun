@@ -115,7 +115,7 @@ public:
     /* Seconds a node:http connection stays open after a parse error whose 'clientError' listener kept the socket. */
     static constexpr uint8_t NODE_PARSE_ERROR_TIMEOUT_S = 10;
 
-    /* Such a socket no longer has an HttpResponseData. */
+    /* Closed: no further I/O. Upgraded: no HttpResponseData. */
     static bool isClosedOrUpgraded(us_socket_t *s) {
         return us_socket_is_closed(s) || us_socket_kind(s) != socketKind();
     }
@@ -304,12 +304,8 @@ private:
         /* A write from one of the callbacks corks again. */
         ((AsyncSocket<SSL> *)s)->uncorkWithoutSending();
 
-        /* Destruct the type onOpen<IsNodeHttp> constructed */
-        if constexpr (IsNodeHttp) {
-            ((HttpResponseData<SSL, true> *) httpResponseData)->~HttpResponseData<SSL, true>();
-        } else {
-            httpResponseData->~HttpResponseData<SSL>();
-        }
+        /* uSockets frees the socket without running a destructor; the data stays valid until then. */
+        static_cast<HttpResponseData<SSL, IsNodeHttp> *>(httpResponseData)->releaseBuffers();
 
         return s;
     }
@@ -413,7 +409,7 @@ private:
         if constexpr (IsNodeHttp) {
             if ((httpResponseData->state & HttpResponseData<SSL>::HTTP_NODE_RAW_READS) && httpResponseData->socketData) [[unlikely]] {
                 httpContextData->nodeHttpHooks->onRawRead(httpResponseData->socketData, data, length);
-                /* That ran JavaScript: a closed or upgraded socket no longer has an HttpResponseData. */
+                /* That ran JavaScript, which can close or upgrade the socket. */
                 if (isClosedOrUpgraded(s)) {
                     return s;
                 }
@@ -1053,7 +1049,7 @@ private:
             return s;
         }
         reinterpret_cast<HttpResponse<SSL> *>(s)->resumeReads(HttpResponseData<SSL>::READ_PAUSE_PARKED);
-        /* This frame owns the buffer during the parse, because a dispatch can close or upgrade the socket and destruct httpResponseData. */
+        /* This frame owns the buffer during the parse, because a dispatch can close or upgrade the socket, which frees the buffers of httpResponseData. */
         WTF::Vector<char> replayed = std::exchange(httpResponseData->parkedRequestBytes, {});
         size_t start = std::exchange(httpResponseData->parkedRequestBytesStart, 0);
         size_t length = replayed.size() - start;

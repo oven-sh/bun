@@ -330,7 +330,11 @@ fn esm_syntax() {
         };
         let import_meta = file.expr(ExprKind::ImportMeta, 0, 0);
         let body = [file.stmt(StmtKind::Expr(import_meta), 0)];
-        assert_eq!(with_file(file, &body, file_esm_syntax), syntax_of_mark, "{mark}");
+        assert_eq!(
+            with_file(file, &body, file_esm_syntax),
+            syntax_of_mark,
+            "{mark}"
+        );
     }
 }
 

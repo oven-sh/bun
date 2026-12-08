@@ -66,8 +66,8 @@ fn find_body_start(text: &[u8], start: usize) -> Option<(usize, bool)> {
     let names_end = HEAD
         .iter()
         .try_fold(start, |at, token| take(text, at, token))?;
-    let import_meta_end = take(text, names_end, b",")
-        .and_then(|at| take(text, at, ImportMeta::CJS_WRAPPER_ARG));
+    let import_meta_end =
+        take(text, names_end, b",").and_then(|at| take(text, at, ImportMeta::CJS_WRAPPER_ARG));
     let names_end = import_meta_end.unwrap_or(names_end);
     let list_end = take(text, names_end, b",").unwrap_or(names_end);
     let body_start = take(text, take(text, list_end, b")")?, b"{")?;
@@ -155,7 +155,10 @@ mod tests {
         ] {
             let text = format!("{mark}{head}f($Bun_import_meta);\n}})\n");
             let body = blank_commonjs_wrapper(text.as_bytes()).unwrap();
-            let blanks: String = head.chars().map(|it| if it == '\n' { it } else { ' ' }).collect();
+            let blanks: String = head
+                .chars()
+                .map(|it| if it == '\n' { it } else { ' ' })
+                .collect();
             assert_eq!(
                 String::from_utf8(body.text).unwrap(),
                 format!("{mark}{blanks}f($Bun_import_meta);\n  \n")

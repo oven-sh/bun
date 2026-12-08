@@ -207,7 +207,8 @@ fn asks_for_type_of_name(file: &File<'_>, expression: ExprId) -> bool {
         return false;
     };
     let operand = find_operand_under_types(file, operand);
-    matches!(file[operand].kind, ExprKind::Ident(_)) || is_import_meta_written_as_name(file, operand)
+    matches!(file[operand].kind, ExprKind::Ident(_))
+        || is_import_meta_written_as_name(file, operand)
 }
 
 fn describe_expression<'t>(

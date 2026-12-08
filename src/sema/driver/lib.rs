@@ -261,12 +261,10 @@ pub(crate) fn for_each_fitted(
         },
     });
     fitted.regions.lock().push(Arc::clone(&joinable));
-    // SAFETY: this thread started the region.
-    unsafe { joinable.ask_for_threads(fitted.threads()) };
+    joinable.ask_for_threads(&region, fitted.threads());
     region_pool().each_while(
         (),
-        // SAFETY: `each_while` waits for every thread that runs this, and `region` outlives `each_while`.
-        |(), (), _| region.work_off_asking(&mut |own| unsafe { joinable.ask(own) }),
+        |(), (), _| region.work_off_asking(&|own| joinable.ask(&region, own)),
         &vec![(); first],
         || {
             region.panic.catch(meanwhile);
@@ -895,9 +893,10 @@ impl FittedThreads {
         }
         let threads = self.threads();
         self.allowed.raise_to(threads);
-        for region in self.regions.lock().iter() {
+        for joinable in self.regions.lock().iter() {
             // SAFETY: a region in the list has not ended, and can't until the lock is released.
-            unsafe { region.ask_for_threads(threads) };
+            let region = unsafe { &*joinable.region };
+            joinable.ask_for_threads(region, threads);
         }
     }
 }
@@ -919,7 +918,7 @@ fn region_pool() -> &'static bun_threading::ThreadPool {
 
 thread_local! {
     /// The innermost `ask` of `Region::work_off_asking` on this thread.
-    static ASK_TO_JOIN: std::cell::Cell<Option<*mut (dyn FnMut(usize) + 'static)>> =
+    static ASK_TO_JOIN: std::cell::Cell<Option<*const (dyn Fn(usize) + 'static)>> =
         const { std::cell::Cell::new(None) };
 }
 
@@ -927,7 +926,7 @@ thread_local! {
 /// otherwise do only before the next run.
 fn ask_idle_threads_to_join() {
     if let Some(ask) = ASK_TO_JOIN.get() {
-        // SAFETY: `work_off_asking` on this thread hasn't returned, and calls nothing that calls this while it calls `ask`.
+        // SAFETY: `work_off_asking` on this thread hasn't returned.
         unsafe { (*ask)(0) };
     }
 }
@@ -1010,25 +1009,18 @@ impl JoinableRegion {
     const ONE_HELPER: u32 = 2;
 
     /// Asks for helpers, as far as there is a run for each, and the next `own` for this thread.
-    ///
-    /// # Safety
-    /// `region` is valid: the thread that started the region waits for the caller to return, or `state` counts the caller.
-    unsafe fn ask(self: &Arc<JoinableRegion>, own: usize) {
+    fn ask(self: &Arc<JoinableRegion>, region: &Region<'_>, own: usize) {
         match &self.helpers {
-            // SAFETY: the caller's.
-            Helpers::Idle { left } => unsafe { self.ask_idle_threads(left, own) },
+            Helpers::Idle { left } => self.ask_idle_threads(region, left, own),
             Helpers::Fitted { .. } if own != 0 => {}
             Helpers::Fitted { fitted, began, .. } => {
                 let for_time = began.elapsed().as_millis() as usize;
-                // SAFETY: the caller's.
-                unsafe { self.ask_for_threads(fitted.threads() + for_time) };
+                self.ask_for_threads(region, fitted.threads() + for_time);
             }
         }
     }
 
-    /// # Safety
-    /// As for `ask`, or the caller holds the lock of the list that the region is in.
-    unsafe fn ask_for_threads(self: &Arc<JoinableRegion>, threads: usize) {
+    fn ask_for_threads(self: &Arc<JoinableRegion>, region: &Region<'_>, threads: usize) {
         let Helpers::Fitted {
             fitted,
             asked,
@@ -1038,8 +1030,7 @@ impl JoinableRegion {
         else {
             return;
         };
-        // SAFETY: the caller's.
-        let runs_left = unsafe { (*self.region).runs_left() };
+        let runs_left = region.runs_left();
         let missing = |asked: usize| {
             let missing = threads.min(*most).saturating_sub(asked);
             missing.min(runs_left)
@@ -1054,15 +1045,17 @@ impl JoinableRegion {
         }
     }
 
-    /// # Safety
-    /// As for `ask`.
-    unsafe fn ask_idle_threads(self: &Arc<JoinableRegion>, helpers_left: &AtomicUsize, own: usize) {
+    fn ask_idle_threads(
+        self: &Arc<JoinableRegion>,
+        region: &Region<'_>,
+        helpers_left: &AtomicUsize,
+        own: usize,
+    ) {
         if helpers_left.load(Ordering::Relaxed) == 0 {
             return;
         }
         let pool = region_pool();
-        // SAFETY: the caller's.
-        let runs_left = unsafe { (*self.region).runs_left() };
+        let runs_left = region.runs_left();
         let wanted = pool.available_threads().min(runs_left.saturating_sub(own));
         if wanted == 0 {
             return;
@@ -1111,7 +1104,8 @@ impl JoinableRegion {
             return;
         }
         // SAFETY: `state` counts this thread.
-        unsafe { (*self.region).work_off_asking(&mut |own| self.ask(own)) };
+        let region = unsafe { &*self.region };
+        region.work_off_asking(&|own| self.ask(region, own));
         self.state
             .fetch_or(JoinableRegion::IS_CLOSED, Ordering::Relaxed);
         let before = self
@@ -1158,12 +1152,12 @@ impl<'a> Region<'a> {
         if helpers == 0 {
             return self.work_off();
         }
-        let mut joinable: Option<Arc<JoinableRegion>> = None;
-        self.work_off_asking(&mut |own| {
-            if joinable.is_none() && region_pool().available_threads() == 0 {
+        let joinable = std::cell::OnceCell::new();
+        self.work_off_asking(&|own| {
+            if joinable.get().is_none() && region_pool().available_threads() == 0 {
                 return;
             }
-            let joinable = joinable.get_or_insert_with(|| {
+            let joinable = joinable.get_or_init(|| {
                 Arc::new(JoinableRegion {
                     region: std::ptr::from_ref(self).cast::<Region<'static>>(),
                     state: AtomicU32::new(0),
@@ -1172,10 +1166,9 @@ impl<'a> Region<'a> {
                     },
                 })
             });
-            // SAFETY: this thread started the region.
-            unsafe { joinable.ask(own) };
+            joinable.ask(self, own);
         });
-        if let Some(joinable) = joinable {
+        if let Some(joinable) = joinable.get() {
             joinable.close_and_wait_for_helpers();
         }
     }
@@ -1186,14 +1179,13 @@ impl<'a> Region<'a> {
     }
 
     /// `work_off` that calls `ask(1)` before each run. A run that takes long calls `ask(0)` with `ask_idle_threads_to_join`.
-    fn work_off_asking(&self, ask: &mut dyn FnMut(usize)) {
+    fn work_off_asking(&self, ask: &dyn Fn(usize)) {
         let _lent = self.caches.lend();
         // SAFETY: only the lifetime changes, and the pointer is gone from `ASK_TO_JOIN` when this returns. A run doesn't unwind.
-        let ask: *mut (dyn FnMut(usize) + 'static) = unsafe { core::mem::transmute(ask) };
-        let outer = ASK_TO_JOIN.replace(Some(ask));
+        let erased: *const (dyn Fn(usize) + 'static) = unsafe { core::mem::transmute(ask) };
+        let outer = ASK_TO_JOIN.replace(Some(erased));
         loop {
-            // SAFETY: as in `ask_idle_threads_to_join`.
-            unsafe { (*ask)(1) };
+            ask(1);
             if !self.works_on_next_run() {
                 break;
             }
@@ -6696,14 +6688,19 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         enter_cycles_of_earlier_passes();
         let all: Vec<usize> = (0..to_check.len()).collect();
         let session = program.types.session();
-        session.set_readers_are_tasks(file_work.is_some());
+        if file_work.is_some() {
+            // SAFETY: only a checker borrows a table's slices, for one lookup or insertion. Each checker of `run_tasks`
+            // begins a `ReadingTask` before its first lookup and drops it after its last, and no lookup calls `repin`.
+            // No other checker of `program` runs meanwhile.
+            unsafe { session.set_readers_are_tasks() };
+        }
         run_tasks(0, &all, expected, false);
         let mut again = std::mem::take(&mut *lost.lock());
         if !again.is_empty() {
             again.shared_sort_unstable();
             run_tasks(1, &again, expected, true);
         }
-        session.set_readers_are_tasks(false);
+        session.clear_readers_are_tasks();
     };
     // `NewDiagnosticForNode` without a node: the range is empty, not undefined.
     let global_errors = || -> Vec<Diagnostic> {

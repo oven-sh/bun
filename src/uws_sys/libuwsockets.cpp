@@ -34,6 +34,12 @@ __attribute__((always_inline)) static inline auto withSSL(int ssl, F &&fn)
   return fn(std::false_type{});
 }
 
+template <typename F>
+__attribute__((always_inline)) static inline auto withApp(const uws_any_app_t *app, F &&fn)
+{
+  return withSSL(app->ssl, [&](auto isSSL) { return fn((uWS::TemplatedApp<isSSL> *)app->app); });
+}
+
 extern "C"
 {
 
@@ -76,265 +82,18 @@ extern "C"
     });
   }
 
-  const void *uws_app_web_sockets(int ssl, uws_app_t *app)
+  void uws_app_clear_routes(const uws_any_app_t *app)
   {
-    return withSSL(ssl, [&](auto isSSL) { return ((uWS::TemplatedApp<isSSL> *)app)->webSockets; });
+    withApp(app, [](auto *uwsApp) { uwsApp->clearRoutes(); });
   }
 
-  void uws_app_clear_routes(int ssl, uws_app_t *app)
+  void uws_app_route(const uws_any_app_t *app, uws_route_kind_t kind, const us_iovec_t *pattern, uws_method_handler handler, void *user_data)
   {
-    if (ssl)
-    {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      uwsApp->clearRoutes();
-    }
-    else
-    {
-      uWS::App *uwsApp = (uWS::App *)app;
-      uwsApp->clearRoutes();
-    }
-  }
-
-  void uws_app_get(int ssl, uws_app_t *app, const char *pattern_ptr, size_t pattern_len, uws_method_handler handler, void *user_data)
-  {
-    std::string_view pattern = std::string_view(pattern_ptr, pattern_len);
-    if (ssl)
-    {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      if (handler == nullptr)
-      {
-        uwsApp->get(pattern, nullptr);
-        return;
-      }
-      uwsApp->get(pattern, [handler, user_data](auto *res, auto *req)
-                  { handler((uws_res_t *)res, (uws_req_t *)req, user_data); });
-    }
-    else
-    {
-      uWS::App *uwsApp = (uWS::App *)app;
-      if (handler == nullptr)
-      {
-        uwsApp->get(pattern, nullptr);
-        return;
-      }
-      uwsApp->get(pattern, [handler, user_data](auto *res, auto *req)
-                  { handler((uws_res_t *)res, (uws_req_t *)req, user_data); });
-    }
-  }
-
-  void uws_app_post(int ssl, uws_app_t *app, const char *pattern_ptr, size_t pattern_len, uws_method_handler handler, void *user_data)
-  {
-    std::string_view pattern = std::string_view(pattern_ptr, pattern_len);
-    if (ssl)
-    {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      if (handler == nullptr)
-      {
-        uwsApp->post(pattern, nullptr);
-        return;
-      }
-      uwsApp->post(pattern, [handler, user_data](auto *res, auto *req)
-                   { handler((uws_res_t *)res, (uws_req_t *)req, user_data); });
-    }
-    else
-    {
-      uWS::App *uwsApp = (uWS::App *)app;
-      if (handler == nullptr)
-      {
-        uwsApp->post(pattern, nullptr);
-        return;
-      }
-      uwsApp->post(pattern, [handler, user_data](auto *res, auto *req)
-                   { handler((uws_res_t *)res, (uws_req_t *)req, user_data); });
-    }
-  }
-
-  void uws_app_options(int ssl, uws_app_t *app, const char *pattern_ptr, size_t pattern_len, uws_method_handler handler, void *user_data)
-  {
-    std::string_view pattern = std::string_view(pattern_ptr, pattern_len);
-    if (ssl)
-    {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      if (handler == nullptr)
-      {
-        uwsApp->options(pattern, nullptr);
-        return;
-      }
-      uwsApp->options(pattern, [handler, user_data](auto *res, auto *req)
-                      { handler((uws_res_t *)res, (uws_req_t *)req, user_data); });
-    }
-    else
-    {
-      uWS::App *uwsApp = (uWS::App *)app;
-      if (handler == nullptr)
-      {
-        uwsApp->options(pattern, nullptr);
-        return;
-      }
-      uwsApp->options(pattern, [handler, user_data](auto *res, auto *req)
-                      { handler((uws_res_t *)res, (uws_req_t *)req, user_data); });
-    }
-  }
-
-  void uws_app_delete(int ssl, uws_app_t *app, const char *pattern_ptr, size_t pattern_len, uws_method_handler handler, void *user_data)
-  {
-    std::string_view pattern = std::string_view(pattern_ptr, pattern_len);
-    if (ssl)
-    {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      if (handler == nullptr)
-      {
-        uwsApp->del(pattern, nullptr);
-        return;
-      }
-      uwsApp->del(pattern, [handler, user_data](auto *res, auto *req)
-                  { handler((uws_res_t *)res, (uws_req_t *)req, user_data); });
-    }
-    else
-    {
-      uWS::App *uwsApp = (uWS::App *)app;
-      if (handler == nullptr)
-      {
-        uwsApp->del(pattern, nullptr);
-        return;
-      }
-      uwsApp->del(pattern, [handler, user_data](auto *res, auto *req)
-                  { handler((uws_res_t *)res, (uws_req_t *)req, user_data); });
-    }
-  }
-
-  void uws_app_patch(int ssl, uws_app_t *app, const char *pattern_ptr, size_t pattern_len, uws_method_handler handler, void *user_data)
-  {
-    std::string_view pattern = std::string_view(pattern_ptr, pattern_len);
-    if (ssl)
-    {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      if (handler == nullptr)
-      {
-        uwsApp->patch(pattern, nullptr);
-        return;
-      }
-      uwsApp->patch(pattern, [handler, user_data](auto *res, auto *req)
-                    { handler((uws_res_t *)res, (uws_req_t *)req, user_data); });
-    }
-    else
-    {
-      uWS::App *uwsApp = (uWS::App *)app;
-      if (handler == nullptr)
-      {
-        uwsApp->patch(pattern, nullptr);
-        return;
-      }
-      uwsApp->patch(pattern, [handler, user_data](auto *res, auto *req)
-                    { handler((uws_res_t *)res, (uws_req_t *)req, user_data); });
-    }
-  }
-
-  void uws_app_put(int ssl, uws_app_t *app, const char *pattern_ptr, size_t pattern_len, uws_method_handler handler, void *user_data)
-  {
-    std::string_view pattern = std::string_view(pattern_ptr, pattern_len);
-    if (ssl)
-    {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      if (handler == nullptr)
-      {
-        uwsApp->put(pattern, nullptr);
-        return;
-      }
-      uwsApp->put(pattern, [handler, user_data](auto *res, auto *req)
-                  { handler((uws_res_t *)res, (uws_req_t *)req, user_data); });
-    }
-    else
-    {
-      uWS::App *uwsApp = (uWS::App *)app;
-      if (handler == nullptr)
-      {
-        uwsApp->put(pattern, nullptr);
-        return;
-      }
-      uwsApp->put(pattern, [handler, user_data](auto *res, auto *req)
-                  { handler((uws_res_t *)res, (uws_req_t *)req, user_data); });
-    }
-  }
-
-  void uws_app_head(int ssl, uws_app_t *app, const char *pattern_ptr, size_t pattern_len, uws_method_handler handler, void *user_data)
-  {
-    std::string_view pattern = std::string_view(pattern_ptr, pattern_len);
-    if (ssl)
-    {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      if (handler == nullptr)
-      {
-        uwsApp->head(pattern, nullptr);
-        return;
-      }
-      uwsApp->head(pattern, [handler, user_data](auto *res, auto *req)
-                  { handler((uws_res_t *)res, (uws_req_t *)req, user_data); });
-    }
-    else
-    {
-      uWS::App *uwsApp = (uWS::App *)app;
-      if (handler == nullptr)
-      {
-        uwsApp->head(pattern, nullptr);
-        return;
-      }
-      uwsApp->head(pattern, [handler, user_data](auto *res, auto *req)
-                  { handler((uws_res_t *)res, (uws_req_t *)req, user_data); });
-    }
-  }
-  void uws_app_connect(int ssl, uws_app_t *app, const char *pattern_ptr, size_t pattern_len, uws_method_handler handler, void *user_data)
-  {
-    std::string_view pattern = std::string_view(pattern_ptr, pattern_len);
-    if (ssl)
-    {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      if (handler == nullptr)
-      {
-        uwsApp->connect(pattern, nullptr);
-        return;
-      }
-      uwsApp->connect(pattern, [handler, user_data](auto *res, auto *req)
-                      { handler((uws_res_t *)res, (uws_req_t *)req, user_data); });
-    }
-    else
-    {
-      uWS::App *uwsApp = (uWS::App *)app;
-      if (handler == nullptr)
-      {
-        uwsApp->connect(pattern, nullptr);
-        return;
-      }
-      uwsApp->connect(pattern, [handler, user_data](auto *res, auto *req)
-                      { handler((uws_res_t *)res, (uws_req_t *)req, user_data); });
-    }
-  }
-
-  void uws_app_trace(int ssl, uws_app_t *app, const char *pattern_ptr, size_t pattern_len, uws_method_handler handler, void *user_data)
-  {
-    std::string_view pattern = std::string_view(pattern_ptr, pattern_len);
-    if (ssl)
-    {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      if (handler == nullptr)
-      {
-        uwsApp->trace(pattern, nullptr);
-        return;
-      }
-      uwsApp->trace(pattern, [handler, user_data](auto *res, auto *req)
-                    { handler((uws_res_t *)res, (uws_req_t *)req, user_data); });
-    }
-    else
-    {
-      uWS::App *uwsApp = (uWS::App *)app;
-      if (handler == nullptr)
-      {
-        uwsApp->trace(pattern, nullptr);
-        return;
-      }
-      uwsApp->trace(pattern, [handler, user_data](auto *res, auto *req)
-                    { handler((uws_res_t *)res, (uws_req_t *)req, user_data); });
-    }
+    withSSL(app->ssl, [&](auto isSSL) {
+      uWS::MoveOnlyFunction<void(uWS::HttpResponse<isSSL> *, uWS::HttpRequest *)> route = [handler, user_data](auto *res, auto *req)
+                  { handler((uws_res_t *)res, (uws_req_t *)req, user_data); };
+      uws_add_route((uWS::TemplatedApp<isSSL> *)app->app, kind, {(const char *)pattern->iov_base, pattern->iov_len}, std::move(route));
+    });
   }
 
   size_t uws_res_get_buffered_amount(int ssl, uws_res_t *res) nonnull_fn_decl;
@@ -361,162 +120,57 @@ extern "C"
       }
   }
 
-  void uws_app_any(int ssl, uws_app_t *app, const char *pattern_ptr, size_t pattern_len, uws_method_handler handler, void *user_data)
+  void uws_app_close(const uws_any_app_t *app, int thread_ends)
   {
-    std::string_view pattern = std::string_view(pattern_ptr, pattern_len);
-    if (ssl)
-    {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      if (handler == nullptr)
-      {
-        uwsApp->any(pattern, nullptr);
-        return;
-      }
-      uwsApp->any(pattern, [handler, user_data](auto *res, auto *req)
-                  { handler((uws_res_t *)res, (uws_req_t *)req, user_data); });
-    }
-    else
-    {
-      uWS::App *uwsApp = (uWS::App *)app;
-      if (handler == nullptr)
-      {
-        uwsApp->any(pattern, nullptr);
-        return;
-      }
-      uwsApp->any(pattern, [handler, user_data](auto *res, auto *req)
-                  { handler((uws_res_t *)res, (uws_req_t *)req, user_data); });
-    }
+    withApp(app, [&](auto *uwsApp) { uwsApp->close(thread_ends); });
   }
 
-  void uws_app_close(int ssl, uws_app_t *app, int thread_ends)
+  size_t uws_app_close_idle(const uws_any_app_t *app, int close_when_idle)
   {
-    if (ssl)
-    {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      uwsApp->close(thread_ends);
-    }
-    else
-    {
-      uWS::App *uwsApp = (uWS::App *)app;
-      uwsApp->close(thread_ends);
-    }
+    return withApp(app, [&](auto *uwsApp) { return uwsApp->closeIdle(close_when_idle != 0); });
   }
 
-  size_t uws_app_close_idle(int ssl, uws_app_t *app, int close_when_idle)
+  void uws_app_set_on_clienterror(const uws_any_app_t *app, void (*handler)(void *user_data, struct us_socket_t *rawSocket, uint8_t errorCode, const us_iovec_t *rawPacket), void *user_data)
   {
-    if (ssl)
-    {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      return uwsApp->closeIdle(close_when_idle != 0);
-    }
-    else
-    {
-      uWS::App *uwsApp = (uWS::App *)app;
-      return uwsApp->closeIdle(close_when_idle != 0);
-    }
-  }
-
-  void uws_app_set_on_clienterror(int ssl, uws_app_t *app, void (*handler)(void *user_data, int is_ssl, struct us_socket_t *rawSocket, uint8_t errorCode, char *rawPacket, int rawPacketLength), void *user_data)
-  {
-    if (ssl)
-    {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      if (handler == nullptr) {
-        uwsApp->setOnClientError(nullptr);
-        return;
-      }
-      uwsApp->setOnClientError([handler, user_data](int is_ssl, struct us_socket_t *rawSocket, uint8_t errorCode, char *rawPacket, int rawPacketLength) {
-        handler(user_data, is_ssl, rawSocket, errorCode, rawPacket, rawPacketLength);
+    withApp(app, [&](auto *uwsApp) {
+      uwsApp->setOnClientError([handler, user_data](int, struct us_socket_t *rawSocket, uint8_t errorCode, char *rawPacket, int rawPacketLength) {
+        us_iovec_t packet = rawPacketLength > 0 ? us_iovec_t {rawPacket, (size_t)rawPacketLength} : us_iovec_t {(void *)"", 0};
+        handler(user_data, rawSocket, errorCode, &packet);
       });
-    }
-    else
-    {
-      uWS::App *uwsApp = (uWS::App *)app;
-      if (handler == nullptr) {
-        uwsApp->setOnClientError(nullptr);
-        return;
-      }
-      uwsApp->setOnClientError([handler, user_data](int is_ssl, struct us_socket_t *rawSocket, uint8_t errorCode, char *rawPacket, int rawPacketLength) {
-        handler(user_data, is_ssl, rawSocket, errorCode, rawPacket, rawPacketLength);
-      });
-    }
+    });
   }
 
-  struct us_listen_socket_t *uws_app_listen_with_config(int ssl, uws_app_t *app, const char *host,
+  struct us_listen_socket_t *uws_app_listen_with_config(const uws_any_app_t *app, const char *host,
                                                         uint16_t port, int32_t options,
                                                         int *error, int *dns_error)
   {
-    if (host && !host[0])
-    {
-      host = nullptr;
-    }
-    if (ssl)
-    {
-      return ((uWS::SSLApp *)app)->listen(host, port, options, error, dns_error);
-    }
-    return ((uWS::App *)app)->listen(host, port, options, error, dns_error);
+    return withApp(app, [&](auto *uwsApp) { return uwsApp->listen(host && host[0] ? host : nullptr, port, options, error, dns_error); });
   }
 
-  struct us_listen_socket_t *uws_app_listen_domain_with_options(int ssl, uws_app_t *app, const char *domain, size_t pathlen, int options, int *error)
+  struct us_listen_socket_t *uws_app_listen_domain_with_options(const uws_any_app_t *app, const us_iovec_t *domain, int options, int *error)
   {
-    if (ssl)
-    {
-      return ((uWS::SSLApp *)app)->listen_unix({domain, pathlen}, options, error);
-    }
-    return ((uWS::App *)app)->listen_unix({domain, pathlen}, options, error);
+    return withApp(app, [&](auto *uwsApp) { return uwsApp->listen_unix({(const char *)domain->iov_base, domain->iov_len}, options, error); });
   }
 
-  struct us_listen_socket_t *uws_app_listen_fd(int ssl, uws_app_t *app, LIBUS_SOCKET_DESCRIPTOR fd, int options, int *error)
+  struct us_listen_socket_t *uws_app_listen_fd(const uws_any_app_t *app, LIBUS_SOCKET_DESCRIPTOR fd, int options, int *error)
   {
-    if (ssl)
-    {
-      return ((uWS::SSLApp *)app)->listen_fd(fd, options, error);
-    }
-    return ((uWS::App *)app)->listen_fd(fd, options, error);
+    return withApp(app, [&](auto *uwsApp) { return uwsApp->listen_fd(fd, options, error); });
   }
 
-  void uws_app_set_idle_timeout(int ssl, uws_app_t *app, uint8_t seconds) {
-    if (ssl) {
-      ((uWS::SSLApp *)app)->setIdleTimeout(seconds);
-    } else {
-      ((uWS::App *)app)->setIdleTimeout(seconds);
-    }
+  void uws_app_set_idle_timeout(const uws_any_app_t *app, uint8_t seconds) {
+    withApp(app, [&](auto *uwsApp) { uwsApp->setIdleTimeout(seconds); });
   }
-  void uws_app_set_max_http_header_size(int ssl, uws_app_t *app, uint64_t max_header_size) {
-    if (ssl) {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      uwsApp->setMaxHTTPHeaderSize(max_header_size);
-    } else {
-      uWS::App *uwsApp = (uWS::App *)app;
-      uwsApp->setMaxHTTPHeaderSize(max_header_size);
-    }
+  void uws_app_set_max_http_header_size(const uws_any_app_t *app, uint64_t max_header_size) {
+    withApp(app, [&](auto *uwsApp) { uwsApp->setMaxHTTPHeaderSize(max_header_size); });
   }
-  void uws_app_set_max_request_body_size(int ssl, uws_app_t *app, uint64_t max_request_body_size) {
-    if (ssl) {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      uwsApp->setMaxRequestBodySize(max_request_body_size);
-    } else {
-      uWS::App *uwsApp = (uWS::App *)app;
-      uwsApp->setMaxRequestBodySize(max_request_body_size);
-    }
+  void uws_app_set_max_request_body_size(const uws_any_app_t *app, uint64_t max_request_body_size) {
+    withApp(app, [&](auto *uwsApp) { uwsApp->setMaxRequestBodySize(max_request_body_size); });
   }
-  void uws_app_set_max_headers_count(int ssl, uws_app_t *app, uint32_t max_headers_count) {
-    if (ssl) {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      uwsApp->setMaxHeadersCount(max_headers_count);
-    } else {
-      uWS::App *uwsApp = (uWS::App *)app;
-      uwsApp->setMaxHeadersCount(max_headers_count);
-    }
+  void uws_app_set_max_headers_count(const uws_any_app_t *app, uint32_t max_headers_count) {
+    withApp(app, [&](auto *uwsApp) { uwsApp->setMaxHeadersCount(max_headers_count); });
   }
-  void uws_app_set_flags(int ssl, uws_app_t *app, uint8_t lenient_http_flags, bool http_allow_half_open) {
-    if (ssl) {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
-      uwsApp->setFlags(lenient_http_flags, http_allow_half_open);
-    } else {
-      uWS::App *uwsApp = (uWS::App *)app;
-      uwsApp->setFlags(lenient_http_flags, http_allow_half_open);
-    }
+  void uws_app_set_flags(const uws_any_app_t *app, uint8_t lenient_http_flags, bool http_allow_half_open) {
+    withApp(app, [&](auto *uwsApp) { uwsApp->setFlags(lenient_http_flags, http_allow_half_open); });
   }
 
   void uws_app_destroy(int ssl, uws_app_t *app)
@@ -534,35 +188,26 @@ extern "C"
     }
   }
 
-  void uws_add_server_name(uws_app_t *app, const char *hostname_pattern, struct ssl_ctx_st *ssl_ctx, bool own_client_auth)
+  void uws_add_server_name(const uws_any_app_t *app, const char *hostname_pattern, struct ssl_ctx_st *ssl_ctx, bool own_client_auth)
   {
-    ((uWS::SSLApp *)app)->addServerName(hostname_pattern, ssl_ctx, own_client_auth);
+    if (app->ssl) ((uWS::SSLApp *)app->app)->addServerName(hostname_pattern, ssl_ctx, own_client_auth);
   }
 
-  void uws_filter(int ssl, uws_app_t *app, uws_filter_handler handler,
+  void uws_filter(const uws_any_app_t *app, uws_filter_handler handler,
                   void *user_data)
   {
-    if (ssl)
-    {
-      uWS::SSLApp *uwsApp = (uWS::SSLApp *)app;
+    withApp(app, [&](auto *uwsApp) {
       uwsApp->filter([handler, user_data](auto res, auto i)
                      { handler((uws_res_t *)res, i, user_data); });
-    }
-    else
-    {
-      uWS::App *uwsApp = (uWS::App *)app;
-
-      uwsApp->filter([handler, user_data](auto res, auto i)
-                     { handler((uws_res_t *)res, i, user_data); });
-    }
+    });
   }
 
-  void uws_app_ws(int ssl, uws_app_t *app, const char *pattern, size_t pattern_length,
-                  uws_websocket_upgrade_handler handler, void *user_data, const void *context, size_t id)
+  void uws_app_ws(const uws_any_app_t *app, const us_iovec_t *pattern,
+                  uws_websocket_upgrade_handler handler, void *user_data, const void *context)
   {
-    withSSL(ssl, [&](auto isSSL) {
-      ((uWS::TemplatedApp<isSSL> *)app)->ws(stringViewFromC(pattern, pattern_length), [=](auto *res, auto *req)
-                                            { handler(user_data, (uws_res_t *)res, (uws_req_t *)req, context, id); });
+    withApp(app, [&](auto *uwsApp) {
+      uwsApp->ws(stringViewFromC((const char *)pattern->iov_base, pattern->iov_len), [=](auto *res, auto *req)
+                 { handler(user_data, (uws_res_t *)res, (uws_req_t *)req, context); });
     });
   }
 
@@ -1093,13 +738,12 @@ extern "C"
     return ((uWS::HttpRequest *)res)->parsed;
   }
 
-  size_t uws_req_get_parameter(uws_req_t *res, unsigned short index,
-                               const char **dest)
+  void uws_req_get_parameter(uws_req_t *res, unsigned short index, us_iovec_t *dest)
   {
     uWS::HttpRequest *uwsReq = (uWS::HttpRequest *)res;
     std::string_view value = uwsReq->getParameter(index);
-    *dest = value.data();
-    return value.length();
+    /* The pointer of a Rust slice is never null, and that of an empty string_view can be. */
+    if (!value.empty()) *dest = {(void *)value.data(), value.length()};
   }
 
   void *uws_res_get_parser(int ssl, uws_res_r res)

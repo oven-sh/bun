@@ -330,7 +330,7 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
                 .is_some_and(|program| program.allows_code_from_disk)
         });
         if reads_tsconfig {
-            t.configure_linker();
+            t.configure_from_tsconfig();
         }
     });
 

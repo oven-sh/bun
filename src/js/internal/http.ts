@@ -11,7 +11,6 @@ const kHandle = Symbol("handle");
 const kLeaveHttp = Symbol("kLeaveHttp");
 // On a server socket: the stream that 'upgrade' got in its place, while the body of the request is incomplete.
 const kUpgradeStream = Symbol("kUpgradeStream");
-const kRealListen = Symbol("kRealListen");
 const noBodySymbol = Symbol("noBody");
 const tlsSymbol = Symbol("tls");
 const kAbortController = Symbol.for("kAbortController");
@@ -472,7 +471,6 @@ export {
   kPendingCallbacks,
   kPerRequestCheckServerIdentity,
   kProxyConfig,
-  kRealListen,
   kUpgradeStream,
   kWaitForProxyTunnel,
   noBodySymbol,

@@ -3839,14 +3839,26 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Call before `q` is resolved again in a task that isn't the first in order, where `resolutionStart` hides `stack[at]`,
     /// which is `q` too. What is found from here on may depend on where the cycle was entered. So nothing is written before
-    /// the task commits. The arguments of a call are checked with the types that were assigned to the parameters first, so
-    /// the task is discarded if the type of a variable or a property leads to itself through a parameter. It's also discarded
-    /// if the type of a parameter that is read early leads to a query from before that: TypeScript reads it later, where
-    /// `resolutionStart` may not hide that query.
+    /// the task commits. It's discarded if the cycle leads through an earlier file, whose check enters it elsewhere.
+    ///
+    /// The arguments of a call are checked with the types that were assigned to the parameters first, so the task is also
+    /// discarded if the type of a variable or a property leads to itself through a parameter, and if the type of a parameter
+    /// that is read early leads to a query from before that: TypeScript reads it later, where `resolutionStart` may not hide
+    /// that query.
     #[cold]
     #[inline(never)]
     fn note_hidden_cycle(&self, q: Query, at: usize) {
         self.task.stop_writing_immediately();
+        let is_of_earlier_file = |q: &Query| {
+            q.syntax().is_some_and(|file| {
+                !self.is_checked_for_good(file)
+                    && (self.task.file)
+                        .is_some_and(|visited| !self.is_checked_no_later_than(visited, file))
+            })
+        };
+        if self.stack[at..].iter().any(is_of_earlier_file) {
+            self.task.discard_unless_first(|| false);
+        }
         let is_parameter = |q: &Query| match *q {
             Query::ParameterSymbol(..) => true,
             Query::Pat(file, pat) => matches!(

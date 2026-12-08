@@ -1829,6 +1829,14 @@ impl QuicEndpoint {
         if self.this_value.get().is_empty() {
             this_value.set_js_ref_strong(cx.global());
         }
+        for session in self.sessions.get().clone() {
+            let is_queued = self.pending_new_sessions.get().contains(&session);
+            if let Some(session) = self.live_session(session)
+                && (is_queued || session.waits_for_client_hello())
+            {
+                session.refuse(QUIC_TRANSPORT_CONNECTION_REFUSED);
+            }
+        }
         if self.sessions.get().is_empty() && self.engine_conn_count() == 0 {
             self.finish_close();
         } else {

@@ -126,8 +126,6 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
         b.resolver.opts.install = install_ptr;
         b.resolver.opts.global_cache = ctx.debug.global_cache;
         b.resolver.package_manager_log = Some(ctx.log);
-        let args = &b.options.transform_options;
-        bun_options_types::context::set_shared_args(std::sync::Arc::clone(args));
         let offline = ctx
             .debug
             .offline_mode_setting
@@ -384,6 +382,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
             renderer,
             &unresolved_view,
             bundler_options,
+            vm.transpiler.get().options.cli_args(),
         )
     };
     let mut server_transpiler =

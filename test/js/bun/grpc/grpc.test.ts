@@ -3,7 +3,7 @@ import { GrpcError, Status, type CallOptions } from "bun:grpc";
 import { describe, expect, spyOn, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir, tls } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { once } from "node:events";
+import { EventEmitter, on, once } from "node:events";
 import http2 from "node:http2";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -532,6 +532,53 @@ describe.concurrent("errors", () => {
     expect(await failure(it.client.clientStream([{ number: "1" }]))).toBeInstanceOf(TypeError);
   });
 
+  test.each([
+    ["ends", (next: any) => next.resolve({ done: true })],
+    ["has a message", (next: any) => next.resolve({ done: false, value: {} })],
+    ["throws", (next: any) => next.reject(new Error("late"))],
+  ])("the transport fails, and then the pending request %s", async (_, settle) => {
+    const [pulled, next] = [Promise.withResolvers<void>(), Promise.withResolvers()];
+    const requests = { [Symbol.asyncIterator]: () => ({ next: () => (pulled.resolve(), next.promise) }) };
+    const cause = new Error("closed");
+    const client: any = new Echo.Client("http://a", {
+      async fetch(_: string, { body }: any) {
+        const reader = body.getReader();
+        reader.read();
+        await pulled.promise;
+        await reader.cancel();
+        settle(next);
+        await Promise.allSettled([next.promise]);
+        throw cause;
+      },
+    });
+    expect(await failure(client.clientStream(requests))).toMatchObject({ code: Status.UNAVAILABLE, cause });
+  });
+
+  test("the server answers while a request is pending", async () => {
+    await using it = serve({ clientStream: async (requests: any) => (await requests.next()).value });
+    const emitter = new EventEmitter();
+    const requests = on(emitter, "request");
+    const next = requests.next.bind(requests);
+    requests.next = () => next().then(({ done, value }) => ({ done, value: value?.[0] }));
+    emitter.emit("request", { text: "a" });
+    expect((await it.client.clientStream(requests)).text).toBe("a");
+    expect(emitter.listenerCount("request")).toBe(0);
+  });
+
+  test("an error from the requests ends the call with a fetch that has its own signal", async () => {
+    await using it = serve(echo, {}, { idleTimeout: 0 });
+    const { signal } = new AbortController();
+    const client: any = new Echo.Client(it.server.url, {
+      fetch: (url: string, init: object) => fetch(url, { ...init, signal }),
+    });
+    const mine = new Error("mine");
+    async function* requests() {
+      yield {};
+      throw mine;
+    }
+    expect(await failure(client.clientStream(requests()))).toBe(mine);
+  });
+
   test("nothing listens", async () => {
     const url = "http://127.0.0.1:1/";
     const error = await failure(new Echo.Client(url).unary({}));
@@ -980,6 +1027,24 @@ describe.concurrent("what the server makes of a request", () => {
     }
   });
 
+  test("a client can send all of its requests before it reads a response that did not wait for them", async () => {
+    await using it = serve({ clientStream: () => ({ blob: new Uint8Array(1 << 20) }) });
+    const session = http2.connect(it.server.url);
+    try {
+      const stream = session.request({
+        ":method": "POST",
+        ":path": "/test.v1.Echo/ClientStream",
+        "content-type": "application/grpc",
+      });
+      const request = frame(Message.encode({ blob: new Uint8Array(1 << 14) }));
+      for (let i = 0; i < 20; i++) await new Promise(resolve => stream.write(request, resolve));
+      stream.resume().end();
+      expect((await once(stream, "trailers"))[0]["grpc-status"]).toBe("0");
+    } finally {
+      session.close();
+    }
+  });
+
   test("the response is headers, a message and trailers", async () => {
     await using it = serve(echo);
     const { headers, body, trailers } = await send(it.server.url, {}, frame(message));
@@ -1155,6 +1220,44 @@ describe.concurrent("what the client makes of a response", () => {
       "user-agent": "grpc-bun/" + Bun.version,
     });
     expect(seen).not.toContainKey("grpc-timeout");
+  });
+
+  test("a status in headers that do not end the stream cancels it", async () => {
+    const closed = Promise.withResolvers();
+    const server = http2.createServer().on("stream", stream => {
+      stream.on("error", () => {}).on("close", () => closed.resolve(stream.rstCode));
+      stream.resume().respond({ ...grpc, "grpc-status": "7" });
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    using session = new Bun.FetchSession();
+    try {
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      let response: Response | undefined;
+      const client = new Echo.Client(url, { fetch: async (...args) => (response = await session.fetch(...args)) });
+      expect(await failure(client.unary({}))).toMatchObject({ code: Status.PERMISSION_DENIED });
+      expect(await closed.promise).toBe(http2.constants.NGHTTP2_CANCEL);
+      expect(response!.status).toBe(200);
+    } finally {
+      server.close();
+    }
+  });
+
+  test("calls that fail share a connection", async () => {
+    let sessions = 0;
+    const server = http2.createServer().on("session", () => sessions++);
+    server.on("stream", stream => stream.resume().respond({ ...grpc, "grpc-status": "7" }, { endStream: true }));
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    using session = new Bun.FetchSession();
+    try {
+      const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+      const client = new Echo.Client(url, { fetch: session.fetch });
+      for (let i = 0; i < 5; i++) {
+        expect(await failure(client.unary({}))).toMatchObject({ code: Status.PERMISSION_DENIED });
+      }
+      expect(sessions).toBe(1);
+    } finally {
+      server.close();
+    }
   });
 
   test.serial("a length that is only declared takes no memory", async () => {

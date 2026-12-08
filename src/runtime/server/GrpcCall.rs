@@ -238,7 +238,7 @@ impl GrpcCall {
 
         let response = AnyResponse::H2(response);
         call.stream.set(Some(Stream {
-            // SAFETY: `detach` takes the `Stream` when the response aborts and before it ends.
+            // SAFETY: uWS calls the abort handler before it frees a stream, and not in the call that ends one.
             response: unsafe { StoredResponse::new(response) },
             server: PendingRequest::new(server),
             _call: call.clone(),
@@ -501,6 +501,7 @@ impl GrpcCall {
         response.end_without_body(false);
         let response = AnyResponse::H2(response);
         if response.get_buffered_amount() > 0 {
+            response.grow_request_window();
             response.timeout(stream.server.config().idle_timeout);
         }
         true

@@ -286,6 +286,7 @@ class ClientCall {
   #parser: MessageParser | undefined;
   #requests: MessageIterator | undefined;
   #isComplete = false;
+  #hasReadBody = false;
 
   constructor(target: Target, options: CallOptions | undefined) {
     this.#target = target;
@@ -369,6 +370,7 @@ class ClientCall {
         throw this.#transportFailed(error);
       }
       if (result.done) {
+        this.#hasReadBody = true;
         this.#complete(takeTrailers(this.#response!));
         this.#parser!.end();
       } else {
@@ -381,7 +383,7 @@ class ClientCall {
   close() {
     clearTimeout(this.#timer);
     if (this.#onAbort !== undefined) this.#options!.signal!.removeEventListener("abort", this.#onAbort);
-    if (!this.#isComplete) this.#controller.abort();
+    if (!this.#hasReadBody) this.#controller.abort();
     this.#closeRequests();
   }
 
@@ -393,19 +395,25 @@ class ClientCall {
 
   #stream(requests: Outgoing): ReadableStream<Uint8Array> {
     const iterator = (this.#requests = iteratorOf(requests.messages, "requests"));
+    let isCancelled = false;
     return new ReadableStream<Uint8Array>(
       {
         pull: async controller => {
           try {
             const { done, value } = await iterator.next();
+            if (isCancelled) return;
             if (!done) return controller.enqueue(requests.frame(value));
             this.#requests = undefined;
             controller.close();
           } catch (error) {
-            if (!this.#isComplete) this.#controller.abort(error);
+            if (!isCancelled && !this.#isComplete) this.#controller.abort(error);
+            throw error;
           }
         },
-        cancel: () => this.#closeRequests(),
+        cancel: () => {
+          isCancelled = true;
+          this.#closeRequests();
+        },
       },
       { highWaterMark: 0 },
     );

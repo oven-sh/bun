@@ -151,6 +151,14 @@ impl<'a> Expansion<'a> {
             if me.word_idx == 0 && leading_tilde {
                 me.word_idx = 1;
             }
+            // After the first atom, a `~` can start a word only in a word that starts with `{` and has a `,` and a `}`.
+            let expand_tilde = match atom {
+                ast::Atom::Simple(_) => true,
+                ast::Atom::Compound(c) => {
+                    atom.has_brace_expansion()
+                        && matches!(c.atoms.first(), Some(ast::SimpleAtom::BraceBegin))
+                }
+            };
 
             while me.word_idx < atoms_len {
                 let simple: &ast::SimpleAtom = match atom {
@@ -163,7 +171,7 @@ impl<'a> Expansion<'a> {
                     &mut me.current_out,
                     &mut me.meta_offsets,
                     &mut me.has_quoted_empty,
-                    true,
+                    expand_tilde,
                     &mut interp.var_argv,
                 );
                 if !is_cmd_subst {

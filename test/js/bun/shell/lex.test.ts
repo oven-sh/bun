@@ -224,6 +224,139 @@ describe("lex shell", () => {
     expect(result).toEqual(expected);
   });
 
+  // Only an unquoted `~` that can start a word is a `Tilde` token. Every other `~` is text.
+  test.each([
+    [
+      "at the start of a word",
+      "~ ~/a",
+      [{ Tilde: {} }, { Delimit: {} }, { Tilde: {} }, { Text: "/a" }, { Delimit: {} }, { Eof: {} }],
+    ],
+    ["escaped", "\\~ \\~/a", [{ Text: "~" }, { Delimit: {} }, { Text: "~/a" }, { Delimit: {} }, { Eof: {} }]],
+    ["quoted", `'~' "~"`, [{ SingleQuotedText: "~" }, { Delimit: {} }, { DoubleQuotedText: "~" }, { Eof: {} }]],
+    [
+      "after another part of its word",
+      `"x"~ 'x'~ $X~ $1~ $~ $(x)~ *~ a~ ~~ ~/a~`,
+      [
+        { DoubleQuotedText: "x" },
+        { Text: "~" },
+        { Delimit: {} },
+        { SingleQuotedText: "x" },
+        { Text: "~" },
+        { Delimit: {} },
+        { Var: "X" },
+        { Text: "~" },
+        { Delimit: {} },
+        { VarArgv: 1 },
+        { Text: "~" },
+        { Delimit: {} },
+        { Text: "$" },
+        { Text: "~" },
+        { Delimit: {} },
+        { CmdSubstBegin: {} },
+        { Text: "x" },
+        { Delimit: {} },
+        { CmdSubstEnd: {} },
+        { Text: "~" },
+        { Delimit: {} },
+        { Asterisk: {} },
+        { Text: "~" },
+        { Delimit: {} },
+        { Text: "a~" },
+        { Delimit: {} },
+        { Tilde: {} },
+        { Text: "~" },
+        { Delimit: {} },
+        { Tilde: {} },
+        { Text: "/a~" },
+        { Delimit: {} },
+        { Eof: {} },
+      ],
+    ],
+    [
+      "after `{`, `,` and `}`, where brace expansion can start a word",
+      "{~,~}~",
+      [
+        { BraceBegin: {} },
+        { Tilde: {} },
+        { Comma: {} },
+        { Tilde: {} },
+        { BraceEnd: {} },
+        { Tilde: {} },
+        { Delimit: {} },
+        { Eof: {} },
+      ],
+    ],
+    [
+      "after an operator or an opening parenthesis",
+      "(~) && $(~) || ~|~",
+      [
+        { OpenParen: {} },
+        { Tilde: {} },
+        { Delimit: {} },
+        { CloseParen: {} },
+        { DoubleAmpersand: {} },
+        { CmdSubstBegin: {} },
+        { Tilde: {} },
+        { Delimit: {} },
+        { CmdSubstEnd: {} },
+        { Delimit: {} },
+        { DoublePipe: {} },
+        { Tilde: {} },
+        { Delimit: {} },
+        { Pipe: {} },
+        { Tilde: {} },
+        { Delimit: {} },
+        { Eof: {} },
+      ],
+    ],
+    [
+      "delimited before `]]` and `;`, as text is",
+      "[[ -d ~]];~",
+      [
+        { DoubleBracketOpen: {} },
+        { Text: "-d" },
+        { Delimit: {} },
+        { Tilde: {} },
+        { Delimit: {} },
+        { DoubleBracketClose: {} },
+        { Semicolon: {} },
+        { Tilde: {} },
+        { Delimit: {} },
+        { Eof: {} },
+      ],
+    ],
+  ])("tilde: %s", (_name, source, expected) => {
+    expect(JSON.parse(lex({ raw: [source] }))).toEqual(expected);
+  });
+
+  test("tilde: an interpolated value is text", () => {
+    expect(JSON.parse(lex`${"~"}/a ${"~"}~`)).toEqual([
+      { Text: "~/a" },
+      { Delimit: {} },
+      { Text: "~~" },
+      { Delimit: {} },
+      { Eof: {} },
+    ]);
+  });
+
+  // Text before a backtick is lexed into the substitution (https://github.com/oven-sh/bun/pull/38479).
+  test("tilde: the text after it stays with it before a backtick substitution", () => {
+    const tokens = JSON.parse(lex({ raw: ["~/a`b`c"] }));
+    const tildes = tokens.flatMap((token, i) => ("Tilde" in token ? [i] : []));
+    expect(tildes).toHaveLength(1);
+    expect(tokens[tildes[0] + 1].Text).toStartWith("/a");
+    expect(tokens.slice(-3)).toEqual([{ Text: "c" }, { Delimit: {} }, { Eof: {} }]);
+  });
+
+  // A digit before `>` is an fd number only when no word is open: https://github.com/oven-sh/bun/pull/44532
+  test("tilde: before `2>` it ends its word as text does", () => {
+    const fromRedirect = (source: string) => {
+      const tokens = JSON.parse(lex({ raw: [source] }));
+      return tokens.slice(tokens.findIndex(token => "Redirect" in token));
+    };
+    expect(fromRedirect("echo ~2>f")).toEqual(fromRedirect("echo a2>f"));
+  });
+
   test("op_and", () => {
     const expected = [
       { "Text": "echo" },

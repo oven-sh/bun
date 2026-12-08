@@ -107,6 +107,7 @@ pub(crate) mod test {
         Redirect(ast::RedirectFlags),
         Asterisk,
         DoubleAsterisk,
+        Tilde,
         Semicolon,
         Newline,
         BraceBegin,
@@ -149,6 +150,7 @@ pub(crate) mod test {
                 Token::Redirect(r) => TestToken::Redirect(r),
                 Token::Asterisk => TestToken::Asterisk,
                 Token::DoubleAsterisk => TestToken::DoubleAsterisk,
+                Token::Tilde => TestToken::Tilde,
                 Token::Semicolon => TestToken::Semicolon,
                 Token::Newline => TestToken::Newline,
                 Token::BraceBegin => TestToken::BraceBegin,
@@ -190,6 +192,7 @@ pub(crate) mod test {
                 }
                 T::Asterisk => unit!("Asterisk"),
                 T::DoubleAsterisk => unit!("DoubleAsterisk"),
+                T::Tilde => unit!("Tilde"),
                 T::Semicolon => unit!("Semicolon"),
                 T::Newline => unit!("Newline"),
                 T::BraceBegin => unit!("BraceBegin"),

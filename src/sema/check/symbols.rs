@@ -481,10 +481,12 @@ impl<'p, 's> Checker<'p, 's> {
                 }
             }
             Err(open) => {
-                // As above.
+                // As above. In JavaScript only if a nested call has assigned another type.
                 if table_flags.contains(SymFlags::ALIAS)
-                    && !self.hir(sym.file).is_js
                     && ty != TypeId::UNRESOLVED
+                    && (!self.hir(sym.file).is_js
+                        || (self.p.symbol_types.get(&self.task, &sym))
+                            .is_some_and(|assigned| assigned != ty))
                     && let Some(stored) = self.stored_in_cycle()
                 {
                     return self.assign_type_of_alias(sym, ty, stored, serial);

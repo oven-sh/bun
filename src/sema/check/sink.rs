@@ -961,6 +961,22 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// Logs the errors of `reportErrorsFromWidening` that the innermost query has reported. They're reported only while the call
+    /// around a function is being inferred, and a cycle may resolve that call for good.
+    #[cold]
+    pub(super) fn log_widening_errors(&mut self) {
+        let Some(frame) = self.frames.last() else {
+            return;
+        };
+        for diagnostic in self.reported.split_off(frame.reported_from as usize) {
+            if matches!(diagnostic.code, 7010 | 7011 | 7018 | 7025 | 7055) {
+                self.log_diagnostic(None, diagnostic);
+            } else {
+                self.reported.push(diagnostic);
+            }
+        }
+    }
+
     /// Logs the diagnostics reported from index `from` on, so they survive whatever the frames in progress do with
     /// theirs. See `Query::ExprInFlowLoop`.
     pub(super) fn log_reported_in_flow_loop(&mut self, from: usize, file: FileId, e: ExprId) {

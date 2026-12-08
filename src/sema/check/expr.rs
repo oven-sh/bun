@@ -4807,6 +4807,9 @@ impl<'p, 's> Checker<'p, 's> {
             let is_stored_in_flow_loop = (is_check_final || !is_context_sensitive)
                 && !(check_mode - CheckMode::SKIP_GENERIC_FUNCTIONS).is_empty();
             let q = Query::ReturnAtFirstLook(file, func);
+            if self.is_innermost_tainted() {
+                self.log_widening_errors();
+            }
             let stored = match self.leave(q) {
                 Ok(stored) => Some(stored),
                 Err(open) => {

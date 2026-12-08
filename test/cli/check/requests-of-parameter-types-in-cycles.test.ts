@@ -670,6 +670,23 @@ export const k2 = store.team(1).nope;
       "two.ts(5,3) TS7023",
     ],
   ],
+  [
+    "what widens to any in a callback of a call in a cycle",
+    {
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, strict: false, noImplicitAny: true },
+      }),
+      "a.ts": `declare function query<R>(load: (a: number) => R): { r: R };
+declare function create<D>(f: (b: typeof query) => D): D;
+const api = create(b => ({
+  list: b((a: number) => api.get.r),
+  get: b((a: number) => ({ v: null })),
+}));
+export {};
+`,
+    },
+    ["a.ts(3,20) TS7024", "a.ts(3,7) TS7022", "a.ts(4,11) TS7024", "a.ts(5,28) TS7018"],
+  ],
 ];
 
 test.concurrent.each(programs.flatMap(program => [1, 8].map(threads => [...program, threads] as const)))(

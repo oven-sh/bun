@@ -579,17 +579,20 @@ describe("fetch protocol: http3", () => {
 
   test("ReadableStream request body that does not match its declared content-length rejects", async () => {
     const outcomes: unknown[] = [];
+    await using origins = new AsyncDisposableStack();
     for (const declared of ["19", "2", "50"]) {
       // An origin of its own per case: resetting an upload that declared a
       // content-length can take the whole pooled QUIC session down with it.
-      await using origin = Bun.serve({
-        port: 0,
-        hostname: "127.0.0.1",
-        tls,
-        http3: true,
-        http1: false,
-        fetch: async req => new Response(await req.bytes()),
-      });
+      const origin = origins.use(
+        Bun.serve({
+          port: 0,
+          hostname: "127.0.0.1",
+          tls,
+          http3: true,
+          http1: false,
+          fetch: async req => new Response(await req.bytes()),
+        }),
+      );
       outcomes.push(
         await fetch(`https://127.0.0.1:${origin.port}/echo`, {
           ...h3,
@@ -1619,7 +1622,8 @@ test.each(["GET", "POST"])("sends a %s again once if the connection failed befor
     port: 0,
     socket: {
       data(socket, packet, port, address) {
-        if (packet.length < 7 || (packet[0] & 0x80) === 0) return;
+        // Version 0 is an answer of this server. On macOS the client of another test can have this port on [::].
+        if (packet.length < 7 || (packet[0] & 0x80) === 0 || packet.readUInt32BE(1) === 0) return;
         const dcidLength = packet[5];
         const dcid = packet.subarray(6, 6 + dcidLength);
         const scidLength = packet[6 + dcidLength];

@@ -3166,7 +3166,10 @@ describe("Bun.serve HTTP/3 stop()", () => {
         stderr: "inherit",
       });
       const { value } = await proc.stdout.getReader().read();
-      expect(await fetchH3(Number(new TextDecoder().decode(value)), "/").then(res => res.text())).toBe("last");
+      // No CONNECTION_CLOSE comes, and a later server can get the port.
+      using session = new Bun.FetchSession();
+      const res = await fetchH3(Number(new TextDecoder().decode(value)), "/", { session } as RequestInit);
+      expect(await res.text()).toBe("last");
       expect(await proc.exited).toBe(0);
     },
   );

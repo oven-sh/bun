@@ -15,11 +15,13 @@ fs.writeFileSync(file, '');
 
 let counter = 0;
 
-const writeInterval = setInterval(() => {
+// Bun: upstream calls this every 1 ms. It fails if a stream finds nothing to read, and it takes up to 90 s
+// until a call lands between a short read and the next one.
+function append() {
   counter = counter + 1;
   const line = `hello at ${counter}\n`;
   fs.writeFileSync(file, line, { flag: 'a' });
-}, 1);
+}
 
 const hwm = 10;
 let bufs = [];
@@ -30,6 +32,9 @@ let stream;
 const readInterval = setInterval(common.mustCallAtLeast(() => {
   if (stream) return;
 
+  // Bun: twice, so that the short read is more than the end of a line.
+  append();
+  append();
   stream = fs.createReadStream(file, {
     highWaterMark: hwm,
     start: cur
@@ -53,6 +58,7 @@ const readInterval = setInterval(common.mustCallAtLeast(() => {
     }
     if (chunk.length !== hwm) {
       isLow = true;
+      append();
     }
   }));
   stream.on('end', () => {
@@ -69,7 +75,6 @@ const endTimer = setTimeout(() => {
 
 const exitTest = () => {
   clearInterval(readInterval);
-  clearInterval(writeInterval);
   clearTimeout(endTimer);
   if (stream && !stream.destroyed) {
     stream.on('close', () => {

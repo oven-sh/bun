@@ -4,11 +4,9 @@
 // - the headers leak
 //
 
-const rss =
-  process.platform === "darwin" && typeof Bun.unsafe.memoryFootprint === "function"
-    ? Bun.unsafe.memoryFootprint
-    : process.memoryUsage.rss;
+const rss = process.memoryUsage.rss;
 const buf = new Uint8Array(1024 * 1024 * 32);
+const longContentType = Buffer.alloc(64 * 1024, "yo de lay ").toString();
 
 for (var i = 0; i < 1000; i++) {
   try {
@@ -19,8 +17,7 @@ for (var i = 0; i < 1000; i++) {
       status: 200,
       headers: {
         // That means the string needs to be long enough to otherwise show up with a 0-length body.
-        ["Content-Type"]:
-          "yo de lay  yo de lay  yo de lay  yo de lay  yo de lay  yo de lay  ".repeat(1024) + Math.random(),
+        ["Content-Type"]: longContentType + Math.random(),
       },
     });
   } catch (e) {}

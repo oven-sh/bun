@@ -63,44 +63,39 @@ pub const PACKAGE_JSON_OPTS: JSONOptions = JSONOptions {
     ..JSONOptions::DEFAULT
 };
 
-static EMPTY_OBJECT: bun_core::RacyCell<E::Object> = bun_core::RacyCell::new(E::Object::EMPTY);
-
 #[inline]
 fn empty_object_expr() -> Expr {
-    Expr {
-        loc: bun_ast::Loc { start: 0 },
-        data: js_ast::expr::Data::EObject(js_ast::StoreRef::from_raw(EMPTY_OBJECT.get())),
-    }
+    Expr::init(E::Object::default(), bun_ast::Loc { start: 0 })
 }
 
 /// A parsed immutable-AST JSON document: the root expression plus the [`E::JsonTape`] it borrows.
 pub struct ParsedJson {
     pub root: Expr,
-    pub tape: Option<Box<E::JsonTape>>,
+    pub tape: Option<Box<E::JsonTape<'static>>>,
 }
 
-struct ParseOutput {
+struct ParseOutput<'t> {
     root: Expr,
-    tape: Option<Box<E::JsonTape>>,
+    tape: Option<Box<E::JsonTape<'t>>>,
     indentation: Indentation,
 }
 
 fn parse_impl(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     opts: JSONOptions,
     check_len: bool,
-) -> crate::Result<ParseOutput> {
+) -> crate::Result<ParseOutput<'static>> {
     parse_impl_in(source, log, opts, check_len, E::TapeAlloc::Global)
 }
 
-fn parse_impl_in(
+fn parse_impl_in<'t>(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     opts: JSONOptions,
     check_len: bool,
-    tape_alloc: E::TapeAlloc,
-) -> crate::Result<ParseOutput> {
+    tape_alloc: E::TapeAlloc<'t>,
+) -> crate::Result<ParseOutput<'t>> {
     let contents: &[u8] = &source.contents;
 
     let mut opts = opts;
@@ -112,26 +107,30 @@ fn parse_impl_in(
     if let Some(e) = sidx.index_error {
         return Err(report_index_error(e, source, log));
     }
-    let log_mark = (log.errors, log.msgs.len());
+    let log_mark = (log.errors.get(), log.msgs.len());
     let result = run_stage2(source, log, &mut sidx, opts, check_len, tape_alloc);
 
-    let drop_stage2_errors = |log: &mut bun_ast::Log| {
-        let mut i = log_mark.1;
-        while i < log.msgs.len() {
-            if log.msgs[i].kind == bun_ast::Kind::Err {
-                log.msgs.remove(i);
-            } else {
-                i += 1;
+    let drop_stage2_errors = |log: &bun_ast::Log| {
+        log.msgs.with_taken(|msgs| {
+            let mut i = log_mark.1;
+            while i < msgs.len() {
+                if msgs[i].kind == bun_ast::Kind::Err {
+                    msgs.remove(i);
+                } else {
+                    i += 1;
+                }
             }
-        }
-        log.errors = log_mark.0;
+        });
+        log.errors.set(log_mark.0);
     };
     let min_stage2_err = |log: &bun_ast::Log| {
-        log.msgs[log_mark.1..]
-            .iter()
-            .filter(|m| m.kind == bun_ast::Kind::Err)
-            .filter_map(|m| m.data.location.as_ref().map(|l| l.offset))
-            .min()
+        log.msgs.with_taken(|msgs| {
+            msgs[log_mark.1..]
+                .iter()
+                .filter(|m| m.kind == bun_ast::Kind::Err)
+                .filter_map(|m| m.data.location.as_ref().map(|l| l.offset))
+                .min()
+        })
     };
     let rejected_comment = |sidx: &StructuralIndex, before: usize| {
         !opts.allow_comments
@@ -147,11 +146,13 @@ fn parse_impl_in(
             IndexError::DocumentTooLarge => 0,
         };
         if !rejected_comment(&sidx, pos) {
-            let earlier_stage2_err = log.msgs[log_mark.1..]
-                .iter()
-                .filter(|m| m.kind == bun_ast::Kind::Err)
-                .filter_map(|m| m.data.location.as_ref())
-                .any(|l| l.offset + l.length.max(1) <= pos);
+            let earlier_stage2_err = log.msgs.with_taken(|msgs| {
+                msgs[log_mark.1..]
+                    .iter()
+                    .filter(|m| m.kind == bun_ast::Kind::Err)
+                    .filter_map(|m| m.data.location.as_ref())
+                    .any(|l| l.offset + l.length.max(1) <= pos)
+            });
             if !earlier_stage2_err {
                 drop_stage2_errors(log);
                 return Err(report_index_error(e, source, log));
@@ -175,30 +176,28 @@ fn parse_impl_in(
         );
         return Err(crate::Error::SyntaxError);
     }
-    if sidx.index_error.is_some() || (result.is_ok() && log.errors > log_mark.0) {
+    if sidx.index_error.is_some() || (result.is_ok() && log.errors.get() > log_mark.0) {
         return Err(crate::Error::SyntaxError);
     }
     result
 }
 
-fn run_stage2<'s>(
-    source: &'s bun_ast::Source,
-    log: &mut bun_ast::Log,
+fn run_stage2<'s, 't>(
+    source: &'s bun_ast::Source<'s>,
+    log: &bun_ast::Log,
     sidx: &mut StructuralIndex<'s>,
     opts: JSONOptions,
     check_len: bool,
-    tape_alloc: E::TapeAlloc,
-) -> crate::Result<ParseOutput> {
+    tape_alloc: E::TapeAlloc<'t>,
+) -> crate::Result<ParseOutput<'t>> {
     let mut parser = Parser::new(source, log, sidx, opts, tape_alloc);
     let root = parser.parse_value()?;
     if check_len && !parser.at_trailing_end() {
         return Err(parser.unexpected_here());
     }
-    let tape = parser.take_tape();
-    drop(parser);
     Ok(ParseOutput {
         root,
-        tape,
+        tape: parser.into_tape(),
         indentation: if opts.guess_indentation {
             guess_indentation(&source.contents)
         } else {
@@ -211,7 +210,7 @@ fn run_stage2<'s>(
 fn report_index_error(
     err: IndexError,
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
 ) -> crate::Error {
     match err {
         IndexError::UnterminatedBlockComment { .. } => {
@@ -307,7 +306,7 @@ pub fn guess_indentation(s: &[u8]) -> Indentation {
 /// Parse JSON into the classic `E::Object` / `E::Array` AST, with every string stored as UTF-8.
 pub fn parse_utf8(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     bump: &Bump,
 ) -> crate::Result<Expr> {
     parse_utf8_impl::<false>(source, log, bump)
@@ -316,7 +315,7 @@ pub fn parse_utf8(
 #[inline]
 pub fn parse_utf8_impl<const CHECK_LEN: bool>(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     bump: &Bump,
 ) -> crate::Result<Expr> {
     if source.contents.is_empty() {
@@ -327,11 +326,11 @@ pub fn parse_utf8_impl<const CHECK_LEN: bool>(
 
 fn parse_classic(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     bump: &Bump,
     opts: JSONOptions,
     check_len: bool,
-) -> crate::Result<ParseOutput> {
+) -> crate::Result<ParseOutput<'static>> {
     let opts = JSONOptions {
         record_value_locs: true,
         ..opts
@@ -355,48 +354,70 @@ fn parse_classic(
     Ok(out)
 }
 
+/// For a tree that outlives the next reset of the thread-local `Store`.
+pub fn clone_out_of_store(
+    root: &Expr,
+    source: &bun_ast::Source,
+    log: &bun_ast::Log,
+    bump: &Bump,
+) -> crate::Result<Expr> {
+    root.deep_clone(bump).map_err(|err| {
+        if let bun_ast::Error::Alloc(err) = err {
+            return err.into();
+        }
+        log.add_error_fmt(
+            source,
+            root.loc,
+            format_args!("JSON document is too deeply nested"),
+        );
+        crate::Error::StackOverflow
+    })
+}
+
 impl ParsedJson {
     /// Strict JSON.
-    pub fn parse_json(
-        source: &bun_ast::Source,
-        log: &mut bun_ast::Log,
-    ) -> crate::Result<ParsedJson> {
-        parse_to_rows(source, log, JSON_OPTS)
+    pub fn parse_json(source: &bun_ast::Source, log: &bun_ast::Log) -> crate::Result<ParsedJson> {
+        parse_to_rows(source, log, JSON_OPTS, false)
     }
 
     /// JSONC (comments and trailing commas).
-    pub fn parse_jsonc(
+    pub fn parse_jsonc(source: &bun_ast::Source, log: &bun_ast::Log) -> crate::Result<ParsedJson> {
+        parse_to_rows(source, log, TSCONFIG_OPTS, false)
+    }
+
+    /// JSONC, with nothing but whitespace and comments after the value.
+    pub fn parse_jsonc_document(
         source: &bun_ast::Source,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> crate::Result<ParsedJson> {
-        parse_to_rows(source, log, TSCONFIG_OPTS)
+        parse_to_rows(source, log, TSCONFIG_OPTS, true)
     }
 
     /// package.json (comments & trailing commas allowed).
     pub fn parse_package_json(
         source: &bun_ast::Source,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> crate::Result<ParsedJson> {
-        parse_to_rows(source, log, PACKAGE_JSON_OPTS)
+        parse_to_rows(source, log, PACKAGE_JSON_OPTS, false)
     }
 
     /// A document fetched from an npm registry: strict JSON with no duplicate-key warnings.
     pub fn parse_npm_manifest(
         source: &bun_ast::Source,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> crate::Result<ParsedJson> {
         const MANIFEST_OPTS: JSONOptions = JSONOptions {
             json_warn_duplicate_keys: false,
             ..JSONOptions::DEFAULT
         };
-        parse_to_rows(source, log, MANIFEST_OPTS)
+        parse_to_rows(source, log, MANIFEST_OPTS, false)
     }
 }
 
 /// [`ParsedJson::parse_json`], with the whole document (tape included) allocated in `arena`.
 pub fn parse_json_into_arena(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     arena: &Bump,
 ) -> crate::Result<Expr> {
     parse_to_rows_in(source, log, JSON_OPTS, arena)
@@ -405,7 +426,7 @@ pub fn parse_json_into_arena(
 /// [`parse_json_into_arena`] for the JSONC dialect (comments, trailing commas).
 pub fn parse_jsonc_into_arena(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     arena: &Bump,
 ) -> crate::Result<Expr> {
     parse_to_rows_in(source, log, TSCONFIG_OPTS, arena)
@@ -413,8 +434,9 @@ pub fn parse_jsonc_into_arena(
 
 fn parse_to_rows(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     opts: JSONOptions,
+    check_len: bool,
 ) -> crate::Result<ParsedJson> {
     if source.contents.is_empty() {
         let mut tape = Box::new(E::JsonTape::empty());
@@ -429,7 +451,7 @@ fn parse_to_rows(
             tape: Some(tape),
         });
     }
-    let out = parse_impl(source, log, opts, false)?;
+    let out = parse_impl(source, log, opts, check_len)?;
     Ok(ParsedJson {
         root: out.root,
         tape: out.tape,
@@ -438,11 +460,11 @@ fn parse_to_rows(
 
 fn parse_to_rows_in(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     opts: JSONOptions,
     arena: &Bump,
 ) -> crate::Result<Expr> {
-    let tape_alloc = E::TapeAlloc::Arena(core::ptr::NonNull::from(arena));
+    let tape_alloc = E::TapeAlloc::Arena(arena);
     if source.contents.is_empty() {
         let tape = arena.alloc(E::JsonTape::empty_in(tape_alloc));
         return Ok(Expr::init(
@@ -458,7 +480,7 @@ fn parse_to_rows_in(
 /// Parse package.json (comments & trailing commas allowed) into the classic `E::Object` AST.
 pub fn parse_package_json_utf8(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     bump: &Bump,
 ) -> crate::Result<Expr> {
     if source.contents.is_empty() {
@@ -477,7 +499,7 @@ pub struct JsonResult {
 pub fn parse_package_json_utf8_with_opts(
     opts: JSONOptions,
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     bump: &Bump,
 ) -> crate::Result<JsonResult> {
     if source.contents.is_empty() {
@@ -493,22 +515,20 @@ pub fn parse_package_json_utf8_with_opts(
     })
 }
 
-pub fn parse_for_macro(
-    source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
-    bump: &Bump,
-) -> crate::Result<Expr> {
-    if source.contents.is_empty() {
+/// The strings of the result are in `bump`: `json` belongs to an object that the next macro can free.
+pub fn parse_for_macro(json: &[u8], log: &bun_ast::Log, bump: &Bump) -> crate::Result<Expr> {
+    if json.is_empty() {
         return Ok(empty_object_expr());
     }
-    Ok(parse_classic(source, log, bump, MACRO_JSON_OPTS, false)?.root)
+    let source = bun_ast::Source::init_path_string(b"fetch.json", bump.alloc_slice_copy(json));
+    Ok(parse_classic(&source, log, bump, MACRO_JSON_OPTS, false)?.root)
 }
 
 /// `tsconfig.json` / `.jsonc` (comments, trailing commas) into the classic `E::Object` AST.
 #[inline]
 pub fn parse_ts_config(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     bump: &Bump,
 ) -> crate::Result<Expr> {
     if source.contents.is_empty() {
@@ -520,7 +540,7 @@ pub fn parse_ts_config(
 /// `.env` / `--define` values: JSON, keywords, or an implicitly-quoted string.
 pub fn parse_env_json(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     bump: &Bump,
 ) -> crate::Result<Expr> {
     let contents: &[u8] = &source.contents;
@@ -604,7 +624,7 @@ fn leads_a_number(contents: &[u8]) -> bool {
 
 fn parse_auto_quoted_string(
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     bump: &Bump,
 ) -> crate::Result<Expr> {
     let contents: &[u8] = &source.contents;
@@ -638,8 +658,8 @@ fn parse_auto_quoted_string(
 
 /// Extracts the top-level `name` and `version` strings from a package.json.
 pub struct PackageJSONVersionChecker<'a> {
-    source: &'a bun_ast::Source,
-    log: &'a mut bun_ast::Log,
+    source: &'a bun_ast::Source<'a>,
+    log: &'a bun_ast::Log,
 
     pub(crate) found_version_buf: [u8; 1024],
     pub(crate) found_name_buf: [u8; 1024],
@@ -650,7 +670,7 @@ pub struct PackageJSONVersionChecker<'a> {
 }
 
 impl<'a> PackageJSONVersionChecker<'a> {
-    pub fn init(source: &'a bun_ast::Source, log: &'a mut bun_ast::Log) -> Self {
+    pub fn init(source: &'a bun_ast::Source<'a>, log: &'a bun_ast::Log) -> Self {
         Self {
             source,
             log,
@@ -663,10 +683,10 @@ impl<'a> PackageJSONVersionChecker<'a> {
         }
     }
 
-    /// Whether the checker's exclusively-borrowed `Log` recorded any errors.
+    /// Whether the checker's `Log` recorded any errors.
     #[inline]
     pub fn has_errors(&self) -> bool {
-        self.log.errors > 0
+        self.log.has_errors()
     }
 
     #[inline]
@@ -681,7 +701,7 @@ impl<'a> PackageJSONVersionChecker<'a> {
 
     /// Parse the document and record its first top-level string-valued `name` and `version`.
     pub fn parse(&mut self) -> crate::Result<()> {
-        let parsed = parse_to_rows(self.source, self.log, PKG_JSON_CHECKER_OPTS)?;
+        let parsed = parse_to_rows(self.source, self.log, PKG_JSON_CHECKER_OPTS, false)?;
         let js_ast::expr::Data::EObjectJSON(obj) = &parsed.root.data else {
             return Ok(());
         };
@@ -763,14 +783,24 @@ pub enum ValueLocation<'p> {
 
 impl ValueLocation<'_> {
     /// First byte of the value, falling back to the nearest key/container location.
+    /// Iterates instead of recursing so deeply nested arrays can't overflow the stack.
     pub fn resolve(&self, contents: &[u8]) -> bun_ast::Loc {
-        match self {
-            ValueLocation::Property(key_loc) => property_value_loc_or_key(contents, *key_loc),
-            ValueLocation::ArrayItem(array, index) => {
-                let array_loc = array.resolve(contents);
-                array_item_loc(contents, array_loc, *index).unwrap_or(array_loc)
+        let mut indices: Vec<usize> = Vec::new();
+        let mut cur = self;
+        let key_loc = loop {
+            match cur {
+                ValueLocation::Property(key_loc) => break *key_loc,
+                ValueLocation::ArrayItem(array, index) => {
+                    indices.push(*index);
+                    cur = array;
+                }
             }
+        };
+        let mut loc = property_value_loc_or_key(contents, key_loc);
+        for &index in indices.iter().rev() {
+            loc = array_item_loc(contents, loc, index).unwrap_or(loc);
         }
+        loc
     }
 }
 
@@ -904,7 +934,7 @@ fn skip_json_value(contents: &[u8], p: usize) -> Option<usize> {
 pub fn materialize(
     root: &Expr,
     source: &bun_ast::Source,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     bump: &Bump,
 ) -> crate::Result<Expr> {
     materialize_impl(root, source, bump, false).inspect_err(|_| {
@@ -1062,7 +1092,7 @@ mod tests {
         warnings: usize,
         first_msg: String,
         _bump: Box<Bump>,
-        _tape: Option<Box<E::JsonTape>>,
+        _tape: Option<Box<E::JsonTape<'static>>>,
         _scope: js_ast::StoreResetGuard,
     }
 
@@ -1082,8 +1112,12 @@ mod tests {
                 tape = p.tape;
                 p.root
             }),
+            Which::JsoncDocument => ParsedJson::parse_jsonc_document(&source, &mut log).map(|p| {
+                tape = p.tape;
+                p.root
+            }),
             Which::Immutable => {
-                parse_to_rows(&source, &mut log, JSONOptions::DEFAULT).map(|mut p| {
+                parse_to_rows(&source, &mut log, JSONOptions::DEFAULT, false).map(|mut p| {
                     tape = p.tape.take();
                     p.root
                 })
@@ -1091,13 +1125,14 @@ mod tests {
         };
         let first_msg = log
             .msgs
+            .get_mut()
             .first()
             .map(|m| String::from_utf8_lossy(&m.data.text).into_owned())
             .unwrap_or_default();
         Parsed {
             root: r.ok(),
-            errors: log.errors as usize,
-            warnings: log.warnings as usize,
+            errors: log.errors.get() as usize,
+            warnings: log.warnings.get() as usize,
             first_msg,
             _bump: bump,
             _tape: tape,
@@ -1112,6 +1147,7 @@ mod tests {
         Env,
         PackageJson,
         Jsonc,
+        JsoncDocument,
         Immutable,
     }
 
@@ -1310,6 +1346,44 @@ mod tests {
             "{\n  \"p\": {\n    \"m\": \"l\"\n  }\n}",
             "{\"p\":{\"m\":\"l\"}}",
         );
+    }
+
+    #[test]
+    fn jsonc_document_is_one_value() {
+        for src in [
+            "{} // c",
+            "{} /* c */ \n",
+            "\u{FEFF}{}\u{FEFF}",
+            "// c\n[1,]\n\t",
+            "\"semi\"",
+            "1 ",
+            "null\u{2028}",
+        ] {
+            let p = run(src.as_bytes(), Which::JsoncDocument);
+            assert!(
+                p.root.is_some() && p.errors == 0,
+                "{src:?}: {}",
+                p.first_msg
+            );
+        }
+        for src in [
+            "{} x",
+            "{} {}",
+            "{},",
+            "[] 1",
+            "\"semi\": false",
+            "1 2",
+            "true false",
+            "{}\0",
+            "{} /* c",
+            "{} /",
+        ] {
+            let p = run(src.as_bytes(), Which::JsoncDocument);
+            assert!(p.root.is_none() && p.errors > 0, "{src:?} is accepted");
+        }
+        for src in ["{} x", "\"semi\": false", "{}\0"] {
+            assert!(run(src.as_bytes(), Which::Jsonc).root.is_some(), "{src:?}");
+        }
     }
 
     #[test]
@@ -1541,7 +1615,7 @@ mod tests {
                 parsed.root.data,
                 js_ast::expr::Data::EObjectJSON(_)
             ));
-            assert_eq!(log.warnings as usize, warnings, "{path}");
+            assert_eq!(log.warnings.get() as usize, warnings, "{path}");
         }
     }
 
@@ -1853,9 +1927,9 @@ mod tests {
             writeln!(
                 out,
                 "str={:?}",
-                root.get_string(bump, b"name")
-                    .unwrap()
-                    .map(|(s, _)| std::string::String::from_utf8_lossy(s).into_owned())
+                root.get(b"name")
+                    .and_then(|e| e.as_string(bump))
+                    .map(|s| std::string::String::from_utf8_lossy(s).into_owned())
             )
             .unwrap();
             writeln!(
@@ -1906,20 +1980,13 @@ mod tests {
             assert!(root.get(b"empty_arr").unwrap().as_array().is_none());
             assert!(root.get_array(b"empty_obj").is_none());
 
-            for path in [
-                &b"deps.a"[..],
-                b"files[0]",
-                b"files[4]",
-                b"files[5][0]",
-                b"files[99]",
-                b"deps.zzz",
-            ] {
-                write!(out, "{}=", std::str::from_utf8(path).unwrap()).unwrap();
-                match root.get_path_may_be_index(bump, path) {
-                    Some(e) => describe(&e, bump, &mut out),
-                    None => out.push_str("none"),
+            let mut files = root.get_array(b"files").unwrap();
+            while let Some(item) = files.next() {
+                if let Some(mut nested) = item.as_array() {
+                    out.push_str("files[5][0]=");
+                    describe(&nested.next().unwrap(), bump, &mut out);
+                    out.push('\n');
                 }
-                out.push('\n');
             }
 
             out
@@ -1939,10 +2006,8 @@ mod tests {
             full.contains("deps_map=[(\"a\", \"^1\"), (\"b\", \"~2.0\"), (\"empty\", \"\")]\n")
         );
         assert!(full.contains("files=[\"lib\",3,true,null,{object},[array],]\n"));
-        assert!(full.contains("files[4]={object}\n"));
         assert!(full.contains("files[5][0]=\"nested\"\n"));
         assert!(full.contains("deps.a=\"^1\"\n"));
-        assert!(full.contains("files[99]=none\n"));
     }
 
     #[test]

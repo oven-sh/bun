@@ -9,6 +9,7 @@ pub struct Signals {
     pub response_body_streaming: Option<NonNull<AtomicBool>>,
     pub aborted: Option<NonNull<AtomicBool>>,
     pub cert_errors: Option<NonNull<AtomicBool>>,
+    pub body_unread: Option<NonNull<AtomicBool>>,
     pub body_receive_mode: Option<NonNull<AtomicU8>>,
 }
 
@@ -21,6 +22,7 @@ pub const BODY_HIGH_WATER_MARK: usize = 256 * 1024;
 /// moves `Paused -> Flowing` and schedules a resume. The transport applies `Paused` after the
 /// next read. Two terminal states: `BufferAll` (a consumer wants the whole body) and
 /// `Abandoned` (nothing will read it; the transport is being shut down, drop what arrives).
+/// `Unclaimed`: `Flowing` before a consumer attaches. See `Signals::hold_for_consumer`.
 #[repr(u8)]
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum BodyReceiveMode {
@@ -28,6 +30,7 @@ pub enum BodyReceiveMode {
     Paused = 1,
     BufferAll = 2,
     Abandoned = 3,
+    Unclaimed = 4,
 }
 
 impl BodyReceiveMode {
@@ -37,6 +40,7 @@ impl BodyReceiveMode {
             1 => Self::Paused,
             2 => Self::BufferAll,
             3 => Self::Abandoned,
+            4 => Self::Unclaimed,
             _ => Self::Flowing,
         }
     }
@@ -62,6 +66,7 @@ impl Signals {
             Field::ResponseBodyStreaming => self.response_body_streaming,
             Field::Aborted => self.aborted,
             Field::CertErrors => self.cert_errors,
+            Field::BodyUnread => self.body_unread,
         }?;
         Some(bun_ptr::BackRef::from(ptr))
     }
@@ -84,6 +89,38 @@ impl Signals {
             .map(bun_ptr::BackRef::from)
             .is_some_and(|a| a.load(Ordering::Acquire) == BodyReceiveMode::Paused as u8)
     }
+
+    /// `BufferAll`, or a consumer without backpressure.
+    #[inline]
+    pub(crate) fn wants_whole_body(self) -> bool {
+        self.body_receive_mode
+            .map(bun_ptr::BackRef::from)
+            .is_none_or(|a| a.load(Ordering::Acquire) == BodyReceiveMode::BufferAll as u8)
+    }
+
+    /// `Abandoned`: nobody will read the body.
+    #[inline]
+    pub(crate) fn is_body_abandoned(self) -> bool {
+        self.body_receive_mode
+            .map(bun_ptr::BackRef::from)
+            .is_some_and(|a| a.load(Ordering::Acquire) == BodyReceiveMode::Abandoned as u8)
+    }
+
+    /// `Unclaimed -> Paused`: a whole body waits for the consumer, which resumes the transport.
+    #[inline]
+    pub(crate) fn hold_for_consumer(self) -> bool {
+        self.body_receive_mode
+            .map(bun_ptr::BackRef::from)
+            .is_some_and(|a| {
+                a.compare_exchange(
+                    BodyReceiveMode::Unclaimed as u8,
+                    BodyReceiveMode::Paused as u8,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            })
+    }
 }
 
 pub struct Store {
@@ -91,6 +128,8 @@ pub struct Store {
     pub response_body_streaming: AtomicBool,
     pub aborted: AtomicBool,
     pub cert_errors: AtomicBool,
+    /// The program has the response and isn't reading its body. Whoever changes it schedules a resume.
+    pub body_unread: AtomicBool,
     pub(crate) body_receive_mode: AtomicU8,
 }
 
@@ -101,18 +140,28 @@ impl Default for Store {
             response_body_streaming: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
             cert_errors: AtomicBool::new(false),
+            body_unread: AtomicBool::new(false),
             body_receive_mode: AtomicU8::new(BodyReceiveMode::Flowing as u8),
         }
     }
 }
 
 impl Store {
+    /// For a body whose consumer attaches after the response head arrives: `Unclaimed`.
+    pub fn unclaimed() -> Self {
+        Self {
+            body_receive_mode: AtomicU8::new(BodyReceiveMode::Unclaimed as u8),
+            ..Self::default()
+        }
+    }
+
     pub fn to(&mut self) -> Signals {
         Signals {
             header_progress: Some(NonNull::from(&self.header_progress)),
             response_body_streaming: Some(NonNull::from(&self.response_body_streaming)),
             aborted: Some(NonNull::from(&self.aborted)),
             cert_errors: Some(NonNull::from(&self.cert_errors)),
+            body_unread: Some(NonNull::from(&self.body_unread)),
             body_receive_mode: None,
         }
     }
@@ -136,10 +185,32 @@ impl Store {
             .is_ok()
     }
 
-    /// `Flowing -> Paused`. No-op in the other states.
+    /// `Flowing` or `Unclaimed -> Paused`. No-op in the other states.
     #[inline]
     pub fn pause_receive(&self) {
-        let _ = self.try_transition_receive_mode(BodyReceiveMode::Flowing, BodyReceiveMode::Paused);
+        let _ = self
+            .body_receive_mode
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |mode| {
+                matches!(
+                    BodyReceiveMode::from_u8(mode),
+                    BodyReceiveMode::Flowing | BodyReceiveMode::Unclaimed
+                )
+                .then_some(BodyReceiveMode::Paused as u8)
+            });
+    }
+
+    /// A streaming consumer attached: `Unclaimed` or `Paused -> Flowing`. The caller resumes.
+    #[inline]
+    pub fn receive_on_demand(&self) {
+        let _ = self
+            .body_receive_mode
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |mode| {
+                matches!(
+                    BodyReceiveMode::from_u8(mode),
+                    BodyReceiveMode::Unclaimed | BodyReceiveMode::Paused
+                )
+                .then_some(BodyReceiveMode::Flowing as u8)
+            });
     }
 
     /// `Paused -> Flowing`. Returns whether it was paused, i.e. whether the caller has to
@@ -172,4 +243,5 @@ pub enum Field {
     ResponseBodyStreaming,
     Aborted,
     CertErrors,
+    BodyUnread,
 }

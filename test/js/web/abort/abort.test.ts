@@ -9,7 +9,7 @@ describe("AbortSignal", () => {
     const fileName = `/abort.test.ts`;
     const testFileContents = await Bun.file(join(import.meta.dir, "abort.ts")).arrayBuffer();
 
-    writeFileSync(join(tmpdirSync(), fileName), testFileContents, "utf8");
+    writeFileSync(join(tmpdirSync(), fileName), testFileContents as any, "utf8");
     const { stderr } = Bun.spawnSync({
       cmd: [bunExe(), "test", fileName],
       env: bunEnv,
@@ -124,8 +124,8 @@ describe("AbortSignal", () => {
     expect(ac.reason.code).toBe(23);
   });
 
-  // #33334: with nothing else ref'd, uv_run() skipped its body on Windows so
-  // uv__run_timers never ran and the whole file hung. Subprocess so a
+  // #33334: with nothing else ref'd, timers never ran on Windows and the
+  // whole file hung. Subprocess so a
   // regression is an attributable failure, not a file-level timeout.
   test("awaiting AbortSignal.timeout(n) abort event with nothing else ref'd does not hang (#33334)", async () => {
     using dir = tempDir("abort-33334", {

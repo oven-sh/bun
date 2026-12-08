@@ -4,108 +4,13 @@
 #include "JavaScriptCore/JSCJSValue.h"
 #include "JavaScriptCore/ThrowScope.h"
 #include "ZigGlobalObject.h"
+#include "headers.h"
 #include "JavaScriptCore/ObjectConstructor.h"
 #include "JavaScriptCore/JSMap.h"
 #include "JavaScriptCore/JSMapInlines.h"
 
-// clang-format off
-
-// The numeric values come from libuv's own uv_errno_t (UV_ERRNO_MAP in uv.h):
-// on POSIX every UV_E* equals -E* of the host, and on Windows libuv defines
-// its own synthetic codes (e.g. UV_ENOENT == -4058), which is what node
-// reports in err.errno. Negating the compiling host's <errno.h> values -- the
-// previous approach -- silently produced CRT-style codes on Windows (-2 for
-// ENOENT) that match neither node nor the errors bun's fs emits there.
 #include <uv.h>
 
-#define BUN_UV_ERRNO_MAP(macro) \
-  macro(E2BIG, "argument list too long") \
-  macro(EACCES, "permission denied") \
-  macro(EADDRINUSE, "address already in use") \
-  macro(EADDRNOTAVAIL, "address not available") \
-  macro(EAFNOSUPPORT, "address family not supported") \
-  macro(EAGAIN, "resource temporarily unavailable") \
-  macro(EAI_ADDRFAMILY, "address family not supported") \
-  macro(EAI_AGAIN, "temporary failure") \
-  macro(EAI_BADFLAGS, "bad ai_flags value") \
-  macro(EAI_BADHINTS, "invalid value for hints") \
-  macro(EAI_CANCELED, "request canceled") \
-  macro(EAI_FAIL, "permanent failure") \
-  macro(EAI_FAMILY, "ai_family not supported") \
-  macro(EAI_MEMORY, "out of memory") \
-  macro(EAI_NODATA, "no address") \
-  macro(EAI_NONAME, "unknown node or service") \
-  macro(EAI_OVERFLOW, "argument buffer overflow") \
-  macro(EAI_PROTOCOL, "resolved protocol is unknown") \
-  macro(EAI_SERVICE, "service not available for socket type") \
-  macro(EAI_SOCKTYPE, "socket type not supported") \
-  macro(EALREADY, "connection already in progress") \
-  macro(EBADF, "bad file descriptor") \
-  macro(EBUSY, "resource busy or locked") \
-  macro(ECANCELED, "operation canceled") \
-  macro(ECHARSET, "invalid Unicode character") \
-  macro(ECONNABORTED, "software caused connection abort") \
-  macro(ECONNREFUSED, "connection refused") \
-  macro(ECONNRESET, "connection reset by peer") \
-  macro(EDESTADDRREQ, "destination address required") \
-  macro(EEXIST, "file already exists") \
-  macro(EFAULT, "bad address in system call argument") \
-  macro(EFBIG, "file too large") \
-  macro(EHOSTUNREACH, "host is unreachable") \
-  macro(EINTR, "interrupted system call") \
-  macro(EINVAL, "invalid argument") \
-  macro(EIO, "i/o error") \
-  macro(EISCONN, "socket is already connected") \
-  macro(EISDIR, "illegal operation on a directory") \
-  macro(ELOOP, "too many symbolic links encountered") \
-  macro(EMFILE, "too many open files") \
-  macro(EMSGSIZE, "message too long") \
-  macro(ENAMETOOLONG, "name too long") \
-  macro(ENETDOWN, "network is down") \
-  macro(ENETUNREACH, "network is unreachable") \
-  macro(ENFILE, "file table overflow") \
-  macro(ENOBUFS, "no buffer space available") \
-  macro(ENODEV, "no such device") \
-  macro(ENOENT, "no such file or directory") \
-  macro(ENOMEM, "not enough memory") \
-  macro(ENONET, "machine is not on the network") \
-  macro(ENOPROTOOPT, "protocol not available") \
-  macro(ENOSPC, "no space left on device") \
-  macro(ENOSYS, "function not implemented") \
-  macro(ENOTCONN, "socket is not connected") \
-  macro(ENOTDIR, "not a directory") \
-  macro(ENOTEMPTY, "directory not empty") \
-  macro(ENOTSOCK, "socket operation on non-socket") \
-  macro(ENOTSUP, "operation not supported on socket") \
-  macro(EOVERFLOW, "value too large for defined data type") \
-  macro(EPERM, "operation not permitted") \
-  macro(EPIPE, "broken pipe") \
-  macro(EPROTO, "protocol error") \
-  macro(EPROTONOSUPPORT, "protocol not supported") \
-  macro(EPROTOTYPE, "protocol wrong type for socket") \
-  macro(ERANGE, "result too large") \
-  macro(EROFS, "read-only file system") \
-  macro(ESHUTDOWN, "cannot send after transport endpoint shutdown") \
-  macro(ESPIPE, "invalid seek") \
-  macro(ESRCH, "no such process") \
-  macro(ETIMEDOUT, "connection timed out") \
-  macro(ETXTBSY, "text file is busy") \
-  macro(EXDEV, "cross-device link not permitted") \
-  macro(UNKNOWN, "unknown error") \
-  macro(EOF, "end of file") \
-  macro(ENXIO, "no such device or address") \
-  macro(EMLINK, "too many links") \
-  macro(EHOSTDOWN, "host is down") \
-  macro(EREMOTEIO, "remote I/O error") \
-  macro(ENOTTY, "inappropriate ioctl for device") \
-  macro(EFTYPE, "inappropriate file type or format") \
-  macro(EILSEQ, "illegal byte sequence") \
-  macro(ESOCKTNOSUPPORT, "socket type not supported") \
-  macro(ENODATA, "no data available") \
-  macro(EUNATCH, "protocol driver not attached") \
-  macro(ENOEXEC, "exec format error")
-
-// clang-format on
 extern "C" bool Bun__Node__ProcessPendingDeprecation;
 
 namespace Bun {
@@ -119,7 +24,7 @@ struct UVErrnoEntry {
 
 static constexpr UVErrnoEntry uvErrnoEntries[] = {
 #define UV_ERRNO_ENTRY(name, desc) { #name ""_s, desc ""_s, UV_##name },
-    BUN_UV_ERRNO_MAP(UV_ERRNO_ENTRY)
+    UV_ERRNO_MAP(UV_ERRNO_ENTRY)
 #undef UV_ERRNO_ENTRY
 };
 
@@ -174,7 +79,7 @@ JSC_DEFINE_HOST_FUNCTION(jsGetErrorMap, (JSGlobalObject * globalObject, JSC::Cal
         RETURN_IF_EXCEPTION(scope, {});
         arr->putDirectIndex(globalObject, 1, JSC::jsString(vm, String(entry.description)));
         RETURN_IF_EXCEPTION(scope, {});
-        map->set(globalObject, JSC::jsNumber(entry.value), arr);
+        JSC__JSMap__set(map, globalObject, JSValue::encode(JSC::jsNumber(entry.value)), JSValue::encode(arr));
         RETURN_IF_EXCEPTION(scope, {});
     }
 
@@ -188,12 +93,12 @@ JSObject* create(VM& vm, JSGlobalObject* globalObject)
     // spreads it ({...process.binding("uv")} in internal/test/binding.ts).
     auto bindingObject = JSC::constructEmptyObject(globalObject);
     EnsureStillAliveScope ensureStillAlive(bindingObject);
-    bindingObject->putDirect(vm, JSC::Identifier::fromString(vm, "errname"_s), JSC::JSFunction::create(vm, globalObject, 1, "errname"_s, jsErrname, ImplementationVisibility::Public));
+    Bun::putDirectNamed(vm, bindingObject, "errname"_s, JSC::JSFunction::create(vm, globalObject, 1, "errname"_s, jsErrname, ImplementationVisibility::Public));
 
     for (auto& entry : uvErrnoEntries)
         bindingObject->putDirect(vm, JSC::Identifier::fromString(vm, makeString("UV_"_s, entry.name)), JSC::jsNumber(entry.value));
 
-    bindingObject->putDirect(vm, JSC::Identifier::fromString(vm, "getErrorMap"_s), JSC::JSFunction::create(vm, globalObject, 0, "getErrorMap"_s, jsGetErrorMap, ImplementationVisibility::Public));
+    Bun::putDirectNamed(vm, bindingObject, "getErrorMap"_s, JSC::JSFunction::create(vm, globalObject, 0, "getErrorMap"_s, jsGetErrorMap, ImplementationVisibility::Public));
 
     return bindingObject;
 }

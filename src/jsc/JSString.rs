@@ -4,19 +4,73 @@ use crate::{JSGlobalObject, JSValue, JsResult};
 use bun_core::StringView;
 use bun_core::Utf8Bytes;
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque JSC `JSString*` cell. Never constructed in Rust; only handled by reference.
+    /// A reference keeps the cell alive only from the stack, whatever its lifetime.
     pub struct JSString;
 }
 
 unsafe extern "C" {
-    pub(crate) safe fn JSC__JSString__view<'a>(
+    /// SAFETY: `owner` is kept alive for as long as the view is used.
+    pub(crate) fn JSC__JSString__view<'a>(
         this: &'a JSString,
         global: &JSGlobalObject,
+        owner: &mut &'a JSString,
     ) -> StringView<'a>;
     fn JSC__JSString__iterator(this: &JSString, global_object: &JSGlobalObject, iter: *mut c_void);
     safe fn JSC__JSString__length(this: &JSString) -> usize;
     safe fn JSC__JSString__is8Bit(this: &JSString) -> bool;
+    fn JSC__JSString__substringOfResolved(
+        this: &JSString,
+        global: &JSGlobalObject,
+        offset: u32,
+        length: u32,
+    ) -> JSValue;
+    fn JSC__JSString__substringsOfResolved(
+        this: &JSString,
+        global: &JSGlobalObject,
+        ranges: *const [u32; 2],
+        count: usize,
+        substrings: *mut JSValue,
+    );
+    fn JSC__JSString__firstCharacters(this: &JSString, characters: *mut u16, capacity: u32) -> u32;
+    safe fn JSC__JSString__addressVersion(this: &JSString) -> u32;
+    fn JSC__JSString__leavesOfRope<'a>(
+        this: &'a JSString,
+        leaves: *mut StringView<'a>,
+        capacity: u32,
+    ) -> u32;
+    safe fn JSC__JSString__singleLatin1Character(global: &JSGlobalObject, character: u8)
+    -> JSValue;
+    fn JSC__JSString__tryCreateUninitializedLatin1(
+        global: &JSGlobalObject,
+        length: u32,
+        characters: *mut *mut u8,
+    ) -> JSValue;
+}
+
+/// Where `JSC::JSString` and `JSC::JSRopeString` keep what [`JSString::latin1_characters`] reads. bindings.cpp asserts each of these beside `JSC__JSString__substringOfResolved`.
+mod layout {
+    /// `JSString::m_fiber`: a `StringImpl*`, or the flags of a rope.
+    pub(super) const FIBER: usize = 8;
+    pub(super) const IS_ROPE: usize = 1;
+    pub(super) const IS_SUBSTRING: usize = 2;
+    pub(super) const ROPE_LENGTH: usize = 16;
+    /// The base of a substring is its second fiber, a pointer in two parts.
+    pub(super) const FIBER1_LOWER: usize = 20;
+    pub(super) const FIBER1_UPPER: usize = 24;
+    /// The offset of a substring is its third fiber: 48 bits that start here.
+    pub(super) const FIBER2_LOWER: usize = 26;
+}
+
+/// The characters of an 8-bit string and where they lie in a string that is no rope, so that a part of them can be answered as a substring.
+#[derive(Clone, Copy)]
+pub struct Latin1Characters<'a> {
+    /// The string itself, or the base of a substring. Never a rope.
+    pub owner: &'a JSString,
+    /// Where `characters` start in `owner`.
+    pub offset: u32,
+    pub characters: &'a [u8],
 }
 
 impl JSString {
@@ -33,8 +87,16 @@ impl JSString {
     /// Throws when resolving a rope runs out of memory.
     #[track_caller]
     pub fn view<'a>(&'a self, global: &JSGlobalObject) -> JsResult<JSStringView<'a>> {
-        let view = crate::call_check_slow(global, || JSC__JSString__view(self, global))?;
-        Ok(JSStringView { cell: self, view })
+        let mut owner = self;
+        // SAFETY: the guard holds `owner`, which roots it while the guard is on the stack.
+        let view = crate::call_check_slow(global, || unsafe {
+            JSC__JSString__view(self, global, &mut owner)
+        })?;
+        Ok(JSStringView {
+            cell: self,
+            owner,
+            view,
+        })
     }
 
     pub fn iterator(&self, global_object: &JSGlobalObject, iter: &mut Iterator) {
@@ -50,6 +112,192 @@ impl JSString {
     pub fn is_8bit(&self) -> bool {
         JSC__JSString__is8Bit(self)
     }
+
+    #[inline(always)]
+    unsafe fn read_at<T: Copy>(&self, offset: usize) -> T {
+        // SAFETY: the caller names a field of this cell. `&JSString` covers none of its bytes,
+        // so the address goes through an integer, as in `JSValue::js_type`.
+        unsafe { ((std::ptr::from_ref(self) as usize + offset) as *const T).read_unaligned() }
+    }
+
+    /// The characters of an 8-bit string that is no rope, read in place.
+    #[inline(always)]
+    pub fn flat_latin1_characters(&self) -> Option<&[u8]> {
+        // SAFETY: every JSString has `m_fiber`.
+        let fiber: usize = unsafe { self.read_at(layout::FIBER) };
+        if fiber & layout::IS_ROPE != 0 {
+            return None;
+        }
+        // SAFETY: the fiber of a string that is no rope is its StringImpl, never null.
+        let text = unsafe { &*(fiber as *const bun_core::WTFStringImplStruct) };
+        if !text.is_8bit() {
+            return None;
+        }
+        // SAFETY: an 8-bit StringImpl has that many Latin-1 characters there, and the pointer is not null, which spares
+        // the caller of an inlined `Option<&[u8]>` the test for it.
+        Some(unsafe {
+            let characters = text.m_ptr.latin1;
+            core::hint::assert_unchecked(!characters.is_null());
+            core::slice::from_raw_parts(characters, text.length() as usize)
+        })
+    }
+
+    /// The characters, read in place: no call, nothing resolved, nothing thrown.
+    #[inline]
+    pub fn latin1_characters(&self) -> Option<Latin1Characters<'_>> {
+        // SAFETY: every JSString has `m_fiber`.
+        let fiber: usize = unsafe { self.read_at(layout::FIBER) };
+        if fiber & layout::IS_ROPE != 0 {
+            return self.latin1_characters_of_substring(fiber);
+        }
+        Some(Latin1Characters {
+            owner: self,
+            offset: 0,
+            characters: self.flat_latin1_characters()?,
+        })
+    }
+
+    /// The width of a substring's characters is that of its base's storage now: a string that is used as a
+    /// property key takes the storage of an equal key, of either width.
+    #[inline]
+    fn latin1_characters_of_substring(&self, fiber: usize) -> Option<Latin1Characters<'_>> {
+        if fiber & layout::IS_SUBSTRING == 0 {
+            return None;
+        }
+        // SAFETY: `fiber` says that this cell is a JSRopeString, which has these fields. The
+        // base of a substring is a JSString that is no rope and that the substring keeps alive,
+        // and offset + length lie within it.
+        unsafe {
+            let length: u32 = self.read_at(layout::ROPE_LENGTH);
+            let lower: u32 = self.read_at(layout::FIBER1_LOWER);
+            let upper: u16 = self.read_at(layout::FIBER1_UPPER);
+            let offset: u32 = self.read_at(layout::FIBER2_LOWER);
+            let owner = &*(((upper as usize) << 32 | lower as usize) as *const JSString);
+            let start = offset as usize;
+            Some(Latin1Characters {
+                owner,
+                offset,
+                characters: owner
+                    .flat_latin1_characters()?
+                    .get_unchecked(start..start + length as usize),
+            })
+        }
+    }
+
+    /// How many of the first characters were written to `characters`: all that fit.
+    #[cold]
+    pub fn first_characters(&self, characters: &mut [u16]) -> usize {
+        // SAFETY: at most `characters.len()` of them are written.
+        unsafe {
+            JSC__JSString__firstCharacters(self, characters.as_mut_ptr(), characters.len() as u32)
+                as usize
+        }
+    }
+
+    /// The UTF-8 of a long rope of a few pieces, which stays unresolved. `None` for any other string, or without memory for it.
+    /// `None` too for an ASCII rope that was asked for not long ago: whoever resolves it can share the string from then on.
+    pub fn rope_to_utf8(&self, global: &JSGlobalObject) -> Option<Vec<u8>> {
+        // It takes no longer to resolve a shorter one.
+        if self.length() < 16 * 1024 {
+            return None;
+        }
+        let mut leaves: [StringView<'_>; 8] = [const { StringView::EMPTY }; 8];
+        // SAFETY: at most `leaves.len()` of them are written.
+        let count =
+            unsafe { JSC__JSString__leavesOfRope(self, leaves.as_mut_ptr(), leaves.len() as u32) };
+        // Nothing here runs JS or allocates a cell, so the pieces stay where they are.
+        let leaves = leaves.get(..count as usize).filter(|it| !it.is_empty())?;
+        let is_ascii = |leaf: &StringView<'_>| {
+            leaf.is_8bit() && bun_core::strings::is_all_ascii(leaf.latin1())
+        };
+        let last_ropes = &global.bun_vm().rare_data().last_ropes;
+        if last_ropes.remember(self) && leaves.iter().all(is_ascii) {
+            return None;
+        }
+        bun_core::strings::try_concat_to_utf8(leaves)
+    }
+
+    /// Of one string since the last collection, and of no other.
+    pub(crate) fn address_and_version(&self) -> (usize, u32) {
+        (
+            std::ptr::from_ref(self).addr(),
+            JSC__JSString__addressVersion(self),
+        )
+    }
+
+    /// `length` characters of this string from `offset` on, sharing them with it.
+    #[inline(always)]
+    pub unsafe fn substring_of_resolved(
+        &self,
+        global: &JSGlobalObject,
+        offset: u32,
+        length: u32,
+    ) -> JSValue {
+        // SAFETY: the caller's.
+        unsafe { JSC__JSString__substringOfResolved(self, global, offset, length) }
+    }
+
+    /// As [`substring_of_resolved`](Self::substring_of_resolved), several with one call.
+    #[inline(always)]
+    pub unsafe fn substrings_of_resolved<const N: usize>(
+        &self,
+        global: &JSGlobalObject,
+        ranges: &[[u32; 2]; N],
+    ) -> [JSValue; N] {
+        let mut substrings = [JSValue::ZERO; N];
+        // SAFETY: `N` ranges are read and `N` values written.
+        unsafe {
+            JSC__JSString__substringsOfResolved(
+                self,
+                global,
+                ranges.as_ptr(),
+                N,
+                substrings.as_mut_ptr(),
+            )
+        };
+        substrings
+    }
+
+    /// `JSString::MaxLength`.
+    pub const MAX_LENGTH: usize = i32::MAX as usize;
+
+    /// The string of one 8-bit character, which every VM already has.
+    #[inline]
+    pub fn single_latin1_character(global: &JSGlobalObject, character: u8) -> JSValue {
+        JSC__JSString__singleLatin1Character(global, character)
+    }
+
+    /// A new 8-bit string of `length` characters (2 to [`JSString::MAX_LENGTH`]). SAFETY: `fill` writes all of them, and allocates nothing in the JavaScript heap.
+    #[inline(always)]
+    pub unsafe fn create_latin1_with(
+        global: &JSGlobalObject,
+        length: usize,
+        fill: impl FnOnce(*mut u8),
+    ) -> JSValue {
+        // SAFETY: forwarded.
+        unsafe { Self::try_create_latin1_with(global, length, fill) }
+            .unwrap_or_else(|| bun_core::out_of_memory())
+    }
+
+    /// As [`create_latin1_with`](Self::create_latin1_with), `None` when the characters cannot be allocated.
+    #[inline(always)]
+    pub unsafe fn try_create_latin1_with(
+        global: &JSGlobalObject,
+        length: usize,
+        fill: impl FnOnce(*mut u8),
+    ) -> Option<JSValue> {
+        assert!(length >= 2 && length <= Self::MAX_LENGTH);
+        let mut characters = core::ptr::null_mut();
+        // SAFETY: `characters` receives the address of `length` bytes that the new string owns.
+        let string = unsafe {
+            JSC__JSString__tryCreateUninitializedLatin1(global, length as u32, &raw mut characters)
+        };
+        if string.is_empty() {
+            return None;
+        }
+        fill(characters);
+        Some(string)
+    }
 }
 
 /// A JSString's characters, borrowed via `JSString::view` (a substring rope
@@ -59,6 +307,8 @@ impl JSString {
 /// collected while its characters are in use.
 pub struct JSStringView<'a> {
     pub(crate) cell: &'a JSString,
+    /// The cell that owns the characters. It's the base string when `cell` is a substring rope.
+    pub(crate) owner: &'a JSString,
     pub(crate) view: StringView<'a>,
 }
 
@@ -89,6 +339,7 @@ impl Drop for JSStringView<'_> {
     #[inline]
     fn drop(&mut self) {
         self.cell.ensure_still_alive();
+        self.owner.ensure_still_alive();
     }
 }
 

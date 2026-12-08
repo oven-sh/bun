@@ -44,18 +44,10 @@ class FetchHeaders : public RefCounted<FetchHeaders> {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED_WITH_HEAP_IDENTIFIER(FetchHeaders, FetchHeaders);
 
 public:
-    enum class Guard {
-        None,
-        Immutable,
-        Request,
-        RequestNoCors,
-        Response
-    };
-
     using Init = std::variant<Vector<Vector<String>>, Vector<KeyValuePair<String, String>>>;
     static ExceptionOr<Ref<FetchHeaders>> create(std::optional<Init>&&);
 
-    static Ref<FetchHeaders> create(Guard guard = Guard::None, HTTPHeaderMap&& headers = {}) { return adoptRef(*new FetchHeaders { guard, WTF::move(headers) }); }
+    static Ref<FetchHeaders> create(HTTPHeaderMap&& headers = {}) { return adoptRef(*new FetchHeaders { WTF::move(headers) }); }
     static Ref<FetchHeaders> create(const FetchHeaders& headers) { return adoptRef(*new FetchHeaders { headers }); }
 
     ExceptionOr<void> append(const String& name, const String& value);
@@ -72,32 +64,49 @@ public:
 
     inline uint32_t size() const
     {
-        return m_headers.size();
+        return internalHeaders().size();
     }
 
     inline uint32_t sizeAfterJoiningSetCookieHeader() const
     {
-        return m_headers.commonHeaders().size() + m_headers.uncommonHeaders().size() + (m_headers.getSetCookieHeaders().size() > 0);
+        return internalHeaders().commonHeaders().size() + internalHeaders().uncommonHeaders().size() + (internalHeaders().getSetCookieHeaders().size() > 0);
     }
 
-    String fastGet(HTTPHeaderName name) const { return m_headers.get(name); }
-    bool fastHas(HTTPHeaderName name) const { return m_headers.contains(name); }
-    bool fastRemove(HTTPHeaderName name) { return m_headers.remove(name); }
+    String fastGet(HTTPHeaderName name) const { return internalHeaders().get(name); }
+    bool fastHas(HTTPHeaderName name) const { return internalHeaders().contains(name); }
+    bool fastRemove(HTTPHeaderName name)
+    {
+        ++m_nativeRemovals;
+        return m_headers.willChange().remove(name);
+    }
 
-    const Vector<String, 0>& getSetCookieHeaders() const { return m_headers.getSetCookieHeaders(); }
+    const Vector<String, 0>& getSetCookieHeaders() const { return internalHeaders().getSetCookieHeaders(); }
 
     class Iterator {
     public:
         explicit Iterator(FetchHeaders&);
         Iterator(FetchHeaders&, bool lowerCaseKeys);
+        Iterator(Iterator&&) = default;
         std::optional<KeyValuePair<String, String>> next();
 
+        // Points into the headers: valid until they change or nextEntry() is called again.
+        struct Entry {
+            const String* key { nullptr };
+            const String* value { nullptr };
+            std::optional<HTTPHeaderName> name;
+        };
+        const Entry* nextEntry();
+
     private:
+        void collectEntries();
+
         Ref<FetchHeaders> m_headers;
         size_t m_currentIndex { 0 };
-        Vector<String> m_keys;
+        // Sorted by key, then the Set-Cookie headers in the order they were added.
+        Vector<Entry> m_entries;
+        Vector<String> m_lowercasedKeys;
         uint64_t m_updateCounter { 0 };
-        size_t m_cookieIndex { 0 };
+        uint16_t m_nativeRemovals { 0 };
         bool m_lowerCaseKeys { true };
     };
     Iterator createIterator(bool lowerCaseKeys = true)
@@ -110,53 +119,61 @@ public:
         return Iterator(*this, true);
     }
 
-    void setInternalHeaders(HTTPHeaderMap&& headers) { m_headers = WTF::move(headers); }
-    const HTTPHeaderMap& internalHeaders() const { return m_headers; }
+    void setInternalHeaders(HTTPHeaderMap&& headers) { m_headers.willChange() = WTF::move(headers); }
+    const HTTPHeaderMap& internalHeaders() const { return m_headers.get(); }
 
-    void setGuard(Guard);
-    Guard guard() const { return m_guard; }
-
-    FetchHeaders(Guard, HTTPHeaderMap&&);
-    explicit FetchHeaders(const FetchHeaders&);
-
-    uint64_t m_updateCounter { 0 };
+    // Rust's `BodyFacts` for the body of the fetch() response that the list is from. A copy keeps them: HEAD and 304 have no body to hold them.
+    uint8_t bodyFacts() const { return m_bodyFacts; }
+    void setBodyFacts(uint8_t facts) { m_bodyFacts = facts; }
 
 private:
-    Guard m_guard;
-    HTTPHeaderMap m_headers;
+    explicit FetchHeaders(HTTPHeaderMap&&);
+    explicit FetchHeaders(const FetchHeaders&);
+
+    // An iterator points into the map while the counter stands still, so the one way to a map that can be changed moves it.
+    class CountedHeaderMap {
+    public:
+        explicit CountedHeaderMap(HTTPHeaderMap map)
+            : m_map(WTF::move(map))
+        {
+        }
+
+        const HTTPHeaderMap& get() const { return m_map; }
+        HTTPHeaderMap& willChange()
+        {
+            ++m_updateCounter;
+            return m_map;
+        }
+        uint64_t updateCounter() const { return m_updateCounter; }
+
+    private:
+        HTTPHeaderMap m_map;
+        uint64_t m_updateCounter { 0 };
+    };
+
+    // Whoever stores one of these describes a body of their own.
+    void willStore(const String& name)
+    {
+        if (m_bodyFacts && (equalLettersIgnoringASCIICase(name, "content-encoding"_s) || equalLettersIgnoringASCIICase(name, "content-length"_s)))
+            m_bodyFacts = 0;
+    }
+
+    uint8_t m_bodyFacts { 0 };
+    // How often fastRemove() ran. An iterator compares it with the counter to tell that nothing else changed the map.
+    uint16_t m_nativeRemovals { 0 };
+    CountedHeaderMap m_headers;
 };
 
-inline FetchHeaders::FetchHeaders(Guard guard, HTTPHeaderMap&& headers)
-    : m_guard(guard)
-    , m_headers(WTF::move(headers))
+inline FetchHeaders::FetchHeaders(HTTPHeaderMap&& headers)
+    : m_headers(WTF::move(headers))
 {
 }
 
 inline FetchHeaders::FetchHeaders(const FetchHeaders& other)
     : RefCounted<FetchHeaders>()
-    , m_guard(other.m_guard)
-    , m_headers(other.m_headers)
+    , m_bodyFacts(other.m_bodyFacts)
+    , m_headers(other.internalHeaders())
 {
-}
-
-inline void FetchHeaders::setGuard(Guard guard)
-{
-    ASSERT(!m_headers.size());
-    m_guard = guard;
 }
 
 } // namespace WebCore
-
-namespace WTF {
-
-template<> struct EnumTraits<WebCore::FetchHeaders::Guard> {
-    using values = EnumValues<
-        WebCore::FetchHeaders::Guard,
-        WebCore::FetchHeaders::Guard::None,
-        WebCore::FetchHeaders::Guard::Immutable,
-        WebCore::FetchHeaders::Guard::Request,
-        WebCore::FetchHeaders::Guard::RequestNoCors,
-        WebCore::FetchHeaders::Guard::Response>;
-};
-
-}

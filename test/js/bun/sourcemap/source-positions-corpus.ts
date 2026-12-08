@@ -921,6 +921,17 @@ export const cases: Record<string, Case> = {
  1|at();
 `,
   },
+  // The `)` of `import x = require()` is where it is written, whatever follows it.
+  "import-equals.ts": {
+    functions: "1/1",
+    lines: `
+ 1|function require(name: string) { return name; }
+ 1|import name = require("name")
+ -|
+ -|type Erased = typeof name;
+ 1|at(); void name;
+`,
+  },
   // An enum and a namespace are compiled to a function each.
   "lowered.ts": {
     functions: "3/3",
@@ -975,6 +986,32 @@ export const cases: Record<string, Case> = {
  1|const continued = "a\\
  1|b"; at();
  1|void [text, pattern, continued];
+`,
+  },
+  // A comment that the output keeps is not code. It is before the statement after it, wherever it was.
+  "kept-comments.ts": {
+    functions: "1/2",
+    lines: `
+ -|/*! first in the file */
+ 1|import imported from "./function.ts";
+ 1|export function called(x: boolean) {
+ -|  //! first in a body
+ 1|  if (x) { at(); return 1; }
+ -|  /*! after a return */
+ 0|  return 2;
+ -|  /*! last in a body */
+ -|}
+ -|/*! on two
+ -|    lines */
+ 0|export function uncalled() {
+ -|  //! first in a body that never ran
+ 0|  return 1;
+ -|  //! last in a body that never ran
+ -|}
+ 1|called(true); /*! between two statements */ at();
+ 1|void [/*! inside a statement */ at(), imported];
+ 1|at();
+ -|/*! last in the file */
 `,
   },
   "operators.ts": {

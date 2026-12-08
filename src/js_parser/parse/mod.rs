@@ -1521,8 +1521,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
 
         loop {
             for comment in p.lexer.comments_to_preserve_before.iter() {
-                let loc = p.lexer.loc();
-                stmts.push(p.s(S::Comment { text: comment.text }, loc));
+                stmts.push(p.s(S::Comment { text: comment.text }, comment.loc));
             }
             p.lexer.comments_to_preserve_before.clear();
 

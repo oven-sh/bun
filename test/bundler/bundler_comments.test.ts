@@ -413,31 +413,58 @@ describe("multi-line comments", () => {
       const sourcemap = JSON.parse(sourcemapContent);
       const sm = new SourceMap(sourcemap);
 
-      // Find the multi-line legal comment in the output
       const outputLines = output.split("\n");
-      let commentLineIndex = -1;
-      for (let i = 0; i < outputLines.length; i++) {
-        if (outputLines[i].includes("Legal comment")) {
-          commentLineIndex = i;
-          break;
-        }
-      }
-
+      const commentLineIndex = outputLines.indexOf("/*!");
       expect(commentLineIndex).toBeGreaterThanOrEqual(0);
+      expect(outputLines[commentLineIndex + 1]).toContain("Legal comment line 1");
 
-      // The multi-line legal comment should have a sourcemap entry
-      const entry = sm.findEntry(commentLineIndex, 0) as SourceMapping;
-
-      // Verify we found a mapping for the comment
-      expect(entry).toBeTruthy();
-      expect(Object.keys(entry).length).toBeGreaterThan(0);
-
-      // The mapping should point back to the original source
-      expect(entry!.originalSource!).toContain("entry.js");
-      expect(typeof entry.originalLine).toBe("number");
-      expect(entry.originalLine).toBeGreaterThanOrEqual(0);
+      // Every line of the comment maps to where the comment starts, not to the statement after it.
+      for (let line = commentLineIndex; line < commentLineIndex + 4; line++) {
+        const entry = sm.findEntry(line, 0) as SourceMapping;
+        expect(entry.originalSource).toContain("entry.js");
+        expect({ line: entry.originalLine, column: entry.originalColumn }).toEqual({ line: 0, column: 0 });
+      }
     },
   });
+
+  for (const [name, options] of Object.entries({
+    "bun build": { backend: "cli" },
+    "Bun.build": { backend: "api" },
+    "--minify-whitespace": { minifyWhitespace: true },
+  } as const)) {
+    itBundled(`each legal comment and each statement maps to itself: ${name}`, {
+      files: {
+        "/entry.js": `console.log(1);
+/*! one */
+console.log(2);
+
+
+  //! two
+/*! three */ /*! four */ console.log(3, /*! five */ 4);
+console.log(5);
+/*! six */`,
+      },
+      sourceMap: "external",
+      outdir: "/out",
+      ...options,
+      onAfterBundle(api) {
+        const output = api.readFile("/out/entry.js");
+        const sm = new SourceMap(JSON.parse(api.readFile("/out/entry.js.map")));
+        const source = api.readFile("/entry.js").split("\n");
+        const kept = ["console.log(1", "/*! one */", "console.log(2", "//! two", "/*! three */", "/*! four */"];
+        // A comment inside a statement is printed after the statement.
+        kept.push("console.log(3", "/*! five */", "console.log(5", "/*! six */");
+        expect(
+          Array.from(output.matchAll(/\/\*!.*?\*\/|\/\/!.*|console\.log\(\d/g), ({ 0: text, index }) => {
+            const before = output.slice(0, index).split("\n");
+            const entry = sm.findEntry(before.length - 1, before.at(-1)!.length) as SourceMapping;
+            const from = source[entry.originalLine].slice(entry.originalColumn);
+            return `${text} <- ${from.slice(0, text.length)}`;
+          }),
+        ).toEqual(kept.map(text => `${text} <- ${text}`));
+      },
+    });
+  }
 
   // The lexer skips >=512-byte block comment bodies with SIMD; these verify
   // large comments end-to-end (legal comment preservation, ASI, output code).

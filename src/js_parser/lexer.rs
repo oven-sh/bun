@@ -1881,7 +1881,7 @@ impl<'a, 'log> Lexer<'a, 'log> {
 
     fn scan_comment_text(&mut self, for_pragma: bool) {
         let text = &self.contents[self.start..self.end];
-        let has_legal_annotation = text.len() > 2 && text[2] == b'!';
+        let has_legal_annotation = js_ast::G::Comment::is_legal(text);
         let is_multiline_comment = text.len() > 1 && text[1] == b'*';
 
         if self.track_comments {

@@ -600,8 +600,8 @@ pub struct BasicBlockRange {
 pub struct ByteRangeMapping {
     /// A bit for each code unit of the text JSC compiled, which is what JSC's offsets and the
     /// source map's generated columns count. Set if the unit can make its line executable:
-    /// not white space, `{` or `}`, or marked as a brace of an object literal. The text itself is
-    /// only borrowed while this is made.
+    /// not white space, `{`, `}` or the `/` of `/*!` and `//!`, or marked as a brace of an object
+    /// literal. The text itself is only borrowed while this is made.
     executable_units: Bitset,
     /// Code unit offset of the first unit of each line of the text.
     line_starts: Vec<u32>,
@@ -1074,9 +1074,9 @@ impl ByteRangeMapping {
         source_url: Utf8Bytes<'static>,
     ) -> ByteRangeMapping {
         let (line_starts, executable_units) = if source.is_utf16() {
-            scan(source.utf16().iter().copied())
+            scan(source.utf16())
         } else {
-            scan(source.latin1().iter().map(|&unit| unit as u16))
+            scan(source.latin1())
         };
         ByteRangeMapping {
             executable_units,
@@ -1177,18 +1177,22 @@ fn print_for_coverage(path: &[u8], text: &[u8]) -> Option<bun_core::MutableStrin
 
 /// `ByteRangeMapping::line_starts` and `executable_units`. Lines end where
 /// `bun_sourcemap` ends them, in a generated text and in an original.
-fn scan(units: impl ExactSizeIterator<Item = u16>) -> (Vec<u32>, Bitset) {
+fn scan<T: Copy + Into<u16>>(units: &[T]) -> (Vec<u32>, Bitset) {
     let mut starts = vec![0u32];
     let mut executable = bun_core::handle_oom(Bitset::init_empty(units.len()));
-    let mut units = units.enumerate().peekable();
-    while let Some((i, unit)) = units.next() {
+    for (i, &unit) in units.iter().enumerate() {
+        let unit: u16 = unit.into();
         match unit {
-            0x0D if units.peek().is_some_and(|&(_, next)| next == 0x0A) => {}
+            0x0D if units.get(i + 1).map(|&next| next.into()) == Some(0x0A_u16) => {}
             0x0A | 0x0D | 0x2028 | 0x2029 => starts.push(u32::try_from(i + 1).expect("int cast")),
             _ => {}
         }
-        if !matches!(unit, 0x09 | 0x0A | 0x0D | 0x20 | 0x7B | 0x7D) {
-            executable.set(i);
+        match unit {
+            0x09 | 0x0A | 0x0D | 0x20 | 0x7B | 0x7D => {}
+            // A mapping that does not repeat the one before it is at the start of a token, and
+            // only a comment that the transpiler keeps starts like this.
+            0x2F if bun_ast::G::Comment::is_legal(&units[i..]) => {}
+            _ => executable.set(i),
         }
     }
     (starts, executable)

@@ -506,10 +506,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             let path_loc = p.lexer.loc();
             let path = p.new_expr(path_estr, path_loc);
             p.lexer.expect(T::TStringLiteral)?;
+            let close_paren_loc = p.lexer.loc();
             p.lexer.expect(T::TCloseParen)?;
             if !opts.is_typescript_declare {
                 let args = ExprNodeList::init_one(path);
-                let close_paren_loc = p.lexer.loc();
                 value = p.new_expr(
                     E::Call {
                         kind: E::CallKind::of(&target),

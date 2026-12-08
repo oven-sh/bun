@@ -30,6 +30,20 @@ pub(crate) struct Normalized {
     pub was_minified: bool,
 }
 
+impl Normalized {
+    /// Where the comment that the print keeps (`/*!`) at `line` and `column` of the print is written.
+    /// `None` where the point there repeats the one before it: the line of a template starts so.
+    pub(crate) fn kept_comment_at(&self, line: usize, column: usize) -> Option<(u32, u32)> {
+        let printed = |point: &MapPoint| (point.gen_line as usize, point.gen_col as usize);
+        let original = |point: &MapPoint| (point.orig_line, point.orig_col);
+        let map = &self.map;
+        let at = map.partition_point(|point| printed(point) < (line, column));
+        let point = map.get(at)?;
+        let repeats = at > 0 && original(&map[at - 1]) == original(point);
+        (printed(point) == (line, column) && !repeats).then_some(original(point))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
     Js(bun_ast::Loader),

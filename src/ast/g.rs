@@ -150,6 +150,14 @@ pub struct Comment {
     pub text: StoreStr,
 }
 
+impl Comment {
+    /// Whether the code units start a comment that the parser keeps as a statement: `//!` or `/*!`.
+    pub fn is_legal<T: Copy + Into<u16>>(start: &[T]) -> bool {
+        matches!(start, &[slash, second, mark, ..]
+            if slash.into() == 0x2F && matches!(second.into(), 0x2F | 0x2A) && mark.into() == 0x21)
+    }
+}
+
 pub struct ClassStaticBlock {
     pub stmts: Vec<Stmt, bun_alloc::AstAlloc>,
     pub loc: crate::Loc,

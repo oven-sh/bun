@@ -156,8 +156,8 @@ fn call_macro(
     Output::flush();
 
     // SAFETY: the contract of `MacroContext::new`.
-    let watcher = unsafe { &(*transpiler).resolver.watcher }
-        .as_ref()
+    let transpiler = unsafe { &*transpiler };
+    let watcher = (transpiler.resolver.watcher.as_ref())
         .filter(|watcher| jsc::hot_reloader::watches_macros(watcher));
 
     // `Bun.build()` in the program must not share a VM that has the watcher. If it did, a program that builds and then
@@ -170,8 +170,6 @@ fn call_macro(
         &THREAD
     };
     let thread = thread.get_or_init(|| {
-        // SAFETY: the contract of `MacroContext::new`.
-        let transpiler = unsafe { &*transpiler };
         let cli_args = TransformOptions::clone(transpiler.options.cli_args());
         start_thread(transpiler.env().clone_loaded()?, cli_args, watcher.cloned())
     });

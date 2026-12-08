@@ -91,7 +91,7 @@ for (const [edited, name, args] of [
   ["macro.ts", "a module that Bun.build() has built", ["--watch", "build.ts"]],
   ["macro.ts", "a test file", ["test", "--watch", "./entry.test.ts"]],
 ] as const) {
-  it(`restarts when ${edited} of a macro in ${name} changes`, async () => {
+  it.concurrent(`restarts when ${edited} of a macro in ${name} changes`, async () => {
     const entry = `
       import { value } from "./macro.ts" with { type: "macro" };
       console.log("value: " + value());
@@ -109,21 +109,19 @@ for (const [edited, name, args] of [
       "index.cjs": `require("./entry.ts");`,
       "build.ts": `await Bun.build({ entrypoints: ["./entry.ts"] }); await import("./entry.ts");`,
     });
-    const proc = spawn({
+    await using proc = spawn({
       cwd: String(dir),
       cmd: [bunExe(), ...args],
       env: bunEnv,
       stdout: "pipe",
       stderr: "inherit",
       stdin: "ignore",
+      killSignal: "SIGKILL",
     });
-    watchee = proc;
     const stdout = stdoutWaiter(proc);
     await stdout.waitFor("value: macro-1 imported-1 required-1");
     save(join(String(dir), edited), files[edited].replace("-1", "-2"));
     await stdout.waitFor(edited.split(".")[0] + "-2");
-    proc.kill("SIGKILL");
-    await proc.exited;
   });
 }
 
@@ -131,7 +129,7 @@ for (const [name, whileItBuilds] of [
   ["", ""],
   [", while a module of the program calls another one", `await import("./page.ts");`],
 ]) {
-  it(`does not restart for a file of a macro that only Bun.build() calls${name}`, async () => {
+  it.concurrent(`does not restart for a file of a macro that only Bun.build() calls${name}`, async () => {
     const entry = (i: number) => `
       import { existsSync, rmSync } from "node:fs";
       rmSync("macro-waits", { force: true });
@@ -162,15 +160,15 @@ for (const [name, whileItBuilds] of [
       "page.ts": `import { other } from "./other.ts" with { type: "macro" }; console.log(other());`,
       "other.ts": `export const other = () => "other";`,
     });
-    const proc = spawn({
+    await using proc = spawn({
       cwd: String(dir),
       cmd: [bunExe(), "--watch", "entry.ts"],
       env: bunEnv,
       stdout: "pipe",
       stderr: "inherit",
       stdin: "ignore",
+      killSignal: "SIGKILL",
     });
-    watchee = proc;
     const stdout = stdoutWaiter(proc);
     const steps = () => stdout.output().match(/(start|built|idle)-\d/g);
     await stdout.waitFor(/idle-1|start-1[^]*start-1/);
@@ -178,8 +176,6 @@ for (const [name, whileItBuilds] of [
     save(join(String(dir), "entry.ts"), entry(2));
     await stdout.waitFor(/idle-2|start-2[^]*start-2/);
     expect(steps()).toEqual(["start-1", "built-1", "idle-1", "start-2", "built-2", "idle-2"]);
-    proc.kill("SIGKILL");
-    await proc.exited;
   });
 }
 

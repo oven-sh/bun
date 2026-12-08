@@ -117,7 +117,8 @@ Macros run synchronously in the transpiler during the visiting phase, after the 
 All macros run on one separate thread, which lasts until the process exits.
 
 - Macros share nothing with the code that imports them: not globals, modules, `Bun.plugin()` registrations, changes to `process.env`, the IPC channel, or the debugger.
-- Macros share all of that with each other. Each file that a macro imports is loaded once per process. With `--watch`, the macros that your program's own modules call run on a second thread, and share nothing with the ones that only `Bun.build()` calls.
+- Macros share all of that with each other. Each file that a macro imports is loaded once per process.
+- With `--watch`, macros called from modules that your program's main thread loads run on a second thread. They share nothing with macros called from elsewhere, such as `Bun.build()` or a worker, and a file that both import is loaded twice. Your program restarts when a file that they import changes, so neither they nor your program should write to such a file.
 - Files that a macro imports use the command line flags and `bunfig.toml`, not the options passed to `Bun.build()` or `Bun.Transpiler`. Their packages are not [auto-installed](/runtime/auto-install).
 - The thread that loads the entry point, a test file or a module from an `onLoad` plugin, or calls `require()`, `transformSync()` or `scan()`, is blocked until the macro finishes. A macro that waits for that thread never finishes.
 

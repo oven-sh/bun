@@ -61,6 +61,9 @@ const ENTERED_BY_BUNDLER: [Feature; 4] = [
     Feature::Jit,
 ];
 
+// A compiled program has the options of its build. `BUN_JSC_useDecimal` counts where its executable acts as Bun, and in a copy of its runtime with a program that is not compiled.
+const LET_A_VARIABLE_ADD_DECIMAL: [Feature; 2] = [Feature::Tools, Feature::Jit];
+
 struct RetainedFeatures {
     set: FeatureSet,
     reasons: Vec<Retained>,
@@ -93,6 +96,8 @@ pub fn decide(input: &TrimInput<'_>, edges: &FeatureEdges) -> Decision {
     }
     close(&mut retained, edges);
     retain_what_its_executables_enter(&mut retained);
+    close(&mut retained, edges);
+    retain_decimal_where_a_variable_counts(&mut retained, input);
     close(&mut retained, edges);
 
     let mut unretained = FeatureSet::EMPTY;
@@ -214,6 +219,22 @@ fn retain_what_its_executables_enter(retained: &mut RetainedFeatures) {
     }
 }
 
+fn retain_decimal_where_a_variable_counts(retained: &mut RetainedFeatures, input: &TrimInput<'_>) {
+    let request = input.request;
+    for feature in LET_A_VARIABLE_ADD_DECIMAL {
+        let has_feature = |name: &TrimFeature| name.features().contains(feature);
+        let is_taken =
+            request.remove_internal.contains(&feature) || request.remove.iter().any(has_feature);
+        if retained.set.contains(feature) && !is_taken {
+            let reason = RetainReason::NeededBy {
+                feature,
+                strength: EdgeStrength::RecoverableGuard,
+            };
+            retained.insert(Feature::Decimal, reason);
+        }
+    }
+}
+
 fn retain_all_a_program_can_enter(retained: &mut RetainedFeatures, input: &TrimInput<'_>) {
     let builds_executables =
         retained.set.contains(Feature::Bundler) && may_enter_all_of_bundler(input);
@@ -231,6 +252,7 @@ fn retain_all_a_program_can_enter(retained: &mut RetainedFeatures, input: &TrimI
     // The image lists all of it that the program can enter, and those uses are kept already. A template gets its program later.
     if !input.request.is_template {
         features.subtract(&Feature::all_entered_from(EnteredFrom::CompiledCode));
+        features.subtract(&FeatureSet::from_features(&[Feature::Decimal]));
         if !builds_executables && !can_enter_test_runner(input.used) {
             features.subtract(&FeatureSet::from_features(&[Feature::Test]));
         }
@@ -253,6 +275,7 @@ fn features_reachable_by(cause: UnseenCodeCause) -> FeatureSet {
         UnseenCodeCause::ProgramNotCompiled => {
             let mut features = program_features;
             features.insert(Feature::Jit);
+            features.insert(Feature::Decimal);
             features
         }
         // Nothing says what the image lists either.
@@ -794,6 +817,7 @@ mod tests {
                 let is_expected = match cause {
                     UnseenCodeCause::ProgramNotCompiled => false,
                     _ if feature.entered_from() == EnteredFrom::CompiledCode => !keeps_compilers,
+                    _ if feature == Feature::Decimal => !keeps_compilers,
                     _ => {
                         outside.contains(feature)
                             && !(keeps_compilers && ENTERED_BY_BUNDLER.contains(&feature))
@@ -828,6 +852,65 @@ mod tests {
             decide_request(&used, &template).unused,
             Feature::all_outside_compiled_programs()
         );
+    }
+
+    #[test]
+    fn decimal_stays_where_something_can_turn_it_on() {
+        let keeps = |decision: Decision| !decision.unused.contains(Feature::Decimal);
+        let not_compiled = UsedFeatures::with_cause(UnseenCodeCause::ProgramNotCompiled);
+        let evaluating = UsedFeatures::with_cause(UnseenCodeCause::EvaluatesText);
+        for request in [TrimRequest::default(), removing_unused()] {
+            assert!(!keeps(decide_request(&using(&[]), &request)));
+            assert!(!keeps(decide_request(&evaluating, &request)));
+            assert_eq!(
+                decide_request(&not_compiled, &request).reason_of(Feature::Decimal),
+                Some(RetainReason::ReachableByUnseenCode(0))
+            );
+            for feature in [Feature::Decimal, Feature::Tools] {
+                let option = RuntimeRequirement::Feature(feature);
+                assert!(keeps(decide_with_option(option, &request)), "{feature:?}");
+            }
+        }
+        for (name, is_kept) in [
+            (TrimFeature::Cli, true),
+            (TrimFeature::Jit, true),
+            (TrimFeature::Aot, false),
+            (TrimFeature::Test, false),
+        ] {
+            let allowing = TrimRequest {
+                allow: vec![name],
+                ..removing_unused()
+            };
+            let decision = decide_request(&using(&[]), &allowing);
+            assert_eq!(keeps(decision), is_kept, "{name:?}");
+        }
+        let template = TrimRequest {
+            is_template: true,
+            ..TrimRequest::default()
+        };
+        assert!(keeps(decide_request(&using(&[]), &template)));
+        let building = using(&[Feature::Bundler]);
+        assert!(keeps(decide_request(&building, &TrimRequest::default())));
+        for without_jit in [
+            TrimRequest {
+                remove: vec![TrimFeature::Jit],
+                ..TrimRequest::default()
+            },
+            TrimRequest {
+                remove_internal: vec![Feature::Jit],
+                ..TrimRequest::default()
+            },
+        ] {
+            assert!(!keeps(decide_request(&building, &without_jit)));
+            assert!(keeps(decide_request(&not_compiled, &without_jit)));
+        }
+        let compiling = using(&[Feature::AotCompiler]);
+        let family_needs_jit = references(&[(Feature::ArithmeticOperations, Feature::Jit)]);
+        assert!(keeps(decide_with_edges(
+            &compiling,
+            &removing_unused(),
+            &family_needs_jit
+        )));
     }
 
     #[test]

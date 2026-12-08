@@ -112,8 +112,9 @@ const programs = {
   "installs/bunfig.toml": `[install]\nauto = "force"\n`,
 };
 
+// Decimal leaves with the last of them, unless the build has its option: ../bundler/compile-aot-decimal.test.ts.
 const commandLineAndJit = model.features
-  .filter(each => each.enteredFrom === "command-line" || each.name === "JIT")
+  .filter(each => each.enteredFrom === "command-line" || each.name === "JIT" || each.name === "Decimal")
   .map(each => each.name)
   .sort();
 const commandLineJitAndTestRunner = [...commandLineAndJit, "Test"].sort();
@@ -230,6 +231,7 @@ function removedFeaturesOf(executable: Build): string[] {
   test("an option in --compile-exec-argv keeps what it needs", async () => {
     const hello = await built("hello", ["--compile-exec-argv=--help"]);
     expect(removedFeaturesOf(hello)).not.toContain("Tools");
+    expect(removedFeaturesOf(hello)).not.toContain("Decimal");
   }, 600_000);
 
   test("a method named build of a value that nobody knows keeps no compiler", async () => {
@@ -250,7 +252,7 @@ function removedFeaturesOf(executable: Build): string[] {
     async program => {
       const builds = await built(program);
       const removed = removedFeaturesOf(builds);
-      for (const feature of compilers) expect(removed).not.toContain(feature);
+      for (const feature of [...compilers, "Decimal"]) expect(removed).not.toContain(feature);
       expect(await run([builds.executable], folder, { ...bunEnv, FOLDER: folder })).toEqual({
         stdout: "true\n",
         stderr: "",
@@ -273,7 +275,7 @@ function removedFeaturesOf(executable: Build): string[] {
   test("a program that calls Bun.build with options that nobody knows keeps the type checker, the compiler and the JIT", async () => {
     const builds = await built("builds");
     const removed = removedFeaturesOf(builds);
-    for (const feature of compilers) expect(removed).not.toContain(feature);
+    for (const feature of [...compilers, "Decimal"]) expect(removed).not.toContain(feature);
     expect(removed).toContain("Lint");
     const ran = await run([builds.executable], folder, { ...bunEnv, FOLDER: folder });
     expect(ran).toEqual({

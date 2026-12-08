@@ -235,3 +235,7 @@ feature DirectEvalOperations "what compiled code calls for a direct eval, which 
 
 feature OrderRecorder "what --aot-record-order adds: the recorder of an order file"
   entered-from startup
+
+feature Decimal "what BUN_JSC_useDecimal adds: the global Decimal"
+  entered-from startup
+  minimum 20000 elf

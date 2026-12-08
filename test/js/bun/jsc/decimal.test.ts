@@ -454,6 +454,7 @@ describe("Decimal", () => {
         console.log(Object.setPrototypeOf(d("4"), null), new (class extends Decimal {})("5"));
         class Money extends Decimal { currency = "EUR"; method() {} }
         console.log(new Money("2"), new (class Plain extends Decimal {})("3"), Object.assign(d("1"), { a: 1 }));
+        console.log(require("node:vm").runInNewContext(\`new (class Alien extends Decimal { a = 1 })("6")\`));
         console.log(Object.setPrototypeOf(d("4"), Object.prototype));
         console.log(Array.from({ length: 20 }, (_, i) => d("1.234567890123456789" + i)));
         const shared = { a: d("1") };
@@ -493,6 +494,9 @@ describe("Decimal", () => {
           currency: "EUR",
           method: [Function: method],
         } [Decimal (Plain): 3] [Decimal: 1] {
+          a: 1,
+        }
+        [Decimal (Alien): 6] {
           a: 1,
         }
         [Decimal: 4]

@@ -228,10 +228,11 @@ if (Bun.isMainThread) {
   ];
 
   // Each left room for the heap of Structures at a power of two, or for the first gigabyte of cells, and too little beside it.
+  // Such a range begins 30 MB higher for a build that loads its libraries. These lie in both.
   test.skipIf(!canLimitAddressSpace).each(["narrow", "wide", "server"])(
     "%s runs within a limit on data",
     async name => {
-      const limits = [440, 700, 1335, 1600, 2115, 2136, 3200, 4200, 5300, 6300];
+      const limits = [423, 687, 1320, 1583, 2106, 2125, 3170, 4200, 5300, 6300];
       expect(
         await Promise.all(
           limits.map(async limit => ({
@@ -245,7 +246,7 @@ if (Bun.isMainThread) {
 
   // The cells of a thread take a gigabyte if it fits.
   test.skipIf(!canLimitAddressSpace)("threads start within a low limit on data", async () => {
-    const limits = [3180, 3190, 3200, 3210, 3220, 3230];
+    const limits = [3160, 3170, 3180, 3190, 3200, 3210];
     const endings = [];
     for (const limit of limits)
       endings.push({ limit, ...(await run([...withLimitOnData(limit), join(cwd, "shapes")], cwd, bunEnv)) });

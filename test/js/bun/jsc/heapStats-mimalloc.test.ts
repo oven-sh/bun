@@ -145,7 +145,7 @@ describe("heapStats() mimalloc integration", () => {
 
   // The limit counts what is writable, used or not. Beside malloc's first arena, of 128 MB or 1 GB, these left room for a structure heap
   // of 32 MB, which the allocator refuses. Not ASAN: its shadow memory is beyond any such limit. Not debug: its engine has another allocator.
-  test.concurrent.skipIf(!isLinux || isASAN || isDebug).each([260, 1160])(
+  test.concurrent.skipIf(!isLinux || isASAN || isDebug).each([245, 1140])(
     "the structure heap grows within a limit of %d MB on data",
     async limit => {
       await using proc = Bun.spawn({

@@ -3746,6 +3746,12 @@ impl<'p, 's> Checker<'p, 's> {
                 Some(symbol) if is_typeof => self.symbol_of_module_value(symbol),
                 symbol => symbol,
             };
+            // `getPropertyOfType` resolves the members of the module's type, and with them the aliases that it exports. An alias
+            // in a JavaScript file may need types.
+            if is_typeof && container.is_some_and(|it| files.module(it.file).facts.is_js) {
+                let ty = self.type_of_alias_target(merged_resolved_symbol);
+                let _ = self.members(ty);
+            }
             let exported = container.and_then(|symbol| files.namespace_member(symbol, text));
             let mut next = self.get_symbol(exported, meaning).map(AliasTarget::Symbol);
             if next.is_none() && is_typeof {

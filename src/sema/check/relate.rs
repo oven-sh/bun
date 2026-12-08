@@ -7489,12 +7489,42 @@ impl<'p, 's> Checker<'p, 's> {
             return true;
         }
         let (own_a, own_b) = (self.mapper_of_prop(a.0), self.mapper_of_prop(b.0));
-        let a = self.compose_for_member(a.0, own_a, a.1);
-        let b = self.compose_for_member(b.0, own_b, b.1);
+        let mapper_a = self.compose_for_member(a.0, own_a, a.1);
+        let mapper_b = self.compose_for_member(b.0, own_b, b.1);
         // A mapper stores `H.this -> H.this`, which maps nothing.
         let types = &self.types();
         let changed_pairs = |m| types.mapping(m).iter().filter(|pair| pair.0 != pair.1);
-        a == b || changed_pairs(a).eq(changed_pairs(b))
+        mapper_a == mapper_b
+            || changed_pairs(mapper_a).eq(changed_pairs(mapper_b))
+            || self.is_same_inherited_member(a.0, mapper_a, mapper_b)
+    }
+
+    /// True if `a` and `b` map a member of a class in the same way. A class that inherits the member and passes it on adds its own
+    /// `this`, which is the same type as the `this` of the class that declares the member.
+    #[cold]
+    #[inline(never)]
+    fn is_same_inherited_member(&mut self, member: &Prop, a: MapperId, b: MapperId) -> bool {
+        let PropSource::Symbol(sym) = member.source else {
+            return false;
+        };
+        let Some(class) = self.declaring_class_of_symbol(sym) else {
+            return false;
+        };
+        let this = self.intern(TypeData::ThisParam(class));
+        let types = self.types();
+        let this_in = |m| types.map(m, this);
+        let Some(to) = this_in(a) else { return false };
+        if this_in(b) != Some(to) {
+            return false;
+        }
+        let concerns_member = |pair: &&(TypeId, TypeId)| {
+            let is_this_of_subclass = pair.0 != this
+                && pair.1 == to
+                && matches!(self.data(pair.0), TypeData::ThisParam(_));
+            pair.0 != pair.1 && !is_this_of_subclass
+        };
+        let pairs = |m| types.mapping(m).iter().filter(concerns_member);
+        pairs(a).eq(pairs(b))
     }
 
     /// `propertyRelatedTo`. `of` is `source` and `target`, the two types that own the properties.

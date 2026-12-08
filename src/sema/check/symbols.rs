@@ -3138,13 +3138,17 @@ impl<'p, 's> Checker<'p, 's> {
         // When nothing is being rechecked, no mode is carried, so `is_checked_type_only` tracks it
         // down from this node.
         let outside = self.type_only_node.replace((file, e));
-        let (reported, cuts) = (self.reported.len(), self.interruptions());
-        let is_in_loop = self.begin_flow_loop_check();
-        let ty = if self.is_rechecking() {
-            self.check_expression_ex(file, e, check_mode)
-        } else {
-            self.type_of_expr(file, e)
+        let check = |c: &mut Self| match c.is_rechecking() {
+            true => c.check_expression_ex(file, e, check_mode),
+            false => c.type_of_expr(file, e),
         };
+        if !self.begin_flow_loop_check() {
+            let ty = check(self);
+            self.type_only_node = outside;
+            return ty;
+        }
+        let (reported, cuts) = (self.reported.len(), self.interruptions());
+        let ty = check(self);
         let mode_of_check = match self.is_rechecking() {
             true => check_mode,
             false => self.mode_of_recheck,
@@ -3156,13 +3160,11 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             self.reported.len()
         };
-        if is_in_loop && let Some(check) = self.flow_loop_checks.last_mut() {
+        if let Some(check) = self.flow_loop_checks.last_mut() {
             check.is_walk = true;
         }
         self.check_expression_in_flow_loop_since(file, e, from);
-        if is_in_loop {
-            self.flow_loop_checks.pop();
-        }
+        self.flow_loop_checks.pop();
         self.mode_of_recheck = mode_outside;
         self.type_only_node = outside;
         ty

@@ -88,10 +88,7 @@ impl Checker<'_, '_> {
             && let Some(&base) = self.base_types(sym).first()
         {
             match self.unrelated_with_this_argument(class_type, base, this, false) {
-                Some(with_this) => {
-                    self.members(class_type);
-                    self.issue_member_specific_error(file, c, with_this, 2415);
-                }
+                Some(with_this) => self.issue_member_specific_error(file, c, with_this, 2415),
                 // The static side is checked only if the instance side has no error.
                 None => {
                     let static_type = self.type_of_symbol(sym);
@@ -125,8 +122,6 @@ impl Checker<'_, '_> {
                 self.unrelated_with_this_argument(class_type, implemented, this, false)
             {
                 let generic_diag = if is_class { 2720 } else { 2420 };
-                // A limit that they reach is reported at the class, not at the member that needs them.
-                self.members(class_type);
                 self.issue_member_specific_error(file, c, with_this, generic_diag);
             }
         }

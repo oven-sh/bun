@@ -1022,7 +1022,6 @@ impl<'s> Program<'s> {
             declared_index_infos_in_progress: Vec::new(),
             anonymous_members_in_place: Vec::new(),
             index_infos_in_instantiation: Vec::new(),
-            references_in_resolution: Vec::new(),
             enum_values_in_progress: Vec::new(),
             inheriting: Vec::new(),
             base_types_so_far: Vec::new(),
@@ -1133,7 +1132,6 @@ impl<'s> Program<'s> {
             records_cycles_entered: Default::default(),
             keys_of_properties_in_progress: Vec::new(),
             instantiations_up_to_a_limit: Default::default(),
-            members_up_to_a_limit: Default::default(),
             mapped_constraints_up_to_a_limit: Default::default(),
             relations_cut_short: Default::default(),
             enum_relation: Default::default(),
@@ -2334,9 +2332,6 @@ pub struct Checker<'p, 's> {
     /// (`activeTypeMappersCaches`). The next caller hits the limit itself. An entry stored while no mapper was active has
     /// the number 0 and serves every caller until the end of the file.
     instantiations_up_to_a_limit: FxHashMap<(TypeId, MapperId), (u32, TypeId, Option<u64>)>,
-    /// The members of the references whose index infos were instantiated up to the limit, where they can't be stored.
-    /// `ObjectFlagsMembersResolved` is set at any limit, so the next request reports nothing.
-    members_up_to_a_limit: FxHashMap<TypeId, shape::Built<'p>>,
     /// The same for `mapped_constraint`: tsgo assigns `constraintType` at any depth, and each level of `Partial<Partial<..>>`
     /// requests that of the next one twice. If `limits` changed, the number is that of the outermost activation, and
     /// otherwise 0.
@@ -2800,12 +2795,8 @@ pub struct Checker<'p, 's> {
     /// origin, the members assigned so far, and the height of `stack` at that point.
     anonymous_members_in_place: Vec<(Origin, shape::MembersInPlace, usize)>,
     /// The `resolveAnonymousTypeMembers` calls for an instantiated type that are inside
-    /// `instantiateIndexInfos`, with `ObjectFlagsMembersResolved` set and no members, and the
-    /// `resolveObjectTypeMembers` calls that are, without that flag.
-    index_infos_in_instantiation: Vec<shape::IndexInfosInInstantiation<'p>>,
-    /// `t` of each `resolveObjectTypeMembers` call in progress for a reference that is its own `this`, with a flag that's
-    /// true once a call inside it has assigned the members of `t`.
-    references_in_resolution: Vec<(TypeId, bool)>,
+    /// `instantiateIndexInfos`, with `ObjectFlagsMembersResolved` set and no members.
+    index_infos_in_instantiation: Vec<shape::IndexInfosInInstantiation>,
     /// The enum declarations that `computeEnumMemberValues` is working on, which have
     /// `NodeCheckFlagsEnumValuesComputed`. Each comes with `enumMemberLinks.Get(member).value` of
     /// the members reached so far.

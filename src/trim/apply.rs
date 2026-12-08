@@ -81,7 +81,8 @@ pub fn apply(executable: &mut dyn ImageBytes, plan: &TrimPlan) -> Result<TrimSum
     let removed_ranges: Vec<AddressRange> = removable.iter().map(|item| item.range).collect();
     editor.remove_relocations_in(&removed_ranges)?;
     write_removal_state(&mut editor, sections.state, plan)?;
-    let file_bytes_saved = (editor.remove_ranges(&cut_plan.cuts)?).saturating_sub(given_back);
+    let file_bytes_saved =
+        (editor.remove_ranges(&cut_plan.cuts, &cut_plan.fills)?).saturating_sub(given_back);
     Ok(TrimSummary {
         removed: plan.removed(),
         cut_bytes: cut_plan.cut_bytes() - cut_bytes_of_table,

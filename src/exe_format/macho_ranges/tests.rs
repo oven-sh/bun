@@ -259,7 +259,7 @@ fn assert_payload_writer_accepts(trimmed: &[u8]) {
 fn remove_and_verify(original: &[u8], cuts: &[AddressRange]) -> Vec<u8> {
     let mut trimmed = original.to_vec();
     let mut image = ImageEditor::open(&mut trimmed).unwrap();
-    image.remove_ranges(cuts).unwrap();
+    image.remove_ranges(cuts, &[]).unwrap();
     assert_retained_bytes(original, &trimmed, cuts);
     assert_segments(original, &trimmed);
     assert_sections(original, &trimmed, cuts);

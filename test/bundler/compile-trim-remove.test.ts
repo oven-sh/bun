@@ -447,6 +447,7 @@ try { ${call.replace("imported", "imported" + index) || "throw { code: 'ERR_FEAT
     expect(isRemovedFrom(built, "Http3")).toBe(true);
     await using server = Bun.spawn({ cmd: [built.executable], env, stdout: "pipe", stderr: "inherit" });
     const { value } = await server.stdout.getReader().read();
+    if (!value) throw new Error(`the server exited with code ${await server.exited} before it listened`);
     const response = await fetch(`https://127.0.0.1:${parseInt(new TextDecoder().decode(value))}/`, {
       protocol: "http2",
       headers: { "x-sent": "over HTTP/2" },

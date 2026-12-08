@@ -2,7 +2,7 @@ use core::mem::size_of;
 use core::ops::Range;
 
 use crate::builtins::u32_at;
-use crate::cut_model::{CutCapacity, CutModel, NoCutReason, SlotCosts};
+use crate::cut_model::{CutCapacity, CutModel, Fill, NoCutReason, SlotCosts};
 use crate::image::{
     AddressRange, Architecture, ExecutableFormat, ImageError, MappedSpan, merge_ranges,
     subtract_cuts,
@@ -22,6 +22,7 @@ const IMAGE_SCN_CNT_UNINITIALIZED_DATA: u32 = 0x0000_0080;
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
+const IMAGE_DIRECTORY_ENTRY_EXCEPTION: usize = 3;
 const IMAGE_DIRECTORY_ENTRY_SECURITY: usize = 4;
 const IMAGE_DIRECTORY_ENTRY_BASERELOC: usize = 5;
 const IMAGE_DIRECTORY_ENTRY_DEBUG: usize = 6;
@@ -30,6 +31,9 @@ const DEBUG_ENTRY_SIZE_OF_DATA: usize = 16;
 const DEBUG_ENTRY_ADDRESS_OF_RAW_DATA: usize = 20;
 const DEBUG_ENTRY_POINTER_TO_RAW_DATA: usize = 24;
 const RELOCATION_BLOCK_HEADER_SIZE: usize = 8;
+const AMD64_FUNCTION_ENTRY_SIZE: usize = 12;
+const ARM64_FUNCTION_ENTRY_SIZE: usize = 8;
+const ARM64_PACKED_RECORD_FLAGS: u32 = 3;
 
 struct Headers {
     layout: PELayout,
@@ -49,11 +53,21 @@ struct RelocationBlock {
     size: usize,
 }
 
+/// What the exception directory names: for each function, ascending, where it begins and how it is unwound.
+struct FunctionTable {
+    file_range: Range<usize>,
+    architecture: Architecture,
+}
+
 pub(crate) fn architecture(pe: &[u8]) -> Result<Architecture, Error> {
-    match read_headers(pe)?.file_header.machine {
+    Ok(architecture_of(&read_headers(pe)?)?)
+}
+
+fn architecture_of(headers: &Headers) -> Result<Architecture, ImageError> {
+    match headers.file_header.machine {
         IMAGE_FILE_MACHINE_AMD64 => Ok(Architecture::X86_64),
         IMAGE_FILE_MACHINE_ARM64 => Ok(Architecture::Aarch64),
-        _ => Err(ImageError::UnrecognizedExecutable.into()),
+        _ => Err(ImageError::UnrecognizedExecutable),
     }
 }
 
@@ -76,19 +90,16 @@ pub(crate) fn cut_model(pe: &[u8]) -> CutModel {
     };
     let section_alignment = u64::from(headers.optional.section_alignment);
     let alignment = section_alignment.max(MIN_CUT_ALIGNMENT);
-    let (Ok(()), Some(first)) = (check(pe, &headers), headers.sections.first()) else {
+    if check(pe, &headers).is_err() || headers.sections.is_empty() {
         return CutModel::without_cuts(format, alignment, NoCutReason::HeadersUnreadable);
-    };
+    }
     let Ok(spans) = find_cuttable_spans(pe, &headers) else {
         return CutModel::without_cuts(format, alignment, NoCutReason::HeadersUnreadable);
     };
     let (cuttable_spans, saved_at_ends): (Vec<AddressRange>, Vec<[usize; 2]>) =
         spans.into_iter().unzip();
-    let table_offset = headers.layout.section_headers_offset;
-    let header_room = (first.virtual_address as usize).saturating_sub(table_offset);
-    let slots = header_room / size_of::<SectionHeader>();
-    let occupied_slots = headers.sections.len() + slots_kept_for_a_program(&headers.sections);
-    let free_slots = MAX_SECTIONS.min(slots).saturating_sub(occupied_slots);
+    let free_slots = count_free_slots(&headers, headers.sections.len())
+        .saturating_sub(slots_kept_for_the_end_of_the_function_table(&headers));
     // A cut that touches a hole takes no slot.
     let has_holes = headers.sections.iter().any(is_hole);
     if free_slots < SLOTS_FOR_A_CUT && !has_holes {
@@ -108,17 +119,32 @@ pub(crate) fn cut_model(pe: &[u8]) -> CutModel {
     }
 }
 
-pub(crate) fn remove_ranges(pe: &mut Vec<u8>, cuts: &[AddressRange]) -> Result<(), Error> {
+/// Whether `remove_ranges` takes the file where there is nothing to cut.
+pub(crate) fn can_be_laid_anew(pe: &[u8]) -> bool {
+    read_headers(pe).is_ok_and(|headers| {
+        check(pe, &headers).is_ok()
+            && create_new_sections(&headers, &[]).is_ok()
+            && compute_size_of_headers(&headers, headers.sections.len()).is_ok()
+    })
+}
+
+pub(crate) fn remove_ranges(
+    pe: &mut Vec<u8>,
+    cuts: &[AddressRange],
+    fills: &[Fill],
+) -> Result<(), Error> {
     let layout = PEFile::layout_of(pe)?;
     let mut file = PEFile::from_layout(core::mem::take(pe), layout);
-    let result = remove_ranges_in(&mut file, cuts);
+    let result = remove_ranges_in(&mut file, cuts, fills);
     *pe = core::mem::take(&mut file.data);
     result
 }
 
 /// Lays the data of the sections anew, behind a table that has a free slot. The table ends in front of the address of the first section.
 pub(crate) fn make_room_for_a_section_header(file: &mut PEFile) -> Result<(), Error> {
-    remove_ranges_in(file, &[])
+    let headers = read_checked_headers(file)?;
+    let new_sections = create_new_sections(&headers, &[])?;
+    write_sections(file, &headers, new_sections)
 }
 
 /// The holes that an earlier cut has left are zeros in the file again, each in the section that it was cut out of, and their slots
@@ -137,16 +163,16 @@ fn fill_holes_in(file: &mut PEFile, stay_cut: &[AddressRange]) -> Result<(), Err
         return Ok(());
     }
     let pieces = create_new_sections(&headers, &[])?;
-    let alignment = headers.optional.section_alignment;
-    let new_sections = join_pieces_over_holes(pieces, alignment, stay_cut);
+    let new_sections = join_pieces_over_holes(pieces, &headers, stay_cut);
     write_sections(file, &headers, new_sections)
 }
 
-fn remove_ranges_in(file: &mut PEFile, cuts: &[AddressRange]) -> Result<(), Error> {
+fn remove_ranges_in(file: &mut PEFile, cuts: &[AddressRange], fills: &[Fill]) -> Result<(), Error> {
     let mut headers = read_checked_headers(file)?;
     check_cuts(&file.data, &headers, cuts)?;
-    let new_sections = create_new_sections(&headers, cuts)?;
+    let mut new_sections = create_new_sections(&headers, cuts)?;
     remove_relocation_blocks(&mut file.data, &mut headers, cuts)?;
+    remove_function_entries(&mut file.data, &mut headers, &mut new_sections, fills)?;
     write_sections(file, &headers, new_sections)
 }
 
@@ -246,6 +272,7 @@ fn check(pe: &[u8], headers: &Headers) -> Result<(), Error> {
     check_file_layout(pe.len(), headers)?;
     collect_debug_data(pe, headers)?;
     check_relocation_blocks(pe, headers)?;
+    find_function_table(headers)?;
     Ok(())
 }
 
@@ -414,9 +441,12 @@ fn are_pieces_of_one_section(first: &SectionHeader, second: &SectionHeader) -> b
     first.name == second.name && first.characteristics == second.characteristics
 }
 
-/// A cut begins at a multiple of the alignment, so what it leaves in front of it ends there.
-fn can_end_at_a_cut(section: &SectionHeader, alignment: u32) -> bool {
+/// A cut begins at a multiple of the alignment, so what it leaves in front of it ends there. The table of functions ends with its
+/// last entry.
+fn can_end_at_a_cut(section: &SectionHeader, headers: &Headers) -> bool {
+    let alignment = headers.optional.section_alignment;
     can_be_cut(section) && section.virtual_size.is_multiple_of(alignment)
+        || is_function_table(section, headers)
 }
 
 /// What is found by its name is read from where it begins.
@@ -436,7 +466,7 @@ fn take_in(section: &mut NewSection, next: NewSection) {
 /// cut begins, goes to the section of that piece as its beginning. Of any other hole the table does not say whose it is, and it stays.
 fn join_pieces_over_holes(
     pieces: Vec<NewSection>,
-    alignment: u32,
+    headers: &Headers,
     stay_cut: &[AddressRange],
 ) -> Vec<NewSection> {
     let can_be_filled = |hole: &SectionHeader| {
@@ -458,7 +488,7 @@ fn join_pieces_over_holes(
             can_be_cut(in_front) && are_pieces_of_one_section(in_front, &piece.header)
         });
         let is_beginning = !is_found_by_name(&piece.header)
-            && !in_front.is_some_and(|in_front| can_end_at_a_cut(in_front, alignment));
+            && !in_front.is_some_and(|in_front| can_end_at_a_cut(in_front, headers));
         if !is_inside && !is_beginning {
             joined.push(piece);
             continue;
@@ -620,6 +650,139 @@ fn compact_relocation_blocks(blocks: &mut [u8], cuts: &[AddressRange]) -> Result
     }
     blocks[write_offset..].fill(0);
     Ok(write_offset)
+}
+
+fn function_entry_size(architecture: Architecture) -> usize {
+    match architecture {
+        Architecture::X86_64 => AMD64_FUNCTION_ENTRY_SIZE,
+        Architecture::Aarch64 => ARM64_FUNCTION_ENTRY_SIZE,
+    }
+}
+
+fn find_function_table(headers: &Headers) -> Result<Option<FunctionTable>, pe::Error> {
+    let directory = find_directory(headers, IMAGE_DIRECTORY_ENTRY_EXCEPTION);
+    let (Some(directory), Ok(architecture)) = (directory, architecture_of(headers)) else {
+        return Ok(None);
+    };
+    let file_range = find_file_range(headers, directory_addresses(directory))
+        .filter(|range| (range.len()).is_multiple_of(function_entry_size(architecture)))
+        .ok_or(pe::Error::InvalidPEFile)?;
+    Ok(Some(FunctionTable {
+        file_range,
+        architecture,
+    }))
+}
+
+/// The section holds the table and nothing else.
+fn is_function_table(section: &SectionHeader, headers: &Headers) -> bool {
+    find_directory(headers, IMAGE_DIRECTORY_ENTRY_EXCEPTION).is_some_and(|directory| {
+        directory.virtual_address == section.virtual_address
+            && directory.size == effective_virtual_size(section)
+    })
+}
+
+fn remove_function_entries(
+    pe: &mut [u8],
+    headers: &mut Headers,
+    new_sections: &mut Vec<NewSection>,
+    fills: &[Fill],
+) -> Result<(), Error> {
+    let Some(table) = find_function_table(headers)? else {
+        return Ok(());
+    };
+    let holes = (new_sections.iter().map(|section| &section.header))
+        .filter(|header| is_hole(header))
+        .map(|hole| widen_address_range(hole.virtual_address, hole.virtual_size));
+    let removed = merge_ranges(holes.chain(fills.iter().map(|fill| fill.range)).collect());
+    let entries = &mut pe[table.file_range];
+    let retained_size = compact_function_entries(entries, table.architecture, &removed) as u32;
+    end_section_of_function_table(headers, new_sections, retained_size)?;
+    let directory = &mut headers.optional.data_directories[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+    directory.size = retained_size;
+    if retained_size == 0 {
+        directory.virtual_address = 0;
+    }
+    Ok(())
+}
+
+fn compact_function_entries(
+    entries: &mut [u8],
+    architecture: Architecture,
+    removed: &[AddressRange],
+) -> usize {
+    let entry_size = function_entry_size(architecture);
+    let mut write_offset = 0;
+    for read_offset in (0..entries.len()).step_by(entry_size) {
+        let function = u32_at(entries, read_offset);
+        let record = u32_at(entries, read_offset + entry_size - 4);
+        let is_packed =
+            architecture == Architecture::Aarch64 && record & ARM64_PACKED_RECORD_FLAGS != 0;
+        let is_removed = is_address_in_cut(function, removed)
+            || !is_packed && is_address_in_cut(record, removed);
+        if !is_removed {
+            entries.copy_within(read_offset..read_offset + entry_size, write_offset);
+            write_offset += entry_size;
+        }
+    }
+    entries[write_offset..].fill(0);
+    write_offset
+}
+
+/// Some readers take all of the section for the table. The pages that the section gives up become a hole.
+fn end_section_of_function_table(
+    headers: &Headers,
+    new_sections: &mut Vec<NewSection>,
+    retained_size: u32,
+) -> Result<(), Error> {
+    let is_table = |section: &NewSection| is_function_table(&section.header, headers);
+    let Some(index) = new_sections.iter().position(is_table) else {
+        return Ok(());
+    };
+    let section = new_sections[index].header;
+    let alignment = headers.optional.section_alignment;
+    let end_of_pages = |size: u32| -> Result<u64, pe::Error> {
+        Ok(widen_address_range(section.virtual_address, align_up_u32(size, alignment)?).end)
+    };
+    let given_up = AddressRange {
+        start: end_of_pages(retained_size)?,
+        end: end_of_pages(effective_virtual_size(&section))?,
+    };
+    let mut pieces = Vec::with_capacity(2);
+    if retained_size > 0 {
+        let retained = widen_address_range(section.virtual_address, retained_size);
+        let file_alignment = headers.optional.file_alignment;
+        pieces.push(create_retained_piece(&section, retained, file_alignment)?);
+    }
+    if !given_up.is_empty() {
+        pieces.push(create_removed_section(given_up)?);
+    }
+    let is_in_front_of_hole =
+        (new_sections.get(index + 1)).is_some_and(|next| is_hole(&next.header));
+    let takes_a_slot = pieces.len() > 1 && !is_in_front_of_hole;
+    if takes_a_slot && count_free_slots(headers, new_sections.len()) == 0 {
+        return Ok(());
+    }
+    new_sections.splice(index..=index, pieces);
+    join_holes_that_touch(new_sections);
+    Ok(())
+}
+
+fn slots_kept_for_the_end_of_the_function_table(headers: &Headers) -> usize {
+    let sections = &headers.sections;
+    let is_table = |section: &SectionHeader| is_function_table(section, headers);
+    let Some(index) = sections.iter().position(is_table) else {
+        return 0;
+    };
+    let has_pages_to_give_up =
+        effective_virtual_size(&sections[index]) > headers.optional.section_alignment;
+    usize::from(has_pages_to_give_up && !sections.get(index + 1).is_some_and(is_hole))
+}
+
+fn count_free_slots(headers: &Headers, section_count: usize) -> usize {
+    let room_end = (headers.sections.first()).map_or(0, |first| first.virtual_address as usize);
+    let room = room_end.saturating_sub(headers.layout.section_headers_offset);
+    let slots = MAX_SECTIONS.min(room / size_of::<SectionHeader>());
+    slots.saturating_sub(section_count + slots_kept_for_a_program(&headers.sections))
 }
 
 // The section of a program takes the place of the one that is there.

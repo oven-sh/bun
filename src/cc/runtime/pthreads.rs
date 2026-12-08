@@ -100,7 +100,7 @@ unsafe extern "C" fn run(note: *mut c_void) -> usize {
     }
 }
 
-fn count(start: Start, argument: *mut c_void, create: impl FnOnce(*mut c_void) -> c_int) -> c_int {
+fn count(start: Start, argument: *mut c_void, create: &dyn Fn(*mut c_void) -> c_int) -> c_int {
     key();
     aides::engage();
     let layout = Layout::new::<(Start, *mut c_void)>();
@@ -127,11 +127,11 @@ static PTHREAD_EXIT: AtomicUsize = AtomicUsize::new(0);
 
 type Attributes = libc::pthread_attr_t;
 
-/// The thread-local variables of the executable are taken from the stack. The copy is not to be destroyed.
+/// glibc takes the thread-local variables of the executable from the stack, and the smallest one of musl is too small to call the compiler. The copy is not to be destroyed.
 ///
 /// # Safety
 /// `attributes` is null or initialized.
-#[cfg(target_env = "gnu")]
+#[cfg(target_os = "linux")]
 unsafe fn with_room_for_bun(attributes: *const Attributes) -> Option<Attributes> {
     const ROOM: usize = 64 << 10;
     let (mut lowest, mut size) = (core::ptr::null_mut(), 0);
@@ -140,6 +140,8 @@ unsafe fn with_room_for_bun(attributes: *const Attributes) -> Option<Attributes>
         let mut copy = *attributes.as_ref()?;
         libc::pthread_attr_getstack(attributes, &raw mut lowest, &raw mut size);
         let is_allocated = lowest.addr().wrapping_add(size) != 0;
+        #[cfg(target_env = "musl")]
+        libc::pthread_attr_getstacksize(attributes, &raw mut size);
         if is_allocated || size == 0 {
             return None;
         }
@@ -148,7 +150,7 @@ unsafe fn with_room_for_bun(attributes: *const Attributes) -> Option<Attributes>
     }
 }
 
-#[cfg(not(target_env = "gnu"))]
+#[cfg(not(target_os = "linux"))]
 unsafe fn with_room_for_bun(_: *const Attributes) -> Option<Attributes> {
     None
 }
@@ -164,7 +166,7 @@ unsafe extern "C" fn pthread_create(
     let larger = unsafe { with_room_for_bun(attributes) };
     let attributes = larger.as_ref().map_or(attributes, core::ptr::from_ref);
     // SAFETY: `replacement_of` has stored the function of this name.
-    count(start, argument, |start| unsafe {
+    count(start, argument, &|start| unsafe {
         core::mem::transmute::<usize, Create>(PTHREAD_CREATE.load(SeqCst))(
             thread, attributes, run, start,
         )
@@ -174,7 +176,7 @@ unsafe extern "C" fn pthread_create(
 unsafe extern "C" fn thrd_create(thread: usize, start: Start, argument: *mut c_void) -> c_int {
     type Create = unsafe extern "C" fn(usize, Start, *mut c_void) -> c_int;
     // SAFETY: as above.
-    count(start, argument, |start| unsafe {
+    count(start, argument, &|start| unsafe {
         core::mem::transmute::<usize, Create>(THRD_CREATE.load(SeqCst))(thread, run, start)
     })
 }

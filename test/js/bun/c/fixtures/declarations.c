@@ -139,7 +139,7 @@ static u64 no_constant_expressions(void) {
 #endif
 struct far_apart { _Alignas(FAR(16384)) char c; };
 _Alignas(FAR(65536)) char with_value = 1; _Alignas(FAR(1 << 20)) char without_value; static struct far_apart by_type; _Alignas(FAR(8192)) const char never_changes = 4;
-static _Thread_local _Alignas(32768) char for_thread = 5; static _Thread_local struct far_apart for_thread_by_type = { 6 };
+static _Thread_local _Alignas(FAR(32768)) char for_thread = 5; static _Thread_local struct far_apart for_thread_by_type = { 6 };
 __attribute__((aligned(FAR(8192)))) int function(void) { return 9; }
 static volatile u64 address;
 static u64 rest(const void *p, u64 alignment) { address = (u64)p; return address % alignment; }
@@ -162,7 +162,7 @@ static u64 places(void) {
   static _Alignas(FAR(131072)) char in_function = 3;
   one_name++, another_name--;
   return rest(&with_value, FAR(65536)) + rest(&without_value, FAR(1 << 20)) + rest(&by_type, FAR(16384)) + rest(&never_changes, FAR(8192)) + rest(&in_function, FAR(131072)) + rest((void *)function, FAR(8192))
-    + rest(&for_thread, 32768) + rest(&for_thread_by_type, FAR(16384)) + for_thread + for_thread_by_type.c + one_name SIXTEEN(1) SIXTEEN(2) SIXTEEN(3) SIXTEEN(4) SIXTEEN(5);
+    + rest(&for_thread, FAR(32768)) + rest(&for_thread_by_type, FAR(16384)) + for_thread + for_thread_by_type.c + one_name SIXTEEN(1) SIXTEEN(2) SIXTEEN(3) SIXTEEN(4) SIXTEEN(5);
 }
 
 struct spaced { char a; int b __attribute__((aligned(16))); _Alignas(32) char c; struct { char e; _Alignas(8) char f; }; } spaced;
@@ -173,7 +173,7 @@ extern int defined_below[8];
 static u64 types_and_alignments(void) {
   _Alignas(64) char buffer[10]; struct tight *tight = 0; int *p = 0, (*row)[3] = 0; char *c = 0; _Atomic int *a = 0; const int (*constant_row)[3] = 0;
   int all[] = { __alignof__(spaced.a), __alignof__(spaced.b), __alignof__(spaced.c), __alignof__(spaced.f), __alignof__(tight->b), __alignof__(buffer), __alignof__(buffer[0]),
-    __alignof__(defined_below), __alignof__(for_thread), __alignof__(with_value), KIND((0, few.b)), KIND(few.c = 200), KIND(+few.c), KIND(few.u), sizeof(0, few.s), few.c - 201 < 0,
+    __alignof__(defined_below), __alignof__(for_thread) / FAR(32768) * 32768, __alignof__(with_value) / FAR(65536) * 65536, KIND((0, few.b)), KIND(few.c = 200), KIND(+few.c), KIND(few.u), sizeof(0, few.s), few.c - 201 < 0,
     KIND(a), KIND(p), KIND(p ? p : c), KIND(p ? a : p), KIND((_Atomic int)1), KIND(p ? row : constant_row), __builtin_types_compatible_p(int *, _Atomic int *),
     (char *)((p ? p : buffer) + 1) - buffer, __builtin_bit_cast(int, (char[4]){ 1, 2, 3, 4 }), sizeof (_Bool[]){ "s" } };
   u64 h = 0;

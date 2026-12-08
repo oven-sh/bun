@@ -206,6 +206,15 @@ static int takes_as_much(int k) {
 static int by_steps(int n);
 static int step(int n) { return n ? by_steps(n - 1) % 1000 * 3 + 1 : takes_as_much(n); }
 static int by_steps(int n) { return step(n) ^ 1; }
+__attribute__((noinline)) static int holds(unsigned x, int bit) { return x >> bit & 1; }
+#define CHECK(bit) ok = ok && holds(x, bit); sum = sum * 3 + ok + 1; half = half / 2 + ok; if (holds(x, bit + 8)) seen += sum;
+static int sums_across_tests(unsigned x) {
+  int ok = 1, sum = 0, seen = 0;
+  double half = 0;
+  for (int i = 0; i < 2; i++, x >>= 3) { CHECK(0) CHECK(1) CHECK(2) CHECK(3) if (!ok && holds(x, 7)) break; ok = 1; }
+  CHECK(0) CHECK(1) CHECK(2) CHECK(3) CHECK(4)
+  return sum % 10007 + seen % 1009 + half * 64;
+}
 int main(void) {
   printf("%d %d %d\n", leaves_out_arguments(100), deep(2000, 0), by_steps(2000));
   for (int turn = 0; turn < 30; turn++) {
@@ -217,6 +226,7 @@ int main(void) {
     for (int x = -2; x < 14; x++) facts = facts * 7 % 10007 + known_behind(x, x + (x & 2)) + looked_up(x);
     static const long long keys[] = { -5000000000, -2, -1, 1, 2, 9, 10, 20, 21, 32, 33, 40, 63, 64, 100, 104, 107, 999, 1000, 100000, 100001, 5000000000, 5000000001 };
     for (unsigned i = 0; i < sizeof keys / sizeof *keys; i++) cases = cases * 5 % 10007 + sparse(keys[i]);
+    for (unsigned x = 0; x < 1 << 18; x += 251) cases = (cases * 7 + sums_across_tests(x)) % 1000003;
     int a[] = { 1, 5, 4, 7, 5, -1 };
     uint64_t seeds[] = { 1, 2, 3, 5, 8, 13, 21 }, mixed = crowded(seeds, 12);
     int all[] = {

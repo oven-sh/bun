@@ -1037,9 +1037,15 @@ impl<'a, 'b> Graph<'a, 'b> {
             }
         }
     }
+    pub(super) fn is_too_large(&self) -> bool {
+        self.bundles.len() > MOST_BUNDLES
+    }
     /// Finds out how all that has been asked for is made.
     pub(super) fn complete(&mut self) -> Option<()> {
-        while let Some(height) = self.open.iter().rposition(|it| !it.is_empty()) {
+        while !self.is_too_large() {
+            let Some(height) = self.open.iter().rposition(|it| !it.is_empty()) else {
+                return Some(());
+            };
             let mut waiting = core::mem::take(&mut self.open[height]);
             waiting.retain(|&it| !self.settle_at_once(it));
             waiting.retain(|&it| !self.pick(it));
@@ -1059,11 +1065,8 @@ impl<'a, 'b> Graph<'a, 'b> {
                     self.settle(number, made);
                 }
             }
-            if self.bundles.len() > MOST_BUNDLES {
-                return no();
-            }
         }
-        Some(())
+        no()
     }
 
     /// Makes what stands for the lanes.

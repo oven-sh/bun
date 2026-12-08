@@ -93,6 +93,7 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 
 - An index that is out of bounds is a panic, which ends the process.
 - The compiler looks up symbols, so it waits for a `dlopen` on another thread, which may be waiting for the compiler if a constructor calls back.
+- The loaders of musl and macOS call `malloc` if they do not find a symbol, so a handler of a signal that has interrupted `malloc` cannot be the first to need a weak symbol that is missing, or one of a second library.
 - The child of a system call that forks, if it is made in assembly, cannot compile if the thread that optimizes has been in the compiler.
 - On Apple's processors a thread cannot run such code while it writes some, and a signal may find a thread of JavaScriptCore doing that.
 - A program that is compiled while it runs reserves 1.5 GB of address space, and its code is writable.

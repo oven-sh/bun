@@ -125,9 +125,9 @@ mod headers {
     use core::sync::atomic::Ordering::SeqCst;
     use libc::{Elf64_Phdr, PF_R, PF_W, PF_X, PT_LOAD, dl_phdr_info};
 
-    type Visit = unsafe extern "C-unwind" fn(*mut dl_phdr_info, usize, *mut c_void) -> c_int;
+    type Visit = unsafe extern "C" fn(*mut dl_phdr_info, usize, *mut c_void) -> c_int;
 
-    unsafe extern "C-unwind" {
+    unsafe extern "C" {
         #[link_name = "dl_iterate_phdr"]
         fn visit_libraries(visit: Visit, data: *mut c_void) -> c_int;
     }
@@ -139,11 +139,7 @@ mod headers {
         latest: dl_phdr_info,
     }
 
-    unsafe extern "C-unwind" fn pass_on(
-        library: *mut dl_phdr_info,
-        _: usize,
-        tour: *mut c_void,
-    ) -> c_int {
+    unsafe extern "C" fn pass_on(library: *mut dl_phdr_info, _: usize, tour: *mut c_void) -> c_int {
         // SAFETY: the description comes from the loader, and the rest from the function below.
         unsafe {
             let tour = &mut *tour.cast::<Tour>();
@@ -155,10 +151,7 @@ mod headers {
     }
 
     /// Collectors of garbage find the variables of a program that way.
-    pub(super) unsafe extern "C-unwind" fn dl_iterate_phdr(
-        visit: Visit,
-        data: *mut c_void,
-    ) -> c_int {
+    pub(super) unsafe extern "C" fn dl_iterate_phdr(visit: Visit, data: *mut c_void) -> c_int {
         let mut tour = Tour {
             visit,
             data,

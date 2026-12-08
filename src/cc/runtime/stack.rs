@@ -146,6 +146,7 @@ pub(crate) mod aides {
     /// For the holder of `STACK`.
     static STEPS: Guarded<Vec<Step>> = Guarded::new(Vec::new());
     static NEWS_ABOUT_STEPS: AtomicU32 = AtomicU32::new(0);
+    static READY: AtomicU32 = AtomicU32::new(0);
     static ENGAGED_BY: AtomicU32 = AtomicU32::new(0);
     static LIVE_IN: AtomicU32 = AtomicU32::new(0);
     static HAS_HANDLERS: AtomicBool = AtomicBool::new(false);
@@ -167,15 +168,20 @@ pub(crate) mod aides {
         Futex::wake(&NEWS_ABOUT_STEPS, 1);
     }
 
-    /// While nothing waits.
-    fn prepare_allocators() {
+    /// Bun's allocator and that of the loader set themselves up for the thread.
+    fn get_ready() {
         drop(core::hint::black_box(Box::new(0)));
-        // SAFETY: what has just been allocated.
-        unsafe { libc::free(core::hint::black_box(libc::malloc(1))) };
+        // SAFETY: the name is terminated.
+        unsafe {
+            libc::dlsym(libc::RTLD_DEFAULT, c"".as_ptr());
+            libc::dlerror();
+        }
+        READY.fetch_add(1, SeqCst);
+        Futex::wake(&READY, 1);
     }
 
     fn take_steps() {
-        prepare_allocators();
+        get_ready();
         loop {
             let news = NEWS_ABOUT_STEPS.load(SeqCst);
             match enter_from_aside(|_| STEPS.lock().pop()) {
@@ -187,7 +193,7 @@ pub(crate) mod aides {
     }
 
     fn serve() {
-        prepare_allocators();
+        get_ready();
         loop {
             wait_while(IS_IDLE);
             if STATE.load(SeqCst) == IS_DISMISSED {
@@ -245,9 +251,14 @@ pub(crate) mod aides {
     pub(super) fn engage_with(_: &Held) {
         if let Some(process) = process_without()
             && works_aside()
+            && !crate::loader::is_held_by_this_thread()
         {
             ENGAGED_BY.store(process, Relaxed);
+            READY.store(0, SeqCst);
             if start_thread(take_steps) && start_thread(serve) {
+                while let ready @ ..2 = READY.load(SeqCst) {
+                    Futex::wait_forever(&READY, ready);
+                }
                 LIVE_IN.store(process, Relaxed);
             }
         }
@@ -262,6 +273,8 @@ pub(crate) mod aides {
         HAS_HANDLERS.store(true, Relaxed);
         ONE_HOLDS_NOTHING_BACK.fetch_or(!holds_back, Relaxed);
         if is_in_none {
+            // The system allocates at the first time.
+            crate::os::keep_copies(crate::os::copies());
             engage();
         }
     }

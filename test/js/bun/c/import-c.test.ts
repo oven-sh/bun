@@ -1966,6 +1966,19 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
     });
   });
 
+  test("the code grows no faster than a chain of tests", async () => {
+    using dir = tempDir("c-chain", {
+      "main.c": `
+        __attribute__((weak)) int passes(int sum) { return 1; }
+        int main(void) { int ok = 1, sum = 0; ${Buffer.alloc(100 * 34, "ok = ok && passes(sum); sum += ok;")} return sum; }`,
+    });
+    const built = await spawn([bunExe(), "build", "--target=bun", "main.c", "--outdir=out"], String(dir));
+    expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+    const sizes = readdirSync(join(String(dir), "out")).map(name => Bun.file(join(String(dir), "out", name)).size);
+    expect(Math.max(...sizes)).toBeLessThan(20_000);
+    expect(await spawn([bunExe(), join("out", "main.js")], String(dir))).toMatchObject({ stderr: "", exitCode: 100 });
+  });
+
   const files = {
     "table.h": `static const char *const names[] = { "zero", "one", "two" };`,
     "lib.c": `

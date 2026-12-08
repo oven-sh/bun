@@ -383,6 +383,9 @@ impl Graph<'_, '_> {
         match seed {
             Seed::Stores(all) => {
                 for stores in all.chunks_exact(self.count) {
+                    if self.is_too_large() {
+                        break;
+                    }
                     let values: Vec<V> = (stores.iter())
                         .map(|&it| self.cut_to(self.f.at(it).b, size_of(self.f.at(it).x)))
                         .collect();
@@ -811,7 +814,11 @@ impl Finder<'_> {
             let those = seeds
                 .iter()
                 .filter(|it| matches!(it, Seed::Phis(_)) == are_phis);
-            those.for_each(|it| graph.plant(it, &mut roots));
+            for it in those {
+                if !graph.is_too_large() {
+                    graph.plant(it, &mut roots);
+                }
+            }
             is_complete = is_complete && graph.complete().is_some();
         }
         let is_mere_scalars = |it: u32| matches!(&graph.bundles[it as usize].made, Made::Gathered(all) if all.iter().filter(|it| matches!(it, Source::Scalar(_))).count() > 1);

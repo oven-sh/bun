@@ -167,7 +167,7 @@ pub(super) fn take_shortcuts(f: &mut Func, c: &Cfg, shortcuts: &[Shortcut]) -> b
         has_changed = true;
     }
     if has_changed {
-        repair.finish(f);
+        repair.finish_with(f, Some(c));
     }
     has_changed
 }

@@ -106,11 +106,7 @@ pub(crate) fn resolve(symbol: Lookup<'_>, name: &[u8]) -> u64 {
     #[cfg(unix)]
     let _kept = crate::loader::ErrorKept::begin();
     let own = match name {
-        b"__bun_cc_thread_local" => {
-            // The system allocates at the first time, which is not to be in the handler of a signal.
-            os::keep_copies(os::copies());
-            thread_local as *const ()
-        }
+        b"__bun_cc_thread_local" => thread_local as *const (),
         b"__bun_cc_setjmp" => cpu::builtin_setjmp as *const (),
         b"__bun_cc_longjmp" => cpu::builtin_longjmp as *const (),
         b"__bun_cc_divide128" => divide128 as *const (),

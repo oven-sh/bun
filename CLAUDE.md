@@ -140,7 +140,7 @@ The Rust side is a Cargo workspace of ~200 crates rooted at `Cargo.toml`. The ke
 - `src/iocp/` - The completion port that a Windows event loop waits on (sockets, pipes, processes, timers)
 - `src/bundler/` - JavaScript bundler (tree-shaking, CSS processing, HTML handling)
 - `src/install/` - Package manager (`lockfile/`, `npm.rs` registry client, `lifecycle_script_runner.rs`)
-- `src/shell/` - Cross-platform shell implementation
+- `src/runtime/shell/` - Cross-platform shell implementation
 - `src/css/` - CSS parser and processor
 - `src/dns/` - `getaddrinfo` types, and the resolver behind `dns.resolve*()`: `client/` is a crate of its own without I/O, `os.rs` is what it runs on
 - `src/http/` - HTTP client + `websocket_client/` (WebSocket, deflate)
@@ -148,7 +148,7 @@ The Rust side is a Cargo workspace of ~200 crates rooted at `Cargo.toml`. The ke
 - `src/tar/`, `src/zip/` - the two archive formats without I/O; `src/archive/` packs and extracts with them
 - `src/zstd/` - zstd (`decoder/` and `encoder/` are crates of their own)
 - `src/sql/` - SQL database integrations (Postgres, MySQL, SQLite)
-- `src/bake/` - Server-side rendering / dev server framework
+- `src/runtime/bake/` - Server-side rendering / dev server framework
 
 #### Vendored Dependencies (`vendor/`)
 
@@ -233,7 +233,7 @@ If output from these commands looks wrong (mis-parsed annotation HTML, a field B
 
 ## Reading PR Feedback
 
-Use **bun run pr::comments** to read PR comments. `gh` CLI misses comments after 100 and you get confused by the GraphQL API sometimes.
+Use **bun run pr:comments** to read PR comments. `gh` CLI misses comments after 100 and you get confused by the GraphQL API sometimes.
 
 ```bash
 bun run pr:comments                    # current branch's PR — resolved threads hidden

@@ -5920,10 +5920,10 @@ impl<'p, 's> Checker<'p, 's> {
             Ok(_) if !is_final => ty,
             // When two visits of `p` nest, the outer one assigns last, as for an expression.
             Ok(stored) => {
-                let nested = self.p.literal_prop_types.get(&self.task, &(file, p));
-                if nested.is_some_and(|nested| nested != ty)
-                    && self.is_returned_by_nested_visit(file, p)
+                if !self.literal_members_assigned_within.is_empty()
+                    && self.literal_members_assigned_within.contains(&(file, p))
                 {
+                    cold_path();
                     return ty;
                 }
                 (self.p.literal_prop_types).rewrite(&self.task, (file, p), ty, stored)
@@ -5933,28 +5933,6 @@ impl<'p, 's> Checker<'p, 's> {
                 ty
             }
         }
-    }
-
-    /// True if the object literal member `p` is part of what a function returns, and `sig.resolvedReturnType` is already
-    /// assigned, so it's the object that a nested visit has created.
-    #[cold]
-    #[inline(never)]
-    fn is_returned_by_nested_visit(&self, file: FileId, p: PropId) -> bool {
-        let Some(returned) = self.cached_expression_around(file, p) else {
-            return false;
-        };
-        let func = match self.bound(file).parent_of_expr(returned) {
-            Parent::FnBody(func) => Some(func),
-            Parent::Stmt(_) => self.enclosing_fn_of_expr(file, returned),
-            _ => None,
-        };
-        func.is_some_and(|func| {
-            let known = self.p.fn_return_types.get(&self.task, &(file, func));
-            known.is_some()
-                || self
-                    .return_types_assigned_within
-                    .contains_key(&(file, func))
-        })
     }
 
     /// `recheck_in_flow_loop` for the member `p`. `checkPropertyAssignment`,

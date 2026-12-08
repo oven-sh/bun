@@ -65,6 +65,55 @@ export const k = useFiles().file.name;
 `,
     [],
   ],
+  [
+    "a function that calls itself and returns a spread",
+    `interface ComputedRef<T> { readonly value: T }
+declare function computed<T>(f: () => T): ComputedRef<T>;
+export const useFiles = () => {
+  const file = computed<{ id: number }>(() => { const c = useFiles().file.value; const r = { ...file.value, id: 1, v: [c].map(x => x.id) }; return r; });
+  return { ...{ file } };
+};
+export const k = useFiles().file.name;
+`,
+    [],
+  ],
+  [
+    "a function that calls itself and returns an object in an object",
+    `interface ComputedRef<T> { readonly value: T }
+declare function computed<T>(f: () => T): ComputedRef<T>;
+export const useFiles = () => {
+  const file = computed<{ id: number }>(() => { const c = useFiles().x.file.value; const r = { ...file.value, id: 1, v: [c].map(x => x.id) }; return r; });
+  return { x: { file } };
+};
+export const k = useFiles().x.file.name;
+`,
+    [],
+  ],
+  [
+    "a function that calls itself and returns a variable",
+    `interface ComputedRef<T> { readonly value: T }
+declare function computed<T>(f: () => T): ComputedRef<T>;
+export const useFiles = () => {
+  const file = computed<{ id: number }>(() => { const c = useFiles().file.value; const r = { ...file.value, id: 1, v: [c].map(x => x.id) }; return r; });
+  const all = { file };
+  return all;
+};
+export const k = useFiles().file.name;
+`,
+    [],
+  ],
+  [
+    "a function that calls itself and returns a tuple",
+    `interface ComputedRef<T> { readonly value: T }
+declare function computed<T>(f: () => T): ComputedRef<T>;
+export const useFiles = () => {
+  const file = computed<{ id: number }>(() => { const c = useFiles()[0].value; const r = { ...file.value, id: 1, v: [c].map(x => x.id) }; return r; });
+  return [file] as const;
+};
+export const k = useFiles()[0].name;
+`,
+    [],
+  ],
 ])("%s", async (_, source, errors) => {
   const compilerOptions = {
     strict: true,

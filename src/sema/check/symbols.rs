@@ -4924,11 +4924,18 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some((known, _)) = self.p.fn_return_types.get(&self.task, &(file, func)) {
             return known;
         }
+        let ty = match self.return_types_assigned_within.is_empty() {
+            true => ty,
+            false => self.return_type_assigned_within(file, func).unwrap_or(ty),
+        };
         match left {
             Ok(stored) => {
                 self.p
                     .fn_return_types
                     .insert(&self.task, (file, func), (ty, false), stored);
+                if self.is_in_flight(Query::Return(file, func)) {
+                    self.keep_types_of_literal_members(ty, stored);
+                }
             }
             Err(open) => {
                 self.note_return_type_assigned_within(file, func, ty);
@@ -4971,7 +4978,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// Stores the provisional types of the members of the object literal type `ty`.
+    /// Call when a nested resolution of a return type has assigned `ty`. If it's an object literal, its members keep the types
+    /// that they have, whatever the visits around it compute.
+    #[cold]
+    #[inline(never)]
     fn keep_types_of_literal_members(&mut self, ty: TypeId, stored: Stored) {
         let TypeData::Anon {
             origin: Origin::ObjectLiteral(file, e, ..) | Origin::WidenedLiteral(file, e, ..),
@@ -4985,10 +4995,29 @@ impl<'p, 's> Checker<'p, 's> {
             return;
         };
         for member in members.iter() {
-            if let Some(entry) = self.provisional.get(&Query::LiteralProp(file, member)) {
-                let ty = TypeId(entry.raw as u32);
-                (self.p.literal_prop_types).insert(&self.task, (file, member), ty, stored);
+            let key = (file, member);
+            let known = self.p.literal_prop_types.get(&self.task, &key);
+            let provisional = self.provisional.get(&Query::LiteralProp(file, member));
+            let Some(ty) = known.or_else(|| provisional.map(|entry| TypeId(entry.raw as u32)))
+            else {
+                continue;
+            };
+            if self.literal_members_assigned_within.insert(key) {
+                (self.p.literal_prop_types).insert(&self.task, key, ty, stored);
+                self.keep_types_of_literal_members(ty, stored);
             }
+        }
+    }
+
+    /// Returns the type that a nested resolution of the return type of `func` has assigned.
+    #[cold]
+    #[inline(never)]
+    fn return_type_assigned_within(&mut self, file: FileId, func: FnId) -> Option<TypeId> {
+        match self.is_in_flight(Query::Return(file, func)) {
+            true => (self.return_types_assigned_within)
+                .get(&(file, func))
+                .copied(),
+            false => self.return_types_assigned_within.remove(&(file, func)),
         }
     }
 

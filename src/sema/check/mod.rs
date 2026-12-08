@@ -1357,6 +1357,7 @@ impl<'s> Program<'s> {
             signatures_assigned_within: Default::default(),
             min_argument_counts: Default::default(),
             return_types_assigned_within: Default::default(),
+            literal_members_assigned_within: Default::default(),
             signature_return_types_assigned_within: Default::default(),
             errors_of_nested_resolutions: Vec::new(),
             restrictive_instantiations: Default::default(),
@@ -3073,6 +3074,8 @@ pub struct Checker<'p, 's> {
     min_argument_counts: FxHashMap<SigId, (u64, usize)>,
     /// `sig.resolvedReturnType` of the functions in progress, as a nested resolution has assigned it.
     return_types_assigned_within: FxHashMap<(FileId, FnId), TypeId>,
+    /// The members of the object literals that nested resolutions of return types have assigned.
+    literal_members_assigned_within: crate::util::FxHashSet<(FileId, PropId)>,
     /// The same for the signatures that aren't the declared signature of a function.
     signature_return_types_assigned_within: FxHashMap<SigId, TypeId>,
     /// The file, start and end of the expressions in which a query was rejected for lack of native

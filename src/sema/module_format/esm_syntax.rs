@@ -14,8 +14,13 @@ pub(crate) fn statement_esm_syntax(hir: &File<'_>, stmt: StmtId) -> EsmSyntax {
 }
 
 pub(crate) fn file_esm_syntax(hir: &File<'_>) -> EsmSyntax {
-    if find_marked_format(&hir.text) == Some(ModuleFormat::Esm) || has_written_top_level_await(hir)
-    {
+    match find_marked_format(&hir.text) {
+        Some(ModuleFormat::Esm) => return EsmSyntax::ExportOrTopLevelAwait,
+        // The `import.meta` of a bundle in the commonjs format is a parameter of its function.
+        Some(ModuleFormat::CommonJs) => return EsmSyntax::None,
+        None => {}
+    }
+    if has_written_top_level_await(hir) {
         return EsmSyntax::ExportOrTopLevelAwait;
     }
     let statements = hir

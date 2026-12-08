@@ -977,12 +977,14 @@ CommonJS output for `--target=bun` does not inline them. There, `import.meta` is
 import.meta.dir
 import.meta.file
 import.meta.path
+import.meta.filename
 import.meta.url
 ```
 
 ```js Output
 "/path/to/directory"
 "filename.js"
+"/full/path/to/file.js"
 "/full/path/to/file.js"
 "file:///full/path/to/file.js"
 ```

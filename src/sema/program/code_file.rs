@@ -9,7 +9,9 @@ use crate::file_analysis::{
 use crate::fold::{Constant, FoldInputs, StoredByMocks};
 use crate::hir_from_data::HostValue;
 use crate::import_sites::{AutomaticJsx, JsxMode, find_exported_requires};
-use crate::module_format::{DeclaredModuleType, ModuleFormat, find_format_by_syntax};
+use crate::module_format::{
+    DeclaredModuleType, ModuleFormat, find_format_by_syntax, find_marked_format,
+};
 use crate::resolve::{
     CodeImportForm, CodeImportKind, CodeParseRequest, CodeRequest, CodeResolution,
     EarlyTransformRequest, HostPayload, HostResolution, JsxRuntime, JsxSettings, MacroRequest,
@@ -377,7 +379,9 @@ fn declared_module_type_of(
 
 fn mark_as_module(hir: &mut hir::File<'_>) {
     if !hir.has_module_syntax && hir.kind != FileKind::Declaration {
+        // The `import.meta` of a bundle in the commonjs format is a parameter of its function.
         let has_import_meta = hir.rare_syntax & rare::IMPORT_META != 0
+            && find_marked_format(&hir.text) != Some(ModuleFormat::CommonJs)
             && (hir.exprs.iter()).any(|e| matches!(e.kind, ExprKind::ImportMeta));
         hir.has_module_syntax = true;
         hir.is_forced_module = !has_import_meta;

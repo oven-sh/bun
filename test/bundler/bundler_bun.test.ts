@@ -343,6 +343,25 @@ error: Hello World`,
       { file: "/out/b.js", stdout: "a string\nb string" },
     ],
   });
+  // cjs output for node has no wrapper and no import.meta, so every path property is the source file's path.
+  itBundled("bun/ImportMetaFormatCjsForNodeInlinesSourcePaths", {
+    target: "node",
+    format: "cjs",
+    files: {
+      "/entry.ts": /* js */ `
+        console.log(
+          import.meta.filename === import.meta.path,
+          import.meta.dirname === import.meta.dir,
+          import.meta.url.endsWith("/" + import.meta.file),
+          import.meta.file,
+        );
+      `,
+    },
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js")).not.toContain("import.meta");
+    },
+    run: { stdout: "true true true entry.ts" },
+  });
   // `bun build --compile --bytecode` is the documented production command.
   // `--compile --format=cjs` embeds the same chunk as source.
   for (const bytecode of [true, false]) {

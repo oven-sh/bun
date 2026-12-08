@@ -2402,7 +2402,9 @@ pub mod parse_worker {
             opts.lower_import_meta_main_for_node_js = true;
         }
 
-        // Not for bun (its cjs wrapper has import.meta) or a server build's browser files (module scripts).
+        // Bun's cjs wrapper has `import.meta`. `create_client_transpiler` copies the server's
+        // `output_format`, so a browser file of a cjs server build is also `Cjs` here. It is printed
+        // into a module script, which has `import.meta` too.
         let build_target = worker_ctx.transpiler().options.target;
         opts.inline_import_meta_paths = topts.framework.is_some()
             || (output_format == options::Format::Cjs

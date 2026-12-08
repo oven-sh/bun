@@ -159,7 +159,7 @@ pub struct Options<'a> {
     pub import_meta_main_value: Option<bool>,
     pub lower_import_meta_main_for_node_js: bool,
 
-    /// Inline the source file's paths for `import.meta.dir`, `.dirname`, `.file`, `.path`, `.url`.
+    /// Inline the source file's paths for `import.meta.dir`, `.dirname`, `.file`, `.path`, `.filename`, `.url`.
     pub inline_import_meta_paths: bool,
 
     /// When using react fast refresh or server components, the framework is

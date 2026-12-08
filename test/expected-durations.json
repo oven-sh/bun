@@ -51824,6 +51824,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/composables-that-call-each-other.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/conditions-on-results-of-calls-in-cycles.test.ts": {
     "default": 1500,
     "asan": 6000

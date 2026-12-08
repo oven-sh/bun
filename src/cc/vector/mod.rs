@@ -753,9 +753,10 @@ impl Tu {
             }
         } else {
             let b = self.keep_if_in_parts(r);
-            let lanes = (size / element.size).min(t.len as u32);
+            let most = size / element.size;
             for i in 0..t.size as u32 / size {
                 let (x, y) = (self.bytes_of(a, size, i), self.bytes_of(b, size, i));
+                let lanes = (t.len as u32).saturating_sub(i * most).min(most);
                 parts.push(self.compute(k, element, lanes, x, y)?);
             }
         }
@@ -784,6 +785,9 @@ impl Tu {
 
     /// With so many lanes of two registers.
     fn compute(&mut self, k: u8, e: Element, lanes: u32, a: u32, b: u32) -> Res<u32> {
+        if lanes == 0 {
+            return Ok(a);
+        }
         let (ty, known) = (self.nd(a).ty, self.bytes_of_constant(b));
         let size = (lanes * e.size).next_power_of_two();
         let are_known = known.is_some() && self.bytes_of_constant(a).is_some();
@@ -801,7 +805,7 @@ impl Tu {
         }
         let (a, b) = (self.rereadable(a), self.rereadable(b));
         if ty > V128 {
-            let half = lanes.next_power_of_two() / 2;
+            let half = lanes.min(size_of(ty - 1) / e.size);
             let (x, y) = (self.lane(a, ty - 1, 0), self.lane(b, ty - 1, 0));
             let low = self.compute(k, e, half, x, y)?;
             let (x, y) = (self.lane(a, ty - 1, 1), self.lane(b, ty - 1, 1));

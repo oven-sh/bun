@@ -369,7 +369,7 @@ pub(crate) fn compile_all(
         };
         for g in named {
             if let Some(it) = is_used.get_mut(number_of[g as usize] as usize)
-                && !link.indirect
+                && !link.runs_here()
                 && !core::mem::replace(it, true)
             {
                 work.push(number_of[g as usize] as usize);
@@ -404,7 +404,7 @@ pub(crate) fn compile_all(
     });
     let is_short_of_arguments = |(input, outcome): (&&Input, &Outcome)| {
         matches!(outcome, Outcome::Refused)
-            && !link.indirect
+            && !link.runs_here()
             && kept.traits.at(input.header.func).ignores != 0
     };
     if inputs.iter().zip(&outcomes).any(is_short_of_arguments) {
@@ -440,7 +440,7 @@ impl Func {
                 }
                 // The baseline looks at all of them.
                 let l = world.link;
-                if it.ignores != 0 && (!l.indirect || l.syms[d.a].fl & G_OPTIMIZED != 0) {
+                if it.ignores != 0 && (!l.runs_here() || l.syms[d.a].fl & G_OPTIMIZED != 0) {
                     let matters =
                         |a: &[u32; 3]| a[1] >= A_STACK || it.ignores & bit_of_register(a[1]) == 0;
                     let kept: Vec<[u32; 3]> =

@@ -115,10 +115,9 @@ pub fn describe_work_of_this_thread(write: Write<'_>) {
         Some(name) => {
             write(b"Crashed while optimizing the C function ");
             write(name.bytes());
-            write(b"\n__attribute__((optnone)) keeps the optimizer away from it.\n");
+            write(b"\n");
         }
-        None if is_in_the_compiler() => return write(b"Crashed while compiling C\n"),
-        None => return,
+        None if is_in_the_compiler() => write(b"Crashed while compiling C\n"),
+        None => {}
     }
-    write(b"BUN_FEATURE_FLAG_DISABLE_C_OPTIMIZER=1 turns the optimizer off.\n");
 }

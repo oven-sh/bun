@@ -38,6 +38,7 @@ pub(crate) const TF_NULLPTR: u8 = 2;
 /// Of a structure or a union.
 pub(crate) const TF_HAS_VOLATILE: u8 = 2;
 pub(crate) const TF_HAS_CONST: u8 = 32;
+pub(crate) const TF_HAS_POINTERS: u8 = 128;
 /// Of a pointer.
 pub(crate) const TF_BLOCK: u8 = 32;
 pub(crate) const TF_TRANSPARENT: u8 = 64;
@@ -69,22 +70,29 @@ pub(crate) struct Member {
     pub(crate) name: u32,
     pub(crate) ty: Ty,
     pub(crate) off: u32,
-    pub(crate) bfo: u8,
+    pub(crate) bfo: u8, // of what is no bit-field: one more than the logarithm of the alignment
     pub(crate) bfw: u8,
     pub(crate) is_bf: bool,
     pub(crate) unit: u8, // in which a bit-field is read
 }
 
 /// A few lines of `typedef` make a type of any depth, or one with more parts than can be visited.
-/// Also has the structures that are being compared.
-pub(crate) struct Steps(u32, Vec<[u32; 2]>);
+pub(crate) struct Steps {
+    left: u32,
+    structures_compared: Vec<[u32; 2]>,
+    second_type_is_news: bool,
+}
 impl Steps {
     pub(crate) fn new() -> Steps {
-        Steps(20_000, Vec::new())
+        Steps {
+            left: 20_000,
+            structures_compared: Vec::new(),
+            second_type_is_news: false,
+        }
     }
     pub(crate) fn take(&mut self) -> bool {
-        self.0 = self.0.saturating_sub(1);
-        self.0 != 0
+        self.left = self.left.saturating_sub(1);
+        self.left != 0
     }
 }
 
@@ -381,12 +389,26 @@ impl Tu {
     pub(crate) fn compatible(&self, a: Ty, b: Ty) -> bool {
         a == b || self.alike(a, b, &mut Steps::new())
     }
+    /// Objects of these types.
+    pub(crate) fn hold_the_same(&self, a: Ty, b: Ty) -> bool {
+        self.compatible(self.without_atomic(a), self.without_atomic(b))
+    }
+    /// A program that knows the first cannot tell that there is a second one.
+    pub(crate) fn says_all_of(&self, a: Ty, b: Ty) -> bool {
+        let mut steps = Steps::new();
+        self.alike(a, b, &mut steps) && !steps.second_type_is_news
+    }
     fn alike(&self, a: Ty, b: Ty, steps: &mut Steps) -> bool {
         if a == b {
             return true;
         }
         let (x, y) = (self.t(a), self.t(b));
-        if !steps.take() {
+        steps.second_type_is_news |= match y.kind {
+            KARRAY => y.len >= 0 && x.len != y.len,
+            KFUNC => x.fl & TF_OLD != 0 || x.len != y.len,
+            _ => (x.kind, x.fl, x.align) != (y.kind, y.fl, y.align),
+        };
+        if !steps.take() || (x.fl ^ y.fl) & TF_ATOMIC != 0 {
             return false;
         } else if let (KARRAY | KVLA, KARRAY | KVLA) = (x.kind, y.kind) {
             let len = |it: &Type| if it.kind == KVLA { -1 } else { it.len };
@@ -419,7 +441,7 @@ impl Tu {
     fn take_alike(&self, x: &Type, y: &Type, steps: &mut Steps) -> bool {
         x.nall == y.nall
             && (0..x.nall).all(|i| {
-                let [p, q] = [x, y].map(|it| self.params[it.first + i].ty & !3);
+                let [p, q] = [x, y].map(|it| self.without_atomic(self.params[it.first + i].ty));
                 self.alike(p, q, steps)
                     || self.stands_for(p, q, steps)
                     || self.stands_for(q, p, steps)
@@ -463,10 +485,10 @@ impl Tu {
     fn are_defined_alike(&self, x: &Type, y: &Type, steps: &mut Steps) -> bool {
         if !has_same_tag(x, y) || x.size < 0 || (x.size, x.align, x.n) != (y.size, y.align, y.n) {
             return false;
-        } else if steps.1.contains(&[x.origin, y.origin]) {
+        } else if steps.structures_compared.contains(&[x.origin, y.origin]) {
             return true;
         }
-        steps.1.push([x.origin, y.origin]);
+        steps.structures_compared.push([x.origin, y.origin]);
         let [ours, theirs] = [x, y].map(|it| self.members.slice(it.first, it.first + it.n));
         ours.iter().all(|p| {
             let place = |m: &Member| (m.name, m.off, m.bfo, m.bfw, m.is_bf);

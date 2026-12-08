@@ -123,7 +123,7 @@ impl Loads<'_> {
             match d.op {
                 LOAD | STORE if d.fl & (VOLATILE | IN_ORDER) == 0 => {
                     let is_far = self.f.is_arm64 && (d.ty > I64) != (load.ty > I64);
-                    if d.op == LOAD && (is_far || self.f.base_and_offset(d.a).0 != place.base) {
+                    if d.op == LOAD && (is_far || self.f.parts_of_address(d.a).0 != place.base) {
                         continue;
                     }
                     let bytes = self.f.bytes_of(d.x);
@@ -324,7 +324,7 @@ impl Loads<'_> {
     fn suits_vectors(&mut self, b: B, load: &Inst) -> bool {
         let (c, l) = (self.c, self.c.loop_of[b as usize]);
         let is_neighbour = |d: &Inst| {
-            d.op == LOAD && self.f.base_and_offset(d.a).0 == self.f.base_and_offset(load.a).0
+            d.op == LOAD && self.f.parts_of_address(d.a).0 == self.f.parts_of_address(load.a).0
         };
         let is_read_ahead = |it: &(B, V, AtEnd)| {
             matches!(it.2, AtEnd::Value(v) if is_neighbour(self.f.at(v)))

@@ -192,7 +192,7 @@ fn on_stack(s: &S<'_>, v: V, offset: i64) -> Option<Address> {
         FRAMEADDR => AT_FRAME,
         _ => return None,
     };
-    (offset.abs() < 1 << 30).then(|| {
+    (offset.unsigned_abs() < 1 << 30).then(|| {
         Address::at(
             at,
             if at == AT_FRAME { d.x as u32 } else { d.a },
@@ -202,12 +202,12 @@ fn on_stack(s: &S<'_>, v: V, offset: i64) -> Option<Address> {
 }
 /// The address of a variable or a function that is near, which is not computed from another one.
 fn as_symbol(s: &S<'_>, v: V) -> Option<Address> {
-    const NEAR: i64 = 1 << 18;
-    let (base, offset) = s.f.base_and_offset(v);
+    const NEAR: u64 = 1 << 18;
+    let (base, offset) = s.f.parts_of_address(v);
     let d = s.f.at(base);
     if d.op != GADDR
         || d.x & THROUGH_WORD != 0
-        || offset.abs() >= NEAR
+        || offset.unsigned_abs() >= NEAR
         || (base != v && s.f.uses[base] != 1)
     {
         return None;
@@ -215,7 +215,7 @@ fn as_symbol(s: &S<'_>, v: V) -> Option<Address> {
     Some(Address::at(
         AT_SYMBOL,
         d.a,
-        i32::try_from(offset + d.imm()).ok()?,
+        i32::try_from(offset.wrapping_add(d.imm())).ok()?,
     ))
 }
 fn is_page(s: &S<'_>, v: V) -> bool {
@@ -223,7 +223,7 @@ fn is_page(s: &S<'_>, v: V) -> bool {
 }
 fn place_of(s: &S<'_>, address: V, log: u8, b: B) -> Place {
     let f = s.f;
-    let (v, offset) = f.base_and_offset(address);
+    let (v, offset) = f.parts_of_address(address);
     if let Some(m) = on_stack(s, v, offset) {
         return Place {
             m,
@@ -333,7 +333,7 @@ fn comparison(s: &S<'_>, c: V) -> (Word, u8) {
         };
         let is_with_zero = f.number_in(d.b) == Some(0.0);
         let it = word(
-            FCMP | double(ty) | (is_with_zero as u32) << 3,
+            FCMP | double(ty) | d.c << 4 | (is_with_zero as u32) << 3,
             d.a,
             d.b * !is_with_zero as u32,
         );
@@ -965,7 +965,7 @@ fn register_of_result(ty: u8, number: u32) -> u8 {
 }
 fn named(s: &S<'_>, mut draft: Draft, symbol: u32, manner: u8) -> Draft {
     // The linker knows a way that takes less room.
-    let takes_detour = !s.world.link.indirect && s.often[s.at as usize] < 2.0;
+    let takes_detour = !s.world.link.runs_here() && s.often[s.at as usize] < 2.0;
     draft.d.imm = symbol as i64;
     draft.d.form =
         IS_NAMED | ((manner & THROUGH_WORD != 0 && !takes_detour) as u8 * THROUGH_WORD_WITH_CODE);
@@ -1338,7 +1338,7 @@ fn make(s: &mut S<'_>, v: V, d: &Inst) {
             at(read(I64), Address::at(AT_WORD_WITH_ADDRESS, d.a, 0))
         }
         _ => {
-            let (base, offset) = f.base_and_offset(v);
+            let (base, offset) = f.parts_of_address(v);
             let m = on_stack(s, base, offset).or_else(|| as_symbol(s, v));
             s.is_supported &= m.is_some();
             at(
@@ -1511,7 +1511,7 @@ fn survey(s: &mut S<'_>) {
             let is_enough = is_access && i == 0 && as_symbol(s, it).is_some_and(fits);
             s.marks[it as usize] |= !is_enough as u8 * IS_WHOLE;
         }
-        if is_access && let (base, ..=-1 | 1..) = f.base_and_offset(d.a) {
+        if is_access && let (base, ..=-1 | 1..) = f.parts_of_address(d.a) {
             s.marks[base as usize] |= IS_BASE;
         }
     }

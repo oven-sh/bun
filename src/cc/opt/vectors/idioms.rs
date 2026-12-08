@@ -132,7 +132,11 @@ impl Stage<'_, '_> {
             _ => return None,
         };
         let (base, offset) = f.base_and_offset(test.a);
-        let lo = if test.a == of { 0 } else { -offset };
+        let lo = if test.a == of {
+            0
+        } else {
+            offset.checked_neg()?
+        };
         let (hi, range, bits) = (
             lo.checked_add(span)?,
             self.range_of(of),

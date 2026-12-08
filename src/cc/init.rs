@@ -30,7 +30,7 @@ struct Dest {
     high: i64,
     revisits: bool,
     constants: u32,
-    noted: Noted,
+    notes: Notes,
 }
 
 impl Tu {
@@ -47,6 +47,13 @@ impl Tu {
             _ => None,
         }
     }
+    fn write_pointer(&mut self, p: u32, g: u32, offset: i64) {
+        if self.g.link.syms[g].fl & G_LABELS != 0 {
+            self.f.flags |= FN_ONE_CODE;
+            self.f.pointers_to_tables += 1;
+        }
+        self.g.link.pointer(p, g, offset);
+    }
     fn write_static(&mut self, p: u32, mt: u8, n: u32) -> Res {
         let d = *self.nd(n);
         let l = &mut self.g.link;
@@ -60,12 +67,7 @@ impl Tu {
                     _ => l.write(p, &v.to_le_bytes()),
                 }
             }
-            GADDR if mt == I64 => {
-                if l.syms[d.a].fl & G_LABELS != 0 {
-                    self.f.flags |= FN_NO_TIER;
-                }
-                l.pointer(p, d.a, d.imm())
-            }
+            GADDR if mt == I64 => self.write_pointer(p, d.a, d.imm()),
             FCONST => {
                 let v = f64::from_bits(d.imm() as u64);
                 match mt {
@@ -106,7 +108,7 @@ impl Tu {
             return Ok(());
         }
         match self.static_value(n) {
-            Some((g, off)) if mt == I64 && g != u32::MAX => self.g.link.pointer(p, g, off),
+            Some((g, off)) if mt == I64 && g != u32::MAX => self.write_pointer(p, g, off),
             _ => return self.err("initializer is not constant"),
         }
         Ok(())
@@ -138,6 +140,7 @@ impl Tu {
         e.fl & X_STRING != 0
             && self.kind(ty) == KARRAY
             && self.is_int(self.t(ty).base)
+            && self.kind(self.t(ty).base) != KBOOL
             && self.t(self.t(ty).base).size == self.t(self.t(e.ty).base).size
     }
     fn is_array_like(&self, ty: Ty, e: Ex) -> bool {
@@ -157,7 +160,14 @@ impl Tu {
         if from >= (BYTES_OF_PROGRAM as i64 - size) as u64 {
             return self.err("bad initializer");
         }
-        l.replicate(from as u32, to, size as usize, Noted::default());
+        let since = match self.last_literal {
+            (g, since) if g == d.a => since,
+            _ if l.syms[d.a].fl & G_CONSTANT != 0 => l.noted(),
+            _ => Noted::default(),
+        };
+        let from = from as u32;
+        let mut notes = Notes::new(from..from + size as u32, since);
+        l.replicate(from, to, size as usize, &mut notes);
         Ok(())
     }
     #[inline(always)]
@@ -165,6 +175,7 @@ impl Tu {
         if off + size > d.room {
             return self.err("object is too large");
         }
+        self.g.link.note_end(d.at, off + size);
         Ok(())
     }
     /// Returns the length of an array.
@@ -250,9 +261,7 @@ impl Tu {
             };
             self.write_static(p, mt, w.n)?;
             self.write_static(p + t.size as u32 / 2, mt, w.aux)?;
-        } else if e.k == E_MEM
-            && t.size >= 0
-            && (self.compatible(e.ty & !3, ty & !3) || t.kind == KVECTOR)
+        } else if e.k == E_MEM && t.size >= 0 && (self.hold_the_same(e.ty, ty) || t.kind == KVECTOR)
         {
             self.copy_static(p, e, t.size)?;
         } else {
@@ -373,7 +382,7 @@ impl Tu {
             let z = self.zero(a, size);
             self.eval(z);
         } else {
-            self.g.link.clear(d.at + off as u32, size as usize, d.noted);
+            (self.g.link).clear(d.at + off as u32, size as usize, &mut d.notes);
         }
     }
     fn initializer(&mut self, d: &mut Dest, ty: Ty, off: i64, m: Member) -> Res<i64> {
@@ -447,19 +456,20 @@ impl Tu {
             if self.tok.k() == LC {
                 self.initializer(d, ety, eoff, em)?;
             } else {
+                let (mark, mut has_room) = (self.mark(), true);
                 let e = self.assignment()?;
                 if level == base && self.levels[base].i == 0 && self.is_char_array(ty, e) {
                     len = self.init_store(d, ty, off, m, e)?;
                     self.eat(lex::COMMA)?;
                     break;
                 }
-                loop {
+                while has_room {
                     let k = self.kind(ety);
                     if k < KARRAY
                         || k >= KHALF
                         || self.is_char_array(ety, e)
                         || (k == KVECTOR && e.k != E_COND && self.is_vector(e.ty))
-                        || (k != KARRAY && e.k == E_MEM && self.compatible(ety & !3, e.ty & !3))
+                        || (k != KARRAY && e.k == E_MEM && self.hold_the_same(ety, e.ty))
                     {
                         break;
                     }
@@ -468,12 +478,17 @@ impl Tu {
                         off: eoff,
                         i: 0,
                     });
-                    if !self.has_element() {
-                        return self.err("unsupported: empty aggregate without braces");
+                    has_room = self.has_element();
+                    if has_room {
+                        (ety, eoff, em) = self.element(self.levels[self.levels.n() - 1]);
                     }
-                    (ety, eoff, em) = self.element(self.levels[self.levels.n() - 1]);
                 }
-                self.init_store(d, ety, eoff, em, e)?;
+                if has_room {
+                    self.init_store(d, ety, eoff, em, e)?;
+                } else {
+                    self.levels.pop();
+                    self.rewind(mark);
+                }
             }
             if !ranges.is_empty() {
                 self.repeat(d, &ranges, ety, eoff, em)?;
@@ -508,6 +523,7 @@ impl Tu {
     /// What the last elements of the ranges have been given goes to the others.
     #[cold]
     fn repeat(&mut self, d: &mut Dest, ranges: &[Range], ty: Ty, off: i64, m: Member) -> Res {
+        const MOST_IN_A_ROW: i64 = 8;
         let size = self.t(ty).size.max(0);
         self.check_room(d, off, size)?;
         let count = ranges
@@ -516,6 +532,10 @@ impl Tu {
             .fold(1, i64::saturating_mul);
         (d.revisits, d.high) = (true, d.high.max(off + size));
         d.end = d.end.max(d.high);
+        if d.at == 0 && count > MOST_IN_A_ROW {
+            let from = self.add_off(d.base, off);
+            return self.repeat_in_loops(from, from, ranges, ty, m);
+        }
         for mut i in 1..count.min(d.room) {
             let mut to = off;
             for [distance, more] in ranges {
@@ -524,13 +544,7 @@ impl Tu {
             }
             if d.at == 0 {
                 let (to, from) = (self.add_off(d.base, to), self.add_off(d.base, off));
-                if m.is_bf {
-                    let s = self.assign(member_at(to, ty & !3, m), member_at(from, ty & !3, m))?;
-                    self.discard(s)?;
-                } else {
-                    let c = self.copy(to, from, size);
-                    self.eval(c);
-                }
+                self.repeat_in_loops(to, from, &[], ty, m)?;
             } else if m.is_bf {
                 let (mut bytes, size) = ([0; 8], bytes_of_unit(m.unit));
                 self.g.link.read(d.at + off as u32, &mut bytes[..size]);
@@ -538,9 +552,51 @@ impl Tu {
             } else {
                 self.clear(d, to, size);
                 let (from, to) = (d.at + off as u32, d.at + to as u32);
-                self.g.link.replicate(from, to, size as usize, d.noted);
+                (self.g.link).replicate(from, to, size as usize, &mut d.notes);
             }
         }
+        Ok(())
+    }
+    /// `last` is the address of the last element.
+    fn repeat_in_loops(
+        &mut self,
+        last: u32,
+        from: u32,
+        ranges: &[Range],
+        ty: Ty,
+        m: Member,
+    ) -> Res {
+        let Some((&[distance, more], inner)) = ranges.split_first() else {
+            if m.is_bf {
+                let s = self.assign(member_at(last, ty & !3, m), member_at(from, ty & !3, m))?;
+                return self.discard(s);
+            }
+            let c = self.copy(last, from, self.t(ty).size.max(0));
+            self.eval(c);
+            return Ok(());
+        };
+        self.check_depth()?;
+        self.escapes(last);
+        let (at, left, top) = (self.temp(I64), self.temp(I64), self.label());
+        let count = self.iconst(I64, more + 1);
+        for (v, first) in [(at, last), (left, count)] {
+            let n = self.set_var(v, first);
+            self.eval(n);
+        }
+        self.head_of_loop_in_expression(top);
+        let here = self.var_node(at);
+        self.repeat_in_loops(here, from, inner, ty, m)?;
+        let mut n = 0;
+        for (v, step) in [(at, distance), (left, 1)] {
+            let (old, step) = (self.var_node(v), self.iconst(I64, step));
+            let new = self.bin(SUB, I64, old, step);
+            n = self.set_var(v, new);
+            self.eval(n);
+            n = self.var_node(v);
+        }
+        let zero = self.iconst(I64, 0);
+        let goes_on = self.cmp(C_NE, n, zero);
+        self.stmt(S_BRT, 0, goes_on, top);
         Ok(())
     }
     fn write_bits(&mut self, p: u32, m: Member, v: u64) {
@@ -564,16 +620,11 @@ impl Tu {
         let t = self.t(ty);
         t.kind == KSTRUCT && t.n != 0 && self.t(self.members[t.first + t.n - 1].ty).size < 0
     }
-    fn may_hold_address(&self, ty: Ty) -> bool {
-        let t = self.t(ty);
-        match t.kind {
-            KPTR => true,
-            KARRAY => self.may_hold_address(t.base),
-            KSTRUCT | KUNION => {
-                (t.first..t.first + t.n).any(|m| self.may_hold_address(self.members[m].ty))
-            }
-            _ => false,
+    pub(crate) fn may_hold_address(&self, mut ty: Ty) -> bool {
+        while self.kind(ty) == KARRAY {
+            ty = self.t(ty).base;
         }
+        self.kind(ty) == KPTR || (self.is_record(ty) && self.t(ty).fl & TF_HAS_POINTERS != 0)
     }
     pub(crate) fn constants_in(&self, ty: Ty) -> Option<Holds> {
         if self.g.link.runs_here() || self.qualifiers_of_elements(ty) != Q_CONST {
@@ -598,12 +649,16 @@ impl Tu {
         let open = t.size < 0 || self.has_flexible_member(ty);
         let (l, depth) = (&mut self.g.link, self.init_depth);
         let is_new = l.syms[g].fl & G_DEFINED == 0;
-        if open && is_new {
+        if open && is_new && depth != 0 {
+            l.place_aside(g);
+        } else if open && is_new {
             l.place(g, 0, align as u64, depth, holds);
         } else if open || !l.place_unless_placed(g, t.size as u64, align as u64, depth, holds) {
             return self.err(DOES_NOT_FIT);
         }
-        let at = (l.syms[g].addr - l.base) as u32;
+        self.check_linking()?;
+        let l = &mut self.g.link;
+        let (at, noted) = ((l.syms[g].addr - l.base) as u32, l.noted());
         l.back(at, l.syms[g].size);
         let mut d = Dest {
             at,
@@ -614,7 +669,7 @@ impl Tu {
             high: 0,
             revisits: false,
             constants: 0,
-            noted: l.noted(),
+            notes: Notes::new(at..u32::MAX, noted),
         };
         let mark = self.mark();
         self.init_depth += open as u32;
@@ -626,11 +681,14 @@ impl Tu {
         self.in_static -= 1;
         self.init_depth -= open as u32;
         self.rewind(mark);
-        if open {
+        if open && depth != 0 {
+            (self.g.link).fetch_from_aside(g, d.end as u32, align as u64, &mut d.notes);
+            self.check_linking()?;
+        } else if open {
             self.g.link.extend(g, d.end as u64);
         }
         if is_new {
-            (self.g.link).take_no_room_for_zeros(g, align as u64, d.noted);
+            (self.g.link).take_no_room_for_zeros(g, align as u64, noted);
         }
         Ok(if t.size < 0 {
             self.array_of(t.base, len)? | ty & 3
@@ -675,7 +733,7 @@ impl Tu {
             high: 0,
             revisits: false,
             constants: 0,
-            noted: Noted::default(),
+            notes: Notes::default(),
         };
         let len = self.initializer(&mut d, l.ty, 0, NO_MEMBER)?;
         debug_assert!(marker <= slot || self.f.expr_marker > slot);
@@ -748,9 +806,12 @@ impl Tu {
             let holds = self.constants_in(ty).unwrap_or(Holds::Variables);
             let ty = self.static_init(g, ty, t.align.max(s.at.align), holds, None)?;
             let is_constant = t.mt != AGG || t.kind == KVECTOR || ty & Q_CONST != 0;
-            if is_constant && noted == self.g.link.noted() {
+            if noted != self.g.link.noted() {
+                self.g.link.syms[g].fl |= G_HOLDS_ADDRESSES;
+            } else if is_constant {
                 self.g.link.syms[g].fl |= G_CONSTANT;
             }
+            self.last_literal = (g, noted);
             return Ok(memx(self.gaddr(g, 0), ty));
         }
         if t.kind == KVECTOR && t.mt < AGG {

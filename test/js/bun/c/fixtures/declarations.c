@@ -131,12 +131,76 @@ static u64 no_constant_expressions(void) {
   return h;
 }
 
+struct far_apart { _Alignas(16384) char c; };
+_Alignas(65536) char with_value = 1; _Alignas(1 << 20) char without_value; static struct far_apart by_type; _Alignas(8192) const char never_changes = 4;
+static _Thread_local _Alignas(32768) char for_thread = 5; static _Thread_local struct far_apart for_thread_by_type = { 6 };
+__attribute__((aligned(8192))) int function(void) { return 9; }
+static volatile u64 address;
+static u64 rest(const void *p, u64 alignment) { address = (u64)p; return address % alignment; }
+#define FOUR(f, x) f(x##0) f(x##1) f(x##2) f(x##3)
+#define OWN(n) static _Thread_local int own##n = n;
+#define FOUR_OWN(n) FOUR(OWN, n)
+#define SIXTEEN_OWN(n) FOUR_OWN(n##0) FOUR_OWN(n##1) FOUR_OWN(n##2) FOUR_OWN(n##3)
+SIXTEEN_OWN(1) SIXTEEN_OWN(2) SIXTEEN_OWN(3) SIXTEEN_OWN(4) SIXTEEN_OWN(5)
+#define PLUS(n) + own##n
+#define SIXTEEN(n) FOUR(PLUS, n##0) FOUR(PLUS, n##1) FOUR(PLUS, n##2) FOUR(PLUS, n##3)
+_Thread_local int one_name = 8;
+#ifdef __linux__
+extern _Thread_local int another_name;
+int *ahead_of_the_alias(void) { return &another_name; }
+extern _Thread_local int another_name __attribute__((alias("one_name")));
+#else
+#define another_name one_name
+#endif
+static u64 places(void) {
+  static _Alignas(131072) char in_function = 3;
+  one_name++, another_name--;
+  return rest(&with_value, 65536) + rest(&without_value, 1 << 20) + rest(&by_type, 16384) + rest(&never_changes, 8192) + rest(&in_function, 131072) + rest((void *)function, 8192)
+    + rest(&for_thread, 32768) + rest(&for_thread_by_type, 16384) + for_thread + for_thread_by_type.c + one_name SIXTEEN(1) SIXTEEN(2) SIXTEEN(3) SIXTEEN(4) SIXTEEN(5);
+}
+
+struct spaced { char a; int b __attribute__((aligned(16))); _Alignas(32) char c; struct { char e; _Alignas(8) char f; }; } spaced;
+struct __attribute__((packed)) tight { char a; int b; };
+struct narrow { _Bool b : 1; unsigned char c : 8; short s : 9; unsigned u : 31; } few = { 1, 200 };
+extern int defined_below[8];
+#define KIND(x) _Generic((x), _Bool: 1, unsigned char: 2, int: 3, unsigned: 4, void *: 5, int *: 6, _Atomic int *: 7, const int (*)[3]: 8, default: 9)
+static u64 types_and_alignments(void) {
+  _Alignas(64) char buffer[10]; struct tight *tight = 0; int *p = 0, (*row)[3] = 0; char *c = 0; _Atomic int *a = 0; const int (*constant_row)[3] = 0;
+  int all[] = { __alignof__(spaced.a), __alignof__(spaced.b), __alignof__(spaced.c), __alignof__(spaced.f), __alignof__(tight->b), __alignof__(buffer), __alignof__(buffer[0]),
+    __alignof__(defined_below), __alignof__(for_thread), __alignof__(with_value), KIND((0, few.b)), KIND(few.c = 200), KIND(+few.c), KIND(few.u), sizeof(0, few.s), few.c - 201 < 0,
+    KIND(a), KIND(p), KIND(p ? p : c), KIND(p ? a : p), KIND((_Atomic int)1), KIND(p ? row : constant_row), __builtin_types_compatible_p(int *, _Atomic int *),
+    (char *)((p ? p : buffer) + 1) - buffer, __builtin_bit_cast(int, (char[4]){ 1, 2, 3, 4 }), sizeof (_Bool[]){ "s" } };
+  u64 h = 0;
+  for (unsigned i = 0; i < sizeof all / sizeof *all; i++) h = mix(h, all[i]);
+  return h;
+}
+int defined_below[8];
+
+// What is declared behind a function does not change it.
+extern int longer[], aligned_later, (*pointer_to_row(void))[], (*known_row)[3], (*known_row)[];
+static int sees_only_what_is_ahead(int n) {
+  char a[__builtin_types_compatible_p(__typeof__(longer), int[3]) ? 1 : 200], b[__alignof__(aligned_later)], c[_Generic(pointer_to_row(), int (*)[3]: 2, default: 300)];
+  int s = 0;
+  for (int i = 0; i < n; i++) a[i % sizeof a] = b[i % sizeof b] = c[i % sizeof c] = i, s += sizeof a + sizeof b + sizeof c + a[0] - b[i % sizeof b];
+  return s + longer[1];
+}
+int longer[] = { 1, 2 }, aligned_later __attribute__((aligned(64))), (*known_row)[], lowered __attribute__((aligned(2)));
+int (*pointer_to_row(void))[5] { return 0; }
+struct huge { char bytes[0x7fffffff]; } never_called(void);
+static u64 later_declarations(void) {
+  return sees_only_what_is_ahead(100) + sizeof longer + __alignof__(aligned_later) * 3 + sizeof *pointer_to_row() * 5 + sizeof *known_row * 7 + __alignof__(lowered) * 11
+    + sizeof never_called() + sizeof never_called() + __builtin_types_compatible_p(const int[2], int[2]);
+}
+
 int main(void) {
+  REPEAT(types_and_alignments);
+  REPEAT(places);
   REPEAT(declarations);
   REPEAT(lvalues);
   REPEAT(all_jumps);
   REPEAT(literals);
   REPEAT(constants);
   REPEAT(no_constant_expressions);
+  REPEAT(later_declarations);
 }
 /* The end. */

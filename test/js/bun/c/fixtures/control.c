@@ -151,4 +151,30 @@ static int long_arms(int which) { FORTY(LOCAL) return 1 + (same(which) ? FORTY(T
 NOINLINE static double late_registers(FORTY(PARAMETER) double d, double e) { double s = 0; for (int i = 0; i < v13; i++) s += d * e + d; return s + v49; }
 static u64 many_operands(void) { return mix(mix(long_arms(0), long_arms(1)), late_registers(FORTY(ARGUMENT) 1.5, 2.0) * 2); }
 
-int main(void) { REPEAT(many_operands); REPEAT(later_function); REPEAT(line_behind_an_inlined_call); REPEAT(loop_with_two_entries); REPEAT(switches); REPEAT(jumps); REPEAT(cleanups); REPEAT(variable_sizes); REPEAT(many_addresses); REPEAT(expressions); REPEAT(parameters_in_types); REPEAT(code_that_is_taken_back); REPEAT(addresses_of_literals); }
+#define WIDE(high, low) ((unsigned __int128)(high) << 64 | (low))
+NOINLINE static int with_sign(__int128 w) {
+  int n = 0;
+  switch (w) {
+  case -1: return 1;
+  case ~0ull: return 2;
+  case 3: n++;
+  case (__int128)WIDE(1, 3): n += 10; break;
+  case 10 ... 20: return 4;
+  case -(__int128)WIDE(5, 0) ... -(__int128)WIDE(4, 0): return 5;
+  default: for (int i = 0; i < 40; i++) n += i;
+  }
+  return n;
+}
+NOINLINE static int without_sign(unsigned __int128 w) {
+  switch (w) { case -1: return 1; case ~0ull: return 2; case WIDE(1ull << 63, 0) ... WIDE(1ull << 63, 9): return 3; case 0 ... 5: switch (w + 1) { case 2: return 7; } return 4; }
+  return 0;
+}
+static u64 wide_switches(void) {
+  static const __int128 all[] = { -1, WIDE(0, ~0ull), 3, WIDE(1, 3), WIDE(2, 3), 9, 10, 20, 21, WIDE(1, 15), -(__int128)WIDE(5, 0), -(__int128)WIDE(5, 1), -(__int128)WIDE(4, 0),
+    -(__int128)WIDE(4, 0) + 1, WIDE(1ull << 63, 0), WIDE(1ull << 63, 9), WIDE(1ull << 63, 10), WIDE(~0ull >> 1, ~0ull), 0, 1 };
+  u64 h = 0;
+  for (unsigned i = 0; i < sizeof all / sizeof *all; i++) h = mix(mix(h, with_sign(all[i])), without_sign(all[i]));
+  return h;
+}
+
+int main(void) { REPEAT(wide_switches); REPEAT(many_operands); REPEAT(later_function); REPEAT(line_behind_an_inlined_call); REPEAT(loop_with_two_entries); REPEAT(switches); REPEAT(jumps); REPEAT(cleanups); REPEAT(variable_sizes); REPEAT(many_addresses); REPEAT(expressions); REPEAT(parameters_in_types); REPEAT(code_that_is_taken_back); REPEAT(addresses_of_literals); }

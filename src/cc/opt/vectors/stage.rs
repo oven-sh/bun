@@ -118,7 +118,7 @@ impl<'a, 'b> Stage<'a, 'b> {
             return f.bin_with(ADD, I64, POINTS, at.start, distance);
         }
         let (start, offset) = match f.pointer_and_distance(f.at(at.start)) {
-            Some(_) => f.base_and_offset(at.start),
+            Some(_) => f.parts_of_address(at.start),
             None => (at.start, 0),
         };
         let (at, is_arm64) = (Affine { start, ..at }, f.is_arm64);

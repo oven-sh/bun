@@ -779,7 +779,7 @@ impl Attempt<'_> {
             b"ins" | b"ext" => {
                 let (first, count) = (
                     within(number, log_of_width)?,
-                    within(self.number()? - 1, log_of_width)?,
+                    within(self.number()?.checked_sub(1)?, log_of_width)?,
                 );
                 match kind {
                     _ if first + count >= width => return None,
@@ -1288,7 +1288,12 @@ impl Assembler {
             let bits = self
                 .encode_arm64(it.forms, &it.operands, it.at)?
                 .ok_or("constant expected")?;
-            self.sections[it.at.section as usize].bytes[it.at.offset as usize..][..4]
+            let (bytes, at) = (
+                &mut self.sections[it.at.section as usize].bytes,
+                it.at.offset as usize,
+            );
+            (bytes.get_mut(at..at + 4))
+                .ok_or("this holds nothing but zeros")?
                 .copy_from_slice(&bits.to_le_bytes());
         }
         Ok(())

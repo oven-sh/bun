@@ -220,29 +220,27 @@ impl<'a> World<'a> {
     /// What goes into `x` of a call. None if it cannot be called by its name.
     fn manner_of_call(&self, callee: u32, caller: u32) -> Option<u8> {
         let l = self.link;
-        let is_near = (!l.indirect && l.defines(callee))
+        let is_near = (!l.runs_here() && l.defines(callee))
             || callee == caller
             || l.syms[callee].fl & G_OPTIMIZED != 0;
         (l.syms[callee].fl & G_FUNC != 0).then_some(if is_near { 0 } else { THROUGH_WORD })
     }
     /// Where the address points, and how many bytes lie there to which nothing ever writes.
     fn place_of_constant(&self, f: &Func, address: V) -> Option<(u32, u32)> {
-        let (base, offset) = f.base_and_offset(address);
+        let (base, offset) = f.parts_of_address(address);
         let (d, l) = (f.at(base), self.link);
         match d.a {
             _ if d.op != GADDR => None,
             0 => {
-                let at = u32::try_from(d.imm() + offset)
+                let at = u32::try_from(d.imm().wrapping_add(offset))
                     .ok()
                     .filter(|&it| l.holds_literals(it, 0))?;
                 Some((at, l.top[LITERALS] - at))
             }
             g if self.is_unchanging(g) && l.syms[g].fl & G_HOLDS_ADDRESSES == 0 => {
                 let offset = u32::try_from(offset).ok()?;
-                Some((
-                    (l.syms[g].addr - l.base) as u32 + offset,
-                    l.syms[g].size.checked_sub(offset)?,
-                ))
+                let room = l.syms[g].size.checked_sub(offset)?;
+                Some(((l.syms[g].addr - l.base) as u32 + offset, room))
             }
             _ => None,
         }
@@ -453,7 +451,7 @@ fn keep_vectors_in_registers(f: &mut Func, mut c: Cfg, world: &World<'_>) -> (Cf
         let d = f.at(v);
         d.op == STORE
             && d.x >= F32
-            && f.at(f.base_and_offset(d.a).0).op == SLOT
+            && f.at(f.parts_of_address(d.a).0).op == SLOT
             && (d.x > F80 || f.at(d.b).op == BITCAST)
     };
     if !(c.order.iter()).any(|&b| f.block(b).insts.iter().any(is_meant)) {

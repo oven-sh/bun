@@ -40,6 +40,8 @@ pub(crate) const F_POST: u8 = 8;
 pub(crate) const ORDERED: u32 = 1;
 /// In `c` of the load of a vector: the address is a multiple of its size.
 pub(crate) const ALIGNED: u32 = 2;
+/// In `c` of a comparison of floating point numbers: NaN raises an exception.
+pub(crate) const SIGNALS: u32 = 1;
 /// In `x` of `ASM`. `a` is the statement. In `extra` at `b`: the number of labels, `c` operands and the labels.
 pub(crate) const HAS_CODE: u8 = 1;
 pub(crate) const INHERITED: u8 = 7;
@@ -226,6 +228,7 @@ pub(crate) const FN_MAY_NOT_END: u32 = 1 << 21; // has a loop of which C does no
 pub(crate) const FN_CALLS: u32 = 1 << 22;
 pub(crate) const FN_ASKS: u32 = 1 << 23; // calls a function without arguments for a word
 pub(crate) const FN_COMPARES_WORDS: u32 = 1 << 24; // for being equal
+pub(crate) const FN_ONE_CODE: u32 = 1 << 25; // for the addresses of its labels get around
 pub(crate) const FN_STRICT: u32 = 1 << 19; // looks at the state of the unit for floating point numbers
 
 #[derive(Copy, Clone, Default)]

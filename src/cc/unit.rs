@@ -6,6 +6,7 @@ use crate::target::Convention;
 use crate::types::*;
 use crate::util::*;
 use crate::{asm, builtin, decl, features, init, sroa, stmt, vector};
+use std::collections::BTreeMap;
 
 pub(crate) const SY_TYPEDEF: u8 = 1;
 pub(crate) const SY_ENUM: u8 = 2;
@@ -140,13 +141,17 @@ pub(crate) struct Tu {
     pub(crate) convention: Convention,
     pub(crate) depth: u16,
     pub(crate) tentative: UVec<u32>,
+    /// That declarations ask for, by the symbol and the first body that knows.
+    pub(crate) alignments: BTreeMap<[u32; 2], u32>,
 
     pub(crate) ir: Ir,
     pub(crate) f: stmt::FnState,
     pub(crate) held: UVec<Stmt>,
-    pub(crate) cases: UVec<[i64; 3]>,
+    pub(crate) cases: UVec<stmt::Case>,
     pub(crate) args: UVec<u32>,
     pub(crate) init_depth: u32,
+    /// Outside of code, and what had been noted ahead of it.
+    pub(crate) last_literal: (u32, crate::link::Noted),
     pub(crate) in_static: u32,
     pub(crate) levels: UVec<init::Level>,
     pub(crate) labels: UVec<stmt::Label>,
@@ -258,6 +263,7 @@ impl Tu {
             complex_types: [0; BASIC_TYPES],
             as_large_as_next: 0,
             depth: 0,
+            alignments: BTreeMap::new(),
             tentative: UVec::new(16),
             ir,
             f: stmt::FnState::default(),
@@ -265,6 +271,7 @@ impl Tu {
             cases: UVec::new(64),
             args: UVec::new(64),
             init_depth: 0,
+            last_literal: (u32::MAX, [0; 3]),
             in_static: 0,
             levels: UVec::new(16),
             labels: UVec::new(32),
@@ -431,6 +438,14 @@ impl Tu {
     pub(crate) fn check_depth(&mut self) -> Res {
         if self.stack_is_exhausted() {
             return self.err("nesting is too deep");
+        }
+        Ok(())
+    }
+    #[inline(always)]
+    pub(crate) fn enter_scope(&mut self) -> Res {
+        match self.depth.checked_add(1) {
+            Some(depth) => self.depth = depth,
+            None => return self.err("nesting is too deep"),
         }
         Ok(())
     }

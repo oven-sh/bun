@@ -338,7 +338,7 @@ pub fn place<'a>(
         it.fixed.end = cursor.turn(page);
     }
     for it in &mut all {
-        for area in [WORDS, DATA, DATA + 1, DATA + 2] {
+        for area in [WORDS, DATA, NESTED] {
             cursor.place(it, area);
         }
     }

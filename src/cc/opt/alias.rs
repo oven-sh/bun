@@ -270,7 +270,7 @@ impl<'a> Objects<'a> {
     }
 
     pub(super) fn place(&self, f: &Func, address: V, size: u32) -> Place {
-        let (base, offset) = f.base_and_offset(address);
+        let (base, offset) = f.parts_of_address(address);
         let (mut pointer, mut range, mut stride) = (base, [offset; 2], 0);
         for _ in 0..3 {
             let d = f.at(pointer);

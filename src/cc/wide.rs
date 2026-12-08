@@ -1,4 +1,5 @@
 use crate::expr::*;
+use crate::float::{Format, LongDouble};
 use crate::ir::{self, *};
 use crate::lex::{self, *};
 use crate::types::*;
@@ -70,6 +71,16 @@ impl Tu {
             return self.to_wide(e, to);
         }
         if self.is_float(e.ty) {
+            let known = match self.known_long_double(e.n) {
+                None if self.nd(e.n).op == FCONST => {
+                    Some(LongDouble::from_f64(Format::QUADRUPLE, self.fval(e.n)))
+                }
+                it => it,
+            };
+            if let Some(v) = known.map(|it| it.to_integer(128)) {
+                let (low, high) = (v as i64, (v >> 64) as i64);
+                return Ok(pair(self.iconst(I64, low), self.iconst(I64, high), to));
+            }
             if self.t(e.ty).mt != F80 {
                 let x = self.conv(e, T_DOUBLE)?;
                 return Ok(self.wide_call("__bun_cc_double_to_int128", &[x], to));
@@ -107,6 +118,17 @@ impl Tu {
             let weight = self.fconst(F80, 18446744073709551616.0);
             let high = self.bin(MUL, F80, high, weight);
             return Ok(self.bin(ADD, F80, high, low));
+        }
+        if self.is_const(e.n) && self.is_const(e.aux) && !self.is_strict() {
+            let v = (self.nd(e.aux).imm() as i128) << 64 | self.nd(e.n).imm() as u64 as i128;
+            let mt = self.t(to).mt;
+            let near = match (mt, is_unsigned) {
+                (F32, true) => v as u128 as f32 as f64,
+                (F32, false) => v as f32 as f64,
+                (_, true) => v as u128 as f64,
+                (_, false) => v as f64,
+            };
+            return Ok(self.fconst(mt, near));
         }
         let u = self.iconst(I32, is_unsigned as i64);
         if self.kind(to) == KFLOAT {

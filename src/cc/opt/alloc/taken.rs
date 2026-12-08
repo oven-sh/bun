@@ -15,7 +15,7 @@ pub(super) struct Taken {
 }
 
 /// Cut at the multiples of `size`.
-fn cut([start, end]: Segment, size: u32) -> impl Iterator<Item = Segment> {
+fn cut([start, end]: Segment, size: u32) -> impl DoubleEndedIterator<Item = Segment> {
     let all = start / size..end.div_ceil(size);
     all.map(move |i| [start.max(i * size), end.min(i * size + size)])
 }
@@ -69,12 +69,17 @@ impl Taken {
         (it[0] | it[1] | group[2]) & registers != 0
     }
     /// The first and the last position at which one of them is not free.
-    pub(super) fn ends_during(&self, [start, end]: Segment, registers: u64) -> Option<[u32; 2]> {
-        let first = (start..end).find(|&it| self.is_taken_at(it, registers))?;
-        Some([
-            first,
-            (first..end).rfind(|&it| self.is_taken_at(it, registers))?,
-        ])
+    pub(super) fn ends_during(&self, segment: Segment, registers: u64) -> Option<[u32; 2]> {
+        let has_any = |it: &Segment| {
+            let [a, b, c] = self.groups[(it[0] / GROUP) as usize];
+            (a | b | c) & registers != 0
+        };
+        let positions = cut(segment, GROUP)
+            .filter(has_any)
+            .flat_map(|it| it[0]..it[1]);
+        let mut taken = positions.filter(|&it| self.is_taken_at(it, registers));
+        let first = taken.next()?;
+        Some([first, taken.next_back().unwrap_or(first)])
     }
     fn list(&self, position: u32, register: u8) -> usize {
         (position / CHUNK) as usize * 64 + register as usize

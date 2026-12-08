@@ -198,7 +198,9 @@ impl Global {
     }
     fn is_same_file(&self, a: u32, b: u32) -> bool {
         let [x, y] = [a, b].map(|it| &self.files[it as usize]);
-        a == b || (x.len == y.len && self.link.host.is_same_file(&x.path, &y.path))
+        a == b
+            || (x.text(&self.text) == y.text(&self.text)
+                && self.link.host.is_same_file(&x.path, &y.path))
     }
     /// A file that includes `.c` files is as large as they are, which is better known from the start.
     pub(crate) fn open_parts_of(&mut self, file: u32) {
@@ -527,29 +529,27 @@ impl Tu {
     fn prepare(&mut self, m: u32) -> Res {
         let saved = self.p;
         self.p = self.macros[m].src as usize;
-        let mut params = [0u32; 128];
-        let mut n = 0usize;
+        let mut params = Vec::new();
         let mut variadic = false;
         let is_fn = self.macros[m].kind == M_FN;
         if is_fn {
             self.lex_d();
             loop {
                 let mut t = self.lex_d();
-                if t.k() == RP && n == 0 {
+                if t.k() == RP && params.is_empty() {
                     break;
                 }
-                if n == params.len() {
+                if params.len() == u16::MAX as usize {
                     return self.err_at(At::Macro, "too many macro parameters");
                 }
                 if t.k() == ELLIPSIS {
                     variadic = true;
-                    params[n] = self.id_va_args;
-                } else if t.k() == IDENT && !params[..n].contains(&t.v()) {
-                    params[n] = t.v();
+                    params.push(self.id_va_args);
+                } else if t.k() == IDENT && !params.contains(&t.v()) {
+                    params.push(t.v());
                 } else {
                     return self.err_at(At::Macro, "bad macro parameter");
                 }
-                n += 1;
                 t = self.lex_d();
                 if t.k() == ELLIPSIS && !variadic {
                     variadic = true;
@@ -578,7 +578,7 @@ impl Tu {
                     *last = last.plus(RAWARG);
                 }
             } else if is_fn && t.k() == IDENT {
-                if let Some(i) = params[..n].iter().position(|&x| x == t.v()) {
+                if let Some(i) = params.iter().position(|&x| x == t.v()) {
                     t = t.with_k(PARAM).with_aux(i as u16);
                     uses = true;
                     if let Some(last) = last {
@@ -616,7 +616,7 @@ impl Tu {
         let d = &mut self.macros[m];
         d.body = start;
         d.nbody = self.macro_toks.n() - start;
-        d.nparams = n as u16;
+        d.nparams = params.len() as u16;
         d.variadic = variadic;
         d.uses_args = uses;
         d.pastes = pastes;

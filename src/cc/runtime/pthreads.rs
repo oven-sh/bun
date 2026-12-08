@@ -37,7 +37,7 @@ pub(crate) fn copies() -> *mut Copies {
 }
 
 pub(crate) fn keep_copies(copies: *mut Copies) {
-    set_state(copies as usize | state().max(1));
+    set_state(copies as usize | (state() & (IS_COUNTED | ROUND)).max(1));
 }
 
 fn key() -> libc::pthread_key_t {
@@ -80,8 +80,16 @@ unsafe extern "C" fn at_end_of_thread(state: *mut c_void) {
 
 type Start = unsafe extern "C" fn(*mut c_void) -> usize;
 
+#[cfg(bun_asan)]
+unsafe extern "C" {
+    safe fn __asan_handle_no_return();
+}
+
 /// Bun's allocator would start a thread of its own.
 unsafe extern "C" fn run(note: *mut c_void) -> usize {
+    // The stack may be that of a thread which a fork has left behind.
+    #[cfg(bun_asan)]
+    __asan_handle_no_return();
     // SAFETY: made by `count`.
     unsafe {
         let (start, argument) = note.cast::<(Start, *mut c_void)>().read();

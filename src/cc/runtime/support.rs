@@ -34,20 +34,27 @@ unsafe extern "C" fn shift128(out: *mut u128, a: u64, b: u64, n: u32, op: u32) {
     unsafe { out.write_unaligned(result) };
 }
 
-extern "C" fn int128_to_double(a: u64, b: u64, is_unsigned: u32) -> f64 {
-    if is_unsigned != 0 {
-        join(a, b) as f64
+/// A number that the processor rounds the same way, and by how many bits it has been shifted.
+fn shortened(a: u64, b: u64, is_unsigned: u32) -> (i64, u32) {
+    let sign = if is_unsigned == 0 && (b as i64) < 0 {
+        u128::MAX
     } else {
-        join(a, b) as i128 as f64
-    }
+        0
+    };
+    let x = join(a, b);
+    let by = 65u32.saturating_sub((x ^ sign).leading_zeros());
+    let top = ((x ^ sign) >> by ^ sign) as i64;
+    (top | (x.trailing_zeros() < by) as i64, by)
+}
+
+extern "C" fn int128_to_double(a: u64, b: u64, is_unsigned: u32) -> f64 {
+    let (top, by) = shortened(a, b, is_unsigned);
+    top as f64 * f64::from_bits((1023 + by as u64) << 52)
 }
 
 extern "C" fn int128_to_float(a: u64, b: u64, is_unsigned: u32) -> f32 {
-    if is_unsigned != 0 {
-        join(a, b) as f32
-    } else {
-        join(a, b) as i128 as f32
-    }
+    let (top, by) = shortened(a, b, is_unsigned);
+    top as f32 * f32::from_bits((127 + by) << 23)
 }
 
 unsafe extern "C" fn double_to_int128(out: *mut u128, x: f64) {

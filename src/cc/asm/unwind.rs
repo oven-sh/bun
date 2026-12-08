@@ -113,7 +113,11 @@ impl Assembler {
         if let Some(&(_, step, first, stride, bits)) = SAVES.iter().find(|it| it.0 == name) {
             let (register, offset) = self.register_and_offset(t)?;
             let register = scaled(register as i64 - first as i64, stride as i64, 4)?;
-            let offset = scaled(offset - 8 * name.ends_with(b"_x") as i64, 8, bits)?;
+            let offset = scaled(
+                offset.saturating_sub(8 * name.ends_with(b"_x") as i64),
+                8,
+                bits,
+            )?;
             return Ok((step | register << bits | offset).to_be_bytes()[2..].to_vec());
         }
         if let Some(form) = name.strip_prefix(b"save_any_reg") {
@@ -124,7 +128,7 @@ impl Assembler {
             let (register, offset) = self.register_and_offset(t)?;
             let (is_pair, moves) = (form.starts_with(b"_p"), form.ends_with(b"x"));
             let unit = if is_pair || moves || kind == 2 { 16 } else { 8 };
-            let offset = scaled(offset - 16 * moves as i64, unit, 6)? as u8;
+            let offset = scaled(offset.saturating_sub(16 * moves as i64), unit, 6)? as u8;
             return Ok(vec![
                 0xe7,
                 register | (moves as u8) << 5 | (is_pair as u8) << 6,
@@ -139,7 +143,7 @@ impl Assembler {
             },
             b"save_r19r20_x" => vec![0x20 | scaled(self.number(t)?, 8, 5)? as u8],
             b"save_fplr" => vec![0x40 | scaled(self.number(t)?, 8, 6)? as u8],
-            b"save_fplr_x" => vec![0x80 | scaled(self.number(t)? - 8, 8, 6)? as u8],
+            b"save_fplr_x" => vec![0x80 | scaled(self.number(t)?.saturating_sub(8), 8, 6)? as u8],
             b"set_fp" => vec![0xe1],
             b"add_fp" => vec![0xe2, scaled(self.number(t)?, 8, 8)? as u8],
             b"nop" => vec![0xe3],

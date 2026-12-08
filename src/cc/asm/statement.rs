@@ -263,14 +263,22 @@ impl Tu {
 
     /// A cast that does not change the size is ignored.
     fn output_of_asm(&mut self) -> Res<Ex> {
-        let mut size = None;
+        let (mut size, mut literal) = (None, None);
         if self.tok.k() == LP && self.peek().map(|it| self.starts_type(it))? {
             self.next()?;
-            let ty = self.type_name()?;
+            let s = self.type_name_with_storage()?;
             self.expect(RP)?;
-            size = Some(self.t(ty).size);
+            if self.tok.k() == LC {
+                let e = self.compound_literal(&s)?;
+                literal = Some(self.postfix(e)?);
+            } else {
+                size = Some(self.t(s.ty).size);
+            }
         }
-        let e = self.expr()?;
+        let mut e = literal.map_or_else(|| self.expr(), Ok)?;
+        if e.k == E_RV && e.fl & X_TEMP != 0 {
+            e = self.object_for_literal(e);
+        }
         if !matches!(e.k, E_VAR | E_MEM) || size.is_some_and(|it| it != self.t(e.ty).size) {
             return self.err("lvalue required");
         }
@@ -301,7 +309,20 @@ impl Tu {
         if e.k == E_COND {
             e = self.rv(e)?;
         }
+        if e.k == E_RV && self.kind(e.ty) == KVOID {
+            return self.err("an operand needs a value");
+        }
         e = self.rounded(e)?;
+        if e.k == E_MEM && (self.is_record(e.ty) || (is_output && self.kind(e.ty) == KARRAY)) {
+            e.ty = match self.t(e.ty).size {
+                1 => T_UCHAR,
+                2 => T_USHORT,
+                4 => T_UINT,
+                8 => T_ULLONG,
+                16 => T_U128,
+                _ => e.ty,
+            } | e.ty & 3;
+        }
         if matches!(e.k, E_RV | E_MEM) && self.nd(e.n).fl & F_SIDE != 0 {
             e.n = self.stash(e.n);
         }
@@ -382,10 +403,19 @@ impl Tu {
             let is_free = |c: &u8| c.is_ascii_digit() || b"=+&,rmgXxwi".contains(c);
             operand.constraint.iter().all(is_free) && self.pinned(operand.e).is_none()
         };
+        let is_integer =
+            |e: Ex| self.is_int(e.ty) || matches!(self.kind(e.ty), KPTR | KARRAY | KVLA | KFUNC);
+        // An assignment would convert.
+        let keeps_bits = |input: &Operand| {
+            let output = self.index_of_operand(&input.constraint, &it.operands);
+            output.and_then(|at| it.operands.get(at)).is_none_or(|to| {
+                (is_integer(to.e) && is_integer(input.e)) || self.hold_the_same(to.e.ty, input.e.ty)
+            })
+        };
         (text.is_empty() || is_one(b"#") || is_one(b".p2align"))
             && self.f.flags & FN_NAKED == 0
             && it.labels.is_empty()
-            && it.operands.iter().all(is_free)
+            && it.operands.iter().all(|it| is_free(it) && keeps_bits(it))
     }
 
     /// False if it takes the assembler.
@@ -590,6 +620,7 @@ impl Tu {
             }
         };
         let at = self.ir.vars[v].size;
+        self.take_from_frame(self.t(ty).size)?;
         self.ir.vars[v].size += (self.t(ty).size.max(1) as u32).next_multiple_of(16);
         Ok((memx(self.laddr(v, at as i32), ty & !3), at as i64, base))
     }
@@ -600,17 +631,6 @@ impl Tu {
         let n = self.assign(room, value)?;
         self.discard(n)?;
         Ok((at, base))
-    }
-
-    /// A small structure as a number.
-    pub(super) fn as_scalar(&self, e: Ex) -> Ex {
-        match self.t(e.ty).size {
-            size @ (1 | 2 | 4 | 8) if self.is_record(e.ty) => memx(
-                e.n,
-                [T_UCHAR, T_USHORT, T_UINT, T_ULLONG][size.trailing_zeros() as usize],
-            ),
-            _ => e,
-        }
     }
 
     fn moves_for(
@@ -633,7 +653,7 @@ impl Tu {
     }
 
     fn pass_in(&mut self, l: &mut Lowering, register: u8, value: Ex) -> Res {
-        let value = self.rv(self.as_scalar(value))?;
+        let value = self.rv(value)?;
         if register == l.registers.stack_pointer {
             return Ok(());
         }
@@ -663,7 +683,6 @@ impl Tu {
     }
 
     fn pass_out(&mut self, l: &mut Lowering, register: u8, to: Ex) -> Res {
-        let to = self.as_scalar(to);
         let mt = self.t(to.ty).mt;
         if register == l.registers.stack_pointer {
             let n = self.mk(SPSAVE, I64, F_SIDE | 0x10, 0, 0, 0, 0);

@@ -55,7 +55,7 @@ impl Variables {
 
 impl Func {
     pub(super) fn address_in_slot(&self, slot: u32, offset: i64) -> Option<Address> {
-        (offset.abs() < 1 << 30).then(|| match self.slots[slot as usize].home {
+        (offset.unsigned_abs() < 1 << 30).then(|| match self.slots[slot as usize].home {
             Home::Frame => Address::at(AT_SLOT, slot, offset as i32),
             Home::Incoming(start) => Address::at(AT_FRAME, 0, 16 + start as i32 + offset as i32),
         })

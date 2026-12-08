@@ -27,7 +27,7 @@ text ── lex.rs, pp.rs ── decl.rs, stmt.rs, expr.rs, init.rs ── IR of
 - **A body can be read at any time.** `Body` (`stmt.rs`) remembers where a function starts and which macros and declarations are visible there. That is what these three are made of:
   - _Compiling at the first call._ Above `MOST_BYTES_COMPILED_AT_ONCE`, in a file and the `.c` files that it names in an `#include`, a body is skipped by pairing up braces. Calls go through a slot, which first leads to the compiler.
   - _Inlining_ (`inline.rs`) reads the callee once and copies its IR into callers. `sroa.rs` then cuts structures into variables.
-  - _Optimizing what is hot_ (`tier.rs`). The baseline counts calls and turns of loops. When the counter runs out, the function is read again, with the small ones that it calls, and optimized on another thread while the program goes on. A running loop is taken over at its head, an interpreter at its computed `goto`.
+  - _Optimizing what is hot_ (`tier.rs`). The baseline counts calls and turns of loops. When the counter runs out, the function is read again, with the small ones that it calls, and optimized on another thread while the program goes on. A running loop is taken over at its head, an interpreter at its computed `goto`. A function that lets the address of a label go anywhere but from a static table to `goto` can only have one code, so it is optimized ahead of its first call.
 - **JavaScript that is compiled ahead of time calls through entries** (`entries.rs`): host functions that convert the arguments and the result, written in C and compiled with the program.
 - **What is built ahead of time is relocatable** (`relocatable.rs`): the areas of a whole program, and the places that depend on where the areas end up. All functions are optimized together, on as many threads as there are cores.
 - **An executable has segments** (`segments.rs`): the areas of all its programs become constants, code, data and zeros, which `bun_exe_format` describes to the system like the rest of the file. The code has no addresses in it. What has, and the slots of what is imported, are filled in when the file is imported, and then protected unless the program may write there. On Linux the segments are mapped once more at a random address if the executable has a fixed one (`c_segments.rs` in `bun_runtime`). Without `--compile` the relocatable program is an asset, which is placed and copied when it is loaded.
@@ -72,7 +72,7 @@ With debug assertions, `verify.rs` checks the `Func` between passes and `alloc/c
 
 ## What stays in the baseline
 
-Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__try`, `asm goto`, assembly that counts on the frame or global register variables, return a `_Complex long double` on the x87, are very large, or let the address of a label go anywhere but from a static table to `goto`. A loop that is running in a function that calls `setjmp` or has an array of variable length is not taken over. Neither is one that calls anything, once a function has been seen to test a place in the stack for being the same as another, and that function stays as well.
+Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__try`, `asm goto`, assembly that counts on the frame or global register variables, return a `_Complex long double` on the x87, are very large, or give away the address of a label without having a computed `goto`. A loop that is running in a function that calls `setjmp` or has an array of variable length is not taken over. Neither is one that calls anything, once a function has been seen to test a place in the stack for being the same as another, and that function stays as well.
 
 ## What is missing
 
@@ -84,6 +84,7 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - In assembly: SVE and SME, `__asm { }`, addresses in 32 bits, and `.cfi_*`, which is ignored.
 - In object files and assembly: thread-local variables, indirect functions, and exceptions on macOS.
 - In the optimizer: `restrict`, and unrolling of loops with many turns.
+- Rounding modes and exceptions for what the processor cannot compute, like `long double` on Linux for ARM64.
 - Debug information, and unwind information but on Windows.
 
 ## Debt
@@ -95,7 +96,7 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - A program that is compiled while it runs reserves 1.5 GB of address space, and its code is writable.
 - `dl_iterate_phdr` does not know where the segments of an executable have moved, and libraries do not see the symbols of a program.
 - Frames change their size when a function is optimized, which a program can tell in other ways than the one that is looked for.
-- The numbers of thread-local variables are not given back.
+- A thread keeps its copies of the thread-local variables of a program that is gone.
 - In an object file `__ImageBase` is the start of the program, which is no module.
 
 ## Testing
@@ -104,7 +105,6 @@ Through `bun`, as in `test/js/bun/c`:
 
 - `bun file.c` runs the baseline, and what is hot in optimized code.
 - `BUN_DEBUG_C_OPTIMIZE_AFTER=1` optimizes a function at its first call, and a number above 15 at a turn of a loop. The program waits for it.
-- `BUN_FEATURE_FLAG_DISABLE_C_OPTIMIZER=1` leaves all to the baseline, as `-O0` does.
 - A megabyte of line feeds at the end of a file has it compiled function by function.
 - `bun build --target=bun file.c` makes an asset, and `--compile` segments.
 

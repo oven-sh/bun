@@ -48,7 +48,7 @@ impl Plan<'_> {
                 if it.holds != 0 {
                     return no();
                 }
-                let (base, offset) = f.base_and_offset(it.at.start);
+                let (base, offset) = f.parts_of_address(it.at.start);
                 let (d, mut start, mut size) = (*f.at(base), it.at.start, ANYWHERE);
                 if let Some((table, index)) = [(d.a, d.b), (d.b, d.a)]
                     .into_iter()
@@ -68,7 +68,7 @@ impl Plan<'_> {
             }
         }
         let is_near = |it: &Access| {
-            it.at.step.abs() < 1 << 20 && is_moderate(f.base_and_offset(it.at.start).1)
+            it.at.step.abs() < 1 << 20 && is_moderate(f.parts_of_address(it.at.start).1)
         };
         (self.accesses.iter().all(is_near).then_some(())).or_else(|| no())
     }
@@ -170,7 +170,7 @@ impl Plan<'_> {
         let [lowest, last] =
             [members[0], members[members.len() - 1]].map(|it| self.accesses[it as usize]);
         let offset = |f: &Func, it: &Access| {
-            f.base_and_offset(it.at.start).1 - f.base_and_offset(lowest.at.start).1
+            f.parts_of_address(it.at.start).1 - f.parts_of_address(lowest.at.start).1
         };
         let all = || members.iter().map(|&it| &self.accesses[it as usize]);
         let (step, end) = (
@@ -259,7 +259,7 @@ impl Plan<'_> {
         }
         let is_apart = |it: &Access| it.manner == Manner::InARow && it.at.step.abs() != it.size;
         let key = |it: &Access| {
-            let (base, offset) = f.base_and_offset(it.at.start);
+            let (base, offset) = f.parts_of_address(it.at.start);
             (it.is_store(), base, it.at.step, offset)
         };
         let mut apart: Vec<_> = (self.accesses.iter().zip(0..))
@@ -290,7 +290,7 @@ impl Plan<'_> {
         let Manner::InGroup(group) = it.manner else {
             return None;
         };
-        let offset = |address: V| f.base_and_offset(address).1;
+        let offset = |address: V| f.parts_of_address(address).1;
         let distance = offset(it.at.start) - offset(self.groups[group as usize].at.start);
         (distance % it.size == 0).then_some((group, distance / it.size))
     }
@@ -462,7 +462,7 @@ impl Plan<'_> {
         const MOST_CHECKS: usize = 24;
         let (mut near, mut anywhere) = (Vec::<Forbidden>::new(), Vec::new());
         for pair @ [first, second] in self.pairs_that_may_overlap(f) {
-            let [(from, offset), (to, other)] = pair.map(|it| f.base_and_offset(it.at.start));
+            let [(from, offset), (to, other)] = pair.map(|it| f.parts_of_address(it.at.start));
             let step = first.at.step;
             if first.size.max(second.size) == ANYWHERE {
                 return no();
@@ -522,7 +522,7 @@ impl Plan<'_> {
     fn start_and_size(&mut self, f: &mut Func, Extent { base, step }: Extent) -> (V, V) {
         let (mut lo, mut hi) = (i64::MAX, i64::MIN);
         for it in self.accesses.iter().filter(|it| it.at.step == step) {
-            let (from, offset) = f.base_and_offset(it.at.start);
+            let (from, offset) = f.parts_of_address(it.at.start);
             if from == base {
                 (lo, hi) = (lo.min(offset), hi.max(offset + it.size));
             }

@@ -197,10 +197,9 @@ fn tables(arch: Arch) -> [&'static [&'static str]; 2] {
 fn named(name: &[u8], arch: Arch) -> Features {
     let [features, processors] = tables(arch);
     for (i, line) in features.iter().chain(processors).enumerate() {
-        let mut words = words(line.as_bytes());
-        if words.next() == Some(name) {
+        if let Some(implied @ ([] | [b' ', ..])) = line.as_bytes().strip_prefix(name) {
             let own = if i < features.len() { 1 << i } else { 0 };
-            return words.fold(own, |all, it| all | named(it, arch));
+            return words(implied).fold(own, |all, it| all | named(it, arch));
         }
     }
     0

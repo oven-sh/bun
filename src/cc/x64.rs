@@ -1019,11 +1019,11 @@ impl<'a> Gen<'a> {
         }
         let t = self.dst(I64, hint);
         let l = &mut *self.link;
-        if l.indirect && l.has_address_to_come(d.a) {
+        if l.runs_here() && l.has_address_to_come(d.a) {
             let slot = l.bump(SLOTS, 8, 8);
             l.pending.push([slot, d.a]);
             self.load(I64, t, mem(RIP, slot as i32));
-        } else if l.indirect {
+        } else if l.runs_here() {
             let a = l.final_address(d.a);
             if a.wrapping_sub(base) < 1 << 31 {
                 self.lea(W, t, mem(RIP, (a - base) as i32))
@@ -1098,7 +1098,7 @@ impl<'a> Gen<'a> {
                     && y.op == ADD
                     && self.n(y.a).op == VAR
                     && self.n(y.b).op == CONST
-                    && fits32(self.n(y.b).imm())
+                    && self.n(y.b).imm().unsigned_abs() >> 31 == 0
                 {
                     let c = self.n(y.b).b as i32;
                     self.alu(0, I64, reg(r), imm(c));
@@ -1711,6 +1711,10 @@ impl<'a> Gen<'a> {
             COPY => self.copy(d),
             ZERO => self.zero(d),
             _ if d.fl & F_SIDE == 0 => {}
+            ADD..=BITCAST if d.fl & F_VOL != 0 => {
+                let r = self.val(n, NONE);
+                self.drop_value(r);
+            }
             COMMA | ADD..=UMULHI | CMP => {
                 self.effect(d.a);
                 self.effect(d.b);
@@ -1904,10 +1908,10 @@ impl<'a> Gen<'a> {
         let ty = self.n(a).ty;
         if ty == F80 {
             self.two_x87(b, a);
-            self.bytes(0xd8dd_e9df, 4);
+            self.bytes(0xd8dd_e9df + ((d.c as u64) << 11), 4);
         } else {
             let (l, r) = self.two(a, b, NONE, NONE, false);
-            self.rm(E0F | 0x2e | if ty == F64 { P66 } else { 0 }, 0, l, r);
+            self.rm(E0F | 0x2e | d.c | if ty == F64 { P66 } else { 0 }, 0, l, r);
             self.release(r);
             self.release(reg(l));
         }
@@ -2189,9 +2193,11 @@ impl<'a> Gen<'a> {
                 let s = self.val(d.a, NONE);
                 let r = self.dst(I64, hint);
                 let limit = mem(RIP, (self.masks + if from == F32 { 64 } else { 72 }) as i32);
-                self.rm(sse(from) | 0x2c, W, r, reg(s));
                 self.rm(E0F | 0x2e | if from == F64 { P66 } else { 0 }, 0, s, limit);
-                let done = self.short(2);
+                let large = self.short(3);
+                self.rm(sse(from) | 0x2c, W, r, reg(s));
+                let done = self.short(16);
+                self.land(large);
                 self.mov(from, self.rules.scratch, s);
                 self.rm(sse(from) | 0x5c, 0, self.rules.scratch, limit);
                 self.rm(sse(from) | 0x2c, W, r, reg(self.rules.scratch));
@@ -2551,7 +2557,7 @@ impl<'a> Gen<'a> {
     }
     fn call_symbol(&mut self, g: u32) {
         let l = &mut *self.link;
-        if l.indirect {
+        if l.runs_here() {
             let slot = l.call_slot(g);
             return self.rm(0xff, 0, 2, mem(RIP, slot as i32));
         }

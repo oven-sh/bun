@@ -767,10 +767,10 @@ impl<'a> Gen<'a> {
         }
         let l = &mut *self.link;
         let (mut slot, mut address) = (0, s.addr);
-        if l.indirect && l.has_address_to_come(d.a) {
+        if l.runs_here() && l.has_address_to_come(d.a) {
             slot = l.bump(SLOTS, 8, 8);
             l.pending.push([slot, d.a]);
-        } else if l.indirect {
+        } else if l.runs_here() {
             address = l.final_address(d.a);
         } else if !inside && s.fl & (G_FUNC | G_LOCAL) != G_FUNC | G_LOCAL {
             slot = l.slot(d.a);
@@ -781,7 +781,7 @@ impl<'a> Gen<'a> {
         } else if address.wrapping_sub(base) < 1 << 31 {
             let m = self.page_of(t, (address - base) as i64);
             self.add_imm(I64, t, t, m.disp as i64);
-        } else if l.indirect {
+        } else if l.runs_here() {
             self.mov_imm(I64, t, address as i64);
         } else {
             self.s.awaited.push([self.here() | WANTS_ADDRESS, d.a]);
@@ -1378,6 +1378,10 @@ impl<'a> Gen<'a> {
             COPY => self.copy(d),
             ZERO => self.zero(d),
             _ if d.fl & F_SIDE == 0 => {}
+            ADD..=BITCAST if d.fl & F_VOL != 0 => {
+                let r = self.val(n, NONE);
+                self.release(r);
+            }
             COMMA | ADD..=UMULHI | CMP => {
                 self.effect(d.a);
                 self.effect(d.b);
@@ -1500,11 +1504,11 @@ impl<'a> Gen<'a> {
         let y = self.n(d.b);
         if y.op == FCONST && y.imm() << 1 == 0 {
             let l = self.val(d.a, NONE);
-            self.rr(FCMP | double(ty), 8, l);
+            self.rr(FCMP | double(ty) | d.c << 4, 8, l);
             self.release(l);
         } else {
             let (l, r) = self.two(d.a, d.b);
-            self.rrr(FCMP | double(ty), 0, l, r);
+            self.rrr(FCMP | double(ty) | d.c << 4, 0, l, r);
             self.release(l);
             self.release(r);
         }
@@ -1934,7 +1938,7 @@ impl<'a> Gen<'a> {
     fn call_symbol(&mut self, g: u32) {
         let l = &mut *self.link;
         let s = &l.syms[g];
-        if l.indirect {
+        if l.runs_here() {
             let slot = l.call_slot(g);
             let m = self.page_of(X16, slot as i64);
             self.load(I64, X16, m);

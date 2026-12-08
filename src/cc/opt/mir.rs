@@ -267,10 +267,12 @@ impl Code {
     }
     pub(super) fn literal(&mut self, bytes: &[u8]) -> Address {
         let is_same = |it: &[u32; 2]| self.literals[it[0] as usize..][..it[1] as usize] == *bytes;
-        let number = self
-            .places_of_literals
+        // The linker finds those that are farther apart.
+        let first = self.places_of_literals.len().saturating_sub(256);
+        let number = self.places_of_literals[first..]
             .iter()
             .position(is_same)
+            .map(|it| first + it)
             .unwrap_or_else(|| {
                 (self.places_of_literals).push([self.literals.len() as u32, bytes.len() as u32]);
                 self.literals.extend(bytes);

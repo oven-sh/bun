@@ -303,7 +303,7 @@ impl Tu {
     fn quotient(&mut self, parts: [Ex; 4]) -> Res<[Ex; 2]> {
         let ([a, b, c, d], ty) = (parts, parts[0].ty);
         let mt = self.t(ty).mt;
-        if parts.iter().all(|it| self.nd(it.n).op == FCONST) && mt != F80 {
+        if parts.iter().all(|it| self.nd(it.n).op == FCONST) && mt != F80 && !self.is_strict() {
             let exact = |it: Ex| LongDouble::from_f64(Format::QUADRUPLE, self.fval(it.n));
             let [a, b, c, d] = parts.map(exact);
             let below = c.mul(c).add(d.mul(d));

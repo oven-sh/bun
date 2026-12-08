@@ -242,7 +242,7 @@ impl<'a> Survey<'a> {
     }
     /// By which neighbours are put in order.
     pub(super) fn key(&self, f: &Func, v: V) -> (V, i64) {
-        f.base_and_offset(f.at(self.facts(v).nearest).a)
+        f.parts_of_address(f.at(self.facts(v).nearest).a)
     }
     pub(super) fn member(&self, v: V) -> Option<(u32, u32)> {
         let it = *self.member_of.get(v as usize)?;

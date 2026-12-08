@@ -29,7 +29,7 @@ impl Func {
     }
     pub(super) fn as_neighbour(&self, access: V) -> Neighbour {
         let d = self.at(access);
-        let (base, offset) = self.base_and_offset(d.a);
+        let (base, offset) = self.parts_of_address(d.a);
         Neighbour {
             base,
             offset,

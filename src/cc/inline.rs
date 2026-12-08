@@ -11,6 +11,7 @@ pub(crate) struct Template {
     pub(crate) ir: Ir,
     pub(crate) f: FnIr,
     pub(crate) size: u32,
+    bytes_of_variables: u64,
     pub(crate) uses: Vec<u8>, // by variable
     shape: Vec<(u8, bool, i64)>,
 }
@@ -23,6 +24,9 @@ pub(crate) const B_REFUSED: u8 = 2;
 pub(crate) const B_READ: u8 = 4;
 pub(crate) const B_INLINE: u8 = 8;
 pub(crate) const B_COLD: u8 = 16;
+/// For the optimizer, ahead of the first call.
+pub(crate) const B_WAITS: u8 = 32;
+pub(crate) const B_HAS_WAITED: u8 = 64;
 
 /// For the operands in the order of their evaluation. The body may change all but `$d`.
 macro_rules! each_child {
@@ -189,6 +193,7 @@ impl Tu {
             ir: ir.clone(),
             f,
             size: ir.nodes.n() + ir.stmts.n(),
+            bytes_of_variables: ir.vars.all().iter().map(|it| it.size as u64).sum(),
             uses: Vec::new(),
             shape: self.shape_of(b.ty).collect(),
         };
@@ -221,7 +226,8 @@ impl Tu {
         }
         // What has never run may have errors, which are not to end the program.
         if self.g.tier.is_optimizing
-            && self.g.link.indirect
+            && self.g.link.runs_here()
+            && !self.g.tier.is_ahead_of_first_call
             && s.fl & G_DEFINED == 0
             && self.g.bodies[s.body].templates == [0; 2]
         {
@@ -231,10 +237,13 @@ impl Tu {
     }
     #[inline(never)]
     fn worth_inlining(&mut self, body: u32) -> Res<Option<Arc<Template>>> {
+        /// The caller may be a recursion, at the end of which the call is made.
+        const MOST_BYTES: u64 = 256;
         let (b, o) = (self.g.bodies[body], self.g.tuning);
         let unit = self.unit(b.tu);
         let (fl, reserved) = (unit.syms[b.sym].fl, unit.asm.reserved);
-        let missing = unit.features_for(b.sym) & !(self.f.features | self.g.features_of_machine);
+        let of_callee = unit.features_for(b.sym);
+        let missing = of_callee & !(self.f.features | self.g.features_of_machine);
         let limit = if fl & SF_ALWAYS_INLINE != 0 {
             o.inline_always
         } else {
@@ -245,8 +254,9 @@ impl Tu {
         if fl & SF_ALWAYS_INLINE != 0 && o.counts {
             self.f.flags |= FN_PUTS_OFF;
         }
+        let is_unoptimized = (of_callee | self.f.features) & features::UNOPTIMIZED != 0;
         if fl & SF_NOINLINE != 0
-            || (missing != 0 && fl & SF_ALWAYS_INLINE == 0)
+            || ((missing != 0 || is_unoptimized) && fl & SF_ALWAYS_INLINE == 0)
             || (!may_have_to && (b.bytes > limit.saturating_mul(24) || b.size > limit))
             || reserved & !self.asm.reserved != 0
             || self.depth == 0
@@ -265,7 +275,9 @@ impl Tu {
         let flags = first.map_or(0, |it| it.f.flags);
         let template = self.template_of(body)?.filter(|t| {
             (t.f.flags | flags) & FN_NEEDS_CONSTANTS != 0
-                || (t.size <= limit && t.f.flags & unwelcome == 0)
+                || (t.size <= limit
+                    && t.f.flags & unwelcome == 0
+                    && (t.bytes_of_variables <= MOST_BYTES || fl & SF_ALWAYS_INLINE != 0))
         });
         if template.is_some() {
             self.f.flags &= before | !FN_PUTS_OFF;
@@ -276,6 +288,7 @@ impl Tu {
         let ft = *self.t(fty);
         let ret = ft.base & !3;
         let rmt = self.t(ret).mt;
+        self.take_from_frame(t.bytes_of_variables as i64)?;
         self.expr_scope();
         let outer = self.f.scope;
         let (scope0, var0, label0) = (
@@ -393,6 +406,7 @@ impl Tu {
                 self.ir.vars[v + var0].same = 0;
             }
         }
+        self.f.flags |= t.f.flags & FN_STRICT;
         let c = Cloner {
             t,
             map,
@@ -426,8 +440,7 @@ impl Tu {
             self.stmt(S_SCOPE, 0, outer, 0);
             if rmt < AGG { self.var_node(result) } else { 0 }
         };
-        const PASSED_ON: u32 =
-            FN_LOOPS | FN_ASM | FN_NO_TIER | FN_PUTS_OFF | FN_STRICT | FN_MAY_NOT_END;
+        const PASSED_ON: u32 = FN_LOOPS | FN_ASM | FN_NO_TIER | FN_PUTS_OFF | FN_MAY_NOT_END;
         self.f.flags |= t.f.flags & PASSED_ON | FN_INLINED;
         self.f.folds = self.f.folds.wrapping_add(1);
         self.subst.truncate(map);
@@ -648,10 +661,12 @@ impl Tu {
                 let (a, b) = (self.clone_node(c, d.a), self.clone_node(c, d.b));
                 match d.op {
                     ADD..=UMULHI => self.bin_with(d.op, d.ty, d.x, a, b),
-                    CMP if d.x & C_NEG == 0 => self.cmp(d.x, a, b),
                     CMP => {
-                        let opposite = self.cmp(d.x ^ C_NEG, a, b);
-                        self.negate(opposite)
+                        let n = self.cmp(d.x & !C_NEG, a, b);
+                        if d.c != 0 && self.nd(n).op == CMP {
+                            self.ir.nodes[n].c = d.c;
+                        }
+                        if d.x & C_NEG == 0 { n } else { self.negate(n) }
                     }
                     ir::COMMA => self.comma(a, b),
                     COPY => self.copy(a, b, d.c as i64),
@@ -685,7 +700,13 @@ impl Tu {
                         self.ir.nodes[n].c = d.c;
                         n
                     }
-                    I2F..=F2F => self.convert(d.op, d.ty, a),
+                    I2F..=F2F | SQRT => {
+                        let n = self.convert(d.op, d.ty, a);
+                        if self.nd(n).op == d.op {
+                            self.ir.nodes[n].x = d.x;
+                        }
+                        n
+                    }
                     EXT => self.ext(d.x, a),
                     SEXT | ZEXT => self.widen(a, d.op == ZEXT),
                     TRUNC => self.trunc(a),

@@ -473,7 +473,7 @@ impl Finder<'_> {
         stores.take(200).any(|&v| {
             let mut store = f.as_neighbour(v);
             if let Some(all) = joined.iter().find(|it| it.old.contains(&v)) {
-                (store.offset, store.size) = (f.base_and_offset(all.new.a).1, size_of(all.new.x));
+                (store.offset, store.size) = (f.parts_of_address(all.new.a).1, size_of(all.new.x));
             }
             let is_first = self.survey.later(f, v, ahead_of) == Some(ahead_of);
             let turns = !is_first as i64..=step.map_or(0, |_| MOST_TURNS);

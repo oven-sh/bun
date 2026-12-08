@@ -92,7 +92,7 @@ impl Tu {
         let mut restricted = Vec::new();
         for i in (0..count).filter(|&i| values[i] == 0 && same_as[i].is_none()) {
             let operand = &it.operands[i];
-            let e = self.as_scalar(operand.e);
+            let e = operand.e;
             let ty = if operand.is_output {
                 e.ty
             } else {
@@ -215,7 +215,7 @@ impl Tu {
                 effects |= P_READS | (operand.is_output as u32 * P_WRITES);
                 self.address_of(operand.e)?.n
             } else {
-                let value = self.rv(self.as_scalar(operand.first.unwrap_or(operand.e)))?;
+                let value = self.rv(operand.first.unwrap_or(operand.e))?;
                 if value.k != E_RV {
                     self.args.truncate(base);
                     return Ok(false);
@@ -236,7 +236,7 @@ impl Tu {
         }
         self.eval(n);
         for (i, v) in results.into_iter().zip(variables) {
-            let to = self.as_scalar(it.operands[i].e);
+            let to = it.operands[i].e;
             let (n, mt) = (self.var_node(v), self.t(to.ty).mt);
             let n = self.same_bits(n, mt);
             let n = if mt < I32 { self.ext(mt, n) } else { n };

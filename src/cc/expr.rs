@@ -1,7 +1,7 @@
 use crate::abi::*;
 use crate::decl::Spec;
 use crate::features::WRAPS;
-use crate::float::{Literal, LongDouble};
+use crate::float::{Format, Literal, LongDouble};
 use crate::ir::{self, *};
 use crate::lex::{self, *};
 use crate::link::{G_CONSTANT, G_HOLDS_ADDRESSES, G_WEAK, area_near};
@@ -69,6 +69,24 @@ pub(crate) fn memx(n: u32, ty: Ty) -> Ex {
         bfo: 0,
         bfw: 0,
     }
+}
+/// With a sign or without.
+pub(crate) fn has_64_bits(v: i128) -> bool {
+    (i64::MIN as i128..=u64::MAX as i128).contains(&v)
+}
+/// The result is the same however numbers are rounded, and raises nothing.
+fn is_exact(op: u8, ty: u8, x: f64, y: f64) -> bool {
+    let is_product = |a: f64, b: f64, of_both: f64| {
+        let [a, b, of_both] = [a, b, of_both].map(|it| LongDouble::from_f64(Format::QUADRUPLE, it));
+        a.mul(b).to_bytes() == of_both.to_bytes()
+    };
+    let (v, is_exact) = match op {
+        ADD => (x + y, x + y - x == y && x + y - y == x && x != -y),
+        SUB => (x - y, x - y - x == -y && x - y + y == x && x != y),
+        MUL => (x * y, is_product(x, y, x * y)),
+        _ => (x / y, is_product(x / y, y, x)),
+    };
+    is_exact && v.is_finite() && y.is_finite() && (ty != F32 || v as f32 as f64 == v)
 }
 pub(crate) fn pair(n: u32, aux: u32, ty: Ty) -> Ex {
     Ex {
@@ -425,27 +443,51 @@ impl Tu {
         }
         self.fconst(ty, v)
     }
+    /// The rounding mode is not known, and the program may look at the exceptions.
+    #[inline(always)]
+    pub(crate) fn is_strict(&self) -> bool {
+        self.f.flags & FN_STRICT != 0 && !self.is_outside_of_code()
+    }
+    /// Where a constant is called for, numbers are rounded as at the start of the program.
+    pub(crate) fn without_strictness<T>(&mut self, read: impl FnOnce(&mut Tu) -> T) -> T {
+        let strict = self.f.flags & FN_STRICT;
+        self.f.flags &= !FN_STRICT;
+        let it = read(self);
+        self.f.flags |= strict;
+        it
+    }
     /// ARM64 has no instructions for `long double`.
     #[inline(always)]
-    fn call_to_compute(&mut self, ty: u8) -> u8 {
-        if ty == F80 && self.convention == Convention::Aapcs {
-            self.note_call()
-        } else {
-            0
+    pub(crate) fn effects_of_computing(&mut self, ty: u8) -> u8 {
+        if ty <= I64 {
+            return 0;
         }
+        let stays = self.is_strict() as u8 * (F_SIDE | F_VOL);
+        match ty == F80 && self.convention == Convention::Aapcs {
+            true => stays | self.note_call(),
+            false => stays,
+        }
+    }
+    fn may_fold_to_integer(&self, ty: u8, v: f64) -> bool {
+        !self.is_strict() || v.abs() < (1u64 << (MT_SIZE[ty as usize] * 8 - 1)) as f64
     }
     /// From or to a floating point number.
     pub(crate) fn convert(&mut self, op: u8, ty: u8, a: u32) -> u32 {
         if let Some(known) = self.known_long_double(a) {
-            return match (op, ty) {
-                (F2F, F32) => self.fconst(ty, known.to_f32() as f64),
-                (F2F, _) => self.fconst(ty, known.to_f64()),
-                _ => self.iconst(ty, known.to_integer() as i64),
+            let v = match ty {
+                F32 => known.to_f32() as f64,
+                _ => known.to_f64(),
             };
+            let back = LongDouble::from_f64(known.format(), v);
+            if op != F2F && self.may_fold_to_integer(ty, v) {
+                return self.iconst(ty, known.to_integer(64) as i64);
+            } else if op == F2F && (!self.is_strict() || back.to_bytes() == known.to_bytes()) {
+                return self.fconst(ty, v);
+            }
         }
-        let call = self.call_to_compute(ty.max(self.nd(a).ty));
+        let effects = self.effects_of_computing(ty.max(self.nd(a).ty));
         let n = self.un(op, ty, 0, a);
-        self.ir.nodes[n].fl |= call;
+        self.ir.nodes[n].fl |= effects;
         n
     }
     pub(crate) fn bin(&mut self, mut op: u8, ty: u8, mut a: u32, mut b: u32) -> u32 {
@@ -458,7 +500,11 @@ impl Tu {
             } else if matches!(op, ADD | MUL | AND | OR | XOR) {
                 std::mem::swap(&mut a, &mut b);
             }
-        } else if oa == FCONST && ob == FCONST && ty != F80 {
+        } else if oa == FCONST
+            && ob == FCONST
+            && ty != F80
+            && (!self.is_strict() || is_exact(op, ty, self.fval(a), self.fval(b)))
+        {
             return self.fold_float(op, ty, self.fval(a), self.fval(b));
         } else if op == SUB
             && oa == ob
@@ -528,6 +574,7 @@ impl Tu {
         let trap = if (DIV..=UMOD).contains(&op) && ty <= I64 {
             F_TRAP
         } else if ty == F80
+            && !self.is_strict()
             && let (Some(x), Some(y)) = (self.known_long_double(a), self.known_long_double(b))
         {
             return self.long_double(match op {
@@ -537,7 +584,7 @@ impl Tu {
                 _ => x.div(y),
             });
         } else {
-            self.call_to_compute(ty)
+            self.effects_of_computing(ty)
         };
         let fl = self.fl2(a, b) | trap;
         self.mk(op, ty, fl, 0, a, b, 0)
@@ -609,9 +656,14 @@ impl Tu {
             std::mem::swap(&mut a, &mut b);
             cc = SWAPPED[cc as usize];
         } else if x.op == FCONST && y.op == FCONST {
-            return self.fold_order(cc, self.fval(a).partial_cmp(&self.fval(b)));
+            let order = self.fval(a).partial_cmp(&self.fval(b));
+            if order.is_some() || !self.is_strict() {
+                return self.fold_order(cc, order);
+            }
         } else if x.ty == F80 {
-            if let (Some(p), Some(q)) = (self.known_long_double(a), self.known_long_double(b)) {
+            if let (Some(p), Some(q)) = (self.known_long_double(a), self.known_long_double(b))
+                && (p.compare(q).is_some() || !self.is_strict())
+            {
                 return self.fold_order(cc, p.compare(q));
             }
         } else if x.op == GADDR && y.op == GADDR && x.a == y.a {
@@ -621,13 +673,16 @@ impl Tu {
                 return if cc == C_NE { a } else { self.negate(a) };
             }
             if x.op == LADDR || (x.op == GADDR && !self.g.link.may_be_null(x.a)) {
+                // It may yet be declared weak.
+                let is_open = x.op == GADDR && x.a != 0 && !self.g.link.defines(x.a);
+                self.f.folds = self.f.folds.wrapping_add(is_open as u32);
                 return self.iconst(I32, cc as i64);
             }
         }
         if cc <= C_NE && x.ty == I64 && self.nd(b).op != CONST {
             self.f.flags |= FN_COMPARES_WORDS;
         }
-        let fl = self.fl2(a, b) | self.call_to_compute(x.ty);
+        let fl = self.fl2(a, b) | self.effects_of_computing(x.ty);
         self.mk(CMP, I32, fl, cc, a, b, 0)
     }
     /// Not zero exactly where `n` is zero.
@@ -639,7 +694,7 @@ impl Tu {
             } else {
                 d.x ^ 1
             };
-            return self.mk(CMP, I32, d.fl, cc, d.a, d.b, 0);
+            return self.mk(CMP, I32, d.fl, cc, d.a, d.b, d.c);
         }
         let z = self.iconst(d.ty, 0);
         self.cmp(C_EQ, n, z)
@@ -734,6 +789,7 @@ impl Tu {
     pub(crate) fn temp_agg(&mut self, ty: Ty) -> u32 {
         self.expr_scope();
         let t = *self.t(ty);
+        self.f.bytes_of_objects = self.f.bytes_of_objects.saturating_add(t.size.max(0));
         self.new_var(
             AGG,
             align_up(t.size.max(1) as u64, 8) as u32,
@@ -908,7 +964,9 @@ impl Tu {
             self.bin(if unsigned { ir::SHR } else { SAR }, vt, n, s)
         };
         if e.bfw <= 32 {
-            let to = if e.bfw == 32 && unsigned {
+            let to = if self.t(e.ty).mt < I32 {
+                e.ty & !3
+            } else if e.bfw == 32 && unsigned {
                 T_UINT
             } else {
                 T_INT
@@ -1159,7 +1217,7 @@ impl Tu {
             let z = self.iconst(self.nd(n).ty, 0);
             return Ok(self.cmp(C_NE, n, z));
         }
-        if e.k == E_PAIR {
+        if e.k == E_PAIR && tm < AGG {
             if tm >= F32 {
                 return self.wide_to_float(e, to);
             }
@@ -1175,7 +1233,9 @@ impl Tu {
         if tm <= I64 {
             let n = if fm >= F32 {
                 let big = tm == I64 || (tm == I32 && tu);
-                let r = if self.nd(n).op == FCONST {
+                let r = if self.nd(n).op == FCONST
+                    && self.may_fold_to_integer(if big { I64 } else { I32 }, self.fval(n))
+                {
                     let v = self.fval(n);
                     self.iconst(
                         if big { I64 } else { I32 },
@@ -1215,7 +1275,10 @@ impl Tu {
             return Ok(self.ext(tm, n));
         }
         if fm >= F32 {
-            if self.nd(n).op == FCONST {
+            let is_single = |v: f64| (v as f32 as f64).to_bits() == v.to_bits();
+            if self.nd(n).op == FCONST
+                && (tm != F32 || !self.is_strict() || is_single(self.fval(n)))
+            {
                 return Ok(self.fconst(tm, self.fval(n)));
             } else if self.nd(n).op == BITCAST && fm == F32 && self.is_const(self.nd(n).a) {
                 let not_a_number = f32::from_bits(self.nd(self.nd(n).a).b);
@@ -1226,17 +1289,17 @@ impl Tu {
         if self.is_const(n) {
             let v = self.nd(n).imm();
             let v = if fm == I32 && fu { v as u32 as i64 } else { v };
-            let huge = fu && v < 0;
-            if tm == F32 {
-                return Ok(self.fconst(tm, if huge { v as u64 as f32 } else { v as f32 } as f64));
+            let exact = if fu { v as u64 as i128 } else { v as i128 };
+            let near = match tm {
+                F32 => exact as f32 as f64,
+                _ => exact as f64,
+            };
+            if near as i128 == exact || (tm != F80 && !self.is_strict()) {
+                return Ok(self.fconst(tm, near));
             }
-            if tm == F64 || (v as f64 as i128 == v as i128 && !huge) {
-                return Ok(self.fconst(tm, if huge { v as u64 as f64 } else { v as f64 }));
-            }
-            if let Some(format) = self.g.options.target.long_double() {
-                let magnitude = if huge { v as u64 } else { v.unsigned_abs() };
-                let exact = LongDouble::from_integer(format, v < 0 && !huge, magnitude);
-                return Ok(self.long_double(exact));
+            if let (F80, Some(format)) = (tm, self.g.options.target.long_double()) {
+                let it = LongDouble::from_integer(format, exact < 0, exact.unsigned_abs() as u64);
+                return Ok(self.long_double(it));
             }
         }
         if fu && fm == I64 {
@@ -1262,19 +1325,19 @@ impl Tu {
             KI128 | KU128 => self.to_wide(e, to),
             KCOMPLEX => self.to_complex(e, to),
             KSTRUCT | KUNION => self.to_record(e, to, false),
-            _ => Ok(rvx(self.conv(e, to)?, to & !3)),
+            _ => Ok(rvx(self.conv(e, to)?, self.without_atomic(to))),
         }
     }
     extern "C" fn to_record(&mut self, e: Ex, to: Ty, is_asked_for: bool) -> Res<Ex> {
         let e = self.rv(e)?;
-        if self.compatible(e.ty & !3, to & !3) {
+        if self.hold_the_same(e.ty, to) {
             return Ok(e);
         }
         let t = *self.t(to);
         let is_transparent = t.fl & TF_TRANSPARENT != 0;
         for i in 0..t.n * (t.kind == KUNION && (is_asked_for || is_transparent)) as u32 {
             let m = self.members[t.first + i];
-            if self.compatible(m.ty & !3, e.ty & !3)
+            if self.hold_the_same(m.ty, e.ty)
                 || (is_transparent && (self.kind(e.ty) == KPTR || self.is_const(e.n)))
             {
                 let v = self.temp_agg(to);
@@ -1454,7 +1517,11 @@ impl Tu {
             } else {
                 [C_LT, C_GT, C_LE, C_GE, C_EQ, C_NE]
             }[(k - LT) as usize];
-            return Ok(rvx(self.cmp(cc, a, b), T_INT));
+            let n = self.cmp(cc, a, b);
+            if vt > I64 && k < EQ && self.nd(n).fl & F_VOL != 0 {
+                self.ir.nodes[n].c = SIGNALS;
+            }
+            return Ok(rvx(n, T_INT));
         }
         let op = match k {
             PLUS => ADD,
@@ -1599,7 +1666,7 @@ impl Tu {
                 if r.k != E_COND {
                     self.truth(r)?;
                 }
-                self.rewind(mark);
+                self.drop_code_since(mark);
                 return Ok(rvx(self.iconst(I32, is_or as i64), T_INT));
             }
             return Ok(if r.k == E_COND {
@@ -1651,6 +1718,15 @@ impl Tu {
             } else if self.is_null(a) {
                 b.ty
             } else {
+                let has_void = self.kind(p) == KVOID || self.kind(q) == KVOID;
+                let are_functions = self.kind(p) == KFUNC && self.kind(q) == KFUNC;
+                if !has_void && !are_functions && !self.compatible(p | 3, q | 3) {
+                    return Ok(self.t_voidp);
+                }
+                let qualifiers = match has_void && !self.g.options.is_c23 {
+                    true => (p | q) & 3,
+                    false => self.qualifiers_of_elements(p) | self.qualifiers_of_elements(q),
+                };
                 self.ptr_to(
                     if self.kind(q) == KVOID
                         || self.t(p).size < 0
@@ -1659,13 +1735,13 @@ impl Tu {
                         q
                     } else {
                         p
-                    } | (p | q) & 3,
+                    } | qualifiers,
                 )
             })
         } else if match (x, y) {
             (KPTR, _) => !self.is_int(b.ty),
             (_, KPTR) => !self.is_int(a.ty),
-            (KSTRUCT | KUNION, _) | (_, KSTRUCT | KUNION) => !self.compatible(a.ty | 3, b.ty | 3),
+            (KSTRUCT | KUNION, _) | (_, KSTRUCT | KUNION) => !self.hold_the_same(a.ty, b.ty),
             _ => false,
         } {
             self.invalid_operands("?:", a.ty, b.ty)
@@ -1710,13 +1786,13 @@ impl Tu {
                 let mark = self.mark();
                 let a = first.map_or_else(|| self.arm(|it| it.expr()), Ok)?;
                 if !yes {
-                    self.rewind(mark);
+                    self.drop_code_since(mark);
                 }
                 self.expect(COLON)?;
                 let mark = self.mark();
                 let b = self.arm(Self::conditional)?;
                 if yes {
-                    self.rewind(mark);
+                    self.drop_code_since(mark);
                 }
                 let ty = self.cond_type(a, b)?;
                 return self.cast(if yes { a } else { b }, ty);
@@ -1788,7 +1864,7 @@ impl Tu {
                 && fx.max(fy) < 0x20
                 && c.fl & (X_LIKELY | X_UNLIKELY) == 0
             {
-                self.rewind(mark);
+                self.drop_code_since(mark);
                 if !had_scope {
                     self.f.expr_scope = 0;
                 }
@@ -1840,6 +1916,9 @@ impl Tu {
             return Ok(l);
         }
         self.require_modifiable(l)?;
+        if l.k == E_RV && l.fl & X_TEMP != 0 {
+            l = self.object_for_literal(l);
+        }
         self.next()?;
         let slot = if l.k == E_MEM {
             self.hold(l.n)
@@ -2093,6 +2172,22 @@ impl Tu {
         }
         Ok(Ex { ty, ..e })
     }
+    /// Of a variable or a member.
+    fn declared_alignment(&mut self, e: Ex) -> Option<u32> {
+        match e.k {
+            _ if e.fl & X_NO_LVALUE != 0 => None,
+            E_VAR => Some(self.ir.vars[e.n].align),
+            E_MEM if e.bfo != 0 => Some(1 << (e.bfo - 1)),
+            E_MEM if e.aux != 0 => {
+                let s = self.syms[self.lookup(e.aux)];
+                match s.kind {
+                    SY_AGG => Some(self.ir.vars[s.v].align),
+                    _ => self.alignment_asked_for(s.v),
+                }
+            }
+            _ => None,
+        }
+    }
     /// The keyword has been read.
     extern "C" fn size_or_align(&mut self, keyword: u8) -> Res<Ex> {
         let is_size = keyword == K_SIZEOF;
@@ -2119,15 +2214,8 @@ impl Tu {
         } else {
             let e = self.unevaluated(keyword)?;
             ty = e.ty;
-            if !is_size && e.k == E_VAR {
-                return Ok(rvx(
-                    self.iconst(I64, self.ir.vars[e.n].align as i64),
-                    self.t_size,
-                ));
-            }
-            if !is_size && e.k == E_MEM && self.nd(e.n).op == GADDR && self.nd(e.n).imm() == 0 {
-                let a = self.g.link.syms[self.nd(e.n).a].align.max(self.t(ty).align);
-                return Ok(rvx(self.iconst(I64, a as i64), self.t_size));
+            if !is_size && let Some(align) = self.declared_alignment(e) {
+                return Ok(rvx(self.iconst(I64, align as i64), self.t_size));
             }
         }
         if self.is_incomplete(ty) && (is_size || self.kind(ty) != KARRAY) {
@@ -2261,7 +2349,7 @@ impl Tu {
                 self.next()?;
                 self.unary()
             }
-            ANDAND if self.depth != 0 => {
+            ANDAND if self.f.is_in_body => {
                 self.next()?;
                 let l = self.identifier()?;
                 let l = self.user_label(l)?;
@@ -2269,7 +2357,7 @@ impl Tu {
                 self.f.flags |= FN_LABELADDR;
                 self.f.nlabels += 1;
                 if self.in_static == 0 {
-                    self.f.flags |= FN_NO_TIER;
+                    self.f.flags |= FN_ONE_CODE;
                 }
                 Ok(rvx(self.mk(LABELADDR, I64, 0x10, 0, l, 0, 0), self.t_voidp))
             }
@@ -2352,7 +2440,7 @@ impl Tu {
             self.type_name()?
         } else {
             let c = self.assignment()?;
-            match c.k == E_MEM && self.is_record(c.ty) {
+            match c.k == E_MEM && (self.is_record(c.ty) || c.fl & X_BITFIELD != 0) {
                 true => self.without_atomic(c.ty),
                 false => self.rv(c)?.ty & !3,
             }
@@ -2583,7 +2671,10 @@ impl Tu {
                 aux: s.val as u32,
                 ..rvx(s.v, s.ty)
             }),
-            SY_AGG => Ok(memx(self.mk(LADDR, I64, 0, 0, s.v, 0, 0), s.ty)),
+            SY_AGG => Ok(Ex {
+                aux: id,
+                ..memx(self.mk(LADDR, I64, 0, 0, s.v, 0, 0), s.ty)
+            }),
             SY_GLOBAL => {
                 let mut g = if s.v != 0 { s.v } else { self.gsym_of(si) };
                 if s.fl & SF_INLINE_ONLY != 0
@@ -2602,7 +2693,10 @@ impl Tu {
             SY_ENUM => Ok(rvx(self.iconst(vt_of(self.t(s.ty).mt), s.val), s.ty)),
             SY_VLA => Ok(memx(self.var_node(s.v), s.ty)),
             SY_BUILTIN => self.builtin(id, s.v),
-            SY_TLS => Ok(self.thread_local(si)),
+            SY_TLS => Ok(Ex {
+                aux: id,
+                ..self.thread_local(si)
+            }),
             SY_REGISTER => Ok(self.global_register(s.v as u8, s.ty)),
             SY_VALUE => Ok(Self::value_named(&s)),
             _ => self.undeclared(name),
@@ -3114,19 +3208,22 @@ impl Tu {
         let target = self.gaddr(g, 0);
         self.emit_call(target, base, 0, ty, places.stack, places.fpr, 0, 0)
     }
+    /// What takes more than 64 bits comes to the highest number.
     pub(crate) fn const_int(&mut self) -> Res<i64> {
-        Ok(self.const_with_sign()? as i64)
+        let v = self.const_with_sign()?;
+        Ok(if has_64_bits(v) { v as i64 } else { i64::MAX })
     }
     pub(crate) fn const_with_sign(&mut self) -> Res<i128> {
-        let e = self.conditional()?;
+        let e = self.without_strictness(Self::conditional)?;
         let e = self.rv(e)?;
-        if !self.is_const(e.n) {
+        if !self.is_const(e.n) || (e.k == E_PAIR && !self.is_const(e.aux)) {
             return self.err("constant expression required");
         } else if !self.is_int(e.ty) {
             return self.err_about("integer required, not", e.ty);
         }
         let v = self.nd(e.n).imm();
         Ok(match (self.t(e.ty).mt, self.is_unsigned(e.ty)) {
+            _ if e.k == E_PAIR => (self.nd(e.aux).imm() as i128) << 64 | v as u64 as i128,
             (I32, true) => v as u32 as i128,
             (I64, true) => v as u64 as i128,
             _ => v as i128,

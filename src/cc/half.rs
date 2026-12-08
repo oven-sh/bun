@@ -50,10 +50,6 @@ impl Tu {
 
     fn half_from(&mut self, n: u32, is_brain: bool) -> Res<u32> {
         let d = *self.nd(n);
-        if d.op == FCONST {
-            let bits = half_from_double(self.fval(n), is_brain);
-            return Ok(self.iconst(I32, bits as i64));
-        }
         let description = match (self.g.options.target.arch, d.ty) {
             _ if is_brain => None,
             (Arch::X64, F32) if self.has(F16C, 0) => Some("=r vcvtps2ph $4,%1,%0"),
@@ -62,7 +58,10 @@ impl Tu {
             (Arch::Arm64, F64) => Some("=r fcvt %h0,%d1"),
             _ => None,
         };
-        if let Some(description) = description {
+        if d.op == FCONST && (description.is_none() || !self.is_strict()) {
+            let bits = half_from_double(self.fval(n), is_brain);
+            return Ok(self.iconst(I32, bits as i64));
+        } else if let Some(description) = description {
             let n = self.insn(F32, description, &[n]);
             return Ok(self.lane(n, U16, 0));
         }

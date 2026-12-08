@@ -131,7 +131,7 @@ C code on the stack:
   parse (/app/parse.c)
 ```
 
-Optimized code leaves gaps in the list. `BUN_FEATURE_FLAG_DISABLE_C_OPTIMIZER=1` turns the optimizer off, for `import`, `cc` and `bun build`. `__attribute__((optnone))` and `#pragma clang optimize off` do so for single functions.
+Functions that have been inlined, or whose last act was the call, are not in the list.
 
 ---
 
@@ -323,7 +323,6 @@ type Flags = string | string[];
 | `-fcommon`, `-fgnu89-inline`, `-fno-builtin`                            | What definitions and calls stand for |
 | `-fwrapv`, `-fno-strict-overflow`                                       | Signed integers wrap around          |
 | `-frounding-math`                                                       | The rounding mode may change         |
-| `-O0`                                                                   | Do not optimize                      |
 
 Other `-f`, `-W`, `-O`, `-g` and `-m` flags are accepted and ignored.
 

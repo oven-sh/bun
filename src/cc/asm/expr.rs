@@ -1,6 +1,7 @@
 use super::text::{Lower, Text};
 use super::{Assembler, Meaning, Res};
 use crate::target::System;
+use crate::types::Steps;
 use crate::util::lossy;
 
 /// What is wanted of a symbol other than its address.
@@ -220,30 +221,36 @@ impl Assembler {
     }
 
     pub(super) fn combine(&mut self, operator: Operator, a: Value, b: Value) -> Value {
-        self.try_to_combine(operator, a, b, 0)
+        self.try_to_combine(operator, [a, b], 0, &mut Steps::new())
             .unwrap_or_else(|| Value::of_symbol(self.nameless(Meaning::Computed(operator, a, b))))
     }
 
-    fn try_to_combine(&self, operator: Operator, a: Value, b: Value, level: u32) -> Option<Value> {
+    fn try_to_combine(
+        &self,
+        operator: Operator,
+        [a, b]: [Value; 2],
+        level: u32,
+        steps: &mut Steps,
+    ) -> Option<Value> {
         match (operator, a.known(), b.known()) {
             (_, Some(a), Some(b)) => Some(Value::of_number(compute(operator, a, b))),
-            (Add, ..) => Some(self.simplify(a.and(b)?, level)),
-            (Subtract, ..) => Some(self.simplify(a.and(b.negated())?, level)),
+            (Add, ..) => Some(self.simplify(a.and(b)?, level, steps)),
+            (Subtract, ..) => Some(self.simplify(a.and(b.negated())?, level, steps)),
             (Equal | NotEqual | Less | LessOrEqual | Greater | GreaterOrEqual, ..) => {
-                let distance = self.simplify(a.and(b.negated())?, level).known()?;
+                let distance = self.simplify(a.and(b.negated())?, level, steps).known()?;
                 Some(Value::of_number(compute(operator, distance, 0)))
             }
             _ => None,
         }
     }
 
-    fn meaning_of(&self, symbol: u32, level: u32) -> Option<Value> {
+    fn meaning_of(&self, symbol: u32, level: u32, steps: &mut Steps) -> Option<Value> {
         match self.symbols[symbol as usize].meaning {
-            _ if level == MOST_LEVELS => None,
-            Meaning::Equal(value) => Some(self.simplify(value, level + 1)),
+            _ if level == MOST_LEVELS || !steps.take() => None,
+            Meaning::Equal(value) => Some(self.simplify(value, level + 1, steps)),
             Meaning::Computed(operator, a, b) => {
-                let [a, b] = [a, b].map(|it| self.simplify(it, level + 1));
-                self.try_to_combine(operator, a, b, level + 1)
+                let both = [a, b].map(|it| self.simplify(it, level + 1, steps));
+                self.try_to_combine(operator, both, level + 1, steps)
             }
             _ => None,
         }
@@ -251,11 +258,11 @@ impl Assembler {
 
     /// By what is known so far.
     pub(super) fn resolve(&self, value: Value) -> Value {
-        self.simplify(value, 0)
+        self.simplify(value, 0, &mut Steps::new())
     }
 
-    fn simplify(&self, mut value: Value, level: u32) -> Value {
-        if let Some(it) = self.meaning_of(value.plus, level) {
+    fn simplify(&self, mut value: Value, level: u32, steps: &mut Steps) -> Value {
+        if let Some(it) = self.meaning_of(value.plus, level, steps) {
             let part = if it.part == Part::All {
                 value.part
             } else {
@@ -264,7 +271,7 @@ impl Assembler {
             let rest = Value { plus: 0, ..value };
             value = Value { part, ..it }.and(rest).unwrap_or(value);
         }
-        if let Some(it) = self.meaning_of(value.minus, level) {
+        if let Some(it) = self.meaning_of(value.minus, level, steps) {
             let rest = Value { minus: 0, ..value };
             value = rest.and(it.negated()).unwrap_or(value);
         }

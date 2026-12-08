@@ -25,7 +25,7 @@ impl Func {
     pub(super) fn can_be_inlined(&self, c: &Cfg) -> bool {
         const OBSTACLES: u32 = FN_VARARG | FN_ALLOCA | FN_LABELADDR | FN_ENTRY_POINT | FN_TWICE;
         let looks_into_frame = |&v: &V| {
-            self.at(v).op == LOAD && self.at(self.base_and_offset(self.at(v).a).0).op == FRAMEADDR
+            self.at(v).op == LOAD && self.at(self.parts_of_address(self.at(v).a).0).op == FRAMEADDR
         };
         let mut insts = c.order.iter().flat_map(|&b| &self.block(b).insts);
         self.flags & OBSTACLES == 0

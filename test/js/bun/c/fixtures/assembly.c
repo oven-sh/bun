@@ -223,6 +223,16 @@ __attribute__((naked, noinline)) static wide naked(wide a) { asm(EITHER("leaq 1(
 static int odd(void) asm("odd.name");
 __attribute__((noinline)) static int odd(void) { return 8; }
 
+APART wide bits_stay(float f, uint64_t u) {
+  uint32_t of_float; double of_integer; struct { int a, b; } s; char bytes[4] = { 1, 2, 3, 4 };
+  asm("" : "=r"(of_float) : "0"(f));
+  asm("" : "=r"(of_integer) : "0"(u));
+  asm("" : "=r"(s) : "0"(u));
+  asm("" : "+r"(bytes));
+  return of_float + of_integer + s.b + bytes[3];
+}
+APART int literals_as_outputs(int n) { asm("" : "+r"((int){ n++ }), "=m"((char[8]){ 0 }), "+r"((struct { wide a; }){ 1 }.a)); return n; }
+
 int main(void) {
   wide word = 4;
   struct bits s = { 1, 5 };
@@ -243,7 +253,7 @@ int main(void) {
       only_one_is_conditional(0), swapped(1, 2), by_way_of_macro(8, 2),
       at_file_scope(3, 4), local_label, to_static(), shared_macro(), within(), inner_label[0], naked(3), odd(),
       add_fifteen(1), by_macro(), calls_c(4), counts_to_ten(), included(), chooses(0), chooses(2),
-      table[0], table[1] == (wide)message, table[2], table[3],
+      table[0], table[1] == (wide)message, table[2], table[3], bits_stay(1.5f, 0x4010000000000000), literals_as_outputs(3),
     };
     if (i % 29) continue;
     for (size_t j = 0; j < sizeof all / sizeof *all; j++) printf("%lld%c", all[j], j % 10 == 9 ? '\n' : ' ');

@@ -23,9 +23,14 @@ WRAPS(h)
 __attribute__((weak, optimize("wrapv"))) WRAPS(weak)
 #undef static
 
+static volatile long long sink;
+static int takes_much_stack(int k) { unsigned char room[65536]; room[k] = k; sink = (long long)room; return room[k]; }
+__attribute__((optnone, noinline)) static int deep(int n) { return n ? deep(n - 1) + 1 : takes_much_stack(5); }
+__attribute__((noinline)) static int with_asm_goto(int n) { asm goto("" : : : : out); return n ? with_asm_goto(n - 1) + 1 : takes_much_stack(6); out: return 0; }
+
 static volatile int most = INT_MAX;
 int main(void) {
   int sum = 0;
   for (int i = 0; i < 30; i++) sum += a(most) + b(most) + c(most) + d(most) + e(most) + f(most) + g(most) + h(most) + weak(most);
-  printf("%d\n", sum);
+  printf("%d %d %d\n", sum, deep(2000), with_asm_goto(2000));
 }

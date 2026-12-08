@@ -122,6 +122,11 @@ impl Func {
     pub(super) fn base_and_offset(&self, v: V) -> (V, i64) {
         self.as_op(v, ADD).unwrap_or((v, 0))
     }
+    /// The same, with an offset that leaves room to compute with it.
+    pub(super) fn parts_of_address(&self, v: V) -> (V, i64) {
+        let parts = self.as_op(v, ADD);
+        (parts.filter(|it| it.1.unsigned_abs() >> 60 == 0)).unwrap_or((v, 0))
+    }
     fn is_only_use(&self, v: V) -> bool {
         self.uses[v] <= 1
     }

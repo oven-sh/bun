@@ -179,7 +179,6 @@ pub struct Options {
     pub(crate) prefers_archives: bool,
     pub(crate) short_enums: bool,
     pub(crate) short_wchar: bool,
-    pub never_optimizes: bool,
     /// Of functions that are not exported, in what is relocatable.
     pub leaves_out_names: bool,
     /// In place of the system's root, or of the SDK of macOS.
@@ -349,7 +348,7 @@ pub(crate) struct Generators {
 
 impl Global {
     pub(crate) fn optimizes_ahead(&self) -> bool {
-        !self.options.never_optimizes && !self.link.runs_here()
+        !self.link.runs_here()
     }
     pub(crate) fn generate(&mut self, ir: &mut Ir, f: &FnIr) {
         if self.optimizes_ahead() {
@@ -549,17 +548,13 @@ impl Compiler {
         }
         if let Some((context, first_call, counter_ran_out, optimizes_meanwhile)) = ways {
             g.lazy = g.bytes_read > MOST_BYTES_COMPILED_AT_ONCE && g.options.asked_for.is_empty();
-            g.tuning.counts = !g.options.never_optimizes;
+            g.tuning.counts = true;
             g.tuning.optimizes_after = g.options.optimizes_after;
             g.tuning.turns_per_node = if optimizes_meanwhile { 100 } else { 400 };
-            if g.lazy || g.tuning.counts {
-                g.link.indirect = true;
-                g.link.first_call = g.link.way_into_compiler(context, first_call);
-                g.link.counter_ran_out = g.link.way_into_compiler(context, counter_ran_out);
-            }
+            g.link.first_call = g.link.way_into_compiler(context, first_call);
+            g.link.counter_ran_out = g.link.way_into_compiler(context, counter_ran_out);
         } else {
             g.tuning = Tuning::WHEN_IT_RUNS_ELSEWHERE;
-            g.tuning.inline *= !g.options.never_optimizes as u32;
             g.lazy = g.optimizes_ahead();
             g.options.leaves_out_what_is_unused = true;
         }
@@ -754,7 +749,7 @@ impl Tu {
             roots.retain(|&f| l.defines(f));
             for f in roots {
                 l.want(f);
-                if l.indirect {
+                if l.runs_here() {
                     l.final_address(f);
                 }
             }

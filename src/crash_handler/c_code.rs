@@ -184,6 +184,6 @@ impl Frames {
                 write(b"\n");
             }
         });
-        write(b"\nTo rule out the optimizer and see every caller, compile it with BUN_FEATURE_FLAG_DISABLE_C_OPTIMIZER=1.\n\n");
+        write(b"\n");
     }
 }

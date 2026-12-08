@@ -1157,6 +1157,12 @@ describe("several files", () => {
       "extern _Thread_local int a[]; int f(void) { return a[99]; }",
       "_Thread_local int a[100] = { [99] = 1 };",
     ],
+    ["a variable that one takes for a function", "int g(void); int f(void) { return *(int *)g; }", "int g = 1;"],
+    [
+      "a function that one takes for a variable",
+      "extern char g; void *h(void); int f(void) { return &g == h(); }",
+      "void g(void) {} void *h(void) { return g; }",
+    ],
   ])("share %s", (_, a, b) => {
     expect(call({ "a.c": a, "b.c": b }, () => ({}))).toBe(1);
   });

@@ -151,8 +151,10 @@ impl Link {
         } else {
             28
         };
-        if is_branch && !(is_near && fits(target - at as i64, reach)) {
-            target = self.way_to_function(it.symbol) as i64 + it.addend;
+        if is_branch && !(is_near && fits(target.wrapping_sub(at as i64), reach)) {
+            target = it
+                .addend
+                .wrapping_add(self.way_to_function(it.symbol) as i64);
             area = CODE;
         } else if !is_near {
             let address = address.wrapping_add(it.addend as u64);
@@ -180,13 +182,17 @@ impl Link {
                 return fits(distance, 32);
             }
             Kind::Add32 | Kind::Subtract32 => {
-                let by = if kind == Kind::Add32 { target } else { -target };
-                let new = old32(self).wrapping_add(by as u32);
+                let new = match kind {
+                    Kind::Add32 => old32(self).wrapping_add(target as u32),
+                    _ => old32(self).wrapping_sub(target as u32),
+                };
                 self.write(at, &new.to_le_bytes());
             }
             Kind::Add64 | Kind::Subtract64 => {
-                let by = if kind == Kind::Add64 { target } else { -target };
-                let new = old64(self).wrapping_add(by as u64);
+                let new = match kind {
+                    Kind::Add64 => old64(self).wrapping_add(target as u64),
+                    _ => old64(self).wrapping_sub(target as u64),
+                };
                 self.write(at, &new.to_le_bytes());
             }
             Kind::Branch26 => {

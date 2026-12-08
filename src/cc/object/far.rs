@@ -123,7 +123,9 @@ impl Link {
             let code = self.read_array(start);
             let it = decode(&code)?;
             if start + it.len as u32 > at {
-                let is_displacement = start + it.operands_at as u32 + 1 == at;
+                let is_displacement = start + it.operands_at as u32 + 1 == at
+                    && it.operands_at + 5 <= it.len
+                    && code[it.operands_at] & 0xc7 == 5;
                 return is_displacement.then_some((start, code, it));
             }
             start += it.len as u32;
@@ -140,7 +142,8 @@ impl Link {
             return false;
         };
         let end = start + it.len as u32;
-        let word = self.word_with_address(far.symbol, far.addend + (end - far.at) as i64);
+        let word =
+            self.word_with_address(far.symbol, far.addend.wrapping_add((end - far.at) as i64));
         if it.plain_opcode == Some(0x8d) {
             self.write(far.at - 2, &[0x8b]);
             self.write(far.at, &word.wrapping_sub(end).to_le_bytes());

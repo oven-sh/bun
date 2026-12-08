@@ -437,8 +437,10 @@ impl Tu {
                     self.fconst(vt, self.fval(a).abs())
                 } else if let Some(known) = self.known_long_double(a) {
                     self.long_double(known.abs())
+                } else if k == L_FABS {
+                    self.un(FABS, vt, 0, a)
                 } else {
-                    self.un(if k == L_FABS { FABS } else { SQRT }, vt, 0, a)
+                    self.convert(SQRT, vt, a)
                 };
                 Some(rvx(r, T_FLOAT + (vt - F32) as u32 * 4))
             }
@@ -520,7 +522,7 @@ impl Tu {
         if args.iter().all(is_number) {
             let (x, last) = (self.fval(args[0]), self.fval(args[args.len() - 1]));
             let v = match (k, args.len()) {
-                (L_SQRT, 1) if x >= 0.0 => x.sqrt(),
+                (L_SQRT, 1) if x >= 0.0 && !self.is_strict() => x.sqrt(),
                 (L_FLOOR, 1) => x.floor(),
                 (L_CEIL, 1) => x.ceil(),
                 (L_TRUNC, 1) => x.trunc(),
@@ -607,8 +609,17 @@ impl Tu {
     pub(crate) extern "C" fn arg(&mut self) -> Res<Ex> {
         let e = self.assignment()?;
         let e = self.rv(e)?;
-        self.eat(lex::COMMA)?;
+        self.end_of_arg()?;
         Ok(e)
+    }
+    pub(crate) fn end_of_arg(&mut self) -> Res {
+        if self.tok.k() != RP {
+            self.expect(lex::COMMA)?;
+            if self.tok.k() == RP {
+                return self.err("expression expected");
+            }
+        }
+        Ok(())
     }
     pub(crate) extern "C" fn kept_arg(&mut self) -> Res<Ex> {
         let mut e = self.arg()?;
@@ -643,7 +654,7 @@ impl Tu {
         if !self.compatible(e.ty & !3, self.t_valist) {
             return self.err("va_list required");
         }
-        self.eat(lex::COMMA)?;
+        self.end_of_arg()?;
         Ok(self.address_of(e)?.n)
     }
     /// The strongest if it is not known.
@@ -683,6 +694,7 @@ impl Tu {
         let declared = self.type_of(r);
         let r = self.rv(r)?;
         let ty = if store {
+            self.pointer(r)?;
             self.t(r.ty).base & !3
         } else {
             declared & !3
@@ -784,7 +796,10 @@ impl Tu {
             return Ok(rvx(if to.mt < I32 { self.ext(to.mt, n) } else { n }, ty));
         }
         let room = self.address_of_temp(ty);
-        let s = self.assign(memx(room, self.without_atomic(e.ty)), e)?;
+        let s = match from.kind {
+            KARRAY => rvx(self.copy(room, e.n, from.size), T_VOID),
+            _ => self.assign(memx(room, self.without_atomic(e.ty)), e)?,
+        };
         self.discard(s)?;
         self.rv(Ex {
             fl: X_TEMP,
@@ -877,7 +892,10 @@ impl Tu {
             BIT_CAST => {
                 let ty = self.type_name()?;
                 self.expect(lex::COMMA)?;
-                let e = self.arg()?;
+                let e = match self.assignment()? {
+                    e if self.kind(e.ty) == KARRAY && e.k == E_MEM => e,
+                    e => self.rv(e)?,
+                };
                 self.bit_cast(e, ty & !3)
             }
             COMPLEX => {
@@ -977,7 +995,8 @@ impl Tu {
                 let a = self.type_name()?;
                 self.expect(lex::COMMA)?;
                 let c = self.type_name()?;
-                let yes = self.compatible(a & !3, c & !3);
+                let [a, c] = [a, c].map(|it| self.without_atomic(it) | 3);
+                let yes = self.compatible(a, c);
                 Ok(int(self, yes as i64))
             }
             CHOOSE => {
@@ -1183,8 +1202,22 @@ impl Tu {
             }
             SIGNBIT..=SIGNBITL => {
                 let e = self.arg()?;
-                let d = self.conv(e, T_DOUBLE)?;
-                let (bits, z) = (self.un(BITCAST, I64, 0, d), self.iconst(I64, 0));
+                let n = match self.is_float(e.ty) {
+                    true => e.n,
+                    false => self.conv(e, T_DOUBLE)?,
+                };
+                let bits = if let Some(known) = self.known_long_double(n) {
+                    self.iconst(I64, known.to_f64().to_bits() as i64)
+                } else if self.nd(n).ty == F80 {
+                    let room = self.address_of_temp(T_LDOUBLE);
+                    let (s, top) = (self.store(F80, room, n, false), self.add_off(room, 8));
+                    let is_x87 = self.g.options.target.arch == Arch::X64;
+                    let top = self.load(if is_x87 { I16 } else { I64 }, top, false);
+                    self.comma(s, top)
+                } else {
+                    self.raw_bits(n)
+                };
+                let z = self.iconst(self.nd(bits).ty, 0);
                 Ok(rvx(self.cmp(C_LT, bits, z), T_INT))
             }
             ISGREATER..=ISUNORDERED => {

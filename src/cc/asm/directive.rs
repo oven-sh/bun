@@ -275,7 +275,7 @@ impl Assembler {
         } else {
             number.max(1)
         };
-        match (bytes as u64).is_power_of_two() && bytes <= 1 << 21 {
+        match (bytes as u64).is_power_of_two() && bytes as u64 <= 1 << 21 {
             true => Ok(bytes as u32),
             false => Err("bad alignment".into()),
         }

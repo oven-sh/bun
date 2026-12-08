@@ -204,7 +204,8 @@ impl Selector<'_> {
                     stack.pop();
                     continue;
                 };
-                if !f.at(next).floats() || self.register_of[next as usize] != 0 {
+                let is_due = f.at(next).floats() || self.is_fused(next);
+                if !is_due || self.register_of[next as usize] != 0 {
                     continue;
                 } else if states[stands_for(self, next)] != OPEN {
                     stack.push((next, 0));

@@ -1,7 +1,7 @@
 use crate::abi::*;
 use crate::decl::*;
 use crate::expr::*;
-use crate::inline::{B_COLD, B_INLINE};
+use crate::inline::{B_COLD, B_HAS_WAITED, B_INLINE, B_WAITS};
 use crate::ir::*;
 use crate::lex::*;
 use crate::link::*;
@@ -19,11 +19,14 @@ pub(crate) struct FnState {
     pub(crate) expr_marker: u32,
     pub(crate) expr_calls: bool,
     pub(crate) template: bool,
+    pub(crate) is_in_body: bool,
     pub(crate) at_statement: bool,
     pub(crate) flags: u32,
     /// Of the processor.
     pub(crate) features: features::Features,
     pub(crate) nlabels: u32,
+    /// Of labels, in static objects.
+    pub(crate) pointers_to_tables: u32,
     pub(crate) name: u32,
     pub(crate) param_base: u32,
     pub(crate) label_base: u32,
@@ -56,6 +59,13 @@ pub(crate) struct FnState {
     /// How often what is no constant expression may have come to a constant, as by inlining.
     pub(crate) folds: u32,
 }
+/// Unsigned numbers of 128 bits have been moved to where they keep their order.
+#[derive(Copy, Clone)]
+pub(crate) struct Case {
+    lo: i128,
+    hi: i128,
+    label: u32,
+}
 const JUMPS_TO_ARRAY: &str = "jump into the scope of an array of variable length";
 /// Of an `S_NOP`, which is one again if the jump behind it is taken back.
 const WAS_LABEL: u8 = u8::MAX;
@@ -66,6 +76,8 @@ pub(crate) struct Mark {
     expr_scope: u32,
     expr_marker: u32,
     folds: u32,
+    vars: u32,
+    bytes_of_objects: i64,
 }
 #[derive(Copy, Clone)]
 pub(crate) struct Label {
@@ -109,6 +121,7 @@ pub(crate) struct Body {
     pub(crate) counter: u32,
     pub(crate) size: u32,
     pub(crate) homes: [u32; 2],
+    #[cfg(debug_assertions)]
     pub(crate) hash_of_variables: u32,
     pub(crate) labels: [u32; 2],
     pub(crate) exit: u32,
@@ -147,6 +160,7 @@ impl Body {
         counter: 0,
         size: 0,
         homes: [0; 2],
+        #[cfg(debug_assertions)]
         hash_of_variables: 0,
         labels: [0; 2],
         exit: 0,
@@ -182,10 +196,19 @@ impl Tu {
             expr_scope: self.f.expr_scope,
             expr_marker: self.f.expr_marker,
             folds: self.f.folds,
+            vars: self.ir.vars.n(),
+            bytes_of_objects: self.f.bytes_of_objects,
         }
     }
-    #[inline(always)]
+    /// Behind what is not evaluated, however the function is read.
     pub(crate) fn rewind(&mut self, m: Mark) {
+        self.drop_code_since(m);
+        self.f.bytes_of_objects = m.bytes_of_objects;
+        let unused = self.ir.vars.all_mut()[m.vars as usize..].iter_mut();
+        unused.filter(|it| it.mt == AGG).for_each(|it| it.size = 0);
+    }
+    #[inline(always)]
+    pub(crate) fn drop_code_since(&mut self, m: Mark) {
         self.truncate_statements(m.stmts);
         (self.f.scope, self.f.expr_scope, self.f.expr_marker) =
             (m.scope, m.expr_scope, m.expr_marker);
@@ -480,7 +503,7 @@ impl Tu {
         let outer = self.f.scope;
         let (mut scoped, mut local_labels) = (false, u32::MAX);
         let mut last = None;
-        self.depth += 1;
+        self.enter_scope()?;
         self.next()?;
         while self.tok.k() != RC {
             let k = self.tok.k();
@@ -614,7 +637,7 @@ impl Tu {
         })
     }
     pub(crate) extern "C" fn stmt_expr(&mut self) -> Res<Ex> {
-        if self.depth == 0 && self.builtins_being_read == 0 {
+        if !self.f.is_in_body && self.builtins_being_read == 0 {
             return self.err("statements outside of a function");
         }
         self.expr_scope();
@@ -655,7 +678,7 @@ impl Tu {
     #[inline(always)]
     fn in_scope(&mut self, read: fn(&mut Self) -> Res) -> Res {
         let syms = self.syms.n();
-        self.depth += 1;
+        self.enter_scope()?;
         read(self)?;
         self.depth -= 1;
         self.pop_syms(syms);
@@ -676,6 +699,10 @@ impl Tu {
         let s = self.stmt(S_LABEL, 1, top, entry);
         self.ir.stmts[s].c = if self.f.nested == 0 { self.f.loops } else { 0 };
         s
+    }
+    pub(crate) fn head_of_loop_in_expression(&mut self, top: u32) {
+        self.stmt(S_LABEL, 1, top, 0);
+        self.f.flags |= FN_LOOPS;
     }
     /// The test of a loop goes behind its body.
     fn tested_loop(&mut self, is_for: bool) -> Res {
@@ -738,16 +765,24 @@ impl Tu {
         self.next()?;
         self.expect(LP)?;
         let e = self.expr()?;
-        let mut e = self.promote(e)?;
+        let e = self.promote(e)?;
         if self.kind(e.ty) > KU128 {
             return self.err_about("integer required, not", e.ty);
         }
-        if e.k == E_PAIR {
-            e = self.cast(e, T_LLONG)?;
-        }
         self.expect(RP)?;
-        let slot = self.stmt(S_SWITCH, self.is_unsigned(e.ty) as u8, e.n, 0);
+        let (mut halves, mut slot) = ([0; 2], 0);
+        if e.k == E_PAIR {
+            halves = [e.n, e.aux].map(|half| {
+                let v = self.block_var(I64, 8, 8);
+                let n = self.set_var(v, half);
+                self.eval(n);
+                v
+            });
+        } else {
+            slot = self.stmt(S_SWITCH, self.is_unsigned(e.ty) as u8, e.n, 0);
+        }
         self.end_expr();
+        let body = self.ir.stmts.n();
         let f = self.f;
         let (base, end) = (self.cases.n(), self.label());
         (
@@ -774,46 +809,58 @@ impl Tu {
         self.f.switch_depth = f.switch_depth;
         // The labels of the cases are out of reach for jumps from elsewhere.
         self.f.nlabels -= self.cases.n() - base + (default != end) as u32;
-        let is_unsigned = self.is_unsigned(e.ty);
         let cases = self.cases.slice_mut(base, self.cases.n());
-        if is_unsigned {
-            cases.sort_unstable_by_key(|c| c[0] as u64)
-        } else {
-            cases.sort_unstable_by_key(|c| c[0])
-        }
-        if cases.array_windows().any(|[a, b]| {
-            if is_unsigned {
-                a[1] as u64 >= b[0] as u64
-            } else {
-                a[1] >= b[0]
-            }
-        }) {
+        cases.sort_unstable_by_key(|it| it.lo);
+        if cases.array_windows().any(|[a, b]| a.hi >= b.lo) {
             return self.err("duplicate case value");
         }
-        let at = self.ir.extra.add(cases.len() as u32);
-        for c in cases.iter() {
-            self.ir.extra.extend(&[
-                c[0] as u32,
-                (c[0] >> 32) as u32,
-                c[1] as u32,
-                (c[1] >> 32) as u32,
-                c[2] as u32,
-            ]);
+        if e.k == E_PAIR {
+            let held = self.hold_from(body);
+            self.try_cases_in_turn(halves, e.ty, base)?;
+            self.jmp(default);
+            self.release_from(held);
+            self.f.choice = [0; 3];
+        } else {
+            let at = self.ir.extra.add(cases.len() as u32);
+            for &Case { lo, hi, label } in cases.iter() {
+                let words = [lo, lo >> 32, hi, hi >> 32].map(|it| it as u32);
+                self.ir.extra.extend(&words);
+                self.ir.extra.push(label);
+            }
+            (self.ir.stmts[slot].b, self.ir.stmts[slot].c) = (at, default);
         }
         self.cases.truncate(base);
-        (self.ir.stmts[slot].b, self.ir.stmts[slot].c) = (at, default);
         self.place(end);
         Ok(())
     }
-    fn case_value(&mut self) -> Res<i64> {
-        let v = self.const_int()?;
+    /// For a number of 128 bits, whose halves are in the variables.
+    #[cold]
+    fn try_cases_in_turn(&mut self, halves: [u32; 2], ty: Ty, base: u32) -> Res {
+        let moved = if self.is_unsigned(ty) { i128::MIN } else { 0 };
+        for i in base..self.cases.n() {
+            let (Case { lo, hi, label }, next) = (self.cases[i], self.label());
+            for (k, bound, to) in [(LT, lo ^ moved, next), (LE, hi ^ moved, label)] {
+                let [low, high] = halves.map(|it| self.var_node(it));
+                let [x, y] = [bound, bound >> 64].map(|it| self.iconst(I64, it as i64));
+                let holds = self.wide_binop(k, pair(low, high, ty), pair(x, y, ty), ty)?;
+                self.jump_if(holds, true, to)?;
+                self.end_expr();
+            }
+            self.place(next);
+        }
+        Ok(())
+    }
+    /// As `Case` has it.
+    fn case_value(&mut self) -> Res<i128> {
+        let v = self.const_with_sign()?;
         let t = self.t(self.f.switch_ty);
-        Ok(if t.mt != I32 {
-            v
-        } else if t.fl & TF_UNSIGNED != 0 {
-            v as u32 as i64
-        } else {
-            v as i32 as i64
+        Ok(match (t.size, t.fl & TF_UNSIGNED != 0) {
+            (4, false) => v as i32 as i128,
+            (4, true) => v as u32 as i128,
+            (8, false) => v as i64 as i128,
+            (8, true) => v as u64 as i128,
+            (_, false) => v,
+            (_, true) => v ^ i128::MIN,
         })
     }
     fn returns_address_of_result(&self) -> bool {
@@ -1067,7 +1114,7 @@ impl Tu {
                 self.in_scope(Self::statement)?;
                 let dropped = known == Some(false) && nlabels == self.f.nlabels;
                 if dropped {
-                    self.rewind(mark);
+                    self.drop_code_since(mark);
                     self.place(other);
                 }
                 if self.eat(K_ELSE)? {
@@ -1079,7 +1126,7 @@ impl Tu {
                     }
                     self.in_scope(Self::statement)?;
                     if known == Some(true) && nlabels == self.f.nlabels {
-                        self.rewind(mark);
+                        self.drop_code_since(mark);
                     }
                     self.place(end);
                 } else if !dropped {
@@ -1177,14 +1224,8 @@ impl Tu {
                         lo
                     };
                     self.expect(COLON)?;
-                    if lo == hi
-                        || if self.is_unsigned(self.f.switch_ty) {
-                            (lo as u64) < hi as u64
-                        } else {
-                            lo < hi
-                        }
-                    {
-                        self.cases.push([lo, hi, l as i64]);
+                    if lo <= hi {
+                        self.cases.push(Case { lo, hi, label: l });
                     }
                     self.f.nlabels += 1;
                 }
@@ -1274,6 +1315,7 @@ impl Tu {
             0 => self.named_var(AGG, 0, 1),
             v => v,
         };
+        self.f.bytes_of_objects = self.f.bytes_of_objects.saturating_add(t.size);
         let d = &mut self.ir.vars[v];
         (d.size, d.align) = (align_up(t.size as u64, 8) as u32, t.align.max(8));
         d.fl |= V_ADDR;
@@ -1298,13 +1340,13 @@ impl Tu {
             self.f.flags |= ((self.f.features & features::UNOPTIMIZED != 0) as u32 * FN_NO_TIER)
                 | ((self.f.features & features::STRICT != 0) as u32 * FN_STRICT);
         }
-        self.f.name = self.syms[sym].ident;
+        (self.f.name, self.f.is_in_body) = (self.syms[sym].ident, true);
         self.f.ret = ft.base;
         if self.is_incomplete(ft.base) {
             return self.err_about("the function returns the incomplete type", ft.base);
         }
         let (syms, gotos) = (self.syms.n(), self.gotos.n());
-        self.depth += 1;
+        self.enter_scope()?;
         let base = self.args.n();
         let mut places = self.places();
         if ft.fl & TF_VARIADIC != 0 {
@@ -1454,6 +1496,7 @@ impl Tu {
             }
         }
         self.gotos.truncate(gotos);
+        self.take_from_frame(0)?;
         if self.ir.alias.n() > 4096 {
             self.ir.shorten_chains_of_labels();
         }
@@ -1471,6 +1514,12 @@ impl Tu {
                 }
             }
             if self.f.flags & FN_TOO_DEEP != 0 || !self.keeps_labels_in_tables() {
+                self.f.flags |= FN_ONE_CODE;
+            }
+            // Assembly may be what jumps there.
+            if self.f.flags & FN_ONE_CODE != 0
+                && !self.ir.stmts.all().iter().any(|it| it.op == S_IJMP)
+            {
                 self.f.flags |= FN_NO_TIER;
             }
         }
@@ -1646,13 +1695,23 @@ impl Tu {
             return self.err("an expression in this function is nested too deeply");
         }
         fir.func = g;
-        fir.flags |= self.g.options.never_optimizes as u32 * FN_FRAME;
-        self.g.link.syms[fir.func].fl |= G_DEFINED;
         self.g.bodies[body].size = self.ir.nodes.n() + self.ir.stmts.n();
         if self.g.tuning.counts && fir.flags & (FN_FRAME | FN_COMPARES_WORDS) != 0 {
             self.look_for_comparison_of_depths(&mut fir);
         }
-        if self.g.tuning.counts && fir.flags & (FN_LOOPS | FN_LABELADDR) != 0 {
+        if fir.flags & (FN_ONE_CODE | FN_NO_TIER | FN_TRY) == FN_ONE_CODE && self.g.tuning.counts {
+            let state = &mut self.g.bodies[body].state;
+            if body != 0 && *state & B_HAS_WAITED == 0 {
+                *state |= B_WAITS | B_HAS_WAITED;
+                self.g.link.labels.clear();
+                return Ok(());
+            }
+            fir.flags |= FN_NO_TIER;
+        }
+        self.g.link.syms[fir.func].fl |= G_DEFINED;
+        fir.flags |= (self.f.features & features::UNOPTIMIZED != 0) as u32 * FN_FRAME;
+        #[cfg(debug_assertions)]
+        {
             self.g.bodies[body].hash_of_variables = self.hash_of_variables();
         }
         let all = fir.flags & FN_INLINED != 0;
@@ -1751,7 +1810,7 @@ impl Tu {
             limits: (
                 replace(&mut self.mac_limit, b.macros),
                 replace(&mut self.hide0, b.syms),
-                replace(&mut self.hide_n, self.syms.n() - b.syms),
+                replace(&mut self.hide_n, self.syms.n().saturating_sub(b.syms)),
                 replace(&mut self.once_hidden, [b.once, self.once.n()]),
             ),
             file: (

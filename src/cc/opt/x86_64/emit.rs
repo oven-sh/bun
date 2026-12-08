@@ -125,7 +125,9 @@ impl Emitter<'_> {
         } else {
             15
         };
-        debug_assert!(opcode & BITS_256 == 0 || self.has_vex || self.f.flags & FN_256 != 0);
+        debug_assert!(
+            opcode & BITS_256 == 0 || self.has_vex || self.f.flags & (FN_256 | FN_512) != 0
+        );
         if opcode & BITS_512 != 0 {
             self.bytes(&[
                 0x62,
@@ -591,7 +593,7 @@ impl Emitter<'_> {
     }
     /// The condition, if the flags tell already.
     fn without_test(&mut self, d: &MInst, i: usize) -> Option<u8> {
-        let ((first, last), kind, of) = (self.what_is_tested(d, i), d.x & 3, d.of);
+        let ((first, last), kind, of) = (self.what_is_tested(d, i), d.x & 7, d.of);
         let is_for_zero =
             (kind == TEST && last == Ok(first)) || (kind == COMPARE && last == Err(0));
         match self.flags {
@@ -635,9 +637,9 @@ impl Emitter<'_> {
         if let Some(cc) = self.without_test(d, i) {
             return cc;
         }
-        let ((first, last), kind, of) = (self.what_is_tested(d, i), d.x & 3, d.of);
+        let ((first, last), kind, of) = (self.what_is_tested(d, i), d.x & 7, d.of);
         self.flags = Flags::Test(kind, of, first, last);
-        let start = self.here();
+        let (start, signals) = (self.here(), (kind == COMPARE_FLOATS_IN_ORDER) as u8);
         match (kind, first, last) {
             (COMPARE, _, Err(c)) => self.alu_number(7, of, first, c),
             (COMPARE, _, Ok(last)) => self.alu(7, of, first, last),
@@ -648,14 +650,16 @@ impl Emitter<'_> {
             (TEST, ..) => self.alu_number(7, of, first, 0),
             (TEST_BIT, _, Err(c)) => self.rm_number(wide(of) | E0F | 0xba, 4, first, c, 1),
             (TEST_BIT, _, Ok(Rm::Register(r))) => self.rm(wide(of) | E0F | 0xa3, r, first),
-            (_, Rm::Register(ST0), Ok(Rm::Register(r))) => self.bytes(&[0xdb, 0xe8 + (r - ST0)]),
+            (_, Rm::Register(ST0), Ok(Rm::Register(r))) => {
+                self.bytes(&[0xdb, 0xe8 + signals * 8 + (r - ST0)]);
+            }
             (_, Rm::Register(first @ ST0..), Ok(Rm::Register(r))) => {
                 self.push(first as Loc, 0);
-                self.bytes(&[0xdf, 0xe9 + (r - ST0)]);
+                self.bytes(&[0xdf, 0xe9 + signals * 8 + (r - ST0)]);
             }
             (_, Rm::Register(r), Ok(last)) => {
                 let prefix = if of == F64 { P66 } else { 0 };
-                self.rm(VECTOR | E0F | prefix | 0x2e, r, last);
+                self.rm(VECTOR | E0F | prefix | 0x2e | signals as i64, r, last);
             }
             _ => unreachable!(),
         }
@@ -1253,7 +1257,7 @@ impl Emitter<'_> {
             .first()
             .filter(|it| branch.form & TELLS_ALL != 0 && it.r < IN_SLOT)?
             .r;
-        let number = match (branch.x & 3, self.last(branch, 1)) {
+        let number = match (branch.x & 7, self.last(branch, 1)) {
             (TEST, Ok(Rm::Register(r))) if r as Loc == first => 0,
             (COMPARE, Err(c)) => {
                 if branch.of == I32 {

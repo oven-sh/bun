@@ -345,7 +345,7 @@ impl Func {
         };
         let fits = |v: V| {
             self.as_op(v, SHL)
-                .is_none_or(|it| 1 << it.1 == self.bytes_of(access.x))
+                .is_none_or(|it| it.1 == self.bytes_of(access.x).trailing_zeros() as i64)
         };
         let is_it = |&(base, index): &(V, V)| {
             (is_at_hand(base) || is_far) && !is_at_hand(index) && fits(index) && fits(base)

@@ -110,7 +110,7 @@ fn read_relocations(
             let index = symbol.checked_sub(1).sound()?;
             addend = addend.wrapping_sub(all.get(index).sound()?.address as i64);
             if matches!(kind, Distance32 | Branch32) {
-                addend = addend.wrapping_add((own.address + offset) as i64 + 4);
+                addend = addend.wrapping_add(own.address.wrapping_add(offset + 4) as i64);
             }
             symbol = first_for_sections + index;
         }

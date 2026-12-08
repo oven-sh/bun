@@ -238,16 +238,16 @@ impl LongDouble {
         };
         self.narrow(format) as u16 | self.top & 0x8000
     }
-    /// Towards zero, and no further from it than 64 bits go.
-    pub(crate) fn to_integer(self) -> i128 {
+    /// Towards zero, and no further from it than so many bits go.
+    pub(crate) fn to_integer(self, bits: u32) -> i128 {
         let Exact { mantissa, exponent } = self.exact();
         let magnitude = match exponent {
             ..0 => mantissa.unbounded_shr(exponent.unsigned_abs()),
-            _ => mantissa.saturating_mul(1 << exponent.min(64)),
+            _ => mantissa.saturating_mul(1 << exponent.min(127)),
         };
-        let magnitude = magnitude.min(u64::MAX as u128) as i128;
+        let magnitude = magnitude.min(u128::MAX >> (128 - bits)) as i128;
         if self.is_negative() {
-            -magnitude
+            magnitude.wrapping_neg()
         } else {
             magnitude
         }

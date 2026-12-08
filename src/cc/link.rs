@@ -1,8 +1,11 @@
+use crate::inline::B_WAITS;
 use crate::program::{Failed, Host, Memory, Res, Sink};
 use crate::target::{Arch, Target};
 use crate::unit::Tu;
 use crate::util::*;
 use crate::{arm64, asm, library, object, x64};
+use core::ops::Range;
+use std::collections::BTreeMap;
 
 pub(crate) const G_DEFINED: u16 = 1;
 pub(crate) const G_INIT: u16 = 2;
@@ -87,6 +90,10 @@ pub(crate) const CONSTANTS: usize = 1;
 /// Constants with addresses in them.
 pub(crate) const FIXED: usize = 2;
 pub(crate) const DATA: usize = 3;
+/// What is defined within the initializer of an object whose size is yet to be found out.
+pub(crate) const NESTED: usize = 4;
+/// Where that is put together if it has no size either.
+const ASIDE: usize = 5;
 pub(crate) const STUBS: usize = 6;
 pub(crate) const BSS: usize = 7;
 pub(crate) const SLOTS: usize = 8;
@@ -180,6 +187,25 @@ impl Default for Box<dyn Host> {
 
 pub(crate) type Noted = [u32; 3];
 
+/// Finds the addresses that have been noted by their places.
+#[derive(Default)]
+pub(crate) struct Notes {
+    part: Range<u32>,
+    looked_at: Noted,
+    /// The list, and the index in there.
+    by_place: BTreeMap<u32, (u8, u32)>,
+}
+
+impl Notes {
+    pub(crate) fn new(part: Range<u32>, since: Noted) -> Notes {
+        Notes {
+            part,
+            looked_at: since,
+            by_place: BTreeMap::new(),
+        }
+    }
+}
+
 /// A weak definition, which counts if there is no other.
 #[derive(Copy, Clone)]
 pub(crate) struct Provisional {
@@ -219,8 +245,9 @@ pub(crate) struct Link {
     /// Functions that are needed unless they are inlined.
     pub(crate) considered: Vec<u32>,
     pub(crate) stubbed: UVec<u32>,
+    /// By ascending symbol.
     thread_locals: Vec<[u32; 2]>,
-    thread_locals_with_size: usize,
+    thread_locals_without_size: Vec<[u32; 2]>,
     pub(crate) provisional: Vec<Provisional>,
     /// With the size and the alignment.
     pub(crate) common: Vec<(u32, u64, u32)>,
@@ -249,7 +276,6 @@ pub(crate) struct Link {
     missing_libraries: String,
     pub(crate) strbuf: Vec<u8>,
     spare: Vec<u8>,
-    pub(crate) indirect: bool,
     pub(crate) sealed: bool,
     pub(crate) imports: UVec<[u32; 2]>,
     pub(crate) first_call: u32,
@@ -323,7 +349,6 @@ impl Link {
             names: self.names.clone(),
             syms: self.syms.clone(),
             patterns: self.patterns.clone(),
-            indirect: self.indirect,
             ..Link::default()
         }
     }
@@ -582,25 +607,31 @@ impl Link {
     pub(crate) fn end_function(&mut self, end: usize) {
         self.bump(CODE, end as u64 - self.top[CODE] as u64, 1);
     }
-    /// The words that hold the number of a thread-local variable and its size.
+    /// The words that hold the number of a thread-local variable, its size and its alignment.
+    /// An alias has no alignment, and for a size the distance to those of what it stands for.
     pub(crate) fn description_of_thread_local(&mut self, g: u32) -> u32 {
-        if let Some(known) = self.thread_locals.iter().find(|known| known[0] == g) {
-            return known[1];
-        }
+        let at = match self.thread_locals.binary_search_by_key(&g, |it| it[0]) {
+            Ok(at) => return self.thread_locals[at][1],
+            Err(at) => at,
+        };
         let words = self.words_to_write(16);
-        self.thread_locals.push([g, words]);
+        self.thread_locals.insert(at, [g, words]);
+        self.thread_locals_without_size.push([g, words]);
         words
     }
     fn write_sizes_of_thread_locals(&mut self) {
-        for i in self.thread_locals_with_size..self.thread_locals.len() {
-            let [g, words] = self.thread_locals[i];
+        while let Some([g, words]) = self.thread_locals_without_size.pop() {
             if !self.defines(g) {
                 let name = lossy(self.name(g));
                 self.fail(format!("undefined thread-local variable \"{name}\""));
             }
-            self.store(words + 8, self.syms[self.aliased(g)].size as u64);
+            let (to, GSym { size, align, .. }) = (self.aliased(g), self.syms[g]);
+            let [size, align] = match to == g {
+                true => [size, align.max(1)],
+                false => [self.description_of_thread_local(to).wrapping_sub(words), 0],
+            };
+            self.store(words + 8, size as u64 | (align as u64) << 32);
         }
-        self.thread_locals_with_size = self.thread_locals.len();
     }
     pub(crate) fn name(&self, g: u32) -> &[u8] {
         &self.names[self.syms[g].name as usize..][..self.syms[g].len as usize]
@@ -667,7 +698,7 @@ impl Link {
     }
     #[inline(always)]
     pub(crate) fn bump(&mut self, area: usize, size: u64, align: u64) -> u32 {
-        let at = align_up(self.top[area] as u64, align);
+        let at = align_up(self.base + self.top[area] as u64, align) - self.base;
         if at.saturating_add(size) > self.end_of(area) {
             self.fail("the program is too large".into());
             return self.top[area] - 1;
@@ -744,7 +775,7 @@ impl Link {
     }
     pub(crate) fn place(&mut self, g: u32, size: u64, align: u64, depth: u32, holds: Holds) {
         let area = match holds {
-            _ if depth != 0 => DATA + depth.min(2) as usize,
+            _ if depth != 0 => NESTED,
             _ if self.runs_here() => [DATA, BSS][(size >= 4096) as usize],
             Holds::Zeros => BSS,
             Holds::ZerosSoFar if size >= 4096 => BSS,
@@ -753,16 +784,38 @@ impl Link {
             Holds::Constants => CONSTANTS,
             Holds::ConstantAddresses => FIXED,
         };
-        if depth >= 3 {
-            self.fail(
-                "unsupported: compound literals nested this deeply in a static initializer".into(),
-            );
-        }
+        self.place_in(area, g, size, align);
+    }
+    fn place_in(&mut self, area: usize, g: u32, size: u64, align: u64) -> u32 {
         let at = self.bump(area, size, align.max(1));
         let s = &mut self.syms[g];
         s.addr = self.base + at as u64;
         s.size = size as u32;
-        s.fl = s.fl & !G_WEAK | G_DEFINED;
+        s.fl = s.fl & !(G_WEAK | G_FUNC) | G_DEFINED;
+        at
+    }
+    pub(crate) fn place_aside(&mut self, g: u32) {
+        self.place_in(ASIDE, g, 0, 8);
+    }
+    /// An object is written up to there.
+    #[inline(always)]
+    pub(crate) fn note_end(&mut self, at: u32, size: i64) {
+        if (AREAS[ASIDE]..AREAS[ASIDE + 1]).contains(&at) {
+            self.top[ASIDE] = self.top[ASIDE].max(at + size as u32);
+        }
+    }
+    pub(crate) fn fetch_from_aside(&mut self, g: u32, size: u32, align: u64, notes: &mut Notes) {
+        let from = (self.syms[g].addr - self.base) as u32;
+        let to = self.place_in(NESTED, g, size.max(1) as u64, align);
+        self.syms[g].size = size;
+        if self.error.is_none() {
+            self.copy(from, to, size as usize);
+            for (place, note) in self.notes_in(from, size as usize, notes) {
+                *self.place_of_note(note) = place - from + to;
+            }
+        }
+        self.zero(from, size as usize);
+        self.top[ASIDE] = from;
     }
     /// False if an earlier definition has given it a place that does not do.
     pub(crate) fn place_unless_placed(
@@ -834,7 +887,7 @@ impl Link {
             return;
         }
         s.body = body;
-        s.fl &= !G_WEAK;
+        s.fl = s.fl & !G_WEAK | G_FUNC;
     }
     pub(crate) fn may_be_null(&self, g: u32) -> bool {
         self.syms[g].fl & G_WEAK != 0
@@ -894,8 +947,10 @@ impl Link {
         let s = self.syms[g];
         let known = s.addr != 0
             && s.fl & G_IMPORT == 0
-            && !(self.indirect && s.fl & G_FUNC != 0)
-            && (self.runs_here() || self.place_beside(g, addend).is_some());
+            && match self.runs_here() {
+                true => s.fl & G_FUNC == 0,
+                false => self.place_beside(g, addend).is_some(),
+            };
         let value = addend.wrapping_add(if known { s.addr as i64 } else { 0 });
         self.write(at, &value.to_le_bytes());
         if known {
@@ -916,45 +971,45 @@ impl Link {
         let labels = self.labels.all().iter().map(|it| (it[0], u32::MAX));
         (known.chain(pending).chain(labels)).find(|it| it.0 < at + size && at < it.0 + 8)
     }
-    pub(crate) fn replicate(&mut self, from: u32, to: u32, size: usize, since: Noted) {
+    fn place_of_note(&mut self, (list, index): (u8, u32)) -> &mut u32 {
+        match list {
+            0 => &mut self.absolute[index],
+            1 => &mut self.pending[index][0],
+            _ => &mut self.labels[index][0],
+        }
+    }
+    fn notes_in(&mut self, at: u32, size: usize, notes: &mut Notes) -> Vec<(u32, (u8, u32))> {
+        let looked_at = core::mem::replace(&mut notes.looked_at, self.noted());
+        for (list, (first, end)) in (0..).zip(looked_at.into_iter().zip(notes.looked_at)) {
+            for index in first..end {
+                let place = *self.place_of_note((list, index));
+                if notes.part.contains(&place) {
+                    notes.by_place.insert(place, (list, index));
+                }
+            }
+        }
+        let inside = notes.by_place.range(at..at + size as u32);
+        inside.map(|(&place, &note)| (place, note)).collect()
+    }
+    pub(crate) fn replicate(&mut self, from: u32, to: u32, size: usize, notes: &mut Notes) {
         self.copy(from, to, size);
-        let moved = |at: u32| Some(at.wrapping_sub(from)).filter(|&x| (x as usize) < size);
-        for i in since[0]..self.absolute.n() {
-            if let Some(x) = moved(self.absolute[i]) {
-                self.absolute.push(to + x);
-            }
-        }
-        for i in since[1]..self.pending.n() {
-            let [at, g] = self.pending[i];
-            if let Some(x) = moved(at) {
-                self.pending.push([to + x, g]);
-            }
-        }
-        for i in since[2]..self.labels.n() {
-            let [at, label, other] = self.labels[i];
-            if let Some(x) = moved(at) {
-                self.labels.push([to + x, label, other]);
+        for (place, (list, index)) in self.notes_in(from, size, notes) {
+            let at = place - from + to;
+            match list {
+                0 => self.absolute.push(at),
+                1 => self.pending.push([at, self.pending[index][1]]),
+                _ => {
+                    let [_, label, other] = self.labels[index];
+                    self.labels.push([at, label, other]);
+                }
             }
         }
     }
-    pub(crate) fn clear(&mut self, at: u32, size: usize, since: Noted) {
+    pub(crate) fn clear(&mut self, at: u32, size: usize, notes: &mut Notes) {
         self.zero(at, size);
-        let [absolute, pending, labels] = since.map(|n| n as usize);
-        let places = (self.absolute.all_mut()[absolute..].iter_mut())
-            .chain(
-                self.pending.all_mut()[pending..]
-                    .iter_mut()
-                    .map(|it| &mut it[0]),
-            )
-            .chain(
-                self.labels.all_mut()[labels..]
-                    .iter_mut()
-                    .map(|it| &mut it[0]),
-            );
-        for place in places {
-            if (place.wrapping_sub(at) as usize) < size {
-                *place = UNUSED;
-            }
+        for (place, note) in self.notes_in(at, size, notes) {
+            notes.by_place.remove(&place);
+            *self.place_of_note(note) = UNUSED;
         }
     }
     fn ask_host_for(&self, g: u32) -> u64 {
@@ -1002,7 +1057,7 @@ impl Link {
     pub(crate) fn final_address(&mut self, g: u32) -> u64 {
         let g = self.aliased(g);
         let s = self.syms[g];
-        if self.indirect
+        if self.runs_here()
             && s.fl & (G_FUNC | G_OF_OBJECT) == G_FUNC
             && (s.body != 0 || s.fl & G_DEFINED != 0)
         {
@@ -1116,45 +1171,45 @@ impl Tu {
     }
     pub(crate) fn compile_if_skipped(&mut self, g: u32) -> Res {
         let s = self.g.link.syms[g];
-        if s.body != 0 && s.fl & G_DEFINED == 0 {
-            self.turn_into(self.g.bodies[s.body].tu);
+        let b = self.g.bodies[s.body];
+        if s.body != 0 && s.fl & G_DEFINED == 0 && b.state & B_WAITS == 0 {
+            self.turn_into(b.tu);
             self.compile_late(g)?;
+        }
+        Ok(())
+    }
+    fn compile_for_call(&mut self, g: u32) -> Res {
+        self.compile_if_skipped(g)?;
+        let state = &mut self.g.bodies[self.g.link.syms[g].body].state;
+        if *state & B_WAITS != 0 {
+            *state &= !B_WAITS;
+            self.optimize_ahead_of_first_call(g)?;
+            self.compile_if_skipped(g)?;
         }
         Ok(())
     }
     /// Makes the slot of a function lead to its code.
     pub(crate) fn settle(&mut self, g: u32) -> Res<u64> {
         let to = self.g.link.aliased(g);
-        self.compile_if_skipped(to)?;
+        self.compile_for_call(to)?;
         let l = &mut self.g.link;
         if l.syms[to].addr == 0 {
             l.import(to);
         }
         self.finish_linking()?;
         let to = self.g.link.aliased(to);
-        self.compile_if_skipped(to)?;
+        self.compile_for_call(to)?;
         self.finish_linking()?;
         let a = self.g.link.syms[to].addr;
         self.g.link.publish(g, a);
         Ok(a)
     }
     pub(crate) fn compile_what_is_used(&mut self) -> Res {
-        let mut i = 0;
         if self.g.optimizes_ahead() {
             return self.optimize_what_is_used();
-        } else if !self.g.link.indirect {
-            while i < self.g.link.wanted.n() {
-                let g = self.g.link.wanted[i];
-                self.compile_if_skipped(g)?;
-                // A member of an archive may want more.
-                if self.g.link.objects.may_define_more() {
-                    self.g.link.final_address(g);
-                }
-                i += 1;
-            }
-            return Ok(());
         }
         self.finish_linking()?;
+        let mut i = 0;
         while i < self.g.link.stubbed.n() {
             self.settle(self.g.link.stubbed[i])?;
             i += 1;

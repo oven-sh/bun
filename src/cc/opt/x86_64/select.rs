@@ -113,20 +113,20 @@ fn scaled(s: &S<'_>, v: V) -> Option<(V, u8)> {
     (s.marks[v as usize] & IS_COMPUTED == 0).then_some((index, by as u8))
 }
 fn without_registers(s: &S<'_>, v: V, offset: i64) -> Option<Address> {
-    const NEAR: i64 = 1 << 18;
+    const NEAR: u64 = 1 << 18;
     let d = s.f.at(v);
     let at = match d.op {
         SLOT => return s.f.address_in_slot(d.a, offset),
         OUT => AT_ARGUMENTS,
         FRAMEADDR if d.x == ESTABLISHER_FRAME => return Some(Address::at(AT_ARGUMENTS, 1, 0)),
         FRAMEADDR => AT_FRAME,
-        GADDR if d.x & THROUGH_WORD == 0 && offset.abs() < NEAR => {
-            let offset = i32::try_from(offset + d.imm()).ok()?;
+        GADDR if d.x & THROUGH_WORD == 0 && offset.unsigned_abs() < NEAR => {
+            let offset = i32::try_from(offset.wrapping_add(d.imm())).ok()?;
             return Some(Address::at(AT_SYMBOL, d.a, offset));
         }
         _ => return None,
     };
-    (offset.abs() < 1 << 30).then(|| Address::at(at, d.a, offset as i32))
+    (offset.unsigned_abs() < 1 << 30).then(|| Address::at(at, d.a, offset as i32))
 }
 fn sum(s: &S<'_>, mut base: V, mut index: V, offset: i64) -> Place {
     let is_on_stack = |v: V| matches!(s.f.at(v).op, SLOT | OUT | FRAMEADDR);
@@ -146,7 +146,7 @@ fn sum(s: &S<'_>, mut base: V, mut index: V, offset: i64) -> Place {
     }
 }
 fn place_of(s: &S<'_>, address: V, b: B) -> Place {
-    let (mut v, mut offset) = s.f.base_and_offset(address);
+    let (mut v, mut offset) = s.f.parts_of_address(address);
     if offset as i32 as i64 != offset {
         (v, offset) = (address, 0);
     }
@@ -329,7 +329,7 @@ fn test_of_floats(s: &S<'_>, d: &Inst, b: B) -> Test {
     };
     let first = Last::Register(x);
     Test {
-        kind: COMPARE_FLOATS,
+        kind: COMPARE_FLOATS + d.c as u8,
         cc,
         of: s.f.ty(x),
         first,
@@ -1695,7 +1695,7 @@ impl Select for X64 {
         let mut writes = vec![0; insts.len() + 1];
         for (i, &v) in insts.iter().enumerate() {
             let d = f.at(v);
-            let is_argument = d.op == STORE && f.at(f.base_and_offset(d.a).0).op == OUT;
+            let is_argument = d.op == STORE && f.at(f.parts_of_address(d.a).0).op == OUT;
             writes[i + 1] = writes[i] + !(f.is_removable(v) || is_argument) as u32;
         }
         for (&v, at) in insts.iter().zip(1..writes.len()).rev() {

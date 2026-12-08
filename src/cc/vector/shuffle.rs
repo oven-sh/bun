@@ -470,7 +470,7 @@ impl Tu {
             if indices[indices.len() - 1] >= t.len + self.t(b.ty).len {
                 return self.err("there is no such element");
             }
-            self.eat(lex::COMMA)?;
+            self.end_of_arg()?;
         }
         let (x, y) = (*self.nd(a.n), *self.nd(b.n));
         if self.is_simple(a.n) && (x.op, x.a, x.b, x.c) == (y.op, y.a, y.b, y.c) {

@@ -1056,7 +1056,7 @@ impl Assembler {
                 if (section, gaps) == (here.section, here.gaps) =>
             {
                 self.distance_from(here, to)
-                    .map(|it| fits_signed(it - 2, 1))
+                    .map(|it| fits_signed(it.saturating_sub(2), 1))
             }
             _ => None,
         };

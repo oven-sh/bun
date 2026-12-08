@@ -90,10 +90,14 @@ static u64 addresses(void) {
 static const double narrowed[] = { 0.1L, 1e400L, 0x1.fffffffffffff8p0L, 0x1p-1075L, 0x1.8p-1075L, 0x.8p1, 0x1.00000000000008000001p0, 4.9e-324, 1. };
 static const float narrowest[] = { 0.1L, 0x1.000001p0L, 0x1.000003p0f, 16777217.0000000001f, 1e-46f, .5e1f };
 
+NOINLINE static u64 at_the_sum(u64 a, u64 b, u64 x) { u64 sum = a + b; return ((u64 *)sum)[1] + x + (sum < a); }
+NOINLINE static u64 at_the_difference(u64 a, u64 b, u64 x) { u64 rest = a - b; return x - *(u64 *)rest - (a < b); }
+static u64 carry_and_address(void) { static u64 m[3] = { 5, 6, 7 }; return at_the_sum((u64)m, 8, 1) * 10000 + at_the_sum((u64)m + 16, -8, 1) * 100 + at_the_difference((u64)m + 8, 8, 50); }
+
 int main(void) {
   for (int i = 0; i < sizeof narrowed / sizeof *narrowed; i++) printf("%.17g ", narrowed[i]);
   for (int i = 0; i < sizeof narrowest / sizeof *narrowest; i++) printf("%.9g ", narrowest[i]);
   puts("");
-  REPEAT(conversions); REPEAT(division); REPEAT(shifts_and_bits); REPEAT(comparisons); REPEAT(wide); REPEAT(addresses);
+  REPEAT(conversions); REPEAT(division); REPEAT(shifts_and_bits); REPEAT(comparisons); REPEAT(wide); REPEAT(addresses); REPEAT(carry_and_address);
   printf("%d %u %ld %a %d %d\n", '\377' == (char)-1 && ('\377' < 0) == (CHAR_MIN < 0), 017u + 0x1fu + 0b11u, -9223372036854775807L - 1, 0x1.8p1, (int)sizeof(1 ? 'a' : 1L), CHAR_BIT);
 }

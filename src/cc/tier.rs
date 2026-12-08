@@ -136,6 +136,7 @@ pub(crate) struct State {
     taken: usize,
     handed_in: usize,
     pub(crate) is_optimizing: bool,
+    pub(crate) is_ahead_of_first_call: bool,
     has_optimized: bool,
     depths: Depths,
     kept: opt::Kept,
@@ -168,7 +169,7 @@ impl Link {
     fn aim_call(&mut self, d: &mut Node, caller: u32) {
         d.a = self.aliased(d.a);
         self.consider(d.a);
-        if !self.indirect && self.defines(d.a) {
+        if !self.runs_here() && self.defines(d.a) {
         } else if d.a != caller && self.syms[d.a].fl & G_OPTIMIZED == 0 {
             d.x |= THROUGH_WORD;
         }
@@ -178,7 +179,7 @@ impl Link {
         let s = self.syms[d.a];
         if !self.defines(d.a) && !(self.runs_here() && s.fl & G_IMPORT != 0) {
             d.x = THROUGH_WORD;
-        } else if !self.indirect {
+        } else if !self.runs_here() {
             self.consider(d.a);
         } else {
             self.consider(d.a);
@@ -192,7 +193,7 @@ impl Link {
     /// The symbol and the addend for a relocation. `last` has the latest word with an address.
     fn target_of(&mut self, it: &Reference, literals: &[u32], last: &mut [u32; 2]) -> (u32, i64) {
         let g = it.symbol;
-        let place = match (it.target, self.indirect) {
+        let place = match (it.target, self.runs_here()) {
             (T_LITERAL, _) => literals[g as usize],
             (T_SYMBOL | T_CODE, false) => {
                 self.want(g);
@@ -347,6 +348,7 @@ impl Tu {
         }
         frame || (variable && !is_used)
     }
+    #[cfg(debug_assertions)]
     pub(crate) fn hash_of_variables(&self) -> u32 {
         let named = self.named.slice(self.named_base, self.named.n()).iter();
         named.fold(self.user_labels.n(), |all, &v| {
@@ -419,11 +421,9 @@ impl Tu {
         place: u32,
     ) -> Option<(u32, Vec<(u32, u32, i32)>)> {
         let b = self.g.bodies[body];
-        let reads_the_same = b.hash_of_variables == self.hash_of_variables();
-        debug_assert!(reads_the_same);
-        let head = if !reads_the_same {
-            return None;
-        } else if place == DISPATCH {
+        #[cfg(debug_assertions)]
+        assert_eq!(b.hash_of_variables, self.hash_of_variables());
+        let head = if place == DISPATCH {
             0
         } else {
             self.ir
@@ -683,8 +683,9 @@ impl Tu {
                 let s = &mut self.g.link.syms[g];
                 s.fl &= !G_CONSIDERED;
                 // What has never run may have errors, which are not to end the program.
-                if s.fl & G_DEFINED == 0
-                    || self.g.bodies[s.body].size > most
+                let b = &self.g.bodies[s.body];
+                if (s.fl & G_DEFINED == 0 && !self.g.tier.is_ahead_of_first_call)
+                    || (if b.size != 0 { b.size } else { b.bytes / 4 }) > most
                     || self.g.tier.kept.has(g)
                     || jobs.iter().any(|it| it.input.header.func == g)
                 {
@@ -697,6 +698,29 @@ impl Tu {
             }
         }
         Ok(())
+    }
+    /// The function remains without code if it cannot be done.
+    pub(crate) fn optimize_ahead_of_first_call(&mut self, g: u32) -> Res {
+        self.g.tier.is_ahead_of_first_call = true;
+        let mut jobs = Vec::from_iter(self.read_to_optimize(g, 0)?);
+        if let [job] = &mut jobs[..] {
+            job.input.is_root = true;
+            self.read_callees(&mut jobs)?;
+        }
+        self.g.tier.is_ahead_of_first_call = false;
+        let library = self.library();
+        self.finish_linking()?;
+        let inputs: Vec<&Input> = jobs.iter().map(|it| &it.input).collect();
+        let (l, kept) = (&mut self.g.link, &mut self.g.tier.kept);
+        let outcomes = opt::compile_all(&inputs, l, kept, &library, false);
+        if let Some((job, Outcome::Code(code))) = jobs.into_iter().zip(outcomes).next() {
+            let start = l.base + l.place_code(job, &code) as u64;
+            l.syms[g].addr = start;
+            l.syms[g].fl |= G_DEFINED | G_OPTIMIZED;
+            let file = self.g.bodies[l.syms[g].body].file;
+            self.g.generated.push((start, g, file));
+        }
+        self.check_linking()
     }
     pub(crate) fn take_work(&mut self) -> Res<Option<Work>> {
         let (mut jobs, mut nodes) = (Vec::new(), 0);

@@ -248,8 +248,13 @@ NOINLINE static uint32_tx4 under_pressure(const uint32_tx4 *in, int turns) {
   return last;
 }
 
+#define ODD(t, n) typedef t t##n __attribute__((ext_vector_type(n))); \
+  static unsigned odd_##t##n(void) { t##n a, b; unsigned h = 0; for (int i = 0; i < n; i++) a[i] = 9 + i * 3 % 11, b[i] = 1 + i % 5; a = a / b + a % b; for (int i = 0; i < n; i++) h = h * 31 + a[i]; return h; }
+ODD(char, 17) ODD(short, 9) ODD(int, 5) ODD(int, 11) ODD(unsigned, 7)
+
 int main(void) {
   operators();
+  for (int i = 0; i < 30; i++) if (odd_char17() + odd_short9() + odd_int5() + odd_int11() + odd_unsigned7() != 221939788u) mistakes++;
   printf("mistakes %d\n", mistakes);
   uint8_tx16 a, b;
   for (int i = 0; i < 16; i++) a[i] = i, b[i] = i + 16;

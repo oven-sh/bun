@@ -125,8 +125,7 @@ impl Options {
                     for_linker.extend(words(&spaced.collect::<Vec<_>>()));
                 }
                 [b'-', b'm', flag @ ..] => self.take_flag_for_machine(flag),
-                [b'-', b'O', level @ ..] => self.never_optimizes = level == b"0",
-                [b'-', b'W' | b'g', ..] | [b'-', b'b', b't', ..] => {}
+                [b'-', b'O' | b'W' | b'g', ..] | [b'-', b'b', b't', ..] => {}
                 [b'-', b'I', it @ ..] => self.include_dirs.push(value(it)?),
                 [b'-', b'F', it @ ..] => self.framework_dirs.push(value(it)?),
                 [b'-', b'L', it @ ..] => self.library_dirs.push(value(it)?),

@@ -854,8 +854,11 @@ impl Tu {
         let has_volatile = (first..first + n).any(|i| self.has_volatile_parts(self.members[i].ty));
         let has_const = (self.members.slice(first, first + n).iter())
             .any(|it| self.has_constant_parts(it.ty & !((it.name == 0) as u32 * Q_CONST)));
+        let has_pointers = (first..first + n).any(|i| self.may_hold_address(self.members[i].ty));
         let t = self.tm(ty);
-        t.fl |= (has_volatile as u8 * TF_HAS_VOLATILE) | (has_const as u8 * TF_HAS_CONST);
+        t.fl |= (has_volatile as u8 * TF_HAS_VOLATILE)
+            | (has_const as u8 * TF_HAS_CONST)
+            | (has_pointers as u8 * TF_HAS_POINTERS);
         t.size = size as i64;
         t.align = layout.align as u32;
         t.align_of_members = layout.align_of_members.min(16) as u8;
@@ -898,7 +901,7 @@ impl Tu {
                 if bit / 8 + bytes > u32::MAX as u64 {
                     return self.err("type is too large");
                 }
-                m.off = (bit / 8) as u32;
+                (m.off, m.bfo) = ((bit / 8) as u32, a.trailing_zeros() as u8 + 1);
                 bit += bytes * 8;
                 align = align.max(a);
             } else {
@@ -1000,7 +1003,11 @@ impl Tu {
             if size > u32::MAX as u64 {
                 return self.err("type is too large");
             }
-            (m.off, m.bfo) = ((bit / 8) as u32, (bit % 8) as u8);
+            m.off = (bit / 8) as u32;
+            m.bfo = match m.is_bf {
+                true => (bit % 8) as u8,
+                false => a.trailing_zeros() as u8 + 1,
+            };
             self.members.push(m);
             self.member_names.push(m.name);
         }
@@ -1101,7 +1108,7 @@ impl Tu {
             if are_int && fixed.is_none() {
                 v = v as i32 as i128;
             }
-            if fixed.is_some_and(|it| !self.holds(it, v)) {
+            if !has_64_bits(v) || fixed.is_some_and(|it| !self.holds(it, v)) {
                 return self.err("the value does not fit the type of the enumeration");
             }
             let is_same = |it: Sym| (it.kind, it.v, it.val) == (SY_ENUM, ty, v as i64);
@@ -1268,7 +1275,7 @@ impl Tu {
                     if matches!(self.kind(ty), KARRAY | KVLA | KFUNC) {
                         return self.err_about("a function cannot return", ty);
                     }
-                    self.tm(f).base = ty;
+                    self.tm(f).base = self.without_atomic(ty) | ty & 3;
                     f
                 }
             };
@@ -1339,8 +1346,14 @@ impl Tu {
                     let n = self.conv(e, T_LLONG)?;
                     if self.is_const(n) && (folds == self.f.folds || self.depth == 0) {
                         let len = self.nd(n).imm();
-                        if len < 0 {
+                        let high = match e.k == E_PAIR && self.is_const(e.aux) {
+                            true => self.nd(e.aux).imm(),
+                            false => len >> 63,
+                        };
+                        if high < 0 && !self.is_unsigned(e.ty) {
                             return self.err("negative array size");
+                        } else if high != 0 || len < 0 {
+                            return self.err("type is too large");
                         }
                         op = DeclOp::Array { len };
                     } else if self.depth == 0 {
@@ -1417,7 +1430,7 @@ impl Tu {
     fn parameters(&mut self, may_be_defined: bool) -> Res<Ty> {
         let base = self.param_stack.n();
         let (mark, code, vars) = (self.syms.n(), self.mark(), self.ir.vars.n());
-        self.depth += 1;
+        self.enter_scope()?;
         let mut fl = 0;
         if self.tok.k() == RP {
             fl = if self.g.options.is_c23 { 0 } else { TF_OLD };
@@ -1530,11 +1543,8 @@ impl Tu {
                 self.weaken_symbol(s);
             }
             if self.depth == 0 {
-                if keep {
-                    return s;
-                }
-                if old.fl & TF_OLD == 0 && self.compatible(self.syms[s].ty, ty) {
-                    self.syms[s].ty = ty;
+                let may_get_length = old.kind == KARRAY && old.size < 0;
+                if !may_get_length && (keep || self.says_all_of(self.syms[s].ty, ty)) {
                     return s;
                 }
                 // A body that is read late sees the type that it would have seen.
@@ -1582,6 +1592,24 @@ impl Tu {
         }
         self.syms[s].v = g;
         g
+    }
+    fn note_alignment(&mut self, s: u32, align: u32) {
+        if align != 0 {
+            let first = match self.depth {
+                0 => self.g.bodies.n(),
+                _ => self.f.body,
+            };
+            let g = self.gsym_of(s);
+            let known = self.alignments.entry([g, first]).or_default();
+            *known = align.max(*known);
+        }
+    }
+    pub(crate) fn alignment_asked_for(&self, g: u32) -> Option<u32> {
+        let last = match self.f.body {
+            0 => u32::MAX,
+            body => body,
+        };
+        (self.alignments.range([g, 0]..=[g, last]).map(|it| *it.1)).max()
     }
     fn sym_flags(&self, id: u32, at: &Attr, storage: u8) -> u8 {
         let mut fl = 0;
@@ -1635,8 +1663,10 @@ impl Tu {
         self.next()?;
         self.in_static += is_static as u32;
         let has_braces = self.eat(LC)?;
-        let e = self.assignment()?;
-        let e = self.rv(e)?;
+        let e = match self.assignment()? {
+            e if e.k == E_MEM && e.fl & X_BITFIELD != 0 => self.cast(e, e.ty)?,
+            e => self.rv(e)?,
+        };
         let e = self.rounded(e)?;
         if has_braces {
             self.eat(lex::COMMA)?;
@@ -1693,13 +1723,9 @@ impl Tu {
         if t.kind == KVOID {
             return self.err_about("incomplete type", ty);
         }
-        let align = t.align.max(at.align).max(self.g.link.syms[g].align).max(
-            if t.kind == KARRAY && (t.size >= 16 || t.size < 0) {
-                16
-            } else {
-                1
-            },
-        );
+        let declared = t.align.max(at.align).max(self.g.link.syms[g].align);
+        let is_large_array = t.kind == KARRAY && (t.size >= 16 || t.size < 0);
+        let align = declared.max(if is_large_array { 16 } else { 1 });
         let constants = self.constants_in(ty).filter(|_| at.section.is_none());
         if !matches!(initializer, Initializer::Absent) {
             let l = &mut self.g.link;
@@ -1750,7 +1776,7 @@ impl Tu {
             return self.err(DOES_NOT_FIT);
         }
         let s = &mut self.g.link.syms[g];
-        s.align = s.align.max(at.align);
+        s.align = declared;
         if at.fl & A_USED != 0 || at.section.is_some() {
             s.fl |= G_POINTED_TO;
         }
@@ -1815,7 +1841,7 @@ impl Tu {
         });
         sym
     }
-    /// However often a function is read, it has the same objects, but for tables of its labels.
+    /// However often a function is read, it has the same objects, but for those that lead to its labels.
     fn static_local(&mut self, s: u32, at: &Attr, initializer: Initializer) -> Res {
         let body = self.f.body;
         if body != 0 && self.g.bodies[body].state & crate::inline::B_READ != 0 {
@@ -1842,18 +1868,15 @@ impl Tu {
             }
             return Ok(());
         }
-        let labels = self.g.link.labels.n();
+        let before = [self.g.link.labels.n(), self.f.pointers_to_tables];
         self.define_object(s, at, initializer)?;
-        if labels != self.g.link.labels.n() {
+        let leads_to_labels = before != [self.g.link.labels.n(), self.f.pointers_to_tables];
+        if leads_to_labels {
             self.g.link.syms[self.syms[s].v].fl |= G_LABELS;
         }
         if body != 0 {
             let e = self.g.statics.add([
-                if labels == self.g.link.labels.n() {
-                    self.syms[s].v
-                } else {
-                    0
-                },
+                if leads_to_labels { 0 } else { self.syms[s].v },
                 self.t(self.syms[s].ty).len as u32,
                 0,
             ]);
@@ -1982,10 +2005,13 @@ impl Tu {
                 if is_fn {
                     self.note_features(sym, at.target);
                 }
+                if at.fl & A_THREAD != 0 {
+                    self.syms[sym].kind = SY_TLS;
+                }
                 if at.alias != 0 {
                     let g = self.gsym_of(sym);
                     let target = self.idents[at.alias].sym;
-                    let to = if self.syms[target].kind == SY_GLOBAL {
+                    let to = if matches!(self.syms[target].kind, SY_GLOBAL | SY_TLS) {
                         self.gsym_of(target)
                     } else {
                         self.g
@@ -2001,6 +2027,7 @@ impl Tu {
                     if at.align != 0 {
                         let g = self.gsym_of(sym);
                         self.g.link.syms[g].align = at.align;
+                        self.note_alignment(sym, at.align);
                     }
                     if at.fl & (A_CONSTRUCTOR | A_DESTRUCTOR) != 0 {
                         let g = self.gsym_of(sym);
@@ -2030,9 +2057,6 @@ impl Tu {
                         self.make_inline_definition_external(sym);
                     }
                 } else {
-                    if at.fl & A_THREAD != 0 {
-                        self.syms[sym].kind = SY_TLS;
-                    }
                     let initializer = self.begin_initializer(read)?;
                     if s.storage != K_EXTERN || !matches!(initializer, Initializer::Absent) {
                         let stand_in = self.stand_in_if_weak(sym);
@@ -2043,6 +2067,7 @@ impl Tu {
                         let it = &mut self.g.link.syms[g];
                         it.align = it.align.max(at.align);
                     }
+                    self.note_alignment(sym, at.align);
                 }
             }
             if !self.eat(lex::COMMA)? {
@@ -2054,7 +2079,7 @@ impl Tu {
     fn old_parameters(&mut self, f: Ty) -> Res {
         let (first, n) = (self.t(f).first, self.t(f).nall);
         let (base, mark) = (self.param_stack.n(), self.syms.n());
-        self.depth += 1;
+        self.enter_scope()?;
         while self.tok.k() != LC && self.tok.k() != SEMI && self.tok.k() != lex::COMMA {
             let s = self.specifiers()?;
             while self.tok.k() != SEMI {
@@ -2160,6 +2185,7 @@ impl Tu {
                 if at.fl & A_THREAD != 0 {
                     self.syms[sym].kind = SY_TLS;
                 }
+                self.note_alignment(sym, at.align);
                 if self.tok.k() == LC {
                     return self.err("unsupported: nested function");
                 }
@@ -2167,6 +2193,7 @@ impl Tu {
                 let sym = self.declare_static(name, ty, &at);
                 let initializer = self.begin_initializer(read)?;
                 self.static_local(sym, &at, initializer)?;
+                self.note_alignment(sym, at.align);
             } else if let Some(e) = read {
                 let inner = std::mem::replace(&mut self.f.scope, block);
                 let l = self.declare_local(name, ty, at.align)?;

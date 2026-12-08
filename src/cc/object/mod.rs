@@ -417,9 +417,10 @@ impl Link {
             _ => DATA,
         };
         let at = self.bump(area, section.size, align);
-        if self.error.is_none() {
-            self.write(at, section.bytes);
+        if self.error.is_some() {
+            return Ok(at);
         }
+        self.write(at, section.bytes);
         let list = match Purpose::named(&section.name) {
             Purpose::Other => None,
             Purpose::OfConstructors(priority) => Some((priority, 0)),

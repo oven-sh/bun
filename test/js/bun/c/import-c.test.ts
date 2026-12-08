@@ -959,6 +959,8 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       "struct s { int a; } v; struct s *f(void) { ({ v; }).a = 1; return &({ v; }); }",
       "static int a; void f(void) { int a; { extern int a; } }",
       "struct s { struct { const int a; } b[2]; }; void f(struct s *p, struct s *q) { *p = *q; }",
+      '_Static_assert((__int128)1 << 64, "");',
+      `#define F(${Array.from({ length: 300 }, (_, i) => "a" + i)}) a299\n_Static_assert(F(${Array(299).fill(0)}, 1), "");`,
       ...(isWindows ? ["unsigned long __int64 a; long long __int64 b;"] : []),
     ];
     expect(await messagesFor(sources)).toEqual(sources.map(source => [source, "accepted"]));
@@ -998,6 +1000,18 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
     ["incomplete static", "int main(void) { static struct s x; }", "incomplete type"],
     ["unordered integers", "int f(int x) { return __builtin_isunordered(x, x); }", "floating point number required"],
     ["too few arguments for a builtin", "int f(void) { return __builtin_clzg(); }", "bad arguments for __builtin_clzg"],
+    ["no comma in a builtin", "int f(int x) { return __builtin_expect(x 1); }", "',' expected"],
+    [
+      "overflow into no pointer",
+      "int v __attribute__((vector_size(16))); int f(int x) { return __builtin_add_overflow(x, x, v); }",
+      "pointer required",
+    ],
+    [
+      "argument of variable length",
+      "void f(int n, ...) { __builtin_va_list l; __builtin_va_start(l, n); __builtin_va_arg(l, int[n]); }",
+      "no argument is of type",
+    ],
+    ["operand without a value", 'void f(void) { asm("" : : ""(f())); }', "an operand needs a value"],
     ["atomic load of no object", "void f(void *p) { __atomic_load_n(p, 0); }", "bad arguments for __atomic_load_n"],
     ["atomic array", "_Atomic(int[2]) a;", "this type cannot be atomic"],
     ["bits of another size", "int f(char c) { return __builtin_bit_cast(int, c); }", "the types differ in size"],
@@ -1048,7 +1062,23 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
     ["endless repetition", 'asm(".rept 1 << 40\\nnop\\n.endr");', "too many repetitions"],
     ["huge section", 'asm(".space 1 << 40");', "the section is too large"],
     ["symbol equal to itself", 'asm(".set a, b\\n.set b, a\\n.data\\n.quad a");', "is not defined"],
+    ["symbol made of itself twice", 'asm(".set a, -b\\n.set b, a - b\\n.data\\n.quad c - b");', "this is no address"],
+    ["huge alignment in assembly", 'asm(".p2align 63");', "bad alignment"],
+    ["huge array with an initializer", "int a[64] = {}, b[4294967295] = {};", "the program is too large"],
+    ["length of more than 64 bits", "char a[(__int128)1 << 64];", "type is too large"],
+    ["negative length of more than 64 bits", "char a[5 - ((__int128)1 << 64)];", "negative array size"],
+    ["enumerator of more than 64 bits", "enum : unsigned long long { a = ~0ull, b };", "does not fit the type"],
+    ["deep statements", `void f(void) { ${Buffer.alloc(6 * 70_000, "if(1) ")}; }`, "nesting is too deep"],
     ["huge designator", "int a[] = { [200000000] = 1 };", "object is too large"],
+    ["huge result", "struct s { char a[1ll << 31]; } f(void); void g(void) { f(); }", "local variables are too large"],
+    ["label among parameters", "void f(int a[&&l != 0]) { l:; }", "expression expected"],
+    ["statements among parameters", "void f(int a[({ 1; })]) {}", "statements outside of a function"],
+    ["cast to a function", "void f(__int128 x) { (int())x; }", "cannot convert"],
+    [
+      "instruction among zeros",
+      `asm(".bss\\n${isArm64 ? "mov w9, a" : "movl $a, %eax"}\\na = 1");`,
+      "holds nothing but zeros",
+    ],
     ["huge local", "int main(void) { char a[1ll << 40]; }", "local variables are too large"],
     ["no main", add, "has no main()"],
   ])("%s", async (_, source, message) => {
@@ -1537,6 +1567,7 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     ["a byte order mark", `\ufeff#define A 3\nint main(void) { return A; }`],
     ["CRLF", `#define A 1 + \\\r\n 2\r\nint ma\\\r\nin(void) { // \\\r\n return 1;\r\n return A; }\r\n`],
     ["blanks behind a backslash", `#define A 1 + \\ \t\n 2\nint main(void) { return A; }`],
+    ["control characters", `[[vendor::name(\x01a.b)]] int main(void) {\x17return 3; }\x1a`],
     ["DEL", `int main(void) { /* \x7f */ return "a\x7f"[1] - 124; }`],
   ])("the text may have %s", async (_, source) => {
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 3 });
@@ -1596,7 +1627,7 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
 
 describe.skipIf(!isSupported).concurrent("a crash", () => {
   const files = {
-    "leaf.h": `__attribute__((noinline)) static int leaf(volatile int *p) { return *p; }`,
+    "leaf.h": `__attribute__((optnone)) static int leaf(volatile int *p) { return *p; }`,
     "lib.c": `
       #include <assert.h>
       #include <node_api.h>
@@ -1608,8 +1639,8 @@ describe.skipIf(!isSupported).concurrent("a crash", () => {
       #include <sys/resource.h>
       __attribute__((constructor)) static void start(void) { setrlimit(RLIMIT_CORE, &(struct rlimit){ 0, 0 }); }
       #endif
-      static int middle(void) { return leaf((int *)8) + 1; }
-      int reads(void) { return middle() + 1; }
+      __attribute__((optnone)) static int middle(void) { return leaf((int *)8) + 1; }
+      __attribute__((optnone)) int reads(void) { return middle() + 1; }
       int hot(void) { unsigned s = 0; for (unsigned i = 0; i < 1000; i++) s += i ^ s; return s ? *(volatile int *)8 : 0; }
       int measures(void) { const char *volatile s = (char *)8; return strlen(s) + 1; }
       int asserts(void) { volatile int one = 1; assert(!one); return 1; }
@@ -1620,14 +1651,14 @@ describe.skipIf(!isSupported).concurrent("a crash", () => {
       int count; __attribute__((noinline)) size_t passes_on(const char *s) { count++; return strlen(s); }
       int tails(void) { return passes_on((char *)8) + passes_on((char *)16); }
       int scans(void) { return sscanf("1", "%d", (int *)8) + 1; }
-      static int order(const void *a, const void *b) { return *(volatile int *)8; }
+      __attribute__((optnone)) static int order(const void *a, const void *b) { return *(volatile int *)8; }
       int sorts(void) { int all[] = { 3, 1, 2 }; qsort(all, 3, sizeof *all, order); return *all; }
       #ifdef __linux__
       #include <pthread.h>
       #include <signal.h>
       #include <sys/mman.h>
       #include <unistd.h>
-      static void handles(int number) { *(volatile int *)8; }
+      __attribute__((optnone)) static void handles(int number) { *(volatile int *)8; }
       int signals(void) { signal(SIGALRM, handles); return raise(SIGALRM) + 1; }
       int dl_iterate_phdr(int (*)(void *, size_t, void *), void *);
       static _Atomic int is_held;
@@ -1652,7 +1683,6 @@ describe.skipIf(!isSupported).concurrent("a crash", () => {
       cc({ source: import.meta.dir + "/lib.c", symbols: { reads: { returns: "int" } } }).close();
       cc({ source: import.meta.dir + "/lib.c", symbols: { reads: { returns: "int" } } }).symbols.reads();`,
   };
-  const plain = { BUN_FEATURE_FLAG_DISABLE_C_OPTIMIZER: "1" };
   let dir: ReturnType<typeof tempDir>, server: Bun.Server<undefined>;
   const reported: string[] = [];
   const last = Promise.withResolvers<void>();
@@ -1682,7 +1712,7 @@ describe.skipIf(!isSupported).concurrent("a crash", () => {
   // The sanitizer handles the signals.
   describe.skipIf(isASAN)("in C", () => {
     test.each([
-      ["reads", plain, ["leaf (<dir>/leaf.h)", "middle (<dir>/lib.c)", "reads (<dir>/lib.c)"]],
+      ["reads", {}, ["leaf (<dir>/leaf.h)", "middle (<dir>/lib.c)", "reads (<dir>/lib.c)"]],
       ["hot", { BUN_DEBUG_C_OPTIMIZE_AFTER: "1" }, ["hot (<dir>/lib.c)"]],
       ["hot", { BUN_DEBUG_C_OPTIMIZE_AFTER: "20" }, Array(isWindows ? 2 : 1).fill("hot (<dir>/lib.c)")],
       ["measures", {}, ["measures (<dir>/lib.c)"]],
@@ -1698,11 +1728,11 @@ describe.skipIf(!isSupported).concurrent("a crash", () => {
         ? []
         : ([
             ["scans", {}, expect.arrayContaining(["scans (<dir>/lib.c)"])],
-            ["sorts", plain, ["order (<dir>/lib.c)", "sorts (<dir>/lib.c)"]],
+            ["sorts", {}, ["order (<dir>/lib.c)", "sorts (<dir>/lib.c)"]],
           ] as const)),
       ...(isLinux ? [["is_locked_out", {}, expect.arrayContaining(["measures (<dir>/lib.c)"])] as const] : []),
       ...(isLinux && !isMusl && !isArm64
-        ? [["signals", plain, ["handles (<dir>/lib.c)", "signals (<dir>/lib.c)"]] as const]
+        ? [["signals", {}, ["handles (<dir>/lib.c)", "signals (<dir>/lib.c)"]] as const]
         : []),
     ] as const)("%s %j", async (name, env, frames) => {
       const result = await crash([bunExe(), "index.js", name], env);
@@ -1734,7 +1764,7 @@ describe.skipIf(!isSupported).concurrent("a crash", () => {
 
     test("cc()", async () => {
       const frames = ["leaf (<dir>/leaf.h)", "middle (<dir>/lib.c)", "reads (<dir>/lib.c)"];
-      expect(await crash([bunExe(), "cc.js"], plain)).toMatchObject({ blames, frames });
+      expect(await crash([bunExe(), "cc.js"])).toMatchObject({ blames, frames });
     });
 
     test.each([
@@ -1743,7 +1773,7 @@ describe.skipIf(!isSupported).concurrent("a crash", () => {
       ["minified", ["--compile", "--minify"], Array(3).fill(expect.stringMatching(/^0x[0-9a-f]{1,3}$/))],
     ] as const)("%s", async (name, flags, frames) => {
       const output = name == "bundled" ? "--outdir=bundled" : "--outfile=" + name;
-      const built = await spawn([bunExe(), "build", ...flags, "index.js", output], String(dir), plain);
+      const built = await spawn([bunExe(), "build", ...flags, "index.js", output], String(dir));
       expect(built).toMatchObject({ stderr: "", exitCode: 0 });
       const program = join(String(dir), name + (isWindows ? ".exe" : ""));
       const cmd = name == "bundled" ? [bunExe(), "bundled/index.js"] : [program];
@@ -1771,13 +1801,42 @@ describe.skipIf(!isSupported).concurrent("a crash", () => {
       BUN_DEBUG_C_OPTIMIZE_AFTER: "1",
       BUN_DEBUG_C_OPTIMIZER: "crash=hot",
     });
-    expect(stderr).toContain(
-      "Crashed while optimizing the C function hot\n" +
-        "__attribute__((optnone)) keeps the optimizer away from it.\n" +
-        "BUN_FEATURE_FLAG_DISABLE_C_OPTIMIZER=1 turns the optimizer off.\n",
-    );
+    expect(stderr).toContain("Crashed while optimizing the C function hot\n");
     expect(blames).toBe("Bun has crashed. This indicates a bug in Bun, not your code.");
   });
+});
+
+test.skipIf(!isSupported || !isDebug).each([[[]], [["build", "--target=bun", "--outdir=out"]]])(
+  "a function whose labels get around is optimized: %j",
+  async args => {
+    using dir = tempDir("c-labels", {
+      "main.c": `int main(int argc, char **argv) { void *to = argc ? &&a : &&b; goto *to; a: return 0; b: return 1; }`,
+    });
+    const env = { BUN_DEBUG_C_OPTIMIZER: "limit=0 show=main" };
+    const { stderr, exitCode } = await spawn([bunExe(), ...args, "main.c"], String(dir), env);
+    expect(stderr).toContain("labeladdr");
+    expect(exitCode).toBe(0);
+  },
+);
+
+test.skipIf(!isSupported || !isDebug)("-O0 does not keep the optimizer away", async () => {
+  using dir = tempDir("c-O0", {
+    "add.c": add,
+    "index.js": `
+      const symbols = { add: { args: ["int", "int"], returns: "int" } };
+      console.log(require("bun:ffi").cc({ source: "add.c", flags: "-O0", symbols }).symbols.add(1, 2));`,
+  });
+  const env = { BUN_DEBUG_C_OPTIMIZE_AFTER: "1", BUN_DEBUG_C_OPTIMIZER: "show=add" };
+  const { stdout, stderr, exitCode } = await spawn([bunExe(), "index.js"], String(dir), env);
+  expect(stderr).toContain("=== add:");
+  expect({ stdout, exitCode }).toEqual({ stdout: "3", exitCode: 0 });
+});
+
+test.skipIf(!isSupported || isDebug || isASAN)("there may be any number of thread-local variables", async () => {
+  const names = Array.from({ length: 70_000 }, (_, i) => "v" + i);
+  const source = `_Thread_local char ${names.map(name => name + "=1")};
+    int main(void) { int all = 0; ${names.map(name => `all += ${name};`).join("")} return all != ${names.length}; }`;
+  expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 0 });
 });
 
 // Every fixture prints what is in the file beside it, which is the output of clang's build.
@@ -1829,6 +1888,15 @@ test.concurrent.skipIf(!isMacOS).each(["term.h", "xar/xar.h", "Accelerate/Accele
 });
 
 describe.skipIf(!isSupported).concurrent("bun build", () => {
+  test("a constant with more parts than can be visited", async () => {
+    const types = Array.from({ length: 60 }, (_, i) => `union u${i + 1} { union u${i} a, b; };`);
+    const files = { "main.c": `union u0 { char c; }; ${types.join("")} const union u60 all = {}; int main(void) {}` };
+    expect(await run(files, "build", "--target=bun", "main.c", "--outdir=out")).toMatchObject({
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   const files = {
     "table.h": `static const char *const names[] = { "zero", "one", "two" };`,
     "lib.c": `
@@ -2039,20 +2107,6 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
     const flags = ["--compile", "--disallow-code-generation-from-strings=strict", "--outfile=out"];
     expect(await spawn([bunExe(), "build", ...flags, "index.js"], String(dir))).toMatchObject({ exitCode: 0 });
     expect(await spawn([executable], String(dir))).toMatchObject({ stdout: "3\nEvalError", stderr: "", exitCode: 0 });
-  });
-
-  test("BUN_FEATURE_FLAG_DISABLE_C_OPTIMIZER", async () => {
-    using dir = tempDir("plain-c", { "tail.c": files["tail.c"] });
-    const exitCodes = async (off: string) => {
-      const env = { BUN_FEATURE_FLAG_DISABLE_C_OPTIMIZER: off, BUN_DEBUG_C_OPTIMIZE_AFTER: "1" };
-      await spawn([bunExe(), "build", "--target=bun", "tail.c", "--outdir=" + off], String(dir), env);
-      const all = [spawn([bunExe(), "tail.c"], String(dir), env), spawn([bunExe(), off + "/tail.js"], String(dir))];
-      return (await Promise.all(all)).map(it => it.exitCode);
-    };
-    expect(await Promise.all([exitCodes("0"), exitCodes("1")])).toEqual([
-      [5, 5],
-      [6, 6],
-    ]);
   });
 
   test.skipIf(!isWindows)("--compile leaves a fault to the __try of what JavaScript calls", async () => {

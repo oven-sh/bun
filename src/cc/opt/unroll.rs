@@ -9,6 +9,8 @@ const MOST_TURNS: u32 = 64;
 /// The cost of all turns.
 pub(super) const MOST_TO_UNROLL: u32 = 160;
 const MOST_LEVELS: u32 = 10;
+/// Can be added up.
+const TOO_MUCH: u32 = 1 << 12;
 
 #[derive(Copy, Clone, PartialEq)]
 pub(super) enum Aim {
@@ -70,7 +72,7 @@ impl Func {
     fn registers_for(&self, v: V) -> impl Iterator<Item = V> {
         let d = self.at(v);
         let is_access = matches!(d.op, LOAD | STORE);
-        let sum = is_access.then(|| self.base_and_offset(d.a).0);
+        let sum = is_access.then(|| self.parts_of_address(d.a).0);
         let sum = sum.filter(|&it| self.at(it).op == ADD && self.uses[it] == 1);
         let parts = sum.into_iter().flat_map(|it| self.operands(it));
         let parts = parts.map(|it| {
@@ -222,11 +224,11 @@ impl Unroller<'_> {
                 && (self.f.operands(v)).all(|it| self.is_made_of_numbers_and(it, phi, depth - 1)))
     }
     fn is_in_table(&mut self, address: V, depth: u32) -> bool {
-        let d = *self.f.at(self.f.base_and_offset(address).0);
+        let d = *self.f.at(self.f.parts_of_address(address).0);
         match d.op {
             GADDR => self.world.is_unchanging(d.a),
             ADD => [(d.a, d.b), (d.b, d.a)].into_iter().any(|(table, index)| {
-                let table = *self.f.at(self.f.base_and_offset(table).0);
+                let table = *self.f.at(self.f.parts_of_address(table).0);
                 table.op == GADDR
                     && self.world.is_unchanging(table.a)
                     && self.becomes(index, depth) == Becomes::Number
@@ -365,7 +367,7 @@ impl Unroller<'_> {
                         continue;
                     };
                     stays[slot] |= at >= addresses;
-                    if self.f.at(self.f.base_and_offset(it).0).op == SLOT {
+                    if self.f.at(self.f.parts_of_address(it).0).op == SLOT {
                         is_named[slot] |= matches!(d.op, LOAD | STORE) && d.x <= F64;
                         continue;
                     }
@@ -551,7 +553,8 @@ pub(super) fn unroll_loops(f: &mut Func, c: &Cfg, world: &World<'_>, aim: Aim) -
         if let Some(short) = it.shorts[l] {
             let cost = it
                 .cost_of_turn(l as u32, frees_slots)
-                .saturating_mul(short.turns);
+                .saturating_mul(short.turns)
+                .min(TOO_MUCH);
             let mut insts = c.loops[l].blocks.iter().flat_map(|&b| &it.f.block(b).insts);
             let moves_bytes = it.shifts_bytes
                 && short.turns <= 8

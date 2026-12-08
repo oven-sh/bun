@@ -184,6 +184,14 @@ APART static int aligned_on_some_ways(int at, int n, four sum) {
     if ((uintptr_t)p % 16 == 0) sum += *(const four *)p;
   return sum[0];
 }
+#define TAG 0x8000000000000000
+static int tagged[4] = { 1, 2, 3, 4 };
+APART static int untags(uint64_t v) { return *(int *)(v + TAG) * 10 + *(int *)(v - TAG + 4); }
+APART static uint64_t tags_a_global(void) { return (uint64_t)tagged + TAG; }
+APART static int tags_a_local(void) { int own[2] = { 5, 6 }; return untags((uint64_t)own + TAG); }
+APART static void tagged_or_not(uint64_t v, int is_tagged) { if (is_tagged) *(int *)(v + TAG) = 7, *(int *)(v + TAG + 4) = 8; else *(int *)(v + 8) = 9; }
+static int far_offsets(void) { tagged_or_not(tags_a_global(), 1), tagged_or_not((uint64_t)tagged, 0); return untags(tags_a_global()) * 1000 + tags_a_local() * 10 + tagged[2]; }
+
 int main(void) {
   static _Alignas(16) float floats[8] = { 1, 2, 3, 4, 5 };
   for (int turn = 0; turn < 30; turn++) {
@@ -200,6 +208,7 @@ int main(void) {
       pieces(2), pieces(3), shares_the_stack(5), fresh(4), of_the_last_turn(zero + 5, zero + 1), by_way_of_numbers(zero + 1, zero), moves(text), reads_a_line(), distance(), shifts_itself(a, 37),
       swaps_blocks(zero), swaps_blocks(zero + 1), by_way_of_text(zero + 2), by_way_of_a_list(zero + 2), aligned_or_not(floats, (four){ 1, 1 }),
       aligned_or_not(floats + 1, (four){ 1, 1 }), aligned_on_some_ways(zero, 3, (four){ 0 }), aligned_on_some_ways(zero + 1, 3, (four){ 0 }),
+      far_offsets(),
     };
     if (turn % 29) continue;
     for (unsigned i = 0; i < sizeof all / sizeof *all; i++) printf("%d ", all[i]);

@@ -481,8 +481,40 @@ impl Tu {
         if !matches!(self.convention, SystemV | Aapcs) {
             return self.ptr_to(T_CHAR);
         }
-        let size = if self.convention == Aapcs { 32 } else { 24 };
+        let (address, first, mut off) = (self.t_voidp, self.members.n(), 0);
+        let members: &[(&[u8], Ty)] = match self.convention {
+            Aapcs => &[
+                (b"__stack", address),
+                (b"__gr_top", address),
+                (b"__vr_top", address),
+                (b"__gr_offs", T_INT),
+                (b"__vr_offs", T_INT),
+            ],
+            _ => &[
+                (b"gp_offset", T_UINT),
+                (b"fp_offset", T_UINT),
+                (b"overflow_arg_area", address),
+                (b"reg_save_area", address),
+            ],
+        };
+        for &(name, ty) in members {
+            let name = self.intern_str(name);
+            self.members.push(Member {
+                name,
+                ty,
+                off,
+                bfo: 0,
+                bfw: 0,
+                is_bf: false,
+                unit: 0,
+            });
+            self.member_names.push(name);
+            off += self.t(ty).size as u32;
+        }
+        let (size, n) = (off as i64, members.len() as u32);
         let tag = self.new_type(KSTRUCT, AGG, size, 8, 0);
+        let t = self.tm(tag);
+        (t.first, t.n, t.nall, t.fl) = (first, n, n, TF_HAS_POINTERS);
         if self.convention == Aapcs {
             self.tm(tag).abi = ABI_MEM | ABI_KNOWN;
             return tag;
@@ -623,6 +655,9 @@ impl Tu {
     pub(crate) extern "C" fn va_arg(&mut self, ap: u32, ty: Ty) -> Res<Ex> {
         self.require_object_type(ty)?;
         let t = *self.t(ty);
+        if t.kind == KVLA {
+            return self.err_about("no argument is of type", ty);
+        }
         let abi = match (self.type_in_calls(ty), self.convention) {
             _ if self.is_vector_by_reference(ty) => ABI_MEM,
             _ if t.kind == KVECTOR && self.is_sole_double(ty) => ABI_MEM,

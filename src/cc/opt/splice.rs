@@ -39,7 +39,7 @@ pub(super) fn cost_of_value(f: &Func, v: V) -> i32 {
 pub(super) fn cost_of_inst(f: &Func, d: &Inst) -> i32 {
     match d.op {
         PARAM | PART | ASSUME | JMP | RET | STOP | FENCE | ASM => 0,
-        LOAD | STORE if f.at(f.base_and_offset(d.a).0).op == SLOT => 0,
+        LOAD | STORE if f.at(f.parts_of_address(d.a).0).op == SLOT => 0,
         CALL => COST_OF_CALL + COST_OF_INST * (d.c as i32 + 1),
         COPY | ZERO => COST_OF_INST * (d.c as i32 / 8).clamp(1, 8),
         SWITCH if d.c > 3 => COST_OF_INST * (4 + (d.c as i32).min(32) / 2),
@@ -331,7 +331,7 @@ impl<'a> Splice<'a> {
     /// More is known about them than where they come from.
     fn has_better_arguments(&self, call: V) -> bool {
         let is_fixed =
-            |f: &Func, v: V| matches!(f.at(f.base_and_offset(v).0).op, CONST | GADDR | SLOT);
+            |f: &Func, v: V| matches!(f.at(f.parts_of_address(v).0).op, CONST | GADDR | SLOT);
         let mut all = self.from.operands(call).map(|it| self.from.find(it));
         all.any(|it| is_fixed(self.to, self.values[it as usize]) && !is_fixed(self.from, it))
     }

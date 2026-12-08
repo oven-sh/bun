@@ -54,6 +54,7 @@ const COMPARE: u8 = 0;
 const TEST: u8 = 1;
 const TEST_BIT: u8 = 2;
 const COMPARE_FLOATS: u8 = 3;
+const COMPARE_FLOATS_IN_ORDER: u8 = 4;
 
 // Conditions, of which the last two take two flags.
 const BELOW: u8 = 2;

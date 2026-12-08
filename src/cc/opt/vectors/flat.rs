@@ -331,9 +331,9 @@ impl Plan<'_> {
         if !self.varies(f, address) && self.keep(f, v, address, holds)? {
             return Some(());
         }
-        let ((base, offset), size) = (f.base_and_offset(address), MT_SIZE[d.x as usize] as i64);
+        let ((base, offset), size) = (f.parts_of_address(address), MT_SIZE[d.x as usize] as i64);
         let overlaps = |it: &&Access| {
-            let (other, at) = f.base_and_offset(it.at.start);
+            let (other, at) = f.parts_of_address(it.at.start);
             let distance = at.wrapping_sub(offset);
             it.is_store() && other == base && -it.size < distance && distance < size
         };
@@ -492,7 +492,7 @@ impl Plan<'_> {
                 let mut at_phi = self
                     .accesses
                     .iter()
-                    .filter(|it| f.base_and_offset(it.at.start).0 == phi);
+                    .filter(|it| f.parts_of_address(it.at.start).0 == phi);
                 let first = at_phi.next().copied();
                 let is_address = (self.accesses.iter()).any(|it| f.is_made_of(it.at.start, phi, 6));
                 if !is_address

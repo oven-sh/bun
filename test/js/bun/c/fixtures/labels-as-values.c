@@ -54,6 +54,40 @@ NOINLINE long behind_many_variables(void) {
 there: return 4;
 }
 
+NOINLINE int by_way_of_pointers(int k) {
+  static void *table[] = { &&even, &&odd };
+  static void **pointer = table;
+  static long long number = (long long)table;
+  int n = 0;
+  for (int i = 0; i < 9; i++) {
+    goto *(i & 2 ? pointer : (void **)number)[(k + i) & 1];
+  even: n += 2; continue;
+  odd: n *= 3;
+  }
+  return n;
+}
+NOINLINE int known_distance(void) { static const int d[] = { &&b - &&a }; goto *(&&a + d[0]); a: return 1; b: return 2; }
+NOINLINE int in_variable(int k) { void *p = k ? &&a : &&b; int n = 0; again: n++; goto *p; a: p = &&b; n *= 5; goto again; b: return n; }
+NOINLINE int in_frame(int k) { void *t[] = { &&a, &&b, &&c }; int n = 0; goto *t[k]; a: n++; b: n++; c: return n; }
+NOINLINE int known_target(int k) { if (k) goto *&&a; k = 7; a: return k; }
+struct state { void *at; int i; };
+NOINLINE int resumes(struct state *s) { if (s->at) goto *s->at; for (s->i = 0; s->i < 3; s->i++) { s->at = &&next; return s->i; next:; } s->at = &&end; end: return 9; }
+NOINLINE int subroutine(int n) { void *back = &&one; int sum = 0; goto sub; one: back = &&two; n++; goto sub; two: return sum; sub: sum += n * n; goto *back; }
+NOINLINE int recurs(int n) { void *p = n ? &&more : &&done; goto *p; more: return n + recurs(n - 1); done: return 0; }
+static inline int never_called_before(int x) { static int calls; return x * 2 + (++calls > 0); }
+static inline __attribute__((always_inline)) double thrice(double x) { return x * 3; }
+NOINLINE double with_callees(const int *p, double x) { void *t[] = { &&a, &&b, &&c }; int y = 1; goto *t[*p++]; a: y = never_called_before(y); goto *t[*p++]; b: x = thrice(x); goto *t[*p++]; c: return x + y; }
+NOINLINE int many(unsigned short i) { static const void *const t[65536] = { [0 ... 65535] = &&usual, [9] = &&rare, [100 ... 60000] = &&rare }; goto *t[i]; usual: return 1; rare: return 2; }
+static u64 getting_around(void) {
+  struct state s = { 0 };
+  u64 h = 0;
+  for (int i = 0; i < 5; i++) h = mix(h, resumes(&s));
+  int all[] = { by_way_of_pointers(0), by_way_of_pointers(1), known_distance(), in_variable(0), in_variable(1), in_frame(0), in_frame(2), known_target(0), known_target(2),
+    subroutine(3), recurs(10), with_callees((int[]){ 0, 1, 0, 1, 2 }, 1.5) * 2, many(8), many(9), many(99), many(100), many(60000), many(65535) };
+  for (unsigned i = 0; i < sizeof all / sizeof *all; i++) h = mix(h, all[i]);
+  return h;
+}
+
 static struct instruction program[] = { { (void *)0, 4 }, { (void *)1, 3 }, { (void *)0, 2 }, { (void *)2, 0 } };
 static u64 run_threaded(void) { return threaded(program, 0); }
 static u64 run_patched(void) { return patched((unsigned char[]){ 0, 1, 0, 2 }, 0); }
@@ -63,6 +97,6 @@ static u64 run_ranges(void) { u64 h = 0; for (int i = 0; i < 8; i++) h = h * 16 
 int main(void) {
   for (int i = 0; i < 2; i++) printf("%ld\n", through_table((unsigned char[]){ 0, 1, 0, 2, 3 }, 200000));
   threaded(program, 4); patched((unsigned char[]){ 2 }, 1);
-  REPEAT(run_threaded); REPEAT(run_patched); REPEAT(run_relative); REPEAT(run_ranges);
+  REPEAT(run_threaded); REPEAT(run_patched); REPEAT(run_relative); REPEAT(run_ranges); REPEAT(getting_around);
   printf("%ld\n", behind_many_variables());
 }

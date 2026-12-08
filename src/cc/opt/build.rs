@@ -389,7 +389,7 @@ impl Builder<'_> {
             CMP => {
                 let (a, b) = (self.value(d.a), self.value(d.b));
                 match self.is_strict(self.f.ty(a)) {
-                    true => self.add(Inst::new(CMP, I32, d.x, a, b, 0).with(STAYS)),
+                    true => self.add(Inst::new(CMP, I32, d.x, a, b, d.c).with(STAYS)),
                     false => self.f.cmp(d.x, a, b),
                 }
             }

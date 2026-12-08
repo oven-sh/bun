@@ -18,7 +18,7 @@ struct Piece {
 
 impl Func {
     fn as_slot(&self, address: V) -> Option<(u32, i64)> {
-        let (base, offset) = self.base_and_offset(address);
+        let (base, offset) = self.parts_of_address(address);
         (self.at(base).op == SLOT).then(|| (self.at(base).a, offset))
     }
     /// The bytes from `offset` on of an integer or whatever else has been stored, as a load in the type `mt` finds them.
@@ -389,7 +389,7 @@ pub(super) fn split_slots(f: &mut Func, c: &Cfg) -> bool {
             } else {
                 d.b
             };
-            let offset = f.base_and_offset(address).1 as u32;
+            let offset = f.parts_of_address(address).1 as u32;
             match d.op {
                 LOAD | STORE => accesses.push((offset, d.x)),
                 _ => cuts.extend([offset, offset + d.c]),

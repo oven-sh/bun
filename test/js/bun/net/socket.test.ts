@@ -2324,6 +2324,7 @@ it("a TLS close that waits for unsent ciphertext ends at a fixed deadline", asyn
     for (let wrote = step.length; wrote === step.length; total += Math.max(wrote, 0)) wrote = socket.write(step);
     reported.push(total);
   };
+  const missing = (peer: number) => reported[peer] - peers[peer].data.received;
   const end = (socket: Socket) => {
     // The owner's own timeout is over with its close.
     socket.timeout(1);
@@ -2386,10 +2387,10 @@ it("a TLS close that waits for unsent ciphertext ends at a fixed deadline", asyn
       // unsent ciphertext out, the wait for that peer's close_notify is a second one. What a peer sends in place of its
       // close_notify puts nothing off.
       if (sweeps < 3) {
-        const received = peers[DRIPPING].data.received;
+        const left = missing(DRIPPING);
         peers[DRIPPING].resume();
         peers[LATE].write("still here");
-        for (let tries = 0; tries < 1000 && peers[DRIPPING].data.received === received; tries++) await Bun.sleep(1);
+        for (let tries = 0; tries < 1000 && left > 0 && missing(DRIPPING) === left; tries++) await Bun.sleep(1);
       }
       sweeps++;
       sweepSocketTimers(1);
@@ -2397,7 +2398,6 @@ it("a TLS close that waits for unsent ciphertext ends at a fixed deadline", asyn
     const closedAtSweep = await Promise.all(closed);
     const after = { fdIsOpen: fdIsOpen(destroyedFd), wrote: probeBatching(probe) };
     const batches = socketFaultInjection.available();
-    const missing = (peer: number) => reported[peer] - peers[peer].data.received;
     // Whether the peers stalled their writers at all is up to the kernel's buffers.
     const measured = {
       reported,

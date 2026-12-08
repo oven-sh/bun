@@ -3840,7 +3840,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// Call before `q` is resolved again in a task that isn't the first in order, where `resolutionStart` hides `stack[at]`,
     /// which is `q` too. What is found from here on may depend on where the cycle was entered. So nothing is written before
     /// the task commits. The arguments of a call are checked with the types that were assigned to the parameters first, so
-    /// the task is discarded if the type of a variable or a property leads to itself through a parameter.
+    /// the task is discarded if the type of a variable or a property leads to itself through a parameter. It's also discarded
+    /// if the type of a parameter that is read early leads to a query from before that: TypeScript reads it later, where
+    /// `resolutionStart` may not hide that query.
     #[cold]
     #[inline(never)]
     fn note_hidden_cycle(&self, q: Query, at: usize) {
@@ -3853,8 +3855,9 @@ impl<'p, 's> Checker<'p, 's> {
             ),
             _ => false,
         };
-        if matches!(q, Query::Symbol(_) | Query::Return(..))
-            && self.stack[at..].iter().any(is_parameter)
+        if (self.early_parameters.first()).is_some_and(|&early| at < early)
+            || matches!(q, Query::Symbol(_) | Query::Return(..))
+                && self.stack[at..].iter().any(is_parameter)
         {
             self.task.discard();
         }

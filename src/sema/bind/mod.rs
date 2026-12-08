@@ -1929,6 +1929,16 @@ impl<S: Storage> BoundIn<S> {
         parent.unwrap_or_default().get()
     }
 
+    /// Returns the expression that `e` is a part of, if it's a part of one. For the value of a property, that's the object
+    /// literal.
+    pub fn parent_expr(&self, e: ExprId) -> Option<ExprId> {
+        match self.parent_of_expr(e) {
+            Parent::Expr(parent) => Some(parent),
+            Parent::Prop(p) => Some(self.prop_owner[p.idx()]),
+            _ => None,
+        }
+    }
+
     /// Returns the parent of `s`, or `Parent::None` if `s` isn't a statement of this file.
     #[inline]
     pub fn parent_of_stmt(&self, s: StmtId) -> Parent {

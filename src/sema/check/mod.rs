@@ -5789,18 +5789,13 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Returns the expression that the object literal member `p` is part of and whose type `checkExpressionCached` assigns.
     fn cached_expression_around(&self, file: FileId, p: PropId) -> Option<ExprId> {
-        use crate::bind::Parent;
         let bound = self.bound(file);
         let mut e = bound.prop_owner[p.idx()];
         while e.is_some() {
             if self.is_assigned_by_check_expression_cached(file, e) {
                 return Some(e);
             }
-            e = match bound.parent_of_expr(e) {
-                Parent::Expr(parent) => parent,
-                Parent::Prop(p) => bound.prop_owner[p.idx()],
-                _ => return None,
-            };
+            e = bound.parent_expr(e)?;
         }
         None
     }

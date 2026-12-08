@@ -51,11 +51,13 @@ use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use bun_core::{EncodedSlice, String as BunString, Timespec, TimespecMockMode, WTFStringImpl};
 use bun_event_loop::EventLoopTimer::{EventLoopTimer, Tag as TimerTag};
 use bun_io::KeepAlive;
+use bun_options_types::schema::api::TransformOptions;
 use bun_resolver::StandaloneModuleGraph as _;
 
 use crate::virtual_machine::{self, VirtualMachine, runtime_hooks};
@@ -145,7 +147,8 @@ pub struct WebWorker {
 /// Copied from the parent VM on its thread at `new Worker()`; consumed by
 /// `run()` on the worker thread.
 struct WorkerVmInit {
-    transform_options: bun_options_types::schema::api::TransformOptions,
+    transform_options: TransformOptions,
+    cli_args: Arc<TransformOptions>,
     env_loader: bun_dotenv::Loader,
     proxy_env_slots: jsc::rare_data::ProxyEnvSlots,
 }
@@ -521,6 +524,7 @@ impl WebWorker {
         proxy_env_slots.sync_into(&mut env_loader.map);
         let init = WorkerVmInit {
             transform_options,
+            cli_args: Arc::clone(parent.transpiler.get().options.cli_args()),
             env_loader,
             proxy_env_slots,
         };
@@ -923,6 +927,7 @@ impl WebWorker {
     fn run(&self, init: WorkerVmInit) -> i32 {
         let WorkerVmInit {
             transform_options,
+            cli_args,
             mut env_loader,
             proxy_env_slots,
         } = init;
@@ -941,6 +946,7 @@ impl WebWorker {
             }
             let options = virtual_machine::Options {
                 args: transform_options,
+                cli_args: Some(cli_args),
                 env_loader: Some(NonNull::from(&mut env_loader)),
                 graph: crate::virtual_machine::standalone_module_graph(),
                 ..Default::default()

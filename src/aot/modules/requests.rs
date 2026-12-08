@@ -877,7 +877,7 @@ impl FileScanner<'_, '_> {
     }
 }
 
-fn find_type_attribute(
+pub(crate) fn find_type_attribute(
     files: &Files<'_>,
     hir: &hir::File<'_>,
     site: &ImportSite,

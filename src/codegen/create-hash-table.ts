@@ -1,14 +1,13 @@
-import { spawnSync } from "child_process";
-import { readFileSync } from "fs";
-import path from "path";
-import { writeIfNotChanged } from "./helpers.ts";
-
-const platform = process.env.TARGET_PLATFORM ?? process.platform;
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { BuildError } from "../../scripts/build/error.ts";
+import { fail, readOptions, writeOutputs } from "./generator.ts";
 
 const create_hash_table = path.join(import.meta.dirname, "./create_hash_table");
 
-/** Writes to `output` the JSC hash tables for the `@begin ... @end` blocks in `input`. */
-function createHashTable(input: string, output: string): void {
+/** The JSC hash tables for the `@begin ... @end` blocks in `input`. */
+function createHashTable(input: string, platform: string): string {
   const input_text = readFileSync(input, "utf8");
   const to_preprocess = [...input_text.matchAll(/@begin\s+.+?@end/gs)].map(m => m[0]).join("\n");
 
@@ -25,10 +24,7 @@ function createHashTable(input: string, output: string): void {
   });
   if (proc.error) throw proc.error;
   if (proc.status !== 0) {
-    console.log(
-      "Failed to generate " + output + ", create_hash_table exited with " + (proc.status || "") + (proc.signal || ""),
-    );
-    process.exit(1);
+    fail(new BuildError(`create_hash_table exited with ${proc.status ?? proc.signal}`, { file: input }));
   }
   let str = proc.stdout;
   str = str.replaceAll(/^\/\/.*$/gm, "");
@@ -37,9 +33,8 @@ function createHashTable(input: string, output: string): void {
   str = str.replaceAll(`} // namespace JSC`, "");
   str = str.replaceAll(/NativeFunctionType,\s([a-zA-Z0-99_]+)/gm, "NativeFunctionType, &$1");
   str = str.replaceAll("&Generated::", "Generated::");
-  str = "#pragma once" + "\n" + "// File generated via `create-hash-table.ts`\n" + str.trim() + "\n";
-
-  writeIfNotChanged(output, str);
+  return "#pragma once" + "\n" + "// File generated via `create-hash-table.ts`\n" + str.trim() + "\n";
 }
 
-createHashTable(process.argv[2], process.argv[3]);
+const { input, output, platform } = readOptions({ input: "path", output: "path", platform: "text" });
+writeOutputs(new Map([[output, createHashTable(input, platform)]]));

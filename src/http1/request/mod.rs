@@ -117,6 +117,14 @@ impl RequestParser {
         !matches!(self.body, Body::None | Body::AfterTrailers)
     }
 
+    pub fn release_buffers(&mut self) {
+        *self = Self {
+            partial_head: Vec::new(),
+            trailers: Vec::new(),
+            ..*self
+        };
+    }
+
     /// The trailer section of the current request, with the empty line that ends it.
     pub fn take_trailers(&mut self) -> Vec<u8> {
         take(&mut self.trailers)

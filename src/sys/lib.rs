@@ -1044,6 +1044,7 @@ pub mod O {
 pub mod close_on_fork;
 pub mod file;
 mod iovec;
+pub mod memory_limit;
 pub use iovec::{IoVec, IoVecMut};
 mod mmap;
 pub use mmap::Mmap;
@@ -4612,7 +4613,7 @@ pub mod darwin {
     use core::ffi::{c_char, c_int, c_void};
     use core::sync::atomic::AtomicU32;
 
-    bun_opaque::opaque_ffi! {
+    bun_opaque::opaque_handle! {
         /// Opaque `os_log_t` handle (`<os/log.h>`).
         pub struct OSLog;
     }
@@ -6781,6 +6782,8 @@ pub mod posix {
     #[repr(i32)]
     pub enum RlimitResource {
         NOFILE = libc::RLIMIT_NOFILE as _,
+        AS = libc::RLIMIT_AS as _,
+        DATA = libc::RLIMIT_DATA as _,
         /// FreeBSD changes the protection of the pages between the old limit and the new one.
         #[cfg(not(target_os = "freebsd"))]
         STACK = libc::RLIMIT_STACK as _,

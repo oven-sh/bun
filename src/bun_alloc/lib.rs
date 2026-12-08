@@ -21,8 +21,12 @@ pub enum LinkedSignatures {}
 // Re-exports
 // ──────────────────────────────────────────────────────────────────────────
 
+#[cfg(not(miri))]
 pub use bun_malloc as mimalloc;
 pub mod c_thunks;
+#[cfg(miri)]
+#[path = "miri.rs"]
+pub mod mimalloc;
 
 // PORTING.md §Allocators: AST crates thread an `Arena`; non-AST use Vec/Box
 // (global mimalloc). `Arena` is the real per-heap `MimallocArena` — unlike

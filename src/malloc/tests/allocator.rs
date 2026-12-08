@@ -814,8 +814,13 @@ mod system {
         fn no_record_is_put_in_an_arena() {
             check(buffers, |buffers| {
                 purge(&buffers);
-                let mut heaps = (0..2000).map_while(|_| mi_heap_new());
-                heaps.all(|heap| !mi_is_in_heap_region(ptr::from_ref(heap).cast()))
+                let mut count = 0;
+                let is_outside = (0..2000).map_while(|_| mi_heap_new()).all(|heap| {
+                    count += 1;
+                    !mi_is_in_heap_region(ptr::from_ref(heap).cast())
+                });
+                // More than one chunk of records holds, and then no more.
+                is_outside && (200..2000).contains(&count)
             });
         }
 

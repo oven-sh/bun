@@ -1144,6 +1144,7 @@ impl<'s> Program<'s> {
             size_refusals_in_queries: 0,
             write_constraints_refused_for_size: Default::default(),
             variances_cut_short: Default::default(),
+            variances_taken_of_cycles: Default::default(),
             free_relaters: Vec::new(),
             spare_inferences: Vec::new(),
             reliability: 0,
@@ -2299,6 +2300,8 @@ pub struct Checker<'p, 's> {
     /// The arguments of `Checker::write_constraint` for which the answer is the error type, for no other reason than such a refusal.
     write_constraints_refused_for_size: crate::util::FxHashSet<(TypeId, TypeId, u16)>,
     variances_cut_short: FxHashMap<Sym, (u64, &'s [u8])>,
+    /// The variances of cycles that this task has taken from another one.
+    variances_taken_of_cycles: FxHashMap<Sym, &'s [u8]>,
     /// The index of each symbol in `Task::order_dependent_variances`.
     order_dependent: FxHashMap<Sym, u32>,
     /// `resolvedConstraintOfDistributive`. `None` is `noConstraintType`.

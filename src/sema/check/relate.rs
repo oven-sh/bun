@@ -2930,6 +2930,7 @@ impl<'p, 's> Checker<'p, 's> {
             return true;
         }
         self.p.variances.get(&self.task, &sym).is_some()
+            || self.variances_taken_of_cycles.contains_key(&sym)
     }
 
     /// True if `checkTypeParameterDeferred` has reached a declaration of the type parameter `param`
@@ -3111,6 +3112,9 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return self.take_shared_variances(sym, &[COVARIANT]);
         }
+        if let Some(taken) = self.variances_taken_of_cycles.get(&sym) {
+            return taken;
+        }
         // `links.variances = []VarianceFlags{}`: `sym` reads as empty until its measurement finishes.
         if self.variances_in_progress.contains(&sym) {
             self.note_variance_cycle(sym);
@@ -3272,6 +3276,12 @@ impl<'p, 's> Checker<'p, 's> {
     /// They're stored like one of this task's own results, so from now on `are_marker_arguments`
     /// recognizes the marker types of `sym`, as after a measurement.
     fn take_shared_variances(&mut self, sym: Sym, variances: &'s [u8]) -> &'s [u8] {
+        // Those of a cycle are published by the file that decides them, together with the comparisons that they come from.
+        // If this task committed them first, a file in between might not see them (`View::hides`).
+        if self.p.variances_of_cycles.lock().contains(&sym) {
+            self.variances_taken_of_cycles.insert(sym, variances);
+            return variances;
+        }
         let scope = self.begin_scope();
         match self.end_scope_as(scope, false) {
             Ok(stored) => self.p.variances.insert(&self.task, sym, variances, stored),

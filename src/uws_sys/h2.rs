@@ -43,8 +43,11 @@ type Stream = server::Stream<Host>;
 bun_opaque::opaque_ffi! { pub struct Response; }
 
 impl Response {
-    fn of<'a>(stream: &Rc<Stream>) -> &'a mut Self {
-        Self::as_handle(Rc::as_ptr(stream).cast_mut().cast())
+    fn of(stream: &Rc<Stream>) -> &Self {
+        Self::opaque_ref(Rc::as_ptr(stream).cast())
+    }
+    fn any(stream: &Rc<Stream>) -> AnyResponse {
+        AnyResponse::H2(Self::of(stream).as_mut_ptr())
     }
     fn stream(&self) -> ManuallyDrop<Rc<Stream>> {
         // SAFETY: from `of`. Its connection holds it for as long as a handler may.
@@ -162,7 +165,7 @@ impl Response {
         H: Fn(*mut UD, u64, AnyResponse) -> bool + Copy + 'static,
     {
         let handler: server::OnWritable<Host> = |stream, offset, ud| {
-            ud.is_null() || thunk::zst::<H>()(ud.cast(), offset, AnyResponse::H2(Self::of(stream)))
+            ud.is_null() || thunk::zst::<H>()(ud.cast(), offset, Self::any(stream))
         };
         self.stream().set_on_writable(Some(handler), ud.cast())
     }
@@ -174,7 +177,7 @@ impl Response {
         H: Fn(*mut UD, AnyResponse) + Copy + 'static,
     {
         if !ud.is_null() {
-            thunk::zst::<H>()(ud.cast(), AnyResponse::H2(Self::of(stream)));
+            thunk::zst::<H>()(ud.cast(), Self::any(stream));
         }
     }
     pub(crate) fn on_aborted<UD, H>(&mut self, _handler: H, ud: *mut UD)
@@ -201,7 +204,7 @@ impl Response {
     {
         let handler: server::OnData<Host> = |stream, chunk, is_last, ud| {
             if !ud.is_null() {
-                thunk::zst::<H>()(ud.cast(), AnyResponse::H2(Self::of(stream)), chunk, is_last);
+                thunk::zst::<H>()(ud.cast(), Self::any(stream), chunk, is_last);
             }
         };
         self.stream().set_on_data(Some(handler), ud.cast())

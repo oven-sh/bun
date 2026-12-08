@@ -4962,6 +4962,9 @@ impl<'p, 's> Checker<'p, 's> {
                 return b.shape;
             }
             Origin::Module(sym) => {
+                // `setStructuredTypeMembers` assigns `properties` after `getNamedMembers`, which resolves the aliases.
+                let entry = (origin, MembersInPlace::Empty, self.stack.len());
+                self.anonymous_members_in_place.push(entry);
                 for &(name, export) in self.files().exports_of_module(sym) {
                     if !self.symbol_is_value(export) {
                         continue;
@@ -4974,6 +4977,7 @@ impl<'p, 's> Checker<'p, 's> {
                         name_type: TypeId::UNRESOLVED,
                     });
                 }
+                self.anonymous_members_in_place.pop();
             }
             // `cloneTypeAsModuleType` over `getTypeWithSyntheticDefaultImportType`: the properties, never the signatures.
             Origin::Namespace {

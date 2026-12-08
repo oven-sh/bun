@@ -459,7 +459,8 @@ test("looking up a missing file doesn't get slower as the directory gets larger"
       output: `✓ No problems in ${count} files`,
       exitCode: 0,
     });
-    return Number(proc.resourceUsage()!.cpuTime.user);
+    // Linux knows the sum exactly, and splits it by what it finds at a few ticks.
+    return Number(proc.resourceUsage()!.cpuTime.total);
   }
   using one = project(i => `module${i}`);
   using many = project(i => `${i % 50}/module${i}`);

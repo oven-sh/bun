@@ -53092,6 +53092,10 @@
     "windows": 1200,
     "windows-aarch64": 980
   },
+  "cli/check/new-on-functions-in-cycles.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/no-infer-around-arguments.test.ts": {
     "default": 1300,
     "asan": 5500

@@ -559,8 +559,34 @@ impl<'p, 's> Checker<'p, 's> {
         if known.sig.is_none() {
             return Some(known);
         }
+        Some(self.with_known_signature(file, call, known.sig))
+    }
+
+    /// `checkCallExpression` for a call with the known signature `sig`.
+    #[cold]
+    #[inline(never)]
+    fn with_known_signature(
+        &mut self,
+        file: FileId,
+        call: ExprId,
+        sig: Option<SigId>,
+    ) -> ResolvedCall {
+        // `new` on something that isn't a constructor yields `any`.
+        if let ExprKind::New(c) = self.hir(file)[call].kind
+            && let Some(known) = sig
+            && let Some((of, func, _)) = self.sig_decl(self.types().sig_origin(known))
+            && !matches!(
+                self.hir(of)[func].kind,
+                FnKind::Constructor | FnKind::ConstructSignature | FnKind::ConstructorType
+            )
+        {
+            let callee = self.hir(file)[c].callee;
+            let constructed = self.type_constructed_by_function(file, callee, sig);
+            let ret = constructed.unwrap_or(TypeId::ANY);
+            return ResolvedCall { sig, ret };
+        }
         let ret = TypeId::UNRESOLVED;
-        Some(self.with_return_type(ResolvedCall { ret, ..known }))
+        self.with_return_type(ResolvedCall { sig, ret })
     }
 
     /// Call before the type is computed of an expression that `check_expression_in_flow_loop` then checks. Returns false if
@@ -633,10 +659,8 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(sig) = self.p.calls.get(&self.task, &(file, call)) {
             let key = (file, call);
             let Some(ret) = self.p.call_return_types.get(&self.task, &key) else {
-                cold_path();
                 // The signature was assigned in a cycle.
-                let ret = TypeId::UNRESOLVED;
-                return self.with_return_type(ResolvedCall { sig, ret });
+                return self.with_known_signature(file, call, sig);
             };
             return ResolvedCall { sig, ret };
         }
@@ -656,8 +680,7 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(raw) = self.provisional(Query::Call(file, call)) {
             let known: ResolvedCall = crate::table::Packed::unpack(raw);
             if known.sig.is_some() && self.is_cycle_behind_result(Query::Call(file, call)) {
-                let ret = TypeId::UNRESOLVED;
-                return self.with_return_type(ResolvedCall { ret, ..known });
+                return self.with_known_signature(file, call, known.sig);
             }
             return known;
         }

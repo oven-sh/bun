@@ -24,6 +24,7 @@ describe.skipIf(!!unsupported)("compile/aot/react-compiler", () => {
     "outside-variables-that-a-component-only-assigns",
     "list-of-two-spreads-in-a-component",
     "import-meta-glob",
+    "import-meta-require-in-a-component",
     "unmemoized-callbacks",
     "star-export-beside-component",
     "imports-of-dropped-code",

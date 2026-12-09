@@ -2274,8 +2274,11 @@ pub mod parse_worker {
         // JavaScriptCore implements `using` / `await using` natively, so when
         // targeting Bun there is no need to lower them.
         opts.features.lower_using = !target.is_bun();
-        opts.link_import_meta_require =
-            target.is_bun() && task.links_import_meta_require && !task.source_index.is_runtime();
+        // The hashbang of an entry point changes `target`. It does not change which resolver reads the import records.
+        opts.link_import_meta_require = target.is_bun()
+            && topts.target.is_bun()
+            && task.links_import_meta_require
+            && !task.source_index.is_runtime();
         opts.features.ascii_only = target.is_bun();
         opts.features.hot_module_reloading =
             output_format == options::Format::InternalBakeDev && !task.source_index.is_runtime();

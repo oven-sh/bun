@@ -28,6 +28,24 @@ use js_ast::OpCode as Op;
 // The 25+ per-variant `e_*` helpers are private; only `visit_expr` /
 // `visit_expr_as` are surfaced.
 
+/// A string literal, a template literal without a substitution, or these joined with `+`.
+fn is_written_as_constant_string(mut expr: Expr) -> bool {
+    fn is_literal(expr: &Expr) -> bool {
+        match &expr.data {
+            Data::EString(..) => true,
+            Data::ETemplate(template) => template.tag.is_none() && template.parts().is_empty(),
+            _ => false,
+        }
+    }
+    while let Data::EBinary(binary) = expr.data {
+        if binary.op != Op::BinAdd || !is_literal(&binary.right) {
+            return false;
+        }
+        expr = binary.left;
+    }
+    is_literal(&expr)
+}
+
 impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
     // PERF(port:noalias): `e: &mut Expr` is lowered to a `noalias` LLVM param, so reads
     // through `e` can be cached in registers across child recursion. The by-value
@@ -2066,8 +2084,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             false
         };
 
-        // Where `import.meta` starts, when the callee is `import.meta.require` and the call has one argument.
-        let mut import_meta_require_callee: Option<bun_ast::Loc> = None;
+        // The callee as written, when this is a call of `import.meta.require` to link.
+        let mut import_meta_require_callee: Option<Expr> = None;
 
         {
             let old_ce = p.options.ignore_dce_annotations;
@@ -2088,10 +2106,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 || matches!(e_.target.data, Data::ERequireResolveCallTarget)
             {
                 import_meta_require_callee = p.import_meta_require_callee.take();
-                if let Some(import_meta_loc) = import_meta_require_callee
-                    && (e_.args.len_u32() != 1 || e_.optional_chain.is_some())
+                // The specifier as written decides, so that `--minify-syntax`, which inlines a `const`, links the
+                // same calls.
+                if let Some(written) = import_meta_require_callee
+                    && (e_.args.len_u32() != 1
+                        || e_.optional_chain.is_some()
+                        || !is_written_as_constant_string(e_.args.slice()[0]))
                 {
-                    e_.target = p.value_for_import_meta_require(import_meta_loc, e_.target.loc);
+                    e_.target = written;
                     import_meta_require_callee = None;
                 } else {
                     p.options.ignore_dce_annotations = true;
@@ -2170,11 +2192,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         }
 
         if matches!(e_.target.data, Data::ERequireCallTarget) {
-            // Only a constant specifier makes `import.meta.require()` an import record.
-            if let Some(import_meta_loc) = import_meta_require_callee
+            if let Some(written) = import_meta_require_callee
                 && !matches!(e_.args.slice()[0].data, Data::EString(..))
             {
-                e_.target = p.value_for_import_meta_require(import_meta_loc, e_.target.loc);
+                e_.target = written;
                 return;
             }
 
@@ -2188,6 +2209,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 let state = TransposeState {
                     is_require_immediately_assigned_to_decl: used_as.is_initializer()
                         && matches!(first.data, Data::EString(..)),
+                    is_written_as_import_meta_require: import_meta_require_callee.is_some(),
                     loc: expr.loc,
                     ..Default::default()
                 };

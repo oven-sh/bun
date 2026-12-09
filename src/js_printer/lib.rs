@@ -2803,6 +2803,11 @@ pub(crate) mod __gated_printer {
             if record.kind != ImportKind::Dynamic {
                 self.print_space_before_identifier();
 
+                let is_written_import_meta_require = module_type == bundle_opts::Format::Esm
+                    && record
+                        .flags
+                        .contains(ImportRecordFlags::WRITTEN_AS_IMPORT_META_REQUIRE);
+
                 if self.options.inline_require_and_import_errors {
                     if record.path.is_disabled
                         && record.flags.contains(
@@ -2810,7 +2815,16 @@ pub(crate) mod __gated_printer {
                                 | ImportRecordFlags::WAS_UNRESOLVED,
                         )
                     {
-                        self.print_require_error(record.path.text);
+                        if is_written_import_meta_require {
+                            if let Some(mi) = self.module_info() {
+                                mi.flags.contains_import_meta = true;
+                            }
+                            self.print(b"import.meta.require(");
+                            self.print_import_record_path(record);
+                            self.print(b")");
+                        } else {
+                            self.print_require_error(record.path.text);
+                        }
                         if wrap {
                             self.print(b")");
                         }
@@ -2849,14 +2863,16 @@ pub(crate) mod __gated_printer {
                     self.print(b"(");
                 }
 
-                if record
-                    .flags
-                    .contains(ImportRecordFlags::CROSS_CHUNK_REQUIRE)
+                if is_written_import_meta_require
+                    || record
+                        .flags
+                        .contains(ImportRecordFlags::CROSS_CHUNK_REQUIRE)
                 {
                     // A split `require()`: the path is a sibling chunk, resolved
                     // relative to this chunk — not through the runtime's
                     // `__require`, which would resolve it relative to the
-                    // runtime's chunk.
+                    // runtime's chunk. A call written `import.meta.require()`
+                    // stays as written for the same reason.
                     if let Some(mi) = self.module_info() {
                         mi.flags.contains_import_meta = true;
                     }

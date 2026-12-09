@@ -472,9 +472,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
     pub(crate) has_hoisted_mock_stmt: bool,
 
     pub(crate) import_meta_glob_use: crate::lower::import_meta_glob::ImportMetaGlobUse,
-    /// Where `import.meta` starts in the `import.meta.require` callee that `maybe_rewrite_property_access` has just
-    /// turned into the `require` call target. `e_call` takes it, and puts the callee back unless it links the call.
-    pub(crate) import_meta_require_callee: Option<bun_ast::Loc>,
+    /// The `import.meta.require` callee that `maybe_rewrite_property_access` has just replaced with the `require` call
+    /// target. `e_call` takes it before it visits an argument, and puts it back unless the call is one to link.
+    pub(crate) import_meta_require_callee: Option<Expr>,
     /// The file assigns `import.meta.require`, so a call of it may not be a call of Bun's function.
     pub(crate) import_meta_require_is_assigned: bool,
     pub(crate) import_meta_glob_imports: List<'a, Stmt>,
@@ -1655,12 +1655,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     self.source.range_of_string(arg.loc),
                     &path,
                 );
-                self.import_records.items_mut()[import_record_index as usize]
-                    .flags
-                    .set(
-                        bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS,
-                        handles_import_errors,
-                    );
+                let flags =
+                    &mut self.import_records.items_mut()[import_record_index as usize].flags;
+                flags.set(
+                    bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS,
+                    handles_import_errors,
+                );
+                flags.set(
+                    bun_ast::ImportRecordFlags::WRITTEN_AS_IMPORT_META_REQUIRE,
+                    state.is_written_as_import_meta_require,
+                );
                 self.import_records_for_current_part
                     .push(import_record_index);
                 if self.options.features.lists_loads && self.while_loading.functions_around == 0 {
@@ -5766,26 +5770,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         }
     }
 
-    /// `import.meta.require`, as the visit leaves a property of `import.meta`.
-    pub(crate) fn value_for_import_meta_require(
-        &mut self,
-        import_meta_loc: bun_ast::Loc,
-        name_loc: bun_ast::Loc,
-    ) -> Expr {
-        let target = Expr {
-            data: js_ast::ExprData::EImportMeta(E::ImportMeta),
-            loc: import_meta_loc,
-        };
-        self.new_expr(
-            E::Dot {
-                target,
-                name: b"require".into(),
-                name_loc,
-                can_be_removed_if_unused: true,
-                ..Default::default()
-            },
-            import_meta_loc,
-        )
+    /// Whether a call of `import.meta.require` at the callee that is being visited can become an import record.
+    pub(crate) fn may_link_import_meta_require_call(&self) -> bool {
+        self.options.link_import_meta_require
+            && !self.import_meta_require_is_assigned
+            && !self.is_control_flow_dead
+            // The first visit has left this call for run time. Now its argument can be an inlined value.
+            && !self.is_revisit_for_substitution
+            // `--drop=import.meta.require`
+            && !self.method_call_must_be_replaced_with_undefined
     }
 
     #[inline]

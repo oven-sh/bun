@@ -600,21 +600,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                         }
                     }
 
-                    // A call of `import.meta.require` goes the way of a call of `require`. `e_call` puts this
-                    // callee back unless the call has one constant argument.
-                    if used_as == UsedAs::CallTarget
-                        && name == b"require"
-                        && p.options.link_import_meta_require
-                        && !p.is_control_flow_dead
-                        && !p.import_meta_require_is_assigned
-                    {
-                        debug_assert!(p.import_meta_require_callee.is_none());
-                        p.import_meta_require_callee = Some(target.loc);
-                        return Some(p.value_for_require(name_loc));
-                    }
-
                     // Make all property accesses on `import.meta.url` side effect free.
-                    return Some(p.new_expr(
+                    let written = p.new_expr(
                         E::Dot {
                             target,
                             name: name_static,
@@ -623,7 +610,18 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                             ..Default::default()
                         },
                         target.loc,
-                    ));
+                    );
+
+                    if used_as == UsedAs::CallTarget
+                        && name == b"require"
+                        && p.may_link_import_meta_require_call()
+                    {
+                        debug_assert!(p.import_meta_require_callee.is_none());
+                        p.import_meta_require_callee = Some(written);
+                        return Some(p.value_for_require(name_loc));
+                    }
+
+                    return Some(written);
                 }
                 js_ast::ExprData::ERequireCallTarget => {
                     if name == b"main" {

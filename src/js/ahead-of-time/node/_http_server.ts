@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b50baff202cf0ee23837eb654251965e91990fc749c8e1a14333b2112f8738ab.
+// Written against that file with the SHA-256 bea980338f82c46913cd1df0a047fed24d2bc89714e4e6e3a2428280bbc8f752.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -85,6 +85,7 @@ const http = require("internal/http");
 const netSymbols = require("internal/net/symbols");
 const kForeignListener: typeof netSymbols.kForeignListener = netSymbols.kForeignListener;
 const kHandleClosed: typeof netSymbols.kHandleClosed = netSymbols.kHandleClosed;
+const kRealListen: typeof netSymbols.kRealListen = netSymbols.kRealListen;
 const kSharesWrites: typeof netSymbols.kSharesWrites = netSymbols.kSharesWrites;
 const readInProgress = netSymbols.readInProgress;
 const kSNIContexts: typeof netSymbols.kSNIContexts = netSymbols.kSNIContexts;
@@ -113,7 +114,6 @@ const kMadeOverHandle: typeof http.kMadeOverHandle = http.kMadeOverHandle;
 // A literal: a call of Symbol while this file loads is one that a program can count.
 const kResponseMadeOverHandle = { __proto__: null } as $Node.ServerResponseOptions;
 const kLeaveHttp: typeof http.kLeaveHttp = http.kLeaveHttp;
-const kRealListen: typeof http.kRealListen = http.kRealListen;
 const kUpgradeStream: typeof http.kUpgradeStream = http.kUpgradeStream;
 const tlsSymbol: typeof http.tlsSymbol = http.tlsSymbol;
 const kPendingCallbacks: typeof http.kPendingCallbacks = http.kPendingCallbacks;
@@ -732,6 +732,16 @@ declare global {
       [kHttpAllowHalfOpen]: boolean;
       [kMaxHeadersCount]: number | null;
       [kOptimizeEmptyRequests]: boolean;
+      [kRealListen](
+        tls: HttpServerTLSOptions | null,
+        port: number | string | undefined,
+        host: string | undefined,
+        socketPath: string | undefined,
+        reusePort: boolean,
+        ipv6Only: boolean,
+        fd?: number,
+        wildcard?: string,
+      ): void;
     }
 
     type HttpServerConstructor = typeof Server;
@@ -3916,6 +3926,8 @@ const enum ExchangeFlags {
   was_implicit_from_end = 1 << 19,
   // Somebody has reached one of those names with a key that is a value.
   is_looked_at = 1 << 20,
+  // The first write() went out with a head that has a Content-Length.
+  has_counted_body = 1 << 21,
   may_have_taken_head = took_head | is_looked_at | has_stand_in,
   may_be_detached = is_detached | is_looked_at | has_stand_in,
   may_count_bytes = counts_bytes | is_looked_at | has_stand_in,
@@ -5671,8 +5683,16 @@ ServerResponse.prototype.end = function (
       !(!chunk && handleFlags & NodeHTTPResponseFlags.ended) &&
       !(handleFlags & NodeHTTPResponseFlags.socket_closed)
     ) {
-      isQueued = handle.bufferedAmount > 0;
-      draining = handle.end(chunk, encoding, undefined, strictContentLength(this, true, true))! < 0;
+      const strict = strictContentLength(this, true, true);
+      let ended =
+        chunk == null && (exchange.flags & ExchangeFlags.has_counted_body) !== 0
+          ? handle.endWrittenBody(strict)
+          : undefined;
+      if (ended === undefined) {
+        isQueued = handle.bufferedAmount > 0;
+        ended = handle.end(chunk, encoding, undefined, strict)!;
+      }
+      draining = ended < 0;
     }
   }
   this._header = " ";
@@ -6064,17 +6084,37 @@ function writeToHandle(
   strict: number | undefined,
 ): number {
   if (res._headerSent) return handle.write(chunk, encoding, undefined, strict);
-  const renderedHeaders = renderNativeHeaders(res, exchange, exchange !== undefined && exchange.response === res);
-  const result = handle.writeHeadAndWrite(
-    statusCodeToSend(res),
-    statusMessageToSend(res),
-    renderedHeaders as string[],
+  const isOfExchange = exchange !== undefined && exchange.response === res;
+  const renderedHeaders = renderNativeHeaders(res, exchange, isOfExchange) as string[];
+  const statusCode = statusCodeToSend(res);
+  const statusMessage = statusMessageToSend(res);
+  const autoHeaders = renderedAutoHeaders;
+  const keepAliveSecs = renderedKeepAliveSecs;
+  let result: number | undefined;
+  // The higher bits are for bodies that no Content-Length counts.
+  if (autoHeaders < AutoHeaders.transfer_encoding_chunked) {
+    result = handle.writeFirstChunk(
+      statusCode,
+      statusCode === 200 && statusMessage === "OK" ? undefined : statusMessage,
+      renderedHeaders,
+      chunk,
+      encoding,
+      strict,
+      autoHeaders,
+      keepAliveSecs,
+    );
+    if (result !== undefined && isOfExchange) exchange.flags |= ExchangeFlags.has_counted_body;
+  }
+  result ??= handle.writeHeadAndWrite(
+    statusCode,
+    statusMessage,
+    renderedHeaders,
     chunk,
     encoding,
     undefined,
     strict,
-    renderedAutoHeaders,
-    renderedKeepAliveSecs,
+    autoHeaders,
+    keepAliveSecs,
   );
   res._header = " ";
   res._headerSent = true;

@@ -181,6 +181,14 @@ impl Checker<'_, '_> {
             let mut flags = tuple_element_flags(hir, elem);
             if flags.contains(ElemFlags::VARIADIC) {
                 let ty = self.type_from_node(file, elem.ty);
+                // `isArrayLikeType` compares a tuple with `anyReadonlyArrayType`.
+                let is_tuple = self.is_tuple(ty);
+                if is_tuple
+                    && let &[element] = self.type_arguments(ty)
+                    && (self.types().deferred(element)).is_some_and(|it| it.file == file)
+                {
+                    self.type_arguments(element);
+                }
                 if !self.is_array_like(ty) {
                     let start = hir.skip_trivia_of_node_at(elem.start);
                     self.error_at((file, start, self.end_of_tuple_elem(file, e)), 2574, &[]);

@@ -18,7 +18,7 @@ use super::{EventLoopTimer, EventLoopTimerState, EventLoopTimerTag};
 
 const NS_PER_S: i64 = bun_core::time::NS_PER_S as i64;
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// This is `WTF::RunLoop::TimerBase` from WebKit — opaque FFI handle.
     pub(crate) struct RunLoopTimer;
 }

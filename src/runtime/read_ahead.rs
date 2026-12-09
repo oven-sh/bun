@@ -38,12 +38,9 @@ extern "C" fn Bun__hasChangedRequireExtensions(global: &JSGlobalObject) -> bool 
     has_changed_extensions(global.bun_vm())
 }
 
-/// # Safety
-/// `path` points to `len` bytes.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__Lint__isInKnownPackage(path: *const u8, len: usize) -> bool {
-    // SAFETY: the caller's contract.
-    is_in_known_package(unsafe { bun_core::ffi::slice(path, len) })
+// HOST_EXPORT(Bun__Lint__isInKnownPackage, c)
+pub(crate) fn lint_is_in_known_package(path: &[u8]) -> bool {
+    is_in_known_package(path)
 }
 
 fn has_changed_extensions(vm: &VirtualMachine) -> bool {

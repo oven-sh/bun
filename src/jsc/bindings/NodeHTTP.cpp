@@ -565,8 +565,11 @@ private:
     WTF::Vector<String> m_converted;
 };
 
-template<bool isSSL>
-static bool tryWriteWholeResponse(uWS::HttpResponse<isSSL>* response, std::string_view status, JSC::JSArray* pairs, uint32_t autoHeaderBits, uint32_t keepAliveTimeoutSecs, std::string_view body)
+enum class BodyPart : uint8_t { Whole,
+    First };
+
+template<BodyPart part, bool isSSL>
+static bool tryWriteHeadAndBody(uWS::HttpResponse<isSSL>* response, std::string_view status, JSC::JSArray* pairs, uint32_t autoHeaderBits, uint32_t keepAliveTimeoutSecs, std::string_view body)
 {
     using Data = uWS::HttpResponseData<isSSL>;
     ResponseHead head(status, autoHeaderBits, keepAliveTimeoutSecs);
@@ -580,6 +583,12 @@ static bool tryWriteWholeResponse(uWS::HttpResponse<isSSL>* response, std::strin
         | Data::HTTP_FRAMING_DECIDED | Data::HTTP_NODE_HAS_RESPONSE_TRAILERS;
     if ((state & framedOtherwise) || httpResponseData->offset)
         return false;
+    // Without a Content-Length, the parts of a body are chunks.
+    if constexpr (part == BodyPart::First) {
+        if (!(state & Data::HTTP_WROTE_CONTENT_LENGTH_HEADER))
+            return false;
+        state |= Data::HTTP_WRITE_CALLED;
+    }
 
     char digits[uWS::utils::U64_MAX_DIGITS];
     std::string_view contentLength;
@@ -602,6 +611,8 @@ static bool tryWriteWholeResponse(uWS::HttpResponse<isSSL>* response, std::strin
     }
     at = ResponseHead::append(at, "\r\n"sv);
     ResponseHead::append(at, body);
+    if constexpr (part == BodyPart::First)
+        response->resetTimeout();
     return true;
 }
 
@@ -628,7 +639,8 @@ extern "C" bool NodeHTTPServer__bytesOfChunk(EncodedJSValue encodedChunk, const 
     return true;
 }
 
-extern "C" bool NodeHTTPServer__writeWholeResponse(bool isSSL, void* response, const char* status, size_t statusLength, EncodedJSValue headers, uint32_t autoHeaderBits, uint32_t keepAliveTimeoutSecs, const char* body, size_t bodyLength)
+template<BodyPart part>
+static bool writeHeadAndBody(bool isSSL, void* response, const char* status, size_t statusLength, EncodedJSValue headers, uint32_t autoHeaderBits, uint32_t keepAliveTimeoutSecs, const char* body, size_t bodyLength)
 {
     auto* pairs = dynamicDowncast<JSC::JSArray>(JSValue::decode(headers));
     if (!pairs)
@@ -636,8 +648,18 @@ extern "C" bool NodeHTTPServer__writeWholeResponse(bool isSSL, void* response, c
     std::string_view statusText(status, statusLength);
     std::string_view bodyText = bodyLength ? std::string_view(body, bodyLength) : std::string_view();
     if (isSSL)
-        return tryWriteWholeResponse<true>(reinterpret_cast<uWS::HttpResponse<true>*>(response), statusText, pairs, autoHeaderBits, keepAliveTimeoutSecs, bodyText);
-    return tryWriteWholeResponse<false>(reinterpret_cast<uWS::HttpResponse<false>*>(response), statusText, pairs, autoHeaderBits, keepAliveTimeoutSecs, bodyText);
+        return tryWriteHeadAndBody<part, true>(reinterpret_cast<uWS::HttpResponse<true>*>(response), statusText, pairs, autoHeaderBits, keepAliveTimeoutSecs, bodyText);
+    return tryWriteHeadAndBody<part, false>(reinterpret_cast<uWS::HttpResponse<false>*>(response), statusText, pairs, autoHeaderBits, keepAliveTimeoutSecs, bodyText);
+}
+
+extern "C" bool NodeHTTPServer__writeWholeResponse(bool isSSL, void* response, const char* status, size_t statusLength, EncodedJSValue headers, uint32_t autoHeaderBits, uint32_t keepAliveTimeoutSecs, const char* body, size_t bodyLength)
+{
+    return writeHeadAndBody<BodyPart::Whole>(isSSL, response, status, statusLength, headers, autoHeaderBits, keepAliveTimeoutSecs, body, bodyLength);
+}
+
+extern "C" bool NodeHTTPServer__writeFirstChunk(bool isSSL, void* response, const char* status, size_t statusLength, EncodedJSValue headers, uint32_t autoHeaderBits, uint32_t keepAliveTimeoutSecs, const char* body, size_t bodyLength)
+{
+    return writeHeadAndBody<BodyPart::First>(isSSL, response, status, statusLength, headers, autoHeaderBits, keepAliveTimeoutSecs, body, bodyLength);
 }
 
 template<bool isSSL>
@@ -802,11 +824,11 @@ extern "C" void WebCore__FetchHeaders__toUWSResponse(WebCore::FetchHeaders* arg0
     }
 }
 
-extern "C" void WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade(WebCore::FetchHeaders* arg0, bool isSSL, void* arg1)
+extern "C" void WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade(WebCore::FetchHeaders* arg0, UWSResponseKind kind, void* arg1)
 {
-    if (isSSL) {
+    if (kind == UWSResponseKind::SSL) {
         writeFetchHeadersToUWSResponse<true>(*arg0, reinterpret_cast<uWS::HttpResponse<true>*>(arg1));
-    } else {
+    } else if (kind == UWSResponseKind::TCP) {
         writeFetchHeadersToUWSResponse<true>(*arg0, reinterpret_cast<uWS::HttpResponse<false>*>(arg1));
     }
 }

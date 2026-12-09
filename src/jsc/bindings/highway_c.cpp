@@ -1,6 +1,13 @@
-// The kernel of the lexer in src/cc. It is called for 64 bytes at a time, so it has no dispatch to pay for.
+// The kernels of the lexer in src/cc.
 
+#undef HWY_DISABLED_TARGETS
+#define HWY_DISABLED_TARGETS (HWY_ALL_SVE | (HWY_AVX2 - 1))
+
+#undef HWY_TARGET_INCLUDE
+#define HWY_TARGET_INCLUDE "highway_c.cpp"
+#include <hwy/foreach_target.h>
 #include <hwy/highway.h>
+#include "highway_dispatch.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -11,6 +18,26 @@ namespace HWY_NAMESPACE {
 
 namespace hn = hwy::HWY_NAMESPACE;
 
+size_t LengthAheadOfTripleImpl(const uint8_t* text, size_t len, const uint8_t* tables)
+{
+    const hn::CappedTag<uint8_t, 32> d;
+    const size_t N = hn::Lanes(d);
+    const auto table = [&](size_t i) { return hn::LoadDup128(d, tables + i * 16); };
+    const auto rows0 = table(0), columns0 = table(1), rows1 = table(2), columns1 = table(3), rows2 = table(4), columns2 = table(5);
+    const auto bits = [&](const uint8_t* at, auto rows, auto columns) {
+        const auto bytes = hn::LoadU(d, at);
+        return hn::And(hn::TableLookupBytes(rows, hn::ShiftRight<4>(bytes)), hn::TableLookupBytes(columns, hn::And(bytes, hn::Set(d, uint8_t { 15 }))));
+    };
+    size_t at = 0;
+    for (; at + N + 2 <= len; at += N) {
+        const auto all = hn::And(hn::And(bits(text + at, rows0, columns0), bits(text + at + 1, rows1, columns1)), bits(text + at + 2, rows2, columns2));
+        const auto none = hn::Eq(all, hn::Zero(d));
+        if (!hn::AllTrue(d, none)) return at + hn::FindKnownFirstTrue(d, hn::Not(none));
+    }
+    return at;
+}
+
+#if HWY_TARGET == HWY_STATIC_TARGET
 static HWY_INLINE void ClassifyCImpl(const uint8_t* text, uint64_t* solid, uint64_t* goesOn)
 {
     const hn::FixedTag<uint8_t, 16> d;
@@ -40,13 +67,28 @@ static HWY_INLINE void ClassifyCImpl(const uint8_t* text, uint64_t* solid, uint6
     *solid = ~space;
     *goesOn = ~(other | other << 1) | second;
 }
+#endif
 
 } // namespace HWY_NAMESPACE
 } // namespace bun
 HWY_AFTER_NAMESPACE();
 
-// `text` has 65 bytes, the first of which lies ahead of those that are classified.
+#if HWY_ONCE
+namespace bun {
+
+HWY_EXPORT(LengthAheadOfTripleImpl);
+
+// `tables` has 96 bytes. It leaves the end of the text to the caller.
+extern "C" size_t highway_length_ahead_of_triple(const uint8_t* text, size_t len, const uint8_t* tables)
+{
+    return BUN_HWY_DISPATCH(LengthAheadOfTripleImpl)(text, len, tables);
+}
+
+// `text` has 65 bytes, the first of which lies ahead of those that are classified. So few would not pay for a dispatch.
 extern "C" __attribute__((always_inline)) void highway_classify_c(const uint8_t* text, uint64_t* solid, uint64_t* goesOn)
 {
-    bun::HWY_STATIC_DISPATCH(ClassifyCImpl)(text, solid, goesOn);
+    HWY_STATIC_DISPATCH(ClassifyCImpl)(text, solid, goesOn);
 }
+
+} // namespace bun
+#endif

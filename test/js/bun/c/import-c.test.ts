@@ -2108,6 +2108,30 @@ test.skipIf(!isSupported || isDebug || isASAN)("there may be any number of threa
   expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 0 });
 });
 
+test.concurrent.skipIf(!isSupported)("splices and `__COUNTER__` are found wherever they are in a file", async () => {
+  const files: Record<string, string> = {};
+  const counters = ["__COUNTER__", "__COUN\\\nTER__", "__COUNTE\\ \nR__", "\\\n__COUNTER__"];
+  for (let i = 0; i < 68; i++) {
+    const [ahead, behind] = [Buffer.alloc(i, " "), Buffer.alloc(67 - i, " ")];
+    const counter = counters[i % counters.length];
+    files[`a${i}.c`] = `${ahead}static inline int a(void) { return ${counter}; } int f(void) { return ${counter}; }`;
+    files[`b${i}.c`] = `${ahead}int f(void) { ret\\\r\nurn 1; }${behind}\\\n`;
+  }
+  const names = JSON.stringify(Object.keys(files));
+  files["index.js"] = `console.log(${names}.filter(name => require("./" + name).f() !== 1).join());`;
+  expect(await run(files, "index.js")).toMatchObject({ stdout: "", stderr: "", exitCode: 0 });
+});
+
+test.concurrent.skipIf(!isSupported)("a table that is longer than what is stored at once", async () => {
+  const numbers = Array.from({ length: 40_000 }, (_, i) => (i % 7 ? i : -i));
+  const source = `static const int flat[] = { ${numbers}, }, rows[][3] = { ${numbers}, };
+    int main(void) {
+      for (int i = 0; i < ${numbers.length}; i++) if (flat[i] != (i % 7 ? i : -i) || rows[i / 3][i % 3] != flat[i]) return 1;
+      return sizeof flat != ${numbers.length * 4} || sizeof rows != ${Math.ceil(numbers.length / 3) * 12};
+    }`;
+  expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 0 });
+});
+
 // Every fixture prints what is in the file beside it, which is the output of clang's build.
 describe.skipIf(!isSupported).concurrent("programs", () => {
   const fixtures = join(import.meta.dir, "fixtures");

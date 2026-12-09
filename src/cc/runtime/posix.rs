@@ -371,10 +371,11 @@ pub fn append_with_huge_pages<R>(
     const HUGE_PAGE: usize = 2 << 20;
     let spare = vector.spare_capacity_mut();
     let skipped = spare.as_ptr().addr().wrapping_neg() % HUGE_PAGE;
-    let whole = bytes.min(spare.len()).saturating_sub(skipped) / HUGE_PAGE * HUGE_PAGE;
-    if whole == 0 {
+    if bytes.min(spare.len()) < skipped + HUGE_PAGE {
         return append(vector);
     }
+    let room = (spare.len() - skipped) / HUGE_PAGE * HUGE_PAGE;
+    let whole = (bytes - skipped).next_multiple_of(HUGE_PAGE).min(room);
     let start = spare[skipped..].as_mut_ptr().cast();
     // SAFETY: hints, which change no contents.
     let advise = |how| unsafe { libc::madvise(start, whole, how) };

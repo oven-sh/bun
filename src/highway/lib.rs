@@ -213,6 +213,8 @@ unsafe extern "C" {
 
     fn highway_byte_set_prefix_length(text: *const u8, len: usize, set: &ByteSet) -> usize;
 
+    fn highway_length_ahead_of_triple(text: *const u8, len: usize, triples: &Triples) -> usize;
+
     safe fn highway_classify_c(text: &[u8; 65], solid: &mut u64, goes_on: &mut u64);
 
     fn highway_png_unfilter(
@@ -674,6 +676,50 @@ pub fn scalar_classify_c(text: &[u8; 65]) -> (u64, u64) {
         goes_on |= u64::from(is_second || (is_word(byte) && (is_word(ahead) || i == 0))) << i;
     }
     (solid, goes_on)
+}
+
+/// Up to eight kinds of sequences of three bytes, to be built at compile time.
+#[repr(C)]
+pub struct Triples([[[u8; 16]; 2]; 3]);
+
+impl Triples {
+    /// For each kind the bytes that may be first, second and third. None stands for all.
+    pub const fn new(kinds: &[[&[u8]; 3]]) -> Self {
+        let (mut tables, mut i) = ([[[0; 16]; 2]; 3], 0);
+        while i < kinds.len() * 3 {
+            let (bytes, [rows, columns]) = (kinds[i / 3][i % 3], &mut tables[i % 3]);
+            let mut j = 0;
+            while j < if bytes.is_empty() { 16 } else { bytes.len() } {
+                let byte = if bytes.is_empty() {
+                    j * 17
+                } else {
+                    bytes[j] as usize
+                };
+                rows[byte >> 4] |= 1 << (i / 3);
+                columns[byte & 15] |= 1 << (i / 3);
+                j += 1;
+            }
+            i += 1;
+        }
+        Self(tables)
+    }
+
+    /// Where one may begin: the halves of the bytes that are listed together also match crosswise, and all matches behind the end.
+    pub fn index_of_candidate(&self, text: &[u8]) -> Option<usize> {
+        let is_candidate = |&at: &usize| {
+            let each = text[at..].iter().zip(&self.0);
+            let kinds = each.map(|(&byte, [rows, columns])| {
+                rows[usize::from(byte >> 4)] & columns[usize::from(byte & 15)]
+            });
+            kinds.fold(!0, |all, it| all & it) != 0
+        };
+        let ahead = match scalar_only(text.len()) {
+            true => 0,
+            // SAFETY: text.ptr/len are a valid readable range.
+            false => unsafe { highway_length_ahead_of_triple(text.as_ptr(), text.len(), self) },
+        };
+        (ahead..text.len()).find(is_candidate)
+    }
 }
 
 /// A set of bytes, to be built at compile time.

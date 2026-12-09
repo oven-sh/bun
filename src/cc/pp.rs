@@ -228,6 +228,12 @@ impl Global {
             lists = known..self.files.len();
         }
     }
+    pub(crate) fn note_mention(&mut self, of: u8) {
+        // `__COUNTER__` counts in the order of the text.
+        self.expands_bodies |= of & COUNTER != 0;
+        self.declares_bound |= of & END_OF_SET != 0;
+        self.has_traps |= of & MASK_OF_TRAPS != 0;
+    }
     pub(crate) fn open_source(&mut self, Source { path, contents }: Source<'_>) -> Option<u32> {
         let hash = crate::link::hash(path);
         let at = self.file_index.partition_point(|known| known.0 < hash);
@@ -246,7 +252,7 @@ impl Global {
                 }),
             }
         });
-        let f = loaded.map(|(start, len)| {
+        let f = loaded.map(|(start, len, mentioned)| {
             self.bytes_read += len as u64;
             let file = File {
                 path: path.to_vec(),
@@ -255,8 +261,7 @@ impl Global {
                 guard: 0,
                 lines: Vec::new(),
             };
-            // `__COUNTER__` counts in the order of the text. Its end is faster to look for.
-            self.expands_bodies |= bun_highway::memmem(file.text(&self.text), b"UNTER__").is_some();
+            self.note_mention(mentioned);
             self.files.push(file);
             self.files.len() as u32 - 1
         });
@@ -1005,7 +1010,7 @@ impl Tu {
         self.check_sizes()?;
         let mut s = vec![b'"'];
         for &t in self.toks.slice(start, end) {
-            if s.len() > MOST_BYTES_OF_TEXT {
+            if s.len() > MOST_BYTES_OF_TEXT / 4 {
                 return self.err_at(At::Macro, "macro expansion is too large");
             }
             if t.has(SPACE) && s.len() > 1 {
@@ -1518,7 +1523,8 @@ impl Tu {
         let Some(it) = resource else {
             return self.err_at(At::Text, "could not embed this");
         };
-        if it.bytes.len() > MOST_BYTES_OF_TEXT / 4 {
+        self.check_sizes()?;
+        if it.bytes.len() > MOST_BYTES_OF_TEXT / 8 {
             return self.err_at(At::Text, "the file is too large");
         }
         let mut text = it.if_empty;

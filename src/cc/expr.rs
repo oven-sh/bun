@@ -2608,7 +2608,7 @@ impl Tu {
             self.next()?;
         }
         for &at in parts[..n.min(8)].iter().chain(more.iter()) {
-            if out.len() > MOST_BYTES_OF_TEXT {
+            if out.len() > MOST_BYTES_OF_TEXT / 4 {
                 return self.err("the string is too long");
             }
             let (s, mut p) = (&*self.g.text, at as usize);
@@ -2620,10 +2620,18 @@ impl Tu {
                 if s[p] == b'\n' || s[p] == 0 {
                     return self.err("unterminated string");
                 }
-                if s[p] != b'\\' && ty == T_CHAR {
-                    out.push(s[p]);
-                    p += 1;
-                    continue;
+                if ty == T_CHAR {
+                    let &[c, kind, high, low, behind] = chunk(s, p);
+                    let [high, low, behind] = [high, low, behind].map(|c| HEX_DIGITS[c as usize]);
+                    if c != b'\\' {
+                        out.push(c);
+                        p += 1;
+                        continue;
+                    } else if kind == b'x' && high | low < 16 && behind > 15 {
+                        out.push(high << 4 | low);
+                        p += 4;
+                        continue;
+                    }
                 }
                 let mut ucn = false;
                 let Some(c) = Self::unescape(s, &mut p, ty != T_CHAR, &mut ucn) else {

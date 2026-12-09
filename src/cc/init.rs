@@ -453,6 +453,14 @@ impl Tu {
             }
             let level = self.levels.n() - 1;
             let (mut ety, mut eoff, mut em) = self.element(self.levels[level]);
+            if d.at != 0
+                && matches!(self.tok.k(), SMALL | NUM | MINUS)
+                && ranges.is_empty()
+                && self.store_integers(d, ety, eoff)?
+            {
+                len = len.max(self.levels[base].i + (level != base) as i64);
+                continue;
+            }
             if self.tok.k() == LC {
                 self.initializer(d, ety, eoff, em)?;
             } else {
@@ -511,6 +519,72 @@ impl Tu {
             self.check_room(d, d.end, 0)?;
         }
         Ok(len)
+    }
+    /// Tables are long. From this element of an array on, as many as are plain integers with a comma behind them. False if there is none.
+    fn store_integers(&mut self, d: &mut Dest, ty: Ty, off: i64) -> Res<bool> {
+        const MOST_AT_ONCE: i64 = 1 << 14;
+        let l = *self.levels.last();
+        let array = *self.t(l.ty);
+        if array.kind != KARRAY || !(KBOOL + 1..KI128).contains(&self.kind(ty)) || off < d.high {
+            return Ok(false);
+        }
+        let size = self.t(ty).size;
+        let left = if array.len < 0 {
+            i64::MAX
+        } else {
+            array.len - l.i
+        };
+        let end = (left.min(MOST_AT_ONCE) * size) as usize;
+        let mut bytes = core::mem::take(&mut self.g.link.strbuf);
+        bytes.clear();
+        while bytes.len() < end {
+            let is_negative = self.tok.k() == MINUS;
+            let at = self.cp + is_negative as u32;
+            let number = if is_negative {
+                self.toks[self.cp]
+            } else {
+                self.tok
+            };
+            let value = match number.k() {
+                SMALL => self.idents[number.v()].sym as u64,
+                NUM if !is_negative => {
+                    let (s, p) = (&*self.g.text, number.v() as usize);
+                    match plain_integer(s, p) {
+                        Some((value, end)) if end == num_end(s, p + 1) => value,
+                        _ => break,
+                    }
+                }
+                _ => break,
+            };
+            let is_in_text = self.ctxs.is_empty() && self.ce == at;
+            if is_negative && !number.has(DONE) {
+                break;
+            } else if is_in_text && self.g.text[self.p] == b',' {
+                (self.cp, self.p) = (at, self.p + 1);
+            } else if self.toks[at].k() == lex::COMMA && self.toks[at].has(DONE) {
+                self.cp = at + 1;
+            } else {
+                break;
+            }
+            let value = if is_negative {
+                value.wrapping_neg()
+            } else {
+                value
+            };
+            bytes.extend_from_slice(&value.to_le_bytes()[..size as usize]);
+            if self.ctxs.is_empty() && self.ce == self.cp {
+                self.p = listed_integers(&self.g.text, self.p, size as usize, end, &mut bytes);
+            }
+            self.next()?;
+        }
+        let stored = bytes.len() as i64;
+        self.check_room(d, off, stored)?;
+        self.g.link.write(d.at + off as u32, &bytes);
+        self.g.link.strbuf = bytes;
+        self.levels.last().i += stored / size;
+        d.high = d.high.max(off + stored);
+        d.end = d.end.max(d.high);
+        Ok(stored != 0)
     }
     fn end_braces_of_scalar(&mut self) -> Res {
         let mark = self.mark();

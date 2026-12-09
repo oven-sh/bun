@@ -276,6 +276,8 @@ pub(super) struct Block {
     /// If there are several, each has no other successor.
     pub(super) preds: Vec<B>,
     pub(super) succs: Vec<B>,
+    /// Where it is likely to be among those of its successor.
+    pub(super) place_among_preds: u32,
     /// Its number among the labels whose address is taken, from 1 on.
     pub(super) label: u32,
     pub(super) is_cold: bool,
@@ -767,8 +769,16 @@ impl Func {
         v
     }
     pub(super) fn index_of_pred(&self, block: B, pred: B) -> u32 {
-        let at = self.block(block).preds.iter().position(|&it| it == pred);
+        let (preds, likely) = (&self.block(block).preds, self.block(pred).place_among_preds);
+        if preds.get(likely as usize) == Some(&pred) {
+            return likely;
+        }
+        let at = preds.iter().position(|&it| it == pred);
         at.expect("leads there") as u32
+    }
+    fn push_pred(&mut self, block: B, pred: B) {
+        self.block_mut(pred).place_among_preds = self.block(block).preds.len() as u32;
+        self.block_mut(block).preds.push(pred);
     }
     #[inline(always)]
     pub(super) fn incoming(&self, phi: V, index: u32) -> V {
@@ -781,7 +791,7 @@ impl Func {
     /// The block has no phis.
     pub(super) fn link(&mut self, from: B, to: B) {
         self.block_mut(from).succs.push(to);
-        self.block_mut(to).preds.push(from);
+        self.push_pred(to, from);
     }
     pub(super) fn jump(&mut self, from: B, to: B) {
         self.append(from, Inst::new(JMP, VOID, 0, 0, 0, 0));
@@ -806,7 +816,7 @@ impl Func {
             }
             self.set_incoming(phi, count, value);
         }
-        self.block_mut(block).preds.push(pred);
+        self.push_pred(block, pred);
     }
     /// Leaves the successors of the predecessor alone.
     pub(super) fn remove_pred(&mut self, of: B, pred: B) {
@@ -816,11 +826,14 @@ impl Func {
             let at = self.at(self.block(of).phis[i]).a;
             self.extra[at + index] = self.extra[at + last];
         }
+        let moved = self.block(of).preds[last as usize];
+        self.block_mut(moved).place_among_preds = index;
         self.block_mut(of).preds.swap_remove(index as usize);
     }
     pub(super) fn replace_pred(&mut self, of: B, old: B, new: B) {
         let index = self.index_of_pred(of, old);
         self.block_mut(of).preds[index as usize] = new;
+        self.block_mut(new).place_among_preds = index;
     }
     pub(super) fn replace_succ(&mut self, block: B, old: B, new: B) {
         let mut all = self.block_mut(block).succs.iter_mut();

@@ -140,7 +140,7 @@ impl Link {
         }
     }
 
-    /// As far as the text of the program, objects and archives tell. `<pthread.h>` has a `__start_routine`.
+    /// As far as names of sets in the text of the program, objects and archives tell.
     pub(crate) fn may_walk_through_sets(&self, text: &[u8]) -> bool {
         let Some([start, end]) = self.prefixes_of_bounds() else {
             return !self.sets.names.is_empty();
@@ -149,13 +149,7 @@ impl Link {
         let mentions = |it: &[u8]| bun_highway::memmem(text, it).is_some();
         let is_bound = |g| [start, end].iter().any(|it| self.name(g).starts_with(it));
         let is_known = |name: &Vec<u8>| mentions(&[start, name].concat());
-        mentions(end)
-            || self
-                .sets
-                .names
-                .iter()
-                .take(MOST_NAMES_LOOKED_FOR)
-                .any(is_known)
+        (self.sets.names.iter().take(MOST_NAMES_LOOKED_FOR)).any(is_known)
             || (self.objects.has_any && (1..self.syms.n()).any(is_bound))
             || self.objects.archives.iter().any(|it| it.mentions(end))
     }

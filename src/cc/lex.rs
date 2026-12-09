@@ -1,6 +1,6 @@
 use crate::unit::{MOST_BYTES_OF_TEXT, Tu};
 use crate::util::{chunk, chunk_mut};
-use bun_highway::{ByteSet, classify_c};
+use bun_highway::{ByteSet, Triples, classify_c};
 
 /// One word, for one store of the whole lets any later load be forwarded.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -296,24 +296,24 @@ impl Text {
         self.0.extend_from_slice(&[0; 1 + MARGIN]);
         at as u32
     }
-    /// A newline lies ahead of a file. Returns where it starts and its length.
+    /// A newline lies ahead of a file. Returns where it starts, its length, and what it mentions.
     pub(crate) fn add_file(
         &mut self,
         fill: impl FnOnce(&mut Vec<u8>) -> bool,
-    ) -> Option<(u32, u32)> {
+    ) -> Option<(u32, u32, u8)> {
         let before = self.end();
         self.0.truncate(before);
         self.0.push(b'\n');
-        if !fill(&mut self.0) || self.0.len() > 2 * MOST_BYTES_OF_TEXT {
+        if !fill(&mut self.0) || self.0.len() > MOST_BYTES_OF_TEXT {
             self.0.truncate(before);
             self.0.extend_from_slice(&[0; MARGIN]);
             return None;
         }
-        tidy(&mut self.0, before + 1);
+        let mentioned = tidy(&mut self.0, before + 1);
         let len = self.0.len() - before - 1;
         self.0.extend_from_slice(BEHIND_FILE);
         self.0.extend_from_slice(&[0; 64 + MARGIN]);
-        Some((before as u32 + 1, len as u32))
+        Some((before as u32 + 1, len as u32, mentioned))
     }
 }
 
@@ -336,15 +336,39 @@ fn end_of_splice(text: &[u8], p: usize) -> Option<usize> {
     let blanks = rest.iter().take_while(|c| b" \t\r".contains(c)).count();
     (rest.get(blanks) == Some(&b'\n')).then_some(p + blanks + 2)
 }
+pub(crate) const COUNTER: u8 = 1;
+pub(crate) const END_OF_SET: u8 = 2;
+pub(crate) const MASK_OF_TRAPS: u8 = 4;
+/// What matters in text that is skipped, and where it has the bytes that `RARE` lists.
+const WORDS: [(u8, &[u8], usize); 5] = [
+    (COUNTER, b"__COUNTER__", 8),
+    (END_OF_SET, b"__stop_", 4),
+    (END_OF_SET, b"section$end$", 7),
+    (MASK_OF_TRAPS, b"ldmxcsr", 2),
+    (MASK_OF_TRAPS, b"xrstor", 0),
+];
+static RARE: Triples = Triples::new(&[
+    [b"R", b"_", b"_"],
+    [b"o", b"p", b"_"],
+    [b"$", b"e", b"n"],
+    [b"mM", b"xX", b"cC"],
+    [b"xX", b"rR", b"sS"],
+    [b"\\", b" \t\r\n", b""],
+]);
 /// Drops the byte order mark of a file, and leaves no line splice but of two bytes, and none in an identifier, a number, a punctuator or an escape sequence.
-pub(crate) fn tidy(text: &mut Vec<u8>, start: usize) {
+/// Returns what it mentions.
+pub(crate) fn tidy(text: &mut Vec<u8>, start: usize) -> u8 {
     let has_mark = text[start..].starts_with(b"\xef\xbb\xbf");
     let (mut from, mut to) = (start + 3 * has_mark as usize, start);
-    let mut seen = from;
-    while let Some(distance) = bun_highway::index_of_char(&text[seen..], b'\\') {
+    let (mut seen, mut mentioned, mut has_joined) = (from, 0, false);
+    while let Some(distance) = RARE.index_of_candidate(&text[seen..]) {
         let at = seen + distance;
         seen = at + 1;
         if end_of_splice(text, at).is_none() {
+            for (meaning, word, ahead) in WORDS {
+                let here = text[at.saturating_sub(ahead)..].get(..word.len());
+                mentioned |= meaning * here.is_some_and(|it| it.eq_ignore_ascii_case(word)) as u8;
+            }
             continue;
         }
         if from != to {
@@ -358,6 +382,7 @@ pub(crate) fn tidy(text: &mut Vec<u8>, start: usize) {
                 from = end;
             } else if belongs_to(&text[start..to], text[from]) {
                 text[to] = text[from];
+                has_joined = true;
                 (from, to) = (from + 1, to + 1);
             } else {
                 break;
@@ -370,6 +395,7 @@ pub(crate) fn tidy(text: &mut Vec<u8>, start: usize) {
         seen = from;
     }
     text.drain(to..from);
+    mentioned | if has_joined { tidy(text, start) } else { 0 }
 }
 
 const C_OTHER: u8 = 0;
@@ -487,8 +513,8 @@ static ID: ByteSet = ByteSet::new(&[
 ]);
 static UP_TO_SLASH: ByteSet = all_but(*b"\0/");
 static UP_TO_NEWLINE: ByteSet = all_but(*b"\0\n");
-static IN_STRING: ByteSet = all_but(*b"\0\n\"\\");
-static IN_CHARACTER: ByteSet = all_but(*b"\0\n'\\");
+static IN_STRING: ByteSet = all_but(*b"\0\n\"");
+static IN_CHARACTER: ByteSet = all_but(*b"\0\n'");
 static IN_DIRECTIVE: ByteSet = all_but(*b"\0\n\"%'/{}");
 static SWITCHED_OFF: ByteSet = all_but(*b"\0\"#%'/");
 static IN_BRACES: ByteSet = all_but(*b"\0\"#%'/{}");
@@ -563,15 +589,13 @@ fn skip_quoted(s: &[u8], mut p: usize, q: u8) -> usize {
     }
     let inside = if q == b'"' { &IN_STRING } else { &IN_CHARACTER };
     loop {
+        let from = p;
         p = behind(inside, s, p);
-        let &[c, d] = chunk(s, p);
-        if c == q {
-            return p + 1;
+        let backslashes = s[from..p].iter().rev().take_while(|&&c| c == b'\\');
+        if s[p] == 0 || backslashes.count() % 2 == 0 {
+            return p + (s[p] == q) as usize;
         }
-        if c != b'\\' {
-            return p;
-        }
-        p += if d == 0 { 1 } else { 2 };
+        p += 1;
     }
 }
 #[cold]
@@ -739,6 +763,88 @@ pub(crate) fn skip_nested(s: &[u8], mut p: usize, open: u8, close: u8, depth: &m
             p = skip_quoted(s, p + 1, c);
         }
     }
+}
+/// More than 15 for what is none.
+pub(crate) static HEX_DIGITS: [u8; 256] = {
+    let (mut t, mut c) = ([16; 256], 0u8);
+    while c < 128 {
+        if c.is_ascii_hexdigit() {
+            t[c as usize] = (c & 15) + 9 * (c >> 6);
+        }
+        c += 1;
+    }
+    t
+};
+/// One that is sure to fit, and where it ends unless more follows.
+#[inline(always)]
+pub(crate) fn plain_integer(s: &[u8], mut p: usize) -> Option<(u64, usize)> {
+    let (base, most_digits) = match chunk(s, p) {
+        b"0x" | b"0X" => (16, 16),
+        [b'0', b'0'..=b'9'] => (8, 21),
+        _ => (10, 18),
+    };
+    p += 2 * (base == 16) as usize;
+    let (first, mut value) = (p, 0u64);
+    while HEX_DIGITS[s[p] as usize] < base {
+        value = (value.wrapping_mul(base as u64)).wrapping_add(HEX_DIGITS[s[p] as usize] as u64);
+        p += 1;
+    }
+    if p == first || p - first > most_digits {
+        return None;
+    } else if s[p] != b',' {
+        let starts_with_u = s[p] | 32 == b'u';
+        p += starts_with_u as usize;
+        p += match chunk(s, p) {
+            b"ll" | b"LL" => 2,
+            [b'l' | b'L', _] => 1,
+            _ => 0,
+        };
+        p += (!starts_with_u && s[p] | 32 == b'u') as usize;
+    }
+    Some((value, p))
+}
+/// Reads integers that are followed by commas, and appends the lowest `size` bytes of each. Stops behind a comma, at the latest when there are `end` bytes.
+pub(crate) fn listed_integers(
+    s: &[u8],
+    mut behind_comma: usize,
+    size: usize,
+    end: usize,
+    out: &mut Vec<u8>,
+) -> usize {
+    while out.len() < end {
+        let mut p = behind_comma;
+        loop {
+            while matches!(s[p], 1..=32) {
+                p += 1;
+            }
+            if chunk(s, p) != b"/*" {
+                break;
+            }
+            p = skip_block_comment(s, p + 2);
+        }
+        let is_negative = s[p] == b'-';
+        let Some((mut value, mut p)) = plain_integer(s, p + is_negative as usize) else {
+            break;
+        };
+        if is_negative {
+            // It may be unsigned, and have but 32 bits.
+            if value > i32::MAX as u64 || s[p - 1] | 32 == b'u' || s[p - 1] | 32 == b'l' {
+                break;
+            }
+            value = value.wrapping_neg();
+        }
+        while s[p] == b' ' {
+            p += 1;
+        }
+        if s[p] != b',' {
+            break;
+        }
+        let len = out.len();
+        out.extend_from_slice(&value.to_le_bytes());
+        out.truncate(len + size);
+        behind_comma = p + 1;
+    }
+    behind_comma
 }
 pub(crate) fn num_end(s: &[u8], mut p: usize) -> usize {
     loop {

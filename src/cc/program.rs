@@ -49,7 +49,7 @@ impl<'a> Sink<'a> {
 
     /// For a file that does not tell its size. `read` returns zero at the end. False if it fails, or does not come to an end.
     pub fn fill(self, mut read: impl FnMut(&mut [u8]) -> Option<usize>) -> bool {
-        let (mut piece, most) = ([0; 1 << 14], self.text.len() + MOST_BYTES_OF_TEXT);
+        let (mut piece, most) = ([0; 1 << 14], self.text.len() + MOST_BYTES_OF_TEXT / 4);
         while self.text.len() <= most
             && let Some(n) = read(&mut piece)
         {
@@ -158,9 +158,13 @@ impl Tuning {
     }
 
     pub(crate) fn start_of_counter(&self, f: &FnIr) -> u64 {
+        let size = f.node1 + f.stmt1;
         let by_size = || match f.flags & crate::ir::FN_PUTS_OFF {
-            0 => (f.node1 + f.stmt1).saturating_mul(self.turns_per_node),
-            _ => 20,
+            0 => size.saturating_mul(self.turns_per_node),
+            // First calls wait while a function is read again.
+            _ => size
+                .saturating_mul((size / 4096).min(self.turns_per_node))
+                .max(20),
         };
         self.optimizes_after.unwrap_or_else(by_size).min(1 << 26) as u64
             * Tuning::COST_OF_TURN as u64
@@ -566,6 +570,7 @@ impl Compiler {
             g.generators.x64.place_constants(&mut g.link);
         }
 
+        g.note_mention(tidy(&mut g.options.prelude.clone(), 0));
         let mut files = Vec::with_capacity(sources.len());
         for &(mut source) in sources {
             let text;
@@ -805,7 +810,7 @@ impl Tu {
         self.g.link.place_common();
         self.choose_among_weak_definitions();
         let may_enable_traps = self.is_mentioned_beside(b"fenv.h", b"feenableexcept");
-        self.g.has_traps = self.is_mentioned_beside(b"mmintrin.h", b"_MM_SET_EXCEPTION_MASK");
+        self.g.has_traps |= self.is_mentioned_beside(b"mmintrin.h", b"_MM_SET_EXCEPTION_MASK");
         if may_enable_traps
             || self.g.declares_bound
             || self.g.link.may_walk_through_sets(&self.g.text)

@@ -47,11 +47,11 @@ pub(crate) struct Param {
     pub(crate) var: u32,
 }
 
-const MOST_IDENTIFIERS: usize = 1 << 23;
+const MOST_IDENTIFIERS: usize = 1 << 24;
 const MOST_SYMBOLS: usize = 1 << 24;
 const MOST_NODES: usize = 1 << 23;
 const MOST_EXPANSIONS: u32 = 1 << 26;
-pub(crate) const MOST_BYTES_OF_TEXT: usize = 1 << 28;
+pub(crate) const MOST_BYTES_OF_TEXT: usize = 1 << 30;
 pub(crate) const MOST_TOKENS: usize = 1 << 24;
 
 /// A translation unit.
@@ -193,7 +193,7 @@ impl Tu {
         const BYTES_PER_IDENTIFIER: u32 = 170;
         let entries = (bytes / BYTES_PER_IDENTIFIER + 6000)
             .next_power_of_two()
-            .min(MOST_IDENTIFIERS as u32 / 16);
+            .min(MOST_IDENTIFIERS as u32 / 32);
         // Room that is not used costs nothing, and to grow costs a copy.
         let one_in = |n: u32| 1024 + (bytes / n) as usize;
         g.bodies.reserve(one_in(2000));

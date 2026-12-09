@@ -2021,6 +2021,12 @@ export const fileOverrides: FileOverride[] = [
     desc: "Same as highway_json.cpp below: the kernel runs over every line of an HTTP response head.",
   },
   {
+    file: "src/jsc/bindings/highway_c.cpp",
+    extraFlags: ["-O2"],
+    when: c => c.debug,
+    desc: "Same as highway_json.cpp below: the kernels run over every byte of a C file and its headers.",
+  },
+  {
     file: "src/jsc/bindings/highway_checksums.cpp",
     extraFlags: ["-O2"],
     when: c => c.debug,

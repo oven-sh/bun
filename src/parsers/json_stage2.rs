@@ -382,7 +382,7 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
             let q = self.pos_at(j);
             let b = self.contents[q];
             let run = self.run(j);
-            // Not `rest_is_ws_cold`: the document took every run that the cursor passed.
+            // Not `rest_is_blank`: the document took every run that the cursor passed.
             if (b >= 0x80 || b == 0x0B || b == 0x0C) && run_rest(run) != RunRest::Junk {
                 if strings::contains_any(&self.contents[q..hi], b"\n\r") {
                     return true;
@@ -403,7 +403,7 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
             }
             let run = self.run(self.cursor);
             let b = run[0];
-            if (b >= 0x80 || b == 0x0B || b == 0x0C) && self.rest_is_ws_cold(run) {
+            if (b >= 0x80 || b == 0x0B || b == 0x0C) && self.rest_is_blank(run) {
                 self.cursor += 1;
                 continue;
             }
@@ -689,7 +689,7 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
     }
 
     #[inline(always)]
-    fn rest_is_ws_cold(&self, rest: &[u8]) -> bool {
+    fn rest_is_blank(&self, rest: &[u8]) -> bool {
         rest.is_empty()
             || match run_rest(rest) {
                 RunRest::Blank => true,
@@ -980,7 +980,7 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         }
 
         let (value, used) = self.parse_number_text(full_run, start)?;
-        if !self.rest_is_ws_cold(&full_run[used..]) {
+        if !self.rest_is_blank(&full_run[used..]) {
             return Err(self.number_trailing_junk(start + used));
         }
         self.cursor += 1;
@@ -999,7 +999,7 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         self.token_start = q;
         let run = &contents[q..self.pos_at(self.cursor + 1)];
         let (value, used) = self.parse_number_text(run, q)?;
-        if !self.rest_is_ws_cold(&run[used..]) {
+        if !self.rest_is_blank(&run[used..]) {
             return Err(self.number_trailing_junk(q + used));
         }
         self.cursor += 1;
@@ -1366,22 +1366,22 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         let loc_tail = usize2loc(pos);
         self.token_start = pos;
         match tail[0] {
-            b't' if tail.starts_with(b"true") && self.rest_is_ws_cold(&tail[4..]) => {
+            b't' if tail.starts_with(b"true") && self.rest_is_blank(&tail[4..]) => {
                 self.cursor += 1;
                 Ok(Expr::init(E::Boolean { value: true }, loc_tail))
             }
-            b'f' if tail.starts_with(b"false") && self.rest_is_ws_cold(&tail[5..]) => {
+            b'f' if tail.starts_with(b"false") && self.rest_is_blank(&tail[5..]) => {
                 self.cursor += 1;
                 Ok(Expr::init(E::Boolean { value: false }, loc_tail))
             }
-            b'n' if tail.starts_with(b"null") && self.rest_is_ws_cold(&tail[4..]) => {
+            b'n' if tail.starts_with(b"null") && self.rest_is_blank(&tail[4..]) => {
                 self.cursor += 1;
                 Ok(Expr::init(E::Null {}, loc_tail))
             }
             b'-' => self.parse_negative_number_at(pos, loc_tail),
             b'0'..=b'9' | b'.' => {
                 let (value, used) = self.parse_number_text(tail, pos)?;
-                if !self.rest_is_ws_cold(&tail[used..]) {
+                if !self.rest_is_blank(&tail[used..]) {
                     return Err(self.number_trailing_junk(pos + used));
                 }
                 self.cursor += 1;
@@ -1430,7 +1430,7 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
             i += 1;
         }
         let text = &run[..i];
-        if !self.rest_is_ws_cold(&run[i..]) {
+        if !self.rest_is_blank(&run[i..]) {
             let pos = start + i;
             return Err(self.junk_byte_error(self.cursor, pos, self.contents[pos]));
         }

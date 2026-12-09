@@ -2036,10 +2036,15 @@ pub mod parse_worker {
                     } else {
                         wrapper.result.source_len
                     };
+                    // SAFETY: what `fetch_source_code` read, or the plugin's buffer, which
+                    // `external_free_function` frees after the last read.
+                    let contents = unsafe { core::slice::from_raw_parts(ptr, len) };
                     return Ok(CacheEntry {
-                        // SAFETY: what `fetch_source_code` read, or the plugin's buffer, which
-                        // `external_free_function` frees after the last read.
-                        contents: unsafe { core::slice::from_raw_parts(ptr, len) },
+                        contents: if ptr == wrapper.original_source {
+                            contents
+                        } else {
+                            json_without_byte_order_mark(*self.loader, contents)
+                        },
                         file: self.original_file.take(),
                     });
                 }

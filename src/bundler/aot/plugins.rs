@@ -458,6 +458,15 @@ fn resolution_from_value(value: ResolveValue, log: &mut Log) -> Result<Resolutio
     }
 }
 
+/// The reader of a file drops one leading byte order mark. A json-loader module that is given as text drops it here.
+pub(crate) fn json_without_byte_order_mark(loader: Loader, mut text: Vec<u8>) -> Vec<u8> {
+    if loader == Loader::Json {
+        let mark = text.len() - bun_core::strings::without_utf8_bom(&text).len();
+        text.drain(..mark);
+    }
+    text
+}
+
 fn loaded_from_value(
     value: LoadValue,
     read_file: impl FnOnce() -> Option<Cow<'static, [u8]>>,
@@ -466,7 +475,10 @@ fn loaded_from_value(
 ) -> Result<Loaded, Failed> {
     match value {
         LoadValue::Success(success) => Ok(Loaded::Source {
-            contents: Cow::Owned(success.source_code.into_vec()),
+            contents: Cow::Owned(json_without_byte_order_mark(
+                success.loader,
+                success.source_code.into_vec(),
+            )),
             loader: success.loader,
             is_from_plugin: true,
         }),
@@ -687,6 +699,29 @@ mod tests {
             Ok(Loaded::Source { contents, loader: Loader::Json, is_from_plugin: true })
                 if &*contents == b"from plugin"
         ));
+    }
+
+    #[test]
+    fn json_from_a_plugin_loses_one_byte_order_mark() {
+        let answer = |loader: Loader, text: &str| {
+            let mut log = Log::init();
+            let value = LoadValue::Success(LoadSuccess {
+                source_code: Box::from(text.as_bytes()),
+                loader,
+            });
+            let read_file = || unreachable!("an answered load reads no file");
+            match loaded_from_value(value, read_file, Loader::Ts, &mut log) {
+                Ok(Loaded::Source { contents, .. }) => contents.into_owned(),
+                _ => panic!("an answered load is a source"),
+            }
+        };
+        assert_eq!(answer(Loader::Json, "\u{feff}{}"), b"{}");
+        assert_eq!(answer(Loader::Json, "{}"), b"{}");
+        assert_eq!(
+            answer(Loader::Json, "\u{feff}\u{feff}{}"),
+            "\u{feff}{}".as_bytes()
+        );
+        assert_eq!(answer(Loader::Text, "\u{feff}a"), "\u{feff}a".as_bytes());
     }
 
     #[test]

@@ -997,9 +997,9 @@ impl<'a> Transpiler<'a> {
         let source: &'p bun_ast::Source<'p> = arena.alloc('brk: {
             if let Some(virtual_source) = this_parse.virtual_source {
                 let mut source = virtual_source.clone_in(arena);
-                // A file loses one leading byte order mark where it is read. A json-loader module given as text loses it here.
-                if let (options::Loader::Json, std::borrow::Cow::Borrowed(text)) =
-                    (loader, &source.contents)
+                // Text that is parsed as a json module loses one leading byte order mark here, as a file does where it is read. The run time asks for the file only and gets the text as it is.
+                if let (false, options::Loader::Json, std::borrow::Cow::Borrowed(text)) =
+                    (RETURN_FILE_ONLY, loader, &source.contents)
                 {
                     source.contents = std::borrow::Cow::Borrowed(strings::without_utf8_bom(text));
                 }

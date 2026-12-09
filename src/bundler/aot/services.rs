@@ -784,8 +784,10 @@ impl SourceProvider for BundlerServices {
     }
 
     fn decode_data_url(&self, url: &[u8]) -> Option<Vec<u8>> {
+        let loader = self.data_url_loader(url).unwrap_or(Loader::File);
         let url = DataURL::parse(url).ok().flatten()?;
-        url.decode_data().ok()
+        let text = url.decode_data().ok()?;
+        Some(super::plugins::json_without_byte_order_mark(loader, text))
     }
 
     fn loader_of_blob(&self, r#type: Option<&[u8]>) -> Option<Loader> {
@@ -1094,6 +1096,37 @@ mod tests {
                         path: b"/project/a.ts",
                     }));
                 }
+                assert!(services.shut_down().is_empty());
+            },
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn json_in_a_data_url_loses_one_byte_order_mark() {
+        with_test_context(
+            |_| {},
+            |context| {
+                let services = BundlerServices::new(
+                    context.bundle_pointer(),
+                    &context.module_prefix,
+                    &[],
+                    NamesWanted {
+                        runs_in_place: true,
+                        loads_code_from_disk: false,
+                        root_directory: Box::default(),
+                    },
+                );
+                let decode = |url: &[u8]| services.decode_data_url(url).unwrap();
+                assert_eq!(decode(b"data:application/json,%EF%BB%BF{}"), b"{}");
+                assert_eq!(
+                    decode(b"data:application/json,%EF%BB%BF%EF%BB%BF{}"),
+                    "\u{feff}{}".as_bytes()
+                );
+                assert_eq!(
+                    decode(b"data:text/javascript,%EF%BB%BF1"),
+                    "\u{feff}1".as_bytes()
+                );
                 assert!(services.shut_down().is_empty());
             },
         );

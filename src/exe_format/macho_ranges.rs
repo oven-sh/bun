@@ -12,10 +12,11 @@ use crate::macho::{MachoSigner, SEG_LINKEDIT};
 use crate::macho_fixups::{SegmentPiece, rebuild_chained_fixups};
 use crate::macho_types::{
     CPU_TYPE_ARM64, CPU_TYPE_X86_64, CommandKind, LC, LoadCommandIterator, MH_EXECUTE, MH_MAGIC_64,
-    N_SECT, N_STAB, N_TYPE, S_4BYTE_LITERALS, S_8BYTE_LITERALS, S_16BYTE_LITERALS,
-    S_CSTRING_LITERALS, S_GB_ZEROFILL, S_REGULAR, S_THREAD_LOCAL_ZEROFILL, S_ZEROFILL,
-    SECTION_TYPE, SG_READ_ONLY, command_kind, dysymtab_command, linkedit_data_command,
-    load_command, mach_header_64, nlist_64, section_64, segment_command_64, symtab_command,
+    N_SECT, N_STAB, N_TYPE, PROT, S_4BYTE_LITERALS, S_8BYTE_LITERALS, S_16BYTE_LITERALS,
+    S_ATTR_SOME_INSTRUCTIONS, S_CSTRING_LITERALS, S_GB_ZEROFILL, S_REGULAR,
+    S_THREAD_LOCAL_ZEROFILL, S_ZEROFILL, SECTION_TYPE, SG_READ_ONLY, command_kind,
+    dysymtab_command, linkedit_data_command, mach_header_64, nlist_64, section_64,
+    segment_command_64, symtab_command,
 };
 use crate::{align_up, read_struct, write_struct};
 
@@ -27,7 +28,6 @@ const SYMBOL_SIZE: usize = size_of::<nlist_64>();
 const BYTES_PER_CUT: usize = SEGMENT_COMMAND_SIZE + SECTION_SIZE;
 const MAX_SECTIONS: usize = u8::MAX as usize;
 const FIXUPS_GROWTH_ALIGNMENT: u64 = 16;
-const SEGMENT_NAME_OFFSET: usize = size_of::<load_command>();
 const SEGMENT_NAME_SIZE: usize = 16;
 
 type Result<T, E = ImageError> = core::result::Result<T, E>;
@@ -114,6 +114,148 @@ pub(crate) fn remove_ranges(
 ) -> Result<(), ImageError> {
     let parsed = parse(macho)?;
     let plan = plan_removal(macho, &parsed, cuts)?;
+    apply_plan(macho, parsed.header_room_end, &plan);
+    Ok(())
+}
+
+/// The payload of an executable as `MachoFile::write_section` leaves it, in one segment and one section.
+const PAYLOAD: PayloadPart = PayloadPart::new(b"__BUN", b"__bun");
+/// A payload with compiled code: the pages that hold the code, and the data in front of them and behind them, without a gap.
+const DATA_BEFORE_CODE: PayloadPart = PayloadPart::new(b"__BUN", b"__bun_data");
+const CODE: PayloadPart = PayloadPart::new(b"__BUN_CODE", b"__bun_code");
+const DATA_BEHIND_CODE: PayloadPart = PayloadPart::new(b"__BUN_DATA", b"__bun_data");
+
+struct PayloadPart {
+    segment: [u8; SEGMENT_NAME_SIZE],
+    section: [u8; SEGMENT_NAME_SIZE],
+}
+
+impl PayloadPart {
+    const fn new(segment: &[u8], section: &[u8]) -> PayloadPart {
+        PayloadPart {
+            segment: pad_name(segment),
+            section: pad_name(section),
+        }
+    }
+
+    fn is(&self, segment: &Segment) -> bool {
+        segment.command.segname == self.segment
+            && matches!(&segment.sections[..], [section] if section.sectname == self.section)
+    }
+
+    fn find(&self, segments: &[Segment]) -> Option<usize> {
+        segments.iter().position(|segment| self.is(segment))
+    }
+}
+
+const fn pad_name(name: &[u8]) -> [u8; SEGMENT_NAME_SIZE] {
+    let mut padded = [0; SEGMENT_NAME_SIZE];
+    let mut index = 0;
+    while index < name.len() {
+        padded[index] = name[index];
+        index += 1;
+    }
+    padded
+}
+
+/// Splits the payload's segment in front of `pages` and behind them. `pages` is relative to the segment. An error leaves
+/// the file as it is.
+pub(crate) fn split_payload(macho: &mut dyn ImageBytes, pages: Range<u64>) -> Result<()> {
+    let parsed = parse(macho)?;
+    let index = PAYLOAD
+        .find(&parsed.segments)
+        .ok_or(ImageError::MalformedHeaders)?;
+    let Segment {
+        command, sections, ..
+    } = &parsed.segments[index];
+    let ordinal = parsed.segments[index].first_ordinal;
+    let section = &sections[0];
+    if section.addr != command.vmaddr || command.filesize != command.vmsize {
+        return Err(ImageError::MalformedHeaders);
+    }
+    let is_code_last = pages.end == section.size;
+    let code_end = if is_code_last {
+        command.vmsize
+    } else {
+        pages.end
+    };
+    let create_part = |part: &PayloadPart, range: Range<u64>, access, section_flags| {
+        let mut command = *command;
+        command.segname = part.segment;
+        command.vmaddr += range.start;
+        command.vmsize = range.end - range.start;
+        command.fileoff += range.start;
+        command.filesize = command.vmsize;
+        command.initprot = access;
+        command.maxprot = access;
+        let mut section = *section;
+        section.sectname = part.section;
+        section.segname = part.segment;
+        section.size = section.size.min(range.end) - range.start;
+        section.addr += range.start;
+        section.offset = to_u32(u64::from(section.offset) + range.start)?;
+        section.flags = section.flags & !S_ATTR_SOME_INSTRUCTIONS | section_flags;
+        Ok(NewSegment {
+            command,
+            sections: vec![(ordinal, section)],
+        })
+    };
+    let executable = PROT::READ | PROT::EXECUTE;
+    let instructions = S_ATTR_SOME_INSTRUCTIONS;
+    let mut parts = vec![
+        create_part(&DATA_BEFORE_CODE, 0..pages.start, PROT::READ, 0)?,
+        create_part(&CODE, pages.start..code_end, executable, instructions)?,
+    ];
+    if !is_code_last {
+        parts.push(create_part(
+            &DATA_BEHIND_CODE,
+            code_end..command.vmsize,
+            PROT::READ,
+            0,
+        )?);
+    }
+
+    let removed = RemovedFileRanges::new(Vec::new())?;
+    let mut pieces = split_segments(&parsed, &[], &removed)?;
+    pieces[index] = parts;
+    let plan = plan_segments(macho, &parsed, pieces, removed)?;
+    apply_plan(macho, parsed.header_room_end, &plan);
+    Ok(())
+}
+
+/// Undoes `split_payload`.
+pub(crate) fn join_payload(macho: &mut dyn ImageBytes) -> Result<()> {
+    let Ok(parsed) = parse(macho) else {
+        return Ok(());
+    };
+    let Some(index) = DATA_BEFORE_CODE.find(&parsed.segments) else {
+        return Ok(());
+    };
+    let first = &parsed.segments[index];
+    let mut command = first.command;
+    let mut section = first.sections[0];
+    let mut part_count = 1;
+    for part in &parsed.segments[index + 1..] {
+        let is_next = (CODE.is(part) || DATA_BEHIND_CODE.is(part))
+            && part.command.vmaddr == command.vmaddr + command.vmsize
+            && part.command.fileoff == command.fileoff + command.filesize;
+        if !is_next {
+            break;
+        }
+        command.vmsize += part.command.vmsize;
+        command.filesize += part.command.filesize;
+        section.size = section_addresses(&part.sections[0]).end - section.addr;
+        part_count += 1;
+    }
+    section.sectname = PAYLOAD.section;
+    let removed = RemovedFileRanges::new(Vec::new())?;
+    let mut pieces = split_segments(&parsed, &[], &removed)?;
+    pieces[index] = vec![NewSegment {
+        command,
+        sections: vec![(first.first_ordinal, section)],
+    }];
+    pieces[index + 1..index + part_count].fill_with(Vec::new);
+    let plan = plan_segments(macho, &parsed, pieces, removed)?;
     apply_plan(macho, parsed.header_room_end, &plan);
     Ok(())
 }
@@ -315,15 +457,33 @@ fn find_command<T: AnyBitPattern>(macho: &[u8], parsed: &Parsed, cmd: u32) -> Re
 }
 
 fn plan_removal(macho: &[u8], parsed: &Parsed, cuts: &[AddressRange]) -> Result<Plan> {
+    let removed = find_removed_file_ranges(parsed, cuts)?;
+    let pieces = split_segments(parsed, cuts, &removed)?;
+    plan_segments(macho, parsed, pieces, removed)
+}
+
+fn split_segments(
+    parsed: &Parsed,
+    cuts: &[AddressRange],
+    removed: &RemovedFileRanges,
+) -> Result<Vec<Vec<NewSegment>>> {
+    let segments = parsed.segments.iter();
+    segments
+        .map(|segment| split_segment(segment, cuts, removed))
+        .collect()
+}
+
+/// `pieces`: what becomes of each segment.
+fn plan_segments(
+    macho: &[u8],
+    parsed: &Parsed,
+    mut pieces: Vec<Vec<NewSegment>>,
+    removed: RemovedFileRanges,
+) -> Result<Plan> {
     let linkedit_segment = &parsed.segments[parsed.linkedit];
     let old_linkedit = linkedit_segment.command.fileoff..macho.len() as u64;
     if old_linkedit.start + linkedit_segment.command.filesize != old_linkedit.end {
         return Err(ImageError::MalformedHeaders);
-    }
-    let removed = find_removed_file_ranges(parsed, cuts)?;
-    let mut pieces = Vec::with_capacity(parsed.segments.len());
-    for segment in &parsed.segments {
-        pieces.push(split_segment(segment, cuts, &removed)?);
     }
     let new_ordinals = number_sections(linkedit_segment.first_ordinal, &pieces)?;
     let find_blob = |cmd: u32| -> Result<Option<Range<usize>>> {
@@ -438,6 +598,7 @@ fn split_segment(
             command.filesize = remaining_file_size.min(piece.len());
         }
         command.fileoff = removed.moved_floor(old.fileoff + offset_in_segment.min(old.filesize));
+        command.segname = create_piece_name(old.seg_name(), new_segments.len());
         new_segments.push(NewSegment { command, sections });
     }
     Ok(new_segments)
@@ -502,9 +663,17 @@ fn rebuild_fixups(old: &[u8], parsed: &Parsed, pieces: &[Vec<NewSegment>]) -> Re
         .collect();
     let mut new_segments = Vec::new();
     for (old_index, pieces) in pieces.iter().enumerate() {
-        new_segments.extend(pieces.iter().map(|piece| SegmentPiece {
-            old_index,
-            addresses: vm_addresses(&piece.command),
+        let old_end = old_segments[old_index].end;
+        new_segments.extend(pieces.iter().map(|piece| {
+            let addresses = vm_addresses(&piece.command);
+            SegmentPiece {
+                old_index,
+                // A payload that is joined reaches behind its first segment, and none of it has a fixup.
+                addresses: AddressRange {
+                    start: addresses.start,
+                    end: addresses.end.min(old_end),
+                },
+            }
         }));
     }
     let mut new = rebuild_chained_fixups(old, parsed.image_base, &old_segments, &new_segments)?;
@@ -545,8 +714,8 @@ fn write_headers(
     for (kind, range) in &parsed.commands {
         if let CommandKind::Segment = kind {
             let pieces = remaining_segments.next().into_iter().flatten();
-            for (piece_number, piece) in pieces.enumerate() {
-                append_segment(&mut headers, piece, piece_number);
+            for piece in pieces {
+                append_segment(&mut headers, piece);
                 header.ncmds += 1;
             }
             continue;
@@ -564,13 +733,11 @@ fn write_headers(
     Ok(headers)
 }
 
-fn append_segment(headers: &mut Vec<u8>, segment: &NewSegment, piece_number: usize) {
+fn append_segment(headers: &mut Vec<u8>, segment: &NewSegment) {
     let start = headers.len();
     headers.resize(start + segment.command.cmdsize as usize, 0);
     let (command, section_headers) = headers[start..].split_at_mut(SEGMENT_COMMAND_SIZE);
     write_struct(command, &segment.command);
-    let name = create_piece_name(segment.command.seg_name(), piece_number);
-    command[SEGMENT_NAME_OFFSET..][..SEGMENT_NAME_SIZE].copy_from_slice(&name);
     let section_headers = section_headers.as_chunks_mut::<SECTION_SIZE>().0.iter_mut();
     for (bytes, (_, section)) in section_headers.zip(&segment.sections) {
         write_struct(bytes, section);

@@ -30,7 +30,7 @@ use bun_sys::{self as Syscall, E, Fd, Stat, UnlinkOnDrop};
 
 use crate::compiled_program::{self, CompiledProgramInput, ImagePlace, Payload};
 use crate::executable_file::{
-    ElfWriteError, ImageRange, MappedFile, Original, PayloadParts, TemplateBytes,
+    ElfWriteError, ImageRange, MappedFile, Original, PayloadParts, TemplateBytes, find_code_range,
     with_executable_image, write_elf,
 };
 use crate::executable_request::{
@@ -675,7 +675,11 @@ mod macho {
         };
         let slide = bun_sys::c::_dyld_get_image_vmaddr_slide(0) as usize;
         let segment_start = (segment.vmaddr as usize).wrapping_add(slide);
-        let segment_end = segment_start.saturating_add(segment.filesize as usize);
+        // A payload with compiled code goes on in segments of its own, in memory as in the file.
+        let last = getsegbyname(c"__BUN_DATA".into()).unwrap_or(segment);
+        let segment_end = (last.vmaddr as usize)
+            .wrapping_add(slide)
+            .saturating_add(last.filesize as usize);
         if lo < segment_start || hi > segment_end {
             return;
         }
@@ -2477,6 +2481,7 @@ pub(crate) fn inject(
 
     match target.os {
         CompileTargetOs::Mac => {
+            let code = find_code_range(payload);
             let bytes = payload.joined();
             let symbols_size = additions.symbols.map_or(0, |symbols| symbols.table.len());
             let mapped = MappedFile::open_with_room(self_exe, |template_size| {
@@ -2503,7 +2508,7 @@ pub(crate) fn inject(
                 }
             };
             additions.add_macho_symbols(&mut macho_file);
-            if let Err(e) = macho_file.write_section(bytes, additions.has_code) {
+            if let Err(e) = macho_file.write_section(bytes, code) {
                 bun_core::pretty_errorln!("Error writing standalone module graph: {}", e);
                 return None;
             }
@@ -2535,6 +2540,7 @@ pub(crate) fn inject(
             return Some(());
         }
         CompileTargetOs::Windows => {
+            let code = find_code_range(payload);
             let bytes = payload.joined();
             let mut input_bytes = match bun_sys::File::read_from(Fd::cwd(), self_exe) {
                 Ok(b) => b,
@@ -2560,7 +2566,7 @@ pub(crate) fn inject(
                 }
             }
             // Always strip authenticode when adding .bun section for --compile
-            if let Err(e) = pe_file.add_bun_section(bytes, additions.has_code) {
+            if let Err(e) = pe_file.add_bun_section(bytes, code) {
                 bun_core::pretty_errorln!("Error adding Bun section to PE file: {}", e);
                 return None;
             }

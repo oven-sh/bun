@@ -3,6 +3,7 @@ use core::mem::size_of;
 // `std.macho` types ported locally (see macho_types.rs).
 use crate::align_up as align_size;
 use crate::image::KnownSection;
+use crate::macho_ranges::CUT_ALIGNMENT;
 use crate::macho_types as macho;
 use crate::macho_types::{BlobIndex, CodeDirectory, CommandKind, SuperBlob, command_kind};
 use crate::mapped_file::{Blocks, FileBytes, ReadOnce};
@@ -138,7 +139,17 @@ impl MachoFile {
         }))
     }
 
-    pub fn write_section(&mut self, data: &[u8], has_code: bool) -> Result<(), MachoError> {
+    /// Writes the payload, behind its length. `code`: where it holds compiled code. The pages that do are a segment of
+    /// their own then, and executable; in a file whose load commands leave no room for that, the one segment is.
+    pub fn write_section(
+        &mut self,
+        data: &[u8],
+        code: Option<core::ops::Range<u64>>,
+    ) -> Result<(), MachoError> {
+        let has_code = code.is_some();
+        // The template may be a compiled executable.
+        crate::macho_ranges::join_payload(&mut self.data).map_err(|_| MachoError::InvalidObject)?;
+        self.header = read_macho_header(&self.data)?;
         let blob_alignment: u64 = 16 * 1024;
         const PAGE_SIZE: u64 = 1 << 12;
         const HASH_SIZE: usize = 32; // SHA256 = 32 bytes
@@ -409,6 +420,35 @@ impl MachoFile {
         }
 
         self.validate_segments()?;
+        if let Some(code) = code {
+            self.split_payload(&code)?;
+        }
+        Ok(())
+    }
+
+    fn split_payload(&mut self, code: &core::ops::Range<u64>) -> Result<(), MachoError> {
+        let pages = crate::pages_of_code(code, self.section.size, CUT_ALIGNMENT);
+        // A payload begins with data: its length.
+        if pages.start == 0 || pages.is_empty() {
+            return Ok(());
+        }
+        let linkedit_end = self
+            .iterator()
+            .filter(|entry| entry.cmd() == macho::LC::SEGMENT_64)
+            .filter_map(|entry| entry.cast::<macho::segment_command_64>())
+            .filter(|segment| segment.seg_name() == SEG_LINKEDIT)
+            .map(|segment| segment.fileoff + segment.filesize)
+            .last();
+        // Until the file is signed it can have more or fewer bytes of a signature than `__LINKEDIT`.
+        if self.should_sign()
+            && let Some(end) = linkedit_end
+        {
+            self.data.resize(usize::try_from(end).expect("int cast"));
+        }
+        if crate::macho_ranges::split_payload(&mut self.data, pages).is_ok() {
+            self.header = read_macho_header(&self.data)?;
+            self.validate_segments()?;
+        }
         Ok(())
     }
 
@@ -955,7 +995,7 @@ mod tests {
 
     fn write_payload(template: &[u8], payload_size: usize) -> Result<(), MachoError> {
         let payload = vec![7; payload_size];
-        MachoFile::init(template, payload.len())?.write_section(&payload, false)
+        MachoFile::init(template, payload.len())?.write_section(&payload, None)
     }
 
     #[test]
@@ -990,7 +1030,7 @@ mod tests {
         let template = toy_macho(Architecture::Aarch64);
         let payload = vec![7; 0x20000];
         let mut in_memory = MachoFile::init(&template, payload.len()).unwrap();
-        in_memory.write_section(&payload, false).unwrap();
+        in_memory.write_section(&payload, None).unwrap();
         let unsigned_size = in_memory.data.len();
         let mut expected = Vec::new();
         in_memory.build_and_sign(&mut expected).unwrap();
@@ -999,7 +1039,7 @@ mod tests {
         let room = |size: usize| unsigned_size - size.next_multiple_of(MappedFile::page_size());
         let mapped = MappedFile::open_with_room(&template_file.0, room).unwrap();
         let mut file = MachoFile::over(FileBytes::Mapping(mapped)).unwrap();
-        file.write_section(&payload, false).unwrap();
+        file.write_section(&payload, None).unwrap();
         assert!(file.data.is_mapping());
 
         let written = TemporaryFile::create("outgrown-output", &[]);

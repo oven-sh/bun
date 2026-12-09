@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, expect } from "bun:test";
-import { isASAN, isDebug, isWindows } from "harness";
+import { describe, expect } from "bun:test";
+import { isASAN, isDebug, isWindows, testsAtOnce } from "harness";
 import { readFileSync } from "node:fs";
 import { BundlerTestInput, BundlerTestRunOptions, itBundled as itBundledBase } from "./expectBundled";
 
@@ -146,20 +146,9 @@ function bindingCase(id: string, c: GraphCase) {
 
 describe.concurrent("bundler", () => {
   // Every case links an executable: `bun build --compile` copies the bun binary and writes it again with the bundle
-  // patched in. The 20 links describe.concurrent would start at once ran CI out of memory in bundler_compile.test.ts,
-  // so a case takes a slot first, in beforeEach, where its own timeout is not running yet. An ASAN or debug binary is
-  // about a gigabyte and its link is bound by disk writeback, so those run one at a time.
-  let freeSlots = isASAN || isDebug ? 1 : 3;
-  const waiting: (() => void)[] = [];
-  beforeEach(async () => {
-    if (freeSlots > 0) freeSlots--;
-    else await new Promise<void>(resolve => waiting.push(resolve));
-  }, Infinity);
-  afterEach(() => {
-    const next = waiting.shift();
-    if (next) next();
-    else freeSlots++;
-  });
+  // patched in. The 20 links describe.concurrent would start at once ran CI out of memory in bundler_compile.test.ts.
+  // An ASAN or debug binary is about a gigabyte and its link is bound by disk writeback, so those run one at a time.
+  testsAtOnce(isASAN || isDebug ? 1 : 3);
 
   // (1) cycles: b evaluates before a (entry -> a -> b), calls a hoisted function of a while a is unevaluated, and
   // later reads a's live `counter` binding.

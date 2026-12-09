@@ -401,6 +401,16 @@ test.concurrent("a built-in that makes a native binding for each call", async ()
   });
 });
 
+test.concurrent("a built-in whose load throws", async () => {
+  using dir = tempDir("snapshot", {
+    "builder.js": withMain(`try { require("bun:ffi"); } catch ({ code }) { globalThis.code = code; }`, `return code`),
+  });
+  const runWithPermission = (...args: string[]) =>
+    run(String(dir), ["--permission", "--allow-fs-read=*", "--allow-fs-write=*", "--snapshot-blob", "a.blob", ...args]);
+  expect(await runWithPermission("--build-snapshot", "builder.js")).toMatchObject({ exitCode: 0 });
+  expect(await runWithPermission()).toMatchObject({ stdout: '"ERR_ACCESS_DENIED"', stderr: "", exitCode: 0 });
+});
+
 test.concurrent("one call ends the counter or timer of a console label", async () => {
   using dir = tempDir("snapshot", {
     "builder.js": withMain(

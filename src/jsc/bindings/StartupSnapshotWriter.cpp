@@ -437,6 +437,7 @@ struct Event {
     // The name whose resolution is the event.
     unsigned name { none };
     bool wasAskedForByBuilder { false };
+    bool hasThrown { false };
 };
 
 struct NativeCall {
@@ -547,9 +548,10 @@ public:
     {
         SuspendExceptionScope suspended(vm);
         bool isOutermost = m_depth == 1;
-        events.append({ .module = id, .wasAskedForByBuilder = isOutermost && !m_isReifying });
+        JSValue exports = globalObject->internalModuleRegistry()->internalField(static_cast<InternalModuleRegistry::Field>(id)).get();
+        events.append({ .module = id, .wasAskedForByBuilder = isOutermost && !m_isReifying, .hasThrown = exports.isUndefined() });
         ++m_numberOfLoads;
-        addName(globalObject->internalModuleRegistry()->internalField(static_cast<InternalModuleRegistry::Field>(id)).get(), { .edge = Edge::Module, .number = id });
+        addName(exports, { .edge = Edge::Module, .number = id });
         expand();
         if (isOutermost)
             adoptChanges();
@@ -2493,6 +2495,7 @@ private:
                 emitBytecodeOfModule(out, m_recorder.events[event].module);
                 emitNumber(out, static_cast<uint64_t>(Record::LoadModule));
                 emitNumber(out, m_recorder.events[event].module);
+                emitNumber(out, m_recorder.events[event].hasThrown);
             }
             for (; next < named.size() && eventOf(named[next]) == event; ++next)
                 emitRecord(out, named[next]);

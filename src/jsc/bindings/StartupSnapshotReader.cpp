@@ -296,8 +296,11 @@ private:
     void loadModule()
     {
         unsigned id = readBelow(BUN_INTERNAL_MODULE_COUNT);
+        bool hasThrownInBuilder = readBool();
         if (!hasFailed())
             requireModule(id);
+        if (hasThrownInBuilder)
+            (void)m_scope->tryClearException();
     }
 
     // MARK: Names

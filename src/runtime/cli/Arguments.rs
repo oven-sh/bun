@@ -2802,7 +2802,10 @@ fn parse_build_command_options(
             }
             _ => {
                 Output::err_generic(
-                    "Invalid value for --compile-jit-policy: \"{}\". Must be a number \\>= 1",
+                    bun_core::pretty_str!(
+                        stderr,
+                        "Invalid value for --compile-jit-policy: \"{}\". Must be a number \\>= 1"
+                    ),
                     format_args!("{}", BStr::new(jit_policy)),
                 );
                 Global::exit(1);

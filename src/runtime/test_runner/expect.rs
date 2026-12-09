@@ -2128,7 +2128,7 @@ impl ExpectMatcherUtils {
 
         if let Some(color) = color_or_null {
             if Output::enable_ansi_colors_stderr() {
-                let _ = mutable_string.write_all(Output::pretty_fmt::<true>(color).as_ref());
+                let _ = mutable_string.write_all(color.as_bytes());
             }
         }
 
@@ -2143,7 +2143,7 @@ impl ExpectMatcherUtils {
 
         if color_or_null.is_some() {
             if Output::enable_ansi_colors_stderr() {
-                let _ = mutable_string.write_all(Output::pretty_fmt::<true>("<r>").as_ref());
+                let _ = mutable_string.write_all(bun_core::pretty_fmt!("<r>", true).as_bytes());
             }
         }
 
@@ -2157,12 +2157,12 @@ impl ExpectMatcherUtils {
 
     #[optimize(size)]
     pub(crate) fn print_expected(cx: &mut JsScope<'_>, value: JsLocal<'_>) -> JsResult<JSValue> {
-        Self::print_value(cx.global(), value.to_js(), Some("<green>"))
+        Self::print_value(cx.global(), value.to_js(), Some(bun_core::pretty_fmt!("<green>", true)))
     }
 
     #[optimize(size)]
     pub(crate) fn print_received(cx: &mut JsScope<'_>, value: JsLocal<'_>) -> JsResult<JSValue> {
-        Self::print_value(cx.global(), value.to_js(), Some("<red>"))
+        Self::print_value(cx.global(), value.to_js(), Some(bun_core::pretty_fmt!("<red>", true)))
     }
 
     #[optimize(size)]

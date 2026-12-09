@@ -149,6 +149,9 @@ const readByName: Record<string, Form> = {
   loadedAfterPromiseInVariable: {
     statements: `const ready = Promise.resolve(); await ready; const names = await ready.then(() => import(MODULE)); show(names.USED());`,
   },
+  callbackNotThereYet: {
+    statements: `const promise: any = import(MODULE).then(callback); var callback: any = () => 1; show((await promise).USED());`,
+  },
   callbackThereAlready: {
     statements: `const callback = (names: any) => show(names.USED()); await import(MODULE).then(callback);`,
   },
@@ -367,9 +370,6 @@ const outOfSight: Record<string, Form> = {
   },
   listAsThis: {
     statements: `const list: any = await Promise.all([function (this: any) { return this[1].USED(); }, import(MODULE)]); show(list[0]());`,
-  },
-  callbackNotThereYet: {
-    statements: `const promise: any = import(MODULE).then(callback); var callback: any = () => 1; show((await promise).USED());`,
   },
   promiseWithOwnThen: {
     statements: `const promise: any = Promise.resolve(); promise.then = async (load: any) => show((await load()).USED()); await promise.then(() => import(MODULE));`,

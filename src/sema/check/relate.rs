@@ -5177,11 +5177,14 @@ impl<'p, 's> Checker<'p, 's> {
         self.comparisons_waiting_for_returns.push(waiting);
         let ty = self.non_circular_return_type_of_signature(sig);
         r.maybe_keys = (self.comparisons_waiting_for_returns.pop()).unwrap_or_default();
+        if !self.replaced_any_return_comparisons.is_empty() {
+            self.forget_any_return_comparisons(&r.maybe_keys);
+        }
         ty
     }
 
-    /// `relation.set(key, entry)` for a comparison that read `any` for a return type another comparison waits for. Nothing
-    /// replaces the entry, unless that one compares the same types. It's only valid for the task, which began there.
+    /// `relation.set(key, entry)` for a comparison that read `any` for a return type another comparison waits for. If that
+    /// one compares the same types, it replaces the entry. It's only valid for the task, which began there.
     #[cold]
     #[inline(never)]
     fn keep_any_return_comparison(&mut self, key: Key, result: Ternary, propagating: u8) {
@@ -5190,17 +5193,39 @@ impl<'p, 's> Checker<'p, 's> {
             _ if result.holds() => return,
             _ => FAILED,
         };
-        if !(self.comparisons_waiting_for_returns.iter()).any(|keys| keys.contains(&key)) {
-            let entries = &mut self.relations_of_this_task;
-            entries.entry(key).or_insert(entry | propagating);
+        self.insert_relation_of_this_task(key, entry | propagating);
+    }
+
+    fn insert_relation_of_this_task(&mut self, key: Key, entry: u8) {
+        let entries = &mut self.relations_of_this_task;
+        let count = entries.len();
+        entries.entry(key).or_insert(entry);
+        if entries.len() != count
+            && (self.comparisons_waiting_for_returns.iter()).any(|keys| keys.contains(&key))
+        {
+            self.replaced_any_return_comparisons.push(key);
         }
+    }
+
+    /// `waiting` have the return type they waited for, so what was stored for them until then no longer holds.
+    #[cold]
+    #[inline(never)]
+    fn forget_any_return_comparisons(&mut self, waiting: &[Key]) {
+        let entries = &mut self.relations_of_this_task;
+        self.replaced_any_return_comparisons.retain(|key| {
+            let is_replaced = waiting.contains(key);
+            if is_replaced {
+                entries.remove(key);
+            }
+            !is_replaced
+        });
     }
 
     /// `relation.set(key, entry)` for a key that has no entry.
     fn insert_relation(&mut self, key: Key, entry: u8, stored: Stored) {
         self.relation_sizes[usize::from(key.2 & 0xf)] += 1;
         if self.stores_relations_per_task {
-            self.relations_of_this_task.entry(key).or_insert(entry);
+            self.insert_relation_of_this_task(key, entry);
             return;
         }
         // A task that finds a comparison of marker types doesn't measure the variances that it's part of. So they're

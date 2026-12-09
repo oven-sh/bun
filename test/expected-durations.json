@@ -53279,6 +53279,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/return-types-read-while-they-are-resolved.test.ts": {
+    "default": 800,
+    "asan": 7000
+  },
   "cli/check/schema-types-limit.test.ts": {
     "default": 2900,
     "asan": 220,

@@ -1016,6 +1016,7 @@ impl<'s> Program<'s> {
             non_circular_returns: Vec::new(),
             any_returns_in_resolution: 0,
             comparisons_waiting_for_returns: Vec::new(),
+            replaced_any_return_comparisons: Vec::new(),
             array_or_tuple_constraint_requests: Vec::new(),
             mapped_instantiations_in_progress: Vec::new(),
             contextual_binding_patterns: Vec::new(),
@@ -3017,6 +3018,8 @@ pub struct Checker<'p, 's> {
     any_returns_in_resolution: u64,
     /// The comparisons in progress that have requested one of them.
     comparisons_waiting_for_returns: Vec<Vec<relate::Key>>,
+    /// The entries of `relations_of_this_task` that one of those will replace.
+    replaced_any_return_comparisons: Vec<relate::Key>,
     /// The height of `stack` at each request of `hasArrayOrTypeTypeConstraint` in progress.
     array_or_tuple_constraint_requests: Vec<usize>,
     /// The `getObjectTypeInstantiation` calls on mapped types that missed the cache on their key

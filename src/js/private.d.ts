@@ -25,27 +25,6 @@ declare module "bun" {
         foundRows?: boolean;
         transform?: any;
       };
-
-    /**
-     * Represents the result of the `parseOptions()` function in the sqlite path
-     */
-    type DefinedSQLiteOptions = Define<Bun.SQL.SQLiteOptions> & {
-      filename: string;
-      transform?: import("internal/sql/shared").Transform;
-    };
-
-    /**
-     * Represents the result of the `parseOptions()` function in the postgres, mysql or mariadb path
-     */
-    type DefinedPostgresOrMySQLOptions = Define<Bun.SQL.PostgresOrMySQLOptions, "max" | "prepare"> & {
-      sslMode: import("internal/sql/options").SSLMode;
-      channelBinding: ChannelBinding;
-      foundRows: boolean;
-      query: string;
-      transform?: import("internal/sql/shared").Transform;
-    };
-
-    type DefinedOptions = DefinedSQLiteOptions | DefinedPostgresOrMySQLOptions;
   }
 }
 

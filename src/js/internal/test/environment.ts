@@ -406,13 +406,8 @@ function createHappyDOM(_: NodeJS.Require, exports: any, options: any): Environm
     ...globals,
     async close() {
       if (win.close && win.happyDOM.abort) {
-        // First, because closing empties the document before what handles an aborted task has run.
         await win.happyDOM.abort();
-        // Since happy-dom 18, `win.close()` only closes a window that a script has opened.
-        if (win.closed || !win.happyDOM.close) return win.close();
-        const closing = win.happyDOM.close();
-        // Without iframes it's closed at once, and the promise only waits for a timer.
-        if (!win.closed) await closing;
+        win.close();
       } else {
         win.happyDOM.cancelAsync();
       }
@@ -468,11 +463,24 @@ function saveClassesOfHappyDOM(exports: any): (() => void) | undefined {
   return require("internal/test/saved_properties")(shared);
 }
 
-const restorersOfClasses = new $Map<string, (() => void) | undefined>();
+// happy-dom holds a window until it's destroyed, and since version 18 `win.close()` only destroys one that a script has opened.
+// `happyDOM.close()` would run code of the test file that vitest doesn't run, such as disconnectedCallback() and its mocks.
+function windowsHeldByHappyDOM(requireFromTest: NodeJS.Require, packagePath: string, exports: any) {
+  try {
+    const path = packagePath.replace(/index(\.c?js)$/, "window/WindowBrowserContext$1");
+    const frames = requireFromTest(path).default[exports.PropertySymbol.browserFrames];
+    if ($isMap(frames)) return frames;
+  } catch {}
+}
+
+const loadedHappyDOMs = new $Map<string, { restoreClasses?(): void; heldWindows?: Map<unknown, unknown> }>();
 
 // All of them, because the packages share the builtins of this global.
-function restoreClassesOfHappyDOM() {
-  restorersOfClasses.$forEach(restore => restore?.());
+function resetHappyDOM() {
+  loadedHappyDOMs.$forEach(({ restoreClasses, heldWindows }) => {
+    restoreClasses?.();
+    heldWindows?.$clear();
+  });
 }
 
 function find(name: string, file: string, outlivesTestFiles: boolean) {
@@ -488,7 +496,7 @@ function find(name: string, file: string, outlivesTestFiles: boolean) {
     requireFromTest,
     load(isForSameFile: boolean) {
       if (failedToLoad.$has(packagePath)) throw failedToLoad.$get(packagePath);
-      if (!isForSameFile) restoreClassesOfHappyDOM();
+      if (!isForSameFile) resetHappyDOM();
       const isLoaded = packagePath in requireFromTest.cache;
       let exports;
       try {
@@ -498,8 +506,11 @@ function find(name: string, file: string, outlivesTestFiles: boolean) {
         throw error;
       }
       if (outlivesTestFiles && !isLoaded && name === "jsdom") openWindowForJSDOMToKeep(exports);
-      if (outlivesTestFiles && name === "happy-dom" && !(isLoaded && restorersOfClasses.$has(packagePath)))
-        restorersOfClasses.$set(packagePath, saveClassesOfHappyDOM(exports));
+      if (outlivesTestFiles && name === "happy-dom" && !(isLoaded && loadedHappyDOMs.$has(packagePath)))
+        loadedHappyDOMs.$set(packagePath, {
+          restoreClasses: saveClassesOfHappyDOM(exports),
+          heldWindows: windowsHeldByHappyDOM(requireFromTest, packagePath, exports),
+        });
       return exports;
     },
   };
@@ -641,7 +652,9 @@ function forwarder(key: string) {
     descriptor = {
       __proto__: null,
       get() {
-        return currentWindowProperties?.$get(key)?.get?.$call(this);
+        if (currentWindowProperties) return currentWindowProperties.$get(key)?.get?.$call(this);
+        const original = originalDescriptors.$get(key);
+        return original?.get ? original.get.$call(this) : original?.value;
       },
       set(value) {
         currentWindowProperties?.$get(key)?.set?.$call(this, value);
@@ -688,6 +701,8 @@ function setupSharedGlobal(
   isFromComment: boolean,
 ) {
   if (name === "node") return uninstallFromSharedGlobal();
+  // A window keeps what it reads from globalThis, such as `URL`, which mustn't be from the last file's window.
+  if (!isOpeningAgain) currentWindowProperties = undefined;
   let result;
   try {
     result = open(name, optionsText, file, false, () => {}, true);
@@ -768,10 +783,10 @@ setup.acceptValuesOfTestFile = (classes: Function[]) => {
     // With --aot the engine only lets BINARY_CLASSES have another `Symbol.hasInstance`.
     if (!hasReadOnlyBuiltins()) acceptInstancesOfTestFiles();
   }
-  // The file's classes and its patches keep its global alive.
+  // The file's classes, patches and windows keep its global alive.
   return function forgetTestFile() {
     classesOfTestFile = [];
-    restoreClassesOfHappyDOM();
+    resetHappyDOM();
   };
 };
 // For internal/test/globals.ts.

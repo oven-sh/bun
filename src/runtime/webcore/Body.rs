@@ -872,10 +872,15 @@ impl Value {
         let js_type = value.js_type();
 
         if js_type.is_string_like() {
-            // WTF-backed unless it is empty.
             return Ok(match value.to_bun_string(global_this)?.into_wtf() {
                 Some(str) => Value::WTFStringImpl(str),
-                None => Value::Empty,
+                None => {
+                    // Empty strings still have a MIME type, unlike empty byte arrays.
+                    let blob = Blob::init(Vec::new(), global_this);
+                    blob.content_type.set(MimeType::TEXT.into());
+                    blob.content_type_was_set.set(true);
+                    Value::Blob(blob)
+                }
             });
         }
 

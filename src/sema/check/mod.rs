@@ -1013,6 +1013,7 @@ impl<'s> Program<'s> {
             unmarked_rejections: 0,
             interrupted_barrier: None,
             interrupted_cycle_at: 0,
+            class_comparisons: Vec::new(),
             non_circular_returns: Vec::new(),
             any_returns_in_resolution: 0,
             comparisons_waiting_for_returns: Vec::new(),
@@ -1242,7 +1243,6 @@ impl<'s> Program<'s> {
             recent_unreduced_unions: Default::default(),
             unions_of_union_types: Default::default(),
             unions_without_subtypes: Default::default(),
-            unrelated_classes: Default::default(),
             grown_unions: Default::default(),
             unions_less_a_member: Default::default(),
             unions_without_member: Default::default(),
@@ -2521,7 +2521,6 @@ pub struct Checker<'p, 's> {
     /// The unions in which `removeSubtypes` has compared every member with every other and removed none, and whether
     /// primitives were compared too.
     unions_without_subtypes: FxHashMap<TypeId, bool>,
-    unrelated_classes: unions::UnrelatedClasses,
     grown_unions: FxHashMap<TypeId, unions::Growth>,
     unions_less_a_member: FxHashMap<TypeId, unions::Loss>,
     /// The rest of a union by the union and the member that was removed.
@@ -3015,6 +3014,8 @@ pub struct Checker<'p, 's> {
     /// The entries of `eager` that represent the value assigned on the back edge of a loop in
     /// progress. TypeScript requests that value there as well, so a cycle through it is an error.
     loop_values: Vec<usize>,
+    /// The height of `stack` at each comparison in progress of two classes in a union.
+    class_comparisons: Vec<usize>,
     /// The height of `stack` at each request of `getNonCircularReturnTypeOfSignature` in progress.
     non_circular_returns: Vec<usize>,
     /// How often `any` was read for one of those return types while it was being resolved.

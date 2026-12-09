@@ -56,21 +56,6 @@ enum Inspected {
     Constraints,
 }
 
-/// Not in tsgo. `x = new A(); .. x = new B(); ..`: each join adds a class to the union of the join before, and `removeSubtypes`
-/// removes a class only in favor of a class it derives from. So where none of the classes stands above another it compares
-/// the new one with all the others to remove nothing, which takes the square of the number of joins.
-#[derive(Default)]
-pub(super) struct UnrelatedClasses {
-    /// Classes without type parameters, none of which stands above another. The instance type of each has a property, and
-    /// none with a unit type.
-    classes: FxHashSet<Sym>,
-    /// All that stands above one of `classes`.
-    above: FxHashSet<Sym>,
-    /// Unions in which every member is the instance type of one of `classes`, or a primitive, and `void` doesn't stand beside
-    /// `undefined`.
-    unions: FxHashSet<TypeId>,
-}
-
 /// Not in tsgo. `[() => import("./a"), () => import("./b"), ..]`: what the members of a union give in the end. `ways` are the ways
 /// that lead from a member to an object type, each step the result of the only signature, which takes nothing (`None`; one
 /// such step at most), or the only type argument of a reference to a type that is covariant in it, and the name of the first required property of that
@@ -1173,13 +1158,6 @@ impl<'p, 's> Checker<'p, 's> {
         let TypeData::Union(members) = self.data(union) else {
             return union;
         };
-        if self.has_only_unrelated_members(types, members) {
-            if before == self.non_cacheable_mark() {
-                self.unions_without_subtypes.insert(union, false);
-                self.unrelated_classes.unions.insert(union);
-            }
-            return union;
-        }
         let mut members: Vec<TypeId> = members.to_vec();
         // `removeRedundantLiteralTypes`, reduceVoidUndefined: `void` includes `undefined`.
         if members.contains(&TypeId::VOID) {
@@ -1386,11 +1364,14 @@ impl<'p, 's> Checker<'p, 's> {
                     continue;
                 }
                 // A class type is removed only in favor of a class it derives from, regardless of
-                // structural similarity. That is asked first: it costs a hundredth of the comparison.
-                if self.is_class_instance(source)
-                    && self.is_class_instance(target)
-                    && !self.is_type_derived_from(source, target)
-                {
+                // structural similarity. tsgo compares the two first. Unless one lacks a property of the other, that resolves
+                // types, so it may find a cycle.
+                let are_classes = self.is_class_instance(source) && self.is_class_instance(target);
+                if are_classes && !self.is_type_derived_from(source, target) {
+                    let may_resolve_types = !self.has_unmatched_property(source, target, false);
+                    if may_resolve_types {
+                        self.is_strict_subtype_class(source, target);
+                    }
                     continue;
                 }
                 if key_property.is_none() {
@@ -1400,7 +1381,12 @@ impl<'p, 's> Checker<'p, 's> {
                         continue;
                     }
                 }
-                if self.is_strict_subtype(source, target) {
+                let is_subtype = if are_classes {
+                    self.is_strict_subtype_class(source, target)
+                } else {
+                    self.is_strict_subtype(source, target)
+                };
+                if is_subtype {
                     keep[i] = false;
                     removed_places.push(i);
                     break;
@@ -1423,126 +1409,16 @@ impl<'p, 's> Checker<'p, 's> {
         if before == self.non_cacheable_mark() && self.parts(reduced).len() == number_kept {
             self.unions_without_subtypes
                 .insert(reduced, has_empty_object);
-            if !has_empty_object && self.join_unrelated_classes(self.parts(reduced)) {
-                self.unrelated_classes.unions.insert(reduced);
-            }
         }
         reduced
     }
 
-    /// True if the members of the union of `types`, `members`, are primitives and classes none of which stands above another
-    /// (`UnrelatedClasses`): `removeSubtypes` removes none of them.
-    fn has_only_unrelated_members(&mut self, types: &[TypeId], members: &[TypeId]) -> bool {
-        // A union that came out of `removeSubtypes` whole and wasn't noted then has a member of another kind.
-        let is_of_another_kind = |ty: &TypeId| {
-            self.unions_without_subtypes.contains_key(ty)
-                && !self.unrelated_classes.unions.contains(ty)
-        };
-        if self.has_too_many_pairs(members) || types.iter().any(is_of_another_kind) {
-            return false;
-        }
-        // One more class beside members that are known to be such. A primitive may be the `undefined` that `void` includes.
-        let adds_to = |whole: TypeId, added: TypeId| {
-            self.unrelated_classes.unions.contains(&whole) && self.flags(added) & tf::OBJECT != 0
-        };
-        match *types {
-            [whole, added] if adds_to(whole, added) => self.join_unrelated_classes(&[added]),
-            [added, whole] if adds_to(whole, added) => self.join_unrelated_classes(&[added]),
-            _ => self.join_unrelated_classes(members),
-        }
-    }
-
-    /// Error 2590 of `removeSubtypes`, where it removes nothing and there's no empty object type: every member that isn't a
-    /// primitive, from the last to the first, is compared with all the others.
-    fn has_too_many_pairs(&self, members: &[TypeId]) -> bool {
-        let len = members.len();
-        if len * len <= 100_000 {
-            return false;
-        }
-        let is_compared = |m: &&TypeId| self.flags(**m) & tf::STRUCTURED_OR_INSTANTIABLE != 0;
-        // The one in whose turn the count reaches 100,000.
-        let turn = 100_000 / (len - 1) + 1;
-        turn <= members.iter().filter(is_compared).count() && (100_000 / turn) * len > 1_000_000
-    }
-
-    /// True if each of `members` is a primitive or the instance type of one of `UnrelatedClasses::classes`, which those that
-    /// can join. What it resolves on the way is what `removeSubtypes` resolves first for such members, in the same order:
-    /// whether one is empty, from the first on, then the first unit property, from the last back.
-    fn join_unrelated_classes(&mut self, members: &[TypeId]) -> bool {
-        let mut joining: smallvec::SmallVec<[(TypeId, Sym); 4]> = smallvec::SmallVec::new();
-        let (mut has_void, mut has_undefined, mut has_class) = (false, false, false);
-        for &member in members {
-            if self.is_primitive(member) && self.flags(member) & tf::STRUCTURED_OR_INSTANTIABLE == 0
-            {
-                has_void |= member == TypeId::VOID;
-                has_undefined |= member.is_undefined();
-                continue;
-            }
-            let TypeData::Ref {
-                target,
-                args: TypeArguments::Given(args),
-            } = self.data(member)
-            else {
-                return false;
-            };
-            if !args.is_empty() {
-                return false;
-            }
-            has_class = true;
-            if self.unrelated_classes.classes.contains(target) {
-                continue;
-            }
-            // Every object type derives from the global `Object`, and every function type from `Function`.
-            if !self.files().flags(*target).contains(SymFlags::CLASS)
-                || self.unrelated_classes.above.contains(target)
-                || self.is_reference_to_global(member, known::Object, 0)
-                || self.is_reference_to_global(member, known::Function, 0)
-            {
-                return false;
-            }
-            joining.push((member, *target));
-        }
-        // `void` includes `undefined`. Primitives alone are nothing to remember.
-        if has_void && has_undefined || !has_class {
-            return false;
-        }
-        let before = self.non_cacheable_mark();
-        if joining.iter().any(|it| self.is_empty_object_type(it.0)) {
-            return false;
-        }
-        // All that stands above those that join. Only what is stored is final.
-        let mut above: Vec<Sym> = Vec::new();
-        let mut listed = FxHashSet::default();
-        let mut visited = 0;
-        let mut classes = joining.iter().map(|it| it.1);
-        while let Some(class) = classes.next().or_else(|| {
-            visited += 1;
-            above.get(visited - 1).copied()
-        }) {
-            let Some(bases) = self.p.base_types.get_ref(&self.task, &class) else {
-                return false;
-            };
-            for &base in bases.iter() {
-                let TypeData::Ref { target: base, .. } = *self.data(base) else {
-                    return false;
-                };
-                if self.unrelated_classes.classes.contains(&base) {
-                    return false;
-                }
-                if listed.insert(base) {
-                    above.push(base);
-                }
-            }
-        }
-        if joining.iter().any(|it| listed.contains(&it.1))
-            || (joining.iter().rev()).any(|it| self.first_unit_property(it.0).is_some())
-            || before != self.non_cacheable_mark()
-        {
-            return false;
-        }
-        (self.unrelated_classes.classes).extend(joining.iter().map(|it| it.1));
-        self.unrelated_classes.above.extend(above);
-        true
+    /// `is_strict_subtype` for two classes in a union.
+    fn is_strict_subtype_class(&mut self, source: TypeId, target: TypeId) -> bool {
+        self.class_comparisons.push(self.stack.len());
+        let is_subtype = self.is_strict_subtype(source, target);
+        self.class_comparisons.pop();
+        is_subtype
     }
 
     /// `removeSubtypes`, keyProperty: returns the first property of `ty` whose type is a unit type, and that type.
@@ -1721,7 +1597,7 @@ impl<'p, 's> Checker<'p, 's> {
                     false => FirstRequest::WITHOUT_PRIMITIVE_UNION,
                 };
                 let types = self.types();
-                let union = types.as_first_request(first_request, || {
+                types.as_first_request(first_request, || {
                     types.intern_key_with(
                         TypeKey::Union(kept),
                         &ProvenanceKey {
@@ -1734,18 +1610,9 @@ impl<'p, 's> Checker<'p, 's> {
                             has_other_instantiation: false,
                         },
                     )
-                });
-                if self.has_only_unrelated_classes(ty) {
-                    self.unrelated_classes.unions.insert(union);
-                }
-                union
+                })
             }
         }
-    }
-
-    /// True if `union` is one of `UnrelatedClasses::unions`.
-    pub(super) fn has_only_unrelated_classes(&self, union: TypeId) -> bool {
-        self.unrelated_classes.unions.contains(&union)
     }
 
     /// `filterType` for a union that has grown by a member: `so_far` is its result for `growth.from`, and `keeps_added`

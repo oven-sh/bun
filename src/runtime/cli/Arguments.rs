@@ -508,6 +508,8 @@ pub(crate) const UNHANDLED_REJECTIONS_PARAM: usize =
     startup_options::index_of_long(AUTO_PARAMS, b"unhandled-rejections");
 pub(crate) const CODE_GENERATION_PARAM: usize =
     startup_options::index_of_long(AUTO_PARAMS, b"disallow-code-generation-from-strings");
+pub(crate) const BUNDLED_CA_PARAM: usize =
+    startup_options::index_of_long(AUTO_PARAMS, b"use-bundled-ca");
 pub(crate) const INSTALL_PARAM: usize = startup_options::index_of_long(AUTO_PARAMS, b"install");
 pub(crate) const LOADER_PARAM: usize = startup_options::index_of_long(AUTO_PARAMS, b"loader");
 /// These need `Feature::HotReload` besides what their rows say.

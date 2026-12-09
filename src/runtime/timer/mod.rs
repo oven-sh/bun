@@ -433,7 +433,9 @@ impl All {
             // SAFETY: see fn contract
             unsafe { self.fake_timers.timers.insert(timer) };
             node.state.set(EventLoopTimerState::ACTIVE);
-            self.fake_timers.post_auto_step();
+            bun_removable_features::removable_body_behind_value!(Test, {
+                self.fake_timers.post_auto_step();
+            });
         } else {
             // SAFETY: see fn contract
             unsafe { self.timers.insert(timer) };

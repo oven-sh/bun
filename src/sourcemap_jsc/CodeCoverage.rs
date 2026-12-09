@@ -8,6 +8,7 @@ use bun_collections::bit_set::DynamicBitSet;
 use bun_core::ffi::FfiSlice;
 use bun_core::{self, Utf8Bytes};
 use bun_jsc::{JSGlobalObject, JSValue, VM, bun_string_jsc};
+use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_sourcemap::{InternalSourceMap, Ordinal, ParsedSourceMap};
 
 type LinesHits = Vec<u32>;
@@ -1312,15 +1313,17 @@ extern "C" fn ByteRangeMapping__generate(
     source_id: i32,
     already_bundled: bool,
 ) {
-    MAP.with_borrow_mut(|map| {
-        find_or_insert(
-            map,
-            str_,
-            source_contents_str,
-            Some(source_id),
-            already_bundled,
-        );
-    });
+    removable_body_behind_value!(CodeCoverage, {
+        MAP.with_borrow_mut(|map| {
+            find_or_insert(
+                map,
+                str_,
+                source_contents_str,
+                Some(source_id),
+                already_bundled,
+            );
+        });
+    })
 }
 
 /// The entry of the file with that text, which JSC knows under `source_id` too.
@@ -1367,13 +1370,19 @@ extern "C" fn ByteRangeMapping__addSourceID(
     source_contents: &bun_core::String,
     source_id: i32,
 ) {
-    MAP.with_borrow_mut(|map| {
-        if let Some(this) = find(map, source_url)
-            && this.source_hash == bun_wyhash::hash(source_contents.to_utf8().slice())
-        {
-            this.source_ids.push(source_id);
-        }
-    });
+    // `node:inspector` turns the profiler on too.
+    if is_removed(Feature::CodeCoverage) {
+        return;
+    }
+    removable_body_behind_value!(CodeCoverage, {
+        MAP.with_borrow_mut(|map| {
+            if let Some(this) = find(map, source_url)
+                && this.source_hash == bun_wyhash::hash(source_contents.to_utf8().slice())
+            {
+                this.source_ids.push(source_id);
+            }
+        });
+    })
 }
 
 fn find<'a>(

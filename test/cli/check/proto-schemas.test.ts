@@ -4,7 +4,9 @@ import { readFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 
 async function check(files: Record<string, string>, compilerOptions: object, ...args: string[]) {
-  const tsconfig = { compilerOptions: { strict: true, noEmit: true, types: [], ...compilerOptions } };
+  const tsconfig = {
+    compilerOptions: { strict: true, noEmit: true, skipLibCheck: true, types: [], ...compilerOptions },
+  };
   using dir = tempDir("check-proto", { "tsconfig.json": JSON.stringify(tsconfig), ...files });
   await using proc = Bun.spawn({ cmd: [bunExe(), ...args], cwd: String(dir), env: bunEnv, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -109,6 +111,59 @@ test.concurrent("a file that is imported as text or as a file is not read as a s
   const { output } = await check(files, { module: "preserve" }, "check", "--no-pretty");
   expect(output.match(/^\S+: error.*?:/gm)).toEqual(["main.ts(3,33): error TS2322:", "main.ts(3,39): error TS2322:"]);
 });
+
+test.concurrent.each([
+  `export const text: string = (await import("./a.proto", { with: { type: "text" } })).default;`,
+  `export const load = async (): Promise<string> => (await import(\`./a.proto\`, { with: { type: "file" } })).default;`,
+  `await import("./a.proto", { with: { type: "text" } } as const);`,
+  `await import("./a.proto", { with: { type: "text" as const } satisfies ImportAttributes });`,
+  `import a from "./a.proto" with { type: "text" };\nawait import("./a.proto", { with: { type: "file" } });`,
+])("nor is it by %s", async load => {
+  const files = {
+    "main.ts": `import type { User } from "./b.proto";\nexport const wrong: User["name"] = 1;\n${load}\n`,
+    "files.d.ts": `declare module "*.proto" {\n  const contents: string;\n  export default contents;\n}\n`,
+    "a.proto": "not a schema",
+    "b.proto": schema,
+  };
+  const { output, exitCode } = await check(files, { module: "preserve", target: "esnext" }, "check", "--no-pretty");
+  expect(output.match(/^\S+: error.*?:/gm)).toEqual(["main.ts(2,14): error TS2322:"]);
+  expect(exitCode).toBe(1);
+});
+
+test.concurrent.each([
+  ["import()", `const { User } = await import("./a.proto");`],
+  ["import() with other attributes", `const { User } = await import("./a.proto", { with: {} });`],
+  ["export from, which ignores the type", `import { User } from "./re";`],
+  [
+    "an import beside a call that TypeScript does not resolve",
+    `import { User } from "./a.proto"; await import(("./a.proto"), { with: { type: "text" } });`,
+  ],
+])("%s has the types of the schema", async (_, load) => {
+  const files = {
+    "main.ts": `${load}\nexport const name: number = User.decode(new Uint8Array()).name;\n`,
+    "re.ts": `export * from "./a.proto" with { type: "text" };\n`,
+    "a.proto": schema,
+  };
+  const options = { module: "preserve", target: "esnext" };
+  const { output, exitCode } = await check(files, options, "check", "--no-pretty");
+  expect(output.match(/^\S+: error.*?:/gm)).toEqual(["main.ts(2,14): error TS2322:"]);
+  expect(exitCode).toBe(1);
+  expect(await check(files, options, "main.ts")).toEqual({ output: "", exitCode: 0 });
+});
+
+test.concurrent.each([`export {};`, `export const load = () => import("./a.proto", { with: { type: "text" } });`])(
+  "a schema can be augmented beside %s",
+  async other => {
+    const files = {
+      "main.ts": `import type { User } from "./a.proto";\nexport const wrong: User["more"] = 1;\n`,
+      "more.ts": `${other}\ndeclare module "./a.proto" {\n  interface User {\n    more: string;\n  }\n}\n`,
+      "a.proto": schema,
+    };
+    const { output, exitCode } = await check(files, { module: "preserve" }, "check", "--no-pretty");
+    expect(output.match(/^\S+: error.*?:/gm)).toEqual(["main.ts(2,14): error TS2322:"]);
+    expect(exitCode).toBe(1);
+  },
+);
 
 test.concurrent("a declaration file beside a schema comes first", async () => {
   const files = {

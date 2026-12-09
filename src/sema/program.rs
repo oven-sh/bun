@@ -3891,13 +3891,46 @@ fn is_among_imports(visited: &[(u32, u32, bool)], atoms: &Interner, u: &Specifie
     })
 }
 
-fn is_only_imported_as_text_or_file(hir: &hir::File, atoms: &Interner, spec: Atom) -> bool {
-    let as_text_or_file = hir.imports.iter().filter(|it| {
-        let loader = (it.attributes.some()).and_then(|it| hir.import_attribute(it, known::r#type));
-        it.spec == spec && loader.is_some_and(|it| matches!(atoms.bytes(it), b"text" | b"file"))
+/// `export .. from` isn't among them: `bun run` and `bun build` ignore its `type`.
+fn only_imported_as_text_or_file(hir: &hir::File, atoms: &Interner) -> FxHashSet<Atom> {
+    let uses = hir.specifier_uses.iter();
+    let calls = uses.filter(|it| it.kind == SpecifierKind::ImportCall);
+    let calls: FxHashSet<(Atom, u32)> = calls.map(|it| (it.spec, it.pos)).collect();
+    let exprs = match calls.is_empty() {
+        true => &[],
+        false => &hir.exprs[..],
+    };
+    let calls = exprs.iter().filter_map(|it| {
+        let ExprKind::ImportCall { args } = it.kind else {
+            return None;
+        };
+        let mut args = hir.ids(args);
+        let (specifier, options) = (&hir[args.next()?], hir.skip_type_assertions(args.next()?));
+        let spec = match specifier.kind {
+            ExprKind::String(text) => text,
+            ExprKind::Template { exprs } => hir.id_at(hir.template_texts(exprs), 0),
+            _ => return None,
+        };
+        let with = hir.import_attribute_value(options, known::with)?;
+        let is_a_use = calls.contains(&(spec, specifier.pos));
+        is_a_use.then(|| (spec, hir.skip_type_assertions(with)))
     });
-    let uses = hir.specifier_uses.iter().filter(|it| it.spec == spec);
-    as_text_or_file.count() == uses.count()
+    let imports = hir.imports.iter().map(|it| (it.spec, it.attributes));
+    let mut unmatched: FxHashMap<Atom, isize> = FxHashMap::default();
+    for (spec, attributes) in imports.chain(calls) {
+        let loader = hir.import_attribute_value(attributes, known::r#type);
+        let loader = loader.map(|it| hir[hir.skip_type_assertions(it)].kind);
+        if let Some(ExprKind::String(loader)) = loader
+            && matches!(atoms.bytes(loader), b"text" | b"file")
+        {
+            *unmatched.entry(spec).or_default() += 1;
+        }
+    }
+    for it in hir.specifier_uses.iter() {
+        unmatched.entry(it.spec).and_modify(|count| *count -= 1);
+    }
+    unmatched.retain(|_, count| *count == 0);
+    unmatched.into_keys().collect()
 }
 
 /// `file.ModuleAugmentations` (`collectModuleReferences`), as the declarations whose names they are.
@@ -8199,6 +8232,7 @@ impl<'s> Files<'s> {
             (Vec::new(), Vec::new());
         let (mut ts_extension_imports, mut project_reference_imports) = (Vec::new(), Vec::new());
         let (mut unbuilt_imports, mut redirected_imports) = (Vec::new(), Vec::new());
+        let text_or_files = std::cell::OnceCell::new();
         for (spec, mode, is_import) in module_names {
             let text = atoms.bytes(spec);
             if text.is_empty() {
@@ -8219,7 +8253,9 @@ impl<'s> Files<'s> {
             let resolved = resolved.filter(|it| {
                 ScriptKind::from_file_name(it.file_name).is_some()
                     || host.script_kind(it.file_name).is_none()
-                    || !is_only_imported_as_text_or_file(hir, atoms, spec)
+                    || bound.ambient_modules.iter().any(|m| m.0 == spec)
+                    || !(text_or_files.get_or_init(|| only_imported_as_text_or_file(hir, atoms)))
+                        .contains(&spec)
             });
             let Some(resolved) = resolved else {
                 if let Some(code) = code.as_deref_mut() {

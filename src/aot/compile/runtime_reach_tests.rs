@@ -31,6 +31,49 @@ fn import_of_the_module_reaches_every_export() {
 }
 
 #[test]
+fn imported_key_of_the_global_object_is_followed() {
+    let reaches = |program: &str, keys: &str| {
+        let between = ("c.js", "export { key } from \"./b.js\";");
+        reaches_node_dgram(program, &[("b.js", keys), between])
+    };
+    let reads = "import { key } from \"./b.js\"; console.log(globalThis[key]);";
+    let stores = "import { key } from \"./b.js\"; globalThis[key] = console.log;";
+    let keeps = "import { key as own } from \"./b.js\"; console.log(globalThis[own] ??= {});";
+    for program in [reads, stores, keeps] {
+        assert!(!reaches(program, "export const key = \"made up\";"));
+        assert!(!reaches(
+            program,
+            "const key = \"made up\"; export { key };"
+        ));
+        assert!(reaches(program, "export const key = \"process\";"));
+        assert!(reaches(program, "export const key = \"constructor\";"));
+        assert!(reaches(
+            program,
+            "export let key = \"made up\"; key = console.name;"
+        ));
+        assert!(reaches(program, "export const key = console.name;"));
+        assert!(reaches(
+            program,
+            "export const key = \"made up\" + console.name;"
+        ));
+        assert!(reaches(
+            program,
+            "export const { key } = { key: \"made up\" };"
+        ));
+        assert!(reaches(program, "export function key() {}"));
+    }
+    let further = "import { key } from \"./c.js\"; console.log(globalThis[key]);";
+    assert!(!reaches(further, "export const key = \"made up\";"));
+    assert!(reaches(further, "export const key = \"process\";"));
+    let both = "import { key, other } from \"./b.js\";\n\
+                console.log(globalThis[key], globalThis[other]);";
+    let keys = "export const key = \"made up\"; export const other = console.name;";
+    assert!(reaches(both, keys));
+    let keys = "export const key = \"made up\"; export const other = \"made up too\";";
+    assert!(!reaches(both, keys));
+}
+
+#[test]
 fn name_exported_again_reaches_no_other_export() {
     let library =
         format!("{DECODE}function encode() {{ return 1; }}\nexport default {{ encode, decode }};");

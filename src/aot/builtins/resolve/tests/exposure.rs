@@ -1141,6 +1141,62 @@ fn computed_key_read_of_global_object_exposes() {
 }
 
 #[test]
+fn key_that_names_no_builtin_exposes_nothing() {
+    for source in [
+        "const key = \"made up\"; globalThis[key];",
+        "const key = \"made up\"; globalThis[key] = x;",
+        "const key = \"made up\"; (globalThis as any)[key] ??= {};",
+        "function f() { return globalThis[key]; } const key = \"made up\";",
+        "export const key = \"made up\"; globalThis[key];",
+        "const key = \"made up\"; const g = globalThis; g[key];",
+        "const key = x ? \"made up\" : \"made up too\"; globalThis[key];",
+        "const key = Symbol.for(\"made up\"); globalThis[key];",
+        "const key = Symbol.for(\"made up\"); globalThis[key] = x;",
+        "const key = Symbol(\"process\"); (globalThis as any)[key] ||= {};",
+        "globalThis[Symbol.for(\"made up\")];",
+        "function f() { return globalThis[key]; } const key = \"made up\" as const;",
+        "var key = Symbol.for(\"made up\"); globalThis[key];",
+    ] {
+        with_case(PROGRAM, source, |case| {
+            assert!(!case.exposes(BuiltinId::GlobalThis), "{source}");
+        });
+    }
+    with_case(PROGRAM, "const key = \"made up\"; process[key];", |case| {
+        assert!(!case.exposes(BuiltinId::Process));
+    });
+}
+
+#[test]
+fn key_that_may_name_a_builtin_exposes_the_object() {
+    for source in [
+        "const key = \"process\"; globalThis[key];",
+        "const key = \"__proto__\"; globalThis[key];",
+        "const key = \"constructor\"; globalThis[key];",
+        "const key = \"readFileSync\"; globalThis[key];",
+        "const key = x ? \"made up\" : \"process\"; globalThis[key];",
+        "let key = \"made up\"; key = x; globalThis[key];",
+        "const key = \"made up\"; globalThis[key]();",
+        "const key = \"made up\" + x; globalThis[key];",
+        "let key = Symbol.for(\"made up\"); key = x; globalThis[key];",
+        "const Symbol = x; const key = Symbol.for(\"process\"); globalThis[key];",
+        "const key = make(\"process\"); globalThis[key];",
+        "import { key } from \"./keys\"; globalThis[key];",
+        "globalThis[\"process\" as any];",
+        "const key = \"made up\" as any; globalThis[key as string];",
+        "function f(key) { return globalThis[key]; } f(\"made up\"); f(x);",
+        "function f(key) { return globalThis[key]; } f(\"made up\"); g(f);",
+    ] {
+        with_case(PROGRAM, source, |case| {
+            assert!(case.exposes(BuiltinId::GlobalThis), "{source}");
+        });
+    }
+    let source = "const key = Symbol.for(\"made up\"); process[key];";
+    with_case(PROGRAM, source, |case| {
+        assert!(case.exposes(BuiltinId::Process));
+    });
+}
+
+#[test]
 fn computed_key_read_of_required_namespace_exposes() {
     for (setup, source) in [
         (SCRIPT, "require(\"bun:jsc\")[k];"),

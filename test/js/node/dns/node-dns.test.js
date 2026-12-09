@@ -1339,8 +1339,8 @@ describe("resolve record types", () => {
     const queries = [];
     const seen = new Set();
     socket.on("message", (query, rinfo) => {
-      // A datagram that is repeated keeps its id.
-      const isRepeated = seen.size === seen.add(query.toString("hex")).size;
+      // A datagram that is repeated keeps its port and its id. Another query can draw the same id.
+      const isRepeated = seen.size === seen.add(`${rinfo.port} ${query.toString("hex")}`).size;
       socket.send(respond(query, isRepeated ? [] : queries, answersFor), rinfo.port, rinfo.address);
     });
     socket.bind(0, "127.0.0.1");

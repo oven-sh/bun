@@ -6,7 +6,7 @@
 //! ResolveExport at startup. Graph modules ship no per-module `module_info` body: the graph is their module record.
 
 use bun_js_printer::analyze_transpiled_module::{
-    FetchParameters, ModuleInfo, ModulePhase, RecordKind, StringID,
+    FetchParameters, Flags, ModuleInfo, ModulePhase, RecordKind, StringID,
 };
 use bun_sort::SortByNumber;
 
@@ -126,7 +126,15 @@ pub fn module_count(bytes: &[u8]) -> Option<u32> {
     (word(0)? == MAGIC && word(1)? == VERSION).then_some(word(3)?)
 }
 
-/// Serializes the graph for `modules` (graph module `i` is `modules[i]`). `string_table` gives a string's runtime slot
+/// A resolved graph, not yet serialized: the `ModuleInfo` flags of a module (whether it uses `import.meta`, whether
+/// it awaits at the top level) are only final once JavaScriptCore has compiled the module's text.
+pub(crate) struct Graph {
+    modules: Vec<Module>,
+    /// hash(shared sid), for every name an entry is looked up by.
+    hashes: Vec<Option<u32>>,
+}
+
+/// Resolves the graph for `modules` (graph module `i` is `modules[i]`). `string_table` gives a string's runtime slot
 /// (`EncoderStringTable::slotFor`); name hashes are `WTF::StringImpl::hash()`. Must run before `strings` is serialized
 /// (module keys are interned into it). `None` if the graph does not fit the format; the caller then keeps per-module
 /// `module_info` bodies.
@@ -134,7 +142,7 @@ pub(crate) fn build(
     modules: &[ModuleInput<'_>],
     strings: &mut ModuleInfoSlotTableBuilder,
     string_table: &crate::bundle_v2::dispatch::EncoderStringTableHandle,
-) -> Option<Vec<u8>> {
+) -> Option<Graph> {
     let slot_for = |s: &[u8]| string_table.slot(s);
     let mut path_to_module: bun_collections::HashMap<Vec<u8>, u32> = Default::default();
     for (index, module) in modules.iter().enumerate() {
@@ -227,7 +235,18 @@ pub(crate) fn build(
             .sort_by_number(|export| (hash(export.name), export.name));
     }
 
-    Some(serialize(&graph, strings.count(), &hashes))
+    Some(Graph {
+        modules: graph,
+        hashes,
+    })
+}
+
+impl Graph {
+    /// `string_count`: the final size of the shared module-info string table. `flags[i]`: the `ModuleInfo` flags of
+    /// graph module `i`.
+    pub(crate) fn serialize(&self, string_count: u32, flags: &[Flags]) -> Vec<u8> {
+        serialize(&self.modules, string_count, &self.hashes, flags)
+    }
 }
 
 fn name_hash(hashes: &[Option<u32>], sid: u32) -> u32 {
@@ -278,16 +297,8 @@ fn parse_module(
         sid
     };
 
+    // The `ModuleInfo` flags join these when the graph is serialized.
     let mut flags = 0u32;
-    if info.flags.contains_import_meta {
-        flags |= module_flags::HAS_IMPORT_META;
-    }
-    if info.flags.is_typescript {
-        flags |= module_flags::IS_TYPESCRIPT;
-    }
-    if info.flags.has_tla {
-        flags |= module_flags::HAS_TLA;
-    }
 
     // `PrelinkedModuleGraph::tryCreate` refuses a module with more than `u16::MAX` requests.
     let request_count = u16::try_from(info.requested_modules_keys.len()).ok()?;
@@ -530,7 +541,12 @@ impl Resolver<'_> {
     }
 }
 
-fn serialize(graph: &[Module], string_count: u32, hashes: &[Option<u32>]) -> Vec<u8> {
+fn serialize(
+    graph: &[Module],
+    string_count: u32,
+    hashes: &[Option<u32>],
+    flags: &[Flags],
+) -> Vec<u8> {
     let hash = |sid: u32| name_hash(hashes, sid);
     let request_count: usize = graph.iter().map(|m| m.requests.len()).sum();
     let import_count: usize = graph.iter().map(|m| m.imports.len()).sum();
@@ -575,10 +591,20 @@ fn serialize(graph: &[Module], string_count: u32, hashes: &[Option<u32>]) -> Vec
 
     let (mut first_request, mut first_import, mut first_export, mut first_star) =
         (0usize, 0usize, 0usize, 0usize);
-    for m in graph {
+    for (m, record) in graph.iter().zip(&flags[..graph.len()]) {
+        let mut bits = m.flags;
+        if record.contains_import_meta {
+            bits |= module_flags::HAS_IMPORT_META;
+        }
+        if record.is_typescript {
+            bits |= module_flags::IS_TYPESCRIPT;
+        }
+        if record.has_tla {
+            bits |= module_flags::HAS_TLA;
+        }
         for v in [
             m.key,
-            m.flags,
+            bits,
             to_u32(first_request),
             to_u32(m.requests.len()),
             to_u32(first_import),

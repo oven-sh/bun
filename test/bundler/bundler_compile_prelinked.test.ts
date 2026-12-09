@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, describe, expect } from "bun:test";
-import { isASAN, isDebug, isWindows } from "harness";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { bunEnv, isASAN, isCI, isDebug, isWindows, tempDir } from "harness";
 import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { BundlerTestInput, BundlerTestRunOptions, itBundled as itBundledBase } from "./expectBundled";
 
 // `bun build --compile --bytecode --format=esm` embeds a pre-resolved module graph that JSC's loader consumes instead
@@ -33,9 +34,8 @@ function eachMode(run: (mode: LoaderMode) => BundlerTestRunOptions): BundlerTest
   });
 }
 
-// What an executable's pre-resolved module graph holds for its requests: how many each module has, and the request
-// index each import entry packs into its upper 16 bits (`PrelinkedModuleGraph::KindBits`). null without a graph.
-function prelinkedRequests(outfile: string) {
+// An executable's pre-resolved module graph: where it starts, and its header words. null without a graph.
+function prelinkedGraph(outfile: string) {
   const file = readFileSync(outfile);
   const trailer = file.lastIndexOf("\n---- Bun! ----\n", undefined as any, "latin1");
   expect(trailer).toBeGreaterThan(0);
@@ -57,11 +57,34 @@ function prelinkedRequests(outfile: string) {
   const header = (word: number) => u32(graph + word * 4);
   // "PLMG"; anything else means the layout above is stale.
   expect(header(0)).toBe(0x474d4c50);
+  // Flags::HAS_LINKED_BYTECODE_PAYLOAD: every chunk's bytecode is one payload, as an order file makes it.
+  return { u32, graph, header, linkedPayload: (flags & (1 << 13)) !== 0 };
+}
+
+// What an executable's pre-resolved module graph holds for its requests: how many each module has, and the request
+// index each import entry packs into its upper 16 bits (`PrelinkedModuleGraph::KindBits`). null without a graph.
+function prelinkedRequests(outfile: string) {
+  const found = prelinkedGraph(outfile);
+  if (!found) return null;
+  const { u32, graph, header } = found;
   const [moduleCount, importCount, modulesOffset, importsOffset] = [header(3), header(5), header(8), header(10)];
   return {
     requestCounts: Array.from({ length: moduleCount }, (_, i) => u32(graph + modulesOffset + i * 40 + 12)),
     importRequests: Array.from({ length: importCount }, (_, i) => u32(graph + importsOffset + i * 24 + 8) >>> 16),
   };
+}
+
+// What the graph's record of each module says of the module's code (`PrelinkedModuleGraph::Module::Flags`): that it
+// uses `import.meta`, and that it awaits at the top level. Sorted: which chunk is which module is not pinned here.
+function prelinkedModuleFeatures(outfile: string) {
+  const found = prelinkedGraph(outfile);
+  if (!found) return null;
+  const { u32, graph, header, linkedPayload } = found;
+  const [moduleCount, modulesOffset] = [header(3), header(8)];
+  const modules = Array.from({ length: moduleCount }, (_, i) => u32(graph + modulesOffset + i * 40 + 4) & 0b101)
+    .sort((a, b) => a - b)
+    .map(flags => ({ importMeta: (flags & 0b001) !== 0, topLevelAwait: (flags & 0b100) !== 0 }));
+  return { linkedPayload, modules };
 }
 
 // `requests` distinct external specifiers, "p0000" up: side-effect imports, then one named import. Byte writes into
@@ -977,6 +1000,314 @@ describe.concurrent("bundler", () => {
     files: { "/entry.ts": `console.log("entry");` },
     run: eachMode(() => ({ stdout: "banner awaited\nentry\nfooter awaited", stderr: "" })),
   });
+
+  // An executable does not parse a chunk that has a record: the record says whether the chunk uses `import.meta` and
+  // whether it awaits at the top level, and the code JavaScriptCore compiled from the chunk's final text depends on
+  // both. It reads `import.meta` from a variable that is only filled for a record with the flag, and it stops at a
+  // top-level await that is only resumed for a record that says it has one. So a record has to say what the final
+  // text says, no less (a crash, or a module that stops) and no more (the order the chunks are evaluated in). The
+  // final text is more than what the printer printed from the input files: the linker adds awaits for a wrapped
+  // module, and `--banner` and `--footer` need not be JavaScript on their own.
+  type ModuleFeatures = { importMeta: boolean; topLevelAwait: boolean };
+  const statementPrefixFiles = {
+    "/entry.ts": `
+      console.log("entry");
+      const lazy = await import("./lazy.ts");
+      const data = await import("./data.json");
+      console.log(lazy.value, data.default.key);
+    `,
+    "/lazy.ts": `
+      console.log("lazy");
+      export const value = "lazy value";
+    `,
+    "/data.json": `{ "key": "json value" }`,
+  };
+  const finalTextCases: {
+    name: string;
+    banner?: string;
+    footer?: string;
+    splitting?: boolean;
+    /** With an order file, every chunk is compiled into one payload after all chunks have their text. */
+    ordered?: boolean;
+    files: Record<string, string>;
+    stdout: string;
+    /** `prelinkedModuleFeatures().modules`, or what every module of the graph has, however many the build makes. */
+    features: ModuleFeatures[] | ModuleFeatures;
+  }[] = [
+    {
+      // No file of the chunk awaits at its top level: /tla.ts is imported and import()ed, so it is wrapped in an async
+      // function, and the linker prints the `await` of that function where the import was.
+      name: "AwaitOfWrappedImport",
+      files: {
+        "/entry.ts": `
+          import { x } from "./tla";
+          import("./tla").then(again => console.log("again", again.x === x));
+          console.log("entry", x);
+        `,
+        "/tla.ts": `
+          await Promise.resolve();
+          console.log("tla");
+          export const x = 1;
+        `,
+      },
+      stdout: "tla\nentry 1\nagain true",
+      features: [{ importMeta: false, topLevelAwait: true }],
+    },
+    {
+      // The entry point is import()ed, so it is wrapped too, and the `await` of its function ends the chunk.
+      name: "AwaitOfWrappedEntryPoint",
+      files: {
+        "/entry.ts": `
+          import { again } from "./dep";
+          await Promise.resolve();
+          console.log("entry");
+          export const marker = "marker";
+          again().then(entry => console.log("again", entry.marker));
+        `,
+        "/dep.ts": `export const again = () => import("./entry");`,
+      },
+      stdout: "entry\nagain marker",
+      features: [{ importMeta: false, topLevelAwait: true }],
+    },
+    {
+      // The only await of /c.ts is not in the output. Its chunk is not an async module, so /a.ts does not wait for it
+      // and runs before /b.ts, as in a build without bytecode.
+      name: "AwaitThatIsNotPrinted",
+      splitting: true,
+      files: {
+        "/entry.ts": `
+          import { y } from "./a";
+          import { z } from "./b";
+          console.log("entry", y, z);
+          globalThis.later = () => [import("./a"), import("./b"), import("./c")];
+        `,
+        "/a.ts": `
+          import { x } from "./c";
+          console.log("a", x);
+          export const y = 2;
+        `,
+        "/b.ts": `
+          console.log("b");
+          export const z = 3;
+        `,
+        "/c.ts": `
+          if (false) await 0;
+          console.log("c");
+          export const x = 1;
+        `,
+      },
+      stdout: "c\na 1\nb\nentry 2 3",
+      features: { importMeta: false, topLevelAwait: false },
+    },
+    {
+      // Neither piece is JavaScript alone.
+      name: "BannerFooter/BlockPair",
+      banner: `{`,
+      footer: `console.log("footer", typeof import.meta.url); }`,
+      files: { "/entry.ts": `console.log("entry");` },
+      stdout: "entry\nfooter string",
+      features: [{ importMeta: true, topLevelAwait: false }],
+    },
+    {
+      name: "BannerFooter/BlockPairWithOrderFile",
+      ordered: true,
+      banner: `{ console.log("banner", await Promise.resolve("awaited"));`,
+      footer: `}`,
+      files: { "/entry.ts": `console.log("entry");` },
+      stdout: "banner awaited\nentry",
+      features: [{ importMeta: false, topLevelAwait: true }],
+    },
+    {
+      // The pair puts the chunk in a function, so the chunk's own await is not at the top level of the module.
+      name: "BannerFooter/FunctionPair",
+      banner: `(async function () { console.log("banner", typeof import.meta.url);`,
+      footer: `console.log("footer", await Promise.resolve("awaited")); })();`,
+      files: { "/entry.ts": `console.log("entry", await Promise.resolve("awaited"));` },
+      stdout: "banner string\nentry awaited\nfooter awaited",
+      features: [{ importMeta: true, topLevelAwait: false }],
+    },
+    {
+      // The banner is a statement only with the first statement of each chunk. The JSON chunk has a record and no
+      // bytecode: the executable compiles it when it loads it.
+      name: "BannerFooter/StatementPrefix",
+      splitting: true,
+      banner: `if (typeof import.meta.url === "string")`,
+      files: statementPrefixFiles,
+      stdout: "entry\nlazy\nlazy value json value",
+      features: [
+        { importMeta: true, topLevelAwait: false },
+        { importMeta: true, topLevelAwait: false },
+        { importMeta: true, topLevelAwait: true },
+      ],
+    },
+    {
+      // The same with an await, in text that is not ASCII, and with an order file.
+      name: "BannerFooter/AwaitingStatementPrefix",
+      splitting: true,
+      ordered: true,
+      banner: `var é = await Promise.resolve("awaited"); if (é === "awaited")`,
+      files: statementPrefixFiles,
+      stdout: "entry\nlazy\nlazy value json value",
+      features: { importMeta: false, topLevelAwait: true },
+    },
+    {
+      // The banner has no word of its own, and ends in the first string the printer printed: what is code in each
+      // chunk is in no input file and in no piece.
+      name: "BannerFooter/CommentThatEndsInAString",
+      splitting: true,
+      banner: `/*`,
+      files: {
+        "/entry.ts": `
+          console.log("*/ console.log('entry'); //");
+          const data = await import("./data.json");
+          console.log("data", JSON.stringify(data.default));
+        `,
+        "/data.json": `{ "key": "*/ var key = typeof import.meta.url; //" }`,
+      },
+      stdout: `entry\ndata {"key":"string"}`,
+      features: [
+        { importMeta: true, topLevelAwait: false },
+        { importMeta: false, topLevelAwait: true },
+      ],
+    },
+    {
+      // Each piece is JavaScript alone. The chunk of the HTML import has a record and no bytecode, and so has the
+      // chunk of the page's script.
+      name: "BannerFooter/HtmlImport",
+      splitting: true,
+      banner: `console.log("banner", typeof import.meta.url, await Promise.resolve("awaited"));`,
+      files: {
+        "/entry.ts": `
+          console.log("entry");
+          const page = await import("./page.html");
+          console.log("page", typeof page.default.index);
+        `,
+        "/page.html": `<!doctype html><html><head><script type="module" src="./client.ts"></script></head><body></body></html>`,
+        "/client.ts": `console.log("client");`,
+      },
+      stdout: "banner string awaited\nentry\nbanner string awaited\npage string",
+      features: { importMeta: true, topLevelAwait: true },
+    },
+    {
+      // No banner: what the linker recorded is all there is for a chunk that JavaScriptCore does not compile in the
+      // build. Here that is the chunk of a page's script, which the server imports, and it awaits.
+      name: "AwaitInChunkWithoutBytecode",
+      files: {
+        "/entry.ts": `
+          import page from "./page.html";
+          const script = page.files.find(file => file.loader === "js");
+          await import(script.path);
+          console.log("entry", globalThis.clientIsDone);
+        `,
+        "/page.html": `<!doctype html><html><head><script type="module" src="./client.ts"></script></head><body></body></html>`,
+        "/client.ts": `
+          console.log("client");
+          await Promise.resolve();
+          globalThis.clientIsDone = true;
+        `,
+      },
+      stdout: "client\nentry true",
+      features: [
+        { importMeta: false, topLevelAwait: true },
+        { importMeta: false, topLevelAwait: true },
+      ],
+    },
+    {
+      // The chunk of a text file reads `import.meta.require`, and the printer is the only one to know.
+      name: "ImportMetaInChunkWithoutBytecode",
+      splitting: true,
+      files: {
+        "/entry.ts": `
+          console.log("entry");
+          const note = await import("./note.txt");
+          console.log(note.default);
+        `,
+        "/note.txt": `a note`,
+      },
+      stdout: "entry\na note",
+      features: [
+        { importMeta: true, topLevelAwait: false },
+        { importMeta: false, topLevelAwait: true },
+      ],
+    },
+  ];
+  for (const c of finalTextCases) {
+    itBundledBase(`compile/prelinked/${c.name}`, ({ root }) => ({
+      backend: "api",
+      compile: c.ordered ? { bytecodeOrder: join(root, "app.order") } : true,
+      bytecode: true,
+      format: "esm",
+      splitting: c.splitting,
+      banner: c.banner,
+      footer: c.footer,
+      // An order file only says where things go: one that lists a string no build has still makes the link one payload.
+      files: c.ordered ? { ...c.files, "/app.order": "v3\nS 0123456789abcdef\n" } : c.files,
+      onAfterBundle(api) {
+        const { linkedPayload, modules } = prelinkedModuleFeatures(api.outfile)!;
+        expect({ linkedPayload, modules }).toEqual({
+          linkedPayload: c.ordered === true,
+          modules: Array.isArray(c.features) ? c.features : modules.map(() => c.features),
+        });
+      },
+      run: eachMode(() => ({ stdout: c.stdout, stderr: "" })),
+    }));
+  }
+
+  // AwaitOfWrappedImport in a chunk that gets a record and no bytecode. JavaScriptCore runs out of stack on the long
+  // expression when it compiles the function around it, which is after it has compiled the module's own code: the
+  // build reports that and goes on (so this is not an itBundled case), and the record still says what the module's
+  // code needs. Serial, as itBundled's cases that call Bun.build in this process are.
+  test.serial(
+    "compile/prelinked/AwaitOfWrappedImportWithoutBytecode",
+    async () => {
+      using dir = tempDir("compile-prelinked-without-bytecode", {
+        "entry.ts": `
+          import { x } from "./tla";
+          import("./tla").then(again => console.log("again", again.x === x));
+          console.log("entry", x);
+          export const neverCalled = (a: number) => ${Buffer.alloc(200_000, "a+").toString()}a;
+        `,
+        "tla.ts": `
+          await Promise.resolve();
+          console.log("tla");
+          export const x = 1;
+        `,
+      });
+      const outfile = join(String(dir), isWindows ? "app.exe" : "app");
+      const build = await Bun.build({
+        entrypoints: [join(String(dir), "entry.ts")],
+        compile: { outfile },
+        bytecode: true,
+        format: "esm",
+        throw: false,
+      });
+      expect({ success: build.success, logs: build.logs.map(log => String(log.message)) }).toEqual({
+        success: true,
+        logs: [expect.stringContaining("Failed to generate bytecode")],
+      });
+      expect(prelinkedModuleFeatures(outfile)).toEqual({
+        linkedPayload: false,
+        modules: [{ importMeta: false, topLevelAwait: true }],
+      });
+      for (const { mode, env } of loaderModes) {
+        await using proc = Bun.spawn({
+          cmd: [...launcher, outfile],
+          env: { ...bunEnv, ...env },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ mode, stdout, stderr, exitCode }).toEqual({
+          mode,
+          stdout: "tla\nentry 1\nagain true\n",
+          stderr: "",
+          exitCode: 0,
+        });
+      }
+    },
+    // What itBundled gives its compile cases: a debug build takes seconds to link an executable.
+    isCI ? undefined : isDebug ? Infinity : 30_000,
+  );
 
   // An entry has 16 bits for its request index, and JSC refuses a graph module with more than 65535 requests. A chunk
   // at the limit gets a graph whose last request has index 65534. One more request and the chunk gets no graph.

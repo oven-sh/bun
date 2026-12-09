@@ -1,7 +1,7 @@
 use core::ptr::NonNull;
 
 use bun_bundler::bytecode_order::CodeNamesRef;
-use bun_bundler::dispatch::{BytecodeLinkEncoder, EncoderStringTable};
+use bun_bundler::dispatch::{BytecodeLinkEncoder, EncoderStringTable, ModuleCodeFeatures};
 use bun_core::String as BunString;
 use bun_core::ffi::FfiSlice;
 use bun_core::vec::BorrowedBuf;
@@ -11,6 +11,24 @@ use bun_simdutf_sys::simdutf::{self, WithUtf16Len};
 bun_opaque::opaque_handle! {
     /// Opaque FFI handle to JSC cached bytecode (a C++ `RefPtr<CachedBytecode>` payload).
     pub struct CachedBytecode;
+}
+
+/// `Zig::ModuleCodeFeatures` (ZigSourceProvider.cpp).
+#[repr(C)]
+#[derive(Default)]
+struct RawModuleCodeFeatures {
+    known: bool,
+    uses_import_meta: bool,
+    has_top_level_await: bool,
+}
+
+impl RawModuleCodeFeatures {
+    fn get(&self) -> Option<ModuleCodeFeatures> {
+        self.known.then_some(ModuleCodeFeatures {
+            import_meta: self.uses_import_meta,
+            top_level_await: self.has_top_level_await,
+        })
+    }
 }
 
 unsafe extern "C" {
@@ -34,6 +52,7 @@ unsafe extern "C" {
         depth: u32,
         optimize: bool,
         names: &CodeNamesRef<'_>,
+        module_features: &mut RawModuleCodeFeatures,
     ) -> bool;
     /// InternalModuleRegistry.cpp: what `Bun__generateInternalModuleBytecode[FromSource]` encodes, as a module of the link.
     fn Bun__BytecodeLinkEncoder__addInternalModule(
@@ -100,7 +119,14 @@ unsafe extern "C" {
         output_byte_code_size: *mut usize,
         cached_bytecode: *mut Option<NonNull<CachedBytecode>>,
         external_strings: Option<NonNull<EncoderStringTable>>,
+        module_features: Option<&mut RawModuleCodeFeatures>,
     ) -> bool;
+
+    safe fn Bun__moduleCodeFeatures(
+        source_provider_url: &BunString,
+        input_code: &BunString,
+        module_features: &mut RawModuleCodeFeatures,
+    );
 
     fn generateCachedCommonJSProgramByteCodeFromSourceCode(
         source_provider_url: &BunString,
@@ -165,6 +191,14 @@ fn utf16_source(input: &[u8], first_non_ascii: usize) -> BunString {
     BunString::clone_utf16(&strings::wtf8_to_utf16_alloc(input).expect("non-ASCII input"))
 }
 
+/// A chunk's text as an executable stores it (`encode_text_module`): Latin-1, or UTF-16 when it is not ASCII.
+fn executable_source(input: &[u8]) -> BunString {
+    match bun_core::strings::first_non_ascii(input) {
+        Some(first_non_ascii) => utf16_source(input, first_non_ascii as usize),
+        None => BunString::clone_latin1(input),
+    }
+}
+
 /// The payload of a `JSC::CachedBytecode`, and a reference to it.
 struct Generated {
     bytes: NonNull<u8>,
@@ -207,6 +241,7 @@ impl Generated {
         })
     }
 
+    /// `module_features`: set for an ES module once JavaScriptCore has generated the module's own code.
     fn from_source(
         format: Format,
         input: &[u8],
@@ -214,31 +249,42 @@ impl Generated {
         depth: u32,
         optimize: bool,
         external_strings: Option<NonNull<EncoderStringTable>>,
+        module_features: Option<&mut RawModuleCodeFeatures>,
     ) -> Option<Self> {
-        let f = match format {
-            Format::Esm => generateCachedModuleByteCodeFromSourceCode,
-            Format::Cjs => generateCachedCommonJSProgramByteCodeFromSourceCode,
-            _ => return None,
-        };
-        // An executable stores the chunk as `encode_text_module` writes it (Latin-1, or UTF-16 when non-ASCII) and
-        // aliases it at runtime; a `.jsc` next to a bundle is keyed on the file's bytes read as Latin-1.
-        let source = match external_strings.and_then(|_| bun_core::strings::first_non_ascii(input))
-        {
-            Some(first_non_ascii) => utf16_source(input, first_non_ascii as usize),
+        if !matches!(format, Format::Esm | Format::Cjs) {
+            return None;
+        }
+        // An executable aliases the stored chunk at runtime; a `.jsc` next to a bundle is keyed on the file's bytes
+        // read as Latin-1.
+        let source = match external_strings {
+            Some(_) => executable_source(input),
             None => BunString::clone_latin1(input),
         };
         // SAFETY: `source` is live for the call.
         Self::new(|bytes, size, handle| unsafe {
-            f(
-                source_provider_url,
-                &source,
-                depth,
-                optimize,
-                bytes,
-                size,
-                handle,
-                external_strings,
-            )
+            match format {
+                Format::Esm => generateCachedModuleByteCodeFromSourceCode(
+                    source_provider_url,
+                    &source,
+                    depth,
+                    optimize,
+                    bytes,
+                    size,
+                    handle,
+                    external_strings,
+                    module_features,
+                ),
+                _ => generateCachedCommonJSProgramByteCodeFromSourceCode(
+                    source_provider_url,
+                    &source,
+                    depth,
+                    optimize,
+                    bytes,
+                    size,
+                    handle,
+                    external_strings,
+                ),
+            }
         })
     }
 }
@@ -269,8 +315,55 @@ pub(crate) fn __bun_jsc_generate_cached_bytecode(
         depth,
         optimize,
         external_strings,
+        None,
     )?;
     Some(Box::from(&*bytecode))
+}
+
+/// `__bun_jsc_generate_cached_bytecode` of an ES module, and what the module's record has to repeat of its code.
+/// JavaScriptCore knows the second once it has generated the module's own code: a function inside the module that
+/// fails leaves only the first `None`. Both are `None` for text it does not parse, and for text that is too deep
+/// for this thread's stack, which the executable may still load.
+#[bun_core::define_linked(bun_bundler)]
+pub(crate) fn __bun_jsc_generate_cached_module_bytecode(
+    source: &[u8],
+    source_provider_url: &BunString,
+    depth: u32,
+    optimize: bool,
+    external_strings: Option<NonNull<EncoderStringTable>>,
+) -> (Option<Box<[u8]>>, Option<ModuleCodeFeatures>) {
+    crate::initialize(crate::InitializeOptions::default());
+    let mut features = RawModuleCodeFeatures::default();
+    let bytecode = Generated::from_source(
+        Format::Esm,
+        source,
+        source_provider_url,
+        depth,
+        optimize,
+        external_strings,
+        Some(&mut features),
+    );
+    (
+        bytecode.map(|bytecode| Box::from(&*bytecode)),
+        features.get(),
+    )
+}
+
+/// The same `ModuleCodeFeatures` from a parse alone, for a module of an executable that gets no bytecode. `None`:
+/// JavaScriptCore does not parse `source` on this thread.
+#[bun_core::define_linked(bun_bundler)]
+pub(crate) fn __bun_jsc_module_code_features(
+    source: &[u8],
+    source_provider_url: &BunString,
+) -> Option<ModuleCodeFeatures> {
+    crate::initialize(crate::InitializeOptions::default());
+    let mut features = RawModuleCodeFeatures::default();
+    Bun__moduleCodeFeatures(
+        source_provider_url,
+        &executable_source(source),
+        &mut features,
+    );
+    features.get()
 }
 
 /// For a VM of this process. `depth`: of the functions that are compiled.
@@ -311,7 +404,8 @@ pub(crate) fn __bun_jsc_bytecode_link_encoder_destroy(encoder: NonNull<BytecodeL
 }
 
 /// Parses `source` and adds it to the link's payload; false on a parse error. The source text is what `from_source` would
-/// encode; `names` is what an order file calls its code.
+/// encode; `names` is what an order file calls its code. The second value is
+/// `__bun_jsc_generate_cached_module_bytecode`'s.
 #[bun_core::define_linked(bun_bundler)]
 pub(crate) fn __bun_jsc_bytecode_link_encoder_add_module(
     encoder: NonNull<BytecodeLinkEncoder>,
@@ -321,18 +415,16 @@ pub(crate) fn __bun_jsc_bytecode_link_encoder_add_module(
     depth: u32,
     optimize: bool,
     names: &CodeNamesRef<'_>,
-) -> bool {
+) -> (bool, Option<ModuleCodeFeatures>) {
     let is_module = match format {
         Format::Esm => true,
         Format::Cjs => false,
-        _ => return false,
+        _ => return (false, None),
     };
-    let source = match bun_core::strings::first_non_ascii(source) {
-        Some(first_non_ascii) => utf16_source(source, first_non_ascii as usize),
-        None => BunString::clone_latin1(source),
-    };
+    let source = executable_source(source);
+    let mut features = RawModuleCodeFeatures::default();
     // SAFETY: `encoder` is live; the strings and the names are live for the call, and C++ reads the names during it only.
-    unsafe {
+    let added = unsafe {
         Bun__BytecodeLinkEncoder__addModule(
             encoder.as_ptr(),
             source_provider_url,
@@ -341,8 +433,10 @@ pub(crate) fn __bun_jsc_bytecode_link_encoder_add_module(
             depth,
             optimize,
             names,
+            &mut features,
         )
-    }
+    };
+    (added, features.get())
 }
 
 /// This executable's internal module `id` as a module of the link; false if it does not parse.

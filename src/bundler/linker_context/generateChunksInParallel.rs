@@ -13,6 +13,7 @@ use bun_paths as path;
 use crate::Chunk;
 use crate::Index;
 use crate::analyze_transpiled_module;
+use crate::bundle_v2::dispatch::ModuleCodeFeatures;
 use crate::cheap_prefix_normalizer;
 use crate::chunk::{ReferencePathStyle, SourceMapShiftTracking};
 use crate::options;
@@ -415,7 +416,9 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
     // After final_rel_path is computed for all chunks, fix up module_info
     // cross-chunk import specifiers. During printing, cross-chunk imports use
     // unique_key placeholders as paths. Now that final paths are known, replace
-    // those placeholders with the resolved paths and serialize.
+    // those placeholders with the resolved paths. The records are serialized
+    // once every chunk is compiled (below): a record's flags are JavaScriptCore's
+    // to say, wherever it compiles the chunk's final text.
     let external_string_table = (c.options.generate_bytecode_cache
         && c.options.compile_mode.is_executable())
     .then(crate::bundle_v2::dispatch::EncoderStringTableHandle::new);
@@ -430,8 +433,12 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
     // (chunk index, its `Bytecode` output file, the URL its bytecode is keyed on), for `bytecode_order`.
     let mut linked_bytecode_chunks: Vec<(usize, u32, BunString)> = Vec::new();
     let mut module_info_strings = analyze_transpiled_module::ModuleInfoSlotTableBuilder::default();
-    // (`prelinked_module_graph` blob, chunk index of each graph module), when one was built.
-    let mut prelinked_graph: Option<(Vec<u8>, Vec<u32>)> = None;
+    // For each chunk with module_info, in chunk order: the ids of its strings in `module_info_strings`.
+    let mut module_info_table_ids: Vec<Vec<u32>> = Vec::new();
+    // (the resolved `prelinked_module_graph`, chunk index of each graph module), when one was built.
+    let mut prelinked_graph: Option<(crate::prelinked_module_graph::Graph, Vec<u32>)> = None;
+    // `--banner` or `--footer` is more than comments.
+    let mut raw_text_has_code = false;
     if c.options.generates_module_info() {
         let external_string_table = external_string_table
             .as_ref()
@@ -455,6 +462,7 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
         // The printer's module info only covers the code it printed, but every chunk also
         // includes `--banner` and `--footer`.
         let raw_text = c.options.raw_text_module_syntax();
+        raw_text_has_code = raw_text.has_code;
         if raw_text.import_meta || raw_text.top_level_await {
             for chunk in chunks.iter_mut() {
                 if let crate::chunk::Content::Javascript(js) = &mut chunk.content
@@ -468,7 +476,7 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
 
         // Fix up each chunk's module_info; every chunk's strings go into one
         // table (`OutputKind::ModuleInfoStringTable`) their bodies index into.
-        let mut table_ids: Vec<Vec<u32>> = Vec::new();
+        let table_ids = &mut module_info_table_ids;
         let unique_key_prefix = c.unique_key_prefix;
         let paths = &unique_key_to_path;
         for chunk in chunks.iter_mut() {
@@ -495,8 +503,9 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
         }
 
         // The pre-resolved graph over every chunk with module_info (`OutputKind::PrelinkedModuleGraph`): graph module
-        // `i` is the i-th such chunk, keyed by the path other chunks request it by. Built before the slot table is
-        // serialized below (it interns the keys). Its modules ship no module_info body: the graph is their record.
+        // `i` is the i-th such chunk, keyed by the path other chunks request it by. Resolved here, before any
+        // bytecode takes slots in the external string table (it interns the keys). Its modules ship no module_info
+        // body: the graph is their record.
         {
             let mut inputs: Vec<crate::prelinked_module_graph::ModuleInput<'_>> = Vec::new();
             let mut chunk_indices: Vec<u32> = Vec::new();
@@ -527,31 +536,8 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
                     &mut module_info_strings,
                     external_string_table,
                 )
-                .map(|bytes| (bytes, chunk_indices));
+                .map(|graph| (graph, chunk_indices));
             }
-        }
-
-        let mut table_ids = table_ids.iter();
-        for (chunk_index, chunk) in chunks.iter_mut().enumerate() {
-            let crate::chunk::Content::Javascript(js) = &mut chunk.content else {
-                continue;
-            };
-            let Some(mi) = js.module_info.take() else {
-                continue;
-            };
-            let table_ids = table_ids.next().expect("one per chunk with module_info");
-            if prelinked_graph.as_ref().is_some_and(|(_, chunk_indices)| {
-                chunk_indices.binary_search(&(chunk_index as u32)).is_ok()
-            }) {
-                // Keeps the chunk's (empty) module_info output slot so output-file indices stay dense.
-                js.module_info_bytes = Some(Box::default());
-                continue;
-            }
-            js.module_info_bytes = Some(bun_js_printer::serialize_module_info_body(
-                &mi,
-                module_info_strings.count(),
-                table_ids,
-            ));
         }
     }
 
@@ -982,6 +968,17 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
                         // where (`bytecode_entry_offset`) once that is encoded (below).
                         let bytecode = if bytecode_order.is_some() {
                             Some(Box::default())
+                        } else if c.options.generates_module_info() {
+                            let (bytecode, features) =
+                                crate::bundle_v2::dispatch::generate_cached_module_bytecode(
+                                    &code_result.buffer,
+                                    &source_provider_url,
+                                    c.options.bytecode_depth,
+                                    c.options.optimize_bytecode,
+                                    external_string_table.as_ref().and_then(|table| table.get()),
+                                );
+                            set_module_code_features(chunk, features);
+                            bytecode
                         } else {
                             crate::bundle_v2::dispatch::generate_cached_bytecode(
                                 c.options.output_format,
@@ -1046,18 +1043,35 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
                                 ),
                             );
                         }
+                    } else if raw_text_has_code
+                        && may_have_module_code_features(&code_result.buffer)
+                    {
+                        // A chunk with a record and no bytecode (its entry point is JSON, text, HTML, ...): the
+                        // executable compiles it when it loads it, so nothing has compiled its final text here.
+                        // The linker could only parse `--banner` and `--footer` apart from the text between them,
+                        // and they need not be JavaScript on their own (`/*` ends inside the printed text). So
+                        // JavaScriptCore is asked about the whole.
+                        let url = BunString::clone_utf8(
+                            &cheap_prefix_normalizer(public_path, &chunk.final_rel_path).concat(),
+                        );
+                        let features = crate::bundle_v2::dispatch::module_code_features(
+                            &code_result.buffer,
+                            &url,
+                        );
+                        set_module_code_features(chunk, features);
                     }
                 }
 
                 break 'brk None;
             };
 
-            // Create module_info output file for ESM bytecode in --compile builds
+            // The module_info output file of an ESM bytecode chunk in a --compile build. It gets its bytes when the
+            // records are written, after the last chunk is compiled.
             let module_info_output_file: Option<options::OutputFile> = 'brk: {
                 if c.options.generates_module_info() {
                     if c.chunk_gets_bytecode(chunk) {
                         if let crate::chunk::Content::Javascript(js) = &chunk.content {
-                            if let Some(module_info_bytes) = &js.module_info_bytes {
+                            if js.module_info.is_some() {
                                 let mut out_path: Vec<u8> = Vec::new();
                                 out_path.extend_from_slice(&chunk.final_rel_path);
                                 out_path.extend_from_slice(b".module-info");
@@ -1070,17 +1084,10 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
                                         output_path: out_path.into_boxed_slice(),
                                         input_path: in_path.into_boxed_slice(),
                                         input_loader: Loader::Js,
-                                        hash: chunk.template.placeholder.hash.map(|_| {
-                                            chunk
-                                                .template
-                                                .content_hash(bun_wyhash::hash(module_info_bytes))
-                                        }),
                                         output_kind: options::OutputKind::ModuleInfo,
                                         loader: Loader::File,
-                                        size: Some(module_info_bytes.len()),
-                                        display_size: module_info_bytes.len() as u32,
                                         data: options::OutputFileData::Buffer {
-                                            data: module_info_bytes.clone(),
+                                            data: Box::default(),
                                         },
                                         side: Some(side),
                                         entry_point_index: None,
@@ -1291,14 +1298,16 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
                     names.as_ref(),
                 );
             }
-            if linked.encoder.add_module(
+            let (added, features) = linked.encoder.add_module(
                 c.options.output_format,
                 output_files.output_files[*chunk_index].value.as_slice(),
                 source_provider_url,
                 c.options.bytecode_depth,
                 c.options.optimize_bytecode,
                 names.as_ref(),
-            ) {
+            );
+            set_module_code_features(&mut chunks[*chunk_index], features);
+            if added {
                 linked.output_files.push(*bytecode_index);
                 if names.is_none() {
                     // JavaScriptCore compiled what the parser here does not take: nothing of the chunk can be listed
@@ -1432,33 +1441,76 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
             }
         }
     }
-    if let Some((bytes, chunk_indices)) = prelinked_graph {
-        debug!(
-            "prelinked module graph: {} modules, {} bytes",
-            chunk_indices.len(),
-            bytes.len()
-        );
-        // `result[i]` is chunk `i`'s output file (see the chunk loop above).
-        for (module_index, &chunk_index) in chunk_indices.iter().enumerate() {
-            result[chunk_index as usize].prelinked_module_index = module_index as u32;
+    // Every chunk that gets bytecode is compiled by now, and its `ModuleInfo` flags are what JavaScriptCore found in
+    // its final text. So each module record is serialized here, once.
+    if c.options.generates_module_info() {
+        let string_count = module_info_strings.count();
+        // Of the graph's modules, in their order: the chunks with module_info, in chunk order.
+        let mut graph_flags = Vec::new();
+        let mut table_ids = module_info_table_ids.iter();
+        for (chunk_index, chunk) in chunks.iter_mut().enumerate() {
+            let crate::chunk::Content::Javascript(js) = &mut chunk.content else {
+                continue;
+            };
+            let Some(mi) = js.module_info.take() else {
+                continue;
+            };
+            let table_ids = table_ids.next().expect("one per chunk with module_info");
+            let in_graph = prelinked_graph.as_ref().is_some_and(|(_, chunk_indices)| {
+                chunk_indices.binary_search(&(chunk_index as u32)).is_ok()
+            });
+            if in_graph {
+                graph_flags.push(mi.flags);
+            }
+            // Only a chunk that gets bytecode has a module_info file.
+            let module_info_index = result[chunk_index].module_info_index;
+            if module_info_index == u32::MAX {
+                continue;
+            }
+            // The graph is the record of its modules. Their module_info files stay empty, so that output-file
+            // indices stay dense.
+            let body: Box<[u8]> = if in_graph {
+                Box::default()
+            } else {
+                bun_js_printer::serialize_module_info_body(&mi, string_count, table_ids)
+            };
+            let file = &mut result[module_info_index as usize];
+            if chunk.template.placeholder.hash.is_some() {
+                file.hash = chunk.template.content_hash(bun_wyhash::hash(&body));
+            }
+            file.size = body.len();
+            file.size_without_sourcemap = body.len();
+            file.value = options::OutputFileValue::Buffer { bytes: body };
         }
-        result.push(options::OutputFile::init(options::OutputFileInit {
-            output_path: b".prelinked-module-graph".to_vec().into_boxed_slice(),
-            input_path: Box::default(),
-            input_loader: Loader::File,
-            hash: None,
-            output_kind: options::OutputKind::PrelinkedModuleGraph,
-            loader: Loader::File,
-            size: Some(bytes.len()),
-            display_size: bytes.len() as u32,
-            data: options::OutputFileData::Buffer {
-                data: bytes.into_boxed_slice(),
-            },
-            side: None,
-            entry_point_index: None,
-            is_executable: false,
-            ..Default::default()
-        }));
+        if let Some((graph, chunk_indices)) = prelinked_graph {
+            let bytes = graph.serialize(string_count, &graph_flags);
+            debug!(
+                "prelinked module graph: {} modules, {} bytes",
+                chunk_indices.len(),
+                bytes.len()
+            );
+            // `result[i]` is chunk `i`'s output file (see the chunk loop above).
+            for (module_index, &chunk_index) in chunk_indices.iter().enumerate() {
+                result[chunk_index as usize].prelinked_module_index = module_index as u32;
+            }
+            result.push(options::OutputFile::init(options::OutputFileInit {
+                output_path: b".prelinked-module-graph".to_vec().into_boxed_slice(),
+                input_path: Box::default(),
+                input_loader: Loader::File,
+                hash: None,
+                output_kind: options::OutputKind::PrelinkedModuleGraph,
+                loader: Loader::File,
+                size: Some(bytes.len()),
+                display_size: bytes.len() as u32,
+                data: options::OutputFileData::Buffer {
+                    data: bytes.into_boxed_slice(),
+                },
+                side: None,
+                entry_point_index: None,
+                is_executable: false,
+                ..Default::default()
+            }));
+        }
     }
     if c.options.generates_module_info() {
         let bytes = module_info_strings.serialize();
@@ -1523,6 +1575,26 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
     }
     debug_assert_no_placeholder_left(c, &result);
     Ok(result)
+}
+
+/// What JavaScriptCore found in a chunk's final text replaces what the linker could tell of it: the printer has not
+/// seen `--banner` and `--footer`, and the await keywords of the input files are not the awaits of the output.
+fn set_module_code_features(chunk: &mut Chunk, features: Option<ModuleCodeFeatures>) {
+    let (Some(features), crate::chunk::Content::Javascript(js)) = (features, &mut chunk.content)
+    else {
+        return;
+    };
+    if let Some(mi) = js.module_info.as_mut() {
+        mi.flags.contains_import_meta = features.import_meta;
+        mi.flags.has_tla = features.top_level_await;
+    }
+}
+
+/// Whether `text` can have `import.meta` or a top-level await. Both need these words as they are: a keyword, and the
+/// `meta` of `import.meta`, have no spelling with escapes.
+fn may_have_module_code_features(text: &[u8]) -> bool {
+    strings::contains(text, b"await")
+        || (strings::contains(text, b"import") && strings::contains(text, b"meta"))
 }
 
 /// Debug check: no in-memory output may still contain the per-build `unique_key` placeholder prefix.

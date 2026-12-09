@@ -75,6 +75,10 @@ impl<'a> ParsedOnly<'_, 'a> {
         ModuleSyntax {
             import_meta: self.p.has_import_meta,
             top_level_await: self.p.top_level_await_keyword.len > 0,
+            has_code: self
+                .stmts
+                .iter()
+                .any(|stmt| !matches!(stmt.data, js_ast::StmtData::SComment(_))),
         }
     }
 }
@@ -84,6 +88,8 @@ impl<'a> ParsedOnly<'_, 'a> {
 pub struct ModuleSyntax {
     pub import_meta: bool,
     pub top_level_await: bool,
+    /// The text is more than comments.
+    pub has_code: bool,
 }
 
 /// Runs `Parser::parse_only` on JavaScript text that isn't one of the build's files. Returns `None`

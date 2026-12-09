@@ -5,9 +5,10 @@ use super::cfg::Cfg;
 use super::func::*;
 use super::library::{MEMCPY, MEMMOVE, MEMSET, STRCPY};
 use super::repair::Copier;
-use crate::abi::{BYTES_OF_HOME_ON_WINDOWS, parts_of_result};
+use super::traits::bit_of_argument;
+use crate::abi::{ABI_MEM, parts_of_result};
 use crate::ir::*;
-use crate::target::Convention;
+use crate::tail_calls::{Frames, MOST_WORTH_MOVING, frames_of};
 
 struct Site {
     block: B,
@@ -97,6 +98,59 @@ impl Func {
             count => count == parts.count() && values.iter().zip(0..).all(is_part),
         }
     }
+    /// Where the function returns them, be it that they have been known beforehand.
+    fn are_left_by(&self, call: V, values: &[V], world: &World<'_>) -> bool {
+        let d = self.at(call);
+        let (it, first) = (world.traits_of(d), self.general_arguments(call).next());
+        let returns_first = matches!(it.is, MEMCPY | MEMMOVE | MEMSET | STRCPY)
+            || (self.extra[d.b + 3] == ABI_MEM as u32 && !self.is_arm64);
+        let is_known = |v: V, (known, ty): (Known, u8)| {
+            known.lo == known.hi && self.constant(v) == Some(known.lo) && self.ty(v) == ty
+        };
+        match *values {
+            _ if self.are_results_of(call, values) => true,
+            [only] if returns_first && first == Some((0, only)) => true,
+            [only] => it
+                .result
+                .is_some_and(|it| it.1 == d.ty && is_known(only, it)),
+            _ => false,
+        }
+    }
+    /// Where they start and end among the arguments that the function has got on the stack.
+    fn bytes_to_replace(&self, call: V) -> [u32; 2] {
+        let is_new = |it: &&[u32; 3]| {
+            let d = self.at(it[0]);
+            let is_there = d.op == PARAM
+                && d.a >= A_STACK
+                && (d.a ^ it[1]) & A_OFFSET == 0
+                && it[1] < A_COPY
+                && self.bytes_of(d.x) >= self.bytes_on_stack(it);
+            it[1] >= A_STACK && !is_there
+        };
+        let new = self.arguments(call).iter().filter(is_new);
+        let start = new.clone().map(|it| it[1] & A_OFFSET).min();
+        let end = new.map(|it| (it[1] & A_OFFSET) + self.bytes_on_stack(it));
+        [start.unwrap_or(0), end.max().unwrap_or(0)]
+    }
+    fn arguments_kept(&self, call: V, world: &World<'_>) -> impl Iterator<Item = V> {
+        let d = self.at(call);
+        let (keeps, returns_in_memory) = (
+            world.traits_of(d).keeps,
+            self.extra[d.b + 3] == ABI_MEM as u32,
+        );
+        let of_result = if self.is_arm64 { 8 } else { 0 };
+        let is_kept = move |&&[_, place, _]: &&[u32; 3]| {
+            place < A_COPY
+                && keeps & bit_of_argument(place) != 0
+                && !(returns_in_memory && place == of_result)
+        };
+        self.arguments(call).iter().filter(is_kept).map(|it| it[0])
+    }
+    /// By way of a call.
+    pub(super) fn may_choose_to_leave(&self) -> bool {
+        self.flags & (FN_ALLOCA | FN_FRAME | FN_ENTRY_POINT | FN_TWICE | FN_KEEPS_FRAME) == 0
+            && !(self.flags & FN_VARARG != 0 && self.target.follows_microsoft())
+    }
     /// The last one of the block, if what follows it may as well come first.
     fn last_call_of_itself(&self, b: B) -> Option<V> {
         let (_, insts) = self.block(b).insts.split_last()?;
@@ -109,47 +163,96 @@ impl Func {
                     && self.is_removable(v)
                     && !self.operands(v).any(|it| self.comes_of(it, call)))
         };
-        (d.x & !CALL_MULTI == CALL_DIRECT && insts[at + 1..].iter().all(may_come_first))
-            .then_some(call)
+        (d.x & !(CALL_MULTI | CALL_TAIL) == CALL_DIRECT
+            && insts[at + 1..].iter().all(may_come_first))
+        .then_some(call)
     }
 }
 
 /// Whether a callee can do without the frame of the caller.
 struct Slots<'a> {
     objects: Option<Objects<'a>>,
-    get_around: bool,
+    frames: Vec<Frames>,
+    /// By value: the frames of the variables whose addresses it has been computed from, if these get around at all.
+    tells: Vec<u64>,
+    /// By block: the frames that may have been exposed at its end.
+    exposed: Vec<u64>,
 }
 
 impl<'a> Slots<'a> {
     /// Uses have been counted.
     fn of(f: &Func, c: &Cfg, world: &'a World<'a>) -> Slots<'a> {
-        let mut all = (1..f.insts.n())
-            .filter(|&v| f.at(v).op == SLOT && f.uses[v] != 0)
-            .peekable();
-        let objects = all.peek().map(|_| Objects::of(f, c, world));
-        Slots {
-            get_around: objects
-                .as_ref()
-                .is_some_and(|it| all.any(|v| it.escapes(v))),
-            objects,
+        let all = (1..f.insts.n()).filter(|&v| f.at(v).op == SLOT && f.uses[v] != 0);
+        let mut it = Slots {
+            objects: all.clone().next().map(|_| Objects::of(f, c, world)),
+            frames: frames_of(f.scopes.iter().copied()),
+            tells: Vec::new(),
+            exposed: vec![0; f.blocks.len()],
+        };
+        for v in all.filter(|&v| it.objects.as_ref().is_some_and(|it| it.escapes(v))) {
+            it.tells.resize(f.insts.len(), 0);
+            it.tells[v as usize] = it.frames[f.slots[f.at(v).a as usize].scope as usize].own;
+        }
+        if !it.tells.is_empty() {
+            it.follow_addresses(f, c, world);
+        }
+        it
+    }
+    fn told_by(&self, f: &Func, values: impl Iterator<Item = V>) -> u64 {
+        let root = |v: V| self.objects.as_ref().map_or(v, |it| it.root(f, v));
+        let tells = |v: V| self.tells.get(v as usize).unwrap_or(&0);
+        values.fold(0, |all, v| all | tells(v) | tells(root(v)))
+    }
+    fn follow_addresses(&mut self, f: &Func, c: &Cfg, world: &World<'_>) {
+        let passes_on = |&v: &V| f.uses[v] != 0 && f.at(v).floats() && f.at(v).op != CMP;
+        let mut has_changed = true;
+        while core::mem::take(&mut has_changed) {
+            for v in (1..f.insts.n()).filter(passes_on) {
+                let more = self.told_by(f, f.operands(v)) & !self.tells[v as usize];
+                self.tells[v as usize] |= more;
+                has_changed |= more != 0;
+            }
+        }
+        for &b in &c.order {
+            for &v in f.block(b).phis.iter().chain(&f.block(b).insts) {
+                self.exposed[b as usize] |= match f.at(v).op {
+                    CALL => self.told_by(f, f.arguments_kept(v, world)),
+                    COPY => 0,
+                    LOAD | STORE | ZERO | PREFETCH | ATOMIC | CMPXCHG => {
+                        self.told_by(f, f.operands(v).skip(1))
+                    }
+                    _ => self.told_by(f, f.operands(v)),
+                };
+            }
+        }
+        has_changed = true;
+        while core::mem::take(&mut has_changed) {
+            for &b in &c.order {
+                let (known, from) = (self.exposed[b as usize], f.block(b).preds.iter());
+                let all = from.fold(known, |all, &it| all | self.exposed[it as usize]);
+                self.exposed[b as usize] = all;
+                has_changed |= all != known;
+            }
         }
     }
-    fn are_hidden_from(&self, f: &Func, call: V) -> bool {
-        let is_lent = |it: &Objects<'_>| f.operands(call).any(|v| f.at(it.root(f, v)).op == SLOT);
-        !self.get_around && !self.objects.as_ref().is_some_and(is_lent)
+    fn are_hidden_from(&self, f: &Func, b: B, call: V) -> bool {
+        let d = f.at(call);
+        let passed = f.arguments(call).iter().filter(|it| it[1] < A_COPY);
+        let mut all = (passed.map(|it| it[0])).chain((d.x & CALL_DIRECT == 0).then_some(d.a));
+        let (told, is_slot) = (self.told_by(f, all.clone()), |v: V| f.at(v).op == SLOT);
+        let is_lent = |it: &Objects<'_>| all.any(|v| is_slot(it.root(f, v)));
+        (told | self.exposed[b as usize] & self.frames[f.extra[d.b + 2] as usize].open) == 0
+            && !self.objects.as_ref().is_some_and(is_lent)
     }
 }
 
 /// The callees return to the caller of the function. Uses have been counted.
 pub(super) fn leave_by_calls(f: &mut Func, c: &Cfg, world: &World<'_>) {
-    let home = match f.target.convention() {
-        Convention::WindowsX64 | Convention::WindowsArm64 if f.flags & FN_VARARG != 0 => return,
-        Convention::WindowsX64 => BYTES_OF_HOME_ON_WINDOWS,
-        _ => 0,
-    };
-    if f.flags & (FN_ALLOCA | FN_FRAME | FN_ENTRY_POINT | FN_TWICE) != 0 {
+    let may_choose = f.may_choose_to_leave();
+    if !may_choose && f.flags & FN_MUST_LEAVE == 0 {
         return;
     }
+    let room = f.incoming * (f.flags & FN_VARARG == 0) as u32;
     let (mut slots, mut copier) = (None, Copier::default());
     for &b in &c.order {
         let (insts, acts) = (&f.block(b).insts, |&it: &V| {
@@ -159,19 +262,22 @@ pub(super) fn leave_by_calls(f: &mut Func, c: &Cfg, world: &World<'_>) {
             continue;
         };
         let (call, d) = (insts[at], *f.at(insts[at]));
-        if d.op != CALL || d.x & CALL_TWICE != 0 || f.extra[d.b] > home {
+        if d.op != CALL || d.x & CALL_TWICE != 0 || f.extra[d.b] > room {
             continue;
         }
-        let Some(returned) = f.returned_behind(b, &mut copier) else {
-            continue;
+        let returned = f.returned_behind(b, &mut copier);
+        let leaves = if d.x & CALL_TAIL != 0 {
+            returned.is_some() || f.end(b).op == STOP
+        } else {
+            may_choose
+                && f.extra[d.b] <= MOST_WORTH_MOVING
+                && returned.is_some_and(|it| f.are_left_by(call, &it, world))
+                && (slots.get_or_insert_with(|| Slots::of(f, c, world))).are_hidden_from(f, b, call)
+                && may!(f, "tail {call}")
         };
-        let first = (f.general_arguments(call).next())
-            .filter(|_| matches!(world.traits_of(&d).is, MEMCPY | MEMMOVE | MEMSET | STRCPY));
-        if (f.are_results_of(call, &returned) || first.is_some_and(|it| returned == [it.1]))
-            && (slots.get_or_insert_with(|| Slots::of(f, c, world))).are_hidden_from(f, call)
-            && may!(f, "tail {call}")
-        {
+        if leaves {
             (f.insts[call].fl, f.insts[call].x) = (TAIL, d.x & !CALL_MULTI);
+            [f.extra[d.b + 2], f.extra[d.b]] = f.bytes_to_replace(call);
             f.stop_at(b, at + 1);
         }
     }
@@ -182,7 +288,7 @@ pub(super) fn save_recursion(f: &mut Func, c: &Cfg, world: &World<'_>) -> bool {
     let calls: Vec<(B, V)> = (c.order.iter())
         .filter_map(|&b| Some((b, f.last_call_of_itself(b)?)))
         .collect();
-    if calls.is_empty() || !f.can_be_inlined(c) || f.flags & FN_FRAME != 0 {
+    if calls.is_empty() || !f.can_be_inlined(c) || f.flags & (FN_FRAME | FN_KEEPS_FRAME) != 0 {
         return false;
     }
     let slots = Slots::of(f, c, world);
@@ -201,7 +307,7 @@ pub(super) fn save_recursion(f: &mut Func, c: &Cfg, world: &World<'_>) -> bool {
         };
         if f.arguments(call).iter().any(|it| it[1] >= A_STACK)
             || !parameters.iter().all(is_passed)
-            || !slots.are_hidden_from(f, call)
+            || !slots.are_hidden_from(f, block, call)
         {
             continue;
         }
@@ -217,7 +323,7 @@ pub(super) fn save_recursion(f: &mut Func, c: &Cfg, world: &World<'_>) -> bool {
             _ => None,
         };
         if let Some((op, rest)) = parts
-            && (op == NOP || how == NOP || op == how)
+            && (op == NOP || ((how == NOP || op == how) && f.flags & FN_MUST_LEAVE == 0))
             && may!(f, "recursion {call}")
         {
             how = if op == NOP { how } else { op };

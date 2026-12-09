@@ -43,7 +43,7 @@ impl Func {
             get_around |= objects.escapes(v) as u64 * named[v as usize];
         }
         for scope in 1..in_scope.len() {
-            in_scope[scope] |= in_scope[self.scopes[scope] as usize];
+            in_scope[scope] |= in_scope[self.scopes[scope].0 as usize];
         }
         for v in (1..self.insts.n()).filter(|&v| self.uses[v] != 0 && self.at(v).floats()) {
             named[v as usize] |= self.operands(v).fold(0, |all, it| all | named[it as usize]);

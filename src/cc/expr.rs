@@ -6,6 +6,7 @@ use crate::ir::{self, *};
 use crate::lex::{self, *};
 use crate::link::{G_CONSTANT, G_HOLDS_ADDRESSES, G_WEAK, area_near};
 use crate::pp::{At, names_no_character};
+use crate::stmt::LastCall;
 use crate::target::{Arch, Convention};
 use crate::types::*;
 use crate::util::*;
@@ -2889,6 +2890,7 @@ impl Tu {
                     self.eval(c);
                 }
                 self.escapes(copy);
+                places.lends_copies = true;
                 self.args.extend(&[copy, places.scalar(I64)]);
             }
         }
@@ -2901,7 +2903,9 @@ impl Tu {
             return self.err_about("function required, not", f.ty);
         }
         let ft = *self.t(fty);
+        let must_be_left_by = !self.last_parentheses.is_empty() && self.begins_last_call();
         if (self.g.tuning.inline_always != 0 || self.g.has_always_inline)
+            && !must_be_left_by
             && ft.fl == 0
             && !(callee.k == E_MEM && self.idents[callee.aux].special >= crate::builtin::LIBC0)
         {
@@ -3000,7 +3004,8 @@ impl Tu {
             }
             if mt < AGG {
                 if self.kind(pty) >= KVECTOR || mt == F80 {
-                    (n, mt) = self.following(convention, |it| it.rare_argument(n, pty, &places));
+                    (n, mt) =
+                        self.following(convention, |it| it.rare_argument(n, pty, &mut places));
                 }
                 if mt > I64 && mt < V128 && places.floats != Floats::OwnRegisters {
                     (n, mt) = self.pass_float_like_integer(n, mt, &places);
@@ -3041,6 +3046,7 @@ impl Tu {
             && callee.aux != 0
             && self.idents[callee.aux].special >= crate::builtin::LIBC0
             && rmt != AGG
+            && !must_be_left_by
         {
             if let Some(e) = self.libc_call(callee.aux, base, rmt)? {
                 self.args.truncate(base);
@@ -3061,6 +3067,12 @@ impl Tu {
         }
         if f.fl & X_NORETURN != 0 {
             x |= CALL_NORETURN;
+        }
+        if self.g.has_what_has_to_return
+            && callee.k == E_MEM
+            && self.features_for(self.lookup(callee.aux)) & features::HAS_TO_RETURN != 0
+        {
+            self.f.flags |= FN_KEEPS_FRAME;
         }
         if rmt == AGG && abi != ABI_MEM {
             x |= CALL_MULTI;
@@ -3089,6 +3101,7 @@ impl Tu {
                 _ => abi,
             },
         );
+        let call = n;
         if stack_pointer != 0 {
             let back = self.mk(SPRESTORE, VOID, F_SIDE | 0x10, 0, stack_pointer, 0, 0);
             if rmt < AGG {
@@ -3098,7 +3111,7 @@ impl Tu {
                 n = self.comma(n, back);
             }
         }
-        if rmt == AGG {
+        let e = if rmt == AGG {
             self.eval(n);
             let mut at = if result != 0 {
                 self.laddr(result, 0)
@@ -3113,23 +3126,29 @@ impl Tu {
                 fl: X_TEMP,
                 ..memx(at, ret)
             };
-            return Ok(if self.is_wide(ret) {
+            if self.is_wide(ret) {
                 self.load_wide(e)
             } else {
                 e
-            });
-        }
-        if comes_as != rmt {
-            n = self.same_bits(n, rmt);
-        }
-        Ok(rvx(
+            }
+        } else {
+            if comes_as != rmt {
+                n = self.same_bits(n, rmt);
+            }
             if rmt < I32 {
-                self.un(EXT, I32, rmt, n)
-            } else {
-                n
-            },
-            ret,
-        ))
+                n = self.un(EXT, I32, rmt, n);
+            }
+            rvx(n, ret)
+        };
+        self.f.last_call = LastCall {
+            node: call * (stack_pointer == 0 && convention == self.convention_of_function()) as u32,
+            aligns_stack: stack_pointer != 0,
+            result: [e.k as u32, e.n, e.aux],
+            ty: ret,
+            end: self.ir.stmts.n(),
+            lends_copies: places.lends_copies,
+        };
+        Ok(e)
     }
     /// Returns the function, which takes its block for the first argument.
     #[cold]
@@ -3140,8 +3159,9 @@ impl Tu {
         self.load(I64, invoke, false)
     }
     #[cold]
-    fn rare_argument(&mut self, n: u32, ty: Ty, places: &Places) -> (u32, u8) {
+    fn rare_argument(&mut self, n: u32, ty: Ty, places: &mut Places) -> (u32, u8) {
         if self.is_value_by_reference(ty) {
+            places.lends_copies = true;
             return (self.address_of_copy(n, ty), I64);
         }
         let mt = self.type_of_argument(ty, places);

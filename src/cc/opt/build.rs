@@ -32,6 +32,8 @@ struct Builder<'a> {
     row: u32,
     dispatch: B,
     target: u32,
+    /// Where the words of the last call with such a result lie, and its parts.
+    last_parts: (u32, Vec<V>),
     is_supported: bool,
 }
 
@@ -248,11 +250,9 @@ impl Builder<'_> {
                 self.add(Inst::new(PART, mt, 0, call, i as u32, 0)),
             )
         };
-        for (offset, mt, value) in parts_of_result(abi)
-            .enumerate()
-            .map(part)
-            .collect::<Vec<_>>()
-        {
+        let parts: Vec<_> = parts_of_result(abi).enumerate().map(part).collect();
+        self.last_parts = (d.b, parts.iter().map(|it| it.2).collect());
+        for (offset, mt, value) in parts {
             if d.x & CALL_PAIR != 0 {
                 self.write_bits(variables[(offset != 0) as usize], value);
             } else {
@@ -547,6 +547,9 @@ impl Builder<'_> {
                         values.extend((self.f.ty(value) != VOID).then_some(value));
                     }
                 }
+                if s.c != 0 && self.ir.nodes[s.c].b == self.last_parts.0 {
+                    values = core::mem::take(&mut self.last_parts.1);
+                }
                 let at = self.f.extra.n();
                 self.f.extra.extend(&values);
                 self.add(Inst::new(RET, VOID, 0, 0, at, values.len() as u32));
@@ -676,14 +679,19 @@ pub(super) fn build(input: &Input, world: &World<'_>) -> Option<Func> {
     }
     f.flags |= ir.symbols_named().any(|g| world.traits.makes_strict(g)) as u32 * FN_STRICT;
     (f.target, f.is_arm64) = (world.link.target, world.link.target.arch == Arch::Arm64);
-    f.places_of_labels = places_of_labels(input);
+    (f.places_of_labels, f.incoming) = (places_of_labels(input), header.incoming);
     f.vars = ir
         .vars
         .slice(0, header.var1)
         .iter()
         .map(|it| vt_of(it.mt))
         .collect();
-    f.scopes = ir.scopes.all().iter().map(|it| it.parent).collect();
+    f.scopes = ir
+        .scopes
+        .all()
+        .iter()
+        .map(|it| (it.parent, it.begins))
+        .collect();
     let (target, entry) = (f.new_var(I64), f.new_block());
     let mut it = Builder {
         f,
@@ -702,6 +710,7 @@ pub(super) fn build(input: &Input, world: &World<'_>) -> Option<Func> {
         row: 1,
         dispatch: NONE,
         target,
+        last_parts: (NONE, Vec::new()),
         is_supported: true,
     };
     if !input.labels.is_empty() {

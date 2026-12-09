@@ -92,6 +92,8 @@ int main(void) {
 
   _Complex double z = 1 + 2.0i, *p = &z, old = z++;
   __imag__ *p *= 3, __real__ record.d[0] = 9, *&__imag__ record.d[0] = 8;
+  __int128 wide[2] = {3, 4}, *next = wide, got = __real__ *next++;
+  printf("%d %d\n", (int)got, (int)(next - wide));
   SHOW(z), SHOW(old), SHOW(record.d[0]), SHOW(-z), SHOW(~z), SHOW(turns ? z : 5), SHOW(turns ? 5 : z), SHOW(({ z * 2; }));
   int n = 10;
   short shorts[] = {3};

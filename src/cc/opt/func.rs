@@ -89,6 +89,7 @@ pub(super) const LIKELY: u8 = 1;
 pub(super) const UNLIKELY: u8 = 2;
 
 /// Of a call, at `b`: bytes on the stack, vector registers, scope, parts of the result. Then the value, the place and the size of each of `c` arguments.
+/// With `TAIL`, the bytes that take the place of those of the function end at the first and start at the third.
 pub(super) const WORDS_OF_CALL: u32 = 4;
 /// Of a range of a switch: the first value, the last one and the number of the successor.
 pub(super) const WORDS_OF_RANGE: u32 = 5;
@@ -333,8 +334,8 @@ pub(super) struct Func {
     pub(super) extra: UVec<u32>,
     pub(super) blocks: Vec<Block>,
     pub(super) slots: Vec<Slot>,
-    /// The parent of each.
-    pub(super) scopes: Vec<u32>,
+    /// The parent of each, and what begins there.
+    pub(super) scopes: Vec<(u32, Begins)>,
     /// The type of each variable that has yet to be turned into values.
     pub(super) vars: Vec<u8>,
     /// In their order.
@@ -352,6 +353,8 @@ pub(super) struct Func {
     pub(super) flags: u32,
     pub(super) features: Features,
     pub(super) symbol: u32,
+    /// The bytes of arguments on the stack that others may replace.
+    pub(super) incoming: u32,
     /// From the end of a loop past its head, which does nothing but branch, to the block behind the empty one to which that leads.
     pub(super) ways_past_heads: Vec<[B; 3]>,
     /// By access: another one that may follow at once.

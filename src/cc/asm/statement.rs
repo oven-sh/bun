@@ -351,6 +351,7 @@ impl Tu {
             let text = it.text.to_ascii_lowercase();
             let names = |word: &&[u8]| bun_highway::memmem(&text, word).is_some();
             self.f.flags |= STATE_OF_FLOATING_POINT_UNIT.iter().any(names) as u32 * FN_STRICT;
+            self.f.flags |= self.may_move_stack(&it) as u32 * FN_KEEPS_FRAME;
             if it.operands.is_empty()
                 && it.labels.is_empty()
                 && it.clobbered == 0

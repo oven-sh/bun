@@ -314,7 +314,12 @@ impl Func {
     fn pass_on_stack(&mut self, world: &World<'_>, b: B, call: V) {
         let d = *self.at(call);
         let all = self.arguments(call).to_vec();
-        let on_stack = all.iter().copied().filter(|it| it[1] >= A_STACK);
+        let wanted = match d.fl & TAIL {
+            0 => 0..u32::MAX,
+            _ => self.extra[d.b + 2]..self.extra[d.b],
+        };
+        let on_stack = (all.iter().copied())
+            .filter(|it| it[1] >= A_STACK && wanted.contains(&(it[1] & A_OFFSET)));
         let (copies, rest): (Vec<_>, Vec<_>) = on_stack.partition(|it| it[1] >= A_COPY);
         for [value, place, size] in copies.into_iter().chain(rest) {
             let area = self.intern(Inst::new(OUT, I64, 0, 0, 0, 0));

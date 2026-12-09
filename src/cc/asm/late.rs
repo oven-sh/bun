@@ -21,6 +21,15 @@ fn takes_liberties(text: &[u8], tells_of_registers: bool, arch: Arch) -> bool {
 }
 
 impl Tu {
+    pub(super) fn may_move_stack(&self, it: &Parsed) -> bool {
+        let (target, is_letter) = (self.g.options.target, u8::is_ascii_alphanumeric);
+        let registers = Registers::of(target);
+        let words = it.text.chunk_by(|a, b| is_letter(a) == is_letter(b));
+        let named = words.filter_map(|it| register_named(it, target.arch));
+        let all = named.fold(it.clobbered, |all, it| all | one(it));
+        all & (one(registers.frame_pointer) | one(registers.stack_pointer)) != 0
+    }
+
     fn suits_the_optimizer(&self, text: &[u8], tells_of_registers: bool) -> bool {
         self.f.flags & FN_NAKED == 0
             && self.asm.reads_as_it_is(text)

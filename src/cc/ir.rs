@@ -124,6 +124,7 @@ pub(crate) const BOUNDS_TRY: u8 = 4;
 pub(crate) const ESTABLISHER_FRAME: u8 = 1;
 /// Of `FRAMEADDR`: what Windows tells a handler.
 pub(crate) const FRAME_FOR_HANDLER: u8 = 2;
+// A return may have in `c` the call of which it hands on the result as it comes.
 /// Of a return. In `b`: the variable that has the stack pointer.
 pub(crate) const ENDS_HANDLER: u8 = 1;
 /// The filter of `__except`, or the block of `__finally`.
@@ -166,11 +167,20 @@ pub(crate) struct Var {
     pub(crate) same: u32,  // the variable of which this one is a copy
     pub(crate) addrs: u32, // how often the address has been taken
 }
+#[derive(Copy, Clone, PartialEq)]
+#[repr(u16)]
+pub(crate) enum Begins {
+    Block,
+    InlinedFunction,
+    /// The program demands that it takes the place of its caller.
+    Successor,
+}
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub(crate) struct Scope {
     pub(crate) parent: u32,
-    pub(crate) calls: u32,
+    pub(crate) calls: u16,
+    pub(crate) begins: Begins,
     pub(crate) own: u64,
     pub(crate) down: u64,
     pub(crate) bytes: [u32; 2],
@@ -179,7 +189,8 @@ impl Scope {
     pub(crate) fn new(parent: u32, calls: bool) -> Scope {
         Scope {
             parent,
-            calls: calls as u32,
+            calls: calls as u16,
+            begins: Begins::Block,
             own: 0,
             down: 0,
             bytes: [0; 2],
@@ -203,6 +214,7 @@ pub(crate) const CALL_DIRECT: u8 = 16;
 /// Also of `GADDR`, for the optimizing code generator: the symbol is out of reach, or its code may change.
 pub(crate) const THROUGH_WORD: u8 = 64;
 pub(crate) const CALL_PAIR: u8 = 32; // the halves of the result go to variables of their own
+pub(crate) const CALL_TAIL: u8 = 128; // the callee has to return to the caller of the function
 // Of a function.
 pub(crate) const FN_VARARG: u32 = 1;
 pub(crate) const FN_TWICE: u32 = 2;
@@ -231,6 +243,8 @@ pub(crate) const FN_COMPARES_WORDS: u32 = 1 << 24; // for being equal
 pub(crate) const FN_ONE_CODE: u32 = 1 << 25; // for the addresses of its labels get around
 pub(crate) const FN_ADDS_TO_SET: u32 = 1 << 26; // by its assembly
 pub(crate) const FN_FLOATS: u32 = 1 << 27; // may compute with floating point numbers
+pub(crate) const FN_MUST_LEAVE: u32 = 1 << 28; // by way of a call, as the program demands
+pub(crate) const FN_KEEPS_FRAME: u32 = 1 << 29; // until its callees have returned
 pub(crate) const FN_STRICT: u32 = 1 << 19; // looks at the state of the unit for floating point numbers
 
 #[derive(Copy, Clone, Default)]
@@ -248,6 +262,7 @@ pub(crate) struct FnIr {
     pub(crate) gprs: u32,
     pub(crate) save_area: u32,
     pub(crate) out: u32, // bytes of arguments on the stack that its calls need
+    pub(crate) incoming: u32, // bytes of its own, which others may replace
     pub(crate) func: u32,
 }
 

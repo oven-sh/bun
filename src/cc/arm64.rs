@@ -1,5 +1,5 @@
 use crate::a64::*;
-use crate::abi::parts;
+use crate::abi::{parts, pieces_to_copy};
 use crate::asm::{Bound, HAS_TO_BE_CONSTANT, Manner};
 use crate::float::{Format, LongDouble};
 use crate::frame::{Registers, Side, Variables};
@@ -37,6 +37,8 @@ static REGISTERS: Registers = Registers {
     weight_worth_saving: [32, 24],
     of_argument: arg_reg,
 };
+/// While the frame is taken down ahead of a call.
+pub(crate) const REGISTER_OF_CALLEE: u8 = 15;
 pub(crate) const REGISTER_OF_TARGET: u8 = 9;
 pub(crate) const FIRST_FPR: u8 = V0;
 
@@ -221,6 +223,8 @@ pub(crate) struct Generator {
     cold: UVec<[u32; 2]>,
     awaited: UVec<[u32; 2]>,
     exit: u32,
+    /// To the function in `REGISTER_OF_CALLEE`.
+    exit_by_call: u32,
 }
 
 struct Gen<'a> {
@@ -264,8 +268,8 @@ struct Gen<'a> {
 impl Generator {
     pub(crate) fn generate(&mut self, ir: &mut Ir, f: &FnIr, link: &mut Link, tuning: &Tuning) {
         const NODES_IN_32_KB: u32 = 8000;
-        self.exit = ir.alias.add(0);
-        ir.back.push(0);
+        (self.exit, self.exit_by_call) = (ir.alias.add(0), ir.alias.add(0));
+        ir.back.extend(&[0, 0]);
         let is_windows = link.target.system == System::Windows;
         let mut g = Gen {
             pc: 0,
@@ -2127,7 +2131,9 @@ impl<'a> Gen<'a> {
         } else {
             self.pass_in_turns(first, count, calls, on_stack);
         }
-        if direct {
+        if d.x & CALL_TAIL != 0 {
+            return self.leave_by_call(d, target);
+        } else if direct {
             self.call_symbol(d.a);
         } else if let Some(s) = target {
             self.load(I64, X16, s);
@@ -2152,13 +2158,46 @@ impl<'a> Gen<'a> {
             }
             return NONE;
         }
-        let r = match d.ty {
+        self.result_of_call(d.ty)
+    }
+    fn result_of_call(&mut self, ty: u8) -> u8 {
+        let r = match ty {
             I32 | I64 => X0,
             VOID => return NONE,
             _ => V0,
         };
         self.take(r);
         r
+    }
+    /// The arguments are where they are for a call.
+    fn leave_by_call(&mut self, d: &Node, target: Option<Mem>) -> u8 {
+        const X15: u8 = REGISTER_OF_CALLEE;
+        if let Some(s) = target {
+            self.load(I64, X15, s);
+        } else if d.x & CALL_DIRECT == 0 {
+            let r = self.val(d.a, X15);
+            self.mov(I64, X15, r);
+        } else if self.link.runs_here() {
+            let slot = self.link.call_slot(d.a);
+            let m = self.page_of(X15, slot as i64);
+            self.load(I64, X15, m);
+        } else {
+            let address = Node {
+                op: GADDR,
+                b: 0,
+                c: 0,
+                ..*d
+            };
+            let m = self.global(&address, X15);
+            self.add_imm(I64, X15, m.base, m.disp as i64);
+        }
+        for (at, mt) in pieces_to_copy(0..self.x(d.b)) {
+            self.load(mt, X17, mem(SP, at));
+            self.store(mt, mem(FP, 16 + at), X17);
+        }
+        self.jump(B_IMM, self.s.exit_by_call);
+        (self.free, self.live) = (self.pool, false);
+        self.result_of_call(d.ty)
     }
 
     // ---- statements
@@ -2382,7 +2421,7 @@ impl<'a> Gen<'a> {
         }
         self.pc = end;
     }
-    fn epilogue(&mut self) {
+    fn take_down_frame(&mut self) {
         if self.framed {
             self.save_or_restore(LOADS_IT);
             let bytes = match self.side {
@@ -2399,7 +2438,6 @@ impl<'a> Gen<'a> {
                 self.add_imm(I64, SP, SP, bytes as i64);
             }
         }
-        self.ins(RET_LR);
     }
     fn receive(&mut self, f: &FnIr) {
         let (mut waiting, mut parameter_in) = (0, [0; 40]);
@@ -2716,7 +2754,13 @@ impl<'a> Gen<'a> {
         }
         if self.live || self.s.labels[exit] != 0 || self.counter != 0 {
             self.place(exit);
-            self.epilogue();
+            self.take_down_frame();
+            self.ins(RET_LR);
+        }
+        if self.s.labels[self.s.exit_by_call] != 0 {
+            self.place(self.s.exit_by_call);
+            self.take_down_frame();
+            self.rr(BR_REG, 0, REGISTER_OF_CALLEE);
         }
         if let Some(at) = frame {
             self.set_size_of_frame(at, form);

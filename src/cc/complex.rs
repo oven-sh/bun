@@ -197,6 +197,10 @@ impl Tu {
     pub(crate) fn part_of_number(&mut self, e: Ex, is_imaginary: bool) -> Res<Ex> {
         if e.k == E_MEM && self.is_complex(e.ty) && self.t(e.ty).fl & TF_ATOMIC == 0 {
             return Ok(self.places_of_parts(e)[is_imaginary as usize]);
+        } else if !(is_imaginary || e.k == E_COND)
+            && !matches!(self.kind(e.ty), KVOID | KPTR..=KVECTOR | KCOMPLEX)
+        {
+            return Ok(e);
         }
         let value = self.rv(e)?;
         let Parts { real, imaginary } = self.parts_of(value);
@@ -205,12 +209,11 @@ impl Tu {
                 self.err("invalid operand")
             }
             (Some(it), true) => Ok(it),
-            (Some(_), false) => Ok(real),
+            (_, false) => Ok(real),
             (None, true) => {
                 self.discard(real)?;
                 self.zero_of(real.ty)
             }
-            (None, false) => Ok(if e.k == E_COND { value } else { e }),
         }
     }
 

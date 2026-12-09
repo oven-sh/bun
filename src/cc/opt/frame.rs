@@ -36,7 +36,7 @@ impl Variables {
         }
         let (mut starts, mut bytes) = (vec![0u64; sizes.len()], sizes[0]);
         for scope in 1..sizes.len() {
-            let parent = f.scopes[scope] as usize;
+            let parent = f.scopes[scope].0 as usize;
             starts[scope] = starts[parent] + sizes[parent].next_multiple_of(16);
             bytes = bytes.max(starts[scope] + sizes[scope]);
         }

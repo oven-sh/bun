@@ -299,7 +299,7 @@ impl Tu {
     }
     /// The coroutines of Tcl want to find the stack as deep as they have left it.
     pub(crate) fn look_for_comparison_of_depths(&mut self, f: &mut FnIr) {
-        let calls = self.ir.scopes[f.scope0].calls;
+        let calls = self.ir.scopes[f.scope0].calls as u32;
         if f.flags & FN_FRAME != 0 && f.nparams + calls == 0 {
             self.g.tier.depths.told_by.push(f.func);
         }
@@ -363,7 +363,7 @@ impl Tu {
     }
     pub(crate) fn note_homes(&mut self, f: &FnIr, body: u32) {
         let (s, b) = (&mut self.g.tier, &mut self.g.bodies[body]);
-        b.flags = f.flags | (self.ir.scopes[f.scope0].calls * FN_CALLS);
+        b.flags = f.flags | (self.ir.scopes[f.scope0].calls as u32 * FN_CALLS);
         if body == 0 || f.flags & (FN_LOOPS | FN_LABELADDR) == 0 {
             return;
         }
@@ -501,7 +501,10 @@ impl Tu {
         let n = self.ir.stmts.n();
         self.ir.stmts.slice_mut(0, n).rotate_left(old as usize);
         (f.stmt1, f.var1) = (n, self.ir.vars.n());
-        f.flags &= !(FN_VARARG | FN_ENTRY_POINT);
+        f.flags &= !(FN_VARARG | FN_ENTRY_POINT | FN_MUST_LEAVE);
+        f.incoming = self.places().stack;
+        let calls = self.ir.nodes.all_mut().iter_mut().filter(|d| d.op == CALL);
+        calls.for_each(|d| d.x &= !CALL_TAIL);
         Some((vars[2], shared))
     }
     /// Settles how the code gets at what has a name.

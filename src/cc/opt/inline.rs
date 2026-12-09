@@ -58,7 +58,7 @@ impl Func {
         floats.map(|v| cost_of_value(self, v)).sum::<i32>()
             + rest.map(|&v| cost_of_inst(self, self.at(v))).sum::<i32>()
     }
-    fn bytes_on_stack(&self, &[value, place, size]: &[u32; 3]) -> u32 {
+    pub(super) fn bytes_on_stack(&self, &[value, place, size]: &[u32; 3]) -> u32 {
         match place % A_FPR / A_BYTE {
             _ if place >= A_COPY => size,
             0 => self.bytes_of(self.ty(value)),
@@ -97,7 +97,11 @@ impl Func {
         let mut results: Vec<V> = parts.take_while(|&it| self.at(it).op == PART).collect();
         let behind = at + 1 + results.len();
         results.extend((d.ty != VOID).then_some(call));
-        let mut it = Splice::new(self, callee, Some(world), scope, is_cold);
+        let begins = match d.x & CALL_TAIL {
+            0 => Begins::InlinedFunction,
+            _ => Begins::Successor,
+        };
+        let mut it = Splice::new(self, callee, Some(world), (scope, begins), is_cold);
         it.cost = -COST_OF_CALL - COST_OF_INST * (d.c as i32 + 1);
         let (is_on_stack, mut loads) = (|place: u32| place >= A_STACK, Vec::new());
         for &v in &callee.block(0).insts {
@@ -197,7 +201,7 @@ impl Func {
             self.replace(result, value);
         }
         self.flags |= callee.flags & (FN_256 | FN_512 | FN_STRICT | FN_FLOATS)
-            | callee.flags & (FN_LOOPS | FN_ASM | FN_MAY_NOT_END | FN_FRAME);
+            | callee.flags & (FN_LOOPS | FN_ASM | FN_MAY_NOT_END | FN_FRAME | FN_KEEPS_FRAME);
         Some(first)
     }
 }
@@ -224,6 +228,7 @@ pub(super) fn inline_calls<'a>(
         let calls = f.block(b).insts.iter().rev().filter(|&&v| is_open(f, v));
         work.extend(calls.map(|&v| (v, often[b as usize], c.depth(b) != 0, 0)));
     }
+    let must_leave = |f: &Func, v: V| f.at(v).x & CALL_TAIL != 0;
     // What has been inlined, and into which of these.
     let mut history = vec![(f.symbol, 0)];
     while let Some((call, often, is_in_loop, origin)) = work.pop() {
@@ -235,6 +240,9 @@ pub(super) fn inline_calls<'a>(
         {
             continue;
         }
+        if must_leave(f, call) && origin != 0 {
+            continue;
+        }
         f.insts[call].fl |= KEPT;
         let Some(callee) = callee else {
             continue;
@@ -244,6 +252,9 @@ pub(super) fn inline_calls<'a>(
         if callee.wish == Wish::Never
             || callee.f.features & !(f.features | STRICT) != 0
             || (callee.f.flags | f.flags) & FN_STRICT != 0 && (is_lax(&callee.f) || is_lax(f))
+            || (must_leave(f, call) && !f.may_choose_to_leave())
+            || (callee.f.flags & FN_MUST_LEAVE != 0 && !must_leave(f, call))
+            || (callee.f.flags & FN_KEEPS_FRAME != 0 && f.flags & FN_MUST_LEAVE != 0)
             || f.insts.n() > MOST_VALUES
             || ((bytes > most_bytes || (bytes != 0 && f.bytes_of_slots() > most_bytes_together))
                 && !f.makes_one_call_that_may_lead_back(world))

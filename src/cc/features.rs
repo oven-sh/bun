@@ -34,6 +34,10 @@ pub(crate) const WRAPS: Features = 1 << 126;
 pub(crate) const OPAQUE: Features = 1 << 125;
 /// It may look at the state of the unit for floating point numbers, or change it.
 pub(crate) const STRICT: Features = 1 << 124;
+/// Until its callees have returned.
+pub(crate) const KEEPS_FRAME: Features = 1 << 123;
+/// Those who call it by its name keep their frames.
+pub(crate) const HAS_TO_RETURN: Features = 1 << 122;
 pub(crate) const DOTPROD: Features = bit_of(OF_ARM64, "dotprod");
 pub(crate) const LSE: Features = bit_of(OF_ARM64, "lse");
 
@@ -219,6 +223,9 @@ pub(crate) fn changed_by(list: &[u8], mut features: Features, arch: Arch) -> Fea
             b"wrapv" | b"no-strict-overflow" => features |= WRAPS,
             b"rounding-math" | b"trapping-math" | b"signaling-nans" => features |= STRICT,
             b"noipa" => features |= OPAQUE,
+            b"no-optimize-sibling-calls" => features |= KEEPS_FRAME,
+            b"optimize-sibling-calls" => features &= !KEEPS_FRAME,
+            b"not_tail_called" => features |= HAS_TO_RETURN,
             _ => {}
         }
         let Some(name) = without else {
@@ -473,6 +480,8 @@ impl Tu {
             self.features.now &= !UNOPTIMIZED;
         } else if names == b"optimize off " || words(&names).any(|it| it == b"optnone") {
             self.features.now |= UNOPTIMIZED;
+        } else if words(&names).any(|it| it == b"disable_tail_calls") {
+            self.features.now |= KEEPS_FRAME;
         } else if words(&names).any(|it| matches!(it, b"target" | b"__target__" | b"optimize")) {
             self.change_features(changed_by(&list, now, arch), is_of_gcc);
         }

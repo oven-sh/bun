@@ -909,6 +909,77 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       ['void f(const int a) { asm("" : "=r"(a)); }', 'cannot assign to "const int"'],
       ['void f(int a) { asm("" : [b] "=r"(a) : [b] "r"(a)); }', "two operands are named b"],
     ],
+    "musttail": [
+      ["int g(void); void f(void) { [[clang::musttail]] g(); }", "musttail goes with return"],
+      ["void f(void) { a: [[clang::musttail]] int b; }", "musttail goes with return"],
+      ["void f(void) { a: [[clang::musttail]] }", "musttail goes with return"],
+      ["int g(void); int f(void) { [[clang::musttail]] return g() }", "';' expected"],
+      [
+        "int g(void); int f(int a) { [[clang::musttail]] return a ? g() : g(); }",
+        "musttail: what is returned is not what a call of this kind returns",
+      ],
+      [
+        "int g(void); __attribute__((naked)) int f(void) { [[clang::musttail]] return g(); }",
+        "musttail: not with this kind of function",
+      ],
+      [
+        "struct s { char a[5000]; }; int f(struct s a) { [[clang::musttail]] return f(a); }",
+        isArm64 || isWindows
+          ? "unsupported: musttail with an argument that is passed by reference"
+          : "unsupported: musttail with arguments this large",
+      ],
+      ...(isWindows
+        ? [
+            [
+              "int f(void) { __try {} __except (1) {} [[clang::musttail]] return f(); }",
+              "unsupported: musttail in a function with __try",
+            ],
+          ]
+        : isArm64
+          ? []
+          : [
+              [
+                "struct s { _Alignas(32) char a[64]; }; int f(struct s a) { [[clang::musttail]] return f(a); }",
+                "unsupported: musttail with an argument that is aligned this much",
+              ],
+              [
+                "__attribute__((ms_abi)) int f(void) { [[clang::musttail]] return f(); }",
+                "unsupported: musttail in a function with ms_abi",
+              ],
+            ]),
+      ...(isArm64
+        ? [
+            [
+              'register long long a asm("x15"); int f(void) { [[clang::musttail]] return f(); }',
+              "unsupported: musttail with a global variable in x15",
+            ],
+          ]
+        : []),
+      [
+        "int f(void) { [[clang::musttail]] return 1; }",
+        "musttail: what is returned is not what a call of this kind returns",
+      ],
+      [
+        "int g(void); int f(void) { [[clang::musttail]] return g() + 1; }",
+        "musttail: what is returned is not what a call of this kind returns",
+      ],
+      [
+        "int g(void); double f(void) { [[clang::musttail]] return g(); }",
+        "musttail: what is returned is not what a call of this kind returns",
+      ],
+      [
+        "int g(void); void c(int *); int f(void) { __attribute__((cleanup(c))) int a; [[gnu::musttail]] return g(); }",
+        "musttail: there is more to do after the call",
+      ],
+      [
+        "int g(int, int, int, int, int, int, int, int, int); int f(void) { [[clang::musttail]] return g(1, 2, 3, 4, 5, 6, 7, 8, 9); }",
+        "musttail: the arguments take more room than those of the caller",
+      ],
+      [
+        "int g(int); int f(int a, ...) { __attribute__((musttail)) return g(a); }",
+        "musttail: not with this kind of function",
+      ],
+    ],
     "assignments": [
       ["void f(const int a) { a = 1; }", 'cannot assign to "const int"'],
       ["void f(const int a) { ++a; }", 'cannot assign to "const int"'],
@@ -1175,7 +1246,8 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
       register long long reserved asm("${isArm64 ? "x27" : "r14"}");
       register char *stack asm("${isArm64 ? "sp" : "rsp"}");
       __attribute__((noinline)) static void count(int n) { while (n--) reserved++; }
-      int main(void) { char local; reserved = 1; count(2); count(3); return reserved + (stack > &local); }`;
+      __attribute__((noinline)) static int result(void) { char local; return reserved + (stack > &local); }
+      int main(void) { reserved = 1; count(2); count(3); [[clang::musttail]] return result(); }`;
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 6 });
   });
 

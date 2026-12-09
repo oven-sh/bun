@@ -1,5 +1,5 @@
 //! The command line of a C compiler.
-use crate::features::{Features, STRICT, WRAPS};
+use crate::features::{Features, KEEPS_FRAME, STRICT, WRAPS};
 use crate::program::{Diagnostic, Library, Options};
 use crate::target::Target;
 use crate::util::lossy;
@@ -200,6 +200,9 @@ impl Options {
             name @ (b"wrapv" | b"strict-overflow") => {
                 self.features &= !WRAPS;
                 self.features |= (is_on == (name == b"wrapv")) as Features * WRAPS;
+            }
+            b"optimize-sibling-calls" => {
+                self.features = self.features & !KEEPS_FRAME | (!is_on as Features * KEEPS_FRAME);
             }
             b"rounding-math" => self.be_strict(1, is_on),
             b"trapping-math" => self.be_strict(2, is_on),

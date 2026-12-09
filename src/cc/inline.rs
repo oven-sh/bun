@@ -147,10 +147,14 @@ impl Tu {
             self.turn_into(me);
             self.g.templates_being_read -= 1;
             self.g.bodies[body].state &= !B_BUSY;
-            if t.f.flags
-                & (FN_VARARG | FN_TWICE | FN_ALLOCA | FN_LABELADDR | FN_FRAME | FN_TOO_DEEP)
-                != 0
-            {
+            const OBSTACLES: u32 = FN_VARARG
+                | FN_TWICE
+                | FN_ALLOCA
+                | FN_LABELADDR
+                | FN_FRAME
+                | FN_TOO_DEEP
+                | FN_MUST_LEAVE;
+            if t.f.flags & OBSTACLES != 0 {
                 self.g.bodies[body].state |= B_REFUSED;
                 return Ok(None);
             }
@@ -308,6 +312,7 @@ impl Tu {
                 ..*s
             });
         }
+        self.ir.scopes[t.f.scope0 + scope0].begins = Begins::InlinedFunction;
         for v in t.ir.vars.slice(1, t.f.var1) {
             self.ir.vars.push(Var {
                 fl: v.fl & (V_VOLATILE | V_ESCAPES | V_ZEXT),
@@ -441,8 +446,13 @@ impl Tu {
             self.stmt(S_SCOPE, 0, outer, 0);
             if rmt < AGG { self.var_node(result) } else { 0 }
         };
-        const PASSED_ON: u32 =
-            FN_LOOPS | FN_ASM | FN_NO_TIER | FN_PUTS_OFF | FN_MAY_NOT_END | FN_ADDS_TO_SET;
+        const PASSED_ON: u32 = FN_LOOPS
+            | FN_ASM
+            | FN_NO_TIER
+            | FN_PUTS_OFF
+            | FN_MAY_NOT_END
+            | FN_ADDS_TO_SET
+            | FN_KEEPS_FRAME;
         self.f.flags |= t.f.flags & PASSED_ON | FN_INLINED;
         self.f.folds = self.f.folds.wrapping_add(1);
         self.subst.truncate(map);

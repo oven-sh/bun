@@ -20,7 +20,8 @@ attrs! {
     AT_CONSTRUCTOR "constructor", AT_DESTRUCTOR "destructor", AT_CLEANUP "cleanup", AT_MODE "mode", AT_VECTOR_SIZE "vector_size", AT_EXT_VECTOR "ext_vector_type",
     AT_NEON_VECTOR "neon_vector_type", AT_NEON_POLYVECTOR "neon_polyvector_type", AT_TARGET "target", AT_OPTIMIZE "optimize", AT_OPTNONE "optnone", AT_TRANSPARENT "transparent_union",
     AT_TWICE "returns_twice", AT_GNU_INLINE "gnu_inline", "unused", AT_USED "used", "fallthrough", "format", AT_COLD "cold", "hot",
-    "may_alias", "visibility", "deprecated", "pure", "nonnull", "warn_unused_result", AT_MS_STRUCT "ms_struct", AT_GCC_STRUCT "gcc_struct", AT_SSO "scalar_storage_order",
+    "may_alias", "visibility", "deprecated", "pure", "nonnull", "warn_unused_result", AT_MS_STRUCT "ms_struct", AT_GCC_STRUCT "gcc_struct",
+    AT_MUSTTAIL "musttail", AT_KEEPS_FRAME "disable_tail_calls", AT_HAS_TO_RETURN "not_tail_called", AT_SSO "scalar_storage_order",
     AT_ALIGN "align", AT_THREAD "thread", AT_SELECTANY "selectany", AT_NAKED "naked", AT_PTR32 "ptr32", AT_NEEDS_AVX "needs_avx", AT_ALLOCATE "allocate", AT_SECTION "section", AT_MS_ABI "ms_abi", AT_SYSV_ABI "sysv_abi",
 }
 const _: () = assert!(
@@ -58,6 +59,7 @@ pub(crate) const A_COLD: u32 = 1 << 25;
 const A_NONE: u32 = 1 << 26;
 const A_AUTO: u32 = 1 << 27;
 pub(crate) const A_NO_TYPE: u32 = 1 << 28;
+pub(crate) const A_MUSTTAIL: u32 = 1 << 29;
 /// In `mode`, beside the number of bytes.
 const MODE_OF_FLOAT: u8 = 32;
 const MODE_OF_VECTOR: u8 = 64;
@@ -290,6 +292,12 @@ impl Tu {
                 at.fl |= A_NOINLINE;
                 self.add_to_target(at, if sp == AT_NOIPA { b"noipa" } else { b"O0" });
             }
+            AT_KEEPS_FRAME => self.add_to_target(at, b"no-optimize-sibling-calls"),
+            AT_HAS_TO_RETURN => {
+                self.g.has_what_has_to_return = true;
+                self.add_to_target(at, b"not_tail_called");
+            }
+            AT_MUSTTAIL => at.fl |= A_MUSTTAIL,
             AT_WEAK | AT_SELECTANY => at.fl |= A_WEAK,
             AT_THREAD => at.fl |= A_THREAD,
             AT_PTR32 => at.fl |= A_PTR32,

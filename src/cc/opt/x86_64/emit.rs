@@ -1,6 +1,7 @@
 //! Writes the code.
 use super::select::{bits_of_vector, opcode_of_load};
 use super::*;
+use crate::abi::pieces_to_copy;
 use crate::asm::{Bound, Encoder, Manner};
 use crate::features::{AVX, AVX2, BMI2, GFNI, SHA};
 use crate::ir::*;
@@ -1397,6 +1398,11 @@ impl Emitter<'_> {
                 }
             }
             LEAVE_BY_CALL => {
+                for (at, mt) in pieces_to_copy(d.m.symbol..d.m.offset as u32) {
+                    self.load(mt, R10, Rm::Memory(RSP, NO, 0, at));
+                    let to = self.in_frame(self.frame_record() + 16 + at, NO, 0);
+                    self.store(mt, to, R10);
+                }
                 self.take_down_frame(d);
                 let start = self.here();
                 match d.form & IS_NUMBER {

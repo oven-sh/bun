@@ -354,6 +354,7 @@ pub(crate) struct Global {
     /// Zero if there is none.
     pub(crate) features_of_machine: Features,
     pub(crate) has_always_inline: bool,
+    pub(crate) has_what_has_to_return: bool,
     /// Some function may have to be inlined for the sake of its assembly, going by so much of the text.
     pub(crate) may_need_constants: bool,
     pub(crate) bytes_searched: usize,

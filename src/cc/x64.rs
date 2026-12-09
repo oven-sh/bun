@@ -2593,18 +2593,21 @@ impl<'a> Gen<'a> {
         ST0
     }
     fn call_symbol(&mut self, g: u32) {
-        let l = &mut *self.link;
+        self.go_to_symbol(g, false);
+    }
+    fn go_to_symbol(&mut self, g: u32, leaves: bool) {
+        let (l, opcode) = (&mut *self.link, 0xe8 | leaves as u64);
         if l.runs_here() {
             let slot = l.call_slot(g);
-            return self.rm(0xff, 0, 2, mem(RIP, slot as i32));
+            return self.rm(0xff, 0, 2 << leaves as u8, mem(RIP, slot as i32));
         }
         let s = &l.syms[g];
         if s.fl & G_DEFINED != 0 && s.addr != 0 {
             let to = (s.addr - l.base) as u32;
-            self.bytes(0xe8 | (to.wrapping_sub(self.here() + 5) as u64) << 8, 5);
+            self.bytes(opcode | (to.wrapping_sub(self.here() + 5) as u64) << 8, 5);
             self.note_distance(self.here() - 4, mem(RIP, to as i32));
         } else {
-            self.bytes(0xe8, 5);
+            self.bytes(opcode, 5);
             self.await_symbol(g);
         }
     }
@@ -2839,6 +2842,9 @@ impl<'a> Gen<'a> {
         if self.widest != 0 && !(0..count).any(is_wide) {
             self.clear_upper_halves();
         }
+        if d.x & CALL_TAIL != 0 {
+            return self.leave_by_call(d, target);
+        }
         match target {
             Some(o) if o.k == K_IMM => {
                 self.load_op(I64, R11, o);
@@ -2891,7 +2897,10 @@ impl<'a> Gen<'a> {
             }
             return NONE;
         }
-        let r = match d.ty {
+        self.result_of_call(d.ty)
+    }
+    fn result_of_call(&mut self, ty: u8) -> u8 {
+        let r = match ty {
             I32 | I64 => RAX,
             F80 => return ST0,
             VOID => return NONE,
@@ -2899,6 +2908,24 @@ impl<'a> Gen<'a> {
         };
         self.take(r);
         r
+    }
+    /// The arguments are where they are for a call.
+    fn leave_by_call(&mut self, d: &Node, target: Option<Op>) -> u8 {
+        if let Some(o) = target {
+            self.load_op(I64, R11, o);
+        }
+        for at in (self.rules.bytes_of_home as i32..self.x(d.b) as i32).step_by(8) {
+            self.load(F64, self.rules.scratch, mem(RSP, at));
+            self.store(F64, mem(RBP, 16 + at), reg(self.rules.scratch));
+        }
+        self.take_down_frame();
+        match target {
+            // The unwinder of Windows takes REX.W for the mark of a jump that leaves the function.
+            Some(_) => self.rm(0xff, W, 4, reg(R11)),
+            None => self.go_to_symbol(d.a, true),
+        }
+        (self.free, self.live) = (self.pool, false);
+        self.result_of_call(d.ty)
     }
 
     // ---- statements
@@ -3028,6 +3055,10 @@ impl<'a> Gen<'a> {
         describe_frame(self.link, &frame);
     }
     fn epilogue(&mut self) {
+        self.take_down_frame();
+        self.b(0xc3);
+    }
+    fn take_down_frame(&mut self) {
         if self.has_handler {
             // Handlers do not count once the epilogue has begun.
             self.b(0x90);
@@ -3035,7 +3066,7 @@ impl<'a> Gen<'a> {
         if self.fp == RBP {
             self.move_saved_fprs(0x10);
             if self.saved == 0 {
-                return self.bytes(0xc3c9, 2);
+                return self.b(0xc9);
             }
             self.lea(W, RSP, mem(RBP, -8 * self.saved as i32));
         }
@@ -3048,9 +3079,7 @@ impl<'a> Gen<'a> {
             }
         }
         if self.fp == RBP {
-            self.bytes(0xc35d, 2)
-        } else {
-            self.b(0xc3)
+            self.b(0x5d);
         }
     }
     fn receive(&mut self, f: &FnIr, incoming: i32) {

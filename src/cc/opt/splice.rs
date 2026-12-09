@@ -54,12 +54,12 @@ impl<'a> Splice<'a> {
         to: &'a mut Func,
         from: &'a Func,
         world: Option<&'a World<'a>>,
-        scope: u32,
+        scope: (u32, Begins),
         is_cold: bool,
     ) -> Splice<'a> {
         let first_scope = to.scopes.len() as u32;
         to.scopes
-            .extend(from.scopes.iter().map(|&it| it + first_scope));
+            .extend(from.scopes.iter().map(|&it| (it.0 + first_scope, it.1)));
         to.scopes[first_scope as usize] = scope;
         Splice {
             to,
@@ -347,8 +347,8 @@ impl Func {
         let mut to = Func::new(used * 2 + 64);
         (to.flags, to.features, to.symbol) = (self.flags, self.features, self.symbol);
         to.places_of_labels.clone_from(&self.places_of_labels);
-        (to.target, to.is_arm64) = (self.target, self.is_arm64);
-        let mut it = Splice::new(&mut to, self, None, 0, false);
+        (to.target, to.is_arm64, to.incoming) = (self.target, self.is_arm64, self.incoming);
+        let mut it = Splice::new(&mut to, self, None, self.scopes[0], false);
         for &b in &c.order {
             it.block(b);
         }

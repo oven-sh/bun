@@ -48,6 +48,16 @@ pub(crate) fn parts_of_result(abi: u8) -> impl Iterator<Item = (u32, u8)> {
     parts(abi).chain(on_x87)
 }
 
+/// Their offsets and types.
+pub(crate) fn pieces_to_copy(bytes: core::ops::Range<u32>) -> impl Iterator<Item = (i32, u8)> {
+    let mut at = bytes.start;
+    core::iter::from_fn(move || {
+        let log = (bytes.end.checked_sub(at)?.checked_ilog2()?).min(3);
+        at += 1 << log;
+        Some(((at - (1 << log)) as i32, [U8, U16, I32, I64][log as usize]))
+    })
+}
+
 fn merge(a: u8, b: u8) -> u8 {
     match (a, b) {
         _ if a == b => a,
@@ -86,6 +96,8 @@ pub(crate) struct Places {
     /// What lies on the stack takes no more than its size.
     packs: bool,
     pub(crate) convention: Convention,
+    /// That lie in the frame of the caller.
+    pub(crate) lends_copies: bool,
     /// By position.
     numbers_of_gprs: [u8; 8],
 }
@@ -118,6 +130,7 @@ impl Places {
             in_fpr: !(((convention == SystemV) as u16) << F80),
             packs: convention == AppleArm64,
             convention,
+            lends_copies: false,
             numbers_of_gprs: [0, 1, 2, 3, 4, 5, 6, 7],
         }
     }

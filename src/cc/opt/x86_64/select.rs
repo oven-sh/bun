@@ -856,6 +856,10 @@ fn call(s: &mut S<'_>, v: V, d: &Inst) {
     let f = s.f;
     let is_tail = d.fl & TAIL != 0;
     let mut draft = Draft::new(if is_tail { LEAVE_BY_CALL } else { CALL_TO }, VOID, 0, 0);
+    if is_tail {
+        draft.d.m = s.note_tail_call(d);
+    }
+    s.is_supported &= is_tail || d.x & CALL_TAIL == 0;
     let mut halves = Vec::new();
     if d.x & CALL_MULTI != 0 {
         let types = crate::abi::parts_of_result(f.extra[d.b + 3] as u8).map(|it| it.1);

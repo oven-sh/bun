@@ -1056,6 +1056,19 @@ describe("flags", () => {
     expect(call({ "f.c": source }, () => ({ flags }))).toBe(expected);
   });
 
+  it.each([
+    ["-fno-optimize-sibling-calls", 1],
+    ["-fno-optimize-sibling-calls -foptimize-sibling-calls", 0],
+  ])("%s", (flags, expected) => {
+    const source = `
+      static char *volatile top;
+      static int down(int n);
+      static int (*volatile next)(int) = down;
+      static int down(int n) { char here; if (n) return next(n - 1); char *volatile at = &here; return top - at > 1000; }
+      int f(void) { char here; top = &here; return down(100); }`;
+    expect(call({ "f.c": source }, () => ({ flags }))).toBe(expected);
+  });
+
   it("name directories and files", () => {
     const files = {
       "f.c": `#include <a.h>\n#include <b.h>\n#include <c.h>\n#include <stdbool.h>\nint f(void) { return A + B + C + D + true; }`,

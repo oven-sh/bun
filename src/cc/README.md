@@ -29,6 +29,7 @@ text ── lex.rs, pp.rs ── decl.rs, stmt.rs, expr.rs, init.rs ── IR of
   - _Compiling at the first call._ Above `MOST_BYTES_COMPILED_AT_ONCE`, in a file and the `.c` files that it names in an `#include`, a body is skipped by pairing up braces. Calls go through a slot, which first leads to the compiler.
   - _Inlining_ (`inline.rs`) reads the callee once and copies its IR into callers. `sroa.rs` then cuts structures into variables.
   - _Optimizing what is hot_ (`tier.rs`). The baseline counts calls and turns of loops. When the counter runs out, the function is read again, with the small ones that it calls, and optimized on another thread while the program goes on. A running loop is taken over at its head, an interpreter at its computed `goto`. A function that lets the address of a label go anywhere but from a static table to `goto` can only have one code, so it is optimized ahead of its first call.
+- **A call that is the last thing to do is a jump**, unless the callee may get at the frame, in the baseline (`tail_calls.rs`) as in the optimizer (`opt/tails.rs`). So a program needs no more stack for not being optimized yet.
 - **JavaScript that is compiled ahead of time calls through entries** (`entries.rs`): host functions that convert the arguments and the result, written in C and compiled with the program.
 - **What is built ahead of time is relocatable** (`relocatable.rs`): the areas of a whole program, and the places that depend on where the areas end up. All functions are optimized together, on as many threads as there are cores.
 - **An executable has segments** (`segments.rs`): the areas of all its programs become constants, code, data and zeros, which `bun_exe_format` describes to the system like the rest of the file. The code has no addresses in it. What has, and the slots of what is imported, are filled in when the file is imported, and then protected unless the program may write there. On Linux the segments are mapped once more at a random address if the executable has a fixed one (`c_segments.rs` in `bun_runtime`). Without `--compile` the relocatable program is an asset, which is placed and copied when it is loaded.
@@ -80,6 +81,7 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - `sysv_abi` on Windows, and results of 16 bytes that are numbers with `ms_abi` elsewhere.
 - `__float128`, `_BitInt`, `_Decimal32` and its like, nested functions, trigraphs and warnings.
 - Errors for what only the newer versions of GCC and Clang refuse (implicit declarations, conversions between integers and pointers or between pointers to different types, `return` that does not go with the type), in macros and `inline` functions that are never used, and for many arguments of builtins and attributes.
+- `musttail` with `ms_abi`, `__try`, and arguments that are passed by reference, very large or aligned to more than 16 bytes.
 - Literals of blocks, and the intrinsics of AMX, SVE and SME.
 - FreeBSD and Android.
 - More than one file and flags (`flags.rs`) but for `cc()`.

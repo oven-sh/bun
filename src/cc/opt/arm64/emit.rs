@@ -2,6 +2,7 @@
 use super::pairs::{Access, Joined, join};
 use super::*;
 use crate::a64::*;
+use crate::abi::pieces_to_copy;
 use crate::asm::{Bound, Encoder, Manner, OF_OPTIMIZER};
 use crate::ir::*;
 use crate::opt::alloc::Allocation;
@@ -783,6 +784,11 @@ impl Emitter<'_> {
             RESTORE_STACK => self.add(SP, register(0), -self.frame.arguments),
             JUMP_TO => self.rrr(BR_REG, 0, register(0), 0),
             LEAVE_BY_CALL => {
+                for (at, mt) in pieces_to_copy(d.m.symbol..d.m.offset as u32) {
+                    let (mt, to) = (mt as usize, self.in_frame(self.frame.record + 16 + at));
+                    self.access(LOADS[mt], LOG_OF_SIZE[mt], X17, (SP, at));
+                    self.access(STORES[mt], LOG_OF_SIZE[mt], X17, to);
+                }
                 self.take_down_frame();
                 self.go_to_function(d, 0);
             }

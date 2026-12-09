@@ -16,6 +16,7 @@ const RSP: u8 = 4;
 const RBP: u8 = 5;
 const RSI: u8 = 6;
 const RDI: u8 = 7;
+const R10: u8 = 10;
 const R11: u8 = 11;
 const XMM0: u8 = 16;
 /// Between instructions, each place on the stack of the x87 is a register like any other. The last two stay free for what is pushed.

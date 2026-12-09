@@ -175,6 +175,8 @@ pub(crate) struct Tu {
     pub(crate) named: UVec<u32>,
     pub(crate) named_base: u32,
     pub(crate) user_labels: UVec<u32>,
+    /// What `cp` is at those of which one begins the arguments of a call with `musttail`.
+    pub(crate) last_parentheses: Vec<u32>,
     pub(crate) asm: asm::State,
     pub(crate) vectors: vector::State,
     pub(crate) intrinsics: crate::intrinsic::State,
@@ -298,6 +300,7 @@ impl Tu {
             named: UVec::new(32),
             named_base: 0,
             user_labels: UVec::new(8),
+            last_parentheses: Vec::new(),
             asm: asm::State::default(),
             vectors: vector::State::default(),
             intrinsics: crate::intrinsic::State::default(),

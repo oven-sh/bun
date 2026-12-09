@@ -35,6 +35,7 @@ pub mod relocatable;
 pub mod segments;
 mod sroa;
 mod stmt;
+mod tail_calls;
 mod target;
 mod tier;
 mod types;

@@ -22,6 +22,7 @@ pub(crate) struct FnState {
     pub(crate) template: bool,
     pub(crate) is_in_body: bool,
     pub(crate) at_statement: bool,
+    pub(crate) last_call: LastCall,
     pub(crate) flags: u32,
     /// Of the processor.
     pub(crate) features: features::Features,
@@ -60,6 +61,18 @@ pub(crate) struct FnState {
     pub(crate) nested: u32,
     /// How often what is no constant expression may have come to a constant, as by inlining.
     pub(crate) folds: u32,
+}
+#[derive(Copy, Clone, Default)]
+pub(crate) struct LastCall {
+    /// Zero unless it is made the way in which the function has been called.
+    pub(crate) node: u32,
+    pub(crate) aligns_stack: bool,
+    /// The `k`, the `n` and the `aux` of the expression.
+    pub(crate) result: [u32; 3],
+    pub(crate) ty: Ty,
+    /// The number of statements.
+    pub(crate) end: u32,
+    pub(crate) lends_copies: bool,
 }
 /// Unsigned numbers of 128 bits have been moved to where they keep their order.
 #[derive(Copy, Clone)]
@@ -881,15 +894,23 @@ impl Tu {
     fn returns_address_of_result(&self) -> bool {
         !self.f.template && self.g.options.target.arch == Arch::X64
     }
-    fn return_statement(&mut self) -> Res {
+    fn return_statement(&mut self, must_leave: bool) -> Res {
         self.next()?;
         let (ret, convention) = (self.f.ret, self.convention_of_function());
         let t = *self.t(ret);
-        let (mut a, mut more) = (0, [0; 3]);
+        let (mut a, mut more, mut handed_on) = (0, [0; 3], 0);
         if self.tok.k() != SEMI {
             let e = self.expr()?;
+            let last = self.f.last_call;
+            if ([e.k as u32, e.n, e.aux], e.ty & !3, ret & !3) == (last.result, last.ty, last.ty)
+                && last.end == self.ir.stmts.n()
+            {
+                handed_on = last.node;
+            }
             if t.mt == VOID {
                 self.discard(e)?;
+            } else if t.mt < AGG && handed_on != 0 && !self.f.template {
+                a = handed_on;
             } else if t.mt < AGG {
                 a = self.conv(e, ret)?;
                 if t.kind >= KVECTOR && !self.f.template {
@@ -902,7 +923,7 @@ impl Tu {
                     && d.a == v
                     && end == self.ir.stmts.n()
                     && self.unwind.n() == self.f.unwind_base
-                    && !self.f.template
+                    && !(self.f.template || must_leave)
                     && self.ir.stmts[end - 1].op == S_LABEL
                 {
                     let first = self.nd(self.ir.stmts[slot].a).b;
@@ -916,10 +937,20 @@ impl Tu {
                     self.ir.vars[v].weight = 0;
                 }
             } else if self.f.ret_ptr != 0 {
-                let to = memx(self.var_node(self.f.ret_ptr), ret & !3);
-                let e = self.rv(e)?;
-                let s = self.assign(to, e)?;
-                self.discard(s)?;
+                let (to, d) = (
+                    memx(self.var_node(self.f.ret_ptr), ret & !3),
+                    *self.nd(handed_on),
+                );
+                if handed_on != 0 && d.x & CALL_MULTI == 0 {
+                    let needless = core::mem::take(&mut self.ir.extra[d.b + 2]);
+                    self.ir.vars[needless].fl &= !V_ADDR;
+                    self.ir.vars[needless].weight = 0;
+                    self.ir.extra[d.b + 4] = to.n;
+                } else {
+                    let e = self.rv(e)?;
+                    let s = self.assign(to, e)?;
+                    self.discard(s)?;
+                }
                 a = if self.returns_address_of_result() {
                     to.n
                 } else {
@@ -953,7 +984,10 @@ impl Tu {
                 }
             }
         }
-        if self.unwind.n() != self.f.unwind_base {
+        if must_leave {
+            self.leave_by(handed_on, a)?;
+        } else if self.unwind.n() != self.f.unwind_base {
+            handed_on = 0;
             for value in core::iter::once(&mut a).chain(&mut more) {
                 if *value != 0 {
                     *value = self.stash(*value);
@@ -967,9 +1001,115 @@ impl Tu {
             a = self.mk2(OPAQUE, ty, 0, 0, a, b, 0);
             b = self.mk2(OPAQUE, ty, 0, 0, c, d, 0);
         }
-        self.stmt(if b != 0 { S_RET2 } else { S_RET }, 0, a, b);
+        let at = self.stmt(if b != 0 { S_RET2 } else { S_RET }, 0, a, b);
+        self.ir.stmts[at].c = handed_on;
         self.end_expr();
         self.expect(SEMI)
+    }
+    /// What is returned has been read.
+    #[cold]
+    fn leave_by(&mut self, mut call: u32, value: u32) -> Res {
+        const MOST_BYTES: u32 = 4096;
+        // Such registers go back to the system when the program ends.
+        if self.f.flags & FN_ENTRY_POINT != 0 && self.asm.reserved != 0 {
+            return Ok(());
+        }
+        self.f.flags |= FN_MUST_LEAVE;
+        let last = self.f.last_call;
+        if call == 0 && last.node != 0 && self.ir.last_of(value, false) == last.node {
+            call = last.node;
+        }
+        let left = self.unwind.slice(self.f.unwind_base, self.unwind.n());
+        if self.f.template {
+            return Ok(());
+        } else if self.f.is_as_on_windows {
+            return self.err("unsupported: musttail in a function with ms_abi");
+        } else if self.lacks_register_for_tail_calls() {
+            return self.err("unsupported: musttail with a global variable in x15");
+        } else if call == 0 && last.aligns_stack {
+            return self.err("unsupported: musttail with an argument that is aligned this much");
+        } else if call == 0 {
+            return self.err("musttail: what is returned is not what a call of this kind returns");
+        } else if left.iter().any(|it| it.func != 0) {
+            return self.err("musttail: there is more to do after the call");
+        } else if self.ir.extra[self.nd(call).b] > self.room_for_tail_calls() {
+            return self.err("musttail: the arguments take more room than those of the caller");
+        } else if self.ir.extra[self.nd(call).b] > MOST_BYTES {
+            return self.err("unsupported: musttail with arguments this large");
+        } else if last.lends_copies {
+            return self.err("unsupported: musttail with an argument that is passed by reference");
+        } else if self.nd(call).x & CALL_TWICE != 0 || self.f.flags & (FN_VARARG | FN_NAKED) != 0 {
+            return self.err("musttail: not with this kind of function");
+        }
+        self.ir.nodes[call].x |= CALL_TAIL;
+        Ok(())
+    }
+    /// In bytes of arguments on the stack.
+    fn room_for_tail_calls(&self) -> u32 {
+        self.f.stack * !self.f.is_as_on_windows as u32
+    }
+    fn lacks_register_for_tail_calls(&self) -> bool {
+        self.g.options.target.arch == Arch::Arm64
+            && self.asm.reserved >> crate::arm64::REGISTER_OF_CALLEE & 1 != 0
+    }
+    fn attributes_of_statement(&mut self) -> Res<Attr> {
+        let mut at = Attr::default();
+        self.attributes(&mut at)?;
+        if at.fl & A_MUSTTAIL != 0 && self.tok.k() != K_RETURN {
+            return self.err("musttail goes with return");
+        }
+        Ok(at)
+    }
+    /// Reads ahead in order to find the parentheses that are closed at the end of the statement.
+    #[cold]
+    fn return_by_call(&mut self) -> Res {
+        let (first, place) = (self.tok, self.place_of(self.tok));
+        let place = if self.ctxs.is_empty() {
+            place
+        } else {
+            self.macro_at
+        };
+        let (mut all, mut open, mut last) = (Vec::new(), Vec::new(), Vec::new());
+        loop {
+            self.next()?;
+            all.push(self.tok.plus(DONE));
+            match self.tok.k() {
+                SEMI | RP | RB | RC if open.is_empty() => break,
+                EOF => break,
+                RP => {
+                    last.extend(open.pop());
+                    continue;
+                }
+                LP | LB | LC => open.push(all.len() as u32),
+                RB | RC => _ = open.pop(),
+                _ => {}
+            }
+            last.clear();
+        }
+        let at = self.toks.n();
+        self.toks.extend(&all);
+        self.read_top(at, at, 0);
+        (self.tok, self.macro_at) = (first.with_aux(place as u16), place);
+        last.iter_mut().for_each(|it| *it += at);
+        let outer = core::mem::replace(&mut self.last_parentheses, last);
+        self.return_statement(true)?;
+        self.last_parentheses = outer;
+        Ok(())
+    }
+    /// At the parenthesis.
+    #[cold]
+    pub(crate) fn begins_last_call(&mut self) -> bool {
+        let does = self.last_parentheses.contains(&self.cp);
+        if does {
+            self.last_parentheses.clear();
+        }
+        does
+    }
+    fn statement_with(&mut self, at: &Attr) -> Res {
+        match at.fl & A_MUSTTAIL {
+            0 => self.statement(),
+            _ => self.return_by_call(),
+        }
     }
     fn is_keyword_of_microsoft(&self, special: u8) -> bool {
         self.tok.k() == IDENT
@@ -1107,15 +1247,14 @@ impl Tu {
         self.next()
     }
     fn labelled(&mut self) -> Res {
-        let mut at = Attr::default();
-        self.attributes(&mut at)?;
+        let at = self.attributes_of_statement()?;
         if self.tok.k() == RC {
             return Ok(());
         }
         if self.starts_type(self.tok) && !(self.tok.k() == IDENT && self.peek()?.k() == COLON) {
             return self.local_declaration(&at);
         }
-        self.statement()
+        self.statement_with(&at)
     }
     fn choice_or_loop(&mut self) -> Res {
         match self.tok.k() {
@@ -1221,7 +1360,7 @@ impl Tu {
                 self.next()?;
             }
             K_IF | K_WHILE | K_FOR | K_DO => self.in_scope(Self::choice_or_loop)?,
-            K_RETURN => self.return_statement()?,
+            K_RETURN => self.return_statement(false)?,
             K_SWITCH => self.in_scope(Self::switch)?,
             K_CASE | K_DEFAULT if self.f.switch_ty == T_VOID => {
                 return self.err("there is no switch around this label");
@@ -1290,11 +1429,11 @@ impl Tu {
             K_ASM => self.asm_statements(1)?,
             K_STATIC_ASSERT => self.static_assert()?,
             K_ATTRIBUTE | LB => {
-                self.attributes(&mut Attr::default())?;
+                let at = self.attributes_of_statement()?;
                 if self.tok.k() == LB {
                     return self.err("expression expected");
                 }
-                self.statement()?;
+                self.statement_with(&at)?;
             }
             IDENT if self.peek()?.k() == COLON => {
                 self.define_label()?;
@@ -1355,9 +1494,16 @@ impl Tu {
         if sym != 0 {
             self.f.features = self.features_for(sym);
             self.f.flags |= ((self.f.features & features::UNOPTIMIZED != 0) as u32 * FN_NO_TIER)
-                | ((self.f.features & features::STRICT != 0) as u32 * FN_STRICT);
+                | ((self.f.features & features::STRICT != 0) as u32 * FN_STRICT)
+                | ((self.f.features & features::KEEPS_FRAME != 0) as u32 * FN_KEEPS_FRAME);
         }
         (self.f.name, self.f.is_in_body) = (self.syms[sym].ident, true);
+        let is_entry_point = match self.name(self.f.name) {
+            b"main" => true,
+            b"wmain" | b"WinMain" | b"wWinMain" => self.g.options.target.follows_microsoft(),
+            _ => false,
+        };
+        self.f.flags |= is_entry_point as u32 * FN_ENTRY_POINT;
         self.f.ret = ft.base;
         if self.is_incomplete(ft.base) {
             return self.err_about("the function returns the incomplete type", ft.base);
@@ -1500,13 +1646,7 @@ impl Tu {
         self.f.nlabels = 1 << 30;
         self.depth -= 1;
         self.body_block()?;
-        let is_entry_point = match self.name(self.f.name) {
-            b"main" => true,
-            b"wmain" | b"WinMain" | b"wWinMain" => self.g.options.target.follows_microsoft(),
-            _ => false,
-        };
         let zero = if is_entry_point {
-            self.f.flags |= FN_ENTRY_POINT;
             self.iconst(I32, 0)
         } else if self.f.ret_ptr != 0 && self.returns_address_of_result() {
             self.var_node(self.f.ret_ptr)
@@ -1575,6 +1715,10 @@ impl Tu {
         }
         fir.flags = self.f.flags;
         fir.out = self.f.out;
+        fir.incoming = self.room_for_tail_calls();
+        if fir.flags & (FN_MUST_LEAVE | FN_TRY) == FN_MUST_LEAVE | FN_TRY {
+            return self.err("unsupported: musttail in a function with __try");
+        }
         Ok(fir)
     }
     fn body_block(&mut self) -> Res {
@@ -1764,6 +1908,9 @@ impl Tu {
         #[cfg(debug_assertions)]
         {
             self.g.bodies[body].hash_of_variables = self.hash_of_variables();
+        }
+        if !self.lacks_register_for_tail_calls() {
+            self.ir.find_tail_calls(&fir);
         }
         let all = fir.flags & FN_INLINED != 0;
         self.split(&mut fir, all);

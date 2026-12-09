@@ -974,6 +974,10 @@ fn named(s: &S<'_>, mut draft: Draft, symbol: u32, manner: u8) -> Draft {
 fn call(s: &mut S<'_>, v: V, d: &Inst) {
     let (f, is_tail) = (s.f, d.fl & TAIL != 0);
     let mut draft = Draft::new(if is_tail { LEAVE_BY_CALL } else { CALL_TO }, VOID, 0, 0);
+    if is_tail {
+        draft.d.m = s.note_tail_call(d);
+    }
+    s.is_supported &= is_tail || d.x & CALL_TAIL == 0;
     if d.x & CALL_MULTI != 0 {
         for part in s.parts_of(v).collect::<Vec<V>>() {
             let register = register_of_result(f.ty(part), f.at(part).b);

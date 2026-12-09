@@ -4,7 +4,7 @@ mod lives;
 use super::World;
 use super::cfg::{Cfg, Estimate, Lists};
 use super::func::*;
-use super::mir::{self, Code, MBlock, MInst, Operand, R};
+use super::mir::{self, AT_ARGUMENTS, Address, Code, MBlock, MInst, Operand, R};
 use crate::ir::*;
 use bun_sort::SortByNumber;
 use lives::Lives;
@@ -362,6 +362,16 @@ impl Selector<'_> {
             .extend(returns_twice.then_some(at));
         self.code.calls = true;
         self.code.bytes_of_arguments = self.code.bytes_of_arguments.max(bytes_of_arguments);
+    }
+    /// With the start of the arguments that have to be moved for a symbol, and their end for an offset.
+    pub(super) fn note_tail_call(&mut self, d: &Inst) -> Address {
+        let (start, end) = (self.f.extra[d.b + 2], self.f.extra[d.b]);
+        if start == end {
+            return Address::NONE;
+        }
+        self.code.calls = true;
+        self.code.bytes_of_arguments = self.code.bytes_of_arguments.max(end);
+        Address::at(AT_ARGUMENTS, start, end as i32)
     }
     /// The parts of the result of a call or an instruction, which follow it.
     pub(super) fn parts_of(&self, v: V) -> impl Iterator<Item = V> + use<'_> {

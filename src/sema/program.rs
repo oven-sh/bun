@@ -9767,7 +9767,7 @@ impl<'s> Files<'s> {
             None => {
                 let mut decls = Vec::new();
                 self.collect_decls(sym, &mut decls);
-                List::Own(decls)
+                List::from(decls)
             }
         }
     }

@@ -1746,7 +1746,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// declarations of a class, an interface or an alias, in order of first occurrence. Those with
     /// the same name are one type parameter.
     pub fn type_params_of_symbol(&self, sym: Sym) -> List<'p, TypeId> {
-        List::Own(self.local_type_params_of_symbol(sym).into_vec())
+        List::from(self.local_type_params_of_symbol(sym).into_vec())
     }
 
     /// Same, for callers that only read them.
@@ -1873,10 +1873,10 @@ impl<'p, 's> Checker<'p, 's> {
             return List::Permanent(all);
         }
         let others = all.iter().copied();
-        List::Own(
+        List::from(
             others
                 .filter(|&p| !matches!(self.data(p), TypeData::ThisParam(_)))
-                .collect(),
+                .collect::<Vec<_>>(),
         )
     }
 
@@ -1894,7 +1894,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return List::Permanent(self.type_arguments(declared));
             }
         }
-        List::Own(self.local_type_params_of_symbol(sym).into_vec())
+        List::from(self.local_type_params_of_symbol(sym).into_vec())
     }
 
     pub(super) fn type_param_decl(&self, param: TypeId) -> Option<(FileId, &'p TypeParam)> {
@@ -4702,7 +4702,7 @@ impl<'p, 's> Checker<'p, 's> {
                 // It isn't final until the function is checked, so it isn't cached.
                 return match self.takes_context(*file, *func) {
                     Some(owner) if self.is_context_sensitive(*file, owner) => {
-                        List::Own(self.adopted_type_params(sig))
+                        List::from(self.adopted_type_params(sig))
                     }
                     _ => List::default(),
                 };
@@ -4719,7 +4719,7 @@ impl<'p, 's> Checker<'p, 's> {
             let cached = (self.p.sig_type_params).insert_ref(&self.task, sig, params, stored);
             return List::Permanent(cached.1);
         }
-        List::Own(params)
+        List::from(params)
     }
 
     #[inline(never)]
@@ -4861,7 +4861,7 @@ impl<'p, 's> Checker<'p, 's> {
             List::Permanent(params)
                 if (params.iter()).any(|param| param.ty == TypeId::UNRESOLVED) =>
             {
-                List::Own(params.to_vec())
+                List::from(params.to_vec())
             }
             params => params,
         }
@@ -5223,7 +5223,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let cached = (self.p.sig_params).insert_ref(&self.task, sig, params.into(), stored);
                 self.cached_sig_params(sig, cached.1)
             }
-            _ => List::Own(params.to_vec()),
+            _ => List::from(params.to_vec()),
         }
     }
 

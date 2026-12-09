@@ -4410,6 +4410,7 @@ impl<'p, 's> Checker<'p, 's> {
         let List::Own(params) = params else {
             return;
         };
+        let params = std::sync::Arc::make_mut(params);
         if let Some(declared) = self.default_construct_base_sig(sig)
             && let SigData::Decl { file, func, .. } | SigData::Construct { file, func, .. } =
                 *self.types().sig(declared)

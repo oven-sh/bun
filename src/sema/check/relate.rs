@@ -7943,10 +7943,10 @@ impl<'p, 's> Checker<'p, 's> {
                         c.signatures(ty, construct)
                     }
                     [only] => List::One(c.instantiate_sig(*only, m.mapper)),
-                    _ => List::Own(
+                    _ => List::from(
                         sigs.iter()
                             .map(|&s| c.instantiate_sig(s, m.mapper))
-                            .collect(),
+                            .collect::<Vec<_>>(),
                     ),
                 }
             };

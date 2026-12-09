@@ -3033,7 +3033,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return List::Permanent(ordered);
             }
         }
-        List::Own(ordered.into_vec())
+        List::from(ordered.into_vec())
     }
 
     /// Returns the second half of an entry of `candidate_orders`, if the first half is `sigs`.

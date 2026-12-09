@@ -5570,7 +5570,7 @@ const tables: [title: string, config: object | undefined, rows: Row[]][] = [
       [
         "ts",
         "declare const B: any;\ninterface A { a: 1 }\nabstract class A { static k: any; abstract [(" +
-          "B ? 1 : 2, ".repeat(20_000) +
+          Buffer.alloc(20_000 * "B ? 1 : 2, ".length, "B ? 1 : 2, ").toString() +
           "A.k)]: number; }",
         [
           "eslint(no-unused-vars) | Class 'A' is declared but never used. | Consider removing this declaration. | 32+1 'A' is declared here",

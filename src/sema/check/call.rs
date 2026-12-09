@@ -1096,9 +1096,11 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         };
         let (call, c) = match hir[parent].kind {
-            ExprKind::Call(c) if hir[c].callee == e => (parent, c),
+            ExprKind::Call(c) if hir[c].callee == e => (Some(parent), c),
+            // The copy has no types, but what is written there calls the factory, whose parameters may have them.
             ExprKind::Binary { left, right, .. } if left == e => {
-                (right, hir.copied_factory_of(parent)?.call)
+                let copied = hir.copied_factory_of(parent)?;
+                (hir.is_js.then_some(right), copied.call)
             }
             _ => return None,
         };
@@ -1123,12 +1125,13 @@ impl<'p, 's> Checker<'p, 's> {
         Some(self.sig_return(signature))
     }
 
+    /// `call`: the call whose arguments get no contextual type from it.
     fn iife_param_type_from_args(
         &mut self,
         file: FileId,
         func: FnId,
         index: usize,
-        call: ExprId,
+        call: Option<ExprId>,
         args: IdList<ExprId>,
     ) -> Option<TypeId> {
         let hir = self.hir(file);
@@ -1149,9 +1152,11 @@ impl<'p, 's> Checker<'p, 's> {
             Some(&Arg::Expr(a)) => {
                 // `links.resolvedSignature = c.anySignature`: the contextual type of the argument is
                 // what is being computed.
-                self.iife_resolving.push((file, call));
+                self.iife_resolving.extend(call.map(|call| (file, call)));
                 let ty = self.with_flow_loops_visible(|c| c.type_of_expr(file, a));
-                self.iife_resolving.pop();
+                if call.is_some() {
+                    self.iife_resolving.pop();
+                }
                 Some(self.widen_literal(ty))
             }
             Some(&(Arg::Type(ty, ..) | Arg::Spread(ty, ..) | Arg::SpreadElement(ty, ..))) => {
@@ -3028,7 +3033,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return List::Permanent(ordered);
             }
         }
-        List::Own(ordered.into_vec())
+        List::from(ordered.into_vec())
     }
 
     /// Returns the second half of an entry of `candidate_orders`, if the first half is `sigs`.
@@ -3354,10 +3359,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getResolvedSignature` calls it: the callee is checked with `resolvingSignature` in place
     /// and the resolution stack reset. Returns true if the call is deferred.
     pub(super) fn defers_call_of_generic_function(&mut self, file: FileId, e: ExprId) -> bool {
-        let is_in_progress = self
-            .stack
-            .iter()
-            .any(|q| matches!(*q, Query::Call(f, c) if f == file && c == e));
+        let is_in_progress = self.is_in_flight(Query::Call(file, e));
         if !self.enter(Query::Call(file, e)) {
             return false;
         }

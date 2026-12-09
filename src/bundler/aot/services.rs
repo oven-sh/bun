@@ -8,6 +8,7 @@ use bun_aot::load::source_provider::{
     ComponentFile, DataFailure, DeferredLoad, Failed, LoadRequest, Loaded, ModuleName,
     PathsOfProgram, RefusedText, Resolution, ResolveRequest, SourceFile,
 };
+use bun_aot::module_list::ModuleInput;
 use bun_aot::{SourceProvider, WithoutServices};
 use bun_ast::{ASTMemoryAllocator, Loader, Log, Msg, SideEffects};
 use bun_core::ZBox;
@@ -600,6 +601,10 @@ impl BundlerServices {
             .warnings_if_not_embedded
             .dedup_by_key(|kept| key(kept));
         files
+    }
+
+    pub(crate) fn take_inputs_of_pages(&self) -> Vec<ModuleInput> {
+        self.embedded.take_inputs_of_pages()
     }
 
     pub(crate) fn shut_down(self) -> Vec<OutputFile> {

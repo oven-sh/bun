@@ -473,6 +473,7 @@ fn comes_from_package(inputs: &ScanInputs<'_, '_>, e: ExprId, steps_left: usize)
     let passes = Passes {
         awaited_imports: true,
         wrappers: true,
+        variables_assigned_once: false,
     };
     if find_members_below_module(hir, bound, e, &find_constant, &is_package, passes).is_some() {
         return true;
@@ -560,6 +561,7 @@ fn names_function_of(inputs: &ScanInputs<'_, '_>, callee: ExprId, modules: &[&[u
     let passes = Passes {
         awaited_imports: true,
         wrappers: true,
+        variables_assigned_once: false,
     };
     find_members_below_module(hir, bound, callee, &find_constant, &is_module, passes).is_some()
 }

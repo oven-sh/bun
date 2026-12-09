@@ -2669,6 +2669,401 @@ test.concurrent("DONT_CONTEXTIFY: an accessor's `this` is globalThis in every JI
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
 });
 
+describe("variable accesses that reach the global object", () => {
+  // Makes tier-up happen at a fixed iteration instead of whenever the JIT threads finish.
+  const env = { ...bunEnv, BUN_JSC_useConcurrentJIT: "0" };
+
+  async function run(files: Record<string, string>) {
+    using dir = tempDir("vm-global-variable", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "fixture.js"],
+      env,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    const result = JSON.parse(stdout);
+    expect(exitCode).toBe(0);
+    return result;
+  }
+
+  test.concurrent("DONT_CONTEXTIFY: optimized code is compiled against the value of a global", async () => {
+    // Code that caches `x` is compiled with its value, so a store to `x` makes the function compile again.
+    // Code that asks the global object each time is not.
+    const result = await run({
+      "fixture.js": /* js */ `
+        const vm = require("node:vm");
+        const { numberOfDFGCompiles } = require("bun:jsc");
+        const context = vm.createContext(vm.constants.DONT_CONTEXTIFY);
+        vm.runInContext(
+          "globalThis.x = 1;" +
+            "function read() { return x; }" +
+            "function hot() { var sum = 0; for (var i = 0; i < 4000; i++) sum += read(); return sum; }",
+          context,
+        );
+        const read = vm.runInContext("read", context);
+        const before = vm.runInContext("hot()", context);
+        const compiles = numberOfDFGCompiles(read);
+        context.x = 2;
+        const after = vm.runInContext("hot()", context);
+        console.log(JSON.stringify({ before, after, compiledAgain: numberOfDFGCompiles(read) > compiles }));
+      `,
+    });
+    expect(result).toEqual({ before: 4000, after: 8000, compiledAgain: true });
+  });
+
+  // Every expected value is what Node.js returns.
+  test.concurrent("optimized code sees each later change of the global object", async () => {
+    const result = await run({
+      "functions.js": /* js */ `
+        function read() { return x; }
+        function kind() { return typeof x; }
+        function write(value) { x = value; }
+        function hot() { var result; for (var i = 0; i < 4000; i++) result = read(); kind(); return result; }
+      `,
+      "fixture.js": /* js */ `
+        const vm = require("node:vm");
+        const functions = require("node:fs").readFileSync("functions.js", "utf8");
+        const attempt = fn => {
+          try {
+            return fn();
+          } catch (e) {
+            return e.name;
+          }
+        };
+        const out = {};
+        for (const [name, make] of [
+          ["DONT_CONTEXTIFY", () => vm.createContext(vm.constants.DONT_CONTEXTIFY)],
+          ["contextified", () => vm.createContext({})],
+        ]) {
+          const results = (out[name] = {});
+          {
+            const context = make();
+            const global = vm.runInContext("this", context);
+            const hot = () => attempt(() => vm.runInContext("hot()", context));
+            vm.runInContext("globalThis.x = 1;" + functions, context);
+            results["a store from outside"] = [hot(), ((context.x = 2), hot())];
+            if (name === "DONT_CONTEXTIFY") {
+              Object.defineProperty(global, "x", {
+                get() {
+                  "use strict";
+                  return this === global ? "getter of globalThis" : "getter of " + typeof this;
+                },
+                configurable: true,
+              });
+              results["the value becomes an accessor"] = hot();
+            }
+            delete global.x;
+            if (global !== context) delete context.x;
+            results["delete"] = [hot(), vm.runInContext("kind()", context)];
+            Object.setPrototypeOf(global, { x: "inherited" });
+            results["the prototype gets the name"] = hot();
+            Object.setPrototypeOf(global, Object.create(new Proxy({ x: "behind a Proxy" }, {})));
+            results["a Proxy goes under the prototype"] = hot();
+            if (name === "DONT_CONTEXTIFY") {
+              vm.runInContext("let x = 'lexical';", context);
+              results["a later script declares it with let"] = hot();
+            }
+          }
+          {
+            const context = make();
+            vm.runInContext(
+              "function read() { return Array; }" +
+                "function hot() { var result; for (var i = 0; i < 4000; i++) result = read(); return result; }",
+              context,
+            );
+            const builtin = vm.runInContext("hot()", context);
+            context.Array = 5;
+            const replaced = vm.runInContext("hot()", context);
+            delete context.Array;
+            const deleted = attempt(() => vm.runInContext("hot()", context));
+            results["a built-in is replaced, then deleted"] = [
+              typeof builtin,
+              replaced,
+              deleted === builtin ? "the built-in" : deleted,
+            ];
+          }
+          {
+            const context = make();
+            vm.runInContext("globalThis.x = 1;" + functions, context);
+            vm.runInContext("hot()", context);
+            vm.runInContext("write(7)", context);
+            results["a store from inside"] = [vm.runInContext("hot()", context), context.x];
+            vm.runInContext("var x = 9", context);
+            results["a later script declares it with var"] = [vm.runInContext("hot()", context), context.x];
+          }
+          {
+            const script = new vm.Script(
+              "(function () { var result; for (var i = 0; i < 4000; i++) result = who; return result; })()",
+            );
+            const [a, b] = [make(), make()];
+            a.who = "a";
+            b.who = "b";
+            results["one Script in two contexts"] = [script.runInContext(a), script.runInContext(b), script.runInContext(a)];
+          }
+        }
+        console.log(JSON.stringify(out));
+      `,
+    });
+    const both = {
+      "a store from outside": [1, 2],
+      "delete": ["ReferenceError", "undefined"],
+      "the prototype gets the name": "inherited",
+      "a Proxy goes under the prototype": "behind a Proxy",
+      "a store from inside": [7, 7],
+      "a later script declares it with var": [9, 9],
+      "one Script in two contexts": ["a", "b", "a"],
+    };
+    expect(result).toEqual({
+      DONT_CONTEXTIFY: {
+        ...both,
+        "the value becomes an accessor": "getter of globalThis",
+        "a later script declares it with let": "lexical",
+        "a built-in is replaced, then deleted": ["function", 5, "ReferenceError"],
+      },
+      contextified: {
+        ...both,
+        "a built-in is replaced, then deleted": ["function", 5, "the built-in"],
+      },
+    });
+  });
+
+  // A script that is only `var x = <JSON>` declares x without a new Structure for the global object.
+  // Every expected value is what Node.js returns.
+  test.concurrent(
+    "DONT_CONTEXTIFY: optimized code sees a name that a script of only `var x = <JSON>` declares",
+    async () => {
+      const result = await run({
+        "fixture.js": /* js */ `
+        const vm = require("node:vm");
+        const states = {
+          "absent": "",
+          "deleted": "globalThis.x = 0; delete globalThis.x;",
+          "inherited value": "Object.prototype.x = 'inherited';",
+          "inherited accessor":
+            "globalThis.setterCalls = 0;" +
+            "Object.defineProperty(Object.prototype, 'x', {" +
+            "  get() { return 'getter'; }, set(value) { globalThis.setterCalls++; }, configurable: true," +
+            "});",
+        };
+        const accesses = {
+          "x": "try { return x; } catch (error) { return error.name; }",
+          "typeof x": "return typeof x;",
+          "globalThis.x": "return globalThis.x;",
+          "this.x": "return this.x;",
+          "x = 7": "var calls = globalThis.setterCalls; x = 7; return globalThis.setterCalls === calls ? 'stored' : 'setter';",
+        };
+        const show = value => (typeof value === "object" ? JSON.stringify(value) : String(value));
+        const out = {};
+        for (const state in states) {
+          out[state] = {};
+          for (const access in accesses) {
+            const context = vm.createContext(vm.constants.DONT_CONTEXTIFY);
+            // The function is held and called from here: one more script in the context would hide a stale cache.
+            const warm = vm.runInContext(
+              states[state] +
+                "function access() {" + accesses[access] + "}" +
+                "(function (n) { var result; for (var i = 0; i < n; i++) result = access.call(globalThis); return result; })",
+              context,
+            );
+            const before = show(warm(2000));
+            vm.runInContext('var x = {"a": 1}', context);
+            out[state][access] = [before, show(warm(1))];
+          }
+        }
+        console.log(JSON.stringify(out));
+      `,
+      });
+      const declared = '{"a":1}';
+      const rows = (name: string, typeOf: string, byProperty: string, store: string) => ({
+        "x": [name, declared],
+        "typeof x": [typeOf, "object"],
+        "globalThis.x": [byProperty, declared],
+        "this.x": [byProperty, declared],
+        "x = 7": [store, "stored"],
+      });
+      const states = {
+        "absent": rows("ReferenceError", "undefined", "undefined", "stored"),
+        "deleted": rows("ReferenceError", "undefined", "undefined", "stored"),
+        "inherited value": rows("inherited", "string", "inherited", "stored"),
+        "inherited accessor": rows("getter", "string", "getter", "setter"),
+      };
+      expect(result).toEqual(states);
+    },
+  );
+
+  // Counts the accesses whose receiver is not globalThis. Every count is 0 in Node.js.
+  test.concurrent("DONT_CONTEXTIFY: each accessor and Proxy trap gets globalThis as the receiver", async () => {
+    const result = await run({
+      "in-context.js": /* js */ `
+        var wrong = {};
+        var count = (name, receiver) => {
+          wrong[name] ??= 0;
+          if (receiver !== globalThis) wrong[name]++;
+        };
+        var accessor = name => ({
+          get() { "use strict"; count(name + " get", this); return 1; },
+          set(value) { "use strict"; count(name + " set", this); },
+          configurable: true,
+        });
+        Object.defineProperty(globalThis, "own", accessor("own"));
+        Object.defineProperty(globalThis, "nativeGetter", {
+          get: Object.getOwnPropertyDescriptor(Object.prototype, "__proto__").get,
+          configurable: true,
+        });
+        Object.defineProperty(globalThis, "returnsReceiver", {
+          get: Object.getOwnPropertyDescriptor(Array, Symbol.species).get,
+          configurable: true,
+        });
+        Object.setPrototypeOf(
+          globalThis,
+          new Proxy(Object.create(Object.prototype, { inherited: accessor("inherited") }), {
+            get(target, key, receiver) {
+              if (key !== "trapped") return Reflect.get(target, key, receiver);
+              count("Proxy get", receiver);
+              return 1;
+            },
+            set(target, key, value, receiver) {
+              if (key !== "trapped") return Reflect.set(target, key, value, receiver);
+              count("Proxy set", receiver);
+              return true;
+            },
+            has(target, key) { return key === "trapped" || Reflect.has(target, key); },
+          }),
+        );
+        function sloppy(i) {
+          own + inherited + trapped;
+          own = inherited = trapped = i;
+          count("native getter", nativeGetter === Object.getPrototypeOf(globalThis) ? globalThis : nativeGetter);
+          count("getter that returns its receiver", returnsReceiver);
+          with ({}) { own; own = i; }
+        }
+        function strict(i) {
+          "use strict";
+          own + inherited + trapped;
+          own = inherited = trapped = i;
+        }
+        // Called as a variable the method has no this value, and its super.own hands that on.
+        var home = { __proto__: globalThis, fromSuper() { "use strict"; return super.own; } };
+        var fromSuper = home.fromSuper;
+        var expected = globalThis;
+        Object.defineProperty(globalThis, "own", {
+          get() {
+            "use strict";
+            if (expected) count("own get", this);
+            else count("own get from super", this === undefined ? globalThis : null);
+            return 1;
+          },
+          set(value) { "use strict"; count("own set", this); },
+          configurable: true,
+        });
+        for (var i = 0; i < 3000; i++) {
+          sloppy(i);
+          strict(i);
+        }
+        expected = undefined;
+        for (var i = 0; i < 3000; i++) fromSuper();
+        wrong;
+      `,
+      "fixture.js": /* js */ `
+        const vm = require("node:vm");
+        const context = vm.createContext(vm.constants.DONT_CONTEXTIFY);
+        const wrong = vm.runInContext(require("node:fs").readFileSync("in-context.js", "utf8"), context);
+        // A program that is one assignment of JSON takes a path of its own in JavaScriptCore.
+        vm.runInContext('own = {"a": 1}', context);
+        vm.runInContext('trapped = {"a": 1}', context);
+
+        // The getter of Crypto.prototype.subtle is native code that throws unless its receiver is crypto.
+        const second = vm.createContext(vm.constants.DONT_CONTEXTIFY);
+        second.cryptoPrototype = Object.getPrototypeOf(crypto);
+        const brandCheck = vm.runInContext(
+          "Object.setPrototypeOf(globalThis, cryptoPrototype);" +
+            "var seen = new Set();" +
+            "function read() { try { subtle; return 'no error'; } catch (error) { return error.code; } }" +
+            "function store(i) { subtle = i; }" +
+            "for (var i = 0; i < 3000; i++) { seen.add(read()); store(i); }" +
+            "[...seen].join()",
+          second,
+        );
+        console.log(JSON.stringify({ wrong, brandCheck }));
+      `,
+    });
+    expect(result).toEqual({
+      wrong: {
+        "own get": 0,
+        "own get from super": 0,
+        "own set": 0,
+        "inherited get": 0,
+        "inherited set": 0,
+        "Proxy get": 0,
+        "Proxy set": 0,
+        "native getter": 0,
+        "getter that returns its receiver": 0,
+      },
+      brandCheck: "ERR_INVALID_THIS",
+    });
+  });
+
+  // Counts the accesses whose receiver is not globalThis. Every count is 0 in Node.js.
+  test.concurrent("main realm, Worker, ShadowRealm: an accessor gets globalThis as the receiver", async () => {
+    const result = await run({
+      "in-realm.js": /* js */ `
+        var wrong = 0;
+        var accessor = {
+          get() { "use strict"; if (this !== globalThis) wrong++; return 1; },
+          set(value) { "use strict"; if (this !== globalThis) wrong++; },
+          configurable: true,
+        };
+        Object.defineProperty(globalThis, "own", accessor);
+        Object.defineProperty(Object.prototype, "inherited", accessor);
+        Object.defineProperty(globalThis, "returnsReceiver", {
+          get: Object.getOwnPropertyDescriptor(Array, Symbol.species).get,
+          configurable: true,
+        });
+        function sloppy(i) {
+          own + inherited;
+          own = inherited = i;
+          if (returnsReceiver !== globalThis) wrong++;
+        }
+        function strict(i) {
+          "use strict";
+          own + inherited;
+          own = inherited = i;
+        }
+        for (var i = 0; i < 3000; i++) {
+          sloppy(i);
+          strict(i);
+        }
+        delete Object.prototype.inherited;
+        // Called as a variable the method has no this value, and its super.own hands that on.
+        Object.defineProperty(globalThis, "own", {
+          get() { "use strict"; if (this !== undefined) wrong++; return 1; },
+          configurable: true,
+        });
+        var home = { __proto__: globalThis, fromSuper() { "use strict"; return super.own; } };
+        var fromSuper = home.fromSuper;
+        for (var i = 0; i < 3000; i++) fromSuper();
+        wrong;
+      `,
+      "worker.js": /* js */ `
+        const inRealm = require("node:fs").readFileSync("in-realm.js", "utf8");
+        require("node:worker_threads").parentPort.postMessage((0, eval)(inRealm));
+      `,
+      "fixture.js": /* js */ `
+        const inRealm = require("node:fs").readFileSync("in-realm.js", "utf8");
+        const worker = new (require("node:worker_threads").Worker)("./worker.js");
+        worker.once("message", fromWorker => {
+          const main = (0, eval)(inRealm);
+          console.log(JSON.stringify({ main, worker: fromWorker, shadowRealm: new ShadowRealm().evaluate(inRealm) }));
+        });
+      `,
+    });
+    expect(result).toEqual({ main: 0, worker: 0, shadowRealm: 0 });
+  });
+});
+
 // As a context, the global would be its own contextified object and every lookup would overflow the stack.
 test.concurrent("the globalThis of a contextified context is not itself a context", async () => {
   await using proc = Bun.spawn({

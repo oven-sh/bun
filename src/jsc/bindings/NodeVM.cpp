@@ -937,7 +937,7 @@ template<typename, JSC::SubspaceAccess mode> JSC::GCClient::IsoSubspace* NodeVMG
 NodeVMGlobalObject* NodeVMGlobalObject::create(JSC::VM& vm, NodeVMContextOptions options, JSValue importer, JSObject* contextifiedObject)
 {
     // A Structure points at its realm, so sharing one across contexts would keep the last context alive.
-    auto* structure = createStructure(vm);
+    auto* structure = createStructure(vm, !!contextifiedObject);
     auto* cell = new (NotNull, JSC::allocateCell<NodeVMGlobalObject>(vm)) NodeVMGlobalObject(vm, structure, options, importer);
     cell->finishCreation(vm);
     // Must be set after finishCreation(), which reads and deletes the bare global's properties.
@@ -946,10 +946,14 @@ NodeVMGlobalObject* NodeVMGlobalObject::create(JSC::VM& vm, NodeVMContextOptions
     return cell;
 }
 
-Structure* NodeVMGlobalObject::createStructure(JSC::VM& vm)
+Structure* NodeVMGlobalObject::createStructure(JSC::VM& vm, bool hasContextifiedObject)
 {
     // ~IsImmutablePrototypeExoticObject is necessary for JSDOM to work (it relies on __proto__ = on the GlobalObject).
-    return JSC::Structure::create(vm, nullptr, jsNull(), JSC::TypeInfo(JSC::GlobalObjectType, StructureFlags & ~IsImmutablePrototypeExoticObject), info());
+    unsigned flags = StructureFlags & ~IsImmutablePrototypeExoticObject;
+    // Without a contextified object the hooks only call Base, so JSC can cache accesses as it does for any global object.
+    if (!hasContextifiedObject)
+        flags &= ~JSC::ProhibitsPropertyCaching;
+    return JSC::Structure::create(vm, nullptr, jsNull(), JSC::TypeInfo(JSC::GlobalObjectType, flags), info());
 }
 
 void unsafeEvalNoop(JSGlobalObject*, const WTF::String&) {}
@@ -1158,10 +1162,6 @@ bool NodeVMGlobalObject::put(JSCell* cell, JSGlobalObject* globalObject, Propert
 {
     auto* thisObject = uncheckedDowncast<NodeVMGlobalObject>(cell);
 
-    // JSC passes the scope as the receiver when storing to a bare identifier. Setters and Proxy traps must see globalThis.
-    if (slot.thisValue() == thisObject)
-        slot.setThisValue(thisObject->globalThis());
-
     if (!thisObject->m_sandbox) {
         return Base::put(cell, globalObject, propertyName, value, slot);
     }
@@ -1271,9 +1271,6 @@ bool NodeVMGlobalObject::getOwnPropertySlot(JSObject* cell, JSGlobalObject* glob
 
     auto* thisObject = uncheckedDowncast<NodeVMGlobalObject>(cell);
 
-    // As in put(), getters and Proxy traps must see globalThis as the receiver, not the scope.
-    JSValue thisValue = slot.thisValue() == thisObject ? thisObject->globalThis() : slot.thisValue();
-
     if (JSObject* contextifiedObject = thisObject->contextifiedObject()) {
         if (slot.internalMethodType() == JSC::PropertySlot::InternalMethodType::Get) {
             PropertySlot contextifiedSlot(contextifiedObject, PropertySlot::InternalMethodType::Get);
@@ -1300,14 +1297,15 @@ bool NodeVMGlobalObject::getOwnPropertySlot(JSObject* cell, JSGlobalObject* glob
             // matching Node's contextify Query/Descriptor callbacks.
             if (!isSafeToForwardToContextifiedObject(globalObject, scope)) [[unlikely]]
                 return false;
+            JSValue thisValue = slot.thisValue();
             slot.setThisValue(contextifiedObject);
             bool result = contextifiedObject->methodTable()->getOwnPropertySlot(contextifiedObject, globalObject, propertyName, slot);
             RETURN_IF_EXCEPTION(scope, false);
             if (result) return true;
+            slot.setThisValue(thisValue);
         }
     }
 
-    slot.setThisValue(thisValue);
     RELEASE_AND_RETURN(scope, Base::getOwnPropertySlot(cell, globalObject, propertyName, slot));
 }
 

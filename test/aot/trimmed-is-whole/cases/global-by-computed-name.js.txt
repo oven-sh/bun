@@ -104,7 +104,6 @@ for (const name of names) show(self.call(undefined)[name]);
 //@ ext cjs
 setTimeout(function () { console.log(typeof this, this === globalThis); }, 1);
 //// getter-this
-//@ exit 1
 Object.defineProperty(globalThis, "me", { get() { return this; }, configurable: true });
 for (const name of names) show(me[name]);
 //// method-on-global

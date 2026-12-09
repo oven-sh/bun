@@ -253,8 +253,8 @@ impl ModuleGraph {
     }
 
     /// The places in `requests` of those whose target is the file `target` or its facade.
-    pub fn request_places(&self, file: FileId, target: FileId) -> impl Iterator<Item = u32> {
-        let row = self.row(file);
+    pub fn request_places(&self, importer: FileId, target: FileId) -> impl Iterator<Item = u32> {
+        let row = self.row(importer);
         let by_target = row.requests_by_target.get_or_init(|| {
             let requests = (0..).zip(&row.requests);
             let mut by_target: Vec<(FileId, u32)> = requests

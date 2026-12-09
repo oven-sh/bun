@@ -377,6 +377,14 @@ const outOfSight: Record<string, Form> = {
   promiseWithOwnThenGivenBack: {
     statements: `const promise: any = Promise.resolve(); promise.then = async (load: any) => show((await load()).USED()); const same = Promise.resolve(promise); await same.then(() => import(MODULE));`,
   },
+  // Both modules export the function, and only the object of the first one goes out of sight.
+  handedOnByOtherModule: {
+    files: {
+      "handedOnByOtherModule.ts": moduleNamed("handedOnByOtherModule", "wrapped"),
+      "handedOnByOtherModuleBetween.ts": `export { USED } from MODULE;`,
+    },
+    statements: `const names = await import(MODULE); show(Object.keys(names).length, names.USED(), (await import("./handedOnByOtherModuleBetween")).USED());`,
+  },
   exportedOn: {
     files: { "exportedOnBetween.ts": `export const names = await import(MODULE);` },
     statements: `const { names } = await import("./exportedOnBetween"); show(Object.keys(names).length);`,

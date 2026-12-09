@@ -7,6 +7,7 @@ mod object_types;
 mod own_fields;
 mod reached;
 
+use bun_sort::SortByNumber;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -245,7 +246,7 @@ impl FileLowering<'_, '_, '_, '_> {
             return found;
         }
         let mut edges = self.fragment.supertype_edges().to_vec();
-        edges.sort_unstable();
+        edges.sort_numbers();
         let mut pending: Vec<LayoutId> = found.iter().copied().collect();
         while let Some(layout) = pending.pop() {
             let first = edges.partition_point(|edge| edge.0 < layout);

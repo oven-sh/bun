@@ -6,6 +6,7 @@ use crate::hir::{
     is_nested_namespace, is_parenthesized, modifier_text, parameter_properties, start_of,
 };
 use crate::session::Arena;
+use bun_sort::SortByNumber;
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 
@@ -203,7 +204,7 @@ pub fn keep_only_comments_beside_types_and<'s>(
             passed.push(index as u32);
         }
     }
-    passed.sort_unstable();
+    passed.sort_numbers();
     passed.dedup();
     let kept: Vec<Comment> = (passed.iter())
         .map(|&index| file.comments[index as usize])
@@ -224,7 +225,7 @@ pub fn find_type_ranges_beside_what_is_laid(
     if !file.is_js {
         finder.run();
     }
-    finder.found.sort_unstable();
+    finder.found.sort_numbers();
     lay(&finder.found, &mut replaced);
     finder.leave_what_stands_in(&mut replaced);
     replaced.append(&mut finder.replaced);
@@ -232,7 +233,7 @@ pub fn find_type_ranges_beside_what_is_laid(
         finder.add(part.start + part.text.len() as u32, part.end);
     }
     let mut found = finder.found;
-    found.sort_unstable();
+    found.sort_numbers();
     let mut removed: Vec<(u32, u32)> = Vec::with_capacity(found.len());
     for (start, end) in found {
         match removed.last_mut() {
@@ -241,7 +242,7 @@ pub fn find_type_ranges_beside_what_is_laid(
         }
     }
     let mut ends_of_statements = finder.ends_of_statements;
-    ends_of_statements.sort_unstable();
+    ends_of_statements.sort_numbers();
     let mut last_written = None;
     for at in ends_of_statements {
         let next = removed.partition_point(|range| range.1 <= at);
@@ -266,7 +267,7 @@ pub fn find_type_ranges_beside_what_is_laid(
         !part.text.is_empty() && removed.get(next).is_none_or(|range| end <= range.0)
     };
     let mut replaced: Vec<ReplacedText> = replaced.into_iter().filter(is_kept).collect();
-    replaced.sort_unstable_by_key(|part| (part.start, part.end));
+    replaced.sort_by_number(|part| (part.start, part.end));
     replaced.dedup_by_key(|part| (part.start, part.end));
     let added = replaced.iter().filter_map(|part| {
         let added = (part.text.len() as u32).checked_sub(part.end - part.start)?;
@@ -276,7 +277,7 @@ pub fn find_type_ranges_beside_what_is_laid(
         .map(|&(start, end)| (start, end, 0))
         .chain(added)
         .collect();
-    ranges.sort_unstable_by_key(|&(start, end, _)| (start, end));
+    ranges.sort_by_number(|&(start, end, _)| (start, end));
     let mut removed_before = 0;
     let ranges = ranges.into_iter().map(|(start, end, added)| {
         let range = TypeRange {
@@ -415,7 +416,7 @@ impl<'a, 's> Finder<'a, 's> {
         if replaced.is_empty() {
             return;
         }
-        replaced.sort_unstable_by_key(|part| {
+        replaced.sort_by_number(|part| {
             let is_written_over = part.start < part.end;
             (part.start, is_written_over, Reverse(part.end))
         });

@@ -3,6 +3,7 @@ use crate::cli::script_or_command::{
     read_package_json,
 };
 use bun_paths::{Path, from_portable};
+use bun_sort::SharedSort;
 use bun_sys::converted_spelling;
 
 const INDEX_FILES: [&[u8]; 4] = [b"index.ts", b"index.tsx", b"index.mts", b"index.js"];
@@ -361,7 +362,7 @@ fn installed_packages(node_modules: &[u8]) -> Vec<Vec<u8>> {
             Some(_) => packages.push(name),
         }
     }
-    packages.sort_unstable();
+    packages.shared_sort();
     packages
 }
 

@@ -1020,7 +1020,7 @@ fn print_enhanced_audit_report(
     }
     let total = vulnerabilities.len() as u32;
 
-    index_sort::sort_vec_by(&mut vulnerabilities, |a, b| {
+    index_sort::sort_slice_by(&mut vulnerabilities, |a, b| {
         strings::order(&a.package_name, &b.package_name)
     });
 

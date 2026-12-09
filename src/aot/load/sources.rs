@@ -25,7 +25,7 @@ use crate::builtins::{Resolved, ResolvedBuiltins, RuntimeFunction, RuntimeModule
 use crate::diagnostics::{FileDiagnostic, LoadMessages};
 use crate::load::contents::FileContents;
 use crate::load::contents::load_names::NamedModule;
-use crate::load::module_paths::compute_display_path;
+use crate::load::module_paths::{compute_display_path, with_separators_of_host};
 #[cfg(test)]
 use crate::load::project::ProjectId;
 use crate::lower;
@@ -393,6 +393,7 @@ impl Sources {
         let (true, Some(root)) = (self.hides_source_paths, &self.root_of_executable) else {
             return;
         };
+        let root = with_separators_of_host(root, root.starts_with(b"B:/"));
         let path_of = |file: FileId| files.module(file).path.text;
         // Their `__filename` is their path in the executable. Data is loaded by either path, and `fs` reads it by the one on the disk alone.
         let mut loaded_as_code = FxHashSet::default();
@@ -415,7 +416,7 @@ impl Sources {
             let is_module = has_ending && (is_code(loader) || loader == Loader::Json);
             !is_module
                 && !loaded_as_code.contains(path_of(file))
-                && !bun_paths::to_portable(&entry.public_path).starts_with(root)
+                && !entry.public_path.starts_with(&root)
                 && !may_be_embedded(&entry.diagnostic_path)
                 && !self.entry_points.iter().any(|it| it.file == file)
         });

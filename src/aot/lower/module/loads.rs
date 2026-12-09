@@ -34,6 +34,7 @@ use crate::load::contents::load_names::{
     PathAlone, modules_named_in, resolve_loads_through_imported_loaders,
 };
 use crate::load::loader_aliases::{LoaderAlias, resolve_loader_alias};
+use crate::load::module_paths::with_separators_of_host;
 use crate::load::sources::parsed_source;
 use crate::lower::call::{self, Arguments, Callee};
 use crate::lower::context::CreatedRequire;
@@ -2871,6 +2872,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
         if !is_url && self.file.is_path_of_file_left_on_disk(name, module) {
             let path = bun_paths::Path::resolve(&[self.file.queries.atom_bytes(name)]);
+            let platform = self.file.inputs.options.platform;
+            let is_windows = platform.contains(Platforms::WINDOWS);
+            let path = with_separators_of_host(&bun_paths::to_portable(&path), is_windows);
             return self.emit_text(&path);
         }
         self.emit_path_in_program(name, given, module, is_url)

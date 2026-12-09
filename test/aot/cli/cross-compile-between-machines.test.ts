@@ -4,7 +4,7 @@
 //
 // By hand: put the bun-<platform>.zip of one build into a folder, name it in BUN_TEST_CROSS_COMPILE_FOLDER, and set what those steps set.
 import { expect } from "bun:test";
-import { chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { appendFileSync, chmodSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { bunEnv, tempDir, tempDirWithBunTypes } from "harness";
 import { dirname, join, resolve } from "path";
 import { canTrim } from "../../bundler/compile-trim-features";
@@ -63,6 +63,19 @@ const exe = (name: string, target: string) => name + (isWindows(target) ? ".exe"
 const hostsThatBuildLikeThisOne = hosts.filter(host => isWindows(host) === isWindows(self));
 const nameOf = (what: string, host: string, target: string) => `cross-compiled-${what}-by-${host}-for-${target}.gz`;
 
+/** The package gets another name if the answer isn't the path as it is written, with the separators of the target. */
+function resolveFileLeftOnDisk(project: string) {
+  const path = join(project, "shared", "left-on-disk.txt");
+  writeFileSync(path, "");
+  const written = JSON.stringify(path.replace(/^[a-z]:/i, "").replaceAll("\\", "/"));
+  appendFileSync(
+    join(project, "app", "node_modules", "tool", "lib", "plugin.cjs"),
+    `const answer = require.resolve(${written});
+if (answer !== ${written}.replaceAll("/", require("node:path").sep)) exports.name = answer;
+`,
+  );
+}
+
 describe(`on ${self}`, () => {
   if (!phase) return void test.skip("the steps cross-compile-build and cross-compile-check run this file", () => {});
 
@@ -118,6 +131,7 @@ describe(`on ${self}`, () => {
       await sendPrograms(target, await compilePrograms(target));
       using dir = tempDirWithBunTypes("cross-compile-project", project);
       using toObfuscate = tempDirWithBunTypes("cross-compile-obfuscated", projectToObfuscate);
+      resolveFileLeftOnDisk(String(toObfuscate));
       const sendExecutable = async (what: string, cwd: string, ...args: string[]) =>
         send(what, target, Bun.gzipSync(await compile(target, cwd, what, ...args, ...trim), { level: 1 }));
       await sendExecutable("project", join(String(dir), "app"), ...entryPoints);

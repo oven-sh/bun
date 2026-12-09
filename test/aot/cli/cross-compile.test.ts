@@ -241,6 +241,24 @@ describe.skipIf(!without("hardened build")).concurrent("--target", () => {
     }).toEqual({ dirname: true, pathOfAnotherSystem: false, folderOfBuild: false });
   });
 
+  test.skipIf(isWindows)("require.resolve() of an absolute path answers for Windows with --obfuscate", async () => {
+    using dir = tempDir("cross-compile-resolve", { "outside.txt": "", "app/inside.txt": "" });
+    const folder = realpathSync(String(dir));
+    const [outside, inside] = [join(folder, "outside.txt"), join(folder, "app", "inside.txt")];
+    writeFileSync(
+      join(folder, "app", "main.cjs"),
+      [outside, inside].map(path => `console.log(require.resolve(${JSON.stringify(path)}));\n`).join(""),
+    );
+    writeExecutableOfWindows(recordAt(findEngine()), join(folder, "template.exe"));
+    const flags = [`--target=bun-windows-${process.arch}`, "--compile-executable-path=../template.exe"];
+    built(await compile(join(folder, "app"), "main.cjs", ...flags, buildFlags.obfuscate, "--outfile=../out.exe"));
+    const strings = (await readStoredStrings(join(folder, "out.exe"))).split("\0");
+    expect(strings.filter(text => text.endsWith("\\inside.txt") || text.endsWith("outside.txt")).sort()).toEqual([
+      String.raw`B:\~BUN\root\inside.txt`,
+      outside.replaceAll("/", "\\"),
+    ]);
+  });
+
   if (whyNoTestaot) return void skipOrFail(whyNoTestaot);
 
   test("one process builds for both processors at once, as a process for each does", async () => {

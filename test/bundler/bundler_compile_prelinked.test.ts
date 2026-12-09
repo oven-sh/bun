@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { bunEnv, isASAN, isCI, isDebug, isWindows, tempDir } from "harness";
+import { bunEnv, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { BundlerTestInput, BundlerTestRunOptions, itBundled as itBundledBase } from "./expectBundled";
+import { BundlerTestInput, BundlerTestRunOptions, caseTimeout, itBundled as itBundledBase } from "./expectBundled";
 
 // `bun build --compile --bytecode --format=esm` embeds a pre-resolved module graph that JSC's loader consumes instead
 // of resolving every import by name at startup. These cases pin ES module linking semantics (cycles, live bindings,
@@ -1323,8 +1323,7 @@ describe.concurrent("bundler", () => {
           });
         }
       },
-      // What itBundled gives its compile cases: a debug build takes seconds to link an executable.
-      isCI ? undefined : isDebug ? Infinity : 30_000,
+      caseTimeout(30_000),
     );
   }
 

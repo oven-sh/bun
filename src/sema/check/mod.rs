@@ -254,12 +254,15 @@ impl ContextChecks {
     }
 
     fn find(&self, file: FileId, func: FnId) -> Option<&ContextCheck> {
+        Some(&self.checks[self.position(file, func)?])
+    }
+
+    fn position(&self, file: FileId, func: FnId) -> Option<usize> {
         let function = (file, func);
         if self.positions.is_empty() {
-            return self.checks.iter().rfind(|it| it.function == function);
+            return self.checks.iter().rposition(|it| it.function == function);
         }
-        let position = *self.positions.get(&function)?;
-        Some(&self.checks[position])
+        self.positions.get(&function).copied()
     }
 
     fn contains(&self, file: FileId, func: FnId) -> bool {
@@ -1091,7 +1094,7 @@ impl<'s> Program<'s> {
             rechecked_exprs: Default::default(),
             rechecked_members: Default::default(),
             spare_rechecked: Vec::new(),
-            inference_contexts: Vec::new(),
+            inference_contexts: InferenceContexts::default(),
             instantiation_depth: 0,
             outermost_comparison: None,
             instantiation_count: 0,
@@ -1367,6 +1370,7 @@ impl<'s> Program<'s> {
             fully_marked: FullyMarked::default(),
             resolutions_marked_circular: Default::default(),
             frames_with_result: Default::default(),
+            no_type_resolution: Default::default(),
             signatures_resolved_within: Default::default(),
             signature_resolved_in_callee: None,
             signatures_assigned_within: Default::default(),
@@ -1722,6 +1726,87 @@ struct InferenceContextInfo {
     /// `None` for `pushInferenceContext(node, nil)`. Boxed because it's moved back and forth
     /// between here and the code that works on it.
     context: Option<Box<infer::Inference>>,
+}
+
+/// `inferenceContextInfos`
+#[derive(Default)]
+struct InferenceContexts {
+    infos: Vec<InferenceContextInfo>,
+    /// Indexes into `infos` from `SEARCHED_ONE_BY_ONE` on, lowest first.
+    higher: FxHashMap<(FileId, ExprId), smallvec::SmallVec<[u32; 1]>>,
+}
+
+impl InferenceContexts {
+    const SEARCHED_ONE_BY_ONE: usize = 64;
+
+    #[inline]
+    fn push(&mut self, info: InferenceContextInfo) {
+        if self.infos.len() >= Self::SEARCHED_ONE_BY_ONE {
+            self.note_place_of(info.file, info.node);
+        }
+        self.infos.push(info);
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<InferenceContextInfo> {
+        let info = self.infos.pop()?;
+        if self.infos.len() >= Self::SEARCHED_ONE_BY_ONE {
+            self.forget_highest_place_of(info.file, info.node);
+        }
+        Some(info)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn note_place_of(&mut self, file: FileId, node: ExprId) {
+        let places = self.higher.entry((file, node)).or_default();
+        places.push(self.infos.len() as u32);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn forget_highest_place_of(&mut self, file: FileId, node: ExprId) {
+        if let Some(places) = self.higher.get_mut(&(file, node)) {
+            places.pop();
+            if places.is_empty() {
+                self.higher.remove(&(file, node));
+            }
+        }
+    }
+
+    /// True if a search of `infos` would take long.
+    #[inline]
+    fn are_many(&self) -> bool {
+        self.infos.len() > Self::SEARCHED_ONE_BY_ONE
+    }
+
+    /// Returns the highest index of `node` among those from `SEARCHED_ONE_BY_ONE` on.
+    fn highest_place_of(&self, file: FileId, node: ExprId) -> Option<usize> {
+        let places = self.higher.get(&(file, node))?;
+        Some(*places.last()? as usize)
+    }
+
+    /// Returns the lowest index of `node`.
+    fn lowest_place_of(&self, file: FileId, node: ExprId) -> Option<usize> {
+        let mut lower = self.infos.iter().take(Self::SEARCHED_ONE_BY_ONE);
+        let found = lower.position(|it| it.file == file && it.node == node);
+        found.or_else(|| Some(*self.higher.get(&(file, node))?.first()? as usize))
+    }
+}
+
+impl std::ops::Deref for InferenceContexts {
+    type Target = [InferenceContextInfo];
+    #[inline]
+    fn deref(&self) -> &[InferenceContextInfo] {
+        &self.infos
+    }
+}
+
+impl std::ops::DerefMut for InferenceContexts {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [InferenceContextInfo] {
+        &mut self.infos
+    }
 }
 
 /// The result of an `enter` call.
@@ -2940,7 +3025,7 @@ pub struct Checker<'p, 's> {
     /// Empty maps that `set_rechecked_aside` reuses.
     spare_rechecked: Vec<Rechecked>,
     /// `inferenceContextInfos`
-    inference_contexts: Vec<InferenceContextInfo>,
+    inference_contexts: InferenceContexts,
     recent_walks_outwards: std::cell::RefCell<instantiate::Recent>,
     recent_context_sensitive_literals: std::cell::RefCell<instantiate::Recent>,
     context_sensitivity_depth: std::cell::Cell<u32>,
@@ -3206,11 +3291,12 @@ pub struct Checker<'p, 's> {
     /// The tuple type that `contextual_element_at` looked at last, and its `fixed_length`.
     fixed_length_asked_last: Option<(TypeId, usize)>,
     fully_marked: FullyMarked,
+    /// `stack.len()` and `work` when `is_no_type_resolution_in_progress` found none last.
+    no_type_resolution: std::cell::Cell<(usize, u64)>,
     /// Every resolution among these frames is `circular`. See `mark_cycle_from`.
     resolutions_marked_circular: task::RangesInProgress,
-    /// The position and the serial number of each frame that `has_result`, in ascending order, and behind them those of
-    /// frames that are gone.
-    frames_with_result: std::cell::RefCell<Vec<(u32, u64)>>,
+    /// The position and the serial number of each frame that `has_result`, and those of frames that are gone.
+    frames_with_result: std::cell::RefCell<std::collections::BinaryHeap<(u32, u64)>>,
     /// What becomes an entry of `diagnostics_of_re_resolved_calls` when the outermost resolution returns.
     errors_of_nested_resolutions: Vec<(FileId, ExprId, Vec<Reported>)>,
     /// The argument whose generic signature `instantiateTypeWithSingleGenericCallSignature` is
@@ -3906,6 +3992,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
             _ => false,
         };
+        if is_declared_outside && self.inference_contexts.are_many() {
+            return self.argument_around(file, hir.node(pat)).is_none();
+        }
         is_declared_outside
             && self.inference_contexts.iter().all(|it| {
                 let is_inside = || {
@@ -4718,35 +4807,49 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// Returns the first of them, for the type of one declaration.
+    /// Returns the lowest index in `inference_contexts` of an expression that contains `node`.
+    fn argument_around(&self, file: FileId, node: Node) -> Option<usize> {
+        let hir = self.hir(file);
+        let mut lowest: Option<usize> = None;
+        hir.find_ancestor(node, |node| {
+            if let NodeData::Expr(e) = hir.data(node)
+                && let Some(at) = self.inference_contexts.lowest_place_of(file, e)
+            {
+                lowest = Some(lowest.map_or(at, |it| it.min(at)));
+            }
+            lowest == Some(0)
+        });
+        lowest
+    }
+
+    /// Returns one of them, for the type of one declaration. It goes through what contains the declaration. In a deep ring of
+    /// functions there are as many contexts as queries in flight, and it's called for each of those.
     fn context_in_progress(&self, q: Query) -> Option<ContextInProgress> {
-        let around = |file: FileId, at: u32| {
-            let contains = |of: FileId, e: ExprId| {
-                of == file && (self.start_of(of, e)..self.end_of_expr(of, e)).contains(&at)
-            };
-            let is_in_function = |of: FileId, func: FnId| {
-                of == file && self.takes_context(of, func).is_none_or(|e| contains(of, e))
-            };
-            let mut arguments = self.inference_contexts.iter();
-            if let Some(at) = arguments.position(|it| contains(it.file, it.node)) {
+        let around = |file: FileId, declaration: Node| {
+            if let Some(at) = self.argument_around(file, declaration) {
                 return Some(ContextInProgress::Inference(at));
             }
-            let mut checks = self.context_checking.checks.iter();
-            let check = checks.position(|it| is_in_function(it.function.0, it.function.1));
-            if let Some(at) = check {
-                return Some(ContextInProgress::Check(at));
-            }
-            let mut under = self.context_checked_under.iter();
-            let at = under.position(|&(_, _, (of, func), ..)| is_in_function(of, func))?;
-            Some(ContextInProgress::CheckedUnder(at))
+            let hir = self.hir(file);
+            let (mut check, mut under) = (None, None);
+            hir.find_ancestor(declaration, |node| {
+                let function = (file, hir.function_of(node));
+                if function.1.is_some() {
+                    check = check.or_else(|| self.context_checking.position(file, function.1));
+                    let mut entries = self.context_checked_under.iter();
+                    under = under.or_else(|| entries.position(|it| it.2 == function));
+                }
+                check.is_some()
+            });
+            check
+                .map(ContextInProgress::Check)
+                .or_else(|| under.map(ContextInProgress::CheckedUnder))
         };
         match q {
-            Query::Return(file, func) => around(file, self.hir(file)[func].start),
+            Query::Return(file, func) => around(file, self.hir(file).node(func)),
             Query::Symbol(sym) | Query::Declared(sym) => {
                 let declarations = self.files().decls_of(sym);
-                declarations.iter().find_map(|&(file, decl)| {
-                    around(file, self.files().start_of_declaration(file, decl))
-                })
+                (declarations.iter())
+                    .find_map(|&(file, decl)| around(file, self.hir(file).node(decl)))
             }
             _ => None,
         }
@@ -5735,7 +5838,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// A frame that is still there has everything below it still there.
     fn highest_frame_with_result(&self) -> Option<usize> {
         let mut with_result = self.frames_with_result.borrow_mut();
-        while let Some(&(at, serial)) = with_result.last() {
+        while let Some(&(at, serial)) = with_result.peek() {
             let frame = self.frames.get(at as usize);
             if frame.is_some_and(|frame| frame.serial == serial) {
                 return Some(at as usize);
@@ -5800,12 +5903,16 @@ impl<'p, 's> Checker<'p, 's> {
             while next != 0 {
                 let at = next as usize - 1;
                 next = self.frames[at].next_of_class;
-                if self.stack[at] == q && !self.frames[at].has_result {
-                    self.frames[at].has_result = true;
-                    let with_result = self.frames_with_result.get_mut();
-                    let behind = with_result.partition_point(|it| (it.0 as usize) < at);
-                    with_result.insert(behind, (at as u32, self.frames[at].serial));
+                if self.stack[at] != q {
+                    continue;
                 }
+                // So do the ones further down.
+                if self.frames[at].has_result {
+                    break;
+                }
+                self.frames[at].has_result = true;
+                let with_result = self.frames_with_result.get_mut();
+                with_result.push((at as u32, self.frames[at].serial));
             }
         }
     }

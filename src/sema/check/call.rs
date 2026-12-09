@@ -3354,10 +3354,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getResolvedSignature` calls it: the callee is checked with `resolvingSignature` in place
     /// and the resolution stack reset. Returns true if the call is deferred.
     pub(super) fn defers_call_of_generic_function(&mut self, file: FileId, e: ExprId) -> bool {
-        let is_in_progress = self
-            .stack
-            .iter()
-            .any(|q| matches!(*q, Query::Call(f, c) if f == file && c == e));
+        let is_in_progress = self.is_in_flight(Query::Call(file, e));
         if !self.enter(Query::Call(file, e)) {
             return false;
         }

@@ -5770,27 +5770,39 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// A resolution in progress for a type is silently skipped by any caller that re-enters it.
     /// Returns true if there's none, in which case a result computed from a type now is valid at
-    /// any time.
+    /// any time. It looks at a query in flight once.
     fn is_no_type_resolution_in_progress(&self) -> bool {
-        self.instantiation_depth == 0
-            && self.never_in_progress.is_empty()
-            && self.variances_in_progress.is_empty()
-            && self.constraint_stack.is_empty()
-            && self.reverse_mapped_source_stack.is_empty()
-            && self.stack.iter().all(|q| {
-                matches!(
-                    q,
-                    Query::Expr(..)
-                        | Query::Call(..)
-                        | Query::LiteralProp(..)
-                        | Query::Pat(..)
-                        | Query::ParameterSymbol(..)
-                        | Query::Symbol(_)
-                        | Query::Return(..)
-                        | Query::ReturnOfSignature(_)
-                        | Query::ReturnAtFirstLook(..)
-                )
-            })
+        if self.instantiation_depth != 0
+            || !self.never_in_progress.is_empty()
+            || !self.variances_in_progress.is_empty()
+            || !self.constraint_stack.is_empty()
+            || !self.reverse_mapped_source_stack.is_empty()
+        {
+            return false;
+        }
+        let (height, work) = self.no_type_resolution.get();
+        let seen = match height {
+            0 => 0,
+            _ => height.min(self.frames.partition_point(|frame| frame.serial < work)),
+        };
+        let is_none = self.stack[seen..].iter().all(|q| {
+            matches!(
+                q,
+                Query::Expr(..)
+                    | Query::Call(..)
+                    | Query::LiteralProp(..)
+                    | Query::Pat(..)
+                    | Query::ParameterSymbol(..)
+                    | Query::Symbol(_)
+                    | Query::Return(..)
+                    | Query::ReturnOfSignature(_)
+                    | Query::ReturnAtFirstLook(..)
+            )
+        });
+        if is_none && self.stack.len() > 64 {
+            self.no_type_resolution.set((self.stack.len(), self.work));
+        }
+        is_none
     }
 
     /// `awaited_no_alias_ex` for a `ty` that isn't `any`, a primitive or a deferred `Awaited<T>`.

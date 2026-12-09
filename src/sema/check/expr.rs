@@ -993,14 +993,14 @@ impl<'p, 's> Checker<'p, 's> {
                 highest = top;
             }
         } else {
-            let pushed_with_type_variables = self.pushed_with_type_variables(file);
             let mut steps = 0;
             loop {
                 // `isValidConstAssertionArgument`. The contextual type isn't requested for anything
                 // else.
                 if self.is_valid_const_assertion_argument(file, top) {
                     highest = top;
-                    may_be_expected |= pushed_with_type_variables.contains(&top);
+                    may_be_expected =
+                        may_be_expected || self.is_pushed_with_type_variables(file, top);
                 }
                 top = match self.const_context_parent(file, top) {
                     ControlFlow::Continue(outer) => outer,
@@ -1009,7 +1009,8 @@ impl<'p, 's> Checker<'p, 's> {
                 };
                 steps += 1;
                 if steps > most_steps {
-                    return self.is_const_context_far_inside(file, e, &pushed_with_type_variables);
+                    let pushed = self.pushed_with_type_variables(file);
+                    return self.is_const_context_far_inside(file, e, &pushed);
                 }
             }
         }

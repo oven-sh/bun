@@ -2352,6 +2352,7 @@ pub(crate) struct Injected {
     pub file: ExecutableFile,
     pub temp_path: UnlinkOnDrop<path::Path>,
     /// `None`: nothing has the name yet. An interrupted build leaves nothing of such a file.
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
     removal: Option<RemoveIfInterrupted>,
 }
 

@@ -10179,10 +10179,14 @@ impl<'s> Files<'s> {
     /// only re-parents symbols that were actually merged. A symbol that exists only in the source table keeps its
     /// parent, for example the `declare module "m"` block that contains it.
     pub fn symbol_parent(&self, sym: Sym) -> Option<Sym> {
-        if let Some(&parent) = self.parents_in_other_files.get(&sym) {
+        let symbol = self.symbol(sym);
+        // `mergeSymbolTable` only sets the parent of a transient symbol.
+        if symbol.flags.contains(SymFlags::TRANSIENT)
+            && let Some(&parent) = self.parents_in_other_files.get(&sym)
+        {
             return Some(parent);
         }
-        let (file, id) = (sym.file, self.symbol(sym).parent);
+        let (file, id) = (sym.file, symbol.parent);
         if id.is_some() {
             return Some(Sym { file, id });
         }

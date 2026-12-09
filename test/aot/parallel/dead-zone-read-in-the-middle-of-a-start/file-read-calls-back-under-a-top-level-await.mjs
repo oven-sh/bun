@@ -1,7 +1,7 @@
 function read() { try { return late.rate; } catch (error) { return error.name; } }
-let seen = "not run";
+let seen = "not run", calledBack;
 import { readFile } from "node:fs";
-readFile(import.meta.filename ?? process.argv[1], () => { seen = read(); });
-await new Promise(resolve => setTimeout(resolve, 60));
+readFile(import.meta.filename ?? process.argv[1], () => { seen = read(); calledBack(); });
+await new Promise(resolve => (calledBack = resolve));
 const late = { rate: 0.2 };
 console.log(seen, read());

@@ -3082,6 +3082,17 @@ it("request body and signal life cycle", async () => {
   }
 }, 30_000);
 
+it.each(["GET", "HEAD"])("sends text/plain for an empty string body on %s", async method => {
+  using server = Bun.serve({
+    port: 0,
+    fetch: () => new Response(""),
+  });
+  const res = await fetch(server.url, { method });
+  expect(res.status).toBe(200);
+  expect(await res.text()).toBe("");
+  expect(res.headers.get("content-type")).toBe("text/plain;charset=utf-8");
+});
+
 describe("content-type of a response without a body", () => {
   it.each([
     ["new Response()", () => new Response()],

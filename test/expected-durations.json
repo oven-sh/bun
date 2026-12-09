@@ -53312,6 +53312,10 @@
     "windows": 190,
     "windows-aarch64": 200
   },
+  "cli/check/suggested-names-of-exports.test.ts": {
+    "default": 600,
+    "asan": 4000
+  },
   "cli/check/super-of-generic-class-in-javascript.test.ts": {
     "default": 600,
     "asan": 3000

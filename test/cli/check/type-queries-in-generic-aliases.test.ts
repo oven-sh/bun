@@ -4,7 +4,10 @@ import { run } from "../../aot/harness/run";
 
 test.each([
   ["class C<T> { a!: T }\ntype A<U> = typeof C<string>;\nconst x: never = null! as A<1>;\n", "typeof C<string>"],
-  ["declare function f<T>(x: T): T;\ntype A<U> = typeof f<string>;\nconst x: never = null! as A<1>;\n", "typeof f<string>"],
+  [
+    "declare function f<T>(x: T): T;\ntype A<U> = typeof f<string>;\nconst x: never = null! as A<1>;\n",
+    "typeof f<string>",
+  ],
   ["declare function f<T>(x: T): T;\ntype A<U> = typeof f<U>;\nconst x: never = null! as A<1>;\n", "(x: 1) => 1"],
 ])("a generic alias of a type query with type arguments %#", async (text, printed) => {
   using dir = tempDir("check-type-query-with-type-arguments", {

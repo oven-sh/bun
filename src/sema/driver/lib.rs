@@ -4063,7 +4063,8 @@ fn check_with_references(
         (index_of.get(&*to_path(&root_config_path, is_case_sensitive))).and_then(|it| *it);
     let about_references: Vec<Vec<ConfigError>> = (projects.iter())
         .map(|p| {
-            (verify_project_references(&p.project, &resolved).chunk_by(|a, b| a.0 == b.0))
+            (verify_project_references(&p.project, request.build, &resolved))
+                .chunk_by(|a, b| a.0 == b.0)
                 .flat_map(|in_one_file| {
                     let problems = in_one_file.iter().map(|it| &it.1);
                     ConfigError::from_problems(host, &configuration, in_one_file[0].0, problems)

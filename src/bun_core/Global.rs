@@ -767,6 +767,8 @@ pub fn raise_ignoring_panic_handler_raw(sig: c_int) -> ! {
 /// the signal (PID 1 in a pid namespace). Async-signal-safe.
 #[cfg(not(windows))]
 pub fn raise_default_action(sig: c_int) -> ! {
+    crate::unfinished_file::remove_unfinished_files();
+
     let _ = sigaction(sig, Some(&DefaultAction::default()), None);
 
     // raise() only makes a blocked signal pending, and `sig` is blocked inside its own handler.
@@ -776,10 +778,10 @@ pub fn raise_default_action(sig: c_int) -> ! {
     _exit(128 + sig)
 }
 
-/// Exposes `raise_default_action` to C++ (`onExitSignal` in c-bindings.cpp).
+/// `raise_default_action` as a signal handler, and for C++ (`onExitSignal` in c-bindings.cpp).
 #[cfg(not(windows))]
 #[unsafe(no_mangle)]
-extern "C" fn Bun__raiseDefaultAction(sig: c_int) -> ! {
+pub(crate) extern "C" fn Bun__raiseDefaultAction(sig: c_int) -> ! {
     raise_default_action(sig)
 }
 

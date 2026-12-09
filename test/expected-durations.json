@@ -49326,7 +49326,7 @@
     "windows-aarch64": 200
   },
   "cli/check/types-that-take-too-many-instantiations.test.ts": {
-    "default": 5000,
+    "default": 9000,
     "asan": 300
   },
   "cli/check/union-properties.test.ts": {
@@ -51856,6 +51856,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/aliases-that-an-intersection-leads-back-to.test.ts": {
+    "default": 600,
+    "asan": 4500
+  },
   "cli/check/annotations-that-read-a-property-in-a-cycle.test.ts": {
     "default": 1500,
     "asan": 6000
@@ -51871,6 +51875,14 @@
   "cli/check/base-types-in-cycles-through-calls.test.ts": {
     "default": 1500,
     "asan": 6000
+  },
+  "cli/check/calls-after-commas.test.ts": {
+    "default": 900,
+    "asan": 6000
+  },
+  "cli/check/calls-nested-in-a-loop.test.ts": {
+    "default": 600,
+    "asan": 5000
   },
   "cli/check/check-without-threads.test.ts": {
     "default": 1500,
@@ -51916,6 +51928,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/defaults-in-parentheses-in-patterns.test.ts": {
+    "default": 500,
+    "asan": 4000
+  },
   "cli/check/destructured-calls-in-cycles.test.ts": {
     "default": 1500,
     "asan": 6000
@@ -51923,6 +51939,10 @@
   "cli/check/elements-of-patterns-in-cycles.test.ts": {
     "default": 1500,
     "asan": 6000
+  },
+  "cli/check/errors-about-output-of-referenced-projects.test.ts": {
+    "default": 800,
+    "asan": 7000
   },
   "cli/check/errors-about-types-that-a-cycle-replaces.test.ts": {
     "default": 1500,
@@ -51936,9 +51956,17 @@
     "default": 1300,
     "asan": 5500
   },
+  "cli/check/functions-returned-by-arguments.test.ts": {
+    "default": 1500,
+    "asan": 10500
+  },
   "cli/check/generated-apis-of-modules.test.ts": {
     "default": 1500,
     "asan": 6000
+  },
+  "cli/check/generic-call-signatures-in-interfaces.test.ts": {
+    "default": 700,
+    "asan": 5000
   },
   "cli/check/generic-classes-that-inject-each-other.test.ts": {
     "default": 1500,
@@ -53003,6 +53031,10 @@
     "windows": 620,
     "windows-aarch64": 600
   },
+  "cli/check/mapped-array-types-in-intersections.test.ts": {
+    "default": 900,
+    "asan": 6300
+  },
   "cli/check/mapped-types-in-their-own-keys.test.ts": {
     "default": 1500,
     "asan": 6000
@@ -53035,6 +53067,10 @@
     "musl": 120,
     "windows": 220,
     "windows-aarch64": 220
+  },
+  "cli/check/members-of-object-destructured-from-records.test.ts": {
+    "default": 800,
+    "asan": 7000
   },
   "cli/check/methods-that-narrow-by-a-call-in-a-cycle.test.ts": {
     "default": 1500,
@@ -53168,6 +53204,14 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/overloads-that-never-return.test.ts": {
+    "default": 900,
+    "asan": 6300
+  },
+  "cli/check/override-of-aliased-base-types.test.ts": {
+    "default": 600,
+    "asan": 4200
+  },
   "cli/check/parameters-in-cycles-of-compared-signatures.test.ts": {
     "default": 1500,
     "asan": 6000
@@ -53221,6 +53265,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/recursive-type-guards.test.ts": {
+    "default": 900,
+    "asan": 6000
+  },
   "cli/check/reexports-with-invalid-attributes.test.ts": {
     "default": 500,
     "asan": 2000
@@ -53258,6 +53306,10 @@
   "cli/check/rest-elements-in-a-cycle.test.ts": {
     "default": 1500,
     "asan": 6000
+  },
+  "cli/check/return-types-read-while-they-are-resolved.test.ts": {
+    "default": 800,
+    "asan": 7000
   },
   "cli/check/schema-types-limit.test.ts": {
     "default": 2900,
@@ -53300,6 +53352,14 @@
     "windows": 190,
     "windows-aarch64": 200
   },
+  "cli/check/suggested-names-of-exports.test.ts": {
+    "default": 600,
+    "asan": 4000
+  },
+  "cli/check/super-of-any.test.ts": {
+    "default": 900,
+    "asan": 6000
+  },
   "cli/check/super-of-generic-class-in-javascript.test.ts": {
     "default": 600,
     "asan": 3000
@@ -53315,6 +53375,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/type-guards-called-on-variables.test.ts": {
+    "default": 900,
+    "asan": 6000
+  },
   "cli/check/type-predicates-in-cycles.test.ts": {
     "default": 500,
     "asan": 2000
@@ -53322,6 +53386,10 @@
   "cli/check/type-queries-beside-export-equals.test.ts": {
     "default": 900,
     "asan": 4500
+  },
+  "cli/check/type-queries-in-generic-aliases.test.ts": {
+    "default": 600,
+    "asan": 4000
   },
   "cli/check/type-queries-of-missing-type-exports.test.ts": {
     "default": 900,
@@ -53366,6 +53434,10 @@
     "musl": 11600,
     "windows": 14000,
     "windows-aarch64": 13600
+  },
+  "cli/check/unions-too-complex-in-jsx.test.ts": {
+    "default": 900,
+    "asan": 6000
   },
   "cli/check/unrequested-return-types-of-signatures.test.ts": {
     "default": 1500,

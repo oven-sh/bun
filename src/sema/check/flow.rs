@@ -124,6 +124,8 @@ pub(super) struct Reference {
     /// `!` or parentheses in between. `containsMatchingReference` stops there. 0 for the qualified
     /// name `a.b` in `typeof a.b`.
     accesses: usize,
+    /// `getFlowTypeInConstructor` synthesized it to infer the type of a property declaration.
+    infers_property: bool,
 }
 
 impl Reference {
@@ -163,6 +165,7 @@ impl Reference {
             unkeyed: usize::MAX,
             satisfies: usize::MAX,
             assigned: usize::MAX,
+            infers_property: false,
         }
     }
 }
@@ -1535,6 +1538,14 @@ fn is_skipped_by_mark_node_assignments(kind: Kind) -> bool {
         )
 }
 
+/// True for `x = y`, `x ??= y` and the like, and `(x = y)!`.
+fn is_assignment(hir: &File, mut e: ExprId) -> bool {
+    while let ExprKind::NonNull(operand) = hir[e].kind {
+        e = operand;
+    }
+    matches!(hir[e].kind, ExprKind::Assign { .. })
+}
+
 /// True if `markNodeAssignments` reaches the identifier `node` from one of the functions in `marked`.
 pub(super) fn is_marked(hir: &File, marked: &crate::util::FxHashSet<Node>, node: Node) -> bool {
     let mut is_marked = false;
@@ -2149,6 +2160,7 @@ impl<'p, 's> Checker<'p, 's> {
                 satisfies: usize::MAX,
                 assigned: usize::MAX,
                 accesses: 0,
+                infers_property: false,
             };
         }
         let mut path: SmallVec<[Step; 4]> = SmallVec::new();
@@ -2227,6 +2239,7 @@ impl<'p, 's> Checker<'p, 's> {
             satisfies,
             assigned,
             accesses,
+            infers_property: false,
         }
     }
 
@@ -5294,8 +5307,15 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let sig = match hir.checked_kind(data.callee) {
             // `checkPropertyAccessExpression` of a member of the reference being narrowed: the type
-            // of the object is already available here, and querying it would re-enter.
-            ExprKind::Dot { obj, name, .. } if self.matches(reference, obj) => {
+            // of the object is already available here, and querying it would re-enter. If it's the
+            // type being inferred, that's an error (7022). And the type of `x = y` is that of `y`,
+            // even if `x` stays `any`.
+            ExprKind::Dot {
+                obj, name, chain, ..
+            } if !reference.infers_property
+                && self.matches(reference, obj)
+                && !(self.is_any(ty) && is_assignment(hir, obj)) =>
+            {
                 // `links.effectsSignature`: only the first evaluation takes the type of this walk.
                 let known = self.p.effects_signatures.get(&self.task, &(file, call));
                 match known {
@@ -5303,7 +5323,7 @@ impl<'p, 's> Checker<'p, 's> {
                     None => {
                         let begun = self.begin_effects_signature();
                         let mut required_resolution = false;
-                        let receiver = self.type_of_narrowed_receiver(reference, ty, obj);
+                        let receiver = self.type_of_narrowed_receiver(reference, ty, obj, chain);
                         let receiver = self.non_nullable(receiver);
                         let declared = self.type_of_property(receiver, name);
                         let sig = match declared {
@@ -5350,16 +5370,20 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `checkExpression(receiver)`, where `receiver` is the reference that's being narrowed and `ty` is the type narrowed so
-    /// far. An array without a type annotation is checked again: in a loop its type may not be known yet, which is an error.
+    /// far. A variable without a type annotation is checked again: in a loop its type may not be known yet, which is an
+    /// error, and so is `undefined`, even if the type turns out to be `any`.
     fn type_of_narrowed_receiver(
         &mut self,
         reference: &Reference,
         ty: TypeId,
         mut receiver: ExprId,
+        chain: Chain,
     ) -> TypeId {
         let file = reference.file;
         let hir = self.hir(file);
+        let mut is_checked = chain == Chain::No;
         while let ExprKind::NonNull(operand) = hir[receiver].kind {
+            is_checked = false;
             receiver = operand;
         }
         let Root::Symbol(symbol) = reference.root else {
@@ -5373,7 +5397,11 @@ impl<'p, 's> Checker<'p, 's> {
         if !self.is_automatic_type(declared) {
             return ty;
         }
-        self.narrow_reference(file, receiver, sym, declared)
+        let narrowed = self.narrow_reference(file, receiver, sym, declared);
+        match is_checked {
+            true => self.check_non_null_type(file, receiver, narrowed),
+            false => narrowed,
+        }
     }
 
     /// `hasMatchingArgument`
@@ -7544,7 +7572,8 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         }
         let (path, parent) = (smallvec![Step::from_name(name)], self.hir(file).node(func));
-        let reference = Reference::synthetic(file, Root::This, path, parent);
+        let mut reference = Reference::synthetic(file, Root::This, path, parent);
+        reference.infers_property = matches!(value_declaration, UntypedProperty::Member(_));
         let mut walk = Walk::new(reference, TypeId::AUTO, initial, Crossing::No);
         let ty = self.get_flow_type_of_reference(&mut walk, exit);
         if self.module_options(file).no_implicit_any && self.is_automatic_type(ty) {
@@ -7926,11 +7955,12 @@ impl<'p, 's> Checker<'p, 's> {
         let is_in_back_edge = depth != usize::MAX && self.is_flow_loop_visible(depth);
         let level = self.inference_contexts.len() + 1;
         let outer = std::mem::replace(&mut self.context_free_level, level);
-        let (ty, stored) = self.run_memoizable(|c| {
-            let mode = CheckMode::SKIP_CONTEXT_SENSITIVE;
-            c.check_expression_with_contextual_type(file, e, TypeId::ANY, None, mode)
+        let (ty, stored) = self.with_check_in_flow_loop(file, e, |c| {
+            c.run_memoizable(|c| {
+                let mode = CheckMode::SKIP_CONTEXT_SENSITIVE;
+                c.check_expression_with_contextual_type(file, e, TypeId::ANY, None, mode)
+            })
         });
-        self.check_expression_in_flow_loop(file, e);
         self.context_free_level = outer;
         if let Some(stored) = stored
             && !self.is_stack_low()
@@ -9437,8 +9467,8 @@ impl<'p, 's> Checker<'p, 's> {
                 is_await,
                 ..
             } if head == left => {
-                let iterable = self.type_of_expr(file, expr);
-                self.check_expression_in_flow_loop(file, expr);
+                let iterable =
+                    self.with_check_in_flow_loop(file, expr, |c| c.type_of_expr(file, expr));
                 let iterable = self.non_nullable_type_if_needed(iterable);
                 Some(self.iterated_type(iterable, is_await))
             }
@@ -10682,7 +10712,14 @@ impl<'p, 's> Checker<'p, 's> {
         if self.sig_predicate(sig).is_some() {
             return true;
         }
-        let Some((file, func, _)) = self.sig_decl(sig) else {
+        // A signature made of several has the first one's declaration.
+        let mut declared = sig;
+        while let SigData::Synth(several) = *self.types().sig(declared)
+            && let Some(&first) = several.of.first()
+        {
+            declared = first;
+        }
+        let Some((file, func, _)) = self.sig_decl(declared) else {
             return false;
         };
         // `getReturnTypeFromAnnotation`

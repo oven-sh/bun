@@ -1,13 +1,33 @@
 // A JavaScript file of 4 MB or more is lowered in parts, on as many threads as the build has. `--aot-testing=LowersInParts` does the same with a
 // small one. The program does what it does under `bun run`, and the executable is the same on one thread and on all of them.
-import { describe, expect } from "bun:test";
+import { expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, tempDir } from "harness";
-import { readFileSync } from "node:fs";
+import { closeSync, openSync, readSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { slot, spawned, unsupported } from "./harness/commands";
-import { test } from "./harness/default-timeout";
+import { built, slot, spawned } from "./harness/commands";
+import { describe, test } from "./supported";
 
 const env = { ...bunEnv, NO_COLOR: "1" };
+
+/** Where the bytes of two files first differ, if they do. An executable is as large as Bun, so each is read a piece at a time. */
+function firstDifference(one: string, other: string) {
+  const files = [openSync(one, "r"), openSync(other, "r")];
+  const [piece, pieceOfOther] = files.map(() => Buffer.allocUnsafe(1 << 20));
+  try {
+    for (let at = 0; ;) {
+      const length = readSync(files[0], piece, 0, piece.length, at);
+      const lengthOfOther = readSync(files[1], pieceOfOther, 0, pieceOfOther.length, at);
+      const shared = Math.min(length, lengthOfOther);
+      if (piece.compare(pieceOfOther, 0, shared, 0, shared) !== 0)
+        return at + piece.findIndex((byte, index) => byte !== pieceOfOther[index]);
+      if (length !== lengthOfOther) return at + shared;
+      if (length === 0) return undefined;
+      at += length;
+    }
+  } finally {
+    files.forEach(file => closeSync(file));
+  }
+}
 
 const wrapped = `var __getOwnPropNames = Object.getOwnPropertyNames;
 var __commonJS = (cb, mod) => function __require() {
@@ -48,6 +68,9 @@ var require_numbers = __commonJS({
 var { Shape } = require_shapes(), { Square, unit } = require_square(), numbers = require_numbers();
 console.log(unit().describe(), new Square("big", 12).describe(), Shape.made, Shape.is(unit()), Shape.is({}));
 console.log([...numbers.upTo(6)], numbers.next(), numbers.counter);
+`;
+const wrappedPrints = `square unit of 1 square big of 144 2 true false
+[ 0, 1, 3, 6, 10, 15 ] 16 16
 `;
 
 const flat = `let shared = [], total = 0;
@@ -93,6 +116,16 @@ async function main() {
 }
 main();
 `;
+// `main` waits for a promise behind its third line. What stands behind the call of `main` runs before the fourth.
+const flatPrintsAtOnce = `true true false 3
+(4, 6) 5 Red
+1 2 43 derived 1 Derived add
+`;
+const flatPrintsLater = `[ 8 ] RangeError: derived
+[ 1, 2, 2, 2 ] [ 0, 7, 0, 7 ] [ "base", "base", "base" ] 12
+true undefined is not an object (evaluating 'nothing.property')
+0 2 1 note
+`;
 
 const hoisted = `var __esm = (fn, res) => function __init() { return fn && (res = fn(fn = 0)), res; };
 function parse(text) { return text.split(separator).map(Number); }
@@ -107,6 +140,8 @@ var init_format = __esm(() => {
 });
 init_format();
 console.log(parse("1,2,3").map(value => format(value)), new Formatter(1).format(4.25), defaults.parse === parse);
+`;
+const hoistedPrints = `[ "1.00 m", "2.00 m", "3.00 m" ] 4.3 m true
 `;
 
 const named = `const arrow = () => 1;
@@ -128,6 +163,10 @@ console.log(arrow.name, fn.name, cls.name, new cls().m.name, obj.a.name, obj.b.n
 console.log(d.name, e.name, h.name, K.s.name, new K().f.name, K.q(), K.prototype[Symbol.iterator].name, K.late.name === "", outer(), traced());
 console.log([1].map(function own() { return own.name; })[0], (function () {}).name === "", (class {}).name === "", (() => {}).name === "");
 `;
+const namedPrints = `arrow fn cls m a b c d k2 get g meth
+d e h s f #p [Symbol.iterator] true x [ true, true ]
+own true true true
+`;
 
 // The class is created outside of the parts, and its methods are lowered in them. Each inferred its own type for `key`, and so its own place for `#q`.
 const keyed = `const sign = Symbol();
@@ -144,21 +183,65 @@ if (process.argv.length > 99) for (const at of "b") list = list.filter(Boolean);
 console.log(new Keyed().q()); });
 `;
 
-describe.concurrent.skipIf(!!unsupported)("--aot-testing=LowersInParts", () => {
+// The builds run at once, each in a slot of its own, so that their threads disturb each other. With a sanitizer one thread
+// does most of the work of a build, and this test takes the longest of the file: it stands first.
+test.concurrent("a file in which a part gave up is the same in every build", async () => {
+  using dir = tempDir("aot-in-parts-gave-up", writeChains());
+  const folder = String(dir);
+  // The threads of each build. Without a sanitizer the order of the threads decides whether a part gives up: the last build
+  // has one thread, so no order changes it, and the others are held to it. With a sanitizer a part gives up in every build.
+  const threads = isASAN ? [8, 8, 8, 8, 8, 8] : [8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 1];
+  const written = threads.map((_, build) => join(folder, `program${build}`));
+  const builds = await Promise.all(
+    threads.map((count, build) =>
+      slot(() =>
+        spawned(
+          [
+            bunExe(),
+            "build",
+            "--compile",
+            "--aot",
+            `--aot-threads=${count}`,
+            "--aot-testing=LowersInParts",
+            "--aot-testing=NoExecutable",
+            `--aot-out=${written[build]}`,
+            "./entry.js",
+            "--outfile",
+            join(folder, "program"),
+          ],
+          folder,
+          env,
+        ),
+      ),
+    ),
+  );
+  for (const build of builds) built(build);
+  const last = written.at(-1)!;
+  // Empty programs would be the same too.
+  expect(statSync(last).size).toBeGreaterThan(0);
+  expect(written.map(program => firstDifference(last, program))).toEqual(written.map(() => undefined));
+});
+
+describe.concurrent("--aot-testing=LowersInParts", () => {
   test.each([
-    ["modules in wrappers", wrapped],
-    ["functions and classes of one scope", flat],
-    ["hoisted functions beside initializers", hoisted],
-    ["names that the code around a function gives it", named],
-    ["a class with a computed field whose key comes from a list that loops fill", keyed],
-    ["modules in wrappers, all in one function", `\n(function () {${wrapped}}).call(this);\n`],
-    ["functions and classes of one function", `;(() => {${flat}})();\n`],
-    ["names given inside one function", `;(() => {${flat}${named}})();\n`],
+    ["modules in wrappers", wrapped, wrappedPrints],
+    ["functions and classes of one scope", flat, flatPrintsAtOnce + flatPrintsLater],
+    ["hoisted functions beside initializers", hoisted, hoistedPrints],
+    ["names that the code around a function gives it", named, namedPrints],
+    ["a class with a computed field whose key comes from a list that loops fill", keyed, "q\n"],
+    ["modules in wrappers, all in one function", `\n(function () {${wrapped}}).call(this);\n`, wrappedPrints],
+    ["functions and classes of one function", `;(() => {${flat}})();\n`, flatPrintsAtOnce + flatPrintsLater],
+    [
+      "names given inside one function",
+      `;(() => {${flat}${named}})();\n`,
+      flatPrintsAtOnce + namedPrints + flatPrintsLater,
+    ],
     [
       "functions that wrappers around wrappers hold",
       `;(() => { var outer = 1; (  function inner() {${hoisted}} )(); })();\n`,
+      hoistedPrints,
     ],
-  ])("%s", (_, text) =>
+  ])("%s", (_, text, printed) =>
     slot(async () => {
       using dir = tempDir("aot-in-parts", { "bundle.js": text });
       const folder = String(dir);
@@ -183,14 +266,15 @@ describe.concurrent.skipIf(!!unsupported)("--aot-testing=LowersInParts", () => {
         build("one/program", "--aot-threads=1"),
         build("all/program"),
       ]);
-      expect({ first: first.exitCode, second: second.exitCode, text: first.stderr }).toMatchObject({
-        first: 0,
-        second: 0,
-      });
+      const expected = { stdout: printed, stderr: "", exitCode: 0, signal: null };
+      expect(plain).toEqual(expected);
+      built(first);
+      built(second);
       expect(first.stderr).toContain("AOT file in parts: Lower |");
-      const ran = await spawned([join(folder, "one/program")], folder, env);
-      expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({ stdout: plain.stdout, exitCode: 0 });
-      expect(readFileSync(join(folder, "one/program")).equals(readFileSync(join(folder, "all/program")))).toBe(true);
+      const [one, all] = ["one/program", "all/program"].map(program => join(folder, program));
+      // Nothing of the program is left to the interpreter.
+      expect(await spawned([one], folder, { ...env, BUN_JSC_crashIfInterpreterIsUsed: "1" })).toEqual(expected);
+      expect(firstDifference(one, all)).toBeUndefined();
     }),
   );
 });
@@ -251,37 +335,3 @@ function writeChains() {
   ].join("\n");
   return files;
 }
-
-test.skipIf(!!unsupported)(
-  "a file in which a part gave up is the same in every build",
-  () =>
-    slot(async () => {
-      using dir = tempDir("aot-in-parts-gave-up", writeChains());
-      const folder = String(dir);
-      const programs = new Set<string>();
-      for (let build = 0; build < (isASAN ? 6 : 12); build++) {
-        const written = join(folder, `program${build}`);
-        const built = await spawned(
-          [
-            bunExe(),
-            "build",
-            "--compile",
-            "--aot",
-            "--aot-threads=8",
-            "--aot-testing=LowersInParts",
-            "--aot-testing=NoExecutable",
-            `--aot-out=${written}`,
-            "./entry.js",
-            "--outfile",
-            join(folder, "program"),
-          ],
-          folder,
-          env,
-        );
-        expect(built.exitCode, built.stderr).toBe(0);
-        programs.add(Bun.SHA256.hash(readFileSync(written), "hex"));
-      }
-      expect(programs.size).toBe(1);
-    }),
-  120_000,
-);

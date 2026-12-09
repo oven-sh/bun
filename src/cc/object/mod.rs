@@ -240,7 +240,7 @@ pub(crate) struct State {
     last_resort: Vec<Archive>,
     unopened: Vec<Vec<u8>>,
     has_any: bool,
-    may_need_library_of_compiler: bool,
+    has_library_of_compiler: bool,
     groups: Vec<Vec<u8>>,
     /// Weak definitions in COFF.
     defaults: Vec<[u32; 2]>,
@@ -294,9 +294,7 @@ impl Link {
     }
 
     fn add_object(&mut self, name: &[u8], path: &[u8], bytes: &[u8]) {
-        if !core::mem::replace(&mut self.objects.has_any, true) {
-            self.objects.may_need_library_of_compiler = true;
-        }
+        self.objects.has_any = true;
         let result = read(bytes, self.target).and_then(|object| {
             self.place_object(&object, None)?;
             self.note_libraries_of(object, path);
@@ -370,9 +368,15 @@ impl Link {
         }
     }
 
+    fn is_about_unwinding(&self, g: u32) -> bool {
+        let starts: [&[u8]; 3] = [b"_Unwind_", b"__register_frame", b"__deregister_frame"];
+        self.target.is_linux() && starts.iter().any(|it| self.name(g).starts_with(it))
+    }
+
     pub(crate) fn define_as_last_resort(&mut self, g: u32) -> bool {
         let has_more = !self.may_be_null(g)
-            && core::mem::take(&mut self.objects.may_need_library_of_compiler)
+            && (self.objects.has_any || self.is_about_unwinding(g))
+            && !core::mem::replace(&mut self.objects.has_library_of_compiler, true)
             && self.link_with_library_of_compiler();
         for path in core::mem::take(&mut self.objects.unopened) {
             let archive = self.read_file(&path);

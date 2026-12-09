@@ -1058,7 +1058,6 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       ['double fdim(double, double); double a = fdim(__builtin_nan(""), 1.0);', "initializer is not constant"],
       ["float expf(float); float a = expf(100.f);", "initializer is not constant"],
       ['int f(void) __asm__("");', "the label is empty"],
-      ["enum __attribute__((mode(QI))) e { a = 300 };", "the mode is too small for the values of the enumeration"],
       ["#pragma scalar_storage_order big-endian", "unsupported: scalar_storage_order"],
       ["int a, b = __builtin_has_attribute(a, aligned);", "unsupported: __builtin_has_attribute"],
       [
@@ -1124,6 +1123,7 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       ],
     ],
     "what Microsoft allows": [
+      ["enum __attribute__((mode(QI))) e { a = 300 };", "the mode is too small for the values of the enumeration"],
       ["void f(_Float32); void f(float);", 'f has been declared as "void (_Float32)", not "void (float)"'],
       ["int a; static int a;", "a is static in one declaration, and not in another"],
       ["static int a; int a;", "a is static in one declaration, and not in another"],
@@ -2398,7 +2398,8 @@ describe.skipIf(!isSupported).concurrent("programs", () => {
   );
 });
 
-const ofGcc = isLinux && [...new Bun.Glob("gcc/*-linux-*/*/include/quadmath.h").scanSync("/usr/lib")].length > 0;
+const ofGcc =
+  isLinux && !isMusl && [...new Bun.Glob("gcc/*-linux-*/*/include/quadmath.h").scanSync("/usr/lib")].length > 0;
 test.concurrent.skipIf(!isSupported || !ofGcc)("what comes with GCC", async () => {
   const files = {
     "main.c": `

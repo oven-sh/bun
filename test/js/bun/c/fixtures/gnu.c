@@ -85,11 +85,14 @@ static int without_padding(void) {
 }
 ONLY_INLINE __attribute__((always_inline)) long lround(double x) { return 5; }
 static struct { unsigned long long wide : 40; } bits = {6};
-enum __attribute__((mode(TI))) huge { SEVEN = 7ll << 32 };
-_Static_assert(__builtin_isinf(-__builtin_inf()) && __builtin_isfinite(1.f) && __builtin_isnormal(-1.L) && sizeof(enum huge) == 16, "");
-#ifndef _WIN32
-_Static_assert(sizeof SEVEN == 16, "");
+#ifdef _WIN32
+#define FAR_UP 0
+#else
+#define FAR_UP 32
 #endif
+enum __attribute__((mode(TI))) huge { SEVEN = 7ll << FAR_UP };
+_Static_assert(__builtin_isinf(-__builtin_inf()) && __builtin_isfinite(1.f) && __builtin_isnormal(-1.L) && sizeof(enum huge) == 16, "");
+_Static_assert(sizeof SEVEN == (FAR_UP ? 16 : 4), "");
 
 NOINLINE static int sum(const char *types, ...) {
   va_list list;
@@ -215,7 +218,7 @@ int main(void) {
   int (*volatile address)(int) = defined_below;
   printf("%d %d %d %d %d %d\n", defined_nowhere(1), before_definition(2), address(3), calls_itself(4), behind_declaration(5), named_otherwise());
   printf("%d %d %g %d %d %d", new_name(), new_name_too, absolute(-3), *ahead[0], *ahead[1], has_started);
-  printf(" %ld %d %d\n", lround(*(volatile double *)&(double){1}), (int)-__builtin_assoc_barrier(bits.wide), (int)(SEVEN >> 32));
+  printf(" %ld %d %d\n", lround(*(volatile double *)&(double){1}), (int)-__builtin_assoc_barrier(bits.wide), (int)(SEVEN >> FAR_UP));
   printf("%d %d %d\n", labels(), four, without_padding());
   packs();
   constants();

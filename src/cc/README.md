@@ -85,6 +85,7 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - Errors for what only the newer versions of GCC and Clang refuse (implicit declarations, conversions between integers and pointers or between pointers to different types, `return` that does not go with the type), in macros and `inline` functions that are never used, and for many arguments of builtins and attributes.
 - `musttail` with `ms_abi`, `__try`, and arguments that are passed by reference, very large or aligned to more than 16 bytes.
 - Literals of blocks, and the intrinsics of AMX, SVE and SME.
+- On Linux, shared libraries do not see what the program defines: the C library keeps to its own `malloc`, `optind` and `argp_program_version`.
 - FreeBSD and Android.
 - More than one file and flags (`flags.rs`) but for `cc()`.
 - In assembly: SVE and SME, `__asm { }`, addresses in 32 bits, and `.cfi_*`, which is ignored.

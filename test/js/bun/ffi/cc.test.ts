@@ -1052,7 +1052,7 @@ describe("flags", () => {
     ["-funsigned-char", "(char)200 + '\\xc8' + __CHAR_UNSIGNED__ + CHAR_MIN", 401],
     ["-fsigned-char", "(char)200 + '\\xc8' + CHAR_MIN", -240],
     ["-fms-extensions", "sizeof(struct { struct a; int y; })", 8],
-    ["-ansi", "__GNUC_GNU_INLINE__", 1],
+    ["-ansi", isWindows ? "__GNUC_STDC_INLINE__" : "__GNUC_GNU_INLINE__", 1],
     ["-fshort-enums", "sizeof(enum { b = 300 })", isWindows ? 4 : 2],
     ["-fshort-wchar", 'sizeof L"ab" + sizeof(__WCHAR_TYPE__)', 8],
     ["-fpack-struct=2", "sizeof(struct { char x; int y; })", 6],

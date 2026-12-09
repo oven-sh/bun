@@ -83,8 +83,8 @@ fn append_members(
             at = long_names.end.next_multiple_of(2);
             continue;
         }
-        let file = [directory_of(path), b"."].concat();
-        let file = inside(&file, in_full(name, &bytes[long_names.clone()]));
+        let directory = [directory_of(path), b"."].concat();
+        let file = inside(&directory, in_full(name, &bytes[long_names.clone()]));
         if last.0 != file {
             last.1 = read(&file);
             last.0 = file;

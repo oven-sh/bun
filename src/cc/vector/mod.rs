@@ -233,6 +233,8 @@ impl Tu {
             _ if size <= self.widest_register() || (needs_avx && size <= 64) => in_register(size),
             _ => AGG,
         };
+        let is_predefined = self.p < self.g.files[0].start as usize;
+        self.g.may_need_constants |= !is_predefined;
         let is_same = |it: &&Ty| {
             let t = self.t(**it);
             t.base == base && t.len == len && t.mt == mt
@@ -251,7 +253,6 @@ impl Tu {
         };
         let ty = self.new_type(KVECTOR, mt, size as i64, size.min(most), base);
         self.tm(ty).len = len;
-        self.g.may_need_constants = true;
         self.g.has_wide_vectors |= size > 16 && target.arch == Arch::X64;
         self.vectors.types.push(ty);
         Ok(ty)

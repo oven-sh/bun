@@ -88,6 +88,8 @@ fn create_task(context: &BuildContext, file: &ComponentFile<'_>) -> ParseTask<'s
         experimental_decorators: file.settings.experimental_decorators,
         use_define_for_class_fields: file.settings.use_define_for_class_fields != Some(false),
         is_entry_point: file.is_entry_point,
+        // Load reads the call from the source. See `ImportSiteKind::ImportMetaRequire`.
+        links_import_meta_require: false,
         ..Default::default()
     }
 }

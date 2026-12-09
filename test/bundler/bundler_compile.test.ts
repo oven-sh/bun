@@ -20,6 +20,18 @@ describe("bundler", () => {
     },
     run: { stdout: "Hello, world!", stderr: "" },
   });
+  // https://github.com/oven-sh/bun/issues/50327
+  itBundled("compile/ImportMetaRequireOfConstantPath", {
+    compile: true,
+    files: {
+      "/sub/entry.ts": /* ts */ `
+        console.log("require:", require("../data.json").version);
+        console.log("import.meta.require:", import.meta.require("../data.json").version);
+      `,
+      "/data.json": `{ "version": "9.9.9" }`,
+    },
+    run: { stdout: "require: 9.9.9\nimport.meta.require: 9.9.9", stderr: "" },
+  });
   // --footer/--banner are concatenated verbatim (UTF-8). Guard against the
   // standalone module graph treating those bytes as Latin-1, which would
   // print "rÃ©sumÃ©" / "ã\x81\x93ã\x82\x93..." (one Latin-1 char per UTF-8

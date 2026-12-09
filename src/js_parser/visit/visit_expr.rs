@@ -2066,6 +2066,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             false
         };
 
+        // Where `import.meta` starts, when the callee is `import.meta.require` and the call has one argument.
+        let mut import_meta_require_callee: Option<bun_ast::Loc> = None;
+
         {
             let old_ce = p.options.ignore_dce_annotations;
             // Restored manually below.
@@ -2084,8 +2087,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 || matches!(e_.target.data, Data::ERequireCallTarget)
                 || matches!(e_.target.data, Data::ERequireResolveCallTarget)
             {
-                p.options.ignore_dce_annotations = true;
-                p.should_fold_typescript_constant_expressions = true;
+                import_meta_require_callee = p.import_meta_require_callee.take();
+                if let Some(import_meta_loc) = import_meta_require_callee
+                    && (e_.args.len_u32() != 1 || e_.optional_chain.is_some())
+                {
+                    e_.target = p.value_for_import_meta_require(import_meta_loc, e_.target.loc);
+                    import_meta_require_callee = None;
+                } else {
+                    p.options.ignore_dce_annotations = true;
+                    p.should_fold_typescript_constant_expressions = true;
+                }
             }
 
             // When a value is targeted by `--drop`, it will be removed.
@@ -2159,6 +2170,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         }
 
         if matches!(e_.target.data, Data::ERequireCallTarget) {
+            // Only a constant specifier makes `import.meta.require()` an import record.
+            if let Some(import_meta_loc) = import_meta_require_callee
+                && !matches!(e_.args.slice()[0].data, Data::EString(..))
+            {
+                e_.target = p.value_for_import_meta_require(import_meta_loc, e_.target.loc);
+                return;
+            }
+
             e_.can_be_unwrapped_if_unused = E::CallUnwrap::Never;
 
             // Heuristic: omit warnings inside try/catch blocks because presumably

@@ -103,6 +103,8 @@ pub struct ParseTask<'a> {
     pub(crate) is_entry_point: bool,
     /// The import of this HTML file waits for the onLoad plugins: see `BundleV2::html_import_after_on_load`.
     pub(crate) on_load_decides_html_import: bool,
+    /// False when nothing resolves the import records of the tree, so `import.meta.require("<constant>")` stays a call.
+    pub(crate) links_import_meta_require: bool,
 }
 
 pub enum ParseTaskStage<'a> {
@@ -286,6 +288,7 @@ impl<'a> ParseTask<'a> {
             stage: ParseTaskStage::NeedsSourceCode,
             is_entry_point: false,
             on_load_decides_html_import: false,
+            links_import_meta_require: true,
         }
     }
 
@@ -327,6 +330,7 @@ impl Default for ParseTask<'_> {
             package_name: ast::StoreStr::EMPTY,
             is_entry_point: false,
             on_load_decides_html_import: false,
+            links_import_meta_require: true,
         }
     }
 }
@@ -600,6 +604,7 @@ pub mod parse_worker {
             package_name: ast::StoreStr::EMPTY,
             is_entry_point: false,
             on_load_decides_html_import: false,
+            links_import_meta_require: true,
         };
         let source = Source {
             path: bun_paths::fs::Path {
@@ -2269,6 +2274,8 @@ pub mod parse_worker {
         // JavaScriptCore implements `using` / `await using` natively, so when
         // targeting Bun there is no need to lower them.
         opts.features.lower_using = !target.is_bun();
+        opts.link_import_meta_require =
+            target.is_bun() && task.links_import_meta_require && !task.source_index.is_runtime();
         opts.features.ascii_only = target.is_bun();
         opts.features.hot_module_reloading =
             output_format == options::Format::InternalBakeDev && !task.source_index.is_runtime();

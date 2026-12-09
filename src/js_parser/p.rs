@@ -472,6 +472,11 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
     pub(crate) has_hoisted_mock_stmt: bool,
 
     pub(crate) import_meta_glob_use: crate::lower::import_meta_glob::ImportMetaGlobUse,
+    /// Where `import.meta` starts in the `import.meta.require` callee that `maybe_rewrite_property_access` has just
+    /// turned into the `require` call target. `e_call` takes it, and puts the callee back unless it links the call.
+    pub(crate) import_meta_require_callee: Option<bun_ast::Loc>,
+    /// The file assigns `import.meta.require`, so a call of it may not be a call of Bun's function.
+    pub(crate) import_meta_require_is_assigned: bool,
     pub(crate) import_meta_glob_imports: List<'a, Stmt>,
     /// The `(() => ({ ... }))()` wrappers that `reject_eager_import_meta_globs` makes throw in a CommonJS module.
     pub(crate) import_meta_glob_eager_calls: List<'a, Expr>,
@@ -5761,6 +5766,28 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         }
     }
 
+    /// `import.meta.require`, as the visit leaves a property of `import.meta`.
+    pub(crate) fn value_for_import_meta_require(
+        &mut self,
+        import_meta_loc: bun_ast::Loc,
+        name_loc: bun_ast::Loc,
+    ) -> Expr {
+        let target = Expr {
+            data: js_ast::ExprData::EImportMeta(E::ImportMeta),
+            loc: import_meta_loc,
+        };
+        self.new_expr(
+            E::Dot {
+                target,
+                name: b"require".into(),
+                name_loc,
+                can_be_removed_if_unused: true,
+                ..Default::default()
+            },
+            import_meta_loc,
+        )
+    }
+
     #[inline]
     pub(crate) fn value_for_import_meta_main(&mut self, inverted: bool, loc: bun_ast::Loc) -> Expr {
         if let Some(known) = self.options.import_meta_main_value {
@@ -9355,6 +9382,8 @@ impl<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, 'log, TYPESC
             did_apply_test_feature: false,
             has_hoisted_mock_stmt: false,
             import_meta_glob_use: Default::default(),
+            import_meta_require_callee: None,
+            import_meta_require_is_assigned: false,
             import_meta_glob_imports: BumpVec::new_in(arena),
             import_meta_glob_eager_calls: BumpVec::new_in(arena),
             import_records_for_current_part: BumpVec::new_in(arena),

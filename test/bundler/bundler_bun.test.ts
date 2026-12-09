@@ -377,6 +377,192 @@ error: Hello World`,
       },
     },
   });
+  // https://github.com/oven-sh/bun/issues/50327
+  // The bundle runs from /out, where no path that the source names exists.
+  const importMetaRequireFiles = {
+    "/src/sub/entry.ts": /* ts */ `
+      const values = [
+        import.meta.require("../data.json").version,
+        import.meta["require"]("../data.json").version,
+        (import.meta as any).require("../data.json").version,
+        import.meta.require(\`../data.json\`).version,
+        import.meta.require("../da" + "ta.json").version,
+        import.meta.require("../common.cjs").name,
+        import.meta.require("../module.mjs").name,
+        import.meta.require("pkg").name,
+      ];
+      console.log(values.join(" "));
+    `,
+    "/src/data.json": `{ "version": "9.9.9" }`,
+    "/src/common.cjs": `module.exports = { name: "common" };`,
+    "/src/module.mjs": `export const name = "module";`,
+    "/src/node_modules/pkg/index.js": `exports.name = "pkg";`,
+  };
+  for (const [name, options] of [
+    ["Esm", { format: "esm" }],
+    ["Cjs", { format: "cjs" }],
+    ["MinifySyntax", { format: "esm", minifySyntax: true }],
+  ] as const) {
+    itBundled(`bun/ImportMetaRequireOfConstantIsBundled${name}`, {
+      target: "bun",
+      ...options,
+      outdir: "/out",
+      files: importMetaRequireFiles,
+      onAfterBundle(api) {
+        api.expectFile("/out/entry.js").not.toContain("import.meta.require");
+      },
+      run: { file: "/out/entry.js", stdout: "9.9.9 9.9.9 9.9.9 9.9.9 9.9.9 common module pkg" },
+    });
+  }
+
+  // Each of these calls finds its file only beside the output, so a build that reads one of them as an import fails.
+  itBundled("bun/ImportMetaRequireOtherCallsStayAtRunTime", {
+    target: "bun",
+    outdir: "/out",
+    files: {
+      "/src/entry.ts": /* ts */ `
+        import { sep } from "node:path";
+        const load = (name: string) => import.meta.require(name);
+        const bare = import.meta.require;
+        function neverCalled() {
+          return import.meta.require();
+        }
+        console.log(
+          [
+            load("./runtime.cjs").name,
+            bare("./runtime.cjs").name,
+            import.meta.require(process.argv.length > 99 ? "./missing-a.cjs" : "./runtime.cjs").name,
+            import.meta.require("./runtime.cjs", undefined).name,
+            import.meta?.require("./runtime.cjs").name,
+            import.meta.require?.("./runtime.cjs").name,
+            import.meta.require(import.meta.require("./name.cjs")).name,
+            import.meta.require.resolve("./runtime.cjs") === import.meta.dir + sep + "runtime.cjs",
+            typeof import.meta.require.cache,
+            typeof neverCalled,
+          ].join(" "),
+        );
+      `,
+      "/src/name.cjs": `module.exports = "./runtime.cjs";`,
+    },
+    runtimeFiles: {
+      "/out/runtime.cjs": `module.exports = { name: "runtime" };`,
+    },
+    onAfterBundle(api) {
+      const js = api.readFile("/out/entry.js");
+      for (const written of [
+        `import.meta.require(name)`,
+        `bare = import.meta.require;`,
+        `import.meta.require()`,
+        `import.meta.require(process.argv.length > 99 ? "./missing-a.cjs" : "./runtime.cjs")`,
+        `import.meta.require("./runtime.cjs", undefined)`,
+        `import.meta?.require("./runtime.cjs")`,
+        `import.meta.require?.("./runtime.cjs")`,
+        `import.meta.require(require_name())`,
+        `import.meta.require.resolve("./runtime.cjs")`,
+        `import.meta.require.cache`,
+      ]) {
+        expect(js).toContain(written);
+      }
+    },
+    run: {
+      file: "/out/entry.js",
+      stdout: "runtime runtime runtime runtime runtime runtime runtime true object function",
+    },
+  });
+
+  itBundled("bun/ImportMetaRequireAssignedInTheFileStaysAtRunTime", {
+    target: "bun",
+    outdir: "/out",
+    files: {
+      "/src/entry.ts": /* ts */ `
+        import.meta.require = (name: string) => "wrapped:" + name;
+        console.log(import.meta.require("./data.json"));
+      `,
+      "/src/data.json": `{ "version": "9.9.9" }`,
+    },
+    run: { file: "/out/entry.js", stdout: "wrapped:./data.json" },
+  });
+
+  itBundled("bun/ImportMetaRequireOfMissingConstantIsBuildError", {
+    target: "bun",
+    outdir: "/out",
+    files: {
+      "/src/entry.ts": `console.log(import.meta.require("./missing.json"));`,
+    },
+    bundleErrors: {
+      "/src/entry.ts": [`Could not resolve: "./missing.json"`],
+    },
+  });
+
+  // What a call of require() with a constant does in these places, the call of import.meta.require() does too.
+  itBundled("bun/ImportMetaRequireOfConstantFollowsRequire", {
+    target: "bun",
+    outdir: "/out",
+    external: ["external-pkg"],
+    files: {
+      "/src/entry.ts": /* ts */ `
+        if (false) import.meta.require("./dead.json");
+        let caught = "not thrown";
+        try {
+          import.meta.require("./guarded.json");
+        } catch (error) {
+          caught = "thrown";
+        }
+        console.log(caught, import.meta.require("external-pkg").name);
+      `,
+    },
+    runtimeFiles: {
+      "/out/guarded.json": `{}`,
+      "/out/node_modules/external-pkg/index.js": `exports.name = "external";`,
+    },
+    run: { file: "/out/entry.js", stdout: "thrown external" },
+  });
+
+  for (const target of ["node", "browser"] as const) {
+    itBundled(`bun/ImportMetaRequireIsNotBundledForTarget${target[0].toUpperCase()}${target.slice(1)}`, {
+      target,
+      outdir: "/out",
+      files: {
+        "/src/entry.ts": `console.log(import.meta.require("./data.json"));`,
+        "/src/data.json": `{ "version": "9.9.9" }`,
+      },
+      onAfterBundle(api) {
+        api.expectFile("/out/entry.js").toContain(`import.meta.require("./data.json")`);
+      },
+    });
+  }
+
+  // A bundle with --splitting loads the chunk of a require() with import.meta.require("./chunk-<hash>.js").
+  itBundled("bun/ImportMetaRequireOfChunkIsBundledAgain", {
+    target: "bun",
+    splitting: true,
+    outdir: "/out",
+    files: {
+      "/entry.ts": /* ts */ `
+        import { getTool } from "./registry.ts";
+        console.log(getTool().name);
+      `,
+      "/registry.ts": /* ts */ `
+        export function getTool() {
+          return require("./tool.ts").Tool;
+        }
+      `,
+      "/tool.ts": `export const Tool = { name: "tool" };`,
+    },
+    async onAfterBundle(api) {
+      api.expectFile("/out/entry.js").toMatch(/import\.meta\.require\("\.\/[^"]+\.js"\)/);
+      const again = await Bun.build({
+        entrypoints: [api.join("out/entry.js")],
+        outdir: api.join("again"),
+        target: "bun",
+      });
+      expect(again.logs).toEqual([]);
+      expect(again.outputs.map(output => output.kind)).toEqual(["entry-point"]);
+      expect(await again.outputs[0].text()).not.toContain("import.meta.require");
+    },
+    run: { file: "/again/entry.js", stdout: "tool" },
+  });
+
   if (Bun.version.startsWith("1.4") || Bun.version.startsWith("1.3") || Bun.version.startsWith("1.2")) {
     for (const backend of ["api", "cli"] as const) {
       itBundled("bun/ExportsConditionsDevelopment" + backend.toUpperCase(), {

@@ -3440,6 +3440,11 @@ console.log(<div {...obj} key="after" />);`),
       expectPrinted_(`import("./foo.json", { type: "json" });`, `import("./foo.json", { type: \"json\" })`);
     });
 
+    it("import.meta.require() of a constant stays a call without a bundle", () => {
+      expectPrinted_(`import.meta.require("./foo.json");`, `import.meta.require("./foo.json")`);
+      expectBunPrinted_(`import.meta.require("./foo.json");`, `import.meta.require("./foo.json")`);
+    });
+
     it("import with unicode", () => {
       expectPrinted_(`import { name } from 'modထ';`, `import { name } from "modထ"`);
       expectPrinted_(`import { name } from 'mod\\u1011';`, `import { name } from "modထ"`);

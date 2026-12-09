@@ -4,7 +4,6 @@ import { packages } from "./packages";
 
 export interface Workload {
   name: string;
-  /** The compiler has been tuned on every group but "npm-b". */
   group: "own" | "classic" | "npm-a" | "npm-b";
   extension: "ts" | "js";
   source(): string;

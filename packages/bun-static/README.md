@@ -76,7 +76,41 @@ those keys, or `@function` for the arrays, closures and empty objects made in it
 
 `--explain`, and the error when inference gives up, list where types first mix.
 
-## Results
+## Results with signatures
+
+Measured at `4c4fb36eb`, in the same way as below. The signatures were written for these programs, so none is held out.
+28 of the 32 packages run, 22 of them without a collector (26 and 13 without signatures). Over the 28, CPU is 0.59 of Bun AOT's
+and peak RSS 0.059. Removing the collector from 9 packages left their CPU time as it was (0.99) and cut their RSS to 0.72.
+
+Ten signature files were also tried on held-out inputs (`test/inputs.ts`), and all 1,233 runs agreed with Bun. That is no proof:
+js-yaml's `acyclic` passes, and is false for `&a [*a]`. The other twelve have only seen their benchmark's input.
+
+| Program         | Bun AOT      | Inferred    | With signatures | Collector |
+| --------------- | ------------ | ----------- | --------------- | --------- |
+| acorn           | 1.64 / 91.9  | 1.05 / 7.7  | 1.06 / 6.5      | no        |
+| async           | 1.76 / 76.8  | 0.48 / 7.5  | 0.49 / 7.3      | no        |
+| babel-parser    | 1.20 / 124.0 | 0.37 / 15.0 | 0.35 / 9.2      | no        |
+| babylon         | 0.66 / 62.0  | 0.71 / 4.4  | 0.69 / 4.2      | no        |
+| cache           | 3.50 / 401.4 | 1.90 / 47.2 | 2.03 / 47.9     | no        |
+| cdjs            | 0.46 / 57.1  | 0.43 / 4.7  | 0.44 / 2.6      | no        |
+| diff            | 0.77 / 64.1  | 0.24 / 3.2  | 0.24 / 3.1      | no        |
+| fast-xml-parser | 0.58 / 60.7  | 0.56 / 3.9  | 0.56 / 3.9      | no        |
+| graphql         | 0.79 / 84.0  | 0.60 / 11.4 | 0.60 / 6.0      | no        |
+| hash-map        | 0.62 / 95.9  | 0.29 / 4.3  | 0.28 / 4.3      | no        |
+| js-yaml         | 0.57 / 58.2  | 0.47 / 3.5  | 0.46 / 3.4      | no        |
+| json            | 0.20 / 57.4  | 0.43 / 3.0  | 0.43 / 2.8      | no        |
+| layout          | 1.87 / 62.3  | 1.52 / 4.4  | 1.31 / 2.8      | no        |
+| lodash          | 0.81 / 67.0  | gives up    | 1.29 / 3.8      | yes       |
+| micromark       | 0.75 / 76.7  | 0.55 / 24.0 | 0.46 / 20.6     | yes       |
+| pako            | 2.10 / 55.0  | 1.34 / 4.0  | 1.34 / 3.9      | no        |
+| parse5          | 0.76 / 63.1  | 0.37 / 7.0  | 0.38 / 3.8      | no        |
+| picomatch       | 1.48 / 61.4  | 0.72 / 4.4  | 0.74 / 2.6      | no        |
+| richards        | 0.45 / 39.7  | 0.54 / 4.3  | 0.58 / 2.0      | no        |
+| splay           | 4.79 / 257.3 | 2.18 / 37.8 | 2.17 / 37.8     | no        |
+| yaml            | 1.07 / 83.3  | gives up    | 0.58 / 18.9     | yes       |
+| zod             | 1.00 / 62.0  | 0.77 / 4.8  | 0.75 / 2.6      | no        |
+
+## Results without signatures
 
 Measured at `9f68cca0d` against Bun `b05d24ecf`, built with LTO and a local WebKit. An empty program has an RSS of 30 MB there
 and 2 MB here. Ratios are geometric means against Bun AOT, without annotations, **over the programs that run**.

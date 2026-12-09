@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) struct RequestEnsureRouteBundledCtx<'a> {
     pub(super) req: &'a Request,
-    pub(super) resp: AnyResponse,
+    pub(super) resp: AnyResponse<'a>,
     pub(super) kind: deferred_request::HandlerKind,
     pub(super) route_bundle_index: route_bundle::Index,
 }
@@ -44,7 +44,7 @@ impl RequestEnsureRouteBundledCtx<'_> {
         Ok(())
     }
 
-    fn to_dev_response(&mut self) -> AnyResponse {
+    fn to_dev_response(&mut self) -> AnyResponse<'_> {
         self.resp
     }
 }
@@ -58,7 +58,7 @@ pub(super) enum BundleQueueType {
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Deferral {
     Queued,
-    /// The response is already written (413, 400), so nothing waits for a bundle.
+    /// The response is already written (413, 400) or closed, so nothing waits for a bundle.
     Answered,
 }
 
@@ -240,12 +240,18 @@ impl DevServer {
         req: &Request,
         resp: AnyResponse,
     ) -> crate::Result<Deferral> {
+        // An abort callback that is registered after the connection has closed is never called.
+        if resp.is_closed() {
+            return Ok(Deferral::Answered);
+        }
         let method = Method::which(req.method()).unwrap_or(Method::GET);
 
         match kind {
             deferred_request::HandlerKind::BundledHtmlPage => {
                 let handler = Handler::BundledHtmlPage(ResponseAndMethod {
-                    response: resp,
+                    // SAFETY: `resp` is not closed (checked above). The abort callback drops `handler`, and every
+                    // other caller of `take_handler` responds immediately.
+                    response: unsafe { uws::StoredResponse::new(resp) },
                     method,
                 });
                 let deferred = self.queue_request(bundle_field, route_bundle_index, handler);

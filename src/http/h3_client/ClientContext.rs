@@ -209,6 +209,7 @@ impl ClientContext {
     }
 
     /// Close the connections of fetch session `pool_id` that carry no request.
+    #[inline(never)]
     pub(crate) fn close_idle_sessions(pool_id: u64) {
         let Some(this) = Self::get() else {
             return;

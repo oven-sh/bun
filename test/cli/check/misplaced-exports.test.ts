@@ -14,7 +14,7 @@ const compilerOptions = {
   skipLibCheck: true,
 };
 
-// The errors are those of TypeScript 7.0.2.
+// The errors are those of TypeScript 7.0.2, and those of missing names that it doesn't look up.
 test.concurrent.each<[string, object, string, string[]]>([
   [
     "a return in a namespace in a function",
@@ -32,6 +32,7 @@ test.concurrent.each<[string, object, string, string[]]>([
     [
       "main.ts(3,3): TS1235: A namespace declaration is only allowed at the top level of a namespace or module.",
       "main.ts(7,5): TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "main.ts(7,14): TS2304: Cannot find name 'missing'.",
     ],
   ],
   [
@@ -66,6 +67,7 @@ const b: number = new C().m;
 `,
     [
       "main.ts(3,5): TS1258: A default export must be at the top level of a file or module declaration.",
+      "main.ts(3,20): TS2304: Cannot find name 'missing'.",
       "main.ts(6,5): TS1258: A default export must be at the top level of a file or module declaration.",
       "main.ts(6,20): TS2304: Cannot find name 'absent'.",
       "main.ts(9,7): TS2322: Type '() => void' is not assignable to type 'number'.",
@@ -89,6 +91,7 @@ const b: number = o.m;
 `,
     [
       "main.ts(4,5): TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "main.ts(4,14): TS2304: Cannot find name 'missing'.",
       "main.ts(7,5): TS1231: An export assignment must be at the top level of a file or module declaration.",
       "main.ts(7,14): TS2304: Cannot find name 'absent'.",
       "main.ts(10,7): TS2322: Type '() => void' is not assignable to type 'number'.",
@@ -104,7 +107,10 @@ const b: number = o.m;
   }
 }
 `,
-    ["main.ts(3,5): TS1258: A default export must be at the top level of a file or module declaration."],
+    [
+      "main.ts(3,5): TS1258: A default export must be at the top level of a file or module declaration.",
+      "main.ts(3,20): TS2304: Cannot find name 'missing'.",
+    ],
   ],
   [
     "a decorated method",
@@ -120,6 +126,7 @@ const b: number = o.m;
       "main.ts(2,4): TS1241: Unable to resolve signature of method decorator when called as an expression.",
       "main.ts(2,4): TS1270: Decorator function return type '{ missing: number; }' is not assignable to type 'void | (() => void)'.",
       "main.ts(4,5): TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "main.ts(4,14): TS2304: Cannot find name 'absent'.",
     ],
   ],
   [
@@ -374,6 +381,7 @@ const n: number = new C().q;
     [
       "main.ts(4,3): TS2393: Duplicate function implementation.",
       "main.ts(5,5): TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "main.ts(5,14): TS2304: Cannot find name 'absent'.",
       "main.ts(8,3): TS2393: Duplicate function implementation.",
       "main.ts(10,7): TS2322: Type '{ (): void; (): void; }' is not assignable to type 'number'.",
     ],

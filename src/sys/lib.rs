@@ -2547,7 +2547,7 @@ mod posix_impl {
             })?;
             attributes.push((name.to_vec(), value));
         }
-        attributes.sort_unstable();
+        bun_sort::index_sort::sort_slice(&mut attributes);
         Ok(attributes)
     }
     pub fn ftruncate(fd: Fd, len: i64) -> Maybe<()> {
@@ -4613,7 +4613,7 @@ pub mod darwin {
     use core::ffi::{c_char, c_int, c_void};
     use core::sync::atomic::AtomicU32;
 
-    bun_opaque::opaque_ffi! {
+    bun_opaque::opaque_handle! {
         /// Opaque `os_log_t` handle (`<os/log.h>`).
         pub struct OSLog;
     }

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 
 test("18547", async () => {
   using serve = Bun.serve({
+    port: 0,
     routes: {
       "/:foo": request => {
         request.cookies.set("sessionToken", "123456");

@@ -611,7 +611,7 @@ impl<'p> Checker<'p, '_> {
                     None => SymbolAtLocation::Anonymous(file, self.hir(file).node(function)),
                 }
             }
-            TypeData::Synth(ref shape) => match (shape.symbol, shape.symbol_declared_at) {
+            TypeData::Synth(ref shape) => match (shape.symbol(), shape.symbol_declared_at) {
                 (Some(symbol), _) => SymbolAtLocation::Symbol(symbol),
                 // `getSpreadType`, `getWidenedTypeOfObjectLiteral`
                 (None, Some((file, _, literal))) if literal.is_some() => {

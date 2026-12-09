@@ -577,16 +577,14 @@ pub fn is_one_shot_eval_invocation() -> bool {
     false
 }
 
-extern "C" fn on_jsc_invalid_env_var(name: *const u8, len: usize) {
-    // SAFETY: C++ guarantees `name[..len]` is valid for the call.
-    let name = unsafe { bun_core::ffi::slice(name, len) };
+extern "C" fn on_jsc_invalid_env_var(name: bun_core::ffi::FfiSlice<'_>) {
     bun_core::err_generic!(
         "invalid JSC environment variable\n\n    <b>{}<r>\n\n\
 For a list of options, see this file:\n\n    \
 https://github.com/oven-sh/webkit/blob/main/Source/JavaScriptCore/runtime/OptionsList.h\n\n\
 Environment variables must be prefixed with \"BUN_JSC_\". This code runs before .env files are loaded, so those won't work here.\n\n\
 Warning: options change between releases of Bun and WebKit without notice. This is not a stable API, you should not rely on it beyond debugging something, and it may be removed entirely in a future version of Bun.",
-        bstr::BStr::new(name),
+        bstr::BStr::new(name.as_slice()),
     );
     bun_core::exit(1);
 }
@@ -1465,7 +1463,7 @@ unsafe extern "C" {
     fn JSCInitialize(
         env: *const *const c_char,
         count: usize,
-        cb: extern "C" fn(name: *const u8, len: usize),
+        cb: extern "C" fn(name: bun_core::ffi::FfiSlice<'_>),
         eval_mode: bool,
         one_shot_startup: bool,
         short_lived_globals: bool,

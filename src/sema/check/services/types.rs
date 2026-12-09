@@ -77,16 +77,16 @@ impl<'c, 'p, 's> Services<'c, 'p, 's> {
             }
             TypeData::Synth(ref shape) => {
                 flags |= ObjectFlags::ANONYMOUS;
-                if shape.instantiation_expression.is_some() {
+                if shape.instantiation_expression().is_some() {
                     flags |= ObjectFlags::INSTANTIATION_EXPRESSION_TYPE;
                 }
-                if shape.is_object_rest_type {
+                if shape.is_object_rest_type() {
                     flags |= ObjectFlags::OBJECT_REST_TYPE;
                 }
                 if shape.is_js_literal {
                     flags |= ObjectFlags::JS_LITERAL;
                 }
-                if shape.single_signature_arguments.is_some() {
+                if shape.single_signature_arguments().is_some() {
                     flags |= ObjectFlags::SINGLE_SIGNATURE_TYPE;
                 }
                 if self.c.is_instantiating(shape.mapper) {

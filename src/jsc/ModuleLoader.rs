@@ -238,28 +238,22 @@ pub fn bun_aliases_get(name: &[u8]) -> Option<bun_resolve_builtins::Alias> {
 /// Node's `--expose-internals`.
 pub fn exposed_internal_tag(spec: &[u8]) -> Option<(Vec<u8>, crate::ResolvedSourceTag)> {
     let rest = spec.strip_prefix(b"internal/")?;
-    if !bun_resolve_builtins::expose_internals_enabled() {
+    if !bun_resolve_builtins::expose_internals_enabled()
+        || bun_removable_features::is_removed(bun_removable_features::Feature::InternalForTesting)
+    {
         return None;
     }
     let mut name = Vec::with_capacity(b"internal:".len() + rest.len());
     name.extend_from_slice(b"internal:");
     name.extend_from_slice(rest);
     let tag = crate::ResolvedSourceTag::try_from_name(&name)?;
-    let internal_for_testing = bun_removable_features::Feature::InternalForTesting;
-    if tag.feature() == Some(internal_for_testing)
-        && bun_removable_features::is_removed(internal_for_testing)
-    {
-        return None;
-    }
     Some((name, tag))
 }
 
-/// C++ entry point: whether `data[..len]` names a builtin module.
+/// C++ entry point: whether `str` names a builtin module.
 /// `bun test`'s stand-ins for packages ("vitest", "@jest/globals", "bun:test/vitest") don't count.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn ModuleLoader__isBuiltin(data: *const u8, len: usize) -> bool {
-    // SAFETY: C++ guarantees `data[..len]` is a valid UTF-8 specifier slice.
-    let str = unsafe { bun_core::ffi::slice(data, len) };
+// HOST_EXPORT(ModuleLoader__isBuiltin, c)
+pub fn is_builtin(str: &[u8]) -> bool {
     (str != b"bun:test/vitest"
         && HardcodedModule::Alias::has(str, bun_ast::Target::Bun, Default::default()))
         || exposed_internal_tag(str).is_some()
@@ -267,10 +261,8 @@ unsafe extern "C" fn ModuleLoader__isBuiltin(data: *const u8, len: usize) -> boo
 
 /// Module loader resolve hook: index into the codegen'd `Bun::builtinModuleKeys` of the canonical key a builtin alias
 /// (`"path"`, `"node:path"`, `"bun:sqlite"`) resolves to, or -1.
-#[unsafe(no_mangle)]
-unsafe extern "C" fn ModuleLoader__builtinAliasIndex(data: *const u8, len: usize) -> i32 {
-    // SAFETY: C++ guarantees `data[..len]` is a live 8-bit specifier slice.
-    let str = unsafe { bun_core::ffi::slice(data, len) };
+// HOST_EXPORT(ModuleLoader__builtinAliasIndex, c)
+pub fn builtin_alias_index(str: &[u8]) -> i32 {
     bun_aliases_get(str)
         .and_then(|alias| crate::builtin_module_key_index::get(alias.path.as_bytes()))
         .map_or(-1, i32::from)

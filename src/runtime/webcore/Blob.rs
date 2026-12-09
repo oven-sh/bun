@@ -2396,7 +2396,9 @@ impl BlobExt for Blob {
         check_s3: bool,
     ) -> Blob {
         // ─── S3 (`s3://…`) branch ──────────────────────────────────────────
-        if check_s3 {
+        if check_s3
+            && !bun_removable_features::is_removed(bun_removable_features::Feature::S3Client)
+        {
             if let PathOrFileDescriptor::Path(p) = &*path_or_fd {
                 if p.slice().starts_with(b"s3://") {
                     let vm = global_this.bun_vm();
@@ -4552,36 +4554,26 @@ pub(crate) extern "C" fn Blob__sharedView(
     BlobBytes::InMemory
 }
 
-/// # Safety
-/// `[ptr, ptr+len)` must be a valid readable byte range (or `ptr` null / `len` 0).
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Blob__fromBytes(
+// HOST_EXPORT(Blob__fromBytes, c)
+pub(crate) fn from_bytes(
     global_this: &JSGlobalObject,
-    ptr: *const u8,
-    len: usize,
-) -> RefPtr<RefCountedBlob> {
-    if ptr.is_null() || len == 0 {
+    bytes: &[u8],
+) -> bun_ptr::RefPtr<crate::webcore::blob::RefCountedBlob> {
+    if bytes.is_empty() {
         return Blob::new(Blob::init_empty(global_this));
     }
-    // SAFETY: caller guarantees [ptr, ptr+len) is valid.
-    let bytes = unsafe { bun_core::ffi::slice(ptr, len) }.to_vec();
-    let store = Store::init(bytes);
+    let store = Store::init(bytes.to_vec());
     Blob::new(Blob::init_with_store(store, global_this))
 }
 
 /// Same as Blob__fromBytes but stamps content_type with a copy of `mime`.
-///
-/// # Safety
-/// `[ptr, ptr+len)` must be a valid readable byte range.
-#[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn Blob__fromBytesWithType(
+// HOST_EXPORT(Blob__fromBytesWithType, c)
+pub(crate) fn from_bytes_with_type(
     global_this: &JSGlobalObject,
-    ptr: *const u8,
-    len: usize,
-    mime: CStrRef<'_>,
-) -> RefPtr<RefCountedBlob> {
-    // SAFETY: forwarded from caller's contract.
-    let blob = unsafe { Blob__fromBytes(global_this, ptr, len) };
+    bytes: &[u8],
+    mime: bun_core::CStrRef<'_>,
+) -> bun_ptr::RefPtr<crate::webcore::blob::RefCountedBlob> {
+    let blob = from_bytes(global_this, bytes);
     let mime_slice = mime.to_cstr().to_bytes();
     if !mime_slice.is_empty() {
         blob.content_type
@@ -4607,7 +4599,8 @@ pub(crate) unsafe extern "C" fn Blob__fromMmapWithType(
     {
         // Windows Chrome backend never calls this; if it ever does, fall back to copying.
         // SAFETY: forwarded from caller's contract.
-        return unsafe { Blob__fromBytesWithType(global_this, ptr, len, mime) };
+        let bytes = unsafe { bun_core::ffi::slice(ptr, len) };
+        return from_bytes_with_type(global_this, bytes, mime);
     }
     #[cfg(unix)]
     {

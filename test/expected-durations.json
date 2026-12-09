@@ -52980,6 +52980,10 @@
     "windows": 310,
     "windows-aarch64": 330
   },
+  "cli/check/literals-with-different-members.test.ts": {
+    "default": 600,
+    "asan": 3000
+  },
   "cli/check/many-object-literals-in-one-list.test.ts": {
     "default": 510,
     "asan": 1100,

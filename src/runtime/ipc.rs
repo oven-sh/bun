@@ -222,7 +222,10 @@ impl From<JsError> for IPCSerializationError {
 }
 
 mod advanced {
+    use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
+
     use super::*;
+    use crate::removed_feature::throw_for_removed_feature;
 
     const HEADER_LENGTH: usize = size_of::<IPCMessageType>() + size_of::<u32>();
     // HEADER_LENGTH is a 5-byte compile-time constant; narrowing to u32 is provably safe.
@@ -266,6 +269,16 @@ mod advanced {
         let v = VERSION.to_ne_bytes();
         [IPCMessageType::Version as u8, v[0], v[1], v[2], v[3]]
     };
+
+    fn throw_if_removed(global: &JSGlobalObject) -> JsResult<()> {
+        if is_removed(Feature::ExternalSerializedValues) {
+            return Err(throw_for_removed_feature(
+                global,
+                Feature::ExternalSerializedValues,
+            ));
+        }
+        Ok(())
+    }
 
     pub(super) fn decode_ipc_message(
         data: &[u8],
@@ -321,7 +334,10 @@ mod advanced {
                 }
 
                 let message = &data[HEADER_LENGTH..][..message_len as usize];
-                let deserialized = JSValue::deserialize(message, global)?;
+                throw_if_removed(global)?;
+                let deserialized = removable_body_behind_value!(ExternalSerializedValues, {
+                    JSValue::deserialize(message, global)
+                })?;
 
                 Ok(DecodeIPCMessageResult {
                     bytes_consumed: HEADER_LENGTH_U32 + message_len,
@@ -355,6 +371,7 @@ mod advanced {
         value: JSValue,
         is_internal: IsInternal,
     ) -> Result<usize, IPCSerializationError> {
+        throw_if_removed(global)?;
         // Internal (control) messages never carry user Buffers, and the
         // hardcoded ack/nack packets depend on their bare wire shape.
         let (value, message_type) = match is_internal {
@@ -369,7 +386,9 @@ mod advanced {
             }
         };
 
-        let serialized = value.serialize(global, SerializeFor::AnotherProcess)?;
+        let serialized = removable_body_behind_value!(ExternalSerializedValues, {
+            value.serialize(global, SerializeFor::AnotherProcess)
+        })?;
 
         let size: u32 = u32::try_from(serialized.len()).expect("int cast");
 

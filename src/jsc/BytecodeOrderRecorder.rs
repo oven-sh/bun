@@ -7,6 +7,7 @@
 
 use bun_bundler::bytecode_order::{self, CodeNames, RecordedFunction, RecordedSource, Recording};
 use bun_core::ffi::FfiSlice;
+use bun_sort::SharedSort;
 
 use crate::generated_bindgen::bytecode_order_recorder::{
     BytecodeOrderNames, BytecodeOrderTextKind,
@@ -114,7 +115,7 @@ fn write_digests(vm: &VirtualMachine, graph: &'static bun_standalone_graph::Grap
             format!("internal:{id} - -\n")
         });
     });
-    lines.sort();
+    lines.shared_sort();
     if let Err(err) = write_replacing(path, lines.concat().as_bytes()) {
         bun_core::Output::err(
             err,
@@ -207,7 +208,7 @@ fn write_order_file(graph: &'static bun_standalone_graph::Graph) {
     // A text imports a chunk by its path in the executable.
     let mut chunk_paths: Vec<&[u8]> = Vec::new();
     graph.for_each_path(&mut |path| chunk_paths.push(path));
-    chunk_paths.sort_unstable();
+    chunk_paths.shared_sort();
     chunk_paths.dedup();
     let mut named: Vec<bytecode_order::Named<'_>> = texts
         .iter()
@@ -388,7 +389,7 @@ pub(crate) fn names_for_testing(
     let mut chunk_paths: Vec<&[u8]> = bun_core::strings::split(chunk_paths.unwrap_or(b""), b"\n")
         .filter(|path| !path.is_empty())
         .collect();
-    chunk_paths.sort_unstable();
+    chunk_paths.shared_sort();
     let chunk = |is_esm| bytecode_order::Named::Chunk {
         text,
         is_esm,

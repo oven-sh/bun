@@ -1,5 +1,6 @@
 //! `bun pm diff` — show what changed between two versions of a package (or a package and a folder/tarball).
 
+use bun_sort::{SharedSort, SortByNumber};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write as _;
@@ -825,7 +826,7 @@ fn with_published_versions(
             edits.push((at, end, published));
         }
     });
-    bun_collections::index_sort::sort_vec_unstable_by(&mut edits, |a, b| a.0.cmp(&b.0));
+    bun_collections::index_sort::sort_slice_unstable_by(&mut edits, |a, b| a.0.cmp(&b.0));
     let mut out: Vec<u8> = Vec::with_capacity(manifest.len());
     let mut copied = 0usize;
     for (at, end, published) in &edits {
@@ -1533,12 +1534,14 @@ fn compare_all(
         &mut parts,
     );
     let largest = parts.iter().map(|(memory, _)| memory.likely).max();
+    let mut parts_by_memory = BTreeMap::new();
+    for (at, (memory, part)) in parts.into_iter().enumerate() {
+        parts_by_memory.insert((memory.at_most, at), part);
+    }
     let shared = Guarded::new(Queue {
         running: Vec::with_capacity(workers),
         beside_largest: largest.unwrap_or(0).clamp(MIN_BESIDE, MAX_BESIDE),
-        parts: (parts.into_iter().enumerate())
-            .map(|(at, (memory, part))| ((memory.at_most, at), part))
-            .collect(),
+        parts: parts_by_memory,
     });
     let has_room = Condvar::new();
     let work = || {
@@ -1675,7 +1678,8 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         }
     }
     if let Some(n) = &norm_new {
-        let mut seen: BTreeSet<&Vec<u8>> = norm_old.iter().flat_map(|o| &o.imports).collect();
+        let mut seen: BTreeSet<&Vec<u8>> = BTreeSet::new();
+        seen.extend(norm_old.iter().flat_map(|o| &o.imports));
         for imp in &n.imports {
             if seen.insert(imp) {
                 change.new_imports.push(imp.clone());
@@ -1900,7 +1904,7 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
         .chain(right.files.keys())
         .map(Vec::as_slice)
         .collect();
-    paths.sort_unstable();
+    paths.shared_sort();
     paths.dedup();
     for path in paths {
         let old = left.files.get(path).map(Vec::as_slice);
@@ -2413,7 +2417,7 @@ fn collect_notes(
     }
     let mut invisible: Vec<_> = changes.iter().filter(|c| c.gained_invisible > 0).collect();
     if !invisible.is_empty() {
-        invisible.sort_by_key(|c| core::cmp::Reverse(c.gained_invisible));
+        invisible.sort_by_number(|c| core::cmp::Reverse(c.gained_invisible));
         let (shown, more) = invisible.split_at(if colors {
             invisible.len().min(6)
         } else {
@@ -2720,7 +2724,7 @@ fn install_view(json: &bun_ast::Expr, field: &[u8], bump: &Bump) -> Vec<(Vec<u8>
         }
         _ => {}
     }
-    pairs.sort_unstable();
+    pairs.shared_sort();
     pairs
 }
 
@@ -2853,7 +2857,8 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
         // Of several entries with one name the first counts, so it is inserted last.
         let mut old_versions = BTreeMap::new();
         old_versions.extend(o.iter().rev().map(|(name, ver)| (name, ver)));
-        let new_names: BTreeSet<_> = n.iter().map(|(name, _)| name).collect();
+        let mut new_names = BTreeSet::new();
+        new_names.extend(n.iter().map(|(name, _)| name));
         let mut bumps: Vec<String> = Vec::new();
         for (name, ver) in &n {
             match old_versions.get(name) {
@@ -3666,7 +3671,7 @@ fn rebase_key_onto(
         .filter(|m| m.gen_line >= shown.skipped)
         .map(|m| ((m.orig_line, m.orig_col), (m.gen_line, m.gen_col)))
         .collect();
-    at.sort_unstable();
+    at.sort_numbers();
     key.map.retain_mut(|m| {
         let original = (m.orig_line, m.orig_col);
         match at.get(at.partition_point(|it| it.0 < original)) {

@@ -94,6 +94,18 @@ impl PushedContextualTypes {
         nodes
     }
 
+    /// True if a type that may contain type variables is pushed for `node`, among the lowest `examined` entries.
+    fn has_type_variables(&self, file: FileId, node: ExprId) -> bool {
+        let lower = (self.with_type_variables)
+            .partition_point(|&at| (at as usize) < Self::SEARCHED_ONE_BY_ONE);
+        let is_lower = self.with_type_variables[..lower].iter().any(|&at| {
+            let info = &self.infos[at as usize];
+            info.file == file && info.node == node
+        });
+        let mut places = self.higher.get(&(file, node)).into_iter().flatten();
+        is_lower || places.any(|at| self.with_type_variables.binary_search(at).is_ok())
+    }
+
     #[inline]
     fn has_node_with_type_variables(&self, file: FileId) -> bool {
         let mut infos = (self.with_type_variables.iter()).map(|&at| &self.infos[at as usize]);
@@ -664,7 +676,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let atoms = &self.atoms();
                 shape
                     .props
-                    .shared_sort_by(|a, b| atoms.bytes(a.name).cmp(atoms.bytes(b.name)));
+                    .shared_sort_by_as_go(|a, b| atoms.bytes(a.name).cmp(atoms.bytes(b.name)));
                 // `patternForType`
                 if for_context == IncludePatternInType::Yes {
                     shape.literal = if has_computed_names {
@@ -818,6 +830,11 @@ impl<'p, 's> Checker<'p, 's> {
             is_cache,
             are_literals_around_pushed: None,
         });
+    }
+
+    /// True if `node` is one of `pushed_with_type_variables`, after `has_pushed_with_type_variables`.
+    pub(super) fn is_pushed_with_type_variables(&self, file: FileId, node: ExprId) -> bool {
+        self.contextual.has_type_variables(file, node)
     }
 
     /// The nodes of `file` with a pushed type that may contain type variables.
@@ -2755,8 +2772,22 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getInferenceContext`: the index in `inference_contexts` of the context `e` is checked
     /// under.
     pub(super) fn get_inference_context(&self, file: FileId, e: ExprId) -> Option<usize> {
-        self.inference_contexts
-            .iter()
+        let mut contexts = self.inference_contexts.iter();
+        if self.inference_contexts.are_many() {
+            let hir = self.hir(file);
+            let mut highest = None;
+            hir.find_ancestor(hir.node(e), |node| {
+                if let NodeData::Expr(e) = hir.data(node) {
+                    highest = highest.max(self.inference_contexts.highest_place_of(file, e));
+                }
+                false
+            });
+            if highest.is_some() {
+                return highest;
+            }
+            contexts = self.inference_contexts[..InferenceContexts::SEARCHED_ONE_BY_ONE].iter();
+        }
+        contexts
             .rposition(|info| info.file == file && self.is_node_descendant_of(file, e, info.node))
     }
 

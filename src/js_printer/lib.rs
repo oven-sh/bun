@@ -10,6 +10,7 @@
 #![feature(adt_const_params)]
 
 pub mod error;
+use bun_sort::SortByNumber;
 pub use error::{Error, Result};
 
 use bun_collections::VecExt;
@@ -7628,7 +7629,7 @@ pub fn print_ast<'a, const ASCII_ONLY: bool, const GENERATE_SOURCE_MAP: bool>(
             }
         }
 
-        top_level_symbols.sort_unstable_by(rename::StableSymbolCount::less_than);
+        top_level_symbols.sort_by_number(rename::StableSymbolCount::order);
 
         minify_renamer.allocate_top_level_symbol_slots(&symbols, &top_level_symbols)?;
         // `None` if the JS parser did not build `tree`: an empty file, a data loader.

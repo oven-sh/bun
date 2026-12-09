@@ -13,8 +13,9 @@ use crate::bind::{
     SymbolId, UNREACHABLE, entered_clauses,
 };
 use crate::util::{FxHashSet, SharedSort};
-use bun_sort_by_number::{SortByNumber, number_of_pair};
+use bun_sort::{SortByNumber, number_of_pair};
 use smallvec::{SmallVec, smallvec};
+use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
 
 mod dominators;
@@ -4932,7 +4933,7 @@ impl<'p, 's> Checker<'p, 's> {
         let base = match *self.data(target) {
             TypeData::Ref { target: base, .. } => base,
             TypeData::Tuple { .. } => return self.has_tuple_base(source, target),
-            TypeData::Synth(ref shape) if shape.constructed_by.0.is_some() => {
+            TypeData::Synth(ref shape) if shape.constructed_by().0.is_some() => {
                 return source == target;
             }
             _ => return false,
@@ -6635,7 +6636,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         call_statements_by_symbol.sort_by_u32(|&(symbol, _)| symbol.0);
-        finally_block_ends.sort_unstable();
+        finally_block_ends.sort_numbers();
         finally_block_ends.dedup();
         NarrowingIndex {
             first_narrowing_node: first_nodes,
@@ -7640,9 +7641,13 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_marked_by_export_specifier(file, symbol) {
             return u32::MAX;
         }
+        let assignments = bound.assignments_to(symbol);
+        if assignments.is_empty() {
+            return 0;
+        }
         let declaring_function = function_or_source_file_of(hir, hir.node(pat));
         let mut last = ExprId::NONE;
-        for &(_, assignment) in bound.assignments_to(symbol) {
+        for &(_, assignment) in assignments {
             let node = hir.node(assignment);
             match is_marked_in_nested_function(hir, declaring_function, node) {
                 None => {}
@@ -7661,8 +7666,12 @@ impl<'p, 's> Checker<'p, 's> {
         let Some(pat) = self.name_of_value_declaration(file, symbol) else {
             return false;
         };
+        let assignments = bound.assignments_to(symbol);
+        if assignments.is_empty() {
+            return false;
+        }
         let declaring_function = function_or_source_file_of(hir, hir.node(pat));
-        bound.assignments_to(symbol).iter().any(|&(_, assignment)| {
+        assignments.iter().any(|&(_, assignment)| {
             let node = hir.node(assignment);
             bound.get_assignment_target_kind(hir, assignment) == AssignmentKind::Definite
                 && is_marked_in_nested_function(hir, declaring_function, node).is_some()
@@ -11003,19 +11012,21 @@ impl<'p, 's> Checker<'p, 's> {
     /// `isInCompoundLikeAssignment`: `x = x + 1` is `x += 1` expanded, and a `0` isn't assumed to
     /// keep its literal type.
     pub(super) fn is_in_compound_like_assignment(&self, file: FileId, target: ExprId) -> bool {
-        let hir = self.hir(file);
+        let (hir, bound) = (self.hir(file), self.bound(file));
         // `IsAssignmentExpression(target, excludeCompoundAssignment)`
         if !matches!(
-            self.bound(file).get_assignment_target(hir, target),
+            bound.get_assignment_target(hir, target),
             Some(AssignmentTarget::Assign(None))
         ) {
             return false;
         }
-        // `GetAssignmentTarget` passes no binary expression on its way to the one it returns.
-        let parent = hir.parent(hir.node(target));
-        let NodeData::Expr(assignment) =
-            hir.data(hir.find_ancestor_kind(parent, Kind::BinaryExpression))
-        else {
+        let mut left = target;
+        while let ControlFlow::Continue(pattern) =
+            bound.get_assignment_target_or_pattern_around(hir, left)
+        {
+            left = pattern;
+        }
+        let Parent::Expr(assignment) = bound.parent_of_expr(left) else {
             return false;
         };
         // `isCompoundLikeAssignment`, `isShiftOperatorOrHigher`

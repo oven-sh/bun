@@ -856,7 +856,7 @@ JSC_DEFINE_HOST_FUNCTION(functionSerialize,
     (JSGlobalObject * lexicalGlobalObject,
         CallFrame* callFrame))
 {
-    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(StructuredClone, functionSerialize);
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(ExternalSerializedValues, functionSerialize);
     auto* globalObject = uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject);
     auto& vm = JSC::getVM(globalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
@@ -894,7 +894,8 @@ JSC_DEFINE_HOST_FUNCTION(functionSerialize,
 }
 JSC_DEFINE_HOST_FUNCTION(functionDeserialize, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(StructuredClone, functionDeserialize);
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(ExternalSerializedValues, functionDeserialize);
+    BUN_BEGIN_REMOVABLE_ENTRY_POINT(StructuredClone, Abort, JSC::EncodedJSValue)
     auto& vm = JSC::getVM(globalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     JSValue value = callFrame->argument(0);
@@ -923,6 +924,7 @@ JSC_DEFINE_HOST_FUNCTION(functionDeserialize, (JSGlobalObject * globalObject, Ca
     }
 
     RELEASE_AND_RETURN(throwScope, JSValue::encode(SerializedScriptValue::fromBytes(*globalObject, bytes)));
+    BUN_END_REMOVABLE_ENTRY_POINT
 }
 
 extern "C" JSC::EncodedJSValue ByteRangeMapping__findExecutedLines(
@@ -932,6 +934,7 @@ JSC_DEFINE_HOST_FUNCTION(functionCodeCoverageForFile,
     (JSGlobalObject * globalObject,
         CallFrame* callFrame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(CodeCoverage, functionCodeCoverageForFile);
     VM& vm = globalObject->vm();
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 

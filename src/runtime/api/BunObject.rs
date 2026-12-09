@@ -1301,6 +1301,19 @@ pub(crate) fn mmap(cx: &mut JsScope<'_>, path: &[u8], options: &MMapOptions) -> 
 }
 
 fn get_s3_default_client(global_this: &JSGlobalObject, _: &JSObject) -> JsResult<JSValue> {
+    if bun_removable_features::is_removed(bun_removable_features::Feature::S3Client) {
+        let constructor =
+            crate::generated_bindgen::s3_client::js_S3Client::get_constructor(global_this);
+        return Ok(crate::removed_feature::stand_in_for_removed_instance(
+            global_this,
+            constructor,
+        ));
+    }
+    create_s3_default_client(global_this)
+}
+
+#[inline(never)] // --trim cuts S3 at this call.
+fn create_s3_default_client(global_this: &JSGlobalObject) -> JsResult<JSValue> {
     // NOTE (layering): `RareData::s3_default_client` body lives in
     // `bun_jsc::rare_data::_accessor_body` and names `bun_runtime::s3` types.
     // That can't compile in `bun_jsc`, so port the body here where the S3

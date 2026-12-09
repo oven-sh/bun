@@ -2290,7 +2290,8 @@ const taken: unknown[] = [];
 for (let size = 64 * 1024 * 1024; size >= 64 * 1024; size /= 2) {
   try { for (;;) taken.push(new Uint8Array(size)); } catch {}
 }
-for (let size = 16 * 1024 * 1024; size >= 512; size /= 2) {
+// Shorter strings would use up what malloc keeps for small blocks, and the first buffer needs one for its weak handle.
+for (let size = 16 * 1024 * 1024; size >= 16 * 1024; size /= 2) {
   for (const eighths of [14, 12, 10, 8]) {
     try { for (;;) taken.push("x".repeat((size / 8) * eighths)); } catch {}
   }
@@ -2307,7 +2308,6 @@ console.log("caught", caught, made > 0);
 `,
         });
         await build(String(folder));
-        // Which allocation meets the limit first depends on the limit. At 3 GB it was often the ArrayBuffer's own C++ object.
         for (const limit of [1048576, 2097152, 3145728])
           await expectWithAddressSpaceUsedUp(limit, String(folder), "caught RangeError true\n");
       },

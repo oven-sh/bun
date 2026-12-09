@@ -1044,6 +1044,7 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
                             );
                         }
                     } else if raw_text_has_code
+                        && matches!(&chunk.content, crate::chunk::Content::Javascript(js) if js.module_info.is_some())
                         && may_have_module_code_features(&code_result.buffer)
                     {
                         // A chunk with a record and no bytecode (its entry point is JSON, text, HTML, ...): the

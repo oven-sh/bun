@@ -34,8 +34,8 @@ function eachMode(run: (mode: LoaderMode) => BundlerTestRunOptions): BundlerTest
   });
 }
 
-// An executable's pre-resolved module graph: where it starts, and its header words. null without a graph.
-function prelinkedGraph(outfile: string) {
+// An executable's module table: its rows (`CompiledModuleGraphFile`, 52 bytes each), and the flags word.
+function moduleTable(outfile: string) {
   const file = readFileSync(outfile);
   const trailer = file.lastIndexOf("\n---- Bun! ----\n", undefined as any, "latin1");
   expect(trailer).toBeGreaterThan(0);
@@ -44,8 +44,13 @@ function prelinkedGraph(outfile: string) {
   const base = offsets - Number(file.readBigUInt64LE(offsets));
   const modules = { offset: file.readUInt32LE(offsets + 8), length: file.readUInt32LE(offsets + 12) };
   const flags = file.readUInt32LE(offsets + 28);
+  return { modules, flags, u8: (at: number) => file[base + at], u32: (at: number) => file.readUInt32LE(base + at) };
+}
+
+// An executable's pre-resolved module graph: where it starts, and its header words. null without a graph.
+function prelinkedGraph(outfile: string) {
+  const { modules, flags, u32 } = moduleTable(outfile);
   if (!(flags & (1 << 11))) return null; // Flags::HAS_PRELINKED_MODULE_GRAPH
-  const u32 = (at: number) => file.readUInt32LE(base + at);
   // Records chained after the module table, in `Flags` bit order, up to the graph's `StringPointer`.
   let at = modules.offset + modules.length;
   if (flags & (1 << 5)) at += (modules.length / 52) * 4; // source hashes
@@ -85,6 +90,21 @@ function prelinkedModuleFeatures(outfile: string) {
     .sort((a, b) => a - b)
     .map(flags => ({ importMeta: (flags & 0b001) !== 0, topLevelAwait: (flags & 0b100) !== 0 }));
   return { linkedPayload, modules };
+}
+
+// The record of each module that has one of its own, which is every chunk with bytecode when there is no graph: the
+// module_info body of its row (`analyze_transpiled_module::Body`). Its first byte has the flags of
+// `prelinkedModuleFeatures`, and the word at byte 4 is the number of requests.
+function moduleInfoBodies(outfile: string) {
+  const { modules, u8, u32 } = moduleTable(outfile);
+  const bodies: { requests: number; importMeta: boolean; topLevelAwait: boolean }[] = [];
+  for (let row = modules.offset; row < modules.offset + modules.length; row += 52) {
+    const [body, length] = [u32(row + 32), u32(row + 36)];
+    if (length === 0) continue;
+    const flags = u8(body);
+    bodies.push({ requests: u32(body + 4), importMeta: (flags & 0b001) !== 0, topLevelAwait: (flags & 0b100) !== 0 });
+  }
+  return bodies;
 }
 
 // `requests` distinct external specifiers, "p0000" up: side-effect imports, then one named import. Byte writes into
@@ -1253,61 +1273,60 @@ describe.concurrent("bundler", () => {
     }));
   }
 
-  // AwaitOfWrappedImport in a chunk that gets a record and no bytecode. JavaScriptCore runs out of stack on the long
-  // expression when it compiles the function around it, which is after it has compiled the module's own code: the
-  // build reports that and goes on (so this is not an itBundled case), and the record still says what the module's
-  // code needs. Serial, as itBundled's cases that call Bun.build in this process are.
-  test.serial(
-    "compile/prelinked/AwaitOfWrappedImportWithoutBytecode",
-    async () => {
-      using dir = tempDir("compile-prelinked-without-bytecode", {
-        "entry.ts": `
-          import { x } from "./tla";
-          import("./tla").then(again => console.log("again", again.x === x));
-          console.log("entry", x);
-          export const neverCalled = (a: number) => ${Buffer.alloc(200_000, "a+").toString()}a;
-        `,
-        "tla.ts": `
-          await Promise.resolve();
-          console.log("tla");
-          export const x = 1;
-        `,
-      });
-      const outfile = join(String(dir), isWindows ? "app.exe" : "app");
-      const build = await Bun.build({
-        entrypoints: [join(String(dir), "entry.ts")],
-        compile: { outfile },
-        bytecode: true,
-        format: "esm",
-        throw: false,
-      });
-      expect({ success: build.success, logs: build.logs.map(log => String(log.message)) }).toEqual({
-        success: true,
-        logs: [expect.stringContaining("Failed to generate bytecode")],
-      });
-      expect(prelinkedModuleFeatures(outfile)).toEqual({
-        linkedPayload: false,
-        modules: [{ importMeta: false, topLevelAwait: true }],
-      });
-      for (const { mode, env } of loaderModes) {
-        await using proc = Bun.spawn({
-          cmd: [...launcher, outfile],
-          env: { ...bunEnv, ...env },
-          stdout: "pipe",
-          stderr: "pipe",
+  // BannerFooter/BlockPair around a chunk whose bytecode the build could not make. JavaScriptCore runs out of stack on
+  // the long expression when it compiles the function around it, which is after it has compiled the module's own
+  // code: the build reports that and goes on (so this is not an itBundled case), and the record still says what
+  // JavaScriptCore found in the module's code. With an order file, the chunk is compiled in another place, into the
+  // one payload. Serial, as itBundled's cases that call Bun.build in this process are.
+  for (const ordered of [false, true]) {
+    test.serial(
+      `compile/prelinked/BannerFooter/BlockPairWithoutBytecode${ordered ? "WithOrderFile" : ""}`,
+      async () => {
+        using dir = tempDir("compile-prelinked-without-bytecode", {
+          "entry.ts": `
+            console.log("entry");
+            globalThis.neverCalled = (a: number) => ${Buffer.alloc(200_000, "a+").toString()}a;
+          `,
+          "app.order": "v3\nS 0123456789abcdef\n",
         });
-        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-        expect({ mode, stdout, stderr, exitCode }).toEqual({
-          mode,
-          stdout: "tla\nentry 1\nagain true\n",
-          stderr: "",
-          exitCode: 0,
+        const outfile = join(String(dir), isWindows ? "app.exe" : "app");
+        const build = await Bun.build({
+          entrypoints: [join(String(dir), "entry.ts")],
+          compile: ordered ? { outfile, bytecodeOrder: join(String(dir), "app.order") } : { outfile },
+          bytecode: true,
+          format: "esm",
+          banner: `{`,
+          footer: `console.log("footer", typeof import.meta.url); }`,
+          throw: false,
         });
-      }
-    },
-    // What itBundled gives its compile cases: a debug build takes seconds to link an executable.
-    isCI ? undefined : isDebug ? Infinity : 30_000,
-  );
+        // This is how the build says that the chunk has no bytecode, which is what makes this case.
+        expect(build.logs.map(log => String(log.message))).toEqual([
+          expect.stringContaining("Failed to generate bytecode"),
+        ]);
+        expect(prelinkedModuleFeatures(outfile)).toEqual({
+          linkedPayload: ordered,
+          modules: [{ importMeta: true, topLevelAwait: false }],
+        });
+        for (const { mode, env } of loaderModes) {
+          await using proc = Bun.spawn({
+            cmd: [...launcher, outfile],
+            env: { ...bunEnv, ...env },
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+          expect({ mode, stdout, stderr, exitCode }).toEqual({
+            mode,
+            stdout: "entry\nfooter string\n",
+            stderr: "",
+            exitCode: 0,
+          });
+        }
+      },
+      // What itBundled gives its compile cases: a debug build takes seconds to link an executable.
+      isCI ? undefined : isDebug ? Infinity : 30_000,
+    );
+  }
 
   // An entry has 16 bits for its request index, and JSC refuses a graph module with more than 65535 requests. A chunk
   // at the limit gets a graph whose last request has index 65534. One more request and the chunk gets no graph.
@@ -1322,7 +1341,27 @@ describe.concurrent("bundler", () => {
         expect(prelinkedRequests(api.outfile)).toEqual(
           requests === 65535 ? { requestCounts: [65535], importRequests: [65534] } : null,
         );
+        // Without a graph, the chunk's own record is in its row.
+        expect(moduleInfoBodies(api.outfile)).toEqual(
+          requests === 65535 ? [] : [{ requests, importMeta: false, topLevelAwait: false }],
+        );
       },
     });
   }
+
+  // That record is written after the chunk is compiled too: it says what JavaScriptCore found in the final text, which
+  // has no await here.
+  itBundled("compile/prelinked/AwaitThatIsNotPrintedWithoutGraph", {
+    compile: true,
+    bytecode: true,
+    format: "esm",
+    packages: "external",
+    files: { "/entry.js": Buffer.concat([requestLimitEntry(65536), Buffer.from("if (false) await 0;\n")]) },
+    onAfterBundle(api) {
+      expect({ graph: prelinkedRequests(api.outfile), bodies: moduleInfoBodies(api.outfile) }).toEqual({
+        graph: null,
+        bodies: [{ requests: 65536, importMeta: false, topLevelAwait: false }],
+      });
+    },
+  });
 });

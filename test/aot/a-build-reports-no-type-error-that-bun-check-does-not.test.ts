@@ -467,6 +467,35 @@ console.log(Object.keys(faces).length, faces["\\u{1F600}"], new Faces()["\\u{1F6
     errors: [],
     stdout: "7:1\n",
   },
+  "callbacks for a function that makes a class in each call, in a file whose import lacks its extension": {
+    files: {
+      "main.ts": `import { unit } from "./unit";
+const makeShape = (name: string, area: (side: number) => number) => {
+  class Shape {
+    name = name;
+    constructor(readonly side: number) {}
+    area() {
+      return area(this.side);
+    }
+  }
+  return Shape;
+};
+const Square = makeShape("square", side => side * side);
+const Cross = makeShape("cross", function (side) {
+  return side * side * 5;
+});
+console.log(new Square(2).area() * unit, new Cross(2).name, new Cross(2).area() * unit);
+`,
+      "unit.ts": `export const unit = 1;\n`,
+      "package.json": `{ "name": "shapes", "type": "module" }\n`,
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: { strict: true, module: "node16", target: "esnext", moduleResolution: "node16", noEmit: true },
+        files: ["main.ts"],
+      }),
+    },
+    errors: [],
+    stdout: "4 cross 20\n",
+  },
 };
 
 // The plainest folder there is: a package.json and one file. What Bun itself provides is no error there.

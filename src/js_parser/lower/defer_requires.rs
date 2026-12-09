@@ -24,6 +24,7 @@ use bun_ast::symbol::Kind;
 use bun_ast::{self as js_ast, B, E, Expr, G, ImportKind, Loc, Ref, S, Stmt, StoreRef};
 use bun_collections::VecExt;
 use bun_core::strings;
+use bun_sort::{SharedSort, SortByNumber};
 
 use crate::p::P;
 
@@ -337,7 +338,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, '_, TS, SCAN> {
             }
             let deferred = found.candidates.iter().filter(|it| it.is_deferred);
             let mut deferred: Vec<u32> = deferred.filter_map(|it| it.record).collect();
-            deferred.sort_unstable();
+            deferred.sort_numbers();
             let before = loaded_now.len();
             loaded_now = (self.while_loading.requires.iter())
                 .filter(|it| deferred.binary_search(it).is_err())
@@ -346,7 +347,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, '_, TS, SCAN> {
             if loaded_now.len() == before {
                 break;
             }
-            loaded_now.sort_unstable();
+            loaded_now.shared_sort();
         }
 
         // A property has nothing to wait for if the module is loaded by then.
@@ -382,7 +383,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, '_, TS, SCAN> {
             let kind = if is_for_property { b'p' } else { b'f' };
             (self.while_loading.deferred).extend(candidate.record.map(|it| (it, kind)));
         }
-        self.while_loading.deferred.sort_unstable();
+        self.while_loading.deferred.sort_numbers();
         found.depth
     }
 
@@ -495,7 +496,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, '_, TS, SCAN> {
                     }
                 }
                 keys.push(b"__proto__".to_vec());
-                keys.sort_unstable();
+                keys.shared_sort();
                 if keys.iter().zip(keys.iter().skip(1)).any(|(a, b)| a == b) {
                     return;
                 }
@@ -700,7 +701,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, '_, TS, SCAN> {
         let mut by_rollup: Vec<&[u8]> = names()
             .filter_map(|it| it.strip_prefix(b"hasRequired"))
             .collect();
-        by_rollup.sort_unstable();
+        by_rollup.shared_sort();
         let is_loader = |it: &js_ast::Symbol| match it.original_name.strip_prefix(b"require") {
             _ if it.kind == Kind::Unbound => false,
             Some([b'_', ..]) if is_by_esbuild => true,

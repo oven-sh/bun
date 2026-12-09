@@ -5,6 +5,7 @@ use super::pm_diff_command::Threads;
 use super::pm_diff_relayout::relayout;
 use bun_alloc::Arena;
 use bun_ast::Symbol;
+use bun_sort::{SharedSort, SortByNumber};
 use core::cell::Cell;
 use core::cmp::Ordering;
 use core::ops::Range;
@@ -816,7 +817,7 @@ impl<'r: 'o + 'n, 'o, 'n> Namer<'r, 'o, 'n> {
             })
             .map(|sym| sym.original_name)
             .collect();
-        taken.sort_unstable();
+        taken.shared_sort();
         taken.dedup();
         Namer {
             names,
@@ -979,7 +980,7 @@ fn flatten(root: &bun_ast::Scope) -> (Vec<FlatScope>, Vec<u32>, u32) {
         let at = out.len() as u32;
         own.extend((scope.members.values()).map(|m| (m.loc.start, m.ref_.inner_index())));
         own.extend(scope.generated.iter().map(|r| (i32::MAX, r.inner_index())));
-        own.sort_unstable();
+        own.sort_numbers();
         let start = members.len() as u32;
         members.extend(own.drain(..).map(|(_, symbol)| symbol));
         out.push(FlatScope {
@@ -1026,14 +1027,13 @@ fn pair_scopes<'a>(
     let mut order: Vec<usize> = (0..new.len()).filter(|&j| new[j].weight >= BIG).collect();
     if !order.is_empty() {
         // (kind, weight, index) of each old scope that has no pair yet.
-        let mut unpaired: BTreeSet<(u8, u32, usize)> = (0..old.len())
-            .filter(|&i| old[i].weight >= BIG / 2)
-            .map(|i| (old[i].kind as u8, old[i].weight, i))
-            .collect();
+        let mut unpaired: BTreeSet<(u8, u32, usize)> = BTreeSet::new();
+        let big = (0..old.len()).filter(|&i| old[i].weight >= BIG / 2);
+        unpaired.extend(big.map(|i| (old[i].kind as u8, old[i].weight, i)));
         let mut old_used = vec![false; old.len()];
         let mut new_used = vec![false; new.len()];
         // Heaviest first, so the one scope that matters most gets first pick.
-        order.sort_by_key(|&j| core::cmp::Reverse(new[j].weight));
+        order.sort_by_number(|&j| core::cmp::Reverse(new[j].weight));
         for j in order {
             let (kind, weight) = (new[j].kind as u8, new[j].weight);
             let first = |from, to| unpaired.range((kind, from, 0)..(kind, to, 0)).next();
@@ -1071,7 +1071,7 @@ fn pair_scopes<'a>(
 
 /// Between two matched anchors, leftovers whose fingerprint drifted (a use count crossed a bucket) are still
 /// almost certainly the same symbols; pair off those with the same `key` in order.
-fn rematch_runs<T, K: Ord>(
+fn rematch_runs<T, K: Ord + bun_sort::NumberKey>(
     aligned: &mut Vec<(Option<usize>, Option<usize>)>,
     a: &[T],
     b: &[T],
@@ -1089,8 +1089,8 @@ fn rematch_runs<T, K: Ord>(
         }
         let mut olds: Vec<usize> = run.iter().filter_map(|p| p.0).collect();
         let mut news: Vec<usize> = run.iter().filter_map(|p| p.1).collect();
-        olds.sort_by_key(|&i| key(&a[i]));
-        news.sort_by_key(|&j| key(&b[j]));
+        olds.sort_by_number(|&i| key(&a[i]));
+        news.sort_by_number(|&j| key(&b[j]));
         let (run_start, mut o, mut n) = (out.len(), 0, 0);
         while o < olds.len() || n < news.len() {
             let order = match (olds.get(o), news.get(n)) {
@@ -1104,7 +1104,10 @@ fn rematch_runs<T, K: Ord>(
             n += usize::from(take_new);
         }
         // The old side's order, then the new side's for what is only there.
-        out[run_start..].sort_unstable_by_key(|&(i, j)| (i.is_none(), i, j));
+        out[run_start..].sort_by_number(|&(i, j)| {
+            let number = |index: Option<usize>, none| index.map_or(none, |it| it as u32);
+            (number(i, u32::MAX), number(j, 0))
+        });
     }
     *aligned = out;
 }
@@ -1169,7 +1172,7 @@ fn align<T>(a: &[T], b: &[T], key: impl Fn(&T) -> u64) -> Vec<(Option<usize>, Op
         // the LCS of `a2[i..]` and `b2[j..]`.
         let words = m2.div_ceil(64);
         let mut keys: Vec<u64> = a2.iter().map(&key).collect();
-        keys.sort_unstable();
+        keys.sort_numbers();
         keys.dedup();
         let mut places = vec![0u64; keys.len() * words];
         for (j, y) in b2.iter().rev().enumerate() {

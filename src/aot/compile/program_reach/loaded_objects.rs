@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use core::cell::OnceCell;
 
 use bun_sema::atom::{Atom, known};
@@ -186,7 +187,7 @@ impl FileScan<'_, '_> {
             _ => None,
         });
         let mut found: Vec<SymbolId> = exported.chain(without_expression).collect();
-        found.sort_unstable();
+        found.sort_numbers();
         found.dedup();
         found
     }

@@ -22,6 +22,7 @@
 //!   `after_work_cb` when it completes.
 //! - A handle keeps the process alive while it is started and ref'd ([`RefState`]).
 
+use bun_sort::SharedSort;
 use core::cell::Cell;
 use core::convert::Infallible;
 use core::ffi::{c_int, c_uint, c_void};
@@ -478,8 +479,10 @@ impl UvLoop {
         // On Windows libuv calls back in the order of the sends.
         if cfg!(windows) {
             self.asyncs.update(|_, walking| {
-                // SAFETY: a listed handle is live.
-                walking.sort_by_cached_key(|&async_| age(&unsafe { HandleRef::new(async_) }.body));
+                walking.shared_sort_by_cached_key(|&async_| {
+                    // SAFETY: a listed handle is live.
+                    age(&unsafe { HandleRef::new(async_) }.body)
+                });
             });
         }
         // SAFETY: the loop's thread, and the callback is the last use of the handle.

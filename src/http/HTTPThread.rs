@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use core::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::time::Instant;
@@ -561,7 +562,7 @@ impl HttpThread {
     /// One resume per request. A resume can queue the next one, which waits for the next turn.
     fn drain_queued_receive_resumes(&mut self) {
         let mut queued = core::mem::take(&mut *INBOX.receive_resumes.lock());
-        queued.sort_unstable();
+        queued.sort_numbers();
         queued.dedup();
         for id in queued {
             if let Some(carrier) = self.carrier_of(id) {

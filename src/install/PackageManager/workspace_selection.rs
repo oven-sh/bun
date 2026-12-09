@@ -653,7 +653,7 @@ impl LinkTargets {
         importers: impl Iterator<Item = Option<PackageNameHash>>,
     ) -> LinkTargets {
         let mut importers: Vec<Option<PackageNameHash>> = importers.collect();
-        index_sort::sort_vec_unstable_by(&mut importers, |a, b| a.cmp(b));
+        index_sort::sort_slice_unstable_by(&mut importers, |a, b| a.cmp(b));
         importers.dedup();
         LinkTargets {
             importers: importers.into_boxed_slice(),

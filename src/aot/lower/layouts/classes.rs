@@ -9,6 +9,7 @@ use bun_sema::hir::{
     self, BinOp, ClassId, ExprId, ExprKind, Flags, FnId, FnKind, MemberId, PropKey,
 };
 use bun_sema::program::{FileId, Sym};
+use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -150,7 +151,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 MemberName::Symbol(_) | MemberName::Private(_) => {}
             }
         }
-        accessor_keys.sort_unstable();
+        accessor_keys.sort_numbers();
         accessor_keys.dedup();
         let is_field =
             |entry: &&ClassMember| !entry.is_static && entry.kind == ObjectMemberKind::Field;
@@ -1075,7 +1076,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 added.push((first, property));
             }
         }
-        added.sort_unstable();
+        added.sort_numbers();
         added.into_iter().map(|(_, property)| property).collect()
     }
 

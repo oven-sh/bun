@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use core::mem::offset_of;
 use core::ops::Range;
 
@@ -81,7 +82,8 @@ pub fn apply(executable: &mut dyn ImageBytes, plan: &TrimPlan) -> Result<TrimSum
     let removed_ranges: Vec<AddressRange> = removable.iter().map(|item| item.range).collect();
     editor.remove_relocations_in(&removed_ranges)?;
     write_removal_state(&mut editor, sections.state, plan)?;
-    let file_bytes_saved = (editor.remove_ranges(&cut_plan.cuts)?).saturating_sub(given_back);
+    let file_bytes_saved =
+        (editor.remove_ranges(&cut_plan.cuts, &cut_plan.fills)?).saturating_sub(given_back);
     Ok(TrimSummary {
         removed: plan.removed(),
         cut_bytes: cut_plan.cut_bytes() - cut_bytes_of_table,
@@ -251,7 +253,7 @@ fn merge_removable_bytes(
         can_be_cut: planned.can_be_cut,
         can_be_filled: planned.can_be_filled,
     }));
-    removable.sort_by_key(|item| item.range.start);
+    removable.sort_by_number(|item| item.range.start);
     removable
 }
 
@@ -479,7 +481,7 @@ fn collect_removed_ranges(plan: &TrimPlan, state_address: u64) -> Vec<RemovedRan
         .iter()
         .map(|entry| (entry.range, entry.named_feature));
     let mut ascending: Vec<(AddressRange, Feature)> = removed.chain(refused).collect();
-    ascending.sort_by_key(|(range, _)| range.start);
+    ascending.sort_by_number(|(range, _)| range.start);
     let mut records = Vec::with_capacity(ascending.len());
     for (range, feature) in ascending {
         push_removed_range(&mut records, range, feature, state_address);

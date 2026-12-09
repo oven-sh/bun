@@ -2,6 +2,7 @@
 //! export (`OTEL_BSP_*` semantics), builds the OTLP request once and fans it
 //! out to every configured exporter.
 
+use bun_sort::SortByNumber;
 use bun_threading::{Condvar, Guarded, RwLock};
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::collections::VecDeque;
@@ -870,7 +871,7 @@ impl Processor {
         let mut asked: Vec<_> = (retries.iter().filter(|r| r.is_asked_by_server))
             .map(|r| (r.payload.seq, r.payload.pending.load(Ordering::Acquire)))
             .collect();
-        asked.sort_unstable();
+        asked.sort_numbers();
         let only_waits_for_servers = |seq: u64| {
             let asked = &asked[asked.partition_point(|a| a.0 < seq)..];
             let count = asked.partition_point(|a| a.0 == seq);

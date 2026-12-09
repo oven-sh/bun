@@ -9,6 +9,7 @@ use crate::bind::{Decl, FnOwner, MemberOwner, Parent, SymbolId};
 use crate::table::Handle;
 use crate::util::{PositionSet, SharedSort, in_order_of_decimal_text};
 use bun_collections::index_sort;
+use bun_sort::SortByNumber;
 use smallvec::{SmallVec, smallvec};
 
 #[path = "unlisted_intersections.rs"]
@@ -664,7 +665,11 @@ impl<'s> Builder<'s> {
         self.position(name).is_some()
     }
     fn reserve(&mut self, more: usize) {
-        self.shape.props.reserve_exact(more);
+        // Each declaration, base type or constituent adds its own, and the arena keeps what is reallocated.
+        match self.shape.props.is_empty() {
+            true => self.shape.props.reserve_exact(more),
+            false => self.shape.props.reserve(more),
+        }
         let all = self.shape.props.len() + more;
         if all > FEW && all * 2 > self.names.slots.len() {
             self.reserve_names(all);
@@ -1054,7 +1059,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    fn shape_memo(&mut self, key: TypeId, build: impl FnOnce(&mut Self) -> Shape<'s>) -> Built<'p> {
+    fn shape_memo(&mut self, key: TypeId, build: impl FnMut(&mut Self) -> Shape<'s>) -> Built<'p> {
         self.shape_memo_or(key, build, |_| Shape::new_in(self.arena))
     }
 
@@ -1147,10 +1152,10 @@ impl<'p, 's> Checker<'p, 's> {
     fn shape_memo_or(
         &mut self,
         key: TypeId,
-        build: impl FnOnce(&mut Self) -> Shape<'s>,
-        meanwhile: impl FnOnce(&mut Self) -> Shape<'s>,
+        mut build: impl FnMut(&mut Self) -> Shape<'s>,
+        mut meanwhile: impl FnMut(&mut Self) -> Shape<'s>,
     ) -> Built<'p> {
-        self.shape_memo_bound(MemberBinding::Late, key, build, meanwhile)
+        self.shape_memo_bound(MemberBinding::Late, key, &mut build, &mut meanwhile)
     }
 
     /// `binding` is `MemberBinding::Early` if `build` resolves the members from `earlySymbols` and
@@ -1159,8 +1164,8 @@ impl<'p, 's> Checker<'p, 's> {
         &mut self,
         binding: MemberBinding,
         key: TypeId,
-        build: impl FnOnce(&mut Self) -> Shape<'s>,
-        meanwhile: impl FnOnce(&mut Self) -> Shape<'s>,
+        build: &mut dyn FnMut(&mut Self) -> Shape<'s>,
+        meanwhile: &mut dyn FnMut(&mut Self) -> Shape<'s>,
     ) -> Built<'p> {
         if let Some(shape_handle) = self.p.shapes.handle(&self.task, &key) {
             return Built {
@@ -1754,7 +1759,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let mut resolved = self.shape_memo_bound(
                     binding,
                     key,
-                    |c| {
+                    &mut |c| {
                         if are_provisional && key == ty {
                             c.mark_tainted_from(c.frames.len() - 1);
                         }
@@ -1764,7 +1769,7 @@ impl<'p, 's> Checker<'p, 's> {
                         let bases = BaseMembers::Inherited;
                         c.build_declared_shape(target, under, binding, bases, Some(key), Some(ty))
                     },
-                    |c| {
+                    &mut |c| {
                         // `resolveObjectTypeMembers`: the declared members, then the base types,
                         // then the members of those.
                         let is_bound = !c.is_late_binding(key);
@@ -2949,7 +2954,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `isStaticPrivateIdentifierProperty`
     pub(super) fn is_static_private_name(&self, prop: &Prop) -> bool {
         matches!(self.value_declaration_of_prop(prop), Some((file, Decl::Member(m))) if {
-            let member = &self.hir(file)[m];
+            let member = &self.trees_of_any_file(file).hir[m];
             matches!(member.key, PropKey::Private(_)) && member.flags.contains(Flags::STATIC)
         })
     }
@@ -3579,7 +3584,7 @@ impl<'p, 's> Checker<'p, 's> {
         if names.is_empty() {
             return None;
         }
-        names.sort_unstable_by_key(|it| (it.0, it.1));
+        names.sort_by_number(|it| (it.0, it.1));
         self.declared_names
             .push(DeclaredNames { symbol: sym, names });
         Some(self.declared_names.len() - 1)
@@ -3751,7 +3756,7 @@ impl<'p, 's> Checker<'p, 's> {
         // `resolveStructuredTypeMembers`: the members of a class need its base constructor type, so
         // a cycle is detected here.
         let _ = self.members(constructor);
-        self.quick_initializers.pop();
+        self.pop_quick_initializer();
         let is_frame_cacheable = self.leave(Query::BaseConstructor(class)).is_ok();
         if self.left_a_cycle {
             let stored = (self.end_scope_as(scope, false)).unwrap_or_else(|_| self.cycle_result());
@@ -6594,7 +6599,8 @@ impl<'p, 's> Checker<'p, 's> {
         let Some((file, Decl::Member(m))) = self.files().value_declaration(sym) else {
             return false;
         };
-        let (hir, bound) = (self.hir(file), self.bound(file));
+        let trees = self.trees_of_any_file(file);
+        let (hir, bound) = (&trees.hir, &trees.bound);
         let (type_params, owner) = match bound.member_owner[m.idx()] {
             MemberOwner::Class(c) => (hir[c].type_params, bound.class_symbol[c.idx()]),
             MemberOwner::Interface(i) => (hir[i].type_params, bound.interface_symbol[i.idx()]),
@@ -9796,7 +9802,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn resolve_union_type_members(
         &mut self,
         ty: TypeId,
-        meanwhile: impl FnOnce(&mut Self) -> Shape<'s>,
+        meanwhile: impl FnMut(&mut Self) -> Shape<'s>,
     ) -> Members<'p> {
         let built = self.shape_memo_or(
             ty,

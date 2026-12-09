@@ -659,10 +659,8 @@ impl<'a> Build<'a> {
         let order_files = self.options.aot.order_files.as_slice();
         let order_files = if order_files.is_empty() {
             Vec::new()
-        } else if self.options.aot.hides_names() {
-            order_names::put_written_names(order_files, &output.texts)
         } else {
-            order_names::put_short_names(order_files, &output.texts)
+            order_names::put_listed_names(order_files, &output.texts)
         };
         let clock = &mut self.clock;
         let provider = self.provider;

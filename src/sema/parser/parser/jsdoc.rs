@@ -370,7 +370,7 @@ fn is_jsdoc_only_token(at: JSDocScannerState) -> bool {
 
 // ───────────────────────────── calls from jsdoc.go into parser.go ─────────────────────────────
 
-impl<const GENERAL: bool, const COMMENTS: bool> Syntax for Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Syntax for Parser<'_, GENERAL> {
     fn next_token(&mut self, from: usize) -> JSDocScannerState {
         if self.has_failed() {
             return self.rejected_state();
@@ -499,7 +499,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Syntax for Parser<'_, GENERAL, C
     }
 }
 
-impl<'a, const GENERAL: bool, const COMMENTS: bool> Parser<'a, GENERAL, COMMENTS> {
+impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     /// The lexer's `ScannerState`.
     fn state(&self) -> JSDocScannerState {
         if self.has_failed() {

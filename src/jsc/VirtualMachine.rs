@@ -3223,7 +3223,11 @@ impl VirtualMachine {
     ) -> crate::CrateResult<&JSInternalPromise> {
         match then {
             AfterPreloads::Main => self.load_main_after_preloads(),
-            AfterPreloads::TestFile => self.load_test_file(),
+            AfterPreloads::TestFile => {
+                bun_removable_features::removable_body_behind_value!(Test, {
+                    self.load_test_file()
+                })
+            }
             AfterPreloads::Nothing => {
                 let loaded = crate::JSPromise::resolved_promise(self.global(), JSValue::UNDEFINED);
                 self.set_pending_internal_promise(Some(loaded));
@@ -4105,7 +4109,7 @@ impl VirtualMachine {
             if !self.hot_reload_deferred.get() {
                 break;
             }
-            self.reload();
+            bun_removable_features::removable_body_behind_value!(HotReload, { self.reload() });
             // This reload wasn't started by a task, so run its microtasks here before the loop sleeps.
             self.tick();
         }

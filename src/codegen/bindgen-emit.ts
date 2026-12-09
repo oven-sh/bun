@@ -1129,6 +1129,15 @@ ${
 }`;
 }
 
+/** Not `destroy`: what `finalize` enters would count as used by every built-in that makes an instance. */
+const methodsOfCellInClassInfo = (type: ClassType) => [
+  `&${type.cpp}::analyzeHeap`,
+  ...(cppExtraMemorySize(type, "heapSnapshot") ? [`&${type.cpp}::estimatedSize`] : []),
+  ...(type.internalFields.length > 0 || type.estimatedSize ? ["JSC::SlotVisitor", "JSC::AbstractSlotVisitor"] : []).map(
+    visitor => `static_cast<void (*)(JSC::JSCell*, ${visitor}&)>(&${type.cpp}::visitChildren)`,
+  ),
+];
+
 /** What the cell's ClassInfo points at, and \`create\`. */
 function cppSourceForCell(type: ClassType, guards: Guards): string {
   const { name, refCounted, cpp } = type;
@@ -1136,13 +1145,22 @@ function cppSourceForCell(type: ClassType, guards: Guards): string {
   const guard = guardOfClass(type, guards);
   const finalize = classSymbolName(type, "finalize");
   const finalized = `static_cast<${cpp}*>(cell)->${payload}`;
+  // Kept code names `s_info` to test a value. What the GC calls through it needs an instance, so it stays with whatever calls `create`.
+  const keepWithInstances = (!guard || type.base ? [] : methodsOfCellInClassInfo(type))
+    .map(
+      method =>
+        `    ${tableEntryRecord(removableFeatures(), `${cpp}::s_info`, guard!.feature, "Abort", method)}
+    asm volatile("" ::"r"(${method}));
+`,
+    )
+    .join("");
   const create = `
 const JSC::ClassInfo ${cpp}::s_info = { ${asciiLiteral(name)}, &Base::s_info, nullptr, nullptr, CREATE_METHOD_TABLE(${cpp}) };
 static_assert(sizeof(${cpp}) == ${offsetOfPayload(type) + (refCounted ? 8 : 0)});
 ${type.internalFields.map((field, i) => `static_assert(OBJECT_OFFSETOF(${cpp}, m_${field}) == ${offsetOfInternalField(i)});\n`).join("")}
 ${cpp}* ${cpp}::create(JSC::VM& vm, JSC::Structure* structure${refCounted ? ", void* wrapped" : ""})
 {
-${refCounted ? `    static_assert(OBJECT_OFFSETOF(${cpp}, m_wrapped) == ${offsetOfPayload(type)});\n` : ""}    auto* object = new (NotNull, JSC::allocateCell<${cpp}>(vm${refCounted ? "" : ", allocationSize()"})) ${cpp}(vm, structure${refCounted ? ", wrapped" : ""});
+${keepWithInstances}${refCounted ? `    static_assert(OBJECT_OFFSETOF(${cpp}, m_wrapped) == ${offsetOfPayload(type)});\n` : ""}    auto* object = new (NotNull, JSC::allocateCell<${cpp}>(vm${refCounted ? "" : ", allocationSize()"})) ${cpp}(vm, structure${refCounted ? ", wrapped" : ""});
     object->finishCreation(vm);
     return object;
 }

@@ -1,5 +1,6 @@
 //! DNS resolver — JSC bindings.
 
+use bun_sort::SortByNumber;
 use core::cell::Cell;
 use core::ffi::c_int;
 use core::mem::{ManuallyDrop, MaybeUninit};
@@ -775,7 +776,7 @@ fn complete_together(answers: &mut dyn Iterator<Item = (Answered, DNSLookup, Vec
         ready.extend(lookups.map(|it| (it, Rc::clone(&answered))));
     }
     // A callback finds the promises settled.
-    ready.sort_by_key(|it| matches!(it.0.caller, Caller::Node(..)));
+    ready.sort_by_number(|it| matches!(it.0.caller, Caller::Node(..)));
     let vm = VirtualMachine::get();
     for (lookup, answered) in ready.into_iter().take_while(|_| !vm.is_shutting_down()) {
         lookup.complete(&answered);

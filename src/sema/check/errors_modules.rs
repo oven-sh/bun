@@ -35,6 +35,9 @@ use crate::util::SharedSort;
 use bun_collections::ArrayHashMap;
 use std::sync::Arc;
 
+/// The declarations that `alias_leads_to_file` has followed, and the files (`None`) whose exports it has.
+type SeenAliases = crate::util::FxHashSet<(FileId, Option<Decl>)>;
+
 /// State that's constant for a whole file.
 struct Cx<'a> {
     file: FileId,
@@ -1614,7 +1617,7 @@ impl Checker<'_, '_> {
             .map_or(&alone[..], |it| it.files);
         let this = files.file_symbol(file);
         let leads = |of: FileId| {
-            let mut seen = Vec::new();
+            let mut seen = Default::default();
             (self.hir(of).specifier_uses.iter()).any(|it| {
                 !matches!(it.kind, SpecifierKind::Import | SpecifierKind::SideEffect)
                     && files
@@ -1626,7 +1629,7 @@ impl Checker<'_, '_> {
                         })
             }) || (self.symbols_of_alias_declarations(of).iter()).any(|(&decl, &sym)| {
                 self.is_alias_checked(of, decl)
-                    && self.alias_leads_to_file(of, decl, sym, file, (&mut seen, 0))
+                    && self.alias_leads_to_file(of, decl, sym, file, &mut seen)
             })
         };
         let mut checked = component
@@ -1682,11 +1685,10 @@ impl Checker<'_, '_> {
         decl: Decl,
         sym: Sym,
         file: FileId,
-        (seen, depth): (&mut Vec<FileId>, u32),
+        seen: &mut SeenAliases,
     ) -> bool {
         let (hir, files) = (self.hir(of), self.files());
-        // An alias of itself.
-        if depth > 32 {
+        if !seen.insert((of, Some(decl))) {
             return false;
         }
         let (spec, is_namespace) = match decl {
@@ -1729,13 +1731,7 @@ impl Checker<'_, '_> {
                     |(&decl, &local)| {
                         files.symbol(local).name == name
                             && !matches!(decl, Decl::ExportSpec(_) | Decl::ExportStarAs(_))
-                            && self.alias_leads_to_file(
-                                module.file,
-                                decl,
-                                local,
-                                file,
-                                (seen, depth + 1),
-                            )
+                            && self.alias_leads_to_file(module.file, decl, local, file, seen)
                     },
                 );
         }
@@ -1747,21 +1743,20 @@ impl Checker<'_, '_> {
                     .declaration_of_alias_symbol(target)
                     .is_some_and(|(of, decl)| {
                         self.is_in_import_cycle_with(of, file)
-                            && self.alias_leads_to_file(of, decl, target, file, (seen, depth + 1))
+                            && self.alias_leads_to_file(of, decl, target, file, seen)
                     })
         })
     }
 
     /// `getNamedMembers` of the type of `module` resolves what it exports, with the `export =` of what it exports with `*`.
-    fn exports_lead_to_file(&self, module: Sym, file: FileId, seen: &mut Vec<FileId>) -> bool {
+    fn exports_lead_to_file(&self, module: Sym, file: FileId, seen: &mut SeenAliases) -> bool {
         let (of, files) = (module.file, self.files());
         if module != files.file_symbol(of)
             || !self.is_in_import_cycle_with(of, file)
-            || seen.contains(&of)
+            || !seen.insert((of, None))
         {
             return false;
         }
-        seen.push(of);
         let hir = self.hir(of);
         hir.stmts.iter().any(|it| {
             matches!(it.kind, StmtKind::ExportStar { spec, .. }
@@ -1773,7 +1768,7 @@ impl Checker<'_, '_> {
             matches!(
                 decl,
                 Decl::ExportSpec(_) | Decl::ExportStarAs(_) | Decl::ExportExpr(_)
-            ) && self.alias_leads_to_file(of, decl, sym, file, (seen, 0))
+            ) && self.alias_leads_to_file(of, decl, sym, file, seen)
         })
     }
 
@@ -1856,7 +1851,7 @@ impl Checker<'_, '_> {
             return false;
         }
         // `getExportsOfModuleWorker` resolves the aliases that are exported beside it.
-        let mut seen = Vec::new();
+        let mut seen = Default::default();
         for (name, symbol) in files.each_export(module) {
             if name == known::export_equals || !files.flags(symbol).contains(SymFlags::ALIAS) {
                 continue;
@@ -1867,7 +1862,7 @@ impl Checker<'_, '_> {
             if of != file {
                 continue;
             }
-            if self.alias_leads_to_file(file, decl, symbol, file, (&mut seen, 0)) {
+            if self.alias_leads_to_file(file, decl, symbol, file, &mut seen) {
                 return false;
             }
             let hir = self.hir(file);

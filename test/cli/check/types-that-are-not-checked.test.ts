@@ -4,7 +4,14 @@ import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
 
-const base = { strict: true, target: "es2022", module: "preserve", lib: ["es2022"], types: [] };
+const base = {
+  strict: true,
+  target: "es2022",
+  module: "preserve",
+  lib: ["es2022"],
+  types: [],
+  skipLibCheck: true,
+};
 const wrong = "export const text: string = 1;\n";
 const skipped = (files: string) => `Skipped type checking ${files} because noCheck is on. No syntax errors.`;
 

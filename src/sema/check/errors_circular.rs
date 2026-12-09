@@ -351,38 +351,38 @@ impl Checker<'_, '_> {
             }
             false
         };
-        if matches!(hir[func].kind, FnKind::Getter | FnKind::Setter) {
-            // Accessors of classes, interfaces and type literals are reported with the property they declare.
-            if let FnOwner::Expr(e) = fn_owner {
-                // `symbolToString`: the name of the symbol's first declaration.
-                let symbol = match bound.parent_of_expr(e) {
-                    Parent::Prop(p) => {
-                        let first = self.first_declaration_of_literal_member(file, p);
-                        Some(hir[first].pos)
-                    }
-                    _ => None,
-                };
-                let getter = (hir[func].kind == FnKind::Getter).then_some(func);
-                let setter = match getter {
-                    Some(getter) => (self.sibling_accessor(file, getter, FnKind::Setter))
-                        .map(|(_, setter)| setter),
-                    None => Some(func),
-                };
-                let setter = setter.filter(|&s| {
-                    let node = hir[s].effective_set_accessor_type_annotation_node(hir);
-                    node.is_some()
-                });
-                match (getter, setter) {
-                    (Some(getter), _) if hir[getter].ret.is_some() => {
-                        report_at_name(self, getter, 2502, symbol)
-                    }
-                    (_, Some(setter)) => report_at_name(self, setter, 2502, symbol),
-                    (Some(getter), None) => {
-                        no_implicit_any && report_at_name(self, getter, 7023, symbol)
-                    }
-                    (None, None) => false,
-                };
-            }
+        if let FnOwner::Expr(e) = fn_owner
+            && matches!(hir[func].kind, FnKind::Getter | FnKind::Setter)
+        {
+            // `symbolToString`: the name of the symbol's first declaration.
+            let symbol = match bound.parent_of_expr(e) {
+                Parent::Prop(p) => {
+                    let first = self.first_declaration_of_literal_member(file, p);
+                    Some(hir[first].pos)
+                }
+                _ => None,
+            };
+            let getter = (hir[func].kind == FnKind::Getter).then_some(func);
+            let setter = match getter {
+                Some(getter) => {
+                    (self.sibling_accessor(file, getter, FnKind::Setter)).map(|(_, setter)| setter)
+                }
+                None => Some(func),
+            };
+            let setter = setter.filter(|&s| {
+                let node = hir[s].effective_set_accessor_type_annotation_node(hir);
+                node.is_some()
+            });
+            match (getter, setter) {
+                (Some(getter), _) if hir[getter].ret.is_some() => {
+                    report_at_name(self, getter, 2502, symbol)
+                }
+                (_, Some(setter)) => report_at_name(self, setter, 2502, symbol),
+                (Some(getter), None) => {
+                    no_implicit_any && report_at_name(self, getter, 7023, symbol)
+                }
+                (None, None) => false,
+            };
         } else if hir[func].ret.is_some() {
             let ret = hir[func].ret;
             let start = start_of_type(hir, ret);

@@ -344,11 +344,11 @@ fn run<R>(
     );
     let first_frame = ResetEvent::default();
     std::thread::scope(|scope| {
-        let progress_thread = scope.spawn(|| {
+        let progress_thread = std::thread::Builder::new().spawn_scoped(scope, || {
             show_progress(&progress, &is_done, &style, initial_delay, &first_frame);
         });
         // Without a delay, the check starts once the line is drawn, however late its thread runs.
-        if initial_delay.is_zero() {
+        if initial_delay.is_zero() && progress_thread.is_ok() {
             first_frame.wait();
         }
         let progress = Some(&progress);
@@ -362,9 +362,11 @@ fn run<R>(
             provided,
             |report| {
                 is_done.store(true, Ordering::Release);
-                progress_thread.thread().unpark();
-                // Wait until the progress line is erased before printing anything else.
-                let _ = progress_thread.join();
+                if let Ok(progress_thread) = progress_thread {
+                    progress_thread.thread().unpark();
+                    // Wait until the progress line is erased before printing anything else.
+                    let _ = progress_thread.join();
+                }
                 then(report)
             },
         )
@@ -539,6 +541,7 @@ impl CheckCommand {
         if options.aot {
             compile_check::exec(ctx, options)
         }
+        bun_threading::thread_pool::exit_without_any_thread();
         short_run::expect_many_threads();
         let (cwd, command_line) = (working_directory(), &options.command_line);
         // The closure returns the report so that it's never dropped. The process exits instead.

@@ -29,7 +29,9 @@ pub mod c_thunks;
 // (global mimalloc). `Arena` is the real per-heap `MimallocArena` — unlike
 // `bumpalo::Bump`, it supports per-allocation free + realloc, so `ArenaVec`
 // no longer leaks on grow.
-pub use mimalloc_arena::{BlockChunk, FreeInProgress, MimallocArena};
+pub use mimalloc_arena::{
+    BlockChunk, CAN_DISCARD_PAGES, FreeInProgress, MimallocArena, discard_whole_pages,
+};
 pub type Arena = MimallocArena;
 mod baby_vec;
 pub use baby_vec::BabyVec;

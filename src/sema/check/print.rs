@@ -3748,7 +3748,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         // An `InstantiationExpressionType` that's the type of its type query is printed as that query.
         if let TypeData::Synth(shape) = self.c.data(ty)
             && let Some(InstantiationExpression::TypeNode(file, node)) =
-                shape.instantiation_expression
+                shape.instantiation_expression()
             && matches!(self.c.hir(file)[node].kind, TypeNodeKind::Typeof { .. })
         {
             let declared = self.c.type_from_node(file, node);
@@ -3808,7 +3808,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 Identity::Instance(target)
             }
             TypeData::Synth(shape) => {
-                if let Some(symbol) = shape.symbol
+                if let Some(symbol) = shape.symbol()
                     && self.should_emit_type_of_symbol(symbol, SymFlags::VALUE)
                 {
                     return self.symbol_to_type_node(symbol, true, Vec::new());
@@ -3823,7 +3823,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                     },
                     Some((file, pos, _)) => Identity::Declaration(file, pos),
                     // `getInstantiatedTypePart` creates a symbol.
-                    None => Identity::Type(shape.instantiation_target.unwrap_or(ty)),
+                    None => Identity::Type(shape.instantiation_target().unwrap_or(ty)),
                 }
             }
             _ => Identity::Type(ty),
@@ -5686,7 +5686,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
         let (file, func, composed) = self.c.sig_decl(signature)?;
         let mapper = match of.map(|of| self.c.data(of)) {
             // `resolveAnonymousTypeMembers`: `instantiateSignatures(.., t.mapper)`
-            Some(TypeData::Synth(shape)) if shape.instantiation_target.is_some() => shape.mapper,
+            Some(TypeData::Synth(shape)) if shape.instantiation_target().is_some() => shape.mapper,
             _ => match self.c.steps_of_sig_mapper(file, func, composed) {
                 Some((_, last)) => last,
                 None => composed,

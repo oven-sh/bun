@@ -53335,6 +53335,10 @@
     "default": 900,
     "asan": 4500
   },
+  "cli/check/type-queries-in-generic-aliases.test.ts": {
+    "default": 600,
+    "asan": 4000
+  },
   "cli/check/type-queries-of-missing-type-exports.test.ts": {
     "default": 900,
     "asan": 4500

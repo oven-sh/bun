@@ -3,6 +3,7 @@
 import { setSyntheticAllocationLimitForTesting } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe } from "harness";
+import { MiB, outcome, outOfMemory, repeated, withStringLimit } from "../url/string-limit";
 import testData from "./urlpatterntestdata.json";
 
 const kComponents = ["protocol", "username", "password", "hostname", "port", "pathname", "search", "hash"] as const;
@@ -440,6 +441,62 @@ describe("URLPattern", () => {
       stdout: "RangeError Out of memory\n".repeat(3) + "false false false\n",
       stderr: "",
       exitCode: 0,
+    });
+  });
+
+  // A component that makes a URL longer than a string can be aborted the process. These tests lower the limit of a
+  // string to 1 MiB, which is also the most characters that the URL parser writes then. The parser writes six
+  // characters for each U+00E9. WTF encodes a user name and a password before the parser sees them, so the lowered
+  // limit does not reach them, and no test here has them.
+  describe("a component that is too long for a URL, with the limit lowered", () => {
+    const tooLong = repeated(200_000);
+    const fits = repeated(100_000);
+    // The parser writes three characters for a space, and lowercases a host.
+    const spaces = repeated(400_000, " ");
+    const longHost = repeated(1_100_000, "A");
+
+    test("an input does not match", () => {
+      const any = new URLPattern({});
+      withStringLimit(MiB, () => {
+        expect({
+          search: any.test({ search: tooLong }),
+          hash: any.test({ hash: tooLong }),
+          string: any.test("http://a/?" + tooLong),
+          relative: any.test("?" + tooLong, "http://a/"),
+          base: any.test("x", "http://a/?" + tooLong),
+          exec: any.exec({ search: tooLong }),
+          // A path with no "/" takes another branch.
+          pathname: [any.test({ pathname: "/" + spaces }), any.test({ pathname: spaces })],
+          hostname: any.test({ hostname: longHost }),
+          fits: any.test({ search: fits, hash: fits, username: fits, password: fits, pathname: "/" + fits }),
+        }).toEqual({
+          search: false,
+          hash: false,
+          string: false,
+          relative: false,
+          base: false,
+          exec: null,
+          pathname: [false, false],
+          hostname: false,
+          fits: true,
+        });
+      });
+    });
+
+    // A pattern has at most a 40th as many characters as a string can have, so a component of a pattern is never too
+    // long for a URL. The base URL can be.
+    test("a pattern throws a RangeError for a base URL that is too long", () => {
+      withStringLimit(MiB, () => {
+        expect({
+          baseURL: outcome(() => void new URLPattern({ baseURL: "http://a/?" + tooLong })),
+          baseURLOfAString: outcome(() => void new URLPattern("/p", "http://a/?" + tooLong)),
+          fits: new URLPattern("/p", "http://a/?x").test("http://a/p"),
+        }).toEqual({
+          baseURL: outOfMemory,
+          baseURLOfAString: outOfMemory,
+          fits: true,
+        });
+      });
     });
   });
 });

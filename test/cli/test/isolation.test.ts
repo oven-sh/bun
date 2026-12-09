@@ -271,9 +271,11 @@ describe.concurrent("bun test --isolate", () => {
 
   // The synthetic allocation limit is process-wide. A file that lowers it and
   // does not put it back (or dies before its restore runs) must not make every
-  // later file in the same process fail to build strings.
+  // later file in the same process fail to build strings. The limit is also the
+  // most characters that the URL parser writes: six for each U+00E9.
   test("with --isolate, a file's lowered synthetic allocation limit is undone before the next file", async () => {
     const MiB = 1024 * 1024;
+    const longURL = `"http://a/?" + Buffer.alloc(200_000, 0xe9).toString("latin1")`;
     const limitFixtures = {
       "a-limit.test.ts": `
         import { test, expect } from "bun:test";
@@ -283,6 +285,7 @@ describe.concurrent("bun test --isolate", () => {
           await expect(new Response(Buffer.alloc(${2 * MiB}, 97)).text()).rejects.toMatchObject({
             code: "ERR_STRING_TOO_LONG",
           });
+          expect(() => new URL(${longURL})).toThrow("Out of memory");
         });
       `,
       "b-limit.test.ts": `
@@ -291,6 +294,7 @@ describe.concurrent("bun test --isolate", () => {
           const text = await new Response(Buffer.alloc(${8 * MiB}, 97)).text();
           expect(text.length).toBe(${8 * MiB});
           expect(Buffer.alloc(${8 * MiB}, 97).toString().length).toBe(${8 * MiB});
+          expect(new URL(${longURL}).href.length).toBe(1_200_010);
         });
       `,
     };

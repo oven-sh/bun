@@ -311,7 +311,9 @@ it(".has second argument", () => {
 });
 
 it("throws for a name or value that is too long to decode", () => {
-  const long = Buffer.alloc(600_000, "é").toString();
+  // The limit below is also the most characters that the URL parser writes. It writes nothing for an escape, so the
+  // URL of this query is not too long.
+  const long = Buffer.alloc(600_000, "%41").toString();
   const ascii = Buffer.alloc(600_000, "a").toString();
   const url = new URL("http://x/?a=1");
   const params = url.searchParams;

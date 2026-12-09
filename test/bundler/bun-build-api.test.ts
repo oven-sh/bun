@@ -1396,6 +1396,38 @@ describe("Bun.build", () => {
     await expect(build("$a")).rejects.toThrow('namespace can only contain letters, digits, "/", "@", "_" and "-"');
   });
 
+  // A CommonJS bundle has the file: URL of a module in place of its import.meta.url. A URL that is too long for a
+  // string (2 ** 31 - 1 characters) is no URL to put there. The limit of a string is 1,000 characters in the child,
+  // which is also the most that the URL parser writes then: three for each "{" of a path.
+  test.concurrent("import.meta.url stays in a CommonJS bundle for a path whose file: URL is too long", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          const build = async braces => {
+            const entry = "/a-directory/" + "{".repeat(braces) + "/entry.js";
+            const files = { [entry]: "console.log(import.meta.url);" };
+            const result = await Bun.build({ entrypoints: [entry], files, format: "cjs" });
+            const text = await result.outputs[0].text();
+            if (text.includes("console.log(import.meta.url);")) return "import.meta.url";
+            return text.includes('console.log("file:///a-directory/%7B%7B') ? "a file: URL" : text;
+          };
+          console.log(JSON.stringify({ tooLong: await build(400), fits: await build(100) }));
+        `,
+      ],
+      env: { ...bunEnv, BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT: "1000" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: JSON.stringify({ tooLong: "import.meta.url", fits: "a file: URL" }) + "\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test.concurrent("non-object plugins throw invalid argument errors", () => {
     for (const plugin of [null, undefined, 1, "hello", true, false, Symbol.for("hello")]) {
       expect(() => {

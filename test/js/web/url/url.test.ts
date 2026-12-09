@@ -1,10 +1,21 @@
+// Runs alone: one child commits up to 8 GB.
 import { describe, expect, it, test } from "bun:test";
-import { bunEnv, bunExe, isWindows } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import assert from "node:assert";
 import { resolveObjectURL } from "node:buffer";
 import fs from "node:fs";
+import { join } from "node:path";
+import { domainToASCII, domainToUnicode } from "node:url";
 import util from "node:util";
-import { cannotReachRealLimit, MiB, outcome, outOfMemory, repeated, withStringLimit } from "./string-limit";
+import {
+  cannotHoldLongestString,
+  cannotReachRealLimit,
+  MiB,
+  outcome,
+  outOfMemory,
+  repeated,
+  withStringLimit,
+} from "./string-limit";
 
 describe("url", () => {
   it("URL throws", () => {
@@ -839,8 +850,9 @@ describe("url.searchParams that do not fit in the URL", () => {
   });
 
   it("search= throws a RangeError for a value that is too long to decode, and changes nothing", () => {
-    // With a 1 MiB limit the decoder of the pairs takes at most 512 Ki UTF-8 bytes.
-    const undecodable = Buffer.alloc(600_000, "\u00e9").toString();
+    // With a 1 MiB limit the decoder of the pairs takes at most 512 Ki UTF-8 bytes. The URL parser writes nothing for
+    // an escape, so the URL itself is not too long.
+    const undecodable = Buffer.alloc(600_000, "%41").toString();
     withStringLimit(MiB, () => {
       const url = new URL("http://h/p?x=1#f");
       const params = url.searchParams;
@@ -925,6 +937,363 @@ describe("url.searchParams that do not fit in the URL", () => {
       stderr: "",
       exitCode: 0,
       signalCode: null,
+    });
+  });
+});
+
+// For a case at the real limit of a string: it holds a string of 1 GB or more, and it aborted the process before.
+async function runAtTheRealLimit(script: string, cwd: string) {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const outcome = fn => { try { return fn()?.length; } catch (e) { return e.name + ": " + e.message; } };` +
+        script,
+    ],
+    env: bunEnv,
+    cwd,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode, signalCode: proc.signalCode };
+}
+
+// A URL that is longer than a string can be (2 ** 31 - 1 characters) aborted the process. This child is at that limit,
+// with no hook, and runs three lines that aborted. It commits up to 8 GB and takes 15 s, so a machine with less than
+// 16 GB of memory and a debug or ASAN build skip it. The tests after it have the doors, with the limit lowered.
+test.skipIf(cannotHoldLongestString)(
+  "the lines that aborted throw at the real limit",
+  async () => {
+    // No line loads a module of the working directory.
+    using dir = tempDir("url-real-limit", { "index.js": "console.log('index.js of the working directory');" });
+    expect(
+      await runAtTheRealLimit(
+        `
+        const e9 = Buffer.alloc(2 ** 29, 0xe9).toString("latin1");
+        // The parser writes six characters for each U+00E9: 3.2 billion characters.
+        const constructor = outcome(() => new URL("http://a/?" + e9));
+        // The parser does not change this URL of 2 ** 30 + 9 characters. The setter has no string for it and a
+        // fragment that is as long.
+        const url = new URL("http://a/" + Buffer.alloc(2 ** 30, "a").toString("latin1"));
+        const hash = outcome(() => void (url.hash = Buffer.alloc(2 ** 30, "b").toString("latin1")));
+        const imported = await import("file:///" + e9).then(
+          () => "loaded",
+          e => e.name + ": " + e.message,
+        );
+        console.log(JSON.stringify({ constructor, hash, href: url.href.length, imported }));
+      `,
+        String(dir),
+      ),
+    ).toEqual({
+      stdout:
+        JSON.stringify({
+          constructor: "RangeError: Out of memory",
+          hash: "RangeError: Out of memory",
+          href: 2 ** 30 + 9,
+          imported: "RangeError: Out of memory",
+        }) + "\n",
+      stderr: "",
+      exitCode: 0,
+      signalCode: null,
+    });
+  },
+  120_000,
+);
+
+// WTF gives a URL that is not valid for one that is too long for a string, and says that it is too long. The process
+// aborted before. These tests lower the limit of a string to 1 MiB, which is also the most characters that the URL
+// parser writes then. The parser writes nothing for a URL that it does not have to change, so each URL here has a part
+// that the parser encodes, or is one that the parser writes anew.
+describe("a URL that is too long, with the limit lowered", () => {
+  const limit = MiB;
+  // Each U+00E9 is six characters in a URL.
+  const tooLong = repeated(200_000);
+  const fits = repeated(100_000);
+  // Longer than the limit as they are. A test makes these before it lowers the limit.
+  const longerThanTheLimit = repeated(1_100_000, "a");
+  const longHost = repeated(1_100_000, "A");
+
+  test("the constructor throws a RangeError", () => {
+    withStringLimit(limit, () => {
+      expect({
+        query: outcome(() => new URL("http://a/?" + tooLong).href),
+        path: outcome(() => new URL("http://a/" + tooLong).href),
+        fragment: outcome(() => new URL("http://a/#" + tooLong).href),
+        relative: outcome(() => new URL("?" + tooLong, "http://a/").href),
+        base: outcome(() => new URL("x", "http://a/?" + tooLong).href),
+        fits: outcome(() => new URL("http://a/?" + fits).href),
+      }).toEqual({
+        query: outOfMemory,
+        path: outOfMemory,
+        fragment: outOfMemory,
+        relative: outOfMemory,
+        base: outOfMemory,
+        fits: 600_010,
+      });
+    });
+  });
+
+  test("the longest URL that fits parses, and one character more does not", () => {
+    // "http://a/?" and 174,761 U+00E9 are 1 MiB of characters.
+    const atTheLimit = repeated(174_761);
+    // A specifier that import.meta.resolve() makes a URL of 1 MiB of characters from, next to this file.
+    const room = limit - new URL("./x?", import.meta.url).href.length;
+    const specifier = "./x?" + repeated(room % 6, "a") + repeated(Math.floor(room / 6));
+    // Bun encodes U+00E9 in a path before the parser sees it. The parser writes three characters for each "<".
+    const path = "/" + repeated(349_522, "<") + "aa";
+    withStringLimit(limit, () => {
+      const url = new URL("http://a/");
+      expect({
+        constructor: outcome(() => new URL("http://a/?" + atTheLimit).href),
+        constructorOneMore: outcome(() => new URL("http://a/?" + atTheLimit + "a").href),
+        canParse: [URL.canParse("http://a/?" + atTheLimit), URL.canParse("http://a/?" + atTheLimit + "a")],
+        search: outcome(() => ((url.search = atTheLimit), url.href)),
+        searchOneMore: outcome(() => void (url.search = atTheLimit + "a")),
+        resolve: outcome(() => import.meta.resolve(specifier)),
+        resolveOneMore: outcome(() => import.meta.resolve(specifier + "a")),
+        pathToFileURL: outcome(() => Bun.pathToFileURL(path).href),
+        pathToFileURLOneMore: outcome(() => Bun.pathToFileURL(path + "a").href),
+        pattern: [
+          new URLPattern({}).test("http://a/?" + atTheLimit),
+          new URLPattern({}).test("http://a/?" + atTheLimit + "a"),
+        ],
+      }).toEqual({
+        constructor: limit,
+        constructorOneMore: outOfMemory,
+        canParse: [true, false],
+        search: limit,
+        searchOneMore: outOfMemory,
+        resolve: limit,
+        resolveOneMore: outOfMemory,
+        pathToFileURL: limit,
+        pathToFileURLOneMore: outOfMemory,
+        pattern: [true, false],
+      });
+    });
+  });
+
+  test("canParse() is false and parse() is null", () => {
+    withStringLimit(limit, () => {
+      expect({
+        canParse: URL.canParse("http://a/?" + tooLong),
+        canParseRelative: URL.canParse("?" + tooLong, "http://a/"),
+        parse: URL.parse("http://a/?" + tooLong),
+        fits: URL.canParse("http://a/?" + fits),
+      }).toEqual({ canParse: false, canParseRelative: false, parse: null, fits: true });
+    });
+  });
+
+  test("a setter throws a RangeError and changes nothing", () => {
+    const url = new URL("http://u:p@h:8/p?x=1#f");
+    const params = url.searchParams;
+    // The parser writes three characters for a space in a path, and lowercases a host.
+    const spaces = repeated(400_000, " ");
+    withStringLimit(limit, () => {
+      expect({
+        href: outcome(() => void (url.href = "http://a/?" + tooLong)),
+        search: outcome(() => void (url.search = tooLong)),
+        hash: outcome(() => void (url.hash = tooLong)),
+        pathname: outcome(() => void (url.pathname = spaces)),
+        host: outcome(() => void (url.host = longHost + ":81")),
+        hostname: outcome(() => void (url.hostname = longHost)),
+      }).toEqual({
+        href: outOfMemory,
+        search: outOfMemory,
+        hash: outOfMemory,
+        pathname: outOfMemory,
+        host: outOfMemory,
+        hostname: outOfMemory,
+      });
+    });
+    expect({ href: url.href, pairs: [...params] }).toEqual({ href: "http://u:p@h:8/p?x=1#f", pairs: [["x", "1"]] });
+  });
+
+  test("a scheme, a user name or a password throws a RangeError for a URL that the parser writes anew", () => {
+    // WTF makes the URL with the new part, and encodes a user name and a password, before the parser sees it. The
+    // parser writes these URLs anew: 443 is the port of "wss", so the parser takes it away, and the parser adds a "/"
+    // before the query of a URL that has a user name or a password and no path.
+    const withPort = "ws://h:443/" + longerThanTheLimit;
+    const withQuery = "sc://h?" + longerThanTheLimit;
+    const withProtocol = new URL(withPort);
+    const withUsername = new URL(withQuery);
+    const withPassword = new URL(withQuery);
+    withStringLimit(limit, () => {
+      expect({
+        protocol: outcome(() => void (withProtocol.protocol = "wss")),
+        username: outcome(() => void (withUsername.username = "u")),
+        password: outcome(() => void (withPassword.password = "p")),
+      }).toEqual({ protocol: outOfMemory, username: outOfMemory, password: outOfMemory });
+    });
+    // Not toEqual() on the URLs: what it prints for a difference is longer than the limit.
+    expect([withProtocol.href === withPort, withUsername.href === withQuery, withPassword.href === withQuery]).toEqual([
+      true,
+      true,
+      true,
+    ]);
+    withProtocol.protocol = "wss";
+    withUsername.username = "u";
+    withPassword.password = "p";
+    expect([withProtocol.href.slice(0, 9), withUsername.href.slice(0, 11), withPassword.href.slice(0, 12)]).toEqual([
+      "wss://h/a",
+      "sc://u@h/?a",
+      "sc://:p@h/?a",
+    ]);
+  });
+
+  test("the pairs of searchParams that make the URL too long throw a RangeError when the URL is read", () => {
+    const url = new URL("foo:/.//p?x=1#f");
+    url.searchParams.append("a", tooLong);
+    withStringLimit(limit, () => {
+      expect({
+        href: outcome(() => url.href),
+        toString: outcome(() => url.toString()),
+        toJSON: outcome(() => url.toJSON()),
+        search: outcome(() => url.search),
+        hash: outcome(() => void (url.hash = "g")),
+        // These do not need the query.
+        protocol: url.protocol,
+      }).toEqual({
+        href: outOfMemory,
+        toString: outOfMemory,
+        toJSON: outOfMemory,
+        search: outOfMemory,
+        hash: outOfMemory,
+        protocol: "foo:",
+      });
+    });
+    url.searchParams.delete("a");
+    expect(url.href).toBe("foo:/.//p?x=1#f");
+  });
+
+  test("hash = '' throws a RangeError for a URL that Bun alone parses again", () => {
+    // WTF takes a fragment away with no parse, and Bun parses the URL that is left. The parser writes this one anew,
+    // because it has no host and its path begins with two slashes.
+    const href = "foo:/.//" + longerThanTheLimit + "#x";
+    const url = new URL(href);
+    withStringLimit(limit, () => {
+      expect(outcome(() => void (url.hash = ""))).toEqual(outOfMemory);
+    });
+    expect(url.href === href).toBe(true);
+    url.hash = "";
+    expect(url.href === href.slice(0, -2)).toBe(true);
+  });
+
+  test("import.meta.resolve() throws a RangeError", () => {
+    withStringLimit(limit, () => {
+      expect(outcome(() => import.meta.resolve("./" + tooLong))).toEqual(outOfMemory);
+      expect(import.meta.resolve("./" + fits) === new URL("./" + fits, import.meta.url).href).toBe(true);
+    });
+  });
+
+  test("a data: module with a query that is too long has no import.meta", async () => {
+    // Bun makes a file URL from the specifier of the module for import.meta, and the query of that URL is too long.
+    const specifier = "data:text/javascript,export default import.meta.url;//?" + tooLong;
+    await withStringLimit(limit, async () => {
+      const result = await import(specifier).then(
+        module => module.default.length,
+        error => ({ name: error.name, message: error.message }),
+      );
+      expect(result).toEqual(outOfMemory);
+    });
+  });
+
+  test("a module whose URL is too long does not load", async () => {
+    // The file: URL of the name of a module is its source origin, which its import() resolves against. The parser
+    // writes three characters for each "{" of a path.
+    const name = "data:text/javascript,globalThis.aModuleWithNoURLRan = true;//" + repeated(400_000, "{");
+    try {
+      await withStringLimit(limit, async () => {
+        expect({
+          import: await import(name + "import").then(
+            () => "imported",
+            error => ({ name: error.name, message: error.message }),
+          ),
+          require: outcome(() => require(name + "require")),
+          ran: "aModuleWithNoURLRan" in globalThis,
+        }).toEqual({ import: outOfMemory, require: outOfMemory, ran: false });
+      });
+    } finally {
+      delete (globalThis as any).aModuleWithNoURLRan;
+    }
+  });
+
+  test("a file whose URL is too long does not load", async () => {
+    const braces = Buffer.alloc(90, "{").toString();
+    using dir = tempDir("no-url", {
+      [`${braces}/esm.mjs`]: "globalThis.ran = (globalThis.ran ?? 0) + 1; export default 'esm';",
+      [`${braces}/cjs.cjs`]: "globalThis.ran = (globalThis.ran ?? 0) + 1; module.exports = 'cjs';",
+      [`${braces}/importer.mjs`]: "export { default } from './esm.mjs';",
+      "main.mjs": `
+        import { createRequire } from "node:module";
+        import { join } from "node:path";
+        const require = createRequire(import.meta.url);
+        const directory = join(import.meta.dir, process.argv[2]);
+        const outcome = async load => {
+          try {
+            return await load();
+          } catch (error) {
+            return error.name + ": " + error.message;
+          }
+        };
+        console.log(JSON.stringify({
+          import: await outcome(async () => (await import(join(directory, "esm.mjs"))).default),
+          importOfCommonJS: await outcome(async () => (await import(join(directory, "cjs.cjs"))).default),
+          importer: await outcome(async () => (await import(join(directory, "importer.mjs"))).default),
+          require: await outcome(() => require(join(directory, "cjs.cjs"))),
+          requireOfESM: await outcome(() => require(join(directory, "esm.mjs")).default),
+          ran: globalThis.ran ?? 0,
+        }));
+      `,
+    });
+    // `limit` is the limit of a string in the child, which is also the most characters that the URL parser writes
+    // there. It writes three for each "{" of a path, so the URL of the directory has more than 256 characters.
+    const run = async (limit: number) => {
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "main.mjs", braces],
+        env: { ...bunEnv, BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT: String(limit) },
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout: stdout && JSON.parse(stdout), stderr, exitCode };
+    };
+    const refused = "RangeError: Out of memory";
+    expect(await Promise.all([run(256), run(MiB)])).toEqual([
+      {
+        stdout: {
+          import: refused,
+          importOfCommonJS: refused,
+          importer: refused,
+          require: refused,
+          requireOfESM: refused,
+          ran: 0,
+        },
+        stderr: "",
+        exitCode: 0,
+      },
+      {
+        stdout: {
+          import: "esm",
+          importOfCommonJS: "cjs",
+          importer: "esm",
+          require: "cjs",
+          requireOfESM: "esm",
+          ran: 2,
+        },
+        stderr: "",
+        exitCode: 0,
+      },
+    ]);
+  });
+
+  test("new Worker() throws a RangeError", () => {
+    withStringLimit(limit, () => {
+      expect({
+        url: outcome(() => void new Worker("file:///worker.js?" + tooLong)),
+        preload: outcome(() => void new Worker("file:///worker.js", { preload: ["file:///preload.js?" + tooLong] })),
+      }).toEqual({ url: outOfMemory, preload: outOfMemory });
     });
   });
 });
@@ -1030,4 +1399,106 @@ describe("object URL prefix check", () => {
       signalCode: null,
     });
   }, 60_000);
+});
+
+// A URL that is too long for a string (2 ** 31 - 1 characters) aborted the process at every door that makes a URL from a
+// string of JS. This is the list of those doors. The fixture lowers the limit of a string to 1 MiB, which is also the
+// most characters that the URL parser writes then, and calls each door with a URL of 1.1 million characters or more.
+//
+// A door throws `RangeError: Out of memory`, or gives its answer for a URL that is not valid if that answer is
+// `false`, `null` or `undefined`. node:url and createRequire() throw what Node.js throws, and process.dlopen() what it
+// throws for a URL that is not valid. Code under a filename that has no URL compiles and runs, as in Node.js, and a
+// module that has no URL does not load. "unchanged" is what the door does with no limit. The parser writes nothing
+// for the URL of some doors, so the lowered limit does not reach them: the fixture says which.
+test("each door for a URL that is too long", async () => {
+  // No door loads a module of the working directory for a URL that it does not have.
+  using dir = tempDir("too-long-doors", { "index.js": "console.log('index.js of the working directory');" });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), join(import.meta.dir, "too-long-doors-fixture.mjs")],
+    env: { ...bunEnv, BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: "1" },
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
+    stdout: [
+      "new URL(url): RangeError: Out of memory",
+      "new URL(url, base): RangeError: Out of memory",
+      "new URL(url, base) with the base too long: RangeError: Out of memory",
+      "URL.canParse(url): false",
+      "URL.canParse(url, base) with the base too long: false",
+      "URL.parse(url): null",
+      "url.href =: RangeError: Out of memory",
+      "url.protocol =: RangeError: Out of memory",
+      "url.username =: RangeError: Out of memory",
+      "url.password =: RangeError: Out of memory",
+      "url.host =: RangeError: Out of memory",
+      "url.hostname =: RangeError: Out of memory",
+      "url.port =: unchanged",
+      "url.pathname =: RangeError: Out of memory",
+      "url.search =: RangeError: Out of memory",
+      "url.hash =: RangeError: Out of memory",
+      "url.searchParams.append(), then url.href: RangeError: Out of memory",
+      "url.searchParams.append(), then String(url): RangeError: Out of memory",
+      "Bun.pathToFileURL(path): RangeError: Out of memory",
+      "Bun.fileURLToPath(string): RangeError: Out of memory",
+      "url.pathToFileURL(path): Error ERR_STRING_TOO_LONG: Cannot create a string longer than 2147483647 characters",
+      "url.fileURLToPath(string): Error ERR_STRING_TOO_LONG: Cannot create a string longer than 2147483647 characters",
+      "import.meta.resolve(specifier): RangeError: Out of memory",
+      "import.meta.resolve(specifier, parent): RangeError: Out of memory",
+      "new URLPattern(string): TypeError: URLPattern constructor: Failed to create URLPattern (from input string)",
+      "new URLPattern({ search }): TypeError: URLPattern constructor: Failed to create URLPattern (from input string)",
+      "new URLPattern({ hostname }): TypeError: URLPattern constructor: Failed to create URLPattern (from input string)",
+      "new URLPattern({ baseURL }): RangeError: Out of memory",
+      "URLPattern#test(string): false",
+      "URLPattern#test({ search }): false",
+      "URLPattern#test({ username }): unchanged",
+      "URLPattern#exec(string): null",
+      "fetch(string): RangeError: Out of memory",
+      "fetch(new URL() with pairs that are too long): RangeError: Out of memory",
+      "new Request(string): RangeError: Out of memory",
+      "Response.redirect(string): RangeError: Out of memory",
+      "new WebSocket(string): RangeError: Out of memory",
+      "new Worker(file URL): RangeError: Out of memory",
+      "new Worker(path, { preload: [file URL] }): RangeError: Out of memory",
+      "createRequire(file URL): TypeError ERR_INVALID_ARG_VALUE",
+      "process.dlopen(module, file URL): TypeError: invalid file: URL passed to dlopen",
+      "new vm.Script(code, { filename }): unchanged",
+      "vm.compileFunction(code, [], { filename }): unchanged",
+      "vm.runInThisContext(code, { filename }): unchanged",
+      "import() in vm.runInThisContext(code, { filename }): RangeError: Out of memory",
+      "import() in vm.compileFunction(code, [], { filename }): RangeError: Out of memory",
+      "module._compile(code, filename): unchanged",
+      "import() in module._compile(code, filename): RangeError: Out of memory",
+      "http.request(string): RangeError: Out of memory",
+      "fetch.preconnect(string): RangeError: Out of memory",
+      "new Bun.RedisClient(url): RangeError: Out of memory",
+      "net.SocketAddress.parse(string): undefined",
+      'new URL(blob URL).origin !== "null": false',
+      "url.domainToASCII(host): unchanged",
+      "url.domainToUnicode(host): unchanged",
+      "Bun.resolveSync(file URL, directory): RangeError: Out of memory",
+      "Bun.resolve(file URL, directory): RangeError: Out of memory",
+      "import.meta.resolveSync(file URL): RangeError: Out of memory",
+      "require.resolve(file URL): RangeError: Out of memory",
+      "import(file URL): RangeError: Out of memory",
+      "require(file URL): RangeError: Out of memory",
+      "import(data: URL): RangeError: Out of memory",
+      "require(data: URL): RangeError: Out of memory",
+      "new Worker(data: URL): ErrorEvent: RangeError: Out of memory",
+      "mock.module(file URL, factory): RangeError: Out of memory",
+      "mock.module(path, factory): RangeError: Out of memory",
+      "module.findSourceMap(file URL): unchanged",
+      "new (require('ws'))(string): SyntaxError",
+      "new Bun.SQL(postgres URL): TypeError ERR_INVALID_URL: Invalid URL",
+      "import.meta.resolve(file URL) with an onResolve plugin: RangeError: Out of memory",
+      "import.meta.resolve(specifier, parent) with an onResolve plugin: RangeError: Out of memory",
+      "import(specifier) that an onResolve plugin answers with a file URL: RangeError: Out of memory",
+      "import(specifier) of a module that a plugin names and loads: RangeError: Out of memory",
+      "require(specifier) of a module that a plugin names and loads: RangeError: Out of memory",
+    ],
+    stderr: "",
+    exitCode: 0,
+  });
 });

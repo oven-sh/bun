@@ -1,4 +1,5 @@
-import { parse, urlToHttpOptions } from "url";
+import { fileURLToPath, fileURLToPathBuffer, parse, pathToFileURL, urlToHttpOptions } from "url";
+import { MiB, repeated, withStringLimit } from "../../web/url/string-limit";
 
 describe("Url.prototype.parse", () => {
   it("parses URL correctly", () => {
@@ -100,4 +101,44 @@ it("#16705", () => {
   expect(Bun.fileURLToPath("file://C:/firebase-gen-%7B%7B%20firebase.gen%20%7D%7D")).toEqual(
     process.platform === "win32" ? "C:\\firebase-gen-{{ firebase.gen }}" : "/C:/firebase-gen-{{ firebase.gen }}",
   );
+});
+
+// A URL that is too long for a string (2 ** 31 - 1 characters) aborted the process. Node.js throws ERR_STRING_TOO_LONG
+// for it. The limit here is 1 MiB of characters, and the URL parser writes six for each U+00E9.
+it("node:url throws ERR_STRING_TOO_LONG for a URL that is too long for a string", () => {
+  const tooLong = repeated(200_000);
+  const fits = repeated(100_000);
+  // The URL parser lowercases a host. A test makes this before it lowers the limit, because it is longer as it is.
+  const longHost = repeated(1_100_000, "A");
+  const errorOf = (fn: () => unknown) => {
+    try {
+      return { length: (fn() as { length: number }).length };
+    } catch (e: any) {
+      return { name: e.name, code: e.code, message: e.message };
+    }
+  };
+  const stringTooLong = {
+    name: "Error",
+    code: "ERR_STRING_TOO_LONG",
+    message: "Cannot create a string longer than 2147483647 characters",
+  };
+  withStringLimit(MiB, () => {
+    expect({
+      pathToFileURL: errorOf(() => pathToFileURL("/" + tooLong).href),
+      pathToFileURLHost: errorOf(() => pathToFileURL(`\\\\${longHost}\\share\\file`, { windows: true }).href),
+      fileURLToPath: errorOf(() => fileURLToPath("file:///" + tooLong)),
+      fileURLToPathWindows: errorOf(() => fileURLToPath("file:///C:/" + tooLong, { windows: true })),
+      fileURLToPathBuffer: errorOf(() => fileURLToPathBuffer("file:///" + tooLong)),
+      fits: errorOf(() => pathToFileURL("/" + fits, { windows: false }).href),
+      fitsPath: errorOf(() => fileURLToPath("file:///" + fits, { windows: false })),
+    }).toEqual({
+      pathToFileURL: stringTooLong,
+      pathToFileURLHost: stringTooLong,
+      fileURLToPath: stringTooLong,
+      fileURLToPathWindows: stringTooLong,
+      fileURLToPathBuffer: stringTooLong,
+      fits: { length: 600_008 },
+      fitsPath: { length: 100_001 },
+    });
+  });
 });

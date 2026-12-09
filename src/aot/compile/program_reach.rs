@@ -18,7 +18,7 @@ use bun_sema::hir::{
     self, ClassId, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, IdList, MemberKey, MemberKind,
     ModifierKind, NodeData, PatId, PatKind, PropKey, StmtId, StmtKind, UnOp, VarDeclId, VarKind,
 };
-use bun_sema::import_sites::{ImportSite, ImportSiteKind};
+use bun_sema::import_sites::{ImportSite, ImportSiteKind, is_site_of_handed_url};
 use bun_sema::module_format::{ThisPositions, evaluates_own_this};
 use bun_sema::program::{CodeAnswer, FileId, Files, Sym, writes_out_options_without_type};
 use bun_sema::resolve::DeclaredSideEffects;
@@ -1973,6 +1973,11 @@ impl<'a, 's> FileScan<'a, 's> {
                 Some(SiteAnswer::Module(target)) => {
                     self.add_file_loaded_by_call(target);
                     self.units.interests[region].push(Interest::Evaluation(target));
+                    if let ModuleRef::File(file) = target
+                        && self.is_require_of_handed_url(site)
+                    {
+                        self.units.interests[region].push(Interest::FileLeftToLoader(file));
+                    }
                     if let ImportSiteKind::ImportCall(call) = site.kind {
                         self.add_forms_that_options_may_ask_for(site, region, [target]);
                         // The loader finds it by its path and type.
@@ -2057,9 +2062,11 @@ impl<'a, 's> FileScan<'a, 's> {
                     let is_import_call = matches!(site.kind, ImportSiteKind::ImportCall(_));
                     // With options the name goes to the loader, which finds the file by its path.
                     let has_options = self.is_import_call_with_options(site);
+                    let is_url_handed = self.is_require_of_handed_url(site);
                     let left_to_loader = candidates.iter().filter_map(|it| match it.module {
                         ModuleRef::File(file)
                             if it.is_left_to_loader
+                                || is_url_handed
                                 || has_options
                                 || (is_import_call && is_code_form(files, file)) =>
                         {
@@ -2086,6 +2093,13 @@ impl<'a, 's> FileScan<'a, 's> {
                 | None => {}
             }
         }
+    }
+
+    /// `(url => createRequire(url)("./data.json"))(import.meta.url)`. The program makes this call as it is written, so the loader finds the file by its path.
+    fn is_require_of_handed_url(&self, site: &ImportSite) -> bool {
+        let decisions = &self.input.files.analysis(self.file).decisions;
+        matches!(site.kind, ImportSiteKind::Require(call)
+            if is_site_of_handed_url(self.hir, self.bound, decisions, call))
     }
 
     fn is_import_call_with_options(&self, site: &ImportSite) -> bool {

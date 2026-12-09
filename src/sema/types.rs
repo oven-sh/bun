@@ -9,13 +9,13 @@ use crate::local::{HashIndex, LOCAL, MaybeLocal};
 use crate::program::{FileId, Sym};
 use crate::session::{Arena, ArenaVec, Session};
 use crate::table::{ById, Frozen};
-use crate::util::memory::{AppendVec, OWN, Placeholder, Placeholders, Segmented};
+use crate::util::memory::{AppendVec, OWN, Placeholder, Placeholders, Segmented, out_of_bounds};
 use crate::util::{
     FxHashMap, FxHashSet, FxHasher, LocalVec, SharedSort, Window, Windowed, WindowedSlots, fx_hash,
     spread_in_window, spread_of,
 };
 use bun_alloc::{ArenaBox, vec_from_iter_in};
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use smallvec::SmallVec;
 use std::cell::Cell;
@@ -146,7 +146,10 @@ impl<T, const N: usize, L: std::ops::Deref<Target = [T]>> std::ops::Deref for Sh
     #[inline]
     fn deref(&self) -> &[T] {
         match self {
-            ShortList::Inline(len, items) => &items[..usize::from(*len)],
+            ShortList::Inline(len, items) => match items.get(..usize::from(*len)) {
+                Some(items) => items,
+                None => out_of_bounds(),
+            },
             ShortList::Spilled(items) => {
                 cold_path();
                 items
@@ -1129,8 +1132,11 @@ pub enum Literalness {
     PatternWithComputedNames,
     /// The type `import()` yields for a module that gets a synthesized `default`
     /// (`getTypeWithSyntheticDefaultImportType`). Its symbol is a type literal without members, so
-    /// `IsEmptyAnonymousObjectType` treats it as `{}`, widened or not.
+    /// `IsEmptyAnonymousObjectType` treats it as `{}`.
     SyntheticDefault,
+    /// The same before `getWidenedType`, for a module whose type `getSpreadType` spreads. It's never
+    /// fresh.
+    SyntheticDefaultLiteral,
     /// `emptyObjectType`. It has no symbol. A type that `getRestType` or
     /// `getWidenedTypeOfObjectLiteral` creates without members is `No`.
     EmptyObject,
@@ -1158,7 +1164,20 @@ impl Literalness {
                 | Literalness::Written
                 | Literalness::JsxAttributes
                 | Literalness::Partial
+                | Literalness::SyntheticDefaultLiteral
         )
+    }
+
+    /// `Shape::literal` and `Shape::is_regular` of what `getWidenedTypeOfObjectLiteral` makes of it.
+    #[inline]
+    pub fn widened(self) -> (Literalness, bool) {
+        match self {
+            // `ObjectFlagsNonInferrableType` stays.
+            Literalness::Partial => (Literalness::Partial, true),
+            // `t.symbol` stays.
+            Literalness::SyntheticDefaultLiteral => (Literalness::SyntheticDefault, false),
+            _ => (Literalness::No, false),
+        }
     }
 
     /// `patternForType[t] != nil` for a type that no expression has.
@@ -1909,7 +1928,10 @@ impl<'s> MapperRecord<'s> {
     #[inline]
     fn pairs(&self) -> &[(TypeId, TypeId)] {
         match self {
-            MapperRecord::Inline(len, _, pairs) => &pairs[..usize::from(*len)],
+            MapperRecord::Inline(len, _, pairs) => match pairs.get(..usize::from(*len)) {
+                Some(pairs) => pairs,
+                None => out_of_bounds(),
+            },
             MapperRecord::Spilled(_, pairs) => {
                 cold_path();
                 pairs
@@ -2312,6 +2334,15 @@ impl<'s, V: Record> Interned<'s, V> {
     /// Assigns the next id to `item`, which must not be present yet. `spread` is its lookup hash.
     fn add(&self, spread: u64, item: V) -> u32 {
         (self.index).find_or_add(spread, |_| false, || self.items.push(item))
+    }
+
+    /// Number of reserved ids without a record. Call it while no task publishes.
+    #[cfg(any(test, feature = "test_support"))]
+    fn count_holes(&self) -> usize {
+        let is_hole = |&id: &u32| self.get(id).is_same(&V::hole());
+        (self.first_published_id..self.items.len())
+            .filter(is_hole)
+            .count()
     }
 }
 
@@ -2987,7 +3018,9 @@ macro_rules! windowed_by {
 }
 windowed_by! {
     FileId: |it| Window::of_file_index(it.0, 0);
+    Sym: |it| Window::of_file_index(it.file.0, it.id.idx() as u32);
     (FileId, TypeNodeId): |it| Window::of_file_index(it.0.0, it.1.0);
+    (Sym, MapperId): |it| window_of_mapper(it.1, || Window::of_file_index(it.0.file.0, it.0.id.idx() as u32));
     (FileId, crate::node::Node): |it| Window::of_file_index(it.0.0, 0);
     (FileId, TypeNodeId, MapperId): |it| window_of_mapper(it.2, || Window::of_file_index(it.0.0, it.1.0));
     (TypeId, Atom): |it| Window::of_type(it.0.0);
@@ -3360,6 +3393,18 @@ impl<'s> TypeStore<'s> {
                 spare.push(left);
             }
         }
+    }
+
+    /// Number of ids that tasks have reserved, not used and not returned. Call it while no other task runs.
+    #[cfg(any(test, feature = "test_support"))]
+    pub fn count_unreturned_ids(&self) -> usize {
+        let holes = self.components.count_holes()
+            + self.mappers.count_holes()
+            + self.sigs.count_holes()
+            + self.types.count_holes();
+        let spare_ids = self.spare_ids.lock();
+        let spare: usize = spare_ids.iter().flatten().map(Placeholders::len).sum();
+        holes - spare
     }
 }
 
@@ -3817,6 +3862,7 @@ impl<'p, 's> Types<'p, 's> {
                         | Literalness::OfUnknown
                         | Literalness::AutoArray
                         | Literalness::EmptyTypeLiteral
+                        | Literalness::SyntheticDefault
                 );
                 let mut flags = if is_plain {
                     ObjectFlags::empty()
@@ -4551,6 +4597,8 @@ impl<'p, 's> Types<'p, 's> {
 
     /// `pairs` need not be sorted. A parameter mapped to itself is preserved, because it records that
     /// the origin depends on it.
+    // FOR STACK: many of its callers recurse.
+    #[inline(never)]
     pub fn mapper(&self, mut pairs: Vec<(TypeId, TypeId)>) -> MapperId {
         if pairs.is_empty() {
             return MapperId::IDENTITY;
@@ -5773,6 +5821,7 @@ struct KeyWriter<'p, 's> {
 struct WordWriter<'a>(&'a mut Vec<KeyItem>);
 
 impl Hasher for WordWriter<'_> {
+    #[inline(never)]
     fn write(&mut self, bytes: &[u8]) {
         self.0.push(KeyItem::Word(bytes.len() as u64));
         for chunk in bytes.chunks(8) {
@@ -5799,7 +5848,7 @@ impl Visitor for KeyWriter<'_, '_> {
     fn mapper(&mut self, id: MapperId) {
         let types = self.types;
         let mut pairs = types.mapping(id).to_vec();
-        pairs.shared_sort_by(|x, y| types.content_order(x.0, y.0));
+        pairs.shared_sort_by_as_go(|x, y| types.content_order(x.0, y.0));
         pairs.visit(self);
     }
     fn sig(&mut self, id: SigId) {

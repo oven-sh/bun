@@ -14,6 +14,7 @@ use bun_jsc::{
     SystemError,
 };
 use bun_jsc::{JsCell, SysErrorJsc as _};
+use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 #[cfg(unix)]
 use bun_sys::Fd;
 use bun_sys::UV_E;
@@ -32,6 +33,7 @@ use crate::api::bun_subprocess::{
 use crate::api::bun_terminal_body::{
     self as terminal_body, InitError as TerminalInitError, Options as TerminalOptions, Terminal,
 };
+use crate::removed_feature::throw_for_removed_feature;
 use crate::webcore as WebCore;
 
 // ── local extension shims (real-body wrappers, not stubs) ───────────────────
@@ -256,14 +258,17 @@ pub(crate) fn spawn_sync(
         && result.is_ok()
         && !cx.global().has_exception()
         && let Some(runner) = crate::test_runner::jest::Jest::runner()
-        && let Some(active_file) = runner.bun_test_root.clone_active_file()
     {
-        runner.remove_active_timeout();
-        crate::test_runner::bun_test::BunTest::bun_test_timeout_callback(
-            &active_file,
-            &deadline,
-            cx.vm(),
-        );
+        removable_body_behind_value!(Test, {
+            if let Some(active_file) = runner.bun_test_root.clone_active_file() {
+                runner.remove_active_timeout();
+                crate::test_runner::bun_test::BunTest::bun_test_timeout_callback(
+                    &active_file,
+                    &deadline,
+                    cx.vm(),
+                );
+            }
+        });
         if cx.global().has_exception() {
             return Ok(JSValue::ZERO);
         }
@@ -739,6 +744,9 @@ fn spawn_maybe_sync(
 
             if !is_sync {
                 if let Some(terminal_val) = args.get_truthy(cx.global(), "terminal")? {
+                    if is_removed(Feature::Terminal) {
+                        return Err(throw_for_removed_feature(cx.global(), Feature::Terminal));
+                    }
                     // Check if it's an existing Terminal object
                     terminal_slot = terminal_val;
                     if let Some(term) = terminal_body::js::from_js(&terminal_slot) {
@@ -1180,7 +1188,7 @@ fn spawn_maybe_sync(
     let mut promise_for_stream: JSValue = JSValue::ZERO;
     let [stdin, stdout, stderr] = stdio;
     let stdin_stream = match &stdin {
-        Stdio::ReadableStream(stream) => Some(stream.value),
+        Stdio::ReadableStream(stream) => Some(stream.value()),
         _ => None,
     };
 
@@ -1537,7 +1545,7 @@ fn spawn_maybe_sync(
             let bun_test_timeout: Timespec = if bun_test_fired {
                 Timespec::EPOCH
             } else if let Some(runner) = crate::test_runner::jest::Jest::runner() {
-                runner.get_active_timeout()
+                removable_body_behind_value!(Test, { runner.get_active_timeout() })
             } else {
                 Timespec::EPOCH
             };
@@ -1590,11 +1598,13 @@ fn spawn_maybe_sync(
                     {
                         bun_test_fired = true;
                         *bun_test_deadline = Some(absolute_timespec);
-                        if let Some(active_file) =
-                            crate::test_runner::bun_test::clone_active_strong()
-                        {
-                            crate::test_runner::execution::Execution::kill_dangling_processes_on_timeout(&active_file, cx.global());
-                        }
+                        removable_body_behind_value!(Test, {
+                            if let Some(active_file) =
+                                crate::test_runner::bun_test::clone_active_strong()
+                            {
+                                crate::test_runner::execution::Execution::kill_dangling_processes_on_timeout(&active_file, cx.global());
+                            }
+                        });
                         let _ = subprocess.try_kill(subprocess.kill_signal);
                     }
                 }

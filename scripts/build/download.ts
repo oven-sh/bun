@@ -46,7 +46,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, createWriteStream, existsSync, openSync, readFileSync, readSync } from "node:fs";
+import { closeSync, createWriteStream, existsSync, openSync, readFileSync, readSync, readdirSync } from "node:fs";
 import { chmod, copyFile, cp, lstat, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, resolve } from "node:path";
 import { Readable } from "node:stream";
@@ -274,6 +274,49 @@ export function checkSha256(file: string, expected: string): void {
 }
 
 /**
+ * The sha256 of what `sha256sum` prints for the files under `root`, sorted by path. Modes are left out: Windows has
+ * none. The `update-<name>.yml` workflows compute the same with `find`, `sort` and `sha256sum`.
+ */
+export function sha256OfTree(root: string): string {
+  const files = (directory: string): string[] =>
+    readdirSync(resolve(root, directory), { withFileTypes: true }).flatMap(entry => {
+      const path = directory + entry.name;
+      // A line break could spell out the lines of other files, and the rest is not unpacked the same everywhere.
+      assert(/^[ -[\]-~]+$/.test(path), `${JSON.stringify(path)} has a backslash or what is not printable ASCII in it`);
+      if (entry.isDirectory()) return files(`${path}/`);
+      assert(entry.isFile(), `${path} is neither a file nor a directory`);
+      return path;
+    });
+  const hash = createHash("sha256");
+  for (const path of files("").sort()) hash.update(`${sha256OfFile(resolve(root, path))}  ${path}\n`);
+  return hash.digest("hex");
+}
+
+export function githubArchiveUrl(repo: string, commit: string): string {
+  return `https://github.com/${repo}/archive/${commit}.tar.gz`;
+}
+
+/**
+ * Replaces `dest` by what the archive of a commit holds. If that is not the pinned files, the archive is deleted: its
+ * cache is shared with checkouts that do not check. GitHub makes the archive when it is asked for one and does not
+ * promise the same bytes each time, so the pin is of the files (`sha256OfTree`).
+ */
+export async function unpackGithubArchive(tarball: string, dest: string, sha256: string): Promise<void> {
+  await rm(dest, { recursive: true, force: true });
+  await mkdir(dest, { recursive: true });
+  await extractTarGz(tarball, dest);
+  try {
+    const actual = sha256OfTree(dest);
+    assert(actual === sha256, `${basename(tarball)}: the sha256 of its files is ${actual}, expected ${sha256}`, {
+      hint: "If you changed the commit, that is its pin. If not, find out why before changing the pin",
+    });
+  } catch (error) {
+    await rm(tarball, { force: true });
+    throw error;
+  }
+}
+
+/**
  * The sha256 that `sums` has for `url`. `sums` is a file in the format of `sha256sum`, whose names are the ends of
  * URLs (`<release tag>/<asset>`).
  */
@@ -434,7 +477,6 @@ export async function fetchPrebuilt(
 
   // ─── Short-circuit: already at this identity? ───
   if (prebuiltIsCurrent(dest, identity, sha256)) {
-    console.log(`up to date`);
     return;
   }
   if (existsSync(stampPath)) {

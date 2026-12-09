@@ -1,7 +1,5 @@
 //! The directory that an archive is extracted to.
 
-use core::sync::atomic::{AtomicBool, Ordering};
-
 use bun_alloc::AllocError;
 #[cfg(unix)]
 use bun_core::ZStr;
@@ -186,7 +184,7 @@ pub fn destination_of(name: &[u8], is_directory: bool) -> Result<Option<Vec<u8>>
 }
 
 /// A system call takes a walk through all of them.
-const MAX_DEPTH: usize = 256;
+pub(crate) const MAX_DEPTH: usize = 256;
 
 /// What DEFLATE can make of an archive of `len` bytes, 258 bytes of 2 bits.
 pub(crate) fn most_contents_of(len: u64) -> u64 {
@@ -228,8 +226,8 @@ fn time_of(ms: i64) -> TimeLike {
     }
 }
 
-/// With whether a file has taken the place of something, and the time at which all counts as accessed.
-pub(crate) struct Destination(Dir, AtomicBool, TimeLike);
+/// With the time at which all counts as accessed.
+pub(crate) struct Destination(Dir, TimeLike);
 
 impl Destination {
     pub(crate) fn make(root: &[u8]) -> bun_sys::Result<Self> {
@@ -241,25 +239,23 @@ impl Destination {
             _ => err,
         });
         let now = time_of(bun_core::time::milli_timestamp());
-        opened.map(|dir| Self(dir, AtomicBool::new(false), now))
+        opened.map(|dir| Self(dir, now))
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         matches!(bun_sys::iterate_dir(self.0.fd()).next(), Ok(None))
     }
 
-    pub(crate) fn has_made_way(&self) -> bool {
-        self.1.load(Ordering::Relaxed)
-    }
-
     fn stat(&self, path: &[OSPathChar]) -> bun_sys::Result<Stat> {
         bun_sys::fstatat(&self.0, &Path::from(path))
     }
 
-    /// Not of what has hard links, which has been there before.
+    pub(crate) fn has(&self, path: &OSPath) -> bool {
+        bun_sys::lstatat(&self.0, &Path::from(path)).is_ok()
+    }
+
     pub(crate) fn identity_of(&self, path: &OSPath) -> Option<Identity> {
-        let stat = bun_sys::lstatat(&self.0, &Path::from(path)).ok();
-        identity(&stat.filter(|it| it.st_nlink <= 1)?)
+        identity(&bun_sys::lstatat(&self.0, &Path::from(path)).ok()?)
     }
 
     /// If this fails, the file tries again, and gets to tell what is wrong.
@@ -272,7 +268,7 @@ impl Destination {
     /// After the last write. Not every file system takes every time, or any, and some say so with `EIO`.
     pub(crate) fn set_modified(&self, file: Fd, ms: Option<i64>) {
         if let Some(ms) = ms {
-            let _ = bun_sys::futimens(file, self.2, time_of(ms));
+            let _ = bun_sys::futimens(file, self.1, time_of(ms));
         }
     }
 
@@ -292,13 +288,10 @@ impl Destination {
             Ok(stat) if S::ISDIR(stat.st_mode as _) => {
                 Err(bun_sys::Error::from_code(E::EISDIR, Tag::open))
             }
-            _ => {
-                self.1.store(true, Ordering::Relaxed);
-                self.remove_file(path).or_else(|err| match err.get_errno() {
-                    E::ENOENT => Ok(()),
-                    _ => Err(err),
-                })
-            }
+            _ => self.remove_file(path).or_else(|err| match err.get_errno() {
+                E::ENOENT => Ok(()),
+                _ => Err(err),
+            }),
         }
     }
 
@@ -628,7 +621,7 @@ impl DeferredSymlinks {
                 _ => Err(err),
             });
             if let (Ok(()), &Some(ms)) = (&created, modified) {
-                let _ = beneath::lutimens(root, path.as_bytes(), destination.2, time_of(ms));
+                let _ = beneath::lutimens(root, path.as_bytes(), destination.1, time_of(ms));
             }
             count += u32::from(is_done(created, path)?);
         }

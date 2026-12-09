@@ -67,147 +67,6 @@ a folder without a package.json ENOENT
     ]);
   }, 120_000);
 
-  const searchers = {
-    "app/node_modules/climber/package.json": `{ "name": "climber", "version": "3.1.4", "type": "module", "exports": "./lib/deep/index.js" }`,
-    "app/node_modules/climber/lib/deep/index.js": `import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-export function version() {
-  let folder = path.dirname(fileURLToPath(import.meta.url));
-  for (let steps = 0; steps < 8 && !fs.existsSync(path.join(folder, "package.json")); steps++) folder = path.dirname(folder);
-  return JSON.parse(fs.readFileSync(path.join(folder, "package.json"), "utf8")).version;
-}
-`,
-    "app/node_modules/layered/package.json": `{ "name": "layered", "version": "2.0.0", "exports": "./dist/esm/index.js" }`,
-    "app/node_modules/layered/dist/esm/package.json": `{ "type": "module" }`,
-    "app/node_modules/layered/dist/esm/index.js": `import fs from "node:fs";
-export const list = folder => fs.readdirSync(folder);
-`,
-    "app/node_modules/@scope/lister/package.json": `{ "name": "@scope/lister", "version": "5.5.5", "main": "index.cjs" }`,
-    "app/node_modules/@scope/lister/index.cjs": `exports.stat = name => require("node:fs/promises").stat(name);
-`,
-    "app/node_modules/named/package.json": `{ "name": "named", "version": "4.4.4", "type": "module", "exports": "./lib/index.js" }`,
-    "app/node_modules/named/lib/index.js": `import fs from "node:fs";
-import path from "node:path";
-export const read = name => fs.readFileSync(path.join(import.meta.dirname, "..", name), "utf8");
-`,
-    "app/node_modules/quiet/package.json": `{ "name": "quiet", "version": "9.9.9", "type": "module", "exports": "./index.js" }`,
-    "app/node_modules/quiet/index.js": `import fs from "node:fs";
-export const isMarked = () => fs.existsSync("/.made-up-marker");
-`,
-    "app/package.json": `{ "name": "server", "version": "7.8.9" }`,
-    "app/main.mjs": `import fs from "node:fs";
-import path from "node:path";
-import { version } from "climber";
-import { list } from "layered";
-import lister from "@scope/lister";
-import { read } from "named";
-import { isMarked } from "quiet";
-${say}
-// The build cannot see these names, so they are no reads that it knows.
-const made = (...names) => path.join(import.meta.dirname, ...names.map(name => Buffer.from(name).toString()));
-const versionAt = (...names) => JSON.parse(fs.readFileSync(made(...names, "package.json"), "utf8")).version;
-say("a package that climbs to its manifest", () => version());
-say("at the root of a package that lists folders", () => versionAt("node_modules", "layered"));
-say("beside its code", () => fs.existsSync(made("node_modules", "layered", "dist", "esm", "package.json")));
-say("a scoped package that queries files", () => versionAt("node_modules", "@scope", "lister"));
-say("a known folder with an unknown name", () => JSON.parse(read(Buffer.from("package.json").toString())).version);
-say("a package that asks about a known path elsewhere", () => versionAt("node_modules", "quiet"));
-say("the program's own", () => versionAt());
-say("they are used", () => [typeof list, typeof lister.stat, isMarked()].join());
-say("Bun.embeddedFiles", () => Bun.embeddedFiles.map(it => it.name).sort().join());
-`,
-  };
-
-  test("the package.json of a package whose code reads paths that the build cannot know", async () => {
-    using dir = tempDir("aot-package-json-of-searching-packages", searchers);
-    const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs");
-    const embedded = `a package that climbs to its manifest 3.1.4
-at the root of a package that lists folders 2.0.0
-beside its code true
-a scoped package that queries files 5.5.5
-a known folder with an unknown name 4.4.4
-`;
-    const used = `they are used function,function,false\nBun.embeddedFiles \n`;
-    expect(plain.stdout).toBe(
-      `${embedded}a package that asks about a known path elsewhere 9.9.9\nthe program's own 7.8.9\n${used}`,
-    );
-    expect(compiled).toEqual({
-      stdout: `${embedded}a package that asks about a known path elsewhere ENOENT\nthe program's own ENOENT\n${used}`,
-      stderr: "",
-      exitCode: 0,
-    });
-    expect(warnings(built)).toEqual([]);
-  }, 120_000);
-
-  test("--explain lists each such package.json once", async () => {
-    using dir = tempDir("aot-package-json-files-listed", searchers);
-    const { built } = await bothWaysIn(String(dir), "app", "./main.mjs", "--explain");
-    expect(warnings(built).filter(it => it.includes("TS100170"))).toEqual([
-      "note TS100170 node_modules/@scope/lister/package.json",
-      "note TS100170 node_modules/climber/package.json",
-      "note TS100170 node_modules/layered/dist/esm/package.json",
-      "note TS100170 node_modules/layered/package.json",
-      "note TS100170 node_modules/named/package.json",
-    ]);
-  }, 120_000);
-
-  const helper = {
-    "app/package.json": `{ "name": "application" }`,
-    "app/node_modules/helper/package.json": `{ "name": "helper", "main": "index.cjs" }`,
-    "app/node_modules/helper/index.cjs": `const fs = require("node:fs"), path = require("node:path");
-exports.findName = folder => {
-  for (let steps = 0; steps < 8; steps++, folder = path.dirname(folder)) {
-    const candidate = path.join(folder, "package.json");
-    if (fs.existsSync(candidate)) return JSON.parse(fs.readFileSync(candidate, "utf8")).name;
-  }
-  return "none";
-};
-`,
-  };
-  const asksHelper = `exports.ownName = () => require("helper").findName(__dirname);
-`;
-  const readsOwnName = `import fs from "node:fs";
-import path from "node:path";
-${say}
-say("the program's own", () => JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "package.json"), "utf8")).name);
-`;
-
-  test("a search for the nearest package.json finds the same one as in plain Bun", async () => {
-    using dir = tempDir("aot-nearest-package-json", {
-      ...helper,
-      "app/node_modules/asker/package.json": `{ "name": "asker", "main": "index.cjs" }`,
-      "app/node_modules/asker/index.cjs": asksHelper,
-      "app/node_modules/outer/package.json": `{ "name": "outer", "main": "index.cjs" }`,
-      "app/node_modules/outer/index.cjs": `exports.has = name => require("node:fs").existsSync(name);
-exports.names = () => [require("inner").ownName(), require("./vendor/lib/index.cjs").ownName()].join();
-`,
-      "app/node_modules/outer/node_modules/inner/package.json": `{ "name": "inner", "main": "index.cjs" }`,
-      "app/node_modules/outer/node_modules/inner/index.cjs": asksHelper,
-      "app/node_modules/outer/vendor/lib/package.json": `{ "name": "vendored" }`,
-      "app/node_modules/outer/vendor/lib/index.cjs": asksHelper,
-      "app/main.mjs": `${readsOwnName}import asker from "asker";
-import outer from "outer";
-say("a package below the program", asker.ownName);
-say("a package and a folder below a package that searches", outer.names);
-say("that package searches", () => outer.has("/.made-up-marker"));
-`,
-    });
-    const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs", "--explain");
-    expect(plain.stdout).toBe(
-      `the program's own application\na package below the program asker\na package and a folder below a package that searches inner,vendored\nthat package searches false\n`,
-    );
-    expect(compiled).toEqual(plain);
-    expect(warnings(built).filter(it => /TS100166|TS10017\d/.test(it))).toEqual([
-      "note TS100166 package.json",
-      "note TS100170 node_modules/asker/package.json",
-      "note TS100170 node_modules/helper/package.json",
-      "note TS100170 node_modules/outer/node_modules/inner/package.json",
-      "note TS100170 node_modules/outer/package.json",
-      "note TS100170 node_modules/outer/vendor/lib/package.json",
-    ]);
-  }, 120_000);
-
   test.skipIf(isWindows).each([[[]], [["--asset", "../../packages/reads/package.json"]]])(
     "a workspace package that is linked in from beside the project reads a file beside its code %j",
     async flags => {
@@ -229,6 +88,61 @@ exports.ownName = () => JSON.parse(fs.readFileSync(path.join(__dirname, "package
       expect(plain.stdout).toBe(`a read beside the package's code reads\n`);
       expect(compiled.stdout).toBe(`a read beside the package's code ${flags.length ? "reads" : "ENOENT"}\n`);
       expect(warnings(built)).toEqual(flags.length ? [] : ["warn TS100098 ../../packages/reads/package.json"]);
+    },
+    120_000,
+  );
+
+  test.each([[[]], [["--minify", "--obfuscate"]]])(
+    "a package loads its own files by paths in variables that are assigned once %j",
+    async flags => {
+      using dir = tempDir("aot-package-loads-by-paths-in-variables", {
+        "app/node_modules/tool/package.json": `{ "name": "tool", "version": "1.2.3", "main": "lib/index.cjs" }`,
+        "app/node_modules/tool/data.json": `{ "value": "data" }`,
+        "app/node_modules/tool/lib/index.cjs": `var __toESM = mod => ({ default: mod, ...mod });
+var __esm = (fn, res) => function () { return fn && (res = (0, fn[Object.keys(fn)[0]])(fn = 0)), res; };
+var import_path, root, manifest;
+var init_package = __esm({
+  "src/package.ts"() {
+    import_path = __toESM(require("path"));
+    root = import_path.default.join(__dirname, "..");
+    manifest = require(import_path.default.join(root, "package.json"));
+  },
+});
+var import_path2 = __toESM(require("path"));
+var root2 = import_path2.default.join(__dirname, "..");
+exports.run = text => eval(text);
+exports.loads = {
+  "in a module that runs when it is asked for": () => (init_package(), manifest.version),
+  "in a module that runs at once": () => require(import_path2.default.join(root2, "data.json")).value,
+  ...require("./outside.cjs"),
+};
+`,
+        "app/node_modules/tool/lib/outside.cjs": `var path, other, program;
+function init() {
+  path = require("path");
+  other = path.join(__dirname, "../../other");
+  program = path.join(__dirname, "../../..");
+}
+exports["of another package"] = () => (init(), require(path.join(other, "package.json")).version);
+exports["of the program"] = () => (init(), require(path.join(program, "settings.json")).value);
+`,
+        "app/node_modules/other/package.json": `{ "name": "other", "version": "4.5.6" }`,
+        "app/settings.json": `{ "value": "settings" }`,
+        "app/package.json": `{ "name": "server" }`,
+        "app/main.mjs": `import tool from "tool";
+${say}
+for (const [label, load] of Object.entries(tool.loads)) say(label, load);
+`,
+      });
+      const { plain, built, compiled } = await bothWays(String(dir), "./main.mjs", ...flags);
+      const own = "in a module that runs when it is asked for 1.2.3\nin a module that runs at once data\n";
+      expect(plain.stdout).toBe(own + "of another package 4.5.6\nof the program settings\n");
+      expect(compiled).toEqual({
+        stdout: own + "of another package MODULE_NOT_FOUND\nof the program MODULE_NOT_FOUND\n",
+        stderr: "",
+        exitCode: 0,
+      });
+      expect(built.stderr.split("outside.cjs:")).toHaveLength(3);
     },
     120_000,
   );
@@ -740,34 +654,6 @@ named by --asset first
     },
     120_000,
   );
-
-  test("a package hands its folder to another that asks for several names", async () => {
-    using dir = tempDir("aot-names-asked-in-folder", {
-      "app/main.mjs": `import pkg from "pkg";
-pkg.run();
-`,
-      "app/node_modules/finder/package.json": `{ "name": "finder", "main": "index.js" }`,
-      "app/node_modules/finder/index.js": `module.exports = require("./find");`,
-      "app/node_modules/finder/find.js": `const fs = require("node:fs"), path = require("node:path");
-exports.find = folder => {
-  for (const name of ["settings.json5", "package.json5", "package.json"]) {
-    const file = path.join(folder, name);
-    if (fs.existsSync(file)) return name + " " + fs.readFileSync(file, "utf8").length;
-  }
-  return "nothing";
-};
-`,
-      "app/node_modules/pkg/package.json": `{ "name": "pkg", "main": "lib/index.js" }`,
-      "app/node_modules/pkg/package.json5": `{ name: "pkg", json5: true }`,
-      "app/node_modules/pkg/lib/index.js": `const finder = require("finder"), path = require("node:path");
-exports.run = () => console.log(finder.find(path.dirname(__dirname)), finder.find(__dirname));
-`,
-    });
-    const { plain, built, compiled } = await bothWays(String(dir), "./main.mjs");
-    expect(plain.stdout).toBe("package.json5 28 nothing\n");
-    expect(warnings(built)).toEqual([]);
-    expect(compiled).toEqual({ stdout: "package.json5 28 nothing\n", stderr: "", exitCode: 0 });
-  }, 120_000);
 
   test.skipIf(isWindows)(
     "a folder that nobody named is gone where a child process removed it beside the sources",
@@ -1456,115 +1342,9 @@ exports.up = start => {
   }
   return "none";
 };
+exports.readUp = ({ cwd }) => exports.up(cwd);
 `,
   };
-  const waysToHandOn = {
-    argument: `require("finder").up(__dirname)`,
-    variable: `up(here)`,
-    joined: `up(require("node:path").join(__dirname, "lib"))`,
-    pattern: `up(__dirname)`,
-    member: `look(__dirname)`,
-    ownFunction: `own(__dirname)`,
-    field: `up({ from: __dirname }.from)`,
-    options: `upBy({ cwd: __dirname })`,
-    classField: `up(new (class { here = __dirname; })().here)`,
-    list: `[__dirname].map(up)[0]`,
-    apply: `up.apply(null, [__dirname])`,
-    spread: `up(...[__dirname])`,
-    defaultValue: `((start = __dirname) => up(start))()`,
-    result: `up((() => __dirname)())`,
-  };
-  const packagesThatHandOn = Object.fromEntries(
-    Object.entries(waysToHandOn).flatMap(([name, way]) => [
-      [`app/node_modules/by-${name.toLowerCase()}/package.json`, `{ "name": "${name}", "main": "index.js" }`],
-      [
-        `app/node_modules/by-${name.toLowerCase()}/index.js`,
-        `const { up } = require("finder");
-const look = require("finder").up, here = __dirname;
-function own(from) { return require("finder").up(from); }
-const upBy = options => up(options.cwd);
-module.exports = () => ${way};
-`,
-      ],
-    ]),
-  );
-  const askAll = `${Object.keys(waysToHandOn)
-    .map(name => `import ${name} from "by-${name.toLowerCase()}";`)
-    .join("\n")}
-console.log([${Object.keys(waysToHandOn)}].map(find => find()).join(" "));
-`;
-
-  test("a package that hands its folder to another package's search finds its own package.json", async () => {
-    using dir = tempDir("aot-folder-handed-to-a-search", { "app/main.mjs": askAll, ...packagesThatHandOn, ...finder });
-    const { plain, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs");
-    expect(plain.stdout).toBe(Object.keys(waysToHandOn).join(" ") + "\n");
-    expect(compiled).toEqual(plain);
-  }, 120_000);
-
-  test("such a search does not find the application's package.json where that is embedded", async () => {
-    using dir = tempDir("aot-folder-handed-on-below-a-manifest", {
-      "app/package.json": `{ "name": "server", "version": "1.2.3" }`,
-      "app/main.mjs": `import fs from "node:fs";
-import path from "node:path";
-console.log(JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "package.json"), "utf8")).version);
-${askAll}`,
-      ...packagesThatHandOn,
-      ...finder,
-    });
-    const { plain, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs");
-    expect(plain.stdout).toBe("1.2.3\n" + Object.keys(waysToHandOn).join(" ") + "\n");
-    expect(compiled).toEqual(plain);
-  }, 120_000);
-
-  test("an ES module that hands its folder to another package's search finds its own package.json", async () => {
-    using dir = tempDir("aot-module-hands-its-folder-on", {
-      "app/main.mjs": `import byFolder, { byUrl } from "asks";
-console.log(byFolder(), byUrl());
-`,
-      "app/node_modules/asks/package.json": `{ "name": "asks", "type": "module", "main": "index.js" }`,
-      "app/node_modules/asks/index.js": `import { fileURLToPath } from "node:url";
-import path from "node:path";
-import { up } from "finder";
-export default () => up(import.meta.dirname);
-export const byUrl = () => up(path.dirname(fileURLToPath(import.meta.url)));
-`,
-      ...finder,
-    });
-    const { plain, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs");
-    expect(plain.stdout).toBe("asks asks\n");
-    expect(compiled).toEqual(plain);
-  }, 120_000);
-
-  test.each([[""], [`{ "name": "server", "version": "1.2.3" }`]])(
-    "a search from a folder of a package that holds a package.json and no code finds that one %j",
-    async own => {
-      using dir = tempDir("aot-search-from-a-folder-without-code", {
-        ...(own && { "app/package.json": own }),
-        "app/main.mjs": `import fs from "node:fs";
-import path from "node:path";
-import asks from "asks";
-${own && `console.log(JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "package.json"), "utf8")).version);`}
-console.log(asks.beside(), asks.below(), asks.own());
-`,
-        "app/node_modules/asks/package.json": `{ "name": "asks", "main": "index.js" }`,
-        "app/node_modules/asks/index.js": `const path = require("node:path");
-const { up } = require("finder");
-exports.beside = () => up(path.join(__dirname, "esm"));
-exports.below = () => up(path.join(__dirname, "dist", "cjs"));
-exports.own = () => up(__dirname);
-`,
-        "app/node_modules/asks/esm/package.json": `{ "name": "asks-esm", "type": "module" }`,
-        "app/node_modules/asks/dist/package.json": `{ "name": "asks-dist" }`,
-        "app/node_modules/asks/dist/cjs/notes.txt": "no code here",
-        ...finder,
-      });
-      const { plain, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs");
-      expect(plain.stdout).toBe(`${own && "1.2.3\n"}asks-esm asks-dist asks\n`);
-      expect(compiled).toEqual(plain);
-    },
-    120_000,
-  );
-
   test.each([[false], [true]])(
     "a warning names a folder outside its package that a package hands to a search, package.json read: %j",
     async own => {
@@ -1574,13 +1354,12 @@ exports.own = () => up(__dirname);
 import path from "node:path";
 import asks from "asks";
 ${!own ? "" : `console.log(JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "package.json"), "utf8")).version);`}
-console.log(asks.above(), asks.own());
+console.log(asks.above());
 `,
         "app/node_modules/asks/package.json": `{ "name": "asks", "main": "index.js" }`,
         "app/node_modules/asks/index.js": `const path = require("node:path");
 const { up } = require("finder");
 exports.above = () => up(path.join(__dirname, "..", ".."));
-exports.own = () => up(__dirname);
 `,
         ...finder,
       });
@@ -1644,84 +1423,154 @@ module.exports = () => require("finder").up(path.join(__dirname, ".."));
     ).toEqual(["asks"]);
   }, 120_000);
 
-  test("a search from a folder without code finds its package.json in a package inside another package too", async () => {
-    using dir = tempDir("aot-search-in-an-inner-package", {
-      "app/main.mjs": `import asks from "asks";
-console.log(asks.own(), asks.inner());
+  const loop = (
+    start: string,
+    name: string,
+  ) => `for (let folder = ${start}, steps = 0; steps < 8; folder = path.dirname(folder), steps++) {
+    const file = path.join(folder, ${name});
+    if (fs.existsSync(file)) return JSON.parse(fs.readFileSync(file, "utf8")).name;
+  }
+  return "none";`;
+  test.each([
+    ["__dirname", "index.cjs", `module.exports = () => require("finder").up(__dirname);`],
+    ["import.meta.dirname", "index.mjs", `import { up } from "finder";\nexport default () => up(import.meta.dirname);`],
+    [
+      "fileURLToPath(import.meta.url)",
+      "index.mjs",
+      `import * as finder from "finder";
+import { fileURLToPath } from "node:url";
+export default () => finder.up(fileURLToPath(import.meta.url));
 `,
-      "app/node_modules/asks/package.json": `{ "name": "asks", "main": "index.js" }`,
-      "app/node_modules/asks/index.js": `const { up } = require("finder");
-exports.own = () => up(__dirname);
-exports.inner = require("inner").beside;
+    ],
+    [
+      "import.meta.url",
+      "index.mjs",
+      `import { readUp } from "finder";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+const here = path.dirname(fileURLToPath(import.meta.url));
+export default () => readUp({ cwd: here });
 `,
-      "app/node_modules/asks/node_modules/inner/package.json": `{ "name": "inner", "main": "index.js" }`,
-      "app/node_modules/asks/node_modules/inner/index.js": `const path = require("node:path");
-const { up } = require("finder");
-exports.beside = () => up(path.join(__dirname, "esm"));
+    ],
+    [
+      "__dirname and the name of the file",
+      "index.cjs",
+      `const { findUp } = require("finds-any-file");
+module.exports = () => findUp("package.json", { cwd: __dirname });
 `,
-      "app/node_modules/asks/node_modules/inner/esm/package.json": `{ "name": "inner-esm", "type": "module" }`,
+    ],
+    [
+      "__dirname, passed to a function of the file",
+      "index.cjs",
+      `const fs = require("node:fs"), path = require("node:path");
+function up(start) {
+  ${loop("start", `"package.json"`)}
+}
+module.exports = () => up(__dirname);
+`,
+    ],
+    [
+      "__dirname, passed to a package that reads properties called node and nodeType",
+      "index.cjs",
+      `module.exports = () => require("finds-in-trees").up(__dirname);`,
+    ],
+    [
+      "__dirname, in a loop",
+      "index.cjs",
+      `const fs = require("node:fs"), path = require("node:path");
+module.exports = () => {
+  ${loop("__dirname", `"package.json"`)}
+};
+`,
+    ],
+  ])(
+    "a warning names the folder that a package searches for its own package.json from: %s",
+    async (_, name, code) => {
+      for (const flags of [[], ["--asset", "./node_modules/asks/package.json"]]) {
+        using dir = tempDir("aot-search-for-own-manifest", {
+          "app/package.json": `{ "name": "server" }`,
+          "app/main.mjs": `import asks from "asks";\nconsole.log(asks());\n`,
+          "app/node_modules/asks/package.json": `{ "name": "asks", "main": "lib/${name}" }`,
+          [`app/node_modules/asks/lib/${name}`]: code,
+          "app/node_modules/finds-any-file/package.json": `{ "name": "finds-any-file", "main": "index.js" }`,
+          "app/node_modules/finds-any-file/index.js": `const fs = require("node:fs"), path = require("node:path");
+exports.findUp = (name, { cwd }) => {
+  ${loop("cwd", "name")}
+};
+`,
+          "app/node_modules/finds-in-trees/package.json": `{ "name": "finds-in-trees", "main": "index.js" }`,
+          "app/node_modules/finds-in-trees/index.js": `${finder["app/node_modules/finder/index.js"]}
+exports.isText = it => it.node?.nodeType === 3 || it.node.nodeType === 8;
+`,
+          ...finder,
+        });
+        const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs", ...flags);
+        expect(plain).toEqual({ stdout: "asks\n", stderr: "", exitCode: 0 });
+        const isEmbedded = flags.length > 0;
+        expect(warnings(built)).toEqual(isEmbedded ? [] : ["warn TS100174 node_modules/asks/lib"]);
+        expect(compiled).toEqual(isEmbedded ? plain : { ...plain, stdout: "none\n" });
+      }
+    },
+    120_000,
+  );
+
+  test("no warning where a package passes its folder to code that needs no package.json", async () => {
+    const loaders = {
+      "bindings": "name + '.node'",
+      "node-gyp-build": "/\\.node$/.test(name) ? name : 'none'",
+      "node-pre-gyp": 'name + ".node"',
+      "prebuild-install": "`${name}.node`",
+    };
+    const loaderFiles = Object.entries(loaders).flatMap(([loader, addon]) => [
+      [`app/node_modules/${loader}/package.json`, `{ "name": "${loader}", "main": "index.js" }`],
+      [
+        `app/node_modules/${loader}/index.js`,
+        `const fs = require("node:fs"), path = require("node:path");
+module.exports = folder => {
+  let name = "none";
+  try { name = JSON.parse(fs.readFileSync(path.join(folder, "package.json"), "utf8")).name; } catch {}
+  return ${addon};
+};
+`,
+      ],
+    ]);
+    const loads = Object.keys(loaders).map(loader => `require("${loader}")(__dirname)`);
+    using dir = tempDir("aot-folder-of-package-without-search", {
+      "app/package.json": `{ "name": "server" }`,
+      "app/main.mjs": `import addon from "addon";
+import joins from "joins";
+import reads from "reads";
+import { used } from "unused";
+console.log(addon(), joins(), reads(), used);
+`,
+      "app/node_modules/addon/package.json": `{ "name": "addon", "main": "lib/index.js" }`,
+      "app/node_modules/addon/lib/index.js": `module.exports = () => ${loads.join(" + ")};\n`,
+      ...Object.fromEntries(loaderFiles),
+      "app/node_modules/joins/package.json": `{ "name": "joins", "main": "lib/index.js" }`,
+      "app/node_modules/joins/lib/index.js": `const path = require("node:path");
+module.exports = () => require("takes")(__dirname, path.join(__dirname, "data"));
+`,
+      "app/node_modules/takes/package.json": `{ "name": "takes", "main": "index.js" }`,
+      "app/node_modules/takes/index.js": `const path = require("node:path");
+module.exports = (...folders) => folders.map(it => path.basename(it)).join();
+`,
+      "app/node_modules/reads/package.json": `{ "name": "reads", "main": "lib/index.js" }`,
+      "app/node_modules/reads/lib/index.js": `const fs = require("node:fs"), path = require("node:path");
+exports.version = JSON.parse(fs.readFileSync(path.join(__dirname, "../package.json"), "utf8")).version;
+module.exports = () => require("finder").up(__dirname);
+`,
+      "app/node_modules/unused/package.json": `{ "name": "unused", "main": "lib/index.mjs", "sideEffects": false }`,
+      "app/node_modules/unused/lib/index.mjs": `import { up } from "finder";
+export const used = 1;
+export const unused = () => up(import.meta.dirname);
+`,
       ...finder,
     });
-    const { plain, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs");
-    expect(plain.stdout).toBe("asks inner-esm\n");
+    const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs");
+    expect(plain).toEqual({ stdout: "none.nodenonenone.nodenone.node lib,data reads 1\n", stderr: "", exitCode: 0 });
     expect(compiled).toEqual(plain);
+    expect(warnings(built)).toEqual([]);
   }, 120_000);
-
-  test.each([
-    ["a link", "shut"],
-    ["a folder that is a link", "linked"],
-    ["a folder named package.json", "odd"],
-    ["another package", "node_modules/inner"],
-  ])(
-    "a warning names a folder whose package.json can't be embedded: %s",
-    async (kind, folder) => {
-      using dir = tempDir("aot-nearest-package-json-stays-out", {
-        "app/main.mjs": `import asks from "asks";
-console.log(asks());
-`,
-        "app/node_modules/asks/package.json": `{ "name": "asks", "main": "index.js" }`,
-        "app/node_modules/asks/manifest.json": `{ "name": "linked" }`,
-        "app/node_modules/asks/real/package.json": `{ "name": "real" }`,
-        "app/node_modules/asks/shut/notes.txt": "no code here",
-        "app/node_modules/asks/odd/package.json/notes.txt": "a folder",
-        "app/node_modules/asks/node_modules/inner/package.json": `{ "name": "inner" }`,
-        "app/node_modules/asks/index.js": `const path = require("node:path");
-const { up } = require("finder");
-module.exports = () => { try { return up(path.join(__dirname, ${JSON.stringify(folder)})); } catch (error) { return error.code; } };
-`,
-        ...finder,
-      });
-      const asks = join(String(dir), "app", "node_modules", "asks");
-      symlinkSync(join(asks, "manifest.json"), join(asks, "shut", "package.json"));
-      symlinkSync(join(asks, "real"), join(asks, "linked"), "junction");
-      const { built } = await bothWaysIn(String(dir), "app", "./main.mjs");
-      expect(warnings(built)).toEqual([`warn TS100174 node_modules/asks/${folder}`]);
-    },
-    120_000,
-  );
-
-  test.each([["none above"], ["its own"]])(
-    "no warning where a search finds %s in the executable too",
-    async kind => {
-      using dir = tempDir("aot-search-finds-the-same", {
-        "app/main.mjs": `import asks from "asks";
-console.log(asks());
-`,
-        "app/node_modules/asks/package.json": `{ "name": "asks", "main": "index.js" }`,
-        "app/node_modules/asks/esm/package.json": `{ "name": "esm" }`,
-        "app/node_modules/asks/index.js": `const path = require("node:path");
-const { up } = require("finder");
-module.exports = () => up(path.join(__dirname, ${kind === "its own" ? `"esm"` : `".."`}));
-`,
-        ...finder,
-      });
-      const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs");
-      expect(warnings(built)).toEqual([]);
-      expect(plain.stdout).toBe(kind === "its own" ? "esm\n" : "none\n");
-      expect(compiled).toEqual(plain);
-    },
-    120_000,
-  );
 
   test.each([
     ["its own folder", "__dirname", "node_modules/asks"],
@@ -1754,91 +1603,4 @@ module.exports = folder => fs.readdirSync(folder).length;
     },
     120_000,
   );
-
-  const partOfProgram = (parts: string) => ({
-    ...helper,
-    [`app/${parts}/lib/index.cjs`]: asksHelper,
-    "app/main.mjs": `${readsOwnName}import part from "./${parts}/lib/index.cjs";
-say("a folder of the program with a package.json of its own", part.ownName);
-// The build cannot see these names, so they are no reads that it knows.
-const made = name => path.join(import.meta.dirname, Buffer.from(name).toString());
-say("a file beside that package.json", () => fs.existsSync(made("${parts}/lib/notes.txt")));
-say("a package.json with no code beside or below it", () => fs.existsSync(made("${parts}/idle/package.json")));
-`,
-  });
-  const withdrawn = {
-    stdout: `the program's own ENOENT\na folder of the program with a package.json of its own none\na file beside that package.json false\na package.json with no code beside or below it false\n`,
-    stderr: "",
-    exitCode: 0,
-  };
-
-  test("a package.json in a folder of the program is embedded where a search would find the one above it", async () => {
-    using dir = tempDir("aot-own-nearer-package-json", {
-      ...partOfProgram("parts"),
-      "app/parts/lib/package.json": `{ "name": "part" }`,
-      "app/parts/lib/notes.txt": "notes",
-      "app/parts/idle/package.json": `{ "name": "idle" }`,
-    });
-    const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs", "--explain");
-    expect(plain.stdout).toBe(
-      `the program's own application\na folder of the program with a package.json of its own part\na file beside that package.json true\na package.json with no code beside or below it true\n`,
-    );
-    expect(compiled).toEqual({
-      stdout: `the program's own application\na folder of the program with a package.json of its own part\na file beside that package.json false\na package.json with no code beside or below it false\n`,
-      stderr: "",
-      exitCode: 0,
-    });
-    expect(warnings(built).filter(it => /TS100098|TS100166|TS10017\d/.test(it))).toEqual([
-      "note TS100166 package.json",
-      "note TS100170 node_modules/helper/package.json",
-      "note TS100171 parts/lib/package.json",
-    ]);
-  }, 120_000);
-
-  test("where a nearer package.json stays out, the one above it stays out too", async () => {
-    using dir = tempDir("aot-nearer-package-json-stays-out", {
-      ...partOfProgram(".parts"),
-      "app/.parts/lib/package.json": `{ "name": "part" }`,
-    });
-    const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs");
-    expect(plain.stdout).toBe(
-      `the program's own application\na folder of the program with a package.json of its own part\na file beside that package.json false\na package.json with no code beside or below it false\n`,
-    );
-    expect(compiled).toEqual(withdrawn);
-    expect(warnings(built)).toEqual(["warn TS100098 package.json"]);
-  }, 120_000);
-
-  test.skipIf(isWindows)(
-    "a nearer package.json that is a link stays out",
-    async () => {
-      using dir = tempDir("aot-nearer-package-json-is-a-link", {
-        ...partOfProgram("parts"),
-        "app/elsewhere/package.json": `{ "name": "part" }`,
-      });
-      symlinkSync("../../elsewhere/package.json", join(String(dir), "app/parts/lib/package.json"));
-      const { built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs");
-      expect(compiled).toEqual(withdrawn);
-      expect(warnings(built)).toEqual(["warn TS100098 package.json"]);
-    },
-    120_000,
-  );
-
-  test("a package.json that is only asked about has its bytes", async () => {
-    using dir = tempDir("aot-package-json-only-asked-about", {
-      ...helper,
-      "app/node_modules/asker/package.json": `{ "name": "asker", "main": "index.cjs" }`,
-      "app/node_modules/asker/index.cjs": asksHelper,
-      "app/main.mjs": `import fs from "node:fs";
-import path from "node:path";
-import asker from "asker";
-${say}
-say("is the program's own there", () => fs.existsSync(path.join(import.meta.dirname, "package.json")));
-say("a package below the program", asker.ownName);
-`,
-    });
-    const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs");
-    expect(plain.stdout).toBe(`is the program's own there true\na package below the program asker\n`);
-    expect(compiled).toEqual(plain);
-    expect(warnings(built)).toEqual([]);
-  }, 120_000);
 });

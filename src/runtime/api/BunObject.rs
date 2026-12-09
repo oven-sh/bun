@@ -1301,6 +1301,19 @@ pub(crate) fn mmap(cx: &mut JsScope<'_>, path: &[u8], options: &MMapOptions) -> 
 }
 
 fn get_s3_default_client(global_this: &JSGlobalObject, _: &JSObject) -> JsResult<JSValue> {
+    if bun_removable_features::is_removed(bun_removable_features::Feature::S3Client) {
+        let constructor =
+            crate::generated_bindgen::s3_client::js_S3Client::get_constructor(global_this);
+        return Ok(crate::removed_feature::stand_in_for_removed_instance(
+            global_this,
+            constructor,
+        ));
+    }
+    create_s3_default_client(global_this)
+}
+
+#[inline(never)] // --trim cuts S3 at this call.
+fn create_s3_default_client(global_this: &JSGlobalObject) -> JsResult<JSValue> {
     // NOTE (layering): `RareData::s3_default_client` body lives in
     // `bun_jsc::rare_data::_accessor_body` and names `bun_runtime::s3` types.
     // That can't compile in `bun_jsc`, so port the body here where the S3
@@ -1965,7 +1978,6 @@ pub(crate) mod JSZstd {
 // LazyProperty initializers for stdin/stderr/stdout
 mod stdio_stores {
     use super::*;
-    use crate::node::types::PathOrFileDescriptor;
     use crate::webcore::blob::store::{Data, File as FileStore};
     use crate::webcore::blob::{Blob, BlobExt as _, Store};
     use bun_ptr::RefPtr;
@@ -1983,12 +1995,7 @@ mod stdio_stores {
             Err(_) => 0,
         };
         RefPtr::new(Store::new(
-            Data::File(FileStore {
-                pathlike: PathOrFileDescriptor::Fd(fd),
-                is_atty: Some(is_atty),
-                mode,
-                ..Default::default()
-            }),
+            Data::File(FileStore::init_stdio(fd, is_atty, mode)),
             bun_http_types::MimeType::NONE,
         ))
     }

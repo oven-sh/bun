@@ -25,11 +25,12 @@ use crate::ir::parallel::{InParallel, for_each_mut};
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{MemberStores, SymbolId};
 use bun_sema::components::strongly_connected_components;
-use bun_sema::hir::{ExprId, FnId};
+use bun_sema::hir::{ExprId, FnId, PatId};
 use bun_sema::import_sites::{ImportSiteKind, JsxImport};
 use bun_sema::program::{FileId, Sym};
 use bun_sema::resolve::ExternalKind;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sort::SortByNumber;
 use core::ops::Range;
 use std::sync::OnceLock;
 
@@ -105,6 +106,9 @@ pub(super) struct FileRow {
     pub evaluating_sites: Vec<(SiteKey, StoredSite)>,
     pub unread_sites: Vec<(ExprId, bool)>,
     pub destructured_holders: Vec<(ExprId, (SymbolId, ModuleRef))>,
+    pub patterns_of_import_calls: Vec<(PatId, ModuleRef)>,
+    pub members_of_import_calls: Vec<ExprId>,
+    pub owners_behind_import_calls: Vec<(FileId, FileId)>,
     pub holders: Vec<Holder>,
     pub holders_by_call: OnceLock<Vec<u32>>,
     pub answer_members: Vec<(ExprId, AnswerMember)>,
@@ -915,7 +919,7 @@ impl ModuleGraph {
             _ => None,
         });
         let mut files: Vec<FileId> = files.collect();
-        files.sort_unstable();
+        files.sort_numbers();
         files.dedup();
         files
     }
@@ -988,7 +992,7 @@ impl ModuleGraph {
         let external_kinds = &mut self.external_kinds;
         external_kinds.shared_sort_unstable_by_key(|entry| external_key(entry.0));
         debug_assert!(external_kinds.is_sorted_by(|a, b| external_key(a.0) < external_key(b.0)));
-        self.mocked_library_modules.sort_unstable();
+        self.mocked_library_modules.sort_numbers();
         self.mocked_library_modules.dedup();
         self.module_forms = self.list_module_forms();
         self.settle_holders();
@@ -1005,7 +1009,7 @@ impl ModuleGraph {
             is_kind(file, ModuleKind::CommonJs) && is_kind(form, ModuleKind::SourceText)
         });
         let mut forms: Vec<FileId> = forms.map(|it| it.1).collect();
-        forms.sort_unstable();
+        forms.sort_numbers();
         forms.dedup();
         forms.into_boxed_slice()
     }
@@ -1028,7 +1032,7 @@ impl ModuleGraph {
         })
     }
 
-    fn find_row(&self, file: FileId) -> Option<&FileRow> {
+    pub(super) fn find_row(&self, file: FileId) -> Option<&FileRow> {
         let index = self.row_by_file.get(file.idx()).copied().flatten()?;
         Some(&self.rows[index as usize])
     }

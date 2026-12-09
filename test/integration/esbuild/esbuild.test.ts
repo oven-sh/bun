@@ -1,6 +1,6 @@
 import { spawn } from "bun";
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { cp, rm, writeFile } from "fs/promises";
+import { cp } from "fs/promises";
 import { bunExe, bunEnv as env, isArm64, isWindows, tempDir } from "harness";
 import { join } from "path";
 
@@ -59,7 +59,7 @@ describe.concurrent("esbuild integration test", () => {
         version: "1.0.0",
       }),
     });
-    const packageDir = dir + "";
+    let packageDir = dir + "";
 
     let { stdout, stderr, exited } = spawn({
       cmd: [bunExe(), "install", "estrella@1.4.1"],
@@ -105,12 +105,9 @@ describe.concurrent("esbuild integration test", () => {
 
     [err, out, exitCode] = await Promise.all([stderr.text(), stdout.text(), exited]);
 
-    await rm(join(packageDir, "node_modules"), { recursive: true, force: true });
-    await rm(join(packageDir, "bun.lockb"), { force: true });
-
-    await writeFile(
-      join(packageDir, "package.json"),
-      JSON.stringify({
+    // In a folder of its own: esbuild outlives estrella, and Windows does not delete a program that runs.
+    using secondDir = tempDir("esbuild-estrella-test", {
+      "package.json": JSON.stringify({
         name: "bun-esbuild-estrella-test",
         version: "1.0.0",
         dependencies: {
@@ -119,7 +116,9 @@ describe.concurrent("esbuild integration test", () => {
           "esbuild": "0.19.8",
         },
       }),
-    );
+    });
+    for (const file of ["bun.lock", "build-file.js"]) await cp(join(packageDir, file), join(String(secondDir), file));
+    packageDir = String(secondDir);
 
     ({ stdout, stderr, exited } = spawn({
       cmd: [bunExe(), "install"],

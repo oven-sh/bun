@@ -4,14 +4,17 @@
  * notes in `ran` that it started. Commands that have to overlap wait for each other's files, never for time.
  */
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, nodeExeAtLeast, tempDir } from "harness";
 import {
   appendFileSync,
   existsSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -19,13 +22,15 @@ import { getPriority } from "node:os";
 import { join } from "node:path";
 
 import { BuildLog, type Ran } from "../../scripts/build/build-log.ts";
+import { reportingReads } from "../../scripts/build/codegen.ts";
+import type { Config } from "../../scripts/build/config.ts";
 import { parseDepfile } from "../../scripts/build/depfile.ts";
 import { build, type BuildOptions, splitWindowsCommand } from "../../scripts/build/execute.ts";
 import { type BuildNode, EARLY_OUTPUT, Graph, type Rule } from "../../scripts/build/graph.ts";
-import { inspect } from "../../scripts/build/inspect.ts";
+import { inspector } from "../../scripts/build/inspect.ts";
 import { lockBuildDir } from "../../scripts/build/lock.ts";
 import { Progress, type ProgressOptions } from "../../scripts/build/progress.ts";
-import { quoteArgs } from "../../scripts/build/shell.ts";
+import { quote, quoteArgs, unquote } from "../../scripts/build/shell.ts";
 
 const scripts = join(import.meta.dirname, "..", "..", "scripts", "build");
 
@@ -44,7 +49,10 @@ for (const action of actions) {
     if (!existsSync(b) || !readFileSync(a).equals(readFileSync(b))) writeFileSync(b, readFileSync(a));
   } else if (verb === "depfile") writeFileSync(a, "out: " + b.replaceAll(",", " \\\\\\n  ") + "\\n");
   else if (verb === "announce") writeSync(1, ${JSON.stringify(EARLY_OUTPUT)} + resolve(a) + "\\n");
-  else if (verb === "wait") while (!existsSync(a)) Bun.sleepSync(2);
+  else if (verb === "wait") {
+    // Not past the end of the test.
+    while (!existsSync(a) && existsSync(import.meta.filename)) Bun.sleepSync(2);
+  } else if (verb === "raw") writeSync(1, JSON.parse(a));
   else if (verb === "write-later-than") {
     // The filesystem's clock ticks coarsely: write until it has passed the other file's time.
     do writeFileSync(a, "edited"); while (statSync(a).mtimeMs <= statSync(b).mtimeMs);
@@ -250,8 +258,52 @@ describe.concurrent("what runs", () => {
     const bad = p.graph(step => step(["write=out=half", "exit=1"], { outputs: ["out"] }));
     await p.run(good, ["out"]);
     expect((await p.run(bad, ["out"])).exitCode).toBe(1);
+    expect((await p.run(bad, ["out"])).exitCode).toBe(1);
     expect((await p.run(good, ["out"])).ran).toEqual(["out"]);
     expect(p.read("out")).toBe("good");
+  });
+
+  test("nor for the second output of another graph's command", async () => {
+    using p = project();
+    const good = p.graph(step => step(["write=a=x", "write=shared=good"], { outputs: ["a", "shared"] }));
+    const bad = p.graph(step => step(["write=shared=half", "exit=1"], { outputs: ["b", "shared"] }));
+    await p.run(good, ["a"]);
+    await p.run(bad, ["b"]);
+    expect((await p.run(good, ["a"])).ran).toEqual(["a"]);
+  });
+
+  test("an input that is edited while the command runs reruns it", async () => {
+    using p = project({ a: "1" });
+    const n = p.graph(step => step(["copy=a=out", "write-later-than=a=out"], { outputs: ["out"], inputs: ["a"] }));
+    await p.run(n, ["out"]);
+    expect((await p.run(n, ["out"])).ran).toEqual(["out"]);
+  });
+
+  test("what something else wrote over is made again if a compiler made it, and left if a generator did", async () => {
+    using p = project();
+    const n = p.graph((step, n) => {
+      step(["write=a.o=x"], { outputs: ["a.o"], depfile: "a.d" });
+      step(["write=a.h=x"], { outputs: ["a.h"] });
+      n.phony("all", ["a.o", "a.h"]);
+    });
+    await p.run(n, ["all"]);
+    p.edit("a.o", "y");
+    p.edit("a.h", "y");
+    expect((await p.run(n, ["all"], { explain: true })).output).toBe(
+      "explain: make a.o: something else wrote its output\n[1/1] make a.o\n",
+    );
+    expect((await p.run(n, ["all"])).ran).toEqual([]);
+  });
+
+  test("an implicit output is waited for, and -n leaves the directory as it is", async () => {
+    using p = project();
+    const n = p.graph(step => {
+      step(["copy=map=reader"], { outputs: ["reader"], inputs: ["map"] });
+      step(["write=exe=x", "write=map=x"], { outputs: ["exe"], implicitOutputs: ["map"] });
+    });
+    expect((await p.run(n, ["reader"], { dryRun: true })).output).toBe("[1/2] make exe\n[2/2] make reader\n");
+    expect(readdirSync(p.dir).sort()).toEqual(["ran", "step.ts"]);
+    expect((await p.run(n, ["reader"])).ran).toEqual(["exe", "reader"]);
   });
 
   test("a missing source, an unknown target and a cycle are named before anything runs", async () => {
@@ -286,7 +338,7 @@ describe.concurrent("what a command says it read", () => {
     );
     await p.run(n, ["a.o"]);
     expect(existsSync(p.at("a.d"))).toBe(false);
-    expect(inspect(n, ["deps", "a.o"])).toBe(`a.o:\n    ${p.at("a.h")}\n`);
+    expect(inspector(["deps", "a.o"])(n)).toBe(`a.o:\n    ${p.at("a.h")}\n`);
     expect((await p.run(n, ["a.o"])).ran).toEqual([]);
 
     p.edit("a.h", "2", -3600);
@@ -382,15 +434,18 @@ describe.concurrent("what a command says it read", () => {
     expect(exitCode).toBe(1);
   });
 
-  test("/showIncludes: is taken out of the output, without the toolchain's headers", async () => {
+  test.each([
+    ["stdout", "stderr"],
+    ["stderr", "stdout"],
+  ])("/showIncludes: is taken out of %s, without the toolchain's headers", async (notes, other) => {
     using p = project({ "a.h": "1" }, { showIncludes: true });
     const n = p.graph(step =>
       step(
         [
           "write=a.obj=x",
-          "stdout=Note: including file:   a.h",
-          "stdout=Note: including file: C:/Program Files/LLVM/stddef.h",
-          "stderr=a warning",
+          `${notes}=Note: including file:   a.h`,
+          `${notes}=Note: including file: C:/Program Files/LLVM/stddef.h`,
+          `${other}=a warning`,
         ],
         { outputs: ["a.obj"] },
       ),
@@ -398,6 +453,17 @@ describe.concurrent("what a command says it read", () => {
     expect((await p.run(n, ["a.obj"])).output).toBe("[1/1] make a.obj\na warning\n");
     expect((await p.run(n, ["a.obj"])).ran).toEqual([]);
     p.edit("a.h", "2", -3600);
+    expect((await p.run(n, ["a.obj"])).ran).toEqual(["a.obj"]);
+  });
+
+  test("/showIncludes: reruns it when it was edited while the command ran", async () => {
+    using p = project({ "a.h": "1" }, { showIncludes: true });
+    const n = p.graph(step =>
+      step(["copy=a.h=a.obj", "write-later-than=a.h=a.obj", "stdout=Note: including file: a.h"], {
+        outputs: ["a.obj"],
+      }),
+    );
+    await p.run(n, ["a.obj"]);
     expect((await p.run(n, ["a.obj"])).ran).toEqual(["a.obj"]);
   });
 
@@ -451,6 +517,26 @@ describe.concurrent("how commands run", () => {
     const { start, end, released } = log.writerOf(log.id(p.at("a.rlib")))!;
     expect(released).toEqual([[log.id(p.at("a.rmeta")), expect.any(Number)]]);
     expect(released[0]![1]).toBeWithin(start, end + 1);
+  });
+
+  test("what reads an early output and another file waits for both", async () => {
+    using p = project();
+    const n = p.graph(step => {
+      step(["write=meta=x", "announce=meta", "write=lib=x"], { outputs: ["lib", "meta"], earlyOutputs: ["meta"] });
+      step(["write=slow=x"], { outputs: ["slow"], inputs: ["lib"] });
+      step(["copy=slow=reader"], { outputs: ["reader"], inputs: ["meta", "slow"] });
+    });
+    expect(await p.run(n, ["reader"])).toMatchObject({ exitCode: 0, ran: ["lib", "slow", "reader"] });
+  });
+
+  test("a rule's pool and environment are its edges'", async () => {
+    using p = project({}, { pool: "dep", env: { K: "rule", L: "rule" } });
+    const n = p.graph((step, n) => {
+      step(["env=K", "env=L", "write=a=x"], { outputs: ["a"], env: { L: "edge" } });
+      step(["fail-unless=a", "write=b=x"], { outputs: ["b"] });
+      n.phony("all", ["a", "b"]);
+    });
+    expect((await p.run(n, ["all"])).output).toBe("[1/2] make a\nrule\nedge\n[2/2] make b\n");
   });
 
   test("commands overlap up to -j, and up to their pool's depth", async () => {
@@ -522,6 +608,39 @@ describe.concurrent("how commands run", () => {
       ["[0/3] make console\n", false],
       ["[1/3] make warns\na warning\n", true],
     ]);
+  });
+
+  test("without a terminal, a command that would have it is named as it starts and heard as it goes", async () => {
+    using p = project();
+    const n = p.graph(step =>
+      step(["stderr=blocked", "wait=seen", "write=out=x"], { outputs: ["out"], pool: "console" }),
+    );
+    let shown = "";
+    const write = (text: string) => {
+      shown += text;
+      if (text.includes("blocked")) writeFileSync(p.at("seen"), "");
+    };
+    await p.run(n, ["out"], { write });
+    expect(shown).toBe("[0/1] make out\nblocked\n");
+  });
+
+  test("lines come in pieces, with either ending or none", async () => {
+    using p = project();
+    const pieces = ["on", "e\r", "\ntwo\n\nthr", "ee"].map(piece => `raw=${JSON.stringify(piece)}`);
+    writeFileSync(p.at("pieces.ts"), `process.argv.push(...${JSON.stringify(pieces)}); await import("./step.ts");`);
+    const n = p.graph((_, n) => {
+      const cmd = quoteArgs([bunExe(), p.at("pieces.ts"), "out", "write=out=x"], isWindows);
+      n.build({ outputs: ["out"], inputs: [], rule: "dep_gen", vars: { name: "make", cwd: p.dir, desc: "out", cmd } });
+    });
+    expect((await p.run(n, ["out"])).output).toBe("[1/1] make out\none\ntwo\n\nthree\n");
+  });
+
+  test.skipIf(isWindows)("what a command prints to stdout and stderr stays in order", async () => {
+    using p = project();
+    const n = p.graph(step =>
+      step(["stdout=1", "stderr=2", "stdout=3", "stderr=4", "write=out=x"], { outputs: ["out"] }),
+    );
+    expect((await p.run(n, ["out"])).output).toBe("[1/1] make out\n1\n2\n3\n4\n");
   });
 
   // Windows has classes of priority, set once the command has started.
@@ -611,7 +730,7 @@ describe.concurrent("how commands run", () => {
     const graph = (inputs: string[]) => p.graph(step => step(["fail-unless=ok"], { outputs: ["checked"], inputs }));
     expect((await p.run(graph(["a", "b c"]), ["checked"])).exitCode).toBe(3);
     expect(existsSync(p.at("checked"))).toBe(false);
-    expect(p.read("checked.rsp")).toBe(isWindows ? `a\n"b c"` : `a\n'b c'`);
+    expect(p.read("checked.rsp")).toBe(`a\n"b c"`);
 
     writeFileSync(p.at("ok"), "");
     expect((await p.run(graph(["a", "b c"]), ["checked"])).exitCode).toBe(0);
@@ -676,11 +795,32 @@ describe.concurrent("how commands run", () => {
 
   test("the log of an interrupted build says what was running", async () => {
     using p = project();
-    const n = p.graph(step => step(["stderr=half way", "exit=130"], { outputs: ["out"] }));
-    expect(await p.run(n, ["out"])).toMatchObject({
+    const n = p.graph((step, n) => {
+      step(["stderr=half way", "exit=130"], { outputs: ["out"] });
+      step(["write=next=x"], { outputs: ["next"] });
+      n.phony("all", ["out", "next"]);
+    });
+    expect(await p.run(n, ["all"], { jobs: 1 })).toEqual({
       exitCode: 130,
       output: "stopped: make out\nhalf way\nbuild stopped: interrupted by SIGINT.\n",
+      ran: ["out"],
     });
+    expect((await p.run(n, ["all"], { jobs: 1, quiet: true })).output).toBe("build stopped: interrupted by SIGINT.\n");
+  });
+
+  test.each([false, true])("what a command said is shown when the graph cannot be made after it", async quiet => {
+    using p = project();
+    const n = p.graph((step, n) => {
+      step(["stderr=a warning", "write=plan=x"], { outputs: ["plan"] });
+      n.followsFrom("plan");
+    });
+    let shown = "";
+    const again = () => {
+      throw new Error("configure failed");
+    };
+    const options = { again, quiet, write: (text: string) => void (shown += text) };
+    await expect(p.run(n, ["plan"], options)).rejects.toThrow("configure failed");
+    expect(shown).toBe("[1/1] make plan\na warning\n");
   });
 
   test("what was held for the terminal is shown when the build itself fails", async () => {
@@ -698,7 +838,8 @@ describe.concurrent("how commands run", () => {
     };
     const options = { again, write: (text: string) => void (shown += text), terminal: { columns: () => 80 } };
     await expect(p.run(n, ["all"], options)).rejects.toThrow("configure failed");
-    expect(shown).toBe("[0/3] make plan\n[1/3] make warns\na warning\n");
+    // `shown` can end after `plan`, in a status line.
+    expect(shown).toStartWith("[0/3] make plan\n[1/3] make warns\na warning\n");
   });
 
   test("colors are taken out of what does not go to a terminal", async () => {
@@ -807,6 +948,106 @@ describe.concurrent("how commands run", () => {
     expect(exitCode).toBe(143);
   });
 
+  /** A build of one command, in a process of its own. `heard` runs on what the command prints. */
+  async function signalled(command: string, heard: string, progress = "terminal: { columns: () => 80 }, quiet: false") {
+    using p = project({
+      "driver.ts": `
+        import { readFileSync } from "node:fs";
+        import { build } from ${JSON.stringify(join(scripts, "execute.ts"))};
+        import { Graph } from ${JSON.stringify(join(scripts, "graph.ts"))};
+        import { Progress } from ${JSON.stringify(join(scripts, "progress.ts"))};
+        let now = 0;
+        performance.now = () => now;
+        const n = new Graph({ buildDir: import.meta.dirname });
+        n.rule("ar", { command: ${JSON.stringify(command)}, description: "ar $out", pool: "dep", stream: { name: "ar" } });
+        n.pool("dep", 1);
+        n.build({ outputs: ["out"], rule: "ar", inputs: [] });
+        n.build({ outputs: ["never"], rule: "ar", inputs: [] });
+        const signal = name => { now += 60_000; process.emit(name, name); };
+        const write = text => { process.stdout.write(text); ${heard} };
+        const progress = new Progress({ write, color: false, verbose: false, failedCommandLines: false, ${progress} });
+        const options = { jobs: 2, failures: 1, dryRun: false, explain: false, env: process.env, progress };
+        const building = build(n, () => n, ["out", "never"], options);
+        write("");
+        process.exitCode = await building;
+        console.log("listening:", ["SIGINT", "SIGTERM", "SIGHUP"].filter(name => process.listenerCount(name) > 0).length);
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), p.at("driver.ts")],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    return { said: stdout.replaceAll(/\r\x1b\[K(\[\d\/\d\] ar out)?/g, ""), exitCode };
+  }
+  /** Until the test's directory goes. */
+  const forever = "while [ -f ran ]; do sleep 0.05; done";
+
+  test.skipIf(isWindows).each([
+    ["SIGINT", 130, ""],
+    ["SIGHUP", 129, "stopped: ar out\n"],
+    ["SIGTERM", 143, "stopped: ar out\n"],
+  ])("%s starts nothing more, and quiet says what was running unless it is ^C", async (name, exitCode, stopped) => {
+    expect(await signalled(forever, `if (text === "") signal("${name}");`, "terminal: undefined, quiet: true")).toEqual(
+      {
+        said: `${stopped}build stopped: interrupted by ${name}.\nlistening: 0\n`,
+        exitCode,
+      },
+    );
+  });
+
+  test.skipIf(isWindows)("a signal reaches what a command starts at that very moment", async () => {
+    // Each of these has the pipe, so the build ends when the last one has.
+    const forks = `echo started; for i in ${"x ".repeat(60)}; do (${forever}) & sleep 0; done; wait`;
+    expect(await signalled(forks, `if (text.includes("started")) signal("SIGTERM");`)).toEqual({
+      said: "[ar] started\nbuild stopped: interrupted by SIGTERM.\nlistening: 0\n",
+      exitCode: 143,
+    });
+  });
+
+  test.skipIf(isWindows || !Bun.which("perl"))("a signal reaches the child of a fork() under way", async () => {
+    // With this much to share, fork() takes milliseconds.
+    const slow = `$$a = "a" x 1e8; syswrite STDOUT, "started\\n"; fork; sleep 1 while -f "ran"`;
+    expect(await signalled(`exec perl -e '${slow}'`, `if (text.includes("started")) signal("SIGTERM");`)).toEqual({
+      said: "[ar] started\nbuild stopped: interrupted by SIGTERM.\nlistening: 0\n",
+      exitCode: 143,
+    });
+  });
+
+  test.skipIf(isWindows)("SIGINT to the build alone stops a command that ignores it", async () => {
+    const heard = `if (text.includes("started")) signal("SIGINT");`;
+    expect(await signalled(`(echo started; ${forever}) & wait`, heard)).toEqual({
+      said: "[ar] started\nbuild stopped: interrupted by SIGINT.\nlistening: 0\n",
+      exitCode: 130,
+    });
+  });
+
+  test.skipIf(isWindows)("insisting kills what outlived its parent", async () => {
+    const child = `sh -c 'trap "echo asked $$$$" TERM; echo started; ${forever}' & wait`;
+    const heard = `
+      if (/started|asked/.test(text)) signal("SIGTERM");
+      const pid = Number(/asked (\\d+)/.exec(text)?.[1]);
+      const alive = () => {
+        try {
+          process.kill(pid, 0);
+          return process.platform !== "linux" || !/State:\\s*Z/.test(readFileSync("/proc/" + pid + "/status", "utf8"));
+        } catch {
+          return false;
+        }
+      };
+      if (pid) while (alive()) Bun.sleepSync(5);`;
+    const { said, exitCode } = await signalled(child, heard);
+    expect(said).toEndWith("build stopped: interrupted by SIGTERM.\nlistening: 0\n");
+    expect(exitCode).toBe(143);
+  });
+
+  test.skipIf(isWindows)("insisting does not wait for a daemon that has the command's pipes", async () => {
+    const heard = `if (text.includes("started")) { signal("SIGTERM"); signal("SIGTERM"); }`;
+    expect((await signalled(`( (${forever}) & ); echo started; ${forever}`, heard)).exitCode).toBe(143);
+  });
+
   test.each([
     [String.raw`cmd /c "cd /d C:\x && a b"`, "cmd", "cmd", String.raw`/c "cd /d C:\x && a b"`],
     [
@@ -820,6 +1061,270 @@ describe.concurrent("how commands run", () => {
     expect(splitWindowsCommand(command)).toEqual({ program, argv0, rest });
   });
 });
+
+describe.concurrent("a file that configure knows", () => {
+  test("is written on request, when it differs", () => {
+    using p = project({ same: "1", other: "1", stale: "" });
+    const n = p.graph((_, n) => {
+      expect(n.file("same", "1")).toBe(p.at("same"));
+      n.file("other", "2");
+      n.file("deep/new", "3");
+      n.file("deep/new", "3");
+      n.remove("stale");
+      n.remove("never");
+      expect(() => n.file("other", "3")).toThrow("two contents");
+    });
+    const changed = new Set(["other", "deep/new", "stale"].map(p.at));
+    expect(n.unwritten()).toEqual(changed);
+    expect([p.read("other"), existsSync(p.at("deep")), existsSync(p.at("stale"))]).toEqual(["1", false, true]);
+    expect(n.writeFiles()).toEqual(changed);
+    expect([p.read("other"), p.read("deep/new"), existsSync(p.at("stale"))]).toEqual(["2", "3", false]);
+    expect([...n.unwritten()]).toEqual([]);
+  });
+
+  test("can have the name of one that is removed, in another case", () => {
+    using p = project({ name: "1" });
+    p.graph((_, n) => {
+      n.file("NAME", "1");
+      n.remove("name");
+    }).writeFiles();
+    expect(readdirSync(p.dir).filter(name => /^name$/i.test(name))).toEqual(["NAME"]);
+  });
+
+  test("counts in a dry run as it would be written", async () => {
+    using p = project();
+    const graph = (content: string, more: (n: Graph) => void = () => {}) =>
+      p.graph((step, n) => {
+        step(["copy=known=out"], { outputs: ["out"], inputs: [n.file("known", content)] });
+        step(["write=stamp=x"], { outputs: ["stamp"] });
+        n.default(["out", "stamp"]);
+        more(n);
+      });
+    const dry = async (n: Graph) => (await p.run(n, [], { dryRun: true, explain: true })).output;
+    expect(await dry(graph("1"))).toContain("[2/2] make stamp\n");
+    expect(existsSync(p.at("known"))).toBe(false);
+
+    graph("1").writeFiles();
+    await p.run(graph("1"), []);
+    expect(await dry(graph("1"))).toBe("no work to do.\n");
+    expect(await dry(graph("2"))).toBe("explain: make out: known changed\n[1/1] make out\n");
+    expect(await dry(graph("1", n => n.remove("stamp")))).toBe(
+      "explain: make stamp: stamp is missing\n[1/1] make stamp\n",
+    );
+    expect([p.read("known"), p.read("stamp")]).toEqual(["1", "x"]);
+  });
+});
+
+// Older ones print a warning when they strip types.
+const node = nodeExeAtLeast("24.3.0");
+
+describe.concurrent.each([["bun", bunExe()], ...(node !== null ? [["node", node]] : [])] as ["bun" | "node", string][])(
+  "a generator that %s runs",
+  (runtime, exe) => {
+    const [longAgo, soon] = [1_000_000, Math.round(Date.now() / 1000) + 3600];
+
+    /** `src/gen.mts` is `script`, which has `src`, `build` and `out`. */
+    function generator(script: string, files: Record<string, string> = {}) {
+      const p = project({
+        "src/gen.mts": `
+        import fs, { readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+        import { readFile } from "node:fs/promises";
+        const src = import.meta.dirname, build = src + "/../build", out = build + "/out";
+        fs.appendFileSync(src + "/../ran", "gen\\n");
+        ${script}`,
+        "build/.keep": "",
+        ...files,
+      });
+      for (const name of readdirSync(p.at("src"), { recursive: true, encoding: "utf8" })) {
+        utimesSync(p.at(`src/${name}`), longAgo, longAgo);
+      }
+      const graph = (more: (n: Graph) => Partial<BuildNode<"codegen">> = () => ({})) => {
+        const n = new Graph({ buildDir: p.at("build") });
+        const host = { os: isWindows ? "windows" : "linux" } as Config["host"];
+        n.rule("codegen", {
+          command: `${quote(exe, isWindows)} ${reportingReads({ host }, runtime)} $args`,
+          description: "gen $desc",
+          cwd: "$cwd",
+          reportsReads: true,
+        });
+        const vars = { cwd: p.dir, desc: "out", args: quote(p.at("src/gen.mts"), isWindows) };
+        n.build({ outputs: ["out"], inputs: [p.at("src/gen.mts")], vars, ...more(n), rule: "codegen" });
+        return n;
+      };
+      /** Why it would run. */
+      const why = async (n = graph()) =>
+        /^explain: gen out: (.*)/.exec((await p.run(n, ["out"], { dryRun: true, explain: true })).output)?.[1];
+      return { ...p, graph, why, [Symbol.dispose]: p[Symbol.dispose] };
+    }
+
+    test("runs again for each file it loaded or read", async () => {
+      const bundled = ["entry.js", "bundled.js", "a.css", "icon.svg", "blob.txt"];
+      const files = ["static.mts", "dynamic.mts", "named.txt", "default.txt", "promised.txt", "a b#$.txt", "fd.txt"];
+      using p = generator(
+        `import { a } from "./static.mts";
+       const { b } = await import("./dyna" + "mic.mts");
+       let text = a + b + readFileSync(src + "/named.txt") + fs.readFileSync(new URL("default.txt", import.meta.url));
+       text += (await readFile(src + "/promised.txt")) + readFileSync(src + "/a b#$.txt");
+       text += readFileSync(fs.openSync(src + "/fd.txt", "r"));
+       if (globalThis.Bun) {
+         await Bun.build({ entrypoints: [src + "/entry.js", src + "/a.css"] });
+         text += await Bun.file(src + "/blob.txt").text();
+       }
+       writeFileSync(out, text);`,
+        {
+          ...Object.fromEntries([...files, ...bundled, "unread.txt"].map(file => [`src/${file}`, ""])),
+          "src/static.mts": `export const a: string = "a";`,
+          "src/dynamic.mts": `export const b: string = "b";`,
+          "src/entry.js": `import "./bundled.js";`,
+          "src/a.css": `a { background: url(icon.svg) }`,
+        },
+      );
+      expect(await p.run(p.graph(), ["out"])).toMatchObject({ exitCode: 0, output: "[1/1] gen out\n" });
+      expect(await p.why()).toBeUndefined();
+      for (const file of [...files, ...(runtime === "bun" ? bundled : []), "unread.txt"]) {
+        utimesSync(p.at(`src/${file}`), soon, soon);
+        expect(await p.why()).toBe(file === "unread.txt" ? undefined : `${join("..", "src", file)} changed`);
+        utimesSync(p.at(`src/${file}`), longAgo, longAgo);
+      }
+    });
+
+    test("runs again when a directory it listed has other files, of those that count", async () => {
+      using p = generator(
+        `readdirSync(src + "/passed");
+       writeFileSync(out, readdirSync(src + "/dir").join() + readFileSync(src + "/dir/read"));`,
+        { "src/dir/a": "", "src/dir/read": "", "src/passed/a": "" },
+      );
+      const graph = () =>
+        p.graph(n => {
+          n.build({
+            outputs: [p.at("src/dir/generated"), p.at("src/dir/node_modules/a")],
+            inputs: [],
+            rule: "codegen",
+            vars: { cwd: "", desc: "", args: "" },
+          });
+          return {};
+        });
+      await p.run(graph(), ["out"]);
+      writeFileSync(p.at("src/dir/.a.swp"), "");
+      writeFileSync(p.at("src/dir/generated"), "");
+      mkdirSync(p.at("src/dir/node_modules"));
+      writeFileSync(p.at("src/dir/a"), "edited");
+      writeFileSync(p.at("src/passed/b"), "");
+      expect(await p.why(graph())).toBeUndefined();
+      writeFileSync(p.at("src/dir/b"), "");
+      expect(await p.why(graph())).toBe(`${join("..", "src", "dir")} changed`);
+      rmSync(p.at("src/dir/b"));
+      expect(await p.why(graph())).toBeUndefined();
+      rmSync(p.at("src/dir/a"));
+      expect(await p.why(graph())).toBe(`${join("..", "src", "dir")} changed`);
+    });
+
+    test.each([
+      [`readdirSync(src + "/a"); readdirSync(src + "/a/b");`, "a/new"],
+      [`readdirSync(src + "/a", { recursive: true });`, "a/b/new"],
+    ])("runs again for what is new on the way to a file: %s", async (walk, added) => {
+      using p = generator(`${walk} writeFileSync(out, readFileSync(src + "/a/b/read"));`, { "src/a/b/read": "" });
+      await p.run(p.graph(), ["out"]);
+      expect(await p.why()).toBeUndefined();
+      mkdirSync(p.at(`src/${added}`));
+      expect(await p.why()).toBeDefined();
+    });
+
+    test("may fail to read, and change its directory", async () => {
+      using p = generator(
+        `for (const name of ["missing", "a\\0b", Buffer.alloc(5000, "x").toString(), "gen.mts/x", new URL("data:,x")]) {
+         try { readFileSync(typeof name === "string" ? src + "/" + name : name); } catch {}
+       }
+       const bundling = globalThis.Bun?.build({ entrypoints: [src + "/entry.js"] });
+       process.chdir(build);
+       await bundling;
+       readFileSync("../src/" + (bundling ? "gen.mts" : "entry.js"));
+       writeFileSync(out, "");`,
+        { "src/entry.js": "" },
+      );
+      expect((await p.run(p.graph(), ["out"])).exitCode).toBe(0);
+      utimesSync(p.at("src/entry.js"), soon, soon);
+      expect(await p.why()).toBe(`${join("..", "src", "entry.js")} changed`);
+    });
+
+    test("does not run again for what it wrote itself, or for an edit to its output", async () => {
+      using p = generator(`
+      for (const file of [out, build + "/scratch", src + "/.temporary"]) {
+        writeFileSync(file, "x");
+        readFileSync(file);
+      }
+      rmSync(src + "/.temporary");
+      fs.closeSync(fs.openSync(src + "/side-effect", "w"));
+      readdirSync(build);`);
+      await p.run(p.graph(), ["out"]);
+      expect(await p.why()).toBeUndefined();
+      p.edit("build/out", "by hand");
+      expect(await p.why()).toBeUndefined();
+      expect(readdirSync(p.at("build")).filter(name => name.endsWith(".d"))).toEqual([]);
+    });
+
+    test("runs again for a file of configure's", async () => {
+      using p = generator(`writeFileSync(out, readFileSync(build + "/known"));`);
+      const graph = (content: string) => p.graph(n => (n.file("known", content), {}));
+      graph("1").writeFiles();
+      p.edit("build/known", "1", -5);
+      await p.run(graph("1"), ["out"]);
+      expect(await p.why(graph("1"))).toBeUndefined();
+      expect(await p.why(graph("2"))).toBe("known changed");
+    });
+
+    test("runs again for what another edge makes", async () => {
+      using p = generator(
+        `const made = process.argv[2];
+       writeFileSync(made ?? out, readFileSync(made ? src + "/in" : build + "/made"));`,
+        { "src/in": "1" },
+      );
+      const graph = () =>
+        p.graph(n => {
+          const args = quoteArgs([p.at("src/gen.mts"), p.at("build/made")], isWindows);
+          n.build({ outputs: ["made"], inputs: [], rule: "codegen", vars: { cwd: p.dir, desc: "made", args } });
+          return { orderOnlyInputs: ["made"] };
+        });
+      await p.run(graph(), ["out"]);
+      p.edit("src/in", "2");
+      await p.run(graph(), ["out"]);
+      expect(p.read("build/out")).toBe("2");
+    });
+
+    test("runs again when a file was added to a directory while it ran, and not when one came and went", async () => {
+      // The filesystem's clock ticks coarsely: write until it has passed the start.
+      const add = `
+      readdirSync(src + "/dir");
+      writeFileSync(out, readFileSync(src + "/dir/a"));
+      do { rmSync(src + "/dir/b", { force: true }); writeFileSync(src + "/dir/b", ""); }
+      while (fs.statSync(src + "/dir").mtimeMs <= fs.statSync(out).mtimeMs || fs.statSync(src + "/dir/b").mtimeMs <= fs.statSync(out).mtimeMs);`;
+      using added = generator(add, { "src/dir/a": "" });
+      using gone = generator(`${add} rmSync(src + "/dir/b");`, { "src/dir/a": "" });
+      await Promise.all([added.run(added.graph(), ["out"]), gone.run(gone.graph(), ["out"])]);
+      expect([await added.why(), await gone.why()]).toEqual(["a file it read changed while it ran", undefined]);
+    });
+
+    test.skipIf(isWindows)("knows the build directory behind a link", async () => {
+      using p = generator(
+        `writeFileSync(build + "/scratch.mts", "export {};");
+       await import(fs.realpathSync(build) + "/scratch.mts");
+       writeFileSync(out, "");`,
+      );
+      renameSync(p.at("build"), p.at("elsewhere"));
+      symlinkSync(p.at("elsewhere"), p.at("build"));
+      await p.run(p.graph(), ["out"]);
+      p.edit("build/scratch.mts", "");
+      expect(await p.why()).toBeUndefined();
+    });
+
+    test("fails if it does not say what it read", async () => {
+      using p = generator(`writeFileSync(out, ""); process.removeAllListeners("exit");`);
+      const { output, exitCode } = await p.run(p.graph(), ["out"]);
+      expect(output).toContain("the command did not say what it read");
+      expect(exitCode).toBe(1);
+    });
+  },
+);
 
 describe.concurrent("a graph that follows from a file it writes", () => {
   /** `exe` is made of the unit that `plan` names, which stands in for it until it is written. */
@@ -845,6 +1350,69 @@ describe.concurrent("a graph that follows from a file it writes", () => {
     const first = again();
     writeFileSync(p.at("plan"), "a");
     expect((await p.run(first, ["exe"], { again })).ran).toEqual(["plan", "a", "exe"]);
+  });
+
+  test("is made again when something else changed the file, and its command has nothing to do", async () => {
+    using p = project({ manifest: "a" });
+    const { again } = planned(p);
+    await p.run(again(), ["exe"], { again });
+    const stale = again();
+    p.edit("plan", "b");
+    expect((await p.run(stale, ["exe"], { again })).ran).toEqual(["b", "exe"]);
+  });
+
+  test("runs once a command whose other outputs it learns of, and once what was queued", async () => {
+    using p = project();
+    const again = () =>
+      p.graph((step, n) => {
+        n.followsFrom("stamp");
+        const implicitOutputs = existsSync(p.at("stamp")) ? ["stamp", "extra"] : ["stamp"];
+        step(["write=lib=x", "write=extra=x", "write=stamp=x"], { outputs: ["lib"], implicitOutputs });
+        step(["write=queued=x"], { outputs: ["queued"] });
+        n.phony("all", ["lib", "queued", ...implicitOutputs]);
+      });
+    expect((await p.run(again(), ["all"], { again, jobs: 1 })).ran).toEqual(["lib", "queued"]);
+    expect((await p.run(again(), ["all"], { again })).ran).toEqual([]);
+  });
+
+  test("leaves to the next build a command it took over whose source was edited", async () => {
+    using p = project({ manifest: "a", "lib.rs": "1" });
+    const { again } = planned(
+      p,
+      (step, n) => {
+        step(
+          [
+            "write=meta=x",
+            "announce=meta",
+            "wait=exe",
+            "write-later-than=lib.rs=meta",
+            "write=lib=x",
+            "depfile=d=lib.rs",
+          ],
+          { outputs: ["lib", "meta"], earlyOutputs: ["meta"], depfile: "d" },
+        );
+        step(["write=heard=x"], { outputs: ["heard"], inputs: ["meta"] });
+        n.phony("all", ["exe", "heard", "lib"]);
+      },
+      ["wait=heard"],
+    );
+    expect((await p.run(again(), ["all"], { again })).ran.sort()).toEqual(["a", "exe", "heard", "lib", "plan"]);
+    expect((await p.run(again(), ["lib"], { again })).ran).toEqual(["lib"]);
+  });
+
+  test("is not made for ever", async () => {
+    using p = project({ plan: "" });
+    let graphs = 0;
+    const again = () =>
+      p.graph((_, n) => {
+        // However soon it is written again, its time is another.
+        utimesSync(p.at("plan"), 1, 1);
+        const echo = `echo ${++graphs} > plan`;
+        const vars = { name: "make", cwd: p.dir, desc: "plan", cmd: isWindows ? `cmd /c "${echo}"` : echo };
+        n.build({ outputs: ["plan"], inputs: [], rule: "dep_gen", vars });
+        n.followsFrom("plan");
+      });
+    await expect(p.run(again(), ["plan"], { again })).rejects.toThrow("plan change with every configure");
   });
 
   test("excuses a command whose input it is making again", async () => {
@@ -1047,12 +1615,27 @@ describe("BuildLog", () => {
     ["a damaged line", (text: string) => text.replace(`"/h"`, `"/h`)],
     ["two writers' tables", (text: string) => text + `"/h"\n`],
     ["a file that is not in the table", (text: string) => text.replace(`"/h"\n`, "")],
+    ["a line of another shape", (text: string) => text + "null\n"],
   ])("starts over on %s", (_, damage) => {
     using dir = tempDir("build-log", {});
     const log = new BuildLog(String(dir), "write");
     log.finished(ran(log, "/a", ["/h"]));
     writeFileSync(log.file, damage(readFileSync(log.file, "utf8")));
     expect(summary(String(dir))).toEqual([]);
+    expect(readFileSync(log.file, "utf8")).toBe("# bun build log 1\n");
+  });
+
+  test("keeps what it has when it cannot be written to, and writes no more", () => {
+    using dir = tempDir("build-log", {});
+    const log = new BuildLog(String(dir), "write");
+    log.finished(ran(log, "/a"));
+    renameSync(log.file, `${log.file}.aside`);
+    mkdirSync(log.file);
+    expect(() => log.finished(ran(log, "/b"))).toThrow();
+    rmSync(log.file, { recursive: true });
+    renameSync(`${log.file}.aside`, log.file);
+    log.finished(ran(log, "/c"));
+    expect(summary(String(dir))).toEqual([["/a", [], false]]);
   });
 
   test("starts over where ninja has built since, and makes ninja start over too", () => {
@@ -1084,7 +1667,7 @@ describe("BuildLog", () => {
     log.finished(ran(log, join(String(dir), "deleted"), ["/only-it-read.h"]));
     log.finished(ran(log, interrupted));
     log.started([log.id(interrupted)]);
-    for (let i = 0; i <= 500; i++) log.finished(ran(log, kept, [`/${i}.h`]));
+    for (let i = 0; i <= 500; i++) log.finished({ ...ran(log, kept, [`/${i}.h`]), released: [[log.id(kept), 1]] });
 
     const expected = [
       [interrupted, [], true],
@@ -1092,7 +1675,9 @@ describe("BuildLog", () => {
     ];
     expect(summary(String(dir))).toEqual(expected);
     expect(summary(String(dir))).toEqual(expected);
-    expect(new BuildLog(String(dir), "write").paths).toEqual([interrupted, kept, "/500.h"]);
+    const read = new BuildLog(String(dir), "read");
+    expect(read.paths).toEqual([interrupted, kept, "/500.h"]);
+    expect(read.writerOf(read.id(kept))!.released).toEqual([[1, 1]]);
   });
 });
 
@@ -1154,9 +1739,33 @@ describe.concurrent("lockBuildDir", () => {
     expect(polls).toBeGreaterThanOrEqual(40);
   });
 
+  test.skipIf(isWindows)("does not wait for a process that has exited and not been waited for", async () => {
+    using dir = tempDir("build-lock", {});
+    await using parent = Bun.spawn({ cmd: ["sh", "-c", "true & echo $!; exec cat"], stdin: "pipe", stdout: "pipe" });
+    const { value } = await parent.stdout.getReader().read();
+    mkdirSync(join(String(dir), ".build-lock"));
+    writeFileSync(join(String(dir), ".build-lock", "1"), Buffer.from(value!).toString().trim());
+    (await lockBuildDir(String(dir), () => {}, { poll: 1, touch: 0, abandoned: Infinity }))();
+    expect(turns(String(dir))).toEqual({ 2: "over" });
+  });
+
+  test("goes on when the directory is deleted while it waits", async () => {
+    using dir = tempDir("build-lock", { "build/.build-lock/1": other });
+    const build = join(String(dir), "build");
+    (await lockBuildDir(build, () => setImmediate(() => rmSync(build, { recursive: true }))))();
+    expect(turns(build)).toEqual({ 1: "over" });
+  });
+
+  test("says which directory it could not lock", async () => {
+    using dir = tempDir("build-lock", { file: "" });
+    await expect(lockBuildDir(join(String(dir), "file", "build"), () => {})).rejects.toThrow("could not lock");
+    symlinkSync(join(String(dir), "unmounted"), join(String(dir), "link"), "junction");
+    await expect(lockBuildDir(join(String(dir), "link", "build"), () => {})).rejects.toThrow("could not lock");
+  });
+
   test("takes a turn that nobody touches, whatever process has its pid now", async () => {
     using dir = tempDir("build-lock", { ".build-lock/1": other });
-    const unlock = await lockBuildDir(String(dir), () => {}, { poll: 1, touch: 1000, abandoned: 3 });
+    const unlock = await lockBuildDir(String(dir), () => {}, { poll: 1, touch: 0, abandoned: 3 });
     expect(turns(String(dir))).toEqual({ 2: me });
     unlock();
   });
@@ -1222,6 +1831,12 @@ describe("Graph", () => {
     expect(edge.depfile).toBe(join(String(dir), "a b.o.d"));
   });
 
+  test("unquote() undoes the quoting of a response file", () => {
+    for (const path of ["plain/a.o", "a b", "M\u00fcller/RUNNER~1", `it's "so"`]) {
+      expect(unquote(quote(path, true))).toBe(path);
+    }
+  });
+
   test("refuses two writers of a file, and rules whose text disagrees with the table of variables", () => {
     const n = new Graph({ buildDir: import.meta.dirname });
     n.phony("x", []);
@@ -1234,13 +1849,17 @@ describe("Graph", () => {
     using p = project({ src: "" });
     const n = p.graph((step, n) => {
       step([], { outputs: ["exe"], inputs: ["a.o"], orderOnlyInputs: ["gen"], validations: ["ok"] });
-      step([], { outputs: ["a.o"], inputs: ["src"] });
+      step([], { outputs: ["a.o"], implicitOutputs: ["obj/b.o"], inputs: ["src"] });
       step([], { outputs: ["gen"] });
       step([], { outputs: ["ok"], inputs: ["exe"] });
       n.phony("all", ["exe"]);
     });
-    expect(inspect(n, ["targets"])).toBe("all: phony\n");
-    expect(inspect(n, ["query", "exe", "src"])).toMatchInlineSnapshot(`
+    const named = "exe: dep_gen\na.o: dep_gen\ngen: dep_gen\nok: dep_gen\nall: phony\n";
+    expect(inspector(["targets"])(n)).toBe(named);
+    expect(inspector(["targets", "all"])(n)).toContain(`${join("obj", "b.o")}: dep_gen\n`);
+    expect(() => inspector(["query"])(n)).toThrow("-t query takes paths");
+    expect(() => inspector(["deps"])(n)).toThrow("-t deps takes paths");
+    expect(inspector(["query", "exe", "src"])(n)).toMatchInlineSnapshot(`
       "exe:
         input: dep_gen
           a.o
@@ -1255,10 +1874,10 @@ describe("Graph", () => {
       "
     `);
     const commands = (...outs: string[]) => outs.map(out => n.commandLine(n.target(out)) + "\n").join("");
-    expect(inspect(n, ["commands", "gen"])).toBe(commands("gen"));
+    expect(inspector(["commands", "gen"])(n)).toBe(commands("gen"));
     n.phony("more", ["all", "gen", "src"]);
-    expect(inspect(n, ["commands", "more"])).toBe(commands("gen", "exe"));
-    expect(inspect(n, ["commands"])).toBe(commands("exe", "a.o", "gen", "ok"));
-    expect(() => inspect(n, ["browse"])).toThrow("Unknown tool: -t browse");
+    expect(inspector(["commands", "more"])(n)).toBe(commands("gen", "exe"));
+    expect(inspector(["commands"])(n)).toBe(commands("exe", "a.o", "gen", "ok"));
+    expect(() => inspector(["browse"])).toThrow("Unknown tool: -t browse");
   });
 });

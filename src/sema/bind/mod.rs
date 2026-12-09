@@ -31,7 +31,7 @@ use crate::atom::{Atom, known};
 use crate::fold::{DefineRoot, PathInPlace};
 use crate::hir::*;
 use crate::session::{Arena, ArenaHashMap, ArenaVec, transfer_arena};
-use crate::util::{FxBuild, FxHashMap, SharedSort};
+use crate::util::{FxBuild, FxHashMap, SharedSort, out_of_bounds};
 use smallvec::SmallVec;
 use std::hint::cold_path;
 use std::ops::ControlFlow;
@@ -1498,7 +1498,11 @@ pub struct FnInfo {
     /// `NodeFlagsContainsThis`: it contains a `this` expression or type, possibly inside arrow
     /// functions, function types or signatures.
     pub contains_this: bool,
+    /// It's a signature or a function type inside a conditional type.
+    pub is_in_conditional_type: bool,
     pub is_context_sensitive: Option<bool>,
+    /// A parameter without a type annotation has a default or a pattern for a name, or the function has a rest parameter and a body.
+    pub may_infer_parameter_types: bool,
 }
 
 /// The syntactic position of an `infer T`, for the positions `getInferredTypeParameterConstraint`
@@ -1908,14 +1912,18 @@ impl<S: Storage> BoundIn<S> {
 
     #[inline]
     pub fn symbol(&self, id: SymbolId) -> Symbol<'_> {
-        let symbol = self.symbols.get(id.idx());
-        symbol.expect("the symbol belongs to this file")
+        match self.symbols.get(id.idx()) {
+            Some(symbol) => symbol,
+            None => out_of_bounds(),
+        }
     }
 
     #[inline]
     pub fn symbol_flags(&self, id: SymbolId) -> SymFlags {
-        let flags = self.symbols.flags(id.idx());
-        flags.expect("the symbol belongs to this file")
+        match self.symbols.flags(id.idx()) {
+            Some(flags) => flags,
+            None => out_of_bounds(),
+        }
     }
 
     /// Returns the parent of `e`, or `Parent::None` if `e` isn't an expression of this file.
@@ -1923,6 +1931,16 @@ impl<S: Storage> BoundIn<S> {
     pub fn parent_of_expr(&self, e: ExprId) -> Parent {
         let parent = self.expr_parent.get(e.idx()).copied();
         parent.unwrap_or_default().get()
+    }
+
+    /// Returns the expression that `e` is a part of, if it's a part of one. For the value of a property, that's the object
+    /// literal.
+    pub fn parent_expr(&self, e: ExprId) -> Option<ExprId> {
+        match self.parent_of_expr(e) {
+            Parent::Expr(parent) => Some(parent),
+            Parent::Prop(p) => Some(self.prop_owner[p.idx()]),
+            _ => None,
+        }
     }
 
     /// Returns the parent of `s`, or `Parent::None` if `s` isn't a statement of this file.

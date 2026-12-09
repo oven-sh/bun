@@ -15,6 +15,7 @@ use bun_sema::hir::{
     StmtKind, UnOp,
 };
 use bun_sema::import_sites::{OwnRequire, answers_with_require, find_own_require, is_made_require};
+use bun_sort::SortByNumber;
 use core::ops::Range;
 use smallvec::{SmallVec, smallvec};
 
@@ -285,7 +286,7 @@ impl Resolver<'_, '_> {
                 .filter(names_this)
                 .map(|it| it.pos)
                 .collect();
-            places.sort_unstable();
+            places.sort_numbers();
             places
         });
         let first = places.partition_point(|&place| place < range.start);

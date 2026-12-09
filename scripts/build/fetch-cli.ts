@@ -22,12 +22,13 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, openSync, readFileSync, readSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { basename, join } from "node:path";
-import { downloadWithRetry, extractTarGz, fetchPrebuilt, pinnedSha256 } from "./download.ts";
+import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync } from "node:fs";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { downloadWithRetry, fetchPrebuilt, githubArchiveUrl, pinnedSha256, unpackGithubArchive } from "./download.ts";
 import { BuildError, assert } from "./error.ts";
-import { writeIfChanged } from "./fs.ts";
+import { isRunning, writeIfChanged } from "./fs.ts";
+import { unquote } from "./shell.ts";
 import { formatElapsed } from "./tty.ts";
 
 /**
@@ -48,11 +49,11 @@ async function main(): Promise<void> {
 
   switch (kind) {
     case "dep": {
-      // fetch-cli.ts dep <name> <repo> <commit> <dest> <cache> [...patches]
-      const [name, repo, commit, dest, cache, ...patches] = args;
+      // fetch-cli.ts dep <name> <repo> <commit> <sha256> <dest> <cache> [...patches]
+      const [name, repo, commit, sha256, dest, cache, ...patches] = args;
       assert(name !== undefined && repo !== undefined && commit !== undefined, "dep: missing name/repo/commit");
-      assert(dest !== undefined && cache !== undefined, "dep: missing dest/cache");
-      return fetchDep(name, repo, commit, dest, cache, patches);
+      assert(sha256 !== undefined && dest !== undefined && cache !== undefined, "dep: missing sha256/dest/cache");
+      return fetchDep(name, repo, commit, sha256, dest, cache, patches);
     }
 
     case "check-undefined": {
@@ -82,13 +83,14 @@ async function main(): Promise<void> {
     }
 
     case "prebuilt": {
-      // fetch-cli.ts prebuilt <name> <url> <dest> <identity> <sha256sums> [...rm_paths]
-      // <sha256sums> is the file that pins the download, or `-` for none.
+      // fetch-cli.ts prebuilt <name> <url> <dest> <identity> <pin> [...rm_paths]
+      // <pin> is the download's sha256, the file that lists it, or `-` for none.
       const [name, url, dest, identity, sums, ...rmPaths] = args;
       assert(
         name !== undefined && url !== undefined && dest !== undefined && identity !== undefined && sums !== undefined,
-        "prebuilt: missing name/url/dest/identity/sha256sums",
+        "prebuilt: missing name/url/dest/identity/pin",
       );
+      if (/^[0-9a-f]{64}$/.test(sums)) return fetchPrebuilt(name, url, dest, identity, sums, rmPaths);
       // A job that builds `codegen` alone reads the engine's code generators and nothing else of WebKit's tarball. A
       // release has them as an asset of its own. An older one does not, and then it is the tarball after all.
       if (name === "WebKit" && process.env.BUN_WEBKIT_GENERATORS_ONLY === "1") {
@@ -132,8 +134,8 @@ const USAGE = `\
 Usage: bun fetch-cli.ts <kind> <args...>
 
 Kinds:
-  dep             <name> <repo> <commit> <dest> <cache> [...patches]
-  prebuilt        <name> <url> <dest> <identity> <sha256sums> [...rm_paths]
+  dep             <name> <repo> <commit> <sha256> <dest> <cache> [...patches]
+  prebuilt        <name> <url> <dest> <identity> <pin> [...rm_paths]
   check-undefined <name> <nm> <rspfile> <stamp> <symbol,...>
 
 This is invoked by build rules. You shouldn't need to call it
@@ -159,7 +161,7 @@ const NM_ARGV_BUDGET = 16_000;
 function checkUndefined(name: string, nm: string, rspfile: string, stamp: string, symbols: string[]): void {
   const objects = readFileSync(rspfile, "utf8")
     .split("\n")
-    .map(line => line.trim())
+    .map(line => unquote(line.trim()))
     .filter(line => line.length > 0);
   assert(objects.length > 0, `check-undefined ${name}: ${rspfile} lists no objects`);
 
@@ -262,6 +264,7 @@ async function fetchDep(
   name: string,
   repo: string,
   commit: string,
+  sha256: string,
   dest: string,
   cache: string,
   patches: string[],
@@ -289,8 +292,6 @@ async function fetchDep(
     const existing = readFileSync(refPath, "utf8").trim();
     if (existing === identity) {
       // No-op. Don't touch .ref.
-      // Printed so the [N/M] line has closure instead of silence.
-      console.log(`up to date`);
       return;
     }
     // Identity mismatch. Blow it away.
@@ -301,7 +302,7 @@ async function fetchDep(
   const started = performance.now();
 
   // ─── Download (with cache) ───
-  const url = `https://github.com/${repo}/archive/${commit}.tar.gz`;
+  const url = githubArchiveUrl(repo, commit);
   const urlHash = createHash("sha256").update(url).digest("hex").slice(0, 16);
   const tarballPath = join(cache, `${name}-${urlHash}.tar.gz`);
 
@@ -311,25 +312,35 @@ async function fetchDep(
     await downloadWithRetry(url, tarballPath);
   }
 
-  // ─── Extract ───
-  // Wipe dest first — we don't want leftover files from a previous version.
-  await rm(dest, { recursive: true, force: true });
-  await mkdir(dest, { recursive: true });
-
-  // Github archives have a top-level directory <repo>-<commit>/. Strip it.
-  await extractTarGz(tarballPath, dest);
-
-  // ─── Apply patches ───
-  for (let i = 0; i < patches.length; i++) {
-    const p = patches[i]!;
-    console.log(`applying ${basename(p)}`);
-    applyPatch(dest, p, patchContents[i]!);
+  // ─── Extract, patch, stamp ───
+  // Not in dest: cargo and editors read what is there, stamp or no stamp.
+  const staging = `${dest}.${process.pid}.staging`;
+  await removeAbandonedStaging(dest);
+  // The build of another build directory can have got there first, and be compiling what it put there.
+  const isFetched = () => existsSync(refPath) && readFileSync(refPath, "utf8").trim() === identity;
+  try {
+    await unpackGithubArchive(tarballPath, staging, sha256);
+    patches.forEach((patch, i) => applyPatch(staging, patch, patchContents[i]!));
+    await writeFile(join(staging, ".ref"), identity + "\n");
+    if (isFetched()) return;
+    await rm(dest, { recursive: true, force: true });
+    await rename(staging, dest).catch(error => {
+      if (!isFetched()) throw error;
+    });
+  } finally {
+    await rm(staging, { recursive: true, force: true });
   }
-
-  // ─── Write stamp ───
-  // Written LAST — if anything above failed, no stamp means next build retries.
-  await writeFile(refPath, identity + "\n");
   console.log(`done → ${dest} (${formatElapsed(performance.now() - started)})`);
+}
+
+/** What a fetch that was killed left beside `dest`. */
+async function removeAbandonedStaging(dest: string): Promise<void> {
+  for (const entry of existsSync(dirname(dest)) ? readdirSync(dirname(dest)) : []) {
+    const [, of, pid] = /^(.+)\.(\d+)\.staging$/.exec(entry) ?? [];
+    if (of === basename(dest) && !isRunning(Number(pid))) {
+      await rm(join(dirname(dest), entry), { recursive: true, force: true });
+    }
+  }
 }
 
 /**

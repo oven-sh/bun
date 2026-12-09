@@ -19,12 +19,11 @@ use crate::local::{
 use crate::program::{FileId, Sym};
 use crate::session::Session;
 use crate::types::{Follow, OwnStore, Visitor};
-use crate::util::memory::{Cells, FixedCells, Zeroed};
+use crate::util::memory::{Cells, FixedCells, ReplacedBlock, Zeroed};
 use crate::util::{AppendVec, Windowed, WindowedMap, spread_hash, spread_in_window};
-use std::alloc::{Allocator, Global, Layout};
+use std::alloc::{Allocator, Global};
 use std::hash::Hash;
 use std::marker::PhantomData;
-use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -34,11 +33,8 @@ pub trait Alloc: Allocator + Clone + Send + Sync {
     /// A list of numbers, allocated from it, that several tables share.
     type Shared: std::ops::Deref<Target = [u32]> + Clone + Send + Sync;
     fn share(&self, list: &[u32]) -> Self::Shared;
-    /// Frees `block` once no thread reads it, and returns true. Returns false if that cannot be known.
-    ///
-    /// # Safety
-    /// `block` was allocated here with `layout`. From now on no thread finds it anymore.
-    unsafe fn free_when_unread(&self, block: NonNull<u8>, layout: Layout) -> bool;
+    /// Frees `block` once no thread reads it. Returns it if that cannot be known.
+    fn free_when_unread(block: ReplacedBlock<'_, Self>) -> Result<(), ReplacedBlock<'_, Self>>;
 }
 
 impl Alloc for Global {
@@ -46,8 +42,8 @@ impl Alloc for Global {
     fn share(&self, list: &[u32]) -> Arc<[u32]> {
         list.into()
     }
-    unsafe fn free_when_unread(&self, _: NonNull<u8>, _: Layout) -> bool {
-        false
+    fn free_when_unread(block: ReplacedBlock<'_, Self>) -> Result<(), ReplacedBlock<'_, Self>> {
+        Err(block)
     }
 }
 
@@ -58,9 +54,8 @@ impl<'s> Alloc for &'s Session {
         let session: &'s Session = self;
         session.arena().alloc_slice_copy(list)
     }
-    unsafe fn free_when_unread(&self, block: NonNull<u8>, _: Layout) -> bool {
-        // SAFETY: caller contract.
-        unsafe { Session::free_when_unread(self, block) }
+    fn free_when_unread(block: ReplacedBlock<'_, Self>) -> Result<(), ReplacedBlock<'_, Self>> {
+        crate::program::free_after_tasks(block)
     }
 }
 
@@ -851,27 +846,38 @@ fn note_found_under(view: &View, stamp: &AtomicU32) {
     }
 }
 
-impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ByNode<K, V, Buffered<W>, A> {
-    #[inline]
-    fn own_slot(&self) -> u32 {
-        known_slot::<Buffered<W>>(self.slot)
-    }
+/// True if the row of `file`, which `task` is visiting, can answer for the published part too. It can if what the task
+/// sees of the published part doesn't change while it visits the file.
+#[inline]
+fn has_a_whole_row(task: &Task, file: u32) -> bool {
+    task.view().is_none_or(|view| view.is_pinned(FileId(file)))
+}
 
-    /// Returns the published entry of the key at `at`, or 0 if there is none.
-    #[inline]
-    fn published_at(&self, at: usize) -> u32 {
-        (self.bits_at(at, |cell| cell.load(Ordering::Relaxed)) & Self::MASK) as u32
-    }
+/// The published part of a `ByNode`, without its types, so that `adopt` isn't compiled for each table.
+struct PublishedNodes<'t, A: Alloc, const KEYS_IN_CELL: usize> {
+    bases: &'t Bases<A>,
+    cells: &'t FixedCells<AtomicU32, A>,
+    stamps: &'t Cells<AtomicU32, A>,
+}
 
-    /// `published_at`, limited to what `task` sees. `file` is the key's file.
-    #[inline]
+impl<A: Alloc, const KEYS_IN_CELL: usize> PublishedNodes<'_, A, KEYS_IN_CELL> {
+    /// `ByNode::MASK`
+    const MASK: u32 = u32::MAX >> (32 - 32 / KEYS_IN_CELL);
+
+    /// `ByNode::seen_at`
+    #[inline(always)]
     fn seen_at(&self, task: &Task, file: u32, at: usize) -> u32 {
+        let load = |order| {
+            let cell = self.cells.existing(at / KEYS_IN_CELL);
+            let shift = at % KEYS_IN_CELL * (32 / KEYS_IN_CELL);
+            cell.map_or(0, |cell| (cell.load(order) >> shift) & Self::MASK)
+        };
         let Some(view) = task.view() else {
-            return self.published_at(at);
+            return load(Ordering::Relaxed);
         };
         // `snapshot_of` runs before the load, because a miss counts as a look at the file too.
         let snapshot = view.snapshot_of(FileId(file));
-        let raw = (self.bits_at(at, |cell| cell.load(Ordering::Acquire)) & Self::MASK) as u32;
+        let raw = load(Ordering::Acquire);
         if raw == 0 {
             return 0;
         }
@@ -888,6 +894,73 @@ impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ByNode<K, V
             note_found_under(view, stamp);
         }
         raw
+    }
+
+    /// `ByNode::adopt`
+    #[cold]
+    #[inline(never)]
+    fn adopt(&self, task: &Task, buffer: &mut Buffer<'_>, slot: u32, file: u32) {
+        let nodes = self.bases.range_of(FileId(file));
+        buffer.cover(slot, file, &nodes, self.bases.count_in(FileId(file)));
+        if !has_a_whole_row(task, file) {
+            return;
+        }
+        let mut has_seeds = false;
+        // Most nodes have nothing published, so the empty cells are skipped before asking what the task sees.
+        let cells = nodes.start / KEYS_IN_CELL..nodes.end.div_ceil(KEYS_IN_CELL);
+        for (cell, published) in self.cells.written_in(cells) {
+            if published.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            let first = cell * KEYS_IN_CELL;
+            for at in first.max(nodes.start)..(first + KEYS_IN_CELL).min(nodes.end) {
+                let raw = self.seen_at(task, file, at);
+                if raw == 0 {
+                    continue;
+                }
+                has_seeds = true;
+                let index = (at - nodes.start) as u32;
+                let own = buffer.seed(slot, index, raw);
+                if own != 0 && own != raw {
+                    buffer.shadow(slot, file, index, own);
+                }
+            }
+        }
+        buffer.set_whole(slot, has_seeds);
+    }
+}
+
+impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ByNode<K, V, Buffered<W>, A> {
+    #[inline]
+    fn own_slot(&self) -> u32 {
+        known_slot::<Buffered<W>>(self.slot)
+    }
+
+    /// Returns the published entry of the key at `at`, or 0 if there is none.
+    #[inline]
+    fn published_at(&self, at: usize) -> u32 {
+        (self.bits_at(at, |cell| cell.load(Ordering::Relaxed)) & Self::MASK) as u32
+    }
+
+    /// `PER_CELL` is `KEYS_IN_CELL`.
+    #[inline(always)]
+    fn published<const KEYS_IN_CELL: usize>(&self) -> PublishedNodes<'_, A, KEYS_IN_CELL> {
+        PublishedNodes {
+            bases: &self.bases,
+            cells: &self.cells,
+            stamps: &self.stamps,
+        }
+    }
+
+    /// `published_at`, limited to what `task` sees. `file` is the key's file.
+    #[inline]
+    fn seen_at(&self, task: &Task, file: u32, at: usize) -> u32 {
+        match Self::PER_CELL {
+            1 => self.published::<1>().seen_at(task, file, at),
+            16 => self.published::<16>().seen_at(task, file, at),
+            32 => self.published::<32>().seen_at(task, file, at),
+            _ => unreachable!(),
+        }
     }
 
     /// Returns the `stamps` value of the key at `at`. The caller has already loaded the key's entry.
@@ -914,13 +987,6 @@ impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ByNode<K, V
         (raw != 0).then(|| V::unpack(raw))
     }
 
-    /// True if the row of `file`, which `task` is visiting, can answer for the published part too. It can if what the
-    /// task sees of the published part doesn't change while it visits the file.
-    #[inline]
-    fn has_a_whole_row(task: &Task, file: u32) -> bool {
-        task.view().is_none_or(|view| view.is_pinned(FileId(file)))
-    }
-
     /// Returns the published entry that `task` sees for the node, and the node's index among the nodes of all files. A
     /// node that `Bases` doesn't count has no cell, and nothing is ever published for it.
     #[inline]
@@ -933,7 +999,7 @@ impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ByNode<K, V
     #[inline(never)]
     fn get_outside_the_row(&self, task: &Task, file: u32, index: u32) -> u32 {
         let (slot, buffer) = (self.own_slot(), task.buffer());
-        if file == buffer.file() && Self::has_a_whole_row(task, file) {
+        if file == buffer.file() && has_a_whole_row(task, file) {
             self.adopt(task, buffer, file);
             return buffer.in_row(slot, file, index).unwrap_or(0);
         }
@@ -946,36 +1012,15 @@ impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ByNode<K, V
     /// Called when the task, which is visiting `file`, first reads or writes this table for that file. From now on the
     /// row belongs to `file` and holds the published entries that the task sees. `buffer` is `task`'s buffer, here and
     /// below.
-    #[cold]
-    #[inline(never)]
+    #[inline]
     fn adopt(&self, task: &Task, buffer: &mut Buffer<'_>, file: u32) {
-        let (slot, nodes) = (self.own_slot(), self.bases.range_of(FileId(file)));
-        buffer.cover(slot, file, &nodes, self.bases.count_in(FileId(file)));
-        if !Self::has_a_whole_row(task, file) {
-            return;
+        let slot = self.own_slot();
+        match Self::PER_CELL {
+            1 => self.published::<1>().adopt(task, buffer, slot, file),
+            16 => self.published::<16>().adopt(task, buffer, slot, file),
+            32 => self.published::<32>().adopt(task, buffer, slot, file),
+            _ => unreachable!(),
         }
-        let mut has_seeds = false;
-        // Most nodes have nothing published, so the empty cells are skipped before asking what the task sees.
-        let cells = nodes.start / Self::PER_CELL..nodes.end.div_ceil(Self::PER_CELL);
-        for (cell, published) in self.cells.written_in(cells) {
-            if published.load(Ordering::Acquire) == 0 {
-                continue;
-            }
-            let first = cell * Self::PER_CELL;
-            for at in first.max(nodes.start)..(first + Self::PER_CELL).min(nodes.end) {
-                let raw = self.seen_at(task, file, at);
-                if raw == 0 {
-                    continue;
-                }
-                has_seeds = true;
-                let index = (at - nodes.start) as u32;
-                let own = buffer.seed(slot, index, raw);
-                if own != 0 && own != raw {
-                    buffer.shadow(slot, file, index, own);
-                }
-            }
-        }
-        buffer.set_whole(slot, has_seeds);
     }
 
     /// Returns the cell that holds the task's entry for the node, or that a new entry goes into. If the task sees a
@@ -990,7 +1035,7 @@ impl<K: NodeKey, V: Packed<Cell = AtomicU32>, W: Location, A: Alloc> ByNode<K, V
     ) -> Result<&'b mut u32, u32> {
         let slot = self.own_slot();
         if file == buffer.file() {
-            let is_adopted = match Self::has_a_whole_row(task, file) {
+            let is_adopted = match has_a_whole_row(task, file) {
                 true => buffer.has_whole_row(slot, file),
                 false => buffer.covers(slot, file),
             };
@@ -1797,13 +1842,13 @@ impl<K: NodeKey, V: Packed, A: Alloc> ByNode<K, V, FileLocal, A> {
     #[inline]
     pub fn get(&self, task: &Task, key: &K) -> Option<V> {
         let WordAndShift { word, shift } = Self::word_and_shift(key.index());
-        let raw = task.file_local().cell(self.slot, key.file().0, word) >> shift & Self::MASK;
+        let raw = task.file_local.cell(self.slot, key.file().0, word) >> shift & Self::MASK;
         (raw != 0).then(|| V::unpack(V::Cell::narrow(raw)))
     }
 
     /// Doesn't overwrite an existing value. Returns the stored value.
     #[inline]
-    pub fn insert(&self, task: &Task, key: K, value: V) -> V {
+    pub fn insert(&self, task: &mut Task, key: K, value: V) -> V {
         // Callers occasionally pass `NONE`.
         if key.index() == u32::MAX {
             return value;
@@ -1816,13 +1861,13 @@ impl<K: NodeKey, V: Packed, A: Alloc> ByNode<K, V, FileLocal, A> {
             return value;
         }
         let raw = V::Cell::widen(value.pack());
-        let current = (task.file_local()).put_if_empty(self.slot, key.file().0, key.index(), raw);
+        let current = (task.file_local).put_if_empty(self.slot, key.file().0, key.index(), raw);
         V::unpack(V::Cell::narrow(current))
     }
 
     /// Stores `value`, overwriting any existing value.
     #[inline]
-    pub fn rewrite(&self, task: &Task, key: K, value: V) {
+    pub fn rewrite(&self, task: &mut Task, key: K, value: V) {
         if key.index() == u32::MAX {
             return;
         }
@@ -1831,10 +1876,9 @@ impl<K: NodeKey, V: Packed, A: Alloc> ByNode<K, V, FileLocal, A> {
         let raw = match V::BITS {
             0 => raw,
             _ => {
-                task.file_local().cell(self.slot, file, word) & !(Self::MASK << shift)
-                    | raw << shift
+                task.file_local.cell(self.slot, file, word) & !(Self::MASK << shift) | raw << shift
             }
         };
-        task.file_local().store(self.slot, file, word, raw);
+        task.file_local.store(self.slot, file, word, raw);
     }
 }

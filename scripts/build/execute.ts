@@ -11,7 +11,7 @@ import { type ChildProcess, type SpawnOptions, spawn, spawnSync } from "node:chi
 import { hash } from "node:crypto";
 import { type Stats, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { constants, getPriority, setPriority } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, sep } from "node:path";
 import type { Readable } from "node:stream";
 import { BuildLog, type Ran } from "./build-log.ts";
 import { includedFile, isSystemInclude, parseDepfile } from "./depfile.ts";
@@ -43,6 +43,7 @@ interface File {
   /** -1 when there is no such file. */
   mtime: number;
   size: number;
+  isDirectory: boolean;
   /** Two halves of a hash of the path, the mtime and the size; for a phony, the sum of its inputs'. */
   a: number;
   b: number;
@@ -138,6 +139,7 @@ export async function build(
       seen: -1,
       mtime: NaN,
       size: NaN,
+      isDirectory: false,
       a: 0,
       b: 0,
       ready: false,
@@ -146,6 +148,10 @@ export async function build(
       failed: false,
     });
   const fileAt = (path: string): File => fileById(log.id(path));
+
+  /** A dry run goes by what configure's files would be. */
+  const unwrittenFiles = () => (options.dryRun ? graph.unwritten() : new Set<string>());
+  let unwritten = unwrittenFiles();
 
   /** Advances whenever a command has written something, which may be more than it declares. */
   let epoch = 0;
@@ -163,16 +169,35 @@ export async function build(
     } catch {
       // A name from a depfile can be anything. What cannot be looked at is as good as missing.
     }
-    const mtime = stat?.mtimeMs ?? -1;
+    const mtime = !unwritten.has(file.path)
+      ? (stat?.mtimeMs ?? -1)
+      : graph.files.get(file.path) === undefined
+        ? -1
+        : Infinity;
     const size = stat?.size ?? -1;
     if (mtime !== file.mtime || size !== file.size) {
-      const digest = hash("sha1", `${mtime} ${size} ${file.path}`, "buffer");
+      file.isDirectory = stat?.isDirectory() === true;
+      const state = file.isDirectory ? entriesOf(file).join("\n") : `${mtime} ${size}`;
+      const digest = hash("sha1", `${state} ${file.path}`, "buffer");
       file.mtime = mtime;
       file.size = size;
       file.a = digest.readInt32LE(0);
       file.b = digest.readInt32LE(4);
     }
     return file;
+  }
+
+  /** What was added to a directory or taken from it counts, not an editor's swap file or what the build writes. */
+  function entriesOf(directory: File): string[] {
+    try {
+      return readdirSync(directory.path)
+        .filter(name => !name.startsWith("."))
+        .map(name => join(directory.path, name))
+        .filter(path => !graph.makes(path))
+        .sort();
+    } catch {
+      return [];
+    }
   }
 
   function sum(list: File[], [a, b] = [0, 0]): [number, number] {
@@ -195,12 +220,10 @@ export async function build(
 
   // ─── What is out of date ───
 
-  const commandHash = (task: Task): string =>
-    (task.commandHash ??= hash(
-      "sha1",
-      `${graph.commandLine(task.edge)}\n${graph.responseFile(task.edge)?.content ?? ""}`,
-      "base64",
-    ));
+  const hashOf = (edge: Edge): string =>
+    hash("sha1", `${graph.commandLine(edge)}\n${graph.responseFile(edge)?.content ?? ""}`, "base64");
+  const commandHash = (task: Task): string => (task.commandHash ??= hashOf(task.edge));
+  const outputsOf = (edge: Edge): File[] => [...edge.outputs, ...edge.implicitOutputs].map(fileAt);
 
   /** The last run of this command, or why there is none to go by. */
   function lastRun(task: Task): Ran | string {
@@ -220,6 +243,7 @@ export async function build(
     const discovered = ran.discovered.map(fileById);
     const gone = task.outputs.find(missing) ?? discovered.find(missing);
     if (gone !== undefined) return `${name(gone)} is missing`;
+    if (ran.wrote !== undefined && ran.wrote !== sum(task.outputs).join()) return "something else wrote its output";
     if (sum(discovered, sum(task.reads)).join() === ran.inputs) return undefined;
     const newer = (file: File) => file.mtime >= ran.build + ran.start;
     const changed = task.reads.find(newer) ?? discovered.find(newer);
@@ -253,7 +277,7 @@ export async function build(
     const task: Task = {
       edge,
       index: indices.get(edge)!,
-      outputs: [...edge.outputs, ...edge.implicitOutputs].map(fileAt),
+      outputs: outputsOf(edge),
       reads: [...edge.inputs, ...edge.implicitInputs].map(fileAt),
       waits: 0,
       expected: undefined,
@@ -298,7 +322,10 @@ export async function build(
     const writers = new Set(task.outputs.flatMap(out => out.writer ?? []));
     for (const writer of writers) {
       writer.heeded =
-        task.waits++ === 0 && writer.commandHash === commandHash(task) && writer.startedOn === sum(task.reads).join();
+        task.waits++ === 0 &&
+        ids(task.outputs).join() === ids(writer.outputs).join() &&
+        writer.commandHash === commandHash(task) &&
+        writer.startedOn === sum(task.reads).join();
       writer.successors!.push(task);
       if (!writer.heeded) for (const out of writer.outputs) out.ready = false;
     }
@@ -386,6 +413,7 @@ export async function build(
   function makeGraphAgain(): void {
     assert(++graphs <= MAX_GRAPHS, `${[...deciders.keys()].map(name).join(", ")} change with every configure`);
     graph = configureAgain();
+    unwritten = unwrittenFiles();
     epoch++;
     deciders = decidersOfGraph();
   }
@@ -436,6 +464,8 @@ export async function build(
     commandLine: graph.commandLine(task.edge),
   });
 
+  // By another checkout, in the cache they share: no command of this build is going to end and say so.
+  while ([...deciders].some(([file, mtime]) => look(file).mtime !== mtime)) makeGraphAgain();
   plan();
 
   if (options.dryRun) {
@@ -469,6 +499,7 @@ export async function build(
   let exitCode = 0;
   let interrupt: NodeJS.Signals | undefined;
   let crash: { error: unknown } | undefined;
+  const signalled = new Map<number, number>();
 
   const goingOn = () => interrupt === undefined && crash === undefined && failures < options.failures;
 
@@ -487,7 +518,7 @@ export async function build(
       step();
     } catch (error) {
       crash ??= { error };
-      killTrees(running.keys(), "SIGTERM");
+      killTrees(running.keys(), "SIGTERM", signalled);
     }
     if (crash !== undefined && running.size === 0) end();
   }
@@ -497,7 +528,8 @@ export async function build(
     const rule = graph.ruleOf(edge);
     const command = describe(task);
     const pool = pools.get(edge.pool)!;
-    const takesTerminal = edge.pool === "console" && progress.isTerminal;
+    const isConsole = edge.pool === "console";
+    const takesTerminal = isConsole && progress.isTerminal;
 
     for (const out of task.outputs) {
       const directory = dirname(out.path);
@@ -511,7 +543,9 @@ export async function build(
     const hashOfCommand = commandHash(task);
     const reads = sum(task.reads);
     task.startedOn = reads.join();
-    const startedOnDisk = edge.depfile !== undefined || rule.showIncludes ? filesystemTime() : Infinity;
+    const saysWhatItRead = edge.depfile !== undefined || rule.showIncludes === true;
+    const isCompiler = saysWhatItRead && rule.reportsReads !== true;
+    const startedOnDisk = saysWhatItRead ? filesystemTime() : Infinity;
     const startedAt = log.now();
     const released: Ran["released"] = [];
     const included = new Set<string>();
@@ -521,17 +555,12 @@ export async function build(
     const { stream } = rule;
     const prefix = stream === undefined ? "" : progress.streamPrefix(graph.expand(edge, stream.name), stream.label);
     const say = (line: string) => {
-      if (stream !== undefined && progress.isTerminal) progress.print(`${prefix}${line}\n`);
+      if (isConsole || (stream !== undefined && progress.isTerminal)) progress.print(`${prefix}${line}\n`);
       else output += `${prefix}${line}\n`;
     };
     // `elapsed` goes on the last line, so each is held back until there is another.
     let held: string | undefined;
     const printed = (line: string) => {
-      if (stream?.elapsed !== true) return say(line);
-      if (held !== undefined) say(held);
-      held = line;
-    };
-    const printedToStdout = (line: string) => {
       const include = rule.showIncludes ? includedFile(line) : undefined;
       const early = line.startsWith(EARLY_OUTPUT) ? line.slice(EARLY_OUTPUT.length) : undefined;
       if (include !== undefined) {
@@ -543,22 +572,35 @@ export async function build(
         epoch++;
         release(file);
         dispatch();
-      } else printed(line);
+      } else if (stream?.elapsed === true) {
+        if (held !== undefined) say(held);
+        held = line;
+      } else say(line);
     };
 
     const record = () => {
       const declared = new Set([...task.reads, ...task.outputs]);
-      const discovered = [...new Set([...included, ...takeDepfile(edge)].map(p => fileAt(graph.abs(p))))].filter(
+      // What a generator reads in the build directory and nothing is known to write there, it wrote itself.
+      const isScratch = (path: string) =>
+        rule.reportsReads === true &&
+        (path + sep).startsWith(graph.buildDir + sep) &&
+        graph.producer(path) === undefined &&
+        !graph.files.has(path);
+      const said = [...included, ...takeDepfile(edge, rule.reportsReads === true)].map(p => graph.abs(p));
+      const discovered = [...new Set(said.filter(p => !isScratch(p)).map(fileAt))].filter(
         // A directory can have a phony's name.
         file => !declared.has(file) && file.producer?.rule !== "phony",
       );
       // These are only known now. One that was written since the start may have been read before or after.
-      const raced = (file: File) => look(file).mtime > startedOnDisk;
+      const isNew = (path: string) => (statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? 0) > startedOnDisk;
+      const raced = (file: File) =>
+        look(file).mtime > startedOnDisk && (!file.isDirectory || entriesOf(file).some(isNew));
       log.finished({
         outputs: ids(task.outputs),
         command: hashOfCommand,
         inputs: discovered.some(raced) ? undefined : sum(discovered, reads).join(),
         discovered: ids(discovered),
+        wrote: isCompiler ? sum(task.outputs).join() : undefined,
         build: log.build,
         start: startedAt,
         end: log.now(),
@@ -573,7 +615,7 @@ export async function build(
       // A terminal's ^C reaches the commands and this process at once, and either can be heard of first.
       if (signal === "SIGINT" || CONTROL_C_EXIT_CODES.includes(code)) interrupt ??= "SIGINT";
       if (code !== 0 && (interrupt !== undefined || crash !== undefined)) {
-        progress.abandoned(command, takesTerminal, output);
+        progress.abandoned(command, isConsole, output);
         return dispatch();
       }
       if (held !== undefined) say(`${held} (${formatElapsed(log.now() - startedAt)})`);
@@ -583,7 +625,17 @@ export async function build(
       epoch++;
       // Before the command's end is recorded: what reads its outputs waits for this too.
       const newGraph = code === 0 && goingOn() && decidedOtherwise(task);
-      if (newGraph) makeGraphAgain();
+      if (newGraph) {
+        try {
+          makeGraphAgain();
+        } catch (error) {
+          progress.finished(command, isConsole, output);
+          throw error;
+        }
+        // The new graph can know more of what this command writes.
+        const now = graph.producer(edge.outputs[0]!);
+        if (now !== undefined && now.rule !== "phony" && hashOf(now) === hashOfCommand) task.outputs = outputsOf(now);
+      }
       if (code === 0) {
         try {
           record();
@@ -595,27 +647,28 @@ export async function build(
       }
       // What it reads may have been pulled from under it. Its successor finds it unfinished, and runs.
       const excused = code !== 0 && !task.heeded;
-      if (code === 0) progress.finished(command, takesTerminal, output);
-      else if (excused) progress.finished(command, takesTerminal, "");
+      if (code === 0) progress.finished(command, isConsole, output);
+      else if (excused) progress.finished(command, isConsole, "");
       else {
         for (const out of task.outputs) out.failed = true;
         failures++;
         exitCode ||= code ?? (signal === null ? 127 : 128 + constants.signals[signal]);
         const how = signal !== null ? ` (${signal})` : code !== null ? ` (exit code ${code})` : "";
-        progress.finished(command, takesTerminal, output, name(task.outputs[0]!) + how);
+        progress.finished(command, isConsole, output, name(task.outputs[0]!) + how);
       }
       if (newGraph) plan();
-      else if (code === 0 && task.successors === undefined) task.outputs.forEach(release);
+      // Even if a source was edited meanwhile: what it announced is being read. The next build runs it again.
+      else if (code === 0 && task.heeded) task.outputs.forEach(release);
       else if (code === 0 || excused) {
         for (const successor of task.successors!) if (--successor.waits === 0) settle(successor);
       }
       dispatch();
     };
 
-    progress.started(command, takesTerminal);
+    progress.started(command, isConsole);
     let child: ChildProcess;
     try {
-      child = spawnCommand(graph.command(edge), edge.nice, {
+      child = spawnCommand(graph.command(edge), edge.nice, !takesTerminal && !edge.stdoutIsOutput, {
         cwd: edge.cwd ?? graph.buildDir,
         env: { ...options.env, ...edge.env },
         stdio: takesTerminal ? "inherit" : ["ignore", "pipe", "pipe"],
@@ -629,8 +682,9 @@ export async function build(
     // No pipes when it has the terminal, or when there were no file descriptors left to make them with.
     if (child.stdout && child.stderr) {
       if (edge.stdoutIsOutput) child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
-      else eachLine(child.stdout, line => guarded(() => printedToStdout(line)));
-      eachLine(child.stderr, printed);
+      else eachLine(child.stdout, line => guarded(() => printed(line)));
+      // clang-cl names the includes of an assembly file here.
+      eachLine(child.stderr, line => guarded(() => printed(line)));
     }
     child.on("error", error => guarded(() => ended(null, null, error)));
     // Not 'exit': by 'close', everything the command printed has been read.
@@ -641,10 +695,16 @@ export async function build(
   const onSignal = (signal: NodeJS.Signals) => {
     interrupt ??= signal;
     if (asked === undefined) {
-      killTrees(running.keys(), signal);
+      // Not SIGINT: bash goes on after it if what it was waiting for has exited by itself.
+      killTrees(running.keys(), "SIGTERM", signalled);
       asked = log.now();
     } else if (log.now() - asked > ECHO_MS) {
-      killTrees(running.keys(), "SIGKILL");
+      killTrees(running.keys(), "SIGKILL", signalled);
+      // A daemon that a command left behind can have its pipes.
+      for (const child of running.keys()) {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }
       end();
     }
   };
@@ -652,6 +712,8 @@ export async function build(
   guarded(dispatch);
   await over;
   for (const signal of INTERRUPTS) process.off(signal, onSignal);
+  // Whoever pressed ^C knows why the build stopped.
+  if (crash !== undefined || (interrupt !== undefined && interrupt !== "SIGINT")) progress.speakUp();
   progress.end();
 
   if (crash !== undefined) throw crash.error;
@@ -670,14 +732,15 @@ function touch(path: string): void {
 }
 
 /** What the edge's depfile lists, which is in the log from here on. An assembler given no `#include` writes none. */
-function takeDepfile(edge: Edge): string[] {
+function takeDepfile(edge: Edge, required: boolean): string[] {
   if (edge.depfile === undefined) return [];
   let text: string;
   try {
     text = readFileSync(edge.depfile, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    assert(!required, "the command did not say what it read", { hint: "It has to run in the process it starts as" });
+    return [];
   }
   const read = parseDepfile(text, edge.depfile);
   rmSync(edge.depfile);
@@ -688,9 +751,11 @@ function eachLine(stream: Readable, onLine: (line: string) => void): void {
   let pending = "";
   stream.setEncoding("utf8");
   stream.on("data", (chunk: string) => {
-    const lines = (pending + chunk).split(/\r?\n/);
-    pending = lines.pop()!;
-    lines.forEach(onLine);
+    const end = chunk.lastIndexOf("\n") + 1;
+    if (end === 0) return void (pending += chunk);
+    const lines = (pending + chunk.slice(0, end)).split(/\r?\n/);
+    pending = chunk.slice(end);
+    lines.slice(0, -1).forEach(onLine);
   });
   stream.on("end", () => {
     if (pending !== "") onLine(pending);
@@ -708,8 +773,10 @@ export function splitWindowsCommand(command: string): { program: string; argv0: 
  * is setsid(), and where Linux schedules by session (autogroup) that gives a linker's sixteen threads one compiler's
  * share of the processor.
  */
-function spawnCommand(command: string, nice: number, options: SpawnOptions): ChildProcess {
+function spawnCommand(command: string, nice: number, onePipe: boolean, options: SpawnOptions): ChildProcess {
   if (process.platform !== "win32") {
+    // What it prints stays in order.
+    if (onePipe) command = `exec 2>&1; ${command}`;
     // Not setPriority() once it has started: by then the shell may have forked what it was for.
     if (nice > 0) return spawn("nice", ["-n", String(nice), "/bin/sh", "-c", command], options);
     return spawn("/bin/sh", ["-c", command], options);
@@ -728,17 +795,25 @@ function spawnCommand(command: string, nice: number, options: SpawnOptions): Chi
   return child;
 }
 
-function processes(): { pid: number; parent: number }[] {
+function processes(): { pid: number; parent: number; group: number; state: string }[] {
   if (process.platform !== "linux") {
-    const ps = spawnSync("ps", ["-A", "-o", "pid=", "-o", "ppid="], { encoding: "utf8" });
-    return [...(ps.stdout ?? "").matchAll(/(\d+)\s+(\d+)/g)].map(m => ({ pid: Number(m[1]), parent: Number(m[2]) }));
+    const ps = spawnSync("ps", ["-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "state="], {
+      encoding: "utf8",
+    });
+    return [...(ps.stdout ?? "").matchAll(/(\d+) +(\d+) +(\d+) +(\S)/g)].map(([, pid, parent, group, state]) => ({
+      pid: Number(pid),
+      parent: Number(parent),
+      group: Number(group),
+      state: state!,
+    }));
   }
   // A slim container has no ps.
   return readdirSync("/proc").flatMap(pid => {
     if (!/^\d+$/.test(pid)) return [];
     try {
-      const parent = /^PPid:\s*(\d+)/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))![1];
-      return { pid: Number(pid), parent: Number(parent) };
+      // pid (name) state parent group …, where the name can be anything.
+      const [, state, parent, group] = /^.*\) (\S) (\d+) (\d+)/s.exec(readFileSync(`/proc/${pid}/stat`, "utf8"))!;
+      return { pid: Number(pid), parent: Number(parent), group: Number(group), state: state! };
     } catch {
       // It has exited.
       return [];
@@ -746,22 +821,46 @@ function processes(): { pid: number; parent: number }[] {
   });
 }
 
-/** Signal the commands and what they started: a shell's compiler, ccache's clang, run.ts's rustc. */
-function killTrees(commands: Iterable<ChildProcess>, signal: NodeJS.Signals): void {
-  const pids = new Set([...commands].flatMap(child => child.pid ?? []));
-  if (pids.size === 0) return;
+const MAX_SEARCHES = 50;
+
+/**
+ * Signal the commands and what they started: a shell's compiler, ccache's clang, run.ts's rustc. `signalled` has the
+ * group of each process that was, to find again one that outlived its parent, and not another that has its pid now.
+ */
+function killTrees(commands: Iterable<ChildProcess>, signal: NodeJS.Signals, signalled: Map<number, number>): void {
+  const alive = [...commands].filter(child => child.exitCode === null && child.signalCode === null);
+  const pids = new Set(alive.flatMap(child => child.pid ?? []));
   if (process.platform === "win32") {
+    if (pids.size === 0) return;
     spawnSync("taskkill", ["/T", "/F", ...[...pids].flatMap(pid => ["/PID", String(pid)])], { stdio: "ignore" });
     return;
   }
-  const children = Map.groupBy(processes(), ({ parent }) => parent);
-  // A set visits what is added to it on the way.
-  for (const pid of pids) for (const child of children.get(pid) ?? []) pids.add(child.pid);
-  for (const pid of pids) {
-    try {
-      process.kill(pid, signal);
-    } catch {
-      // It has exited.
+  const send = (signal: NodeJS.Signals) => {
+    for (const pid of pids) {
+      try {
+        process.kill(pid, signal);
+      } catch {
+        // It has exited.
+      }
     }
+  };
+  try {
+    // Stopped, they start nothing behind the back of the search. One that is in fork() finishes that first, so the
+    // last search begins after all were seen stopped. The parent of a stopped vfork() child never is.
+    for (let stopped = false, search = 0; search < MAX_SEARCHES; search++) {
+      const [known, wereStopped] = [pids.size, stopped];
+      send("SIGSTOP");
+      stopped = true;
+      for (const { pid, parent, group, state } of processes()) {
+        if (!pids.has(pid) && !pids.has(parent) && signalled.get(pid) !== group) continue;
+        pids.add(pid);
+        signalled.set(pid, group);
+        stopped &&= "TtZ".includes(state);
+      }
+      if (wereStopped && pids.size === known) break;
+    }
+  } finally {
+    send(signal);
+    send("SIGCONT");
   }
 }

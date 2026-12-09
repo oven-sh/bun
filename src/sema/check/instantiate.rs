@@ -3,6 +3,7 @@
 use super::alias::NewAlias;
 use super::links::FixedMapper;
 use super::*;
+use bun_sort::{SharedSort, SortByNumber};
 use smallvec::SmallVec;
 
 /// `Checker::type_parameters_in` of each type asked about and of each type under one. A type never changes, and refers only
@@ -374,9 +375,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let mut pairs = stored.to_vec();
         // Clones of one declaration, and the `this` types of nested classes, share a key.
-        pairs.sort_by(|x, y| {
-            (declaration(x.0).cmp(&declaration(y.0))).then_with(|| self.content_order(x.0, y.0))
-        });
+        pairs.sort_short_by_number(|it| declaration(it.0));
+        for same in pairs.chunk_by_mut(|x, y| declaration(x.0) == declaration(y.0)) {
+            same.shared_sort_by(|x, y| self.content_order(x.0, y.0));
+        }
         pairs.into()
     }
 
@@ -967,8 +969,8 @@ impl<'p, 's> Checker<'p, 's> {
         let pool = &self.type_parameters_in.pool;
         assert_eq!(mentioned, pool[range.0 as usize..range.1 as usize]);
         let mut kept = pool[range.1 as usize..range.2 as usize].to_vec();
-        own.sort_unstable_by_key(|it| it.0);
-        kept.sort_unstable_by_key(|it| it.0);
+        own.sort_by_number(|it| it.0);
+        kept.sort_by_number(|it| it.0);
         assert_eq!(own, kept);
     }
 
@@ -1168,8 +1170,16 @@ impl<'p, 's> Checker<'p, 's> {
             return TypeId(known);
         }
         let (count, computed) = (self.instantiation_count, self.instantiations_computed);
+        let limits = self.limits;
         let ty = self.instantiate_and_cache_after_recent_miss(declared, mapper);
-        if self.instantiations_computed == computed && self.instantiation_count < 5_000_000 {
+        if self.instantiation_count >= 5_000_000 {
+            cold_path();
+            // Otherwise the next statement that gets here goes on from here, up to the limit again.
+            if self.limits == limits && ty != TypeId::UNRESOLVED {
+                self.instantiations_up_to_a_limit
+                    .insert((declared, mapper), (0, ty, None));
+            }
+        } else if self.instantiations_computed == computed {
             self.instantiation_count = count;
         }
         ty
@@ -1183,20 +1193,60 @@ impl<'p, 's> Checker<'p, 's> {
         sym: Sym,
         outer: MapperId,
     ) -> Option<TypeId> {
-        if !self.instantiated_symbol_links.contains_key(&sym) {
-            return None;
+        let mapper = self.compose(prop.mapper, outer);
+        if let Some(links) = self.instantiated_symbol_links.get(&sym)
+            && let Some(link) = links.iter().find(|link| link.0 == mapper)
+        {
+            return Some(link.1);
+        }
+        (self.p.instantiated_symbol_types).get(&self.task, &(sym, mapper))
+    }
+
+    /// True if `resolveObjectTypeMembers` calls `instantiateSymbol` for `sym`. It doesn't if every type argument is the type
+    /// parameter itself, as in `this.p`.
+    fn is_member_instantiated(&mut self, sym: Sym, mapper: MapperId) -> bool {
+        let mut mapping = self.types().mapping(mapper).iter();
+        mapping.any(|&(parameter, argument)| parameter != argument)
+            && !self.is_thisless_for_this_mapper(sym)
+    }
+
+    /// True if `link_of_instantiated_symbol` may find something.
+    #[inline]
+    pub(super) fn has_links_of_instantiated_symbols(&self) -> bool {
+        !self.instantiated_symbol_links.is_empty()
+            || (self.p.has_instantiated_symbol_types).load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// `getTypeOfVariableOrParameterOrProperty` assigns `links.resolvedType` only if it's nil, but returns its own result.
+    /// `getTypeOfInstantiatedSymbol` assigns that result, here `target_type`, to the instantiated symbol.
+    #[cold]
+    #[inline(never)]
+    fn keep_type_of_instantiated_symbol(
+        &mut self,
+        prop: &Prop,
+        sym: Sym,
+        outer: MapperId,
+        target_type: TypeId,
+        work: u64,
+    ) {
+        let Some(stored) = self.stored_in_cycle_since(work + 1) else {
+            return;
+        };
+        if prop.flags.contains(PropFlags::THISLESS) {
+            return;
         }
         let mapper = self.compose(prop.mapper, outer);
-        let links = self.instantiated_symbol_links.get(&sym)?;
-        links
-            .iter()
-            .find(|link| link.0 == mapper)
-            .map(|link| link.1)
+        if !self.is_member_instantiated(sym, mapper) {
+            return;
+        }
+        let ty = self.instantiate(target_type, mapper);
+        (self.p.has_instantiated_symbol_types).store(true, std::sync::atomic::Ordering::Relaxed);
+        (self.p.instantiated_symbol_types).rewrite(&self.task, (sym, mapper), ty, stored);
     }
 
     /// The assignment in `getTypeOfInstantiatedSymbol`, after a `getTypeOfSymbol(links.target)`
-    /// that made a query. When `pushTypeResolution` fails, `getTypeOfAccessors` returns `errorType`
-    /// without assigning it.
+    /// that made a query. `self.work` was `work` before. When `pushTypeResolution` fails,
+    /// `getTypeOfAccessors` returns `errorType` without assigning it.
     #[inline(never)]
     pub(super) fn assign_resolved_type_of_instantiated_symbol(
         &mut self,
@@ -1204,10 +1254,15 @@ impl<'p, 's> Checker<'p, 's> {
         sym: Sym,
         outer: MapperId,
         target_type: TypeId,
+        work: u64,
     ) {
-        let is_unassigned = self.found_cycle
-            && self.is_resolving(Query::Symbol(sym))
-            && self.p.symbol_types.get(&self.task, &sym).is_none();
+        let assigned = self.p.symbol_types.get(&self.task, &sym);
+        if assigned.is_some_and(|assigned| assigned != target_type) {
+            self.keep_type_of_instantiated_symbol(prop, sym, outer, target_type, work);
+            return;
+        }
+        let is_unassigned =
+            self.found_cycle && self.is_resolving(Query::Symbol(sym)) && assigned.is_none();
         if !is_unassigned && !self.instantiated_symbol_links.contains_key(&sym) {
             return;
         }
@@ -1215,7 +1270,7 @@ impl<'p, 's> Checker<'p, 's> {
             return;
         }
         let mapper = self.compose(prop.mapper, outer);
-        if mapper == MapperId::IDENTITY || self.is_thisless_for_this_mapper(sym) {
+        if !self.is_member_instantiated(sym, mapper) {
             return;
         }
         // If `sym`'s type is assigned, the link is just its instantiation, so drop whatever a
@@ -1668,8 +1723,13 @@ impl<'p, 's> Checker<'p, 's> {
                 self.keyof(t)
             }
             &TypeData::Substitution { base, constraint } => {
-                // A declared type has no mapper in tsgo. Here it has one of identity pairs.
-                if self.types().mapping(mapper).iter().all(|p| p.0 == p.1) {
+                // A declared type has no mapper in tsgo. Here it has one of identity pairs, and the members of an
+                // interface without a `thisType` have one for `this`.
+                let mut pairs = self.types().mapping(mapper).iter();
+                if pairs.all(|&(source, target)| {
+                    source == target
+                        || matches!(*self.data(source), TypeData::ThisParam(owner) if !self.has_this_type(owner))
+                }) {
                     return ty;
                 }
                 let base = self.instantiate(base, mapper);
@@ -2063,7 +2123,7 @@ impl<'p, 's> Checker<'p, 's> {
         own: MapperId,
         second: MapperId,
     ) -> MapperId {
-        let type_params = self.hir(file)[func].type_params;
+        let type_params = self.trees_of_any_file(file).hir[func].type_params;
         let types = self.types();
         let stored = types.mapping(own);
         let mut pairs: smallvec::SmallVec<[(TypeId, TypeId); 8]> = smallvec::SmallVec::new();
@@ -2197,7 +2257,7 @@ impl<'p, 's> Checker<'p, 's> {
         func: FnId,
         mapper: MapperId,
     ) -> Option<(MapperId, MapperId)> {
-        let own = self.hir(file)[func].type_params;
+        let own = self.trees_of_any_file(file).hir[func].type_params;
         if own.is_empty() {
             return None;
         }

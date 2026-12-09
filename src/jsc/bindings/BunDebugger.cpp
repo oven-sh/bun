@@ -4,6 +4,7 @@
 #include "BunCompiledModules.h"
 #include "CodeGenerationFromStrings.h"
 #include "EventLoopKeepAlive.h"
+#include "RemovableFeatures.h"
 #include "ZigGlobalObject.h"
 
 #include <JavaScriptCore/InspectorFrontendChannel.h>
@@ -57,6 +58,20 @@ static bool bunControllerInstalled = false;
 // connection has since disconnected and been removed from inspectorConnections.
 static bool bunControllerHasEverConnected = false;
 extern "C" void Debugger__didConnect();
+
+static NEVER_INLINE void registerTestReporterAgent(JSC::JSGlobalObject* globalObject)
+{
+    BUN_REMOVABLE_DEFINITION(Test, registerTestReporterAgent);
+    globalObject->inspectorController().registerAlternateAgent(
+        WTF::makeUniqueRef<Inspector::InspectorTestReporterAgent>(*globalObject));
+}
+
+static NEVER_INLINE void registerDevServerAgent(JSC::JSGlobalObject* globalObject)
+{
+    BUN_REMOVABLE_DEFINITION(Bundler, registerDevServerAgent);
+    globalObject->inspectorController().registerAlternateAgent(
+        WTF::makeUniqueRef<Inspector::InspectorBunFrontendDevServerAgent>(*globalObject));
+}
 
 class BunJSGlobalObjectDebuggable final : public JSC::JSGlobalObjectDebuggable {
 public:
@@ -138,10 +153,10 @@ public:
             hasConnected = true;
             globalObject->inspectorController().registerAlternateAgent(
                 WTF::makeUniqueRef<Inspector::InspectorLifecycleAgent>(*globalObject));
-            globalObject->inspectorController().registerAlternateAgent(
-                WTF::makeUniqueRef<Inspector::InspectorTestReporterAgent>(*globalObject));
-            globalObject->inspectorController().registerAlternateAgent(
-                WTF::makeUniqueRef<Inspector::InspectorBunFrontendDevServerAgent>(*globalObject));
+            if (!JSC::isFeatureRemoved(Bun::Feature::Test))
+                registerTestReporterAgent(globalObject);
+            if (!JSC::isFeatureRemoved(Bun::Feature::Bundler))
+                registerDevServerAgent(globalObject);
             globalObject->inspectorController().registerAlternateAgent(
                 WTF::makeUniqueRef<Inspector::InspectorHTTPServerAgent>(*globalObject));
         }
@@ -889,6 +904,10 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_openNodeInspector, (JSGlobalObject * globalO
         throwException(globalObject, scope, createError(globalObject, "Failed to start inspector: the inspector server did not start"_s));
         return {};
     }
+
+    // Not through process.stderr: nothing queued there is written while the thread waits for a client.
+    auto line = makeUTF8CString(makeString("Debugger listening on "_s, resolvedUrl, '\n'));
+    fwrite(line.span().data(), 1, line.length(), stderr);
 
     return JSValue::encode(jsString(vm, resolvedUrl));
 }

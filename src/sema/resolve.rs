@@ -1429,6 +1429,7 @@ pub fn file_path<'s>(file_name: &'s [u8], is_case_sensitive: bool, arena: &'s Ar
 }
 
 /// True if two file names have the same `tspath.Path`.
+#[inline(never)]
 pub fn is_same_path(a: &[u8], b: &[u8], is_case_sensitive: bool) -> bool {
     a == b
         || !is_case_sensitive
@@ -1500,7 +1501,7 @@ pub fn ancestors(dir: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// The directory that `path` is in. `/` is its own.
-#[inline]
+#[inline(never)]
 pub fn parent_directory(mut path: &[u8]) -> &[u8] {
     loop {
         match strings::last_index_of_char(path, b'/') {
@@ -1845,7 +1846,7 @@ fn normalized_url(rest: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// `HasTrailingDirectorySeparator`
-fn has_trailing_directory_separator(path: &[u8]) -> bool {
+pub(crate) fn has_trailing_directory_separator(path: &[u8]) -> bool {
     matches!(path.last(), Some(b'/' | b'\\'))
 }
 
@@ -2526,6 +2527,18 @@ pub fn get_declaration_file_extension(path: &[u8]) -> &[u8] {
     }
 }
 
+/// Whether `importer` may load the file at `path` by a `name` that it makes when it runs. Code of an installed package may load only files of its own package by their paths.
+pub fn may_load_computed(importer: &[u8], name: &[u8], path: &[u8]) -> bool {
+    let is_path = is_relative(name) || root_length(name) != 0 || name.starts_with(b"file:");
+    let find_end_of_package = |path: &[u8]| node_module_path_parts(path).map(|parts| parts.2);
+    match find_end_of_package(importer) {
+        Some(end) if is_path => {
+            find_end_of_package(path) == Some(end) && path[..end] == importer[..end]
+        }
+        Some(_) | None => true,
+    }
+}
+
 /// `GetNodeModulePathParts`: the start of the first `/node_modules` in `path`, the index of the `/`
 /// after it, and the end of the innermost package directory. Returns `None` if `path` isn't in a
 /// package in a `node_modules`.
@@ -2606,6 +2619,7 @@ impl<'h> Resolver<'h> {
 
     /// Copies `bytes` into the calling thread's arena, where it lives as long as the resolver.
     /// Meant for what's stored after a cache miss, which costs system calls anyway.
+    #[inline(never)]
     pub fn keep(&self, bytes: &[u8]) -> &'h [u8] {
         if bytes.is_empty() {
             return &[];
@@ -4367,7 +4381,7 @@ impl<'h> Resolver<'h> {
             .iter()
             .filter(|e| strings::count_char(&e.0, b'*') == 1 || e.0.ends_with(b"/"))
             .collect();
-        keys.shared_sort_by(|a, b| compare_pattern_keys(&a.0, &b.0));
+        keys.shared_sort_by_as_go(|a, b| compare_pattern_keys(&a.0, &b.0));
         // The first matching key is used, whatever its target resolves to.
         for (key, target) in keys {
             let (subpath, is_pattern) = if let Some(matched) = match_pattern(key, name) {

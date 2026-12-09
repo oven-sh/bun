@@ -41,12 +41,12 @@ pub(crate) type Source = readable_stream::NewSource<ByteBlobLoader>;
 impl readable_stream::SourceContext for ByteBlobLoader {
     crate::source_context_codegen!(js_BlobInternalReadableStreamSource);
 
-    fn on_start(&self) -> streams::Start {
+    fn on_start(self: &Source) -> streams::Start {
         // `streams::BlobSizeType` and `blob::SizeType` are both u64 in the Rust port.
         streams::Start::ChunkSize(self.chunk_size)
     }
 
-    fn on_pull(&self, buffer: &mut [u8], array: JSValue) -> streams::Result<'_> {
+    fn on_pull<'a>(self: &'a Source, buffer: &mut [u8], array: JSValue) -> streams::Result<'a> {
         array.ensure_still_alive();
         let _keep = bun_jsc::EnsureStillAlive(array);
         if self.store.get().is_none() || self.done.get() {
@@ -79,11 +79,11 @@ impl readable_stream::SourceContext for ByteBlobLoader {
         })
     }
 
-    fn on_cancel(&self) {
+    fn on_cancel(self: &Source) {
         self.clear_data();
     }
 
-    fn drain_internal_buffer(&self) -> Vec<u8> {
+    fn drain_internal_buffer(self: &Source) -> Vec<u8> {
         let rest = self.remaining();
 
         // A single owning copy (avoids a `ManuallyDrop` borrow dance).
@@ -111,7 +111,7 @@ impl readable_stream::SourceContext for ByteBlobLoader {
     }
 
     fn to_buffered_value(
-        &self,
+        self: &Source,
         cx: &bun_jsc::JsThread<'_>,
         action: streams::BufferActionTag,
     ) -> JsResult<JSValue> {
@@ -129,8 +129,6 @@ impl readable_stream::SourceContext for ByteBlobLoader {
             .reject())
     }
 }
-
-bun_core::impl_field_parent! { ByteBlobLoader => Source.context; fn shared parent; }
 
 impl ByteBlobLoader {
     pub(crate) fn new(blob: &Blob, user_chunk_size: blob::SizeType) -> Self {
@@ -167,7 +165,7 @@ impl ByteBlobLoader {
         &view[..view.len().min(self.remain.get() as usize)]
     }
 
-    pub(crate) fn to_any_blob(&self, global: &JSGlobalObject) -> Option<blob::Any> {
+    pub(crate) fn to_any_blob(self: &Source, global: &JSGlobalObject) -> Option<blob::Any> {
         // Take ownership via detach_store() up front.
         let mut store = self.detach_store()?;
         if self.offset.get() == 0
@@ -192,7 +190,7 @@ impl ByteBlobLoader {
             blob.content_type.set(ct);
         }
 
-        self.parent().is_closed.set(true);
+        self.is_closed.set(true);
         Some(blob::Any::Blob(blob))
     }
 

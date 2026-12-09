@@ -11,7 +11,7 @@
  *   - smoke test: run `<exe> --revision` to catch load-time failures
  */
 
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, relative, resolve, sep } from "node:path";
 import type { Sources } from "../glob-sources.ts";
 import { binaryExpectations, exportList, shimExpectations, strippedExpectations } from "./binary-expectations.ts";
@@ -35,7 +35,6 @@ import {
   usesIcuOfLinuxSystem,
   versionScriptPaths,
 } from "./flags.ts";
-import { writeIfChanged } from "./fs.ts";
 import type { Graph } from "./graph.ts";
 import { emitRust, windowsShimPath, type RustOutputs } from "./rust.ts";
 import { quote, slash } from "./shell.ts";
@@ -111,6 +110,10 @@ function systemLibs(cfg: Config): string[] {
       "crypt32.lib",
       "advapi32.lib",
       "iphlpapi.lib",
+      "ole32.lib",
+      "oleaut32.lib",
+      "shell32.lib",
+      "user32.lib",
       "wsock32.lib", // ws2_32 + wsock32 — wsock32 has TransmitFile (sendfile equiv)
       "ws2_32.lib",
       "delayimp.lib", // required for /delayload: in release
@@ -219,7 +222,7 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
   // bun_dependency_versions.h — written at configure time, not by an edge.
   // BunProcess.cpp includes it for process.versions. writeIfNotChanged
   // semantics so bumping an unrelated dep doesn't recompile everything.
-  generateDepVersionsHeader(cfg);
+  generateDepVersionsHeader(n, cfg);
 
   const flags = computeFlags(cfg);
 
@@ -236,8 +239,6 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
   // What compiles wait for, behind one phony so each compile edge names one
   // input instead of repeating the list. Order-only: the depfiles say which
   // headers a compile read. cppAll (not all): what the C++ side reads.
-  // Scripts that emit undeclared .h also emit a .cpp/.h in cppAll, so they
-  // still run.
   const headersReady = resolve(cfg.buildDir, "obj", ".headers-ready");
   n.phony(headersReady, [...codegen.cppAll, ...depHeaders]);
 
@@ -256,7 +257,7 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
   // separate — those are already large single TUs and bundling them would
   // serialize work. Always called so stale bundles are pruned even with
   // --unifiedSources=false.
-  const split = generateUnifiedSources(cfg, sources.cxx);
+  const split = generateUnifiedSources(n, cfg, sources.cxx);
   const cxxSources = [...split.unified, ...split.standalone];
   const cSources = [...sources.c];
 
@@ -297,17 +298,6 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
   noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_deflate.cpp"));
   noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_zstd_ladder.cpp"));
   noPchSources.add(resolve(cfg.cwd, "src/jsc/bindings/highway_zstd_stages.cpp"));
-
-  // Windows-only cpp sources (rescle — PE resource editor for --compile).
-  if (cfg.windows) {
-    // rescle.h does `#define UNICODE` before including ATL; with PCH the
-    // headers are already past in MBCS mode and ATL's TCHAR mismatches.
-    const rescle = resolve(cfg.cwd, "src/jsc/bindings/windows/rescle.cpp");
-    const rescleBinding = resolve(cfg.cwd, "src/jsc/bindings/windows/rescle-binding.cpp");
-    cxxSources.push(rescle, rescleBinding);
-    noPchSources.add(rescle);
-    noPchSources.add(rescleBinding);
-  }
 
   // Codegen .cpp files — compiled like regular sources.
   cxxSources.push(...codegen.cppSources);
@@ -397,7 +387,7 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
     libs: depLibs,
     lazyObjects: depLink.lazy,
     flags: ldflags,
-    implicitInputs: [...linkImplicitInputs(cfg), ...shimInputs],
+    implicitInputs: [...linkImplicitInputs(n, cfg), ...shimInputs],
     // Declare the maps the release link writes as side-products (`perf`
     // symbolication on linux; the order file tracer's symbol table on windows).
     linkerMapOutputs: linkerMapOutputs(cfg),
@@ -441,6 +431,7 @@ function emitJscPrograms(
 ): void {
   const testPrograms: string[] = [];
   for (const program of jscPrograms(cfg)) {
+    for (const [path, content] of Object.entries(program.files)) n.file(path, content);
     const orderOnlyInputs = [headersReady];
     const prefixes: Array<{ prefix: PrecompiledHeader; files: RegExp | undefined }> = [];
     for (const { header, files } of program.pch ?? []) {
@@ -582,10 +573,7 @@ function strippedVerifyStamp(cfg: Config): string | undefined {
 
 /** Stamp of the duplicate-definition scan of the link inputs (its report is `<exe>.duplicate-symbols.txt`). */
 function duplicateSymbolsStamp(cfg: Config, exeName: string): string | undefined {
-  // COFF objects need llvm-objdump to tell COMDAT from strong (verify-binary.ts coffDefinitions).
-  return cfg.nm !== undefined && !(cfg.windows && cfg.objdump === undefined)
-    ? resolve(cfg.buildDir, `${exeName}.duplicate-symbols-checked`)
-    : undefined;
+  return cfg.nm !== undefined ? resolve(cfg.buildDir, `${exeName}.duplicate-symbols-checked`) : undefined;
 }
 
 function binaryVerifyTools(cfg: Config): { nm: string; readobj: string; objdump: string; cxxfilt: string } | undefined {
@@ -638,7 +626,7 @@ function emitBinaryVerify(
   const tools = binaryVerifyTools(cfg);
   if (stamp === undefined || tools === undefined) return [];
   const spec = resolve(cfg.buildDir, `${exeName}.verify.json`);
-  writeIfChanged(spec, JSON.stringify({ name: exeName, exe, tools, expect: binaryExpectations(cfg) }, null, 2) + "\n");
+  n.file(spec, JSON.stringify({ name: exeName, exe, tools, expect: binaryExpectations(cfg) }, null, 2) + "\n");
   const q = (p: string) => quote(p, cfg.windows);
   n.rule("binary_verify", {
     command: `${cfg.jsRuntime} ${q(verifyBinaryPath)}${binaryChecksWarnOnly(cfg) ? " --warn-only" : ""} binary $spec`,
@@ -675,7 +663,7 @@ function emitStrippedVerify(n: Graph, cfg: Config, strippedExe: string | undefin
   if (strippedExe === undefined || stamp === undefined || tools === undefined || expect === undefined) return [];
   const name = "bun";
   const spec = resolve(cfg.buildDir, `${name}.verify.json`);
-  writeIfChanged(spec, JSON.stringify({ name, exe: strippedExe, tools, expect }, null, 2) + "\n");
+  n.file(spec, JSON.stringify({ name, exe: strippedExe, tools, expect }, null, 2) + "\n");
   const q = (p: string) => quote(p, cfg.windows);
   n.rule("stripped_verify", {
     command: `${cfg.jsRuntime} ${q(verifyBinaryPath)}${binaryChecksWarnOnly(cfg) ? " --warn-only" : ""} binary $spec`,
@@ -709,7 +697,7 @@ function emitShimVerify(n: Graph, cfg: Config): string[] {
   const exe = windowsShimPath(cfg);
   const stamp = resolve(cfg.buildDir, `${name}.binary-verified`);
   const spec = resolve(cfg.buildDir, `${name}.verify.json`);
-  writeIfChanged(spec, JSON.stringify({ name, exe, tools, expect: shimExpectations() }, null, 2) + "\n");
+  n.file(spec, JSON.stringify({ name, exe, tools, expect: shimExpectations() }, null, 2) + "\n");
   const q = (p: string) => quote(p, cfg.windows);
   n.rule("shim_verify", {
     command: `${cfg.jsRuntime} ${q(verifyBinaryPath)}${binaryChecksWarnOnly(cfg) ? " --warn-only" : ""} binary $spec`,
@@ -745,10 +733,9 @@ function emitDuplicateSymbolCheck(
   const report = resolve(cfg.buildDir, `${exeName}.duplicate-symbols.txt`);
   const q = (p: string) => quote(p, cfg.windows);
   const nm = cfg.nm!;
-  const objdump = cfg.windows ? cfg.objdump! : undefined;
   // The report is always written; $out is the stamp, written only on success.
   n.rule("duplicate_symbols", {
-    command: `${cfg.jsRuntime} ${q(verifyBinaryPath)}${binaryChecksWarnOnly(cfg) ? " --warn-only" : ""} duplicates ${q(nm)} $out.rsp ${q(report)}${objdump !== undefined ? ` ${q(objdump)} ${cfg.arch}` : ""}`,
+    command: `${cfg.jsRuntime} ${q(verifyBinaryPath)}${binaryChecksWarnOnly(cfg) ? " --warn-only" : ""} duplicates ${q(nm)} $out.rsp ${q(report)}${cfg.windows ? ` ${cfg.arch}` : ""}`,
     description: `check ${exeName} link inputs for duplicate definitions`,
     stamp: true,
     stream: { name: "check", label: exeName, elapsed: true },
@@ -758,7 +745,10 @@ function emitDuplicateSymbolCheck(
     outputs: [stamp],
     rule: "duplicate_symbols",
     inputs: linkInputs,
-    implicitInputs: [verifyBinaryPath],
+    implicitInputs: [
+      verifyBinaryPath,
+      ...["archive.ts", "binary-reader.ts", "coff-objects.ts"].map(file => resolve(import.meta.dirname, "trim", file)),
+    ],
     ...(strippedExe !== undefined ? { orderOnlyInputs: [strippedExe] } : {}),
   });
   return [stamp];
@@ -908,9 +898,8 @@ function emitDsymutil(n: Graph, cfg: Config, inputExe: string, exeName: string):
  *     non-Windows hosts. The resource route produces the same RT_MANIFEST
  *     id-1 resource with any linker.
  *
- * This resource section is what rescle's ResourceUpdater modifies when
- * `bun build --compile --windows-title ...` runs. Without it, the copied
- * bun.exe has no VersionInfo to update and rescle silently does nothing.
+ * This resource section is what src/sys/windows/rescle.rs modifies when
+ * `bun build --compile --windows-title ...` runs.
  */
 function emitWindowsResources(n: Graph, cfg: Config): string {
   assert(cfg.windows, "emitWindowsResources is windows-only");
@@ -937,32 +926,12 @@ function emitWindowsResources(n: Graph, cfg: Config): string {
     .replace(/@BUN_ICO_PATH@/g, slash(ico))
     .replace(/@BUN_MANIFEST_PATH@/g, slash(manifest));
   const rcFile = resolve(cfg.buildDir, "windows-app-info.rc");
-  writeIfChanged(rcFile, rcOut);
+  n.file(rcFile, rcOut);
 
   // ─── Compile .rc → .res (build time) ───
-  // llvm-rc: /FO sets output. `#include "windows.h"` in the .rc resolves
-  // via the INCLUDE env var set by the VS dev shell (vs-shell.ps1) on a
-  // Windows host; when cross-compiling there is no dev shell, so the SDK
-  // and MSVC include dirs from the winsysroot are passed explicitly.
-  const hostWin = cfg.host.os === "windows";
-  const rcFlags: string[] = [];
-  if (cfg.winsysroot !== undefined) {
-    const includeDirs = windowsSysrootIncludeDirs(cfg.winsysroot);
-    // The include dirs are baked into the rc edge at configure time, so the
-    // sysroot must already be populated (configure.ts fetches it in CI
-    // before emitBun). An empty set would only surface later as a cryptic
-    // llvm-rc "windows.h not found" — fail here with the real cause instead.
-    assert(
-      includeDirs.length > 0,
-      `Windows sysroot at ${cfg.winsysroot} has no MSVC/SDK include dirs — is it a complete xwin splat?`,
-    );
-    for (const dir of includeDirs) {
-      rcFlags.push("/I", quote(dir, hostWin));
-    }
-  }
   const resFile = resolve(cfg.buildDir, "windows-app-info.res");
   n.rule("rc", {
-    command: `${quote(cfg.rc, hostWin)} $rcflags /FO $out $in`,
+    command: `${quote(cfg.rc, cfg.host.os === "windows")} /FO $out $in`,
     description: "rc $out",
   });
   n.build({
@@ -973,40 +942,9 @@ function emitWindowsResources(n: Graph, cfg: Config): string {
     // they change. The template is NOT tracked here: it's substituted at
     // configure time, so template edits need a reconfigure (happens rarely).
     implicitInputs: [ico, manifest],
-    vars: { rcflags: rcFlags.join(" ") },
   });
 
   return resFile;
-}
-
-/**
- * Include dirs inside an xwin-style Windows sysroot, for tools that don't
- * understand `/winsysroot` themselves (llvm-rc). Layout:
- *   <root>/VC/Tools/MSVC/<ver>/include
- *   <root>/Windows Kits/10/Include/<sdkver>/{ucrt,shared,um}
- * The SDK "Include" dir is title-case in a real VS/SDK copy and lowercase
- * in an xwin winsysroot-style splat — accept either.
- */
-function windowsSysrootIncludeDirs(winsysroot: string): string[] {
-  const dirs: string[] = [];
-  const msvcRoot = resolve(winsysroot, "VC", "Tools", "MSVC");
-  if (existsSync(msvcRoot)) {
-    for (const ver of readdirSync(msvcRoot)) {
-      const d = resolve(msvcRoot, ver, "include");
-      if (existsSync(d)) dirs.push(d);
-    }
-  }
-  const sdkRoot = resolve(winsysroot, "Windows Kits", "10");
-  const sdkInclude = ["Include", "include"].map(name => resolve(sdkRoot, name)).find(existsSync);
-  if (sdkInclude !== undefined) {
-    for (const ver of readdirSync(sdkInclude)) {
-      for (const sub of ["ucrt", "shared", "um"]) {
-        const d = resolve(sdkInclude, ver, sub);
-        if (existsSync(d)) dirs.push(d);
-      }
-    }
-  }
-  return dirs;
 }
 
 /**
@@ -1015,9 +953,9 @@ function windowsSysrootIncludeDirs(winsysroot: string): string[] {
  * (The Windows manifest is no longer a link input — it's embedded by the
  * resource compiler; see emitWindowsResources.)
  */
-function linkImplicitInputs(cfg: Config): string[] {
+function linkImplicitInputs(n: Graph, cfg: Config): string[] {
   // The ELF export list is the version scripts' `global:` blocks, written here so the link can take it as a file.
-  if (cfg.linux || cfg.freebsd) writeIfChanged(exportListPath(cfg), exportList(versionScriptPaths(cfg)));
+  if (cfg.linux || cfg.freebsd) n.file(exportListPath(cfg), exportList(versionScriptPaths(cfg)));
   return linkDepends(cfg);
 }
 

@@ -2,6 +2,7 @@
  * `build.ts -t <tool> [args…]`: questions about the graph and the log.
  */
 
+import { dirname } from "node:path";
 import { BuildLog } from "./build-log.ts";
 import { BuildError, assert } from "./error.ts";
 import type { Edge, Graph } from "./graph.ts";
@@ -12,13 +13,16 @@ const tools: Record<string, (graph: Graph, args: string[]) => string[]> = {
   /** The names to give `--target`; with `all`, every file an edge writes. */
   targets(graph, [which]) {
     assert(which === undefined || which === "all", `-t targets takes "all" or nothing, got: ${which}`);
-    return graph.edges
-      .filter(edge => which === "all" || edge.rule === "phony")
-      .flatMap(edge => [...edge.outputs, ...edge.implicitOutputs].map(out => `${graph.rel(out)}: ${edge.rule}`));
+    return graph.edges.flatMap(edge =>
+      [...edge.outputs, ...edge.implicitOutputs]
+        .filter(out => which === "all" || edge.rule === "phony" || dirname(out) === graph.buildDir)
+        .map(out => `${graph.rel(out)}: ${edge.rule}`),
+    );
   },
 
   /** What a file is made from, and what is made from it. */
   query(graph, paths) {
+    assert(paths.length > 0, "-t query takes paths from the build directory");
     return paths.flatMap(path => {
       const edge = graph.producer(path);
       const readers = graph.edges.filter(other => inputsOf(other).includes(graph.abs(path)));
@@ -46,6 +50,7 @@ const tools: Record<string, (graph: Graph, args: string[]) => string[]> = {
 
   /** What the command read the last time it ran, beyond its edge's inputs: the headers of an object. */
   deps(graph, targets) {
+    assert(targets.length > 0, "-t deps takes paths from the build directory");
     const log = new BuildLog(graph.buildDir, "read");
     return targets.flatMap(target => {
       const ran = log.writerOf(log.id(graph.target(target).outputs[0]!));
@@ -65,11 +70,12 @@ const tools: Record<string, (graph: Graph, args: string[]) => string[]> = {
   },
 };
 
-export function inspect(graph: Graph, [tool, ...args]: string[]): string {
+export function inspector([tool, ...args]: string[]): (graph: Graph) => string {
   if (tool === undefined || !Object.hasOwn(tools, tool)) {
     throw new BuildError(`Unknown tool: -t ${tool ?? ""}`, { hint: `Tools: ${Object.keys(tools).join(", ")}` });
   }
-  return tools[tool]!(graph, args)
-    .map(line => line + "\n")
-    .join("");
+  return graph =>
+    tools[tool]!(graph, args)
+      .map(line => line + "\n")
+      .join("");
 }

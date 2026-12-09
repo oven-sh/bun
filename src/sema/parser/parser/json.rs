@@ -4,7 +4,7 @@ use super::Parser;
 use crate::token::T;
 use bun_sema::hir::*;
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `parseJSONText`. Called at the first token. Parses the file's value and returns it as an `export =` statement,
     /// which is how `bindSourceFileIfExternalModule` treats a JSON file. Reporting invalid JSON is left to
     /// `bun_sema::json::validate_json`.

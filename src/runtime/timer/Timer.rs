@@ -2,9 +2,10 @@
 
 use bun_core::String as BunString;
 use bun_core::{Timespec, TimespecMockMode};
-use bun_jsc::bindgen::{self, JsHeap};
+use bun_jsc::bindgen::{self, JsHeap, JsLocal};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _};
+use bun_removable_features::removable_body_behind_value;
 use bun_uws::Loop as UwsLoop;
 
 use super::timeout_object::Kind;
@@ -482,9 +483,11 @@ pub(crate) fn fake_queue_tick_export(
     callback: JSValue,
     arguments: JSValue,
 ) {
-    timer_all()
-        .fake_timers
-        .queue_tick(global, callback, arguments);
+    removable_body_behind_value!(Test, {
+        timer_all()
+            .fake_timers
+            .queue_tick(global, callback, arguments);
+    })
 }
 
 // HOST_EXPORT(Bun__FakeTimers__isInstalled, c)
@@ -499,9 +502,11 @@ pub(crate) fn fake_timers_fakes_export(api: u8) -> bool {
 
 // HOST_EXPORT(Bun__FakeTimers__runStep, c)
 pub(crate) fn fake_timers_run_step_export(global: &JSGlobalObject, id: u32) {
-    if let Err(err) = FakeTimers::run_step(global, id) {
-        let _ = bun_jsc::task::report_error_or_terminate(global, err);
-    }
+    removable_body_behind_value!(Test, {
+        if let Err(err) = FakeTimers::run_step(global, id) {
+            let _ = bun_jsc::task::report_error_or_terminate(global, err);
+        }
+    })
 }
 
 // HOST_EXPORT(Bun__readHRTime, c)
@@ -547,6 +552,13 @@ pub(crate) mod internal_bindings {
     /// clock that is used to schedule timers.
     pub(crate) fn timer_clock_ms() -> f64 {
         Timespec::now(TimespecMockMode::AllowMockedTime).ms() as f64
+    }
+
+    pub(crate) fn timer_clock_ms_if_armed(timer: JsLocal<'_>, idle_timeout: f64) -> f64 {
+        match TimeoutObject::is_armed_for(timer.to_js(), idle_timeout) {
+            true => timer_clock_ms(),
+            false => -1.0,
+        }
     }
 
     /// Unlike `Date.now()` and `performance.now()`, this ignores bun:test's fake timers.

@@ -99,7 +99,7 @@ impl<S: Storage> FileIn<S> {
 
     #[inline]
     pub fn checked_kind(&self, e: ExprId) -> ExprKind {
-        match self.exprs[e.idx()].kind {
+        match self[e].kind {
             ExprKind::Dot {
                 name_before_end: FAR_IN_BRACKETS,
                 ..

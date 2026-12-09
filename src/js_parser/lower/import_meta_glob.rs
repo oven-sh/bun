@@ -1006,20 +1006,19 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, '_, TS, SCAN> {
 
     #[cold]
     pub(crate) fn did_parse_import_meta_property(&mut self, name: &[u8]) {
-        let is_assigned = matches!(
-            self.lexer.token,
-            T::TEquals
-                | T::TQuestionQuestionEquals
-                | T::TBarBarEquals
-                | T::TAmpersandAmpersandEquals
-        );
-        if !is_assigned {
-            return;
-        }
-        match name {
-            b"glob" => self.import_meta_glob_use = ImportMetaGlobUse::Assigned,
-            b"require" => self.import_meta_require_is_assigned = true,
-            _ => {}
+        if (name == b"glob" || name == b"require")
+            && matches!(
+                self.lexer.token,
+                T::TEquals
+                    | T::TQuestionQuestionEquals
+                    | T::TBarBarEquals
+                    | T::TAmpersandAmpersandEquals
+            )
+        {
+            match name {
+                b"glob" => self.import_meta_glob_use = ImportMetaGlobUse::Assigned,
+                _ => self.import_meta_require_is_assigned = true,
+            }
         }
     }
 

@@ -473,7 +473,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
 
     pub(crate) import_meta_glob_use: crate::lower::import_meta_glob::ImportMetaGlobUse,
     /// The `import.meta.require` callee that `maybe_rewrite_property_access` has just replaced with the `require` call
-    /// target. `e_call` takes it before it visits an argument, and puts it back unless the call is one to link.
+    /// target. `e_call` puts it back before it visits an argument, unless the call is one to link. It takes the
+    /// callee of a call to link after the arguments, which are constants and hold no other call.
     pub(crate) import_meta_require_callee: Option<Expr>,
     /// The file assigns `import.meta.require`, so a call of it may not be a call of Bun's function.
     pub(crate) import_meta_require_is_assigned: bool,
@@ -1655,16 +1656,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     self.source.range_of_string(arg.loc),
                     &path,
                 );
-                let flags =
-                    &mut self.import_records.items_mut()[import_record_index as usize].flags;
-                flags.set(
-                    bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS,
-                    handles_import_errors,
-                );
-                flags.set(
-                    bun_ast::ImportRecordFlags::WRITTEN_AS_IMPORT_META_REQUIRE,
-                    state.is_written_as_import_meta_require,
-                );
+                self.import_records.items_mut()[import_record_index as usize]
+                    .flags
+                    .set(
+                        bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS,
+                        handles_import_errors,
+                    );
                 self.import_records_for_current_part
                     .push(import_record_index);
                 if self.options.features.lists_loads && self.while_loading.functions_around == 0 {

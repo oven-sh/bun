@@ -2084,9 +2084,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             false
         };
 
-        // The callee as written, when this is a call of `import.meta.require` to link.
-        let mut import_meta_require_callee: Option<Expr> = None;
-
         {
             let old_ce = p.options.ignore_dce_annotations;
             // Restored manually below.
@@ -2105,16 +2102,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 || matches!(e_.target.data, Data::ERequireCallTarget)
                 || matches!(e_.target.data, Data::ERequireResolveCallTarget)
             {
-                import_meta_require_callee = p.import_meta_require_callee.take();
                 // The specifier as written decides, so that `--minify-syntax`, which inlines a `const`, links the
-                // same calls.
-                if let Some(written) = import_meta_require_callee
+                // same calls. A call to link keeps the callee in the parser: its argument holds no call to take it.
+                if let Some(written) = p.import_meta_require_callee
                     && (e_.args.len_u32() != 1
                         || e_.optional_chain.is_some()
                         || !is_written_as_constant_string(e_.args.slice()[0]))
                 {
+                    p.import_meta_require_callee = None;
                     e_.target = written;
-                    import_meta_require_callee = None;
                 } else {
                     p.options.ignore_dce_annotations = true;
                     p.should_fold_typescript_constant_expressions = true;
@@ -2192,13 +2188,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         }
 
         if matches!(e_.target.data, Data::ERequireCallTarget) {
-            // The fold does not join every pair of strings: `"./é" + ".json"` is still a sum here.
-            if let Some(written) = import_meta_require_callee
-                && !matches!(e_.args.slice()[0].data, Data::EString(..))
-            {
-                e_.target = written;
-                return;
-            }
+            let is_import_meta_require = match p.import_meta_require_callee.take() {
+                // The fold does not join every pair of strings: `"./é" + ".json"` is still a sum here.
+                Some(written) if !matches!(e_.args.slice()[0].data, Data::EString(..)) => {
+                    e_.target = written;
+                    return;
+                }
+                written => written.is_some(),
+            };
 
             e_.can_be_unwrapped_if_unused = E::CallUnwrap::Never;
 
@@ -2210,7 +2207,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 let state = TransposeState {
                     is_require_immediately_assigned_to_decl: used_as.is_initializer()
                         && matches!(first.data, Data::EString(..)),
-                    is_written_as_import_meta_require: import_meta_require_callee.is_some(),
                     loc: expr.loc,
                     ..Default::default()
                 };
@@ -2218,6 +2214,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     Data::EString(..) => {
                         // require(FOO) => require(FOO)
                         *e = p.transpose_require(first, &state);
+                        if is_import_meta_require && let Data::ERequireString(required) = e.data {
+                            let index = required.import_record_index as usize;
+                            let record = &mut p.import_records.items_mut()[index];
+                            if record.kind == js_ast::ImportKind::Require {
+                                record.flags.insert(
+                                    js_ast::ImportRecordFlags::WRITTEN_AS_IMPORT_META_REQUIRE,
+                                );
+                            }
+                        }
                         return;
                     }
                     Data::EIf(..) => {

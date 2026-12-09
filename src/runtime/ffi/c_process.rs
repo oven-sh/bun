@@ -193,7 +193,6 @@ mod os {
     use crate::ffi::ffi_body::Bun__FFI__replaceSignalFunction;
     use bun_core::ffi::zeroed;
     use core::ffi::c_char;
-    use core::mem::MaybeUninit;
     use core::sync::atomic::Ordering::Relaxed;
 
     unsafe extern "C" {
@@ -248,7 +247,7 @@ mod os {
         use bun_bundler::c::compiler::symbol_of_process;
         static LIBRARY: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
         let library_of = |address: *const c_void| {
-            let mut info = MaybeUninit::uninit();
+            let mut info = core::mem::MaybeUninit::uninit();
             // SAFETY: it fills `info` unless it returns zero.
             (unsafe { libc::dladdr(address, info.as_mut_ptr()) } != 0)
                 // SAFETY: as above.

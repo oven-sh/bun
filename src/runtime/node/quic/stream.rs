@@ -153,8 +153,6 @@ pub(crate) struct QuicStream {
     request_length: Cell<Option<u64>>,
     headers_sent: Cell<bool>,
     headers_refused: Cell<bool>,
-    /// The last header block was refused, and it was also the end of the stream.
-    end_refused: Cell<bool>,
     /// RFC 9218 (urgency, incremental).
     priority: Cell<(u8, bool)>,
     /// (nul-joined pairs or `None` if `header_block_bytes` refused them, pair count, eos, frameless).
@@ -207,7 +205,6 @@ impl QuicStream {
             request_length: Cell::new(None),
             headers_sent: Cell::new(false),
             headers_refused: Cell::new(false),
-            end_refused: Cell::new(false),
             priority: Cell::new(DEFAULT_PRIORITY),
             pending_headers: JsCell::new(Vec::new()),
             trailers_requested: Cell::new(false),
@@ -349,7 +346,6 @@ impl QuicStream {
         self.headers_refused.set(!accepted);
         if accepted {
             self.headers_sent.set(true);
-            self.end_refused.set(false);
         }
         accepted
     }
@@ -675,8 +671,7 @@ impl QuicStream {
 
     fn drain_outbound(&self) {
         let Some(s) = self.ls() else { return };
-        let follows_refused = self.headers_refused.get() && self.outbound.get().has_output();
-        if self.end_refused.take() || follows_refused {
+        if self.headers_refused.get() && self.outbound.get().has_output() {
             // Neither a body nor a FIN can follow a header block that was refused.
             self.fail_message(s);
             return;
@@ -1219,9 +1214,7 @@ impl QuicStream {
             }
             Ok(JSValue::js_boolean(true))
         } else {
-            let end_refused = eos && self.with_state(|s| s.fin_sent == 0 && s.write_ended == 0);
-            self.end_refused.set(end_refused);
-            if end_refused || self.outbound.get().has_output() {
+            if self.outbound.get().has_output() {
                 self.kick_write();
             }
             Ok(JSValue::js_boolean(false))

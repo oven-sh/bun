@@ -2584,35 +2584,6 @@ describe.each<[string, () => object]>([
     ).toEqual({ sent: false, status: "500", client: "closed", server: "closed" });
   });
 
-  test("a block that was also the end of the stream resets the stream", async () => {
-    expect(await roundTrip(stream => stream.sendHeaders(refused(), { terminal: true }))).toEqual(reset);
-  });
-
-  test("another sendHeaders() call and a body can still answer after such a block", async () => {
-    expect(
-      await roundTrip(stream => {
-        const sent = stream.sendHeaders(refused(), { terminal: true });
-        stream.sendHeaders({ ":status": "500" });
-        stream.writer.writeSync(encoder.encode("body"));
-        stream.writer.endSync();
-        return sent;
-      }),
-    ).toEqual({ sent: false, status: "500", client: "closed", server: "closed" });
-  });
-
-  test("such a block after the end of the response doesn't retract the response", async () => {
-    expect(
-      await roundTrip(stream => {
-        const sent = [
-          stream.sendHeaders({ ":status": "200" }, { terminal: true }),
-          stream.sendHeaders(refused(), { terminal: true }),
-        ];
-        stream.destroy();
-        return sent;
-      }),
-    ).toEqual({ sent: [true, false], status: "200", client: "closed", server: "closed" });
-  });
-
   test("a body written before sendHeaders() follows the header block", async () => {
     expect(
       await roundTrip(async stream => {

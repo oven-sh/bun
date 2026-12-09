@@ -102,11 +102,6 @@ enum Interest {
     TestedBinding(Sym),
     CalledBinding(Sym, ModuleRef),
     CalledOffNamespace(Sym, ModuleRef),
-    CalledOffLoaded {
-        function: Sym,
-        module: ModuleRef,
-        is_handed_on: bool,
-    },
     Evaluation(ModuleRef),
     Require {
         referrer: ModuleRef,
@@ -397,8 +392,6 @@ struct FileScan<'a, 's> {
     units_of_private_names: FxHashMap<PrivateNameId, u32>,
     units_of_references: RefCell<Vec<u32>>,
     references: ReferencesOfFile,
-    /// Modules that `import()` loads and whose objects go out of sight.
-    modules_handed_on: FxHashSet<ModuleRef>,
     has_compiled_components: bool,
 }
 
@@ -428,7 +421,6 @@ impl<'a, 's> FileScan<'a, 's> {
             units_of_private_names: FxHashMap::default(),
             units_of_references: RefCell::new(Vec::new()),
             references: ReferencesOfFile::default(),
-            modules_handed_on: FxHashSet::default(),
             has_compiled_components: parsed_source(input.files, file)
                 .is_some_and(|source| source.has_compiled_components),
         }
@@ -2013,7 +2005,6 @@ impl<'a, 's> FileScan<'a, 's> {
                             self.add_names_read(call, target, &names);
                             continue;
                         }
-                        self.modules_handed_on.insert(target);
                         if !self.input.makes_executable {
                             let mut interests = take(&mut self.units.interests[region]);
                             let is_read_by_names = self.add_names_read_from_awaited_import(
@@ -2764,17 +2755,6 @@ impl<'a, 's> Walk<'a, 's> {
                     evaluates_own_this(hir, function, jsx_takes_this)
                 }
             }
-    }
-
-    /// A bundle calls a function off `import * as names` as it calls any import: without the object.
-    fn is_called_with_namespace(&self, defined: Sym, can_read_this: bool) -> bool {
-        if self.input.calls_pass_namespaces {
-            return can_read_this;
-        }
-        let Sym { file, id } = defined;
-        let (hir, bound) = (self.input.files.hir(file), self.input.files.bound(file));
-        let function = bound.binding_initializer(hir, id).function(hir);
-        function.is_some_and(|function| self.reads_this(file, function))
     }
 
     fn can_read_this(&self, defined: Sym) -> bool {
@@ -3928,7 +3908,7 @@ impl Reacher<'_, '_, '_> {
     }
 
     fn call_off_namespace(&mut self, defined: Sym, accessed: ModuleRef, can_read_this: bool) {
-        if self.walk.is_called_with_namespace(defined, can_read_this) {
+        if can_read_this {
             self.found.functions_given_namespaces.push(defined);
             self.reach_every_export(accessed);
         }
@@ -3986,19 +3966,6 @@ impl Reacher<'_, '_, '_> {
                 self.reach_files_between(file, ExportedItem::Variable(defined));
                 let can_read_this = self.reach_binding(defined);
                 self.call_off_namespace(defined, accessed, can_read_this);
-            }
-            Interest::CalledOffLoaded {
-                function,
-                module,
-                is_handed_on,
-            } => {
-                let can_read_this = self.reach_binding(function);
-                if is_handed_on && can_read_this {
-                    self.found.functions_given_namespaces.push(function);
-                    self.reach_every_export(module);
-                } else {
-                    self.call_off_namespace(function, module, can_read_this);
-                }
             }
             Interest::Evaluation(module) => self.evaluate(module),
             Interest::Require { referrer, target } => {

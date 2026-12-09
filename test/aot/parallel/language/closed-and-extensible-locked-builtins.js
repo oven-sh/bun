@@ -1,4 +1,4 @@
-// Object.prototype is the one built-in object that a compiled program closes entirely: no key can be stored, and the object is not extensible. Below it stand objects under the usual lock: a member cannot be stored, a new ordinary name can, and the object stays extensible; an index can be stored on a constructor and on a namespace object, and not on a prototype. Last come built-ins that are not locked, a member that real packages replace, and a class of the program: this program stores to them, and every store holds as in plain Bun. language/function-prototype-is-locked, language/regexp-prototype-is-locked and language/string-prototype-keeps-its-members with its neighbors have the other locked objects.
+// Object.prototype is the one built-in object that a compiled program closes entirely: no key can be stored, and the object is not extensible. Below it stand objects under the usual lock: a member cannot be stored, a new ordinary name can, and the object stays extensible; an index can be stored on a constructor and on a namespace object, and not on a prototype. JSON has no member of its own left that an executable keeps fixed, so it is asked for a name that it inherits. Last come built-ins that are not locked, a member that real packages replace, a member that an option of the engine takes away, and a class of the program: this program stores to them, and every store holds as in plain Bun. language/function-prototype-is-locked, language/regexp-prototype-is-locked and language/string-prototype-keeps-its-members with its neighbors have the other locked objects.
 function store(object, key, value) {
   const had = Object.getOwnPropertyDescriptor(object, key);
   try { object[key] = value; } catch (e) { return e.name; }
@@ -28,7 +28,7 @@ row("Symbol", Symbol, "for");
 row("Array", Array, "from");
 row("Object", Object, "keys");
 row("Math", Math, "max");
-row("JSON", JSON, "rawJSON");
+row("JSON", JSON, "toString");
 row("Reflect", Reflect, "get");
 row("the prototype of all iterators", prototypeOf(prototypeOf([][Symbol.iterator]())), Symbol.iterator);
 row("the prototype of array iterators", prototypeOf([][Symbol.iterator]()), "next");
@@ -50,6 +50,7 @@ row("Intl", Intl, "getCanonicalLocales");
 row("a generator function's own prototype", generator.prototype, "next");
 row("a class of the program", Own.prototype, "method");
 console.log("JSON.parse, a member that packages replace: " + store(JSON, "parse", () => 1));
+console.log("JSON.rawJSON, a member that an option of the engine takes away: " + store(JSON, "rawJSON", () => 1));
 console.log("Date.prototype.toString, a member that packages replace: " + store(Date.prototype, "toString", () => 1));
 console.log("Date.prototype.next, a name that a package adds: " + store(Date.prototype, "next", () => 1));
 console.log("globalThis.Date: " + store(globalThis, "Date", function () {}));
@@ -69,7 +70,7 @@ Symbol: a new name stored, for TypeError, index 0 stored, extensible true
 Array: a new name stored, from TypeError, index 0 stored, extensible true
 Object: a new name stored, keys TypeError, index 0 stored, extensible true
 Math: a new name stored, max TypeError, index 0 stored, extensible true
-JSON: a new name stored, rawJSON TypeError, index 0 stored, extensible true
+JSON: a new name stored, toString TypeError, index 0 stored, extensible true
 Reflect: a new name stored, get TypeError, index 0 stored, extensible true
 the prototype of all iterators: a new name stored, Symbol(Symbol.iterator) TypeError, index 0 TypeError, extensible true
 the prototype of array iterators: a new name stored, next TypeError, index 0 TypeError, extensible true
@@ -90,6 +91,7 @@ Intl: a new name stored, getCanonicalLocales stored, index 0 stored, extensible 
 a generator function's own prototype: a new name stored, next stored, index 0 stored, extensible true
 a class of the program: a new name stored, method stored, index 0 stored, extensible true
 JSON.parse, a member that packages replace: stored
+JSON.rawJSON, a member that an option of the engine takes away: stored
 Date.prototype.toString, a member that packages replace: stored
 Date.prototype.next, a name that a package adds: stored
 globalThis.Date: stored

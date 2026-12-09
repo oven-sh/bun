@@ -385,13 +385,16 @@ pub(crate) fn copy_instead_of_linking(
     dest_name: &ZStr,
     with_node_modules: bool,
 ) -> InstallResult {
-    let mut dest_buf = bun_paths::path_buffer_pool::get();
-    // Otherwise the copy would contain itself.
-    let contains_dest = sys::get_fd_path(dest.fd(), &mut dest_buf).map_or(true, |real_dest| {
-        path::strip_prefix(&*real_dest, src).is_some()
-    });
+    let contains_dest = || -> sys::Result<bool> {
+        let mut src_buf = bun_paths::path_buffer_pool::get();
+        let mut dest_buf = bun_paths::path_buffer_pool::get();
+        let real_src = sys::get_fd_path(Dir::open(src)?.fd(), &mut src_buf)?;
+        let real_dest = sys::get_fd_path(dest.fd(), &mut dest_buf)?;
+        Ok(path::strip_prefix(&*real_dest, &*real_src).is_some())
+    };
     let mut skip_dirs: Vec<&OSPathSlice> = vec![bun_paths::os_path_literal!(".git")];
-    if contains_dest || !with_node_modules {
+    // If it is copied too, a copy inside `src` would contain itself.
+    if !with_node_modules || contains_dest().unwrap_or(true) {
         skip_dirs.push(bun_paths::os_path_literal!("node_modules"));
     }
     COPIED_INSTEAD_OF_LINKING.store(true, Ordering::Relaxed);

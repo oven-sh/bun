@@ -4132,6 +4132,27 @@ impl<'p, 's> Checker<'p, 's> {
         self.needs_stack_of_last_round.get() && self.task.was_discarded()
     }
 
+    /// True if every query is rejected until some frame has been popped. Then a comparison is too: it would expand generic
+    /// types that refer to each other without end, because it keeps neither their variances nor any result.
+    #[inline]
+    fn rejects_comparison(&mut self) -> bool {
+        self.work_trap != WORK_TRAP_DISARMED && self.rejects_comparison_slowly()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rejects_comparison_slowly(&mut self) -> bool {
+        let from = if self.waits_for_last_round() {
+            0
+        } else if self.unwind_to < self.stack.len() && self.unwind_work == self.work + 1 {
+            self.unwind_to
+        } else {
+            return false;
+        };
+        self.bailed_out_from(from);
+        true
+    }
+
     /// The slow path of the first test in `enter`. Returns false if `q` isn't rejected.
     ///
     /// After a rejection no query in flight is cacheable. Every later query about a part of the same

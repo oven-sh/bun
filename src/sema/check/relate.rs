@@ -4980,7 +4980,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.comparisons_of_deeply_nested_types += 1;
             return Ternary::MAYBE;
         }
-        if self.is_stack_low() {
+        if self.is_stack_low() || self.rejects_comparison() {
             r.overflow = true;
             return Ternary::FALSE;
         }

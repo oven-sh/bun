@@ -161,16 +161,18 @@ fn find_files_of_expected_names(
     let mut unexplained = names.clone();
     let mut found = Vec::new();
     for file in (0..files.modules.len() as u32).map(FileId) {
-        let module = files.module(file);
-        if module.is_lib || is_host_path(module.file_name()) || listed.contains(&file) {
+        if listed.contains(&file) {
             continue;
         }
+        let module = files.module(file);
         let text = read(file);
         let names_of_file = find_names(&names, &text);
         for name in &names_of_file {
             unexplained.remove(name);
         }
-        found.push((file, text.len() as u64, !names_of_file.is_empty()));
+        if !module.is_lib && !is_host_path(module.file_name()) {
+            found.push((file, text.len() as u64, !names_of_file.is_empty()));
+        }
     }
     // A type can put a name together out of pieces, so it may be out of any of them.
     let is_any = !unexplained.is_empty();

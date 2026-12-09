@@ -2126,7 +2126,8 @@ console.log(load());
     JSON.stringify(process.report.getReport(), null, 2);
   });
 
-  it("process.report lists TLS sockets whose handshake has to wait", async () => {
+  // The report has no list of handles on Windows.
+  it.skipIf(isWindows)("process.report lists TLS sockets whose handshake has to wait", async () => {
     const clients = [];
     let accepted = 0;
     const server = createTLSServer(tlsCert, socket => socket.on("error", () => {}));

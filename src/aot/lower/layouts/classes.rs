@@ -1,5 +1,7 @@
 use bun_sema::atom::{Atom, known, written_name};
-use bun_sema::bind::{Binding, BindingInitializer, Decl, FnOwner, Parent, PrivateNameId, SymbolId};
+use bun_sema::bind::{
+    Binding, BindingInitializer, ClassOwner, Decl, FnOwner, Parent, PrivateNameId, SymbolId,
+};
 use bun_sema::check::aot::{
     ClassDeclaration, ClassMember, ClassMemberSource, ClassParent, ClassRef, ClassShape,
     FunctionRef, MemberLookup, MemberName, ObjectMember, ObjectMemberKind, PositionTypes,
@@ -9,6 +11,7 @@ use bun_sema::hir::{
     self, BinOp, ClassId, ExprId, ExprKind, Flags, FnId, FnKind, MemberId, PropKey,
 };
 use bun_sema::program::{FileId, Sym};
+use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
@@ -60,10 +63,26 @@ impl FileLowering<'_, '_, '_, '_> {
         Binding::Symbol(self.bound.declared_symbol(Decl::Class(class)))
     }
 
+    pub(in crate::lower) fn find_key_shown_as_class_name(
+        &mut self,
+        class: ClassId,
+    ) -> Option<Atom> {
+        let ClassOwner::Expr(value) = self.bound.class_owner[class.idx()] else {
+            return None;
+        };
+        if self.has_standard_class_decorators(class) {
+            return None;
+        }
+        self.find_key_shown_as_name(value, self.class_binding(class))
+    }
+
     pub(in crate::lower) fn intern_class_name(&mut self, class: ClassId) -> StringId {
         let node = self.hir[class];
         if self.has_standard_class_decorators(class) {
             return self.intern_atom(node.name);
+        }
+        if let Some(key) = self.find_key_shown_as_class_name(class) {
+            return self.intern_atom(key);
         }
         let binding = self.class_binding(class);
         self.intern_function_name(binding, node.name)
@@ -150,7 +169,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 MemberName::Symbol(_) | MemberName::Private(_) => {}
             }
         }
-        accessor_keys.sort_unstable();
+        accessor_keys.sort_numbers();
         accessor_keys.dedup();
         let is_field =
             |entry: &&ClassMember| !entry.is_static && entry.kind == ObjectMemberKind::Field;
@@ -1075,7 +1094,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 added.push((first, property));
             }
         }
-        added.sort_unstable();
+        added.sort_numbers();
         added.into_iter().map(|(_, property)| property).collect()
     }
 

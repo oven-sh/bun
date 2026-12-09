@@ -10,6 +10,7 @@ use super::sink::held;
 use super::*;
 use crate::bind::{ClassOwner, Decl, FnOwner, MemberOwner};
 use crate::util::FxHashSet;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::rc::Rc;
 
@@ -1085,7 +1086,7 @@ impl Checker<'_, '_> {
             || (infos.iter()).any(|info| cx.local_index(self, info).is_some_and(|at| at.0 == file))
         {
             reported_here.extend(&local.nowhere);
-            reported_here.sort_unstable();
+            reported_here.sort_numbers();
         }
         for index in reported_here {
             let prop = &props[index as usize];
@@ -1183,7 +1184,7 @@ impl Checker<'_, '_> {
         let mut locals: SmallVec<[(FileId, Span<MemberId>); 2]> = (locals.iter().copied())
             .filter(|local| !local.1.is_empty())
             .collect();
-        locals.sort_unstable_by_key(|local| (local.0.0, local.1.start));
+        locals.sort_by_number(|local| (local.0.0, local.1.start));
         let mut found = LocalProperties {
             locals,
             declarations: Vec::with_capacity(props.len()),

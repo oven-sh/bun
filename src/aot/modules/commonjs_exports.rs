@@ -47,7 +47,7 @@ use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::module_format::ThisPositions;
 use bun_sema::program::{FileId, Sym};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 use smallvec::{SmallVec, smallvec};
 use std::cell::OnceCell;
 
@@ -2561,15 +2561,13 @@ impl Scan<'_, '_, '_> {
             self.collect_own_accesses(&stores_of_nothing);
         }
         let mut found = self.found;
-        found.erased.sort_unstable();
+        found.erased.sort_numbers();
         found.erased.dedup();
         let values = found.creations.iter().filter(|it| !it.is_enumerable);
         let getters = found.aliases.iter().filter(|it| !it.is_enumerable);
         let hidden = values.map(|it| it.name).chain(getters.map(|it| it.name));
         found.names_hidden_from_loops = hidden.collect();
-        found
-            .names_hidden_from_loops
-            .sort_unstable_by_key(|name| name.0);
+        found.names_hidden_from_loops.sort_by_number(|name| name.0);
         found.names_hidden_from_loops.dedup();
         if !found.has_names {
             found.creations = Vec::new();
@@ -3478,7 +3476,7 @@ impl CommonJsExports {
         let statements = &mut exports.statements_of_inner_modules;
         statements.shared_sort_unstable_by_key(|entry| entry.0);
         exports.modules = modules;
-        exports.exported_bindings.sort_unstable();
+        exports.exported_bindings.sort_numbers();
         exports.exported_bindings.dedup();
         for module in looked_at {
             exports.look_at(module);
@@ -3533,7 +3531,7 @@ impl CommonJsExports {
             let holder = getter.holder.map(|id| (Sym { file, id }, number as u32));
             self.holders_in_getters.extend(holder);
         }
-        self.exported_bindings.sort_unstable();
+        self.exported_bindings.sort_numbers();
         self.exported_bindings.dedup();
         self.holders_in_getters.shared_sort_unstable();
         self.holders_in_getters.dedup();

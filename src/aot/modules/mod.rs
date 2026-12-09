@@ -53,7 +53,7 @@ pub use graph::ModuleGraph;
 pub use instances::InstanceLayout;
 pub use interop::{ImportPhase, Interop, ModuleKind, RequireResult, SyntheticExportRule};
 pub(crate) use known_members::{KnownMemberValues, KnownObjects, Validity, is_enum};
-pub(crate) use names_of_import_calls::{calls_promise_all, find_method_of_promise};
+pub(crate) use names_of_import_calls::{find_function_of_promise, find_method_of_promise};
 pub use plan::{Member, ModuleRef, Shape, Site, View};
 pub use reexport_paths::{PathStep, ReexportPath};
 pub use referents::{Library, LinkedProject, find_name_stored_as_module_exports};

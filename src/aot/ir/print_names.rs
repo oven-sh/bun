@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests;
 
+use bun_sort::SharedSort;
 use std::fmt::{Display, Write};
 
 use bun_sema::atom::number_to_string;
@@ -255,7 +256,7 @@ impl Printer<'_> {
             .iter()
             .all(|literal| literal.index() < strings.len())
         {
-            literals.sort_unstable_by_key(|&literal| strings.get(literal));
+            literals.shared_sort_by_key(|&literal| strings.get(literal));
         }
         for literal in literals {
             self.begin_type_part(separator);

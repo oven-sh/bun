@@ -2,6 +2,7 @@ use bun_core::strings;
 use bun_sema::bind::{Binding, CommonJsVariable, Decl, Parent, SymbolId};
 use bun_sema::hir::{BinOp, CallId, ExprId, ExprKind, UnOp};
 use bun_sema::util::FxHashSet;
+use bun_sort::SortByNumber;
 
 use super::variables::directory_of_source;
 use crate::builtins::table::Platforms;
@@ -16,6 +17,7 @@ pub(in crate::lower) struct PathComparison {
     equality: ExprId,
     path: ExprId,
 }
+bun_sort::number_key! { PathComparison: (ExprId, ExprId), |it| (it.equality, it.path); }
 
 enum UseOfPath {
     Compared(PathComparison),
@@ -70,7 +72,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 Some(UseOfPath::Part(_) | UseOfPath::Kept(_)) | None => {}
             }
         }
-        comparisons.sort_unstable();
+        comparisons.sort_numbers();
         comparisons.dedup();
         comparisons
     }
@@ -89,7 +91,7 @@ impl FileLowering<'_, '_, '_, '_> {
             Binding::Arguments(_) | Binding::CommonJs(_) | Binding::Free => None,
         });
         let mut uses: Vec<_> = uses.collect();
-        uses.sort_unstable();
+        uses.sort_numbers();
         uses
     }
 

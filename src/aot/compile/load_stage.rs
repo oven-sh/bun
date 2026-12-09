@@ -906,7 +906,7 @@ impl<'a> Build<'a> {
                 refused.push((file, sentence));
             }
         }
-        refused.sort_unstable();
+        refused.shared_sort();
         refused.dedup_by_key(|it| it.0);
         self.refused_guessed_files = refused;
     }

@@ -29,8 +29,9 @@
 #include <wtf/text/StringView.h>
 #include <wtf/text/WTFString.h>
 
+#include "bun_malloc.h"
+
 #if ENABLE(AOT) && OS(LINUX)
-#include <mimalloc.h>
 #include <unistd.h>
 #endif
 
@@ -159,9 +160,6 @@ extern "C" void Bun__AOT__takePagesForTablesOfFirstThread()
     }
     JSC::AOT::adoptPagesForNewThread(result.pages);
 }
-
-extern "C" bool mi_on_thread_idle_start(void) noexcept;
-extern "C" void mi_on_thread_idle_end(void) noexcept;
 
 // mimalloc starts the thread that gives freed memory back when a second thread comes or a thread first parks. A compiled program may do neither for as long as it runs.
 extern "C" void Bun__didFinishFirstCollectionOfCompiledProgram()

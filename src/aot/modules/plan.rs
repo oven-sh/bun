@@ -32,7 +32,7 @@ use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::program::{FileId, Files, Sym};
 use bun_sema::resolve::ExternalKind;
 use bun_sema::util::{FxHashMap, FxHashSet};
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 use core::ops::Range;
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -199,7 +199,7 @@ fn find_ways(
         let leads_to_ring = is_ring || imported().any(|it| ways[it.idx()].leads_to_ring);
         for &file in ring {
             let mut distinct = by_importer[file].clone();
-            distinct.sort_unstable();
+            distinct.sort_numbers();
             distinct.dedup();
             let way = &mut ways[file];
             way.targets_below = below;
@@ -722,6 +722,7 @@ pub(super) struct Plan {
     may_be_reevaluated: Vec<bool>,
     has_es_module_that_runs_again: Vec<bool>,
     replaced_variables: Vec<Sym>,
+    functions_given_namespaces: Option<Vec<Sym>>,
     makers_of_imported_requires: Vec<FileId>,
     erased_statements: Vec<(FileId, StmtId)>,
     pub named_members: FxHashMap<(ModuleRef, Atom), NamedMember<ImportBinding>>,
@@ -737,7 +738,7 @@ pub(super) struct Plan {
 
 impl Plan {
     pub(super) fn new(order: OrderParts, mut erased_statements: Vec<(FileId, StmtId)>) -> Plan {
-        erased_statements.sort_unstable();
+        erased_statements.sort_numbers();
         let inner_modules = order.numbers.inner_modules().iter();
         Plan {
             inner_callbacks: inner_modules.map(|inner| inner.1).collect(),
@@ -783,6 +784,7 @@ impl Plan {
             may_be_reevaluated: vec![false; order.numbers.len()],
             has_es_module_that_runs_again: vec![false; order.numbers.len()],
             replaced_variables: Vec::new(),
+            functions_given_namespaces: None,
             makers_of_imported_requires: Vec::new(),
             order,
             erased_statements,
@@ -926,13 +928,13 @@ impl Plan {
     }
 
     pub(super) fn set_replaced_variables(&mut self, mut variables: Vec<Sym>) {
-        variables.sort_unstable();
+        variables.sort_numbers();
         variables.dedup();
         self.replaced_variables = variables;
     }
 
     pub(super) fn set_makers_of_imported_requires(&mut self, mut makers: Vec<FileId>) {
-        makers.sort_unstable();
+        makers.sort_numbers();
         makers.dedup();
         self.makers_of_imported_requires = makers;
     }
@@ -1790,6 +1792,16 @@ impl ModuleGraph {
         self.plan.computed_names_ask_loader_functions
     }
 
+    /// The functions, sorted, that get the object of their module where they are called off it. No others do.
+    pub fn set_functions_given_namespaces(&mut self, functions: Vec<Sym>) {
+        self.plan.functions_given_namespaces = Some(functions);
+    }
+
+    pub fn is_given_namespace(&self, function: Sym) -> bool {
+        let given = self.plan.functions_given_namespaces.as_ref();
+        given.is_none_or(|given| given.binary_search(&function).is_ok())
+    }
+
     pub fn set_computed_names_ask_loader_functions(&mut self) {
         self.plan.computed_names_ask_loader_functions = true;
     }
@@ -1941,7 +1953,7 @@ impl ModuleGraph {
 
     pub fn find_check_of_copy_that_nothing_stores(&self) -> Option<(FileId, ModuleRef)> {
         let mut roots: Vec<FileId> = self.plan.final_checks.keys().copied().collect();
-        roots.sort_unstable();
+        roots.sort_numbers();
         roots.retain(|&root| !self.is_loaded_by_loader(ModuleRef::File(root)));
         roots.into_iter().find_map(|root| {
             let requests = self.requests_of(ModuleRef::File(root)).iter();
@@ -2118,7 +2130,7 @@ impl ModuleGraph {
         };
         let mut prefixes: Vec<Prefix> = collect_from_each(roots, in_parallel, &follow);
         let mut walks: Vec<(FileId, bool)> = prefixes.iter().filter_map(Prefix::walk).collect();
-        walks.sort_unstable();
+        walks.sort_numbers();
         walks.dedup();
         let parts: Vec<&[(FileId, bool)]> = walks
             .chunks(walks.len().div_ceil(MOST_PARTS).max(16))

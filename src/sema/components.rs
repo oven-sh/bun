@@ -5,7 +5,7 @@
 
 use crate::program::FileId;
 use crate::session::Arena;
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 
 pub struct Component<'s> {
     /// In program order.
@@ -58,7 +58,7 @@ impl<'s> Components<'s> {
             let imports = imports(file).into_iter();
             let nodes = imports.filter_map(|imported| node_of.get(imported.idx()).copied());
             let mut edges: Vec<u32> = nodes.filter(|&node| node != u32::MAX).collect();
-            edges.sort_unstable();
+            edges.sort_numbers();
             edges.dedup();
             edges
         };
@@ -175,7 +175,7 @@ pub fn strongly_connected_components_of<'e>(
                     nodes[member].is_on_stack = false;
                     component_of[member] = components.len() as u32;
                 }
-                component.sort_unstable();
+                component.sort_numbers();
                 components.push(component);
             }
         }

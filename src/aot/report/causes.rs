@@ -1981,9 +1981,8 @@ fn other_slow_lines(cause: &Cause, positions: &mut Positions<'_>) -> Vec<Positio
         .collect();
     places.shared_sort_unstable();
     let shown = [cause.position, cause.worst().position()].into_iter();
-    let mut seen: BTreeSet<_> = (shown.flatten())
-        .map(|position| line_of(position, positions))
-        .collect();
+    let mut seen = BTreeSet::new();
+    seen.extend((shown.flatten()).map(|position| line_of(position, positions)));
     let mut named = Vec::new();
     for (_, position) in places {
         let is_new = seen.insert(line_of(position, positions));
@@ -1996,7 +1995,8 @@ fn other_slow_lines(cause: &Cause, positions: &mut Positions<'_>) -> Vec<Positio
 
 fn similar_lines(cause: &Cause, positions: &mut Positions<'_>) -> Vec<Position> {
     let shown = cause.position.map(|it| line_of(it, positions));
-    let mut seen: BTreeSet<_> = shown.into_iter().collect();
+    let mut seen = BTreeSet::new();
+    seen.extend(shown);
     let places = cause.similar_places.iter().copied();
     places
         .filter(|&it| seen.insert(line_of(it, positions)))
@@ -2122,7 +2122,8 @@ fn json_entry(
     json.string("why", why.as_bytes());
     for (key, places) in [("uses", &cause.uses), ("similar", &cause.similar_places)] {
         let own = position.map(|it| positions.locator.shown(it));
-        let mut seen: BTreeSet<_> = own.into_iter().collect();
+        let mut seen = BTreeSet::new();
+        seen.extend(own);
         let places = places.iter().map(|&it| positions.locator.shown(it));
         let places: Vec<_> = places.filter(|&it| seen.insert(it)).collect();
         let show = |&position| text_of_position(positions.resolve(position).as_ref());

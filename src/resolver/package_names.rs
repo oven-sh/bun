@@ -1,5 +1,6 @@
 //! What a build asks so that an executable finds its entry points by the names of their packages.
 
+use bun_sort::SharedSort;
 use core::ops::DerefMut;
 
 use bun_ast::{ImportKind, Log};
@@ -115,7 +116,7 @@ fn list_places<'a>(folders: &[BuildPaths<'a>]) -> Vec<BuildPaths<'a>> {
         .flat_map(with_folders_above)
         .collect();
     places.retain(|place| last_component(place.source_path) != NODE_MODULES);
-    places.sort_unstable();
+    places.shared_sort();
     places.dedup();
     places
 }
@@ -160,7 +161,7 @@ pub fn add_written_names(
             is_hidden_from_import: false,
         });
     }
-    names.sort_by(|a, b| a.public_path.cmp(&b.public_path));
+    names.shared_sort_by(|a, b| a.public_path.cmp(&b.public_path));
     names.dedup_by(|later, earlier| later.public_path == earlier.public_path);
     names
 }
@@ -188,7 +189,7 @@ fn list_other_names(base: &[u8]) -> Vec<Vec<u8>> {
 /// `names` and `hidden`, each name once.
 pub fn add_hidden_names(mut names: Vec<PackageName>, hidden: Vec<PackageName>) -> Vec<PackageName> {
     names.extend(hidden);
-    names.sort_by(|a, b| a.public_path.cmp(&b.public_path));
+    names.shared_sort_by(|a, b| a.public_path.cmp(&b.public_path));
     names.dedup_by(|later, earlier| {
         let is_same = later.public_path == earlier.public_path;
         earlier.is_hidden_from_require |= is_same && later.is_hidden_from_require;
@@ -230,12 +231,12 @@ impl Resolver<'_> {
             .iter()
             .map(|file| (file.source_path, file.public_path))
             .collect();
-        public_paths.sort_unstable_by(|a, b| compare_source_paths(a.0, b.0));
+        public_paths.shared_sort_by(|a, b| compare_source_paths(a.0, b.0));
         let mut packages: Vec<Vec<u8>> = files
             .iter()
             .filter_map(|file| find_name_of_package(file.source_path))
             .collect();
-        packages.sort_unstable();
+        packages.shared_sort();
         packages.dedup();
         // The build may spell the root directory with forward slashes, and `parent()` goes by those of the host.
         let folder = bun_paths::to_native(root.source_path);
@@ -320,7 +321,7 @@ impl Resolver<'_> {
             }
             own_folder = parent(place);
         }
-        names.sort_by(|a, b| a.path.cmp(&b.path));
+        names.shared_sort_by(|a, b| a.path.cmp(&b.path));
         names.dedup_by(|later, earlier| later.path == earlier.path);
         names
     }
@@ -338,7 +339,7 @@ impl Resolver<'_> {
         let mut names: Vec<Vec<u8>> = entries.map_or_else(Vec::new, |entries| {
             entries.data.keys().map(|name| name.to_vec()).collect()
         });
-        names.sort_unstable();
+        names.shared_sort();
         names
     }
 
@@ -370,7 +371,7 @@ impl Resolver<'_> {
             .filter_map(|it| find_name_of_package(&[it.source_path, separator, b"."].concat()))
             .map(|name| (name.to_ascii_lowercase(), name))
             .collect();
-        compiled.sort_unstable();
+        compiled.shared_sort();
         compiled.dedup();
         let _unread_log = self.log.set_for_scope(Log::default());
         let mut this = self.preferring_main_field();
@@ -407,7 +408,7 @@ impl Resolver<'_> {
                     .take_while(|(lower, _)| lower.starts_with(&start_of_names))
                     .map(|(_, written)| &written[..scope.len()])
                     .collect();
-                scopes_as_written.sort_unstable();
+                scopes_as_written.shared_sort();
                 scopes_as_written.dedup();
                 for written in scopes_as_written {
                     let inside = this.list_names_in(&Path::from_parts(&[&node_modules, written]));
@@ -471,13 +472,13 @@ impl Resolver<'_> {
         entry_points: &[BuildPaths<'_>],
     ) -> Vec<PackageName> {
         let mut compiled: Vec<&[u8]> = files.iter().map(|file| file.source_path).collect();
-        compiled.sort_unstable_by(|a, b| compare_source_paths(a, b));
+        compiled.shared_sort_by(|a, b| compare_source_paths(a, b));
         let without_extension = |path: &'_ [u8]| path.len() - bun_paths::extension(path).len();
         let mut stems_of_entry_points: Vec<&[u8]> = entry_points
             .iter()
             .map(|it| &it.source_path[..without_extension(it.source_path)])
             .collect();
-        stems_of_entry_points.sort_unstable_by(|a, b| compare_source_paths(a, b));
+        stems_of_entry_points.shared_sort_by(|a, b| compare_source_paths(a, b));
         let mut asked: Vec<(BuildPaths<'_>, Vec<u8>, bool)> = Vec::new();
         for file in files {
             let (Some(source_path), Some(public_path)) =
@@ -501,7 +502,7 @@ impl Resolver<'_> {
             }
             asked.extend(names.into_iter().map(|name| (folder, name, false)));
         }
-        asked.sort_unstable();
+        asked.shared_sort();
         asked.dedup();
         let separator = &[bun_paths::SEP][..];
         let generation = self.generation;
@@ -684,7 +685,7 @@ impl Resolver<'_> {
         let mut packages: Vec<Vec<u8>> = files
             .filter_map(|file| find_name_of_package(file.source_path))
             .collect();
-        packages.sort_unstable();
+        packages.shared_sort();
         packages.dedup();
         let places = list_places(folders);
 
@@ -704,7 +705,7 @@ impl Resolver<'_> {
             })
             .flat_map(with_folders_above)
             .collect();
-        folders_of_entry_points.sort_unstable();
+        folders_of_entry_points.shared_sort();
         folders_of_entry_points.dedup();
         for place in &folders_of_entry_points {
             let names_main_file = this
@@ -764,7 +765,7 @@ impl Resolver<'_> {
                     subpaths.extend(exports.subpaths_by_pattern(&path));
                     subpaths.push(path);
                 }
-                subpaths.sort_unstable();
+                subpaths.shared_sort();
                 subpaths.dedup();
             }
             for subpath in &subpaths {
@@ -803,7 +804,7 @@ impl Resolver<'_> {
                 }
             }
         }
-        names.sort_by(|a, b| a.public_path.cmp(&b.public_path));
+        names.shared_sort_by(|a, b| a.public_path.cmp(&b.public_path));
         names.dedup_by(|later, earlier| later.public_path == earlier.public_path);
         names
     }

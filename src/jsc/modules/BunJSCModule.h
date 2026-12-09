@@ -51,9 +51,7 @@
 #include "ZigSourceProvider.h"
 #include "StrongRootBlock.h"
 #include "BunClientData.h"
-#include "mimalloc.h"
-extern "C" char* mi_stats_get_json(size_t, char*);
-extern "C" char* mi_heap_dump_json(bool include_blocks, bool hash_addresses);
+#include "bun_malloc.h"
 
 #if OS(DARWIN)
 #if ASSERT_ENABLED
@@ -384,7 +382,7 @@ JSC_DEFINE_HOST_FUNCTION(functionMemoryUsageStatistics,
     using MimallocString = std::unique_ptr<char, decltype([](char* string) { mi_free(string); })>;
     auto scope = DECLARE_THROW_SCOPE(vm);
     mi_collect(false);
-    if (MimallocString json { mi_stats_get_json(0, nullptr) }) {
+    if (MimallocString json { mi_stats_json() }) {
         JSValue parsed = JSONParse(globalObject, String::fromUTF8(json.get()));
         RETURN_IF_EXCEPTION(scope, {});
         object->putDirect(vm, Identifier::fromString(vm, "mimalloc"_s),
@@ -856,7 +854,7 @@ JSC_DEFINE_HOST_FUNCTION(functionSerialize,
     (JSGlobalObject * lexicalGlobalObject,
         CallFrame* callFrame))
 {
-    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(StructuredClone, functionSerialize);
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(ExternalSerializedValues, functionSerialize);
     auto* globalObject = uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject);
     auto& vm = JSC::getVM(globalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
@@ -907,7 +905,8 @@ JSC_DEFINE_HOST_FUNCTION(functionSerialize,
 }
 JSC_DEFINE_HOST_FUNCTION(functionDeserialize, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(StructuredClone, functionDeserialize);
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(ExternalSerializedValues, functionDeserialize);
+    BUN_BEGIN_REMOVABLE_ENTRY_POINT(StructuredClone, Abort, JSC::EncodedJSValue)
     auto& vm = JSC::getVM(globalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     JSValue value = callFrame->argument(0);
@@ -926,6 +925,7 @@ JSC_DEFINE_HOST_FUNCTION(functionDeserialize, (JSGlobalObject * globalObject, Ca
 
     RETURN_IF_EXCEPTION(throwScope, {});
     RELEASE_AND_RETURN(throwScope, JSValue::encode(result));
+    BUN_END_REMOVABLE_ENTRY_POINT
 }
 
 extern "C" JSC::EncodedJSValue ByteRangeMapping__findExecutedLines(
@@ -935,6 +935,7 @@ JSC_DEFINE_HOST_FUNCTION(functionCodeCoverageForFile,
     (JSGlobalObject * globalObject,
         CallFrame* callFrame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(CodeCoverage, functionCodeCoverageForFile);
     VM& vm = globalObject->vm();
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 

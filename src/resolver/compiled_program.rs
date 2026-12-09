@@ -1,3 +1,4 @@
+use bun_sort::SharedSort;
 use core::cell::RefCell;
 use core::cmp::Ordering;
 use std::borrow::Cow;
@@ -568,7 +569,7 @@ pub fn encode_files_for_file_system_alone(mut paths: Vec<PathForFileSystemAlone>
     if paths.is_empty() {
         return Vec::new();
     }
-    paths.sort_unstable();
+    paths.shared_sort();
     paths.dedup_by(|later, earlier| later.path_below_root == earlier.path_below_root);
     let mut records = (paths.len() as u32).to_le_bytes().to_vec();
     let mut start = 0u32;

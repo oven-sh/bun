@@ -1,6 +1,7 @@
 import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, tempDir, tls } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, isWindows, tempDir, tls } from "harness";
+import { linkSync, statSync, symlinkSync } from "node:fs";
 
 describe("heapStats() mimalloc integration", () => {
   test("mimalloc aggregate stats are present", () => {
@@ -499,3 +500,100 @@ test.concurrent.skipIf(isASAN || isDebug || !(isLinux || isMacOS))(
     expect(exitCode).toBe(0);
   },
 );
+
+// Not ASAN: an ArrayBuffer is not from this allocator there. `transfer(0)` frees one at once.
+describe.concurrent.skipIf(isASAN)("the native allocator", () => {
+  test("is not steered by what is written to a freed block", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        import { ptr, toArrayBuffer } from "bun:ffi";
+        const allocate = () => Array.from({ length: 64 }, () => new ArrayBuffer(7000));
+        const first = allocate();
+        for (const buffer of first.filter((_, index) => index % 2 && index < 60)) {
+          const dangling = new Uint8Array(toArrayBuffer(ptr(buffer), 0, buffer.byteLength));
+          buffer.transfer(0);
+          dangling.fill(0x41);
+        }
+        const live = [...first.filter(buffer => !buffer.detached), ...allocate()];
+        console.log(new Set(live.map(buffer => ptr(buffer))).size, live.some(buffer => new Uint8Array(buffer).includes(0x41)));
+        `,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("98 false\n");
+    expect(exitCode).toBe(0);
+  });
+
+  // A system call fails where a load would end the process.
+  test.skipIf(!isLinux)("puts a guard page after a sampled block, and over it once it is freed", async () => {
+    using dir = tempDir("guarded-block", {});
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        import { ptr, toArrayBuffer } from "bun:ffi";
+        import { openSync, writeSync } from "node:fs";
+        const fd = openSync("out", "w");
+        const buffer = new ArrayBuffer(77_000);
+        const view = new Uint8Array(toArrayBuffer(ptr(buffer), 0, 78_000));
+        const read = offset => {
+          try {
+            return writeSync(fd, view, offset, 1);
+          } catch (error) {
+            return error.code;
+          }
+        };
+        const last = read(76_999), after = read(77_032);
+        buffer.transfer(0);
+        console.log(JSON.stringify({ last, after, freed: read(0) }));
+        `,
+      ],
+      cwd: String(dir),
+      env: { ...bunEnv, MIMALLOC_GUARDED_SAMPLE_RATE: "1", MIMALLOC_GUARDED_MIN: "77000" },
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(JSON.parse(stdout)).toEqual({ last: 1, after: "EFAULT", freed: "EFAULT" });
+    expect(exitCode).toBe(0);
+  });
+
+  test.skipIf(isWindows)("writes a heap profile for its owner alone, and not through a link", async () => {
+    using dir = tempDir("native-heap-profile", { other: "intact" });
+    symlinkSync("other", `${dir}/native.0001.heap`);
+    linkSync(`${dir}/other`, `${dir}/native.0002.heap`);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", `console.log(Array.from({ length: 9 }, () => new ArrayBuffer(32 << 20)).length)`],
+      cwd: String(dir),
+      env: { ...bunEnv, MIMALLOC_PROFILE: "native", MIMALLOC_PROFILE_ALLOC_INTERVAL: "64MiB" },
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("9\n");
+    expect(await Bun.file(`${dir}/other`).text()).toBe("intact");
+    expect(statSync(`${dir}/native.0002.heap`).mode & 0o777).toBe(0o600);
+    expect(exitCode).toBe(0);
+  });
+
+  test("writes a heap profile with the live blocks", async () => {
+    using dir = tempDir("native-heap-profile", {});
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", `console.log(Array.from({ length: 9 }, () => new ArrayBuffer(32 << 20)).length)`],
+      cwd: String(dir),
+      env: { ...bunEnv, MIMALLOC_PROFILE: "native", MIMALLOC_PROFILE_ALLOC_INTERVAL: "256MiB" },
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("9\n");
+    const profile = await Bun.file(`${dir}/native.0001.heap`).text();
+    expect(profile).toStartWith("heap profile: ");
+    const liveBytes = [...profile.matchAll(/^\d+: (\d+) \[.*\] @ 0x/gm)].map(site => Number(site[1]));
+    expect(liveBytes.reduce((sum, bytes) => sum + bytes, 0)).toBeGreaterThanOrEqual(128 << 20);
+    expect(exitCode).toBe(0);
+  });
+});

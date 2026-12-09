@@ -14,7 +14,7 @@ use crate::bin_real as bin;
 use crate::lockfile::tree;
 use crate::package_install;
 use crate::package_installer::{
-    DeferredLinks, NodeModulesFolder, PackageInstaller, TreeContext, copy_workspaces,
+    DeferredLinks, NodeModulesFolder, PackageInstaller, TreeContext, copy_folders_again,
 };
 use crate::package_manager::{self, WorkspaceFilter};
 use crate::package_manager_real::run_tasks::{Caller, run_tasks};
@@ -354,6 +354,7 @@ pub(crate) fn install_hoisted_packages(
                 skip_delete,
                 workspaces_seen: Vec::new(),
                 refreshes_copy: false,
+                copied_from: None,
                 summary: &mut summary,
                 successfully_installed: Bitset::init_empty(pkg_len)?,
                 tree_ids_to_trees_the_id_depends_on,
@@ -488,7 +489,7 @@ pub(crate) fn install_hoisted_packages(
 
             this.sleep();
         }
-        let failed = copy_workspaces(&installer.summary.copied_workspaces);
+        let failed = copy_folders_again(&installer.summary.copied_folders);
         installer.summary.fail += failed;
         installer.link_bins_after_scripts();
         // Bin linking reads `successfully_installed`, so move it into the summary only afterwards.

@@ -79,7 +79,7 @@ pub struct Summary {
 
     pub(crate) offline_misses: OfflineMisses,
 
-    pub(crate) copied_workspaces: Vec<crate::package_installer::CopiedWorkspace>,
+    pub(crate) copied_folders: Vec<crate::package_installer::CopiedFolder>,
 }
 
 /// Only used with `--offline`. Has one entry per folder. `report_offline_misses` decides which ones
@@ -374,6 +374,20 @@ pub(crate) static COPIED_INSTEAD_OF_LINKING: AtomicBool = AtomicBool::new(false)
 
 pub(crate) fn copies_instead_of_linking() -> bool {
     FILE_SYSTEM_WITHOUT_LINKS.get().is_some()
+}
+
+/// In the folder of a package that was copied instead of linked, once all of it was.
+const COPY_MARKER: &[u8] = b".bun-copy";
+
+pub(crate) fn is_copy(folder: &[u8]) -> bool {
+    path::Path::from_parts(&[folder, COPY_MARKER])
+        .check_len()
+        .is_ok_and(|marker| sys::exists_z(&marker))
+}
+
+pub(crate) fn mark_as_copy(dir: &Dir, folder: &[u8]) {
+    let marker = path::Path::from_parts(&[folder, COPY_MARKER]);
+    let _ = sys::File::openat(dir.fd(), &marker, sys::O::WRONLY | sys::O::CREAT, 0o644);
 }
 
 /// Copies the folder at the absolute path `src` to `dest_name` in `dest`, whose path is
@@ -1810,7 +1824,7 @@ impl<'a> PackageInstall<'a> {
         &mut self,
         skip_delete: bool,
         destination_dir: &Dir,
-        resolution_tag: resolution::Tag,
+        with_node_modules: bool,
         total_tasks: &Cell<u32>,
     ) -> InstallResult {
         // If this fails, we don't care.
@@ -1818,8 +1832,6 @@ impl<'a> PackageInstall<'a> {
         if !skip_delete && self.destination_dir_subpath.as_bytes() != b"." {
             self.uninstall_before_install(destination_dir, total_tasks);
         }
-        // See `package_installer::copy_workspaces`.
-        let with_node_modules = resolution_tag != resolution::Tag::Workspace;
         self.link_into(destination_dir, with_node_modules)
     }
 
@@ -2181,7 +2193,12 @@ impl PackageFiles<'_> {
         // A folder is hardlinked instead of cloned, so that edits to it show up in the copy. It
         // also may not be on the same file system as the cache.
         let is_folder = resolution_tag == resolution::Tag::Folder;
-        let skip_dirs: &[&OSPathSlice] = if is_folder {
+        let skip_dirs: &[&OSPathSlice] = if is_folder && copies_instead_of_linking() {
+            &[
+                bun_paths::os_path_literal!("node_modules"),
+                bun_paths::os_path_literal!(".git"),
+            ]
+        } else if is_folder {
             &[bun_paths::os_path_literal!("node_modules")]
         } else {
             &[]

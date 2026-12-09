@@ -1036,9 +1036,12 @@ pub fn install_with_manager(
     }
 
     if runs_root_scripts {
+        let has_root_scripts = manager.root_lifecycle_scripts.is_some();
         run_root_lifecycle_scripts(manager, log_level)?;
-        install_summary.fail +=
-            crate::package_installer::copy_workspaces(&install_summary.copied_workspaces);
+        if has_root_scripts {
+            install_summary.fail +=
+                crate::package_installer::copy_folders_again(&install_summary.copied_folders);
+        }
     }
 
     if log_level != Options::LogLevel::Silent {

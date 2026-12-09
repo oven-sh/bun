@@ -2289,6 +2289,15 @@ pub fn check_provided_then<R>(
     provided: host::Provided,
     then: impl FnOnce(Report) -> R,
 ) -> R {
+    let (mut then, mut result) = (Some(then), None);
+    check_provided(request, provided, &mut |report| {
+        result = then.take().map(|then| then(report));
+    });
+    result.expect("`check_provided` calls `then`")
+}
+
+/// `check_provided_then`. Calls `then` once.
+fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn FnMut(Report)) {
     // It's somebody else's if `bun lint` or `bun fmt` already created a pool.
     let pool = PoolOfChecks::get();
     let threads = match request.threads {
@@ -2337,7 +2346,7 @@ pub fn check_provided_then<R>(
     // Work outside a parallel region runs on this thread.
     let lent = disk.caches.lend();
     let report = check_request(&disk, request);
-    let then = |mut report: Report| {
+    let mut then = |mut report: Report| {
         report.is_case_sensitive = disk.is_case_sensitive();
         report.is_quiet = tristate(request.compiler_options, b"quiet") == Some(true);
         report.not_installed =
@@ -2346,7 +2355,7 @@ pub fn check_provided_then<R>(
     };
     if disk.ends_the_process {
         let mut sessions = std::mem::take(&mut *disk.to_drop_before_the_process_ends.lock());
-        let (mut then, mut result) = (Some((then, report)), None);
+        let mut report = Some(report);
         // The system unmaps a small program faster than threads wake up to free it.
         let size: usize = sessions.iter().map(Session::allocated_bytes).sum();
         if size < 64 << 20 && !bun_core::feature_flags::HELP_CATCH_MEMORY_ISSUES {
@@ -2355,17 +2364,17 @@ pub fn check_provided_then<R>(
         Session::drop_before_the_process_ends(sessions, |count, work| {
             let threads = disk.threads().min(16);
             for_each_parallel_while(&disk.caches, threads, count, 1, work, &mut || {
-                result = then.take().map(|(then, report)| then(report));
+                report.take().into_iter().for_each(&mut then);
             });
         });
-        let result = result.expect("`parallel_while` calls `meanwhile`");
+        assert!(report.is_none(), "`parallel_while` calls `meanwhile`");
         if !bun_core::feature_flags::HELP_CATCH_MEMORY_ISSUES {
             let _not_dropped = std::mem::ManuallyDrop::new(lent);
             let _not_dropped = std::mem::ManuallyDrop::new(disk);
         }
-        return result;
+        return;
     }
-    let result = then(report);
+    then(report);
     drop(lent);
     disk.caches.idle.lock().clear();
     // The process continues, so the free pages are returned to the system.
@@ -2376,7 +2385,6 @@ pub fn check_provided_then<R>(
         }
     }
     bun_core::Global::mimalloc_cleanup(true);
-    result
 }
 
 /// The dependencies of a `package.json` that an error mentions and that aren't in any `node_modules`.

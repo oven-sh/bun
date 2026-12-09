@@ -61,8 +61,8 @@ const ruleVars = {
   // source.ts
   dep_check_defined: ["name", "symbols"],
   dep_check_undefined: ["name", "nm", "symbols"],
-  dep_fetch: ["name", "repo", "commit", "dest", "cache", "patches"],
-  dep_fetch_prebuilt: ["name", "url", "dest", "identity", "sha256sums", "rm_paths"],
+  dep_fetch: ["name", "repo", "commit", "sha256", "dest", "cache", "patches"],
+  dep_fetch_prebuilt: ["name", "url", "dest", "identity", "pin", "rm_paths"],
   dep_gen: ["name", "cwd", "desc", "cmd"],
   dep_gen_bun: ["name", "cwd", "desc", "cmd"],
 } as const satisfies Record<string, readonly string[]>;

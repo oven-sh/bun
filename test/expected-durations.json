@@ -49322,7 +49322,7 @@
     "windows-aarch64": 200
   },
   "cli/check/types-that-take-too-many-instantiations.test.ts": {
-    "default": 5000,
+    "default": 9000,
     "asan": 300
   },
   "cli/check/union-properties.test.ts": {

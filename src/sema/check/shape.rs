@@ -6455,7 +6455,7 @@ impl<'p, 's> Checker<'p, 's> {
             // `getTypeOfInstantiatedSymbol`: for an inherited member, the mapper of the base type
             // that `resolveObjectTypeMembers` has instantiated.
             let mapper = self.compose_for_member(prop, own_mapper, outer);
-            self.type_of_instantiated_symbol(base, mapper)
+            self.type_of_instantiated_symbol(prop.name, base, mapper)
         } else {
             base
         };

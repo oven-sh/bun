@@ -1161,9 +1161,17 @@ impl<'p, 's> Checker<'p, 's> {
     /// type is already resolved.
     pub(super) fn type_of_instantiated_symbol(
         &mut self,
+        name: Atom,
         declared: TypeId,
         mapper: MapperId,
     ) -> TypeId {
+        let key = (name, declared, mapper);
+        if self.instantiation_limit_hits != 0
+            && let Some(&known) = self.property_types_up_to_a_limit.get(&key)
+        {
+            self.instantiation_limit_hits += 1;
+            return known;
+        }
         if self.index_infos_in_instantiation.is_empty()
             && let Some((known, _)) = self.recent_instantiations.get_tagged(declared.0, mapper.0)
         {
@@ -1176,8 +1184,7 @@ impl<'p, 's> Checker<'p, 's> {
             cold_path();
             // Otherwise the next statement that gets here goes on from here, up to the limit again.
             if self.limits == limits && ty != TypeId::UNRESOLVED {
-                self.instantiations_up_to_a_limit
-                    .insert((declared, mapper), (0, ty, None));
+                self.property_types_up_to_a_limit.insert(key, ty);
             }
         } else if self.instantiations_computed == computed {
             self.instantiation_count = count;

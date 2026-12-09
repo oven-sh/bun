@@ -4115,6 +4115,17 @@ describe.concurrent("a file system that cannot do everything", () => {
     expect(parse(written).map(it => it.data.equals(Buffer.alloc(MiB + 1, "a")))).toEqual([true]);
   });
 
+  it("answers with a descriptor that is used afterwards", async () => {
+    using dir = tempDir("zip-limited", {});
+    const script = `
+      const archive = new Bun.Archive({ a: Buffer.alloc(${MiB}, "a"), b: Bun.file("missing") });
+      restrict();
+      fs.writeSync(0, await Bun.Archive.write("any", archive).catch(error => error.code));`;
+    const command = ["/bin/sh", "-c", 'exec "$@" 0> out', "sh", ...commandWith({ openat: 0 }, script)];
+    expect(await run(command, String(dir))).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "out")).equals(Buffer.from("ENOENT"))).toBe(true);
+  });
+
   it("does not pack what it has no place for", async () => {
     using dir = tempDir("zip-limited", { in: "in" });
     const script = `

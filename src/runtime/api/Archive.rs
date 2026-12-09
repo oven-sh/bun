@@ -1590,6 +1590,7 @@ impl NewArchiveFile<'_> {
         if written.is_err() {
             // The start of a tarball passes for all of it.
             let _ = bun_sys::ftruncate(file.fd(), 0);
+            let _ = file.seek_to(0);
         }
         match written {
             // An object store that is mounted takes a file from front to back.

@@ -65,6 +65,16 @@ unsafe fn system_call(number: libc::c_long, [a, b, c, d]: [usize; 4]) -> isize {
 }
 
 pub(crate) fn init() {
+    // SAFETY: no preconditions.
+    PAGE_SIZE.set(unsafe {
+        cfg_select! {
+            all(target_os = "linux", not(miri)) => libc::getauxval(libc::AT_PAGESZ) as usize,
+            _ => libc::sysconf(libc::_SC_PAGESIZE) as usize,
+        }
+    });
+}
+
+pub(crate) fn create_exit_key() {
     unsafe extern "C" fn thread_exits(thread: *mut c_void) {
         // SAFETY: `call_at_thread_exit` stored it, and this is not called for null.
         let thread = unsafe { &*thread.cast::<Thread>() };
@@ -77,10 +87,6 @@ pub(crate) fn init() {
     let mut key = 0;
     // SAFETY: `key` is writable.
     unsafe {
-        PAGE_SIZE.set(cfg_select! {
-            all(target_os = "linux", not(miri)) => libc::getauxval(libc::AT_PAGESZ) as usize,
-            _ => libc::sysconf(libc::_SC_PAGESIZE) as usize,
-        });
         if libc::pthread_key_create(&raw mut key, Some(thread_exits)) == 0 {
             EXIT_KEY.set(key as usize + 1);
         }
@@ -94,7 +100,7 @@ pub(super) fn exit_key() -> Option<libc::pthread_key_t> {
 
 pub(crate) fn call_at_thread_exit(thread: &'static Thread) {
     if let Some(key) = exit_key() {
-        // SAFETY: `init` created the key.
+        // SAFETY: `create_exit_key` made it.
         unsafe { libc::pthread_setspecific(key, ptr::from_ref(thread).cast()) };
     }
 }
@@ -315,7 +321,7 @@ pub(crate) unsafe fn remap(_start: usize, _size: usize) -> Option<Purged> {
                 fn mach_vm_allocate(task: u32, address: &mut u64, size: u64, flags: c_int)
                 -> c_int;
             }
-            // Each call leaves a region of its own, which the system does not merge with its neighbors.
+            // The range becomes a region of its own, which the system does not merge with its neighbors.
             if _size < 1 << 20 {
                 return None;
             }
@@ -400,7 +406,17 @@ pub(crate) fn wait(word: &AtomicU32, expected: u32, timeout_ms: Option<u32>) {
                     ptr::null_mut(),
                     timeout.cast(),
                 );
-                #[cfg(not(target_os = "freebsd"))]
+                #[cfg(all(target_os = "linux", not(miri)))]
+                system_call(
+                    libc::SYS_futex,
+                    [
+                        word.as_ptr().expose_provenance(),
+                        (libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG) as usize,
+                        expected as usize,
+                        timeout.expose_provenance(),
+                    ],
+                );
+                #[cfg(any(target_os = "android", all(target_os = "linux", miri)))]
                 libc::syscall(
                     libc::SYS_futex,
                     word.as_ptr(),
@@ -439,7 +455,17 @@ pub(crate) fn wake(word: &AtomicU32) {
             ptr::null_mut(),
             ptr::null_mut(),
         );
-        #[cfg(not(target_os = "freebsd"))]
+        #[cfg(all(target_os = "linux", not(miri)))]
+        system_call(
+            libc::SYS_futex,
+            [
+                word.as_ptr().expose_provenance(),
+                (libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG) as usize,
+                1,
+                0,
+            ],
+        );
+        #[cfg(any(target_os = "android", all(target_os = "linux", miri)))]
         libc::syscall(
             libc::SYS_futex,
             word.as_ptr(),

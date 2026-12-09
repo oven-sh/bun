@@ -5,6 +5,7 @@ use core::cell::Cell;
 use core::ffi::{c_int, c_long, c_void};
 
 thread_local!(static CALLED: Cell<Option<&'static str>> = const { Cell::new(None) });
+thread_local!(static ALLOCATES_FOR_KEY: Cell<bool> = const { Cell::new(false) });
 
 macro_rules! wrap {
     ($($name:ident($($argument:ident: $type:ty),*) -> $result:ty;)*) => {$(
@@ -30,9 +31,23 @@ wrap! {
     sysconf(setting: c_int) -> c_long;
 }
 
+#[unsafe(no_mangle)]
+unsafe extern "C" fn pthread_key_create(key: *mut c_void, destructor: *mut c_void) -> c_int {
+    type Function = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+    if ALLOCATES_FOR_KEY.get() {
+        assert!(!bun_malloc::mi_malloc(8).is_null());
+    }
+    // SAFETY: this is the C library's function of the same name, with the caller's arguments.
+    unsafe {
+        let next = libc::dlsym(libc::RTLD_NEXT, c"pthread_key_create".as_ptr());
+        core::mem::transmute::<*mut c_void, Function>(next)(key, destructor)
+    }
+}
+
 /// Where `malloc` is exported, a preloaded library's wrapper would allocate in the middle of it.
 #[test]
 fn calls_nothing_that_preloaded_libraries_wrap() {
+    ALLOCATES_FOR_KEY.set(true);
     CALLED.set(None);
     assert!(!bun_malloc::mi_malloc(8).is_null());
     assert_eq!(CALLED.get(), None);

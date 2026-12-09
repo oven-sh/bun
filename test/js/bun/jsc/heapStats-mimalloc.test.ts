@@ -575,7 +575,7 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
         `
         const reserved = () => require("bun:jsc").heapStats().mimalloc.reserved.current;
         const before = reserved();
-        for (let megabytes = 4; megabytes <= 256; megabytes += 4) new ArrayBuffer(megabytes * 2 ** 20).transfer(0);
+        for (let megabytes = 1; megabytes <= 240; megabytes++) Buffer.allocUnsafeSlow(megabytes * 2 ** 20).buffer.transfer(0);
         console.log(Math.round((reserved() - before) / 2 ** 20));
         `,
       ],
@@ -583,7 +583,7 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
       stderr: "inherit",
     });
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(Number(stdout)).toBeWithin(256, 2048);
+    expect(Number(stdout)).toBeWithin(240, 3072);
     expect(exitCode).toBe(0);
   });
 

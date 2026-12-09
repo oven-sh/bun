@@ -252,13 +252,13 @@ impl Cursor {
 
 /// After this, the cursor of the class has a block.
 #[inline]
-pub(crate) fn refill(shard: &Shard, class: usize, slab: Slab, zero: bool) -> Option<()> {
+pub(crate) fn refill(shard: &Shard, class: usize, slab: Slab, is_touched: bool) -> Option<()> {
     let cursor = shard.cursor(class);
     let has_other_page = || shard.ring(List::of_slabs(class)).len() > 0;
     while !(cursor.page.get_relaxed())
         .is_some_and(|page| cursor.advance(page, slab, has_other_page()))
     {
-        next_page(shard, class, slab, zero)?;
+        next_page(shard, class, slab, is_touched)?;
     }
     Some(())
 }
@@ -274,7 +274,7 @@ fn will_be_filled(slab: Slab, pages_filled: u8) -> bool {
 }
 
 #[inline(never)]
-fn next_page(shard: &Shard, class: usize, slab: Slab, zero: bool) -> Option<()> {
+fn next_page(shard: &Shard, class: usize, slab: Slab, is_touched: bool) -> Option<()> {
     let cursor = shard.cursor(class);
     cursor.size.set(slab.size() as u32);
     cursor.next_word.set(0);
@@ -296,8 +296,7 @@ fn next_page(shard: &Shard, class: usize, slab: Slab, zero: bool) -> Option<()> 
     if contents.nonzero == 0 {
         cursor.untouched.set(0);
     }
-    // Whoever asks for zeros may never touch them.
-    if !zero && (contents.resident == 0 || contents.is_light) && will_be_filled(slab, filled) {
+    if is_touched && (contents.resident == 0 || contents.is_light) && will_be_filled(slab, filled) {
         os::populate(page.start(), SLICE);
     }
     Some(())

@@ -771,9 +771,9 @@ fn search_again_or_grow(only: Option<&'static Arena>, slices: usize) -> Option<T
     }
     let needed = (slices + 1) * SLICE;
     let step = step.max(SMALLEST_STEP);
+    // Arenas are never unmapped, so the step has to overtake a buffer that keeps growing.
     let step = (step << (all().count() / 8).min(9)).min(step.max(LARGEST_STEP));
-    // Arenas are never unmapped, so a buffer that keeps growing must not get one for each size.
-    let size = step.max(needed.next_multiple_of(needed.next_power_of_two() / 4));
+    let size = step.max(needed);
     let arena = Arena::reserve(size, large_page_size()).or_else(|| {
         let is_worth_trying = (needed..size).contains(&FALLBACK_SIZE);
         is_worth_trying.then(|| Arena::reserve(FALLBACK_SIZE, None))?

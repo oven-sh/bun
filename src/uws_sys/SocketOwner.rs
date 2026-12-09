@@ -75,7 +75,6 @@ pub unsafe trait SocketOwner<const SSL: bool>: AnyRefCounted + 'static {
     const KIND: SocketKind;
     const HAS_ON_END: bool = true;
     const HAS_ON_TIMEOUT: bool = true;
-    const HAS_ON_LONG_TIMEOUT: bool = true;
 
     type Handle: sealed::Handle<SSL>;
     fn socket(&self) -> &HandleCell<Self::Handle>;
@@ -129,7 +128,7 @@ const fn can_be_adopted(kind: SocketKind) -> bool {
     use SocketKind::*;
     matches!(
         kind,
-        BunSocketTcp | Postgres | Mysql | WsClientUpgrade | WsClientUpgradeTls
+        BunSocketTcp | BunSocketTls | Postgres | Mysql | WsClientUpgrade | WsClientUpgradeTls
     )
 }
 
@@ -140,12 +139,6 @@ pub struct SocketOwnerRef<O: SocketOwner<SSL>, const SSL: bool>(Cell<Option<RefP
 impl<O: SocketOwner<SSL>, const SSL: bool> SocketOwnerRef<O, SSL> {
     pub fn new(owner: Option<RefPtr<O>>) -> Self {
         Self(Cell::new(owner))
-    }
-
-    pub fn of(s: &us_socket_t) -> Option<&Self> {
-        const { assert!(!can_be_adopted(O::KIND)) };
-        // SAFETY: only this module gives a socket this kind, and it writes the ext in the same call.
-        (s.kind() == O::KIND).then(|| unsafe { &*s.ext_ptr() })
     }
 
     pub fn set(&self, owner: Option<RefPtr<O>>) {
@@ -190,8 +183,7 @@ pub struct SocketWithOwner<'a, O: SocketOwner<SSL>, const SSL: bool> {
 }
 
 impl<'a, O: SocketOwner<SSL>, const SSL: bool> SocketWithOwner<'a, O, SSL> {
-    /// SAFETY: whoever `owner` holds is detached before `socket` is freed. A uSockets `socket` is not closed and of kind
-    /// `O::KIND`, which cannot be adopted.
+    /// SAFETY: whoever `owner` holds is detached before `socket` is freed. A uSockets `socket` is not closed.
     pub unsafe fn new(owner: &'a SocketOwnerRef<O, SSL>, socket: SocketHandler<'a, SSL>) -> Self {
         Self { owner, socket }
     }
@@ -204,7 +196,11 @@ impl<'a, O: SocketOwner<SSL>, const SSL: bool> SocketWithOwner<'a, O, SSL> {
     /// With the uSockets socket that `owner` is attached to.
     fn of(owner: &'a O) -> Option<Self> {
         let socket: SocketHandler<'a, SSL> = owner.socket().0.get().try_into().ok()?;
-        // SAFETY: only this module fills the cell, with a socket of kind `O::KIND`.
+        // A uWS app can have adopted it since.
+        if socket.socket.get().is_some_and(|s| s.kind() != O::KIND) {
+            return None;
+        }
+        // SAFETY: only this module gives a socket this kind, and it writes the ext in the same call.
         let owner = unsafe { &*socket.ext()? };
         Some(Self { owner, socket })
     }
@@ -387,7 +383,6 @@ impl<O: SocketOwner<SSL>, const SSL: bool> Handler for RefPtrHandler<O, SSL> {
     const HAS_ON_WRITABLE: bool = true;
     const HAS_ON_CLOSE: bool = true;
     const HAS_ON_TIMEOUT: bool = O::HAS_ON_TIMEOUT;
-    const HAS_ON_LONG_TIMEOUT: bool = O::HAS_ON_LONG_TIMEOUT;
     const HAS_ON_END: bool = O::HAS_ON_END;
     const HAS_ON_CONNECT_ERROR: bool = true;
     const HAS_ON_CONNECTING_ERROR: bool = true;
@@ -410,9 +405,6 @@ impl<O: SocketOwner<SSL>, const SSL: bool> Handler for RefPtrHandler<O, SSL> {
     fn on_timeout(s: &SocketWithExt<Self::Ext>) {
         let Some(this) = s.ext().cloned() else { return };
         this.on_timeout();
-    }
-    fn on_long_timeout(s: &SocketWithExt<Self::Ext>) {
-        Self::on_timeout(s);
     }
     fn on_end(s: &SocketWithExt<Self::Ext>) {
         let Some(this) = s.ext().cloned() else { return };

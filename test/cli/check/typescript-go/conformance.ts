@@ -1,5 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
+import { readdirSync, readFileSync } from "node:fs";
 import { availableParallelism } from "node:os";
 import { join } from "node:path";
 
@@ -37,7 +38,15 @@ export function conformance(shard: number, shards: number) {
   const bundle = () =>
     (written ??= (async () => {
       const path = join(String(dir), "bundle.txt");
-      await Bun.write(path, Bun.zstdDecompressSync(await Bun.file(join(import.meta.dir, "bundle.zst")).bytes()));
+      const files = [Bun.zstdDecompressSync(await Bun.file(join(import.meta.dir, "bundle.zst")).bytes())];
+      // If two files have the same path, the last one counts.
+      const overrides = join(import.meta.dir, "overrides");
+      for (const name of readdirSync(overrides)) {
+        const bytes = readFileSync(join(overrides, name));
+        const header = `=== ${reference}/submodule/compiler/${name} ${bytes.length}\n`;
+        files.push(Buffer.from(header), bytes, Buffer.from("\n"));
+      }
+      await Bun.write(path, Buffer.concat(files));
       return path;
     })());
   const runWith = async (...flags: string[]) => {

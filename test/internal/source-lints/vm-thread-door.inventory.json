@@ -67,6 +67,9 @@
       "DotenvSingleton"
     ]
   },
+  "src/runtime/cli/check_command.rs": {
+    "thread spawn": 1
+  },
   "src/runtime/cli/fuzzilli_compile_loop.rs": {
     "thread spawn": 1
   },
@@ -176,9 +179,6 @@
   "src/runtime/read_ahead.rs": {
     "thread spawn": 1,
     "unsafe impl Send": [
-      "Template"
-    ],
-    "unsafe impl Sync": [
       "Template"
     ]
   },

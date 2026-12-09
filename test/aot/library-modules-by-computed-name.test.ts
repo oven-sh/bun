@@ -210,7 +210,7 @@ for (const name of process.argv.slice(2)) {
       const { BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: _, ...withoutTheFlag } = bunEnv;
       const underBunRun = await runCommand([bunExe(), "asks.js", ...names], directory, withoutTheFlag);
       expect(underBunRun.stdout).toContain(
-        `bun:internal-for-testing import BuildMessage | BuildMessage | ENOENT reading`,
+        `bun:internal-for-testing import BuildMessage | BuildMessage | Could not read "bun:internal-for-testing": No such file or directory (ENOENT)`,
       );
       const compiled = await runCommand([executable, ...names], directory, withoutTheFlag);
       expect({ stdout: compiled.stdout, exitCode: compiled.exitCode }).toEqual({
@@ -246,7 +246,9 @@ ${names.map(asksFor).join("")}`;
       const built = await runCommand(command, directory, withoutTheFlag);
       expect(built.exitCode).toBe(0);
       const underBunRun = await runCommand([bunExe(), "asks.js"], directory, withoutTheFlag);
-      expect(underBunRun.stdout).toContain(`bun:internal-for-testing require BuildMessage |  | ENOENT reading`);
+      expect(underBunRun.stdout).toContain(
+        `bun:internal-for-testing require BuildMessage |  | Could not read "bun:internal-for-testing": No such file or directory (ENOENT)`,
+      );
       for (const env of [withoutTheFlag, { ...withoutTheFlag, BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: "1" }]) {
         const compiled = await runCommand([executable], directory, env);
         expect({ stdout: compiled.stdout, exitCode: compiled.exitCode }).toEqual({

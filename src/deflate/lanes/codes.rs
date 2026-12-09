@@ -1,14 +1,14 @@
 //! From the header of a block to the tables of the kernels.
 
 use bun_highway::inflate::kind::{DISTANCE, END, LENGTH, LITERALS, MASK, STOP};
-use bun_highway::inflate::{Distances, Lists, Litlens, Tables, Tokens, Usual};
+use bun_highway::inflate::{Distances, Lists, Litlens, Tables, Tokens, Usual, build_precode};
 use core::hint::select_unpredictable;
+use core::mem::MaybeUninit;
 
 use super::word_at;
 use crate::format::{
     END_OF_BLOCK, FIRST_LENGTH_SYMBOL, LITLEN_SYMBOLS, MAX_PRECODE_LEN, OFFSET_SYMBOLS,
-    PRECODE_ORDER, PRECODE_SYMBOLS, RESERVED_SYMBOLS, length_slot, offset_slot, repeat_slot,
-    static_litlen_codeword,
+    RESERVED_SYMBOLS, length_slot, offset_slot, static_litlen_codeword,
 };
 use crate::{chunk_at, chunk_at_mut, wrapped, wrapped_mut};
 
@@ -156,17 +156,6 @@ impl Sorted {
         /// Shows how far a word has been shifted.
         const MARK: u64 = 1 << 56;
         static REPEATED: [[u8; GROUP]; 16] = table!(|len| [len as u8; _]);
-        #[expect(clippy::indexing_slicing, reason = "runs in the compiler")]
-        const SHIFTS: [u8; PRECODE_SYMBOLS] = table!(|symbol| {
-            let mut rank = 0;
-            while PRECODE_ORDER[rank] as usize != symbol {
-                rank += 1;
-            }
-            3 * rank as u8
-        });
-        /// How many entries a codeword has, in the byte for its length.
-        static RANGES: [u64; 8] = table!(|len| (((ENTRIES >> len) % ENTRIES) as u64) << (8 * len));
-        static REVERSED: [i8; ENTRIES] = table!(|index| ((index as u8).reverse_bits() / 2) as i8);
 
         let header = word_at(input, bit)? as usize;
         let (litlens, distances) = (FIRST_LENGTH_SYMBOL + header % 32, 1 + (header >> 5) % 32);
@@ -179,35 +168,11 @@ impl Sorted {
         let precode = word_at(input, bit + 14)? & ((1 << precode_bits) - 1);
         let mut bit = bit + 14 + precode_bits;
 
-        let lens = SHIFTS.map(|shift| (precode >> shift) as u8 % 8);
-        let (mut ranges, mut space) = (0u64, 0);
-        for len in lens {
-            ranges = ranges.wrapping_add(*wrapped(&RANGES, len.into()));
-            space += (ENTRIES >> len) % ENTRIES;
-        }
-        if space != ENTRIES {
-            return None;
-        }
-        // The greatest of those whose codeword is not greater than the index.
-        let (mut found, mut starts) = ([0u8; ENTRIES], ranges.wrapping_mul(u64::MAX / 0xFF - 1));
-        for (symbol, len) in (0..).zip(lens) {
-            let (start, key) = ((starts >> (8 * len)) as i8, len << 5 | symbol);
-            starts = starts.wrapping_add(*wrapped(&RANGES, len.into()));
-            for (to, index) in found.iter_mut().zip(REVERSED) {
-                *to = (*to).max(key & u8::from(start <= index).wrapping_neg());
-            }
-        }
-        let slots = |it: u8| repeat_slot((it % 32).into());
-        let columns = [
-            found.map(|it| (it >> 5) + slots(it).extra_bits as u8),
-            found.map(|it| it >> 5),
-            found.map(|it| slots(it).base as u8),
-            found.map(|it| if it % 32 > 16 { 0 } else { it % 32 }),
-        ];
-        let table: &[u8; 4 * ENTRIES] = columns.as_flattened().first_chunk()?;
+        let mut room = MaybeUninit::uninit();
+        let table = build_precode(precode, &mut room)?;
         let mut index = word_at(input, bit)? as usize;
         // Nothing to repeat.
-        if *wrapped(&found, index) % 32 == 16 {
+        if *wrapped(table, 3 * ENTRIES + index % ENTRIES) == 16 {
             return None;
         }
 

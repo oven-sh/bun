@@ -38,7 +38,7 @@ fn signature_context(flags: Flags) -> u32 {
     context
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `parseFunctionDeclaration`
     pub(crate) fn function_declaration(
         &mut self,
@@ -318,6 +318,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
                 }
                 let (name, pos) = (self.lx.atom, self.pos());
                 self.note_identifier(name, pos);
+                if !self.first_parse_is_off() && self.token() == T::Await {
+                    self.note_await_as_a_name();
+                }
                 self.next_after_name();
                 (name, pos, start)
             } else {
@@ -784,8 +787,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             Tristate::Unknown => {
                 // `parsePossibleParenthesizedArrowFunctionExpression`
                 let at = self.pos();
-                // Outside a speculation the parser never goes back, so earlier positions can be dropped.
-                if self.speculations == 0 {
+                // Outside a speculation only `reparseTopLevelAwait` goes back, so earlier positions can be dropped.
+                if self.speculations == 0 && !self.is_reparse_possible && self.first_parse_is_off()
+                {
                     let read = self.not_arrows.partition_point(|&it| it < at);
                     self.not_arrows.drain(..read);
                 }
@@ -823,6 +827,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let full = self.full_start();
         let (name, pos, end) = (self.lx.atom, self.lx.start, self.lx.end);
         self.note_identifier(name, pos);
+        if !self.first_parse_is_off() && self.token() == T::Await {
+            self.note_await_as_a_name();
+        }
         self.next_after_name();
         Some(self.simple_arrow_function(name, (pos, end, full), true, start, allow_return_type))
     }
@@ -983,6 +990,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         if has_return_colon && !allow_ambiguity && (self.lx.compiles() || is_colon_of_conditional) {
             return None;
         }
+        let mut return_type_start = u32::MAX;
         let ret = match has_return_colon {
             true if self.is_flow() => {
                 self.next();
@@ -990,6 +998,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             }
             true => {
                 self.next();
+                return_type_start = self.lx.start;
                 let saved = self.enter_context(type_context.0, type_context.1);
                 let ret = self.type_or_type_predicate();
                 self.context = saved;
@@ -1010,7 +1019,20 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         }
         if last != T::EqualsGreaterThan && !self.recovers() {
             // Before a `{`, TypeScript treats it as an arrow function whose `=>` is missing.
-            if last == T::OpenBrace && !self.has_failed() && !self.is_ecmascript {
+            let may_end_at_brace = match self.lx.rejection {
+                None => last == T::OpenBrace,
+                // In `case (a): { f(); { } }` TypeScript recovers inside the type literal and ends it at the second `{`.
+                // Only the parse that recovers knows where the type ends.
+                Some(Rejection::Syntax) => {
+                    allow_return_type
+                        && !allow_ambiguity
+                        && !self.options.compiles
+                        && !self.is_for_oxc()
+                        && return_type_start < self.failed_at.1
+                }
+                Some(_) => false,
+            };
+            if may_end_at_brace && !self.is_ecmascript {
                 self.reject(Rejection::Reported);
             }
             if allow_ambiguity {
@@ -1035,6 +1057,9 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             }
             // `parseIdentifier`
             _ if self.is_identifier() => {
+                if !self.first_parse_is_off() && self.token() == T::Await {
+                    self.note_await_as_a_name();
+                }
                 self.take_as_name();
                 let name = self.note_identifier(self.lx.atom, self.lx.start);
                 (FnBody::Expr(self.token_expr(ExprKind::Ident(name))), 0)

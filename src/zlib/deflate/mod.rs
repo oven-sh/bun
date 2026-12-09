@@ -8,6 +8,7 @@ use bun_core::vec::{BorrowedBuf, BorrowedCursor, append_with};
 use bun_deflate::encoder::{Block, Effort, Method, Parser, Scratch, Window};
 use bun_deflate::gzip;
 use bun_highway::adler32;
+use core::mem::take;
 
 use crate::checksum::Checksum;
 use crate::error::{Error, Result};
@@ -286,11 +287,14 @@ impl Deflater {
         Ok(())
     }
 
+    pub fn changes_method(&self, level: Level, strategy: Strategy) -> bool {
+        strategy != self.strategy || level.group() != self.level.group()
+    }
+
     /// `false`, and nothing changes, if a block would have to be flushed first.
     pub fn set_params(&mut self, level: Level, strategy: Strategy) -> Result<bool> {
         // https://github.com/zlib-ng/zlib-ng/blob/12731092979c6d07f42da27da673a9f6c7b13586/deflate.c#L589
-        let changes_method = strategy != self.strategy || level.group() != self.level.group();
-        if changes_method && self.has_started {
+        if self.changes_method(level, strategy) && self.has_started {
             if self.is_finishing() {
                 return Err(Error::InvalidState);
             }
@@ -315,8 +319,8 @@ impl Deflater {
         mut out: BorrowedCursor<'_, u8>,
         flush: Flush,
     ) -> Result<Status> {
-        let all = *input;
         out.with_unfilled_buf(|out| {
+            let all = *input;
             let status = self.step(input, out.unfilled(), flush);
             let so_far = match status {
                 Err(Error::Alloc(_)) => Written::Nothing,
@@ -545,7 +549,9 @@ impl Deflater {
             }
             let wanted = Parser::wanted(&self.window);
             let has_enough = wanted <= io.input.len();
-            self.read_into_window(io, wanted);
+            if !io.input.is_empty() {
+                self.read_into_window(io, wanted);
+            }
             if !has_enough && flush == Flush::None {
                 return Ok(Progress::NeedsMore);
             }
@@ -629,16 +635,24 @@ impl Deflater {
         is_last: bool,
         scratch: &mut Scratch,
     ) -> bool {
-        let plan = self.block.plan(self.has_fixed_codes(end), scratch);
-        let len = plan.bits.div_ceil(8) as usize;
-        match self.window.block(end) {
-            Some(source) if source.len() + 4 < len && source.len() <= MAX_STORED_LEN => {
-                self.pending
-                    .write_stored_block(source, is_last, &mut io.out);
+        let mut is_open = true;
+        while take(&mut is_open) {
+            let plan = self.block.plan(self.has_fixed_codes(end), scratch);
+            let len = plan.bits.div_ceil(8) as usize;
+            match self.window.block(end) {
+                Some(source) if source.len() + 4 < len && source.len() <= MAX_STORED_LEN => {
+                    if source.len() / 128 * 127 + self.block.margin() as usize / 8 >= len {
+                        is_open = self.block.count_exactly();
+                    } else {
+                        (self.pending).write_stored_block(source, is_last, &mut io.out);
+                    }
+                }
+                _ => self.pending.write(len, &mut io.out, |out, bits| {
+                    is_open = !self.block.write(plan, is_last, out, bits);
+                    !is_open || self.block.count_exactly()
+                }),
             }
-            _ => self.pending.write(len, &mut io.out, |out, bits| {
-                self.block.write(plan, is_last, out, bits)
-            }),
+            is_open &= self.pending.result().is_ok();
         }
         if is_last {
             self.pending.pad_to_byte_boundary(&mut io.out);

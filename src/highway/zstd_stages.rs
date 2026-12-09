@@ -20,12 +20,16 @@ const MATCH_MIN: usize = 4;
 pub struct Effort {
     /// Does without the round for long matches, and tries a third of the positions for short ones.
     pub is_single: bool,
+    /// Also tries fewer where little is left open, and sooner goes from match to match.
+    pub is_hasty: bool,
     /// The first round tries one in 3 positions instead of one in 7.
     pub is_narrow: bool,
-    /// 4 to 6.
+    /// 4 to 8.
     pub short_len: u8,
     /// How many positions before a match are not worth trying.
     pub cut: u8,
+    /// If less is open, a hasty round tries one in 7 positions, and one in 5 up to `narrow_from`.
+    pub wide_below: u8,
     /// How much has to be open between short sequences for the first round to get narrow.
     pub narrow_from: u16,
     /// If so much is open, all of it is tried for short matches, not a half.
@@ -44,27 +48,35 @@ pub struct Trend {
     repeating: u32,
     /// How many in a row had no matches to speak of.
     idle: u32,
+    /// How many bytes came since `short_len` changed.
+    hashed: u32,
     /// How many 256ths of a literal a bit stands for.
     per_bit: u16,
+    short_len: u8,
     is_covered: bool,
     is_poor: bool,
     is_dense: bool,
     is_text: bool,
     is_rich: bool,
     walks: bool,
+    /// Above 128, looking for repeated offsets has not been worth it.
+    doubt: u8,
 }
 
 impl Trend {
     pub const UNKNOWN: Self = Self {
         repeating: u32::MAX,
         idle: 0,
+        hashed: u32::MAX,
         per_bit: 48,
+        short_len: 0,
         is_covered: false,
         is_poor: false,
         is_dense: false,
         is_text: false,
         is_rich: false,
         walks: false,
+        doubt: 96,
     };
 }
 
@@ -123,7 +135,7 @@ impl Searcher<'_> {
     fn request(&mut self) -> Option<Request<'_>> {
         self.scratch.clear();
         let is_valid = (self.tables.iter()).all(|it| it.len() >= 4)
-            && (self.efforts.iter()).all(|it| (4..=6).contains(&it.short_len))
+            && (self.efforts.iter()).all(|it| (4..=8).contains(&it.short_len))
             && self.scratch.capacity() >= SCRATCH_LEN
             && self.index as usize + self.bytes.len() <= 1 << INDEX_BITS
             && self.max_distance <= 1 << (INDEX_BITS - 1);

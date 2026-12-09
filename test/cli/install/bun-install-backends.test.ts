@@ -716,3 +716,31 @@ test.concurrent.skipIf(!isWindows).each(["hoisted", "isolated"])(
     expect(exitCode).toBe(0);
   },
 );
+
+// From a member that is a link, the root is found by $PWD, which has `typed` in it.
+test.skipIf(isWindows)("--backend symlink goes up from where the root really is", async () => {
+  using dir = tempDir("backend-symlink-linked-root", {
+    "real/root/package.json": JSON.stringify({ workspaces: ["packages/*"], dependencies: { lib: "file:../lib" } }),
+    "real/root/packages/.keep": "",
+    "real/lib/package.json": JSON.stringify({ name: "lib", version: "1.0.0" }),
+    "real/lib/index.js": "// real",
+    "typed/lib/package.json": JSON.stringify({ name: "lib", version: "1.0.0" }),
+    "member/package.json": JSON.stringify({ name: "member", version: "1.0.0" }),
+  });
+  symlinkSync(join(String(dir), "real", "root"), join(String(dir), "typed", "root"));
+  symlinkSync(join(String(dir), "member"), join(String(dir), "real", "root", "packages", "member"));
+  const cwd = join(String(dir), "typed", "root", "packages", "member");
+
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "install", "--linker", "hoisted", "--backend", "symlink"],
+    cwd,
+    env: { ...bunEnv, PWD: cwd, BUN_INSTALL_CACHE_DIR: join(String(dir), "cache") },
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+
+  expect(stderr).not.toContain("error");
+  expect(readFileSync(join(cwd, "..", "..", "node_modules", "lib", "index.js"), "utf8")).toBe("// real");
+  expect(exitCode).toBe(0);
+});

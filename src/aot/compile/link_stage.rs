@@ -48,6 +48,9 @@ impl Build<'_> {
         let erased_ranges_by_file: FxHashMap<ProgramFile, PackedTypeRanges> = (units.iter_mut())
             .filter_map(LinkUnit::take_erased_type_ranges)
             .collect();
+        let mut appended_texts: FxHashMap<ProgramFile, _> = (units.iter_mut())
+            .filter_map(LinkUnit::take_appended_texts)
+            .collect();
         let in_parallel = self.parallel_runner();
         let beside = self.beside_runner();
         let loaded_projects = loaded.projects.as_ref();
@@ -290,8 +293,9 @@ impl Build<'_> {
                         debug_assert_eq!(entry_points.len(), program.entries.len());
                         steps.end("link stage: built-ins that are replaced, names, stamps");
                         let listed_modules = (self.options.lists_modules).then(|| {
-                            let mut listed =
-                                collect_module_list(&loaded, &bound, &modules, runs_tests);
+                            let mut listed = collect_module_list(
+                                &loaded, &bound, &program, &modules, runs_tests,
+                            );
                             let embedded = self.provider.list_files_embedded_implicitly();
                             listed.add_embedded_files(&embedded, &self.options.load.project_root);
                             listed
@@ -303,6 +307,13 @@ impl Build<'_> {
             },
         );
         texts.set_written_names(core::mem::take(&mut self.written_function_names));
+        for (index, module) in modules.iter().enumerate() {
+            if let ProgramModule::File(file) = module
+                && let Some(appended) = appended_texts.remove(file)
+            {
+                texts.set_appended_texts(ModuleId::new(index), appended);
+            }
+        }
         if let Some(module_bodies) = module_bodies {
             texts.set_module_bodies(module_bodies);
             let outlines = modules.iter().map(|module| match module {

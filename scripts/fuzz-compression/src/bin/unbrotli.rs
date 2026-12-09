@@ -263,7 +263,7 @@ impl Case<'_> {
         out
     }
 
-    /// The reference lets out the most if it gets one byte at a time.
+    /// The reference lets out the most if it gets one byte at a time, and all the room.
     fn check_start(&self, out: &[u8]) {
         if *race::IS_ON || self.expected.1.starts_with(out) {
             return;
@@ -274,7 +274,10 @@ impl Case<'_> {
         } else {
             1
         };
-        let goes_on = |mut byte| reference.drain(&mut byte, &mut most, out.len()) == Ok(NeedsInput);
+        let goes_on = |mut byte| {
+            let room = out.len() - most.len();
+            reference.step(&mut byte, &mut most, room) == Ok(NeedsInput) && most.len() < out.len()
+        };
         unguarded(|| self.stream.bytes.chunks(step).all(goes_on));
         assert!(most == out, "{} {}", most.len(), out.len());
     }

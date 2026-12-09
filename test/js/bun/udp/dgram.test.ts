@@ -1,8 +1,9 @@
 import { describe, expect, jest, test } from "bun:test";
-import { createSocket } from "dgram";
+import { createSocket, type Socket, type SocketOptions } from "dgram";
+import { once } from "node:events";
 import { Worker } from "node:worker_threads";
 
-import { bunEnv, bunExe, bunRun, disableAggressiveGCScope, isWindows } from "harness";
+import { bunEnv, bunExe, bunRun, disableAggressiveGCScope, isLinux, isWindows } from "harness";
 import path from "path";
 import { nodeDataCases } from "./testdata";
 
@@ -247,8 +248,8 @@ describe.skipIf(isWindows)("cluster", () => {
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "", stderr: "", exitCode: 0 });
   });
 
-  // Multi-worker traffic + close: exercises the DGRAM_FDS Owned/Adopted state
-  // machine and SharedHandle teardown. A regression removing the double-close
+  // Multi-worker traffic + close: every worker adopts the primary's descriptor,
+  // and SharedHandle closes it once. A regression removing the double-close
   // guard would EBADF an IPC pipe and hang this fixture.
   test("multi-worker shared socket adopts and tears down cleanly", async () => {
     // Assert the success line, not just exit 0: the fixture has bail-out paths
@@ -427,6 +428,75 @@ test.skipIf(isWindows)("Bun.udpSocket({ fd }) rejects a descriptor a live socket
   wrap.close();
 });
 
+describe("a failed bind() reports the error Node reports", () => {
+  const uv = (process as any).binding("uv");
+
+  async function listening() {
+    const socket = createSocket("udp4");
+    const { promise, resolve } = Promise.withResolvers<void>();
+    socket.bind(0, "127.0.0.1", resolve);
+    await promise;
+    return socket;
+  }
+
+  // Emitted for an address, thrown for a descriptor.
+  async function bindError(...args: any[]) {
+    const socket = createSocket("udp4");
+    const { promise, resolve } = Promise.withResolvers<any>();
+    socket.on("error", resolve);
+    socket.on("listening", () => resolve(undefined));
+    try {
+      (socket.bind as any)(...args);
+    } catch (err) {
+      resolve(err);
+    }
+    const err = await promise;
+    socket.close();
+    expect(err).toBeInstanceOf(Error);
+    const { errno, code, syscall, address, port, message } = err;
+    return { errno, code, syscall, address, port, message };
+  }
+
+  test("port in use", async () => {
+    const holder = await listening();
+    const { port } = holder.address();
+    const error = await bindError(port, "127.0.0.1").finally(() => holder.close());
+    expect(error).toEqual({
+      errno: isLinux ? -98 : uv.UV_EADDRINUSE,
+      code: "EADDRINUSE",
+      syscall: "bind",
+      address: "127.0.0.1",
+      port,
+      message: `bind EADDRINUSE 127.0.0.1:${port}`,
+    });
+  });
+
+  test("address not local", async () => {
+    expect(await bindError(0, "192.0.2.1")).toEqual({
+      errno: isLinux ? -99 : uv.UV_EADDRNOTAVAIL,
+      code: "EADDRNOTAVAIL",
+      syscall: "bind",
+      address: "192.0.2.1",
+      port: undefined,
+      message: "bind EADDRNOTAVAIL 192.0.2.1",
+    });
+  });
+
+  test.skipIf(isWindows)("descriptor of a live socket", async () => {
+    const holder = await listening();
+    const state = Object.getOwnPropertySymbols(holder).find(symbol => symbol.description === "state symbol")!;
+    const error = await bindError({ fd: holder[state].handle.fd }).finally(() => holder.close());
+    expect(error).toEqual({
+      errno: isLinux ? -17 : uv.UV_EEXIST,
+      code: "EEXIST",
+      syscall: "open",
+      address: undefined,
+      port: undefined,
+      message: "open EEXIST",
+    });
+  });
+});
+
 // Node throws an ErrnoException from the option setters of an unbound socket;
 // the error carries the syscall name and code, not a bare `Error`.
 test("setBroadcast()/setMulticastLoopback() before bind() throw EBADF", () => {
@@ -495,6 +565,55 @@ test("connect() with a custom lookup that yields a name that cannot be a hostnam
     message: `getaddrinfo ENOTFOUND ${hostname}`,
     connected: false,
   });
+});
+
+describe.each([
+  ["the default lookup", {}],
+  ["a custom lookup", { lookup: (address, _family, callback) => process.nextTick(callback, null, address, 4) }],
+] as [string, Partial<SocketOptions>][])("an invalid address throws, with %s", (_, options) => {
+  test.each([
+    ["bind(port, address)", false, (socket, address, _port, cb) => socket.bind(0, address, cb)],
+    ["bind(options)", false, (socket, address, _port, cb) => socket.bind({ address }, cb)],
+    ["connect() before bind()", false, (socket, address, port, cb) => socket.connect(port, address, cb)],
+    ["connect() after bind()", true, (socket, address, port, cb) => socket.connect(port, address, cb)],
+    ["send() before bind()", false, (socket, address, port, cb) => socket.send("x", port, address, cb)],
+    ["send() after bind()", true, (socket, address, port, cb) => socket.send("x", port, address, cb)],
+  ] as [string, boolean, (socket: Socket, address: string, port: number, cb: () => void) => void][])(
+    "%s",
+    async (_, isBound, call) => {
+      await using receiver = createSocket("udp4");
+      await once(receiver.bind(0, "127.0.0.1"), "listening");
+      const { port } = receiver.address();
+      await using socket = createSocket({ type: "udp4", ...options });
+      if (isBound) await once(socket.bind(0, "127.0.0.1"), "listening");
+
+      const callback = jest.fn();
+      for (const address of ["\0", "a\0b"]) {
+        expect(() => call(socket, address, port, callback)).toThrow(
+          expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE", message: expect.stringContaining("'address'") }),
+        );
+      }
+
+      socket.connect(port, "127.0.0.1");
+      await once(socket, "connect");
+      socket.send("y");
+      expect(String((await once(receiver, "message"))[0])).toBe("y");
+      expect(callback).not.toHaveBeenCalled();
+    },
+  );
+});
+
+test("bind() binds once if reading options.address binds", async () => {
+  await using socket = createSocket("udp4");
+  const listening = once(socket, "listening");
+  const options = {
+    get address() {
+      socket.bind(0, "127.0.0.1");
+      return "127.0.0.1";
+    },
+  };
+  expect(() => socket.bind(options)).toThrow(expect.objectContaining({ code: "ERR_SOCKET_ALREADY_BOUND" }));
+  await listening;
 });
 
 // Every send callback must fire with (null, byteLength) — never (null, 0) or

@@ -33,7 +33,7 @@ describe("web worker", () => {
       expect(() => new Worker("data:text/javascript,1", { preload: ["./does-not-exist-xyz.js"] })).toThrow(
         expect.objectContaining({
           name: "TypeError",
-          message: 'BuildMessage: ModuleNotFound resolving "./does-not-exist-xyz.js" (entry point)',
+          message: 'BuildMessage: Could not find the entry point "./does-not-exist-xyz.js"',
         }),
       );
     });
@@ -402,7 +402,7 @@ describe("web worker", () => {
       const specifier = "./" + Buffer.alloc(100_000, "w").toString();
       const worker = new Worker(specifier);
       const [err] = await once(worker, "error");
-      expect(err.message).toBe(`BuildMessage: ModuleNotFound resolving "${specifier}" (entry point)`);
+      expect(err.message).toBe(`BuildMessage: Could not find the entry point "${specifier}"`);
     });
   });
 

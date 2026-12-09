@@ -32,6 +32,8 @@ let stream;
 const readInterval = setInterval(common.mustCallAtLeast(() => {
   if (stream) return;
 
+  // Bun: twice, so that the short read is more than the end of a line.
+  append();
   append();
   stream = fs.createReadStream(file, {
     highWaterMark: hwm,

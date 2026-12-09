@@ -481,7 +481,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
             ReadResult::Done => {}
             ReadResult::Err(err) => {
                 bun_core::pretty_errorln!(
-                    "<r><red>error<r>: Failed to read <b>{}<r> script output from \"<b>{}<r>\" due to error <b>{} {}<r>",
+                    "<r><red>error<r>: Failed to read the output of the <b>{}<r> script of \"<b>{}<r>\": <b>{} {}<r>",
                     bstr::BStr::new(self.script_name()),
                     bstr::BStr::new(&self.package_name),
                     err.errno,
@@ -579,7 +579,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
 
     fn exit_with_error(&self, err: crate::Error) -> ! {
         Output::err_generic(
-            "Failed to run script <b>{}<r> due to error <b>{}<r>",
+            "Failed to run script <b>{}<r>: <b>{}<r>",
             (bstr::BStr::new(self.script_name()), err.name()),
         );
         self.discard_packages_with_unfinished_scripts();
@@ -892,7 +892,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
                 }
 
                 bun_core::pretty_errorln!(
-                    "<r><red>error<r>: Failed to run <b>{}<r> script from \"<b>{}<r>\" due to\n{}",
+                    "<r><red>error<r>: Failed to run the <b>{}<r> script of \"<b>{}<r>\":\n{}",
                     bstr::BStr::new(self.script_name()),
                     bstr::BStr::new(&self.package_name),
                     err,
@@ -904,7 +904,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
             }
             _ => {
                 Output::panic(format_args!(
-                    "error: Failed to run {} script from \"{}\" due to unexpected status\n{}",
+                    "error: Failed to run the {} script of \"{}\": unexpected status\n{}",
                     bstr::BStr::new(self.script_name()),
                     bstr::BStr::new(&self.package_name),
                     status,

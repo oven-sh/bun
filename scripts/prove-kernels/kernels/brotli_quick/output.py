@@ -12,13 +12,12 @@ from prover.ir.semantics import undefined
 from prover.ir.staged import resized
 from prover.values import Value, formula
 
-from .world import MAX_ROOM, SYMBOLS, WRITING, Generic, by_induction, down, local, most
-from .world import number, order, provided, symbol, up, wide
+from .world import MANY, MAX_ROOM, SYMBOLS, WRITING, Generic, Step, down, has_items, local, most
+from .world import number, order, provided, symbol, two_items, up, weight, wide
 
-MANY, WRITER = 1 << 19, (24, 8, {"at": (0, 8), "bits": (8, 8), "count": (16, 8)})
+WRITER = (24, 8, {"at": (0, 8), "bits": (8, 8), "count": (16, 8)})
 MAP, LITERALS = (64, 1, 1, lambda a: number(64)), (4 * MAX_ROOM, 4, 4, lambda a: 4 * (a.count + 16))
 below, at_most = lambda limit: lambda _, it: ULT(it, limit), lambda limit: lambda _, it: ULE(it, limit)
-is_short = lambda _, it: ULE(resized(it), 12)
 
 
 class MakeCode(Generic):
@@ -108,25 +107,26 @@ class Writing(Generic):
     def sets(self):
         return [f"{self.writer}.{it}" for it in WRITER[2]]
 
-    def flushed(self, writer, last, bits=7):
-        facts = {"writer": And(ULE(writer.at, last), ULE(writer.count, bits))}
+    def flushed(self, writer, first, last, bits=7):
+        facts = {"writer": And(order(first, writer.at, last), ULE(writer.count, bits))}
         return facts | {"output": ForAll(self.w.parts["output"], lambda at: ULE(at, wide(writer.at)))}
 
     def so_far(self, s, a, bytes_, bits=None):
         """`bits` is for the lowest six."""
-        name = "writer" if self.writer == "out" else "*writer"
+        name, first = "writer" if self.writer == "out" else "*writer", vars(a)[self.writer].at
         at, _, count = s.lanes(name, 8)
         at, is_defined = s.offset(at, self.w.parts["output"]), Not(formula(s.value(name).poison))
         now = SimpleNamespace(at=resized(at), count=count if bits is None else count & 63)
         facts = {"defined": And(is_defined, ULT(at, 1 << 31))}
-        return facts | self.flushed(now, vars(a)[self.writer].at + bytes_, 7 if bits is None else bits)
+        return facts | self.flushed(now, first, first + bytes_, 7 if bits is None else bits)
 
     def pre(self, s, a):
         has_space = order(self.most(a), self.most(a) + 8, self.w.space, 1 << 30)
-        return {"space": has_space} | self.flushed(vars(a)[self.writer], self.w.space - self.most(a) - 8)
+        return {"space": has_space} | self.flushed(vars(a)[self.writer], 0, self.w.space - self.most(a) - 8)
 
     def post(self, s, a, new, result):
-        return self.flushed(vars(new)[self.writer], vars(a)[self.writer].at + self.most(a))
+        first = vars(a)[self.writer].at
+        return self.flushed(vars(new)[self.writer], first, first + self.most(a))
 
 
 class WriteCode(Writing):
@@ -152,15 +152,12 @@ class WriteCode(Writing):
     def extra(self, s, a):
         return self.w.all_(s, "*extra_bits", a.size, below(64))
 
-    def codes(self, s, a):
-        return self.w.all_(s, "*codes", a.size)
-
     def pre(self, s, a):
-        facts = {"size": And(a.size & 31 == 0, order(32, a.size, 704), ULE(a.symbol_bits, 11))}
+        facts = {"size": And(a.size & 31 == 0, order(32, a.size, 704), ULE(a.symbol_bits, 11), ULE(a.is_hasty, 1))}
         return facts | super().pre(s, a) | self.extra(s, a) | self.w.all_(s, "*counts", a.size, at_most(MANY))
 
     def post(self, s, a, new, result):
-        return super().post(s, a, new, result) | self.codes(s, a)
+        return super().post(s, a, new, result) | self.w.all_(s, "*codes", a.size)
 
     def cuts(self, a):
         w, each = self.w, "for (size_t i = 0; i < used; ++i)"
@@ -231,7 +228,7 @@ class WriteCode(Writing):
             Loop("flat &= flat - 1)", flat, down("flat"), forget={"zeros": 4, "sums": 4}),
             Loop("i < first + 32;", appending, up("i"), lemmas=lambda s: appending(s) and {}),
             NthLoop(each, lambda s: is_in(s) | keys(s, "i"), up("i"), number=0),
-            NthLoop(each, lambda s: self.codes(s, a), up("i"), number=1 + (self.longest == 12)),
+            NthLoop(each, lambda s: self.w.all_(s, "*codes", a.size), up("i"), number=1 + (self.longest == 12)),
             Loop("length < 4;", lambda s: {"length": order(1, s["length"], 4)} | simple(s), up("length")),
             NthLoop(each, lambda s: is_in(s) | simple(s, resized(s["i"])), up("i"), number=3),
             NthLoop(each, describing, up("i"), defined=["count", "expected", "previous"], number=4),
@@ -263,9 +260,6 @@ class WriteLiteralCode(WriteCode):
     def extra(self, s, a):
         return {"literals": a.size == 256}
 
-    def codes(self, s, a):
-        return self.w.all_(s, "*codes", a.size, is_short)
-
 
 class WriteFixedCode(Writing):
     instances, writer, writes, most = 2, "writer", ["*counts", "output"], staticmethod(lambda a: number(14))
@@ -273,7 +267,7 @@ class WriteFixedCode(Writing):
 
     def __init__(self, world, function):
         self.symbols, self.slots = (64, 576) if "ILm64E" in function.name else (704, 704)
-        self.windows = {"tokens": (4 * MAX_ROOM, 8, 8, lambda a: 8 * a.count)}
+        self.windows = {"tokens": (8 * MAX_ROOM, 8, 8, lambda a: 16 * a.count)}
         self.windows["counts"] = 4 * self.slots, 4, 4, lambda a: number(4 * self.slots)
         super().__init__(world, function)
         field = lambda name, size: Value.of(BitVec(name, 8 * size))
@@ -291,7 +285,8 @@ class WriteFixedCode(Writing):
 
     def pre(self, s, a):
         facts = {"descriptions": self.are_short(s, Value.of(a.fixed)), "count": ULE(a.count, MAX_ROOM)}
-        facts |= self.w.all_(s, "*tokens", a.count, lambda _, it: ULT(symbol(it), self.slots))
+        is_in = lambda it: And(it & 1 == 0, ULT(it, 2 * a.count))
+        facts |= self.w.all_(s, "*tokens", is_in, lambda _, it: ULT(symbol(it), self.slots))
         return super().pre(s, a) | facts | self.w.all_(s, "*counts", number(self.slots), at_most(MANY))
 
     def post(self, s, a, new, result):
@@ -535,110 +530,95 @@ class CountBeyondAscii(Counting):
         return [Loop("i += kLanes)", lambda s: self.steps(s, self.lanes), up("i"), defined=["sum"])]
 
 
-def packed(w, s, name, count):
-    """Where the codes end."""
-    end = lambda it: If(it == 0, 0, w.get(s, name, it - 1))
-    facts = w.all_(s, name, count, lambda at, it: And(order(end(at), it, end(at) + 12), ULE(it, 12 * at + 12)))
-    return facts | {"packed": ForAll(w.parts["packed"], lambda at: ULT(at, wide(LShR(end(count), 3) + 8)))}
-
-
-class Pack(Counting):
-    writes, pointers = ["*literals", "packed"], {"codes": "literal_codes", "packed": "packed"}
-
-    def pending(self, s, a, done):
-        is_in = lambda it: And(UGE(it, done), ULT(it, a.count + 3), a.count != 0)
-        return self.w.all_(s, "*literals", is_in, below(256 * a.tree_count), " to do")
+class Spread(Step):
+    writes, reached = ["items"], ["state"]
 
     def pre(self, s, a):
-        facts = {"known": And(a.codes == 0, a.packed == 0, ULE(a.count, self.w.room - 40), ULE(a.tree_count, 8))}
-        return facts | self.pending(s, a, 0) | self.w.all_(s, "literal_codes", 256 * a.tree_count, is_short)
+        w, literals = self.w, a.state.settled_literals
+        facts = {"count": And(a.count == a.state.settled_commands, order(1, a.count, w.room), ULE(a.tree_count, 8))}
+        facts["room"] = order(literals, literals + 2 * a.count, w.room - 40)
+        facts["ends"] = w.gathered(s, a.state, a.count, literals)["literal_ends"]
+        return facts | w.all_(s, "literals", literals, below(256 * a.tree_count))
 
     def post(self, s, a, new, result):
-        return packed(self.w, s, "*literals", a.count)
+        return self.w.itemized(s, a.state.settled_literals + 2 * a.count, a.count, a.tree_count)
 
     def cuts(self, a):
-        def invariant(s):
+        w, literals = self.w, wide(a.state.settled_literals)
+
+        def outer(s):
             i = resized(s["i"])
-            facts = self.steps(s, 4, s["i"], s["count"] + 3) | packed(self.w, s, "*literals", i) | self.pending(s, a, i)
-            facts["end"] = And(s["end"] == If(i == 0, 0, self.w.get(s, "*literals", i - 1)), ULE(s["end"], 12 * i))
-            facts["last"] = Or(ULT(i, a.count), i == 0, ULE(self.w.get(s, "*literals", a.count - 1), s["end"]))
-            return facts | {"packed": ForAll(self.w.parts["packed"], lambda at: ULE(at, wide(LShR(s["end"], 3))))}
-
-        return [Loop("i += 4)", invariant, up("i"), defined=["bits", "end"])]
-
-
-class Commands(Writing):
-    writes, reached, windows = ["output"], ["state"], {"command_codes": (5632, 8, 8, lambda a: number(5632))}
-    most = staticmethod(lambda a: 14 * a.count + 2 * a.state.settled_literals)
-
-    def pre(self, s, a):
-        w, state = self.w, a.state
-        facts = {"count": And(a.count == state.settled_commands, ULE(a.count, LShR(w.room, 1)))}
-        facts["room"] = ULE(state.settled_literals, w.room - 40)
-        facts["ends"] = w.gathered(s, state, a.count, state.settled_literals)["literal_ends"]
-        facts |= w.coded(s, state, a.count) | w.all_(s, "*command_codes", number(704))
-        return facts | super().pre(s, a) | w.all_(s, "distance_codes", lambda it: w.is_code(state, it))
-
-    def done(self, s):
-        """How many literals."""
-        return If(s["i"] == 0, 0, self.w.get(s, "literal_ends", resized(s["i"]) - 1))
-
-    def writing(self, s, a):
-        facts = {"i": ULE(s["i"], s["count"]), "done": ULE(self.done(s), a.state.settled_literals)}
-        return facts | self.so_far(s, a, 14 * resized(s["i"]) + 2 * self.done(s))
-
-
-class WriteCommands(Commands):
-    def pre(self, s, a):
-        facts = {"start": self.w.has(s, "literals", -1, lambda it: it == 0)}
-        return super().pre(s, a) | facts | packed(self.w, s, "literals", a.state.settled_literals)
-
-    def cuts(self, a):
-        w, end = self.w, lambda s, it: self.w.get(s, "literals", it - 1)
-
-        def distant(s):
-            first, last, from_ = self.done(s), w.get(s, "literal_ends", resized(s["i"])), resized(s["from"])
-            by_induction(s, first, last, lambda s, it: order(from_, end(s, it), from_ + 12 * (it - first)))
-            by_induction(s, last, a.state.settled_literals, lambda s, it: ULE(resized(s["to"]), end(s, it)))
-            return {"began": s["from"]}
-
-        def copying(s):
-            bytes_ = 14 * resized(s["i"]) + 2 * self.done(s) + 7 + resized(LShR(s["from"] - s["began"], 3))
-            return {"from": order(s["began"], s["from"], s["to"])} | self.so_far(s, a, bytes_)
-
-        outer = lambda s: self.writing(s, a) | {
-            "from": And(s["from"] == wide(end(s, self.done(s))), ULE(s["from"], 1 << 20))
-        }
-        return [
-            Loop("i < count;", outer, up("i"), defined=["from"]),
-            Note("writer.Add(command +", note=distant),
-            Loop("from += 48)", copying, up("from")),
-        ]
-
-
-class WriteLongInserts(Commands):
-    def pre(self, s, a):
-        facts = {"trees": ULE(a.tree_count, 8)} | self.w.all_(s, "literal_codes", 256 * a.tree_count, is_short)
-        facts |= self.w.all_(s, "literals", a.state.settled_literals, below(256 * a.tree_count), " have codes")
-        return super().pre(s, a) | facts
-
-    def cuts(self, a):
-        at = lambda s, name: s.offset(name, self.w.parts["literals"])
+            facts = {"i": And(ULE(s["i"], s["count"]), s.offset("items", w.parts["items"]) == 4 * s["i"])}
+            facts["from"] = s["from"] == wide(If(i == 0, 0, w.get(s, "literal_ends", i - 1)))
+            facts["all"] = order(If(i == a.count, literals, 0), s["from"], literals)
+            facts["indices"] = s["indices"] == two_items(i)
+            return facts | w.itemized(s, resized(s["from"]) + 2 * i, a.count, a.tree_count)
 
         def inner(s):
-            facts = {"literal": And(at(s, "literal") & 3 == 0, order(32, at(s, "literal"), at(s, "end")))}
-            return facts | self.so_far(s, a, 14 * resized(s["i"]) + 7 + resized(LShR(at(s, "literal") - 32, 1)))
+            facts = {"from": ULE(s["from"], s["to"])}
+            return facts | w.itemized(s, resized(s["from"] + 2 * s["i"]) + 2, a.count, a.tree_count)
 
-        outer = lambda s: self.writing(s, a) | {"literal": at(s, "literal") == 32 + 4 * wide(self.done(s))}
+        return [Loop("i < count;", outer, up("i"), defined=["from"]), Loop("= eight(from)", inner, up("from"))]
+
+
+class WriteItems(Writing):
+    writes, reached, most = ["output"], ["state"], staticmethod(lambda a: a.most)
+
+    def pre(self, s, a):
+        w, limits = self.w, (a.state.settled_commands, a.tree_count)
+        facts = {"count": And(ULE(a.count, w.room - 16), ULE(2 * a.count + 64, a.most), a.out.at != 0)}
+        facts["limits"] = And(ULE(limits[0], LShR(w.room, 1)), ULE(limits[1], 8))
+        facts |= w.itemized(s, a.count + 16, *limits) | w.all_(s, "codes", lambda it: w.is_item(it, *limits))
+        return facts | super().pre(s, a)
+
+    def post(self, s, a, new, result):
+        return self.flushed(new.out, 0, a.out.at + a.most)
+
+    def cuts(self, a):
+        done, output = lambda s: s.offset("items", self.w.parts["items"]), self.w.parts["output"]
+
+        def writing(s):
+            at, first = s.offset("at", output), wide(a.out.at)
+            facts = {"at": order(first - 1, at, 1 << 31), "left": UGE(s["left"], -8)}
+            facts["room"] = ULE(at - first + 2 * wide(a.count) - done(s) + 64, wide(a.most) + 8)
+            return facts | {"output": ForAll(output, lambda it: ULT(it, at))}
+
+        eights = lambda s: {"done": ULT(done(s), 2 * wide(a.count) + 16), "even": done(s) & 1 == 0} | writing(s)
+        both = lambda s: {"twice": And(ULE(s["twice"], 2), done(s) == s["began"] + 8 * s["twice"])} | writing(s)
+        defined = dict(defined=["at", "bits", "left", "next"])
         return [
-            Loop("i < count;", outer, up("i"), defined=["others", "literal"]),
-            Loop("literal += 4)", inner, lambda s: ~at(s, "literal"), defined=["literal"]),
+            Loop("items < end;", eights, lambda s: ~done(s), note=lambda s: {"began": done(s)}, **defined),
+            Loop("twice < 2;", both, up("twice"), **defined),
+            Loop("+ 64) < most;", writing, up("i"), **defined),
         ]
+
+
+class Translate(Generic):
+    members, writes, reached, long = list(WRITING), ["*codes"], ["state"], ["result"]
+    windows = {"codes": (8 * MAX_ROOM, 8, 8, lambda a: 16 * a.count)}
+    windows["command_codes"] = 5632, 8, 8, lambda a: number(5632)
+    pointers = {"distance_codes": "distance_codes"}
+
+    def left(self, s, a, done):
+        has_code = lambda at, it: If(at & 1 == 0, ULT(symbol(it), 704), self.w.is_code(a.state, it))
+        return self.w.all_(s, "*codes", 2 * a.count, lambda at, it: Or(ULT(at, done), has_code(at, it)))
+
+    def pre(self, s, a):
+        facts = {"count": And(ULE(a.count, MAX_ROOM), a.distance_codes == 0)} | self.left(s, a, 0)
+        facts |= self.w.all_(s, "distance_codes", lambda it: self.w.is_code(a.state, it))
+        return facts | self.w.all_(s, "*command_codes", number(704))
+
+    def post(self, s, a, new, result):
+        return self.left(s, a, 2 * a.count)
+
+    def cuts(self, a):
+        invariant = lambda s: self.steps(s, 2, s["i"], MANY) | self.left(s, a, resized(s["i"]))
+        return [Loop("i += 2)", invariant, up("i"), defined=["bits"])]
 
 
 class Write(Writing):
-    structs, long = {"writer": WRITER}, ["writer.bits", "out", "position", "length", "result"]
-    writes = [*WRITING, "literals", "packed", "counts", "output"]
+    structs, long = {"writer": WRITER}, ["writer.bits", "out", "position", "length", "most", "result"]
+    writes = [*WRITING, "literals", "items", "codes", "counts", "output"]
     sets = ["state.had_contexts", "state.literal_cost", "tree_count"]
     options = {"variables": {"map": local(64, 1), "distance_bits": local(576, 1)}}
 
@@ -653,7 +633,7 @@ class Write(Writing):
     def pre(self, s, a):
         w, state = self.w, a.state
         facts = {"out": a.out + LShR(a.position, 3) == w.parts["output"].region.anchor}
-        facts["space"] = order(14 * state.settled_commands + 2 * state.settled_literals + 4096, w.space, 1 << 30)
+        facts["space"] = order(14 * state.settled_commands + 2 * state.settled_literals + 4224, w.space, 1 << 30)
         facts |= {"some": state.settled_commands != 0, "output": ForAll(w.parts["output"], lambda at: at == 0)}
         return w.symbols(s, self.ready(state)) | facts | w.far_enough()
 
@@ -669,13 +649,13 @@ class Write(Writing):
         now, settled, first = state.now_commands, state.settled_commands, state.settled_literals + skipped
         facts = self.w.counted(s, state, (BoolVal(False), lambda it: it), (now != settled, lambda _: now - settled))
         is_in = lambda it: And(UGE(it, first), ULT(it, state.now_literals))
-        return facts | self.w.all_(s, "literals", is_in, title=" after")
+        return facts | self.w.all_(s, "literals", is_in, title=" after") | self.w.coded(s, state, now, settled)
 
     def post(self, s, a, new, result):
         return self.finished(a, result) | self.rest(s, a.state)
 
     def cuts(self, a):
-        w, state, start = self.w, a.state, SimpleNamespace(out=SimpleNamespace(at=number(0)))
+        w, state, start = self.w, a.state, lambda it: SimpleNamespace(out=SimpleNamespace(at=number(it)))
         slots = w.of_kind("distance_symbols", state) + 31 & -32
 
         def counted(s):
@@ -683,28 +663,33 @@ class Write(Writing):
             facts = {"trees": order(1, s["trees"], 8)} | w.all_(s, "tallies", 256 * trees, at_most(MANY))
             facts |= provided(trees != 1, w.all_(s, "%map", number(64), below(8)))
             facts["literals after"] = self.rest(s, state, 16)["literals after"]
-            return facts | w.all_(s, "literals", state.settled_literals, below(256 * trees))
+            facts |= provided(has_items(state), w.itemized(s, weight(state) + 17, state.now_commands))
+            return facts | provided(
+                Not(has_items(state)), w.all_(s, "literals", state.settled_literals, below(256 * trees))
+            )
 
         def coding(s):
             tree, trees = resized(s["tree"]), resized(s["trees"])
-            facts = {"tree": ULE(s["tree"], s["trees"])} | w.all_(s, "literal_codes", 256 * tree, is_short)
+            facts = {"tree": ULE(s["tree"], s["trees"])} | w.all_(s, "codes", 256 * tree, title=" of literals")
             facts |= w.all_(s, "tallies", lambda it: order(256 * tree, it, 256 * trees - 1), at_most(MANY))
-            return facts | self.so_far(s, start, 504 + 272 * tree)
+            return facts | w.coded(s, state, state.now_commands) | self.so_far(s, start(1), 504 + 272 * tree)
 
         extra = lambda s: {"i": ULE(s["i"], 576)} | w.all_(s, "%distance_bits", most(s["i"], 136), below(64))
 
         def coded(s):
             facts = w.all_(s, "distance_codes", slots) | {"counts": self.rest(s, state)["counts"]}
-            return facts | self.so_far(s, start, 4088)
+            return facts | self.so_far(s, start(1), 4088)
 
-        written = lambda s: self.so_far(s, start, w.space - 8) | self.rest(s, state, 16)
+        written = lambda s: self.so_far(s, start(0), w.space - 8) | self.rest(s, state, 16)
+        spread = lambda s: w.itemized(s, resized(s["item_count"]) + 16, state.settled_commands, s["tree_count"])
         trees = lambda s: {"tree_count": resized(s["trees"])}
         return [
             Note("Regroup(map", note=trees),
-            Cut("state.had_contexts = trees", counted, note=trees),
+            Cut("const bool is_hasty", counted, note=trees),
             Loop("tree < trees", coding, up("tree")),
             Loop("i < slots;", extra, up("i")),
             Cut("[kNoDistance] =", coded),
+            Cut("const size_t others =", spread),
             Cut("if (count > 256)", written),
         ]
 
@@ -726,9 +711,11 @@ class BrotliQuickWrite(Write):
         def moving(s):
             i, first, less = resized(s["i"]), old.settled_commands, old.settled_literals
             get = lambda it: w.get(s, "literal_ends", it)
-            is_new = lambda at, it: order(If(at == 0, 0, get(at - 1)), it, old.now_literals - less)
+            is_last = lambda at, it: Or(at + 1 != old.now_commands, it == old.now_literals)
+            rises = lambda at, it: order(If(at == 0, 0, get(at - 1)), it, old.now_literals - less)
+            is_new = lambda at, it: And(rises(at, it), is_last(at + first, it + less))
             before = lambda at: If(at == i + first, If(i == 0, 0, get(i - 1)) + less, get(at - 1))
-            is_old = lambda at, it: And(order(before(at), it, old.now_literals), UGE(it, less))
+            is_old = lambda at, it: And(order(before(at), it, old.now_literals), UGE(it, less), is_last(at, it))
             facts = {"i": ULE(s["i"], wide(old.now_commands - first))} | w.all_(s, "literal_ends", i, is_new)
             return facts | w.all_(
                 s, "literal_ends", lambda it: order(i + first, it, old.now_commands - 1), is_old, " left"
@@ -741,5 +728,5 @@ class BrotliQuickWrite(Write):
 
 
 STEPS = [MakeCode, WriteLiteralCode, WriteCode, WriteFixedCode, Cluster, WriteContextMap, CountSomeByContext]
-STEPS += [CountByContext, CountByUtf8, Regroup, Count, CountBeyondAscii, Pack, WriteCommands, WriteLongInserts]
+STEPS += [CountByContext, CountByUtf8, Regroup, Count, CountBeyondAscii, Spread, WriteItems, Translate]
 STEPS += [Write, BrotliQuickWrite]

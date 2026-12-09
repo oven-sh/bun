@@ -22,6 +22,7 @@ pub(super) enum Topic {
     /// `super()` reads the `__proto__` of a class.
     Inheritance,
     DynamicImport,
+    BoundFunction,
     DataFile,
     CommonJsExports,
     Decorator,
@@ -59,6 +60,7 @@ pub(super) fn topic_code(topic: Topic) -> &'static str {
         Topic::Origin(reason) => origin_code(reason),
         Topic::Inheritance => "inheritance",
         Topic::DynamicImport => "dynamic-import",
+        Topic::BoundFunction => "bound-function",
         Topic::DataFile => "data-file",
         Topic::CommonJsExports => "commonjs-exports",
         Topic::Decorator => "decorator",
@@ -78,6 +80,11 @@ pub(super) fn topic_wording(topic: Topic) -> Wording {
             named: None,
             unnamed: "The compiler can't tell what this module exports, because it's loaded at run time",
             fix: "If you know the path, use a static import",
+        },
+        Topic::BoundFunction => Wording {
+            named: None,
+            unnamed: "The compiler can't follow a function or an object through bind()",
+            fix: "If this binds a function, write an arrow function, like value => object.method(value)",
         },
         Topic::DataFile => Wording {
             named: None,
@@ -105,7 +112,7 @@ fn cause_wording(cause: UnprovenCause) -> Wording {
         ),
         UnprovenCause::UnknownObject => (
             "The compiler can't tell what kind of object this is",
-            "Follow the object back to where it comes from. Copy data from outside with { id: Number(value.id) } or [...list].map(), fill arrays with push(), and don't mix instances of a class with literals",
+            "Follow the object back to where it comes from. Copy data from outside with { id: Number(value.id) }, fill arrays with push(), and don't mix instances of a class with literals",
         ),
         UnprovenCause::UnknownCallee => (
             "The compiler can't tell which function gets called",
@@ -113,7 +120,7 @@ fn cause_wording(cause: UnprovenCause) -> Wording {
         ),
         UnprovenCause::Untracked => (
             "The compiler can't tell the type of a value that's used here",
-            "Convert the value or check its type first, like Number(value) or typeof value === \"number\"",
+            "Check its type first, like typeof value === \"number\", or convert it once, where you get it. For a Date, use getTime()",
         ),
     };
     Wording {
@@ -131,12 +138,12 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
         TypeOriginReason::BuiltinResult | TypeOriginReason::CallResult => (
             Some(("The compiler can't tell what ", " returns")),
             "The compiler can't tell what kind of value this is",
-            "Copy what you need into an object of your own, like { id: Number(value.id) } or an instance of your class. For a list, copy each item with [...list].map()",
+            "Copy what you need into an object of your own, like { id: Number(value.id) } or an instance of your class. For a list, push a copy of each item into a new array",
         ),
         TypeOriginReason::PropertyRead => (
             Some(("The compiler can't tell what ", " holds")),
             "The compiler can't tell what kind of value is read here",
-            "If it doesn't change, read it once and convert it there, like Number(value), String(value) or [...list].map(String)",
+            "If it doesn't change, read it once and convert it there, like Number(value) or String(value). For a list, push each converted item into a new array",
         ),
         TypeOriginReason::OutsideCaller => (
             Some((
@@ -144,7 +151,7 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
                 ", so its arguments can be anything",
             )),
             "Code that the compiler can't see calls this function, so its arguments can be anything",
-            "Read what you need from the arguments once, at the start of the function, and convert it, like Number(value)",
+            "Read what you need from the arguments once, at the start of the function, and convert it, like Number(value). If bind() gets the function, write an arrow function there",
         ),
         TypeOriginReason::ExposedObject => (
             Some((
@@ -236,7 +243,7 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
         TypeOriginReason::ComputedName => (
             None,
             "The name of this property is only known at run time",
-            "Use a Map, or an array with numbers as indexes",
+            "Use a Map, or an array if the keys are small integers",
         ),
         TypeOriginReason::BuiltinProperty => (
             None,
@@ -254,7 +261,8 @@ fn origin_wording(reason: TypeOriginReason) -> Wording {
 pub(super) const FIX_WHERE_OBJECTS_ARE_PASSED_ON: &str = "Pass on only the values that are needed, like { id: user.id }, not the object or a spread of it";
 pub(super) const FIX_WHERE_EVAL_SEES_OBJECTS: &str =
     "eval() sees this variable. Read the fields before the loop";
-pub(super) const FIX_FOR_MAP_OF_UNKNOWN_LIST: &str = "Write [...list].map() in place of list.map(), so that the compiler knows the result is an array";
+pub(super) const FIX_FOR_MAP_OF_UNKNOWN_LIST: &str =
+    "Fill a new array with push() in place of this map(), so that the compiler knows it's an array";
 pub(super) const WORDING_OF_SHARED_TYPE: Wording = Wording {
     named: Some((
         "Data from outside gets the type ",
@@ -278,7 +286,7 @@ pub(super) fn fix_for_operand(topic: Topic) -> Option<&'static str> {
         Topic::DataFile | Topic::Origin(BuiltinResult | CallResult | PropertyRead)
     )
     .then_some(
-        "Convert the value before you use it, like Number(value), String(value) or [...list].map(String)",
+        "Convert the value once, where you get it, like Number(value) or String(value). For a list, push each converted item into a new array",
     )
 }
 

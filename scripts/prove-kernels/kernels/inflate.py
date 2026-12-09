@@ -38,6 +38,7 @@ FUNCTIONS = {
     "write": "(a: &mut Tokens, b: &[Segment], c: &mut Sheet<'_>) -> Written { a.write(b, c) }",
     "build": "(a: &mut Tables, b: &Litlens, c: &Distances, d: u32, e: u32, f: &mut Tokens) -> Option<u32>"
     " { a.build((b, c), d, e, f) }",
+    "precode": "(a: u64, b: &mut MaybeUninit<Precode>) -> bool { build_precode(a, b).is_some() }",
     "seek": "(a: &Tokens, b: usize, c: [usize; LANES]) -> [[u16; 2]; LANES] { a.seek(b, c) }",
     "push_literals": "(a: &mut Sheet<'_>, b: &Lane, c: Range<usize>) -> usize { a.push_literals(b, c) }",
 }
@@ -202,6 +203,15 @@ def behind(arch):
     return kernel(arch, "behind", [vec, out], enter, [], invariant, contracts={"anything": anything})
 
 
+def precode(arch, best=AVX2):
+    columns = result(512, 1)
+    enter = lambda s: s.call(BitVec("lens", 64), columns) or {}
+    postcondition = lambda s: {"defined": Or(s.result.term == 0, is_defined(s, columns))}
+    cuts = [Loop("symbol < sizeof(kShifts)", lambda s: {}, lambda s: ~s["symbol"])] * (best == AVX2)
+    dead = ["assume_init_ref"] * (best != AVX2)
+    return kernel(arch, "precode", [columns], enter, cuts, postcondition, best=best, dead=dead)
+
+
 def seek(arch):
     found, tokens = result(20, 2), numbers(arch, "tokens", "Tokens")
     bits, rows = Region("bits", Hostile(0, 40), align=8).parts[0], BitVec("rows", 64)
@@ -329,7 +339,8 @@ def write_literals(arch, is_slice):
 
     turn = "for (; left != 0; left--)"
     cuts = [
-        Loop(turn, it, lambda s: s["left"], within=name) for it, name in [(few, "GuessFew"), (many, "InflateGuess")]
+        Loop(turn, few, lambda s: s["left"], within="GuessFew"),
+        Loop(turn, many, lambda s: s["left"], within="InflateGuess", defined=["from", "count", "to"]),
     ]
 
     def taken(s):
@@ -419,6 +430,7 @@ def functions():
     }
     on_sheets |= {it.__name__: it for it in [push_literals, write_literals, write]}
     yield "is_supported/ssse3", partial(without_avx2, "x64-checks-on")
+    yield "precode/ssse3", partial(precode, "x64-checks-on", SSSE3)
     yield "push_literals/ssse3", partial(push_literals, "x64-checks-on", False, SSSE3)
     # What would not be safe if a load from the input were repeated.
     for arch in ("x64-checks-on-optimized", "arm64-checks-on-optimized"):
@@ -426,7 +438,7 @@ def functions():
     # What does not panic does the same without overflow checks.
     for arch, checks in product(("x64", "arm64"), ("on", "off")):
         arch = f"{arch}-checks-{checks}"
-        for it in [at, usual, slice_, behind, seek, look_up, build] * (checks == "on") + [look_up_one]:
+        for it in [at, usual, slice_, behind, precode, seek, look_up, build] * (checks == "on") + [look_up_one]:
             yield f"{it.__name__}/{arch}", partial(it, arch)
         for name, kind in product(on_sheets if checks == "on" else ["write"], ("slice", "tape")):
             yield f"{name}/{kind}/{arch}", partial(on_sheets[name], arch, kind == "slice")

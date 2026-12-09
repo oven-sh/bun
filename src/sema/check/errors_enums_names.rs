@@ -41,6 +41,7 @@ impl Checker<'_, '_> {
         // files too. The other passes only support source files.
         if hir.kind == FileKind::Declaration {
             self.check_built_in_global_names(file);
+            self.check_umd_globals(file);
             return;
         }
         self.check_built_in_global_names(file);
@@ -168,7 +169,28 @@ impl Checker<'_, '_> {
         if !self.module_options(file).isolated_modules || hir.enums.is_empty() {
             return;
         }
-        for &(e, scope) in &bound.free_idents {
+        let enums = hir.enums.iter().zip(bound.enum_symbol.iter());
+        let merged = enums.filter(|&(_, &symbol)| {
+            symbol.is_some() && bound.symbol(symbol).flags.contains(SymFlags::MERGED)
+        });
+        let merged: Vec<_> = merged.map(|(it, _)| hir[it.stmt].loc).collect();
+        if merged.is_empty() {
+            return;
+        }
+        // A name that the file declares farther out.
+        let index = self.exprs_by_kind(file);
+        let idents = index.of(ExprTag::Ident).iter();
+        let declared = idents.filter_map(|&e| {
+            let pos = hir[e].pos;
+            if !merged.iter().any(|it| it.pos <= pos && pos < it.end) {
+                return None;
+            }
+            bound.symbol_of_expr(e).some()?;
+            self.value_of_other_declaration(file, e)?;
+            Some((e, self.enclosing_scope_of_expr(file, e)))
+        });
+        let declared: Vec<_> = declared.collect();
+        for (e, scope) in bound.free_idents.iter().copied().chain(declared) {
             let ExprKind::Ident(name) = hir[e].kind else {
                 continue;
             };

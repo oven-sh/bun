@@ -16608,7 +16608,7 @@ it.skipIf(isWindows)("the progress line of a running script keeps its name while
     for await (const chunk of proc.stderr.pipeThrough(new TextDecoderStream())) {
       stderr += chunk;
       // The line is only drawn while the script runs.
-      if (hasLockfile && stderr.includes("... ")) lineDrawn.resolve();
+      if (hasLockfile && /(one|ano)\.\.\. /.test(stderr)) lineDrawn.resolve();
     }
     return [stderr, await proc.exited] as const;
   }

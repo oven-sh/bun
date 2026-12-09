@@ -95,7 +95,8 @@ class Head(Loop):
 @cache
 def module(arch, file=None, *edits, items=ITEMS):
     options = dict(crate="bun_brotli", source="src/brotli", not_inlined=[f"{it}.rs" for it in FILES])
-    return rust_module(arch, {"decoder/mod.rs": items}, edits={file: dict(edits)} if edits else {}, **options)
+    items = {"decoder/mod.rs": items, "streaming.rs": ""}
+    return rust_module(arch, items, edits={file: dict(edits)} if edits else {}, **options)
 
 
 class World:

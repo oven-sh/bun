@@ -3,6 +3,7 @@ use std::borrow::Cow;
 
 use bun_alloc::Arena;
 use bun_aot::load::source_provider::Failed;
+use bun_aot::module_list::ModuleInput;
 use bun_ast::{Loc, Log, Source};
 use bun_event_loop::AnyEventLoop;
 use bun_js_printer::Encoding;
@@ -11,6 +12,7 @@ use bun_resolver::compiled_program::compare_source_paths;
 use bun_sema::util::SharedSort;
 
 use super::assets::EmbeddedFiles;
+use super::metafile::list_inputs_of_pages;
 use super::services::{BuildContext, with_ast_scope};
 use crate::bundle_v2::bv2_impl::generate_unique_key;
 use crate::mal_prelude::*;
@@ -24,6 +26,8 @@ const NO_OUTPUT_FILE: u32 = u32::MAX;
 struct PageOutputs {
     manifests: Vec<Vec<u8>>,
     output_files: Vec<OutputFile>,
+    /// For a build that writes a metafile.
+    inputs: Vec<ModuleInput>,
 }
 
 /// `SourceProvider::bundle_pages`
@@ -39,8 +43,9 @@ pub(crate) fn bundle_pages(
     let PageOutputs {
         manifests,
         output_files,
+        inputs,
     } = create_page_outputs(context, pages, log)?;
-    embedded.embed_page_outputs(collect_client_files(output_files));
+    embedded.embed_page_outputs(collect_client_files(output_files), inputs);
     Ok(manifests)
 }
 
@@ -50,8 +55,8 @@ fn create_page_outputs(
     log: &mut Log,
 ) -> Result<PageOutputs, Failed> {
     with_ast_scope(|heap| {
-        let mut page_log = Log::init();
-        let mut transpiler = create_page_transpiler(context, heap, &raw mut page_log);
+        let page_log = Log::init();
+        let mut transpiler = create_page_transpiler(context, heap, &page_log);
         let any_loop = AnyEventLoop::default();
         let carrier = context.bundle();
 
@@ -68,10 +73,10 @@ fn create_page_outputs(
         bundle.completion = carrier.completion;
         bundle.file_map = carrier.file_map;
 
-        let result = run(&mut bundle, pages, heap);
+        let result = run(&mut bundle, pages, context.options().metafile, heap);
         drop(bundle);
 
-        let has_page_errors = page_log.errors > 0;
+        let has_page_errors = page_log.has_errors();
         page_log.append_to(log);
 
         result.map_err(|error| {
@@ -90,7 +95,7 @@ fn create_page_outputs(
 fn create_page_transpiler<'h>(
     context: &BuildContext,
     heap: &'h Arena,
-    log: *mut Log,
+    log: &'h Log,
 ) -> Transpiler<'h> {
     let mut transpiler = Transpiler::for_worker(context.bundle().transpiler(), heap, log);
 
@@ -100,7 +105,7 @@ fn create_page_transpiler<'h>(
     options.metafile_json_path = Box::default();
     options.metafile_markdown_path = Box::default();
     options.bytecode = false;
-    options.clear_output_dir();
+    options.output_dir = Box::default();
     options.entry_points = Box::default();
     options.compile_mode = CompileMode::Executable;
     options.public_path.clone_from(&context.module_prefix);
@@ -140,23 +145,25 @@ fn create_entry_source<'h>(pages: &[&[u8]], heap: &'h Arena) -> Source<'h> {
 fn run<'h>(
     bundle: &mut BundleV2<'h>,
     pages: &[&[u8]],
+    lists_inputs: bool,
     heap: &'h Arena,
 ) -> Result<PageOutputs, crate::Error> {
     bundle.unique_key = generate_unique_key();
     bundle.enqueue_entry_points_normal::<&[u8]>(&[])?;
 
     let mut source = create_entry_source(pages, heap);
-    let index = bundle.enqueue_parse_task2(
+    let entry_point = bundle.enqueue_parse_task2(
         &mut source,
         Loader::Js,
         Target::Bun,
         ModuleType::Esm,
         Default::default(),
     )?;
-    bundle.graph.entry_points.push(Index::init(index));
+    let entry_point = Index::init(entry_point);
+    bundle.graph.entry_points.push(entry_point);
 
     bundle.wait_for_parse();
-    if bundle.transpiler.log().errors > 0 {
+    if bundle.transpiler.log().has_errors() {
         return Err(crate::Error::BuildFailed);
     }
     bundle.fail_if_no_entry_points()?;
@@ -171,21 +178,26 @@ fn run<'h>(
     bundle.add_server_component_boundaries_as_extra_entry_points()?;
 
     let mut linker = LinkerContext::load(bundle, linker_graph, &reachable_files)?;
-    let mut chunks = linker.link(bundle.transpiler.log_mut())?;
-    if bundle.transpiler.log().errors > 0 {
+    let mut chunks = linker.link(bundle.transpiler.log())?;
+    if bundle.transpiler.log().has_errors() {
         return Err(crate::Error::BuildFailed);
     }
 
     let output_files = crate::linker_context_mod::generate_chunks_in_parallel::<false>(
         &mut linker,
-        bundle.transpiler.log_mut(),
+        bundle.transpiler.log(),
         &mut chunks,
     )?;
 
     let manifests = write_page_manifests(bundle, &linker.graph, &chunks, &output_files, pages)?;
+    let inputs = match lists_inputs {
+        true => list_inputs_of_pages(&linker, &chunks, entry_point),
+        false => Vec::new(),
+    };
     Ok(PageOutputs {
         manifests,
         output_files,
+        inputs,
     })
 }
 
@@ -243,7 +255,7 @@ fn report_page_count(
     bundled_count: usize,
     requested_count: usize,
 ) -> crate::Error {
-    bundle.transpiler().log_mut().add_error_fmt(
+    bundle.transpiler().log().add_error_fmt(
         None,
         Loc::EMPTY,
         format_args!("{bundled_count} pages were bundled, {requested_count} were asked for"),

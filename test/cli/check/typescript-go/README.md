@@ -36,10 +36,9 @@ that a checker creates first comes first. Two tests show the difference: `parseB
 and `temporal.types` are those of microsoft/TypeScript 5237fd46890956e4bb8177a1a05dcd69e4166560. A sync with an older
 version brings the old ones back.
 
-`bun check` measures the variances of a cycle of generic types from the cycle's first-declared type, as TypeScript 7.1
-does. In 7.0 the result depends on which type is compared first. One test shows the difference:
-`classVarianceResolveCircularity2.errors.txt` and `classVarianceResolveCircularity2.types` are those of
-microsoft/TypeScript 5237fd46890956e4bb8177a1a05dcd69e4166560. A sync with an older version brings the old ones back.
+A file in `overrides` replaces the one with that name in `/testdata/baselines/reference/submodule/compiler`. The bundle
+has what TypeScript 7.1 expects of `classVarianceResolveCircularity2`, and `bun check` measures the variances of generic
+types as 7.0 does. An empty `.errors.txt` means that no errors are expected.
 
 At 100 nested comparisons `bun check` assumes that the two types are related, as TypeScript 7.1 does. 7.0 gives up
 there and reports TS2321, and what it caches then depends on which comparison came first. One test shows the

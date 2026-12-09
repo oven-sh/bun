@@ -213,13 +213,9 @@ private:
 };
 
 // The require map lacks the compiled files.
-static bool hasLoadedCompiledCommonJSModule([[maybe_unused]] Zig::GlobalObject* globalObject)
+static bool hasLoadedCompiledCommonJSModule(Zig::GlobalObject* globalObject)
 {
-#if ENABLE(AOT)
     return isBunTest && globalObject->aotInstance() && JSC::AOT::hasLoadedCommonJSFile(globalObject);
-#else
-    return false;
-#endif
 }
 
 // LintNodes.cpp

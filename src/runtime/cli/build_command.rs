@@ -1,5 +1,6 @@
 use std::io::Write as _;
 
+use crate::cli::check_command::check_and_emit_declarations;
 use crate::cli::command::{Context, HotReload};
 use bun_bundler::bundle_v2::{self, BundleV2};
 use bun_bundler::linker_context::metafile_builder as MetafileBuilder;
@@ -201,8 +202,10 @@ impl BuildCommand {
         let writes_typed_files = ctx.bundler_options.dts
             && has_typescript_entry_point
             && skips_typed_files_for.is_none();
-        let type_check: Option<options::TypeCheck> = if ctx.bundler_options.dts {
-            Some(crate::cli::check_command::check_and_emit_declarations)
+        let type_check: Option<options::TypeCheck> = if ctx.bundler_options.library {
+            Some(|checked, log| check_and_emit_declarations(checked, log, true))
+        } else if ctx.bundler_options.dts {
+            Some(|checked, log| check_and_emit_declarations(checked, log, false))
         } else if ctx.bundler_options.check {
             Some(crate::cli::check_command::check_for_build_command)
         } else {

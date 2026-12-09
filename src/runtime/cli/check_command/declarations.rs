@@ -13,7 +13,8 @@ use bun_sema_driver::declaration_imports::{
     Declarations, Described, Import, IsExternal, Target, describe, resolve_imports,
 };
 use bun_sema_driver::host::{
-    Provided, check_entry_point_dirs, from_native, package_around, to_native, types_named_for,
+    Provided, check_entry_point_dirs, from_native, package_around, subpath_named_after, to_native,
+    types_named_for,
 };
 use bun_sema_driver::typed_files::{ModuleTypes, tsconfig_of_package};
 use bun_sema_driver::{Category, PlanOptions, Report, Request, ScriptKind, format};
@@ -112,7 +113,11 @@ pub(crate) fn take_module_types() -> Vec<ModuleTypes> {
     std::mem::take(&mut *MODULE_TYPES.lock())
 }
 
-pub(crate) fn check_and_emit_declarations(checked: TypeChecked, log: &bun_ast::Log) -> bool {
+pub(crate) fn check_and_emit_declarations(
+    checked: TypeChecked,
+    log: &bun_ast::Log,
+    writes_package_json: bool,
+) -> bool {
     let TypeChecked {
         cwd,
         tsconfig,
@@ -154,7 +159,7 @@ pub(crate) fn check_and_emit_declarations(checked: TypeChecked, log: &bun_ast::L
             source: Path::resolve(&[cwd, &as_written]).to_vec(),
             as_written,
             hand_written: None,
-            specifier: Vec::new(),
+            specifiers: Vec::new(),
         })
         .collect();
     let has_configuration = tsconfig.is_some()
@@ -177,16 +182,24 @@ pub(crate) fn check_and_emit_declarations(checked: TypeChecked, log: &bun_ast::L
         &mut entry_points.iter().map(|it| &it.source[..]),
         &mut sources.iter().map(|it| it.0),
     );
+    let written = (!outdir.is_empty()).then(|| from_native(&Path::resolve(&[cwd, outdir])));
+    let is_only = entry_points.len() == 1;
     let types_named_for = |source: &[u8]| {
         let root_dir = root_dir.filter(|_| is_javascript(source))?;
-        let in_root = bun_paths::strip_prefix(source, root_dir).filter(|_| !outdir.is_empty());
-        let in_outdir = in_root.map(|it| from_native(&Path::resolve(&[cwd, outdir, it])));
-        types_named_for(source, in_outdir.as_deref(), &build_files.inputs)
+        let in_root = bun_paths::strip_prefix(source, root_dir).map(bun_paths::to_portable);
+        // As in `find_exported_files`.
+        let published = match is_only {
+            true => Some(b".".to_vec()),
+            false => in_root.as_deref().map(subpath_named_after),
+        };
+        let published = published.filter(|_| writes_package_json);
+        let built = written.as_deref().zip(in_root.as_deref());
+        types_named_for(source, built, published, &build_files.inputs)
     };
     let outdir = Outdir::open(cwd, outdir);
     for it in &mut entry_points {
-        let (specifier, named) = types_named_for(&it.source).unwrap_or_default();
-        it.specifier = specifier;
+        let (specifiers, named) = types_named_for(&it.source).unwrap_or_default();
+        it.specifiers = specifiers;
         it.hand_written = match it.is_json() {
             true => Some([&it.source[..], b".d.cts"].concat()),
             false => (declaration_file_beside(&it.source).into_iter().chain(named))
@@ -362,8 +375,8 @@ struct EntryPoint {
     source: Vec<u8>,
     /// The declaration file that has its types.
     hand_written: Option<Vec<u8>>,
-    /// What imports it from its package. Empty unless it's JavaScript that is bundled.
-    specifier: Vec<u8>,
+    /// What can import it from its package. Empty unless it's JavaScript that is bundled.
+    specifiers: Vec<Vec<u8>>,
 }
 
 impl EntryPoint {
@@ -525,7 +538,7 @@ fn emit_file(
     })
 }
 
-/// `None`: the project has no `declare module` with the name that imports `entry_point`.
+/// `None`: the project has no `declare module` with a name that imports `entry_point`.
 fn describe_by_name(
     checker: &mut Checker<'_, '_>,
     file: FileId,
@@ -533,8 +546,8 @@ fn describe_by_name(
     described: &DescribedFiles,
     is_external: IsExternal<'_>,
 ) -> Option<()> {
-    let name = Some(&entry_point.specifier).filter(|it| checker.is_ambient_module(it))?;
-    let name = format_json_string_utf8(name, Default::default());
+    let specifier = (entry_point.specifiers.iter()).find(|it| checker.is_ambient_module(it))?;
+    let name = format_json_string_utf8(specifier, Default::default());
     let text = format!("export * from {name};");
     let imports = resolve_imports(checker, file, text.as_bytes(), is_external);
     let importer = DeclarationFile::new(Vec::new(), imports, Origin::Imported);
@@ -545,7 +558,7 @@ fn describe_by_name(
     };
     describe_imports(checker, file, &importer, described, is_external);
     let exports = checker.exports_and_properties(*module);
-    let first = (entry_points.iter()).find(|it| it.specifier == entry_point.specifier)?;
+    let first = (entry_points.iter()).find(|it| it.specifiers.contains(specifier))?;
     let assigned = checker.properties_assigned_at(&from_native(&first.source));
     let mut described = described.lock();
     let types = described.get_mut(source)?;

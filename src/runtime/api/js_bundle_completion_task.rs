@@ -256,7 +256,7 @@ fn check_types_and_emit_declarations(
     log: &bun_ast::Log,
 ) -> bool {
     bun_removable_features::removable_body!(Check, Abort, {
-        crate::cli::check_command::check_and_emit_declarations(checked, log)
+        crate::cli::check_command::check_and_emit_declarations(checked, log, false)
     })
 }
 

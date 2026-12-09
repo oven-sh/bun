@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync, symlinkSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
-import { join, relative } from "path";
+import { dirname, join, relative } from "path";
 
 async function bun(cwd: string, ...args: string[]) {
   await using proc = Bun.spawn({
@@ -164,18 +164,22 @@ describe.concurrent("bun build --dts", () => {
     expect(read("_.._/shared/shared.d.ts")).toBe(`export type Shared = number;\n`);
   });
 
-  test.each([
-    ["--format=esm", ": number"],
-    ["--no-bundle", " = 1"],
-  ])("%s: a JavaScript entry point whose types package.json names gets a declaration file", async (flag, type) => {
+  test.each<[string, string, object, string, ...string[]]>([
+    ["src/a.js", "out/a.d.ts", { module: "src/a.js" }, ": number"],
+    ["src/a.js", "out/a.d.ts", { module: "src/a.js" }, " = 1", "--no-bundle"],
+    ["lib/index.js", "dist/index.d.ts", { main: "dist/shapes.js" }, ": number"],
+    ["lib/index.js", "dist/index.d.ts", { main: "dist" }, ": number"],
+    ["src/a.js", "dist/a.d.ts", { main: "dist/index.js" }, " = 1"],
+    ["src/a/index.js", "dist/a/index.d.ts", { main: "dist/index.js" }, " = 1"],
+  ])("%s gets %s, and with %j the type is%s", async (entryPoint, written, fields, type, ...flags) => {
     using dir = tempDir("build-dts-named-types", {
-      "package.json": JSON.stringify({ name: "shapes", module: "src/a.js", types: "index.d.ts" }),
-      "src/a.js": `export const a = 1;\n`,
+      "package.json": JSON.stringify({ name: "shapes", types: "index.d.ts", ...fields }),
+      [entryPoint]: `export const a = 1;\n`,
       "index.d.ts": `export declare const a: number;\n`,
     });
-    const built = await bun(String(dir), "build", "./src/a.js", "--outdir", "out", "--dts", flag);
+    const built = await bun(String(dir), "build", `./${entryPoint}`, "--outdir", dirname(written), "--dts", ...flags);
     expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
-    expect(readFileSync(join(String(dir), "out/a.d.ts"), "utf8")).toBe(`export declare const a${type};\n`);
+    expect(readFileSync(join(String(dir), written), "utf8")).toBe(`export declare const a${type};\n`);
   });
 
   test.each([

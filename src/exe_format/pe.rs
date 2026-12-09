@@ -5,6 +5,7 @@ use core::mem::size_of;
 use core::ops::Range;
 
 use crate::native_code::NativeCode;
+use bun_sort::SortByNumber;
 
 // New error types for PE manipulation
 #[derive(thiserror::Error, strum::IntoStaticStr, Debug, Copy, Clone, Eq, PartialEq)]
@@ -209,7 +210,7 @@ fn move_resources(tree: &mut [u8], by: u32) -> Result<(), Error> {
             }
         }
     }
-    leaves.sort_unstable();
+    leaves.sort_numbers();
     leaves.dedup();
     for leaf in leaves {
         let address = word(tree, leaf)?.wrapping_add(by);

@@ -527,7 +527,7 @@ impl Checker<'_, '_> {
         let ty = self.jsx_effective_first_argument(file, e, signature);
         // Cacheable only if computed from the cached signature.
         if self.p.calls.get(&self.task, &(file, e)) == Some(resolved) {
-            (self.p.jsx_attributes_types).insert(&self.task, (file, j), ty);
+            (self.p.jsx_attributes_types).insert(&mut self.task, (file, j), ty);
         }
         Some(ty)
     }
@@ -631,7 +631,7 @@ impl Checker<'_, '_> {
         relation: Relation,
         check_mode: CheckMode,
         is_checked_once: bool,
-        report_errors: bool,
+        report: Option<&mut usize>,
     ) -> bool {
         let hir = self.hir(file);
         let ExprKind::Jsx(j) = hir[e].kind else {
@@ -656,6 +656,10 @@ impl Checker<'_, '_> {
         } else {
             attributes_type
         };
+        let reports_errors = report.is_some();
+        if let Some(from) = report {
+            *from = self.reported.len();
+        }
         let error_node = if tag.is_none() {
             (file, hir[e].pos, hir[j].opening_end)
         } else {
@@ -665,7 +669,7 @@ impl Checker<'_, '_> {
             && self.jsx_intrinsic_tag_name(file, tag).is_none()
             && let Some((least, factory, most)) = self.jsx_tag_expects_too_many_arguments(file, e)
         {
-            if !report_errors {
+            if !reports_errors {
                 return false;
             }
             // `entityNameToString`
@@ -694,7 +698,7 @@ impl Checker<'_, '_> {
             self.add_diagnostic(diagnostic);
             return false;
         }
-        let error_node = report_errors.then_some(error_node);
+        let error_node = reports_errors.then_some(error_node);
         let (source, target) = (check_attributes_type, param_type);
         self.check_jsx_attributes_related_to(file, e, source, target, relation, error_node)
     }

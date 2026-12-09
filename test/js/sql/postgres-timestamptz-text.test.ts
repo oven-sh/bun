@@ -72,7 +72,7 @@ async function decode(typeOid: number, texts: string[]): Promise<unknown[]> {
     cols: texts.map((_, i) => ({ name: `c${i}`, typeOid })),
     row: texts.map(text => Buffer.from(text)),
   };
-  const sql = new SQL({ url: `postgres://u@127.0.0.1:${mock.port}/db`, max: 1, connectionTimeout: 2 });
+  const sql = new SQL({ url: `postgres://u@127.0.0.1:${mock.port}/db`, max: 1 });
   try {
     const [row]: any = await sql`select 1`.simple();
     return texts.map((_, i) => row[`c${i}`]);

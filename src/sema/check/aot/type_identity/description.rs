@@ -2,6 +2,7 @@ use super::lanes::Lanes;
 use crate::check::aot::answers::{ClassRef, MemberName, ObjectMemberKind};
 use crate::check::aot::queries::Queries;
 use crate::program::{FileId, Sym};
+use bun_sort::SharedSort;
 use smallvec::SmallVec;
 
 pub(super) type Key = [u64; 2];
@@ -232,7 +233,7 @@ fn describe_members_in_order<'a>(
 }
 
 fn describe_listed_untyped_members(sorted: &mut [(&[u8], ObjectMemberKind)]) -> [u64; 2] {
-    sorted.sort_by(|left, right| left.0.cmp(right.0));
+    sorted.shared_sort_by(|left, right| left.0.cmp(right.0));
     let mut count = 0;
     for at in 0..sorted.len() {
         let later = sorted[at];

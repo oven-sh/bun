@@ -15,7 +15,7 @@ async function spawnServer(): Promise<{ child: ChildProcess; serverInfo: ServerI
   return new Promise((resolve, reject) => {
     const child = spawn(bunExe(), [join(import.meta.dir, "express-memory-leak-fixture.mjs")], {
       stdio: ["inherit", "inherit", "inherit", "ipc"],
-      env: { ...bunEnv, MIMALLOC_PURGE_DELAY: "0" },
+      env: bunEnv,
 
       serialization: "json",
     });

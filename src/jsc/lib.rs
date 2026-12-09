@@ -577,16 +577,14 @@ pub fn is_one_shot_eval_invocation() -> bool {
     false
 }
 
-extern "C" fn on_jsc_invalid_env_var(name: *const u8, len: usize) {
-    // SAFETY: C++ guarantees `name[..len]` is valid for the call.
-    let name = unsafe { bun_core::ffi::slice(name, len) };
+extern "C" fn on_jsc_invalid_env_var(name: bun_core::ffi::FfiSlice<'_>) {
     bun_core::err_generic!(
         "invalid JSC environment variable\n\n    <b>{}<r>\n\n\
 For a list of options, see this file:\n\n    \
 https://github.com/oven-sh/webkit/blob/main/Source/JavaScriptCore/runtime/OptionsList.h\n\n\
 Environment variables must be prefixed with \"BUN_JSC_\". This code runs before .env files are loaded, so those won't work here.\n\n\
 Warning: options change between releases of Bun and WebKit without notice. This is not a stable API, you should not rely on it beyond debugging something, and it may be removed entirely in a future version of Bun.",
-        bstr::BStr::new(name),
+        bstr::BStr::new(name.as_slice()),
     );
     bun_core::exit(1);
 }
@@ -938,7 +936,7 @@ pub struct WrapperGuard<'a, T, const MAPPED: bool = false> {
 }
 impl<'a, T> WrapperGuard<'a, T> {
     /// # Safety
-    /// `native` is null, or points to the struct that `wrapper` holds or to a part of it that is not `HasJsRef`, valid and only shared until `wrapper` is collected.
+    /// `native` is null, or points to the struct that `wrapper` holds or to a part of it that is neither `HasJsRef` nor refcounted, valid and only shared until `wrapper` is collected.
     #[doc(hidden)]
     pub unsafe fn new(wrapper: &'a JSValue, native: *mut T) -> Option<Self> {
         // SAFETY: forwarded.
@@ -1340,13 +1338,11 @@ impl LogJsc for bun_ast::Log {
         global: &JSGlobalObject,
         message: core::fmt::Arguments<'_>,
     ) -> JsResult<JSValue> {
-        let msgs = &self.msgs;
         // Cap at 256 — the consumer's stack buffer holds at most 256 JSValues.
-        let count = msgs.len().min(256);
-        match count {
+        self.msgs.with_taken(|msgs| match msgs.len().min(256) {
             0 => Ok(JSValue::UNDEFINED),
             1 => msg_to_js(&msgs[0], global),
-            _ => {
+            count => {
                 // On-stack array: conservative GC stack scan keeps these
                 // JSValues alive until `create_aggregate_error` stores them;
                 // a heap `Vec` is invisible to the scan, so a GC triggered by
@@ -1357,10 +1353,12 @@ impl LogJsc for bun_ast::Log {
                 }
                 global.create_aggregate_error(&errors_stack[..count], message)
             }
-        }
+        })
     }
     fn to_js_array(&self, global: &JSGlobalObject) -> JsResult<JSValue> {
-        JSValue::create_array_from_iter(global, self.msgs.iter(), |msg| msg_to_js(msg, global))
+        self.msgs.with_taken(|msgs| {
+            JSValue::create_array_from_iter(global, msgs.iter(), |msg| msg_to_js(msg, global))
+        })
     }
     fn to_js_aggregate_error(
         &self,
@@ -1465,7 +1463,7 @@ unsafe extern "C" {
     fn JSCInitialize(
         env: *const *const c_char,
         count: usize,
-        cb: extern "C" fn(name: *const u8, len: usize),
+        cb: extern "C" fn(name: bun_core::ffi::FfiSlice<'_>),
         eval_mode: bool,
         one_shot_startup: bool,
         short_lived_globals: bool,

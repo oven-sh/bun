@@ -211,6 +211,10 @@ pub struct Scratch {
     html_opens: lexer::HtmlOpens,
     /// True if the last parsed text has a top-level `await` and every one of them could be a name: `await (a)`.
     has_only_ambiguous_awaits: bool,
+    /// For the next parse.
+    first_parse: parser::FirstParse,
+    /// From the last first parse.
+    recorded_first_parse: parser::FirstParse,
 }
 
 impl Scratch {
@@ -430,6 +434,20 @@ mod entries_tests {
             let (short, whole) = (count_entries(text, true), count_entries(text, false));
             assert_eq!((short, whole.2), ((1, whole.1, false), false), "{text}");
         }
+    }
+
+    #[test]
+    fn a_module_with_an_error_is_parsed_again_only_if_await_is_a_name_in_it() {
+        let count = |rest: &str| count_entries(&format!("export const a: = 1;\n{rest}"), false).0;
+        let without_await = count("export async function f() {}");
+        for rest in [
+            "// await\nexport async function f() {}",
+            "export const text = 'await';",
+            "export async function f(p: Promise<void>) { await p; }",
+        ] {
+            assert_eq!(count(rest), without_await, "{rest}");
+        }
+        assert_ne!(count("await (a);"), without_await);
     }
 
     #[test]

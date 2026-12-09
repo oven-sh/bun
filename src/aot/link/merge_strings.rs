@@ -3,7 +3,7 @@ use crate::ir::parallel::map_each;
 use crate::ir::{Id, InParallel, StringId, StringTable, for_each_mut};
 use crate::statistics::{Stage, StepClock};
 use bun_sema::util::SharedSort;
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 use core::cmp::Ordering;
 use core::ops::Range;
 

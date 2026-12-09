@@ -4,7 +4,6 @@ use crate::node::fs as node_fs;
 #[cfg(not(target_os = "freebsd"))]
 use crate::webcore::blob::MAX_SIZE;
 use crate::webcore::blob::creating_parents;
-use crate::webcore::blob::fd_job::Target;
 use crate::webcore::blob::write_file::{note_written, settle};
 use crate::webcore::blob::{SizeType, Store};
 use crate::webcore::node_types::PathOrFileDescriptor;
@@ -22,8 +21,6 @@ use bun_sys::{File, MaybeOwnedFile, Stat};
 pub(crate) struct CopyFile {
     destination: RefPtr<Store>,
     source: RefPtr<Store>,
-    destination_file: Target,
-    source_file: Target,
     /// What the store knew when the copy was asked for.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     destination_cached_mode: Mode,
@@ -77,12 +74,10 @@ impl CopyFile {
         new_mode: Option<Mode>,
     ) -> JSValue {
         let copy = CopyFile {
-            destination_file: Target::of(&destination),
-            source_file: Target::of(&source),
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            destination_cached_mode: destination.data.as_file().mode,
+            destination_cached_mode: destination.data.as_file().mode(),
             #[cfg(any(target_os = "linux", target_os = "android"))]
-            destination_is_atty: destination.data.as_file().is_atty.unwrap_or(false),
+            destination_is_atty: destination.data.as_file().is_atty(),
             destination,
             source,
             offset,
@@ -98,12 +93,12 @@ impl CopyFile {
     }
 
     fn opens_destination(&self) -> bool {
-        !matches!(self.destination_file, Target::Fd(_))
+        !self.destination.data.as_file().pathlike.is_fd()
     }
 
     fn copy(&mut self) -> Result<SizeType, Box<SystemError>> {
-        let source_file = &self.source_file.get();
-        let destination_file = &self.destination_file.get();
+        let source_file = &self.source.data.as_file().pathlike;
+        let destination_file = &self.destination.data.as_file().pathlike;
 
         #[cfg(not(target_os = "macos"))]
         let known_stat: Option<Stat> = None;

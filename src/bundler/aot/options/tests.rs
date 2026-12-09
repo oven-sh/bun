@@ -37,7 +37,7 @@ impl Default for Case<'_> {
     }
 }
 
-fn default_options<'a>(log: &mut Log) -> BundleOptions<'a> {
+fn default_options<'a>(log: &Log) -> BundleOptions<'a> {
     Fs::FileSystem::init(None).ok().expect("file system");
     let transform = api::TransformOptions {
         target: Some(api::Target::bun),
@@ -79,10 +79,9 @@ fn convert<R>(
 }
 
 fn errors(log: &Log) -> Vec<String> {
-    let messages = log.msgs.iter();
-    messages
-        .map(|message| bstr::BStr::new(&message.data.text).to_string())
-        .collect()
+    let text = |message: &bun_ast::Msg| bstr::BStr::new(&message.data.text).to_string();
+    log.msgs
+        .with_taken(|messages| messages.iter().map(text).collect())
 }
 
 fn convert_code(configure: impl FnOnce(&mut BundleOptions<'_>)) -> CodeOptions {

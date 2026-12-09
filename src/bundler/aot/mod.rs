@@ -30,6 +30,7 @@ use bun_resolver::package_names::{
     BuildPaths, FurtherPackageName, PackageName, PathAlias, add_hidden_names, add_written_names,
 };
 use bun_sema_driver::Libs;
+use bun_sort::SharedSort;
 use core::ptr::NonNull;
 pub use database_log::read_database_with_log;
 pub use metafile::{MetafileFiles, MetafileOutput, write_metafile, write_metafile_files};
@@ -58,9 +59,6 @@ pub struct AotBuildRequest<'r, 'a> {
     pub outfile: Option<&'r [u8]>,
     /// The real path of the file that the executable replaces, if any.
     pub replaced_file: Option<&'r [u8]>,
-    /// `transpiler.log`. The resolver and the bundler write through that pointer while the build
-    /// runs, so no reference to the log is held across a call that may reach them.
-    pub log: *mut Log,
     pub arena: &'a bun_alloc::Arena,
     pub event_loop: EventLoop,
     pub worker_pool: Option<NonNull<bun_threading::ThreadPool>>,
@@ -126,7 +124,6 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         module_prefix,
         outfile,
         replaced_file,
-        log,
         arena,
         event_loop,
         worker_pool,
@@ -134,6 +131,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         file_map,
         typescript_libs,
     } = request;
+    let log = transpiler.log();
 
     if let Some(outfile) = outfile {
         transpiler.resolver.pass_over_outfile(outfile);
@@ -152,8 +150,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         working_directory: crate::bun_fs::FileSystem::get().top_level_dir(),
         node_path: transpiler.env().get(b"NODE_PATH"),
     };
-    // SAFETY: the log outlives the build, and nothing below this call reaches the transpiler.
-    let Some(options) = options_from_bundler(&input, unsafe { &mut *log }) else {
+    let Some(options) = options_from_bundler(&input, log) else {
         return Err(AotBuildFailure {
             stage: None,
             is_internal_error: false,
@@ -211,8 +208,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
     .with_assets(assets_by_absolute_paths, assets_root);
     let mut said_by_compiler = Log::init();
     let result = bun_aot::compile(&options, &services, &mut said_by_compiler);
-    // SAFETY: the log outlives the build, and the reference ends with the statement.
-    said_by_compiler.append_to(unsafe { &mut *log });
+    said_by_compiler.append_to(log);
 
     let levels_above_root = match &result {
         Ok(compilation) => compilation.levels_above_root,
@@ -280,13 +276,13 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             imported: name.public_path_for_import.clone(),
             hides_other_paths: false,
         }));
-        further_package_names.sort_by(|a, b| a.path.cmp(&b.path));
+        further_package_names.shared_sort_by(|a, b| a.path.cmp(&b.path));
     }
     drop(bundle);
     bun_sema_driver::wake_idle_region_threads();
 
     match result {
-        Ok(compilation) => {
+        Ok(mut compilation) => {
             let names = output::EntryPointNames {
                 module_prefix,
                 levels_above_root,
@@ -298,6 +294,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
                 sources.any(|source| source.source_path == replaced)
                     || embedded.iter().any(|file| &*file.src_path == replaced)
             });
+            let prefixed_forms = core::mem::take(&mut compilation.prefixed_forms);
             let mut build = output::finish_build(compilation, &names, embedded);
             build.is_source_replaced = is_source_replaced;
             build.package_names = package_names;
@@ -306,6 +303,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             build.files_for_file_system = files_for_file_system;
             build.loaders_given_to_build =
                 bun_aot::module_keys::encode_loaders_given_to_build(&options.load.loaders);
+            build.loaders_given_to_build.extend(prefixed_forms);
             build.path_aliases = path_aliases;
             build.root_directory = options.paths.root_directory;
             Ok(build)

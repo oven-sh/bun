@@ -196,7 +196,7 @@ describe("ChildProcess spawn bad stdio", () => {
       let cmd =
         target === "sleep"
           ? // The process can exit before returning which breaks tests.
-            ((target = ""), `${bunExe()} -e "setTimeout(() => {}, 100)"`)
+            ((target = ""), `${bunExe()} -e "process.stdin.resume()"`)
           : `${bunExe()} ${path.join(import.meta.dir, "spawned-child.js")}`;
       if (target) cmd += " " + target;
       const child = exec(cmd, options, async (err, stdout, stderr) => {

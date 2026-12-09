@@ -4,7 +4,7 @@ use bun_sema::hir::{File, NodeData};
 use bun_sema::import_sites::{ImportSite, ImportSiteKind, ImportSpecifier};
 use bun_sema::program::{FileId, Files};
 use bun_sema::resolve::{FinishedFile, parent_directory};
-use bun_sema::util::SharedSort;
+use bun_sema::util::{FxHashSet, SharedSort};
 use bun_sema_driver::host::from_argument;
 
 use crate::diagnostics::range_of_node;
@@ -59,18 +59,41 @@ pub(crate) struct FilesNamedWithQueries {
     pub unspelled_at: Option<u32>,
 }
 
+fn split_whole_path_from_query<'f>(
+    files: &'f Files<'_>,
+    importer: FileId,
+    text: Atom,
+) -> Option<(Vec<u8>, &'f [u8])> {
+    let text = files.atoms.bytes(text);
+    let (path, query) = text.split_at(index_of_char_usize(text, b'?')?);
+    if !matches!(path, [b'/', ..] | [b'.', b'/', ..] | [b'.', b'.', b'/', ..]) {
+        return None;
+    }
+    let folder = parent_directory(files.module(importer).file_name());
+    Some((from_argument(folder, path), query))
+}
+
+pub(super) fn add_paths_with_query(
+    files: &Files<'_>,
+    importer: FileId,
+    text: Atom,
+    paths: &mut FxHashSet<Vec<u8>>,
+) {
+    let Some((whole, query)) = split_whole_path_from_query(files, importer, text) else {
+        return;
+    };
+    if let Some(file) = find_file_in_front_of_query(files, importer, text) {
+        paths.insert([files.module(file).file_name(), query].concat());
+    }
+    paths.insert([&whole[..], query].concat());
+}
+
 pub(super) fn find_file_in_front_of_query(
     files: &Files<'_>,
     importer: FileId,
     text: Atom,
 ) -> Option<FileId> {
-    let text = files.atoms.bytes(text);
-    let path = &text[..index_of_char_usize(text, b'?')?];
-    if !matches!(path, [b'/', ..] | [b'.', b'/', ..] | [b'.', b'.', b'/', ..]) {
-        return None;
-    }
-    let folder = parent_directory(files.module(importer).file_name());
-    let whole = from_argument(folder, path);
+    let (whole, _) = split_whole_path_from_query(files, importer, text)?;
     let with_end = |stem: &[u8], end: &[u8]| files.by_path.get(&[stem, end].concat());
     if let Some(file) = files.by_path.get(&whole) {
         return Some(file);

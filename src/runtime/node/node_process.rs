@@ -140,21 +140,9 @@ pub(crate) extern "C" fn Bun__Node__getRedirectWarnings() -> bun_core::String {
 
 /// Appends the bytes to the file at `path`, which it creates where there is none, as `fs.appendFileSync` does.
 /// False where a step fails.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__Node__appendToFile(
-    path: *const u8,
-    path_len: usize,
-    bytes: *const u8,
-    len: usize,
-) -> bool {
+// HOST_EXPORT(Bun__Node__appendToFile, c)
+pub(crate) fn append_to_file(path: &[u8], bytes: &[u8]) -> bool {
     use bun_sys::{File, O};
-    // SAFETY: the caller passes two live spans, which nothing writes to during the call.
-    let (path, bytes) = unsafe {
-        (
-            core::slice::from_raw_parts(path, path_len),
-            core::slice::from_raw_parts(bytes, len),
-        )
-    };
     match File::openat(
         bun_sys::Fd::cwd(),
         path,

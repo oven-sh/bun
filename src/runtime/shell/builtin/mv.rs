@@ -7,7 +7,7 @@ use bun_ptr::BackRef;
 
 use crate::node::fs::{is_on_disk_at, note_moved_shell_operand, refuse_move};
 use crate::shell::ExitCode;
-use crate::shell::builtin::{BadFlag, Builtin, IoKind, Kind, State};
+use crate::shell::builtin::{Arg, BadFlag, Builtin, IoKind, Kind, State, split_flags};
 use crate::shell::interpreter::{
     Interpreter, NodeId, OwnedFd, PoolTask, ShellTask, ShellWork, names_two_files, shell_lstatat,
     shell_openat, shell_statat,
@@ -25,8 +25,8 @@ pub(crate) struct Mv {
     err: Option<bun_sys::Error>,
 }
 
-pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
-    let (flags, operands) = Builtin::of(interp, cmd).split_flags();
+pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &mut Vec<Arg>) -> Yield {
+    let (flags, operands) = split_flags(args);
     let mut no_clobber = false;
     for ch in flags.iter().flat_map(|flag| flag.iter().skip(1)) {
         match ch {
@@ -43,7 +43,8 @@ pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
     let task = ShellMvCheckTargetTask {
         cmd,
         cwd: Builtin::cwd(interp, cmd),
-        target: ZBox::from_bytes(target.get()),
+        target: ZBox::from_bytes(target),
+        args: core::mem::take(args),
         no_clobber,
         result: Ok(None),
     };
@@ -57,6 +58,7 @@ pub(crate) struct ShellMvCheckTargetTask {
     pub(crate) cmd: NodeId,
     pub(crate) cwd: bun_sys::Fd,
     pub(crate) target: ZBox,
+    args: Vec<Arg>,
     /// `-n` — do not overwrite an existing file
     no_clobber: bool,
     /// `Ok(Some(fd))` → directory; `Ok(None)` → not a directory; `Err(e)` →
@@ -74,9 +76,9 @@ impl ShellWork for ShellMvCheckTargetTask {
             Err(e) => Err(e),
         };
     }
-    fn run_from_main_thread(&mut self, interp: &Interpreter) -> Yield {
+    fn run_from_main_thread(&mut self, interp: &mut Interpreter) -> Yield {
         let cmd = self.cmd;
-        let [sources @ .., _] = Builtin::of(interp, cmd).split_flags().1 else {
+        let [sources @ .., _] = split_flags(&self.args).1 else {
             return Builtin::fail_usage(interp, cmd, USAGE);
         };
         let target = BStr::new(self.target.as_bytes());
@@ -110,7 +112,7 @@ impl ShellWork for ShellMvCheckTargetTask {
         for batch in batches {
             tasks.push(ShellMvBatchedTask {
                 cmd,
-                sources: batch.iter().map(|it| ZBox::from_bytes(it.get())).collect(),
+                sources: batch.iter().map(ZBox::from_bytes).collect(),
                 was_on_disk: batch.iter().map(|it| is_on_disk_at(cwd, it)).collect(),
                 target: self.target.clone(),
                 target_fd: fd,
@@ -179,7 +181,7 @@ impl ShellWork for ShellMvBatchedTask {
         }
     }
 
-    fn run_from_main_thread(&mut self, interp: &Interpreter) -> Yield {
+    fn run_from_main_thread(&mut self, interp: &mut Interpreter) -> Yield {
         let cmd = self.cmd;
         let bltn = Builtin::of_mut(interp, cmd);
         let State::Mv(mv) = &mut bltn.state else {
@@ -190,11 +192,13 @@ impl ShellWork for ShellMvBatchedTask {
             bltn.stop.store(true, Ordering::SeqCst);
             mv.err.get_or_insert(e);
         }
+        let is_last = mv.running == 0;
+        let err = mv.err.take_if(|_| is_last);
         self.note_moved(Builtin::shell(interp, cmd).cwd());
-        if mv.running > 0 {
+        if !is_last {
             return Yield::suspended();
         }
-        let Some(e) = mv.err.take() else {
+        let Some(e) = err else {
             return Builtin::done(interp, cmd, 0);
         };
         let message = Kind::Mv.task_error(&e);

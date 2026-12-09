@@ -3,7 +3,7 @@
 use bun_core::strings;
 
 use crate::format::{Field, SEE_ZIP64_32, flag, safe_integer, take_bytes};
-use crate::{Problem, append, text};
+use crate::{Encryption, Problem, append, text};
 
 pub(crate) mod id {
     pub(crate) const ZIP64: u16 = 0x0001;
@@ -17,6 +17,7 @@ pub(crate) mod id {
     pub(crate) const ASI_UNIX: u16 = 0x756e;
     pub(crate) const INFO_ZIP_UNIX_2: u16 = 0x7855;
     pub(crate) const INFO_ZIP_UNIX_3: u16 = 0x7875;
+    pub(crate) const AES: u16 = 0x9901;
 }
 
 /// An id and a length.
@@ -221,6 +222,38 @@ pub(crate) fn link_targets(extra: &[u8]) -> impl Iterator<Item = &[u8]> {
     (bodies.filter_map(|it| it.1.get(12..))).filter(|target| !target.is_empty())
 }
 
+fn aes_fields(extra: &[u8]) -> impl Iterator<Item = &[u8]> {
+    (fields(extra).filter(|it| it.0 == id::AES)).map(|it| it.1)
+}
+
+/// And the compression method
+pub(crate) fn aes(extra: &[u8]) -> Option<(Encryption, u16)> {
+    match *aes_fields(extra).next()? {
+        [
+            version @ (1 | 2),
+            0,
+            b'A',
+            b'E',
+            strength @ 1..=3,
+            low,
+            high,
+            ..,
+        ] => {
+            let (key_len, has_crc32) = (8 + 8 * strength, version == 1);
+            let method = u16::from_le_bytes([low, high]);
+            Some((Encryption::Aes { key_len, has_crc32 }, method))
+        }
+        _ => None,
+    }
+}
+
+/// Nobody can go by one that has no strength, which is what a writer has kept the place with.
+pub(crate) fn has_one_aes_field(central: &[u8], local: &[u8]) -> bool {
+    let mut all = aes_fields(central).chain(aes_fields(local));
+    let first = all.next();
+    all.all(|it| Some(it) == first || it.get(4) == Some(&0))
+}
+
 /// `st_mode`, in fields that few readers know.
 pub(crate) fn unix_modes(extra: &[u8]) -> impl Iterator<Item = u16> {
     fields(extra).filter_map(|(id, body)| {
@@ -241,9 +274,17 @@ pub(crate) fn unix_modes(extra: &[u8]) -> impl Iterator<Item = u16> {
 /// 4.6.9
 struct UnicodePath<'a> {
     version: u8,
-    /// An empty one says that the name is UTF-8, and is not counted as one.
-    is_for_name: bool,
+    has_crc32_of_name: bool,
     path: &'a [u8],
+}
+
+impl UnicodePath<'_> {
+    const VERSION: u8 = 1;
+
+    /// An empty one says that the name is UTF-8, and is not counted as one.
+    fn is_for_name(&self) -> bool {
+        self.has_crc32_of_name && !self.path.is_empty()
+    }
 }
 
 fn all_unicode_paths<'a>(extra: &'a [u8], name: &'a [u8]) -> impl Iterator<Item = UnicodePath<'a>> {
@@ -254,7 +295,7 @@ fn all_unicode_paths<'a>(extra: &'a [u8], name: &'a [u8]) -> impl Iterator<Item 
         let crc32 = *crc32.get_or_insert_with(|| bun_highway::crc32(0, name));
         Some(UnicodePath {
             version,
-            is_for_name: written_for == crc32 && !path.is_empty(),
+            has_crc32_of_name: written_for == crc32,
             path,
         })
     })
@@ -262,9 +303,15 @@ fn all_unicode_paths<'a>(extra: &'a [u8], name: &'a [u8]) -> impl Iterator<Item 
 
 /// The names in Unicode Path fields that were written for `name`.
 pub(crate) fn unicode_paths<'a>(extra: &'a [u8], name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
-    const VERSION: u8 = 1;
-    let known = all_unicode_paths(extra, name).filter(|it| it.version == VERSION && it.is_for_name);
+    let known = all_unicode_paths(extra, name)
+        .filter(|it| it.version == UnicodePath::VERSION && it.is_for_name());
     (known.map(|it| it.path)).filter(|path| strings::is_valid_utf8(path))
+}
+
+pub(crate) fn marks_as_utf8(extra: &[u8], name: &[u8]) -> bool {
+    all_unicode_paths(extra, name)
+        .any(|it| it.version == UnicodePath::VERSION && it.has_crc32_of_name && it.path.is_empty())
+        && strings::is_valid_utf8(name)
 }
 
 /// Whether readers that look for a Unicode Path field all come to the same name.
@@ -309,5 +356,5 @@ fn unicode_paths_agree(extra: &[u8], name: &[u8], flags: u16) -> bool {
             || strings::split(first, b"\xc1\xbf").eq(strings::split(taken, b"\x7f")));
     // Some take any version, and some take a field to be written for the one in front of it.
     (!taken.is_ascii() || text::may_stand_for(name, taken))
-        && all.all(|it| it.path == first && (!it.is_for_name || is_taken))
+        && all.all(|it| it.path == first && (!it.is_for_name() || is_taken))
 }

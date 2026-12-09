@@ -266,6 +266,8 @@ test.concurrent("abort() errors a fully-buffered fetch response body", async () 
       e => ({ rejected: true, name: (e as Error).name }),
     );
     expect(second).toEqual({ rejected: true, name: "AbortError" });
+    // Held up to here, see the next test.
+    expect(res.status).toBe(200);
   }
 
   // abort() before a body consumer: arrayBuffer() rejects.
@@ -290,7 +292,23 @@ test.concurrent("abort() errors a fully-buffered fetch response body", async () 
     const reason = new Error("boom");
     ac.abort(reason);
     await expect(reader.read()).rejects.toBe(reason);
+    expect(res.status).toBe(200);
   }
+});
+
+// The listener belongs to the Response and is collected with it.
+test.failing("abort() errors a fully-buffered fetch response body whose Response nothing holds", async () => {
+  await using server = Bun.serve({ port: 0, fetch: () => new Response("hello") });
+  const controller = new AbortController();
+  const streams: ReadableStream[] = [];
+  for (let i = 0; i < 20; i++) streams.push((await fetch(server.url, { signal: controller.signal })).body!);
+  for (let i = 0; i < 2; i++) {
+    await new Promise(resolve => setImmediate(resolve));
+    Bun.gc(true);
+  }
+  controller.abort();
+  const reads = await Promise.allSettled(streams.map(stream => stream.getReader().read()));
+  expect(reads.map(read => read.status)).toEqual(Array(20).fill("rejected"));
 });
 
 // Fetch spec "abort a fetch" step 4 errors the body with the signal's abort reason, so every

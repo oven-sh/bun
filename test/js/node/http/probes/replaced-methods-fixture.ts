@@ -172,7 +172,13 @@ runProbe(async () => {
         beforeResponding = undefined;
         if (replacesOnSocket) {
           reused.discard();
-          await untilDestroyed(current.socket);
+          const socket = current.socket!;
+          // Past the replacement, which would record how often the wait looks.
+          await untilDestroyed({
+            get destroyed() {
+              return Reflect.get(Object.getPrototypeOf(socket), "destroyed", socket);
+            },
+          });
         } else {
           current = {};
           log("the connection serves another request:", await reused.release());

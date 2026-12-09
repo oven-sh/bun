@@ -579,7 +579,7 @@ public:
 
     /* The socket must be corked, with the 101 already written. The caller adopts it in place: onData tells the upgrade by the kind of its socket. */
     void destroyForUpgrade() {
-        static_assert(sizeof(UpgradedSocketData) + 128 <= sizeof(HttpResponseData<SSL>));
+        static_assert(sizeof(UpgradedSocketData) + 144 <= sizeof(HttpResponseData<SSL>));
         BackPressure backpressure = leaveHttp().backpressure;
         new (us_socket_ext((us_socket_t *) this)) UpgradedSocketData{{std::move(backpressure)}, nullptr, nullptr};
     }
@@ -778,12 +778,6 @@ public:
      * Starts a timeout in some cases. Returns [ok, hasResponded] */
     std::pair<bool, bool> tryEnd(std::string_view data, uintmax_t totalSize = 0, bool closeConnection = false) {
         bool ok = internalEnd(data, totalSize, true, closeConnection);
-        /* internalEnd's close gate may have closed the socket (destructing the
-         * ext hasResponded() reads); that only happens once the response has
-         * completed, so report responded without touching it. */
-        if (us_socket_is_closed((us_socket_t *) this)) {
-            return {ok, true};
-        }
         return {ok, hasResponded()};
     }
 

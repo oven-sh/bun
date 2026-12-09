@@ -1,6 +1,7 @@
 use super::*;
 use crate::atom::known;
 use crate::util::number_repeated;
+use bun_sort::SortByNumber;
 
 mod runtime_hooks;
 
@@ -342,6 +343,8 @@ pub(super) struct Binder<'f, 's> {
     by_alias: bool,
     /// Type literal nesting depth of the type being bound.
     type_literal_depth: u32,
+    /// Same for conditional types.
+    conditional_type_depth: u32,
     /// The function whose parameters are being visited, with no node in between that
     /// `requiresScopeChangeWorker` doesn't descend into.
     scope_change_of: FnId,
@@ -441,6 +444,7 @@ impl<'f, 's> Binder<'f, 's> {
             flow_after_name: FlowId::NONE,
             by_alias: false,
             type_literal_depth: 0,
+            conditional_type_depth: 0,
             scope_change_of: FnId::NONE,
             associated_declaration: PatId::NONE,
             instance_states: Vec::new(),
@@ -2014,7 +2018,7 @@ impl<'f, 's> Binder<'f, 's> {
             self.b.expando_declarations.push(e);
         }
         self.expando_assignments = assignments;
-        self.b.expando_declarations.sort_unstable();
+        self.b.expando_declarations.sort_numbers();
     }
 
     fn list_nested_names(&mut self) {
@@ -2375,17 +2379,17 @@ impl<'f, 's> Binder<'f, 's> {
             }
         }
         self.assigned = assigned;
-        self.b.assignments.sort_unstable_by_key(|a| (a.0.0, a.1.0));
-        self.b.type_query_operands.sort_unstable();
+        self.b.assignments.sort_numbers();
+        self.b.type_query_operands.sort_numbers();
         // A pattern with a default is gone through for its own assignment and for the pattern around it.
-        self.b.assignment_patterns.sort_unstable();
+        self.b.assignment_patterns.sort_numbers();
         self.b.assignment_patterns.dedup();
         self.b.lists_assignment_patterns = true;
-        self.b.unchecked_exprs.sort_unstable();
-        self.b.unchecked_types.sort_unstable();
-        self.b.free_idents.sort_unstable_by_key(|f| f.0);
-        self.b.alias_idents.sort_unstable_by_key(|a| a.0);
-        self.b.arguments_objects.sort_unstable();
+        self.b.unchecked_exprs.sort_numbers();
+        self.b.unchecked_types.sort_numbers();
+        self.b.free_idents.sort_by_number(|f| f.0);
+        self.b.alias_idents.sort_by_number(|a| a.0);
+        self.b.arguments_objects.sort_numbers();
         // `checkUnmatchedJSDocParameters`: a function that refers to `arguments` is checked less
         // strictly.
         let f = self.f;
@@ -2425,7 +2429,7 @@ impl<'f, 's> Binder<'f, 's> {
             // A symbol is only ever inserted under its own name, so the keys are distinct, and the result doesn't depend
             // on the order in which a hash map yields its entries.
             if !is_sorted {
-                self.b.entries[start..].sort_unstable_by_key(|e| e.1);
+                self.b.entries[start..].sort_short_by_number(|e| e.1);
             }
             debug_assert!(self.b.entries[start..].is_sorted_by(|a, b| a.1 < b.1));
             let len = table.len();
@@ -2463,7 +2467,7 @@ impl<'f, 's> Binder<'f, 's> {
         let uses = self.f.specifier_uses.iter();
         let dynamic = uses.filter(|u| u.kind.is_dynamic() && u.spec.is_some());
         let mut dynamic: Vec<(u32, Atom)> = dynamic.map(|u| (u.pos, u.spec)).collect();
-        dynamic.sort_by_key(|dynamic| dynamic.0);
+        dynamic.sort_by_number(|dynamic| dynamic.0);
         let dynamic = dynamic.iter().map(|dynamic| dynamic.1);
         self.b.specifiers.extend(dynamic);
         let mut seen =
@@ -2676,7 +2680,12 @@ impl<'f, 's> Binder<'f, 's> {
                 }
                 self.pop_scope();
             }
-            StmtKind::Module(m) => self.module(m),
+            StmtKind::Module(m) => {
+                let outside = self.returns.len();
+                self.module(m);
+                // `forEachReturnStatement` doesn't visit a namespace.
+                self.returns.truncate(outside);
+            }
             StmtKind::Return(e) => {
                 self.returns.push(id.0);
                 let is_reached = self.flow != UNREACHABLE;
@@ -3957,9 +3966,15 @@ impl<'f, 's> Binder<'f, 's> {
         if this_ty.is_some() {
             self.ty(this_ty);
         }
+        let mut may_infer_parameter_types = false;
         for p in f.params.iter() {
             self.b.param_fn[p.idx()] = id;
             let param = &self.f[p];
+            may_infer_parameter_types |= param.flags.contains(Flags::REST)
+                && !matches!(f.body, FnBody::None)
+                || param.ty.is_none()
+                    && (param.default.is_some()
+                        || !matches!(self.f[param.pat].kind, PatKind::Ident(_) | PatKind::Missing));
             // `bindParameterFlow`: the modifiers come first.
             let modifiers = self.f.param_modifiers(p);
             if self.has_decorators(modifiers) {
@@ -4062,11 +4077,13 @@ impl<'f, 's> Binder<'f, 's> {
             end,
             exit,
             contains_this: self.seen_this,
+            is_in_conditional_type: self.conditional_type_depth > 0,
             is_context_sensitive: Some(self.is_context_sensitive_function(
                 f,
                 IdList::new(rs, rl),
                 IdList::new(ys, yl),
             )),
+            may_infer_parameter_types,
         };
         // `ContainerFlagsPropagatesThisKeyword`. An index signature isn't a control flow container
         // at all.
@@ -4838,6 +4855,7 @@ impl<'f, 's> Binder<'f, 's> {
                 {
                     self.note_infer(self.f[expected].ty, InferPosition::MappedTemplate(checked));
                 }
+                self.conditional_type_depth += 1;
                 self.ty(check);
                 // `Resolve`: the `infer` type parameters can only be referenced in the true branch.
                 // Types in the `extends` type are still generic in them (`getOuterTypeParameters`),
@@ -4851,6 +4869,7 @@ impl<'f, 's> Binder<'f, 's> {
                 self.ty(yes);
                 self.pop_scope();
                 self.ty(no);
+                self.conditional_type_depth -= 1;
             }
             TypeNodeKind::Infer(param) => {
                 // It belongs to the conditional type whose `extends` type contains it, regardless

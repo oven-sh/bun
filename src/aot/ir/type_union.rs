@@ -2,6 +2,7 @@
 mod tests;
 
 use bun_sema::util::SharedSort;
+use bun_sort::SortByNumber;
 
 use super::generated::MAX_TRACKED_INTEGER;
 use super::ids::{Id, TypeId};
@@ -20,11 +21,11 @@ pub(super) fn normalize_without_table(ty: &mut Type) -> bool {
     normalize_integers(ty);
     absorb_covered_parts(ty);
     if ty.strings.len() > 1 {
-        ty.strings.sort_unstable();
+        ty.strings.sort_numbers();
         ty.strings.dedup();
     }
     if ty.layouts.len() > 1 {
-        ty.layouts.sort_unstable();
+        ty.layouts.sort_numbers();
         ty.layouts.dedup();
     }
     if ty.builtins.len() > 1 {
@@ -33,7 +34,7 @@ pub(super) fn normalize_without_table(ty: &mut Type) -> bool {
         ty.builtins.dedup();
     }
     if ty.functions.len() > 1 {
-        ty.functions.sort_unstable();
+        ty.functions.sort_numbers();
         ty.functions.dedup();
     }
     if ty.classes.len() < 2 {

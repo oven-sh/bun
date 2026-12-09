@@ -255,6 +255,18 @@ fn macro_import_statement_is_erased() {
 }
 
 #[test]
+fn export_without_type_requests_loader_once() {
+    let host = host_of(&[("/p/a.ts", "export * from \"./b\""), ("/p/b.ts", "")]);
+    with_context(&host, |context| {
+        load(context, "/p/a.ts");
+    });
+    assert_eq!(
+        host.loader_requests(),
+        [loader_request("/p/b.ts", CodeImportKind::Import)]
+    );
+}
+
+#[test]
 fn type_attribute_selects_loader() {
     let host = StatementsHost {
         loaders: &[("/p/lib.js", Some("text"), TEXT_LOADER)],

@@ -165,7 +165,7 @@ impl<S: Storage> FileIn<S> {
         }
     }
 
-    #[inline(never)]
+    #[inline]
     pub fn skip_type_assertions(&self, mut e: ExprId) -> ExprId {
         while let Some(operand) = self.type_assertion_operand(e) {
             e = operand;

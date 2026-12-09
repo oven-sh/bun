@@ -15,25 +15,28 @@ test.concurrent.each([
   ["an application with an output file for the cache of its own", { tsBuildInfoFile: "./cache.tsbuildinfo" }, inMain],
   ["an incremental project", { incremental: true }, inConfig],
   ["a composite project", { composite: true }, inConfig],
-] as [string, object, string[]][])("a project that shares an output directory: %s", async (_, compilerOptions, errors) => {
-  using dir = tempDir("check-shared-output-directory", {
-    "tsconfig.json": JSON.stringify({ files: [], references: [{ path: "lib" }, { path: "app" }] }),
-    "lib/tsconfig.json": JSON.stringify({ compilerOptions: { ...base, composite: true }, include: ["*.ts"] }),
-    "lib/index.ts": "export const number: number = 1;\n",
-    "app/tsconfig.json": JSON.stringify({
-      compilerOptions: { ...base, ...compilerOptions },
-      include: ["*.ts"],
-      references: [{ path: "../lib" }],
-    }),
-    "app/main.ts": `import { number } from "../lib/index";\nexport const text: string = number;\n`,
-  });
-  const errorsOf = async (...args: string[]) => {
-    const command = [bunExe(), "check", ...args, "--no-pretty", "--all"];
-    const { stdout, stderr } = await run(command, String(dir), { ...bunEnv, NO_COLOR: "1" });
-    const found = (stdout + stderr).matchAll(/^(?:(\S+)\(\d+,\d+\): )?error (TS\d+)/gm);
-    return [...found].map(([, file, code]) => `${file ?? ""} ${code}`).sort();
-  };
-  expect(await errorsOf("-p", "app")).toEqual(errors);
-  expect(await errorsOf("app/main.ts")).toEqual(errors);
-  expect(await errorsOf()).toEqual(errors);
-});
+] as [string, object, string[]][])(
+  "a project that shares an output directory: %s",
+  async (_, compilerOptions, errors) => {
+    using dir = tempDir("check-shared-output-directory", {
+      "tsconfig.json": JSON.stringify({ files: [], references: [{ path: "lib" }, { path: "app" }] }),
+      "lib/tsconfig.json": JSON.stringify({ compilerOptions: { ...base, composite: true }, include: ["*.ts"] }),
+      "lib/index.ts": "export const number: number = 1;\n",
+      "app/tsconfig.json": JSON.stringify({
+        compilerOptions: { ...base, ...compilerOptions },
+        include: ["*.ts"],
+        references: [{ path: "../lib" }],
+      }),
+      "app/main.ts": `import { number } from "../lib/index";\nexport const text: string = number;\n`,
+    });
+    const errorsOf = async (...args: string[]) => {
+      const command = [bunExe(), "check", ...args, "--no-pretty", "--all"];
+      const { stdout, stderr } = await run(command, String(dir), { ...bunEnv, NO_COLOR: "1" });
+      const found = (stdout + stderr).matchAll(/^(?:(\S+)\(\d+,\d+\): )?error (TS\d+)/gm);
+      return [...found].map(([, file, code]) => `${file ?? ""} ${code}`).sort();
+    };
+    expect(await errorsOf("-p", "app")).toEqual(errors);
+    expect(await errorsOf("app/main.ts")).toEqual(errors);
+    expect(await errorsOf()).toEqual(errors);
+  },
+);

@@ -53417,6 +53417,10 @@
     "windows": 80,
     "windows-aarch64": 100
   },
+  "cli/check/types-that-are-not-checked.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/unannotated-this.test.ts": {
     "default": 80,
     "asan": 416,

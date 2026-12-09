@@ -192,6 +192,9 @@ const worker = new Worker("data:text/javascript," + encodeURIComponent("postMess
 worker.onmessage = ({ data }) => (console.log(data), worker.terminate());`,
   "replaced.ts": constants("in", "iw", "ji", "jw", "mo", "adp", "ru-Latn"),
   "unsupported.ts": constants("ars", "sh", "tl"),
+  "evaluated.ts": `
+console.log(new Intl.ListFormat("he").format(["a", "b"]));
+console.log(new Function(process.argv[2])());`,
 });
 
 type Env = Record<string, string | undefined>;
@@ -274,6 +277,12 @@ test.skipIf(!canSetLocale)("the default locale of Intl is the language of the sy
     const { executable } = await withEnglish();
     const old = ["iw", "in", "mo"];
     expect(await run([executable, ...old], folder, english)).toEqual(await runWhole("arguments.ts", old, english));
+  });
+
+  test.skipIf(!!unsupported)("--aot --trim-locales=he,id,ro serves the old codes to evaluated text", async () => {
+    const { executable } = await build("evaluated.ts", "--aot", "--trim-locales=he,id,ro");
+    const text = `return ["iw", "in", "mo"].map(tag => new Intl.Locale(tag).getHourCycles()).join()`;
+    expect(await run([executable, text], folder, english)).toEqual(await runWhole("evaluated.ts", [text], english));
   });
 
   // ICU has no ru_Latn, and falls back to its default locale. With ICU_DATA it opens more.

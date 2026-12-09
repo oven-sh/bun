@@ -75,15 +75,20 @@ fn decide_locales(
     executable: &mut Image<'_>,
     decision: &mut Decision,
 ) -> Result<WantedLocaleGroups, TrimRequestError> {
+    let has_unseen_code = can_run_unseen_code(input.used, &decision.requirements);
     // Unseen code can ask for any locale, and `--trim-without` alone does not look at the program.
-    let follows_used_locales =
-        input.request.removes_unused && !can_run_unseen_code(input.used, &decision.requirements);
+    let follows_used_locales = input.request.removes_unused && !has_unseen_code;
     let unknown_locales = UsedLocales::Unknown(None);
     let used_locales = if follows_used_locales {
         &input.used.locales
     } else {
         &unknown_locales
     };
+    // The code of `Intl.Locale` stays with `IntlOther`, where unseen code finds it.
+    let mut unreachable = decision.unused;
+    if has_unseen_code && !unreachable.contains(Feature::IntlOther) {
+        unreachable.subtract(&FeatureSet::from_features(&[Feature::IntlLocale]));
+    }
     let mut magic = [0; ExecutableFormat::MAGIC_SIZE];
     let format = (executable.read)(0, &mut magic).then(|| ExecutableFormat::from_magic(&magic));
     let wanted;
@@ -92,7 +97,7 @@ fn decide_locales(
         input.request.locales.as_deref(),
         &table.icu_languages,
         &default_locale(format.flatten(), table),
-        &decision.unused,
+        &unreachable,
     )?;
     Ok(wanted)
 }

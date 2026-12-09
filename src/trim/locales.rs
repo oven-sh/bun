@@ -54,7 +54,7 @@ pub(crate) fn resolve_wanted_groups(
 
     let mut groups = Vec::new();
     let unsupported = match (requested, used) {
-        // A system whose language is not among them gets English.
+        // `default` doesn't matter: en-US replaces a system language that is not among them.
         (Some(tags), _) => {
             for tag in tags {
                 let group = find_tag_group(languages, tag)
@@ -144,14 +144,16 @@ fn is_unsupported(tag: &[u8]) -> bool {
     })
 }
 
-/// "zh-x-lvariant-hakka" is "zh-hakka", and `minimize()` makes it of "zh-CN-hakka".
+/// `Intl.Locale` makes "zh-hakka-x-lvariant-z" of "zh-x-lvariant-z-hakka", and `minimize()` makes "zh-hakka" of "zh-CN-hakka".
 fn has_variant(tag: &[u8], variant: &[u8]) -> bool {
-    let mut is_in_extension = false;
-    bun_core::strings::split_any(tag, b"-_").any(|subtag| {
-        is_in_extension =
-            (is_in_extension || subtag.len() == 1) && !subtag.eq_ignore_ascii_case(b"lvariant");
-        !is_in_extension && subtag.eq_ignore_ascii_case(variant)
-    })
+    let subtags = || bun_core::strings::split_any(tag, b"-_");
+    let before_extensions = subtags().take_while(|subtag| subtag.len() != 1);
+    let in_private_use = subtags()
+        .skip_while(|subtag| !subtag.eq_ignore_ascii_case(b"x"))
+        .skip_while(|subtag| !subtag.eq_ignore_ascii_case(b"lvariant"));
+    before_extensions
+        .chain(in_private_use)
+        .any(|subtag| subtag.eq_ignore_ascii_case(variant))
 }
 
 fn find_tag_group(languages: &[IcuLanguage], tag: &[u8]) -> Option<LocaleGroup> {
@@ -405,6 +407,8 @@ mod tests {
             "zh-hakka",
             "zh-Hans-CN-xiang",
             "zh-x-lvariant-hakka",
+            "zh-x-lvariant-z-hakka",
+            "zh-t-en-X-a-LVARIANT-x-xiang",
             "hy-u-nu-latn-x-lvariant-AREVMDA",
         ] {
             assert!(is_unsupported(text.as_bytes()), "{text}");
@@ -418,6 +422,8 @@ mod tests {
             "zh",
             "zh-TW-xiangs",
             "zh-x-hakka",
+            "zh-x-hakka-lvariant-z",
+            "zh-u-lvariant-hakka",
             "zh-u-co-hakka",
             "zh-t-zh-hakka",
             "de-hakka",

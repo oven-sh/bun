@@ -430,6 +430,8 @@ pub mod cached_bytecode;
 pub mod compiled_program;
 #[path = "DOMFormData.rs"]
 pub mod dom_form_data;
+#[cfg(target_os = "linux")]
+pub mod executable_pages;
 #[path = "JSArrayIterator.rs"]
 pub mod js_array_iterator;
 #[path = "JSGlobalObject.rs"]
@@ -489,6 +491,8 @@ pub struct InitializeOptions {
     pub locks_builtins: bool,
     /// This process is `bun compile`: a release build of Bun takes no B3, Air or macro assembler option from `BUN_JSC_*`.
     pub is_compiler: bool,
+    /// `--smol`. Read only with `runs_compiled_code`.
+    pub smol: bool,
 }
 
 /// Binding for JSCInitialize in ZigGlobalObject.cpp
@@ -513,6 +517,7 @@ pub fn initialize(options: InitializeOptions) {
             options.runs_compiled_code,
             options.locks_builtins,
             options.is_compiler,
+            options.smol,
         )
     };
 }
@@ -1470,6 +1475,7 @@ unsafe extern "C" {
         runs_compiled_code: bool,
         locks_builtins: bool,
         is_compiler: bool,
+        smol: bool,
     );
     fn JSC__useOptionsForConfiguration(env: *const *const c_char, count: usize);
     fn JSC__useOptionsForFewLintVMs(env: *const *const c_char, count: usize);

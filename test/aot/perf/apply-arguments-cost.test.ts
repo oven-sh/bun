@@ -18,6 +18,7 @@ const withSteadyCollections = {
   BUN_JSC_percentCPUPerMBForEdenTimer: "0",
   BUN_JSC_percentCPUPerMBForFullTimer: "0",
   BUN_JSC_useConcurrentGC: "0",
+  BUN_JSC_largeHeapSize: "8388608",
   BUN_JSC_numberOfGCMarkers: "1",
 };
 

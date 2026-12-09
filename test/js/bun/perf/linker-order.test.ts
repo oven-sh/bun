@@ -21,6 +21,7 @@ import {
 } from "../../../../scripts/build/flags.ts";
 import { slash } from "../../../../scripts/build/shell.ts";
 import {
+  aroundSharedNames,
   demangleRust,
   generateOrderFile,
   hintNames,
@@ -1900,4 +1901,9 @@ describe.skipIf(!canTrace || !isWindows)("windows tracer", () => {
     // Both runs were traced: the probe's main, and the CRT on the way there.
     expect(Math.min(terminal.entries, pipe.entries)).toBeGreaterThan(1);
   });
+});
+
+it("places what both kinds of program enter between what only one of them does", () => {
+  const order = aroundSharedNames(["main", "parse", "collect", "jit"], new Set(["collect", "loadImage", "main"]));
+  expect(order).toEqual(["loadImage", "main", "collect", "parse", "jit"]);
 });

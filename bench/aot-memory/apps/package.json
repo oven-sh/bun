@@ -1,0 +1,24 @@
+{
+  "name": "aot-memory",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@babel/standalone": "8.0.5",
+    "@types/bun": "1.4.3",
+    "@types/node": "26.6.5",
+    "eslint": "9.39.5",
+    "express": "5.3.0",
+    "fastify": "5.12.8",
+    "highlight.js": "11.12.0",
+    "hono": "4.13.18",
+    "ink": "6.8.0",
+    "marked": "18.2.1",
+    "prettier": "3.10.1",
+    "react": "19.3.1",
+    "rxjs": "7.8.2",
+    "terser": "5.51.4",
+    "three": "0.186.1",
+    "typescript": "5.9.3",
+    "zod": "4.6.7"
+  }
+}

@@ -16,6 +16,7 @@ const withSteadyCollections = {
   BUN_JSC_percentCPUPerMBForEdenTimer: "0",
   BUN_JSC_percentCPUPerMBForFullTimer: "0",
   BUN_JSC_useConcurrentGC: "0",
+  BUN_JSC_largeHeapSize: "8388608",
   BUN_JSC_numberOfGCMarkers: "1",
 };
 // The allowances are for Linux x64. Elsewhere a few more are let through: a test or a load may take another instruction there.

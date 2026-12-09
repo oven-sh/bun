@@ -21,6 +21,7 @@ const withSteadyCollections = {
   BUN_JSC_percentCPUPerMBForEdenTimer: "0",
   BUN_JSC_percentCPUPerMBForFullTimer: "0",
   BUN_JSC_useConcurrentGC: "0",
+  BUN_JSC_largeHeapSize: "8388608",
   BUN_JSC_numberOfGCMarkers: "1",
 };
 // Two processes that do the same differ by up to 35,000 instructions, so what is compared is a thousand times that. A counted loop of over 2 ** 20 turns goes through another copy of it.

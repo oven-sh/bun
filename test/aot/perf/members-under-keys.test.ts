@@ -14,6 +14,7 @@ const withSteadyCollections = {
   BUN_JSC_percentCPUPerMBForEdenTimer: "0",
   BUN_JSC_percentCPUPerMBForFullTimer: "0",
   BUN_JSC_useConcurrentGC: "0",
+  BUN_JSC_largeHeapSize: "8388608",
   BUN_JSC_numberOfGCMarkers: "1",
 };
 // A start varies by tens of thousands of instructions between runs: too much for an allowance of four instructions over fewer turns. Each length is counted three times, and the lowest count stands.

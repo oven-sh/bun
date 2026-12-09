@@ -1145,9 +1145,14 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         crate::cli::startup_options::refuse_code_the_compiler_did_not_see();
         let program = bun_resolver::StandaloneModuleGraph::compiled_program(graph);
         let runs_compiled_code = program.is_some();
+        #[cfg(target_os = "linux")]
+        if runs_compiled_code && ctx.runtime_options.smol {
+            bun_jsc::executable_pages::enable();
+        }
         // argv belongs to the compiled program, so a `-e` or `-p` in it is not ours.
         bun_jsc::initialize(bun_jsc::InitializeOptions {
             runs_compiled_code,
+            smol: ctx.runtime_options.smol,
             ..Default::default()
         });
         bun_analytics::features::standalone_executable.fetch_add(1, Ordering::Relaxed);
@@ -1183,6 +1188,9 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             ..Default::default()
         };
         let vm = VirtualMachine::init_with_module_graph(ctx.log, options)?;
+        // Again, now that the program's code is at its final address.
+        #[cfg(target_os = "linux")]
+        bun_jsc::executable_pages::release();
         crate::cli::run_compiled::decode_requested_crash_report();
         if graph.runtime_options.jit_policy > 1.0 {
             vm.jsc_vm()

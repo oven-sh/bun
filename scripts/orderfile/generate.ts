@@ -128,6 +128,8 @@ interface WorkloadGroup {
   workloads: Workload[];
   /** Names of the workloads the order file is not worth publishing without. */
   required: string[];
+  /** Runs code compiled ahead of time. See `aroundSharedNames`. */
+  aot?: boolean;
 }
 
 export interface RunOptions {
@@ -742,12 +744,13 @@ function codeRanges(fd: number, path: string): CodeRange[] {
  * link-time addresses. The starts are addresses in the profile, and a
  * breakpoint planted at one of them in any other build lands mid-instruction.
  * Stripping and `bun build --compile` both leave the code as it was.
+ * `bun compile` adds the program's own behind it: `rangesOfProgram`.
  */
-export function sameCode(profile: string, exe: string): boolean {
+export function sameCode(profile: string, exe: string, rangesOfProgram = 0): boolean {
   const [a, b] = [openSync(profile, "r"), openSync(exe, "r")];
   try {
     const [ours, theirs] = [codeRanges(a, profile), codeRanges(b, exe)];
-    if (ours.length !== theirs.length) return false;
+    if (ours.length + rangesOfProgram !== theirs.length) return false;
     for (const [i, range] of ours.entries()) {
       const other = theirs[i]!;
       if (range.address !== other.address || range.size !== other.size) return false;
@@ -887,6 +890,53 @@ function appWorkloads(bunProfile: string, scratch: string): WorkloadGroup {
       env: { ...env, ORDERFILE_FEATURES: feature },
     })),
   };
+}
+
+/**
+ * The same app and features under `bun compile`. Compiled code calls a runtime
+ * of its own, which nothing that runs in the interpreter or the JIT enters.
+ */
+function aotAppWorkloads(bunProfile: string, scratch: string, app: WorkloadGroup): WorkloadGroup {
+  const tree = join(scratch, "app");
+  const exe = join(scratch, "orderfile-aot-app");
+  // `bun compile` cuts code out of a bun that has a trim table. With the section's name gone it copies all of it.
+  const whole = join(scratch, "bun-without-trim-table");
+  const bytes = readFileSync(bunProfile);
+  const sectionNames = Number(bytes.readBigUInt64LE(40)) + bytes.readUInt16LE(58) * bytes.readUInt16LE(62);
+  const name = bytes.indexOf(".bun_trim\0", Number(bytes.readBigUInt64LE(sectionNames + 24)));
+  if (name >= 0) bytes.write("_", name);
+  writeFileSync(whole, bytes, { mode: 0o755 });
+  const build = runCommand([whole, "compile", join("src", "main.js"), "--outfile", exe], {
+    cwd: tree,
+    label: "bun compile (app workloads)",
+    timeout: WORKLOAD_TIMEOUT_MS,
+  });
+  if (build.status !== 0) throw new Error(`could not compile the aot app workloads\n${build.stdout}${build.stderr}`);
+  if (!sameCode(bunProfile, exe, 1)) {
+    throw new Error(`bun compile did not leave ${basename(bunProfile)}'s code where the symbols say it is`);
+  }
+  return {
+    group: "aot app",
+    aot: true,
+    required: ["aot app startup"],
+    workloads: app.workloads
+      // Requires files by their path from the bundle, and a compiled program has no bundle.
+      .filter(workload => workload.name !== "app gap_embedded_cjs")
+      .map(workload => ({ ...workload, name: `aot ${workload.name}`, exe })),
+  };
+}
+
+/**
+ * What only compiled programs enter, what both kinds of program enter, then the
+ * rest of `order`: either kind finds all of its functions in one stretch.
+ */
+export function aroundSharedNames(order: string[], aot: Set<string>): string[] {
+  const listed = new Set(order);
+  return [
+    ...[...aot].filter(name => !listed.has(name)),
+    ...order.filter(name => aot.has(name)),
+    ...order.filter(name => !aot.has(name)),
+  ];
 }
 
 /** The longest of a group's runs takes ~15 s under trace (the app's idle feature waits 11.5 s). */
@@ -1094,9 +1144,11 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
     const installEnv = { BUN_INSTALL_CACHE_DIR: join(scratch, "install-cache") };
 
     await checkpoint(interrupted);
+    const groups = windows ? [] : [appWorkloads(bunProfile, scratch)];
+    if (process.platform === "linux") groups.push(aotAppWorkloads(bunProfile, scratch, groups[0]!));
     const steps: (Workload | WorkloadGroup)[] = [
       { name: "bun -e", args: ["-e", "console.log(1)"] },
-      ...(windows ? [] : [appWorkloads(bunProfile, scratch)]),
+      ...groups,
       { name: "bun hello.ts", args: [join(fixtures, "hello.ts")] },
       { name: "bun server.js", args: [join(fixtures, "server.js")] },
       { name: "bun test", args: ["test", join(fixtures, "tests", "example.test.ts")] },
@@ -1155,10 +1207,11 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
       return { cmd, options, out };
     };
     let traces = 0;
-    const emit = (addresses: number[]) => {
+    const enteredByAot = new Set<string>();
+    const emit = (addresses: number[], aot = false) => {
       traces++;
       for (const address of addresses) tracedAddresses.add(address);
-      return appendNames(order, seen, symbols, addresses);
+      return aot ? appendNames([], enteredByAot, symbols, addresses) : appendNames(order, seen, symbols, addresses);
     };
 
     for (const step of steps) {
@@ -1190,7 +1243,8 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
           concurrency: GROUP_CONCURRENCY,
           required: new Set(step.required),
           maxFailures: Math.floor(names.length * MAX_GROUP_FAILURES),
-          timeoutMs: GROUP_TIMEOUT_MS,
+          // Both groups together have to end within the CI step's time.
+          timeoutMs: step.aot ? GROUP_TIMEOUT_MS / 2 : GROUP_TIMEOUT_MS,
           interrupted,
         },
       );
@@ -1200,7 +1254,7 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
       let resolved = 0;
       for (const trace of results) {
         if (!trace) continue;
-        const result = emit(trace);
+        const result = emit(trace, step.aot);
         added += result.added;
         unresolved += result.unresolved;
         resolved += trace.length - result.unresolved;
@@ -1230,15 +1284,16 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
       );
     }
 
+    const placed = [...new Set([...order.slice(0, hinted), ...aroundSharedNames(order, enteredByAot)])];
     const header = [
       `# ${tracer.linker}: functions bun executes while starting up,`,
       "# in first-entry order, so they land together at the front of .text.",
       "# Generated by scripts/orderfile/generate.ts — not committed.",
-      `# ${order.length} functions from ${traces} workloads${hinted ? ` and ${hinted} hinted` : ""}.`,
+      `# ${placed.length} functions from ${traces} workloads${hinted ? ` and ${hinted} hinted` : ""}.`,
     ];
     await checkpoint(interrupted);
-    writeFileSync(outPath, header.join("\n") + "\n" + order.join("\n") + "\n");
-    return { count: order.length, outPath };
+    writeFileSync(outPath, header.join("\n") + "\n" + placed.join("\n") + "\n");
+    return { count: placed.length, outPath };
   });
 }
 

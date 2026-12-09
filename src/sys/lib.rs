@@ -1042,6 +1042,8 @@ pub mod O {
 // ──────────────────────────────────────────────────────────────────────────
 #[cfg(unix)]
 pub mod close_on_fork;
+#[cfg(target_os = "linux")]
+pub mod fault_around;
 pub mod file;
 mod iovec;
 pub mod memory_limit;

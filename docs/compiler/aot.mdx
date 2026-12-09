@@ -174,6 +174,16 @@ await Bun.build({
 - Recording works on Linux, in executables built with `--aot-record-order`. A recording run is several times slower.
 - `%p` in `BUN_AOT_ORDER_OUT` becomes the process id. `Worker` threads are recorded too.
 
+### Use less memory
+
+A compiled program sizes its heap by how long garbage collection takes. To trade more speed for memory, build `--smol` into the executable:
+
+```bash terminal icon="terminal"
+bun compile ./server.ts --compile-exec-argv=--smol
+```
+
+The program then collects more often and pauses for the whole of each collection. On Linux, it also unmaps the parts of the executable that it isn't using.
+
 ## Read next
 
 - [Types](/compiler/types): how your types change the compiled program.

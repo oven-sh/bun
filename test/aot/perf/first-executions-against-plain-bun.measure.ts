@@ -20,6 +20,7 @@ const withSteadyCollections = {
   BUN_JSC_percentCPUPerMBForEdenTimer: "0",
   BUN_JSC_percentCPUPerMBForFullTimer: "0",
   BUN_JSC_useConcurrentGC: "0",
+  BUN_JSC_largeHeapSize: "8388608",
   BUN_JSC_numberOfGCMarkers: "1",
 };
 const skipped = isDebug || isASAN ? "a debug or ASAN build counts other instructions" : !isLinux ? "instructions are counted on Linux" : undefined;

@@ -1049,7 +1049,8 @@ async function measureGrowth(
   const passes = isCounted ? Math.max(1, Math.round(growth!.passes / 8)) : growth!.passes;
   const counted = `${executable}.instructions`;
   const take = async (size: number): Promise<{ output: Output; taken: number }> => {
-    const sized = { ...env, SIZE: String(size), PASSES: String(passes) };
+    // A heap size that is set by hand takes the clock out of the collector's pace.
+    const sized = { BUN_JSC_largeHeapSize: "8388608", ...env, SIZE: String(size), PASSES: String(passes) };
     if (isCounted && !countsInstructions) {
       const run = await withSlot(() => measureHere(cwd, [executable], timeLimit([executable]) * 1000, sized));
       const output = {

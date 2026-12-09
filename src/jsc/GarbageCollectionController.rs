@@ -23,6 +23,9 @@ pub struct GarbageCollectionController {
     /// nominal time (from tick intervals) since the JS heap last grew.
     idle_gc_at_ms: Cell<[u32; 3]>,
     idle_quiet_ms: Cell<u32>,
+    /// On the first tick, for the code that only the start ran, and on the tick after each idle full collection.
+    #[cfg(target_os = "linux")]
+    releases_executable_pages: Cell<bool>,
 }
 
 bun_event_loop::impl_timer_owner!(
@@ -41,6 +44,8 @@ impl Default for GarbageCollectionController {
             disabled: Cell::new(false),
             idle_gc_at_ms: Cell::new([0; 3]),
             idle_quiet_ms: Cell::new(0),
+            #[cfg(target_os = "linux")]
+            releases_executable_pages: Cell::new(true),
         }
     }
 }
@@ -177,6 +182,10 @@ impl GarbageCollectionController {
         let grew = vm.jsc_vm().block_bytes_allocated() > prev_heap_size + idle_growth_slack;
         let (full, idle_gc_due_in) = self.idle_tick(vm, grew, interval);
         self.perform_gc(full);
+        #[cfg(target_os = "linux")]
+        if self.releases_executable_pages.replace(full) && vm.is_main_thread() {
+            crate::executable_pages::release();
+        }
         // Growth is activity; a shrinking heap is a collection (possibly the one requested above) doing its job.
         if !grew {
             let ticks = self

@@ -8649,7 +8649,11 @@ impl<'p, 's> Checker<'p, 's> {
             for &member in members.iter() {
                 if self.is_instantiable(member) {
                     let apparent = self.apparent_type(member);
-                    has_union |= self.is_union(apparent);
+                    let is_union = self.is_union(apparent);
+                    has_union |= is_union;
+                    if !is_union && matches!(self.data(member), TypeData::Cond { .. }) {
+                        self.members(apparent);
+                    }
                 }
             }
             // A union's properties are created when they're listed, each with the types of the properties it combines,

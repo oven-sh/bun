@@ -51852,6 +51852,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/aliases-that-an-intersection-leads-back-to.test.ts": {
+    "default": 600,
+    "asan": 4500
+  },
   "cli/check/annotations-that-read-a-property-in-a-cycle.test.ts": {
     "default": 1500,
     "asan": 6000

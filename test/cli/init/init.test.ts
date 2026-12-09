@@ -665,7 +665,7 @@ afterAll(() => {
     using root = tempDir("bun-init-in-root", { [path.join(".", cwd, "package.json")]: nothingToInstall });
     await using proc = Bun.spawn({
       cmd: bunInRoot(String(root), cwd, ["init", "-y"]),
-      env: realInstallEnv,
+      env: initEnv,
       stdio: ["ignore", "ignore", "pipe"],
     });
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
@@ -679,7 +679,7 @@ afterAll(() => {
     await using proc = Bun.spawn({
       cmd: [bunExe(), "init", "-y"],
       cwd: drive.root,
-      env: realInstallEnv,
+      env: initEnv,
       stdio: ["ignore", "ignore", "pipe"],
     });
     const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);

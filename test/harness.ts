@@ -812,19 +812,25 @@ export function substDrive(dir: string): Disposable & { root: string } {
   throw new Error("no free drive letter for subst");
 }
 
+let rootCanChange: boolean | undefined;
+
 /** Whether `bunInRoot` works here. Most containers do not allow a private user and mount namespace. */
 export function canChangeRoot(): boolean {
-  return (
-    isLinux &&
-    Bun.which("unshare") !== null &&
-    Bun.spawnSync({ cmd: ["unshare", "-Urm", "true"], stdio: ["ignore", "ignore", "ignore"] }).exitCode === 0
-  );
+  if (!isLinux || Bun.which("unshare") === null) return false;
+  if (rootCanChange === undefined) {
+    using root = tempDir("can-change-root", {});
+    const cmd = bunInRoot(String(root), "/", ["-e", ""]);
+    rootCanChange = Bun.spawnSync({ cmd, env: bunEnv, stdio: ["ignore", "ignore", "ignore"] }).exitCode === 0;
+  }
+  return rootCanChange;
 }
 
 // Arguments: the new root, the folder of Bun, the cwd in the new root, the command.
 const changeRoot = `set -e
 new_root=$1 bun_dir=$2
 shift 2
+# Debian keeps chroot in /usr/sbin, which is not in the PATH of every user.
+chroot=$(PATH="$PATH:/usr/sbin:/sbin"; command -v chroot)
 for dir in /usr /bin /lib /lib64 "$bun_dir"; do
   [ -d "$dir" ] || continue
   mkdir -p "$new_root$dir"
@@ -837,7 +843,7 @@ for device in null urandom; do
   : > "$new_root/dev/$device"
   mount -o bind "/dev/$device" "$new_root/dev/$device"
 done
-exec chroot "$new_root" /bin/sh -c 'cd "$0" && exec "$@"' "$@"`;
+exec "$chroot" "$new_root" /bin/sh -c 'cd "$0" && exec "$@"' "$@"`;
 
 /**
  * The command that runs Bun in `cwd` with `newRoot` as the root of the filesystem, so that `newRoot/package.json` is

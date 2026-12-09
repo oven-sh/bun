@@ -1819,12 +1819,11 @@ fn write_fmt_rolls_back_when_display_ignores_error() {
     assert_eq!(path.as_bytes_with_nul(), b"a\0");
 }
 
-#[test]
-fn path_name_parts() {
+fn check_path_name<S: PathStyle>() {
     use crate::fs::PathName;
 
     // path, dir, base, ext, filename
-    let rows: &[[&str; 5]] = &[
+    const ROWS: &[[&str; 5]] = &[
         ["", "", "", "", ""],
         ["a.js", "", "a", ".js", "a.js"],
         ["a/", "", "a", "", "a/"],
@@ -1832,7 +1831,7 @@ fn path_name_parts() {
         ["/p/a.js", "/p", "a", ".js", "a.js"],
         ["/p/q/", "/p", "q", "", "q/"],
         ["//a.js", "/", "a", ".js", "a.js"],
-        // In the root `dir` is empty, and the name is what it is in any other directory.
+        // Directly in the root. `dir` does not keep the root.
         ["/a.js", "", "a", ".js", "a.js"],
         ["/a.js/", "", "a", ".js", "a.js/"],
         ["/package.json", "", "package", ".json", "package.json"],
@@ -1840,30 +1839,36 @@ fn path_name_parts() {
         // A root has no name.
         ["/", "", "", "", ""],
         ["//", "", "", "", ""],
-        #[cfg(not(windows))]
-        ["\\a.js", "", "\\a", ".js", "\\a.js"],
-        #[cfg(not(windows))]
-        ["C:\\a.js", "", "C:\\a", ".js", "C:\\a.js"],
-        #[cfg(windows)]
-        ["\\a.js", "", "a", ".js", "a.js"],
-        #[cfg(windows)]
-        ["C:\\a.js", "C:", "a", ".js", "a.js"],
-        #[cfg(windows)]
-        ["C:\\p\\a.js", "C:\\p", "a", ".js", "a.js"],
-        #[cfg(windows)]
-        ["C:a.js", "", "C:a", ".js", "C:a.js"],
-        #[cfg(windows)]
-        ["C:\\", "", "", "", ""],
     ];
-    for &[path, dir, base, ext, filename] in rows {
-        let name = PathName::init(path.as_bytes());
+    const POSIX_ROWS: &[[&str; 5]] = &[
+        [r"\a.js", "", r"\a", ".js", r"\a.js"],
+        [r"C:\a.js", "", r"C:\a", ".js", r"C:\a.js"],
+    ];
+    const WINDOWS_ROWS: &[[&str; 5]] = &[
+        [r"\a.js", "", "a", ".js", "a.js"],
+        [r"C:\a.js", "C:", "a", ".js", "a.js"],
+        [r"C:\p\a.js", r"C:\p", "a", ".js", "a.js"],
+        ["C:a.js", "", "C:a", ".js", "C:a.js"],
+        [r"C:\", "", "", "", ""],
+    ];
+    let own_rows = if S::WIN32 { WINDOWS_ROWS } else { POSIX_ROWS };
+    for &[path, dir, base, ext, filename] in ROWS.iter().chain(own_rows) {
+        let name = PathName::init_in::<S>(path.as_bytes());
         let parts = [name.dir, name.base, name.ext, name.filename].map(text);
         assert_eq!(parts, [dir, base, ext, filename], "{path:?}");
     }
 
-    let dir_of =
-        |path: &'static str| text(PathName::init(path.as_bytes()).dir_with_trailing_slash());
+    let dir_of = |path: &'static str| {
+        text(PathName::init_in::<S>(path.as_bytes()).dir_with_trailing_slash())
+    };
     assert_eq!(dir_of("/p/a.js"), "/p/");
-    #[cfg(windows)]
-    assert_eq!(dir_of("C:\\a.js"), "C:\\");
+    if S::WIN32 {
+        assert_eq!(dir_of(r"C:\a.js"), r"C:\");
+    }
+}
+
+#[test]
+fn path_name_parts() {
+    check_path_name::<Posix>();
+    check_path_name::<Windows>();
 }

@@ -8317,6 +8317,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/two-copies-of-a-library.test.ts": {
+    "default": 4000,
+    "asan": 12000
+  },
   "cli/check/types-after-loops-in-earlier-files.test.ts": {
     "default": 1500,
     "asan": 6000

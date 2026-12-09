@@ -5169,14 +5169,14 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getNonCircularReturnTypeOfSignature`, for the comparisons of `r`.
-    fn return_type_to_compare(&mut self, r: &Relater, sig: SigId) -> TypeId {
+    fn return_type_to_compare(&mut self, r: &mut Relater, sig: SigId) -> TypeId {
         if let Some(cached_type) = self.cached_return_type(sig) {
             return cached_type;
         }
-        let waiting = self.comparisons_waiting_for_returns.len();
-        (self.comparisons_waiting_for_returns).extend_from_slice(&r.maybe_keys);
+        let waiting = std::mem::take(&mut r.maybe_keys);
+        self.comparisons_waiting_for_returns.push(waiting);
         let ty = self.non_circular_return_type_of_signature(sig);
-        self.comparisons_waiting_for_returns.truncate(waiting);
+        r.maybe_keys = (self.comparisons_waiting_for_returns.pop()).unwrap_or_default();
         ty
     }
 
@@ -5190,7 +5190,7 @@ impl<'p, 's> Checker<'p, 's> {
             _ if result.holds() => return,
             _ => FAILED,
         };
-        if !self.comparisons_waiting_for_returns.contains(&key) {
+        if !(self.comparisons_waiting_for_returns.iter()).any(|keys| keys.contains(&key)) {
             let entries = &mut self.relations_of_this_task;
             entries.entry(key).or_insert(entry | propagating);
         }

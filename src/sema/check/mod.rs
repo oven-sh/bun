@@ -3007,7 +3007,7 @@ pub struct Checker<'p, 's> {
     /// How often `any` was read for one of those return types while it was being resolved.
     any_returns_in_resolution: u64,
     /// The comparisons in progress that have requested one of them.
-    comparisons_waiting_for_returns: Vec<relate::Key>,
+    comparisons_waiting_for_returns: Vec<Vec<relate::Key>>,
     /// The height of `stack` at each request of `hasArrayOrTypeTypeConstraint` in progress.
     array_or_tuple_constraint_requests: Vec<usize>,
     /// The `getObjectTypeInstantiation` calls on mapped types that missed the cache on their key

@@ -489,7 +489,7 @@ export default b.declarations(
 
   extendAll(tlsSocketFeatures, ...nativeBindings("Bindgen", "SecureContext.bind.ts", "SecureContext")),
   extendAll(["TlsSockets", "X509"], "%TLSSocket%"),
-  extendAll(["TlsSockets"], "node:tls", "%SecureContext%", "%HTTPSServer%", "%DebugHTTPSServer%"),
+  extendAll(["TlsSockets"], "node:tls", "%SecureContext%", "%HTTPSServer%"),
 
   extendAll(
     ["Tls"],
@@ -537,7 +537,7 @@ export default b.declarations(
     ],
     "Bun.serve",
   ),
-  extendAll(["Serve"], "%HTTPServer%", "%DebugHTTPServer%", "%ServerWebSocket%"),
+  extendAll(["Serve"], "%HTTPServer%", "%ServerWebSocket%"),
 
   b.fn("Bun.file", [
     {

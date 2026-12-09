@@ -3,8 +3,8 @@ use std::iter::successors;
 use std::mem::take;
 
 use bun_sema::atom::{Atom, known};
-use bun_sema::bind::{Binding, Bound, Decl, PrivateNameId, ScopeId, ScopeKind, SymbolId};
-use bun_sema::hir::File;
+use bun_sema::bind::{Binding, Bound, Decl, Parent, PrivateNameId, ScopeId, ScopeKind, SymbolId};
+use bun_sema::hir::{ExprId, File, PropKey, PropKind};
 use bun_sema::program::FileId;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -161,6 +161,27 @@ impl FileLowering<'_, '_, '_, '_> {
         match self.short_function_name(Binding::Symbol(symbol)) {
             Some(name) => name,
             None => self.intern_atom(self.bound.symbol(symbol).name),
+        }
+    }
+
+    /// The key that a function or a class, written as `value`, shows instead of its own name. The minifier of a build without
+    /// AOT leaves that name out.
+    pub(in crate::lower) fn find_key_shown_as_name(
+        &self,
+        value: ExprId,
+        own_name: Binding,
+    ) -> Option<Atom> {
+        if self.shown_names.short_function_names.is_none() || self.inputs.options.obfuscates {
+            return None;
+        }
+        self.find_shortened_symbol(own_name)?;
+        let Parent::Prop(property) = self.bound.parent_of_expr(value) else {
+            return None;
+        };
+        let property = &self.hir[property];
+        match (property.kind, property.key) {
+            (PropKind::Init, PropKey::Name(key)) if key != known::__proto__ => Some(key),
+            _ => None,
         }
     }
 

@@ -404,6 +404,11 @@ impl super::Program<'_> {
         (self.global_errors.lock()).insert((diagnostic.code, args.collect()));
     }
 
+    /// True if a task has reported a diagnostic in `file` that `finish_file` hasn't taken yet.
+    pub fn has_buffered_diagnostics(&self, file: FileId) -> bool {
+        !self.sink.by_file[file.idx()].lock().is_empty()
+    }
+
     /// Takes the diagnostics the tasks have reported in `file`.
     pub(super) fn take_buffer(&self, file: FileId) -> Vec<Reported> {
         std::mem::take(&mut *self.sink.by_file[file.idx()].lock())
@@ -485,6 +490,7 @@ impl Checker<'_, '_> {
 
     /// `NewDiagnosticForNode`
     #[cold]
+    #[inline(never)]
     pub(super) fn new_diagnostic(
         &mut self,
         at: (FileId, u32, u32),

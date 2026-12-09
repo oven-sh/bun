@@ -338,7 +338,10 @@ impl WatcherList {
         self.started.is_empty()
     }
 
+    /// Only once an addon has started a handle: `--trim` removes it with the addons.
+    #[inline(never)]
     fn walk(&self, vm: &VirtualMachine) {
+        bun_removable_features::removable_definition!(NativeAddons, Self::walk);
         if self.is_empty() {
             return;
         }

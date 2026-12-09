@@ -443,6 +443,7 @@ impl Bound<'_> {
         }
     }
 
+    #[inline(never)]
     pub fn binding(&self, ident: ExprId) -> Binding {
         let run = ident.idx() / IDENTS_IN_RUN;
         match self.runtime.references.ident_binding_runs.get(run..run + 2) {

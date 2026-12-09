@@ -3051,7 +3051,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
                 keys.extend(self.structured(m).index_infos().iter().map(|i| i.key));
-                List::Own(keys)
+                List::from(keys)
             }
             // A type that can be anything is iterated as if every string were a property name.
             _ if over_keyof && modifiers_ty.is_some_and(|ty| self.has_any_flag(ty)) => {

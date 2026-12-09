@@ -8317,6 +8317,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/two-copies-of-a-library.test.ts": {
+    "default": 4000,
+    "asan": 12000
+  },
   "cli/check/types-after-loops-in-earlier-files.test.ts": {
     "default": 1500,
     "asan": 6000
@@ -49317,6 +49321,10 @@
     "windows": 200,
     "windows-aarch64": 200
   },
+  "cli/check/types-that-take-too-many-instantiations.test.ts": {
+    "default": 5000,
+    "asan": 300
+  },
   "cli/check/union-properties.test.ts": {
     "default": 2300,
     "asan": 3300,
@@ -51860,6 +51868,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/check-without-threads.test.ts": {
+    "default": 1500,
+    "asan": 500
+  },
   "cli/check/commonjs-modules-that-require-each-other.test.ts": {
     "default": 1500,
     "asan": 6000
@@ -52975,6 +52987,10 @@
     "musl": 270,
     "windows": 310,
     "windows-aarch64": 330
+  },
+  "cli/check/literals-with-different-members.test.ts": {
+    "default": 600,
+    "asan": 3000
   },
   "cli/check/many-object-literals-in-one-list.test.ts": {
     "default": 510,

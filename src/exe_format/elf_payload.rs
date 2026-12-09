@@ -868,7 +868,7 @@ mod tests {
 
     fn remove(elf: &mut Vec<u8>, cut: AddressRange) -> AddressRange {
         let mut editor = ImageEditor::open(elf).unwrap();
-        editor.remove_ranges(&[cut]).unwrap();
+        editor.remove_ranges(&[cut], &[]).unwrap();
         cut
     }
 

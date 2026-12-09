@@ -1,5 +1,5 @@
-// Whatever resolves a misplaced `export =` first reports its missing name, and a missing name elsewhere does, where TypeScript
-// looks for names like it. Two messages deep, TypeScript 7.0 discards the error. A missing name that's looked up there is reported here.
+// The missing name of a misplaced `export =` is always reported. TypeScript 7.0 discards the error if something that it looks up two
+// messages deep resolves the `export =` first.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -30,6 +30,7 @@ function f(x: typeof f['a']): x is Missing { function g() { with (z) 1 } return 
       "a.ts(2,61): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
       "a.ts(2,67): error TS2304: Cannot find name 'z'.",
       "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,12): error TS2304: Cannot find name 'y'.",
     ],
   },
   {
@@ -46,6 +47,7 @@ function f(x: typeof f['a']): x is Missing { try { for (;;) function g() { with 
       "a.ts(2,76): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
       "a.ts(2,82): error TS2304: Cannot find name 'z'.",
       "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,12): error TS2304: Cannot find name 'y'.",
     ],
   },
   {
@@ -62,6 +64,7 @@ for (const v of []) export = y;
       "a.ts(2,91): error TS2410: The 'with' statement is not supported. All symbols in a 'with' block will have type 'any'.",
       "a.ts(2,97): error TS2304: Cannot find name 'z'.",
       "a.ts(3,21): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,30): error TS2304: Cannot find name 'y'.",
     ],
   },
   {
@@ -74,6 +77,7 @@ function f(x: typeof f['a']): x is Missing { return true; }
       "a.ts(2,12): error TS2502: 'x' is referenced directly or indirectly in its own type annotation.",
       "a.ts(2,24): error TS2339: Property 'a' does not exist on type '(x: any) => x is Missing'.",
       "a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(3,12): error TS2304: Cannot find name 'y'.",
     ],
   },
   {
@@ -84,6 +88,7 @@ function f(x: typeof f['a']): x is Missing { return true; }
 `,
     errors: [
       "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(2,12): error TS2304: Cannot find name 'y'.",
       "a.ts(3,12): error TS2502: 'x' is referenced directly or indirectly in its own type annotation.",
       "a.ts(3,24): error TS2339: Property 'a' does not exist on type '(x: any) => x is Missing'.",
     ],
@@ -156,6 +161,7 @@ self;
       "a.ts(1,12): error TS2502: 'x' is referenced directly or indirectly in its own type annotation.",
       "a.ts(1,24): error TS2339: Property 'a' does not exist on type '(x: any) => x is Missing'.",
       "a.ts(4,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(4,12): error TS2304: Cannot find name 'y'.",
     ],
   },
   {
@@ -169,6 +175,7 @@ for (;;) {}
       "a.ts(2,12): error TS2502: 'x' is referenced directly or indirectly in its own type annotation.",
       "a.ts(2,24): error TS2339: Property 'a' does not exist on type '(x: any) => x is Missing'.",
       "a.ts(4,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "a.ts(4,12): error TS2304: Cannot find name 'y'.",
     ],
   },
   {

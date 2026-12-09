@@ -162,6 +162,17 @@ pub trait Host: Sync {
         atoms: &crate::atom::Interner<'s>,
         options: ParseOptions,
     ) -> crate::hir::File<'s>;
+    /// `parse` up to the last statement that can name another file or declare something global.
+    fn parse_head<'s>(
+        &self,
+        _arena: &'s crate::session::Arena,
+        _path: &[u8],
+        _text: &[u8],
+        _atoms: &crate::atom::Interner<'s>,
+        _options: ParseOptions,
+    ) -> Option<crate::hir::File<'s>> {
+        None
+    }
     /// `parse` for a caller that reads the top level of the file alone: a function may have an empty body in the place of its own.
     fn parse_top_level<'s>(
         &self,
@@ -235,8 +246,8 @@ pub trait Host: Sync {
             work(index);
         }
     }
-    /// Called once a program is loaded. `parse` isn't called again before the program is checked,
-    /// so whatever the threads retain for the next file can be freed. Called outside `parallel`.
+    /// Called once a program is loaded. Only the check of a large program calls `parse` again, so whatever the threads
+    /// retain for the next file can be freed. Called outside `parallel`.
     fn loaded(&self) {}
     /// The number of threads `parallel` uses.
     fn threads(&self) -> usize {
@@ -791,6 +802,8 @@ pub struct Options {
     /// Root files that nothing outside them can see unless it names them. They keep their numbers and are read when a file
     /// names them.
     pub roots_read_when_named: FxHashSet<Vec<u8>>,
+    /// Whoever checks a leaf calls `Files::parse_leaf` first, if it `awaits_parse`.
+    pub parses_leaves_when_checked: bool,
     /// A root file, a script, whose global declarations and ambient modules count only where no other file declares the name.
     pub declarations_of_last_resort: Vec<u8>,
     /// Where `/// <reference types>` and an entry of `types` are looked up that are found nowhere else. It is none of `typeRoots`.

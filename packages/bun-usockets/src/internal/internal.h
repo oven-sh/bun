@@ -340,6 +340,10 @@ void us_internal_socket_raw_shutdown(us_socket_r s);
 /* us_socket_raw_write that stores us_internal_classify_failed_send's answer for a failed send(). */
 int us_internal_socket_raw_write(us_socket_r s, const char *data, int length, int *fatal_send_error);
 void us_internal_rearm_writable(us_socket_r s);
+#ifndef _WIN32
+/* 0 where the kernel does not say, as in a sandbox that refuses the ioctl. */
+int us_internal_has_unsent_bytes(us_socket_r s);
+#endif
 /* `error` (LIBUS_ERR numbering) is why a send() failed for good. Ends the write side and has the loop
  * run us_internal_socket_close_after_rejected_send: no write may close under its caller. */
 void us_internal_socket_reject_send(us_socket_r s, int error);

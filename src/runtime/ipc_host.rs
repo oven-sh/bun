@@ -499,7 +499,7 @@ pub(crate) fn get_ipc_instance(
     let data = {
         let data = SendQueue::new(mode, Some(IPC::SendQueueOwner::Instance));
         if data.windows_configure_client(fd).is_err() {
-            bun_core::output::warn(&format_args!("Unable to start IPC pipe '{:?}'", fd));
+            bun_core::warn!("Unable to start IPC pipe '{:?}'", fd);
             return None;
         }
 

@@ -2485,12 +2485,7 @@ pub(crate) use command as Command;
 // `#[cold]` relocates the body to `.text.unlikely` ~40 MB past the
 // startup.order cluster. The symbol is listed in src/startup.order instead.
 pub(crate) fn print_version_and_exit() -> ! {
-    // The version string is plain ASCII (no `<tag>` markup), so bypass
-    // `Output::pretty(format_args!(..))` — that path renders the `Arguments`
-    // into a heap `String`, then runs the runtime `<tag>` rewriter into a
-    // second `Vec<u8>`, all to print a ~10-byte constant. Write the bytes
-    // straight to the buffered stdout writer instead. One `write_all` (the
-    // `\n` is baked into the constant) → one syscall.
+    // One `write_all` (the `\n` is baked into the constant) → one syscall.
     let w = Output::writer();
     let _ = w.write_all(Global::package_json_version_nl.as_bytes());
     Output::flush();
@@ -2499,7 +2494,6 @@ pub(crate) fn print_version_and_exit() -> ! {
 
 #[cold]
 pub(crate) fn print_revision_and_exit() -> ! {
-    // See `print_version_and_exit` — plain bytes, no `<tag>` rewrite needed.
     let w = Output::writer();
     let _ = w.write_all(Global::package_json_version_with_revision.as_bytes());
     let _ = w.write_all(b"\n");

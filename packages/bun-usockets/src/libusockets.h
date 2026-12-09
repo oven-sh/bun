@@ -727,6 +727,8 @@ int us_socket_ssl_close_waits_for_spill(us_socket_r s) nonnull_fn_decl;
 struct us_socket_t *us_socket_close(us_socket_r s, int code, void *reason) __attribute__((nonnull(1)));
 /* Closes before it returns. A TLS socket first sends what the kernel takes now: its unsent ciphertext, then close_notify. */
 struct us_socket_t *us_socket_close_now(us_socket_r s) nonnull_fn_decl;
+/* Linux sends a FIN and resets once that is acknowledged, which leaves no TIME_WAIT. Skips the FIN where it would queue behind unsent bytes, and on other systems. */
+struct us_socket_t *us_socket_close_fin_then_reset(us_socket_r s) nonnull_fn_decl;
 /* How long a socket whose owner let go waits for its peer: to answer the FIN, or over TLS to take the unsent ciphertext and then to answer the close_notify. */
 #define LIBUS_LINGER_SECONDS 10
 /* How much input us_socket_close_lingering drops. Past it the socket stops reading, so the peer's send blocks and it turns to what it hasn't read yet. */

@@ -99,7 +99,10 @@ impl FileLowering<'_, '_, '_, '_> {
         let ExportBinding::Variable(symbol) = default_export.binding else {
             return None;
         };
-        if symbol.file != self.file {
+        let left_out = self.inputs.library_functions.left_out_declarations();
+        let is_read_as_constants = !self.inputs.options.runs_tests
+            && left_out.is_object_never_handed_on(self.file, symbol.id);
+        if symbol.file != self.file || is_read_as_constants {
             return None;
         }
         let BindingInitializer::Expression(expression) =

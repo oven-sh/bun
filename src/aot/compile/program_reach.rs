@@ -4395,6 +4395,7 @@ pub(crate) struct LeftOutCode {
     pub declarations: LeftOutDeclarations,
     pub files: Vec<FileId>,
     files_read_by_name: Vec<FileId>,
+    data_files_read_as_constants: Vec<FileId>,
     names_read_from_objects: SharedSet<(FileId, Atom)>,
     bound_variables: SharedSet<Sym>,
     pub holds_every_load_by_unknown_name: bool,
@@ -4404,9 +4405,12 @@ pub(crate) struct LeftOutCode {
 
 impl LeftOutCode {
     pub(crate) fn find_export_use(&self, file: FileId, export: &ModuleExport) -> ExportUse {
-        if self.files_read_by_name.binary_search(&file).is_err()
-            || self.names_read_from_objects.contains(&(file, export.name))
-        {
+        let is_read_from_object = self.names_read_from_objects.contains(&(file, export.name));
+        let read_as_constants = &self.data_files_read_as_constants;
+        if !is_read_from_object && read_as_constants.binary_search(&file).is_ok() {
+            return ExportUse::Bound;
+        }
+        if is_read_from_object || self.files_read_by_name.binary_search(&file).is_err() {
             return ExportUse::ReadFromObject;
         }
         match export.binding {
@@ -4732,6 +4736,9 @@ pub(crate) fn find_left_out_code_seeding_last(
         if let Some(object) = members.find_data_object(file)
             && !walk.objects_handed_on.contains(&object)
         {
+            if input.makes_executable {
+                left_out.data_files_read_as_constants.push(file);
+            }
             let declarations = &mut left_out.declarations;
             declarations.note_object_never_handed_on(file, object.id);
             for (variable, declarator) in members.data_variables(file) {
@@ -4741,6 +4748,7 @@ pub(crate) fn find_left_out_code_seeding_last(
             }
         }
     }
+    left_out.data_files_read_as_constants.sort_numbers();
     let loads_outside_units = |&file: &FileId| {
         walk.loads_by_unknown_name_outside_units(file)
             || walk.loads_isolated_code_outside_units(file)

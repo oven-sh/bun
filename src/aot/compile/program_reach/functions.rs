@@ -233,6 +233,7 @@ impl FileScan<'_, '_> {
             Interest::Binding(defined) => Some((unit, Some(Interest::TestedBinding(defined)))),
             Interest::TestedBinding(_)
             | Interest::CalledBinding(..)
+            | Interest::CalledOffNamespace(..)
             | Interest::Evaluation(_)
             | Interest::Require { .. }
             | Interest::AnswerOfLoader(_)
@@ -292,6 +293,7 @@ impl FileScan<'_, '_> {
             Interest::Binding(defined)
             | Interest::TestedBinding(defined)
             | Interest::CalledBinding(defined, _)
+            | Interest::CalledOffNamespace(defined, _)
             | Interest::KnownMember(defined)
             | Interest::KnownVariable(defined)
             | Interest::Lookup(defined)

@@ -16,6 +16,8 @@ const used = {
   plain: (form: string) => `export function ${form}UsedQ1(): string {
   return "${form}UsedTextQ2";
 }`,
+  wrapped: (form: string) => `const wrap = (made: Function): any => (process.argv.length > 99 ? null : made);
+export const ${form}UsedQ1 = wrap(() => "${form}UsedTextQ2");`,
   readingThis: (form: string) => `export function ${form}UsedQ1(this: object): string {
   return "${form}UsedTextQ2" + Object.keys(this).length;
 }`,
@@ -91,12 +93,24 @@ const boundByName: Record<string, Form> = {
     statements: `const names = await import("./handedOnByStarBetween"); show(names.USED());`,
   },
   required: { statements: `const names = require(MODULE); show(names.USED());` },
+  requiredIfTrue: { statements: `const names = true ? require(MODULE) : null; show(names!.USED());` },
+  awaitedIfTrue: { statements: `const names = true ? await import(MODULE) : null; show(names!.USED());` },
+  memberOfAwaited: { statements: `show((await import(MODULE)).USED());` },
   calledAsMethod: { statements: `const names = await import(MODULE); show(names["USED"].call(null));` },
+  // Nobody knows what the function that `wrap` gives back does with its `this`. A bundle calls it without one.
+  madeByCall: {
+    top: `import * as madeByCallNames from MODULE;`,
+    files: { "madeByCall.ts": moduleNamed("madeByCall", "wrapped") },
+    statements: `show(madeByCallNames.USED());`,
+  },
+  madeByCallAndAwaited: {
+    files: { "madeByCallAndAwaited.ts": moduleNamed("madeByCallAndAwaited", "wrapped") },
+    statements: `const names = await import(MODULE); show(names.USED());`,
+  },
 };
 
 const readByName: Record<string, Form> = {
   awaitedVariable: { statements: `var names = await import(MODULE); show(names.USED());` },
-  memberOfAwaited: { statements: `show((await import(MODULE)).USED());` },
   promiseInConstant: { statements: `const promise = import(MODULE); const names = await promise; show(names.USED());` },
   promiseCaught: { statements: `const names = await import(MODULE).catch(() => null); show(names!.USED());` },
   promiseAfterAll: { statements: `const names = await import(MODULE).finally(() => {}); show(names.USED());` },
@@ -112,6 +126,8 @@ const readByName: Record<string, Form> = {
   assignedLater: { statements: `let names; if (argumentCount > 0) names = await import(MODULE); show(names!.USED());` },
   assignedPattern: { statements: `let USED; ({ USED } = await import(MODULE)); show(USED());` },
   chosen: { statements: `const names = argumentCount > 0 ? await import(MODULE) : null; show(names!.USED());` },
+  requiredIfChosen: { statements: `const names = argumentCount > 0 ? require(MODULE) : null; show(names!.USED());` },
+  requiredByArrow: { statements: `const load = () => require(MODULE); show(load().USED());` },
   copied: { statements: `const names = await import(MODULE); const copy = names; show(copy.USED());` },
   starInConstant: {
     top: `import * as starInConstantNames from MODULE;`,

@@ -2,7 +2,7 @@ use super::ModuleRef;
 use super::bindings::ImportBinding;
 use super::imports::{FileBinder, NamedMember, PendingBinding};
 use super::interop::ModuleKind;
-use super::namespace_members::{StandsFor, enclosing_member, find_outermost_type_assertion};
+use super::namespace_members::{StandsFor, enclosing_member};
 use super::requests::ScannedSite;
 use crate::builtins::id::BuiltinId;
 use crate::builtins::table::{self, MemberLookup};
@@ -49,13 +49,18 @@ impl FileBinder<'_, '_> {
             else {
                 continue;
             };
-            if !analysis.decisions.is_dead_expr(call)
-                && hir.replaced_evaluation(call).is_none()
-                && !self.has_options(call)
-                && let Some(pattern) = self.find_pattern_of_import_call(call)
-                && self.holds_variables(module)
+            if analysis.decisions.is_dead_expr(call)
+                || hir.replaced_evaluation(call).is_some()
+                || self.has_options(call)
+                || !self.holds_variables(module)
+                || !self.is_no_thenable(module)
             {
+                continue;
+            }
+            if let Some(pattern) = self.find_pattern_of_import_call(call) {
                 self.bind_pattern_of_import_call(pattern, module, &mut holders);
+            } else if let Some(awaited) = self.find_awaited_import(call) {
+                self.bind_name_read_off(awaited, module);
             }
         }
         if !holders.is_empty() {
@@ -73,7 +78,7 @@ impl FileBinder<'_, '_> {
                 if let Ok(at) = holders.binary_search_by_key(&symbol, |&(holder, _)| holder)
                     && bound.static_binding(reference).is_some()
                 {
-                    self.bind_name_read_off_holder(reference, holders[at].1);
+                    self.bind_name_read_off(reference, holders[at].1);
                 }
             }
         }
@@ -107,6 +112,21 @@ impl FileBinder<'_, '_> {
             && !self.context.mocked.contains(module)
     }
 
+    /// An object with a method `then` is no more than the promise of another value.
+    fn is_no_thenable(&self, module: ModuleRef) -> bool {
+        self.resolve_name(module, known::then).is_err()
+            && !self.context.tables.has_dynamic_names(module)
+    }
+
+    fn find_awaited_import(&self, call: ExprId) -> Option<ExprId> {
+        match self.find_use_behind_known_conditions(call) {
+            (_, Parent::Expr(user)) if matches!(self.hir[user].kind, ExprKind::Await(_)) => {
+                Some(user)
+            }
+            _ => None,
+        }
+    }
+
     fn find_variable_named(&self, module: ModuleRef, name: Atom) -> Option<Sym> {
         if name == known::__esModule {
             return None;
@@ -127,14 +147,9 @@ impl FileBinder<'_, '_> {
         }
     }
 
-    fn find_user(&self, value: ExprId) -> (ExprId, Parent) {
-        let value = find_outermost_type_assertion(self.hir, self.bound, value);
-        (value, self.bound.parent_of_expr(value))
-    }
-
     fn find_pattern_of_import_call(&self, call: ExprId) -> Option<PatId> {
         let hir = self.hir;
-        let (promise, Parent::Expr(user)) = self.find_user(call) else {
+        let (promise, Parent::Expr(user)) = self.find_use_behind_known_conditions(call) else {
             return None;
         };
         if let ExprKind::Array(items) = hir[user].kind {
@@ -158,7 +173,7 @@ impl FileBinder<'_, '_> {
 
     fn find_call_of_promise_all(&self, list: ExprId) -> Option<ExprId> {
         let hir = self.hir;
-        let (list, Parent::Expr(all)) = self.find_user(list) else {
+        let (list, Parent::Expr(all)) = self.find_use_behind_known_conditions(list) else {
             return None;
         };
         let ExprKind::Call(call) = hir[all].kind else {
@@ -174,11 +189,11 @@ impl FileBinder<'_, '_> {
     /// What `await` or the callback of `then` binds to the value of the promise.
     fn find_pattern_of_settled(&self, promise: ExprId) -> Option<PatId> {
         let hir = self.hir;
-        let (promise, Parent::Expr(user)) = self.find_user(promise) else {
+        let (promise, Parent::Expr(user)) = self.find_use_behind_known_conditions(promise) else {
             return None;
         };
         match hir[user].kind {
-            ExprKind::Await(_) => match self.find_user(user) {
+            ExprKind::Await(_) => match self.find_use_behind_known_conditions(user) {
                 (_, Parent::VarInit(declaration)) => {
                     let declaration = hir[declaration];
                     let is_plain = matches!(
@@ -225,12 +240,6 @@ impl FileBinder<'_, '_> {
         module: ModuleRef,
         holders: &mut Holders,
     ) {
-        // An object with a method `then` is no more than the promise of another value.
-        if self.resolve_name(module, known::then).is_ok()
-            || self.context.tables.has_dynamic_names(module)
-        {
-            return;
-        }
         match self.hir[pattern].kind {
             PatKind::Ident(_) => holders.extend(self.find_holder(pattern).map(|it| (it, module))),
             PatKind::Object(_) => self.bind_names_of_pattern(pattern, module),
@@ -265,7 +274,7 @@ impl FileBinder<'_, '_> {
         patterns.push((pattern, module));
     }
 
-    fn bind_name_read_off_holder(&mut self, reference: ExprId, module: ModuleRef) {
+    fn bind_name_read_off(&mut self, reference: ExprId, module: ModuleRef) {
         if let Some((_, name)) = enclosing_member(self.hir, self.bound, reference) {
             let namespace = StandsFor::ImportedNamespace(module);
             if let Some(variable) = self.find_variable_named(module, name)
@@ -274,7 +283,8 @@ impl FileBinder<'_, '_> {
                 self.imports.members_of_import_calls.push(member);
                 self.note_owner(module, variable);
             }
-        } else if let (_, Parent::VarInit(declaration)) = self.find_user(reference)
+        } else if let (_, Parent::VarInit(declaration)) =
+            self.find_use_behind_known_conditions(reference)
             && !self.may_be_undefined(reference)
         {
             self.bind_names_of_pattern(self.hir[declaration].pat, module);

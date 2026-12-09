@@ -73,6 +73,7 @@ pub(crate) struct ProgramReachInput<'a, 's> {
     pub mocks_any_module: bool,
     /// Not a test run.
     pub makes_executable: bool,
+    pub calls_pass_namespaces: bool,
     pub files_started_by_runner: &'a [FileId],
     /// Sorted. What these files import runs, though its package declares no side effects.
     pub files_with_kept_imports: &'a [FileId],
@@ -100,6 +101,7 @@ enum Interest {
     Binding(Sym),
     TestedBinding(Sym),
     CalledBinding(Sym, ModuleRef),
+    CalledOffNamespace(Sym, ModuleRef),
     Evaluation(ModuleRef),
     Require {
         referrer: ModuleRef,
@@ -1593,7 +1595,10 @@ impl<'a, 's> FileScan<'a, 's> {
                     true => {
                         let owner = ModuleRef::File(defined.file);
                         let accessed = self.find_accessed_module(access).unwrap_or(owner);
-                        Interest::CalledBinding(defined, accessed)
+                        match graph.member_binding(self.file, access) {
+                            Some(_) => Interest::CalledOffNamespace(defined, accessed),
+                            None => Interest::CalledBinding(defined, accessed),
+                        }
                     }
                     false => Interest::Binding(defined),
                 },
@@ -1792,19 +1797,19 @@ impl<'a, 's> FileScan<'a, 's> {
             let gives_object = !matches!(target, ModuleRef::Inner { .. })
                 || graph.shape(target) != Shape::EsModule;
             let is_read_as_value = gives_object && graph.is_site_read_as_value(self.file, call);
-            let names = match is_read_as_value {
-                true => None,
-                false => Some(self.find_names_read_by_pattern(call)),
-            };
             self.add_file_loaded_by_call(target);
-            let interests = &mut self.units.interests[region as usize];
-            interests.push(Interest::Require { referrer, target });
-            match names {
-                Some(names) => {
-                    interests.extend(names.into_iter().map(|name| Interest::Export(target, name)));
-                }
-                None => interests.push(Interest::EveryExport(target)),
+            self.units.interests[region as usize].push(Interest::Require { referrer, target });
+            if !is_read_as_value {
+                let names = self.find_names_read_by_pattern(call).into_iter();
+                let interests = &mut self.units.interests[region as usize];
+                interests.extend(names.map(|name| Interest::Export(target, name)));
+            } else if let Some(names) = self.find_names_read_off_required(call, target) {
+                self.add_names_that_require_looks_for(target, region);
+                self.add_names_read(call, target, &names);
+            } else {
+                self.units.interests[region as usize].push(Interest::EveryExport(target));
             }
+            let interests = &mut self.units.interests[region as usize];
             if !graph.forms_require_checks_first(target).is_empty() {
                 interests.push(Interest::AnswerOfLoader(target));
             }
@@ -1822,10 +1827,13 @@ impl<'a, 's> FileScan<'a, 's> {
 
     fn add_holders(&mut self) {
         for holder in self.input.graph.holders(self.file) {
-            if !holder.is_needed_as_value {
+            let module = module_of_view(holder.view);
+            if !holder.is_needed_as_value
+                || (holder.copy.is_none() && self.is_every_name_read_in_sight(holder.call, module))
+            {
                 continue;
             }
-            let interest = Interest::EveryExport(module_of_view(holder.view));
+            let interest = Interest::EveryExport(module);
             match holder.call.is_none() {
                 true => self.units.interests[TOP_LEVEL as usize].push(interest),
                 false => self.add_interest(holder.call, interest),
@@ -2473,6 +2481,7 @@ struct Found {
     stores_loader_function: bool,
     files_that_computed_names_may_ask_for: Vec<FileId>,
     readers_of_built_in_modules: Vec<(FileId, RuntimeModule)>,
+    functions_given_namespaces: Vec<Sym>,
 }
 
 impl Found {
@@ -2502,6 +2511,8 @@ impl Found {
             .append(&mut other.files_that_computed_names_may_ask_for);
         self.readers_of_built_in_modules
             .append(&mut other.readers_of_built_in_modules);
+        self.functions_given_namespaces
+            .append(&mut other.functions_given_namespaces);
     }
 
     fn holds_what_waits(&self) -> bool {
@@ -2727,6 +2738,17 @@ impl<'a, 's> Walk<'a, 's> {
                     evaluates_own_this(hir, function, jsx_takes_this)
                 }
             }
+    }
+
+    /// A bundle calls a function off `import * as names` as it calls any import: without the object.
+    fn is_called_with_namespace(&self, defined: Sym, can_read_this: bool) -> bool {
+        if self.input.calls_pass_namespaces {
+            return can_read_this;
+        }
+        let Sym { file, id } = defined;
+        let (hir, bound) = (self.input.files.hir(file), self.input.files.bound(file));
+        let function = bound.binding_initializer(hir, id).function(hir);
+        function.is_some_and(|function| self.reads_this(file, function))
     }
 
     fn can_read_this(&self, defined: Sym) -> bool {
@@ -3853,6 +3875,13 @@ impl Reacher<'_, '_, '_> {
         }
     }
 
+    fn call_off_namespace(&mut self, defined: Sym, accessed: ModuleRef, can_read_this: bool) {
+        if self.walk.is_called_with_namespace(defined, can_read_this) {
+            self.found.functions_given_namespaces.push(defined);
+            self.reach_every_export(accessed);
+        }
+    }
+
     fn follow(&mut self, file: FileId, interest: Interest) {
         let walk = self.walk;
         match interest {
@@ -3900,6 +3929,11 @@ impl Reacher<'_, '_, '_> {
                 if self.reach_binding(defined) {
                     self.reach_every_export(accessed);
                 }
+            }
+            Interest::CalledOffNamespace(defined, accessed) => {
+                self.reach_files_between(file, ExportedItem::Variable(defined));
+                let can_read_this = self.reach_binding(defined);
+                self.call_off_namespace(defined, accessed, can_read_this);
             }
             Interest::Evaluation(module) => self.evaluate(module),
             Interest::Require { referrer, target } => {
@@ -3951,8 +3985,14 @@ impl Reacher<'_, '_, '_> {
                 self.reach_bound_export(module, name);
             }
             Interest::CalledBoundExport(module, name) => {
-                if self.reach_bound_export(module, name) {
-                    self.reach_every_export(module);
+                let can_read_this = self.reach_bound_export(module, name);
+                let (graph, atoms) = (walk.input.graph, &walk.input.files.atoms);
+                match graph.find_export(module_with_code(module), name, atoms) {
+                    ExportLookup::Found(ExportBinding::Variable(defined)) => {
+                        self.call_off_namespace(defined, module, can_read_this);
+                    }
+                    _ if can_read_this => self.reach_every_export(module),
+                    _ => {}
                 }
             }
             Interest::EveryExport(module) => self.reach_every_export(module),
@@ -4390,6 +4430,7 @@ pub(crate) struct ReachedModules {
     pub data_found_by_name: Vec<ModuleRef>,
     pub left_out_inner_modules: Vec<ModuleRef>,
     pub readers_of_built_in_modules: Vec<(FileId, ModuleRef)>,
+    pub functions_given_namespaces: Option<Vec<Sym>>,
     pub replaced_loader_hooks: Vec<ReplacedLoaderHook>,
     pub deletions_from_module_cache: Vec<(FileId, ExprId)>,
     pub stores_into_module_cache: Vec<(FileId, ExprId)>,
@@ -4649,6 +4690,12 @@ pub(crate) fn find_left_out_code_seeding_last(
     reached_modules.readers_of_built_in_modules = readers
         .map(|(file, module)| (file, ModuleRef::Runtime(module)))
         .collect();
+    if !input.calls_pass_namespaces {
+        let mut functions = found.functions_given_namespaces;
+        functions.sort_by_number(|it| (it.file, it.id));
+        functions.dedup();
+        reached_modules.functions_given_namespaces = Some(functions);
+    }
     reached_modules.deletions_from_module_cache = found.deletions_from_module_cache;
     reached_modules
         .deletions_from_module_cache

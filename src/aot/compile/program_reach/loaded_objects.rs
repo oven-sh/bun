@@ -17,7 +17,8 @@ use super::{FileScan, Interest, is_only_read, module_with_code};
 use crate::builtins::table::BuiltinId;
 use crate::ir::generated::ImportPhase;
 use crate::modules::{
-    ExportBinding, ImportBinding, ModuleRef, calls_promise_all, find_method_of_promise,
+    ExportBinding, ExportLookup, ImportBinding, ModuleRef, Shape, Site, calls_promise_all,
+    find_method_of_promise,
 };
 
 const MOST_STEPS_TO_PROMISE: usize = 16;
@@ -33,6 +34,8 @@ pub(super) struct NameRead {
     name: Atom,
     is_called: bool,
     is_variable: bool,
+    /// Of an object whose members the build knows.
+    known: Option<Option<Interest>>,
 }
 
 /// What the search asks of a file, found when it is asked for the first time.
@@ -125,6 +128,12 @@ impl FileScan<'_, '_> {
 
     pub(super) fn add_names_read(&mut self, at: ExprId, module: ModuleRef, names: &[NameRead]) {
         for read in names {
+            if let Some(known) = read.known {
+                if let Some(interest) = known {
+                    self.add_interest(at, interest);
+                }
+                continue;
+            }
             let interest = match (read.is_called, read.is_variable) {
                 (false, false) => Interest::Export(module, read.name),
                 (true, false) => Interest::CalledExport(module, read.name),
@@ -165,6 +174,37 @@ impl FileScan<'_, '_> {
         }
         self.add_names_read(reference, module, &names);
         true
+    }
+
+    pub(super) fn find_names_read_off_required(
+        &self,
+        call: ExprId,
+        module: ModuleRef,
+    ) -> Option<Vec<NameRead>> {
+        match self.input.graph.shape(module) {
+            Shape::EsModule => self.find_names_read_off(call, Holds::Object),
+            Shape::Names | Shape::Value | Shape::AsToday => None,
+        }
+    }
+
+    pub(super) fn is_every_name_read_in_sight(&self, call: ExprId, module: ModuleRef) -> bool {
+        let is_site = matches!(
+            self.input.graph.site(self.file, call),
+            Some(Site::Evaluate { target, .. }) if target == module
+        );
+        let names = || self.find_names_read_off_required(call, module);
+        call.is_some() && is_site && names().is_some()
+    }
+
+    pub(super) fn add_names_that_require_looks_for(&mut self, module: ModuleRef, region: u32) {
+        let (graph, atoms) = (self.input.graph, &self.input.files.atoms);
+        let names = [Some(known::__esModule), atoms.lookup(b"module.exports")];
+        for name in names.into_iter().flatten() {
+            if let ExportLookup::Found(_) = graph.find_export(module, name, atoms) {
+                let interests = &mut self.units.interests[region as usize];
+                interests.push(Interest::Export(module, name));
+            }
+        }
     }
 
     fn references_to(&self, symbol: SymbolId) -> &[ExprId] {
@@ -353,6 +393,7 @@ impl Search<'_, '_, '_> {
                 name: known::then,
                 is_called: true,
                 is_variable: false,
+                known: None,
             });
         }
     }
@@ -401,6 +442,7 @@ impl Search<'_, '_, '_> {
             name,
             is_called: false,
             is_variable,
+            known: None,
         });
     }
 
@@ -415,10 +457,15 @@ impl Search<'_, '_, '_> {
         match holds {
             Holds::Object if is_only_read(scan.hir, scan.bound, member) => {
                 let binding = scan.input.graph.member_binding(scan.file, member);
+                let is_variable = matches!(binding, Some(ImportBinding::Variable(_)));
                 self.names.push(NameRead {
                     name,
                     is_called: scan.is_called(member),
-                    is_variable: matches!(binding, Some(ImportBinding::Variable(_))),
+                    is_variable,
+                    known: match is_variable {
+                        true => scan.interest_in_known_object(member),
+                        false => None,
+                    },
                 });
                 Some(())
             }

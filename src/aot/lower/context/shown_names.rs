@@ -6,12 +6,14 @@ use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, Bound, Decl, Parent, PrivateNameId, ScopeId, ScopeKind, SymbolId};
 use bun_sema::hir::{ExprId, File, PropKey, PropKind};
 use bun_sema::program::FileId;
+use bun_sema::program::Sym;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use super::{FileLowering, LoweringOptions, SourceKind};
 use crate::ir::StringId;
 use crate::load::test_runner_names::written_name_of_local;
+use crate::modules::ImportBinding;
 
 #[derive(Default)]
 pub(super) struct ShownNames {
@@ -129,13 +131,25 @@ impl FileLowering<'_, '_, '_, '_> {
 
     pub(crate) fn short_binding_name(&mut self, binding: Binding) -> Option<StringId> {
         let symbol = self.find_shortened_symbol(binding)?;
+        Some(self.intern_short_name(symbol))
+    }
+
+    fn intern_short_name(&mut self, symbol: SymbolId) -> StringId {
         let number = symbol.idx() % FIRST_CHARACTERS.len();
         if let Some(name) = self.shown_names.short_binding_names[number] {
-            return Some(name);
+            return name;
         }
         let name = self.intern_bytes(&[FIRST_CHARACTERS[number]]);
         self.shown_names.short_binding_names[number] = Some(name);
-        Some(name)
+        name
+    }
+
+    /// The name of a variable of another file, for the error where nothing has set it yet.
+    pub(crate) fn intern_name_of_variable(&mut self, variable: Sym, written: Atom) -> StringId {
+        match self.shown_names.shortens_bindings {
+            true => self.intern_short_name(variable.id),
+            false => self.intern_atom(written),
+        }
     }
 
     pub(crate) fn append_short_binding_name(&self, binding: Binding, text: &mut Vec<u8>) -> bool {
@@ -144,6 +158,18 @@ impl FileLowering<'_, '_, '_, '_> {
             text.push(FIRST_CHARACTERS[symbol.idx() % FIRST_CHARACTERS.len()]);
         }
         symbol.is_some()
+    }
+
+    /// `names.f`, where `names` is the object of a module. It's a variable, and a bundle gives it a short name.
+    pub(crate) fn append_short_name_of_export(&self, access: ExprId, text: &mut Vec<u8>) -> bool {
+        let binding = self.inputs.modules.member_binding(self.file, access);
+        match binding {
+            Some(ImportBinding::Variable(variable)) if self.shown_names.shortens_bindings => {
+                text.push(FIRST_CHARACTERS[variable.id.idx() % FIRST_CHARACTERS.len()]);
+                true
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn default_export_name(&mut self) -> Option<StringId> {

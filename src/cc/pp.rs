@@ -70,7 +70,7 @@ pub(crate) fn directory_of(path: &[u8]) -> &[u8] {
     let other = if cfg!(windows) { b'\\' } else { b'/' };
     &path[..behind(b'/').max(behind(other))]
 }
-fn is_absolute(path: &[u8]) -> bool {
+pub(crate) fn is_absolute(path: &[u8]) -> bool {
     path.starts_with(b"/") || (cfg!(windows) && matches!(path, [b'\\', ..] | [_, b':', ..]))
 }
 #[derive(Default)]
@@ -111,7 +111,7 @@ specials! {
 pub(crate) const OWN_HEADERS: &[u8] = b"<bun>/";
 macro_rules! own { ($($dir:literal: $($name:literal),*;)*) => { static OWN: &[(&[u8], &[u8])] = &[$($(($name.as_bytes(), include_bytes!(concat!($dir, $name)))),*),*]; } }
 own! {
-    "include/": "macos/AvailabilityInternalLegacy.h", "macos/AvailabilityMacros.h", "arm_acle.h", "arm_neon.h", "complex.h", "cpuid.h", "float.h", "immintrin.h", "iso646.h", "limits.h", "mm_malloc.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbit.h", "stdbool.h", "stdckdint.h", "stddef.h", "stdint.h", "stdnoreturn.h", "tgmath.h", "varargs.h",
+    "include/": "linux/unwind.h", "macos/AvailabilityInternalLegacy.h", "macos/AvailabilityMacros.h", "arm_acle.h", "arm_neon.h", "complex.h", "cpuid.h", "float.h", "immintrin.h", "iso646.h", "limits.h", "mm_malloc.h", "stdalign.h", "stdarg.h", "stdatomic.h", "stdbit.h", "stdbool.h", "stdckdint.h", "stddef.h", "stdint.h", "stdnoreturn.h", "tgmath.h", "varargs.h",
         "windows/crtdefs.h", "windows/excpt.h", "windows/intrin.h", "windows/intrin0.h", "windows/setjmp.h", "windows/vadefs.h", "windows/vcruntime.h", "windows/vcruntime_new_debug.h", "windows/vcruntime_startup.h", "windows/vcruntime_string.h";
     "../runtime/napi/": "js_native_api.h", "js_native_api_types.h", "node_api.h", "node_api_types.h";
 }
@@ -119,7 +119,7 @@ fn own_header(name: &[u8]) -> Option<&'static [u8]> {
     let of_node = name.strip_prefix(b"node/");
     let is_of_node = |it: &&[u8]| it.starts_with(b"node_") || it.starts_with(b"js_");
     let name: &[u8] = match of_node.filter(is_of_node).unwrap_or(name) {
-        name if is_part_of_immintrin(name) => b"#include <immintrin.h>\n",
+        name if is_part_of_immintrin(name) || name == b"mm3dnow.h" => b"#include <immintrin.h>\n",
         b"arm_fp16.h" | b"arm_bf16.h" | b"arm64_neon.h" => b"#include <arm_neon.h>\n",
         name => return Some(OWN.iter().find(|header| header.0 == name)?.1),
     };
@@ -1223,7 +1223,18 @@ impl Tu {
         if found.is_some() || first > behind_all {
             return found;
         }
-        Some((self.find_in_frameworks(name)?, behind_all))
+        let found = (self.find_in_frameworks(name)).or_else(|| self.find_beside_gcc(name));
+        Some((found?, behind_all))
+    }
+    /// Those of the libraries that come with it.
+    #[cold]
+    fn find_beside_gcc(&mut self, name: &[u8]) -> Option<u32> {
+        let (b"quadmath.h" | b"quadmath_weak.h" | b"backtrace.h" | b"backtrace-supported.h") = name
+        else {
+            return None;
+        };
+        let path = self.g.link.file_of_gcc(&[b"include/", name].concat());
+        (self.g).open_file(&path.filter(|_| !self.g.options.no_system_headers)?)
     }
     /// `<A/b.h>` is `A.framework/Headers/b.h`. A framework may have others inside.
     #[cold]
@@ -1853,6 +1864,13 @@ impl Tu {
                     let [old, new] = [(); 2].map(|()| self.lex_d());
                     if [old.k(), new.k()] == [IDENT; 2] {
                         self.external_names.push([old.v(), new.v()]);
+                        self.label_if_declared(old.v(), new.v())?;
+                    }
+                }
+                _ if self.name(t.v()) == b"scalar_storage_order" => {
+                    let order = self.lex_d();
+                    if order.k() == IDENT && self.name(order.v()) == b"big" {
+                        return self.err("unsupported: scalar_storage_order");
                     }
                 }
                 _ => {}

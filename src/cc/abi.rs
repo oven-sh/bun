@@ -220,7 +220,10 @@ impl Tu {
     pub(crate) fn places_for(&mut self, function: &Type) -> Res<Places> {
         if function.fl & TF_AS_ON_WINDOWS == 0 {
             return Ok(self.places());
-        } else if self.is_wide(function.base) || self.t(function.base).mt == F80 {
+        } else if self.is_wide(function.base)
+            || self.is_quad(function.base)
+            || self.t(function.base).mt == F80
+        {
             return self.err_about("unsupported: with ms_abi a result of type", function.base);
         }
         Ok(Places::as_on_windows())
@@ -270,7 +273,8 @@ impl Tu {
             }
             KLDOUBLE => [all[first], all[first + 1]] = [CL_X87, CL_X87_UP],
             KI128 | KU128 => [all[first], all[first + 1]] = [CL_INT; 2],
-            KFLOAT | KDOUBLE | KHALF => all[first] = CL_SSE,
+            KSOFT if t.mt == V128 => [all[first], all[first + 1]] = [CL_SSE, CL_SSE_UP],
+            KFLOAT | KDOUBLE | KSOFT => all[first] = CL_SSE,
             KVECTOR if t.mt == AGG || self.is_sole_double(ty) => return [CL_MEM; 8],
             KVECTOR if self.type_in_calls(ty) >= F32 => {
                 all[first..first + (t.size as usize).div_ceil(8)].fill(CL_SSE_UP);
@@ -310,7 +314,7 @@ impl Tu {
         let (mut mt, mut count) = (VOID, 0);
         match t.kind {
             _ if !steps.take() => return None,
-            KFLOAT..=KLDOUBLE | KHALF => return Some((t.mt, 1)),
+            KFLOAT..=KLDOUBLE | KSOFT => return Some((t.mt, 1)),
             KVECTOR if matches!(t.mt, F64 | V128) => return Some((t.mt | IS_VECTOR, 1)),
             KCOMPLEX => (mt, count) = (self.floats_in(t.base, steps)?.0, 2),
             KARRAY if t.len > 0 => {
@@ -399,7 +403,7 @@ impl Tu {
             return CL_INT | CL_INT << 2;
         }
         let t = self.t(ty);
-        if self.convention == SystemV && t.kind == KCOMPLEX && t.base == T_LDOUBLE {
+        if self.convention == SystemV && t.kind == KCOMPLEX && self.t(t.base).mt == F80 {
             self.f.flags |= FN_NO_TIER;
             return ABI_X87_TWICE;
         }
@@ -410,7 +414,7 @@ impl Tu {
         let t = self.t(ty);
         let system = self.g.options.target.system;
         match (t.kind, t.mt, self.convention) {
-            (KHALF, ..) => F32,
+            (KSOFT, ..V128, _) => F32,
             (KVECTOR, ..=I32, SystemV) if self.is_half(t.base) && system != System::MacOs => F32,
             (KVECTOR, F64, SystemV | WindowsX64) if t.len == 1 && self.is_int(t.base) => {
                 if matches!(system, System::MacOs | System::Windows) {
@@ -436,7 +440,7 @@ impl Tu {
     #[cold]
     pub(crate) fn place_of_rare_argument(&self, ty: Ty, mt: u8, places: &mut Places) -> u32 {
         match self.kind(ty) {
-            KHALF if mt == U16 => places.on_stack(mt),
+            KSOFT if mt == U16 => places.on_stack(mt),
             KVECTOR if self.is_sole_double(ty) => places.on_stack(mt),
             _ => places.scalar(mt),
         }
@@ -445,7 +449,9 @@ impl Tu {
     pub(crate) fn is_value_by_reference(&self, ty: Ty) -> bool {
         let t = self.t(ty);
         self.convention == WindowsX64
-            && (t.mt == F80 || (t.kind == KVECTOR && t.mt > I64 && t.size > self.t(t.base).size))
+            && (t.mt == F80
+                || self.is_quad(ty)
+                || (t.kind == KVECTOR && t.mt > I64 && t.size > self.t(t.base).size))
     }
     /// On the stack. An aggregate has been classified.
     fn alignment_of_argument(&self, ty: Ty) -> u32 {

@@ -140,7 +140,7 @@ describe.skipIf(!isSupported).concurrent("import", () => {
           void *same(void *p) { return p; }
           int apply(int (*f)(int), int x) { return f ? f(x) : -1; }
           double mixed(int a, double b, long c, float d, int e, int f, int g, int h, int i, double j) { return a + b + c + d + e + f + g + h + i + j; }
-          int old_style(a, b) char a; float b; { return a + b * 2; }
+          int old_style(a, b, c) char a; float b; _Float32 c; { return a + b * c; }
           static int hidden(void) { return 1; }
           inline int only_inline(void) { return hidden(); }
           int declared(void);
@@ -158,7 +158,7 @@ describe.skipIf(!isSupported).concurrent("import", () => {
             floats: [c.f32(3), c.f64(1)],
             others: [c.negate(false), c.next(0), c.length("héllo"), c.text(0), c.text(1), c.same(null), c.same(4096)],
             fill: [c.fill(bytes, 3) === undefined, ...bytes],
-            calls: [c.apply(twice, 21), c.apply(null, 21), c.mixed(1, 2.5, 3, 4.5, 5, 6, 7, 8, 9, 10.25), c.old_style(1, 1.5)],
+            calls: [c.apply(twice, 21), c.apply(null, 21), c.mixed(1, 2.5, 3, 4.5, 5, 6, 7, 8, 9, 10.25), c.old_style(1, 1.5, 2)],
             function: [c.mixed.name, c.mixed.length],
           }, null, 1).replace(/\\n  +/g, " "));
           twice.close();
@@ -357,6 +357,51 @@ describe.skipIf(!isSupported).concurrent("import", () => {
 
   test("a variable that is never read may be missing from a large file", async () => {
     const source = `extern int absent; int main(void) { int off = 0; return off ? absent : 7; }${Buffer.alloc(1 << 20, "\n")}`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 7 });
+  });
+
+  test("what a large file never calls may have errors, though it is to be inlined", async () => {
+    const source = `
+      #include <ctype.h>
+      static inline __attribute__((always_inline)) int rare(int x) { return nowhere; }
+      int main(int argc, char **argv) { return argc > 5 ? rare(argc) : 7; }${Buffer.alloc(1 << 20, "\n")}`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 7 });
+  });
+
+  test.each([
+    [
+      "has an address",
+      `extern inline __attribute__((gnu_inline, always_inline)) int f(void) { return 7; }
+       int main(void) { int (*volatile pointer)(void) = f; return pointer(); }`,
+    ],
+    [
+      "passes its arguments on, and is defined below",
+      `static inline __attribute__((always_inline)) int f(int n, ...);
+       int main(void) { return f(5, 1, 2); }
+       static inline int f(int n, ...) { return n + __builtin_va_arg_pack_len(); }`,
+    ],
+    [
+      "is replaced below",
+      `#include <stdlib.h>
+       int main(void) { return atoi("1"); }
+       int atoi(const char *text) { return 7; }`,
+    ],
+  ])("a function that is to be inlined %s", async (_, source) => {
+    using dir = tempDir("c-inline", { "main.c": source });
+    await spawn([bunExe(), "build", "--target=bun", "main.c", "--outdir=out"], String(dir));
+    for (const entry of ["main.c", "out/main.js"])
+      expect(await spawn([bunExe(), entry], String(dir))).toMatchObject({ stderr: "", exitCode: 7 });
+  });
+
+  test.skipIf(isWindows)("<tgmath.h> for a library that has none to go with the compiler", async () => {
+    const source = `
+      #include <math.h>
+      #undef __GLIBC_MINOR__
+      #include <tgmath.h>
+      #if __LDBL_MANT_DIG__ > 53
+      _Static_assert(sizeof sqrt(1.f64x) == 16 && sizeof sqrt(1.f64xi) == 32, "");
+      #endif
+      int main(void) { _Complex _Float64 z = -4; return cimag(sqrt(z)) + fabs(z + 3.f32i) + (sizeof sqrt(1.f32) != 4); }`;
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 7 });
   });
 
@@ -790,6 +835,9 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       ["double a = 0x1.8;", "bad number"],
       ["double a = 1.2.3;", "bad number"],
       ["double a = 1e+;", "bad number"],
+      ["double a = 1.f129;", "bad number"],
+      ["double a = 1.qq;", "bad number"],
+      ...(isLinux ? [] : ["double a = 1.f128;", "double a = 1.q;"]).map(it => [it, "bad number"] as [string, string]),
       ["int a = '';", "empty character constant"],
       ["int a = '\\x';", "bad escape sequence"],
       ['char *a = "C:\\Users";', "bad escape sequence"],
@@ -1000,6 +1048,54 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
     ],
     "operands": [
       ["void f(int *p) { p + 1.0; }", 'invalid operands of +: "int *" and "double"'],
+      ["int a = 1.f32 % 2;", 'invalid operands of %: "_Float32" and "int"'],
+      ["float f(float); int a = sizeof __builtin_tgmath(f, 1);", "bad arguments for __builtin_tgmath"],
+      [
+        "float f(float); double g(double); int a = sizeof __builtin_tgmath(f, g, 1.L);",
+        "no function of __builtin_tgmath takes these arguments",
+      ],
+      ["double sqrt(double); double a = sqrt(-1.0);", "initializer is not constant"],
+      ['double fdim(double, double); double a = fdim(__builtin_nan(""), 1.0);', "initializer is not constant"],
+      ["float expf(float); float a = expf(100.f);", "initializer is not constant"],
+      ['int f(void) __asm__("");', "the label is empty"],
+      ["enum __attribute__((mode(QI))) e { a = 300 };", "the mode is too small for the values of the enumeration"],
+      ["#pragma scalar_storage_order big-endian", "unsupported: scalar_storage_order"],
+      ["int a, b = __builtin_has_attribute(a, aligned);", "unsupported: __builtin_has_attribute"],
+      [
+        "struct s { int a; char b[]; }; void f(struct s *a) { __builtin_clear_padding(a); }",
+        'unsupported: to clear the padding of "struct s"',
+      ],
+      ...((isArm64
+        ? []
+        : [
+            [
+              "__attribute__((no_caller_saved_registers)) void f(void) {}",
+              "unsupported: a function that keeps all registers",
+            ],
+          ]) as [string, string][]),
+      [
+        "int f(int x) { const int k = __builtin_constant_p(x); switch (x) { case k: return 1; } return 0; }",
+        "constant expression required",
+      ],
+      [
+        `static inline __attribute__((always_inline)) int f(int a, ...) { return f(${Array(99).fill("a")}, __builtin_va_arg_pack()); } int g(void) { return f(1); }`,
+        "too many arguments are passed on",
+      ],
+      ...((isLinux
+        ? [
+            ["_Float128 a = 1.f128 % 2;", 'invalid operands of %: "_Float128" and "int"'],
+            ["int a = ~1.f128;", 'invalid operand of type "_Float128"'],
+            ...(isArm64
+              ? []
+              : [
+                  [
+                    "__attribute__((ms_abi)) _Float128 f(void); void g(void) { f(); }",
+                    'unsupported: with ms_abi a result of type "_Float128"',
+                  ],
+                ]),
+            ["_Float128 a; void *p = (void *)a;", 'cannot convert "_Float128" to "void *"'],
+          ]
+        : []) as [string, string][]),
       ["void f(int *p) { p + p; }", 'invalid operands of +: "int *" and "int *"'],
       ["void f(int *p) { p += 1.0; }", 'invalid operands of +: "int *" and "double"'],
       ["void f(int *p) { p &= 1; }", 'invalid operands of &: "int *" and "int"'],
@@ -1028,6 +1124,7 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       ],
     ],
     "what Microsoft allows": [
+      ["void f(_Float32); void f(float);", 'f has been declared as "void (_Float32)", not "void (float)"'],
       ["int a; static int a;", "a is static in one declaration, and not in another"],
       ["static int a; int a;", "a is static in one declaration, and not in another"],
       ["int f(void); static int f(void);", "f is static in one declaration, and not in another"],
@@ -1092,6 +1189,22 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       "struct s { const int a; char b[28]; }; _Atomic struct s v; struct s f(void) { return v; }",
       "struct s { const int a; char b[28]; } v; void f(struct s *p) { __atomic_load(&v, p, 5); }",
       "extern inline __attribute__((gnu_inline)) int f(void) { return 1; } static int f(void) { return 2; }",
+      "typedef float _Float32; typedef long double _Float128; typedef struct { int a; } __float128; float *p = (_Float32 *)0;",
+      'extern inline __attribute__((gnu_inline, always_inline)) int printf(const char *s, ...) { return __builtin___printf_chk(1, s, __builtin_va_arg_pack()); } int f(void) { return printf("", 1); }',
+      "#if __has_builtin(__builtin_ia32_) || __has_attribute(force_align_arg_pointer)\n#error\n#endif",
+      "#if __has_builtin(__builtin_infq)\n__float128 a = __builtin_infq();\n#endif",
+      "#if __has_include(<unwind.h>)\n#include <unwind.h>\nvoid *a = _Unwind_Backtrace;\n#endif",
+      ...(isArm64
+        ? []
+        : [
+            '__attribute__((target("sse4a,amx-tile"))) __m128i f(__m128i a) { __builtin_ia32_ldtilecfg(&a); return __builtin_ia32_insertq(a, __builtin_ia32_extrq(a, (__v16qi)a)); }',
+            '__attribute__((target("avx512bw"))) __m512i f(__m512i a) { return __builtin_ia32_palignr512(a, __builtin_ia32_pslldq512(a, 256), 256); }',
+          ].map(it => "#include <immintrin.h>\n" + it)),
+      '#pragma redefine_extname a b\nextern int a, b, c; int *d = &a, *e = &b, *f = &c; extern int b __asm__("c"), a __asm__("g"); int b, h __asm__("b");',
+      "#pragma scalar_storage_order default",
+      "void *alloca() { return 0; } void *f(void) { return alloca(1.5); }",
+      "inline int f(void) { return 1; } short g(void) { return (short)(long)f; }",
+      "enum __attribute__((mode(SF))) e { a }; enum f { b } __attribute__((vector_size(16)));",
       "static int (*vfork)(void), (**p)(void) = &vfork; void f(void) { vfork = 0; }",
       'void f(int a, char *p) { asm("" : "&=r"(a), "+m"(*(const char (*)[16])p)); }',
       "struct s *p; int a = _Generic(*p, default: 1) + __builtin_constant_p(*p);",
@@ -1122,6 +1235,20 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
     ["inline function defined twice", "static inline void f(void) {} static inline void f(void) {}", "redefinition"],
     ["#error", "#error stop here", "error: #error stop here"],
     ["undefined symbol", "int nowhere(void); int main(void) { return nowhere(); }", 'undefined symbol "nowhere"'],
+    ...((isLinux
+      ? [
+          [
+            "function that cannot lie between bounds",
+            'char *a; extern char __start_s[]; __attribute__((naked, section("s"))) void f(void) { asm("ret"); } void g(void) { a = __start_s; }',
+            'unsupported: "f" cannot be put into its section',
+          ],
+        ]
+      : []) as string[][]),
+    [
+      "arguments to pass on in a function of its own",
+      "int f(int n, ...) { return __builtin_va_arg_pack_len(); }",
+      'undefined symbol "__builtin_va_arg_pack"',
+    ],
     [
       "missing library",
       '#pragma comment(lib, "nothing")\nint nowhere(void); int main(void) { return nowhere(); }',
@@ -2269,6 +2396,26 @@ describe.skipIf(!isSupported).concurrent("programs", () => {
   test.each(names)("%s, in an executable", name =>
     check(name, undefined, fixtures, { PROGRAM: name.replace(/\.c$/, ".js") }),
   );
+});
+
+const ofGcc = isLinux && [...new Bun.Glob("gcc/*-linux-*/*/include/quadmath.h").scanSync("/usr/lib")].length > 0;
+test.concurrent.skipIf(!isSupported || !ofGcc)("what comes with GCC", async () => {
+  const files = {
+    "main.c": `
+      #include <quadmath.h>
+      #pragma comment(lib, "quadmath")
+      #pragma comment(lib, "gcc")
+      int __popcountdi2(long);
+      int main(void) { volatile __float128 x = 16; return sqrtq(x) + crealq(x + 1.qi) + __popcountdi2(7); }`,
+  };
+  expect(await run(files, "main.c")).toMatchObject({ stderr: "", exitCode: 23 });
+});
+test.concurrent.skipIf(!isSupported || !ofGcc)("what comes with GCC is not always looked for", async () => {
+  const files = {
+    "main.c": `#if __has_include(<quadmath.h>)\n#error found\n#endif\n#pragma comment(lib, "gcc")\nint f(void) { return 3; }`,
+    "index.js": `process.exit(require("bun:ffi").cc({ source: "main.c", flags: "-nostdinc", symbols: { f: { returns: "int" } } }).symbols.f());`,
+  };
+  expect(await run(files, "index.js")).toMatchObject({ stderr: "", exitCode: 3 });
 });
 
 test.concurrent.skipIf(!isMacOS).each(["term.h", "xar/xar.h", "Accelerate/Accelerate.h"])("<%s>", async header => {

@@ -818,7 +818,9 @@ impl Func {
             SHL..=ROR => {
                 let count = self.narrowed(b, bits_of(ty) as u64 - 1, 3);
                 let bits = bits_of(ty) as i64;
-                if self.constant(a) == Some(0) {
+                if self.constant(a) == Some(0)
+                    || (self.constant(a) == Some(-1) && matches!(op, SAR | ROL | ROR))
+                {
                     a
                 } else if count != b {
                     self.bin(op, ty, a, count)
@@ -1068,6 +1070,31 @@ impl Func {
         }
     }
 
+    fn follows_from_parameters(&self, v: V, depth: u32) -> bool {
+        let follows = |it: V| self.follows_from_parameters(self.find(it), depth - 1);
+        self.at(v).op == PARAM
+            || (depth != 0 && self.at(v).floats() && self.operands(v).all(follows))
+    }
+    /// What has not come to a constant by now does not count as one, unless a caller may yet tell.
+    pub(super) fn say_what_is_unknown(&mut self, may_be_inlined: bool) -> bool {
+        let mut has_changed = false;
+        if self.flags & FN_ASKS_WHAT_IS_KNOWN == 0 {
+            return false;
+        }
+        for v in 1..self.insts.n() {
+            let d = *self.at(v);
+            if d.op == IS_KNOWN
+                && self.find(v) == v
+                && !(may_be_inlined && self.follows_from_parameters(self.find(d.a), 8))
+            {
+                let is_known = matches!(self.at(self.find(d.a)).op, CONST | FCONST);
+                let answer = self.int(I32, is_known as i64);
+                self.replace(v, answer);
+                has_changed = true;
+            }
+        }
+        has_changed
+    }
     pub(super) fn un(&mut self, op: u8, ty: u8, x: u8, a: V) -> V {
         let simpler = match self.constant(a) {
             _ if op == BITCAST && ty == self.ty(a) => return a,
@@ -1091,6 +1118,7 @@ impl Func {
                 c as i16 as i64,
                 c as u16 as i64,
             ][x as usize],
+            IS_KNOWN => 1,
             SEXT | TRUNC => c,
             ZEXT => u as i64,
             I2F if ty == F32 => return Some(self.number(ty, c as f32 as f64)),
@@ -1108,6 +1136,7 @@ impl Func {
         let (d, k) = (*self.at(a), self.known[a]);
         let floats = d.floats();
         Some(match op {
+            IS_KNOWN if d.op == FCONST || (d.op, d.a) == (GADDR, 0) => self.int(I32, 1),
             NEG | NOT if d.op == op && floats => d.a,
             NEG | FABS if d.op == FCONST && ty <= F80 => {
                 let sign = 1u64 << if ty == F32 { 31 } else { 63 };

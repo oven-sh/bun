@@ -1,8 +1,10 @@
 use crate::expr::*;
 use crate::features::{FMA, SSE4_1};
 use crate::float::LongDouble;
+use crate::inline::each_child;
 use crate::ir::{self, *};
 use crate::lex::{self, *};
+use crate::pack::Pack;
 use crate::target::{Arch, Convention, System};
 use crate::types::*;
 use crate::util::*;
@@ -13,8 +15,8 @@ macro_rules! builtins { ($($($n:ident)? $s:literal),* $(,)?) => {
     pub(crate) const BUILTINS: &[&str] = &[$($s),*];
 } }
 builtins! {
-    EXPECT "__builtin_expect", EXPECT_WITH "__builtin_expect_with_probability", ADDRESS_OF "__builtin_addressof", BIT_CAST "__builtin_bit_cast", COMPLEX "__builtin_complex", UNWIND_INIT "__builtin_unwind_init",
-    CONSTANT_P "__builtin_constant_p", OFFSETOF "__builtin_offsetof", VA_START "__builtin_va_start", C23_VA_START "__builtin_c23_va_start", VA_ARG "__builtin_va_arg", VA_END "__builtin_va_end", VA_COPY "__builtin_va_copy",
+    EXPECT "__builtin_expect", EXPECT_WITH "__builtin_expect_with_probability", ADDRESS_OF "__builtin_addressof", BIT_CAST "__builtin_bit_cast", COMPLEX "__builtin_complex", TGMATH "__builtin_tgmath", CLEAR_PADDING "__builtin_clear_padding", UNWIND_INIT "__builtin_unwind_init",
+    CONSTANT_P "__builtin_constant_p", OFFSETOF "__builtin_offsetof", VA_START "__builtin_va_start", C23_VA_START "__builtin_c23_va_start", VA_ARG "__builtin_va_arg", VA_END "__builtin_va_end", VA_COPY "__builtin_va_copy", VA_ARG_PACK "__builtin_va_arg_pack", VA_ARG_PACK_LEN "__builtin_va_arg_pack_len",
     COMPATIBLE "__builtin_types_compatible_p", CHOOSE "__builtin_choose_expr", UNREACHABLE "__builtin_unreachable", TRAP_ "__builtin_trap", ALLOCA_ "__builtin_alloca", ALLOCA_UNINITIALIZED "__builtin_alloca_uninitialized",
     FRAME "__builtin_frame_address", RETURN "__builtin_return_address", PREFETCH_ "__builtin_prefetch", ASSUME_ALIGNED "__builtin_assume_aligned", OBJECT_SIZE "__builtin_object_size", DYNAMIC_OBJECT_SIZE "__builtin_dynamic_object_size",
     CLZ_ "__builtin_clz", "__builtin_clzl", "__builtin_clzll", "__builtin_ctz", "__builtin_ctzl", "__builtin_ctzll",
@@ -149,7 +151,9 @@ static SIGNATURES: &str = " abort:v exit:vi _exit:vi _Exit:vi malloc:pz calloc:p
     scanf:ic. fscanf:ipc. vscanf:icV vsscanf:iccV vfscanf:ipcV putc:iip putc_unlocked:iip putchar_unlocked:ii fputc_unlocked:iip fputs_unlocked:icp fwrite_unlocked:zpzzp strftime:zczcp \
     aligned_alloc:pzz posix_memalign:ipzz wcslen:zp wcscmp:ipp wcsncmp:ippz wcschr:wpi wmemchr:wpiz wmemcmp:ippz wmemcpy:wppz wmemmove:wppz fork:i execv:icp execvp:icp execve:icpp execl:icc. execlp:icc. execle:icc. \
     abs:ii labs:ll llabs:LL imaxabs:LL ffs:ii isalnum:ii isalpha:ii isascii:ii isblank:ii iscntrl:ii isdigit:ii isgraph:ii islower:ii isprint:ii ispunct:ii isspace:ii isupper:ii isxdigit:ii \
-    toascii:ii toupper:ii tolower:ii setjmp:ip longjmp:vpi fegetround:i fesetround:ii feclearexcept:ii feraiseexcept:ii fetestexcept:ii __bun_cc_lock:vp __bun_cc_unlock:vp ";
+    toascii:ii toupper:ii tolower:ii setjmp:ip longjmp:vpi fegetround:i fesetround:ii feclearexcept:ii feraiseexcept:ii fetestexcept:ii fegetenv:ip fesetenv:ip feholdexcept:ip feupdateenv:ip fegetexceptflag:ipi fesetexceptflag:ipi \
+    iswalnum:iu iswalpha:iu iswblank:iu iswcntrl:iu iswdigit:iu iswgraph:iu iswlower:iu iswprint:iu iswpunct:iu iswspace:iu iswupper:iu iswxdigit:iu towlower:uu towupper:uu \
+    gettext:cc dgettext:ccc dcgettext:ccci strfmon:lczc. lgamma_r:ddp lgammaf_r:ffp lgammal_r:DDp __bun_cc_lock:vp __bun_cc_unlock:vp ";
 /// With `f` or `l` behind the name, `d` stands for `float` or `long double`. `x` has two of them.
 static FAMILIES: &str = " acos:dd acosh:dd asin:dd asinh:dd atan:dd atanh:dd cbrt:dd ceil:dd cos:dd cosh:dd erf:dd erfc:dd exp:dd exp10:dd exp2:dd expm1:dd fabs:dd floor:dd gamma:dd j0:dd j1:dd lgamma:dd \
     log:dd log10:dd log1p:dd log2:dd logb:dd nearbyint:dd pow10:dd rint:dd round:dd roundeven:dd significand:dd sin:dd sinh:dd sqrt:dd tan:dd tanh:dd tgamma:dd trunc:dd y0:dd y1:dd \
@@ -163,23 +167,42 @@ impl Tu {
             return self.is_builtin(other);
         }
         let name = self.name(id).strip_prefix(b"__builtin_");
+        let lacks_type = match self.name(id) {
+            [.., b'f', b'1', b'2', b'8'] => !self.g.options.target.is_linux(),
+            [.., b'f' | b'l' | b's' | b'n', b'q'] => !self.is_quad(T_FLOAT128),
+            _ => false,
+        };
         self.syms[self.idents[id].sym].kind == SY_BUILTIN
-            || name.is_some_and(|it| Self::signature(Self::without_checks(it).0).is_some())
+            || name.is_some_and(|it| self.signature(Self::without_checks(it).0).is_some())
             || (name.is_some() && self.is_defined(id))
-            || self.is_generic(id)
+            || (self.is_generic(id) && !lacks_type)
             || self.is_intrinsic(id)
+            || self.asks_for_no_quad(id).is_some()
+    }
+    /// Whether it is to be quiet.
+    fn asks_for_no_quad(&self, id: u32) -> Option<bool> {
+        match self.name(id).strip_prefix(b"__builtin_nan")? {
+            _ if !self.is_quad(T_FLOAT128) => None,
+            b"q" | b"f128" => Some(true),
+            b"sq" | b"sf128" => Some(false),
+            _ => None,
+        }
     }
     /// What `__builtin_sqrtf32` and `__atomic_load_4` come to, and the type that the name has told.
     fn for_other_type(&mut self, id: u32) -> Option<(u32, Ty)> {
-        let name = self.name(id);
+        let (name, target) = (self.name(id), self.g.options.target);
         let (stem, suffix, ty): (_, &[u8], _) = if name.starts_with(b"__builtin_") {
             let (stem, suffix) = name.split_at(bun_highway::last_index_of_char(name, b'f')?);
             match suffix {
                 b"f16" if matches!(stem, b"__builtin_modf" | b"__builtin_sincos") => return None,
                 b"f16" => (stem, b"f", T_HALF),
-                b"f32" => (stem, b"f", T_FLOAT),
-                b"f64" | b"f32x" => (stem, b"", T_DOUBLE),
-                b"f64x" => (stem, b"l", T_LDOUBLE),
+                b"f32" => (stem, b"f", T_FLOAT32),
+                b"f64" => (stem, b"", T_FLOAT64),
+                b"f32x" => (stem, b"", T_FLOAT32X),
+                b"f64x" => (stem, b"l", T_FLOAT64X),
+                b"f128" if target.arch == Arch::Arm64 && target.is_linux() => {
+                    (stem, b"l", T_FLOAT128)
+                }
                 _ => return None,
             }
         } else if name.starts_with(b"__atomic_") || name.starts_with(b"__sync_") {
@@ -208,6 +231,12 @@ impl Tu {
             self.expect(RP)?;
             return Ok(Some(e));
         }
+        if let Some(is_quiet) = self.asks_for_no_quad(id) {
+            self.next()?;
+            let e = self.not_a_number(T_FLOAT128, is_quiet)?;
+            self.expect(RP)?;
+            return Ok(Some(e));
+        }
         let Some((other, ty)) = self.for_other_type(id) else {
             return Ok(None);
         };
@@ -228,7 +257,11 @@ impl Tu {
         } else {
             return self.rare_builtin(other);
         };
-        match e.k == E_RV && e.ty == T_FLOAT {
+        if self.is_complex(e.ty) {
+            let ty = self.complex_of(ty)?;
+            return self.cast(e, ty).map(Some);
+        }
+        match e.k == E_RV && self.is_float(e.ty) {
             true => self.cast(e, ty).map(Some),
             false => Ok(Some(e)),
         }
@@ -249,7 +282,7 @@ impl Tu {
         (plain, Some(dropped))
     }
     /// And what `d` stands for.
-    fn signature(name: &[u8]) -> Option<(&'static [u8], Ty)> {
+    fn signature(&self, name: &[u8]) -> Option<(&'static [u8], Ty)> {
         let find = |table: &'static str, name: &[u8]| {
             let key = [b" ", name, b":"].concat();
             let rest =
@@ -262,6 +295,12 @@ impl Tu {
         match name {
             [stem @ .., b'f'] => Some((find(FAMILIES, stem)?, T_FLOAT)),
             [stem @ .., b'l'] => Some((find(FAMILIES, stem)?, T_LDOUBLE)),
+            b"fabsf128" | b"copysignf128" => None,
+            [stem @ .., b'f', b'1', b'2', b'8']
+                if self.is_quad(T_FLOAT128) && self.g.options.target.system == System::LinuxGnu =>
+            {
+                Some((find(FAMILIES, stem)?, T_FLOAT128))
+            }
             _ => None,
         }
     }
@@ -270,7 +309,7 @@ impl Tu {
         let full = self.name(id).to_vec();
         let name = full.strip_prefix(b"__builtin_").unwrap_or(&full);
         let (mut name, dropped) = Self::without_checks(name);
-        let (sig, real) = Self::signature(name)?;
+        let (sig, real) = self.signature(name)?;
         // Microsoft's headers define these.
         if self.g.options.target.follows_microsoft() {
             if matches!(name, b"frexpf" | b"ldexpf" | b"hypotf") {
@@ -288,6 +327,8 @@ impl Tu {
         let of = |s: &Self, c: u8| match c {
             b'v' => T_VOID,
             b'i' => T_INT,
+            b'u' => T_UINT,
+            b'f' => T_FLOAT,
             b'l' => T_LONG,
             b'L' => T_LLONG,
             b'z' => s.t_size,
@@ -327,7 +368,7 @@ impl Tu {
         };
         Some(Ex {
             aux: plain,
-            fl,
+            fl: fl | (full.starts_with(b"__builtin_") as u8 * X_BUILT_IN),
             ..memx(self.gaddr(g, 0), ty)
         })
     }
@@ -338,18 +379,21 @@ impl Tu {
         let args = [self.gaddr(g, 0), self.gaddr(0, description as i64)];
         memx(self.call_runtime("__bun_cc_thread_local", I64, &args), ty)
     }
-    fn is_like_any_function(&self, id: u32) -> bool {
-        self.syms[self.lookup(id)].fl & SF_STATIC != 0
-            || match self.idents[id].special {
-                ..L_RETURN_ADDRESS => self.g.options.no_builtin,
-                _ => !self.g.options.target.follows_microsoft(),
-            }
+    fn is_like_any_function(&self, callee: Ex) -> bool {
+        let s = &self.syms[self.lookup(callee.aux)];
+        callee.fl & X_BUILT_IN == 0
+            && (s.fl & SF_STATIC != 0
+                || (self.g.bodies[s.body].is_only_for_calls && !self.is_outside_of_code())
+                || match self.idents[callee.aux].special {
+                    ..L_RETURN_ADDRESS => !self.g.options.trusts_name(self.name(callee.aux)),
+                    _ => !self.g.options.target.follows_microsoft(),
+                })
     }
     /// The same for a function whose only parameter is complex.
     #[cold]
-    pub(crate) fn libc_call_with_complex(&mut self, id: u32, a: Ex, result: Ty) -> Res<Option<Ex>> {
-        let e = match self.idents[id].special {
-            _ if self.is_like_any_function(id) => return Ok(None),
+    pub(crate) fn libc_call_with_complex(&mut self, f: Ex, a: Ex, result: Ty) -> Res<Option<Ex>> {
+        let e = match self.idents[f.aux].special {
+            _ if self.is_like_any_function(f) => return Ok(None),
             k @ (L_CREAL | L_CIMAG) => self.part_of_number(a, k == L_CIMAG)?,
             L_CONJ => self.unop_of_complex(TILDE, a)?,
             _ => return Ok(None),
@@ -358,11 +402,11 @@ impl Tu {
     }
     /// A call that is better done in place.
     #[inline(never)]
-    pub(crate) fn libc_call(&mut self, id: u32, base: u32, result: u8) -> Res<Option<Ex>> {
-        if self.is_like_any_function(id) {
+    pub(crate) fn libc_call(&mut self, callee: Ex, base: u32, result: u8) -> Res<Option<Ex>> {
+        if self.is_like_any_function(callee) {
             return Ok(None);
         }
-        let n = (self.args.n() - base) / 2;
+        let (id, n) = (callee.aux, (self.args.n() - base) / 2);
         let arg = |s: &Self, i: u32| s.args[base + i * 2];
         Ok(match (self.idents[id].special, n) {
             (k @ (L_MEMCPY | L_MEMMOVE | L_MEMSET), 3) if self.is_const(arg(self, 2)) => {
@@ -433,12 +477,8 @@ impl Tu {
             {
                 let a = arg(self, 0);
                 let vt = self.nd(a).ty;
-                let r = if k == L_FABS && self.nd(a).op == FCONST {
-                    self.fconst(vt, self.fval(a).abs())
-                } else if let Some(known) = self.known_long_double(a) {
-                    self.long_double(known.abs())
-                } else if k == L_FABS {
-                    self.un(FABS, vt, 0, a)
+                let r = if k == L_FABS {
+                    self.magnitude(a)
                 } else {
                     self.convert(SQRT, vt, a)
                 };
@@ -489,7 +529,7 @@ impl Tu {
                 }
                 Some(rvx(self.var_node(v), ty))
             }
-            (L_ALLOCA | L_ALLOCA_OF_MICROSOFT, 1) => {
+            (L_ALLOCA | L_ALLOCA_OF_MICROSOFT, 1) if self.nd(arg(self, 0)).ty <= I64 => {
                 let size = self.conv(
                     rvx(
                         arg(self, 0),
@@ -505,6 +545,240 @@ impl Tu {
             }
             _ => None,
         })
+    }
+    fn magnitude(&mut self, n: u32) -> u32 {
+        let d = *self.nd(n);
+        if d.op == FCONST {
+            self.fconst(d.ty, self.fval(n).abs())
+        } else if let Some(known) = self.known_long_double(n) {
+            self.long_double(known.abs())
+        } else {
+            self.un(FABS, d.ty, 0, n)
+        }
+    }
+    /// One or zero. The operand is not evaluated.
+    pub(crate) fn whether_known(&mut self, n: u32) -> u32 {
+        let d = *self.nd(n);
+        let is_known = self.is_known(n) || (d.op == GADDR && d.a == 0);
+        if is_known
+            || !(self.f.template || self.g.tier.is_optimizing)
+            || self.f.wants_constant
+            || self.is_outside_of_code()
+            || !self.may_become_known(n, 8)
+        {
+            return self.iconst(I32, is_known as i64);
+        }
+        let of = self.syms[self.g.bodies[self.f.body].sym];
+        let has_to_be_inlined = self.f.template && of.fl & SF_ALWAYS_INLINE != 0;
+        self.f.flags |= FN_ASKS_WHAT_IS_KNOWN | (has_to_be_inlined as u32 * FN_NEEDS_CONSTANTS);
+        self.mk(IS_KNOWN, I32, 0x10, 0, n, 0, 0)
+    }
+    fn may_become_known(&self, n: u32, depth: u32) -> bool {
+        let d = self.nd(n);
+        let mut may = depth != 0
+            && d.ty <= F64
+            && d.fl & (F_CALL | F_SIDE) == 0
+            && (d.fl & F_TRAP == 0 || self.f.template)
+            && match d.op {
+                GADDR => d.a == 0,
+                op => matches!(op, CONST | FCONST | VAR | LOAD | ADD..=SELECT),
+            };
+        // To compute may raise exceptions.
+        each_child!(d, self.ir.extra, |c| may = may
+            && (self.f.template
+                || d.op == LOAD
+                || d.ty.max(self.nd(c).ty) <= I64)
+            && self.may_become_known(c, depth - 1));
+        may
+    }
+    /// For where nothing can be called.
+    #[cold]
+    pub(crate) fn value_of_function(&mut self, callee: Ex, base: u32, mt: u8) -> Option<u32> {
+        let number = |&[n, _]: &[u32; 2]| match self.nd(n).op {
+            FCONST => Some(self.fval(n)),
+            CONST => Some(self.nd(n).imm() as f64),
+            _ => None,
+        };
+        let args = self.args.slice(base, self.args.n()).as_chunks().0.iter();
+        let args: Vec<f64> = args.map(number).collect::<Option<_>>()?;
+        let name = match mt {
+            _ if self.is_like_any_function(callee) => return None,
+            F32 => self.name(callee.aux).strip_suffix(b"f")?,
+            F64 => self.name(callee.aux),
+            _ => return None,
+        };
+        let value = match (name, &args[..]) {
+            (b"acos", [x]) => x.acos(),
+            (b"acosh", [x]) => x.acosh(),
+            (b"asin", [x]) => x.asin(),
+            (b"asinh", [x]) => x.asinh(),
+            (b"atan", [x]) => x.atan(),
+            (b"atanh", [x]) => x.atanh(),
+            (b"cbrt", [x]) => x.cbrt(),
+            (b"cos", [x]) => x.cos(),
+            (b"cosh", [x]) => x.cosh(),
+            (b"exp", [x]) => x.exp(),
+            (b"exp10", &[x]) => 10f64.powf(x),
+            (b"exp2", [x]) => x.exp2(),
+            (b"expm1", [x]) => x.exp_m1(),
+            (b"log", [x]) => x.ln(),
+            (b"log10", [x]) => x.log10(),
+            (b"log1p", [x]) => x.ln_1p(),
+            (b"log2", [x]) => x.log2(),
+            (b"nearbyint" | b"rint", [x]) => x.round_ties_even(),
+            (b"sin", [x]) => x.sin(),
+            (b"sinh", [x]) => x.sinh(),
+            (b"sqrt", [x]) => x.sqrt(),
+            (b"tan", [x]) => x.tan(),
+            (b"tanh", [x]) => x.tanh(),
+            (b"atan2", &[x, y]) => x.atan2(y),
+            (b"fdim", &[x, y]) if x <= y => 0.0,
+            (b"fdim", &[x, y]) => x - y,
+            (b"fmax", &[x, y]) => x.max(y),
+            (b"fmin", &[x, y]) => x.min(y),
+            (b"fmod", &[x, y]) => x % y,
+            (b"hypot", &[x, y]) => x.hypot(y),
+            (b"ldexp" | b"scalbn" | b"scalbln", &[x, y]) => {
+                let scaled =
+                    |x: f64, y: f64| x * (y / 2.0).ceil().exp2() * (y / 2.0).floor().exp2();
+                Some(scaled(x, y)).filter(|&it| scaled(it, -y) == x)?
+            }
+            (b"pow", &[x, y]) => x.powf(y),
+            (b"fma", &[x, y, z]) if mt == F64 => x.mul_add(y, z),
+            _ => return None,
+        };
+        let fits = value.is_finite() && (mt == F64 || (value as f32).is_finite());
+        fits.then(|| self.fconst(mt, value))
+    }
+    /// `__builtin_tgmath`: the functions to choose from, and then the arguments.
+    #[cold]
+    fn call_that_suits_types(&mut self) -> Res<Ex> {
+        const NAMES_OF_ARGUMENTS: &[u8] = b"b,c,d,e";
+        let mut all = Vec::new();
+        while self.tok.k() != RP {
+            let e = self.assignment()?;
+            let mut kept = self.kept_value(e)?;
+            if self.kind(e.ty) == KFUNC {
+                kept.aux = e.aux;
+            }
+            all.push(kept);
+            self.end_of_arg()?;
+        }
+        let function = |s: &Self, e: &Ex| *s.t(s.t(e.ty).base);
+        let count = all.first().map_or(0, |it| function(self, it).n as usize);
+        let (functions, args) = all.split_at(all.len().saturating_sub(count));
+        let fits = |e: &Ex| {
+            let t = function(self, e);
+            self.kind(e.ty) == KPTR && (t.kind, t.fl, t.n as usize) == (KFUNC, 0, count)
+        };
+        if functions.len() < 2 || !(1..=4).contains(&count) || !functions.iter().all(fits) {
+            return self.err("bad arguments for __builtin_tgmath");
+        }
+        let parameter = |s: &Self, e: &Ex, i: usize| s.params[function(s, e).first + i as u32].ty;
+        let result = function(self, &functions[0]).base;
+        let narrows = self.kind(result) >= KFLOAT
+            && (functions.iter()).all(|it| self.compatible(function(self, it).base, result));
+        let varies = |&i: &usize| {
+            let first = parameter(self, &functions[0], i);
+            let is_fixed = |it| self.compatible(parameter(self, it, i), first);
+            self.kind(first) != KPTR && !functions.iter().all(is_fixed)
+        };
+        let varying: Vec<usize> = (0..count).filter(varies).collect();
+        let is_extended =
+            |&i: &usize| matches!(self.real_type(args[i].ty), T_FLOAT32X | T_FLOAT64X);
+        let for_integers = match varying.iter().any(is_extended) {
+            true => T_FLOAT32X,
+            false => T_DOUBLE,
+        };
+        let mut wanted = None;
+        for &i in &varying {
+            let (ty, real) = (args[i].ty, self.real_type(args[i].ty));
+            let ty = match (self.is_int(real), self.is_complex(ty)) {
+                (true, true) => self.complex_of(for_integers)?,
+                (true, false) => for_integers,
+                _ => ty,
+            };
+            wanted = Some(self.common_type(wanted.unwrap_or(ty), ty)?);
+        }
+        let Some(wanted) = wanted else {
+            return self.err("bad arguments for __builtin_tgmath");
+        };
+        let real = self.real_type(wanted);
+        let takes = |e: &Ex, is_enough: &dyn Fn(Ty) -> bool| {
+            let mut types = varying.iter().map(|&i| parameter(self, e, i) & !3);
+            types.clone().all(|it| is_enough(self.real_type(it)))
+                && (!self.is_complex(wanted) || types.any(|it| self.is_complex(it)))
+        };
+        let is_real = |e: &&Ex| !(varying.iter()).any(|&i| self.is_complex(parameter(self, e, i)));
+        let mut exact = (functions.iter()).filter(|it| takes(it, &|ty| self.compatible(ty, real)));
+        let holds = |ty: Ty| narrows && self.t(ty).mt >= self.t(real).mt;
+        let chosen = (exact.clone().find(is_real))
+            .or_else(|| exact.next())
+            .or_else(|| functions.iter().find(|it| takes(it, &holds)));
+        let Some(&chosen) = chosen else {
+            return self.err("no function of __builtin_tgmath takes these arguments");
+        };
+        let by_name = Ex {
+            aux: chosen.aux,
+            ..memx(chosen.n, self.t(chosen.ty).base)
+        };
+        let values = core::iter::once(by_name).chain(args.iter().copied());
+        let names = &NAMES_OF_ARGUMENTS[..count * 2 - 1];
+        self.apply_generic(b"__bun_cc_call", Some(names), values.collect())
+    }
+    #[cold]
+    fn clear_padding(&mut self) -> Res<Ex> {
+        let p = self.kept_pointer_arg()?;
+        let mut ty = self.t(p.ty).base;
+        self.require_modifiable(memx(p.n, ty))?;
+        while matches!(self.kind(ty), KARRAY | KVLA) {
+            ty = self.t(ty).base;
+        }
+        let size = self.t(ty).size;
+        if self.is_incomplete(ty) || matches!(self.kind(ty), KVOID | KFUNC) {
+            return self.err_about("incomplete type", ty);
+        }
+        let mut used = vec![0; size.min(1 << 20) as usize];
+        if size > 1 << 20 || !self.mark_bits_in_use(ty, &mut used, &mut Steps::new()) {
+            return self.err_about("unsupported: to clear the padding of", ty);
+        } else if bun_highway::index_of_not_char(&used, 255).is_none() {
+            return Ok(rvx(p.n, T_VOID));
+        }
+        let at = self.g.link.string(&used, 1);
+        let used = rvx(self.gaddr(0, at as i64), self.ptr_to(T_UCHAR));
+        let size = rvx(self.iconst(I64, size), self.t_size);
+        self.apply_generic(b"__bun_cc_keep_bits", None, vec![p, used, size])
+    }
+    fn mark_bits_in_use(&self, ty: Ty, used: &mut [u8], steps: &mut Steps) -> bool {
+        let t = self.t(ty);
+        match t.kind {
+            _ if !steps.take() || t.size < 0 => return false,
+            KSTRUCT | KUNION => {
+                for m in self.members.slice(t.first, t.first + t.n) {
+                    let rest = &mut used[m.off as usize..];
+                    if !m.is_bf {
+                        let part = &mut rest[..self.t(m.ty).size.max(0) as usize];
+                        if !self.mark_bits_in_use(m.ty, part, steps) {
+                            return false;
+                        }
+                    } else if m.name != 0 {
+                        let bits = m.bfo as usize..m.bfo as usize + m.bfw as usize;
+                        bits.for_each(|bit| rest[bit / 8] |= 1 << (bit % 8));
+                    }
+                }
+            }
+            KARRAY | KCOMPLEX if !used.is_empty() => {
+                let mut one = vec![0; self.t(t.base).size as usize];
+                if !self.mark_bits_in_use(t.base, &mut one, steps) {
+                    return false;
+                }
+                let pairs = used.iter_mut().zip(one.iter().cycle());
+                pairs.for_each(|(to, from)| *to |= from);
+            }
+            _ if t.mt == F80 => used[..10].fill(255),
+            _ => used.fill(255),
+        }
+        true
     }
     fn math_in_place(&mut self, k: u8, vt: u8, args: &[u32]) -> Option<u32> {
         if let (L_COPYSIGN, &[a, b]) = (k, args) {
@@ -798,6 +1072,19 @@ impl Tu {
             let n = self.same_bits(e.n, to.mt);
             return Ok(rvx(if to.mt < I32 { self.ext(to.mt, n) } else { n }, ty));
         }
+        if self.is_wide(ty)
+            && from.mt == V128
+            && let Some(bytes) = self.bytes_of_constant(e.n)
+        {
+            let [low, high] = [0, 1].map(|i| i64::from_le_bytes(bytes.as_chunks().0[i]));
+            let (n, aux) = (self.iconst(I64, low), self.iconst(I64, high));
+            let k = E_PAIR;
+            return Ok(Ex {
+                k,
+                aux,
+                ..rvx(n, ty)
+            });
+        }
         let room = self.address_of_temp(ty);
         let s = match from.kind {
             KARRAY => rvx(self.copy(room, e.n, from.size), T_VOID),
@@ -812,7 +1099,7 @@ impl Tu {
     fn not_a_number(&mut self, ty: Ty, is_quiet: bool) -> Res<Ex> {
         if self.tok.k() != STR {
             let (text, mt) = (self.pointer_arg()?, self.t(ty).mt);
-            let name = ["nanf", "nan", "nanl"][(mt - F32) as usize];
+            let name = ["nanf", "nan", "nanl", "nanf128"][(mt - F32) as usize];
             return Ok(rvx(self.call_runtime(name, mt, &[text.n]), ty));
         }
         let mut text = Vec::new();
@@ -827,16 +1114,20 @@ impl Tu {
         let (quiet, infinity): (u128, u128) = match (mt, self.g.options.target.arch) {
             (F32, _) => (1 << 22, 0xff << 23),
             (F64, _) => (1 << 51, 0x7ff << 52),
-            (_, Arch::X64) => (1 << 62, 0xffff << 63),
-            (_, Arch::Arm64) => (1 << 111, 0x7fff << 112),
+            (F80, Arch::X64) => (1 << 62, 0xffff << 63),
+            _ => (1 << 111, 0x7fff << 112),
         };
         let bits = match payload & (quiet - 1) {
-            0 if is_quiet => return Ok(rvx(self.fconst(mt, f64::from_bits(0x7ff8 << 48)), ty)),
+            0 if is_quiet && mt != V128 => {
+                return Ok(rvx(self.fconst(mt, f64::from_bits(0x7ff8 << 48)), ty));
+            }
             payload if is_quiet => infinity | quiet | payload,
             0 => infinity | quiet >> 1,
             payload => infinity | payload,
         };
-        if mt == F80 {
+        if mt == V128 {
+            return Ok(rvx(self.value_of_bytes(mt, &bits.to_le_bytes()), ty));
+        } else if mt == F80 {
             let at = self.literal(&bits.to_le_bytes(), 16);
             let at = self.gaddr(0, at as i64);
             return Ok(rvx(self.load(F80, at, false), ty));
@@ -846,6 +1137,11 @@ impl Tu {
     }
     #[inline(never)]
     pub(crate) extern "C" fn builtin(&mut self, id: u32, b: u32) -> Res<Ex> {
+        if self.tok.k() != LP
+            && let Some(function) = self.library_function(id)
+        {
+            return Ok(function);
+        }
         self.expect(LP)?;
         let e = if (A_LOAD_N..=S_RELEASE).contains(&b) {
             let p = self.kept_pointer_arg()?;
@@ -906,6 +1202,16 @@ impl Tu {
                 let ty = self.complex_of(real.ty)?;
                 self.complex_from(real, imaginary, ty)
             }
+            TGMATH => self.call_that_suits_types(),
+            CLEAR_PADDING => self.clear_padding(),
+            VA_ARG_PACK | VA_ARG_PACK_LEN => match self.g.bodies[self.f.body].pack_of_arguments {
+                Pack::Holds { count, .. } if b == VA_ARG_PACK_LEN => Ok(int(self, count as i64)),
+                // Nothing defines that: it is an error where code is made of it.
+                _ => Ok(rvx(
+                    self.call_runtime("__builtin_va_arg_pack", I32, &[]),
+                    T_INT,
+                )),
+            },
             UNWIND_INIT => {
                 self.f.flags |= FN_SAVE_ALL | FN_NO_TIER;
                 Ok(void(0))
@@ -916,15 +1222,26 @@ impl Tu {
                 if e.k != E_MEM || !self.is_record(e.ty) {
                     e = self.rv(e)?;
                 }
-                let has_to_run = folds != self.f.folds || self.has_effects_since(mark);
+                let has_to_run =
+                    !has_only_read_constants(self.f.folds, folds) || self.has_effects_since(mark);
                 self.rewind(mark);
-                let d = *self.nd(e.n);
-                let yes = match e.k {
-                    _ if has_to_run => false,
-                    E_PAIR => self.is_known(e.n) && self.is_known(e.aux),
-                    k => k == E_RV && (self.is_known(e.n) || (d.op == GADDR && d.a == 0)),
+                let n = match e.k {
+                    _ if has_to_run => self.iconst(I32, 0),
+                    E_RV if self.kind(e.ty) == KPTR => {
+                        self.wanting_constant(|it| it.whether_known(e.n))
+                    }
+                    E_RV => self.whether_known(e.n),
+                    E_PAIR => {
+                        let [a, b] = [e.n, e.aux].map(|it| self.whether_known(it));
+                        self.bin(AND, I32, a, b)
+                    }
+                    _ => self.iconst(I32, 0),
                 };
-                Ok(int(self, yes as i64))
+                // The optimizer may find out more.
+                if self.is_const(n) && self.nd(n).imm() == 0 && !self.f.wants_constant {
+                    self.f.folds = self.f.folds.wrapping_add(1);
+                }
+                Ok(rvx(n, T_INT))
             }
             CPU_INIT => Ok(int(self, 0)),
             CPU_SUPPORTS => self.cpu_supports(),
@@ -1175,12 +1492,15 @@ impl Tu {
                     e = self.rounded(e)?;
                     e = self.half_as_float(e);
                     e.n = self.stash(e.n);
+                } else if self.is_quad(e.ty) {
+                    e = self.apply_generic(b"__bun_cc_double_like", None, vec![e])?;
+                    e.n = self.stash(e.n);
                 }
                 if !self.is_float(e.ty) {
                     return self.err("floating point number required");
                 }
                 let vt = self.nd(e.n).ty;
-                let (abs, inf) = (self.un(FABS, vt, 0, e.n), self.fconst(vt, f64::INFINITY));
+                let (abs, inf) = (self.magnitude(e.n), self.fconst(vt, f64::INFINITY));
                 let n = match b {
                     ISNAN => self.cmp(C_UNORD, e.n, e.n),
                     ISINF => self.cmp(C_EQ, abs, inf),
@@ -1212,11 +1532,12 @@ impl Tu {
             }
             SIGNBIT..=SIGNBITL => {
                 let e = self.arg()?;
-                let n = match self.is_float(e.ty) {
+                let n = match self.is_float(e.ty) || self.is_quad(e.ty) {
                     true => e.n,
                     false => self.conv(e, T_DOUBLE)?,
                 };
-                let bits = if let Some(known) = self.known_long_double(n) {
+                let known = self.known_long_double(n);
+                let bits = if let Some(known) = known.or_else(|| self.known_quad(n)) {
                     self.iconst(I64, known.to_f64().to_bits() as i64)
                 } else if self.nd(n).ty == F80 {
                     let room = self.address_of_temp(T_LDOUBLE);
@@ -1224,6 +1545,8 @@ impl Tu {
                     let is_x87 = self.g.options.target.arch == Arch::X64;
                     let top = self.load(if is_x87 { I16 } else { I64 }, top, false);
                     self.comma(s, top)
+                } else if self.nd(n).ty == V128 {
+                    self.lane(n, I64, 1)
                 } else {
                     self.raw_bits(n)
                 };
@@ -1234,7 +1557,17 @@ impl Tu {
                 let (x, y) = (self.kept_arg()?, self.kept_arg()?);
                 let ty = self.common_type(x.ty, y.ty)?;
                 let ty = if self.is_half(ty) { T_FLOAT } else { ty };
-                if !self.is_float(ty) {
+                if self.is_quad(ty) {
+                    let (x, y) = (self.cast(x, ty)?, self.cast(y, ty)?);
+                    return match b {
+                        ISUNORDERED => Ok(rvx(self.are_unordered(ty, x.n, y.n), T_INT)),
+                        ISLESSGREATER => {
+                            let (p, q) = (self.binop(LT, x, y)?, self.binop(GT, x, y)?);
+                            self.binop(BAR, p, q)
+                        }
+                        _ => self.binop([GT, GE, LT, LE][(b - ISGREATER) as usize], x, y),
+                    };
+                } else if !self.is_float(ty) {
                     return self.err("floating point number required");
                 }
                 let (x, y) = (self.conv(x, ty)?, self.conv(y, ty)?);
@@ -1283,7 +1616,7 @@ impl Tu {
                     KFUNC => 10,
                     KARRAY | KVLA => 14,
                     KPTR => 5,
-                    KFLOAT..=KLDOUBLE | KHALF => 8,
+                    KFLOAT..=KLDOUBLE | KSOFT => 8,
                     KSTRUCT => 12,
                     KUNION => 13,
                     KCOMPLEX => 9,

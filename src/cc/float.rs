@@ -165,9 +165,9 @@ impl LongDouble {
             top: 1,
         }
     }
-    pub(crate) fn from_integer(format: Format, is_negative: bool, magnitude: u64) -> LongDouble {
+    pub(crate) fn from_integer(format: Format, is_negative: bool, magnitude: u128) -> LongDouble {
         let value = Exact {
-            mantissa: magnitude as u128,
+            mantissa: magnitude,
             exponent: 0,
         };
         LongDouble::new(format, is_negative, value)
@@ -189,6 +189,18 @@ impl LongDouble {
             exponent: biased.max(1) - Format::DOUBLE.bias - 52,
         };
         LongDouble::new(format, value.is_sign_negative(), magnitude)
+    }
+    pub(crate) fn in_format(self, format: Format) -> LongDouble {
+        if self.is_finite() {
+            return LongDouble::new(format, self.is_negative(), self.exact());
+        }
+        let mantissa = self.mantissa << (128 - self.format.precision) >> (128 - format.precision);
+        let it = LongDouble {
+            format,
+            mantissa,
+            ..self
+        };
+        if self.is_nan() { it.quiet() } else { it }
     }
     fn is_negative(self) -> bool {
         self.top >> 15 != 0

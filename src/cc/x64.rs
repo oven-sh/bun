@@ -315,6 +315,7 @@ struct Gen<'a> {
     fp: u8,
     live: bool,
     failed: bool,
+    is_naked: bool,
     has_vex: bool,
     /// The type of the widest vectors if they have upper halves, which instructions without VEX have to wait for, or else zero.
     widest: u8,
@@ -470,6 +471,7 @@ impl Generator {
             fp: 0,
             live: false,
             failed: false,
+            is_naked: false,
             has_vex: f.flags & FN_VEX != 0,
             avoids_sse: (f.flags & FN_VEX != 0) as u32 * (f.flags & (FN_256 | FN_512)),
             widest: match f.flags & (FN_256 | FN_512) {
@@ -1094,7 +1096,7 @@ impl<'a> Gen<'a> {
     }
     fn await_symbol(&mut self, g: u32) {
         // An attempt that may be dropped is not to leave a link in the chain.
-        if self.fp == RSP {
+        if self.fp == RSP && !self.is_naked {
             self.failed = true;
             return;
         }
@@ -3210,19 +3212,20 @@ impl<'a> Gen<'a> {
             || (self.counter != 0 && f.flags & (FN_LOOPS | FN_LABELADDR) != 0);
         if f.flags & FN_NAKED != 0 {
             self.variables(f).lay_out(Side::BelowFramePointer, 0, 8);
-            self.fp = RSP;
-            return self.emit(
-                stmts,
-                back,
-                &FnIr {
-                    nparams: 0,
-                    save_area: 0,
-                    flags: FN_NAKED,
-                    ..*f
-                },
-                0,
-                8,
-            );
+            (self.fp, self.is_naked) = (RSP, true);
+            let bare = FnIr {
+                nparams: 0,
+                save_area: 0,
+                flags: FN_NAKED,
+                ..*f
+            };
+            self.emit(stmts, back, &bare, 0, 8);
+            if self.failed {
+                let name = lossy(self.link.name(f.func));
+                self.link
+                    .fail(format!("\"{name}\" is naked, but needs a frame"));
+            }
+            return;
         }
         loop {
             let incoming = if framed {

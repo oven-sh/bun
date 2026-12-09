@@ -65,10 +65,10 @@ fn names_of_files(name: &[u8], system: System) -> Option<Names> {
     })
 }
 
-fn inside(directory: &[u8], file: &[u8]) -> Vec<u8> {
-    match (directory, file) {
-        ([], _) | (_, [b'/' | b'\\', ..] | [_, b':', ..]) => file.to_vec(),
-        _ => [directory, b"/", file].concat(),
+pub(crate) fn inside(directory: &[u8], file: &[u8]) -> Vec<u8> {
+    match directory.is_empty() || crate::pp::is_absolute(file) {
+        true => file.to_vec(),
+        false => [directory, b"/", file].concat(),
     }
 }
 
@@ -154,7 +154,12 @@ impl Link {
             }
         }
         let Some(of_system) = self.find(&archives, &search.of_system) else {
-            return self.link_with_shared(library, &first);
+            let is_only_an_archive =
+                matches!(library, b"backtrace" | b"gcc" | b"gcc_eh" | b"supc++");
+            return match is_only_an_archive.then(|| self.file_of_gcc(&archives[0])) {
+                Some(Some(path)) => self.add_file_at(&path),
+                _ => self.link_with_shared(library, &first),
+            };
         };
         if self.target.follows_microsoft() {
             // As a rule it does no more than name the library of the same name.
@@ -176,7 +181,10 @@ impl Link {
         names.map(move |it| [inside(directory, &it), it])
     }
 
-    fn library_of_gcc(&self) -> Option<Vec<u8>> {
+    pub(crate) fn file_of_gcc(&self, file: &[u8]) -> Option<Vec<u8>> {
+        if !self.target.is_linux() {
+            return None;
+        }
         let arch: &[u8] = match self.target.arch {
             Arch::X64 => b"x86_64-",
             Arch::Arm64 => b"aarch64-",
@@ -196,7 +204,7 @@ impl Link {
                 found.extend(self.names_in(&path));
             }
         }
-        self.in_latest(found, b"libgcc.a")
+        self.in_latest(found, file)
     }
 
     fn directory_of_visual_studio(&self) -> Option<Vec<u8>> {
@@ -240,7 +248,7 @@ impl Link {
                 false
             }
             System::LinuxGnu | System::LinuxMusl => {
-                if let Some(path) = self.library_of_gcc() {
+                if let Some(path) = self.file_of_gcc(b"libgcc.a") {
                     self.add_archive_as_last_resort(path);
                 }
                 self.link_with_shared(b":libgcc_s.so.1", &[]);

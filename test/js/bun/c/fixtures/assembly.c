@@ -219,6 +219,11 @@ APART int shared_macro(void) { int r; asm(EITHER("put %0", "put %w0") : "=r"(r))
 __attribute__((noinline)) void holder(void) {
   asm(EITHER("jmp", "b") " 9f\n.globl " NAME(within) "\n" NAME(within) ": " EITHER("movl $99, %eax", "mov w0, #99") "\n\tret\n" NAME(inner_label) ": .long 42\n9:");
 }
+static void below(void);
+__attribute__((naked, noinline)) static void calls_from_naked(void) {
+  asm(EITHER("subq $40, %rsp", "stp x29, x30, [sp, #-16]!")); below(); asm(EITHER("addq $40, %rsp", "ldp x29, x30, [sp], #16") "\n\tret");
+}
+static void below(void) { puts("below"); }
 __attribute__((naked, noinline)) static wide naked(wide a) { asm(EITHER("leaq 1(" FIRST "," FIRST "), %rax", "add x0, x0, x0\n\tadd x0, x0, #1") "\n\tret"); }
 static int odd(void) asm("odd.name");
 __attribute__((noinline)) static int odd(void) { return 8; }
@@ -245,6 +250,7 @@ APART long long reads_variable_again(void) {
 }
 
 int main(void) {
+  calls_from_naked();
   wide word = 4;
   struct bits s = { 1, 5 };
   for (int i = 0; i < 30; i++) {

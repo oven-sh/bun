@@ -7,6 +7,7 @@ use crate::program::Tuning;
 use crate::util::UVec;
 use crate::*;
 use core::ops::Range;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Copy, Clone)]
 pub(crate) struct Reference {
@@ -175,7 +176,7 @@ impl Link {
         }
     }
     fn aim_address(&mut self, d: &mut Node) {
-        d.a = self.aliased(d.a);
+        (d.a, d.x) = (self.aliased(d.a), 0);
         let s = self.syms[d.a];
         if !self.defines(d.a) && !(self.runs_here() && s.fl & G_IMPORT != 0) {
             d.x = THROUGH_WORD;
@@ -219,7 +220,14 @@ impl Link {
     }
     fn place_code(&mut self, job: Job, code: &Output) -> u32 {
         let alignment = self.syms[job.g].align.max(code.alignment);
-        let start = self.bump(CODE, code.bytes.len() as u64, alignment as u64);
+        let room = self.sets.room_left.remove(&job.g);
+        if room.is_some_and(|it| it.1 < code.bytes.len() as u64) {
+            self.refuse_section_to(job.g);
+        }
+        let start = match room {
+            Some((start, _)) => start,
+            None => self.bump(CODE, code.bytes.len() as u64, alignment as u64),
+        };
         if self.error.is_some() {
             return start;
         }
@@ -514,12 +522,14 @@ impl Tu {
             && l.syms[d.a].fl & (G_FUNC | G_LOCAL) == G_FUNC
             && !l.defines(d.a)
         {
-            let (traits, trusts_names) = (&mut self.g.tier.kept.traits, !self.g.options.no_builtin);
-            traits.look_up(d.a, l.name(d.a), l.target, trusts_names);
+            let (traits, name) = (&mut self.g.tier.kept.traits, l.name(d.a));
+            traits.look_up(d.a, name, l.target, self.g.options.trusts_name(name));
             self.f.flags |= traits.makes_strict(d.a) as u32 * FN_STRICT;
         }
         match d.op {
-            GADDR if l.leads_to_neighbours(d.a) => return self.hide_address(n),
+            GADDR if l.leads_to_neighbours(d.a) && !l.is_missing(d.a) => {
+                return self.hide_address(n);
+            }
             GADDR if d.a != 0 && d.x != THROUGH_WORD => l.aim_address(d),
             CALL if d.x & (CALL_DIRECT | THROUGH_WORD) == CALL_DIRECT => l.aim_call(d, caller),
             _ => {}
@@ -619,7 +629,7 @@ impl Tu {
             let g = l.global(name, true);
             l.syms[g].fl |= (name == opt::IS_THERE_WITH_AVX2) as u16 * G_WEAK;
             let is_usual =
-                !self.g.options.no_builtin && !l.defines(g) && l.syms[g].fl & G_FUNC != 0;
+                self.g.options.trusts_name(name) && !l.defines(g) && l.syms[g].fl & G_FUNC != 0;
             if is_usual {
                 kept.traits.look_up(g, name, l.target, true);
             }
@@ -629,6 +639,9 @@ impl Tu {
     /// For what is built ahead of time.
     pub(crate) fn optimize_what_is_used(&mut self) -> Res {
         let (mut next, mut jobs, mut nodes) = (0, Vec::new(), 0);
+        let mut to_gather = core::mem::take(&mut self.g.link.sets.to_gather);
+        let held_back: BTreeSet<u32> = to_gather.iter().map(|it| it[2]).collect();
+        let mut held = BTreeMap::new();
         loop {
             let l = &mut self.g.link;
             let has_more = next < l.wanted.n() || !l.considered.is_empty();
@@ -640,7 +653,7 @@ impl Tu {
                 // A member of an archive may want more. Assembly in a function may yet define it.
                 let mut meant = l.aliased(g);
                 while !l.defines(meant)
-                    && l.objects.may_define_more()
+                    && (l.objects.may_define_more() || !l.inline_definitions.is_empty())
                     && l.search_for(meant).is_none()
                     && l.aliased(meant) != meant
                 {
@@ -654,6 +667,10 @@ impl Tu {
                     Some(job) => {
                         nodes += job.input.header.node1;
                         jobs.push(job);
+                    }
+                    None if held_back.contains(&g) => {
+                        self.want_what_is_named_in(g)?;
+                        held.insert(g, None);
                     }
                     None => self.compile_late(g)?,
                 }
@@ -682,24 +699,53 @@ impl Tu {
                 for (job, outcome) in jobs.drain(..).zip(all) {
                     let (g, l) = (job.g, &mut self.g.link);
                     match outcome {
-                        Outcome::Code(code) => {
-                            l.syms[g].addr = l.base + l.place_code(job, &code) as u64;
-                            self.check_linking()?;
-                            self.g.link.note_code_of(g);
+                        Outcome::Code(code) if held_back.contains(&g) => {
+                            let named = code.references.iter().filter(|it| it.target != T_LITERAL);
+                            named.for_each(|it| l.want(it.symbol));
+                            held.insert(g, Some((job, code)));
                         }
+                        Outcome::Code(code) => self.place_for_good(job, &code)?,
                         Outcome::Refused => refused.push(g),
                         Outcome::Unused => {}
                     }
                 }
                 for g in refused {
-                    self.turn_into(self.g.bodies[self.g.link.syms[g].body].tu);
-                    self.compile_late(g)?;
+                    if held_back.contains(&g) {
+                        self.want_what_is_named_in(g)?;
+                        held.insert(g, None);
+                    } else {
+                        self.compile_what_is_refused(g)?;
+                    }
                 }
                 nodes = 0;
+            } else if !to_gather.is_empty() {
+                let all = core::mem::take(&mut to_gather);
+                self.place_between_bounds(&all, &mut |tu, g| match held.remove(&g) {
+                    Some(Some((job, code))) => tu.place_for_good(job, &code),
+                    Some(None) => tu.compile_what_is_refused(g),
+                    None => Ok(()),
+                })?;
             } else {
                 return Ok(());
             }
         }
+    }
+    fn place_for_good(&mut self, job: Job, code: &Output) -> Res {
+        let (g, l) = (job.g, &mut self.g.link);
+        l.syms[g].addr = l.base + l.place_code(job, code) as u64;
+        self.check_linking()?;
+        self.g.link.note_code_of(g);
+        Ok(())
+    }
+    fn compile_what_is_refused(&mut self, g: u32) -> Res {
+        self.turn_into(self.g.bodies[self.g.link.syms[g].body].tu);
+        self.compile_late(g)
+    }
+    fn want_what_is_named_in(&mut self, g: u32) -> Res {
+        self.check_body(self.g.link.syms[g].body)?;
+        let l = &mut self.g.link;
+        (self.ir.symbols_named()).for_each(|it| l.want(l.aliased(it)));
+        Ok(())
     }
     /// Those that may be inlined, and of which that is not known yet.
     fn read_callees(&mut self, jobs: &mut Vec<Job>) -> Res {

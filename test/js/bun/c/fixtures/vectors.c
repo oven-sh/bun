@@ -177,6 +177,7 @@ static void objects(void) {
   PRINT(((int64_t)(int32_tx2){1, 2}));
   PRINT((int32_tx2)0x100000002ll);
   PRINT((unsigned __int128)global >> 8);
+  PRINT((__int128 __attribute__((vector_size(16))))((unsigned __int128)global >> 8));
   PRINT((int4)5);
   float3 three = {1, 2, 3};
   three *= three;

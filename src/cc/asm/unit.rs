@@ -7,6 +7,7 @@ use crate::object::{Assembled, Binding, Contents, OwnSymbol, Place};
 use crate::pp::{At, M_OBJ, directory_of};
 use crate::program::Global;
 use crate::types::KFUNC;
+use crate::util::lossy;
 use crate::*;
 
 #[derive(Default)]
@@ -185,6 +186,38 @@ impl Tu {
         }
     }
 
+    /// For the attributes `ifunc` and `symver`.
+    #[cold]
+    pub(crate) fn name_indirectly(&mut self, sym: u32, resolver: u32, versions: u32) -> Res {
+        let (target, g) = (self.g.options.target, self.gsym_of(sym));
+        let (name, mut text) = (lossy(self.g.link.name(g)), String::new());
+        let versions = self.name(versions).chunk_by(|&a, _| a != b' ');
+        text.extend(versions.map(|it| format!(".symver \"{name}\",{}\n", lossy(it))));
+        if resolver != 0 {
+            let resolver = lossy(self.name(resolver));
+            if self.syms[sym].fl & SF_STATIC == 0 {
+                text += &format!(".globl \"{name}\"\n");
+            }
+            text += &match target.arch {
+                Arch::X64 => format!(
+                    "\"{name}\":jmp *1f(%rip)\n2:push %rax\ncall \"{resolver}\"\nmov %rax,1f(%rip)\npop %rax\nret\n"
+                ),
+                Arch::Arm64 => format!(
+                    "\"{name}\":adrp x16,1f\nldr x16,[x16,:lo12:1f]\nbr x16\n2:stp x29,x30,[sp,#-48]!\nmov x0,#26\nbl getauxval\n\
+                    str x0,[sp,#32]\nmov x0,#16\nbl getauxval\nmov x1,#24\nstp x1,x0,[sp,#16]\nadd x1,sp,#16\norr x0,x0,#1<<62\n\
+                    bl \"{resolver}\"\nadrp x1,1f\nstr x0,[x1,:lo12:1f]\nldp x29,x30,[sp],#48\nret\n"
+                ),
+            };
+            text += ".data\n.p2align 3\n1:.quad 0\n.section .preinit_array,\"aw\"\n.p2align 3\n.quad 2b\n";
+        }
+        let mut it = Assembler::new(target, Within::Unit);
+        it.origin = self.place_in_text();
+        match self.feed(&mut it, text.as_bytes()) {
+            Ok(()) => self.hand_to_linker(&mut it),
+            Err(message) => self.err_in_assembly(it.origin, &message),
+        }
+    }
+
     fn hand_to_linker(&mut self, it: &mut Assembler) -> Res {
         let mut assembled = match it.finish() {
             Ok(assembled) => assembled,
@@ -210,6 +243,7 @@ impl Tu {
                 let to = self.gsym_of(s);
                 self.g.link.syms[g].alias = to;
                 self.g.link.syms[to].fl |= crate::link::G_POINTED_TO;
+                self.g.link.want(to);
             }
         }
         let Some(mut it) = self.asm.outside.take() else {

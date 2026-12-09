@@ -41,12 +41,11 @@ impl Tu {
 
     pub(crate) fn complex_of(&mut self, real: Ty) -> Res<Ty> {
         let t = *self.t(real);
-        let real = if t.kind == KHALF {
-            t.base >> 2
-        } else {
-            t.kind as u32
+        let real = match t.kind {
+            KFLOAT..=KLDOUBLE | KSOFT if t.base != 0 => t.base >> 2,
+            kind => kind as u32,
         };
-        if !matches!(t.kind, KCHAR..=KULLONG | KFLOAT..=KLDOUBLE | KHALF) {
+        if !matches!(t.kind, KCHAR..=KULLONG | KFLOAT..=KLDOUBLE | KSOFT) {
             return self.err("unsupported: complex numbers of this type");
         }
         if self.complex_types[real as usize] == 0 {
@@ -57,7 +56,7 @@ impl Tu {
         Ok(self.complex_types[real as usize])
     }
 
-    fn real_type(&self, ty: Ty) -> Ty {
+    pub(crate) fn real_type(&self, ty: Ty) -> Ty {
         match self.t(ty) {
             t if t.kind == KCOMPLEX => t.base,
             _ => ty,
@@ -78,7 +77,9 @@ impl Tu {
     }
 
     pub(crate) fn is_known(&mut self, n: u32) -> bool {
-        matches!(self.nd(n).op, CONST | FCONST) || self.known_long_double(n).is_some()
+        matches!(self.nd(n).op, CONST | FCONST)
+            || self.known_long_double(n).is_some()
+            || self.known_quad(n).is_some()
     }
 
     /// In this type, for any number of uses.
@@ -168,7 +169,7 @@ impl Tu {
     pub(crate) extern "C" fn conv_from_complex(&mut self, e: Ex, to: Ty) -> Res<u32> {
         match self.kind(to) {
             KBOOL => self.truth(e),
-            KCHAR..=KLDOUBLE | KHALF => self.conv(self.real_part(e), to),
+            KCHAR..=KLDOUBLE | KSOFT => self.conv(self.real_part(e), to),
             _ => self.err("bad conversion"),
         }
     }
@@ -275,8 +276,8 @@ impl Tu {
         let ([a, b, c, d], ty) = (parts, parts[0].ty);
         let real = self.two_products([a, c], MINUS, [b, d])?;
         let imaginary = self.two_products([a, d], PLUS, [b, c])?;
-        let is_unordered = match self.is_float(ty) {
-            true => self.cmp(C_UNORD, real.n, imaginary.n),
+        let is_unordered = match !self.is_int(ty) {
+            true => self.are_unordered(ty, real.n, imaginary.n),
             false => 0,
         };
         let is_known = self.is_const(is_unordered);
@@ -295,8 +296,8 @@ impl Tu {
         };
         set(self, [real, imaginary]);
         let [x, y] = variables.map(|v| self.var_node(v));
-        let is_ordered = self.cmp(C_ORD, x, y);
-        self.stmt(S_BRT, 1, is_ordered, done);
+        let is_unordered = self.are_unordered(ty, x, y);
+        self.stmt(S_BRF, 1, is_unordered, done);
         let again = self.computed_by("product", PRODUCT, parts)?;
         set(self, again);
         self.place(done);
@@ -306,7 +307,7 @@ impl Tu {
     fn quotient(&mut self, parts: [Ex; 4]) -> Res<[Ex; 2]> {
         let ([a, b, c, d], ty) = (parts, parts[0].ty);
         let mt = self.t(ty).mt;
-        if parts.iter().all(|it| self.nd(it.n).op == FCONST) && mt != F80 && !self.is_strict() {
+        if parts.iter().all(|it| self.nd(it.n).op == FCONST) && mt < F80 && !self.is_strict() {
             let exact = |it: Ex| LongDouble::from_f64(Format::QUADRUPLE, self.fval(it.n));
             let [a, b, c, d] = parts.map(exact);
             let below = c.mul(c).add(d.mul(d));
@@ -319,7 +320,7 @@ impl Tu {
                 return Ok(result.map(|it| rvx(self.fconst(mt, it), ty)));
             }
         }
-        if self.is_float(ty) && !self.is_outside_of_code() {
+        if !self.is_int(ty) && !self.is_outside_of_code() {
             return self.computed_by("quotient", QUOTIENT, parts);
         }
         let below = self.two_products([c, c], PLUS, [d, d])?;
@@ -337,9 +338,13 @@ impl Tu {
         let words = match (self.t(ty).mt, self.g.options.target.arch) {
             (F80, Arch::X64) => ["0x1p16383L", "0x1p-16382L", "0x1p63L"],
             (F80, Arch::Arm64) => ["0x1p16383L", "0x1p-16382L", "0x1p112L"],
+            (V128, _) => ["0x1p16383q", "0x1p-16382q", "0x1p112q"],
             _ => ["0x1p1023", "0x1p-1022", "0x1p52"],
         };
-        let real = ["float", "double", "long double"][(self.kind(ty) - KFLOAT) as usize];
+        let real = match self.kind(ty) {
+            KSOFT => "__float128",
+            kind => ["float", "double", "long double"][(kind - KFLOAT) as usize],
+        };
         let name = format!("complex {name} {real}");
         self.define_unless_defined(&name, &|| {
             let [half, normal, by] = words;

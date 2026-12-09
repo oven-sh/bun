@@ -165,7 +165,7 @@
 
 #define __cpuid_count(leaf, subleaf, a, b, c, d) __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "0"(leaf), "2"(subleaf))
 #define __cpuid(leaf, a, b, c, d) __cpuid_count(leaf, 0, a, b, c, d)
-static inline unsigned __get_cpuid_max(unsigned __leaf, unsigned* __signature)
+static __inline__ unsigned __get_cpuid_max(unsigned __leaf, unsigned* __signature)
 {
     unsigned __a, __b, __c, __d;
     __cpuid(__leaf, __a, __b, __c, __d);
@@ -173,7 +173,7 @@ static inline unsigned __get_cpuid_max(unsigned __leaf, unsigned* __signature)
         *__signature = __b;
     return __a;
 }
-static inline int __get_cpuid_count(unsigned __leaf, unsigned __subleaf, unsigned* __a, unsigned* __b, unsigned* __c, unsigned* __d)
+static __inline__ int __get_cpuid_count(unsigned __leaf, unsigned __subleaf, unsigned* __a, unsigned* __b, unsigned* __c, unsigned* __d)
 {
     unsigned __most = __get_cpuid_max(__leaf & 0x80000000, 0);
     if (!__most || __most < __leaf)
@@ -181,7 +181,7 @@ static inline int __get_cpuid_count(unsigned __leaf, unsigned __subleaf, unsigne
     __cpuid_count(__leaf, __subleaf, *__a, *__b, *__c, *__d);
     return 1;
 }
-static inline int __get_cpuid(unsigned __leaf, unsigned* __a, unsigned* __b, unsigned* __c, unsigned* __d) { return __get_cpuid_count(__leaf, 0, __a, __b, __c, __d); }
+static __inline__ int __get_cpuid(unsigned __leaf, unsigned* __a, unsigned* __b, unsigned* __c, unsigned* __d) { return __get_cpuid_count(__leaf, 0, __a, __b, __c, __d); }
 #ifndef _MSC_VER
-static inline void __cpuidex(int __out[4], int __leaf, int __subleaf) { __cpuid_count(__leaf, __subleaf, __out[0], __out[1], __out[2], __out[3]); }
+static __inline__ void __cpuidex(int __out[4], int __leaf, int __subleaf) { __cpuid_count(__leaf, __subleaf, __out[0], __out[1], __out[2], __out[3]); }
 #endif

@@ -265,6 +265,8 @@ pub(crate) struct Link {
     thread_locals_without_size: Vec<[u32; 2]>,
     pub(crate) sets: object::Sets,
     pub(crate) provisional: Vec<Provisional>,
+    /// A name, and the function that is only meant for calls of it.
+    pub(crate) inline_definitions: Vec<[u32; 2]>,
     /// With the size and the alignment.
     pub(crate) common: Vec<(u32, u64, u32)>,
     /// The hash, the place and the size.
@@ -686,19 +688,26 @@ impl Link {
             hash: 0,
         })
     }
-    pub(crate) fn global(&mut self, name: &[u8], is_fn: bool) -> u32 {
-        let h = hash(name);
-        let mut mask = self.table.n() - 1;
-        let mut i = h & mask;
+    /// Where the symbol is, or would be.
+    fn place_in_table(&self, name: &[u8], hash: u32) -> u32 {
+        let mask = self.table.n() - 1;
+        let mut i = hash & mask;
         loop {
             let g = self.table[i];
-            if g == 0 {
-                break;
-            }
-            if self.syms[g].hash == h && self.name(g) == name {
-                return g;
+            if g == 0 || (self.syms[g].hash == hash && self.name(g) == name) {
+                return i;
             }
             i = (i + 1) & mask;
+        }
+    }
+    pub(crate) fn has_global(&self, name: &[u8]) -> bool {
+        self.table[self.place_in_table(name, hash(name))] != 0
+    }
+    pub(crate) fn global(&mut self, name: &[u8], is_fn: bool) -> u32 {
+        let h = hash(name);
+        let (i, mut mask) = (self.place_in_table(name, h), self.table.n() - 1);
+        if self.table[i] != 0 {
+            return self.table[i];
         }
         let g = self.local(name, is_fn);
         self.syms[g].fl &= !G_LOCAL;
@@ -718,6 +727,40 @@ impl Link {
             }
         }
         g
+    }
+    /// What has been noted of the symbol goes along, and its former name is free again.
+    pub(crate) fn rename(&mut self, g: u32, name: &[u8], has_storage: bool) -> u32 {
+        let (first_unused, was) = (self.syms.n(), self.syms[g]);
+        let other = self.global(name, was.fl & G_FUNC != 0);
+        let is_settled = |it: u32| self.syms[it].alias != 0 || self.defines(it);
+        let is_defined = has_storage || is_settled(g);
+        if other == g || (is_defined && is_settled(other)) {
+            return g;
+        }
+        let place = self.place_in_table(self.name(g), was.hash);
+        let (mut kept, mut gone) = (other, g);
+        if is_defined || other >= first_unused {
+            (kept, gone) = (g, other);
+            let new = self.syms[other];
+            let its_place = self.place_in_table(name, new.hash);
+            self.table[its_place] = g;
+            let it = &mut self.syms[g];
+            (it.name, it.len, it.hash) = (new.name, new.len, new.hash);
+            self.is_unknown_to_host.remove(&g);
+        }
+        let free = self.local(b"", was.fl & G_FUNC != 0);
+        self.table[place] = free;
+        let it = &mut self.syms[free];
+        (it.name, it.len, it.hash, it.fl) = (was.name, was.len, was.hash, it.fl & !G_LOCAL);
+        let GSym { fl, align, .. } = self.syms[gone];
+        (self.syms[gone].fl, self.syms[gone].alias) = (fl | G_LOCAL, kept);
+        let may_be_missing = !is_defined && !self.defines(kept);
+        self.syms[kept].fl |= fl & (G_POINTED_TO | (may_be_missing as u16 * G_WEAK));
+        self.syms[kept].align = self.syms[kept].align.max(align);
+        if fl & G_WANTED != 0 {
+            self.want(kept);
+        }
+        kept
     }
     #[inline(always)]
     pub(crate) fn bump(&mut self, area: usize, size: u64, align: u64) -> u32 {
@@ -881,6 +924,7 @@ impl Link {
     /// The largest of the definitions without an initializer counts, if there is no other.
     pub(crate) fn place_common(&mut self) {
         let mut all = core::mem::take(&mut self.common);
+        all.iter_mut().for_each(|it| it.0 = self.aliased(it.0));
         all.sort_numbers();
         for same in all.chunk_by(|a, b| a.0 == b.0) {
             let (g, size, _) = same[same.len() - 1];
@@ -989,6 +1033,11 @@ impl Link {
         (s.slot, s.stub) = (slot, at);
         self.stubbed.push(g);
         at
+    }
+    fn stub_among_code(&mut self, g: u32) {
+        let slot = self.call_slot(g);
+        self.bump(CODE, 0, self.syms[g].align.max(16) as u64);
+        self.syms[g].stub = self.write_jump_through(CODE, slot);
     }
     pub(crate) fn pointer(&mut self, at: u32, g: u32, addend: i64) {
         self.syms[g].fl |= G_POINTED_TO;
@@ -1108,14 +1157,15 @@ impl Link {
         let g = self.aliased(g);
         !self.defines(g) && self.syms[g].addr == 0 && self.search_for(g) == Some(0)
     }
+    /// What a library has shows when it is loaded too, which is to run it.
+    pub(crate) fn knows_what_is_missing(&self) -> bool {
+        self.target == Target::HOST && (self.runs_here() || self.libraries.is_empty())
+    }
     pub(crate) fn import(&mut self, g: u32) -> u64 {
         let Some(a) = self.search_for(g) else {
             return self.final_address(g);
         };
-        // So does what a library has, to load which is to run it.
-        let is_known =
-            self.target == Target::HOST && (self.runs_here() || self.libraries.is_empty());
-        if a == 0 && is_known && self.syms[g].fl & G_WEAK == 0 {
+        if a == 0 && self.knows_what_is_missing() && self.syms[g].fl & G_WEAK == 0 {
             let (name, missing) = (lossy(self.name(g)), &self.missing_libraries);
             self.fail(format!("undefined symbol \"{name}\"{missing}"));
         }
@@ -1243,6 +1293,66 @@ impl Tu {
         self.g.link.finish();
         self.check_linking()
     }
+    /// So that those of a set lie side by side. Each comes with the bounds.
+    pub(crate) fn gather_functions(&mut self, mut all: Vec<[u32; 3]>) -> Res {
+        for set in all.chunk_by(|a, b| a[0] == b[0]) {
+            let (l, [start, end, _]) = (&mut self.g.link, set[0]);
+            if !self.g.lazy {
+                l.fail(format!("undefined symbol \"{}\"", lossy(l.name(start))));
+            } else if let Some(it) = set.iter().find(|it| l.syms[it[2]].fl & G_DEFINED != 0) {
+                l.refuse_section_to(it[2]);
+            }
+            l.expect_bound(start);
+            l.expect_bound(end);
+            self.check_linking()?;
+        }
+        if all.is_empty() || self.g.optimizes_ahead() {
+            self.g.link.sets.to_gather = all;
+            return Ok(());
+        }
+        let mut roots = self.called_from_outside();
+        roots.extend(self.g.link.wanted.all());
+        let used = self.leave_to_optimizer_what_names_missing_symbols(&roots)?;
+        for it in &mut all {
+            it[2] *= used.contains(&self.g.link.syms[it[2]].body) as u32;
+        }
+        self.place_between_bounds(&all, &mut |tu, g| {
+            tu.compile_if_skipped(g)?;
+            let l = &mut tu.g.link;
+            if l.syms[g].fl & G_DEFINED != 0 {
+                l.publish(g, l.syms[g].addr);
+            } else {
+                let size = (1 << 16) + tu.g.bodies[l.syms[g].body].bytes as u64 * 32;
+                let room = l.bump(CODE, size, l.syms[g].align.max(64) as u64);
+                l.sets.room_left.insert(g, (room, size));
+            }
+            tu.check_linking()
+        })
+    }
+    pub(crate) fn place_between_bounds(
+        &mut self,
+        all: &[[u32; 3]],
+        place: &mut dyn FnMut(&mut Tu, u32) -> Res,
+    ) -> Res {
+        self.g.link.sets.gathers_code = true;
+        for set in all.chunk_by(|a, b| a[0] == b[0]) {
+            let (l, [start, end, _]) = (&mut self.g.link, set[0]);
+            let at = l.bump(CODE, 0, 16);
+            l.place_expected_bound(start, at);
+            let functions = set.iter().map(|it| it[2]).filter(|&it| it != 0);
+            if l.runs_here() {
+                functions.clone().for_each(|it| l.stub_among_code(it));
+            }
+            for g in functions {
+                place(self, g)?;
+            }
+            let l = &mut self.g.link;
+            let at = l.bump(CODE, 1, 1);
+            l.place_expected_bound(end, at);
+        }
+        self.g.link.sets.gathers_code = false;
+        Ok(())
+    }
     pub(crate) fn compile_if_skipped(&mut self, g: u32) -> Res {
         let s = self.g.link.syms[g];
         let b = self.g.bodies[s.body];
@@ -1290,8 +1400,11 @@ impl Tu {
         }
         Ok(())
     }
-    /// And those that lead there, among all that is reached from these functions and from variables.
-    pub(crate) fn leave_to_optimizer_what_names_missing_symbols(&mut self, roots: &[u32]) -> Res {
+    /// And those that lead there, among all that is reached from these functions and from variables. Returns the bodies reached.
+    pub(crate) fn leave_to_optimizer_what_names_missing_symbols(
+        &mut self,
+        roots: &[u32],
+    ) -> Res<BTreeSet<u32>> {
         let (mut all, mut i) = (roots.to_vec(), 0);
         let (mut is_read, mut callers, mut left) = (BTreeSet::new(), Vec::new(), Vec::new());
         let mut pending = 0;
@@ -1309,14 +1422,15 @@ impl Tu {
             if s.body == 0 || s.fl & G_DEFINED != 0 || !is_read.insert(s.body) {
                 continue;
             }
-            self.check_body(s.body)?;
+            let can_be_left = self.check_body(s.body)? & FN_NO_TIER == 0;
             all.push(g);
             let l = &mut self.g.link;
             for it in self.ir.symbols_named().filter(|&it| it != 0) {
-                if l.is_missing(it) && !l.may_be_null(it) {
+                if can_be_left && l.is_missing(it) && !l.may_be_null(it) {
                     left.push(s.body);
+                } else if can_be_left {
+                    callers.push([l.syms[l.aliased(it)].body, s.body]);
                 }
-                callers.push([l.syms[l.aliased(it)].body, s.body]);
                 all.push(it);
             }
         }
@@ -1329,7 +1443,7 @@ impl Tu {
                 left.extend(rest.iter().take_while(|it| it[0] == body).map(|it| it[1]));
             }
         }
-        Ok(())
+        Ok(is_read)
     }
     /// What is missing is left to its first call.
     fn settle_if_found(&mut self, g: u32) -> Res {

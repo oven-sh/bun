@@ -67,6 +67,21 @@ unsafe extern "C" fn double_to_int128(out: *mut u128, x: f64) {
     unsafe { out.write_unaligned(result) };
 }
 
+#[cfg(target_os = "linux")]
+fn helper_for_quads(name: &[u8]) -> Option<*const ()> {
+    macro_rules! find { ($($f:ident)*) => {{
+        unsafe extern "C" { $(fn $f();)* }
+        $(if name == stringify!($f).as_bytes() { return Some($f as *const ()); })*
+    }} }
+    find!(
+        __addtf3 __subtf3 __multf3 __divtf3 __eqtf2 __netf2 __lttf2 __letf2 __gttf2 __getf2 __unordtf2
+        __extendsftf2 __extenddftf2 __trunctfhf2 __trunctfsf2 __trunctfdf2
+        __fixtfsi __fixtfdi __fixtfti __fixunstfsi __fixunstfdi __fixunstfti
+        __floatsitf __floatditf __floattitf __floatunsitf __floatunditf __floatuntitf
+    );
+    None
+}
+
 unsafe extern "C" fn long_double_to_int128(out: *mut u128, a: u64, b: u64) {
     let (mantissa, fraction, top) = cpu::fields_of_long_double(join(a, b));
     let shift = (top & 0x7fff) as i32 - 16383 - fraction;
@@ -122,6 +137,8 @@ pub(crate) fn resolve(symbol: Lookup<'_>, name: &[u8]) -> u64 {
         b"__bun_cc_float_from_half" => bun_cc::float_from_half as *const (),
         b"__bun_cc_half_from_double" => bun_cc::half_from_double as *const (),
         b"__bun_cc_half_from_long_double" => bun_cc::half_from_long_double as *const (),
+        #[cfg(target_os = "linux")]
+        _ if let Some(function) = helper_for_quads(name) => function,
         _ => match cpu::helper(name) {
             own if own.is_null() => os::replacement_of(symbol, name),
             own => own,

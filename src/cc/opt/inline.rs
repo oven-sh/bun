@@ -200,7 +200,8 @@ impl Func {
             };
             self.replace(result, value);
         }
-        self.flags |= callee.flags & (FN_256 | FN_512 | FN_STRICT | FN_FLOATS)
+        self.flags |= callee.flags
+            & (FN_256 | FN_512 | FN_STRICT | FN_FLOATS | FN_ASKS_WHAT_IS_KNOWN)
             | callee.flags & (FN_LOOPS | FN_ASM | FN_MAY_NOT_END | FN_FRAME | FN_KEEPS_FRAME);
         Some(first)
     }

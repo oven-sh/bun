@@ -23,9 +23,10 @@ pub(crate) fn vt_of(mt: u8) -> u8 {
 numbered! { NAMES_OF_OPS from 0; pub(crate)
     NOP, CONST, FCONST, VAR, LADDR, GADDR, LABELADDR, LOAD, STORE, SETVAR, POSTSET, RMW,
     ADD, SUB, MUL, DIV, UDIV, MOD, UMOD, AND, OR, XOR, SHL, SHR, SAR, ROL, ROR, MULHI, UMULHI,
-    NEG, NOT, FABS, SQRT, CLZ, CTZ, POPCNT, BSWAP, CMP, EXT, SEXT, ZEXT, TRUNC, I2F, U2F, F2I, F2U, F2F, BITCAST,
+    NEG, NOT, FABS, SQRT, CLZ, CTZ, POPCNT, BSWAP, IS_KNOWN, CMP, EXT, SEXT, ZEXT, TRUNC, I2F, U2F, F2I, F2U, F2F, BITCAST,
     SELECT, COMMA, CALL, COPY, ZERO, ALLOCA, SPSAVE, SPRESTORE, FRAMEADDR, ATOMIC, CMPXCHG, FENCE, TRAP, PREFETCH, ASM, INSN, OPAQUE,
 }
+// `IS_KNOWN`: whether the operand has come to a constant. Only those see it who inline or optimize.
 consts! { Cc: C_EQ, C_NE, C_LT, C_GE, C_LE, C_GT, C_B, C_AE, C_BE, C_A, C_UNORD, C_ORD }
 /// On a comparison of floating point numbers: the opposite, which holds for NaN.
 pub(crate) const C_NEG: u8 = 16;
@@ -213,6 +214,8 @@ pub(crate) const CALL_MULTI: u8 = 8;
 pub(crate) const CALL_DIRECT: u8 = 16;
 /// Also of `GADDR`, for the optimizing code generator: the symbol is out of reach, or its code may change.
 pub(crate) const THROUGH_WORD: u8 = 64;
+/// Of the address of a function, in whose place a call may take another one.
+pub(crate) const HAS_INLINE_DEFINITION: u8 = 1;
 pub(crate) const CALL_PAIR: u8 = 32; // the halves of the result go to variables of their own
 pub(crate) const CALL_TAIL: u8 = 128; // the callee has to return to the caller of the function
 // Of a function.
@@ -245,6 +248,7 @@ pub(crate) const FN_ADDS_TO_SET: u32 = 1 << 26; // by its assembly
 pub(crate) const FN_FLOATS: u32 = 1 << 27; // may compute with floating point numbers
 pub(crate) const FN_MUST_LEAVE: u32 = 1 << 28; // by way of a call, as the program demands
 pub(crate) const FN_KEEPS_FRAME: u32 = 1 << 29; // until its callees have returned
+pub(crate) const FN_ASKS_WHAT_IS_KNOWN: u32 = 1 << 30;
 pub(crate) const FN_STRICT: u32 = 1 << 19; // looks at the state of the unit for floating point numbers
 
 #[derive(Copy, Clone, Default)]

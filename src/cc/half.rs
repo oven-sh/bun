@@ -10,7 +10,7 @@ use crate::*;
 
 impl Tu {
     pub(crate) fn is_half(&self, ty: Ty) -> bool {
-        self.kind(ty) == KHALF
+        self.kind(ty) == KSOFT && self.t(ty).size == 2
     }
 
     fn has(&self, on_x64: features::Features, on_arm64: features::Features) -> bool {
@@ -83,18 +83,20 @@ impl Tu {
     #[cold]
     pub(crate) extern "C" fn conv_with_half(&mut self, mut e: Ex, to: Ty) -> Res<u32> {
         let (from, t) = (*self.t(e.ty), *self.t(to));
-        let is_number = |it: &Type| matches!(it.kind, KBOOL..=KLDOUBLE | KHALF);
+        let is_number = |it: &Type| matches!(it.kind, KBOOL..=KLDOUBLE | KSOFT);
         if !is_number(&from) || !is_number(&t) {
             return self.err("bad conversion");
+        } else if from.mt == V128 || t.mt == V128 {
+            return self.conv_with_quad(e, to);
         }
-        if from.kind == KHALF {
+        if from.kind == KSOFT {
             let is_brain = |it: &Type| it.base == T_BRAIN;
-            if t.kind == KHALF && from.mt == t.mt && is_brain(&from) == is_brain(&t) {
+            if t.kind == KSOFT && from.mt == t.mt && is_brain(&from) == is_brain(&t) {
                 return Ok(e.n);
             }
             e = self.half_as_float(e);
         }
-        if t.kind != KHALF {
+        if t.kind != KSOFT {
             return self.conv(e, to);
         } else if t.mt == F32 {
             return self.conv(e, T_FLOAT);
@@ -111,16 +113,20 @@ impl Tu {
     #[cold]
     pub(crate) extern "C" fn common_type_with_half(&mut self, a: Ty, b: Ty) -> Res<Ty> {
         let promoted = |ty: Ty| match self.t(ty) {
-            t if t.kind == KHALF && t.base == T_FP16 => T_FLOAT,
+            t if t.kind == KSOFT && t.base == T_FP16 => T_FLOAT,
             _ => ty & !3,
         };
         let (a, b) = (promoted(a), promoted(b));
-        let (half, other) = if self.is_half(a) { (a, b) } else { (b, a) };
+        let (half, other) = match self.kind(a) {
+            KSOFT => (a, b),
+            _ => (b, a),
+        };
         let (t, o) = (*self.t(half), *self.t(other));
         match o.kind {
-            KHALF if o.base != t.base => Ok(T_FLOAT),
-            KHALF => Ok(t.base + (t.mt.max(o.mt) == F32) as u32 * 4),
-            KBOOL..=KLDOUBLE if t.kind != KHALF => self.common_type(a, b),
+            KBOOL..=KLDOUBLE | KSOFT if t.mt == V128 || o.mt == V128 => Ok(T_FLOAT128),
+            KSOFT if o.base != t.base => Ok(T_FLOAT),
+            KSOFT => Ok(t.base + (t.mt.max(o.mt) == F32) as u32 * 4),
+            KBOOL..=KLDOUBLE if t.kind != KSOFT => self.common_type(a, b),
             KBOOL..=KU128 => Ok(t.base + (t.mt == F32) as u32 * 4),
             KFLOAT..=KLDOUBLE => Ok(other),
             _ => self.err("arithmetic type required"),
@@ -131,7 +137,9 @@ impl Tu {
     #[cold]
     pub(crate) extern "C" fn binop_with_half(&mut self, k: u8, l: Ex, r: Ex) -> Res<Ex> {
         let ty = self.common_type_with_half(l.ty, r.ty)?;
-        if !self.is_half(ty) {
+        if self.is_quad(ty) {
+            return self.binop_of_quads(k, l, r);
+        } else if !self.is_half(ty) {
             let (l, r) = (self.cast(l, ty)?, self.cast(r, ty)?);
             return self.binop(k, l, r);
         }
@@ -166,7 +174,7 @@ impl Tu {
     /// For where the value counts as it is, with no type to convert it to.
     pub(crate) fn rounded(&mut self, e: Ex) -> Res<Ex> {
         match *self.t(e.ty) {
-            t if t.kind == KHALF && t.mt == F32 => self.cast(e, t.base),
+            t if t.kind == KSOFT && t.mt == F32 => self.cast(e, t.base),
             _ => Ok(e),
         }
     }

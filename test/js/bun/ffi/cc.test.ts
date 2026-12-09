@@ -1038,6 +1038,14 @@ describe("flags", () => {
     ["-pthread", "_REENTRANT", 1],
     ["-std=c99", "__STDC_VERSION__", 199901],
     ["-std=gnu17", "__STDC_VERSION__", 201710],
+    ["-std=c99", "({ int asm = 1, typeof = 2, unix = 4; asm + typeof + unix + __STRICT_ANSI__ * 8; })", 15],
+    ["-ansi", `({ int ${isWindows ? "a" : "inline"} = 1, restrict = 2; restrict; })`, 2],
+    ["-fno-asm", "({ int asm = 1; asm; })", 1],
+    ["-std=c99 -fasm", "({ typeof(1) a = 1; a; })", 1],
+    ["-ffreestanding", '({ static char a[__builtin_strlen("ab")]; sizeof a + __STDC_HOSTED__; })', 2],
+    ["-fno-builtin-abs", "({ int abs(int); __builtin_constant_p(abs(-1)); })", 0],
+    ["-fno-builtin-labs", "({ int abs(int); __builtin_constant_p(abs(-1)); })", 1],
+    ["-fno-math-errno -mpreferred-stack-boundary=4 -finput-charset=utf-8", "__NO_MATH_ERRNO__", 1],
     ["-std=iso9899:2011", "__STDC_VERSION__", 201112],
     ["-std=c23", '_Generic(u8"", unsigned char *: BOOL_WIDTH) + _Generic(f, int (*)(int): 0, default: 2)', 3],
     ["-std=gnu2x -include stddef.h -include stdbool.h", "sizeof(nullptr_t) + sizeof true", 9],
@@ -1094,6 +1102,10 @@ describe("flags", () => {
   it.each([
     [{ flags: "--what" }, 'unknown flag "--what"'],
     [{ flags: "-I" }, '"-I" lacks its argument'],
+    [{ flags: "-mpreferred-stack-boundary=6" }, "unsupported: -mpreferred-stack-boundary=6"],
+    [{ flags: "-funsigned-bitfields" }, "unsupported: -funsigned-bitfields"],
+    [{ flags: "-fexec-charset=latin1" }, "unsupported: -fexec-charset=latin1"],
+    [{ flags: "-Wl,--wrap=f" }, "unsupported: --wrap=f"],
     [{ library: "there-is-none" }, 'could not load the library "there-is-none"'],
     [{ source: "there-is-none.c" }, 'could not read "there-is-none.c"'],
   ])("%j throws", (options, message) => {
@@ -1207,6 +1219,29 @@ describe("several files", () => {
     expect(call(files, () => ({ flags: "-fcommon" }))).toBe(1);
   });
 
+  it.skipIf(!isWindows)("share what is inline for Microsoft, whatever the standard", () => {
+    const shared = "__inline int g(void) { return 1; }";
+    expect(call({ "a.c": shared + "int f(void) { return g(); }", "b.c": shared }, () => ({ flags: "-std=c89" }))).toBe(
+      1,
+    );
+  });
+
+  it("keep a definition that gets its label late", () => {
+    const files = {
+      "a.c": "extern int g; int *p = &g;",
+      "b.c": 'int g = 7; extern int g __asm__("h"); int f(void) { return g; }',
+    };
+    expect(call(files, () => ({}))).toBe(7);
+  });
+
+  it.skipIf(!isLinux)("do not name the bounds of a section by having functions there", () => {
+    const files = {
+      "a.c": '__attribute__((section("s"))) char a[1 << 28], b[1 << 28];',
+      "b.c": '__attribute__((section("s"))) int f(void) { return 2; }',
+    };
+    expect(call(files, () => ({}))).toBe(2);
+  });
+
   it("are compiled at once, however large", () => {
     const files = { "a.c": "int f(void) { return missing; }", "b.c": Buffer.alloc(1 << 20, "\n").toString() };
     expect(() => call(files, () => ({}))).toThrow("missing is not declared");
@@ -1221,6 +1256,7 @@ describe("several files", () => {
 const compiler = Bun.which("clang") ?? Bun.which("cc");
 const ofCpp = Bun.which("clang++") ?? Bun.which("c++");
 const archiver = Bun.which("llvm-ar") ?? Bun.which("ar");
+const nests = isLinux && Bun.which("ar") && Bun.spawnSync(["ar", "--version"]).stdout.includes("GNU ar");
 it.skipIf(!isLinux || isMusl).each(["-ftrapping-math", "-ffp-exception-behavior=strict", "-ffp-model=strict"])(
   "%s keeps a division behind its condition",
   async flags => {
@@ -1443,6 +1479,12 @@ describe.skipIf(!compiler || !archiver)("what another compiler has made", () => 
     const ofSet = ["walks", "member", "versioned", "unwanted"];
     await Promise.all(ofSet.map(name => run(compiler!, "-O1", "-fPIC", "-c", name + ".c", "-o", name + ".o")));
     await run(archiver!, "rcs", "libset.a", ...ofSet.map(name => name + ".o"));
+    await fs.copyFile(path.join(dir, "a.o"), path.join(dir, "fifteen_chars.o"));
+    await run(archiver!, "rcsT", "libthin.a", "fifteen_chars.o", path.join(dir, "b.o"), "unused.o");
+    await Promise.all(["a:.o", "gone.o"].map(name => fs.copyFile(path.join(dir, "a.o"), path.join(dir, name))));
+    await run(archiver!, "rcs", "libinner.a", "unused.o", "b.o");
+    await run(nests ? "ar" : archiver!, "rcsT", "libouter.a", "a:.o", nests ? "libinner.a" : "b.o", "gone.o");
+    await fs.rm(path.join(dir, "gone.o"));
   });
   afterAll(() => files[Symbol.dispose]());
 
@@ -1456,6 +1498,7 @@ describe.skipIf(!compiler || !archiver)("what another compiler has made", () => 
     [["source.c"], () => ({ flags: ["-L", dir, "-lsome", "-static"] })],
     [["source.c"], () => ({ flags: `-Wl,-L,${dir},-lsome` })],
     [["pragma.c"], () => ({})],
+    ...(isLinux ? ["libthin.a", "libouter.a"] : []).map(it => [["source.c", it], () => ({})] as [string[], () => {}]),
   ])("is linked with %j", (files, options) => {
     const { symbols, close } = link(files, options());
     expect(symbols.f()).toBe(102345110);

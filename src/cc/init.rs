@@ -474,7 +474,7 @@ impl Tu {
                 while has_room {
                     let k = self.kind(ety);
                     if k < KARRAY
-                        || k >= KHALF
+                        || k >= KSOFT
                         || self.is_char_array(ety, e)
                         || (k == KVECTOR && e.k != E_COND && self.is_vector(e.ty))
                         || (k != KARRAY && e.k == E_MEM && self.hold_the_same(ety, e.ty))

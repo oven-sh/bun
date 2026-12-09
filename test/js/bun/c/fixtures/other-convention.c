@@ -60,5 +60,12 @@ static u64 kept(void) { return keeps(overwrites) + __builtin_types_compatible_p(
 #else
 static u64 kept(void) { return 42; }
 #endif
+#if defined __x86_64__ && defined __linux__
+__attribute__((naked)) MS static u64 high_half(__float128 a) { __asm__("mov 8(%rcx), %rax; ret"); }
+MS NOINLINE static u64 takes(__float128 a) { return a; }
+static u64 by_reference(void) { __float128 three = 3; return high_half(1) + ((u64 (MS *)(void *))takes)(&three); }
+#else
+static u64 by_reference(void) { return 0x3fff000000000003; }
+#endif
 
-int main(void) { REPEAT(calls); REPEAT(kept); }
+int main(void) { REPEAT(calls); REPEAT(kept); REPEAT(by_reference); }

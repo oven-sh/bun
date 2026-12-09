@@ -69,7 +69,8 @@ APART static void exceptions(char *to, double none, float nothing, long double h
   *to++ = RAISES(none < 1), *to++ = RAISES(!(none >= 1)), *to++ = RAISES(none == 1), *to++ = RAISES(__builtin_isless(none, 1.0)), *to++ = RAISES(nothing > nothing);
   *to++ = RAISES(sink = none < 1 ? 3 : 4), *to++ = RAISES(__builtin_isfinite(none)), *to++ = RAISES(less(none, 2)), *to++ = RAISES(__builtin_nan("") < 1);
   *to++ = RAISES(1.0 / 0.0), *to++ = RAISES(0.0 / 0.0), *to++ = RAISES(0x1p1000 * 0x1p1000), *to++ = RAISES((float)0x1p200), *to++ = RAISES(over(1, 0));
-  *to++ = RAISES(sink = large), *to++ = RAISES(__builtin_signbit(huge)), *to++ = RAISES(sink ? 0 : (int)(1 / (one - 1))), *to = 0;
+  *to++ = RAISES(sink = large), *to++ = RAISES(__builtin_signbit(huge)), *to++ = RAISES(sink ? 0 : (int)(1 / (one - 1)));
+  *to++ = RAISES(sink = __builtin_constant_p(none < 1) + __builtin_constant_p((int)nothing)), *to = 0;
 }
 #pragma STDC FENV_ACCESS OFF
 static int signs = !!__builtin_signbit(-1.0) + !!__builtin_signbit(-0.0f) + !!__builtin_signbit(-2.0L) + !!__builtin_signbit(2.0L);

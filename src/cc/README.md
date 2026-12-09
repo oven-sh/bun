@@ -21,7 +21,7 @@ text ── lex.rs, pp.rs ── decl.rs, stmt.rs, expr.rs, init.rs ── IR of
 - **The baseline** (`x64.rs`, `arm64.rs`) selects instructions over the trees. `frame.rs` gives the most used variables registers, scope by scope.
 - **The platform is a value** (`target.rs`), so code can be built for any of them. `abi.rs` has the calling conventions: the IR names the register or the place on the stack of each argument, and the code generators follow it. The headers of the C library have to be installed, see `Target::directories_of_headers`, or be named in `C_INCLUDE_PATH`.
 - **No object files.** `link.rs` places code and data where they run, in one reservation, so that everything is within reach of a 32-bit displacement. What the program does not define comes from the `Host`, or from what other compilers have made: `object/` reads ELF, Mach-O, COFF and archives, and `library.rs` finds them.
-- **Sections only count where something is looked for in them**: the lists of constructors, and sets that have names for their bounds, like `__start_x` (`object/sets.rs`). The optimizer reaches the members of a set through a pointer about which it knows nothing.
+- **Sections only count where something is looked for in them**: the lists of constructors, and sets that have names for their bounds, like `__start_x` (`object/sets.rs`). The optimizer reaches the members of a set through a pointer about which it knows nothing. Functions in a set are left to the baseline.
 - **The assembler** (`asm/`) reads the language of GNU `as`: `asm` in C, `.s` and `.S`. `x64.txt` and `arm64.txt` list the instructions. What it makes is linked like an object file. `statement.rs` chooses the registers of the operands while the function is parsed, and ties variables to them in a scope of their own. For the optimizing code generator, `late.rs` leaves the choice to it.
 - **Patterns** (`asm/pattern.rs`) are lines of assembly with holes for the operands. The node `INSN` names one, and either code generator has it assembled once it knows the registers. That is all they know about vectors (`vector/`), numbers of 16 bits (`half.rs`) and intrinsics.
 - **Intrinsics have no headers to read** (`intrinsic/`). A name that has not been declared is taken apart and looked up in a table, which has a pattern or a line of C for each family. `generic.txt` has the builtin functions that depend on the types of their arguments, and with them what is atomic but does not fit a register.
@@ -79,7 +79,9 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 ## What is missing
 
 - `sysv_abi` on Windows, and results of 16 bytes that are numbers with `ms_abi` elsewhere.
-- `__float128`, `_BitInt`, `_Decimal32` and its like, nested functions, trigraphs and warnings.
+- `_BitInt`, `_Decimal32` and its like, nested functions, `__seg_fs`, `__builtin_has_attribute`, OpenMP, trigraphs and warnings.
+- The attributes `scalar_storage_order`, `interrupt`, `no_caller_saved_registers` and `force_align_arg_pointer`.
+- Sizes of objects: `__builtin_object_size` does not know any, so `_FORTIFY_SOURCE` checks nothing.
 - Errors for what only the newer versions of GCC and Clang refuse (implicit declarations, conversions between integers and pointers or between pointers to different types, `return` that does not go with the type), in macros and `inline` functions that are never used, and for many arguments of builtins and attributes.
 - `musttail` with `ms_abi`, `__try`, and arguments that are passed by reference, very large or aligned to more than 16 bytes.
 - Literals of blocks, and the intrinsics of AMX, SVE and SME.
@@ -88,7 +90,7 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - In assembly: SVE and SME, `__asm { }`, addresses in 32 bits, and `.cfi_*`, which is ignored.
 - In object files and assembly: thread-local variables, indirect functions, and exceptions on macOS.
 - In the optimizer: `restrict`, and unrolling of loops with many turns.
-- Rounding modes and exceptions for what the processor cannot compute, like `long double` on Linux for ARM64.
+- Rounding modes and exceptions for what the processor cannot compute, like `_Float128`.
 - Debug information, and unwind information but on Windows.
 
 ## Debt

@@ -18,6 +18,7 @@ pub(crate) struct Template {
 const ONCE: u8 = 1; // read once, ahead of anything that has an effect
 const READ: u8 = 2;
 const WRITTEN: u8 = 4;
+const WRITTEN_AGAIN: u8 = 8;
 const MOST_TEMPLATES_BEING_READ: u32 = 64;
 pub(crate) const B_BUSY: u8 = 1;
 pub(crate) const B_REFUSED: u8 = 2;
@@ -99,7 +100,7 @@ impl Template {
         let d = self.ir.nodes[n];
         match d.op {
             VAR => {
-                uses[d.a as usize] = uses[d.a as usize] & WRITTEN
+                uses[d.a as usize] = uses[d.a as usize] & (WRITTEN | WRITTEN_AGAIN)
                     | if uses[d.a as usize] & (ONCE | READ) == 0 && early {
                         ONCE
                     } else {
@@ -110,14 +111,18 @@ impl Template {
                 uses[d.a as usize] |= if reads && self.ir.vars[d.a].mt == AGG {
                     READ
                 } else {
-                    WRITTEN
+                    WRITTEN | WRITTEN_AGAIN
                 }
             }
-            SETVAR | POSTSET => uses[d.a as usize] |= WRITTEN,
+            SETVAR | POSTSET => {
+                let is_first = uses[d.a as usize] & WRITTEN == 0 && d.op == SETVAR;
+                uses[d.a as usize] |= WRITTEN | if is_first { 0 } else { WRITTEN_AGAIN };
+            }
             _ => {}
         }
         // Next to assembly there may be no registers left for an expression.
         let early = early && !(d.op == SETVAR && self.ir.vars[d.a].reg != NOREG);
+        let early = early && d.op != IS_KNOWN;
         let mut is_first = true;
         each_child!(d, self.ir.extra, |c| {
             let is_first = core::mem::take(&mut is_first);
@@ -215,6 +220,10 @@ impl Tu {
                 t.survey(&mut uses, s.a, early, false);
             }
             early = false;
+        }
+        for i in 0..f.nparams {
+            let it = &mut uses[t.ir.extra[f.params + i * 4] as usize];
+            *it |= (*it & WRITTEN) * 2;
         }
         t.uses = uses;
         Ok(t)
@@ -603,7 +612,15 @@ impl Tu {
             LADDR => self.laddr(d.a + c.var0, d.b as i32),
             CONST | FCONST | GADDR | FENCE | TRAP => self.ir.nodes.add(d),
             SETVAR | POSTSET => {
-                let v = self.clone_node(c, d.b);
+                let (v, it) = (self.clone_node(c, d.b), c.t.ir.vars[d.a]);
+                if c.t.f.flags & FN_NEEDS_CONSTANTS != 0
+                    && c.t.uses[d.a as usize] & WRITTEN_AGAIN == 0
+                    && it.fl & V_VOLATILE == 0
+                    && it.reg == NOREG
+                    && self.is_const(v)
+                {
+                    self.subst[c.map + d.a] = v;
+                }
                 let s = self.set_var(d.a + c.var0, v);
                 self.ir.nodes[s].op = d.op;
                 s
@@ -719,6 +736,7 @@ impl Tu {
                         }
                         n
                     }
+                    IS_KNOWN => self.whether_known(a),
                     EXT => self.ext(d.x, a),
                     SEXT | ZEXT => self.widen(a, d.op == ZEXT),
                     TRUNC => self.trunc(a),

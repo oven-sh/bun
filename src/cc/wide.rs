@@ -70,8 +70,9 @@ impl Tu {
             let e = self.half_as_float(e);
             return self.to_wide(e, to);
         }
-        if self.is_float(e.ty) {
+        if self.is_float(e.ty) || self.is_quad(e.ty) {
             let known = match self.known_long_double(e.n) {
+                None if self.is_quad(e.ty) => self.known_quad(e.n),
                 None if self.nd(e.n).op == FCONST => {
                     Some(LongDouble::from_f64(Format::QUADRUPLE, self.fval(e.n)))
                 }
@@ -81,7 +82,15 @@ impl Tu {
                 let (low, high) = (v as i64, (v >> 64) as i64);
                 return Ok(pair(self.iconst(I64, low), self.iconst(I64, high), to));
             }
-            if self.t(e.ty).mt != F80 {
+            if self.is_quad(e.ty) {
+                let of_library = ["__fixtfti", "__fixunstfti"][self.is_unsigned(to) as usize];
+                let name = format!("by way of {of_library}");
+                self.define_unless_defined(&name, &|| {
+                    let body = format!("{{__int128 {of_library}(__float128);*z={of_library}(x);}}");
+                    ["void(__int128*z,__float128 x)".into(), body]
+                })?;
+                return Ok(self.wide_call(&name, &[e.n], to));
+            } else if self.t(e.ty).mt != F80 {
                 let x = self.conv(e, T_DOUBLE)?;
                 return Ok(self.wide_call("__bun_cc_double_to_int128", &[x], to));
             }

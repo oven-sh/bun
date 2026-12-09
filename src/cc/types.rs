@@ -1,4 +1,5 @@
 use crate::ir::*;
+use crate::target::Arch;
 use crate::{Res, Tu};
 
 /// Index << 2 | qualifiers.
@@ -15,13 +16,20 @@ pub(crate) const KSTRUCT: u8 = 21;
 pub(crate) const KUNION: u8 = 22;
 pub(crate) const KFUNC: u8 = 23;
 pub(crate) const KVECTOR: u8 = 24;
-pub(crate) const KHALF: u8 = 25;
+/// A floating point number with which the processor may not be able to compute.
+pub(crate) const KSOFT: u8 = 25;
 pub(crate) const KCOMPLEX: u8 = 26;
 // Each of these two is followed by the type of what is yet to be rounded to it.
 pub(crate) const T_HALF: Ty = 18 << 2;
 pub(crate) const T_BRAIN: Ty = 20 << 2;
 pub(crate) const T_FP16: Ty = 22 << 2;
-pub(crate) const BASIC_TYPES: usize = 23;
+// These have themselves for a `base`, which tells them from the types of the same format.
+pub(crate) const T_FLOAT32: Ty = 23 << 2;
+pub(crate) const T_FLOAT64: Ty = 24 << 2;
+pub(crate) const T_FLOAT32X: Ty = 25 << 2;
+pub(crate) const T_FLOAT64X: Ty = 26 << 2;
+pub(crate) const T_FLOAT128: Ty = 27 << 2;
+pub(crate) const BASIC_TYPES: usize = 28;
 
 /// The `len` of `[*]`.
 pub(crate) const LEFT_OPEN: i64 = -2;
@@ -36,6 +44,7 @@ pub(crate) const TF_ENUM: u8 = 16;
 pub(crate) const TF_NULLPTR: u8 = 2;
 /// Of a structure or a union.
 pub(crate) const TF_HAS_VOLATILE: u8 = 2;
+pub(crate) const TF_PACKED: u8 = 4;
 pub(crate) const TF_HAS_CONST: u8 = 32;
 pub(crate) const TF_HAS_POINTERS: u8 = 128;
 /// Of a pointer.
@@ -178,7 +187,21 @@ impl Tu {
             (F32, T_BRAIN),
             (U16, T_FP16),
         ] {
-            self.new_type(KHALF, mt, 2, 2, base);
+            self.new_type(KSOFT, mt, 2, 2, base);
+        }
+        let (kind, mt) = match target.arch == Arch::X64 && target.is_linux() {
+            true => (KSOFT, V128),
+            false => (KLDOUBLE, long_double),
+        };
+        for (kind, mt, base) in [
+            (KFLOAT, F32, T_FLOAT32),
+            (KDOUBLE, F64, T_FLOAT64),
+            (KDOUBLE, F64, T_FLOAT32X),
+            (KLDOUBLE, long_double, T_FLOAT64X),
+            (kind, mt, T_FLOAT128),
+        ] {
+            let size = MT_SIZE[mt as usize];
+            self.new_type(kind, mt, size as i64, size as u32, base);
         }
         self.t_voidp = self.ptr_to(T_VOID);
         self.t_nullptr = self.new_type(KPTR, I64, 8, 8, T_VOID);
@@ -422,7 +445,7 @@ impl Tu {
                 (x.fl ^ y.fl) & (TF_BLOCK | TF_NULLPTR) == 0 && self.alike(x.base, y.base, steps)
             }
             KVECTOR => x.len == y.len && self.alike(x.base, y.base, steps),
-            KHALF | KCOMPLEX => x.base == y.base,
+            KFLOAT..=KLDOUBLE | KSOFT | KCOMPLEX => x.base == y.base,
             KSTRUCT | KUNION => x.origin == y.origin || self.are_defined_alike(x, y, steps),
             KFUNC => {
                 (x.fl ^ y.fl) & TF_AS_ON_WINDOWS == 0
@@ -468,7 +491,7 @@ impl Tu {
     fn promoted(&self, ty: Ty) -> Ty {
         match self.kind(ty) {
             KBOOL..KINT => T_INT,
-            KFLOAT => T_DOUBLE,
+            KFLOAT if self.t(ty).base == 0 => T_DOUBLE,
             _ => ty,
         }
     }

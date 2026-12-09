@@ -92,6 +92,10 @@ int main(void) {
 
 `bun build` copies what is used of a static library into its output. On macOS, a framework is loaded when one of its headers is included.
 
+### Dialect
+
+On Linux and macOS Bun compiles the dialect of GCC. `__GNUC__` is 12, and `__OPTIMIZE__` is always defined. `_Float128` is available on Linux.
+
 ### SIMD
 
 `vector_size`, `immintrin.h` and `arm_neon.h` work as in GCC and Clang. Macros such as `__AVX2__` describe the oldest processor that Bun runs on. To ask for more, use `__attribute__((target("avx2")))` or `#pragma GCC target("avx2")`, and check with `__builtin_cpu_supports("avx2")`.
@@ -325,7 +329,7 @@ type Flags = string | string[];
 | `-frounding-math`                                                       | The rounding mode may change         |
 | `-ftrapping-math`                                                       | Floating-point exceptions may trap   |
 
-Other `-f`, `-W`, `-O`, `-g` and `-m` flags are accepted and ignored.
+Flags that ask for another ABI, character set or layout of the stack are errors, as are `-Wl,--wrap` and `-Wl,--whole-archive`. Other `-f`, `-W`, `-O`, `-g` and `-m` flags are accepted and ignored.
 
 #### `define: Record<string, string>`
 

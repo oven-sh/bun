@@ -4,6 +4,8 @@
 
 #define NOINLINE __attribute__((noinline))
 #define INF __builtin_inf()
+_Static_assert((int)fabs(-2.0) + (int)floor(2.5) + (int)sqrt(4.0) == 6, "");
+_Static_assert(sizeof fmax(1, fmax(2, fmax(3, fmax(4, pow(5, 6))))) == 8 && _Generic(ldexp(1, (_Float32x)2), double: 1), "");
 #define SHOW(z) show(#z, __real__(z), __imag__(z))
 #define TYPE(z) \
   _Generic((z), _Complex float: "cf", _Complex double: "cd", _Complex long double: "cl", _Complex int: "ci", \

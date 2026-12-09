@@ -122,7 +122,29 @@ v a==0
 v a!=0&&__builtin_isfinite(a)&&!__builtin_isnormal(a)
  issubnormal
 v __builtin_isnan(a)&&!(__builtin_bit_cast(U,a)>>@&1)
- HFissignaling:9 HFJissignaling:6 WFissignaling:22 XFissignaling:51 OFissignaling:62 AOFissignaling:111
+ HFissignaling:9 HFJissignaling:6 WFissignaling:22 XFissignaling:51 OFissignaling:62 AOFissignaling:111 KOFissignaling:111
+v __bun_cc_double_for(__builtin_bit_cast(U,a))
+ __bun_cc_double_like
+v __builtin_bit_cast(double,(unsigned long long)(a>>127)<<63|(~a<<1>>113?a<<1>>113?1023ull:0:2047ull)<<52|(unsigned long long)(a<<16!=0)<<51)
+ __bun_cc_double_for
+v __builtin_bit_cast(_Float128,(__builtin_bit_cast(U,a)>>64|__builtin_bit_cast(U,a)<<64!=0)<<64)
+ __bun_cc_rounded_to_odd
+vvv ({unsigned char*p=(void*)a;for(__typeof__(c)i=0;i<sizeof*a;i++)if(b[i%c]!=255)p[i]&=b[i%c];})
+ __bun_cc_keep_bits
+. a(@)
+ __bun_cc_call
+. (void*)((char*)__builtin_frame_address(0)+16)
+ dwarf_cfa
+v a<2u?(int)a:-1
+ eh_return_data_regno
+v (__typeof__(sizeof 0))a
+ extend_pointer
+. (_Float128)__builtin_inf()
+ infq huge_valq inff128 huge_valf128
+v __builtin_copysignf128(a,0)
+ fabsq fabsf128
+vv !__builtin_signbit((_Float128)a)==!__builtin_signbit((_Float128)b)?(_Float128)a:-(_Float128)a
+ copysignq copysignf128
 vv (b>>(__builtin_isnan(a)?!__builtin_issignaling(a):__builtin_signbit(a)?5-__bun_cc_class(a):6+__bun_cc_class(a))&1)!=0
  isfpclass
 v __builtin_fpclassify(0,3,2,1,0,a)

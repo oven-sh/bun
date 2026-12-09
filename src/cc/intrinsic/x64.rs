@@ -16,6 +16,7 @@ use crate::target::Target;
 use core::ops::Range;
 
 static TABLE: &[u8] = include_bytes!("x64.txt");
+const PREFIXES: [&[u8]; 3] = [b"_mm_", b"_mm256_", b"_mm512_"];
 
 #[derive(Copy, Clone, PartialEq)]
 enum Mask {
@@ -157,6 +158,7 @@ impl Shape<'_> {
         Some(match it[1..] {
             [b'x'] => 16,
             [b'y'] => 32,
+            [b'Z'] => 64,
             _ if converts => (self.lanes * size).max(16),
             _ => self.width.max(16),
         })
@@ -219,13 +221,58 @@ impl Shape<'_> {
     }
 }
 
-/// What `__builtin_ia32_` and the name of an instruction come to.
-fn other_name_for(builtin: &[u8], index: &Index) -> Option<Vec<u8>> {
-    let letters = builtin.len() - 3 * matches!(builtin, [.., b'8' | b'6' | b'2']) as usize;
-    let (word, width) = builtin.split_at_checked(letters)?;
-    let of_mmx = [b"_m_", word].concat();
-    if width.is_empty() && index.find(TABLE, &of_mmx, &|_| true).is_some() {
-        return Some(of_mmx);
+/// Where what follows `__builtin_ia32_` is not the word of the right entry. `*` is the same on both sides, and `+` a width or none.
+static OTHER_NAMES: &str = " andnotsi256:andnot_si256 cmp*pd:cmp*_pd cmp*ps:cmp*_ps comisd*:comi*_sd comi*:comi*_ss ucomisd*:ucomi*_sd ucomi*:ucomi*_ss \
+    cvtdq2pd+:cvtepi32_pd cvtpi2*:cvtpi32_* cvt*2pi:cvt*_pi32 cvtsi2*:cvtsi32_* cvtsi642*:cvtsi64_* cvt*2si:cvt*_si32 cvt*2si64:cvt*_si64 vcvtps2ph+:cvtps_ph/2 \
+    extrq:extract_si64 insertq:insert_si64 ldtilecfg:_tile_loadconfig sttilecfg:_tile_storeconfig extract128i256:extracti128_si256 insert128i256:inserti128_si256 vextractf128_si256:extractf128_si256/4 vextractf128_*+:extractf128_* \
+    vinsertf128_si256:insertf128_si256/4 vinsertf128_*+:insertf128_* vperm2f128_si256:permute2f128_si256/4 vperm2f128_*+:permute2f128_* \
+    lddqu+:lddqu_si+/1 loadhps:loadh_pi loadlps:loadl_pi load*pd+:load*_pd loadups+:loadu_ps storehps:storeh_pi storelps:storel_pi storeup*+:storeu_p* \
+    mask*d+:mask*_epi32 mask*q+:mask*_epi64 mask*ps+:mask*_ps mask*pd+:mask*_pd maskmovdqu:maskmoveu_si128 maskmovq:maskmove_si64 movntq:stream_pi movq128:move_epi64 \
+    mpsadbw+:mpsadbw_epu8/1 pand:and_si64/4 pandn:andnot_si64/4 por:or_si64/4 pxor:xor_si64/4 pcmp*i128:cmp*i pcmp*m128:cmp*m/1 pcmpestri*+:cmpestr* pcmpistri*+:cmpistr* pmovmskb:movemask_pi8 pshufw:shuffle_pi16 ptest*+:test*_si+ \
+    permdf256:permute4x64_pd permdi256:permute4x64_epi64 permti256:permute2x128_si256 permvarsf256:permutevar8x32_ps permvarsi256:permutevar8x32_epi32 \
+    ps*4si:s*_epi32 ps*2di:s*_epi64 ps*8si:_mm256_s*_epi32 ps*4di:_mm256_s*_epi64 punpckhbw:unpackhi_pi8 punpckhwd:unpackhi_pi16 punpckhdq:unpackhi_pi32 \
+    pd_pd256:castpd256_pd128 ps_ps256:castps256_ps128 si_si256:castsi256_si128/4 pd256_pd:_mm256_castpd128_pd256 ps256_ps:_mm256_castps128_ps256 si256_si:_mm256_castsi128_si256/4 \
+    rdseed_hi_step:_rdseed16_step rdseed_si_step:_rdseed32_step rdseed_di_step:_rdseed64_step rd*base32:_read*base_u32 rd*base64:_read*base_u64 wr*base32:_write*base_u32 \
+    wr*base64:_write*base_u64 rdpkru:_rdpkru_u32 round*+:round_* vbroadcastf128_*+:broadcast_* vbroadcastsi256:broadcastsi128_si256 vbroadcasts*+:broadcasts* vbroadcast*+:broadcast_* \
+    vec_init_v8qi:setr_pi8 vec_init_v4hi:setr_pi16 vec_init_v2si:setr_pi32 vec_set_v4hi:insert_pi16 vf*ps+:f*_ps vf*pd+:f*_pd vf*ss3:f*_ss vf*sd3:f*_sd \
+    vpmadd52huq+:madd52hi_avx_epu64 vpmadd52luq+:madd52lo_avx_epu64 vpermilvar*+:permutevar_* vpermil*+:permute_* vtest*ps+:test*_ps vtest*pd+:test*_pd *:_* *:* ";
+
+fn prefix_of(full: &[u8]) -> (u32, &'static [u8]) {
+    ([16, 32, 64].into_iter().zip(PREFIXES))
+        .find(|it| full.starts_with(it.1))
+        .unwrap_or((16, b""))
+}
+
+/// What `__builtin_ia32_` and the name of an instruction come to, and the size of the lanes of the result if that does not tell it.
+fn other_name_for(builtin: &[u8], index: &Index) -> Option<(Vec<u8>, Option<u32>)> {
+    let (word, width) = match builtin.split_last_chunk() {
+        Some((word, width @ (b"128" | b"256" | b"512"))) => (word, &width[..]),
+        _ => (builtin, &b""[..]),
+    };
+    let (of_prefix, of_name): (&[u8], &[u8]) = match width {
+        b"" | b"128" => (b"", b"128"),
+        _ => (width, width),
+    };
+    let listed = |entry: &[u8]| {
+        let (_, pattern, name, size) = parts_of_entry(entry);
+        let (pattern, given) =
+            (pattern.strip_suffix(b"+")).map_or((pattern, builtin), |it| (it, word));
+        let (ahead, behind) = split_at_char(pattern, b'*');
+        let between = given.strip_prefix(ahead)?;
+        let between = between.strip_suffix(behind.unwrap_or_default())?;
+        let name = replaced(&replaced(name?, b'*', between), b'+', of_name);
+        let full = match name.first()? {
+            b'_' => name,
+            _ => [b"_mm", of_prefix, b"_", &name].concat(),
+        };
+        let exists = find(index, &full[prefix_of(&full).1.len()..], &|_| true).is_some();
+        (exists && behind.is_none() == between.is_empty()).then_some((full, size))
+    };
+    let entries = OTHER_NAMES
+        .as_bytes()
+        .chunk_by(|&a, &b| a > b' ' && b > b' ');
+    if let Some(it) = entries.filter(|it| it[0] > b' ').find_map(listed) {
+        return Some(it);
     }
     let (word, number): (_, &[u8]) = match word {
         [b'p', b's', _, _, _, b'i'] => (&word[..5], b"i"),
@@ -234,23 +281,27 @@ fn other_name_for(builtin: &[u8], index: &Index) -> Option<Vec<u8>> {
     let (ahead, last) = word.split_at_checked(word.len().checked_sub(2)?)?;
     let bits = bun_highway::index_of_char(b"bwdq", last[1]).map(|it| (8 << it).to_string());
     let with_size = bits.is_some().then(|| [ahead, &last[..1], b"#"].concat());
-    let name = [Some(word.to_vec()), with_size, Some([ahead, b"*"].concat())]
+    let names: Vec<&[u8]> = [Some(word.to_vec()), with_size, Some([ahead, b"*"].concat())]
         .into_iter()
         .flatten()
-        .find_map(|it| {
-            name_with_word(TABLE, &it).or_else(|| name_with_word(TABLE, &[b"v", &it[..]].concat()))
-        })?;
+        .flat_map(|it| [[b"v", &it[..]].concat(), it].into_iter().rev())
+        .flat_map(|it| names_with_word(TABLE, &it))
+        .filter(|it| it[0].is_ascii_lowercase())
+        .collect();
+    let is_of_mmx = |name: &[u8]| {
+        let token = &name[place_of_token(name)];
+        matches!(token, [b'p', b'i' | b'u', ..] | b"si64" | b"su32")
+    };
+    let of_mmx = (names.iter()).find(|it| width.is_empty() && word[0] == b'p' && is_of_mmx(it));
+    let name = of_mmx.or_else(|| names.iter().find(|it| !is_of_mmx(it)))?;
     let (stem, rest) = split_at_char(name, b'_');
     let rest = match rest? {
         [.., b'*'] => last.to_vec(),
         rest => replaced(rest, b'#', bits.unwrap_or_default().as_bytes()),
     };
-    let (of_prefix, of_name): (&[u8], &[u8]) = match width {
-        b"" | b"128" => (b"", b"128"),
-        _ => (width, width),
-    };
     let rest = replaced(&rest, b'+', of_name);
-    Some([b"_mm", of_prefix, b"_", stem, number, b"_", &rest].concat())
+    let full = [b"_mm", of_prefix, b"_", stem, number, b"_", &rest].concat();
+    Some((full, None))
 }
 
 pub(super) fn make(
@@ -270,11 +321,8 @@ pub(super) fn make(
         (Some(builtin), None) => Some(other_name_for(builtin, index)?),
         _ => None,
     };
-    let full = other.as_deref().unwrap_or(full);
-    let prefixes: [&[u8]; 3] = [b"_mm_", b"_mm256_", b"_mm512_"];
-    let (width, prefix) = ([16, 32, 64].into_iter().zip(prefixes))
-        .find(|it| full.starts_with(it.1))
-        .unwrap_or((16, b""));
+    let full = other.as_ref().map_or(full, |it| &it.0);
+    let (width, prefix) = prefix_of(full);
     let whole = dotted.as_deref().unwrap_or_else(|| &full[prefix.len()..]);
     let (mask, ahead) = match whole {
         _ if whole.starts_with(b"mask_") => (Mask::Merges, 5),
@@ -329,7 +377,7 @@ pub(super) fn make(
     let signature = row.signature.strip_prefix(b"~");
     let converts = signature.is_some();
     let mut types: Vec<&[u8]> = (signature.unwrap_or(row.signature))
-        .chunk_by(|_, next| matches!(next, b'x' | b'y' | b'1'..=b'8'))
+        .chunk_by(|_, next| matches!(next, b'x' | b'y' | b'Z' | b'1'..=b'8'))
         .collect();
     shape.lanes = match converts {
         true => {
@@ -343,11 +391,10 @@ pub(super) fn make(
         false => shape.bytes_of(types[0], false).unwrap_or(width) / shape.size,
     };
     shape.result = shape.type_of(types[0], converts);
-    if other.is_some() && kind == b'i' && matches!(types[0], b"v" | b"m") {
-        let lane = match (prefix, name) {
-            (b"", [.., last]) => bun_highway::index_of_char(b"bwdq", *last).unwrap_or(3),
-            _ => shape.size.ilog2() as usize,
-        };
+    if let Some((_, lane)) = other
+        && (matches!(types[0][0], b'i' | b'm') || (kind, types[0][0]) == (b'i', b'v'))
+    {
+        let lane = lane.unwrap_or(shape.size).ilog2() as usize;
         let bytes = shape.bytes_of(types[0], converts).unwrap_or(8);
         shape.result = vector(["char", "short", "int", "long long"][lane], bytes);
     }
@@ -389,7 +436,7 @@ pub(super) fn make(
             };
             let body = format!(
                 "{{return {}{}mov_epi{}({},$_$o({}));}}",
-                lossy(prefixes[bytes_of_result?.ilog2() as usize - 4]),
+                lossy(PREFIXES[bytes_of_result?.ilog2() as usize - 4]),
                 lossy(&whole[..6 - !clears as usize]),
                 shape.size * 8,
                 list(ahead),

@@ -28,6 +28,7 @@ global 2 0 0 0 20 0 0 0 4d 0 0 0 9 0 0 0
 ((int64_t)(int32_tx2){1, 2}) 1 0 0 0 2 0 0 0
 (int32_tx2)0x100000002ll 2 0 0 0 1 0 0 0
 (unsigned __int128)global >> 8 0 0 0 20 0 0 0 4d 0 0 0 9 0 0 0 0
+(__int128 __attribute__((vector_size(16))))((unsigned __int128)global >> 8) 0 0 0 20 0 0 0 4d 0 0 0 9 0 0 0 0
 (int4)5 5 0 0 0 5 0 0 0 5 0 0 0 5 0 0 0
 16 16 1 4 9
 askew 1 4 0 0 0 6 0 0 0 8 0 0 0 a 0 0 0

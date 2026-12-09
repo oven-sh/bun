@@ -459,15 +459,15 @@ lvv =rr ~@ %2,%1;setne %b0;setp %bR;or %bR,%b0;movzbl %b0,%0
 lv >_mm_testc_si128(a,_mm_set1_epi32(-1))
  test_all_ones
 lvvl {int r;__asm__("$vpcmpistri %3,%2,%1":"=c"(r):"x"(a),"x"(b),"i"(c));return r;}
- cmpistri .pcmpistri128
+ cmpistri
 vvvl {$T r;__asm__("$vpcmpistrm %3,%2,%1":"=Yz"(r):"x"(a),"x"(b),"i"(c));return r;}
- cmpistrm .pcmpistrm128
+ cmpistrm
 lvvl {int r;__asm__("$vpcmpistri %3,%2,%1;set@ %b0;movzbl %b0,%0":"=c"(r):"x"(a),"x"(b),"i"(c));return r;}
  cmpistra:a cmpistrc:c cmpistro:o cmpistrs:s cmpistrz:z
 lvlvll {int r;__asm__("$vpcmpestri %3,%2,%1":"=c"(r):"x"(a),"x"(c),"i"(e),"a"(b),"d"(d));return r;}
- cmpestri .pcmpestri128
+ cmpestri
 vvlvll {$T r;__asm__("$vpcmpestrm %3,%2,%1":"=Yz"(r):"x"(a),"x"(c),"i"(e),"a"(b),"d"(d));return r;}
- cmpestrm .pcmpestrm128
+ cmpestrm
 lvlvll {int r;__asm__("$vpcmpestri %3,%2,%1;set@ %b0;movzbl %b0,%0":"=c"(r):"x"(a),"x"(c),"i"(e),"a"(b),"d"(d));return r;}
  cmpestra:a cmpestrc:c cmpestro:o cmpestrs:s cmpestrz:z
 
@@ -531,11 +531,11 @@ mmm =0r ~@ %2,[%1,]%0;~pshufd $238,%0,%0
  unpackhi_pi8:punpcklbw unpackhi_pi16:punpcklwd unpackhi_pi32:punpckldq _m_punpckhbw:punpcklbw _m_punpckhwd:punpcklwd
  _m_punpckhdq:punpckldq
 mmm =0R ~punpcklqdq %1,[%1,]%0;~pshufb %2,[%0,]%0
- shuffle_pi8 .pshufb
+ shuffle_pi8:pshufb
 mmml =r0i ~punpcklqdq %1,[%2,]%0;~psrldq %u3,[%0,]%0
  alignr_pi8
 mm =r ~@ %1,%0
- abs_pi#:pabs# .pabsb .pabsw .pabsd
+ abs_pi#:pabs#
 mml =ri ~pshuflw %2,%1,%0
  shuffle_pi16 _m_pshufw
 mml =0n ~@ %u2,[%1,]%0|~movd %k2,%S;~@ %S,[%1,]%0
@@ -685,8 +685,14 @@ eu >((union{$u a;$e b;}){a}).b
  _castu32_f32 _castu64_f64
 evl >(($E)a)[b]
  .vec_ext_v8hi/2 .vec_ext_v4si/4 .vec_ext_v2di/8 .vec_ext_v4sf .vec_ext_v2df
-Cvl >(($E)a)[b]
+cvl >(char)(($E)a)[b]
  .vec_ext_v16qi/1
+wml >((short __attribute__((__vector_size__(8))))a)[b]
+ .vec_ext_v4hi
+lml >((int __attribute__((__vector_size__(8))))a)[b]
+ .vec_ext_v2si
+dd >_mm_sqrt_sd(a,a)
+ .sqrtsd
 EEel {a[c]=b;return a;}
  .vec_set_v16qi/1 .vec_set_v8hi/2 .vec_set_v4si/4 .vec_set_v2di/8
 Ep >_mm_loadu_si128(a)
@@ -695,6 +701,22 @@ _pE >_mm_storeu_si128(a,b)
  .storedqu/1
 EEl >_mm_@_si128(a,b/8)
  .pslldqi128:slli .psrldqi128:srli
+iyiyl >_mm256_@_si256(a,b/8)
+ .pslldqi256:slli .psrldqi256:srli
+mmml >_mm_alignr_pi8(a,b,c/8)
+ .palignr
+iiil >_mm_alignr_epi8(a,b,c/8)
+ .palignr128
+iyiyiyl >_mm256_alignr_epi8(a,b,c/8)
+ .palignr256
+iZiZl >_mm512_@_epi128(a,b/8)
+ .pslldq512:bslli .psrldq512:bsrli
+iZiZiZl >_mm512_alignr_epi8(a,b,c/8)
+ .palignr512
+sss >_mm_@_ss(b,a)
+ .rcp14ss:rcp14 .rsqrt14ss:rsqrt14
+ddd >_mm_@_sd(b,a)
+ .rcp14sd:rcp14 .rsqrt14sd:rsqrt14
 lp {unsigned x,b,c,d;__asm__("cpuid":"=a"(x),"=b"(b),"=c"(c),"=d"(d):"a"(0));return b==(!__builtin_strcmp(a,"intel")?0x756e6547:!__builtin_strcmp(a,"amd")?0x68747541:0);}
  __builtin_cpu_is
 ep >__builtin_bswap$n(*($u*)a)

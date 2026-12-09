@@ -115,8 +115,31 @@ TARGET("pclmul,aes") static void cryptography(void) {
   CHECK(uint8_t, _mm_aesdeclast_si128(_mm_aesenclast_si128(x, _mm_setzero_si128()), _mm_setzero_si128()), a.u8[i]);
 }
 
+#ifndef __clang__
+TARGET("avx2,fma") static void names_of_gcc(void) {
+  __m128i x = _mm_load_si128((__m128i *)&a), y = _mm_load_si128((__m128i *)&b);
+  __m256i wide = _mm256_load_si256((__m256i *)&a);
+  __m128 f = _mm_load_ps(fa), g = _mm_load_ps(fb);
+  CHECK(uint32_t, __builtin_ia32_pslldi128((__v4si)x, 3) + 1, (a.u32[i] << 3) + 1);
+  CHECK(uint64_t, __builtin_ia32_psrlqi128(x, 3), a.u64[i] >> 3);
+  CHECK(uint8_t, __builtin_ia32_pminub128((__v16qi)x, (__v16qi)y), a.u8[i] < b.u8[i] ? a.u8[i] : b.u8[i]);
+  CHECK(uint8_t, __builtin_ia32_palignr128(x, y, 24), i < 13 ? b.u8[i + 3] : a.u8[i - 13]);
+  CHECK(uint32_t, __builtin_ia32_psrlv8si((__v8si)wide, (__v8si)wide & 31), a.u32[i] >> (a.u32[i] & 31));
+  CHECK(uint64_t, __builtin_ia32_permdi256(wide, 0x1b), a.u64[3 - i]);
+  CHECK(float, __builtin_ia32_vfmaddps(f, g, f), fa[i] * fb[i] + fa[i]);
+  CHECK(float, __builtin_ia32_roundps(f, 11), (int)fa[i]);
+  CHECK(int, __builtin_ia32_comilt(f, g), fa[0] < fb[0]);
+  CHECK(int, __builtin_ia32_cvttss2si(f), fa[0]);
+  CHECK(uint16_t, __builtin_ia32_psubw((__v4hi)a.i64[0], (__v4hi)b.i64[0]) + 1, a.u16[i] - b.u16[i] + 1);
+  CHECK(uint8_t, __builtin_ia32_punpckhbw((__v8qi)a.i64[0], (__v8qi)b.i64[0]), (i & 1 ? b : a).u8[4 + i / 2]);
+  _mm_empty();
+}
+#else
+static void names_of_gcc(void) {}
+#endif
+
 // Microsoft's compiler does not ask.
-#if __GNUC__ > 4
+#ifdef __clang__
 TARGET("avx")
 #endif
 NOINLINE static void without_target(void) {
@@ -217,7 +240,7 @@ static void check(void) {
   _mm_free(block);
   sse();
   if (__builtin_cpu_supports("aes") && __builtin_cpu_supports("pclmul")) cryptography();
-  if (__builtin_cpu_supports("x86-64-v3")) without_target(), avx2();
+  if (__builtin_cpu_supports("x86-64-v3")) without_target(), names_of_gcc(), avx2();
   if (__builtin_cpu_supports("x86-64-v4")) avx512();
 }
 #else

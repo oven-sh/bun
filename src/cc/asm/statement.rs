@@ -1396,7 +1396,7 @@ impl Tu {
         }
     }
 
-    /// Macros may bring assembly into any function.
+    /// Macros may bring assembly into any function. The headers of the system take no for an answer.
     pub(crate) fn may_need_constants(&mut self) -> bool {
         let g = &mut self.g;
         let unseen = &g.text[core::mem::replace(&mut g.bytes_searched, g.text.end())..];
@@ -1404,6 +1404,14 @@ impl Tu {
             || [b"\"i\"", b"\"n\""]
                 .iter()
                 .any(|it| bun_highway::memmem(unseen, *it).is_some());
+        let unseen = &g.files[core::mem::replace(&mut g.files_searched, g.files.len())..];
+        let is_in = |dirs: &[Vec<u8>], path: &[u8]| dirs.iter().any(|it| path.starts_with(it));
+        g.may_need_constants = g.may_need_constants
+            || unseen.iter().any(|it| {
+                (is_in(&g.options.include_dirs, &it.path)
+                    || !is_in(&g.options.system_include_dirs, &it.path))
+                    && bun_highway::memmem(it.text(&g.text), b"__builtin_constant_p").is_some()
+            });
         g.may_need_constants
     }
 }

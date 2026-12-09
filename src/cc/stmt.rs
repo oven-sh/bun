@@ -1,10 +1,12 @@
 use crate::abi::*;
+use crate::builtin::LIBC0;
 use crate::decl::*;
 use crate::expr::*;
 use crate::inline::{B_COLD, B_HAS_WAITED, B_INLINE, B_WAITS};
 use crate::ir::*;
 use crate::lex::*;
 use crate::link::*;
+use crate::pack::Pack;
 use crate::pp::{At, S_EXCEPT, S_FINALLY, S_LEAVE, S_TRY};
 use crate::target::Arch;
 use crate::types::*;
@@ -22,6 +24,7 @@ pub(crate) struct FnState {
     pub(crate) template: bool,
     pub(crate) is_in_body: bool,
     pub(crate) at_statement: bool,
+    pub(crate) wants_constant: bool,
     pub(crate) last_call: LastCall,
     pub(crate) flags: u32,
     /// Of the processor.
@@ -50,7 +53,7 @@ pub(crate) struct FnState {
     pub(crate) save_area: u32,
     pub(crate) bytes_of_objects: i64,
     pub(crate) body: u32,
-    pub(crate) next_static: u32,
+    pub(crate) last_static: u32,
     pub(crate) short: u32,
     pub(crate) choice: [u32; 3], // the variable that the last `?:` sets, where it does so first, and where it ends
     pub(crate) leave: u32,
@@ -127,6 +130,9 @@ pub(crate) struct Body {
     pub(crate) pack: u8,
     pub(crate) pack_pushed: u32,
     pub(crate) state: u8,
+    pub(crate) pack_of_arguments: Pack,
+    /// It never becomes the definition of its name.
+    pub(crate) is_only_for_calls: bool,
     pub(crate) bytes: u32,
     /// For the baseline, and for the optimizing code generator.
     pub(crate) templates: [u32; 2],
@@ -171,6 +177,8 @@ impl Body {
         pack: 0,
         pack_pushed: 0,
         state: 0,
+        pack_of_arguments: Pack::Unknown,
+        is_only_for_calls: false,
         bytes: 0,
         templates: [0; 2],
         statics: 0,
@@ -185,6 +193,20 @@ impl Body {
         exit: 0,
         flags: 0,
     };
+}
+impl Body {
+    pub(crate) fn unread(self) -> Body {
+        Body {
+            state: self.state & (B_INLINE | B_COLD),
+            templates: [0; 2],
+            size: 0,
+            homes: [0; 2],
+            labels: [0; 2],
+            exit: 0,
+            flags: 0,
+            ..self
+        }
+    }
 }
 /// What has been interrupted in order to read a body.
 pub(crate) struct Reading {
@@ -476,6 +498,9 @@ impl Tu {
         }
         let g = self.gsym_of(s);
         let func = self.gaddr(g, 0);
+        if self.syms[s].fl & SF_INLINE_ONLY != 0 {
+            self.offer_inline_definition(func, self.syms[s].body, true);
+        }
         let what = self.address_of(l)?.n;
         self.unwind.push(Unwind { func, what });
         Ok(())
@@ -1479,7 +1504,7 @@ impl Tu {
     }
     /// From the `{` of a body to its `}`.
     pub(crate) fn function_body(&mut self, sym: u32, ty: Ty, body: u32) -> Res<FnIr> {
-        (self.f.body, self.f.next_static) = (body, self.g.bodies[body].statics);
+        (self.f.body, self.f.last_static) = (body, 0);
         let ft = *self.t(ty);
         self.end_expr();
         let head = self.ir.stmts.n();
@@ -1547,7 +1572,7 @@ impl Tu {
                     let in_prototype = all.get((i - ft.first) as usize);
                     in_prototype.is_none_or(|it| self.t(it.ty).mt != t.mt)
                 };
-                if mt == F32 && is_promoted {
+                if mt == F32 && t.base == 0 && is_promoted {
                     mt = F64;
                     v = self.new_var(F64, 8, 8);
                     let s = self.assign(
@@ -1642,6 +1667,11 @@ impl Tu {
         if head != 0 {
             self.ir.stmts.all_mut().rotate_left(head as usize);
             self.f.choice = [0; 3];
+        }
+        if self.f.flags & FN_NAKED != 0 {
+            let all = self.ir.stmts.all_mut().iter_mut();
+            all.filter(|it| it.op != S_SCOPE)
+                .for_each(|it| it.op = S_NOP);
         }
         self.f.nlabels = 1 << 30;
         self.depth -= 1;
@@ -1742,7 +1772,6 @@ impl Tu {
         let (o, gnu89) = (self.g.tuning, self.g.options.gnu89_inline);
         // What other translation units cannot see is compiled if it is used.
         let gnu = at.fl & A_GNU_INLINE != 0 || gnu89;
-        self.syms[sym].fl &= !SF_INLINE_ONLY;
         if inline
             && s.fl & SF_STATIC == 0
             && if gnu {
@@ -1751,15 +1780,17 @@ impl Tu {
                 s.fl & SF_SAW_EXTERN == 0 || self.g.options.target.follows_microsoft()
             }
         {
-            if gnu && s.fl & SF_ALWAYS_INLINE == 0 {
+            if gnu
+                && (self.f.flags & FN_ASM != 0
+                    || s.fl & SF_NOINLINE != 0
+                    || (self.idents[s.ident].special >= LIBC0
+                        && self.dir >= self.g.first_system_dir))
+            {
                 self.skip_body(sym, ty)?;
                 self.g.bodies.pop();
                 return Ok(());
             }
             self.syms[sym].fl |= SF_INLINE_ONLY;
-        } else if s.fl & SF_INLINE_ONLY != 0 {
-            self.syms[sym].body = 0;
-            self.g.link.syms[s.v].body = 0;
         }
         let mut is_second =
             s.fl & SF_STATIC != 0 && (s.body != 0 || (s.v != 0 && self.g.link.defines(s.v)));
@@ -1772,7 +1803,9 @@ impl Tu {
         if is_second {
             return self.redefinition(s.ident);
         }
-        let on_demand = (inline
+        let is_only_for_calls = gnu && self.syms[sym].fl & SF_INLINE_ONLY != 0;
+        let may_pack = s.fl & SF_ALWAYS_INLINE != 0 && self.t(ty).fl & TF_VARIADIC != 0;
+        let on_demand = ((inline || may_pack)
             && self.syms[sym].fl & (SF_STATIC | SF_INLINE_ONLY) != 0
             && at.fl & A_USED == 0)
             || self.g.lazy;
@@ -1784,7 +1817,8 @@ impl Tu {
             self.g.bodies[b].state = state;
             self.g.bodies[b].head = self.keep_head();
             self.syms[sym].body = b;
-            if s.v != 0 || self.syms[sym].fl & SF_STATIC == 0 {
+            self.g.bodies[b].is_only_for_calls = is_only_for_calls;
+            if !is_only_for_calls && (s.v != 0 || self.syms[sym].fl & SF_STATIC == 0) {
                 let g = self.gsym_of(sym);
                 self.g
                     .link
@@ -1792,18 +1826,20 @@ impl Tu {
             }
             self.look_for_asm(b, inline);
             if self.syms[sym].fl & SF_INLINE_ONLY != 0
-                && !gnu
-                && !self.g.options.target.follows_microsoft()
+                && (gnu || !self.g.options.target.follows_microsoft())
             {
                 let copy = self.g.bodies.add(self.g.bodies[b]);
                 let g = (self.g.link).local(self.idents[s.ident].name(&self.long_names), true);
                 self.g.link.set_body(g, copy, false);
                 self.g.bodies[b].for_calls = g;
+                if is_only_for_calls && s.v != 0 {
+                    self.keep_inline_definition_in_reserve(sym);
+                }
             }
             if at.fl & A_USED != 0 {
                 let g = self.gsym_of(sym);
                 self.g.link.want(g);
-            } else if !inline {
+            } else if !inline && !may_pack {
                 self.g.to_check.push(b);
             }
         } else if (o.inline_always != 0 || o.counts)
@@ -1851,10 +1887,32 @@ impl Tu {
         }
         Ok(inner)
     }
+    /// For where nothing else defines the name.
+    pub(crate) fn keep_inline_definition_in_reserve(&mut self, sym: u32) {
+        let (Sym { v, body, fl, .. }, l) = (self.syms[sym], &mut self.g.link);
+        if fl & SF_ALWAYS_INLINE != 0 {
+            (l.inline_definitions).push([v, self.g.bodies[body].for_calls]);
+        }
+    }
+    /// Another definition takes its place, for the calls ahead of it too.
+    #[cold]
+    pub(crate) fn drop_inline_definition(&mut self, sym: u32) {
+        let body = core::mem::take(&mut self.syms[sym].body);
+        self.syms[sym].fl &= !SF_INLINE_ONLY;
+        let (g, copy) = (self.gsym_of(sym), self.g.bodies[body].for_calls);
+        let l = &mut self.g.link;
+        if l.syms[g].body == body {
+            l.syms[g].body = 0;
+        }
+        if copy != 0 {
+            l.syms[copy].body = 0;
+            l.alias(copy, g);
+        }
+    }
     /// By a declaration behind it.
     pub(crate) fn make_inline_definition_external(&mut self, sym: u32) {
         let Sym { v, body, ty, .. } = self.syms[sym];
-        if self.g.bodies[body].for_calls != 0 {
+        if self.g.bodies[body].for_calls != 0 && !self.g.bodies[body].is_only_for_calls {
             self.syms[sym].fl &= !SF_INLINE_ONLY;
             self.g.link.set_body(v, body, false);
             self.g.link.syms[v].fl |= G_INIT;
@@ -1896,7 +1954,7 @@ impl Tu {
         }
         if fir.flags & (FN_ONE_CODE | FN_NO_TIER | FN_TRY) == FN_ONE_CODE && self.g.tuning.counts {
             let state = &mut self.g.bodies[body].state;
-            if body != 0 && *state & B_HAS_WAITED == 0 {
+            if body != 0 && *state & B_HAS_WAITED == 0 && !self.g.link.sets.gathers_code {
                 *state |= B_WAITS | B_HAS_WAITED;
                 self.g.link.labels.clear();
                 return Ok(());
@@ -1904,6 +1962,7 @@ impl Tu {
             fir.flags |= FN_NO_TIER;
         }
         self.g.link.syms[fir.func].fl |= G_DEFINED;
+        fir.flags |= self.g.link.sets.gathers_code as u32 * FN_NO_TIER;
         fir.flags |= (self.f.features & features::UNOPTIMIZED != 0) as u32 * FN_FRAME;
         #[cfg(debug_assertions)]
         {

@@ -195,6 +195,10 @@ pub struct Options {
     pub(crate) common: bool,
     pub(crate) gnu89_inline: bool,
     pub(crate) is_c23: bool,
+    pub(crate) is_c90: bool,
+    pub(crate) is_strict: bool,
+    pub(crate) lacks_asm: bool,
+    pub(crate) not_built_in: Vec<Vec<u8>>,
     pub(crate) ms_bitfields: bool,
     pub(crate) ms_extensions: bool,
     pub(crate) no_builtin: bool,
@@ -358,6 +362,7 @@ pub(crate) struct Global {
     /// Some function may have to be inlined for the sake of its assembly, going by so much of the text.
     pub(crate) may_need_constants: bool,
     pub(crate) bytes_searched: usize,
+    pub(crate) files_searched: usize,
     pub(crate) may_define_labels: Vec<u32>,
     pub(crate) statements_read: u32,
     pub(crate) spare: Vec<Ir>,
@@ -470,13 +475,13 @@ impl Tu {
     pub(crate) fn signature_for_export(&self, ty: Ty) -> Signature {
         let t = self.t(ty);
         // Without a prototype the caller promotes.
-        let promote = |v| match v {
-            _ if t.fl & TF_OLD == 0 => v,
-            ValueType::F32 => ValueType::F64,
+        let promote = |ty| match self.value_type(ty) {
+            v if t.fl & TF_OLD == 0 => v,
+            ValueType::F32 if self.t(ty).base == 0 => ValueType::F64,
             ValueType::Bool | ValueType::I8 | ValueType::U8 | ValueType::I16 | ValueType::U16 => {
                 ValueType::I32
             }
-            _ => v,
+            v => v,
         };
         Signature {
             result: match t.fl & TF_AS_ON_WINDOWS {
@@ -487,7 +492,7 @@ impl Tu {
                 .params
                 .slice(t.first, t.first + t.nall)
                 .iter()
-                .map(|p| promote(self.value_type(p.ty)))
+                .map(|p| promote(p.ty))
                 .collect(),
             is_variadic: t.fl & TF_VARIADIC != 0,
         }
@@ -540,13 +545,19 @@ impl Compiler {
         };
         let ([arch, system], rest) = (o.target.macros(), include_bytes!("predefined.h"));
         let features = o.definitions_for_features();
-        g.prelude = (g.text).add(&[b"\n", arch, system, rest, inline, &features, &o.prelude]);
+        let first: &[u8] = match o.is_strict {
+            true => b"\n#define __STRICT_ANSI__ 1\n",
+            false => b"\n",
+        };
+        g.prelude = (g.text).add(&[first, arch, system, rest, inline, &features, &o.prelude]);
         g.first_system_dir = o.include_dirs.len() as i32;
         let mut own = vec![OWN_HEADERS.to_vec()];
         if o.target.follows_microsoft() {
             own.push([OWN_HEADERS, b"windows/"].concat());
         } else if o.target.system == System::MacOs {
             own.push([OWN_HEADERS, b"macos/"].concat());
+        } else {
+            own.push([OWN_HEADERS, b"linux/"].concat());
         }
         let of_system = |dirs| if o.no_system_headers { &[][..] } else { dirs };
         let with_slashes = |lists: &[&[Vec<u8>]]| -> Vec<Vec<u8>> {
@@ -806,6 +817,12 @@ impl Tu {
             self.g.exported.push([g, self.index, ty]);
         }
     }
+    pub(crate) fn called_from_outside(&self) -> Vec<u32> {
+        let l = &self.g.link;
+        let listed = [&l.ctors, &l.dtors].into_iter().flatten().map(|it| it.1);
+        let exported = self.g.exported.all().iter().map(|it| it[0]);
+        listed.chain(exported).collect()
+    }
     fn link_program(self: &mut Box<Tu>) -> Res<Interface> {
         self.g.link.add_given_objects();
         self.g.link.place_common();
@@ -821,7 +838,9 @@ impl Tu {
             let first_unused = self.g.link.syms.n();
             self.g.has_traps |= self.g.link.global(b"feenableexcept", true) < first_unused;
         }
+        let functions = self.g.link.functions_between_bounds();
         self.g.link.gather_sets();
+        self.gather_functions(functions)?;
         self.export_main_of_object();
         let mut entries = Vec::new();
         if let Some(engine) = self.g.options.entries_for {
@@ -829,9 +848,13 @@ impl Tu {
             self.g.link.add_given_objects();
         }
         for f in core::mem::take(&mut self.g.may_define_labels) {
-            match self.g.optimizes_ahead() {
-                true => self.g.link.want(f),
-                false => self.compile_if_skipped(f)?,
+            let s = self.g.link.syms[f];
+            if self.g.optimizes_ahead()
+                && (s.body == 0 || self.check_body(s.body)? & crate::ir::FN_NO_TIER == 0)
+            {
+                self.g.link.want(f);
+            } else {
+                self.compile_if_skipped(f)?;
             }
         }
         let asked_for: Vec<u32> = (self.g.options.asked_for.iter())
@@ -846,12 +869,10 @@ impl Tu {
             || self.g.link.objects.may_add_constructors();
         self.g.lazy &= !is_complete;
         if is_complete {
-            let l = &mut self.g.link;
-            let listed = [&l.ctors, &l.dtors].into_iter().flatten().map(|it| it.1);
-            let exported = self.g.exported.all().iter().map(|it| it[0]);
-            let mut roots: Vec<u32> = listed.chain(exported).chain(asked_for).collect();
+            let mut roots = self.called_from_outside();
+            roots.extend(asked_for);
             roots.extend(entries.iter().filter(|&&it| it != 0));
-            roots.retain(|&f| l.defines(f));
+            roots.retain(|&f| self.g.link.defines(f));
             if self.g.options.needs_optimizer_to_link {
                 self.leave_to_optimizer_what_names_missing_symbols(&roots)?;
             }

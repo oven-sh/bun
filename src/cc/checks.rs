@@ -46,6 +46,7 @@ impl Tu {
         const BASIC: [&str; BASIC_TYPES] = [
             "void", "_Bool", "char", "signed char", "unsigned char", "short", "unsigned short", "int", "unsigned int", "long", "unsigned long", "long long",
             "unsigned long long", "__int128", "unsigned __int128", "float", "double", "long double", "_Float16", "_Float16", "__bf16", "__bf16", "__fp16",
+            "_Float32", "_Float64", "_Float32x", "_Float64x", "_Float128",
         ];
         let mut inner = String::new();
         while inner.len() < MOST_BYTES && depth < 3 {
@@ -95,7 +96,7 @@ impl Tu {
                     format!("{element} __attribute__((vector_size({})))", t.size)
                 }
                 KCOMPLEX => format!("_Complex {}", self.declaration_of(t.base, depth + 1)),
-                KHALF => BASIC[t.base as usize >> 2].into(),
+                KFLOAT..=KLDOUBLE | KSOFT if t.base != 0 => BASIC[t.base as usize >> 2].into(),
                 _ if t.fl & TF_ENUM != 0 => tagged("enum"),
                 kind => BASIC[kind as usize].into(),
             };

@@ -1,7 +1,8 @@
 //! The command line of a C compiler.
 use crate::features::{Features, KEEPS_FRAME, STRICT, WRAPS};
+use crate::float::Format;
 use crate::program::{Diagnostic, Library, Options};
-use crate::target::Target;
+use crate::target::{Convention, Target};
 use crate::util::lossy;
 
 /// Of no consequence for a program that runs where it is compiled.
@@ -38,6 +39,48 @@ const IGNORED_WITH_NEXT: &[&[u8]] = &[
     b"-undefined",
     b"-z",
 ];
+
+/// The beginnings of those that a program would miss.
+const UNSUPPORTED: &[&[u8]] = &[
+    b"-fcall-saved-",
+    b"-fcall-used-",
+    b"-ffixed-",
+    b"-finstrument-functions",
+    b"-fleading-underscore",
+    b"-fno-signed-bitfields",
+    b"-fpatchable-function-entry=",
+    b"-fpcc-struct-return",
+    b"-fsingle-precision-constant",
+    b"-fsso-struct=big-endian",
+    b"-funsigned-bitfields",
+    b"-fwide-exec-charset=",
+    b"-fwritable-strings",
+    b"-m16",
+    b"-m32",
+    b"-mabi=ilp32",
+    b"-mbig-endian",
+    b"-mx32",
+];
+/// Behind the first hyphen or two.
+const UNSUPPORTED_BY_LINKER: &[&[u8]] = &[
+    b"T",
+    b"all_load",
+    b"defsym",
+    b"e",
+    b"entry",
+    b"fini",
+    b"force_load",
+    b"init",
+    b"script",
+    b"u",
+    b"undefined",
+    b"whole-archive",
+    b"wrap",
+];
+
+fn unsupported(flag: &[u8]) -> Diagnostic {
+    format!("unsupported: {}", lossy(flag)).into()
+}
 
 /// Quotation marks keep a word together.
 fn words(text: &[u8]) -> Vec<Vec<u8>> {
@@ -114,7 +157,7 @@ impl Options {
                 b"-nostdinc" => self.no_system_headers = true,
                 b"-pthread" => self.define(b"_REENTRANT", b"1"),
                 b"-static" => self.prefers_archives = true,
-                b"-m32" => return Err(String::from("unsupported: -m32").into()),
+                flag if !self.supports(flag) => return Err(unsupported(flag)),
                 [b'-', b'f', name @ ..] => self.take_feature(name),
                 [b'-', b'W', b'p', b',', list @ ..] => {
                     let spaced = list.iter().map(|&c| if c == b',' { b' ' } else { c });
@@ -165,14 +208,37 @@ impl Options {
                 _ => files.push(word),
             }
         }
-        self.take_flags_of_linker(&for_linker);
+        self.take_flags_of_linker(&for_linker)?;
         Ok(files)
     }
 
-    fn take_flags_of_linker(&mut self, words: &[Vec<u8>]) {
+    fn supports(&self, flag: &[u8]) -> bool {
+        let value = bun_highway::index_of_char(flag, b'=').map_or(flag.len(), |it| it + 1);
+        let (convention, format) = (self.target.convention(), self.target.long_double());
+        match flag.split_at(value) {
+            (b"-mpreferred-stack-boundary=", it) => it == b"4",
+            (b"-mincoming-stack-boundary=", it) => !matches!(it, b"2" | b"3"),
+            (b"-mstack-alignment=", it) => it == b"16",
+            (b"-finput-charset=" | b"-fexec-charset=", it) => it.eq_ignore_ascii_case(b"UTF-8"),
+            (b"-mabi=", b"ms") => convention == Convention::WindowsX64,
+            (b"-mabi=", b"sysv") => convention == Convention::SystemV,
+            (b"-mlong-double-64", _) => format.is_none(),
+            (b"-mlong-double-80", _) => format == Some(Format::EXTENDED),
+            (b"-mlong-double-128", _) => format == Some(Format::QUADRUPLE),
+            (b"-ffixed-x18", _) => true,
+            _ => !UNSUPPORTED.iter().any(|it| flag.starts_with(it)),
+        }
+    }
+
+    fn take_flags_of_linker(&mut self, words: &[Vec<u8>]) -> Result<(), Diagnostic> {
         for (i, word) in words.iter().enumerate() {
             let next = words.get(i + 1).cloned().unwrap_or_default();
+            let name = (word.strip_prefix(b"--")).or_else(|| word.strip_prefix(b"-"));
+            let name = name.unwrap_or_default();
+            let name = &name[..bun_highway::index_of_char(name, b'=').unwrap_or(name.len())];
             match &word[..] {
+                b"-undefined" => {}
+                _ if UNSUPPORTED_BY_LINKER.contains(&name) => return Err(unsupported(word)),
                 b"-framework" => self.link_if_found([&next[..], b".framework"].concat()),
                 b"-l" => self.link_if_found(next),
                 b"-L" => self.library_dirs.push(next),
@@ -181,6 +247,7 @@ impl Options {
                 _ => {}
             }
         }
+        Ok(())
     }
 
     fn be_strict(&mut self, reasons: u8, is_on: bool) {
@@ -193,9 +260,16 @@ impl Options {
         let without = name.strip_prefix(b"no-");
         let is_on = without.is_none();
         match without.unwrap_or(name) {
+            b"asm" => self.lacks_asm = !is_on,
             b"builtin" => self.no_builtin = !is_on,
+            [b'b', b'u', b'i', b'l', b't', b'i', b'n', b'-', it @ ..] if !is_on => {
+                self.not_built_in.push(it.to_vec());
+            }
             b"common" => self.common = is_on,
-            b"freestanding" => self.no_builtin = is_on,
+            name @ (b"freestanding" | b"hosted") => {
+                self.no_builtin = is_on == (name == b"freestanding");
+                self.define(b"__STDC_HOSTED__", [b"1", b"0"][self.no_builtin as usize]);
+            }
             b"gnu89-inline" => self.gnu89_inline = is_on,
             name @ (b"wrapv" | b"strict-overflow") => {
                 self.features &= !WRAPS;
@@ -212,7 +286,13 @@ impl Options {
             }
             b"fp-exception-behavior=ignore" => self.be_strict(2, false),
             b"fp-model=strict" => self.be_strict(3, true),
-            b"math-errno" => self.no_math_errno = !is_on,
+            b"math-errno" => {
+                self.no_math_errno = !is_on;
+                match is_on {
+                    true => self.directive(&[b"undef __NO_MATH_ERRNO__"]),
+                    false => self.define(b"__NO_MATH_ERRNO__", b"1"),
+                }
+            }
             b"ms-extensions" => self.ms_extensions = is_on,
             b"pack-struct" => self.pack = is_on as u8,
             b"pack-struct=1" | b"pack-struct=2" | b"pack-struct=4" | b"pack-struct=8" => {
@@ -247,6 +327,21 @@ impl Options {
         self.char_is_unsigned.unwrap_or(as_usual)
     }
 
+    pub(crate) fn trusts_name(&self, name: &[u8]) -> bool {
+        !self.no_builtin && !self.not_built_in.iter().any(|it| it == name)
+    }
+
+    /// And whether each is left to the program.
+    pub(crate) fn words_that_may_be_names(&self) -> [(&'static [u8], bool); 4] {
+        let lacks_inline = self.is_c90 && !self.target.follows_microsoft();
+        [
+            (b"asm", self.lacks_asm),
+            (b"typeof", self.lacks_asm && !self.is_c23),
+            (b"inline", self.lacks_asm && lacks_inline),
+            (b"restrict", self.is_c90),
+        ]
+    }
+
     /// `struct tag;` in a structure is a member.
     pub(crate) fn tags_can_be_members(&self) -> bool {
         self.ms_extensions || self.target.follows_microsoft()
@@ -265,7 +360,10 @@ impl Options {
             _ => return,
         };
         self.is_c23 = version == b"202311L";
-        self.gnu89_inline |= matches!(version, b"" | b"199409L");
+        self.is_c90 = matches!(version, b"" | b"199409L");
+        self.gnu89_inline |= self.is_c90 && !self.target.follows_microsoft();
+        self.is_strict = !name.starts_with(b"gnu");
+        self.lacks_asm = self.is_strict;
         if version.is_empty() {
             return self.directive(&[b"undef __STDC_VERSION__"]);
         }

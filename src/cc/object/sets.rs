@@ -8,6 +8,7 @@ use crate::link::{
 use crate::target::System;
 use crate::util::lossy;
 use bun_sort::SharedSort;
+use std::collections::BTreeMap;
 
 /// It waits in `ASIDE` until all are known.
 struct Member {
@@ -24,6 +25,12 @@ pub(crate) struct Sets {
     members: Vec<Member>,
     /// With the symbol.
     left_out: Vec<(u16, u32)>,
+    pub(crate) functions: Vec<(u16, u32)>,
+    /// With their bounds, when they have been optimized.
+    pub(crate) to_gather: Vec<[u32; 3]>,
+    /// For those that are optimized ahead of their first call.
+    pub(crate) room_left: BTreeMap<u32, (u32, u64)>,
+    pub(crate) gathers_code: bool,
     are_gathered: bool,
 }
 
@@ -164,6 +171,24 @@ impl Link {
         }
     }
 
+    /// The bounds of a set, if they are named, and a function. Sorted.
+    pub(crate) fn functions_between_bounds(&mut self) -> Vec<[u32; 3]> {
+        let mut all = Vec::new();
+        for (set, g) in core::mem::take(&mut self.sets.functions) {
+            let Some(prefixes) = self.prefixes_of_bounds().filter(|_| self.defines(g)) else {
+                continue;
+            };
+            let names = prefixes.map(|it| [it, &self.sets.names[set as usize]].concat());
+            if names.iter().any(|it| self.has_global(it)) {
+                let [start, end] = names.map(|it| self.global(&it, false));
+                all.push([start, end, self.aliased(g)]);
+            }
+        }
+        all.shared_sort_by_key(|&it| it);
+        all.dedup();
+        all
+    }
+
     pub(crate) fn gather_sets(&mut self) {
         self.sets.are_gathered = true;
         let (names, members) = (
@@ -171,9 +196,8 @@ impl Link {
             core::mem::take(&mut self.sets.members),
         );
         for (set, g) in core::mem::take(&mut self.sets.left_out) {
-            let (first_unused, name) = (self.syms.n(), &names[set as usize][..]);
-            let prefixes = self.prefixes_of_bounds();
-            let is_named = |it: &&[u8]| self.global(&[it, name].concat(), false) < first_unused;
+            let (name, prefixes) = (&names[set as usize][..], self.prefixes_of_bounds());
+            let is_named = |it: &&[u8]| self.has_global(&[it, name].concat());
             if prefixes.is_none_or(|it| it.iter().any(is_named)) {
                 let name = lossy(self.name(g));
                 self.fail(format!(
@@ -229,6 +253,26 @@ impl Link {
         if !self.defines(g) {
             self.define_at(g, at, false);
             self.syms[g].has_neighbours = true;
+        }
+    }
+
+    pub(crate) fn refuse_section_to(&mut self, g: u32) {
+        let name = lossy(self.name(g));
+        self.fail(format!(
+            "unsupported: \"{name}\" cannot be put into its section"
+        ));
+    }
+
+    pub(crate) fn expect_bound(&mut self, g: u32) {
+        if !self.defines(g) {
+            self.syms[g].fl = self.syms[g].fl & !G_FUNC | G_DEFINED | G_OF_OBJECT;
+            self.syms[g].has_neighbours = true;
+        }
+    }
+
+    pub(crate) fn place_expected_bound(&mut self, g: u32, at: u32) {
+        if self.syms[g].has_neighbours && self.syms[g].addr == 0 {
+            self.define_at(g, at, false);
         }
     }
 

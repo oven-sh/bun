@@ -16,6 +16,7 @@
 #define __DBL_HAS_DENORM__ 1
 #define __DBL_HAS_INFINITY__ 1
 #define __DBL_HAS_QUIET_NAN__ 1
+#define __DBL_IS_IEC_60559__ 1
 #define __DBL_MANT_DIG__ 53
 #define __DBL_MAX_10_EXP__ 308
 #define __DBL_MAX_EXP__ 1024
@@ -26,6 +27,7 @@
 #define __DBL_NORM_MAX__ 1.7976931348623157e+308
 #define __DECIMAL_DIG__ __LDBL_DECIMAL_DIG__
 #define __FINITE_MATH_ONLY__ 0
+#define __FLOAT_WORD_ORDER__ __ORDER_LITTLE_ENDIAN__
 #define __FLT_DECIMAL_DIG__ 9
 #define __FLT_DENORM_MIN__ 1.40129846e-45F
 #define __FLT_DIG__ 6
@@ -37,6 +39,7 @@
 #define __FLT16_HAS_DENORM__ 1
 #define __FLT16_HAS_INFINITY__ 1
 #define __FLT16_HAS_QUIET_NAN__ 1
+#define __FLT16_IS_IEC_60559__ 1
 #define __FLT16_MANT_DIG__ 11
 #define __FLT16_MAX_10_EXP__ 4
 #define __FLT16_MAX_EXP__ 16
@@ -45,9 +48,58 @@
 #define __FLT16_MIN_EXP__ (-13)
 #define __FLT16_MIN__ 6.103515625e-5F16
 #define __FLT16_NORM_MAX__ 6.5504e+4F16
+#define __FLT32X_DECIMAL_DIG__ 17
+#define __FLT32X_DENORM_MIN__ 4.94065645841246544176568792868221372e-324F32x
+#define __FLT32X_DIG__ 15
+#define __FLT32X_EPSILON__ 2.22044604925031308084726333618164062e-16F32x
+#define __FLT32X_HAS_DENORM__ 1
+#define __FLT32X_HAS_INFINITY__ 1
+#define __FLT32X_HAS_QUIET_NAN__ 1
+#define __FLT32X_IS_IEC_60559__ 1
+#define __FLT32X_MANT_DIG__ 53
+#define __FLT32X_MAX_10_EXP__ 308
+#define __FLT32X_MAX_EXP__ 1024
+#define __FLT32X_MAX__ 1.79769313486231570814527423731704357e+308F32x
+#define __FLT32X_MIN_10_EXP__ (-307)
+#define __FLT32X_MIN_EXP__ (-1021)
+#define __FLT32X_MIN__ 2.22507385850720138309023271733240406e-308F32x
+#define __FLT32X_NORM_MAX__ 1.79769313486231570814527423731704357e+308F32x
+#define __FLT32_DECIMAL_DIG__ 9
+#define __FLT32_DENORM_MIN__ 1.40129846432481707092372958328991613e-45F32
+#define __FLT32_DIG__ 6
+#define __FLT32_EPSILON__ 1.19209289550781250000000000000000000e-7F32
+#define __FLT32_HAS_DENORM__ 1
+#define __FLT32_HAS_INFINITY__ 1
+#define __FLT32_HAS_QUIET_NAN__ 1
+#define __FLT32_IS_IEC_60559__ 1
+#define __FLT32_MANT_DIG__ 24
+#define __FLT32_MAX_10_EXP__ 38
+#define __FLT32_MAX_EXP__ 128
+#define __FLT32_MAX__ 3.40282346638528859811704183484516925e+38F32
+#define __FLT32_MIN_10_EXP__ (-37)
+#define __FLT32_MIN_EXP__ (-125)
+#define __FLT32_MIN__ 1.17549435082228750796873653722224568e-38F32
+#define __FLT32_NORM_MAX__ 3.40282346638528859811704183484516925e+38F32
+#define __FLT64_DECIMAL_DIG__ 17
+#define __FLT64_DENORM_MIN__ 4.94065645841246544176568792868221372e-324F64
+#define __FLT64_DIG__ 15
+#define __FLT64_EPSILON__ 2.22044604925031308084726333618164062e-16F64
+#define __FLT64_HAS_DENORM__ 1
+#define __FLT64_HAS_INFINITY__ 1
+#define __FLT64_HAS_QUIET_NAN__ 1
+#define __FLT64_IS_IEC_60559__ 1
+#define __FLT64_MANT_DIG__ 53
+#define __FLT64_MAX_10_EXP__ 308
+#define __FLT64_MAX_EXP__ 1024
+#define __FLT64_MAX__ 1.79769313486231570814527423731704357e+308F64
+#define __FLT64_MIN_10_EXP__ (-307)
+#define __FLT64_MIN_EXP__ (-1021)
+#define __FLT64_MIN__ 2.22507385850720138309023271733240406e-308F64
+#define __FLT64_NORM_MAX__ 1.79769313486231570814527423731704357e+308F64
 #define __FLT_HAS_DENORM__ 1
 #define __FLT_HAS_INFINITY__ 1
 #define __FLT_HAS_QUIET_NAN__ 1
+#define __FLT_IS_IEC_60559__ 1
 #define __FLT_MANT_DIG__ 24
 #define __FLT_MAX_10_EXP__ 38
 #define __FLT_MAX_EXP__ 128
@@ -68,14 +120,23 @@
 #define __GCC_ATOMIC_SHORT_LOCK_FREE 2
 #define __GCC_ATOMIC_TEST_AND_SET_TRUEVAL 1
 #define __GCC_ATOMIC_WCHAR_T_LOCK_FREE 2
+#define __GCC_ASM_FLAG_OUTPUTS__ 1
+#define __GCC_CONSTRUCTIVE_SIZE 64
 #define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_1 1
 #define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_2 1
 #define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_4 1
 #define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_8 1
+#define __GCC_IEC_559 2
+#define __GCC_IEC_559_COMPLEX 2
 #define __GNUC_MINOR__ 2
-#define __GNUC_PATCHLEVEL__ 1
-#define __GNUC__ 4
-#define __GXX_ABI_VERSION 1002
+#define __GNUC_PATCHLEVEL__ 0
+#define __GNUC__ 12
+#define __GNUC_EXECUTION_CHARSET_NAME "UTF-8"
+#define __GXX_ABI_VERSION 1017
+#define __HAVE_SPECULATION_SAFE_VALUE 1
+#define __INT16_C(c) c
+#define __INT32_C(c) c
+#define __INT8_C(c) c
 #define __INT16_MAX__ 32767
 #define __INT16_TYPE__ short
 #define __INT32_MAX__ 2147483647
@@ -89,16 +150,19 @@
 #define __LDBL_HAS_DENORM__ 1
 #define __LDBL_HAS_INFINITY__ 1
 #define __LDBL_HAS_QUIET_NAN__ 1
+#define __LDBL_IS_IEC_60559__ 1
 #define __LITTLE_ENDIAN__ 1
 #define __LLONG_WIDTH__ 64
 #define __LONG_LONG_MAX__ 9223372036854775807LL
 #define __LONG_LONG_WIDTH__ 64
+#define __OPTIMIZE__ 1
 #define __ORDER_BIG_ENDIAN__ 4321
 #define __ORDER_LITTLE_ENDIAN__ 1234
 #define __ORDER_PDP_ENDIAN__ 3412
 #define __PIC__ 2
 #define __pic__ 2
 #define __POINTER_WIDTH__ 64
+#define __PRAGMA_REDEFINE_EXTNAME 1
 #define __PTRDIFF_WIDTH__ 64
 #define __SCHAR_MAX__ 127
 #define __SCHAR_WIDTH__ 8
@@ -126,17 +190,21 @@
 #define __STDC_UTF_32__ 1
 #define __STDC_VERSION__ 201710L
 #define __STDC__ 1
+#define __UINT16_C(c) c
 #define __UINT16_MAX__ 65535
 #define __UINT16_TYPE__ unsigned short
+#define __UINT32_C(c) c##U
 #define __UINT32_C_SUFFIX__ U
 #define __UINT32_MAX__ 4294967295U
 #define __UINT32_TYPE__ unsigned int
+#define __UINT8_C(c) c
 #define __UINT8_MAX__ 255
 #define __UINT8_TYPE__ unsigned char
 #define __UINTMAX_WIDTH__ 64
 #define __UINTPTR_WIDTH__ 64
-#define __VERSION__ "4.2.1 compatible"
+#define __VERSION__ "12.2.0 compatible"
 #define __FLT_EVAL_METHOD__ 0
+#define __FLT_EVAL_METHOD_TS_18661_3__ 0
 #define __DATE__ "Jan  1 2000"
 #define __TIME__ "00:00:00"
 #define __TIMESTAMP__ "Sat Jan  1 00:00:00 2000"
@@ -182,6 +250,9 @@
 #define __UINT_LEAST64_TYPE__ __UINT64_TYPE__
 #ifndef _WIN32
 #define _LP64 1
+#define __GCC_HAVE_DWARF2_CFI_ASM 1
+#define __GNUC_WIDE_EXECUTION_CHARSET_NAME "UTF-32LE"
+#define __INTMAX_C(c) c##L
 #define __INTMAX_C_SUFFIX__ L
 #define __INTMAX_MAX__ 9223372036854775807L
 #define __INTMAX_TYPE__ long int
@@ -197,6 +268,7 @@
 #define __SIZEOF_WINT_T__ 4
 #define __SIZE_MAX__ 18446744073709551615UL
 #define __SIZE_TYPE__ long unsigned int
+#define __UINTMAX_C(c) c##UL
 #define __UINTMAX_C_SUFFIX__ UL
 #define __UINTMAX_MAX__ 18446744073709551615UL
 #define __UINTMAX_TYPE__ long unsigned int
@@ -229,6 +301,7 @@
 #define _ISO_VOLATILE 1
 #define _M_ARM64 1
 #endif
+#define __INTMAX_C(c) c##LL
 #define __INTMAX_C_SUFFIX__ LL
 #define __INTMAX_MAX__ 9223372036854775807LL
 #define __INTMAX_TYPE__ long long int
@@ -243,6 +316,7 @@
 #define __SIZEOF_WINT_T__ 2
 #define __SIZE_MAX__ 18446744073709551615ULL
 #define __SIZE_TYPE__ long long unsigned int
+#define __UINTMAX_C(c) c##ULL
 #define __UINTMAX_C_SUFFIX__ ULL
 #define __UINTMAX_MAX__ 18446744073709551615ULL
 #define __UINTMAX_TYPE__ long long unsigned int
@@ -283,7 +357,11 @@
 #define _stdcall
 #endif
 #ifdef __x86_64__
+#define __ATOMIC_HLE_ACQUIRE 65536
+#define __ATOMIC_HLE_RELEASE 131072
 #define __FXSR__ 1
+#define __GCC_DESTRUCTIVE_SIZE 64
+#define __MMX_WITH_SSE__ 1
 #define __MMX__ 1
 #define __REGISTER_PREFIX__
 #define __SSE2_MATH__ 1
@@ -292,6 +370,9 @@
 #define __SSE__ 1
 #define __amd64 1
 #define __amd64__ 1
+#define __code_model_small__ 1
+#define __k8 1
+#define __k8__ 1
 #define __x86_64 1
 #else
 #define __AARCH64EL__ 1
@@ -318,6 +399,7 @@
 #define __ARM_PCS_AAPCS64 1
 #define __ARM_SIZEOF_MINIMAL_ENUM 4
 #define __ARM_SIZEOF_WCHAR_T 4
+#define __GCC_DESTRUCTIVE_SIZE 256
 #define __GCC_HAVE_SYNC_COMPARE_AND_SWAP_16 1
 #define __builtin_arm_rsr64(name) ({ __UINT64_TYPE__ __v; __asm__ volatile("mrs %0," name : "=r"(__v)); __v; })
 #define __builtin_arm_rsr(name) ((unsigned)__builtin_arm_rsr64(name))
@@ -327,10 +409,37 @@
 #define __builtin_arm_wsrp(name, v) __builtin_arm_wsr64(name, v)
 #endif
 #ifdef __linux__
+#define __FLT128_DECIMAL_DIG__ 36
+#define __FLT128_DENORM_MIN__ 6.47517511943802511092443895822764655e-4966F128
+#define __FLT128_DIG__ 33
+#define __FLT128_EPSILON__ 1.92592994438723585305597794258492732e-34F128
+#define __FLT128_HAS_DENORM__ 1
+#define __FLT128_HAS_INFINITY__ 1
+#define __FLT128_HAS_QUIET_NAN__ 1
+#define __FLT128_IS_IEC_60559__ 1
+#define __FLT128_MANT_DIG__ 113
+#define __FLT128_MAX_10_EXP__ 4932
+#define __FLT128_MAX_EXP__ 16384
+#define __FLT128_MAX__ 1.18973149535723176508575932662800702e+4932F128
+#define __FLT128_MIN_10_EXP__ (-4931)
+#define __FLT128_MIN_EXP__ (-16381)
+#define __FLT128_MIN__ 3.36210314311209350626267781732175260e-4932F128
+#define __FLT128_NORM_MAX__ 1.18973149535723176508575932662800702e+4932F128
+#ifdef __x86_64__
+#define __SIZEOF_FLOAT128__ 16
+#define __SIZEOF_FLOAT80__ 16
+#endif
 #define __ELF__ 1
+#define __STDC_IEC_559__ 1
+#define __STDC_IEC_559_COMPLEX__ 1
+#define __STDC_IEC_60559_BFP__ 201404L
+#define __STDC_IEC_60559_COMPLEX__ 201404L
+#define __STDC_ISO_10646__ 201706L
+#define __INT64_C(c) c##L
 #define __INT64_C_SUFFIX__ L
 #define __INT64_MAX__ 9223372036854775807L
 #define __INT64_TYPE__ long int
+#define __UINT64_C(c) c##UL
 #define __UINT64_C_SUFFIX__ UL
 #define __UINT64_MAX__ 18446744073709551615UL
 #define __UINT64_TYPE__ long unsigned int
@@ -345,13 +454,17 @@
 #define __pie__ 2
 #define __unix 1
 #define __unix__ 1
+#ifndef __STRICT_ANSI__
 #define linux 1
 #define unix 1
+#endif
 #else
 #define __STDC_NO_THREADS__ 1
+#define __INT64_C(c) c##LL
 #define __INT64_C_SUFFIX__ LL
 #define __INT64_MAX__ 9223372036854775807LL
 #define __INT64_TYPE__ long long int
+#define __UINT64_C(c) c##ULL
 #define __UINT64_C_SUFFIX__ ULL
 #define __UINT64_MAX__ 18446744073709551615ULL
 #define __UINT64_TYPE__ long long unsigned int
@@ -370,6 +483,22 @@
 #define __WINT_TYPE__ int
 #endif
 #if defined __x86_64__ && !defined _WIN32
+#define __FLT64X_DECIMAL_DIG__ 21
+#define __FLT64X_DENORM_MIN__ 3.64519953188247460252840593361941982e-4951F64x
+#define __FLT64X_DIG__ 18
+#define __FLT64X_EPSILON__ 1.08420217248550443400745280086994171e-19F64x
+#define __FLT64X_HAS_DENORM__ 1
+#define __FLT64X_HAS_INFINITY__ 1
+#define __FLT64X_HAS_QUIET_NAN__ 1
+#define __FLT64X_IS_IEC_60559__ 1
+#define __FLT64X_MANT_DIG__ 64
+#define __FLT64X_MAX_10_EXP__ 4932
+#define __FLT64X_MAX_EXP__ 16384
+#define __FLT64X_MAX__ 1.18973149535723176502126385303097021e+4932F64x
+#define __FLT64X_MIN_10_EXP__ (-4931)
+#define __FLT64X_MIN_EXP__ (-16381)
+#define __FLT64X_MIN__ 3.36210314311209350626267781732175260e-4932F64x
+#define __FLT64X_NORM_MAX__ 1.18973149535723176502126385303097021e+4932F64x
 #define __LDBL_DECIMAL_DIG__ 21
 #define __LDBL_DENORM_MIN__ 3.64519953188247460253e-4951L
 #define __LDBL_DIG__ 18
@@ -384,6 +513,22 @@
 #define __LDBL_NORM_MAX__ 1.18973149535723176502e+4932L
 #define __SIZEOF_LONG_DOUBLE__ 16
 #elif defined __linux__
+#define __FLT64X_DECIMAL_DIG__ 36
+#define __FLT64X_DENORM_MIN__ 6.47517511943802511092443895822764655e-4966F64x
+#define __FLT64X_DIG__ 33
+#define __FLT64X_EPSILON__ 1.92592994438723585305597794258492732e-34F64x
+#define __FLT64X_HAS_DENORM__ 1
+#define __FLT64X_HAS_INFINITY__ 1
+#define __FLT64X_HAS_QUIET_NAN__ 1
+#define __FLT64X_IS_IEC_60559__ 1
+#define __FLT64X_MANT_DIG__ 113
+#define __FLT64X_MAX_10_EXP__ 4932
+#define __FLT64X_MAX_EXP__ 16384
+#define __FLT64X_MAX__ 1.18973149535723176508575932662800702e+4932F64x
+#define __FLT64X_MIN_10_EXP__ (-4931)
+#define __FLT64X_MIN_EXP__ (-16381)
+#define __FLT64X_MIN__ 3.36210314311209350626267781732175260e-4932F64x
+#define __FLT64X_NORM_MAX__ 1.18973149535723176508575932662800702e+4932F64x
 #define __LDBL_DECIMAL_DIG__ 36
 #define __LDBL_DENORM_MIN__ 6.47517511943802511092443895822764655e-4966L
 #define __LDBL_DIG__ 33
@@ -456,10 +601,27 @@ typedef __builtin_va_list __builtin_sysv_va_list;
 #endif
 typedef __int128 __int128_t;
 typedef unsigned __int128 __uint128_t;
-typedef float _Float32;
-typedef double _Float64, _Float32x;
+typedef float _Float32 __attribute__((__mode__(f32)));
+typedef float _Float64 __attribute__((__mode__(f64)));
+typedef float _Float32x __attribute__((__mode__(f32x)));
 #if __LDBL_MANT_DIG__ > 53
-typedef long double _Float64x;
+typedef float _Float64x __attribute__((__mode__(f64x)));
+#endif
+#ifdef __linux__
+typedef float _Float128 __attribute__((__mode__(f128)));
+#endif
+#ifdef __SIZEOF_FLOAT128__
+typedef _Float128 __float128;
+#endif
+#ifdef __SIZEOF_FLOAT80__
+typedef long double __float80;
+#endif
+#if defined __aarch64__ && defined __linux__
+typedef float __Float32x4_t __attribute__((__vector_size__(16)));
+typedef double __Float64x2_t __attribute__((__vector_size__(16)));
+typedef struct __SVBool_t __SVBool_t;
+typedef struct __SVFloat32_t __SVFloat32_t;
+typedef struct __SVFloat64_t __SVFloat64_t;
 #endif
 typedef float _Float16 __attribute__((__mode__(HF)));
 typedef float __bf16 __attribute__((__mode__(BF)));

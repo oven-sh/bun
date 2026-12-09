@@ -116,7 +116,23 @@ static u64 names_from_assembly(void) {
   pair[1] = 3, second++, ahead[1] = 5, behind[0] = 6;
   return pair[1] * 100000 + ahead[1] * 10000 + ((u64)small < 100) * 1000 + (u64)size * 100 + (u64)late * 10 + (u64)with_number + !*(volatile int *)label;
 }
+
+#define IN_CODE NOINLINE __attribute__((section("code")))
+extern char __start_code[], __stop_code[];
+static u64 is_in_code(void *at) { return (char *)at >= __start_code && (char *)at < __stop_code; }
+NOINLINE static u64 from_where(void) { return is_in_code(__builtin_return_address(0)); }
+IN_CODE __attribute__((weak)) u64 inside(void) { return from_where() * (b.function == two) * 3; }
+NOINLINE u64 outside(void) { return from_where() * 5; }
+IN_CODE static u64 inside_too(void);
+void nowhere(void);
+static int seven(void) { return 7; }
+static u64 inside_too(void) { return inside() * 7; }
+IN_CODE static void is_not_used(void) { nowhere(); }
+IN_CODE u64 links_when_optimized(void) { if (seven() != 7) nowhere(); return is_in_code(links_when_optimized) * (from_where() + 1) / 2; }
+IN_CODE __attribute__((optimize("O0"))) static u64 as_written(void) { return from_where() * links_when_optimized(); }
+static u64 functions(void) { return inside_too() * as_written() * 1000 + is_in_code(inside) * 100 + is_in_code(inside_too) * 10 + is_in_code(outside) + outside(); }
 #else
+static u64 functions(void) { return 21110; }
 static u64 names_from_assembly(void) { return 461482; }
 static u64 finds_variables(void) { return 51; }
 static u64 asks_loader(void) { return 0x22222210; }
@@ -128,5 +144,5 @@ int main(void) {
   printf("%llu %llu %d\n", walks(), counts(), between);
   REPEAT(walks); REPEAT(writes_by_bound); REPEAT(writes_by_name); REPEAT(is_wiped);
   printf("%llu\n", finds_variables());
-  REPEAT(asks_loader); REPEAT(versions); REPEAT(from_assembly); REPEAT(names_from_assembly);
+  REPEAT(asks_loader); REPEAT(versions); REPEAT(from_assembly); REPEAT(names_from_assembly); REPEAT(functions);
 }

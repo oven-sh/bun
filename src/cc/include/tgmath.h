@@ -1,10 +1,25 @@
-#ifndef _TGMATH_H
-#define _TGMATH_H
 #include <complex.h>
 #include <math.h>
+#if __GLIBC__ == 2 && __GLIBC_MINOR__ >= 28
+/* For older ones its macros repeat their arguments many times. */
+#pragma push_macro("__GNUC__")
+#undef __GNUC__
+#define __GNUC__ 13
+#include_next <tgmath.h>
+#pragma pop_macro("__GNUC__")
+#elif !defined _TGMATH_H
+#define _TGMATH_H
 
 /* An integer counts as a double. */
-#define __bun_cc_like(x) _Generic((x), float: 0.f, long double: 0.L, _Complex float: 0.fi, _Complex double: 0.i, _Complex long double: 0.Li, default: 0.)
+#define __bun_cc_both(suffix, like) __typeof__(0.##suffix): 0.##like, __typeof__(0.##suffix##i): 0.##like##i,
+#ifdef __linux__
+#define __bun_cc_wider __bun_cc_both(f64x, L) __bun_cc_both(f128, L)
+#elif __LDBL_MANT_DIG__ > 53
+#define __bun_cc_wider __bun_cc_both(f64x, L)
+#else
+#define __bun_cc_wider
+#endif
+#define __bun_cc_like(x) _Generic((x), __bun_cc_both(f, f) __bun_cc_both(, ) __bun_cc_both(L, L) __bun_cc_both(f32, f) __bun_cc_both(f64, ) __bun_cc_both(f32x, ) __bun_cc_wider default: 0.)
 #define __bun_cc_real(x, F) _Generic(x, float: F##f, long double: F##l, double: F)
 #define __bun_cc_complex(x, C) _Generic(x + 0.fi, _Complex float: C##f, _Complex long double: C##l, _Complex double: C)
 #ifdef _WIN32

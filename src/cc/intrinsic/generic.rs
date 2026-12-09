@@ -4,7 +4,7 @@
 //! Arguments: `v` a value, `c` converted to `T`, `u` not evaluated, `t` a type, `p` a pointer to `T`, and a dot for any number that do not matter.
 //! A name lacks `__builtin_` unless it begins with underscores. `@` is the word, with backticks for blanks, and `$` the suffix of the functions of <math.h> for `T`.
 //!
-//! Marks: `B`, `H`, `W`, `X` and `O` a scalar of 8 to 128 bits, `Q` `__int128`, `F` floating point, `J` `__bf16`, `U` unsigned, `P` a pointer, `V` a vector, `I` of integers,
+//! Marks: `B`, `H`, `W`, `X` and `O` a scalar of 8 to 128 bits, `Q` `__int128`, `F` floating point, `J` `__bf16`, `K` `__float128`, `U` unsigned, `P` a pointer, `V` a vector, `I` of integers,
 //! `R` neither an integer nor a pointer, `S` no integer has the size, `M` the alignment is less than the size, `G` larger for being atomic,
 //! `C` a constant, `Y` two arguments, `A` ARM64, `N` Windows, `E` the processor reads 128 bits at once.
 use super::*;
@@ -87,7 +87,7 @@ impl Tu {
             self.g.options.target,
         );
         let is_word = self.is_int(subject) || t.kind == KPTR;
-        let is_float = self.is_float(subject) || t.kind == KHALF;
+        let is_float = self.is_float(subject) || t.kind == KSOFT;
         let has_integer = matches!(t.size, 1 | 2 | 4 | 8 | 16) && t.kind != KVOID;
         let has_integers = t.kind == KVECTOR && self.is_int(t.base);
         let is_constant = args.first().is_some_and(|it| self.is_const(it.n));
@@ -99,6 +99,7 @@ impl Tu {
         let holds = |mark: u8| match mark {
             b'F' => is_float,
             b'J' => t.base == T_BRAIN,
+            b'K' => is_float && t.mt == V128,
             b'U' => is_word && t.fl & TF_UNSIGNED != 0,
             b'P' => t.kind == KPTR,
             b'V' => t.kind == KVECTOR,
@@ -147,6 +148,7 @@ impl Tu {
         let suffix: &[u8] = match t.kind {
             KDOUBLE => b"",
             KLDOUBLE => b"l",
+            KSOFT if t.mt == V128 => b"f128",
             _ => b"f",
         };
         let text = [
@@ -164,8 +166,7 @@ impl Tu {
         }
         for (e, name) in args.iter().zip(NAMES.chunks(1)) {
             let name = self.intern_str(name);
-            let s = self.declare(name, SY_VALUE, e.ty, e.n);
-            self.syms[s].val = (e.k as i64) << 32 | e.aux as i64;
+            self.declare_value(name, *e);
         }
         self.builtins_being_read += 1;
         let e = self.next().and_then(|()| self.expr());
@@ -180,12 +181,17 @@ impl Tu {
         })
     }
 
+    pub(crate) fn declare_value(&mut self, name: u32, e: Ex) {
+        let s = self.declare(name, SY_VALUE, e.ty, e.n);
+        let fl = if e.k == E_MEM { e.fl & !X_BITFIELD } else { 0 };
+        self.syms[s].val = (fl as i64) << 40 | (e.k as i64) << 32 | e.aux as i64;
+    }
+
     pub(crate) fn value_named(s: &Sym) -> Ex {
-        let k = [E_RV, E_MEM, E_VAR, E_COND, E_PAIR][(s.val >> 32) as usize];
         Ex {
-            k,
+            k: [E_RV, E_MEM, E_VAR, E_COND, E_PAIR][(s.val >> 32 & 7) as usize],
             aux: s.val as u32,
-            fl: if k == E_MEM { X_TEMP } else { 0 },
+            fl: (s.val >> 40) as u8,
             ..rvx(s.v, s.ty)
         }
     }

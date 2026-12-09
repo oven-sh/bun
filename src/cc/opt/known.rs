@@ -222,7 +222,7 @@ pub(super) fn known_of_result(d: &Inst, from: u8, x: Known, y: Known) -> Known {
             }
         }
         BSWAP if d.x == U16 => Known::between(0, 65535),
-        CMP => Known::between(0, 1),
+        IS_KNOWN | CMP => Known::between(0, 1),
         EXT => known_of_type(d.x),
         SEXT => x,
         ZEXT => {

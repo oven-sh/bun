@@ -262,7 +262,7 @@ impl Facts {
             return (v, noted);
         } else if d.ty <= I64 && noted.lo == noted.hi {
             return (f.int(d.ty, noted.lo), noted);
-        } else if depth == 0 || !d.floats() || !(ADD..=SELECT).contains(&d.op) {
+        } else if depth == 0 || !d.floats() || !(ADD..=SELECT).contains(&d.op) || d.op == IS_KNOWN {
             return (v, noted);
         }
         let (a, x) = self.apply_below(f, d.a, depth - 1);

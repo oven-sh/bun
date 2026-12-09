@@ -36,8 +36,26 @@ static long in_loop(void) {
   for (int i = 0; i < 300000; i++) sum += step * four();
   return sum;
 }
+#define COUNTS(call) { static char small = 1; int below = n ? call(n - 1) : 0; static long long large = 1000; return below + small++ + large++; }
+static inline __attribute__((always_inline)) int itself(int n) COUNTS(itself)
+static inline int asks(int n) { n += __builtin_constant_p(n) * never; COUNTS(asks) }
+int by_another(int);
+static inline __attribute__((always_inline)) int other(int n) { return by_another(n); }
+int by_another(int n) COUNTS(other)
+static int while_it_is_read(void) {
+  int (*volatile all[])(int) = {itself, asks, by_another}, sum = 0;
+  for (int i = 0; i < 30; i++) sum += all[i % 3](i % 4);
+  return sum;
+}
+static int label(void) __asm__("of_static");
+#ifdef __ELF__
+__asm__(".pushsection .text\nof_static: ret\n.popsection");
+#else
+static int label(void) { return 0; }
+#endif
 
 int main(void) {
   REPEAT(without_prototypes); REPEAT(constants); REPEAT(packed);
-  printf("%ld\n", in_loop());
+  printf("%ld %d\n", in_loop(), while_it_is_read());
+  label();
 }

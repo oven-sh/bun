@@ -147,7 +147,7 @@ pub(crate) const KW0: u8 = 72;
 keywords! { KW0;
     K_VOID "void", K_CHAR "char", K_SHORT "short", K_INT "int", K_LONG "long", K_FLOAT "float", K_DOUBLE "double", K_SIGNED "signed", K_UNSIGNED "unsigned",
     K_BOOL "_Bool", K_INT128 "__int128", K_COMPLEX "_Complex", K_STRUCT "struct", K_UNION "union", K_ENUM "enum", K_TYPEOF "typeof", K_TYPEOF_UNQUAL "typeof_unqual", K_AUTOTYPE "__auto_type",
-    K_VALIST "__builtin_va_list", K_FLOAT128 "__float128",
+    K_VALIST "__builtin_va_list",
     K_CONST "const", K_VOLATILE "volatile", K_RESTRICT "restrict", K_ATOMIC "_Atomic", K_ATTRIBUTE "__attribute__", K_ALIGNAS "_Alignas",
     K_TYPEDEF "typedef", K_EXTERN "extern", K_STATIC "static", K_REGISTER "register", K_AUTO "auto", K_CONSTEXPR "_Constexpr", K_THREAD "_Thread_local", K_INLINE "inline", K_NORETURN "_Noreturn",
     K_EXTENSION "__extension__",

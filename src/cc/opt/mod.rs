@@ -519,6 +519,11 @@ fn improve<'a>(
     if optional!(f, world, "recursion", tails::save_recursion(f, &c, world)) {
         c = simplify(f, c, world, Early);
     }
+    let may_be_inlined = f.can_be_inlined(&c);
+    if pass!(f, world, "unknown", f.say_what_is_unknown(may_be_inlined)) {
+        c = simplify(f, c, world, Early);
+        c = split_slots(f, c, world, Early);
+    }
     if optional!(f, world, "calls", calls::simplify_calls(f, &c, world, true)) || c.order.len() > 2
     {
         c = simplify(f, c, world, Straightens);
@@ -555,6 +560,12 @@ struct Tools {
 fn finish(mut f: Func, world: &World<'_>, tools: &mut Tools) -> Option<Output> {
     let (f, Tools { encoder, patterns }) = (&mut f, tools);
     let mut c = Cfg::of(f);
+    if pass!(f, world, "unknown", f.say_what_is_unknown(false)) {
+        c = simplify(f, c, world, Phase::Straightens);
+        c = split_slots(f, c, world, Phase::Straightens);
+        c = save_loads(f, c, world);
+        c = save_stores(f, c, world);
+    }
     cfg::find_cold_blocks(f, &c);
     let mut has_lanes = false;
     for round in 0..4 {

@@ -91,12 +91,16 @@ impl Index {
     }
 }
 
-/// The first one.
-fn name_with_word(table: &'static [u8], word: &[u8]) -> Option<&'static [u8]> {
-    b" \n/".iter().find_map(|&end| {
-        let ahead = &table[..bun_highway::memmem(table, &[b":", word, &[end]].concat())?];
-        Some(parts_of_entry(&ahead[bun_highway::last_index_of_char(ahead, b' ')? + 1..]).1)
-    })
+fn names_with_word(table: &'static [u8], word: &[u8]) -> Vec<&'static [u8]> {
+    let (wanted, mut from, mut all) = ([b":", word].concat(), 0, Vec::new());
+    while let Some(at) = bun_highway::memmem(&table[from..], &wanted) {
+        let blank = bun_highway::last_index_of_char(&table[..from + at], b' ');
+        from += at + wanted.len();
+        if let (Some(blank), b' ' | b'\n' | b'/') = (blank, table[from]) {
+            all.push(parts_of_entry(&table[blank + 1..]).1);
+        }
+    }
+    all
 }
 
 /// What a row comes to for one name.

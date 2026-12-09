@@ -6,7 +6,7 @@ use crate::target::Convention;
 use crate::types::*;
 use crate::util::*;
 use crate::{asm, builtin, decl, features, init, sroa, stmt, vector};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const SY_TYPEDEF: u8 = 1;
 pub(crate) const SY_ENUM: u8 = 2;
@@ -27,6 +27,8 @@ pub(crate) const SF_WEAK: u8 = 16;
 pub(crate) const SF_SAW_EXTERN: u8 = 32;
 pub(crate) const SF_NOINLINE: u8 = 64;
 pub(crate) const SF_INLINE_ONLY: u8 = 128;
+/// Of a variable.
+pub(crate) const SF_HAS_STORAGE: u8 = 128;
 
 #[derive(Copy, Clone)]
 pub(crate) struct Sym {
@@ -175,6 +177,13 @@ pub(crate) struct Tu {
     pub(crate) named: UVec<u32>,
     pub(crate) named_base: u32,
     pub(crate) user_labels: UVec<u32>,
+    /// By the body and the types of what `...` stands for: the symbol and its type.
+    pub(crate) copies_for_packs: BTreeMap<(u32, Vec<Ty>), (u32, Ty)>,
+    /// Of the linker, among those that no other unit has named yet.
+    pub(crate) first_symbol: u32,
+    pub(crate) meant_by_labels: BTreeSet<u32>,
+    /// By the symbol of the external one.
+    pub(crate) inline_definitions: BTreeMap<u32, u32>,
     /// What `cp` is at those of which one begins the arguments of a call with `musttail`.
     pub(crate) last_parentheses: Vec<u32>,
     pub(crate) asm: asm::State,
@@ -205,6 +214,8 @@ impl Tu {
             convention: g.options.target.convention(),
             pack: g.options.pack,
             features: features::State::new(g.options.features),
+            first_symbol: g.link.syms.n(),
+            meant_by_labels: BTreeSet::new(),
             g,
             p: 0,
             cp: 0,
@@ -300,6 +311,8 @@ impl Tu {
             named: UVec::new(32),
             named_base: 0,
             user_labels: UVec::new(8),
+            copies_for_packs: BTreeMap::new(),
+            inline_definitions: BTreeMap::new(),
             last_parentheses: Vec::new(),
             asm: asm::State::default(),
             vectors: vector::State::default(),
@@ -414,6 +427,12 @@ impl Tu {
             let id = next(&mut tu);
             tu.idents[id].special = SOFT;
             tu.declare(id, SY_TYPEDEF, T_VOID, a.1 as u32);
+        }
+        for (word, is_name) in tu.g.options.words_that_may_be_names() {
+            if is_name {
+                let id = tu.intern_str(word);
+                tu.idents[id].set_kind(IDENT);
+            }
         }
         tu.init_types();
         tu

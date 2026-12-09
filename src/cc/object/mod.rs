@@ -203,6 +203,7 @@ pub(crate) fn kind_of(bytes: &[u8]) -> FileKind {
             FileKind::SharedLibrary
         }
         _ if bytes.starts_with(archive::MAGIC) => FileKind::Archive,
+        _ if bytes.starts_with(archive::MAGIC_OF_THIN) => FileKind::Archive,
         _ => FileKind::Text,
     }
 }
@@ -325,7 +326,11 @@ impl Link {
     }
 
     fn open_archive(&mut self, path: &[u8], bytes: Vec<u8>) -> Option<Archive> {
-        let archive = Archive::open(path, bytes, self.target);
+        let archive = Archive::open(path, bytes, self.target, &mut |member| {
+            let bytes = self.read_file(member)?;
+            (self.objects.files).push((member.to_vec(), crate::link::hash(&bytes)));
+            Some(bytes)
+        });
         archive.map_err(|it| self.explain(path, it)).ok()
     }
 
@@ -378,7 +383,15 @@ impl Link {
             self.alias(g, to);
             return true;
         }
-        (!self.may_be_null(g) && self.take_member(g, |it| &mut it.last_resort)) || has_more
+        if self.may_be_null(g) || self.take_member(g, |it| &mut it.last_resort) {
+            return !self.may_be_null(g);
+        }
+        let inline = self.inline_definitions.iter().find(|it| it[0] == g);
+        match inline.filter(|it| self.knows_what_is_missing() && self.defines(it[1])) {
+            Some(&[_, to]) => self.alias(g, to),
+            None => return has_more,
+        }
+        true
     }
 
     /// `__imp_f` holds the address of `f`. The others are copies of what does not change once the process has started.
@@ -655,7 +668,7 @@ impl Link {
         for &(symbol, g) in object.known_as {
             let is_code = matches!(object.symbols[symbol].place, Place::In { section, .. }
                 if object.sections[section].contents == Contents::Code);
-            self.define_as(g, resolved[symbol], is_code);
+            self.define_as(self.aliased(g), resolved[symbol], is_code);
         }
         let starts = &mut self.objects.starts_of_code;
         starts[first_start..].sort_numbers();

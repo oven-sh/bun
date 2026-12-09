@@ -221,7 +221,7 @@ impl Tu {
 
     pub(crate) fn vector_of(&mut self, base: Ty, len: i64, needs_avx: bool) -> Res<Ty> {
         let b = *self.t(base);
-        if !matches!(b.kind, KCHAR..=KLDOUBLE | KHALF) || b.size < 0 {
+        if !matches!(b.kind, KCHAR..=KLDOUBLE | KSOFT) || b.size < 0 {
             return self.err("bad type of vector elements");
         } else if len < 1 || len * b.size > MOST_BYTES {
             return self.err("bad size of a vector");
@@ -229,7 +229,7 @@ impl Tu {
         let size = (len as u64).next_power_of_two() as u32 * b.size as u32;
         let mt = match size {
             ..=4 => UNSIGNED[size.ilog2() as usize],
-            _ if b.mt == F80 => AGG,
+            _ if b.mt >= F80 => AGG,
             _ if size <= self.widest_register() || (needs_avx && size <= 64) => in_register(size),
             _ => AGG,
         };
@@ -566,20 +566,25 @@ impl Tu {
         let (e, to) = (self.rv(e)?, to & !3);
         let e = self.rounded(e)?;
         let (from, t) = (*self.t(e.ty), *self.t(to));
-        if (from.kind <= KLDOUBLE || from.kind == KHALF)
+        if (from.kind <= KLDOUBLE || from.kind == KSOFT)
             && from.size != t.size
             && from.kind != KVOID
             && t.fl & TF_SPREADS != 0
         {
             return self.vector_full_of(to, e);
         }
-        let is_bits = |it: &Type| matches!(it.kind, KBOOL..=KLDOUBLE | KPTR | KVECTOR | KHALF);
+        let is_bits = |it: &Type| matches!(it.kind, KBOOL..=KLDOUBLE | KPTR | KVECTOR | KSOFT);
         if from.size != t.size || !is_bits(&from) || !is_bits(&t) {
             return self.err("bad conversion from or to a vector");
         }
         if e.k == E_PAIR {
             let n = self.registers().join(e.n, e.aux, 8);
-            return Ok(rvx(n, to));
+            if t.mt != AGG {
+                return Ok(rvx(n, to));
+            }
+            let room = self.address_of_temp(to);
+            let s = self.store(V128, room, n, false);
+            return Ok(temporary(self.comma(s, room), to));
         } else if self.is_wide(to) {
             let v = self.keep_vector(e);
             let (low, high) = (self.part_of(v, I64, 0), self.part_of(v, I64, 1));

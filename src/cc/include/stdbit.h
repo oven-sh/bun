@@ -7,7 +7,7 @@
 #define __STDC_ENDIAN_NATIVE__ __BYTE_ORDER__
 
 #define __bun_cc_for_type(R, name, suffix, T) \
-    static inline R stdc_##name##_##suffix(T __v) { return __builtin_stdc_##name(__v); }
+    static __inline__ R stdc_##name##_##suffix(T __v) { return __builtin_stdc_##name(__v); }
 #define __bun_cc_for_suffix(s, T)                                                                                                                                       \
     __bun_cc_for_type(unsigned, leading_zeros, s, T) __bun_cc_for_type(unsigned, leading_ones, s, T) __bun_cc_for_type(unsigned, trailing_zeros, s, T)                  \
         __bun_cc_for_type(unsigned, trailing_ones, s, T) __bun_cc_for_type(unsigned, first_leading_zero, s, T) __bun_cc_for_type(unsigned, first_leading_one, s, T)     \

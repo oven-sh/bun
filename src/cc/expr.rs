@@ -33,6 +33,8 @@ pub(crate) const X_TWICE: u8 = 16;
 pub(crate) const X_MADE_HERE: u8 = 8;
 pub(crate) const X_NO_LVALUE: u8 = 16;
 pub(crate) const X_STRING: u8 = 32;
+/// Of a function whose name has begun with `__builtin_`.
+pub(crate) const X_BUILT_IN: u8 = 32;
 pub(crate) const X_BITFIELD: u8 = 64;
 const X_FOLDED: u8 = 128;
 
@@ -450,11 +452,17 @@ impl Tu {
         self.f.flags & FN_STRICT != 0 && !self.is_outside_of_code()
     }
     /// Where a constant is called for, numbers are rounded as at the start of the program.
-    pub(crate) fn without_strictness<T>(&mut self, read: impl FnOnce(&mut Tu) -> T) -> T {
+    fn without_strictness<T>(&mut self, read: impl FnOnce(&mut Tu) -> T) -> T {
         let strict = self.f.flags & FN_STRICT;
         self.f.flags &= !FN_STRICT;
-        let it = read(self);
+        let it = self.wanting_constant(read);
         self.f.flags |= strict;
+        it
+    }
+    pub(crate) fn wanting_constant<T>(&mut self, read: impl FnOnce(&mut Tu) -> T) -> T {
+        let outer = core::mem::replace(&mut self.f.wants_constant, true);
+        let it = read(self);
+        self.f.wants_constant = outer;
         it
     }
     /// ARM64 has no instructions for `long double`.
@@ -789,7 +797,9 @@ impl Tu {
     }
     /// Evaluates now.
     pub(crate) fn stash(&mut self, n: u32) -> u32 {
-        if matches!(self.nd(n).op, CONST | LADDR | GADDR | FCONST) {
+        if matches!(self.nd(n).op, CONST | LADDR | GADDR | FCONST)
+            || (self.is_outside_of_code() && self.is_known(n))
+        {
             return n;
         }
         let t = self.temp(self.nd(n).ty);
@@ -842,10 +852,11 @@ impl Tu {
                     let n = known.unwrap_or_else(|| self.load_unit(e.aux as u8, e.n, vol));
                     return Ok(self.extract_bits(n, e, e.bfo));
                 }
-                if (e.ty & 3 == Q_CONST || (self.in_static != 0 && self.may_be_literal(e.n)))
+                if (e.ty & 3 == Q_CONST || (!vol && self.may_be_literal(e.n)))
                     && let Some(n) = self.constant_at(mt, e.n)
                 {
-                    let more = (kind == KPTR) as u32 * READS_CONSTANT;
+                    let is_in_literal = self.in_static == 0 && self.nd(e.n).a == 0;
+                    let more = (kind == KPTR || is_in_literal) as u32 * READS_CONSTANT;
                     self.f.folds = self.f.folds.wrapping_add(more);
                     return Ok(rvx(n, e.ty & !3));
                 }
@@ -913,7 +924,9 @@ impl Tu {
     }
     fn may_be_literal(&self, address: u32) -> bool {
         let d = self.nd(address);
-        d.op == GADDR && self.g.link.syms[d.a].fl & G_HOLDS_ADDRESSES == 0
+        d.op == GADDR
+            && (d.a == 0
+                || (self.in_static != 0 && self.g.link.syms[d.a].fl & G_HOLDS_ADDRESSES == 0))
     }
     pub(crate) fn constant_at(&mut self, mt: u8, address: u32) -> Option<u32> {
         let (d, l) = (*self.nd(address), &mut self.g.link);
@@ -931,7 +944,7 @@ impl Tu {
         let mut at = u32::try_from(d.imm()).ok()?;
         if d.a != 0 && at as usize + size <= object.size as usize {
             at += (object.addr - l.base) as u32;
-        } else if d.a != 0 || self.in_static == 0 || !l.holds_literals(at, size as u32) {
+        } else if d.a != 0 || !l.holds_literals(at, size as u32) {
             return None;
         }
         let mut bytes = [0; 16];
@@ -1101,7 +1114,9 @@ impl Tu {
             return Ok(self.bin(AND, I32, e.n, all_but_sign));
         }
         if ty >= F32 {
-            if ty > F80 || e.k != E_RV || self.is_vector(e.ty) {
+            if self.is_quad(e.ty) {
+                return Ok(self.truth_of_quad(e.n));
+            } else if ty > F80 || e.k != E_RV || self.is_vector(e.ty) {
                 return self.err_about("scalar required, not", e.ty);
             }
             let z = self.fconst(ty, 0.0);
@@ -1210,7 +1225,7 @@ impl Tu {
             f.fl & TF_UNSIGNED != 0,
             t.fl & TF_UNSIGNED != 0,
         );
-        if let (KPTR, KFLOAT..=KLDOUBLE | KHALF..) | (KFLOAT..=KLDOUBLE | KHALF.., KPTR) =
+        if let (KPTR, KFLOAT..=KLDOUBLE | KSOFT..) | (KFLOAT..=KLDOUBLE | KSOFT.., KPTR) =
             (tk, f.kind)
         {
             return self.bad_conversion(e.ty, to);
@@ -1309,7 +1324,7 @@ impl Tu {
                 return Ok(self.fconst(tm, near));
             }
             if let (F80, Some(format)) = (tm, self.g.options.target.long_double()) {
-                let it = LongDouble::from_integer(format, exact < 0, exact.unsigned_abs() as u64);
+                let it = LongDouble::from_integer(format, exact < 0, exact.unsigned_abs());
                 return Ok(self.long_double(it));
             }
         }
@@ -1380,15 +1395,33 @@ impl Tu {
         if x > KLDOUBLE || y > KLDOUBLE || x == KVOID || y == KVOID {
             if x == KCOMPLEX || y == KCOMPLEX {
                 return self.common_complex_type(a, b);
-            } else if x == KHALF || y == KHALF {
+            } else if x == KSOFT || y == KSOFT {
                 return self.common_type_with_half(a, b);
             }
             let other = if x > KLDOUBLE || x == KVOID { a } else { b };
             return self.err_about("arithmetic type required, not", other);
         }
         let (hi, lo) = (x.max(y).max(KINT), x.min(y));
+        if hi >= KFLOAT && self.t(a).base | self.t(b).base != 0 {
+            return Ok(self.common_type_of_formats(a, b));
+        }
         let takes_unsigned = lo == self.as_large_as_next && hi == lo + 1;
         Ok((hi as u32 + takes_unsigned as u32) << 2)
+    }
+
+    /// Of two with the same format, `_Float64` goes ahead of `double`, and that ahead of `_Float32x`.
+    #[cold]
+    fn common_type_of_formats(&self, a: Ty, b: Ty) -> Ty {
+        let rank = |ty: Ty| match *self.t(ty) {
+            t if t.kind < KFLOAT => (I32, 0, 0),
+            t if t.base == 0 => (t.mt, 1, (t.kind as Ty) << 2),
+            t => (
+                t.mt,
+                !matches!(t.base, T_FLOAT32X | T_FLOAT64X) as u8 * 2,
+                t.base,
+            ),
+        };
+        rank(a).max(rank(b)).2
     }
 
     // ---- operators
@@ -1425,7 +1458,7 @@ impl Tu {
                 return self.binop_of_vectors(k, l, r);
             } else if lk == KCOMPLEX || rk == KCOMPLEX {
                 return self.binop_of_complex(k, l, r);
-            } else if lk == KHALF || rk == KHALF {
+            } else if lk == KSOFT || rk == KSOFT {
                 return self.binop_with_half(k, l, r);
             } else if ![l, r]
                 .iter()
@@ -2160,7 +2193,7 @@ impl Tu {
     pub(crate) extern "C" fn type_of(&mut self, e: Ex) -> Ty {
         match self.t(e.ty) {
             _ if e.k == E_COND => T_INT,
-            t if t.kind == KHALF && t.mt == F32 => t.base,
+            t if t.kind == KSOFT && t.mt == F32 => t.base,
             _ => e.ty,
         }
     }
@@ -2405,6 +2438,12 @@ impl Tu {
             return self.unop_of_vector(k, e);
         } else if self.is_complex(e.ty) {
             return self.unop_of_complex(k, e);
+        } else if self.is_quad(e.ty) && k != TILDE {
+            return Ok(if k == PLUS {
+                e
+            } else {
+                self.negative_of_quad(e)
+            });
         } else if self.is_half(e.ty) && k != TILDE {
             if self.t(e.ty).base != T_FP16 {
                 return Ok(if k == PLUS {
@@ -2520,13 +2559,16 @@ impl Tu {
         let a = self.gaddr(0, g as i64);
         self.load(F80, a, false)
     }
-    fn long_double_number(&mut self, at: u32) -> Ex {
+    fn long_double_number(&mut self, at: u32, ty: Ty) -> Res<Ex> {
         let literal = Literal::at(&self.g.text[at as usize..]);
-        let Some(format) = self.g.options.target.long_double() else {
-            return rvx(self.fconst(F64, literal.to_f64()), T_LDOUBLE);
+        let target = self.g.options.target;
+        let n = match target.long_double() {
+            _ if ty == T_FLOAT128 && !target.is_linux() => return self.err("bad number"),
+            _ if self.is_quad(ty) => self.quad(literal.to_long_double(Format::QUADRUPLE)),
+            Some(format) => self.long_double(literal.to_long_double(format)),
+            None => self.fconst(F64, literal.to_f64()),
         };
-        let v = literal.to_long_double(format);
-        rvx(self.long_double(v), T_LDOUBLE)
+        Ok(rvx(n, ty))
     }
     #[inline(never)]
     extern "C" fn float_number(&mut self, at: u32) -> Res<Ex> {
@@ -2556,21 +2598,31 @@ impl Tu {
             }
             b'f' if matches!(&[next, third], b"32" | b"64") => {
                 let ty = match (next, fourth) {
-                    (b'6', b'x') if !is_id(fifth) => return Ok(self.long_double_number(at)),
-                    (_, b'x') if !is_id(fifth) => T_DOUBLE,
+                    (b'6', b'x') if !is_id(fifth) => {
+                        return self.long_double_number(at, T_FLOAT64X);
+                    }
+                    (_, b'x') if !is_id(fifth) => T_FLOAT32X,
                     _ if is_id(fourth) => return self.err("bad number"),
-                    (b'3', _) => T_FLOAT,
-                    _ => T_DOUBLE,
+                    (b'3', _) => T_FLOAT32,
+                    _ => T_FLOAT64,
                 };
                 let v = match ty {
-                    T_FLOAT => literal.to_f32() as f64,
+                    T_FLOAT32 => literal.to_f32() as f64,
                     _ => literal.to_f64(),
                 };
                 Ok(rvx(self.fconst(self.t(ty).mt, v), ty))
             }
-            b'f' | b'l' if text.len() != literal.len() + 1 => self.err("bad number"),
+            b'f' if [next, third, fourth] == *b"128" && !is_id(fifth) => {
+                self.long_double_number(at, T_FLOAT128)
+            }
+            b'f' | b'l' | b'q' | b'w' if text.len() != literal.len() + 1 => self.err("bad number"),
             b'f' => Ok(rvx(self.fconst(F32, literal.to_f32() as f64), T_FLOAT)),
-            b'l' => Ok(self.long_double_number(at)),
+            b'l' => self.long_double_number(at, T_LDOUBLE),
+            b'q' if self.is_quad(T_FLOAT128) => self.long_double_number(at, T_FLOAT128),
+            b'q' if self.g.options.target.is_linux() => self.long_double_number(at, T_LDOUBLE),
+            b'w' if self.convention == Convention::SystemV => {
+                self.long_double_number(at, T_LDOUBLE)
+            }
             _ if text.len() != literal.len() => self.err("bad number"),
             _ => Ok(rvx(self.fconst(F64, literal.to_f64()), T_DOUBLE)),
         }
@@ -2697,19 +2749,21 @@ impl Tu {
                 ..memx(self.mk(LADDR, I64, 0, 0, s.v, 0, 0), s.ty)
             }),
             SY_GLOBAL => {
-                let mut g = if s.v != 0 { s.v } else { self.gsym_of(si) };
-                if s.fl & SF_INLINE_ONLY != 0
-                    && self.tok.k() == LP
-                    && self.g.bodies[s.body].for_calls != 0
-                {
-                    g = self.g.bodies[s.body].for_calls;
-                }
+                let g = if s.v != 0 { s.v } else { self.gsym_of(si) };
                 let mut e = memx(self.mk(GADDR, I64, 0, 0, g, 0, 0), s.ty);
+                if s.fl & SF_INLINE_ONLY != 0 {
+                    self.offer_inline_definition(e.n, s.body, self.tok.k() == LP);
+                }
                 if s.fl & (SF_NORETURN | SF_TWICE) != 0 && self.kind(s.ty) == KFUNC {
                     e.fl = (s.fl & (SF_NORETURN | SF_TWICE)) << 2;
                 }
                 e.aux = id;
                 Ok(e)
+            }
+            SY_ENUM if self.is_wide(s.ty) => {
+                let kept_in = T_LLONG + self.is_unsigned(s.ty) as u32 * 4;
+                let e = rvx(self.iconst(I64, s.val), kept_in);
+                self.cast(e, s.ty)
             }
             SY_ENUM => Ok(rvx(self.iconst(vt_of(self.t(s.ty).mt), s.val), s.ty)),
             SY_VLA => Ok(memx(self.var_node(s.v), s.ty)),
@@ -2721,6 +2775,24 @@ impl Tu {
             SY_REGISTER => Ok(self.global_register(s.v as u8, s.ty)),
             SY_VALUE => Ok(Self::value_named(&s)),
             _ => self.undeclared(name),
+        }
+    }
+    pub(crate) fn offer_inline_definition(&mut self, address: u32, body: u32, is_called: bool) {
+        let (d, copy) = (&mut self.ir.nodes[address], self.g.bodies[body].for_calls);
+        if copy == 0 {
+        } else if is_called {
+            d.a = self.g.link.aliased(copy);
+        } else {
+            d.x = HAS_INLINE_DEFINITION;
+            self.inline_definitions.insert(d.a, copy);
+        }
+    }
+    #[cold]
+    fn take_inline_definition(&mut self, address: u32) -> u32 {
+        let copy = self.inline_definitions.get(&self.nd(address).a);
+        match copy.map(|&it| self.g.link.aliased(it)) {
+            Some(copy) => self.gaddr(copy, 0),
+            None => address,
         }
     }
     #[cold]
@@ -2737,6 +2809,7 @@ impl Tu {
             b"true" => return Ok(rvx(self.iconst(I32, 1), T_BOOL)),
             b"nullptr" => return Ok(rvx(self.iconst(I64, 0), self.t_nullptr)),
             b"alignof" => return self.size_or_align(K_ALIGNOF),
+            b"__builtin_has_attribute" => return self.err("unsupported: __builtin_has_attribute"),
             _ => {}
         }
         if !is_called {
@@ -2896,11 +2969,22 @@ impl Tu {
         }
         Ok(())
     }
+    /// Of an argument that has been promoted.
+    pub(crate) fn type_without_prototype(&mut self, a: Ex) -> Ty {
+        match *self.t(a.ty) {
+            t if matches!((t.kind, t.base), (KFLOAT, 0) | (KSOFT, T_FP16)) => T_DOUBLE,
+            _ => self.type_of(a),
+        }
+    }
     pub(crate) extern "C" fn call(&mut self, callee: Ex) -> Res<Ex> {
-        let f = self.rv(callee)?;
+        let mut f = self.rv(callee)?;
         let fty = self.t(f.ty).base;
         if self.kind(f.ty) != KPTR || self.kind(fty) != KFUNC {
             return self.err_about("function required, not", f.ty);
+        }
+        let d = self.nd(f.n);
+        if (d.op, d.x, d.imm()) == (GADDR, HAS_INLINE_DEFINITION, 0) {
+            f.n = self.take_inline_definition(f.n);
         }
         let ft = *self.t(fty);
         let must_be_left_by = !self.last_parentheses.is_empty() && self.begins_last_call();
@@ -2914,6 +2998,12 @@ impl Tu {
                     return self.inline_call(&t, fty);
                 }
             }
+        }
+        if ft.fl & TF_VARIADIC != 0
+            && ft.len == 0
+            && let Some(body) = self.body_with_pack(f)?
+        {
+            return self.call_with_pack(callee, body);
         }
         let base = self.args.n();
         let mut places = self.places_for(&ft)?;
@@ -2948,6 +3038,9 @@ impl Tu {
         self.next()?;
         let (mut i, mut dropped) = (0, ft.len);
         while self.tok.k() != RP {
+            if ft.fl & TF_VARIADIC != 0 && self.unpack_arguments()? {
+                continue;
+            }
             let is_dropped = dropped & 1 != 0;
             dropped >>= 1;
             if is_dropped {
@@ -2969,10 +3062,7 @@ impl Tu {
                     places.begin_unnamed();
                 }
                 a = self.promote(a)?;
-                match *self.t(a.ty) {
-                    t if t.kind == KFLOAT || (t.kind, t.base) == (KHALF, T_FP16) => T_DOUBLE,
-                    _ => self.type_of(a),
-                }
+                self.type_without_prototype(a)
             };
             let mut mt = self.t(pty).mt;
             if mt == V128 && places.takes_vectors_for_integers() {
@@ -2987,7 +3077,7 @@ impl Tu {
                     && ft.n == 1
                     && self.nd(target).op == GADDR
                     && callee.k == E_MEM
-                    && let Some(e) = self.libc_call_with_complex(callee.aux, a, ret)?
+                    && let Some(e) = self.libc_call_with_complex(callee, a, ret)?
                 {
                     self.args.truncate(base);
                     self.expect(RP)?;
@@ -3041,6 +3131,13 @@ impl Tu {
             return self.err("the arguments are too large");
         }
         self.expect(RP)?;
+        if self.is_outside_of_code()
+            && callee.k == E_MEM
+            && let Some(n) = self.value_of_function(callee, base, rmt)
+        {
+            self.args.truncate(base);
+            return Ok(rvx(n, ret));
+        }
         if callee.k == E_MEM
             && self.kind(callee.ty) == KFUNC
             && callee.aux != 0
@@ -3048,7 +3145,7 @@ impl Tu {
             && rmt != AGG
             && !must_be_left_by
         {
-            if let Some(e) = self.libc_call(callee.aux, base, rmt)? {
+            if let Some(e) = self.libc_call(callee, base, rmt)? {
                 self.args.truncate(base);
                 return Ok(e);
             }

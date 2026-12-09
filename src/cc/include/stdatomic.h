@@ -60,12 +60,12 @@ typedef struct {
 #define ATOMIC_LONG_LOCK_FREE 2
 #define ATOMIC_LLONG_LOCK_FREE 2
 #define ATOMIC_POINTER_LOCK_FREE 2
-static inline void atomic_thread_fence(memory_order __o) { __atomic_thread_fence(__o); }
-static inline void atomic_signal_fence(memory_order __o) { __atomic_signal_fence(__o); }
-static inline _Bool atomic_flag_test_and_set(volatile atomic_flag* __p) { return __atomic_test_and_set(__p, 5); }
-static inline _Bool atomic_flag_test_and_set_explicit(volatile atomic_flag* __p, memory_order __o) { return __atomic_test_and_set(__p, __o); }
-static inline void atomic_flag_clear(volatile atomic_flag* __p) { __atomic_clear(__p, 5); }
-static inline void atomic_flag_clear_explicit(volatile atomic_flag* __p, memory_order __o) { __atomic_clear(__p, __o); }
+static __inline__ void atomic_thread_fence(memory_order __o) { __atomic_thread_fence(__o); }
+static __inline__ void atomic_signal_fence(memory_order __o) { __atomic_signal_fence(__o); }
+static __inline__ _Bool atomic_flag_test_and_set(volatile atomic_flag* __p) { return __atomic_test_and_set(__p, 5); }
+static __inline__ _Bool atomic_flag_test_and_set_explicit(volatile atomic_flag* __p, memory_order __o) { return __atomic_test_and_set(__p, __o); }
+static __inline__ void atomic_flag_clear(volatile atomic_flag* __p) { __atomic_clear(__p, 5); }
+static __inline__ void atomic_flag_clear_explicit(volatile atomic_flag* __p, memory_order __o) { __atomic_clear(__p, __o); }
 #define ATOMIC_FLAG_INIT { 0 }
 #define ATOMIC_VAR_INIT(v) (v)
 #define atomic_init(p, v) __c11_atomic_init(p, v)

@@ -3946,9 +3946,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let resolved = self.resolved_signature(file, call);
         // `resolveUntypedCall`, `resolveErrorCall`: a signature that yields `any` has no
-        // parameters.
+        // parameters. `super(..)` yields `void` whatever its signature yields.
         let Some(sig) = resolved.sig else {
-            return (self.has_any_flag(resolved.ret)).then_some(TypeId::ANY);
+            let is_super_call = matches!(hir[hir[id].callee].kind, ExprKind::Super);
+            return (is_super_call || self.has_any_flag(resolved.ret)).then_some(TypeId::ANY);
         };
         let params = self.sig_params_with_first(sig, 0);
         let param = match params.last() {

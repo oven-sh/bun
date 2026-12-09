@@ -78,6 +78,7 @@
 #include "AsyncContextFrame.h"
 #include "BunClientData.h"
 #include "BunHeapSampler.h"
+#include "bun_malloc.h"
 #include "BunObject.h"
 #include "GeneratedBlob.h"
 #include "GeneratedBunObject.h"
@@ -325,10 +326,6 @@ void discardBackEndOptionsOfEnvironment();
 }
 
 extern "C" [[noreturn]] void Bun__outOfMemory();
-#if OS(LINUX)
-// Declared in mimalloc's internal headers, and compiled as C++ here. mimalloc reads vm.overcommit_memory when it starts.
-bool _mi_os_has_overcommit(void);
-#endif
 extern "C" void* Bun__getVM();
 extern "C" void WebWorker__endForExhaustedHeap(void* bunVM);
 extern "C" bool Bun__Node__Jitless;
@@ -406,7 +403,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
 #endif
         JSC::MarkedBlockCage::setExhaustionHandler(Bun__outOfMemory);
 #if OS(LINUX)
-        JSC::MarkedBlockCage::setCommitsOnDemand(!_mi_os_has_overcommit());
+        JSC::MarkedBlockCage::setCommitsOnDemand(!mi_os_has_overcommit());
 #endif
         JSC::MarkedBlockCage::setLastReserveHandler([](JSC::VM&) { WebWorker__endForExhaustedHeap(Bun__getVM()); });
         JSC::initialize([&] {

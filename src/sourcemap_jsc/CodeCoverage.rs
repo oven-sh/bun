@@ -1163,8 +1163,8 @@ fn print_for_coverage(path: &[u8], text: &[u8]) -> Option<bun_core::MutableStrin
             .collect(),
     );
     let chunk = core::cell::Cell::new(None);
-    // ASCII_ONLY = true: the chunk is an `InternalSourceMap`, not VLQ text.
-    bun_js_printer::print_ast::<true, true>(
+    // `is_bun_platform`: the chunk is an `InternalSourceMap`, not VLQ text.
+    bun_js_printer::print_ast(
         &mut bun_js_printer::BufferPrinter::init(bun_js_printer::BufferWriter::init()),
         &arena,
         &ast,
@@ -1175,6 +1175,8 @@ fn print_for_coverage(path: &[u8], text: &[u8]) -> Option<bun_core::MutableStrin
             source_map_handler: Some(&chunk),
             ..Default::default()
         },
+        /* is_bun_platform */ true,
+        /* generate_source_map */ true,
     )
     .ok()?;
     Some(chunk.into_inner()?.buffer)

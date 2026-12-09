@@ -4545,7 +4545,7 @@ impl VirtualMachine {
 
     /// Returns the `tls.setDefaultCACertificates()` list, or `None` if it was never called.
     /// The default store is one for the process, so a Worker that differs has a list from the start.
-    pub(crate) fn tls_default_ca(&self) -> Option<&[Box<[u8]>]> {
+    pub(crate) fn tls_default_ca(&self) -> Option<&std::sync::Arc<bun_http::ssl_config::DefaultCa>> {
         use bun_removable_features::{Feature, is_removed};
         if let Some(uses_system) = (self.worker_ref()).and_then(|it| it.limits.uses_system_ca)
             && !(is_removed(Feature::Tls) && is_removed(Feature::HttpClient))

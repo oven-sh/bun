@@ -58,7 +58,9 @@ enum ComputedLoad {
         looks_in_cache: bool,
         is_read_by_transpiler: bool,
     },
-    Import,
+    Import {
+        options: Option<ValueId>,
+    },
     Resolve,
 }
 
@@ -403,14 +405,17 @@ fn lower_written_import(
             lowering.lower_arguments_for_effect(args, 2);
             lowering.set_position(position);
             let referrer = lowering.file.module_id();
-            let load = ComputedLoad::Import;
+            let load = ComputedLoad::Import { options };
             let analysis = &lowering.file.compiled.analysis;
             let site = analysis.import_site_index(ImportSiteKind::ImportCall(call));
             let written = site.map_or(ImportSpecifier::Unknown, |site| {
                 analysis.import_sites[site].specifier
             });
             let name = (node, written);
-            if options.is_none() {
+            let mut names = analysis.alternatives_of(&written).iter();
+            let is_choice = names.all(|it| matches!(it, ImportSpecifier::Constant(_)));
+            // The loader finds what a test has written to the file. It also knows which type asked for the file first.
+            if options.is_none() || (is_choice && !modules.runs_tests()) {
                 return lowering.emit_computed_load(load, referrer, name, specifier, candidates);
             }
             lowering.emit_behind_test_of_name(load, name, specifier, &mut |this, is_path_alone| {
@@ -2353,7 +2358,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         emit_load: &mut dyn FnMut(&mut Self, bool) -> ValueId,
     ) -> ValueId {
         let why = match load {
-            ComputedLoad::Require { .. } | ComputedLoad::Import if node.is_some() => {
+            ComputedLoad::Require { .. } | ComputedLoad::Import { .. } if node.is_some() => {
                 let files = self.file.queries.files();
                 (self.file.inputs.modules).find_why_name_is_path_alone(files, self.file.file, node)
             }
@@ -2372,7 +2377,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         };
         let written = self.file.intern_bytes(&written);
         self.continue_in(other);
-        if !matches!(load, ComputedLoad::Import) {
+        if !matches!(load, ComputedLoad::Import { .. }) {
             let error = self.emit_refusal_of_other_path(written, b"MODULE_NOT_FOUND");
             self.builder.throw(error);
             self.continue_in(whole_path);
@@ -2440,7 +2445,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         // import() and process.getBuiltinModule() ask none of them.
         let asks_nobody = matches!(
             load,
-            ComputedLoad::Import
+            ComputedLoad::Import { .. }
                 | ComputedLoad::Require {
                     looks_in_cache: false,
                     ..
@@ -2637,7 +2642,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 let spelling = self.file.intern_atom(written);
                 self.emit_require_of_candidate(module, spelling)
             }
-            ComputedLoad::Import => self.emit_import_through_facade(spelled.module, None),
+            ComputedLoad::Import { options } => {
+                self.emit_import_through_facade(spelled.module, options)
+            }
             ComputedLoad::Resolve => {
                 self.emit_resolve_of_name(spelled.spelling, None, spelled.module, false)
             }
@@ -2657,7 +2664,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let is_object =
             candidates.form == ResolvedForm::UrlObject && !candidates.spelled_modules.is_empty();
         let (text, specifier) = match load {
-            ComputedLoad::Import if is_object => {
+            ComputedLoad::Import { .. } if is_object => {
                 let text = self.emit_text_of_imported_object(answer, result, done);
                 (text, text)
             }
@@ -2775,9 +2782,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 all_are_known,
                 no_library_module,
             ),
-            ComputedLoad::Import => (self.builder).import_dynamic(
+            ComputedLoad::Import { options } => (self.builder).import_dynamic(
                 specifier,
-                None,
+                options,
                 referrer,
                 all_are_known,
                 no_library_module,

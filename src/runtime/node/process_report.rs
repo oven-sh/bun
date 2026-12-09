@@ -10,7 +10,7 @@ use bun_uws::{OpenSocket, SocketKind};
 use crate::api::bun::subprocess::Subprocess;
 use crate::node::node_fs_stat_watcher::StatWatcher;
 use crate::node::node_fs_watcher::FSWatcher;
-use crate::server::{DebugHTTPSServer, DebugHTTPServer, HTTPSServer, HTTPServer, NewServer};
+use crate::server::{HTTPSServer, HTTPServer, NewServer};
 use crate::socket::udp_socket::UDPSocket;
 use crate::socket::{Listener, NewSocket, TCPSocket, TLSSocket, listener::ListenerType};
 
@@ -99,9 +99,7 @@ fn listener(listener: &Listener) -> Option<OwnedSocket> {
 }
 
 #[optimize(size)]
-fn server<const SSL: bool, const DEBUG: bool>(
-    server: &NewServer<SSL, DEBUG>,
-) -> Option<OwnedSocket> {
+fn server<const SSL: bool>(server: &NewServer<SSL>) -> Option<OwnedSocket> {
     Some(OwnedSocket {
         fd: server.listener_fd()?.native(),
         is_referenced: server.poll_ref.is_active(),
@@ -130,8 +128,6 @@ fn owned_socket(object: JSValue) -> Option<OwnedSocket> {
         .or_else(|| of::<Listener, _>(object, listener))
         .or_else(|| of::<HTTPServer, _>(object, server))
         .or_else(|| of::<HTTPSServer, _>(object, server))
-        .or_else(|| of::<DebugHTTPServer, _>(object, server))
-        .or_else(|| of::<DebugHTTPSServer, _>(object, server))
         .or_else(|| of::<Subprocess<'static>, _>(object, channel_to_child))
 }
 

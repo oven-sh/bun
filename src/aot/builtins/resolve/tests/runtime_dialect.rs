@@ -35,6 +35,8 @@ case_tests! {
         assert_intrinsic!(case.intrinsic("$toNumber"), Intrinsic::Conversion(Conversion::ToNumber));
         assert_intrinsic!(case.intrinsic("$throwTypeError"), Intrinsic::Throw(ErrorKind::TypeError));
     };
+    object_asked_for_a_member_is_handed_to_nobody: RUNTIME, "$findsDeclaredMember(process, \"nextTick\");", |case|
+        assert!(!case.exposes(BuiltinId::Process));
     replaced_global_changes_nothing: RUNTIME, "$throwTypeError(\"m\");", |case| {
         assert!(!case.mentions(BuiltinId::TypeError));
         assert!(case.resolved.mentioned().is_empty());

@@ -561,6 +561,11 @@ function emitNonThenableWarning(fn: Traced) {
   );
 }
 
+// True only if the channel has no subscribers. If it is false, ask the getter.
+function isWithoutSubscribers(channel: AnyChannel): boolean {
+  return $findsDeclaredMember(channel, "hasSubscribers", Channel);
+}
+
 class TracingChannel {
   #start: AnyChannel;
   #end: AnyChannel;
@@ -596,6 +601,20 @@ class TracingChannel {
   }
 
   get hasSubscribers() {
+    // A program asks this before each call that it traces, and the answer is nearly always no.
+    if (IS_COMPILED_AHEAD_OF_TIME) {
+      const error = this.error;
+      if (
+        error !== undefined &&
+        isWithoutSubscribers(this.#start) &&
+        isWithoutSubscribers(this.#end) &&
+        isWithoutSubscribers(this.#asyncStart) &&
+        isWithoutSubscribers(this.#asyncEnd) &&
+        isWithoutSubscribers(error)
+      ) {
+        return false;
+      }
+    }
     return (
       this.#start.hasSubscribers ||
       this.#end.hasSubscribers ||

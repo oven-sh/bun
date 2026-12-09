@@ -1,6 +1,6 @@
 import * as b from "../../codegen/bindgen-lib.ts";
 import { webSocketDataCell } from "../../codegen/builtins/host/native-cells.ts";
-import { DebugHTTPSServer, DebugHTTPServer, HTTPSServer, HTTPServer, ServerWebSocket } from "../server/server.bind.ts";
+import { HTTPSServer, HTTPServer, ServerWebSocket } from "../server/server.bind.ts";
 import { SocketHandle } from "../socket/socket_body.bind.ts";
 
 export default b.module({ rustPath: "crate::node::node_http_binding" });
@@ -21,12 +21,7 @@ export const websocketMask = b.fn({
   writes: ["TypedArrayElements"],
 });
 
-export const BunServer = b.union({
-  http: HTTPServer,
-  https: HTTPSServer,
-  debugHttp: DebugHTTPServer,
-  debugHttps: DebugHTTPSServer,
-});
+export const BunServer = b.union({ http: HTTPServer, https: HTTPSServer });
 /** `handlers` is `node:net`'s handler table for accepted sockets. Every `req.socket._handle` of `server` calls it, and starts with `data`. `alpnProtocols` is in wire format, empty for none. */
 export const setBunServerSocketHandlers = b.fn({
   args: {

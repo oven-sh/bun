@@ -722,6 +722,7 @@ pub(super) struct Plan {
     may_be_reevaluated: Vec<bool>,
     has_es_module_that_runs_again: Vec<bool>,
     replaced_variables: Vec<Sym>,
+    functions_given_namespaces: Option<Vec<Sym>>,
     makers_of_imported_requires: Vec<FileId>,
     erased_statements: Vec<(FileId, StmtId)>,
     pub named_members: FxHashMap<(ModuleRef, Atom), NamedMember<ImportBinding>>,
@@ -783,6 +784,7 @@ impl Plan {
             may_be_reevaluated: vec![false; order.numbers.len()],
             has_es_module_that_runs_again: vec![false; order.numbers.len()],
             replaced_variables: Vec::new(),
+            functions_given_namespaces: None,
             makers_of_imported_requires: Vec::new(),
             order,
             erased_statements,
@@ -1792,6 +1794,16 @@ impl ModuleGraph {
 
     pub fn computed_names_ask_loader_functions(&self) -> bool {
         self.plan.computed_names_ask_loader_functions
+    }
+
+    /// The functions, sorted, that get the object of their module where they are called off it. No others do.
+    pub fn set_functions_given_namespaces(&mut self, functions: Vec<Sym>) {
+        self.plan.functions_given_namespaces = Some(functions);
+    }
+
+    pub fn is_given_namespace(&self, function: Sym) -> bool {
+        let given = self.plan.functions_given_namespaces.as_ref();
+        given.is_none_or(|given| given.binary_search(&function).is_ok())
     }
 
     pub fn set_computed_names_ask_loader_functions(&mut self) {

@@ -34,7 +34,7 @@
 #endif
 
 #if !defined(LIBUS_ASAN)
-#include "mimalloc.h"
+#include "bun_malloc.h"
 #ifndef us_calloc
 #define us_calloc mi_calloc
 #endif

@@ -936,7 +936,7 @@ fn warn_about_idle_timeout_once() {
 // methods on the same type — there is no separate Phase-A struct.
 pub(super) use super::{DispatchedRequest, NewServer, ServerRequestContext};
 
-impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
+impl<const SSL: bool> NewServer<SSL> {
     #[inline]
     pub(super) fn as_any_server(&self) -> super::AnyServer {
         super::AnyServer::from(std::ptr::from_ref::<Self>(self))
@@ -1111,7 +1111,7 @@ fn set_request_timeout<'a>(
     Ok(())
 }
 
-impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
+impl<const SSL: bool> NewServer<SSL> {
     /// Returns:
     /// - .ready if no plugin has to be loaded
     /// - .err if there is a cached failure. Currently, this requires restarting the entire server.
@@ -1256,11 +1256,11 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             )));
         }
 
-        let Some(upgrader_ptr) = request.request_context.get().get::<ServerRequestContext<
-            SSL,
-            DEBUG,
-            false,
-        >>() else {
+        let Some(upgrader_ptr) = request
+            .request_context
+            .get()
+            .get::<ServerRequestContext<SSL, false>>()
+        else {
             return Ok(false);
         };
         // SAFETY: tagged pointer just matched this monomorphization.
@@ -1903,7 +1903,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     }
 
     pub(crate) fn get_development(&self) -> bool {
-        DEBUG
+        self.is_development
     }
 
     pub(crate) fn finalize(&self) {
@@ -2099,7 +2099,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     fn handle_request<const MUX: bool>(
         &self,
         request: &DispatchedRequest<'_>,
-        ctx: Dispatch<SSL, DEBUG, MUX>,
+        ctx: Dispatch<SSL, MUX>,
         req: uws::AnyRequest,
         response_value: JSValue,
     ) {
@@ -2116,7 +2116,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
     }
 
     fn should_warn_about_idle_timeout(&self) -> bool {
-        DEBUG
+        self.is_development
             && !self.config.get().has_idle_timeout
             && !IDLE_TIMEOUT_WARNED.load(core::sync::atomic::Ordering::Relaxed)
             && !self.vm().transpiler.get().options.cli_args().silent
@@ -2129,7 +2129,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         resp: uws::AnyResponse,
         method: Option<http::Method>,
         upgrade_ctx: Option<&WebSocketUpgradeContext>,
-    ) -> Option<(RefPtr<Request>, Dispatch<SSL, DEBUG, MUX>)> {
+    ) -> Option<(RefPtr<Request>, Dispatch<SSL, MUX>)> {
         debug_assert!(match resp {
             uws::AnyResponse::SSL(_) => SSL && !MUX,
             uws::AnyResponse::TCP(_) => !SSL && !MUX,
@@ -2182,9 +2182,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
 
         self.vm()
             .jsc_vm()
-            .deprecated_report_extra_memory(core::mem::size_of::<
-                ServerRequestContext<SSL, DEBUG, MUX>,
-            >());
+            .deprecated_report_extra_memory(core::mem::size_of::<ServerRequestContext<SSL, MUX>>());
 
         let global = self.global_this();
         let is_transfer_encoding = request_body_length.is_some() && req.has_transfer_encoding();
@@ -2218,7 +2216,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             copy_url_and_headers_of_mux_request(&request, req, SSL);
         }
 
-        if DEBUG {
+        if self.is_development {
             ctx.flags.set_is_web_browser_navigation(
                 req.header(b"sec-fetch-dest")
                     .is_some_and(|fetch_dest| fetch_dest == b"document"),

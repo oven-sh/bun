@@ -942,14 +942,9 @@ const startedByOptions = {
   implementation: b.hostCall,
 } as const;
 
-const servers = b.union(
-  b.instance("HTTPServer"),
-  b.instance("HTTPSServer"),
-  b.instance("DebugHTTPServer"),
-  b.instance("DebugHTTPSServer"),
-);
+const servers = b.union(b.instance("HTTPServer"), b.instance("HTTPSServer"));
 
-const serverClassNames = ["HTTPServer", "HTTPSServer", "DebugHTTPServer", "DebugHTTPSServer"];
+const serverClassNames = ["HTTPServer", "HTTPSServer"];
 const thisServer = b.operand("this");
 const serverState = [b.readsContents(), b.writesContents()];
 

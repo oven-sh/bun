@@ -7,6 +7,7 @@ use super::written_members::{follows_unlisted_names_of, holder_of, writes_on_fir
 use crate::builtins::table::{
     self, BuiltinId, BuiltinKind, BuiltinName, Intrinsic, Platforms, Prototype, Scope,
 };
+use crate::ir::Opcode;
 use bun_sema::atom::Atom;
 use bun_sema::bind::{Binding, BindingStability, Parent, SymbolId};
 use bun_sema::hir::{
@@ -361,6 +362,13 @@ impl Resolver<'_, '_> {
         let callee = hir.skip_type_assertions(hir[call].callee);
         let is_first = hir.ids(hir[call].args).next() == Some(operand);
         if is_first && self.input.runs_tests && self.is_receiver_of_own_method(operand, callee) {
+            return MentionUse::Inspected;
+        }
+        let is_asked_for_member = matches!(
+            self.state(callee),
+            ExprState::Intrinsic(Intrinsic::Operation(Opcode::FindsDeclaredMember))
+        );
+        if is_first && is_asked_for_member {
             return MentionUse::Inspected;
         }
         let Some(builtin) = mentioned_id(self.state(callee)) else {

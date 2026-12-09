@@ -260,9 +260,7 @@ impl<'p, 's> Checker<'p, 's> {
             return ty;
         };
         // `checkExpressionEx` restores `currentNode` after this function returns.
-        let outer_argument =
-            self.instantiating_generic_argument
-                .replace((file, e, self.stack.len()));
+        let outer = (self.node_in_progress).replace((CurrentNode::Expr(file, e), self.stack.len()));
         let instantiated = self.with_inference_context(level, |c, n| {
             let returns_plain_function = n.sig.is_some_and(|sig| {
                 let returned = c.sig_return(sig);
@@ -316,7 +314,7 @@ impl<'p, 's> Checker<'p, 's> {
                 c.is_assignable(s, t)
             })
         });
-        self.instantiating_generic_argument = outer_argument;
+        self.node_in_progress = outer;
         match instantiated {
             Some(instantiated) => self.type_of_signature(instantiated, construct),
             None => ty,
@@ -780,7 +778,8 @@ impl<'p, 's> Checker<'p, 's> {
         // them, which reports 7023. When the access is queried first, as here, it closes no
         // circularity and the functions keep their inferred return types.
         // `contextuallyCheckFunctionExpressionOrObjectLiteralMethod` has already called
-        // `getReturnTypeFromBody`, outside any resolution, for a function with a contextual signature.
+        // `getReturnTypeFromBody`, outside any resolution, for a function with a contextual signature. So has
+        // `checkAllCodePathsInNonVoidFunctionReturnOrThrow`, for an access in the callee of a call in a comma expression.
         let hir = self.hir(file);
         let innermost = self.stack[visible..].iter().rposition(|&q| match q {
             Query::Return(f, func) if f == file => {
@@ -794,6 +793,7 @@ impl<'p, 's> Checker<'p, 's> {
                 && self.hir(f)[func].ret.is_none()
                 && self.is_function_expression_or_object_literal_method(f, func)
                 && !self.stack[..depth].contains(&self.stack[i])
+                && self.checking_end_of != Some((f, func))
                 && self.contextual_signature(f, func).is_none()
             {
                 (self.p.circular_returns).insert(&self.task, (f, func), (), Stored::new());

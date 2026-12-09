@@ -132,7 +132,7 @@ impl TlsConfig {
             ca_pem: trust
                 .ca_bytes()
                 .map(|certs| certs.map(SensitiveCString::new).collect()),
-            ca_is_default: trust.ca_is_default,
+            ca_is_default: trust.ca_is_default(),
             crl_pem: Vec::new(),
             verify_peer_strict: false,
             verify_hostname: false,

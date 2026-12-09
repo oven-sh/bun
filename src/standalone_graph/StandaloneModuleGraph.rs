@@ -12,6 +12,7 @@ use bun_ast::Loader;
 use bun_bundler::options::{self, OutputFile};
 use bun_collections::StringArrayHashMap;
 use bun_core::strings;
+use bun_core::unfinished_file::UnfinishedFile;
 use bun_core::{Environment, Output};
 use bun_core::{String as BunString, StringPointer, ZStr};
 use bun_exe_format::mapped_file::FileBytes;
@@ -2344,33 +2345,10 @@ impl CompileResult {
     }
 }
 
-/// The temp copy of the executable that `inject` wrote the module graph into:
-/// the open file plus where it was created, which the caller
-/// renames into place (an fd cannot be mapped back to a path on every
-/// filesystem).
-pub(crate) struct Injected {
+/// The copy of the executable that `inject` wrote the module graph into, under the name that the caller renames.
+pub(crate) struct Injected<'a> {
     pub file: ExecutableFile,
-    pub temp_path: UnlinkOnDrop<path::Path>,
-}
-
-/// The temp copy while `inject` writes it.
-struct UnfinishedCopy<'a> {
-    file: ExecutableFile,
-    name: UnlinkOnDrop<&'a ZStr>,
-}
-
-impl Injected {
-    /// Pins a name that is relative to `cwd`, so a later `chdir` cannot retarget the rename/unlink.
-    fn new(copy: UnfinishedCopy<'_>, cwd: &[u8]) -> Option<Injected> {
-        let dir = copy.name.dir();
-        let base = if dir == Fd::cwd() { cwd } else { b"" };
-        let temp_path = path::Path::resolve(&[base, &copy.name]).check_len().ok()?;
-        copy.name.keep();
-        Some(Injected {
-            file: copy.file,
-            temp_path: UnlinkOnDrop::new(dir, temp_path),
-        })
-    }
+    pub temp_path: UnlinkOnDrop<&'a ZStr>,
 }
 
 #[cfg(unix)]
@@ -2378,60 +2356,17 @@ type ExecutableFile = bun_sys::close_on_fork::File;
 #[cfg(windows)]
 type ExecutableFile = bun_sys::File;
 
-pub(crate) fn inject(
+pub(crate) fn inject<'a>(
     payload: &mut PayloadParts<'_>,
     self_exe: &ZStr,
     inject_options: &InjectOptions,
     target: &CompileTarget,
-    output_directory: Fd,
+    dir: Fd,
+    temp_path: &'a ZStr,
     additions: &mut InjectionAdditions<'_>,
-) -> Option<Injected> {
+) -> Option<Injected<'a>> {
     additions.name_executable(payload);
     additions.log_part("behind the engine: name of the executable");
-    let mut cwd_buf = bun_paths::path_buffer_pool::get();
-    let cwd: &[u8] = match bun_sys::getcwd(&mut cwd_buf) {
-        Ok(len) => &cwd_buf[..len],
-        Err(err) => {
-            bun_core::pretty_errorln!(
-                "<r><red>error<r><d>:<r> failed to get the current directory\n{}",
-                err
-            );
-            return None;
-        }
-    };
-    let mut buf = bun_paths::path_buffer_pool::get();
-    // Note: `tmpname` borrows `buf` mutably for the &ZStr it returns. The
-    // tmpdir-fallback retry below may need to repoint `zname` at a heap-owned
-    // buffer instead, so hoist that owner here so it outlives the loop.
-    let mut zname_owned: Option<path::Path> = None;
-    let mut zname: &ZStr = match bun_fs::FileSystem::tmpname(
-        b"bun-build",
-        &mut buf[..],
-        // tmpname OR's this seed with nano_timestamp(). milli_timestamp() is a
-        // bit-subset of nanos and so adds zero entropy; fast_random() is seeded
-        // from the OS CSPRNG per process, which keeps concurrent
-        // `bun build --compile` invocations from colliding on the same temp
-        // name in a shared cwd (the per-process counter is always 0 here).
-        bun_core::fast_random(),
-    ) {
-        Ok(n) => n,
-        Err(e) => {
-            bun_core::pretty_errorln!(
-                "<r><red>error<r><d>:<r> failed to get temporary file name: {}",
-                <&str>::from(e)
-            );
-            return None;
-        }
-    };
-    // An executable with compiled code can be large: beside the output file, so the rename at the end stays in one directory of one file system.
-    #[cfg(not(windows))]
-    let mut dir = if additions.has_code {
-        output_directory
-    } else {
-        Fd::cwd()
-    };
-    #[cfg(windows)]
-    let _ = output_directory;
 
     let (cloned_executable_fd, copy) = 'brk: {
         #[cfg(windows)]
@@ -2439,7 +2374,7 @@ pub(crate) fn inject(
             // copy self and then open it for writing
 
             use bun_sys::windows::{self as w, Win32ErrorExt as _};
-            let out: &bun_core::WStr = &path::OSPath::from(zname);
+            let out: &bun_core::WStr = &path::OSPath::from(temp_path);
             let exe = path::OSPath::from(self_exe);
             if let Err(err) = w::CopyFileW(&exe, out, false) {
                 bun_core::pretty_errorln!(
@@ -2448,7 +2383,7 @@ pub(crate) fn inject(
                 );
                 return None;
             }
-            let name = UnlinkOnDrop::new(Fd::cwd(), zname);
+            let temp_path = UnlinkOnDrop::new(dir, temp_path);
             let file = match Syscall::open_file_at_windows(
                 Fd::invalid(),
                 out,
@@ -2469,18 +2404,18 @@ pub(crate) fn inject(
                 }
             };
 
-            break 'brk (file.fd(), UnfinishedCopy { file, name });
+            break 'brk (file.fd(), Injected { file, temp_path });
         }
 
         #[cfg(target_os = "macos")]
         {
             // if we're on a mac, use clonefile() if we can
             // failure is okay, clonefile is just a fast path.
-            if let bun_sys::Result::Ok(()) = Syscall::clonefileat(Fd::cwd(), self_exe, dir, zname) {
-                let name = UnlinkOnDrop::new(dir, zname);
+            if let Ok(()) = Syscall::clonefileat(Fd::cwd(), self_exe, dir, temp_path) {
+                let temp_path = UnlinkOnDrop::new(dir, temp_path);
                 let flags = bun_sys::O::RDWR | bun_sys::O::CLOEXEC;
-                if let Ok(file) = ExecutableFile::openat(dir, &name, flags, 0) {
-                    break 'brk (file.fd(), UnfinishedCopy { file, name });
+                if let Ok(file) = ExecutableFile::openat(dir, &temp_path, flags, 0) {
+                    break 'brk (file.fd(), Injected { file, temp_path });
                 }
             }
         }
@@ -2489,11 +2424,10 @@ pub(crate) fn inject(
 
         #[cfg(not(windows))]
         let file = 'brk2: {
-            let mut tried_changing_abs_dir = false;
             for retry in 0..3 {
                 match ExecutableFile::openat(
                     dir,
-                    zname,
+                    temp_path,
                     bun_sys::O::CLOEXEC | bun_sys::O::RDWR | bun_sys::O::CREAT | bun_sys::O::EXCL,
                     // Not 0: WSL2 DrvFS re-checks the mode on ftruncate() (#40111).
                     0o600,
@@ -2501,31 +2435,6 @@ pub(crate) fn inject(
                     Ok(res) => break 'brk2 res,
                     Err(err) => {
                         if retry < 2 {
-                            // they may not have write access to the present working directory
-                            //
-                            // but we want to default to it since it's the
-                            // least likely to need to be copied due to
-                            // renameat() across filesystems
-                            //
-                            // so in the event of a failure, we try to
-                            // we retry using the tmp dir
-                            //
-                            // but we only do that once because otherwise it's just silly
-                            if !tried_changing_abs_dir {
-                                tried_changing_abs_dir = true;
-                                // `RealFS::tmpdir_path` lives in `bun_resolver::fs` (T6);
-                                // reached via `bun_bundler`'s public re-export so this
-                                // crate doesn't take a direct `bun_resolver` edge.
-                                {
-                                    let in_tmpdir = path::Path::from_parts(&[
-                                        bun_bundler::bun_fs::RealFS::tmpdir_path(),
-                                        zname,
-                                    ]);
-                                    zname = zname_owned.insert(in_tmpdir);
-                                    dir = Fd::cwd();
-                                    continue;
-                                }
-                            }
                             match err.get_errno() {
                                 // try again
                                 bun_sys::E::EPERM | bun_sys::E::EAGAIN | bun_sys::E::EBUSY => {
@@ -2545,9 +2454,9 @@ pub(crate) fn inject(
             unreachable!()
         };
         #[cfg(not(windows))]
-        let name = UnlinkOnDrop::new(dir, zname);
+        let temp_path = UnlinkOnDrop::new(dir, temp_path);
         #[cfg(not(windows))]
-        let (fd, copy) = (file.fd(), UnfinishedCopy { file, name });
+        let (fd, copy) = (file.fd(), Injected { file, temp_path });
         #[cfg(not(windows))]
         let template = 'brk2: {
             for retry in 0..3 {
@@ -2595,8 +2504,6 @@ pub(crate) fn inject(
             break 'brk (fd, copy);
         }
     };
-    #[cfg(windows)]
-    let _ = (&mut zname_owned, &mut zname);
     additions.log_part("behind the engine: copy of the template");
 
     match target.os {
@@ -2656,7 +2563,7 @@ pub(crate) fn inject(
             {
                 bun_sys::c::fchmod(cloned_executable_fd.native(), 0o755);
             }
-            return Injected::new(copy, cwd);
+            return Some(copy);
         }
         CompileTargetOs::Windows => {
             let bytes = payload.joined();
@@ -2713,7 +2620,7 @@ pub(crate) fn inject(
             {
                 bun_sys::c::fchmod(cloned_executable_fd.native(), 0o755);
             }
-            return Injected::new(copy, cwd);
+            return Some(copy);
         }
         CompileTargetOs::Linux | CompileTargetOs::Freebsd => {
             // ELF section approach: find .bun section and expand it
@@ -2810,7 +2717,7 @@ pub(crate) fn inject(
             {
                 bun_sys::c::fchmod(cloned_executable_fd.native(), 0o755);
             }
-            return Injected::new(copy, cwd);
+            return Some(copy);
         }
         _ => {
             if additions.needs_executable_format() {
@@ -2891,7 +2798,7 @@ pub(crate) fn inject(
                 bun_sys::c::fchmod(cloned_executable_fd.native(), 0o755);
             }
 
-            return Injected::new(copy, cwd);
+            return Some(copy);
         }
     }
 }
@@ -3177,6 +3084,22 @@ fn place_of_image(
     }
 }
 
+/// In `root_dir`, or absolute where that's the working directory, which may change while the executable is written.
+fn output_path(root_dir: Fd, outfile: &[u8]) -> bun_sys::Result<path::Path> {
+    // Off Windows the caller has opened its folder as `root_dir`.
+    let name = if cfg!(windows) {
+        outfile
+    } else {
+        bun_paths::basename(outfile)
+    };
+    if cfg!(not(windows)) && root_dir != Fd::cwd() {
+        return Ok(path::Path::from(name));
+    }
+    let mut cwd_buf = bun_paths::path_buffer_pool::get();
+    let len = bun_sys::getcwd(&mut cwd_buf)?;
+    Ok(path::Path::resolve(&[&cwd_buf[..len], name]))
+}
+
 pub fn to_executable(
     target: &CompileTarget,
     output_files: &[OutputFile],
@@ -3234,12 +3157,49 @@ pub fn to_executable(
             .map(|program| &mut *program.image),
     };
     let mut payload = PayloadParts::new(&mut bytes, image, image_outside_graph);
+    let output_path = match output_path(root_dir, outfile) {
+        Ok(path) => path,
+        Err(err) => {
+            return Ok(CompileResult::fail_fmt(format_args!(
+                "failed to get the current directory: {}",
+                bstr::BStr::new(err.name())
+            )));
+        }
+    };
+    // Beside the output file, so that a rename puts it in place.
+    let mut temp_name_buf = bun_paths::path_buffer_pool::get();
+    let temp_name = match bun_fs::FileSystem::tmpname(
+        b"bun-build",
+        &mut temp_name_buf[..],
+        // tmpname OR's this seed with nano_timestamp(). milli_timestamp() is a
+        // bit-subset of nanos and so adds zero entropy; fast_random() is seeded
+        // from the OS CSPRNG per process, which keeps concurrent
+        // `bun build --compile` invocations from colliding on the same temp
+        // name in a shared directory (the per-process counter is always 0 here).
+        bun_core::fast_random(),
+    ) {
+        Ok(name) => name,
+        Err(e) => {
+            return Ok(CompileResult::fail_fmt(format_args!(
+                "failed to get temporary file name: {}",
+                <&str>::from(e)
+            )));
+        }
+    };
+    let temp_path = path::Path::from_parts(&[output_path.dirname().unwrap_or(b""), temp_name]);
+    #[cfg(windows)]
+    let temp_w = bun_sys::win32_path(&temp_path, bun_sys::Tag::rename)?;
+    #[cfg(windows)]
+    let _unfinished = UnfinishedFile::new(&temp_w);
+    #[cfg(not(windows))]
+    let _unfinished = UnfinishedFile::new(root_dir, &temp_path);
     let Some(injected) = inject(
         &mut payload,
         &self_exe,
         windows_options,
         target,
         root_dir,
+        &temp_path,
         &mut injection,
     ) else {
         // inject() has already printed the specific error.
@@ -3260,25 +3220,7 @@ pub fn to_executable(
 
     #[cfg(windows)]
     {
-        let temp_path: &[u8] = injected.temp_path.as_bytes();
-
-        // Build the absolute destination path
-        // On Windows, we need an absolute path for MoveFileExW
-        // Get the current working directory and join with outfile
-        let mut cwd_buf = bun_paths::path_buffer_pool::get();
-        let cwd_path: &[u8] = match bun_sys::getcwd(&mut cwd_buf) {
-            Ok(len) => &cwd_buf[..len],
-            Err(e) => {
-                return Ok(CompileResult::fail_fmt(format_args!(
-                    "Failed to get current directory: {}",
-                    bstr::BStr::new(e.name())
-                )));
-            }
-        };
-        let dest_path: &[u8] = &path::Path::resolve(&[cwd_path, outfile]);
-
-        let temp_w = bun_sys::win32_path(temp_path, bun_sys::Tag::rename)?;
-        let dest_w = bun_sys::win32_path(dest_path, bun_sys::Tag::rename)?;
+        let dest_w = bun_sys::win32_path(&output_path, bun_sys::Tag::rename)?;
 
         // Close the file handle before moving (Windows requires this)
         drop(injected.file);
@@ -3287,9 +3229,7 @@ pub fn to_executable(
         if let Err(err) = windows::MoveFileExW(
             &temp_w,
             &dest_w,
-            windows::MOVEFILE_COPY_ALLOWED
-                | windows::MOVEFILE_REPLACE_EXISTING
-                | windows::MOVEFILE_WRITE_THROUGH,
+            windows::MOVEFILE_REPLACE_EXISTING | windows::MOVEFILE_WRITE_THROUGH,
         ) {
             let err = err.to_e();
             if err == bun_sys::SystemErrno::EISDIR {
@@ -3300,7 +3240,7 @@ pub fn to_executable(
             }
             return Ok(CompileResult::fail_fmt(format_args!(
                 "failed to move executable to {}: {}",
-                bstr::BStr::new(dest_path),
+                bstr::BStr::new(output_path.as_bytes()),
                 err
             )));
         }
@@ -3335,13 +3275,16 @@ pub fn to_executable(
 
     #[cfg(not(windows))]
     {
-        let temp_posix: &ZStr = &injected.temp_path;
-        let outfile_posix = path::Path::from(bun_paths::basename(outfile));
-
-        let temp_dir = injected.temp_path.dir();
-        if let Err(e) =
-            bun_sys::move_file_z_with_handle(fd, temp_dir, temp_posix, root_dir, &outfile_posix)
-        {
+        let rename = || Syscall::renameat(root_dir, &temp_path, root_dir, &output_path);
+        let renamed = rename().or_else(|err| {
+            if err.get_errno() != E::EISDIR {
+                return Err(err);
+            }
+            // An empty directory is replaced.
+            let _ = Syscall::rmdirat(root_dir, &output_path);
+            rename()
+        });
+        if let Err(e) = renamed {
             if e.get_errno() == bun_errno::SystemErrno::EISDIR {
                 return Ok(CompileResult::fail_fmt(format_args!(
                     "{} is a directory. Please choose a different --outfile or delete the directory",
@@ -3350,7 +3293,7 @@ pub fn to_executable(
             } else {
                 return Ok(CompileResult::fail_fmt(format_args!(
                     "failed to rename {} to {}: {}",
-                    bstr::BStr::new(temp_posix.as_bytes()),
+                    bstr::BStr::new(temp_path.as_bytes()),
                     bstr::BStr::new(outfile),
                     bstr::BStr::new(e.name())
                 )));

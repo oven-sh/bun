@@ -168,8 +168,6 @@ const prototypesWithoutConstructor = [
   "%Comment%.prototype",
   "%CronJob%.prototype",
   "%DTLSSessionHandle%.prototype",
-  "%DebugHTTPSServer%.prototype",
-  "%DebugHTTPServer%.prototype",
   "%DocEnd%.prototype",
   "%DocType%.prototype",
   "%DoneCallback%.prototype",

@@ -13,8 +13,8 @@ use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, Bound, Decl, InitialState, Parent, SymbolId};
 use bun_sema::fold::{Constant, Decision, FoldedValue};
 use bun_sema::hir::{
-    self, BinOp, Chain, ExprId, ExprKind, MemberKey, NodeData, PatId, PatKind, PropKey, PropKind,
-    StmtKind, UnOp, VarDeclId, VarKind,
+    self, BinOp, Branches, Chain, ExprId, ExprKind, MemberKey, NodeData, PatId, PatKind, PropKey,
+    PropKind, StmtKind, UnOp, VarDeclId, VarKind,
 };
 use bun_sema::program::Sym;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -479,12 +479,14 @@ impl FileBinder<'_, '_> {
             return add_holder(roots, holders, symbol, call, view, answer, None);
         }
         let (hir, bound) = (self.hir, self.bound);
+        if let (_, Parent::VarInit(declaration)) = self.find_use_behind_known_conditions(call)
+            && let Some(symbol) = self.find_holder_declared_by(declaration)
+        {
+            self.imports.unread_sites.push((call, false));
+            return add_holder(roots, holders, symbol, call, view, answer, None);
+        }
         match bound.parent_of_expr(find_outermost_type_assertion(hir, bound, call)) {
             Parent::VarInit(declaration) => {
-                if let Some(symbol) = self.find_holder_declared_by(declaration) {
-                    self.imports.unread_sites.push((call, false));
-                    return add_holder(roots, holders, symbol, call, view, answer, None);
-                }
                 if self.bind_pattern(hir[declaration].pat, answer) {
                     return self.imports.unread_sites.push((call, false));
                 }
@@ -501,6 +503,33 @@ impl FileBinder<'_, '_> {
         match self.bind_member_path(call, answer) {
             true => self.look_at(answer),
             false => self.imports.unread_sites.push((call, false)),
+        }
+    }
+
+    /// `const lib = feature("LIB") ? require("./lib") : null`, where the build knows the condition.
+    pub(super) fn find_use_behind_known_conditions(&self, mut value: ExprId) -> (ExprId, Parent) {
+        let (hir, bound, decisions) = (self.hir, self.bound, &self.analysis.decisions);
+        loop {
+            value = find_outermost_type_assertion(hir, bound, value);
+            let Some(chosen_by) = parent_expression(bound, value) else {
+                return (value, bound.parent_of_expr(value));
+            };
+            let ExprKind::Cond { test, branches } = hir[chosen_by].kind else {
+                return (value, Parent::Expr(chosen_by));
+            };
+            let Branches { yes, no } = hir.branches(branches);
+            let other = if yes == value { no } else { yes };
+            let is_chosen = !self.context.runs_tests
+                && value != test
+                && decisions.is_dead_expr(other)
+                && matches!(
+                    decisions.constant(hir, hir.skip_type_assertions(test)),
+                    FoldedValue::Constant(_)
+                );
+            if !is_chosen {
+                return (value, Parent::Expr(chosen_by));
+            }
+            value = chosen_by;
         }
     }
 

@@ -207,6 +207,8 @@ const constants = {
   "WARNINGS_LOAD_NODE_EVENTS": "true",
   // `bun compile` replaces the value: false for a program that cannot load node:path, and so cannot have replaced its functions.
   "CAN_LOAD_NODE_PATH": "true",
+  // `bun compile` replaces the value: false for a program that spells the name of every module it loads.
+  "LOADS_BY_UNKNOWN_NAME": "true",
   // `bun compile` replaces the value: true where these files are compiled ahead of time.
   "IS_COMPILED_AHEAD_OF_TIME": "false",
 };

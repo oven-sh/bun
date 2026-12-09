@@ -3094,6 +3094,8 @@ describe("content-type of a response without a body", () => {
     ["an empty Blob", () => new Response(new Blob([]))],
     ["the stream of an empty Blob", () => new Response(new Blob([]).stream())],
     ["an empty string with a 204", () => new Response("", { status: 204 })],
+    ["a tee() branch of a string", () => new Response(new Response("hello").body!.tee()[0])],
+    ["a tee() branch of an empty string", () => new Response(new Response("").body!.tee()[0])],
     [
       "an untyped ReadableStream",
       () =>
@@ -3325,18 +3327,23 @@ describe("a reader gives the same result whether or not the request body has arr
 });
 
 it.each(["hello", "héllo", ""])("sends text/plain for the string body %j after .body was read", async body => {
-  const shapes: Record<string, (res: Response) => Response> = {
+  const checked = (res: Response) => (res.body, res);
+  const shapes: Record<string, (res: Response) => Response | Promise<Response>> = {
     direct: res => res,
-    checked: res => (res.body, res),
+    checked,
     rewrapped: res => new Response(res.body, res),
     cloned: res => res.clone(),
     "the original of a clone": res => (res.clone(), res),
     "checked, then cloned": res => (res.body, res.clone()),
     "a clone, rewrapped": res => new Response(res.clone().body, res),
+    "checked, then a clone that is checked": res => checked(checked(res).clone()),
+    "checked, cloned, then checked again": res => (checked(res).clone(), checked(res)),
+    "checked, then a clone rewrapped": res => new Response(checked(res).clone().body, res),
+    "the stream of its blob": async res => new Response((await res.blob()).stream()),
   };
   using server = Bun.serve({
     port: 0,
-    routes: { "/static": shapes.checked(new Response(body)) },
+    routes: { "/static": checked(new Response(body)) },
     fetch: req => shapes[decodeURIComponent(new URL(req.url).pathname.slice(1))](new Response(body)),
   });
 
@@ -3348,8 +3355,8 @@ it.each(["hello", "héllo", ""])("sends text/plain for the string body %j after 
     expected[shape] = { type: "text/plain;charset=utf-8", text: body };
   }
   expect(actual).toEqual(expected);
-  expect(shapes.checked(new Response(body)).headers.get("content-type")).toBeNull();
-  expect(shapes.rewrapped(new Response(body)).headers.get("content-type")).toBeNull();
+  expect(checked(new Response(body)).headers.get("content-type")).toBeNull();
+  expect(new Response(new Response(body).body, new Response(body)).headers.get("content-type")).toBeNull();
 });
 
 it("unix socket connection in Bun.serve", async () => {

@@ -1543,8 +1543,8 @@ std::pair<JSReadableStream*, JSReadableStream*> readableStreamTee(JSGlobalObject
         ? readableByteStreamTee(globalObject, stream)
         : readableStreamDefaultTee(globalObject, stream);
     RETURN_IF_EXCEPTION(scope, failure);
-    // Branches that script asked for are the program's streams, so they lose `BodyFacts::NATIVE_STREAM`. A clone's keep it.
-    uint8_t facts = stream->m_bodyFacts & (isBodyClone ? 0xff : ~0x2);
+    // Branches that script asked for are the program's streams, so they lose `BodyFacts::STRING` and `BodyFacts::NATIVE_STREAM`. A clone's keep them.
+    uint8_t facts = stream->m_bodyFacts & (isBodyClone ? 0xff : ~0x3);
     branches.first->m_bodyFacts = facts;
     branches.second->m_bodyFacts = facts;
     return branches;

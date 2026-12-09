@@ -530,7 +530,12 @@ impl ReadableStream {
         recommended_chunk_size: webcore::blob::SizeType,
     ) -> JsResult<JSValue> {
         let Some(store) = blob.store.get() else {
-            return ReadableStream::empty(cx.global());
+            let stream = ReadableStream::empty(cx.global())?;
+            let facts = blob.body_facts.get();
+            if !facts.is_empty() {
+                Self::set_body_facts(stream, facts);
+            }
+            return Ok(stream);
         };
         let stream = match &store.data {
             webcore::blob::store::Data::Bytes(_) => {

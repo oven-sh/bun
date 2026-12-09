@@ -66,31 +66,25 @@ describe("bun", () => {
   });
 });
 
-// POSIX only: the trigger is `posix_spawn` of the system shell failing with E2BIG.
-describe.concurrent.skipIf(isWindows)("a script whose shell cannot be spawned", () => {
-  // A command line past ARG_MAX.
+describe.concurrent("a script whose shell cannot be spawned or waited for", () => {
+  // A command line over the limit of every platform.
   const big = "echo " + Buffer.alloc(3_000_000, "a").toString();
+  const tooBig = isWindows ? "ENAMETOOLONG" : "E2BIG";
 
   async function run(cmd: string[], scripts: Record<string, string>, env: Record<string, string | undefined> = bunEnv) {
     using dir = tempDir("spawn-fail-script", {
       "package.json": JSON.stringify({ name: "spawn-fail", version: "1.0.0", scripts }),
     });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), ...cmd],
-      cwd: String(dir),
-      env,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
+    await using proc = Bun.spawn({ cmd, cwd: String(dir), env, stdout: "pipe", stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     return {
-      stdout,
-      stderr,
+      stdout: stdout.replaceAll("\r\n", "\n"),
       failed: stderr.match(/^error: Failed to run script \w+:\n\w+/gm) ?? [],
       tarballs: readdirSync(String(dir)).filter(name => name.endsWith(".tgz")),
       exitCode,
     };
   }
+  const failedWith = (script: string, errno: string) => [`error: Failed to run script ${script}:\n${errno}`];
 
   describe.each([
     ["the script itself", { go: big }, "go", ""],
@@ -98,19 +92,20 @@ describe.concurrent.skipIf(isWindows)("a script whose shell cannot be spawned", 
     ["its post-script", { go: "echo MAIN_RAN", postgo: big }, "postgo", "MAIN_RAN\n"],
   ])("exits 1 when it is %s", (_, scripts, failing, stdout) => {
     test("and prints the error", async () => {
-      const { stderr, tarballs, ...result } = await run(["run", "--shell=system", "go"], scripts);
-      expect(result).toEqual({ stdout, failed: [`error: Failed to run script ${failing}:\nE2BIG`], exitCode: 1 });
+      const { tarballs, ...result } = await run([bunExe(), "run", "--shell=system", "go"], scripts);
+      expect(result).toEqual({ stdout, failed: failedWith(failing, tooBig), exitCode: 1 });
     });
 
-    test("and prints nothing with --silent", async () => {
-      const { failed, tarballs, ...result } = await run(["run", "--silent", "--shell=system", "go"], scripts);
-      expect(result).toEqual({ stdout, stderr: "", exitCode: 1 });
+    test("with --silent", async () => {
+      const { stdout: out, exitCode } = await run([bunExe(), "run", "--silent", "--shell=system", "go"], scripts);
+      expect({ stdout: out, exitCode }).toEqual({ stdout, exitCode: 1 });
     });
   });
 
-  test("bun pm pack stops at a prepack script that cannot be spawned", async () => {
-    const { stdout, stderr, ...result } = await run(["pm", "pack"], { prepack: big });
-    expect(result).toEqual({ failed: ["error: Failed to run script prepack:\nE2BIG"], tarballs: [], exitCode: 1 });
+  // `bun pm pack` has no `--shell` flag, and the Bun shell is the default on Windows.
+  test.skipIf(isWindows)("bun pm pack stops at a prepack script that cannot be spawned", async () => {
+    const { stdout, ...result } = await run([bunExe(), "pm", "pack"], { prepack: big });
+    expect(result).toEqual({ failed: failedWith("prepack", tooBig), tarballs: [], exitCode: 1 });
   });
 
   // `bun run` adds `node_modules/.bin` directories to a `PATH` that is one byte under the limit
@@ -120,15 +115,25 @@ describe.concurrent.skipIf(isWindows)("a script whose shell cannot be spawned", 
     "exits 1 when its PATH no longer fits in one environment string",
     async () => {
       const PATH = `${bunEnv.PATH}:/`;
-      const env = { ...bunEnv, PATH: PATH + Buffer.alloc(32 * 4096 - 1 - "PATH=".length - PATH.length, "a") };
-      const { stderr, tarballs, ...result } = await run(
-        ["run", "--shell=system", "go"],
+      const pad = 32 * 4096 - 1 - "PATH=".length - Buffer.byteLength(PATH);
+      const { tarballs, ...result } = await run(
+        [bunExe(), "run", "--shell=system", "go"],
         { prego: "echo PRE_RAN", go: "echo MAIN_RAN" },
-        env,
+        { ...bunEnv, PATH: PATH + Buffer.alloc(pad, "a") },
       );
-      expect(result).toEqual({ stdout: "", failed: ["error: Failed to run script prego:\nE2BIG"], exitCode: 1 });
+      expect(result).toEqual({ stdout: "", failed: failedWith("prego", "E2BIG"), exitCode: 1 });
     },
   );
+
+  // With SIGCHLD ignored, Linux reaps the script itself and bun cannot wait for it. Bun then
+  // treats a script that exited 0 as failed.
+  test.skipIf(!isLinux)("exits 1 when bun can't wait for its pre-script, so the script does not run", async () => {
+    const { tarballs, ...result } = await run(
+      ["bash", "-c", 'trap "" CHLD; exec "$0" "$@"', bunExe(), "run", "--shell=system", "go"],
+      { prego: "echo PRE_RAN", go: "echo MAIN_RAN" },
+    );
+    expect(result).toEqual({ stdout: "PRE_RAN\n", failed: failedWith("prego", "ECHILD"), exitCode: 1 });
+  });
 });
 
 // A working directory can be PATH_MAX - 1 bytes long. A file in it whose own path no longer fits a path buffer

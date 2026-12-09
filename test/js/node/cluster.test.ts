@@ -2693,7 +2693,8 @@ test.skipIf(isWindows).concurrent.each([
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "exit 0\n", stderr: "", exitCode: 0 });
 });
 
-test.skipIf(!isIPv6()).concurrent.each([
+// Not concurrent: the server of another test can have the same port on IPv4.
+test.skipIf(!isIPv6()).each([
   ["the primary binds for it", {}],
   ["it binds for itself", { exclusive: true }],
 ])("an http worker's listen({ ipv6Only: true }) takes no IPv4 connection when %s", async (_, extra) => {

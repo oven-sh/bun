@@ -4,7 +4,7 @@ use crate::fold::{Constant, FoldedValue};
 use crate::hir::ExprFlags;
 use crate::module_format::ModuleFormat;
 use crate::resolve::{CodeResolution, SiteResolution};
-use bun_sort_by_number::{SortByNumber, number_of_pair};
+use bun_sort::{SortByNumber, number_of_pair};
 use std::cell::RefCell;
 use std::sync::Arc;
 

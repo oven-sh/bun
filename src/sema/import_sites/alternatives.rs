@@ -33,7 +33,7 @@ use crate::hir::{
 use crate::hir::{CallId, FnKind};
 use crate::util::{FxBuild, FxHashMap, FxHashSet, SharedSort};
 use bun_core::strings;
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::hash_map::Entry;

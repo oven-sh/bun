@@ -13,7 +13,7 @@ use crate::bind::{
     SymbolId, UNREACHABLE, entered_clauses,
 };
 use crate::util::{FxHashSet, SharedSort};
-use bun_sort_by_number::{SortByNumber, number_of_pair};
+use bun_sort::{SortByNumber, number_of_pair};
 use smallvec::{SmallVec, smallvec};
 use std::sync::{Arc, OnceLock};
 

@@ -10,6 +10,7 @@ mod resolve;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct BuiltinClassIndex(pub u32);
+bun_sort::id_key! { BuiltinClassIndex, |it| it.0, |number| BuiltinClassIndex(number); }
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct BuiltinValueIndex(pub u32);

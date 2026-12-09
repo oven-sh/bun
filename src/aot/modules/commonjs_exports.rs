@@ -47,7 +47,7 @@ use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::module_format::ThisPositions;
 use bun_sema::program::{FileId, Sym};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 use smallvec::{SmallVec, smallvec};
 use std::cell::OnceCell;
 

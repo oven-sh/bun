@@ -5,7 +5,7 @@
 
 use crate::program::FileId;
 use crate::session::Arena;
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 
 pub struct Component<'s> {
     /// In program order.

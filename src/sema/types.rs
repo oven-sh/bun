@@ -15,7 +15,7 @@ use crate::util::{
     spread_in_window, spread_of,
 };
 use bun_alloc::{ArenaBox, vec_from_iter_in};
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use smallvec::SmallVec;
 use std::cell::Cell;
@@ -5839,7 +5839,7 @@ impl Visitor for KeyWriter<'_, '_> {
     fn mapper(&mut self, id: MapperId) {
         let types = self.types;
         let mut pairs = types.mapping(id).to_vec();
-        pairs.shared_sort_by(|x, y| types.content_order(x.0, y.0));
+        pairs.shared_sort_by_as_go(|x, y| types.content_order(x.0, y.0));
         pairs.visit(self);
     }
     fn sig(&mut self, id: SigId) {

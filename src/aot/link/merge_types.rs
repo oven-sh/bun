@@ -9,7 +9,7 @@ use crate::ir::{
     TypeTable, Types, drop_each, for_each_mut,
 };
 use crate::statistics::{Stage, StepClock};
-use bun_sort_by_number::{SortByNumber, number_of_signed};
+use bun_sort::{SortByNumber, number_of_signed};
 use core::cmp::Ordering;
 use core::hash::BuildHasher;
 use core::mem::take;

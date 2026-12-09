@@ -50,6 +50,7 @@ macro_rules! define_id {
         impl Default for $name { #[inline] fn default() -> Self { Self::NONE } }
         impl From<u32> for $name { #[inline] fn from(v: u32) -> Self { $name(v) } }
         impl From<$name> for u32 { #[inline] fn from(v: $name) -> u32 { v.0 } }
+        bun_sort::id_key! { $name, |it| it.0, |number| $name(number); }
     )*};
 }
 pub(crate) use define_id;
@@ -88,6 +89,7 @@ define_id!(
     ParenId,
 );
 
+bun_sort::id_key! { Atom, |it| it.0, |number| Atom(number); }
 impl From<Atom> for u32 {
     #[inline]
     fn from(v: Atom) -> u32 {

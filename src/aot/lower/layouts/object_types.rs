@@ -1,4 +1,4 @@
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 use core::cell::{Cell, RefCell};
 use core::cmp::Ordering;
 use std::rc::Rc;

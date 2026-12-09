@@ -6,7 +6,7 @@ mod library_base_tests;
 mod tests;
 
 use bun_sema::util::SharedSort;
-use bun_sort_by_number::number_of_pair;
+use bun_sort::number_of_pair;
 
 use super::beside::{Beside, run_steps_beside};
 use super::grouped::Grouped;

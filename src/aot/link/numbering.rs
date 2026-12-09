@@ -19,7 +19,7 @@ use crate::load::ProgramFile;
 use crate::load::{PerProject, ProjectId};
 use crate::modules;
 use crate::statistics::{Architecture, LimitId, Stage, StepClock};
-use bun_sort_by_number::{SortByNumber, number_of_pair};
+use bun_sort::{SortByNumber, number_of_pair};
 use core::convert::identity;
 use core::mem::replace;
 

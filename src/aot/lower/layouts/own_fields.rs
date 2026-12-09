@@ -1,5 +1,5 @@
 use bun_sema::hir::MemberId;
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
 
 use crate::ir::PropertyKeyId;

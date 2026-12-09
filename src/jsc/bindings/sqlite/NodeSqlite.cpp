@@ -2369,25 +2369,26 @@ bool JSStatementSync::bindParams(JSGlobalObject* globalObject, ThrowScope& scope
     // "?2", …) but Node treats those as positional — only `$foo` /
     // `:foo` / `@foo` are skipped here.
     int anonIdx = 1;
-    bool skippedNamed = false;
+    // The positional values went past a named parameter that the object gave no value.
+    bool skippedUnbound = false;
     for (size_t i = anonStart; i < argc; ++i) {
         while (true) {
             const char* name = sqlite3_bind_parameter_name(m_stmt.get(), anonIdx);
             if (name == nullptr || name[0] == '?') break;
-            skippedNamed = true;
+            if (!(keysInOrder ? anonIdx < namedEnd : boundByName.quickGet(static_cast<size_t>(anonIdx))))
+                skippedUnbound = true;
             ++anonIdx;
         }
         if (!bindValue(globalObject, scope, anonIdx, callFrame->argument(i))) return false;
         ++anonIdx;
     }
 
-    // A parameter this call gave no value is NULL. Not with sqlite3_clear_bindings() before the binds: it expires a
-    // statement whose plan read a bound value, and every call then compiles the SQL again. As Statement::BindParams in
-    // https://github.com/nodejs/node/blob/eb663fe6f4/src/node_sqlite.cc, with a record only for keys out of order:
-    // the positional values went, in order, to the anonymous parameters below `anonIdx`.
+    // A parameter that this call gave no value is NULL, as in Statement::BindParams of
+    // https://github.com/nodejs/node/blob/eb663fe6f4/src/node_sqlite.cc. Without `skippedUnbound`, every
+    // parameter below `anonIdx` has a value: the positional ones in order, the named ones from the object.
     if (!m_mayHaveBindings)
         return true;
-    int first = keysInOrder && !skippedNamed ? std::max(namedEnd, anonIdx) : 1;
+    int first = skippedUnbound ? 1 : keysInOrder ? std::max(namedEnd, anonIdx) : anonIdx;
     for (int i = first; i <= paramCount; ++i) {
         if (keysInOrder ? i < namedEnd : boundByName.quickGet(static_cast<size_t>(i))) continue;
         if (i < anonIdx) {
@@ -3415,9 +3416,14 @@ JSStatementSync* JSNodeSqliteTagStore::prepare(JSGlobalObject* globalObject, Thr
         if (!stmtObj->bindValue(globalObject, scope, i + 1, v))
             return nullptr;
     }
-    // With a `?` in the text of the template there are more parameters than values. The rest is NULL.
-    for (; i < paramCount; ++i)
-        sqlite3_bind_null(stmt, i + 1);
+    // The text of a template can have a `?` of its own. The cached statement is the same as for a template
+    // with a value there, so the parameters after the last value are NULL and not what that call bound.
+    for (; i < paramCount; ++i) {
+        if (sqlite3_bind_null(stmt, i + 1) != SQLITE_OK) [[unlikely]] {
+            throwSqliteError(globalObject, scope, db->connection());
+            return nullptr;
+        }
+    }
     return stmtObj;
 }
 

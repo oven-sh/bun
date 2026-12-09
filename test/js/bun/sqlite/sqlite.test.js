@@ -5296,6 +5296,51 @@ describe("a bind that fails keeps the values of a run of the same Statement", ()
     expect([...iterator]).toEqual([innerRow(2), innerRow(3)]);
   });
 
+  // A parameter without a value is bound to NULL, and SQLite binds only a statement that no run is in the middle of.
+  // A parameter with a value has always thrown this.
+  describe("a trap of a Proxy that has no value for the parameter", () => {
+    const misuse = expect.objectContaining({ code: "SQLITE_MISUSE", message: "bad parameter or other API misuse" });
+    const absent = start =>
+      new Proxy(
+        {},
+        {
+          getOwnPropertyDescriptor() {
+            start();
+            return undefined;
+          },
+        },
+      );
+
+    it("and leaves an iterator on a row: the call throws, and the iterator keeps its rows", () => {
+      using db = open();
+      const q = db.query(NAMED);
+      let iterator;
+      const values = absent(() => {
+        if (iterator) return;
+        iterator = q.iterate({ $p: "inner", $s: "inner" });
+        iterator.next();
+      });
+
+      expect(() => q.all(values)).toThrow(misuse);
+      bindOther(db);
+      expect([...iterator]).toEqual([innerRow(2), innerRow(3)]);
+    });
+
+    it("and runs the statement with all(): the call throws", () => {
+      using db = open();
+      const q = db.query(NAMED);
+      let ran = false;
+      const values = absent(() => {
+        if (ran) return;
+        ran = true;
+        q.all({ $p: "inner", $s: "inner" });
+      });
+
+      expect(() => q.all(values)).toThrow(misuse);
+      expect(q.all({ $p: "next", $s: "next" }).map(row => row.p)).toEqual(["next", "next", "next"]);
+    });
+  });
+
   // In a child: SQLite itself reads the bytes of the freed copy, and a build with ASAN stops there. 5000 bytes is past
   // SQLite's lookaside of 1200 bytes, so the copy is an allocation of its own.
   it("an iterator reads the whole text of its own run", async () => {

@@ -962,8 +962,6 @@ struct SQLiteBinder {
             return false;
         }
 
-        // No sqlite3_clear_bindings(): it expires a statement whose plan read a bound value, so the next step would
-        // compile the SQL again. A parameter that gets no value is bound to NULL instead.
         if (named)
             return bindNamed(named);
 
@@ -1010,9 +1008,8 @@ private:
         return false;
     }
 
-    // For the parameters that a call gives no value, and for those after a value that failed to bind: a later call
-    // without values must not run with what an earlier call bound there. Comes after the throw, because a bind that
-    // works resets the error of the connection. A statement that script left on a row refuses with SQLITE_MISUSE.
+    // A later call without values must not run with what an earlier call bound to a parameter that this call gave
+    // no value, or none after a value that failed. After the throw: a bind that works resets the connection's error.
     NEVER_INLINE void bindNullFrom(int first)
     {
         if (!isStillAlive())
@@ -2660,8 +2657,6 @@ void JSSQLStatement::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 
 DEFINE_VISIT_CHILDREN(JSSQLStatement);
 
-// How often sqlite3_step() compiled the SQL of the statement again. SqliteColumnNames::changed() sets it back to 0
-// in every run that returns a row.
 JSC_DEFINE_HOST_FUNCTION(jsSQLStatementReprepareCountForTesting, (JSC::JSGlobalObject*, JSC::CallFrame* callFrame))
 {
     auto* statement = dynamicDowncast<JSSQLStatement>(callFrame->argument(0));

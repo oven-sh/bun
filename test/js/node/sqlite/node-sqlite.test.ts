@@ -920,14 +920,13 @@ describe("DatabaseSync.prototype.function()", () => {
     db.close();
   });
 
-  test("re-entering a statement from a bind-parameter getter is not guarded (Node parity)", () => {
+  test("re-entering a statement from a bind-parameter getter is not guarded", () => {
     // The isStepping() guard only covers the mid-VDBE case above. bindParams
     // runs BEFORE SteppingScope, so a getter that re-enters the same
-    // statement passes the guard: it clears the outer's bindings, binds and
-    // steps its own, then the outer resumes binding. Node has no guard at
-    // all here; assert Bun matches Node's observable behavior (the inner
-    // call's bindings win for keys it binds; the outer's later keys
-    // overwrite).
+    // statement passes the guard: it binds and steps its own values, then
+    // the outer resumes binding. The inner call's bindings win for keys it
+    // binds; the outer's later keys overwrite. Node v26.3 did the same.
+    // Node v26.12 throws ERR_INVALID_STATE for the inner call.
     const db = new DatabaseSync(":memory:");
     const stmt = db.prepare("SELECT :a AS a, :b AS b");
     let inner;
@@ -938,7 +937,7 @@ describe("DatabaseSync.prototype.function()", () => {
         return 2;
       },
     };
-    // Inner call clears+rebinds+steps+resets while :a=1 was already bound;
+    // Inner call rebinds+steps+resets while :a=1 was already bound;
     // outer resumes binding only :b, so :a keeps the inner's value.
     expect(stmt.get(params)).toEqual({ __proto__: null, a: 10, b: 2 });
     expect(inner).toEqual({ __proto__: null, a: 10, b: 20 });
@@ -1304,31 +1303,76 @@ describe("binding without sqlite3_clear_bindings()", () => {
     });
   });
 
-  test("a getter that runs the statement with other values does not leave them in the call that reads it", () => {
+  // As in Node since nodejs/node#66983. Before, the parameters were NULL after a call that threw.
+  describe("a call that throws while it binds", () => {
+    const SQL = "SELECT $a AS a, ? AS b, $c AS c, ? AS d";
+    const nulls = { __proto__: null, a: null, b: null, c: null, d: null };
+    const throwing: [string, (statement: StatementSync) => unknown, string, string][] = [
+      ["a positional value that cannot be bound", s => s.get({ a: "A", c: "C" }, "B", Symbol() as any), "ERR_INVALID_ARG_TYPE", "SELECT 'A' AS a, 'B' AS b, 'C' AS c, NULL AS d"], // prettier-ignore
+      ["a named value that cannot be bound", s => s.get({ a: "A", c: Symbol() as any }, "B", "D"), "ERR_INVALID_ARG_TYPE", "SELECT 'A' AS a, NULL AS b, NULL AS c, NULL AS d"], // prettier-ignore
+      ["a BigInt that is too large", s => s.get({ a: "A" }, 2n ** 64n), "ERR_INVALID_ARG_VALUE", "SELECT 'A' AS a, NULL AS b, NULL AS c, NULL AS d"], // prettier-ignore
+      ["an unknown named parameter", s => s.get({ a: "A", nope: 1 }), "ERR_INVALID_STATE", "SELECT 'A' AS a, NULL AS b, NULL AS c, NULL AS d"], // prettier-ignore
+      ["a getter that throws", s => s.get({ a: "A", get c() { throw Object.assign(new Error("from the getter"), { code: "GETTER" }); } }), "GETTER", "SELECT 'A' AS a, NULL AS b, NULL AS c, NULL AS d"], // prettier-ignore
+      ["too many positional values", s => s.get("B", "D", "E"), "ERR_SQLITE_ERROR", "SELECT NULL AS a, 'B' AS b, NULL AS c, 'D' AS d"], // prettier-ignore
+    ];
+
+    test.each(throwing)("on a new statement: %s", (_, call, code, expanded) => {
+      const db = new DatabaseSync(":memory:");
+      const statement = db.prepare(SQL);
+      expect(() => call(statement)).toThrow(expect.objectContaining({ code }));
+      expect(statement.expandedSQL).toBe(expanded);
+      expect(statement.get()).toEqual(nulls);
+      expect(statement.expandedSQL).toBe("SELECT NULL AS a, NULL AS b, NULL AS c, NULL AS d");
+      db.close();
+    });
+
+    test.each(throwing)("keeps the values of the call before it: %s", (_, call, code, expanded) => {
+      const db = new DatabaseSync(":memory:");
+      const statement = db.prepare(SQL);
+      expect(statement.get({ a: "a0", c: "c0" }, "b0", "d0")).toEqual({ __proto__: null, a: "a0", b: "b0", c: "c0", d: "d0" }); // prettier-ignore
+      expect(() => call(statement)).toThrow(expect.objectContaining({ code }));
+      // What the call bound before it threw is over the values of the call before. Nothing is NULL.
+      const kept = { a: "a0", b: "b0", c: "c0", d: "d0" };
+      expect(statement.expandedSQL).toBe(expanded.replace(/NULL AS (\w)/g, (_, name: keyof typeof kept) => `'${kept[name]}' AS ${name}`)); // prettier-ignore
+      expect(statement.get()).toEqual(nulls);
+      db.close();
+    });
+  });
+
+  // SQLite binds, or refuses, only a statement that is not on a row.
+  test("a call whose values start another run of the statement throws", () => {
     const db = new DatabaseSync(":memory:");
-    const statement = db.prepare("SELECT $a AS a, ? AS b, $c AS c, ? AS d");
-    let inner;
-    const outer = statement.get({
-      get c() {
-        inner = statement.get({ a: "inner a" }, "inner b", "inner d");
-        return "outer c";
+    db.exec("CREATE TABLE t (n); INSERT INTO t VALUES (1), (2), (3)");
+    const statement = db.prepare("SELECT n, $a AS a FROM t ORDER BY n");
+    let inner: ReturnType<StatementSync["iterate"]> | undefined;
+    const values = new Proxy(
+      {},
+      {
+        ownKeys() {
+          inner = statement.iterate({ a: "inner" });
+          inner.next();
+          return [];
+        },
       },
-    });
-    expect({ inner, outer }).toEqual({
-      inner: { __proto__: null, a: "inner a", b: "inner b", c: null, d: "inner d" },
-      outer: { __proto__: null, a: null, b: null, c: "outer c", d: null },
-    });
+    );
+    expect(() => statement.all(values)).toThrow(expect.objectContaining({ code: "ERR_SQLITE_ERROR", errcode: 21 }));
     db.close();
   });
 
+  // One cached statement serves every template with the same text around its values. Node v26.12 throws for a `?`
+  // in that text.
   test("a tag store gives NULL to the parameters that its values do not reach", () => {
     const db = new DatabaseSync(":memory:");
     const sql = db.createTagStore();
-    const get = (a: unknown) => sql.get`SELECT ${a} AS a, ? AS b`;
-    expect([get(1), get(2)]).toEqual([
-      { __proto__: null, a: 1, b: null },
-      { __proto__: null, a: 2, b: null },
-    ]);
+    const row = (a: unknown, b: unknown) => ({ __proto__: null, a, b });
+    expect([
+      sql.get`SELECT ${1} AS a, ${2} AS b`,
+      sql.get`SELECT ${3} AS a, ? AS b`,
+      sql.get`SELECT ${4} AS a, ${5} AS b`,
+      sql.get`SELECT ? AS a, ? AS b`,
+      sql.all`SELECT ${6} AS a, ? AS b`,
+    ]).toEqual([row(1, 2), row(3, null), row(4, 5), row(null, null), [row(6, null)]]);
+    expect(sql.size).toBe(1);
     db.close();
   });
 

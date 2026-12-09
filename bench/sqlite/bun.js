@@ -45,11 +45,13 @@ const db = Database.open(join(import.meta.dir, "src", "northwind.sqlite"));
     for (let g = 0; g < 2000; g++) insert.run(g, 0);
   })();
 
-  // SQLite compiles a statement again when a value that its plan read changes. A call must not cause that itself.
+  // SQLite compiles a statement again when a value that its plan read moves between {0, 1} and another value.
+  const ordered = "SELECT id FROM t WHERE g = ? ORDER BY pos";
   for (const [name, sql, value] of [
-    ["a number", "SELECT id FROM t WHERE g = ? ORDER BY pos", i => (i % 1000) + 2],
-    ["0 or 1", "SELECT id FROM t WHERE g = ? ORDER BY pos", i => i & 1],
-    ["no ORDER BY", "SELECT id FROM t WHERE g = ?", i => (i % 1000) + 2],
+    ["2..1001", ordered, i => (i % 1000) + 2],
+    ["0, 1 in turns", ordered, i => i & 1],
+    ["1, 2, 3 in turns", ordered, i => (i % 3) + 1],
+    ["2..1001", "SELECT id FROM t WHERE g = ?", i => (i % 1000) + 2],
   ]) {
     const statement = memory.prepare(sql);
     let i = 0;

@@ -776,14 +776,14 @@ impl Run<'_> {
                 text: Some(text.clone()),
                 size: text.len() as u64,
             };
-            let linted = typed::lint(
+            let (linted, _) = typed::lint(
                 context,
                 self.environment,
                 &[file],
                 false,
                 &on_circular_fixes,
             );
-            if let Some(Ok(result)) = linted.into_iter().next() {
+            if let Some(Some(result)) = linted.into_iter().next() {
                 return Ok(Linted {
                     results: vec![result],
                     files: 1,
@@ -1007,22 +1007,25 @@ impl Run<'_> {
             let (targets, files): (Vec<&Target>, Vec<Typed>) = with_types.into_iter().unzip();
             // The type check only starts when those rules are done, and until then the threads without a realm have
             // nothing to do. Measured on 12 cores, a run with 9 realms for 12 threads or 6 for 8 got 10 to 16 % shorter,
-            // one with 6 for 12 stayed the same, and one with 3 for 8 got 14 % longer.
+            // one with 6 for 12 stayed the same, and one with 3 for 8 or 5 for 12 got 11 to 14 % longer. Only the realms
+            // that are sure to get memory count: the others start late, and realms of 400 MB stayed 5 for 12.
             let threads = pool.threads();
-            let js_rules_first = 3 * realms_for(size, threads) >= 2 * threads;
-            let linted = typed::lint(
+            let realms = realms_for(size, threads).min(context.js_plugins.realms_that_fit());
+            let js_rules_first = 3 * realms >= 2 * threads;
+            let (linted, mut done) = typed::lint(
                 context,
                 self.environment,
                 &files,
                 js_rules_first,
                 &on_circular_fixes,
             );
-            for (target, result) in targets.into_iter().zip(linted) {
+            for (index, (target, result)) in targets.into_iter().zip(linted).enumerate() {
                 match result {
-                    Ok(result) => results.push(result),
-                    Err(done) => {
+                    Some(result) => results.push(result),
+                    None => {
                         without_types.push(target);
-                        js_done.extend(done.map(|it| (&target.path[..], Guarded::new(Some(it)))));
+                        let done = done.remove(&index).map(|it| Guarded::new(Some(it)));
+                        js_done.extend(done.map(|it| (&target.path[..], it)));
                     }
                 }
             }

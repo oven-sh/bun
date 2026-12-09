@@ -82,7 +82,7 @@ impl From<Vec<u8>> for Failure {
 
 /// Everything that decides what [`Host::run_block`] returns for a text, other than how its file is parsed.
 #[derive(PartialEq, Eq, Debug)]
-pub struct RunKey {
+pub(crate) struct BlockKey {
     /// Its length and hash.
     text: (usize, u64),
     settings: u32,
@@ -93,22 +93,22 @@ pub struct RunKey {
     physical_path_len: Option<usize>,
 }
 
-impl RunKey {
+impl BlockKey {
     /// The arguments are those of [`Host::run_block`]. `text` is the file's.
-    pub fn new<'c>(
+    pub(crate) fn new<'c>(
         text: &[u8],
         settings: &FileSettings,
         enabled: impl Iterator<Item = &'c Configured>,
         wants_fixes: bool,
         physical_path_len: Option<usize>,
-    ) -> RunKey {
+    ) -> BlockKey {
         let (mut count, mut rules) = (0, bun_wyhash::Wyhash::init(0));
         for configured in enabled {
             count += 1;
             rules.update(&(configured.json.len() as u64).to_le_bytes());
             rules.update(&configured.json);
         }
-        RunKey {
+        BlockKey {
             text: (text.len(), bun_wyhash::hash(text)),
             settings: settings.id,
             rules: (count, rules.final_()),
@@ -681,7 +681,7 @@ impl<'e> Host<'e> {
     /// `parse_again` is used if the calling thread has no realm: the thread that has one then parses the text itself.
     ///
     /// Returns the reports and the indices of the variables that rules marked as used, for [`Host::mark_used`].
-    pub fn run_block<'a>(
+    pub(crate) fn run_block<'a>(
         &self,
         file: &'a File<'a>,
         settings: &FileSettings,
@@ -735,7 +735,7 @@ impl<'e> Host<'e> {
 
     /// Sets ESLint's `variable.eslintUsed` for the variables that [`Host::run_block`] returned. `file` has the text
     /// that the rules ran on.
-    pub fn mark_used<'a>(file: &'a File<'a>, used: &[u32]) {
+    pub(crate) fn mark_used<'a>(file: &'a File<'a>, used: &[u32]) {
         scopes::mark_used(file, used.iter().copied());
     }
 

@@ -156,7 +156,7 @@ pub type JsSlot = bun_threading::Guarded<Option<JsDone>>;
 
 /// What the rules of JavaScript plugins did on a text.
 pub struct JsDone {
-    key: js_plugin::RunKey,
+    key: js_plugin::BlockKey,
     /// The rules that didn't run because they ask for types.
     asked_for_types: Vec<Arc<js_plugin::Rule>>,
     /// What [`Host::run_block`](js_plugin::Host::run_block) returned for the other rules. `None` if there weren't any.
@@ -786,7 +786,7 @@ impl<S: RuleSet> Linter<S> {
         ) && !running_js.is_empty()
         {
             let key = || {
-                js_plugin::RunKey::new(
+                js_plugin::BlockKey::new(
                     file.text(),
                     settings,
                     running_js.iter().map(|it| &**it.configured),

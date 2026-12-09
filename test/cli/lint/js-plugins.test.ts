@@ -5226,7 +5226,7 @@ describe.concurrent("JavaScript plugins and threads", () => {
     timeout,
   );
 
-  // That's the case if nearly every thread has a VM: with `--threads 1` here.
+  // That's the case if nearly every thread has a VM and the machine has the memory for them: here, with one thread.
   describe("with types, the threads that have a VM run the JavaScript rules before the files are type checked", () => {
     const typed = (rules: string, files = `["**/*.ts"]`) => `{
       files: ${files},
@@ -5241,6 +5241,8 @@ describe.concurrent("JavaScript plugins and threads", () => {
     const ranFirst = (stderr: string) => /ms of rules before the type check/.test(stderr);
     const endingWith = (stdout: string, end: string) => stdout.split("\n").filter(it => it.endsWith(end)).length;
     const linesOf = (text: string) => text.trim().split("\n").sort();
+    // The number of VMs that are sure to fit depends on the machine's free memory, so set it explicitly.
+    const memory = { BUN_LINT_MEMORY: String(64 * 2 ** 30) };
 
     // `runs.txt` gets a line each time a rule runs on a file.
     const seen = `
@@ -5269,9 +5271,9 @@ describe.concurrent("JavaScript plugins and threads", () => {
           "src/plain.js": "export const c = 1;\n",
         };
         for (let i = 0; i < 4; i++) files[`src/${i}.ts`] = awaits;
-        const run = async (threads: string) => {
+        const run = async (threads: string, variables = memory) => {
           const args = ["-f", "unix", "--timing", "--threads", threads, "src"];
-          const { stdout, stderr, exitCode, files: read } = await lint(files, args, ["runs.txt"]);
+          const { stdout, stderr, exitCode, files: read } = await lint(files, args, ["runs.txt"], variables);
           return {
             seen: endingWith(stdout, ": seen [Error/own/seen]"),
             withTypes: endingWith(stdout, "[Error/@typescript-eslint/await-thenable]"),
@@ -5281,12 +5283,16 @@ describe.concurrent("JavaScript plugins and threads", () => {
             exitCode,
           };
         };
-        const [one, four] = await Promise.all([run("1"), run("4")]);
+        // A VM is assumed to need 2 GB, and half of the memory is for VMs.
+        const short = { BUN_LINT_MEMORY: String(3 * 2 ** 30) };
+        const [one, four, shortOfMemory] = await Promise.all([run("1"), run("4"), run("1", short)]);
         const runs = ["0.ts", "1.ts", "2.ts", "3.ts", "plain.js"].map(it => `${it} seen []`);
         expect(one).toEqual({ seen: 5, withTypes: 4, runs, ranFirst: true, waited: 0, exitCode: 1 });
         // One VM for four threads: the files are type checked at once, and each thread waits for the VM with its file.
         expect(four).toEqual({ ...one, ranFirst: false, waited: expect.any(Number) });
         expect(four.waited).toBeGreaterThanOrEqual(4);
+        // No VM is sure to fit.
+        expect(shortOfMemory).toEqual({ ...one, ranFirst: false, waited: 4 });
       },
       timeout,
     );
@@ -5306,7 +5312,7 @@ describe.concurrent("JavaScript plugins and threads", () => {
           "src/off.ts": `/* eslint own/seen: "off" */\n${awaits}`,
         };
         const args = ["-f", "unix", "--timing", "--threads", "1", "src"];
-        const { stdout, stderr, exitCode, files: read } = await lint(files, args, ["runs.txt"]);
+        const { stdout, stderr, exitCode, files: read } = await lint(files, args, ["runs.txt"], memory);
         expect({
           reports: stdout
             .split("\n")
@@ -5385,7 +5391,7 @@ describe.concurrent("JavaScript plugins and threads", () => {
         };
         const args = ["-f", "unix", "--timing", "--fix", "--threads", "1", "src"];
         const read = ["src/a.ts", "src/b.ts", "src/plain.js"];
-        const { stdout, stderr, exitCode, files: fixed } = await lint(files, args, read);
+        const { stdout, stderr, exitCode, files: fixed } = await lint(files, args, read, memory);
         expect({
           fixed,
           withTypes: endingWith(stdout, "[Error/@typescript-eslint/await-thenable]"),
@@ -5432,7 +5438,7 @@ describe.concurrent("JavaScript plugins and threads", () => {
         for (let i = 0; i < 4; i++) files[`src/${i}.ts`] = awaits;
         const args = ["-f", "unix", "--timing", "--threads", "1", "src"];
         const run = async (variables: Record<string, string>) => {
-          const { stdout, stderr, exitCode } = await lint(files, args, [], variables);
+          const { stdout, stderr, exitCode } = await lint(files, args, [], { ...memory, ...variables });
           return {
             seen: endingWith(stdout, ": seen [Error/own/seen]"),
             withTypes: endingWith(stdout, "[Error/@typescript-eslint/await-thenable]"),
@@ -5485,7 +5491,7 @@ describe.concurrent("JavaScript plugins and threads", () => {
           "src/a.ts": awaits,
         };
         const args = ["-f", "unix", "--timing", "--quiet", "--threads", "1", "src"];
-        const { stdout, stderr, exitCode, files: read } = await lint(files, args, ["runs.txt"]);
+        const { stdout, stderr, exitCode, files: read } = await lint(files, args, ["runs.txt"], memory);
         expect({
           withTypes: endingWith(stdout, "[Error/@typescript-eslint/await-thenable]"),
           runs: read["runs.txt"],

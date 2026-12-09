@@ -974,17 +974,17 @@ fn run_js_rules_first(
     done
 }
 
-/// Lints `files` with types. `Err` for a file that has to be linted without them, with what the rules of JavaScript
-/// plugins did on it, if they ran. `js_rules_first`: see [`run_js_rules_first`].
+/// Lints `files` with types. `None` for a file that has to be linted without them. The second value has what the rules
+/// of JavaScript plugins did on such a file, if they ran, by the file's index. `js_rules_first`: see
+/// [`run_js_rules_first`].
 pub(crate) fn lint(
     context: &Context,
     environment: &Environment,
     files: &[Typed],
     js_rules_first: bool,
     on_circular_fixes: &dyn Fn(&[u8]),
-) -> Vec<Result<FileResult, Option<JsDone>>> {
+) -> (Vec<Option<FileResult>>, FxHashMap<usize, JsDone>) {
     let mut done: Vec<Option<FileResult>> = files.iter().map(|_| None).collect();
-    // By index in `files`.
     let mut js_done_without_types: FxHashMap<usize, JsDone> = FxHashMap::default();
     let state = |file: &Typed| Fixing {
         current: file.text.clone(),
@@ -1143,8 +1143,5 @@ pub(crate) fn lint(
         }
         pending = next;
     }
-    let results = done.into_iter().enumerate();
-    results
-        .map(|(index, result)| result.ok_or_else(|| js_done_without_types.remove(&index)))
-        .collect()
+    (done, js_done_without_types)
 }

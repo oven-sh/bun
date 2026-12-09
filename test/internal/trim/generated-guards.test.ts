@@ -1,15 +1,17 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { isCI } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { readBuiltinUses } from "../../../scripts/build/trim/builtin-uses.ts";
 import type { BuiltinEntry, BuiltinKind } from "../../../scripts/build/trim/types.ts";
 import { Guards, textOfStaticTableEntry } from "../../../src/codegen/builtins/guards.ts";
+import { createHashTables } from "../../../src/codegen/create-hash-table.ts";
 import { removableFeatures } from "../../../src/codegen/removable-entry-points.ts";
 import { builtinUsesPath, builtinUsesSkipReason, skipNotice } from "./toy-program.ts";
 
-setDefaultTimeout(60_000);
+// CI has a limit of its own.
+if (!isCI) setDefaultTimeout(60_000);
 
 const [feature, otherFeature] = removableFeatures()
   .features.filter(each => !each.isEngine)
@@ -26,20 +28,7 @@ const entry = (id: number, path: string, kind: BuiltinKind, uses: BuiltinEntry["
 const always = (name: string) => ({ feature: name, isConditional: false });
 const sometimes = (name: string) => ({ feature: name, isConditional: true });
 
-const createHashTable = join(import.meta.dir, "../../../src/codegen/create-hash-table.ts");
-
-function generate(tables: string): string {
-  using dir = tempDir("generated-guards", { "tables.cpp": `/* Source for tables.lut.h\n${tables}\n*/\n` });
-  const output = join(String(dir), "tables.lut.h");
-  const { exitCode } = Bun.spawnSync({
-    cmd: [bunExe(), createHashTable, join(String(dir), "tables.cpp"), output],
-    env: bunEnv,
-    stdout: "ignore",
-    stderr: "inherit",
-  });
-  expect(exitCode).toBe(0);
-  return readFileSync(output, "utf8");
-}
+const generate = (tables: string) => createHashTables(tables, "linux");
 
 const valuesOf = (text: string, entryKey: string) =>
   text
@@ -47,7 +36,7 @@ const valuesOf = (text: string, entryKey: string) =>
     .filter(line => line.startsWith(`   { "${entryKey}"_s,`))
     .map(line => line.slice(line.indexOf("{ HashTableValue::")));
 
-describe.skipIf(Bun.which("perl") === null)("create-hash-table.ts", () => {
+describe("create-hash-table.ts", () => {
   test("a table holds the functions themselves: what was removed is replaced where a pointer becomes callable", () => {
     const text = generate(`@begin bunObjectTable
     call    functionCall    DontDelete|Function 2

@@ -143,7 +143,7 @@ test.concurrent("a patch that fails to apply leaves nothing in the temp dir", as
   );
 
   const { stderr, exitCode } = await install(s.projects[0], s);
-  expect(stderr).toContain("failed applying patch file");
+  expect(stderr).toContain("failed to apply the patch file");
   expect(await readdirSorted(s.tmp)).toEqual([".keep"]);
   expect(exitCode).toBe(1);
 });

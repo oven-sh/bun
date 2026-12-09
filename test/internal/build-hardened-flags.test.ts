@@ -241,9 +241,8 @@ test("a hardened build fails by a sentence where the prebuilt WebKit was compile
   const asked = (partial: PartialConfig) =>
     webkit.provides(linuxConfig({ webkit: "prebuilt", ...partial }, String(dir))).requireDefined;
   const symbols = ["JSC__AOT__mapsGuardedPages", "JSC__AOT__startsOnlyWhereItsFileCanBeRead"];
-  expect(asked({ hardened: true, aot: true })).toEqual({ lib: "lib/libJavaScriptCore.a", symbols });
-  expect(asked({ hardened: true, aot: false, lto: true })).toBeUndefined();
-  expect(asked({ aot: true })).toBeUndefined();
+  expect(asked({ hardened: true })).toEqual({ lib: "lib/libJavaScriptCore.a", symbols });
+  expect(asked({})).toBeUndefined();
 
   async function check(lib: string) {
     const stamp = join(String(dir), lib + ".stamp");
@@ -307,7 +306,7 @@ test("--hardened=on strips with llvm-strip, which keeps PT_GNU_RELRO, or not at 
   expect(linuxConfig({}, String(dir), mockToolchain({ llvmStrip: undefined })).strip).toEndWith("strip");
 });
 
-test("the kernels of zstd, which never call back into JavaScript, keep their arrays on a second stack", () => {
+test("the kernels of Brotli, DEFLATE and zstd, which never call back into JavaScript, keep their arrays on a second stack", () => {
   using dir = tempDir("build-hardened-flags-safe-stack", {});
   const on = linuxConfig({ hardened: true }, String(dir));
   const off = linuxConfig({}, String(dir));
@@ -317,7 +316,14 @@ test("the kernels of zstd, which never call back into JavaScript, keep their arr
       fileOverrides.map(it => it.file).filter(file => extraFlagsFor(cfg, file).includes("-fsanitize=safe-stack")),
     ),
   ];
-  expect(filesWithIt(on)).toEqual(["src/jsc/bindings/highway_zstd.cpp"]);
+  expect(filesWithIt(on)).toEqual([
+    "src/jsc/bindings/highway_brotli_quick.cpp",
+    "src/jsc/bindings/highway_inflate.cpp",
+    "src/jsc/bindings/highway_deflate.cpp",
+    "src/jsc/bindings/highway_zstd_stages.cpp",
+    "src/jsc/bindings/highway_zstd.cpp",
+    "src/jsc/bindings/highway_zstd_ladder.cpp",
+  ]);
   expect(filesWithIt({ ...on, debug: true })).toEqual(filesWithIt(on));
   expect(filesWithIt(off)).toEqual([]);
   expect(filesWithIt(withAddressSanitizer)).toEqual([]);

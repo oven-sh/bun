@@ -421,6 +421,16 @@ diffme@1.0.0 → diffme@2.0.0
     expect(exitCode).toBe(0);
   });
 
+  test.each(["member", "alone"])("the name is read from a package.json with a comment, in %s", async folder => {
+    using dir = tempDir("pm-diff-jsonc", {
+      "package.json": `{"name":"root","workspaces":["member"]}`,
+      [`${folder}/package.json`]: `{/**/"name":"diffme","version":"1.0.0",}`,
+    });
+    const { stdout, exitCode } = await diff(["--name-only"], join(String(dir), folder));
+    expect(stdout.split("\n")[0]).toBe("diffme@2.0.0 → .");
+    expect(exitCode).toBe(0);
+  });
+
   test("a workspace package's workspace: and catalog: versions are compared as `bun pm pack` publishes them", async () => {
     const manifest = (pkg: object) => JSON.stringify(pkg, null, 2) + "\n";
     const a = manifest({
@@ -503,6 +513,24 @@ diffme@1.0.0 → diffme@2.0.0
       stderr: "",
       exitCode: 0,
     });
+  });
+
+  test("a package.json with a comment is read as `bun pm pack` publishes it too", async () => {
+    using dir = tempDir("pm-diff-jsonc-workspace", {
+      "package.json": `{"name":"ws-root","workspaces":["packages/*"]}`,
+      "packages/a/package.json": `{/**/"name":"ws-a","version":"1.0.0","files":["index.js"],"dependencies":{"ws-b":"workspace:*",},}`,
+      "packages/a/index.js": "",
+      "packages/a/unpublished.js": "",
+      "packages/b/package.json": `{"name":"ws-b","version":"2.0.0"}`,
+      "out/.keep": "",
+    });
+    const member = join(String(dir), "packages", "a");
+    const { stdout, exitCode } = await diff([await pack(member, join(String(dir), "out")), ".", "--json"], member);
+    const { files, notes } = JSON.parse(stdout);
+    // pack writes package.json without the comment.
+    expect({ files: files.map((file: any) => file.path), notes }).toEqual({ files: ["package.json"], notes: [] });
+    expect(files[0].patch).toContain(`"ws-b":"2.0.0"`);
+    expect(exitCode).toBe(0);
   });
 
   test("a workspace: version that doesn't resolve, or a folder outside of any project, is left as written", async () => {
@@ -1320,6 +1348,27 @@ describe.concurrent("bun pm diff (canonical re-print)", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each([
+    ["guard.sh", "false && \\\n  run\n", "false && \\\r\n  run\n", ["- false && \\", "+ false && \\^M"]],
+    ["install", "exit\nrun\n", "exit\r\nrun\r\n", ["- exit", "- run", "+ exit^M", "+ run^M"]],
+    ["here.txt", "#!/bin/sh\ncat <<E\nE\r\nrun\nE\n", "#!/bin/sh\ncat <<E\nE\nrun\nE\n", ["- E^M", "+ E"]],
+    ["edit.bash", "exit\na\n", "exit\r\nb", ["- exit", "- a", "+ exit^M", "+ b"]],
+    ["new.zsh", undefined, "exit\r\n", ["+ exit^M"]],
+    ["here.pl", "print <<E;\nE\nrun();\nE\n", "print <<E;\nE\r\nrun();\nE\n", ["- E", "+ E^M"]],
+    ["UP.SH", "exit\n", "exit\r\n", ["- exit", "+ exit^M"]],
+    ["INDEX.HTML", "a\nb\n", "a\r\nb\r\n", []],
+    ["cli.js", "#!/usr/bin/env node\nf();\n", "#!/usr/bin/env node\nf();\r\n", []],
+    ["run.cmd", "a\nb\n", "a\r\nb\r\n", []],
+    ["LICENSE", "a\nb\n", "a\r\nb\r\n", []],
+    ["end.sh", "a\nb\n", "a\nb", []],
+  ])("a CR that ends a line is shown unless it is known to change nothing: %s", async (name, a, b, lines) => {
+    const old = a === undefined ? { "a/same": "", "b/same": "" } : { [`a/${name}`]: a };
+    const { text, exitCode } = await pretty({ ...old, [`b/${name}`]: b });
+    expect(changedLines(text).map(line => line.split("│")[1])).toEqual(lines);
+    expect(text.includes("line endings only")).toBe(lines.length === 0);
+    expect(exitCode).toBe(0);
+  });
+
   test("package.json text in the summary is shown literally, angle brackets and all", async () => {
     const { text } = await pretty({
       "a/package.json": JSON.stringify({ name: "x", version: "1.0.0", dependencies: { y: "^1.0.0" } }),
@@ -1474,6 +1523,23 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
     expect(text).toContain("‹U+202E›");
     expect(text).toContain("▲ terminal escape sequences in index.js (shown as ␛)\n");
     expect(text).toContain("▲ bidirectional text controls in auth.js (Trojan Source; shown as ‹U+202E›)\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["U+2028", "\u2028", "\n"],
+    ["U+2029", "\u2029", "\n"],
+    ["a CR", "\r", "\n"],
+    ["a CR among CRLFs", "\r", "\r\n"],
+    ["a CRLF", "\r\n", "\n"],
+    ["a dash", "\u2014", "\n"],
+  ])("the changed line is the one shown after %s in a comment", async (_, between, end) => {
+    const file = (...lines: string[]) => [`/* a${between}b */`, ...lines, ""].join(end);
+    const { text, exitCode } = await pretty({
+      "a/x.js": file("f('a');", "g(1);", "h('b');"),
+      "b/x.js": file('f("a");', "g(2);", 'h("b");'),
+    });
+    expect(text.match(/│[-+] .*/g)).toEqual(["│- g(1);", "│+ g(2);"]);
     expect(exitCode).toBe(0);
   });
 
@@ -1817,6 +1883,47 @@ describe.concurrent("bun pm diff (hostile and awkward inputs)", () => {
         `{"name":"p","version":"1.0.0","main":"./a.js","main":"./b.js"}`,
       ),
     ).toEqual(["main listed more than once in package.json"]);
+  });
+
+  const nested = (depth: number, value: string) =>
+    Buffer.alloc(depth, "[").toString() + value + Buffer.alloc(depth, "]").toString();
+  const install = `"scripts":{"install":"a"}`;
+  const installAdded = "install script added: a";
+  const notCompared = (side: string, why: string) =>
+    `package.json of ./${side} ${why}, so scripts, dependencies and its other fields are not compared`;
+  test.each([
+    ["a comment", `{}`, `{/**/${install}}`, [installAdded]],
+    ["a trailing comma", `{}`, `{${install},}`, [installAdded]],
+    ["no old file", undefined, `{${install}}`, [notCompared("a", "is missing")]],
+    ["no new file", `{${install}}`, undefined, [notCompared("b", "is missing")]],
+    ["a broken old file", `{`, `{${install}}`, [notCompared("a", "could not be parsed")]],
+    ["a broken new file", `{}`, `{${install}`, [notCompared("b", "could not be parsed")]],
+    ["too deep", `{}`, `{${install},"x":${nested(500_000, "")}}`, [notCompared("b", "nests too deep to be read")]],
+  ])("the notes on package.json do not go silent: %s", async (_, a, b, notes) => {
+    const { raw, exitCode } = await pretty(
+      { "a/same": "", "b/same": "", ...(a && { "a/package.json": a }), ...(b && { "b/package.json": b }) },
+      ["--json"],
+    );
+    expect(JSON.parse(raw).notes).toEqual(notes);
+    expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["alone", "", ""],
+    ["beside a shallow one", `,"b":1`, ",changed"],
+  ])("a change deep in package.json is noted at every depth, %s", async (_, more, shallow) => {
+    // Where the printer and then the parser run out of stack depends on the build.
+    const unread = ["a", "b"].map(side => notCompared(side, "nests too deep to be read")).join();
+    const seen = new Set<string>();
+    for (let depth = isDebug || isASAN ? 200 : 1000; !seen.has(unread) && depth < 1e6; depth = Math.ceil(depth * 1.5)) {
+      const file = (value: string, rest = "") => `{"exports":{"a":${nested(depth, value)}${rest}}}`;
+      const files = { "a/package.json": file("1"), "b/package.json": file("2", more) };
+      const { raw, exitCode } = await pretty(files, ["--json", "--raw"]);
+      const notes: string[] = JSON.parse(raw).notes;
+      seen.add(notes.map(note => note.replace(/^exports changed: .*/, "changed")).join());
+      expect(exitCode).toBe(0);
+    }
+    expect([...seen]).toEqual(["changed", "exports nests too deep to be compared in full" + shallow, unread]);
   });
 
   test("a comment-only change is not 'formatting only', and neither is a TypeScript type change", async () => {
@@ -2341,7 +2448,7 @@ describe.concurrent("bun pm diff (engine invariants)", () => {
     }
   });
 
-  test("-w shows whitespace that changes what runs", async () => {
+  test.each([[[]], [["--raw"]]])("-w shows whitespace that changes what runs %j", async flags => {
     const { text, exitCode } = await pretty(
       {
         "a/after-backslash.sh": "echo \\\nrun\n",
@@ -2363,7 +2470,7 @@ describe.concurrent("bun pm diff (engine invariants)", () => {
         "a/lf.js": "// note run()\n",
         "b/lf.js": "// note\nrun()\n",
       },
-      ["-w", "--stat"],
+      ["-w", "--stat", ...flags],
     );
     expect(text.match(/^ \S+ +│.*$/gm)!.map(line => line.split(/ +/).join(" "))).toEqual([
       " after-backslash.sh │ 2 +-",
@@ -2377,6 +2484,33 @@ describe.concurrent("bun pm diff (engine invariants)", () => {
       " lf.js │ 3 ++-",
     ]);
     expect(exitCode).toBe(0);
+  });
+
+  test.each([
+    ["dedent.py", "if ok:\n    check()\n    run()\n", "if ok:\n    check()\nrun()\n", "2 +-"],
+    ["nesting.yml", "a:\n  b: 1\n  c: 2\n", "a:\n  b: 1\nc: 2\n", "2 +-"],
+    ["Makefile", "all:\n\tx = 1\n", "all:\nx = 1\n", "2 +-"],
+    ["here.sh", "cat <<E\nE \nrun\nE\n", "cat <<E\nE\nrun\nE\n", "2 +-"],
+    ["script.txt", "#!/usr/bin/python\nif a:\n b()\n c()\n", "#!/usr/bin/python\nif a:\n b()\nc()\n", "2 +-"],
+    ["string.js", `f("a b");\n`, `f("a  b");\n`, "2 +-"],
+    ["template.js", "f(`\n a`);\n", "f(`\na`);\n", "2 +-"],
+    ["string.json", `{ "a": "b c" }\n`, `{ "a": "b  c" }\n`, "2 +-"],
+    ["string.css", `a { content: "b c" }\n`, `a { content: "b  c" }\n`, "2 +-"],
+    ["CMakeLists.txt", `set(A "b c")\n`, `set(A "b  c")\n`, "2 +-"],
+    ["inline.html", `<script>f("a b")</script>\n`, `<script>f("a  b")</script>\n`, "2 +-"],
+    ["broken.js", `f("a b"\n`, `f("a  b"\n`, "2 +-"],
+    ["indent.js", "if (a) {\n  f(); // b c\n}\n", "if (a) {\n\tf(); // b  c\n}\n", "whitespace only"],
+    ["indent.json", `{\n  "a": 1\n}\n`, `{\n\t"a": 1\n}\n`, "whitespace only"],
+    ["indent.d.ts", "interface A {\n  b: 1;\n}\n", "interface A {\n\tb: 1;\n}\n", "whitespace only"],
+    ["indent.md", "a\n  b\n", "a\n\nb \n", "whitespace only"],
+    ["README.MD", "a\n  b\n", "a\nb\n", "whitespace only"],
+    ["LICENSE", "a\n  b\n", "a\nb\n", "whitespace only"],
+  ])("-w hides spacing only where it is layout: %s", async (name, a, b, shown) => {
+    const runs = await Promise.all(
+      [[], ["--raw"]].map(flags => pretty({ [`a/${name}`]: a, [`b/${name}`]: b }, ["-w", "--stat", ...flags])),
+    );
+    expect(runs.map(({ text }) => text.match(/│ +(.*)/)![1])).toEqual([shown, "whitespace only"]);
+    expect(runs.map(({ exitCode }) => exitCode)).toEqual([0, 0]);
   });
 
   test("a package.json name that is not an npm name is never printed or looked up", async () => {

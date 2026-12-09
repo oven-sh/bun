@@ -3,6 +3,7 @@ use bun_sema::bind::{Binding, Decl, ScopeId};
 use bun_sema::check::compute_ecma_line_starts;
 use bun_sema::hir::{ExprId, StmtId};
 use bun_sema::program::FileId;
+use bun_sort::SortByNumber;
 
 use core::mem::take;
 
@@ -13,7 +14,7 @@ use crate::ir::generated::{
     ModuleInstance, ModuleLink, SourcePositions,
 };
 use crate::ir::{FunctionId, FunctionKey, ModuleId, TypeTable, ValueId, VariableKey};
-use crate::lower::fragment::ModuleFragment;
+use crate::lower::fragment::{AppendedText, ModuleFragment};
 use crate::lower::member::PropertyName;
 use crate::lower::{FileLowering, FunctionLowering, commonjs, function, scope};
 use crate::modules::{ExportBinding, ModuleKind, ModuleRef};
@@ -327,7 +328,7 @@ impl FileLowering<'_, '_, '_, '_> {
             });
             let mut adjustments: Vec<ColumnAdjustment> = starts.collect();
             adjustments.extend(own.column_adjustments);
-            adjustments.sort_by_key(|it| it.offset);
+            adjustments.sort_by_number(|it| it.offset);
             let moved = adjustments.into_iter().map(|it| ColumnAdjustment {
                 offset: it.offset + evaluation.text_start,
                 line: it.line + first_line,
@@ -344,6 +345,15 @@ impl FileLowering<'_, '_, '_, '_> {
         }
     }
 
+    fn find_appended_texts(&self) -> Vec<AppendedText> {
+        let hir = self.hir;
+        let texts = hir.known_evaluations.iter().map(|it| AppendedText {
+            start: it.start.min(hir[it.function].pos),
+            call_at: hir[hir[it.call].callee].pos,
+        });
+        texts.collect()
+    }
+
     pub(crate) fn finish_module(&mut self, roots: ModuleRoots) -> ModuleFragment {
         self.add_instance_records();
         let is_placeholder = self.inputs.modules.is_placeholder(self.file);
@@ -358,12 +368,18 @@ impl FileLowering<'_, '_, '_, '_> {
             self.add_positions_in_known_evaluations(&mut positions);
         }
         (positions.quoted_sources, positions.quoted_source_text) = self.take_quoted_sources();
+        let modules = self.inputs.modules;
+        let owners = modules.owners_behind_import_calls(self.file);
+        let mut files_named_without_load = self.fragment.find_files_named_without_load(owners);
+        files_named_without_load.retain(|&named| !modules.requests_transitively(self.file, named));
         ModuleFragment {
             body: roots.body,
             data: roots.data,
             positions,
             erased_type_ranges,
+            appended_texts: self.find_appended_texts(),
             throws_at_load: false,
+            files_named_without_load,
         }
     }
 }

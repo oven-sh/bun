@@ -27,21 +27,12 @@ describe("--watch works", async () => {
       expect(done).toBe(false);
       expect(line).toBe("hello #1");
 
-      await writeFile(tmpfile, "console.log('hello #2')");
-      ({ value: line } = await iter.next());
-      expect(line).toBe("hello #2");
-
-      await writeFile(tmpfile, "console.log('hello #3')");
-      ({ value: line } = await iter.next());
-      expect(line).toBe("hello #3");
-
-      await writeFile(tmpfile, "console.log('hello #4')");
-      ({ value: line } = await iter.next());
-      expect(line).toBe("hello #4");
-
-      await writeFile(tmpfile, "console.log('hello #5')");
-      ({ value: line } = await iter.next());
-      expect(line).toBe("hello #5");
+      for (let i = 2; i <= 5; i++) {
+        // One system call. A write that also truncates can cause two reloads, or one that finds the file empty.
+        await writeFile(tmpfile, `console.log('hello #${i}')`, { flag: "r+" });
+        ({ value: line } = await iter.next());
+        expect(line).toBe(`hello #${i}`);
+      }
 
       process.kill("SIGKILL");
       await process.exited;

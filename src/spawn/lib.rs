@@ -45,8 +45,8 @@ pub use bun_spawn_sys::RusageFields;
 #[cfg(unix)]
 pub use bun_spawn_sys::posix_spawn::posix_spawn::LARGEST_REAPED_CHILD;
 pub use process::{
-    Dup2, Exited, ExtraPipe, PidT, Process, ProcessHandle, Rusage, SpawnOptions, SpawnResult,
-    SpawnResultExt, Status, Stdio, StdioKind, spawn_process, spawn_process_z,
+    Exited, PidT, Process, ProcessHandle, Rusage, SpawnOptions, SpawnResult, SpawnResultExt,
+    Status, Stdio, spawn_process, spawn_process_z,
 };
 
 // Variant types live in `bun_runtime`/`bun_install`; each provides its body
@@ -72,9 +72,6 @@ bun_dispatch::link_interface! {
 
 /// `None` = no handler set (the default for `Process::exit_handler`).
 pub type ProcessExitHandler = Option<ProcessExit>;
-
-#[cfg(unix)]
-pub use process::WaitPidResult;
 
 /// Blocking (synchronous) spawn helpers.
 pub mod sync {

@@ -18,7 +18,9 @@ the client's. On one core the compiler's and the collector's threads take turns 
 The columns run in turn, `--starts` times, in an order that rotates. A process serves one route; with `--in-turn` it serves all of `--routes`, one request of each in turn.
 
 Threads are told apart by the names they give themselves (/proc/<pid>/task/<tid>/comm): the first thread, which runs the JavaScript; the JIT's compiler threads;
-the collector's threads (its own, its marking helpers, the allocators' scavengers); everything else (Bun's thread pool and whatever has no name).
+the collector's threads (its own, its marking helpers, the allocators' scavengers); the engine's helper pool; everything else (Bun's thread pool and whatever has no name).
+A Bun that does not run a compiled executable has no compiler threads and no marking helpers of their own since WebKit/WebKit@6a719e0b40: one pool of threads compiles
+and helps the collector mark, and a name does not say which of the two a thread of it did. A Bun from before that has the first two kinds and no pool.
 
 Instructions hold on a busy machine. Time on a core and cycles do not: what else ran on the server's cores is in every row ("guests", the share of those cores' time
 that the kernel charged to somebody else), but a busy sibling hyperthread, or busy cores behind the same last-level cache, show in no counter at all. Take a whole group of cores that share one.
@@ -33,9 +35,11 @@ import argparse, collections, json, os, re, shutil, statistics, subprocess, time
 import measure
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-KINDS = ("main", "jit", "collector", "other")
-KIND_TITLES = {"main": "JavaScript's thread", "jit": "JIT compiler threads", "collector": "collector's threads", "other": "everything else"}
+KINDS = ("main", "jit", "collector", "helpers", "other")
+KIND_TITLES = {"main": "JavaScript's thread", "jit": "JIT compiler threads", "collector": "collector's threads", "helpers": "helper pool (compiles and marking)", "other": "everything else"}
 COUNTS = ("ns", "user_instructions", "user_cycles", "kernel_instructions", "kernel_cycles")
+# "HelperThread" on Linux, "JSC Helper Thread" elsewhere: JSC::HelperThreadPool. Asked first, because the next two name parts of other helpers' names.
+HELPER_POOL_THREADS = re.compile(r"^HelperThread|^JSC Helper Thread")
 JIT_THREADS = re.compile(r"JITWorker|JIT Worklist|t Helper Thread|DFG|FTL|Baseline")
 COLLECTOR_THREADS = re.compile(r"Heap|p Helper Thread|ollector Thread|Collector|scavenger|Scavenger|GC")
 
@@ -50,6 +54,8 @@ def core_ticks(cores):
 def kind_of(tid, pid, name):
     if tid == pid:
         return "main"
+    if HELPER_POOL_THREADS.search(name):
+        return "helpers"
     if JIT_THREADS.search(name):
         return "jit"
     if COLLECTOR_THREADS.search(name):
@@ -302,6 +308,8 @@ def print_summary(jobs):
     lines("The compiler threads from exec to the last request: CPU seconds", names, lambda columns, marks: ["%.3f" % cell for cell in medians(columns, lambda row: by_kind(reading_at(row, marks[-1]))["jit"][0] / 1e9)])
     lines("The compiler threads in the last window: CPU milliseconds a second", names, lambda columns, marks: ["%.2f" % cell for cell in medians(columns, lambda row: (by_kind(reading_at(row, marks[-1]))["jit"][0] - by_kind(reading_at(row, marks[-2]))["jit"][0]) / (reading_at(row, marks[-1])["seconds"] - reading_at(row, marks[-2])["seconds"]) / 1e6)])
     lines("The collector's threads, warm: CPU microseconds a request", names, lambda columns, marks: ["%.2f" % cell for cell in medians(columns, lambda row: (by_kind(reading_at(row, marks[-1]))["collector"][0] - by_kind(reading_at(row, marks[-3]))["collector"][0]) / (marks[-1] - marks[-3]) / 1e3)])
+    lines("The helper pool (compiles and marking) from exec to the last request: CPU seconds", names, lambda columns, marks: ["%.3f" % cell for cell in medians(columns, lambda row: by_kind(reading_at(row, marks[-1]))["helpers"][0] / 1e9)])
+    lines("The helper pool (compiles and marking) in the last window: CPU milliseconds a second", names, lambda columns, marks: ["%.2f" % cell for cell in medians(columns, lambda row: (by_kind(reading_at(row, marks[-1]))["helpers"][0] - by_kind(reading_at(row, marks[-2]))["helpers"][0]) / (reading_at(row, marks[-1])["seconds"] - reading_at(row, marks[-2])["seconds"]) / 1e6)])
 
     def by_thread(title, value, form):
         print("**%s**\n" % title)

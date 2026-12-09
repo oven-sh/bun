@@ -277,6 +277,7 @@ impl DevServer {
         &mut self,
         entry_points: &'a EntryPointList,
     ) -> Vec<bundler::bake_types::EntryPoint<'a>> {
+        use bun_sort::SortByNumber as _;
         use bundler::bake_types::{EntryPoint, EntryPointFlags};
         use entry_point_list::Flags;
 
@@ -332,8 +333,8 @@ impl DevServer {
             }
             list.push(entry);
         }
-        client_waits.sort_unstable_by_key(|waiting| waiting.index);
-        server_waits.sort_unstable_by_key(|waiting| waiting.index);
+        client_waits.sort_by_number(|waiting| waiting.index);
+        server_waits.sort_by_number(|waiting| waiting.index);
         self.graphs.client.waiting_for_imports = client_waits;
         self.graphs.server.waiting_for_imports = server_waits;
         list

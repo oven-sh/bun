@@ -14,11 +14,12 @@
  */
 
 import { globSync } from "node:fs";
-import { dirname, relative, resolve } from "node:path";
+import { basename, dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { assert } from "./build/error.ts";
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+/** What the lists start with. `cfg.cwd` can be another name for it: a junction, a substituted drive. */
+export const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 interface SourcePattern {
   paths: string[];
@@ -48,9 +49,13 @@ const patterns = {
   js: {
     paths: ["src/js/**/*.{js,ts}", "src/install/PackageManager/scanner-entry.ts"],
   },
-  /** the generator of the table of built-ins, with Bun's own declarations and data files */
-  builtinsTableCodegen: {
-    paths: ["src/codegen/builtins/**/*.{ts,txt}"],
+  /** declarations that go into the archive of Bun's own sources */
+  bunTypes: {
+    paths: ["packages/bun-types/**/*.d.ts"],
+  },
+  /** Bun's own declarations for the table of built-ins */
+  builtinsTableDeclarations: {
+    paths: ["src/codegen/builtins/host/*.builtins.ts"],
   },
   /** built-ins the AoT compiler implements in TypeScript, read by that generator */
   aotPrelude: {
@@ -72,24 +77,14 @@ const patterns = {
   lintRuleDocs: {
     paths: ["docs/lint/rules/*/**/*.mdx"],
   },
-  /** the codegen scripts themselves */
-  jsCodegen: {
-    paths: ["src/codegen/*.ts"],
-  },
   /** server-rendering runtime bundled into binary */
   bakeRuntime: {
-    // dev_server/protocol.rs is read by bake-codegen.ts to derive the
-    // MessageId/IncomingMessageId const-enums in generated.ts.
-    paths: ["src/runtime/bake/*.ts", "src/runtime/bake/*/*.{ts,css}", "src/runtime/bake/dev_server/protocol.rs"],
+    paths: ["src/runtime/bake/*.ts", "src/runtime/bake/*/*.{ts,css}"],
     exclude: ["src/runtime/bake/generated.ts"],
   },
   /** bindgen input */
   bindgen: {
     paths: ["src/**/*.bind.ts"],
-  },
-  /** bindgen generator code */
-  bindgenCodegen: {
-    paths: ["src/codegen/bindgen*.ts", "src/codegen/helpers.ts"],
   },
   /**
    * all `*.rs` + workspace manifests — implicit inputs to the cargo step.
@@ -142,7 +137,6 @@ const patterns = {
       "packages/bun-usockets/src/*.c",
       "packages/bun-usockets/src/eventing/*.c",
       "src/jsc/bindings/uv-polyfills.c",
-      "src/jsc/bindings/uv-stubs.c",
     ],
   },
 } satisfies Record<string, SourcePattern>;
@@ -157,37 +151,40 @@ export type Sources = { [K in keyof typeof patterns]: string[] };
  * Glob all source lists. Called once per configure.
  */
 export function globAllSources(): Sources {
-  const result = {} as Sources;
+  const fields = Object.keys(patterns) as (keyof Sources)[];
+  return Object.fromEntries(fields.map(field => [field, globSources(field)])) as Sources;
+}
 
-  for (const [field, spec] of Object.entries(patterns) as [keyof Sources, SourcePattern][]) {
-    const excludeExact = new Set<string>();
-    const excludePrefix: string[] = [];
-    for (const ex of (spec.exclude ?? []).map(normalize)) {
-      if (ex.endsWith("/**"))
-        excludePrefix.push(ex.slice(0, -2)); // keep trailing '/'
-      else excludeExact.add(ex);
+export function globSources(field: keyof Sources): string[] {
+  const spec: SourcePattern = patterns[field];
+  const excludeExact = new Set<string>();
+  const excludePrefix: string[] = [];
+  for (const ex of (spec.exclude ?? []).map(normalize)) {
+    if (ex.endsWith("/**"))
+      excludePrefix.push(ex.slice(0, -2)); // keep trailing '/'
+    else excludeExact.add(ex);
+  }
+  const files: string[] = [];
+  for (const pattern of spec.paths) {
+    for (const rel of globSync(pattern, { cwd: root, exclude: isInstalled })) {
+      const normalized = normalize(rel);
+      if (excludeExact.has(normalized)) continue;
+      if (excludePrefix.some(p => normalized.startsWith(p))) continue;
+      files.push(resolve(root, normalized));
     }
-    const files: string[] = [];
-    for (const pattern of spec.paths) {
-      for (const rel of globSync(pattern, { cwd: root })) {
-        const normalized = normalize(rel);
-        if (excludeExact.has(normalized)) continue;
-        if (excludePrefix.some(p => normalized.startsWith(p))) continue;
-        files.push(resolve(root, normalized));
-      }
-    }
-
-    files.sort((a, b) => a.localeCompare(b));
-    assert(files.length > 0, `Source list '${field}' matched nothing`, {
-      file: import.meta.url,
-      hint: `Patterns: ${spec.paths.join(", ")}`,
-    });
-
-    result[field] = files;
   }
 
-  return result;
+  files.sort((a, b) => a.localeCompare(b));
+  assert(files.length > 0, `Source list '${field}' matched nothing`, {
+    file: import.meta.url,
+    hint: `Patterns: ${spec.paths.join(", ")}`,
+  });
+
+  return files;
 }
+
+/** src/node-fallbacks has one, once the build has run. */
+const isInstalled = (path: string): boolean => basename(path) === "node_modules";
 
 /** Forward slashes, no leading ./ — for exclude-set comparisons. */
 function normalize(p: string): string {

@@ -71,6 +71,7 @@ const seenCodeEntries = [
   "native:NewCppFunction:NodeModuleModule.cpp:jsFunctionIsModuleResolveFilenameSlowPathEnabled",
   "native:NewCppFunction:NodeVM.cpp:jsFunctionSetNewContextsHaveGC",
   "native:NewCppFunction:Worker.cpp:jsFunctionPostMessage",
+  "native:NewCppFunction:node/NodeTimers.cpp:functionSetImmediate",
   "native:Bindgen:napi_body.bind.ts:threadsafeFunctionLiveCount",
   "node:module._debug",
   "node:module._findPath",
@@ -91,6 +92,7 @@ const classesWithConstructor = [
   "%Blob%",
   "%BlockList%",
   "%BuildMessage%",
+  "%ChannelWrap%",
   "%Crypto%",
   "%Dirent%",
   "%ELDHistogram%",
@@ -136,7 +138,6 @@ const prototypesWithoutConstructor = [
   "%BytesInternalReadableStreamSource%.prototype",
   "%Comment%.prototype",
   "%CronJob%.prototype",
-  "%DNSResolver%.prototype",
   "%DebugHTTPSServer%.prototype",
   "%DebugHTTPServer%.prototype",
   "%DocEnd%.prototype",
@@ -185,6 +186,11 @@ const prototypesWithoutConstructor = [
   "%TLSSocket%.prototype",
   "%TextChunk%.prototype",
   "%UDPSocket%.prototype",
+  "%ZipEncoder%.prototype",
+  "%ZipIndex%.prototype",
+  "%ZipMember%.prototype",
+  "%ZipReader%.prototype",
+  "%ZipWriter%.prototype",
 ];
 
 const moduleNamespaces = [

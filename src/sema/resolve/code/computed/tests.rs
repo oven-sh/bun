@@ -281,6 +281,7 @@ fn candidates_are_sorted_and_unique() {
         ComputedCandidate::File(CodeFile {
             path,
             host_module: host_module.map(HostModuleId),
+            required: None,
         })
     };
     let module = |id: u32| ComputedCandidate::HostModule(HostModuleId(id));
@@ -361,6 +362,7 @@ fn specifier_is_resolved_once() {
         let file = CodeFile {
             path: b"/p/a.ts",
             host_module: None,
+            required: None,
         };
         let candidate = ComputedCandidate::File(file);
         assert_eq!(search.candidates, [candidate]);
@@ -375,6 +377,7 @@ fn spellings_are_sorted_and_name_sorted_candidates() {
         ComputedCandidate::File(CodeFile {
             path,
             host_module: None,
+            required: None,
         })
     };
     let module = ComputedCandidate::HostModule(HostModuleId(4));

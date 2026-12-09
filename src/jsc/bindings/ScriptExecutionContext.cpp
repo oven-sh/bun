@@ -15,7 +15,6 @@
 #include <wtf/SetForScope.h>
 #include <wtf/Threading.h>
 #include <JavaScriptCore/WeakInlines.h>
-extern "C" void Bun__startLoop(us_loop_t* loop);
 
 namespace WebCore {
 static constexpr ScriptExecutionContextIdentifier INITIAL_IDENTIFIER_INTERNAL = 1;
@@ -272,12 +271,12 @@ void ScriptExecutionContext::willDestroyActiveDOMObject(ActiveDOMObject& activeD
     m_activeDOMObjects.remove(activeDOMObject);
 }
 
-static void postThroughHandle(const BunVmHandleRef* handle, BunLoopKind loopKind, Function<void(ScriptExecutionContext&)>&& lambda)
+static void postThroughHandle(const BunVmHandleRef* handle, Function<void(ScriptExecutionContext&)>&& lambda)
 {
-    Bun__VmHandle__post(handle, new EventLoopTask(WTF::move(lambda)), loopKind);
+    Bun__VmHandle__post(handle, new EventLoopTask(WTF::move(lambda)));
 }
 
-bool ScriptExecutionContext::postTaskTo(ScriptExecutionContextIdentifier identifier, BunLoopKind loopKind, Function<void(ScriptExecutionContext&)>&& task)
+bool ScriptExecutionContext::postTaskTo(ScriptExecutionContextIdentifier identifier, Function<void(ScriptExecutionContext&)>&& task)
 {
     // The map lock covers the lookup only. The context may be destroyed the moment the
     // lock is released, so nothing of it is used afterwards except a count taken on its
@@ -293,7 +292,7 @@ bool ScriptExecutionContext::postTaskTo(ScriptExecutionContextIdentifier identif
             return false;
         retained = context->m_vmHandle;
     }
-    postThroughHandle(retained.get(), loopKind, WTF::move(task));
+    postThroughHandle(retained.get(), WTF::move(task));
     return true;
 }
 
@@ -374,7 +373,7 @@ bool ScriptExecutionContext::ensureOnContextThread(ScriptExecutionContextIdentif
     }
     if (retained) {
         // Off its thread: as postTaskTo(), through the handle, outside the lock.
-        postThroughHandle(retained.get(), BunLoopKind::Regular, WTF::move(task));
+        postThroughHandle(retained.get(), WTF::move(task));
         return true;
     }
     // On its own thread the context cannot be destroyed under us.
@@ -447,7 +446,7 @@ void ScriptExecutionContext::markTerminating()
 
 void ScriptExecutionContext::postTaskConcurrently(Function<void(ScriptExecutionContext&)>&& lambda)
 {
-    postThroughHandle(m_vmHandle, BunLoopKind::Regular, WTF::move(lambda));
+    postThroughHandle(m_vmHandle, WTF::move(lambda));
 }
 // Executes the task on context's thread asynchronously.
 void ScriptExecutionContext::postTask(Function<void(ScriptExecutionContext&)>&& lambda)

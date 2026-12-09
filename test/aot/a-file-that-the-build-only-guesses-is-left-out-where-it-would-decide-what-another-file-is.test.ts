@@ -282,3 +282,20 @@ test("the build names the file that doesn't say what it is", async () => {
     `TS100089: The executable doesn't embed ./part.mjs, which this path may name. "silent.cjs" doesn't say whether it's CommonJS or an ES module`,
   );
 });
+
+// The order in which the build finds files follows its threads.
+test("of two files that don't say what they are, the build names the first by path", async () => {
+  using dir = tempDir("a-file-that-the-build-only-guesses", {
+    ...shared,
+    ...Object.values(cases)[0].files,
+    "part.mjs": `import "./silent.cjs";\nimport "./quiet.cjs";\nexport const part = 1;\n`,
+    "quiet.cjs": says("quiet"),
+  });
+  const built = await run(
+    [bunExe(), "build", "--compile", "--aot", "main.mjs", "--outfile", "out/program"],
+    String(dir),
+  );
+  expect(built.stderr).toContain(
+    `TS100089: The executable doesn't embed ./part.mjs, which this path may name. "quiet.cjs" doesn't say whether it's CommonJS or an ES module`,
+  );
+});

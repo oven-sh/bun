@@ -1,6 +1,7 @@
 use super::*;
 use crate::cut_model::RemovableBytes;
 use crate::elf_program_headers::tests::toy_byte;
+use crate::image::ImageEditor;
 
 const PE_HEADER_OFFSET: usize = size_of::<pe::DOSHeader>();
 const OPTIONAL_HEADER_OFFSET: usize = PE_HEADER_OFFSET + size_of::<PEHeader>();
@@ -28,6 +29,11 @@ const READ_ONLY: u32 = 0x4000_0040;
 const WRITABLE: u32 = 0xc000_0040;
 const IMAGE_SCN_MEM_MASK: u32 = 0xfe00_0000;
 const RELOCATION_BLOCK_SIZE: u32 = 12;
+const FUNCTION_TABLE_ADDRESS: u32 = RELOC_ADDRESS + PAGE;
+const FUNCTION_SIZE: u32 = 16;
+const RECORD_SIZE: u32 = 8;
+const RECORDS_ADDRESS: u32 = RDATA_ADDRESS + 2 * PAGE;
+const ARCHITECTURES: [Architecture; 2] = [Architecture::X86_64, Architecture::Aarch64];
 
 fn toy_section(name: &[u8], virtual_size: u32, raw_size: u32, flags: u32) -> SectionHeader {
     let mut header = SectionHeader {
@@ -148,13 +154,17 @@ fn write_toy_debug_directory(bytes: &mut [u8]) {
 }
 
 pub(crate) fn toy_pe(architecture: Architecture) -> Vec<u8> {
+    toy_pe_with(architecture, &[])
+}
+
+fn toy_pe_with(architecture: Architecture, last_sections: &[SectionHeader]) -> Vec<u8> {
     let machine = match architecture {
         Architecture::X86_64 => IMAGE_FILE_MACHINE_AMD64,
         Architecture::Aarch64 => IMAGE_FILE_MACHINE_ARM64,
     };
     let relocations = toy_relocation_blocks();
     let reloc_size = relocations.len() as u32;
-    let sections = [
+    let mut sections = vec![
         toy_section(b".text", 8 * PAGE, 8 * PAGE, CODE),
         toy_section(b".rdata", 8 * PAGE, 8 * PAGE, READ_ONLY),
         toy_section(b".data", 2 * PAGE + 0x800, PAGE, WRITABLE),
@@ -163,6 +173,7 @@ pub(crate) fn toy_pe(architecture: Architecture) -> Vec<u8> {
         toy_section(b".bunfeat", PAGE, PAGE, READ_ONLY),
         toy_section(b".reloc", reloc_size, FILE_ALIGNMENT, READ_ONLY),
     ];
+    sections.extend_from_slice(last_sections);
     let mut bytes = assemble_pe(machine, &sections, TOY_SIZE_OF_HEADERS);
     write_toy_debug_directory(&mut bytes);
     write_at_address(&mut bytes, RELOC_ADDRESS, &relocations);
@@ -285,7 +296,7 @@ fn assert_relocations(original: &[u8], trimmed: &[u8], cuts: &[AddressRange]) {
 
 fn remove_and_verify(original: &[u8], cuts: &[AddressRange]) -> Vec<u8> {
     let mut trimmed = original.to_vec();
-    remove_ranges(&mut trimmed, cuts).unwrap();
+    remove_ranges(&mut trimmed, cuts, &[]).unwrap();
     assert_retained_bytes(original, &trimmed, cuts);
     assert_section_table(original, &trimmed, cuts);
     assert_relocations(original, &trimmed, cuts);
@@ -303,7 +314,7 @@ fn remove_and_verify(original: &[u8], cuts: &[AddressRange]) -> Vec<u8> {
 
 fn assert_image_error(original: &[u8], cuts: &[AddressRange], expected: ImageError) {
     let mut bytes = original.to_vec();
-    let result = remove_ranges(&mut bytes, cuts);
+    let result = remove_ranges(&mut bytes, cuts, &[]);
     assert!(
         matches!(result, Err(Error::Image(error)) if error == expected),
         "expected {expected:?}, got {result:?}",
@@ -381,7 +392,7 @@ fn cuttable_spans_hold_every_removable_page_of_read_only_sections() {
     for address in (TEXT_ADDRESS..=RELOC_ADDRESS).step_by(PAGE as usize) {
         let page = page_cut(address);
         let is_cuttable = spans.iter().any(|span| span.contains(page));
-        let is_removable = remove_ranges(&mut original.clone(), &[page]).is_ok();
+        let is_removable = remove_ranges(&mut original.clone(), &[page], &[]).is_ok();
         assert_eq!(
             is_cuttable,
             is_removable && !writable.contains(page),
@@ -641,7 +652,7 @@ fn file_that_was_cut_is_cut_again_beside_its_holes() {
         cut(0xc000, 0xd000),
     ];
     let mut twice = once.clone();
-    remove_ranges(&mut twice, &again).unwrap();
+    remove_ranges(&mut twice, &again, &[]).unwrap();
     let all = [cut(0x2000, RDATA_ADDRESS), cut(0xb000, 0xd000)];
     assert_retained_bytes(&original, &twice, &all);
     assert_section_table(&original, &twice, &all);
@@ -650,7 +661,7 @@ fn file_that_was_cut_is_cut_again_beside_its_holes() {
 
     // A table without a free slot still takes what costs none.
     let mut full = toy_with_sections(91, PAGE);
-    remove_ranges(&mut full, &[page_cut(5 * PAGE)]).unwrap();
+    remove_ranges(&mut full, &[page_cut(5 * PAGE)], &[]).unwrap();
     let model = cut_model(&full);
     assert_eq!(model.capacity, CutCapacity::Cuts(0));
     let beside_the_hole = RemovableBytes {
@@ -690,7 +701,7 @@ fn executable_whose_table_is_full_is_cut_and_given_a_program_again() {
     let wanted: Vec<RemovableBytes> = second_pages(41).map(removable).collect();
     let plan = cut_model(&template).choose(&wanted);
     assert!(plan.uncut.is_some());
-    remove_ranges(&mut template, &plan.cuts).unwrap();
+    remove_ranges(&mut template, &plan.cuts, &[]).unwrap();
     let template = with_program(&template);
     let slots = (PAGE as usize - SECTION_TABLE_OFFSET) / size_of::<SectionHeader>();
     assert_eq!(headers(&template).sections.len(), slots);
@@ -702,7 +713,7 @@ fn executable_whose_table_is_full_is_cut_and_given_a_program_again() {
     let again = cut_model(&template).choose(&beside);
     assert_eq!(again.cuts.len(), beside.len());
     let mut built = template.clone();
-    remove_ranges(&mut built, &again.cuts).unwrap();
+    remove_ranges(&mut built, &again.cuts, &[]).unwrap();
     let built = with_program(&built);
     assert!(check(&built, &headers(&built)).is_ok());
     assert!(headers(&built).sections.len() <= headers(&template).sections.len());
@@ -748,7 +759,7 @@ fn holes_go_back_to_the_sections_that_they_were_cut_out_of() {
         cut(BUILTINS_ADDRESS + PAGE, BUILTINS_ADDRESS + 3 * PAGE),
     ];
     let mut filled = original.clone();
-    remove_ranges(&mut filled, &cuts).unwrap();
+    remove_ranges(&mut filled, &cuts, &[]).unwrap();
     assert_eq!(hole_addresses(&filled), cuts);
     assert!(filled.len() < original.len());
 
@@ -812,7 +823,7 @@ fn executable_on_a_full_template_is_cut_where_the_whole_file_is_cut() {
     let cut_as_chosen = |bytes: &mut Vec<u8>, wanted: &[RemovableBytes]| {
         let plan = cut_model(bytes).choose(wanted);
         assert!(plan.uncut.is_some());
-        remove_ranges(bytes, &plan.cuts).unwrap();
+        remove_ranges(bytes, &plan.cuts, &[]).unwrap();
         plan.cuts
     };
     let sections = [
@@ -873,7 +884,7 @@ fn header_room_limits_cuts() {
     assert_eq!(cut_model(&original).capacity, CutCapacity::Cuts(1));
     let cuts = [page_cut(5 * PAGE), page_cut(8 * PAGE), page_cut(11 * PAGE)];
     let mut trimmed = original.clone();
-    remove_ranges(&mut trimmed, &cuts[..1]).unwrap();
+    remove_ranges(&mut trimmed, &cuts[..1], &[]).unwrap();
     assert_retained_bytes(&original, &trimmed, &cuts[..1]);
     assert_section_table(&original, &trimmed, &cuts[..1]);
     assert_image_error(&original, &cuts[..2], ImageError::HeaderRoomExhausted);
@@ -887,7 +898,7 @@ fn malformed_relocation_block_fails() {
         let mut bytes = toy();
         write_at_address(&mut bytes, RELOC_ADDRESS + block + 4, &size.to_le_bytes());
         assert_no_cuts(&bytes, NoCutReason::HeadersUnreadable);
-        let result = remove_ranges(&mut bytes, &[cut(0x3000, 0x5000)]);
+        let result = remove_ranges(&mut bytes, &[cut(0x3000, 0x5000)], &[]);
         assert!(
             matches!(result, Err(Error::Pe(pe::Error::InvalidPEFile))),
             "{size}"
@@ -899,4 +910,334 @@ fn malformed_relocation_block_fails() {
     write_u32_at(&mut unaligned_block, 4, 10);
     let result = compact_relocation_blocks(&mut unaligned_block, &[]);
     assert_eq!(result, Err(pe::Error::InvalidPEFile));
+}
+
+#[derive(Copy, Clone)]
+struct ToyFunction {
+    start: u32,
+    record: u32,
+}
+
+fn encode_functions(architecture: Architecture, functions: &[ToyFunction]) -> Vec<u8> {
+    let mut entries = Vec::new();
+    for function in functions {
+        entries.extend_from_slice(&function.start.to_le_bytes());
+        if architecture == Architecture::X86_64 {
+            entries.extend_from_slice(&(function.start + FUNCTION_SIZE).to_le_bytes());
+        }
+        entries.extend_from_slice(&function.record.to_le_bytes());
+    }
+    entries
+}
+
+/// All of `.text`, and a record for each in four pages of `.rdata`: those of two pages of code lie in one page.
+fn toy_functions() -> Vec<ToyFunction> {
+    let function_at = |index: u32| ToyFunction {
+        start: TEXT_ADDRESS + index * FUNCTION_SIZE,
+        record: RECORDS_ADDRESS + index * RECORD_SIZE,
+    };
+    (0..8 * PAGE / FUNCTION_SIZE).map(function_at).collect()
+}
+
+fn set_function_directory(bytes: &mut [u8], virtual_address: u32, size: u32) {
+    edit_optional(bytes, |optional| {
+        optional.data_directories[IMAGE_DIRECTORY_ENTRY_EXCEPTION] = DataDirectory {
+            virtual_address,
+            size,
+        };
+    });
+}
+
+fn function_table_section(size: u32) -> SectionHeader {
+    let raw_size = align_up_u32(size, FILE_ALIGNMENT).unwrap();
+    toy_section(b".pdata", size, raw_size, READ_ONLY)
+}
+
+fn toy_with_functions(architecture: Architecture, functions: &[ToyFunction]) -> Vec<u8> {
+    let entries = encode_functions(architecture, functions);
+    let last_sections = [
+        function_table_section(entries.len() as u32),
+        toy_section(b".rodata", 2 * PAGE, 2 * PAGE, READ_ONLY),
+    ];
+    let mut bytes = toy_pe_with(architecture, &last_sections);
+    write_at_address(&mut bytes, FUNCTION_TABLE_ADDRESS, &entries);
+    set_function_directory(&mut bytes, FUNCTION_TABLE_ADDRESS, entries.len() as u32);
+    bytes
+}
+
+fn function_directory(bytes: &[u8]) -> AddressRange {
+    let directories = headers(bytes).optional.data_directories;
+    directory_addresses(directories[IMAGE_DIRECTORY_ENTRY_EXCEPTION])
+}
+
+fn fill(range: AddressRange) -> Fill {
+    let is_code = range.end <= u64::from(RDATA_ADDRESS);
+    Fill { range, is_code }
+}
+
+fn functions_outside(functions: &[ToyFunction], ranges: &[Range<usize>]) -> Vec<ToyFunction> {
+    let is_outside = |index: &usize| !ranges.iter().any(|range| range.contains(index));
+    let indexes = (0..functions.len()).filter(is_outside);
+    indexes.map(|index| functions[index]).collect()
+}
+
+/// The directory and the section both hold `expected` and end there, and all else in the file is what the cuts leave.
+fn assert_function_table(
+    original: &[u8],
+    trimmed: &[u8],
+    cuts: &[AddressRange],
+    expected: &[ToyFunction],
+) {
+    let entries = encode_functions(architecture(original).unwrap(), expected);
+    let size = entries.len() as u32;
+    let table = widen_address_range(FUNCTION_TABLE_ADDRESS, size);
+    assert_eq!(function_directory(trimmed), table);
+    assert!(read_addresses(trimmed, table) == Some(&entries[..]));
+
+    let sections = headers(trimmed).sections;
+    let mut named = sections.iter().filter(|s| s.name.starts_with(b".pdata"));
+    let section = named.next().unwrap();
+    assert!(named.next().is_none());
+    let raw_size = align_up_u32(size, FILE_ALIGNMENT).unwrap();
+    assert_eq!(
+        ({ section.virtual_size }, { section.size_of_raw_data }),
+        (size, raw_size)
+    );
+
+    let end_of_pages = |range: AddressRange| crate::align_up(range.end, u64::from(PAGE));
+    let old_table = function_directory(original);
+    let given_up = AddressRange {
+        start: end_of_pages(table),
+        end: end_of_pages(old_table),
+    };
+    let mut holes = cuts.to_vec();
+    holes.extend((!given_up.is_empty()).then_some(given_up));
+    assert_section_table(original, trimmed, &holes);
+    assert_relocations(original, trimmed, cuts);
+    let mut changed = cuts.to_vec();
+    changed.extend([
+        old_table,
+        page_cut(RELOC_ADDRESS),
+        widen_address_range(DEBUG_POINTER_ADDRESS, 4),
+    ]);
+    assert_same_bytes_outside(original, trimmed, &merge_ranges(changed));
+}
+
+#[test]
+fn entries_go_with_their_functions_and_with_their_records() {
+    let functions = toy_functions();
+    let function = |index: usize| widen_address_range(functions[index].start, FUNCTION_SIZE);
+    let record = |index: usize| widen_address_range(functions[index].record, RECORD_SIZE);
+    // Two pages of code, and the records of two others.
+    let cuts = [cut(0x3000, 0x5000), page_cut(RECORDS_ADDRESS + 3 * PAGE)];
+    let inside_a_function = widen_address_range(functions[30].start + 1, FUNCTION_SIZE - 1);
+    let fills = [function(10), inside_a_function, record(20)].map(fill);
+    let expected = functions_outside(&functions, &[10..11, 20..21, 512..1024, 1536..2048]);
+    for architecture in ARCHITECTURES {
+        let original = toy_with_functions(architecture, &functions);
+        let mut trimmed = original.clone();
+        remove_ranges(&mut trimmed, &cuts, &fills).unwrap();
+        assert_function_table(&original, &trimmed, &cuts, &expected);
+
+        let mut file = PEFile::init(&trimmed).unwrap();
+        file.recompute_pe_checksum().unwrap();
+        assert!(file.data == trimmed);
+        file.add_bun_section(b"x", false).unwrap();
+        assert!(check(&file.data, &headers(&file.data)).is_ok());
+    }
+}
+
+#[test]
+fn packed_record_is_no_address() {
+    let mut functions = toy_functions();
+    let records = page_cut(RECORDS_ADDRESS);
+    for (function, flags) in functions.iter_mut().zip(1..=ARM64_PACKED_RECORD_FLAGS) {
+        function.record |= flags;
+    }
+    functions[600].record = 0x1234_5601;
+    let original = toy_with_functions(Architecture::Aarch64, &functions);
+    let mut trimmed = original.clone();
+    let packed_function = widen_address_range(functions[600].start, FUNCTION_SIZE);
+    remove_ranges(&mut trimmed, &[records], &[fill(packed_function)]).unwrap();
+    let expected = functions_outside(&functions, &[3..512, 600..601]);
+    assert_function_table(&original, &trimmed, &[records], &expected);
+}
+
+#[test]
+fn entries_go_where_nothing_is_cut() {
+    let functions = toy_functions();
+    // What the table loses is less than a page, and more.
+    for count in [1, 700] {
+        let fills = [fill(widen_address_range(0x2000, count * FUNCTION_SIZE))];
+        let mut expected = functions.clone();
+        expected.drain(256..256 + count as usize);
+        for architecture in ARCHITECTURES {
+            let original = toy_with_functions(architecture, &functions);
+            let mut trimmed = original.clone();
+            let mut editor = ImageEditor::open(&mut trimmed).unwrap();
+            let saved = editor.remove_ranges(&[], &fills).unwrap();
+            assert_eq!(saved as usize, original.len() - trimmed.len());
+            assert_function_table(&original, &trimmed, &[], &expected);
+        }
+    }
+}
+
+#[test]
+fn table_without_an_entry_leaves_a_hole() {
+    for architecture in ARCHITECTURES {
+        let original = toy_with_functions(architecture, &toy_functions()[256..300]);
+        let mut trimmed = original.clone();
+        remove_ranges(&mut trimmed, &[page_cut(0x2000)], &[]).unwrap();
+        assert_eq!(function_directory(&trimmed), cut(0, 0));
+        let holes = [page_cut(0x2000), page_cut(FUNCTION_TABLE_ADDRESS)];
+        assert_section_table(&original, &trimmed, &holes);
+    }
+}
+
+#[test]
+fn table_among_other_data_leaves_its_section_as_it_is() {
+    let functions = &toy_functions()[200..300];
+    let entries = encode_functions(Architecture::X86_64, functions);
+    let address = RDATA_ADDRESS + PAGE;
+    let original = edited_toy(|bytes| {
+        write_at_address(bytes, address, &entries);
+        set_function_directory(bytes, address, entries.len() as u32);
+    });
+    let mut trimmed = original.clone();
+    remove_ranges(&mut trimmed, &[page_cut(0x2000)], &[]).unwrap();
+    let retained = encode_functions(Architecture::X86_64, &functions[..56]);
+    let table = widen_address_range(address, retained.len() as u32);
+    assert_eq!(function_directory(&trimmed), table);
+    let old_extent = read_addresses(&trimmed, function_directory(&original)).unwrap();
+    assert!(old_extent[..retained.len()] == retained);
+    assert!(old_extent[retained.len()..].iter().all(|byte| *byte == 0));
+    assert_section_table(&original, &trimmed, &[page_cut(0x2000)]);
+}
+
+#[test]
+fn table_of_a_template_ends_where_that_of_the_whole_file_ends() {
+    let functions = toy_functions();
+    let (of_template, of_program) = (cut(0x2000, 0x5000), cut(0x6000, 0x8000));
+    for architecture in ARCHITECTURES {
+        let mut once = toy_with_functions(architecture, &functions[..2000]);
+        let mut twice = once.clone();
+        remove_ranges(&mut once, &[of_template, of_program], &[]).unwrap();
+
+        remove_ranges(&mut twice, &[of_template], &[]).unwrap();
+        let behind_table = hole_addresses(&twice)[1];
+        fill_holes(&mut twice, &[]).unwrap();
+        assert_eq!(hole_addresses(&twice), [behind_table]);
+        remove_ranges(&mut twice, &[of_template, of_program], &[]).unwrap();
+        assert!(twice == once);
+    }
+}
+
+#[test]
+fn entries_go_that_an_earlier_cut_has_left() {
+    let functions = toy_functions();
+    let cuts = [page_cut(0x2000), page_cut(0x4000)];
+    let original = toy_with_functions(Architecture::Aarch64, &functions);
+    let table = function_directory(&original);
+    let mut trimmed = original.clone();
+    set_function_directory(&mut trimmed, 0, 0);
+    remove_ranges(&mut trimmed, &cuts[..1], &[]).unwrap();
+    set_function_directory(&mut trimmed, table.start as u32, table.len() as u32);
+    remove_ranges(&mut trimmed, &cuts[1..], &[]).unwrap();
+    let expected = functions_outside(&functions, &[256..512, 768..1024]);
+    assert_function_table(&original, &trimmed, &cuts, &expected);
+}
+
+#[test]
+fn slot_is_kept_for_the_pages_that_the_table_gives_up() {
+    let functions = toy_functions();
+    let free_slots = |bytes: &[u8]| cut_model(bytes).free_slots();
+    let one_page = toy_with_functions(Architecture::Aarch64, &functions[..512]);
+    let more_pages = toy_with_functions(Architecture::Aarch64, &functions);
+    assert_eq!(free_slots(&more_pages), free_slots(&one_page) - 1);
+    let mut in_front_of_hole = more_pages.clone();
+    remove_ranges(&mut in_front_of_hole, &[], &[fill(cut(0x2000, 0x5000))]).unwrap();
+    assert_eq!(free_slots(&in_front_of_hole), free_slots(&more_pages));
+
+    // A table that lists the second page of each of `count` sections 40 times.
+    let with_sections = |count: u32| {
+        let page_of = |index: u32| (3 * (index / 40) + 2) * PAGE;
+        let function_at = |index: u32| ToyFunction {
+            start: page_of(index) + index % 40 * FUNCTION_SIZE,
+            record: 1,
+        };
+        let functions: Vec<ToyFunction> = (0..40 * count).map(function_at).collect();
+        let entries = encode_functions(Architecture::Aarch64, &functions);
+        let mut sections = vec![toy_section(b".s", 3 * PAGE, 3 * PAGE, CODE); count as usize];
+        sections.push(function_table_section(entries.len() as u32));
+        let mut bytes = assemble_pe(IMAGE_FILE_MACHINE_ARM64, &sections, PAGE);
+        let address = (3 * count + 1) * PAGE;
+        write_at_address(&mut bytes, address, &entries);
+        set_function_directory(&mut bytes, address, entries.len() as u32);
+        bytes
+    };
+    let table_section = |bytes: &[u8]| {
+        let sections = headers(bytes).sections;
+        *(sections.iter().find(|s| s.name.starts_with(b".pdata"))).unwrap()
+    };
+    let removable = |index: u32| RemovableBytes {
+        range: page_cut((3 * index + 2) * PAGE),
+        is_code: true,
+        can_be_cut: true,
+        can_be_filled: true,
+    };
+    for count in [40, 41] {
+        let mut trimmed = with_sections(count);
+        let wanted: Vec<RemovableBytes> = (1..count).map(removable).collect();
+        let plan = cut_model(&trimmed).choose(&wanted);
+        assert!(plan.uncut.is_some());
+        remove_ranges(&mut trimmed, &plan.cuts, &plan.fills).unwrap();
+        assert_eq!({ table_section(&trimmed).virtual_size }, 40 * 8);
+        let mut file = PEFile::init(&trimmed).unwrap();
+        file.add_bun_section(b"payload", false).unwrap();
+        assert!(check(&file.data, &headers(&file.data)).is_ok());
+    }
+
+    let filled = |original: &[u8], count: u32| {
+        assert_no_cuts(original, NoCutReason::HeaderRoomExhausted);
+        let fills: Vec<Fill> = ((1..count).map(|index| fill(removable(index).range))).collect();
+        let mut trimmed = original.to_vec();
+        let mut editor = ImageEditor::open(&mut trimmed).unwrap();
+        editor.remove_ranges(&[], &fills).unwrap();
+        trimmed
+    };
+    // Too few slots for a cut, and enough for the end of the table.
+    for count in [90, 91] {
+        let trimmed = filled(&with_sections(count), count);
+        assert_eq!({ table_section(&trimmed).virtual_size }, 40 * 8);
+    }
+    // Without a slot the entries go all the same.
+    let full = with_sections(92);
+    let trimmed = filled(&full, 92);
+    assert_eq!(function_directory(&trimmed).len(), 40 * 8);
+    assert!(section_table(&trimmed) == section_table(&full));
+    // Without one for a program either, the file is not written anew.
+    let overfull = with_sections(93);
+    assert!(filled(&overfull, 93) == overfull);
+}
+
+#[test]
+fn malformed_function_table_fails() {
+    for architecture in ARCHITECTURES {
+        let original = toy_with_functions(architecture, &toy_functions());
+        let size = function_directory(&original).len() as u32;
+        for (address, size) in [
+            (FUNCTION_TABLE_ADDRESS, size - 4),
+            (FUNCTION_TABLE_ADDRESS + 24, size),
+            (DATA_ADDRESS + PAGE, 24),
+        ] {
+            let mut bytes = original.clone();
+            set_function_directory(&mut bytes, address, size);
+            assert_no_cuts(&bytes, NoCutReason::HeadersUnreadable);
+            let untouched = bytes.clone();
+            let mut editor = ImageEditor::open(&mut bytes).unwrap();
+            let result = editor.remove_ranges(&[], &[fill(page_cut(0x2000))]);
+            assert!(matches!(result, Ok(0)));
+            assert!(bytes == untouched);
+        }
+    }
 }

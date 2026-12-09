@@ -184,17 +184,12 @@ pub fn get_tls_reject_unauthorized_value() -> i32 {
 }
 
 // HOST_EXPORT(Bun__isNoProxy, c)
-/// # Safety
-/// `hostname_ptr[..hostname_len]` must be valid for reads for the duration of
-/// the call (or `hostname_len` must be 0).
-pub unsafe fn is_no_proxy(hostname_ptr: *const u8, hostname_len: usize, port: u16) -> bool {
-    if hostname_len == 0 {
+pub fn is_no_proxy(hostname: &[u8], port: u16) -> bool {
+    if hostname.is_empty() {
         return false;
     }
     // SAFETY: VM singleton is process-lifetime.
     let vm = VirtualMachine::get();
-    // SAFETY: caller guarantees `hostname_ptr[..hostname_len]` is valid for reads.
-    let hostname = unsafe { bun_core::ffi::slice(hostname_ptr, hostname_len) };
     vm.env_loader().is_no_proxy(hostname, port)
 }
 
@@ -208,17 +203,6 @@ pub fn set_verbose_fetch_value(value: i32) {
             2 => HTTPVerboseLevel::Curl as u8,
             _ => HTTPVerboseLevel::None as u8,
         }));
-}
-
-// HOST_EXPORT(Bun__getVerboseFetchValue, c)
-pub fn get_verbose_fetch_value() -> i32 {
-    use bun_http::HTTPVerboseLevel;
-    // SAFETY: VM singleton is process-lifetime.
-    match VirtualMachine::get().get_verbose_fetch() {
-        HTTPVerboseLevel::None => 0,
-        HTTPVerboseLevel::Headers => 1,
-        HTTPVerboseLevel::Curl => 2,
-    }
 }
 
 // `Bun__{add,remove}BakeSourceProviderSourceMap` /

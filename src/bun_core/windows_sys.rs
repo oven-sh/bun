@@ -1,7 +1,7 @@
 //! Minimal Win32 ABI surface for `bun_core`'s `#[cfg(windows)]` paths.
 //!
 //! `bun_core` is tier-0 and may not depend on `bun_sys` (cycle). Shared Win32
-//! POD typedefs/structs, kernel32 externs, and the TEB→PEB chain are
+//! POD typedefs/structs, kernel32 externs, and `peb()` are
 //! re-exported from the tier-0 leaf `bun_windows_sys` (which has zero `bun_*`
 //! deps, so no cycle); only the `bun_core`-specific console consts live here. All declarations are zero-cost FFI
 //! (`extern "system"` = `__stdcall`, which on x64 is the same as `extern "C"`).
@@ -9,8 +9,7 @@
 #![allow(non_snake_case)]
 
 pub use bun_windows_sys::{
-    CONSOLE_SCREEN_BUFFER_INFO, COORD, DWORD, FALSE, HANDLE, HRESULT, INVALID_HANDLE_VALUE, SHORT,
-    SMALL_RECT, TRUE,
+    CONSOLE_SCREEN_BUFFER_INFO, COORD, DWORD, HANDLE, INVALID_HANDLE_VALUE, SHORT, TRUE,
 };
 
 pub const STD_INPUT_HANDLE: DWORD = (-10i32) as DWORD;
@@ -33,16 +32,7 @@ pub fn GetStdHandle(std_handle: DWORD) -> Option<HANDLE> {
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// PEB access. `bun_core::fd::windows_process_parameters`
-// reads `ProcessParameters.hStd{Input,Output,Error}` to restore the console
-// modes. Canonical structs/asm live in the tier-0
-// `bun_windows_sys` leaf and are re-exported here for the
-// `crate::windows_sys::*` path used by callers.
-// ──────────────────────────────────────────────────────────────────────────
-pub use bun_windows_sys::{
-    CURDIR, PEB, ProcessParameters, RTL_USER_PROCESS_PARAMETERS, TEB, peb, teb,
-};
+pub use bun_windows_sys::peb;
 
 // kernel32 externs are owned by the tier-0 leaf `bun_windows_sys`; re-export
 // so existing `crate::windows_sys::kernel32::*` callers resolve.

@@ -136,7 +136,7 @@ describe.skipIf(isWindows).concurrent("300 reads wait", () => {
         const text = Bun.file(own.reader).slice(0, 1).text();
         await fence();
         // close() never returns if another thread adds the fd to a kqueue meanwhile. The waker has an entry too.
-        if (${isMacOS} && byte === "a") await untilKqueueHas(readers.length + 2);
+        if (${isMacOS && closed} && byte === "a") await untilKqueueHas(readers.length + 2);
         if (${closed}) readers.splice(0).forEach(fd => closeSync(fd));
         if (byte === "a") graph.dispose();
         await fence();

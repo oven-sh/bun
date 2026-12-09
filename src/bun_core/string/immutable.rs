@@ -1,6 +1,7 @@
 //! The `bun.strings` namespace:
 //! SIMD-accelerated immutable string utilities operating on `&[u8]` (NOT `&str`).
 
+use bun_sort::SharedSort;
 use core::cmp::Ordering;
 use core::mem::MaybeUninit;
 use core::num::NonZeroU8;
@@ -1043,7 +1044,7 @@ pub fn eql_case_insensitive_t<T: crate::NoUninit + Into<u32>>(a: &[T], b: &[u8])
     true
 }
 
-pub(crate) fn has_prefix_case_insensitive_t<T: crate::NoUninit + Into<u32>>(
+pub fn has_prefix_case_insensitive_t<T: crate::NoUninit + Into<u32>>(
     str: &[T],
     prefix: &[u8],
 ) -> bool {
@@ -1740,12 +1741,12 @@ pub type U3Fast = u8;
 
 pub fn sort_asc(in_: &mut [&[u8]]) {
     // Perf: a SIMD comparator might be faster here; never measured.
-    in_.sort_unstable_by(|a, b| order(a, b));
+    in_.shared_sort_by(|a, b| order(a, b));
 }
 
 pub fn sort_desc(in_: &mut [&[u8]]) {
     // Perf: a SIMD comparator might be faster here; never measured.
-    in_.sort_unstable_by(|a, b| order(b, a));
+    in_.shared_sort_by(|a, b| order(b, a));
 }
 
 #[inline]
@@ -2082,7 +2083,7 @@ unsafe extern "C" {
 pub use crate::strings_impl::{
     allocate_latin1_into_utf8_with_list, convert_utf16_to_utf8_append, encode_wtf8_rune,
     is_all_ascii, latin1_to_codepoint_bytes_assume_not_ascii, narrow_ascii_u16, to_utf8_alloc,
-    to_utf8_alloc_from_le_bytes, to_utf8_append_to_list, to_utf8_from_latin1,
+    to_utf8_alloc_from_le_bytes, to_utf8_append_to_list, to_utf8_from_latin1, try_concat_to_utf8,
 };
 
 #[inline]
@@ -2340,6 +2341,7 @@ pub fn decode_utf8_alloc(bytes: &[u8], fail_if_invalid: bool) -> Result<DecodedU
     }
 }
 
+#[inline(always)]
 fn non_ascii_to_utf16_alloc(
     bytes: &[u8],
     fail_if_invalid: bool,
@@ -2376,7 +2378,7 @@ fn non_ascii_to_utf16_alloc(
     while let Some(i) = first_non_ascii(remaining) {
         let i = i as usize;
         // Copy ASCII prefix as-is (one u16 per byte).
-        out.extend(remaining[..i].iter().map(|&b| u16::from(b)));
+        unicode_draft::append_u8_as_u16(&mut out, &remaining[..i]);
         remaining = &remaining[i..];
         // Decode one codepoint via `convert_utf8_bytes_into_utf16` so the
         // number/position of U+FFFD emissions stays consistent: advance by
@@ -2385,7 +2387,7 @@ fn non_ascii_to_utf16_alloc(
         remaining = &remaining[(replacement.len as usize).max(1)..];
         push_codepoint_utf16(&mut out, replacement.code_point);
     }
-    out.extend(remaining.iter().map(|&b| u16::from(b)));
+    unicode_draft::append_u8_as_u16(&mut out, remaining);
     if sentinel {
         out.push(0);
     }

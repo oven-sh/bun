@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+mod head;
 mod lexer;
 mod names;
 mod parser;
@@ -27,7 +28,7 @@ use parser::ahead::Ahead;
 pub use summarize::{
     COUNTS, CompileParseOptions, Counts, PartError, Parts, Summary, ThreadCaches,
     parse_appended_expressions, parse_for_compile, parse_for_compile_in, summarize, summarize_as,
-    summarize_in, summarize_top_level, summarize_without_comments, with_summary,
+    summarize_head, summarize_in, summarize_top_level, summarize_without_comments, with_summary,
     with_summary_in_place,
 };
 
@@ -156,7 +157,7 @@ pub struct Options {
     pub compiles: bool,
     /// The lexer reads text as `bun run` does. `compiles` implies it.
     pub reads_as_bun_run: bool,
-    /// With `compiles`, in a file whose name names no language, such as a script without an extension: it is read as TypeScript, and `bun run` accepts the octal forms of JavaScript in it.
+    /// With `compiles`, in TypeScript that is read as `bun run` reads it: in a test run, or in a file whose name names no language. The octal forms of JavaScript are accepted.
     pub accepts_legacy_octal: bool,
     /// With `compiles`: the engine gets the text as it is written, so a comment says of no call that it is pure.
     pub ignores_pure_comments: bool,
@@ -165,6 +166,8 @@ pub struct Options {
     /// Of a TypeScript module only the `import` and `export` statements in front of the others are parsed. A text whose
     /// other statements may name a file, or declare what other files see, is rejected (`parser/skipped_blocks.rs`).
     pub reads_module_statements_alone: bool,
+    /// The top-level statements that start after this position are left out.
+    pub end_of_head: Option<u32>,
     /// The caller doesn't read `hir::File::comments`, which may be incomplete.
     pub drops_comments: bool,
     /// The interner gives all threads the same atoms, so those of `util::with_helpers` can parse parts of the text.
@@ -211,6 +214,10 @@ pub struct Scratch {
     html_opens: lexer::HtmlOpens,
     /// True if the last parsed text has a top-level `await` and every one of them could be a name: `await (a)`.
     has_only_ambiguous_awaits: bool,
+    /// For the next parse.
+    first_parse: parser::FirstParse,
+    /// From the last first parse.
+    recorded_first_parse: parser::FirstParse,
 }
 
 impl Scratch {
@@ -430,6 +437,20 @@ mod entries_tests {
             let (short, whole) = (count_entries(text, true), count_entries(text, false));
             assert_eq!((short, whole.2), ((1, whole.1, false), false), "{text}");
         }
+    }
+
+    #[test]
+    fn a_module_with_an_error_is_parsed_again_only_if_await_is_a_name_in_it() {
+        let count = |rest: &str| count_entries(&format!("export const a: = 1;\n{rest}"), false).0;
+        let without_await = count("export async function f() {}");
+        for rest in [
+            "// await\nexport async function f() {}",
+            "export const text = 'await';",
+            "export async function f(p: Promise<void>) { await p; }",
+        ] {
+            assert_eq!(count(rest), without_await, "{rest}");
+        }
+        assert_ne!(count("await (a);"), without_await);
     }
 
     #[test]

@@ -63,7 +63,7 @@ impl JsCallbackArgs {
     }
 }
 
-bun_opaque::opaque_ffi! { struct NodeCryptoJob; }
+bun_opaque::opaque_handle! { struct NodeCryptoJob; }
 
 unsafe extern "C" {
     safe fn Bun__NodeCryptoJob__runTask(job: &NodeCryptoJob, global: &JSGlobalObject);
@@ -75,17 +75,12 @@ unsafe extern "C" {
     fn Bun__NodeCryptoJob__destroy(job: *mut NodeCryptoJob);
 }
 
-/// The `std::unique_ptr<NodeCryptoJob>` C++ hands over: plain data, freed wherever the job ends.
-#[repr(transparent)]
-struct OwnedCtx(*mut NodeCryptoJob);
+bun_opaque::owned_handle! {
+    /// The `std::unique_ptr<NodeCryptoJob>` C++ hands over: plain data, freed wherever the job ends.
+    OwnedCtx(NodeCryptoJob) => Bun__NodeCryptoJob__destroy;
+}
 // SAFETY: an owned C++ heap object with no thread affinity.
 unsafe impl Send for OwnedCtx {}
-impl Drop for OwnedCtx {
-    fn drop(&mut self) {
-        // SAFETY: the pointer C++ released into `Bun__NodeCryptoJob__schedule`; freed once, here.
-        unsafe { Bun__NodeCryptoJob__destroy(self.0) };
-    }
-}
 
 struct ExternJob {
     ctx: OwnedCtx,
@@ -101,7 +96,7 @@ impl JobContext for ExternJob {
         boringssl::c::ERR_clear_error();
         // SAFETY: the creating global, alive under the job's ticket; C++
         // only threads it through to error reporting state.
-        Bun__NodeCryptoJob__runTask(NodeCryptoJob::opaque_ref(this.ctx.0), unsafe {
+        Bun__NodeCryptoJob__runTask(&this.ctx, unsafe {
             this.global.under_ticket(done.ticket())
         });
         boringssl::c::ERR_clear_error();
@@ -114,7 +109,7 @@ impl JobContext for ExternJob {
         // The job ran on another thread: this one's queue is not its error stack.
         boringssl::c::ERR_clear_error();
         let produced = jsc::from_js_host_call_generic(global, || {
-            Bun__NodeCryptoJob__runFromJS(NodeCryptoJob::opaque_ref(this.ctx.0), global, &mut args);
+            Bun__NodeCryptoJob__runFromJS(&this.ctx, global, &mut args);
         });
         // `runFromJS` never sees the callback: free the ctx first, then invoke.
         drop(this);
@@ -194,14 +189,8 @@ impl JobContext for RandomFillJob {
     fn run(this: &mut Self, done: bun_jsc::Completion<Self>) -> Option<bun_jsc::Completion<Self>> {
         match this {
             RandomFillJob::Scratch { scratch, size, .. } => {
-                let size = *size;
-                // SAFETY: `rand_bytes` only writes, and fills every byte of the slice it is given.
-                unsafe {
-                    bun_core::vec::fill_spare(scratch, 0, |spare| {
-                        boringssl::rand_bytes(&mut spare[..size]);
-                        (size, ())
-                    })
-                }
+                bun_core::vec::append_with(scratch, *size, boringssl::c::rand_bytes_buf);
+                assert!(scratch.len() == *size);
             }
             RandomFillJob::InPlace { bytes } => {
                 // SAFETY: `bytes` is the ArrayBuffer `value` keeps alive;

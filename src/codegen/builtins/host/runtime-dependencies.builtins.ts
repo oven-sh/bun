@@ -308,7 +308,23 @@ const functionsOfDefaultLoaders = functionsIn("builtins/CommonJS", "requireESMFr
 
 const streamedModuleFunctions = functionsIn("builtins/WasmStreaming", "consumeStream");
 
+const moduleLoaderFunctions = functionsIn(
+  "builtins/CommonJS",
+  "internalRequire",
+  "loadEsmIntoCjs",
+  "overridableRequire",
+  "require",
+  "requireESM",
+);
+
+// A module of the library that they have mocked is required of the loader.
+const mocksOfModules = [
+  "bun:test.mock.module",
+  ...["jest", "vi"].flatMap(api => [`bun:test.${api}.mock`, `bun:test.${api}.doMock`]),
+];
+
 const calledFunctionsByPath: Readonly<Record<b.BuiltinPath, readonly b.CalledFunctionSpec[]>> = {
+  ...Object.fromEntries(mocksOfModules.map(path => [path, moduleLoaderFunctions])),
   "%ModuleObject%.children": moduleChildrenFunctions,
   "%ModuleObject%.parent": moduleChildrenFunctions,
   "%ModuleRequire%.cache": requireCacheFunctions,
@@ -692,8 +708,8 @@ const nativeCalls = [
     calls: tickFunctions,
     otherMentions: [
       { file: "src/jsc/JSValue.rs", times: 3 },
-      { file: inBindings("BunProcess.cpp"), times: 15 },
-      { file: inBindings("BunProcess.h"), times: 5 },
+      { file: inBindings("BunProcess.cpp"), times: 13 },
+      { file: inBindings("BunProcess.h"), times: 4 },
       { file: inBindings("webcore/streams/JSDirectStreamController.cpp") },
       { file: "src/runtime/node/node_crypto_binding.rs", times: 4 },
     ],
@@ -729,9 +745,8 @@ const nativeCalls = [
         onBehalfOf: directStreamReaders,
         calls: queuedByNativeCode(flushesDirectStreamCell, b.undefined, b.nativeMemory),
       },
-      { file: "src/runtime/ipc.rs", caller: "abort_unsent", onBehalfOf: channelUsers },
+      { file: "src/runtime/ipc.rs", caller: "call_back", onBehalfOf: channelUsers },
       { file: "src/runtime/ipc.rs", caller: "call_next_tick", times: 2, onBehalfOf: channelUsers },
-      { file: "src/runtime/ipc.rs", caller: "complete", onBehalfOf: channelUsers },
       { file: "src/runtime/ipc.rs", caller: "on_ack_nack", onBehalfOf: channelUsers },
       {
         file: "src/runtime/ipc_host.rs",
@@ -739,6 +754,7 @@ const nativeCalls = [
         times: 2,
         onBehalfOf: [...channelUsers, "%Subprocess%.prototype.send"],
       },
+      { file: "src/runtime/ipc_host.rs", caller: "handle_ipc_close", onBehalfOf: channelUsers },
       {
         file: "src/runtime/node/node_crypto_binding.rs",
         caller: "random_int",
@@ -762,7 +778,7 @@ const nativeCalls = [
     ],
     calls: environmentObjectMade(),
     otherMentions: [
-      { file: inBindings("JSEnvironmentVariableMap.cpp") },
+      { file: inBindings("JSEnvironmentVariableMap.cpp"), times: 2 },
       { file: inBindings("JSEnvironmentVariableMap.h") },
       { file: inBindings("JSPropertyIterator.cpp") },
       { file: inBindings("ZigGlobalObject.cpp"), times: 4 },
@@ -817,7 +833,6 @@ const callsOfInspect = b.nativeCalls({
     { file: inBindings("UtilInspect.cpp") },
     { file: inBindings("ZigGlobalObject.cpp"), times: 2 },
     { file: inBindings("ZigGlobalObject.h") },
-    { file: inBindings("bindings.cpp") },
     { file: inBindings("webcore/JSBroadcastChannel.cpp") },
     { file: inBindings("webcore/JSPerformanceEntry.cpp") },
     { file: inBindings("webcore/JSURLSearchParams.cpp") },
@@ -1074,14 +1089,7 @@ export default b.declarations(
     namesOfMethodsCallingLoads: [customInspect],
     // The object behind `require.cache` prints a copy of itself.
     functionsLayingSuchMethods: functionsIn("builtins/CompiledCommonJS", "createRequireCacheOverCompiledProgram"),
-    moduleLoaderFunctions: functionsIn(
-      "builtins/CommonJS",
-      "internalRequire",
-      "loadEsmIntoCjs",
-      "overridableRequire",
-      "require",
-      "requireESM",
-    ),
+    moduleLoaderFunctions,
   }),
   b.excluded("builtins/Bake", "renderRoutesForProdStatic"),
   b.excluded("builtins/CommonJS", "createRequireCache"),

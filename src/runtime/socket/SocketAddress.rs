@@ -516,13 +516,6 @@ impl SocketAddress {
         self._addr.as_sin6().map(|s| s.flowinfo)
     }
 
-    pub(crate) fn socklen(&self) -> inet::socklen_t {
-        match self._addr.family() {
-            AF::INET => mem::size_of::<inet::sockaddr_in>() as inet::socklen_t,
-            AF::INET6 => mem::size_of::<inet::sockaddr_in6>() as inet::socklen_t,
-        }
-    }
-
     pub(crate) fn to_json(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         // `jsc.JSObject.create` requires a `PojoFields` impl, so use a local
         // struct.
@@ -555,7 +548,7 @@ impl SocketAddress {
             port: JSValue::js_number(f64::from(self.port())),
             flowlabel: JSValue::js_number(f64::from(self.get_flowlabel())),
         };
-        Ok(bun_jsc::JSObject::create(&pojo, global)?.to_js())
+        bun_jsc::JSObject::create(&pojo, global)
     }
 }
 
@@ -819,23 +812,8 @@ pub(crate) extern "C" fn Bun__parseIpAddress(
     1
 }
 
-/// Replaces the octets at the start of `buffer` with their NUL-terminated text, and returns its length.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__formatIpAddress(buffer: &mut [u8; 64], is_ipv6: bool) -> usize {
-    let octets: [u8; 16] = core::array::from_fn(|i| buffer[i]);
-    let [a, b, c, d, ..] = octets;
-    let text = IpText::new(if is_ipv6 {
-        octets.into()
-    } else {
-        [a, b, c, d].into()
-    });
-    buffer[..text.len()].copy_from_slice(&text);
-    buffer[text.len()] = 0;
-    text.len()
-}
-
 /// A `%zone` is an interface name (`en0`) everywhere but Windows, where it is already the index.
-fn scope_index(zone: &[u8]) -> u32 {
+pub(crate) fn scope_index(zone: &[u8]) -> u32 {
     #[cfg(not(windows))]
     {
         let mut buf = [0u8; 64];
@@ -857,21 +835,10 @@ fn scope_index(zone: &[u8]) -> u32 {
     idx
 }
 
-#[cfg(windows)]
-pub(crate) mod inet {
-    #![allow(non_camel_case_types)]
-    use bun_sys::windows::ws2_32 as ws2;
-    pub(crate) const IN6ADDR_ANY_INIT: [u8; 16] = [0; 16];
-    pub(crate) use bun_sys::net::{in_port_t, sa_family_t, sockaddr_in, sockaddr_in6};
-    pub(crate) use ws2::{AF_INET, AF_INET6, socklen_t};
-}
-
-#[cfg(not(windows))]
 pub(crate) mod inet {
     #![allow(non_camel_case_types)]
     // Make sure this is in line with IN6ADDR_ANY_INIT in `netinet/in.h` on all platforms.
     pub(crate) const IN6ADDR_ANY_INIT: [u8; 16] = [0; 16];
     pub(crate) use bun_sys::net::{in_port_t, sa_family_t, sockaddr_in, sockaddr_in6};
     pub(crate) use bun_sys::posix::AF::{INET as AF_INET, INET6 as AF_INET6};
-    pub(crate) use libc::socklen_t;
 }

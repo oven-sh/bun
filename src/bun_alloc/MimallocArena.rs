@@ -129,6 +129,30 @@ fn discard_pages(start: usize, size: usize) {
     let _ = (start, size);
 }
 
+pub const CAN_DISCARD_PAGES: bool = cfg!(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos"
+));
+
+/// Returns the whole pages at `addresses` to the system, if it `CAN_DISCARD_PAGES`.
+///
+/// # Safety
+/// The caller owns that memory and has exposed its provenance. Nothing reads it before writing to it.
+pub unsafe fn discard_whole_pages(addresses: core::ops::Range<usize>) {
+    if cfg!(debug_assertions) {
+        let first = ptr::with_exposed_provenance_mut::<u8>(addresses.start);
+        // SAFETY: caller contract.
+        unsafe { first.write_bytes(0xA5, addresses.len()) };
+    }
+    let page_size = crate::page_size();
+    let start = addresses.start.next_multiple_of(page_size);
+    let end = addresses.end / page_size * page_size;
+    if start < end {
+        discard_pages(start, end - start);
+    }
+}
+
 impl BlockChunk {
     fn new() -> BlockChunk {
         BlockChunk {

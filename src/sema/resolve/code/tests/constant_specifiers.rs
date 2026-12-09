@@ -444,18 +444,11 @@ fn file_that_require_finds_is_kept_beside_imported_file() {
             ..bun_run()
         };
         with_resolver(&host, &options, |resolver| {
-            assert_eq!(
-                resolver.file_required_in_place_of(imported.as_bytes()),
-                None
-            );
-            find_file(resolver, &import_request("/p/main.ts", "./x/esm.js"));
-            assert_eq!(
-                resolver.file_required_in_place_of(required.as_bytes()),
-                None
-            );
-            resolver
-                .file_required_in_place_of(imported.as_bytes())
-                .map(text)
+            let found = find_file(resolver, &import_request("/p/main.ts", "./x/esm.js"));
+            let required = found.required;
+            let kept = resolver.files_required_in_place_of_others();
+            assert_eq!(kept, Vec::from_iter(required));
+            required.map(text)
         })
     };
     assert_eq!(required_after_import(true), Some(required.to_owned()));

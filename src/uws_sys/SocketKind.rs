@@ -29,8 +29,7 @@ pub enum SocketKind {
     // ── Bun.connect / Bun.listen ───────────────────────────────────────────
     BunSocketTcp,
     BunSocketTls,
-    /// Server-accepted socket; ext is the `*Listener` so onCreate can attach
-    /// a fresh `NewSocket` before re-stamping to `BunSocket{Tcp,Tls}`.
+    /// Server-accepted socket, until its open event re-stamps it to `BunSocket{Tcp,Tls}`.
     BunListenerTcp,
     BunListenerTls,
 
@@ -119,3 +118,6 @@ static BUN_SOCKET_KIND_UWS_HTTP_TLS: u8 = SocketKind::UwsHttpTls as u8;
 /// only set for the sockets that actually surface the `'session'` event.
 #[unsafe(no_mangle)]
 static BUN_SOCKET_KIND_BUN_SOCKET_TLS: u8 = SocketKind::BunSocketTls as u8;
+/// Referenced from `context.cpp`.
+#[unsafe(no_mangle)]
+static BUN_SOCKET_KIND_BUN_SOCKET_TCP: u8 = SocketKind::BunSocketTcp as u8;

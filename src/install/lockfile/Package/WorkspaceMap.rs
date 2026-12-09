@@ -8,7 +8,7 @@ use bun_paths as path;
 use bun_paths::{MAX_PATH_BYTES, Path};
 
 use super::DependencyGroup;
-use crate::lockfile_real::{Lockfile, StringBuilder, pruned_workspaces};
+use crate::lockfile_real::{Lockfile, pruned_workspaces};
 use crate::package_manager::workspace_package_json_cache::{
     GetJSONOptions, WorkspacePackageJSONCache,
 };
@@ -47,7 +47,7 @@ impl WorkspaceMap {
         }
     }
 
-    pub(crate) fn warn_skipped(&self, log: &mut bun_ast::Log) {
+    pub(crate) fn warn_skipped(&self, log: &bun_ast::Log) {
         for dir in &self.skipped_with_dependencies {
             log.add_warning_fmt(
                 None,
@@ -102,20 +102,7 @@ impl WorkspaceMap {
     }
 
     /// `key` is the member's directory relative to the workspace root.
-    fn insert(
-        &mut self,
-        string_builder: Option<&mut StringBuilder<'_>>,
-        key: &[u8],
-        value: Entry,
-    ) -> Result<(), bun_alloc::AllocError> {
-        if let Some(builder) = string_builder {
-            builder.count(&value.name);
-            builder.count(key);
-            builder.cap += MAX_PATH_BYTES;
-            if let Some(version) = &value.version {
-                builder.count(version);
-            }
-        }
+    fn insert(&mut self, key: &[u8], value: Entry) -> Result<(), bun_alloc::AllocError> {
         let entry = self.map.get_or_put(key)?;
         if !entry.found_existing {
             *entry.key_ptr = Box::<[u8]>::from(key);
@@ -183,7 +170,7 @@ fn process_workspace_name(
     json_cache: &mut WorkspacePackageJSONCache,
     abs_package_json_path: &[u8],
     dir: &[u8],
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     missing_workspace: MissingWorkspace<'_>,
 ) -> crate::Result<Option<Entry>> {
     let workspace_json = json_cache
@@ -284,7 +271,7 @@ pub(crate) fn package_json_dir<'a>(source: &bun_ast::Source<'a>) -> &'a [u8] {
 /// `err.path` is relative to `root_dir`, or absolute when the pattern is.
 #[cold]
 fn add_glob_error(
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     source: &bun_ast::Source,
     loc: bun_ast::Loc,
     user_pattern: &[u8],
@@ -296,7 +283,7 @@ fn add_glob_error(
         log,
         Some(source),
         loc,
-        "Failed to run workspace pattern <b>{}<r> due to error <b>{}<r> ({} \"{}\")",
+        "Failed to run workspace pattern <b>{}<r>: <b>{}<r> ({} \"{}\")",
         bun_core::fmt::escape_control_chars(user_pattern),
         BStr::new(err.name()),
         <&'static str>::from(err.syscall),
@@ -311,7 +298,7 @@ impl WorkspaceMap {
     pub(crate) fn process_manifest(
         &mut self,
         json_cache: &mut WorkspacePackageJSONCache,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         manifest: &js_ast::Expr,
         source: &bun_ast::Source,
         missing_workspace: MissingWorkspace<'_>,
@@ -327,17 +314,16 @@ impl WorkspaceMap {
         let Some(arr) = NamesArray::from_expr(&q.expr, super::value_loc_of(source, q.loc)) else {
             return Ok(0);
         };
-        self.process_names_array(json_cache, log, arr, source, q.loc, None, missing_workspace)
+        self.process_names_array(json_cache, log, arr, source, q.loc, missing_workspace)
     }
 
     pub(crate) fn process_names_array(
         &mut self,
         json_cache: &mut WorkspacePackageJSONCache,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         arr: NamesArray<'_>,
         source: &bun_ast::Source,
         loc: bun_ast::Loc,
-        mut string_builder: Option<&mut StringBuilder<'_>>,
         missing_workspace: MissingWorkspace<'_>,
     ) -> crate::Result<u32> {
         let workspace_names = self;
@@ -448,7 +434,7 @@ impl WorkspaceMap {
             let Some(workspace_entry) = workspace_entry else {
                 continue;
             };
-            workspace_names.insert(string_builder.as_deref_mut(), &dir, workspace_entry)?;
+            workspace_names.insert(&dir, workspace_entry)?;
         }
 
         if workspace_globs.len() > 0 {
@@ -560,7 +546,6 @@ impl WorkspaceMap {
                         continue;
                     };
                     workspace_names.insert(
-                        string_builder.as_deref_mut(),
                         &workspace_path,
                         Entry {
                             is_behind_link,

@@ -7,7 +7,7 @@ use crate::load::{HOST_ROOT, is_host_path, read_file_bytes};
 use crate::module_keys::{DATABASE_NAMESPACE, name_of_database};
 use crate::options::EntryText;
 use bun_ast::{ImportKind, Kind, Loader, Log};
-use bun_core::fmt::hex_byte_lower;
+use bun_core::fmt::{hex_byte_lower, hex_digit_value};
 use bun_core::strings::BOM;
 use bun_sema::resolve::{
     CodeImportForm, CodeImportKind, CodeRequest, Host, parent_directory, to_path,
@@ -295,7 +295,7 @@ impl<'a> PluginModules<'a> {
             let loaded = self.provider.load(&request, &mut log);
             match loaded.is_err() && self.holds_failures.load(atomic::Ordering::Relaxed) {
                 true => self.failed_loads.lock().push((path.to_vec(), log)),
-                false => self.messages.say(&mut log),
+                false => self.messages.say(&log),
             }
             match loaded {
                 Ok(Loaded::Source {
@@ -493,15 +493,22 @@ impl<'a> PluginModules<'a> {
 }
 
 pub(crate) fn first_error_of(log: &Log) -> Vec<u8> {
-    let first = log.msgs.iter().find(|it| it.kind == Kind::Err);
-    first.map_or_else(Vec::new, |it| it.data.text.to_vec())
+    log.msgs.with_taken(|msgs| {
+        let first = msgs.iter().find(|it| it.kind == Kind::Err);
+        first.map_or_else(Vec::new, |it| it.data.text.to_vec())
+    })
 }
 
 pub(crate) fn warn_instead_of_errors(log: &mut Log) {
-    for message in log.msgs.iter_mut().filter(|it| it.kind == Kind::Err) {
+    for message in log
+        .msgs
+        .get_mut()
+        .iter_mut()
+        .filter(|it| it.kind == Kind::Err)
+    {
         message.kind = Kind::Warn;
-        log.errors -= 1;
-        log.warnings += 1;
+        log.errors.update(|n| n - 1);
+        log.warnings.update(|n| n + 1);
     }
 }
 
@@ -535,6 +542,32 @@ fn create_virtual_path(namespace: &[u8], path: &[u8]) -> Vec<u8> {
         append_encoded_segment(&mut virtual_path, segment);
     }
     virtual_path
+}
+
+/// The second argument of `create_virtual_path`.
+pub(crate) fn path_given_by_plugin(virtual_path: &[u8]) -> Option<Vec<u8>> {
+    let below_root = virtual_path.strip_prefix(HOST_ROOT)?;
+    let below_plugins = below_root.strip_prefix(VIRTUAL_DIRECTORY)?;
+    let mut path = Vec::with_capacity(below_plugins.len());
+    for segment in bun_core::strings::split(below_plugins, b"/").skip(1) {
+        let mut rest = match segment {
+            ENCODED_EMPTY_SEGMENT => &[],
+            segment => segment,
+        };
+        while let [byte, behind @ ..] = rest {
+            rest = behind;
+            path.push(match (byte, behind) {
+                (b'%', &[high_digit, low_digit, ref behind @ ..]) => {
+                    rest = behind;
+                    hex_digit_value(high_digit)? << 4 | hex_digit_value(low_digit)?
+                }
+                _ => *byte,
+            });
+        }
+        path.push(b'/');
+    }
+    path.pop();
+    Some(path)
 }
 
 fn append_encoded_segment(target: &mut Vec<u8>, segment: &[u8]) {

@@ -207,8 +207,11 @@ impl Checker<'_, '_> {
 
     /// Marks `start` to `end` as a range `checkSourceFile` never visits. Diagnostics that a pass reports there are
     /// removed.
-    pub(super) fn never_check(&self, start: u32, end: u32) {
-        self.never_checked.borrow_mut().push((start, end));
+    pub(super) fn never_check(&self, file: FileId, start: u32, end: u32) {
+        // Not where a query checks an expression of another file.
+        if self.task.file == Some(file) {
+            self.never_checked.borrow_mut().push((start, end));
+        }
     }
 
     /// The ranges of `never_check` in the file that was checked last, where `Files::brings_declarations`. In a build they hold
@@ -318,6 +321,7 @@ impl Checker<'_, '_> {
         let specifiers = hir.specifier_expressions.iter().copied();
         for specifier in specifiers.chain(required.filter(|e| e.is_some())) {
             self.never_check(
+                file,
                 self.start_of(file, specifier),
                 self.end_of_expr(file, specifier),
             );
@@ -336,7 +340,7 @@ impl Checker<'_, '_> {
         let mut visited = Vec::new();
         self.ranges_visited_by_queries(file, node, &mut visited);
         for (from, to) in parts_outside(range, visited) {
-            self.never_check(from, to);
+            self.never_check(file, from, to);
         }
     }
 
@@ -403,7 +407,20 @@ impl Checker<'_, '_> {
         if let StmtKind::Return(e) = hir[s].kind
             && e.is_some()
         {
-            self.never_check(self.start_of(file, e), hir[s].loc.end);
+            // `checkAndAggregateReturnExpressionTypes` skips the `await`, so a query can visit the
+            // operand alone.
+            let operand = match hir[e].kind {
+                ExprKind::Await(operand)
+                    if (self.enclosing_fn(file, Parent::Stmt(s)))
+                        .is_some_and(|func| hir[func].flags.contains(Flags::ASYNC)) =>
+                {
+                    let start = self.start_of(file, e);
+                    self.never_check(file, start, self.start_of(file, operand));
+                    operand
+                }
+                _ => e,
+            };
+            self.leave_unvisited(file, operand);
         }
         None
     }
@@ -590,7 +607,7 @@ impl Checker<'_, '_> {
         s: StmtId,
         decls: Span<VarDeclId>,
     ) {
-        if !self.check_grammar_modifiers(file, s)
+        if (self.hir(file).stmt_modifiers(s).is_empty() || !self.check_grammar_modifiers(file, s))
             && !self.check_grammar_variable_declaration_list(file, s, decls)
         {
             self.check_grammar_for_disallowed_block_scoped_variable_statement(file, s, decls);
@@ -986,9 +1003,10 @@ impl Checker<'_, '_> {
         let hir = self.hir(file);
         let discarded = self.ranges_checked_discarding(file);
         let never_checked = [&self.never_checked.borrow()[..], &discarded[..]].concat();
+        let mut drops_discarded = false;
         if !never_checked.is_empty() {
             self.reported.retain(|d| {
-                d.file != file
+                let is_kept = d.file != file
                     || !(never_checked.iter()).any(|&(from, to)| (from..to).contains(&d.start))
                     || d.by_emit
                     || d.by_another_node
@@ -1003,8 +1021,14 @@ impl Checker<'_, '_> {
                             parsed.kind,
                             DiagnosticKind::Grammar | DiagnosticKind::Checker
                         ) && (parsed.start, parsed.code) == (d.start, d.code)
-                    })
+                    });
+                drops_discarded |=
+                    !is_kept && (discarded.iter()).any(|&(from, to)| (from..to).contains(&d.start));
+                is_kept
             });
+        }
+        if drops_discarded {
+            self.discard_task_unless_first();
         }
     }
 

@@ -656,6 +656,7 @@ impl Checker<'_, '_> {
         if is_checked || self.is_stack_low() || !self.alias_targets_reported.insert(sym) {
             return;
         }
+        self.keep_until_checked();
         self.alias_targets_in_progress.push(sym);
         let from = self.reported.len();
         self.get_target_of_alias_declaration(file, sym, decl, statement);
@@ -673,6 +674,19 @@ impl Checker<'_, '_> {
         if !self.frames.is_empty() {
             self.log_reported_from(from);
         }
+    }
+
+    /// True if `alias` is a misplaced `import a = b.c` of `file` that nothing has resolved. Its declaration isn't checked,
+    /// so it's the search for a suggestion that resolves it.
+    pub(super) fn is_misplaced_import_alias_unresolved(&self, file: FileId, alias: Sym) -> bool {
+        let files = self.files();
+        self.task.file == Some(file)
+            && !self.alias_targets_reported.contains(&alias)
+            && matches!(
+                files.declaration_of_alias_symbol(alias),
+                Some((of, Decl::ImportEquals(i))) if of == file
+                    && !is_in_appropriate_context(self.bound(file), self.hir(file)[i].stmt)
+            )
     }
 
     /// The errors `getTargetOfAliasDeclaration` reports for `decl`, the declaration in `file` of the alias `sym`.
@@ -836,9 +850,29 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// `resolveAlias(alias)`, limited to its side effects: it also resolves each alias on the way to the target.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn note_alias_looked_up(&mut self, mut alias: Sym) {
+        let is_discarded = self.serialization_level >= super::sink::MAX_SERIALIZATION_LEVEL;
+        while self.task.file == Some(alias.file)
+            && self.files().flags(alias).contains(SymFlags::ALIAS)
+            && !self.aliases_looked_up.contains_key(&alias)
+        {
+            self.aliases_looked_up.insert(alias, is_discarded);
+            let Some(next) = self.files().alias_links(alias).immediate_target else {
+                break;
+            };
+            alias = next;
+        }
+    }
+
     /// True if something other than the check of its declaration resolves the alias `sym`, which the file declares: a
     /// reference in the file that's checked, or `getNamedMembers` of `typeof globalThis`.
     fn modules_alias_is_used(&self, cx: &Cx<'_>, sym: Sym) -> bool {
+        if self.aliases_looked_up.get(&sym) == Some(&false) {
+            return true;
+        }
         let (hir, bound, files) = (self.hir(cx.file), self.bound(cx.file), self.files());
         let alias = files.symbol(sym).name;
         let all = SymFlags::VALUE | SymFlags::TYPE | SymFlags::NAMESPACE;
@@ -928,10 +962,10 @@ impl Checker<'_, '_> {
             .iter()
             .take(until.saturating_add(1))
             .any(|&other| {
-                // A leaf's HIR is freed after its task. A file that imports from such an ambient module isn't a leaf,
-                // nor is one that comes before a file it imports from.
-                let is_freed = other != cx.file && files.module(other).is_leaf;
-                if is_freed || !self.is_checked_no_later_than(other, cx.file) {
+                // The tree of any other file may be gone.
+                let has_tree =
+                    other == cx.file || files.module(other).imports_from_unresolved_reexports;
+                if !has_tree || !self.is_checked_no_later_than(other, cx.file) {
                     return false;
                 }
                 let hir = self.hir(other);
@@ -1252,6 +1286,9 @@ impl Checker<'_, '_> {
         if import.flags.contains(Flags::AMBIENT) {
             return false;
         }
+        // Another file may name it.
+        let is_global = (aliases.get(&Decl::ImportEquals(i)))
+            .is_some_and(|sym| files.globals.get(import.name) == Some(sym));
         // `markImportEqualsAliasReferenced`, `markExportSpecifierAliasReferenced`, `markIdentifierAliasReferenced`
         let is_exported = import.flags.contains(Flags::EXPORT);
         let is_referenced = is_exported && is_in_appropriate_context(bound, import.stmt)
@@ -1272,6 +1309,7 @@ impl Checker<'_, '_> {
                         .symbol(bound.symbol_of_expr(e))
                         .decls
                         .contains(&Decl::ImportEquals(i))
+                    && (is_global || self.modules_is_identifier_checked(file, e))
             });
         if is_referenced {
             return true;
@@ -1292,6 +1330,21 @@ impl Checker<'_, '_> {
                 && files.resolve_name(file, from, import.name, value) == Some(symbol)
                 && self.modules_is_marked_as_referenced(file, aliases, other, seen)
         })
+    }
+
+    /// False if `checkIdentifier` is only called for the identifier `e` when a query gets to it, as in the body of a
+    /// `with`.
+    pub(super) fn modules_is_identifier_checked(&self, file: FileId, e: ExprId) -> bool {
+        // `MarkLinkedReferencesRecursively`
+        if self.files().options.emits_first {
+            return true;
+        }
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let pos = hir[e].pos;
+        let export = hir.find_ancestor(hir.node(e), |n| hir.kind(n) == Kind::ExportAssignment);
+        let is_in_misplaced_export =
+            matches!(hir.data(export), NodeData::Stmt(s) if !is_in_appropriate_context(bound, s));
+        is_in_misplaced_export || !hir.is_in_with(pos) || !self.is_never_checked(pos)
     }
 
     /// `checkModuleExportName` for the name of an import or an export at `pos`, where a string literal is allowed:
@@ -1566,6 +1619,7 @@ impl Checker<'_, '_> {
         ) else {
             return;
         };
+        let sym = files.export_symbol_of_value_symbol_if_exported(sym);
         let report = |c: &mut Self, equals: u32, default: u32| {
             let code = if is_export_equals { equals } else { default };
             c.error_at(
@@ -1810,8 +1864,55 @@ impl Checker<'_, '_> {
             for value in options.iter().map(|it| hir[it].value) {
                 // 1453 is reported at a string.
                 if value.is_some() && self.modules_string_literal_like(file, value).is_none() {
-                    self.never_check(self.start_of(file, value), self.end_of_expr(file, value));
+                    let start = self.start_of(file, value);
+                    self.never_check(file, start, self.end_of_expr(file, value));
                 }
+            }
+        }
+    }
+
+    /// For the import type `node` and those in its type arguments. `checkImportType` doesn't check the arguments, and
+    /// `getTypeFromImportTypeNode` gets their types unless the name isn't found or takes another number of them.
+    pub(super) fn never_check_unresolved_arguments_of_import_types(
+        &mut self,
+        file: FileId,
+        node: TypeNodeId,
+    ) {
+        let hir = self.hir(file);
+        // The nodes in a type node come right before it.
+        for inner in (0..=node.idx() as u32).rev().map(TypeNodeId) {
+            if hir[inner].pos < hir[node].pos {
+                break;
+            }
+            let TypeNodeKind::Import {
+                spec,
+                args,
+                is_typeof,
+                ..
+            } = hir[inner].kind
+            else {
+                continue;
+            };
+            let Some(first) = hir.ids(args).next().filter(|_| !spec.is_none()) else {
+                continue;
+            };
+            let target = self.resolve_import_type(file, inner, false);
+            let are_resolved = target.is_some_and(|target| {
+                // It may be a property of an export.
+                if is_typeof {
+                    return true;
+                }
+                let Some(symbol) = self.resolve_symbol(target).symbol() else {
+                    return false;
+                };
+                let params = self.type_params_of_symbol(symbol);
+                let count = hir.ids(args).count();
+                !params.is_empty()
+                    && (hir.is_js
+                        || (self.min_type_argument_count(&params)..=params.len()).contains(&count))
+            });
+            if !are_resolved {
+                self.never_check(file, hir[first].pos, hir[inner].end);
             }
         }
     }

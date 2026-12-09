@@ -34,10 +34,8 @@ pub(super) const GRAMMAR_ERRORS: [u32; 164] = [
 ];
 
 impl Checker<'_, '_> {
-    /// `IsCheckJSEnabledForFile`
     pub(super) fn is_check_js(&self, file: FileId) -> bool {
-        (self.files().module(file).facts.check_directive)
-            .unwrap_or_else(|| self.files().options.check_js == Some(true))
+        self.files().is_check_js(file)
     }
 
     /// `IsPlainJSFile`: JavaScript for which checking is neither enabled nor disabled.
@@ -46,18 +44,9 @@ impl Checker<'_, '_> {
         facts.is_js && facts.check_directive.is_none() && self.files().options.check_js.is_none()
     }
 
-    /// `SkipTypeChecking`: true if anything other than syntax errors is reported.
+    /// True if anything other than syntax errors is reported.
     pub fn reports_semantic_errors(&self, file: FileId) -> bool {
-        let options = &self.files().options;
-        let module = self.files().module(file);
-        if options.no_check
-            || options.skip_lib_check && module.facts.kind == FileKind::Declaration
-            || options.skip_default_lib_check && module.is_lib
-        {
-            return false;
-        }
-        module.facts.check_directive != Some(false)
-            && (!module.facts.is_js || self.is_plain_js(file) || self.is_check_js(file))
+        !self.files().skips_type_checking(file)
     }
 }
 

@@ -2,16 +2,18 @@ use bun_core::strings;
 use bun_sema::erasure::PackedTypeRanges;
 use bun_sema::messages::Category;
 use bun_sema_driver::{self as driver, TextLocator};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::outline::Outline;
 use crate::diagnostics::{SourcePosition, new_driver_diagnostic};
 use crate::engine::Position;
 use crate::ir::StringTable;
-use crate::ir::ids::{Id, ModuleId};
+use crate::ir::ids::{FunctionId, Id, LayoutId, ModuleId};
+use crate::ir::parallel::InParallel;
 use crate::load::read_file_bytes;
-use std::cell::UnsafeCell;
+use crate::lower::AppendedText;
 use std::ops::Range;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum ModuleOrigin {
@@ -30,40 +32,14 @@ enum Text {
     },
 }
 
-/// The function sources of many modules in one block, which goes back to the system as soon as the engine has them.
-#[derive(Default)]
-pub struct FunctionSources(UnsafeCell<Box<[u8]>>);
-
-// SAFETY: it only changes in `release`.
-unsafe impl Sync for FunctionSources {}
-// SAFETY: as a box of bytes.
-unsafe impl Send for FunctionSources {}
-
-impl FunctionSources {
-    pub fn new(sources: Box<[u8]>) -> FunctionSources {
-        FunctionSources(UnsafeCell::new(sources))
-    }
-
-    fn get(&self) -> &[u8] {
-        // SAFETY: nothing reads them during `release`.
-        unsafe { &*self.0.get() }
-    }
-
-    /// # Safety
-    ///
-    /// No other thread uses them, and nothing borrows them.
-    unsafe fn release(&self) {
-        // SAFETY: the caller's promise.
-        unsafe { *self.0.get() = Box::default() };
-    }
-}
-
 pub struct ModuleSource {
     pub path: Box<[u8]>,
     text: Text,
     erased_type_ranges: Option<PackedTypeRanges>,
-    function_source: Option<(Arc<FunctionSources>, Range<usize>)>,
+    function_source: Option<Range<usize>>,
     origin: ModuleOrigin,
+    package_name: Option<Box<[u8]>>,
+    appended_texts: Vec<AppendedText>,
 }
 
 impl ModuleSource {
@@ -74,6 +50,8 @@ impl ModuleSource {
             erased_type_ranges: None,
             function_source: None,
             origin: ModuleOrigin::Program,
+            package_name: None,
+            appended_texts: Vec::new(),
         }
     }
 
@@ -96,21 +74,24 @@ impl ModuleSource {
         }
     }
 
-    /// Its function source is `part` of `sources`.
-    pub fn with_function_source_in(
-        self,
-        sources: &Arc<FunctionSources>,
-        part: Range<usize>,
-    ) -> Self {
+    /// `part` is a range into `SourceTexts::function_sources`.
+    pub fn with_function_source_at(self, part: Range<usize>) -> Self {
         debug_assert_eq!(part.len(), self.function_source_len());
         ModuleSource {
-            function_source: Some((Arc::clone(sources), part)),
+            function_source: Some(part),
             ..self
         }
     }
 
     pub fn with_origin(self, origin: ModuleOrigin) -> Self {
         ModuleSource { origin, ..self }
+    }
+
+    pub fn with_package_name(self, package_name: Option<Box<[u8]>>) -> Self {
+        ModuleSource {
+            package_name,
+            ..self
+        }
     }
 
     pub fn origin(&self) -> ModuleOrigin {
@@ -139,17 +120,7 @@ impl ModuleSource {
         types.map_or(0, |types| types.kept_len(self.len()))
     }
 
-    /// Nothing if it lies in no `FunctionSources`, or in one that is released.
-    pub fn held_function_source(&self) -> Option<&[u8]> {
-        let (sources, part) = self.function_source.as_ref()?;
-        sources.get().get(part.clone())
-    }
-
-    pub fn copy_function_source_to(&self, destination: &mut [u8]) {
-        if let Some(held) = self.held_function_source() {
-            destination.copy_from_slice(held);
-            return;
-        }
+    fn copy_function_source_to(&self, destination: &mut [u8]) {
         if self.erased_type_ranges.is_some()
             && let Some(text) = self.text()
         {
@@ -164,6 +135,7 @@ impl ModuleSource {
         }
     }
 
+    #[cfg(test)]
     pub fn function_source(&self) -> Vec<u8> {
         let mut text = vec![0; self.function_source_len()];
         self.copy_function_source_to(&mut text);
@@ -191,32 +163,51 @@ impl ModuleSource {
 #[derive(Default)]
 pub struct SourceTexts {
     modules: Vec<Option<ModuleSource>>,
-    function_sources: Arc<FunctionSources>,
+    /// One allocation shared by many modules, freed as soon as the engine has read it.
+    function_sources: Box<[u8]>,
     written_names: Vec<u8>,
+    module_bodies: Vec<FunctionId>,
+    outlines: Vec<Option<Outline>>,
+    layout_origins: Vec<Option<ModuleOrigin>>,
+    class_origins: FxHashMap<Box<[u8]>, Option<ModuleOrigin>>,
+    field_names: FxHashSet<Box<[u8]>>,
 }
 
 impl SourceTexts {
     pub fn new(modules: Vec<Option<ModuleSource>>) -> SourceTexts {
         SourceTexts {
             modules,
-            function_sources: Arc::default(),
+            function_sources: Box::default(),
             written_names: Vec::new(),
+            module_bodies: Vec::new(),
+            outlines: Vec::new(),
+            layout_origins: Vec::new(),
+            class_origins: FxHashMap::default(),
+            field_names: FxHashSet::default(),
         }
     }
 
-    pub fn with_function_sources(self, function_sources: Arc<FunctionSources>) -> SourceTexts {
+    pub fn with_function_sources(self, function_sources: Box<[u8]>) -> SourceTexts {
         SourceTexts {
             function_sources,
             ..self
         }
     }
 
-    /// # Safety
-    ///
-    /// No other thread uses the function sources, and nothing borrows one.
-    pub unsafe fn release_function_sources(&self) {
-        // SAFETY: the caller's promise.
-        unsafe { self.function_sources.release() };
+    /// `None` if `source` has no range, or after `release_function_sources`.
+    pub fn held_function_source(&self, source: &ModuleSource) -> Option<&[u8]> {
+        self.function_sources.get(source.function_source.clone()?)
+    }
+
+    pub fn copy_function_source_to(&self, source: &ModuleSource, destination: &mut [u8]) {
+        match self.held_function_source(source) {
+            Some(held) => destination.copy_from_slice(held),
+            None => source.copy_function_source_to(destination),
+        }
+    }
+
+    pub fn release_function_sources(&mut self) {
+        self.function_sources = Box::default();
     }
 
     pub fn set_written_names(&mut self, names: Vec<u8>) {
@@ -228,6 +219,86 @@ impl SourceTexts {
         core::iter::from_fn(|| Some((parts.next()?, parts.next()?))).collect()
     }
 
+    pub fn set_module_bodies(&mut self, bodies: Vec<FunctionId>) {
+        debug_assert!(bodies.is_sorted());
+        self.module_bodies = bodies;
+    }
+
+    pub fn is_module_body(&self, function: FunctionId) -> bool {
+        self.module_bodies.binary_search(&function).is_ok()
+    }
+
+    pub fn set_appended_texts(&mut self, module: ModuleId, texts: Vec<AppendedText>) {
+        if let Some(Some(source)) = self.modules.get_mut(module.index()) {
+            source.appended_texts = texts;
+        }
+    }
+
+    /// Where the file has what the compiler has read at `position`.
+    fn written_position(&self, position: Position) -> Position {
+        let source = self.get(position.module);
+        let (mut texts, mut offset) = (
+            source.map_or(&[][..], |it| &it.appended_texts),
+            position.offset,
+        );
+        while let [before @ .., text] = &texts[..texts.partition_point(|it| it.start <= offset)] {
+            (texts, offset) = (before, text.call_at);
+        }
+        Position { offset, ..position }
+    }
+
+    /// One for each module.
+    pub fn set_outlines(
+        &mut self,
+        mut outlines: Vec<Option<Outline>>,
+        in_parallel: InParallel<'_>,
+    ) {
+        Outline::link(&mut outlines, in_parallel);
+        self.outlines = outlines;
+    }
+
+    pub(super) fn outline(&self, module: ModuleId) -> Option<&Outline> {
+        self.outlines.get(module.index())?.as_ref()
+    }
+
+    pub(super) fn outlines_of_program(&self) -> impl Iterator<Item = (ModuleId, &Outline)> {
+        let outlines = self.outlines.iter().enumerate();
+        let outlines = outlines.filter_map(|it| Some((ModuleId::new(it.0), it.1.as_ref()?)));
+        outlines.filter(|it| self.origin(it.0) == ModuleOrigin::Program)
+    }
+
+    /// The layouts come in the order of their ids.
+    pub fn add_layout<'a>(
+        &mut self,
+        name: &[u8],
+        module: Option<ModuleId>,
+        fields: impl Iterator<Item = &'a [u8]>,
+    ) {
+        let origin = module.map(|module| self.origin(module));
+        self.layout_origins.push(origin);
+        if !name.is_empty() {
+            let shared = self.class_origins.entry(name.into()).or_insert(origin);
+            *shared = shared.filter(|_| *shared == origin);
+        }
+        if origin.is_some_and(|origin| origin != ModuleOrigin::Runtime) {
+            self.field_names.extend(fields.map(Box::from));
+        }
+    }
+
+    pub fn layout_origin(&self, layout: LayoutId) -> Option<ModuleOrigin> {
+        *self.layout_origins.get(layout.index())?
+    }
+
+    /// Where all the classes of that name come from.
+    pub fn class_origin(&self, name: &[u8]) -> Option<ModuleOrigin> {
+        *self.class_origins.get(name)?
+    }
+
+    /// An object of the program or of a package has a field of that name.
+    pub fn is_field_name(&self, name: &[u8]) -> bool {
+        self.field_names.contains(name)
+    }
+
     pub fn get(&self, module: ModuleId) -> Option<&ModuleSource> {
         self.modules.get(module.index())?.as_ref()
     }
@@ -235,7 +306,7 @@ impl SourceTexts {
     pub fn size_of_texts(&self) -> usize {
         let sources = self.modules.iter().flatten();
         let texts: usize = sources.map(ModuleSource::kept_len).sum();
-        texts + self.function_sources.get().len()
+        texts + self.function_sources.len()
     }
 
     pub fn origin(&self, module: ModuleId) -> ModuleOrigin {
@@ -249,11 +320,16 @@ impl SourceTexts {
             None => &[],
         }
     }
+
+    pub fn package_name(&self, module: ModuleId) -> Option<&[u8]> {
+        self.get(module)?.package_name.as_deref()
+    }
 }
 
 pub struct ModuleLocator<'t> {
     texts: &'t SourceTexts,
     locators: Vec<Option<TextLocator<'t>>>,
+    keeps_to_written_text: bool,
 }
 
 impl<'t> ModuleLocator<'t> {
@@ -261,6 +337,22 @@ impl<'t> ModuleLocator<'t> {
         ModuleLocator {
             texts,
             locators: Vec::new(),
+            keeps_to_written_text: true,
+        }
+    }
+
+    /// It also finds the lines of evaluated strings, which come after those of the file.
+    pub(super) fn of_compiled_text(texts: &'t SourceTexts) -> ModuleLocator<'t> {
+        ModuleLocator {
+            keeps_to_written_text: false,
+            ..ModuleLocator::new(texts)
+        }
+    }
+
+    pub(super) fn shown(&self, position: Position) -> Position {
+        match self.keeps_to_written_text {
+            true => self.texts.written_position(position),
+            false => position,
         }
     }
 
@@ -269,8 +361,9 @@ impl<'t> ModuleLocator<'t> {
         position: Position,
         reported: driver::Diagnostic,
     ) -> driver::Diagnostic {
-        match self.locator_of(position.module) {
-            Some(locator) => locator.locate(position.offset, position.offset, reported),
+        let Position { module, offset } = self.shown(position);
+        match self.locator_of(module) {
+            Some(locator) => locator.locate(offset, offset, reported),
             None => reported,
         }
     }
@@ -290,9 +383,14 @@ impl<'t> ModuleLocator<'t> {
         source.and_then(ModuleSource::text).is_some()
     }
 
+    pub fn line(&mut self, position: Position) -> Option<u32> {
+        let Position { module, offset } = self.shown(position);
+        Some(self.locator_of(module)?.line(offset))
+    }
+
     pub fn line_and_column(&mut self, position: Position) -> Option<(u32, u32)> {
-        let locator = self.locator_of(position.module)?;
-        Some(locator.line_and_column(position.offset))
+        let Position { module, offset } = self.shown(position);
+        Some(self.locator_of(module)?.line_and_column(offset))
     }
 
     fn locator_of(&mut self, module: ModuleId) -> Option<&TextLocator<'t>> {
@@ -349,6 +447,22 @@ mod tests {
     }
 
     #[test]
+    fn appended_text_is_shown_where_the_file_has_it() {
+        let text = b"a;\nb;\n\nevaluated\nnested";
+        let mut texts = SourceTexts::new(vec![Some(ModuleSource::new(b"/p/a.ts", text))]);
+        let appended = [(7, 3), (17, 9)].map(|(start, call_at)| AppendedText { start, call_at });
+        texts.set_appended_texts(ModuleId::new(0), appended.to_vec());
+        let mut written = ModuleLocator::new(&texts);
+        let found = [1, 7, 12, 20].map(|it| line_and_column(&mut written, at(0, it)));
+        let expected = [(1, 2), (2, 1), (2, 1), (2, 1)];
+        assert_eq!(found, expected.map(Some));
+        assert_eq!(written.line(at(0, 12)), Some(2));
+        assert_eq!(BString::from(written.source_line(at(0, 12))), "b;");
+        let mut compiled = ModuleLocator::of_compiled_text(&texts);
+        assert_eq!(line_and_column(&mut compiled, at(0, 12)), Some((4, 6)));
+    }
+
+    #[test]
     fn new_source_has_program_origin() {
         let source = ModuleSource::new(b"/p/a.ts", b"a;");
         assert_eq!(source.origin(), ModuleOrigin::Program);
@@ -395,27 +509,28 @@ mod tests {
 
     #[test]
     fn released_function_source_is_unavailable() {
-        let sources = Arc::new(FunctionSources::new(Box::from(*b"a();b();")));
         let source = |path: &str, text: &str, part: Range<usize>| {
             let source = ModuleSource::new(path.as_bytes(), text.as_bytes());
             let source = source.with_function_source(Some(PackedTypeRanges::default()));
-            Some(source.with_function_source_in(&sources, part))
+            Some(source.with_function_source_at(part))
         };
         let modules = vec![
             source("/p/a.ts", "a();", 0..4),
-            source("/p/b.ts", "b();", 4..8),
+            source("/p/b.ts", "B();", 4..8),
         ];
-        let texts = SourceTexts::new(modules).with_function_sources(Arc::clone(&sources));
+        let mut texts = SourceTexts::new(modules).with_function_sources(Box::from(*b"a();b();"));
         let second = texts.get(ModuleId::new(1)).unwrap();
         assert_eq!(texts.size_of_texts(), 16);
-        assert_eq!(second.held_function_source(), Some(&b"b();"[..]));
-        assert_eq!(BString::from(second.function_source()), "b();");
+        assert_eq!(texts.held_function_source(second), Some(&b"b();"[..]));
+        let mut destination = [0; 4];
+        texts.copy_function_source_to(second, &mut destination);
+        assert_eq!(&destination, b"b();");
 
-        // SAFETY: this is the only thread, and nothing is borrowed.
-        unsafe { texts.release_function_sources() };
+        texts.release_function_sources();
+        let second = texts.get(ModuleId::new(1)).unwrap();
         assert_eq!(texts.size_of_texts(), 8);
-        assert_eq!(second.held_function_source(), None);
-        assert_eq!(BString::from(second.function_source()), "b();");
+        assert_eq!(texts.held_function_source(second), None);
+        assert_eq!(BString::from(second.function_source()), "B();");
     }
 
     #[test]

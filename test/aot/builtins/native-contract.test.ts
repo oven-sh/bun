@@ -38,8 +38,6 @@ function describeChanges(reports: TargetReport[]): string[] {
 }
 
 function defineTests() {
-  if (undeclared.length === 0) return void test.skip("this build of Bun has no ahead-of-time compiler", () => {});
-
   beforeAll(async () => {
     using folder = tempDir("aot-native-contract", {});
     results = await runWorkers({

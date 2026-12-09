@@ -6,18 +6,17 @@
 
 use crate::shell::ast;
 use crate::shell::interpreter::{
-    EventLoopHandle, Interpreter, Node, NodeId, ShellExecEnv, ShellExecEnvKind, StateKind, log,
+    EnvId, Interpreter, Node, NodeId, ShellExecEnv, StateKind, VarArgv, log,
 };
 use crate::shell::io::{IO, OutKind};
-use crate::shell::states::base::{Base, Env, InheritedEnv};
+use crate::shell::states::base::Base;
 use crate::shell::states::script::Script;
 use crate::shell::yield_::Yield;
 use crate::shell::{ExitCode, ShellErr};
 
-pub(crate) struct Expansion {
+pub(crate) struct Expansion<'a> {
     pub(crate) base: Base,
-    shell: InheritedEnv,
-    pub node: bun_ptr::BackRef<ast::Atom>,
+    pub node: &'a ast::Atom<'a>,
     pub(crate) state: ExpansionState,
     /// Index of the next sub-atom to expand. For `Atom::Simple` this is 0/1;
     /// for `Atom::Compound` it walks `c.atoms`.
@@ -85,18 +84,17 @@ pub(crate) struct ExpansionOut {
     pub(crate) has_quoted_empty: bool,
 }
 
-impl Expansion {
+impl<'a> Expansion<'a> {
     pub(crate) fn init(
-        interp: &Interpreter,
-        shell: *mut ShellExecEnv,
-        node: &ast::Atom,
+        interp: &mut Interpreter<'a>,
+        shell: EnvId,
+        node: &'a ast::Atom<'a>,
         parent: NodeId,
         assign_ctx: bool,
     ) -> NodeId {
         interp.alloc_node(Node::Expansion(Expansion {
-            base: Base::new(parent),
-            shell: InheritedEnv(shell),
-            node: bun_ptr::BackRef::new(node),
+            base: Base::new(parent, shell),
+            node,
             state: ExpansionState::Idle,
             word_idx: 0,
             out: ExpansionOut::default(),
@@ -118,11 +116,9 @@ impl Expansion {
     /// atom, appending no-IO expansions to `current_out` and yielding to a
     /// child `Script` whenever a `$(...)` is encountered. Re-entered after
     /// `child_done` advances `word_idx`.
-    pub(crate) fn next(interp: &Interpreter, this: NodeId) -> Yield {
+    pub(crate) fn next(interp: &mut Interpreter, this: NodeId) -> Yield {
         loop {
-            let event_loop = interp.event_loop;
-            let command_ctx = interp.command_ctx;
-            let me = interp.as_expansion_mut(this);
+            let me = interp.nodes[this.idx()].as_expansion_mut();
             match me.state {
                 ExpansionState::Idle => {
                     me.state = ExpansionState::Walking;
@@ -146,10 +142,7 @@ impl Expansion {
                 ExpansionState::Walking => {}
             }
 
-            // Copy the BackRef out so `atom` borrows a local, leaving `me`
-            // free for the `&mut me.*` field writes below.
-            let node = me.node;
-            let atom = node.get();
+            let atom = me.node;
             let atoms_len = atom.atoms_len();
             // Leading `~` in a compound is skipped during the walk and
             // post-processed below.
@@ -164,20 +157,15 @@ impl Expansion {
                     ast::Atom::Simple(s) => s,
                     ast::Atom::Compound(c) => &c.atoms[me.word_idx as usize],
                 };
-                let shell = &*me.shell;
-                let is_cmd_subst = interp.vm_args_utf8.with_mut(|vm_args_utf8| {
-                    Self::expand_simple_no_io(
-                        shell,
-                        simple,
-                        &mut me.current_out,
-                        &mut me.meta_offsets,
-                        &mut me.has_quoted_empty,
-                        true,
-                        event_loop,
-                        command_ctx,
-                        vm_args_utf8,
-                    )
-                });
+                let is_cmd_subst = Self::expand_simple_no_io(
+                    &interp.envs[me.base.shell],
+                    simple,
+                    &mut me.current_out,
+                    &mut me.meta_offsets,
+                    &mut me.has_quoted_empty,
+                    true,
+                    &mut interp.var_argv,
+                );
                 if !is_cmd_subst {
                     me.word_idx += 1;
                     continue;
@@ -191,27 +179,26 @@ impl Expansion {
                 me.state = ExpansionState::CmdSubst;
                 me.cmd_subst_quoted = quoted;
 
+                let shell = match interp.envs[me.base.shell].dupe_for_subshell() {
+                    Ok(duped) => interp.envs.insert(this, duped),
+                    Err(e) => return Yield::Throw(this, ShellErr::new_sys(&e)),
+                };
                 let io = IO {
                     stdin: interp.root_io().stdin.clone(),
-                    stdout: OutKind::Pipe,
-                    stderr: interp.root_io().stderr.clone(),
+                    stdout: OutKind::Pipe(shell),
+                    stderr: match &interp.root_io().stderr {
+                        OutKind::Pipe(_) => OutKind::Pipe(shell),
+                        stderr => stderr.clone(),
+                    },
                 };
-                let duped = match me.shell.dupe_for_subshell(&io, ShellExecEnvKind::CmdSubst) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        drop(io);
-                        interp.throw(ShellErr::new_sys(&e));
-                        return Yield::Failed(this);
-                    }
-                };
-                let script = Script::init(interp, Env::Owned(duped), &sub.script, this, io);
+                let script = Script::init(interp, shell, sub.script, this, io);
                 interp.as_expansion_mut(this).child_script = Some(script);
                 return Script::start(interp, script);
             }
 
             // All sub-atoms expanded — post-process leading tilde then finish.
             if leading_tilde {
-                let home = me.shell.get_homedir();
+                let home = interp.envs[me.base.shell].get_homedir();
                 let len_before = me.current_out.len();
                 match me.current_out.first() {
                     Some(&first) if bun_paths::is_sep(first) => {
@@ -328,9 +315,7 @@ impl Expansion {
             me.out.buf.extend_from_slice(&s);
         }
 
-        let node = me.node;
-        let atom = node.get();
-        if atom.has_glob_expansion() {
+        if me.node.has_glob_expansion() {
             // brace + glob composes. Keep
             // `current_out` (the original pattern, e.g. `src/*.{ts,tsx}`) so
             // the glob walker brace-expands and globs it; its matches are
@@ -411,15 +396,15 @@ impl Expansion {
 
     /// Kick off an off-thread
     /// glob walk for the assembled pattern in `current_out`.
-    fn transition_to_glob_state(interp: &Interpreter, this: NodeId) -> Yield {
+    fn transition_to_glob_state(interp: &mut Interpreter, this: NodeId) -> Yield {
         use crate::shell::dispatch_tasks::ShellGlobTask;
         let pattern: Vec<u8>;
         let cwd: Vec<u8>;
         {
-            let me = interp.as_expansion_mut(this);
+            let me = interp.nodes[this.idx()].as_expansion_mut();
             me.state = ExpansionState::Glob;
             pattern = Self::neutralize_glob_metachars(&me.current_out, &me.meta_offsets);
-            cwd = me.shell.cwd().to_vec();
+            cwd = interp.envs[me.base.shell].cwd().to_vec();
         }
         let walker = match bun_glob::BunGlobWalkerZ::init_with_cwd(
             &pattern, &cwd, false, false, false, false, false, None,
@@ -451,9 +436,7 @@ impl Expansion {
         meta_offsets: &mut Vec<u32>,
         has_quoted_empty: &mut bool,
         expand_tilde: bool,
-        event_loop: EventLoopHandle,
-        command_ctx: *mut bun_options_types::context::ContextData,
-        vm_args_utf8: &mut Vec<bun_core::Utf8Bytes<'static>>,
+        var_argv: &mut VarArgv,
     ) -> bool {
         match atom {
             ast::SimpleAtom::Text(txt) => out.extend_from_slice(txt),
@@ -474,10 +457,7 @@ impl Expansion {
                     out.extend_from_slice(v);
                 }
             }
-            ast::SimpleAtom::VarArgv(int) => {
-                // SAFETY: `command_ctx` is the live VM ctx; `vm_args_utf8` borrows it.
-                Interpreter::append_var_argv(out, *int, event_loop, command_ctx, vm_args_utf8);
-            }
+            ast::SimpleAtom::VarArgv(int) => var_argv.append(out, *int),
             ast::SimpleAtom::Asterisk => {
                 meta_offsets.push(out.len() as u32);
                 out.push(b'*');
@@ -574,13 +554,13 @@ impl Expansion {
     }
 
     pub(crate) fn child_done(
-        interp: &Interpreter,
+        interp: &mut Interpreter,
         this: NodeId,
         child: NodeId,
         exit_code: ExitCode,
     ) -> Yield {
         // Child is a Script (command substitution). Its captured stdout lives
-        // in the duped `ShellExecEnv` it owns; read it before deinit.
+        // in the duped `ShellExecEnv` it ran in.
         debug_assert!(matches!(interp.node(child).kind(), StateKind::Script));
         if interp.failed() {
             // The script failed: the rest of the word is not expanded.
@@ -593,9 +573,8 @@ impl Expansion {
             let parent = interp.as_expansion(this).base.parent;
             return interp.child_done(parent, this, 1);
         }
-        // SAFETY: single trampoline frame; the child script's env (and its
-        // parent buffer in the `Borrowed` case) has no other live borrow.
-        let mut stdout = unsafe { interp.as_script_mut(child).shell.buffered_stdout_mut() }.clone();
+        let shell = interp.as_script(child).base.shell;
+        let mut stdout = core::mem::take(&mut interp.envs[shell].buffered_stdout);
         // Like bash and dash, drop NUL bytes before trimming and field splitting.
         let had_nul = bun_core::strings::contains_char(&stdout, 0);
         if had_nul {
@@ -605,7 +584,7 @@ impl Expansion {
         // Propagate the exit code if the *whole* atom was a single `$(...)`
         // (so `$(false)` as argv0 fails the command).
         let sole_cmd_subst = matches!(
-            interp.as_expansion(this).node.get(),
+            interp.as_expansion(this).node,
             ast::Atom::Simple(ast::SimpleAtom::CmdSubst(_))
         );
 
@@ -636,6 +615,7 @@ impl Expansion {
             me.child_script = None;
         }
         interp.deinit_node(child);
+        interp.envs.remove(this);
         Yield::Next(this)
     }
 
@@ -643,7 +623,7 @@ impl Expansion {
     /// off-thread glob walker — splice each match as a separate word into
     /// `out` then resume the atom-walk trampoline.
     pub(crate) fn on_glob_walk_done(
-        interp: &Interpreter,
+        interp: &mut Interpreter,
         this: NodeId,
         result: Vec<Vec<u8>>,
         err: Option<crate::shell::dispatch_tasks::ShellGlobErr>,
@@ -706,7 +686,7 @@ impl Expansion {
 
     /// Take the error out of `state == Err(_)` (called by the parent on
     /// `child_done(_, 1)` to print it). Leaves `state == Done`.
-    pub(crate) fn take_err(interp: &Interpreter, this: NodeId) -> Option<ShellErr> {
+    pub(crate) fn take_err(interp: &mut Interpreter, this: NodeId) -> Option<ShellErr> {
         let me = interp.as_expansion_mut(this);
         match core::mem::replace(&mut me.state, ExpansionState::Done) {
             ExpansionState::Err(e) => Some(*e),
@@ -717,7 +697,7 @@ impl Expansion {
         }
     }
 
-    pub(crate) fn deinit(interp: &Interpreter, this: NodeId) {
+    pub(crate) fn deinit(interp: &mut Interpreter, this: NodeId) {
         log!("Expansion {} deinit", this);
         let child = interp.as_expansion_mut(this).child_script.take();
         if let Some(c) = child {
@@ -726,7 +706,7 @@ impl Expansion {
     }
 
     /// Take the expanded output (called by the parent after `child_done`).
-    pub(crate) fn take_out(interp: &Interpreter, this: NodeId) -> ExpansionOut {
+    pub(crate) fn take_out(interp: &mut Interpreter, this: NodeId) -> ExpansionOut {
         let me = interp.as_expansion_mut(this);
         let mut out = core::mem::take(&mut me.out);
         out.out_exit_code = me.out_exit_code;

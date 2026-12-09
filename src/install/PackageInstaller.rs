@@ -654,7 +654,7 @@ impl<'a> PackageInstaller<'a> {
                 crate::prune::remove_planted_link(&self.root_node_modules_folder, &bin_dir)
         {
             bun_ast::add_error_pretty!(
-                manager.log_mut(),
+                manager.log,
                 None,
                 bun_ast::Loc::EMPTY,
                 "failed to link into <b>{}<r>: {}",
@@ -826,7 +826,7 @@ impl<'a> PackageInstaller<'a> {
                         }
                     } else {
                         bun_ast::add_error_pretty!(
-                            manager.log_mut(),
+                            manager.log,
                             None,
                             bun_ast::Loc::EMPTY,
                             "failed to link <b>{}<r>: {}",
@@ -1039,16 +1039,15 @@ impl<'a> PackageInstaller<'a> {
 
     pub(crate) fn complete_remaining_scripts(&mut self, log_level: Options::LogLevel) {
         for entry in core::mem::take(&mut self.pending_lifecycle_scripts) {
-            // .monotonic is okay because this value isn't modified from any other thread.
-            // (Scripts are spawned on this thread.)
-            while LifecycleScriptSubprocess::alive_count().load(Ordering::Relaxed)
-                >= self.manager().options.max_concurrent_lifecycle_scripts
-            {
-                // Don't use `sleep`, which only returns once every script has exited. One script
-                // exiting is enough to make room.
-                self.manager_mut().tick_lifecycle_scripts();
-                self.manager_mut().report_slow_lifecycle_scripts();
-            }
+            // Don't use `sleep`, which only returns once every script has exited. One script
+            // exiting is enough to make room.
+            self.manager_mut().sleep_until(|manager| {
+                manager.report_slow_lifecycle_scripts();
+                // .monotonic is okay because this value isn't modified from any other thread.
+                // (Scripts are spawned on this thread.)
+                LifecycleScriptSubprocess::alive_count().load(Ordering::Relaxed)
+                    < manager.options.max_concurrent_lifecycle_scripts
+            });
 
             self.spawn_scripts(entry, log_level);
         }
@@ -1409,11 +1408,11 @@ impl<'a> PackageInstaller<'a> {
     pub(crate) fn install_enqueued_packages_after_extraction(
         &mut self,
         task_id: task::Id,
-        dependency_id: DependencyID,
+        subject: task::Subject,
         data: &ExtractData,
         log_level: Options::LogLevel,
     ) {
-        let package_id = self.lockfile().buffers.resolutions.as_slice()[dependency_id as usize];
+        let package_id = subject.package(self.lockfile());
         let name = self.names[package_id as usize];
 
         // If a newly computed integrity hash is available (e.g. for a GitHub
@@ -1480,7 +1479,7 @@ impl<'a> PackageInstaller<'a> {
                 "Ran callback to install enqueued packages, but there was no task associated with it. {}:{} (dependency_id: {})",
                 bun_core::fmt::quote(name.slice(self.lockfile().buffers.string_bytes.as_slice())),
                 bun_core::fmt::quote(&data.url),
-                dependency_id,
+                subject.dependency(),
             ));
         }
     }
@@ -1517,7 +1516,7 @@ impl<'a> PackageInstaller<'a> {
             let mut temp_lockfile = Lockfile::default();
             temp_lockfile.init_empty();
             let mut string_builder = temp_lockfile.string_builder();
-            let log = self.manager().log_mut();
+            let log = self.manager().log;
             match temp.fill_from_package_json(&mut string_builder, log, folder_path) {
                 Ok(gypfile) => break 'brk (temp, Some(gypfile)),
                 Err(err) => {
@@ -1692,6 +1691,7 @@ impl<'a> PackageInstaller<'a> {
         let node_modules_ref = bun_ptr::ParentRef::<NodeModulesFolder>::new(&self.node_modules);
         let mut installer = PackageInstall {
             cache_dir: Fd::INVALID, // assigned below
+            cache_dir_path: FileSystem::get().top_level_dir(),
             destination_dir_subpath,
             package_name: pkg_name,
             patch: patch_contents_hash
@@ -1747,7 +1747,9 @@ impl<'a> PackageInstaller<'a> {
                 if len > 0 {
                     installer.cache_dir_subpath = ZStr::from_buf(&self.folder_path_buf, len);
                 }
-                installer.cache_dir = self.manager_mut().get_cache_directory().handle.fd();
+                let cache = self.manager_mut().get_cache_directory();
+                installer.cache_dir = cache.handle.fd();
+                installer.cache_dir_path = &cache.path;
             }
             resolution::Tag::Folder | resolution::Tag::Workspace => {
                 let is_workspace = resolution.tag == resolution::Tag::Workspace;
@@ -2063,8 +2065,8 @@ impl<'a> PackageInstaller<'a> {
                         // One declared by an npm manifest (`Package::from_npm`) is verbatim,
                         // i.e. relative to the declaring package, which installs at
                         // `dirname(node_modules.path)` because transitive folders never hoist.
-                        let dir_name = bun_paths::dirname(&self.node_modules.path)
-                            .unwrap_or(&self.node_modules.path);
+                        let dir_name = bun_paths::dirname(&installer.node_modules.path)
+                            .unwrap_or(&installer.node_modules.path);
 
                         let owned_cache_dir = match self.root_node_modules_folder.open_dir(
                             dir_name,
@@ -2082,6 +2084,7 @@ impl<'a> PackageInstaller<'a> {
                             }
                         };
                         installer.cache_dir = owned_cache_dir.fd();
+                        installer.cache_dir_path = dir_name;
 
                         let result = if resolution.tag == resolution::Tag::Root {
                             installer.install_from_link(
@@ -2154,7 +2157,9 @@ impl<'a> PackageInstaller<'a> {
                             tree_id: self.node_modules.tree_id,
                             dependency_id,
                             tree_dir: destination_fd,
-                            cache_dir: installer.cache_dir,
+                            #[cfg(windows)]
+                            tree_path: self.node_modules.path.as_slice().into(),
+                            cache: self.manager_mut().get_cache_directory(),
                             cache_dir_subpath: installer.cache_dir_subpath.to_zbox(),
                             destination_dir_subpath: bun_core::ZBox::from_bytes(
                                 alias.slice(string_buf!()),
@@ -2191,7 +2196,7 @@ impl<'a> PackageInstaller<'a> {
                 && let Ok(dest) = destination_dir.open_at(installer.destination_dir_subpath)
             {
                 for text in package_install::lay_folder_links(installer.cache_dir_subpath, &dest) {
-                    self.manager().log_mut().add_warning_fmt(
+                    self.manager().log.add_warning_fmt(
                         None,
                         bun_ast::Loc::EMPTY,
                         format_args!("{}", bun_core::fmt::escape_control_chars(&text)),
@@ -2563,7 +2568,7 @@ impl<'a> PackageInstaller<'a> {
                 folder_name,
                 resolution,
             );
-        let log = self.manager().log_mut();
+        let log = self.manager().log;
         let scripts_list =
             match scripts.get_list(log, package_path, folder_name, resolution, trusted) {
                 Ok(Some(list)) => list,

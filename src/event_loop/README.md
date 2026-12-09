@@ -228,6 +228,8 @@ Runs after microtasks to batch operations:
 
 The queue maintains a map of `(pointer, task_fn)` pairs and runs each task. If a task returns `true`, it remains in the queue for the next drain; if `false`, it's removed.
 
+A task that can call JavaScript sets `vm.deferred_task_called_js` (the HTTP/2 drain of `Bun.serve` resumes a stream's `pull()`). The checkpoint then runs the nextTick callbacks and microtasks once more, so that they do not wait for the next timer or I/O event. A deferred task that is posted during the pass or by those jobs, or that the removal of another task moves, may wait for the next checkpoint. The loop does not block before it.
+
 ## I/O Polling Integration
 
 ### uSockets Event Loop (`epoll_kqueue.c:251-320`)
@@ -279,9 +281,7 @@ When I/O becomes ready (socket readable/writable, file descriptor ready):
 
 ## setTimeout and setInterval Ordering
 
-Timers are handled differently based on platform:
-
-### POSIX (`event_loop.rs:396`)
+### Draining (`jsc_hooks.rs`)
 
 ```rust
 ctx.timer.drain_timers(ctx);
@@ -292,10 +292,6 @@ Timers are drained after I/O polling. Each timer callback:
 1. Is wrapped in `enter()`/`exit()`
 2. Triggers microtask draining after execution
 3. Can enqueue new tasks
-
-### Windows
-
-Uses the uv_timer_t mechanism integrated into the uSockets loop.
 
 ### Timer vs. setImmediate Ordering
 

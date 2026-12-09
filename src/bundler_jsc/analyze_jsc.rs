@@ -13,7 +13,7 @@ use analyze::{
     ModuleInfoDeserialized, ModuleInfoString, RecordKind, RequestedModuleValue, StringID,
 };
 use bun_bundler::analyze_transpiled_module as analyze;
-use handles::{Identifier, IdentifierSlot, JSModuleRecord};
+use handles::{Identifier, IdentifierSlot};
 
 #[unsafe(no_mangle)]
 extern "C" fn zig__ModuleInfoDeserialized__toJSModuleRecord<'a>(
@@ -263,7 +263,7 @@ fn to_js_module_record<'a>(
 
 // ─── opaque FFI types ─────────────────────────────────────────────────────────
 
-/// Not `opaque_ffi!`, whose `opaque_ref` takes any pointer: only C++ can make these.
+/// Only C++ can make these.
 mod handles {
     use core::cell::UnsafeCell;
     use core::ffi::c_void;
@@ -274,9 +274,6 @@ mod handles {
     /// A `JSC::Identifier` that is not null.
     #[repr(transparent)]
     pub(super) struct Identifier(IdentifierSlot);
-    /// Pointer-aligned, so `bun_opaque::opaque_deref` rejects it.
-    #[repr(C)]
-    pub(super) struct JSModuleRecord(UnsafeCell<[*const c_void; 0]>);
 }
 unsafe extern "C" {
     /// Grows the VM's slots to at least `count`, which can move them.
@@ -318,9 +315,10 @@ impl Drop for OwnedIdentifierArray {
     }
 }
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     pub(crate) struct SourceCode;
     pub(crate) struct JSModuleLoader;
+    struct JSModuleRecord;
 }
 unsafe extern "C" {
     /// SAFETY: the record is kept alive for `'a`. By the time it is linked, each entry that was added names a

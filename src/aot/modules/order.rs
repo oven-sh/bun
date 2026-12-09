@@ -30,6 +30,7 @@ use bun_sema::import_sites::{
 };
 use bun_sema::program::{FileId, Files};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sort::SortByNumber;
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 
@@ -1070,7 +1071,7 @@ fn find_multiple_type_importers(
     }
     let mut reaches_several = vec![false; count];
     for statements in typed.values_mut() {
-        statements.sort_unstable();
+        statements.sort_numbers();
         let mut reaches_one = vec![false; count];
         for of_type in statements.chunk_by(|a, b| a.0 == b.0) {
             let comes = find_reached(&loaders, of_type.iter().map(|it| it.1).collect());
@@ -1176,7 +1177,7 @@ pub(super) fn compute_order(
     let written_and_found = files.entry_points().iter();
     let found = written_and_found.skip(input.written_entry_point_count);
     let mut found_by_load: Vec<u32> = found.map(|file| file.0).collect();
-    found_by_load.sort_unstable();
+    found_by_load.sort_numbers();
     let is_started = |kind: EntryPointKind, file: FileId| match kind {
         EntryPointKind::Main => true,
         EntryPointKind::Additional => {
@@ -1197,13 +1198,13 @@ pub(super) fn compute_order(
         entry.kind == EntryPointKind::Additional && !is_every_file_found && !is_spelled(entry.file)
     });
     let mut started_behind_first: Vec<u32> = started_behind_first.map(|it| it.file.0).collect();
-    started_behind_first.sort_unstable();
+    started_behind_first.sort_numbers();
     let started: Vec<u32> = started.map(|entry| entry.file.0).collect();
     let candidates = planned.iter().flat_map(|it| &it.1.required_candidates);
     let mut candidates: Vec<(u32, u32)> = candidates
         .filter_map(|&(referrer, target)| Some((number_of(referrer)?, number_of(target)?)))
         .collect();
-    candidates.sort_unstable();
+    candidates.sort_numbers();
     let started_by_runner =
         FilesStartedByTestRunner::find(&edges, &candidates, &started, started_behind_first);
     let is_required_at_any_time = started_by_runner

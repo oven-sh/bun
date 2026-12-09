@@ -9,7 +9,7 @@ use core::mem::ManuallyDrop;
 
 use crate as jsc;
 use crate::virtual_machine::VirtualMachine;
-use crate::{EventType, JSGlobalObject, JSPromise, JSValue, JsCell, JsResult, StringJsc as _};
+use crate::{EventType, JSGlobalObject, JSValue, JsCell, JsResult, StringJsc as _};
 use bun_collections::HashMap;
 use bun_core::io::WriterStorage;
 use bun_core::output::Destination;
@@ -78,17 +78,16 @@ macro_rules! pfmt {
 // ConsoleObject
 // ───────────────────────────────────────────────────────────────────────────
 
-/// Default depth for `console.log` object inspection.
-/// Only `--console-depth` CLI flag and `console.depth` bunfig option should modify this.
-const DEFAULT_CONSOLE_LOG_DEPTH: u16 = 2;
-
 type Counter = HashMap<u64, u32>;
+
+const DEFAULT_CONSOLE_LOG_DEPTH: u16 = 2;
 
 pub struct ConsoleObject {
     error_writer: WriterStorage<4096>,
     writer: WriterStorage<4096>,
 
     default_indent: Cell<u16>,
+    max_depth: u16,
 
     counts: JsCell<Counter>,
 }
@@ -101,13 +100,18 @@ impl core::fmt::Display for ConsoleObject {
 }
 
 impl ConsoleObject {
-    pub(crate) fn new(error_writer: Output::StreamType, writer: Output::StreamType) -> Box<Self> {
+    pub(crate) fn new(
+        error_writer: Output::StreamType,
+        writer: Output::StreamType,
+        max_depth: Option<u16>,
+    ) -> Box<Self> {
         Box::write(
             Box::new_uninit(),
             ConsoleObject {
                 error_writer: WriterStorage::new(error_writer.0),
                 writer: WriterStorage::new(writer.0),
                 default_indent: Cell::new(0),
+                max_depth: max_depth.unwrap_or(DEFAULT_CONSOLE_LOG_DEPTH),
                 counts: JsCell::default(),
             },
         )
@@ -521,17 +525,13 @@ fn print_message(
     }
 
     let mut print_length = vals.len();
-    // Get console depth from CLI options or bunfig, fallback to default.
-    let console_depth = bun_options_types::context::try_get()
-        .and_then(|ctx| ctx.runtime_options.console_depth)
-        .unwrap_or(DEFAULT_CONSOLE_LOG_DEPTH);
 
     let mut print_options = FormatOptions {
         enable_colors,
         add_newline: true,
         flush: true,
         default_indent,
-        max_depth: console_depth,
+        max_depth: console.max_depth,
         error_display_level: match level {
             MessageLevel::Error => ErrorDisplayLevel::Full,
             MessageLevel::Warning => ErrorDisplayLevel::Warn,
@@ -1510,7 +1510,6 @@ pub mod formatter {
         /// Pooled backing for `map`. `None` until the first cell that can have
         /// circular refs is formatted; `Drop` returns it to `visited::Pool`.
         pub(crate) map_node: ManuallyDrop<Option<Box<visited::PoolNode>>>,
-        pub(crate) hide_native: bool,
         pub(crate) indent: u32,
         pub depth: u16,
         pub(crate) max_depth: u16,
@@ -1546,7 +1545,6 @@ pub mod formatter {
                 remaining_values: bun_ptr::RawSlice::EMPTY,
                 map: visited::Map::default(),
                 map_node: ManuallyDrop::new(None),
-                hide_native: false,
                 indent: 0,
                 depth: 0,
                 max_depth: 8,
@@ -1584,7 +1582,6 @@ pub mod formatter {
                 remaining_values: self.remaining_values,
                 map: visited::Map::default(),
                 map_node: ManuallyDrop::new(None),
-                hide_native: self.hide_native,
                 indent: self.indent,
                 depth: self.depth,
                 max_depth: self.max_depth,
@@ -3937,14 +3934,15 @@ pub mod formatter {
                 failed: false,
                 estimated_line_length: &mut self.estimated_line_length,
             };
-            // `JSCell` is an `opaque_ffi!` ZST handle; `opaque_ref` is the
-            // centralised non-null deref proof (tag only produced for cells).
-            let cell = jsc::JSCell::opaque_ref(value.to_cell().expect("GetterSetter is a cell"));
             let (has_getter, has_setter) = if CUSTOM {
-                let gs = cell.get_custom_getter_setter();
+                let gs = value
+                    .as_custom_getter_setter()
+                    .expect("Tag::CustomGetterSetter is a CustomGetterSetter");
                 (!gs.is_getter_null(), !gs.is_setter_null())
             } else {
-                let gs = cell.get_getter_setter();
+                let gs = value
+                    .as_getter_setter()
+                    .expect("Tag::GetterSetter is a GetterSetter");
                 (!gs.is_getter_null(), !gs.is_setter_null())
             };
             if has_getter && has_setter {
@@ -3991,9 +3989,7 @@ pub mod formatter {
             writer.write_all(b"Promise { ");
             writer.write_all(pfmt!("<r><cyan>", C).as_bytes());
 
-            // `JSPromise` is an `opaque_ffi!` ZST handle; `opaque_ref` is the
-            // centralised non-null deref proof (Tag::Promise ⇒ value is a cell).
-            let promise: &JSPromise = JSPromise::opaque_ref(value.encoded() as *const JSPromise);
+            let promise = value.as_promise().expect("Tag::Promise is a promise");
             match promise.status() {
                 jsc::js_promise::Status::Pending => writer.write_all(b"<pending>"),
                 jsc::js_promise::Status::Fulfilled => writer.write_all(b"<resolved>"),
@@ -5742,20 +5738,12 @@ pub(crate) extern "C" fn Bun__ConsoleObject__timeEnd(global: &JSGlobalObject, la
     Output::flush();
 }
 
-#[unsafe(no_mangle)]
-#[crate::host_call]
-pub(crate) extern "C" fn Bun__ConsoleObject__timeLog(
-    global: &JSGlobalObject,
-    label: &BunString,
-    args: *const JSValue,
-    args_len: usize,
-) {
+// HOST_EXPORT(Bun__ConsoleObject__timeLog, jsc)
+pub fn time_log(global: &JSGlobalObject, label: &BunString, args: &[JSValue]) {
     if !PENDING_TIME_LOGS_LOADED.with(|c| c.get()) {
         return;
     }
 
-    // SAFETY: caller passes a valid (args, args_len) pair.
-    let args = unsafe { bun_core::ffi::slice(args, args_len) };
     let utf8 = label.to_utf8();
     let slice: &[u8] = &utf8;
     let id = bun_wyhash::hash(slice);
@@ -5789,11 +5777,10 @@ pub(crate) extern "C" fn Bun__ConsoleObject__timeLog(
     // `Formatter` has a `Drop` impl, so struct-update from a
     // temporary is rejected (E0509). Construct via `new()` then mutate.
     let mut fmt = Formatter::new(global);
-    fmt.max_depth = bun_options_types::context::try_get()
-        .and_then(|ctx| ctx.runtime_options.console_depth)
-        .unwrap_or(DEFAULT_CONSOLE_LOG_DEPTH);
+    let console = vm_console(global);
+    fmt.max_depth = console.max_depth;
     fmt.can_throw_stack_overflow = true;
-    let mut writer = vm_console(global).error_writer();
+    let mut writer = console.error_writer();
     for &arg in args {
         let Ok(tag) = formatter::Tag::get(arg, global) else {
             return;
@@ -5836,24 +5823,18 @@ pub(crate) extern "C" fn Bun__ConsoleObject__printOneText(
     }
 }
 
-#[unsafe(no_mangle)]
-#[crate::host_call]
-pub(crate) extern "C" fn Bun__ConsoleObject__messageWithTypeAndLevel(
-    // Taking the
-    // exhaustive Rust enums by value at the C ABI would be UB on an
-    // out-of-range discriminant, so accept the raw `u32` (matching the C++
-    // header in `bindings/headers.h`) and clamp via `from_raw`.
+// HOST_EXPORT(Bun__ConsoleObject__messageWithTypeAndLevel, jsc)
+pub fn message_with_raw_type_and_level(
     message_type: u32,
     level: u32,
     global: &JSGlobalObject,
-    vals: *const JSValue,
-    len: usize,
+    vals: &[JSValue],
 ) {
+    // Raw integers, because an out-of-range discriminant in a Rust enum is undefined behavior.
     message_with_type_and_level(
         MessageType::from_raw(message_type),
         MessageLevel::from_raw(level),
         global,
-        // SAFETY: C++ passes its stack array `jsArgs` and the number of values it wrote to it.
-        unsafe { core::slice::from_raw_parts(vals, len) },
+        vals,
     );
 }

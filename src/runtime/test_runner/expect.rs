@@ -328,7 +328,7 @@ impl Expect {
 
     /// A promise that settles the way `await value` would, or `None` if `value` isn't thenable.
     #[optimize(size)]
-    fn promise_to_await(global_this: &JSGlobalObject, value: JSValue) -> JsResult<Option<bun_jsc::AnyPromise>> {
+    fn promise_to_await<'a>(global_this: &'a JSGlobalObject, value: &'a JSValue) -> JsResult<Option<bun_jsc::AnyPromise<'a>>> {
         if let Some(promise) = value.as_any_promise() {
             promise.set_handled(global_this.vm());
             if promise.status() != js_promise::Status::Pending {
@@ -337,18 +337,9 @@ impl Expect {
         }
         let adopted = bun_jsc::JSPromise::create(global_this);
         adopted.set_handled();
-        adopted.resolve(global_this, value)?;
+        adopted.resolve(global_this, *value)?;
         // A thenable's `then` only runs in a microtask, so `adopted` is already fulfilled only if `value` isn't thenable.
-        Ok((adopted.status() != js_promise::Status::Fulfilled).then_some(bun_jsc::AnyPromise::Normal(adopted)))
-    }
-
-    fn received_promise(global_this: &JSGlobalObject, received: JSValue) -> JsResult<Option<bun_jsc::AnyPromise>> {
-        match Self::promise_to_await(global_this, received)? {
-            None if received.is_callable() => {
-                Self::promise_to_await(global_this, received.call(global_this, JSValue::UNDEFINED, &[])?)
-            }
-            promise => Ok(promise),
-        }
+        Ok((adopted.status() != js_promise::Status::Fulfilled).then_some(bun_jsc::AnyPromise(adopted)))
     }
 
     pub(crate) fn is_asymmetric_matcher(value: JSValue) -> bool {
@@ -401,7 +392,7 @@ impl Expect {
         let received = *value;
         let question = Question { asked: Asked::Promise, who: JSValue::UNDEFINED, what: received };
         let settled = Pass::settled(global_this, question, &mut || {
-            Ok(Self::promise_to_await(global_this, received)?.map_or(JSValue::UNDEFINED, bun_jsc::AnyPromise::as_value))
+            Ok(Self::promise_to_await(global_this, &received)?.map_or(JSValue::UNDEFINED, bun_jsc::AnyPromise::as_value))
         });
         match (settled, flags.promise()) {
             (Ok(Settled::Fulfilled(settled)), Promise::Resolves) | (Ok(Settled::Rejected(settled)), Promise::Rejects) => {
@@ -617,7 +608,7 @@ impl Expect {
                 js_promise::Unwrapped::Rejected(rejected) => Ok(Received::Thrown(rejected.to_error().unwrap_or(rejected))),
                 // A Promise subclass can start its work in `then()`, as a `Bun.sql` query does.
                 js_promise::Unwrapped::Pending => {
-                    let awaited = Self::promise_to_await(global_this, return_value)?.unwrap_or(promise);
+                    let awaited = Self::promise_to_await(global_this, &return_value)?.unwrap_or(promise);
                     Err(Pass::wait_for(global_this, awaited))
                 }
             };
@@ -1116,7 +1107,8 @@ impl Expect {
     pub(crate) fn extend(cx: &mut JsScope<'_>, matchers: JsLocal<'_>) -> JsResult<()> {
         let global_this = cx.global();
 
-        let Some(matchers_to_register) = matchers.to_js().get_object() else {
+        let matchers = matchers.to_js();
+        let Some(matchers_to_register) = matchers.get_object() else {
             return Err(throw_pretty_static!(
                 global_this,
                 "<d>expect.<r>extend<d>(<r>matchers<d>)<r>\n\nExpected an object containing matchers\n",
@@ -1258,11 +1250,12 @@ impl Expect {
     ) -> JsResult<bool> {
         // call the custom matcher implementation
         let what = args.first().copied().unwrap_or(JSValue::UNDEFINED);
-        let mut result = Pass::once_inline(global_this, Question { asked: Asked::Matcher, who, what }, || {
+        let returned = Pass::once_inline(global_this, Question { asked: Asked::Matcher, who, what }, || {
             matcher_fn.call(global_this, ExpectMatcherContext { flags, parent: parent.cloned() }.to_js(global_this), args)
         })?;
+        let mut result = returned;
         // support for async matcher results
-        if let Some(promise) = result.as_any_promise() {
+        if let Some(promise) = returned.as_any_promise() {
             let vm = global_this.vm();
             promise.set_handled(vm);
             if promise.status() == js_promise::Status::Pending {

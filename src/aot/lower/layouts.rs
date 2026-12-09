@@ -7,6 +7,7 @@ mod object_types;
 mod own_fields;
 mod reached;
 
+use bun_sort::SortByNumber;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -22,7 +23,9 @@ use super::{CheckerTypeId, FileLowering};
 use crate::ir::generated::LimitId;
 use crate::ir::{DeclaredType, Id, LayoutId, LayoutKey, PropertyKeyId, TypeId};
 
-pub(in crate::lower) use self::classes::{class_position, define_class_layout, private_key};
+pub(in crate::lower) use self::classes::{
+    class_position, define_class_layout, private_key, private_state_key,
+};
 pub use self::containers::NamesCreatedOnExports;
 pub use self::object_types::ObjectTypeKey;
 use self::object_types::{DescribedNames, HolderInProgress, ListedFields, SortedMember};
@@ -51,6 +54,7 @@ pub(crate) struct LayoutState {
     variables_that_leave_whole: Option<Rc<FxHashSet<bun_sema::bind::SymbolId>>>,
     class_types: Vec<(ClassRef, CheckerTypeId)>,
     layouts_seen_as_objects: FxHashSet<LayoutId>,
+    types_seen_of_objects: FxHashSet<TypeId>,
     named_types: FxHashMap<(LayoutId, ObjectTypeKey), (u32, Option<(FileId, u32)>)>,
 }
 
@@ -145,8 +149,11 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 
     pub(in crate::lower) fn note_layouts_of_objects(&mut self, ty: TypeId) {
-        let named = self.fragment.types.get(ty).layouts;
-        self.layouts.layouts_seen_as_objects.extend(named);
+        // Many positions may have one type of many layouts.
+        if self.layouts.types_seen_of_objects.insert(ty) {
+            let named = self.fragment.types.get(ty).layouts;
+            self.layouts.layouts_seen_as_objects.extend(named);
+        }
     }
 
     pub(crate) fn class_layout(&mut self, class: ClassRef) -> LayoutId {
@@ -239,7 +246,7 @@ impl FileLowering<'_, '_, '_, '_> {
             return found;
         }
         let mut edges = self.fragment.supertype_edges().to_vec();
-        edges.sort_unstable();
+        edges.sort_numbers();
         let mut pending: Vec<LayoutId> = found.iter().copied().collect();
         while let Some(layout) = pending.pop() {
             let first = edges.partition_point(|edge| edge.0 < layout);

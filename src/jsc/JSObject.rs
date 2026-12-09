@@ -21,8 +21,8 @@ unsafe extern "C" {
     ) -> JSValue;
 }
 
-bun_opaque::opaque_ffi! {
-    /// Opaque JSC `JSObject` cell handle. Always borrowed (`&JSObject` / `&mut JSObject`).
+bun_opaque::opaque_handle! {
+    /// `JSC::JSObject`. A reference keeps the cell alive only from the stack, whatever its lifetime.
     pub struct JSObject;
 }
 
@@ -43,10 +43,7 @@ impl JSObject {
     ///
     /// This method is equivalent to `Object.create(...)` + setting properties,
     /// and is only intended for creating POJOs.
-    pub fn create<T: PojoFields>(
-        pojo: &T,
-        global: &JSGlobalObject,
-    ) -> JsResult<&'static mut JSObject> {
+    pub fn create<T: PojoFields>(pojo: &T, global: &JSGlobalObject) -> JsResult<JSValue> {
         Self::create_from_struct_with_prototype::<T, false>(pojo, global)
     }
 
@@ -61,7 +58,7 @@ impl JSObject {
     pub fn create_null_proto<T: PojoFields>(
         pojo: &T,
         global: &JSGlobalObject,
-    ) -> JsResult<&'static mut JSObject> {
+    ) -> JsResult<JSValue> {
         Self::create_from_struct_with_prototype::<T, true>(pojo, global)
     }
 
@@ -80,25 +77,18 @@ impl JSObject {
     fn create_from_struct_with_prototype<T: PojoFields, const NULL_PROTOTYPE: bool>(
         pojo: &T,
         global: &JSGlobalObject,
-    ) -> JsResult<&'static mut JSObject> {
+    ) -> JsResult<JSValue> {
         // Rust has no field reflection; `PojoFields` impls are hand-written
         // (see trait docs) and emit an inline
         // `put(b"name", JSValue::from_any(global, &self.name)?)?;` per field.
 
-        let val = if NULL_PROTOTYPE {
+        let cell = if NULL_PROTOTYPE {
             JSValue::create_empty_object_with_null_prototype(global)
         } else {
             JSValue::create_empty_object(global, T::FIELD_COUNT)
         };
-        debug_assert!(val.is_object());
-        // `val.is_object()` asserted above in debug; JSC guarantees these
-        // constructors return a JSObject cell. A cell-tagged JSValue's payload
-        // IS the cell pointer (NotCellMask bits are zero). `JSObject` is an
-        // `opaque_ffi!` ZST handle; `opaque_mut` is the centralised
-        // non-null-ZST deref proof (zero-byte `&mut` cannot alias).
-        let obj = JSObject::opaque_mut(val.0 as *mut JSObject);
+        debug_assert!(cell.is_object());
 
-        let cell = obj.to_js();
         // Each `fromAny` result is `put()` immediately before the next field
         // is encoded. The callback shape preserves that ordering and keeps
         // every intermediate JSValue on the stack (never collected into a Vec).
@@ -107,7 +97,7 @@ impl JSObject {
             Ok(())
         })?;
 
-        Ok(obj)
+        Ok(cell)
     }
 
     /// # Safety
@@ -148,10 +138,7 @@ impl JSObject {
     }
 
     /// This will not call getters or be observable from JavaScript.
-    pub(crate) fn get_code_property_vm_inquiry(
-        &mut self,
-        global: &JSGlobalObject,
-    ) -> Option<JSValue> {
+    pub(crate) fn get_code_property_vm_inquiry(&self, global: &JSGlobalObject) -> Option<JSValue> {
         let v = Bun__JSObject__getCodePropertyVMInquiry(global, self);
         if v.is_empty() {
             return None;

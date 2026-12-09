@@ -14,6 +14,7 @@ mod lower_stage;
 mod module_list;
 #[cfg(test)]
 mod module_reach_tests;
+mod order_names;
 #[cfg(test)]
 mod paths;
 mod program_reach;
@@ -55,12 +56,12 @@ use crate::load::contents::entry_points::{
 };
 use crate::load::contents::worker_entries::{find_file_named_as_in_executable, source_path_of};
 use crate::load::source_provider::{PathsOfProgram, SourceProvider};
-use crate::load::{PerProject, ProjectId, Sources, host_platform};
+use crate::load::{PerProject, ProgramFile, ProjectId, Sources, host_platform};
 use crate::module_keys::is_name_of_text;
 use crate::module_list::ModuleList;
 use crate::modules::ModuleGraph;
 use crate::options::{Options, PathOptions};
-use crate::report::{ModuleOrigin, SourceTexts};
+use crate::report::{ModuleOrigin, Outline, SourceTexts};
 use crate::statistics::{
     LimitValues, Stage, StageClock, Statistics, log_part_of_time_outside_stages,
     log_time_outside_stages,
@@ -79,6 +80,7 @@ use bun_sema_driver::{
 use bun_sys::{Fd, File};
 use core::fmt;
 use core::time::Duration;
+use rustc_hash::FxHashMap;
 use std::num::NonZeroUsize;
 use std::time::Instant;
 
@@ -119,6 +121,8 @@ pub(crate) struct StartedWorkers {
     pub root_folders_spelled: Vec<u8>,
     pub levels_above_root: usize,
     pub program_files: Vec<EntryPointPaths>,
+    /// What `encode_prefixed_form` makes of each.
+    pub prefixed_forms: Vec<u8>,
     pub code: CodeOfWorkers,
     pub names: Vec<EntryPointPaths>,
     pub followed_at: Vec<(Vec<u8>, u32)>,
@@ -165,6 +169,7 @@ pub(crate) struct Build<'a> {
     unreached_runtime_files: Vec<FileId>,
     circular_runtime_files: Vec<(FileId, u32)>,
     written_function_names: Vec<u8>,
+    outlines: FxHashMap<ProgramFile, Outline>,
     /// Found while the host of the load is there. Said once it is known which code is left out.
     resolves_that_miss: Vec<Diagnostic>,
     missing_node_workers: Vec<Diagnostic>,
@@ -217,7 +222,8 @@ pub(crate) struct BoundBuild {
 fn fill_function_sources(program: &mut Program, texts: &SourceTexts) {
     for (index, module) in program.modules.iter_mut().enumerate() {
         if let Some(source) = texts.get(ModuleId::new(index)) {
-            module.function_source = source.function_source();
+            module.function_source = vec![0; source.function_source_len()];
+            texts.copy_function_source_to(source, &mut module.function_source);
         }
     }
 }
@@ -412,7 +418,7 @@ pub fn compile(
     };
     #[cfg(not(test))]
     let names_added_to_builtins = collect_names_added_to_builtins(&output.program);
-    let (bytes, output) = match build.emit(output) {
+    let (bytes, mut output) = match build.emit(output) {
         Ok(emitted) => emitted,
         Err(stage) => return Err(build.finish::<()>(Err(stage), log).unwrap_err()),
     };
@@ -426,7 +432,7 @@ pub fn compile(
     if let Err(stage) = build.write_program_file(&bytes, &engine_options) {
         return Err(build.finish::<()>(Err(stage), log).unwrap_err());
     }
-    let engine = build.run_engine(bytes, &engine_options, &output);
+    let engine = build.run_engine(bytes, &engine_options, &mut output);
     build.finish_started_workers(&engine, &output);
     let has_errors = build.diagnostics.has_errors();
     let is_internal_error = build.diagnostics.has_internal_errors();
@@ -506,6 +512,7 @@ impl<'a> Build<'a> {
             unreached_runtime_files: Vec::new(),
             circular_runtime_files: Vec::new(),
             written_function_names: Vec::new(),
+            outlines: FxHashMap::default(),
             resolves_that_miss: Vec::new(),
             missing_node_workers: Vec::new(),
             adjacent_web_assembly: Vec::new(),
@@ -642,7 +649,7 @@ impl<'a> Build<'a> {
         &mut self,
         bytes: ProgramBytes,
         engine_options: &EngineOptions,
-        output: &FrontEndOutput,
+        output: &mut FrontEndOutput,
     ) -> EngineResult {
         if self.options.aot.thread_count.is_none() {
             bun_sema_driver::allow_threads(self.threads_of_engine(&bytes));
@@ -650,6 +657,11 @@ impl<'a> Build<'a> {
         let leftovers = core::mem::take(&mut self.leftovers);
         let beside = self.beside_runner();
         let order_files = self.options.aot.order_files.as_slice();
+        let order_files = if order_files.is_empty() {
+            Vec::new()
+        } else {
+            order_names::put_listed_names(order_files, &output.texts)
+        };
         let clock = &mut self.clock;
         let provider = self.provider;
         let paths = PathsOfProgram {
@@ -666,7 +678,8 @@ impl<'a> Build<'a> {
             || {
                 clock.stop();
                 let entered = Instant::now();
-                let engine = engine::compile(bytes, engine_options, &output.texts, order_files);
+                let engine =
+                    engine::compile(bytes, engine_options, &mut output.texts, &order_files);
                 (engine, entered.elapsed())
             },
         );

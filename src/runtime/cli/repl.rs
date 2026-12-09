@@ -18,7 +18,7 @@ use core::ops::{Deref, DerefMut};
 
 use bstr::BStr;
 
-use bun_bundler::transpiler::{MacroJSCtx, Transpiler};
+use bun_bundler::transpiler::Transpiler;
 use bun_collections::VecExt;
 use bun_core::strings;
 #[cfg(unix)]
@@ -1057,15 +1057,15 @@ impl<'a> Repl<'a> {
     }
 
     /// Drive the loop until `promise` settles; `true` if a SIGINT (see `sigint_handler`) cut the wait short.
-    fn wait_for_promise_or_sigint(vm: &VirtualMachine, promise: *mut jsc::JSPromise) -> bool {
+    fn wait_for_promise_or_sigint(vm: &VirtualMachine, promise: &jsc::JSPromise) -> bool {
         use core::sync::atomic::Ordering;
         SIGINT_DURING_WAIT.store(false, Ordering::Release);
-        while jsc::JSPromise::opaque_mut(promise).status() == PromiseStatus::Pending {
+        while promise.status() == PromiseStatus::Pending {
             if SIGINT_DURING_WAIT.swap(false, Ordering::AcqRel) {
                 return true;
             }
             vm.event_loop().tick();
-            if jsc::JSPromise::opaque_mut(promise).status() == PromiseStatus::Pending
+            if promise.status() == PromiseStatus::Pending
                 && !SIGINT_DURING_WAIT.load(Ordering::Acquire)
             {
                 vm.event_loop().auto_tick();
@@ -1563,7 +1563,7 @@ impl<'a> Repl<'a> {
         let mut resolved_result = result;
         if let Some(promise) = result.as_promise() {
             // Mark as handled BEFORE waiting to prevent unhandled rejection output
-            jsc::JSPromise::opaque_mut(promise).set_handled();
+            promise.set_handled();
 
             // Temporarily re-enable signal delivery so Ctrl+C can interrupt
             // the blocking waitForPromise call
@@ -1575,15 +1575,14 @@ impl<'a> Repl<'a> {
                 return;
             }
 
-            // SAFETY: `vm.jsc_vm` is the live JSC VM handle for this thread.
             let jsc_vm_ref = vm.jsc_vm();
             // Check promise status after waiting
-            match jsc::JSPromise::opaque_mut(promise).status() {
+            match promise.status() {
                 PromiseStatus::Fulfilled => {
-                    resolved_result = jsc::JSPromise::opaque_mut(promise).result(jsc_vm_ref);
+                    resolved_result = promise.result(jsc_vm_ref);
                 }
                 PromiseStatus::Rejected => {
-                    let rejection = jsc::JSPromise::opaque_mut(promise).result(jsc_vm_ref);
+                    let rejection = promise.result(jsc_vm_ref);
                     this.set_last_error(rejection);
                     // Set _error on the global object
                     let global_this = global.to_js_value();
@@ -1696,18 +1695,14 @@ impl<'a> Repl<'a> {
         // If the transform wrapped in an async IIFE (top-level await), wait for it
         let mut resolved_result = result;
         if let Some(promise) = result.as_promise() {
-            // SAFETY: `promise` is a live JSC heap cell; `vm.jsc_vm` is the
-            // owning JSC VM handle for this thread.
-            jsc::JSPromise::opaque_mut(promise).set_handled();
+            promise.set_handled();
             // Interrupted (SIGINT forbids execution) ⇒ handled just below.
-            let _ = vm.wait_for_promise(jsc::AnyPromise::Normal(promise));
+            let _ = vm.wait_for_promise(jsc::AnyPromise(promise));
             let jsc_vm_ref = vm.jsc_vm();
-            match jsc::JSPromise::opaque_mut(promise).status() {
-                PromiseStatus::Fulfilled => {
-                    resolved_result = jsc::JSPromise::opaque_mut(promise).result(jsc_vm_ref)
-                }
+            match promise.status() {
+                PromiseStatus::Fulfilled => resolved_result = promise.result(jsc_vm_ref),
                 PromiseStatus::Rejected => {
-                    let rejection = jsc::JSPromise::opaque_mut(promise).result(jsc_vm_ref);
+                    let rejection = promise.result(jsc_vm_ref);
                     self.print_js_error_to(rejection, Output::error_writer(), stderr_colors);
                     return true;
                 }
@@ -1812,9 +1807,7 @@ impl<'a> Repl<'a> {
 
         let mut resolved_result = result;
         if let Some(promise) = result.as_promise() {
-            // SAFETY: `promise` is a live JSC heap cell; `vm.jsc_vm` is the
-            // owning JSC VM handle for this thread.
-            jsc::JSPromise::opaque_mut(promise).set_handled();
+            promise.set_handled();
             let mut this = self.enable_signals_during_wait();
             // Wait for the promise to settle, or for a SIGINT.
             if Self::wait_for_promise_or_sigint(vm, promise) {
@@ -1822,12 +1815,10 @@ impl<'a> Repl<'a> {
                 return;
             }
             let jsc_vm_ref = vm.jsc_vm();
-            match jsc::JSPromise::opaque_mut(promise).status() {
-                PromiseStatus::Fulfilled => {
-                    resolved_result = jsc::JSPromise::opaque_mut(promise).result(jsc_vm_ref)
-                }
+            match promise.status() {
+                PromiseStatus::Fulfilled => resolved_result = promise.result(jsc_vm_ref),
                 PromiseStatus::Rejected => {
-                    let rejection = jsc::JSPromise::opaque_mut(promise).result(jsc_vm_ref);
+                    let rejection = promise.result(jsc_vm_ref);
                     this.set_last_error(rejection);
                     this.print_js_error(rejection);
                     return;
@@ -2011,24 +2002,18 @@ impl<'a> Repl<'a> {
 
         let define = &vm.transpiler.get().options.define;
         opts.macro_remap = Some(&vm.transpiler.get().options.macro_remap);
-        // SAFETY: JS thread; the VM outlives the parse. Does not hold for a macro: `enable_macro_mode`
-        // borrows the transpiler mutably while the parser holds `define` and `macro_remap`.
-        opts.macro_context = Some(unsafe {
-            Transpiler::macro_context(
-                vm.transpiler.as_ptr(),
-                &vm.module_loader.macro_load_states,
-                MacroJSCtx::ZERO,
-            )
-        });
+        // SAFETY: JS thread; the VM outlives the parse.
+        opts.macro_context =
+            Some(unsafe { Transpiler::macro_context(vm.transpiler.as_ptr(), vm.log, None) });
 
         // Create log for errors
-        let mut log = bun_ast::Log::init();
+        let log = bun_ast::Log::init();
 
         // Create source
         let source = bun_ast::Source::init_path_string(b"[repl]", processed_code);
 
         // Parse with REPL transforms
-        let parser = match bun_js_parser::Parser::init(opts, &mut log, &source, define, &arena) {
+        let parser = match bun_js_parser::Parser::init(opts, &log, &source, define, &arena) {
             Ok(p) => p,
             Err(_) => return None,
         };
@@ -2043,7 +2028,7 @@ impl<'a> Repl<'a> {
         // Don't call ast.deinit() - the arena handles cleanup
 
         // Check for parse errors
-        if log.errors > 0 {
+        if log.has_errors() {
             return None;
         }
         // Print the transformed AST back to JavaScript
@@ -2708,14 +2693,8 @@ impl Drop for SignalsEnabled<'_, '_> {
                 .set_mode(0, tty::Mode::Raw, tty::SetAttrWhen::Drain);
 
             // Restore default SIGINT handling
-            // SAFETY: zeroed `sigaction` is a valid empty mask + null restorer; SIG_DFL
-            // restores the default disposition. `act` is valid for the duration of the call.
-            unsafe {
-                let mut act: bun_sys::posix::Sigaction = bun_core::ffi::zeroed();
-                act.sa_sigaction = libc::SIG_DFL;
-                act.sa_flags = 0;
-                bun_sys::posix::sigaction(libc::SIGINT, &raw const act, core::ptr::null_mut());
-            }
+            let act = bun_core::signal::DefaultAction::default();
+            bun_core::signal::sigaction(libc::SIGINT, Some(&act), None);
         }
     }
 }

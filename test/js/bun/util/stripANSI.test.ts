@@ -8,12 +8,13 @@ describe("Bun.stripANSI", () => {
   test("returns same string object when no ANSI sequences present", () => {
     var input = "hello world";
     const stripANSI = Bun.stripANSI;
-    const numStrings = heapStats().objectTypeCounts.string;
-    const result = stripANSI(input);
-    // Make sure the string wasn't modified
-    expect(result).toBe(input);
+    const liveStrings = () => (Bun.gc(true), heapStats().objectTypeCounts.string);
+    const before = liveStrings();
+    const results = Array.from({ length: 20_000 }, () => stripANSI(input));
     // Verify it's the same object, not a copy
-    expect(heapStats().objectTypeCounts.string).toBe(numStrings);
+    expect(liveStrings() - before).toBeLessThan(results.length / 2);
+    // Make sure the string wasn't modified
+    expect(new Set(results)).toEqual(new Set([input]));
   });
 
   test("returns new string when ANSI sequences are removed", () => {
@@ -520,13 +521,15 @@ describe("Bun.stripANSI", () => {
     test("large no-ANSI string returns the same object", () => {
       const input = Buffer.alloc(16 * 1024, "a").toString();
       Bun.stripANSI(input);
-      heapStats();
+      const strings = () => (Bun.gc(true), heapStats().objectTypeCounts.string);
+      // About a thousand strings of the other tests only go with the second collection.
+      strings();
 
-      const before = heapStats().objectTypeCounts.string;
-      const result = Bun.stripANSI(input);
-      const after = heapStats().objectTypeCounts.string;
-      expect(result).toBe(input);
-      expect(after).toBe(before); // no copy made
+      const before = strings();
+      const results = Array.from({ length: 1000 }, () => Bun.stripANSI(input));
+      const after = strings();
+      expect(new Set(results)).toEqual(new Set([input]));
+      expect(Math.abs(after - before)).toBeLessThan(100); // copies would add 1000
     });
 
     // A standalone C1 ST (0x9C) stops the escape scan but introduces

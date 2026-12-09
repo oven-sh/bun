@@ -8,7 +8,7 @@
 //! lock-ordering workarounds, a WorkPool directory crawler, and a bolted-on FSEvents
 //! side-channel.
 //!
-//! The Windows backend (`win_watcher.rs`, libuv `uv_fs_event`) never went through
+//! The Windows backend (`win_watcher.rs`) never went through
 //! `bun.Watcher` and is a quarter of the size; this file gives Linux/macOS/FreeBSD
 //! the same shape:
 //!
@@ -17,11 +17,12 @@
 //!     ├─ macOS:   delegates to fs_events.rs (one CFRunLoop thread, one FSEventStream per 4096 watchers)
 //!     └─ FreeBSD: one kqueue fd + one reader thread, fd → PathWatcher map
 //!
-//!   PathWatcher               one per unique (realpath, recursive) — deduped
+//!   PathWatcher               one per unique (realpath, recursive), and on Linux per inode
 //!     └─ handlers[]           the JS FSWatcher contexts sharing this watch
 //!
 //! A second `fs.watch()` on the same path returns the existing PathWatcher with a
-//! new handler appended. `detach()` removes a handler; the last one out tears down
+//! new handler appended. inotify follows the inode, so there the path must still name
+//! the watcher's root. `detach()` removes a handler; the last one out tears down
 //! the OS watch.
 
 use core::cell::Cell;
@@ -29,9 +30,11 @@ use core::ffi::c_void;
 use core::ops::{Index, IndexMut};
 use std::sync::OnceLock;
 
+use bun_collections::ArrayHashMap;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use bun_collections::HashMap;
-use bun_collections::{ArrayHashMap, StringArrayHashMap};
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+use bun_collections::StringArrayHashMap;
 use bun_core::ZBox;
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 use bun_core::strings;
@@ -49,7 +52,9 @@ use bun_wyhash::hash;
 
 use bun_jsc::VirtualMachineRef as VirtualMachine;
 
-use crate::node::node_fs_watcher::{Event, FSWatcher, WatchEventKind};
+#[cfg(not(target_os = "macos"))]
+use crate::node::node_fs_watcher::Event;
+use crate::node::node_fs_watcher::{FSWatcher, WatchEventKind};
 
 #[cfg(target_os = "macos")]
 use crate::node::fs_events as fsevents;
@@ -57,7 +62,7 @@ use crate::node::fs_events as fsevents;
 bun_output::define_scoped_log!(log, fs_watch, hidden);
 
 /// Process-global manager. Created on first `fs.watch()`, never destroyed (matches
-/// the FSEvents loop and Windows libuv loop lifetimes).
+/// the FSEvents loop lifetime).
 static DEFAULT_MANAGER: OnceLock<Guarded<PathWatcherManager>> = OnceLock::new();
 /// Serializes the fallible init, which a later `get()` retries.
 static DEFAULT_MANAGER_MUTEX: Mutex = Mutex::new();
@@ -70,6 +75,8 @@ pub(crate) struct PathWatcherManager {
     /// Dedup map: dedup key → `WatcherId`. The key is the resolved path with a one-byte
     /// suffix encoding `recursive` (so `fs.watch(p)` and `fs.watch(p, {recursive:true})`
     /// don't share — they want different OS registrations on every platform).
+    /// inotify dedups through `Linux::wd_map`.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     by_path: StringArrayHashMap<WatcherId>,
 
     watchers: Watchers,
@@ -89,6 +96,7 @@ impl PathWatcherManager {
         let platform = Platform::init()?;
         Ok(DEFAULT_MANAGER.get_or_init(|| {
             Guarded::new(Self {
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
                 by_path: StringArrayHashMap::default(),
                 watchers: Watchers::default(),
                 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
@@ -98,6 +106,7 @@ impl PathWatcherManager {
     }
 
     /// Build the dedup key into `buf`. Not null-terminated; only used as a hashmap key.
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     fn make_key<'a>(buf: &'a mut [u8], resolved_path: &[u8], recursive: bool) -> &'a [u8] {
         buf[..resolved_path.len()].copy_from_slice(resolved_path);
         buf[resolved_path.len()] = if recursive { b'R' } else { b'N' };
@@ -165,7 +174,7 @@ pub(crate) struct PathWatcher {
     pub(super) is_fifo: bool,
 
     /// JS `FSWatcher` contexts sharing this OS watch. Each gets its own ChangeEvent
-    /// for per-handler duplicate suppression (same as `win_watcher.rs`).
+    /// for per-handler duplicate suppression.
     handlers: ArrayHashMap<*mut c_void, ChangeEvent>,
 
     /// The inotify wds or kqueue fds: one for a file or directory, many for a recursive watch.
@@ -185,8 +194,7 @@ pub(crate) struct Handle(WatcherId);
 /// Suppresses only exact duplicates: same path hash *and* same event type
 /// within a 1ms window. Distinct files changed in the same millisecond must
 /// each emit — node delivers both (see test/js/node/test/parallel
-/// fs-watch tests that write two files back-to-back). Kept identical to
-/// `win_watcher.rs` so POSIX and Windows agree on which bursts are coalesced.
+/// fs-watch tests that write two files back-to-back).
 ///
 /// Fields are `Cell` so `should_emit` takes `&self` — the emit paths then only
 /// ever need shared access to a `PathWatcher`.
@@ -214,11 +222,8 @@ impl ChangeEvent {
     }
 }
 
-pub(crate) type Callback = fn(ctx: Option<*mut c_void>, event: Event, is_file: bool);
-pub(crate) type UpdateEndCallback = fn(ctx: Option<*mut c_void>);
-
 impl PathWatcher {
-    /// `rel_path` is borrowed — `onPathUpdatePosix` dupes it before enqueuing.
+    /// `rel_path` is borrowed — each event gets its own copy.
     /// `&self`: per-handler state is `Cell`-based, so the emit paths never
     /// need an exclusive `PathWatcher` borrow.
     pub(super) fn emit(&self, event_type: WatchEventKind, rel_path: &[u8], is_file: bool) {
@@ -226,11 +231,7 @@ impl PathWatcher {
         let h = hash(rel_path);
         for (&ctx, ev) in self.handlers.iter() {
             if ev.should_emit(h, timestamp, event_type) {
-                (FSWatcher::ON_PATH_UPDATE)(
-                    Some(ctx),
-                    event_type.to_event(rel_path.into()),
-                    is_file,
-                );
+                FSWatcher::on_path_update(Some(ctx), event_type.to_event(rel_path.into()), is_file);
             }
         }
     }
@@ -242,7 +243,7 @@ impl PathWatcher {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn emit_unsuppressed(&self, event_type: WatchEventKind, rel_path: &[u8], is_file: bool) {
         for &ctx in self.handlers.keys() {
-            (FSWatcher::ON_PATH_UPDATE)(Some(ctx), event_type.to_event(rel_path.into()), is_file);
+            FSWatcher::on_path_update(Some(ctx), event_type.to_event(rel_path.into()), is_file);
         }
     }
 
@@ -252,18 +253,14 @@ impl PathWatcher {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn emit_overflow(&self) {
         for &ctx in self.handlers.keys() {
-            (FSWatcher::ON_PATH_UPDATE)(
-                Some(ctx),
-                Event::NoFilename(WatchEventKind::Change),
-                false,
-            );
+            FSWatcher::on_path_update(Some(ctx), Event::NoFilename(WatchEventKind::Change), false);
         }
     }
 
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
     fn emit_error(&self, err: &sys::Error, close: bool) {
         for &ctx in self.handlers.keys() {
-            (FSWatcher::ON_PATH_UPDATE)(
+            FSWatcher::on_path_update(
                 Some(ctx),
                 Event::Error {
                     err: err.clone(),
@@ -295,6 +292,7 @@ impl PathWatcher {
 
         #[cfg(not(target_os = "macos"))]
         manager.platform.remove_watch(id, watcher);
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
         if let Some(i) = manager.by_path.values().iter().position(|&w| w == id) {
             manager.by_path.swap_remove_at(i);
         }
@@ -315,15 +313,8 @@ pub(crate) fn watch(
     vm: &VirtualMachine,
     path: &ZStr,
     recursive: bool,
-    callback: Callback,
-    update_end: UpdateEndCallback,
     ctx: *mut c_void,
 ) -> sys::Result<Handle> {
-    // Assert the callback/updateEnd are what node_fs_watcher passes.
-    // Compare against the *exact* fn pointers `FSWatcher` passes (not local wrappers,
-    // which would be distinct fn items with distinct addresses).
-    debug_assert!(callback as usize == FSWatcher::ON_PATH_UPDATE as usize);
-    debug_assert!(update_end as usize == (FSWatcher::on_update_end as UpdateEndCallback) as usize);
     let _ = vm;
 
     let manager = PathWatcherManager::get()?;
@@ -365,7 +356,9 @@ pub(crate) fn watch(
     // fall back to the caller's path; best effort
     let resolved = resolved.unwrap_or(path);
 
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let mut key_buf = path::path_buffer_pool::get();
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let key = PathWatcherManager::make_key(key_buf.as_mut_slice(), resolved.as_bytes(), recursive);
 
     #[cfg(target_os = "macos")]
@@ -374,7 +367,21 @@ pub(crate) fn watch(
     let mut locked = manager.lock();
     let manager = &mut *locked;
 
-    if let Some(&existing) = manager.by_path.get(key) {
+    // The kernel returns a known wd only for the inode that it watches.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let root_wd = manager
+        .platform
+        .mark(resolved, is_file)
+        .map_err(|err| err.without_path())?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let existing =
+        manager
+            .platform
+            .root_owner(root_wd, &manager.watchers, resolved, recursive, is_file);
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let existing = manager.by_path.get(key).copied();
+
+    if let Some(existing) = existing {
         let handlers = &mut manager.watchers[existing].handlers;
         handle_oom(handlers.put(ctx, ChangeEvent::default()));
         return Ok(Handle(existing));
@@ -396,13 +403,18 @@ pub(crate) fn watch(
         descriptors: Vec::new(),
     });
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    manager
+        .platform
+        .add_watch(id, &mut manager.watchers[id], root_wd);
+    #[cfg(target_os = "freebsd")]
     if let Err(err) = manager.platform.add_watch(id, &mut manager.watchers[id]) {
         let removed = manager.watchers.remove(id);
         drop(locked);
         drop(removed);
         return Err(err.without_path());
     }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     handle_oom(manager.by_path.put(key, id));
 
     #[cfg(target_os = "macos")]
@@ -594,8 +606,9 @@ struct WdOwner {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod inotify_masks {
     use bun_sys::linux::IN;
+    /// `MASK_ADD`: without it the kernel clears the mask of a watched inode before it sets the new one, and its watchers miss the events in between.
     pub(super) const WATCH_FILE_MASK: u32 =
-        IN::MODIFY | IN::ATTRIB | IN::MOVE_SELF | IN::DELETE_SELF;
+        IN::MODIFY | IN::ATTRIB | IN::MOVE_SELF | IN::DELETE_SELF | IN::MASK_ADD;
     pub(super) const WATCH_DIR_MASK: u32 = IN::MODIFY
         | IN::ATTRIB
         | IN::CREATE
@@ -604,7 +617,8 @@ mod inotify_masks {
         | IN::MOVED_FROM
         | IN::MOVED_TO
         | IN::MOVE_SELF
-        | IN::ONLYDIR;
+        | IN::ONLYDIR
+        | IN::MASK_ADD;
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -630,9 +644,28 @@ impl Linux {
         })
     }
 
-    fn add_watch(&mut self, id: WatcherId, watcher: &mut PathWatcher) -> sys::Result<()> {
+    /// The watcher of `realpath` and `recursive` whose root is `wd`.
+    fn root_owner(
+        &self,
+        wd: i32,
+        watchers: &Watchers,
+        realpath: &ZStr,
+        recursive: bool,
+        is_file: bool,
+    ) -> Option<WatcherId> {
+        let owner = self.wd_map.get(&wd)?.iter().find(|o| {
+            let watcher = &watchers[o.watcher];
+            o.subpath.as_bytes().is_empty()
+                && watcher.recursive == recursive
+                && watcher.is_file == is_file
+                && strings::eql(watcher.path.as_bytes(), realpath.as_bytes())
+        })?;
+        Some(owner.watcher)
+    }
+
+    fn add_watch(&mut self, id: WatcherId, watcher: &mut PathWatcher, root_wd: i32) {
         let wds = &mut watcher.descriptors;
-        self.add_one(id, wds, &watcher.path, b"", watcher.is_file)?;
+        self.own(id, wds, root_wd, b"");
         if watcher.recursive && !watcher.is_file {
             if let Some(err) = self.walk_and_add(id, wds, &watcher.path) {
                 // Partial coverage: emit 'error' but keep the watcher, like node.
@@ -640,18 +673,10 @@ impl Linux {
                 watcher.flush();
             }
         }
-        Ok(())
     }
 
-    /// Add a single inotify watch and record ownership.
-    fn add_one(
-        &mut self,
-        id: WatcherId,
-        wds: &mut Vec<i32>,
-        abs_path: &ZStr,
-        subpath: &[u8],
-        is_file: bool,
-    ) -> sys::Result<()> {
+    /// `inotify_add_watch`. The caller gives the wd an owner before it releases the manager's lock.
+    fn mark(&self, abs_path: &ZStr, is_file: bool) -> sys::Result<i32> {
         let mask: u32 = if is_file {
             inotify_masks::WATCH_FILE_MASK
         } else {
@@ -660,13 +685,34 @@ impl Linux {
         let rc = sys::linux::inotify_add_watch(self.file.fd().native(), abs_path, mask);
         if rc < 0 {
             let err = sys::Error::from_code_int(sys::last_errno(), Tag::watch);
-            // ENOENT/ENOTDIR during a recursive walk just means we raced; skip.
-            if !subpath.is_empty() && matches!(err.get_errno(), E::ENOENT | E::ENOTDIR) {
-                return Ok(());
-            }
             return Err(err.with_path(abs_path.as_bytes()));
         }
-        let wd: i32 = rc;
+        log!(
+            "inotify_add_watch({}) → wd={}",
+            bstr::BStr::new(abs_path.as_bytes()),
+            rc
+        );
+        Ok(rc)
+    }
+
+    /// Watch one directory below the root of a recursive watch.
+    fn add_one(
+        &mut self,
+        id: WatcherId,
+        wds: &mut Vec<i32>,
+        abs_path: &ZStr,
+        subpath: &[u8],
+    ) -> sys::Result<()> {
+        match self.mark(abs_path, false) {
+            Ok(wd) => self.own(id, wds, wd, subpath),
+            // ENOENT/ENOTDIR during a recursive walk just means we raced; skip.
+            Err(err) if matches!(err.get_errno(), E::ENOENT | E::ENOTDIR) => {}
+            Err(err) => return Err(err),
+        }
+        Ok(())
+    }
+
+    fn own(&mut self, id: WatcherId, wds: &mut Vec<i32>, wd: i32, subpath: &[u8]) {
         let owners = self.wd_map.entry(wd).or_default();
         // This wd may already have this watcher as an owner:
         //   - IN_CREATE raced the initial walk (same subpath → the reassign is a no-op)
@@ -677,10 +723,12 @@ impl Linux {
         //     not `.sym_link`), so this can't pick a longer alias via a cycle.
         for o in owners.iter_mut() {
             if o.watcher == id {
-                if !strings::eql(o.subpath.as_bytes(), subpath) {
+                // The root stays the root: a bind mount below it can lead back to it.
+                if !o.subpath.as_bytes().is_empty() && !strings::eql(o.subpath.as_bytes(), subpath)
+                {
                     o.subpath = ZBox::from_bytes(subpath);
                 }
-                return Ok(());
+                return;
             }
         }
         owners.push(WdOwner {
@@ -689,13 +737,11 @@ impl Linux {
         });
         wds.push(wd);
         log!(
-            "inotify_add_watch({}) → wd={} sub='{}' owners={}",
-            bstr::BStr::new(abs_path.as_bytes()),
+            "wd={} sub='{}' owners={}",
             wd,
             bstr::BStr::new(subpath),
             owners.len()
         );
-        Ok(())
     }
 
     /// Best-effort recursive directory walk. inotify watches are per-directory (events
@@ -709,7 +755,7 @@ impl Linux {
     ) -> Option<sys::Error> {
         let mut first_err: Option<sys::Error> = None;
         walk_subtree::<true>(root, b"", &mut |abs, rel, _is_file| {
-            if let Err(e) = self.add_one(id, wds, abs, rel, false) {
+            if let Err(e) = self.add_one(id, wds, abs, rel) {
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -745,18 +791,21 @@ impl Linux {
         Output::Source::configure_named_thread(zstr!("fs.watch"));
         let manager = DEFAULT_MANAGER.wait();
         // Large enough for a burst of events; inotify guarantees whole events per read.
-        let mut buf: Box<[u8; 64 * 1024]> = bun_core::boxed_zeroed();
+        let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
         let mut rel_path = path::Path::new();
 
         loop {
-            let rc = sys::linux::read(fd.native(), &mut *buf);
-            match sys::get_errno(rc) {
-                E::SUCCESS => {}
-                E::EAGAIN | E::EINTR => continue,
-                errno => {
+            buf.clear();
+            let read =
+                bun_core::vec::append_with(&mut buf, usize::MAX, |spare| sys::read_buf(fd, spare));
+            match read {
+                Ok(0) => continue,
+                Ok(_) => {}
+                Err(err) if matches!(err.get_errno(), E::EAGAIN | E::EINTR) => continue,
+                Err(err) => {
                     // Fatal: surface to every watcher, then exit the thread.
                     let err = sys::Error {
-                        errno: errno as u16,
+                        errno: err.errno,
                         syscall: Tag::read,
                         ..Default::default()
                     };
@@ -767,30 +816,26 @@ impl Linux {
                     return;
                 }
             }
-            let n = rc as usize;
-            if n == 0 {
-                continue;
-            }
 
             let mut locked = manager.lock();
             let PathWatcherManager {
-                by_path,
                 watchers,
                 platform: plat,
             } = &mut *locked;
             // Track which PathWatchers got at least one event so we flush() each once.
             let mut touched: ArrayHashMap<WatcherId, ()> = ArrayHashMap::default();
 
-            for ev in InotifyEventIterator(&buf[..n]) {
+            for ev in InotifyEventIterator(&buf) {
                 let wd = ev.watch_descriptor;
 
                 // Queue hit fs.inotify.max_queued_events and the kernel dropped
                 // events (wd == -1 matches no watch). Every watcher on this fd
                 // is affected — notify all, like node on Windows does.
                 if ev.mask & IN::Q_OVERFLOW != 0 {
-                    for &w in by_path.values() {
-                        watchers[w].emit_overflow();
-                        let _ = handle_oom(touched.get_or_put(w));
+                    for (i, slot) in watchers.slots.iter().enumerate() {
+                        let Some(w) = slot else { continue };
+                        w.emit_overflow();
+                        let _ = handle_oom(touched.get_or_put(WatcherId(i as u32)));
                     }
                     continue;
                 }
@@ -910,7 +955,7 @@ impl Linux {
                         let rel_owned: Box<[u8]> = Box::from(rel);
                         // These may rehash `wd_map`; `owners` is re-fetched next iteration.
                         let mut add_err = plat
-                            .add_one(id, &mut watcher.descriptors, child_abs, &rel_owned, false)
+                            .add_one(id, &mut watcher.descriptors, child_abs, &rel_owned)
                             .err();
                         // Entries created inside the new directory before our watch
                         // attached never get their own IN_CREATE on this fd. Walk the
@@ -926,7 +971,7 @@ impl Linux {
                             &mut |abs, entry_rel, entry_is_file| {
                                 if !entry_is_file {
                                     let wds = &mut watcher.descriptors;
-                                    if let Err(e) = plat.add_one(id, wds, abs, entry_rel, false) {
+                                    if let Err(e) = plat.add_one(id, wds, abs, entry_rel) {
                                         if add_err.is_none() {
                                             add_err = Some(e);
                                         }

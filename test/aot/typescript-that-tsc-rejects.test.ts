@@ -51,3 +51,34 @@ for (const { error, declaration, read, plain } of rejected) {
     expect(exitCode).toBe(1);
   });
 }
+
+const shift = `const base: number = 3, by: number = 2;\nexport const shifted: number = base << (by > (1) ? by : 4);\n`;
+
+test("A shift that TypeScript reads as type arguments stops the build", async () => {
+  using dir = tempDir("tsc-rejects-a-shift", { "main.ts": shift + `console.log(shifted);\n` });
+  expect((await run([bunExe(), "main.ts"], String(dir), env)).stdout).toBe("12\n");
+  const built = await run([bunExe(), "build", "--compile", "--aot", "main.ts", "--outfile", "out"], String(dir), env);
+  expect(built.stderr).toContain("error: TS1005: '>' expected.");
+  expect(built.exitCode).toBe(1);
+});
+
+for (const [how, load] of [
+  ["that is a test file", shift],
+  ["that a test file imports", `import { shifted } from "./shift";\n`],
+  ["that a test file requires", `const { shifted } = require("./shift");\n`],
+]) {
+  test(`A shift that TypeScript reads as type arguments fails a file ${how}, and no other`, async () => {
+    using dir = tempDir("tsc-rejects-a-shift-in-a-test-run", {
+      "shift.ts": shift,
+      "rejected.test.ts": `import { expect, test } from "bun:test";\n${load}test("rejected", () => expect(shifted).toBe(12));\n`,
+      "other.test.ts": `import { test } from "bun:test";\ntest("other", () => {});\n`,
+    });
+    expect((await run([bunExe(), "test"], String(dir), env)).stderr).toMatch(/^ *2 pass$/m);
+    const { stderr, exitCode } = await run([bunExe(), "test", "--aot"], String(dir), env);
+    expect(stderr).toContain("SyntaxError: '>' expected.");
+    expect(stderr).not.toContain("Cannot find module");
+    expect(stderr).toContain("(pass) other");
+    expect(stderr).toMatch(/^ *1 fail$/m);
+    expect(exitCode).toBe(1);
+  });
+}

@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use std::borrow::Cow;
 
 use bun_ast::Target;
@@ -168,7 +169,7 @@ impl RuntimeModules {
         let mut text = self.read_text_for_compiler(path)?.into_owned();
         let mut kept: Vec<(u32, u32)> = part.seen.iter().chain(&part.asked).copied().collect();
         kept.push((text.len() as u32, 0));
-        kept.sort_unstable();
+        kept.sort_numbers();
         let mut blank_from = 0;
         for (start, end) in kept {
             leave_blank(&mut text[blank_from..start as usize]);
@@ -587,6 +588,7 @@ mod tests {
                 experimental_decorators: false,
                 every_file_is_a_module: true,
                 reads_jsdoc: false,
+                accepts_legacy_octal: false,
                 ignores_pure_comments: false,
             };
             let text = runtime.read(path).unwrap();
@@ -625,6 +627,7 @@ mod tests {
                 experimental_decorators: false,
                 every_file_is_a_module: true,
                 reads_jsdoc: false,
+                accepts_legacy_octal: false,
                 ignores_pure_comments: false,
             };
             let name = BStr::new(path);

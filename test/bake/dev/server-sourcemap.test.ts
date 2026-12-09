@@ -28,7 +28,7 @@ export async function getStaticPaths() {
   framework: "react",
   async test(dev) {
     // Make a request that will trigger the error
-    await dev.fetch("/test-error").catch(() => {});
+    await Promise.all([dev.fetch("/test-error").catch(() => {}), dev.output.waitForLine(/myFunc.*slug/)]);
 
     // The output we saw shows the stack trace with correct source mapping
     // We need to check that the error shows the right file:line:column

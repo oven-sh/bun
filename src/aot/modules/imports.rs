@@ -30,7 +30,7 @@ use crate::load::sources::parsed_source;
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{BindingKind, Bound, Decl, SymFlags, SymbolId};
 use bun_sema::file_analysis::FileAnalysis;
-use bun_sema::hir::{self, ExprId, ImportId};
+use bun_sema::hir::{self, ExprId, ImportId, PatId};
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier, JsxImport};
 use bun_sema::program::{FileId, FileRole, Files, Sym};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -82,6 +82,9 @@ pub(super) struct FileImports {
     pub copies_called_through: Vec<SymbolId>,
     pub unread_sites: Vec<(ExprId, bool)>,
     pub destructured_holders: Vec<(ExprId, (SymbolId, ModuleRef))>,
+    pub patterns_of_import_calls: Vec<(PatId, ModuleRef)>,
+    pub members_of_import_calls: Vec<ExprId>,
+    pub owners_behind_import_calls: Vec<(FileId, FileId)>,
     pub required_names: Vec<RequiredName>,
     pub names_searched_behind_stars: Vec<(FileId, Atom)>,
     pub replaced_variables: Vec<Sym>,
@@ -389,13 +392,16 @@ pub(super) struct MockedModules {
     pub(super) names_without_code: Vec<Atom>,
     pub(super) out_of_sight: Vec<ModuleRef>,
     is_every_module: bool,
+    files_without_code: FxHashSet<FileId>,
     names: FxHashMap<FileId, Vec<Atom>>,
     spied_names: FxHashSet<Atom>,
 }
 
 impl MockedModules {
     pub(super) fn contains(&self, module: ModuleRef) -> bool {
-        self.is_every_module || self.modules.contains(&module)
+        let has_no_code =
+            matches!(module, ModuleRef::File(file) if self.files_without_code.contains(&file));
+        (self.is_every_module && !has_no_code) || self.modules.contains(&module)
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -475,6 +481,7 @@ pub(super) fn find_mocked_modules(
         out_of_sight,
         names_without_code: Vec::new(),
         is_every_module: input.mocks_any_module,
+        files_without_code: FxHashSet::default(),
         names: FxHashMap::default(),
         spied_names: FxHashSet::default(),
     };
@@ -550,6 +557,12 @@ pub(super) fn find_mocked_modules(
                 names.add(input.files, modules, ModuleRef::File(file), None);
             }
         }
+    }
+    if mocked.is_every_module {
+        let files = modules.record_files.iter().copied();
+        mocked.files_without_code = files
+            .filter(|&file| input.files.role(file) == FileRole::TypesOnly)
+            .collect();
     }
     if let (false, Some(of_spies)) = (mocked.is_every_module, find_spied_names(input, modules)) {
         mocked.names = names.finish();

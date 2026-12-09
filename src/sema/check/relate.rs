@@ -93,6 +93,8 @@ pub(super) const STATE_REGULAR: u8 = 4;
 pub(super) const REC_SOURCE: u8 = 1;
 pub(super) const REC_TARGET: u8 = 2;
 pub(super) const REC_BOTH: u8 = 3;
+/// In `Relater::expanding`, a side expands from one declared alias to the next only. See `is_among_declared_aliases`.
+const REC_AMONG_ALIASES: u8 = 2;
 
 // RelationComparisonResult
 pub(super) const SUCCEEDED: u8 = 1;
@@ -246,10 +248,15 @@ pub(super) struct Relater {
     /// Each type with its push number. See `is_at_least_as_new`.
     pub(super) source_stack: Vec<(TypeId, u32)>,
     pub(super) target_stack: Vec<(TypeId, u32)>,
+    /// What the comparisons in progress compare without pushing it on its stack, as members of unions, each with the
+    /// number that it would have there.
+    not_pushed: Vec<(TypeId, u32)>,
     /// An `OnStack` for each entry in a prefix of each stack, filled in by `is_last_deeply_nested`.
     source_identities: Vec<OnStack>,
     target_identities: Vec<OnStack>,
     pub(super) expanding: u8,
+    /// `Checker::scopes_begun` when it was taken.
+    first_scope: u64,
     pub(super) overflow: bool,
     /// True if a cached `COMPLEXITY_OVERFLOW` entry answered one of the comparisons.
     hit_cached_overflow: bool,
@@ -294,7 +301,7 @@ pub(super) struct Relater {
 }
 
 impl Relater {
-    pub(super) fn new(relation: Relation, cycles: u64) -> Relater {
+    pub(super) fn new(relation: Relation, cycles: u64, first_scope: u64) -> Relater {
         Relater {
             relation,
             top_source: TypeId::NEVER,
@@ -303,9 +310,11 @@ impl Relater {
             maybe_keys_set: FxHashSet::default(),
             source_stack: Vec::new(),
             target_stack: Vec::new(),
+            not_pushed: Vec::new(),
             source_identities: Vec::new(),
             target_identities: Vec::new(),
             expanding: 0,
+            first_scope,
             overflow: false,
             hit_cached_overflow: false,
             is_from_related: false,
@@ -529,6 +538,8 @@ const MANY_TARGETS: usize = 512;
 struct LiteralWalk<'p> {
     ahead: &'p [TypeId],
     only_literals: bool,
+    /// All that is ahead, literals or not, until a type of the other union is not among it.
+    members: &'p [TypeId],
 }
 
 /// How many types `a` and `b` have in common from the start.
@@ -741,7 +752,22 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     pub fn are_comparable(&mut self, a: TypeId, b: TypeId) -> bool {
-        self.is_comparable(a, b) || self.is_comparable(b, a)
+        !self.are_different_literals(a, b) && (self.is_comparable(a, b) || self.is_comparable(b, a))
+    }
+
+    /// True if the two types are literals of one kind, or enum members, with different values. Then
+    /// `related` is false for each relation in both directions.
+    #[inline]
+    pub(super) fn are_different_literals(&self, a: TypeId, b: TypeId) -> bool {
+        let (a_data, b_data) = (self.data(a), self.data(b));
+        if let (&TypeData::EnumLit { value: a, .. }, &TypeData::EnumLit { value: b, .. }) =
+            (a_data, b_data)
+        {
+            // A member that is `NaN` is the same type as itself.
+            return a != b && !Self::is_equal_value(a, b);
+        }
+        are_literals_of_one_kind(a_data, b_data)
+            && self.regular_as(a, a_data).0 != self.regular_as(b, b_data).0
     }
 
     pub(super) fn is_identical(&mut self, a: TypeId, b: TypeId) -> bool {
@@ -907,17 +933,17 @@ impl<'p, 's> Checker<'p, 's> {
         matches!(self.data(ty), TypeData::Synth(shape) if Self::is_any_function_shape(shape))
     }
 
-    fn is_any_function_shape(shape: &Shape) -> bool {
+    fn is_any_function_shape(shape: &StoredShape) -> bool {
         shape.literal == Literalness::Partial
             && shape.symbol_declared_at.is_none()
             && Self::has_no_members(shape)
     }
 
-    fn has_no_members(shape: &Shape) -> bool {
+    fn has_no_members(shape: &StoredShape) -> bool {
         shape.props.is_empty()
-            && shape.call.is_empty()
-            && shape.construct.is_empty()
-            && shape.index.is_empty()
+            && shape.call().is_empty()
+            && shape.construct().is_empty()
+            && shape.index().is_empty()
     }
 
     /// `is_any_function_shape` for the shape that `listed` was built from.
@@ -937,8 +963,8 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `t.symbol != nil` for a synthesized object type. Not exact for the type of a signature, see
     /// `Shape::has_no_instantiable_symbol`.
-    pub(super) fn shape_has_symbol(shape: &Shape) -> bool {
-        !(shape.has_no_instantiable_symbol
+    pub(super) fn shape_has_symbol(shape: &StoredShape) -> bool {
+        !(shape.has_no_instantiable_symbol()
             || matches!(
                 shape.literal,
                 Literalness::EmptyObject
@@ -1002,7 +1028,12 @@ impl<'p, 's> Checker<'p, 's> {
         let mapper = match self.data(ty) {
             // `getTypeWithSyntheticDefaultImportType` gives its result the symbol of a type literal
             // without members.
-            TypeData::Synth(shape) if shape.literal == Literalness::SyntheticDefault => {
+            TypeData::Synth(shape)
+                if matches!(
+                    shape.literal,
+                    Literalness::SyntheticDefault | Literalness::SyntheticDefaultLiteral
+                ) =>
+            {
                 return true;
             }
             TypeData::Synth(shape) => Some(shape.mapper),
@@ -1015,7 +1046,14 @@ impl<'p, 's> Checker<'p, 's> {
                 origin: Origin::Mapped(..),
                 ..
             } => return false,
-            // A type literal that has an `Origin` has members in its symbol.
+            // `len(getMembersOfSymbol(t.symbol)) == 0`: the body of a generic alias.
+            &TypeData::Anon {
+                origin: Origin::TypeLiteral(file, node),
+                ..
+            } if matches!(self.hir(file)[node].kind, TypeNodeKind::Object(members) if members.is_empty()) =>
+            {
+                return true;
+            }
             TypeData::Anon { .. } | TypeData::ReverseMapped { .. } => None,
             _ => return false,
         };
@@ -1490,10 +1528,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.relation_too_complex |= entry & COMPLEXITY_OVERFLOW != 0;
             return entry & SUCCEEDED != 0;
         }
-        let (cuts, outermost) = (
-            self.cuts(),
-            self.frames.first().map_or(0, |frame| frame.serial),
-        );
+        let (cuts, outermost) = (self.cuts(), self.serial_of_outermost());
         if cuts != 0 && !is_trial {
             let (key, _) = self.relation_key(source, target, relation, state, false);
             if let Some(&(under, is_related)) = self.relations_cut_short.get(&key)
@@ -1507,7 +1542,7 @@ impl<'p, 's> Checker<'p, 's> {
         let mut r = self
             .free_relaters
             .pop()
-            .unwrap_or_else(|| Box::new(Relater::new(relation, self.cycles)));
+            .unwrap_or_else(|| Box::new(Relater::new(relation, self.cycles, self.scopes_begun)));
         r.relation = relation;
         r.top_source = source;
         r.top_target = target;
@@ -1519,6 +1554,7 @@ impl<'p, 's> Checker<'p, 's> {
         r.is_from_related = relation != Relation::Identity;
         r.top_key = missed;
         r.stores_failures_locally = is_trial;
+        r.first_scope = self.scopes_begun;
         let scope = entries_for_query.map(|_| self.begin_scope());
         let question_around = self.question_in_progress;
         let relations_of_question_around = match (entries_for_query, question_around) {
@@ -1547,6 +1583,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         r.source_stack.clear();
         r.target_stack.clear();
+        r.not_pushed.clear();
         r.source_identities.clear();
         r.target_identities.clear();
         r.expanding = 0;
@@ -1964,9 +2001,18 @@ impl<'p, 's> Checker<'p, 's> {
                     self.substitution_intersection(base, constraint)
                 }
                 // `createTypeReference(t.Target(), getTypeArguments(t))`, of a deferred type reference.
-                TypeData::Tuple { .. } => return self.without_alias_of_reference(t),
+                TypeData::Tuple { .. } => {
+                    let n = self.without_alias_of_reference(t);
+                    if n != t {
+                        self.note_reference_of_deferred(t, n);
+                    }
+                    return n;
+                }
                 TypeData::Ref { .. } => match self.without_alias_of_reference(t) {
-                    n if n != t => n,
+                    n if n != t => {
+                        self.note_reference_of_deferred(t, n);
+                        n
+                    }
                     _ => self.single_base_for_non_augmenting_subtype(t).unwrap_or(t),
                 },
                 data if is_fresh_literal_kind(data) => self.with_freshness(t, false),
@@ -2881,9 +2927,16 @@ impl<'p, 's> Checker<'p, 's> {
         if !modifiers.is_empty() {
             return false;
         }
-        self.variances_in_progress.contains(&sym)
-            || self.suspended_variances.contains(&sym)
-            || self.p.variances.get(&self.task, &sym).is_some()
+        if self.variances_in_progress.last() == Some(&sym) {
+            return true;
+        }
+        if self.variances_in_progress.contains(&sym) {
+            self.measurements_crossed += 1;
+            self.has_other_assumptions = true;
+            return true;
+        }
+        self.p.variances.get(&self.task, &sym).is_some()
+            || self.variances_taken_of_cycles.contains_key(&sym)
     }
 
     /// True if `checkTypeParameterDeferred` has reached a declaration of the type parameter `param`
@@ -3036,12 +3089,26 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Called when a symbol's variances are requested while they're being measured.
     ///
-    /// A restart can store "succeeded" for a comparison that a suspended measurement is still
-    /// working on and then fails. typescript-go overwrites the entry. A published entry can't be
-    /// replaced, so until the next commit the task keeps what it stores in its own buffer.
-    fn note_variance_cycle(&mut self) {
+    /// The results of a cycle of several symbols can depend on where it was entered. A published entry can't be replaced,
+    /// so until the next commit the task keeps what it stores in its own buffer.
+    fn note_variance_cycle(&mut self, sym: Sym) {
         self.in_progress_variance_reads += 1;
+        if self.variances_in_progress.last() != Some(&sym) {
+            self.measurements_crossed += 1;
+        }
         self.task.stop_writing_immediately();
+    }
+
+    #[inline]
+    fn close_cycle_through_measurement(&mut self, sym: Sym) {
+        let measurements = &self.unfinished_measurements;
+        let is_inside = measurements
+            .last()
+            .is_some_and(|innermost| self.stack.len() > innermost.stack_height);
+        let of_sym = measurements.iter().rfind(|it| it.sym == sym);
+        if is_inside && let Some(&of_sym) = of_sym {
+            self.close_cycle_of_measurement(of_sym);
+        }
     }
 
     /// `getVariancesWorker`. The caller's cache lookup of `sym` missed.
@@ -3051,54 +3118,28 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return self.take_shared_variances(sym, &[COVARIANT]);
         }
-        if self.variances_marked_empty.contains(&sym) {
-            self.note_variance_cycle();
-            return &[];
+        if let Some(taken) = self.variances_taken_of_cycles.get(&sym) {
+            return taken;
         }
-        // TypeScript 7.1: variances measured inside a cycle of generic types depend on which type was measured first.
-        // On re-entry, restart from the cycle's first-declared type with an empty stack and keep those results. For a
-        // type in two cycles the result can still depend on which type is compared first, as in 7.1.
-        if let Some(at) = (self.variances_in_progress.iter()).position(|&it| it == sym) {
-            self.note_variance_cycle();
-            let mut first = sym;
-            for &other in &self.variances_in_progress[at + 1..] {
-                if self.compare_symbols(other, first).is_lt() {
-                    first = other;
-                }
-            }
-            if first != sym && self.is_half_of_stack_in_use() {
-                // Not enough native stack to nest a restart (typescript-go's stack grows). Fall back to 7.0's
-                // order-dependent result.
-                let cycle = std::iter::once(crate::util::fx_hash(&first));
-                self.task.close_cycle(|| false, cycle);
-            } else if first != sym {
-                let in_progress = std::mem::take(&mut self.variances_in_progress);
-                let resolution_start =
-                    std::mem::replace(&mut self.resolution_start, self.stack.len());
-                let suspended = self.suspended_variances.len();
-                self.suspended_variances.extend_from_slice(&in_progress);
-                self.variances_of(first);
-                self.suspended_variances.truncate(suspended);
-                self.resolution_start = resolution_start;
-                self.variances_in_progress = in_progress;
-            }
-            let known = self.p.variances.get(&self.task, &sym);
-            // `links.variances = []VarianceFlags{}`: `sym` reads as empty until its in-progress measurement finishes.
-            return known.unwrap_or_else(|| {
-                self.variances_marked_empty.push(sym);
-                &[]
-            });
+        // `links.variances = []VarianceFlags{}`: `sym` reads as empty until its measurement finishes.
+        if self.variances_in_progress.contains(&sym) {
+            self.note_variance_cycle(sym);
+            self.close_cycle_through_measurement(sym);
+            return &[];
         }
         // This has the value from the first valid commit, and what finished measurements have
         // shared. See `commit::Claims`.
+        let measures_again = self.measures_again(sym);
         let serial = self.p.serial_variances.lock().get(&sym).copied();
-        if let Some(variances) = serial {
+        if let Some(variances) = serial
+            && !measures_again
+        {
+            if self.in_variance_computation && self.task.commits() {
+                self.discard_task_if_measured_in_cycle(sym);
+            }
             return self.take_shared_variances(sym, variances);
         }
-        let (cuts, outermost) = (
-            self.cuts(),
-            self.frames.first().map_or(0, |frame| frame.serial),
-        );
+        let (cuts, outermost) = (self.cuts(), self.serial_of_outermost());
         if cuts != 0
             && let Some((under, known)) = self.variances_cut_short.get(&sym)
             && *under == outermost
@@ -3109,7 +3150,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // Only a thread that isn't measuring claims or waits. See `commit::Claims` for why.
         let mut has_claim = false;
-        if self.task.commits() && !self.in_variance_computation {
+        if self.task.commits() && !self.in_variance_computation && !measures_again {
             match self.p.claim_variances(sym, cuts == 0) {
                 VarianceClaim::Known(variances) => {
                     return self.take_shared_variances(sym, variances);
@@ -3120,6 +3161,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let before = self.sharing_blockers();
         self.variances_in_progress.push(sym);
+        self.unfinished_measurements.push(UnfinishedMeasurement {
+            sym,
+            stack_height: self.stack.len(),
+        });
         let was_computing = std::mem::replace(&mut self.in_variance_computation, true);
         // `resolutionStart`: resolutions in progress when the outermost variance computation began
         // are restarted if needed, and the computation in progress stops them from recursing
@@ -3127,9 +3172,15 @@ impl<'p, 's> Checker<'p, 's> {
         let resolution_start = self.resolution_start;
         if !was_computing {
             self.variances_measured.clear();
+            self.assumed_comparisons.clear();
+            self.decisive_symbols.clear();
+            self.has_other_assumptions = false;
+            self.measured_before_crossing = 0;
+            self.crossed_before_measuring = self.measurements_crossed;
             self.resolution_start = self.stack.len();
         }
         let scope = self.begin_scope();
+        let any_returns = self.any_returns_in_resolution;
         let flags = self.files().flags(sym);
         let is_alias = flags.contains(SymFlags::TYPE_ALIAS)
             && !flags.intersects(SymFlags::CLASS | SymFlags::INTERFACE);
@@ -3179,32 +3230,29 @@ impl<'p, 's> Checker<'p, 's> {
                 self.reliability = saved;
                 variance
             };
-            // A restart already measured `sym`.
-            if self.p.variances.get(&self.task, &sym).is_some() {
-                break;
-            }
             variances.push(variance);
         }
         self.in_variance_computation = was_computing;
         self.resolution_start = resolution_start;
         self.variances_in_progress.pop();
-        self.variances_marked_empty.retain(|&it| it != sym);
+        self.unfinished_measurements.pop();
         // It stays allocated until the check ends, published or not. It's only a few bytes.
         let variances: &'s [u8] = self.arena.alloc_slice_copy(&variances);
         let mut is_open = false;
-        // If a restart already measured `sym`, the loop above stopped early and `variances` is incomplete.
-        let known = self.p.variances.get(&self.task, &sym);
-        let variances = match (self.end_scope(scope), known) {
-            (Ok(_), Some(known)) => known,
-            (Ok(stored), None) => {
+        let has_any_for_return =
+            self.any_returns_in_resolution != any_returns && self.lowest_taint == self.frames.len();
+        let variances = match self.end_scope(scope) {
+            Err(_) if has_any_for_return && self.cuts() == cuts => {
+                self.has_uncommitted_measurement_cycle = true;
+                self.close_cycle(0);
+                self.variances_measured.push((sym, variances));
+                (self.p.variances).insert(&self.task, sym, variances, Stored::new())
+            }
+            Ok(stored) => {
                 self.variances_measured.push((sym, variances));
                 self.p.variances.insert(&self.task, sym, variances, stored)
             }
-            (Err(_), Some(known)) => {
-                is_open = true;
-                known
-            }
-            (Err(_), None) => {
+            Err(_) => {
                 is_open = true;
                 if self.cuts() != cuts {
                     self.variances_cut_short.insert(sym, (outermost, variances));
@@ -3213,16 +3261,36 @@ impl<'p, 's> Checker<'p, 's> {
             }
         };
         debug_assert_eq!(variances.len(), params.len());
+        if self.measurements_crossed == self.crossed_before_measuring {
+            self.measured_before_crossing = self.variances_measured.len();
+        }
         if !was_computing && self.task.commits() {
             self.share_measured_variances((sym, has_claim), before, is_open);
         }
         variances
     }
 
+    /// Call when a measurement takes the variances of `sym` from another task. If that measured them in a cycle, it has
+    /// compared marker types with variances that weren't final. A measurement that finds those comparisons can get another
+    /// result.
+    #[cold]
+    #[inline(never)]
+    fn discard_task_if_measured_in_cycle(&self, sym: Sym) {
+        if self.p.variances_of_cycles.lock().contains(&sym) {
+            self.task.discard_unless_first(|| false);
+        }
+    }
+
     /// Stores `variances`, which this task didn't measure, as the variances of `sym`.
     /// They're stored like one of this task's own results, so from now on `are_marker_arguments`
     /// recognizes the marker types of `sym`, as after a measurement.
     fn take_shared_variances(&mut self, sym: Sym, variances: &'s [u8]) -> &'s [u8] {
+        // Those of a cycle are published by the file that decides them, together with the comparisons that they come from.
+        // If this task committed them first, a file in between might not see them (`View::hides`).
+        if self.p.variances_of_cycles.lock().contains(&sym) {
+            self.variances_taken_of_cycles.insert(sym, variances);
+            return variances;
+        }
         let scope = self.begin_scope();
         match self.end_scope_as(scope, false) {
             Ok(stored) => self.p.variances.insert(&self.task, sym, variances, stored),
@@ -3231,12 +3299,14 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// Returns the counters that a measurement must leave unchanged to be shared immediately: the
-    /// diagnostics reported, the diagnostics settled, and the uses of order-dependent variances.
-    fn sharing_blockers(&self) -> (usize, usize, u64) {
+    /// diagnostics reported, the diagnostics settled, the uses of order-dependent variances, and
+    /// `measurements_crossed`.
+    fn sharing_blockers(&self) -> (usize, usize, u64, u64) {
         (
             self.reported.len(),
             self.task.diagnostics.len(),
             self.order_dependent_uses,
+            self.measurements_crossed,
         )
     }
 
@@ -3246,11 +3316,23 @@ impl<'p, 's> Checker<'p, 's> {
     ///
     /// `variances_measured` has what was stored since it began: the variances of `sym` and of the symbols
     /// measured inside it. Each is valid for every caller in this task (`end_scope`), which is what lets
-    /// the task commit it. It's shared now, with running tasks, only if both of these also hold:
+    /// the task commit it. It's shared now, with running tasks, only if all of these also hold:
     /// - Nothing was reported. A thread that takes the result doesn't evaluate the code that reported it.
     /// - Nothing was used that could make the next commit find this task invalid, and the task
     ///   isn't discarded. What such a task computed is dropped, and what's shared can't be
     ///   retracted. What happens to the task later doesn't matter, because the measurement is over.
+    /// - The task has committed every cycle through a measurement. A thread that takes the variances evaluates the query
+    ///   in the cycle with them and closes no cycle, so they wait for the commit that has the query's result.
+    ///   `share_variances_awaiting_commit` is the exception: if a limit discards the visit of the first file in program
+    ///   order that isn't checked yet, its commit won't come, and it shares the measurements that it has finished.
+    /// - No symbol's measurement depended on that of another that
+    ///   was in progress (`measurements_crossed`). The results of a cycle of several symbols can depend on where it was
+    ///   entered, and then the first task in program order decides them (`Program::is_invalid`). That task can share them,
+    ///   and any task can if they're the same from everywhere (`are_variances_order_independent`).
+    /// - The task has recorded nothing that wasn't shared, or it's the first in program order. The commit of any other task
+    ///   can be discarded for what it recorded, with the errors it reported. A thread that takes the result then doesn't
+    ///   evaluate the code that reported them.
+    /// - Nothing that the task stores is published before the file ends (`Checker::keep_until_checked`).
     ///
     /// A value that isn't shared is recorded (`OrderDependent`) as if every variance in it had been used.
     /// The next commit compares it with the entry in `serial_variances` at that point, and registers it
@@ -3258,8 +3340,8 @@ impl<'p, 's> Checker<'p, 's> {
     /// register a different value, and it would go unnoticed that this task used its own.
     ///
     /// A thread that takes the flags instead of measuring misses out on two things:
-    /// - The entries of `relations` for the marker types and for what was compared inside. They're plain
-    ///   results, so a thread that needs one computes it. Each has its own `REPORTS_UNMEASURABLE` and
+    /// - The entries of `relations` for the marker types and for what was compared inside. Without such a cycle they're
+    ///   plain results, so a thread that needs one computes it. Each has its own `REPORTS_UNMEASURABLE` and
     ///   `REPORTS_UNRELIABLE`, every hit adds them to `reliability`, and the code that sets them checks
     ///   the type (`HAS_MARKER`), not whether a measurement is in progress. So a later measurement gets
     ///   the same marks from an entry as from the comparison. The only test of `in_variance_computation`,
@@ -3270,16 +3352,42 @@ impl<'p, 's> Checker<'p, 's> {
     fn share_measured_variances(
         &mut self,
         (sym, has_claim): (Sym, bool),
-        before: (usize, usize, u64),
+        before: (usize, usize, u64, u64),
         is_open: bool,
     ) {
         let now = self.sharing_blockers();
+        let has_crossed = now.3 != before.3;
+        let decides = self.task.decides_variances();
+        let has_notes = !self.task.order_dependent_variances.is_empty();
+        let depends_on_entry = !decides
+            && !self.task.was_discarded()
+            && (now.2 != before.2 && self.task.has_entry_dependent_variances()
+                || has_crossed && (is_open || !self.are_variances_order_independent()));
+        let is_decided_elsewhere = depends_on_entry || has_notes && !decides;
         let reason = match () {
             _ if (now.0, now.1) != (before.0, before.1) => Some(NotShared::Diagnostic),
-            _ if now.2 != before.2 || self.task.was_discarded() => Some(NotShared::Notes),
+            _ if now.2 != before.2
+                || is_decided_elsewhere
+                || self.has_uncommitted_measurement_cycle
+                || self.task.commits_only_between_files()
+                || self.task.overlaps_a_cycle_commit()
+                || self.task.was_discarded() =>
+            {
+                Some(NotShared::Notes)
+            }
             _ => None,
         };
+        if is_decided_elsewhere && reason == Some(NotShared::Notes) && !self.task.was_discarded() {
+            self.task.note_unshared_variances();
+        }
+        if reason == Some(NotShared::Notes) && self.has_uncommitted_measurement_cycle {
+            self.note_variances_awaiting_commit();
+        }
         let measured = &self.variances_measured[..];
+        if has_crossed {
+            let in_cycles = measured[self.measured_before_crossing..].iter();
+            (self.p.variances_of_cycles.lock()).extend(in_cycles.map(|it| it.0));
+        }
         let may_share = reason.is_none();
         // What was measured inside can be complete even if the outermost result isn't.
         let reason = reason.or_else(|| is_open.then_some(NotShared::Open));
@@ -3294,12 +3402,185 @@ impl<'p, 's> Checker<'p, 's> {
             self.task.order_dependent_variances.push(OrderDependent {
                 sym,
                 variances,
+                depends_on_entry,
                 compared: u32::MAX,
                 failed: 0,
                 void_targets: 0,
                 inferred: 0,
             });
         }
+    }
+
+    /// True if every symbol of `variances_measured` has the same variances whichever of them is measured first. Then it
+    /// makes no difference which task measures them, and no visit is thrown away because another file decides.
+    ///
+    /// Each measurement is made in a task of its own, which finds what is published and nothing else of this one. It's
+    /// dropped with everything it stored and reported.
+    ///
+    /// A measurement that begins at another of them can reach more symbols, whose variances depend on it in turn. If this task
+    /// shared its own, the first task in program order wouldn't get there. So those are measured first as well.
+    ///
+    /// What ended before a measurement in progress was crossed depends on none, so measuring it first changes nothing. What
+    /// ended later may have used the results of a cycle. If it's measured first and crosses none, it hasn't, and the same task
+    /// measures the next one. Otherwise that's as many symbols as were measured. For a large cycle a thrown-away visit is cheaper.
+    fn are_variances_order_independent(&mut self) -> bool {
+        const LARGEST_CYCLE: usize = 16;
+        if self.variances_measured.len() > LARGEST_CYCLE || self.is_half_of_stack_in_use() {
+            return false;
+        }
+        if self.do_assumed_comparisons_hold() {
+            return true;
+        }
+        let mut spare = self.spare_of_probes.take();
+        let mut measured = self.variances_measured.clone();
+        let mut entry = self.measured_before_crossing;
+        let mut is_independent = true;
+        let mut probe = None;
+        while is_independent && let Some(&(first, _)) = measured.get(entry) {
+            entry += 1;
+            let mut checker = match probe.take() {
+                Some(probe) => probe,
+                None => self.new_variance_probe(spare.take()),
+            };
+            checker.variances_of(first);
+            let has_crossed = checker.measurements_crossed != 0;
+            let reached = checker.measured_before_crossing..checker.variances_measured.len();
+            if has_crossed {
+                for &(sym, _) in &measured {
+                    checker.variances_of(sym);
+                }
+            }
+            let known = measured.len();
+            for (i, &(sym, variances)) in checker.variances_measured.iter().enumerate() {
+                match measured[..known].iter().find(|it| it.0 == sym) {
+                    Some(it) => is_independent &= it.1 == variances,
+                    None if reached.contains(&i) => measured.push((sym, variances)),
+                    None => {}
+                }
+            }
+            is_independent &= measured.len() <= LARGEST_CYCLE
+                && !checker.task.was_discarded()
+                && checker.task.order_dependent_variances.is_empty();
+            match has_crossed {
+                true => spare = Some(checker.end_probe()),
+                false => probe = Some(checker),
+            }
+        }
+        self.spare_of_probes = match probe {
+            Some(checker) => Some(checker.end_probe()),
+            None => spare,
+        };
+        is_independent
+    }
+
+    /// Begins a task that finds what is published and nothing else of this one, for `are_variances_order_independent`.
+    fn new_variance_probe(&self, spare: Option<Box<Spare<'s>>>) -> Box<Checker<'p, 's>> {
+        let mut checker = Box::new(self.p.checker_reusing(spare));
+        checker.set_requested(self.expected);
+        checker.copy_left_out_from(self);
+        checker.stack_base = self.stack_base;
+        checker.stack_limit = self.stack_limit;
+        checker.stack_limit_of_rings = self.stack_limit_of_rings;
+        checker.most_stack_of_rings = self.most_stack_of_rings;
+        checker.is_stack_of_rings_known = self.is_stack_of_rings_known;
+        checker.lacks_stack_of_rings = self.lacks_stack_of_rings;
+        checker.begin_task(u32::MAX, 0);
+        checker.begin_probe();
+        // Inside another measurement a task neither claims nor shares.
+        checker.in_variance_computation = true;
+        checker
+    }
+
+    /// True if what has just been measured can't depend on which symbol of the cycle is measured first. That only decides
+    /// which comparisons find variances in progress and are assumed to hold. So it makes no difference if all comparisons by
+    /// variances of the cycle hold, the assumed ones included.
+    fn do_assumed_comparisons_hold(&mut self) -> bool {
+        let cycle = &self.variances_measured[self.measured_before_crossing..];
+        let is_decisive = |sym: Sym| self.decisive_symbols.contains(&sym);
+        let is_uncertain = |variances: &[u8]| {
+            let mut variances = variances.iter();
+            variances.any(|it| it & ALLOWS_STRUCTURAL_FALLBACK != 0)
+        };
+        if self.has_other_assumptions
+            || (cycle.iter()).any(|&(sym, variances)| is_decisive(sym) || is_uncertain(variances))
+        {
+            return false;
+        }
+        let before = (self.variances_measured.len(), self.measurements_crossed);
+        let reliability = self.reliability;
+        self.in_variance_computation = true;
+        let assumed = std::mem::take(&mut self.assumed_comparisons);
+        let hold = (assumed.iter()).all(|&(source, target)| self.is_assignable(source, target));
+        self.in_variance_computation = false;
+        self.reliability = reliability;
+        hold && (self.variances_measured.len(), self.measurements_crossed) == before
+    }
+
+    #[cold]
+    fn note_decisive_symbol(&mut self, sym: Sym) {
+        if !self.decisive_symbols.contains(&sym) {
+            self.decisive_symbols.push(sym);
+        }
+    }
+
+    /// Call where a comparison of two types with the data `sd` and `td` has failed.
+    #[inline]
+    fn note_failed_comparison(&mut self, r: &Relater, sd: &TypeData, td: &TypeData) {
+        if self.in_variance_computation {
+            self.note_failed_in_measurement(r, sd, td);
+        }
+    }
+
+    /// What's being measured is compared as well, and that fails in at least one direction. So it doesn't count.
+    #[cold]
+    fn note_failed_in_measurement(&mut self, r: &Relater, sd: &TypeData, td: &TypeData) {
+        if let (TypeData::Ref { target: s, .. }, TypeData::Ref { target: t, .. }) = (sd, td)
+            && s == t
+            && !(r.source_stack.is_empty() && r.target_stack.is_empty())
+        {
+            self.note_decisive_symbol(*s);
+        }
+    }
+
+    /// Call where `source` is taken to be related to `target`, because the variances that decide it are being measured.
+    fn note_assumed_comparison(&mut self, relation: Relation, source: TypeId, target: TypeId) {
+        match relation {
+            Relation::Assignable => self.assumed_comparisons.push((source, target)),
+            _ => self.has_other_assumptions = true,
+        }
+    }
+
+    fn note_variances_awaiting_commit(&mut self) {
+        let awaiting = self.variances_awaiting_commit.get_mut();
+        let uses_no_others =
+            (self.order_dependent.keys()).all(|noted| awaiting.iter().any(|(sym, _)| sym == noted));
+        if uses_no_others
+            && self.task.is_trusted_about_every_cycle()
+            && !self.task.overlaps_a_cycle_commit()
+            && !self.task.was_discarded()
+        {
+            awaiting.extend_from_slice(&self.variances_measured);
+        }
+    }
+
+    pub(super) fn share_variances_awaiting_commit(&self) {
+        let awaiting = self.variances_awaiting_commit.take();
+        if !awaiting.is_empty() && !self.task.is_trusted() && !self.task.was_discarded() {
+            self.p.share_variances(&awaiting, true, None);
+            if let Some(file) = self.task.file {
+                let mut by_file = self.p.variances_of_discarded_visits.lock();
+                by_file.extend(awaiting.iter().map(|&(sym, _)| (sym, file)));
+            }
+        }
+    }
+
+    /// True if a visit of this file that a limit discarded shared the variances of `sym`. The last visit measures them
+    /// again, because the queries in the measurement's cycles get their results from it.
+    fn measures_again(&self, sym: Sym) -> bool {
+        self.task.is_trusted()
+            && self.task.file.is_some_and(|file| {
+                self.p.variances_of_discarded_visits.lock().get(&sym) == Some(&file)
+            })
     }
 
     /// Call right after `relate_variances` on the type arguments `sources` and `targets` of `sym`.
@@ -3312,6 +3593,9 @@ impl<'p, 's> Checker<'p, 's> {
         targets: &[TypeId],
         holds: bool,
     ) {
+        if !holds && self.in_variance_computation {
+            self.note_decisive_symbol(sym);
+        }
         if let Some(&at) = self.order_dependent.get(&sym) {
             self.order_dependent_uses += 1;
             self.task.hold_back();
@@ -3344,6 +3628,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// Call when `infer_from_type_arguments` has read the variances of the first `count` type parameters of `sym`.
     #[inline]
     pub(super) fn note_inferred_by_variances(&mut self, sym: Sym, count: usize) {
+        if self.in_variance_computation {
+            self.note_decisive_symbol(sym);
+        }
         if let Some(&at) = self.order_dependent.get(&sym) {
             self.order_dependent_uses += 1;
             self.task.hold_back();
@@ -3634,7 +3921,7 @@ impl<'p, 's> Checker<'p, 's> {
             return false;
         }
         // `isSignatureAssignableTo`
-        let mut r = Relater::new(Relation::Assignable, self.cycles);
+        let mut r = Relater::new(Relation::Assignable, self.cycles, self.scopes_begun);
         r.compares_types_assignable = true;
         self.compare_signatures_related::<false>(
             &mut r,
@@ -4134,7 +4421,7 @@ impl<'p, 's> Checker<'p, 's> {
         } = self.undefined_stripped_target_if_needed(sources, target);
         let (mut walk, in_common) = self.begin_literal_walk(sources, target);
         for (i, &t) in sources.iter().enumerate().skip(in_common) {
-            if self.is_literal_ahead(&mut walk, t) {
+            if self.is_ahead(&mut walk, t) {
                 continue;
             }
             // Many unions are mappings of one another, so the members at the same index are related.
@@ -4174,8 +4461,19 @@ impl<'p, 's> Checker<'p, 's> {
         let walk = LiteralWalk {
             ahead: &targets[in_common..],
             only_literals,
+            members: targets,
         };
         (walk, in_common)
+    }
+
+    /// True if `walk` has `t` ahead of it. The members of a filtered union are met on one way through the union.
+    fn is_ahead(&self, walk: &mut LiteralWalk<'p>, t: TypeId) -> bool {
+        if self.is_literal_ahead(walk, t) {
+            return true;
+        }
+        let found = walk.members.iter().position(|&member| member == t);
+        walk.members = found.map_or(&[], |at| &walk.members[at + 1..]);
+        found.is_some()
     }
 
     /// True if `t` is a literal that `walk` has ahead of it. The walk moves behind `t`, or to where it would be.
@@ -4634,7 +4932,11 @@ impl<'p, 's> Checker<'p, 's> {
                 // The comparison was aborted when it ran.
                 r.hit_cached_overflow = true;
             }
-            return Ternary::of(entry & SUCCEEDED != 0);
+            let succeeded = entry & SUCCEEDED != 0;
+            if !succeeded {
+                self.note_failed_comparison(r, sd, td);
+            }
+            return Ternary::of(succeeded);
         }
         if !REPORT && r.stores_failures_locally && r.failed.contains(&key) {
             return Ternary::FALSE;
@@ -4686,6 +4988,7 @@ impl<'p, 's> Checker<'p, 's> {
         let variance_reads = self.in_progress_variance_reads;
         let scope = self.begin_scope();
         let cuts = self.comparisons_of_deeply_nested_types;
+        let any_returns = self.any_returns_in_resolution;
         r.push_maybe_key(key);
         let save_expanding = r.expanding;
         // A member of a union or a constraint is pushed on one stack only, so an index doesn't give the push order.
@@ -4700,8 +5003,15 @@ impl<'p, 's> Checker<'p, 's> {
                     &mut r.source_identities,
                 )
             {
-                r.expanding |= REC_SOURCE;
+                let is_among_aliases =
+                    self.is_among_declared_aliases(&r.source_stack, &r.not_pushed, r.first_scope);
+                r.expanding |= match is_among_aliases {
+                    true => REC_SOURCE << REC_AMONG_ALIASES,
+                    false => REC_SOURCE,
+                };
             }
+        } else {
+            r.not_pushed.push((source, push + 1));
         }
         if recursion & REC_TARGET != 0 {
             r.target_stack.push((target, push));
@@ -4713,11 +5023,20 @@ impl<'p, 's> Checker<'p, 's> {
                     &mut r.target_identities,
                 )
             {
-                r.expanding |= REC_TARGET;
+                let is_among_aliases =
+                    self.is_among_declared_aliases(&r.target_stack, &r.not_pushed, r.first_scope);
+                r.expanding |= match is_among_aliases {
+                    true => REC_TARGET << REC_AMONG_ALIASES,
+                    false => REC_TARGET,
+                };
             }
+        } else {
+            r.not_pushed.push((target, push));
         }
         let save_reliability = std::mem::replace(&mut self.reliability, 0);
-        let result = if r.expanding == REC_BOTH {
+        let result = if r.expanding & REC_BOTH != 0
+            && (r.expanding | r.expanding >> REC_AMONG_ALIASES) & REC_BOTH == REC_BOTH
+        {
             self.comparisons_of_deeply_nested_types += 1;
             self.task.hold_back();
             Ternary::MAYBE
@@ -4732,21 +5051,30 @@ impl<'p, 's> Checker<'p, 's> {
         {
             self.task.hold_back();
         }
+        let has_any_for_return =
+            self.any_returns_in_resolution != any_returns && self.lowest_taint == self.frames.len();
         let stored = self.end_scope(scope).ok();
         let replaces = self.in_progress_variance_reads != variance_reads;
         let propagating = self.reliability;
+        if has_any_for_return && !r.is_for_query && !r.overflow {
+            self.keep_any_return_comparison(key, result, propagating);
+        }
         self.reliability |= save_reliability;
         if recursion & REC_SOURCE != 0 {
             r.source_stack.pop();
             if r.source_identities.len() > r.source_stack.len() {
                 r.source_identities.truncate(r.source_stack.len());
             }
+        } else {
+            r.not_pushed.pop();
         }
         if recursion & REC_TARGET != 0 {
             r.target_stack.pop();
             if r.target_identities.len() > r.target_stack.len() {
                 r.target_identities.truncate(r.target_stack.len());
             }
+        } else {
+            r.not_pushed.pop();
         }
         r.expanding = save_expanding;
         if result.holds() {
@@ -4768,6 +5096,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.stores_relations_per_task = outer_per_task;
             }
         } else {
+            self.note_failed_comparison(r, sd, td);
             // A result that's false under assumptions is false without them, and so is one that an overflow cut
             // off. That doesn't hold if the native stack ran low, which isn't an overflow in typescript-go.
             let is_cut_short = r.overflow && (r.is_for_query || r.relation_count > 0);
@@ -4783,8 +5112,8 @@ impl<'p, 's> Checker<'p, 's> {
                 && !is_cut_short
                 && cached.is_none()
             {
-                // A variance measurement that restarted during this comparison may have compared the same generic key
-                // and stored its own result. As in typescript-go, this one replaces it (see `note_variance_cycle`).
+                // A variance measurement during this comparison may have compared the same generic key and stored its own
+                // result. As in typescript-go, this one replaces it (see `note_variance_cycle`).
                 // Otherwise the first result stays. That matches typescript-go's output where a comparison re-enters
                 // itself through the type of a variable whose initializer is being checked.
                 match replaces {
@@ -4839,6 +5168,34 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// `getNonCircularReturnTypeOfSignature`, for the comparisons of `r`.
+    fn return_type_to_compare(&mut self, r: &mut Relater, sig: SigId) -> TypeId {
+        if let Some(cached_type) = self.cached_return_type(sig) {
+            return cached_type;
+        }
+        let waiting = std::mem::take(&mut r.maybe_keys);
+        self.comparisons_waiting_for_returns.push(waiting);
+        let ty = self.non_circular_return_type_of_signature(sig);
+        r.maybe_keys = (self.comparisons_waiting_for_returns.pop()).unwrap_or_default();
+        ty
+    }
+
+    /// `relation.set(key, entry)` for a comparison that read `any` for a return type another comparison waits for. Nothing
+    /// replaces the entry, unless that one compares the same types. It's only valid for the task, which began there.
+    #[cold]
+    #[inline(never)]
+    fn keep_any_return_comparison(&mut self, key: Key, result: Ternary, propagating: u8) {
+        let entry = match result {
+            Ternary::TRUE => SUCCEEDED,
+            _ if result.holds() => return,
+            _ => FAILED,
+        };
+        if !(self.comparisons_waiting_for_returns.iter()).any(|keys| keys.contains(&key)) {
+            let entries = &mut self.relations_of_this_task;
+            entries.entry(key).or_insert(entry | propagating);
+        }
+    }
+
     /// `relation.set(key, entry)` for a key that has no entry.
     fn insert_relation(&mut self, key: Key, entry: u8, stored: Stored) {
         self.relation_sizes[usize::from(key.2 & 0xf)] += 1;
@@ -4846,6 +5203,12 @@ impl<'p, 's> Checker<'p, 's> {
             self.relations_of_this_task.entry(key).or_insert(entry);
             return;
         }
+        // A task that finds a comparison of marker types doesn't measure the variances that it's part of. So they're
+        // published together, by the commit.
+        let stored = match self.in_variance_computation {
+            true => stored.held_back(),
+            false => stored,
+        };
         self.p.relations.insert(&self.task, key, entry, stored);
     }
 
@@ -5060,6 +5423,54 @@ impl<'p, 's> Checker<'p, 's> {
                         && !self.types().is_built_from(last, t)
                 }
             }
+    }
+
+    /// Remembers what `normalized` has made of the deferred reference `t`, for `is_among_declared_aliases`.
+    #[cold]
+    #[inline(never)]
+    fn note_reference_of_deferred(&mut self, t: TypeId, reference: TypeId) {
+        let deferred = self.types().deferred(t);
+        if !self.answers_lowering && deferred.is_some_and(|it| it.mapper == MapperId::IDENTITY) {
+            self.references_of_declared_aliases
+                .insert(reference, self.scopes_begun);
+        }
+    }
+
+    /// True if the last type on `stack`, which is deeply nested, is so because the comparisons that the `Relater` has
+    /// begun since `first_scope` go from one array or tuple to the next that aliases without type parameters declare.
+    /// There are finitely many of those, so if it's true of both sides, the comparison ends without being cut off. tsgo
+    /// may cut it off, depending on which types earlier comparisons have made, and the answer then depends on which of
+    /// the comparisons below it have been made before. Those can be another task's.
+    ///
+    /// What isn't from such a declaration, as the types of the outermost comparison, is fine if it isn't nested deeply.
+    #[cold]
+    #[inline(never)]
+    fn is_among_declared_aliases(
+        &self,
+        stack: &[(TypeId, u32)],
+        not_pushed: &[(TypeId, u32)],
+        first_scope: u64,
+    ) -> bool {
+        let declared = &self.references_of_declared_aliases;
+        let is_declared = |t| declared.get(&t).is_some_and(|&noted| noted >= first_scope);
+        let is_other_reference = |&&(t, _): &&(TypeId, u32)| {
+            matches!(self.data(t), TypeData::Ref { .. } | TypeData::Tuple { .. }) && !is_declared(t)
+        };
+        let Some((&(t, at), below)) = stack.split_last() else {
+            return false;
+        };
+        // A type literal or a union is nested in itself. A source's number is odd, a target's even.
+        let before = below.iter().rfind(|below| below.0 == t);
+        let is_since = |number| before.is_none_or(|before| number > before.1);
+        let is_nested_by_declared = match self.data(t) {
+            TypeData::Union(_) => true,
+            TypeData::Anon { mapper, .. } => *mapper == MapperId::IDENTITY,
+            _ => false,
+        } && (below.iter().chain(not_pushed))
+            .any(|&(t, number)| number % 2 == at % 2 && is_since(number) && is_declared(t));
+        (is_nested_by_declared || is_declared(t))
+            && !self.answers_lowering
+            && stack.iter().filter(is_other_reference).count() < 3
     }
 
     /// `is_deeply_nested_type` of the last entry of the stack, at depth 3. `identities` has an `OnStack` for
@@ -5743,6 +6154,7 @@ impl<'p, 's> Checker<'p, 's> {
             let variances = self.variances_of(alias);
             // The variances are being measured.
             if variances.is_empty() {
+                self.note_assumed_comparison(r.relation, source, target);
                 return Ternary::UNKNOWN;
             }
             let result = self.relate_variances::<REPORT>(
@@ -6347,6 +6759,7 @@ impl<'p, 's> Checker<'p, 's> {
                 // The variance computation is in progress. So only occurrences that aren't inside
                 // instantiations of the type itself count.
                 if variances.is_empty() {
+                    self.note_assumed_comparison(relation, source, target);
                     return Ternary::UNKNOWN;
                 }
                 let (sa, ta) = (self.type_arguments(source), self.type_arguments(target));
@@ -7110,6 +7523,9 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             source
         };
+        // `getWidenedProperty` creates a symbol if the widened type is another one. Only a subtype relation tells them apart:
+        // of the members of a union with `{}` that leaves `{}`, to which no object literal is a subtype.
+        let distinguishes_widened = !r.relation.is_lenient();
         for tp in &tm.shape().props {
             if !excluded.is_empty() && excluded.contains(&tp.name)
                 || optionals_only && !tp.flags.contains(PropFlags::OPTIONAL)
@@ -7122,7 +7538,11 @@ impl<'p, 's> Checker<'p, 's> {
             else {
                 continue;
             };
-            if self.is_same_property_symbol((sp, source_mapper), (tp, tm.mapper)) {
+            let is_widened_copy =
+                distinguishes_widened && (sp.flags ^ tp.flags).contains(PropFlags::WIDEN);
+            if !is_widened_copy
+                && self.is_same_property_symbol((sp, source_mapper), (tp, tm.mapper))
+            {
                 continue;
             }
             let related = self.property_related_to::<REPORT>(
@@ -7162,7 +7582,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// Same, for two properties that may be copies of a member. A spread copies a member with other modifiers, and the
     /// copy is another symbol.
     pub(super) fn is_same_uninstantiated_member(&mut self, a: &Prop, b: &Prop) -> bool {
-        let differing = (a.flags ^ b.flags).difference(PropFlags::THISLESS);
+        let differing = (a.flags ^ b.flags).difference(PropFlags::OF_INHERITANCE);
         differing.is_empty() && self.have_same_uninstantiated_symbol(a, b)
     }
 
@@ -7181,11 +7601,42 @@ impl<'p, 's> Checker<'p, 's> {
             return true;
         }
         let (own_a, own_b) = (self.mapper_of_prop(a.0), self.mapper_of_prop(b.0));
-        let (a, b) = (self.compose(own_a, a.1), self.compose(own_b, b.1));
+        let mapper_a = self.compose_for_member(a.0, own_a, a.1);
+        let mapper_b = self.compose_for_member(b.0, own_b, b.1);
         // A mapper stores `H.this -> H.this`, which maps nothing.
         let types = &self.types();
         let changed_pairs = |m| types.mapping(m).iter().filter(|pair| pair.0 != pair.1);
-        a == b || changed_pairs(a).eq(changed_pairs(b))
+        mapper_a == mapper_b
+            || changed_pairs(mapper_a).eq(changed_pairs(mapper_b))
+            || self.is_same_inherited_member(a.0, mapper_a, mapper_b)
+    }
+
+    /// True if `a` and `b` map a member of a class in the same way. A class that inherits the member and passes it on adds its own
+    /// `this`, which is the same type as the `this` of the class that declares the member.
+    #[cold]
+    #[inline(never)]
+    fn is_same_inherited_member(&mut self, member: &Prop, a: MapperId, b: MapperId) -> bool {
+        let PropSource::Symbol(sym) = member.source else {
+            return false;
+        };
+        let Some(class) = self.declaring_class_of_symbol(sym) else {
+            return false;
+        };
+        let this = self.intern(TypeData::ThisParam(class));
+        let types = self.types();
+        let this_in = |m| types.map(m, this);
+        let Some(to) = this_in(a) else { return false };
+        if this_in(b) != Some(to) {
+            return false;
+        }
+        let concerns_member = |pair: &&(TypeId, TypeId)| {
+            let is_this_of_subclass = pair.0 != this
+                && pair.1 == to
+                && matches!(self.data(pair.0), TypeData::ThisParam(_));
+            pair.0 != pair.1 && !is_this_of_subclass
+        };
+        let pairs = |m| types.mapping(m).iter().filter(concerns_member);
+        pairs(a).eq(pairs(b))
     }
 
     /// `propertyRelatedTo`. `of` is `source` and `target`, the two types that own the properties.
@@ -7295,10 +7746,12 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    /// Returns the parent of `sym` if it's a class: `s.Parent != nil && s.Parent.Flags&SymbolFlagsClass != 0`.
+    /// Returns the parent of `sym` if it's a class: `s.Parent != nil && s.Parent.Flags&SymbolFlagsClass != 0`. `s.Parent`
+    /// isn't merged: an interface that another file adds to a class is no class.
     pub(super) fn declaring_class_of_symbol(&self, sym: Sym) -> Option<Sym> {
-        let parent = self.files().parent_of_symbol(sym)?;
-        (self.files().flags(parent).contains(SymFlags::CLASS)).then_some(parent)
+        let files = self.files();
+        let parent = files.symbol_parent(sym)?;
+        (files.flags(parent).contains(SymFlags::CLASS)).then(|| files.canonical(parent))
     }
 
     /// `isValidOverrideOf`
@@ -7490,10 +7943,10 @@ impl<'p, 's> Checker<'p, 's> {
                         c.signatures(ty, construct)
                     }
                     [only] => List::One(c.instantiate_sig(*only, m.mapper)),
-                    _ => List::Own(
+                    _ => List::from(
                         sigs.iter()
                             .map(|&s| c.instantiate_sig(s, m.mapper))
-                            .collect(),
+                            .collect::<Vec<_>>(),
                     ),
                 }
             };
@@ -7903,6 +8356,14 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// True if the type of the last of `params` is the error of a cycle for a request after the one that found its type in
+    /// `params`.
+    #[inline(never)]
+    fn is_rest_parameter_circular(&self, params: &[SigParam]) -> bool {
+        (params.last().and_then(|rest| rest.declaration))
+            .is_some_and(|(file, p)| self.is_circular_parameter(file, self.hir(file)[p].pat))
+    }
+
     /// `TupleType.minLength`
     pub(super) fn min_length(flags: &[ElemFlags]) -> usize {
         let is_required = |f: &&ElemFlags| f.intersects(ElemFlags::REQUIRED | ElemFlags::VARIADIC);
@@ -7931,9 +8392,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// `hasEffectiveRestParameter`
     pub(super) fn has_effective_rest_parameter(&self, params: &[SigParam]) -> bool {
         match params.last() {
-            Some(last) if last.rest => self
-                .rest_tuple(params)
-                .is_none_or(|flags| Self::fixed_length(flags) != flags.len()),
+            Some(last) if last.rest => self.rest_tuple(params).is_none_or(|flags| {
+                Self::fixed_length(flags) != flags.len() || self.is_rest_parameter_circular(params)
+            }),
             _ => false,
         }
     }
@@ -7943,17 +8404,63 @@ impl<'p, 's> Checker<'p, 's> {
         self.min_argument_count_for(None, params)
     }
 
+    /// `sig_params` of a signature that's compared. `getParameterCount` and `getMinArgumentCount` resolve the type of a
+    /// rest parameter, so a cycle through it is found here.
+    pub(super) fn sig_params_for_comparison(&mut self, sig: SigId) -> List<'p, SigParam> {
+        let mut params = self.sig_params_early(sig);
+        if matches!(params, List::Own(_)) && params.last().is_some_and(|last| last.rest) {
+            let last = params.len() - 1;
+            self.request_compared_parameters(sig, &mut params, last..last + 1);
+        }
+        params
+    }
+
+    /// `getMinArgumentCount` of a signature that's compared. `params` is `sig_params_for_comparison(sig)`. `getTypeAtPosition`
+    /// is called for the last required parameter, and for the one before it if that accepts `void`, and so on. So a cycle
+    /// through the type of one of them is found here.
+    pub(super) fn min_argument_count_for_comparison(
+        &mut self,
+        sig: SigId,
+        params: &mut List<'p, SigParam>,
+    ) -> usize {
+        if let Some(known) = self.known_min_argument_count(sig) {
+            return known;
+        }
+        let mut least = self.min_argument_count_for(Some(sig), params);
+        if matches!(params, List::Own(_)) {
+            let mut required = Self::min_args(params);
+            while required > 0 && least <= required {
+                self.request_compared_parameters(sig, params, required - 1..required);
+                least = self.min_argument_count(params);
+                if least == required {
+                    break;
+                }
+                required -= 1;
+            }
+        }
+        least
+    }
+
     /// `getMinArgumentCount`. If `sig` is given, `params` is its list from `sig_params_with_first`.
     pub(super) fn min_argument_count_for(
         &mut self,
         sig: Option<SigId>,
         params: &[SigParam],
     ) -> usize {
+        if let Some(known) = sig.and_then(|sig| self.known_min_argument_count(sig)) {
+            return known;
+        }
         let mut count = None;
+        let mut is_requested = false;
         if let Some(rest) = params.last().filter(|p| p.rest) {
             self.get_type_of_parameter(rest);
         }
-        if let Some(flags) = self.rest_tuple(params) {
+        let mut rest_tuple = self.rest_tuple(params);
+        if rest_tuple.is_some() && self.is_rest_parameter_circular(params) {
+            rest_tuple = None;
+            is_requested = true;
+        }
+        if let Some(flags) = rest_tuple {
             let required = flags
                 .iter()
                 .position(|f| !f.contains(ElemFlags::REQUIRED))
@@ -7963,19 +8470,43 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         let mut count = count.unwrap_or_else(|| Self::min_args(params));
+        let is_open = |param: &&SigParam| param.ty == TypeId::UNRESOLVED && !param.rest;
         // Trailing parameters that accept `void` are optional.
         while count > 0 {
-            let ty = match sig {
-                Some(sig) => self.param_type_asked_at(sig, params, count - 1),
-                None => self.param_type_at(params, count - 1),
-            };
+            let mut ty = self.param_type_at(params, count - 1);
+            if ty == Some(TypeId::UNRESOLVED)
+                && let Some(sig) = sig
+                && let Some(param) = params.get(count - 1).filter(is_open)
+            {
+                cold_path();
+                is_requested |=
+                    (param.declaration).is_some_and(|(file, p)| self.hir(file)[p].ty.is_none());
+                ty = self.param_type_asked_at(sig, params, count - 1);
+            }
             let ty = ty.unwrap_or(TypeId::ANY);
             if !self.is_some_type_of_kind(ty, tf::VOID) {
                 break;
             }
             count -= 1;
         }
+        if is_requested
+            && let Some(sig) = sig
+            && let Some(outermost) = self.frames.first()
+        {
+            (self.min_argument_counts).insert(sig, (outermost.serial, count));
+        }
         count
+    }
+
+    /// `signature.resolvedMinArgumentCount`, if a query in progress has assigned it.
+    #[inline]
+    pub(super) fn known_min_argument_count(&self, sig: SigId) -> Option<usize> {
+        if self.min_argument_counts.is_empty() {
+            return None;
+        }
+        let &(serial, count) = self.min_argument_counts.get(&sig)?;
+        let outermost = self.frames.first()?;
+        (outermost.serial == serial).then_some(count)
     }
 
     /// `getEffectiveRestType`
@@ -8058,24 +8589,21 @@ impl<'p, 's> Checker<'p, 's> {
             return Ternary::FALSE;
         }
         let (mut source, mut target) = (source, target);
-        let mut tp = self.sig_params(target);
+        let mut tp = self.sig_params_for_comparison(target);
         let target_count = self.parameter_count(&tp);
-        {
-            let sp = self.sig_params(source);
-            let source_has_more_parameters = !self.has_effective_rest_parameter(&tp)
-                && if check_mode & STRICT_ARITY != 0 {
-                    self.has_effective_rest_parameter(&sp)
-                        || self.parameter_count(&sp) > target_count
-                } else {
-                    self.min_argument_count(&sp) > target_count
-                };
-            if source_has_more_parameters {
-                if REPORT && check_mode & STRICT_ARITY == 0 {
-                    let least = self.min_argument_count(&sp);
-                    self.report_error(r, 2849, &[Arg::Number(least), Arg::Number(target_count)]);
-                }
-                return Ternary::FALSE;
+        let mut sp = self.sig_params_for_comparison(source);
+        let source_has_more_parameters = !self.has_effective_rest_parameter(&tp)
+            && if check_mode & STRICT_ARITY != 0 {
+                self.has_effective_rest_parameter(&sp) || self.parameter_count(&sp) > target_count
+            } else {
+                self.min_argument_count_for_comparison(source, &mut sp) > target_count
+            };
+        if source_has_more_parameters {
+            if REPORT && check_mode & STRICT_ARITY == 0 {
+                let least = self.min_argument_count(&sp);
+                self.report_error(r, 2849, &[Arg::Number(least), Arg::Number(target_count)]);
             }
+            return Ternary::FALSE;
         }
         // `instantiateSignatureEx`: `result.target = sig`
         let mut signature_targets = (
@@ -8092,14 +8620,14 @@ impl<'p, 's> Checker<'p, 's> {
             if canonical != target {
                 signature_targets.1 = Some(Some(target));
                 target = canonical;
-                tp = self.sig_params(target);
+                tp = self.sig_params_early(target);
             }
             signature_targets.0 = Some(Some(source));
             source = self.instantiate_sig_in_context(source, target, true, &mut |c, s, t| {
                 c.compare_types_related::<false>(r, s, t, state) != Ternary::FALSE
             });
+            sp = self.sig_params_early(source);
         }
-        let sp = self.sig_params(source);
         let source_count = self.parameter_count(&sp);
         let (source_rest, target_rest) =
             (self.non_array_rest_type(&sp), self.non_array_rest_type(&tp));
@@ -8151,12 +8679,21 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             None
         };
-        // `tryGetTypeAtPosition`: a cycle through the type of a parameter is found here.
-        let [sp, tp] = [(source, sp), (target, tp)].map(|(sig, params)| match params {
-            List::Own(_) => self.sig_params_compared_up_to(sig, param_count),
-            stored => stored,
-        });
+        let is_open = [&sp, &tp].map(|params| matches!(params, List::Own(_)));
         for i in 0..param_count {
+            // `tryGetTypeAtPosition`: a cycle through the type of a parameter is found here, unless the parameters
+            // before it aren't related.
+            let end = if Some(i) == rest_index {
+                usize::MAX
+            } else {
+                i + 1
+            };
+            if is_open[0] {
+                self.request_compared_parameters(source, &mut sp, i..end);
+            }
+            if is_open[1] {
+                self.request_compared_parameters(target, &mut tp, i..end);
+            }
             let (source_type, target_type) = if Some(i) == rest_index {
                 (
                     Some(self.rest_or_any_type_at_position(&sp, i)),
@@ -8262,11 +8799,11 @@ impl<'p, 's> Checker<'p, 's> {
         if check_mode & IGNORE_RETURN_TYPES != 0 {
             return result;
         }
-        let target_return = self.non_circular_return_type_of_signature(target);
+        let target_return = self.return_type_to_compare(r, target);
         if target_return == TypeId::VOID || target_return == TypeId::ANY {
             return result;
         }
-        let source_return = self.non_circular_return_type_of_signature(source);
+        let source_return = self.return_type_to_compare(r, source);
         if let Some(expected) = self.sig_predicate(target) {
             match self.sig_predicate(source) {
                 Some(actual) => {
@@ -8554,7 +9091,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             // The symbol of an instantiation expression type has no flags.
             TypeData::Synth(ref shape)
-                if !Self::shape_has_symbol(shape) || shape.instantiation_expression.is_some() =>
+                if !Self::shape_has_symbol(shape) || shape.instantiation_expression().is_some() =>
             {
                 return false;
             }
@@ -8876,7 +9413,7 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_deferred(ty) {
             self.base_constraint(ty)
         } else {
-            ty
+            self.base_constraint_or_type(ty)
         }
     }
 

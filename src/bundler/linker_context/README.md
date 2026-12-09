@@ -678,7 +678,6 @@ _Essential Ref methods used throughout_:
 - `ref.is_valid()` - returns `self.tag() != RefTag::Invalid`
 - `ref.source_index()` - returns which file the symbol originated from
 - `ref.inner_index()` - returns the symbol's index within that file
-- `ref.get_symbol(symbol_table)` - retrieves the actual symbol data
 
 _Symbol table organization_:
 

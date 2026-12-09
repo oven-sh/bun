@@ -44,7 +44,7 @@ pub(crate) struct ViWait {
     /// For `Kind::Poll`, the wait is also dropped once this test ends.
     test: Option<RunningEntry>,
     pub(crate) timer: EventLoopTimer,
-    abort_handle: AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
     keep_alive: KeepAlive,
     /// Roots the wrapper until the wait settles or is cancelled.
     root: StrongCell,
@@ -253,10 +253,10 @@ impl ViWait {
             return Ok(());
         }
         self.finish();
-        let Some(promise) = js::promise_get_cached(this_value).and_then(JSValue::as_promise) else {
+        let promise = js::promise_get_cached(this_value).unwrap_or_default();
+        let Some(promise) = promise.as_promise() else {
             return Ok(());
         };
-        let promise = JSPromise::opaque_mut(promise);
         match outcome {
             Ok(value) => promise.resolve(global, value),
             Err(error) => promise.reject(global, Ok(error)),

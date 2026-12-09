@@ -21,7 +21,7 @@ const fetchFeatures = [
   "Headers",
   "WebStreams",
   ...secureConnectionFeatures,
-  "Http3",
+  "FetchHttp3",
   "BrotliDecoder",
   "BrotliEncoder",
   "ZstdCompressor",
@@ -95,11 +95,7 @@ export default b.declarations(
   extendAll(["CryptoObject", "CryptoGlobal"], "Crypto"),
   extendAll(["CryptoGlobal", "CryptoObject"], "crypto"),
 
-  extendAll(
-    ["StructuredClone", "RegExp"],
-    "structuredClone",
-    ...nativeBindings("NewCppFunction", "StructuredClone.cpp", "jsFunctionStructuredCloneAdvanced"),
-  ),
+  extendAll(["StructuredClone", "RegExp"], "structuredClone"),
 
   extendAll(["TextDecoder", "LegacyEncodings"], "TextDecoder"),
   extendAll(["TextDecoderStream", "LegacyEncodings", "WebStreams"], "TextDecoderStream"),
@@ -124,12 +120,12 @@ export default b.declarations(
   extendAll(["WebStreams", "Bodies", "FileSink"], "ReadableStream"),
   extendAll(["WebStreams", "Bodies"], "Bun.readableStreamToBlob"),
   extendAll(["WebStreams", ...abortSignalFeatures], "WritableStream", "WritableStreamDefaultController"),
+  extendAll(["S3Client", "WebStreams"], "%NetworkSink%"),
   extendAll(
     ["WebStreams"],
     "%BlobInternalReadableStreamSource%",
     "%BytesInternalReadableStreamSource%",
     "%FileInternalReadableStreamSource%",
-    "%NetworkSink%",
     "%ReadableSinkController%",
     "Bun.ArrayBufferSink",
     "Bun.readableStreamToArray",
@@ -200,7 +196,11 @@ export default b.declarations(
     ["InternalForTesting", "HttpClient"],
     ...nativeBindings("Bindgen", "headers_jsc.bind.ts", "h2LiveCounts"),
     ...nativeBindings("Bindgen", "headers_jsc.bind.ts", "h3LiveCounts"),
-    ...nativeBindings("Bindgen", "proxy_testing.bind.ts", "noProxyMatches", "parseURL", "proxyFor"),
+    ...nativeBindings("Bindgen", "proxy_testing.bind.ts", "noProxyMatches", "parseURL", "proxyFor", "tunnelLiveCount"),
+  ),
+  extendAll(
+    ["InternalForTesting", "StructuredClone", "RegExp"],
+    ...nativeBindings("NewCppFunction", "StructuredClone.cpp", "jsFunctionStructuredCloneAdvanced"),
   ),
   extendAll(["InternalForTesting", "WebStreams"], ...nativeBindings("Bindgen", "ByteStream.bind.ts", "cancelOnDrain")),
 );

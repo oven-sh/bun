@@ -32,6 +32,7 @@ use crate::resolve::{
 use crate::util::SharedSort;
 use bstr::ByteSlice;
 use bun_core::strings;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -1516,8 +1517,14 @@ impl<'p, 's> Checker<'p, 's> {
         at: Enclosing,
         should_compute_alias_to_make_visible: bool,
     ) -> Access {
+        // With `SymbolFlagsExportValue`, an exported declaration is found as its local symbol. That has only the
+        // declarations of this file, also if the export merges with an alias.
+        let flags = match meaning {
+            Meaning::ValueOfName => SymFlags::VALUE | SymFlags::EXPORT_VALUE,
+            _ => meaning.flags(),
+        };
         let found = self
-            .resolve(at.file, at.scope, first, meaning.flags(), false)
+            .resolve(at.file, at.scope, first, flags, false)
             .unwrap_or(None);
         let mut result = Access {
             accessibility: Accessibility::NotResolved,
@@ -1879,6 +1886,10 @@ impl<'p, 's> Checker<'p, 's> {
             candidates.push(vec![symbol]);
         }
         for alias in self.aliases_to_try(table, at, ignores_qualification) {
+            // While a message is printed, `resolveAlias` reports the errors of an alias that isn't checked.
+            if self.serialization_level != 0 {
+                self.note_alias_looked_up(alias);
+            }
             let Some(resolved) = self.resolve_alias_or_unknown(alias) else {
                 continue;
             };
@@ -1897,7 +1908,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if !candidates.is_empty() {
             // The first of the shortest chains.
-            candidates.shared_sort_by(|a, b| self.compare_symbol_chains(a, b));
+            candidates.shared_sort_by_as_go(|a, b| self.compare_symbol_chains(a, b));
             return candidates.swap_remove(0);
         }
         if table == Table::Globals {
@@ -1988,7 +1999,7 @@ impl<'p, 's> Checker<'p, 's> {
                     candidates.push(alias);
                 }
             }
-            candidates.shared_sort_by(|&a, &b| self.compare_symbols_of_chain(a, b));
+            candidates.shared_sort_by_as_go(|&a, &b| self.compare_symbols_of_chain(a, b));
             if let Some(&first) = candidates.first() {
                 return Some(first);
             }
@@ -2218,7 +2229,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             positions.push(position);
         }
-        positions.sort_unstable();
+        positions.sort_numbers();
         positions.dedup();
         let mut modules: Vec<Sym> = (positions.iter())
             .map(|&position| files.file_symbol(files.order[position as usize]))
@@ -2352,7 +2363,7 @@ impl<'p, 's> Checker<'p, 's> {
                     break;
                 }
             }
-            matches.shared_sort_by(|&a, &b| self.compare_symbols_of_chain(a, b));
+            matches.shared_sort_by_as_go(|&a, &b| self.compare_symbols_of_chain(a, b));
         }
         let matches = Rc::new(matches);
         self.emit_resolver_links
@@ -2942,6 +2953,19 @@ impl<'p> SymbolTracker<'p> for SymbolTrackerImpl {
             c.iso_report(isolated_declarations, node);
         }
     }
+
+    fn report_predicate_parameter(
+        &mut self,
+        c: &mut Checker<'p, '_>,
+        file: FileId,
+        node: TypeNodeId,
+    ) {
+        if let Some(isolated_declarations) = &mut self.isolated_declarations
+            && file == self.current_source_file
+        {
+            c.iso_report_predicate_parameter(isolated_declarations, node);
+        }
+    }
 }
 
 // ───────────────────────────── `DeclarationTransformer` ─────────────────────────────
@@ -3077,7 +3101,10 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     }
 
     fn indentation(&self) -> Vec<u8> {
-        b"    ".repeat(self.indent)
+        match self.writes() {
+            true => b"    ".repeat(self.indent),
+            false => Vec::new(),
+        }
     }
 
     fn set_indent(&mut self, indent: usize) {
@@ -3162,9 +3189,13 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         comments_text(text, detached, self.indent)
     }
 
-    /// Puts each statement on its own line.
+    /// Puts each statement on its own line. Empty if only the diagnostics are requested: every level of nested namespaces
+    /// would keep the text of all levels in it.
     fn statements_text(&self, statements: &[Statement]) -> Vec<u8> {
         let mut text = Vec::new();
+        if !self.writes() {
+            return text;
+        }
         for statement in statements {
             text.extend_from_slice(&self.indentation());
             text.extend_from_slice(&statement.comments);
@@ -3609,6 +3640,25 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                     let scope = bound.export_scope[export.idx()];
                     for spec in hir[export].items.iter() {
                         let target = files.resolve_name(self.file(), scope, hir[spec].local, any);
+                        self.mark_linked_aliases(target);
+                    }
+                }
+                // `getExternalModuleMember`. Declarations of other files aren't this file's to emit.
+                StmtKind::ExportNamed(export) => {
+                    for spec in hir[export].items.iter() {
+                        let decl = Decl::ExportSpec(spec);
+                        let target = files
+                            .external_module_member_of(self.file(), decl)
+                            .and_then(|(specifier, mode, name)| {
+                                let module =
+                                    files.module_of_specifier_as(self.file(), specifier, mode)?;
+                                files.resolve_symbol(files.module_export(module, name)?)
+                            })
+                            .map(|target| files.canonical(target))
+                            .filter(|&target| {
+                                let declarations = files.decls_of(target);
+                                declarations.iter().any(|it| it.0 == self.file())
+                            });
                         self.mark_linked_aliases(target);
                     }
                 }
@@ -4911,7 +4961,13 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 [keyword, name, b";"].concat(),
             )
         };
-        if let ExprKind::Ident(name) = hir[e].kind
+        // `IsIdentifier(input.Expression)`: a missing expression is an identifier.
+        let name = match hir[e].kind {
+            ExprKind::Ident(name) => Some(name),
+            ExprKind::Missing => Some(known::empty),
+            _ => None,
+        };
+        if let Some(name) = name
             && !is_parenthesized(self.c.hir(self.file()), e)
             && matches!(parent, Parent::File | Parent::Module(_))
         {
@@ -5005,7 +5061,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     // ───────────────────────────── members and signatures ─────────────────────────────
 
     /// `IsImplementationOfOverload`. `getSignaturesOfSymbol` has one signature for each function declaration, except
-    /// the implementation.
+    /// one with a body that immediately follows another declaration of the function.
     fn is_implementation_of_overload(&mut self, f: FnId) -> bool {
         let (file, files) = (self.file(), self.c.files());
         let (hir, bound) = (self.c.hir(file), self.c.bound(file));
@@ -5020,12 +5076,37 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             FnOwner::Member(m) => self.c.declarations_of_member(file, Decl::Member(m)),
             _ => return false,
         };
-        let is_function_like = |&&(file, decl): &&(FileId, Decl)| match decl {
-            Decl::Fn(_) => true,
-            Decl::Member(m) => self.c.hir(file)[m].func.is_some(),
-            _ => false,
+        let function_of = |&(file, decl): &(FileId, Decl)| match decl {
+            Decl::Fn(f) => Some((file, f)),
+            Decl::Member(m) => Some((file, self.c.hir(file)[m].func)).filter(|it| it.1.is_some()),
+            _ => None,
         };
-        declarations.iter().filter(is_function_like).count() > 1
+        let functions: SmallVec<[(FileId, FnId); 4]> =
+            declarations.iter().filter_map(function_of).collect();
+        let is_signature = |&i: &usize| {
+            let Some(&(of, previous)) = functions[..i].last() else {
+                return true;
+            };
+            let (next_of, next) = functions[i];
+            if of != next_of {
+                return true;
+            }
+            let owner = |f: FnId| self.c.bound(of).fns[f.idx()].owner;
+            !match (owner(previous), owner(next)) {
+                (FnOwner::Member(previous), FnOwner::Member(next)) => {
+                    self.c.is_implementation_after(of, previous, next)
+                }
+                _ => {
+                    !matches!(self.c.hir(of)[next].body, FnBody::None)
+                        && self.c.is_next_statement(of, previous, next)
+                }
+            }
+        };
+        let mut signatures = (0..functions.len()).filter(is_signature);
+        match (signatures.next(), signatures.next()) {
+            (Some(only), None) => functions[only] != (file, f),
+            (_, second) => second.is_some(),
+        }
     }
 
     /// `GetEffectiveDeclarationFlags(node, ModifierFlagsPrivate) != 0` for a function-like node.
@@ -6585,7 +6666,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         // `comparePathsByRedirect`. In tsgo, names that differ only in case are in no particular order.
         let is_case_sensitive = self.files().is_case_sensitive;
-        paths.shared_sort_by(|a, b| {
+        paths.shared_sort_by_as_go(|a, b| {
             distance(&a.0)
                 .cmp(&distance(&b.0))
                 .then(b.1.cmp(&a.1))
@@ -6597,19 +6678,28 @@ impl<'p, 's> Checker<'p, 's> {
         // The specifier of an import that resolves to one of the paths, by its `ResolvedFileName`.
         let importer = self.files().module(importing);
         let mut existing: Vec<(Atom, ResolutionMode, Vec<u8>)> = Vec::new();
-        for &specifier in &self.bound(importing).specifiers {
-            for used in [
-                importer.default_mode,
-                ResolutionMode::Import,
-                ResolutionMode::Require,
-                ResolutionMode::None,
-            ] {
-                if importer.imports.get(&(specifier, used)) == Some(&target)
-                    && !existing.iter().any(|it| it.0 == specifier && it.1 == used)
-                {
-                    let resolved = self.resolved_file_name_of_import(importing, specifier, used);
-                    existing.push((specifier, used, resolved));
-                }
+        // `importingSourceFile.Imports()`: only the first import that resolves to a path counts, whichever its mode is.
+        let mut uses: Vec<_> = self.hir(importing).specifier_uses.iter().collect();
+        uses.shared_sort_by_key(|it| (it.kind.is_dynamic(), it.pos));
+        let options = &self.files().options;
+        let in_order = uses.into_iter().map(|it| {
+            let mode = crate::program::mode_for_usage_location(options, importer.default_mode, it);
+            (it.spec, mode)
+        });
+        let modes = [
+            importer.default_mode,
+            ResolutionMode::Import,
+            ResolutionMode::Require,
+            ResolutionMode::None,
+        ];
+        let specifiers = self.bound(importing).specifiers.iter();
+        let in_any_mode = specifiers.flat_map(|&it| modes.map(|mode| (it, mode)));
+        for (specifier, used) in in_order.chain(in_any_mode) {
+            if importer.imports.get(&(specifier, used)) == Some(&target)
+                && !existing.iter().any(|it| it.0 == specifier && it.1 == used)
+            {
+                let resolved = self.resolved_file_name_of_import(importing, specifier, used);
+                existing.push((specifier, used, resolved));
             }
         }
         for (path, _) in &paths {
@@ -7060,7 +7150,7 @@ impl<'p, 's> Checker<'p, 's> {
             };
             named.push((parent, name));
         }
-        named.shared_sort_by(|a, b| self.sort_by_best_name(a, b));
+        named.shared_sort_by_as_go(|a, b| self.sort_by_best_name(a, b));
         named.into_iter().map(|parent| parent.0).collect()
     }
 

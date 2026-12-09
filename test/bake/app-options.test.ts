@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 
 // Every option here is declared as `string` or `boolean` in bake.d.ts. A value
@@ -153,6 +153,84 @@ test.concurrent("Bun.serve({ app }) frees the bundler plugin when the server sto
 
   expect(stdout).toEndWith(`{"text":"ok","serving":1,"stopped":0}\n`);
   expect(exitCode).toBe(0);
+});
+
+describe.concurrent("Bun.serve({ app }) with a plugin setup() that is still pending", () => {
+  async function run(body: string) {
+    using dir = tempDir("bake-app-plugin-pending", {
+      "server.ts": `export function render() { return new Response("not loaded by the plugin"); }`,
+      "routes/index.ts": `export default 1;`,
+      // Resolving "./client" makes the dev server watch the directory of server.ts.
+      "client/index.ts": `export {};`,
+      "fixture.ts": `
+        const events = [];
+        const gate = Promise.withResolvers();
+        const first = { name: "first", async setup() { events.push("first"); await gate.promise; } };
+        const second = {
+          name: "second",
+          setup(build) {
+            events.push("second");
+            const contents = 'export function render() { return new Response("plugin"); }';
+            build.onLoad({ filter: /server\\.ts$/ }, () => ({ contents, loader: "ts" }));
+          },
+        };
+        const fsr = { root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts", clientEntryPoint: "./client" };
+        const app = { framework: { fileSystemRouterTypes: [fsr], plugins: [first] }, plugins: [second] };
+        const server = Bun.serve({ port: 0, development: true, app });
+        events.push("returned");
+        let answered = false;
+        const get = () => fetch(server.url).then(res => res.text()).finally(() => (answered = true));
+        const held = async () => { while (!answered && server.pendingRequests === 0) await new Promise(setImmediate); };
+        ${body}
+        await server.stop(true);
+        console.log(events.join());
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "fixture.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { events: stdout.trim().split("\n").at(-1), stderr, exitCode };
+  }
+
+  test("holds requests until it resolves", async () => {
+    const body = `const text = get(); await held(); gate.resolve(); events.push(await text);`;
+    expect(await run(body)).toMatchObject({ events: "first,returned,second,plugin", exitCode: 0 });
+  });
+
+  test("serves a request that comes after it resolved", async () => {
+    const body = `gate.resolve(); await new Promise(setImmediate); events.push(await get());`;
+    expect(await run(body)).toMatchObject({ events: "first,returned,second,plugin", exitCode: 0 });
+  });
+
+  test("does not bundle a file that changes meanwhile without the plugins", async () => {
+    // Nothing says when the dev server has seen the change. It watches on a thread of its own, so let a process run.
+    const body = `
+      await Bun.write("server.ts", await Bun.file("server.ts").text());
+      await Bun.spawn([process.execPath, "-e", ""]).exited;
+      gate.resolve();
+      events.push(await get());
+    `;
+    expect(await run(body)).toMatchObject({ events: "first,returned,second,plugin", exitCode: 0 });
+  });
+
+  test("reports the error if it rejects", async () => {
+    const body = `const text = get().catch(() => {}); await held(); gate.reject(new Error("from setup")); await text; events.push(await get());`;
+    expect(await run(body)).toEqual({
+      events: "first,returned,Plugin Error",
+      stderr: expect.stringContaining("error: from setup"),
+      exitCode: 0,
+    });
+  });
+
+  test("can settle after the server stopped", async () => {
+    const body = `await server.stop(true); Bun.gc(true); gate.resolve(); await new Promise(setImmediate);`;
+    expect(await run(body)).toMatchObject({ events: "first,returned,second", exitCode: 0 });
+  });
 });
 
 test.concurrent("Bun.serve({ app }) skips the directories in fileSystemRouterTypes[].ignoreDirs", async () => {

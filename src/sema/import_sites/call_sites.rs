@@ -34,6 +34,7 @@ use crate::hir::{
 };
 use crate::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_core::strings;
+use bun_sort::SortByNumber;
 
 pub const WORDS_THAT_MOCK_LOOKS_FOR_IN_FACTORY: [&[u8]; 3] =
     [b"importOriginal", b"importActual", b"requireActual"];
@@ -126,7 +127,7 @@ fn has_fixed_callee(
                 | OwnRequire::OfOtherFile(_)
                 | OwnRequire::MadeInOtherFile(_),
             ) => true,
-            Some(OwnRequire::MadeForChoice(_)) => false,
+            Some(OwnRequire::MadeForChoice) => false,
             None => match hir.member_key(callee) {
                 Some((_, MemberKey::Name(name))) if name == known::require => holds_require(),
                 Some((object, _)) => {
@@ -1314,7 +1315,7 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
     path_queries.dedup();
     path_listings.shared_sort_unstable();
     path_listings.dedup();
-    known_load_names.sort_by_key(|it| it.0);
+    known_load_names.sort_by_number(|it| it.0);
     ScannedCalls {
         alternatives: alternatives.found,
         paths_from_own_directory: alternatives.paths_from_own_directory,

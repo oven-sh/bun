@@ -11,6 +11,7 @@ use bun_sema::program::Sym;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 pub(in crate::lower) use self::bindings::{comes_from_elsewhere, is_made_by_its_file};
+pub(crate) use self::written::last_token_position;
 use super::{CheckerTypeId, FileLowering, types};
 use crate::ir::{
     DeclaredType, LayoutKey, Mapped, PositionFlags, Primitives, Type, TypeId, TypeTable,

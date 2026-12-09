@@ -14,6 +14,7 @@ import type { Config } from "../config.ts";
 import type { Dependency, DirectBuild } from "../source.ts";
 
 const MIMALLOC_COMMIT = "5945551d9ea1e3c83dbf5b198b00a3ec51aee395";
+const MIMALLOC_SHA256 = "63d8f21736bb6fb7bd5cd67d1920a196e68513cef81f6a4ef45f75a475e45e09";
 
 /**
  * macOS: src/jsc/bindings/MimallocOverrideDarwin.cpp defines the C allocation
@@ -93,6 +94,7 @@ export const mimalloc: Dependency = {
     kind: "github-archive",
     repo: "oven-sh/mimalloc",
     commit: MIMALLOC_COMMIT,
+    sha256: MIMALLOC_SHA256,
   }),
 
   build: cfg => {
@@ -108,9 +110,7 @@ export const mimalloc: Dependency = {
     //            alloc-override.c emits _expand/_msize/free which duplicate
     //            against libucrt(d) at link time. The C deps that would
     //            otherwise sit on the uCRT heap are pointed at mimalloc one
-    //            by one instead (libuv in bun_runtime::bin_entry's
-    //            use_mimalloc_in_dependencies, BoringSSL via the hooks in
-    //            boringssl.ts).
+    //            by one instead (BoringSSL via the hooks in boringssl.ts).
     const override = cfg.linux && !cfg.asan;
 
     const defines: Record<string, string | number | true> = {

@@ -109,10 +109,8 @@ pub(crate) struct SessionSink {
     pending: Option<OwnedSslSession>,
 }
 
-/// `us_dispatch_new_session` for an HTTP client socket. Runs inside `SSL_read`/`SSL_do_handshake`.
-pub fn on_new_session(socket: &mut bun_uws::us_socket_t, session: &SSL_SESSION) {
-    // SAFETY: `socket` is live for this call.
-    let owner = unsafe { us_socket_session_sink(socket) };
+/// BoringSSL's new-session callback. Runs inside `SSL_read`/`SSL_do_handshake`.
+extern "C" fn on_new_session(owner: *mut c_void, session: &SSL_SESSION) {
     let Some(owner) = NonNull::new(owner.cast::<SessionSink>()) else {
         return;
     };
@@ -145,11 +143,12 @@ extern "C" fn sink_on_free(owner: *mut c_void) {
 
 unsafe extern "C" {
     fn us_socket_set_session_sink(
-        s: *mut bun_uws::us_socket_t,
+        s: &bun_uws::us_socket_t,
         sink: *mut c_void,
+        on_session: extern "C" fn(*mut c_void, &SSL_SESSION),
         on_free: extern "C" fn(*mut c_void),
     );
-    fn us_socket_session_sink(s: *mut bun_uws::us_socket_t) -> *mut c_void;
+    safe fn us_socket_session_sink(s: &bun_uws::us_socket_t) -> *mut c_void;
 }
 
 /// Whether this TLS client should read/write the cache. Lax verification and
@@ -166,9 +165,9 @@ pub(crate) fn eligible(client: &crate::HTTPClient<'_>) -> bool {
 /// Offer any cached session for this key and install an unarmed sink.
 ///
 /// # Safety
-/// `socket` must be live and `ssl` its pre-handshake `SSL`; `ctx` must outlive `ssl`.
+/// `ssl` is the pre-handshake `SSL` of `socket`; `ctx` must outlive `ssl`.
 pub(crate) unsafe fn install(
-    socket: *mut bun_uws::us_socket_t,
+    socket: &bun_uws::us_socket_t,
     ssl: &SSL,
     ctx: *const crate::HttpsContext,
     hostname: &[u8],
@@ -191,23 +190,20 @@ pub(crate) unsafe fn install(
         armed: false,
         pending: None,
     });
-    // SAFETY: `socket` is live; Box ownership moves to uSockets.
+    // SAFETY: Box ownership moves to uSockets.
     unsafe {
         us_socket_set_session_sink(
             socket,
             bun_core::heap::into_raw(sink).cast::<c_void>(),
+            on_new_session,
             sink_on_free,
         );
     }
 }
 
 /// Flush the parked TLS 1.2 session and admit later TLS 1.3 tickets.
-///
-/// # Safety
-/// `socket` must be a live socket on the HTTP thread.
-pub(crate) unsafe fn arm(socket: *mut bun_uws::us_socket_t) {
-    // SAFETY: caller contract.
-    let owner = unsafe { us_socket_session_sink(socket) };
+pub(crate) fn arm(socket: &bun_uws::us_socket_t) {
+    let owner = us_socket_session_sink(socket);
     let Some(mut owner) = NonNull::new(owner.cast::<SessionSink>()) else {
         return;
     };

@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::mem::replace;
@@ -92,6 +93,7 @@ impl Manifests {
             experimental_decorators: false,
             every_file_is_a_module: false,
             reads_jsdoc: false,
+            accepts_legacy_octal: false,
             ignores_pure_comments: false,
         };
         let literal = [b"(", text, b");"].concat();
@@ -481,6 +483,7 @@ fn read_what_file_writes_by(
         experimental_decorators: false,
         every_file_is_a_module: false,
         reads_jsdoc: false,
+        accepts_legacy_octal: true,
         ignores_pure_comments: false,
     };
     let text: &[u8] = arena.alloc_slice_copy(text);
@@ -577,7 +580,7 @@ fn find_last_words_written(text: &[u8], words: &LastWords<'_>) -> Option<WordsWr
             }
         }
     }
-    written.sort_unstable();
+    written.sort_numbers();
     written.dedup();
     Some(WordsWritten {
         numbers: written,
@@ -691,7 +694,7 @@ fn find_importers_outside_run(disk: &CodeOnDisk<'_>, asked: &[Vec<u8>]) -> Vec<O
                 to_parse.append(&mut writers);
             }
         }
-        to_parse.sort_unstable();
+        to_parse.sort_numbers();
         to_parse.retain(|&file| !replace(&mut is_parsed[file as usize], true));
         counts.parsed_later += to_parse.len();
         let parse = |file: u32| -> Option<Written> {
@@ -858,7 +861,7 @@ impl FilesByImports<'_, '_> {
             (0..count).filter(|&index| parsed_source(files, FileId(index as u32)).is_some())
         {
             let mut imported: Vec<FileId> = files.module(FileId(index as u32)).code_edges.to_vec();
-            imported.sort_unstable();
+            imported.sort_numbers();
             imported.dedup();
             for target in imported.into_iter().filter(|it| it.idx() != index) {
                 is_imported[target.idx()] = true;
@@ -875,7 +878,7 @@ impl FilesByImports<'_, '_> {
         while let Some(&file) = found.get(next) {
             next += 1;
             let mut imported: Vec<FileId> = files.module(file).code_edges.to_vec();
-            imported.sort_unstable();
+            imported.sort_numbers();
             imported.dedup();
             for target in imported.into_iter().filter(|&it| it != file) {
                 others[target.idx()] -= 1;

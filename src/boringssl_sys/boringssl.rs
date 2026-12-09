@@ -6,23 +6,8 @@
 //! is replaced wholesale.
 
 use bun_core::CStrRef;
-use core::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void};
+use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
 use core::mem::MaybeUninit;
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Opaque-type helper — pointer-aligned, so that `bun_opaque::opaque_deref` cannot forge a reference
-// ═══════════════════════════════════════════════════════════════════════════
-
-macro_rules! opaque {
-    ($(#[$m:meta])* $name:ident) => {
-        $(#[$m])*
-        #[repr(C)]
-        pub struct $name {
-            _p: core::cell::UnsafeCell<[usize; 0]>,
-            _m: core::marker::PhantomData<(*mut u8, core::marker::PhantomPinned)>,
-        }
-    };
-}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Constants
@@ -88,91 +73,59 @@ impl Drop for OwnedRsaPssParams {
 // Opaque handles
 // ═══════════════════════════════════════════════════════════════════════════
 
-opaque!(
+bun_opaque::opaque_handle! {
     /// `struct engine_st` (`typedef ... ENGINE`).
-    ENGINE
-);
-/// `struct env_md_st` (`typedef ... EVP_MD`). An immutable static that only C hands out, so it is `Sync`.
+    pub struct ENGINE;
+}
+/// `struct env_md_st` (`typedef ... EVP_MD`). `Sync`, because every value is an immutable static returned by C.
 #[repr(C)]
 pub struct EVP_MD {
     _p: [usize; 0],
 }
-opaque!(
-    /// `struct ssl_st` (`typedef ... SSL`). A `&SSL` can change under its holder, so getters that lend take `&mut SSL`.
-    SSL
-);
-opaque!(
+bun_opaque::opaque_handle! {
+    /// `struct evp_cipher_st` (`typedef ... EVP_CIPHER`).
+    pub struct EVP_CIPHER;
+    /// `struct evp_cipher_ctx_st` (`typedef ... EVP_CIPHER_CTX`).
+    pub struct EVP_CIPHER_CTX;
+    /// `struct ssl_st` (`typedef ... SSL`). `&SSL` allows mutation, so getters that return a borrow take `&mut SSL`.
+    pub struct SSL;
     /// `struct ssl_cipher_st` (`typedef ... SSL_CIPHER`).
-    SSL_CIPHER
-);
-opaque!(
+    pub struct SSL_CIPHER;
     /// `struct ssl_ctx_st` (`typedef ... SSL_CTX`).
-    SSL_CTX
-);
-opaque!(
+    pub struct SSL_CTX;
     /// `struct crypto_buffer_pool_st` (`typedef ... CRYPTO_BUFFER_POOL`).
-    CRYPTO_BUFFER_POOL
-);
-opaque!(
+    pub struct CRYPTO_BUFFER_POOL;
     /// `struct crypto_buffer_st` (`typedef ... CRYPTO_BUFFER`).
-    CRYPTO_BUFFER
-);
-opaque!(
+    pub struct CRYPTO_BUFFER;
     /// `struct x509_lazy_cert_set_st` (`typedef ... X509_LAZY_CERT_SET`, oven-sh/boringssl).
-    X509_LAZY_CERT_SET
-);
-opaque!(
+    pub struct X509_LAZY_CERT_SET;
     /// `struct x509_st` (`typedef ... X509`).
-    X509
-);
-opaque!(
+    pub struct X509;
     /// `struct X509_name_st` (`typedef ... X509_NAME`).
-    X509_NAME
-);
-opaque!(
+    pub struct X509_NAME;
     /// `struct X509_name_entry_st` (`typedef ... X509_NAME_ENTRY`).
-    X509_NAME_ENTRY
-);
-opaque!(
+    pub struct X509_NAME_ENTRY;
     /// `struct X509_extension_st` (`typedef ... X509_EXTENSION`).
-    X509_EXTENSION
-);
-opaque!(
+    pub struct X509_EXTENSION;
     /// `struct v3_ext_method` (`typedef ... X509V3_EXT_METHOD`).
-    X509V3_EXT_METHOD
-);
-opaque!(
+    pub struct X509V3_EXT_METHOD;
     /// `struct asn1_object_st` (`typedef ... ASN1_OBJECT`).
-    ASN1_OBJECT
-);
-opaque!(
+    pub struct ASN1_OBJECT;
     /// `struct asn1_type_st` (`typedef ... ASN1_TYPE`).
-    ASN1_TYPE
-);
-opaque!(
+    pub struct ASN1_TYPE;
     /// `struct X509_algor_st` (`typedef ... X509_ALGOR`).
-    X509_ALGOR
-);
-opaque!(
+    pub struct X509_ALGOR;
     /// `struct evp_pkey_ctx_st`.
-    EVP_PKEY_CTX
-);
-opaque!(
+    pub struct EVP_PKEY_CTX;
     /// `struct evp_md_pctx_ops` (private vtable).
-    evp_md_pctx_ops
-);
-opaque!(
+    pub struct evp_md_pctx_ops;
     /// `STACK_OF(X509)` — opaque stack handle.
-    struct_stack_st_X509
-);
-opaque!(
+    pub struct struct_stack_st_X509;
     /// `STACK_OF(GENERAL_NAME)` — opaque stack handle.
-    struct_stack_st_GENERAL_NAME
-);
-opaque!(
+    pub struct struct_stack_st_GENERAL_NAME;
     /// `struct crypto_ex_data_st` (`typedef ... CRYPTO_EX_DATA`).
-    CRYPTO_EX_DATA
-);
+    pub struct CRYPTO_EX_DATA;
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // EVP digest context (by-value layout — stored inline by callers)
@@ -200,6 +153,12 @@ pub struct EVP_MD_CTX {
 // SAFETY: `#[repr(C)]` POD — a byte-array union plus three raw pointers.
 // All-zero is exactly the state `EVP_MD_CTX_init` writes (S021).
 unsafe impl bun_core::ffi::Zeroable for EVP_MD_CTX {}
+
+/// The first field of `struct ssl_early_callback_ctx`, valid only inside a `select_certificate_cb`.
+#[repr(C)]
+pub struct SSL_CLIENT_HELLO {
+    pub ssl: *mut SSL,
+}
 
 /// `struct hmac_ctx_st`.
 #[repr(C)]
@@ -313,11 +272,6 @@ impl OwnedSslCtx {
     pub fn as_ptr(&self) -> *mut SSL_CTX {
         self.0.as_ptr()
     }
-
-    /// Transfers the reference back out; the caller must free it.
-    pub fn into_raw(self) -> *mut SSL_CTX {
-        core::mem::ManuallyDrop::new(self).0.as_ptr()
-    }
 }
 
 impl Clone for OwnedSslCtx {
@@ -327,38 +281,12 @@ impl Clone for OwnedSslCtx {
     }
 }
 
-/// An owner of one reference, released on drop. `Option<$name>` is a nullable `$handle *`.
-macro_rules! owned_handle {
-    ($($name:ident($handle:ident) => $free:ident;)+) => {$(
-        #[doc = concat!("Owns one `", stringify!($handle), "` reference.")]
-        #[repr(transparent)]
-        pub struct $name(core::ptr::NonNull<$handle>);
-
-        impl core::ops::Deref for $name {
-            type Target = $handle;
-            fn deref(&self) -> &$handle {
-                // SAFETY: the reference that we own keeps it alive.
-                unsafe { self.0.as_ref() }
-            }
-        }
-
-        impl Drop for $name {
-            fn drop(&mut self) {
-                // SAFETY: we own exactly one reference, released once.
-                unsafe { $free(self.0.as_ptr()) }
-            }
-        }
-    )+};
-}
-
-owned_handle! {
-    OwnedSsl(SSL) => SSL_free;
-    OwnedSslCtx(SSL_CTX) => SSL_CTX_free;
-    OwnedSslSession(SSL_SESSION) => SSL_SESSION_free;
-    OwnedX509(X509) => X509_free;
-    OwnedX509Crl(X509_CRL) => X509_CRL_free;
-    OwnedX509Store(X509_STORE) => X509_STORE_free;
-    OwnedEvpPkey(EVP_PKEY) => EVP_PKEY_free;
+bun_opaque::owned_handle! {
+    pub OwnedSsl(SSL) => SSL_free;
+    pub OwnedSslCtx(SSL_CTX) => SSL_CTX_free;
+    pub OwnedSslSession(SSL_SESSION) => SSL_SESSION_free;
+    pub OwnedX509(X509) => X509_free;
+    pub OwnedX509Store(X509_STORE) => X509_STORE_free;
 }
 
 impl OwnedSsl {
@@ -379,8 +307,12 @@ impl OwnedSslSession {
         unsafe { d2i_SSL_SESSION(core::ptr::null_mut(), &mut der.as_ptr(), len) }
     }
 
-    pub fn as_ptr(&self) -> *mut SSL_SESSION {
-        self.0.as_ptr()
+    /// The session id context of the `SSL` that made the session.
+    pub fn id_context(&self) -> &[u8] {
+        let mut len: c_uint = 0;
+        let bytes = SSL_SESSION_get0_id_context(self, &mut len);
+        // SAFETY: the session owns the `len` bytes behind the pointer, which is never null.
+        unsafe { core::slice::from_raw_parts(bytes, len as usize) }
     }
 }
 
@@ -477,35 +409,7 @@ impl<'a> MemBio<'a> {
     pub fn as_ptr(&self) -> *mut BIO {
         self.0.as_ptr()
     }
-
-    /// The next PEM block that `read` accepts. `None` at the end, or when it does not parse.
-    fn read_pem<T>(&self, read: PemReader<T>) -> Option<core::ptr::NonNull<T>> {
-        use core::ptr::null_mut;
-        // SAFETY: the `BIO` is live; no out-parameter, password callback or password is passed.
-        core::ptr::NonNull::new(unsafe { read(self.as_ptr(), null_mut(), None, null_mut()) })
-    }
-
-    pub fn read_x509(&self) -> Option<OwnedX509> {
-        self.read_pem(PEM_read_bio_X509).map(OwnedX509)
-    }
-
-    /// Also accepts a `TRUSTED CERTIFICATE` block.
-    pub fn read_x509_aux(&self) -> Option<OwnedX509> {
-        self.read_pem(PEM_read_bio_X509_AUX).map(OwnedX509)
-    }
-
-    pub fn read_x509_crl(&self) -> Option<OwnedX509Crl> {
-        self.read_pem(PEM_read_bio_X509_CRL).map(OwnedX509Crl)
-    }
-
-    pub fn read_private_key(&self) -> Option<OwnedEvpPkey> {
-        self.read_pem(PEM_read_bio_PrivateKey).map(OwnedEvpPkey)
-    }
 }
-
-/// A `PEM_read_bio_*` function: it returns a new reference, or null.
-type PemReader<T> =
-    unsafe extern "C" fn(*mut BIO, *mut *mut T, Option<pem_password_cb>, *mut c_void) -> *mut T;
 
 impl Drop for MemBio<'_> {
     fn drop(&mut self) {
@@ -917,7 +821,7 @@ unsafe extern "C" {
         md_out: *mut u8,
         out_size: *mut c_uint,
     ) -> c_int;
-    pub fn EVP_get_digestbyname(name: *const c_char) -> Option<&'static EVP_MD>;
+    pub safe fn EVP_get_digestbyname(name: CStrRef<'_>) -> Option<&'static EVP_MD>;
     pub fn EVP_Digest(
         data: *const c_void,
         len: usize,
@@ -1018,6 +922,7 @@ pub const SSL_ERROR_WANT_READ: c_int = 2;
 pub const SSL_ERROR_WANT_WRITE: c_int = 3;
 pub const SSL_ERROR_SYSCALL: c_int = 5;
 pub const SSL_ERROR_ZERO_RETURN: c_int = 6;
+pub const SSL_ERROR_PENDING_CERTIFICATE: c_int = 12;
 pub const SSL_ERROR_WANT_RENEGOTIATE: c_int = 19;
 
 pub const SSL_VERIFY_NONE: c_int = 0x00;
@@ -1031,11 +936,12 @@ pub const SSL_TLSEXT_ERR_ALERT_FATAL: c_int = 2;
 pub const SSL_TLSEXT_ERR_NOACK: c_int = 3;
 
 pub const OPENSSL_NPN_NEGOTIATED: c_int = 1;
+/// `enum ssl_select_cert_result_t::ssl_select_cert_success`.
+pub const ssl_select_cert_success: c_int = 1;
 
 /// `enum ssl_renegotiate_mode_t` — passed to `SSL_set_renegotiate_mode`.
 pub(crate) type ssl_renegotiate_mode_t = c_uint;
 pub const ssl_renegotiate_never: ssl_renegotiate_mode_t = 0;
-pub const ssl_renegotiate_explicit: ssl_renegotiate_mode_t = 4;
 
 /// `SSL_OP_LEGACY_SERVER_CONNECT` — BoringSSL defines this as 0 (no-op flag);
 /// kept so callers can mirror the OpenSSL clear/set dance verbatim.
@@ -1058,10 +964,10 @@ pub(crate) type ossl_ssize_t = isize;
 pub struct BIO_METHOD {
     _p: [usize; 0],
 }
-opaque!(
+bun_opaque::opaque_handle! {
     /// `struct bio_st` (`typedef ... BIO`).
-    BIO
-);
+    pub struct BIO;
+}
 
 /// `#define BIO_CTRL_FLUSH 11`
 pub const BIO_CTRL_FLUSH: c_int = 11;
@@ -1072,26 +978,14 @@ pub const BIO_TYPE_SOURCE_SINK: c_int = 0x0400;
 // Additional opaque handles
 // ═══════════════════════════════════════════════════════════════════════════
 
-opaque!(
-    /// `struct ssl_method_st` (`typedef ... SSL_METHOD`).
-    SSL_METHOD
-);
-opaque!(
+bun_opaque::opaque_handle! {
     /// `struct x509_store_st` (`typedef ... X509_STORE`).
-    X509_STORE
-);
-opaque!(
+    pub struct X509_STORE;
     /// `struct x509_store_ctx_st` (`typedef ... X509_STORE_CTX`).
-    X509_STORE_CTX
-);
-opaque!(
-    /// `struct X509_crl_st` (`typedef ... X509_CRL`).
-    X509_CRL
-);
-opaque!(
+    pub struct X509_STORE_CTX;
     /// `struct rsa_st` (`typedef ... RSA`).
-    RSA
-);
+    pub struct RSA;
+}
 
 /// `int (*SSL_verify_cb)(int preverify_ok, X509_STORE_CTX *ctx)` — verify
 /// callback type for `SSL_set_verify` / `SSL_CTX_set_verify`.
@@ -1106,7 +1000,6 @@ pub type pem_password_cb = unsafe extern "C" fn(*mut c_char, c_int, c_int, *mut 
 
 unsafe extern "C" {
     // ── SSL_CTX ──────────────────────────────────────────────────────────
-    pub fn SSL_CTX_new(method: *const SSL_METHOD) -> Option<OwnedSslCtx>;
     fn SSL_CTX_free(ctx: *mut SSL_CTX);
     pub safe fn SSL_CTX_get_verify_mode(ctx: &SSL_CTX) -> c_int;
     /// Refuses a `sid_ctx_len` over 32 before it reads.
@@ -1114,6 +1007,13 @@ unsafe extern "C" {
         ctx: &SSL_CTX,
         sid_ctx: *const u8,
         sid_ctx_len: usize,
+    ) -> c_int;
+    pub fn SSL_CTX_get_tlsext_ticket_keys(ctx: *mut SSL_CTX, out: *mut c_void, len: usize)
+    -> c_int;
+    pub fn SSL_CTX_set_tlsext_ticket_keys(
+        ctx: *mut SSL_CTX,
+        r#in: *const c_void,
+        len: usize,
     ) -> c_int;
     pub fn SSL_CTX_set_ex_data(ctx: *mut SSL_CTX, idx: c_int, data: *mut c_void) -> c_int;
     pub fn SSL_CTX_set0_buffer_pool(ctx: *mut SSL_CTX, pool: *mut CRYPTO_BUFFER_POOL);
@@ -1125,10 +1025,7 @@ unsafe extern "C" {
     pub fn CRYPTO_BUFFER_POOL_new() -> *mut CRYPTO_BUFFER_POOL;
 
     // ── SSL ──────────────────────────────────────────────────────────────
-    pub safe fn SSL_new(ctx: &SSL_CTX) -> Option<OwnedSsl>;
     fn SSL_free(ssl: *mut SSL);
-    pub fn SSL_set_connect_state(ssl: *mut SSL);
-    pub fn SSL_set_accept_state(ssl: *mut SSL);
     pub fn SSL_set_bio(ssl: *mut SSL, rbio: *mut BIO, wbio: *mut BIO);
     /// SAFETY: not from inside another call on `ssl`, nor while it has lent anything.
     pub fn SSL_do_handshake(ssl: &SSL) -> c_int;
@@ -1139,31 +1036,20 @@ unsafe extern "C" {
     pub safe fn SSL_get_error(ssl: &SSL, ret_code: c_int) -> c_int;
     pub safe fn SSL_get_shutdown(ssl: &SSL) -> c_int;
     pub safe fn SSL_is_init_finished(ssl: &SSL) -> c_int;
-    pub safe fn SSL_set_verify(ssl: &SSL, mode: c_int, callback: SSL_verify_cb);
     pub fn SSL_set_session_id_context(
         ssl: *mut SSL,
         sid_ctx: *const u8,
         sid_ctx_len: usize,
     ) -> c_int;
-    pub fn SSL_set0_verify_cert_store(ssl: *mut SSL, store: *mut X509_STORE) -> c_int;
     pub safe fn SSL_set_renegotiate_mode(ssl: &SSL, mode: ssl_renegotiate_mode_t);
     pub safe fn SSL_renegotiate(ssl: &SSL) -> c_int;
     safe fn SSL_get_servername(ssl: &mut SSL, ty: c_int) -> Option<CStrRef<'_>>;
-    pub fn SSL_CTX_set_default_verify_paths(ctx: *mut SSL_CTX) -> c_int;
     pub fn SSL_CTX_set_alpn_protos(
         ctx: *mut SSL_CTX,
         protos: *const u8,
         protos_len: usize,
     ) -> c_int;
     pub safe fn SSL_CTX_get_cert_store(ctx: &SSL_CTX) -> Option<&X509_STORE>;
-    pub safe fn SSL_CTX_add1_chain_cert(ctx: &SSL_CTX, x509: &X509) -> c_int;
-    pub fn SSL_CTX_clear_chain_certs(ctx: *mut SSL_CTX) -> c_int;
-    fn PEM_read_bio_X509_AUX(
-        bp: *mut BIO,
-        x: *mut *mut X509,
-        cb: Option<pem_password_cb>,
-        u: *mut c_void,
-    ) -> *mut X509;
     fn OPENSSL_free(ptr: *mut c_void);
     pub fn SSL_CTX_get0_param(ctx: *mut SSL_CTX) -> *mut c_void;
     pub safe fn SSL_get_group_id(ssl: &SSL) -> u16;
@@ -1175,14 +1061,17 @@ unsafe extern "C" {
         name: *const c_char,
         namelen: usize,
     ) -> c_int;
+    pub fn X509_VERIFY_PARAM_set1_ip(param: *mut c_void, ip: *const u8, iplen: usize) -> c_int;
     pub fn SSL_CTX_set_keylog_callback(
         ctx: *mut SSL_CTX,
-        cb: Option<unsafe extern "C" fn(ssl: *const SSL, line: *const c_char)>,
+        cb: Option<unsafe extern "C" fn(ssl: *const SSL, line: CStrRef<'_>)>,
+    );
+    pub fn SSL_CTX_set_select_certificate_cb(
+        ctx: *mut SSL_CTX,
+        cb: Option<unsafe extern "C" fn(client_hello: *const SSL_CLIENT_HELLO) -> c_int>,
     );
     pub fn SSL_CTX_set_early_data_enabled(ctx: *mut SSL_CTX, enabled: c_int);
     pub fn SSL_get_SSL_CTX(ssl: *const SSL) -> *mut SSL_CTX;
-    pub safe fn SSL_get_ex_data(ssl: &SSL, idx: c_int) -> *mut c_void;
-    pub fn SSL_set_ex_data(ssl: *mut SSL, idx: c_int, data: *mut c_void) -> c_int;
     pub safe fn SSL_set_tlsext_host_name(ssl: &SSL, name: CStrRef<'_>) -> c_int;
     fn SSL_set_alpn_protos(ssl: &SSL, protos: *const u8, protos_len: usize) -> c_int;
     safe fn SSL_get0_alpn_selected(ssl: &SSL, out_data: &mut *const u8, out_len: &mut c_uint);
@@ -1314,6 +1203,28 @@ unsafe extern "C" {
         out_key: *mut u8,
     ) -> c_int;
 
+    // ── AES ──────────────────────────────────────────────────────────────
+    pub(crate) safe fn EVP_aes_128_ecb() -> *const EVP_CIPHER;
+    pub(crate) safe fn EVP_aes_192_ecb() -> *const EVP_CIPHER;
+    pub(crate) safe fn EVP_aes_256_ecb() -> *const EVP_CIPHER;
+    pub(crate) safe fn EVP_CIPHER_CTX_new() -> *mut EVP_CIPHER_CTX;
+    pub(crate) fn EVP_CIPHER_CTX_free(ctx: *mut EVP_CIPHER_CTX);
+    pub(crate) fn EVP_EncryptInit_ex(
+        ctx: *mut EVP_CIPHER_CTX,
+        cipher: *const EVP_CIPHER,
+        engine: *mut ENGINE,
+        key: *const u8,
+        iv: *const u8,
+    ) -> c_int;
+    pub(crate) fn EVP_EncryptUpdate_ex(
+        ctx: *mut EVP_CIPHER_CTX,
+        out: *mut u8,
+        out_len: &mut usize,
+        max_out_len: usize,
+        input: *const u8,
+        input_len: usize,
+    ) -> c_int;
+
     // ── RSA / PEM ────────────────────────────────────────────────────────
     pub fn RSA_free(rsa: *mut RSA);
     pub fn RSA_size(rsa: *const RSA) -> c_uint;
@@ -1336,26 +1247,18 @@ unsafe extern "C" {
 // Extern functions — TLS context/session setup for QUIC (node:quic)
 // ═══════════════════════════════════════════════════════════════════════════
 
-opaque!(
-    /// `struct evp_pkey_st` (`typedef ... EVP_PKEY`).
-    EVP_PKEY
-);
-opaque!(
+bun_opaque::opaque_handle! {
     /// `struct ssl_session_st` (`typedef ... SSL_SESSION`).
-    SSL_SESSION
-);
+    pub struct SSL_SESSION;
+}
 
 /// `TLS1_3_VERSION` (`openssl/tls1.h`).
 pub const TLS1_3_VERSION: u16 = 0x0304;
 
 unsafe extern "C" {
-    pub safe fn TLS_method() -> *const SSL_METHOD;
-
     pub fn SSL_CTX_set_min_proto_version(ctx: *mut SSL_CTX, version: u16) -> c_int;
     pub fn SSL_CTX_set_max_proto_version(ctx: *mut SSL_CTX, version: u16) -> c_int;
     pub fn SSL_CTX_set_verify(ctx: *mut SSL_CTX, mode: c_int, callback: SSL_verify_cb);
-    pub safe fn SSL_CTX_use_certificate(ctx: &SSL_CTX, x509: &X509) -> c_int;
-    pub safe fn SSL_CTX_use_PrivateKey(ctx: &SSL_CTX, pkey: &EVP_PKEY) -> c_int;
 
     pub safe fn SSL_get_verify_result(ssl: &SSL) -> c_long;
 
@@ -1385,25 +1288,9 @@ unsafe extern "C" {
     pub fn X509_LAZY_CERT_SET_can_index(der: *const u8, len: usize) -> c_int;
     pub safe fn X509_get_default_cert_file() -> CStrRef<'static>;
     pub safe fn X509_get_default_cert_dir() -> CStrRef<'static>;
-    fn PEM_read_bio_X509(
-        bp: *mut BIO,
-        x: *mut *mut X509,
-        cb: Option<pem_password_cb>,
-        u: *mut c_void,
-    ) -> *mut X509;
-    fn PEM_read_bio_PrivateKey(
-        bp: *mut BIO,
-        x: *mut *mut EVP_PKEY,
-        cb: Option<pem_password_cb>,
-        u: *mut c_void,
-    ) -> *mut EVP_PKEY;
-    fn EVP_PKEY_free(pkey: *mut EVP_PKEY);
 
     pub safe fn X509_verify_cert_error_string(err: c_long) -> CStrRef<'static>;
 
-    pub safe fn X509_STORE_add_cert(store: &X509_STORE, x509: &X509) -> c_int;
-    pub safe fn X509_STORE_add_crl(store: &X509_STORE, crl: &X509_CRL) -> c_int;
-    pub fn X509_STORE_set_flags(store: &X509_STORE, flags: c_ulong) -> c_int;
     fn X509_STORE_free(store: *mut X509_STORE);
     safe fn X509_STORE_CTX_new() -> *mut X509_STORE_CTX;
     fn X509_STORE_CTX_init(
@@ -1419,26 +1306,16 @@ unsafe extern "C" {
         ctx: *mut X509_STORE_CTX,
         x: &X509,
     ) -> c_int;
-    pub fn X509_VERIFY_PARAM_set_flags(param: *mut c_void, flags: c_ulong) -> c_int;
-    fn X509_CRL_free(crl: *mut X509_CRL);
-    fn PEM_read_bio_X509_CRL(
-        bp: *mut BIO,
-        x: *mut *mut X509_CRL,
-        cb: Option<pem_password_cb>,
-        u: *mut c_void,
-    ) -> *mut X509_CRL;
 
-    pub safe fn SSL_get_certificate(ssl: &mut SSL) -> Option<&X509>;
     /// `None` when the peer sent no certificate.
     safe fn SSL_get_peer_certificate(ssl: &SSL) -> Option<OwnedX509>;
-    /// Returns a BORROWED reference to the context's leaf certificate, or null.
-    pub fn SSL_CTX_get0_certificate(ctx: *const SSL_CTX) -> *mut X509;
 
     /// `abort()`s once the handshake has begun.
     pub safe fn SSL_set_session(ssl: &SSL, session: &SSL_SESSION) -> c_int;
     fn i2d_SSL_SESSION(session: &SSL_SESSION, outp: &mut *mut u8) -> c_int;
     safe fn SSL_SESSION_up_ref(session: &SSL_SESSION) -> c_int;
     fn SSL_SESSION_free(session: *mut SSL_SESSION);
+    safe fn SSL_SESSION_get0_id_context(session: &SSL_SESSION, out_len: &mut c_uint) -> *const u8;
     fn d2i_SSL_SESSION(
         out: *mut *mut SSL_SESSION,
         inp: &mut *const u8,

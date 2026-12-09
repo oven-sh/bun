@@ -10,7 +10,7 @@ use bun_ast::Loader;
 use bun_sema::atom::{Atom, Interner};
 use bun_sema::check::aot::{ClassDeclaration, FunctionRef, ObjectOrigin, TypeIdentity};
 use bun_sema::hir::FnId;
-use bun_sort_by_number::number_of_pair;
+use bun_sort::number_of_pair;
 use core::cmp::Ordering;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]

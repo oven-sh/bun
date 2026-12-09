@@ -286,6 +286,13 @@ impl TimeoutObject {
         !matches!(self.phase.get(), Phase::Live(_))
     }
 
+    pub(super) fn is_armed_for(value: JSValue, ms: f64) -> bool {
+        value
+            .as_class_ref::<Self>()
+            .is_some_and(|timer| !timer.get_destroyed())
+            && idle_timeout(value) == Some(ms)
+    }
+
     pub(crate) fn to_primitive(&self) -> JsResult<u64> {
         if !self.id_was_read.replace(true) {
             let ids = &timer_all().ids;
@@ -337,6 +344,7 @@ impl TimeoutObject {
             && let Some(idle_start) = value.get_number().filter(|ms| ms.is_finite())
         {
             let ms = (idle_start as i64).saturating_add(i64::from(self.interval.get()));
+            self.event_loop_timer.is_due_when_idle.set(false);
             timer_all().update(self.node(), &Timespec::EPOCH.add_ms(ms.max(0)));
         }
         js::idle_start_set_cached(this_value.to_js(), cx.global(), value);

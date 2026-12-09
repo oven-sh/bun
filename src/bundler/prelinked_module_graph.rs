@@ -8,6 +8,7 @@
 use bun_js_printer::analyze_transpiled_module::{
     FetchParameters, ModuleInfo, ModulePhase, RecordKind, StringID,
 };
+use bun_sort::SortByNumber;
 
 use crate::analyze_transpiled_module::ModuleInfoSlotTableBuilder;
 
@@ -220,10 +221,10 @@ pub(crate) fn build(
     for module in graph.iter_mut() {
         module
             .imports
-            .sort_by_key(|import| (hash(import.local), import.local));
+            .sort_by_number(|import| (hash(import.local), import.local));
         module
             .exports
-            .sort_by_key(|export| (hash(export.name), export.name));
+            .sort_by_number(|export| (hash(export.name), export.name));
     }
 
     Some(serialize(&graph, strings.count(), &hashes))

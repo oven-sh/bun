@@ -3,7 +3,7 @@ use core::ffi::c_int;
 use crate::{JSValue, VM, WrapperGuard};
 use bun_core as bstr;
 
-bun_opaque::opaque_ffi! {
+bun_opaque::opaque_handle! {
     /// Opaque FFI handle for WebCore::DOMURL (C++ side).
     pub struct DOMURL;
 }

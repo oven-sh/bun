@@ -25,6 +25,7 @@ import type { Dependency, DirectBuild } from "../source.ts";
 import { LIBC_ALLOCATION_SYMBOLS, depSourceDir } from "../source.ts";
 
 const BORINGSSL_COMMIT = "fe703e9faa3bfd22b04eb192066856557b7e015c";
+const BORINGSSL_SHA256 = "af0783932c9a65d5ee3c3c2ecaf06cfd6006a5d135046c5dc26e34139e37250b";
 
 export const boringssl: Dependency = {
   name: "boringssl",
@@ -34,7 +35,10 @@ export const boringssl: Dependency = {
     kind: "github-archive",
     repo: "oven-sh/boringssl",
     commit: BORINGSSL_COMMIT,
+    sha256: BORINGSSL_SHA256,
   }),
+
+  patches: ["patches/boringssl/ip-name-constraints.patch", "patches/boringssl/credentials-inherit-sigalgs.patch"],
 
   build: cfg => {
     // win-x64 uses NASM-syntax .asm; everything else (including win-aarch64)
@@ -67,9 +71,8 @@ export const boringssl: Dependency = {
         }),
       },
       cflags: cfg.windows
-        ? ["/std:c++17", "/GR-", "/clang:-fno-strict-aliasing"]
+        ? ["/GR-", "/clang:-fno-strict-aliasing"]
         : [
-            "-std=c++17",
             "-fno-exceptions",
             "-fno-rtti",
             "-fno-strict-aliasing",
@@ -78,6 +81,7 @@ export const boringssl: Dependency = {
             // GNU_STACK note is ELF-only.
             ...(cfg.linux || cfg.freebsd ? ["-Wa,--noexecstack"] : []),
           ],
+      cxxflags: [cfg.windows ? "/std:c++17" : "-std=c++17"],
       // nasm needs -I with a trailing slash and CodeView debug info to
       // match cmake's `-gcv8`. Absolute path quoted — a checkout root
       // with a space (C:\Users\John Doe\bun) would otherwise split argv.
@@ -91,7 +95,7 @@ export const boringssl: Dependency = {
       // With the hooks on, nothing in BoringSSL may allocate from libc any
       // more (mem.cc's fallback is dead code the compiler drops); under ASAN
       // the fallbacks are live and libc is the point.
-      ...(!cfg.asan && { forbidUndefined: { symbols: LIBC_ALLOCATION_SYMBOLS } }),
+      ...(!cfg.asan && { forbidUndefined: LIBC_ALLOCATION_SYMBOLS }),
     };
     return spec;
   },

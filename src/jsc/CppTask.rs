@@ -42,7 +42,7 @@ impl CppTask {
     }
 }
 
-bun_opaque::opaque_ffi! { pub struct EventLoopTaskNoContext; }
+bun_opaque::opaque_handle! { pub struct EventLoopTaskNoContext; }
 
 impl EventLoopTaskNoContext {
     /// Deallocates `this`

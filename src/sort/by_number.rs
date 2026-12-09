@@ -244,26 +244,47 @@ impl<A: NumberKey, B: NumberKey, C: NumberKey> NumberKey for (A, B, C) {
 trait Entry: Copy {
     fn new(number: u128, index: u32) -> Self;
 
-    /// Room for `len` of them, which `sort_and_move` frees.
     fn allocate(len: usize) -> *mut Self;
 
     /// # Safety
-    /// `allocate(len)` has returned `entries`.
-    unsafe fn free(entries: *mut Self, len: usize);
+    /// `allocate(len)` has returned `first`.
+    unsafe fn free(first: *mut Self, len: usize);
 
     /// # Safety
-    /// `first` points to `len` values of `size` bytes, and `entries` to those of each of them. If they are more than `SHORT`,
-    /// then they are in what `allocate` has returned.
-    unsafe fn sort_and_move(
-        entries: *mut Self,
-        len: usize,
-        first: *mut MaybeUninit<u8>,
-        size: usize,
-    );
+    /// `first` points to `entries.len` values of `size` bytes, and the entry of each of them has been written.
+    unsafe fn sort_and_move(entries: Entries<Self>, first: *mut MaybeUninit<u8>, size: usize);
 }
 
 /// So many entries need no memory from the heap.
 const SHORT: usize = 32;
+
+/// Room for entries, which is freed also if a key panics.
+struct Entries<E: Entry> {
+    first: *mut E,
+    len: usize,
+}
+
+impl<E: Entry> Entries<E> {
+    /// `short` has to outlive them.
+    #[inline(always)]
+    fn new(len: usize, short: &mut MaybeUninit<[E; SHORT]>) -> Entries<E> {
+        let first = match len > SHORT {
+            true => E::allocate(len),
+            false => short.as_mut_ptr().cast(),
+        };
+        Entries { first, len }
+    }
+}
+
+impl<E: Entry> Drop for Entries<E> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.len > SHORT {
+            // SAFETY: `new` has allocated them.
+            unsafe { E::free(self.first, self.len) };
+        }
+    }
+}
 
 macro_rules! is_entry {
     ($($entry:ty, |$number:ident, $index:ident| $new:expr;)*) => {$(
@@ -279,29 +300,24 @@ macro_rules! is_entry {
             }
 
             #[inline(never)]
-            unsafe fn free(entries: *mut $entry, len: usize) {
+            unsafe fn free(first: *mut $entry, len: usize) {
                 // SAFETY: the caller's.
-                drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(entries, len)) });
+                drop(unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(first, len)) });
             }
 
             #[inline(never)]
             unsafe fn sort_and_move(
-                entries: *mut $entry,
-                len: usize,
+                entries: Entries<$entry>,
                 first: *mut MaybeUninit<u8>,
                 size: usize,
             ) {
-                assert!(u32::try_from(len).is_ok());
+                assert!(u32::try_from(entries.len).is_ok());
                 // SAFETY: the caller's.
-                let list = unsafe { core::slice::from_raw_parts_mut(entries, len) };
+                let list = unsafe { core::slice::from_raw_parts_mut(entries.first, entries.len) };
                 if !list.is_sorted() {
                     list.sort_unstable();
                     // SAFETY: the caller's, and the list has each index once.
                     unsafe { move_to_places(list, first, size) };
-                }
-                if len > SHORT {
-                    // SAFETY: the caller's.
-                    unsafe { Self::free(entries, len) };
                 }
             }
         }
@@ -321,21 +337,15 @@ fn sort<T, E: Entry>(list: &mut [T], mut number: impl FnMut(&T) -> u128) {
     if len < 2 {
         return;
     }
-    let mut short = MaybeUninit::<[E; SHORT]>::uninit();
-    let entries = match len > SHORT {
-        true => E::allocate(len),
-        false => short.as_mut_ptr().cast::<E>(),
-    };
+    let mut short = MaybeUninit::uninit();
+    let entries = Entries::<E>::new(len, &mut short);
     for (element, index) in list.iter().zip(0..) {
+        let entry = E::new(number(element), index);
         // SAFETY: there is room for `len` of them.
-        unsafe {
-            entries
-                .add(index as usize)
-                .write(E::new(number(element), index))
-        };
+        unsafe { entries.first.add(index as usize).write(entry) };
     }
     // SAFETY: it is the list.
-    unsafe { E::sort_and_move(entries, len, list.as_mut_ptr().cast(), size_of::<T>()) };
+    unsafe { E::sort_and_move(entries, list.as_mut_ptr().cast(), size_of::<T>()) };
 }
 
 /// Where the numbers say everything, nothing has to be moved.
@@ -346,24 +356,17 @@ fn sort_numbers_alone<K: NumberKey>(list: &mut [K], from_number: fn(u128) -> K) 
     if len < 2 {
         return;
     }
-    let mut short = MaybeUninit::<[u64; SHORT]>::uninit();
-    let numbers = match len > SHORT {
-        true => u64::allocate(len),
-        false => short.as_mut_ptr().cast::<u64>(),
-    };
+    let mut short = MaybeUninit::uninit();
+    let numbers = Entries::<u64>::new(len, &mut short);
     for (index, &key) in list.iter().enumerate() {
         // SAFETY: there is room for `len` of them.
-        unsafe { numbers.add(index).write(key.number() as u64) };
+        unsafe { numbers.first.add(index).write(key.number() as u64) };
     }
     // SAFETY: they have been written.
-    sort_u64_list(unsafe { core::slice::from_raw_parts_mut(numbers, len) });
+    sort_u64_list(unsafe { core::slice::from_raw_parts_mut(numbers.first, len) });
     for (index, key) in list.iter_mut().enumerate() {
         // SAFETY: there are `len` of them.
-        *key = from_number(unsafe { numbers.add(index).read() } as u128);
-    }
-    if len > SHORT {
-        // SAFETY: it's what `allocate` has returned.
-        unsafe { u64::free(numbers, len) };
+        *key = from_number(unsafe { numbers.first.add(index).read() } as u128);
     }
 }
 
@@ -453,7 +456,8 @@ mod tests {
         make: impl Fn(u32, u32) -> T,
         number: impl Fn(&T) -> u32,
     ) {
-        for length in [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 64, 1000] {
+        let longest = if cfg!(miri) { 200 } else { 1000 };
+        for length in [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 64, longest] {
             let list: Vec<T> = scrambled(length)
                 .into_iter()
                 .zip(0..)

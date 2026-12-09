@@ -36,6 +36,7 @@
 #include "JSDOMConvert.h"
 #include "wtf/Compiler.h"
 #include "PathInlines.h"
+#include "BunString.h"
 #include "wtf/text/ASCIILiteral.h"
 #include "BunObject+exports.h"
 #include "ErrorCode.h"
@@ -860,8 +861,13 @@ JSC_DEFINE_HOST_FUNCTION(functionPathToFileURL, (JSC::JSGlobalObject * lexicalGl
         RETURN_IF_EXCEPTION(throwScope, {});
         pathString = pathResolveWTFString(lexicalGlobalObject, pathString);
 
-        auto fileURL = WTF::URL::fileURLWithFileSystemPath(pathString);
-        auto object = WebCore::DOMURL::create(fileURL.string(), String());
+        // std::nullopt is a URL that does not fit in a String.
+        auto fileURL = Bun::fileURLFromPath(pathString);
+        if (!fileURL) [[unlikely]] {
+            throwOutOfMemoryError(lexicalGlobalObject, throwScope);
+            return {};
+        }
+        auto object = WebCore::DOMURL::create(fileURL->string(), String());
         jsValue = WebCore::toJSNewlyCreated<IDLInterface<DOMURL>>(*lexicalGlobalObject, globalObject, throwScope, WTF::move(object));
     }
 
@@ -973,6 +979,11 @@ JSC_DEFINE_HOST_FUNCTION(functionFileURLToPath, (JSC::JSGlobalObject * globalObj
 
     /// cannot turn non-`file://` URLs into file paths
     if (!url.protocolIsFile()) [[unlikely]] {
+        // A URL that does not fit in a String.
+        if (url.isTooLong()) {
+            throwOutOfMemoryError(globalObject, scope);
+            return {};
+        }
         Bun::ERR::INVALID_URL_SCHEME(scope, globalObject, "file"_s);
         return {};
     }

@@ -591,12 +591,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                             // Inline import.meta.path (full path)
                             return Some(p.new_expr(e_string_init(p.source.path.text), name_loc));
                         } else if name == b"url" {
-                            // Inline import.meta.url as file:// URL
+                            // Inline import.meta.url as file:// URL. A path whose URL is too
+                            // long for a string has none to inline.
                             let bunstr = bun_core::StringView::from_bytes(p.source.path.text);
-                            let url = p.arena.alloc_slice_copy(
-                                format!("{}", bun_url::file_url_from_string(&bunstr)).as_bytes(),
-                            );
-                            return Some(p.new_expr(e_string_init(url), name_loc));
+                            if let Ok(url) = bun_url::file_url_from_string(&bunstr) {
+                                let url = p.arena.alloc_slice_copy(format!("{url}").as_bytes());
+                                return Some(p.new_expr(e_string_init(url), name_loc));
+                            }
                         }
                     }
 

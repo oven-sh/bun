@@ -675,7 +675,8 @@ impl<'a> UrlProtocolPair<'a> {
         // get rid of -- in theory, the URL layer could allocate once.
         let new_str = strings::concat(parts);
         // Drop handles `defer allocator.free(new_str)`.
-        Parsed::from_utf8(&new_str)
+        // A URL that is too long for a string is no URL.
+        Parsed::from_utf8(&new_str).ok().flatten()
     }
 }
 

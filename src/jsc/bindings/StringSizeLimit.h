@@ -13,7 +13,9 @@ inline bool exceedsStringLimit(size_t length)
     return length > Bun__stringSyntheticAllocationLimit || length > WTF::StringImpl::MaxLength;
 }
 
-// True if WTF::URL can abort on a URL of this length: its parser reserves 8 characters more, and a 16-bit String holds 12 fewer.
+// True if a URL of this length can be too long for a String: a 16-bit String holds 12 characters fewer than an 8-bit one.
+// WTF::URL reports a URL that is too long itself (URL::isTooLong(), and the result of a setter). This is for a length
+// that is known before, and for the limit that a test lowers, which WTF::URL reads only for what its parser writes.
 inline bool exceedsURLLengthLimit(size_t length)
 {
     constexpr size_t margin = 12;

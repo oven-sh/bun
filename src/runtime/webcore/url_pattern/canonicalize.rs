@@ -121,7 +121,10 @@ fn concat_within_limit(
 }
 
 fn dummy_url() -> Parsed {
-    Parsed::from_string(&String::static_("https://w/")).expect("a valid URL")
+    (Parsed::from_string(&String::static_("https://w/"))
+        .ok()
+        .flatten())
+    .expect("a valid URL")
 }
 
 pub(super) fn without_prefix(value: EncodedSlice<'_>, prefix: u8) -> EncodedSlice<'_> {
@@ -199,24 +202,24 @@ impl Encoding {
         match self {
             Self::Protocol => {
                 let url = concat_within_limit(value, EncodedSlice::latin1(b"://w/"))?;
-                let url = Parsed::from_string(&url).ok_or(PatternError::Type(
+                let url = Parsed::from_string(&url)?.ok_or(PatternError::Type(
                     "Invalid input to canonicalize a URL protocol string.",
                 ))?;
                 Ok(Text::PartOf(url, URL::protocol))
             }
             Self::Username => {
                 let mut url = dummy_url();
-                url.set_username(value);
+                url.set_username(value)?;
                 Ok(Text::PartOf(url, URL::encoded_username))
             }
             Self::Password => {
                 let mut url = dummy_url();
-                url.set_password(value);
+                url.set_password(value)?;
                 Ok(Text::PartOf(url, URL::encoded_password))
             }
             Self::Hostname => {
                 let mut url = dummy_url();
-                if !url.set_host(value) {
+                if !url.set_host(value)? {
                     return Err(PatternError::Type(
                         "Invalid input to canonicalize a URL host string.",
                     ));
@@ -244,28 +247,28 @@ impl Encoding {
                 let mut url = dummy_url();
                 if value.starts_with_ascii(b"/") {
                     check_length(value.len)?;
-                    url.set_pathname(value);
+                    url.set_pathname(value)?;
                     return Ok(Text::PartOf(url, URL::pathname));
                 }
                 let prefixed = concat_within_limit(EncodedSlice::latin1(b"/-"), value)?;
-                url.set_pathname(prefixed.to_encoded_slice());
+                url.set_pathname(prefixed.to_encoded_slice())?;
                 Ok(Text::PartOf(url, |url| url.pathname().substring(2)))
             }
             Self::OpaquePathname => {
                 let url = concat_within_limit(EncodedSlice::latin1(b"a:"), value)?;
-                let url = Parsed::from_string(&url).ok_or(PatternError::Type(
+                let url = Parsed::from_string(&url)?.ok_or(PatternError::Type(
                     "Invalid input to canonicalize a URL opaque path string.",
                 ))?;
                 Ok(Text::PartOf(url, URL::pathname))
             }
             Self::Search => {
                 let mut url = dummy_url();
-                url.set_query(value);
+                url.set_query(value)?;
                 Ok(Text::PartOf(url, URL::query))
             }
             Self::Hash => {
                 let mut url = dummy_url();
-                url.set_fragment_identifier(value);
+                url.set_fragment_identifier(value)?;
                 Ok(Text::PartOf(url, URL::fragment_identifier))
             }
         }

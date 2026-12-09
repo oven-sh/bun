@@ -88,61 +88,97 @@ inline DOMURL::DOMURL(URL&& completeURL)
     ASSERT(m_url.isValid());
 }
 
+// Every parse of this file. TooLong is a URL that does not fit in a String: WTF::URL gives a URL that is not valid for
+// it, and isTooLong() tells it from one that does not parse.
+enum class ParseResult : uint8_t {
+    Valid,
+    NotValid,
+    TooLong,
+};
+
+// The URL is for use only if `result` is Valid.
+static ALWAYS_INLINE URL parseURL(ParseResult& result, const String& input, const URL& base = {})
+{
+    URL url { base, input };
+    if (!url.isValid()) [[unlikely]]
+        result = url.isTooLong() ? ParseResult::TooLong : ParseResult::NotValid;
+    else if (!hasValidParsedHost(url, input)) [[unlikely]]
+        result = ParseResult::NotValid;
+    else
+        result = ParseResult::Valid;
+    return url;
+}
+
 // The Exception message carries the input and its extra the raw base string
 // (null if none was given); the JS error's message stays "Invalid URL" and
 // they surface as `error.input` / `error.base` like Node's ERR_INVALID_URL
 // (see createDOMException).
 ExceptionOr<Ref<DOMURL>> DOMURL::create(const String& url)
 {
-    URL completeURL { url };
-    if (!completeURL.isValid() || !hasValidParsedHost(completeURL, url))
-        return Exception { InvalidURLError, url };
-    return adoptRef(*new DOMURL(WTF::move(completeURL)));
+    ParseResult result;
+    URL completeURL = parseURL(result, url);
+    if (result == ParseResult::Valid) [[likely]]
+        return adoptRef(*new DOMURL(WTF::move(completeURL)));
+    if (result == ParseResult::TooLong)
+        return Exception { OutOfMemoryError };
+    return Exception { InvalidURLError, url };
 }
 
 ExceptionOr<Ref<DOMURL>> DOMURL::create(const String& url, const URL& base, const String& baseInput)
 {
     ASSERT(base.isValid() || base.isNull());
-    URL completeURL { base, url };
-    if (!completeURL.isValid() || !hasValidParsedHost(completeURL, url))
-        return Exception { InvalidURLError, url, baseInput };
-    return adoptRef(*new DOMURL(WTF::move(completeURL)));
+    ParseResult result;
+    URL completeURL = parseURL(result, url, base);
+    if (result == ParseResult::Valid) [[likely]]
+        return adoptRef(*new DOMURL(WTF::move(completeURL)));
+    if (result == ParseResult::TooLong)
+        return Exception { OutOfMemoryError };
+    return Exception { InvalidURLError, url, baseInput };
 }
 
-// A null URL means the base did not parse or has an invalid host.
-static URL parseBase(const String& base, DOMURL::BaseURLCache* cache)
+// `baseURL` has the base only for Valid. NotValid is a base that does not parse or has an invalid host.
+static ParseResult parseBase(URL& baseURL, const String& base, DOMURL::BaseURLCache* cache)
 {
-    if (cache && cache->input == base) [[likely]]
-        return cache->url;
-    URL baseURL { base };
-    if (!baseURL.isValid() || !hasValidParsedHost(baseURL, base))
-        return {};
-    if (cache) {
+    if (cache && cache->input == base) [[likely]] {
+        baseURL = cache->url;
+        return ParseResult::Valid;
+    }
+    ParseResult result;
+    baseURL = parseURL(result, base);
+    if (result == ParseResult::Valid && cache) {
         cache->input = base;
         cache->url = baseURL;
     }
-    return baseURL;
+    return result;
 }
 
 ExceptionOr<Ref<DOMURL>> DOMURL::create(const String& url, const String& base, BaseURLCache* cache)
 {
-    URL baseURL = base.isNull() ? URL {} : parseBase(base, cache);
-    if (!base.isNull() && !baseURL.isValid())
-        return Exception { InvalidURLError, url, base };
+    URL baseURL;
+    if (!base.isNull()) {
+        auto result = parseBase(baseURL, base, cache);
+        if (result == ParseResult::TooLong) [[unlikely]]
+            return Exception { OutOfMemoryError };
+        if (result == ParseResult::NotValid) [[unlikely]]
+            return Exception { InvalidURLError, url, base };
+    }
     return create(url, baseURL, base);
 }
 
 DOMURL::~DOMURL() = default;
 
+// A URL that is not valid for one that does not parse, and for one that is too long: URL.canParse() and URL.parse() do
+// not throw.
 static URL parseInternal(const String& url, const String& base, DOMURL::BaseURLCache* cache)
 {
-    URL baseURL = base.isNull() ? URL {} : parseBase(base, cache);
-    if (!base.isNull() && !baseURL.isValid())
+    URL baseURL;
+    if (!base.isNull() && parseBase(baseURL, base, cache) != ParseResult::Valid)
         return {};
-    URL result { baseURL, url };
-    if (result.isValid() && !hasValidParsedHost(result, url))
+    ParseResult result;
+    URL parsed = parseURL(result, url, baseURL);
+    if (result != ParseResult::Valid)
         return {};
-    return result;
+    return parsed;
 }
 
 RefPtr<DOMURL> DOMURL::parse(const String& url, const String& base, BaseURLCache* cache)
@@ -160,8 +196,11 @@ bool DOMURL::canParse(const String& url, const String& base, BaseURLCache* cache
 
 ExceptionOr<void> DOMURL::setHref(const String& url)
 {
-    URL completeURL { URL {}, url };
-    if (!completeURL.isValid() || !hasValidParsedHost(completeURL, url))
+    ParseResult result;
+    URL completeURL = parseURL(result, url);
+    if (result == ParseResult::TooLong) [[unlikely]]
+        return Exception { OutOfMemoryError };
+    if (result == ParseResult::NotValid) [[unlikely]]
         return Exception { InvalidURLError, url };
     m_url = WTF::move(completeURL);
     m_searchParamsDirty = false;
@@ -170,28 +209,27 @@ ExceptionOr<void> DOMURL::setHref(const String& url)
     return {};
 }
 
-// A component setter ignores a value that does not give a valid URL, per the URL spec. This returns a URL that is not valid for it.
-static ALWAYS_INLINE URL parseForSetter(const URL& fullURL)
-{
-    const String& url = fullURL.string();
-    URL completeURL { URL {}, url };
-    if (completeURL.isValid() && !hasValidParsedHost(completeURL, url)) [[unlikely]]
-        completeURL = {};
-    return completeURL;
-}
-
-void DOMURL::setFullURL(const URL& fullURL)
+// A component setter ignores a value that does not give a valid URL, per the URL spec, and throws for a URL that is
+// too long. The parse here can be the only one: WTF takes a fragment away without one.
+ExceptionOr<void> DOMURL::setFullURL(const URL& fullURL)
 {
     ASSERT(!m_searchParamsDirty);
-    URL completeURL = parseForSetter(fullURL);
-    if (completeURL.isValid())
+    ParseResult result;
+    URL completeURL = parseURL(result, fullURL.string());
+    if (result == ParseResult::Valid) [[likely]]
         m_url = WTF::move(completeURL);
+    else if (result == ParseResult::TooLong)
+        return Exception { OutOfMemoryError };
+    return {};
 }
 
 ExceptionOr<void> DOMURL::setFullURLWithNewQuery(const URL& fullURL)
 {
-    URL completeURL = parseForSetter(fullURL);
-    if (!completeURL.isValid())
+    ParseResult result;
+    URL completeURL = parseURL(result, fullURL.string());
+    if (result == ParseResult::TooLong) [[unlikely]]
+        return Exception { OutOfMemoryError };
+    if (result == ParseResult::NotValid)
         return {};
     if (m_searchParams) {
         // The pairs are decoded first, so a setter that throws changes nothing.
@@ -223,7 +261,9 @@ bool DOMURL::flushPendingSearchParamsUpdate() const
         size_t length = m_url.pathEnd() + (query.isEmpty() ? 0 : 1 + static_cast<size_t>(query.length())) + m_url.fragmentIdentifierWithLeadingNumberSign().length();
         if (Bun::exceedsURLLengthLimit(length)) [[unlikely]]
             return false;
-        self->m_url.setQuery(query.isEmpty() ? StringView() : StringView(query));
+        // False is a URL that does not fit in a String: setQuery() leaves the URL as it was.
+        if (!self->m_url.setQuery(query.isEmpty() ? StringView() : StringView(query))) [[unlikely]]
+            return false;
         ASSERT(m_url.isValid());
         ASSERT(m_url.string().length() >= length && m_url.string().length() - length <= 1);
     }

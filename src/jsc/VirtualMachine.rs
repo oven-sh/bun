@@ -55,6 +55,19 @@ pub fn synthetic_allocation_limit() -> usize {
 // `Bun__stringSyntheticAllocationLimit`.
 pub use bun_core::STRING_ALLOCATION_LIMIT;
 
+unsafe extern "C" {
+    safe fn URL__setParserOutputLimitForTesting(limit: usize);
+}
+
+/// The synthetic limit is also the most characters of a string, and the most that the URL parser
+/// writes: WTF keeps that between 256 and the longest string. Returns the limit that it replaces.
+pub(crate) fn set_synthetic_allocation_limit(limit: usize) -> usize {
+    let previous = SYNTHETIC_ALLOCATION_LIMIT.swap(limit, core::sync::atomic::Ordering::Relaxed);
+    STRING_ALLOCATION_LIMIT.store(limit, core::sync::atomic::Ordering::Relaxed);
+    URL__setParserOutputLimitForTesting(limit);
+    previous
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 // Type aliases
 // ──────────────────────────────────────────────────────────────────────────
@@ -3869,9 +3882,7 @@ impl VirtualMachine {
             if let Some(value) = map.get(b"BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT") {
                 match bun_core::fmt::parse_int::<usize>(value, 10).ok() {
                     Some(limit) => {
-                        SYNTHETIC_ALLOCATION_LIMIT
-                            .store(limit, core::sync::atomic::Ordering::Relaxed);
-                        STRING_ALLOCATION_LIMIT.store(limit, core::sync::atomic::Ordering::Relaxed);
+                        set_synthetic_allocation_limit(limit);
                     }
                     None => bun_core::Output::panic(format_args!(
                         "BUN_FEATURE_FLAG_SYNTHETIC_MEMORY_LIMIT must be a positive integer"
@@ -5319,8 +5330,7 @@ impl VirtualMachine {
     /// Put the startup value back so a file's limit stays with that file.
     fn undo_synthetic_allocation_limit(&self) {
         if let Some(limit) = self.test_isolation_state.synthetic_allocation_limit.get() {
-            SYNTHETIC_ALLOCATION_LIMIT.store(limit, core::sync::atomic::Ordering::Relaxed);
-            STRING_ALLOCATION_LIMIT.store(limit, core::sync::atomic::Ordering::Relaxed);
+            set_synthetic_allocation_limit(limit);
         }
     }
 
@@ -7113,8 +7123,12 @@ fn run_on_resolve(
     let key = if !user_namespace.eq_ascii(b"file") {
         bun_core::String::create_format(format_args!("{}:{}", user_namespace, file_path))
     } else if file_path.starts_with_ascii(b"file://") {
-        let path = bun_url::path_from_file_url(&file_path);
-        if path.is_dead() { file_path } else { path }
+        match bun_url::path_from_file_url(&file_path) {
+            Ok(path) => path.unwrap_or(file_path),
+            Err(bun_url::whatwg::TooLong) => {
+                return Ok(Some(Err(global.create_out_of_memory_error())));
+            }
+        }
     } else {
         file_path
     };

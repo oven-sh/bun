@@ -57,7 +57,8 @@ pub mod whatwg {
     // as owning `String`. `URL__deinit` releases the string, so it stays
     // `unsafe fn`. `URL__getHrefFromJS` lives in `bun_jsc::URLJsc`.
     unsafe extern "C" {
-        fn URL__fromString(storage: *mut URL, str: &String, base: Option<&URL>) -> bool;
+        fn URL__fromString(storage: *mut URL, str: &String, base: Option<&URL>) -> u8;
+        fn URL__tryGetHref(input: &String, exclude_fragment: bool, out: *mut String) -> u8;
         safe fn URL__protocol(url: &URL) -> EncodedSlice<'_>;
         safe fn URL__href(url: &URL) -> String;
         safe fn URL__username(url: &URL) -> String;
@@ -71,16 +72,16 @@ pub mod whatwg {
         safe fn URL__query(url: &URL) -> EncodedSlice<'_>;
         safe fn URL__fragmentIdentifier(url: &URL) -> EncodedSlice<'_>;
         safe fn URL__hasOpaquePath(url: &URL) -> bool;
-        safe fn URL__setUsername(url: &mut URL, value: &EncodedSlice<'_>);
-        safe fn URL__setPassword(url: &mut URL, value: &EncodedSlice<'_>);
-        safe fn URL__setHost(url: &mut URL, value: &EncodedSlice<'_>) -> bool;
-        safe fn URL__setPathname(url: &mut URL, value: &EncodedSlice<'_>);
-        safe fn URL__setQuery(url: &mut URL, value: &EncodedSlice<'_>);
-        safe fn URL__setFragmentIdentifier(url: &mut URL, value: &EncodedSlice<'_>);
+        safe fn URL__setUsername(url: &mut URL, value: &EncodedSlice<'_>) -> u8;
+        safe fn URL__setPassword(url: &mut URL, value: &EncodedSlice<'_>) -> u8;
+        safe fn URL__setHost(url: &mut URL, value: &EncodedSlice<'_>) -> u8;
+        safe fn URL__setPathname(url: &mut URL, value: &EncodedSlice<'_>) -> u8;
+        safe fn URL__setQuery(url: &mut URL, value: &EncodedSlice<'_>) -> u8;
+        safe fn URL__setFragmentIdentifier(url: &mut URL, value: &EncodedSlice<'_>) -> u8;
         fn URL__deinit(url: *mut URL);
         safe fn URL__getHref(input: &String, exclude_fragment: bool) -> String;
         safe fn URL__getFileURLString(input: &String) -> String;
-        safe fn URL__pathFromFileURL(input: &String) -> String;
+        fn URL__pathFromFileURL(input: &String, out: *mut String) -> u8;
         safe fn URL__getHrefJoin(
             base: &String,
             relative: &String,
@@ -98,6 +99,22 @@ pub mod whatwg {
     pub fn href_from_string_without_fragment(str: &String) -> String {
         URL__getHref(str, true)
     }
+    /// [`href_from_string`] for a caller that reads [`TooLong`]. `Ok(None)` if the string is no valid URL.
+    pub fn try_href_from_string(str: &String) -> Result<Option<String>, TooLong> {
+        try_href(str, false)
+    }
+    /// [`href_from_string_without_fragment`] for a caller that reads [`TooLong`].
+    pub fn try_href_from_string_without_fragment(str: &String) -> Result<Option<String>, TooLong> {
+        try_href(str, true)
+    }
+    fn try_href(str: &String, exclude_fragment: bool) -> Result<Option<String>, TooLong> {
+        let mut href = MaybeUninit::<String>::uninit();
+        // SAFETY: `href` is storage for one string, which C++ writes exactly when it returns 1.
+        let has_href =
+            outcome(unsafe { URL__tryGetHref(str, exclude_fragment, href.as_mut_ptr()) })?;
+        // SAFETY: see above.
+        Ok(has_href.then(|| unsafe { href.assume_init() }))
+    }
     pub fn join(base: &String, relative: &String) -> String {
         URL__getHrefJoin(base, relative, false)
     }
@@ -105,11 +122,18 @@ pub mod whatwg {
     pub fn join_without_fragment(base: &String, relative: &String) -> String {
         URL__getHrefJoin(base, relative, true)
     }
-    pub fn file_url_from_string(str: &String) -> String {
-        URL__getFileURLString(str)
+    /// The `file:` URL of a path.
+    pub fn file_url_from_string(str: &String) -> Result<String, TooLong> {
+        let url = URL__getFileURLString(str);
+        if url.is_dead() { Err(TooLong) } else { Ok(url) }
     }
-    pub fn path_from_file_url(str: &String) -> String {
-        URL__pathFromFileURL(str)
+    /// The file system path of a `file:` URL. `Ok(None)` if the string is no valid URL.
+    pub fn path_from_file_url(str: &String) -> Result<Option<String>, TooLong> {
+        let mut path = MaybeUninit::<String>::uninit();
+        // SAFETY: `path` is storage for one string, which C++ writes exactly when it returns 1.
+        let has_path = outcome(unsafe { URL__pathFromFileURL(str, path.as_mut_ptr()) })?;
+        // SAFETY: see above.
+        Ok(has_path.then(|| unsafe { path.assume_init() }))
     }
     /// Returns the origin (`scheme://host[:port]`) prefix of `slice` as a borrowed
     /// subslice, or `None` if `slice` does not parse as a valid WHATWG URL.
@@ -189,41 +213,60 @@ pub mod whatwg {
     /// An owned `URL`.
     pub struct Parsed(URL);
 
+    /// `Ok(None)` if the string is no valid URL.
     impl Parsed {
-        pub fn from_string(str: &String) -> Option<Self> {
+        pub fn from_string(str: &String) -> Result<Option<Self>, TooLong> {
             Self::from_string_with_base(str, None)
         }
-        pub fn from_utf8(input: &[u8]) -> Option<Self> {
+        pub fn from_utf8(input: &[u8]) -> Result<Option<Self>, TooLong> {
             Self::from_string(&bun_core::StringView::borrow_utf8(input))
         }
         /// `new URL(str, base)`.
-        pub fn from_string_with_base(str: &String, base: Option<&URL>) -> Option<Self> {
+        pub fn from_string_with_base(
+            str: &String,
+            base: Option<&URL>,
+        ) -> Result<Option<Self>, TooLong> {
             let mut url = URL(MaybeUninit::uninit(), PhantomData);
             // SAFETY: `url` has the size and alignment of a `WTF::URL`, and holds none yet.
-            unsafe { URL__fromString(&raw mut url, str, base) }.then(|| Self(url))
+            Ok(outcome(unsafe { URL__fromString(&raw mut url, str, base) })?.then(|| Self(url)))
         }
     }
 
-    /// A setter takes Latin-1 or UTF-16 and parses the URL again. If that fails, every part is empty.
+    /// The URL does not fit in a string (2^31 - 1 characters). `new URL()` throws a `RangeError` for it. To the
+    /// functions that do not return this, such a URL is a string that is no valid URL.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub struct TooLong;
+
+    /// `URLOutcome` in BunString.cpp: 0 is `Ok(false)`, 1 is `Ok(true)`, 2 is `TooLong`.
+    fn outcome(value: u8) -> Result<bool, TooLong> {
+        match value {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(TooLong),
+        }
+    }
+
+    /// A setter takes Latin-1 or UTF-16 and parses the URL again. If that fails, every part is empty. A setter that
+    /// returns [`TooLong`] leaves the URL as it was.
     impl Parsed {
-        pub fn set_username(&mut self, value: EncodedSlice<'_>) {
-            URL__setUsername(&mut self.0, &value)
+        pub fn set_username(&mut self, value: EncodedSlice<'_>) -> Result<(), TooLong> {
+            outcome(URL__setUsername(&mut self.0, &value)).map(drop)
         }
-        pub fn set_password(&mut self, value: EncodedSlice<'_>) {
-            URL__setPassword(&mut self.0, &value)
+        pub fn set_password(&mut self, value: EncodedSlice<'_>) -> Result<(), TooLong> {
+            outcome(URL__setPassword(&mut self.0, &value)).map(drop)
         }
-        /// False if `value` is no host.
-        pub fn set_host(&mut self, value: EncodedSlice<'_>) -> bool {
-            URL__setHost(&mut self.0, &value)
+        /// `Ok(false)` if `value` is no host.
+        pub fn set_host(&mut self, value: EncodedSlice<'_>) -> Result<bool, TooLong> {
+            outcome(URL__setHost(&mut self.0, &value))
         }
-        pub fn set_pathname(&mut self, value: EncodedSlice<'_>) {
-            URL__setPathname(&mut self.0, &value)
+        pub fn set_pathname(&mut self, value: EncodedSlice<'_>) -> Result<(), TooLong> {
+            outcome(URL__setPathname(&mut self.0, &value)).map(drop)
         }
-        pub fn set_query(&mut self, value: EncodedSlice<'_>) {
-            URL__setQuery(&mut self.0, &value)
+        pub fn set_query(&mut self, value: EncodedSlice<'_>) -> Result<(), TooLong> {
+            outcome(URL__setQuery(&mut self.0, &value)).map(drop)
         }
-        pub fn set_fragment_identifier(&mut self, value: EncodedSlice<'_>) {
-            URL__setFragmentIdentifier(&mut self.0, &value)
+        pub fn set_fragment_identifier(&mut self, value: EncodedSlice<'_>) -> Result<(), TooLong> {
+            outcome(URL__setFragmentIdentifier(&mut self.0, &value)).map(drop)
         }
     }
 
@@ -245,7 +288,8 @@ pub mod whatwg {
 // `bun_url::join(...)` / `bun_url::href_from_string(...)` (install, http, bake, js_parser).
 pub use whatwg::{
     file_url_from_string, href_from_string, href_from_string_without_fragment, join,
-    join_without_fragment, origin_from_slice, path_from_file_url,
+    join_without_fragment, origin_from_slice, path_from_file_url, try_href_from_string,
+    try_href_from_string_without_fragment,
 };
 
 /// Where the authority ends, which is where the search for the `@` of the userinfo stops.
@@ -446,7 +490,8 @@ impl<'a> URL<'a> {
         } else {
             whatwg::Parsed::from_utf8(input)
         };
-        let Some(url) = normalized else {
+        // An endpoint that is no URL, or whose URL is too long for a string, is used as it is written.
+        let Some(url) = normalized.ok().flatten() else {
             return Some(S3Endpoint {
                 host_with_path: Box::from(as_written.host_with_path()),
                 is_http: as_written.is_http(),

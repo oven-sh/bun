@@ -13,7 +13,8 @@
 
 namespace Bun {
 
-// The presence of this class in a JSFunction's sourceOrigin indicates that the function was compiled by Bun's node:vm implementation.
+// The presence of this class in a JSFunction's sourceOrigin indicates that the function was compiled by Bun's node:vm implementation,
+// or by Module.prototype._compile() under a filename that has no file: URL.
 class NodeVMScriptFetcher
     : public JSC::AOT::FetcherOfTextHandedIn {
 public:
@@ -35,6 +36,11 @@ public:
         return JSC::jsUndefined();
     }
     void owner(JSC::VM&, JSC::JSValue value) { m_owner = makeOwnerWeak(value); }
+
+    // The file: URL of the filename of the code does not fit in a String, so the source origin has no URL. The default
+    // loader resolves an import() against that URL, and does not load for code that has none.
+    bool filenameHasNoURL() const { return m_filenameHasNoURL; }
+    void setFilenameHasNoURL() { m_filenameHasNoURL = true; }
 
     bool isUsingDefaultLoader() const { return m_isUsingDefaultLoader; }
     auto temporarilyUseDefaultLoader()
@@ -94,6 +100,7 @@ private:
     // SourceCode chain drops the last RefPtr to this fetcher.
     JSC::Weak<JSC::JSCell> m_owner;
     bool m_isUsingDefaultLoader = false;
+    bool m_filenameHasNoURL = false;
 
     NodeVMScriptFetcher(JSC::VM& vm, JSC::JSValue dynamicImportCallback, JSC::JSValue owner)
 #if ENABLE(AOT)

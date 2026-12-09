@@ -1361,12 +1361,18 @@ extern "C" fn Bun__resolveWithOnResolve(
     if global.bun_vm().is_in_on_resolve.get() {
         return false;
     }
+    // The dead string for a string that is no valid URL.
     let path_of_url = |string: &BunString| {
-        string
-            .starts_with_ascii(b"file://")
-            .then(|| bun_url::path_from_file_url(string))
+        if !string.starts_with_ascii(b"file://") {
+            return Ok(None);
+        }
+        bun_url::path_from_file_url(string).map(|path| Some(path.unwrap_or(BunString::DEAD)))
     };
-    let (specifier_path, source_path) = (path_of_url(specifier), path_of_url(source));
+    let (Ok(specifier_path), Ok(source_path)) = (path_of_url(specifier), path_of_url(source))
+    else {
+        let _ = global.throw_out_of_memory();
+        return true;
+    };
     match VirtualMachine::resolve_with_on_resolve::<true>(
         global,
         specifier_path.as_ref().unwrap_or(specifier),

@@ -5,7 +5,7 @@
 
 namespace Bun {
 
-// The last filename node:vm made into a file: URL origin, and that URL, per VM; see NodeVM::sourceOriginURL().
+// The last filename node:vm made into a file: URL origin, and that URL, per VM; see NodeVM::makeSourceOrigin().
 struct NodeVMSourceOriginCache {
     WTF::String filename;
     WTF::URL url;

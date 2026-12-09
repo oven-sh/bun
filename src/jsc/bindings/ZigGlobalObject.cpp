@@ -4231,6 +4231,9 @@ JSC::Identifier GlobalObject::moduleLoaderResolve(JSGlobalObject* jsGlobalObject
             auto url = WTF::URL(moduleName);
             if (url.isValid() && !url.isEmpty()) {
                 keyString = url.fileSystemPath();
+            } else if (url.isTooLong()) [[unlikely]] {
+                throwOutOfMemoryError(globalObject, scope);
+                return {};
             } else {
                 keyString = moduleName;
             }

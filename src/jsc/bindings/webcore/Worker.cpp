@@ -72,8 +72,15 @@ ExceptionOr<Ref<Worker>> Worker::create(ScriptExecutionContext& context, const S
     String url = urlInit;
     if (url.startsWith("file://"_s)) {
         WTF::URL urlObject { url };
-        if (!urlObject.isValid())
-            return Exception { TypeError, makeString("Invalid file URL: \""_s, urlInit, '"') };
+        if (!urlObject.isValid()) {
+            // isTooLong() is a URL that does not fit in a String. The null string is a message that does not.
+            if (urlObject.isTooLong()) [[unlikely]]
+                return Exception { OutOfMemoryError };
+            auto message = tryMakeString("Invalid file URL: \""_s, urlInit, '"');
+            if (message.isNull()) [[unlikely]]
+                return Exception { OutOfMemoryError };
+            return Exception { TypeError, WTF::move(message) };
+        }
         url = urlObject.fileSystemPath();
     }
 

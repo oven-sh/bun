@@ -78,9 +78,13 @@ private:
     virtual const URL& fullURLIgnoringSearchParams() const = 0;
     // nullptr if the URL does not fit in a String with the query of the searchParams.
     virtual const URL* fullURL() const = 0;
-    virtual void setFullURL(const URL&) = 0;
+    // Throws for a URL that is too long for a String, and ignores one that is not valid.
+    [[nodiscard]] virtual ExceptionOr<void> setFullURL(const URL&) = 0;
     // For the search setter, which alone changes the query. A DOMURL takes the pairs of its searchParams from the new one.
-    virtual ExceptionOr<void> setFullURLWithNewQuery(const URL&) = 0;
+    [[nodiscard]] virtual ExceptionOr<void> setFullURLWithNewQuery(const URL&) = 0;
+    // After a setter of WTF::URL. `fits` is false for a URL that is too long for a String: the setter left its URL as
+    // it was, and this throws.
+    [[nodiscard]] ExceptionOr<void> setFullURLUnlessTooLong(bool fits, const URL&);
 };
 
 } // namespace WebCore

@@ -618,6 +618,7 @@ declare function $ERR_INVALID_ARG_VALUE(name: string, value: any, reason?: strin
 declare function $ERR_INVALID_ARG_VALUE_RangeError(name: string, value: any, reason?: string): RangeError;
 declare function $ERR_UNKNOWN_ENCODING(enc: string): TypeError;
 declare function $ERR_STREAM_DESTROYED(method: string): Error;
+declare function $ERR_STRING_TOO_LONG(message: string): Error;
 declare function $ERR_METHOD_NOT_IMPLEMENTED(method: string): Error;
 declare function $ERR_STREAM_ALREADY_FINISHED(method: string): Error;
 declare function $ERR_MISSING_ARGS(...args: [string, ...string[]]): TypeError;

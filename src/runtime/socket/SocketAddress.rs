@@ -174,7 +174,8 @@ impl SocketAddress {
             str
         };
 
-        let url = bun_jsc::url::Parsed::from_string(&url_str)?;
+        // A URL that is too long for a string is no address.
+        let url = bun_jsc::url::Parsed::from_string(&url_str).ok().flatten()?;
         let host = url.host().to_utf8();
         let port_: u16 = {
             let port32 = url.port();

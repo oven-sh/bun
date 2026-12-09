@@ -45,6 +45,7 @@
 #include <wtf/text/WTFString.h>
 
 #include "BunClientData.h"
+#include "BunString.h"
 #include "BuiltinModuleKeys.h"
 #include "CodeGenerationFromStrings.h"
 #include "JSCommonJSModule.h"
@@ -474,6 +475,7 @@ JSC::JSObject* BunPlugin::Group::find(JSC::JSGlobalObject* globalObject, String&
 }
 
 // fileSystemPath() returns null if a percent escape in the specifier doesn't decode to UTF-8. Retry with every "%" escaped.
+// The null string if the URL of the specifier does not fit in a String.
 static String relativeSpecifierToFileSystemPath(const URL& base, const String& specifier)
 {
     String path = URL(base, specifier).fileSystemPath();
@@ -4579,8 +4581,10 @@ __attribute__((minsize)) static bool resolveModuleMockSpecifier(Zig::GlobalObjec
     JSC::SourceOrigin sourceOrigin = callframe->callerSourceOrigin(vm);
 #if ENABLE(AOT)
     if (vm.hasCompiledCode()) {
-        if (const String& file = globalObject->onLoadPlugins.replayedMockCaller(callframe); !file.isNull())
-            sourceOrigin = JSC::SourceOrigin(URL::fileURLWithFileSystemPath(file));
+        if (const String& file = globalObject->onLoadPlugins.replayedMockCaller(callframe); !file.isNull()) {
+            if (auto fileURL = Bun::fileURLFromPath(file))
+                sourceOrigin = JSC::SourceOrigin(WTF::move(*fileURL));
+        }
     }
 #endif
     if (sourceOrigin.isNull())
@@ -4591,7 +4595,10 @@ __attribute__((minsize)) static bool resolveModuleMockSpecifier(Zig::GlobalObjec
         URL fileURL = URL(url, specifier);
         String path = fileURL.isValid() ? fileURL.fileSystemPath() : String();
         if (path.isNull() || path.contains('\0')) {
-            scope.throwException(globalObject, JSC::createTypeError(globalObject, "Invalid \"file:\" URL"_s));
+            if (fileURL.isTooLong()) [[unlikely]]
+                throwOutOfMemoryError(globalObject, scope);
+            else
+                scope.throwException(globalObject, JSC::createTypeError(globalObject, "Invalid \"file:\" URL"_s));
             return false;
         }
         specifier = path;
@@ -4645,9 +4652,17 @@ __attribute__((minsize)) static bool resolveModuleMockSpecifier(Zig::GlobalObjec
 
     // If module resolution fails, we try to resolve it relative to the current file
     auto relativeURL = URL(url, specifier);
-    if (!relativeURL.isValid())
+    if (!relativeURL.isValid() && !relativeURL.isTooLong())
         return false;
-    specifier = relativeURL.protocolIsFile() ? relativeSpecifierToFileSystemPath(url, specifier) : relativeURL.string();
+    // The null string is a URL that does not fit in a String.
+    String relative;
+    if (relativeURL.isValid())
+        relative = relativeURL.protocolIsFile() ? relativeSpecifierToFileSystemPath(url, specifier) : relativeURL.string();
+    if (relative.isNull()) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return false;
+    }
+    specifier = WTF::move(relative);
     specifierString = jsString(vm, specifier);
     return true;
 }
@@ -6402,9 +6417,15 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     WTF::String written = specifier;
     JSC::JSString* writtenString = specifierString;
     bool exists = false;
-    if (resolveModuleMockSpecifier(globalObject, callframe, specifierString, specifier, exists))
-        globalObject->onLoadPlugins.mustDoExpensiveRelativeLookup = true;
+    bool isFoundByRelativeLookup = resolveModuleMockSpecifier(globalObject, callframe, specifierString, specifier, exists);
     RETURN_IF_EXCEPTION(scope, {});
+    // A module has a source origin: the file: URL of its key, which does not exist if it does not fit in a String.
+    if (!Bun::fileURLFromPath(specifier)) [[unlikely]] {
+        throwOutOfMemoryError(lexicalGlobalObject, scope);
+        return {};
+    }
+    if (isFoundByRelativeLookup)
+        globalObject->onLoadPlugins.mustDoExpensiveRelativeLookup = true;
 
 #if ENABLE(AOT)
     if (auto compiledModule = globalObject->vm().hasCompiledCode() ? JSC::AOT::findVariantToMock(globalObject, specifier, Bun::findMockedModule(specifier)) : std::nullopt; compiledModule && !JSC::AOT::mayBeMocked(globalObject, *compiledModule)) {
@@ -8906,9 +8927,14 @@ std::optional<String> BunPlugin::OnLoad::resolveVirtualModule(const String& path
         String joinedPath = path;
 
         if (path.startsWith("./"_s) || path.startsWith(".."_s)) {
-            auto url = WTF::URL::fileURLWithFileSystemPath(from);
-            ASSERT(url.isValid());
-            joinedPath = relativeSpecifierToFileSystemPath(url, path);
+            // The name of a virtual module is a path of a file: URL. There is none if the URL does not fit in a String.
+            auto url = Bun::fileURLFromPath(from);
+            if (!url) [[unlikely]]
+                return std::nullopt;
+            ASSERT(url->isValid());
+            joinedPath = relativeSpecifierToFileSystemPath(*url, path);
+            if (joinedPath.isNull()) [[unlikely]]
+                return std::nullopt;
         }
 
         return virtualModules->contains(joinedPath) ? std::optional<String> { joinedPath } : std::nullopt;
@@ -9754,9 +9780,15 @@ __attribute__((minsize)) JSC::JSSourceCode* sourceCodeOfModuleMock(Zig::GlobalOb
     else
         text.append(factory && factory.isCallable() ? ";await evaluate(mock, original);"_s : ";evaluate(mock, original);"_s);
 
+    // As in Zig::SourceProvider::create(): a module has a source origin.
+    auto sourceOriginURL = Bun::fileURLFromPath(key);
+    if (!sourceOriginURL) [[unlikely]] {
+        throwOutOfMemoryError(globalObject, scope);
+        return nullptr;
+    }
     // Only static code can run beside compiled code. This is the runner's own.
     auto provenance = vm.hasCompiledCode() && !Bun::isCodeGenerationFromStringsStrictByFlags() ? JSC::SourceProvenance::Static : JSC::SourceProvenance::GeneratedAtRuntime;
-    Ref provider = JSC::StringSourceProvider::create(text.toString(), JSC::SourceOrigin(WTF::URL::fileURLWithFileSystemPath(key)), key, JSC::SourceTaintedOrigin::Untainted, WTF::TextPosition(), JSC::SourceProviderSourceType::Module, provenance);
+    Ref provider = JSC::StringSourceProvider::create(text.toString(), JSC::SourceOrigin(WTF::move(*sourceOriginURL)), key, JSC::SourceTaintedOrigin::Untainted, WTF::TextPosition(), JSC::SourceProviderSourceType::Module, provenance);
     provider->setModuleHasLiveExports();
     return JSC::JSSourceCode::create(vm, JSC::SourceCode(WTF::move(provider)));
 }

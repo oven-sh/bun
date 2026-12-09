@@ -161,8 +161,9 @@ static void normalizeURL(WTF::String& u)
     } else if (u.length() >= 2 && u[0] == '\\' && u[1] == '\\') {
         isAbsolutePath = true;
     }
-    if (isAbsolutePath)
-        u = WTF::URL::fileURLWithFileSystemPath(u).string();
+    // A path whose file: URL does not fit in a String stays a path.
+    if (auto fileURL = isAbsolutePath ? Bun::fileURLFromPath(u) : std::nullopt)
+        u = fileURL->string();
 }
 
 // Helper to format time in human-readable form
@@ -676,8 +677,8 @@ void stopCPUProfiler(JSC::VM& vm, WTF::String* outJSON, WTF::String* outText)
                             } else if (url.length() >= 2 && url[0] == '\\' && url[1] == '\\')
                                 isAbsolutePath = true;
                         }
-                        if (isAbsolutePath)
-                            url = WTF::URL::fileURLWithFileSystemPath(url).string();
+                        if (auto fileURL = isAbsolutePath ? Bun::fileURLFromPath(url) : std::nullopt)
+                            url = fileURL->string();
                     }
 
                     if (frame.hasExpressionInfo()) {

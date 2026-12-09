@@ -7,6 +7,7 @@
 #include "BunClientData.h"
 #include "BunCompiledEntryPoint.h"
 #include "BunProcess.h"
+#include "BunString.h"
 #include "CodeGenerationFromStrings.h"
 #include "ErrorCode.h"
 #include "ImportMetaObject.h"
@@ -2013,7 +2014,9 @@ static JSValue createLoadError(JSGlobalObject* realm, const String& path)
 static JSValue createModuleNotFoundError(JSGlobalObject* realm, const String& specifier, const String& importer, bool isForRequire)
 {
     // `bun run` identifies the importer by the path of its source URL: "/data:.." in a Worker of a data: URL.
-    String importerPath = isAbsolutePath(importer) ? importer : URL::fileURLWithFileSystemPath(importer).fileSystemPath();
+    // An importer whose URL does not fit in a String has no source URL, and is named as it is.
+    auto importerURL = isAbsolutePath(importer) ? std::nullopt : Bun::fileURLFromPath(importer);
+    String importerPath = importerURL ? importerURL->fileSystemPath() : importer;
     BunString specifierString = Bun::toString(specifier);
     BunString referrer = Bun::toString(importerPath);
     return JSValue::decode(ResolveMessage__createModuleNotFound(realm, &specifierString, &referrer, isForRequire));

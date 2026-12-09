@@ -142,7 +142,7 @@ pub fn is_code(address: usize) -> bool {
     entry_for(address).is_some()
 }
 
-static STAND_INS: [AtomicUsize; 128] = [const { AtomicUsize::new(0) }; 128];
+static STAND_INS: [AtomicUsize; 512] = [const { AtomicUsize::new(0) }; 512];
 
 pub(crate) fn note_stand_in(function: usize) {
     let takes = |it: &AtomicUsize| match it.compare_exchange(0, function, SeqCst, SeqCst) {

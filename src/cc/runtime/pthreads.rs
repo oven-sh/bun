@@ -387,6 +387,8 @@ pub(crate) fn replacement_of(symbol: crate::support::Lookup<'_>, name: &[u8]) ->
         b"syscall" if symbol(c"syscall") == libc::syscall as _ => {
             return unannounced::syscall as *const ();
         }
+        b"pthread_sigmask" => return symbol(c"pthread_sigmask").cast(),
+        b"sigprocmask" => return symbol(c"sigprocmask").cast(),
         _ => return crate::loader::replacement_of(symbol, name),
     };
     match symbol(original) as usize {

@@ -172,7 +172,8 @@ impl Ir {
         }
         found
     }
-    pub(crate) fn find_tail_calls(&mut self, f: &FnIr) {
+    /// Not of libraries: after a crash in there, the frame tells who has called what.
+    pub(crate) fn find_tail_calls(&mut self, f: &FnIr, is_own: &mut dyn FnMut(u32) -> bool) {
         const OBSTACLES: u32 = FN_VARARG
             | FN_TWICE
             | FN_ALLOCA
@@ -187,7 +188,10 @@ impl Ir {
             return;
         }
         let (mut found, room) = (self.last_calls(), f.incoming.min(MOST_WORTH_MOVING));
-        found.retain(|&[_, call]| self.extra[self.nodes[call].b] <= room);
+        found.retain(|&[_, call]| {
+            let d = &self.nodes[call];
+            self.extra[d.b] <= room && (d.x & CALL_DIRECT == 0 || is_own(d.a))
+        });
         if !found.is_empty() && self.vars.all().iter().any(|it| it.fl & V_ADDR != 0) {
             let frames = frames_of(self.scopes.all().iter().map(|it| (it.parent, it.begins)));
             let (ways, mut scope, mut next) = (self.ways_to_variables(&frames), f.scope0, 0);

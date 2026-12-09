@@ -293,6 +293,8 @@ pub(crate) struct Link {
     pub(crate) strbuf: Vec<u8>,
     spare: Vec<u8>,
     pub(crate) sealed: bool,
+    /// Of those that have been called ahead of any definition.
+    is_unknown_to_host: BTreeMap<u32, bool>,
     pub(crate) imports: UVec<[u32; 2]>,
     pub(crate) first_call: u32,
     pub(crate) counter_ran_out: u32,
@@ -1064,6 +1066,15 @@ impl Link {
             true => self.host.symbol(self.name(g)),
             false => 0,
         }
+    }
+    pub(crate) fn may_yet_define(&mut self, g: u32) -> bool {
+        if self.sealed || self.syms[g].fl & G_LOCAL != 0 {
+            return !self.sealed;
+        }
+        let known = self.is_unknown_to_host.get(&g).copied();
+        let is_unknown = known.unwrap_or_else(|| self.ask_host_for(g) == 0);
+        self.is_unknown_to_host.insert(g, is_unknown);
+        is_unknown
     }
     fn needs_no_host(&self, g: u32) -> bool {
         self.defines(g) || self.syms[g].alias != 0 || self.syms[g].is_number

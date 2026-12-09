@@ -77,10 +77,15 @@ pub(crate) fn caller_below_record(pc: usize, sp: usize, fp: usize) -> Option<Cal
             (below.iter().chain([&pc])).any(|place| place.wrapping_sub(target) < BYTES_OF_FUNCTION)
         })
     };
-    if is_own_code(pc)
-        || lowest(8, &|it, _| is_known(it)).is_some()
-        || of_leaf.is_some_and(|it| awaits_result(it, &[]))
-    {
+    let on_top = lowest(8, &|it, _| is_known(it));
+    if is_own_code(pc) {
+        let recorded = StackIterator::init(fp).next();
+        return match recorded.is_some_and(|it| awaits_result(it, &[])) {
+            true => None,
+            false => lowest(BYTES_OF_LEAF, &|it, _| awaits_result(it, &[])).or(on_top),
+        }
+        .map(caller(false));
+    } else if on_top.is_some() || of_leaf.is_some_and(|it| awaits_result(it, &[])) {
         return of_leaf.map(caller(false));
     }
     let likely = [

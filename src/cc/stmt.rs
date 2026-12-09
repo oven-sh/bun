@@ -1910,7 +1910,9 @@ impl Tu {
             self.g.bodies[body].hash_of_variables = self.hash_of_variables();
         }
         if !self.lacks_register_for_tail_calls() {
-            self.ir.find_tail_calls(&fir);
+            let (l, is_all_read) = (&mut self.g.link, self.g.lazy);
+            let mut is_own = |g| l.defines(g) || (!is_all_read && l.may_yet_define(g));
+            self.ir.find_tail_calls(&fir, &mut is_own);
         }
         let all = fir.flags & FN_INLINED != 0;
         self.split(&mut fir, all);

@@ -271,6 +271,7 @@ pub(super) fn leave_by_calls(f: &mut Func, c: &Cfg, world: &World<'_>) {
         } else {
             may_choose
                 && f.extra[d.b] <= MOST_WORTH_MOVING
+                && (d.x & CALL_DIRECT == 0 || world.link.defines(d.a))
                 && returned.is_some_and(|it| f.are_left_by(call, &it, world))
                 && (slots.get_or_insert_with(|| Slots::of(f, c, world))).are_hidden_from(f, b, call)
                 && may!(f, "tail {call}")

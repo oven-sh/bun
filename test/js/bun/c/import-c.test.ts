@@ -1977,8 +1977,17 @@ describe.skipIf(!isSupported).concurrent("a crash", () => {
       #include <string.h>
       #include "leaf.h"
       #ifndef _WIN32
+      #include <dlfcn.h>
+      #include <signal.h>
       #include <sys/resource.h>
       __attribute__((constructor)) static void start(void) { setrlimit(RLIMIT_CORE, &(struct rlimit){ 0, 0 }); }
+      __attribute__((noinline)) int acts(struct sigaction *to) { return sigaction(SIGUSR2, to, 0); }
+      int hands_over(void) { return acts((void *)8) + 1; }
+      int masks(void) { return sigprocmask(SIG_BLOCK, (void *)8, 0) + 1; }
+      __attribute__((noinline)) int looks_up(void) { return !dlsym(0, "puts"); }
+      __attribute__((noinline)) int looks_below(void) { return looks_up() + 1; }
+      int misleads_later(napi_env env) { napi_valuetype t; looks_up(); return napi_typeof(env, (napi_value)8, &t) + 1; }
+      int misleads_below(napi_env env) { looks_below(); return napi_create_double(env, 1.5, (napi_value *)8) + 1; }
       #endif
       __attribute__((optnone)) static int middle(void) { return leaf((int *)8) + 1; }
       __attribute__((optnone)) int reads(void) { return middle() + 1; }
@@ -1991,12 +2000,16 @@ describe.skipIf(!isSupported).concurrent("a crash", () => {
       int divides_more(void) { volatile __int128 a = 1, b = 0; return a / b + 1; }
       int count; __attribute__((noinline)) size_t passes_on(const char *s) { count++; return strlen(s); }
       int tails(void) { return passes_on((char *)8) + passes_on((char *)16); }
+      size_t (*volatile measure)(const char *) = strlen;
+      __attribute__((noinline)) size_t jumps_on(const char *s) { return measure(s); }
+      int points(void) { return jumps_on((char *)8) + 1; }
+      const char *nowhere = (char *)8;
+      int ends(void) { return strcmp(nowhere, nowhere + 8); }
       int scans(void) { return sscanf("1", "%d", (int *)8) + 1; }
       __attribute__((optnone)) static int order(const void *a, const void *b) { return *(volatile int *)8; }
       int sorts(void) { int all[] = { 3, 1, 2 }; qsort(all, 3, sizeof *all, order); return *all; }
       #ifdef __linux__
       #include <pthread.h>
-      #include <signal.h>
       #include <sys/mman.h>
       #include <unistd.h>
       __attribute__((optnone)) static void handles(int number) { *(volatile int *)8; }
@@ -2015,7 +2028,9 @@ describe.skipIf(!isSupported).concurrent("a crash", () => {
       #endif
       int jumps(void) { int (*volatile f)(void) = (void *)16; return f() + 1; }
       int misleads(napi_env env) { return napi_get_undefined((napi_env)64, (napi_value *)8) + 1; }
-      int misleads_further(napi_env env) { return napi_throw_error(env, (char *)8, "message") + 1; }`,
+      int misleads_further(napi_env env) { return napi_throw_error(env, (char *)8, "message") + 1; }
+      __attribute__((noinline)) int throws(napi_env env) { return napi_throw_error(env, (char *)8, "message"); }
+      int misleads_at_last(napi_env env) { return throws(env) + 1; }`,
     "large.js": `require("./large.c")[process.argv[2]]();`,
     "large.c": `#include "lib.c"\n${Buffer.alloc(1 << 20, "\n")}`,
     "index.js": `require("./lib.c")[process.argv[2]]();`,
@@ -2060,10 +2075,15 @@ describe.skipIf(!isSupported).concurrent("a crash", () => {
       ["measures", { BUN_DEBUG_C_OPTIMIZE_AFTER: "1" }, ["measures (<dir>/lib.c)"]],
       ["jumps", {}, ["jumps (<dir>/lib.c)"]],
       ["compares", {}, ["compares (<dir>/lib.c)"]],
-      ["tails", { BUN_DEBUG_C_OPTIMIZE_AFTER: "1" }, ["tails (<dir>/lib.c)"]],
+      ["tails", { BUN_DEBUG_C_OPTIMIZE_AFTER: "1" }, expect.arrayContaining(["passes_on (<dir>/lib.c)"])],
+      ["points", {}, ["points (<dir>/lib.c)"]],
+      ["ends", {}, ["ends (<dir>/lib.c)"]],
+      ["ends", { BUN_DEBUG_C_OPTIMIZE_AFTER: "1" }, ["ends (<dir>/lib.c)"]],
       ...(isArm64 ? [] : ["divides", "divides_more"]).map(it => [it, {}, [it + " (<dir>/lib.c)"]] as const),
       ["prints", {}, expect.arrayContaining(["prints (<dir>/lib.c)"])],
       ...(isWindows ? [] : [["asserts", {}, ["asserts (<dir>/lib.c)"]] as const]),
+      ...(isWindows ? [] : [["hands_over", {}, ["acts (<dir>/lib.c)", "hands_over (<dir>/lib.c)"]] as const]),
+      ...(isLinux && !isMusl ? [["masks", {}, ["masks (<dir>/lib.c)"]] as const] : []),
       // There the library says nothing about its frames.
       ...(isMusl && !isArm64
         ? []
@@ -2089,10 +2109,14 @@ describe.skipIf(!isSupported).concurrent("a crash", () => {
       });
     });
 
-    test("in what Bun calls for it", async () => {
-      expect(await crash([bunExe(), "index.js", "misleads_further"], { BUN_CRASH_REPORT_URL: "" })).toMatchObject({
+    test.each([
+      ["misleads_further"],
+      ["misleads_at_last", "throws"],
+      ...(isWindows ? [] : [["misleads_later"], ["misleads_below"]]),
+    ])("in what Bun calls for it: %s", async (...names) => {
+      expect(await crash([bunExe(), "index.js", names[0]], { BUN_CRASH_REPORT_URL: "" })).toMatchObject({
         blames: "Bun has crashed. This indicates a bug in Bun, or in the C code that has called it.",
-        frames: ["misleads_further (<dir>/lib.c)"],
+        frames: names.toReversed().map(it => it + " (<dir>/lib.c)"),
       });
     });
 

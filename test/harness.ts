@@ -8,12 +8,12 @@
 import * as numeric from "_util/numeric.ts";
 import { gc as bunGC, sleepSync, spawnSync, unsafe, which } from "bun";
 import { generateHeapSnapshotForDebugging, heapStats } from "bun:jsc";
-import { beforeAll, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { execSync } from "child_process";
 import { readdir, writeFile } from "fs/promises";
 import fs, { closeSync, openSync } from "node:fs";
 import os from "node:os";
-import { dirname, isAbsolute, join, sep } from "path";
+import { delimiter, dirname, isAbsolute, join, sep } from "path";
 import { locksEnvironment } from "./aot/hardened";
 import { ownTemporaryFolder } from "./aot/harness/temporary-folders";
 import { temporaryFolderThatInstalls } from "./aot/harness/without-installing-packages";
@@ -258,6 +258,16 @@ export function nodeExeAtLeast(version: string): string | null {
 }
 
 let abiMatchingNode: Promise<string> | undefined;
+
+/**
+ * PATH with git itself in front. The `git` on the PATH of Windows is a launcher, and on CI a shim of Scoop's starts the
+ * launcher: three processes for each command.
+ */
+export function pathWithGit(): string | undefined {
+  if (!isWindows) return bunEnv.PATH;
+  const { stdout } = spawnSync({ cmd: ["git", "--exec-path"], env: bunEnv });
+  return stdout.toString().trim() + delimiter + bunEnv.PATH;
+}
 
 /**
  * Path to a Node.js executable whose native-addon ABI (NODE_MODULE_VERSION,
@@ -2197,6 +2207,23 @@ export function forceGuardMalloc(env) {
   } else {
     console.warn("Guard malloc is not available on this platform for some reason.");
   }
+}
+
+/**
+ * Inside a `describe.concurrent`: no more than `count` of its tests are under way. A test takes its slot in
+ * `beforeEach`, where its own timeout is not running yet.
+ */
+export function testsAtOnce(count: number): void {
+  const waiting: (() => void)[] = [];
+  beforeEach(async () => {
+    if (count > 0) count--;
+    else await new Promise<void>(resolve => waiting.push(resolve));
+  }, Infinity);
+  afterEach(() => {
+    const next = waiting.shift();
+    if (next) next();
+    else count++;
+  });
 }
 
 /**

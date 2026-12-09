@@ -105,6 +105,10 @@ pub trait Engine: Sync {
     /// How many realms there's memory for, whatever they load.
     fn realms_that_fit(&self) -> usize;
 
+    /// [`Engine::realms_that_fit`] if the first realm started now. Unlike that, it leaves open how much memory the
+    /// realms get, which is measured when the first one starts: what runs before that takes its share first.
+    fn realms_that_would_fit(&self) -> usize;
+
     /// How many threads are busy with [`Engine::work_off`].
     fn busy(&self) -> usize;
 

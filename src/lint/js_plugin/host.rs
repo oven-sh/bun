@@ -387,6 +387,11 @@ impl<'e> Host<'e> {
         self.engine.realms_that_fit()
     }
 
+    /// [`Engine::realms_that_would_fit`]
+    pub fn realms_that_would_fit(&self) -> usize {
+        self.engine.realms_that_would_fit()
+    }
+
     /// [`Engine::busy`]
     pub fn busy(&self) -> usize {
         self.engine.busy()

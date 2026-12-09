@@ -1010,7 +1010,8 @@ impl Run<'_> {
             // one with 6 for 12 stayed the same, and one with 3 for 8 or 5 for 12 got 11 to 14 % longer. Only the realms
             // that are sure to get memory count: the others start late, and realms of 400 MB stayed 5 for 12.
             let threads = pool.threads();
-            let realms = realms_for(size, threads).min(context.js_plugins.realms_that_fit());
+            let fit = context.js_plugins.realms_that_would_fit();
+            let realms = realms_for(size, threads).min(fit);
             let js_rules_first = 3 * realms >= 2 * threads;
             let (linted, mut done) = typed::lint(
                 context,

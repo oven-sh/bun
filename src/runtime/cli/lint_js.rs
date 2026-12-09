@@ -1341,6 +1341,11 @@ impl Engine for Engines {
         self.0.start.memory() / NOT_LOADED_YET
     }
 
+    fn realms_that_would_fit(&self) -> usize {
+        let memory = self.0.start.memory.get().copied();
+        memory.unwrap_or_else(memory_for_engines) / NOT_LOADED_YET
+    }
+
     fn sizes(&self) -> (usize, usize) {
         let state = self.0.state.lock();
         (

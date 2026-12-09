@@ -3270,7 +3270,7 @@ fn sort_key_of_first_declaration(files: &Files, sym: Sym) -> Option<(bool, u32, 
 }
 
 /// `getSpellingSuggestionForName`
-fn get_spelling_suggestion_for_name<'a>(
+pub(super) fn get_spelling_suggestion_for_name<'a>(
     files: &Files,
     name: &[u8],
     candidates: impl Iterator<Item = (&'a [u8], SpellingSuggestion)>,

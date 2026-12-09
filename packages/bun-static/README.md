@@ -51,31 +51,72 @@ Four more things are moved out of run time:
 
 ## Results
 
-CPU seconds over all threads / peak RSS in MB. Median of 7 interleaved runs on 16 EPYC cores, against Bun `b05d24ecf`
-built with LTO, where an empty program has an RSS of 34 MB.
+Measured at `9f68cca0d` against Bun `b05d24ecf`, built with LTO and a local WebKit. An empty program has an RSS of 30 MB there
+and 2 MB here. Ratios are geometric means against Bun AOT, without annotations, **over the programs that run**.
 
-| Program       | Origin      | Bun JIT     | Bun AOT    | Inferred  | Annotated | Rust       | Rust, mimalloc |
-| ------------- | ----------- | ----------- | ---------- | --------- | --------- | ---------- | -------------- |
-| trees         | own         | 4.11 / 599  | 2.44 / 625 | 1.07 / 50 | 0.59 / 50 | 2.72 / 130 | 1.77 / 98      |
-| particles     | own         | 5.66 / 481  | 4.99 / 473 | 0.46 / 29 |           | 0.35 / 25  | 0.36 / 28      |
-| symbolic      | own         | 4.21 / 469  | 4.69 / 649 | 1.17 / 29 | 1.03 / 44 | 4.03 / 108 | 3.57 / 130     |
-| cache         | own         | 7.14 / 823  | 3.75 / 423 | 1.66 / 47 |           | 2.60 / 63  | 1.91 / 65      |
-| layout        | own         | 7.67 / 69   | 1.94 / 64  | 1.57 / 4  | 0.61 / 2  | 0.99 / 3   | 0.82 / 12      |
-| logs          | own         | 3.73 / 169  | 1.54 / 81  | 0.87 / 7  |           | 0.55 / 5   | 0.58 / 22      |
-| async         | own         | 3.36 / 115  | 1.60 / 75  | 0.52 / 7  |           |            |                |
-| json          | own         | 0.32 / 66   | 0.20 / 57  | 0.60 / 3  |           |            |                |
-| splay         | third party | 6.01 / 1210 | 4.71 / 260 | 3.04 / 37 |           |            |                |
-| richards      | third party | 0.67 / 49   | 0.45 / 39  | 0.54 / 4  |           |            |                |
-| deltablue     | third party | 1.09 / 76   | 1.42 / 50  | 0.58 / 4  | 0.45 / 2  |            |                |
-| raytrace      | third party | 0.93 / 73   | 0.37 / 41  | 0.38 / 2  |           |            |                |
-| hash-map      | third party | 0.80 / 115  | 0.61 / 100 | 0.23 / 4  |           |            |                |
-| cdjs          | third party | 0.89 / 78   | 0.46 / 57  | 0.41 / 5  |           |            |                |
-| acorn         | third party | 2.17 / 136  | 1.69 / 90  | 1.46 / 8  | 1.40 / 8  |            |                |
-| crypto        | held out    | 0.50 / 56   | 0.39 / 41  | 1.27 / 2  | 1.07 / 2  |            |                |
-| navier-stokes | held out    | 0.80 / 44   | 0.28 / 32  | 0.81 / 3  |           |            |                |
+| Group   | Tuned on | Run      | CPU  | Wall | Peak RSS |
+| ------- | -------- | -------- | ---- | ---- | -------- |
+| npm-b   | no       | 10 of 16 | 0.54 | 0.58 | 0.061    |
+| npm-a   | yes      | 15 of 16 | 0.60 | 0.64 | 0.059    |
+| classic | yes      | 10 of 14 | 0.90 | 1.06 | 0.075    |
+| own     | yes      | 8 of 8   | 0.45 | 0.60 | 0.073    |
 
-The other five held-out programs (air, basic, ml, earley-boyer, babylon) do not compile. acorn needs `--allow-traps`.
-The Rust versions of trees and symbolic use `Box` and `Rc`, not an arena.
+- npm-b was first compiled at that commit, so it cannot serve as a held-out set again. Its CPU ratio is 0.61 without js-sha3,
+  0.60 on one core, and 0.72 against the better of AOT and JIT. AOT's CPU time varies by up to 25% between runs.
+- The ratios compare two whole implementations, not a collector with its absence. Value classes, stack allocation and borrows
+  together account for 0.89 in CPU on npm-b, and for nothing in memory.
+- lodash, micromark and yaml do not build in 15 minutes. magic-string, jsbn, highlight.js and noble-hashes abort as unsupported.
+  air, basic, ml and earley-boyer are refused.
+- The packages and acorn are built with `--allow-traps --assume-env`, and each is checked on one input.
+- The Rust versions were written for this comparison and not tuned. trees and symbolic use `Box` and `Rc`, not an arena.
+
+CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 16 EPYC cores:
+
+| Program                | Group   | Bun JIT     | Bun AOT    | Inferred  | Annotated | Rust       | Rust, mimalloc |
+| ---------------------- | ------- | ----------- | ---------- | --------- | --------- | ---------- | -------------- |
+| adobe-css-tools        | npm-b   | 1.71 / 85   | 0.61 / 61  | 0.40 / 7  |           |            |                |
+| csstools-css-tokenizer | npm-b   | 2.18 / 138  | 1.63 / 182 | 0.76 / 7  |           |            |                |
+| fast-xml-parser        | npm-b   | 1.14 / 79   | 0.54 / 60  | 0.57 / 4  |           |            |                |
+| immutable              | npm-b   | 1.68 / 84   | 0.82 / 61  | 0.40 / 3  |           |            |                |
+| js-sha3                | npm-b   | 0.99 / 46   | 6.25 / 39  | 1.18 / 2  |           |            |                |
+| js-yaml                | npm-b   | 0.82 / 88   | 0.57 / 58  | 0.46 / 3  |           |            |                |
+| lz-string              | npm-b   | 0.99 / 72   | 1.11 / 70  | 0.47 / 3  |           |            |                |
+| pako                   | npm-b   | 1.14 / 84   | 2.10 / 54  | 1.35 / 4  |           |            |                |
+| picomatch              | npm-b   | 1.16 / 72   | 1.48 / 61  | 0.88 / 4  |           |            |                |
+| semver                 | npm-b   | 0.94 / 80   | 0.61 / 52  | 0.35 / 2  |           |            |                |
+| babel-parser           | npm-a   | 2.41 / 168  | 1.21 / 131 | 0.37 / 15 |           |            |                |
+| decimal.js             | npm-a   | 1.45 / 79   | 0.90 / 52  | 0.51 / 2  |           |            |                |
+| diff                   | npm-a   | 1.09 / 84   | 0.76 / 64  | 0.24 / 3  |           |            |                |
+| entities               | npm-a   | 2.72 / 121  | 0.34 / 63  | 0.21 / 3  |           |            |                |
+| graphql                | npm-a   | 1.50 / 96   | 0.77 / 82  | 0.62 / 11 |           |            |                |
+| ipaddr.js              | npm-a   | 1.10 / 73   | 0.84 / 53  | 0.89 / 2  |           |            |                |
+| markdown-table         | npm-a   | 1.41 / 75   | 0.74 / 60  | 0.48 / 3  |           |            |                |
+| parse5                 | npm-a   | 1.41 / 122  | 0.73 / 63  | 0.37 / 7  |           |            |                |
+| rxjs                   | npm-a   | 1.16 / 84   | 1.26 / 63  | 0.60 / 3  |           |            |                |
+| saxes                  | npm-a   | 1.07 / 82   | 0.98 / 63  | 0.41 / 3  |           |            |                |
+| source-map-js          | npm-a   | 1.39 / 97   | 0.21 / 58  | 0.15 / 3  |           |            |                |
+| three                  | npm-a   | 1.14 / 77   | 1.32 / 60  | 0.54 / 3  |           |            |                |
+| tinycolor2             | npm-a   | 1.09 / 75   | 0.79 / 56  | 0.95 / 2  |           |            |                |
+| uri-js                 | npm-a   | 1.00 / 78   | 0.71 / 64  | 0.65 / 3  |           |            |                |
+| zod                    | npm-a   | 1.43 / 87   | 1.01 / 63  | 0.78 / 5  |           |            |                |
+| acorn                  | classic | 2.15 / 144  | 1.66 / 90  | 1.04 / 8  | 1.01 / 7  |            |                |
+| babylon                | classic | 1.43 / 114  | 0.66 / 62  | 0.69 / 4  |           |            |                |
+| cdjs                   | classic | 0.90 / 78   | 0.46 / 57  | 0.42 / 5  |           |            |                |
+| crypto                 | classic | 0.50 / 57   | 0.39 / 41  | 0.81 / 2  | 0.88 / 2  |            |                |
+| deltablue              | classic | 1.04 / 75   | 1.42 / 51  | 0.53 / 4  | 0.42 / 2  |            |                |
+| hash-map               | classic | 0.95 / 113  | 0.65 / 108 | 0.29 / 4  |           |            |                |
+| navier-stokes          | classic | 0.81 / 43   | 0.28 / 32  | 0.79 / 3  |           |            |                |
+| raytrace               | classic | 0.93 / 74   | 0.37 / 42  | 0.40 / 2  |           |            |                |
+| richards               | classic | 0.66 / 50   | 0.46 / 40  | 0.54 / 4  |           |            |                |
+| splay                  | classic | 5.45 / 1321 | 4.73 / 258 | 2.23 / 38 |           |            |                |
+| async                  | own     | 3.08 / 118  | 1.68 / 78  | 0.47 / 7  |           |            |                |
+| cache                  | own     | 6.70 / 835  | 3.54 / 405 | 1.90 / 47 |           | 2.46 / 63  | 1.87 / 64      |
+| json                   | own     | 0.30 / 66   | 0.20 / 57  | 0.44 / 3  |           |            |                |
+| layout                 | own     | 7.37 / 70   | 1.99 / 63  | 1.53 / 4  | 0.64 / 3  | 0.99 / 2   | 0.82 / 12      |
+| logs                   | own     | 3.55 / 170  | 1.60 / 85  | 0.83 / 7  |           | 0.56 / 5   | 0.58 / 22      |
+| particles              | own     | 5.41 / 479  | 4.72 / 464 | 0.46 / 29 |           | 0.35 / 25  | 0.36 / 28      |
+| symbolic               | own     | 4.11 / 488  | 4.39 / 635 | 1.17 / 29 | 0.99 / 44 | 3.93 / 108 | 3.50 / 130     |
+| trees                  | own     | 3.99 / 557  | 2.37 / 534 | 1.07 / 50 | 0.62 / 50 | 2.77 / 130 | 1.74 / 98      |
 
 ## Limits
 
@@ -91,7 +132,7 @@ The Rust versions of trees and symbolic use `Box` and `Rc`, not an arena.
   protocols, and other corners. `test/corpus.ts` lists the programs that differ.
 - A weak collection keeps a key that is in a cycle, in a second weak collection or held by its value, until the collection is freed.
 - Every file is compiled as a strict module. There are no ropes, so prepending to a string in a loop is quadratic.
-- Generic code that mixes the types of unrelated objects can make a build take minutes, or give up.
+- Generic code that mixes the types of unrelated objects can keep inference running for a very long time.
 - One thread. The heap is at a fixed address in the low 4 GB, so it has no ASLR. `Map` hashing is not seeded.
   An object with more references than its header can count is never freed.
 
@@ -99,7 +140,7 @@ Known bugs:
 
 - Wrong answers: `instanceof` on host objects is false. An enumerable `stack` of an error is not listed. A computed store or
   `Object.assign` passes by built-in accessors such as `lastIndex`, and by an inherited read-only property in a side table.
-  Some invalid run-time patterns throw no `SyntaxError`.
+  Some invalid run-time patterns throw no `SyntaxError`. A store to a typed array under the key `undefined` is dropped.
 - Needless aborts: a store to a sealed array, copying or overwriting an own `__proto__`, defining a computed key over an inherited
   accessor or read-only property.
 - Needless refusals: a named import of a host accessor such as `argv`, `require` at run time, copying into `process.env`.

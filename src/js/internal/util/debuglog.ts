@@ -57,10 +57,17 @@ const debugEnvRegex = NODE_DEBUG
     )
   : undefined;
 
+function isSetEnabled(set: string) {
+  return debugEnvRegex !== undefined && RegExpPrototypeExec.$call(debugEnvRegex, set) !== null;
+}
+
+const hasWarnedOf: Record<string, boolean> = { __proto__: null, HTTP: false, HTTP2: false } as {};
+
 // Emits a warning when the user enables NODE_DEBUG=http or NODE_DEBUG=http2,
 // like Node.js's internal/util/debuglog.
 function emitWarningIfNeeded(set: string) {
-  if ("HTTP" === set || "HTTP2" === set) {
+  if (hasWarnedOf[set] === false) {
+    hasWarnedOf[set] = true;
     process.emitWarning(
       "Setting the NODE_DEBUG environment variable " +
         "to '" +
@@ -100,7 +107,7 @@ function debuglog(set: string, cb?: (fn: DebugFunction) => void) {
   function isEnabled() {
     if (enabled === undefined) {
       set = set.toUpperCase();
-      enabled = debugEnvRegex !== undefined && RegExpPrototypeExec.$call(debugEnvRegex, set) !== null;
+      enabled = isSetEnabled(set);
     }
     return enabled;
   }
@@ -124,6 +131,7 @@ function debuglog(set: string, cb?: (fn: DebugFunction) => void) {
 
 export default {
   debuglog,
-  debuglogImpl,
+  emitWarningIfNeeded,
   formatTime,
+  isSetEnabled,
 };

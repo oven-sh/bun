@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/http.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 b0cf3ce9be6d6905f682045eefd7ed06e822b2f71c59b42e8e3e6ac6e5c5805b.
+// Written against that file with the SHA-256 5487912969f8d8dc2229ca6fb8b16a6562b57fb54b54168a49df7e214bfb47b5.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 const { validateInteger, validateObject } = require("internal/validators");
@@ -14,8 +14,8 @@ const { Server, ServerResponse, _connectionListener } = require("node:_http_serv
 const { METHODS, STATUS_CODES, setMaxHTTPHeaderSize, getMaxHTTPHeaderSize } = require("internal/http");
 
 if (process.env.NODE_DEBUG) {
-  const { debuglog, debuglogImpl } = require("internal/util/debuglog");
-  debuglogImpl(debuglog("http").enabled, "HTTP");
+  const { emitWarningIfNeeded, isSetEnabled } = require("internal/util/debuglog");
+  if (isSetEnabled("HTTP")) emitWarningIfNeeded("HTTP");
 }
 
 type ServerParameters = Parameters<typeof Server>;

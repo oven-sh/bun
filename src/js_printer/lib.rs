@@ -1694,7 +1694,14 @@ pub(crate) mod __gated_printer {
                                 v.left_level = Level::Call;
                             }
                         }
-                        ExprData::EAwait(_) | ExprData::EUndefined(_) | ExprData::ENumber(_) => {
+                        // An enum member can be printed as "-1", and a missing import as "void 0"
+                        ExprData::EAwait(_)
+                        | ExprData::EUndefined(_)
+                        | ExprData::ENumber(_)
+                        | ExprData::EInlinedEnum(_)
+                        | ExprData::EDot(_)
+                        | ExprData::EIndex(_)
+                        | ExprData::EImportIdentifier(_) => {
                             v.left_level = Level::Call;
                         }
                         ExprData::EBoolean(_) | ExprData::EBranchBoolean(_) => {

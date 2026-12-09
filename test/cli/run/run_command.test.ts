@@ -102,10 +102,20 @@ describe.concurrent("a script whose shell cannot be spawned or waited for", () =
     });
   });
 
-  // `bun pm pack` has no `--shell` flag, and the Bun shell is the default on Windows.
-  test.skipIf(isWindows)("bun pm pack stops at a prepack script that cannot be spawned", async () => {
-    const { stdout, ...result } = await run([bunExe(), "pm", "pack"], { prepack: big });
-    expect(result).toEqual({ failed: failedWith("prepack", tooBig), tarballs: [], exitCode: 1 });
+  // These commands have no `--shell` flag, and the Bun shell is the default on Windows.
+  test.skipIf(isWindows).each([
+    ["bun pm pack", ["pm", "pack"], "prepack"],
+    ["bun publish", ["publish", "--dry-run"], "prepublishOnly"],
+  ])("%s stops at a lifecycle script that cannot be spawned", async (_, cmd, script) => {
+    // --dry-run never talks to the registry, so a bogus one with auth in the url is enough.
+    const env = { ...bunEnv, npm_config_registry: "http://someuser:hunter2@127.0.0.1:1/" };
+    const { stdout, ...result } = await run([bunExe(), ...cmd], { [script]: big }, env);
+    expect({ ...result, published: stdout.includes("+ spawn-fail@1.0.0") }).toEqual({
+      failed: failedWith(script, tooBig),
+      tarballs: [],
+      published: false,
+      exitCode: 1,
+    });
   });
 
   // `bun run` adds `node_modules/.bin` directories to a `PATH` that is one byte under the limit

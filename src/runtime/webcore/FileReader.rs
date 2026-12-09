@@ -927,6 +927,23 @@ impl Source {
         debug_assert!(flag.is_boolean());
         self.set_flowing(flag == JSValue::TRUE);
     }
+
+    /// The descriptor Node's `handle.fd` gives, or -1. On Windows Node gives -1 for a child's pipes:
+    /// https://github.com/nodejs/node/blob/v26.5.0/src/stream_wrap.cc#L170-L179 (`LibuvStreamWrap::GetFD`)
+    pub fn get_fd(&self) -> i32 {
+        #[cfg(windows)]
+        {
+            -1
+        }
+        #[cfg(not(windows))]
+        {
+            let fd = self.reader.get_fd();
+            if fd == Fd::INVALID {
+                return -1;
+            }
+            fd.native()
+        }
+    }
 }
 
 // Local shim: `bun_io::ReadState` doesn't derive `IntoStaticStr` (upstream crate);

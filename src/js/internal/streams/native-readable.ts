@@ -53,6 +53,8 @@ interface NativePtr {
   updateRef: (ref: boolean) => void;
   cancel: (error: any) => void;
   setFlowing?: (flowing: boolean) => void;
+  /** A file or pipe source has it. */
+  getFd?: () => number;
 }
 
 let debugId = 0;

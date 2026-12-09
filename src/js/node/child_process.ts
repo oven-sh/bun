@@ -1283,6 +1283,10 @@ class ChildProcess extends EventEmitter {
             }
             const result = require("internal/fs/streams").writableFromFileSink(stdin as $Node.FileSink);
             result.readable = false;
+            attachPipeHandle(result, () => {
+              const fd = (stdin as $Node.FileSink)._getFd();
+              return typeof fd === "number" && fd >= 0 ? fd : -1;
+            });
             return result;
           }
           case "inherit":
@@ -1325,6 +1329,13 @@ class ChildProcess extends EventEmitter {
               {},
               // Most children write a few lines, or nothing.
               2048,
+            );
+            // The native reader starts ref'd, but `pipe.ref()` counts from 0.
+            attachPipeHandle(
+              pipe,
+              () => pipe.$bunNativePtr?.getFd?.() ?? -1,
+              () => pipe.$bunNativePtr?.updateRef(true),
+              () => pipe.$bunNativePtr?.updateRef(false),
             );
             this.#closesNeeded++;
             pipe.once("close", () => this.#maybeClose());
@@ -1799,6 +1810,69 @@ function isInternalIpcMessage(message) {
   return StringPrototypeStartsWith.$call(cmd, INTERNAL_IPC_PREFIX);
 }
 
+const kPipeHandle = Symbol("kPipeHandle");
+const UV_EINVAL = process.platform === "win32" ? -4071 : -22;
+const setStdioBlocking: (fd: number, blocking: boolean) => number = $bindgen(
+  "node_process.bind.ts",
+  "setStdioBlocking",
+);
+
+/**
+ * Node's `Pipe` handle of a piped stdio stream, for code that reads `fd` or calls `setBlocking()` and then reads or
+ * writes the descriptor itself. The stream keeps the descriptor. Without `ref`, `ref()` and `unref()` only keep the flag
+ * that `hasRef()` returns: an idle FileSink never holds the event loop, and a pending write always does.
+ */
+function attachPipeHandle(stream, getFd: () => number, ref?: () => void, unref?: () => void) {
+  let closed = false;
+  let hasRef = true;
+  const handle = {
+    [kPipeHandle]: true,
+    get fd() {
+      if (closed) return UV_EINVAL;
+      if (process.platform === "win32" || stream.destroyed) return -1;
+      return getFd();
+    },
+    // Node's LibuvStreamWrap::SetBlocking: uv_stream_set_blocking()'s 0 or negative errno (-EBADF on POSIX while
+    // closing, 0 on Windows), and undefined once "close" detaches the wrapper.
+    // https://github.com/nodejs/node/blob/v26.5.0/src/stream_wrap.cc#L311-L321
+    setBlocking: (blocking: boolean) => {
+      if (closed) return undefined;
+      return setStdioBlocking(handle.fd, !!blocking);
+    },
+    ref() {
+      if (hasRef) return;
+      hasRef = true;
+      ref?.();
+    },
+    unref() {
+      if (!hasRef) return;
+      hasRef = false;
+      unref?.();
+    },
+    hasRef: () => hasRef,
+  };
+  stream._handle = handle;
+  // Node's net.Socket.
+  stream.ref = () => {
+    handle.ref();
+    return stream;
+  };
+  stream.unref = () => {
+    handle.unref();
+    return stream;
+  };
+  // `destroy()`, not `_destroy()`: a stream that is still constructing calls `_destroy()` a tick later.
+  const originalDestroy = stream.destroy;
+  stream.destroy = function (error, callback) {
+    stream._handle = null;
+    return originalDestroy.$call(this, error, callback);
+  };
+  stream.once("close", () => {
+    closed = true;
+    stream._handle = null;
+  });
+}
+
 function streamFdOf(item): number | undefined {
   const itemFd = ObjectHasOwn(item, "fd") ? item.fd : undefined;
   if (typeof itemFd === "number") return itemFd;
@@ -1810,7 +1884,8 @@ function streamFdOf(item): number | undefined {
   }
 
   const handle = item._handle;
-  const handleFd = handle ? handle.fd : undefined;
+  // A child's piped stdio is this process's end of the pipe, which its stream reads or writes; on Windows `fd` is -1.
+  const handleFd = handle && !handle[kPipeHandle] ? handle.fd : undefined;
   if (typeof handleFd === "number") return handleFd;
 
   if (item.destroyed) return undefined;

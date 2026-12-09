@@ -1,5 +1,8 @@
 //! `rustc_hash`, except that hashing bytes is a call. Inlined, it's 300 bytes of code for every map whose keys are strings.
 
+// The maps of `rustc_hash` are the standard library's too.
+#![allow(clippy::disallowed_types)]
+
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 

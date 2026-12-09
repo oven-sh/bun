@@ -51920,6 +51920,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/defaults-in-parentheses-in-patterns.test.ts": {
+    "default": 500,
+    "asan": 4000
+  },
   "cli/check/destructured-calls-in-cycles.test.ts": {
     "default": 1500,
     "asan": 6000

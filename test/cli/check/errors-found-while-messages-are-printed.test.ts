@@ -71,6 +71,28 @@ function round(...digits) {}
 `,
     ["2,7 TS7023", "2,24 TS7006", "3,15 TS2339", "5,1 TS7053"],
   ],
+  [
+    "what a function returns that is the argument of an untyped call, or is called",
+    "main.ts",
+    `export const table = {
+  width(columns: number) {
+    return this.cell + this.border;
+  },
+  rows() {
+    return untyped(function () {
+      return this;
+    } as () => any);
+  },
+  columns() {
+    return (function () {
+      return this;
+    } as () => any)();
+  },
+};
+declare const untyped: any;
+`,
+    ["2,3 TS7023", "3,17 TS2339", "3,29 TS2339"],
+  ],
 ] as [string, string, string, string[]][])("%s", async (_, name, source, expected) => {
   using dir = tempDir("check-errors-found-while-printing", {
     "tsconfig.json": JSON.stringify({

@@ -4726,7 +4726,7 @@ impl<'p, 's> Checker<'p, 's> {
         let checking = (self.context_checking).push(file, func, (contextual_signature, false));
         self.context_checking.checks[checking].has_check_mode =
             !(check_mode - CheckMode::SKIP_GENERIC_FUNCTIONS).is_empty()
-                || self.is_checking_argument();
+                || self.is_checking_argument(file, e);
         let (hir, bound) = (self.hir(file), self.bound(file));
         let f = &hir[func];
         // `getSignaturesOfType(getTypeOfSymbol(..))`. `resolveAnonymousTypeMembers` starts with

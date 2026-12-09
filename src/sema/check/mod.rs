@@ -1067,6 +1067,7 @@ impl<'s> Program<'s> {
             printing_closes_cycles: false,
             reprinting: false,
             printing_floors: Vec::new(),
+            untyped_calls: Vec::new(),
             predicate_floors: Vec::new(),
             serialized_types: Default::default(),
             context_free_level: usize::MAX,
@@ -3008,6 +3009,8 @@ pub struct Checker<'p, 's> {
     starts_of_discarded_errors: Vec<u32>,
     /// The height of `stack` when each `typeToStringEx` in progress began.
     printing_floors: Vec<usize>,
+    /// The height of `stack` in each `resolveUntypedCall` in progress.
+    untyped_calls: Vec<usize>,
     /// The height of `stack` when each `getTypePredicateFromBody` in progress began.
     predicate_floors: Vec<usize>,
     /// The calls resolved that way, each with its result, or `None` while it's being resolved.
@@ -6143,12 +6146,43 @@ impl<'p, 's> Checker<'p, 's> {
             )
     }
 
-    /// True if an argument of a call that's being resolved is being checked. `checkExpressionWithContextualType` does that with
-    /// a check mode.
-    fn is_checking_argument(&self) -> bool {
-        let is_check = |q: &&Query| matches!(q, Query::Expr(..) | Query::LiteralProp(..));
-        let mut below = self.stack.iter().rev().skip_while(is_check);
-        matches!(below.next(), Some(Query::Call(..)))
+    /// True if `e` is checked with a check mode, as `checkExpressionWithContextualType` checks an argument of a call that's
+    /// being resolved. `resolveUntypedCall` has none.
+    fn is_checking_argument(&self, file: FileId, e: ExprId) -> bool {
+        use crate::bind::Parent;
+        let is_check = |q: &Query| matches!(q, Query::Expr(..) | Query::LiteralProp(..));
+        let Some(at) = self.stack.iter().rposition(|q| !is_check(q)) else {
+            return false;
+        };
+        let Query::Call(of, call) = self.stack[at] else {
+            return false;
+        };
+        if of != file || self.untyped_calls.last() == Some(&(at + 1)) {
+            return false;
+        }
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let mut part = e;
+        loop {
+            part = match bound.parent_of_expr(part) {
+                Parent::Expr(around) if around == call => {
+                    return match hir[call].kind {
+                        ExprKind::Call(c) | ExprKind::New(c) => hir[c].callee != part,
+                        _ => true,
+                    };
+                }
+                Parent::Prop(p) if hir[p].kind != PropKind::Spread => bound.prop_owner[p.idx()],
+                Parent::Expr(around) if around.is_some() => match hir[around].kind {
+                    ExprKind::Array(_)
+                    | ExprKind::Cond { .. }
+                    | ExprKind::Binary { .. }
+                    | ExprKind::Assign { .. }
+                    | ExprKind::As { .. }
+                    | ExprKind::AsConst(_) => around,
+                    _ => return false,
+                },
+                _ => return false,
+            };
+        }
     }
 
     /// True if `checkExpressionCached` assigns the type of `e`, even if that isn't the only check of `e`, as for the body of

@@ -1400,6 +1400,7 @@ impl<'p, 's> Checker<'p, 's> {
         // resolved again, the arguments are already being checked, and they're checked again,
         // uncached (`checkExpression`), with no re-entrancy guard.
         let outer = (self.resolution_start != self.stack.len()).then(|| self.begin_recheck());
+        self.untyped_calls.push(self.stack.len());
         for arg in self.hir(file).ids(args) {
             let ty = self.type_of_expr(file, arg);
             // `checkSpreadExpression`
@@ -1407,6 +1408,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.check_iterated_type_of_spread_element(file, ty, operand);
             }
         }
+        self.untyped_calls.pop();
         if let Some(outer) = outer {
             self.end_recheck(outer);
         }

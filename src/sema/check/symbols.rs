@@ -3273,7 +3273,9 @@ impl<'p, 's> Checker<'p, 's> {
         // type of an object literal in it is newer than the widened one, and `removeSubtypes` removes the newer one.
         let rest = self.filter(default_ty, |c, member| {
             let widened = c.get_widened_type(member);
-            widened == member || !c.parts(present).contains(&widened)
+            widened == member
+                || !(c.parts(present).iter())
+                    .any(|&it| it == widened || c.is_same_literal_but_for_context(it, widened))
         });
         // Another default that reads the name has checked this one before the type of the pattern was widened.
         let default_ty = if rest == default_ty || self.is_read_by_default_in_pattern(file, pat) {
@@ -3285,6 +3287,19 @@ impl<'p, 's> Checker<'p, 's> {
         // existing literals isn't widened.
         let whole = self.union_reduced(&[present, default_ty]);
         self.widen_type_inferred_from_initializer(file, pat, whole)
+    }
+
+    /// True if both are the widened type of one object literal, which has `ObjectFlagsJSLiteral` only where it has no
+    /// contextual type.
+    fn is_same_literal_but_for_context(&self, a: TypeId, b: TypeId) -> bool {
+        let literal = |ty: TypeId| match *self.data(ty) {
+            TypeData::Anon {
+                origin: Origin::WidenedLiteral(file, e, is_js_literal, ..),
+                ..
+            } => Some(((file, e), is_js_literal)),
+            _ => None,
+        };
+        (literal(a).zip(literal(b))).is_some_and(|(a, b)| a.0 == b.0 && a.1 != b.1)
     }
 
     /// True if a default in the same pattern as the name `pat` reads that name, other than in a function.

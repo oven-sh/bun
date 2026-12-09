@@ -1,5 +1,6 @@
 //! Runs the install's `git` commands as child processes on the install thread's event loop.
 
+use bun_sort::SharedSort;
 use core::cell::Cell;
 use core::ffi::CStr;
 use core::sync::atomic::Ordering;
@@ -203,7 +204,7 @@ fn copy_linked_files(checkout: &bun_sys::Dir, tree: &[u8]) -> bun_sys::Maybe<()>
         .filter_map(|entry| strings::split_once_char(entry, b'\t'))
         .map(|(head, path)| (path, &head[..head.len().min(LINK.len())]))
         .collect();
-    entries.sort_unstable();
+    entries.shared_sort();
 
     // Read every symlink's target before replacing any, because a symlink can point to another
     // symlink. `None` marks an entry that is not a symlink, or one that git wrote no file for.
@@ -1449,7 +1450,8 @@ impl GitSubprocess {
 bun_spawn::link_impl_ProcessExit! {
     InstallGit for GitSubprocess => |this| {
         // SAFETY: `this` is the live runner installed via `set_exit_owner`.
-        on_process_exit(status, rusage) =>
-            RefPtr::init_ref(this).on_process_exit(status, rusage),
+        on_process_exit(status, rusage) => bun_removable_features::removable_body_behind_value!(Install, {
+            RefPtr::init_ref(this).on_process_exit(status, rusage)
+        }),
     }
 }

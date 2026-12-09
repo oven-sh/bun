@@ -158,15 +158,27 @@ impl Drop for ShellSubprocess {
 
 bun_spawn::link_impl_ProcessExit! {
     Shell for ShellSubprocess => |this| {
-        // Copied out: the callee may free `*this`.
-        on_process_exit(status, _rusage) => {
-            let was_foreground = (*this).ctrl_c_child.take().is_some();
-            (*this).cmd_parent.on_process_exit(was_foreground, &status)
-        },
+        on_process_exit(status, _rusage) => ShellSubprocess::on_process_exit(this, &status),
     }
 }
 
 impl ShellSubprocess {
+    /// # Safety
+    /// `this` installed the exit handler. It may be freed.
+    #[inline(never)]
+    unsafe fn on_process_exit(this: *mut Self, status: &Status) {
+        use bun_removable_features::removable_definition;
+        // The commands that run a script of `package.json` run it in the shell.
+        removable_definition!(Shell, Self::on_process_exit);
+        removable_definition!(Tools, Self::on_process_exit);
+        removable_definition!(Install, Self::on_process_exit);
+        removable_definition!(Create, Self::on_process_exit);
+        // SAFETY: fn contract. Copied out: the callee may free `*this`.
+        let (was_foreground, cmd) =
+            unsafe { ((*this).ctrl_c_child.take().is_some(), (*this).cmd_parent) };
+        cmd.on_process_exit(was_foreground, status)
+    }
+
     /// Returns the `Cmd` to call `on_stdin_writer_close` on.
     #[must_use]
     pub(crate) fn on_stdin_io(&mut self, event: IoEvent) -> Option<CmdHandle> {

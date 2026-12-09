@@ -9,6 +9,7 @@ pub use crate::node::{Kind, Node, NodeBases, NodeData, Part, RangeSet, ToNode};
 use crate::session::{Arena, ArenaBox, ArenaHashMap, ArenaVec, Session};
 use crate::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_alloc::BlockChunk;
+use bun_sort::SortByNumber;
 use std::borrow::Cow;
 use std::hint::cold_path;
 use std::marker::PhantomData;
@@ -53,6 +54,7 @@ macro_rules! define_id {
         impl Default for $name { #[inline] fn default() -> Self { Self::NONE } }
         impl From<u32> for $name { #[inline] fn from(v: u32) -> Self { $name(v) } }
         impl From<$name> for u32 { #[inline] fn from(v: $name) -> u32 { v.0 } }
+        bun_sort::id_key! { $name, |it| it.0, |number| $name(number); }
     )*};
 }
 pub(crate) use define_id;
@@ -91,6 +93,7 @@ define_id!(
     ParenId,
 );
 
+bun_sort::id_key! { Atom, |it| it.0, |number| Atom(number); }
 impl From<Atom> for u32 {
     #[inline]
     fn from(v: Atom) -> u32 {
@@ -3589,7 +3592,7 @@ impl<S: Storage> FileIn<S> {
                 Some((function, code))
             })
             .collect();
-        found.sort_unstable_by_key(|it| it.0.0);
+        found.sort_by_number(|it| it.0.0);
         found
     }
 

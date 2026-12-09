@@ -664,7 +664,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let atoms = &self.atoms();
                 shape
                     .props
-                    .shared_sort_by(|a, b| atoms.bytes(a.name).cmp(atoms.bytes(b.name)));
+                    .shared_sort_by_as_go(|a, b| atoms.bytes(a.name).cmp(atoms.bytes(b.name)));
                 // `patternForType`
                 if for_context == IncludePatternInType::Yes {
                     shape.literal = if has_computed_names {

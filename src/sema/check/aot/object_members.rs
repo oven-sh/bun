@@ -9,6 +9,7 @@ use crate::bind::Decl;
 use crate::hir::{ExprId, MemberKey};
 use crate::program::Sym;
 use crate::types::{IndexInfo, MapperId, Origin, Prop, PropSource, TypeData, TypeId};
+use bun_sort::SharedSort;
 use smallvec::SmallVec;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -206,7 +207,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 found.push(((place, self.atom_bytes(name)), member));
             }
         }
-        found.sort_unstable_by_key(|member| member.0);
+        found.shared_sort_by_key(|member| member.0);
         let found = found.into_iter().map(|member| member.1).collect();
         let methods = MethodsAbove {
             class: above,

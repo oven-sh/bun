@@ -13,7 +13,7 @@ use crate::bind::{
     SymbolId, UNREACHABLE, entered_clauses,
 };
 use crate::util::{FxHashSet, SharedSort};
-use bun_sort_by_number::{SortByNumber, number_of_pair};
+use bun_sort::{SortByNumber, number_of_pair};
 use smallvec::{SmallVec, smallvec};
 use std::ops::ControlFlow;
 use std::sync::{Arc, OnceLock};
@@ -6636,7 +6636,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         call_statements_by_symbol.sort_by_u32(|&(symbol, _)| symbol.0);
-        finally_block_ends.sort_unstable();
+        finally_block_ends.sort_numbers();
         finally_block_ends.dedup();
         NarrowingIndex {
             first_narrowing_node: first_nodes,

@@ -2,6 +2,7 @@
 //! decided on the canonical form (so `1 + 1` vs `2`, quote style or a reformat is not a change, and a branch that
 //! became dead is), what is shown is the author's text (comments, types, JSX and names intact).
 
+use bun_sort::SortByNumber;
 use std::collections::BTreeSet;
 
 use crate::cli::pm_diff_command::Threads;
@@ -172,7 +173,7 @@ impl Side {
         }
         first_mapped.pop();
         for &[from, to] in first_mapped.array_windows() {
-            mapped[from as usize..to as usize].sort_unstable();
+            mapped[from as usize..to as usize].sort_numbers();
         }
         Side {
             first_mapped,
@@ -314,16 +315,11 @@ pub(crate) fn project<'a>(
             .collect();
         // A line may fold away when the key vouches for it, it is only punctuation, or (having no image at all —
         // a directive, a lone comment) it loosely equals an image-less line on the other side.
-        let unseen_old: BTreeSet<Vec<u8>> = dels
-            .iter()
-            .filter(|d| so.no_image(d.old_no - 1) && !trivial(d.text))
-            .map(|d| loose(d.text))
-            .collect();
-        let unseen_new: BTreeSet<Vec<u8>> = ins
-            .iter()
-            .filter(|n| sn.no_image(n.new_no - 1) && !trivial(n.text))
-            .map(|n| loose(n.text))
-            .collect();
+        let (mut unseen_old, mut unseen_new) = (BTreeSet::new(), BTreeSet::new());
+        let dels_unseen = dels.iter().filter(|d| so.no_image(d.old_no - 1));
+        unseen_old.extend((dels_unseen.filter(|d| !trivial(d.text))).map(|d| loose(d.text)));
+        let ins_unseen = ins.iter().filter(|n| sn.no_image(n.new_no - 1));
+        unseen_new.extend((ins_unseen.filter(|n| !trivial(n.text))).map(|n| loose(n.text)));
         let ok = |side: &Side, line0: usize, text: &[u8], others: &BTreeSet<Vec<u8>>| {
             if side.no_image(line0) {
                 trivial(text) || others.contains(&loose(text))

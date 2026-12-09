@@ -3,6 +3,7 @@
 use super::alias::NewAlias;
 use super::links::FixedMapper;
 use super::*;
+use bun_sort::{SharedSort, SortByNumber};
 use smallvec::SmallVec;
 
 /// A set of function types with their mappers, at one bit each. The functions are numbered in the order in which they're
@@ -411,9 +412,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let mut pairs = stored.to_vec();
         // Clones of one declaration, and the `this` types of nested classes, share a key.
-        pairs.sort_by(|x, y| {
-            (declaration(x.0).cmp(&declaration(y.0))).then_with(|| self.content_order(x.0, y.0))
-        });
+        pairs.sort_short_by_number(|it| declaration(it.0));
+        for same in pairs.chunk_by_mut(|x, y| declaration(x.0) == declaration(y.0)) {
+            same.shared_sort_by(|x, y| self.content_order(x.0, y.0));
+        }
         pairs.into()
     }
 
@@ -1004,8 +1006,8 @@ impl<'p, 's> Checker<'p, 's> {
         let pool = &self.type_parameters_in.pool;
         assert_eq!(mentioned, pool[range.0 as usize..range.1 as usize]);
         let mut kept = pool[range.1 as usize..range.2 as usize].to_vec();
-        own.sort_unstable_by_key(|it| it.0);
-        kept.sort_unstable_by_key(|it| it.0);
+        own.sort_by_number(|it| it.0);
+        kept.sort_by_number(|it| it.0);
         assert_eq!(own, kept);
     }
 

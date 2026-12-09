@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use std::borrow::Cow;
 
 use bun_paths::basename;
@@ -97,7 +98,7 @@ pub(crate) fn lists_laid_anew_between_test_files() -> Vec<u32> {
     let holders = [&b"process"[..], b"Bun"].into_iter();
     let lists = holders.filter_map(|holder| find_locked_member_of_global(holder, b"argv"));
     let mut lists: Vec<u32> = lists.map(BuiltinId::to_wire).collect();
-    lists.sort_unstable();
+    lists.sort_numbers();
     lists
 }
 

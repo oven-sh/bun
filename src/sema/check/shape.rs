@@ -9,6 +9,7 @@ use crate::bind::{Decl, FnOwner, MemberOwner, Parent, SymbolId};
 use crate::table::Handle;
 use crate::util::{PositionSet, SharedSort, in_order_of_decimal_text};
 use bun_collections::index_sort;
+use bun_sort::SortByNumber;
 use smallvec::{SmallVec, smallvec};
 
 #[path = "unlisted_intersections.rs"]
@@ -123,8 +124,8 @@ impl<P: std::ops::DerefMut<Target = [u32]>> Names<P> {
     }
 }
 
-/// Two cache lines. The fields a lookup by name reads are in the first.
-#[repr(C, align(64))]
+/// The fields a lookup by name reads are in the first 32 bytes, so they share a cache line.
+#[repr(C, align(32))]
 pub struct Resolved<'s> {
     names: Names<ArenaBox<'s, [u32]>>,
     pub shape: Listed<'s>,
@@ -133,6 +134,8 @@ pub struct Resolved<'s> {
     /// Only meaningful with more than `FEW` properties: true if all their names are distinct.
     has_distinct_names: bool,
 }
+
+const _: () = assert!(size_of::<Resolved<'static>>() == 96);
 
 /// Every field is listed so that adding one is a compile error. The fields other than `shape` are derived from it, so
 /// they aren't visited.
@@ -578,7 +581,7 @@ impl SymbolOfSpread {
     }
 
     /// True if `put_on` would change nothing.
-    pub(super) fn is_on(self, shape: &Shape) -> bool {
+    pub(super) fn is_on(self, shape: &StoredShape) -> bool {
         (!self.is_non_inferrable() || shape.literal == Literalness::Partial)
             && (!self.contains_widening_type() || shape.contains_widening_type)
             && shape.symbol_declared_at == Some(self.declared_at)
@@ -664,7 +667,11 @@ impl<'s> Builder<'s> {
         self.position(name).is_some()
     }
     fn reserve(&mut self, more: usize) {
-        self.shape.props.reserve_exact(more);
+        // Each declaration, base type or constituent adds its own, and the arena keeps what is reallocated.
+        match self.shape.props.is_empty() {
+            true => self.shape.props.reserve_exact(more),
+            false => self.shape.props.reserve(more),
+        }
         let all = self.shape.props.len() + more;
         if all > FEW && all * 2 > self.names.slots.len() {
             self.reserve_names(all);
@@ -1054,7 +1061,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    fn shape_memo(&mut self, key: TypeId, build: impl FnOnce(&mut Self) -> Shape<'s>) -> Built<'p> {
+    fn shape_memo(&mut self, key: TypeId, build: impl FnMut(&mut Self) -> Shape<'s>) -> Built<'p> {
         self.shape_memo_or(key, build, |_| Shape::new_in(self.arena))
     }
 
@@ -1091,7 +1098,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `shape_memo` for a synthesized type. Its members are the lists of its own `shape`, so nothing is built, and none
     /// of the requests in the meantime that `shape_memo_bound` answers can occur.
-    fn members_of_synthesized_type(&mut self, key: TypeId, shape: &Shape) -> Built<'p> {
+    fn members_of_synthesized_type(&mut self, key: TypeId, shape: &StoredShape) -> Built<'p> {
         if let Some(shape_handle) = self.p.shapes.handle(&self.task, &key) {
             return Built {
                 resolved: self.p.shapes.at(&self.task, shape_handle),
@@ -1147,10 +1154,10 @@ impl<'p, 's> Checker<'p, 's> {
     fn shape_memo_or(
         &mut self,
         key: TypeId,
-        build: impl FnOnce(&mut Self) -> Shape<'s>,
-        meanwhile: impl FnOnce(&mut Self) -> Shape<'s>,
+        mut build: impl FnMut(&mut Self) -> Shape<'s>,
+        mut meanwhile: impl FnMut(&mut Self) -> Shape<'s>,
     ) -> Built<'p> {
-        self.shape_memo_bound(MemberBinding::Late, key, build, meanwhile)
+        self.shape_memo_bound(MemberBinding::Late, key, &mut build, &mut meanwhile)
     }
 
     /// `binding` is `MemberBinding::Early` if `build` resolves the members from `earlySymbols` and
@@ -1159,8 +1166,8 @@ impl<'p, 's> Checker<'p, 's> {
         &mut self,
         binding: MemberBinding,
         key: TypeId,
-        build: impl FnOnce(&mut Self) -> Shape<'s>,
-        meanwhile: impl FnOnce(&mut Self) -> Shape<'s>,
+        build: &mut dyn FnMut(&mut Self) -> Shape<'s>,
+        meanwhile: &mut dyn FnMut(&mut Self) -> Shape<'s>,
     ) -> Built<'p> {
         if let Some(shape_handle) = self.p.shapes.handle(&self.task, &key) {
             return Built {
@@ -1754,7 +1761,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let mut resolved = self.shape_memo_bound(
                     binding,
                     key,
-                    |c| {
+                    &mut |c| {
                         if are_provisional && key == ty {
                             c.mark_tainted_from(c.frames.len() - 1);
                         }
@@ -1764,7 +1771,7 @@ impl<'p, 's> Checker<'p, 's> {
                         let bases = BaseMembers::Inherited;
                         c.build_declared_shape(target, under, binding, bases, Some(key), Some(ty))
                     },
-                    |c| {
+                    &mut |c| {
                         // `resolveObjectTypeMembers`: the declared members, then the base types,
                         // then the members of those.
                         let is_bound = !c.is_late_binding(key);
@@ -2949,7 +2956,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `isStaticPrivateIdentifierProperty`
     pub(super) fn is_static_private_name(&self, prop: &Prop) -> bool {
         matches!(self.value_declaration_of_prop(prop), Some((file, Decl::Member(m))) if {
-            let member = &self.hir(file)[m];
+            let member = &self.trees_of_any_file(file).hir[m];
             matches!(member.key, PropKey::Private(_)) && member.flags.contains(Flags::STATIC)
         })
     }
@@ -3579,7 +3586,7 @@ impl<'p, 's> Checker<'p, 's> {
         if names.is_empty() {
             return None;
         }
-        names.sort_unstable_by_key(|it| (it.0, it.1));
+        names.sort_by_number(|it| (it.0, it.1));
         self.declared_names
             .push(DeclaredNames { symbol: sym, names });
         Some(self.declared_names.len() - 1)
@@ -3751,7 +3758,7 @@ impl<'p, 's> Checker<'p, 's> {
         // `resolveStructuredTypeMembers`: the members of a class need its base constructor type, so
         // a cycle is detected here.
         let _ = self.members(constructor);
-        self.quick_initializers.pop();
+        self.pop_quick_initializer();
         let is_frame_cacheable = self.leave(Query::BaseConstructor(class)).is_ok();
         if self.left_a_cycle {
             let stored = (self.end_scope_as(scope, false)).unwrap_or_else(|_| self.cycle_result());
@@ -4058,7 +4065,7 @@ impl<'p, 's> Checker<'p, 's> {
                     let bases = self.list(&bases);
                     List::Permanent(self.p.base_types.insert_ref(&self.task, sym, bases, stored))
                 }
-                None => List::Own(bases),
+                None => List::from(bases),
             },
         };
         // `popTypeResolution`: they were requested again while being resolved. The error is
@@ -4099,7 +4106,7 @@ impl<'p, 's> Checker<'p, 's> {
         // `return data.resolvedBaseTypes`
         let mut in_progress = self.base_types_so_far.iter().rev();
         let so_far = in_progress.find(|it| it.0 == sym);
-        let so_far = so_far.map_or_else(List::default, |it| List::Own(it.1.clone()));
+        let so_far = so_far.map_or_else(List::default, |it| List::from(it.1.clone()));
         let (Some(own), Some(head)) = (own, head) else {
             return so_far;
         };
@@ -6389,6 +6396,22 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// The type of `prop`, which was found in a type whose mapper is `outer`.
     pub fn type_of_prop(&mut self, prop: &Prop, outer: MapperId) -> TypeId {
+        self.type_of_prop_as::<true>(prop, outer)
+    }
+
+    /// `type_of_prop` if that's a unit type. No function type is one, so this avoids instantiating them: an array has
+    /// dozens of methods, and a type is never freed.
+    pub(super) fn unit_type_of_prop(&mut self, prop: &Prop, outer: MapperId) -> Option<TypeId> {
+        let ty = self.type_of_prop_as::<false>(prop, outer);
+        self.is_unit(ty).then_some(ty)
+    }
+
+    #[inline(always)]
+    fn type_of_prop_as<const INSTANTIATES_FUNCTIONS: bool>(
+        &mut self,
+        prop: &Prop,
+        outer: MapperId,
+    ) -> TypeId {
         let mut adds_undefined = false;
         let mut own_mapper = prop.mapper;
         // `base` is `links.resolvedType` of the instantiated symbol: the mapper has been applied.
@@ -6450,6 +6473,9 @@ impl<'p, 's> Checker<'p, 's> {
             // `getTypeOfInstantiatedSymbol`: for an inherited member, the mapper of the base type
             // that `resolveObjectTypeMembers` has instantiated.
             let mapper = self.compose_for_member(prop, own_mapper, outer);
+            if !INSTANTIATES_FUNCTIONS && self.skip_instantiation_of_function(base, mapper) {
+                return base;
+            }
             self.type_of_instantiated_symbol(base, mapper)
         } else {
             base
@@ -6594,7 +6620,8 @@ impl<'p, 's> Checker<'p, 's> {
         let Some((file, Decl::Member(m))) = self.files().value_declaration(sym) else {
             return false;
         };
-        let (hir, bound) = (self.hir(file), self.bound(file));
+        let trees = self.trees_of_any_file(file);
+        let (hir, bound) = (&trees.hir, &trees.bound);
         let (type_params, owner) = match bound.member_owner[m.idx()] {
             MemberOwner::Class(c) => (hir[c].type_params, bound.class_symbol[c.idx()]),
             MemberOwner::Interface(i) => (hir[i].type_params, bound.interface_symbol[i.idx()]),
@@ -9787,7 +9814,7 @@ impl<'p, 's> Checker<'p, 's> {
             };
             return List::Permanent(known);
         }
-        List::Own(signatures.to_vec())
+        List::from(signatures.to_vec())
     }
 
     /// `resolveUnionTypeMembers`: the call signatures, the construct signatures and the index
@@ -9796,7 +9823,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn resolve_union_type_members(
         &mut self,
         ty: TypeId,
-        meanwhile: impl FnOnce(&mut Self) -> Shape<'s>,
+        meanwhile: impl FnMut(&mut Self) -> Shape<'s>,
     ) -> Members<'p> {
         let built = self.shape_memo_or(
             ty,

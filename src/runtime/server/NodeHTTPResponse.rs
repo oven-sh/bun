@@ -30,20 +30,19 @@ bun_core::declare_scope!(NodeHTTPResponse, visible);
 mod connection {
     use super::Flags;
     use bun_uws as uws;
-    use core::cell::Cell;
 
-    pub(super) struct Connection(Cell<Option<uws::AnyResponse>>);
+    pub(super) struct Connection(uws::ResponseCell);
 
     const _: () = assert!(size_of::<Connection>() == size_of::<Option<uws::AnyResponse>>());
 
     impl Connection {
-        pub(super) fn new(raw_response: uws::AnyResponse) -> Self {
-            Self(Cell::new(Some(raw_response)))
+        pub(super) fn new(raw_response: uws::StoredResponse) -> Self {
+            Self(uws::ResponseCell::new(raw_response))
         }
 
         /// To send bytes or change the state of the response in flight. Only for the current response.
         #[inline]
-        pub(super) fn writer(&self, flags: Flags) -> Option<uws::AnyResponse> {
+        pub(super) fn writer(&self, flags: Flags) -> Option<uws::AnyResponse<'_>> {
             if flags.contains(Flags::CURRENT) {
                 self.0.get()
             } else {
@@ -53,13 +52,13 @@ mod connection {
 
         /// To read the connection's state or control the reads of the request. Also for a queued response.
         #[inline]
-        pub(super) fn reader(&self) -> Option<uws::AnyResponse> {
+        pub(super) fn reader(&self) -> Option<uws::AnyResponse<'_>> {
             self.0.get()
         }
 
         /// The socket closed, or the server socket took the connection back.
         pub(super) fn release(&self) {
-            self.0.set(None);
+            self.0.clear();
         }
     }
 }
@@ -449,12 +448,12 @@ impl NodeHTTPResponse {
     // ─────────────────────────────────────────────────────────────────────────
 
     #[inline]
-    pub(crate) fn writer(&self) -> Option<uws::AnyResponse> {
+    pub(crate) fn writer(&self) -> Option<uws::AnyResponse<'_>> {
         self.connection.writer(self.flags.get())
     }
 
     #[inline]
-    pub(crate) fn reader(&self) -> Option<uws::AnyResponse> {
+    pub(crate) fn reader(&self) -> Option<uws::AnyResponse<'_>> {
         self.connection.reader()
     }
 
@@ -1217,8 +1216,8 @@ fn strict_content_length_as_given(length: JsLocal<'_>) -> Option<Option<f64>> {
 #[inline(always)]
 fn http1_response(response: uws::AnyResponse) -> Option<(bool, *mut c_void)> {
     match response {
-        uws::AnyResponse::TCP(tcp) => Some((false, tcp.cast::<c_void>())),
-        uws::AnyResponse::SSL(ssl) => Some((true, ssl.cast::<c_void>())),
+        uws::AnyResponse::TCP(_) => Some((false, response.as_ptr())),
+        uws::AnyResponse::SSL(_) => Some((true, response.as_ptr())),
         uws::AnyResponse::H3(_) | uws::AnyResponse::H2(_) => None,
     }
 }
@@ -1386,8 +1385,8 @@ impl NodeHTTPResponse {
         type WriteHead =
             extern "C" fn(&JSGlobalObject, *const u8, usize, JSValue, u32, u32, *mut c_void);
         let (write_head, response): (WriteHead, *mut c_void) = match self.writer() {
-            Some(uws::AnyResponse::TCP(tcp)) => (NodeHTTPServer__writeHead_http, tcp.cast()),
-            Some(uws::AnyResponse::SSL(ssl)) => (NodeHTTPServer__writeHead_https, ssl.cast()),
+            Some(r @ uws::AnyResponse::TCP(_)) => (NodeHTTPServer__writeHead_http, r.as_ptr()),
+            Some(r @ uws::AnyResponse::SSL(_)) => (NodeHTTPServer__writeHead_https, r.as_ptr()),
             Some(uws::AnyResponse::H3(_) | uws::AnyResponse::H2(_)) => {
                 bun_core::Output::panic(format_args!("node:http responses are always HTTP/1"));
             }
@@ -2911,6 +2910,7 @@ fn capture_headers(request: &bun_http1::request::Request<'_>) -> (Vec<u8>, Dispa
 
 /// # Safety
 /// The pointers are valid for the call, and `*node_response_ptr` is null.
+/// `response_ptr` is an `HttpResponse<is_ssl>`. The caller registers the result with that response's server socket.
 #[unsafe(no_mangle)]
 pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
     any_server_tag: u64,
@@ -2938,10 +2938,15 @@ pub(crate) unsafe extern "C" fn NodeHTTPResponse__createForJS(
     *hands_off_head = method == HttpMethod::CONNECT
         || !*has_body && bits.contains(Dispatch::CONNECTION_UPGRADE | Dispatch::HAS_UPGRADE);
 
-    let raw_response = if is_ssl != 0 {
-        uws::AnyResponse::SSL(response_ptr.cast())
-    } else {
-        uws::AnyResponse::TCP(response_ptr.cast())
+    // SAFETY: fn contract. The server socket sets `SOCKET_CLOSED` when it closes, and calls `take_back_connection`
+    // when the connection leaves HTTP. Unchecked invariant of this type: the response must not be used after the
+    // connection has left HTTP, or after the tick in which the socket closed.
+    let raw_response = unsafe {
+        uws::StoredResponse::new(if is_ssl != 0 {
+            uws::AnyResponse::SSL(&*response_ptr.cast())
+        } else {
+            uws::AnyResponse::TCP(&*response_ptr.cast())
+        })
     };
 
     let response = RefPtr::new(NodeHTTPResponse {

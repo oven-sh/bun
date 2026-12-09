@@ -8,6 +8,7 @@ use bun_aot::load::source_provider::{
     ComponentFile, DataFailure, DeferredLoad, Failed, LoadRequest, Loaded, ModuleName,
     PathsOfProgram, RefusedText, Resolution, ResolveRequest, SourceFile,
 };
+use bun_aot::module_list::ModuleInput;
 use bun_aot::{SourceProvider, WithoutServices};
 use bun_ast::{ASTMemoryAllocator, Loader, Log, Msg, SideEffects};
 use bun_core::ZBox;
@@ -28,6 +29,7 @@ use bun_sema::hir_from_data::DataModule;
 use bun_sema::resolve::{AOT_CONDITION, CodeFailure, CodeImportKind, FileSearch, FoundCode, Host};
 use bun_sema::util::FxHashSet;
 use bun_sema_driver::host::{from_native, is_below_backslash, is_regular_file, to_native};
+use bun_sort::SharedSort;
 use bun_threading::Guarded;
 use core::ptr::NonNull;
 
@@ -321,7 +323,7 @@ fn list_files_below(folder: &[u8]) -> Vec<Vec<u8>> {
             pending.extend(folders.into_iter().filter(|it| !is_store(it)));
         }
     }
-    below.sort_unstable();
+    below.shared_sort();
     below
 }
 
@@ -563,7 +565,7 @@ impl BundlerServices {
         let mut files = core::mem::take(&mut *self.files_for_file_system.lock());
         let (found, seen) = (&mut files.data_found_by_patterns, &mut files.code_seen);
         for paths in [found, seen, &mut files.implicitly_embedded] {
-            paths.sort_unstable();
+            paths.shared_sort();
             paths.dedup();
         }
         let key = |kept: &(Box<[u8]>, Msg)| {
@@ -571,11 +573,17 @@ impl BundlerServices {
             let place = place.map(|it| (it.file.clone(), it.line, it.column));
             (place, kept.1.data.text.clone())
         };
-        files.warnings_if_not_embedded.sort_by_cached_key(key);
+        files
+            .warnings_if_not_embedded
+            .shared_sort_by_cached_key(key);
         files
             .warnings_if_not_embedded
             .dedup_by_key(|kept| key(kept));
         files
+    }
+
+    pub(crate) fn take_inputs_of_pages(&self) -> Vec<ModuleInput> {
+        self.embedded.take_inputs_of_pages()
     }
 
     pub(crate) fn shut_down(self) -> Vec<OutputFile> {
@@ -950,7 +958,7 @@ impl SourceProvider for BundlerServices {
         let files = self.files_for_file_system.lock();
         let embedded = files.implicitly_embedded.iter();
         let mut paths: Vec<Vec<u8>> = embedded.map(|it| it.to_vec()).collect();
-        paths.sort_unstable();
+        paths.shared_sort();
         paths.dedup();
         paths
     }

@@ -462,7 +462,7 @@ fn long_lists_lie_in_one_block_in_order() {
         assert!(matches!(hir[index].kind, ExprKind::Index { obj, .. } if obj == object));
         let exprs = hir.exprs.as_ptr_range();
         let fns = hir.fns.as_ptr_range();
-        let gap = fns.start as usize - exprs.end as usize;
+        let gap = exprs.start as usize - fns.end as usize;
         assert!(gap < 1024, "nothing but the other lists lies between them");
     });
 }

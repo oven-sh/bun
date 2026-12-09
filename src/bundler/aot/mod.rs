@@ -30,6 +30,7 @@ use bun_resolver::package_names::{
     BuildPaths, FurtherPackageName, PackageName, PathAlias, add_hidden_names, add_written_names,
 };
 use bun_sema_driver::Libs;
+use bun_sort::SharedSort;
 use core::ptr::NonNull;
 pub use database_log::read_database_with_log;
 pub use metafile::{MetafileFiles, MetafileOutput, write_metafile, write_metafile_files};
@@ -217,6 +218,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
     let refused_data = services.take_refused_data();
     let files_for_file_system = services.take_files_for_file_system();
     let found_beside_engine = services.take_names_of_packages();
+    let inputs_of_pages = services.take_inputs_of_pages();
     let embedded = services.shut_down();
     let (package_names, path_aliases) = match &result {
         // A program that runs in place asks the disk, and one entry point is loaded by nobody.
@@ -275,7 +277,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             imported: name.public_path_for_import.clone(),
             hides_other_paths: false,
         }));
-        further_package_names.sort_by(|a, b| a.path.cmp(&b.path));
+        further_package_names.shared_sort_by(|a, b| a.path.cmp(&b.path));
     }
     drop(bundle);
     bun_sema_driver::wake_idle_region_threads();
@@ -295,6 +297,9 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             });
             let prefixed_forms = core::mem::take(&mut compilation.prefixed_forms);
             let mut build = output::finish_build(compilation, &names, embedded);
+            if let Some(modules) = &mut build.modules {
+                metafile::add_inputs_of_pages(modules, inputs_of_pages);
+            }
             build.is_source_replaced = is_source_replaced;
             build.package_names = package_names;
             build.further_package_names = further_package_names;

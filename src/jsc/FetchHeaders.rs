@@ -1,11 +1,9 @@
-use core::ffi::c_void;
-
 use crate::webcore_types::BodyFacts;
 use crate::{JSGlobalObject, JSValue, JsResult, WrapperGuard, host_fn};
 use bun_core::ffi::FfiSlice;
 use bun_core::{EncodedSlice, String as BunString, StringPointer};
 use bun_http_types::ETag::{HeaderEntryColumns as _, Headers};
-use bun_uws::ResponseKind;
+use bun_uws::{AnyResponse, ErasedResponse, ResponseKind};
 
 bun_opaque::opaque_handle! {
     /// Opaque C++ `WebCore::FetchHeaders` handle (ref-counted on the C++ side; see `HeadersRef`).
@@ -63,18 +61,15 @@ unsafe extern "C" {
     );
     safe fn WebCore__FetchHeaders__isEmpty(arg0: &FetchHeaders) -> bool;
     safe fn WebCore__FetchHeaders__toJS(arg0: &FetchHeaders, arg1: &JSGlobalObject) -> JSValue;
-    // safe: `FetchHeaders` is an opaque ZST handle (`&` ≡ non-null `*mut`);
-    // `arg2` is an opaque handle to a C++-owned uWS response (never dereferenced
-    // as Rust data).
-    safe fn WebCore__FetchHeaders__toUWSResponse(
+    safe fn WebCore__FetchHeaders__toUWSResponse<'r>(
         arg0: &FetchHeaders,
-        kind: ResponseKind,
-        arg2: *mut c_void,
+        kind: ResponseKind<'r>,
+        arg2: ErasedResponse<'r>,
     );
-    safe fn WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade(
+    safe fn WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade<'r>(
         arg0: &FetchHeaders,
-        ssl: bool,
-        arg1: *mut c_void,
+        kind: ResponseKind<'r>,
+        arg1: ErasedResponse<'r>,
     );
     safe fn WebCore__FetchHeaders__createFromH3(arg0: &bun_uws::H3::Request) -> HeadersRef;
 
@@ -159,13 +154,15 @@ impl FetchHeaders {
         WebCore__FetchHeaders__isEmpty(self)
     }
 
-    pub fn to_uws_response(&self, kind: ResponseKind, uws_response: *mut c_void) {
-        WebCore__FetchHeaders__toUWSResponse(self, kind, uws_response)
+    pub fn to_uws_response(&self, res: AnyResponse) {
+        res.with_erased(|kind, res| WebCore__FetchHeaders__toUWSResponse(self, kind, res))
     }
 
     /// For the 101 response of an HTTP/1 WebSocket upgrade. Skips headers that `upgrade()` writes.
-    pub fn to_uws_response_for_websocket_upgrade(&self, ssl: bool, uws_response: *mut c_void) {
-        WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade(self, ssl, uws_response)
+    pub fn to_uws_response_for_websocket_upgrade(&self, res: AnyResponse) {
+        res.with_erased(|kind, res| {
+            WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade(self, kind, res)
+        })
     }
 
     /// `value`'s tag carries its encoding, and a `WTFStringImpl`-tagged value

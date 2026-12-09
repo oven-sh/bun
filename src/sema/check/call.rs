@@ -1096,9 +1096,11 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         };
         let (call, c) = match hir[parent].kind {
-            ExprKind::Call(c) if hir[c].callee == e => (parent, c),
+            ExprKind::Call(c) if hir[c].callee == e => (Some(parent), c),
+            // The copy has no types, but what is written there calls the factory, whose parameters may have them.
             ExprKind::Binary { left, right, .. } if left == e => {
-                (right, hir.copied_factory_of(parent)?.call)
+                let copied = hir.copied_factory_of(parent)?;
+                (hir.is_js.then_some(right), copied.call)
             }
             _ => return None,
         };
@@ -1123,12 +1125,13 @@ impl<'p, 's> Checker<'p, 's> {
         Some(self.sig_return(signature))
     }
 
+    /// `call`: the call whose arguments get no contextual type from it.
     fn iife_param_type_from_args(
         &mut self,
         file: FileId,
         func: FnId,
         index: usize,
-        call: ExprId,
+        call: Option<ExprId>,
         args: IdList<ExprId>,
     ) -> Option<TypeId> {
         let hir = self.hir(file);
@@ -1149,9 +1152,11 @@ impl<'p, 's> Checker<'p, 's> {
             Some(&Arg::Expr(a)) => {
                 // `links.resolvedSignature = c.anySignature`: the contextual type of the argument is
                 // what is being computed.
-                self.iife_resolving.push((file, call));
+                self.iife_resolving.extend(call.map(|call| (file, call)));
                 let ty = self.with_flow_loops_visible(|c| c.type_of_expr(file, a));
-                self.iife_resolving.pop();
+                if call.is_some() {
+                    self.iife_resolving.pop();
+                }
                 Some(self.widen_literal(ty))
             }
             Some(&(Arg::Type(ty, ..) | Arg::Spread(ty, ..) | Arg::SpreadElement(ty, ..))) => {
@@ -1941,7 +1946,7 @@ impl<'p, 's> Checker<'p, 's> {
             if !s.type_args.is_empty() || !self.has_correct_arity(s, candidate, &params) {
                 return None;
             }
-            if !self.is_signature_applicable(s, candidate, relation, CheckMode::empty(), false) {
+            if !self.is_signature_applicable(s, candidate, relation, CheckMode::empty(), None) {
                 s.candidates_for_argument_error.push(candidate);
                 return None;
             }
@@ -1994,8 +1999,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
             }
-            if !self.is_signature_applicable(s, check_candidate, relation, s.arg_check_mode, false)
-            {
+            if !self.is_signature_applicable(s, check_candidate, relation, s.arg_check_mode, None) {
                 s.candidates_for_argument_error.push(check_candidate);
                 continue;
             }
@@ -2022,7 +2026,7 @@ impl<'p, 's> Checker<'p, 's> {
                     check_candidate,
                     relation,
                     CheckMode::empty(),
-                    false,
+                    None,
                 ) {
                     s.candidates_for_argument_error.push(check_candidate);
                     continue;
@@ -2049,70 +2053,7 @@ impl<'p, 's> Checker<'p, 's> {
             return self.infer_jsx_type_arguments(file, call, signature, check_mode, context);
         }
         if matches!(s.node, CallLike::Call(_)) {
-            let mut skip_binding_patterns = true;
-            for i in 0..context.params.len() {
-                skip_binding_patterns =
-                    skip_binding_patterns && self.has_default(context.params[i]);
-            }
-            let context_flags = if skip_binding_patterns {
-                ContextFlags::SKIP_BINDING_PATTERNS
-            } else {
-                ContextFlags::empty()
-            };
-            if let Some(contextual_type) = self.contextual_type(file, call, context_flags) {
-                let inference_target_type = self.return_type_in_chain(file, call, signature);
-                if self.could_contain_type_variables(inference_target_type) {
-                    let outer_context = self.get_inference_context(file, call);
-                    let is_from_binding_pattern = !skip_binding_patterns && {
-                        self.requested_assignment_target = None;
-                        self.contextual_type(file, call, ContextFlags::SKIP_BINDING_PATTERNS)
-                            != Some(contextual_type)
-                            || self.is_contextual_type_newly_created(contextual_type)
-                    };
-                    if !is_from_binding_pattern {
-                        // `getMapperFromContext(cloneInferenceContext(outerContext, InferenceFlagsNoDefault))`
-                        let instantiated_type = outer_context
-                            .and_then(|level| {
-                                self.with_inference_context(level, |c, outer| {
-                                    let mut clone = Self::clone_inference_context(outer, true);
-                                    let outer_mapper = c.fixing_mapper(&mut clone, contextual_type);
-                                    c.instantiate(contextual_type, outer_mapper)
-                                })
-                            })
-                            .unwrap_or(contextual_type);
-                        let inference_source_type =
-                            match self.single_call_signature(instantiated_type) {
-                                Some(generic) if !self.sig_type_params(generic).is_empty() => {
-                                    let plain = self.without_filling_in_type_arguments(generic);
-                                    self.type_of_signature(plain, false)
-                                }
-                                _ => instantiated_type,
-                            };
-                        self.infer(
-                            context,
-                            inference_source_type,
-                            inference_target_type,
-                            PRIORITY_RETURN,
-                        );
-                    }
-                    let mut return_context =
-                        Inference::for_params(&context.params, Some(signature));
-                    return_context.any_default = context.any_default;
-                    let return_source_type = match outer_context {
-                        Some(level) => {
-                            self.instantiate_with_outer_return_mapper(level, contextual_type)
-                        }
-                        None => contextual_type,
-                    };
-                    self.infer(
-                        &mut return_context,
-                        return_source_type,
-                        inference_target_type,
-                        0,
-                    );
-                    context.return_context = Self::clone_inferred_part_of_context(&return_context);
-                }
-            }
+            self.infer_from_contextual_type(s, signature, context);
         }
         // `getTypeAtPosition(signature, i)` for every argument.
         let params = self.sig_params_up_to(signature, args.len());
@@ -2155,6 +2096,80 @@ impl<'p, 's> Checker<'p, 's> {
             self.infer(context, spread_type, rest, 0);
         }
         self.inference_mapper(context)
+    }
+
+    /// The part of `inferTypeArguments` about the contextual type of a call. FOR STACK: it isn't inlined, because what it builds
+    /// takes 2 KB, and a ring of generic functions recurses in the rest of `infer_type_arguments`.
+    #[inline(never)]
+    fn infer_from_contextual_type(
+        &mut self,
+        s: &CallState<'_>,
+        signature: SigId,
+        context: &mut Box<Inference>,
+    ) {
+        let (file, call) = (s.file, s.call);
+        let mut skip_binding_patterns = true;
+        for i in 0..context.params.len() {
+            skip_binding_patterns = skip_binding_patterns && self.has_default(context.params[i]);
+        }
+        let context_flags = if skip_binding_patterns {
+            ContextFlags::SKIP_BINDING_PATTERNS
+        } else {
+            ContextFlags::empty()
+        };
+        if let Some(contextual_type) = self.contextual_type(file, call, context_flags) {
+            let inference_target_type = self.return_type_in_chain(file, call, signature);
+            if self.could_contain_type_variables(inference_target_type) {
+                let outer_context = self.get_inference_context(file, call);
+                let is_from_binding_pattern = !skip_binding_patterns && {
+                    self.requested_assignment_target = None;
+                    self.contextual_type(file, call, ContextFlags::SKIP_BINDING_PATTERNS)
+                        != Some(contextual_type)
+                        || self.is_contextual_type_newly_created(contextual_type)
+                };
+                if !is_from_binding_pattern {
+                    // `getMapperFromContext(cloneInferenceContext(outerContext, InferenceFlagsNoDefault))`
+                    let instantiated_type = outer_context
+                        .and_then(|level| {
+                            self.with_inference_context(level, |c, outer| {
+                                let mut clone = Self::clone_inference_context(outer, true);
+                                let outer_mapper = c.fixing_mapper(&mut clone, contextual_type);
+                                c.instantiate(contextual_type, outer_mapper)
+                            })
+                        })
+                        .unwrap_or(contextual_type);
+                    let inference_source_type = match self.single_call_signature(instantiated_type)
+                    {
+                        Some(generic) if !self.sig_type_params(generic).is_empty() => {
+                            let plain = self.without_filling_in_type_arguments(generic);
+                            self.type_of_signature(plain, false)
+                        }
+                        _ => instantiated_type,
+                    };
+                    self.infer(
+                        context,
+                        inference_source_type,
+                        inference_target_type,
+                        PRIORITY_RETURN,
+                    );
+                }
+                let mut return_context = Inference::for_params(&context.params, Some(signature));
+                return_context.any_default = context.any_default;
+                let return_source_type = match outer_context {
+                    Some(level) => {
+                        self.instantiate_with_outer_return_mapper(level, contextual_type)
+                    }
+                    None => contextual_type,
+                };
+                self.infer(
+                    &mut return_context,
+                    return_source_type,
+                    inference_target_type,
+                    0,
+                );
+                context.return_context = Self::clone_inferred_part_of_context(&return_context);
+            }
+        }
     }
 
     /// True if the `getContextualType` call that just returned `contextual_type` created it, so no
@@ -3018,7 +3033,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return List::Permanent(ordered);
             }
         }
-        List::Own(ordered.into_vec())
+        List::from(ordered.into_vec())
     }
 
     /// Returns the second half of an entry of `candidate_orders`, if the first half is `sigs`.
@@ -3344,10 +3359,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getResolvedSignature` calls it: the callee is checked with `resolvingSignature` in place
     /// and the resolution stack reset. Returns true if the call is deferred.
     pub(super) fn defers_call_of_generic_function(&mut self, file: FileId, e: ExprId) -> bool {
-        let is_in_progress = self
-            .stack
-            .iter()
-            .any(|q| matches!(*q, Query::Call(f, c) if f == file && c == e));
+        let is_in_progress = self.is_in_flight(Query::Call(file, e));
         if !self.enter(Query::Call(file, e)) {
             return false;
         }

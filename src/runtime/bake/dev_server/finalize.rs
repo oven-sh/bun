@@ -90,7 +90,7 @@ fn finalize_bundle_cleanup(dev: &mut DevServer, had_sent_hmr_event: bool) {
             dev.serve_client_script(
                 deferred.route_bundle_index,
                 deferred.generation,
-                response,
+                response.get(),
                 method,
             );
         }
@@ -1195,11 +1195,13 @@ fn finalize_bundle_inner(
             Handler::ServerHandler(saved) => dev.on_framework_request_with_bundle(
                 req.route_bundle_index,
                 SavedRequestUnion::Saved(&saved),
-                saved.response,
+                saved.response.get(),
             )?,
-            Handler::BundledHtmlPage(ram) => {
-                dev.on_html_request_with_bundle(req.route_bundle_index, ram.response, ram.method)
-            }
+            Handler::BundledHtmlPage(ram) => dev.on_html_request_with_bundle(
+                req.route_bundle_index,
+                ram.response.get(),
+                ram.method,
+            ),
         }
     }
     Ok(())

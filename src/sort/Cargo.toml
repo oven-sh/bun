@@ -1,5 +1,5 @@
 [package]
-name = "bun_sort_by_number"
+name = "bun_sort"
 version.workspace = true
 edition.workspace = true
 

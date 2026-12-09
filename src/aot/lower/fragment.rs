@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests;
 
+use bun_sort::{NumberKey, SortByNumber};
 use core::hash::Hash;
 use core::mem::{replace, take};
 
@@ -10,7 +11,7 @@ use bun_sema::atom::Atom;
 use bun_sema::check::aot::TypeIdentity;
 use bun_sema::erasure::PackedTypeRanges;
 use bun_sema::program::FileId;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::CheckerTypeId;
 use super::convert::FamilyFacts;
@@ -19,8 +20,8 @@ use super::tables::{SharedTables, TableLengths, TaskState, UnitTables};
 use crate::builtins::id::BuiltinId;
 use crate::ir::generated::{
     Data, DeclaredRecord, EvalScope, ExpectedResult, Field, Function, FunctionRole,
-    FunctionVisibility, Layout, LayoutFlags, ModuleInstance, ModuleLink, RuntimeFunctionEntry,
-    SourcePositions, SourceRange, Variable,
+    FunctionVisibility, Layout, LayoutFlags, ModuleInstance, ModuleLink, ModuleReferenceKind,
+    RuntimeFunctionEntry, SourcePositions, SourceRange, Variable,
 };
 use crate::ir::{
     DataId, EvalScopeId, ExpectedResultId, FunctionId, FunctionKey, Id, LayoutId, LayoutKey,
@@ -39,6 +40,8 @@ pub struct ModuleFragment {
     /// In the order of their starts.
     pub appended_texts: Vec<AppendedText>,
     pub throws_at_load: bool,
+    /// The code names a variable of each, and the `import()` that would load it is never reached.
+    pub files_named_without_load: Vec<FileId>,
 }
 
 /// An evaluated string, which the loader has put behind the text of a file.
@@ -54,6 +57,9 @@ pub struct NameOfHeir {
     pub heir: LayoutId,
     pub parent_is_parameter: bool,
     pub name: PropertyKeyId,
+}
+bun_sort::number_key! {
+    NameOfHeir: (LayoutId, bool, PropertyKeyId), |it| (it.heir, it.parent_is_parameter, it.name);
 }
 
 pub struct Fragment {
@@ -237,8 +243,8 @@ fn add_record<I: Id, R>(records: &mut Vec<(I, R)>, count_in_tables: &mut u32, re
     id
 }
 
-fn sort_and_dedup<T: Ord>(mut list: Vec<T>) -> Vec<T> {
-    list.sort_unstable();
+fn sort_and_dedup<T: NumberKey + PartialEq>(mut list: Vec<T>) -> Vec<T> {
+    list.sort_numbers();
     list.dedup();
     list
 }
@@ -573,6 +579,30 @@ impl FragmentBuilder {
         }
     }
 
+    /// `owners`: `ModuleGraph::owners_behind_import_calls`. A body has no blocks that are never reached, but the functions that they make are lowered.
+    pub(crate) fn find_files_named_without_load(&self, owners: &[(FileId, FileId)]) -> Vec<FileId> {
+        if owners.is_empty() {
+            return Vec::new();
+        }
+        let (mut loaded, mut named) = (FxHashSet::default(), FxHashSet::default());
+        for (_, function) in &self.functions {
+            function.body.for_each_reference(&mut |it| match it {
+                Reference::Module(module, ModuleReferenceKind::Target) => {
+                    loaded.insert(self.module_keys.key_of(module));
+                }
+                Reference::Variable(variable) => {
+                    let owner = self.variable_keys.key_of(variable).home_file();
+                    named.extend(owner.filter(|&owner| owner != self.file));
+                }
+                _ => {}
+            });
+        }
+        let unloaded = owners.iter().filter(|(imported, owner)| {
+            !loaded.contains(&ModuleRef::File(*imported)) && named.remove(owner)
+        });
+        unloaded.map(|&(_, owner)| owner).collect()
+    }
+
     fn note_what_is_built(&mut self, reference: Reference) {
         match reference {
             Reference::Layout(layout) => self.note_allocation(layout),
@@ -859,19 +889,19 @@ impl FragmentBuilder {
         if !self.layouts_named_in_parts.is_empty() {
             self.layouts_named_in_file
                 .append(&mut self.layouts_named_in_parts);
-            self.layouts_named_in_file.sort_unstable();
+            self.layouts_named_in_file.sort_numbers();
             self.layouts_named_in_file.dedup();
         }
-        self.layouts_named_in_file.sort_unstable();
-        self.allocated_layouts.sort_unstable();
-        self.names_of_heirs.sort_unstable();
+        self.layouts_named_in_file.sort_numbers();
+        self.allocated_layouts.sort_numbers();
+        self.names_of_heirs.sort_numbers();
         self.names_of_heirs.dedup();
-        self.written_keys.sort_unstable();
+        self.written_keys.sort_numbers();
         for key in &self.read_keys {
             self.marks.keys_read[key.index() / 64] = 0;
         }
         self.read_keys.shrink_to_fit();
-        self.keys_laid_by_descriptors.sort_unstable();
+        self.keys_laid_by_descriptors.sort_numbers();
         self.keys_laid_by_descriptors.dedup();
 
         let tables = Box::new(UnitTables {

@@ -38,6 +38,7 @@ use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier};
 use bun_sema::program::{FileId, Sym};
 use bun_sema::resolve::ExternalKind;
 use bun_sema::util::SharedSort;
+use bun_sort::SortByNumber;
 use core::ops::Range;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::hash_map::Entry;
@@ -1300,6 +1301,21 @@ impl RecordBuilder<'_, '_, '_> {
                 unreachable!("a file is never a Runtime or External module")
             }
         }
+        // The engine refuses code that names a variable of a module to which no request or load leads. This request evaluates nothing.
+        for &named in &fragment.files_named_without_load {
+            let target = input.id_of(file.project, ModuleRef::File(named));
+            if !record.requests.iter().any(|it| it.target == target) {
+                record.requests.push(generated::ModuleRequest {
+                    target,
+                    phase: ImportPhase::Evaluation,
+                    is_dynamic_star_export: false,
+                    kind: ModuleRequestKind::Require,
+                    completes: false,
+                    is_hoisted: false,
+                    star_place: None,
+                });
+            }
+        }
         record
     }
 
@@ -1453,7 +1469,7 @@ impl RecordBuilder<'_, '_, '_> {
         if says_nothing_new || places.contains(&modules::NO_STAR_PLACE) {
             places.clear();
         }
-        places.sort_unstable();
+        places.sort_numbers();
         let rank_of = |request: &modules::ModuleRequest| {
             let is_ranked = is_star(request) && !places.is_empty();
             is_ranked.then(|| places.partition_point(|&place| place < request.star_place) as u32)

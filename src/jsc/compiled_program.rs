@@ -1094,6 +1094,7 @@ mod settings_for_debugging {
     unsafe extern "C" {
         safe fn Bun__AOT__setVerbose(is_verbose: bool);
         fn Bun__AOT__startOrderRecording(path: *const core::ffi::c_char) -> super::Bytes;
+        fn Bun__AOT__startLayoutRecording(path: *const core::ffi::c_char) -> super::Bytes;
         safe fn Bun__AOT__recordsOrder() -> bool;
     }
 
@@ -1115,22 +1116,32 @@ mod settings_for_debugging {
         if !Bun__AOT__recordsOrder() {
             return;
         }
-        let Some(path) = bun_core::env_var::BUN_AOT_ORDER_OUT.get_not_empty() else {
-            return;
-        };
+        if let Some(path) = bun_core::env_var::BUN_AOT_ORDER_OUT.get_not_empty() {
+            start_recording("BUN_AOT_ORDER_OUT", path, Bun__AOT__startOrderRecording);
+        }
+        if let Some(path) = bun_core::env_var::BUN_AOT_LAYOUT_OUT.get_not_empty() {
+            start_recording("BUN_AOT_LAYOUT_OUT", path, Bun__AOT__startLayoutRecording);
+        }
+    }
+
+    fn start_recording(
+        variable: &str,
+        path: &[u8],
+        start: unsafe extern "C" fn(*const core::ffi::c_char) -> super::Bytes,
+    ) {
         let pid = std::process::id().to_string();
         let path = bun_core::strings::replace_owned(path, b"%p", pid.as_bytes());
         let Ok(path) = std::ffi::CString::new(path) else {
             return;
         };
         // SAFETY: `path` ends with a NUL and outlives the call. The sentence is a literal.
-        let failure = unsafe { Bun__AOT__startOrderRecording(path.as_ptr()) };
+        let failure = unsafe { start(path.as_ptr()) };
         if failure.len != 0 {
             // SAFETY: as above.
             let sentence = unsafe { core::slice::from_raw_parts(failure.ptr, failure.len) };
             bun_core::Output::err_generic(
-                "BUN_AOT_ORDER_OUT: nothing is recorded: {}",
-                (bstr::BStr::new(sentence),),
+                "{}: nothing is recorded: {}",
+                (variable, bstr::BStr::new(sentence)),
             );
             bun_core::Output::flush();
         }

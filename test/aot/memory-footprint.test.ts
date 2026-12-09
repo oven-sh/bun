@@ -1,7 +1,7 @@
 // Runs alone: it judges by the memory that a program holds.
-import { afterAll, expect } from "bun:test";
+import { afterAll, describe, expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { release } from "node:os";
 import { join } from "node:path";
 import { isHardened } from "./hardened";
@@ -165,3 +165,136 @@ test.skipIf(isInstrumented || !hasUserfaultfd)(
     expect(await ask("coldHeap", { BUN_JSC_blockCompressionDelayMS: "50" })).toEqual({ shrank: true, isIntact: true });
   },
 );
+
+describe("a layout profile", () => {
+  const source = `
+    import { heapStats } from "bun:jsc";
+
+    // What comes out of here is nothing that the compiler knows.
+    const box = JSON.parse("{}");
+    const hide = value => ((box["k" + process.pid] = value), Object.values(box)[0]);
+
+    class Item {
+      constructor(id, parent) {
+        this.id = hide(id);
+        this.isEven = hide(id % 2 === 0);
+        this.parent = hide(parent);
+        this.name = hide("item");
+        ${Array.from({ length: 8 }, (_, i) => `this.rare${i} = ${i < 2 ? "hide(undefined)" : "undefined"};`).join(" ")}
+      }
+    }
+    function make(id, parent) {
+      const item = hide(new Item(id, parent));
+      item.late = id;
+      item.owner = parent;
+      if (id % 500 === 0) item.rare3 = item.note = "some";
+      return item;
+    }
+
+    class Base {
+      constructor(value) {
+        this.value = hide(value);
+      }
+    }
+    class Derived extends Base {}
+    globalThis.base = hide(new Base(1));
+
+    if (process.argv[2]) {
+      const items = new Array(10_000).fill(null);
+      Bun.gc(true);
+      const before = heapStats().heapSize;
+      for (let i = 0; i < items.length; i++) items[i] = process.argv[2] === "derived" ? hide(new Derived("text")) : make(i, items[0]);
+      items[1][process.argv[3]] = process.argv[3];
+      Bun.gc(true);
+      Bun.gc(true);
+      console.log((heapStats().heapSize - before) / items.length);
+    } else {
+      const items = [];
+      for (const value of [0.5, -0, NaN, 2 ** 31, -(2 ** 31), 7, "text", true, null, undefined, 1n, [1], Symbol.iterator]) {
+        const item = make(1, null);
+        item.id = item.isEven = item.parent = item.late = item.owner = item.rare3 = item.note = value;
+        const emptied = make(500, value);
+        delete emptied.late;
+        delete emptied.rare3;
+        emptied.late = value;
+        Object.defineProperty(emptied, "owner", { get: () => value });
+        items.push(item, emptied, { ...item }, Object.freeze(make(2, value)));
+      }
+      Bun.gc(true);
+      for (const item of items) console.log(Object.entries(item), "note" in item, item.id, item.late, item.owner);
+    }
+  `;
+
+  const dir = tempDir("aot-layout-profile", {
+    "main.js": source,
+    "changed.js": source.replace("this.name =", "this.title ="),
+    "made-up.layouts": "aot-order v1\nH random 1\n",
+  });
+  afterAll(() => dir[Symbol.dispose]());
+
+  async function outputOf(cmd: string[], env = {}) {
+    const { stdout, stderr, exitCode } = await run(cmd, String(dir), { ...bunEnv, ...env });
+    expect({ stderr, exitCode }).toMatchObject({ exitCode: 0 });
+    return { stdout, stderr };
+  }
+  const executable = (name: string) => join(String(dir), isWindows ? `${name}.exe` : name);
+  const build = async (name: string, flag: string, entry = "main.js") =>
+    (await outputOf([bunExe(), "build", "--compile", "--aot", entry, flag, "--outfile", executable(name)])).stderr;
+  const bytesPerItem = async (name: string, env = {}, kind = "items") =>
+    parseFloat((await outputOf([executable(name), kind, "fromTheInput"], env)).stdout);
+  async function expectToBehaveAsUncompiled(name: string) {
+    const [actual, expected] = await Promise.all([outputOf([executable(name)]), outputOf([bunExe(), "main.js"])]);
+    expect(actual.stdout).toBe(expected.stdout);
+  }
+
+  describe.skipIf(!isLinux || isHardened)("that is recorded", () => {
+    let bytesWithoutProfile: number;
+    beforeAll(async () => {
+      await build("recording", "--aot-record-order");
+      bytesWithoutProfile = await bytesPerItem("recording", { BUN_AOT_LAYOUT_OUT: "main.layouts" });
+      expect(await build("packed", "--aot-order=main.layouts")).not.toContain("--aot-order");
+    });
+
+    test("makes objects smaller", async () => {
+      expect(await bytesPerItem("packed")).toBeLessThan(bytesWithoutProfile / 2);
+    });
+
+    test("does not limit what they hold", () => expectToBehaveAsUncompiled("packed"));
+
+    test("gives an inherited field room for what subclasses hold", async () => {
+      const before = await bytesPerItem("recording", { BUN_AOT_LAYOUT_OUT: "derived.layouts" }, "derived");
+      await build("derived", "--aot-order=derived.layouts");
+      expect(await bytesPerItem("derived", {}, "derived")).toBeLessThan(before + 8);
+    });
+
+    test("has names of the program and nothing of its input", () => {
+      const profile = readFileSync(join(String(dir), "main.layouts"), "latin1");
+      expect(profile).toContain(" owner\n");
+      expect(profile).not.toContain("fromTheInput");
+    });
+
+    test("is left out once the program has changed", async () => {
+      expect(await build("changed", "--aot-order=main.layouts", "changed.js")).toContain("before this one changed");
+      expect(await bytesPerItem("changed")).toBeGreaterThan(bytesWithoutProfile * 0.9);
+    });
+
+    test("may have lines that make no sense", async () => {
+      const nonsense =
+        "L 4294967295 9\nN 4 1 1 id\nL x y\n \nL\nL 0 999\nN 999 -1 x id\nN 2 9999 9999 owner\nN 8 1 1\n";
+      const profile = readFileSync(join(String(dir), "main.layouts"), "latin1");
+      writeFileSync(join(String(dir), "broken.layouts"), profile + nonsense);
+      expect(await build("broken", "--aot-order=broken.layouts")).not.toContain("--aot-order");
+      await expectToBehaveAsUncompiled("broken");
+    });
+
+    test("to a path that cannot be written is reported", async () => {
+      const { stderr } = await outputOf([executable("recording")], { BUN_AOT_LAYOUT_OUT: "missing/main.layouts" });
+      expect(stderr).toContain("BUN_AOT_LAYOUT_OUT: nothing is recorded: the file cannot be written");
+    });
+  });
+
+  test("that is made up does not change what the program does", async () => {
+    expect(await build("made-up", "--aot-order=made-up.layouts")).not.toContain("--aot-order");
+    await expectToBehaveAsUncompiled("made-up");
+  });
+});

@@ -4217,6 +4217,7 @@ declare module "bun" {
     aotOrder?: string | string[] | false | null;
     /**
      * Build an executable that writes what `aotOrder` takes when it runs with `BUN_AOT_ORDER_OUT=<path>`.
+     * With `BUN_AOT_LAYOUT_OUT=<path>` it writes a profile of its objects, by which `aotOrder` makes them smaller.
      * Other executables have no recorder. Requires `aot: true`.
      *
      * Equivalent CLI flag: `--aot-record-order`

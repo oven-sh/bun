@@ -6,6 +6,7 @@
 #include <JavaScriptCore/AOTBuiltinTableBindings.h>
 #include <JavaScriptCore/AOTHost.h>
 #include <JavaScriptCore/AOTImageLoading.h>
+#include <JavaScriptCore/AOTLayoutRecorder.h>
 #include <JavaScriptCore/AOTModuleHost.h>
 #include <JavaScriptCore/AOTOrderRecorder.h>
 #include <JavaScriptCore/AOTRealmStartup.h>
@@ -335,10 +336,21 @@ extern "C" bool Bun__AOT__recordsOrder()
     return JSC::AOT::recordsOrder();
 }
 
+template<auto start>
+static BunAOTBytes startRecording(const char* path)
+{
+    WTF::ASCIILiteral failure = JSC::callRemovable<JSC::RemovableFeature::OrderRecorder, JSC::RemovedFeatureStub::Abort, start>(path);
+    return { failure.isNull() ? nullptr : reinterpret_cast<const uint8_t*>(failure.characters()), failure.isNull() ? 0 : failure.length() };
+}
+
 extern "C" BunAOTBytes Bun__AOT__startOrderRecording(const char* path)
 {
-    WTF::ASCIILiteral failure = JSC::callRemovable<JSC::RemovableFeature::OrderRecorder, JSC::RemovedFeatureStub::Abort, JSC::AOT::startOrderRecording>(path);
-    return { failure.isNull() ? nullptr : reinterpret_cast<const uint8_t*>(failure.characters()), failure.isNull() ? 0 : failure.length() };
+    return startRecording<JSC::AOT::startOrderRecording>(path);
+}
+
+extern "C" BunAOTBytes Bun__AOT__startLayoutRecording(const char* path)
+{
+    return startRecording<JSC::AOT::startLayoutRecording>(path);
 }
 
 extern "C" void Bun__AOT__finishOrderRecording()

@@ -71,6 +71,7 @@ extern "C" bool Bun__AOT__admittedCode(BunAOTBytes image, JSC::AOT::Wire::Admitt
 extern "C" BunAOTBytes Bun__AOT__imageCode();
 extern "C" void Bun__AOT__setVerbose(bool isVerbose);
 extern "C" BunAOTBytes Bun__AOT__startOrderRecording(const char* path);
+extern "C" BunAOTBytes Bun__AOT__startLayoutRecording(const char* path);
 extern "C" void Bun__AOT__finishOrderRecording();
 extern "C" bool Bun__AOT__recordsOrder();
 extern "C" bool Bun__AOT__isRecordingOrder();

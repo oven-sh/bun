@@ -69,3 +69,28 @@ Geometric means, against "before":
 
 - Slowing decompression down, so that a full collection cannot bring the whole heap back at once: tsc peaked at 244 MiB, in six times the time.
 - Sweeping and purging after every collection without `--smol`: the same peak, and a longer p99.
+
+## Layout profiles
+
+```sh
+bun build.ts /tmp/work plain <a bun>
+bun build.ts /tmp/work recording <a bun> --aot-record-order
+bun run.ts /tmp/work recording,TRAINING=1,BUN_AOT_LAYOUT_OUT=/tmp/work/%w.layouts --runs=1 --idle=0
+bun build.ts /tmp/work packed <a bun> --aot-order=/tmp/work/%w.layouts
+gc=BUN_JSC_heapPacerTimeWeight=0,BUN_JSC_minimumGCPauseMS=0.3
+bun run.ts /tmp/work plain,$gc packed,$gc --runs=9 --idle=0
+```
+
+`$gc` is the collector as it was before the pacer. With `TRAINING` these five read other sources than are measured, though tsc reads the same declarations of the standard library and of Node.js. The advice was developed on these five.
+
+The live heap is the most that `BUN_JSC_logGC=1` reports with a full collection every 2 MB (tsc: 24 MB), so it does not depend on when the collector would run. The peak does: under the same rules the small heaps of prettier, eslint and babel are collected more often.
+
+|          | live heap, MiB | peak RSS, MiB |      CPU, s | collections |
+| -------- | -------------: | ------------: | ----------: | ----------: |
+| tsc      |      397 → 253 |     669 → 536 | 4.88 → 4.25 |       7 → 7 |
+| prettier |    16.6 → 11.8 |      156 → 99 | 1.46 → 1.39 |     31 → 35 |
+| eslint   |    12.2 → 10.9 |     118 → 101 | 0.76 → 0.75 |     18 → 25 |
+| babel    |    19.9 → 16.3 |     144 → 125 | 2.87 → 2.86 |     48 → 51 |
+| terser   |    66.3 → 49.1 |     215 → 180 | 1.87 → 1.79 |       6 → 6 |
+
+The other five programs do not change. With a made-up profile (`aot-order v1`, then `H random 1`) these five print the same, and take 1.35 times the memory and 1.9 times the CPU.

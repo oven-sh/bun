@@ -1,6 +1,7 @@
 // Memory and time of real programs compiled ahead of time. Linux only; the servers need `wrk`. See README.md.
 import { $ } from "bun";
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { routes } from "../../../test/aot/servers/answers";
@@ -45,7 +46,7 @@ const programs: Record<string, Program> = {
 const { values: flags, positionals } = parseArgs({
   allowPositionals: true,
   options: {
-    work: { type: "string", default: "/tmp/aot-memory" },
+    work: { type: "string", default: join(homedir(), ".cache/bun-aot-memory") },
     only: { type: "string", default: "" },
     rounds: { type: "string", default: "3" },
     load: { type: "string", default: "5" },

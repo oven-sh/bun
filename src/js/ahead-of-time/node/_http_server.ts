@@ -3502,6 +3502,7 @@ function resumeUnlessFlowing(this: $Node.HttpServerSocket, asksWhetherReadable: 
 function unconsumeForListener(this: $Node.HttpServerSocket, event: $Node.EventName) {
   if (event === "data" || event === "readable") unconsume(this);
 }
+(unconsumeForListener as $Node.Listener).$hearsOnlyReads = true;
 function noopOnData() {}
 // From here on the socket gets every read before the HTTP parser does, like Node's parser.unconsume().
 function unconsume(socket: $Node.HttpServerSocket) {

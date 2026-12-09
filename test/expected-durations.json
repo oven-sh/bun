@@ -51940,6 +51940,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/generic-call-signatures-in-interfaces.test.ts": {
+    "default": 700,
+    "asan": 5000
+  },
   "cli/check/generic-classes-that-inject-each-other.test.ts": {
     "default": 1500,
     "asan": 6000

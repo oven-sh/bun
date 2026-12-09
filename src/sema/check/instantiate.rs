@@ -2150,13 +2150,20 @@ impl<'p, 's> Checker<'p, 's> {
                         self.instantiation_count += 1;
                     }
                     new = types.map(second, value).unwrap_or(value);
+                    if new != value && self.is_this_of_thisless_interface(value) {
+                        new = value;
+                    }
                 }
                 pairs.push((param, new));
             }
         } else {
             for &(param, value) in self.mapping_in_declaration_order(own).iter() {
                 if !self.is_declared_among(param, file, type_params) {
-                    pairs.push((param, self.instantiate(value, second)));
+                    let new = match self.is_this_of_thisless_interface(value) {
+                        true => value,
+                        false => self.instantiate(value, second),
+                    };
+                    pairs.push((param, new));
                 }
             }
         }
@@ -2208,6 +2215,12 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         self.types().mapper_of(&pairs)
+    }
+
+    /// True if `ty` stands for the `this` type of an interface that has none. `resolveClassOrInterfaceMembers` doesn't
+    /// instantiate the signatures of such an interface, so their type parameters aren't cloned.
+    fn is_this_of_thisless_interface(&mut self, ty: TypeId) -> bool {
+        matches!(*self.data(ty), TypeData::ThisParam(owner) if !self.has_this_type(owner))
     }
 
     /// `sig_mapper` for a construct signature of `class`, whose type parameters are the class's.

@@ -1,14 +1,14 @@
 [package]
-name = "bun_mimalloc_sys"
+name = "bun_malloc"
 version.workspace = true
 edition.workspace = true
 
 [lib]
 path = "lib.rs"
+doctest = false
 
 [lints]
 workspace = true
 
-[dependencies]
-bun_opaque.workspace = true
-
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

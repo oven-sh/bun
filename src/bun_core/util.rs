@@ -4624,12 +4624,6 @@ impl From<f16> for f64 {
         h.to_f64()
     }
 }
-impl From<f16> for f32 {
-    #[inline]
-    fn from(h: f16) -> f32 {
-        h.to_f64() as f32
-    }
-}
 impl_pod!(f16);
 impl core::fmt::Display for f16 {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {

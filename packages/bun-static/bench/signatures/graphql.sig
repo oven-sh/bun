@@ -1,0 +1,2 @@
+weak Token.prev
+acyclic

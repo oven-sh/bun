@@ -1,0 +1,2 @@
+weak Entry.previous
+acyclic

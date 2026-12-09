@@ -75,7 +75,7 @@ export const hasRef = (t: Type) => !!(t.bits & STRING) || t.cls.length > 0;
 export const within = (t: Type, bits: number) => !(t.bits & ~bits) && !t.cls.length;
 
 export function filter(t: Type, bits: number, keep: boolean | ((c: Class) => boolean)): Type {
-  const cls = keep === true ? t.cls : keep === false ? NONE : subset(t.cls, keep);
+  const cls = keep === true ? t.cls : keep === false ? NONE : interned(subset(t.cls, keep));
   const only = cls.length === 1 && !(t.bits & bits & STRING) ? (t.only ?? cls[0].singleton) : t.only;
   return make(t.bits & bits, t.lo, t.hi, cls, only, t.atoms);
 }
@@ -93,6 +93,35 @@ function union<E>(a: E[], b: E[], before: (x: E, y: E) => boolean): E[] {
   }
   return out.length === b.length ? b : out;
 }
+/** Large sets with the same members are one array, so that their unions can be remembered. */
+const LARGE = 12;
+const setsByHash = new Map<number, Class[]>();
+const unions = new WeakMap<Class[], WeakMap<Class[], Class[]>>();
+function interned(cls: Class[]): Class[] {
+  if (cls.length < LARGE) return cls;
+  let hash = 0;
+  for (const c of cls) hash = Math.imul(hash ^ (hash >>> 15) ^ c.id, 0x9e3779b1) + 1;
+  const known = setsByHash.get(hash);
+  if (known?.length === cls.length && known.every((c, n) => c === cls[n])) return known;
+  if (setsByHash.size > 1e5) setsByHash.clear();
+  setsByHash.set(hash, cls);
+  return cls;
+}
+function contains(cls: Class[], c: Class) {
+  let at = 0;
+  for (let step = 1 << (31 - Math.clz32(cls.length)); step; step >>= 1)
+    if (at + step < cls.length && cls[at + step].id <= c.id) at += step;
+  return cls[at] === c;
+}
+function unionOfClasses(a: Class[], b: Class[]): Class[] {
+  if (a === b || a.length < LARGE) return union(a, b, byId);
+  if (b.length < LARGE) return b.every(c => contains(a, c)) ? a : interned(union(a, b, byId));
+  let known = unions.get(a);
+  if (!known) unions.set(a, (known = new WeakMap()));
+  let both = known.get(b);
+  if (!both) known.set(b, (both = (both = union(a, b, byId)) === a ? a : interned(both)));
+  return both;
+}
 const byId = (x: Class, y: Class) => x.id < y.id;
 const byText = (x: string, y: string) => x < y;
 
@@ -101,9 +130,31 @@ export function join(a: Type, b: Type): Type {
   if (a === b || b === NEVER) return a;
   const only = !hasRef(a) ? b.only : !hasRef(b) || a.only === b.only ? a.only : undefined;
   const atoms = a.bits & b.bits & ATOM ? a.atoms && b.atoms && union(a.atoms, b.atoms, byText) : (a.atoms ?? b.atoms);
-  const t = make(a.bits | b.bits, Math.min(a.lo, b.lo), Math.max(a.hi, b.hi), union(a.cls, b.cls, byId), only, atoms);
+  const t = make(
+    a.bits | b.bits,
+    Math.min(a.lo, b.lo),
+    Math.max(a.hi, b.hi),
+    unionOfClasses(a.cls, b.cls),
+    only,
+    atoms,
+  );
   const sameRefs = t.cls === a.cls && t.only === a.only && t.atoms === a.atoms;
   return t.bits === a.bits && t.lo === a.lo && t.hi === a.hi && sameRefs ? a : t;
+}
+
+/** Like `reduce(join)`, without a set of classes for each step. */
+export function joinAll(types: Type[]): Type {
+  if (types.length < LARGE) return types.reduce(join, NEVER);
+  let all = NEVER;
+  const more = new Set<Class>();
+  for (const t of new Set(types)) {
+    if (all.cls.length < 2 || t.cls.length >= LARGE) all = join(all, t);
+    else {
+      for (const c of t.cls) more.add(c);
+      if (t.bits) all = join(all, filter(t, ~0, false));
+    }
+  }
+  return join(all, make(0, 0, 0, interned([...more].sort((x, y) => x.id - y.id))));
 }
 
 const UPPER = [255, 65535, MAX_LENGTH, 2 ** 30, 2 ** 31 - 1, 2 ** 32, WIDE];
@@ -273,7 +324,14 @@ const KINDS: Record<string, [number, string[]]> = {
 };
 export const TYPEOF = Object.keys(KINDS).filter(k => k[0] !== "%");
 
-export function kindPart(t: Type, kind: string, holds: boolean): Type {
+/** A type of a signature. */
+export interface Kind {
+  bits: number;
+  has(c: Class): boolean;
+}
+
+export function kindPart(t: Type, kind: string | Kind, holds: boolean): Type {
+  if (typeof kind !== "string") return filter(t, holds ? kind.bits : ~kind.bits, c => kind.has(c) === holds);
   // Objects whose own properties the runtime can copy without running code.
   if (kind === "%plain") return filter(t, holds ? 0 : ~0, c => (c.kind === "object" && !c.accessors.size) === holds);
   const [bits, kinds] = KINDS[kind];

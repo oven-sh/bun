@@ -14,7 +14,7 @@ interface Loan {
 const LOADS = ["get", "load", "at", "gget", "ownValue"];
 const CONSTRUCTS = ["object", "array", "closure", "cell"];
 const STORED_OPERAND: Record<string, number> = { set: 2, put: 2, push: 1, store: 1, gset: 0, throw: 0 };
-const INSPECTS = ["pi", "nonnull", "callable", "is", "typeof", "not", "br", "seq", "leq", "instanceof", "has"];
+const INSPECTS = ["pi", "keep", "nonnull", "callable", "is", "typeof", "not", "br", "seq", "leq", "instanceof", "has"];
 const ACCESSES = [
   ...LOADS,
   "set",
@@ -163,6 +163,7 @@ export class Ownership {
       const c = arm.type.cls[0];
       if (arm.how === "trap") continue;
       if (arm.how === "computed" || (arm.how === "element" && !c)) return;
+      if (arm.field?.weak || arm.steps?.some(s => "field" in s && s.field.weak)) return;
       if (arm.how === "element" || arm.field) path |= this.#bit(arm.field ?? c.elements);
       for (const s of arm.steps ?? []) if ("field" in s) path |= this.#bit(s.field);
       if (!arm.target || !this.plan.counted(arm.target.result.type)) continue;
@@ -241,13 +242,18 @@ export class Ownership {
     const phis = to.phis.filter(phi => this.liveIn.get(to)!.has(phi));
     return [...through, ...phis.flatMap(phi => this.needs(phi.args[to.preds.indexOf(b)]))];
   }
+  /** What variables hold during a call that never returns, and so never gets to the next `keep`. */
+  #keptPast(b: Block): Instr[] {
+    return b.instrs.slice(b.length).flatMap(i => (i.op === "keep" ? i.args.flatMap(v => this.needs(v)) : []));
+  }
   #liveness(instance: Instance) {
     const blocks = instance.blocks.filter(b => b.reached).reverse();
+    const stuck = new Map(blocks.map(b => [b, this.#keptPast(b)]));
     for (const b of blocks) this.liveIn.set(b, new Set());
     for (let changed = true; changed;) {
       changed = false;
       for (const b of blocks) {
-        let live = new Set([...b.taken].flatMap(to => this.liveOnEdge(b, to)));
+        let live = new Set([...[...b.taken].flatMap(to => this.liveOnEdge(b, to)), ...stuck.get(b)!]);
         for (let n = b.length - 1; n >= 0; n--) {
           const i = b.instrs[n];
           this.liveAfter.set(i, live);

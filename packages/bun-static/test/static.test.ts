@@ -244,6 +244,11 @@ suite("library", () => {
     ["a host function patched during the build", "Date.now = () => 42;", "console.log(Date.now());"],
     ["a throw between an append and its store", `${ATTEMPT} let s = ''; function add(x, o) { const next = s + x; const {} = o; s = next; }`, "add('a' + n, 1); add('b', 1); attempt(() => add('c', null)); console.log(s);"],
     ["an escaped k without named groups", "", "console.log(/\\k</.test('k<' + n));"],
+    ["a prototype made at run time", "const derive = n => Object.create({ a: 'a' + n, b: [n] });", "const o = derive(n); o.a += '!'; Object.getPrototypeOf(o).b = [7]; console.log(o.a, o.b[0], 'b' in o, Object.getPrototypeOf(o).a, Object.keys(o).join());"],
+    ["a constant table keeps its range", "const table = { a: 1, b: 2, c: 3, d: 4 };", "if (table['k' + n] > 4) new Date();"],
+    ["methods defined under computed names", "class A { constructor(public x) {} }", "Object.defineProperty(A.prototype, 'p' + n, { value: () => 1, writable: true }); console.log(new A(n).p2());"],
+    ["mixed values sent to a generator", "function* g() { for (;;) console.log(typeof (yield 1)); }", "const it = g(); for (const v of [[n], { a: n }, { b: n }, { c: n }, () => n]) it.next(v);"],
+    ["util.types", "const { isMap, isSet, isTypedArray } = process.binding('util'), early = [isTypedArray([]), isSet(new (class extends Set { size() {} })())];", "console.log(early.join(), isTypedArray(new Uint8Array(n)), isMap(new Map()), isMap(Object.create(Map.prototype)), isSet(new Set()), isSet(n));"],
     ["text", "const tag = (s, x) => s.raw[0] + x + Object.keys(s);", "console.log(decodeURI(encodeURIComponent('é/😀' + n)), `Straße${n}`.toUpperCase(), tag`\\n${n}`, /\\p{L}+/u.exec(n + 'éあ')[0]);"],
   ])("%s", async (_, declarations, body) => {
     await agrees(declarations, body);
@@ -255,6 +260,8 @@ suite("library", () => {
     ["a computed store to an accessor or read-only property", "const base = Object.freeze({ a: 1, b: 2, c: 3, d: 4, e: 5 });", "const o = Object.create(base); for (const k of Object.keys(base)) o[k] = n;"],
     ["storing something other than a string in process.env", "", "process.env.X = n;"],
     ["a read-only property", "const a = Object.defineProperty([1], 'x', { value: 1 });", "a.x = n;"],
+    ["Object.create with this prototype", "", "console.log(Object.create(new RegExp('a' + n)).lastIndex);"],
+    ["restricting a prototype", "", "const p = {}; p['ba'.slice(n - 1)] = 1; Object.freeze(p); Object.create(p).a = 2;"],
     ["wrapper objects", "", "console.log(Object(n) instanceof Number);"],
     ["a property that may hide an inherited accessor", "class A { set x(v) {} }", "const a = Object.defineProperty(new A(), 'x', { value: n, writable: true }); a.x = 7; console.log(a.x);"],
     ["listing the keys of an object with accessors and deletions", "const o = { a: 1, get b() { return 2; } };", "delete o['k' + n]; console.log(Object.keys(o).join());"],
@@ -326,5 +333,130 @@ suite("library", () => {
       stderr: "fatal: this program was built for an environment without A_FLAG\n",
       exitCode: 70,
     });
+  });
+});
+
+suite("fuzz", () => {
+  test("a spread follows a field whose new type another field already has", async () => {
+    expect(await run(bunExe(), join(root, "test/fuzz.ts"), "231", "1")).toEqual({
+      stdout: "0 of 1 failed\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+});
+
+suite("signatures", () => {
+  async function signed(text: string) {
+    const path = join(String(directory), `${count++}.sig`);
+    await Bun.write(path, text);
+    return `--signatures=${path}`;
+  }
+  const TREE = `class Tree { children = []; constructor(public parent) { parent?.children.push(this); } }
+    const leaf = () => new Tree(new Tree(null));`;
+
+  // prettier-ignore
+  test.each([
+    ["a weak field, whose target lives to the end of the function", "weak Tree.parent", TREE, "const root = new Tree(null), child = new Tree(root); console.log(child.parent.children.length);"],
+    ["a weak field that outlives its target unread", "weak Tree.parent", TREE, "const t = leaf(); console.log('parent' in t); t.parent = null; console.log(t.parent);"],
+    ["a weak field by computed key", "weak Tree.parent", TREE, "const root = new Tree(null); console.log(new Tree(root)['parent'.slice(n - 2)] === root);"],
+    ["a weak field in a loop and a try", "weak Tree.parent", TREE, "for (let i = 0; i < n; i++) try { const root = i ? new Tree(null) : leaf(), child = new Tree(root); console.log(child.parent.children.length); } catch {}"],
+    ["types", "type Both = Point | {id} & !array\nin * main\nlist[_]: Both\nf(`a${_}`): number\nlist.none(_): unreached", "function Point() {} Point.prototype = { id: 1 }; const f = s => s < 'b' ? 1 : s;", "const list = [new Point(), { id: n }]; if (!n) list.none(1); console.log(list[0].id, list[1].id, f(`a${n}`), f(`b${n}`), list.none?.(1));"],
+    ["an owner that was loaded", "weak Tree.parent", TREE, "const h = { root: new Tree(null) }, { root } = h; h.root = null; const child = new Tree(root); console.log(!root.parent); console.log(!child.parent);"],
+    ["an owner assigned in a branch", "weak Tree.parent", TREE, "let root, child; if (n) { root = new Tree(null); child = new Tree(root); } console.log(!child.parent);"],
+    ["an indirect owner", "weak Tree.parent", TREE, "const doc = [new Tree(null)], child = new Tree(doc[0]); console.log(doc.length); console.log(!child.parent);"],
+    ["an owner across an await", "weak Tree.parent", TREE, "(async () => { const root = new Tree(null), child = new Tree(root); await !root; console.log(!child.parent); })();"],
+    ["an owner before an exit", "weak Tree.parent", `${TREE} function serve(root) { const c = new Tree(root); console.log(!c.parent); process.exit(0); }`, "serve(new Tree(null));"],
+    ["the closures of built-ins", "weak function.self", "function A(n) { const self = this; this.f = function () { return self; }; this.g = [].join.bind([n]); }", "const a = new A(n); console.log(a.g(), a.f() === a);"],
+    ["optional chains", "_.g(_): unreached\no?.f: undefined", "", "const o = n ? null : { f: { g() {} } }; console.log(o?.f.g(1), o?.f);"],
+    ["a weak capture", "weak function & @Counter.this", "class Counter { n = 0; add = () => ++this.n; }", "const c = new Counter(), { add } = c; console.log(add(), add());"],
+  ])("%s", async (_, rule, declarations, body) => {
+    await agrees(declarations, body, await signed(`${rule}\nacyclic`));
+  });
+
+  test("the collector frees a weak target, and a copy stores to a weak field", async () => {
+    const body = `const kept = new Tree(null);
+      for (let i = 0; i < 2e4; i++) { const t = new Tree(null); t.children.push(t); if (i % 5000 === 0) Object.assign(kept, { parent: t }); }`;
+    await agrees(TREE, body, await signed("weak Tree.parent"));
+  });
+
+  test("a variable lets go of its value when it is assigned", async () => {
+    const { exe } = await build(
+      TREE,
+      "let t = new Tree(null); t = new Tree(t); console.log(!t.parent);",
+      await signed("weak Tree.parent"),
+    );
+    expect(await run(exe)).toMatchObject({ stderr: expect.stringContaining("does not hold"), exitCode: 70 });
+  });
+
+  const PAIR = "const root = new Tree(null), child = new Tree(root); console.log(!root);";
+  // prettier-ignore
+  test.each([
+    ["an endless loop", `${PAIR} while (true) if (!child.parent || n++ > 4) fail(child);`],
+    ["a finally", `${PAIR} try { if (n) throw 1; } finally { console.log(!child.parent); }`],
+    ["a throwing call in a loop", `${PAIR} for (let i = 0; i < n; i++) if (i) fail(child);`],
+    ["a repeated var", "for (var i = 0; i < n; i++) { if (i) console.log(!child.parent); var root = new Tree(null), child = new Tree(root); }"],
+    ["a throwing call in a branch", "let root = null; if (n) { root = new Tree(null); fail(new Tree(root)); } console.log(!root);"],
+    ["a throwing call before an await", `(async () => { ${PAIR} if (n) fail(child); await 0; })().catch(console.log);`],
+    ["an async closure", "const make = root => async () => { const c = new Tree(root); console.log(!root); console.log(!c.parent); }; make(new Tree(null))();"],
+    ["a rest parameter", "((...args) => { const c = new Tree(args[0]); console.log(args.length); console.log(!c.parent); })(new Tree(null));"],
+    ["noHeap around something else", `${PAIR} console.log(noHeap(() => { let s = 0, c; for (let i = 0; i < n; i++) { c = { i }; s += ++c.i; } return s; }));`],
+  ])("an owner lasts through %s", async (_, body) => {
+    await agrees(`${TREE} function fail(c) { throw c.parent.children.length; }`, `try { ${body} } catch (e) { console.log(e); }`, await signed("weak Tree.parent\nacyclic"));
+  });
+
+  test("acyclic leaves the collector out", async () => {
+    const { exe } = await build(TREE, "console.log(!leaf());");
+    const compile = (...flags: string[]) => run(bunExe(), join(root, "cli.ts"), `${exe}.ts`, "-o", exe, ...flags);
+    expect((await compile()).stdout).toEndWith("cycle collector linked\n");
+    expect((await compile(await signed("weak Tree.parent\nacyclic"))).stdout).toEndWith("no collector\n");
+    expect(await run(exe)).toEqual({ stdout: "false\n", stderr: "", exitCode: 0 });
+    expect((await compile("--no-collector", await signed("acyclic"))).stderr).toContain("may be part of a cycle");
+  });
+
+  test.each([
+    ["in * main\nlist[_]: number", "const list = [1, 'a', [], 3]; console.log(new Held(list[n + 1]).x);"],
+    ["generic same", "console.log(new Held(same(n > 1 ? 3 : 1)).x, same('s' + n));"],
+  ])("%j narrows a field", async (rule, body) => {
+    const declarations = `class Held { constructor(public x) {} } function same(x) { if (x === "${"-".repeat(250)}") throw 1; return x; }`;
+    expect(await agrees(declarations, body)).not.toContain(".x [i32] 1..3");
+    expect(await agrees(declarations, body, await signed(rule))).toContain(".x [i32] 1..3");
+  });
+
+  test.each([
+    ["n: string", "console.log(n);", "signature 1, `n: string` does not hold"],
+    ["console.log(_): unreached", "console.log(n);", "signature 1, `console.log(_): unreached` does not hold"],
+    ["weak Tree.parent", "console.log(!leaf().parent);", "signature 1, `weak Tree.parent` does not hold"],
+    ["acyclic", "const t = new Tree(null); t.parent = t; process.exit(0);", "`acyclic` does not hold: Tree -> Tree"],
+  ])("a false %j stops the program", async (rule, body, message) => {
+    const { exe } = await build(TREE, body, await signed(rule));
+    expect(await run(exe)).toEqual({ stdout: "", stderr: `fatal: ${message}\n`, exitCode: 70 });
+  });
+
+  test.each([
+    ["missing: number", "it matches nothing"],
+    ["weak Tree.missing", "it matches nothing"],
+    ["weak Tree.children", "it can hold Array"],
+    ["n: Missing", 'there is no type or function "Missing"'],
+    ["weak function.own", "the variable is shared"],
+    ["in missing.js", "it matches nothing"],
+    ["weak typed.__slot_buffer", "it names an internal slot"],
+    ["cyclic", "it is not a rule"],
+  ])("%j fails the build", async (rule, message) => {
+    const { stderr, exitCode } = await build(
+      TREE,
+      "const own = { f: () => own }; console.log(n, !leaf(), !own.f());",
+      await signed(rule),
+    );
+    expect(stderr).toStartWith(`error: signature 1, \`${rule}\`: ${message}`);
+    expect(exitCode).toBe(1);
+  });
+
+  test("build Date.now keeps initialization in the build", async () => {
+    await agrees(
+      "const start = Date.now(), A = (() => class {})();",
+      "console.log(!new A(), Date.now() >= start);",
+      await signed("build Date.now"),
+    );
   });
 });

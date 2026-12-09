@@ -238,10 +238,34 @@ static f64 sys_random(void) {
   return (state * 0x2545f4914f6cdd1d >> 11) * 0x1p-53;
 }
 static _Noreturn void sys_exit(int code) {
+  if (CLAIMS_ACYCLIC && HAS_CYCLES) collect_cycles();
   if (getenv("BUN_STATIC_STATS")) fprintf(stderr, "cycle collections: %lu\n", collections);
   exit(code);
 }
 COLD _Noreturn void sys_trap(P what) { die(str_encode(str_add(str_ascii("unsupported: "), what), &(u64) { 0 })); }
+
+COLD _Noreturn void sys_broken(P rule) { die(str_encode(str_add(rule, str_ascii(" does not hold")), &(u64) { 0 })); }
+
+// Every object in `gray` is garbage, so another one points at it. Following those pointers backward ends in a cycle.
+static R *holders, holder;
+static int by_address(const void* a, const void* b) { return (*(R*)a > *(R*)b) - (*(R*)a < *(R*)b); }
+static void note_holder(P p) {
+  R* found = bsearch(&(R) { P_R(p) }, gray.items, gray.length, 4, by_address);
+  if (found) holders[found - gray.items] = holder;
+}
+static P class_name(P);
+COLD void report_cycle(void) {
+  if (!(holders = calloc(gray.length, 4))) die("out of memory");
+  for (holder = 0; holder < gray.length; holder++) visit_children(R_P(gray.items[holder]), note_holder);
+  u32 start = 0, shown = 0;
+  for (u64 n = 0; n < gray.length; n++) start = holders[start];
+  P path = class_name(R_P(gray.items[start]));
+  for (u32 at = start; shown++ < 12;) {
+    path = str_concat(3, (P[]) { class_name(R_P(gray.items[at = holders[at]])), str_ascii(" -> "), path });
+    if (at == start) break;
+  }
+  die(str_encode(str_add(str_ascii("`acyclic` does not hold: "), path), &(u64) { 0 }));
+}
 
 static void run(void);
 static void release_roots(void);

@@ -11,6 +11,7 @@ const { values, positionals } = parseArgs({
     "no-collector": { type: "boolean" },
     "allow-traps": { type: "boolean" },
     "assume-env": { type: "boolean" },
+    "signatures": { type: "string" },
     "without": { type: "string" },
     "keep": { type: "string" },
   },
@@ -22,7 +23,7 @@ if (
   without.some(name => !/^(values|stack|borrow|regions|integers|patterns)$/.test(name))
 ) {
   console.error(`usage: bun cli.ts <entry> -o <outfile> [--explain] [--check] [--no-collector] [--allow-traps]
-  [--assume-env] [--without values,stack,borrow,regions,integers,patterns] [--keep <directory>]`);
+  [--signatures <file>] [--assume-env] [--without values,stack,borrow,regions,integers,patterns] [--keep <directory>]`);
   process.exit(2);
 }
 
@@ -33,6 +34,7 @@ try {
     noCollector: values["no-collector"],
     allowTraps: values["allow-traps"],
     assumeEnv: values["assume-env"],
+    signatures: values.signatures,
     without,
     keep: values.keep,
   });

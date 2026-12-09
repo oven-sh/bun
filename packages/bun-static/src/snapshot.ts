@@ -7,6 +7,7 @@ import { isBuiltin } from "node:module";
 import { join } from "node:path";
 import { types } from "node:util";
 import vm from "node:vm";
+import { EARLY_CLOCK, rulesOf, Signatures } from "./signatures";
 import { children, functions, HIDDEN, isClass, isFunction, resolve, type Fn, type Node, type Var } from "./scope";
 
 /** A direct `eval` in the scope where a function was created. */
@@ -114,6 +115,7 @@ const declaredIn = (v: Var, statements: Node[]) =>
 
 export class Snapshot {
   main: Fn;
+  signatures: Signatures;
   /** Top-level statements that ran during the build, and those that are left. */
   done: Node[];
   rest: Node[];
@@ -132,6 +134,7 @@ export class Snapshot {
   standIns = new Set<unknown>();
   prototypes = new Set<unknown>();
   #globals = new Map<Var, Global[]>();
+  #buildTime?: number;
   #nextGlobal = 0;
   #privateFields: Function[] = [];
   #properties = new Map<unknown, Map<Key, PropertyDescriptor>>();
@@ -141,8 +144,9 @@ export class Snapshot {
   #prototypeFor = new Map<Fn, object>();
 
   constructor(
-    source: string,
+    public source: string,
     public assumeEnv = false,
+    signatures = "",
   ) {
     const text = ["prelude.js", "library.js", "regexp.js"].map(f =>
       readFileSync(join(import.meta.dir, "../runtime", f), "utf8"),
@@ -151,6 +155,7 @@ export class Snapshot {
     const prelude = load(preludeSource, true);
     const intrinsics = new Set(preludeSource.match(/\$[a-z]\w+(?=\()/g));
     const program = load(source, false);
+    if (rulesOf(signatures).includes(EARLY_CLOCK)) this.#buildTime = Date.now();
     const run = (statements: Node[], timeout?: number) =>
       this.#run(intrinsics, prelude.script(prelude.statements), program.script(statements), timeout);
 
@@ -172,6 +177,7 @@ export class Snapshot {
       }
     }
     this.main = program.main;
+    this.signatures = new Signatures(signatures, this.main, source, this.realm);
     for (const f of this.closures.keys()) this.prototypes.add(Object.getOwnPropertyDescriptor(f, "prototype")?.value);
   }
 
@@ -259,6 +265,8 @@ export class Snapshot {
     for (const name of intrinsics) realm[name] = outside;
     Object.assign(realm, {
       __mirror: mirror,
+      __types: types,
+      __now: () => this.#buildTime ?? outside(),
       __versions: process.versions,
       __environment: () => (this.assumeEnv ? environment : outside()),
       __module: (name: string) =>

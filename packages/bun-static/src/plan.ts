@@ -11,6 +11,8 @@ import {
   type Region,
   type Slot,
 } from "./infer";
+import { capturedName } from "./lower";
+import { sameName } from "./signatures";
 import { HIDDEN } from "./scope";
 import { isHidden } from "./snapshot";
 import type { Instr } from "./ssa";
@@ -20,6 +22,8 @@ import { constantOf, isNever, type Type } from "./types";
 export interface Options {
   /** Optimizations to leave out: values, stack, borrow, regions, integers, patterns. */
   without: string[];
+  /** Keep track of possible cycles whatever the signatures say. */
+  doubtsAcyclic?: boolean;
 }
 
 /** A C type of runtime.h, or `S<id>` / `O<id>` for a value class and its optional form. */
@@ -67,7 +71,7 @@ export function written(i: Instr, arms = i.arms): [Class, Slot][] {
 
 /** A `double | undefined` that is only ever used as a number can go round a loop unboxed. */
 function convertPhisEarly(instance: Instance) {
-  const instrs = [...instance.instrs()];
+  const instrs = [...instance.instrs()].filter(i => i.op !== "keep");
   const phis = new Set(instrs.filter(i => i.op === "phi" && i.type.bits & T.DOUBLE && !T.hasRef(i.type)));
   const numeric = (i: Instr) => phis.has(i) || i.op === "tonumber" || (i.op === "binary" && !T.hasRef(i.type));
   for (let before = -1; before !== phis.size;) {
@@ -79,7 +83,7 @@ function convertPhisEarly(instance: Instance) {
 
 /** A product that is only added up and then truncated or used as an index does not have to keep the sign of zero. */
 function forgetNegativeZero(instance: Instance) {
-  const instrs = [...instance.instrs()];
+  const instrs = [...instance.instrs()].filter(i => i.op !== "keep");
   const unsigned = new Set(instrs.filter(i => i.op === "binary" && ["+", "-", "*"].includes(i.x) && !T.hasRef(i.type)));
   const ignores = (i: Instr, operand: number) =>
     unsigned.has(i) ||
@@ -106,6 +110,8 @@ export class Plan {
   cyclic = new Map<Class, Instr>();
   /** Classes whose instances can own others of the same class, to any depth. */
   recursive = new Set<Class>();
+  /** Classes that a weak field points at. */
+  weaklyHeld = new Set<Class>();
   tags = new Map<Class, number>();
   errors: [Instr, string][] = [];
   owner = new Map<Instr, Instance>();
@@ -154,11 +160,52 @@ export class Plan {
         }
     }
     for (const i of this.owner.keys()) if (i.op === "freeze" || (i.op === "attributes" && i.args[2])) this.#restrict(i);
+    this.#markWeakFields();
     if (!options.without.includes("values")) this.#findValues();
     if (!options.without.includes("regions")) this.#findArenas();
     this.#findCycles();
+    if (inference.snapshot.signatures.acyclic && !options.doubtsAcyclic) this.cyclic.clear();
   }
 
+  #markWeakFields() {
+    for (const { kind, key, rule } of this.inference.snapshot.signatures.weak) {
+      if (isHidden(key)) throw new Error(`${rule}: it names an internal slot`);
+      const fields = [...this.tags.keys()]
+        .filter(c => kind.has(c) && !c.code?.fn.prelude)
+        .flatMap(c => [...c.fields.values()])
+        .filter(f => f.key === key || sameName(key, capturedName(f.key)));
+      if (!fields.length)
+        throw new Error(
+          [`${rule}: it matches nothing`, ...new Set(this.errors.map(([, what]) => `unsupported: ${what}`))].join("\n"),
+        );
+      for (const f of fields.filter(f => this.pointees(f.type).length)) {
+        if (f.type.cls.some(c => c.kind === "cell"))
+          throw new Error(`${rule}: the variable is shared, because it is assigned after its capture`);
+        if (f.external) throw new Error(`${rule}: ${f.cls.name} keeps it in a side table`);
+        if (f.type.bits & ~T.SPECIAL || f.type.cls.some(c => c.indexed))
+          throw new Error(`${rule}: it can hold ${T.show(f.type)}`);
+        f.weak = rule;
+        for (const c of f.type.cls) this.weaklyHeld.add(c);
+      }
+    }
+    // Any other value can still go at its last use.
+    const owners = new Set(this.weaklyHeld);
+    const owns = (t: Type) => t.cls.some(c => owners.has(c));
+    for (let before = 0; before !== owners.size;) {
+      before = owners.size;
+      for (const c of this.allocated.keys()) if (this.slots(c).some(s => !s.weak && owns(s.type))) owners.add(c);
+    }
+    for (const i of this.instances.flatMap(f => f.blocks).flatMap(b => b.instrs))
+      if (i.op === "keep") i.args = i.args.filter(v => owns(v.type));
+    for (const { blocks } of this.inference.snapshot.signatures.weak.length ? this.instances : []) {
+      const used = new Set(blocks.flatMap(b => b.instrs).flatMap(i => i.args));
+      for (const v of used) for (const a of v.args) used.add(a);
+      for (const b of blocks) {
+        for (const phi of b.phis) if (!used.has(phi)) this.owner.delete(phi);
+        b.phis = b.phis.filter(phi => used.has(phi));
+      }
+    }
+  }
   /** A store checks the attributes of its own object only. */
   #restrict(i: Instr) {
     i.arms = parts(i.args[0].type).map(type => ({ type, how: "call" }));
@@ -166,8 +213,24 @@ export class Plan {
       const proto = arm.type.cls[0];
       const overrides = (c: Class) =>
         this.isDictionary(c) ||
-        c.fields.values().some(f => (f.assigned || f.constructed) && isVisible(f) && proto.fields.has(f.key));
-      if (!this.tags.keys().some(c => proto.statics.some(o => this.inference.inherits(c, o)) && overrides(c))) continue;
+        c.fields
+          .values()
+          .some(
+            f =>
+              (f.assigned || f.constructed) &&
+              isVisible(f) &&
+              (proto.fields.has(f.key) || (c.delegate && this.isDictionary(proto))),
+          );
+      if (
+        !this.tags
+          .keys()
+          .some(
+            c =>
+              (c.delegate?.type.cls[0] === proto || proto.statics.some(o => this.inference.inherits(c, o))) &&
+              overrides(c),
+          )
+      )
+        continue;
       arm.how = "trap";
       this.errors.push([i, (arm.error = "restricting a prototype whose properties are overridden")]);
     }
@@ -197,6 +260,7 @@ export class Plan {
     const { values, inference } = this;
     for (const c of this.allocated.keys()) {
       if (c.indexed || c.reflected || c.leaksFromConstructor || c.kind === "cell") continue;
+      if (this.weaklyHeld.has(c) || this.slots(c).some(s => s.weak)) continue;
       if ([...c.fields.values()].every(f => c.has(f.key) && !this.#lateStores.has(f))) values.add(c);
     }
     const boxed = (t: Type) => t.cls.forEach(c => values.delete(c));
@@ -262,20 +326,21 @@ export class Plan {
 
   /** A new object can only point at older ones, so a cycle needs a later store within one strongly connected component. */
   #findCycles() {
+    const owning = (c: Class) => this.slots(c).filter(s => !s.weak);
     const low = new Map<Class, number>();
     const stack: Class[] = [];
     const visit = (c: Class) => {
       const index = low.size;
       low.set(c, index);
       const depth = stack.push(c) - 1;
-      for (const next of this.slots(c).flatMap(s => this.pointees(s.type))) {
+      for (const next of owning(c).flatMap(s => this.pointees(s.type))) {
         if (!low.has(next)) visit(next);
         low.set(c, Math.min(low.get(c)!, low.get(next)!));
       }
       if (low.get(c) !== index) return;
       const component = new Set(stack.splice(depth));
       const inner = [...component]
-        .flatMap(m => this.slots(m))
+        .flatMap(m => owning(m))
         .filter(s => this.pointees(s.type).some(p => component.has(p)));
       const store = inner.map(s => this.#lateStores.get(s)).find(Boolean);
       for (const member of component) {
@@ -287,7 +352,7 @@ export class Plan {
     for (const c of this.allocated.keys()) if (!low.has(c) && this.onHeap(c)) visit(c);
 
     // The collector has to see through whatever lies between two cycles, or it would free one layer per collection.
-    const held = (c: Class) => this.slots(c).flatMap(s => this.pointees(s.type));
+    const held = (c: Class) => owning(c).flatMap(s => this.pointees(s.type));
     const below = new Set(this.cyclic.keys());
     for (const c of below) for (const next of held(c)) below.add(next);
     for (let before = -1; before !== this.cyclic.size;) {
@@ -353,7 +418,7 @@ export class Plan {
   layout(c: Class) {
     let layout = this.#layouts.get(c);
     if (layout) return layout;
-    let size = this.values.has(c) ? 0 : c.indexed ? 16 : 4;
+    let size = this.values.has(c) ? 0 : c.indexed ? 16 : this.weaklyHeld.has(c) ? 8 : 4;
     const attributes = c.attributed ? (size += 4) - 4 : 0;
     const table =
       this.isDictionary(c) || this.spills(c) || [...c.fields.values()].some(f => f.external) ? (size += 4) - 4 : 0;

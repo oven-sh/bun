@@ -201,14 +201,14 @@ OUTLINE __attribute__((pure)) V negative_get(Table* t, u64 n) {
 
 // Reflection, for the classes that are accessed by computed key or enumerated.
 
-enum { REP_B, REP_R, REP_i32, REP_N32, REP_i64, REP_N, REP_f64, REP_V };
+enum { REP_B, REP_R, REP_i32, REP_N32, REP_i64, REP_N, REP_f64, REP_V, REP_WEAK };
 enum { UNLISTED = 1, READ_ONLY = 2, PERMANENT = 4, ACCESSOR = 8, CLOSED = 16 };
 typedef struct Member { Key key; u32 offset; u16 rep, flags; } Member;
 typedef struct Description {
   // `index` leads from a key to its member. `builtins` has the keys of built-in prototypes, whose values are not compiled in.
   R members, index, builtins, proto;
   u32 table, attributes;
-  B error, unordered;
+  B error, unordered, delegates;
 } Description;
 static const Description descriptions[TAG_COUNT];
 INLINE const Description* DESCRIPTION(P o) {
@@ -226,11 +226,17 @@ INLINE V member_get(P o, const Member* m) {
   case REP_i32: return i64_V(UNTYPED(i32, o));
   case REP_N32: return N_V(N32_N(UNTYPED(N32, o)));
   case REP_f64: return f64_V(UNTYPED(f64, o));
+  case REP_WEAK: return weak_load(UNTYPED(R, o), WEAK_RULE);
   case REP_V: return UNTYPED(V, o);
   }
   return N_V(UNTYPED(N, o));
 }
+INLINE B member_exists(P o, const Member* m) { return m->flags & ACCESSOR || (m->rep == REP_WEAK ? UNTYPED(R, o + m->offset) : member_get(o, m)) != HOLE; }
 static void member_set(P o, const Member* m, V value) {
+  if (m->rep == REP_WEAK) {
+    UNTYPED(R, o + m->offset) = weak_replace(UNTYPED(R, o + m->offset), V_P(value));
+    return V_release(value, 0);
+  }
   V old = member_get(o, m);
   o += m->offset;
   switch (m->rep) {
@@ -247,13 +253,17 @@ static void member_set(P o, const Member* m, V value) {
 INLINE const Member* find_member(P o, Key key) { return (Member*)R_P(image_lookup(DESCRIPTION(o)->index, key)); }
 INLINE TableRef* table_ref(P o) { return (TableRef*)(o + DESCRIPTION(o)->table); }
 INLINE Table* table_of(P o) { return DESCRIPTION(o)->table ? TABLE(table_ref(o)) : 0; }
+INLINE P prototype_of(P o) {
+  if (UNLIKELY(DESCRIPTION(o)->delegates)) die("unsupported: a computed access through a prototype made at run time");
+  return R_P(DESCRIPTION(o)->proto);
+}
 INLINE V lookup(P o, Key key, B own, B presence) {
   for (;; o = R_P(DESCRIPTION(o)->proto)) {
     const Member* m = find_member(o, key);
     Entry* e = m ? 0 : table_find(table_of(o), key);
-    V value = m ? (presence && m->flags & ACCESSOR ? 0 : member_get(o, m)) : e ? e->value : HOLE;
+    V value = m ? (presence && member_exists(o, m) ? 0 : member_get(o, m)) : e ? e->value : HOLE;
     if (value != HOLE || own) return value;
-    if (DESCRIPTION(o)->proto) continue;
+    if (prototype_of(o)) continue;
     if (!image_lookup(DESCRIPTION(o)->builtins, key)) return HOLE;
     if (!presence) die("unsupported: a computed read of a member of a built-in prototype");
     return 0;
@@ -310,7 +320,7 @@ static void set_attributes(P o, V name, u32 flags) {
 }
 
 INLINE void store_key(P o, Key key, V value, B defines) {
-  const Member *own = find_member(o, key), *m = own && (own->flags || member_get(o, own) != HOLE) ? own : 0;
+  const Member *own = find_member(o, key), *m = own && (own->flags || member_exists(o, own)) ? own : 0;
   P holder = o;
   while (!m && DESCRIPTION(holder)->proto) m = find_member(holder = R_P(DESCRIPTION(holder)->proto), key);
   if (m ? m->flags & (READ_ONLY | ACCESSOR) : key == PROTO_KEY && !defines && image_lookup(DESCRIPTION(holder)->builtins, key))
@@ -358,7 +368,7 @@ INLINE void add_key(P out, P receiver, P holder, Key key, const Member* m, u32 m
   UNTYPED(R, DATA(out) + 4ul * LEN(out)++) = key;
 }
 OUTLINE void reflect_keys(P out, P receiver, u32 mode) {
-  for (P o = receiver; o; o = mode & INHERITED ? R_P(DESCRIPTION(o)->proto) : 0) {
+  for (P o = receiver; o; o = mode & INHERITED ? prototype_of(o) : 0) {
     if (DESCRIPTION(o)->unordered) die("unsupported: listing the keys of an object with accessors and deletions");
     u64 start = LEN(out);
     Table* t = table_of(o);

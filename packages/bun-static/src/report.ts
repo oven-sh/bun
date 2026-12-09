@@ -57,7 +57,7 @@ export function strategies({ plan, ownership, shared }: Emitter): Map<Class, str
 
 export function explain(emitter: Emitter, source: string): string {
   const { plan } = emitter;
-  const lines: string[] = [];
+  const lines = [plan.inference.advice()];
   for (const [c, strategy] of strategies(emitter)) {
     lines.push(
       `${strategy} ${c.name}, ${plan.layout(c).size} bytes, made in ${locate(plan, source, plan.allocated.get(c)!)}`,

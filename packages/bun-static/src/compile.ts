@@ -22,6 +22,8 @@ export interface CompileOptions {
   allowTraps?: boolean;
   /** Let module initialization read `process.env` during the build, as if it were empty. */
   assumeEnv?: boolean;
+  /** The path of a signature file. */
+  signatures?: string;
   without?: string[];
   /** Keep the generated C in this directory. */
   keep?: string;
@@ -60,7 +62,11 @@ async function flatten(entry: string): Promise<string> {
 export async function compile(entry: string, options: CompileOptions) {
   if (resolve(entry) === resolve(options.outfile)) throw new Error(`the output would overwrite "${entry}"`);
   const source = await flatten(resolve(entry));
-  const plan = new Plan(new Inference(new Snapshot(source, options.assumeEnv)), { without: options.without ?? [] });
+  const signatures = options.signatures === undefined ? "" : await Bun.file(options.signatures).text();
+  const plan = new Plan(new Inference(new Snapshot(source, options.assumeEnv, signatures)), {
+    without: options.without ?? [],
+    doubtsAcyclic: options.check || options.noCollector,
+  });
   const ownership = new Ownership(plan);
 
   const errors: [Instr, string][] = brokenNoHeapContracts(ownership);

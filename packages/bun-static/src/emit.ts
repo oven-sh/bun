@@ -35,7 +35,7 @@ const UNPACKED: Record<Rep, Rep> = {
 };
 const OPERATORS: Record<string, string> = { lt: "<", le: "<=", gt: ">", ge: ">=" };
 const HOLE: Value = { code: "(P)4", rep: "P", type: T.make(T.HOLE) };
-const MEMBER_REPS = ["B", "R", "i32", "N32", "i64", "N", "f64", "V"];
+const MEMBER_REPS = ["B", "R", "i32", "N32", "i64", "N", "f64", "V", "weak"];
 const allKeys = (o: object | null): Key[] => (o ? [...Reflect.ownKeys(o), ...allKeys(Object.getPrototypeOf(o))] : []);
 const identifier = (name: string) => name.replace(/\W/g, "_").slice(0, 40);
 const nameOf = (f: Instance) =>
@@ -370,6 +370,8 @@ export class Emitter {
     const rep = this.plan.fieldRep(f);
     if (f.external) return `table_set(${this.#tableArguments(object, f)},${as(v, "V")});`;
     if (rep === "none") return "";
+    if (f.weak)
+      return `${this.#fieldPlace(object, f)}=weak_replace(${this.#fieldPlace(object, f)},${as(v, "P")});${this.#release(v)}`;
     return this.#replace(this.#fieldPlace(object, f), rep, fresh ? T.NEVER : this.plan.fieldType(f), as(v, rep));
   }
   #element(array: Value, c: Class, index: string) {
@@ -570,13 +572,23 @@ export class Emitter {
     if (T.within(a.type, T.STRING) && T.within(b.type, T.STRING)) return `str_equals(${a.code},${b.code})`;
     return `strict_equals(${as(a, "V")},${as(b, "V")})`;
   }
+  #holder(receiver: Value, { object, via }: { object?: unknown; via?: Field }): Value {
+    return object !== undefined ? this.#literal(object) : via ? this.#loadField(receiver, via) : receiver;
+  }
+  #checkAlive(holder: Value, f: Field) {
+    return f.weak ? `weak_load(${this.#fieldPlace(holder, f)},${this.image.address(f.weak)});` : "";
+  }
   #steps(arm: Arm, object: Value, [step, ...rest]: Step[]): string {
     if (!step || ("accessor" in step && !arm.target)) return this.#result(this.#literal(undefined));
     if ("value" in step) return this.#result(this.#literal(step.value));
     if ("accessor" in step) return this.#call(arm.target!, [undefined, object]);
-    const holder = step.object === undefined ? object : this.#literal(step.object);
+    const holder = this.#holder(object, step);
     if (!step.optional && isNever(step.field.type)) return "UNREACHABLE();";
-    return this.#unlessHole(this.#loadField(holder, step.field), step.optional ? this.#steps(arm, object, rest) : "");
+    const found = this.#loadField(holder, step.field);
+    return (
+      this.#checkAlive(holder, step.field) +
+      this.#unlessHole(found, step.optional ? this.#steps(arm, object, rest) : "")
+    );
   }
 
   #operation(i: Instr): string {
@@ -597,6 +609,7 @@ export class Emitter {
 
     switch (i.op) {
       case "const":
+      case "keep":
       case "runtimeOnly":
         return "";
       case "fold":
@@ -713,7 +726,11 @@ export class Emitter {
         );
       }
       case "load":
-        return this.#dispatch(a, i.arms, (arm, o) => this.#result(this.#loadField(o, arm.field!)));
+        return this.#dispatch(
+          a,
+          i.arms,
+          (arm, o) => this.#checkAlive(o, arm.field!) + this.#result(this.#loadField(o, arm.field!)),
+        );
       case "take":
         return this.#dispatch(a, i.arms, ({ field }, o) => {
           const zero = plan.counted(field!.type) ? `${this.#fieldPlace(o, field!)}=(${plan.fieldRep(field!)}){0};` : "";
@@ -767,7 +784,7 @@ export class Emitter {
           if (arm.how === "element")
             return `u64 n=${this.#index(b)};${this.#made(`(n<LEN(${o.code})?${present(this.#loadElement(o, arm.type.cls[0], "n"))}:${present(mayBeNegative ? this.#spilled(o, arm.type.cls[0]) : HOLE)})`, "B")}`;
           const tests = arm.steps!.map(s =>
-            "field" in s ? present(this.#loadField(s.object ? this.#literal(s.object) : o, s.field)) : "1",
+            "field" in s ? present(this.#loadField(this.#holder(o, s), s.field)) : "1",
           );
           return this.#made(`(${tests.join("||") || 0})`, "B");
         });
@@ -822,7 +839,12 @@ export class Emitter {
         });
 
       case "create":
-        return this.#dispatch(a, i.arms, ({ creates }) => this.#allocate(creates!) + this.#finish(creates!));
+        return this.#dispatch(a, i.arms, ({ creates }, proto) => {
+          const link = creates!.delegate
+            ? this.#retain(proto) + this.#storeField(this.#self(creates!), creates!.delegate, proto, true)
+            : "";
+          return this.#allocate(creates!) + link + this.#finish(creates!);
+        });
       case "object":
       case "closure":
       case "cell": {
@@ -966,7 +988,7 @@ export class Emitter {
     return (
       this.plan
         .inlineFields(c)
-        .map(f => each(this.#loadField(o, f)))
+        .map(f => (f.weak ? "" : each(this.#loadField(o, f))))
         .join("") + (element ? `for(u64 n=0,m=LEN(o);n<m;n++){${element}}` : "")
     );
   }
@@ -983,7 +1005,11 @@ export class Emitter {
       .sort((a, b) => position(a) - position(b));
     const rows = fields.flatMap(f => {
       const d = c.accessors.get(f.key) ?? (c.singleton && snapshot.properties(c.singleton).get(f.key));
-      return [image.key(f.key), f.offset, MEMBER_REPS.indexOf(plan.fieldRep(f)) | (d ? flagsOf(d) << 16 : 0)];
+      return [
+        image.key(f.key),
+        f.offset,
+        MEMBER_REPS.indexOf(f.weak ? "weak" : plan.fieldRep(f)) | (d ? flagsOf(d) << 16 : 0),
+      ];
     });
     const members = image.array([...rows, 0]);
     const index = image.keySet(
@@ -994,7 +1020,7 @@ export class Emitter {
     const proto = !builtin && plan.inference.objects.get(c.proto)?.reflected ? image.address(c.proto) : 0;
     const unordered = [...c.accessors].some(([key, d]) => d.enumerable && (c.deletesComputed || !order.has(key)));
     const isError = !c.singleton && plan.inference.inherits(c, snapshot.realm.Error.prototype);
-    return `[${plan.tags.get(c)}]={${[members, index, image.keySet(builtin ? allKeys(c.proto) : []), proto, table, attributes, +isError, +unordered]}},\n`;
+    return `[${plan.tags.get(c)}]={${[members, index, image.keySet(builtin ? allKeys(c.proto) : []), proto, table, attributes, +isError, +unordered, +!!c.delegate]}},\n`;
   }
   #keyDefinitions(): string {
     const { plan, image } = this;
@@ -1008,6 +1034,8 @@ export class Emitter {
   program(): { source: string; image: Uint8Array } {
     const { plan, image } = this;
     const { roots, globals, thrown } = plan.inference;
+    const { acyclic } = plan.inference.snapshot.signatures;
+    const weakRule = image.address("the signature of a weak field that is read by computed key");
     const functions = plan.instances.map(f => this.#function(f));
     const classes = [...plan.tags.keys()].filter(c => !plan.values.has(c));
     const heap = classes.filter(c => plan.onHeap(c));
@@ -1019,12 +1047,17 @@ export class Emitter {
     const destructors = classes.map(c => {
       const clear =
         this.#children(c, v => this.#release(v, true, "d")) +
+        plan
+          .inlineFields(c)
+          .map(f => (f.weak ? `weak_release(${this.#fieldPlace(this.#self(c), f)});` : ""))
+          .join("") +
         withTable(c, "table_free", "d") +
         (c.attributed ? `table_free(${this.#attributes(this.#self(c), c)},d);` : "") +
         (c.indexed ? "array_free(o);" : "");
+      const discard = plan.weaklyHeld.has(c) ? "retire(o);" : "free_cell(o);";
       const free = plan.recursive.has(c)
-        ? `if(UNLIKELY(d>MAX_DEPTH))return defer_free(o);clear${c.id}(o,d+1);free_cell(o);if(!d&&UNLIKELY(deferred.length))free_deferred();`
-        : `clear${c.id}(o,d);free_cell(o);`;
+        ? `if(UNLIKELY(d>MAX_DEPTH))return defer_free(o);clear${c.id}(o,d+1);${discard}if(!d&&UNLIKELY(deferred.length))free_deferred();`
+        : `clear${c.id}(o,d);${discard}`;
       return `INLINE void clear${c.id}(P o,int d){${clear}}\n${plan.onHeap(c) ? `OUTLINE void free${c.id}(P o,int d){${free}}\n` : ""}`;
     });
     const visit = (c: Class) =>
@@ -1054,6 +1087,8 @@ export class Emitter {
         .filter(c => c.reflected)
         .map(c => this.#description(c))
         .join("")}};
+      static const B weakly_held[TAG_COUNT]={${heap.flatMap(c => (plan.weaklyHeld.has(c) ? `[${plan.tags.get(c)}]=1` : []))}};
+      static P class_name(P o){switch(TAG(o)){${[...(acyclic ? plan.cyclic.keys() : [])].map(c => `case ${plan.tags.get(c)}:return(P)${image.address(c.name)};`).join("")}}return EMPTY;}
       COLD void type_error(P message){thrown=P_V(${this.#invoke(roots.newTypeError, [undefined, undefined, message])});throwing=1;}
       COLD void uncaught(void){throwing=0;${this.#invoke(roots.uncaught, [undefined, undefined, this.#typed("thrown", thrown.type, "V")])};sys_exit(1);}
       static void run(void){${[...plan.inference.snapshot.unset].map(name => `assume_unset((P)${image.address(name)});`).join("")}${variables.map(v => v.start).join("")}
@@ -1081,6 +1116,7 @@ export class Emitter {
       `#define TAG_COUNT ${tagCount}\n#define TAG_BITS ${Math.max(8, Math.ceil(Math.log2(tagCount)))}\n`,
       `#define HAS_CYCLES ${+(plan.cyclic.size > 0)}\n#define CHECKING ${+this.checking}\n#define IMAGE_SIZE ${bytes.length}\n`,
       `${keys}#define ATOMS ${atoms}\n#define ATOM_MASK ${mask}\n`,
+      `#define CLAIMS_ACYCLIC ${+acyclic}\n#define WEAK_RULE ${weakRule}\n`,
       `#include "runtime.h"\n#pragma pack(4)\n`,
       ...structs.values(),
       ...[...this.#accessTypes.values()].map(([n, rep]) =>

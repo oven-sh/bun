@@ -1,5 +1,5 @@
 // Random programs that alias, overwrite, capture and throw across an object graph, compared with Bun under --check.
-// bun test/fuzz.ts <first seed> <count> [graph | keys | strings | numbers | patterns]
+// bun test/fuzz.ts <first seed> <count> [graph | weak | keys | strings | numbers | patterns]
 
 import { $ } from "bun";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -69,19 +69,27 @@ const kind = process.argv[4] ?? "graph";
 const directory = mkdtempSync(join(tmpdir(), "bun-static-fuzz-"));
 const seeds = Array.from({ length: count }, (_, n) => first + n).values();
 let failures = 0;
+// The same graphs with a weak field may stop at a dead target, but may not differ or misuse memory.
+let stopped = 0;
+const signatures = kind === "weak" ? ["--signatures", join(directory, "weak.sig")] : [];
+if (kind === "weak") await Bun.write(signatures[1], "weak Node.right");
 await Promise.all(
   Array.from({ length: availableParallelism() }, async (_, worker) => {
     for (const seed of seeds) {
       const [file, exe] = [join(directory, `${seed}.mjs`), join(directory, `program${worker}`)];
-      await Bun.write(file, kind === "graph" ? generate(seed) : generators[kind](seed));
+      await Bun.write(file, kind === "graph" || kind === "weak" ? generate(seed) : generators[kind](seed));
       const expected = await $`${process.execPath} ${file}`.text();
       // Only the ordinary build reuses memory.
       for (const flags of [["--check"], []]) {
         const actual =
-          await $`${process.execPath} ${import.meta.dir}/../cli.ts ${file} -o ${exe} ${flags} > /dev/null && timeout 60 ${exe}`
+          await $`${process.execPath} ${import.meta.dir}/../cli.ts ${file} -o ${exe} ${flags} ${signatures} > /dev/null && timeout 60 ${exe}`
             .nothrow()
             .quiet();
         if (!actual.exitCode && actual.text() === expected) continue;
+        if (actual.exitCode === 70 && actual.stderr.includes("does not hold")) {
+          stopped += flags.length;
+          continue;
+        }
         console.log(file, ...flags, actual.exitCode, actual.stderr.toString().slice(0, 200).trim());
         failures++;
         break;
@@ -89,6 +97,6 @@ await Promise.all(
     }
   }),
 );
-console.log(`${failures} of ${count} failed`);
+console.log(`${failures} of ${count} failed${stopped ? `, ${stopped} stopped at a dead target` : ""}`);
 if (failures) process.exit(1);
 rmSync(directory, { recursive: true });

@@ -49,6 +49,33 @@ Four more things are moved out of run time:
 [`index.ts`](index.ts) has `region`, `noHeap`, `i32` and `must`. None is trusted, and all run under plain Bun.
 `--no-collector` fails the build unless no class is cyclic. `--explain` names the store or escape that is in the way.
 
+## Signatures
+
+`--signatures <file>` gives types and ownership to code that stays unmodified. [`bench/signatures`](bench/signatures) has examples.
+
+| Rule                        | Meaning                                                              | If it is false                                        |
+| --------------------------- | -------------------------------------------------------------------- | ----------------------------------------------------- |
+| `<expression>: <type>`      | Every read or call of this form has the type. `_` matches anything   | The program aborts there                              |
+| `generic <function>...`     | One copy for each call site                                          | It cannot be                                          |
+| `weak <type>.<name>`        | The field, or a closure's captured variable, does not own its target | Reading a freed target aborts                         |
+| `acyclic`                   | What owns forms no cycle, so the collector is left out               | **It leaks**, as `Rc` does. `--check` names the cycle |
+| `build Date.now`            | Initialization may read the clock during the build                   | **Not checked:** it sees the time of the build        |
+| `in <path or *> [function]` | Limits the expression and `generic` rules that follow                |                                                       |
+| `type <Name> = <type>`      | An alias                                                             |                                                       |
+
+A type is a primitive, `object`, `plain`, `array`, `typed`, `function`, a class name, `{key,key}` for literals with
+those keys, or `@function` for the arrays, closures and empty objects made in it, combined with `!`, `&` and `|`.
+`unreached` says that an expression is never evaluated.
+
+- Rules see the bundled code, in which a variable that is used once may be gone. `key` also matches `key2`, which the bundler
+  may have renamed it to. Only a bundle has paths. Code that runs during the build is not checked.
+- `{key}` does not see the keys after a spread. `@function` does not see build-time objects, or those of a shared built-in.
+- With a `weak` rule, a variable holds its value until it is assigned or its scope ends. A temporary goes at its last use.
+  A suspended function then holds all of its variables, which can close a cycle. Top-level variables that no function mentions
+  go before promise jobs run.
+
+`--explain`, and the error when inference gives up, list where types first mix.
+
 ## Results
 
 Measured at `9f68cca0d` against Bun `b05d24ecf`, built with LTO and a local WebKit. An empty program has an RSS of 30 MB there
@@ -121,12 +148,13 @@ CPU seconds over all threads / peak RSS in MB, median of 7 interleaved runs on 1
 ## Limits
 
 - **Refused by the build:** Bun, Node and Web APIs other than those in `HOST` of `runtime/library.js`. `eval`, `Proxy`, `BigInt`,
-  `Date` objects, async generators, `error.stack`, extending `Array`, replacing a built-in, and classes, prototypes, symbols
-  and accessor descriptors made at run time. `--allow-traps` turns most of these into aborts.
+  `Date` objects, async generators, `error.stack`, extending `Array`, replacing a built-in, and classes, symbols
+  and accessor descriptors made at run time. A run-time prototype other than one plain object. `--allow-traps` turns most of these into aborts.
 - A module that calls the host while it initializes, `Math.random()` included, moves all later initialization to run time,
   where its classes are then refused.
 - **Aborts when reached, which input can cause:** a computed key that finds a member of a built-in prototype
   (`words["constructor"]`), stack overflow, a store to something read-only, wrapper objects, `console.log` of an object,
+  `for...in` or a computed key through a prototype made at run time,
   a store at a negative index into an array of a value class, some case folding outside of ASCII, and the other `unsupported` messages in `runtime/`.
 - **Differs silently:** the text of errors that the engine throws, some TDZ and `super()` errors, patched iteration
   protocols, and other corners. `test/corpus.ts` lists the programs that differ.
@@ -149,8 +177,9 @@ Known bugs:
 
 ```sh
 bun test --timeout 60000 ./test/static.test.ts
-bun test/fuzz.ts 0 500 graph   # or keys, strings, numbers, patterns
+bun test/fuzz.ts 0 500 graph   # or weak, keys, strings, numbers, patterns
 bun test/packages.ts <directory>
+bun test/inputs.ts <directory> odd
 bun test/corpus.ts results.json odd
 JETSTREAM=<WebKit>/PerformanceTests/JetStream2 bun bench/run.ts --bun <release bun>
 ```

@@ -232,7 +232,9 @@ function ownSymbols(o) {
 const ownKeys = o => append(ownNames(o), ownSymbols(o));
 function assignSlowly(to, from, ...except) {
   if (from == null) return;
-  for (const key of keysOf(from, false)) if (!except.includes(key)) to[key] = ownValue(from, key);
+  for (const key of keysOf(from, false))
+    if (!except.includes(key))
+      to[key] = $is(from, "indexed") || !$is(from, "object") ? from[key] : $ownValue(from, key);
   const symbols = [];
   if ($is(from, "object")) $keys(symbols, from, 4);
   for (const key of symbols) to[key] = from[key];
@@ -481,6 +483,16 @@ function revive(holder, key, reviver) {
 
 // The host. Calling any of this ends the build-time part of the program.
 
+const now = () => __now();
+__native(now, () => Math.floor($c_sys_clock(0)));
+const isMap = x => __types.isMap(x);
+const isSet = x => __types.isSet(x);
+const isTypedArray = x => __types.isTypedArray(x);
+__native(isMap, x => $is(x, "object") && $hasOwn(x, "$$values"));
+__native(isSet, x => $is(x, "object") && $hasOwn(x, "$$keys") && !isMap(x));
+__native(isTypedArray, x => $is(x, "typed"));
+const binding = name => (name === "util" ? __module("node:util").types : __outside());
+__native(binding, unsupportedFunction("the host API process.binding"));
 let argv;
 let environment;
 const ENVIRONMENT = {};
@@ -507,7 +519,7 @@ Object.assign(globalThis, {
 globalThis.__annotations = { region: body => $region(body), noHeap: body => $noHeap(body) };
 /** What works of the host's globals and modules. Their other members exist, but are unsupported. */
 const HOST = {
-  Date: { now: () => Math.floor($c_sys_clock(0)) },
+  Date: { now },
   Buffer: { isBuffer: () => false },
   performance: { now: () => $c_sys_clock(1) },
   console: {
@@ -535,6 +547,7 @@ const HOST = {
     stdout: __host({
       write: text => ($c_sys_write(1, typeof text === "string" ? text : $c_sys_trap("writing bytes")), true),
     }),
+    binding,
     exit: code => $c_sys_exit(code | 0),
   },
   "node:path": { sep: "/", delimiter: ":" },
@@ -545,6 +558,7 @@ const HOST = {
       Object.setPrototypeOf(sub.prototype, base.prototype);
     },
   },
+  "node:util.types": { isMap, isSet, isTypedArray },
   "node:util.inspect": { custom: Symbol.for("nodejs.util.inspect.custom") },
   "node:fs": {
     readFileSync(path, encoding) {

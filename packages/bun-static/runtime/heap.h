@@ -233,6 +233,31 @@ COLD void free_deferred(void) {
   while (deferred.length) free_any(R_P(deferred.items[--deferred.length]), 1);
 }
 
+// A class that weak fields point at counts them after its header. Its cell stays, emptied, until the last one is gone.
+
+#define DEAD (IMMORTAL | 9)
+typedef struct WeakCount { u32 count; } WeakCount;
+#define WEAK(p) (((WeakCount*)((p) + 4))->count)
+static const B weakly_held[TAG_COUNT];
+COLD _Noreturn void sys_broken(P rule);
+INLINE void retire(P p) {
+  if (WEAK(p)) HEADER(p) = DEAD;
+  else free_cell(p);
+}
+INLINE void weak_release(R weak) {
+  check_alive(weak);
+  if (P_is_ref(R_P(weak)) && !--WEAK(R_P(weak)) && HEADER(R_P(weak)) == DEAD) free_cell(R_P(weak));
+}
+INLINE R weak_replace(R old, P p) {
+  if (P_is_ref(p)) WEAK(p)++;
+  weak_release(old);
+  return P_R(p);
+}
+INLINE R weak_load(R weak, R rule) {
+  if (P_is_ref(R_P(weak)) && UNLIKELY(HEADER(R_P(weak)) == DEAD)) sys_broken(R_P(rule));
+  return weak;
+}
+
 // Regions
 
 typedef struct Arena { P next, end; u64 chunks, owners; } Arena;
@@ -272,6 +297,7 @@ OUTLINE void arena_leave(Arena outer) {
 // references among these objects are subtracted is a root, so there are no barriers and no stack scan.
 
 static Vector gray;
+COLD void report_cycle(void);
 INLINE B is_candidate(P p) { return PAGE_OF(p)->cyclic && HEADER(p) > 0; }
 INLINE void subtract(P p) {
   if (is_candidate(p)) HEADER(p) -= ONE;
@@ -307,8 +333,13 @@ OUTLINE void collect_cycles(void) {
       visit_children(p, restore);
     }
   }
+  if (CLAIMS_ACYCLIC && gray.length) report_cycle();
   for (u64 n = 0; n < gray.length; n++) clear_any(R_P(gray.items[n]));
-  while (gray.length) free_cell(R_P(gray.items[--gray.length]));
+  while (gray.length) {
+    P p = R_P(gray.items[--gray.length]);
+    if (weakly_held[TAG(p)]) retire(p);
+    else free_cell(p);
+  }
   u64 growth = CHECKING ? used_pages / 8 : i64_min(used_pages, (PAGE_LIMIT - FIRST_PAGE - used_pages) / 2);
   next_collection = i64_max(used_pages + growth + 1, MIN_COLLECTION_PAGES);
 }

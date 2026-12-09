@@ -55,5 +55,6 @@ export const NATIVES: Record<string, { params: string; result: T.Type }> = {
   sys_clock: native("i", DOUBLE),
   sys_random: native("", DOUBLE),
   sys_exit: native("i", T.NEVER),
+  sys_broken: native("p", T.NEVER),
   sys_trap: native("p", T.NEVER),
 };

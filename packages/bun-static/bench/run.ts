@@ -12,7 +12,7 @@ const { values, positionals } = parseArgs({
     bun: { type: "string", default: process.execPath },
     out: { type: "string", default: join(import.meta.dir, "../../../build/bun-static") },
     runs: { type: "string", default: "7" },
-    variants: { type: "string", default: "jit,aot,static,annotated,rust,rust-mimalloc" },
+    variants: { type: "string", default: "jit,aot,static,annotated,signed,rust,rust-mimalloc" },
     reuse: { type: "string", default: "" },
   },
 });
@@ -53,6 +53,11 @@ async function buildCommand(w: Workload, variant: string, exe: string): Promise<
   const bunFlags = { "jit": ["--no-aot"], "aot": [], "aot-smol": ["--compile-exec-argv=--smol"] }[variant];
   if (bunFlags) return [values.bun, "compile", ...bunFlags, entry, "--outfile", exe];
   const flags = w.allowTraps ? ["--allow-traps", "--assume-env"] : [];
+  if (variant === "signed") {
+    const signatures = join(import.meta.dir, "signatures", `${w.name}.sig`);
+    if (!existsSync(signatures)) return;
+    flags.push("--signatures", signatures);
+  }
   if (variant === "check") flags.push("--check");
   if (variant === "naive") flags.push("--without=values,stack,borrow");
   return [process.execPath, join(root, "cli.ts"), entry, "-o", exe, "--keep", `${exe}.src`, ...flags];

@@ -1,8 +1,9 @@
 // Syntax tree to register code. Parameter 0 is the closure, 1 is `this`, and the arguments follow.
 
 import { HIDDEN, isFunction, needsCell, type Fn, type Node, type Scope, type Var } from "./scope";
-import type { Closure, Global, Snapshot } from "./snapshot";
+import type { Closure, Global, Key, Snapshot } from "./snapshot";
 import { liveRegisters, type RegBlock } from "./ssa";
+import { UNREACHED } from "./signatures";
 import { TYPEOF } from "./types";
 
 /** A function, and the build-time closure whose variables it sees as globals. */
@@ -32,6 +33,7 @@ const VALUE = HIDDEN + "value";
 const READY = HIDDEN + "ready";
 const STATE = HIDDEN + "state";
 const captureKey = (v: Var) => `${HIDDEN}${v.name}_${v.id}`;
+export const capturedName = (key: Key) => String(key).match(`^${HIDDEN}(\\D.*)_\\d+$`)?.[1];
 const implicitVar = (fn: Fn, name: string) => fn.scope.parent!.vars.get(name);
 
 export const isVariadic = (fn: Fn) =>
@@ -59,6 +61,7 @@ export class Lowering {
   /** `arguments` and rest parameters that never have to become an array. */
   lists = new Map<Var, Reg[]>();
   controls: Control[] = [];
+  scopes: Scope[] = [];
   suspensions: RegBlock[] = [];
   chainExit: RegBlock | null = null;
   node: Node;
@@ -91,7 +94,8 @@ export class Lowering {
     }
     if (fn.self) this.initialize(fn.self, this.self);
     if (usesThis(fn)) this.initialize(implicitVar(fn, "this")!, this.receiver);
-    const body = () => {
+    const body = () => this.scoped(fn.scope.parent!, () => this.scoped(fn.scope, run));
+    const run = () => {
       if (!fn.parent) this.topLevel();
       else {
         this.enter(fn.scope);
@@ -120,6 +124,7 @@ export class Lowering {
     return dst;
   }
   end(op: string, args: Reg[], succs: RegBlock[] = []) {
+    this.keep();
     this.emit(op, args);
     this.block.succs = succs;
     this.block = this.newBlock();
@@ -260,6 +265,20 @@ export class Lowering {
   newCell(v: Var, key: string, value: Reg) {
     this.move(this.reg(v), this.emit("cell", [value], { v, keys: [key] }));
   }
+  /** A weak field can tell when its target goes, so variables then hold on to their values for as long as they are in scope. */
+  keep() {
+    if (this.fn.prelude || !this.snapshot.signatures.weak.length || !this.scopes.length) return;
+    const vars = this.scopes.flatMap(scope => [...scope.vars.values()]);
+    const closure = this.fn.parent && this.suspensions.length ? [this.self] : [];
+    this.emit("keep", [...closure, ...vars.flatMap(v => this.regs.get(v) ?? this.lists.get(v) ?? [])]);
+  }
+  scoped(scope: Scope | undefined, body: () => void) {
+    if (!scope) return body();
+    this.scopes.push(scope);
+    body();
+    this.keep();
+    this.scopes.pop();
+  }
   enter(scope: Scope) {
     for (const v of scope.vars.values()) {
       if (!v.early || this.global(v)) continue;
@@ -269,6 +288,7 @@ export class Lowering {
     }
   }
   initialize(v: Var, value: Reg) {
+    if (v.kind === "var" && v.reassigned) this.keep();
     const global = this.global(v);
     if (global) this.emit("gset", [value], global);
     else if (!needsCell(v)) this.move(this.reg(v), value);
@@ -314,7 +334,10 @@ export class Lowering {
     const global = this.global(v);
     if (global) this.emit("gset", [value], global);
     else if (needsCell(v)) this.emit("store", [this.holder(v), value], VALUE);
-    else this.move(this.reg(v), value);
+    else {
+      this.keep();
+      this.move(this.reg(v), value);
+    }
   }
   key(n: Node): Reg {
     const key = n.key ?? n.property;
@@ -561,6 +584,9 @@ export class Lowering {
     return iterator;
   }
   statement(n: Node, labels: string[] = []): void {
+    this.scoped(/^For(In|Of)/.test(n.type) ? undefined : n.scope, () => this.#statement(n, labels));
+  }
+  #statement(n: Node, labels: string[]): void {
     this.node = n;
     switch (n.type) {
       case "EmptyStatement":
@@ -637,7 +663,7 @@ export class Lowering {
           const body = () => {
             this.enter(n.scope);
             this.bind(n.left.declarations?.[0].id ?? n.left, value, !!n.left.declarations);
-            this.statement(n.body);
+            this.scoped(n.scope, () => this.statement(n.body));
           };
           keys ? this.if(this.helper("stillHas", subject, value), body) : body();
         });
@@ -667,7 +693,7 @@ export class Lowering {
           this.try(true, block, error => {
             this.enter(n.handler.scope);
             if (n.handler.param) this.bind(n.handler.param, error, true);
-            this.statement(n.handler.body);
+            this.scoped(n.handler.scope, () => this.statement(n.handler.body));
           });
         if (!n.finalizer) return caught();
         const cleanup = () => this.statement(n.finalizer);
@@ -846,7 +872,11 @@ export class Lowering {
   expr(n: Node): Reg {
     const outer = this.node;
     this.node = n;
+    const expected = this.snapshot.signatures.expected.get(n) ?? [];
+    const broken = (rule: string) => this.end("throw", [this.emit("native", [this.const(rule)], "sys_broken")]);
+    for (const { kind, rule } of expected) if (kind === UNREACHED && !this.chainExit) broken(rule);
     const value = isFunction(n) ? this.closure(n) : this.#expr(n);
+    for (const { kind, rule } of expected) this.if(this.emit("is", [value], kind), undefined, () => broken(rule));
     this.node = outer;
     return value;
   }

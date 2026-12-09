@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe } from "harness";
+import { totalmem } from "node:os";
 
 const weirdInternalSpecifiers = [
   "_http_agent",
@@ -112,6 +114,23 @@ describe("v8.getHeapStatistics", () => {
       expect(stats[key]).toBePositive();
     });
   }
+
+  test.skipIf(totalmem() < 4 * 1024 ** 3)("total_heap_size_executable of a heap over 2 GiB", async () => {
+    // Nothing touches the buffer, so it takes address space only.
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `globalThis.held = new ArrayBuffer(2 ** 31);
+         const stats = require("v8").getHeapStatistics();
+         console.log(stats.total_heap_size >= 2 ** 31, stats.total_heap_size_executable >= 2 ** 30);`,
+      ],
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true true\n", stderr: "", exitCode: 0 });
+  });
 });
 
 describe("v8.startupSnapshot", () => {

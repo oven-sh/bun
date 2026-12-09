@@ -32,6 +32,7 @@ const {
 const setNewContextsHaveGC = $newCppFunction("NodeVM.cpp", "jsFunctionSetNewContextsHaveGC", 1);
 
 const DateNow = Date.now;
+const MathFloor = Math.floor;
 const ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const Uint8ArrayCtor = Uint8Array;
 const BufferAllocUnsafe = Buffer.allocUnsafe;
@@ -214,7 +215,7 @@ function getHeapStatistics() {
   //
   return {
     total_heap_size: stats.heapSize,
-    total_heap_size_executable: stats.heapSize >> 1,
+    total_heap_size_executable: MathFloor(stats.heapSize / 2),
     total_physical_size: memory.peak,
     total_available_size: totalmem() - stats.heapSize,
     used_heap_size: stats.heapSize,

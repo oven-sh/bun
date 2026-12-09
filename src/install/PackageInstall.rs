@@ -372,7 +372,7 @@ pub(crate) static FILE_SYSTEM_WITHOUT_LINKS: std::sync::OnceLock<FileSystemWitho
 
 pub(crate) static COPIED_INSTEAD_OF_LINKING: AtomicBool = AtomicBool::new(false);
 
-pub(crate) fn copies_instead_of_linking() -> bool {
+pub fn copies_instead_of_linking() -> bool {
     FILE_SYSTEM_WITHOUT_LINKS.get().is_some()
 }
 

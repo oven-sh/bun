@@ -511,37 +511,44 @@ fn workspace_folder(lockfile: &Lockfile, package_id: PackageID) -> Path {
 }
 
 /// The folder that the `link:` package at `installed` was copied from instead of linked. `None` for
-/// every other package.
+/// every other package. A package that was registered with `bun link` is only found after a call of
+/// `try_global_link_dir`.
 pub fn link_package_source(
-    lockfile: &Lockfile,
+    manager: &PackageManager,
     package_id: PackageID,
     installed: &[u8],
 ) -> Option<Path> {
+    let lockfile: &Lockfile = &manager.lockfile;
     let resolution = &lockfile.packages.items_resolution()[package_id as usize];
-    if !package_install::copies_instead_of_linking()
-        || resolution.tag != resolution::Tag::Symlink
-        || !lockfile.is_trusted_folder_package(package_id)
-    {
+    if !package_install::copies_instead_of_linking() || resolution.tag != resolution::Tag::Symlink {
         return None;
     }
     let target = *resolution.symlink();
     let target = target.slice(lockfile.buffers.string_bytes.as_slice());
-    if !crate::dependency::is_link_path(target) {
+    let directory = if !crate::dependency::is_link_path(target) {
+        manager.global_link_dir_path
+    } else if lockfile.is_trusted_folder_package(package_id) {
+        FileSystem::get().top_level_dir()
+    } else {
+        return None;
+    };
+    if directory.is_empty() {
         return None;
     }
-    let src = Path::resolve(&[FileSystem::get().top_level_dir(), target]);
+    let src = Path::resolve(&[directory, target]);
     package_install::is_copy_of(installed, &src).then_some(src)
 }
 
-/// Copies `src` to `node_modules/<alias>` again, after its scripts ran.
-pub fn copy_link_package_again(src: &[u8], node_modules: &[u8], alias: &[u8]) {
+/// Copies `src` to `node_modules/<alias>` again, after its scripts ran. Returns false if it failed.
+#[must_use]
+pub fn copy_link_package_again(src: &[u8], node_modules: &[u8], alias: &[u8]) -> bool {
     copy_folders_again(&[CopiedFolder {
         folder: Path::from(src),
         node_modules: node_modules.to_vec(),
         alias: bun_core::ZBox::from_bytes(alias),
         own_node_modules: OwnNodeModules::Copy,
         is_link_package: true,
-    }]);
+    }]) == 0
 }
 
 /// Copies each folder of `copied_folders` once more, with the packages that were installed into it

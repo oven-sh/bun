@@ -1,3 +1,4 @@
+import { dlopen } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
@@ -112,4 +113,45 @@ test.skipIf(isWindows)("Ctrl+C in a terminal while an executable is written", as
     signal: "SIGINT",
     names: ["app"],
   });
+});
+
+if (isWindows) {
+  // CI starts the tests with Ctrl+C ignored, which every process that they start inherits.
+  const kernel32 = dlopen("kernel32.dll", { SetConsoleCtrlHandler: { args: ["ptr", "i32"], returns: "i32" } });
+  kernel32.symbols.SetConsoleCtrlHandler(null, 0);
+}
+
+// Another process in the build's console raises the Ctrl+C. The build may have ended by then.
+test.skipIf(!isWindows)("Ctrl+C in Windows' console while an executable is written", async () => {
+  using dir = tempDir("compile-interrupted", {
+    "entry.ts": files["entry.ts"],
+    "out/app.exe": "old",
+    "interrupt.ts": `
+      import { dlopen } from "bun:ffi";
+      import { readdirSync, writeFileSync } from "node:fs";
+
+      const kernel32 = dlopen("kernel32.dll", { GenerateConsoleCtrlEvent: { args: ["u32", "u32"], returns: "i32" } });
+      const CTRL_C_EVENT = 0;
+      process.on("SIGINT", () => {});
+      const child = Bun.spawn({
+        cmd: [process.execPath, "build", "--compile", "--outfile=./out/app.exe", "./entry.ts"],
+        stdio: ["inherit", "inherit", "inherit"],
+      });
+      const hasTemporaryFile = () => readdirSync("out").some(name => name.endsWith(".bun-build"));
+      while (child.exitCode === null && !hasTemporaryFile()) await Bun.sleep(1);
+      kernel32.symbols.GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
+      await child.exited;
+      writeFileSync("result.json", JSON.stringify(readdirSync("out")));
+      process.exit();
+    `,
+  });
+  const cwd = String(dir);
+  await using child = Bun.spawn({
+    cmd: [bunExe(), "interrupt.ts"],
+    cwd,
+    env: bunEnv,
+    terminal: { cols: 80, rows: 24 },
+  });
+  await child.exited;
+  expect(await Bun.file(join(cwd, "result.json")).json()).toEqual(["app.exe"]);
 });

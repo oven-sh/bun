@@ -425,14 +425,7 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
     activeResources,
     ['if (!IS_COMPILED_AHEAD_OF_TIME && (err as any)?.code === "ERR_ACCESS_DENIED") throw err;', permitsNetwork],
   ],
-  "node/child_process.ts": [
-    activeResources,
-    [
-      'const hasPermissionModel: boolean = !IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")();',
-      permitsProcess,
-    ],
-    ["if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel) {", permitsProcess],
-  ],
+  "node/child_process.ts": [activeResources],
   "internal/fs/cp-sync.ts": [
     [
       'const hasPermissionModel: boolean = !IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")();',

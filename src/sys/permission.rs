@@ -410,7 +410,7 @@ pub fn set_flags_for_children(flags: Vec<u8>) {
     let _ = FLAGS_FOR_CHILDREN.set(flags.into());
 }
 
-/// What a child gets in place of `envp`, unless it is given the flag some other way: `copyPermissionModelFlagsToEnv`.
+/// What a child gets in place of `envp`, unless it is given the flag some other way.
 #[inline]
 pub fn environment_for_child(
     argv: CStrList<'_>,

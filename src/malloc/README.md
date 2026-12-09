@@ -49,7 +49,7 @@ takes it back if it frees in it.
 
 ## Giving memory back
 
-The scavenger's thread purges slices that have been free for `purge_delay`. A thread that is about to block calls
+The scavenger's thread purges slices that stay free, within `purge_delay`. A thread that is about to block calls
 `mi_on_thread_idle_start`, and the scavenger _sweeps_ it while it sleeps: it releases the thread's empty pages and discards
 the free parts of the others (`sweep.rs`).
 

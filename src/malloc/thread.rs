@@ -22,7 +22,7 @@ pub(crate) struct Thread {
     pub(crate) main: Shard,
     /// From 1.
     pub(crate) number: AtomicU32,
-    pub(crate) park: AtomicU8,
+    pub(crate) park: AtomicU32,
     pub(crate) spares: Spares,
     /// For single slices and for runs of them, so that the two take new memory in different places.
     pub(crate) homes: [arena::Home; 2],

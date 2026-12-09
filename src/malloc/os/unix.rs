@@ -294,11 +294,6 @@ pub(crate) fn were_other_threads_killed() -> bool {
     false
 }
 
-pub(crate) fn yield_now() {
-    // SAFETY: no preconditions.
-    unsafe { libc::sched_yield() };
-}
-
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
     safe fn __ulock_wait(operation: u32, word: &AtomicU32, value: u64, microseconds: u32) -> c_int;
@@ -345,6 +340,16 @@ pub(crate) fn wait(word: &AtomicU32, expected: u32, timeout_ms: Option<u32>) {
                 );
             }
         }
+    }
+}
+
+#[cfg(all(test, not(miri), target_os = "linux"))]
+pub(crate) fn times_slept() -> libc::c_long {
+    let mut usage = MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: the pointer outlives the call, and zeros are a valid `rusage`.
+    unsafe {
+        libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr());
+        usage.assume_init().ru_nvcsw
     }
 }
 

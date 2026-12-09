@@ -46,7 +46,6 @@ unsafe extern "system" {
     safe fn GetLastError() -> u32;
     safe fn SetLastError(error: u32);
     safe fn Sleep(milliseconds: u32);
-    safe fn SwitchToThread() -> i32;
     safe fn QueryPerformanceCounter(count: &mut u64) -> i32;
     safe fn QueryPerformanceFrequency(per_second: &mut u64) -> i32;
     safe fn CreateThread(
@@ -308,10 +307,6 @@ pub(crate) fn now() -> u64 {
     QueryPerformanceCounter(&mut count);
     QueryPerformanceFrequency(&mut per_second);
     count / per_second * 1000 + count % per_second * 1000 / per_second
-}
-
-pub(crate) fn yield_now() {
-    SwitchToThread();
 }
 
 /// Sleeps if `word` is `expected`. May return early.

@@ -1,6 +1,6 @@
 //! The thread that purges free slices when they are due, and sweeps the threads that are parked.
 
-use core::sync::atomic::Ordering::{Acquire, Release, SeqCst};
+use core::sync::atomic::Ordering::{Acquire, SeqCst};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize};
 
 use crate::cell::Plain;
@@ -15,11 +15,11 @@ const UNAVAILABLE: u8 = 2;
 static STATE: AtomicU8 = AtomicU8::new(NOT_STARTED);
 
 /// The values of `Thread::park`.
-const RUNNING: u8 = 0;
-const PARKED: u8 = 1;
-const PARKED_AND_SWEPT: u8 = 2;
-const BEING_SWEPT: u8 = 3;
-const WAITING_FOR_SWEEP: u8 = 4;
+const RUNNING: u32 = 0;
+const PARKED: u32 = 1;
+const PARKED_AND_SWEPT: u32 = 2;
+const BEING_SWEPT: u32 = 3;
+const WAITING_FOR_SWEEP: u32 = 4;
 
 static WAKE: AtomicU32 = AtomicU32::new(0);
 /// 0 if no purge is scheduled.
@@ -62,7 +62,8 @@ pub(crate) fn schedule_purge() {
     #[cold]
     fn schedule() {
         let delay = (Opt::PurgeDelay.amount()).saturating_mul(Opt::ArenaPurgeMult.amount());
-        let at = os::now().saturating_add(delay.max(1) as u64);
+        // One pass ages a free slice, and the next purges it.
+        let at = os::now().saturating_add((delay / 2).max(1) as u64);
         if PURGE_AT.compare_exchange(0, at, SeqCst, SeqCst).is_ok() {
             wake();
         }
@@ -131,13 +132,14 @@ pub(crate) fn unpark(thread: &Thread) {
     };
     if thread.park.try_update(Acquire, Acquire, leave) == Ok(BEING_SWEPT) {
         while thread.park.load(Acquire) != RUNNING {
-            os::yield_now();
+            // Not a yield, which costs a whole time slice on a loaded machine.
+            os::wait(&thread.park, WAITING_FOR_SWEEP, None);
         }
     }
 }
 
 #[inline]
-fn change(thread: &Thread, from: u8, to: u8) -> bool {
+fn change(thread: &Thread, from: u32, to: u32) -> bool {
     thread.park.load(SeqCst) == from
         && (thread.park.compare_exchange(from, to, SeqCst, SeqCst)).is_ok()
 }
@@ -163,17 +165,22 @@ pub(crate) fn sweep_this_thread() {
     }
 }
 
+fn end_sweep(thread: &Thread, is_done: bool) {
+    if !change(thread, BEING_SWEPT, PARKED_AND_SWEPT) {
+        thread.park.store(RUNNING, SeqCst);
+        os::wake(&thread.park);
+    } else if !is_done || !thread.inbox.is_empty() {
+        change(thread, PARKED_AND_SWEPT, PARKED);
+    }
+}
+
 /// Returns when the next of them is due.
 fn sweep_parked_threads(now: u64, is_busy: bool) -> u64 {
     let mut due = u64::MAX;
     for thread in THREADS.all() {
         if thread.next_epoch_at.get() <= now && change(thread, PARKED, BEING_SWEPT) {
             let is_done = sweep::run(thread, is_busy, &|| thread.park.get() != BEING_SWEPT);
-            if !change(thread, BEING_SWEPT, PARKED_AND_SWEPT) {
-                thread.park.store(RUNNING, Release);
-            } else if !is_done || !thread.inbox.is_empty() {
-                change(thread, PARKED_AND_SWEPT, PARKED);
-            }
+            end_sweep(thread, is_done);
         }
         if thread.park.load(SeqCst) == PARKED {
             due = due.min(thread.next_epoch_at.get());
@@ -224,5 +231,38 @@ mod tests {
         THREAD.park.set(BEING_SWEPT);
         assert!(park(&THREAD));
         assert_eq!(THREAD.park.get(), BEING_SWEPT);
+    }
+
+    #[test]
+    fn two_passes_fit_in_the_purge_delay() {
+        crate::thread::init_process();
+        PURGE_AT.set(0);
+        schedule_purge();
+        let until_pass = PURGE_AT.load(SeqCst).saturating_sub(os::now());
+        assert!(2 * until_pass <= Opt::PurgeDelay.amount() as u64);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_thread_sleeps_until_its_sweep_ends() {
+        extern crate std;
+        static THREAD: Thread = Thread::ZERO;
+        let sleeps = |_| {
+            THREAD.park.set(BEING_SWEPT);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while THREAD.park.get() != WAITING_FOR_SWEEP {
+                        std::thread::yield_now();
+                    }
+                    os::wait(&THREAD.number, 0, Some(1));
+                    end_sweep(&THREAD, true);
+                });
+                let before = os::times_slept();
+                unpark(&THREAD);
+                os::times_slept() > before
+            })
+        };
+        // The sweep can end before the thread has gone to sleep.
+        assert!((0..1000).any(sleeps));
     }
 }

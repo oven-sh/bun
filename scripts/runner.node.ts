@@ -2695,10 +2695,12 @@ async function spawnBunTest(
   // A test holds the executables that it has built until it ends, and `bun test` has twenty tests under way. More of them than
   // there are processors end no sooner: their executables only lie there together. And macOS looks at new executables one at a
   // time, so the files beside this one wait behind all that it starts.
+  if (waitsForChildProcesses(pathInTests)) testArgs.push(`--max-concurrency=${Math.min(20, availableParallelism())}`);
   // Tests that start git end no sooner either, and the time limit of each counts the starts of all that are under way beside
-  // it: on the Windows machines that start a process slowly (#49907), up to twenty of them ran into it at once.
-  if (waitsForChildProcesses(pathInTests) || startsGitInEveryTest(pathInTests)) {
-    testArgs.push(`--max-concurrency=${Math.min(20, availableParallelism())}`);
+  // it: on the Windows machines that start a process slowly (#49907), up to twenty of them ran into it at once. A Bun with
+  // AddressSanitizer has five tests under way (max_concurrency in src/options_types/context.rs), and this must not raise that.
+  if (startsGitInEveryTest(pathInTests)) {
+    testArgs.push(`--max-concurrency=${Math.min(isAsan ? 5 : 20, availableParallelism())}`);
   }
 
   // This will be set if a JUnit file is generated

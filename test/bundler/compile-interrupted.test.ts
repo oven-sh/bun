@@ -1,4 +1,3 @@
-import { dlopen } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
@@ -115,12 +114,6 @@ test.skipIf(isWindows)("Ctrl+C in a terminal while an executable is written", as
   });
 });
 
-if (isWindows) {
-  // CI starts the tests with Ctrl+C ignored, which every process that they start inherits.
-  const kernel32 = dlopen("kernel32.dll", { SetConsoleCtrlHandler: { args: ["ptr", "i32"], returns: "i32" } });
-  kernel32.symbols.SetConsoleCtrlHandler(null, 0);
-}
-
 // Another process in the build's console raises the Ctrl+C. A build that ends before the Ctrl+C reaches it shows nothing, so
 // there are a few attempts, and the large file makes each take longer.
 test.skipIf(!isWindows)(
@@ -134,7 +127,12 @@ test.skipIf(!isWindows)(
         import { dlopen } from "bun:ffi";
         import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 
-        const kernel32 = dlopen("kernel32.dll", { GenerateConsoleCtrlEvent: { args: ["u32", "u32"], returns: "i32" } });
+        const kernel32 = dlopen("kernel32.dll", {
+          GenerateConsoleCtrlEvent: { args: ["u32", "u32"], returns: "i32" },
+          SetConsoleCtrlHandler: { args: ["ptr", "i32"], returns: "i32" },
+        });
+        // CI starts the tests with Ctrl+C ignored, which every process that they start inherits.
+        kernel32.symbols.SetConsoleCtrlHandler(null, 0);
         const CTRL_C_EVENT = 0;
         const STATUS_CONTROL_C_EXIT = 0xc000013a;
         process.on("SIGINT", () => {});

@@ -360,7 +360,7 @@ extern "C"
     withRes(res, [](auto *uwsRes) { uwsRes->resetTimeout(); });
   }
   void uws_res_timeout(uws_http1_res_r res, uint8_t seconds) {
-    withRes(res, [&](auto *uwsRes) { uwsRes->setTimeout(seconds); });
+    withRes(res, [&](auto *uwsRes) { uwsRes->overrideTimeout(seconds); });
   }
 
   /* No close gate: callers keep using the response, so a corked one relies on cork()'s gate and the others call uws_res_close_if_done_and_marked. */

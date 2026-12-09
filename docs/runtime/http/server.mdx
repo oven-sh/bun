@@ -438,7 +438,7 @@ Use this for development and hot reloading. You can update only `fetch`, `error`
 
 ### `server.timeout(Request, seconds)`
 
-Override the idle timeout for an individual request. Pass `0` to disable the timeout entirely for that request. The maximum is `255`, and larger values are clamped to it.
+Override the idle timeout for an individual request. Pass `0` to disable the timeout entirely for that request. The maximum is `255`, and larger values are clamped to it. The override ends once the response to that request has been sent. The connection then waits for its next request under `idleTimeout`.
 
 ```ts
 const server = Bun.serve({

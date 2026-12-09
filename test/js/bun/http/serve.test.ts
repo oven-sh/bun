@@ -4773,6 +4773,224 @@ describe("idle timeout with a forced sweep", () => {
     }
   });
 
+  // server.timeout() is for one request. Once its response is out, the connection waits for the next request under idleTimeout.
+  describe("server.timeout() ends with its response", () => {
+    const get = (path: string) => `GET ${path} HTTP/1.1\r\nHost: localhost\r\n\r\n`;
+
+    /** Sends `request`. Resolves with the status once the whole response is here, or with "closed" if the server closes the connection first. */
+    function exchange(client: net.Socket, request: string): Promise<number | "closed"> {
+      if (client.destroyed) return Promise.resolve("closed");
+      const { promise, resolve } = Promise.withResolvers<number | "closed">();
+      let head = "";
+      let status = 0;
+      // Body bytes that are still to come, or -1 for a chunked body.
+      let left = 0;
+      let end = "";
+      const onData = (chunk: Buffer) => {
+        if (!status) {
+          head += chunk.toString("latin1");
+          const bodyStart = head.indexOf("\r\n\r\n") + 4;
+          if (bodyStart < 4) return;
+          status = Number(head.slice(9, 12));
+          const length = /^content-length: (\d+)/im.exec(head.slice(0, bodyStart));
+          left = request.startsWith("HEAD") || status === 304 ? 0 : length ? Number(length[1]) : -1;
+          chunk = Buffer.from(head.slice(bodyStart), "latin1");
+        }
+        if (left === -1) {
+          end = (end + chunk.subarray(-5).toString("latin1")).slice(-5);
+          if (end !== "0\r\n\r\n") return;
+        } else if ((left -= chunk.length) > 0) return;
+        client.off("data", onData);
+        resolve(status);
+      };
+      client.on("data", onData);
+      client.once("close", () => resolve("closed"));
+      client.write(request);
+      return promise;
+    }
+
+    it.each([
+      ["http", false],
+      ["https", true],
+    ] as const)("the kept connection is under idleTimeout again over %s, however the response ended", async (_protocol, secure) => {
+      using dir = tempDir("serve-timeout-endings", {
+        "small.txt": "ok",
+        // Large enough for sendfile(), where Bun.serve uses it.
+        "large.bin": Buffer.alloc(2 * 1024 * 1024),
+      });
+      // More than a socket takes at once, so the response completes from a writable event.
+      const blob = new Blob([Buffer.alloc(8 * 1024 * 1024)]);
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: secure ? tls : undefined,
+        idleTimeout: 1,
+        routes: {
+          "/route": (req, server) => {
+            server.timeout(req, 0);
+            return new Response("ok");
+          },
+        },
+        fetch(req, server) {
+          const { pathname } = new URL(req.url);
+          // 0 never closes the connection, and a minute is 15 sweeps.
+          server.timeout(req, pathname === "/minute" ? 60 : 0);
+          switch (pathname) {
+            case "/stream":
+              return new Response(
+                new ReadableStream({
+                  async pull(controller) {
+                    controller.enqueue("o");
+                    await new Promise(setImmediate);
+                    controller.enqueue("k");
+                    controller.close();
+                  },
+                }),
+              );
+            case "/late":
+              return new Promise<Response>(resolve => setImmediate(() => resolve(new Response("ok"))));
+            case "/not-modified":
+              return new Response(null, { status: 304 });
+            case "/blob":
+              return new Response(blob);
+            case "/file":
+              return new Response(Bun.file(join(String(dir), "small.txt")));
+            case "/large-file":
+              return new Response(Bun.file(join(String(dir), "large.bin")));
+          }
+          return new Response("ok");
+        },
+      });
+      const legs: [name: string, request: string, restOfBody?: string][] = [
+        ["a string", get("/")],
+        ["a string, after server.timeout(req, 60)", get("/minute")],
+        ["a HEAD", get("/").replace("GET", "HEAD")],
+        ["a 304", get("/not-modified")],
+        ["a stream", get("/stream")],
+        ["a late Response", get("/late")],
+        ["a route", get("/route")],
+        ["a Blob of 8 MiB", get("/blob")],
+        ["a file", get("/file")],
+        ["a file of 2 MiB", get("/large-file")],
+        // The handler answers before the rest of the request body is here.
+        ["an unfinished upload", "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nhello", "hello"],
+      ];
+      const clients = legs.map(() => rawClient(server.port!, secure));
+      try {
+        const statuses = await Promise.all(legs.map(([, request], i) => exchange(clients[i], request)));
+        // One second ends at the first or the second sweep.
+        await sweep();
+        await sweep();
+        // A server that still has the connection answers this request.
+        const probes = await Promise.all(legs.map(([, , rest = ""], i) => exchange(clients[i], rest + get("/"))));
+        expect(legs.map(([name], i) => [name, statuses[i], probes[i]])).toEqual(
+          legs.map(([name]) => [name, name === "a 304" ? 304 : 200, "closed"]),
+        );
+      } finally {
+        for (const client of clients) client.destroy();
+      }
+    });
+
+    it("a value below idleTimeout doesn't end the kept connection early", async () => {
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        // 15 sweeps.
+        idleTimeout: 60,
+        fetch(req, server) {
+          server.timeout(req, 1);
+          return new Response("ok");
+        },
+      });
+      const client = rawClient(server.port!, false);
+      try {
+        const first = await exchange(client, get("/"));
+        // One second ends at the first or the second sweep.
+        await sweep();
+        await sweep();
+        expect({ first, second: await exchange(client, get("/")) }).toEqual({ first: 200, second: 200 });
+      } finally {
+        client.destroy();
+      }
+    });
+
+    // The stream ends while the server still holds most of the body, which is more than the kernel's buffers take.
+    const endsUnderBackpressure = () =>
+      new Response(
+        new ReadableStream({
+          type: "direct",
+          pull(controller) {
+            controller.write(Buffer.alloc(32 * 1024 * 1024, "a"));
+            controller.close();
+          },
+        }),
+      );
+
+    // Winsock takes a first send of any size whole, so these responses don't block there.
+    it.skipIf(isWindows).each([
+      ["http", false],
+      ["https", true],
+    ] as const)("holds until a response that ended under backpressure is out over %s", async (_protocol, secure) => {
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: secure ? tls : undefined,
+        idleTimeout: 1,
+        fetch(req, server) {
+          // 15 sweeps.
+          server.timeout(req, 60);
+          return endsUnderBackpressure();
+        },
+      });
+      const client = rawClient(server.port!, secure);
+      try {
+        const response = exchange(client, get("/"));
+        await once(client, "data");
+        client.pause();
+        // idleTimeout would end the connection at the second sweep.
+        for (let i = 0; i < 8; i++) await sweep();
+        client.resume();
+        const status = await response;
+        await sweep();
+        await sweep();
+        expect({ status, probe: await exchange(client, get("/")) }).toEqual({ status: 200, probe: "closed" });
+      } finally {
+        client.destroy();
+      }
+    });
+
+    it.skipIf(isWindows)("a graceful stop() still ends an upload that stalls behind such a response", async () => {
+      using server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        idleTimeout: 0,
+        routes: { "/fence": new Response() },
+        fetch(req, server) {
+          server.timeout(req, 0);
+          return endsUnderBackpressure();
+        },
+      });
+      const client = rawClient(server.port!, false);
+      try {
+        const response = exchange(client, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\n\r\n");
+        await once(client, "data");
+        client.pause();
+        // One more byte of the body, and two round trips on other connections: the server has read it.
+        await new Promise(resolve => client.write("x", resolve));
+        for (let i = 0; i < 2; i++) await (await fetch(new URL("/fence", server.url))).text();
+        let stopped = false;
+        server.stop().then(() => (stopped = true));
+        client.resume();
+        const status = await response;
+        // stop() gives the rest of the upload 10 seconds, which end at the fourth sweep at the latest.
+        for (let i = 0; i < 5 && !stopped; i++) await sweep();
+        expect({ status, stopped }).toEqual({ status: 200, stopped: true });
+      } finally {
+        client.destroy();
+      }
+    });
+  });
+
   it.skipIf(isWindows)("idleTimeout applies while a response write is blocked", async () => {
     const big = new Uint8Array(32 * 1024 * 1024);
     const aborted: string[] = [];

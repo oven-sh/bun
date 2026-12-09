@@ -104,6 +104,7 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
 
         /* We are done with this request */
         this->state &= ~HttpResponseData<SSL>::HTTP_RESPONSE_PENDING;
+        uwsRes->endTimeoutOverrideIfDrained();
 
         HttpResponseData<SSL> *httpResponseData = uwsRes->getHttpResponseData();
         /* A queued pipelined response (node:http) still owes output on this
@@ -303,6 +304,8 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
     uint32_t state = 0;
     /* HttpContextData::idleTimeout, until HttpResponse::setTimeout() overrides it. The next request starts from the context's value again. */
     uint8_t idleTimeout = 0;
+    /* server.timeout() set idleTimeout. HttpResponse::endTimeoutOverrideIfDrained() puts the server's value back. */
+    bool idleTimeoutOverridden = false;
     uint8_t readPauseReasons = 0;
     /* Cleartext HTTP/2 preface sniffing: bytes of "PRI * HTTP/2.0..." matched
      * and held back so far (0-3) while the first read(s) were too short to

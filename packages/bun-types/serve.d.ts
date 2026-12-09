@@ -1253,6 +1253,9 @@ declare module "bun" {
      * Reset the idle timeout of the given Request to the given number of seconds. `0` means no timeout.
      * The maximum is `255`, and larger values are clamped to it.
      *
+     * The value lasts until the response to that request has been sent. After that, the
+     * connection waits for its next request under `idleTimeout`.
+     *
      * @example
      * ```js
      * export default {

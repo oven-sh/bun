@@ -61,6 +61,33 @@ public:
         Super::timeout(data->idleTimeout);
     }
 
+    /* server.timeout(): `seconds` replaces the server's idle timeout for the response in flight. */
+    void overrideTimeout(uint8_t seconds) {
+        setTimeout(seconds);
+        getHttpResponseData()->idleTimeoutOverridden = true;
+    }
+
+    /* Ends a server.timeout() override once its response is complete and every byte of it is out. From there on the connection waits for its next request, which the server's idle timeout is for. */
+    void endTimeoutOverrideIfDrained() {
+        if (getHttpResponseData()->idleTimeoutOverridden) [[unlikely]] {
+            endTimeoutOverrideIfDrainedSlow();
+        }
+    }
+
+    /* Out of line, so that a response without an override only pays for the test above. */
+    NEVER_INLINE void endTimeoutOverrideIfDrainedSlow() {
+        auto* data = getHttpResponseData();
+        if (data->state & HttpResponseData<SSL>::HTTP_RESPONSE_PENDING) {
+            return;
+        }
+        /* The end of the response can still be in the cork buffer. What the socket doesn't take of it blocks like any other write. */
+        Super::sendCorked();
+        if (Super::hasFullyDrained()) {
+            data->idleTimeoutOverridden = false;
+            setTimeout(HttpContext<SSL>::getSocketContextDataS((us_socket_t *) this)->idleTimeout);
+        }
+    }
+
     void resetTimeout() {
         auto* data = getHttpResponseData();
         data->idleTimer.arm((us_socket_t *) this, data->idleTimeout);
@@ -392,6 +419,7 @@ public:
             return;
         }
         data->idleTimeout = timeoutAfterStop(data->idleTimeout);
+        data->idleTimeoutOverridden = false;
         /* A TLS handshake keeps its own deadline, and onHandshake arms this one. */
         if (data->filteredOpen) {
             resetTimeout();
@@ -547,6 +575,8 @@ public:
 
         /* Or markDone() requests a replay. */
         responseData->parkedRequestBytes.clear();
+        /* Or it ends a server.timeout() override, which sends the 101 without the frames that an open handler corks behind it. */
+        responseData->idleTimeoutOverridden = false;
         const bool readsPaused = responseData->readPauseReasons != 0;
 
         responseData->state |= HttpResponseData<SSL>::HTTP_END_CALLED;

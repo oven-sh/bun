@@ -241,6 +241,82 @@ describe("bundler", () => {
     },
   });
 
+  // onResolve gets the specifier as written. An import that no plugin handles resolves like it
+  // does without plugins, and a path that a plugin returns is not cut at its "?".
+  {
+    const seen: string[] = [];
+    itBundled("plugin/ResolveFallsThroughWithQuery", {
+      files: {
+        "index.ts": /* ts */ `
+          import text from "./a.txt?raw";
+          import source from "./lib.ts?raw";
+          import { value } from "./lib.ts?v=1";
+          import virtual from "virtual:a?raw";
+          console.log(JSON.stringify([text, source, value, virtual]));
+        `,
+        "a.txt": "hello",
+        "lib.ts": "export const value = 42;",
+      },
+      plugins(builder) {
+        builder.onResolve({ filter: /^virtual:/ }, args => ({ path: args.path, namespace: "virtual" }));
+        builder.onResolve({ filter: /.*/ }, args => {
+          seen.push(args.path);
+          return undefined;
+        });
+        builder.onLoad({ filter: /.*/, namespace: "virtual" }, args => ({
+          contents: `export default ${JSON.stringify(args.path)};`,
+          loader: "js",
+        }));
+      },
+      onAfterBundle() {
+        expect(seen.filter(path => path.includes("?")).sort()).toEqual(["./a.txt?raw", "./lib.ts?raw", "./lib.ts?v=1"]);
+      },
+      run: {
+        stdout: '["hello","export const value = 42;",42,"virtual:a?raw"]',
+      },
+    });
+  }
+
+  // Like esbuild, and unlike a runtime plugin: onLoad gets the path of the file, without the query. A filter on the query
+  // matches nothing there, and an onResolve callback that keeps the query in the path it returns is how a plugin claims one.
+  {
+    const loaded: string[] = [];
+    itBundled("plugin/LoadGetsThePathWithoutItsQuery", {
+      files: {
+        "index.ts": /* ts */ `
+          import versioned from "./icon.svg?v=1";
+          import raw from "./icon.svg?raw";
+          import component from "./icon.svg?react";
+          console.log(JSON.stringify([versioned, raw, component]));
+        `,
+        "icon.svg": "<svg/>",
+      },
+      plugins(builder) {
+        builder.onResolve({ filter: /\?react$/ }, args => ({
+          path: path.resolve(path.dirname(args.importer), args.path),
+          namespace: "react",
+        }));
+        builder.onLoad({ filter: /\?react$/, namespace: "react" }, args => ({
+          contents: `export default ${JSON.stringify("component of " + path.basename(args.path))};`,
+          loader: "js",
+        }));
+        builder.onLoad({ filter: /\?/ }, () => {
+          throw new Error("no path in the file namespace has a query");
+        });
+        builder.onLoad({ filter: /\.svg$/ }, async args => {
+          loaded.push(path.basename(args.path));
+          return { contents: `export default ${JSON.stringify("loaded " + path.basename(args.path))};`, loader: "js" };
+        });
+      },
+      onAfterBundle() {
+        expect(loaded).toEqual(["icon.svg", "icon.svg"]);
+      },
+      run: {
+        stdout: '["loaded icon.svg","loaded icon.svg","component of icon.svg?react"]',
+      },
+    });
+  }
+
   for (const value of [null, undefined, true, 1, "string", {} as never]) {
     const str = JSON.stringify(value) ?? "undefined";
     itBundled(`plugin/ResolveEntryPointReturns${str.charAt(0).toUpperCase() + str.slice(1)}`, {

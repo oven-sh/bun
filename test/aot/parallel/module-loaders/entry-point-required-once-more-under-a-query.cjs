@@ -1,5 +1,5 @@
 // `require.main` is the module that the program was started with, not the second module of its file.
-// An executable holds no second module of a file. A throw where the call runs would be an answer that `bun run` never gives, so the build stops, also at a `require`.
+// An executable built with --aot holds no second module of a file. A throw where the call runs would be an answer that `bun run` never gives, so the build stops, also at a `require`.
 globalThis.runs = (globalThis.runs ?? 0) + 1;
 exports.run = globalThis.runs;
 exports.isMain = require.main === module;

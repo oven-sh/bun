@@ -342,6 +342,88 @@ describe("bundler files option", () => {
     expect(output).toContain('"b"');
   });
 
+  test("in-memory file imported with a query", async () => {
+    const result = await Bun.build({
+      entrypoints: ["/entry.js"],
+      target: "bun",
+      files: {
+        "/entry.js": `
+          import source from "./lib.js?raw";
+          import { value } from "./lib.js?v=1";
+          import { value as plain } from "./lib.js";
+          import literal from "./named?literal.js";
+          console.log(JSON.stringify([source, value, plain, literal]));
+        `,
+        "/lib.js": `globalThis.instances = (globalThis.instances ?? 0) + 1; export const value = globalThis.instances;`,
+        // A key that has the query wins over the key of the file without it.
+        "/named?literal.js": `export default "the key with the query";`,
+        "/named": `export default "the key without the query";`,
+      },
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.outputs.length).toBe(1);
+
+    using dir = tempDir("bundler-files-query", {});
+    await Bun.write(`${dir}/out.js`, result.outputs[0]);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), `${dir}/out.js`],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(JSON.parse(stdout)).toEqual([
+      "globalThis.instances = (globalThis.instances ?? 0) + 1; export const value = globalThis.instances;",
+      1,
+      2,
+      "the key with the query",
+    ]);
+    expect(exitCode).toBe(0);
+  });
+
+  // A URL in a stylesheet or in a tag names one file whatever its query or fragment is. On disk the resolver cuts them off.
+  test("a stylesheet and a page build the same from memory as from disk", async () => {
+    const sources = {
+      "page.html": `<!DOCTYPE html><html><head><link rel="stylesheet" href="./entry.css?v=3"></head><body><img src="./big.svg?raw"><img src="./big.svg?v=2#frag"></body></html>`,
+      "entry.css": `@import "./b.css?v=1";\n@import "./b.css?v=2";\n.a { background: url("./x.svg#icon"); }\n.b { background: url("./x.svg?inline"); }\n.c { background: url("./x.svg?raw"); }\n.d { background: url("./big.svg?v=9#f"); }`,
+      "b.css": `.imported { color: red; }`,
+      "x.svg": `<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>`,
+      // Too large for a data: URL.
+      "big.svg": `<svg xmlns="http://www.w3.org/2000/svg">${Buffer.alloc(28 * 6000, "<rect width='1' height='1'/>")}</svg>`,
+    };
+    using dir = tempDir(
+      "bundler-files-css-suffix",
+      Object.fromEntries(Object.entries(sources).map(([name, text]) => ["disk/" + name, text])),
+    );
+
+    async function build(folder: string, files?: Record<string, string>) {
+      const result = await Bun.build({ entrypoints: [join(String(dir), folder, "page.html")], files, minify: true });
+      const byExtension = async (extension: string) =>
+        Promise.all(result.outputs.filter(output => output.path.endsWith(extension)).map(output => output.text()));
+      const [[css], [html], assets] = await Promise.all([
+        byExtension(".css"),
+        byExtension(".html"),
+        byExtension(".svg"),
+      ]);
+      return { css, images: [...html.matchAll(/<img src="[^"]*?([^"/]+)">/g)].map(tag => tag[1]), assets };
+    }
+
+    const fromDisk = await build("disk");
+    const fromMemory = await build(
+      "memory",
+      Object.fromEntries(Object.entries(sources).map(([name, text]) => [join(String(dir), "memory", name), text])),
+    );
+    expect(fromMemory).toEqual(fromDisk);
+    expect(fromMemory.assets).toEqual([sources["big.svg"]]);
+    const asset = fromMemory.images[0];
+    expect(fromMemory.images).toEqual([asset, asset]);
+    expect(fromMemory.css.replaceAll(/url\(data:image\/svg\+xml;[^)]+\)/g, "url(inlined)")).toBe(
+      `.imported{color:red}.a{background:url(inlined)}.b{background:url(inlined)}.c{background:url(inlined)}.d{background:url("./${asset}?v=9#f")}\n`,
+    );
+  });
+
   test("in-memory file overrides real file on disk", async () => {
     // Create a temp directory with a real file
     using dir = tempDir("bundler-files-override", {

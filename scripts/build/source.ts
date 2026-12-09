@@ -233,9 +233,7 @@ export interface DirectBuild {
   sources: Array<string | DirectSource>;
   /**
    * Compile sources as C++ even when they're .c files. Uses cxxflags from
-   * computeDepFlags and prepends `-x c++`. Mimalloc needs this — its public
-   * headers are read by both C++ TUs and the allocator implementation, and
-   * C/C++ can disagree on struct layout for trailing flexible arrays.
+   * computeDepFlags and prepends `-x c++`.
    */
   lang?: "c" | "cxx";
   /**
@@ -287,7 +285,7 @@ export interface DirectBuild {
    * reference to one of these symbols (llvm-nm over the objects, once they
    * exist). Names are matched with and without the Mach-O leading
    * underscore. The use so far: deps whose allocations bun routes to
-   * mimalloc must not reach the C library's allocator behind its back, see
+   * src/malloc must not reach the C library's allocator behind its back, see
    * LIBC_ALLOCATION_SYMBOLS. Skipped when llvm-nm was not found (cfg.nm).
    */
   forbidUndefined?: readonly string[];
@@ -295,10 +293,10 @@ export interface DirectBuild {
 
 /**
  * The C library's heap entry points, for `DirectBuild.forbidUndefined`. Linux
- * and macOS redirect these to mimalloc for the whole link (deps/mimalloc.ts);
- * on Windows a dep reaches mimalloc only through its own allocator hooks, and
- * a stray malloc() lands on the C runtime heap without anything failing, so
- * the objects are the one place this is checkable.
+ * (src/global_allocator) and macOS (MimallocOverrideDarwin.cpp) redirect these
+ * to src/malloc for the whole link; on Windows a dep reaches it only through its
+ * own allocator hooks, and a stray malloc() lands on the C runtime heap without
+ * anything failing, so the objects are the one place this is checkable.
  */
 export const LIBC_ALLOCATION_SYMBOLS: readonly string[] = [
   "malloc",
@@ -354,7 +352,6 @@ export type DepName =
   | "lolhtml"
   | "lsqpack"
   | "lsquic"
-  | "mimalloc"
   | "nodejs"
   | "rust-argon2"
   | "sqlite";
@@ -939,7 +936,7 @@ function emitDirect(
     const abs = resolve(srcDir, path);
     // .asm → nasm() (NASM syntax, x64). .c/.S → cc() (clang's
     // integrated assembler handles .S), prepending `-x c++` when lang:"cxx"
-    // forces a C source through the C++ frontend (mimalloc). Everything
+    // forces a C source through the C++ frontend. Everything
     // else (.cc/.cpp/.cxx) → cxx().
     if (path.endsWith(".asm")) {
       return nasm(n, cfg, abs, { flags: [...(spec.nasmflags ?? []), ...extra], orderOnlyInputs: orderOnly });

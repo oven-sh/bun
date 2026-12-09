@@ -16,7 +16,6 @@ import { highway } from "./highway.ts";
 import { lolhtml } from "./lolhtml.ts";
 import { lsqpack } from "./lsqpack.ts";
 import { lsquic } from "./lsquic.ts";
-import { mimalloc } from "./mimalloc.ts";
 import { nodejsHeaders } from "./nodejs-headers.ts";
 import { rustArgon2 } from "./rust-argon2.ts";
 import { sqlite } from "./sqlite.ts";
@@ -35,7 +34,6 @@ export const allDeps: readonly Dependency[] = [
   lolhtml,
   rustArgon2,
   lsqpack,
-  mimalloc,
   sqlite,
   boringssl,
   // lsquic after boringssl: needs ssl.h at compile time (fetchDeps), and as
@@ -48,4 +46,4 @@ export const allDeps: readonly Dependency[] = [
 ];
 
 // Re-export individuals for direct import when needed.
-export { boringssl, highway, lolhtml, lsqpack, lsquic, mimalloc, nodejsHeaders, rustArgon2, sqlite, webkit };
+export { boringssl, highway, lolhtml, lsqpack, lsquic, nodejsHeaders, rustArgon2, sqlite, webkit };

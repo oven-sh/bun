@@ -122,6 +122,7 @@ The Rust side is a Cargo workspace of ~200 crates rooted at `Cargo.toml`. The ke
 
 - `src/bun_core/` - The `bun.*`-namespace foundation: strings/`String` (`string/`), formatting (`fmt.rs`), logging (`output.rs`), feature flags, env vars, allocator helpers
 - `src/sys/` - Cross-platform syscall wrappers (`file.rs`, `dir.rs`, `fd.rs`, `Error.rs`, `tmp.rs`) — the `bun.sys` equivalent
+- `src/malloc/` - the memory allocator, with mimalloc's C interface (`mi_*`); its `README.md` has the design
 - `src/collections/`, `src/threading/`, `src/paths/`, `src/semver/`, `src/sourcemap/` - shared utilities
 - `src/runtime/bin_entry/` - process entry point (`main`); `bun_runtime` is the root of the crate graph; every crate's rlib is an input of the final link
 - `src/runtime/cli/` - CLI argument parsing and command dispatch
@@ -153,7 +154,7 @@ The Rust side is a Cargo workspace of ~200 crates rooted at `Cargo.toml`. The ke
 
 #### Vendored Dependencies (`vendor/`)
 
-Third-party native libraries are vendored locally and can be read from disk (not git submodules): boringssl (TLS/crypto), highway (SIMD), lolhtml (HTML rewriter), lsqpack + lsquic (HTTP/3), mimalloc (allocator), nodejs (headers), rust-argon2 (argon2 for `Bun.password`, Rust), WebKit (JavaScriptCore). Build configuration for these is in `scripts/build/deps/*.ts`.
+Third-party native libraries are vendored locally and can be read from disk (not git submodules): boringssl (TLS/crypto), highway (SIMD), lolhtml (HTML rewriter), lsqpack + lsquic (HTTP/3), nodejs (headers), rust-argon2 (argon2 for `Bun.password`, Rust), WebKit (JavaScriptCore). Build configuration for these is in `scripts/build/deps/*.ts`.
 
 ### JavaScript Class Implementation
 

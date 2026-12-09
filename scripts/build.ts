@@ -725,7 +725,7 @@ Examples:
   bun scripts/build.ts --profile=release --lto=off
   bun scripts/build.ts test foo.test.ts
   bun scripts/build.ts --profile=debug-local run script.ts
-  bun scripts/build.ts --local-deps=mimalloc=~/code/mimalloc test foo.test.ts
+  bun scripts/build.ts --local-deps=boringssl=~/code/boringssl test foo.test.ts
   bun scripts/build.ts --target=bun-rust
   bun scripts/build.ts --configure-only
 `;

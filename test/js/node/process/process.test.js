@@ -842,7 +842,6 @@ it("process.versions", async () => {
   const depsDir = resolve(import.meta.dir, "../../../../scripts/build/deps");
   const deps = {
     boringssl: "boringssl",
-    mimalloc: "mimalloc",
     lolhtml: "lolhtml",
   };
 
@@ -866,6 +865,9 @@ it("process.versions", async () => {
 
   // Not linked. It is the version whose output src/zstd reproduces.
   expect(process.versions.zstd).toBe("1.5.7");
+
+  // Not linked. It is the version whose interface src/malloc has.
+  expect(process.versions.mimalloc).toBe("3.6.0");
 
   // Not linked. It is the version that src/dns/client is modeled on.
   expect(process.versions.ares).toBe("1.34.9");

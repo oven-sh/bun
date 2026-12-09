@@ -794,7 +794,6 @@ pub struct AllocatorConfiguration {
 #[inline]
 pub fn mimalloc_cleanup(force: bool) {
     if USE_MIMALLOC {
-        // `mi_collect` is declared `safe fn` in `bun_mimalloc_sys` (no preconditions).
         bun_alloc::mimalloc::mi_collect(force);
     }
 }

@@ -416,7 +416,8 @@ error: Hello World`,
   }
 
   // Each of these calls finds its file only beside the output, so a build that reads one of them as an import fails.
-  // With minifySyntax, the visit inlines `constant` and `local` into the calls that name them.
+  // With minifySyntax, the visit inlines `constant` and `local` into the calls that name them. The parser does not
+  // join two strings when one of them is not ASCII.
   for (const minifySyntax of [false, true]) {
     itBundled(`bun/ImportMetaRequireOtherCallsStayAtRunTime${minifySyntax ? "MinifySyntax" : ""}`, {
       target: "bun",
@@ -441,6 +442,7 @@ error: Hello World`,
               bare("./runtime.cjs").name,
               import.meta.require(constant).name,
               import.meta.require(constant + "").name,
+              import.meta.require("./rüntime" + ".cjs").name,
               import.meta.require(process.argv.length > 99 ? "./missing-a.cjs" : "./runtime.cjs").name,
               import.meta.require("./runtime.cjs", undefined).name,
               import.meta?.require("./runtime.cjs").name,
@@ -457,6 +459,7 @@ error: Hello World`,
       },
       runtimeFiles: {
         "/out/runtime.cjs": `module.exports = { name: "runtime" };`,
+        "/out/rüntime.cjs": `module.exports = { name: "runtime" };`,
       },
       onAfterBundle(api) {
         if (minifySyntax) return;
@@ -481,7 +484,8 @@ error: Hello World`,
       },
       run: {
         file: "/out/entry.js",
-        stdout: "runtime runtime runtime runtime runtime runtime runtime runtime runtime true object function false",
+        stdout:
+          "runtime runtime runtime runtime runtime runtime runtime runtime runtime runtime true object function false",
       },
     });
   }

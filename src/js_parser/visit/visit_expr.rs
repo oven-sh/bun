@@ -2192,6 +2192,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         }
 
         if matches!(e_.target.data, Data::ERequireCallTarget) {
+            // The fold does not join every pair of strings: `"./é" + ".json"` is still a sum here.
             if let Some(written) = import_meta_require_callee
                 && !matches!(e_.args.slice()[0].data, Data::EString(..))
             {

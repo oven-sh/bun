@@ -776,7 +776,13 @@ impl Run<'_> {
                 text: Some(text.clone()),
                 size: text.len() as u64,
             };
-            let linted = typed::lint(context, self.environment, &[file], false, &on_circular_fixes);
+            let linted = typed::lint(
+                context,
+                self.environment,
+                &[file],
+                false,
+                &on_circular_fixes,
+            );
             if let Some(Ok(result)) = linted.into_iter().next() {
                 return Ok(Linted {
                     results: vec![result],

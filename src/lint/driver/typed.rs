@@ -28,9 +28,9 @@ use bun_lint::context::Severity;
 use bun_lint::glob::Picomatch;
 use bun_lint::js_plugin::HEAVY;
 use bun_lint::language::Parser;
+use bun_lint::linter::ConfiguredJsRule;
 use bun_lint::linter::config::strings_of;
 use bun_lint::linter::globals::{InferredGlobal, InferredGlobals, ProgramGlobals};
-use bun_lint::linter::ConfiguredJsRule;
 use bun_lint::linter::{
     Details, JsDone, JsRules, JsSlot, LintMessage, LintOptions, LintResult, MAX_AUTOFIX_PASSES,
     ResolvedConfig, RuleId, apply_fixes, breaks_syntax,

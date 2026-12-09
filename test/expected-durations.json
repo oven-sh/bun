@@ -52715,6 +52715,10 @@
     "windows": 80,
     "windows-aarch64": 100
   },
+  "bundler/compile-fork.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
   "bundler/compile-trim-operations-without-aot.test.ts": {
     "default": 8000,
     "asan": 350,

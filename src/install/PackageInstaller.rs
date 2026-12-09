@@ -2144,25 +2144,25 @@ impl<'a> PackageInstaller<'a> {
                     let mut own_node_modules = OwnNodeModules::Copy;
                     if copies {
                         let dest = self.package_path(installer.destination_dir_subpath);
-                        let folder = Path::resolve(&[
+                        let src = Path::resolve(&[
                             FileSystem::get().top_level_dir(),
                             installer.cache_dir_subpath,
                         ]);
                         self.refreshes_copy = !self.skip_verify_installed_version_number
-                            && dest.is_ok_and(|dest| package_install::is_copy_of(&dest, &folder));
+                            && dest.is_ok_and(|dest| package_install::is_copy_of(&dest, &src));
                         // A `link:` package that links to this project has a copy of it. With that
                         // in it, the copy would grow with every install.
                         let project = self.names[0].slice(string_buf!());
                         if !project.is_empty()
                             && package_install::is_copy(&Path::from_parts(&[
-                                &folder,
+                                &src,
                                 b"node_modules",
                                 project,
                             ]))
                         {
                             own_node_modules = OwnNodeModules::Skip;
                         }
-                        self.copied_from = Some(folder);
+                        self.copied_from = Some(src);
                     }
                     let result = installer.install_from_link(
                         skip_delete,
@@ -2174,16 +2174,16 @@ impl<'a> PackageInstaller<'a> {
                         },
                         &self.manager().total_tasks,
                     );
-                    if let Some(folder) = &self.copied_from
+                    if let Some(src) = &self.copied_from
                         && matches!(result, package_install::InstallResult::Success)
                     {
                         package_install::mark_as_copy(
                             destination_dir,
                             installer.destination_dir_subpath,
-                            folder,
+                            src,
                         );
                         let copied = CopiedFolder {
-                            folder: Path::from(folder),
+                            folder: Path::from(src),
                             node_modules: self.node_modules.path.clone(),
                             alias: bun_core::ZBox::from_bytes(alias.slice(string_buf!())),
                             own_node_modules,

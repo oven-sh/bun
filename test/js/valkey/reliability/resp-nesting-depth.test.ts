@@ -525,4 +525,350 @@ describe("Valkey: RESP push frame routing", () => {
       ]);
     });
   });
+
+  describe("pattern subscriptions", () => {
+    const push = (...parts: string[]) => Buffer.from(`>${parts.length}\r\n${parts.map(bulk).join("")}`);
+    const pmessage = (pattern: string, channel: string, message: string) => push("pmessage", pattern, channel, message);
+    const expectSubscriberMode = (client: Bun.RedisClient) => {
+      let thrown: unknown;
+      try {
+        // Outside subscriber mode this is a request that nothing answers.
+        client.get("key").catch(() => {});
+      } catch (error) {
+        thrown = error;
+      }
+      expect(thrown).toMatchObject({
+        code: "ERR_REDIS_INVALID_STATE",
+        message: "RedisClient.prototype.get cannot be called while in subscriber mode.",
+      });
+    };
+
+    test("psubscribe(pattern, listener) calls the listener with the message, the channel and the pattern", async () => {
+      const payloads = [
+        Buffer.concat([
+          ack("psubscribe", "news.*", 1),
+          pmessage("news.*", "news.sports", "hello"),
+          pmessage("news.*", "news.weather", "rain"),
+        ]),
+      ];
+      await withMockClient(payloads, async client => {
+        const calls: unknown[][] = [];
+        const delivered = Promise.withResolvers<void>();
+        await client.psubscribe("news.*", (...args) => {
+          calls.push(args);
+          if (calls.length === 2) delivered.resolve();
+        });
+        await delivered.promise;
+        expect(calls).toEqual([
+          ["hello", "news.sports", "news.*"],
+          ["rain", "news.weather", "news.*"],
+        ]);
+      });
+    });
+
+    test("a channel, each pattern that matches and each of its listeners get a message once", async () => {
+      const payloads = [
+        ack("subscribe", "news.*", 1),
+        Buffer.concat([ack("psubscribe", "news.*", 2), ack("psubscribe", "n*", 3)]),
+        Buffer.concat([
+          ack("psubscribe", "n*", 3),
+          push("message", "news.*", "m"),
+          pmessage("news.*", "news.*", "m"),
+          pmessage("n*", "news.*", "m"),
+        ]),
+        Buffer.from("+PONG\r\n"),
+      ];
+      await withMockClient(payloads, async client => {
+        const calls: Record<string, unknown[][]> = { channel: [], patterns: [], second: [] };
+        expect(await client.subscribe("news.*", (...args) => void calls.channel.push(args))).toBe(1);
+        await client.psubscribe(["news.*", "n*"], (...args) => void calls.patterns.push(args));
+        await client.psubscribe("n*", (...args) => void calls.second.push(args));
+        // PONG is behind the three pushes.
+        expect(await client.ping()).toBe("PONG");
+        expect(calls).toEqual({
+          channel: [["m", "news.*"]],
+          patterns: [
+            ["m", "news.*", "news.*"],
+            ["m", "news.*", "n*"],
+          ],
+          second: [["m", "news.*", "n*"]],
+        });
+      });
+    });
+
+    test("punsubscribe(pattern, listener) sends PUNSUBSCRIBE for the last listener only", async () => {
+      const payloads = [
+        ack("psubscribe", "a*", 1),
+        ack("psubscribe", "a*", 1),
+        Buffer.concat([pmessage("a*", "ab", "m"), Buffer.from("+PONG\r\n")]),
+        ack("punsubscribe", "a*", 0),
+        ok,
+      ];
+      await withMockClient(payloads, async client => {
+        const calls: string[] = [];
+        const first = () => void calls.push("first");
+        const second = () => void calls.push("second");
+        await client.psubscribe("a*", first);
+        await client.psubscribe("a*", second);
+
+        // Neither sends a command: the mock answers the next one with the message and PONG.
+        expect(await client.punsubscribe("a*", first)).toBeUndefined();
+        expect(await client.punsubscribe("a*", () => {})).toBeUndefined();
+        expect(await client.punsubscribe("b*", second)).toBeUndefined();
+        expect(await client.ping()).toBe("PONG");
+        expect(calls).toEqual(["second"]);
+        expectSubscriberMode(client);
+
+        await client.punsubscribe("a*", second);
+        expect(await client.set("key", "value")).toBe("OK");
+      });
+    });
+
+    describe("a pattern with a listener keeps subscriber mode", () => {
+      test.each([
+        ["unsubscribe(channel)", ["mode.a"]],
+        ["unsubscribe()", []],
+      ])("after %s", async (_, channels) => {
+        const payloads = [
+          ack("subscribe", "mode.a", 1),
+          ack("psubscribe", "mode.*", 2),
+          ack("unsubscribe", "mode.a", 1),
+          ack("punsubscribe", "mode.*", 0),
+          ok,
+        ];
+        await withMockClient(payloads, async client => {
+          await client.subscribe("mode.a", () => {});
+          await client.psubscribe("mode.*", () => {});
+          await (client.unsubscribe as (...args: string[]) => Promise<void>)(...channels);
+          expectSubscriberMode(client);
+          await client.punsubscribe("mode.*");
+          expect(await client.set("key", "value")).toBe("OK");
+        });
+      });
+
+      test("until the last of two patterns is gone", async () => {
+        const payloads = [
+          ack("psubscribe", "a*", 1),
+          ack("psubscribe", "b*", 2),
+          ack("punsubscribe", "a*", 1),
+          ack("punsubscribe", "b*", 0),
+          ok,
+        ];
+        await withMockClient(payloads, async client => {
+          for (const pattern of ["a*", "b*"]) await client.psubscribe(pattern, () => {});
+          await client.punsubscribe("a*");
+          expectSubscriberMode(client);
+          await client.punsubscribe("b*");
+          expect(await client.set("key", "value")).toBe("OK");
+        });
+      });
+
+      test.each([
+        ["punsubscribe()", []],
+        ["punsubscribe(patterns)", [["a*", "b*"]]],
+      ])("until the first acknowledgement of %s", async (_, patterns) => {
+        const payloads = [
+          ack("psubscribe", "a*", 1),
+          ack("psubscribe", "b*", 2),
+          ack("punsubscribe", "a*", 1),
+          Buffer.concat([ack("punsubscribe", "b*", 0), ok]),
+        ];
+        await withMockClient(payloads, async client => {
+          for (const pattern of ["a*", "b*"]) await client.psubscribe(pattern, () => {});
+          expectSubscriberMode(client);
+          await (client.punsubscribe as (...args: string[][]) => Promise<void>)(...patterns);
+          expect(await client.set("key", "value")).toBe("OK");
+        });
+      });
+    });
+
+    test("punsubscribe() and psubscribe() after a reconnect deliver to the listener again", async () => {
+      // One list of replies for each connection, after `+OK` for its HELLO.
+      const replies = [
+        [ack("psubscribe", "p*", 1)],
+        [
+          Buffer.from(`>3\r\n${bulk("punsubscribe")}$-1\r\n:0\r\n`),
+          Buffer.concat([ack("psubscribe", "p*", 1), pmessage("p*", "pq", "again")]),
+        ],
+      ];
+      const sockets: net.Socket[] = [];
+      const server = net.createServer(socket => {
+        const mine = replies[sockets.push(socket) - 1];
+        let commandsSeen = 0;
+        socket.on("data", data => {
+          for (let i = countRespCommands(data); i > 0; i--) {
+            socket.write(commandsSeen++ === 0 ? "+OK\r\n" : mine[commandsSeen - 2]);
+          }
+        });
+        socket.on("error", () => {});
+      });
+      const { promise: listening, resolve: onListening } = Promise.withResolvers<void>();
+      server.listen(0, "127.0.0.1", onListening);
+      await listening;
+      const client = new Bun.RedisClient(`redis://127.0.0.1:${(server.address() as net.AddressInfo).port}`);
+      try {
+        const messages: string[] = [];
+        const delivered = Promise.withResolvers<void>();
+        const listener = (message: string) => {
+          messages.push(message);
+          delivered.resolve();
+        };
+        await client.psubscribe("p*", listener);
+
+        const reconnected = Promise.withResolvers<void>();
+        client.onconnect = () => reconnected.resolve();
+        sockets[0].destroy();
+        await reconnected.promise;
+
+        await client.punsubscribe();
+        await client.psubscribe("p*", listener);
+        await delivered.promise;
+        expect(messages).toEqual(["again"]);
+      } finally {
+        client.close();
+        server.close();
+      }
+    });
+
+    test("psubscribe() on a fresh client with the offline queue off rejects and keeps no listener", async () => {
+      const payloads = [
+        Buffer.concat([ack("psubscribe", "p*", 1), pmessage("p*", "pq", "m")]),
+        Buffer.from("+PONG\r\n"),
+      ];
+      const { server, port } = await createMockRedisServer(payloads);
+      const client = new Bun.RedisClient(`redis://127.0.0.1:${port}`, { enableOfflineQueue: false });
+      try {
+        const connected = Promise.withResolvers<void>();
+        client.onconnect = () => connected.resolve();
+        const calls: string[] = [];
+        await expect(client.psubscribe("p*", message => void calls.push(message))).rejects.toMatchObject({
+          code: "ERR_REDIS_CONNECTION_CLOSED",
+          message: "Connection is closed and offline queue is disabled",
+        });
+        await connected.promise;
+        await client.psubscribe("p*");
+        expect(await client.ping()).toBe("PONG");
+        expect(calls).toEqual([]);
+      } finally {
+        client.close();
+        server.close();
+      }
+    });
+
+    test("the listener forms check their arguments as subscribe() and unsubscribe() do", async () => {
+      await withMockClient([ack("subscribe", "a", 1)], async client => {
+        await client.subscribe("a", () => {});
+        const listener = () => {};
+        const type = (name: string, expected: string, method: string) =>
+          `Expected ${name} to be a ${expected} for '${method}'.`;
+        const calls: [call: (client: any) => unknown, message: string][] = [
+          [c => c.subscribe("a"), type("listener", "function", "subscribe")],
+          [c => c.subscribe(1, listener), type("channel", "string or array", "subscribe")],
+          [c => c.subscribe([], listener), "subscribe requires at least one channel"],
+          [c => c.subscribe([null], listener), type("channel", "string", "subscribe")],
+          [c => c.unsubscribe(["a"], listener), type("channel", "string", "unsubscribe")],
+          [c => c.unsubscribe("a", 1), type("listener", "function", "unsubscribe")],
+          [c => c.unsubscribe([]), "unsubscribe requires at least one channel"],
+          [c => c.unsubscribe([null]), type("channel", "string", "unsubscribe")],
+          [c => c.unsubscribe(1), type("channel", "string or array", "unsubscribe")],
+          [c => c.psubscribe(1, listener), type("pattern", "string or array", "psubscribe")],
+          [c => c.psubscribe([], listener), "psubscribe requires at least one pattern"],
+          [c => c.psubscribe([null], listener), type("pattern", "string", "psubscribe")],
+          // A message names its pattern as a string.
+          [c => c.psubscribe([Buffer.from([0xff])], listener), type("pattern", "UTF-8 string", "psubscribe")],
+          [c => c.punsubscribe(["a*"], listener), type("pattern", "string", "punsubscribe")],
+          [c => c.punsubscribe([]), "punsubscribe requires at least one pattern"],
+          [c => c.punsubscribe([null]), type("pattern", "string", "punsubscribe")],
+          // Without a listener the patterns are the arguments of the command.
+          [c => c.psubscribe(["a*"]), type("additional arguments", "string or buffer", "psubscribe")],
+          [c => c.psubscribe("a*", undefined), type("additional arguments", "string or buffer", "psubscribe")],
+          [c => c.punsubscribe("a*", 1n), type("additional arguments", "string or buffer", "punsubscribe")],
+        ];
+        for (const [call, message] of calls) expect(() => call(client)).toThrow(message);
+      });
+    });
+
+    test("an array with a name that is not one stores no listener and removes none", async () => {
+      const payloads = [
+        ack("subscribe", "a", 1),
+        ack("psubscribe", "a*", 2),
+        Buffer.concat([push("message", "a", "m"), pmessage("a*", "a", "m"), Buffer.from("+PONG\r\n")]),
+      ];
+      await withMockClient(payloads, async client => {
+        const calls: string[] = [];
+        const stored = () => void calls.push("stored by a call that threw");
+        expect(() => client.subscribe(["a", null as never], stored)).toThrow("Expected channel to be a string");
+        expect(() => client.psubscribe(["a*", null as never], stored)).toThrow("Expected pattern to be a string");
+        await client.subscribe("a", () => void calls.push("channel"));
+        await client.psubscribe("a*", () => void calls.push("pattern"));
+        expect(() => client.unsubscribe(["a", null as never])).toThrow("Expected channel to be a string");
+        expect(() => client.punsubscribe(["a*", null as never])).toThrow("Expected pattern to be a string");
+        expect(await client.ping()).toBe("PONG");
+        expect(calls).toEqual(["channel", "pattern"]);
+      });
+    });
+
+    // The child has nothing but the subscription: its stdout is a pipe, and the server is here.
+    test.concurrent.each([
+      `client.punsubscribe()`,
+      `client.punsubscribe("p*")`,
+      `client.punsubscribe(["p*"])`,
+      `client.punsubscribe("p*", listener)`,
+    ])("a pattern listener keeps the process alive until %s", async punsubscribe => {
+      const connection = Promise.withResolvers<net.Socket>();
+      const server = net.createServer(socket => {
+        let commandsSeen = 0;
+        socket.on("data", data => {
+          for (let i = countRespCommands(data); i > 0; i--) {
+            socket.write(
+              [Buffer.from("+OK\r\n"), ack("psubscribe", "p*", 1)][commandsSeen++] ?? ack("punsubscribe", "p*", 0),
+            );
+          }
+        });
+        socket.on("error", () => {});
+        connection.resolve(socket);
+      });
+      const { promise: listening, resolve: onListening } = Promise.withResolvers<void>();
+      server.listen(0, "127.0.0.1", onListening);
+      await listening;
+      try {
+        await using proc = Bun.spawn({
+          cmd: [
+            bunExe(),
+            "-e",
+            `
+            const client = new Bun.RedisClient(process.env.MOCK_REDIS_URL, { autoReconnect: false });
+            const listener = async message => {
+              console.log("message " + message);
+              await ${punsubscribe};
+              console.log("unsubscribed");
+            };
+            await client.psubscribe("p*", listener);
+            console.log("subscribed");
+            `,
+          ],
+          env: { ...bunEnv, MOCK_REDIS_URL: `redis://127.0.0.1:${(server.address() as net.AddressInfo).port}` },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const decoder = new TextDecoder();
+        let stdout = "";
+        for await (const chunk of proc.stdout) {
+          const before = stdout;
+          stdout += decoder.decode(chunk, { stream: true });
+          if (!before.includes("subscribed\n") && stdout.includes("subscribed\n")) {
+            (await connection.promise).write(pmessage("p*", "pq", "hello"));
+          }
+        }
+        const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+        expect({ stdout, stderr, exitCode }).toEqual({
+          stdout: "subscribed\nmessage hello\nunsubscribed\n",
+          stderr: "",
+          exitCode: 0,
+        });
+      } finally {
+        server.close();
+      }
+    });
+  });
 });

@@ -39,16 +39,33 @@ fn is_handler(value: JSValue) -> bool {
     value.without_async_context().is_callable()
 }
 
+/// What a listener is stored under. A channel and a pattern of the same name are two subscriptions.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Listens {
+    ToChannel,
+    ToPattern,
+}
+
 impl<'a> Object<'a> {
-    /// `None` until the first `subscribe()`.
-    fn subscription_callback_map(self) -> Option<&'a JSMap> {
-        let map = js::subscription_callback_map_get_cached(self.to_js())?;
+    /// `None` until the first `subscribe()`, or the first `psubscribe()` with a listener.
+    #[inline]
+    pub(crate) fn callback_map(self, of: Listens) -> Option<&'a JSMap> {
+        let map = match of {
+            Listens::ToChannel => js::subscription_callback_map_get_cached(self.to_js()),
+            Listens::ToPattern => js::pattern_callback_map_get_cached(self.to_js()),
+        }?;
         // SAFETY: the object is alive for `'a`, holds the map and never replaces it.
         Some(unsafe { bun_ptr::detach_lifetime_ref(JSMap::from_js(&map)?) })
     }
 
+    /// Of channels: what `subscribe()` resolves with.
     fn subscription_count(self) -> u32 {
-        self.subscription_callback_map().map_or(0, JSMap::size)
+        (self.callback_map(Listens::ToChannel)).map_or(0, JSMap::size)
+    }
+
+    fn has_listeners(self) -> bool {
+        let has = |of| self.callback_map(of).is_some_and(|map| map.size() > 0);
+        has(Listens::ToChannel) || has(Listens::ToPattern)
     }
 
     fn has_handler(self) -> bool {
@@ -64,36 +81,42 @@ impl<'a> Object<'a> {
     pub(crate) fn clear_receive_handlers(
         self,
         global_object: &JSGlobalObject,
-        channel_name: JSValue,
+        of: Listens,
+        name: JSValue,
     ) -> JsResult<()> {
-        if let Some(map) = self.subscription_callback_map() {
-            map.remove(global_object, channel_name)?;
+        if let Some(map) = self.callback_map(of) {
+            map.remove(global_object, name)?;
         }
         Ok(())
     }
 
-    pub(crate) fn clear_all_receive_handlers(self, global_object: &JSGlobalObject) -> JsResult<()> {
-        self.subscription_callback_map()
+    pub(crate) fn clear_all_receive_handlers(
+        self,
+        global_object: &JSGlobalObject,
+        of: Listens,
+    ) -> JsResult<()> {
+        self.callback_map(of)
             .map_or(Ok(()), |map| map.clear(global_object))
     }
 
     /// Remove a specific receive handler.
     ///
-    /// Returns: The total number of remaining handlers for this channel, or null if there were no
-    /// listeners originally registered.
+    /// Returns: The total number of remaining handlers for this channel or pattern, or null if there
+    /// were no listeners originally registered.
     ///
     /// Note: This function will empty out the map entry if there are no more handlers registered.
     pub(crate) fn remove_receive_handler(
         self,
         global_object: &JSGlobalObject,
-        channel_name: JSValue,
+        of: Listens,
+        name: JSValue,
         callback: JSValue,
     ) -> JsResult<Option<usize>> {
-        let Some(map) = self.subscription_callback_map() else {
+        let Some(map) = self.callback_map(of) else {
             return Ok(None);
         };
 
-        let existing = map.get(global_object, channel_name)?;
+        let existing = map.get(global_object, name)?;
         if existing.is_undefined_or_null() {
             // Nothing to remove.
             return Ok(None);
@@ -116,13 +139,13 @@ impl<'a> Object<'a> {
 
         // Otherwise, we have ourselves an array of callbacks. We need to remove the element in the
         // array that matches the callback.
-        let _ = map.remove(global_object, channel_name)?;
+        let _ = map.remove(global_object, name)?;
 
-        // Only populate the map if we have remaining callbacks for this channel.
+        // Only populate the map if we have remaining callbacks for this name.
         let new_length = updated_array.get_length(global_object)?;
 
         if new_length != 0 {
-            map.set(global_object, channel_name, updated_array)?;
+            map.set(global_object, name, updated_array)?;
         }
 
         Ok(Some(new_length as usize))
@@ -130,31 +153,39 @@ impl<'a> Object<'a> {
 }
 
 impl JSValkeyClient {
-    /// Add a handler for receiving messages on a specific channel
+    /// Add a handler for receiving messages on a specific channel, or on the channels that match a pattern.
     pub(crate) fn upsert_receive_handler(
         &self,
         object: Object<'_>,
         global_object: &JSGlobalObject,
-        channel_name: JSValue,
+        of: Listens,
+        name: JSValue,
         callback: JSValue,
     ) -> JsResult<()> {
         let _guard = scopeguard::guard(self, |this| {
             this.send_next_command();
             this.update_poll_ref(object);
         });
-        if object.subscription_callback_map().is_none() {
+        if object.callback_map(of).is_none() {
             let map = JSMap::create(global_object);
-            js::subscription_callback_map_set_cached(object.to_js(), global_object, map);
+            match of {
+                Listens::ToChannel => {
+                    js::subscription_callback_map_set_cached(object.to_js(), global_object, map);
+                }
+                Listens::ToPattern => {
+                    js::pattern_callback_map_set_cached(object.to_js(), global_object, map);
+                }
+            }
         }
-        let Some(map) = object.subscription_callback_map() else {
+        let Some(map) = object.callback_map(of) else {
             return Ok(());
         };
-        let mut handlers = map.get(global_object, channel_name)?;
+        let mut handlers = map.get(global_object, name)?;
         if handlers.is_undefined() {
             handlers = JSArray::create_empty(global_object, 0)?;
         }
         handlers.push(global_object, callback)?;
-        map.set(global_object, channel_name, handlers)
+        map.set(global_object, name, handlers)
     }
 
     fn on_message(&self, object: Object<'_>, data: &mut [RESPValue]) -> JsResult<()> {
@@ -165,7 +196,7 @@ impl JSValkeyClient {
         let channel = resp_value_to_js(channel, global_object)?;
         let message = resp_value_to_js(message, global_object)?;
 
-        let handlers = match object.subscription_callback_map() {
+        let handlers = match object.callback_map(Listens::ToChannel) {
             Some(map) => map.get(global_object, channel)?,
             None => JSValue::UNDEFINED,
         };
@@ -178,6 +209,36 @@ impl JSValkeyClient {
                     global_object,
                     JSValue::UNDEFINED,
                     &[message, channel],
+                );
+            }
+        }
+        // Ahead of the microtasks that the caller's scope drains.
+        self.send_next_command();
+        Ok(())
+    }
+
+    /// The server matches: each listener of the pattern that it names gets the message.
+    fn on_pattern_message(&self, object: Object<'_>, data: &mut [RESPValue]) -> JsResult<()> {
+        let global_object = &self.global_object;
+        // A subscriber without a listener, as `psubscribe(pattern)` makes one, converts nothing.
+        let (Some(map), [pattern, channel, message, ..]) =
+            (object.callback_map(Listens::ToPattern), data)
+        else {
+            return Ok(());
+        };
+        let pattern = resp_value_to_js(pattern, global_object)?;
+        let handlers = map.get(global_object, pattern)?;
+        if !handlers.is_undefined() {
+            let channel = resp_value_to_js(channel, global_object)?;
+            let message = resp_value_to_js(message, global_object)?;
+            let mut iter = handlers.array_iterator(global_object)?;
+            while let Some(callback) = iter.next()? {
+                self.vm.event_loop().run_callback(
+                    self.context,
+                    callback,
+                    global_object,
+                    JSValue::UNDEFINED,
+                    &[message, channel, pattern],
                 );
             }
         }
@@ -907,7 +968,7 @@ impl JSValkeyClient {
             _ => Some(self.vm.enter_event_loop_scope()),
         };
         match event {
-            Event::Ignored | Event::PatternMessage => Ok(()),
+            Event::Ignored | Event::ShardMessage => Ok(()),
             Event::Broken { message, error } => {
                 debug!("failed: {}: {:?}", bstr::BStr::new(&message), error);
                 self.fail(valkey_error_to_js(global, &message, error))
@@ -940,12 +1001,13 @@ impl JSValkeyClient {
                 promise.reject(global, Ok(error))
             }
             Event::Message(mut data) => self.on_message(object, &mut data),
+            Event::PatternMessage(mut data) => self.on_pattern_message(object, &mut data),
             Event::Subscribed(acked) => {
                 let count = object.subscription_count();
                 self.on_acked(acked, JSValue::js_number(f64::from(count)))
             }
             Event::Unsubscribed(acked) => {
-                if object.subscription_count() == 0 {
+                if !object.has_listeners() {
                     self.client.with_mut(Client::leave_subscriber_mode);
                 }
                 self.on_acked(acked, JSValue::UNDEFINED)
@@ -1119,7 +1181,7 @@ impl JSValkeyClient {
     /// Keep the event loop alive, or don't keep it alive.
     fn update_poll_ref(&self, object: Object<'_>) {
         let client = self.client.get();
-        let has_work = || client.has_commands() || object.subscription_count() > 0;
+        let has_work = || client.has_commands() || object.has_listeners();
         let is_awaited = match client.awaited() {
             Awaited::No => false,
             Awaited::ByWorkOrBytes => has_work() || client.buffered_amount() > 0,

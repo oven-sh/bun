@@ -203,9 +203,12 @@ pub enum Event<P> {
         promise: P,
         message: Box<[u8]>,
     },
+    /// The channel and the message.
     Message(Vec<RESPValue>),
+    /// The pattern, the channel and the message.
+    PatternMessage(Vec<RESPValue>),
     /// Has no listeners, but is a microtask checkpoint like a message.
-    PatternMessage,
+    ShardMessage,
     Subscribed(Acked<P>),
     Unsubscribed(Acked<P>),
     /// For [`Client::fail`].
@@ -947,7 +950,8 @@ impl<P> Client<P> {
     fn on_push(&mut self, push: Push) -> Event<P> {
         let kind = match &*push.kind {
             b"message" if self.is_subscriber => return Event::Message(push.data),
-            b"pmessage" | b"smessage" if self.is_subscriber => return Event::PatternMessage,
+            b"pmessage" if self.is_subscriber => return Event::PatternMessage(push.data),
+            b"smessage" if self.is_subscriber => return Event::ShardMessage,
             kind => ACKS.get(kind),
         };
         let Some(&kind) = kind else {

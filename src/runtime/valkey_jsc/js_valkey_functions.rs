@@ -2,7 +2,7 @@ use crate::node::{BlobOrStringOrBuffer as JSArgument, StringOrBuffer};
 use crate::webcore::Blob;
 use bun_collections::VecExt as _;
 use bun_collections::smallvec::SmallVec;
-use bun_core::Utf8Bytes;
+use bun_core::{Utf8Bytes, strings};
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper};
 use bun_jsc::{
     self as jsc, ErrorCode, JSGlobalObject, JSPromise, JSPropertyIterator, JSType, JSValue,
@@ -13,7 +13,7 @@ use bun_ptr::RefPtr;
 use bun_valkey::command::Reply;
 
 use super::hold::Object;
-use super::js_valkey::{JSValkeyClient, js};
+use super::js_valkey::{JSValkeyClient, Listens, js};
 
 // ──────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -241,6 +241,111 @@ enum Varargs {
     KeyThenSkipNullish(&'static str),
     /// The same first argument. `null` and `undefined` are left out at the end and throw ahead of another argument.
     KeyThenTrimNullish(&'static str),
+}
+
+/// What differs between the methods that store and remove listeners.
+struct Subscription {
+    method: &'static str,
+    wire: &'static str,
+    /// In the error messages.
+    subject: &'static str,
+    listens: Listens,
+}
+
+const SUBSCRIBE: Subscription = Subscription {
+    method: "subscribe",
+    wire: "SUBSCRIBE",
+    subject: "channel",
+    listens: Listens::ToChannel,
+};
+const UNSUBSCRIBE: Subscription = Subscription {
+    method: "unsubscribe",
+    wire: "UNSUBSCRIBE",
+    ..SUBSCRIBE
+};
+const PSUBSCRIBE: Subscription = Subscription {
+    method: "psubscribe",
+    wire: "PSUBSCRIBE",
+    subject: "pattern",
+    listens: Listens::ToPattern,
+};
+const PUNSUBSCRIBE: Subscription = Subscription {
+    method: "punsubscribe",
+    wire: "PUNSUBSCRIBE",
+    ..PSUBSCRIBE
+};
+
+impl Subscription {
+    /// The names of one call. All of them are checked before a listener is stored or removed.
+    fn names(&self, global: &JSGlobalObject, name_or_many: JSValue) -> JsResult<Vec<JSArgument>> {
+        let throw_not_a_string =
+            || global.throw_invalid_argument_type(self.method, self.subject, "string");
+        if !name_or_many.is_array() {
+            return match from_js(global, name_or_many)? {
+                Some(name) => Ok(vec![name]),
+                None => Err(throw_not_a_string()),
+            };
+        }
+        let len = name_or_many.get_length(global)? as usize;
+        if len == 0 {
+            return Err(global.throw_invalid_arguments(format_args!(
+                "{} requires at least one {}",
+                self.method, self.subject
+            )));
+        }
+        let mut names: Vec<JSArgument> = Vec::with_capacity(len);
+        let mut values = name_or_many.array_iterator(global)?;
+        while let Some(value) = values.next()? {
+            let Some(name) = from_js(global, value)? else {
+                return Err(throw_not_a_string());
+            };
+            names.push(name);
+        }
+        Ok(names)
+    }
+
+    /// A message names its pattern as a string, so a pattern that is not UTF-8 has no listeners.
+    fn has_key(&self, name: &JSArgument) -> bool {
+        self.listens == Listens::ToChannel || strings::is_valid_utf8(name.slice())
+    }
+
+    /// What the listeners of `name` are stored under. For a pattern that is the string of a message, which
+    /// differs from the argument for a buffer and for a lone surrogate.
+    fn key(&self, global: &JSGlobalObject, value: JSValue, name: &JSArgument) -> JsResult<JSValue> {
+        match self.listens {
+            Listens::ToChannel => Ok(value),
+            Listens::ToPattern => {
+                crate::jsc::bun_string_jsc::create_utf8_for_js(global, name.slice())
+            }
+        }
+    }
+
+    /// `names` are those of `name_or_many`, in its order.
+    fn for_each_key(
+        &self,
+        global: &JSGlobalObject,
+        name_or_many: JSValue,
+        names: &[JSArgument],
+        mut each: impl FnMut(JSValue) -> JsResult<()>,
+    ) -> JsResult<()> {
+        let mut values = match name_or_many.is_array() {
+            true => Some(name_or_many.array_iterator(global)?),
+            false => None,
+        };
+        for name in names {
+            let value = match &mut values {
+                None => name_or_many,
+                Some(values) => match values.next()? {
+                    Some(value) => value,
+                    None => break,
+                },
+            };
+            if self.has_key(name) {
+                each(self.key(global, value, name)?)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The arguments after a key, without `null` and `undefined`.
@@ -1080,8 +1185,12 @@ impl JSValkeyClient {
         key: "key", min: "min", max: "max"
     );
     cmd_key_varargs!(zrevrank, "zrevrank", "ZREVRANK", "key", NotSubscriber);
-    cmd_strings_varargs!(psubscribe, "psubscribe", "PSUBSCRIBE", DontCare);
-    cmd_strings_varargs!(punsubscribe, "punsubscribe", "PUNSUBSCRIBE", DontCare);
+    cmd_strings_varargs!(
+        psubscribe_without_listener,
+        "psubscribe",
+        "PSUBSCRIBE",
+        DontCare
+    );
     cmd_strings_varargs!(pubsub, "pubsub", "PUBSUB" -> ByOption, DontCare);
     cmd_strings_varargs!(copy, "copy", "COPY", NotSubscriber);
     cmd_key_varargs!(unlink, "unlink", "UNLINK", "key", NotSubscriber);
@@ -1187,73 +1296,28 @@ impl JSValkeyClient {
         channel: JsLocal<'_>,
         listener: JsLocal<'_>,
     ) -> JsResult<JSValue> {
-        let global = cx.global();
-        let (channel_or_many, handler_callback) = (channel.to_js(), listener.to_js());
-        let mut redis_channels: Vec<JSArgument> = Vec::with_capacity(1);
+        self.subscribe_listener(
+            this,
+            cx.global(),
+            &SUBSCRIBE,
+            channel.to_js(),
+            listener.to_js(),
+        )
+    }
 
-        if !handler_callback.is_callable() {
-            return Err(global.throw_invalid_argument_type("subscribe", "listener", "function"));
+    pub(crate) fn psubscribe(
+        self: &RefPtr<Self>,
+        this: JsWrapper<'_, Self>,
+        cx: &mut JsScope<'_>,
+        args: &[JsLocal<'_>],
+    ) -> JsResult<JSValue> {
+        if let &[pattern, listener] = JsLocal::to_js_slice(args)
+            && listener.is_callable()
+        {
+            return self.subscribe_listener(this, cx.global(), &PSUBSCRIBE, pattern, listener);
         }
-        if !channel_or_many.is_string() && !channel_or_many.is_array() {
-            return Err(global.throw_invalid_argument_type(
-                "subscribe",
-                "channel",
-                "string or array",
-            ));
-        }
-
-        // The walk below stores each listener as it goes. A client that would
-        // reject the SUBSCRIBE outright must not keep the listeners either: a
-        // listener with no subscription behind it pins the event loop and the
-        // client, and cannot be removed with unsubscribe(). The dial comes
-        // after the argument checks, as for every other command, and before
-        // the state check, as in `send()`, so a fresh client with the offline
-        // queue off is rejected the way get() is: connecting, not never
-        // connected.
-        self.ensure_dialing(this.into());
-        if let Some(error) = self.rejection(global) {
-            return Ok(JSPromise::rejected_promise(global, error).to_js());
-        }
-
-        // The first argument given is the channel or may be an array of channels.
-        if channel_or_many.is_array() {
-            if channel_or_many.get_length(global)? == 0 {
-                return Err(global.throw_invalid_arguments(format_args!(
-                    "subscribe requires at least one channel"
-                )));
-            }
-            redis_channels.ensure_total_capacity(channel_or_many.get_length(global)? as usize);
-
-            let mut array_iter = channel_or_many.array_iterator(global)?;
-            while let Some(channel_arg) = array_iter.next()? {
-                let Some(channel) = from_js(global, channel_arg)? else {
-                    return Err(global.throw_invalid_argument_type(
-                        "subscribe",
-                        "channel",
-                        "string",
-                    ));
-                };
-                redis_channels.push(channel);
-
-                // What we do here is add our receive handler. Notice that this doesn't really do anything until the
-                // "SUBSCRIBE" command is sent to redis and we get a response.
-                //
-                // This is less-than-ideal, still, because this assumes a happy path. What happens if
-                // the SUBSCRIBE command fails? We have no way to roll back the addition of the
-                // handler.
-                self.upsert_receive_handler(this.into(), global, channel_arg, handler_callback)?;
-            }
-        } else {
-            // It is a single string channel
-            let Some(channel) = from_js(global, channel_or_many)? else {
-                return Err(global.throw_invalid_argument_type("subscribe", "channel", "string"));
-            };
-            redis_channels.push(channel);
-
-            self.upsert_receive_handler(this.into(), global, channel_or_many, handler_callback)?;
-        }
-
-        Ok(self.send(this, global, b"SUBSCRIBE", &redis_channels, Reply::Value))
+        // The patterns are arguments as of any other command, and their messages reach nobody.
+        self.psubscribe_without_listener(this, cx, args)
     }
 
     pub(crate) fn unsubscribe(
@@ -1262,51 +1326,153 @@ impl JSValkeyClient {
         cx: &mut JsScope<'_>,
         args: &[JsLocal<'_>],
     ) -> JsResult<JSValue> {
-        let global = cx.global();
         // Check if we're in subscription mode
         require_subscriber(self, "unsubscribe")?;
+        self.unsubscribe_listeners(this, cx.global(), &UNSUBSCRIBE, JsLocal::to_js_slice(args))
+    }
+
+    /// Unlike `unsubscribe()`, allowed outside subscriber mode, as the plain command that it was.
+    pub(crate) fn punsubscribe(
+        self: &RefPtr<Self>,
+        this: JsWrapper<'_, Self>,
+        cx: &mut JsScope<'_>,
+        args: &[JsLocal<'_>],
+    ) -> JsResult<JSValue> {
+        let global = cx.global();
+        let values = JsLocal::to_js_slice(args);
+        match values {
+            [] => {}
+            [_, listener] if listener.is_callable() => {}
+            [patterns] if patterns.is_array() => {}
+            // As `psubscribe(...patterns)` takes them.
+            _ => return self.punsubscribe_each(this, global, values),
+        }
+        self.unsubscribe_listeners(this, global, &PUNSUBSCRIBE, values)
+    }
+
+    #[inline(never)]
+    fn punsubscribe_each(
+        self: &RefPtr<Self>,
+        this: JsWrapper<'_, Self>,
+        global: &JSGlobalObject,
+        values: &[JSValue],
+    ) -> JsResult<JSValue> {
+        let from = &PUNSUBSCRIBE;
+        let mut patterns: Vec<JSArgument> = Vec::with_capacity(values.len());
+        for &value in values {
+            let Some(pattern) = from_js(global, value)? else {
+                return Err(global.throw_invalid_argument_type(
+                    from.method,
+                    "additional arguments",
+                    "string or buffer",
+                ));
+            };
+            patterns.push(pattern);
+        }
         let object = Object::from(this);
+        if object.callback_map(from.listens).is_some() {
+            for pattern in patterns.iter().filter(|it| from.has_key(it)) {
+                let key = from.key(global, JSValue::UNDEFINED, pattern)?;
+                object.clear_receive_handlers(global, from.listens, key)?;
+            }
+        }
+        Ok(self.send(this, global, from.wire.as_bytes(), &patterns, Reply::Value))
+    }
 
-        let args_view = JsLocal::to_js_slice(args);
+    #[inline(never)]
+    fn subscribe_listener(
+        self: &RefPtr<Self>,
+        this: JsWrapper<'_, Self>,
+        global: &JSGlobalObject,
+        to: &Subscription,
+        name_or_many: JSValue,
+        handler_callback: JSValue,
+    ) -> JsResult<JSValue> {
+        if !handler_callback.is_callable() {
+            return Err(global.throw_invalid_argument_type(to.method, "listener", "function"));
+        }
+        if !name_or_many.is_string() && !name_or_many.is_array() {
+            return Err(global.throw_invalid_argument_type(
+                to.method,
+                to.subject,
+                "string or array",
+            ));
+        }
+        let redis_names = to.names(global, name_or_many)?;
+        if !redis_names.iter().all(|it| to.has_key(it)) {
+            return Err(global.throw_invalid_argument_type(to.method, to.subject, "UTF-8 string"));
+        }
 
-        let mut redis_channels: Vec<JSArgument> = Vec::with_capacity(1);
+        // A call that throws, or a client that would reject the SUBSCRIBE
+        // outright, must not keep the listeners: a listener with no
+        // subscription behind it pins the event loop and the client, and
+        // cannot be removed with unsubscribe(). The dial comes after the
+        // argument checks, as for every other command, and before the state
+        // check, as in `send()`, so a fresh client with the offline queue off
+        // is rejected the way get() is: connecting, not never connected.
+        self.ensure_dialing(this.into());
+        if let Some(error) = self.rejection(global) {
+            return Ok(JSPromise::rejected_promise(global, error).to_js());
+        }
 
-        // The first argument can be a channel or an array of channels
-        let Some(&channel_or_many) = args_view.first() else {
-            // If no arguments, unsubscribe from all channels
-            object.clear_all_receive_handlers(global)?;
-            return Ok(self.send(this, global, b"UNSUBSCRIBE", &redis_channels, Reply::Value));
+        // What we do here is add our receive handler. Notice that this doesn't really do anything until the
+        // "SUBSCRIBE" command is sent to redis and we get a response.
+        //
+        // This is less-than-ideal, still, because this assumes a happy path. What happens if
+        // the SUBSCRIBE command fails? We have no way to roll back the addition of the
+        // handler.
+        to.for_each_key(global, name_or_many, &redis_names, |key| {
+            self.upsert_receive_handler(this.into(), global, to.listens, key, handler_callback)
+        })?;
+
+        Ok(self.send(this, global, to.wire.as_bytes(), &redis_names, Reply::Value))
+    }
+
+    #[inline(never)]
+    fn unsubscribe_listeners(
+        self: &RefPtr<Self>,
+        this: JsWrapper<'_, Self>,
+        global: &JSGlobalObject,
+        from: &Subscription,
+        args_view: &[JSValue],
+    ) -> JsResult<JSValue> {
+        let object = Object::from(this);
+        let wire = from.wire.as_bytes();
+
+        // The first argument can be a name or an array of names
+        let Some(&name_or_many) = args_view.first() else {
+            // If no arguments, unsubscribe from all of them
+            object.clear_all_receive_handlers(global, from.listens)?;
+            return Ok(self.send(this, global, wire, &[] as &[JSArgument], Reply::Value));
         };
 
         // Two arguments means .unsubscribe(channel, listener) is invoked.
         if let &[_, listener_cb] = args_view {
-            // In this case, the first argument is a channel string and the second
+            // In this case, the first argument is a string and the second
             // argument is the handler to remove.
-            if !channel_or_many.is_string() {
-                return Err(global.throw_invalid_argument_type("unsubscribe", "channel", "string"));
+            if !name_or_many.is_string() {
+                return Err(global.throw_invalid_argument_type(
+                    from.method,
+                    from.subject,
+                    "string",
+                ));
             }
-
-            let channel = channel_or_many;
 
             if !listener_cb.is_callable() {
                 return Err(global.throw_invalid_argument_type(
-                    "unsubscribe",
+                    from.method,
                     "listener",
                     "function",
                 ));
             }
 
-            // Populate the redis_channels list with the single channel to
-            // unsubscribe from. This s important since this list is used to send
-            // the UNSUBSCRIBE command to redis. Without this, we would end up
-            // unsubscribing from all channels.
-            let Some(ch) = from_js(global, channel)? else {
-                return Err(global.throw_invalid_argument_type("unsubscribe", "channel", "string"));
-            };
-            redis_channels.push(ch);
+            // The command names the one channel or pattern. Without a name
+            // it would unsubscribe from all of them.
+            let redis_names = from.names(global, name_or_many)?;
+            let key = from.key(global, name_or_many, &redis_names[0])?;
 
             let remaining_listeners =
-                match object.remove_receive_handler(global, channel, listener_cb) {
+                match object.remove_receive_handler(global, from.listens, key, listener_cb) {
                     Ok(Some(n)) => n,
                     Ok(None) => {
                         // Listeners weren't present in the first place, so we can return a
@@ -1320,9 +1486,9 @@ impl JSValkeyClient {
                 };
 
             // In this case, we only want to send the unsubscribe command to redis if there are no more listeners for this
-            // channel.
+            // name.
             if remaining_listeners == 0 {
-                return Ok(self.send(this, global, b"UNSUBSCRIBE", &redis_channels, Reply::Value));
+                return Ok(self.send(this, global, wire, &redis_names, Reply::Value));
             }
 
             // Otherwise, in order to keep the API consistent, we need to return a resolved promise.
@@ -1332,48 +1498,20 @@ impl JSValkeyClient {
             ));
         }
 
-        if channel_or_many.is_array() {
-            if channel_or_many.get_length(global)? == 0 {
-                return Err(global.throw_invalid_arguments(format_args!(
-                    "unsubscribe requires at least one channel"
-                )));
-            }
-
-            redis_channels.reserve(
-                (channel_or_many.get_length(global)? as usize).saturating_sub(redis_channels.len()),
-            );
-            // It is an array, so let's iterate over it
-            let mut array_iter = channel_or_many.array_iterator(global)?;
-            while let Some(channel_arg) = array_iter.next()? {
-                let Some(channel) = from_js(global, channel_arg)? else {
-                    return Err(global.throw_invalid_argument_type(
-                        "unsubscribe",
-                        "channel",
-                        "string",
-                    ));
-                };
-                redis_channels.push(channel);
-                // Clear the handlers for this channel
-                object.clear_receive_handlers(global, channel_arg)?;
-            }
-        } else if channel_or_many.is_string() {
-            // It is a single string channel
-            let Some(channel) = from_js(global, channel_or_many)? else {
-                return Err(global.throw_invalid_argument_type("unsubscribe", "channel", "string"));
-            };
-            redis_channels.push(channel);
-            // Clear the handlers for this channel
-            object.clear_receive_handlers(global, channel_or_many)?;
-        } else {
+        if !name_or_many.is_string() && !name_or_many.is_array() {
             return Err(global.throw_invalid_argument_type(
-                "unsubscribe",
-                "channel",
+                from.method,
+                from.subject,
                 "string or array",
             ));
         }
+        let redis_names = from.names(global, name_or_many)?;
+        from.for_each_key(global, name_or_many, &redis_names, |key| {
+            object.clear_receive_handlers(global, from.listens, key)
+        })?;
 
         // Now send the unsubscribe command and clean up if necessary
-        Ok(self.send(this, global, b"UNSUBSCRIBE", &redis_channels, Reply::Value))
+        Ok(self.send(this, global, wire, &redis_names, Reply::Value))
     }
 
     pub(crate) fn duplicate(

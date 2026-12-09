@@ -15,7 +15,7 @@ use crate::builtins::id::BuiltinId;
 use crate::diagnostic_codes::Code;
 use crate::ir::generated::{Data, DataNode, LimitId};
 use crate::ir::{DataId, LayoutId, PropertyKeyId, ValueId};
-use crate::modules::ExportBinding;
+use crate::modules::{ExportBinding, KnownObjects};
 
 #[derive(Default)]
 pub(crate) struct DataState {
@@ -45,6 +45,29 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.convert_int32_members(expression);
         let data = add_record(self.file, expression, root);
         self.builder.data(data)
+    }
+
+    /// An array or an object of a data file that the program holds without the rest of the file.
+    pub(in crate::lower) fn lower_data_member(&mut self, access: ExprId) -> Option<ValueId> {
+        let file = &mut *self.file;
+        let members = KnownObjects::new(
+            file.queries.files(),
+            file.inputs.modules,
+            &file.modules.known_member_values,
+        );
+        let (object, value) = members.find_data_member(file.file, access)?;
+        let left_out = file.inputs.library_functions.left_out_declarations();
+        if !left_out.is_object_never_handed_on(object.file, object.id) {
+            return None;
+        }
+        let data = match file.modules.data.records.get(&access) {
+            Some(&data) => data,
+            None => {
+                let root = values::create_node(file, Part::Value(value));
+                add_record(file, access, root)
+            }
+        };
+        Some(self.builder.data(data))
     }
 
     pub(in crate::lower) fn lower_data_of_object(

@@ -2571,6 +2571,7 @@ struct Walk<'a, 's> {
     keeps_every_module_object: AtomicBool,
     required: SharedSet<(ModuleRef, ModuleRef)>,
     objects_handed_on: SharedSet<Sym>,
+    partly_used_data_objects: SharedSet<Sym>,
     members_read: SharedSet<(Sym, FileId)>,
     names_awaiting_exporter: FxHashMap<FileId, Vec<Atom>>,
     files_reading_members: FxHashMap<Sym, SmallVec<[FileId; 2]>>,
@@ -2668,6 +2669,7 @@ impl<'a, 's> Walk<'a, 's> {
             keeps_every_module_object: AtomicBool::new(false),
             required: SharedSet::default(),
             objects_handed_on: SharedSet::default(),
+            partly_used_data_objects: SharedSet::default(),
             members_read: SharedSet::default(),
             names_awaiting_exporter: FxHashMap::default(),
             files_reading_members: FxHashMap::default(),
@@ -2931,6 +2933,13 @@ impl<'a, 's> Walk<'a, 's> {
                     || self.files_reading_members.contains_key(&enumeration);
                 if !is_met_before {
                     self.note_enums_relied_on(found, enumeration);
+                }
+                if self.partly_used_data_objects.contains(&enumeration) {
+                    let mut reacher = Reacher {
+                        walk: &*self,
+                        found: &mut *found,
+                    };
+                    reacher.hand_on_object(enumeration);
                 }
                 if self.objects_handed_on.contains(&enumeration) {
                     let mut reacher = Reacher {
@@ -3377,6 +3386,14 @@ impl Reacher<'_, '_, '_> {
         let walk = self.walk;
         let known = KnownMemberValues::default();
         let members = walk.input.known_objects(&known);
+        if walk.input.makes_executable
+            && let Some(object) = members.find_object_with_data_member(enumeration)
+        {
+            walk.partly_used_data_objects.insert(object);
+            if !walk.files_reading_members.contains_key(&object) {
+                return;
+            }
+        }
         let enumeration = match members.find_data_object_shared_by(enumeration) {
             Some(object) => object,
             None if is_enum(walk.input.files.bound(enumeration.file), enumeration.id) => {

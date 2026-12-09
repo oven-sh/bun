@@ -418,17 +418,18 @@ describe("compile/aot/exports read by name", () => {
   let bytes = Buffer.alloc(0);
   afterAll(() => rmSync(folder, { recursive: true, force: true }));
 
+  const build = async (from: string, outfile: string, ...flags: string[]) =>
+    built(
+      await spawned(
+        [bunExe(), ...compileCommand, ...withoutDebugInformation, ...flags, "./main.ts", "--outfile", outfile],
+        from,
+        bunEnv,
+      ),
+    );
+
   beforeAll(async () => {
-    const build = async (outfile: string, ...flags: string[]) =>
-      built(
-        await spawned(
-          [bunExe(), ...compileCommand, ...withoutDebugInformation, ...flags, "./main.ts", "--outfile", outfile],
-          folder,
-          bunEnv,
-        ),
-      );
-    await build(plain);
-    await build(obfuscated, "--minify", buildFlags.obfuscate);
+    await build(folder, plain);
+    await build(folder, obfuscated, "--minify", buildFlags.obfuscate);
     bytes = bytesAndStoredStrings(obfuscated);
   }, 300_000);
 
@@ -456,6 +457,36 @@ describe("compile/aot/exports read by name", () => {
   eachRow(Object.keys(boundByName).map(form => [form]))("the name of the export that is read is gone too: %s", form => {
     expect(found([`${form}UsedQ1`])).toEqual([]);
   });
+
+  test("an array and an object of a JSON file stay without the rest of the file", async () => {
+    const data = `{
+  "jsonKeyQ1": "jsonTextQ2",
+  "jsonListQ3": ["jsonElementQ4"],
+  "jsonTableQ5": { "jsonMemberQ6": "jsonValueQ7" },
+  "jsonRestQ8": [{ "jsonInnerQ9": 1 }]
+}`;
+    using dir = tempDir("aot-members-of-json", {
+      "data.json": data,
+      "other.ts": `import { jsonListQ3 } from "./data.json";
+export const add = () => jsonListQ3.push("more");`,
+      "main.ts": `import { jsonListQ3 } from "./data.json";
+import * as data from "./data.json";
+import { add } from "./other";
+add();
+console.log(jsonListQ3.join(), Object.entries(data.jsonTableQ5).join());`,
+    });
+    const executable = join(String(dir), "program" + extension);
+    await build(String(dir), executable, "--minify", buildFlags.obfuscate);
+    const { stdout, stderr, exitCode } = await spawned([executable], String(dir), bunEnv);
+    expect({ stdout, stderr, exitCode }).toEqual({
+      stdout: "jsonElementQ4,more jsonMemberQ6,jsonValueQ7\n",
+      stderr: "",
+      exitCode: 0,
+    });
+    const held = bytesAndStoredStrings(executable);
+    const kept = data.match(/json\w+/g)!.filter(word => held.includes(word));
+    expect(kept).toEqual(["jsonElementQ4", "jsonMemberQ6", "jsonValueQ7"]);
+  }, 300_000);
 
   eachRow(Object.keys(outOfSight).map(form => [form]))(
     "every export stays where the object goes out of sight: %s",

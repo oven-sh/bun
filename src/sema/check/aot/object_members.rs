@@ -99,7 +99,8 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let mut list = Vec::with_capacity(props.len());
         for prop in props.iter() {
             let is_private = matches!(self.member_name(prop.name), MemberName::Private(_));
-            if is_private && skips_private_names {
+            if (is_private && skips_private_names) || self.c.p.aot_symbols.is_layout_tag(prop.name)
+            {
                 continue;
             }
             list.push(self.member_of_prop(prop, members.mapper, members.mapper));
@@ -124,7 +125,8 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let mut list = Vec::with_capacity(props.len());
         for prop in props.iter() {
             let is_private = matches!(self.member_name(prop.name), MemberName::Private(_));
-            if is_private && skips_private_names {
+            if (is_private && skips_private_names) || self.c.p.aot_symbols.is_layout_tag(prop.name)
+            {
                 continue;
             }
             list.push(self.checked_member_of_prop(prop, members.mapper));
@@ -286,7 +288,8 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         for (property_index, prop) in (0u32..).zip(props.iter()) {
             let member = self.listed_member_of_prop(prop, property_index);
             let is_private = matches!(member.name, MemberName::Private(_));
-            if is_private && skips_private_names {
+            if (is_private && skips_private_names) || self.c.p.aot_symbols.is_layout_tag(prop.name)
+            {
                 continue;
             }
             list.push(member);

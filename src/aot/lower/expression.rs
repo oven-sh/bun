@@ -280,6 +280,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         {
             return value;
         }
+        if self.file.has_exact_types() {
+            self.file.check_expression_against_exact_types(expression);
+            if let Some(value) = self.try_lower_arithmetic_on_values(expression) {
+                return value;
+            }
+        }
         if !self.enter_nesting(position) {
             return self.builder.undefined();
         }

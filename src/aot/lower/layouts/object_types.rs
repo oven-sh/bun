@@ -1992,8 +1992,9 @@ impl FileLowering<'_, '_, '_, '_> {
             self.layouts.literals.insert(literal, layout);
             return layout;
         }
-        let checked = self
-            .find_contextual_layout(literal)
+        let checked = (self.exact_type_of_literal(literal))
+            .and_then(|exact| self.object_type_layout(exact))
+            .or_else(|| self.find_contextual_layout(literal))
             .or_else(|| self.find_layout_of_assigned_names(literal))
             .or_else(|| self.find_layout_of_added_names(literal))
             .or_else(|| self.find_layout_of_enclosing_list(literal))
@@ -2032,6 +2033,13 @@ impl FileLowering<'_, '_, '_, '_> {
         let identity = match home_of_functions {
             Some(file) if !is_empty => identity.in_file(file),
             _ => identity,
+        };
+        let identity = match self.mark_of_exact_type(ty) {
+            Some(mark) => {
+                let TypeIdentity([of_mark, _]) = identity_of_keys(core::iter::empty(), Some(&mark));
+                TypeIdentity([identity.0[0] ^ of_mark, identity.0[1]])
+            }
+            None => identity,
         };
         let origin = match (origin, literal) {
             _ if !is_empty => ObjectOrigin::Computed,

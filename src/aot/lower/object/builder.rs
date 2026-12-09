@@ -120,8 +120,29 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         &mut self,
         object: &mut ObjectBuilder,
         name: PropertyName,
+        value: ValueId,
+        source: Option<ExprId>,
+    ) {
+        self.add_property_with(object, name, value, source, true);
+    }
+
+    /// For a value that no expression gave, and that need not have the type of the field.
+    pub(in crate::lower) fn add_unconverted_property(
+        &mut self,
+        object: &mut ObjectBuilder,
+        key: PropertyKeyId,
+        value: ValueId,
+    ) {
+        self.add_property_with(object, PropertyName::Constant(key), value, None, false);
+    }
+
+    fn add_property_with(
+        &mut self,
+        object: &mut ObjectBuilder,
+        name: PropertyName,
         mut value: ValueId,
         source: Option<ExprId>,
+        converts: bool,
     ) {
         let field = match name {
             PropertyName::Constant(key) if self.file.find_element_index(key).is_some() => {
@@ -151,7 +172,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let costs_no_word = self.costs_no_word_while_it_waits(value);
         if let Some(field) = field {
             let position = self.file.position_of_member(object.layout, field, source);
-            value = self.convert_initializer(value, position, source);
+            if converts {
+                value = self.convert_initializer(value, position, source);
+            }
             if let ObjectState::Pending(initial) = &mut object.state {
                 if (costs_no_word || initial.values.len() < MOST_VALUES_THAT_WAIT_IN_REGISTERS)
                     && object.waiting_names.is_empty()

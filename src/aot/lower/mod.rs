@@ -13,6 +13,7 @@ mod data;
 mod decorators;
 mod definitions_of_getters;
 mod dispose;
+mod exact_types;
 mod exception;
 mod expected_result;
 mod expression;

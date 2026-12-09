@@ -46,6 +46,10 @@ impl FileLowering<'_, '_, '_, '_> {
         self.is_dictionary_type(ty).then_some(Dictionary { ty })
     }
 
+    fn is_never_data(&mut self, literal: ExprId) -> bool {
+        self.find_dictionary(literal).is_some() || self.exact_type_of_literal(literal).is_some()
+    }
+
     fn is_operand_of_builtin(
         &self,
         literal: ExprId,
@@ -253,7 +257,7 @@ impl FileLowering<'_, '_, '_, '_> {
             let ExprKind::Object(properties) = hir[literal].kind else {
                 continue;
             };
-            if self.find_dictionary(literal).is_some() {
+            if self.is_never_data(literal) {
                 self.count_levels_of_literals_inside(root);
                 return true;
             }
@@ -273,7 +277,7 @@ impl FileLowering<'_, '_, '_, '_> {
             };
             match hir[literal].kind {
                 ExprKind::Array(items) => found.extend(hir.ids(items).filter_map(inner)),
-                ExprKind::Object(_) if self.find_dictionary(literal).is_some() => {
+                ExprKind::Object(_) if self.is_never_data(literal) => {
                     found[index].2 = u64::MAX;
                 }
                 ExprKind::Object(properties) => {
@@ -656,6 +660,9 @@ pub(crate) fn lower_object_literal(
     let ExprKind::Object(props) = hir[literal].kind else {
         unreachable!("lower_object_literal takes an Object expression");
     };
+    if let Some(exact) = lowering.file.exact_type_of_literal(literal) {
+        return lowering.lower_exact_literal(literal, exact);
+    }
     if is_empty_without_prototype(hir, literal) {
         lowering.set_position(hir[literal].pos);
         if let Some(made) = lowering.lower_literal_below_null_for_maker(literal) {

@@ -102,6 +102,9 @@ pub(super) fn lower_assignment(
     let ExprKind::Assign { op, target, value } = lowering.file.hir[expression].kind else {
         unreachable!("lower_assignment takes an Assign expression");
     };
+    if op.is_some() || usage == ResultUsage::Value {
+        lowering.file.refuse_value_as_target(target);
+    }
     match op {
         None => lowering.lower_plain_assignment(target, value, usage),
         Some(BinOp::And) => {
@@ -196,6 +199,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
             _ => {
                 let reference = self.lower_reference(target, KeyConversion::AtAccess);
+                if self.file.has_exact_types()
+                    && usage != ResultUsage::Value
+                    && self.try_assign_value(&reference, value)
+                {
+                    return self.builder.undefined();
+                }
                 let assigned = self.lower_assigned_value(target, value);
                 self.set_position(self.file.hir[target].pos);
                 let stored = self.put_reference(&reference, assigned, Some(value));

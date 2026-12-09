@@ -94,3 +94,20 @@ The live heap is the most that `BUN_JSC_logGC=1` reports with a full collection 
 | terser   |    66.3 → 49.1 |     215 → 180 | 1.87 → 1.79 |       6 → 6 |
 
 The other five programs do not change. With a made-up profile (`aot-order v1`, then `H random 1`) these five print the same, and take 1.35 times the memory and 1.9 times the CPU.
+
+## `Exact` and `Value`
+
+Without the types → with them. No profile, `$gc` as above, Linux x64 with LTO, the median of nine runs.
+
+`particles.ts`, for each particle:
+
+| particles |    bytes | create, ns |  read, ns | replace, ns |
+| --------: | -------: | ---------: | --------: | ----------: |
+|     1,000 | 105 → 72 |  9.0 → 6.3 | 1.6 → 2.4 |   4.5 → 6.0 |
+| 1,000,000 | 108 → 76 |    64 → 49 | 9.7 → 6.7 |    25 → 9.0 |
+
+meriyah, from its TypeScript sources, parsing `three.webgpu.js` with `ranges` and `loc`. Its base node type is `Exact`, and `loc` and `range` are `Value`s. That takes about 20 lines, and its `source` option had to go, because a `Value` holds no string. Every node has four such objects, so this is a favorable case.
+
+| live heap, MiB | peak RSS, MiB | parse, ms | read every position, ms | `JSON.stringify`, ms |
+| -------------: | ------------: | --------: | ----------------------: | -------------------: |
+|    65.0 → 22.7 |       99 → 55 |   96 → 64 |                33 → 3.9 |            373 → 446 |

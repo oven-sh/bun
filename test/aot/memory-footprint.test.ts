@@ -298,3 +298,95 @@ describe("a layout profile", () => {
     await expectToBehaveAsUncompiled("made-up");
   });
 });
+
+describe("Exact and Value", () => {
+  const types = `import type { Exact, Value, int32 } from "bun";
+    type Pos = Value<{ line: int32; column: int32 }>;
+    type Item = Exact<{ name: string; loc: Value<{ start: Pos; end: Pos }>; range?: Value<[int32, int32]>; next?: Item }>;
+    const make = (line: int32): Item => ({ name: "a", loc: { start: { line, column: 0 }, end: { line, column: 1 } } });\n`;
+
+  async function compile(code: string) {
+    using dir = tempDir("aot-exact", { "main.ts": types + code });
+    const executable = join(String(dir), isWindows ? "main.exe" : "main");
+    const command = [bunExe(), "build", "--compile", "--aot", "main.ts", "--outfile", executable];
+    const { stderr, exitCode } = await run(command, String(dir), bunEnv);
+    const lines = (types + code).split("\n");
+    const said = [...stderr.matchAll(/^(?:error|warn): (TS\d+).*\n +at .*main\.ts:(\d+)/gm)];
+    return {
+      said: said.map(([, number, line]) => [number, lines[+line - 1]]),
+      stdout: exitCode === 0 ? (await run([executable], String(dir), bunEnv)).stdout : null,
+    };
+  }
+
+  test("an object and its values are one cell, and other types with its names have layouts of their own", async () => {
+    const { said, stdout } = await compile(`
+      import { heapStats } from "bun:jsc";
+      const heapSize = () => (Bun.gc(true), heapStats().heapSize);
+      function sizeOf(create: (i: int32) => unknown) {
+        const all = new Array(10_000).fill(null);
+        ((globalThis as any).kept ??= []).push(all);
+        const before = heapSize();
+        for (let i = 0; i < all.length; i++) all[i] = create(i | 0);
+        return Math.round((heapSize() - before) / all.length / 16) * 16;
+      }
+      const items: Item[] = new Array(2).fill(null);
+      items[1] = make(0);
+      console.log(sizeOf(i => {
+        items[0] = make(i);
+        items[0].range = [i, 1];
+        items[0].next = items[1];
+        return items[0];
+      }));
+      console.log(sizeOf((i): Exact<{ x: string; y: Value<[number, number, number, number]> }> => ({ x: "a", y: [i, i, i, i] })));
+      console.log(sizeOf((i): Exact<{ x: string; y: Pos }> => ({ x: "a", y: { line: i, column: i } })));
+      console.log(sizeOf(i => ({ x: i + 0.5, y: i + 0.25 })));`);
+    expect({ said, stdout }).toEqual({ said: [], stdout: "64\n64\n48\n48\n" });
+  });
+
+  test("the build refuses what would take more memory than they say", async () => {
+    const refused = [
+      ["TS100310", `const plain = { id: "a" }; const a: Exact<{ id: string }> = plain; console.log(a);`],
+      ["TS100310", `class Made { id = "a" } const b: Exact<{ id: string }> = new Made(); console.log(b);`],
+      [
+        "TS100311",
+        `const pass = <T extends Exact<{ id: string }>>(x: T) => x; console.log(pass({ id: "a", more: 1 }));`,
+      ],
+      ["TS100311", `const c: Exact<{ id: string }> = { ...{ id: "a", more: 1 } }; console.log(c);`],
+      ["TS100312", `const d: Exact<{ id: string }> = { get id() { return "a"; } }; console.log(d);`],
+      ["TS100312", `const e: Exact<{ [key: string]: true }> = { a: true }; console.log(e);`],
+      ["TS100313", `const f: Exact<{ v: Value<{ text: string }> }> = { v: { text: "a" } }; console.log(f);`],
+      ["TS100313", `const g: Exact<{ v: Value<{ x?: number }> }> = { v: {} }; console.log(g);`],
+      ["TS100313", `const h: Exact<{ v: Pos | string }> = { v: "a" }; console.log(h);`],
+      ["TS100313", `type Ring = Value<{ next: Ring }>; const i: Exact<{ v?: Ring }> = {}; console.log(i);`],
+      ["TS100314", `const pos: Pos = { line: 1, column: 1 }; make(1).loc = { start: pos, end: pos };`],
+      ["TS100314", `const j: Exact<{ v: Pos }> = { v: { column: 1, line: 1 } }; console.log(j);`],
+      ["TS100315", `console.log(make(1).loc);`],
+      ["TS100315", `console.log(make(1).loc.start === pos);`],
+      ["TS100315", `console.log(make(1).range![process.pid & 1]);`],
+      ["TS100315", `console.log({ ...make(1) });`],
+      ["TS100315", `console.log({ ...make(1).loc });`],
+      ["TS100315", `const { loc } = make(1); console.log(loc);`],
+      ["TS100315", `console.log((({ name, ...rest }: Item) => rest)(make(1)));`],
+      ["TS100315", `console.log({ ...(process.pid ? make(1) : make(2)) });`],
+      ["TS100315", `let taken; ({ loc: taken } = make(1)); console.log(taken);`],
+      ["TS100315", `[make(1).loc] = [{ start: pos, end: pos }];`],
+      ["TS100315", `make(1).range ??= [1, 2];`],
+      ["TS100315", `console.log((make(1).range = [1, 2]));`],
+      ["TS100316", `const k: Exact<{ v: Pos }> = { v: { line: 1, column: 1 }, ...JSON.parse("{}") }; console.log(k);`],
+    ];
+    expect(await compile(refused.map(([, line]) => line).join("\n"))).toEqual({ said: refused, stdout: null });
+  });
+
+  test("an int32 in a value has to be proven", async () => {
+    const line = `make(1).range = [Math.random(), 1];`;
+    expect(await compile(line)).toEqual({ said: [["TS100031", line]], stdout: null });
+  });
+
+  test("the build warns of an Exact type that it can't lay out", async () => {
+    const line = `function* all(): Generator<Exact<{ at: Pos }>> { yield { at: { line: 1, column: 2 } }; }`;
+    expect(await compile(`${line}\nfor (const it of all()) console.log(it.at.column);`)).toEqual({
+      said: [["TS100058", line]],
+      stdout: "2\n",
+    });
+  });
+});

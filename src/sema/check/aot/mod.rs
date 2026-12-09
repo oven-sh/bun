@@ -19,6 +19,7 @@ pub(in crate::check) mod early_errors;
 pub(in crate::check) mod enum_constants;
 mod inferred_from_use;
 mod kept_answers;
+mod layout_tags;
 mod left_out_bodies;
 mod lowering_hooks;
 mod member_types;
@@ -58,6 +59,7 @@ pub use enum_constants::{
 };
 pub(crate) use kept_answers::KeptAnswers;
 pub use kept_answers::{Blocks, KeptFact, RowsCarriedOver};
+pub use layout_tags::LayoutTag;
 pub use left_out_bodies::LeftOutBodies;
 pub use program_symbols::COMPILER_DECLARATIONS_PATH;
 pub use prototype_links::{NamedValue, NamedValues, PrototypeOperation};

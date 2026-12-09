@@ -786,11 +786,20 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         })
     }
 
-    fn compute_contextual_type(
+    /// Where `contextual_type` answers nothing for a union, this answers the union.
+    pub fn contextual_type_or_union(
         &mut self,
         expression: ExprId,
-        is_settled: bool,
     ) -> Result<Option<TypeId>, GaveUp> {
+        self.ask_expression(expression, |queries| {
+            Ok(queries.plain_and_apparent_context(expression).1)
+        })
+    }
+
+    fn plain_and_apparent_context(
+        &mut self,
+        expression: ExprId,
+    ) -> (Option<TypeId>, Option<TypeId>) {
         let file = self.file;
         let outer = self.c.begin_recheck();
         let is_pushed = self.push_enclosing_literal_context(expression);
@@ -814,6 +823,15 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             self.c.pop_contextual_type();
         }
         self.c.end_recheck(outer);
+        (plain, apparent)
+    }
+
+    fn compute_contextual_type(
+        &mut self,
+        expression: ExprId,
+        is_settled: bool,
+    ) -> Result<Option<TypeId>, GaveUp> {
+        let (plain, apparent) = self.plain_and_apparent_context(expression);
         let (Some(mut plain), Some(mut apparent)) = (plain, apparent) else {
             return Ok(None);
         };

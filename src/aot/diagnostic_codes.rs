@@ -119,6 +119,13 @@ diagnostic_codes! {
         InvalidRuntimeSource = 100305, Error, "Internal compiler error: Bun's built-in source code could not be compiled: {0}. This is a bug in Bun";
         InvalidRegExp = 100307, Error, "{0}";
         DependencyHasTypeErrors = 100308, Warning, "The package \"{0}\" has {1} in its compiled TypeScript. They don't stop your build. To list them, run bun check --aot --all";
+        ObjectIsNotExact = 100310, Error, "This object wasn't created as the Exact type '{0}'. Give its literal that type, or copy its properties into a new literal here";
+        UndeclaredPropertyOfExact = 100311, Error, "This object has a property '{0}' that its Exact type doesn't declare";
+        InvalidExactObject = 100312, Error, "An Exact object can't have {0}";
+        InvalidValueType = 100313, Error, "The Value type of '{0}' can't be stored inside an object: {1}";
+        ValueNotWrittenOut = 100314, Error, "'{0}' is a Value, so it has to be stored as a literal with its parts in the declared order: {1}";
+        ValueUsedAsObject = 100315, Error, "'{0}' is a Value, which is stored inside its holder, but this needs it as an object. Read its numbers and booleans one by one, or assign it in a statement of its own";
+        ValueMayBeReplaced = 100316, Error, "This could replace the Value '{0}'. Move it in front of '{0}'";
         LibraryFileHasTopLevelCode = 100501, Error, "A library file can only declare functions and types";
         InvalidRegExpFlags = 100515, Error, "Invalid flags \"{0}\" in regular expression";
     }

@@ -31,6 +31,40 @@ declare module "bun" {
    * ```
    */
   type int32 = number & { readonly "bun.int32"?: true };
+  /**
+   * An object that has the properties of `T` and no others.
+   *
+   * Under `bun run` this is an ordinary object. With `--aot`, all its properties are stored in the object itself, optional
+   * ones too: a reference or an {@link int32} in four bytes and a boolean in one. It has to be created by an object literal
+   * where this type is expected, and the build reports an error where it isn't.
+   *
+   * ```ts
+   * import type { Exact, int32 } from "bun";
+   * type Token = Exact<{ text: string; start: int32; next?: Token }>;
+   * ```
+   *
+   * @experimental
+   * @see https://bun.com/docs/compiler/types#exact-objects-and-values
+   */
+  type Exact<T extends object> = T & { readonly "bun.Exact"?: true };
+  /**
+   * A read-only object or tuple of numbers, booleans and other `Value`s.
+   *
+   * Under `bun run` this is an ordinary object. With `--aot`, a property of an {@link Exact} object that has this type is
+   * stored inside that object. You store it as a literal and read its parts. The build reports an error where code needs
+   * it as an object of its own.
+   *
+   * ```ts
+   * import type { Exact, Value, int32 } from "bun";
+   * type Token = Exact<{ text: string; at: Value<{ line: int32; column: int32 }> }>;
+   * const token: Token = { text: "a", at: { line: 1, column: 0 } }; // one object
+   * console.log(token.at.line);
+   * ```
+   *
+   * @experimental
+   * @see https://bun.com/docs/compiler/types#exact-objects-and-values
+   */
+  type Value<T extends object> = Readonly<T> & { readonly "bun.Value"?: true };
   type PathLike = string | NodeJS.TypedArray | ArrayBufferLike | URL;
   type ArrayBufferView<TArrayBuffer extends ArrayBufferLike = ArrayBufferLike> =
     NodeJS.TypedArray<TArrayBuffer> | DataView<TArrayBuffer>;

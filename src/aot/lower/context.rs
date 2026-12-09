@@ -230,6 +230,7 @@ pub(crate) struct FileLowering<'a, 'c, 'p, 's> {
     pub(crate) modules: ModuleState,
     functions: FunctionTable,
     pub(in crate::lower) levels_of_literals_inside_built_ones: FxHashMap<ExprId, u64>,
+    pub(in crate::lower) exact_types: super::exact_types::ExactTypes,
     pub(in crate::lower) lists: Arc<ListsOfFile>,
     pub(in crate::lower) stores_by_name_in_lists: RefCell<FxHashMap<u32, StoresByNameInList>>,
     /// What the field of a class, or of the nearest class above that says it, is expected to hold.
@@ -409,6 +410,7 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
             modules: ModuleState::default(),
             functions,
             levels_of_literals_inside_built_ones: FxHashMap::default(),
+            exact_types: Default::default(),
             lists: shared.map_or_else(Arc::default, |shared| Arc::clone(&shared.lists)),
             stores_by_name_in_lists: RefCell::default(),
             expectations_at_or_above: FxHashMap::default(),

@@ -111,3 +111,50 @@ The build has to prove that every value you store in an `int32` is a whole numbe
 Like TypeScript, the build trusts assertions such as `value as 1 | 2` and `value!`. If one is wrong at runtime, the variable or field keeps the value it got, as under `bun run`.
 
 `int32` only takes effect as the whole type of a variable, field, parameter or return value. Inside `int32[]` or `Map<string, int32>`, it's a `number`.
+
+## Exact objects and values
+
+For objects that you keep by the hundred thousand, two types say how to store them. Under `bun run` they're ordinary objects.
+
+- `Exact<T>` has the properties of `T` and no others. They're all stored in the object, optional ones too: a reference or an `int32` in four bytes, a boolean in one.
+- `Value<T>` is a read-only object or tuple of `int32`, `number`, `boolean` and other `Value`s. As a property of an `Exact` object, it's stored inside that object.
+
+```ts token.ts icon="/icons/typescript.svg"
+import type { Exact, Value, int32 } from "bun";
+
+type Position = Value<{ line: int32; column: int32 }>;
+type Token = Exact<{ text: string; loc: Value<{ start: Position; end: Position }> }>;
+
+// One object instead of four
+const token: Token = { text: "a", loc: { start: { line: 1, column: 0 }, end: { line: 1, column: 1 } } };
+console.log(token.loc.start.line);
+```
+
+An interface that extends an `Exact` type is exact too. Classes can't be. Anywhere outside an `Exact` object, such as in a variable or an array, a `Value` is an ordinary object.
+
+The build stops where code would lose the saving:
+
+| Instead of                            | Write                                           | Error      |
+| ------------------------------------- | ----------------------------------------------- | ---------- |
+| `const t = { ... }; take(t)`          | `const t: Token = { ... }`                      | `TS100310` |
+| A property that the type doesn't list | Declare it, as optional if need be              | `TS100311` |
+| `token.loc = other`                   | A literal, with its parts in the declared order | `TS100314` |
+| `const start = token.loc.start`       | `const { line, column } = token.loc.start`      | `TS100315` |
+| `show(token.loc.start)`               | `show({ ...token.loc.start })`                  | `TS100315` |
+| `{ ...token }`                        | A literal that lists each property              | `TS100315` |
+
+A `Value` property can be optional or `null`. You can test for that, and use `?.` and `!`.
+
+The build can't check `any`, type assertions, JavaScript or code that takes objects of any type. Such code gets the same results as under `bun run`, but saves less:
+
+- When it reads a `Value` property, Bun creates the object and keeps it until you next assign the property. `token[key]`, `Object.values`, `console.log` and `structuredClone` do that. `JSON.stringify` doesn't, unless it has a replacer or the object has lost a property or gained an undeclared one.
+- What it creates, such as the result of `JSON.parse`, holds ordinary objects.
+
+Limits:
+
+- Each read of a `Value` checks that it's still stored inside its holder. A tight loop over a few thousand objects can be slower than without these types.
+- If a generator function creates objects of an `Exact` type, they're all stored like ordinary objects, and the build warns. Move the literal into a function that the generator calls.
+- Two `Exact` types with the same property names use eight bytes for a property whose type differs between them.
+- Ordinary objects with the same property names as an object that holds a `Value` can grow by 16 bytes.
+- `keyof` includes the optional key that marks the type: `"bun.Exact"` or `"bun.Value"`. No object has it.
+- With `--aot-huge-heap`, a `Value` is always an object of its own.

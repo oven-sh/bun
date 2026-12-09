@@ -103,3 +103,17 @@ tsd.expectType(Bun.mmap("./data.bin", { size: 1024 })).is<Uint8Array<ArrayBuffer
 declare const webview: Bun.WebView;
 tsd.expectType(webview.goBack()).is<Promise<void>>();
 tsd.expectType(webview.goForward()).is<Promise<void>>();
+
+{
+  type Position = Bun.Value<{ line: Bun.int32; column: Bun.int32 }>;
+  interface Token extends Bun.Exact<{ at: Position; range?: Bun.Value<[number, number]> }> {
+    text: string;
+  }
+  const token: Token = { text: "a", at: { line: 1, column: 0 } };
+  token.range = [0, 1];
+  tsd.expectType(token.range[0]).is<number>();
+  // @ts-expect-error
+  token.at.line = 2;
+  // @ts-expect-error
+  token.range[0] = 2;
+}

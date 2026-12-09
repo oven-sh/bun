@@ -1,3 +1,5 @@
+use super::LayoutTag;
+use crate::atom::Atom;
 use crate::bind::{Decl, SymFlags};
 use crate::check::Checker;
 use crate::hir::{TypeNodeId, TypeNodeKind};
@@ -14,6 +16,8 @@ pub(in crate::check) struct ProgramSymbols {
     int32: Option<Sym>,
     int32_tag: Option<(FileId, TypeNodeId)>,
     is_int32_written: bool,
+    layout_tags: [Option<Atom>; 2],
+    is_exact_written: bool,
 }
 
 impl ProgramSymbols {
@@ -26,6 +30,8 @@ impl ProgramSymbols {
             int32: None,
             int32_tag: None,
             is_int32_written: false,
+            layout_tags: [b"bun.Exact", b"bun.Value"].map(|name| files.atoms.lookup(name)),
+            is_exact_written: false,
         };
         let bun_module = files
             .atoms
@@ -43,6 +49,9 @@ impl ProgramSymbols {
             && symbols
                 .int32
                 .is_some_and(|int32| is_spelled_by_some_file(files, int32));
+        symbols.is_exact_written = files.is_compile_build()
+            && find_type_alias(files, bun_module, b"Exact", declared_in)
+                .is_some_and(|exact| is_spelled_by_some_file(files, exact));
         symbols.int32_tag = symbols
             .int32
             .and_then(|int32| find_tag_literal(files, int32));
@@ -59,6 +68,18 @@ impl ProgramSymbols {
 
     pub(super) fn is_int32_written(&self) -> bool {
         self.is_int32_written
+    }
+
+    pub(super) fn is_exact_written(&self) -> bool {
+        self.is_exact_written
+    }
+
+    pub(super) fn name_of_layout_tag(&self, tag: LayoutTag) -> Option<Atom> {
+        self.layout_tags[tag as usize]
+    }
+
+    pub(super) fn is_layout_tag(&self, name: Atom) -> bool {
+        self.layout_tags.contains(&Some(name))
     }
 
     pub(super) fn is_int32_tag(&self, file: FileId, literal: TypeNodeId) -> bool {

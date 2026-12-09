@@ -47,6 +47,8 @@ pub(crate) fn globals_that_nothing_declares() -> &'static [u8] {
 pub(crate) const PROMISED_TYPES_PATH: &[u8] = b"/$bun/types/promised.d.ts";
 pub(crate) const PROMISED_TYPES: &[u8] = b"declare module \"bun\" {
   export type int32 = number;
+  export type Exact<T extends object> = T & { readonly \"bun.Exact\"?: true };
+  export type Value<T extends object> = Readonly<T> & { readonly \"bun.Value\"?: true };
 }
 ";
 

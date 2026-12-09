@@ -5397,9 +5397,8 @@ impl<'p, 's> Checker<'p, 's> {
         if matching.len() < max_depth {
             return false;
         }
-        self.note_types_obtained_in_visit();
         let mut count = 1;
-        // The entries from here to the one before `on_stack` are each at least as new as the one before.
+        // The entries from here to the one before `matching[i]` are each at least as new as the one before.
         let mut run = 0;
         for i in 1..matching.len() {
             if count + matching.len() - i < max_depth {
@@ -5446,6 +5445,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let follows_push_order = !is_identity_of_reference(identity);
         if follows_push_order {
+            self.note_types_obtained_in_visit();
             match (self.obtained_at(t), self.obtained_at(last)) {
                 (Some(t), Some(last)) if t != last => return t > last,
                 (Some(_), None) => return false,

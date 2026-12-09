@@ -517,25 +517,40 @@ describe("idle release lets FTL code age out", () => {
     return { ...counts, stdout, exitCode };
   }
 
-  test.concurrent("the idle collections drop the warmed-up code", async () => {
-    const { before, after, stdout, exitCode } = await run({ BUN_IDLE_GC_SECONDS: "1,1,1" });
-    expect(before, stdout).toBeGreaterThan(40);
-    expect(after, stdout).toBeLessThan(before! / 4);
-    expect(exitCode).toBe(0);
-  });
+  // The child's timers alone take 4.5 s, and a debug build needs 6.5 s for it. CI has its own time for each test.
+  const timeout = isCI ? undefined : 15_000;
 
-  test.concurrent("collections the program forces itself do not", async () => {
-    const { before, after, stdout, exitCode } = await run({ BUN_IDLE_GC_SECONDS: "0", MODE: "forced" });
-    expect(before, stdout).toBeGreaterThan(40);
-    expect(after, stdout).toBeGreaterThan(before! / 2);
-    expect(exitCode).toBe(0);
-  });
+  test.concurrent(
+    "the idle collections drop the warmed-up code",
+    async () => {
+      const { before, after, stdout, exitCode } = await run({ BUN_IDLE_GC_SECONDS: "1,1,1" });
+      expect(before, stdout).toBeGreaterThan(40);
+      expect(after, stdout).toBeLessThan(before! / 4);
+      expect(exitCode).toBe(0);
+    },
+    timeout,
+  );
+
+  test.concurrent(
+    "collections the program forces itself do not",
+    async () => {
+      const { before, after, stdout, exitCode } = await run({ BUN_IDLE_GC_SECONDS: "0", MODE: "forced" });
+      expect(before, stdout).toBeGreaterThan(40);
+      expect(after, stdout).toBeGreaterThan(before! / 2);
+      expect(exitCode).toBe(0);
+    },
+    timeout,
+  );
 });
 
 // A leak test reads the footprint right after Bun.gc(true). The allocator hands freed pages back after a purge delay, on
 // its own thread, so what the collection had just freed was still resident then: 250 MB of dead typed arrays left RSS
-// where it was. MADV_FREE (macOS) and ASAN's allocator do not show in RSS either way.
-test.skipIf(!isLinux || isASAN)("Bun.gc(true) returns what it freed to the OS before it returns", async () => {
+// where it was. The allocator is mimalloc, or libpas where JavaScriptCore is built with it (ASAN and debug builds).
+// MADV_FREE (macOS) does not show in RSS either way, and neither does what an ASAN build frees into its own allocator.
+test.skipIf(!isLinux).each([
+  [2000, 128 * 1024],
+  [32, 8 * 1024 * 1024],
+])("Bun.gc(true) returns %d dead typed arrays of %d bytes to the OS before it returns", async (count, size) => {
   await using proc = Bun.spawn({
     cmd: [
       bunExe(),
@@ -543,7 +558,7 @@ test.skipIf(!isLinux || isASAN)("Bun.gc(true) returns what it freed to the OS be
       `
         const rss = () => process.memoryUsage.rss() / 1048576;
         let arrays = [];
-        for (let i = 0; i < 2000; i++) arrays.push(new Uint8Array(128 * 1024).fill(1));
+        for (let i = 0; i < ${count}; i++) arrays.push(new Uint8Array(${size}).fill(1));
         const held = rss();
         arrays = null;
         Bun.gc(true);
@@ -559,9 +574,45 @@ test.skipIf(!isLinux || isASAN)("Bun.gc(true) returns what it freed to the OS be
   expect(exitCode).toBe(0);
 });
 
+// The parser's arena is a mimalloc heap on every build, also where mimalloc is not the global allocator (ASAN). One
+// transpile of this 2 MB module leaves 20 MB of arena behind, as every import() of such a module does.
+test.skipIf(!isLinux)("Bun.gc(true) returns the arena of a transpile to the OS before it returns", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const rss = () => process.memoryUsage.rss() / 1048576;
+        let source = "";
+        for (let i = 0; i < 20000; i++) {
+          source += "export const aNameLongEnoughThatTwentyThousandOfThemAreTwoMegabytesOfSourceText" + i + " = " + i + " + f(" + i + ", 'x" + i + "');\\n";
+        }
+        // The allocator starts its purge thread the first time a thread blocks. From then on only a forced collection
+        // purges at once.
+        await Bun.sleep(1);
+        const transpiler = new Bun.Transpiler({ loader: "js" });
+        // Whatever the first transpile sets up is not part of the reading.
+        transpiler.transformSync("export const a = 1;");
+        Bun.gc(true);
+        transpiler.transformSync(source);
+        const held = rss();
+        Bun.gc(true);
+        console.log(JSON.stringify({ released: held - rss() }));
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(JSON.parse(stdout).released).toBeGreaterThan(12);
+  expect(exitCode).toBe(0);
+});
+
 // One thread at a time hands the allocator's free ranges back, and its own purge thread is often the one: it starts on what
 // was freed once the purge delay has passed, and a few hundred MB keep it busy for tens of milliseconds. Bun.gc(true) in the
-// middle of that found the purge taken, skipped its own, and returned with all of it still resident.
+// middle of that found the purge taken, skipped its own, and returned with all of it still resident. Not on an ASAN build:
+// libpas's scavenger takes a free range whole before it decommits it, and a second decommit does not wait for the first.
 test.skipIf(!isLinux || isASAN)(
   "Bun.gc(true) returns what is free to the OS while the purge thread is at work",
   async () => {

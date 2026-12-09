@@ -3273,11 +3273,17 @@ impl<'p, 's> Checker<'p, 's> {
     /// Call when a measurement takes the variances of `sym` from another task. If that measured them in a cycle, it has
     /// compared marker types with variances that weren't final. A measurement that finds those comparisons can get another
     /// result.
+    ///
+    /// A recheck would get here again, until another task has measured what this one was measuring.
     #[cold]
     #[inline(never)]
-    fn discard_task_if_measured_in_cycle(&self, sym: Sym) {
-        if self.p.variances_of_cycles.lock().contains(&sym) {
-            self.task.discard_unless_first(|| false);
+    fn discard_task_if_measured_in_cycle(&mut self, sym: Sym) {
+        if self.task.was_discarded() || !self.p.variances_of_cycles.lock().contains(&sym) {
+            return;
+        }
+        self.task.discard_unless_first(|| false);
+        if self.task.was_discarded() {
+            self.undecided_variances = Vec::from_iter(self.variances_in_progress.first().copied());
         }
     }
 

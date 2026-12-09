@@ -2754,7 +2754,7 @@ pub struct Checker<'p, 's> {
     /// Counts what makes the measurement of one symbol depend on that of another that's still in progress: reads of its
     /// variances, and comparisons of its marker types.
     measurements_crossed: u64,
-    /// The variances that the last commit was discarded for, because no earlier file had decided them.
+    /// The variances that the task was discarded for, because no earlier file had decided them.
     undecided_variances: Vec<Sym>,
     /// How many times variances in `order_dependent` were used.
     order_dependent_uses: u64,

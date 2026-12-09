@@ -16,6 +16,7 @@ use bun_sema::module_format::DeclaredModuleType;
 use bun_sema::session::Session;
 use bun_sema::util::{FxHashMap, FxHashSet};
 use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sort::SharedSort;
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
@@ -114,7 +115,7 @@ impl Table {
                     .insert(canonical.bytes.into_boxed_slice(), entry);
             }
             table.functions = table.entries.keys().cloned().collect();
-            table.functions.sort_unstable();
+            table.functions.shared_sort();
             (table, rejected)
         })
     }

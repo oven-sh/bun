@@ -14,5 +14,6 @@ bstr.workspace = true
 bun_ast.workspace = true
 bun_core.workspace = true
 bun_paths.workspace = true
+bun_sort.workspace = true
 bun_sys.workspace = true
 thiserror.workspace = true

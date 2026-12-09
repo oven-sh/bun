@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use bun_core::fmt::format_json_string_utf8;
 use bun_core::strings;
+use bun_sort::SortByNumber;
 
 use crate::parser::bool_of;
 use crate::program::{Declaration, Origin, Program, ROOT, Symbol, qualify, take_unique};
@@ -330,7 +331,7 @@ impl Kind<'_> {
         };
         let numbers = declaration.values.iter().map(|it| i64::from(it.number));
         let mut numbers: Vec<i64> = numbers.collect();
-        numbers.sort_unstable();
+        numbers.sort_numbers();
         let mut runs: Vec<(i64, i64)> = Vec::new();
         for number in numbers {
             match runs.last_mut() {
@@ -952,7 +953,7 @@ impl<'p, 'a> Emitter<'p, 'a> {
         line!(self.out, "{export}declare namespace {local} {{");
         line!(self.out, "  interface Init {{\n{init}  }}\n}}");
 
-        fields.sort_unstable_by_key(|it| it.field.number);
+        fields.sort_by_number(|it| it.field.number);
         let export = if symbol.file == ROOT { "export " } else { "" };
         // `noUnusedParameters` lets a name that starts with `_` pass.
         let unused = if fields.is_empty() { "_" } else { "" };

@@ -4632,11 +4632,13 @@ fn sort_and_deduplicate_with(
             }
         }
     }
-    by_file.shared_sort_by(|a, b| typescript_path(&a.0[0].path).cmp(typescript_path(&b.0[0].path)));
+    by_file.shared_sort_by_as_go(|a, b| {
+        typescript_path(&a.0[0].path).cmp(typescript_path(&b.0[0].path))
+    });
     diagnostics.reserve_exact(by_file.iter().map(|it| it.0.len()).sum());
     for (mut file_diagnostics, is_in_order) in by_file {
         if !is_in_order {
-            file_diagnostics.shared_sort_by(compare_diagnostics);
+            file_diagnostics.shared_sort_by_as_go(compare_diagnostics);
         }
         diagnostics.append(&mut file_diagnostics);
     }
@@ -4647,7 +4649,7 @@ fn sort_and_deduplicate_with(
             first.class = first.class.stricter(next.class);
             first.subject = first.subject.or(next.subject);
             first.related.append(&mut next.related);
-            first.related.shared_sort_by(compare_diagnostics);
+            first.related.shared_sort_by_as_go(compare_diagnostics);
             first
                 .related
                 .dedup_by(|next, first| equal_diagnostics(first, next));
@@ -5637,7 +5639,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         if let Some(progress) = request.progress {
             progress.errors.fetch_add(rendered.len(), Ordering::Relaxed);
         }
-        rendered.shared_sort_by(compare_diagnostics);
+        rendered.shared_sort_by_as_go(compare_diagnostics);
         found.lock().push(rendered);
     };
     // The kind of check that `Request::after_file` follows.

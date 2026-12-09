@@ -11,6 +11,7 @@ use bun_sema::hir::{
     find_transpiled_mark, start_of,
 };
 use bun_sema::module_format::list_this_of_file;
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
 
 use super::text_of_heads::{find_parentheses_left_by_types, find_text_of_heads};
@@ -201,7 +202,7 @@ impl FileLowering<'_, '_, '_, '_> {
             text: this_of_file.into(),
         }));
         let decisions = self.decisions();
-        values_first_in_text.sort_unstable();
+        values_first_in_text.sort_numbers();
         values_first_in_text.dedup();
         if !stands_as_written {
             replaced.append(&mut find_text_replaced_by_bundling(
@@ -326,7 +327,7 @@ impl FileLowering<'_, '_, '_, '_> {
 }
 
 fn remove_parts_inside(replaced: &mut Vec<ReplacedText>, mut left_out: Vec<(u32, u32)>) {
-    left_out.sort_unstable_by_key(|&(start, end)| (start, u32::MAX - end));
+    left_out.sort_by_number(|&(start, end)| (start, u32::MAX - end));
     let mut outermost: Vec<(u32, u32)> = Vec::with_capacity(left_out.len());
     for range in left_out {
         if outermost.last().is_none_or(|last| last.1 < range.1) {

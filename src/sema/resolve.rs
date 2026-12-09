@@ -2619,6 +2619,7 @@ impl<'h> Resolver<'h> {
 
     /// Copies `bytes` into the calling thread's arena, where it lives as long as the resolver.
     /// Meant for what's stored after a cache miss, which costs system calls anyway.
+    #[inline(never)]
     pub fn keep(&self, bytes: &[u8]) -> &'h [u8] {
         if bytes.is_empty() {
             return &[];

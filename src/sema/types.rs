@@ -5821,6 +5821,7 @@ struct KeyWriter<'p, 's> {
 struct WordWriter<'a>(&'a mut Vec<KeyItem>);
 
 impl Hasher for WordWriter<'_> {
+    #[inline(never)]
     fn write(&mut self, bytes: &[u8]) {
         self.0.push(KeyItem::Word(bytes.len() as u64));
         for chunk in bytes.chunks(8) {

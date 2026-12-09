@@ -8077,6 +8077,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.intern_key_as(key, first_request)
     }
 
+    #[inline(never)]
     pub fn synth(&self, mut shape: Shape<'s>) -> TypeId {
         // A symbol that's given its type has no mapper (`createSymbolWithType`, `getSpreadSymbol`).
         // Keeping the mapper of the property it was made from would make the shape look generic forever.

@@ -225,9 +225,7 @@ pub(crate) fn split_payload(macho: &mut dyn ImageBytes, pages: Range<u64>) -> Re
 
 /// Undoes `split_payload`.
 pub(crate) fn join_payload(macho: &mut dyn ImageBytes) -> Result<()> {
-    let Ok(parsed) = parse(macho) else {
-        return Ok(());
-    };
+    let parsed = parse(macho)?;
     let Some(index) = DATA_BEFORE_CODE.find(&parsed.segments) else {
         return Ok(());
     };

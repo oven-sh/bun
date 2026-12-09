@@ -147,9 +147,17 @@ impl MachoFile {
         code: Option<core::ops::Range<u64>>,
     ) -> Result<(), MachoError> {
         let has_code = code.is_some();
-        // The template may be a compiled executable.
-        crate::macho_ranges::join_payload(&mut self.data).map_err(|_| MachoError::InvalidObject)?;
-        self.header = read_macho_header(&self.data)?;
+        // The template may be an executable with compiled code.
+        let is_split = self
+            .iterator()
+            .filter(|entry| entry.cmd() == macho::LC::SEGMENT_64)
+            .filter_map(|entry| entry.cast::<macho::segment_command_64>())
+            .any(|segment| segment.seg_name() == b"__BUN_CODE");
+        if is_split {
+            crate::macho_ranges::join_payload(&mut self.data)
+                .map_err(|_| MachoError::InvalidObject)?;
+            self.header = read_macho_header(&self.data)?;
+        }
         let blob_alignment: u64 = 16 * 1024;
         const PAGE_SIZE: u64 = 1 << 12;
         const HASH_SIZE: usize = 32; // SHA256 = 32 bytes

@@ -643,6 +643,10 @@ describe("jest-extended", () => {
     expect(" ").toStartWith("");
     expect("").toStartWith("");
     expect("bob").not.toStartWith("alice");
+    expect("\ud800\udc00").toStartWith("\ud800");
+    expect("\ufffdb").not.toStartWith("\ud800");
+    expect("a\ud800").toStartWith("a");
+    expect("abc").not.toStartWith("\ud800");
   });
 
   test("toEndWith()", () => {
@@ -652,6 +656,8 @@ describe("jest-extended", () => {
     expect(" ").toEndWith("");
     expect("").toEndWith("");
     expect("bob").not.toEndWith("alice");
+    expect("\ud800\udc00").toEndWith("\udc00");
+    expect("a\ufffd").not.toEndWith("\ud800");
   });
 
   test("toInclude()", () => {
@@ -660,6 +666,10 @@ describe("jest-extended", () => {
     expect(" 123 ").toInclude(" ");
     expect("").toInclude("");
     expect("bob").not.toInclude("alice");
+    expect("\ud800\udc00").toInclude("\ud800");
+    expect("a\ufffdb").not.toInclude("\ud800");
+    expect("a\ud800b").toInclude("b");
+    expect("abc").not.toInclude("\ud800");
   });
 
   test("toIncludeRepeated()", () => {
@@ -682,6 +692,8 @@ describe("jest-extended", () => {
     expect("😘🥳😤😘🥳").toIncludeRepeated("🥳", 2);
     expect("😘🥳😤😘🥳").not.toIncludeRepeated("😘", 3);
     expect("😘🥳😤😘🥳").not.toIncludeRepeated("😶‍🌫️", 1);
+    expect("\ud800\udc00\ud800").toIncludeRepeated("\ud800", 2);
+    expect("a\ufffdb").toIncludeRepeated("\ud800", 0);
 
     // Empty string
     expect("").not.toIncludeRepeated("a", 1);
@@ -724,6 +736,8 @@ describe("jest-extended", () => {
     );
 
     expect("hello world").not.toEqualIgnoringWhitespace("hello world!");
+    expect("a \ud800b").toEqualIgnoringWhitespace("a\ud800 b");
+    expect("a\ufffdb").not.toEqualIgnoringWhitespace("a\ud800b");
     expect(() => {
       expect({}).not.toEqualIgnoringWhitespace({});
     }).toThrow("requires argument to be a string");

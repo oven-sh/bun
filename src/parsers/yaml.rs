@@ -483,10 +483,10 @@ pub(crate) mod chars {
         match Enc::wide(c) {
             0x20 /* ' ' */ | 0x09 /* '\t' */ => false,
             0x0A | 0x0D => false,
-            // TODO: exclude BOM
+            // Does not exclude the BOM.
             0x21..=0x7E => true,
             0x80..=0xFF => true,
-            // TODO: include 0x85, [0xa0 - 0xd7ff], [0xe000 - 0xfffd], [0x010000 - 0x10ffff]
+            // Accepts more than 0x85, [0xa0 - 0xd7ff], [0xe000 - 0xfffd], [0x010000 - 0x10ffff].
             _ => false,
         }
     }

@@ -647,6 +647,13 @@ impl All {
     }
 
     pub(crate) fn drain_timers(&self, vm: &VirtualMachine) {
+        /// The frames from here to a callback (1.4 KB on Windows x64) have words that they never write, such as spill slots.
+        /// The collector scans those, and would find there what the loop's last task was working on.
+        #[inline(never)]
+        fn clear_dead_frames() {
+            core::hint::black_box(&mut [0usize; 192]);
+        }
+
         let mut wtf_now: Option<Timespec> = None;
         let _ = self.drain_due_wtf_timers(&mut wtf_now, vm);
 
@@ -658,7 +665,11 @@ impl All {
             is_idle: self.zero_delay_is_due_when_idle.get() && self.is_idle(vm),
             is_past_delay: false,
         };
+        let mut is_first = true;
         while let Some(t) = self.next(&mut drain) {
+            if core::mem::take(&mut is_first) {
+                clear_dead_frames();
+            }
             // SAFETY: `t` was just popped from the intrusive heap and is live.
             let fired = unsafe { crate::dispatch::fire_timer(t, &drain.now, vm) };
             if fold_timer(vm, fired).is_err() {

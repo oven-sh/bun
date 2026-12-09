@@ -69,6 +69,8 @@ struct Blocked {
     /// Where the file system has no links: the source of each copy of the package, and the
     /// `node_modules` that the copy is in.
     copies: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Its scripts would run in a copy that the next install replaces.
+    original_unknown: bool,
     action: Action,
 }
 
@@ -156,6 +158,7 @@ impl Blocked {
                 in_global_store: !is_link
                     && bun_sys::readlink(&entry_dir, &mut link_buf[..]).is_ok(),
                 copies: Vec::new(),
+                original_unknown: false,
                 action: Action::Skip,
             });
         }
@@ -205,7 +208,7 @@ impl Blocked {
                     if let Some(src) = &copied_from {
                         copies.push((src.to_vec(), node_modules_path));
                     }
-                    if bun_install::package_installer::path_in_workspace_copied_earlier(
+                    if bun_install::package_installer::path_in_folder_copied_earlier(
                         lockfile,
                         node_modules.tree_id,
                         node_modules.relative_path,
@@ -224,6 +227,9 @@ impl Blocked {
                         scripts_list,
                         in_global_store: false,
                         copies,
+                        original_unknown: bun_install::package_installer::is_original_unknown(
+                            pm, package_id, &folder,
+                        ),
                         action: Action::Skip,
                     });
                 }
@@ -519,6 +525,11 @@ impl TrustCommand {
         if dry_run {
             Self::print_dry_run(lockfile, &blocked, &package_names_to_add);
             return Ok(());
+        }
+
+        if (blocked.iter()).any(|info| info.action == Action::Run && info.original_unknown) {
+            // Exits with the reason why the directory cannot be opened.
+            let _ = bun_install::package_manager_real::directories::global_link_dir(pm);
         }
 
         Blocked::find_bin_conflicts(pm, &mut blocked)?;

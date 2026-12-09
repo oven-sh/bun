@@ -1675,21 +1675,13 @@ pub(crate) fn fall_back_to_hoisted(manager: &mut PackageManager) -> bool {
     let Some(file_system) = sys::windows::file_system_without_links(&top_level_dir) else {
         return false;
     };
-    // A network file system can have links without saying so.
-    let mut probe = Path::from_top_level_dir();
-    probe.push_fmt(format_args!(".bun-link-{:x}", fast_random()));
-    let target = Path::from_parts(&[&top_level_dir, b"node_modules"]);
-    let Err(err) = sys::symlink_or_junction(&probe, &target, None) else {
-        let _ = sys::rmdir(&probe);
-        return false;
-    };
     // The volume reports `ERROR_INVALID_FUNCTION`, which maps to `EISDIR`.
-    if !matches!(err.get_errno(), sys::E::EISDIR | sys::E::ENOTSUP) {
+    if !crate::package_install::probe_link(&top_level_dir)
+        .is_err_and(|err| matches!(err.get_errno(), sys::E::EISDIR | sys::E::ENOTSUP))
+    {
         return false;
     }
-    if manager.options.node_linker == NodeLinker::Isolated
-        && manager.options.log_level != LogLevel::Silent
-    {
+    if manager.options.log_level.is_verbose() {
         bun_core::warn!(
             "the isolated linker needs symlinks or junctions, which this file system ({}) does not support. Using the hoisted linker.",
             bun_fmt::escape_control_chars(file_system.as_bytes()),

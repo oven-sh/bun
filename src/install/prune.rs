@@ -380,6 +380,9 @@ pub fn prune(manager: &mut PackageManager, original_cwd: &[u8]) -> crate::Result
     let failed = execute(&plan, quiet);
     let lost_bins = housekeeping(&plan, layout, manager);
     hand_over_names(&plan, &lost_bins, layout, manager);
+    // On exFAT, a deleted `@scope` folder stays until the plan closes it.
+    drop(plan);
+    let stale_copies = crate::package_installer::prune_workspace_copies(&manager.lockfile);
 
     if !quiet {
         Output::flush();
@@ -395,7 +398,7 @@ pub fn prune(manager: &mut PackageManager, original_cwd: &[u8]) -> crate::Result
         );
         print_elapsed();
     }
-    if failed > 0 {
+    if failed > 0 || stale_copies > 0 {
         Global::exit(1);
     }
     Ok(())

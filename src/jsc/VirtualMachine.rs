@@ -2763,6 +2763,10 @@ impl VirtualMachine {
         log: &'static bun_ast::Log,
         mut opts: InitOptions,
     ) -> crate::CrateResult<&'static VirtualMachine> {
+        #[cfg(target_os = "linux")]
+        if !opts.is_main_thread {
+            crate::executable_pages::will_create_other_vm();
+        }
         jsc::mark_binding();
 
         let origin_timer = std::time::Instant::now();

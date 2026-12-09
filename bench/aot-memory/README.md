@@ -19,7 +19,7 @@ Two things about a local build change what is measured. It has no order file unt
 | `BUN_JSC_blockCompressionDelayMS`    | run   | Experimental. Compresses blocks of the heap that nothing touches, up to 437 MB of them. It can deadlock with the sampling profiler, and aborts in a process that has reached `vm.max_map_count` |
 | `BUN_JSC_useAOTSparseInstanceFields` | build | Experimental. Fields that a constructor gives no value lie outside the object. Unlike the back end's options, a release build takes it from the environment                                     |
 
-Compression, and mapping the executable page by page under `--smol`, need userfaultfd. Both are off under any seccomp filter, as in a default Docker container.
+Compression, and mapping the executable page by page under `--smol`, need userfaultfd. Both are off in a hardened build and under any seccomp filter, as in a default Docker container. Once a program has started a Worker, `--smol` no longer unmaps pages that it has used.
 
 ## Results
 

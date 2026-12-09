@@ -1188,9 +1188,8 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             ..Default::default()
         };
         let vm = VirtualMachine::init_with_module_graph(ctx.log, options)?;
-        // Again, now that the program's code is at its final address.
         #[cfg(target_os = "linux")]
-        bun_jsc::executable_pages::release();
+        bun_jsc::executable_pages::did_load_program();
         crate::cli::run_compiled::decode_requested_crash_report();
         if graph.runtime_options.jit_policy > 1.0 {
             vm.jsc_vm()

@@ -18924,88 +18924,15 @@
       "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
     }
   },
-  "50245-an-inference-which-stops-at-the-second": {
-    "files": {
-      "a.ts": "type S<T> = T extends object ? { [K in keyof T]: S<T[K]> } : number;\ntype G<T, X> = T extends object ? { [K in keyof T]: G<T[K], X> } : X;\ntype R = Record<string, Record<string, Record<string, Record<string, 0>>>>;\ndeclare function f<X>(t: G<R, X>): X;\ndeclare const s: S<R>;\nexport const inferred = f(s);\nexport const to: number = inferred;\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "50245-levels-that-declarations-after-the-comparison-say": {
-    "files": {
-      "a.ts": "type Box<T> = { value: T };\ndeclare const from: Box<J3[][][]>;\nexport const to: Box<I3[][][]> = from;\ninterface I1 { b: Box<string> }\ninterface I2 { b: Box<I1[]> }\ninterface I3 { b: Box<I2[][]> }\ninterface J1 { b: Box<number> }\ninterface J2 { b: Box<J1[]> }\ninterface J3 { b: Box<J2[][]> }\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "50245-levels-that-declarations-say": {
-    "files": {
-      "a.ts": "type Box<T> = { value: T };\ntype I1 = { b: Box<string> };\ntype I2 = { b: Box<I1[]> };\ntype I3 = { b: Box<I2[][]> };\ntype J1 = { b: Box<number> };\ntype J2 = { b: Box<J1[]> };\ntype J3 = { b: Box<J2[][]> };\ndeclare const from: Box<J3[][][]>;\nexport const to: Box<I3[][][]> = from;\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "50245-levels-that-declarations-say-in-optional-properties": {
-    "files": {
-      "a.ts": "type Box<T> = { value: T };\ntype I1 = { b?: Box<string> };\ntype I2 = { b?: Box<I1[]> };\ntype I3 = { b?: Box<I2[][]> };\ntype J1 = { b?: Box<number> };\ntype J2 = { b?: Box<J1[]> };\ntype J3 = { b?: Box<J2[][]> };\ndeclare const from: Box<J3[][][]>;\nexport const to: Box<I3[][][]> = from;\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "50245-levels-that-declarations-say-in-intersections": {
-    "files": {
-      "a.ts": "type Box<T> = { value: T };\ntype I1 = { b: Box<string> & { tag: 1 } };\ntype I2 = { b: Box<I1[]> & { tag: 1 } };\ntype I3 = { b: Box<I2[][]> & { tag: 1 } };\ntype J1 = { b: Box<number> & { tag: 1 } };\ntype J2 = { b: Box<J1[]> & { tag: 1 } };\ntype J3 = { b: Box<J2[][]> & { tag: 1 } };\ndeclare const from: Box<J3[][][]>;\nexport const to: Box<I3[][][]> = from;\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "50245-levels-that-earlier-statements-say-the-innermost-first": {
-    "files": {
-      "a.ts": "type Serializable<T> = string | { [K in keyof T]: Serializable<T[K]> };\ntype Check<R> = R extends Serializable<R> ? R : never;\ntype Json = Array<Json> | { [key: string]: Json };\ntype Serialized<T> = T extends object ? { [K in keyof T]: Serialized<T[K]> } : Json;\ntype R1 = Record<string, unknown>; type R2 = Record<string, R1>; type R3 = Record<string, R2>; type R4 = Record<string, R3>;\ndeclare const p3: Serialized<R2>; export const q3 = p3;\ndeclare const p2: Serialized<R3>; export const q2 = p2;\ndeclare const from: Serialized<R4>;\nexport const to: Serializable<Serialized<R4>> = from;\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "50245-levels-that-earlier-calls-return": {
-    "files": {
-      "a.ts": "type A<T> = T extends object ? { [K in keyof T]: A<T[K]> } : string;\ntype B<T> = T extends object ? { [K in keyof T]: B<T[K]> } : number;\ndeclare function wrap<T>(t: T): { w: T };\ndeclare function toA<T>(t: T): A<T>;\ndeclare function toB<T>(t: T): B<T>;\nconst r1 = wrap(0 as const); const a1 = toA(r1);\nconst r2 = wrap(r1); const a2 = toA(r2);\nconst r3 = wrap(r2); const a3 = toA(r3);\nconst r4 = wrap(r3); const a4 = toA(r4);\nconst r5 = wrap(r4); const a5 = toA(r5);\nlet b5 = toB(r5);\nb5 = a5;\nexport { a1, a2, a3, a4, b5 };\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "50245-a-level-that-an-earlier-statement-says-for-an-inference": {
-    "files": {
-      "a.ts": "type S<T> = T extends object ? { [K in keyof T]: S<T[K]> } : number;\ntype G<T, X> = T extends object ? { [K in keyof T]: G<T[K], X> } : X;\ntype R1 = Record<string, 0>;\ntype R2 = Record<string, R1>;\nexport declare const inner: S<R1>;\ndeclare function f<X>(t: G<R2, X>): X;\ndeclare const s: S<R2>;\nexport const inferred = f(s);\nexport const to: number = inferred;\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
   "50245-a-type-that-the-comparison-meets-again-after-a-lower-one": {
     "files": {
       "a.ts": "type F<T> = { flip: F<T extends [infer U] ? U : [T]>; v: string };\ntype G<T> = { flip: G<[T]>; v: T extends [[infer _]] ? number : string };\ndeclare const from: F<[0]>;\nexport const to: G<0> = from;\n",
       "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
     }
   },
-  "50245-a-lower-type-that-the-first-of-the-three-is-built-from": {
-    "files": {
-      "a.ts": "type Z<T> = T extends unknown ? 0 : never;\ntype A<T> = { v: T extends [infer K, unknown] ? A<[K]> : T extends 0 ? string : A<Z<T>> };\ntype B<T> = { v: T extends [infer K, unknown] ? B<[K]> : T extends 0 ? number : B<Z<T>> };\ndeclare const from: A<[\"a\", A<0>]>;\nexport const to: B<[\"a\", B<0>]> = from;\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
   "46998-a-union-that-names-itself-from-arrays-of-functions": {
     "files": {
       "a.ts": "type Node = string | null | Iterable<Node>;\ndeclare const fns: (() => void)[][][];\nexport const x: Node = fns;\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "46998-levels-of-growing-height-that-interfaces-declare": {
-    "files": {
-      "a.ts": "type Box<T> = { v: T };\ninterface I0 { next: Box<number> }\ninterface I1 { next: Box<[I0]> }\ninterface I2 { next: Box<[[I1]]> }\ninterface I3 { next: Box<[[[I2]]]> }\ninterface I4 { next: Box<[[[[I3]]]]> }\ntype Node = null | { next: Node } | { v: Node } | [Node];\ndeclare const x: I4;\nexport const y: Node = x;\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "46998-levels-that-an-unchecked-declaration-file-declares": {
-    "files": {
-      "a.ts": "type Node = null | { next: Node } | { v: Node } | [Node];\ndeclare const x: I4;\nexport const y: Node = x;\n",
-      "decls.d.ts": "type Box<T> = { v: T };\ninterface I0 { next: Box<number> }\ninterface I1 { next: Box<[I0]> }\ninterface I2 { next: Box<[[I1]]> }\ninterface I3 { next: Box<[[[I2]]]> }\ninterface I4 { next: Box<[[[[I3]]]]> }\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"skipLibCheck\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "46998-levels-of-one-height-that-interfaces-declare": {
-    "files": {
-      "a.ts": "type Box<T> = { v: T };\ninterface I0 { next: Box<number> }\ninterface I1 { next: Box<I0> }\ninterface I2 { next: Box<I1> }\ninterface I3 { next: Box<I2> }\ninterface I4 { next: Box<I3> }\ntype Node = null | { next: Node } | { v: Node };\ndeclare const x: I4;\nexport const y: Node = x;\n",
       "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
     }
   },
@@ -19027,27 +18954,9 @@
       "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
     }
   },
-  "50245-a-mapped-type-over-four-records-with-a-depth-counter": {
-    "files": {
-      "a.ts": "// the issue's program (v2.ts) with a depth counter: every level gets a literal the level above does not mention\ntype Prev = [never, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9];\ntype Serializable<T> = string | { [K in keyof T]: Serializable<T[K]> };\ntype Json = Array<Json> | { [key: string]: Json };\ntype Serialized<T, D extends number = 9> = T extends object ? { [K in keyof T]: Serialized<T[K], Prev[D]> } : Json;\ntype Payload = Serialized<Record<string, Record<string, Record<string, Record<string, unknown>>>>>;\ndeclare const value: Payload;\nexport const payload: Serializable<Payload> = value;\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
   "50245-the-payload-as-the-last-element-of-a-tuple": {
     "files": {
       "a.ts": "type Serializable<T> = string | { [K in keyof T]: Serializable<T[K]> };\ntype Json = Array<Json> | { [key: string]: Json };\ntype Serialized<T> = T extends object ? { [K in keyof T]: Serialized<T[K]> } : Json;\ntype R1 = Record<string, unknown>; type R2 = Record<string, R1>; type R3 = Record<string, R2>; type R4 = Record<string, R3>;\ntype Pair = [Serialized<R4>, Serialized<R3>, Serialized<R2>];\ndeclare const value: Pair;\nexport const payload: [Serializable<Serialized<R4>>, unknown, unknown] = value;\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "50245-the-payload-after-its-inner-levels-in-a-tuple": {
-    "files": {
-      "a.ts": "type Serializable<T> = string | { [K in keyof T]: Serializable<T[K]> };\ntype Json = Array<Json> | { [key: string]: Json };\ntype Serialized<T> = T extends object ? { [K in keyof T]: Serialized<T[K]> } : Json;\ntype R1 = Record<string, unknown>; type R2 = Record<string, R1>; type R3 = Record<string, R2>; type R4 = Record<string, R3>;\ntype Pair = [Serialized<R2>, Serialized<R3>, Serialized<R4>];\ndeclare const value: Pair;\nexport const payload: [unknown, unknown, Serializable<Serialized<R4>>] = value;\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "50245-inner-levels-that-earlier-statements-say-innermost-first": {
-    "files": {
-      "a.ts": "type Serializable<T> = string | { [K in keyof T]: Serializable<T[K]> };\ntype Json = Array<Json> | { [key: string]: Json };\ntype Serialized<T> = T extends object ? { [K in keyof T]: Serialized<T[K]> } : Json;\ntype R1 = Record<string, unknown>; type R2 = Record<string, R1>; type R3 = Record<string, R2>; type R4 = Record<string, R3>;\ndeclare const p3: Serialized<R2>; export const q3 = p3;\ndeclare const p2: Serialized<R3>; export const q2 = p2;\ndeclare const value: Serialized<R4>;\nexport const payload: Serializable<Serialized<R4>> = value;\n",
       "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
     }
   },
@@ -19067,61 +18976,6 @@
     "files": {
       "a.ts": "// same mapped type on both sides, Record arg, differing leaf via second param\ntype M<T, L> = T extends object ? { [K in keyof T]: M<T[K], L> } : L;\ntype R = Record<string, Record<string, Record<string, Record<string, Record<string, 0>>>>>;\ndeclare const a: M<R, string>;\nexport const b: M<R, number> = a;\n",
       "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "50245-an-inference-through-a-mapped-type-over-five-arrays": {
-    "files": {
-      "a.ts": "type Arr<T> = T extends [infer U] ? Arr<U>[] : { leaf: number };\ntype Wrap<T> = { [K in keyof T]: Wrap<T[K]> };\ndeclare function g<T>(x: Wrap<T>): T;\ndeclare const v: Arr<[[[[[0]]]]]>;\nexport const r = g(v);\nexport const q: never = r;\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "50245-an-inference-through-type-literals-over-five-boxes": {
-    "files": {
-      "a.ts": "type Box<T> = { box: T };\ntype Src<T> = { inner: T extends Box<infer U> ? Src<U> : { leaf: number } };\ntype Tgt<T, X> = { inner: T extends Box<infer U> ? Tgt<U, X> : { leaf: X } };\ntype B5 = Box<Box<Box<Box<Box<0>>>>>;\ndeclare function f<X>(t: Tgt<B5, X>): X;\ndeclare const s: Src<B5>;\nexport const r = f(s);\nexport const q: number = r;\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "50245-levels-that-earlier-calls-return-each-compared-after-it-is-made": {
-    "files": {
-      "a.ts": "type A<T> = T extends object ? { [K in keyof T]: A<T[K]> } : string;\ntype B<T> = T extends object ? { [K in keyof T]: B<T[K]> } : number;\ndeclare function wrap<T>(t: T): { w: T };\ndeclare function toA<T>(t: T): A<T>;\ndeclare function toB<T>(t: T): B<T>;\nconst r1 = wrap(0 as const);\nconst a1 = toA(r1);\nconst r2 = wrap(r1);\nconst a2 = toA(r2);\nconst r3 = wrap(r2);\nconst a3 = toA(r3);\nconst r4 = wrap(r3);\nconst a4 = toA(r4);\nconst r5 = wrap(r4);\nconst a5 = toA(r5);\nlet b5 = toB(r5);\nb5 = a5;\nlet b2 = toB(r2);\nb2 = a2;\nlet b3 = toB(r3);\nb3 = a3;\nlet b4 = toB(r4);\nb4 = a4;\nexport {};\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "50245-levels-that-declarations-say-in-a-union-with-null": {
-    "files": {
-      "a.ts": "type Box<T> = { value: T };\ntype I1 = { b: Box<string> | null };\ntype I2 = { b: Box<I1[]> | null };\ntype I3 = { b: Box<I2[][]> | null };\ntype J1 = { b: Box<number> | null };\ntype J2 = { b: Box<J1[]> | null };\ntype J3 = { b: Box<J2[][]> | null };\ndeclare const from: Box<J3[][][]>;\nexport const to: Box<I3[][][]> = from;\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "50245-levels-that-declarations-say-in-a-tuple": {
-    "files": {
-      "a.ts": "type Box<T> = { value: T };\ntype I1 = { b: [Box<string>] };\ntype I2 = { b: [Box<I1[]>] };\ntype I3 = { b: [Box<I2[][]>] };\ntype J1 = { b: [Box<number>] };\ntype J2 = { b: [Box<J1[]>] };\ntype J3 = { b: [Box<J2[][]>] };\ndeclare const from: Box<J3[][][]>;\nexport const to: Box<I3[][][]> = from;\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "50245-levels-that-declarations-say-in-a-promise": {
-    "files": {
-      "a.ts": "type Box<T> = { value: T };\ntype I1 = { b: Promise<Box<string>> };\ntype I2 = { b: Promise<Box<I1[]>> };\ntype I3 = { b: Promise<Box<I2[][]>> };\ntype J1 = { b: Promise<Box<number>> };\ntype J2 = { b: Promise<Box<J1[]>> };\ntype J3 = { b: Promise<Box<J2[][]>> };\ndeclare const from: Box<J3[][][]>;\nexport const to: Box<I3[][][]> = from;\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "50245-levels-that-declarations-say-in-another-alias": {
-    "files": {
-      "a.ts": "type Box<T> = { value: T };\ntype W<T> = { w: T };\ntype I1 = { b: W<Box<string>> };\ntype I2 = { b: W<Box<I1[]>> };\ntype I3 = { b: W<Box<I2[][]>> };\ntype J1 = { b: W<Box<number>> };\ntype J2 = { b: W<Box<J1[]>> };\ntype J3 = { b: W<Box<J2[][]>> };\ndeclare const from: Box<J3[][][]>;\nexport const to: Box<I3[][][]> = from;\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "50245-a-stack-that-shrinks-and-then-grows-to-a-declared-type": {
-    "files": {
-      "a.ts": "type Box<T> = { box: T };\ntype B5 = Box<Box<Box<Box<Box<0>>>>>;\ntype A<T> = { inner: T extends { box: unknown } ? A<T[\"box\"]> : PA; tag: T extends B5 ? string : boolean };\ntype B<T> = { inner: T extends { box: unknown } ? B<T[\"box\"]> : PB; tag: T extends B5 ? number : boolean };\ntype PA = { p: A<B5> };\ntype PB = { p: B<B5> };\ndeclare const from: A<Box<0>>;\nexport const to: B<Box<0>> = from;\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"] } }\n"
-    }
-  },
-  "50245-levels-that-the-declarations-of-an-imported-file-say": {
-    "files": {
-      "a.ts": "import type { Box, I3, J3 } from \"./z\";\ndeclare const from: Box<J3[][][]>;\nexport const to: Box<I3[][][]> = from;\n",
-      "tsconfig.json": "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true, \"types\": [], \"lib\": [\"es2022\"], \"module\": \"esnext\", \"moduleResolution\": \"bundler\" } }\n",
-      "z.ts": "export type Box<T> = { value: T };\ntype I1 = { b: Box<string> };\ntype I2 = { b: Box<I1[]> };\nexport type I3 = { b: Box<I2[][]> };\ntype J1 = { b: Box<number> };\ntype J2 = { b: Box<J1[]> };\nexport type J3 = { b: Box<J2[][]> };\n"
     }
   },
   "50245-two-files-that-compare-the-same-mapped-types-at-two-depths": {

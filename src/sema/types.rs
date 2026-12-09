@@ -4147,13 +4147,15 @@ impl<'p, 's> Types<'p, 's> {
     /// type it's built from, so `part` has the lower id there. Only types higher than `part` can mention it, and the
     /// others aren't entered.
     pub fn is_built_from(&self, whole: TypeId, part: TypeId) -> bool {
+        self.is_built_from_within(whole, part, usize::MAX) == Some(true)
+    }
+
+    /// `is_built_from`, or `None` if `whole` is built from more than `most` types that are higher than `part`. The walk
+    /// doesn't end where it finds `part`, so that which of the two it returns doesn't depend on where it begins.
+    pub fn is_built_from_within(&self, whole: TypeId, part: TypeId, most: usize) -> Option<bool> {
         let floor = self.rank(part).height;
-        if self.rank(whole).height <= floor {
-            return false;
-        }
-        // The first few are in `entered`, the rest in `entered_later`.
+        let mut is_found = false;
         let mut entered: SmallVec<[TypeId; 16]> = SmallVec::new();
-        let mut entered_later = crate::util::FxHashSet::default();
         let mut waiting: SmallVec<[TypeId; 16]> = SmallVec::new();
         waiting.push(whole);
         while let Some(next) = waiting.pop() {
@@ -4164,21 +4166,17 @@ impl<'p, 's> Types<'p, 's> {
             };
             visit_type_as_content(&self.record(next).created, &mut mentioned);
             for id in mentioned.found {
-                if id == part {
-                    return true;
-                }
-                if self.rank(id).height <= floor || entered.contains(&id) {
-                    continue;
-                }
-                if entered.len() < entered.inline_size() {
+                is_found |= id == part;
+                if self.rank(id).height > floor && !entered.contains(&id) {
+                    if entered.len() == most {
+                        return None;
+                    }
                     entered.push(id);
-                } else if !entered_later.insert(id) {
-                    continue;
+                    waiting.push(id);
                 }
-                waiting.push(id);
             }
         }
-        false
+        Some(is_found)
     }
 
     pub fn nesting_size(&self, id: TypeId) -> usize {

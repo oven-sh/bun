@@ -489,11 +489,16 @@ struct OnStack {
     may_match: u64,
 }
 
-/// True for the identity that a type reference or a tuple type has unless a type node made it (`ObjectFlagsFromTypeNode`).
+/// False for a type reference or a tuple type. Whether one has the identity of its declaration depends on whether a
+/// type node or an instantiation asked for it first (`Types::mark_from_type_node`), and so on the files that the task
+/// has checked. `data` is the `TypeData` of the type whose identity `isDeeplyNestedType` looks for on a stack.
 #[inline]
-fn is_identity_of_reference(identity: RecursionId) -> bool {
-    matches!(identity.0, 1 | 5)
+fn is_ordered_by_parts(data: &TypeData) -> bool {
+    !matches!(data, TypeData::Ref { .. } | TypeData::Tuple { .. })
 }
+
+/// How many of the types that a type is built from `Checker::is_built_from_little` enters to find another one in it.
+const MOST_TYPES_LOOKED_THROUGH: usize = 16;
 
 /// The number of the first push of `t` on either stack.
 #[inline]
@@ -5320,7 +5325,7 @@ impl<'p, 's> Checker<'p, 's> {
         max_depth: usize,
     ) -> bool {
         stacks[usize::from(!is_source)].len() >= max_depth
-            && self.is_deeply_nested_among(t, stacks, is_source, &[], max_depth)
+            && self.is_deeply_nested_among(t, stacks, is_source, &[], max_depth, max_depth >= 3)
     }
 
     /// `isDeeplyNestedType(source, sourceStack, sourceDepth, 10)` for a conditional type. On the way into
@@ -5349,7 +5354,8 @@ impl<'p, 's> Checker<'p, 's> {
         false
     }
 
-    /// `known` has an `OnStack` for each entry of the stack, or is empty.
+    /// `known` has an `OnStack` for each entry of the stack, or is empty. `is_for_comparison`: the stacks are those of a
+    /// comparison, and not of an inference, which keeps the order by height.
     fn is_deeply_nested_among(
         &mut self,
         t: TypeId,
@@ -5357,6 +5363,7 @@ impl<'p, 's> Checker<'p, 's> {
         is_source: bool,
         known: &[OnStack],
         max_depth: usize,
+        is_for_comparison: bool,
     ) -> bool {
         let stack = stacks[usize::from(!is_source)];
         if stack.len() < max_depth {
@@ -5364,244 +5371,160 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let (t, data) = self.mapped_target_with_symbol(t);
         if let TypeData::Intersection(parts) = data
-            && parts
-                .iter()
-                .any(|&p| self.is_deeply_nested_among(p, stacks, is_source, known, max_depth))
+            && parts.iter().any(|&p| {
+                self.is_deeply_nested_among(
+                    p,
+                    stacks,
+                    is_source,
+                    known,
+                    max_depth,
+                    is_for_comparison,
+                )
+            })
         {
             return true;
         }
         let identity = self.recursion_identity_as(t, data);
+        let orders_by_parts = is_for_comparison && is_ordered_by_parts(data);
         let bit = identity_bit(identity);
-        let mut matching: SmallVec<[TypeId; 16]> = SmallVec::new();
+        let mut count = 0;
+        let mut last = None;
         for (i, &(on_stack, _)) in stack.iter().enumerate() {
             if known.get(i).is_some_and(|known| known.may_match & bit == 0) {
                 continue;
             }
             if self.has_matching_recursion_identity(on_stack, identity) {
-                matching.push(on_stack);
-            }
-        }
-        self.has_as_many_newer(&matching, identity, stacks, max_depth)
-    }
-
-    /// The count of `isDeeplyNestedType`. `matching` has the entries of a stack with `identity`, in the order of the
-    /// stack. True if `max_depth` of them are each at least as new as the one before. No two are ordered once too few
-    /// are left for that.
-    fn has_as_many_newer(
-        &mut self,
-        matching: &[TypeId],
-        identity: RecursionId,
-        stacks: [&[(TypeId, u32)]; 2],
-        max_depth: usize,
-    ) -> bool {
-        if matching.len() < max_depth {
-            return false;
-        }
-        let mut count = 1;
-        // The entries from here to the one before `matching[i]` are each at least as new as the one before.
-        let mut run = 0;
-        for i in 1..matching.len() {
-            if count + matching.len() - i < max_depth {
-                return false;
-            }
-            if self.is_at_least_as_new(matching[i], &matching[run..i], identity, stacks) {
-                count += 1;
-                if count >= max_depth {
-                    return true;
-                }
-            } else {
-                run = i;
-            }
-        }
-        count >= max_depth
-    }
-
-    /// True if `t.id >= last.id` in tsgo, for `isDeeplyNestedType`, where `last` is the last of `run`. `identity` is the
-    /// recursion identity that both have, and every entry of `run` is at least as new as the one before it.
-    ///
-    /// tsgo creates the type of a type reference or of an expression when its check first gets there, so before any
-    /// type that a later comparison makes. A type that the check of the visited file has got is older than one that it
-    /// hasn't, and of two that it has got, the first one is the older.
-    ///
-    /// Otherwise height and push order decide. Height doesn't order two instantiations with the same height. Counting
-    /// each as newer than the other would cut off a comparison that only swaps the same two types between the source
-    /// stack and the target stack. tsgo creates an instantiation when a comparison first reaches it, and the target's
-    /// before the source's, so the type that was pushed first is the older one. Push numbers grow with every level, and
-    /// a level's target has a lower one than its source. No two entries share one, so of two different types with the
-    /// same height, exactly one is newer. Of two with different heights, the lower one is the newer only if
-    /// `is_lower_made_later`.
-    fn is_at_least_as_new(
-        &mut self,
-        t: TypeId,
-        run: &[TypeId],
-        identity: RecursionId,
-        stacks: [&[(TypeId, u32)]; 2],
-    ) -> bool {
-        let Some(&last) = run.last() else {
-            return true;
-        };
-        if t == last {
-            return true;
-        }
-        let follows_push_order = !is_identity_of_reference(identity);
-        if follows_push_order {
-            self.note_types_obtained_in_visit();
-            match (self.obtained_at(t), self.obtained_at(last)) {
-                (Some(t), Some(last)) if t != last => return t > last,
-                (Some(_), None) => return false,
-                _ => {}
-            }
-        }
-        match self.types().nesting_order(t, last) {
-            std::cmp::Ordering::Greater => {
-                !(follows_push_order && self.is_lower_made_later(last, &[t], stacks))
-            }
-            std::cmp::Ordering::Equal => pushed_at(t, stacks) >= pushed_at(last, stacks),
-            std::cmp::Ordering::Less => {
-                follows_push_order && self.is_lower_made_later(t, run, stacks)
-            }
-        }
-    }
-
-    /// True if the comparison made `lower` after `higher`, the last of `older`, which is higher. That's so if `lower` was
-    /// pushed later, the check of the file hasn't got it before, and none of `older` is built from it: the member
-    /// `Deep<R[K]>` of `Deep<R>`, or `Exclude<A, 3>` for the constraint of `Exclude<Exclude<A, 2>, 3>`. A walk into a
-    /// finite type meets its parts, which are older than it, and so older than what is at least as new as it.
-    ///
-    /// The caller doesn't ask for a reference or a tuple. Whether one counts at all depends on whether a type node or an
-    /// instantiation asked for it first (`Types::mark_from_type_node`), and so on the files that the task has checked.
-    fn is_lower_made_later(
-        &mut self,
-        lower: TypeId,
-        older: &[TypeId],
-        stacks: [&[(TypeId, u32)]; 2],
-    ) -> bool {
-        let Some(&higher) = older.last() else {
-            return false;
-        };
-        pushed_at(lower, stacks) > pushed_at(higher, stacks)
-            && self.obtained_at(lower).is_none()
-            && !(older.iter().rev()).any(|&it| self.is_built_from(it, lower))
-            && !self.is_written_in_earlier_file(lower, stacks)
-    }
-
-    /// `Types::is_built_from`, which walks all of `whole`. A comparison asks about the same two types at every level
-    /// below them.
-    fn is_built_from(&mut self, whole: TypeId, part: TypeId) -> bool {
-        if let Some(&known) = self.types_built_from.get(&(whole, part)) {
-            return known;
-        }
-        let is_built_from = self.types().is_built_from(whole, part);
-        self.types_built_from.insert((whole, part), is_built_from);
-        is_built_from
-    }
-
-    /// True if a declaration in a file that's checked before the visited one says `t`. tsgo has created `t` by then. A
-    /// task knows what the check of its own file has got, and nothing of what the checks of other files have. So this
-    /// reads how the comparison came to `t`: from a class, an interface, a type literal or a function type as it's
-    /// declared, through nothing but types that are built from `t`, which the declaration says too. What an
-    /// instantiation holds is created when a comparison first asks for it, and so is everything in a file that isn't
-    /// checked.
-    fn is_written_in_earlier_file(&mut self, t: TypeId, stacks: [&[(TypeId, u32)]; 2]) -> bool {
-        let Some(visited) = self.task.file else {
-            return false;
-        };
-        for stack in stacks {
-            let Some(at) = stack.iter().position(|it| it.0 == t) else {
-                continue;
-            };
-            let mut inner = t;
-            for &(before, _) in stack[..at].iter().rev() {
-                if let Some(file) = self.file_that_declares(before) {
-                    if file != visited
-                        && self.reports_semantic_errors(file)
-                        && self.files().rank_of_file(file) < self.files().rank_of_file(visited)
-                    {
+                if last.is_none_or(|last| {
+                    self.is_at_least_as_new(on_stack, last, orders_by_parts, stacks)
+                }) {
+                    count += 1;
+                    if count >= max_depth {
                         return true;
                     }
-                    break;
                 }
-                if !self.is_built_from(before, inner) {
-                    break;
-                }
-                inner = before;
+                last = Some(on_stack);
             }
         }
         false
     }
 
-    /// The file of the declaration of `t`, if `t` is a class, an interface, a type literal or a function type as it's
-    /// declared. The types of its members are then what the type nodes in the declaration say.
-    fn file_that_declares(&self, t: TypeId) -> Option<FileId> {
-        let is_identity = |mapper| self.types().mapping(mapper).iter().all(|p| p.0 == p.1);
-        match self.data(t) {
-            TypeData::Ref { target, args } => {
-                let is_as_declared = args.actual().is_some_and(|arguments| {
-                    arguments.iter().all(|&argument| match self.data(argument) {
-                        &TypeData::TypeParam(file, _, mapper) => {
-                            file == target.file && mapper == MapperId::IDENTITY
-                        }
-                        _ => false,
-                    })
-                });
-                let flags = self.files().flags(*target);
-                (is_as_declared && flags.intersects(SymFlags::CLASS | SymFlags::INTERFACE))
-                    .then_some(target.file)
+    /// True if `t.id >= last.id` in tsgo, for `isDeeplyNestedType`. Height doesn't order two instantiations with the
+    /// same height. Counting each as newer than the other would cut off a comparison that only swaps the same two
+    /// types between the source stack and the target stack. tsgo creates an instantiation when a comparison first
+    /// reaches it, and the target's before the source's, so the type that was pushed first is the older one. Push
+    /// numbers grow with every level, and a level's target has a lower one than its source. No two entries share one,
+    /// so of two different types with the same height, exactly one is newer.
+    ///
+    /// A lower type is older: a walk into a finite type meets its parts, and a declaration's own instantiations exist
+    /// before the one that is compared. There are two exceptions. One is a conditional type that was pushed later and
+    /// that `last`, a conditional type too, isn't built from. No declaration names it. The comparison made it after
+    /// `last`, as `Exclude<A, 3>` for the constraint of `Exclude<Exclude<A, 2>, 3>`. The other, if `orders_by_parts`,
+    /// is a type that `is_made_from_parts_of` `last`, and then `last` isn't newer than it either.
+    ///
+    /// tsgo's answer depends on what was checked before the comparison, because a type that exists keeps its id. This
+    /// is its answer where the comparison is the first to need the types.
+    fn is_at_least_as_new(
+        &mut self,
+        t: TypeId,
+        last: TypeId,
+        orders_by_parts: bool,
+        stacks: [&[(TypeId, u32)]; 2],
+    ) -> bool {
+        t == last
+            || match self.types().nesting_order(t, last) {
+                std::cmp::Ordering::Greater => {
+                    !(orders_by_parts && self.is_made_from_parts_of(last, t, stacks))
+                }
+                std::cmp::Ordering::Equal => pushed_at(t, stacks) >= pushed_at(last, stacks),
+                std::cmp::Ordering::Less => {
+                    matches!(self.data(t), TypeData::Cond { .. })
+                        && matches!(self.data(last), TypeData::Cond { .. })
+                        && pushed_at(t, stacks) > pushed_at(last, stacks)
+                        && !self.types().is_built_from(last, t)
+                        || orders_by_parts && self.is_made_from_parts_of(t, last, stacks)
+                }
             }
-            &TypeData::Anon {
-                origin: Origin::TypeLiteral(file, _),
-                mapper,
-            } => is_identity(mapper).then_some(file),
-            TypeData::Fns { decls, mapper } => decls
-                .first()
-                .filter(|_| is_identity(*mapper))
-                .map(|it| it.0),
-            _ => None,
-        }
     }
 
-    /// The place in `types_obtained_in_visit` of the first type that is `t`, or that has `t` as a type argument or as a
-    /// member of a union or an intersection: those exist before it does.
+    /// True if `lower` and `higher` are two instantiations of one mapped type, type literal or function type, `lower`
+    /// was pushed later, `higher` isn't built from it, and its type arguments `are_from_parts_of` those of `higher`:
+    /// the member `Deep<R[K]>` of `Deep<R>`. The members of `higher` lead there, so tsgo creates `lower` when the
+    /// comparison reads them, unless something has asked for `lower` before: an earlier statement, or an earlier
+    /// member in the same comparison. That isn't known here, and `lower` is then taken for newer than it is.
+    fn is_made_from_parts_of(
+        &mut self,
+        lower: TypeId,
+        higher: TypeId,
+        stacks: [&[(TypeId, u32)]; 2],
+    ) -> bool {
+        let Some((arguments, of)) = self.arguments_of_one_declaration(lower, higher) else {
+            return false;
+        };
+        pushed_at(lower, stacks) > pushed_at(higher, stacks)
+            && self.is_built_from_little(lower, higher) == Some(false)
+            && self.are_from_parts_of(arguments, of, 2)
+    }
+
+    /// The mappers of `t` and `of` if they're two instantiations of one mapped type, type literal or function type.
     #[inline]
-    fn obtained_at(&self, t: TypeId) -> Option<u32> {
-        self.types_obtained_earlier.0.get(&t).copied()
+    fn arguments_of_one_declaration(&self, t: TypeId, of: TypeId) -> Option<(MapperId, MapperId)> {
+        let (mapper, of_mapper) = match (self.data(t), self.data(of)) {
+            (
+                &TypeData::Anon { origin, mapper },
+                &TypeData::Anon {
+                    origin: of_origin,
+                    mapper: of_mapper,
+                },
+            ) if origin == of_origin
+                && matches!(origin, Origin::Mapped(..) | Origin::TypeLiteral(..)) =>
+            {
+                (mapper, of_mapper)
+            }
+            (
+                TypeData::Fns { decls, mapper },
+                TypeData::Fns {
+                    decls: of_decls,
+                    mapper: of_mapper,
+                },
+            ) if decls[..] == of_decls[..] => (*mapper, *of_mapper),
+            _ => return None,
+        };
+        (mapper != of_mapper).then_some((mapper, of_mapper))
     }
 
-    /// Brings `types_obtained_earlier` up to date with `types_obtained_in_visit`.
-    fn note_types_obtained_in_visit(&mut self) {
-        let noted = self.types_obtained_earlier.1;
-        if noted == self.types_obtained_in_visit.len() {
-            return;
+    /// True if each type argument of `arguments` is the one of `of`, a part of it, or an instantiation of the same
+    /// declaration whose own type arguments are, `depth` times at most: `Other<Deep<R[K]>>` beside `Other<Deep<R>>`.
+    /// A declaration that passes its type argument on through two others is as far as a caller goes.
+    fn are_from_parts_of(&mut self, arguments: MapperId, of: MapperId, depth: u32) -> bool {
+        let (pairs, of_pairs) = (self.types().mapping(arguments), self.types().mapping(of));
+        pairs.len() == of_pairs.len()
+            && pairs
+                .iter()
+                .zip(of_pairs)
+                .all(|(&(param, argument), &(of_param, of_argument))| {
+                    param == of_param
+                        && (argument == of_argument
+                            || self.is_built_from_little(argument, of_argument) == Some(true)
+                            || depth > 0
+                                && self
+                                    .arguments_of_one_declaration(argument, of_argument)
+                                    .is_some_and(|(inner, of_inner)| {
+                                        self.are_from_parts_of(inner, of_inner, depth - 1)
+                                    }))
+                })
+    }
+
+    /// `Types::is_built_from(whole, part)`, or `None` for a `whole` that is built from too much to look through: the
+    /// order by height then stays. A comparison asks about the same two types at every level below them.
+    fn is_built_from_little(&mut self, part: TypeId, whole: TypeId) -> Option<bool> {
+        if let Some(&known) = self.parts_of_types.get(&(whole, part)) {
+            return known;
         }
-        let mut obtained = std::mem::take(&mut self.types_obtained_earlier.0);
-        let mut waiting: SmallVec<[TypeId; 16]> = SmallVec::new();
-        for (place, &got) in self.types_obtained_in_visit.iter().enumerate().skip(noted) {
-            waiting.push(got);
-            while let Some(t) = waiting.pop() {
-                if obtained.contains_key(&t) {
-                    continue;
-                }
-                obtained.insert(t, place as u32);
-                match self.data(t) {
-                    TypeData::Union(parts) | TypeData::Intersection(parts) => {
-                        waiting.extend_from_slice(parts);
-                    }
-                    TypeData::Ref {
-                        args: TypeArguments::Given(arguments),
-                        ..
-                    }
-                    | TypeData::Tuple {
-                        elems: TypeArguments::Given(arguments),
-                        ..
-                    } => waiting.extend_from_slice(arguments),
-                    &TypeData::Anon { mapper, .. } | &TypeData::Fns { mapper, .. } => {
-                        waiting.extend(self.types().mapping(mapper).iter().map(|pair| pair.1));
-                    }
-                    _ => {}
-                }
-            }
-        }
-        self.types_obtained_earlier = (obtained, self.types_obtained_in_visit.len());
+        let is_part = self
+            .types()
+            .is_built_from_within(whole, part, MOST_TYPES_LOOKED_THROUGH);
+        self.parts_of_types.insert((whole, part), is_part);
+        is_part
     }
 
     /// Remembers what `normalized` has made of the deferred reference `t`, for `is_among_declared_aliases`.
@@ -5692,11 +5615,13 @@ impl<'p, 's> Checker<'p, 's> {
             return false;
         };
         if cached_value == NOT_PLAIN {
-            return self.is_deeply_nested_among(t, stacks, is_source, identities, max_depth);
+            return self.is_deeply_nested_among(t, stacks, is_source, identities, max_depth, true);
         }
         let identity = self.current_recursion_identity(t, cached_value);
+        let orders_by_parts = is_ordered_by_parts(self.data(t));
         let bit = identity_bit(identity);
-        let mut matching: SmallVec<[TypeId; 16]> = SmallVec::new();
+        let mut count = 0;
+        let mut last = None;
         for (&(on_stack, _), known) in stack.iter().zip(identities.iter()) {
             if known.may_match & bit == 0 {
                 continue;
@@ -5709,10 +5634,18 @@ impl<'p, 's> Checker<'p, 's> {
                     && self.current_recursion_identity(on_stack, cached_value) == identity
             };
             if matches {
-                matching.push(on_stack);
+                if last.is_none_or(|last| {
+                    self.is_at_least_as_new(on_stack, last, orders_by_parts, stacks)
+                }) {
+                    count += 1;
+                    if count >= max_depth {
+                        return true;
+                    }
+                }
+                last = Some(on_stack);
             }
         }
-        self.has_as_many_newer(&matching, identity, stacks, max_depth)
+        false
     }
 
     /// See `OnStack::may_match`.
@@ -5750,7 +5683,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// may have run since then, and a reference or tuple with the flag is its own identity.
     #[inline]
     fn current_recursion_identity(&self, t: TypeId, cached_value: RecursionId) -> RecursionId {
-        if is_identity_of_reference(cached_value) && self.types().is_from_type_node(t) {
+        if matches!(cached_value.0, 1 | 5) && self.types().is_from_type_node(t) {
             (0, t.0, 0)
         } else {
             cached_value

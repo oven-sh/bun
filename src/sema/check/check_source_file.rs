@@ -132,10 +132,10 @@ impl<'s> Checker<'_, 's> {
             .flat_map(|&tag| index.of(tag).iter().copied())
             .filter(|&e| (self.p.deferred_nodes.get(&self.task, &(file, e))).is_some())
             .collect();
-        for e in self.nodes_of_later_visits_found_earlier(file) {
-            if !earlier.contains(&e) {
-                earlier.push(e);
-            }
+        let found = self.nodes_of_later_visits_found_earlier(file);
+        if !found.is_empty() {
+            let known: crate::util::FxHashSet<ExprId> = earlier.iter().copied().collect();
+            earlier.extend(found.into_iter().filter(|e| !known.contains(e)));
         }
         earlier.shared_sort_unstable_by_key(|&e| hir[e].pos);
         for e in earlier {
@@ -381,7 +381,7 @@ impl<'s> Checker<'_, 's> {
         if (self.task.file).is_none_or(|visited| files.rank_of_file(visited) < rank) {
             (self.p.deferred_nodes).insert(&self.task, (file, e), (), Stored::new());
         } else if !self.is_checked_for_good(file) {
-            self.nodes_deferred_in_earlier_files.push((file, e));
+            self.nodes_deferred_in_earlier_files.insert((file, e));
         }
     }
 

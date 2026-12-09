@@ -2198,7 +2198,7 @@ impl<'p, 's> Checker<'p, 's> {
         own: MapperId,
         second: MapperId,
     ) -> MapperId {
-        let type_params = self.hir(file)[func].type_params;
+        let type_params = self.trees_of_any_file(file).hir[func].type_params;
         let types = self.types();
         let stored = types.mapping(own);
         let mut pairs: smallvec::SmallVec<[(TypeId, TypeId); 8]> = smallvec::SmallVec::new();
@@ -2332,7 +2332,7 @@ impl<'p, 's> Checker<'p, 's> {
         func: FnId,
         mapper: MapperId,
     ) -> Option<(MapperId, MapperId)> {
-        let own = self.hir(file)[func].type_params;
+        let own = self.trees_of_any_file(file).hir[func].type_params;
         if own.is_empty() {
             return None;
         }

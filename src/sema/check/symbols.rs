@@ -3001,7 +3001,7 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(Some(pushed_at)) = entered {
             self.taint_from(pushed_at);
         }
-        self.quick_initializers.pop();
+        self.pop_quick_initializer();
         if entered?.is_none() {
             return Some(TypeId::UNRESOLVED);
         }
@@ -3112,7 +3112,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.quick_initializers.push(resolutions);
                 let entered = self.enter_again_in_flow_loop(Query::Expr(file, e));
                 if entered.is_none() {
-                    self.quick_initializers.pop();
+                    self.pop_quick_initializer();
                 }
                 entered
             }
@@ -3126,7 +3126,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             let quick = self.quick_type_of_expr(file, e);
             self.check_callee_in_flow_loop(file, e);
-            self.quick_initializers.pop();
+            self.pop_quick_initializer();
             let _ = self.leave(Query::Expr(file, e));
             if let Some(quick) = quick {
                 return quick;
@@ -3138,13 +3138,17 @@ impl<'p, 's> Checker<'p, 's> {
         // When nothing is being rechecked, no mode is carried, so `is_checked_type_only` tracks it
         // down from this node.
         let outside = self.type_only_node.replace((file, e));
-        let (reported, cuts) = (self.reported.len(), self.interruptions());
-        let is_in_loop = self.begin_flow_loop_check();
-        let ty = if self.is_rechecking() {
-            self.check_expression_ex(file, e, check_mode)
-        } else {
-            self.type_of_expr(file, e)
+        let check = |c: &mut Self| match c.is_rechecking() {
+            true => c.check_expression_ex(file, e, check_mode),
+            false => c.type_of_expr(file, e),
         };
+        if !self.begin_flow_loop_check() {
+            let ty = check(self);
+            self.type_only_node = outside;
+            return ty;
+        }
+        let (reported, cuts) = (self.reported.len(), self.interruptions());
+        let ty = check(self);
         let mode_of_check = match self.is_rechecking() {
             true => check_mode,
             false => self.mode_of_recheck,
@@ -3156,13 +3160,11 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             self.reported.len()
         };
-        if is_in_loop && let Some(check) = self.flow_loop_checks.last_mut() {
+        if let Some(check) = self.flow_loop_checks.last_mut() {
             check.is_walk = true;
         }
         self.check_expression_in_flow_loop_since(file, e, from);
-        if is_in_loop {
-            self.flow_loop_checks.pop();
-        }
+        self.flow_loop_checks.pop();
         self.mode_of_recheck = mode_outside;
         self.type_only_node = outside;
         ty
@@ -3248,11 +3250,48 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_any(ty) {
             return ty;
         }
+        let present = self.non_undefined_type(ty);
+        // `getTypeFromBindingElement` checks the default uncached, and its type is widened. Now it's checked again, so the
+        // type of an object literal in it is newer than the widened one, and `removeSubtypes` removes the newer one.
+        let rest = self.filter(default_ty, |c, member| {
+            let widened = c.get_widened_type(member);
+            widened == member || !c.parts(present).contains(&widened)
+        });
+        // Another default that reads the name has checked this one before the type of the pattern was widened.
+        let default_ty = if rest == default_ty || self.is_read_by_default_in_pattern(file, pat) {
+            default_ty
+        } else {
+            rest
+        };
         // `widenTypeInferredFromInitializer` of the union of both: a default that is one of the
         // existing literals isn't widened.
-        let present = self.non_undefined_type(ty);
         let whole = self.union_reduced(&[present, default_ty]);
         self.widen_type_inferred_from_initializer(file, pat, whole)
+    }
+
+    /// True if a default in the same pattern as the name `pat` reads that name, other than in a function.
+    fn is_read_by_default_in_pattern(&self, file: FileId, pat: PatId) -> bool {
+        fn reads(hir: &File, node: Node, name: Atom) -> bool {
+            hir.for_each_child(node, &mut |child| match hir.data(child) {
+                NodeData::Expr(e) => match hir[e].kind {
+                    ExprKind::Ident(read) => read == name,
+                    ExprKind::Fn(_) => false,
+                    _ => reads(hir, child, name),
+                },
+                _ => reads(hir, child, name),
+            })
+        }
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let PatKind::Ident(name) = hir[pat].kind else {
+            return false;
+        };
+        let mut pattern = pat;
+        while let PatParent::Prop(outer, _) | PatParent::Elem(outer, _) =
+            bound.pat_parent[pattern.idx()]
+        {
+            pattern = outer;
+        }
+        reads(hir, hir.node(pattern), name)
     }
 
     /// `isEmptyArrayLiteralType`
@@ -3386,7 +3425,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
                 if is_uncached {
-                    self.quick_initializers.pop();
+                    self.pop_quick_initializer();
                 }
                 // A destructured value isn't widened, but the elements extracted from it are, once
                 // bound to a name.
@@ -4071,7 +4110,7 @@ impl<'p, 's> Checker<'p, 's> {
         let resolutions = self.resolutions_below(self.stack.len());
         self.quick_initializers.push(resolutions);
         let checked = check(self);
-        self.quick_initializers.pop();
+        self.pop_quick_initializer();
         checked
     }
 
@@ -5273,7 +5312,7 @@ impl<'p, 's> Checker<'p, 's> {
                     ty = self.check_expression_uncached(file, value, check_mode);
                 }
                 if is_resolving {
-                    self.quick_initializers.pop();
+                    self.pop_quick_initializer();
                 }
                 self.regular_in_const_context(file, value, ty)
             };

@@ -329,7 +329,7 @@ pub(crate) fn apply_static_route<'r, T: StaticRouteLike, R: Routes<'r>>(
     path_has_user_head_route: bool,
 ) where
     for<'a> &'a R::Request: Into<uws::AnyRequest<'a>>,
-    for<'a> R::Response<'a>: Into<uws::AnyResponse>,
+    for<'a> R::Response<'a>: Into<uws::AnyResponse<'a>>,
 {
     entry.set_server(server);
 

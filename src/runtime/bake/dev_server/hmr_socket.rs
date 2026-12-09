@@ -3,7 +3,7 @@ use bun_core::strings;
 use bun_core::{Output, feature_flags};
 use bun_uws::AnyWebSocket;
 use bun_uws_sys::router::{Router, Routes as _};
-use bun_uws_sys::web_socket::Event;
+use bun_uws_sys::web_socket::{Event, UserData};
 use bun_uws_sys::{Opcode, SendStatus};
 
 use crate::timer::EventLoopTimerState;
@@ -32,12 +32,12 @@ impl HmrSocket {
         })
     }
 
-    fn on_open(&mut self, dev: &DevServer, ws: AnyWebSocket) {
+    fn on_open(&mut self, dev: &DevServer, ws: &AnyWebSocket) {
         let mut header = [0u8; 1 + DevServer::CONFIGURATION_HASH_KEY_LEN];
         header[0] = MessageId::Version.char();
         header[1..].copy_from_slice(&dev.configuration_hash_key);
         let send_status = ws.send(&header, Opcode::Binary, false, true);
-        self.underlying = Some(ws);
+        self.underlying = Some(ws.us_socket());
 
         if send_status != SendStatus::Dropped {
             // Notify inspector about client connection
@@ -53,7 +53,7 @@ impl HmrSocket {
     fn on_message(
         &mut self,
         dev: &mut DevServer,
-        ws: AnyWebSocket,
+        ws: &AnyWebSocket,
         msg: &[u8],
     ) -> Result<(), InvalidMessage> {
         if msg.is_empty() {
@@ -306,9 +306,10 @@ impl HmrSocket {
 
 impl bun_uws_sys::web_socket::WebSocketHandler for HmrSocket {
     #[inline]
-    unsafe fn on_event(this: *mut Self, ws: AnyWebSocket, event: Event<'_>) {
+    fn on_event(this: UserData<'_, Self>, ws: &AnyWebSocket, event: Event<'_>) {
+        let this = this.into_ptr();
         match event {
-            // SAFETY: `this` is the live user-data pointer (per trait contract). The dev server
+            // SAFETY: `this` is the `Box` allocated by the upgrade handler, live until `Close`. The dev server
             // closes its sockets before it is freed, and the upgrade handler keeps it alive without
             // borrowing it.
             Event::Open => unsafe { (*this).on_open(&*(*this).dev, ws) },
@@ -360,13 +361,17 @@ impl DevServer {
             };
             // `upgrade` ends the HTTP connection, and a stopped server frees `this` with its last one.
             let _pending = PendingRequest::new(server);
-            let upgraded = res.upgrade(
-                dw.cast(),
-                req.header(b"sec-websocket-key").unwrap_or(b""),
-                req.header(b"sec-websocket-protocol").unwrap_or(b""),
-                req.header(b"sec-websocket-extension").unwrap_or(b""),
-                upgrade_ctx,
-            );
+            // SAFETY: `upgrade_ctx` is this route's context, whose handler frees `dw` on `Close` and retains no
+            // `UserData`. `res` is not used afterwards.
+            let upgraded = unsafe {
+                res.upgrade(
+                    dw.cast(),
+                    req.header(b"sec-websocket-key").unwrap_or(b""),
+                    req.header(b"sec-websocket-protocol").unwrap_or(b""),
+                    req.header(b"sec-websocket-extension").unwrap_or(b""),
+                    upgrade_ctx,
+                )
+            };
             if !upgraded {
                 // The connection was already closed, so uWS never stored `dw` and `Close` won't come.
                 // SAFETY: `this` is live (see above).

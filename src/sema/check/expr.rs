@@ -538,6 +538,15 @@ impl<'p, 's> Checker<'p, 's> {
         frame.may_substitute_constraints
     }
 
+    #[inline(never)]
+    fn known_type_of_rechecked_expr(&mut self, file: FileId, e: ExprId) -> Option<TypeId> {
+        if let Some(&known) = self.rechecked_exprs.get(&(file, e)) {
+            return Some(known);
+        }
+        let raw = self.provisional_unassigned_type(Query::Expr(file, e))?;
+        Some(TypeId(raw as u32))
+    }
+
     /// `checkExpressionWorker` for an `e` that isn't missing and whose type isn't cached or may be
     /// rechecked.
     fn type_of_expr_on_cache_miss(
@@ -551,11 +560,8 @@ impl<'p, 's> Checker<'p, 's> {
         // the pattern implies for its initializer. The pattern's names are typed as any during
         // that, so the result isn't valid for other callers.
         let is_memoised = is_rechecked && self.contextual_binding_patterns.is_empty();
-        if is_memoised && let Some(&known) = self.rechecked_exprs.get(&(file, e)) {
+        if is_memoised && let Some(known) = self.known_type_of_rechecked_expr(file, e) {
             return known;
-        }
-        if is_memoised && let Some(raw) = self.provisional_unassigned_type(Query::Expr(file, e)) {
-            return TypeId(raw as u32);
         }
         let mut is_uncached = is_rechecked;
         let mut visible_from = self.resolution_start;
@@ -3267,8 +3273,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// Uses the declared type if there is one. Otherwise tries the getter's type (for a setter),
     /// then `getContextualThisParameterType`, then falls back to `any`.
     pub(super) fn type_of_this_parameter(&mut self, file: FileId, func: FnId) -> TypeId {
-        let f = self.hir(file)[func];
-        let declared = f.this_ty(self.hir(file));
+        let hir = &self.trees_of_any_file(file).hir;
+        let f = &hir[func];
+        let declared = f.this_ty(hir);
         if declared.is_some() {
             return self.declared_type_of_this_parameter(file, f.this_param, declared);
         }
@@ -3338,7 +3345,7 @@ impl<'p, 's> Checker<'p, 's> {
         p: ParamId,
         declared: TypeNodeId,
     ) -> TypeId {
-        let pat = self.hir(file)[p].pat;
+        let pat = self.trees_of_any_file(file).hir[p].pat;
         if let Some((known, _)) = self.p.pat_types.get(&self.task, &(file, pat)) {
             return known;
         }

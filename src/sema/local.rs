@@ -127,20 +127,27 @@ impl MarkedSlots {
     #[inline(never)]
     fn grow(&mut self, count: usize) {
         let len = slots_for::<TaskPlacement>(count, self.marks.len());
-        let mut bigger = MarkedSlots {
-            slots: vec![0; len].into_boxed_slice(),
-            marks: vec![0; len].into_boxed_slice(),
-        };
+        let (mut slots, mut marks) = (vec![0; len], vec![0; len]);
         // If a zeroed page from the operating system is read before it's written, its first write causes a second page
         // fault, which interrupts every other thread. So write to each page first. A slot is only read after it's
         // written.
-        for page in bigger.marks.chunks_mut(4 << 10) {
+        for page in marks.chunks_mut(4 << 10) {
             *std::hint::black_box(&mut page[0]) = 0;
         }
-        for (&packed, _) in (self.slots.iter().zip(&self.marks)).filter(|it| *it.1 != 0) {
-            bigger.put(bigger.free_slot((packed >> 32) as u32), packed);
+        // The compiler knows the length of these two, so it can prove that `at` is in bounds.
+        let (new_slots, new_marks): (&mut [u64], &mut [u8]) =
+            (&mut slots[..len], &mut marks[..len]);
+        for (&packed, &mark) in self.slots.iter().zip(&self.marks) {
+            if mark != 0 {
+                let tag = (packed >> 32) as u32;
+                let at = free_slot::<TaskPlacement>(len, tag, |at| u64::from(new_marks[at]));
+                (new_slots[at], new_marks[at]) = (packed, mark);
+            }
         }
-        *self = bigger;
+        *self = MarkedSlots {
+            slots: slots.into_boxed_slice(),
+            marks: marks.into_boxed_slice(),
+        };
     }
 
     #[inline]

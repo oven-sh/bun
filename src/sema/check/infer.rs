@@ -671,7 +671,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let [(file, func)] = decls[..] else {
                     return None;
                 };
-                match self.bound(file).fns[func.idx()].owner {
+                match self.trees_of_any_file(file).bound.fns[func.idx()].owner {
                     crate::bind::FnOwner::Type(node) => Some((file, node)),
                     _ => None,
                 }
@@ -2092,7 +2092,7 @@ impl<'p, 's> Checker<'p, 's> {
         let declared = self.declared_sig(target);
         let is_method = match self.sig_decl(declared) {
             Some((file, func, _)) => matches!(
-                self.hir(file)[func].kind,
+                self.trees_of_any_file(file).hir[func].kind,
                 FnKind::Method | FnKind::Constructor
             ),
             None => false,

@@ -790,6 +790,10 @@ impl<'s> Program<'s> {
         let mut table = claims.table.lock();
         {
             let mut serial = self.serial_variances.lock();
+            // If another task has measured one of them differently, those that depend on it are different too.
+            let conflicts =
+                |&(sym, own): &(Sym, &[u8])| serial.get(&sym).is_some_and(|it| *it != own);
+            let may_share = may_share && !measured.iter().any(conflicts);
             for &(sym, variances) in measured {
                 match serial.get(&sym) {
                     Some(&first) if first == variances => {}
@@ -974,13 +978,16 @@ impl<'s> Checker<'_, 's> {
         let hidden_since = numbers.hidden_since.lock().get(&file.0).copied();
         let (ranks, began) = (numbers.ranks.lock(), numbers.began.lock());
         let seen = ranks.len().min(view.snapshot_of(file) as usize + 1);
-        let is_found = |commit: u32| {
-            (commit as usize + 1..seen).any(|at| {
-                may_reach(ranks[at]) && hidden_since.is_none_or(|hidden| began[at] <= hidden)
-            })
+        let is_reached = |at: usize| {
+            may_reach(ranks[at]) && hidden_since.is_none_or(|hidden| began[at] <= hidden)
         };
-        let found = noted.iter().filter(|&&(_, commit)| is_found(commit));
-        found.map(|it| it.0).collect()
+        let first = noted.values().map(|&commit| commit as usize + 1).min();
+        let mut later = first.unwrap_or(seen)..seen;
+        let Some(last) = later.rfind(|&at| is_reached(at)) else {
+            return Vec::new();
+        };
+        let found = noted.iter().filter(|it| (*it.1 as usize) < last);
+        found.map(|it| *it.0).collect()
     }
 
     /// True if no task can report another error in a type of `file`, which only `file` and the files that import it can
@@ -1427,8 +1434,9 @@ impl<'s> Checker<'_, 's> {
         }
         if !self.nodes_deferred_in_earlier_files.is_empty() {
             let mut noted = p.nodes_deferred_by_later_files.lock();
-            for (file, e) in self.nodes_deferred_in_earlier_files.drain(..) {
-                noted.entry(file).or_default().push((e, number));
+            for (file, e) in self.nodes_deferred_in_earlier_files.drain() {
+                let first = noted.entry(file).or_default().entry(e).or_insert(number);
+                *first = number.min(*first);
             }
         }
         p.commits.numbers.ranks.lock().push(rank);

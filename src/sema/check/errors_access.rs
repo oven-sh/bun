@@ -767,7 +767,8 @@ impl<'p> Checker<'p, '_> {
         member: MemberId,
         name: Atom,
     ) -> Option<(FileId, u32)> {
-        let (hir, bound) = (self.hir(file), self.bound(file));
+        let trees = self.trees_of_any_file(file);
+        let (hir, bound) = (&trees.hir, &trees.bound);
         let type_params = match bound.member_owner[member.idx()] {
             MemberOwner::Class(c) => hir[c].type_params,
             MemberOwner::Interface(i) => hir[i].type_params,
@@ -1221,6 +1222,10 @@ impl<'p> Checker<'p, '_> {
     ) -> Option<(ClassId, MemberId)> {
         let hir = self.hir(file);
         let &class = self.bound(file).private_class.get(&e)?;
+        const FEW_MEMBERS: usize = 32;
+        if hir[class].members.len() > FEW_MEMBERS {
+            return Some((class, self.private_member(file, class, name)?));
+        }
         let declared = |is_static: bool| {
             hir[class].members.iter().find(|&m| {
                 hir[m].key == PropKey::Private(name)
@@ -1228,6 +1233,26 @@ impl<'p> Checker<'p, '_> {
             })
         };
         Some((class, declared(false).or_else(|| declared(true))?))
+    }
+
+    /// The member of `class` that `this.#name` refers to.
+    fn private_member(&self, file: FileId, class: ClassId, name: Atom) -> Option<MemberId> {
+        let mut known = self.private_members.borrow_mut();
+        if known.0 != Some((file, class)) {
+            let hir = self.hir(file);
+            known.0 = Some((file, class));
+            known.1.clear();
+            for is_static in [true, false] {
+                for m in hir[class].members.iter().rev() {
+                    if let PropKey::Private(name) = hir[m].key
+                        && hir[m].flags.contains(Flags::STATIC) == is_static
+                    {
+                        known.1.insert(name, m);
+                    }
+                }
+            }
+        }
+        known.1.get(&name).copied()
     }
 
     /// The class that declares the first property of `ty` whose private name has the same source text as `name`.

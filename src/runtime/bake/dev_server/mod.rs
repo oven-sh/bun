@@ -233,7 +233,7 @@ pub(crate) use serialized_failure::SerializedFailure;
 pub(crate) struct HmrSocket {
     /// Null once `Drop for DevServer` has released this socket, which it then closes.
     pub(crate) dev: *mut DevServer,
-    pub(crate) underlying: Option<bun_uws::AnyWebSocket>,
+    pub(crate) underlying: Option<*mut bun_uws::us_socket_t>,
     pub(crate) subscriptions: crate::bake::dev_server::HmrTopicBits,
     /// By telling DevServer the active route, this enables receiving detailed
     /// `hot_update` events for when the route is updated.

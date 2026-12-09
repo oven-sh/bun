@@ -132,7 +132,7 @@ impl<S: Storage> BoundIn<S> {
         let stores = &references.stores[..];
         let first_store = stores.partition_point(|store| store.symbol < symbol);
         let mut own_declarations = self.symbol(symbol).decls.iter();
-        own_declarations.any(|declaration| matches!(declaration, Decl::Var(_)))
+        own_declarations.any(|declaration| matches!(declaration, Decl::Var(_) | Decl::Require(_)))
             || flags.intersects(other_ways)
             || has_bit(&references.eval_visible_symbols, symbol.idx())
             || (stores.get(first_store)).is_some_and(|store| store.symbol == symbol)
@@ -548,6 +548,15 @@ impl Bound<'_> {
 
     pub fn initialized_binding(&self, name: PatId) -> Binding {
         self.binding_under_goal(self.initialized_pattern_binding(name))
+    }
+
+    /// The variable that the declaration of `name` stores into, unless the object of a `with` may take the value.
+    pub fn static_initialized_symbol(&self, name: PatId) -> Option<SymbolId> {
+        let Binding::Symbol(symbol) = self.initialized_binding(name) else {
+            return None;
+        };
+        let is_static = self.dynamic_lookup_scope(NodeData::Pat(name)).is_none();
+        is_static.then_some(symbol)
     }
 
     /// The binding of a name that no object of a `with` and no variable of a direct eval may hide.

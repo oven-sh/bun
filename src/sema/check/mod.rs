@@ -310,17 +310,18 @@ pub struct Program<'s> {
     /// file doesn't see what other tasks have marked, so `finish_file` retracts what that task reported.
     /// Being a union, it doesn't depend on task order. Tasks write to this set directly.
     properties_referenced_before: Guarded<crate::util::FxHashSet<Sym>>,
-    /// The unresolved identifiers, and the errors in JSDoc types that `checkSourceFile` doesn't reach, that the check of an
-    /// earlier file than theirs got to first, by file and position: that file's rank, and true if the error was discarded.
+    /// Each misplaced `export =` of a name that isn't found, and each error in a JSDoc type that `checkSourceFile` doesn't
+    /// reach, that the check of an earlier file than theirs got to first, by file and position: that file's rank, and true
+    /// if the error was discarded.
     errors_met_by_earlier_files: Guarded<FxHashMap<(FileId, u32), (u32, bool)>>,
     /// The files whose `GetDeclarationDiagnostics` wait until every file is checked. See `Checker::leave_declaration`.
     declarations_left: Guarded<Vec<FileId>>,
     /// The unions that the check of a file has awaited and that have a member which can't be awaited: the rank of the first
     /// such file. See `Checker::was_union_awaited`.
     unions_awaited: Guarded<FxHashMap<TypeId, u32>>,
-    /// The nodes that the checks of later files than theirs have deferred, with the commit's number. See
+    /// The nodes that the checks of later files than theirs have deferred, with the number of the first commit that did. See
     /// `Checker::nodes_of_later_visits_found_earlier`.
-    nodes_deferred_by_later_files: Guarded<FxHashMap<FileId, Vec<(ExprId, u32)>>>,
+    nodes_deferred_by_later_files: Guarded<FxHashMap<FileId, FxHashMap<ExprId, u32>>>,
     /// The imports that the check of an earlier file than theirs marked as referenced when it printed a type
     /// (`Checker::imports_referenced_in_later_files`). `finish_file` retracts what the check of their file reported.
     imports_referenced_before: Guarded<crate::util::FxHashSet<Sym>>,
@@ -986,6 +987,7 @@ impl<'s> Program<'s> {
             resolution_start: 0,
             eager: Vec::new(),
             adopting_type_params: Vec::new(),
+            private_members: Default::default(),
             early_parameters: Vec::new(),
             cut_parameters: 0,
             loop_values: Vec::new(),
@@ -1158,6 +1160,9 @@ impl<'s> Program<'s> {
             has_uncommitted_measurement_cycle: false,
             variances_awaiting_commit: Default::default(),
             in_progress_variance_reads: 0,
+            assumed_comparisons: Vec::new(),
+            decisive_symbols: Vec::new(),
+            has_other_assumptions: false,
             measurements_crossed: 0,
             undecided_variances: Vec::new(),
             variances_measured: Vec::new(),
@@ -1318,12 +1323,10 @@ impl<'s> Program<'s> {
             deferred_nodes: Default::default(),
             deferred_type_parameters: Vec::new(),
             unresolved_identifiers: Vec::new(),
-            unknown_symbols: Default::default(),
-            functions_marked_in_messages: Default::default(),
             aliases_looked_up: Default::default(),
             withheld_until_the_file_ends: Vec::new(),
             files_with_errors: Default::default(),
-            nodes_deferred_in_earlier_files: Vec::new(),
+            nodes_deferred_in_earlier_files: Default::default(),
             errors_met_in_later_files: Default::default(),
             unions_awaited: Default::default(),
             unions_with_lost_members: 0,
@@ -1737,6 +1740,7 @@ pub(super) enum CurrentNode {
 mod marks {
     use super::QueryFrame;
     use super::task::RangesInProgress;
+    use crate::util::SharedSort;
     use smallvec::SmallVec;
     use std::ops::Range;
 
@@ -1756,8 +1760,15 @@ mod marks {
     pub(super) struct FullyMarked {
         with_both_marks: RangesInProgress,
         tainted_by_incomplete_flow: RangesInProgress,
+        /// The frames in `tainted_by_incomplete_flow` that aren't marked, in ascending order: their positions and serial
+        /// numbers.
+        left_out: Vec<(usize, u64)>,
+        /// The same for those that are no longer left out. The next call that marks frames from there or below marks them.
+        to_mark: Vec<(usize, u64)>,
         /// No frame below this position is tainted.
         lowest_tainted: usize,
+        /// No frame below this position has `incomplete_flow`.
+        lowest_incomplete_flow: usize,
     }
 
     impl Marks {
@@ -1795,6 +1806,8 @@ mod marks {
             self.tainted = false;
             fully_marked.with_both_marks.clear();
             fully_marked.tainted_by_incomplete_flow.clear();
+            fully_marked.left_out.clear();
+            fully_marked.to_mark.clear();
         }
 
         pub(super) fn set_drops_reported(&mut self, drops: bool, fully_marked: &mut FullyMarked) {
@@ -1818,20 +1831,82 @@ mod marks {
             self.lowest_tainted = self.lowest_tainted.min(from);
         }
 
+        /// Marks every frame from `from` up that isn't known to be marked, except those that `is_left_out` is true of. Call
+        /// `end_leaving_out_from` when it's no longer true of one of them.
         pub(super) fn taint_by_incomplete_flow_from(
             &mut self,
             frames: &mut [QueryFrame],
             from: usize,
+            is_left_out: impl Fn(usize) -> bool,
         ) {
+            let taint = |frame: &mut QueryFrame| {
+                frame.marks.tainted = true;
+                frame.incomplete_flow = true;
+            };
+            while let Some(&(at, serial)) = self.left_out.last() {
+                if let Some(frame) = frames.get_mut(at)
+                    && frame.serial == serial
+                {
+                    if at < from || is_left_out(at) {
+                        break;
+                    }
+                    taint(frame);
+                }
+                self.left_out.pop();
+            }
+            while let Some(&(at, serial)) = self.to_mark.last() {
+                if let Some(frame) = frames.get_mut(at)
+                    && frame.serial == serial
+                {
+                    if at < from {
+                        break;
+                    }
+                    if is_left_out(at) {
+                        let behind = self.left_out.partition_point(|it| it.0 < at);
+                        self.left_out.insert(behind, (at, serial));
+                    } else {
+                        taint(frame);
+                    }
+                }
+                self.to_mark.pop();
+            }
             let mut unmarked: SmallVec<[Range<usize>; 2]> = SmallVec::new();
             (self.tainted_by_incomplete_flow).add_from(frames, from, |new| unmarked.push(new));
-            for new in unmarked {
-                for frame in &mut frames[new] {
-                    frame.marks.tainted = true;
-                    frame.incomplete_flow = true;
+            let highest = self.left_out.last().copied();
+            let known = self.left_out.len();
+            for at in unmarked.into_iter().rev().flatten() {
+                if is_left_out(at) {
+                    self.left_out.push((at, frames[at].serial));
+                } else {
+                    taint(&mut frames[at]);
                 }
             }
+            if (self.left_out.get(known)).is_some_and(|&lowest| Some(lowest) < highest) {
+                self.left_out.shared_sort_unstable();
+            }
             self.lowest_tainted = self.lowest_tainted.min(from);
+            self.lowest_incomplete_flow = self.lowest_incomplete_flow.min(from);
+        }
+
+        /// True if a frame from `from` up may be left out.
+        #[inline]
+        pub(super) fn may_leave_out_from(&self, from: usize) -> bool {
+            self.left_out.last().is_some_and(|last| last.0 >= from)
+        }
+
+        /// Call when no frame from `from` up is left out any longer.
+        pub(super) fn end_leaving_out_from(&mut self, frames: &[QueryFrame], from: usize) {
+            let is_on_stack = |&(at, serial): &(usize, u64)| {
+                (frames.get(at)).is_some_and(|frame: &QueryFrame| frame.serial == serial)
+            };
+            while self.to_mark.last().is_some_and(|last| !is_on_stack(last)) {
+                self.to_mark.pop();
+            }
+            let first = self.left_out.partition_point(|it| it.0 < from);
+            for left_out in self.left_out.drain(first..).filter(is_on_stack) {
+                let behind = self.to_mark.partition_point(|it| it.0 < left_out.0);
+                self.to_mark.insert(behind, left_out);
+            }
         }
 
         pub(super) fn taint(&mut self, frames: &mut [QueryFrame], at: usize) {
@@ -1848,6 +1923,23 @@ mod marks {
                 |at| self.lowest_tainted + at,
             );
             tainted.map(|_| self.lowest_tainted)
+        }
+
+        /// Returns the position of the outermost frame that has `incomplete_flow`. A frame that's pushed with it is above
+        /// another one.
+        pub(super) fn outermost_with_incomplete_flow(
+            &mut self,
+            frames: &[QueryFrame],
+        ) -> Option<usize> {
+            let above = frames
+                .get(self.lowest_incomplete_flow..)
+                .unwrap_or_default();
+            let found = above.iter().position(|frame| frame.incomplete_flow);
+            self.lowest_incomplete_flow = found.map_or_else(
+                || self.lowest_incomplete_flow.max(frames.len()),
+                |at| self.lowest_incomplete_flow + at,
+            );
+            found.map(|_| self.lowest_incomplete_flow)
         }
     }
 }
@@ -2374,18 +2466,13 @@ pub struct Checker<'p, 's> {
     /// `iterationTypesCache`, keyed by the type and `IterationUse::cache_flags`. The flag is true
     /// if tsgo has the entry too (`iterable_types`).
     iteration_types_cache: FxHashMap<(TypeId, u8), (symbols::Iter3, bool)>,
-    /// `links.resolvedSymbol == c.unknownSymbol` for identifiers in the file being checked, meaning
-    /// the `onFailedToResolveSymbol` error has been created. `true` if it was also discarded.
-    unknown_symbols: FxHashMap<ExprId, bool>,
-    /// The functions in the file being checked that `isPastLastAssignment` was called for while a type was printed.
-    functions_marked_in_messages: crate::util::FxHashSet<crate::node::Node>,
     /// The aliases in the file being checked that were resolved by the lookup of a name that isn't a
     /// reference. `true` if `addDiagnostic` discarded the errors.
     aliases_looked_up: FxHashMap<Sym, bool>,
     /// The files in which this task has found an error since its last commit. See `View::hides`.
     files_with_errors: crate::util::FxHashSet<FileId>,
     /// What the task adds to `Program::nodes_deferred_by_later_files` when it commits.
-    nodes_deferred_in_earlier_files: Vec<(FileId, ExprId)>,
+    nodes_deferred_in_earlier_files: crate::util::FxHashSet<(FileId, ExprId)>,
     /// What the task adds to `Program::errors_met_by_earlier_files` when it commits.
     errors_met_in_later_files: FxHashMap<(FileId, u32), (u32, bool)>,
     /// What the task adds to `Program::unions_awaited` when it commits.
@@ -2544,6 +2631,13 @@ pub struct Checker<'p, 's> {
     size_refusals_in_queries: u64,
     /// Counts requests for the variances of a symbol that is still being measured.
     in_progress_variance_reads: u64,
+    /// The comparisons that the outermost measurement assumed to hold, because it was measuring the variances that decide
+    /// them.
+    assumed_comparisons: Vec<(TypeId, TypeId)>,
+    /// The symbols whose variances did more in that measurement than to let a comparison hold.
+    decisive_symbols: Vec<Sym>,
+    /// True if that measurement assumed anything else.
+    has_other_assumptions: bool,
     /// Counts what makes the measurement of one symbol depend on that of another that's still in progress: reads of its
     /// variances, and comparisons of its marker types.
     measurements_crossed: u64,
@@ -2804,6 +2898,8 @@ pub struct Checker<'p, 's> {
     /// there, or not yet. A cycle through such a point may be an artifact of this resolver, so the
     /// result is unresolved rather than an error.
     eager: Vec<usize>,
+    /// The members with a private name of the large class that was asked about last.
+    private_members: std::cell::RefCell<(Option<(FileId, ClassId)>, FxHashMap<Atom, MemberId>)>,
     /// The functions that `adopted_type_params_of` is looking up.
     adopting_type_params: Vec<(FileId, FnId)>,
     /// The entries of `eager` that represent the type of a parameter, read before TypeScript requests it.
@@ -3354,8 +3450,14 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     fn look_up_trees(&self, file: FileId) -> &'s ModuleTrees<'s> {
+        self.trees_of_any_file(file)
+    }
+
+    /// FOR SPEED: `module_trees` where `file` is rarely the visited one.
+    #[inline(always)]
+    fn trees_of_any_file(&self, file: FileId) -> &'s ModuleTrees<'s> {
         self.modules[file.idx()].trees()
     }
 
@@ -5715,7 +5817,12 @@ impl<'p, 's> Checker<'p, 's> {
         while next != 0 {
             let at = next as usize - 1;
             next = self.frames[at].next_of_class;
-            self.frames[at].is_stored_by_nested_visit |= self.stack[at] == q;
+            if self.stack[at] == q {
+                self.frames[at].is_stored_by_nested_visit = true;
+                // To print the message of an error in this frame, the expression was checked again.
+                self.frames[at].keeps_reported |=
+                    (self.printing_floors.last()).is_some_and(|&floor| at < floor);
+            }
         }
     }
 
@@ -6759,7 +6866,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let scope = if flow {
             let innermost_loop = self.flow_loops.last().map(|in_progress| in_progress.5);
-            let outermost = self.frames.iter().position(|frame| frame.incomplete_flow);
+            let outermost = (self.fully_marked).outermost_with_incomplete_flow(&self.frames);
             (outermost.zip(innermost_loop))
                 .map(|(outermost, innermost_loop)| outermost.max(innermost_loop))
         } else {
@@ -6983,7 +7090,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// True if `mark_cycle_from` rejects a cycle whose head is `stack[from - 1]` because of `eager`.
     fn is_behind_barrier(&self, from: usize) -> bool {
         // Every entry of `loop_values` is an entry of `eager` too.
-        let above = |barriers: &[usize]| barriers.iter().filter(|&&at| at >= from).count();
+        let above = |barriers: &[usize]| barriers.len() - barriers.partition_point(|&at| at < from);
         above(&self.eager) > above(&self.loop_values)
     }
 
@@ -7222,26 +7329,12 @@ impl<'p, 's> Checker<'p, 's> {
         // `getTypeOfVariableOrParameterOrProperty` stores what `getQuickTypeOfExpression` returns,
         // which checks the callee with the loops visible, and the type of a `...rest`. Nothing stores
         // the type of a pattern around a binding element, which is recomputed for the next element.
-        if self.quick_initializers.is_empty() {
-            (self.fully_marked).taint_by_incomplete_flow_from(&mut self.frames, depth);
-        } else {
-            // Those that aren't empty are in the order of their starts.
-            let mut next = 0;
-            let mut quick_to = 0;
-            for at in depth..self.frames.len() {
-                while let Some(&(from, to)) = self.quick_initializers.get(next)
-                    && (from <= at || from >= to)
-                {
-                    quick_to = quick_to.max(if from < to { to } else { 0 });
-                    next += 1;
-                }
-                if at < quick_to && self.is_resolution(self.stack[at]) {
-                    continue;
-                }
-                self.fully_marked.taint(&mut self.frames, at);
-                self.frames[at].incomplete_flow = true;
-            }
-        }
+        let mut frames = std::mem::take(&mut self.frames);
+        let mut fully_marked = std::mem::take(&mut self.fully_marked);
+        fully_marked.taint_by_incomplete_flow_from(&mut frames, depth, |at| {
+            self.is_in_quick_initializer(at) && self.is_resolution(self.stack[at])
+        });
+        (self.frames, self.fully_marked) = (frames, fully_marked);
         self.taints += 1;
         self.incomplete_flow_taints += 1;
         self.note_cycle();

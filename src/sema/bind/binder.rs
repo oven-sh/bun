@@ -1,6 +1,7 @@
 use super::*;
 use crate::atom::known;
 use crate::util::number_repeated;
+use bun_sort::SortByNumber;
 
 mod runtime_hooks;
 
@@ -2017,7 +2018,7 @@ impl<'f, 's> Binder<'f, 's> {
             self.b.expando_declarations.push(e);
         }
         self.expando_assignments = assignments;
-        self.b.expando_declarations.sort_unstable();
+        self.b.expando_declarations.sort_numbers();
     }
 
     fn list_nested_names(&mut self) {
@@ -2378,17 +2379,17 @@ impl<'f, 's> Binder<'f, 's> {
             }
         }
         self.assigned = assigned;
-        self.b.assignments.sort_unstable_by_key(|a| (a.0.0, a.1.0));
-        self.b.type_query_operands.sort_unstable();
+        self.b.assignments.sort_numbers();
+        self.b.type_query_operands.sort_numbers();
         // A pattern with a default is gone through for its own assignment and for the pattern around it.
-        self.b.assignment_patterns.sort_unstable();
+        self.b.assignment_patterns.sort_numbers();
         self.b.assignment_patterns.dedup();
         self.b.lists_assignment_patterns = true;
-        self.b.unchecked_exprs.sort_unstable();
-        self.b.unchecked_types.sort_unstable();
-        self.b.free_idents.sort_unstable_by_key(|f| f.0);
-        self.b.alias_idents.sort_unstable_by_key(|a| a.0);
-        self.b.arguments_objects.sort_unstable();
+        self.b.unchecked_exprs.sort_numbers();
+        self.b.unchecked_types.sort_numbers();
+        self.b.free_idents.sort_by_number(|f| f.0);
+        self.b.alias_idents.sort_by_number(|a| a.0);
+        self.b.arguments_objects.sort_numbers();
         // `checkUnmatchedJSDocParameters`: a function that refers to `arguments` is checked less
         // strictly.
         let f = self.f;
@@ -2428,7 +2429,7 @@ impl<'f, 's> Binder<'f, 's> {
             // A symbol is only ever inserted under its own name, so the keys are distinct, and the result doesn't depend
             // on the order in which a hash map yields its entries.
             if !is_sorted {
-                self.b.entries[start..].sort_unstable_by_key(|e| e.1);
+                self.b.entries[start..].sort_short_by_number(|e| e.1);
             }
             debug_assert!(self.b.entries[start..].is_sorted_by(|a, b| a.1 < b.1));
             let len = table.len();
@@ -2466,7 +2467,7 @@ impl<'f, 's> Binder<'f, 's> {
         let uses = self.f.specifier_uses.iter();
         let dynamic = uses.filter(|u| u.kind.is_dynamic() && u.spec.is_some());
         let mut dynamic: Vec<(u32, Atom)> = dynamic.map(|u| (u.pos, u.spec)).collect();
-        dynamic.sort_by_key(|dynamic| dynamic.0);
+        dynamic.sort_by_number(|dynamic| dynamic.0);
         let dynamic = dynamic.iter().map(|dynamic| dynamic.1);
         self.b.specifiers.extend(dynamic);
         let mut seen =

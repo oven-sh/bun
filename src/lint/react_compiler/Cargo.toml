@@ -7,6 +7,7 @@ edition.workspace = true
 path = "lib.rs"
 
 [dependencies]
+bun_sort.workspace = true
 bun_lint.workspace = true
 bun_react_compiler = { path = "../../react_compiler" }
 bun_alloc.workspace = true

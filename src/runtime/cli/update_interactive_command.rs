@@ -1333,7 +1333,7 @@ impl UpdateInteractiveCommand {
 type DryRunRow = (Box<[u8]>, Box<[u8]>, Box<[u8]>);
 
 fn print_dry_run_rows(rows: &mut Vec<DryRunRow>, start_time: i128) {
-    index_sort::sort_vec_unstable_by(rows, |a, b| a.cmp(b));
+    index_sort::sort_slice_unstable_by(rows, |a, b| a.cmp(b));
     rows.dedup();
     let (glyph, arrow) = if Output::enable_ansi_colors_stdout() {
         ("↑", "→")

@@ -33,7 +33,13 @@ import {
   type RetryPolicy,
 } from "../../scripts/build/download.ts";
 import { BuildError, describeError } from "../../scripts/build/error.ts";
-import { ensureWindowsSysroot, XWIN_VERSION } from "../../scripts/build/winsysroot.ts";
+import {
+  ensureWindowsSysroot,
+  UCRT_SERVICING_SHA256,
+  UCRT_SERVICING_VERSION,
+  ucrtServicingLibDir,
+  XWIN_VERSION,
+} from "../../scripts/build/winsysroot.ts";
 
 const BODY = "tarball bytes";
 
@@ -631,6 +637,33 @@ test("an xwin archive whose sha256 is not the pinned one is not unpacked", async
   expect(stderr).toContain(`expected ${pins.windowsSysroot.xwinSha256.x64}`);
   expect(readdirSync(cfg.cacheDir)).toEqual([]);
   expect(exitCode).not.toBe(0);
+});
+
+test.each([
+  ["x64", "x64"],
+  ["aarch64", "arm64"],
+] as const)("a UCRT package for %s whose sha256 is not the pinned one is not unpacked", async (arch, msArch) => {
+  using dir = tempDir("build-ucrt-sha256", {
+    "sysroot/Windows Kits/10/Include/um.h": "",
+    [`sysroot/Windows Kits/10/Lib/10/um/${msArch}/kernel32.Lib`]: "",
+    "sysroot/VC/Tools/MSVC/14/include/vcruntime.h": "",
+    [`cache/ucrt-servicing-${UCRT_SERVICING_VERSION}/${msArch}/libucrt.lib`]: "unpacked unchecked",
+    [`cache/ucrt-servicing-${UCRT_SERVICING_VERSION}/${msArch}/ucrt.lib`]: "unpacked unchecked",
+  });
+  const cfg = { ...windowsCrossConfig(String(dir), { os: "linux", arch: "x64" }), arch } as Config;
+  const fetched = spyOn(globalThis, "fetch").mockResolvedValue(new Response(BODY));
+  try {
+    const { result } = await withLogCaptured(() => rejection(ensureWindowsSysroot(cfg)));
+    const pkg = `microsoft.windows.sdk.cpp.${msArch}`;
+    expect((result as Error).message).toBe(
+      `https://api.nuget.org/v3-flatcontainer/${pkg}/${UCRT_SERVICING_VERSION}/${pkg}.${UCRT_SERVICING_VERSION}.nupkg: ` +
+        `sha256 is ${sha256Of(BODY)}, expected ${UCRT_SERVICING_SHA256[arch]}`,
+    );
+    expect(existsSync(ucrtServicingLibDir(cfg)!)).toBe(false);
+    expect(readdirSync(`${ucrtServicingLibDir(cfg)}-staging`)).toEqual([]);
+  } finally {
+    fetched.mockRestore();
+  }
 });
 
 test("a host xwin has no release for is told so", async () => {

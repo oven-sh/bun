@@ -1311,32 +1311,29 @@ const MIN_ROOTS_TO_SPARE_TREES: usize = 2000;
 /// from the processor's caches.
 const BYTES_PARSED_TOGETHER: usize = 1 << 20;
 
-/// A thread calls this after each file it has checked. `files_left` is the number of files no thread has finished.
+/// A thread calls this after each file it has checked. No thread has finished `files_left` of the `files`.
 ///
 /// What a thread frees after a file lies between blocks that stay until the end of the check, so the pages stay
-/// resident, and no other thread can use them. On 157 MB of TypeScript that's 22 MB for each thread. Memory use is
-/// highest when the last files are checked, so the thread gives that memory back each time the number of files left
-/// has fallen by an eighth: under a hundred times in a check of 30,000 files, and most often near the end. At each
-/// halving it left 250 MB more at the peak of a program of 45,000 modules on 16 threads, and took the same time. More
-/// often than this gains nothing and takes longer.
-fn give_back_free_memory(files_left: usize) {
+/// resident, and no other thread can use them. On 157 MB of TypeScript that's 22 MB for each thread. Giving it back
+/// takes a system call for each gap, and each call interrupts every running thread to flush its TLB.
+fn give_back_free_memory(files_left: usize, files: usize) {
     thread_local! {
-        /// `files_left` when the thread last gave memory back, or at its first file.
+        /// `files_left` after the thread's previous file.
         static LEFT_BEFORE: Cell<usize> = const { Cell::new(0) };
     }
-    let before = LEFT_BEFORE.get();
-    let is_due = has_fallen_by_an_eighth(before, files_left);
-    // With more files left than before, this is the thread's first file of another check.
-    if is_due || files_left > before {
-        LEFT_BEFORE.set(files_left);
-    }
-    if is_due {
+    if is_time_to_give_back(LEFT_BEFORE.replace(files_left), files_left, files) {
         bun_sema::session::give_back_free_memory();
     }
 }
 
-fn has_fallen_by_an_eighth(before: usize, files_left: usize) -> bool {
-    files_left < before && files_left <= before - before / 8
+/// After each quarter of the files, and after each eighth of the last quarter, when memory use is highest.
+fn is_time_to_give_back(before: usize, files_left: usize, files: usize) -> bool {
+    let stage = |left: usize| match left * 32 / files {
+        part @ ..8 => part,
+        part => part / 8 * 8,
+    };
+    // Otherwise `before` is from another check.
+    before < files && stage(files_left) < stage(before)
 }
 
 /// How many files a task checks. See `PlanOptions::task_size`.
@@ -6488,7 +6485,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         program.files.note_commit(file);
                     }
                 }
-                give_back_free_memory(to_check.len().saturating_sub(done));
+                give_back_free_memory(to_check.len().saturating_sub(done), to_check.len());
                 if request.stops_like_tsc && checked.has_syntax_errors() && expected == wanted {
                     late_syntax_errors.lock().push(file);
                     has_stopped.store(true, Ordering::Relaxed);

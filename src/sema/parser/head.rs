@@ -32,8 +32,8 @@ fn is_end_of_word(text: &[u8], end: usize, word: &[u8]) -> bool {
 
 /// True if the first token of `rest` may begin with a byte that `is_wanted`.
 fn may_begin_with(rest: &[u8], is_wanted: fn(u8) -> bool) -> bool {
-    let first = rest.iter().find(|&&byte| byte != b' ');
-    first.is_some_and(|&byte| !byte.is_ascii_graphic() || byte == b'/' || is_wanted(byte))
+    let first = strings::index_of_not_char(rest, b' ').map(|at| rest[at as usize]);
+    first.is_some_and(|byte| !byte.is_ascii_graphic() || byte == b'/' || is_wanted(byte))
 }
 
 /// `rest` follows an `export`.

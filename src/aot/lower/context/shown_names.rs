@@ -3,8 +3,11 @@ use std::iter::successors;
 use std::mem::take;
 
 use bun_sema::atom::{Atom, known};
-use bun_sema::bind::{Binding, Bound, Decl, Parent, PrivateNameId, ScopeId, ScopeKind, SymbolId};
-use bun_sema::hir::{ExprId, File, PropKey, PropKind};
+use bun_sema::bind::{
+    Binding, Bound, Decl, FunctionFlags, Parent, PrivateNameId, ScopeId, ScopeKind, SymbolId,
+};
+use bun_sema::fold::{TreeNode, push_children};
+use bun_sema::hir::{ExprId, ExprKind, File, PropKey, PropKind};
 use bun_sema::program::FileId;
 use bun_sema::program::Sym;
 use rustc_hash::FxHashMap;
@@ -190,25 +193,54 @@ impl FileLowering<'_, '_, '_, '_> {
         }
     }
 
+    /// `value` is a function or a class that reads the name that it is written with.
+    fn reads_own_name(&self, value: ExprId, own_name: SymbolId) -> bool {
+        let (hir, bound) = (self.hir, self.bound);
+        let class = match hir[value].kind {
+            ExprKind::Fn(function) => {
+                let flags = bound.function_flags(function);
+                return flags.contains(FunctionFlags::MENTIONS_OWN_NAME);
+            }
+            ExprKind::Class(class) => class,
+            _ => return false,
+        };
+        let mut pending = vec![TreeNode::Class(class)];
+        while let Some(node) = pending.pop() {
+            if let TreeNode::Expr(expression) = node
+                && matches!(hir[expression].kind, ExprKind::Ident(_))
+                && bound.binding(expression) == Binding::Symbol(own_name)
+            {
+                return true;
+            }
+            push_children(hir, node, &mut pending);
+        }
+        false
+    }
+
     /// The key that a function or a class, written as `value`, shows instead of its own name. The minifier of a build without
-    /// AOT leaves that name out.
+    /// AOT leaves out a name that nothing reads.
     pub(in crate::lower) fn find_key_shown_as_name(
         &self,
         value: ExprId,
         own_name: Binding,
     ) -> Option<Atom> {
-        if self.shown_names.short_function_names.is_none() || self.inputs.options.obfuscates {
+        let options = &self.inputs.options;
+        let minifies_syntax =
+            options.removable.is_told_to_minify_syntax && !options.removable.has_no_bundle;
+        let shows_keys = minifies_syntax && !options.obfuscates;
+        if !shows_keys || self.shown_names.short_function_names.is_none() {
             return None;
         }
-        self.find_shortened_symbol(own_name)?;
+        let own_name = self.find_shortened_symbol(own_name)?;
         let Parent::Prop(property) = self.bound.parent_of_expr(value) else {
             return None;
         };
         let property = &self.hir[property];
-        match (property.kind, property.key) {
-            (PropKind::Init, PropKey::Name(key)) if key != known::__proto__ => Some(key),
-            _ => None,
-        }
+        let key = match (property.kind, property.key) {
+            (PropKind::Init, PropKey::Name(key)) if key != known::__proto__ => key,
+            _ => return None,
+        };
+        (!self.reads_own_name(value, own_name)).then_some(key)
     }
 
     pub(crate) fn short_function_name(&mut self, binding: Binding) -> Option<StringId> {

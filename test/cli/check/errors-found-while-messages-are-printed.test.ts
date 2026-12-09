@@ -59,6 +59,18 @@ function round(digits) {}
 `,
     ["2,7 TS7023", "2,24 TS7006", "3,15 TS2339", "3,23 TS2363", "5,1 TS7053", "6,16 TS7006"],
   ],
+  [
+    "a rest parameter that a call in JavaScript has no argument for",
+    "main.js",
+    `var shape = {};
+shape.area = function (unit) {
+  return this.width + round();
+};
+shape[Symbol.for("area")] = function () {};
+function round(...digits) {}
+`,
+    ["2,7 TS7023", "2,24 TS7006", "3,15 TS2339", "5,1 TS7053"],
+  ],
 ] as [string, string, string, string[]][])("%s", async (_, name, source, expected) => {
   using dir = tempDir("check-errors-found-while-printing", {
     "tsconfig.json": JSON.stringify({

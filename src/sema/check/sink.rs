@@ -759,7 +759,7 @@ impl Checker<'_, '_> {
     }
 
     /// True if the innermost query is for the type of an optional parameter that the call below it has no argument for.
-    /// TypeScript doesn't call `getTypeAtPosition` for it then.
+    /// TypeScript doesn't call `getTypeAtPosition` for it then, unless it's a rest parameter.
     fn is_parameter_without_argument(&self) -> bool {
         let [.., Query::Call(caller, call), Query::Pat(file, pat)] = self.stack[..] else {
             return false;
@@ -775,6 +775,7 @@ impl Checker<'_, '_> {
         let index = p.0 - hir[bound.param_fn[p.idx()]].params.start;
         let is_spread = |e: ExprId| matches!(self.hir(caller)[e].kind, ExprKind::Spread(_));
         (hir.is_js || hir[p].flags.contains(Flags::OPTIONAL))
+            && !hir[p].flags.contains(Flags::REST)
             && index as usize >= arguments.len()
             && !self.hir(caller).ids(arguments).any(is_spread)
     }

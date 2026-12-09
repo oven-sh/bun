@@ -388,12 +388,12 @@ function normalizeServerTls(tls) {
 
 // uWS parses the connections it accepts. Every other Duplex gets Node's connection listener.
 function connectionListener(this: Server, socket) {
-  // A socket that 'connect' or 'upgrade' got is a connection like any other when it's emitted again.
-  if (staysWithNativeParser(socket)) return;
   if (socket[kAcceptedTLS] === this) {
     socket[kAcceptedTLS] = null;
     return;
   }
+  // A socket that 'connect' or 'upgrade' got is a connection like any other when it's emitted again.
+  if (staysWithNativeParser(socket)) return;
   const tlsServer = this[tlsSymbol];
   // Its 'connection' listener wraps the socket in a TLSSocket, which comes back as 'secureConnection'.
   if (!tlsServer) return connectionListenerInternal(this, socket);
@@ -1278,6 +1278,7 @@ Server.prototype[kRealListen] = function (
             // is false; the next response-finish refreshes it in place.
             socket.timeout = 0;
           }
+          socket._parent?._unrefTimer();
         } else {
           // Request bytes are socket activity for the inactivity timeout.
           socket._unrefTimer();

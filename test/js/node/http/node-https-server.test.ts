@@ -2199,3 +2199,49 @@ describe("https.Server reads its TLS options the way Node does", () => {
     }
   });
 });
+
+test("a request on a kept-alive connection refreshes the timeout of the 'connection' socket", async () => {
+  let refreshed = 0;
+  const server = https.createServer(validCert, (request, response) => response.end(String(refreshed)));
+  server.on("connection", socket => {
+    const { _unrefTimer } = socket;
+    socket._unrefTimer = function () {
+      refreshed++;
+      return _unrefTimer.call(this);
+    };
+  });
+  const port = await listen(server);
+  const agent = new https.Agent({ keepAlive: true, maxSockets: 1, rejectUnauthorized: false });
+  try {
+    let body = "";
+    for (let i = 0; i < 2; i++) {
+      refreshed = 0;
+      const [response] = await once(https.get({ port, host: "127.0.0.1", agent }), "response");
+      body = Buffer.concat(await response.toArray()).toString();
+    }
+    expect(body).toBe("1");
+  } finally {
+    agent.destroy();
+    server.close();
+  }
+});
+
+test("a socket that 'connect' got can be emitted as 'connection' on its own server", async () => {
+  const server = https.createServer(validCert, (request, response) => response.end("inner"));
+  server.on("connect", (request, socket) => {
+    socket.write("HTTP/1.1 200 OK\r\n\r\n");
+    server.emit("connection", socket);
+  });
+  const port = await listen(server);
+  const outer = tls.connect({ port, host: "127.0.0.1", rejectUnauthorized: false });
+  try {
+    outer.write("CONNECT a:1 HTTP/1.1\r\nHost: a\r\n\r\n");
+    await once(outer, "data");
+    const inner = tls.connect({ socket: outer, rejectUnauthorized: false });
+    inner.write("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n");
+    expect(Buffer.concat(await inner.toArray()).toString()).toEndWith("inner");
+  } finally {
+    outer.destroy();
+    server.close();
+  }
+});

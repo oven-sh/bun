@@ -7063,9 +7063,13 @@ it.concurrent.each([
     rejectUnauthorized: false,
   });
   client.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
-  const [socket] = await accepted;
-  await Promise.all([once(socket, "close"), once(client.resume(), "close")]);
-  server.close();
-  expect(socket.bytesRead).toBeGreaterThan(0);
-  expect(socket.bytesWritten).toBeGreaterThan(0);
+  try {
+    const [socket] = await accepted;
+    await Promise.all([once(socket, "close"), once(client.resume(), "close")]);
+    expect(socket.bytesRead).toBeGreaterThan(0);
+    expect(socket.bytesWritten).toBeGreaterThan(0);
+  } finally {
+    client.destroy();
+    server.close();
+  }
 });

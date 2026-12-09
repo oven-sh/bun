@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use core::cell::{Cell, RefCell};
 use core::ops::Range;
 use std::borrow::Cow;
@@ -1722,7 +1723,7 @@ pub(crate) fn remove_copies_of_the_older_layout(
     let Ok(cache) = crate::package_manager::directories::try_get_cache_directory(manager) else {
         return;
     };
-    places.sort_unstable_by_key(|&(key, _)| key);
+    places.sort_by_number(|&(key, _)| key);
     if let Ok(saved) = hoist_tree(
         manager,
         false,
@@ -1962,7 +1963,7 @@ pub(crate) fn unlink_dropped_dependencies(manager: &mut PackageManager, before: 
         // not the name of any dependency in the lockfile is stale.
         if let Some(hidden) = open_real_subdir(&store_dir, b"node_modules") {
             let mut names: Vec<_> = deps.iter().map(|dep| dep.name_hash).collect();
-            names.sort_unstable();
+            names.sort_numbers();
             scan_folder(
                 hidden,
                 &join(STORE_DIR, b"node_modules"),

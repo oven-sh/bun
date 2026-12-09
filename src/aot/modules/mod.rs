@@ -788,6 +788,7 @@ fn bind_scanned_modules(
             destructured_holders: imports.destructured_holders,
             patterns_of_import_calls: imports.patterns_of_import_calls,
             members_of_import_calls: imports.members_of_import_calls,
+            owners_behind_import_calls: imports.owners_behind_import_calls,
             holders: imports.holders,
             holders_by_call: OnceLock::new(),
             answer_members: imports.answer_members,

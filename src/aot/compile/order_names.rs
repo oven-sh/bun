@@ -35,33 +35,25 @@ fn rename_functions<'n>(
     renamed
 }
 
-/// The order files as a build lists functions that shows none of their names. Where identifiers are minified, the recorded
-/// build showed the short names.
-pub(super) fn put_written_names(order_files: &[u8], texts: &SourceTexts) -> Vec<u8> {
-    let names = texts.written_names().into_iter();
-    let written: FxHashMap<&[u8], &[u8]> = names
-        .filter_map(|(shown, written)| match shown.split_first() {
-            Some((&MARK_OF_MINIFIED_NAME, short)) => Some((short, written)),
-            _ => None,
-        })
-        .collect();
-    rename_functions(order_files, &|name| written.get(name).copied())
-}
-
-/// The order files as a build lists functions that shows the short names of minified identifiers. The recorded build may
-/// have shown the written ones. Without a name, a function is found by its place in the file.
-pub(super) fn put_short_names(order_files: &[u8], texts: &SourceTexts) -> Vec<u8> {
+/// The order files with the names that this build lists its functions under: the short ones where it shows those, and the
+/// written ones of the identifiers that it hides. The recorded build may have shown either. Without a name, a function is
+/// found by its place in the file.
+pub(super) fn put_listed_names(order_files: &[u8], texts: &SourceTexts) -> Vec<u8> {
     let written = texts.written_names();
-    let mut short: FxHashMap<&[u8], &[u8]> = FxHashMap::default();
+    let mut listed: FxHashMap<&[u8], &[u8]> = FxHashMap::default();
     for (&short_name, &written_name) in &written {
-        let named_alike = short.entry(written_name).or_insert(short_name);
-        if *named_alike != short_name {
+        let (recorded, listed_name) = match short_name.split_first() {
+            Some((&MARK_OF_MINIFIED_NAME, minified)) => (minified, written_name),
+            _ => (written_name, short_name),
+        };
+        let named_alike = listed.entry(recorded).or_insert(listed_name);
+        if *named_alike != listed_name {
             *named_alike = b"";
         }
     }
-    rename_functions(order_files, &|name| match written.contains_key(name) {
-        true => None,
-        false => short.get(name).copied(),
+    rename_functions(order_files, &|name| match written.get(name) {
+        Some(&written_name) if written_name != name => None,
+        _ => listed.get(name).copied(),
     })
 }
 
@@ -75,7 +67,7 @@ mod tests {
     fn short_names_become_the_written_ones() {
         let mut texts = SourceTexts::default();
         texts.set_written_names(b"\x01ab\0later\0make it\0#hidden\0".to_vec());
-        let renamed = put_written_names(ORDER, &texts);
+        let renamed = put_listed_names(ORDER, &texts);
         let expected = ORDER.to_vec();
         let expected = String::from_utf8(expected).expect("the order is ASCII");
         let expected = expected.replace("8:173 ab", "8:173 later");
@@ -86,7 +78,7 @@ mod tests {
     fn written_names_become_the_short_ones() {
         let mut texts = SourceTexts::default();
         texts.set_written_names(b"x\0ab\0y\0make it\0z\0make it\0".to_vec());
-        let renamed = put_short_names(ORDER, &texts);
+        let renamed = put_listed_names(ORDER, &texts);
         let expected = String::from_utf8(ORDER.to_vec()).expect("the order is ASCII");
         let expected = expected.replace("8:173 ab", "8:173 x");
         let expected = expected.replace("1:1 make it", "1:1 ");
@@ -97,6 +89,6 @@ mod tests {
     fn short_names_stay_where_the_build_shows_them() {
         let mut texts = SourceTexts::default();
         texts.set_written_names(b"ab\0later\0q\0ab\0".to_vec());
-        assert_eq!(put_short_names(ORDER, &texts), ORDER);
+        assert_eq!(put_listed_names(ORDER, &texts), ORDER);
     }
 }

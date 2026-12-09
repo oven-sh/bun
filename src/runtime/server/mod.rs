@@ -10,6 +10,7 @@ use core::sync::atomic::Ordering;
 use bun_core::scoped::{ScopedCell as _, ScopedFlag as _};
 use bun_http_types::Method::Method;
 use bun_io::KeepAlive;
+use bun_removable_features::{Feature, is_removed};
 use bun_uws as uws;
 use bun_uws_sys as uws_sys;
 use bun_uws_sys::app::{Address, AppBuilder};
@@ -18,6 +19,7 @@ use bun_uws_sys::router::{Router, Routes, clear_routes, with_router};
 use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsCellRefExt as _, JsResult};
 use bun_ptr::AsCtxPtr;
 
+use crate::removed_feature::throw_for_removed_feature;
 use crate::socket::listener::Connections;
 use crate::webcore::Request;
 
@@ -1667,8 +1669,7 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
         // --- 7. Debug-mode specific routes ---
         if DEBUG {
             app.route(Some(Method::GET), b"/bun:info", self, |this, req, resp| {
-                // What leaves with the route alone is about as much as the smallest group of the trimmable link. Below that it leaves with the command line, under that name, or stays.
-                if bun_removable_features::is_removed(bun_removable_features::Feature::BunInfo) {
+                if is_removed(Feature::BunInfo) {
                     return req.set_yield(true);
                 }
                 this.on_bun_info_request(req, resp)
@@ -1780,6 +1781,10 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
             bun_core::warn!("http2: true is ignored {}", why);
             return true;
         }
+        if is_removed(Feature::ServeHttp2) {
+            let _ = throw_for_removed_feature(self.global_this(), Feature::ServeHttp2);
+            return false;
+        }
         let Some(h2) = create_http2_app::<SSL>(app, http1, idle_timeout, max_request_body_size)
         else {
             let global = self.global_this();
@@ -1878,6 +1883,10 @@ impl<const SSL: bool, const DEBUG: bool> NewServer<SSL, DEBUG> {
                 .as_ref()
                 .filter(|_| Self::HAS_H3 && this_ref.config.get().http3)
             {
+                if is_removed(Feature::Http3) {
+                    let _ = throw_for_removed_feature(global, Feature::Http3);
+                    return None;
+                }
                 let idle_timeout = this_ref.config.get().idle_timeout as u32;
                 let max_request_body_size = this_ref.config.get().max_request_body_size as u64;
                 let h3 = match create_http3_app(ssl_options, idle_timeout, max_request_body_size) {

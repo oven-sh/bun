@@ -39,7 +39,7 @@ use bun_jsc::{
 use bun_paths as paths;
 use bun_paths::Path;
 use bun_ptr::{OptionCellExt as _, RefPtr};
-use bun_removable_features::{Feature, is_removed};
+use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_resolver::fs::FileSystem;
 use bun_standalone_graph::StandaloneModuleGraph;
 use bun_sys as sys;
@@ -352,18 +352,20 @@ impl AnyRoute {
     ) -> JsResult<Option<AnyRoute>> {
         use bun_collections::zig_hash_map::MapEntry as StdEntry;
         if let Some(html_bundle) = js_HTMLBundle::ref_from_js(argument) {
-            let entry = init_ctx
-                .dedupe_html_bundle_map
-                .entry(html_bundle.as_ptr().cast_const());
-            // HashMap aborts on OOM (repo-wide abort-on-OOM policy).
-            return Ok(Some(match entry {
-                StdEntry::Vacant(v) => {
-                    let route = html_bundle::Route::init(html_bundle);
-                    v.insert(route.clone());
-                    AnyRoute::Html(route)
+            return Ok(Some(removable_body_behind_value!(Bundler, {
+                let entry = init_ctx
+                    .dedupe_html_bundle_map
+                    .entry(html_bundle.as_ptr().cast_const());
+                // HashMap aborts on OOM (repo-wide abort-on-OOM policy).
+                match entry {
+                    StdEntry::Vacant(v) => {
+                        let route = html_bundle::Route::init(html_bundle);
+                        v.insert(route.clone());
+                        AnyRoute::Html(route)
+                    }
+                    StdEntry::Occupied(o) => AnyRoute::Html(o.get().clone()),
                 }
-                StdEntry::Occupied(o) => AnyRoute::Html(o.get().clone()),
-            }));
+            })));
         }
 
         if let Some(html_route) = Self::bundled_html_manifest_from_js(argument, init_ctx)? {

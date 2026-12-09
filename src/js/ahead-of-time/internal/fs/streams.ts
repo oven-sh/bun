@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 f18653e9db39660ab851b06323a001525a0fc8244acaa52b59bc362cf64a5364.
+// Written against that file with the SHA-256 86cda242c8798b3caf1e5bf4194122fbb50ff1cba5c4398816f399224f5ab372.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -18,7 +18,7 @@ type ErrorCallback = (error?: Error | null) => void;
 /** `node:fs`, the `fs` option of a stream, or the operations of a `FileHandle`. */
 interface StreamFs {
   open?(
-    path: string | null | undefined,
+    path: string | Uint8Array | null | undefined,
     flags: string | number,
     mode: number,
     callback: (error: Error | null, fd?: number) => void,
@@ -69,7 +69,7 @@ declare global {
     interface FileStreamFields {
       fd: number | null;
       // null / undefined only for the internal fast-path WriteStream, which is given a FileSink and no path.
-      path: string | null | undefined;
+      path: string | Uint8Array | null | undefined;
       flags: string | number;
       mode: number;
       start: number | undefined;
@@ -100,7 +100,7 @@ declare global {
 }
 type FileStream = $Node.ReadStream | $Node.WriteStream;
 
-const { validateInteger, validateInt32, validateFunction } = require("internal/validators");
+const { validateInteger, validateInt32, validateFunction, getValidatedFsPath } = require("internal/validators");
 
 const isWindows = process.platform === "win32";
 const windowsHandleToFd = $bindgen("node_fs_binding.bind.ts", "windowsHandleToFd");
@@ -190,15 +190,6 @@ function streamFileHandleClose(this: FileHandle, fd: FD, cb: ErrorCallback) {
   this.close().then(() => cb(), cb);
 }
 
-function getValidatedPath(p: string | URL | null | undefined): string {
-  if (typeof p !== "string") {
-    const path = require("internal/url").toPathIfFileURL(p);
-    if (typeof path !== "string") throw $ERR_INVALID_ARG_TYPE("path", "string or URL", p);
-    return path;
-  }
-  return p;
-}
-
 function copyObject<T extends object>(source: T): T {
   const target = {} as T;
   // Node tests for prototype lookups, so { ...source } will not work.
@@ -269,7 +260,7 @@ function extendStoredBase([Class, StoredBase]: Function[]) {
 
 function ReadStream(
   this: $Node.ReadStream,
-  path: string | URL | null | undefined,
+  path: string | Uint8Array | URL | null | undefined,
   options?: FileStreamOptions | string | null,
 ): void {
   if (!(this instanceof ReadStream)) {
@@ -291,7 +282,7 @@ function ReadStream(
   } else if (fd == null) {
     this[kFs] = customFs || fs;
     this.fd = null;
-    this.path = getValidatedPath(path);
+    this.path = getValidatedFsPath(path as any);
     const { flags, mode } = options;
     this.flags = flags === undefined ? "r" : flags;
     this.mode = mode === undefined ? 0o666 : mode;
@@ -532,7 +523,7 @@ function closeAfterSync(stream: FileStream, err: Error | null | undefined, cb: E
 
 function WriteStream(
   this: $Node.WriteStream,
-  path: string | URL | null | undefined,
+  path: string | Uint8Array | URL | null | undefined,
   options?: FileStreamOptions | string | null,
 ): void {
   if (!(this instanceof WriteStream)) {
@@ -556,7 +547,7 @@ function WriteStream(
     // Internal $fastPath callers (writableFromFileSink) discard .path; do not
     // resolve it - path.resolve("") needs process.cwd(), which throws when
     // the cwd has been deleted (Node still spawns children in that state).
-    this.path = fastPath ? (path as string | null | undefined) : getValidatedPath(path);
+    this.path = fastPath ? (path as string | null | undefined) : getValidatedFsPath(path as any);
     const { flags, mode } = options;
     this.flags = flags === undefined ? "w" : flags;
     this.mode = mode === undefined ? 0o666 : mode;
@@ -815,7 +806,7 @@ function underscoreWriteFast(this: $Node.WriteStream, data: Buffer, encoding: st
   }
   try {
     if (fileSink === true) {
-      fileSink = this[kWriteStreamFastPath] = Bun.file(this.path!).writer() as FileSink;
+      fileSink = this[kWriteStreamFastPath] = Bun.file(this.path as string).writer() as FileSink;
       this.fd = fileSink._getFd();
     }
 

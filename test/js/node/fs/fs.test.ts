@@ -4689,6 +4689,21 @@ describe("rmdirSync", () => {
   });
 });
 
+it("streams take a path in a Buffer and refuse null bytes in a path", async () => {
+  using dir = tempDir("fs-stream-buffer-path", { "a.txt": "a" });
+  const from = Buffer.from(join(String(dir), "a.txt"));
+  const to = Buffer.from(join(String(dir), "b.txt"));
+  const reader = createReadStream(from);
+  expect(reader.path).toBe(from);
+  await once(reader.pipe(createWriteStream(to)), "finish");
+  expect(readFileSync(to, "utf8")).toBe("a");
+  for (const path of ["a\0b", Buffer.from("a\0b")]) {
+    expect(() => createReadStream(path)).toThrowWithCode(TypeError, "ERR_INVALID_ARG_VALUE");
+    expect(() => createWriteStream(path)).toThrowWithCode(TypeError, "ERR_INVALID_ARG_VALUE");
+  }
+  expect(() => createReadStream(5 as any)).toThrowWithCode(TypeError, "ERR_INVALID_ARG_TYPE");
+});
+
 it("streams, cp, glob and watchFile take a URL of another implementation", async () => {
   using dir = tempDir("fs-foreign-url", { "a.txt": "a" });
   function foreignURL(name: string) {

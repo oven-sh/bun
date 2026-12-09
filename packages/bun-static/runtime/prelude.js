@@ -1,0 +1,1369 @@
+// The standard library. It is compiled with the program, and each call site gets its own specialization.
+//
+// `$name(...)` is an operation of the compiler, `$c_name(...)` a function of runtime.h, and `.$$name` an internal slot.
+// "use shared": one specialization per class of receiver. "use factory": `new` is a plain call. "use call": no `new`.
+
+function implement(target, members) {
+  for (const key of Reflect.ownKeys(members)) {
+    const ours = Object.getOwnPropertyDescriptor(members, key);
+    const native = Object.getOwnPropertyDescriptor(target, key);
+    __native(native.get ?? native.value, ours.get ?? ours.value);
+  }
+}
+const indexOf = x =>
+  typeof x === "number" && x === (x | 0) ? $max($min(x | 0, 536870912), -536870912) : $c_num_clamp(+x);
+function relative(x, length, fallback) {
+  if (x === undefined) return fallback;
+  const n = indexOf(x);
+  return n < 0 ? $max(length + n, 0) : $min(n, length);
+}
+
+// Errors
+
+for (const E of [Error, TypeError, RangeError, SyntaxError, ReferenceError, EvalError, URIError]) {
+  __native(E, function (message, options) {
+    "use shared";
+    if (this === undefined) return new E(message, options);
+    if (message !== undefined) this.message = `${message}`;
+    if ($is(options, "object") && "cause" in options) this.cause = options.cause;
+  });
+}
+Object.defineProperty(Error.prototype, "stack", { get: () => $unsupported("error.stack") });
+implement(Error.prototype, {
+  toString() {
+    "use shared";
+    return this.name && this.message ? `${this.name}: ${this.message}` : `${this.name}${this.message}`;
+  },
+});
+function newTypeError(message) {
+  return new TypeError(message);
+}
+function throwTypeError(message) {
+  "use shared";
+  throw new TypeError(message);
+}
+function throwReferenceError(message) {
+  "use shared";
+  throw new ReferenceError(message);
+}
+function uncaught(error) {
+  "use shared";
+  const text = error instanceof Error ? error.message : error;
+  $c_sys_write(2, `error: ${typeof text === "string" ? text : "uncaught exception"}\n`);
+  $c_sys_exit(1);
+}
+
+// Conversions
+
+function callForPrimitive(o, key) {
+  const method = o[key];
+  return typeof method === "function" ? $call(method, o) : o;
+}
+function toPrimitiveOrSymbol(x, hint) {
+  if (!$is(x, "object")) return x;
+  const custom = x[Symbol.toPrimitive];
+  const first =
+    custom != null ? $call(custom, x, hint) : callForPrimitive(x, hint === "string" ? "toString" : "valueOf");
+  if (!$is(first, "object")) return first;
+  const second = custom != null ? x : callForPrimitive(x, hint === "string" ? "valueOf" : "toString");
+  return $is(second, "object") ? throwTypeError("No default value") : second;
+}
+const toKey = toPrimitiveOrSymbol;
+function toPrimitive(x, hint) {
+  const value = toPrimitiveOrSymbol(x, hint);
+  return typeof value === "symbol" ? throwTypeError("Cannot convert a symbol to a string") : value;
+}
+function looseEquals(a, b) {
+  if (a == null || b == null) return a == null && b == null;
+  if ($is(a, "object") && $is(b, "object")) return a === b;
+  const x = toPrimitiveOrSymbol(a, "default");
+  const y = toPrimitiveOrSymbol(b, "default");
+  return typeof x === "symbol" || typeof y === "symbol" ? x === y : x == y;
+}
+const sameValueZero = (a, b) => a === b || (typeof a === "number" && typeof b === "number" && a !== a && b !== b);
+
+// Iteration. Built-in iterators have a protocol without result objects.
+
+class Steps {
+  next() {
+    return this.$$step() ? { value: this.$$current(), done: false } : { value: undefined, done: true };
+  }
+  $$close() {}
+  $$abandon() {}
+}
+Object.setPrototypeOf(Steps.prototype, Iterator.prototype);
+implement(Iterator.prototype, {
+  [Symbol.iterator]() {
+    return this;
+  },
+});
+function closeQuietly(iterator) {
+  try {
+    iterator.$$close();
+  } catch {}
+}
+class ProtocolSteps {
+  constructor(iterator) {
+    this.$$iterator = iterator;
+    this.$$next = iterator.next;
+    this.$$last = undefined;
+  }
+  $$step() {
+    const result = $call(this.$$next, this.$$iterator);
+    if (!$is(result, "object")) return throwTypeError("Iterator result interface is not an object.");
+    this.$$last = result;
+    return !result.done;
+  }
+  $$current() {
+    return this.$$last.value;
+  }
+  $$close() {
+    const close = this.$$iterator.return;
+    if (close != null && !$is($call(close, this.$$iterator), "object"))
+      throwTypeError("Iterator result interface is not an object.");
+  }
+  $$abandon() {
+    closeQuietly(this);
+  }
+}
+function iterate(source) {
+  const iterator = source[Symbol.iterator]();
+  return iterator instanceof Steps ? iterator : new ProtocolSteps(iterator);
+}
+class IndexSteps extends Steps {
+  constructor(list, kind) {
+    super();
+    this.$$list = list;
+    this.$$kind = kind;
+    this.$$index = -1;
+  }
+  $$step() {
+    const next = this.$$index + 1;
+    const more = next < this.$$list.length;
+    this.$$index = more ? next : 536870912;
+    return more;
+  }
+  $$current() {
+    if (this.$$kind === "keys") return this.$$index;
+    const value = $at(this.$$list, this.$$index);
+    return this.$$kind === "values" ? value : [this.$$index, value];
+  }
+}
+class Generator extends Steps {
+  constructor(frame) {
+    super();
+    this.$$frame = frame;
+    this.$$done = false;
+  }
+  $$resume(mode, value) {
+    const frame = this.$$frame;
+    if (frame(mode, value)) return { value: $load(frame, "value"), done: false };
+    const fresh = !this.$$done || mode === 2;
+    this.$$done = true;
+    return { value: fresh ? $load(frame, "result") : undefined, done: true };
+  }
+  next(value) {
+    return this.$$resume(0, value);
+  }
+  throw(error) {
+    return this.$$resume(1, error);
+  }
+  return(value) {
+    return this.$$resume(2, value);
+  }
+  $$step() {
+    return $call(this.$$frame, undefined, 0) || !(this.$$done = true);
+  }
+  $$current() {
+    return $load(this.$$frame, "value");
+  }
+  $$close() {
+    $call(this.$$frame, undefined, 2);
+  }
+  $$abandon() {
+    closeQuietly(this);
+  }
+}
+Object.defineProperty(Generator.prototype, Symbol.toStringTag, { value: "Generator" });
+const newGenerator = frame => new Generator(frame);
+function checkDelegated(mode, sent) {
+  if (mode === 1 || (mode === 0 && sent !== undefined)) $c_sys_trap("sending a value or an error through yield*");
+}
+function delegatedResult(inner) {
+  if (inner instanceof Generator) return $load(inner.$$frame, "result");
+  if (inner instanceof ProtocolSteps) return inner.$$current();
+}
+function append(out, source) {
+  if ($is(source, "indexed")) $reserve(out, out.length + source.length);
+  for (const item of source) $push(out, item);
+  return out;
+}
+function appendHole(out) {
+  out.length++;
+}
+function take(source, count) {
+  const out = [];
+  if (count === 0) iterate(source).$$close();
+  else
+    for (const item of source) {
+      $push(out, item);
+      if (out.length === count) break;
+    }
+  return out;
+}
+function tail(list, from) {
+  const out = [];
+  for (let i = from; i < list.length; i++) $push(out, $at(list, i));
+  return out;
+}
+
+// Arrays
+
+function arrayLength(n) {
+  if (n !== n >>> 0) throw new RangeError("Invalid array length");
+  return n >>> 0;
+}
+function filled(count, value) {
+  const length = typeof count === "number" ? arrayLength(count) : 1;
+  const out = [];
+  $reserve(out, length);
+  for (let i = 0; i < length; i++) $push(out, value);
+  return out;
+}
+function copyRange(out, list, from, to) {
+  if (to > from) $reserve(out, out.length + to - from);
+  for (let i = from; i < to; i++) $present(list, i) ? $push(out, $at(list, i)) : appendHole(out);
+  return out;
+}
+function reverseRange(list, from, to) {
+  for (to--; from < to; from++, to--) $swap(list, from, to);
+  return list;
+}
+function insertAt(list, at, items) {
+  const length = list.length;
+  append(list, items);
+  for (let i = length - 1; i >= at; i--) $swap(list, i, i + items.length);
+  for (let i = 0; i < items.length; i++) $put(list, at + i, $at(items, i));
+}
+function mergeSort(list, compare) {
+  const length = list.length;
+  let from = [];
+  $reserve(from, length);
+  let absent = 0;
+  for (let i = 0; i < length; i++) {
+    if (!$present(list, i)) $c_sys_trap("sorting an array with holes");
+    const item = $at(list, i);
+    item === undefined ? $put(list, absent++, item) : $push(from, item);
+  }
+  const count = from.length;
+  let order = new Int32Array(count);
+  let merged = new Int32Array(count);
+  for (let i = 0; i < count; i++) order[i] = i;
+  for (let width = 1; width < count; width *= 2) {
+    for (let start = 0; start < count; start += 2 * width) {
+      const middle = $min(start + width, count);
+      const end = $min(middle + width, count);
+      for (let i = start, j = middle, k = start; k < end; k++) {
+        const right = i >= middle || (j < end && compare($at(from, $at(order, j)), $at(from, $at(order, i))) < 0);
+        merged[k] = $at(order, right ? j++ : i++);
+      }
+    }
+    const spare = order;
+    order = merged;
+    merged = spare;
+  }
+  if (absent) reverseRange(list, 0, length);
+  for (let i = 0; i < count; i++) $put(list, i, $at(from, $at(order, i)));
+  return list;
+}
+const byText = (a, b) => (`${a}` < `${b}` ? -1 : 0);
+const byNumber = (a, b) => (a < b || (a === a && b !== b) || (a === b && 1 / a < 1 / b) ? -1 : 0);
+function flattenInto(out, list, depth) {
+  for (let i = 0; i < list.length; i++) {
+    if (!$present(list, i)) continue;
+    const item = $at(list, i);
+    depth > 0 && $is(item, "array") ? flattenInto(out, item, depth - 1) : $push(out, item);
+  }
+  return out;
+}
+function concatItem(out, item) {
+  if ($is(item, "object") && item[Symbol.isConcatSpreadable] !== undefined) $c_sys_trap("Symbol.isConcatSpreadable");
+  $is(item, "array") ? copyRange(out, item, 0, item.length) : $push(out, item);
+}
+function arrayFrom(source, f) {
+  const out = [];
+  if (source[Symbol.iterator] !== undefined)
+    for (const item of source) $push(out, f === undefined ? item : f(item, out.length));
+  else
+    for (let i = 0, n = indexOf(source.length); i < n; i++) $push(out, f === undefined ? source[i] : f(source[i], i));
+  return out;
+}
+__native(Array, function (...items) {
+  "use factory";
+  const length = items[0];
+  if (items.length !== 1 || typeof length !== "number") return items;
+  const out = [];
+  out.length = arrayLength(length);
+  return out;
+});
+implement(Array, {
+  isArray: x => $is(x, "array"),
+  of(...items) {
+    return this === Array || !this ? items : $unsupported("extending Array");
+  },
+  from(source, f, self) {
+    if (this && this !== Array) $unsupported("extending Array");
+    return arrayFrom(source, self === undefined ? f : f?.bind(self));
+  },
+});
+const TypedArray = Object.getPrototypeOf(Int8Array);
+for (const proto of [Array.prototype, TypedArray.prototype]) {
+  implement(proto, {
+    at(index) {
+      const n = indexOf(index);
+      return this[n < 0 ? n + this.length : n];
+    },
+    forEach(f, self) {
+      for (let i = 0, n = this.length; i < n && i < this.length; i++)
+        if ($present(this, i)) $call(f, self, $at(this, i), i, this);
+    },
+    some(f, self) {
+      for (let i = 0, n = this.length; i < n && i < this.length; i++)
+        if ($present(this, i) && $call(f, self, $at(this, i), i, this)) return true;
+      return false;
+    },
+    every(f, self) {
+      for (let i = 0, n = this.length; i < n && i < this.length; i++)
+        if ($present(this, i) && !$call(f, self, $at(this, i), i, this)) return false;
+      return true;
+    },
+    find(f, self) {
+      for (let i = 0, n = this.length; i < n; i++) {
+        const item = $at(this, i);
+        if ($call(f, self, item, i, this)) return item;
+      }
+    },
+    findIndex(f, self) {
+      for (let i = 0, n = this.length; i < n; i++) if ($call(f, self, $at(this, i), i, this)) return i;
+      return -1;
+    },
+    reduce(f, ...initial) {
+      const n = this.length;
+      let i = 0;
+      if (!initial.length) while (i < n && !$present(this, i)) i++;
+      let sum = initial.length
+        ? initial[0]
+        : i < n
+          ? $at(this, i++)
+          : throwTypeError("reduce of empty array with no initial value");
+      for (; i < n && i < this.length; i++) if ($present(this, i)) sum = f(sum, $at(this, i), i, this);
+      return sum;
+    },
+    indexOf(item, from) {
+      for (let i = relative(from, this.length, 0); i < this.length; i++)
+        if ($at(this, i) === item && $present(this, i)) return i;
+      return -1;
+    },
+    includes(item, from) {
+      for (let i = relative(from, this.length, 0); i < this.length; i++)
+        if (sameValueZero($at(this, i), item)) return true;
+      return false;
+    },
+    join(separator) {
+      const between = separator === undefined ? "," : `${separator}`;
+      const start = $c_text_begin();
+      let at = start;
+      try {
+        for (let i = 0, n = this.length; i < n; i++) {
+          if (i) at = $c_text_add(at, between);
+          const item = this[i];
+          if (item != null) at = $c_text_add(at, `${item}`);
+        }
+        return $c_text_end(start, at);
+      } finally {
+        $c_text_reset(start);
+      }
+    },
+    toString() {
+      "use shared";
+      return this.join();
+    },
+    fill(value, from, to) {
+      for (let i = relative(from, this.length, 0), n = relative(to, this.length, this.length); i < n; i++)
+        $put(this, i, value);
+      return this;
+    },
+    reverse() {
+      return reverseRange(this, 0, this.length);
+    },
+    sort(compare) {
+      return mergeSort(this, compare ?? ($is(this, "array") ? byText : byNumber));
+    },
+    keys() {
+      return new IndexSteps(this, "keys");
+    },
+    values() {
+      return new IndexSteps(this, "values");
+    },
+    entries() {
+      return new IndexSteps(this, "entries");
+    },
+  });
+}
+implement(Array.prototype, {
+  push(...items) {
+    items.length === 1 ? $push(this, items[0]) : append(this, items);
+    return this.length;
+  },
+  pop() {
+    if (this.length) return $pop(this);
+  },
+  shift() {
+    if (this.length) return $shift(this);
+  },
+  unshift(...items) {
+    insertAt(this, 0, items);
+    return this.length;
+  },
+  slice(from, to) {
+    return copyRange([], this, relative(from, this.length, 0), relative(to, this.length, this.length));
+  },
+  splice(start, count, ...items) {
+    const length = this.length;
+    const from = relative(start, length, 0);
+    const n = arguments.length === 1 ? length - from : $min($max(indexOf(count), 0), length - from);
+    const removed = copyRange([], this, from, from + n);
+    if (n) for (let i = from + n; i < length; i++) $swap(this, i - n, i);
+    $truncate(this, length - n);
+    if (items.length) insertAt(this, from, items);
+    return removed;
+  },
+  concat(...items) {
+    const out = copyRange([], this, 0, this.length);
+    for (const item of items) concatItem(out, item);
+    return out;
+  },
+  map(f, self) {
+    const out = [];
+    $reserve(out, this.length);
+    for (let i = 0, n = this.length; i < n; i++)
+      $present(this, i) ? $push(out, $call(f, self, $at(this, i), i, this)) : appendHole(out);
+    return out;
+  },
+  filter(f, self) {
+    const out = [];
+    for (let i = 0, n = this.length; i < n && i < this.length; i++) {
+      const item = $at(this, i);
+      if ($present(this, i) && $call(f, self, item, i, this)) $push(out, item);
+    }
+    return out;
+  },
+  flat(depth) {
+    return flattenInto([], this, depth === undefined ? 1 : indexOf(depth));
+  },
+  flatMap(f, self) {
+    const out = [];
+    for (let i = 0, n = this.length; i < n && i < this.length; i++) {
+      if (!$present(this, i)) continue;
+      const item = $call(f, self, $at(this, i), i, this);
+      $is(item, "array") ? flattenInto(out, item, 0) : $push(out, item);
+    }
+    return out;
+  },
+  toSorted(compare) {
+    return mergeSort(tail(this, 0), compare ?? byText);
+  },
+  toReversed() {
+    return reverseRange(tail(this, 0), 0, this.length);
+  },
+});
+for (const Typed of [
+  Int8Array,
+  Uint8Array,
+  Int16Array,
+  Uint16Array,
+  Int32Array,
+  Uint32Array,
+  Float32Array,
+  Float64Array,
+]) {
+  const name = Typed.name;
+  __native(Typed, function (source) {
+    "use factory";
+    if (!$is(source, "object")) return $typed(name, arrayLength(Math.trunc(source) || 0));
+    const items = $is(source, "indexed") ? source : arrayFrom(source);
+    const out = $typed(name, items.length);
+    out.set(items);
+    return out;
+  });
+}
+implement(TypedArray.prototype, {
+  set(source, offset) {
+    const at = indexOf(offset);
+    if (at < 0 || at + source.length > this.length)
+      throw new RangeError("Range consisting of offset and length are out of bounds");
+    for (let i = 0; i < source.length; i++) this[at + i] = +source[i];
+  },
+  slice(start, end) {
+    const from = relative(start, this.length, 0);
+    const out = new this.constructor($max(relative(end, this.length, this.length) - from, 0));
+    for (let i = 0; i < out.length; i++) out[i] = $at(this, from + i);
+    return out;
+  },
+});
+
+// Map and Set: entries in insertion order, and a table with the buckets followed by (hash, next) per entry.
+// Every entry has a serial number, which lets an iterator find its place after deleted entries are squeezed out.
+
+const NO_TABLE = new Int32Array(0);
+const NO_SERIALS = new Float64Array(0);
+function initializeTable() {
+  this.$$keys = [];
+  this.$$table = NO_TABLE;
+  this.$$buckets = 0;
+  this.$$size = 0;
+  this.$$serials = NO_SERIALS;
+  this.$$removed = 0;
+}
+const isLive = (map, i) => map.$$buckets === 0 || $at(map.$$table, map.$$buckets + 2 * i) >= 0;
+const serialOf = (map, i) => (i < map.$$serials.length ? $at(map.$$serials, i) : i + map.$$removed);
+function link(table, buckets, i, hash) {
+  table[buckets + 2 * i] = hash;
+  table[buckets + 2 * i + 1] = $at(table, hash & (buckets - 1));
+  table[hash & (buckets - 1)] = i + 1;
+}
+const tableMethods = {
+  $$rehash() {
+    "use shared";
+    const keys = this.$$keys;
+    const size = this.$$size;
+    const buckets = 1 << (32 - $c_num_clz((size + (size >> 1)) | 3));
+    const table = new Int32Array(3 * buckets);
+    const serials = size < keys.length ? new Float64Array(size) : this.$$serials;
+    for (let i = 0, to = 0; i < keys.length; i++) {
+      if (!isLive(this, i)) continue;
+      link(table, buckets, to, this.$$buckets ? $at(this.$$table, this.$$buckets + 2 * i) : $hash($at(keys, i)));
+      if (size < keys.length) {
+        serials[to] = serialOf(this, i);
+        $swap(keys, to, i);
+        if (this.$$values) $swap(this.$$values, to, i);
+      }
+      to = (to + 1) | 0;
+    }
+    this.$$removed += $max(keys.length - size, 0);
+    $truncate(keys, size);
+    if (this.$$values) $truncate(this.$$values, size);
+    this.$$serials = serials;
+    this.$$table = table;
+    this.$$buckets = buckets;
+  },
+  $$find(key, hash) {
+    "use shared";
+    if (this.$$size === 0) return -1;
+    if (this.$$unhashed && this.$$buckets === 0) this.$$rehash();
+    const table = this.$$table;
+    const buckets = this.$$buckets;
+    for (let i = $at(table, hash & (buckets - 1)) - 1; i >= 0; i = $at(table, buckets + 2 * i + 1) - 1)
+      if ($at(table, buckets + 2 * i) === hash && sameValueZero($at(this.$$keys, i), key)) return i;
+    return -1;
+  },
+  $$insert(key, hash) {
+    "use shared";
+    if (this.$$keys.length >= this.$$buckets) this.$$rehash();
+    link(this.$$table, this.$$buckets, this.$$keys.length, hash);
+    $push(this.$$keys, typeof key === "number" ? key + 0 : key);
+    this.$$size = (this.$$size + 1) & 536870911;
+  },
+};
+class EntrySteps extends Steps {
+  constructor(map, kind) {
+    super();
+    this.$$map = map;
+    this.$$kind = kind;
+    this.$$index = -1;
+    this.$$serial = -1;
+    this.$$removed = map.$$removed;
+  }
+  $$step() {
+    const map = this.$$map;
+    const length = map.$$keys.length;
+    let i = this.$$index + 1;
+    if (this.$$removed !== map.$$removed) for (i = 0; i < length && serialOf(map, i) <= this.$$serial;) i++;
+    this.$$removed = map.$$removed;
+    while (i < length && !isLive(map, i)) i++;
+    this.$$index = i < length ? i : 536870912;
+    this.$$serial = i < length ? serialOf(map, i) : Infinity;
+    return i < length;
+  }
+  $$current() {
+    const map = this.$$map;
+    if (this.$$kind === "keys") return $at(map.$$keys, this.$$index);
+    const value = $at(map.$$values ?? map.$$keys, this.$$index);
+    return this.$$kind === "values" ? value : [$at(map.$$keys, this.$$index), value];
+  }
+}
+__native(Map, function (entries) {
+  initializeTable.call(this);
+  this.$$values = [];
+  if (entries != null) for (const entry of entries) this.set(entry[0], entry[1]);
+});
+__native(Set, function (items) {
+  initializeTable.call(this);
+  if (items != null) for (const item of items) this.add(item);
+});
+for (const proto of [Map.prototype, Set.prototype]) {
+  for (const key in tableMethods) Object.defineProperty(proto, key, { value: tableMethods[key] });
+  implement(proto, {
+    get size() {
+      return this.$$size;
+    },
+    has(key) {
+      return this.$$find(key, $hash(key)) >= 0;
+    },
+    delete(key) {
+      const i = this.$$find(key, $hash(key));
+      if (i < 0) return false;
+      this.$$table[this.$$buckets + 2 * i] = -1;
+      this.$$size = (this.$$size - 1) & 536870911;
+      $clear(this.$$keys, i);
+      if (this.$$values) $clear(this.$$values, i);
+      return true;
+    },
+    clear() {
+      this.$$removed += this.$$keys.length;
+      this.$$size = this.$$buckets = 0;
+      this.$$table = NO_TABLE;
+      this.$$serials = NO_SERIALS;
+      $truncate(this.$$keys, 0);
+      if (this.$$values) $truncate(this.$$values, 0);
+    },
+    forEach(f, self) {
+      for (const steps = new EntrySteps(this, "values"); steps.$$step();)
+        $call(f, self, steps.$$current(), $at(this.$$keys, steps.$$index), this);
+    },
+    keys() {
+      return new EntrySteps(this, "keys");
+    },
+    values() {
+      return new EntrySteps(this, "values");
+    },
+    entries() {
+      return new EntrySteps(this, "entries");
+    },
+  });
+}
+implement(Map.prototype, {
+  get(key) {
+    const i = this.$$find(key, $hash(key));
+    if (i >= 0) return $at(this.$$values, i);
+  },
+  set(key, value) {
+    const hash = $hash(key);
+    const i = this.$$find(key, hash);
+    if (i >= 0) $put(this.$$values, i, value);
+    else {
+      this.$$insert(key, hash);
+      $push(this.$$values, value);
+    }
+    return this;
+  },
+});
+implement(Set.prototype, {
+  add(key) {
+    const hash = $hash(key);
+    if (this.$$find(key, hash) < 0) this.$$insert(key, hash);
+    return this;
+  },
+});
+
+/** Called by the compiler for each build-time object. */
+function internalSlots(o, isMap, isSet, isRegExp) {
+  if (typeof o === "symbol") return { $$description: o.description };
+  if (isRegExp) return { $$pattern: compilePattern(o.source, o.flags), $$lastIndex: o.lastIndex };
+  if (!isMap && !isSet) return;
+  const { keys, values } = isMap ? Map.prototype : Set.prototype;
+  const slots = { $$unhashed: true };
+  initializeTable.call(slots);
+  slots.$$keys = [...keys.call(o)];
+  slots.$$size = slots.$$keys.length;
+  if (isMap) slots.$$values = [...values.call(o)];
+  return slots;
+}
+
+// Objects and functions
+
+function keysOf(o, inherited) {
+  const out = [];
+  if (typeof o === "string") for (let i = 0; i < o.length; i++) $push(out, `${i}`);
+  else if ($is(o, "indexed")) for (let i = 0; i < o.length; i++) $present(o, i) && $push(out, `${i}`);
+  // The runtime fills an array of strings only, and the program may store anything in `out`.
+  const names = [];
+  if ($is(o, "object")) $keys(names, o, inherited);
+  else if (o == null && !inherited) throwTypeError("undefined or null is not an object");
+  return append(out, names);
+}
+const stillHas = (o, key) => !$is(o, "object") || key in o;
+const ownValue = (o, key) => ($is(o, "indexed") || !$is(o, "object") ? o[key] : $ownValue(o, key));
+__native(Object, function (x) {
+  "use call";
+  if (this !== undefined) return;
+  return x == null ? {} : $is(x, "object") ? x : $c_sys_trap("wrapper objects");
+});
+implement(Object, {
+  keys: o => keysOf(o, false),
+  values: o => keysOf(o, false).map(key => ownValue(o, key)),
+  entries: o => keysOf(o, false).map(key => [key, ownValue(o, key)]),
+  fromEntries(entries) {
+    const out = {};
+    for (const entry of entries) out[entry[0]] = entry[1];
+    return out;
+  },
+  assign(target, ...sources) {
+    if ($is(target, "indexed")) $unsupported("Object.assign on an array");
+    for (const source of sources) $copy(target, source);
+    return target;
+  },
+  create: (proto, descriptors) => (descriptors ? $unsupported("property descriptors at run time") : $create(proto)),
+  freeze: o => ($freeze(o), o),
+  getPrototypeOf: o => $prototypeOf(o),
+  hasOwn: (o, key) => $hasOwn(o, key),
+  is: (a, b) => sameValueZero(a, b) && (typeof a !== "number" || typeof b !== "number" || a !== 0 || 1 / a === 1 / b),
+});
+function builtinTag(x) {
+  if (x == null) return x === null ? "Null" : "Undefined";
+  const tag = x[Symbol.toStringTag];
+  if (typeof tag === "string") return tag;
+  if ($is(x, "array")) return "Array";
+  if (typeof x === "object") return x instanceof Error ? "Error" : x instanceof RegExp ? "RegExp" : "Object";
+  return typeof x === "string"
+    ? "String"
+    : typeof x === "number"
+      ? "Number"
+      : typeof x === "boolean"
+        ? "Boolean"
+        : "Function";
+}
+implement(Object.prototype, {
+  hasOwnProperty(key) {
+    return $hasOwn(this, key);
+  },
+  toString() {
+    "use shared";
+    return `[object ${builtinTag(this)}]`;
+  },
+  get __proto__() {
+    return $prototypeOf(this);
+  },
+});
+for (const { prototype } of [Object, String, Number, Boolean]) {
+  implement(prototype, {
+    valueOf() {
+      "use shared";
+      return this;
+    },
+  });
+}
+implement(Function.prototype, {
+  call(self, ...args) {
+    return $call(this, self, ...args);
+  },
+  apply(self, args) {
+    return args == null ? $call(this, self) : $call(this, self, ...($is(args, "array") ? args : arrayFrom(args)));
+  },
+  toString: () => $c_sys_trap("the source text of a function"),
+});
+function bind(self, ...bound) {
+  const target = this;
+  if (arguments.length <= 1) return (...args) => target.call(self, ...args);
+  return (...args) => target.call(self, ...bound, ...args);
+}
+// Replaced during the build too, because a native bound function cannot be looked into.
+Function.prototype.bind = function (...args) {
+  const length = Math.max(this.length - Math.max(args.length - 1, 0), 0);
+  return Object.defineProperties(bind.apply(this, args), {
+    name: { value: `bound ${this.name}` },
+    length: { value: length },
+  });
+};
+__native(Function.prototype.bind, bind);
+implement(Symbol.prototype, {
+  get description() {
+    return this.$$description;
+  },
+  toString() {
+    return `Symbol(${this.$$description ?? ""})`;
+  },
+});
+
+// Numbers
+
+__native(Boolean, function (x) {
+  "use call";
+  return !!x;
+});
+implement(Boolean.prototype, {
+  toString() {
+    return this ? "true" : "false";
+  },
+});
+__native(Number, function (x) {
+  "use call";
+  return arguments.length ? +x : 0;
+});
+implement(Number, {
+  isInteger: x => typeof x === "number" && x - Math.trunc(x) === 0,
+  isSafeInteger: x => typeof x === "number" && Math.trunc(x) === x && Math.abs(x) <= 9007199254740991,
+  isFinite: x => typeof x === "number" && x - x === 0,
+  isNaN: x => typeof x === "number" && x !== x,
+});
+function digitValue(code) {
+  if (code >= 48 && code <= 57) return code - 48;
+  return (code | 32) >= 97 && (code | 32) <= 122 ? (code | 32) - 87 : 99;
+}
+implement(globalThis, {
+  isNaN: x => Number.isNaN(+x),
+  isFinite: x => Number.isFinite(+x),
+  parseFloat: x => $c_str_float(`${x}`),
+  parseInt(input, radix) {
+    "use shared";
+    const s = `${input}`.trim();
+    let base = radix | 0;
+    let start = s[0] === "-" || s[0] === "+" ? 1 : 0;
+    if ((base === 0 || base === 16) && s[start] === "0" && (s.charCodeAt(start + 1) | 32) === 120) {
+      base = 16;
+      start += 2;
+    }
+    base ||= 10;
+    let value = 0;
+    let i = start;
+    for (; i < s.length && digitValue(s.charCodeAt(i)) < base; i++) value = value * base + digitValue(s.charCodeAt(i));
+    if (i === start || base < 2 || base > 36) return NaN;
+    if (base === 10 && i > 15) return +s.slice(0, i);
+    return s[0] === "-" ? -value : value;
+  },
+});
+implement(Number.prototype, {
+  toString(radix) {
+    if (typeof this !== "number") return throwTypeError("Not a number");
+    const base = radix === undefined ? 10 : indexOf(radix);
+    if (base < 2 || base > 36) throw new RangeError("toString() radix argument must be between 2 and 36");
+    if (base === 10 || this === 0 || this - this !== 0) return `${this}`;
+    if (!Number.isSafeInteger(this)) $c_sys_trap("a fraction in a radix other than 10");
+    let out = "";
+    for (let n = Math.abs(this); n > 0; n = Math.floor(n / base))
+      out = "0123456789abcdefghijklmnopqrstuvwxyz".charAt(n % base) + out;
+    return this < 0 ? `-${out}` : out;
+  },
+  toFixed(digits) {
+    const n = indexOf(digits);
+    if (n < 0 || n > 100) throw new RangeError("toFixed() argument must be between 0 and 100");
+    return $c_num_fixed(+this, n);
+  },
+});
+implement(Math, {
+  floor: x => $round(+x, "floor"),
+  ceil: x => $round(+x, "ceil"),
+  trunc: x => $round(+x, "trunc"),
+  round: x => $round(+x, "round_half_up"),
+  abs: x => ((x = +x) < 0 ? 0 - x : x + 0),
+  sign: x => ((x = +x) < 0 ? -1 : x > 0 ? 1 : x),
+  min: (...xs) => (xs.length === 2 ? $min(xs[0], xs[1]) : xs.length ? xs.reduce((a, b) => $min(a, b)) * 1 : Infinity),
+  max: (...xs) => (xs.length === 2 ? $max(xs[0], xs[1]) : xs.length ? xs.reduce((a, b) => $max(a, b)) * 1 : -Infinity),
+  hypot: (...xs) => (xs.length === 2 ? $c_hypot(+xs[0], +xs[1]) : $unsupported("Math.hypot without two arguments")),
+  pow: (a, b) => a ** b,
+  imul: (a, b) => $c_num_imul(a | 0, b | 0),
+  clz32: x => $c_num_clz(x | 0),
+  fround: x => $c_num_fround(+x),
+  atan2: (y, x) => $c_atan2(+y, +x),
+  sqrt: x => $c_sqrt(+x),
+  cbrt: x => $c_cbrt(+x),
+  sin: x => $c_sin(+x),
+  cos: x => $c_cos(+x),
+  tan: x => $c_tan(+x),
+  asin: x => $c_asin(+x),
+  acos: x => $c_acos(+x),
+  atan: x => $c_atan(+x),
+  sinh: x => $c_sinh(+x),
+  cosh: x => $c_cosh(+x),
+  tanh: x => $c_tanh(+x),
+  exp: x => $c_exp(+x),
+  expm1: x => $c_expm1(+x),
+  log: x => $c_log(+x),
+  log2: x => $c_log2(+x),
+  log10: x => $c_log10(+x),
+  log1p: x => $c_log1p(+x),
+});
+
+// Strings
+
+const textOf = x => (x == null ? throwTypeError("undefined or null is not a string") : `${x}`);
+const clamp = (x, length) => $min($max(indexOf(x), 0), length);
+const isSpace = c => (c < 128 ? c === 32 || (c >= 9 && c <= 13) : +$c_str_unit(c) === 0);
+function trimmed(s, start, end) {
+  "use shared";
+  let from = 0;
+  let to = s.length;
+  if (start) while (from < to && isSpace($c_str_code(s, from))) from++;
+  if (end) while (to > from && isSpace($c_str_code(s, to - 1))) to--;
+  return $c_str_slice(s, from, to);
+}
+function padding(s, length, filler) {
+  const count = indexOf(length) - s.length;
+  const unit = filler === undefined ? " " : `${filler}`;
+  return count > 0 && unit ? unit.repeat(Math.ceil(count / unit.length)).slice(0, count) : "";
+}
+function codePointText(code) {
+  if (code !== code >>> 0 || code > 0x10ffff)
+    throw new RangeError("Arguments contain a value that is out of range of code points");
+  return code > 0xffff
+    ? $c_str_unit(0xd7c0 + (code >> 10)) + $c_str_unit(0xdc00 | (code & 1023))
+    : $c_str_unit(code | 0);
+}
+__native(String, function (x) {
+  "use call";
+  return !arguments.length ? "" : typeof x === "symbol" ? x.toString() : `${x}`;
+});
+implement(String, {
+  fromCharCode: (...codes) =>
+    codes.length === 1 ? $c_str_unit(codes[0] & 65535) : codes.map(c => $c_str_unit(c & 65535)).join(""),
+  fromCodePoint: (...codes) => codes.map(c => codePointText(+c)).join(""),
+});
+implement(String.prototype, {
+  toString() {
+    return this;
+  },
+  charCodeAt(index) {
+    const s = textOf(this);
+    const i = $round(+index, "trunc") || 0;
+    return i >= 0 && i < s.length ? $c_str_code(s, i) : NaN;
+  },
+  codePointAt(index) {
+    const s = textOf(this);
+    const i = indexOf(index);
+    if (i < 0 || i >= s.length) return;
+    const first = $c_str_code(s, i);
+    return first >> 10 === 0x36 && s.charCodeAt(i + 1) >> 10 === 0x37
+      ? ((first - 0xd7c0) << 10) | (s.charCodeAt(i + 1) & 1023)
+      : first;
+  },
+  charAt(index) {
+    return textOf(this)[indexOf(index)] ?? "";
+  },
+  at(index) {
+    const s = textOf(this);
+    const i = indexOf(index);
+    return s[i < 0 ? i + s.length : i];
+  },
+  slice(from, to) {
+    const s = textOf(this);
+    return $c_str_slice(s, relative(from, s.length, 0), relative(to, s.length, s.length));
+  },
+  substring(from, to) {
+    const s = textOf(this);
+    const a = clamp(from, s.length);
+    const b = to === undefined ? s.length : clamp(to, s.length);
+    return $c_str_slice(s, $min(a, b), $max(a, b));
+  },
+  substr(start, length) {
+    const s = textOf(this);
+    const from = relative(start, s.length, 0);
+    return $c_str_slice(s, from, length === undefined ? s.length : from + indexOf(length));
+  },
+  indexOf(part, from) {
+    return $c_str_find(textOf(this), `${part}`, indexOf(from));
+  },
+  lastIndexOf(part, from) {
+    const s = textOf(this);
+    const text = `${part}`;
+    let i = isNaN(from) ? s.length : clamp(from, s.length);
+    while (i >= 0 && !$c_str_matches(s, text, i)) i--;
+    return i;
+  },
+  includes(part, from) {
+    return $c_str_find(textOf(this), `${part}`, indexOf(from)) >= 0;
+  },
+  startsWith(part, at) {
+    const s = textOf(this);
+    return $c_str_matches(s, `${part}`, clamp(at, s.length));
+  },
+  endsWith(part, end) {
+    const s = textOf(this);
+    const text = `${part}`;
+    return $c_str_matches(s, text, (end === undefined ? s.length : clamp(end, s.length)) - text.length);
+  },
+  concat(...parts) {
+    return parts.reduce((a, b) => `${a}${b}`, textOf(this));
+  },
+  repeat(count) {
+    const s = textOf(this);
+    const n = indexOf(count);
+    if (n < 0 || count === Infinity)
+      throw new RangeError("String.prototype.repeat argument must be greater than or equal to 0 and not be Infinity");
+    const start = $c_text_begin();
+    let at = start;
+    if (s) for (let i = 0; i < n; i++) at = $c_text_add(at, s);
+    return $c_text_end(start, at);
+  },
+  padStart(length, filler) {
+    const s = textOf(this);
+    return padding(s, length, filler) + s;
+  },
+  padEnd(length, filler) {
+    const s = textOf(this);
+    return s + padding(s, length, filler);
+  },
+  trim() {
+    return trimmed(textOf(this), true, true);
+  },
+  trimStart() {
+    return trimmed(textOf(this), true, false);
+  },
+  trimEnd() {
+    return trimmed(textOf(this), false, true);
+  },
+  toLowerCase() {
+    return $c_str_case(textOf(this), 0);
+  },
+  toUpperCase() {
+    return $c_str_case(textOf(this), 1);
+  },
+  [Symbol.iterator]() {
+    const s = textOf(this);
+    const out = [];
+    for (let i = 0; i < s.length;) $push(out, $c_str_slice(s, i, (i += s.codePointAt(i) > 0xffff ? 2 : 1)));
+    return new IndexSteps(out, "values");
+  },
+});
+
+// JSON
+
+const isOmitted = x => x === undefined || typeof x === "function" || typeof x === "symbol";
+function jsonValue(x, key) {
+  if (!$is(x, "object")) return x;
+  const method = x.toJSON;
+  return typeof method === "function" ? $call(method, x, `${key}`) : x;
+}
+function writeJSON(at, x, gap, indent, depth) {
+  "use shared";
+  if (typeof x === "string") return $c_text_quote(at, x);
+  if (typeof x === "number") return $c_text_add(at, x - x === 0 ? `${x}` : "null");
+  if (typeof x !== "object" || x === null) return $c_text_add(at, x === true ? "true" : x === false ? "false" : "null");
+  if (depth > 5000) throwTypeError("JSON.stringify cannot serialize cyclic structures.");
+  const inner = indent + gap;
+  const first = (at = $c_text_add(at, $is(x, "array") ? "[" : "{"));
+  if ($is(x, "array")) {
+    for (let i = 0; i < x.length; i++) {
+      if (i) at = $c_text_add(at, ",");
+      at = writeJSON($c_text_add(at, inner), jsonValue($at(x, i), i), gap, inner, depth + 1);
+    }
+  } else {
+    for (const key of keysOf(x, false)) {
+      const value = jsonValue(ownValue(x, key), key);
+      if (isOmitted(value)) continue;
+      if (at > first) at = $c_text_add(at, ",");
+      at = $c_text_add($c_text_quote($c_text_add(at, inner), key), gap ? ": " : ":");
+      at = writeJSON(at, value, gap, inner, depth + 1);
+    }
+  }
+  return $c_text_add(at > first ? $c_text_add(at, indent) : at, $is(x, "array") ? "]" : "}");
+}
+class JSONReader {
+  constructor(text) {
+    "use shared";
+    this.text = text;
+    this.at = 0;
+  }
+  expect(condition) {
+    "use shared";
+    if (!condition) throw new SyntaxError("JSON Parse error");
+  }
+  peek() {
+    "use shared";
+    for (; ; this.at++) {
+      const c = this.text.charCodeAt(this.at);
+      if (c !== 32 && c !== 10 && c !== 13 && c !== 9) return c;
+    }
+  }
+  eat(code) {
+    "use shared";
+    return this.peek() === code && ++this.at > 0;
+  }
+  word(word) {
+    return this.text.startsWith(word, this.at) && (this.at += word.length) > 0;
+  }
+  digits() {
+    "use shared";
+    const start = this.at;
+    while (digitValue(this.text.charCodeAt(this.at)) < 10) this.at++;
+    this.expect(this.at > start);
+  }
+  string() {
+    "use shared";
+    this.expect(this.eat(34));
+    const text = this.text;
+    for (let out = "", i = this.at; ; i++) {
+      const c = text.charCodeAt(i);
+      if (c >= 32 && c !== 34 && c !== 92) continue;
+      this.expect(c >= 32);
+      out += text.slice(this.at, i);
+      this.at = i + 1;
+      if (c === 34) return out;
+      const escape = '"\\/bfnrtu'.indexOf(text[++i] ?? "?");
+      let code = escape === 8 ? 0 : '"\\/\b\f\n\r\t'.charCodeAt(escape);
+      for (let n = 0; escape === 8 && n < 4; n++) {
+        this.expect(digitValue(text.charCodeAt(++i)) < 16);
+        code = (code << 4) | digitValue(text.charCodeAt(i));
+      }
+      this.expect(escape >= 0);
+      out += String.fromCharCode(code);
+      this.at = i + 1;
+    }
+  }
+  value() {
+    "use shared";
+    if (this.peek() === 34) return this.string();
+    if (this.eat(91)) {
+      const list = [];
+      if (this.eat(93)) return list;
+      do $push(list, this.value());
+      while (this.eat(44));
+      this.expect(this.eat(93));
+      return list;
+    }
+    if (this.eat(123)) {
+      const object = {};
+      if (this.eat(125)) return object;
+      do {
+        const key = this.string();
+        this.expect(this.eat(58));
+        object[key] = this.value();
+      } while (this.eat(44));
+      this.expect(this.eat(125));
+      return object;
+    }
+    if (this.word("true")) return true;
+    if (this.word("false")) return false;
+    if (this.word("null")) return null;
+    const start = this.at;
+    this.word("-");
+    if (!this.word("0")) this.digits();
+    if (this.word(".")) this.digits();
+    if (this.word("e") || this.word("E")) {
+      if (!this.word("+")) this.word("-");
+      this.digits();
+    }
+    return +this.text.slice(start, this.at);
+  }
+}
+implement(JSON, {
+  stringify(input, replacer, space) {
+    if (replacer != null) $unsupported("a JSON replacer");
+    const value = jsonValue(input, "");
+    if (isOmitted(value)) return;
+    const gap =
+      typeof space === "number" ? " ".repeat(clamp(space, 10)) : typeof space === "string" ? space.slice(0, 10) : "";
+    const start = $c_text_begin();
+    try {
+      return $c_text_end(start, writeJSON(start, value, gap, gap ? "\n" : "", 0));
+    } finally {
+      $c_text_reset(start);
+    }
+  },
+  parse(text, reviver) {
+    if (reviver != null) $unsupported("a JSON reviver");
+    const reader = new JSONReader(`${text}`);
+    const value = reader.value();
+    reader.expect(isNaN(reader.peek()));
+    return value;
+  },
+});
+
+// Promises. A reaction is a function without arguments, which reads the outcome from the promise it waited for.
+
+const jobs = [];
+const rejections = [];
+const PENDING = 0;
+const FULFILLED = 1;
+const REJECTED = 2;
+const INTERNAL = {};
+function drainJobs() {
+  while (jobs.length) $shift(jobs)();
+  for (const promise of rejections) if (!promise.$$handled) uncaught(promise.$$reason);
+}
+const newPromise = () => new Promise(INTERNAL);
+function settle(promise, state) {
+  promise.$$state = state;
+  const first = promise.$$first;
+  if (first === undefined) return;
+  promise.$$first = undefined;
+  $push(jobs, first);
+  if (promise.$$others) append(jobs, promise.$$others);
+  promise.$$others = undefined;
+}
+function subscribe(promise, reaction) {
+  promise.$$handled = true;
+  if (promise.$$state !== PENDING) {
+    if (promise.$$state === REJECTED) while (rejections.at(-1)?.$$handled) rejections.pop();
+    $push(jobs, reaction);
+  } else if (promise.$$first === undefined) promise.$$first = reaction;
+  else $push((promise.$$others ??= []), reaction);
+}
+function rejectPromise(promise, reason) {
+  promise.$$reason = reason;
+  if (!promise.$$handled) $push(rejections, promise);
+  settle(promise, REJECTED);
+}
+function resolvePromise(promise, value) {
+  if (value instanceof Promise) {
+    if (value === promise) return rejectPromise(promise, new TypeError("Cannot resolve a promise with itself"));
+    const inner = value;
+    return $push(jobs, () => subscribe(inner, () => follow(promise, inner)));
+  }
+  if ($is(value, "object") && typeof value.then === "function") $c_sys_trap("a thenable that is no promise");
+  fulfill(promise, value);
+}
+function fulfill(promise, value) {
+  $store(promise, "value", value);
+  settle(promise, FULFILLED);
+}
+function follow(promise, settled) {
+  settled.$$state === FULFILLED ? fulfill(promise, $load(settled, "value")) : rejectPromise(promise, settled.$$reason);
+}
+function toPromise(value) {
+  if (value instanceof Promise) return value;
+  const promise = newPromise();
+  resolvePromise(promise, value);
+  return promise;
+}
+function settledValue(promise) {
+  if (promise.$$state === REJECTED) throw promise.$$reason;
+  return $load(promise, "value");
+}
+function execute(promise, executor) {
+  let done = false;
+  const once = () => !done && (done = true);
+  const reject = reason => void (once() && rejectPromise(promise, reason));
+  try {
+    executor(value => void (once() && resolvePromise(promise, value)), reject);
+  } catch (error) {
+    reject(error);
+  }
+}
+class Promise {
+  constructor(executor) {
+    $runtimeOnly();
+    this.$$state = PENDING;
+    this.$$handled = false;
+    this.$$reason = this.$$first = this.$$others = undefined;
+    if (this.constructor !== Promise) $unsupported("extending Promise");
+    if (executor !== INTERNAL) execute(this, executor);
+  }
+  then(onValue, onError) {
+    const next = newPromise();
+    subscribe(this, () => {
+      try {
+        if (this.$$state === FULFILLED && typeof onValue === "function")
+          resolvePromise(next, onValue($load(this, "value")));
+        else if (this.$$state === REJECTED && typeof onError === "function")
+          resolvePromise(next, onError(this.$$reason));
+        else if (typeof onValue === "function") rejectPromise(next, this.$$reason);
+        else follow(next, this);
+      } catch (error) {
+        rejectPromise(next, error);
+      }
+    });
+    return next;
+  }
+  catch(onError) {
+    return this.then(undefined, onError);
+  }
+  finally(f) {
+    const after = () => toPromise(f()).then(() => settledValue(this));
+    return typeof f === "function" ? this.then(after, after) : this.then();
+  }
+  static resolve(value) {
+    return toPromise(value);
+  }
+  static reject(reason) {
+    const promise = newPromise();
+    rejectPromise(promise, reason);
+    return promise;
+  }
+  static all(items) {
+    const all = newPromise();
+    const promises = arrayFrom(items, toPromise);
+    let waiting = promises.length;
+    for (const promise of promises) {
+      subscribe(promise, () => {
+        if (all.$$state !== PENDING) return;
+        if (promise.$$state === REJECTED) rejectPromise(all, promise.$$reason);
+        else if (--waiting === 0)
+          fulfill(
+            all,
+            promises.map(p => $load(p, "value")),
+          );
+      });
+    }
+    if (!waiting) fulfill(all, []);
+    return all;
+  }
+}
+for (const key of Reflect.ownKeys(globalThis.Promise))
+  if (!(key in Promise)) Object.defineProperty(Promise, key, { get: () => $unsupported("this member of Promise") });
+Object.defineProperty(Promise.prototype, Symbol.toStringTag, { value: "Promise" });
+
+// The host. Touching any of this ends the build-time part of the program.
+
+function printable(x) {
+  if ($is(x, "object")) return $c_sys_trap("console.log of an object");
+  return Object.is(x, -0) ? "-0" : String(x);
+}
+function print(fd, items) {
+  const first = items[0];
+  if (items.length > 1 && typeof first === "string") {
+    for (let i = first.indexOf("%"); i >= 0; i = first.indexOf("%", i + 1))
+      if ("sdifoOjc%".includes(first[i + 1] ?? " ")) $c_sys_trap("a format string in console.log");
+  }
+  $c_sys_write(fd, items.map(printable).join(" ") + "\n");
+}
+let argv;
+Math.random = () => $c_sys_random();
+Object.assign(globalThis, {
+  Promise,
+  queueMicrotask: job => void $push(jobs, job),
+  Date: __host(
+    Object.assign(
+      function Date(year, month, day, hours, minutes, seconds, ms) {
+        $unsupported("Date objects");
+      },
+      { now: () => Math.floor($c_sys_clock(0)) },
+    ),
+  ),
+  performance: __host({ now: () => $c_sys_clock(1) }),
+  console: __host({ log: (...items) => print(1, items), error: (...items) => print(2, items) }),
+  process: __host({
+    get argv() {
+      "use shared";
+      if (argv) return argv;
+      const list = [$c_sys_arg(0)];
+      for (let i = 0; i < $c_sys_argc(); i++) $push(list, $c_sys_arg(i));
+      return (argv = list);
+    },
+    stdout: __host({
+      write: text => ($c_sys_write(1, typeof text === "string" ? text : $c_sys_trap("writing bytes")), true),
+    }),
+    exit: code => $c_sys_exit(code | 0),
+  }),
+  __fs: __host({
+    readFileSync(path, encoding) {
+      if (typeof path !== "string" || (encoding !== "utf8" && encoding !== "utf-8"))
+        return $c_sys_trap("readFileSync without a path and utf8");
+      const text = $c_sys_read(path);
+      if (text !== undefined) return text;
+      const error = new Error(`${$c_sys_read_error()}: cannot read '${path}'`);
+      error.code = $c_sys_read_error();
+      throw error;
+    },
+  }),
+  __annotations: { region: body => $region(body), noHeap: body => $noHeap(body) },
+});

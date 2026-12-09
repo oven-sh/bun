@@ -1,0 +1,911 @@
+// Syntax tree to register code. Parameter 0 is the closure, 1 is `this`, and the arguments follow.
+
+import { HIDDEN, isFunction, needsCell, type Fn, type Node, type Scope, type Var } from "./scope";
+import type { Closure, Global, Snapshot } from "./snapshot";
+import { liveRegisters, type RegBlock } from "./ssa";
+import { TYPEOF } from "./types";
+
+/** A function, and the build-time closure whose variables it sees as globals. */
+export interface Code {
+  fn: Fn;
+  root: Closure;
+  /** The entry that continues a suspended generator or async function. */
+  resume?: RegBlock;
+}
+
+/** As an argument count: the arguments come as one array. */
+export const SPREAD = -1;
+
+type Reg = number;
+type Args = { regs: Reg[]; spread: boolean };
+type Handling = Pick<RegBlock, "handler" | "guarded">;
+interface Control extends Handling {
+  labels?: string[];
+  break?: RegBlock;
+  continue?: RegBlock;
+  unlabeled?: boolean;
+  cleanup?: () => void;
+}
+
+const COMPARISONS: Record<string, string> = { "<": "lt", "<=": "le", ">": "gt", ">=": "ge", "===": "seq", "==": "leq" };
+const VALUE = HIDDEN + "value";
+const READY = HIDDEN + "ready";
+const STATE = HIDDEN + "state";
+const captureKey = (v: Var) => `${HIDDEN}${v.name}_${v.id}`;
+const implicitVar = (fn: Fn, name: string) => fn.scope.parent!.vars.get(name);
+
+export const isVariadic = (fn: Fn) =>
+  !!implicitVar(fn, "arguments")?.refs.length || fn.node.params?.at(-1)?.type === "RestElement";
+export const usesThis = (fn: Fn) => !!implicitVar(fn, "this")?.refs.length;
+export const hasDirective = (fn: Fn, text: string) => fn.prelude && fn.node.body.body?.[0]?.directive === text;
+
+let nextSite = 1;
+
+export class Lowering {
+  handling: Handling = { handler: null, guarded: false };
+  block = this.newBlock();
+  entry = this.block;
+  nextReg = 0;
+  regs = new Map<Var, Reg>();
+  /** `arguments` and rest parameters that never have to become an array. */
+  lists = new Map<Var, Reg[]>();
+  controls: Control[] = [];
+  suspensions: RegBlock[] = [];
+  chainExit: RegBlock | null = null;
+  node: Node;
+  fn: Fn;
+  self = 0;
+  receiver = 0;
+  frame = this.nextReg++;
+  sentMode = this.nextReg++;
+  sentValue = this.nextReg++;
+  promise = 0;
+
+  constructor(
+    public snapshot: Snapshot,
+    public code: Code,
+    argc: number,
+  ) {
+    const fn = (this.fn = code.fn);
+    const n = (this.node = fn.node);
+    this.self = this.emit("param", [], 0);
+    this.receiver = this.emit("param", [], 1);
+    const args = Array.from({ length: argc === SPREAD ? 1 : argc }, (_, i) => this.emit("param", [], i + 2));
+    if (n.async && n.generator) this.unsupported("async generators");
+    if (fn.self) this.initialize(fn.self, this.self);
+    if (usesThis(fn)) this.initialize(implicitVar(fn, "this")!, this.receiver);
+    const body = () => {
+      if (!fn.parent) this.topLevel();
+      else {
+        this.enter(fn.scope);
+        if (fn.classNode && !fn.classNode.superClass) this.classFields();
+        this.parameters({ regs: args, spread: argc === SPREAD });
+        if (n.generator) this.afterYield(this.suspend());
+        if (n.expression) return this.return(this.expr(n.body));
+        this.statements(n.body.body, fn.scope);
+      }
+      this.return(this.const(undefined));
+    };
+    if (n.async) {
+      this.promise = this.helper("newPromise");
+      this.suspend();
+      this.try(true, body, error => this.helper("rejectPromise", this.promise, error));
+    } else body();
+    this.end("ret", [this.const(undefined)]);
+    if (this.suspensions.length) this.splitCoroutine();
+  }
+
+  newBlock(): RegBlock {
+    return { instrs: [], succs: [], ...this.handling };
+  }
+  emit(op: string, args: Reg[] = [], x?: unknown, dst = this.nextReg++): Reg {
+    this.block.instrs.push({ op, dst, args, x, site: nextSite++, node: this.node });
+    return dst;
+  }
+  end(op: string, args: Reg[], succs: RegBlock[] = []) {
+    this.emit(op, args);
+    this.block.succs = succs;
+    this.block = this.newBlock();
+  }
+  jump(to: RegBlock) {
+    this.end("jmp", [], [to]);
+  }
+  fallInto(to = this.newBlock()) {
+    this.jump(to);
+    this.block = to;
+  }
+  setHandling({ handler, guarded }: Handling) {
+    this.handling = { handler, guarded };
+    this.fallInto();
+  }
+  move(dst: Reg, value: Reg) {
+    this.emit("mov", [value], null, dst);
+    if (this.handling.handler) this.fallInto();
+  }
+  const(value: unknown) {
+    return typeof value === "bigint" ? this.unsupported("BigInt") : this.emit("const", [], value);
+  }
+  unsupported(what: string) {
+    return this.emit("unsupported", [], what);
+  }
+  helper(name: string, ...args: Reg[]) {
+    return this.emit("call", [this.const(this.snapshot.prelude(name)), this.const(undefined), ...args], {});
+  }
+  is(value: Reg, kind: string) {
+    return this.emit("is", [value], kind);
+  }
+  get(object: Reg, key: Reg) {
+    this.emit("nonnull", [object]);
+    return this.emit("get", [object, key]);
+  }
+  invoke(object: Reg, key: string, ...regs: Reg[]) {
+    return this.call(this.get(object, this.const(key)), object, { regs, spread: false });
+  }
+  call(callee: Reg, receiver: Reg, { regs, spread }: Args, explicitThis = false) {
+    this.emit("callable", [callee]);
+    return this.emit("call", [callee, receiver, ...regs], { spread, explicitThis });
+  }
+
+  branch(test: Node | Reg, yes: RegBlock, no: RegBlock): void {
+    if (test.type === "UnaryExpression" && test.operator === "!") return this.branch(test.argument, no, yes);
+    if (test.operator === "!==" || test.operator === "!=")
+      return this.branch({ ...test, operator: test.operator.replace("!", "=") }, no, yes);
+    if (test.operator === "&&" || test.operator === "||") {
+      const right = this.newBlock();
+      test.operator === "&&" ? this.branch(test.left, right, no) : this.branch(test.left, yes, right);
+      this.block = right;
+      return this.branch(test.right, yes, no);
+    }
+    const value = typeof test === "number" ? test : this.expr(test);
+    const edges = [this.newBlock(), this.newBlock()];
+    this.end("br", [value], edges);
+    [yes, no].forEach((target, i) => {
+      this.block = edges[i];
+      this.jump(target);
+    });
+  }
+  if(test: Node | Reg, yes?: () => Reg | void, no?: () => Reg | void): Reg {
+    const result = this.nextReg++;
+    const arms = [this.newBlock(), this.newBlock()];
+    const done = this.newBlock();
+    this.branch(test, arms[0], arms[1]);
+    [yes, no].forEach((body, i) => {
+      this.block = arms[i];
+      const value = body?.();
+      if (value !== undefined) this.emit("mov", [value], null, result);
+      this.jump(done);
+    });
+    this.block = done;
+    return result;
+  }
+  try(guarded: boolean, body: () => void, onError: (error: Reg) => void) {
+    const outer = this.handling;
+    const handler = this.newBlock();
+    const done = this.newBlock();
+    this.setHandling({ handler, guarded: guarded || outer.guarded });
+    body();
+    this.handling = outer;
+    this.jump(done);
+    this.block = handler;
+    onError(this.emit("catch"));
+    this.fallInto(done);
+  }
+  within(control: Partial<Control>, body: () => void) {
+    this.controls.push({ ...control, ...this.handling });
+    body();
+    this.controls.pop();
+  }
+  /** Runs the cleanups of everything above `depth`, then `exit`. */
+  leave(depth: number, exit: () => void) {
+    const { controls, handling } = this;
+    for (let i = controls.length - 1; i > depth; i--) {
+      if (!controls[i].cleanup) continue;
+      this.controls = controls.slice(0, i);
+      this.setHandling(controls[i]);
+      controls[i].cleanup!();
+    }
+    exit();
+    this.controls = controls;
+    this.setHandling(handling);
+  }
+  return(value: Reg) {
+    this.leave(-1, () => {
+      if (this.fn.node.async) this.helper("resolvePromise", this.promise, value);
+      else if (this.fn.node.generator) this.emit("store", [this.frame, value], HIDDEN + "result");
+      else return this.end("ret", [value]);
+      this.end("ret", [this.const(false)]);
+    });
+  }
+
+  // Variables
+
+  reg(v: Var): Reg {
+    if (!this.regs.has(v)) this.regs.set(v, this.nextReg++);
+    return this.regs.get(v)!;
+  }
+  global(v: Var): Global | undefined {
+    const { root } = this.code;
+    let owner: Fn | null = v.fn;
+    while (owner && owner !== root.fn) owner = owner.parent;
+    if (!owner || (v.captured && v.scope === this.snapshot.main.scope)) return this.snapshot.global(v, root.env);
+  }
+  /** The variable's value, or its cell if it has one. */
+  holder(v: Var): Reg {
+    return v.fn === this.fn ? this.emit("mov", [this.reg(v)]) : this.emit("load", [this.self], captureKey(v));
+  }
+  newCell(v: Var, key: string, value: Reg) {
+    this.move(this.reg(v), this.emit("cell", [value], { v, keys: [key] }));
+  }
+  enter(scope: Scope) {
+    for (const v of scope.vars.values()) {
+      if (!v.early || this.global(v)) continue;
+      if (!needsCell(v)) this.move(this.reg(v), this.const(undefined));
+      else if (v.kind === "var") this.newCell(v, VALUE, this.const(undefined));
+      else this.newCell(v, READY, this.const(false));
+    }
+  }
+  initialize(v: Var, value: Reg) {
+    const global = this.global(v);
+    if (global) this.emit("gset", [value], global);
+    else if (!needsCell(v)) this.move(this.reg(v), value);
+    else if (!v.early) this.newCell(v, VALUE, value);
+    else {
+      this.emit("store", [this.holder(v), value], VALUE);
+      if (v.kind !== "var") this.emit("store", [this.holder(v), this.const(true)], READY);
+    }
+  }
+  checkReady(id: Node) {
+    const v: Var = id.v;
+    const fail = () =>
+      this.helper("throwReferenceError", this.const(`Cannot access '${v.name}' before initialization.`));
+    const global = this.global(v);
+    if (global) global.initialized || this.if(this.emit("gready", [], global), undefined, fail);
+    else if (!v.early || v.kind === "var") return;
+    else if (needsCell(v)) this.if(this.emit("load", [this.holder(v)], READY), undefined, fail);
+    else if (v.kind !== "function" && id.start < v.ready) {
+      let inPattern = id;
+      while (inPattern && inPattern.type !== "AssignmentPattern") inPattern = inPattern.parent;
+      if (!inPattern) fail();
+    }
+  }
+  read(id: Node): Reg {
+    const v: Var | undefined = id.v;
+    if (!v) {
+      if (this.snapshot.missingGlobals.has(id.name)) return this.unsupported(`the global ${id.name}`);
+      if (id.name in this.snapshot.realm) return this.const(this.snapshot.realm[id.name]);
+      return this.helper("throwReferenceError", this.const(`${id.name} is not defined`));
+    }
+    if (this.lists.has(v)) return this.emit("array", this.lists.get(v));
+    this.checkReady(id);
+    const global = this.global(v);
+    if (global) return global.constant ? this.const(global.value) : this.emit("gget", [], global);
+    return needsCell(v) ? this.emit("load", [this.holder(v)], VALUE) : this.holder(v);
+  }
+  write(id: Node, value: Reg): unknown {
+    const v: Var | undefined = id.v;
+    if (!v) return this.unsupported(`assignment to the global ${id.name}`);
+    this.checkReady(id);
+    if (v.kind === "const" || v.kind === "self")
+      return this.helper("throwTypeError", this.const("Attempted to assign to readonly property."));
+    const global = this.global(v);
+    if (global) this.emit("gset", [value], global);
+    else if (needsCell(v)) this.emit("store", [this.holder(v), value], VALUE);
+    else this.move(this.reg(v), value);
+  }
+  key(n: Node): Reg {
+    const key = n.key ?? n.property;
+    return n.computed ? this.expr(key) : this.const(key.slot ?? key.name ?? String(key.value));
+  }
+  branded(member: Node, object: Reg): Reg {
+    if (!member.property.slot || (this.fn.classNode && member.object.type === "ThisExpression")) return object;
+    const fail = () => this.helper("throwTypeError", this.const("Cannot access invalid private field"));
+    this.if(
+      this.is(object, "%object"),
+      () => this.if(this.emit("has", [object, this.key(member)]), undefined, fail),
+      fail,
+    );
+    return object;
+  }
+  place(n: Node): { read(): Reg; write(value: Reg): unknown } {
+    if (n.type === "Identifier") return { read: () => this.read(n), write: value => this.write(n, value) };
+    const object = this.expr(n.object);
+    const key = this.key(n);
+    this.branded(n, object);
+    return {
+      read: () => this.get(object, key),
+      write: value => {
+        this.emit("nonnull", [object]);
+        this.emit("set", [object, key, value]);
+      },
+    };
+  }
+  bind(p: Node, value: Reg, declaring: boolean): unknown {
+    switch (p.type) {
+      case "AssignmentPattern": {
+        const chosen = this.if(
+          this.is(value, "undefined"),
+          () => this.expr(p.right),
+          () => value,
+        );
+        return this.bind(p.left, chosen, declaring);
+      }
+      case "ArrayPattern": {
+        const count = p.elements.at(-1)?.type === "RestElement" ? -1 : p.elements.length;
+        const list = this.if(
+          this.is(value, "%array"),
+          () => value,
+          () => this.helper("take", value, this.const(count)),
+        );
+        return p.elements.forEach((e: Node, i: number) => {
+          if (e?.type === "RestElement") this.bind(e.argument, this.helper("tail", list, this.const(i)), declaring);
+          else if (e) this.bind(e, this.get(list, this.const(i)), declaring);
+        });
+      }
+      case "ObjectPattern": {
+        this.emit("nonnull", [value]);
+        const keys: Reg[] = [];
+        for (const q of p.properties) {
+          if (q.type === "RestElement") {
+            const rest = this.emit("object", [], { keys: [] });
+            this.emit("copy", [rest, value]);
+            for (const key of keys) this.emit("delete", [rest, key]);
+            this.bind(q.argument, rest, declaring);
+          } else {
+            keys.push(this.key(q));
+            this.bind(q.value, this.get(value, keys.at(-1)!), declaring);
+          }
+        }
+        return;
+      }
+    }
+    return declaring ? this.initialize(p.v, value) : this.place(p).write(value);
+  }
+
+  // Functions
+
+  topLevel() {
+    for (const v of this.fn.scope.vars.values()) {
+      if (v.captured || !v.refs.some(r => r.node.start >= this.snapshot.rest[0]?.start)) continue;
+      this.move(this.reg(v), this.const(this.snapshot.global(v, this.snapshot.env).value));
+    }
+    for (const s of this.snapshot.rest) this.statement(s);
+  }
+  parameters({ regs, spread }: Args) {
+    const list = (target: Node, from: number) => {
+      const v: Var | undefined = target.v;
+      const onlyRead = ({ node }: Var["refs"][0]) => {
+        const p = node.parent;
+        if (p.type === "SpreadElement") return true;
+        if (p.type === "CallExpression") return p.callee.property?.name === "apply" && p.arguments[1] === node;
+        const q = p.parent;
+        const isRead =
+          q.left === p ? /Binary|Logical/.test(q.type) : /Binary|Logical|Conditional|Declarator/.test(q.type);
+        return (
+          p.object === node && isRead && (p.computed ? p.property.type === "Literal" : p.property.name === "length")
+        );
+      };
+      if (spread) this.bind(target, this.helper("tail", regs[0], this.const(from)), true);
+      else if (v && !v.captured && !v.reassigned && (this.fn.prelude || v.refs.every(onlyRead)))
+        this.lists.set(v, regs.slice(from));
+      else this.bind(target, this.emit("array", regs.slice(from)), true);
+    };
+    const all = implicitVar(this.fn, "arguments");
+    // `arguments` is an array here, which only these uses cannot tell.
+    const asList = ({ parent: p }: Node): boolean =>
+      (p.init?.v === all && p.id.v?.refs.every((r: Var["refs"][0]) => asList(r.node))) ||
+      /^(SpreadElement|ForOfStatement)$/.test(p.type) ||
+      p.computed ||
+      /^(length|apply|call|from)$/.test((p.callee ?? p).property?.name);
+    if (all?.refs.some(r => !asList(r.node))) this.unsupported("this use of arguments");
+    if (all?.refs.length) list({ v: all }, 0);
+    this.fn.node.params.forEach((p: Node, i: number) => {
+      if (p.type === "RestElement") list(p.argument, i);
+      else this.bind(p, spread ? this.get(regs[0], this.const(i)) : (regs[i] ?? this.const(undefined)), true);
+    });
+  }
+  classFields() {
+    for (const m of this.fn.classNode.body.body) {
+      if (m.type !== "PropertyDefinition" || m.static) continue;
+      const key = m.computed && m.key.type !== "Literal" ? this.unsupported("computed class fields") : this.key(m);
+      const value = m.value ? this.expr(m.value) : this.const(undefined);
+      this.emit("set", [this.receiver, key, value], m.value ? "define" : "declare");
+    }
+  }
+  closure(n: Node): Reg {
+    const captures = [...(n.fn as Fn).free].filter(v => !this.global(v));
+    const code = { fn: n.fn, root: this.code.root };
+    return this.emit(
+      "closure",
+      captures.map(v => this.holder(v)),
+      { code, keys: captures.map(captureKey) },
+    );
+  }
+  suspend(): Reg {
+    this.fallInto();
+    this.suspensions.push(this.block);
+    this.fallInto();
+    return this.emit("mov", [this.sentValue]);
+  }
+  afterYield(sent: Reg): Reg {
+    const mode = (n: number) => this.emit("seq", [this.sentMode, this.const(n)]);
+    this.if(mode(1), () => this.end("throw", [sent]));
+    this.if(mode(2), () => this.return(sent));
+    return sent;
+  }
+  yield(value: Reg): Reg {
+    this.emit("store", [this.frame, value], VALUE);
+    return this.afterYield(this.suspend());
+  }
+  /** The frame is a closure whose fields are the registers that live across a suspension. */
+  splitCoroutine() {
+    const live = liveRegisters(this.entry);
+    this.handling = { handler: null, guarded: false };
+    const resume = (this.block = this.newBlock());
+    this.emit("param", [], 0, this.frame);
+    this.emit("param", [], 2, this.sentMode);
+    this.emit("param", [], 3, this.sentValue);
+    const state = this.emit("load", [this.frame], STATE);
+    this.emit("store", [this.frame, this.const(-1)], STATE);
+    this.suspensions.forEach((point, index) => {
+      const next = point.succs[0];
+      if (!live.has(next)) return;
+      const saved = [...live.get(next)!].filter(r => r > this.sentValue);
+      const keys = saved.map(r => HIDDEN + r);
+      this.if(this.emit("seq", [state, this.const(index)]), () => {
+        saved.forEach((r, i) => this.emit("take", [this.frame], keys[i], r));
+        this.jump(next);
+      });
+      const dispatch = this.block;
+      this.block = Object.assign(point, { instrs: [], handler: null });
+      if (index) {
+        saved.forEach((r, i) => this.emit("store", [this.frame, r], keys[i]));
+        this.emit("store", [this.frame, this.const(index)], STATE);
+        this.end("ret", [this.const(true)]);
+      } else {
+        const frame = this.emit("closure", [this.const(0), this.const(undefined), ...saved], {
+          code: { ...this.code, resume },
+          keys: [STATE, HIDDEN + "result", ...keys],
+        });
+        const { async } = this.fn.node;
+        if (async) this.emit("call", [frame, this.const(undefined)], {});
+        this.end("ret", [async ? this.promise : this.helper("newGenerator", frame)]);
+      }
+      this.block = dispatch;
+    });
+    this.afterYield(this.sentValue);
+    this.end("ret", [this.const(false)]);
+  }
+
+  // Statements
+
+  statements(list: Node[], scope: Scope) {
+    let next = 0;
+    for (const s of list) {
+      for (let f; (f = scope.functions[next]) && f.createdAt < s.start; next++)
+        this.initialize(f.id.v, this.closure(f));
+      this.statement(s);
+    }
+  }
+  iterate(source: Reg, labels: string[], body: (value: Reg) => void): Reg {
+    const indexed = () => this.is(iterator, "%indexed");
+    const iterator = this.if(
+      this.is(source, "%indexed"),
+      () => source,
+      () => this.helper("iterate", source),
+    );
+    const index = this.const(0);
+    const [head, next, done] = [this.newBlock(), this.newBlock(), this.newBlock()];
+    const stop = () => this.jump(done);
+    this.fallInto(head);
+    const value = this.if(
+      indexed(),
+      () => {
+        this.if(this.emit("lt", [index, this.get(iterator, this.const("length"))]), undefined, stop);
+        const element = this.emit("at", [iterator, index]);
+        this.move(index, this.emit("binary", [index, this.const(1)], "+"));
+        return element;
+      },
+      () => {
+        this.if(this.invoke(iterator, HIDDEN + "step"), undefined, stop);
+        return this.invoke(iterator, HIDDEN + "current");
+      },
+    );
+    const close = (how: string) => void this.if(indexed(), undefined, () => this.invoke(iterator, HIDDEN + how));
+    this.within({ labels, break: done, unlabeled: true }, () =>
+      this.within({ labels, continue: next, unlabeled: true, cleanup: () => close("close") }, () =>
+        this.try(
+          false,
+          () => body(value),
+          error => {
+            close("abandon");
+            this.end("throw", [error]);
+          },
+        ),
+      ),
+    );
+    this.fallInto(next);
+    this.jump(head);
+    this.block = done;
+    return iterator;
+  }
+  statement(n: Node, labels: string[] = []): void {
+    this.node = n;
+    switch (n.type) {
+      case "EmptyStatement":
+      case "DebuggerStatement":
+      case "FunctionDeclaration":
+        return;
+      case "ExpressionStatement":
+        return void (n.directive || this.expr(n.expression));
+      case "BlockStatement":
+        this.enter(n.scope);
+        return this.statements(n.body, n.scope);
+      case "VariableDeclaration":
+        if (n.kind.includes("using")) this.unsupported("using");
+        for (const d of n.declarations)
+          if (d.init || n.kind !== "var") this.bind(d.id, d.init ? this.expr(d.init) : this.const(undefined), true);
+        return;
+      case "ReturnStatement":
+        return this.return(n.argument ? this.expr(n.argument) : this.const(undefined));
+      case "ThrowStatement":
+        return this.end("throw", [this.expr(n.argument)]);
+      case "IfStatement":
+        return void this.if(
+          n.test,
+          () => this.statement(n.consequent),
+          () => void (n.alternate && this.statement(n.alternate)),
+        );
+      case "LabeledStatement": {
+        const done = this.newBlock();
+        this.within({ labels: [n.label.name], break: done }, () => this.statement(n.body, [...labels, n.label.name]));
+        return this.fallInto(done);
+      }
+      case "BreakStatement":
+      case "ContinueStatement": {
+        const kind = n.type === "BreakStatement" ? "break" : "continue";
+        const depth = this.controls.findLastIndex(
+          c => c[kind] && (n.label ? c.labels!.includes(n.label.name) : c.unlabeled),
+        );
+        const target = this.controls[depth][kind]!;
+        return this.leave(depth, () => this.jump(target));
+      }
+      case "WhileStatement":
+      case "DoWhileStatement":
+      case "ForStatement": {
+        if (n.scope) this.enter(n.scope);
+        if (n.init) n.init.type === "VariableDeclaration" ? this.statement(n.init) : this.expr(n.init);
+        const freshBindings = () => {
+          for (const v of n.scope?.vars.values() ?? []) {
+            if (!needsCell(v)) continue;
+            const value = this.emit("load", [this.holder(v)], VALUE);
+            if (v.early) this.newCell(v, READY, this.const(false));
+            this.initialize(v, value);
+          }
+        };
+        freshBindings();
+        const [head, body, next, done] = [this.newBlock(), this.newBlock(), this.newBlock(), this.newBlock()];
+        this.jump(n.type === "DoWhileStatement" ? body : head);
+        this.block = head;
+        n.test ? this.branch(n.test, body, done) : this.jump(body);
+        this.block = body;
+        this.within({ labels, break: done, continue: next, unlabeled: true }, () => this.statement(n.body));
+        this.fallInto(next);
+        freshBindings();
+        if (n.update) this.expr(n.update);
+        this.jump(head);
+        this.block = done;
+        return;
+      }
+      case "ForInStatement":
+      case "ForOfStatement": {
+        if (n.await || n.left.kind?.includes("using")) this.unsupported("for await, using");
+        const subject = this.expr(n.right);
+        const keys = n.type === "ForInStatement";
+        this.iterate(keys ? this.helper("keysOf", subject, this.const(true)) : subject, labels, value => {
+          const body = () => {
+            this.enter(n.scope);
+            this.bind(n.left.declarations?.[0].id ?? n.left, value, !!n.left.declarations);
+            this.statement(n.body);
+          };
+          keys ? this.if(this.helper("stillHas", subject, value), body) : body();
+        });
+        return;
+      }
+      case "SwitchStatement": {
+        const value = this.expr(n.discriminant);
+        this.enter(n.scope);
+        for (const f of n.scope.functions) this.initialize(f.id.v, this.closure(f));
+        const bodies: RegBlock[] = n.cases.map(() => this.newBlock());
+        const done = this.newBlock();
+        n.cases.forEach((c: Node, i: number) => {
+          if (c.test) this.if(this.emit("seq", [value, this.expr(c.test)]), () => this.jump(bodies[i]));
+        });
+        this.jump(bodies[n.cases.findIndex((c: Node) => !c.test)] ?? done);
+        this.within({ labels, break: done, unlabeled: true }, () =>
+          n.cases.forEach((c: Node, i: number) => {
+            this.fallInto(bodies[i]);
+            for (const s of c.consequent) this.statement(s);
+          }),
+        );
+        return this.fallInto(done);
+      }
+      case "TryStatement": {
+        const block = () => this.statement(n.block);
+        const caught = () =>
+          this.try(true, block, error => {
+            this.enter(n.handler.scope);
+            if (n.handler.param) this.bind(n.handler.param, error, true);
+            this.statement(n.handler.body);
+          });
+        if (!n.finalizer) return caught();
+        const cleanup = () => this.statement(n.finalizer);
+        this.controls.push({ cleanup, ...this.handling });
+        this.try(true, n.handler ? caught : block, error => {
+          this.controls.pop();
+          cleanup();
+          this.end("throw", [error]);
+        });
+        return cleanup();
+      }
+    }
+    this.unsupported(n.type === "ClassDeclaration" ? "a class created at run time" : n.type);
+  }
+
+  // Expressions
+
+  args(nodes: Node[]): Args {
+    const regs: Reg[] = [];
+    let array: Reg | undefined;
+    for (const n of nodes) {
+      const known = n?.type === "SpreadElement" ? this.lists.get(n.argument.v) : n && [this.expr(n)];
+      if (known) for (const r of known) array === undefined ? regs.push(r) : this.emit("push", [array, r]);
+      else if (n) this.helper("append", (array ??= this.emit("array", regs)), this.expr(n.argument));
+      else this.helper("appendHole", (array ??= this.emit("array", regs)));
+    }
+    return array === undefined ? { regs, spread: false } : { regs: [array], spread: true };
+  }
+  optional(n: Node, value: Reg): Reg {
+    if (n.optional) this.if(this.is(value, "%nullish"), () => this.jump(this.chainExit!));
+    return value;
+  }
+  superMember(n: Node): Reg {
+    const { home, fn } = this.code.root;
+    if (!home || !Object.getPrototypeOf(home) || n.computed || n.object.v.fn !== fn)
+      return this.unsupported("this use of super");
+    const parent = Object.getPrototypeOf(home);
+    const getter = (Object.prototype as any).__lookupGetter__.call(parent, n.property.name);
+    if (getter) return this.call(this.const(getter), this.read(n.object), this.args([]));
+    return this.get(this.const(parent), this.key(n));
+  }
+  intrinsic(name: string, nodes: Node[]): Reg {
+    if (name === "is") return this.is(this.expr(nodes[0]), "%" + nodes[1].value);
+    if (name === "unsupported") return this.unsupported(nodes[0].value);
+    if (name === "call") return this.call(this.expr(nodes[0]), this.expr(nodes[1]), this.args(nodes.slice(2)));
+    if (name === "load") return this.emit("load", [this.expr(nodes[0])], HIDDEN + nodes[1].value);
+    if (name === "store")
+      return this.emit("store", [this.expr(nodes[0]), this.expr(nodes[2])], HIDDEN + nodes[1].value);
+    const { regs } = this.args(nodes);
+    if (name === "region" || name === "noHeap") {
+      this.emit("callable", regs);
+      return this.emit("call", [regs[0], this.const(undefined)], { [name]: true });
+    }
+    if (name === "min" || name === "max") return this.emit("binary", regs, name);
+    if (name === "hasOwn") return this.emit("has", regs, "own");
+    return name.startsWith("c_") ? this.emit("native", regs, name.slice(2)) : this.emit(name, regs);
+  }
+  callExpression(n: Node): Reg {
+    const callee = n.callee;
+    const { realm } = this.snapshot;
+    if (this.fn.prelude && !callee.v && callee.name?.[0] === "$")
+      return this.intrinsic(callee.name.slice(1), n.arguments);
+    if (callee.type === "Super") {
+      if (!this.fn.classNode) return this.unsupported("super() in an arrow function");
+      const parent = this.emit("prototypeOf", [this.self]);
+      const { regs, spread } = this.args(n.arguments);
+      this.emit("call", [parent, this.receiver, ...regs], { spread, explicitThis: true, super: true });
+      this.classFields();
+      return this.receiver;
+    }
+    if (callee.type === "ChainExpression") return this.unsupported("a call of a parenthesized optional chain");
+    if (callee.type !== "MemberExpression")
+      return this.call(this.optional(n, this.expr(callee)), this.const(undefined), this.args(n.arguments));
+    if (callee.object.type === "Super")
+      return this.call(this.optional(n, this.superMember(callee)), this.read(callee.object), this.args(n.arguments));
+
+    const name = callee.computed ? null : callee.property.name;
+    const single = (args: Node[]) => args.length === 1 && args[0].type !== "SpreadElement";
+    const made = callee.object;
+    if (
+      name === "fill" &&
+      made.callee?.name === "Array" &&
+      !made.callee.v &&
+      single(made.arguments) &&
+      single(n.arguments)
+    )
+      return this.helper("filled", this.expr(made.arguments[0]), this.expr(n.arguments[0]));
+
+    const object = this.branded(callee, this.optional(callee, this.expr(callee.object)));
+    const method = this.optional(n, this.get(object, this.key(callee)));
+    const [first, ...rest] = n.arguments;
+    const ordinary = () => this.call(method, object, this.args(n.arguments));
+    const forwarded = name === "apply" && rest.length === 1 && this.lists.get(rest[0].v);
+    if (!first || first.type === "SpreadElement" || (name !== "call" && !forwarded)) return ordinary();
+    return this.if(
+      this.emit("seq", [method, this.const(realm.Function.prototype[name])]),
+      () => this.call(object, this.expr(first), forwarded ? { regs: forwarded, spread: false } : this.args(rest), true),
+      ordinary,
+    );
+  }
+  objectLiteral(n: Node): Reg {
+    const keys: string[] = [];
+    const values: Reg[] = [];
+    let object: Reg | undefined;
+    let tag = "";
+    for (const p of n.properties) {
+      const name = p.key && !p.computed ? String(p.key.name ?? p.key.value) : undefined;
+      if (p.kind === "get" || p.kind === "set" || name === "__proto__")
+        return this.unsupported("an accessor or __proto__ in a run-time object literal");
+      if (object === undefined && name !== undefined && !keys.includes(name)) {
+        keys.push(name);
+        values.push(this.expr(p.value));
+        if (/^(kind|type|tag)$/.test(name) && p.value.type === "Literal") tag += p.value.raw;
+        continue;
+      }
+      object ??= this.emit("object", values, { keys, open: true });
+      if (p.type === "SpreadElement") this.emit("copy", [object, this.expr(p.argument)]);
+      else this.emit("set", [object, this.key(p), this.expr(p.value)], "define");
+    }
+    return object ?? this.emit("object", values, { keys, tag });
+  }
+  typeofOperand(n: Node): Reg {
+    const undeclared = n.type === "Identifier" && !n.v && !(n.name in this.snapshot.realm);
+    return undeclared ? this.const(undefined) : this.expr(n);
+  }
+  binaryExpression(n: Node): Reg {
+    const { operator: op, left, right } = n;
+    if (op === "!==" || op === "!=") return this.emit("not", [this.expr({ ...n, operator: op.replace("!", "=") })]);
+    if (op === "===" || op === "==") {
+      for (const [a, b] of [
+        [left, right],
+        [right, left],
+      ]) {
+        if (a.operator === "typeof" && TYPEOF.includes(b.value))
+          return this.is(this.typeofOperand(a.argument), b.value);
+        if (op === "==" && (b.raw === "null" || (b.name === "undefined" && !b.v)))
+          return this.is(this.expr(a), "%nullish");
+      }
+    }
+    const a = left.slot ? this.const(left.slot) : this.expr(left);
+    const b = this.expr(right);
+    if (op === "instanceof") return this.emit(op, [a, b]);
+    if (op === "in") {
+      this.if(this.is(b, "%object"), undefined, () => this.helper("throwTypeError", this.const("Not an Object.")));
+      return this.emit("has", [b, a]);
+    }
+    return op in COMPARISONS ? this.emit(COMPARISONS[op], [a, b]) : this.emit("binary", [a, b], op);
+  }
+  logical(op: string, left: Reg, right: () => Reg): Reg {
+    if (op === "||") return this.if(left, () => left, right);
+    return this.if(op === "??" ? this.is(left, "%nullish") : left, right, () => left);
+  }
+  expr(n: Node): Reg {
+    const outer = this.node;
+    this.node = n;
+    const value = isFunction(n) ? this.closure(n) : this.#expr(n);
+    this.node = outer;
+    return value;
+  }
+  #expr(n: Node): Reg {
+    switch (n.type) {
+      case "Literal": {
+        if (!n.regex) return this.const(n.value);
+        const pattern = this.snapshot.prelude("compilePattern")(n.regex.pattern, n.regex.flags);
+        return pattern.error ? this.unsupported(pattern.error) : this.helper("regExpLiteral", this.const(pattern));
+      }
+      case "Identifier":
+      case "ThisExpression":
+        return this.read(n);
+      case "TemplateLiteral": {
+        const parts: Reg[] = [];
+        n.quasis.forEach((q: Node, i: number) => {
+          if (q.value.cooked || !n.expressions.length) parts.push(this.const(q.value.cooked));
+          if (!q.tail) parts.push(this.emit("tostring", [this.expr(n.expressions[i])]));
+        });
+        return parts.length === 1 ? parts[0] : this.emit("concat", parts);
+      }
+      case "ArrayExpression": {
+        const { regs, spread } = this.args(n.elements);
+        return spread ? regs[0] : this.emit("array", regs);
+      }
+      case "ObjectExpression":
+        return this.objectLiteral(n);
+      case "SequenceExpression":
+        return n.expressions.map((e: Node) => this.expr(e)).at(-1);
+      case "ConditionalExpression":
+        return this.if(
+          n.test,
+          () => this.expr(n.consequent),
+          () => this.expr(n.alternate),
+        );
+      case "LogicalExpression":
+        return this.logical(n.operator, this.expr(n.left), () => this.expr(n.right));
+      case "BinaryExpression":
+        return this.binaryExpression(n);
+      case "UnaryExpression": {
+        if (n.operator === "typeof") return this.emit("typeof", [this.typeofOperand(n.argument)]);
+        if (n.operator === "-" && typeof n.argument.value === "number") return this.const(-n.argument.value);
+        if (n.operator === "delete") {
+          if (n.argument.type !== "MemberExpression") return this.unsupported("this use of delete");
+          const operands = [this.expr(n.argument.object), this.key(n.argument)];
+          this.emit("nonnull", [operands[0]]);
+          this.emit("delete", operands);
+          return this.const(true);
+        }
+        const value = this.expr(n.argument);
+        if (n.operator === "void") return this.const(undefined);
+        if (n.operator === "!" || n.operator === "+")
+          return this.emit(n.operator === "!" ? "not" : "tonumber", [value]);
+        return this.emit("binary", [value, this.const(-1)], n.operator === "-" ? "*" : "^");
+      }
+      case "UpdateExpression": {
+        const place = this.place(n.argument);
+        const before = this.emit("tonumber", [place.read()]);
+        const after = this.emit("binary", [before, this.const(1)], n.operator[0]);
+        place.write(after);
+        return n.prefix ? after : before;
+      }
+      case "AssignmentExpression": {
+        const op = n.operator.slice(0, -1);
+        const place = n.left.type.endsWith("Pattern") ? null : this.place(n.left);
+        const assign = (value: Reg) => (place ? place.write(value) : this.bind(n.left, value, false), value);
+        if (!op) return assign(this.expr(n.right));
+        if (["&&", "||", "??"].includes(op)) return this.logical(op, place!.read(), () => assign(this.expr(n.right)));
+        return assign(this.emit("binary", [place!.read(), this.expr(n.right)], op));
+      }
+      case "MemberExpression": {
+        if (n.object.type === "Super") return this.superMember(n);
+        const list = this.lists.get(n.object.v);
+        if (list && !n.computed && n.property.name === "length") return this.const(list.length);
+        if (list && typeof n.property.value === "number") return list[n.property.value] ?? this.const(undefined);
+        return this.get(this.branded(n, this.optional(n, this.expr(n.object))), this.key(n));
+      }
+      case "ChainExpression": {
+        const outer = this.chainExit;
+        const [exit, done] = [(this.chainExit = this.newBlock()), this.newBlock()];
+        const result = this.emit("mov", [this.expr(n.expression)]);
+        this.jump(done);
+        this.block = exit;
+        this.emit("const", [], undefined, result);
+        this.fallInto(done);
+        this.chainExit = outer;
+        return result;
+      }
+      case "CallExpression":
+        return this.callExpression(n);
+      case "NewExpression": {
+        const callee = this.expr(n.callee);
+        const { regs, spread } = this.args(n.arguments);
+        this.emit("callable", [callee]);
+        return this.emit("new", [callee, this.const(undefined), ...regs], { spread });
+      }
+      case "YieldExpression": {
+        const value = n.argument ? this.expr(n.argument) : this.const(undefined);
+        if (!n.delegate) return this.yield(value);
+        const inner = this.iterate(value, [], item => {
+          this.emit("store", [this.frame, item], VALUE);
+          const sent = this.suspend();
+          this.helper("checkDelegated", this.sentMode, sent);
+          this.afterYield(sent);
+        });
+        return this.helper("delegatedResult", inner);
+      }
+      case "AwaitExpression": {
+        const promise = this.helper("toPromise", this.expr(n.argument));
+        this.helper("subscribe", promise, this.frame);
+        this.suspend();
+        return this.helper("settledValue", promise);
+      }
+    }
+    return this.unsupported(n.type === "ClassExpression" ? "a class created at run time" : n.type);
+  }
+}

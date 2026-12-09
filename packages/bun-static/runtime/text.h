@@ -1,0 +1,376 @@
+// Strings (Latin-1 or UTF-16), number formatting and the regular expression matcher.
+
+// A string's `extra` is hash << 3 with these. A view keeps the string that has its characters alive.
+// A buffer is only seen through views, and has its capacity in place of the hash.
+enum { WIDE = 1, VIEW = 2, BUFFER = 4 };
+#define STRING_TAG 8
+#define IS_WIDE(s) (EXTRA(s) & WIDE)
+typedef struct Owner { R string; } Owner;
+#define OWNER(s) (((Owner*)((s) + 16))->string)
+#define EMPTY ((P)IMAGE + 256 * 20)
+
+INLINE B is_string(V v) { return V_is_ref(v) && TAG(v) == STRING_TAG; }
+OUTLINE void str_free(P s) {
+  if (EXTRA(s) & VIEW && unref(R_P(OWNER(s)))) dealloc(R_P(OWNER(s)));
+  if (LIKELY(PAGE_OF(s)->size)) free_cell(s);
+  else dealloc(s);
+}
+INLINE void str_release(P s) {
+  if (unref(s)) str_free(s);
+}
+INLINE P str_new(u64 length, u32 wide) {
+  if (length >= MAX_LENGTH) die("out of memory: string too long");
+  P s = alloc(16 + (length << wide));
+  *(Sequence*)s = (Sequence) { { ONE | STRING_TAG }, length, P_R(s + 16), wide };
+  return s;
+}
+INLINE i64 str_code(P s, u64 n) { return UNLIKELY(IS_WIDE(s)) ? ((u16*)DATA(s))[n] : ((u8*)DATA(s))[n]; }
+INLINE void str_put(P s, u64 n, u32 code) {
+  if (IS_WIDE(s)) ((u16*)DATA(s))[n] = code;
+  else DATA(s)[n] = code;
+}
+OUTLINE P str_wide_unit(u16 code) {
+  P s = str_new(1, WIDE);
+  str_put(s, 0, code);
+  return s;
+}
+INLINE P str_unit(u16 code) { return LIKELY(code < 256) ? (P)IMAGE + code * 20 : str_wide_unit(code); }
+static P str_latin1(const char* text, u64 length) {
+  P s = str_new(length, 0);
+  copy_bytes(DATA(s), text, length);
+  return s;
+}
+static P str_ascii(const char* text) { return str_latin1(text, strlen(text)); }
+INLINE P str_view(P owner, P data, u64 length) {
+  P s = new_cell(20, false);
+  *(Sequence*)s = (Sequence) { { ONE | STRING_TAG }, length, P_R(data), IS_WIDE(owner) | VIEW };
+  OWNER(s) = P_R(owner);
+  return s;
+}
+INLINE void str_copy(P to, u64 at, P from) {
+  if (LIKELY(IS_WIDE(to) == IS_WIDE(from))) copy_bytes(DATA(to) + (at << IS_WIDE(to)), DATA(from), LEN(from) << IS_WIDE(to));
+  else for (u64 n = 0, length = LEN(from); n < length; n++) ((u16*)DATA(to))[at + n] = ((u8*)DATA(from))[n];
+}
+OUTLINE P str_slice(P s, i64 from, i64 to) {
+  from = i64_max(from, 0);
+  i64 length = i64_min(to, LEN(s)) - from;
+  if (length <= 1) return length == 1 ? str_unit(str_code(s, from)) : EMPTY;
+  P data = DATA(s) + (from << IS_WIDE(s));
+  if (length > 24) {
+    P owner = EXTRA(s) & VIEW ? R_P(OWNER(s)) : s;
+    retain(owner);
+    return str_view(owner, data, length);
+  }
+  if (!IS_WIDE(s)) return str_latin1(data, length);
+  u32 all = 0;
+  for (i64 n = 0; n < length; n++) all |= ((u16*)data)[n];
+  P out = str_new(length, all > 255);
+  for (i64 n = 0; n < length; n++) str_put(out, n, ((u16*)data)[n]);
+  return out;
+}
+// Appending to the view that ends where its buffer ends writes in place, which makes `s += x` amortized O(|x|).
+INLINE P concat(u64 count, P* parts) {
+  u64 length = 0, at = 0;
+  u32 wide = 0;
+  for (u64 n = 0; n < count; n++) length += LEN(parts[n]), wide |= IS_WIDE(parts[n]);
+  P first = parts[0], out;
+  if (LEN(first) < 96) {
+    out = str_new(length, wide);
+    for (u64 n = 0; n < count; at += LEN(parts[n++])) str_copy(out, at, parts[n]);
+    return out;
+  }
+  out = EXTRA(first) & VIEW ? R_P(OWNER(first)) : first;
+  B growing = EXTRA(out) & BUFFER && DATA(first) + (LEN(first) << IS_WIDE(out)) == DATA(out) + (LEN(out) << IS_WIDE(out));
+  B fits = growing && wide == IS_WIDE(out) && LEN(out) - LEN(first) + length <= EXTRA(out) >> 3;
+  if (fits) retain(out);
+  else {
+    out = str_new(growing && length < MAX_LENGTH / 2 ? 2 * length : length, wide);
+    EXTRA(out) |= LEN(out) << 3 | BUFFER;
+    LEN(out) = 0;
+  }
+  for (u64 n = fits; n < count; LEN(out) += LEN(parts[n++])) str_copy(out, LEN(out), parts[n]);
+  return str_view(out, DATA(out) + ((LEN(out) - length) << wide), length);
+}
+OUTLINE P str_concat(u64 count, P* parts) { return concat(count, parts); }
+OUTLINE P str_add(P a, P b) {
+  if (LEN(a) && LEN(b)) return concat(2, (P[]) { a, b });
+  retain(a = LEN(a) ? a : b);
+  return a;
+}
+PURE B str_matches(P s, P part, i64 at) {
+  if (at < 0 || at + LEN(part) > LEN(s)) return false;
+  if (IS_WIDE(s) == IS_WIDE(part)) return same_bytes(DATA(s) + (at << IS_WIDE(s)), DATA(part), LEN(part) << IS_WIDE(s));
+  for (u64 n = 0; n < LEN(part); n++)
+    if (str_code(s, at + n) != str_code(part, n)) return false;
+  return true;
+}
+INLINE B str_equals(P a, P b) { return a == b || (LEN(a) == LEN(b) && ((u64)a | (u64)b) >= HEAP && str_matches(a, b, 0)); }
+PURE i64 str_compare(P a, P b) {
+  for (u64 n = 0, length = i64_min(LEN(a), LEN(b)); n < length; n++)
+    if (str_code(a, n) != str_code(b, n)) return str_code(a, n) - str_code(b, n);
+  return (i64)LEN(a) - LEN(b);
+}
+PURE i64 str_find(P s, P part, i64 from) {
+  from = i64_min(i64_max(from, 0), LEN(s));
+  if (!LEN(part)) return from;
+  if (!IS_WIDE(s) && !IS_WIDE(part)) {
+    P found = LEN(part) == 1 ? memchr(DATA(s) + from, *DATA(part), LEN(s) - from) : memmem(DATA(s) + from, LEN(s) - from, DATA(part), LEN(part));
+    return found ? found - DATA(s) : -1;
+  }
+  for (i64 first = str_code(part, 0); from < LEN(s); from++)
+    if (str_code(s, from) == first && str_matches(s, part, from)) return from;
+  return -1;
+}
+INLINE i64 mix(u64 bits) { return (bits ^ bits >> 32) * 0x9e3779b97f4a7c15 >> 35; }
+OUTLINE i64 str_rehash(P s) {
+  u64 hash = 0;
+  for (u64 n = 0; n < LEN(s); n++) hash = hash * 257 + str_code(s, n);
+  return (EXTRA(s) |= mix(hash) << 3) >> 3;
+}
+INLINE i64 str_hash(P s) { return EXTRA(s) >> 3 ?: str_rehash(s); }
+static P str_case(P s, B upper) {
+  P out = str_new(LEN(s), 0);
+  for (u64 n = 0; n < LEN(s); n++) {
+    u32 c = str_code(s, n);
+    if (c > 127) die("unsupported: changing the case of non-ASCII text");
+    DATA(out)[n] = c - (upper ? 'a' : 'A') < 26 ? c ^ 32 : c;
+  }
+  return out;
+}
+
+// A stack of strings under construction.
+static u16* text;
+static u64 text_top, text_capacity;
+INLINE void text_reserve(u64 length) {
+  if (LIKELY(length <= text_capacity)) return;
+  if (length >= MAX_LENGTH || !(text = realloc(text, 2 * (text_capacity = i64_min(2 * length, MAX_LENGTH - 1))))) die("out of memory");
+}
+INLINE i64 text_begin(void) { return text_top; }
+INLINE void text_reset(u64 at) { text_top = at; }
+OUTLINE i64 text_add(u64 at, P s) {
+  text_reserve(at + LEN(s));
+  if (IS_WIDE(s)) memcpy(text + at, DATA(s), 2 * LEN(s));
+  else for (u64 n = 0, length = LEN(s); n < length; n++) text[at + n] = ((u8*)DATA(s))[n];
+  return text_top = at + LEN(s);
+}
+OUTLINE P text_end(u64 from, u64 to) {
+  u16 all = 0, *units = text + from;
+  for (u64 n = 0; n < to - from; n++) all |= units[n];
+  P s = str_new(to - from, all > 255);
+  if (all > 255) memcpy(s + 16, units, 2 * (to - from));
+  else for (u64 n = 0; n < to - from; n++) s[16 + n] = units[n];
+  text_top = from;
+  return s;
+}
+INLINE B is_pair(P s, u64 n) { return n + 1 < LEN(s) && str_code(s, n) >> 10 == 0x36 && str_code(s, n + 1) >> 10 == 0x37; }
+static i64 text_quote(u64 at, P s) {
+  text_reserve(at + 6ul * LEN(s) + 2);
+  text[at++] = '"';
+  for (u64 n = 0; n < LEN(s); n++) {
+    u32 c = str_code(s, n);
+    if (c >= 32 && c != '"' && c != '\\' && c >> 11 != 0x1b) text[at++] = c;
+    else if (is_pair(s, n)) text[at++] = c, text[at++] = str_code(s, ++n);
+    else {
+      char letter = c - 8 < 6 ? "btnufr"[c - 8] : c == '"' || c == '\\' ? c : 'u';
+      text[at++] = '\\';
+      text[at++] = letter;
+      for (int shift = 12; letter == 'u' && shift >= 0; shift -= 4) text[at++] = "0123456789abcdef"[c >> shift & 15];
+    }
+  }
+  text[at++] = '"';
+  return text_top = at;
+}
+static P str_decode(const u8* bytes, u64 length) {
+  u8 all = 0;
+  for (u64 n = 0; n < length; n++) all |= bytes[n];
+  if (all < 128) return str_latin1((const char*)bytes, length);
+  P s = str_new(length, WIDE);
+  u64 at = 0;
+  for (u64 n = 0; n < length;) {
+    u32 c = bytes[n++], more = c < 0xc2 || c > 0xf4 ? 0 : c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+    u8 lo = c == 0xe0 ? 0xa0 : c == 0xf0 ? 0x90 : 0x80, hi = c == 0xed ? 0x9f : c == 0xf4 ? 0x8f : 0xbf;
+    c = more ? c & 0x3f >> more : c < 128 ? c : 0xfffd;
+    for (; more && n < length && bytes[n] >= lo && bytes[n] <= hi; more--, lo = 0x80, hi = 0xbf) c = c << 6 | (bytes[n++] & 63);
+    if (more) c = 0xfffd;
+    if (c > 0xffff) str_put(s, at++, 0xd7c0 + (c >> 10)), c = 0xdc00 | (c & 1023);
+    str_put(s, at++, c);
+  }
+  LEN(s) = at;
+  return s;
+}
+// Returns NUL-terminated UTF-8 for `dealloc`.
+static char* str_encode(P s, u64* length) {
+  char *bytes = alloc(3ul * LEN(s) + 1), *out = bytes;
+  for (u64 n = 0; n < LEN(s); n++) {
+    u32 c = str_code(s, n);
+    if (c >> 11 == 0x1b) c = is_pair(s, n) ? (c - 0xd7c0) << 10 | (str_code(s, ++n) & 1023) : 0xfffd;
+    int more = (c > 127) + (c > 0x7ff) + (c > 0xffff);
+    *out++ = more ? 0xff80 >> more | c >> 6 * more : c;
+    while (more--) *out++ = 0x80 | (c >> 6 * more & 63);
+  }
+  *out = 0;
+  *length = out - bytes;
+  return bytes;
+}
+
+// Numbers
+
+static P str_number(f64);
+OUTLINE P str_integer(i64 value) {
+  if ((u64)value < 10) return str_unit('0' + value);
+  if (llabs(value) > SAFE) return str_number(value);
+  char digits[24], *end = digits + 24, *at = end;
+  for (u64 rest = llabs(value); rest; rest /= 10) *--at = '0' + rest % 10;
+  if (value < 0) *--at = '-';
+  return str_latin1(at, end - at);
+}
+static P str_number(f64 value) {
+  if (fabs(value) <= SAFE && value == (i64)value) return str_integer(value);
+  if (!isfinite(value)) return str_ascii(value != value ? "NaN" : value < 0 ? "-Infinity" : "Infinity");
+  char scientific[32], out[48];
+  for (int precision = isnormal(value) ? 14 : 0; precision < 17; precision++) {
+    sprintf(scientific, "%.*e", precision, fabs(value));
+    if (strtod(scientific, 0) == fabs(value)) break;
+  }
+  char* e = strchr(scientific, 'e');
+  int point = atoi(e + 1) + 1, count = 0, at = 0;
+  for (char* c = scientific; c < e; c++)
+    if (*c != '.') scientific[count++] = *c;
+  while (scientific[count - 1] == '0') count--;
+  if (value < 0) out[at++] = '-';
+  if (point > 21 || point <= -6) at += sprintf(out + at, "%c%s%.*se%+d", scientific[0], count > 1 ? "." : "", count - 1, scientific + 1, point - 1);
+  else for (int n = i64_min(0, point - 1); n < count || n < point; n++) {
+    if (n == point) out[at++] = '.';
+    out[at++] = n >= 0 && n < count ? scientific[n] : '0';
+  }
+  return str_latin1(out, at);
+}
+static P num_fixed(f64 value, u64 digits) {
+  if (!(fabs(value) < 1e21) || digits > 100) return str_number(value);
+  // printf rounds an exact tie to even, JavaScript away from zero.
+  B tie = fmod(ldexp(fabs(value), digits + 1), 2) == 1;
+  char out[128];
+  if (tie) fesetround(value < 0 ? FE_DOWNWARD : FE_UPWARD);
+  int length = sprintf(out, "%.*f", (int)digits, value ? value : 0);
+  fesetround(FE_TONEAREST);
+  return str_latin1(out, length);
+}
+INLINE B is_space(u32 c) {
+  return c == 32 || c - 9 < 5 || c == 0xa0 || c == 0x1680 || c - 0x2000 < 11 || c - 0x2028 < 2 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff;
+}
+static f64 parse_number(P s, B whole) {
+  u64 from = 0, to = LEN(s), integer = 0, count = 0;
+  for (; count < i64_min(to, 15) && (u64)(str_code(s, count) - '0') < 10; count++) integer = integer * 10 + str_code(s, count) - '0';
+  if (count && count == to) return integer;
+  while (from < to && is_space(str_code(s, from))) from++;
+  while (from < to && is_space(str_code(s, to - 1))) to--;
+  if (from == to) return whole ? 0 : NAN;
+  char *ascii = alloc(to - from + 1), *end = ascii + (to - from), *at = ascii;
+  for (u64 n = from; n < to; n++) ascii[n - from] = i64_min(str_code(s, n), 127);
+  *end = 0;
+  f64 value = 0;
+  int letter = whole && to - from > 2 && *ascii == '0' ? ascii[1] | 32 : 0;
+  u32 radix = letter == 'x' ? 16 : letter == 'o' ? 8 : letter == 'b' ? 2 : 0;
+  char* digits = ascii + (*ascii == '-' || *ascii == '+');
+  if (radix) {
+    long double sum = 0;
+    for (at += 2; isxdigit(*at) && (*at & 15) + (*at > '9') * 9 < radix; at++) sum = sum * radix + (*at & 15) + (*at > '9') * 9;
+    value = sum;
+  } else if (!strncmp(digits, "Infinity", 8)) value = *ascii == '-' ? -INFINITY : INFINITY, at = digits + 8;
+  else {
+    ascii[strspn(ascii, "+-.0123456789eE")] = 0;
+    value = strtod(ascii, &at);
+  }
+  if (at == ascii || (whole && at != end)) value = NAN;
+  dealloc(ascii);
+  return value;
+}
+static f64 str_float(P s) { return parse_number(s, false); }
+
+// Regular expressions. regexp.js has the instruction formats.
+
+enum { RE_MATCH, RE_CHAR, RE_RUN, RE_FORK, RE_FORK_LAZY, RE_JUMP, RE_SAVE, RE_UNSET, RE_PROGRESS, RE_START, RE_END, RE_BOUNDARY, RE_BACKREF, RE_LOOK, RE_PEEK };
+#define RE_REGISTERS 256
+static i32 re_registers[RE_REGISTERS];
+// Triples: where to go on (or ~register), position (or old value), and the lowest position to retry with.
+static Vector re_stack;
+
+INLINE B in_set(const i32* run, u32 c) {
+  if (c < 256) return run[4 + (c >> 5)] >> (c & 31) & 1;
+  for (const i32* range = run + 12; range < run + run[1] && range[0] <= c; range += 2)
+    if (c <= range[1]) return true;
+  return false;
+}
+INLINE B is_newline(u32 c) { return c == 10 || c == 13 || c - 0x2028 < 2; }
+INLINE B is_word(P s, u64 n) {
+  u32 c = n < LEN(s) ? str_code(s, n) : 0;
+  return (c | 32) - 'a' < 26 || c - '0' < 10 || c == '_';
+}
+INLINE void re_push(i32 where, i32 at, i32 lowest) {
+  if (UNLIKELY(re_stack.length + 3 > re_stack.capacity)) vector_grow(&re_stack);
+  u32* top = re_stack.items + (re_stack.length += 3);
+  top[-3] = where, top[-2] = at, top[-1] = lowest;
+}
+static i64 re_run(const i32* code, const i32* pc, P s, i64 at) {
+  u64 bottom = re_stack.length;
+  for (i64 length = LEN(s);;) {
+    B ok = true;
+    switch (*pc) {
+    case RE_MATCH: re_stack.length = bottom; return at;
+    case RE_CHAR: ok = at < length && str_code(s, at++) == pc[1]; break;
+    case RE_RUN: {
+      i64 lowest = at + pc[2], limit = i64_min(length, at + pc[3]);
+      while (at < limit && in_set(pc, str_code(s, at))) at++;
+      if (!(ok = at >= lowest)) break;
+      pc += pc[1];
+      if (at > lowest) re_push(pc - code, at - 1, lowest);
+      continue;
+    }
+    case RE_PEEK: {
+      i32 c = at < length ? str_code(s, at) : -1;
+      while (*pc == RE_PEEK && pc[3] != c) pc += pc[1];
+      if (*pc != RE_PEEK) continue;
+    }
+    case RE_FORK: re_push(pc + pc[1] - code, at, at); break;
+    case RE_FORK_LAZY: re_push(pc + 2 - code, at, at);
+    case RE_JUMP: pc += pc[1]; continue;
+    case RE_SAVE:
+    case RE_UNSET:
+      re_push(~pc[1], re_registers[pc[1]], 0);
+      re_registers[pc[1]] = *pc == RE_SAVE ? at : -1;
+      break;
+    case RE_PROGRESS: ok = re_registers[pc[1]] != at; break;
+    case RE_START: ok = !at || (pc[1] && is_newline(str_code(s, at - 1))); break;
+    case RE_END: ok = at == length || (pc[1] && is_newline(str_code(s, at))); break;
+    case RE_BOUNDARY: ok = (is_word(s, at - 1) != is_word(s, at)) == pc[1]; break;
+    case RE_BACKREF:
+      for (i64 n = re_registers[pc[1]]; ok && n < re_registers[pc[1] + 1]; n++) ok = at < length && str_code(s, at++) == str_code(s, n);
+      break;
+    case RE_LOOK:
+      if (!(ok = (re_run(code, pc + 3, s, at) >= 0) == pc[2])) break;
+      pc += pc[1];
+      continue;
+    }
+    pc += 2;
+    while (!ok) {
+      if (re_stack.length == bottom) return -1;
+      i32* top = (i32*)re_stack.items + re_stack.length - 3;
+      if ((ok = top[0] >= 0)) pc = code + top[0], at = top[1];
+      else re_registers[~top[0]] = top[1];
+      if (!ok || top[1]-- == top[2]) re_stack.length -= 3;
+    }
+  }
+}
+// A program is its number of groups, a set with the characters a match can start with, and the instructions.
+OUTLINE i64 re_search(P program, P s, i64 from, B sticky) {
+  const i32 *code = (i32*)DATA(program), *first = code + 1, *start = first + first[1];
+  for (int n = 2; n < 2 * code[0]; n++) re_registers[n] = -1;
+  i64 last = LEN(s) - (i64)first[2];
+  if (sticky || (*start == RE_START && !start[1])) last = i64_min(last, from);
+  for (from = i64_max(from, 0); from <= last; from++) {
+    if (first[2] && !in_set(first, str_code(s, from))) continue;
+    if ((re_registers[1] = re_run(code, start, s, from)) >= 0) return re_registers[0] = from;
+  }
+  return -1;
+}
+INLINE i64 re_capture(u64 n) { return re_registers[n % RE_REGISTERS]; }

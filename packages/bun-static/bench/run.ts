@@ -1,0 +1,123 @@
+// bun bench/run.ts --bun <release bun> --out <directory> [--runs 7] [--variants a,b] [--reuse a,b] [workload...]
+
+import { $ } from "bun";
+import { existsSync, mkdirSync, rmSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { workloads, type Workload } from "./workloads";
+
+const { values, positionals } = parseArgs({
+  allowPositionals: true,
+  options: {
+    bun: { type: "string", default: process.execPath },
+    out: { type: "string", default: join(import.meta.dir, "../../../build/bun-static") },
+    runs: { type: "string", default: "7" },
+    variants: { type: "string", default: "jit,aot,static,annotated,rust,rust-mimalloc" },
+    reuse: { type: "string", default: "" },
+  },
+});
+if (!(+values.runs >= 1)) throw new Error(`--runs must be at least 1, not "${values.runs}"`);
+const out = resolve(values.out);
+const root = join(import.meta.dir, "..");
+const variants = values.variants.split(",");
+const selected = workloads.filter(w => !positionals.length || positionals.includes(w.name));
+const cc = process.env.CC ?? "clang";
+mkdirSync(out, { recursive: true });
+await $`${cc} -O2 ${import.meta.dir}/measure.c -o ${out}/measure`;
+if (variants.includes("rust-mimalloc") && !existsSync(`${out}/mimalloc.o`)) {
+  const mimalloc = join(root, "../../vendor/mimalloc");
+  await $`${cc} -O3 -w -fPIC -DNDEBUG -DMI_MALLOC_OVERRIDE -fno-builtin-malloc -ftls-model=initial-exec -I${mimalloc}/include -c ${mimalloc}/src/static.c -o ${out}/mimalloc.o`;
+}
+
+async function buildCommand(w: Workload, variant: string, exe: string): Promise<string[] | undefined> {
+  if (variant.startsWith("rust")) {
+    const file = join(import.meta.dir, "rust", `${w.name}.rs`);
+    const flags =
+      "--edition=2024 -Awarnings -Copt-level=3 -Clto -Ccodegen-units=1 -Cpanic=abort -Ctarget-cpu=x86-64-v2".split(" ");
+    if (variant === "rust-mimalloc") flags.push(`-Zpre-link-arg=${out}/mimalloc.o`);
+    return existsSync(file) ? ["rustc", ...flags, file, "-o", exe] : undefined;
+  }
+  let source = w.source();
+  if (variant === "annotated") {
+    if (!w.annotate) return;
+    for (const [from, to] of w.annotate) {
+      if (!source.includes(from)) throw new Error(`${w.name} has no ${from}`);
+      source = source.replace(from, to);
+    }
+    source = `import { region, i32 } from ${JSON.stringify(join(root, "index.ts"))};\n${source}`;
+  }
+  const entry = `${exe}.src/main.${w.extension}`;
+  await Bun.write(entry, `${source}\nexport {};`);
+  const bunFlags = { "jit": ["--no-aot"], "aot": [], "aot-smol": ["--compile-exec-argv=--smol"] }[variant];
+  if (bunFlags) return [values.bun, "compile", ...bunFlags, entry, "--outfile", exe];
+  const flags = w.allowTraps ? ["--allow-traps"] : [];
+  if (variant === "check") flags.push("--check");
+  if (variant === "naive") flags.push("--without=values,stack,borrow");
+  return [process.execPath, join(root, "cli.ts"), entry, "-o", exe, "--keep", `${exe}.src`, ...flags];
+}
+
+const cells = selected.flatMap(w =>
+  variants.map(variant => ({ w, variant, exe: `${out}/${w.name}_${variant}`, note: "", samples: [] as number[][] })),
+);
+const pending = cells.values();
+await Promise.all(
+  Array.from({ length: 8 }, async () => {
+    for (const cell of pending) {
+      if (values.reuse.split(",").includes(cell.variant) && existsSync(cell.exe)) continue;
+      rmSync(cell.exe, { force: true });
+      const command = await buildCommand(cell.w, cell.variant, cell.exe);
+      if (!command) continue;
+      const { exitCode, stdout, stderr } = await $`${command}`.nothrow().quiet();
+      cell.note = stdout.toString().trim();
+      if (exitCode) console.error(`${cell.w.name} ${cell.variant} did not build: ${stderr.toString().slice(0, 900)}`);
+    }
+  }),
+);
+
+const median = (list: number[]) => list.toSorted((a, b) => a - b)[list.length >> 1];
+const results = [];
+console.log(["CPU s / peak MB", ...variants].map(s => s.padEnd(16)).join(""));
+for (const w of selected) {
+  const row = cells.filter(cell => cell.w === w);
+  const runnable = new Set(row.filter(cell => existsSync(cell.exe)));
+  let expected: string | undefined;
+  for (let run = 0; run < +values.runs; run++) {
+    for (const cell of run % 2 ? [...runnable].reverse() : runnable) {
+      const { exitCode, stdout, stderr } = await $`${out}/measure ${cell.exe} ${w.args}`
+        .env({ BUN_STATIC_STATS: "1" })
+        .nothrow()
+        .quiet();
+      if (exitCode || (expected ??= stdout.toString()) !== stdout.toString()) {
+        console.error(
+          `${w.name} ${cell.variant} failed or printed something else: ${`${stdout}${stderr}`.slice(-400)}`,
+        );
+        runnable.delete(cell);
+        process.exitCode = 1;
+        continue;
+      }
+      const collections = /cycle collections: (\d+)/.exec(stderr.toString())?.[1] ?? 0;
+      cell.samples.push([...stderr.toString().split("\n").at(-1)!.split(" "), collections].map(Number));
+    }
+  }
+  let line = w.name.padEnd(16);
+  for (const cell of row) {
+    const [cpu, wall, kb, collections] = [0, 1, 2, 3].map(n => median(cell.samples.map(s => s[n])));
+    line += (runnable.has(cell) ? `${cpu.toFixed(3)} / ${(kb / 1024).toFixed(1)}` : "-").padEnd(16);
+    const { variant, note, samples } = cell;
+    if (runnable.has(cell))
+      results.push({
+        name: w.name,
+        group: w.group,
+        variant,
+        cpu,
+        wall,
+        mb: kb / 1024,
+        collections,
+        bytes: statSync(cell.exe).size,
+        note,
+        samples,
+      });
+  }
+  console.log(line);
+}
+await Bun.write(`${out}/results.json`, JSON.stringify(results));

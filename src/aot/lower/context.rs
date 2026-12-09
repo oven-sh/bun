@@ -130,7 +130,6 @@ pub struct LoweringOptions {
     pub reparses_function_sources: bool,
     pub removable: RemovableOptions,
     pub minifies_identifiers: bool,
-    pub minifies_whitespace: bool,
     pub obfuscates: bool,
     pub counts_executions: bool,
     pub runs_tests: bool,

@@ -54,7 +54,6 @@ fn lowering_options(embeds_function_source: bool) -> LoweringOptions {
         reparses_function_sources: embeds_function_source,
         removable: Default::default(),
         minifies_identifiers: false,
-        minifies_whitespace: false,
         obfuscates: false,
         counts_executions: false,
         runs_tests: false,
@@ -660,7 +659,6 @@ keep(Declared, Implicit, Stored, Assigned, Defaulted, Asserted, Plain, Undecorat
 ";
     let options = LoweringOptions {
         minifies_identifiers: true,
-        minifies_whitespace: false,
         ..lowering_options(false)
     };
     let fragment = take_only_file(lower_program(&[("main.ts", source)], options)).fragment;

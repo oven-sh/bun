@@ -19,7 +19,6 @@ pub struct Options<'a> {
     pub removable: RemovableOptions,
     pub lists_modules: bool,
     pub minifies_identifiers: bool,
-    pub minifies_whitespace: bool,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
@@ -235,7 +234,6 @@ mod tests {
             removable: RemovableOptions::default(),
             lists_modules: false,
             minifies_identifiers: false,
-            minifies_whitespace: false,
         }
     }
 

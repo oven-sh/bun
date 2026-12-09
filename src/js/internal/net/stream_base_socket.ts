@@ -253,7 +253,7 @@ function adoptStreamBase(socket: any, handle: any, options: any) {
   define(socket, "bytesRead", { get: () => (socket._handle ?? socket[kBytes]).bytesRead });
   define(socket, "_bytesDispatched", { get: () => (socket._handle ?? socket[kBytes]).bytesWritten || 0 });
   socket[kLastWriteQueueSize] = 0;
-  socket[kBytes] = { bytesRead: 0, bytesWritten: 0 };
+  socket[kBytes] = handle;
   handle[owner_symbol] = socket;
   handle.onread = onStreamRead;
 

@@ -4502,7 +4502,11 @@ describe("binding values", () => {
     const ORDERED = "SELECT id FROM t WHERE g = ? ORDER BY pos";
     // macOS loads the system's SQLite. For 3.54.0 and 3.54.1 the binders keep the clear (sqliteBeforeBind), because
     // those give wrong rows without it, so there every call compiles the statement again.
-    const keepsTheClear = isMacOS && /^3\.54\.[01]$/.test(new Database(":memory:").query("SELECT sqlite_version() AS v").get().v); // prettier-ignore
+    const keepsTheClear = (() => {
+      if (!isMacOS) return false;
+      using db = new Database(":memory:");
+      return /^3\.54\.[01]$/.test(db.query("SELECT sqlite_version() AS v").get().v);
+    })();
 
     function open(options) {
       const db = new Database(":memory:", options);

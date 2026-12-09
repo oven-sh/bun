@@ -1170,7 +1170,11 @@ describe("binding without sqlite3_clear_bindings()", () => {
   const ORDERED = "SELECT id FROM t WHERE g = ? ORDER BY pos";
   // macOS loads the system's SQLite. For 3.54.0 and 3.54.1 the binders keep the clear (sqliteBeforeBind), because
   // those give wrong rows without it, so there every call compiles the statement again.
-  const keepsTheClear = isMacOS && /^3\.54\.[01]$/.test(String(new DatabaseSync(":memory:").prepare("SELECT sqlite_version() AS v").get()!.v)); // prettier-ignore
+  const keepsTheClear = (() => {
+    if (!isMacOS) return false;
+    using db = new DatabaseSync(":memory:");
+    return /^3\.54\.[01]$/.test(String(db.prepare("SELECT sqlite_version() AS v").get()!.v));
+  })();
 
   // The authorizer runs whenever SQLite compiles a statement, so also when sqlite3_step() does that again.
   function compiledIn100Calls(call: (db: DatabaseSync, i: number) => unknown) {

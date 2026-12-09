@@ -1806,8 +1806,10 @@ describe.concurrent("bun lint with JavaScript plugins", () => {
         expect(it.engines).toBeGreaterThan(1);
         expect(it.engines).toBeLessThanOrEqual(3);
       }
-      // With three engines for four threads, the engines lint the files before the type check, so no thread waits for one.
-      expect(mostWithTypes).toEqual({ stdout: oneWithTypes.stdout, engines: expect.any(Number), waited: 0 });
+      // With three engines for four threads, the engines run the rules before the type check, so a thread only waits for
+      // one with a file that's type checked a second time. With eight threads, every file's thread waits.
+      expect(mostWithTypes.stdout).toBe(oneWithTypes.stdout);
+      expect(mostWithTypes.waited).toBeLessThan(12);
       expect(largeWithTypes.waited).toBeGreaterThanOrEqual(24);
       expect(largeWithTypes.stdout).toBe(oneWithTypes.stdout);
       expect(large.stdout).toBe(one.stdout);

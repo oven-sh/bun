@@ -432,6 +432,16 @@ impl Host for Virtual<'_> {
     ) -> bun_sema::hir::File<'s> {
         self.disk.parse(arena, path, text, atoms, options)
     }
+    fn parse_head<'s>(
+        &self,
+        arena: &'s bun_sema::session::Arena,
+        path: &[u8],
+        text: &[u8],
+        atoms: &bun_sema::atom::Interner<'s>,
+        options: bun_sema::resolve::ParseOptions,
+    ) -> Option<bun_sema::hir::File<'s>> {
+        self.disk.parse_head(arena, path, text, atoms, options)
+    }
     fn parse_package_json(&self, arena: &bun_sema::session::Arena, text: &[u8]) -> Option<Json> {
         self.disk.parse_package_json(arena, text)
     }

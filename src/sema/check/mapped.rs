@@ -852,6 +852,31 @@ impl<'p, 's> Checker<'p, 's> {
         self.indexed_access_worker(obj, index, access_flags, access_node, None)
     }
 
+    /// The same for a property of an object pattern, whose name is `key`. Where `obj` has only a string index signature,
+    /// `key_into_string_index_only` turns `index` into `string`, and `getPropertyNameFromIndex` takes the name from the
+    /// node. So `{ toString }` is the method of `Object`, unlike `obj["toString"]`.
+    pub(super) fn indexed_access_of_property_in_pattern(
+        &mut self,
+        (obj, index): (TypeId, TypeId),
+        access_flags: AccessFlags,
+        access_node: AccessNode,
+        (file, key): (FileId, PropKey),
+    ) -> Option<TypeId> {
+        let is_named = match key {
+            PropKey::Computed(k) => hir::is_string_or_numeric_literal_like(self.hir(file), k),
+            _ => true,
+        };
+        let reduced = self.reduced(obj);
+        if is_named
+            && self.is_string_index_signature_only(reduced)
+            && let Some(name) = self.property_name_of_type(index)
+            && let Some((prop, mapper)) = self.get_property_of_type(reduced, name)
+        {
+            return Some(self.type_of_prop(prop, mapper));
+        }
+        self.indexed_access_of_binding_element(obj, index, access_flags, access_node)
+    }
+
     /// `getIndexedAccessTypeOrUndefined(obj, index, access_flags, nil, nil)`
     pub(super) fn indexed_access_with_flags(
         &mut self,
@@ -3051,7 +3076,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
                 keys.extend(self.structured(m).index_infos().iter().map(|i| i.key));
-                List::Own(keys)
+                List::from(keys)
             }
             // A type that can be anything is iterated as if every string were a property name.
             _ if over_keyof && modifiers_ty.is_some_and(|ty| self.has_any_flag(ty)) => {

@@ -1724,6 +1724,25 @@ impl Host for Disk {
             options.reads_as_bun_run,
         )
     }
+    fn parse_head<'s>(
+        &self,
+        arena: &'s Arena,
+        path: &[u8],
+        text: &[u8],
+        atoms: &Interner<'s>,
+        options: ParseOptions,
+    ) -> Option<hir::File<'s>> {
+        bun_sema_parser::summarize_head(
+            arena,
+            path,
+            self.script_kind(path),
+            text,
+            atoms,
+            options.experimental_decorators,
+            options.module_detection == ModuleDetection::Force,
+            options.reads_as_bun_run,
+        )
+    }
     fn parse_top_level<'s>(
         &self,
         arena: &'s Arena,

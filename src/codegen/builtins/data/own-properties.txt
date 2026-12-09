@@ -6,8 +6,6 @@
 %AsyncIterator%.prototype : @@asyncDispose/wc @@asyncIterator/wc
 %BunRequest%.prototype : @@toStringTag/c clone/wc cookies/a params/a
 %CookieMapIterator%.prototype : @@toStringTag/c next/wc
-%DebugHTTPSServer%.prototype :
-%DebugHTTPServer%.prototype :
 %EventEmitter%.prototype : @@toStringTag/c addListener/wc constructor/wc emit/wc eventNames/wc getMaxListeners/wc listenerCount/wc listeners/wc off/wc on/wc once/wc prependListener/wc prependOnceListener/wc rawListeners/wc removeAllListeners/wc removeListener/wc setMaxListeners/wc
 %FFI%.prototype : @@toStringTag/c close/w symbols/a
 %FFICallback%.prototype : close/wc

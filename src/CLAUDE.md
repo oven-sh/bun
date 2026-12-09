@@ -331,8 +331,9 @@ Common constants: `JAVASCRIPT`, `JSON`, `HTML`, `CSS`, `TEXT`, `WASM`, `ICO`, `O
 
 ## Memory & Allocators
 
-The `#[global_allocator]` is mimalloc (or `std::alloc::System` under
-`cfg(bun_asan)`), so plain `Box`/`Vec`/`String` already use it. When pairing
+The `#[global_allocator]` is `bun_malloc` (`src/malloc`, which has mimalloc's
+interface and is also reachable as `bun_alloc::mimalloc`), or `std::alloc::System` under
+`cfg(bun_asan)`, so plain `Box`/`Vec`/`String` already use it. When pairing
 with C/C++ that may free the bytes, route through `bun_alloc::default_alloc`
 rather than `mi_*` directly — under ASAN the global allocator is libc's, so a
 `mi_free`/`mi_usable_size` on `Box`-owned memory is an allocator mismatch.

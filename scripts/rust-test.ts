@@ -33,7 +33,7 @@ const repo = resolve(import.meta.dirname, "..");
 const isWindows = process.platform === "win32";
 
 // To add a crate it must have at least one `#[test]` and link by itself.
-const windowsCrates = ["bun_iocp"];
+const windowsCrates = ["bun_iocp", "bun_malloc"];
 const crates = [
   "bun_aot",
   "bun_base64",
@@ -55,6 +55,7 @@ const crates = [
   "bun_icu",
   "bun_icu_data",
   "bun_lint_react_compiler",
+  "bun_malloc",
   "bun_md",
   "bun_options_types",
   "bun_paths",

@@ -58,9 +58,9 @@ pub struct AstAllocState {
     bump_cursor: usize,
     /// Spill target for allocations the chunk can't serve. Set by the
     /// installing scope from its own arena ([`Self::set_spill_heap`]); the
-    /// installer guarantees the heap outlives the installed window. Null when
+    /// installer guarantees the heap outlives the installed window. `None` when
     /// the installer has no arena — `owned_spill` is then created lazily.
-    spill: *mut mimalloc::Heap,
+    spill: Option<&'static mimalloc::Heap>,
     /// Backing storage for `spill` when no borrowed target was provided.
     owned_spill: Option<MimallocArena>,
     /// Inline small-allocation buffer.
@@ -76,7 +76,7 @@ impl AstAllocState {
         // `bump_chunk` is `MaybeUninit` and may stay uninitialised.
         unsafe {
             (&raw mut (*p).bump_cursor).write(0);
-            (&raw mut (*p).spill).write(core::ptr::null_mut());
+            (&raw mut (*p).spill).write(None);
             (&raw mut (*p).owned_spill).write(None);
             boxed.assume_init()
         }
@@ -87,7 +87,7 @@ impl AstAllocState {
     #[inline]
     pub fn reset(&mut self) {
         self.bump_cursor = 0;
-        self.spill = core::ptr::null_mut();
+        self.spill = None;
         self.owned_spill = None;
     }
 
@@ -95,12 +95,12 @@ impl AstAllocState {
     /// must outlive the installed window. Called on every install so an arena
     /// reset between installs is picked up.
     #[inline]
-    pub fn set_spill_heap(&mut self, heap: *mut mimalloc::Heap) {
+    pub fn set_spill_heap(&mut self, heap: &'static mimalloc::Heap) {
         debug_assert!(
             self.owned_spill.is_none(),
             "AstAllocState: switching an owned spill heap to a borrowed one would strand its contents"
         );
-        self.spill = heap;
+        self.spill = Some(heap);
     }
 
     /// Carve `size` bytes at `align` (a power of two `<= MI_MAX_ALIGN_SIZE`)
@@ -139,12 +139,12 @@ impl AstAllocState {
     /// [`Self::set_spill_heap`], or a lazily created owned heap when none was
     /// provided.
     #[inline]
-    fn heap_ptr(&mut self) -> *mut mimalloc::Heap {
-        if !self.spill.is_null() {
-            return self.spill;
+    fn heap_ptr(&mut self) -> &'static mimalloc::Heap {
+        if let Some(heap) = self.spill {
+            return heap;
         }
         let heap = self.owned_spill.insert(MimallocArena::new()).heap_ptr();
-        self.spill = heap;
+        self.spill = Some(heap);
         heap
     }
 }
@@ -229,7 +229,7 @@ pub fn reset_active_state() {
 /// [`AstAllocState::set_spill_heap`] on the *installed* state. No-op when no
 /// state is installed.
 #[inline]
-pub fn set_active_spill_heap(heap: *mut mimalloc::Heap) {
+pub fn set_active_spill_heap(heap: &'static mimalloc::Heap) {
     if let Some(state) = active_state() {
         state.set_spill_heap(heap);
     }
@@ -271,7 +271,7 @@ impl ScopedAstAlloc {
     /// Install a state whose spill allocations land in `spill_heap`, which
     /// must stay live (and not be reset) for the guard's entire lifetime.
     #[inline]
-    pub fn with_spill(spill_heap: *mut mimalloc::Heap) -> Self {
+    pub fn with_spill(spill_heap: &'static mimalloc::Heap) -> Self {
         let mut state = acquire_state();
         state.set_spill_heap(spill_heap);
         Self {
@@ -340,11 +340,7 @@ fn heap_alloc(layout: Layout) -> *mut u8 {
             return p;
         }
     }
-    // SAFETY: `heap_ptr` returns the live spill heap owned by `state`, which
-    // is owned by the thread-local for the duration of this call.
-    unsafe {
-        mimalloc::mi_heap_malloc_auto_align(state.heap_ptr(), layout.size(), layout.align()).cast()
-    }
+    mimalloc::mi_heap_malloc_auto_align(state.heap_ptr(), layout.size(), layout.align()).cast()
 }
 
 // SAFETY:
@@ -397,12 +393,10 @@ unsafe impl Allocator for AstAlloc {
         // Mirrors `MimallocArena::allocate_zeroed`.
         let p: *mut u8 = match active_state() {
             None => mimalloc::mi_zalloc_auto_align(layout.size(), layout.align()).cast(),
-            // SAFETY: `heap_ptr` returns the live spill heap owned by the
-            // installed state; see `heap_alloc`.
-            Some(state) => unsafe {
-                mimalloc::mi_heap_zalloc_auto_align(state.heap_ptr(), layout.size(), layout.align())
+            Some(state) => {
+                mimalloc::mi_heap_zalloc_aligned(state.heap_ptr(), layout.size(), layout.align())
                     .cast()
-            },
+            }
         };
         alloc_result(p, layout.size())
     }

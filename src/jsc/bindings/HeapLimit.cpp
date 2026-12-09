@@ -111,7 +111,7 @@ private:
     VM& m_vm;
 };
 
-static void endExecution(VM& vm)
+__attribute__((minsize)) static void endExecution(VM& vm)
 {
     auto* clientData = WebCore::clientData(vm);
     if (clientData->isWorkerVM())
@@ -157,7 +157,7 @@ void interruptForHeapSizeLimit(VM& vm)
     }
 }
 
-static void didReachHeapSizeLimit(VM& vm)
+__attribute__((minsize)) static void didReachHeapSizeLimit(VM& vm)
 {
     auto& state = WebCore::clientData(vm)->heapLimit;
     auto* globalObject = defaultGlobalObject();

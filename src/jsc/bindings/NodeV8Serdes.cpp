@@ -405,7 +405,7 @@ void JSV8Serializer::transferArrayBuffer(VM& vm, JSArrayBuffer* buffer, uint32_t
     vm.writeBarrier(this, buffer);
 }
 
-void JSV8Serializer::throwDataCloneError(JSGlobalObject* globalObject, const String& message)
+__attribute__((minsize)) void JSV8Serializer::throwDataCloneError(JSGlobalObject* globalObject, const String& message)
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -417,13 +417,13 @@ void JSV8Serializer::throwDataCloneError(JSGlobalObject* globalObject, const Str
     throwException(globalObject, scope, error ? error : createError(globalObject, message));
 }
 
-static String messageForUncloneable(JSGlobalObject* globalObject, JSValue value)
+__attribute__((minsize)) static String messageForUncloneable(JSGlobalObject* globalObject, JSValue value)
 {
     String message = tryMakeString(describeAsV8(globalObject, value), " could not be cloned."_s);
     return message.isNull() ? "Data cannot be cloned, out of memory."_s : message;
 }
 
-NEVER_INLINE void JSV8Serializer::throwUncloneable(JSGlobalObject* globalObject, JSValue value)
+__attribute__((minsize)) NEVER_INLINE void JSV8Serializer::throwUncloneable(JSGlobalObject* globalObject, JSValue value)
 {
     throwDataCloneError(globalObject, messageForUncloneable(globalObject, value));
 }
@@ -1100,7 +1100,7 @@ void JSV8Deserializer::readHeader(JSGlobalObject* globalObject)
     m_version = *version;
 }
 
-static void throwInvalidData(JSGlobalObject* globalObject, ThrowScope& scope)
+__attribute__((minsize)) static void throwInvalidData(JSGlobalObject* globalObject, ThrowScope& scope)
 {
     throwException(globalObject, scope, createError(globalObject, "Unable to deserialize cloned data."_s));
 }
@@ -1614,7 +1614,7 @@ static JSValue serialize(Zig::GlobalObject* globalObject, JSValue value, Host ho
 }
 
 // As for every error that Node.js throws from native code, toString() leaves the code out.
-static EncodedJSValue throwInvalidArgument(JSGlobalObject* globalObject, ThrowScope& scope, ASCIILiteral message)
+__attribute__((minsize)) static EncodedJSValue throwInvalidArgument(JSGlobalObject* globalObject, ThrowScope& scope, ASCIILiteral message)
 {
     auto& vm = getVM(globalObject);
     auto* error = createTypeError(globalObject, message);
@@ -1950,7 +1950,7 @@ void setupV8DeserializerClassStructure(LazyClassStructure::Initializer& init)
         });
 }
 
-JSValue createV8SerdesBinding(Zig::GlobalObject* globalObject)
+__attribute__((minsize)) JSValue createV8SerdesBinding(Zig::GlobalObject* globalObject)
 {
     using namespace V8Serdes;
     auto& vm = getVM(globalObject);

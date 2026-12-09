@@ -103,7 +103,7 @@ static int socketOption(int fd, int name)
 }
 
 // WalkHandle(): https://github.com/nodejs/node/blob/v26.12.1/src/node_report_utils.cc
-static JSObject* describe(JSGlobalObject* globalObject, const ReportedHandle& handle, bool excludeNetwork)
+__attribute__((minsize)) static JSObject* describe(JSGlobalObject* globalObject, const ReportedHandle& handle, bool excludeNetwork)
 {
     using Kind = ReportedHandle::Kind;
     auto& vm = globalObject->vm();
@@ -166,7 +166,7 @@ static JSObject* describe(JSGlobalObject* globalObject, const ReportedHandle& ha
     return object;
 }
 
-JSValue constructReportHandles(VM& vm, Zig::GlobalObject* globalObject, bool excludeNetwork)
+__attribute__((minsize)) JSValue constructReportHandles(VM& vm, Zig::GlobalObject* globalObject, bool excludeNetwork)
 {
     // Nothing is collected while these are held.
     DeferGC deferGC(vm);

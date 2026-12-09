@@ -15,6 +15,9 @@ namespace Bun {
 
 using namespace JSC;
 
+// This runs once for a realm, and only with a flag.
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+
 JSC_DEFINE_HOST_FUNCTION(throwProtoAccess, (JSGlobalObject * globalObject, CallFrame*))
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
@@ -79,6 +82,8 @@ NEVER_INLINE void restrictShadowRealmLikeNode(Zig::GlobalObject* globalObject)
     for (auto name : { "self"_s, "onmessage"_s, "onerror"_s })
         remove(name);
 }
+
+#pragma clang attribute pop
 
 static bool isEnumerableInNode(StringView name)
 {

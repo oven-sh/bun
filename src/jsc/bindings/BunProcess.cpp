@@ -313,7 +313,7 @@ static void lockFoldedMembers(VM& vm, JSGlobalObject* globalObject, JSObject* ob
         JSC::AOT::hostDidFillObjectWithFoldedMembers(globalObject, object, holder, std::span<const ASCIILiteral>(names.begin(), names.size()));
 }
 
-static JSValue constructVersions(VM& vm, JSObject* processObject)
+__attribute__((minsize)) static JSValue constructVersions(VM& vm, JSObject* processObject)
 {
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     auto* globalObject = processObject->globalObject();
@@ -1567,7 +1567,7 @@ static void writeReportOfUncaughtException(Zig::GlobalObject*, JSValue);
 
 // substituteError out-param: a domain handler / capture callback throw in a
 // Worker is routed to the parent 'error' + exit 1 instead of exit 7.
-extern "C" int Bun__handleUncaughtException(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSValue exception, int originValue, JSC::EncodedJSValue* substituteError)
+extern "C" __attribute__((minsize)) int Bun__handleUncaughtException(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSValue exception, int originValue, JSC::EncodedJSValue* substituteError)
 {
     const auto origin = static_cast<UncaughtExceptionOrigin>(originValue);
 
@@ -1779,7 +1779,7 @@ extern "C" void Bun__promises__emitUnhandledRejectionWarning(JSC::JSGlobalObject
     CLEAR_IF_EXCEPTION(scope);
 }
 
-extern "C" int Bun__handleUnhandledRejection(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSValue reason, JSC::JSValue promise)
+extern "C" __attribute__((minsize)) int Bun__handleUnhandledRejection(JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSValue reason, JSC::JSValue promise)
 {
     if (!lexicalGlobalObject->inherits(Zig::GlobalObject::info()))
         return false;
@@ -2247,7 +2247,7 @@ JSC_DEFINE_CUSTOM_GETTER(lazyProcessStderr, (JSGlobalObject * globalObject, Enco
 
 // Appends to the file that its second operand names. Where there is none, or that fails, it calls process.stderr.write.
 // It answers true where it has written to the descriptor itself, in the place of the stream that `bun run` makes at this call.
-JSC_DEFINE_HOST_FUNCTION(Process_functionWriteWarning, (JSC::JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionWriteWarning, __attribute__((minsize)), (JSC::JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     auto& vm = JSC::getVM(globalObject);
@@ -2341,7 +2341,7 @@ JSObject* Process::ensureOnWarning(Zig::GlobalObject* globalObject)
     return asObject(onWarning);
 }
 
-JSC_DEFINE_HOST_FUNCTION(Process_functionDefaultOnWarning, (JSC::JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDefaultOnWarning, __attribute__((minsize)), (JSC::JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -2918,7 +2918,7 @@ extern "C" void Bun__Process__emitWarning(Zig::GlobalObject* globalObject, Encod
         JSValue::decode(ctor));
 }
 
-JSValue Process::emitWarningErrorInstance(JSC::JSGlobalObject* lexicalGlobalObject, JSValue errorInstance)
+__attribute__((minsize)) JSValue Process::emitWarningErrorInstance(JSC::JSGlobalObject* lexicalGlobalObject, JSValue errorInstance)
 {
     // The builder has seen the warnings of the modules that are loaded again.
     if (StartupSnapshot::isReading()) [[unlikely]]
@@ -3759,7 +3759,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionGetReport, (JSGlobalObject * lexicalGlo
     RELEASE_AND_RETURN(scope, JSValue::encode(constructReportObjectComplete(vm, globalObject, request)));
 }
 
-JSC_DEFINE_HOST_FUNCTION(Process_functionWriteReport, (JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionWriteReport, __attribute__((minsize)), (JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(ProcessReport, Process_functionWriteReport);
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -3910,7 +3910,7 @@ static bool setReportString(JSGlobalObject* globalObject, EncodedJSValue, Encode
 FOR_EACH_REPORT_SETTING(DEFINE_REPORT_ACCESSOR)
 #undef DEFINE_REPORT_ACCESSOR
 
-static JSValue constructProcessReportObject(VM& vm, JSObject* processObject)
+__attribute__((minsize)) static JSValue constructProcessReportObject(VM& vm, JSObject* processObject)
 {
     auto* globalObject = processObject->globalObject();
 
@@ -5795,7 +5795,7 @@ extern "C" void Bun__Permission__publish(JSGlobalObject* globalObject, EncodedJS
     callExportForCommandLine(globalObject, InternalModuleRegistry::InternalProcessPermission, "publish"_s, arguments);
 }
 
-JSC_DEFINE_HOST_FUNCTION(Process_functionBinding, (JSGlobalObject * jsGlobalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionBinding, __attribute__((minsize)), (JSGlobalObject * jsGlobalObject, CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(jsGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
@@ -7371,7 +7371,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionReallyKill, (JSC::JSGlobalObject * glob
     RELEASE_AND_RETURN(scope, JSValue::encode(jsNumber(result)));
 }
 
-JSC_DEFINE_HOST_FUNCTION(Process_functionKill, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionKill, __attribute__((minsize)), (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     auto pid_value = callFrame->argument(0);

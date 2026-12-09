@@ -233,6 +233,7 @@ pub fn namespaced(path: &[u8]) -> Vec<u8> {
 }
 
 /// `WildcardIfDir`
+#[optimize(size)]
 fn pattern_for(path: &[u8]) -> Vec<u8> {
     let mut pattern = resolve(path);
     let is_directory = !strings::contains_char(&pattern, 0)
@@ -247,10 +248,12 @@ fn pattern_for(path: &[u8]) -> Vec<u8> {
     pattern
 }
 
+#[optimize(size)]
 pub fn grant(scope: Scope) {
     GRANTED.fetch_or(1 << scope as u8, Ordering::Relaxed);
 }
 
+#[optimize(size)]
 pub fn grant_path(scope: Scope, path: &[u8]) {
     for paths in paths(scope) {
         let mut paths = paths.write();
@@ -266,6 +269,7 @@ pub fn grant_path(scope: Scope, path: &[u8]) {
 }
 
 /// `process.permission.drop()`. A path has to be one that was granted by that name.
+#[optimize(size)]
 pub fn revoke(scope: Scope, path: &[u8]) {
     GRANTED.fetch_and(!(1 << scope as u8), Ordering::Relaxed);
     for paths in paths(scope) {
@@ -406,6 +410,7 @@ pub(crate) fn check_make_path(directory: Fd, path: &[u8]) -> Maybe<Option<ZBox>>
 static FLAGS_FOR_CHILDREN: std::sync::OnceLock<Box<[u8]>> = std::sync::OnceLock::new();
 
 /// In the syntax of `NODE_OPTIONS`.
+#[optimize(size)]
 pub fn set_flags_for_children(flags: Vec<u8>) {
     let _ = FLAGS_FOR_CHILDREN.set(flags.into());
 }

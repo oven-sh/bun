@@ -267,6 +267,7 @@ struct Function {
     blocks: Vec<CountedRange>,
 }
 
+#[optimize(size)]
 fn write_functions(script: &Script, functions: &[Function]) -> std::io::Result<Vec<u8>> {
     let mut json = Vec::new();
     let mut open: Vec<CountedRange> = Vec::new();
@@ -302,6 +303,7 @@ fn write_functions(script: &Script, functions: &[Function]) -> std::io::Result<V
     Ok(json)
 }
 
+#[optimize(size)]
 fn take_functions(
     generator: &Generator,
     source_id: i32,
@@ -381,6 +383,7 @@ fn take_functions(
 
 /// The elements of a JSON array, with offsets into `written`. If `compiled` is not transpiled, `written` is the part of it that starts at `length_of_prefix`.
 #[unsafe(no_mangle)]
+#[optimize(size)]
 extern "C" fn CodeCoverage__takeV8Functions(
     vm: &VM,
     source_id: i32,

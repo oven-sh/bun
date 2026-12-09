@@ -57,6 +57,7 @@ impl Handle {
         }
     }
 
+    #[optimize(size)]
     fn of_socket(socket: &OpenSocket, is_referenced: bool, write_queue_size: u64) -> Self {
         Self {
             is_readable: socket.is_readable,
@@ -75,6 +76,7 @@ struct OwnedSocket {
     write_queue_size: u64,
 }
 
+#[optimize(size)]
 fn socket<const SSL: bool>(socket: &NewSocket<SSL>) -> Option<OwnedSocket> {
     let fd = socket.socket.get().fd();
     fd.is_valid().then(|| OwnedSocket {
@@ -84,6 +86,7 @@ fn socket<const SSL: bool>(socket: &NewSocket<SSL>) -> Option<OwnedSocket> {
     })
 }
 
+#[optimize(size)]
 fn listener(listener: &Listener) -> Option<OwnedSocket> {
     let ListenerType::Uws(socket) = listener.listener.get() else {
         return None;
@@ -95,6 +98,7 @@ fn listener(listener: &Listener) -> Option<OwnedSocket> {
     })
 }
 
+#[optimize(size)]
 fn server<const SSL: bool, const DEBUG: bool>(
     server: &NewServer<SSL, DEBUG>,
 ) -> Option<OwnedSocket> {
@@ -105,6 +109,7 @@ fn server<const SSL: bool, const DEBUG: bool>(
     })
 }
 
+#[optimize(size)]
 fn channel_to_child(child: &Subprocess<'static>) -> Option<OwnedSocket> {
     Some(OwnedSocket {
         fd: child.ipc()?.fd()?.native(),
@@ -113,10 +118,12 @@ fn channel_to_child(child: &Subprocess<'static>) -> Option<OwnedSocket> {
     })
 }
 
+#[optimize(size)]
 fn of<T: JsClass, R>(object: JSValue, describe: impl FnOnce(&T) -> Option<R>) -> Option<R> {
     describe(&*object.as_class_ref::<T>()?)
 }
 
+#[optimize(size)]
 fn owned_socket(object: JSValue) -> Option<OwnedSocket> {
     of::<TCPSocket, _>(object, socket)
         .or_else(|| of::<TLSSocket, _>(object, socket))
@@ -128,6 +135,7 @@ fn owned_socket(object: JSValue) -> Option<OwnedSocket> {
         .or_else(|| of::<Subprocess<'static>, _>(object, channel_to_child))
 }
 
+#[optimize(size)]
 fn handle(object: JSValue) -> Option<Handle> {
     let udp = |socket: &UDPSocket| {
         let fd = socket.get_fd();
@@ -163,6 +171,7 @@ fn handle(object: JSValue) -> Option<Handle> {
 /// # Safety
 /// `objects` points at `count` live values. `report` takes `context`, and borrows the handle.
 #[unsafe(no_mangle)]
+#[optimize(size)]
 unsafe extern "C" fn Bun__describeHandlesForReport(
     vm: &VirtualMachine,
     objects: *const JSValue,

@@ -121,6 +121,7 @@ fn mark_seen(seen: &mut u64, key: u64) -> bool {
 }
 
 impl Histogram {
+    #[optimize(size)]
     pub fn export(&self) -> Vec<u8> {
         let has_ewma = self.ewma.alpha > 0.0;
         let lowest_above_zero = self.counts().find(|&(index, _)| index != 0);
@@ -167,6 +168,7 @@ impl Histogram {
     }
 
     /// Node.js: the minimum and the maximum are those in `data`, whatever the counts say.
+    #[optimize(size)]
     pub fn import(data: &[u8]) -> Option<Self> {
         let mut reader = Reader(data);
         let (mut lowest, mut highest, mut figures) = (1, i64::MAX as u64, 3);

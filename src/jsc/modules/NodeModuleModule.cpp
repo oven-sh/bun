@@ -668,7 +668,7 @@ static JSValue getPathCacheObject(VM& vm, JSObject* moduleObject)
         vm, globalObject->nullPrototypeObjectStructure());
 }
 
-static JSValue getBuiltinModulesObject(VM& vm, JSObject* moduleObject)
+__attribute__((minsize)) static JSValue getBuiltinModulesObject(VM& vm, JSObject* moduleObject)
 {
     // reifyAllStaticProperties calls PropertyCallback builders without checking for exceptions, so check here.
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
@@ -853,7 +853,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionLoad, (JSGlobalObject * lexicalGlobalObject, 
 }
 
 extern "C" void Bun__VirtualMachine__setOverrideModuleRunMainPromise(void* bunVM, JSPromise* promise);
-JSC_DEFINE_HOST_FUNCTION(jsFunctionRunMain, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionRunMain, __attribute__((minsize)), (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -939,7 +939,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionPreloadModules,
     return JSC::JSValue::encode(JSC::jsUndefined());
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionSyncBuiltinESMExports,
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionSyncBuiltinESMExports, __attribute__((minsize)),
     (JSGlobalObject * globalObject,
         JSC::CallFrame* callFrame))
 {
@@ -1105,7 +1105,7 @@ extern "C" int32_t Bun__NodeCompileCache__enable(const BunString* dir, int32_t p
 extern "C" BunString Bun__NodeCompileCache__getDir();
 extern "C" void Bun__NodeCompileCache__flush();
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionEnableCompileCache,
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionEnableCompileCache, __attribute__((minsize)),
     (JSGlobalObject * globalObject,
         JSC::CallFrame* callFrame))
 {

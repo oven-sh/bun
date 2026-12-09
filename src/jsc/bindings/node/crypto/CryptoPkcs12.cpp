@@ -16,7 +16,7 @@ namespace Bun {
 
 // parsePKCS12(bundle: ArrayBufferView, passphrase?: ArrayBufferView without a NUL byte)
 // https://github.com/nodejs/node/blob/v26.12.1/src/crypto/crypto_pkcs12.cc
-JSC_DEFINE_HOST_FUNCTION(jsParsePKCS12, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsParsePKCS12, __attribute__((minsize)), (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     auto& vm = lexicalGlobalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);

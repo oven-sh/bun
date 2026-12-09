@@ -398,7 +398,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionSetEntryEvaluatedHook, (JSC::JSGlobalObject *
     return JSC::JSValue::encode(jsUndefined());
 }
 
-JSValue createNodeWorkerThreadsBinding(Zig::GlobalObject* globalObject)
+__attribute__((minsize)) JSValue createNodeWorkerThreadsBinding(Zig::GlobalObject* globalObject)
 {
     VM& vm = globalObject->vm();
 
@@ -536,7 +536,7 @@ extern "C" void Bun__Worker__loadNodeWorkerThreadsModule(Zig::GlobalObject* glob
 extern "C" void WebWorker__configureNodeEntryPoint(void* bunVM, bool isBuiltin, const BunString* preloads, size_t preloadsLength);
 
 // (isBuiltin, preloads, reportError)
-JSC_DEFINE_HOST_FUNCTION(jsFunctionConfigureNodeWorker, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionConfigureNodeWorker, __attribute__((minsize)), (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     auto& vm = JSC::getVM(globalObject);
@@ -556,7 +556,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionConfigureNodeWorker, (JSGlobalObject * lexica
 }
 
 // (key, source, url): `source` is run as it is written.
-JSC_DEFINE_HOST_FUNCTION(jsFunctionEvaluateModuleSource, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionEvaluateModuleSource, __attribute__((minsize)), (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     auto& vm = JSC::getVM(globalObject);
@@ -580,7 +580,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionEvaluateModuleSource, (JSGlobalObject * lexic
 }
 
 // (source, url)
-JSC_DEFINE_HOST_FUNCTION(jsFunctionEvaluateClassicScript, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionEvaluateClassicScript, __attribute__((minsize)), (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));

@@ -5,6 +5,7 @@ use bun_core::strings;
 use crate::generated_bindgen::node_module_binding::StrippedTypeScript;
 
 /// The line that `lo` is in, counted from 1, and the snippet that amaro shows for the span.
+#[optimize(size)]
 fn line_and_snippet(source: &[u8], lo: usize, hi: usize) -> (i32, Vec<u8>) {
     let lo = lo.min(source.len());
     let hi = hi.clamp(lo, source.len());

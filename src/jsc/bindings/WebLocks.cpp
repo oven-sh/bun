@@ -201,7 +201,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionWebLocksRelease, (JSGlobalObject * globalObje
 }
 
 // () => [held, pending], each a flat list of name, shared, clientId
-JSC_DEFINE_HOST_FUNCTION(jsFunctionWebLocksQuery, (JSGlobalObject * globalObject, CallFrame*))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionWebLocksQuery, __attribute__((minsize)), (JSGlobalObject * globalObject, CallFrame*))
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);

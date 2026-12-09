@@ -30,7 +30,7 @@ enum class Goal : int32_t {
 };
 
 static JSC_DECLARE_HOST_FUNCTION(jsFunctionCheckSyntax);
-JSC_DEFINE_HOST_FUNCTION(jsFunctionCheckSyntax, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionCheckSyntax, __attribute__((minsize)), (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     auto& vm = getVM(globalObject);
@@ -239,7 +239,7 @@ JSC_DEFINE_CUSTOM_SETTER(setConsoleMethodOfNode, (JSGlobalObject * globalObject,
     return console && console->putDirect(JSC::getVM(globalObject), property, JSValue::decode(value), 0);
 }
 
-NEVER_INLINE void makeConsoleLikeNode(JSGlobalObject* globalObject, JSObject* console)
+__attribute__((minsize)) NEVER_INLINE void makeConsoleLikeNode(JSGlobalObject* globalObject, JSObject* console)
 {
     BUN_REMOVABLE_DEFINITION(Tools, makeConsoleLikeNode);
     auto& vm = JSC::getVM(globalObject);
@@ -418,6 +418,9 @@ extern "C" EncodedJSValue Bun__exceptionThatThrew(JSGlobalObject* globalObject, 
     return last && last->value() == JSValue::decode(value) ? JSValue::encode(last) : value;
 }
 
+// This runs once, or when an error ends the process.
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+
 extern "C" EncodedJSValue Bun__locateFatalException(JSGlobalObject* lexicalGlobalObject, EncodedJSValue encodedValue, bool isRejection)
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
@@ -525,5 +528,7 @@ extern "C" NEVER_INLINE EncodedJSValue Bun__runNodeMain(Zig::GlobalObject* globa
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(result);
 }
+
+#pragma clang attribute pop
 
 }

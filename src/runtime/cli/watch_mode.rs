@@ -56,6 +56,7 @@ enum Event {
 struct Forwarder(Sender<Event>);
 
 impl bun_watcher::WatcherContext for Forwarder {
+    #[optimize(size)]
     fn on_file_update(
         &mut self,
         events: &[bun_watcher::WatchEvent],
@@ -90,12 +91,14 @@ impl bun_watcher::WatcherContext for Forwarder {
         }
     }
 
+    #[optimize(size)]
     fn on_error(&mut self, error: bun_sys::Error) {
         Output::err(error.name(), "Watcher crashed", ());
         Global::exit(1);
     }
 }
 
+#[optimize(size)]
 fn start_watcher(
     sender: &Sender<Event>,
     root: &'static [u8],
@@ -106,6 +109,7 @@ fn start_watcher(
     Ok(watcher)
 }
 
+#[optimize(size)]
 fn holds(parent: &[u8], path: &[u8]) -> bool {
     bun_paths::is_parent_or_equal(parent, path) != ParentEqual::Unrelated
 }
@@ -136,12 +140,14 @@ struct Supervisor {
 
 /// `entry_point`: if `bun run` has found it. The child gets what was typed and finds it again.
 #[cold]
+#[optimize(size)]
 pub(crate) fn run(ctx: &ContextData, entry_point: Option<&[u8]>) -> ! {
     bun_removable_features::removable_body!(HotReload, Abort, { start(ctx, entry_point) });
     unreachable!()
 }
 
 #[inline(never)]
+#[optimize(size)]
 fn start(ctx: &ContextData, entry_point: Option<&[u8]>) {
     bun_removable_features::removable_definition!(Tools, start);
     let options = &ctx.runtime_options;
@@ -153,6 +159,7 @@ fn start(ctx: &ContextData, entry_point: Option<&[u8]>) {
     supervisor.supervise();
 }
 
+#[optimize(size)]
 fn check_options(has_file: bool) {
     let options = node_options::process();
     for (flag, name) in [
@@ -179,6 +186,7 @@ fn check_options(has_file: bool) {
 }
 
 /// Leaves out the flags in `alone`, and those in `with_value` with their values.
+#[optimize(size)]
 pub(crate) fn without<'a>(
     words: &[&'a [u8]],
     alone: &[&str],
@@ -202,6 +210,7 @@ pub(crate) fn without<'a>(
     kept
 }
 
+#[optimize(size)]
 fn node_options_for_child(text: &[u8]) -> Vec<u8> {
     let words = node_options::split_environment_variable(text).unwrap_or_default();
     let words: Vec<&[u8]> = words.iter().map(Vec::as_slice).collect();
@@ -225,6 +234,7 @@ fn node_options_for_child(text: &[u8]) -> Vec<u8> {
     quoted.collect::<Vec<_>>().join(&b' ')
 }
 
+#[optimize(size)]
 fn bun_options_for_child(text: &[u8]) -> Vec<u8> {
     let words: Vec<&[u8]> = strings::tokenize_any(text, b" \t\r\n").collect();
     let mut kept = Vec::new();
@@ -249,6 +259,7 @@ fn bun_options_for_child(text: &[u8]) -> Vec<u8> {
 }
 
 /// To call before this process opens anything that it keeps.
+#[optimize(size)]
 fn inherited_fds() -> Vec<usize> {
     let channel = env_var::NODE_CHANNEL_FD.get();
     let channel = channel.and_then(|fd| bun_core::fmt::parse_int::<u8>(fd, 10).ok());
@@ -260,6 +271,7 @@ fn inherited_fds() -> Vec<usize> {
         .collect()
 }
 
+#[optimize(size)]
 fn environment_for_child(report_fd: usize) -> Vec<ZBox> {
     let own = [
         ("WATCH_REPORT_DEPENDENCIES", "1".to_owned()),
@@ -282,6 +294,7 @@ fn environment_for_child(report_fd: usize) -> Vec<ZBox> {
 }
 
 /// `util.inspect(text)`
+#[optimize(size)]
 fn inspect(text: &[u8]) -> Vec<u8> {
     let quote = (*b"'\"`")
         .into_iter()
@@ -305,6 +318,7 @@ fn inspect(text: &[u8]) -> Vec<u8> {
     out
 }
 
+#[optimize(size)]
 fn say(color: &str, text: core::fmt::Arguments<'_>) {
     match Output::enable_ansi_colors_stderr() {
         true => Output::print(format_args!("{color}{text}\x1b[39m\n")),
@@ -322,6 +336,7 @@ fn spawn_thread(body: impl FnOnce() + Send + 'static) {
 }
 
 #[cfg(unix)]
+#[optimize(size)]
 fn forward_signals(sender: Sender<Event>, ignores_inspector_signal: bool) {
     use core::ffi::c_int;
     use core::sync::atomic::{AtomicI32, Ordering};
@@ -365,6 +380,7 @@ fn forward_signals(sender: Sender<Event>, ignores_inspector_signal: bool) {
 }
 
 #[cfg(windows)]
+#[optimize(size)]
 fn forward_signals(sender: Sender<Event>, _ignores_inspector_signal: bool) {
     use bun_sys::windows as w;
     static SENDER: std::sync::OnceLock<Sender<Event>> = std::sync::OnceLock::new();
@@ -383,6 +399,7 @@ fn forward_signals(sender: Sender<Event>, _ignores_inspector_signal: bool) {
 
 /// Leaves the child to [`reap`], so that its pid stays its own while [`kill`] may use it.
 #[cfg(unix)]
+#[optimize(size)]
 fn report_exit(child: &SpawnResult, sender: Sender<Event>) {
     let pid = child.pid;
     spawn_thread(move || {
@@ -414,6 +431,7 @@ fn handle_of(child: &SpawnResult) -> &std::os::windows::io::OwnedHandle {
 }
 
 #[cfg(windows)]
+#[optimize(size)]
 fn report_exit(child: &SpawnResult, sender: Sender<Event>) {
     use bun_sys::windows as w;
     use std::os::windows::io::AsRawHandle as _;
@@ -439,6 +457,7 @@ fn kill(child: &SpawnResult, signal: SignalCode) {
 }
 
 impl Supervisor {
+    #[optimize(size)]
     fn new(ctx: &ContextData, entry_point: Option<&[u8]>) -> Supervisor {
         let options = node_options::process();
         let mut command: Vec<&[u8]> = match entry_point {
@@ -533,6 +552,7 @@ impl Supervisor {
         }
     }
 
+    #[optimize(size)]
     fn supervise(mut self) -> ! {
         bun_core::set_auto_reload_on_crash(false);
         for index in 0..self.watched_paths.len() {
@@ -560,12 +580,14 @@ impl Supervisor {
         }
     }
 
+    #[optimize(size)]
     fn clear_screen(&self) {
         if !self.keeps_screen && Output::enable_ansi_colors_stderr() {
             Output::print(format_args!("\x1bc"));
         }
     }
 
+    #[optimize(size)]
     fn start(&mut self) {
         self.run += 1;
         if self.watched_paths.is_empty() {
@@ -628,6 +650,7 @@ impl Supervisor {
         self.child = Some(child);
     }
 
+    #[optimize(size)]
     fn next_event(&self, deadline: Option<Instant>) -> Option<Event> {
         match deadline {
             None => self.events.recv().ok(),
@@ -637,6 +660,7 @@ impl Supervisor {
         }
     }
 
+    #[optimize(size)]
     fn wait_for_change(&mut self) -> Box<[u8]> {
         let mut pending: Option<(Box<[u8]>, Instant)> = None;
         let mut first_change = None;
@@ -709,6 +733,7 @@ impl Supervisor {
             .0
     }
 
+    #[optimize(size)]
     fn did_report(&mut self, path: Box<[u8]>, mut stamp: Stamp) -> Option<(Box<[u8]>, Stamp)> {
         if !self.watched_paths.is_empty() || self.stamps.contains(&path) {
             return None;
@@ -720,6 +745,7 @@ impl Supervisor {
     }
 
     /// One change can come as several events, also after the restart. Only a new stamp counts.
+    #[optimize(size)]
     fn did_touch(
         &mut self,
         touched: &[u8],
@@ -758,6 +784,7 @@ impl Supervisor {
     }
 
     /// A file that is replaced or yet to be made shows in its directory, or in what there is of the path to it.
+    #[optimize(size)]
     fn watch_file(&self, path: &[u8]) {
         for directory in bun_paths::ancestors(path).skip(1) {
             if self.watch_directory(directory).is_ok() {
@@ -776,6 +803,7 @@ impl Supervisor {
         }
     }
 
+    #[optimize(size)]
     fn watch_directory(&self, directory: &[u8]) -> Result<(), bun_watcher::Error> {
         let mut directory = Path::from(directory);
         directory.push_trailing_sep();
@@ -797,6 +825,7 @@ impl Supervisor {
     }
 
     /// False if the system has no watches left, which is reported.
+    #[optimize(size)]
     fn watch_tree(&mut self, root: &[u8]) -> bool {
         let mut directories = vec![Path::from(root)];
         while let Some(directory) = directories.pop() {
@@ -836,6 +865,7 @@ impl Supervisor {
         true
     }
 
+    #[optimize(size)]
     fn stop(&mut self) {
         let Some(child) = &self.child else {
             return;
@@ -858,6 +888,7 @@ impl Supervisor {
         say(GREEN, format_args!("Gracefully restarted {command}"));
     }
 
+    #[optimize(size)]
     fn wait_for_exit(&mut self, deadline: Option<Instant>) -> bool {
         while let Some(event) = self.next_event(deadline) {
             match event {
@@ -875,6 +906,7 @@ impl Supervisor {
         false
     }
 
+    #[optimize(size)]
     fn exit_on(&mut self, signal: SignalCode) -> ! {
         if let Some(child) = &self.child {
             kill(child, signal);

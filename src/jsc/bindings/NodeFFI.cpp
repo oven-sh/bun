@@ -71,7 +71,7 @@ using FFI::Type;
 
 #if OS(WINDOWS)
 
-static String loaderError(DWORD code, const String& path)
+__attribute__((minsize)) static String loaderError(DWORD code, const String& path)
 {
     LPWSTR buffer = nullptr;
     auto format = [&](DWORD language) {
@@ -93,7 +93,7 @@ static void unloadLibrary(void* handle)
     FreeLibrary(static_cast<HMODULE>(handle));
 }
 
-static std::expected<void*, String> loadLibrary(const String& path, bool)
+__attribute__((minsize)) static std::expected<void*, String> loadLibrary(const String& path, bool)
 {
     BunString string = Bun::toString(path);
     NodeExeImports::Scope nodeExeImports;
@@ -107,7 +107,7 @@ static std::expected<void*, String> loadLibrary(const String& path, bool)
     return handle;
 }
 
-static std::expected<void*, String> findSymbol(void* handle, const char* name)
+__attribute__((minsize)) static std::expected<void*, String> findSymbol(void* handle, const char* name)
 {
     if (auto address = GetProcAddress(static_cast<HMODULE>(handle), name))
         return reinterpret_cast<void*>(address);
@@ -116,7 +116,7 @@ static std::expected<void*, String> findSymbol(void* handle, const char* name)
 
 #else
 
-static String loaderError(const char* message)
+__attribute__((minsize)) static String loaderError(const char* message)
 {
     return String::fromUTF8ReplacingInvalidSequences(byteCast<char8_t>(unsafeSpan(message)));
 }
@@ -127,7 +127,7 @@ static void unloadLibrary(void* handle)
 }
 
 // A null path is the process itself.
-static std::expected<void*, String> loadLibrary(const String& path, [[maybe_unused]] bool isEmbedded)
+__attribute__((minsize)) static std::expected<void*, String> loadLibrary(const String& path, [[maybe_unused]] bool isEmbedded)
 {
     UTF8CString utf8 = path.length() < PATH_MAX ? makeUTF8CString(path) : UTF8CString();
     if (path.length() >= PATH_MAX || utf8.length() >= PATH_MAX) [[unlikely]]
@@ -142,7 +142,7 @@ static std::expected<void*, String> loadLibrary(const String& path, [[maybe_unus
     return std::unexpected<String>(message ? loaderError(message) : String("no error"_s));
 }
 
-static std::expected<void*, String> findSymbol(void* handle, const char* name)
+__attribute__((minsize)) static std::expected<void*, String> findSymbol(void* handle, const char* name)
 {
     dlerror();
     void* address = dlsym(handle, name);
@@ -153,7 +153,7 @@ static std::expected<void*, String> findSymbol(void* handle, const char* name)
 
 #endif
 
-static void removeWithItsFolder(const String& path)
+__attribute__((minsize)) static void removeWithItsFolder(const String& path)
 {
 #if OS(WINDOWS)
     if (FileSystem::deleteFile(path))
@@ -282,7 +282,7 @@ static ASCIILiteral describe(Type type)
     }
 }
 
-static void throwCallError(JSGlobalObject* globalObject, FFI::StrictError error, const FFI::Signature& signature, unsigned detail)
+__attribute__((minsize)) static void throwCallError(JSGlobalObject* globalObject, FFI::StrictError error, const FFI::Signature& signature, unsigned detail)
 {
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
     auto throwForArgument = [&](auto... text) {
@@ -413,7 +413,7 @@ struct ParsedSignature {
     bool hasSameTypes(const ParsedSignature& other) const { return returnType == other.returnType && arguments == other.arguments; }
 };
 
-static ParsedSignature parseSignature(JSGlobalObject* globalObject, StringView name, JSObject* signature)
+__attribute__((minsize)) static ParsedSignature parseSignature(JSGlobalObject* globalObject, StringView name, JSObject* signature)
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -587,6 +587,9 @@ void JSDynamicLibrary::visitChildrenImpl(JSCell* cell, Visitor& visitor)
 
 DEFINE_VISIT_CHILDREN(JSDynamicLibrary);
 
+// This runs once for a symbol, not for a call.
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+
 void* JSDynamicLibrary::resolveSymbol(JSGlobalObject* globalObject, const String& name)
 {
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
@@ -656,6 +659,8 @@ JSC::JSFFIFunction* JSDynamicLibrary::ensureFunctionObject(JSGlobalObject* globa
     function.object = Weak<JSC::JSFFIFunction>(object);
     return object;
 }
+
+#pragma clang attribute pop
 
 [[noreturn]] static void abortInCallback(JSGlobalObject* globalObject, const char* message)
 {
@@ -748,6 +753,9 @@ static void invokeCallback(void* context, std::span<uint64_t> slots)
 
 static Lock recycledCallbacksLock;
 
+// This runs once for a library, a symbol or a callback, not for a call.
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+
 static Deque<Callback*>& recycledCallbacks(FFI::Signature& signature) WTF_REQUIRES_LOCK(recycledCallbacksLock)
 {
     static NeverDestroyed<HashMap<FFI::Signature*, Deque<Callback*>>> callbacks;
@@ -787,6 +795,11 @@ static JSSet* librariesWithCallbacks(JSDynamicLibrary& library)
 {
     auto* globalObject = defaultGlobalObject(library.globalObject());
     return uncheckedDowncast<JSSet>(globalObject->m_nodeFFILibrariesWithCallbacks.getInitializedOnMainThread(globalObject));
+}
+
+static NEVER_INLINE void removeFromLibrariesWithCallbacks(JSGlobalObject* globalObject, JSDynamicLibrary& library)
+{
+    librariesWithCallbacks(library)->remove(globalObject, &library);
 }
 
 void* JSDynamicLibrary::registerCallback(JSGlobalObject* globalObject, const ParsedSignature& parsed, JSObject* function)
@@ -833,7 +846,7 @@ void JSDynamicLibrary::unregisterCallback(JSGlobalObject* globalObject, uint64_t
     }
     callback->recycle();
     if (m_callbacks.isEmpty())
-        librariesWithCallbacks(*this)->remove(globalObject, this);
+        removeFromLibrariesWithCallbacks(globalObject, *this);
 }
 
 void JSDynamicLibrary::close(JSGlobalObject* globalObject)
@@ -860,7 +873,7 @@ void JSDynamicLibrary::close(JSGlobalObject* globalObject)
     m_symbols.clear();
 
     if (!callbacks.isEmpty())
-        librariesWithCallbacks(*this)->remove(globalObject, this);
+        removeFromLibrariesWithCallbacks(globalObject, *this);
     // The library goes even if that was interrupted.
     static_cast<void>(scope.exception());
     scope.release();
@@ -1242,6 +1255,8 @@ void setupJSDynamicLibraryClassStructure(LazyClassStructure::Initializer& init)
     init.setConstructor(JSDynamicLibraryConstructor::create(init.vm, init.global, prototype));
 }
 
+#pragma clang attribute pop
+
 Structure* createNodeFFIFunctionStructure(VM& vm, JSGlobalObject* globalObject)
 {
     return JSC::JSFFIFunction::createStrictStructure(vm, globalObject);
@@ -1540,7 +1555,7 @@ static JSFunction* putFunction(VM& vm, JSGlobalObject* globalObject, JSObject* o
     return function;
 }
 
-JSValue createNodeFFIBinding(Zig::GlobalObject* globalObject)
+__attribute__((minsize)) JSValue createNodeFFIBinding(Zig::GlobalObject* globalObject)
 {
     auto& vm = getVM(globalObject);
     JSObject* binding = constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());

@@ -108,7 +108,7 @@ static WTF::String formatBytes(size_t bytes)
     return sb.toString();
 }
 
-static WTF::String generateHeapProfile(JSC::VM& vm)
+__attribute__((minsize)) static WTF::String generateHeapProfile(JSC::VM& vm)
 {
     vm.ensureHeapProfiler();
     auto& heapProfiler = *vm.heapProfiler();

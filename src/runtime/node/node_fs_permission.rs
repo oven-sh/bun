@@ -21,7 +21,16 @@ impl Denials {
     #[inline(never)]
     pub(crate) fn of<A: FsArgument + 'static>(function: Function, args: &A) -> Denials {
         bun_removable_features::removable_definition!(Tools, Self::of::<A>);
-        let [first, second] = args.paths();
+        Self::of_any(function, args.paths(), open_flags(args))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn of_any(
+        function: Function,
+        [first, second]: [Option<&PathLike<'_>>; 2],
+        open_flags: Option<i32>,
+    ) -> Denials {
         let needs = |of_first, of_second| Self::of_paths([(first, of_first), (second, of_second)]);
         let disabled = |message| Denials(vec![Denial::disabled(message)]);
         const FCHMOD: &str = "fchmod API is disabled when Permission Model is enabled.";
@@ -94,7 +103,7 @@ impl Denials {
                 Denials(Vec::from_iter(denial.map(|it| it.with_message(message))))
             }
             Function::AppendFile | Function::Open | Function::ReadFile | Function::WriteFile => {
-                needs(open_flags(args).map_or(READ_WRITE, scopes_to_open), &[])
+                needs(open_flags.map_or(READ_WRITE, scopes_to_open), &[])
             }
         }
     }

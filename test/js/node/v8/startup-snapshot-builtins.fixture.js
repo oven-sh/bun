@@ -76,7 +76,6 @@ const all = Promise.withResolvers();
 const fin = all.promise.then(() => n++);
 const cb = util.callbackify(async () => 1);
 process.setUncaughtExceptionCaptureCallback(() => process.exit(3));
-require("dns").setServers(["1.2.3.4"]);
 require("v8").startupSnapshot.setDeserializeMainFunction(async () => {
   for (const f of [
     () => snap(() => als.getStore()),

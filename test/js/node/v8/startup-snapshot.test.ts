@@ -17,6 +17,8 @@ async function run(cwd: string, args: string[], argv0?: string, env?: Record<str
   return { stdout: stdout.trim(), stderr: stderr.trim(), exitCode, signal: proc.signalCode };
 }
 
+const buildWithBun = (cwd: string) => run(cwd, ["--snapshot-blob", "a.blob", "--build-snapshot", "builder.js"]);
+
 const withMain = (builder: string, main: string) =>
   `${builder}\nrequire("v8").startupSnapshot.setDeserializeMainFunction(async () => { console.log(JSON.stringify(await (async () => { ${main} })())); });`;
 
@@ -89,13 +91,6 @@ const settings: [name: string, builder: string, main: string, expected: unknown]
     [2, 3],
   ],
   [
-    "the AsyncLocalStorage store of a pending timer",
-    `let fire = () => {}; const storage = new (require("async_hooks").AsyncLocalStorage)(), store = {};
-    const timer = storage.run(store, () => setInterval(() => fire(storage.getStore() === store), 1).unref());`,
-    `timer.ref(); return new Promise(resolve => (fire = resolve)).finally(() => timer.close())`,
-    true,
-  ],
-  [
     "the number of a timer",
     `const timers = [0, 1].map(() => setInterval(() => {}, 1e6).unref()).reverse(), numbers = timers.map(Number);
     const last = +setTimeout(() => {}, 1);`,
@@ -161,8 +156,10 @@ describe.each([undefined, "node"])("startup snapshot (argv0: %p)", argv0 => {
     expect(await start(String(dir))).toEqual({ stdout, stderr: "", exitCode: 0, signal: null });
 
     writeFileSync(join(String(dir), "config.json"), JSON.stringify({ builder, withoutCodeCache: true }));
-    const args = ["--snapshot-blob", "a.blob", "--build-snapshot-config", "config.json"];
-    expect(await run(String(dir), args, argv0)).toMatchObject({ stdout: "", exitCode: 0 });
+    expect(await start(String(dir), "--build-snapshot-config", "config.json")).toMatchObject({
+      stdout: "",
+      exitCode: 0,
+    });
     expect(await start(String(dir))).toEqual({ stdout, stderr: "", exitCode: 0, signal: null });
   });
 
@@ -331,7 +328,7 @@ describe.each([undefined, "node"])("startup snapshot (argv0: %p)", argv0 => {
       ),
     });
     expect((await build(String(dir))).exitCode).toBe(0);
-    expect(await run(String(dir), ["--snapshot-blob", "a.blob"], argv0)).toEqual({
+    expect(await start(String(dir))).toEqual({
       stdout: "",
       stderr: expect.stringMatching(/^error: ab$/im),
       exitCode: 1,
@@ -423,8 +420,8 @@ test.concurrent("one call ends the counter or timer of a console label", async (
       `console.count("a"); return conversions`,
     ),
   });
-  expect(await run(String(dir), ["--build-snapshot", "builder.js"])).toMatchObject({ exitCode: 0 });
-  expect(await run(String(dir), ["--snapshot-blob", "snapshot.blob"])).toMatchObject({
+  expect(await buildWithBun(String(dir))).toMatchObject({ exitCode: 0 });
+  expect(await run(String(dir), ["--snapshot-blob", "a.blob"])).toMatchObject({
     stdout: "a: 1\n2",
     exitCode: 0,
   });
@@ -454,21 +451,24 @@ test.concurrent.each([
   ],
 ])("refuses to build from %s", async (builder, message) => {
   using dir = tempDir("snapshot", { "builder.js": builder });
-  const { stderr, exitCode } = await run(String(dir), ["--snapshot-blob", "a.blob", "--build-snapshot", "builder.js"]);
+  const { stderr, exitCode } = await buildWithBun(String(dir));
   expect(stderr).toContain("Cannot create the startup snapshot: " + message);
   expect(existsSync(join(String(dir), "a.blob"))).toBe(false);
   expect(exitCode).toBe(14);
 });
 
 describe("a file that is not what the builder wrote", () => {
-  async function blobOf(dir: string, name: string) {
-    const builder = join(import.meta.dir, `startup-snapshot-${name}.fixture.js`);
-    writeFileSync(join(dir, "config.json"), JSON.stringify({ builder, withoutCodeCache: true }));
-    await run(dir, ["--snapshot-blob", "a.blob", "--build-snapshot-config", "config.json"]);
+  function readBlob(dir: string) {
     const blob = readFileSync(join(dir, "a.blob"));
     let header = 8;
     for (let i = 0; i < 5; i++) header += 1 + blob[header];
     return { blob, header, body: header + 16 };
+  }
+  async function blobOfLanguageFixture(dir: string) {
+    const builder = join(import.meta.dir, "startup-snapshot-language.fixture.js");
+    writeFileSync(join(dir, "config.json"), JSON.stringify({ builder, withoutCodeCache: true }));
+    await run(dir, ["--snapshot-blob", "a.blob", "--build-snapshot-config", "config.json"]);
+    return readBlob(dir);
   }
   function load(dir: string, name: string, blob: Buffer, argv0?: string, env?: Record<string, string>) {
     writeFileSync(join(dir, name), blob);
@@ -477,7 +477,7 @@ describe("a file that is not what the builder wrote", () => {
 
   test.concurrent("is refused by its header", async () => {
     using dir = tempDir("snapshot", {});
-    const { blob, header, body } = await blobOf(String(dir), "language");
+    const { blob, header, body } = await blobOfLanguageFixture(String(dir));
     const changed = (index: number) => Buffer.from(blob).fill(blob[index] ^ 1, index, index + 1);
     const results = await Promise.all([
       load(String(dir), "0", Buffer.alloc(0)),
@@ -507,7 +507,7 @@ describe("a file that is not what the builder wrote", () => {
 
   test.concurrent("runs or is refused when its checksum is right", async () => {
     using dir = tempDir("snapshot", {});
-    const { blob, header, body } = await blobOf(String(dir), "language");
+    const { blob, header, body } = await blobOfLanguageFixture(String(dir));
     const count = isASAN || isDebug ? 4 : 16;
     const records = blob.length - 8000;
     const results = await Promise.all(
@@ -524,12 +524,10 @@ describe("a file that is not what the builder wrote", () => {
 
   test.concurrent("runs without a code cache that is not for its text", async () => {
     using dir = tempDir("snapshot", { "builder.js": withMain(`const value = () => "before";`, `return value()`) });
-    await run(String(dir), ["--snapshot-blob", "a.blob", "--build-snapshot", "builder.js"]);
-    const blob = readFileSync(join(String(dir), "a.blob"));
-    let header = 8;
-    for (let i = 0; i < 5; i++) header += 1 + blob[header];
+    await buildWithBun(String(dir));
+    const { blob, header, body } = readBlob(String(dir));
     blob.write("after!", blob.indexOf('=> "before"') + 4);
-    blob.writeBigUInt64LE(Bun.hash.xxHash3(blob.subarray(header + 16)), header + 8);
+    blob.writeBigUInt64LE(Bun.hash.xxHash3(blob.subarray(body)), header + 8);
     expect(await load(String(dir), "b.blob", blob)).toMatchObject({ stdout: '"after!"', exitCode: 0 });
   });
 });

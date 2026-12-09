@@ -6,6 +6,7 @@ use crate::ir::WellKnownSymbol;
 use bun_collections::DynamicBitSet;
 use bun_core::UnwrapOrOom as _;
 use bun_sema::util::SharedSort;
+use bun_sort::SortByNumber;
 use std::sync::OnceLock;
 
 #[cfg(test)]
@@ -56,7 +57,7 @@ impl AsksOfText {
 
     fn names_read_off_escaped_objects(&self) -> Vec<BuiltinName> {
         let mut escaped = self.escaped_objects.clone();
-        escaped.sort_unstable();
+        escaped.sort_numbers();
         escaped.dedup();
         let is_escaped =
             |object: BuiltinId| escaped.binary_search(&table::canonical_id(object)).is_ok();
@@ -394,7 +395,7 @@ fn holders_that_come_with_first_promise() -> &'static [BuiltinId] {
                     .copied(),
             )
             .collect();
-        holders.sort_unstable();
+        holders.sort_numbers();
         holders.dedup();
         holders.into_boxed_slice()
     })
@@ -424,7 +425,7 @@ fn language_members_with_code() -> &'static [(BuiltinName, BuiltinId)] {
         let members = entries.filter(|&&id| is_found_by_name_alone(id));
         let mut members: Vec<(BuiltinName, BuiltinId)> =
             members.map(|&id| (table::entry(id).name, id)).collect();
-        members.sort_unstable();
+        members.sort_numbers();
         members.into_boxed_slice()
     })
 }
@@ -884,7 +885,7 @@ impl RuntimeUses {
         let mut members_read = asks.names_read_off_escaped_objects();
         let asks_operands = asks.asks_operands() || !members_read.is_empty();
         members_read.extend_from_slice(&asks.members_read);
-        members_read.sort_unstable();
+        members_read.sort_numbers();
         members_read.dedup();
         let mentions = Mentions {
             members_read: &members_read,
@@ -915,7 +916,7 @@ impl RuntimeUses {
         if exposed.is_empty() {
             return RuntimeUses::default();
         }
-        exposed.sort_unstable();
+        exposed.sort_numbers();
         exposed.dedup();
         let mentions = Mentions {
             mentioned: &exposed,

@@ -10,6 +10,7 @@ use bun_sema::node::{Node, NodeData};
 use bun_sema::resolve::ScriptKind;
 use bun_sema::session::Session;
 use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sort::SortByNumber;
 
 use crate::load::objects_created_below::is_created_below;
 use crate::load::test_runner_names::{skip_to_written_use, written_name_of_local};
@@ -139,7 +140,7 @@ struct Stretches(Vec<(u32, u32)>);
 impl Stretches {
     fn new(mut all: Vec<(u32, u32)>) -> Stretches {
         all.retain(|stretch| stretch.0 < stretch.1);
-        all.sort_unstable();
+        all.sort_numbers();
         let mut merged: Vec<(u32, u32)> = Vec::with_capacity(all.len());
         for (start, end) in all {
             match merged.last_mut() {
@@ -337,7 +338,7 @@ fn find_parts<'t>(file: &File<'_>, atoms: &'t Interner<'_>, texts: &Stretches) -
         });
         open[first..].reverse();
     }
-    parts.sort_by_key(|part| part.start);
+    parts.sort_by_number(|part| part.start);
     parts
 }
 
@@ -437,7 +438,7 @@ pub(super) fn find_difference_in_kept_texts(
     let left_out = Stretches::new(changes.left_out);
     let decided = Stretches::new(changes.decided);
     let mut written_behind = changes.written_behind;
-    written_behind.sort_unstable();
+    written_behind.sort_numbers();
     let is_wanted = |part: &Part<'_>| {
         let is_kept = !ranges.removes(part.start);
         let is_name_that_may_go = part.what == What::Name

@@ -258,7 +258,10 @@ impl DescribedNames {
                 _ => first_bytes,
             };
         }
-        names.sort_unstable_by(|first, second| first.compare(second, text));
+        names.sort_by_number_then_by(
+            |name| name.first_bytes,
+            |first, second| first.compare(second, text),
+        );
     }
 
     fn drop_repeated_names(&mut self) {
@@ -1452,7 +1455,7 @@ impl FileLowering<'_, '_, '_, '_> {
         if sorted.len() as u64 > limit {
             let mut source_indexes: Vec<usize> =
                 sorted.iter().map(|member| member.source_index).collect();
-            source_indexes.sort_unstable();
+            source_indexes.sort_numbers();
             let first_dropped = source_indexes[limit as usize];
             sorted.retain(|member| member.source_index < first_dropped);
         }
@@ -1688,7 +1691,7 @@ impl FileLowering<'_, '_, '_, '_> {
                         continue;
                     };
                     let mut listed: SmallVec<[ListedMember; 8]> = listed.iter().copied().collect();
-                    listed.sort_by_key(|member| member.property_index);
+                    listed.sort_by_number(|member| member.property_index);
                     for member in listed {
                         if let MemberName::String(name) = member.name {
                             members.push((self.name_key(name), ObjectMemberKind::Field));

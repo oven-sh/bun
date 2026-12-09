@@ -3,6 +3,7 @@ use bun_sema::bind::{Binding, Decl, ScopeId};
 use bun_sema::check::compute_ecma_line_starts;
 use bun_sema::hir::{ExprId, StmtId};
 use bun_sema::program::FileId;
+use bun_sort::SortByNumber;
 
 use core::mem::take;
 
@@ -327,7 +328,7 @@ impl FileLowering<'_, '_, '_, '_> {
             });
             let mut adjustments: Vec<ColumnAdjustment> = starts.collect();
             adjustments.extend(own.column_adjustments);
-            adjustments.sort_by_key(|it| it.offset);
+            adjustments.sort_by_number(|it| it.offset);
             let moved = adjustments.into_iter().map(|it| ColumnAdjustment {
                 offset: it.offset + evaluation.text_start,
                 line: it.line + first_line,

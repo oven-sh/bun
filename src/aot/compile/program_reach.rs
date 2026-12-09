@@ -4061,7 +4061,7 @@ impl<'a> FilesNamedAtRunTime<'a> {
                     touched.push(number_of(target));
                 }
             }
-            touched.sort_unstable();
+            touched.sort_numbers();
             touched.dedup();
             let count = *touched.last().expect("its own") as usize + 1;
             if files_beside.len() < count {
@@ -4110,7 +4110,7 @@ impl<'a> FilesNamedAtRunTime<'a> {
                 found.append(&mut self.files_spelled[neighbor as usize]);
             }
         }
-        found.sort_unstable();
+        found.sort_numbers();
         found.dedup();
         found
     }
@@ -4584,7 +4584,7 @@ pub(crate) fn find_left_out_code_seeding_last(
         }
     }
     let in_order = |mut files: Vec<FileId>| -> Vec<ModuleRef> {
-        files.sort_unstable();
+        files.sort_numbers();
         files.dedup();
         files.into_iter().map(ModuleRef::File).collect()
     };
@@ -4594,7 +4594,7 @@ pub(crate) fn find_left_out_code_seeding_last(
     reached_modules.replaced_loader_hooks = found.replaced_loader_hooks;
     reached_modules.stores_loader_function = found.stores_loader_function;
     let mut readers = found.readers_of_built_in_modules;
-    readers.sort_unstable_by_key(|&(file, module)| (file, module.registry_id()));
+    readers.sort_by_number(|&(file, module)| (file, module.registry_id()));
     readers.dedup();
     let readers = readers.into_iter();
     reached_modules.readers_of_built_in_modules = readers
@@ -4603,21 +4603,21 @@ pub(crate) fn find_left_out_code_seeding_last(
     reached_modules.deletions_from_module_cache = found.deletions_from_module_cache;
     reached_modules
         .deletions_from_module_cache
-        .sort_unstable_by_key(|&(file, entry)| (file, entry.0));
+        .sort_by_number(|&(file, entry)| (file, entry.0));
     reached_modules.deletions_from_module_cache.dedup();
     reached_modules.stores_into_module_cache = found.stores_into_module_cache;
     reached_modules
         .stores_into_module_cache
-        .sort_unstable_by_key(|&(file, entry)| (file, entry.0));
+        .sort_by_number(|&(file, entry)| (file, entry.0));
     reached_modules.stores_into_module_cache.dedup();
     reached_modules.places_that_hand_module_cache_on = found.places_that_hand_module_cache_on;
     reached_modules
         .places_that_hand_module_cache_on
-        .sort_unstable_by_key(|&(file, place)| (file, place.0));
+        .sort_by_number(|&(file, place)| (file, place.0));
     reached_modules.places_that_hand_module_cache_on.dedup();
     reached_modules
         .replaced_loader_hooks
-        .sort_unstable_by_key(|replaced| (replaced.file, replaced.assignment.0));
+        .sort_by_number(|replaced| (replaced.file, replaced.assignment.0));
     if !loads.packages.is_empty() {
         let is_data = |&&file: &&FileId| input.sources.kind(file) == SourceKind::Data;
         let data_files = input.files.compiled_files().iter().filter(is_data);

@@ -9,7 +9,7 @@ use crate::ir::{
     TypeTable, Types, drop_each, for_each_mut,
 };
 use crate::statistics::{Stage, StepClock};
-use bun_sort::{SortByNumber, number_of_signed};
+use bun_sort::{SharedSort, SortByNumber, number_of_signed};
 use core::cmp::Ordering;
 use core::hash::BuildHasher;
 use core::mem::take;
@@ -89,7 +89,7 @@ fn push_sorted_list<I: Id>(
 ) -> Option<()> {
     let start = row.len();
     push_program_ids(row, named, program_ids)?;
-    row[start..].sort_unstable();
+    row[start..].sort_numbers();
     row.push(END_OF_LIST);
     Some(())
 }
@@ -141,6 +141,12 @@ fn push_row(row: &mut Vec<u32>, ty: &TypeRef<'_>, map: &IdMap<'_>) -> Option<()>
 thread_local! {
     static COMPARISONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     static ROWS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Rows are ordered as these are, or have the same.
+fn first_words(row: &[u32]) -> (u32, u32, u32) {
+    let word = |at: usize| row.get(at).copied().unwrap_or(0);
+    (word(0), word(1), word(2))
 }
 
 fn compare_rows(a: &[u32], b: &[u32]) -> Ordering {
@@ -384,7 +390,7 @@ fn choose_splitters<'a>(runs: &'a [Run], listed: &[Vec<Entry>]) -> Vec<&'a [u32]
     let stride = count / (bucket_count * SAMPLES_PER_BUCKET);
     let entries = listed.iter().flatten().step_by(stride);
     let mut samples: Vec<&[u32]> = entries.map(|&entry| row_at(runs, entry)).collect();
-    samples.sort_unstable_by(|a, b| compare_rows(a, b));
+    samples.shared_sort_by(|a, b| compare_rows(a, b));
     let splitters = samples.into_iter().step_by(SAMPLES_PER_BUCKET);
     splitters.skip(1).collect()
 }
@@ -459,7 +465,11 @@ impl NumberedTypes {
         for (row, _) in &mut rows {
             row.start += words_alike;
         }
-        rows.sort_unstable_by(|a, b| compare_rows(&words[a.0.clone()], &words[b.0.clone()]));
+        let row = |it: &(Range<usize>, Listed)| &words[it.0.clone()];
+        rows.sort_by_number_then_by(
+            |it| first_words(row(it)),
+            |a, b| compare_rows(row(a), row(b)),
+        );
         for (id, (_, ty)) in (first_id..).zip(&rows) {
             self.ids[ty.part as usize][ty.place as usize].store(id, atomic::Ordering::Relaxed);
         }

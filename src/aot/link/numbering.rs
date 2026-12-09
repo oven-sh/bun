@@ -212,7 +212,7 @@ fn order_program_layouts(merged: &Merged<'_>, definitions: &Definitions) -> Vec<
         site.unit == next_site.unit && key_of(layout).differs_in_files_alone(key_of(next))
     });
     for tied in tied {
-        tied.sort_unstable_by_key(|&(site, _)| site.index);
+        tied.sort_by_number(|&(site, _)| site.index);
     }
     let mut roots: Vec<u32> = defined.into_iter().map(|(_, layout)| layout).collect();
     let without_definition = sites.filter(|(_, site)| site.is_none());

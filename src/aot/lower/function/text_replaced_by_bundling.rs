@@ -7,6 +7,7 @@ use bun_sema::hir::{
     StmtKind, UnOp, VarKind, end_of_expr, is_parenthesized, start_inside_parentheses, start_of,
 };
 use bun_sema::hir_from_data::DataValue;
+use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 pub(super) fn find_text_replaced_by_bundling<'s>(
@@ -228,7 +229,7 @@ impl Finder<'_, '_> {
             .chain(goes_on.iter().copied())
             .filter(|&expression| !decisions.is_dead_expr(expression))
             .collect();
-        folded.sort_unstable();
+        folded.sort_numbers();
         folded.dedup();
         folded.retain(|&expression| {
             let Some(printed) = decisions.find_operand_alone_in_bun_run(hir, expression) else {

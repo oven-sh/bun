@@ -2,6 +2,7 @@
 //! types of functions.
 
 use super::context::{IncludePatternInType, ReportErrors};
+use super::errors_operators::check_yield_result;
 use super::mapped::AccessNode;
 use super::related::FileSpan;
 use super::shape::{SpreadSymbolOptions, assignment_declaration};
@@ -6289,13 +6290,14 @@ impl<'p, 's> Checker<'p, 's> {
             return iteration_types.n.unwrap_or(TypeId::ANY);
         }
         // `getContextualIterationType`
-        match self.declared_or_contextual_return_type(file, func, ContextFlags::empty()) {
-            Some(contextual) => {
-                let types = self.generator_return_types(contextual, is_async);
-                types.n.unwrap_or(TypeId::ANY)
-            }
-            None => TypeId::ANY,
+        let contextual = self.declared_or_contextual_return_type(file, func, ContextFlags::empty());
+        let types = contextual.map(|it| self.generator_return_types(it, is_async));
+        if let Some(next) = types.and_then(|it| it.n) {
+            return next;
         }
+        // While the type arguments of a call are inferred, less is known than later.
+        check_yield_result(self, file, e);
+        TypeId::ANY
     }
 
     /// `getYieldedTypeOfYieldExpression`

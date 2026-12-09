@@ -123,6 +123,8 @@ pub(super) struct Reference {
     /// `!` or parentheses in between. `containsMatchingReference` stops there. 0 for the qualified
     /// name `a.b` in `typeof a.b`.
     accesses: usize,
+    /// `getFlowTypeInConstructor` synthesized it to infer the type of a property declaration.
+    infers_property: bool,
 }
 
 impl Reference {
@@ -162,6 +164,7 @@ impl Reference {
             unkeyed: usize::MAX,
             satisfies: usize::MAX,
             assigned: usize::MAX,
+            infers_property: false,
         }
     }
 }
@@ -2148,6 +2151,7 @@ impl<'p, 's> Checker<'p, 's> {
                 satisfies: usize::MAX,
                 assigned: usize::MAX,
                 accesses: 0,
+                infers_property: false,
             };
         }
         let mut path: SmallVec<[Step; 4]> = SmallVec::new();
@@ -2226,6 +2230,7 @@ impl<'p, 's> Checker<'p, 's> {
             satisfies,
             assigned,
             accesses,
+            infers_property: false,
         }
     }
 
@@ -5293,8 +5298,11 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let sig = match hir.checked_kind(data.callee) {
             // `checkPropertyAccessExpression` of a member of the reference being narrowed: the type
-            // of the object is already available here, and querying it would re-enter.
-            ExprKind::Dot { obj, name, .. } if self.matches(reference, obj) => {
+            // of the object is already available here, and querying it would re-enter. If it's the
+            // type being inferred, that's an error (7022).
+            ExprKind::Dot { obj, name, .. }
+                if !reference.infers_property && self.matches(reference, obj) =>
+            {
                 // `links.effectsSignature`: only the first evaluation takes the type of this walk.
                 let known = self.p.effects_signatures.get(&self.task, &(file, call));
                 match known {
@@ -7543,7 +7551,8 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         }
         let (path, parent) = (smallvec![Step::from_name(name)], self.hir(file).node(func));
-        let reference = Reference::synthetic(file, Root::This, path, parent);
+        let mut reference = Reference::synthetic(file, Root::This, path, parent);
+        reference.infers_property = matches!(value_declaration, UntypedProperty::Member(_));
         let mut walk = Walk::new(reference, TypeId::AUTO, initial, Crossing::No);
         let ty = self.get_flow_type_of_reference(&mut walk, exit);
         if self.module_options(file).no_implicit_any && self.is_automatic_type(ty) {

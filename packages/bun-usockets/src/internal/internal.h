@@ -480,8 +480,8 @@ struct us_socket_t {
   unsigned char owner_holds_tail : 1;
   /* A lingering close shut the write side down behind its close_notify, not the owner. */
   unsigned char ssl_close_sent_fin : 1;
-  /* us_socket_set_splits_short_records */
-  unsigned char ssl_splits_short_records : 1;
+  /* us_socket_set_splits_short_records: how many more */
+  unsigned char ssl_records_to_split : 4;
   union {
     /* Consecutive send() failures with an errno that is neither
      * would-block/transient nor a known peer-gone error (see

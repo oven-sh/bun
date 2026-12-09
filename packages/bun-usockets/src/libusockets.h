@@ -368,7 +368,7 @@ void us_ssl_set_verify_mode(struct ssl_st *ssl, int request_cert, int reject_una
 void us_socket_release_held_flight(us_socket_r s) nonnull_fn_decl;
 /* Call it from on_open. A shutdown before the first handshake step sends its FIN after that step. */
 void us_socket_set_first_flight_before_fin(us_socket_r s) nonnull_fn_decl;
-/* A short TLS record ends an on_data, so what follows a message that switches protocols comes by itself. Node.js emits every record by itself. */
+/* A short TLS record ends an on_data, so what follows a message that switches protocols comes by itself. Node.js emits every record by itself, this only the first ones. */
 void us_socket_set_splits_short_records(us_socket_r s, int splits) nonnull_fn_decl;
 
 /* ── Listen ───────────────────────────────────────────────────────────────

@@ -219,6 +219,8 @@ struct us_ssl_held_t {
 
 /* Below the one-segment records that servers start a bulk transfer with. */
 #define US_SSL_SHORT_RECORD 1024
+/* Protocols are switched at the start of a connection. Later, an on_data for each record is all cost. */
+#define US_SSL_RECORDS_TO_SPLIT 15
 
 static void us_server_names_unref(struct us_server_names_t *names);
 using us_server_names_ptr = us_unique_ptr<struct us_server_names_t, us_server_names_unref>;
@@ -1516,7 +1518,7 @@ void us_socket_set_first_flight_before_fin(struct us_socket_t *s) {
 }
 
 void us_socket_set_splits_short_records(struct us_socket_t *s, int splits) {
-  s->ssl_splits_short_records = splits != 0;
+  s->ssl_records_to_split = splits ? US_SSL_RECORDS_TO_SPLIT : 0;
 }
 
 /* BoringSSL's kVerifySignatureAlgorithms (ssl/extensions.cc) plus those it leaves out and Node.js accepts.
@@ -2036,7 +2038,7 @@ void us_internal_ssl_attach(struct us_socket_t *s, SSL_CTX *ctx,
   s->ssl_pending_close_code = 0;
   s->ssl_first_flight_before_fin = 0;
   s->ssl_shutdown_after_first_flight = 0;
-  s->ssl_splits_short_records = 0;
+  s->ssl_records_to_split = 0;
 }
 
 void us_internal_ssl_detach(struct us_socket_t *s) {
@@ -3062,7 +3064,8 @@ restart:
     read += just_read;
 
     if (read == LIBUS_RECV_BUFFER_LENGTH ||
-        (just_read < US_SSL_SHORT_RECORD && s->ssl_splits_short_records && ssl_data_follows(s, loop_ssl_data))) {
+        (just_read < US_SSL_SHORT_RECORD && s->ssl_records_to_split && ssl_data_follows(s, loop_ssl_data))) {
+      if (read != LIBUS_RECV_BUFFER_LENGTH) s->ssl_records_to_split--;
       char *saved_input = loop_ssl_data->ssl_read_input;
       unsigned int saved_length = loop_ssl_data->ssl_read_input_length;
       unsigned int saved_offset = loop_ssl_data->ssl_read_input_offset;

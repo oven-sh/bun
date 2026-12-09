@@ -1975,6 +1975,8 @@ pub struct Report {
     /// The files that would have been checked in a program with an error in its syntax, its options or its global
     /// types. As in `tsc`, nothing else is reported for such a program.
     pub files_not_checked: usize,
+    /// The files among `files_checked` whose types aren't checked, because `noCheck` is on.
+    pub files_with_no_check: usize,
     /// The number of tasks that checked them. See `PlanOptions::task_size`.
     pub tasks_run: usize,
     #[cfg(test)]
@@ -2028,6 +2030,7 @@ impl Report {
         self.shared_parses += other.shared_parses;
         self.files_checked += other.files_checked;
         self.files_not_checked += other.files_not_checked;
+        self.files_with_no_check += other.files_with_no_check;
         self.tasks_run += other.tasks_run;
         #[cfg(test)]
         self.rounds.extend(other.rounds);
@@ -5526,6 +5529,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     let first_round = file_work.map_or(0, |work| work.first_round);
     let size = |f: FileId| program.files.modules[f.idx()].facts.source_len;
     report.files_checked = to_check.len();
+    if program.files.options.no_check {
+        report.files_with_no_check = to_check.len();
+    }
     // `SkipTypeChecking`: besides its syntax errors, such a file only has what `Emit` reports, which is called after
     // the semantic and global diagnostics of the whole program are collected. So these files come after the
     // type-checked ones, or before them under `Options::emits_first`. If there are no others, they go through the queue

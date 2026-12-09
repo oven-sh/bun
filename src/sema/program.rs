@@ -6920,6 +6920,9 @@ impl<'s> Files<'s> {
         let files_with_unresolved_reexports: Guarded<FxHashSet<FileId>> =
             Guarded::new(Default::default());
         let has_type_only_stars = AtomicBool::new(false);
+        // `Checker::file_of_own_package` finds a file that no import resolves to.
+        let may_be_imported_by_name =
+            options.emits_declarations && !options.build_files.inputs.is_empty();
         let summaries: Vec<Guarded<Option<ModuleSummary<'s>>>> =
             (0..count).map(|_| Guarded::new(None)).collect();
         steps.end("files that stay, with their new numbers");
@@ -7023,6 +7026,7 @@ impl<'s> Files<'s> {
             // which look for such a file (`Checker::is_export_of_file_checked_before`).
             let may_be_leaf = module.adds_no_globals
                 && !is_alternative_container
+                && !may_be_imported_by_name
                 && bound.export_stars.is_empty();
             let is_type_only = |&(_, star): &(SymbolId, StmtId)| {
                 matches!(

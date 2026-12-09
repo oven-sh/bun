@@ -876,6 +876,23 @@ export = twice;
       },
       { "index.d.ts": `export type { Unit } from "./unit.js";\n`, "unit.d.ts": `export type Unit = "cm";\n` },
     ],
+    ...["import Shape", "export *"].map((statement): Case => [
+      `the name of the package can lead to a source that no file imports: ${statement}`,
+      ["src/index.ts", "src/plugin.js"],
+      {
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, skipLibCheck: true },
+        }),
+        "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", types: "./src/index.ts" }),
+        "src/index.ts": `export default class Shape {}\n`,
+        "src/plugin.js": `export const plugin = 1;\n`,
+        "src/plugin.d.ts": `${statement} from "shapes";\nexport declare const plugin: number;\n`,
+      },
+      {
+        "index.d.ts": `export default class Shape {\n}\n`,
+        "plugin.d.ts": `${statement} from "./index.js";\nexport declare const plugin: number;\n`,
+      },
+    ]),
     [
       "a pattern can name a file which its package does not export",
       ["src/index.ts"],

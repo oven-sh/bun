@@ -422,11 +422,6 @@ impl Checker<'_, '_> {
             self.report_hir_diagnostics(file, &[DiagnosticKind::Grammar]);
         }
         self.report_hir_diagnostics(file, &[DiagnosticKind::Checker]);
-        // `checkUnmatchedJSDocParameters`
-        for &index in self.bound(file).jsdoc_param_errors.iter() {
-            let diagnostic = &hir.jsdoc_param_errors[index as usize].1;
-            self.add_diagnostic(Reported::from_hir(file, diagnostic));
-        }
         self.emit_resolver_links = Default::default();
         if self.emits_first() {
             let from = self.reported.len();
@@ -449,6 +444,7 @@ impl Checker<'_, '_> {
             self.is_type_checked = true;
             return self.checked(syntactic, Vec::new());
         }
+        self.check_unmatched_jsdoc_parameters(file);
         self.check_declare_modifiers(file);
         self.check_modules(file);
         self.report_unresolved_identifiers();
@@ -544,6 +540,24 @@ impl Checker<'_, '_> {
         }
         checked.semantic = Some(semantic);
         checked
+    }
+
+    /// `checkUnmatchedJSDocParameters`
+    fn check_unmatched_jsdoc_parameters(&mut self, file: FileId) {
+        let hir = self.hir(file);
+        for &index in self.bound(file).jsdoc_param_errors.iter() {
+            let (func, ref diagnostic) = hir.jsdoc_param_errors[index as usize];
+            if diagnostic.code == 8029 {
+                let node = hir.jsdoc_type(JsDocTypeOwner::Arguments(func));
+                if node.is_some() {
+                    let ty = self.type_from_node(file, node);
+                    if self.is_array(ty) {
+                        continue;
+                    }
+                }
+            }
+            self.add_diagnostic(Reported::from_hir(file, diagnostic));
+        }
     }
 
     /// True if `file`'s declaration transformer waits until every file is checked.

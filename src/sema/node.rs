@@ -907,6 +907,7 @@ impl<const FOR_PARENTS: bool, V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, 
             || self.span(func.params)
             || self.one(func.ret)
             || self.one(self.file.jsdoc_type(JsDocTypeOwner::Fn(f)))
+            || self.one(self.file.jsdoc_type(JsDocTypeOwner::Arguments(f)))
             || match func.body {
                 FnBody::None => false,
                 FnBody::Block(_) => self.one(node.with(Part::Body)),

@@ -4024,14 +4024,19 @@ impl<'f, 's> Binder<'f, 's> {
                 self.pop_scope();
             }
         }
-        // `FullSignature`
-        if !self.f.jsdoc_types.is_empty() && self.f.jsdoc_type(JsDocTypeOwner::Fn(id)).is_some() {
-            if has_body_locals {
-                self.push_scope(ScopeKind::ReturnType(id), SymbolId::NONE);
-            }
-            self.jsdoc_type(JsDocTypeOwner::Fn(id));
-            if has_body_locals {
-                self.pop_scope();
+        if !self.f.jsdoc_types.is_empty() {
+            // `FullSignature`, `checkUnmatchedJSDocParameters`
+            for owner in [JsDocTypeOwner::Fn(id), JsDocTypeOwner::Arguments(id)] {
+                if self.f.jsdoc_type(owner).is_none() {
+                    continue;
+                }
+                if has_body_locals {
+                    self.push_scope(ScopeKind::ReturnType(id), SymbolId::NONE);
+                }
+                self.jsdoc_type(owner);
+                if has_body_locals {
+                    self.pop_scope();
+                }
             }
         }
         match f.body {

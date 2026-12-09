@@ -51821,6 +51821,10 @@
     "default": 26600,
     "asan": 43000
   },
+  "aot/function-source-in-minified-executables.test.ts": {
+    "default": 6000,
+    "asan": 12000
+  },
   "aot/keys-that-are-symbols-of-declaration-files.test.ts": {
     "default": 6000,
     "asan": 24000

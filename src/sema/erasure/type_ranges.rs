@@ -82,6 +82,8 @@ impl TypeRanges {
             at = range.end;
         }
         PackedTypeRanges {
+            prefix: Box::default(),
+            omits_file: false,
             bytes: bytes.into_boxed_slice(),
             removed: self.ranges.last().map_or(0, |last| last.removed_behind()),
             written_over: self.written_over.clone().into_boxed_slice(),
@@ -119,17 +121,49 @@ impl TypeRanges {
 
 #[derive(Default, Clone, PartialEq, Eq, Debug)]
 pub struct PackedTypeRanges {
+    prefix: Box<[u8]>,
+    omits_file: bool,
     bytes: Box<[u8]>,
     removed: i64,
     written_over: Box<[(u32, Box<[u8]>)]>,
 }
 
 impl PackedTypeRanges {
+    /// `text` in front of what is kept of the file's text.
+    pub fn with_prefix(self, text: Vec<u8>) -> PackedTypeRanges {
+        PackedTypeRanges {
+            prefix: text.into_boxed_slice(),
+            ..self
+        }
+    }
+
+    /// `text` in place of the file's text.
+    pub fn of_text(text: Vec<u8>) -> PackedTypeRanges {
+        PackedTypeRanges {
+            prefix: text.into_boxed_slice(),
+            omits_file: true,
+            ..PackedTypeRanges::default()
+        }
+    }
+
+    pub fn replacement_text(&self) -> Option<&[u8]> {
+        self.omits_file.then_some(&self.prefix)
+    }
+
     pub fn kept_len(&self, len_of_text: usize) -> usize {
-        (len_of_text as i64 - self.removed) as usize
+        let len_of_file = match self.omits_file {
+            true => 0,
+            false => len_of_text as i64 - self.removed,
+        };
+        self.prefix.len() + len_of_file as usize
     }
 
     pub fn remove_from(&self, text: &[u8], kept: &mut [u8]) {
+        let (prefix, kept) = kept.split_at_mut(self.prefix.len());
+        prefix.copy_from_slice(&self.prefix);
+        if self.omits_file {
+            return;
+        }
         let (mut bytes, mut at, mut written) = (&self.bytes[..], 0, 0);
         let mut keep = |part: &[u8], added_behind: usize| {
             kept[written..written + part.len()].copy_from_slice(part);

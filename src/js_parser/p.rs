@@ -8578,7 +8578,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
             for part in head_parts.iter() {
                 // Bake does not care about 'import =', as it handles it on it's own
-                let _ = ImportScanner::scan::<TYPESCRIPT, true>(
+                let _ = ImportScanner::scan(
                     self,
                     part.stmts.slice_mut(),
                     wrap_mode != WrapMode::None,
@@ -8588,7 +8588,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // Re-run for the last part.
             {
                 let last_stmts = hmr_transform_ctx.last_part.stmts;
-                let _ = ImportScanner::scan::<TYPESCRIPT, true>(
+                let _ = ImportScanner::scan(
                     self,
                     last_stmts.slice_mut(),
                     wrap_mode != WrapMode::None,
@@ -8613,7 +8613,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.import_records_for_current_part.clear();
                 self.declared_symbols.clear_retaining_capacity();
 
-                let result = ImportScanner::scan::<TYPESCRIPT, false>(
+                let result = ImportScanner::scan(
                     self,
                     part.stmts.slice_mut(),
                     wrap_mode != WrapMode::None,

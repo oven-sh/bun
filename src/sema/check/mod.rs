@@ -314,6 +314,8 @@ pub struct Program<'s> {
     variances_of_discarded_visits: Guarded<FxHashMap<Sym, FileId>>,
     /// See `commit`.
     commits: commit::Commits<'s>,
+    /// True if every other file is a declaration file.
+    has_single_source_file: bool,
     /// The union of all tasks' `Checker::referenced_properties`. The task that checks a declaration's
     /// file doesn't see what other tasks have marked, so `finish_file` retracts what that task reported.
     /// Being a union, it doesn't depend on task order. Tasks write to this set directly.
@@ -773,6 +775,12 @@ impl<'s> Program<'s> {
             variances_of_discarded_visits: Guarded::default(),
             commits: commit::Commits::new_in(session.arena())
                 .for_files(files.ranks(), session.arena()),
+            has_single_source_file: files
+                .modules
+                .iter()
+                .filter(|module| module.facts.kind != crate::hir::FileKind::Declaration)
+                .nth(1)
+                .is_none(),
             properties_referenced_before: Default::default(),
             imports_referenced_before: Default::default(),
             nodes_deferred_by_later_files: Default::default(),

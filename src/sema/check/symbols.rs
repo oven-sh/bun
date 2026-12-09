@@ -2483,7 +2483,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// for, and keeps that property's declarations.
     fn get_undefined_property(&mut self, prop: &Prop) -> Prop<'s> {
         // Which files share a checker depends on the number of threads.
-        let is_shared = !self.p.files.is_compile_build();
+        let is_shared = self.p.has_single_source_file && !self.p.files.is_compile_build();
         if is_shared && let Some(cached) = self.undefined_properties.get(&prop.name) {
             return cached.clone_in(self.arena);
         }

@@ -890,6 +890,9 @@ pub struct Options {
     pub is_incremental: bool,
     /// `Build`: the program belongs to a `tsc -b` run. Set for a project with `references` and for every project it references.
     pub is_build: bool,
+    /// Set for a referenced project that's checked but not built. Errors about emitting it aren't reported, as under
+    /// `noEmit`. Unlike under `noEmit`, other projects read its declaration files.
+    pub is_only_checked: bool,
     /// `GetBuildInfoFileName`, set together with `is_build`. Any other program has `noEmit`, so nothing reads it.
     pub build_info_file_name: Vec<u8>,
     /// `noErrorTruncation`

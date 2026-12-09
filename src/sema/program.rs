@@ -5615,7 +5615,7 @@ fn output_path_errors(
             None => errors.push(problem),
         }
     }
-    if options.no_emit {
+    if options.no_emit || options.is_only_checked {
         return (errors, common);
     }
     // Before TypeScript 6 it was the common directory of the sources, with or without a

@@ -165,7 +165,7 @@ impl Program<'_> {
             let mut used: Vec<u32> = used.filter(|&start| start != NO_DIRECTIVE).collect();
             used.shared_sort_unstable();
             // `FilterNoEmitSemanticDiagnostics` comes after the directives.
-            let no_emit = self.files.options.no_emit;
+            let no_emit = self.files.options.no_emit || self.files.options.is_only_checked;
             let keeps_early_errors = self.is_in_compile_build(file);
             out.retain(|d| {
                 (d.directive == NO_DIRECTIVE

@@ -129,6 +129,39 @@ const readByName: Record<string, Form> = {
   requiredIfChosen: { statements: `const names = argumentCount > 0 ? require(MODULE) : null; show(names!.USED());` },
   requiredByArrow: { statements: `const load = () => require(MODULE); show(load().USED());` },
   copied: { statements: `const names = await import(MODULE); const copy = names; show(copy.USED());` },
+  givenToFunction: { statements: `const call = (names: any) => names.USED(); show(call(await import(MODULE)));` },
+  givenToSecondParameter: {
+    statements: `function call(_: number, { USED }: any) { return USED(); } show(call(1, await import(MODULE)));`,
+  },
+  givenToImmediateFunction: { statements: `((names: any) => show(names.USED()))(await import(MODULE));` },
+  givenBackByFunction: { statements: `const same = (names: any) => names; show(same(await import(MODULE)).USED());` },
+  functionNamedInThen: {
+    statements: `const call = (names: any) => names.USED(); show(await import(MODULE).then(call));`,
+  },
+  loadedByCallbackOfThen: {
+    statements: `const names = await Promise.resolve().then(() => import(MODULE)); show(names.USED());`,
+  },
+  loadedAfterAnother: {
+    statements: `show(await import("node:path").then(() => import(MODULE)).then(names => names.USED()));`,
+  },
+  loadedByCallbackOfCatch: {
+    statements: `const names = await Promise.reject(1).catch(() => import(MODULE)); show(names.USED());`,
+  },
+  loadedAfterNewPromise: {
+    statements: `const ready = new Promise(resolve => resolve(1)); ready.then(() => import(MODULE)).then(names => show(names.USED())); await ready;`,
+  },
+  listOfAll: { statements: `const list = await Promise.all([1, import(MODULE)]); show(list[1].USED(), list.length);` },
+  listOfAllInThen: { statements: `await Promise.all([import(MODULE)]).then(list => show(list[0].USED()));` },
+  elementOfAwaitedAll: { statements: `show((await Promise.all([import(MODULE)]))[0].USED());` },
+  promiseOfAll: {
+    statements: `const promise = Promise.all([import(MODULE), 2]); const [names] = await promise; show(names.USED());`,
+  },
+  givenBackByAll: {
+    statements: `const load = () => Promise.all([1, import(MODULE)]); const [, { USED }] = await load(); show(USED());`,
+  },
+  assignedElement: {
+    statements: `let names: any; [, names] = await Promise.all([1, import(MODULE)]); show(names.USED());`,
+  },
   starInConstant: {
     top: `import * as starInConstantNames from MODULE;`,
     statements: `const names = starInConstantNames; show(names.USED());`,
@@ -239,7 +272,21 @@ const outOfSight: Record<string, Form> = {
   },
   printed: { statements: `show(Bun.inspect(await import(MODULE)).length > 9);` },
   storedInObject: { statements: `const held = { names: await import(MODULE) }; show(held.names.USED());` },
-  givenToFunction: { statements: `const call = (names: any) => names.USED(); show(call(await import(MODULE)));` },
+  givenToArguments: {
+    statements: `function call(..._: unknown[]) { return arguments[0].USED(); } show(call(await import(MODULE)));`,
+  },
+  givenToRest: { statements: `const call = (...list: any[]) => list[0].USED(); show(call(await import(MODULE)));` },
+  givenAfterSpread: {
+    statements: `const call = (names: any) => names.USED(); show(call(...[await import(MODULE)].slice(), await import(MODULE)));`,
+  },
+  listSpread: { statements: `const list = await Promise.all([import(MODULE)]); show([...list][0].USED());` },
+  listIndexed: {
+    statements: `const list = await Promise.all([import(MODULE)]); show(list[argumentCount - 1].USED());`,
+  },
+  // The `then` of this object hands what the callback returns to somebody else.
+  thenOfOtherObject: {
+    statements: `const other = { then: (load: any) => load().then((names: any) => Object.keys(names).length) }; show(await other.then(() => import(MODULE)));`,
+  },
   readsThis: {
     files: { "readsThis.ts": moduleNamed("readsThis", "readingThis") },
     statements: `const names = await import(MODULE); show(names.USED());`,

@@ -1,12 +1,12 @@
-use super::ModuleRef;
 use super::bindings::ImportBinding;
 use super::imports::{FileBinder, NamedMember, PendingBinding};
 use super::interop::ModuleKind;
 use super::namespace_members::{StandsFor, enclosing_member};
 use super::requests::ScannedSite;
+use super::{BindInput, ModuleRef};
 use crate::builtins::id::BuiltinId;
 use crate::builtins::table::{self, MemberLookup};
-use crate::load::sources::parsed_source;
+use crate::load::sources::{Sources, parsed_source};
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{Binding, Parent, SymbolId};
 use bun_sema::hir::{Chain, ExprId, ExprKind, Flags, FnKind, PatId, PatKind, PropKey, VarKind};
@@ -25,14 +25,27 @@ pub(crate) fn find_method_of_promise(atoms: &Interner<'_>, name: Atom) -> Option
     }
 }
 
-pub(crate) fn calls_promise_all(files: &Files<'_>, file: FileId, callee: ExprId) -> bool {
+/// `Promise` or a function of it, unless the program may replace them.
+pub(crate) fn find_function_of_promise(
+    sources: &Sources,
+    files: &Files<'_>,
+    file: FileId,
+    callee: ExprId,
+) -> Option<BuiltinId> {
     let callee = files.hir(file).skip_type_assertions(callee);
-    let source = parsed_source(files, file);
-    let called = source.and_then(|it| it.builtins.builtin_of_expression(callee));
-    let replaces_promise = |&file: &FileId| {
-        parsed_source(files, file).is_some_and(|it| it.builtins.replaces_promise())
-    };
-    called == Some(BuiltinId::PromiseAll) && !files.compiled_files().iter().any(replaces_promise)
+    let called = (parsed_source(files, file)?.builtins).builtin_of_expression(callee)?;
+    let is_of_promise = matches!(
+        called,
+        BuiltinId::Promise
+            | BuiltinId::PromiseAll
+            | BuiltinId::PromiseAllSettled
+            | BuiltinId::PromiseAny
+            | BuiltinId::PromiseRace
+            | BuiltinId::PromiseReject
+            | BuiltinId::PromiseResolve
+            | BuiltinId::PromiseTry
+    );
+    (is_of_promise && !sources.replaces_promise(files)).then_some(called)
 }
 
 impl FileBinder<'_, '_> {
@@ -180,7 +193,9 @@ impl FileBinder<'_, '_> {
             return None;
         };
         let call = hir[call];
-        let is_all = calls_promise_all(self.context.files, self.file, call.callee)
+        let BindInput { files, sources, .. } = *self.context.input;
+        let called = find_function_of_promise(sources, files, self.file, call.callee);
+        let is_all = called == Some(BuiltinId::PromiseAll)
             && call.args.len() == 1
             && hir.id_at::<ExprId>(call.args, 0) == list;
         is_all.then_some(all)

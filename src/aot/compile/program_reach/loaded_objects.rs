@@ -8,8 +8,8 @@ use bun_sema::bind::{
 };
 use bun_sema::fold::{Constant, FoldedValue};
 use bun_sema::hir::{
-    BinOp, CallId, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, MemberKey, PatId, PatKind,
-    PropKey, PropKind, StmtId, StmtKind, UnOp, VarKind,
+    BinOp, CallId, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, IdList, MemberKey, PatId,
+    PatKind, PropKey, PropKind, StmtId, StmtKind, UnOp, VarKind,
 };
 use smallvec::{SmallVec, smallvec};
 
@@ -17,7 +17,7 @@ use super::{FileScan, Interest, is_only_read, module_with_code};
 use crate::builtins::table::BuiltinId;
 use crate::ir::generated::ImportPhase;
 use crate::modules::{
-    ExportBinding, ExportLookup, ImportBinding, ModuleRef, Shape, Site, calls_promise_all,
+    ExportBinding, ExportLookup, ImportBinding, ModuleRef, Shape, Site, find_function_of_promise,
     find_method_of_promise,
 };
 
@@ -27,6 +27,26 @@ const MOST_STEPS_TO_PROMISE: usize = 16;
 pub(super) enum Holds {
     Object,
     Promise,
+    /// The list that `Promise.all` makes, with the object at this place.
+    List(usize),
+    PromiseOfList(usize),
+}
+
+impl Holds {
+    /// What a promise holds that is resolved with it.
+    fn promised(self) -> Holds {
+        match self {
+            Holds::Object | Holds::Promise => Holds::Promise,
+            Holds::List(place) | Holds::PromiseOfList(place) => Holds::PromiseOfList(place),
+        }
+    }
+
+    fn awaited(self) -> Holds {
+        match self {
+            Holds::Object | Holds::Promise => Holds::Object,
+            Holds::List(place) | Holds::PromiseOfList(place) => Holds::List(place),
+        }
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -102,7 +122,6 @@ struct Search<'f, 'a, 's> {
     pending: SmallVec<[(ExprId, Holds); 8]>,
     variables: SmallVec<[(SymbolId, Holds); 4]>,
     functions: SmallVec<[(FnId, Holds); 4]>,
-    callbacks_of_then: SmallVec<[(FnId, ExprId); 4]>,
     names: Vec<NameRead>,
 }
 
@@ -117,7 +136,6 @@ impl FileScan<'_, '_> {
             pending: smallvec![(value, holds)],
             variables: SmallVec::new(),
             functions: SmallVec::new(),
-            callbacks_of_then: SmallVec::new(),
             names: Vec::new(),
         };
         while let Some((value, holds)) = search.pending.pop() {
@@ -340,8 +358,9 @@ impl Search<'_, '_, '_> {
         match self.scan.hir[user].kind {
             ExprKind::Await(_) => {
                 self.resolve_promise_with(holds);
-                self.pending.push((user, Holds::Object));
+                self.pending.push((user, holds.awaited()));
             }
+            ExprKind::Call(call) => return self.follow_into_argument(call, value, holds),
             ExprKind::Dot { .. } | ExprKind::Index { .. } => {
                 return self.follow_into_member(user, value, holds);
             }
@@ -377,11 +396,15 @@ impl Search<'_, '_, '_> {
         Some(())
     }
 
-    fn is_null_or_undefined(&self, expression: ExprId) -> bool {
+    fn fold(&self, expression: ExprId) -> FoldedValue {
         let scan = self.scan;
         let decisions = &scan.input.files.analysis(scan.file).decisions;
+        decisions.constant(scan.hir, scan.hir.skip_type_assertions(expression))
+    }
+
+    fn is_null_or_undefined(&self, expression: ExprId) -> bool {
         matches!(
-            decisions.constant(scan.hir, scan.hir.skip_type_assertions(expression)),
+            self.fold(expression),
             FoldedValue::Constant(Constant::Null | Constant::Undefined)
         )
     }
@@ -406,7 +429,6 @@ impl Search<'_, '_, '_> {
         is_assigned: bool,
         holds: Holds,
     ) -> Option<()> {
-        let (hir, bound) = (self.scan.hir, self.scan.bound);
         match op {
             None if !is_assigned => return Some(()),
             None | Some(BinOp::And | BinOp::Or | BinOp::Nullish) => {}
@@ -416,6 +438,12 @@ impl Search<'_, '_, '_> {
         if !is_assigned {
             return Some(());
         }
+        self.follow_into_target(target, holds)
+    }
+
+    /// `target = value`
+    fn follow_into_target(&mut self, target: ExprId, holds: Holds) -> Option<()> {
+        let (hir, bound) = (self.scan.hir, self.scan.bound);
         let target = hir.skip_type_assertions(target);
         match hir[target].kind {
             ExprKind::Ident(_) => match bound.static_binding(target)? {
@@ -433,6 +461,22 @@ impl Search<'_, '_, '_> {
                 }
                 Some(())
             }
+            ExprKind::Array(items) if let Holds::List(place) = holds => {
+                let is_spread = |item: ExprId| matches!(hir[item].kind, ExprKind::Spread(_));
+                if hir.ids(items).any(is_spread) {
+                    return None;
+                }
+                let Some(target) = hir.ids::<ExprId>(items).nth(place) else {
+                    return Some(());
+                };
+                match hir[target].kind {
+                    ExprKind::Missing => Some(()),
+                    ExprKind::Ident(_) | ExprKind::Object(_) => {
+                        self.follow_into_target(target, Holds::Object)
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
@@ -448,6 +492,9 @@ impl Search<'_, '_, '_> {
 
     fn follow_into_member(&mut self, member: ExprId, object: ExprId, holds: Holds) -> Option<()> {
         let scan = self.scan;
+        if let Holds::List(place) = holds {
+            return self.follow_into_element_read(member, object, place);
+        }
         let Some((read_from, MemberKey::Name(name))) = scan.hir.member_key(member) else {
             return None;
         };
@@ -469,8 +516,35 @@ impl Search<'_, '_, '_> {
                 });
                 Some(())
             }
-            Holds::Object => None,
-            Holds::Promise => self.follow_into_method_of_promise(member, name),
+            Holds::Object | Holds::List(_) => None,
+            Holds::Promise | Holds::PromiseOfList(_) => {
+                self.follow_into_method_of_promise(member, name, holds)
+            }
+        }
+    }
+
+    fn follow_into_element_read(
+        &mut self,
+        member: ExprId,
+        list: ExprId,
+        place: usize,
+    ) -> Option<()> {
+        let (hir, bound) = (self.scan.hir, self.scan.bound);
+        if !is_only_read(hir, bound, member) {
+            return None;
+        }
+        match hir[member].kind {
+            ExprKind::Index { obj, index, .. } if obj == list => {
+                let FoldedValue::Constant(Constant::Number(read)) = self.fold(index) else {
+                    return None;
+                };
+                if read == place as f64 {
+                    self.pending.push((member, Holds::Object));
+                }
+                Some(())
+            }
+            ExprKind::Dot { name, .. } => (name == known::length).then_some(()),
+            _ => None,
         }
     }
 
@@ -484,68 +558,84 @@ impl Search<'_, '_, '_> {
         }
     }
 
-    fn follow_into_method_of_promise(&mut self, method: ExprId, name: Atom) -> Option<()> {
+    fn follow_into_method_of_promise(
+        &mut self,
+        method: ExprId,
+        name: Atom,
+        holds: Holds,
+    ) -> Option<()> {
         let hir = self.scan.hir;
         let (written, call) = self.find_call_of(method)?;
         match find_method_of_promise(&self.scan.input.files.atoms, name)? {
             BuiltinId::PromisePrototypeCatch | BuiltinId::PromisePrototypeFinally => {
-                self.pending.push((written, Holds::Promise));
+                self.pending.push((written, holds));
                 Some(())
             }
             BuiltinId::PromisePrototypeThen => {
                 let mut arguments = hir.ids::<ExprId>(hir[call].args);
-                let Some(first) = arguments.next() else {
-                    self.pending.push((written, Holds::Promise));
-                    return Some(());
-                };
-                if self.is_null_or_undefined(first) {
-                    self.pending.push((written, Holds::Promise));
-                    return Some(());
-                }
-                match self.enter_callback_of_then(written, first)? {
-                    Some(parameter) => self.follow_into_pattern(parameter, Holds::Object),
-                    None => Some(()),
+                match arguments.next() {
+                    Some(first) if !self.is_null_or_undefined(first) => {
+                        self.follow_into_function(first, 0, holds.awaited())
+                    }
+                    _ => {
+                        self.pending.push((written, holds));
+                        Some(())
+                    }
                 }
             }
             _ => None,
         }
     }
 
-    /// The first parameter of the function that is written as the argument of a call of `then`.
-    fn enter_callback_of_then(&mut self, call: ExprId, argument: ExprId) -> Option<Option<PatId>> {
+    fn follow_into_argument(&mut self, call: CallId, value: ExprId, holds: Holds) -> Option<()> {
+        let call = self.scan.hir[call];
+        let place = self.find_place_of_argument(call.args, value)?;
+        self.follow_into_function(call.callee, place, holds)
+    }
+
+    fn find_place_of_argument(&self, arguments: IdList<ExprId>, value: ExprId) -> Option<usize> {
+        let hir = self.scan.hir;
+        let place = hir.ids(arguments).position(|it: ExprId| it == value)?;
+        let is_spread = |it: ExprId| matches!(hir[it].kind, ExprKind::Spread(_));
+        let is_in_place = !hir.ids(arguments).take(place).any(is_spread);
+        is_in_place.then_some(place)
+    }
+
+    /// `callee` is called, and the argument at `place` is the value.
+    fn follow_into_function(&mut self, callee: ExprId, place: usize, holds: Holds) -> Option<()> {
         let (hir, bound) = (self.scan.hir, self.scan.bound);
-        let ExprKind::Fn(callback) = hir[hir.skip_type_assertions(argument)].kind else {
-            return None;
-        };
-        let function = hir[callback];
+        let id = self.find_called_function(hir.skip_type_assertions(callee))?;
+        let function = hir[id];
         let ways_to_arguments = FunctionFlags::USES_ARGUMENTS
             | FunctionFlags::HAS_DIRECT_EVAL
             | FunctionFlags::MENTIONS_OWN_NAME;
         let is_in_sight = match function.kind {
             FnKind::Arrow => true,
-            FnKind::Expr => !bound.function_flags(callback).intersects(ways_to_arguments),
+            FnKind::Decl | FnKind::Expr => !bound.function_flags(id).intersects(ways_to_arguments),
             _ => false,
         };
-        if !is_in_sight || function.flags.contains(Flags::GENERATOR) {
+        if !is_in_sight || matches!(function.body, FnBody::None) {
             return None;
         }
-        self.callbacks_of_then.push((callback, call));
-        match function.params.iter().next() {
-            Some(parameter) if hir[parameter].flags.contains(Flags::REST) => None,
-            parameter => Some(parameter.map(|parameter| hir[parameter].pat)),
+        let mut parameters = function.params.iter().take(place + 1);
+        if parameters.any(|parameter| hir[parameter].flags.contains(Flags::REST)) {
+            return None;
+        }
+        match function.params.iter().nth(place) {
+            Some(parameter) => self.follow_into_pattern(hir[parameter].pat, holds),
+            None => Some(()),
         }
     }
 
     fn follow_into_promise_all(&mut self, list: ExprId, value: ExprId, holds: Holds) -> Option<()> {
-        let (hir, files) = (self.scan.hir, self.scan.input.files);
+        let hir = self.scan.hir;
         let ExprKind::Array(items) = hir[list].kind else {
             return None;
         };
-        let is_spread = |item: ExprId| matches!(hir[item].kind, ExprKind::Spread(_));
-        if hir.ids(items).any(is_spread) {
-            return None;
-        }
-        let place = hir.ids(items).position(|item: ExprId| item == value)?;
+        let place = match holds {
+            Holds::Object | Holds::Promise => self.find_place_of_argument(items, value)?,
+            Holds::List(_) | Holds::PromiseOfList(_) => return None,
+        };
         let (list, Parent::Expr(all)) = self.scan.find_parent(list) else {
             return None;
         };
@@ -553,45 +643,20 @@ impl Search<'_, '_, '_> {
             return None;
         };
         let call = hir[call];
-        if !calls_promise_all(files, self.scan.file, call.callee)
+        if self.find_function_of_promise(call.callee) != Some(BuiltinId::PromiseAll)
             || call.args.len() != 1
             || hir.id_at::<ExprId>(call.args, 0) != list
         {
             return None;
         }
         self.resolve_promise_with(holds);
-        let (all, parent) = self.scan.find_parent(all);
-        match parent {
-            Parent::Stmt(statement) => {
-                matches!(hir[statement].kind, StmtKind::Expr(_)).then_some(())
-            }
-            Parent::Expr(user) => match hir[user].kind {
-                ExprKind::Await(_) => match self.scan.find_parent(user) {
-                    (_, Parent::VarInit(declaration)) => {
-                        let pattern = hir[declaration].pat;
-                        self.follow_into_element(pattern, place)
-                    }
-                    (_, Parent::Stmt(statement)) => {
-                        matches!(hir[statement].kind, StmtKind::Expr(_)).then_some(())
-                    }
-                    _ => None,
-                },
-                ExprKind::Dot { obj, name, .. } if obj == all => {
-                    let method = find_method_of_promise(&files.atoms, name)?;
-                    if method != BuiltinId::PromisePrototypeThen {
-                        return None;
-                    }
-                    let (written, call) = self.find_call_of(user)?;
-                    let first = hir.ids::<ExprId>(hir[call].args).next()?;
-                    match self.enter_callback_of_then(written, first)? {
-                        Some(pattern) => self.follow_into_element(pattern, place),
-                        None => Some(()),
-                    }
-                }
-                _ => None,
-            },
-            _ => None,
-        }
+        self.pending.push((all, Holds::PromiseOfList(place)));
+        Some(())
+    }
+
+    fn find_function_of_promise(&self, callee: ExprId) -> Option<BuiltinId> {
+        let input = self.scan.input;
+        find_function_of_promise(input.sources, input.files, self.scan.file, callee)
     }
 
     fn follow_into_element(&mut self, list: PatId, index: usize) -> Option<()> {
@@ -627,6 +692,9 @@ impl Search<'_, '_, '_> {
                     }
                 }
                 Some(())
+            }
+            PatKind::Array(_) if let Holds::List(place) = holds => {
+                self.follow_into_element(pattern, place)
             }
             PatKind::Object(_) | PatKind::Array(_) => None,
         }
@@ -681,48 +749,87 @@ impl Search<'_, '_, '_> {
     }
 
     /// `None` if `value` may be an object that is no promise.
-    fn prove_promise(&self, mut value: ExprId) -> Option<()> {
-        let (hir, files) = (self.scan.hir, self.scan.input.files);
+    fn prove_promise(&self, value: ExprId) -> Option<()> {
+        let hir = self.scan.hir;
+        let mut pending: SmallVec<[ExprId; 4]> = smallvec![value];
         for _ in 0..MOST_STEPS_TO_PROMISE {
-            value = hir.skip_type_assertions(value);
-            value = match hir[value].kind {
-                ExprKind::ImportCall { .. } => return Some(()),
+            let Some(value) = pending.pop() else {
+                return Some(());
+            };
+            let value = hir.skip_type_assertions(value);
+            match hir[value].kind {
+                ExprKind::ImportCall { .. } => {}
                 ExprKind::Ident(_) => match self.find_initializer_of_stable(value)? {
-                    BindingInitializer::Expression(initializer) => initializer,
+                    BindingInitializer::Expression(initializer) => pending.push(initializer),
                     _ => return None,
                 },
+                ExprKind::Cond { branches, .. } => {
+                    let branches = hir.branches(branches);
+                    pending.extend([branches.yes, branches.no]);
+                }
+                ExprKind::New(call) => {
+                    let made = self.find_function_of_promise(hir[call].callee)?;
+                    if made != BuiltinId::Promise {
+                        return None;
+                    }
+                }
                 ExprKind::Call(call) => {
                     let callee = hir.skip_type_assertions(hir[call].callee);
-                    if calls_promise_all(files, self.scan.file, callee) {
-                        return Some(());
+                    if self.find_function_of_promise(callee).is_some() {
+                        continue;
                     }
                     if let Some((promise, MemberKey::Name(name))) = hir.member_key(callee) {
-                        find_method_of_promise(&files.atoms, name)?;
-                        promise
+                        find_method_of_promise(&self.scan.input.files.atoms, name)?;
+                        pending.push(promise);
                     } else {
                         let function = self.find_called_function(callee)?;
-                        if hir[function].flags.contains(Flags::ASYNC) {
-                            return Some(());
+                        if !hir[function].flags.contains(Flags::ASYNC) {
+                            pending.push(self.find_only_result(function)?);
                         }
-                        self.find_only_result(function)?
                     }
                 }
                 _ => return None,
-            };
+            }
         }
         None
     }
 
-    fn follow_out_of(&mut self, function: FnId, holds: Holds) -> Option<()> {
-        let (hir, bound) = (self.scan.hir, self.scan.bound);
-        let callbacks = &self.callbacks_of_then;
-        if let Some(&(_, call)) = callbacks.iter().find(|it| it.0 == function) {
-            // The `then` of another object sees what its callback returns.
-            self.prove_promise(call)?;
-            self.resolve_promise_with(holds);
-            self.pending.push((call, Holds::Promise));
+    /// Whoever calls `function` gets the value.
+    fn follow_into_caller(&mut self, function: ExprId, holds: Holds) -> Option<()> {
+        if let Some((call, _)) = self.find_call_of(function) {
+            self.pending.push((call, holds));
             return Some(());
         }
+        let scan = self.scan;
+        let (function, Parent::Expr(user)) = scan.find_parent(function) else {
+            return None;
+        };
+        let ExprKind::Call(call) = scan.hir[user.some()?].kind else {
+            return None;
+        };
+        let call = scan.hir[call];
+        let place = self.find_place_of_argument(call.args, function)?;
+        let callee = scan.hir.skip_type_assertions(call.callee);
+        let Some((_, MemberKey::Name(name))) = scan.hir.member_key(callee) else {
+            return None;
+        };
+        let gives_result = match find_method_of_promise(&scan.input.files.atoms, name)? {
+            BuiltinId::PromisePrototypeThen if place < 2 => true,
+            BuiltinId::PromisePrototypeCatch if place == 0 => true,
+            BuiltinId::PromisePrototypeFinally if place == 0 => false,
+            _ => return None,
+        };
+        // The `then` of another object sees what its callback returns.
+        self.prove_promise(user)?;
+        self.resolve_promise_with(holds);
+        if gives_result {
+            self.pending.push((user, holds.promised()));
+        }
+        Some(())
+    }
+
+    fn follow_out_of(&mut self, function: FnId, holds: Holds) -> Option<()> {
+        let (hir, bound) = (self.scan.hir, self.scan.bound);
         if self.functions.contains(&(function, holds)) {
             return Some(());
         }
@@ -734,7 +841,7 @@ impl Search<'_, '_, '_> {
         let result = match flags.contains(Flags::ASYNC) {
             true => {
                 self.resolve_promise_with(holds);
-                Holds::Promise
+                holds.promised()
             }
             false => holds,
         };
@@ -750,12 +857,8 @@ impl Search<'_, '_, '_> {
                 if bound.finds_itself(hir, function) {
                     return None;
                 }
-                if let Some((call, _)) = self.find_call_of(written) {
-                    self.pending.push((call, result));
-                    return Some(());
-                }
                 let (_, Parent::VarInit(declaration)) = self.scan.find_parent(written) else {
-                    return None;
+                    return self.follow_into_caller(written, result);
                 };
                 let pattern = hir[declaration].pat;
                 match hir[pattern].kind {
@@ -775,8 +878,7 @@ impl Search<'_, '_, '_> {
         let scan = self.scan;
         for &reference in scan.references_to(name) {
             bound.static_binding(reference)?;
-            let (call, _) = self.find_call_of(reference)?;
-            self.pending.push((call, result));
+            self.follow_into_caller(reference, result)?;
         }
         Some(())
     }

@@ -583,6 +583,32 @@ function turn(i: number): number {
   using handle = resource(i & 255);
   return handle.id + released;
 }
+//// using-over-the-values-of-a-list-made-in-the-turn
+function turn(i: number): number {
+  using values = [i, i + 1, i + 2].values();
+  return values.next().value! + i;
+}
+//// using-over-the-values-of-a-kept-list
+const kept = [1, 2, 3];
+function turn(i: number): number {
+  using values = kept.values();
+  return values.next().value! + i;
+}
+//// using-over-the-keys-of-a-map
+const map = new Map([
+  [1, 2],
+  [3, 4],
+]);
+function turn(i: number): number {
+  using keys = map.keys();
+  return keys.next().value! + i;
+}
+//// using-over-the-values-of-a-set
+const set = new Set([1, 2, 3]);
+function turn(i: number): number {
+  using values = set.values();
+  return values.next().value! + i;
+}
 //// capture-a-stack-trace-two-thousand-calls-deep
 function descend(levels: number, error: Error): number {
   if (levels === 0) {

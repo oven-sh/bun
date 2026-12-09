@@ -42,6 +42,13 @@ impl Format {
         self == Format::Esm
     }
 
+    /// Whether a call that the source writes as `import.meta.require()` stays that call when the bundle does not
+    /// hold the module. CommonJS has `require()`, and the dev server has a `require()` of its own.
+    #[inline]
+    pub fn keeps_import_meta_require(self) -> bool {
+        matches!(self, Format::Esm | Format::Iife)
+    }
+
     #[inline]
     pub fn is_always_strict_mode(self) -> bool {
         self == Format::Esm

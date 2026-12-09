@@ -28,6 +28,24 @@ use js_ast::OpCode as Op;
 // The 25+ per-variant `e_*` helpers are private; only `visit_expr` /
 // `visit_expr_as` are surfaced.
 
+/// A string literal, a template literal without a substitution, or these joined with `+`.
+fn is_written_as_constant_string(mut expr: Expr) -> bool {
+    fn is_literal(expr: &Expr) -> bool {
+        match &expr.data {
+            Data::EString(..) => true,
+            Data::ETemplate(template) => template.tag.is_none() && template.parts().is_empty(),
+            _ => false,
+        }
+    }
+    while let Data::EBinary(binary) = expr.data {
+        if binary.op != Op::BinAdd || !is_literal(&binary.right) {
+            return false;
+        }
+        expr = binary.left;
+    }
+    is_literal(&expr)
+}
+
 impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
     // PERF(port:noalias): `e: &mut Expr` is lowered to a `noalias` LLVM param, so reads
     // through `e` can be cached in registers across child recursion. The by-value
@@ -2084,8 +2102,19 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 || matches!(e_.target.data, Data::ERequireCallTarget)
                 || matches!(e_.target.data, Data::ERequireResolveCallTarget)
             {
-                p.options.ignore_dce_annotations = true;
-                p.should_fold_typescript_constant_expressions = true;
+                // The specifier as written decides, so that `--minify-syntax`, which inlines a `const`, links the
+                // same calls. A call to link keeps the callee in the parser: its argument holds no call to take it.
+                if let Some(written) = p.import_meta_require_callee
+                    && (e_.args.len_u32() != 1
+                        || e_.optional_chain.is_some()
+                        || !is_written_as_constant_string(e_.args.slice()[0]))
+                {
+                    p.import_meta_require_callee = None;
+                    e_.target = written;
+                } else {
+                    p.options.ignore_dce_annotations = true;
+                    p.should_fold_typescript_constant_expressions = true;
+                }
             }
 
             // When a value is targeted by `--drop`, it will be removed.
@@ -2159,6 +2188,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         }
 
         if matches!(e_.target.data, Data::ERequireCallTarget) {
+            // The fold does not join every pair of strings: `"./é" + ".json"` is still a sum here.
+            if let Some(written) = p.import_meta_require_callee
+                && !matches!(e_.args.slice()[0].data, Data::EString(..))
+            {
+                p.import_meta_require_callee = None;
+                e_.target = written;
+                return;
+            }
+
             e_.can_be_unwrapped_if_unused = E::CallUnwrap::Never;
 
             // Heuristic: omit warnings inside try/catch blocks because presumably

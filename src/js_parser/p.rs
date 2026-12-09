@@ -472,6 +472,13 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
     pub(crate) has_hoisted_mock_stmt: bool,
 
     pub(crate) import_meta_glob_use: crate::lower::import_meta_glob::ImportMetaGlobUse,
+    /// The `import.meta.require` callee that `maybe_rewrite_property_access` has just replaced with the `require` call
+    /// target. `e_call` puts it back unless the call is one to link: before it visits the argument, or after, if the
+    /// argument did not fold to one string. `transpose_require` takes the callee of a call to link. The argument of
+    /// that call is a constant, so it holds no other call.
+    pub(crate) import_meta_require_callee: Option<Expr>,
+    /// The file assigns `import.meta.require`, so a call of it may not be a call of Bun's function.
+    pub(crate) import_meta_require_is_assigned: bool,
     pub(crate) import_meta_glob_imports: List<'a, Stmt>,
     /// The `(() => ({ ... }))()` wrappers that `reject_eager_import_meta_globs` makes throw in a CommonJS module.
     pub(crate) import_meta_glob_eager_calls: List<'a, Expr>,
@@ -1551,6 +1558,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
 
         match arg.data {
             js_ast::ExprData::EString(mut str_) => {
+                let is_import_meta_require = self.import_meta_require_callee.take().is_some();
+
                 // Ignore calls to require() if the control flow is provably dead here.
                 // We don't want to spend time scanning the required files if they will
                 // never be used.
@@ -1577,7 +1586,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     // We cannot unwrap a require wrapped in a try/catch because
                     // import statements cannot be wrapped in a try/catch and
                     // require cannot return a promise.
-                    && !handles_import_errors;
+                    && !handles_import_errors
+                    // `import.meta.require()` loads the module when the call runs. An import statement
+                    // loads it, or fails to find it, before the file runs.
+                    && !is_import_meta_require;
 
                 if should_unwrap_require {
                     let import_record_index = self.add_import_record_by_range_and_path(
@@ -1650,12 +1662,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     self.source.range_of_string(arg.loc),
                     &path,
                 );
-                self.import_records.items_mut()[import_record_index as usize]
-                    .flags
-                    .set(
-                        bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS,
-                        handles_import_errors,
-                    );
+                let flags =
+                    &mut self.import_records.items_mut()[import_record_index as usize].flags;
+                flags.set(
+                    bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS,
+                    handles_import_errors,
+                );
+                flags.set(
+                    bun_ast::ImportRecordFlags::WRITTEN_AS_IMPORT_META_REQUIRE,
+                    is_import_meta_require,
+                );
                 self.import_records_for_current_part
                     .push(import_record_index);
                 if self.options.features.lists_loads && self.while_loading.functions_around == 0 {
@@ -5761,6 +5777,17 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         }
     }
 
+    /// Whether a call of `import.meta.require` at the callee that is being visited can become an import record.
+    pub(crate) fn may_link_import_meta_require_call(&self) -> bool {
+        self.options.link_import_meta_require
+            && !self.import_meta_require_is_assigned
+            && !self.is_control_flow_dead
+            // The first visit has left this call for run time. Now its argument can be an inlined value.
+            && !self.is_revisit_for_substitution
+            // `--drop=import.meta.require`
+            && !self.method_call_must_be_replaced_with_undefined
+    }
+
     #[inline]
     pub(crate) fn value_for_import_meta_main(&mut self, inverted: bool, loc: bun_ast::Loc) -> Expr {
         if let Some(known) = self.options.import_meta_main_value {
@@ -9355,6 +9382,8 @@ impl<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, 'log, TYPESC
             did_apply_test_feature: false,
             has_hoisted_mock_stmt: false,
             import_meta_glob_use: Default::default(),
+            import_meta_require_callee: None,
+            import_meta_require_is_assigned: false,
             import_meta_glob_imports: BumpVec::new_in(arena),
             import_meta_glob_eager_calls: BumpVec::new_in(arena),
             import_records_for_current_part: BumpVec::new_in(arena),

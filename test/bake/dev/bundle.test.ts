@@ -1816,6 +1816,22 @@ devTest("a render() that does not return a Response is reported as that", {
     }).toEqual({ status: 500, saysWhatIsWrong: true, referenceError: false });
   },
 });
+devTest("import.meta.require() of a constant path in server code is bundled and reloads", {
+  framework: minimalFramework,
+  files: {
+    "data.json": JSON.stringify({ version: "1" }),
+    "routes/index.ts": `
+      export default function () {
+        return new Response(import.meta.require("../data.json").version);
+      }
+    `,
+  },
+  async test(dev) {
+    await dev.fetch("/").equals("1");
+    await dev.write("data.json", JSON.stringify({ version: "2" }));
+    await dev.fetch("/").equals("2");
+  },
+});
 devTest("require() of a built-in module in server code returns what require() returns", {
   framework: minimalFramework,
   files: {

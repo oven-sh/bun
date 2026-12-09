@@ -1006,7 +1006,7 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, '_, TS, SCAN> {
 
     #[cold]
     pub(crate) fn did_parse_import_meta_property(&mut self, name: &[u8]) {
-        if name == b"glob"
+        if (name == b"glob" || name == b"require")
             && matches!(
                 self.lexer.token,
                 T::TEquals
@@ -1015,7 +1015,32 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, '_, TS, SCAN> {
                     | T::TAmpersandAmpersandEquals
             )
         {
-            self.import_meta_glob_use = ImportMetaGlobUse::Assigned;
+            match name {
+                b"glob" => self.import_meta_glob_use = ImportMetaGlobUse::Assigned,
+                _ => self.import_meta_require_is_assigned = true,
+            }
+        }
+    }
+
+    /// `import.meta["name"]` is `import.meta.name`.
+    #[cold]
+    pub(crate) fn did_parse_import_meta_index(&mut self, index: &Expr) {
+        let name = match &index.data {
+            ExprData::EString(name) => name,
+            ExprData::ETemplate(template)
+                if template.tag.is_none() && template.parts().is_empty() =>
+            {
+                match &template.head {
+                    E::TemplateContents::Cooked(name) => name,
+                    E::TemplateContents::Raw(_) => return,
+                }
+            }
+            _ => return,
+        };
+        for known in [b"glob".as_slice(), b"require"] {
+            if name.eql_comptime(known) {
+                self.did_parse_import_meta_property(known);
+            }
         }
     }
 

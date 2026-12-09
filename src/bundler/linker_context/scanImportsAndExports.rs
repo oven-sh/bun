@@ -1043,6 +1043,10 @@ pub(crate) fn scan_imports_and_exports(
                             if kind != ImportKind::Dynamic
                                 && !is_external_dyn
                                 && should_call_runtime_require(output_format)
+                                && !(output_format.keeps_import_meta_require()
+                                    && rec_flags.contains(
+                                        ImportRecordFlags::WRITTEN_AS_IMPORT_META_REQUIRE,
+                                    ))
                             {
                                 runtime_require_uses += 1;
                             }

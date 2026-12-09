@@ -363,6 +363,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
 
         p.lexer.expect(T::TCloseBracket)?;
 
+        if matches!(left.data, ExprData::EImportMeta(_)) {
+            p.did_parse_import_meta_index(&index);
+        }
+
         let loc = left.loc;
         let target = *left;
         *left = p.new_expr(

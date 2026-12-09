@@ -174,6 +174,7 @@ impl Refusal {
         ) && self.detail.is_empty()
     }
 
+    #[optimize(size)]
     pub(crate) fn to_error(&self, importer: Importer<'_>) -> NodeError {
         let is_imports = self.request.starts_with(b"#");
         let field = if is_imports { "imports" } else { "exports" };

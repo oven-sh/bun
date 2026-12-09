@@ -60,6 +60,7 @@ fn scope_of(label: &[u8]) -> Option<Scope> {
 
 /// The part of `Environment::Environment` in `src/env.cc` that applies the flags.
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn enable(args: &bun_clap::Args<bun_clap::Help>) {
     bun_removable_features::removable_definition!(Tools, enable);
     let options = crate::cli::node_options::process();
@@ -115,6 +116,7 @@ pub(crate) fn enable(args: &bun_clap::Args<bun_clap::Help>) {
 static PRELOADS_OF_COMMAND_LINE: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
 
 /// Not one of `bunfig.toml`: a script that may write it would choose what the next run may read.
+#[optimize(size)]
 pub(crate) fn grant_preload(specifier: &[u8], path: &[u8]) {
     if (PRELOADS_OF_COMMAND_LINE.get()).is_some_and(|preloads| preloads.contains(&specifier)) {
         grant_entry_point(path);
@@ -122,6 +124,7 @@ pub(crate) fn grant_preload(specifier: &[u8], path: &[u8]) {
 }
 
 /// Whether one of the `--allow-*` flags was given.
+#[optimize(size)]
 pub(crate) fn has_grant_flag(args: &bun_clap::Args<bun_clap::Help>) -> bool {
     args.flag(b"--allow-fs-vfs")
         || SCOPES[1..].iter().any(|names| match names.scope {
@@ -146,6 +149,7 @@ pub(crate) fn is_flag_among_quotes(word: &[u8]) -> bool {
     }
 }
 
+#[optimize(size)]
 pub(crate) fn refuse_flag_among_quotes<'a>(mut words: impl Iterator<Item = &'a [u8]>) {
     if words.any(is_flag_among_quotes) {
         bun_core::Output::err_generic("--permission can't be quoted or precede a quoted word", ());
@@ -154,6 +158,7 @@ pub(crate) fn refuse_flag_among_quotes<'a>(mut words: impl Iterator<Item = &'a [
 }
 
 /// It is readable without a flag.
+#[optimize(size)]
 pub(crate) fn grant_entry_point(path: &[u8]) {
     grants::grant_path(Scope::FileSystemRead, path);
 }
@@ -185,6 +190,7 @@ fn publish(global: &JSGlobalObject, scope: Scope, resource: &[u8], is_drop: bool
     })
 }
 
+#[optimize(size)]
 fn error_with(
     global: &JSGlobalObject,
     message: core::fmt::Arguments<'_>,

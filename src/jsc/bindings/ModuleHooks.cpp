@@ -99,7 +99,7 @@ static bool mayBeWasm(StringView key)
     return key.endsWith(".wasm"_s) || dot == notFound || key.find(PLATFORM_SEP, dot) != notFound;
 }
 
-NEVER_INLINE JSValue wrapWasmModule(Zig::GlobalObject* globalObject, JSString* key, JSValue source)
+__attribute__((minsize)) NEVER_INLINE JSValue wrapWasmModule(Zig::GlobalObject* globalObject, JSString* key, JSValue source)
 {
     BUN_REMOVABLE_DEFINITION(Tools, wrapWasmModule);
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());

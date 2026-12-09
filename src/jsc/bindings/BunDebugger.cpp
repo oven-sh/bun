@@ -184,6 +184,9 @@ NEVER_INLINE void inspectorWillRunEntryPointScript(JSC::JSGlobalObject* globalOb
 
 static thread_local unsigned pauseNumber = 0;
 
+// Only the inspector runs this.
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+
 // What the CDP adapter cannot learn from JSC's event.
 static String completeEventForCDP(const String& message)
 {
@@ -2217,6 +2220,8 @@ extern "C" void BunDebugger__serveOnDebuggerThread(ScriptExecutionContextIdentif
         Bun__startJSDebuggerThread(static_cast<Zig::GlobalObject*>(context.jsGlobalObject()), scriptId, &urlString, 0, false, true, false);
     });
 }
+
+#pragma clang attribute pop
 
 enum class AsyncCallTypeUint8 : uint8_t {
     DOMTimer = 1,

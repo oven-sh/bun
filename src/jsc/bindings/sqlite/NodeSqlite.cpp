@@ -1275,7 +1275,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncFunction, (JSGlobalObject * globalObject,
     return JSValue::encode(jsUndefined());
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncAggregate, (JSGlobalObject * globalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsDatabaseSyncAggregate, __attribute__((minsize)), (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     THIS_DATABASE();
     REQUIRE_DB_OPEN(self);
@@ -1668,7 +1668,7 @@ private:
     }
 };
 
-JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncCreateModule, (JSGlobalObject * globalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsDatabaseSyncCreateModule, __attribute__((minsize)), (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     THIS_DATABASE();
     REQUIRE_DB_OPEN(self);
@@ -1773,7 +1773,7 @@ static EncodedJSValue throwSessionUnavailable(JSGlobalObject* globalObject, Thro
         "`require(\"bun:sqlite\").Database.setCustomSQLite(path)` before opening a database."_s);
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncCreateSession, (JSGlobalObject * globalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsDatabaseSyncCreateSession, __attribute__((minsize)), (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     THIS_DATABASE();
     REQUIRE_DB_OPEN(self);
@@ -2262,7 +2262,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncDeserialize, (JSGlobalObject * globalObje
     return JSValue::encode(jsUndefined());
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsDatabaseSyncCreateTagStore, (JSGlobalObject * globalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsDatabaseSyncCreateTagStore, __attribute__((minsize)), (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     THIS_DATABASE();
     REQUIRE_DB_OPEN(self);
@@ -4026,7 +4026,7 @@ void JSNodeSqliteTagStoreConstructor::finishCreation(VM& vm, JSGlobalObject*, JS
 // WorkPool (webcrypto's PhonyWorkQueue is the in-tree precedent).
 //
 // The `progress` callback still fires between each batch of `rate` pages.
-JSC_DEFINE_HOST_FUNCTION(jsNodeSqliteBackup, (JSGlobalObject * globalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsNodeSqliteBackup, __attribute__((minsize)), (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -4217,7 +4217,7 @@ JSC_DEFINE_HOST_FUNCTION(jsNodeSqliteBackup, (JSGlobalObject * globalObject, Cal
     RELEASE_AND_RETURN(scope, JSValue::encode(JSPromise::resolvedPromise(globalObject, jsNumber(totalPages))));
 }
 
-JSValue createNodeSqliteConstants(VM& vm, JSGlobalObject* globalObject)
+__attribute__((minsize)) JSValue createNodeSqliteConstants(VM& vm, JSGlobalObject* globalObject)
 {
     JSObject* obj = constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());
     auto put = [&](ASCIILiteral key, int value) {

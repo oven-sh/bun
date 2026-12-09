@@ -2999,6 +2999,7 @@ impl RunCommand {
     }
 
     /// `--vfs-load`. `internal/vfs/load` mounts the source and finds the entry point in it.
+    #[optimize(size)]
     pub(crate) fn exec_vfs_load(ctx: &mut ContextData, source: &[u8]) -> crate::Result<()> {
         ctx.passthrough.splice(..0, ctx.positionals.clone());
         let mut cwd_buf = bun_paths::path_buffer_pool::get();
@@ -3139,6 +3140,7 @@ impl RunCommand {
 
     /// `node --run`: https://github.com/nodejs/node/blob/v26.12.1/src/node_task_runner.cc
     #[cold]
+    #[optimize(size)]
     fn run_task_of_node(ctx: &mut ContextData, name: &[u8]) -> crate::Result<()> {
         use bstr::BStr;
         use cli::script_or_command::NoScripts;

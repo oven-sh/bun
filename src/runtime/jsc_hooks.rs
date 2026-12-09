@@ -1428,6 +1428,7 @@ static __BUN_RUNTIME_HOOKS: RuntimeHooks = RuntimeHooks {
 
 /// Scan a Worker's `execArgv` for the flags that mean something there. Like the
 /// CLI parser, the scan stops at the first positional.
+#[optimize(size)]
 fn parse_worker_exec_argv_flags(
     exec_argv: &[Option<&bun_core::WTFStringImplStruct>],
 ) -> Option<WorkerExecArgvFlags> {

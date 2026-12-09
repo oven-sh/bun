@@ -116,6 +116,7 @@ pub(crate) struct Parsed {
 }
 
 /// `ParseNodeOptionsEnvVar`
+#[optimize(size)]
 pub(crate) fn split_environment_variable(text: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
     let mut words: Vec<Vec<u8>> = Vec::new();
     let mut is_in_string = false;
@@ -281,6 +282,7 @@ fn takes_value_by_table(name: &[u8]) -> bool {
 }
 
 /// Node ignores the value of its booleans. The flags that Bun 1.4 knew by this spelling go on refusing one.
+#[optimize(size)]
 fn unexpected_value_of_long_flag(name: &[u8]) -> bun_clap::UnexpectedValue {
     use bun_clap::UnexpectedValue::{IsIgnored, IsRefused, SkipsFlag};
     let dashed = normalize(name);
@@ -396,6 +398,7 @@ pub(crate) fn split_argv<'a, 'b>(argv: &'b [&'a [u8]]) -> (Vec<&'a [u8]>, bool, 
     (words, seen_run, argv.get(index..).unwrap_or_default())
 }
 
+#[optimize(size)]
 fn message(parts: &[&[u8]]) -> Option<Vec<u8>> {
     Some(parts.concat())
 }
@@ -406,6 +409,7 @@ pub(crate) fn parse(words: &[&[u8]], source: Source) -> Parsed {
 }
 
 /// Next to `--test` and `--bench`, which are Node's, every flag means what it means to Node.
+#[optimize(size)]
 fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> Parsed {
     let mut skipped_buns_own = false;
     let is_environment = matches!(source, Source::Environment | Source::WorkerEnvironment);
@@ -675,6 +679,7 @@ fn parse_words(words: &[&[u8]], source: Source, mut runs_node_runner: bool) -> P
 }
 
 /// `SplitHostPort`. An empty host or a port of `None` leaves that part as it was.
+#[optimize(size)]
 fn split_host_port(text: &[u8]) -> Option<(&[u8], Option<u16>)> {
     fn without_brackets(host: &[u8]) -> &[u8] {
         match host {
@@ -682,6 +687,7 @@ fn split_host_port(text: &[u8]) -> Option<(&[u8], Option<u16>)> {
             _ => host,
         }
     }
+    #[optimize(size)]
     fn port(text: &[u8]) -> Option<u16> {
         let digits = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
         if digits == 0 {
@@ -708,11 +714,13 @@ fn split_host_port(text: &[u8]) -> Option<(&[u8], Option<u16>)> {
 /// `<execPath>: <message>` and exit code 9, as Node reports a bad command line.
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn exit_with_error(message: &[u8]) -> ! {
     print_error(message);
     Global::exit(9);
 }
 
+#[optimize(size)]
 fn print_error(message: &[u8]) {
     let exec_path = exec_path().unwrap_or(b"bun");
     const EOL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
@@ -779,6 +787,7 @@ pub(crate) fn load(only_launches: impl FnOnce() -> bool) -> &'static [&'static [
 }
 
 /// What the files of `--env-file` and `--env-file-if-exists` define, by Node's rules.
+#[optimize(size)]
 fn env_files_of_node(exec_argv: &[&[u8]]) -> &'static [(Box<[u8]>, Box<[u8]>)] {
     ENV_FILES_OF_NODE.get_or_init(|| {
         let mut loader = bun_dotenv::env_loader::Loader::init();
@@ -820,12 +829,14 @@ fn env_files_of_node(exec_argv: &[&[u8]]) -> &'static [(Box<[u8]>, Box<[u8]>)] {
 
 static ENV_FILES_OF_NODE: OnceLock<Vec<(Box<[u8]>, Box<[u8]>)>> = OnceLock::new();
 
+#[optimize(size)]
 pub(crate) fn apply_env_files_of_node(loader: &mut bun_dotenv::env_loader::Loader) {
     for (name, value) in ENV_FILES_OF_NODE.get().into_iter().flatten() {
         bun_core::handle_oom(loader.map.put_default(name, value));
     }
 }
 
+#[optimize(size)]
 fn node_options_of_env_files(exec_argv: &[&[u8]]) -> Option<Vec<u8>> {
     if is_node() {
         return (env_files_of_node(exec_argv).iter())
@@ -854,6 +865,7 @@ fn node_options_of_env_files(exec_argv: &[&[u8]]) -> Option<Vec<u8>> {
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn load_preset(variable: Option<&[u8]>) -> &'static [&'static [u8]] {
     removable_definition!(Tools, load_preset);
     let exec_argv = process_exec_argv();
@@ -899,6 +911,7 @@ static LINK_NAMED_NODE: OnceLock<Box<[u8]>> = OnceLock::new();
 /// one, which the path of the executable names already.
 #[cfg(not(windows))]
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn find_link_named_node() {
     let (Some(argv0), Ok(executable)) = (bun_core::argv().get(0), bun_core::self_exe_path()) else {
         return;
@@ -1025,6 +1038,7 @@ pub(crate) fn load_as_node() -> CommandLineOfNode {
 }
 
 /// `GetBashCompletion`
+#[optimize(size)]
 pub(crate) fn bash_completion() -> String {
     let names = (OPTIONS.iter().map(|option| option.name)).chain(ALIASES.iter().map(|it| it.0));
     let names: Vec<&str> = names.filter(|name| !name.starts_with('[')).collect();
@@ -1050,6 +1064,7 @@ pub(crate) fn as_words(settings: &[Setting]) -> Vec<Box<[u8]>> {
     words_without(settings, &[b"--watch"])
 }
 
+#[optimize(size)]
 fn words_without(settings: &[Setting], left_out: &[&[u8]]) -> Vec<Box<[u8]>> {
     let mut words = Vec::with_capacity(settings.len());
     for setting in settings {
@@ -1108,6 +1123,7 @@ pub(crate) fn check_command_line() {
 }
 
 #[inline(never)]
+#[optimize(size)]
 fn check_flags_of_node() {
     if let Some(error) = parse(&process_exec_argv(), Source::CommandLine).error {
         exit_with_error(&error);
@@ -1126,6 +1142,7 @@ fn check_flags_of_node() {
     set_heap_limits();
 }
 
+#[optimize(size)]
 fn set_heap_limits() {
     unsafe extern "C" {
         safe fn Bun__setHeapLimitFlags(old: f64, old_percentage: f64, semi: f64, heap: f64);
@@ -1166,6 +1183,7 @@ pub(crate) fn set_ca_store_from_flags(has_flag: impl Fn(&'static [u8]) -> bool) 
 }
 
 /// `CheckOptions`, for the options that Bun's own parser does not know.
+#[optimize(size)]
 fn check_values(options: Options<'_>) -> Option<Vec<u8>> {
     let is_none_of = |name: &'static str, allowed: &[&[u8]]| {
         (options.text(name)).is_some_and(|value| !allowed.contains(&value))
@@ -1242,6 +1260,7 @@ fn check_values(options: Options<'_>) -> Option<Vec<u8>> {
 }
 
 /// `ParseDurationMilliseconds`
+#[optimize(size)]
 pub(crate) fn duration_in_milliseconds(text: &[u8]) -> Option<u64> {
     let digits = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
     let multiplier: u64 = match &text[digits..] {
@@ -1255,6 +1274,7 @@ pub(crate) fn duration_in_milliseconds(text: &[u8]) -> Option<u64> {
     (amount > 0 && amount <= u64::MAX / 2 / 1_000_000 / multiplier).then(|| amount * multiplier)
 }
 
+#[optimize(size)]
 fn check_process_timeout(options: Options<'_>) -> Option<Vec<u8>> {
     let Some(value) = options.text("--process-timeout") else {
         return (options.flag("--report-on-process-timeout"))
@@ -1295,6 +1315,7 @@ fn check_process_timeout(options: Options<'_>) -> Option<Vec<u8>> {
         .then(|| b"--process-timeout cannot be used with `node inspect`".to_vec())
 }
 
+#[optimize(size)]
 fn check_runner_values(options: Options<'_>) -> Option<&'static str> {
     let is_isolation =
         |name: &'static str| matches!(options.text(name), None | Some(b"none" | b"process"));
@@ -1373,6 +1394,7 @@ pub(crate) fn preset_words() -> &'static [&'static [u8]] {
 }
 
 /// What holds in a Worker whose `NODE_OPTIONS` or `execArgv` replace those of the process.
+#[optimize(size)]
 pub(crate) fn worker_settings(
     environment: Option<Vec<Setting>>,
     exec_argv: Option<Vec<Setting>>,
@@ -1526,6 +1548,7 @@ impl<'a> Options<'a> {
         }
     }
 
+    #[optimize(size)]
     pub(crate) fn inspect_host_and_port(self) -> (&'a [u8], u16) {
         let (mut host, mut port) = (&b"127.0.0.1"[..], 9229);
         for (new_host, new_port) in self.list("--inspect-port").filter_map(split_host_port) {

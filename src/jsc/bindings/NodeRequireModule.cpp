@@ -7,6 +7,7 @@
 #include "ModuleHooks.h"
 #include "PathInlines.h"
 #include "ZigGlobalObject.h"
+#include "headers.h"
 #include <JavaScriptCore/JSMapInlines.h>
 #include <JavaScriptCore/JSModuleLoader.h>
 #include <JavaScriptCore/JSModuleRecord.h>
@@ -155,7 +156,7 @@ struct GraphWalk {
                 }
             }
 
-            JSValue required = requireMap->get(globalObject, jsString(vm, key.string()));
+            JSValue required = JSValue::decode(JSC__JSMap__get(requireMap, globalObject, JSValue::encode(jsString(vm, key.string()))));
             RETURN_IF_EXCEPTION(scope, {});
             if (auto* commonJS = dynamicDowncast<JSCommonJSModule>(required); commonJS && commonJS->isExecuting && !hasRun)
                 return importOfLoadingModule.isNull() ? message("CommonJS Module "_s) : importOfLoadingModule;
@@ -277,13 +278,13 @@ NEVER_INLINE JSValue shareImportedJSONWithRequire(Zig::GlobalObject* globalObjec
     if (graph || !isAbsolutePath(key) || !key.endsWith(".json"_s))
         return parsed;
     auto* keyValue = jsString(vm, key);
-    JSValue cached = globalObject->requireMap()->get(globalObject, keyValue);
+    JSValue cached = JSValue::decode(JSC__JSMap__get(globalObject->requireMap(), globalObject, JSValue::encode(keyValue)));
     RETURN_IF_EXCEPTION(scope, {});
     if (auto* module = dynamicDowncast<JSCommonJSModule>(cached))
         RELEASE_AND_RETURN(scope, module->hasEvaluated ? module->exportsObject() : parsed);
     auto* module = JSCommonJSModule::create(globalObject, keyValue, parsed, true, jsUndefined());
     RETURN_IF_EXCEPTION(scope, {});
-    globalObject->requireMap()->set(globalObject, keyValue, module);
+    JSC__JSMap__set(globalObject->requireMap(), globalObject, JSValue::encode(keyValue), JSValue::encode(module));
     RETURN_IF_EXCEPTION(scope, {});
     return parsed;
 }

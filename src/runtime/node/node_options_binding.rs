@@ -11,6 +11,7 @@ fn slices(words: &[Vec<u8>]) -> Vec<&[u8]> {
     words.iter().map(Vec::as_slice).collect()
 }
 
+#[optimize(size)]
 fn parse_worker_environment(text: &[u8]) -> node_options::Parsed {
     match node_options::split_environment_variable(text) {
         Ok(words) => node_options::parse(&slices(&words), Source::WorkerEnvironment),
@@ -23,6 +24,7 @@ fn parse_worker_environment(text: &[u8]) -> node_options::Parsed {
 
 /// `Worker::New` in `src/node_worker.cc`
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn check_worker_options(
     environment: Option<&[u8]>,
     exec_argv: &[bun_core::WTFStringImpl],
@@ -92,6 +94,7 @@ fn with_options_of_worker<T>(
 }
 
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn gate_builtins_of_worker(vm: &VirtualMachine) {
     bun_removable_features::removable_definition!(Tools, gate_builtins_of_worker);
     with_thread_options(vm, |options| {
@@ -103,6 +106,7 @@ pub(crate) fn gate_builtins_of_worker(vm: &VirtualMachine) {
 }
 
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn limits_of_worker(
     environment: Option<&[u8]>,
     exec_argv: Option<&[bun_core::WTFStringImpl]>,
@@ -115,6 +119,7 @@ pub(crate) fn limits_of_worker(
     })
 }
 
+#[optimize(size)]
 pub(crate) fn builtin_ids() -> Vec<BunString> {
     (bun_resolve_builtins::node_builtin_ids().map(BunString::from_static_bytes)).collect()
 }
@@ -152,6 +157,7 @@ extern "C" fn Bun__Node__workerWarningOptions(global: &JSGlobalObject) -> i32 {
 }
 
 #[inline(never)]
+#[optimize(size)]
 fn warning_options_of_worker(vm: &VirtualMachine) -> i32 {
     bun_removable_features::removable_definition!(Worker, warning_options_of_worker);
     with_thread_options(vm, |options| {
@@ -217,6 +223,7 @@ pub(crate) fn started_as_node() -> bool {
     node_options::is_node()
 }
 
+#[optimize(size)]
 pub(crate) fn preset_words() -> Vec<BunString> {
     let worker = VirtualMachine::get().worker_ref();
     if let Some(text) = worker.and_then(|worker| worker.node_options()) {
@@ -234,6 +241,7 @@ pub(crate) fn is_configured_by_environment() -> bool {
     VirtualMachine::get().standalone_module_graph.is_none() && bun_core::env_var::is_trusted()
 }
 
+#[optimize(size)]
 pub(crate) fn option_table() -> impl Iterator<Item = OptionInfo> {
     node_options::all().iter().map(|option| OptionInfo {
         name: BunString::static_(option.name),
@@ -243,6 +251,7 @@ pub(crate) fn option_table() -> impl Iterator<Item = OptionInfo> {
     })
 }
 
+#[optimize(size)]
 pub(crate) fn alias_table() -> impl Iterator<Item = OptionAlias> {
     node_options::aliases()
         .iter()
@@ -253,7 +262,9 @@ pub(crate) fn alias_table() -> impl Iterator<Item = OptionAlias> {
 }
 
 /// `buildAllowedFlags` in `lib/internal/process/per_thread.js`
+#[optimize(size)]
 pub(crate) fn allowed_environment_flags() -> Vec<BunString> {
+    #[optimize(size)]
     fn is_accepted(word: &str) -> bool {
         if !word.starts_with('-') || word == "--" {
             return true;

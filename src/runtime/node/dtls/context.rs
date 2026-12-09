@@ -108,6 +108,7 @@ fn mem_bio(pem: &[u8]) -> MemBio<'_> {
 }
 
 impl Context {
+    #[optimize(size)]
     pub(crate) fn constructor<'a>(
         heap: &JsHeap<'a>,
         is_server: bool,
@@ -182,6 +183,7 @@ impl Context {
         id.set(chain_id(&id.get(), what, data));
     }
 
+    #[optimize(size)]
     pub(crate) fn set_cert(&self, cx: &mut JsScope<'_>, pem: &[u8]) -> JsResult<()> {
         ssl::ERR_clear_error();
         let bio = mem_bio(pem);
@@ -203,6 +205,7 @@ impl Context {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn set_key(
         &self,
         cx: &mut JsScope<'_>,
@@ -242,6 +245,7 @@ impl Context {
     }
 
     /// Returns how many certificates `pem` has.
+    #[optimize(size)]
     fn trust(&self, pem: &[u8], announce: bool) -> usize {
         let store = ssl::SSL_CTX_get_cert_store(self.ssl_ctx());
         let Some(store) = store.filter(|_| !self.shares_store.get()) else {
@@ -262,6 +266,7 @@ impl Context {
         count
     }
 
+    #[optimize(size)]
     pub(crate) fn add_ca_cert<'a>(&self, heap: &JsHeap<'a>, pem: &[u8]) -> bindgen::Result<'a, ()> {
         if self.trust(pem, true) == 0 {
             return Err(failed(heap, "No CA certificates found in PEM data"));
@@ -269,6 +274,7 @@ impl Context {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn load_default_cas(&self, cx: &mut JsScope<'_>) -> JsResult<()> {
         let defaults = cx
             .global()
@@ -289,6 +295,7 @@ impl Context {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn set_ciphers<'a>(
         &self,
         heap: &JsHeap<'a>,
@@ -302,6 +309,7 @@ impl Context {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn set_ecdh_curve<'a>(
         &self,
         heap: &JsHeap<'a>,
@@ -321,6 +329,7 @@ impl Context {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn set_srtp<'a>(
         &self,
         heap: &JsHeap<'a>,
@@ -334,6 +343,7 @@ impl Context {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn set_alpn<'a>(
         &self,
         heap: &JsHeap<'a>,
@@ -357,10 +367,12 @@ impl Context {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn set_session_id_context(&self, id: &[u8]) {
         self.add_to_id(b's', id);
     }
 
+    #[optimize(size)]
     pub(crate) fn set_verify(&self, verify: DTLSVerify) {
         self.verify.set(verify);
         let mode = match verify {
@@ -372,6 +384,7 @@ impl Context {
         unsafe { ssl::SSL_CTX_set_verify(self.identity.ssl_ctx.as_ptr(), mode, None) };
     }
 
+    #[optimize(size)]
     pub(crate) fn set_ticket_keys<'a>(
         &self,
         heap: &JsHeap<'a>,
@@ -397,6 +410,7 @@ impl Context {
     }
 
     /// A server's `lookup(identity)` returns the key, and a client's `lookup(hint)` the identity, a NUL and the key.
+    #[optimize(size)]
     pub(crate) fn set_psk<'a>(
         &self,
         this_value: JsWrapper<'a, Self>,
@@ -426,6 +440,7 @@ impl Context {
     }
 
     /// `entries` alternates names and contexts.
+    #[optimize(size)]
     pub(crate) fn set_sni_contexts<'a>(
         &self,
         this_value: JsWrapper<'a, Self>,

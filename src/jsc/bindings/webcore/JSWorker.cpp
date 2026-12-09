@@ -117,7 +117,7 @@ static String convertWorkerOption(JSGlobalObject* globalObject, JSObject* option
 }
 
 // --experimental-web-worker: https://html.spec.whatwg.org/multipage/workers.html#dom-worker
-static NEVER_INLINE JSC::EncodedJSValue constructWebWorker(JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame, JSDOMGlobalObject& realm, ScriptExecutionContext& context)
+__attribute__((minsize)) static NEVER_INLINE JSC::EncodedJSValue constructWebWorker(JSGlobalObject* lexicalGlobalObject, CallFrame* callFrame, JSDOMGlobalObject& realm, ScriptExecutionContext& context)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);

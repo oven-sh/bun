@@ -246,7 +246,7 @@ static WTF::String escapeMarkdownTableCell(const WTF::String& str)
 
 // Helper to format a string as an inline code span that handles backticks properly
 // Uses the CommonMark spec: use N+1 backticks as delimiter where N is the longest run of backticks in the string
-static WTF::String formatCodeSpan(const WTF::String& str)
+__attribute__((minsize)) static WTF::String formatCodeSpan(const WTF::String& str)
 {
     // Also escape pipes since this will be used in table cells
     WTF::String escaped = escapeMarkdownTableCell(str);
@@ -316,7 +316,7 @@ static WTF::String generateEmptyProfileJSON()
 }
 
 // Unified function that stops the profiler and generates requested output formats
-void stopCPUProfiler(JSC::VM& vm, WTF::String* outJSON, WTF::String* outText)
+__attribute__((minsize)) void stopCPUProfiler(JSC::VM& vm, WTF::String* outJSON, WTF::String* outText)
 {
     s_isProfilerRunning = false;
 

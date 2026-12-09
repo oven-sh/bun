@@ -130,7 +130,7 @@ static bool isAtCallOf(StackVisitor& visitor, JSFunction* function)
 
 // (fn) => the text that the engine has of the script that called the running function `fn`
 // [url, isInFile, line, column, lineText, columnInLineText], as of a frame in internal/process/fatal_exception.
-JSC_DEFINE_HOST_FUNCTION(jsFunctionSourceOfCallTo, (JSGlobalObject * globalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunctionSourceOfCallTo, __attribute__((minsize)), (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -314,7 +314,7 @@ String inspectLikeNode(Zig::GlobalObject* globalObject, JSValue value, JSValue o
 }
 
 // Empty for what is no Error, for the errors of the parser, and if inspecting throws.
-extern "C" BunString Bun__inspectUncaughtError(JSGlobalObject* lexicalGlobalObject, EncodedJSValue encodedValue, bool colors)
+extern "C" __attribute__((minsize)) BunString Bun__inspectUncaughtError(JSGlobalObject* lexicalGlobalObject, EncodedJSValue encodedValue, bool colors)
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     auto& vm = getVM(globalObject);

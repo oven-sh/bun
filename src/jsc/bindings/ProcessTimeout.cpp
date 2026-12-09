@@ -103,6 +103,9 @@ bool didWorkerRespondToProcessTimeout(WebCore::ScriptExecutionContextIdentifier 
     return workersThatResponded().contains(context);
 }
 
+// Only `--process-timeout` runs this.
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+
 static Vector<Ref<WebCore::WorkerMessagingProxy>> runningWorkers(Zig::GlobalObject* globalObject)
 {
     Vector<Ref<WebCore::WorkerMessagingProxy>> workers;
@@ -195,6 +198,8 @@ void handleProcessTimeoutIfExpired(VM& vm)
     // Not 'exit': what keeps the process running may be its listeners.
     globalObject->processObject()->reallyExit(globalObject, exitCodeOfTimeout);
 }
+
+#pragma clang attribute pop
 
 extern "C" void Bun__ProcessTimeout__start(Zig::GlobalObject* globalObject, uint64_t milliseconds, const char* duration, bool writesReport)
 {

@@ -89,7 +89,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_stopPreciseCoverage, (JSGlobalObject*, CallF
     return JSValue::encode(jsUndefined());
 }
 
-static Vector<Ref<JSC::SourceProvider>> providersOfLiveScripts(VM& vm)
+__attribute__((minsize)) static Vector<Ref<JSC::SourceProvider>> providersOfLiveScripts(VM& vm)
 {
     Vector<Ref<JSC::SourceProvider>> providers;
     HashSet<SourceID> seenSourceIDs;
@@ -114,7 +114,7 @@ extern "C" void Bun__VM__startV8Coverage(void* bunVM);
 extern "C" void Bun__logUnhandledException(JSC::EncodedJSValue exception);
 
 JSC_DECLARE_HOST_FUNCTION(jsFunction_startV8Coverage);
-JSC_DEFINE_HOST_FUNCTION(jsFunction_startV8Coverage, (JSGlobalObject * globalObject, CallFrame*))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunction_startV8Coverage, __attribute__((minsize)), (JSGlobalObject * globalObject, CallFrame*))
 {
     auto& vm = globalObject->vm();
     if (!vm.controlFlowProfiler())
@@ -129,7 +129,7 @@ extern "C" BunString CodeCoverage__takeV8Functions(JSC::VM*, int sourceID, const
 // `describe(url, isTranspiled, text)` answers the URL to report and the text that the offsets are for, or undefined.
 // Returns the JSON of a ScriptCoverage[].
 JSC_DECLARE_HOST_FUNCTION(jsFunction_collectV8Coverage);
-JSC_DEFINE_HOST_FUNCTION(jsFunction_collectV8Coverage, (JSGlobalObject * globalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunction_collectV8Coverage, __attribute__((minsize)), (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -207,7 +207,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__endV8Coverage(Zig::GlobalObject* gl
 // functions: [[start, end, executed]] }]. The JS layer in node/inspector.ts
 // reshapes this into the V8 ScriptCoverage format.
 JSC_DECLARE_HOST_FUNCTION(jsFunction_collectPreciseCoverage);
-JSC_DEFINE_HOST_FUNCTION(jsFunction_collectPreciseCoverage, (JSGlobalObject * globalObject, CallFrame*))
+JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsFunction_collectPreciseCoverage, __attribute__((minsize)), (JSGlobalObject * globalObject, CallFrame*))
 {
     auto& vm = globalObject->vm();
     auto* profiler = vm.controlFlowProfiler();

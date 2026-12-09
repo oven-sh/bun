@@ -1081,7 +1081,7 @@ void initJSStatsClassStructure(JSC::LazyClassStructure::Initializer& init)
     init.setConstructor(constructor);
 }
 
-void initJSBigIntStatsClassStructure(JSC::LazyClassStructure::Initializer& init)
+__attribute__((minsize)) void initJSBigIntStatsClassStructure(JSC::LazyClassStructure::Initializer& init)
 {
     auto* prototype = JSBigIntStatsPrototype::create(init.vm, init.global, JSBigIntStatsPrototype::createStructure(init.vm, init.global, init.global->objectPrototype()));
     auto* structure = createJSBigIntStatsObjectStructure(init.vm, init.global, prototype);

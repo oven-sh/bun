@@ -34,6 +34,7 @@
 #include "JSEventTarget.h"
 #include "ModuleGraph.h"
 #include "WebCoreJSClientData.h"
+#include "headers.h"
 // #include "JSExecState.h"
 // #include "JSExecStateInstrumentation.h"
 // #include "JSWorkerGlobalScope.h"
@@ -135,9 +136,9 @@ void JSEventListener::retainByWeakOwner(Zig::GlobalObject& globalObject, JSObjec
         retained = JSMap::create(vm, globalObject.mapStructure());
         owners->set(vm, &owner, retained);
     }
-    JSValue count = retained->get(&globalObject, function);
+    JSValue count = JSValue::decode(JSC__JSMap__get(retained, &globalObject, JSValue::encode(function)));
     RETURN_IF_EXCEPTION(scope, );
-    retained->set(&globalObject, function, jsNumber(count.isInt32() ? count.asInt32() + 1 : 1));
+    JSC__JSMap__set(retained, &globalObject, JSValue::encode(function), JSValue::encode(jsNumber(count.isInt32() ? count.asInt32() + 1 : 1)));
     RETURN_IF_EXCEPTION(scope, );
     m_weakOwner = Weak { &owner };
     m_isWeak = true;
@@ -159,12 +160,12 @@ NEVER_INLINE void JSEventListener::releaseFromWeakOwner(Zig::GlobalObject& globa
     auto* retained = dynamicDowncast<JSMap>(owners->get(owner));
     if (!retained)
         return;
-    JSValue count = retained->get(&globalObject, function);
+    JSValue count = JSValue::decode(JSC__JSMap__get(retained, &globalObject, JSValue::encode(function)));
     CLEAR_AND_RETURN_IF_EXCEPTION(scope, );
     if (count.isInt32() && count.asInt32() > 1)
-        retained->set(&globalObject, function, jsNumber(count.asInt32() - 1));
+        JSC__JSMap__set(retained, &globalObject, JSValue::encode(function), JSValue::encode(jsNumber(count.asInt32() - 1)));
     else
-        retained->remove(&globalObject, function);
+        JSC__JSMap__remove(retained, &globalObject, JSValue::encode(function));
     CLEAR_AND_RETURN_IF_EXCEPTION(scope, );
     if (!retained->size())
         owners->remove(owner);

@@ -44,6 +44,7 @@ macro_rules! invalid {
     }};
 }
 
+#[optimize(size)]
 pub(super) fn load(exec_argv: &[&[u8]]) -> Config {
     let mut path = None;
     let mut words = exec_argv.iter().copied().peekable();
@@ -109,6 +110,7 @@ struct Reader<'a> {
     namespace_flags: Vec<Vec<u8>>,
 }
 
+#[optimize(size)]
 fn integer(value: &JsonValue) -> Option<f64> {
     match value {
         JsonValue::Number(number) => Some(number.value()).filter(|number| number.fract() == 0.0),
@@ -116,12 +118,14 @@ fn integer(value: &JsonValue) -> Option<f64> {
     }
 }
 
+#[optimize(size)]
 fn property<'a>(object: &'a ObjectJSON, key: &[u8]) -> Option<&'a JsonValue> {
     (object.properties().iter())
         .find(|property| property.key.slice() == key)
         .map(|property| &property.value)
 }
 
+#[optimize(size)]
 fn major_version() -> f64 {
     let version = bun_core::Environment::REPORTED_NODEJS_VERSION;
     (strings::split(version.as_bytes(), b".").next())
@@ -130,6 +134,7 @@ fn major_version() -> f64 {
 }
 
 impl Reader<'_> {
+    #[optimize(size)]
     fn read(&mut self, contents: &[u8]) -> Result<(), Invalid> {
         let path = self.path;
         if contents.trim_ascii().is_empty() {
@@ -158,6 +163,7 @@ impl Reader<'_> {
         self.read_object(root, true)
     }
 
+    #[optimize(size)]
     fn read_object(&mut self, object: &ObjectJSON, may_select: bool) -> Result<(), Invalid> {
         let path = self.path;
         let mut seen: Vec<&'static str> = Vec::new();
@@ -236,6 +242,7 @@ impl Reader<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn select(&mut self, configs: &[JsonValue]) -> Result<(), Invalid> {
         let path = self.path;
         for (index, entry) in configs.iter().enumerate() {
@@ -270,6 +277,7 @@ impl Reader<'_> {
     }
 }
 
+#[optimize(size)]
 fn write_option(
     option: &NodeOption,
     value: &JsonValue,

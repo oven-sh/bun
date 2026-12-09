@@ -8,6 +8,7 @@ use super::{Kind, NodeOption, find, process};
 
 const CURRENTLY_SET: &str = " (currently set)";
 
+#[optimize(size)]
 fn styled(styles: &[(u8, u8)], text: &str) -> String {
     let styles = match Output::enable_ansi_colors_stdout() {
         true => styles,
@@ -20,6 +21,7 @@ fn styled(styles: &[(u8, u8)], text: &str) -> String {
 
 const BOLD: (u8, u8) = (1, 22);
 
+#[optimize(size)]
 fn argument_of(kind: Kind) -> Option<&'static str> {
     match kind {
         Kind::HostPort => Some("[host:]port"),
@@ -28,6 +30,7 @@ fn argument_of(kind: Kind) -> Option<&'static str> {
     }
 }
 
+#[optimize(size)]
 fn shown_name(option: &NodeOption) -> String {
     match option.default_is_true() {
         true => format!("--no-{}", &option.name[2..]),
@@ -35,6 +38,7 @@ fn shown_name(option: &NodeOption) -> String {
     }
 }
 
+#[optimize(size)]
 fn row_of(option: &NodeOption) -> (String, String) {
     let mut name = shown_name(option);
     if let Some(argument) = argument_of(option.kind) {
@@ -57,6 +61,7 @@ fn row_of(option: &NodeOption) -> (String, String) {
     (name, [option.help, suffix].concat())
 }
 
+#[optimize(size)]
 fn print_rows(
     rows: &[(String, String)],
     color: u8,
@@ -100,6 +105,7 @@ fn print_rows(
 }
 
 #[cold]
+#[optimize(size)]
 pub(crate) fn print_help() {
     let columns = bun_core::output::File::from(bun_core::Fd::stdout()).winsize();
     let width = (columns.map_or(0, |it| usize::from(it.col)) * 3 / 4).max(70);

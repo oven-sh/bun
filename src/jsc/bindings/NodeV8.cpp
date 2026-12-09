@@ -42,6 +42,9 @@ JSC_DEFINE_HOST_FUNCTION(functionIsStringOneByteRepresentation, (JSGlobalObject 
     return JSValue::encode(jsBoolean(asString(argument)->is8Bit()));
 }
 
+// Diagnostics: the time goes into the collector.
+#pragma clang attribute push(__attribute__((minsize)), apply_to = function)
+
 static GCProfilerObserver& ensureGCProfilerObserver(JSGlobalObject* globalObject)
 {
     auto* global = defaultGlobalObject(globalObject);
@@ -204,6 +207,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionGenerateHeapSnapshotWithNumericValues, (JSGlo
     return JSValue::encode(jsString(vm, json));
 }
 
+#pragma clang attribute pop
+
 static size_t globalObjectCount(VM& vm, JSGlobalObject* globalObject)
 {
     size_t count = 0;
@@ -234,7 +239,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionGetHeapSizes, (JSGlobalObject * globalObject,
     return JSValue::encode(sizes);
 }
 
-JSC::JSValue createNodeV8Binding(JSC::JSGlobalObject* globalObject)
+__attribute__((minsize)) JSC::JSValue createNodeV8Binding(JSC::JSGlobalObject* globalObject)
 {
     auto& vm = JSC::getVM(globalObject);
     JSC::JSObject* object = JSC::constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());

@@ -9,7 +9,11 @@
 #include "JSEventListener.h"
 #include "JSEventTarget.h"
 #include "JSEventTargetCustom.h"
+#include "JSPerformanceEntry.h"
 #include "JSPerformanceObserver.h"
+#include "MessagePort.h"
+#include "PerformanceMeasure.h"
+#include "SerializedScriptValue.h"
 #include "InternalModuleRegistryConstants.h"
 #include "NodeVM.h"
 #include "RemovableFeatures.h"
@@ -48,6 +52,23 @@
 extern "C" uint64_t highway_xxhash3_64(const uint8_t*, size_t, uint64_t);
 
 namespace Bun {
+
+// One that performance.clearMeasures() has removed: the name, the start, the end and the detail.
+JSC_DEFINE_HOST_FUNCTION(jsFunctionCreateUnbufferedMeasure, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    String name = callFrame->argument(0).toWTFString(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    Vector<RefPtr<WebCore::MessagePort>> ports;
+    auto detail = WebCore::SerializedScriptValue::create(*globalObject, callFrame->argument(3), {}, ports);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (detail.hasException())
+        return JSC::JSValue::encode(JSC::jsUndefined());
+    auto measure = WebCore::PerformanceMeasure::create(name, callFrame->argument(1).asNumber(), callFrame->argument(2).asNumber(), detail.releaseReturnValue());
+    WebCore::PerformanceEntry& entry = measure.returnValue().get();
+    RELEASE_AND_RETURN(scope, JSC::JSValue::encode(WebCore::toJS(globalObject, globalObject, entry)));
+}
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsBuildingSnapshot, (JSC::JSGlobalObject*, JSC::CallFrame*))
 {

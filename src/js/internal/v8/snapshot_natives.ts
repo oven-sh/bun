@@ -32,6 +32,7 @@ const replaceNextTimerId = $bindgen("Timer.bind.ts", "replaceNextTimerId");
 const timerDelay = $bindgen("Timer.bind.ts", "timerDelay");
 const timerRepeats = $bindgen("Timer.bind.ts", "timerRepeats");
 const timerWasCleared = $bindgen("Timer.bind.ts", "timerWasCleared");
+const createUnbufferedMeasure = $newCppFunction("StartupSnapshot.cpp", "jsFunctionCreateUnbufferedMeasure", 4);
 let observe: Function;
 const moduleFields = ["id", "filename", "path", "paths", "loaded", "children", "parent", "_compile"];
 const detailOf = (bytes: string) => require("node:v8").deserialize(Buffer.from(bytes, "latin1"));
@@ -232,9 +233,8 @@ export default {
       return isBuffered ? performance.mark(name, options) : new PerformanceMark(name, options);
     },
     PerformanceMeasure(name, start, duration, detail, isBuffered) {
-      const measure = performance.measure(name, { start, duration, detail: detailOf(detail) });
-      if (!isBuffered) performance.clearMeasures(name);
-      return measure;
+      if (!isBuffered) return createUnbufferedMeasure(name, +start, +start + +duration, detailOf(detail));
+      return performance.measure(name, { start, duration, detail: detailOf(detail) });
     },
     Headers(...flat) {
       const headers = new Headers();

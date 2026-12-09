@@ -54,9 +54,15 @@ const settings: [name: string, builder: string, main: string, expected: unknown]
   ],
   [
     "the timeline of performance",
-    `const mark = performance.mark("a", { detail: { b: 1 } }); performance.mark("c"); performance.clearMarks("c");`,
-    `return performance.getEntries().map(entry => [entry.name, entry.detail, entry === mark])`,
-    [["a", { b: 1 }, true]],
+    `const mark = performance.mark("a", { detail: { b: 1 } }); performance.mark("c"); performance.clearMarks("c");
+    const measure = (start, detail) => performance.measure("d", { start, duration: 2, detail });
+    const cleared = measure(0, { e: 1 }); performance.clearMeasures("d"); measure(1);`,
+    `return [...performance.getEntries(), cleared].map(entry => [entry.name, entry.detail, entry.duration, entry === mark])`,
+    [
+      ["d", null, 2, false],
+      ["a", { b: 1 }, 0, true],
+      ["d", { e: 1 }, 2, false],
+    ],
   ],
   [
     "a PerformanceObserver that nothing refers to",

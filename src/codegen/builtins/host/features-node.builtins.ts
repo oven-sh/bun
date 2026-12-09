@@ -102,6 +102,7 @@ export default b.declarations(
     ...nativeBindings(
       "NewCppFunction",
       "StartupSnapshot.cpp",
+      "jsFunctionCreateUnbufferedMeasure",
       "jsFunctionIsBuildingSnapshot",
       "jsFunctionLoadSnapshotBuilder",
     ),

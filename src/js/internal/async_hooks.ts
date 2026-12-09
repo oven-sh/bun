@@ -513,13 +513,13 @@ class FileHandleCloseReq {}
 
 function noop() {}
 
-function settlePromiseRequest(this: object) {
+function completeRequest(this: object) {
   makeCallback(this, noop, undefined, []);
   destroyResource(this);
 }
 
 function trackPromiseRequest(promise: Promise<unknown>, isCloseOfFileHandle: boolean) {
-  const settle = settlePromiseRequest.bind(
+  const settle = completeRequest.bind(
     isCloseOfFileHandle
       ? initResource(new FileHandleCloseReq(), "FILEHANDLECLOSEREQ")
       : initResource(new FSReqPromise(), "FSREQPROMISE"),
@@ -625,9 +625,19 @@ function writeSocket<F extends Function>(socket: object, callback: F): F {
   return wrapRequest("WRITEWRAP", callback, undefined, socket[async_id_symbol]);
 }
 
+/** `callback` runs when it does without hooks. They hear of it in the next turn of the loop, where Node's request completes. */
 function shutdownSocket(socket: object, callback: Function) {
-  const oncomplete = wrapRequest("SHUTDOWNWRAP", callback, undefined, socket[async_id_symbol]);
-  return () => scheduleUntracked(setImmediate, oncomplete);
+  const request = initResource({ oncomplete: callback }, "SHUTDOWNWRAP", socket[async_id_symbol]);
+  return () => {
+    scheduleUntracked(setImmediate, completeRequest.bind(request));
+    const asyncId = request[async_id_symbol];
+    pushAsyncContext(asyncId, request[trigger_async_id_symbol], request);
+    try {
+      callback();
+    } finally {
+      popAsyncContext(asyncId);
+    }
+  };
 }
 
 function destroySocket(handle: any) {

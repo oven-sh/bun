@@ -568,6 +568,7 @@ impl DevServer {
     }
 
     /// Returns true if a catch-all handler was attached.
+    #[inline(never)] // --trim cuts the routes of the development server at this call.
     pub(crate) fn set_routes<const SSL: bool, const DEBUG: bool>(
         &mut self,
         server: &crate::server::NewServer<SSL, DEBUG>,

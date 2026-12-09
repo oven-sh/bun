@@ -385,8 +385,8 @@ pub(crate) enum OwnNodeModules {
     Skip,
 }
 
-/// In the folder of a package that was copied instead of linked, once all of it was. Contains the
-/// path that it was copied from.
+/// In the folder of a package that is copied instead of linked. Empty until the copy is complete,
+/// and then it contains the path that it was copied from.
 const COPY_MARKER: &[u8] = b".bun-copy";
 
 pub(crate) fn is_copy(folder: &[u8]) -> bool {
@@ -487,6 +487,9 @@ fn replace_with_copy(
     own_node_modules: OwnNodeModules,
 ) -> InstallResult {
     let _ = dest.delete_tree(dest_name);
+    // So that the next install recognizes the copy if this one is interrupted.
+    let _ = dest.make_path(dest_name.as_bytes());
+    mark_as_copy(dest, dest_name.as_bytes(), b"");
     copy_instead_of_linking(src, dest, dest_path, dest_name, own_node_modules)
 }
 

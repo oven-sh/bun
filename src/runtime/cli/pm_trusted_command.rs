@@ -66,9 +66,9 @@ struct Blocked {
     /// Other projects share the directory, so nothing runs there until an install moves the
     /// package.
     in_global_store: bool,
-    /// For a `link:` package that was copied instead of linked: where it was copied from, and the
+    /// Where the file system has no links: the source of each copy of the package, and the
     /// `node_modules` that the copy is in.
-    copy: Option<(Vec<u8>, Vec<u8>)>,
+    copies: Vec<(Vec<u8>, Vec<u8>)>,
     action: Action,
 }
 
@@ -119,13 +119,7 @@ impl Blocked {
         if linker == NodeLinker::Isolated && bun_sys::exists_z(&store) {
             return Self::find_in_store(pm);
         }
-        // Sets `global_link_dir_path` for `link_package_source`.
-        if cfg!(windows)
-            && (pm.lockfile.packages.items_resolution().iter())
-                .any(|resolution| resolution.tag == ResolutionTag::Symlink)
-        {
-            let _ = bun_install::package_manager_real::directories::try_global_link_dir(pm);
-        }
+        bun_install::package_installer::prepare_link_package_sources(pm);
         // The tree saved in the lockfile also has the dependencies that packages bundle, and no
         // install runs the scripts of those. The install tree leaves them out.
         bun_install::prune::with_install_tree(pm, Self::find_in_tree)?
@@ -161,7 +155,7 @@ impl Blocked {
                 scripts_list,
                 in_global_store: !is_link
                     && bun_sys::readlink(&entry_dir, &mut link_buf[..]).is_ok(),
-                copy: None,
+                copies: Vec::new(),
                 action: Action::Skip,
             });
         }
@@ -207,6 +201,21 @@ impl Blocked {
                 if let Some(scripts_list) =
                     Self::scripts_at(pm, dep_id, package_id, scripts_folder)?
                 {
+                    let mut copies = Vec::new();
+                    if let Some(src) = &copied_from {
+                        copies.push((src.to_vec(), node_modules_path));
+                    }
+                    if bun_install::package_installer::path_in_workspace_copied_earlier(
+                        lockfile,
+                        node_modules.tree_id,
+                        node_modules.relative_path,
+                    )
+                    .is_some()
+                    {
+                        let mut in_workspace_copy = Path::from_top_level_dir();
+                        in_workspace_copy.push(node_modules.relative_path.as_bytes());
+                        copies.push((folder.to_vec(), in_workspace_copy.to_vec()));
+                    }
                     blocked.push(Blocked {
                         dep_id,
                         package_id,
@@ -214,7 +223,7 @@ impl Blocked {
                         depth: node_modules.depth,
                         scripts_list,
                         in_global_store: false,
-                        copy: copied_from.map(|src| (src.to_vec(), node_modules_path)),
+                        copies,
                         action: Action::Skip,
                     });
                 }
@@ -585,16 +594,11 @@ impl TrustCommand {
         }
 
         let mut failed_to_copy = false;
-        for info in &blocked {
-            if info.action == Action::Run
-                && let Some((src, node_modules)) = &info.copy
-            {
-                let (alias, _) = info.names(&pm.lockfile);
-                failed_to_copy |= !bun_install::package_installer::copy_link_package_again(
-                    src,
-                    node_modules,
-                    alias,
-                );
+        for info in blocked.iter().filter(|info| info.action == Action::Run) {
+            let (alias, _) = info.names(&pm.lockfile);
+            for (src, node_modules) in &info.copies {
+                failed_to_copy |=
+                    !bun_install::package_installer::copy_package_again(src, node_modules, alias);
             }
         }
 
@@ -743,6 +747,7 @@ impl TrustCommand {
         Self::print_aliased_args(&aliased_args);
 
         if failed_to_copy {
+            bun_core::note!("run \"bun install\" to copy it again");
             Output::flush();
             Global::exit(1);
         }

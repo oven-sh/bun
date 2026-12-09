@@ -370,6 +370,26 @@ describe.skipIf(!isElevatedWindows)("bun install on a non-NTFS Windows volume", 
             expect((await run(project, ["-p", "require('sub')"])).stdout).toBe(`${text}\n`);
           }
         })(),
+        (async () => {
+          const postinstall = `${JSON.stringify(bunExe())} -e "require('fs').writeFileSync('made.txt', '')"`;
+          const project = create("trust-in-workspace", {
+            "package.json": { name: "root", workspaces: ["packages/*"], dependencies: { dep: "file:./dep" } },
+            "dep/package.json": { name: "dep", version: "1.0.0" },
+            "packages/a/package.json": { name: "a", version: "1.0.0", dependencies: { dep: "file:./dep.tgz" } },
+          });
+          const archive = new Bun.Archive({
+            "package/package.json": JSON.stringify({ name: "dep", version: "2.0.0", scripts: { postinstall } }),
+          });
+          await Bun.write(join(project, "packages", "a", "dep.tgz"), Bun.gzipSync(await archive.bytes()));
+          const made = () => ({
+            workspace: existsSync(join(project, "packages", "a", "node_modules", "dep", "made.txt")),
+            copy: existsSync(join(project, "node_modules", "a", "node_modules", "dep", "made.txt")),
+          });
+          await run(project, ["install"]);
+          expect(made()).toEqual({ workspace: false, copy: false });
+          await run(project, ["pm", "trust", "dep"]);
+          expect(made()).toEqual({ workspace: true, copy: true });
+        })(),
         ...["link:.", "file:."].map(async (version, index) => {
           const project = create(`self-${index}`, {
             "package.json": { name: "root", dependencies: { self: version } },
@@ -382,6 +402,12 @@ describe.skipIf(!isElevatedWindows)("bun install on a non-NTFS Windows volume", 
           }
           expect(existsSync(join(project, "node_modules", "self", ".git"))).toBe(false);
           expect(existsSync(join(project, "node_modules", "self", "node_modules"))).toBe(false);
+
+          // A copy that was interrupted is made again.
+          writeFileSync(join(project, "node_modules", "self", ".bun-copy"), "");
+          rmSync(join(project, "node_modules", "self", "index.js"));
+          await run(project, ["install"]);
+          expect((await run(project, ["-p", "require('self')"])).stdout).toBe("second\n");
         }),
         ...["isolated", "hoisted"].map(async linker => {
           const project = create(`tarball-${linker}`, tarball);

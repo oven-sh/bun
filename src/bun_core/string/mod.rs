@@ -1242,20 +1242,23 @@ impl<'a> EncodedSlice<'a> {
     }
     #[inline]
     pub fn is_16bit(self) -> bool {
-        (self._unsafe_ptr_do_not_use as usize) & TAG_UTF16_BIT != 0
+        self._unsafe_ptr_do_not_use.addr() & TAG_UTF16_BIT != 0
     }
     #[inline]
     pub fn is_utf8(self) -> bool {
-        (self._unsafe_ptr_do_not_use as usize) & TAG_UTF8_BIT != 0
+        self._unsafe_ptr_do_not_use.addr() & TAG_UTF8_BIT != 0
     }
     #[inline]
     fn mark(&mut self, bit: usize) {
-        self._unsafe_ptr_do_not_use = ((self._unsafe_ptr_do_not_use as usize) | bit) as *const u8;
+        // The same word as `| bit`. LLVM sees `ptrmask` and a constant offset, and makes one `or`
+        // of them. `map_addr` gives it an offset that it has to compute from the address.
+        let ptr = self._unsafe_ptr_do_not_use;
+        self._unsafe_ptr_do_not_use = ptr.mask(!bit).wrapping_byte_add(bit);
     }
     /// Strip the flag bits — truncate to the low 53 bits.
     #[inline]
     pub fn untagged(ptr: *const u8) -> *const u8 {
-        ((ptr as usize) & UNTAG_MASK) as *const u8
+        ptr.mask(UNTAG_MASK)
     }
 
     /// Borrow `s` as Latin-1/ASCII (no encoding tag).
@@ -1314,10 +1317,14 @@ impl<'a> EncodedSlice<'a> {
             return &[];
         }
         debug_assert!(self.is_16bit());
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "the 16-bit tag is only put on a pointer to `u16`s"
+        )]
+        let units = self.untagged_ptr().cast::<u16>();
         // SAFETY: a 16-bit-tagged constructor stored a 2-byte-aligned ptr
-        // valid for `len` u16 units for `'a`; flag bits stripped (the cast
-        // goes `usize → *const u16` directly to keep the alignment lint quiet).
-        unsafe { core::slice::from_raw_parts(self.untagged_ptr() as usize as *const u16, self.len) }
+        // valid for `len` u16 units for `'a`; flag bits stripped.
+        unsafe { core::slice::from_raw_parts(units, self.len) }
     }
     /// Raw bytes regardless of encoding (`len * 2` for UTF-16).
     pub fn byte_slice(self) -> &'a [u8] {
@@ -2339,3 +2346,108 @@ pub use crate::ffi::slice_to_nul;
 
 // Re-export `wtf::parse_double` at crate root (callers spell it `bun_core::parse_double`).
 pub use wtf::parse_double;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `bun run rust:miri` runs these with `-Zmiri-strict-provenance`: a tag that
+    // goes through an integer is an error there, and each read behind the tag
+    // is checked against the borrow that the pointer came from.
+
+    #[test]
+    fn latin1_keeps_the_pointer() {
+        let bytes = b"abc";
+        for slice in [EncodedSlice::latin1(bytes), EncodedSlice::from_bytes(bytes)] {
+            assert_eq!(slice.tagged_ptr(), bytes.as_ptr());
+            assert!(!slice.is_utf8() && !slice.is_16bit());
+            assert_eq!(slice.slice(), bytes);
+            assert_eq!(slice.byte_slice(), bytes);
+        }
+    }
+
+    #[test]
+    fn utf8_sets_bit_61() {
+        let text = "h\u{e9}llo";
+        for slice in [
+            EncodedSlice::utf8(text.as_bytes()),
+            EncodedSlice::from_bytes(text.as_bytes()),
+        ] {
+            assert_eq!(slice.tagged_ptr().addr(), text.as_ptr().addr() | (1 << 61));
+            assert!(slice.is_utf8() && !slice.is_16bit());
+            assert_eq!(slice.slice(), text.as_bytes());
+            assert_eq!(slice.byte_slice(), text.as_bytes());
+            assert_eq!(format!("{slice}"), text);
+        }
+    }
+
+    #[test]
+    fn utf16_sets_bit_63() {
+        let units = [0x68u16, 0xe9, 0xd83d, 0xde00];
+        let slice = EncodedSlice::utf16(&units);
+        assert_eq!(slice.tagged_ptr().addr(), units.as_ptr().addr() | (1 << 63));
+        assert!(slice.is_16bit() && !slice.is_utf8());
+        assert_eq!(slice.utf16_slice(), units);
+        assert_eq!(
+            slice.byte_slice(),
+            units.map(u16::to_ne_bytes).as_flattened()
+        );
+        assert_eq!(slice.char_at(1), 0xe9);
+    }
+
+    #[test]
+    fn untagged_keeps_the_low_53_bits() {
+        let bytes = b"abc";
+        // Bit 62 tells C++ to take the buffer. The last tag is every bit above the low 53.
+        for tag in [0, 1 << 61, 1 << 62, 1 << 63, usize::MAX << 53] {
+            let untagged = EncodedSlice::untagged(bytes.as_ptr().wrapping_byte_add(tag));
+            assert_eq!(untagged, bytes.as_ptr());
+            assert_eq!(EncodedSlice::untagged(untagged), untagged);
+            // SAFETY: `untagged` points to `bytes` again.
+            assert_eq!(unsafe { *untagged }, b'a');
+        }
+    }
+
+    #[test]
+    fn a_substring_keeps_the_encoding() {
+        let text = "h\u{e9}llo";
+        let utf8 = EncodedSlice::utf8(text.as_bytes());
+        for part in [utf8.substring_with_len(1, 3), utf8.substring(1).trunc(2)] {
+            assert!(part.is_utf8() && !part.is_16bit());
+            assert_eq!(part.slice(), "\u{e9}".as_bytes());
+        }
+
+        let units = [0x68u16, 0xe9, 0x6c];
+        let utf16 = EncodedSlice::utf16(&units).substring(1);
+        assert!(utf16.is_16bit() && !utf16.is_utf8());
+        assert_eq!(utf16.utf16_slice(), &units[1..]);
+
+        let latin1 = EncodedSlice::latin1(b"abc").substring(1);
+        assert!(!latin1.is_utf8() && !latin1.is_16bit());
+        assert_eq!(latin1.slice(), b"bc");
+    }
+
+    #[test]
+    fn an_empty_slice_is_tagged_and_not_read() {
+        let utf8 = EncodedSlice::utf8(&[]);
+        assert!(utf8.is_utf8() && utf8.is_empty());
+        assert_eq!(utf8.slice(), b"");
+
+        let utf16 = EncodedSlice::utf16(&[]);
+        assert!(utf16.is_16bit() && utf16.is_empty());
+        assert_eq!(utf16.utf16_slice(), &[] as &[u16]);
+        assert_eq!(utf16.byte_slice(), b"");
+    }
+
+    #[test]
+    fn a_string_view_reads_through_the_tag() {
+        let text = "h\u{e9}llo";
+        let view = StringView::from_bytes(text.as_bytes());
+        assert!(view.is_utf8());
+        assert_eq!(view.byte_slice(), text.as_bytes());
+        assert_eq!(view.to_utf8().slice(), text.as_bytes());
+        assert_eq!(format!("{view}"), text);
+
+        assert_eq!(String::static_("abc").byte_slice(), b"abc");
+    }
+}

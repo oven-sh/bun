@@ -639,6 +639,14 @@ impl String {
             _ => &[],
         }
     }
+    /// The code units as they are stored, without a copy: [`Self::utf16`] or [`Self::latin1`].
+    pub fn code_units(&self) -> strings::CodeUnits<'_> {
+        if self.is_utf16() {
+            strings::CodeUnits::U16(self.utf16())
+        } else {
+            strings::CodeUnits::U8(self.latin1())
+        }
+    }
     pub fn ensure_hash(&self) {
         if self.tag == Tag::WTFStringImpl {
             self.as_wtf().ensure_hash()

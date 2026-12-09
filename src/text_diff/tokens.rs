@@ -152,7 +152,7 @@ fn common_suffix<A: Unit, B: Unit>(a: &[A], b: &[B]) -> usize {
 }
 
 #[inline(always)]
-pub(crate) fn is_same<A: Unit, B: Unit>(a: &[A], b: &[B]) -> bool {
+pub fn is_same<A: Unit, B: Unit>(a: &[A], b: &[B]) -> bool {
     match (A::units(a), B::units(b)) {
         (CodeUnits::U8(a), CodeUnits::U16(b)) | (CodeUnits::U16(b), CodeUnits::U8(a)) => {
             let Some((last_a, last_b)) = a.last_chunk::<16>().zip(b.last_chunk::<16>()) else {

@@ -3242,6 +3242,91 @@ describe("expect()", () => {
     expect(value).not.toContainEqual(expected);
   });
 
+  // https://github.com/oven-sh/bun/issues/50312
+  describe("string matchers compare UTF-16 code units", () => {
+    // JavaScriptCore stores a literal in 8 bits per unit if every unit fits. What a Buffer decodes is in 16,
+    // but for a single unit that fits in 8.
+    const inEachWidth = (/** @type {string} */ text) => [text, Buffer.from(text, "utf16le").toString("utf16le")];
+    // Lone lead and trail surrogates, a pair, a reversed pair, U+FFFD, Latin-1, and a BMP letter beyond it.
+    const texts = [
+      ...["a", "ab", "ba", "é", "café", "ж", "aж", "\ufffd", "a\ufffdb", "\ud800", "\ud801", "\udc00"],
+      ...["a\ud800b", "a\ud801b", "\ud800\udc00", "\udc00\ud800", "a\ud800\udc00b", "\ud800\ud800\udc00\udc00"],
+    ].flatMap(inEachWidth);
+    /** `expect(received)` if the matcher has to pass, `expect(received).not` if it has to fail. */
+    const expectTo = (/** @type {boolean} */ holds, /** @type {unknown} */ received) =>
+      holds ? expect(received) : expect(received).not;
+    const thrower = (/** @type {unknown} */ value) => () => {
+      throw value;
+    };
+
+    test_skipIf(!isBun)("the texts are in both widths", () => {
+      const { jscDescribe } = require("bun:jsc");
+      const is8Bit = (/** @type {string} */ text) => jscDescribe(text).includes("8Bit:(1)");
+      expect(inEachWidth("café").map(is8Bit)).toEqual([true, false]);
+      expect(texts.filter(is8Bit)).toEqual(["a", "a", "ab", "ba", "é", "é", "café"]);
+    });
+
+    test("toContain() agrees with String.prototype.includes()", () => {
+      expect("a\ufffdb").not.toContain("\ud800");
+      expect("\ud800\udc00").toContain("\ud800");
+      expect("a\ud801b").not.toContain("\ud800");
+      expect(() => expect("a\ufffdb").toContain("\ud800")).toThrow("toContain");
+      expect(() => expect("\ud800\udc00").not.toContain("\ud800")).toThrow("toContain");
+      for (const received of texts) {
+        for (const expected of ["", ...texts]) {
+          expectTo(received.includes(expected), received).toContain(expected);
+        }
+      }
+    });
+
+    test("toContainEqual() agrees with [...received].includes()", () => {
+      expect("a\ufffdb").not.toContainEqual("\ud800");
+      expect("\ud800\udc00").not.toContainEqual("\ud800");
+      expect("\ud800\udc00").not.toContainEqual("\udc00");
+      expect("\ud800\ud800\udc00\udc00").toContainEqual("\ud800");
+      expect("\ud800\ud800\udc00\udc00").toContainEqual("\udc00");
+      expect("\ud800\ud800\udc00\udc00").toContainEqual("\ud800\udc00");
+      expect(() => expect("a\ufffdb").toContainEqual("\ud800")).toThrow("toContainEqual");
+      for (const received of texts) {
+        for (const expected of ["", ...texts]) {
+          expectTo([...received].includes(expected), received).toContainEqual(expected);
+          expectTo([...received].includes(expected), new String(received)).toContainEqual(expected);
+        }
+      }
+    });
+
+    test("toThrow() agrees with String.prototype.includes()", async () => {
+      expect(thrower(new Error("a\ufffdb"))).not.toThrow("\ud800");
+      expect(thrower(new Error("\ud800\udc00"))).toThrow("\ud800");
+      expect(thrower(new Error("a\ud801b"))).not.toThrow("\ud800");
+      expect(() => expect(thrower(new Error("a\ufffdb"))).toThrow("\ud800")).toThrow("toThrow");
+      expect(() => expect(thrower(new Error("\ud800\udc00"))).not.toThrow("\ud800")).toThrow("toThrow");
+      await expect(Promise.reject(new Error("\ud800\udc00"))).rejects.toThrow("\udc00");
+      await expect(Promise.reject(new Error("a\ufffdb"))).rejects.not.toThrow("\ud800");
+      for (const received of texts) {
+        const [throwsError, throwsText] = [thrower(new Error(received)), thrower(received)];
+        for (const expected of texts) {
+          expectTo(received.includes(expected), throwsError).toThrow(expected);
+          expectTo(received.includes(expected), throwsError).toThrowError(expected);
+          expectTo(received.includes(expected), throwsText).toThrow(expected);
+        }
+      }
+    });
+
+    // Jest refuses a String object.
+    test_skipIf(!isBun)("toThrow() with a String object", () => {
+      /** @type {string[]} */
+      const order = [];
+      const named = (/** @type {string} */ name, /** @type {string} */ text) =>
+        Object.assign(new String(text), { toString: () => (order.push(name), text) });
+      expect(thrower({ message: named("message", "a\ud800\udc00b") })).toThrow(ANY(named("expected", "\ud800")));
+      expect(order).toEqual(["expected", "message"]);
+      // The empty one is in no message.
+      expect(thrower(new Error("a"))).not.toThrow(ANY(new String("")));
+      expect(thrower(new Error(""))).not.toThrow(ANY(new String("")));
+    });
+  });
+
   test("toContainKey", () => {
     const o = { a: "foo", b: "bar", c: "baz" };
     expect(o).toContainKey("a");

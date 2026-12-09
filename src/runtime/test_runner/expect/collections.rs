@@ -1,10 +1,9 @@
-use bun_core::strings;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{JSGlobalObject, JSPropertyIterator, JSPropertyIteratorOptions, JSValue, JsError, JsResult};
 
 use super::expect_deferred::{Asked, Pass, Question};
 use super::matcher::{EXPECTED, Matcher, NO_PARAMS, This, Verdict, fail};
-use super::{Expect, show};
+use super::{Expect, show, text};
 
 fn any_item(
     global: &JSGlobalObject,
@@ -190,8 +189,8 @@ impl Expect {
             any_item(global, received, |item| item.is_strict_equal(expected, global))?
         } else if received.is_string_literal() && (expected.is_string_literal() || self.is_vitest()) {
             // Vitest searches with `indexOf()`, which converts `expected` to a string. Jest refuses a non-string.
-            let (text, substring) = (received.to_utf8(global)?, expected.to_utf8(global)?);
-            substring.is_empty() || strings::contains(&text, &substring)
+            let (string, substring) = (received.to_bun_string(global)?, expected.to_bun_string(global)?);
+            text::includes(string.code_units(), substring.code_units())
         } else if self.is_vitest() && is_dom_node(global, received)? {
             if !is_dom_node(global, expected)? {
                 return Err(global.throw_type_error(format_args!(
@@ -220,11 +219,8 @@ impl Expect {
             false
         } else if received.is_string() && expected.is_string() {
             // Jest spreads the string into an array, so only one code point can be in it.
-            let (text, character) = (received.to_utf8(global)?, expected.to_utf8(global)?);
-            let code_points = strings::CodepointIterator::init(&character);
-            let mut cursor = strings::Cursor::default();
-            let _ = code_points.next(&mut cursor);
-            !code_points.next(&mut cursor) && strings::contains(&text, &character)
+            let (string, code_point) = (received.to_bun_string(global)?, expected.to_bun_string(global)?);
+            text::is_code_point_of(string.code_units(), code_point.code_units())
         } else if received.is_iterable(global)? {
             any_item_equals(global, items_of(global, received)?, expected)?
         } else {

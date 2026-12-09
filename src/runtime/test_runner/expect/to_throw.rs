@@ -1,9 +1,8 @@
-use bun_core::strings;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{BuiltinName, JSGlobalObject, JSValue, JsResult};
 
 use super::matcher::{EXPECTED, Matcher, NO_PARAMS, This, Verdict, fail};
-use super::{Expect, ExpectAny, JSValueTestExt as _, Promise, Received};
+use super::{Expect, ExpectAny, JSValueTestExt as _, Promise, Received, text};
 use crate::generated_bindgen::expect::js_ExpectAny;
 
 /// What a message is compared with.
@@ -27,8 +26,8 @@ impl Text {
     fn matches(self, global: &JSGlobalObject, expected: JSValue, message: JSValue) -> JsResult<Option<bool>> {
         Ok(Some(match self {
             Text::Substring => {
-                let (substring, message) = (expected.to_utf8(global)?, message.to_utf8(global)?);
-                strings::contains(&message, &substring)
+                let (substring, message) = (expected.to_bun_string(global)?, message.to_bun_string(global)?);
+                !substring.is_empty() && text::includes(message.code_units(), substring.code_units())
             }
             // TODO: REMOVE THIS GETTER! Expose a binding to call .test on the RegExp object directly.
             Text::Pattern => match expected.get(global, "test")? {

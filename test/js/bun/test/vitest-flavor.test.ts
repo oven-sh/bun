@@ -2775,6 +2775,95 @@ describe.concurrent("behavior depends on the module a function is imported from"
     });
   });
 
+  // https://github.com/oven-sh/bun/issues/50312
+  test("toContain() on a string compares UTF-16 code units, also with what it converts to a string", async () => {
+    const { log, exitCode } = await runTests({
+      "a.test.js": `
+        import * as bun from "bun:test";
+        import * as vitest from "vitest";
+        const outcome = fn => {
+          try { fn(); return "passes"; } catch (error) {
+            return error.message.startsWith("Received value must be") ? "refused" : "fails";
+          }
+        };
+        for (const [name, { test, expect }] of Object.entries({ bun, vitest })) {
+          test(name, () => {
+            for (const [text, value] of [["a\\ufffdb", "\\ud800"], ["\\ud800\\udc00", "\\ud800"], ["a\\ud801b", "\\ud800"], ["a\\ud800b", "\\ud800"], ["caf\\u00e9", "\\u00e9"]]) {
+              const converted = { toString: () => value };
+              console.log(name, escape(text), escape(value), text.includes(value), "|", outcome(() => expect(text).toContain(value)), outcome(() => expect(text).not.toContain(value)), "|", outcome(() => expect(text).toContain(converted)), outcome(() => expect(text).not.toContain(converted)));
+            }
+          });
+        }
+      `,
+    });
+    const cases = [
+      "a%uFFFDb %uD800 false",
+      "%uD800%uDC00 %uD800 true",
+      "a%uD801b %uD800 false",
+      "a%uD800b %uD800 true",
+      "caf%E9 %E9 true",
+    ];
+    const outcomes = (text: string) => (text.endsWith("true") ? "passes fails" : "fails passes");
+    expect({ log, exitCode }).toEqual({
+      log: [
+        ...cases.map(text => `bun ${text} | ${outcomes(text)} | refused refused`),
+        ...cases.map(text => `vitest ${text} | ${outcomes(text)} | ${outcomes(text)}`),
+      ],
+      exitCode: 0,
+    });
+  });
+
+  // The expected value can be an object, so its toString() is user code that runs after the matcher has read the
+  // received string. Malloc=1 makes bmalloc use the system heap, so that ASAN sees a read of a freed StringImpl.
+  test.skipIf(!isASAN)("string matchers own the received string before they convert the expected value", async () => {
+    const { results, exitCode } = await runTests(
+      {
+        "a.test.js": `
+          import { expect as bunExpect } from "bun:test";
+          import { expect, test } from "vitest";
+          let counter = 0;
+          // A slice of a 16-bit string is a rope that has its characters in the base string, and only the rope refers to the base.
+          const makeReceived = () => ("\\u{1F642}" + "probe_unique_" + counter++ + "_" + Buffer.alloc(64, "x").toString()).slice(2);
+          // Its toString() resolves \`received\`, so that the rope lets go of its base, and collects the base.
+          function makeExpected(received, result) {
+            const expected = new String(result);
+            expected.toString = () => {
+              ({})[received];
+              Bun.gc(true);
+              const junk = [];
+              for (let i = 0; i < 500; i++) junk.push(("\\u{1F600}" + "zzzzzzzz".repeat(12) + i).slice(1).toUpperCase());
+              Bun.gc(true);
+              return result;
+            };
+            return expected;
+          }
+          const cases = {
+            toContain: (received, copy) => expect(received).toContain(makeExpected(received, "_unique_")),
+            toStartWith: (received, copy) => bunExpect(received).toStartWith(makeExpected(received, "probe_unique_")),
+            toEndWith: (received, copy) => bunExpect(received).toEndWith(makeExpected(received, "xxxx")),
+            toInclude: (received, copy) => bunExpect(received).toInclude(makeExpected(received, "_unique_")),
+            toIncludeRepeated: (received, copy) => bunExpect(received).toIncludeRepeated(makeExpected(received, "probe"), 1),
+            toEqualIgnoringWhitespace: (received, copy) => bunExpect(received).toEqualIgnoringWhitespace(makeExpected(received, copy)),
+            toContainEqual: (received, copy) => bunExpect(new String(received)).toContainEqual(makeExpected(received, "p")),
+            // Here the message that was thrown is the String object, and the expected string is the rope.
+            toThrow: (received, copy) => bunExpect(() => { throw { message: makeExpected(received, "message: " + copy.replaceAll(" ", "")) }; }).toThrow(received),
+          };
+          for (const [name, run] of Object.entries(cases)) {
+            test(name, () => {
+              const received = makeReceived();
+              run(received, Array.from(received).join(" "));
+            });
+          }
+        `,
+      },
+      [],
+      { Malloc: "1" },
+    );
+    const matchers = ["toContain", "toStartWith", "toEndWith", "toInclude", "toIncludeRepeated"];
+    matchers.push("toEqualIgnoringWhitespace", "toContainEqual", "toThrow");
+    expect({ results, exitCode }).toEqual({ results: matchers.map(name => `(pass) ${name}`), exitCode: 0 });
+  });
+
   test("toContain() on a DOM node", async () => {
     const { log, exitCode } = await runTests({
       "a.test.js": `

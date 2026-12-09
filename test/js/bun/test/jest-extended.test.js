@@ -729,6 +729,73 @@ describe("jest-extended", () => {
     }).toThrow("requires argument to be a string");
   });
 
+  // https://github.com/oven-sh/bun/issues/50312
+  describe("string matchers compare UTF-16 code units", () => {
+    // JavaScriptCore stores a literal in 8 bits per unit if every unit fits. What a Buffer decodes is in 16,
+    // but for a single unit that fits in 8.
+    const inEachWidth = text => [text, Buffer.from(text, "utf16le").toString("utf16le")];
+    // Lone lead and trail surrogates, a pair, a reversed pair, U+FFFD, Latin-1, and a BMP letter beyond it.
+    const texts = [
+      ...["a", "ab", "ba", "é", "café", "ж", "aж", "\ufffd", "a\ufffdb", "\ud800", "\ud801", "\udc00"],
+      ...["a\ud800b", "a\ud801b", "\ud800\udc00", "\udc00\ud800", "a\ud800\udc00b", "\ud800\ud800\udc00\udc00"],
+    ].flatMap(inEachWidth);
+    const whitespace = " \t\n\v\f\r";
+    /** `expect(received)` if the matcher has to pass, `expect(received).not` if it has to fail. */
+    const expectTo = (holds, received) => (holds ? expect(received) : expect(received).not);
+
+    (isBun ? test : test.skip)("the texts are in both widths", () => {
+      const { jscDescribe } = require("bun:jsc");
+      const is8Bit = text => jscDescribe(text).includes("8Bit:(1)");
+      expect(inEachWidth("café").map(is8Bit)).toEqual([true, false]);
+      expect(texts.filter(is8Bit)).toEqual(["a", "a", "ab", "ba", "é", "é", "café"]);
+    });
+
+    test("a lone surrogate is not U+FFFD", () => {
+      expect("a\ufffdb").not.toInclude("\ud800");
+      expect("\ufffdb").not.toStartWith("\ud800");
+      expect("a\ufffd").not.toEndWith("\ud800");
+      expect("a\ufffdb").toIncludeRepeated("\ud800", 0);
+      expect("a\ufffdb").not.toEqualIgnoringWhitespace("a\ud800b");
+      expect(() => expect("a\ufffdb").toInclude("\ud800")).toThrow("toInclude");
+      expect(() => expect("a\ud800b").not.toInclude("\ud800")).toThrow("toInclude");
+    });
+
+    test("toInclude(), toStartWith() and toEndWith() agree with String.prototype", () => {
+      for (const received of texts) {
+        for (const expected of ["", ...texts]) {
+          expectTo(received.includes(expected), received).toInclude(expected);
+          expectTo(received.startsWith(expected), received).toStartWith(expected);
+          expectTo(received.endsWith(expected), received).toEndWith(expected);
+        }
+      }
+    });
+
+    test("toIncludeRepeated() counts like split()", () => {
+      for (const text of texts) {
+        for (const received of [text, text + text, text + "a" + text]) {
+          for (const expected of texts) {
+            const times = received.split(expected).length - 1;
+            expect(received).toIncludeRepeated(expected, times);
+            expect(received).not.toIncludeRepeated(expected, times + 1);
+          }
+        }
+      }
+      expect("\ud800\ud800\ud800").toIncludeRepeated("\ud800\ud800", 1);
+      expect(() => expect("\ud800").toIncludeRepeated(inEachWidth("")[1], 1)).toThrow("non-empty string");
+    });
+
+    test("toEqualIgnoringWhitespace() agrees with ===", () => {
+      for (const text of texts) {
+        for (const received of inEachWidth(whitespace + text.split("").join(whitespace) + whitespace)) {
+          for (const expected of texts) {
+            expectTo(text === expected, received).toEqualIgnoringWhitespace(expected);
+            expectTo(text === expected, expected).toEqualIgnoringWhitespace(received);
+          }
+        }
+      }
+    });
+  });
+
   // Symbol
 
   test("toBeSymbol()", () => {

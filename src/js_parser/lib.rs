@@ -175,6 +175,7 @@ pub mod defines_table;
 pub mod defines {
     use bun_collections::{StringArrayHashMap, StringHashMap};
     use bun_core::strings;
+    use bun_sort::SharedSort;
 
     use bun_ast::E;
     use bun_ast::StoreRef;
@@ -517,9 +518,9 @@ pub mod defines {
             if defines.is_empty() && env_defines.is_empty() && drop.is_empty() {
                 return None;
             }
-            defines.sort_unstable();
-            env_defines.sort_unstable();
-            drop.sort_unstable();
+            defines.shared_sort();
+            env_defines.shared_sort();
+            drop.shared_sort();
             drop.dedup();
 
             let mut hasher = bun_wyhash::Wyhash::init(0);
@@ -620,6 +621,7 @@ pub mod renamer {
     use bun_ast::scope::Scope;
     use bun_ast::symbol::{INVALID_NESTED_SCOPE_SLOT, SlotNamespace, Symbol};
     use bun_collections::VecExt;
+    use bun_sort::SortByNumber;
 
     pub(crate) fn assign_nested_scope_slots(
         _arena: &bun_alloc::Arena,
@@ -679,7 +681,7 @@ pub mod renamer {
             for member in scope.members.values() {
                 sorted_members.push(member.ref_.inner_index());
             }
-            sorted_members.sort_unstable();
+            sorted_members.sort_numbers();
 
             // Assign slots for this scope's symbols. Only do this if the slot is
             // not already assigned. Nested scopes have copies of symbols from parent

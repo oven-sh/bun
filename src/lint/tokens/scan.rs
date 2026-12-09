@@ -22,6 +22,7 @@ use bun_sema::hir::{
     self, BinOp, ExprKind, Flags, MemberKind, ModifierKind, NameKind, PropKey, StmtKind,
     TypeNodeKind,
 };
+use bun_sort::SortByNumber;
 
 /// The parsers agree on where every token is. They disagree on the type of some words.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -61,7 +62,7 @@ impl Positions {
 
     fn sort(&mut self) {
         if !self.list.is_sorted() {
-            self.list.sort_unstable();
+            self.list.sort_numbers();
         }
     }
 
@@ -186,7 +187,7 @@ impl Marks {
             marks.accesses_in_types(file);
         }
         if !marks.regexes.is_sorted() {
-            marks.regexes.sort_unstable();
+            marks.regexes.sort_numbers();
         }
         for list in [
             &mut marks.elements,
@@ -223,7 +224,7 @@ impl Marks {
             }
         }
         if !operands.is_empty() {
-            operands.sort_unstable();
+            operands.sort_numbers();
             self.accesses
                 .list
                 .retain(|at| operands.binary_search(at).is_err());

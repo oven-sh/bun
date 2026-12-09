@@ -1497,7 +1497,7 @@ impl Example {
         let mut name = Vec::new();
         let _ = bun_core::write_pretty!(
             name,
-            Output::enable_ansi_colors_stdout(),
+            Output::enable_ansi_colors_stderr(),
             "<d>[github] <b>GET<r> <blue>{}/{}<r>",
             bstr::BStr::new(owner),
             bstr::BStr::new(repository)

@@ -91,14 +91,9 @@ impl TinyLog {
                 }
             }
         } else {
-            if cursor_len <= 1 {
-                if w.write_all(b"|").is_err() {
-                    return;
-                }
-            } else {
-                if w.splat_byte_all(b'-', cursor_len - 1).is_err() {
-                    return;
-                }
+            let dashes = cursor_len.saturating_sub(1);
+            if w.write_all(b"|").is_err() || w.splat_byte_all(b'-', dashes).is_err() {
+                return;
             }
         }
         if w.write_all(b"\n").is_err() {

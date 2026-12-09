@@ -122,13 +122,9 @@ impl InitCommand {
                 if i == selected.to_index() {
                     if colors {
                         bun_core::pretty!("<r><cyan>❯<r>   ");
-                    } else {
-                        bun_core::pretty!("<r><cyan>><r>   ");
-                    }
-                    if colors {
                         Output::print(format_args!("\x1B[4m{}\x1B[24m\x1B[0K\n", option));
                     } else {
-                        Output::print(format_args!("    {}\x1B[0K\n", option));
+                        Output::print(format_args!(">   {}\x1B[0K\n", option));
                     }
                 } else {
                     Output::print(format_args!("    {}\x1B[0K\n", option));
@@ -161,11 +157,9 @@ impl InitCommand {
                 b'1'..=b'9' => {
                     let choice = (byte - b'1') as usize;
                     if choice < choices.len() {
-                        // `selected` is intentionally NOT updated before returning,
-                        // so the reprinted menu shows the previously highlighted
-                        // option, not the one just picked (long-standing behavior).
+                        selected = C::from_index(choice);
                         finish!(reprint_menu, selected);
-                        return Ok(C::from_index(choice));
+                        return Ok(selected);
                     }
                 }
                 b'j' => {

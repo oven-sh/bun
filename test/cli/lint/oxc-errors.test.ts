@@ -5514,6 +5514,18 @@ const tables: [title: string, config: object | undefined, rows: Row[]][] = [
       ],
       [
         "ts",
+        "declare const B: any;\ninterface A { a: 1 }\nabstract class A { static k: any; abstract [B ? A.k : 1]: number; }",
+        [
+          "eslint(no-unused-vars) | Class 'A' is declared but never used. | Consider removing this declaration. | 32+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "declare const B: any;\ndeclare const C: any;\ninterface A { a: 1 }\nabstract class A { static k: any; abstract [B ? C : A.k]: number; }",
+        [],
+      ],
+      [
+        "ts",
         "class A { m() { const x: A = this; return x; } }\ninterface A { a: 1 }",
         [
           "eslint(no-unused-vars) | Class 'A' is declared but never used. | Consider removing this declaration. | 6+1 'A' is declared here",

@@ -442,12 +442,30 @@ fn oxlint_is_type_only_read<'a>(file: &'a File<'a>, reference: Reference<'a>) ->
         _ => None,
     };
     evaluated.is_some_and(|e| {
-        let (start, at) = (e.span().start, name.span().start);
         e.span().contains(name.span())
-            && !file
-                .references_within(Span::new(start, at))
-                .any(|it| it.expr().is_some())
+            && oxlint_is_first_identifier(file, e.span().start, name.span().start)
     })
+}
+
+/// True if oxc visits no identifier between `start` and `at`, as far as its flag for the first one tells. After the
+/// test of a conditional it restores the flag that the conditional started with, so the `B` in `[a ? B.c : 1]` is a
+/// first identifier too.
+fn oxlint_is_first_identifier<'a>(file: &'a File<'a>, start: u32, at: u32) -> bool {
+    let Some(earlier) = file
+        .references_within(Span::new(start, at))
+        .rfind(|it| it.expr().is_some())
+    else {
+        return true;
+    };
+    let earlier = earlier.span().start;
+    let restored = file.exprs_of_kind(ExprTag::Cond).filter_map(|it| {
+        let end_of_test = it.as_cond()?.0.outer_span().end;
+        (it.span().start >= start && earlier < end_of_test && end_of_test <= at)
+            .then_some((end_of_test, it.span().start))
+    });
+    restored
+        .max()
+        .is_some_and(|(_, conditional)| oxlint_is_first_identifier(file, start, conditional))
 }
 
 /// True if `reference` is in `variable`'s first declaration, which for a parameter is the parameter.

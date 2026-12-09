@@ -344,6 +344,7 @@ static bool isOptionThatCompiledCodeTakesFromEnvironment(const char* assignment)
         "structureHeapSizeInKB"_s,
         "useConcurrentGC"_s,
         "useConcurrentJIT"_s,
+        "useFootprintController"_s,
         "useWasm"_s,
     };
     return std::ranges::any_of(names, [&](ASCIILiteral name) {

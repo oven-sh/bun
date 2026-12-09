@@ -889,11 +889,42 @@ function appWorkloads(bunProfile: string, scratch: string): WorkloadGroup {
   };
 }
 
+/**
+ * The same app and runs, compiled ahead of time. Such a program spends its time
+ * in the engine's runtime for compiled code, which no other workload enters. Its
+ * executable lacks the CLI and the JIT, so `sameCode` does not hold; what is left
+ * stays at its address, and the tracer skips the rest.
+ */
+function aotWorkloads(bunProfile: string, scratch: string, app: WorkloadGroup): WorkloadGroup[] {
+  const tree = join(scratch, "app");
+  const exe = join(scratch, "orderfile-app-aot");
+  const embedded = readdirSync(join(tree, "src", "rt")).map(file => join("src", "rt", file));
+  try {
+    const build = runCommand([bunProfile, "compile", join("src", "main.js"), ...embedded, "--outfile", exe], {
+      cwd: tree,
+      label: "bun compile (aot workloads)",
+      timeout: WORKLOAD_TIMEOUT_MS,
+    });
+    if (build.status !== 0) throw new Error(`${build.stdout}${build.stderr}`);
+  } catch (error) {
+    console.warn(`warning: could not compile the aot workloads, so the order file goes without them\n${error}`);
+    return [];
+  }
+  const workloads = app.workloads
+    // It loads files by their paths in the bundle, which a compiled program does not have.
+    .filter(workload => workload.env?.ORDERFILE_FEATURES !== "gap_embedded_cjs")
+    .map(workload => ({ ...workload, name: `aot ${workload.name}`, exe }));
+  return [{ group: "aot", required: [], workloads }];
+}
+
 /** The longest of a group's runs takes ~15 s under trace (the app's idle feature waits 11.5 s). */
 const GROUP_WORKLOAD_TIMEOUT_MS = 60_000;
 
 /** For a whole group (~30 s on a developer's machine). CI kills the trace-order step at 15 minutes without a word (.buildkite/ci.ts). */
 const GROUP_TIMEOUT_MS = 8 * 60_000;
+
+/** For a group that requires none of its workloads, within the same 15 minutes. */
+const OPTIONAL_GROUP_TIMEOUT_MS = 3 * 60_000;
 
 /** More failures than this share of a group means the group is broken, not that a feature had a bad day. */
 const MAX_GROUP_FAILURES = 0.1;
@@ -1094,9 +1125,11 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
     const installEnv = { BUN_INSTALL_CACHE_DIR: join(scratch, "install-cache") };
 
     await checkpoint(interrupted);
+    const appGroup = windows ? undefined : appWorkloads(bunProfile, scratch);
     const steps: (Workload | WorkloadGroup)[] = [
       { name: "bun -e", args: ["-e", "console.log(1)"] },
-      ...(windows ? [] : [appWorkloads(bunProfile, scratch)]),
+      ...(appGroup ? [appGroup] : []),
+      ...(appGroup && process.platform === "linux" ? aotWorkloads(bunProfile, scratch, appGroup) : []),
       { name: "bun hello.ts", args: [join(fixtures, "hello.ts")] },
       { name: "bun server.js", args: [join(fixtures, "server.js")] },
       { name: "bun test", args: ["test", join(fixtures, "tests", "example.test.ts")] },
@@ -1176,7 +1209,7 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
       // A group's runs are independent processes with a trace each, so they run
       // several at a time; their traces are still taken in the group's order.
       const names = step.workloads.map(workload => workload.name);
-      const { results, failures } = await runGroup(
+      const outcome = await runGroup(
         step.group,
         names,
         async (i, signal) => {
@@ -1190,10 +1223,15 @@ export async function generateOrderFile(options: GenerateOptions): Promise<{ cou
           concurrency: GROUP_CONCURRENCY,
           required: new Set(step.required),
           maxFailures: Math.floor(names.length * MAX_GROUP_FAILURES),
-          timeoutMs: GROUP_TIMEOUT_MS,
+          timeoutMs: step.required.length ? GROUP_TIMEOUT_MS : OPTIONAL_GROUP_TIMEOUT_MS,
           interrupted,
         },
-      );
+      ).catch(error => {
+        if (step.required.length) throw error;
+        console.warn(`warning: the order file goes without the ${step.group} workloads\n${error}`);
+      });
+      if (!outcome) continue;
+      const { results, failures } = outcome;
 
       let added = 0;
       let unresolved = 0;

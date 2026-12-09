@@ -387,6 +387,7 @@ const aotTestsThatAskTheSystem = [
   // Memory, the stack, faults.
   "aot/heap-limit",
   "aot/a-heap-that-was-full",
+  "aot/a-heap-stays-close-to-what-is-live",
   "aot/cell-cage-messages",
   "aot/the-first-read-of-a-standard-stream-finds-no-room-on-the-stack",
   "aot/reading-a-property-of-null-throws-",

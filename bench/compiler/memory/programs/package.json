@@ -1,0 +1,28 @@
+{
+  "name": "aot-memory",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@babel/core": "7.29.13",
+    "@babel/preset-env": "7.29.7",
+    "@types/bun": "1.4.5",
+    "eslint": "9.39.5",
+    "express": "5.3.0",
+    "fastify": "5.12.8",
+    "graphql": "16.14.2",
+    "happy-dom": "21.0.4",
+    "highlight.js": "11.12.0",
+    "hono": "4.13.18",
+    "ink": "8.0.0",
+    "marked": "18.2.1",
+    "prettier": "3.10.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "rxjs": "7.8.2",
+    "sass": "1.105.2",
+    "terser": "5.51.4",
+    "three": "0.186.1",
+    "typescript": "5.9.3",
+    "zod": "4.6.7"
+  }
+}

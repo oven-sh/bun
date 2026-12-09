@@ -93,6 +93,7 @@ const harmlessValues: Record<string, string> = {
   structureHeapSizeInKB: String(2 ** 18),
   useConcurrentGC: "0",
   useConcurrentJIT: "0",
+  useFootprintController: "0",
   useWasm: "1",
 };
 

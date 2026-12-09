@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-heap-stays-close-to-what-is-live.test.ts": {
+    "default": 3000,
+    "asan": 12000
+  },
   "aot/a-long-chain-of-generic-functions-builds-in-seconds.test.ts": {
     "default": 3000,
     "asan": 12000

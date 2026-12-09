@@ -378,7 +378,7 @@ fn members_of_locked_object_are_locked() {
     assert_mutability(&[BuiltinId::ErrorCaptureStackTrace], ConstantUnlessWritten);
 }
 
-const MEMBERS_LEFT_WRITABLE: [BuiltinId; 67] = [
+const MEMBERS_LEFT_WRITABLE: [BuiltinId; 65] = [
     BuiltinId::BufferPoolSize,
     BuiltinId::DateNow,
     BuiltinId::DateParse,
@@ -399,8 +399,6 @@ const MEMBERS_LEFT_WRITABLE: [BuiltinId; 67] = [
     BuiltinId::MathSumPrecise,
     BuiltinId::NumberParseFloat,
     BuiltinId::NumberParseInt,
-    BuiltinId::PromiseAllKeyed,
-    BuiltinId::PromiseAllSettledKeyed,
     BuiltinId::PromiseTry,
     BuiltinId::RegExpEscape,
     BuiltinId::Uint8ArrayFromBase64,

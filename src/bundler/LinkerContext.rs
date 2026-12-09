@@ -1,4 +1,5 @@
 use crate::mal_prelude::*;
+use bun_sort::SortByNumber;
 use core::sync::atomic::Ordering;
 
 use crate::Error as BunError;
@@ -2171,7 +2172,7 @@ impl LinkerContext<'_, '_> {
                 asked @ LoadedFiles::AskedOnce => {
                     let mut files = Vec::new();
                     self.for_each_file_loaded_by(source_index, |other| files.push(other));
-                    files.sort_unstable();
+                    files.sort_numbers();
                     files.dedup();
                     files.iter().copied().for_each(&mut load);
                     *asked = LoadedFiles::Listed(files.into_boxed_slice());

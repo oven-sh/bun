@@ -6,6 +6,7 @@ use crate::asm::{MEANING, MEANS_FUNCTION, SHIFT_OF_SIZE};
 use crate::inline::each_child;
 use crate::ir::*;
 use crate::target::{Arch, Convention};
+use bun_sort::SortByNumber;
 
 const MOST_NODES_OF_TEST_AHEAD_OF_LOOP: u32 = 48;
 
@@ -479,7 +480,7 @@ impl Builder<'_> {
                 ranges.push((super::known::least(ty), last, label));
             }
         }
-        ranges.sort_unstable();
+        ranges.sort_by_number(|it| (it.0, it.1));
         for (first, last, label) in ranges {
             let to = self.block_of_label(label);
             let number = match numbers.binary_search_by_key(&to, |it| it.0) {

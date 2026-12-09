@@ -1,5 +1,6 @@
 //! Formatter newtypes and Display impls.
 
+use bun_sort::SharedSort;
 use core::cell::Cell;
 use core::fmt::{self, Display, Formatter, Write as _};
 
@@ -3865,7 +3866,7 @@ impl ContentHash {
     pub fn widen_to_distinguish(names: &mut [ContentHash]) -> bool {
         let mut order: Vec<usize> = (0..names.len()).collect();
         // Only equal-width names can print the same; sorting by width first keeps them adjacent.
-        order.sort_unstable_by_key(|&i| (names[i].len(), names[i].bytes()));
+        order.shared_sort_by_key(|&i| (names[i].len(), names[i].bytes()));
         let mut widened = false;
         for pair in order.windows(2) {
             let (a, b) = (names[pair[0]], names[pair[1]]);

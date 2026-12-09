@@ -20,6 +20,7 @@ use crate::utils::ancestor_memo::AncestorMemo;
 use bun_core::strings;
 use bun_sema::bind::Parent;
 use bun_sema::hir::{self, DiagnosticKind, Flags, ModifierKind, rare};
+use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::collections::hash_map::Entry;
@@ -2287,7 +2288,7 @@ impl<'a> Checks<'a, '_> {
         // labels from the outermost in and track the open ones by name. Nested labels in the same function share an
         // outermost label, which is part of the key.
         let mut outermost_first: Vec<usize> = (0..labeled.len()).collect();
-        outermost_first.sort_unstable_by_key(|&index| labeled[index].0.span().start);
+        outermost_first.sort_by_number(|&index| labeled[index].0.span().start);
         let mut enclosing_label: AncestorMemo<'a, Option<Stmt<'a>>> = AncestorMemo::default();
         let mut outermost_of: FxHashMap<u32, u32> = FxHashMap::default();
         let mut open: FxHashMap<_, SmallVec<[usize; 1]>> = FxHashMap::default();

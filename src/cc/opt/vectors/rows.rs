@@ -3,6 +3,7 @@ use super::bundles::{Bundle, Graph, Made, STANDS_IN, Source, Survey};
 use super::idioms::Term;
 use super::*;
 use crate::opt::neighbours::Neighbour;
+use bun_sort::SortByNumber;
 
 const MOST_STEPS: u32 = 1200;
 /// The weight of a step in the innermost loop.
@@ -215,7 +216,7 @@ fn find_totals(f: &Func, seeds: &mut Vec<Seed>) {
 
 /// Those for which this is the same stand together.
 fn kin<T: Copy>(mut all: Vec<T>, kind: impl Fn(T) -> u32) -> Vec<Vec<T>> {
-    all.sort_by_key(|&it| kind(it));
+    all.sort_by_number(|&it| kind(it));
     (all.chunk_by(|&a, &b| kind(a) == kind(b)))
         .map(<[T]>::to_vec)
         .collect()
@@ -344,7 +345,7 @@ impl Graph<'_, '_> {
     /// As many as possible are alike, as far down as possible.
     fn chunks_of(&self, mut terms: Vec<Term>) -> (Vec<Vec<Term>>, Vec<Term>) {
         let f = &*self.f;
-        terms.sort_by_key(|it| self.survey.key(f, it.v));
+        terms.sort_by_number(|it| self.survey.key(f, it.v));
         let kin_at = |minus: u8, depth: u32| {
             kin(terms.clone(), |it| {
                 f.shape_with(minus, it.v, depth) ^ it.is_negative as u32
@@ -428,7 +429,7 @@ impl Graph<'_, '_> {
                 let (f, mut all) = (&*self.f, all.clone());
                 all.retain(|&it| self.survey.member(it).is_none());
                 let key = |phi: V| f.operands(phi).map(|it| self.survey.key(f, it)).max();
-                all.sort_by_key(|&it| key(it));
+                all.sort_by_number(|&it| key(it));
                 roots.extend(
                     all.chunks_exact(self.count)
                         .map(|it| Root::Phis(self.bundle(it.into()))),
@@ -550,7 +551,7 @@ impl Finder<'_> {
     /// Scalars that are still used come out of the lanes, if that is cheaper or if there is no other way.
     fn take_out(&mut self, s: &mut Stage<'_, '_>, change: &mut Change) -> Option<()> {
         let mut numbers: Vec<u32> = (0..s.plan.bundles.len() as u32).collect();
-        numbers.sort_by_key(|&it| core::cmp::Reverse(s.plan.bundles[it as usize].height));
+        numbers.sort_by_number(|&it| core::cmp::Reverse(s.plan.bundles[it as usize].height));
         for number in numbers {
             let (f, it) = (&*s.m.f, &s.plan.bundles[number as usize]);
             let has_to = matches!(it.made, Made::Phis(_));
@@ -698,7 +699,7 @@ impl Finder<'_> {
                         return no();
                     }
                     s.m.most_weight = self.ledger.weight_at(self.survey.depth_of(root));
-                    of.sort_by_key(|it| it.1);
+                    of.sort_by_number(|it| it.1);
                     let (ty, is_negative) = (f.ty(root), of[0].1);
                     let mut more = s.plan.bundles[of[0].0 as usize].v;
                     for &(it, is_subtracted) in &of[1..] {
@@ -879,7 +880,7 @@ impl Finder<'_> {
             .filter(is_computed)
             .filter_map(weight)
             .collect();
-        weights_of_bundles.sort_unstable();
+        weights_of_bundles.sort_numbers();
         let mut plan = Plan::new(c, objects.world, objects, Shape::default(), STANDS_IN);
         plan.bundles = bundles;
         let mut s = Stage::new(

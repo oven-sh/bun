@@ -10,6 +10,7 @@ use crate::target::Arch;
 use crate::types::*;
 use crate::util::*;
 use crate::*;
+use bun_sort::SortByNumber;
 
 #[derive(Copy, Clone, Default)]
 pub(crate) struct FnState {
@@ -816,7 +817,7 @@ impl Tu {
         // The labels of the cases are out of reach for jumps from elsewhere.
         self.f.nlabels -= self.cases.n() - base + (default != end) as u32;
         let cases = self.cases.slice_mut(base, self.cases.n());
-        cases.sort_unstable_by_key(|it| it.lo);
+        cases.sort_by_number(|it| it.lo as u128 ^ 1 << 127);
         if cases.array_windows().any(|[a, b]| a.hi >= b.lo) {
             return self.err("duplicate case value");
         }

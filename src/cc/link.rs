@@ -5,6 +5,7 @@ use crate::target::{Arch, Target};
 use crate::unit::Tu;
 use crate::util::*;
 use crate::{arm64, asm, library, object, x64};
+use bun_sort::SortByNumber;
 use core::ops::Range;
 use core::sync::atomic::AtomicBool;
 use std::collections::{BTreeMap, BTreeSet};
@@ -878,7 +879,7 @@ impl Link {
     /// The largest of the definitions without an initializer counts, if there is no other.
     pub(crate) fn place_common(&mut self) {
         let mut all = core::mem::take(&mut self.common);
-        all.sort_unstable();
+        all.sort_numbers();
         for same in all.chunk_by(|a, b| a.0 == b.0) {
             let (g, size, _) = same[same.len() - 1];
             let align = same.iter().map(|it| it.2).max().unwrap_or(1);
@@ -1308,7 +1309,7 @@ impl Tu {
                 all.push(it);
             }
         }
-        callers.sort_unstable();
+        callers.sort_numbers();
         while let Some(body) = left.pop() {
             let state = &mut self.g.bodies[body].state;
             if *state & B_HAS_WAITED == 0 {

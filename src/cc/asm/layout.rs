@@ -2,7 +2,7 @@
 use super::expr::{Part, Value};
 use super::*;
 use crate::object::{Assembled, OwnSection, OwnSymbol, Pending, Place as PlaceInObject};
-use crate::util::sort_indices;
+use bun_sort::SortByNumber;
 
 const MOST_ROUNDS: u32 = 1000;
 
@@ -184,10 +184,7 @@ impl Assembler {
     /// Of the sections, those with the same name one behind another.
     fn order(&self) -> Vec<usize> {
         let mut order: Vec<usize> = (0..self.sections.len()).collect();
-        sort_indices(&mut order, &|i| {
-            let it = &self.sections[i];
-            (it.first as u64) << 16 | (it.subsection as i64 - i16::MIN as i64) as u64
-        });
+        order.sort_by_number(|&i| (self.sections[i].first, self.sections[i].subsection as i32));
         order
     }
 

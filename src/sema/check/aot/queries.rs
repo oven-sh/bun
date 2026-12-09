@@ -31,6 +31,7 @@ use crate::program::{FileId, FileRole, Files, Sym};
 use crate::session::Arena;
 use crate::types::{EnumValue, SigId, TypeData, TypeId, tf};
 use crate::util::{FxHashMap, FxHashSet};
+use bun_sort::SortByNumber;
 use smallvec::{SmallVec, smallvec};
 use std::cell::RefCell;
 use std::hash::Hash;
@@ -2035,7 +2036,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             .iter()
             .map(|&side| self.c.recursion_identity_of_family(side));
         let mut families: SmallVec<[RecursionId; 2]> = families.collect();
-        families.sort_unstable();
+        families.sort_numbers();
         families.dedup();
         families
     }

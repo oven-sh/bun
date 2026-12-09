@@ -1,5 +1,6 @@
 //! What takes several steps in C, and fewer or narrower ones in lanes.
 use super::*;
+use bun_sort::SortByNumber;
 
 #[derive(Copy, Clone)]
 pub(super) enum Idiom {
@@ -789,7 +790,7 @@ impl Stage<'_, '_> {
             }
         }
         let is_real = |it: &([V; 2], Term)| it.0[0] != it.1.v;
-        products.sort_by_key(|it| (!self.varies(it.1.v), !is_real(it)));
+        products.sort_by_number(|it| (!self.varies(it.1.v), !is_real(it)));
         if products.len() < 2 || !is_real(&products[0]) || !self.varies(products[0].1.v) {
             return Some(None);
         }

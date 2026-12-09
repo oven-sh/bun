@@ -2,6 +2,7 @@
 use super::cfg::{Cfg, Lists};
 use super::func::*;
 use crate::ir::*;
+use bun_sort::SortByNumber;
 
 #[derive(Default)]
 pub(super) struct Repair {
@@ -200,7 +201,7 @@ impl Localizer<'_> {
     }
     fn hand_over(&mut self, f: &mut Func, former: &Cfg) {
         let mut all = core::mem::take(&mut self.handed_over);
-        all.sort_unstable_by_key(|&[home, _]| (former.height(home), home));
+        all.sort_by_number(|&[home, _]| (former.height(home), home));
         for neighbours in all.chunk_by(|a, b| a[0] == b[0]) {
             let home = neighbours[0][0];
             for i in 0..self.places.at(home).len() {

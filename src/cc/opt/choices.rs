@@ -5,6 +5,7 @@ use super::cfg::Cfg;
 use super::func::*;
 use super::known::*;
 use crate::ir::*;
+use bun_sort::SortByNumber;
 
 const MOST_STEPS_FOR_TEST: u32 = 2;
 
@@ -332,7 +333,7 @@ impl Func {
             .zip(1..)
             .map(|(it, number)| (it.0, number))
             .collect();
-        ranges.sort_unstable();
+        ranges.sort_by_number(|it| it.0);
         let (at, last) = (self.extra.n(), self.last(b));
         ranges
             .into_iter()

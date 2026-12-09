@@ -1,5 +1,6 @@
 //! Accesses that do not simply follow each other from turn to turn.
 use super::*;
+use bun_sort::SortByNumber;
 
 /// For each byte of 16: the number of a source and the byte in it. None for a zero.
 type Picks = [Option<(u32, u32)>; 16];
@@ -461,7 +462,7 @@ impl Stage<'_, '_> {
     pub(super) fn go_through_lanes(&mut self, number: usize, first: V) -> Option<V> {
         let (phi, next) = (self.phi(first), self.plan.carried[number].next);
         let mut lanes: Vec<u32> = (0..self.lanes).collect();
-        lanes.sort_by_key(|&it| self.turn_of(it));
+        lanes.sort_by_number(|&it| self.turn_of(it));
         let last = (lanes.into_iter()).try_fold(phi, |so_far, lane| {
             self.scalar_with(next, lane, (number, so_far), &mut 24)
         })?;

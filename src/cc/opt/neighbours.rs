@@ -4,6 +4,7 @@ use super::alias::Objects;
 use super::cfg::Cfg;
 use super::func::*;
 use crate::ir::*;
+use bun_sort::SharedSort;
 
 const MOST_STEPS: usize = 160;
 const MOST_STEPS_TO_PARTNER: usize = 12;
@@ -45,7 +46,7 @@ impl Func {
             .iter()
             .filter(|&&v| self.is_plain_access(v, op));
         let mut all: Vec<Neighbour> = plain.map(|&v| self.as_neighbour(v)).collect();
-        all.sort_unstable();
+        all.shared_sort_unstable();
         all.dedup_by_key(|it| (it.base, it.offset, it.size));
         let follows = |a: &Neighbour, b: &Neighbour| {
             a.base == b.base && a.offset.checked_add(a.size as i64) == Some(b.offset)
@@ -183,7 +184,7 @@ impl Func {
                 written.push(it);
             }
         }
-        written.sort_unstable();
+        written.shared_sort_unstable();
         for v in c
             .order
             .iter()
@@ -221,7 +222,7 @@ impl Func {
             .map(|v| self.as_neighbour(v))
             .filter(|it| it.size <= 8 && self.rank[it.base] < self.rank[it.v].max(1))
             .collect();
-        all.sort_unstable();
+        all.shared_sort_unstable();
         for same in all.chunk_by(|a, b| (a.base, a.offset) == (b.base, b.offset)) {
             let has = |op: u8| same.iter().any(|it| self.at(it.v).op == op);
             if has(LOAD) && has(STORE) {
@@ -293,7 +294,7 @@ pub(super) fn find_partners(f: &mut Func, c: &Cfg, world: &World<'_>) -> bool {
     let mut all: Vec<Neighbour> = (floating.filter(|&v| f.may_have_partner(v)))
         .map(|v| f.as_neighbour(v))
         .collect();
-    all.sort_unstable();
+    all.shared_sort_unstable();
     for takes_any in [false, true] {
         for (a, b) in all
             .iter()

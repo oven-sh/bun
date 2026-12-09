@@ -10,6 +10,7 @@ use bun_ast::stmt::Data as StmtData;
 use bun_ast::{
     E, Expr, G, ImportKind, ImportRecord, Loc, Ref, Stmt, Symbol, flags, scope::Members,
 };
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
 use std::cell::Cell;
 use std::ptr::NonNull;
@@ -119,7 +120,7 @@ impl Observation<'_> {
         mut referenced: Vec<Ref>,
         function: &CompiledFunction<'_>,
     ) {
-        referenced.sort_unstable_by_key(|reference| reference.inner_index());
+        referenced.sort_by_number(|reference| reference.inner_index());
         referenced.dedup();
         let origins: Vec<SymbolOrigin> = (referenced.iter())
             .map(|&reference| self.origin_of(host, reference))

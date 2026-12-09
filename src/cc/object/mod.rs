@@ -16,6 +16,7 @@ use crate::util::lossy;
 use crate::{arm64, x64};
 use archive::Archive;
 pub(crate) use assembled::{Assembled, OwnSection, OwnSymbol, Surroundings};
+use bun_sort::{SharedSort, SortByNumber};
 pub(crate) use relocation::Kind;
 use relocation::Relocation;
 pub(crate) use sets::Sets;
@@ -641,7 +642,7 @@ impl Link {
             places.push(place);
         }
         if known_groups != self.objects.groups.len() {
-            self.objects.groups.sort();
+            self.objects.groups.shared_sort();
         }
         if self.error.is_some() {
             return Ok(());
@@ -657,9 +658,9 @@ impl Link {
             self.define_as(g, resolved[symbol], is_code);
         }
         let starts = &mut self.objects.starts_of_code;
-        starts[first_start..].sort_unstable();
+        starts[first_start..].sort_numbers();
         if !starts[first_start.saturating_sub(1)..].is_sorted() {
-            starts.sort_unstable();
+            starts.sort_numbers();
         }
         for [name, to] in &object.alternates {
             let pair = [name, to].map(|it| self.global(it, false));
@@ -674,7 +675,7 @@ impl Link {
         let mut with_word: Vec<usize> = (all().filter(|it| it.is_indirect))
             .map(|it| it.symbol)
             .collect();
-        with_word.sort_unstable();
+        with_word.sort_numbers();
         with_word.dedup();
         let starts_a_page = all().any(|it| it.kind == Kind::OffsetInTable);
         let align = if starts_a_page { 4096 } else { 8 };
@@ -790,7 +791,7 @@ impl Link {
         }
         let words_of_each = if self.target.arch == Arch::X64 { 3 } else { 2 };
         let mut all: Vec<&[u32]> = self.functions.chunks_exact(words_of_each).collect();
-        all.sort_unstable();
+        all.shared_sort_unstable();
         self.functions = all.concat();
     }
 }

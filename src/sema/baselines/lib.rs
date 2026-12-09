@@ -1835,7 +1835,7 @@ fn run_one(
     declarations.retain(|it| !blocked.contains(&&it.2[..]));
     // `newCompilationResult`: in the order of the inputs, then "any unhandled outputs, ordered by
     // unit name".
-    declarations.shared_sort_by(|a, b| match (a.1, b.1) {
+    declarations.shared_sort_by_as_go(|a, b| match (a.1, b.1) {
         (true, true) => a.0.cmp(&b.0),
         (false, false) => a.2.cmp(&b.2),
         (a_is_found, _) => (!a_is_found).cmp(&a_is_found),
@@ -2357,7 +2357,7 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
         }
     });
     let mut outcomes = std::mem::take(&mut *outcomes.lock());
-    outcomes.shared_sort_by(|a, b| a.name.cmp(&b.name));
+    outcomes.shared_sort_by_as_go(|a, b| a.name.cmp(&b.name));
     outcomes
 }
 

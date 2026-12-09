@@ -5,6 +5,7 @@ use super::cfg::{Cfg, Lists};
 use super::func::{B, Func, Home, NONE, SLOT, V};
 use super::mir::*;
 use crate::ir::VOID;
+use bun_sort::SortByNumber;
 
 /// What it costs to take down the frame on the way, and to set it up.
 struct Edge {
@@ -338,7 +339,7 @@ impl Code {
                 }
                 continue;
             }
-            with.sort_by_key(|&p| self.blocks[p as usize].saves);
+            with.sort_by_number(|&p| self.blocks[p as usize].saves);
             let (blocks, mut groups) = (&self.blocks, Vec::new());
             groups.extend(
                 with.chunk_by(|&a, &b| blocks[a as usize].saves == blocks[b as usize].saves),

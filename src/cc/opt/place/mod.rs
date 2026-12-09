@@ -6,6 +6,7 @@ use super::cfg::{Cfg, Estimate, Lists};
 use super::func::*;
 use super::mir::{self, Code, MBlock, MInst, Operand, R};
 use crate::ir::*;
+use bun_sort::SortByNumber;
 use lives::Lives;
 
 pub(super) trait Select {
@@ -240,7 +241,7 @@ impl Selector<'_> {
                 *position = later;
             }
         }
-        early.sort_by_key(|it| it.0);
+        early.sort_by_number(|it| it.0);
     }
     fn begin(&mut self, b: B) {
         (self.at, self.reached) = (b, 0);
@@ -604,17 +605,17 @@ impl Selector<'_> {
             } else if T::is_trivial(self, v) {
                 let ahead = |&b: &B| Some(self.out_of_loops(v, b)).filter(|&it| it != b);
                 chosen.extend(blocks.iter().filter_map(ahead));
-                chosen.sort_unstable_by_key(|&b| c.entered(b));
+                chosen.sort_by_number(|&b| c.entered(b));
                 chosen.dedup();
                 let loops: Vec<u32> = (chosen.iter())
                     .map(|&b| c.loop_of[f.block(b).succs[0] as usize])
                     .collect();
                 blocks.retain(|&b| !loops.iter().any(|&l| c.is_in(b, l)));
                 chosen.extend(&blocks);
-                chosen.sort_unstable_by_key(|&b| c.entered(b));
+                chosen.sort_by_number(|&b| c.entered(b));
                 chosen.dedup();
             } else {
-                blocks.sort_unstable_by_key(|&b| c.entered(b));
+                blocks.sort_by_number(|&b| c.entered(b));
                 blocks.dedup_by(|b, above| c.dominates(*above, *b));
                 self.spread(v, &blocks, &mut chosen, 32);
             }

@@ -2,6 +2,7 @@
 //! But this incurred a fixed 350ms overhead on every build, which is unacceptable
 //! so we give up on codesigning support on macOS for now until we can find a better solution
 
+use bun_sort::SortByNumber;
 use core::mem::{align_of, size_of};
 use core::ptr::NonNull;
 use std::io::Write as _;
@@ -1868,7 +1869,7 @@ pub(crate) fn to_bytes<'a>(
     // Every per-module region below is written in load order (entry point's
     // static imports first, then dynamic imports breadth-first) so the modules
     // a process actually loads share pages instead of each dragging in its own.
-    module_files.sort_by_key(|f| f.load_order);
+    module_files.sort_by_number(|f| f.load_order);
     let entry_point_id = module_files
         .iter()
         .position(|f| core::ptr::eq(*f, entry_point_file))

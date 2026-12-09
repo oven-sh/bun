@@ -30,6 +30,7 @@ use bun_resolver::package_names::{
     BuildPaths, FurtherPackageName, PackageName, PathAlias, add_hidden_names, add_written_names,
 };
 use bun_sema_driver::Libs;
+use bun_sort::SharedSort;
 use core::ptr::NonNull;
 pub use database_log::read_database_with_log;
 pub use metafile::{MetafileFiles, MetafileOutput, write_metafile, write_metafile_files};
@@ -276,7 +277,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             imported: name.public_path_for_import.clone(),
             hides_other_paths: false,
         }));
-        further_package_names.sort_by(|a, b| a.path.cmp(&b.path));
+        further_package_names.shared_sort_by(|a, b| a.path.cmp(&b.path));
     }
     drop(bundle);
     bun_sema_driver::wake_idle_region_threads();

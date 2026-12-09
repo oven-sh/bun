@@ -12,8 +12,9 @@ use crate::object::Assembled;
 use crate::stmt::Body;
 use crate::target::Arch;
 use crate::types::*;
-use crate::util::{lossy, sort_indices};
+use crate::util::lossy;
 use crate::*;
+use bun_sort::SortByNumber;
 
 /// In the `hint` of a variable: it has been declared with the name of a register.
 const PINNED: u8 = 128;
@@ -803,10 +804,10 @@ impl Tu {
             }
         }
         order.retain(|&i| matches!(forms[i], Form::Undecided));
-        sort_indices(&mut order, &|i| {
-            let (it, choices) = (&allowed[i], allowed[i].registers.count_ones() as u64);
-            let stage = it.memory as u64 * (1 + (choices != 0) as u64);
-            stage << 16 | choices << 1 | (uses[i] == Use::Written) as u64
+        order.sort_by_number(|&i| {
+            let (it, choices) = (&allowed[i], allowed[i].registers.count_ones());
+            let stage = it.memory as u8 * (1 + (choices != 0) as u8);
+            (stage, choices as u8, uses[i] == Use::Written)
         });
         for i in order {
             let (e, among, how) = (operands[i].e, allowed[i].registers, uses[i]);
@@ -863,8 +864,8 @@ impl Tu {
     ) -> Res {
         // The top of the stack of the x87 is loaded last and stored first.
         let mut order: Vec<usize> = (0..forms.len()).collect();
-        sort_indices(&mut order, &|i| match forms[i] {
-            Form::Register(register) => register as u64,
+        order.sort_by_number(|&i| match forms[i] {
+            Form::Register(register) => register,
             _ => 0,
         });
         let mut left_on_stack = 0;

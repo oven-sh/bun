@@ -10,6 +10,7 @@ use crate::abi::BYTES_OF_HOME_ON_WINDOWS;
 use crate::features::LZCNT;
 use crate::ir::*;
 use crate::target::Convention;
+use bun_sort::SortByNumber;
 
 impl Func {
     pub(super) fn widened(&mut self, op: u8, v: V) -> V {
@@ -472,7 +473,7 @@ impl Switch<'_> {
     fn lower(&mut self, mut from: B, ranges: &[Range], known: (i64, i64)) {
         let span = ranges[ranges.len() - 1].1 as i128 - ranges[0].0 as i128 + 1;
         let mut targets: Vec<u32> = ranges.iter().map(|it| it.2).collect();
-        targets.sort_unstable();
+        targets.sort_numbers();
         targets.dedup();
         let compares: usize = ranges.iter().map(|it| 1 + (it.0 != it.1) as usize).sum();
         if span <= 64

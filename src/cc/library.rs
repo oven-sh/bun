@@ -4,6 +4,7 @@ use crate::link::{Link, hash};
 use crate::object::{FileKind, kind_of};
 use crate::target::{Arch, System};
 use crate::util::lossy;
+use bun_sort::SharedSort;
 
 /// The process has them, and may have replaced some of their functions.
 const PARTS_OF_C_LIBRARY: [&[u8]; 4] = [b"c", b"dl", b"m", b"pthread"];
@@ -215,7 +216,7 @@ impl Link {
 
     /// Among directories that are named for versions.
     fn in_latest(&self, mut all: Vec<[Vec<u8>; 2]>, file: &[u8]) -> Option<Vec<u8>> {
-        all.sort_by_cached_key(|[_, version]| {
+        all.shared_sort_by_cached_key(|[_, version]| {
             let runs = version.chunk_by(|a, b| a.is_ascii_digit() == b.is_ascii_digit());
             runs.flat_map(|it| lossy(it).parse::<u32>())
                 .collect::<Vec<_>>()

@@ -6,6 +6,7 @@ use crate::pp::At;
 use crate::types::*;
 use crate::util::*;
 use crate::*;
+use bun_sort::SortByNumber;
 
 const fn one(k: u8) -> u32 {
     1 << (k - K_VOID)
@@ -274,7 +275,7 @@ impl Tu {
     /// They lie on `args` from `base` on, and are taken off.
     pub(crate) fn require_different_names(&mut self, base: u32, of: &str) -> Res {
         let names = self.args.slice_mut(base, self.args.n());
-        names.sort_unstable();
+        names.sort_numbers();
         let twice = names.array_windows().find(|[a, b]| a == b && *a != 0);
         let twice = twice.map(|it| it[0]);
         self.args.truncate(base);

@@ -1,6 +1,7 @@
 //! The lanes of a register are added up as late and as rarely as possible.
 use super::*;
 use crate::asm::{MEANING, MEANS_SUM};
+use bun_sort::SortByNumber;
 
 const MOST_VALUES: usize = 48;
 
@@ -91,7 +92,7 @@ impl Maker<'_> {
             if sums.len() < 2 {
                 continue;
             }
-            sums.sort_unstable_by_key(|it| it.of);
+            sums.sort_by_number(|it| it.of);
             let (ty, size) = (f.ty(v), sums[0].size);
             let mut both = [sums[0].of, sums[1].of];
             for (i, it) in sums[2..].iter().enumerate() {
@@ -144,7 +145,7 @@ impl Maker<'_> {
             .filter_map(|&v| self.as_sum(added(self.f, &all, v).1))
             .next()?
             .size;
-        all.sort_unstable_by_key(|&v| (self.f.at(v).op != PHI, v));
+        all.sort_by_number(|&v| (self.f.at(v).op != PHI, v));
         let (mut parts, nothing) = (Vec::<Split>::new(), self.f.zero(V128));
         for &v in &all {
             let part_of = |parts: &[Split], v: V| {

@@ -2,6 +2,7 @@
 use super::cfg::Cfg;
 use super::func::{B, NONE};
 use super::mir::*;
+use bun_sort::SortByNumber;
 
 impl Code {
     pub(super) fn insts_of(&self, b: B) -> &[MInst] {
@@ -59,7 +60,7 @@ impl Code {
                 )
             })
             .collect();
-        labelled.sort_unstable();
+        labelled.sort_numbers();
         let (mut place_at, mut kept) = (vec![NONE; target.len()], [NONE; 3]);
         for (_, place, b) in labelled {
             let to = target[b as usize];
@@ -167,7 +168,7 @@ impl Code {
                 }
             }
         }
-        edges.sort_unstable();
+        edges.sort_numbers();
         let (mut next, mut before) = (vec![NONE; count], vec![NONE; count]);
         let mut other_end: Vec<B> = (0..count as B).collect();
         for (_, from, to) in edges {
@@ -198,7 +199,7 @@ impl Code {
             )
         };
         let mut heads: Vec<_> = heads.map(key).collect();
-        heads.sort_unstable();
+        heads.sort_numbers();
         heads.into_iter().flat_map(|it| chain(it.2)).collect()
     }
 }

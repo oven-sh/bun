@@ -1,6 +1,7 @@
 //! Where the baseline keeps variables.
 use crate::ir::*;
 use crate::util::*;
+use bun_sort::SortByNumber;
 
 /// What variables may get: integers, then floating point numbers.
 pub(crate) struct Registers {
@@ -104,7 +105,7 @@ impl Variables<'_> {
                 }
             }
         }
-        order.all_mut().sort_unstable();
+        order.all_mut().sort_numbers();
         for &e in order.all() {
             let d = self.vars[e as u32];
             let s = self.scopes[d.scope];

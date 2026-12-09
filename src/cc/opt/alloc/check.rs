@@ -1,5 +1,6 @@
 //! Follows the values from place to place.
 use super::*;
+use bun_sort::SortByNumber;
 
 /// The places, in order, and the values that they hold.
 type State = Vec<(Loc, R)>;
@@ -35,7 +36,7 @@ pub(in crate::opt) fn check(code: &Code, machine: &Machine, [values, sets]: &[Ve
                 .flat_map(|&p| &left[p as usize])
                 .collect();
             let mut state: State = known.iter().copied().flatten().copied().collect();
-            state.sort_unstable();
+            state.sort_numbers();
             state.dedup();
             state.retain(|it| known.iter().all(|s| holds(s, it.0, it.1)));
             for (d, i) in code.insts[block.first as usize..block.end as usize]

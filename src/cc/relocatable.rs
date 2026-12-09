@@ -2,6 +2,7 @@
 use crate::link::{AREAS, BSS, CODE, Link, ORIGIN, UNUSED, area_near, area_of};
 use crate::program::Interface;
 use crate::target::Target;
+use bun_sort::SortByNumber;
 
 const MAGIC: &[u8] = b"\0bun cc\0";
 pub(crate) const VERSION: u32 = 10;
@@ -41,7 +42,7 @@ impl Writer {
     }
     /// By their first words.
     fn groups(&mut self, mut pairs: Vec<[u32; 2]>) {
-        pairs.sort_unstable();
+        pairs.sort_numbers();
         pairs.dedup();
         self.word(pairs.chunk_by(|a, b| a[0] == b[0]).count() as u32);
         for group in pairs.chunk_by(|a, b| a[0] == b[0]) {
@@ -55,7 +56,7 @@ fn write_symbols(out: &mut Writer, link: &Link, keeps_names: bool) {
     let mut all: Vec<[u32; 2]> = (link.named_code().filter(|_| keeps_names))
         .map(|g| [(link.syms[g].addr - link.base) as u32, g])
         .collect();
-    all.sort_unstable();
+    all.sort_numbers();
     out.word(all.len() as u32);
     for (i, &[at, g]) in all.iter().enumerate() {
         let next = all[i..].iter().find(|it| it[0] != at);
@@ -114,7 +115,7 @@ pub(crate) fn write(
     }
     let astray = link.astray.iter().filter(|it| it[0] != UNUSED);
     addresses.extend(astray.map(|&[at, area]| [area, at]));
-    addresses.sort_unstable();
+    addresses.sort_numbers();
     addresses.dedup();
     for &[_, at] in &addresses {
         link.add_to_word(at, base.wrapping_neg());

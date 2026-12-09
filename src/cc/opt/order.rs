@@ -3,6 +3,7 @@ use super::cfg::Cfg;
 use super::fold::is_unsigned;
 use super::func::*;
 use crate::ir::*;
+use bun_sort::SortByNumber;
 
 const MOST_TERMS: usize = 12;
 /// A turn of a loop has to wait for the one before.
@@ -97,7 +98,7 @@ pub(super) fn order_terms(f: &mut Func, c: &Cfg) -> bool {
             }
         }
         let time = |v: V| (f.rank[v] == f.rank[root]) as u32 * times[v as usize];
-        terms.sort_by_key(|&it| time(it));
+        terms.sort_by_number(|&it| time(it));
         let delay = if d.op == MUL { 3 } else { 1 };
         let in_order = terms[1..]
             .iter()

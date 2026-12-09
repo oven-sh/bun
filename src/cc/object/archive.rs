@@ -1,6 +1,7 @@
 use super::{Bytes, OrDamaged, Unreadable, Version, macho, up_to_zero};
 use crate::link::hash;
 use crate::target::{System, Target};
+use bun_sort::SortByNumber;
 use core::ops::Range;
 
 pub(super) const MAGIC: &[u8] = b"!<arch>\n";
@@ -133,7 +134,7 @@ impl Archive {
                 (it.hash, it.name.end) = (hash(plain), it.name.start + plain.len());
             }
         }
-        index.sort_by_key(|it| it.hash);
+        index.sort_by_number(|it| it.hash);
         Ok(Archive {
             path: path.to_vec(),
             bytes,

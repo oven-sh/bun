@@ -2,6 +2,7 @@
 use super::idioms::{Term, range_of_element};
 use super::*;
 use crate::features::DOTPROD;
+use bun_sort::SortByNumber;
 
 /// A step that changes the lanes in which a total is kept.
 enum Summand {
@@ -384,7 +385,7 @@ impl<'a, 'b> Stage<'a, 'b> {
     pub(super) fn total_at_once(&mut self, mut it: Total, goes_round: bool) -> Option<V> {
         self.choose_element(&mut it, self.lanes as i64, 16 / self.lanes);
         let (mut steps, neutral) = (self.steps_to(&it)?, self.neutral(&it).to_le_bytes());
-        steps.sort_by_key(|it| !matches!(it, Summand::Plus(_)));
+        steps.sort_by_number(|it| !matches!(it, Summand::Plus(_)));
         let mut sums = [None; 2];
         for (i, step) in steps.iter().enumerate() {
             sums[i % 2] = Some(match (sums[i % 2], step) {

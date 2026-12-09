@@ -13,6 +13,7 @@ use crate::types::*;
 use crate::unit::{MOST_BYTES_OF_TEXT, Tu};
 use crate::util::{UVec, lossy};
 use crate::{arm64, inline, stmt, tier, x64};
+use bun_sort::SortByNumber;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
@@ -864,7 +865,7 @@ impl Tu {
         l.register_frames_of_objects();
         let lists = [&l.ctors, &l.dtors, &l.callbacks_for_threads].map(|noted| {
             let mut noted = noted.clone();
-            noted.sort_by_key(|&(priority, _)| priority);
+            noted.sort_by_number(|&(priority, _)| priority);
             let functions = noted.into_iter().map(|(_, f)| f);
             functions.filter(|&f| l.defines(f)).collect::<Vec<_>>()
         });

@@ -1,5 +1,6 @@
 //! The large ones choose first, and the important ones drive others out. After Olesen, "Greedy Register Allocation in LLVM 3.0".
 use super::*;
+use bun_sort::SortByNumber;
 
 /// What a register saves a use that can do without, and what it costs to save and to restore one.
 const CHEAP: f32 = 0.5;
@@ -379,7 +380,7 @@ impl Allocator<'_> {
             short.push(([start, end], bound));
         }
         segments.extend(rest.into_iter().rev());
-        kept.sort_by_key(|it| it.at);
+        kept.sort_by_number(|it| it.at);
         let mut next = 0;
         kept.retain(|it| {
             next += short[next..].iter().take_while(|s| s.0[1] <= it.at).count();

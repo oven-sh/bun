@@ -3,6 +3,7 @@ use super::cfg::{Cfg, Lists};
 use super::func::*;
 use super::known::mask_of;
 use crate::ir::*;
+use bun_sort::SortByNumber;
 
 const MOST_PIECES: usize = 128;
 const MOST_BYTES_THAT_ARE_MERELY_COPIED: u32 = 64;
@@ -134,9 +135,9 @@ fn type_for(bytes: u32) -> u8 {
 
 /// `accesses` are loads and stores, and `cuts` where copies begin and end.
 fn pieces_of(f: &Func, size: u32, accesses: &mut [(u32, u8)], cuts: &mut Vec<u32>) -> Vec<Piece> {
-    accesses.sort_unstable();
+    accesses.sort_numbers();
     cuts.push(size);
-    cuts.sort_unstable();
+    cuts.sort_numbers();
     let (mut pieces, mut rest, mut at) = (Vec::new(), &accesses[..], 0);
     let end_of = |it: &(u32, u8)| it.0 + f.bytes_of(it.1);
     while at < size && pieces.len() <= MOST_PIECES {
@@ -360,7 +361,7 @@ pub(super) fn split_slots(f: &mut Func, c: &Cfg) -> bool {
     let mut order: Vec<u32> = (0..stays.len() as u32)
         .filter(|&it| !stays[it as usize])
         .collect();
-    order.sort_by_key(|&it| core::cmp::Reverse(users.at(it).len() - copies.at(it).len()));
+    order.sort_by_number(|&it| core::cmp::Reverse(users.at(it).len() - copies.at(it).len()));
     for slot in order {
         if users.at(slot).is_empty()
             || copies

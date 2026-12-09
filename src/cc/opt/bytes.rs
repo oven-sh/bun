@@ -6,6 +6,7 @@ use super::func::*;
 use super::known::{bits_of, mask_of};
 use super::neighbours::{Neighbour, Order};
 use crate::ir::*;
+use bun_sort::SortByNumber;
 
 const MOST_LEVELS: u32 = 24;
 const ZERO_BYTE: Byte = Byte::Number(0);
@@ -174,7 +175,7 @@ fn values_in(bytes: &[Byte]) -> Vec<V> {
             }
         })
         .collect();
-    all.sort_unstable();
+    all.sort_numbers();
     all.dedup();
     all
 }

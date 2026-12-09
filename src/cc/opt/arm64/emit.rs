@@ -12,6 +12,7 @@ use crate::opt::mir::*;
 use crate::opt::{Output, Prologue, World};
 use crate::target::System;
 use crate::tier::{Reference, Save};
+use bun_sort::SortByNumber;
 
 /// From the lowest address: arguments, slots, variables, what is saved, the record and the home of arguments.
 #[derive(Default)]
@@ -900,7 +901,7 @@ pub(in crate::opt) fn emit(
     let moves = (in_loops.flat_map(|&b| code.insts_of(b))).filter(|d| d.op == MOVE);
     let mut changing_slots: Vec<Loc> = moves.map(|d| code.operands_of(d)[0].r).collect();
     changing_slots.retain(|&it| it >= IN_SLOT);
-    changing_slots.sort_unstable();
+    changing_slots.sort_numbers();
     let mut e = Emitter {
         f,
         code,

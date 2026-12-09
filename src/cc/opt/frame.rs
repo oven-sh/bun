@@ -1,6 +1,7 @@
 //! Where the variables lie that have stayed in memory.
 use super::func::{Func, Home};
 use super::mir::{AT_FRAME, AT_SLOT, Address, Code};
+use bun_sort::SortByNumber;
 
 pub(super) struct Variables {
     offsets: Vec<u32>,
@@ -24,7 +25,7 @@ impl Variables {
             .iter()
             .for_each(|&it| is_used[it as usize] = true);
         let mut slots: Vec<usize> = (0..f.slots.len()).filter(|&it| is_used[it]).collect();
-        slots.sort_by_key(|&it| f.slots[it].size);
+        slots.sort_by_number(|&it| f.slots[it].size);
         let (mut offsets, mut sizes) = (vec![0; f.slots.len()], vec![0u64; f.scopes.len()]);
         for &slot in &slots {
             let it = f.slots[slot];

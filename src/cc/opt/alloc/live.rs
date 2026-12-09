@@ -2,6 +2,7 @@
 use super::*;
 use crate::ir::V128;
 use crate::opt::cfg::Lists;
+use bun_sort::SortByNumber;
 
 /// From where a result lives, or up to where an operand has to.
 fn bound(how: u8, inst: u32) -> u32 {
@@ -194,7 +195,7 @@ impl Allocator<'_> {
                 }
             }
         }
-        copies.sort_unstable();
+        copies.sort_numbers();
         let mut set_of: Vec<R> = (0..code.registers.len() as R).collect();
         let find = |set_of: &mut [R], mut r: R| {
             while set_of[r as usize] != r {
@@ -341,7 +342,7 @@ impl Allocator<'_> {
             self.sets[set as usize].range = [first[0], last[1]];
             those.clear();
             those.extend(by_set.at(set).iter().map(|&it| uses[it as usize]));
-            those.sort_by_key(|it| it.at);
+            those.sort_by_number(|it| it.at);
             let mut rest = &segments[..];
             those.retain(|it| {
                 rest = &rest[rest.iter().take_while(|s| s[1] <= it.at).count()..];

@@ -7,6 +7,7 @@ use crate::link::{
 };
 use crate::target::System;
 use crate::util::lossy;
+use bun_sort::SharedSort;
 
 /// It waits in `ASIDE` until all are known.
 struct Member {
@@ -191,7 +192,7 @@ impl Link {
         }
         let name = |i: usize| &names[members[i].set as usize][..];
         let mut order: Vec<usize> = (0..members.len()).collect();
-        order.sort_by_key(|&i| name(i));
+        order.shared_sort_by_key(|&i| name(i));
         let mut places = vec![0; members.len()];
         for set in order.chunk_by(|&a, &b| name(a) == name(b)) {
             let align = set.iter().fold(8, |most, &i| members[i].align.max(most));

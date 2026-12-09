@@ -7,6 +7,7 @@ use super::{AtWork, Input, Library, Name, Output, Tools, Wish, World, finish, im
 use crate::features::OPAQUE;
 use crate::ir::*;
 use crate::link::{G_FUNC, G_LOCAL, G_OPTIMIZED, G_POINTED_TO, Link};
+use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::OnceLock;
@@ -85,7 +86,7 @@ fn in_parallel<T: Send>(
         }
         all
     });
-    all.sort_unstable_by_key(|it| it.0);
+    all.sort_by_number(|it| it.0);
     all.into_iter().map(|it| it.1).collect()
 }
 
@@ -126,7 +127,7 @@ impl Func {
 fn order_of(edges: &[Vec<u32>], weights: &[u32]) -> Vec<usize> {
     let (mut state, mut finished) = (vec![0u8; edges.len()], Vec::new());
     let mut roots: Vec<usize> = (0..edges.len()).collect();
-    roots.sort_by_key(|&i| core::cmp::Reverse(weights[i]));
+    roots.sort_by_number(|&i| core::cmp::Reverse(weights[i]));
     for root in roots {
         let mut stack = vec![(root, 0)];
         while let Some((i, next)) = stack.last_mut() {
@@ -153,7 +154,7 @@ fn order_of(edges: &[Vec<u32>], weights: &[u32]) -> Vec<usize> {
                 urgency[to as usize].max(urgency[i] + weights[to as usize] as u64 + 1);
         }
     }
-    finished.sort_by_key(|&i| core::cmp::Reverse(urgency[i]));
+    finished.sort_by_number(|&i| core::cmp::Reverse(urgency[i]));
     finished
 }
 
@@ -168,7 +169,7 @@ pub(crate) fn compile_all(
     let (count, _at_work) = (inputs.len(), AtWork::on(Name::of(b"")));
     kept.traits.find_wrappers(inputs);
     let mut largest_first: Vec<usize> = (0..count).collect();
-    largest_first.sort_by_key(|&i| core::cmp::Reverse(inputs[i].header.node1));
+    largest_first.sort_by_number(|&i| core::cmp::Reverse(inputs[i].header.node1));
     let world = World {
         link,
         traits: &kept.traits,

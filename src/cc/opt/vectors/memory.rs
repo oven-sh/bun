@@ -1,5 +1,6 @@
 //! Whether accesses may take place in another order.
 use super::*;
+use bun_sort::SharedSort;
 
 const MOST_BYTES_IN_GROUP: i64 = 64;
 /// The size of a table about which nothing is known.
@@ -266,7 +267,7 @@ impl Plan<'_> {
             .filter(|it| is_apart(it.0))
             .map(|(it, i)| (key(it), it.size, i))
             .collect();
-        apart.sort_unstable();
+        apart.shared_sort_unstable();
         let mut rest = &apart[..];
         while let [((is_store, base, step, offset), ..), ..] = *rest {
             let fits = |it: &&((bool, V, i64, i64), i64, u32)| {

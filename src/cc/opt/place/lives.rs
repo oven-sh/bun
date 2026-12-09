@@ -1,5 +1,6 @@
 //! In which order the values of a block are computed.
 use super::*;
+use bun_sort::SortByNumber;
 use core::ops::Range;
 
 /// Of a value, in the block that is being worked on.
@@ -68,7 +69,7 @@ impl Selector<'_> {
     }
     pub(super) fn sort_by_effort(&self, values: &mut [V]) {
         if values.len() > 1 {
-            values.sort_by_cached_key(|&it| self.effort(it, 4));
+            values.sort_by_number(|&it| self.effort(it, 4));
         }
     }
     /// Of the register in which it lies.

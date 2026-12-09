@@ -5,8 +5,9 @@ use crate::expr::*;
 use crate::ir::*;
 use crate::target::Arch;
 use crate::types::*;
-use crate::util::{lossy, sort_indices};
+use crate::util::lossy;
 use crate::*;
+use bun_sort::SortByNumber;
 
 /// Whether the text counts on the frame of the baseline, or uses registers of which it has not told.
 fn takes_liberties(text: &[u8], tells_of_registers: bool, arch: Arch) -> bool {
@@ -144,9 +145,8 @@ impl Tu {
                 restricted.push((among & class, i, usage));
             }
         }
-        let mut order: Vec<usize> = (0..restricted.len()).collect();
-        sort_indices(&mut order, &|at| restricted[at].0.count_ones() as u64);
-        for (among, i, usage) in order.into_iter().map(|at| restricted[at]) {
+        restricted.sort_by_number(|it| it.0.count_ones());
+        for (among, i, usage) in restricted {
             let Some(register) = l.take(among, usage, false) else {
                 return Ok(false);
             };

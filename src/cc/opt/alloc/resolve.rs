@@ -2,6 +2,7 @@
 use super::*;
 use crate::ir::{F32, I64, MT_SIZE, V128};
 use crate::opt::cfg::Lists;
+use bun_sort::SortByNumber;
 
 #[derive(Copy, Clone)]
 struct Move {
@@ -38,7 +39,7 @@ impl Allocator<'_> {
             .filter(is_spilled)
             .map(|it| it.set)
             .collect();
-        sets.sort_unstable_by_key(|&it| (self.sets[it as usize].range[0], it));
+        sets.sort_by_number(|&it| (self.sets[it as usize].range[0], it));
         sets.dedup();
         let (mut bytes, mut in_use) = (0u32, [(); 4].map(|()| BinaryHeap::new()));
         let (mut halves, may_share) = (Vec::new(), self.code.calls_that_return_twice.is_empty());
@@ -82,7 +83,7 @@ impl Allocator<'_> {
                         .map(|&[start, end]| [start, end, loc]),
                 );
             }
-            all.sort_unstable();
+            all.sort_by_number(|&[start, end, loc]| (start, end, loc));
             let mut add = |when: u32, from: Loc, to: Loc| {
                 if from != to && to < REMADE {
                     moves.push(Move {
@@ -200,7 +201,7 @@ impl Allocator<'_> {
         }
         let stores = moves.iter().zip(0..).filter(|it| is_slot(it.0.to));
         events.extend(stores.map(|(it, i)| [it.when, number_of[it.set as usize], i, 0]));
-        events.sort_unstable();
+        events.sort_by_number(|&[a, b, c, d]| ([a, b], [c, d]));
         let block_of = |event: &[u32; 4]| self.block_of[event[0] as usize / 4];
         let pairs: Vec<_> = events
             .iter()
@@ -494,7 +495,7 @@ impl Allocator<'_> {
         self.moves_between_pieces(&mut moves);
         self.moves_for_fixed_registers(&placed, &mut moves);
         self.save_stores(&placed, &mut moves);
-        moves.sort_unstable_by_key(|it| (it.when, it.to));
+        moves.sort_by_number(|it| (it.when, it.to));
         moves.dedup_by_key(|it| (it.when, it.to));
         let (old, mut rest) = (core::mem::take(&mut self.code.insts), &moves[..]);
         let (mut out, mut now, mut spare) = (

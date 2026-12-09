@@ -3,6 +3,7 @@ use super::idioms::Term;
 use super::*;
 use crate::asm::MEANING;
 use crate::opt::neighbours::{Neighbour, Order};
+use bun_sort::{SharedSort, SortByNumber};
 
 /// The rank of what stands for all lanes of a bundle.
 pub(super) const STANDS_IN: u16 = u16::MAX;
@@ -729,7 +730,7 @@ impl<'a, 'b> Graph<'a, 'b> {
         if !(3..=8).contains(&count) || rows.iter().any(|it| it.len() != count) {
             return None;
         }
-        rows[0].sort_by_key(|it| (f.at(it.v).op == PHI, it.is_negative));
+        rows[0].sort_by_number(|it| (f.at(it.v).op == PHI, it.is_negative));
         for lane in 1..rows.len() {
             let (ahead, rest) = rows.split_at_mut(lane);
             let (ahead, own) = (&ahead[lane - 1], &mut rest[0]);
@@ -740,7 +741,7 @@ impl<'a, 'b> Graph<'a, 'b> {
             let mut pairs: Vec<[usize; 2]> = (0..count * count)
                 .map(|it| [it / count, it % count])
                 .collect();
-            pairs.sort_by_key(|&it| core::cmp::Reverse(likeness(it)));
+            pairs.sort_by_number(|&it| core::cmp::Reverse(likeness(it)));
             let mut chosen = vec![count; count];
             for [i, j] in pairs {
                 if chosen[i] == count && !chosen.contains(&j) {
@@ -962,7 +963,7 @@ impl<'a, 'b> Graph<'a, 'b> {
         let plain = loads.into_iter().filter(|&it| f.is_plain_access(it, LOAD));
         let mut all: Vec<(u8, Neighbour)> =
             plain.map(|it| (f.at(it).x, f.as_neighbour(it))).collect();
-        all.sort_unstable();
+        all.shared_sort_unstable();
         let follows = |a: &(u8, Neighbour), b: &(u8, Neighbour)| {
             (a.0, a.1.base, a.1.offset.wrapping_add(a.1.size as i64)) == (b.0, b.1.base, b.1.offset)
         };
@@ -988,9 +989,9 @@ impl<'a, 'b> Graph<'a, 'b> {
     /// Those that are alike stand together.
     fn sorted_by_shape(&self, mut all: Vec<V>) -> Vec<(u32, V)> {
         let f = &*self.f;
-        all.sort_by_key(|&it| self.survey.key(f, it));
+        all.sort_by_number(|&it| self.survey.key(f, it));
         let mut all: Vec<(u32, V)> = all.into_iter().map(|it| (f.shape_of(it, 2), it)).collect();
-        all.sort_by_key(|it| it.0);
+        all.sort_by_number(|it| it.0);
         all
     }
     /// Puts together the lanes in another way, from which the bundles can be picked.

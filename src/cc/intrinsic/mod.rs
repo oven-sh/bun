@@ -11,8 +11,9 @@ use crate::link::hash;
 use crate::stmt::Body;
 use crate::target::Arch;
 use crate::types::*;
-use crate::util::{lossy, sort_indices};
+use crate::util::lossy;
 use crate::*;
+use bun_sort::SortByNumber;
 
 const MOST_PARAMETERS: usize = MOST_OPERANDS_OF_INSN;
 const NAMES: &[u8] = b"abcdefg";
@@ -67,9 +68,8 @@ impl Index {
             }
             at += line.len() + 1;
         }
-        let mut order: Vec<usize> = (0..all.len()).collect();
-        sort_indices(&mut order, &|i| all[i][0] as u64);
-        Index(order.into_iter().map(|i| all[i]).collect())
+        all.sort_by_number(|it| it[0]);
+        Index(all)
     }
 
     /// Of the entries whose marks are all right, the one that has the most.

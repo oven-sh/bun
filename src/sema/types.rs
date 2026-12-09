@@ -9,7 +9,7 @@ use crate::local::{HashIndex, LOCAL, MaybeLocal};
 use crate::program::{FileId, Sym};
 use crate::session::{Arena, ArenaVec, Session};
 use crate::table::{ById, Frozen};
-use crate::util::memory::{AppendVec, OWN, Placeholder, Placeholders, Segmented};
+use crate::util::memory::{AppendVec, OWN, Placeholder, Placeholders, Segmented, out_of_bounds};
 use crate::util::{
     FxHashMap, FxHashSet, FxHasher, LocalVec, SharedSort, Window, Windowed, WindowedSlots, fx_hash,
     spread_in_window, spread_of,
@@ -146,7 +146,10 @@ impl<T, const N: usize, L: std::ops::Deref<Target = [T]>> std::ops::Deref for Sh
     #[inline]
     fn deref(&self) -> &[T] {
         match self {
-            ShortList::Inline(len, items) => &items[..usize::from(*len)],
+            ShortList::Inline(len, items) => match items.get(..usize::from(*len)) {
+                Some(items) => items,
+                None => out_of_bounds(),
+            },
             ShortList::Spilled(items) => {
                 cold_path();
                 items
@@ -1925,7 +1928,10 @@ impl<'s> MapperRecord<'s> {
     #[inline]
     fn pairs(&self) -> &[(TypeId, TypeId)] {
         match self {
-            MapperRecord::Inline(len, _, pairs) => &pairs[..usize::from(*len)],
+            MapperRecord::Inline(len, _, pairs) => match pairs.get(..usize::from(*len)) {
+                Some(pairs) => pairs,
+                None => out_of_bounds(),
+            },
             MapperRecord::Spilled(_, pairs) => {
                 cold_path();
                 pairs
@@ -5815,6 +5821,7 @@ struct KeyWriter<'p, 's> {
 struct WordWriter<'a>(&'a mut Vec<KeyItem>);
 
 impl Hasher for WordWriter<'_> {
+    #[inline(never)]
     fn write(&mut self, bytes: &[u8]) {
         self.0.push(KeyItem::Word(bytes.len() as u64));
         for chunk in bytes.chunks(8) {

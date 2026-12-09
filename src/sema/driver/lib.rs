@@ -5493,7 +5493,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             }
         }
     }
-    drop(checker);
+    checker.end();
     let is_any_type_checked = !type_checked.is_empty();
     let (to_check, only_emitted) = match is_any_type_checked {
         true => (type_checked, only_emitted),
@@ -5675,6 +5675,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         }
         deepest_stack.fetch_max(checker.deepest_stack(), Ordering::Relaxed);
         queries.fetch_add(checker.work as usize, Ordering::Relaxed);
+        checker.end();
         Outcome {
             checked,
             incomplete,
@@ -5844,7 +5845,12 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         let same_component = component.map_or(&[][..], |it| it.files);
         // Every file before `next` is final, and both lists are in program order.
         let rank = |file: FileId| program.files.rank_of_file(file);
-        if let Some(component) = component
+        // Except for JavaScript that a build doesn't check for errors: to compute the types of a large library twice is expensive.
+        let is_unchecked_js = |file: FileId| {
+            program.files.module(file).facts.is_js && !program.files.is_check_js(file)
+        };
+        if (file_work.is_none() || !is_unchecked_js(to_check[index]))
+            && let Some(component) = component
             && component.files.first() != Some(&component.first_importer)
         {
             let first = rank(component.first_importer);
@@ -6247,7 +6253,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         deepest_stack.fetch_max(checker.deepest_stack(), Ordering::Relaxed);
                         queries.fetch_add(checker.work as usize, Ordering::Relaxed);
                         checker.end_task_after_commits();
-                        drop(checker);
+                        checker.end();
                         drop(reading);
                         bun_sema::session::give_back_free_memory();
                     };
@@ -6697,7 +6703,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             checker.enter_cycles_again(&cycles);
             checker.commit_after_file(true);
             checker.end_task_after_commits();
-            drop(checker);
+            checker.end();
             drop(reading);
         });
         if bun_core::env_var::BUN_JSC_logAOTPhaseTimes.get() == Some(true) {
@@ -6857,6 +6863,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 let files = with_include_problems.iter();
                 let checked = files.map(|&it| (it, checker.check_included_files(it)));
                 unfinished.lock().extend(checked);
+                checker.end();
             });
             finish_files();
             per_file_lists.append(&mut found.lock());
@@ -6894,6 +6901,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 let mut checker = boxed_checker(None);
                 checker.begin_stack_budget();
                 after_file(&mut checker, file);
+                checker.end();
             }
         }
     }

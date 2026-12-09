@@ -382,9 +382,13 @@ impl SsaState {
 
     #[inline]
     fn count_read(&mut self, value: ValueId) {
-        if self.narrowed_from.is_empty() {
-            return;
+        if !self.narrowed_from.is_empty() {
+            self.count_read_of_narrowed_name(value);
         }
+    }
+
+    #[inline(never)]
+    fn count_read_of_narrowed_name(&mut self, value: ValueId) {
         if let Some(name) = self.narrowed_from.get_mut(&value) {
             name.read_count += 1;
         }

@@ -330,6 +330,13 @@ impl TimeoutObject {
         !matches!(self.phase.get(), Phase::Live(_))
     }
 
+    pub(super) fn is_armed_for(value: JSValue, ms: f64) -> bool {
+        value
+            .as_class_ref::<Self>()
+            .is_some_and(|timer| !timer.get_destroyed())
+            && idle_timeout(value) == Some(ms)
+    }
+
     pub(crate) fn to_primitive(&self) -> JsResult<u64> {
         if !self.id_was_read.replace(true) {
             let ids = &timer_all().ids;

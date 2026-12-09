@@ -27,7 +27,7 @@ use crate::lockfile_real::package::{
 };
 use crate::lockfile_real::{self as lockfile, Tree};
 use crate::network_task::ForTarballError;
-use crate::package_install::{self, PackageInstall};
+use crate::package_install::{self, OwnNodeModules, PackageInstall};
 use crate::package_manager::{self, Options, PackageManager};
 use crate::package_manager_real::progress_strings::ProgressStrings;
 use crate::package_manager_task as task;
@@ -215,7 +215,7 @@ pub(crate) struct CopiedFolder {
     folder: Path,
     node_modules: Vec<u8>,
     alias: bun_core::ZBox,
-    with_node_modules: bool,
+    own_node_modules: OwnNodeModules,
 }
 
 impl NodeModulesFolder {
@@ -511,7 +511,7 @@ pub(crate) fn copy_folders_again(copied_folders: &[CopiedFolder]) -> u32 {
                 &node_modules,
                 &copied.node_modules,
                 &copied.alias,
-                copied.with_node_modules,
+                copied.own_node_modules,
             ) {
                 package_install::InstallResult::Success => continue,
                 package_install::InstallResult::Failure(failure) => failure.err,
@@ -2132,7 +2132,7 @@ impl<'a> PackageInstaller<'a> {
                     let copies = package_install::copies_instead_of_linking();
                     self.refreshes_copy = false;
                     self.copied_from = None;
-                    let mut with_node_modules = true;
+                    let mut own_node_modules = OwnNodeModules::Copy;
                     if copies {
                         let dest = self.package_path(installer.destination_dir_subpath);
                         self.refreshes_copy = !self.skip_verify_installed_version_number
@@ -2144,19 +2144,25 @@ impl<'a> PackageInstaller<'a> {
                         // A `link:` package that links to this project has a copy of it. With that
                         // in it, the copy would grow with every install.
                         let project = self.names[0].slice(string_buf!());
-                        with_node_modules = project.is_empty()
-                            || !package_install::is_copy(&Path::from_parts(&[
+                        if !project.is_empty()
+                            && package_install::is_copy(&Path::from_parts(&[
                                 &folder,
                                 b"node_modules",
                                 project,
-                            ]));
+                            ]))
+                        {
+                            own_node_modules = OwnNodeModules::Skip;
+                        }
                         self.copied_from = Some(folder);
                     }
                     let result = installer.install_from_link(
                         skip_delete,
                         destination_dir,
                         // The ones of a workspace are installed later.
-                        with_node_modules && resolution.tag != resolution::Tag::Workspace,
+                        match resolution.tag {
+                            resolution::Tag::Workspace => OwnNodeModules::Skip,
+                            _ => own_node_modules,
+                        },
                         &self.manager().total_tasks,
                     );
                     if let Some(folder) = &self.copied_from
@@ -2170,7 +2176,7 @@ impl<'a> PackageInstaller<'a> {
                             folder: Path::from(folder),
                             node_modules: self.node_modules.path.clone(),
                             alias: bun_core::ZBox::from_bytes(alias.slice(string_buf!())),
-                            with_node_modules,
+                            own_node_modules,
                         };
                         self.summary.copied_folders.push(copied);
                     }
@@ -2236,7 +2242,7 @@ impl<'a> PackageInstaller<'a> {
                             installer.install_from_link(
                                 skip_delete,
                                 destination_dir,
-                                true,
+                                OwnNodeModules::Copy,
                                 &self.manager().total_tasks,
                             )
                         } else if installer.cache_dir_subpath.as_bytes() != b"." {
@@ -2253,7 +2259,7 @@ impl<'a> PackageInstaller<'a> {
                                 .install_from_link(
                                     false,
                                     destination_dir,
-                                    true,
+                                    OwnNodeModules::Copy,
                                     &self.manager().total_tasks,
                                 ),
                                 Err(err) => package_install::InstallResult::fail(

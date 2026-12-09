@@ -376,6 +376,13 @@ pub(crate) fn copies_instead_of_linking() -> bool {
     FILE_SYSTEM_WITHOUT_LINKS.get().is_some()
 }
 
+/// Whether a package that is copied instead of linked keeps its own `node_modules`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnNodeModules {
+    Copy,
+    Skip,
+}
+
 /// In the folder of a package that was copied instead of linked, once all of it was.
 const COPY_MARKER: &[u8] = b".bun-copy";
 
@@ -397,7 +404,7 @@ pub(crate) fn copy_instead_of_linking(
     dest: &Dir,
     #[cfg_attr(not(windows), expect(unused_variables))] dest_path: &[u8],
     dest_name: &ZStr,
-    with_node_modules: bool,
+    own_node_modules: OwnNodeModules,
 ) -> InstallResult {
     let contains_dest = || -> sys::Result<bool> {
         let mut src_buf = bun_paths::path_buffer_pool::get();
@@ -408,7 +415,7 @@ pub(crate) fn copy_instead_of_linking(
     };
     let mut skip_dirs: Vec<&OSPathSlice> = vec![bun_paths::os_path_literal!(".git")];
     // If it is copied too, a copy inside `src` would contain itself.
-    if !with_node_modules || contains_dest().unwrap_or(true) {
+    if own_node_modules == OwnNodeModules::Skip || contains_dest().unwrap_or(true) {
         skip_dirs.push(bun_paths::os_path_literal!("node_modules"));
     }
     COPIED_INSTEAD_OF_LINKING.store(true, Ordering::Relaxed);
@@ -1824,7 +1831,7 @@ impl<'a> PackageInstall<'a> {
         &mut self,
         skip_delete: bool,
         destination_dir: &Dir,
-        with_node_modules: bool,
+        own_node_modules: OwnNodeModules,
         total_tasks: &Cell<u32>,
     ) -> InstallResult {
         // If this fails, we don't care.
@@ -1832,11 +1839,15 @@ impl<'a> PackageInstall<'a> {
         if !skip_delete && self.destination_dir_subpath.as_bytes() != b"." {
             self.uninstall_before_install(destination_dir, total_tasks);
         }
-        self.link_into(destination_dir, with_node_modules)
+        self.link_into(destination_dir, own_node_modules)
     }
 
-    /// `with_node_modules` matters if the folder is copied, because it cannot be linked.
-    fn link_into(&mut self, destination_dir: &Dir, with_node_modules: bool) -> InstallResult {
+    /// `own_node_modules` matters if the folder is copied, because it cannot be linked.
+    fn link_into(
+        &mut self,
+        destination_dir: &Dir,
+        own_node_modules: OwnNodeModules,
+    ) -> InstallResult {
         let dest_path = self.destination_dir_subpath;
         // `None` when there is no directory component.
         let subdir = path::dirname(dest_path.as_bytes());
@@ -1891,7 +1902,7 @@ impl<'a> PackageInstall<'a> {
                 destination_dir,
                 &self.node_modules.path,
                 dest_path,
-                with_node_modules,
+                own_node_modules,
             );
         }
         // When we're linking on Windows, we want to avoid keeping the source directory handle open
@@ -2084,7 +2095,7 @@ impl<'a> PackageInstall<'a> {
                 destination_dir_subpath: &dest,
                 ..*self
             }
-            .link_into(destination_dir, true);
+            .link_into(destination_dir, OwnNodeModules::Copy);
         }
     }
 }

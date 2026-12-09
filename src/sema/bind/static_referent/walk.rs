@@ -13,7 +13,7 @@ use crate::check::aot::{ClassRef, FunctionRef};
 use crate::hir::*;
 use crate::import_sites::is_free_common_js;
 use crate::program::{FileId, Sym};
-use bun_sort_by_number::{SortByNumber, number_of_pair};
+use bun_sort::{SortByNumber, number_of_pair};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::hash::Hash;

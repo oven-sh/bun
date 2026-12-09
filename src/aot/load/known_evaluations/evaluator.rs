@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -317,7 +318,7 @@ impl<'a, 's> Evaluator<'a, 's> {
         let hir = self.hir;
         let methods = self.evaluating_methods.iter();
         let mut constructors: Vec<FnId> = methods.map(|it| it.0).collect();
-        constructors.sort_unstable_by_key(|it| it.0);
+        constructors.sort_by_number(|it| it.0);
         constructors.dedup();
         if constructors.is_empty() {
             return;

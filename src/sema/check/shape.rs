@@ -9,6 +9,7 @@ use crate::bind::{Decl, FnOwner, MemberOwner, Parent, SymbolId};
 use crate::table::Handle;
 use crate::util::{PositionSet, SharedSort, in_order_of_decimal_text};
 use bun_collections::index_sort;
+use bun_sort::SortByNumber;
 use smallvec::{SmallVec, smallvec};
 
 #[path = "unlisted_intersections.rs"]
@@ -3583,7 +3584,7 @@ impl<'p, 's> Checker<'p, 's> {
         if names.is_empty() {
             return None;
         }
-        names.sort_unstable_by_key(|it| (it.0, it.1));
+        names.sort_by_number(|it| (it.0, it.1));
         self.declared_names
             .push(DeclaredNames { symbol: sym, names });
         Some(self.declared_names.len() - 1)

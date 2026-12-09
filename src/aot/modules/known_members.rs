@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use core::cell::{Cell, RefCell, RefMut};
 use core::ops::Range;
 
@@ -544,7 +545,7 @@ impl<'a, 's> KnownObjects<'a, 's> {
                 }
             }
         }
-        members.sort_unstable_by_key(|member| member.name.0);
+        members.sort_by_number(|member| member.name.0);
         let runs = members.chunk_by(|a, b| a.name == b.name);
         runs.filter_map(|run| match run {
             [only] => Some(*only),

@@ -145,7 +145,9 @@ impl Histogram {
         let mut counts: Vec<_> = (self.counts())
             .map(|(index, n)| ((index + len - self.exported_index_offset) % len, n))
             .collect();
-        counts.sort_unstable();
+        // In order but for the offset.
+        let first = (counts.iter().position(|it| it.0 < counts[0].0)).unwrap_or(0);
+        counts.rotate_left(first);
         write_head(&mut out, ARRAY, counts.len() as u64 * 2);
         let mut previous = 0;
         for (index, n) in counts {

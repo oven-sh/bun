@@ -14,6 +14,7 @@ use bun_sema::atom::{Atom, known};
 use bun_sema::hir::MemberKey;
 use bun_sema::program::FileId;
 use bun_sema::util::{FxHashSet, SharedSort};
+use bun_sort::SortByNumber;
 
 const NO_FACADE: u32 = u32::MAX;
 
@@ -103,7 +104,7 @@ pub(in crate::modules) fn collect_seen_namespaces(
         let mocked = file_imports.mocked_modules.iter();
         seen.extend(mocked.filter_map(|&module| modules.find_commonjs_file(module)));
     }
-    seen.sort_unstable();
+    seen.sort_numbers();
     seen.dedup();
     seen
 }
@@ -123,7 +124,7 @@ fn collect_imported_files(scans: &Scans, modules: &ModuleSet) -> Vec<FileId> {
         let evaluated = requests.filter(|request| request.phase == ImportPhase::Evaluation);
         imported.extend(evaluated.filter_map(|it| modules.find_commonjs_file(it.target)));
     }
-    imported.sort_unstable();
+    imported.sort_numbers();
     imported.dedup();
     imported
 }
@@ -420,7 +421,7 @@ impl Facades {
         self.imported_names = imported.collect();
         let owners = self.imported_names.iter().map(|imported| imported.owner);
         self.places_by_owner = owners.zip(0..).collect();
-        self.places_by_owner.sort_unstable();
+        self.places_by_owner.sort_numbers();
     }
 
     fn add_imported_name(&mut self, exports: &CommonJsExports, place: u32) {
@@ -533,7 +534,7 @@ impl Facades {
         }
         debug_assert!(self.unnumbered_checks.is_sorted_by(|a, b| a.0 < b.0));
         self.copies_that_stay_empty = dropped_names.into_iter().filter_map(copy_of).collect();
-        self.copies_that_stay_empty.sort_unstable();
+        self.copies_that_stay_empty.sort_numbers();
         self.copies_that_stay_empty.dedup();
     }
 

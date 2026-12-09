@@ -1407,7 +1407,7 @@ impl<'a, 's> Walk<'a, 's> {
             };
             match names {
                 Some(mut names) => {
-                    names.sort_unstable();
+                    names.shared_sort();
                     names.dedup();
                     self.reach_exports_named(ModuleRef::Runtime(module), &names);
                     read_by_name.push(module);

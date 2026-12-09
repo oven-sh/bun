@@ -9,6 +9,7 @@
 //! read once per inode, each directory walked once per inode, and each certificate kept once per DER encoding. PEM
 //! framing and X.509 parsing stay in BoringSSL.
 
+use bun_sort::SharedSort;
 use core::ffi::{c_char, c_long, c_void};
 use core::ptr;
 
@@ -128,7 +129,7 @@ impl Loader {
         while let Ok(Some(entry)) = entries.next() {
             names.push(ZBox::from_bytes(entry.name.slice_u8()));
         }
-        names.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        names.shared_sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
 
         let mut path = bun_paths::Path::from(dir_path);
         for name in &names {

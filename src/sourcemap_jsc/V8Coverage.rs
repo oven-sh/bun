@@ -1,6 +1,7 @@
 //! `NODE_V8_COVERAGE`: the counts of `bun test --coverage` as V8's `FunctionCoverage[]`.
 //! https://chromedevtools.github.io/devtools-protocol/tot/Profiler/#type-FunctionCoverage
 
+use bun_sort::SharedSort;
 use core::cell::RefCell;
 use std::io::Write as _;
 
@@ -255,7 +256,7 @@ impl Script {
             };
             block.range.start < block.range.end
         });
-        listed.sort_by_key(|it| (it.range.start, core::cmp::Reverse(it.range.end)));
+        listed.shared_sort_by_key(|it| (it.range.start, core::cmp::Reverse(it.range.end)));
         listed
     }
 }
@@ -320,12 +321,12 @@ fn take_functions(
             })
             .collect()
     });
-    blocks.sort_unstable_by_key(outer_first);
+    blocks.shared_sort_unstable_by_key(outer_first);
 
     let mut of_jsc: Vec<CountedRange> = (generator.function_blocks.iter())
         .filter_map(CountedRange::from_jsc)
         .collect();
-    of_jsc.sort_unstable_by_key(outer_first);
+    of_jsc.shared_sort_unstable_by_key(outer_first);
     let mut functions = vec![Function {
         compiled: ByteRange {
             start: 0,
@@ -374,7 +375,7 @@ fn take_functions(
     }
 
     // The transpiler may print them in another order.
-    functions[1..].sort_by_key(|it| outer_first(&it.written));
+    functions[1..].shared_sort_by_key(|it| outer_first(&it.written));
     write_functions(script, &functions)
 }
 

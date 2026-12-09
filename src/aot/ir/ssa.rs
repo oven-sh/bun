@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests;
 
+use bun_sort::SortByNumber;
 use core::ops::ControlFlow;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -239,7 +240,7 @@ impl SsaState {
             let recorded = state.definition_blocks.items(&self.listed_blocks);
             let mut blocks: SmallVec<[BlockId; 16]> = SmallVec::from_slice(recorded);
             state.definition_blocks.clear();
-            blocks.sort_unstable_by_key(|block| self.states[block.index()].ended_at);
+            blocks.sort_by_number(|block| self.states[block.index()].ended_at);
             for block in blocks {
                 self.record_ordered_definition(variable, block);
             }
@@ -700,7 +701,7 @@ impl SsaState {
             predecessors.push(predecessor);
         }
         if !is_sorted {
-            predecessors.sort_unstable();
+            predecessors.sort_numbers();
             predecessors.dedup();
         }
         predecessors
@@ -972,7 +973,7 @@ impl FunctionBuilder {
                 (place, variable, parameter)
             })
             .collect();
-        made.sort_unstable_by_key(|entry| entry.0);
+        made.sort_by_number(|entry| entry.0);
         for (index, &(_, variable, parameter)) in made.iter().enumerate() {
             incomplete_variables.items_mut(&mut self.ssa.listed_variables)[index] = variable;
             parameters.items_mut(&mut self.listed_values)[index] = parameter;
@@ -981,7 +982,7 @@ impl FunctionBuilder {
 
     pub(super) fn order_late_parameters_as_declared(&mut self) {
         let mut headers = core::mem::take(&mut self.ssa.headers_with_late_parameters);
-        headers.sort_unstable();
+        headers.sort_numbers();
         headers.dedup();
         for block in headers {
             let state = &self.ssa.states[block.index()];
@@ -1002,7 +1003,7 @@ impl FunctionBuilder {
             if order.is_sorted() {
                 continue;
             }
-            order.sort_unstable();
+            order.sort_numbers();
             lay_in_order(parameters.items_mut(&mut self.listed_values), &order);
             for predecessor in self.ssa.unique_predecessors(block) {
                 let listed_values = &mut self.listed_values;

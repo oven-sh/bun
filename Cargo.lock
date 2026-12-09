@@ -180,7 +180,7 @@ dependencies = [
  "bun_sema_driver",
  "bun_sema_parser",
  "bun_sema_standalone",
- "bun_sort_by_number",
+ "bun_sort",
  "bun_sys",
  "bun_threading",
  "bun_trim",
@@ -199,7 +199,7 @@ dependencies = [
  "bun_core",
  "bun_removable_features",
  "bun_sema",
- "bun_sort_by_number",
+ "bun_sort",
  "smallvec",
 ]
 
@@ -229,6 +229,7 @@ dependencies = [
  "bun_deflate",
  "bun_errno",
  "bun_paths",
+ "bun_sort",
  "bun_sys",
  "bun_tar",
  "bun_threading",
@@ -250,6 +251,7 @@ dependencies = [
  "bun_paths",
  "bun_perf",
  "bun_ptr",
+ "bun_sort",
  "bun_sys",
  "bun_wyhash",
  "const_format",
@@ -305,6 +307,7 @@ dependencies = [
  "bun_highway",
  "bun_removable_features",
  "bun_sema_standalone",
+ "bun_sort",
  "thiserror",
 ]
 
@@ -315,6 +318,7 @@ dependencies = [
  "bun_core",
  "bun_exe_format",
  "bun_sema_standalone",
+ "bun_sort",
  "bun_zstd",
 ]
 
@@ -358,6 +362,7 @@ dependencies = [
  "bun_sema",
  "bun_sema_driver",
  "bun_sema_standalone",
+ "bun_sort",
  "bun_sourcemap",
  "bun_sys",
  "bun_threading",
@@ -437,6 +442,7 @@ dependencies = [
  "bun_alloc",
  "bun_core",
  "bun_ptr",
+ "bun_sort",
  "bun_wyhash",
  "hashbrown 0.15.5",
  "paste",
@@ -459,6 +465,7 @@ dependencies = [
  "bun_output_tags",
  "bun_pod",
  "bun_simdutf_sys",
+ "bun_sort",
  "bun_windows_sys",
  "bun_wyhash",
  "const_format",
@@ -537,6 +544,7 @@ dependencies = [
  "bun_css_derive",
  "bun_io",
  "bun_paths",
+ "bun_sort",
  "bun_wyhash",
  "strum",
  "thiserror",
@@ -661,6 +669,7 @@ dependencies = [
  "bun_core",
  "bun_sema_standalone",
  "bun_sha_hmac",
+ "bun_sort",
  "bun_sys",
  "bun_zstd",
  "libc",
@@ -777,6 +786,7 @@ dependencies = [
  "bun_io",
  "bun_ptr",
  "bun_removable_features",
+ "bun_sort",
  "bun_sys",
  "bun_threading",
  "bun_url",
@@ -922,6 +932,7 @@ dependencies = [
  "bun_semver",
  "bun_sha_hmac",
  "bun_simdutf_sys",
+ "bun_sort",
  "bun_spawn",
  "bun_sys",
  "bun_threading",
@@ -1034,6 +1045,7 @@ dependencies = [
  "bun_paths",
  "bun_ptr",
  "bun_react_compiler",
+ "bun_sort",
  "bun_sys",
  "bun_url",
  "bun_wyhash",
@@ -1081,6 +1093,7 @@ dependencies = [
  "bun_crash_handler",
  "bun_io",
  "bun_options_types",
+ "bun_sort",
  "bun_sourcemap",
  "bun_wyhash",
  "const_format",
@@ -1130,6 +1143,7 @@ dependencies = [
  "bun_s3_signing",
  "bun_sha_hmac",
  "bun_simdutf_sys",
+ "bun_sort",
  "bun_sourcemap",
  "bun_spawn",
  "bun_standalone_graph",
@@ -1170,6 +1184,7 @@ dependencies = [
  "bun_parsers",
  "bun_paths",
  "bun_sema",
+ "bun_sort",
  "bun_threading",
  "bun_wyhash",
  "bun_yarr",
@@ -1217,6 +1232,7 @@ dependencies = [
  "bun_sema_driver",
  "bun_sema_parser",
  "bun_semver",
+ "bun_sort",
  "bun_sys",
  "bun_threading",
  "bun_wyhash",
@@ -1232,6 +1248,7 @@ dependencies = [
  "bun_glob",
  "bun_lint",
  "bun_lint_oxlint",
+ "bun_sort",
  "rustc-hash",
  "smallvec",
 ]
@@ -1246,6 +1263,7 @@ dependencies = [
  "bun_sema",
  "bun_sema_driver",
  "bun_sema_parser",
+ "bun_sort",
  "bun_threading",
  "smallvec",
 ]
@@ -1257,6 +1275,7 @@ dependencies = [
  "bun_core",
  "bun_lint",
  "bun_lint_oxlint",
+ "bun_sort",
  "rustc-hash",
  "smallvec",
 ]
@@ -1303,6 +1322,7 @@ dependencies = [
  "bun_lint",
  "bun_lint_oxlint",
  "bun_semver",
+ "bun_sort",
  "bun_text_diff",
  "rustc-hash",
  "smallvec",
@@ -1335,6 +1355,7 @@ dependencies = [
  "bun_sema",
  "bun_sema_parser",
  "bun_sema_standalone",
+ "bun_sort",
  "rustc-hash",
 ]
 
@@ -1471,6 +1492,7 @@ dependencies = [
  "bun_core",
  "bun_errno",
  "bun_paths",
+ "bun_sort",
  "bun_spawn",
  "bun_sys",
  "bun_which",
@@ -1554,6 +1576,7 @@ dependencies = [
  "bun_collections",
  "bun_core",
  "bun_removable_features",
+ "bun_sort",
  "bun_threading",
  "enumset",
  "rustc-hash",
@@ -1604,6 +1627,7 @@ dependencies = [
  "bun_resolve_builtins",
  "bun_sema_standalone",
  "bun_semver",
+ "bun_sort",
  "bun_sys",
  "bun_threading",
  "bun_url",
@@ -1725,6 +1749,7 @@ dependencies = [
  "bun_sha_hmac",
  "bun_shell_parser",
  "bun_simdutf_sys",
+ "bun_sort",
  "bun_sourcemap",
  "bun_sourcemap_jsc",
  "bun_spawn",
@@ -1796,7 +1821,7 @@ dependencies = [
  "bun_core",
  "bun_paths",
  "bun_sema_standalone",
- "bun_sort_by_number",
+ "bun_sort",
  "bun_threading",
  "bun_wyhash",
  "bun_zstd",
@@ -1829,6 +1854,7 @@ dependencies = [
  "bun_sema",
  "bun_sema_parser",
  "bun_sema_standalone",
+ "bun_sort",
  "bun_sys",
  "bun_threading",
 ]
@@ -1924,7 +1950,7 @@ name = "bun_simdutf_sys"
 version = "0.0.0"
 
 [[package]]
-name = "bun_sort_by_number"
+name = "bun_sort"
 version = "0.0.0"
 
 [[package]]
@@ -1944,6 +1970,7 @@ dependencies = [
  "bun_paths",
  "bun_ptr",
  "bun_semver",
+ "bun_sort",
  "bun_sys",
  "bun_zstd",
  "smallvec",
@@ -1965,6 +1992,7 @@ dependencies = [
  "bun_options_types",
  "bun_paths",
  "bun_removable_features",
+ "bun_sort",
  "bun_sourcemap",
  "bun_wyhash",
 ]
@@ -2068,6 +2096,7 @@ dependencies = [
  "bun_perf",
  "bun_resolver",
  "bun_sema_standalone",
+ "bun_sort",
  "bun_sourcemap",
  "bun_sys",
  "bun_threading",
@@ -2092,6 +2121,7 @@ dependencies = [
  "bun_errno",
  "bun_opaque",
  "bun_paths",
+ "bun_sort",
  "bun_windows_sys",
  "bun_wyhash",
  "enum-map",
@@ -2173,6 +2203,7 @@ dependencies = [
  "bun_options_types",
  "bun_removable_features",
  "bun_sema_standalone",
+ "bun_sort",
  "bun_trim",
  "strum",
  "thiserror",
@@ -2261,6 +2292,7 @@ version = "0.0.0"
 dependencies = [
  "bun_alloc",
  "bun_highway",
+ "bun_sort",
  "thiserror",
 ]
 

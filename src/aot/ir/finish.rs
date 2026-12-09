@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests;
 
+use bun_sort::SortByNumber;
 use core::cell::Cell;
 use core::ops::Range;
 
@@ -73,7 +74,7 @@ impl FunctionBuilder {
             "an unsealed block has parameters without arguments"
         );
         let mut unread: Vec<(ValueId, BlockId)> = ssa.unread_names().collect();
-        unread.sort_unstable_by_key(|(narrowed, _)| narrowed.index());
+        unread.sort_by_number(|(narrowed, _)| narrowed.index());
         for (narrowed, block) in unread {
             let pending = &mut blocks[block.index()];
             if pending.first_value != narrowed.to_word() {

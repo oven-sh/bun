@@ -244,7 +244,9 @@ impl BundleOptions {
         );
         let order = &mut self.extension_order;
         for list in [&mut order.default.default, &mut order.node_modules.default] {
-            list.sort_by_key(|it| !matches!(&**it, b".js" | b".json"));
+            bun_sort::SortByNumber::sort_by_number(&mut **list, |it| {
+                !matches!(&**it, b".js" | b".json")
+            });
         }
     }
 

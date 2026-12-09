@@ -10,7 +10,7 @@ use bun_sema::hir::{
     PatKind, PropId, PropKey, PropKind, StmtId, StmtKind, UnOp, VarDeclId, VarKind, end_of_expr,
     start_of,
 };
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::cell::Cell;

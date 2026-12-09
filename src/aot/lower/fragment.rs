@@ -1,6 +1,7 @@
 #[cfg(test)]
 mod tests;
 
+use bun_sort::{NumberKey, SortByNumber};
 use core::hash::Hash;
 use core::mem::{replace, take};
 
@@ -56,6 +57,9 @@ pub struct NameOfHeir {
     pub heir: LayoutId,
     pub parent_is_parameter: bool,
     pub name: PropertyKeyId,
+}
+bun_sort::number_key! {
+    NameOfHeir: (LayoutId, bool, PropertyKeyId), |it| (it.heir, it.parent_is_parameter, it.name);
 }
 
 pub struct Fragment {
@@ -239,8 +243,8 @@ fn add_record<I: Id, R>(records: &mut Vec<(I, R)>, count_in_tables: &mut u32, re
     id
 }
 
-fn sort_and_dedup<T: Ord>(mut list: Vec<T>) -> Vec<T> {
-    list.sort_unstable();
+fn sort_and_dedup<T: NumberKey + PartialEq>(mut list: Vec<T>) -> Vec<T> {
+    list.sort_numbers();
     list.dedup();
     list
 }
@@ -886,19 +890,19 @@ impl FragmentBuilder {
         if !self.layouts_named_in_parts.is_empty() {
             self.layouts_named_in_file
                 .append(&mut self.layouts_named_in_parts);
-            self.layouts_named_in_file.sort_unstable();
+            self.layouts_named_in_file.sort_numbers();
             self.layouts_named_in_file.dedup();
         }
-        self.layouts_named_in_file.sort_unstable();
-        self.allocated_layouts.sort_unstable();
-        self.names_of_heirs.sort_unstable();
+        self.layouts_named_in_file.sort_numbers();
+        self.allocated_layouts.sort_numbers();
+        self.names_of_heirs.sort_numbers();
         self.names_of_heirs.dedup();
-        self.written_keys.sort_unstable();
+        self.written_keys.sort_numbers();
         for key in &self.read_keys {
             self.marks.keys_read[key.index() / 64] = 0;
         }
         self.read_keys.shrink_to_fit();
-        self.keys_laid_by_descriptors.sort_unstable();
+        self.keys_laid_by_descriptors.sort_numbers();
         self.keys_laid_by_descriptors.dedup();
 
         let tables = Box::new(UnitTables {

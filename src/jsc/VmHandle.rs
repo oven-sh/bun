@@ -515,7 +515,7 @@ impl VmHandle {
         let live = self.0.debug.live.lock();
         let mut sites: Vec<(&'static str, u32)> =
             live.at.values().map(|l| (l.file(), l.line())).collect();
-        sites.sort_unstable();
+        bun_sort::index_sort::sort_slice(&mut sites);
         let w = bun_core::output::error_writer();
         let _ = writeln!(
             w,

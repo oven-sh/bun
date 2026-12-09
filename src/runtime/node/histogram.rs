@@ -1,5 +1,6 @@
 //! The histogram classes of `node:perf_hooks`, which `createHistogram()` and `monitorEventLoopDelay()` return.
 
+use bun_sort::SharedSort;
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::BTreeMap;
@@ -642,7 +643,7 @@ impl Histogram {
             }
             sorted.push(percentile);
         }
-        sorted.sort_unstable_by(f64::total_cmp);
+        sorted.shared_sort_unstable_by(f64::total_cmp);
         let values: Vec<u64> = self.read(|histogram| {
             (sorted.iter())
                 .map(|percentile| histogram.value_at_percentile(*percentile))

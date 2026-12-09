@@ -1,5 +1,6 @@
 use bun_sema::bind::ScopeId;
 use bun_sema::util::SharedSort;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 use super::{Capture, CaptureInput, CaptureList, CapturePlan, CapturedBinding};
@@ -137,7 +138,7 @@ fn find_bindings_read_in_held_scopes(
         }
     }
     if !copied_beside_scope.is_empty() {
-        copied_beside_scope.sort_unstable();
+        copied_beside_scope.sort_numbers();
         copied_beside_scope.dedup();
         let mut copied_alone = Vec::new();
         for list in &plan.captures {
@@ -157,7 +158,7 @@ fn find_bindings_read_in_held_scopes(
         return None;
     }
     sibling_functions.extend_from_slice(&plan.fields);
-    sibling_functions.sort_unstable();
+    sibling_functions.sort_numbers();
     sibling_functions.dedup();
     Some(sibling_functions)
 }
@@ -229,7 +230,7 @@ fn plan_captures(problem: &CaptureProblem<'_>, fields_of_scopes: &[BindingRef]) 
             }
         }
     }
-    fields.sort_unstable();
+    fields.sort_numbers();
     fields.dedup();
     CapturePlan { captures, fields }
 }

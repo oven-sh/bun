@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use std::borrow::Cow;
 
 use bun_ast::Target;
@@ -168,7 +169,7 @@ impl RuntimeModules {
         let mut text = self.read_text_for_compiler(path)?.into_owned();
         let mut kept: Vec<(u32, u32)> = part.seen.iter().chain(&part.asked).copied().collect();
         kept.push((text.len() as u32, 0));
-        kept.sort_unstable();
+        kept.sort_numbers();
         let mut blank_from = 0;
         for (start, end) in kept {
             leave_blank(&mut text[blank_from..start as usize]);

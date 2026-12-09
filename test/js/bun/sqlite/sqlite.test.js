@@ -5326,6 +5326,23 @@ describe("a bind that fails keeps the values of a run of the same Statement", ()
       expect([...iterator]).toEqual([innerRow(2), innerRow(3)]);
     });
 
+    it("and an empty list after an accessor left an iterator on a row: the call throws", () => {
+      using db = open();
+      const q = db.query(NAMED);
+      let iterator;
+      const args = Object.defineProperty([], 0, {
+        get() {
+          iterator = q.iterate({ $p: "inner", $s: "inner" });
+          iterator.next();
+          return [];
+        },
+      });
+
+      // Statement#native takes the array of arguments as it is. The public methods pass a fresh array.
+      expect(() => q.native.all(args)).toThrow(misuse);
+      expect([...iterator]).toEqual([innerRow(2), innerRow(3)]);
+    });
+
     it("and runs the statement with all(): the call throws", () => {
       using db = open();
       const q = db.query(NAMED);

@@ -1340,7 +1340,10 @@ describe("binding without sqlite3_clear_bindings()", () => {
   });
 
   // SQLite binds, or refuses, only a statement that is not on a row.
-  test("a call whose values start another run of the statement throws", () => {
+  test.each([
+    ["with values", { a: "inner" }],
+    ["without values, on a statement that never had one", undefined],
+  ])("a call whose values start another run of the statement %s throws", (_, innerValues) => {
     const db = new DatabaseSync(":memory:");
     db.exec("CREATE TABLE t (n); INSERT INTO t VALUES (1), (2), (3)");
     const statement = db.prepare("SELECT n, $a AS a FROM t ORDER BY n");
@@ -1349,7 +1352,7 @@ describe("binding without sqlite3_clear_bindings()", () => {
       {},
       {
         ownKeys() {
-          inner = statement.iterate({ a: "inner" });
+          inner = innerValues ? statement.iterate(innerValues) : statement.iterate();
           inner.next();
           return [];
         },

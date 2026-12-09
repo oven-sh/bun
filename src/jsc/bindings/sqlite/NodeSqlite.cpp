@@ -2274,6 +2274,7 @@ bool JSStatementSync::bindValue(JSGlobalObject* globalObject, ThrowScope& scope,
 bool JSStatementSync::bindParams(JSGlobalObject* globalObject, ThrowScope& scope, CallFrame* callFrame)
 {
     auto& vm = getVM(globalObject);
+    sqliteBeforeBind(m_stmt.get());
 
     size_t anonStart = 0;
     size_t argc = callFrame->argumentCount();
@@ -2386,7 +2387,8 @@ bool JSStatementSync::bindParams(JSGlobalObject* globalObject, ThrowScope& scope
     // A parameter that this call gave no value is NULL, as in Statement::BindParams of
     // https://github.com/nodejs/node/blob/eb663fe6f4/src/node_sqlite.cc. Without `skippedUnbound`, every
     // parameter below `anonIdx` has a value: the positional ones in order, the named ones from the object.
-    if (!m_mayHaveBindings)
+    // An object can have run script that left the statement in a run. SQLite then refuses the first bind below.
+    if (!m_mayHaveBindings && !anonStart)
         return true;
     int first = skippedUnbound ? 1 : keysInOrder ? std::max(namedEnd, anonIdx)
                                                  : anonIdx;
@@ -3406,6 +3408,7 @@ JSStatementSync* JSNodeSqliteTagStore::prepare(JSGlobalObject* globalObject, Thr
     sqlite3_stmt* stmt = stmtObj->statement();
     stmtObj->reset();
     RETURN_IF_EXCEPTION(scope, nullptr);
+    sqliteBeforeBind(stmt);
     int paramCount = sqlite3_bind_parameter_count(stmt);
     int i = 0;
     for (; i < static_cast<int>(nParams) && i < paramCount; ++i) {

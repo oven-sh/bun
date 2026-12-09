@@ -962,6 +962,7 @@ struct SQLiteBinder {
             return false;
         }
 
+        sqliteBeforeBind(stmt);
         if (named)
             return bindNamed(named);
 
@@ -969,14 +970,19 @@ struct SQLiteBinder {
         unsigned required = sqlite3_bind_parameter_count(stmt);
         if (count != required) {
             // An empty list is not a mismatch: it gives no parameter a value.
-            if (count) {
-                // db.prepare() has always dropped a value that is not a list: `texts.map(db.prepare, db)` passes the index.
-                if (atPrepare && values == arguments.asCell())
-                    return true;
-                throwException(globalObject, scope, createError(globalObject, makeString("SQLite query expected "_s, required, " values, received "_s, count)));
+            if (!count) {
+                for (unsigned i = 1; i <= required; i++) {
+                    if (!bindNull(i))
+                        return false;
+                }
+                return true;
             }
+            // db.prepare() has always dropped a value that is not a list: `texts.map(db.prepare, db)` passes the index.
+            if (atPrepare && values == arguments.asCell())
+                return true;
+            throwException(globalObject, scope, createError(globalObject, makeString("SQLite query expected "_s, required, " values, received "_s, count)));
             bindNullFrom(1);
-            return !count;
+            return false;
         }
 
         unsigned i = 0;
@@ -1008,8 +1014,18 @@ private:
         return false;
     }
 
-    // A later call without values must not run with what an earlier call bound to a parameter that this call gave
-    // no value, or none after a value that failed. After the throw: a bind that works resets the connection's error.
+    // For a parameter that a call gives no value. SQLite refuses when script that the call ran left `stmt` in a
+    // run: the call must not go on and read the rows of that run.
+    bool bindNull(int i)
+    {
+        if (sqlite3_bind_null(stmt, i) == SQLITE_OK) [[likely]]
+            return true;
+        throwException(globalObject, scope, createSQLiteError(globalObject, db));
+        return false;
+    }
+
+    // After the throw of a call that fails: a later call without values must not run with what an earlier call
+    // bound to the parameters that this one did not reach. A bind that works resets the connection's error.
     NEVER_INLINE void bindNullFrom(int first)
     {
         if (!isStillAlive())
@@ -1086,10 +1102,8 @@ private:
 
             if (!value) {
                 if (!strict) {
-                    if (sqlite3_bind_null(stmt, i + 1) != SQLITE_OK) [[unlikely]] {
-                        throwException(globalObject, scope, createSQLiteError(globalObject, db));
+                    if (!bindNull(i + 1))
                         return false;
-                    }
                     continue;
                 }
                 throwException(globalObject, scope, createError(globalObject, makeString("Missing parameter \""_s, missingParameter(i), "\""_s)));

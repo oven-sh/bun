@@ -135,6 +135,8 @@ inline lazy_sqlite3_bind_text64_type lazy_sqlite3_bind_text64;
 inline lazy_sqlite3_changes_type lazy_sqlite3_changes;
 inline lazy_sqlite3_changes64_type lazy_sqlite3_changes64;
 inline lazy_sqlite3_close_v2_type lazy_sqlite3_close_v2;
+// Null unless the library is SQLite 3.54.0 or 3.54.1: sqliteBeforeBind() in SqliteUserFunction.h.
+inline int (*lazy_sqlite3_clear_bindings_of_3_54)(sqlite3_stmt*) = nullptr;
 inline lazy_sqlite3_busy_timeout_type lazy_sqlite3_busy_timeout;
 inline lazy_sqlite3_wal_checkpoint_v2_type lazy_sqlite3_wal_checkpoint_v2;
 inline lazy_sqlite3_file_control_type lazy_sqlite3_file_control;
@@ -414,6 +416,11 @@ inline int lazyLoadSQLiteUnlocked(WTF::String* errorMessage = nullptr)
     lazy_sqlite3_db_handle = (lazy_sqlite3_db_handle_type)dlsym(sqlite3_handle, "sqlite3_db_handle");
     lazy_sqlite3_load_extension = (lazy_sqlite3_load_extension_type)dlsym(sqlite3_handle, "sqlite3_load_extension");
     lazy_sqlite3_libversion = (lazy_sqlite3_libversion_type)dlsym(sqlite3_handle, "sqlite3_libversion");
+    auto libversionNumber = (int (*)())dlsym(sqlite3_handle, "sqlite3_libversion_number");
+    int versionNumber = libversionNumber ? libversionNumber() : 0;
+    lazy_sqlite3_clear_bindings_of_3_54 = versionNumber >= 3054000 && versionNumber < 3055000
+        ? (int (*)(sqlite3_stmt*))dlsym(sqlite3_handle, "sqlite3_clear_bindings")
+        : nullptr;
     lazy_sqlite3_serialize = (lazy_sqlite3_serialize_type)dlsym(sqlite3_handle, "sqlite3_serialize");
     lazy_sqlite3_deserialize = (lazy_sqlite3_deserialize_type)dlsym(sqlite3_handle, "sqlite3_deserialize");
     lazy_sqlite3_malloc64 = (lazy_sqlite3_malloc64_type)dlsym(sqlite3_handle, "sqlite3_malloc64");

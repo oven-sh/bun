@@ -240,7 +240,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             ExprKind::TaggedTemplate(site) => (site, 1),
             _ => return,
         };
-        let expressions = hir.ids(hir[site].args);
+        let expressions = hir.ids(hir.written_args(site));
         if expressions.len() + first_parameter != arguments.len() {
             debug_assert!(false, "each argument expression has one value");
             return;

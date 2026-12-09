@@ -3,34 +3,25 @@
 
 #include "AddEventListenerOptions.h"
 #include "AsyncContextFrame.h"
+#include "ErrorCode.h"
 #include "EventEmitter.h"
 #include "GeneratedTimer.h"
-#include "JSAbortSignal.h"
-#include "JSCommonJSModule.h"
-#include "NodeVM.h"
-#include <JavaScriptCore/CachedTypes.h>
-#include <JavaScriptCore/SourceCodeKey.h>
-#include <JavaScriptCore/UnlinkedProgramCodeBlock.h>
-#include "JSEventTarget.h"
-#include "JSEventTargetCustom.h"
-#include <JavaScriptCore/GenericArgumentsImplInlines.h>
-#include <JavaScriptCore/JSMapIterator.h>
-#include <JavaScriptCore/JSSetIterator.h>
-#include <JavaScriptCore/JSStringIterator.h>
-#include <JavaScriptCore/ScopedArguments.h>
 #include "InternalModuleRegistry.h"
 #include "JS2Native.h"
+#include "JSAbortSignal.h"
+#include "JSCommonJSModule.h"
 #include "JSEventEmitter.h"
 #include "JSEventListener.h"
-#include "ErrorCode.h"
-#include <JavaScriptCore/BigIntObject.h>
-#include <JavaScriptCore/BooleanConstructor.h>
+#include "JSEventTarget.h"
+#include "JSEventTargetCustom.h"
+#include "NodeVM.h"
 #include <JavaScriptCore/BuiltinNames.h>
+#include <JavaScriptCore/CachedTypes.h>
 #include <JavaScriptCore/ClonedArguments.h>
-#include <JavaScriptCore/CodeCache.h>
 #include <JavaScriptCore/DateInstance.h>
 #include <JavaScriptCore/DeferGCInlines.h>
 #include <JavaScriptCore/ErrorInstance.h>
+#include <JavaScriptCore/GenericArgumentsImplInlines.h>
 #include <JavaScriptCore/GetterSetter.h>
 #include <JavaScriptCore/IndirectEvalExecutable.h>
 #include <JavaScriptCore/InternalFieldTuple.h>
@@ -48,7 +39,10 @@
 #include <JavaScriptCore/JSGlobalObjectInlines.h>
 #include <JavaScriptCore/JSLexicalEnvironmentInlines.h>
 #include <JavaScriptCore/JSMapInlines.h>
+#include <JavaScriptCore/JSMapIterator.h>
 #include <JavaScriptCore/JSSetInlines.h>
+#include <JavaScriptCore/JSSetIterator.h>
+#include <JavaScriptCore/JSStringIterator.h>
 #include <JavaScriptCore/JSTypedArrays.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
 #include <JavaScriptCore/JSWeakObjectRef.h>
@@ -58,8 +52,11 @@
 #include <JavaScriptCore/ProgramExecutable.h>
 #include <JavaScriptCore/ProxyObject.h>
 #include <JavaScriptCore/RegExpObject.h>
+#include <JavaScriptCore/ScopedArguments.h>
+#include <JavaScriptCore/SourceCodeKey.h>
 #include <JavaScriptCore/StrictEvalActivation.h>
 #include <JavaScriptCore/SymbolTableInlines.h>
+#include <JavaScriptCore/UnlinkedProgramCodeBlock.h>
 #include <JavaScriptCore/WeakMapImplInlines.h>
 #include <JavaScriptCore/YarrFlags.h>
 
@@ -239,7 +236,7 @@ private:
                     return cell;
                 break;
             }
-            if (cell->isObject() && !m_isHidden.get(payload).trustsCallers && (!cell->inherits<JSScope>() || cell == globalObject) && (allow == Allow::FieldInitializer || !isFieldInitializer(cell)))
+            if (cell->isObject() && !m_isHidden.get(payload) && (!cell->inherits<JSScope>() || cell == globalObject) && (allow == Allow::FieldInitializer || !isFieldInitializer(cell)))
                 return cell;
             break;
         }
@@ -349,13 +346,16 @@ private:
         if (!parent)
             return {};
         isHidden |= m_isHidden.contains(m_lastIndex);
+        auto noted = [&](Identifier&& key) {
+            description = key.string();
+            isHidden |= key.isPrivateName();
+            return WTF::move(key);
+        };
         switch (edge) {
         case Edge::Property:
         case Edge::Getter:
         case Edge::Setter: {
-            Identifier key = readPropertyKey();
-            description = key.string();
-            isHidden |= key.isPrivateName();
+            Identifier key = noted(readPropertyKey());
             unsigned attributes = 0;
             JSValue value = hasFailed() ? JSValue() : ownProperty(parent, key, attributes);
             if (!value || (attributes & PropertyAttribute::CustomAccessorOrValue) || !!(attributes & PropertyAttribute::Accessor) == (edge == Edge::Property))
@@ -367,18 +367,14 @@ private:
         }
         case Edge::CustomGetter:
         case Edge::CustomSetter: {
-            Identifier key = readPropertyKey();
-            description = key.string();
-            isHidden |= key.isPrivateName();
+            Identifier key = noted(readPropertyKey());
             PropertyDescriptor descriptor;
             if (hasFailed() || !parent->getOwnPropertyDescriptor(globalObject, key, descriptor) || hasFailed() || !descriptor.isAccessorDescriptor())
                 return {};
             return edge == Edge::CustomGetter ? descriptor.getter() : descriptor.setter();
         }
         case Edge::Variable: {
-            Identifier key = readKey();
-            description = key.string();
-            isHidden |= key.isPrivateName();
+            Identifier key = noted(readKey());
             if (auto* environment = dynamicDowncast<JSLexicalEnvironment>(parent))
                 return variable(environment, key);
             auto* segmented = dynamicDowncast<JSSegmentedVariableObject>(parent);
@@ -443,7 +439,7 @@ private:
         JSValue value = follow(edge, description, isHidden);
         if (!hasFailed() && value && value.isCell() && value.asCell()->type() == type) {
             if (isHidden)
-                m_isHidden.add(m_cells.size(), Hidden { trustsItsCallers(edge, value.asCell()) });
+                m_isHidden.add(m_cells.size(), trustsItsCallers(edge, value.asCell()));
             return value.asCell();
         }
         return fail(makeString("it uses a built-in value that this process does not have ("_s, description.isNull() ? "anonymous"_s : description, "). Are the options the same as when it was built?"_s));
@@ -624,16 +620,15 @@ private:
         ConcurrentJSLocker locker(table->m_lock);
         for (auto it = table->begin(locker), end = table->end(locker); it != end; ++it) {
             JSValue value = environment->variableAt(it->value.scopeOffset()).get();
-            bool isPrivate = value && value.isSymbol() && asSymbol(value)->uid().isPrivate();
             bool isBrand = it->key == vm.propertyNames->builtinNames().privateBrandPrivateName().impl();
-            if (isPrivate ? !isBrand && !table->hasPrivateName(it->key) : isBrand && value)
+            if (isPrivateSymbol(value) ? !isBrand && !table->hasPrivateName(it->key) : isBrand && value)
                 return false;
         }
         if (!table->hasPrivateNames())
             return true;
         for (auto& [key, entry] : table->privateNames()) {
             JSValue value = environment->variableAt(table->get(locker, key.get()).scopeOffset()).get();
-            if (!value || (entry.isField() ? !value.isSymbol() || !asSymbol(value)->uid().isPrivate() : !value.isObject()))
+            if (entry.isField() ? !isPrivateSymbol(value) : !value || !value.isObject())
                 return false;
         }
         return true;
@@ -651,7 +646,7 @@ private:
         }
         for (auto [environment, offset] : m_aliasedSlots) {
             JSValue value = environment->variableAt(ScopeOffset(offset)).get();
-            if (!value || (value.isSymbol() && asSymbol(value)->uid().isPrivate()))
+            if (!value || isPrivateSymbol(value))
                 return void(fail());
         }
     }
@@ -1152,7 +1147,7 @@ private:
     {
         JSValue old = variable(environment, key);
         bool result;
-        if (key.isSymbol() || key.string().startsWith('#') || (old && old.isSymbol() && asSymbol(old)->uid().isPrivate()) || !symbolTablePutInvalidateWatchpointSet(environment, globalObject, key, value, false, true, result))
+        if (key.isSymbol() || key.string().startsWith('#') || isPrivateSymbol(old) || !symbolTablePutInvalidateWatchpointSet(environment, globalObject, key, value, false, true, result))
             fail();
     }
 
@@ -1162,7 +1157,7 @@ private:
         unsigned attributes = readAttributes();
         bool isLexical = object == globalObject->globalLexicalEnvironment();
         JSValue value = readValue(isLexical ? Allow::WhatScopesHold : Allow::Nothing);
-        if (hasFailed() || key.isSymbol() || (value && value.isSymbol() && asSymbol(value)->uid().isPrivate()) || (!isLexical && object != globalObject))
+        if (hasFailed() || key.isSymbol() || isPrivateSymbol(value) || (!isLexical && object != globalObject))
             return void(fail());
         auto* environment = uncheckedDowncast<JSSegmentedVariableObject>(object);
         if (environment->symbolTable()->contains(key.impl()))
@@ -1496,9 +1491,9 @@ private:
                 if (flags & reifiedNameFlag)
                     rareData->setHasReifiedName();
                 // Whoever finds these unset takes the values from the text and not from the properties.
-                if (flags & (modifiedLengthFlag))
+                if (flags & modifiedLengthFlag)
                     rareData->setHasModifiedLengthForBoundOrNonHostFunction();
-                if (flags & (modifiedNameFlag))
+                if (flags & modifiedNameFlag)
                     rareData->setHasModifiedNameForBoundOrNonHostFunction();
             });
         }
@@ -1524,10 +1519,8 @@ private:
     MarkedArgumentBuffer m_keptAlive;
     HashMap<JSCell*, Code> m_code;
     HashMap<FunctionExecutable*, Executable> m_executables;
-    struct Hidden {
-        bool trustsCallers { false };
-    };
-    HashMap<unsigned, Hidden, DefaultHash<unsigned>, WTF::UnsignedWithZeroKeyHashTraits<unsigned>> m_isHidden;
+    // And whether it trusts its callers.
+    HashMap<unsigned, bool, DefaultHash<unsigned>, WTF::UnsignedWithZeroKeyHashTraits<unsigned>> m_isHidden;
     unsigned m_lastIndex { 0 };
     HashSet<JSScope*> m_lockedScopes;
     HashSet<JSCell*> m_revocableProxies;

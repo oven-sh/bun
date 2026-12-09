@@ -4,7 +4,7 @@
 #include "BunProcess.h"
 #include "EventEmitter.h"
 #include "InternalModuleRegistry.h"
-#include <JavaScriptCore/CachedTypes.h>
+#include "InternalModuleRegistryConstants.h"
 #include "JSAbortSignal.h"
 #include "JSEventListener.h"
 #include "JSEventTarget.h"
@@ -12,15 +12,15 @@
 #include "JSPerformanceEntry.h"
 #include "JSPerformanceObserver.h"
 #include "MessagePort.h"
-#include "PerformanceMeasure.h"
-#include "SerializedScriptValue.h"
-#include "InternalModuleRegistryConstants.h"
 #include "NodeVM.h"
+#include "PerformanceMeasure.h"
 #include "RemovableFeatures.h"
+#include "SerializedScriptValue.h"
 #include <JavaScriptCore/ArrayIteratorPrototype.h>
 #include <JavaScriptCore/AsyncFunctionPrototype.h>
 #include <JavaScriptCore/AsyncGeneratorFunctionPrototype.h>
 #include <JavaScriptCore/BuiltinNames.h>
+#include <JavaScriptCore/CachedTypes.h>
 #include <JavaScriptCore/CodeCache.h>
 #include <JavaScriptCore/GeneratorFunctionPrototype.h>
 #include <JavaScriptCore/GetterSetter.h>
@@ -29,7 +29,6 @@
 #include <JavaScriptCore/JSBoundFunctionInlines.h>
 #include <JavaScriptCore/JSFinalizationRegistry.h>
 #include <JavaScriptCore/JSGlobalLexicalEnvironment.h>
-#include <JavaScriptCore/JSGlobalProxy.h>
 #include <JavaScriptCore/JSIteratorHelperPrototype.h>
 #include <JavaScriptCore/JSLexicalEnvironment.h>
 #include <JavaScriptCore/JSMapInlines.h>
@@ -325,13 +324,18 @@ static void checkPromisesOfBuiltinCode(Zig::GlobalObject* globalObject)
     replace(LinkTimeConstant::rejectPromiseWithFirstResolvingFunctionCallCheck, settleIfPending<[](JSGlobalObject* g, JSPromise* promise, JSValue value) { promise->reject(g->vm(), value); }>);
 }
 
-JSValue nativesExport(Zig::GlobalObject* globalObject, ASCIILiteral name)
+static JSValue exportOf(Zig::GlobalObject* globalObject, InternalModuleRegistry::Field id, ASCIILiteral name)
 {
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue module = DeclaredModuleLoad::requireForCommandLine(globalObject, InternalModuleRegistry::InternalV8SnapshotNatives);
+    JSValue module = DeclaredModuleLoad::requireForCommandLine(globalObject, id);
     RETURN_IF_EXCEPTION(scope, {});
     RELEASE_AND_RETURN(scope, module.get(globalObject, Identifier::fromString(vm, name)));
+}
+
+JSValue nativesExport(Zig::GlobalObject* globalObject, ASCIILiteral name)
+{
+    return exportOf(globalObject, InternalModuleRegistry::InternalV8SnapshotNatives, name);
 }
 
 static std::array<UniquedStringImpl*, 3> arrowVariableNames(VM& vm)
@@ -428,8 +432,6 @@ NEVER_INLINE UnlinkedFunctionExecutable* decodeModule(VM& vm, uint32_t id, const
         return nullptr;
     return decodeBuiltinFunction(vm, NodeVM::createOwnedCachedBytecode(bytes), *source.provider(), bun_internal_modules_header.sourceStamp);
 }
-
-static bool isPrivateSymbol(JSValue value) { return value && value.isSymbol() && asSymbol(value)->uid().isPrivate(); }
 
 struct Variable {
     JSLexicalEnvironment* scope { nullptr };
@@ -544,15 +546,10 @@ ASCIILiteral findBrokenAssumption(VM& vm, FunctionExecutable* executable, uint8_
 
 static JSValue callExport(Zig::GlobalObject* globalObject, ASCIILiteral name)
 {
-    VM& vm = globalObject->vm();
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue module = DeclaredModuleLoad::requireForCommandLine(globalObject, InternalModuleRegistry::InternalV8StartupSnapshot);
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    JSValue function = exportOf(globalObject, InternalModuleRegistry::InternalV8StartupSnapshot, name);
     RETURN_IF_EXCEPTION(scope, {});
-    JSValue function = module.get(globalObject, Identifier::fromString(vm, name));
-    RETURN_IF_EXCEPTION(scope, {});
-    JSValue result = JSC::call(globalObject, function, ArgList(), "not a function"_s);
-    RETURN_IF_EXCEPTION(scope, {});
-    return result;
+    RELEASE_AND_RETURN(scope, JSC::call(globalObject, function, ArgList(), "not a function"_s));
 }
 
 extern "C" void Bun__StartupSnapshot__willBuild() { g_isBuilding = true; }

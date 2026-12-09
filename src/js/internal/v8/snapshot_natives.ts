@@ -34,6 +34,7 @@ const timerRepeats = $bindgen("Timer.bind.ts", "timerRepeats");
 const timerWasCleared = $bindgen("Timer.bind.ts", "timerWasCleared");
 const createUnbufferedMeasure = $newCppFunction("StartupSnapshot.cpp", "jsFunctionCreateUnbufferedMeasure", 4);
 let observe: Function;
+const eventFields = ["type", "bubbles", "cancelable", "composed", "defaultPrevented"];
 const moduleFields = ["id", "filename", "path", "paths", "loaded", "children", "parent", "_compile"];
 const detailOf = (bytes: string) => require("node:v8").deserialize(Buffer.from(bytes, "latin1"));
 
@@ -135,17 +136,8 @@ function prepare() {
       if (decode.$call(decoder, mark) === (mark && options[2] ? "\ufeff" : "")) return ["TextDecoder", options];
     },
     EventTarget: () => ["EventTarget", []],
-    Event: simple("Event", Event.prototype, "type", "bubbles", "cancelable", "composed", "defaultPrevented"),
-    CustomEvent: simple(
-      "Event",
-      CustomEvent.prototype,
-      "type",
-      "bubbles",
-      "cancelable",
-      "composed",
-      "defaultPrevented",
-      "detail",
-    ),
+    Event: simple("Event", Event.prototype, ...eventFields),
+    CustomEvent: simple("Event", CustomEvent.prototype, ...eventFields, "detail"),
     DOMException: simple("DOMException", DOMException.prototype, "message", "name"),
     AbortController(controller) {
       const { 0: signal } = readController(controller);

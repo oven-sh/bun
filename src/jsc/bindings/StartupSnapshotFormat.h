@@ -200,8 +200,10 @@ bool canReplaceInBuiltinModule(JSValue old, JSValue);
 // Then all of its variables are left alone.
 bool readsInternalFieldsOfVariables(JSCell* function);
 
-// An export of src/js/internal/v8/snapshot_natives.ts
+// Of src/js/internal/v8/snapshot_natives.ts
 JSValue nativesExport(Zig::GlobalObject*, ASCIILiteral name);
+
+inline bool isPrivateSymbol(JSValue value) { return value && value.isSymbol() && asSymbol(value)->uid().isPrivate(); }
 
 // A program, or a function in the text of one. `executable` and `codeBlock` are the owner's to keep alive.
 struct Code {

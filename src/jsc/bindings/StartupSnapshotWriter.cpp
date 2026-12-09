@@ -3,64 +3,58 @@
 
 #include "AsyncContextFrame.h"
 #include "BunProcess.h"
+#include "EventEmitter.h"
 #include "GeneratedDnsInternals.h"
 #include "GeneratedTimer.h"
+#include "InternalModuleRegistry.h"
 #include "JSAbortSignal.h"
 #include "JSCommonJSModule.h"
-#include "NodeVM.h"
-#include <JavaScriptCore/CachedBytecode.h>
-#include <wtf/text/StringToIntegerConversion.h>
 #include "JSEventTarget.h"
-#include "JSPerformanceEntry.h"
-#include "Performance.h"
-#include "PerformanceEntry.h"
-#include <JavaScriptCore/HeapAnalyzer.h>
-#include <JavaScriptCore/HeapProfiler.h>
 #include "JSMIMEParams.h"
+#include "JSPerformanceEntry.h"
 #include "JSPerformanceObserver.h"
 #include "JSPerformanceObserverCallback.h"
 #include "JSURLSearchParams.h"
+#include "NodeVM.h"
+#include "Performance.h"
+#include "PerformanceEntry.h"
 #include "PerformanceObserver.h"
 #include "RemovableFeatures.h"
 #include "StrongRootBlock.h"
 #include <JavaScriptCore/AbstractSlotVisitorInlines.h>
-#include <JavaScriptCore/JSMapIterator.h>
-#include <JavaScriptCore/JSSetIterator.h>
-#include <JavaScriptCore/JSStringIterator.h>
-#include "EventEmitter.h"
-#include "InternalModuleRegistry.h"
-#include "headers-handwritten.h"
 #include <JavaScriptCore/BigIntObject.h>
 #include <JavaScriptCore/BooleanObject.h>
 #include <JavaScriptCore/BrandedStructure.h>
 #include <JavaScriptCore/BuiltinNames.h>
+#include <JavaScriptCore/CachedBytecode.h>
 #include <JavaScriptCore/ClonedArguments.h>
 #include <JavaScriptCore/DateInstance.h>
 #include <JavaScriptCore/DeferGCInlines.h>
 #include <JavaScriptCore/DirectArguments.h>
-#include <JavaScriptCore/ErrorConstructor.h>
 #include <JavaScriptCore/ErrorInstance.h>
-#include <JavaScriptCore/FrameTracers.h>
 #include <JavaScriptCore/EvalExecutable.h>
+#include <JavaScriptCore/FrameTracers.h>
 #include <JavaScriptCore/GetterSetter.h>
+#include <JavaScriptCore/HeapAnalyzer.h>
 #include <JavaScriptCore/HeapIterationScope.h>
+#include <JavaScriptCore/HeapProfiler.h>
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/JSArrayIterator.h>
-#include <JavaScriptCore/JSAsyncFunction.h>
 #include <JavaScriptCore/JSAsyncGenerator.h>
-#include <JavaScriptCore/JSAsyncGeneratorFunction.h>
 #include <JavaScriptCore/JSBoundFunction.h>
 #include <JavaScriptCore/JSCustomGetterFunction.h>
 #include <JavaScriptCore/JSCustomSetterFunction.h>
 #include <JavaScriptCore/JSFinalizationRegistry.h>
 #include <JavaScriptCore/JSFunctionWithFields.h>
 #include <JavaScriptCore/JSGenerator.h>
-#include <JavaScriptCore/JSGeneratorFunction.h>
 #include <JavaScriptCore/JSGlobalLexicalEnvironment.h>
 #include <JavaScriptCore/JSLexicalEnvironment.h>
 #include <JavaScriptCore/JSMap.h>
+#include <JavaScriptCore/JSMapIterator.h>
 #include <JavaScriptCore/JSPromiseReaction.h>
 #include <JavaScriptCore/JSSet.h>
+#include <JavaScriptCore/JSSetIterator.h>
+#include <JavaScriptCore/JSStringIterator.h>
 #include <JavaScriptCore/JSWeakMap.h>
 #include <JavaScriptCore/JSWeakObjectRef.h>
 #include <JavaScriptCore/JSWeakSet.h>
@@ -80,6 +74,7 @@
 #include <JavaScriptCore/SymbolObject.h>
 #include <JavaScriptCore/SymbolTableInlines.h>
 #include <JavaScriptCore/WeakMapImplInlines.h>
+#include <wtf/text/StringToIntegerConversion.h>
 
 extern "C" uint64_t highway_xxhash3_64(const uint8_t*, size_t, uint64_t);
 
@@ -93,7 +88,6 @@ struct Slot {
     RefPtr<UniquedStringImpl> key;
     JSValue value;
     unsigned attributes { 0 };
-    friend bool operator==(const Slot&, const Slot&) = default;
 };
 
 struct Element {
@@ -242,20 +236,25 @@ static void captureElements(Zig::GlobalObject* globalObject, JSObject* object, S
     }
 }
 
-template<typename Environment> static void captureVariables(Environment* environment, State& state)
+// The offset, the name and the attributes of each.
+static Vector<std::tuple<unsigned, UniquedStringImpl*, unsigned>> variablesOf(SymbolTable* table)
 {
-    Vector<std::pair<unsigned, Slot>> found;
-    auto* table = environment->symbolTable();
+    Vector<std::tuple<unsigned, UniquedStringImpl*, unsigned>> variables;
     {
         ConcurrentJSLocker locker(table->m_lock);
         for (auto it = table->begin(locker), end = table->end(locker); it != end; ++it) {
             if (it->value.varOffset().isScope())
-                found.append({ it->value.scopeOffset().offset(), { it->key, environment->variableAt(it->value.scopeOffset()).get(), it->value.getAttributes() } });
+                variables.append({ it->value.scopeOffset().offset(), it->key.get(), it->value.getAttributes() });
         }
     }
-    std::ranges::sort(found, {}, [](auto& it) { return it.first; });
-    for (auto& it : found)
-        state.variables.append(WTF::move(it.second));
+    std::ranges::sort(variables);
+    return variables;
+}
+
+template<typename Environment> static void captureVariables(Environment* environment, State& state)
+{
+    for (auto [offset, key, attributes] : variablesOf(environment->symbolTable()))
+        state.variables.append({ key, environment->variableAt(ScopeOffset(offset)).get(), attributes });
 }
 
 // Of `process` or `console`. What it takes to make one depends on what the descriptor is.
@@ -1694,8 +1693,7 @@ private:
             inner.append(static_cast<WebCore::JSPerformanceObserverCallback&>(observer->wrapped().callback()).function());
             inner.append(jsNumber(observer->wrapped().typeFilter().toRaw()));
             inner.append(jsBoolean(observer->wrapped().isTypeObserver()));
-        }
-        if (auto* signal = dynamicDowncast<WebCore::JSAbortSignal>(cell)) {
+        } else if (auto* signal = dynamicDowncast<WebCore::JSAbortSignal>(cell)) {
             inner.append(jsBoolean(signal->wrapped().isDependent()));
             for (auto& source : signal->wrapped().sourceSignals()) {
                 inner.append(WebCore::toJS(globalObject, globalObject, source));
@@ -1752,13 +1750,17 @@ private:
         put(m_items[item].lastOperations, isClosed ? iterator->iteratedObject()->size() + 1 : done);
     }
 
+    void putField(Tokens& tokens, unsigned index, JSValue value, ASCIILiteral label)
+    {
+        put(tokens, Operation::SetField);
+        put(tokens, index);
+        putValue(tokens, value, label);
+    }
+
     void putFields(Tokens& tokens, const State& state)
     {
-        for (unsigned i = 0; i < state.inner.size(); ++i) {
-            put(tokens, Operation::SetField);
-            put(tokens, i);
-            putValue(tokens, state.inner[i], "field"_s);
-        }
+        for (unsigned i = 0; i < state.inner.size(); ++i)
+            putField(tokens, i, state.inner[i], "field"_s);
     }
 
     // The runtime's own listeners depend on the options of the process.
@@ -2054,17 +2056,9 @@ private:
         put(record, table->scopeType());
         put(record, (table->usesSloppyEval() ? usesSloppyEvalFlag : 0) | (table->isNestedLexicalScope() ? nestedLexicalScopeFlag : 0));
         put(record, table->scopeSize());
-        Vector<std::tuple<unsigned, UniquedStringImpl*, unsigned>> entries;
-        {
-            ConcurrentJSLocker locker(table->m_lock);
-            for (auto it = table->begin(locker), end = table->end(locker); it != end; ++it) {
-                if (it->value.varOffset().isScope())
-                    entries.append({ it->value.scopeOffset().offset(), it->key.get(), it->value.getAttributes() });
-            }
-        }
-        std::ranges::sort(entries);
-        put(record, entries.size());
-        for (auto [offset, key, attributes] : entries) {
+        auto variables = variablesOf(table);
+        put(record, variables.size());
+        for (auto [offset, key, attributes] : variables) {
             if (key->isSymbol() && !isSymbolOfEveryProcess(vm, static_cast<SymbolImpl&>(*key)))
                 return refuse("The frame of a generator or an async function"_s);
             putKey(record, key);
@@ -2331,15 +2325,10 @@ private:
             if (hasListeners(vm, cell))
                 putListeners(operations, {}, state.inner);
             if (auto* module = dynamicDowncast<JSCommonJSModule>(cell)) {
-                auto putField = [&](unsigned index, JSValue value) {
-                    put(operations, Operation::SetField);
-                    put(operations, index);
-                    putValue(operations, value, "exports"_s);
-                };
                 if (JSValue exports = module->m_exportsAtLoad.get())
-                    putField(0, exports);
+                    putField(operations, 0, exports, "exports"_s);
                 if (module->ignoreESModuleAnnotation)
-                    putField(1, jsBoolean(true));
+                    putField(operations, 1, jsBoolean(true), "exports"_s);
             }
             if (isNative) {
                 m_isHandedOverAgain.add(cell);

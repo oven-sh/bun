@@ -3,6 +3,7 @@
 
 use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, bun_string_jsc};
+use bun_sort::SharedSort;
 
 use crate::generated_bindgen::sourcemap::js_SourceMap as js;
 
@@ -281,7 +282,7 @@ impl JSSourceMap {
         } else {
             parse_map(global, payload, 0.0, 0.0, values, &mut entries)?;
         }
-        entries.sort_by(|a, b| {
+        entries.shared_sort_by(|a, b| {
             (a.generated_line.total_cmp(&b.generated_line))
                 .then(a.generated_column.total_cmp(&b.generated_column))
         });

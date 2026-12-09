@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use core::cell::RefCell;
 use core::ffi::{c_int, c_void};
 use std::borrow::Cow;
@@ -290,7 +291,7 @@ impl MergedReport {
     fn dedupe(
         mut all: Vec<(ByteRange, bool)>,
     ) -> Result<(Vec<ByteRange>, Bitset), bun_alloc::AllocError> {
-        all.sort_unstable_by_key(|e| e.0);
+        all.sort_by_number(|e| e.0);
         all.dedup_by(|next, kept| {
             next.0 == kept.0 && {
                 kept.1 |= next.1;
@@ -580,7 +581,7 @@ impl Generator {
 
 /// One range per `[start, end)`, executed if it executed under any SourceID.
 fn fold(ranges: &mut Vec<BasicBlockRange>) {
-    ranges.sort_unstable_by_key(|r| (r.start_offset, r.end_offset));
+    ranges.sort_by_number(|r| (r.start_offset, r.end_offset));
     ranges.dedup_by(|next, kept| {
         (next.start_offset, next.end_offset) == (kept.start_offset, kept.end_offset) && {
             kept.has_executed |= next.has_executed;
@@ -756,10 +757,10 @@ impl CompiledCounts {
                 blocks.push(range);
             }
         }
-        blocks.sort_unstable_by_key(|block| (block.range, core::cmp::Reverse(block.count)));
-        functions.sort_unstable_by_key(|function| function.range);
-        all_functions.sort_unstable_by_key(|function| function.range.range);
-        reads_of_constants.sort_unstable();
+        blocks.sort_by_number(|block| (block.range, core::cmp::Reverse(block.count)));
+        functions.sort_by_number(|function| function.range);
+        all_functions.sort_by_number(|function| function.range.range);
+        reads_of_constants.sort_numbers();
         Some(CompiledCounts {
             blocks,
             functions,
@@ -862,7 +863,7 @@ impl ByteRangeMapping {
 
         let mut blocks: Vec<CountedRange> =
             blocks.iter().filter_map(CountedRange::from_jsc).collect();
-        blocks.sort_unstable_by_key(|block| block.range);
+        blocks.sort_by_number(|block| block.range);
 
         let source_len = u32::try_from(self.executable_units.bit_length()).expect("int cast");
         let mut functions: Vec<CountedRange> = Vec::with_capacity(function_blocks.len());
@@ -881,7 +882,7 @@ impl ByteRangeMapping {
             }
             functions.push(function);
         }
-        functions.sort_unstable_by_key(|function| function.range);
+        functions.sort_by_number(|function| function.range);
 
         let counts = ExecutionCounts::new(&blocks, &functions);
         let mut lines = LineCounts::default();
@@ -1240,8 +1241,8 @@ impl ExecutionCounts {
         let ranges: Vec<CountedRange> = blocks.iter().chain(functions).copied().collect();
         let mut by_start: Vec<usize> = (0..ranges.len()).collect();
         let mut by_end = by_start.clone();
-        by_start.sort_unstable_by_key(|&i| ranges[i].range.start);
-        by_end.sort_unstable_by_key(|&i| ranges[i].range.end);
+        by_start.sort_by_number(|&i| ranges[i].range.start);
+        by_end.sort_by_number(|&i| ranges[i].range.end);
 
         let key = |i: usize| (ranges[i].range.end - ranges[i].range.start, i);
         let mut open = std::collections::BTreeSet::new();
@@ -1435,3 +1436,4 @@ pub struct ByteRange {
     pub start: u32,
     pub end: u32,
 }
+bun_sort::number_key! { ByteRange: (u32, u32), |it| (it.start, it.end); }

@@ -11,6 +11,7 @@ use super::shape::{Access, Found, SymbolOfSpread};
 use super::*;
 use crate::bind::{Decl, FnOwner, MemberOwner, Parent, PatParent, ScopeId, SymbolId};
 use crate::util::SharedSort;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::ops::ControlFlow;
 
@@ -80,7 +81,7 @@ impl ReplacedMembers {
         if self.replaced.is_empty() {
             return;
         }
-        self.replaced.sort_unstable();
+        self.replaced.sort_numbers();
         let mut replaced = self.replaced.drain(..).peekable();
         let mut place = 0;
         members.props.retain(|_| {
@@ -1095,7 +1096,7 @@ impl<'p, 's> Checker<'p, 's> {
         if !expected_around.contains(&e) && self.is_valid_const_assertion_argument(file, e) {
             expected_around.push(e);
         }
-        expected_around.sort_unstable_by_key(|&literal| std::cmp::Reverse(hir[literal].pos));
+        expected_around.sort_by_number(|&literal| std::cmp::Reverse(hir[literal].pos));
         expected_around.dedup();
         expected_around.into_iter().any(|literal| {
             let expected = self.contextual_type(file, literal, ContextFlags::empty());

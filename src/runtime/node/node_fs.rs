@@ -3,6 +3,7 @@
 // The top-level functions assume the arguments are already validated
 
 use bun_core::strings;
+use bun_sort::{SharedSort, SortByNumber};
 use core::ffi::{c_char, c_int, c_uint};
 #[cfg(not(windows))]
 use core::mem::MaybeUninit;
@@ -2632,7 +2633,7 @@ mod _async_tasks {
             let mut lists: Vec<_> = self.result_list_queue.pop_batch().collect();
             if success {
                 // Breadth first, whichever subtask finished first.
-                lists.sort_unstable_by(|a, b| {
+                lists.shared_sort_unstable_by(|a, b| {
                     (a.order.len(), &a.order).cmp(&(b.order.len(), &b.order))
                 });
                 for entry in &mut lists {
@@ -9186,7 +9187,7 @@ impl Scandir {
         for key in order.iter_mut() {
             *key |= word(*key, offset) & !index_mask;
         }
-        order.sort_unstable();
+        order.sort_numbers();
         for run in order.chunk_by_mut(|a, b| (a ^ b) <= index_mask) {
             let has_ended = (run[0] >> index_bits) as u8 == 0;
             for key in run.iter_mut() {

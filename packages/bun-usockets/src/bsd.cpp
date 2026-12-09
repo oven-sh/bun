@@ -96,9 +96,10 @@ static int bsd_getaddrinfo(const char *host, const char *service, const struct a
 #ifndef _WIN32
     /* glibc takes the name of an interface only behind a link-local address, and its index behind any. */
     const char *zone = rc != 0 && host ? strchr(host, '%') : NULL;
-    if (zone && zone - host < INET6_ADDRSTRLEN) {
+    const unsigned index = zone && zone - host < INET6_ADDRSTRLEN ? if_nametoindex(zone + 1) : 0;
+    if (index) {
         char indexed[INET6_ADDRSTRLEN + 12];
-        snprintf(indexed, sizeof(indexed), "%.*s%%%u", (int) (zone - host), host, if_nametoindex(zone + 1));
+        snprintf(indexed, sizeof(indexed), "%.*s%%%u", (int) (zone - host), host, index);
         rc = getaddrinfo(indexed, service, hints, &list);
     }
 #endif

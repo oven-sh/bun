@@ -1,3 +1,4 @@
+use bun_sort::{NumberKey, SortByNumber};
 use core::cmp::Ordering;
 use core::ops::Range;
 
@@ -27,6 +28,13 @@ impl Ord for BindingRef {
             _ => self.compare_with_slot(other),
         }
     }
+}
+
+bun_sort::number_key! {
+    BindingRef: (bool, u32, (u8, u32)), |it| match it {
+        BindingRef::Symbol(symbol) => (false, symbol.0, (0, 0)),
+        BindingRef::Slot(scope, slot) => (true, scope.0, slot.order()),
+    };
 }
 
 impl PartialOrd for BindingRef {
@@ -227,14 +235,14 @@ pub(super) fn find_by_key<K: Copy + Ord, V: Copy>(list: &[(K, V)], key: K) -> Op
 }
 
 #[inline]
-pub(super) fn sort_unique<T: Ord>(list: &mut Vec<T>) {
+pub(super) fn sort_unique<T: NumberKey + PartialEq>(list: &mut Vec<T>) {
     if list.len() > 1 {
         sort_unique_of_several(list);
     }
 }
 
-fn sort_unique_of_several<T: Ord>(list: &mut Vec<T>) {
-    list.sort_unstable();
+fn sort_unique_of_several<T: NumberKey + PartialEq>(list: &mut Vec<T>) {
+    list.sort_numbers();
     list.dedup();
 }
 
@@ -449,5 +457,49 @@ impl ScopeAnalysis {
         let functions = &self.functions;
         let index = functions.binary_search_by_key(&key, |function| function.key);
         index.ok().map(|index| &functions[index])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::ClassSlot;
+    use bun_sema::bind::CommonJsVariable;
+
+    #[test]
+    fn bindings_are_ordered_as_their_numbers() {
+        let slots = [
+            ScopeSlot::This,
+            ScopeSlot::NewTarget,
+            ScopeSlot::Callee,
+            ScopeSlot::HomeObject,
+            ScopeSlot::Arguments,
+            ScopeSlot::ArgumentsBinding,
+            ScopeSlot::CommonJs(CommonJsVariable::Module),
+            ScopeSlot::CommonJs(CommonJsVariable::Dirname),
+            ScopeSlot::WithObject,
+            ScopeSlot::EvalVariables,
+            ScopeSlot::ParameterEvalVariables,
+            ScopeSlot::ModuleInstance,
+            ScopeSlot::Class(ClassSlot::ClassObject),
+            ScopeSlot::Class(ClassSlot::ClassToken),
+            ScopeSlot::Class(ClassSlot::ComputedKey(MemberId(0))),
+            ScopeSlot::Class(ClassSlot::ComputedKey(MemberId(7))),
+            ScopeSlot::Class(ClassSlot::StaticField(MemberId(3))),
+            ScopeSlot::Class(ClassSlot::PrivateMethod(MemberId(1))),
+            ScopeSlot::Class(ClassSlot::DecoratorState),
+        ];
+        let mut bindings = vec![
+            BindingRef::Symbol(SymbolId(0)),
+            BindingRef::Symbol(SymbolId(u32::MAX)),
+        ];
+        for scope in [ScopeId(0), ScopeId(u32::MAX)] {
+            bindings.extend(slots.iter().map(|&slot| BindingRef::Slot(scope, slot)));
+        }
+        for a in &bindings {
+            for b in &bindings {
+                assert_eq!(a.cmp(b), a.number().cmp(&b.number()), "{a:?} {b:?}");
+            }
+        }
     }
 }

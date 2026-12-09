@@ -1,6 +1,7 @@
 //! `node --help`: https://github.com/nodejs/node/blob/v26.12.1/lib/internal/main/print_help.js
 
 use bun_core::{Output, strings};
+use bun_sort::SharedSort;
 
 use super::table::{ALIASES, ENVIRONMENT_VARIABLES, OPTIONS};
 use super::{Kind, NodeOption, find, process};
@@ -105,7 +106,7 @@ pub(crate) fn print_help() {
     let (first_column, second_column) = (width * 40 / 100, width * 57 / 100);
 
     let mut options: Vec<_> = OPTIONS.iter().filter(|it| !it.help.is_empty()).collect();
-    options.sort_by_cached_key(|option| shown_name(option));
+    options.shared_sort_by_cached_key(|option| shown_name(option));
     let row = |(name, help): &(&str, &str)| (name.to_string(), help.to_string());
     let dashes = [
         (

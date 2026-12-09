@@ -1,6 +1,7 @@
 use bun_alloc::ArenaVecExt as _;
 use bun_collections::VecExt;
 use bun_options_types::node_module_flags::pretends_to_be_node;
+use bun_sort::SharedSort;
 
 use crate::Error;
 use crate::Macro::{MacroContext, MacroRemap};
@@ -1492,7 +1493,7 @@ impl<'a, 'log> Parser<'a, 'log> {
                 if rec.escaped {
                     continue;
                 }
-                rec.aliases.sort_by(|a, b| a.slice().cmp(b.slice()));
+                rec.aliases.shared_sort_by(|a, b| a.slice().cmp(b.slice()));
                 rec.aliases.dedup_by(|a, b| a.slice() == b.slice());
                 let aliases = arena.alloc_slice_copy(&rec.aliases);
                 let items = arena.alloc_slice_copy(&rec.items);

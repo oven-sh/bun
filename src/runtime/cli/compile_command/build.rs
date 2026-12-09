@@ -768,7 +768,8 @@ fn emit_not_embedded_warnings(
     let with_text = output_files.iter().filter(is_file);
     let with_text = with_text.filter(|file| !has_no_text(file));
     let with_text = with_text.map(|it| bun_paths::without_leading_dot_slash(&it.dest_path));
-    let found: std::collections::BTreeSet<&[u8]> = fs_only_paths.chain(with_text).collect();
+    let mut found: std::collections::BTreeSet<&[u8]> = Default::default();
+    found.extend(fs_only_paths.chain(with_text));
     for (path, warning) in &files_for_file_system.warnings_if_not_embedded {
         let spelled = to_portable(path);
         if !found.contains(spelled.get(root.len() + 1..).unwrap_or_default()) {
@@ -1006,15 +1007,13 @@ fn has_no_text(file: &OutputFile) -> bool {
 type ModulesWithoutText = std::collections::BTreeMap<Box<[u8]>, usize>;
 
 fn modules_without_text(output_files: &[OutputFile]) -> ModulesWithoutText {
-    output_files
-        .iter()
-        .enumerate()
-        .filter(|(_, file)| has_no_text(file))
-        .map(|(index, file)| {
-            let path = bun_paths::without_leading_dot_slash(&file.dest_path);
-            (path.into(), index)
-        })
-        .collect()
+    let mut modules = ModulesWithoutText::new();
+    let files = output_files.iter().enumerate();
+    for (index, file) in files.filter(|(_, file)| has_no_text(file)) {
+        let path = bun_paths::without_leading_dot_slash(&file.dest_path);
+        modules.insert(path.into(), index);
+    }
+    modules
 }
 
 /// An asset at the path of a compiled module gives the module's file its bytes, which `node:fs` and `Bun.file()` read, and its loader: the bytes are stored as they are, not as text that the executable runs.
@@ -1062,17 +1061,13 @@ fn add_assets_under_root(
     let mut paths_of_files_given: Vec<Box<[u8]>> = Vec::new();
     let mut outside_folders: Vec<Box<[u8]>> = Vec::new();
     let mut paths: Vec<PathForFileSystemAlone> = Vec::new();
-    let mut taken: std::collections::BTreeMap<Box<[u8]>, Option<usize>> = output_files
-        .iter()
-        .enumerate()
-        .filter(|(_, file)| !has_no_text(file) && file.output_kind.is_file_in_standalone_mode())
-        .map(|(index, file)| {
-            (
-                bun_paths::without_leading_dot_slash(&file.dest_path).into(),
-                Some(index),
-            )
-        })
-        .collect();
+    let mut taken: std::collections::BTreeMap<Box<[u8]>, Option<usize>> = Default::default();
+    for (index, file) in output_files.iter().enumerate() {
+        if !has_no_text(file) && file.output_kind.is_file_in_standalone_mode() {
+            let path = bun_paths::without_leading_dot_slash(&file.dest_path);
+            taken.insert(path.into(), Some(index));
+        }
+    }
     let explicit = assets.iter().map(|asset| (asset, AssetOrigin::Explicit));
     let implicit = implicit.iter().map(|path| (path, AssetOrigin::Implicit));
     for (asset, origin) in explicit.chain(implicit) {
@@ -1287,11 +1282,9 @@ fn add_assets_in_place(
         bun_sys::getcwd_alloc().map_err(AssetError::WorkingDirectoryUnreadable)?;
     let mut real_path_buffer = bun_paths::path_buffer_pool::get();
     // What a module has embedded stands at the path of its source already.
-    let embedded: std::collections::BTreeSet<Box<[u8]>> = output_files
-        .iter()
-        .filter(|file| file.size > 0)
-        .map(|file| file.dest_path.clone())
-        .collect();
+    let mut embedded: std::collections::BTreeSet<Box<[u8]>> = Default::default();
+    let with_bytes = output_files.iter().filter(|file| file.size > 0);
+    embedded.extend(with_bytes.map(|file| file.dest_path.clone()));
     let mut modules_without_text = modules_without_text(output_files);
     let mut added: std::collections::BTreeMap<Box<[u8]>, usize> = Default::default();
     for asset in assets {

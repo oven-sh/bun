@@ -53048,6 +53048,10 @@
     "windows": 220,
     "windows-aarch64": 220
   },
+  "cli/check/members-of-object-destructured-from-records.test.ts": {
+    "default": 800,
+    "asan": 7000
+  },
   "cli/check/methods-that-narrow-by-a-call-in-a-cycle.test.ts": {
     "default": 1500,
     "asan": 6000

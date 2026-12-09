@@ -3766,8 +3766,9 @@ impl<'p, 's> Checker<'p, 's> {
                     return TypeId::UNRESOLVED;
                 };
                 let name = AccessNode::PropertyName(file, id);
+                let types = (parent_ty, index_type);
                 let ty = self
-                    .indexed_access_of_binding_element(parent_ty, index_type, access_flags, name)
+                    .indexed_access_of_property_in_pattern(types, access_flags, name, (file, key))
                     .unwrap_or(TypeId::ERROR);
                 let ty = self.narrow_destructured(file, pat, ty);
                 self.with_default(file, pat, ty, prop.default)

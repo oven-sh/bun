@@ -25,7 +25,7 @@ use bun_resolver::compiled_program::{
 };
 use bun_sourcemap as SourceMap;
 use bun_sourcemap::SerializedSourceMap::SerializedSourceMap;
-use bun_sys::{self as Syscall, E, Fd, Stat, UnlinkOnDrop};
+use bun_sys::{self as Syscall, E, Fd, RemoveIfInterrupted, Stat, UnlinkOnDrop};
 
 use crate::compiled_program::{self, CompiledProgramInput, ImagePlace, Payload};
 use crate::executable_file::{
@@ -2351,12 +2351,16 @@ impl CompileResult {
 pub(crate) struct Injected {
     pub file: ExecutableFile,
     pub temp_path: UnlinkOnDrop<path::Path>,
+    /// `None`: nothing has the name yet. An interrupted build leaves nothing of such a file.
+    removal: Option<RemoveIfInterrupted>,
 }
 
 /// The temp copy while `inject` writes it.
 struct UnfinishedCopy<'a> {
     file: ExecutableFile,
     name: UnlinkOnDrop<&'a ZStr>,
+    /// See `Injected::removal`.
+    removal: Option<RemoveIfInterrupted>,
 }
 
 impl Injected {
@@ -2369,6 +2373,7 @@ impl Injected {
         Some(Injected {
             file: copy.file,
             temp_path: UnlinkOnDrop::new(dir, temp_path),
+            removal: copy.removal,
         })
     }
 }
@@ -2449,6 +2454,7 @@ pub(crate) fn inject(
                 return None;
             }
             let name = UnlinkOnDrop::new(Fd::cwd(), zname);
+            let removal = Some(RemoveIfInterrupted::new(Fd::cwd(), zname));
             let file = match Syscall::open_file_at_windows(
                 Fd::invalid(),
                 out,
@@ -2469,7 +2475,14 @@ pub(crate) fn inject(
                 }
             };
 
-            break 'brk (file.fd(), UnfinishedCopy { file, name });
+            break 'brk (
+                file.fd(),
+                UnfinishedCopy {
+                    file,
+                    name,
+                    removal,
+                },
+            );
         }
 
         #[cfg(target_os = "macos")]
@@ -2478,9 +2491,17 @@ pub(crate) fn inject(
             // failure is okay, clonefile is just a fast path.
             if let bun_sys::Result::Ok(()) = Syscall::clonefileat(Fd::cwd(), self_exe, dir, zname) {
                 let name = UnlinkOnDrop::new(dir, zname);
+                let removal = Some(RemoveIfInterrupted::new(dir, zname));
                 let flags = bun_sys::O::RDWR | bun_sys::O::CLOEXEC;
                 if let Ok(file) = ExecutableFile::openat(dir, &name, flags, 0) {
-                    break 'brk (file.fd(), UnfinishedCopy { file, name });
+                    break 'brk (
+                        file.fd(),
+                        UnfinishedCopy {
+                            file,
+                            name,
+                            removal,
+                        },
+                    );
                 }
             }
         }
@@ -2488,7 +2509,19 @@ pub(crate) fn inject(
         // otherwise, just copy the file
 
         #[cfg(not(windows))]
-        let file = 'brk2: {
+        let (file, has_name) = 'brk2: {
+            // Nothing is left of a file without a name if the process ends. `to_executable` names it.
+            #[cfg(target_os = "linux")]
+            if bun_sys::exists(b"/proc/self/fd")
+                && let Ok(file) = ExecutableFile::openat(
+                    dir,
+                    bun_core::zstr!("."),
+                    bun_sys::O::CLOEXEC | bun_sys::O::RDWR | bun_sys::O::TMPFILE,
+                    0o600,
+                )
+            {
+                break 'brk2 (file, false);
+            }
             let mut tried_changing_abs_dir = false;
             for retry in 0..3 {
                 match ExecutableFile::openat(
@@ -2498,7 +2531,7 @@ pub(crate) fn inject(
                     // Not 0: WSL2 DrvFS re-checks the mode on ftruncate() (#40111).
                     0o600,
                 ) {
-                    Ok(res) => break 'brk2 res,
+                    Ok(res) => break 'brk2 (res, true),
                     Err(err) => {
                         if retry < 2 {
                             // they may not have write access to the present working directory
@@ -2547,7 +2580,16 @@ pub(crate) fn inject(
         #[cfg(not(windows))]
         let name = UnlinkOnDrop::new(dir, zname);
         #[cfg(not(windows))]
-        let (fd, copy) = (file.fd(), UnfinishedCopy { file, name });
+        let removal = has_name.then(|| RemoveIfInterrupted::new(dir, zname));
+        #[cfg(not(windows))]
+        let (fd, copy) = (
+            file.fd(),
+            UnfinishedCopy {
+                file,
+                name,
+                removal,
+            },
+        );
         #[cfg(not(windows))]
         let template = 'brk2: {
             for retry in 0..3 {
@@ -3339,6 +3381,15 @@ pub fn to_executable(
         let outfile_posix = path::Path::from(bun_paths::basename(outfile));
 
         let temp_dir = injected.temp_path.dir();
+        // No link replaces a file, and not every folder allows links.
+        #[cfg(target_os = "linux")]
+        if injected.removal.is_none()
+            && (Syscall::linkat_tmpfile(fd, root_dir, &outfile_posix).is_ok()
+                || Syscall::linkat_tmpfile(fd, temp_dir, temp_posix).is_err()
+                    && Syscall::copy_file_z_slow_with_handle(fd, root_dir, &outfile_posix).is_ok())
+        {
+            return Ok(CompileResult::Success);
+        }
         if let Err(e) =
             bun_sys::move_file_z_with_handle(fd, temp_dir, temp_posix, root_dir, &outfile_posix)
         {

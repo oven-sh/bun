@@ -1,6 +1,8 @@
 use core::ops::Deref;
+use core::ptr;
+use core::sync::atomic::{AtomicPtr, Ordering};
 
-use bun_core::ZStr;
+use bun_core::{ZBox, ZStr};
 
 use crate::{AsFd, CloseOnDrop, Dir, Error, Fd, Mode, O};
 
@@ -66,6 +68,45 @@ impl<N: Deref<Target = ZStr>, D: AsFd, const TREE: bool> Drop for RemoveOnDrop<N
             let _ = crate::unlink(name);
         }
     }
+}
+
+/// What `remove_unfinished_file` removes. It's never freed, because a signal handler may be reading it.
+static UNFINISHED_FILE: AtomicPtr<(Fd, ZBox)> = AtomicPtr::new(ptr::null_mut());
+
+/// Until this drops, a build that is interrupted removes the file. The process has one such file at a time.
+#[must_use]
+pub struct RemoveIfInterrupted(*mut (Fd, ZBox));
+
+impl RemoveIfInterrupted {
+    pub fn new(dir: Fd, name: &ZStr) -> Self {
+        let file = Box::into_raw(Box::new((dir, ZBox::from_bytes(name.as_bytes()))));
+        let (none, release) = (ptr::null_mut(), Ordering::Release);
+        let _ = UNFINISHED_FILE.compare_exchange(none, file, release, Ordering::Relaxed);
+        Self(file)
+    }
+}
+
+impl Drop for RemoveIfInterrupted {
+    fn drop(&mut self) {
+        let (none, relaxed) = (ptr::null_mut(), Ordering::Relaxed);
+        let _ = UNFINISHED_FILE.compare_exchange(self.0, none, relaxed, relaxed);
+    }
+}
+
+/// A signal handler may call this.
+pub fn remove_unfinished_file() {
+    let file = UNFINISHED_FILE.swap(ptr::null_mut(), Ordering::Acquire);
+    // SAFETY: it's null or what `RemoveIfInterrupted::new` made.
+    let Some((dir, name)) = (unsafe { file.as_ref() }) else {
+        return;
+    };
+    #[cfg(unix)]
+    // SAFETY: the name ends with a NUL.
+    unsafe {
+        libc::unlinkat(dir.native(), name.as_ptr().cast(), 0);
+    }
+    #[cfg(windows)]
+    let _ = crate::unlinkat(*dir, name);
 }
 
 /// An open file that is unlinked on drop.

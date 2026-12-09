@@ -768,7 +768,9 @@ pub use signal_code::SignalCode;
 #[cfg(unix)]
 pub mod beneath;
 pub mod tmp;
-pub use tmp::{DeleteTreeOnDrop, Tmpfile, UnlinkOnDrop};
+pub use tmp::{
+    DeleteTreeOnDrop, RemoveIfInterrupted, Tmpfile, UnlinkOnDrop, remove_unfinished_file,
+};
 // `windows/mod.rs` is `#![cfg(windows)]`-gated internally; on POSIX this
 // declares an empty module so `bun_sys::windows::*` paths still resolve under
 // `#[cfg(windows)]` arms in dependents.
@@ -7868,11 +7870,7 @@ pub(crate) fn move_file_z_slow(
     copy_file_z_slow_with_handle(input.fd(), to_dir, destination)
 }
 /// `copyFileZSlowWithHandle` (POSIX read/write fallback arm).
-pub(crate) fn copy_file_z_slow_with_handle(
-    in_handle: Fd,
-    to_dir: Fd,
-    destination: &ZStr,
-) -> Maybe<()> {
+pub fn copy_file_z_slow_with_handle(in_handle: Fd, to_dir: Fd, destination: &ZStr) -> Maybe<()> {
     #[cfg(unix)]
     let st = fstat(in_handle)?;
     // Unlink dest first — fixes ETXTBUSY on Linux.

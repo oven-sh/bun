@@ -96,7 +96,8 @@ fn write_what_threads_are_compiling() {
 }
 
 /// Until the guard is dropped, a crash names the function and the step that its thread was compiling, and a process
-/// that is interrupted or ended from outside says what each thread is still compiling.
+/// that is interrupted or ended from outside says what each thread is still compiling, and removes the executable that
+/// it's writing.
 #[must_use]
 pub fn report_stopped_builds(describers: BuildDescribers) -> impl Drop {
     struct BuildUnderWay;
@@ -156,6 +157,7 @@ fn raise_with_default_action(signal: c_int) {
 
 #[cfg(unix)]
 extern "C" fn handle_interruption(signal: c_int) {
+    bun_sys::remove_unfinished_file();
     write_what_threads_are_compiling();
     raise_with_default_action(signal);
 }
@@ -187,6 +189,7 @@ fn set_reports_interruptions(reports: bool) {
 
 #[cfg(windows)]
 extern "system" fn handle_interruption(_event: bun_sys::windows::DWORD) -> bun_sys::windows::BOOL {
+    bun_sys::remove_unfinished_file();
     write_what_threads_are_compiling();
     // The next handler ends the process.
     bun_sys::windows::FALSE

@@ -28,6 +28,10 @@ struct Bytes {
     len: usize,
 }
 
+type PathCallback<'a> = dyn FnMut(&[u8]) -> bool + 'a;
+type CountedFileCallback<'a> = dyn FnMut(&[u8], &[u64]) + 'a;
+type FirstLoadCallback<'a> = dyn FnMut(&[u8], bool) + 'a;
+
 #[repr(C)]
 struct ImageFileArgument {
     descriptor: isize,
@@ -59,20 +63,23 @@ unsafe extern "C" {
         directory_of_importer: &bun_core::String,
     ) -> bool;
     safe fn Bun__AOT__entryPointIsCommonJS(global: &JSGlobalObject) -> bool;
+    #[expect(improper_ctypes, reason = "C++ only passes `context` back to `each`")]
     fn Bun__AOT__forEachFilePathStartingWith(
         start: FfiSlice<'_>,
-        context: *mut core::ffi::c_void,
-        each: unsafe extern "C" fn(*mut core::ffi::c_void, Bytes) -> bool,
+        context: &mut &mut PathCallback<'_>,
+        each: extern "C" fn(&mut &mut PathCallback<'_>, FfiSlice<'_>) -> bool,
     );
+    #[expect(improper_ctypes, reason = "C++ only passes `context` back to `each`")]
     fn Bun__AOT__forEachCountedFile(
         vm: &crate::VM,
-        context: *mut core::ffi::c_void,
-        each: unsafe extern "C" fn(*mut core::ffi::c_void, Bytes, *const u64, usize),
+        context: &mut &mut CountedFileCallback<'_>,
+        each: extern "C" fn(&mut &mut CountedFileCallback<'_>, FfiSlice<'_>, FfiSlice<'_, u64>),
     );
+    #[expect(improper_ctypes, reason = "C++ only passes `context` back to `each`")]
     fn Bun__AOT__forEachFirstLoad(
         vm: &crate::VM,
-        context: *mut core::ffi::c_void,
-        each: unsafe extern "C" fn(*mut core::ffi::c_void, Bytes, bool),
+        context: &mut &mut FirstLoadCallback<'_>,
+        each: extern "C" fn(&mut &mut FirstLoadCallback<'_>, FfiSlice<'_>, bool),
     );
     safe fn Bun__AOT__noteFirstLoadInEarlierProcess(
         global: &JSGlobalObject,
@@ -245,10 +252,8 @@ pub extern "C" fn Bun__AOT__pathOfDefaultForm(path: &bun_core::String) -> bun_co
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn Bun__AOT__computeFileStamp(path: *const u8, length: usize) -> u64 {
-    // SAFETY: the caller hands `length` readable bytes at `path`. No zero byte is asked for behind them.
-    let path = unsafe { core::slice::from_raw_parts(path, length) };
+// HOST_EXPORT(Bun__AOT__computeFileStamp, c)
+pub fn compute_file_stamp(path: &[u8]) -> u64 {
     let stat = |file: &[u8]| bun_sys::stat(&bun_core::ZBox::from_bytes(file)).ok();
     // What an import attribute makes of a file is written when the file is. The build stamps it so: src/aot/compile/link_stage.rs.
     let stat_file_of_form = || stat(bun_aot::module_keys::path_without_form(path)?);
@@ -473,68 +478,46 @@ fn find_module_path(path: &[u8]) -> Option<&'static [u8]> {
     Some(kept)
 }
 
-fn for_each_module_path_starting_with(start: &[u8], mut each: &mut dyn FnMut(&[u8]) -> bool) {
-    unsafe extern "C" fn call(context: *mut core::ffi::c_void, path: Bytes) -> bool {
-        // SAFETY: `context` is the `each` below, which outlives the walk, and `path` is readable during the call.
-        unsafe {
-            let each = &mut *context.cast::<&mut dyn FnMut(&[u8]) -> bool>();
-            each(core::slice::from_raw_parts(path.ptr, path.len))
-        }
+fn for_each_module_path_starting_with(start: &[u8], mut each: &mut PathCallback<'_>) {
+    extern "C" fn call(each: &mut &mut PathCallback<'_>, path: FfiSlice<'_>) -> bool {
+        each(path.as_slice())
     }
-    let context = (&raw mut each).cast::<core::ffi::c_void>();
-    // SAFETY: `start` and `context` outlive the call, which keeps neither.
-    unsafe { Bun__AOT__forEachFilePathStartingWith(FfiSlice::new(start), context, call) };
+    // SAFETY: the call stores neither `start` nor `each`.
+    unsafe { Bun__AOT__forEachFilePathStartingWith(FfiSlice::new(start), &mut each, call) };
 }
 
 /// The files that have run in a program built for `bun test --aot --coverage`: what the build said of each, and how often its places ran, by
 /// the build's numbers. A place past the end has not run.
-pub fn for_each_counted_file(global: &JSGlobalObject, mut each: &mut dyn FnMut(&[u8], &[u64])) {
-    unsafe extern "C" fn call(
-        context: *mut core::ffi::c_void,
-        description: Bytes,
-        counts: *const u64,
-        count: usize,
+pub fn for_each_counted_file(global: &JSGlobalObject, mut each: &mut CountedFileCallback<'_>) {
+    extern "C" fn call(
+        each: &mut &mut CountedFileCallback<'_>,
+        description: FfiSlice<'_>,
+        counts: FfiSlice<'_, u64>,
     ) {
-        // SAFETY: `context` is the `each` below, which outlives the walk. `description` and `counts` are readable during the call.
-        unsafe {
-            let each = &mut *context.cast::<&mut dyn FnMut(&[u8], &[u64])>();
-            let counts = match count {
-                0 => &[][..],
-                _ => core::slice::from_raw_parts(counts, count),
-            };
-            each(
-                core::slice::from_raw_parts(description.ptr, description.len),
-                counts,
-            )
-        }
+        each(description.as_slice(), counts.as_slice())
     }
     if compiled_program().is_none() {
         return;
     }
-    let context = (&raw mut each).cast::<core::ffi::c_void>();
-    // SAFETY: the VM is that of this thread, and `context` outlives the call, which does not keep it.
-    unsafe { Bun__AOT__forEachCountedFile(global.vm(), context, call) };
+    // SAFETY: the VM is that of this thread, and the call does not store `each`.
+    unsafe { Bun__AOT__forEachCountedFile(global.vm(), &mut each, call) };
 }
 
 /// `Bun__AOT__isLoadedSynchronously`: the first load of a CommonJS file decides for every realm of the process, as the text that
 /// `bun test --isolate` keeps does. The files that have been asked about, in this process or in one that handed them on.
-pub fn for_each_first_load(global: &JSGlobalObject, mut each: &mut dyn FnMut(&[u8], bool)) {
-    unsafe extern "C" fn call(context: *mut core::ffi::c_void, path: Bytes, was_synchronous: bool) {
-        // SAFETY: `context` is the `each` below, which outlives the walk. `path` is readable during the call.
-        unsafe {
-            let each = &mut *context.cast::<&mut dyn FnMut(&[u8], bool)>();
-            each(
-                core::slice::from_raw_parts(path.ptr, path.len),
-                was_synchronous,
-            )
-        }
+pub fn for_each_first_load(global: &JSGlobalObject, mut each: &mut FirstLoadCallback<'_>) {
+    extern "C" fn call(
+        each: &mut &mut FirstLoadCallback<'_>,
+        path: FfiSlice<'_>,
+        was_synchronous: bool,
+    ) {
+        each(path.as_slice(), was_synchronous)
     }
     if compiled_program().is_none() {
         return;
     }
-    let context = (&raw mut each).cast::<core::ffi::c_void>();
-    // SAFETY: the VM is that of this thread, and `context` outlives the call, which does not keep it.
-    unsafe { Bun__AOT__forEachFirstLoad(global.vm(), context, call) };
+    // SAFETY: the VM is that of this thread, and the call does not store `each`.
+    unsafe { Bun__AOT__forEachFirstLoad(global.vm(), &mut each, call) };
 }
 
 /// What `for_each_first_load` named in the process that ran the test files before those of this one.

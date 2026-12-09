@@ -240,8 +240,6 @@ export function emitBun(n: Graph, cfg: Config, sources: Sources): BunOutput {
   // What compiles wait for, behind one phony so each compile edge names one
   // input instead of repeating the list. Order-only: the depfiles say which
   // headers a compile read. cppAll (not all): what the C++ side reads.
-  // Scripts that emit undeclared .h also emit a .cpp/.h in cppAll, so they
-  // still run.
   const headersReady = resolve(cfg.buildDir, "obj", ".headers-ready");
   n.phony(headersReady, [...codegen.cppAll, ...depHeaders]);
 

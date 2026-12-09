@@ -2204,7 +2204,7 @@ export const webkit: Dependency = {
 
     // Never fetched: config.ts gives local mode a `localDeps` entry, which
     // redirects this to the checkout like any `--local-deps` dep.
-    return { kind: "github-archive", repo: "oven-sh/WebKit", commit: cfg.webkitVersion };
+    return { kind: "github-archive", repo: "oven-sh/WebKit", commit: cfg.webkitVersion, sha256: "" };
   },
 
   build: cfg => (cfg.webkit === "prebuilt" ? { kind: "none" } : webkitBuildSpec(cfg)),

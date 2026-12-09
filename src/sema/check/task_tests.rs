@@ -1594,7 +1594,8 @@ fn outermost_tainted_frame_is_found() {
             8..=10 => frames.truncate(height.saturating_sub(next(8))),
             11 => marked.mark_from(&mut frames, height - next(height.min(4) + 1)),
             12 => {
-                marked.taint_by_incomplete_flow_from(&mut frames, height - next(height.min(4) + 1));
+                let from = height - next(height.min(4) + 1);
+                marked.taint_by_incomplete_flow_from(&mut frames, from, |_| false);
             }
             13 if height > 0 => marked.taint(&mut frames, next(height)),
             14 if height > 0 => frames[next(height)].marks.clear_tainted(&mut marked),
@@ -1606,6 +1607,79 @@ fn outermost_tainted_frame_is_found() {
         }
     }
     assert!(found > STEPS / 50);
+}
+
+#[test]
+fn a_frame_that_is_no_longer_left_out_is_tainted() {
+    let mut frames = vec![QueryFrame::for_test(1), QueryFrame::for_test(2)];
+    let mut marked = crate::check::FullyMarked::default();
+    marked.taint_by_incomplete_flow_from(&mut frames, 0, |at| at == 1);
+    marked.end_leaving_out_from(&frames, 0);
+    frames.push(QueryFrame::for_test(3));
+    marked.taint_by_incomplete_flow_from(&mut frames, 2, |at| at == 2);
+    let are_tainted = [true, false, false];
+    assert!((frames.iter().map(|frame| frame.marks.tainted())).eq(are_tainted));
+    marked.taint_by_incomplete_flow_from(&mut frames, 0, |at| at == 2);
+    let are_tainted = [true, true, false];
+    assert!((frames.iter().map(|frame| frame.marks.tainted())).eq(are_tainted));
+}
+
+/// Each frame from the given one up is tainted, unless it's in a range that `Checker::quick_initializers` has at that time.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn frames_are_left_out_only_while_they_are_in_a_range() {
+    let mut seed = 7;
+    let mut next = |below: usize| {
+        seed = seed * 48_271 % 2_147_483_647;
+        seed % below
+    };
+    let mut frames: Vec<QueryFrame> = Vec::new();
+    let mut marked = crate::check::FullyMarked::default();
+    let mut left_out: Vec<std::ops::Range<usize>> = Vec::new();
+    // For each frame: is it tainted, and has it been left out?
+    let mut expected: Vec<(bool, bool)> = Vec::new();
+    let (mut serial, mut found) = (0, 0);
+    for _ in 0..50_000 {
+        let height = frames.len();
+        let end = left_out.last().map_or(0, |range| range.end);
+        match next(10) {
+            0..=2 => {
+                serial += 1;
+                frames.push(QueryFrame::for_test(serial));
+                expected.push((false, false));
+            }
+            3 => left_out.push(height - next(height.min(4) + 1)..height),
+            4..=7 if height > end => {
+                frames.pop();
+                expected.pop();
+            }
+            4..=7 => {
+                left_out.pop();
+                let last = left_out.iter().rev().find(|range| !range.is_empty());
+                marked.end_leaving_out_from(&frames, last.map_or(0, |range| range.end));
+            }
+            _ => {
+                let from = height - next(height.min(12) + 1);
+                let is_left_out = |at: usize| {
+                    let mut above = left_out.iter().filter(|range| at < range.end);
+                    let first = above.find(|range| !range.is_empty());
+                    first.is_some_and(|range| range.start <= at)
+                };
+                marked.taint_by_incomplete_flow_from(&mut frames, from, is_left_out);
+                for (at, (is_tainted, was_left_out)) in expected.iter_mut().enumerate().skip(from) {
+                    if is_left_out(at) {
+                        *was_left_out = true;
+                    } else {
+                        found += usize::from(*was_left_out && !*is_tainted);
+                        *is_tainted = true;
+                    }
+                }
+                let are_tainted = frames.iter().map(|frame| frame.marks.tainted());
+                assert!(are_tainted.eq(expected.iter().map(|it| it.0)));
+            }
+        }
+    }
+    assert!(found > 100);
 }
 
 #[test]

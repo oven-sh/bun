@@ -195,7 +195,8 @@ unsafe fn adopt_into_web_socket(
     let handler = server.ws_package_handler()?;
     let context = server.ws_package_context(upgrade.behavior)?;
     let ws = ServerWebSocket::init_for_ws_package(handler.get(), upgrade.websocket).payload_guard();
-    // SAFETY: the caller's contract. `init` made `ws` keep its wrapper alive until the WebSocket closes.
+    // SAFETY: the caller's contract. `context` is for `WsPackageSocket`, a transparent wrapper of the type of `ws`.
+    // `ws` is rooted by `init` until `on_close`, then by the stack frame of any event that `Close` is nested in.
     unsafe {
         Bun__NodeHTTPSocket__prepareForWebSocket(ssl, s, handle);
         let user_data = ws.as_ptr().cast();

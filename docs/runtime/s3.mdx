@@ -205,7 +205,7 @@ const downloadUrl = s3.presign("report.pdf", {
   contentDisposition: 'attachment; filename="quarterly-report.pdf"',
 });
 
-// You can call .presign() if on a file reference, but avoid doing so
+// You can call .presign() on a file reference, but avoid doing so
 // unless you already have a reference (to avoid memory usage).
 const myFile = s3.file("my-file.txt");
 const presignedFile = myFile.presign({
@@ -340,7 +340,7 @@ To use Bun's S3 client with [Cloudflare R2](https://developers.cloudflare.com/r2
 ```ts s3.ts icon="/icons/typescript.svg" highlight={8}
 import { S3Client } from "bun";
 
-// CloudFlare R2
+// Cloudflare R2
 const r2 = new S3Client({
   accessKeyId: "access-key",
   secretAccessKey: "secret-key",

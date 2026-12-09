@@ -62,8 +62,9 @@ fn oxlint_reports_at_declaration(file: &File) -> bool {
     file.language().is_oxlint
 }
 
-/// True if oxlint 1.87 counts `variable` as used although typescript-eslint doesn't. This is its rule's `has_usages`,
-/// as far as value reads are concerned. It's only called for the few variables that are about to be reported.
+/// True if oxlint 1.87 counts `variable` as used although typescript-eslint doesn't: its rule's `has_usages`. A value
+/// and a type with the same name are one symbol for oxlint. The kinds of all its declarations decide which checks
+/// apply, and only its first declaration is its own.
 fn oxlint_counts_as_used<'a>(
     variable: Variable<'a>,
     reports_vars_only_used_as_types: bool,
@@ -75,13 +76,21 @@ fn oxlint_counts_as_used<'a>(
         is_function_or_class |= matches!(def, Declaration::Fn(_) | Declaration::Class(_));
     }
     let kinds = variable.symbol().declaration_kinds();
-    let is_callable = (is_variable || is_function_or_class)
-        && !(kinds.contains(DeclarationKinds::CATCH_CLAUSE)
-            && variable.defs().any(Declaration::is_catch_parameter));
     let statements = DeclarationKinds::TYPE
         | DeclarationKinds::TS_ENUM_NAME
         | DeclarationKinds::TS_MODULE_NAME
         | DeclarationKinds::IMPORT_BINDING;
+    // oxlint's `is_maybe_callable`
+    let is_callable = !kinds
+        .intersects(statements | DeclarationKinds::TS_ENUM_MEMBER | DeclarationKinds::CATCH_CLAUSE);
+    let is_class = kinds.contains(DeclarationKinds::CLASS_NAME);
+    let can_use_itself = kinds.intersects(DeclarationKinds::TYPE | DeclarationKinds::CLASS_NAME);
+    // oxc resolves the `A` of a type `A.B` to nothing else.
+    let is_namespace = kinds.intersects(
+        DeclarationKinds::TS_MODULE_NAME
+            | DeclarationKinds::TS_ENUM_NAME
+            | DeclarationKinds::IMPORT_BINDING,
+    );
     // A value and a type with the same name are one symbol: `const A = 0; export type A = typeof A;`
     if kinds.intersects(statements)
         && matches!(
@@ -96,22 +105,23 @@ fn oxlint_counts_as_used<'a>(
     }
     let walks = &mut *walks.borrow_mut();
     walks.values = None;
-    // oxc has no reference to `React` for a JSX element.
+    // oxc has no reference to `React` for a JSX element, and no second variable for the references inside a class.
     variable
+        .symbol()
         .references()
         .filter(|it| !it.is_jsx_pragma())
         .any(|it| {
             if !it.is_value() {
-                return !variable
-                    .defs()
-                    .filter_map(Declaration::node)
-                    .any(|node| node.span().contains(it.span()));
+                return !(!is_namespace && is_left_of_qualified_name(it)
+                    || oxlint_is_type_in_own_declaration(variable, it)
+                    || can_use_itself && oxlint_is_type_self_usage(variable, it, is_class));
             }
             if is_type_only_reference(variable.symbol(), it) {
                 return !reports_vars_only_used_as_types
                     && oxlint_counts_type_query_as_use(variable, it);
             }
-            if oxlint_is_in_own_declaration(variable, it)
+            if (oxlint_is_in_own_declaration(variable, it)
+                || can_use_itself && oxlint_is_type_self_usage(variable, it, is_class))
                 && oxlint_is_type_only_read(variable.symbol().file(), it)
             {
                 return false;
@@ -302,19 +312,23 @@ fn can_be_hidden_by_type_parameter(def: Declaration) -> bool {
     )
 }
 
+/// True for the `A` of a type `A.B`.
+fn is_left_of_qualified_name(reference: Reference) -> bool {
+    matches!(reference.node(), Node::Type(ty) if matches!(ty.kind(), TypeKind::Ref { name, .. } if name.len() > 1))
+}
+
 /// typescript-eslint puts what an `infer` declares in scope for the whole conditional type. For oxlint, as for
 /// TypeScript, it's only in scope where the condition holds, so `type A<T> = B<T> extends { c: infer T } ? T : never`
 /// uses its parameter. typescript-eslint also resolves the `A` in `A.B` to a type parameter with that name, although it
 /// can only be a namespace, an enum or an import: `type C<A> = A.B<A>`. Returns the variables that are used in those
 /// ways.
 fn oxlint_uses_hidden_by_type_parameters<'a>(file: &'a File<'a>) -> SymbolSet {
-    let is_qualified = |it: Reference| matches!(it.node(), Node::Type(ty) if matches!(ty.kind(), TypeKind::Ref { name, .. } if name.len() > 1));
     let mut used = SymbolSet::default();
     for symbol in file.symbols() {
         let Some(Declaration::TypeParam(param)) = symbol.declarations().next() else {
             continue;
         };
-        if symbol.references().any(is_qualified)
+        if symbol.references().any(is_left_of_qualified_name)
             && let Some(outer) = symbol
                 .scope()
                 .parent()
@@ -405,6 +419,65 @@ fn oxlint_is_in_own_declaration(variable: Variable, reference: Reference) -> boo
         None => None,
     };
     declaration.is_some_and(|it| it.span().contains(reference.span()))
+}
+
+/// True if oxlint finds the type reference `reference` in `variable`'s first declaration. oxc resolves a function's
+/// type parameters, parameters and return type before the body declares anything, so for oxlint they never refer to a
+/// type that the body declares with a parameter's name.
+fn oxlint_is_type_in_own_declaration(variable: Variable, reference: Reference) -> bool {
+    let (first, at) = (variable.defs().next(), reference.span());
+    match first.and_then(Declaration::node) {
+        Some(Node::Func(function)) if matches!(first, Some(Declaration::Param(_))) => {
+            function.span().contains(at) && !function.body_span().is_some_and(|it| it.contains(at))
+        }
+        Some(declaration) => declaration.span().contains(at),
+        None => false,
+    }
+}
+
+/// oxlint's `is_type_self_usage`: true if the innermost type alias, interface or class around a reference that's a
+/// type for oxc declares `variable`, and oxlint's walk gets that far. Its walk also ends at a namespace, at an export and at the
+/// file, which are never inside one of these.
+fn oxlint_is_type_self_usage<'a>(
+    variable: Variable<'a>,
+    reference: Reference<'a>,
+    is_class: bool,
+) -> bool {
+    let declares = |node: Node<'a>| variable.defs().any(|it| it.node() == Some(node));
+    for ancestor in reference.node().ancestors() {
+        match ancestor {
+            Node::Class(_) => return declares(ancestor),
+            Node::Stmt(statement)
+                if matches!(statement.tag(), StmtTag::TypeAlias | StmtTag::Interface) =>
+            {
+                return declares(ancestor);
+            }
+            // A `catch` parameter is no `VariableDeclarator` for oxc.
+            Node::VarDecl(declarator) if matches!(declarator.parent(), Node::Stmt(it) if it.tag() == StmtTag::Var) =>
+            {
+                return false;
+            }
+            Node::Type(ty) => match ty.kind() {
+                TypeKind::Typeof { .. }
+                | TypeKind::Import {
+                    is_typeof: true, ..
+                } => return false,
+                _ => {}
+            },
+            // oxlint expects these in a class only, so in a computed key they end its walk.
+            Node::Expr(e) if !is_class => match e.kind() {
+                ExprKind::Call(_) => return false,
+                ExprKind::Binary { op, .. }
+                    if !matches!(op, BinOp::And | BinOp::Or | BinOp::Nullish | BinOp::Comma) =>
+                {
+                    return false;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    false
 }
 
 /// True if oxlint 1.87 doesn't report `variable` because of how it's declared: its rule's `should_skip_symbol`,

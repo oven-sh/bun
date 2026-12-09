@@ -4029,11 +4029,16 @@ const kind: number = Shape.kind;
     ])("gives an exported type its `?: undefined` property for every importer: %s", async (_, body) => {
       using dir = project({
         "a.ts": `function g(): void { ${body} }\nexport const a = [{ k: 1 }, { k: 2, y: 2 }];\n`,
-        "b.ts": `import { a } from "./a";\nexport const b: never = a;\n`,
+        // Object types share such a property only if there's one source file.
+        "b.d.ts": `import { a } from "./a";\ntype Never<T extends never> = T;\nexport type B = Never<typeof a>;\n`,
+        // Beside the default library the two are small enough to share a task.
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, skipLibCheck: false, skipDefaultLibCheck: true },
+        }),
       });
       const { stdout, exitCode } = await check(dir, ["--threads", "1"]);
       expect(stdout).toBe(
-        "b.ts(2,14): error TS2322: Type '({ k: number; y?: undefined; } | { k: number; y: number; })[]' is not assignable to type 'never'.",
+        "b.d.ts(3,23): error TS2344: Type '({ y?: undefined; k: number; } | { k: number; y: number; })[]' does not satisfy the constraint 'never'.",
       );
       expect(exitCode).toBe(1);
     });
@@ -4101,6 +4106,19 @@ const kind: number = Shape.kind;
       expect(stdout + stderr).toContain(
         `3 | import { v } from "./dep";\n                      ^\nnote: File is included via import here.\n   at a.ts:3:19`,
       );
+      expect(exitCode).toBe(1);
+    });
+
+    test("don't declare a `?: undefined` property in a later file", async () => {
+      using dir = project({
+        "tsconfig.json": listing(["a.ts", "b.ts", "long.ts"]),
+        "a.ts": `\n\nexport const a = [{ y: 1 }, {}];\n`,
+        "b.ts": `const b = [{ k: 1 }, { k: 2, y: 2 }];\nexport const c: Exclude<(typeof b)[0], { y: number }> = { k: 1, y: 2 };\n`,
+        // So that the other two are small enough to share a task.
+        "long.ts": `export const n = 1;\n${repeat("n;", 5000)}\n`,
+      });
+      const { stdout, stderr, exitCode } = await check(dir, ["--pretty", "--threads", "1"]);
+      expect(stdout + stderr).toContain("on type '{ k: number; y?: undefined; }'\n   at b.ts:1:30");
       expect(exitCode).toBe(1);
     });
 

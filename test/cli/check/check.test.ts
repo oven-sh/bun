@@ -4029,11 +4029,15 @@ const kind: number = Shape.kind;
     ])("gives an exported type its `?: undefined` property for every importer: %s", async (_, body) => {
       using dir = project({
         "a.ts": `function g(): void { ${body} }\nexport const a = [{ k: 1 }, { k: 2, y: 2 }];\n`,
-        "b.ts": `import { a } from "./a";\nexport const b: never = a;\n`,
+        // Object types share such a property only if there's one source file.
+        "b.d.ts": `import { a } from "./a";\ntype Never<T extends never> = T;\nexport type B = Never<typeof a>;\n`,
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, skipLibCheck: false },
+        }),
       });
       const { stdout, exitCode } = await check(dir, ["--threads", "1"]);
       expect(stdout).toBe(
-        "b.ts(2,14): error TS2322: Type '({ y?: undefined; k: number; } | { k: number; y: number; })[]' is not assignable to type 'never'.",
+        "b.d.ts(3,23): error TS2344: Type '({ y?: undefined; k: number; } | { k: number; y: number; })[]' does not satisfy the constraint 'never'.",
       );
       expect(exitCode).toBe(1);
     });
@@ -4104,7 +4108,7 @@ const kind: number = Shape.kind;
       expect(exitCode).toBe(1);
     });
 
-    test("are quoted as the declaration of a `?: undefined` property in a later file", async () => {
+    test("don't declare a `?: undefined` property in a later file", async () => {
       using dir = project({
         "tsconfig.json": listing(["a.ts", "b.ts", "long.ts"]),
         "a.ts": `\n\nexport const a = [{ y: 1 }, {}];\n`,
@@ -4113,8 +4117,7 @@ const kind: number = Shape.kind;
         "long.ts": `export const n = 1;\n${repeat("n;", 5000)}\n`,
       });
       const { stdout, stderr, exitCode } = await check(dir, ["--pretty", "--threads", "1"]);
-      expect(stdout + stderr).toContain("3 | export const a = [{ y: 1 }, {}];\n");
-      expect(stdout + stderr).toContain("at a.ts:3:21");
+      expect(stdout + stderr).toContain("on type '{ k: number; y?: undefined; }'\n   at b.ts:1:30");
       expect(exitCode).toBe(1);
     });
 

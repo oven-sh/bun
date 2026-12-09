@@ -52674,6 +52674,10 @@
     "windows": 900,
     "windows-aarch64": 2100
   },
+  "bundler/bundler_export_star_top_level_await.test.ts": {
+    "default": 900,
+    "asan": 3600
+  },
   "bundler/bundler_import_meta_glob.test.ts": {
     "default": 590,
     "asan": 4500,

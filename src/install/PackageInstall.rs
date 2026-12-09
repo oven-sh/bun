@@ -456,8 +456,8 @@ pub(crate) fn trim_nested_copies(folder: &[u8], src: &[u8]) {
             return;
         };
         let further_up = (path::ancestors(node_modules).skip(2))
-            .take_while(|dir| path::strip_prefix(dir, folder).is_some())
-            .map(|dir| path::Path::from_parts(&[dir, b"node_modules", alias]))
+            .take_while(|ancestor| path::strip_prefix(ancestor, folder).is_some())
+            .map(|ancestor| path::Path::from_parts(&[ancestor, b"node_modules", alias]))
             .find(|candidate| sys::exists_z(candidate));
         let nested = path::Path::from_parts(&[node_modules, alias, b"node_modules"]);
         if further_up.is_some_and(|other| is_copy_of(&other, &copied_from)) {

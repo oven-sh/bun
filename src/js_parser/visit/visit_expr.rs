@@ -2188,14 +2188,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         }
 
         if matches!(e_.target.data, Data::ERequireCallTarget) {
-            let is_import_meta_require = match p.import_meta_require_callee.take() {
-                // The fold does not join every pair of strings: `"./é" + ".json"` is still a sum here.
-                Some(written) if !matches!(e_.args.slice()[0].data, Data::EString(..)) => {
-                    e_.target = written;
-                    return;
-                }
-                written => written.is_some(),
-            };
+            // The fold does not join every pair of strings: `"./é" + ".json"` is still a sum here.
+            if let Some(written) = p.import_meta_require_callee
+                && !matches!(e_.args.slice()[0].data, Data::EString(..))
+            {
+                p.import_meta_require_callee = None;
+                e_.target = written;
+                return;
+            }
 
             e_.can_be_unwrapped_if_unused = E::CallUnwrap::Never;
 
@@ -2214,15 +2214,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     Data::EString(..) => {
                         // require(FOO) => require(FOO)
                         *e = p.transpose_require(first, &state);
-                        if is_import_meta_require && let Data::ERequireString(required) = e.data {
-                            let index = required.import_record_index as usize;
-                            let record = &mut p.import_records.items_mut()[index];
-                            if record.kind == js_ast::ImportKind::Require {
-                                record.flags.insert(
-                                    js_ast::ImportRecordFlags::WRITTEN_AS_IMPORT_META_REQUIRE,
-                                );
-                            }
-                        }
                         return;
                     }
                     Data::EIf(..) => {

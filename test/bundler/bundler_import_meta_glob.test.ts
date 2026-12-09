@@ -258,18 +258,23 @@ describe("bundler", () => {
     run: { stdout: [...invalid.map(message => "TypeError: " + message), "fallback"].join("\n") },
   });
 
-  itBundled("import-meta-glob/AFileThatAssignsToItCallsWhatItAssigned", {
-    entryPoints: ["/entry.ts"],
-    files: {
-      ...modules,
-      "/entry.ts": `
-        const load = () => import.meta.glob("./modules/*.ts", { eager: true });
-        import.meta.glob ??= pattern => "own " + pattern;
-        console.log(load());`,
-    },
-    target: "bun",
-    run: { stdout: "own ./modules/*.ts" },
-  });
+  for (const [name, assigned] of [
+    ["", "import.meta.glob ??="],
+    ["ByIndex", 'import.meta["glob"] ??='],
+  ] as const) {
+    itBundled(`import-meta-glob/AFileThatAssignsToIt${name}CallsWhatItAssigned`, {
+      entryPoints: ["/entry.ts"],
+      files: {
+        ...modules,
+        "/entry.ts": `
+          const load = () => import.meta.glob("./modules/*.ts", { eager: true });
+          ${assigned} pattern => "own " + pattern;
+          console.log(load());`,
+      },
+      target: "bun",
+      run: { stdout: "own ./modules/*.ts" },
+    });
+  }
 
   itBundled("import-meta-glob/NotCalled", {
     entryPoints: ["/entry.ts"],

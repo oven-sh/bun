@@ -113,9 +113,9 @@ bitflags::bitflags! {
         /// The resolver made the import external. A module of the bundle can have the same path: it is not that module.
         const IS_EXTERNAL = 1 << 21;
 
-        /// The source has `import.meta.require(path)`. If the bundle does not hold the module, an ES module keeps
-        /// that call, which finds `path` from the file that the call is in. `__require()` finds it from the chunk
-        /// that holds the runtime.
+        /// The source has `import.meta.require(path)`. If the bundle does not hold the module, the output keeps that
+        /// call (see `Format::keeps_import_meta_require`), which finds `path` from the file that the call is in.
+        /// `__require()` finds it from the chunk that holds the runtime.
         const WRITTEN_AS_IMPORT_META_REQUIRE = 1 << 22;
     }
 }

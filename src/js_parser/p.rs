@@ -473,8 +473,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
 
     pub(crate) import_meta_glob_use: crate::lower::import_meta_glob::ImportMetaGlobUse,
     /// The `import.meta.require` callee that `maybe_rewrite_property_access` has just replaced with the `require` call
-    /// target. `e_call` puts it back before it visits an argument, unless the call is one to link. It takes the
-    /// callee of a call to link after the arguments, which are constants and hold no other call.
+    /// target. `e_call` puts it back unless the call is one to link: before it visits the argument, or after, if the
+    /// argument did not fold to one string. `transpose_require` takes the callee of a call to link. The argument of
+    /// that call is a constant, so it holds no other call.
     pub(crate) import_meta_require_callee: Option<Expr>,
     /// The file assigns `import.meta.require`, so a call of it may not be a call of Bun's function.
     pub(crate) import_meta_require_is_assigned: bool,
@@ -1557,6 +1558,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
 
         match arg.data {
             js_ast::ExprData::EString(mut str_) => {
+                let is_import_meta_require = self.import_meta_require_callee.take().is_some();
+
                 // Ignore calls to require() if the control flow is provably dead here.
                 // We don't want to spend time scanning the required files if they will
                 // never be used.
@@ -1583,7 +1586,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     // We cannot unwrap a require wrapped in a try/catch because
                     // import statements cannot be wrapped in a try/catch and
                     // require cannot return a promise.
-                    && !handles_import_errors;
+                    && !handles_import_errors
+                    // `import.meta.require()` loads the module when the call runs. An import statement
+                    // loads it, or fails to find it, before the file runs.
+                    && !is_import_meta_require;
 
                 if should_unwrap_require {
                     let import_record_index = self.add_import_record_by_range_and_path(
@@ -1656,12 +1662,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     self.source.range_of_string(arg.loc),
                     &path,
                 );
-                self.import_records.items_mut()[import_record_index as usize]
-                    .flags
-                    .set(
-                        bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS,
-                        handles_import_errors,
-                    );
+                let flags =
+                    &mut self.import_records.items_mut()[import_record_index as usize].flags;
+                flags.set(
+                    bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS,
+                    handles_import_errors,
+                );
+                flags.set(
+                    bun_ast::ImportRecordFlags::WRITTEN_AS_IMPORT_META_REQUIRE,
+                    is_import_meta_require,
+                );
                 self.import_records_for_current_part
                     .push(import_record_index);
                 if self.options.features.lists_loads && self.while_loading.functions_around == 0 {

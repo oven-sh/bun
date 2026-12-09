@@ -2803,7 +2803,7 @@ pub(crate) mod __gated_printer {
             if record.kind != ImportKind::Dynamic {
                 self.print_space_before_identifier();
 
-                let is_written_import_meta_require = module_type == bundle_opts::Format::Esm
+                let is_written_import_meta_require = module_type.keeps_import_meta_require()
                     && record
                         .flags
                         .contains(ImportRecordFlags::WRITTEN_AS_IMPORT_META_REQUIRE);

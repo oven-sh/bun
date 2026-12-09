@@ -490,18 +490,52 @@ error: Hello World`,
     });
   }
 
-  itBundled("bun/ImportMetaRequireAssignedInTheFileStaysAtRunTime", {
-    target: "bun",
-    outdir: "/out",
-    files: {
-      "/src/entry.ts": /* ts */ `
-        import.meta.require = (name: string) => "wrapped:" + name;
-        console.log(import.meta.require("./data.json"));
-      `,
-      "/src/data.json": `{ "version": "9.9.9" }`,
-    },
-    run: { file: "/out/entry.js", stdout: "wrapped:./data.json" },
-  });
+  for (const [name, assigned] of [
+    ["", "import.meta.require ="],
+    ["ByIndex", 'import.meta["require"] ='],
+    ["ByTemplateIndex", "import.meta[`require`] ="],
+  ] as const) {
+    itBundled(`bun/ImportMetaRequireAssignedInTheFile${name}StaysAtRunTime`, {
+      target: "bun",
+      outdir: "/out",
+      files: {
+        "/src/entry.ts": /* ts */ `
+          const load = () => import.meta.require("./data.json") + import.meta["require"]("./data.json");
+          ${assigned} (name: string) => " wrapped:" + name;
+          console.log(load());
+        `,
+        "/src/data.json": `{ "version": "9.9.9" }`,
+      },
+      run: { file: "/out/entry.js", stdout: "wrapped:./data.json wrapped:./data.json" },
+    });
+  }
+
+  // An import statement for a package that the parser unwraps would load it, or fail to find it, before the file runs.
+  for (const external of [false, true]) {
+    itBundled(`bun/ImportMetaRequireOf${external ? "External" : ""}UnwrappedPackageLoadsWhenTheCallRuns`, {
+      target: "bun",
+      outdir: "/out",
+      external: external ? ["react"] : [],
+      files: {
+        "/src/entry.ts": /* ts */ `
+          export function version() {
+            return import.meta.require("react").version;
+          }
+          console.log("started");
+          if (process.argv.length > 2) console.log(version());
+        `,
+        "/src/node_modules/react/package.json": `{ "name": "react", "main": "index.js" }`,
+        "/src/node_modules/react/index.js": `console.log("react runs"); exports.version = "18";`,
+      },
+      onAfterBundle(api) {
+        if (external) api.expectFile("/out/entry.js").toContain(`import.meta.require("react")`);
+      },
+      run: [
+        { file: "/out/entry.js", stdout: "started" },
+        ...(external ? [] : [{ file: "/out/entry.js", args: ["call"], stdout: "started\nreact runs\n18" }]),
+      ],
+    });
+  }
 
   itBundled("bun/ImportMetaRequireDefineReplacesTheCallee", {
     target: "bun",
@@ -545,9 +579,9 @@ error: Hello World`,
     },
   });
 
-  // The bundle does not hold these modules. An ES module keeps each call as written, and CommonJS has `require()`.
-  for (const format of ["esm", "cjs"] as const) {
-    itBundled(`bun/ImportMetaRequireOfModuleOutsideTheBundle${format === "esm" ? "Esm" : "Cjs"}`, {
+  // The bundle does not hold these modules. The output keeps each call as written, but CommonJS has `require()`.
+  for (const format of ["esm", "iife", "cjs"] as const) {
+    itBundled(`bun/ImportMetaRequireOfModuleOutsideTheBundle${format[0].toUpperCase()}${format.slice(1)}`, {
       target: "bun",
       format,
       outdir: "/out",
@@ -587,7 +621,7 @@ error: Hello World`,
         "/out/optional-present.cjs": `exports.name = "present";`,
       },
       onAfterBundle(api) {
-        if (format !== "esm") return;
+        if (format === "cjs") return;
         const js = api.readFile("/out/entry.js");
         for (const written of [
           `import.meta.require("external-pkg")`,
@@ -603,9 +637,9 @@ error: Hello World`,
       run: {
         file: "/out/entry.js",
         // In CommonJS, a guarded call of a missing path is what a guarded require() of it is.
-        ...(format === "esm"
-          ? { stdout: "external string present MODULE_NOT_FOUND undefined" }
-          : { partialStdout: "external string " }),
+        ...(format === "cjs"
+          ? { partialStdout: "external string " }
+          : { stdout: "external string present MODULE_NOT_FOUND undefined" }),
       },
     });
   }

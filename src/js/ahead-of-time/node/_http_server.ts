@@ -5927,8 +5927,19 @@ ServerResponse.prototype.write = function (
 
   // An empty chunk reports the count too: Node returns state.length < highWaterMark for every write.
   const buffered = this[kBytesBuffered];
-  return !buffered || buffered < this.writableHighWaterMark;
+  return !buffered || buffered < writableHighWaterMarkOf(this);
 };
+
+// `res.writableHighWaterMark` asks an accessor of the response, which asks one of the socket.
+function writableHighWaterMarkOf(res: $Node.ServerResponse): number {
+  const exchange = res.$exchange;
+  if (exchange !== undefined && IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(res, "writableHighWaterMark")) {
+    const connection = exchange.connection;
+    if (connection !== null && res[kSocket] === connection && readsHighWaterMarksUnseen(connection))
+      return connection._writableState.highWaterMark;
+  }
+  return res.writableHighWaterMark;
+}
 
 function bytesBufferedOf(res: $Node.ServerResponse): number {
   return res[kBytesBuffered] ?? 0;
@@ -5968,7 +5979,7 @@ function addPendingCallback(res: $Node.ServerResponse, callback: $Node.HttpWrite
 
 function flushWriteAccountingNT(res: $Node.ServerResponse) {
   res[kAccountingFlushScheduled] = false;
-  const needsDrain = (res[kBytesBuffered] ?? 0) >= res.writableHighWaterMark;
+  const needsDrain = (res[kBytesBuffered] ?? 0) >= writableHighWaterMarkOf(res);
   res[kBytesBuffered] = 0;
   if (!needsDrain || res.destroyed || res.finished) return;
   const handle = res[kHandle];

@@ -32,7 +32,7 @@ const ACCESSES = [
 
 /** Which parameter of its targets an operand becomes. */
 export function parameterOf(i: Instr, operand: number): number {
-  return i.op === "get" || i.op === "set" ? [1, -1, 2][operand] : operand;
+  return i.op === "get" || i.op === "ownValue" || i.op === "set" ? [1, -1, 2][operand] : operand;
 }
 
 export class Ownership {
@@ -62,7 +62,8 @@ export class Ownership {
     for (const i of plan.options.without.includes("stack") ? [] : plan.owner.keys()) {
       const [c, other] = created(i);
       if (!c || other || i.arms.length > 1 || i.op === "typed" || !plan.onHeap(c) || this.#escaping.has(i)) continue;
-      if (i.args.length <= 32 && !targets(i).some(t => this.#escaping.has(t.params[1]!))) this.onStack.add(i);
+      if (i.args.length <= 32 && !targets(i).some(t => this.#escaping.has(t.params[1]!) || t.result.type.cls.length))
+        this.onStack.add(i);
     }
     const called = new Set<Instance>(Object.values(plan.inference.roots));
     for (const instance of plan.instances) {
@@ -160,6 +161,7 @@ export class Ownership {
     let path = 0n;
     for (const arm of i.arms) {
       const c = arm.type.cls[0];
+      if (arm.how === "trap") continue;
       if (arm.how === "computed" || (arm.how === "element" && !c)) return;
       if (arm.how === "element" || arm.field) path |= this.#bit(arm.field ?? c.elements);
       for (const s of arm.steps ?? []) if ("field" in s) path |= this.#bit(s.field);

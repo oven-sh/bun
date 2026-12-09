@@ -38,6 +38,7 @@ INLINE B unref(P p) {
   HEADER(p) = header - ONE;
   return false;
 }
+INLINE B has_one_owner(P p) { return HEADER(p) > 0 && HEADER(p) < 2 * ONE; }
 INLINE void V_release(V v, int depth) {
   if (V_is_ref(v) && unref(V_P(v))) free_any(V_P(v), depth);
 }
@@ -351,16 +352,21 @@ INLINE void array_advance(P a, u64 size) {
   ((Sequence*)a)->data += size;
   EXTRA(a) = (EXTRA(a) - 4) | SHIFTED;
 }
-OUTLINE void array_grow(P a, u64 count, u32 size) {
+OUTLINE void array_move(P a, u64 count, u32 size) {
   if (count > MAX_LENGTH) die("unsupported: an array index or length outside of 0 to 2^29");
-  u64 bytes = usable_size(i64_max(i64_max(count, LEN(a) * 2ul) * size, 16));
-  if ((EXTRA(a) & 3) != OWNS_DATA || !grow_in_place(DATA(a), bytes)) {
+  u64 bytes = usable_size(i64_max(i64_max(count, LEN(a) * (LEN(a) < 16 ? 3ul : 2ul)) * size, 16));
+  if (bytes <= MAX_SMALL || (EXTRA(a) & 3) != OWNS_DATA || !grow_in_place(DATA(a), bytes)) {
     P data = alloc(bytes);
     copy_bytes(data, DATA(a), (u64)LEN(a) * size);
     array_free(a);
     ((Sequence*)a)->data = P_R(data);
   }
-  EXTRA(a) = i64_min((u32)bytes / size, MAX_LENGTH) << 2 | OWNS_DATA;
+  EXTRA(a) = i64_min(size & (size - 1) ? (u32)bytes / size : bytes >> __builtin_ctz(size), MAX_LENGTH) << 2 | OWNS_DATA;
+}
+OUTLINE void array_grow(P a, u64 count, u32 size) {
+  if (EXTRA(a) || count > 4 || (size != 4 && size != 8)) return array_move(a, count, size);
+  ((Sequence*)a)->data = P_R(new_cell(size == 4 ? 16 : 32, false));
+  EXTRA(a) = 4 << 2 | OWNS_DATA;
 }
 INLINE void array_reserve(P a, u64 count, u32 size) {
   if (UNLIKELY(count > EXTRA(a) >> 2)) array_grow(a, count, size);
@@ -371,4 +377,43 @@ OUTLINE void array_zeroed(P a, u64 count, u64 size) {
   ((Sequence*)a)->data = P_R(bytes > MAX_SMALL ? alloc_pages(bytes, true) : memset(alloc(bytes), 0, bytes));
   LEN(a) = count;
   EXTRA(a) = OWNS_DATA;
+}
+
+// Typed arrays
+
+#define ELEMENT(type) \
+  typedef struct __attribute__((packed)) Element_##type { type v; } Element_##type; \
+  typedef struct __attribute__((packed, may_alias)) { type v; } Aliased_##type;
+ELEMENT(i8) ELEMENT(u8) ELEMENT(i16) ELEMENT(u16) ELEMENT(i32) ELEMENT(u32) ELEMENT(f32) ELEMENT(f64)
+
+INLINE u8 clamp_byte(f64 x) { return x > 255 ? 255 : x > 0 ? nearbyint(x) : 0; }
+static void bytes_adopt(P bytes, P owner, u64 size) {
+  if (LEN(owner) * size > MAX_LENGTH) die("unsupported: a buffer of more than 2^29 bytes");
+  array_free(bytes);
+  *(Sequence*)bytes = (Sequence) { { HEADER(bytes) }, LEN(owner) * size, P_R(DATA(owner)), EXTRA(owner) };
+  EXTRA(owner) = 0;
+}
+static B bytes_view(P view, P bytes, u64 offset, u64 count, u64 size) {
+  if (offset > LEN(bytes) || count > (LEN(bytes) - offset) / size) return false;
+  array_free(view);
+  *(Sequence*)view = (Sequence) { { HEADER(view) }, count, P_R(DATA(bytes) + offset), 0 };
+  return true;
+}
+INLINE i64 bytes_offset(P view, P bytes) { return DATA(view) - DATA(bytes); }
+static void bytes_copy(P to, u64 at, P from, u64 size) { memmove(DATA(to) + at * size, DATA(from), LEN(from) * size); }
+INLINE u64 in_order(u64 bits, u64 size, B big) { return big ? __builtin_bswap64(bits) >> (64 - 8 * size) : bits; }
+INLINE i64 bytes_get(P view, u64 at, u64 size, B big) {
+  u64 bits = 0;
+  memcpy(&bits, DATA(view) + at, size);
+  return in_order(bits, size, big);
+}
+INLINE void bytes_set(P view, u64 at, u64 size, B big, u64 bits) { memcpy(DATA(view) + at, &(u64) { in_order(bits, size, big) }, size); }
+// A NaN with an arbitrary payload would be a pointer once it is in a V.
+INLINE f64 purify(f64 x) { return LIKELY(x == x) ? x : NAN; }
+INLINE f64 bytes_get_float(P view, u64 at, u64 size, B big) {
+  u64 bits = bytes_get(view, at, size, big);
+  return purify(size == 4 ? __builtin_bit_cast(f32, (u32)bits) : from_bits(bits));
+}
+INLINE void bytes_set_float(P view, u64 at, u64 size, B big, f64 x) {
+  bytes_set(view, at, size, big, size == 4 ? __builtin_bit_cast(u32, (f32)x) : __builtin_bit_cast(u64, x));
 }

@@ -3,10 +3,28 @@
 // An instruction is an opcode and one operand, and jumps are relative. Two are longer:
 //   RUN size min max bitmap×8 (lo hi)*     greedy repetition of a set
 //   LOOK size expected body MATCH
+// POINT is a RUN of one code point. A lookbehind matches each character between two STEPs, which move back by one.
 // PEEK is a FORK in front of a CHAR, which it tests before it pushes anything.
 
-const [MATCH, CHAR, RUN, FORK, FORK_LAZY, JUMP, SAVE, UNSET, PROGRESS, START, END, BOUNDARY, BACKREF, LOOK, PEEK] =
-  Array(15).keys();
+const [
+  MATCH,
+  CHAR,
+  RUN,
+  FORK,
+  FORK_LAZY,
+  JUMP,
+  SAVE,
+  UNSET,
+  PROGRESS,
+  START,
+  END,
+  BOUNDARY,
+  BACKREF,
+  LOOK,
+  PEEK,
+  STEP,
+  POINT,
+] = Array(17).keys();
 const UNBOUNDED = 536870912;
 const DIGITS = [48, 57];
 const WORD = [48, 57, 65, 90, 95, 95, 97, 122];
@@ -30,16 +48,26 @@ function pair(a, b, list) {
 /** Also sorts and merges the ranges. */
 function complement(ranges) {
   "use shared";
-  const packed = new Uint32Array(ranges.length >> 1);
-  for (let i = 0; i < packed.length; i++) packed[i] = (ranges[2 * i] << 16) | ranges[2 * i + 1];
+  const packed = new Float64Array(ranges.length >> 1);
+  for (let i = 0; i < packed.length; i++) packed[i] = ranges[2 * i] * 0x200000 + ranges[2 * i + 1];
   const out = newList();
   let next = 0;
   for (const range of packed.sort()) {
-    if (range >>> 16 > next) pair(next, (range >>> 16) - 1, out);
-    next = Math.max(next, (range & 65535) + 1);
+    const from = (range / 0x200000) | 0;
+    if (from > next) pair(next, from - 1, out);
+    next = Math.max(next, (range & 0x1fffff) + 1);
   }
-  return next > 65535 ? out : pair(next, 65535, out);
+  return next > 0x10ffff ? out : pair(next, 0x10ffff, out);
 }
+/** The characters that one atom matches, for the atoms that need Unicode tables. Only the build has those. */
+function rangesFromHost(atom, flags) {
+  const re = new RegExp(`^${atom}$`, flags.replace(/[^iuvs]/g, ""));
+  const ranges = [];
+  for (let c = 0, end = /[uv]/.test(flags) ? 0x110000 : 0x10000; c < end; c++)
+    if (re.test(String.fromCodePoint(c))) ranges.at(-1) === c - 1 ? ranges[ranges.length - 1]++ : ranges.push(c, c);
+  return ranges;
+}
+__native(rangesFromHost, () => undefined);
 function runOf(ranges) {
   "use shared";
   const sorted = complement(complement(ranges));
@@ -55,7 +83,8 @@ function firstCharacters(code, pc, out, seen) {
     seen[pc] = 1;
     const op = code[pc];
     const operand = code[pc + 1] | 0;
-    if (op === MATCH || op === BACKREF) return false;
+    if (op === MATCH || op === BACKREF || op === STEP) return false;
+    if (op === POINT) return !!pair(0xd800, 0xdbff, extend(out, code.slice(pc + 12, pc + operand)));
     if (op === CHAR) pair(operand, operand, out);
     if (op === RUN) extend(out, code.slice(pc + 12, pc + operand));
     if (op === CHAR || (op === RUN && code[pc + 2])) break;
@@ -75,6 +104,10 @@ class PatternCompiler {
     this.groups = 1;
     this.scratch = 256;
     this.error = "";
+    this.unicode = flags.includes("u");
+    this.backward = false;
+    this.needsTables = false;
+    this.names = [];
   }
   eat(text) {
     "use shared";
@@ -97,21 +130,40 @@ class PatternCompiler {
     const escaped = this.eat("\\");
     if (this.at >= this.source.length) this.invalid();
     const letter = this.source.charAt(this.at);
-    let c = this.source.charCodeAt(this.at++) | 0;
+    let c = (this.unicode ? this.source.codePointAt(this.at) : this.source.charCodeAt(this.at)) | 0;
+    this.at += c > 0xffff ? 2 : 1;
     if (escaped) {
       const set = (c | 32) === 100 ? DIGITS : (c | 32) === 119 ? WORD : (c | 32) === 115 ? SPACES : null;
       if (set) return c & 32 ? extend(newList(), set) : complement(set);
       const start = this.at;
-      if (letter === "x" || letter === "u") {
+      if (this.unicode && "pPu".includes(letter) && this.eat("{")) {
+        if (letter === "u") c = this.number(16, 99);
+        else this.needsTables = true;
+        this.until("}");
+      } else if (letter === "x" || letter === "u") {
         const digits = letter === "x" ? 2 : 4;
         const value = this.number(16, digits);
         this.at === start + digits ? (c = value) : (this.at = start);
+        if (this.unicode && c >> 10 === 0x36 && this.eat("\\u")) {
+          const low = this.number(16, 4);
+          low >> 10 === 0x37 ? (c = ((c - 0xd7c0) << 10) | (low & 1023)) : (this.at = start + digits);
+        }
       } else if ("btnvfr".includes(letter)) c = 8 + "btnvfr".indexOf(letter);
-      else if (letter === "0" && this.number(8, 1) < 0) c = 0;
+      else if (letter === "0") c = Math.max(this.number(8, 2), 0);
       else if (letter === "c" || digitValue(c) < 10) this.error = "control and octal escapes in a pattern";
+      else if (this.unicode && !"^$\\.*+?()[]{}|/-".includes(letter)) this.invalid();
     }
-    if (c > 127 && this.flags.includes("i")) this.error = "ignoring the case of non-ASCII text";
+    if (c < 0 || c > 0x10ffff) this.invalid();
+    if (c > 127 && this.flags.includes("i")) this.needsTables = true;
     return pair(c, c);
+  }
+  until(end) {
+    "use shared";
+    const start = this.at;
+    const at = this.source.indexOf(end, start);
+    if (at < 0) this.invalid();
+    this.at = Math.max(at + 1, start);
+    return this.source.slice(start, at);
   }
   folded(ranges) {
     "use shared";
@@ -134,19 +186,32 @@ class PatternCompiler {
         else from[0] > to[0] ? this.invalid() : pair(from[0], to[0], ranges);
       }
     }
-    return runOf(negated ? complement(this.folded(ranges)) : this.folded(ranges));
+    return negated ? complement(this.folded(ranges)) : this.folded(ranges);
   }
   group() {
     "use shared";
-    const look = this.eat("?=") ? 1 : this.eat("?!") ? 0 : -1;
+    const behind = this.eat("?<=") ? 1 : this.eat("?<!") ? 0 : -1;
+    const look = behind >= 0 ? behind : this.eat("?=") ? 1 : this.eat("?!") ? 0 : -1;
     const group = look < 0 && !this.eat("?:") ? this.groups++ : 0;
-    if (this.eat("?")) this.error = "named groups, lookbehind and modifiers in a pattern";
+    if (group && this.eat("?<")) {
+      const name = this.until(">");
+      if (!name || digitValue(name.charCodeAt(0)) < 10) this.invalid();
+      if ([...name].some(c => digitValue(c.charCodeAt(0)) > 35 && !"_$".includes(c))) this.error = "this group name";
+      if (this.names.includes(name)) this.error = "duplicate group names";
+      this.names[group] = name;
+    } else if (this.eat("?")) this.error = "modifiers in a pattern";
     const before = this.groups;
+    const backward = this.backward;
+    if (look >= 0) this.backward = behind >= 0;
     const body = this.alternatives();
+    this.backward = backward;
     if (!this.eat(")")) this.invalid();
-    if (look < 0) return group ? pair(SAVE, 2 * group + 1, extend(pair(SAVE, 2 * group), body)) : body;
-    if (this.groups > before) this.error = "captures in a lookahead";
-    return pair(MATCH, 0, extend(extend(newList(), [LOOK, body.length + 5, look]), body));
+    if (look < 0)
+      return group ? pair(SAVE, 2 * group + !backward, extend(pair(SAVE, 2 * group + backward), body)) : body;
+    // A lookaround forgets how to undo its captures, so these do it.
+    const out = newList();
+    for (let n = 2 * before; n < 2 * this.groups; n++) pair(UNSET, n, out);
+    return pair(MATCH, 0, extend(extend(out, [LOOK, body.length + 5, look]), body));
   }
   atom() {
     "use shared";
@@ -154,22 +219,39 @@ class PatternCompiler {
     if (this.eat("$")) return pair(END, +this.flags.includes("m"));
     if (this.eat("\\b")) return pair(BOUNDARY, 1);
     if (this.eat("\\B")) return pair(BOUNDARY, 0);
-    if (this.eat(".")) return runOf(this.flags.includes("s") ? pair(0, 65535) : complement(NEWLINES));
-    if (this.eat("[")) return this.characterClass();
     if (this.eat("(")) return this.group();
-    if ("*+?".includes(this.source.charAt(this.at))) this.invalid();
+    if ((this.unicode ? "*+?{}]" : "*+?").includes(this.source.charAt(this.at)) || (this.unicode && this.eat("\\-")))
+      this.invalid();
     const digit = digitValue(this.source.charCodeAt(this.at + 1));
-    if (digit > 0 && digit < 10 && this.eat("\\")) {
-      const group = this.number(10, 9);
-      if (group >= this.groups || this.flags.includes("i")) this.error = "this backreference";
-      return pair(BACKREF, 2 * group);
+    const named = (this.unicode || this.source.includes("(?<")) && this.eat("\\k<");
+    if (named || (digit > 0 && digit < 10 && this.eat("\\"))) {
+      const group = named ? this.names.indexOf(this.until(">")) : this.number(10, 9);
+      if (group < 0 || group >= this.groups || this.backward || (this.unicode && this.flags.includes("i")))
+        this.error = "this backreference";
+      return pair(BACKREF, 2 * group + this.flags.includes("i"));
     }
-    const ranges = this.folded(this.character());
-    return ranges.length === 2 && ranges[0] === ranges[1] ? pair(CHAR, ranges[0]) : runOf(ranges);
+    const start = this.at;
+    this.needsTables = this.unicode && this.flags.includes("i");
+    let ranges = this.eat(".")
+      ? complement(this.flags.includes("s") ? newList() : NEWLINES)
+      : this.eat("[")
+        ? this.characterClass()
+        : this.folded(this.character());
+    if (this.needsTables && !this.error)
+      ranges =
+        rangesFromHost(this.source.slice(start, this.at), this.flags) ??
+        ((this.error = "Unicode tables in a run-time pattern"), ranges);
+    const astral = this.unicode && ranges.some(c => c >= 0xd800);
+    const code = ranges.length === 2 && ranges[0] === ranges[1] && !astral ? pair(CHAR, ranges[0]) : runOf(ranges);
+    if (astral) code[0] = POINT;
+    return this.backward ? pair(STEP, +this.unicode, extend(pair(STEP, +this.unicode), code)) : code;
   }
   term() {
     "use shared";
     const firstGroup = this.groups;
+    const starts = text => this.source.startsWith(text, this.at);
+    const asserts =
+      ["^", "$", "\\b", "\\B", "(?<=", "(?<!"].some(starts) || (this.unicode && ["(?=", "(?!"].some(starts));
     let atom = this.atom();
     const start = this.at;
     let min = 0;
@@ -183,6 +265,7 @@ class PatternCompiler {
       if (max < 0) max = UNBOUNDED;
       if (max < min) this.invalid();
     }
+    if (asserts) this.invalid();
     const fork = this.eat("?") ? FORK_LAZY : FORK;
     if (atom.length === 2 && atom[0] === CHAR) atom = runOf(pair(atom[1], atom[1]));
     if (fork === FORK && atom[0] === RUN && atom[1] === atom.length && atom[2] === 1 && atom[3] === 1) {
@@ -197,17 +280,18 @@ class PatternCompiler {
     extend(body, atom);
     const out = newList();
     for (let n = 0; n < min; n++) extend(out, body);
-    const register = --this.scratch;
-    for (let n = optional; n > 0; n--) {
-      pair(fork, n * (body.length + 6) + (max === UNBOUNDED ? 2 : 0), out);
-      pair(PROGRESS, register, extend(pair(SAVE, register, out), body));
-    }
-    return max === UNBOUNDED ? pair(JUMP, -(body.length + 6), out) : out;
+    const consumes = firstCharacters(pair(MATCH, 0, atom), 0, newList(), new Uint8Array(atom.length));
+    const register = consumes ? 0 : --this.scratch;
+    const round = consumes ? body : pair(PROGRESS, register, extend(pair(SAVE, register), body));
+    for (let n = optional; n > 0; n--)
+      extend(pair(fork, n * (round.length + 2) + (max === UNBOUNDED ? 2 : 0), out), round);
+    return max === UNBOUNDED ? pair(JUMP, -(round.length + 2), out) : out;
   }
   alternatives() {
     "use shared";
-    const first = newList();
-    while (!this.error && !"|)".includes(this.source.charAt(this.at))) extend(first, this.term());
+    let first = newList();
+    while (!this.error && !"|)".includes(this.source.charAt(this.at)))
+      first = this.backward ? extend(this.term(), first) : extend(first, this.term());
     if (!this.eat("|")) return first;
     const rest = this.alternatives();
     return extend(
@@ -217,29 +301,61 @@ class PatternCompiler {
   }
 }
 
-function compilePattern(source, given) {
-  "use shared";
-  const flags = [..."dgimsuvy"].filter(flag => given.includes(flag)).join("");
-  const compiler = new PatternCompiler(source, flags);
-  if (flags.length !== given.length) compiler.invalid();
-  if (flags.includes("u") || flags.includes("v") || flags.includes("d"))
-    compiler.error = "the pattern flags d, u and v";
-  const body = pair(MATCH, 0, compiler.alternatives());
-  if (compiler.at < source.length) compiler.invalid();
-  if (2 * compiler.groups > compiler.scratch) compiler.error = "a pattern this large";
-  const ranges = newList();
-  const needsOne = firstCharacters(body, 0, ranges, new Uint8Array(body.length));
-  const first = runOf(ranges);
-  first[2] = +needsOne;
-  const code = new Int32Array(extend(extend(extend(newList(), [compiler.groups]), first), body));
-  return { source, flags, code, error: compiler.error, global: flags.includes("g"), sticky: flags.includes("y") };
+class Pattern {
+  constructor(source, given) {
+    "use shared";
+    const flags = [..."dgimsuvy"].filter(flag => given.includes(flag)).join("");
+    const compiler = new PatternCompiler(source, flags);
+    if (flags.length !== given.length) compiler.invalid();
+    if (flags.includes("v") || flags.includes("d")) compiler.error = "the pattern flags d and v";
+    const body = pair(MATCH, 0, extend(compiler.unicode ? pair(BOUNDARY, 2) : newList(), compiler.alternatives()));
+    if (compiler.at < source.length) compiler.invalid();
+    if (2 * compiler.groups > compiler.scratch) compiler.error = "a pattern this large";
+    const ranges = newList();
+    const needsOne = firstCharacters(body, 0, ranges, new Uint8Array(body.length));
+    const first = runOf(ranges);
+    first[2] = +needsOne;
+    this.code = new Int32Array(extend(extend(extend(extend(newList(), [compiler.groups]), first), body), [0]));
+    this.source = source;
+    this.flags = flags;
+    this.groups = compiler.groups | 0;
+    this.names = compiler.names.length ? compiler.names : undefined;
+    this.error = compiler.error;
+    this.global = flags.includes("g");
+    this.sticky = flags.includes("y");
+  }
 }
+const knownPatterns = new Map();
+/** Called by the compiler. */
+function knownPattern(source, flags) {
+  const key = `${flags}/${source}`;
+  try {
+    if (!knownPatterns.has(key)) knownPatterns.set(key, new Pattern(new RegExp(source, flags).source, flags));
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  return knownPatterns.get(key);
+}
+const recentPatterns = new Map();
+function recentPattern(source, flags) {
+  "use shared";
+  const key = `${flags.length}${flags}${source}`;
+  const recent = recentPatterns.get(key);
+  if (recent) return recent;
+  if (recentPatterns.size === 64) recentPatterns.clear();
+  const pattern = new Pattern(source, flags);
+  recentPatterns.set(key, pattern);
+  return pattern;
+}
+const patternFor = (source, flags) => $fold(knownPattern, source, flags) ?? recentPattern(source, flags);
 
 __native(RegExp, function (source, flags) {
-  if (this === undefined) return source instanceof RegExp && flags === undefined ? source : new RegExp(source, flags);
+  if (!(this instanceof RegExp))
+    return source instanceof RegExp && flags === undefined ? source : new RegExp(source, flags);
   if (source === INTERNAL) this.$$pattern = flags;
-  else if (source instanceof RegExp) this.$$pattern = compilePattern(source.source, `${flags ?? source.flags}`);
-  else this.$$pattern = compilePattern((source === undefined ? "" : `${source}`) || "(?:)", `${flags ?? ""}`);
+  else if (source instanceof RegExp)
+    this.$$pattern = flags === undefined ? source.$$pattern : patternFor(source.source, `${flags}`);
+  else this.$$pattern = patternFor((source === undefined ? "" : `${source}`) || "(?:)", `${flags ?? ""}`);
   this.$$lastIndex = 0;
 });
 const regExpLiteral = pattern => new RegExp(INTERNAL, pattern);
@@ -263,20 +379,25 @@ function advance(re, s) {
   re.$$lastIndex = found ? $c_re_capture(1) : 0;
   return found;
 }
+const capture = (s, n) =>
+  $c_re_capture(2 * n + 1) < 0 ? undefined : $c_str_slice(s, $c_re_capture(2 * n), $c_re_capture(2 * n + 1));
 function addCaptures(out, pattern, s, from) {
-  for (let n = from; n < pattern.code[0]; n++)
-    $push(
-      out,
-      $c_re_capture(2 * n + 1) < 0 ? undefined : $c_str_slice(s, $c_re_capture(2 * n), $c_re_capture(2 * n + 1)),
-    );
+  $reserve(out, out.length + pattern.groups - from);
+  for (let n = from; n < pattern.groups; n++) $push(out, capture(s, n));
   return out;
+}
+function namedCaptures(names, s) {
+  "use shared";
+  const groups = Object.create(null);
+  names.forEach((name, n) => (groups[name] = capture(s, n)));
+  return groups;
 }
 function lastMatch(pattern, s) {
   "use shared";
   const match = addCaptures([], pattern, s, 0);
   match.index = $c_re_capture(0);
   match.input = s;
-  match.groups = undefined;
+  match.groups = pattern.names && namedCaptures(pattern.names, s);
   return match;
 }
 function allMatches(pattern, s, from) {
@@ -301,7 +422,10 @@ function substitute(template, match, index, s) {
     if (c === "&") out += match[0];
     else if (c === "`") out += s.slice(0, index);
     else if (c === "'") out += s.slice(index + match[0].length);
-    else if (group > 0 && group < match.length) {
+    else if (c === "<" && match.groups && template.includes(">", i)) {
+      from = template.indexOf(">", i) + 1;
+      out += match.groups[template.slice(i + 2, from - 1)] ?? "";
+    } else if (group > 0 && group < match.length) {
       out += match[group] ?? "";
       from += +long;
     } else {
@@ -314,28 +438,39 @@ function substitute(template, match, index, s) {
 function plainText(x) {
   return $is(x, "object") ? $c_sys_trap("an object in place of a pattern") : `${x}`;
 }
+function replacementFor(how, pattern, s, start, end) {
+  if (typeof how !== "function") return how.includes("$") ? substitute(how, lastMatch(pattern, s), start, s) : how;
+  const text = $c_str_slice(s, start, end);
+  if (pattern.names) return `${how(...addCaptures([], pattern, s, 0), start, s, namedCaptures(pattern.names, s))}`;
+  if (pattern.groups === 1) return `${how(text, start, s)}`;
+  if (pattern.groups === 2) return `${how(text, capture(s, 1), start, s)}`;
+  if (pattern.groups === 3) return `${how(text, capture(s, 1), capture(s, 2), start, s)}`;
+  return `${how(...addCaptures([], pattern, s, 0), start, s)}`;
+}
 function replaceMatches(s, target, replacement, all) {
-  let matches = [];
-  if (!(target instanceof RegExp)) {
-    const text = plainText(target);
-    for (let i = 0; i <= s.length && (all || !matches.length) && (i = s.indexOf(text, i)) >= 0; i += text.length || 1) {
-      const match = [text];
-      match.index = i;
-      $push(matches, match);
-    }
-  } else if (target.global) matches = allMatches(target.$$pattern, s, (target.$$lastIndex = 0));
-  else if (all) throwTypeError("String.prototype.replaceAll argument must not be a non-global regular expression");
-  else if (advance(target, s)) $push(matches, lastMatch(target.$$pattern, s));
   const how = typeof replacement === "function" ? replacement : `${replacement}`;
   let out = "";
   let from = 0;
-  for (const match of matches) {
-    out +=
-      s.slice(from, match.index) +
-      (typeof how === "function" ? `${how(...match, match.index, s)}` : substitute(how, match, match.index, s));
-    from = match.index + match[0].length;
+  if (target instanceof RegExp) {
+    const pattern = target.$$pattern;
+    if (pattern.global) target.$$lastIndex = 0;
+    else if (all) throwTypeError("String.prototype.replaceAll argument must not be a non-global regular expression");
+    for (let at = 0; pattern.global ? search(pattern, s, at, pattern.sticky) >= 0 : !at && advance(target, s);) {
+      const start = $c_re_capture(0);
+      out += $c_str_slice(s, from, start);
+      from = $c_re_capture(1);
+      out += replacementFor(how, pattern, s, start, from);
+      at = $max(from, start + 1);
+    }
+  } else {
+    const text = plainText(target);
+    for (let i = 0; i <= s.length && (all || !i) && (i = $c_str_find(s, text, i)) >= 0; i += text.length || 1) {
+      out += $c_str_slice(s, from, i);
+      out += typeof how === "function" ? `${how(text, i, s)}` : substitute(how, [text], i, s);
+      from = i + text.length;
+    }
   }
-  return out + s.slice(from);
+  return out + $c_str_slice(s, from, s.length);
 }
 const toRegExp = (x, flags) => (x instanceof RegExp ? x : new RegExp(x === undefined ? x : plainText(x), flags));
 
@@ -363,6 +498,19 @@ implement(RegExp.prototype, {
     return this.$$pattern.sticky;
   },
 });
+for (const [key, flag] of Object.entries({
+  ignoreCase: "i",
+  multiline: "m",
+  dotAll: "s",
+  unicode: "u",
+  hasIndices: "d",
+})) {
+  implement(RegExp.prototype, {
+    get [key]() {
+      return this.$$pattern.flags.includes(flag);
+    },
+  });
+}
 implement(String.prototype, {
   match(target) {
     const re = toRegExp(target);

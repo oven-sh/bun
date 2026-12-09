@@ -1,4 +1,4 @@
-import type { Arm, Class } from "./infer";
+import type { Arm, Class, Instance } from "./infer";
 import type { Node } from "./scope";
 import { NEVER, type Type } from "./types";
 
@@ -32,6 +32,9 @@ export class Instr {
   error?: string;
   /** A store to an object that nothing else can see yet. */
   init = false;
+  instance!: Instance;
+  /** What the last evaluation saw, unless something else that it read has changed since. */
+  inputs?: unknown[];
   constructor(
     public op: string,
     public args: Instr[],

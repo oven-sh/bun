@@ -119,6 +119,18 @@ INLINE i64 round_counter(i64 x) {
 COLD __attribute__((const)) i32 wrap_int32(f64 x) { return isfinite(x) ? (i64)fmod(x, 4294967296.0) : 0; }
 INLINE i32 to_int32(f64 x) { return LIKELY(f64_i64(x) != INT64_MIN) ? f64_i64(x) : wrap_int32(x); }
 INLINE i32 N_int32(N x) { return LIKELY(N_is_int(x)) ? x : (x & 7) == 3; }
+// The guesses of integers.ts. Each returns whether the result is an integer.
+INLINE B is_safe(i64 x) { return (u64)x + SAFE <= 2 * SAFE; }
+INLINE B guess_f64(f64 x, i32* out) { return __builtin_bit_cast(u64, (f64)(*out = _mm_cvttsd_si32(_mm_set_sd(x)))) == __builtin_bit_cast(u64, x); }
+INLINE B guess_V(V x, i32* out) { return guess_f64(V_f64(x), out); }
+INLINE B guess_i64(i64 x, i32* out) { return (*out = x) == x; }
+INLINE B guess_N(N x, i32* out) { return guess_i64(x, out); }
+INLINE B guess_add(i64 a, i64 b, i64* out) { return *out = a + b, true; }
+INLINE B guess_subtract(i64 a, i64 b, i64* out) { return *out = a - b, true; }
+INLINE B guess_multiply(i64 a, i64 b, i64* out) { return !__builtin_mul_overflow(a, b, out) && (LIKELY(*out) || (a | b) >= 0); }
+INLINE B guess_mod(i64 a, i64 b, i64* out) { return b > 0 && ((*out = a % b) || a >= 0); }
+INLINE B guess_min(i64 a, i64 b, i64* out) { return *out = i64_min(a, b), true; }
+INLINE B guess_max(i64 a, i64 b, i64* out) { return *out = i64_max(a, b), true; }
 INLINE f64 num_fround(f32 x) { return x; }
 INLINE i64 num_imul(u32 a, u32 b) { return (i32)(a * b); }
 INLINE i64 num_clz(u32 x) { return x ? __builtin_clz(x) : 32; }
@@ -173,240 +185,8 @@ INLINE i64 hash_value(V v) {
   if (V_is_number(v)) return f64_truthy(V_f64(v)) ? mix(v) : 0;
   return is_string(v) ? str_hash(V_P(v)) : mix(v);
 }
-INLINE u64 f64_index(f64 x) { return LIKELY(f64_i64(x) == x) ? f64_i64(x) : -1; }
-INLINE u64 N_index(N x) { return x == INT64_MIN + 6 ? 0 : x; }
-PURE u64 key_index(P key) {
-  if (TAG(key) != STRING_TAG || LEN(key) - 1 >= 10 || (LEN(key) > 1 && str_code(key, 0) == '0')) return -1;
-  u64 index = 0;
-  for (u64 n = 0; n < LEN(key); n++) {
-    u64 digit = str_code(key, n) - '0';
-    if (digit > 9) return -1;
-    index = index * 10 + digit;
-  }
-  return index < UINT32_MAX ? index : -1;
-}
-INLINE u64 V_index(V v) {
-  if (LIKELY(V_is_number(v))) return f64_index(V_f64(v));
-  if (v < 16) return -1;
-  if (key_index(V_P(v)) == -1) die("unsupported: a computed name on an array or string");
-  return key_index(V_P(v));
-}
 
-// Side tables hold the properties that have no fixed offset, in insertion order. A deleted entry has no key.
-
-#define HOLE 4
-typedef struct __attribute__((packed)) Entry { R key; V value; } Entry;
-typedef struct Table { u32 length, capacity; R index; Entry entries[]; } Table;
-typedef struct TableRef { R table; } TableRef;
-#define TABLE(ref) ((Table*)R_P((ref)->table))
-#define EACH_ENTRY(e, t) \
-  if (t) \
-    for (Entry* e = (t)->entries; e < (t)->entries + (t)->length; e++) \
-      if (e->key)
-
-INLINE u32 index_mask(Table* t) { return ~0u >> (__builtin_clz(t->capacity) - 1); }
-static void index_insert(Table* t, Entry* e) {
-  u32 *index = (u32*)R_P(t->index), at = hash_value(e->key);
-  while (index[at & index_mask(t)]) at++;
-  index[at & index_mask(t)] = P_R((P)e);
-}
-OUTLINE Entry* table_search(Table* t, P key) {
-  if (!t || t->length <= 8) {
-    EACH_ENTRY(e, t) if (strict_equals(e->key, P_V(key))) return e;
-    return 0;
-  }
-  if (!t->index) {
-    u64 bytes = 4 * (index_mask(t) + 1ul);
-    t->index = P_R(memset(alloc(bytes), 0, bytes));
-    EACH_ENTRY(e, t) index_insert(t, e);
-  }
-  for (u32 at = hash_value(P_V(key));; at++) {
-    Entry* e = (Entry*)R_P(((u32*)R_P(t->index))[at & index_mask(t)]);
-    if (!e || strict_equals(e->key, P_V(key))) return e;
-  }
-}
-// Without computed keys, every key is in the image and compares by address.
-INLINE Entry* table_find(Table* t, P key, B computed) {
-  if (computed) return table_search(t, key);
-  EACH_ENTRY(e, t) if (e->key == P_R(key)) return e;
-  return 0;
-}
-// Where each field was last found.
-static u32 table_hints[4096];
-OUTLINE V table_get_slow(Table* t, P key, B computed, u32 hint) {
-  Entry* e = table_find(t, key, computed);
-  if (e) table_hints[hint] = e - t->entries;
-  return e ? e->value : HOLE;
-}
-INLINE V table_get(TableRef* ref, P key, B computed, u32 hint) {
-  Table* t = TABLE(ref);
-  if (!t) return HOLE;
-  u32 n = table_hints[hint];
-  return LIKELY(n < t->length && t->entries[n].key == P_R(key)) ? t->entries[n].value : table_get_slow(t, key, computed, hint);
-}
-INLINE void table_dealloc(Table* t) {
-  if (t && t->index) dealloc(R_P(t->index));
-  if ((u64)t >= HEAP) dealloc((P)t);
-}
-OUTLINE void table_set(TableRef* ref, P key, B computed, V value) {
-  Table* t = TABLE(ref);
-  Entry* found = table_find(t, key, computed);
-  if (found) {
-    V old = found->value;
-    found->value = value;
-    return V_release(old, 0);
-  }
-  if (!t || t->length == t->capacity) {
-    u64 capacity = 2;
-    EACH_ENTRY(e, t) capacity += 2;
-    Table* grown = (Table*)alloc(sizeof(Table) + capacity * sizeof(Entry));
-    *grown = (Table) { 0, capacity };
-    EACH_ENTRY(e, t) grown->entries[grown->length++] = *e;
-    table_dealloc(t);
-    ref->table = P_R((P)(t = grown));
-  }
-  retain(key);
-  t->entries[t->length++] = (Entry) { P_R(key), value };
-  if (t->index) index_insert(t, &t->entries[t->length - 1]);
-}
-static void table_delete(TableRef* ref, V name) {
-  P key = to_string(name);
-  Entry* e = table_search(TABLE(ref), key);
-  str_release(key);
-  if (!e) return;
-  str_release(R_P(e->key));
-  e->key = 0;
-  V_release(e->value, 0);
-}
-static void table_free(TableRef* ref, int depth) {
-  Table* t = TABLE(ref);
-  EACH_ENTRY(e, t) {
-    str_release(R_P(e->key));
-    V_release(e->value, depth);
-  }
-  table_dealloc(t);
-}
-INLINE void table_visit(TableRef* ref, void visit(P)) {
-  EACH_ENTRY(e, TABLE(ref)) if (V_is_ref(e->value)) visit(V_P(e->value));
-}
-
-// Reflection, for the classes that are accessed by computed key or enumerated.
-
-enum { REP_B, REP_R, REP_i32, REP_N32, REP_i64, REP_N, REP_f64, REP_V };
-typedef struct Member { R key; u32 offset; u8 rep; B enumerable, writable, accessor; } Member;
-typedef struct Description {
-  const Member* members;
-  // The keys of built-in prototypes. Their values are not compiled in.
-  const R* builtins;
-  R proto;
-  u32 table;
-  B error;
-} Description;
-static const Description descriptions[TAG_COUNT];
-#define DESCRIPTION(o) (&descriptions[TAG(o)])
-
-static V member_get(P o, const Member* m) {
-  if (m->accessor) die("unsupported: a computed access to an accessor");
-  o += m->offset;
-  switch (m->rep) {
-  case REP_B: return 2 + *o;
-  case REP_R: return UNTYPED(R, o);
-  case REP_i32: return i64_V(UNTYPED(i32, o));
-  case REP_N32: return N_V(N32_N(UNTYPED(N32, o)));
-  case REP_f64: return f64_V(UNTYPED(f64, o));
-  case REP_V: return UNTYPED(V, o);
-  }
-  return N_V(UNTYPED(N, o));
-}
-static void member_set(P o, const Member* m, V value) {
-  V old = member_get(o, m);
-  o += m->offset;
-  switch (m->rep) {
-  case REP_B: *o = value == 3; break;
-  case REP_R: UNTYPED(R, o) = value; break;
-  case REP_i32:
-  case REP_N32: UNTYPED(N32, o) = N_N32(V_N(value)); break;
-  case REP_f64: UNTYPED(f64, o) = V_f64(value); break;
-  case REP_V: UNTYPED(V, o) = value; break;
-  default: UNTYPED(N, o) = V_N(value);
-  }
-  V_release(old, 0);
-}
-static const Member* find_member(P o, P key) {
-  for (const Member* m = DESCRIPTION(o)->members; m->key; m++)
-    if (strict_equals(m->key, P_V(key))) return m;
-  return 0;
-}
-INLINE Table* table_of(P o) { return DESCRIPTION(o)->table ? TABLE((TableRef*)(o + DESCRIPTION(o)->table)) : 0; }
-static V lookup(P o, V name, B own, B presence) {
-  P key = to_string(name);
-  V value = HOLE;
-  for (; o && value == HOLE; o = own ? 0 : R_P(DESCRIPTION(o)->proto)) {
-    const Member* m = find_member(o, key);
-    Entry* e = m ? 0 : table_search(table_of(o), key);
-    value = m ? (presence && m->accessor ? 0 : member_get(o, m)) : e ? e->value : HOLE;
-    for (const R* builtin = DESCRIPTION(o)->builtins; !own && value == HOLE && *builtin; builtin++) {
-      if (!strict_equals(*builtin, P_V(key))) continue;
-      if (!presence) die("unsupported: a computed read of a member of a built-in prototype");
-      value = 0;
-    }
-  }
-  str_release(key);
-  return value;
-}
-OUTLINE V reflect_get(P o, V name, B known_own) {
-  V value = lookup(o, name, known_own, false);
-  if (known_own && value == HOLE) die("unsupported: a property was deleted while a built-in was walking the object");
-  return value == HOLE ? 0 : value;
-}
-OUTLINE B reflect_has(P o, V name, B own) { return lookup(o, name, own, true) != HOLE; }
-static B key_is(P key, const char* name) {
-  if (TAG(key) != STRING_TAG || LEN(key) != strlen(name)) return false;
-  for (u64 n = 0; name[n]; n++)
-    if (str_code(key, n) != name[n]) return false;
-  return true;
-}
-OUTLINE void reflect_set(P o, V name, V value) {
-  P key = to_string(name);
-  const Member *own = find_member(o, key), *m = own;
-  P holder = o;
-  while (!m && DESCRIPTION(holder)->proto) m = find_member(holder = R_P(DESCRIPTION(holder)->proto), key);
-  if (m ? !m->writable : *DESCRIPTION(holder)->builtins && key_is(key, "__proto__")) die("unsupported: a computed store to an accessor or read-only property");
-  if (own) member_set(o, own, value);
-  else table_set((TableRef*)(o + DESCRIPTION(o)->table), key, true, value);
-  str_release(key);
-}
-static B is_enumerable(P o, P key) { return !DESCRIPTION(o)->error || !(key_is(key, "message") || key_is(key, "cause")); }
-static void copy_property(P to, P from, R key, V value) {
-  if (value == HOLE || !is_enumerable(from, R_P(key))) return;
-  if (V_is_ref(value)) retain(V_P(value));
-  reflect_set(to, key, value);
-}
-OUTLINE void reflect_copy(P to, P from) {
-  for (const Member* m = DESCRIPTION(from)->members; m->key; m++)
-    if (m->enumerable) copy_property(to, from, m->key, member_get(from, m));
-  EACH_ENTRY(e, table_of(from)) copy_property(to, from, e->key, e->value);
-}
-static int by_index(const void* a, const void* b) { return key_index(R_P(UNTYPED(R, a))) < key_index(R_P(UNTYPED(R, b))) ? -1 : 1; }
-static void add_key(P out, P receiver, P holder, P key, B indices) {
-  if (TAG(key) != STRING_TAG || (key_index(key) != -1) != indices || !is_enumerable(holder, key)) return;
-  for (; receiver != holder; receiver = R_P(DESCRIPTION(receiver)->proto))
-    if (reflect_has(receiver, P_V(key), true)) return;
-  retain(key);
-  array_reserve(out, LEN(out) + 1, 4);
-  UNTYPED(R, DATA(out) + 4ul * LEN(out)++) = P_R(key);
-}
-OUTLINE void reflect_keys(P out, P receiver, B inherited) {
-  for (P o = receiver; o; o = inherited ? R_P(DESCRIPTION(o)->proto) : 0) {
-    for (int indices = 1; indices >= 0; indices--) {
-      u64 start = LEN(out);
-      for (const Member* m = DESCRIPTION(o)->members; m->key; m++)
-        if (m->enumerable) add_key(out, receiver, o, R_P(m->key), indices);
-      EACH_ENTRY(e, table_of(o)) add_key(out, receiver, o, R_P(e->key), indices);
-      if (indices && LEN(out) > start) qsort(DATA(out) + 4 * start, LEN(out) - start, 4, by_index);
-    }
-  }
-}
+#include "object.h"
 
 // The process
 
@@ -414,6 +194,12 @@ static int argument_count;
 static char** arguments;
 static i64 sys_argc(void) { return argument_count; }
 static P sys_arg(i64 n) { return str_decode((u8*)arguments[n], strlen(arguments[n])); }
+static P sys_environment(i64 n) { return environ[n] ? str_decode((u8*)environ[n], strlen(environ[n])) : 0; }
+static void assume_unset(P name) {
+  char* bytes = str_encode(name, &(u64) { 0 });
+  if (getenv(bytes)) die(str_encode(str_add(str_ascii("this program was built for an environment without "), name), &(u64) { 0 }));
+  dealloc(bytes);
+}
 static void sys_write(int fd, P s) {
   u64 length;
   char* bytes = str_encode(s, &length);
@@ -479,8 +265,8 @@ int main(int argc, char** argv) {
   argument_count = argc;
   arguments = argv;
   started = sys_clock(true);
-  if (mmap((P)IMAGE, HEAP_END - IMAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) != (P)IMAGE
-    || mprotect((P)STACK_BOTTOM, HEAP_END - STACK_BOTTOM, PROT_READ | PROT_WRITE)
+  if (mmap((P)IMAGE, HEAP_END + 4096 - IMAGE, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0) != (P)IMAGE
+    || mprotect((P)STACK_BOTTOM, HEAP_END + 4096 - STACK_BOTTOM, PROT_READ | PROT_WRITE)
     || mremap(image_bytes, IMAGE_SIZE, IMAGE_SIZE, MREMAP_MAYMOVE | MREMAP_FIXED, IMAGE) != (P)IMAGE)
     die("cannot map the heap");
   static char signal_stack[1 << 16];

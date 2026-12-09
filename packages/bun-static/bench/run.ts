@@ -1,4 +1,4 @@
-// bun bench/run.ts --bun <release bun> --out <directory> [--runs 7] [--variants a,b] [--reuse a,b] [workload...]
+// bun bench/run.ts --bun <release bun> --out <directory> [--runs 7] [--variants a,b] [--reuse a,b] [workload or group...]
 
 import { $ } from "bun";
 import { existsSync, mkdirSync, rmSync, statSync } from "node:fs";
@@ -20,7 +20,9 @@ if (!(+values.runs >= 1)) throw new Error(`--runs must be at least 1, not "${val
 const out = resolve(values.out);
 const root = join(import.meta.dir, "..");
 const variants = values.variants.split(",");
-const selected = workloads.filter(w => !positionals.length || positionals.includes(w.name));
+const selected = workloads.filter(
+  w => !positionals.length || positionals.includes(w.name) || positionals.includes(w.group),
+);
 const cc = process.env.CC ?? "clang";
 mkdirSync(out, { recursive: true });
 await $`${cc} -O2 ${import.meta.dir}/measure.c -o ${out}/measure`;
@@ -50,7 +52,7 @@ async function buildCommand(w: Workload, variant: string, exe: string): Promise<
   await Bun.write(entry, `${source}\nexport {};`);
   const bunFlags = { "jit": ["--no-aot"], "aot": [], "aot-smol": ["--compile-exec-argv=--smol"] }[variant];
   if (bunFlags) return [values.bun, "compile", ...bunFlags, entry, "--outfile", exe];
-  const flags = w.allowTraps ? ["--allow-traps"] : [];
+  const flags = w.allowTraps ? ["--allow-traps", "--assume-env"] : [];
   if (variant === "check") flags.push("--check");
   if (variant === "naive") flags.push("--without=values,stack,borrow");
   return [process.execPath, join(root, "cli.ts"), entry, "-o", exe, "--keep", `${exe}.src`, ...flags];
@@ -80,10 +82,12 @@ console.log(["CPU s / peak MB", ...variants].map(s => s.padEnd(16)).join(""));
 for (const w of selected) {
   const row = cells.filter(cell => cell.w === w);
   const runnable = new Set(row.filter(cell => existsSync(cell.exe)));
+  const args = w.input ? [...w.args, `${out}/${w.name}.input`] : w.args;
+  if (w.input) await Bun.write(args.at(-1)!, w.input());
   let expected: string | undefined;
   for (let run = 0; run < +values.runs; run++) {
     for (const cell of run % 2 ? [...runnable].reverse() : runnable) {
-      const { exitCode, stdout, stderr } = await $`${out}/measure ${cell.exe} ${w.args}`
+      const { exitCode, stdout, stderr } = await $`${out}/measure ${cell.exe} ${args}`
         .env({ BUN_STATIC_STATS: "1" })
         .nothrow()
         .quiet();

@@ -10,6 +10,8 @@ bun cli.ts app.ts -o app --explain   # Linux x64, needs clang (or $CC)
 
 **The build runs the program's top-level code**, up to the first statement that touches the outside world.
 As with a build script, only compile code that you would run.
+With `--assume-env`, reading `process.env` does not count as touching it: the variables read are taken to be unset,
+and the executable refuses to start if one is set. An alias of `process.env` made during the build cannot be read at run time.
 
 ## Design
 
@@ -34,6 +36,13 @@ Each class gets the cheapest strategy that the compiler can prove correct:
 
 Rust can borrow because it forbids mutation of what is aliased. JavaScript allows that, but the whole program is known:
 a reference is borrowed if nothing that runs during its lifetime can overwrite a field on the path it was loaded through.
+
+Four more things are moved out of run time:
+
+- **Property keys are types** (`src/keys.ts`). A computed key is a set of names where possible, and `to[k] = from[k]` is typed key by key.
+- **Patterns that the build knows become C** (`src/patterns.ts`). The others are interpreted.
+- **`s += x` appends in place** when the string has one owner, like Rust's `String`.
+- **Loops get an integer copy** (`src/integers.ts`), which jumps to the general copy when a guess fails.
 
 ## Annotations
 
@@ -70,23 +79,37 @@ The Rust versions of trees and symbolic use `Box` and `Rc`, not an arena.
 
 ## Limits
 
-- **Refused by the build:** Bun, Node and Web APIs other than `console.log`, `process.argv`, `readFileSync` and clocks.
-  `eval`, `Proxy`, `BigInt`, `Date` objects, weak collections, `ArrayBuffer`, async generators, classes and property
-  descriptors made at run time, replacing a built-in, and built-ins that `runtime/prelude.js` lacks. `--allow-traps` turns most of these into aborts.
-- **Aborts when reached:** stack overflow, `console.log` of an object, a computed key that finds an accessor or a member of
-  a built-in prototype, a negative array index in a store, an integer counter past 2^62.
+- **Refused by the build:** Bun, Node and Web APIs other than those in `HOST` of `runtime/library.js`. `eval`, `Proxy`, `BigInt`,
+  `Date` objects, async generators, `error.stack`, extending `Array`, replacing a built-in, and classes, prototypes, symbols
+  and accessor descriptors made at run time. `--allow-traps` turns most of these into aborts.
+- A module that calls the host while it initializes, `Math.random()` included, moves all later initialization to run time,
+  where its classes are then refused.
+- **Aborts when reached, which input can cause:** a computed key that finds a member of a built-in prototype
+  (`words["constructor"]`), stack overflow, a store to something read-only, wrapper objects, `console.log` of an object,
+  a store at a negative index into an array of a value class, some case folding outside of ASCII, and the other `unsupported` messages in `runtime/`.
 - **Differs silently:** the text of errors that the engine throws, some TDZ and `super()` errors, patched iteration
   protocols, and other corners. `test/corpus.ts` lists the programs that differ.
+- A weak collection keeps a key that is in a cycle, in a second weak collection or held by its value, until the collection is freed.
 - Every file is compiled as a strict module. There are no ropes, so prepending to a string in a loop is quadratic.
-- Inference does not scale to code that copies objects by computed key, or to large programs.
+- Generic code that mixes the types of unrelated objects can make a build take minutes, or give up.
 - One thread. The heap is at a fixed address in the low 4 GB, so it has no ASLR. `Map` hashing is not seeded.
   An object with more references than its header can count is never freed.
+
+Known bugs:
+
+- Wrong answers: `instanceof` on host objects is false. An enumerable `stack` of an error is not listed. A computed store or
+  `Object.assign` passes by built-in accessors such as `lastIndex`, and by an inherited read-only property in a side table.
+  Some invalid run-time patterns throw no `SyntaxError`.
+- Needless aborts: a store to a sealed array, copying or overwriting an own `__proto__`, defining a computed key over an inherited
+  accessor or read-only property.
+- Needless refusals: a named import of a host accessor such as `argv`, `require` at run time, copying into `process.env`.
 
 ## Test and measure
 
 ```sh
 bun test --timeout 60000 ./test/static.test.ts
-bun test/fuzz.ts 0 500
+bun test/fuzz.ts 0 500 graph   # or keys, strings, numbers, patterns
+bun test/packages.ts <directory>
 bun test/corpus.ts results.json odd
 JETSTREAM=<WebKit>/PerformanceTests/JetStream2 bun bench/run.ts --bun <release bun>
 ```

@@ -10,6 +10,7 @@ const { values, positionals } = parseArgs({
     "check": { type: "boolean" },
     "no-collector": { type: "boolean" },
     "allow-traps": { type: "boolean" },
+    "assume-env": { type: "boolean" },
     "without": { type: "string" },
     "keep": { type: "string" },
   },
@@ -18,10 +19,10 @@ const without = values.without?.split(",") ?? [];
 if (
   positionals.length !== 1 ||
   !values.outfile ||
-  without.some(name => !/^(values|stack|borrow|regions)$/.test(name))
+  without.some(name => !/^(values|stack|borrow|regions|integers|patterns)$/.test(name))
 ) {
   console.error(`usage: bun cli.ts <entry> -o <outfile> [--explain] [--check] [--no-collector] [--allow-traps]
-  [--without values,stack,borrow,regions] [--keep <directory>]`);
+  [--assume-env] [--without values,stack,borrow,regions,integers,patterns] [--keep <directory>]`);
   process.exit(2);
 }
 
@@ -31,6 +32,7 @@ try {
     check: values.check,
     noCollector: values["no-collector"],
     allowTraps: values["allow-traps"],
+    assumeEnv: values["assume-env"],
     without,
     keep: values.keep,
   });

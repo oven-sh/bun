@@ -37,6 +37,15 @@ const implicitVar = (fn: Fn, name: string) => fn.scope.parent!.vars.get(name);
 export const isVariadic = (fn: Fn) =>
   !!implicitVar(fn, "arguments")?.refs.length || fn.node.params?.at(-1)?.type === "RestElement";
 export const usesThis = (fn: Fn) => !!implicitVar(fn, "this")?.refs.length;
+/** Whether a method looks like a part of a constructor. */
+export const initializesThis = ({ prelude, node }: Fn) =>
+  !prelude &&
+  !node.async &&
+  !node.generator &&
+  node.type !== "ArrowFunctionExpression" &&
+  node.body.body.filter((s: Node) => s.expression?.left?.object?.type === "ThisExpression").length > 2;
+export const takesKey = (fn: Fn) =>
+  fn.node.params?.some((p: Node) => p.v?.refs.some(({ node }: Var["refs"][0]) => node.parent.property === node));
 export const hasDirective = (fn: Fn, text: string) => fn.prelude && fn.node.body.body?.[0]?.directive === text;
 
 let nextSite = 1;
@@ -72,6 +81,14 @@ export class Lowering {
     this.receiver = this.emit("param", [], 1);
     const args = Array.from({ length: argc === SPREAD ? 1 : argc }, (_, i) => this.emit("param", [], i + 2));
     if (n.async && n.generator) this.unsupported("async generators");
+    const expected = code.root.fn === fn && code.root.receiver;
+    if (expected) {
+      const fits =
+        typeof expected === "string"
+          ? this.is(this.receiver, expected)
+          : this.emit("instanceof", [this.receiver, this.const(expected)]);
+      this.if(fits, undefined, () => this.helper("throwTypeError", this.const("Incompatible receiver")));
+    }
     if (fn.self) this.initialize(fn.self, this.self);
     if (usesThis(fn)) this.initialize(implicitVar(fn, "this")!, this.receiver);
     const body = () => {
@@ -137,6 +154,13 @@ export class Lowering {
   get(object: Reg, key: Reg) {
     this.emit("nonnull", [object]);
     return this.emit("get", [object, key]);
+  }
+  copy(to: Reg, from: Reg, except: Reg[] = []) {
+    this.if(
+      this.is(from, "%plain"),
+      () => this.emit("copy", [to, from]),
+      () => this.helper("assignSlowly", to, from, ...except),
+    );
   }
   invoke(object: Reg, key: string, ...regs: Reg[]) {
     return this.call(this.get(object, this.const(key)), object, { regs, spread: false });
@@ -347,7 +371,7 @@ export class Lowering {
         for (const q of p.properties) {
           if (q.type === "RestElement") {
             const rest = this.emit("object", [], { keys: [] });
-            this.emit("copy", [rest, value]);
+            this.copy(rest, value, keys);
             for (const key of keys) this.emit("delete", [rest, key]);
             this.bind(q.argument, rest, declaring);
           } else {
@@ -379,7 +403,12 @@ export class Lowering {
         if (p.type === "CallExpression") return p.callee.property?.name === "apply" && p.arguments[1] === node;
         const q = p.parent;
         const isRead =
-          q.left === p ? /Binary|Logical/.test(q.type) : /Binary|Logical|Conditional|Declarator/.test(q.type);
+          q.left === p
+            ? /Binary|Logical/.test(q.type)
+            : /Binary|Logical|Conditional|Declarator|If|Switch|Return/.test(q.type) ||
+              q.right === p ||
+              q.operator === "!" ||
+              q.arguments?.includes(p);
         return (
           p.object === node && isRead && (p.computed ? p.property.type === "Literal" : p.property.name === "length")
         );
@@ -390,14 +419,17 @@ export class Lowering {
       else this.bind(target, this.emit("array", regs.slice(from)), true);
     };
     const all = implicitVar(this.fn, "arguments");
-    // `arguments` is an array here, which only these uses cannot tell.
+    // These uses cannot tell `arguments` from an array.
     const asList = ({ parent: p }: Node): boolean =>
       (p.init?.v === all && p.id.v?.refs.every((r: Var["refs"][0]) => asList(r.node))) ||
       /^(SpreadElement|ForOfStatement)$/.test(p.type) ||
       p.computed ||
       /^(length|apply|call|from)$/.test((p.callee ?? p).property?.name);
-    if (all?.refs.some(r => !asList(r.node))) this.unsupported("this use of arguments");
-    if (all?.refs.length) list({ v: all }, 0);
+    if (all?.refs.some(r => !asList(r.node))) {
+      const object = this.emit("array", spread ? [] : regs, this.snapshot.prelude("ARGUMENTS"));
+      if (spread) this.helper("append", object, regs[0]);
+      this.initialize(all, object);
+    } else if (all?.refs.length) list({ v: all }, 0);
     this.fn.node.params.forEach((p: Node, i: number) => {
       if (p.type === "RestElement") list(p.argument, i);
       else this.bind(p, spread ? this.get(regs[0], this.const(i)) : (regs[i] ?? this.const(undefined)), true);
@@ -679,7 +711,7 @@ export class Lowering {
   }
   intrinsic(name: string, nodes: Node[]): Reg {
     if (name === "is") return this.is(this.expr(nodes[0]), "%" + nodes[1].value);
-    if (name === "unsupported") return this.unsupported(nodes[0].value);
+    if (name === "unsupported") return this.unsupported(nodes[0].value ?? this.global(nodes[0].v)!.value);
     if (name === "call") return this.call(this.expr(nodes[0]), this.expr(nodes[1]), this.args(nodes.slice(2)));
     if (name === "load") return this.emit("load", [this.expr(nodes[0])], HIDDEN + nodes[1].value);
     if (name === "store")
@@ -690,6 +722,8 @@ export class Lowering {
       return this.emit("call", [regs[0], this.const(undefined)], { [name]: true });
     }
     if (name === "min" || name === "max") return this.emit("binary", regs, name);
+    if (name === "define") return this.emit("set", regs, "define");
+    if (name === "keys") return this.emit("keys", regs.slice(0, 2), nodes[2].value);
     if (name === "hasOwn") return this.emit("has", regs, "own");
     return name.startsWith("c_") ? this.emit("native", regs, name.slice(2)) : this.emit(name, regs);
   }
@@ -741,21 +775,40 @@ export class Lowering {
     const values: Reg[] = [];
     let object: Reg | undefined;
     let tag = "";
+    const nameOf = (p: Node) => (p.key && !p.computed ? String(p.key.name ?? p.key.value) : undefined);
+    const isDescriptor = n.properties.some((p: Node) => /^(enumerable|writable|configurable)$/.test(nameOf(p)!));
+    const shape = { keys, accessors: new Map<string, PropertyDescriptor>(), bare: false, open: isDescriptor };
     for (const p of n.properties) {
-      const name = p.key && !p.computed ? String(p.key.name ?? p.key.value) : undefined;
-      if (p.kind === "get" || p.kind === "set" || name === "__proto__")
-        return this.unsupported("an accessor or __proto__ in a run-time object literal");
+      const name = nameOf(p);
+      if (name === "__proto__") {
+        if (p.value.raw !== "null") return this.unsupported("__proto__ in a run-time object literal");
+        shape.bare = shape.open = true;
+        continue;
+      }
+      if (p.kind === "get" || p.kind === "set") {
+        const slot = (kind: string) => `${HIDDEN}${kind} ${name}`;
+        if (object !== undefined || name === undefined || keys.includes(slot(p.kind)))
+          return this.unsupported("this accessor in a run-time object literal");
+        if (!keys.includes(name)) values[keys.push(name) - 1] = this.const(undefined);
+        values[keys.push(slot(p.kind)) - 1] = this.expr(p.value);
+        shape.accessors.set(
+          name,
+          this.snapshot.prelude("accessorFor")(...["get", "set"].map(kind => keys.find(key => key === slot(kind)))),
+        );
+        shape.open = true;
+        continue;
+      }
       if (object === undefined && name !== undefined && !keys.includes(name)) {
         keys.push(name);
         values.push(this.expr(p.value));
         if (/^(kind|type|tag)$/.test(name) && p.value.type === "Literal") tag += p.value.raw;
         continue;
       }
-      object ??= this.emit("object", values, { keys, open: true });
-      if (p.type === "SpreadElement") this.emit("copy", [object, this.expr(p.argument)]);
+      object ??= this.emit("object", values, Object.assign(shape, { open: true }));
+      if (p.type === "SpreadElement") this.copy(object, this.expr(p.argument));
       else this.emit("set", [object, this.key(p), this.expr(p.value)], "define");
     }
-    return object ?? this.emit("object", values, { keys, tag });
+    return object ?? this.emit("object", values, { ...shape, tag });
   }
   typeofOperand(n: Node): Reg {
     const undeclared = n.type === "Identifier" && !n.v && !(n.name in this.snapshot.realm);
@@ -771,6 +824,8 @@ export class Lowering {
       ]) {
         if (a.operator === "typeof" && TYPEOF.includes(b.value))
           return this.is(this.typeofOperand(a.argument), b.value);
+        const wraps = a.callee?.name === "Object" && !a.callee.v && a.arguments.length === 1;
+        if (op === "===" && wraps && b.v && a.arguments[0].v === b.v) return this.is(this.expr(b), "%object");
         if (op === "==" && (b.raw === "null" || (b.name === "undefined" && !b.v)))
           return this.is(this.expr(a), "%nullish");
       }
@@ -799,8 +854,10 @@ export class Lowering {
     switch (n.type) {
       case "Literal": {
         if (!n.regex) return this.const(n.value);
-        const pattern = this.snapshot.prelude("compilePattern")(n.regex.pattern, n.regex.flags);
-        return pattern.error ? this.unsupported(pattern.error) : this.helper("regExpLiteral", this.const(pattern));
+        const pattern = this.snapshot.prelude("knownPattern")(n.regex.pattern, n.regex.flags);
+        return !pattern || pattern.error
+          ? this.unsupported(pattern?.error ?? "this pattern")
+          : this.helper("regExpLiteral", this.const(pattern));
       }
       case "Identifier":
       case "ThisExpression":
@@ -813,6 +870,20 @@ export class Lowering {
         });
         return parts.length === 1 ? parts[0] : this.emit("concat", parts);
       }
+      case "TaggedTemplateExpression": {
+        const texts = (kind: string) =>
+          this.snapshot.realm.Array.from(n.quasi.quasis, (q: Node) => q.value[kind] ?? undefined);
+        n.strings ??= Object.freeze(
+          Object.defineProperty(texts("cooked"), "raw", { value: Object.freeze(texts("raw")) }),
+        );
+        return this.callExpression({
+          callee: n.tag,
+          arguments: [{ type: "Literal", value: n.strings }, ...n.quasi.expressions],
+        });
+      }
+      case "MetaProperty":
+        if (n.meta.name !== "new" || !this.fn.classNode) break;
+        return this.get(this.emit("prototypeOf", [this.receiver]), this.const("constructor"));
       case "ArrayExpression": {
         const { regs, spread } = this.args(n.elements);
         return spread ? regs[0] : this.emit("array", regs);

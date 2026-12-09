@@ -1,14 +1,17 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { packages } from "./packages";
 
 export interface Workload {
   name: string;
-  /** "held out" programs were not looked at until the compiler had been tuned on the others. */
-  group: "own" | "third party" | "held out";
+  /** The compiler has been tuned on every group but "npm-b". */
+  group: "own" | "classic" | "npm-a" | "npm-b";
   extension: "ts" | "js";
   source(): string;
   /** The amount of work comes from the command line, so none of it can happen during the build. */
   args: string[];
+  /** The contents of a file whose path is the last argument. */
+  input?(): string;
   /** Edits that make the annotated version. */
   annotate?: [string, string][];
   allowTraps?: boolean;
@@ -90,14 +93,14 @@ export const workloads: Workload[] = [
   own("logs", 200),
   own("async", 200),
   own("json", 500),
-  jetstream("splay", "third party", 200, "Octane", "splay", s => s.replace(/^SplaySetup\(\);/m, ""), [
+  jetstream("splay", "classic", 200, "Octane", "splay", s => s.replace(/^SplaySetup\(\);/m, ""), [
     "SplaySetup();",
     "SplayTearDown();",
   ]),
-  jetstream("richards", "third party", 200, "Octane"),
+  jetstream("richards", "classic", 200, "Octane"),
   {
     annotate: [["        deltaBlue();", "region(deltaBlue);"]],
-    ...jetstream("deltablue", "third party", 400, "Octane", "deltablue", s =>
+    ...jetstream("deltablue", "classic", 400, "Octane", "deltablue", s =>
       // `bun compile` refuses additions to Object.prototype.
       s
         .replace(
@@ -107,12 +110,12 @@ export const workloads: Workload[] = [
         .replace(/(\w+)\.inheritsFrom\(/g, "inherits($1, "),
     ),
   },
-  jetstream("raytrace", "third party", 200, "Octane"),
-  jetstream("hash-map", "third party", 100, "simple"),
-  jetstream("cdjs", "third party", 40, "cdjs", CDJS, portableCdjs),
+  jetstream("raytrace", "classic", 200, "Octane"),
+  jetstream("hash-map", "classic", 100, "simple"),
+  jetstream("cdjs", "classic", 40, "cdjs", CDJS, portableCdjs),
   {
     name: "acorn",
-    group: "third party",
+    group: "classic",
     extension: "js",
     allowTraps: true,
     args: ["150", ACORN],
@@ -132,40 +135,41 @@ export const workloads: Workload[] = [
       }
       driver(Number(process.argv[2]), readFileSync(process.argv[3], "utf8"));`,
   },
-  jetstream("air", "held out", 200, "ARES-6/Air", AIR),
+  jetstream("air", "classic", 200, "ARES-6/Air", AIR),
   jetstream(
     "basic",
-    "held out",
+    "classic",
     200,
     "ARES-6/Basic",
     "ast basic caseless_map lexer number parser random state util benchmark",
   ),
-  jetstream("ml", "held out", 10, "ARES-6/ml", "index benchmark"),
+  jetstream("ml", "classic", 10, "ARES-6/ml", "index benchmark"),
   {
     annotate: [
       ["function am3(i,x,w,j,c,n) {", "$& i = i32(i); j = i32(j); n = i32(n);"],
       ["((m&0x3fff)<<14)+w_array[j]+c", "((m&0x3fff)<<14)+i32(w_array[j])+i32(c)"],
     ],
-    ...jetstream("crypto", "held out", 200, "Octane", "crypto", s =>
+    ...jetstream("crypto", "classic", 200, "Octane", "crypto", s =>
       s.replace(/^(setupEngine|\w+Value) *=/gm, "var $&"),
     ),
   },
   jetstream(
     "navier-stokes",
-    "held out",
+    "classic",
     200,
     "Octane",
     "navier-stokes",
     s => `var checked;${s.replaceAll("this.result", "checked")}`,
   ),
-  jetstream("earley-boyer", "held out", 200, "Octane", "earley-boyer", s => `var result;${s}`),
+  jetstream("earley-boyer", "classic", 200, "Octane", "earley-boyer", s => `var result;${s}`),
   jetstream(
     "babylon",
-    "held out",
+    "classic",
     200,
     "ARES-6/Babylon",
     "index benchmark",
     s =>
       `import { readFileSync } from "node:fs"; const isInBrowser = false; const read = path => readFileSync(${JSON.stringify(JETSTREAM)} + "/" + path, "utf8");${s}`,
   ),
+  ...packages,
 ];

@@ -3,6 +3,7 @@
 
 import { parse } from "acorn";
 import { readFileSync } from "node:fs";
+import { isBuiltin } from "node:module";
 import { join } from "node:path";
 import { types } from "node:util";
 import vm from "node:vm";
@@ -14,6 +15,7 @@ export interface Closure {
   fn: Fn;
   env: Env;
   home?: object;
+  receiver?: string | Function;
 }
 export interface Global {
   id: number;
@@ -38,6 +40,8 @@ function instrument(n: Node, source: string): string {
     const key = `Symbol.for(${JSON.stringify(n.slot)})`;
     return n.parent.type === "BinaryExpression" ? key : `[${key}]`;
   }
+  if (n.object?.meta?.name === "import" && n.property.name === "require") return "__module";
+  if (n.meta?.name === "import") return "__outside()";
   let text = "";
   let at = n.start;
   for (const c of n.shorthand ? [n.value] : children(n).sort((a, b) => a.start - b.start)) {
@@ -70,7 +74,7 @@ function load(source: string, prelude: boolean) {
   program.async = awaits(program);
   const texts = new Map<Node, string>();
   for (const s of program.body) {
-    const text = instrument(s, source).replaceAll("import.meta", m => (hasImportMeta(s) ? "__outside()" : m));
+    const text = instrument(s, source);
     texts.set(s, awaits(s) ? `__outside();${text}` : text);
   }
   const script = (run: Node[]) => {
@@ -82,8 +86,6 @@ function load(source: string, prelude: boolean) {
   };
   return { main, script, statements: program.body as Node[] };
 }
-
-const hasImportMeta = (n: Node): boolean => n.meta?.name === "import" || children(n).some(hasImportMeta);
 
 /** Whether evaluating a declaration earlier than written can only remove a TDZ error. */
 function isInert(s: Node, done: Node[]): boolean {
@@ -122,19 +124,29 @@ export class Snapshot {
   /** Built-in function to the prelude function that replaces it. */
   natives!: Map<unknown, unknown>;
   builtins!: Set<unknown>;
-  /** Stand-ins such as `process`, where a missing member is unsupported rather than `undefined`. */
+  /** Stand-ins such as `process.stdout`, where a missing member is unsupported rather than `undefined`. */
   hosts!: Set<unknown>;
   /** The members of built-in objects before the program ran. The prelude relies on them. */
   library!: Map<unknown, any>;
   missingGlobals!: Set<string>;
+  standIns = new Set<unknown>();
   prototypes = new Set<unknown>();
   #globals = new Map<Var, Global[]>();
   #nextGlobal = 0;
   #privateFields: Function[] = [];
   #properties = new Map<unknown, Map<Key, PropertyDescriptor>>();
 
-  constructor(source: string) {
-    const text = ["prelude.js", "regexp.js"].map(f => readFileSync(join(import.meta.dir, "../runtime", f), "utf8"));
+  /** Environment variables that the build took to be unset. The executable checks that they are. */
+  unset!: Set<string>;
+  #prototypeFor = new Map<Fn, object>();
+
+  constructor(
+    source: string,
+    public assumeEnv = false,
+  ) {
+    const text = ["prelude.js", "library.js", "regexp.js"].map(f =>
+      readFileSync(join(import.meta.dir, "../runtime", f), "utf8"),
+    );
     const preludeSource = text.join("\n").replace(/\$\$(?=[a-z])/g, HIDDEN);
     const prelude = load(preludeSource, true);
     const intrinsics = new Set(preludeSource.match(/\$[a-z]\w+(?=\()/g));
@@ -192,8 +204,65 @@ export class Snapshot {
       }
       return home;
     };
+    this.unset = new Set();
+    this.prelude = code => this.env(code);
+    let overrides: Record<string, object> = {};
+    const standIns = new Map<unknown, object>();
+    // Has the names of a host object's members, so that feature tests work, but none of its data.
+    const mirror = (real: any, path: string, into?: object): object => {
+      const ours = Object.getOwnPropertyDescriptors(overrides[path] ?? {});
+      delete overrides[path];
+      if (standIns.has(real)) return Object.defineProperties(standIns.get(real)!, ours);
+      const unsupported = (name: string) => this.prelude("unsupportedFunction")(`the host API ${name}`);
+      const callable = typeof real === "function";
+      const out = into ?? (callable ? unsupported(path) : new realm.Object());
+      standIns.set(real, out);
+      this.standIns.add(out);
+      if (callable) Object.defineProperties(out, { name: { value: real.name }, length: { value: real.length } });
+      if (callable && real.prototype) mirror(real.prototype, `${path}.prototype`, out.prototype);
+      Object.defineProperties(out, ours);
+      for (
+        let o = real;
+        o && o !== Object.prototype && o !== realm.Object.prototype && o !== Function.prototype;
+        o = Object.getPrototypeOf(o)
+      ) {
+        for (const key of Reflect.ownKeys(o)) {
+          if (Object.hasOwn(out, key)) continue;
+          const name = `${path}.${String(key)}`;
+          // The members of these are expensive to create.
+          let { value, enumerable } =
+            real === Bun || real === process
+              ? { value: undefined, enumerable: true }
+              : Object.getOwnPropertyDescriptor(o, key)!;
+          if (path === "node:util") value = real[key];
+          const member =
+            typeof value === "function" || value === types
+              ? { value: mirror(value, name), writable: true }
+              : { get: unsupported(name), set: unsupported(name) };
+          Object.defineProperty(out, key, { ...member, enumerable: enumerable && o === real, configurable: true });
+        }
+      }
+      return out;
+    };
+    const assume = (_: object, name: Key) => void (typeof name === "string" && this.unset.add(name));
+    const environment = new Proxy(new realm.Object(), {
+      get: (o, name) => (name in o ? o[name] : assume(o, name)),
+      has: (o, name) => name in o || !!assume(o, name),
+      getOwnPropertyDescriptor: assume,
+      set: outside,
+      ownKeys: outside,
+      deleteProperty: outside,
+      defineProperty: outside,
+    });
+    this.hosts.add(environment);
+    this.#properties.set(environment, new Map());
     for (const name of intrinsics) realm[name] = outside;
     Object.assign(realm, {
+      __mirror: mirror,
+      __versions: process.versions,
+      __environment: () => (this.assumeEnv ? environment : outside()),
+      __module: (name: string) =>
+        isBuiltin(name) ? mirror(require(name), name.replace(/^(node:)?/, "node:")) : outside(),
       __outside: outside,
       __never: () => ((stopped = true), new Promise(() => {})),
       __methods: methods,
@@ -212,7 +281,10 @@ export class Snapshot {
         methods(f, env);
         methods(f.prototype, env);
       },
-      __native: (native: unknown, replacement: unknown) => this.natives.set(native, replacement),
+      __native: (native: unknown, replacement: unknown, receiver?: Closure["receiver"]) => {
+        this.natives.set(native, replacement);
+        if (receiver) closures.get(replacement).receiver = receiver;
+      },
       __host: (members: object) => {
         const get = (o: any, key: Key) => (Object.hasOwn(o, key) ? o[key] : outside());
         const host = new Proxy(members, { get, set: outside, has: outside });
@@ -224,11 +296,29 @@ export class Snapshot {
     if (thrown) throw thrown;
     this.prelude = this.env;
 
+    overrides = this.prelude("HOST");
+    this.builtins.add(this.prelude("ARGUMENTS")).add(this.prelude("Bytes").prototype);
+
     const absent = Object.getOwnPropertyNames(globalThis).filter(name => !(name in realm));
-    const impure = ["Intl", "Temporal", "WeakRef", "FinalizationRegistry", "WebAssembly", "Atomics", "Proxy"];
-    this.missingGlobals = new Set([...absent, ...impure, "require", "module", "exports", "__dirname", "__filename"]);
-    for (const name of this.missingGlobals) Object.defineProperty(realm, name, { get: outside, set: outside });
-    this.missingGlobals.add("globalThis");
+    const impure = [
+      "Date",
+      "console",
+      "Intl",
+      "Temporal",
+      "WeakRef",
+      "FinalizationRegistry",
+      "WebAssembly",
+      "Atomics",
+      "Proxy",
+    ];
+    this.missingGlobals = new Set(["require", "module", "exports", "__dirname", "__filename"]);
+    for (const name of [...absent, ...impure, ...this.missingGlobals]) {
+      const get = (real = (globalThis as any)[name]) =>
+        this.missingGlobals.has(name) ? outside() : real && mirror(real, name);
+      Object.defineProperty(realm, name, { get, set: outside, configurable: true });
+    }
+    // The modules of the same names lead to these objects too, and would not find their overrides.
+    for (const name of ["process", "console", "Buffer"]) Object.defineProperty(realm, name, { value: realm[name] });
     const iterators = vm.runInContext(
       `[[], "", new Map(), new Set()].map(o => o[Symbol.iterator]().__proto__)`,
       context,
@@ -253,6 +343,15 @@ export class Snapshot {
       if (error.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error;
     }
     return reached;
+  }
+
+  /** For `new` on a closure, whose `.prototype` the program cannot get at. */
+  prototypeFor(fn: Fn): object | undefined {
+    if (fn.prelude || fn.node.async || fn.node.type === "ArrowFunctionExpression" || fn.node.parent.method) return;
+    const get = this.prelude("unsupportedFunction")(".constructor of an instance of a run-time function");
+    if (!this.#prototypeFor.has(fn))
+      this.#prototypeFor.set(fn, Object.create(this.realm.Object.prototype, { constructor: { get } }));
+    return this.#prototypeFor.get(fn);
   }
 
   closure(f: unknown): Closure | undefined {

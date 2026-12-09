@@ -1,0 +1,560 @@
+// The less central parts of the standard library. prelude.js explains the notation.
+
+// Arrays
+
+for (const proto of [Array.prototype, TypedArray.prototype]) {
+  implement(proto, {
+    lastIndexOf(item, from) {
+      const start = arguments.length < 2 ? -1 : indexOf(from);
+      for (let i = start < 0 ? this.length + start : $min(start, this.length - 1); i >= 0; i--)
+        if ($at(this, i) === item && $present(this, i)) return i;
+      return -1;
+    },
+    findLast(f, self) {
+      for (let i = this.length - 1; i >= 0; i--) {
+        const item = $at(this, i);
+        if ($call(f, self, item, i, this)) return item;
+      }
+    },
+    findLastIndex(f, self) {
+      for (let i = this.length - 1; i >= 0; i--) if ($call(f, self, $at(this, i), i, this)) return i;
+      return -1;
+    },
+    reduceRight(f, ...initial) {
+      let i = this.length - 1;
+      if (!initial.length) while (i >= 0 && !$present(this, i)) i--;
+      let sum = initial.length
+        ? initial[0]
+        : i >= 0
+          ? $at(this, i--)
+          : throwTypeError("reduceRight of empty array with no initial value");
+      for (; i >= 0; i--) if (i < this.length && $present(this, i)) sum = f(sum, $at(this, i), i, this);
+      return sum;
+    },
+    copyWithin(target, start, end) {
+      const at = relative(target, this.length, 0);
+      const items = this.slice(start, end);
+      for (let i = 0; i < items.length && at + i < this.length; i++)
+        $present(items, i) ? $put(this, at + i, $at(items, i)) : delete this[at + i];
+      return this;
+    },
+  });
+}
+const ARGUMENTS = Object.create(Object.prototype, {
+  length: { value: 0 },
+  callee: { get: () => throwTypeError("'arguments', 'callee', and 'caller' cannot be accessed in this context.") },
+  [Symbol.iterator]: { value: Array.prototype.values },
+});
+
+// Buffers. A typed array owns its bytes until someone asks for its buffer, which then takes them over.
+
+class Bytes extends Uint8Array {}
+__native(ArrayBuffer, function (length, options) {
+  "use shared";
+  if (!(this instanceof ArrayBuffer) || this.$$bytes)
+    throwTypeError("calling ArrayBuffer constructor without new is invalid");
+  if (options !== undefined) $unsupported("resizable buffers");
+  this.$$bytes = $typed("Bytes", arrayLength(Math.trunc(length) || 0));
+});
+function bufferOf(view) {
+  "use shared";
+  if (!$is(view, "typed")) return throwTypeError("Receiver should be a typed array view");
+  const known = view.$$buffer;
+  if (known) return known;
+  const buffer = new ArrayBuffer(0);
+  $c_bytes_adopt(buffer.$$bytes, view, view.$$size);
+  return (view.$$buffer = buffer);
+}
+function attach(view, buffer, offset, count) {
+  if (!$is(view, "typed") || view.length || view.$$buffer)
+    return throwTypeError("Receiver should be a typed array view");
+  if (!$c_bytes_view(view, buffer.$$bytes, offset, count, view.$$size))
+    throw new RangeError("Length out of range of buffer");
+  view.$$buffer = buffer;
+  return view;
+}
+/** emit.ts looks for this name. */
+function viewOfBuffer(view, buffer, start, length) {
+  const offset = indexOf(start);
+  const rest = buffer.byteLength - offset;
+  if (offset % view.$$size || (length === undefined && rest % view.$$size))
+    throw new RangeError("Byte offset is not aligned");
+  return attach(view, buffer, offset, indexOf(length === undefined ? rest / view.$$size : length));
+}
+implement(ArrayBuffer, { isView: x => $is(x, "typed") || x instanceof DataView });
+implement(ArrayBuffer.prototype, {
+  get byteLength() {
+    return this.$$bytes.length;
+  },
+  slice(start, end) {
+    return attach(new Uint8Array(0), this, 0, this.byteLength).slice(start, end).buffer;
+  },
+});
+implement(TypedArray, {
+  from(source, f, self) {
+    return new this(Array.from(source, f, self));
+  },
+  of(...items) {
+    return new this(items);
+  },
+});
+implement(TypedArray.prototype, {
+  get [Symbol.toStringTag]() {
+    if ($is(this, "typed")) return this.constructor.name;
+  },
+  get buffer() {
+    return bufferOf(this);
+  },
+  get byteLength() {
+    return this.length * this.$$size;
+  },
+  get byteOffset() {
+    const buffer = this.$$buffer;
+    return buffer ? $c_bytes_offset(this, buffer.$$bytes) : 0;
+  },
+  subarray(start, end) {
+    const from = relative(start, this.length, 0);
+    const count = $max(relative(end, this.length, this.length) - from, 0);
+    return attach(new this.constructor(0), this.buffer, this.byteOffset + from * this.$$size, count);
+  },
+  map(f, self) {
+    const out = new this.constructor(this.length);
+    for (let i = 0; i < this.length; i++) out[i] = +$call(f, self, $at(this, i), i, this);
+    return out;
+  },
+  filter(f, self) {
+    return new this.constructor(Array.prototype.filter.call(this, f, self));
+  },
+});
+__native(DataView, function (buffer, start, length) {
+  "use shared";
+  if (!(buffer instanceof ArrayBuffer)) return throwTypeError("Expected ArrayBuffer for the first argument.");
+  const offset = indexOf(start);
+  this.$$view = attach(
+    new Uint8Array(0),
+    buffer,
+    offset,
+    length === undefined ? buffer.byteLength - offset : indexOf(length),
+  );
+});
+function positionIn(view, position, size) {
+  const at = indexOf(position);
+  if (at < 0 || at + size > view.length) throw new RangeError("Out of bounds access");
+  return at;
+}
+for (const key of ["buffer", "byteLength", "byteOffset"]) {
+  implement(DataView.prototype, {
+    get [key]() {
+      return this.$$view[key];
+    },
+  });
+}
+for (const type of ["Int8", "Uint8", "Int16", "Uint16", "Int32", "Uint32", "Float32", "Float64"]) {
+  const size = globalThis[`${type}Array`].BYTES_PER_ELEMENT;
+  const kind = type[0];
+  const unused = 32 - 8 * size;
+  implement(DataView.prototype, {
+    [`get${type}`](position, little) {
+      const view = this.$$view;
+      const at = positionIn(view, position, size);
+      if (kind === "F") return $c_bytes_get_float(view, at, size, +!little);
+      const bits = $c_bytes_get(view, at, size, +!little) << unused;
+      return kind === "I" ? bits >> unused : bits >>> unused;
+    },
+    [`set${type}`](position, value, little) {
+      const view = this.$$view;
+      const at = positionIn(view, position, size);
+      kind === "F"
+        ? $c_bytes_set_float(view, at, size, +!little, +value)
+        : $c_bytes_set(view, at, size, +!little, value | 0);
+    },
+  });
+}
+
+// Property attributes, with the flags of object.h.
+
+const UNLISTED = 1;
+const READ_ONLY = 2;
+const PERMANENT = 4;
+const ACCESSOR = 8;
+const hasOwn = (o, key) =>
+  $is(o, "object")
+    ? $hasOwn(o, key)
+    : typeof o === "string"
+      ? key === "length" || (typeof key !== "symbol" && `${key >>> 0}` === `${key}` && key < o.length)
+      : (textOf(o), false);
+function flagsOf(o, key) {
+  if (key === "length" && $is(o, "array")) return UNLISTED | PERMANENT | $attributes(o, undefined);
+  return $is(o, "object") ? $attributes(o, typeof key === "symbol" ? key : `${key}`) : $c_sys_trap("wrapper objects");
+}
+function defineProperty(o, name, d) {
+  if (!$is(o, "object")) return throwTypeError("Properties can only be defined on Objects.");
+  const key = typeof name === "symbol" ? name : `${name}`;
+  if ("get" in d || "set" in d) $unsupported("defining an accessor at run time");
+  if ($is(o, "indexed") && (key === "length" || (typeof key === "string" && key >= 0)))
+    $c_sys_trap("an array element with attributes");
+  const existed = $hasOwn(o, key);
+  const old = existed ? $attributes(o, key) : UNLISTED | READ_ONLY | PERMANENT;
+  if (existed && old & PERMANENT) $c_sys_trap("redefining a property that is not configurable");
+  if (existed) $attributes(o, key, 0);
+  if ("value" in d || !existed) $define(o, key, d.value);
+  const flag = (name, bit) => (name in d ? (d[name] ? 0 : bit) : old & bit);
+  const flags = flag("enumerable", UNLISTED) | flag("writable", READ_ONLY) | flag("configurable", PERMANENT);
+  if (flags || o instanceof Error) $attributes(o, key, flags);
+  return o;
+}
+function describe(o, key) {
+  if (!hasOwn(o, key)) return;
+  const flags = flagsOf(o, key);
+  if (flags & ACCESSOR) $c_sys_trap("the descriptor of an accessor");
+  return {
+    value: ownValue(o, key),
+    writable: !(flags & READ_ONLY),
+    enumerable: !(flags & UNLISTED),
+    configurable: !(flags & PERMANENT),
+  };
+}
+function ownNames(o) {
+  if (typeof o !== "object" || o === null || $prototypeOf(o) === ARGUMENTS || o instanceof Error || o instanceof RegExp)
+    return $c_sys_trap("listing the hidden properties of a built-in");
+  const out = [];
+  if ($is(o, "indexed")) for (let i = 0; i < o.length; i++) $present(o, i) && $push(out, `${i}`);
+  if ($is(o, "array")) $push(out, "length");
+  const names = [];
+  $keys(names, o, 2);
+  return append(out, names);
+}
+function ownSymbols(o) {
+  const names = [];
+  if ($is(o, "object")) $keys(names, o, 6);
+  return append([], names);
+}
+const ownKeys = o => append(ownNames(o), ownSymbols(o));
+function assignSlowly(to, from, ...except) {
+  if (from == null) return;
+  for (const key of keysOf(from, false)) if (!except.includes(key)) to[key] = ownValue(from, key);
+  const symbols = [];
+  if ($is(from, "object")) $keys(symbols, from, 4);
+  for (const key of symbols) to[key] = from[key];
+}
+/** The accessors of an object literal are closures in its internal slots. */
+function accessorFor(getter, setter) {
+  const { get, set } = {
+    get() {
+      return this[getter]();
+    },
+    set(value) {
+      this[setter](value);
+    },
+  };
+  return { get: getter && get, set: setter && set, enumerable: true, configurable: true };
+}
+function defineProperties(o, descriptors) {
+  for (const key of keysOf(descriptors, false)) defineProperty(o, key, ownValue(descriptors, key));
+  for (const key of ownSymbols(descriptors)) defineProperty(o, key, ownValue(descriptors, key));
+  return o;
+}
+implement(Object, {
+  defineProperty,
+  defineProperties,
+  getOwnPropertyDescriptor: describe,
+  getOwnPropertyDescriptors(o) {
+    const out = {};
+    for (const key of ownKeys(o)) $define(out, key, describe(o, key));
+    return out;
+  },
+  getOwnPropertyNames: ownNames,
+  getOwnPropertySymbols: ownSymbols,
+  isFrozen: o => !$is(o, "object") || !!($attributes(o, undefined) & READ_ONLY),
+  isExtensible: o => $is(o, "object") && !($attributes(o, undefined) & 16),
+  setPrototypeOf: (o, proto) => ($prototypeOf(o) === proto ? o : $unsupported("changing a prototype at run time")),
+});
+implement(Object.prototype, {
+  propertyIsEnumerable(key) {
+    return hasOwn(this, key) && !(flagsOf(this, key) & UNLISTED);
+  },
+  isPrototypeOf(o) {
+    while ($is(o, "object")) if ((o = $prototypeOf(o)) === this) return true;
+    return false;
+  },
+});
+implement(Reflect, {
+  apply: (f, self, args) => $call(f, self, ...arrayFrom(args)),
+  construct: (F, args, target = F) =>
+    target === F ? new F(...arrayFrom(args)) : $unsupported("Reflect.construct with a new target"),
+  get: (o, key, self = o) => (self === o && $is(o, "object") ? o[key] : $c_sys_trap("this use of Reflect.get")),
+  has: (o, key) => key in o,
+  getPrototypeOf: o => $prototypeOf(o),
+  getOwnPropertyDescriptor: describe,
+  ownKeys,
+});
+implement(Symbol, { for: name => $fold(Symbol.for, `${name}`) ?? $c_sys_trap("Symbol.for with a computed name") });
+implement(Error, { captureStackTrace: o => (o instanceof Error ? undefined : $unsupported("error.stack")) });
+
+// A weak collection is a Map that drops the keys which nothing else counts, each time it has doubled.
+
+const sweep = (map, limit) => limit;
+__native(sweep, (map, limit) => {
+  if (map.size < limit) return limit;
+  const keys = map.$$keys;
+  // A value may be the last owner of another key, on either side of it.
+  for (let before = -1, backward = false; before !== map.size; backward = !backward) {
+    before = map.size;
+    for (let n = 0; n < keys.length; n++) {
+      const i = backward ? keys.length - 1 - n : n;
+      if (isLive(map, i) && $c_has_one_owner($at(keys, i))) map.delete($at(keys, i));
+    }
+  }
+  return 2 * map.size + 8;
+});
+function weakKey(key, what) {
+  if (typeof key === "symbol") $unsupported("a symbol as a weak key");
+  return Object(key) === key ? key : throwTypeError(`${what} must be objects or non-registered symbols`);
+}
+class WeakMap {
+  #entries = new Map();
+  #limit = 8;
+  constructor(entries) {
+    if (entries != null) for (const entry of entries) this.set(entry[0], entry[1]);
+  }
+  get(key) {
+    return this.#entries.get(key);
+  }
+  set(key, value) {
+    this.#limit = sweep(this.#entries, this.#limit);
+    this.#entries.set(weakKey(key, "WeakMap keys"), value);
+    return this;
+  }
+  has(key) {
+    return this.#entries.has(key);
+  }
+  delete(key) {
+    return this.#entries.delete(key);
+  }
+}
+class WeakSet {
+  #map = new WeakMap();
+  constructor(items) {
+    if (items != null) for (const item of items) this.add(item);
+  }
+  add(key) {
+    this.#map.set(weakKey(key, "WeakSet values"), true);
+    return this;
+  }
+  has(key) {
+    return this.#map.has(key);
+  }
+  delete(key) {
+    return this.#map.delete(key);
+  }
+}
+for (const Weak of [WeakMap, WeakSet]) {
+  __mirror(globalThis[Weak.name].prototype, Weak.name, Weak.prototype);
+  Object.defineProperty(Weak.prototype, Symbol.toStringTag, { value: Weak.name });
+  globalThis[Weak.name] = Weak;
+}
+
+// Text
+
+const caseTables = [];
+/** Rows of a code point that changes and the up to three that it changes to. */
+function caseTable(upper) {
+  if (caseTables[upper]) return caseTables[upper];
+  const rows = [];
+  for (let code = 0; code < 0x20000; code++) {
+    const c = String.fromCodePoint(code);
+    const changed = upper ? c.toUpperCase() : c.toLowerCase();
+    if (changed !== c) rows.push(code, ...[...`${changed}\0\0`].slice(0, 3).map(c => c.codePointAt(0)));
+  }
+  return (caseTables[upper] = new Int32Array(rows));
+}
+function changeCaseSlowly(s, upper) {
+  "use shared";
+  const table = upper ? $fold(caseTable, 1) : $fold(caseTable, 0);
+  if (!upper && s.includes("\u03a3")) $c_sys_trap("the lower case of sigma");
+  let out = "";
+  for (let i = 0; i < s.length;) {
+    const code = s.codePointAt(i) | 0;
+    let row = 0;
+    for (let step = 8192; step >= 4; step >>= 1) if (table[row + step] <= code) row += step;
+    if (table[row] !== code) out += codePointText(code);
+    else for (let n = 1; n < 4 && table[row + n]; n++) out += codePointText(table[row + n] | 0);
+    i += code > 0xffff ? 2 : 1;
+  }
+  return out;
+}
+const changeCase = (s, upper) => $c_str_case(s, upper) ?? changeCaseSlowly(s, upper);
+function encodeURIText(input, kept) {
+  "use shared";
+  let out = "";
+  for (const c of `${input}`) {
+    const code = c.codePointAt(0) | 0;
+    if (digitValue(code) < 36 || "-_.!~*'()".includes(c) || kept.includes(c)) out += c;
+    else if (code >> 11 === 0x1b) throw new URIError("String contained an illegal UTF-16 sequence.");
+    else {
+      const more = (code > 127) + (code > 0x7ff) + (code > 0xffff);
+      for (let n = more; n >= 0; n--) {
+        const byte =
+          n < more ? 128 | ((code >> (6 * n)) & 63) : more ? ((0xff80 >> n) | (code >> (6 * n))) & 255 : code;
+        out += `%${"0123456789ABCDEF"[byte >> 4]}${"0123456789ABCDEF"[byte & 15]}`;
+      }
+    }
+  }
+  return out;
+}
+function escapedByte(s, at) {
+  "use shared";
+  const high = digitValue(s.charCodeAt(at + 1));
+  const low = digitValue(s.charCodeAt(at + 2));
+  if (s[at] !== "%" || high > 15 || low > 15) throw new URIError("URI error");
+  return (high << 4) | low;
+}
+function decodeURIText(input, kept) {
+  "use shared";
+  const s = `${input}`;
+  let out = "";
+  let from = 0;
+  for (let at; (at = s.indexOf("%", from)) >= 0;) {
+    let code = escapedByte(s, at);
+    const more = (code >= 0xc0) + (code >= 0xe0) + (code >= 0xf0);
+    let valid = code < 128 || (code >= 0xc2 && code <= 0xf4);
+    if (more) code &= 63 >> more;
+    for (let n = 1; n <= more; n++) {
+      valid &&= escapedByte(s, at + 3 * n) >> 6 === 2;
+      code = (code << 6) | (escapedByte(s, at + 3 * n) & 63);
+    }
+    if (!valid || code >> 11 === 0x1b || code > 0x10ffff || (more > 1 && code < 2 << (5 * more)))
+      throw new URIError("URI error");
+    const c = codePointText(code);
+    out += kept.includes(c) ? s.slice(from, at + 3) : s.slice(from, at) + c;
+    from = at + 3 * more + 3;
+  }
+  return out + s.slice(from);
+}
+implement(globalThis, {
+  encodeURI: x => encodeURIText(x, ";/?:@&=+$,#"),
+  encodeURIComponent: x => encodeURIText(x, ""),
+  decodeURI: x => decodeURIText(x, ";/?:@&=+$,#"),
+  decodeURIComponent: x => decodeURIText(x, ""),
+});
+implement(String, {
+  raw: ({ raw }, ...values) =>
+    arrayFrom(raw, (part, i) => (i && i <= values.length ? `${values[i - 1]}${part}` : `${part}`)).join(""),
+});
+implement(String.prototype, {
+  normalize() {
+    return /[^\0-\x7f]/.test(this) ? $c_sys_trap("normalizing non-ASCII text") : textOf(this);
+  },
+});
+function exponential(x, digits) {
+  "use shared";
+  if (digits < 0 || digits > 100) throw new RangeError("The number of digits is out of range");
+  return $c_num_exponential(x, digits);
+}
+implement(Number.prototype, {
+  toExponential(digits) {
+    if (!isFinite(this)) return `${this}`;
+    if (digits !== undefined) return exponential(+this, indexOf(digits));
+    for (let n = 0; ; n++) if (+exponential(+this, n) === this) return exponential(+this, n);
+  },
+  toPrecision(precision) {
+    if (precision === undefined || !isFinite(this)) return `${this}`;
+    const digits = indexOf(precision) - 1;
+    const text = exponential(+this, digits);
+    const exponent = +text.slice(text.indexOf("e") + 1);
+    if (exponent < -6 || exponent > digits) return text;
+    const all = "0".repeat(Math.max(-exponent, 0)) + text.slice(+(this < 0), text.indexOf("e")).replace(".", "");
+    const point = Math.max(exponent, 0) + 1;
+    return `${this < 0 ? "-" : ""}${all.slice(0, point)}${point < all.length ? "." : ""}${all.slice(point)}`;
+  },
+});
+function revive(holder, key, reviver) {
+  const value = holder[key];
+  if (typeof value === "object" && value !== null) {
+    for (const name of keysOf(value, false)) {
+      const revived = revive(value, name, reviver);
+      revived === undefined ? delete value[name] : $define(value, name, revived);
+    }
+  }
+  return $call(reviver, holder, key, value);
+}
+
+// The host. Calling any of this ends the build-time part of the program.
+
+let argv;
+let environment;
+const ENVIRONMENT = {};
+function readEnvironment() {
+  return __environment();
+}
+__native(readEnvironment, () => {
+  "use shared";
+  if (environment) return environment;
+  const variables = $create(ENVIRONMENT);
+  for (let i = 0, entry; (entry = $c_sys_environment(i)) !== undefined; i++) {
+    const at = entry.indexOf("=");
+    if (at > 0) $define(variables, entry.slice(0, at), entry.slice(at + 1));
+  }
+  return (environment = variables);
+});
+Math.random = () => $c_sys_random();
+Object.assign(globalThis, {
+  Promise,
+  global: globalThis,
+  self: globalThis,
+  queueMicrotask: job => void $push(jobs, job),
+});
+globalThis.__annotations = { region: body => $region(body), noHeap: body => $noHeap(body) };
+/** What works of the host's globals and modules. Their other members exist, but are unsupported. */
+const HOST = {
+  Date: { now: () => Math.floor($c_sys_clock(0)) },
+  Buffer: { isBuffer: () => false },
+  performance: { now: () => $c_sys_clock(1) },
+  console: {
+    log: (...items) => print(1, items),
+    error: (...items) => print(2, items),
+    warn: (...items) => print(2, items),
+  },
+  process: {
+    [Symbol.toStringTag]: "process",
+    platform: "linux",
+    arch: "x64",
+    browser: false,
+    version: `v${__versions.node}`,
+    versions: { node: __versions.node, bun: __versions.bun },
+    get env() {
+      return readEnvironment();
+    },
+    get argv() {
+      "use shared";
+      if (argv) return argv;
+      const list = [$c_sys_arg(0)];
+      for (let i = 0; i < $c_sys_argc(); i++) $push(list, $c_sys_arg(i));
+      return (argv = list);
+    },
+    stdout: __host({
+      write: text => ($c_sys_write(1, typeof text === "string" ? text : $c_sys_trap("writing bytes")), true),
+    }),
+    exit: code => $c_sys_exit(code | 0),
+  },
+  "node:path": { sep: "/", delimiter: ":" },
+  "node:os": { EOL: "\n" },
+  "node:util": {
+    inherits(sub, base) {
+      Object.defineProperty(sub, "super_", { value: base, writable: true, configurable: true });
+      Object.setPrototypeOf(sub.prototype, base.prototype);
+    },
+  },
+  "node:util.inspect": { custom: Symbol.for("nodejs.util.inspect.custom") },
+  "node:fs": {
+    readFileSync(path, encoding) {
+      if (typeof path !== "string" || (encoding !== "utf8" && encoding !== "utf-8"))
+        return $c_sys_trap("readFileSync without a path and utf8");
+      const text = $c_sys_read(path);
+      if (text !== undefined) return text;
+      const error = new Error(`${$c_sys_read_error()}: cannot read '${path}'`);
+      error.code = $c_sys_read_error();
+      throw error;
+    },
+  },
+};

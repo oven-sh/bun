@@ -33,15 +33,35 @@ export interface Type {
   cls: Class[];
   /** The one string, symbol or build-time object among the values, if there is just one. */
   only?: any;
+  /** The values of ATOM in sorted order, if they are few. */
+  atoms?: string[];
 }
 
 const NONE: Class[] = [];
-export const make = (bits: number, lo = Infinity, hi = -Infinity, cls = NONE, only?: unknown): Type => {
+export const MAX_ATOMS = 160;
+export const make = (
+  bits: number,
+  lo = Infinity,
+  hi = -Infinity,
+  cls = NONE,
+  only?: unknown,
+  atoms?: string[],
+): Type => {
   if (bits & DOUBLE) bits &= ~(INT | NAN | NEGZERO);
-  if (bits & STR) bits &= ~ATOM;
+  if (bits & STR || atoms?.length === 0) bits &= ~ATOM;
   if (!(bits & INT) || lo > hi) [bits, lo, hi] = [bits & ~INT, Infinity, -Infinity];
-  return { bits, lo: lo + 0, hi: hi + 0, cls, only: bits & ATOM || cls.length ? only : undefined };
+  if (!(bits & ATOM) || atoms?.length! > MAX_ATOMS) atoms = undefined;
+  if (!cls.length) only = atoms?.length === 1 ? atoms[0] : undefined;
+  return { bits, lo: lo + 0, hi: hi + 0, cls, only, atoms };
 };
+export const oneOf = (atoms: string[]) => make(ATOM, 0, 0, NONE, undefined, [...new Set(atoms)].sort());
+const ranged = (t: Type, lo: number, hi: number) => make(t.bits, lo, hi, t.cls, t.only, t.atoms);
+const withAtoms = (t: Type, keep: (atom: string) => unknown) =>
+  t.atoms ? make(t.bits, t.lo, t.hi, t.cls, t.only, subset(t.atoms, keep)) : t;
+function subset<E>(list: E[], keep: (item: E) => unknown) {
+  const kept = list.filter(keep);
+  return kept.length === list.length ? list : kept;
+}
 export const NEVER = make(0);
 export const int = (lo: number, hi: number, extra = 0) => make(INT | extra, lo, hi);
 export const INT32 = int(-(2 ** 31), 2 ** 31 - 1);
@@ -55,28 +75,35 @@ export const hasRef = (t: Type) => !!(t.bits & STRING) || t.cls.length > 0;
 export const within = (t: Type, bits: number) => !(t.bits & ~bits) && !t.cls.length;
 
 export function filter(t: Type, bits: number, keep: boolean | ((c: Class) => boolean)): Type {
-  const cls = keep === true ? t.cls : keep === false ? NONE : t.cls.filter(keep);
+  const cls = keep === true ? t.cls : keep === false ? NONE : subset(t.cls, keep);
   const only = cls.length === 1 && !(t.bits & bits & STRING) ? (t.only ?? cls[0].singleton) : t.only;
-  return make(t.bits & bits, t.lo, t.hi, cls, only);
+  return make(t.bits & bits, t.lo, t.hi, cls, only, t.atoms);
 }
 
-function union(a: Class[], b: Class[]): Class[] {
+function union<E>(a: E[], b: E[], before: (x: E, y: E) => boolean): E[] {
   if (a === b || !b.length) return a;
   if (!a.length) return b;
-  const out: Class[] = [];
+  let covered = 0;
+  for (let i = 0; i < a.length && covered < b.length; i++) if (a[i] === b[covered]) covered++;
+  if (covered === b.length) return a;
+  const out: E[] = [];
   for (let i = 0, j = 0; i < a.length || j < b.length;) {
     if (a[i] === b[j]) j++;
-    out.push(j >= b.length || (i < a.length && a[i].id < b[j].id) ? a[i++] : b[j++]);
+    out.push(j >= b.length || (i < a.length && before(a[i], b[j])) ? a[i++] : b[j++]);
   }
-  return out.length === a.length ? a : out;
+  return out.length === b.length ? b : out;
 }
+const byId = (x: Class, y: Class) => x.id < y.id;
+const byText = (x: string, y: string) => x < y;
 
 /** Returns `a` itself when it already covers `b`. */
 export function join(a: Type, b: Type): Type {
   if (a === b || b === NEVER) return a;
   const only = !hasRef(a) ? b.only : !hasRef(b) || a.only === b.only ? a.only : undefined;
-  const t = make(a.bits | b.bits, Math.min(a.lo, b.lo), Math.max(a.hi, b.hi), union(a.cls, b.cls), only);
-  return t.bits === a.bits && t.lo === a.lo && t.hi === a.hi && t.cls === a.cls && t.only === a.only ? a : t;
+  const atoms = a.bits & b.bits & ATOM ? a.atoms && b.atoms && union(a.atoms, b.atoms, byText) : (a.atoms ?? b.atoms);
+  const t = make(a.bits | b.bits, Math.min(a.lo, b.lo), Math.max(a.hi, b.hi), union(a.cls, b.cls, byId), only, atoms);
+  const sameRefs = t.cls === a.cls && t.only === a.only && t.atoms === a.atoms;
+  return t.bits === a.bits && t.lo === a.lo && t.hi === a.hi && sameRefs ? a : t;
 }
 
 const UPPER = [255, 65535, MAX_LENGTH, 2 ** 30, 2 ** 31 - 1, 2 ** 32, WIDE];
@@ -90,14 +117,14 @@ export function widenInto(holder: { type: Type; growth: number }, t: Type): bool
   if (t.bits & INT && (t.lo !== old.lo || t.hi !== old.hi) && ++holder.growth > 2) {
     const lo = t.lo < old.lo ? LOWER.find(n => n <= t.lo) : t.lo;
     const hi = t.hi > old.hi ? UPPER.find(n => n >= t.hi) : t.hi;
-    t = make(t.bits, lo, hi, t.cls, t.only);
+    t = ranged(t, lo, hi);
   }
   holder.type = t;
   return true;
 }
 
 export function primitive(value: unknown): Type {
-  if (typeof value === "string") return make(ATOM, 0, 0, NONE, value);
+  if (typeof value === "string") return make(ATOM, 0, 0, NONE, value, [value]);
   if (typeof value !== "number")
     return make(value === undefined ? UNDEF : value === null ? NULL : value ? TRUE : FALSE);
   if (Object.is(value, -0)) return make(NEGZERO);
@@ -118,12 +145,9 @@ export function constantOf(t: Type): { value: any } | undefined {
 }
 
 export function truthy(t: Type, holds: boolean): Type {
-  if (holds) {
-    const bits = t.bits & ~(NULLISH | FALSE | NAN | NEGZERO | (t.only === "" ? ATOM : 0));
-    return make(bits, t.lo || 1, t.hi || -1, t.cls, t.only);
-  }
-  const bits = t.bits & ~(TRUE | (t.only ? ATOM : 0));
-  return make(bits, Math.max(t.lo, 0), Math.min(t.hi, 0), NONE, bits & ATOM ? "" : undefined);
+  t = withAtoms(t, atom => !!atom === holds);
+  if (holds) return ranged(filter(t, ~(NULLISH | FALSE | NAN | NEGZERO), true), t.lo || 1, t.hi || -1);
+  return make(t.bits & ~TRUE, Math.max(t.lo, 0), Math.min(t.hi, 0), NONE, undefined, [""]);
 }
 
 export function toNumber(t: Type): Type {
@@ -200,7 +224,9 @@ export function arithmetic(op: string, left: Type, right: Type): Type {
 export function equalPart(a: Type, b: Type): Type {
   const distinct = a.only !== undefined && b.only !== undefined && a.only !== b.only;
   const strings = b.bits & STRING && !distinct ? STRING : 0;
-  const rest = filter(a, (b.bits & SPECIAL) | strings, c => !distinct && b.cls.includes(c));
+  const [{ atoms }, classes] = [b, new Set(distinct || !a.cls.length ? NONE : b.cls)];
+  if (atoms) a = withAtoms(a, atom => atoms.includes(atom));
+  const rest = filter(a, (b.bits & SPECIAL) | strings, c => classes.has(c));
   if (b.bits & DOUBLE) return join(rest, filter(a, NUMBER & ~NAN, false));
   b = rangeOf(b);
   if (!(b.bits & INT)) return rest;
@@ -211,7 +237,8 @@ export function equalPart(a: Type, b: Type): Type {
 /** The values of `a` that can be `!==` to a value of `b`. */
 export function unequalPart(a: Type, b: Type): Type {
   if (!constantOf(b)) return a;
-  if (b.bits === INT) return make(a.bits, a.lo + +(a.lo === b.lo), a.hi - +(a.hi === b.lo), a.cls, a.only);
+  if (b.bits === INT) return ranged(a, a.lo + +(a.lo === b.lo), a.hi - +(a.hi === b.lo));
+  if (b.atoms) return withAtoms(a, atom => atom !== b.only);
   if (!hasRef(b)) return filter(a, ~b.bits, true);
   return a.only === b.only ? filter(a, ~ATOM, false) : filter(a, ~0, c => c.singleton !== b.only);
 }
@@ -226,8 +253,8 @@ export function orderedPart(a: Type, test: string, b: Type, holds: boolean): Typ
   if (!holds) test = NEGATED[test];
   const strict = +(test[1] === "t");
   return test[0] === "l"
-    ? make(a.bits, a.lo, Math.min(a.hi, b.hi - strict), a.cls, a.only)
-    : make(a.bits, Math.max(a.lo, b.lo + strict), a.hi, a.cls, a.only);
+    ? ranged(a, a.lo, Math.min(a.hi, b.hi - strict))
+    : ranged(a, Math.max(a.lo, b.lo + strict), a.hi);
 }
 
 const KINDS: Record<string, [number, string[]]> = {
@@ -240,14 +267,21 @@ const KINDS: Record<string, [number, string[]]> = {
   object: [NULL, ["object", "array", "typed"]],
   "%nullish": [NULLISH, []],
   "%array": [0, ["array"]],
+  "%typed": [0, ["typed"]],
   "%indexed": [0, ["array", "typed"]],
   "%object": [0, ["object", "array", "typed", "function"]],
 };
 export const TYPEOF = Object.keys(KINDS).filter(k => k[0] !== "%");
 
 export function kindPart(t: Type, kind: string, holds: boolean): Type {
+  // Objects whose own properties the runtime can copy without running code.
+  if (kind === "%plain") return filter(t, holds ? 0 : ~0, c => (c.kind === "object" && !c.accessors.size) === holds);
   const [bits, kinds] = KINDS[kind];
-  return filter(t, holds ? bits : ~bits, c => kinds.includes(c.kind) === holds);
+  return filter(
+    t,
+    holds ? bits : ~bits,
+    c => (kinds.includes(c.kind) && !(kind === "%array" && c.isArguments)) === holds,
+  );
 }
 
 export function show(t: Type): string {

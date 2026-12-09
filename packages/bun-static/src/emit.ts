@@ -2,9 +2,11 @@
 
 import { Image, STRING_TAG } from "./image";
 import { keyOf, type Arm, type Class, type Field, type Instance, type Step } from "./infer";
+import { Integers } from "./integers";
+import { compilePatterns } from "./patterns";
 import { NATIVES } from "./natives";
 import { parameterOf, type Ownership } from "./ownership";
-import { created, type Plan, type Rep } from "./plan";
+import { created, flagsOf, isVisible, written, type Plan, type Rep } from "./plan";
 import { isHidden, type Key } from "./snapshot";
 import { base, type Block, type Instr } from "./ssa";
 import * as T from "./types";
@@ -15,6 +17,8 @@ interface Value {
   code: string;
   rep: Rep;
   type: Type;
+  /** The same value as an i64, where it has been guessed to be one. */
+  integer?: string;
 }
 
 const NUMBER_TAG = 5;
@@ -31,6 +35,8 @@ const UNPACKED: Record<Rep, Rep> = {
 };
 const OPERATORS: Record<string, string> = { lt: "<", le: "<=", gt: ">", ge: ">=" };
 const HOLE: Value = { code: "(P)4", rep: "P", type: T.make(T.HOLE) };
+const MEMBER_REPS = ["B", "R", "i32", "N32", "i64", "N", "f64", "V"];
+const allKeys = (o: object | null): Key[] => (o ? [...Reflect.ownKeys(o), ...allKeys(Object.getPrototypeOf(o))] : []);
 const identifier = (name: string) => name.replace(/\W/g, "_").slice(0, 40);
 const nameOf = (f: Instance) =>
   `${identifier(f.fn.name || (f.fn.node.parent?.left?.property?.name ?? "")).replace(/^(?=\d|$)/, "fn")}_f${f.id}`;
@@ -57,7 +63,16 @@ function convert(code: string, from: Rep, to: Rep): string {
   const numeric = (rep: Rep) => rep === "i64" || rep === "f64";
   return (from === "P" && numeric(to)) || (to === "P" && numeric(from)) ? `((${to})0)` : `${from}_${to}(${code})`;
 }
-const as = (v: Value, rep: Rep) => convert(v.code, v.rep, rep);
+const as = (v: Value, rep: Rep) => (v.integer ? convert(v.integer, "i64", rep) : convert(v.code, v.rep, rep));
+const unguessed = (v: Value): Value => (v.integer ? { ...v, code: v.integer, rep: "i64" } : v);
+const GUESSES: Record<string, string> = {
+  "+": "add",
+  "-": "subtract",
+  "*": "multiply",
+  "%": "mod",
+  min: "min",
+  max: "max",
+};
 
 export class Emitter {
   plan: Plan;
@@ -66,15 +81,24 @@ export class Emitter {
   shared = new Set<Class>();
   retains: Instr[] = [];
   #accessTypes = new Map<string, [number, Rep]>();
+  #tagSets = new Map<string, number>();
   #keys = new Map<Key, number>();
+  /** Typed arrays of different types may share storage. */
+  #aliased: boolean;
   #instance!: Instance;
   #instr!: Instr;
+  /** Set while the copy of a function that guesses integers is emitted. */
+  #integers?: Integers;
   #held = new Set<Instr>();
   #jumpedTo = new Set<Block>();
 
   constructor(public ownership: Ownership) {
     this.plan = ownership.plan;
     this.image = new Image(this.plan);
+    const typed = [...this.plan.tags.keys()].filter(c => c.kind === "typed" && c.name !== "Bytes");
+    const buffers = typed.flatMap(c => [...new Set(c.statics.map(o => o.buffer))]);
+    const reinterprets = this.plan.instances.some(f => f.fn.prelude && f.fn.name === "viewOfBuffer");
+    this.#aliased = reinterprets || new Set(buffers).size < buffers.length;
   }
 
   // Values
@@ -97,6 +121,8 @@ export class Emitter {
   }
   #value(v: Instr): Value {
     if (this.ownership.isRaw(v)) return { code: "a1", rep: "P", type: v.type };
+    if (this.#integers?.guessed.has(v))
+      return { ...this.#typed(`(i64)w${v.id}`, v.type, "i64"), integer: `(i64)w${v.id}` };
     return v.op === "const" ? this.#literal(v.x) : this.#typed(`v${v.id}`, v.type);
   }
   #hasVariable(v: Instr) {
@@ -130,25 +156,38 @@ export class Emitter {
         : tag === NUMBER_TAG
           ? `${v.rep}_is_number(${v.code})`
           : `${this.#tag(v)}==${tag}`;
-    return `(${this.#tagsOf(yes).map(one).join("||") || 0})`;
+    const tags = this.#tagsOf(yes);
+    if (tags.length <= 6) return `(${tags.map(one).join("||") || 0})`;
+    if (!T.hasRef(no) && !(yes.bits & ~T.STRING)) return `${v.rep}_is_ref(${v.code})`;
+    const members = tags.map(tag => `[${tag}]=1`).join();
+    if (!this.#tagSets.has(members)) this.#tagSets.set(members, this.#tagSets.size);
+    return `tags${this.#tagSets.get(members)}[${this.#tag(v)}]`;
   }
   #isKind(v: Value, kind: string) {
     return this.#test(v, T.kindPart(v.type, kind, true), T.kindPart(v.type, kind, false));
   }
   /** Runs the code for the arm that the value belongs to. Arms with the same code share it. */
   #dispatch(v: Value, arms: Arm[], body: (arm: Arm, narrowed: Value) => string): string {
+    const i = this.#instr;
     const groups = new Map<string, number[]>();
+    let keyed = "";
     for (const arm of arms) {
       const tags = this.#tagsOf(arm.type);
       if (!tags.length) continue;
-      const code =
+      const narrowed = this.#narrow(v, arm.type);
+      let code =
         arm.how === "trap"
-          ? this.#trap(this.#instr.error ?? `${this.#instr.op} on ${T.show(arm.type)}`)
-          : body(arm, this.#narrow(v, arm.type));
-      groups.set(code, [...(groups.get(code) ?? []), ...tags]);
+          ? this.#trap(arm.error ?? `${i.op} on this kind of value`)
+          : this.#checkChange(arm, narrowed) + body(arm, narrowed);
+      if (arm.key !== undefined) {
+        keyed += `if(${this.#equals(this.#value(i.args[1]), this.#literal(arm.key))}){${code}}else `;
+        continue;
+      }
+      if (keyed) [code, keyed] = [`${keyed}{${code}}`, ""];
+      groups.get(code)?.push(...tags) ?? groups.set(code, tags);
     }
     const covered = [...groups.values()].flat().length;
-    const checked = ["get", "set", "call", "new", "delete"].includes(this.#instr.op);
+    const checked = ["get", "set", "call", "new", "delete"].includes(i.op);
     const cases = [...groups].sort((a, b) => a[1].length - b[1].length);
     const partial = !covered || (!checked && covered < this.#tagsOf(v.type).length);
     const last = partial ? this.#trap(`this receiver of a built-in`) : cases.pop()![0];
@@ -156,15 +195,27 @@ export class Emitter {
     const labeled = cases.map(([code, tags]) => `${tags.map(t => `case ${t}:`).join("")}{${code}}break;\n`);
     return `switch(${this.#tag(v, checked ? T.NULLISH : 0)}){\n${labeled.join("")}default:{${last}}}`;
   }
+  #checkChange(arm: Arm, object: Value): string {
+    const i = this.#instr;
+    const c = arm.type.cls[0];
+    if (!c?.attributed || i.op === "copy" || !written(i, [arm]).some(([, slot]) => isVisible(slot))) return "";
+    const attributes = this.#attributes(object, c);
+    const key = i.op === "set" || i.op === "delete" ? as(this.#value(i.args[1]), "V") : "0";
+    let exists = arm.how === "computed" ? `reflect_has(${object.code},${key},1)` : "0";
+    if (arm.field) exists = c.has(arm.field.key) ? "1" : `!${this.#isSpecial(this.#loadField(object, arm.field), 4)}`;
+    return `if(UNLIKELY(${attributes}->table))check_change(${attributes},${key},${exists},${+(i.op === "delete")});`;
+  }
   #trap(what: string) {
     return `sys_trap((P)${this.image.address(what)});`;
   }
   #truthy(v: Value): string {
+    v = unguessed(v);
     if (v.rep === "B" || v.rep === "i64") return `(${v.code}!=0)`;
     if (!(v.type.bits & (T.NUMBER | T.STRING))) return this.#test(v, T.truthy(v.type, true), T.truthy(v.type, false));
     return `${v.rep}_truthy(${v.code})`;
   }
   #double(v: Value) {
+    v = unguessed(v);
     if (T.hasRef(v.type)) return `to_number(${as(v, "V")})`;
     if (v.rep === "V" && T.within(v.type, T.NUMBER | T.UNDEF)) return `number_or_nan(${v.code})`;
     return v.rep === "V"
@@ -176,11 +227,13 @@ export class Emitter {
         );
   }
   #int32(v: Value) {
+    v = unguessed(v);
     if (v.rep === "i64" || v.rep === "B") return `(i32)${v.code}`;
     return v.rep === "N" ? `N_int32(${v.code})` : `to_int32(${this.#double(v)})`;
   }
   /** As an unsigned index, which is out of bounds for anything that is no index. */
   #index(v: Value) {
+    v = unguessed(v);
     if (v.rep === "i64" || (v.rep === "N" && !(v.type.bits & T.NEGZERO))) return `(u64)${v.code}`;
     return v.rep === "N" || v.rep === "f64" ? `${v.rep}_index(${v.code})` : `V_index(${as(v, "V")})`;
   }
@@ -243,14 +296,18 @@ export class Emitter {
     for (const phi of to.phis) {
       if (!this.#hasVariable(phi)) continue;
       const input = phi.args[to.preds.indexOf(from)];
-      const rep = this.plan.rep(phi.type);
+      const guessed = this.#integers?.guessed.has(phi);
+      const rep = guessed ? "i64" : this.plan.rep(phi.type);
       copies += `${rep} t${phi.id}=${rep === "f64" ? this.#double(this.#value(input)) : as(this.#value(input), rep)};`;
-      assignments += `v${phi.id}=t${phi.id};`;
+      assignments += `${guessed ? "w" : "v"}${phi.id}=t${phi.id};`;
       if (live.has(phi) && ownership.isOwned(phi) && ownership.tracked(input) && !dying.delete(base(input)))
         copies += this.#retain(this.#value(input));
     }
     this.#jumpedTo.add(to);
-    return `{${copies}${[...dying].map(v => this.#drop(v)).join("")}${assignments}goto b${to.id};}`;
+    return `{${copies}${[...dying].map(v => this.#drop(v)).join("")}${assignments}goto ${this.#label(to)};}`;
+  }
+  #label(b: Block) {
+    return `${this.#integers ? "q" : "b"}${b.id}`;
   }
   #unwind(): string {
     const { block } = this.#instr;
@@ -272,8 +329,7 @@ export class Emitter {
 
   /** Each key has a C type of its own, which tells the C compiler that different fields never alias. */
   #access(key: Key, rep: Rep) {
-    if (!this.#keys.has(key)) this.#keys.set(key, this.#keys.size);
-    const name = `${this.#keys.get(key)} ${rep}`;
+    const name = `${this.#keyNumber(key)} ${rep}`;
     if (!this.#accessTypes.has(name)) this.#accessTypes.set(name, [this.#accessTypes.size, rep]);
     return `F${this.#accessTypes.get(name)![0]}`;
   }
@@ -287,11 +343,23 @@ export class Emitter {
     return `(TableRef*)(${object.code}+${this.plan.layout(c).table})`;
   }
   #tableArguments(object: Value, f: Field) {
-    return `${this.#table(object, f.cls)},(P)${this.image.address(f.key)},${+this.plan.isDictionary(f.cls)}`;
+    return `${this.#table(object, f.cls)},${this.image.key(f.key)},${this.#keyNumber(f.key) & 4095}`;
+  }
+  #attributes(object: Value, c: Class) {
+    return `((TableRef*)(${object.code}+${this.plan.layout(c).attributes}))`;
+  }
+  #keyNumber(key: Key) {
+    if (!this.#keys.has(key)) this.#keys.set(key, this.#keys.size + 1);
+    return this.#keys.get(key)!;
+  }
+  /** The element at `n`, which is out of bounds. */
+  #spilled(array: Value, c?: Class): Value {
+    if (!c || !this.plan.spills(c)) return HOLE;
+    return this.#typed(`negative_get(TABLE(${this.#table(array, c)}),n)`, T.join(c.elements.type, HOLE.type), "V");
   }
   #loadField(object: Value, f: Field): Value {
     const type = this.plan.fieldType(f);
-    if (f.external) return this.#typed(`table_get(${this.#tableArguments(object, f)},${f.id & 4095})`, type, "V");
+    if (f.external) return this.#typed(`table_get(${this.#tableArguments(object, f)})`, type, "V");
     return isNever(f.type) ? HOLE : this.#typed(this.#fieldPlace(object, f), type, this.plan.fieldRep(f));
   }
   #replace(place: string, rep: Rep, type: Type, code: string) {
@@ -305,14 +373,19 @@ export class Emitter {
     return this.#replace(this.#fieldPlace(object, f), rep, fresh ? T.NEVER : this.plan.fieldType(f), as(v, rep));
   }
   #element(array: Value, c: Class, index: string) {
+    if (c.kind === "typed")
+      return `((${this.#aliased ? "Aliased" : "Element"}_${this.plan.elementRep(c)}*)DATA(${array.code}))[${index}].v`;
     return `((${this.#access("0", this.plan.elementRep(c))}*)DATA(${array.code}))[${index}].v`;
   }
   #loadElement(array: Value, c: Class, index: string) {
+    if (c.kind === "typed" && c.elements.type.bits & T.DOUBLE)
+      return this.#typed(`purify(${this.#element(array, c, index)})`, c.elements.type);
     return this.#typed(this.#element(array, c, index), c.elements.type, this.plan.elementRep(c));
   }
   #asElement(c: Class, v: Value) {
     const rep = this.plan.elementRep(c);
     if (c.kind === "array") return as(v, rep);
+    if (c.name === "Uint8ClampedArray") return `clamp_byte(${this.#double(v)})`;
     return `(${rep})${rep[0] === "f" ? this.#double(v) : this.#int32(v)}`;
   }
   #storeElement(array: Value, c: Class, v: Value) {
@@ -374,6 +447,7 @@ export class Emitter {
     return (
       (c.indexed && !(c.tuple && c.tuple.length <= 4)) ||
       !!this.plan.layout(c).table ||
+      c.attributed ||
       this.plan.slots(c).some(s => this.plan.counted(s.type))
     );
   }
@@ -398,7 +472,12 @@ export class Emitter {
   #invoke(f: Instance, args: (Value | undefined)[]) {
     return `${nameOf(f)}(${this.#params(f).map(([n, rep]) => as(args[n] ?? this.#literal(undefined), rep))})`;
   }
-  #call(f: Instance, args: (Value | undefined)[], useResult = true, onThrow = ""): string {
+  #call(
+    f: Instance,
+    args: (Value | undefined)[],
+    useResult: boolean | ((result: Value, owned: boolean) => string) = true,
+    onThrow = "",
+  ): string {
     const { ownership } = this;
     const i = this.#instr;
     let before = "";
@@ -420,11 +499,13 @@ export class Emitter {
     const check = ownership.throws.has(f) ? `if(UNLIKELY(throwing)){${after}${onThrow}${this.#unwind()}}` : "";
     const use = isNever(f.result.type)
       ? "UNREACHABLE();"
-      : useResult
-        ? this.#result(result, owned)
-        : owned
-          ? this.#release(result)
-          : "";
+      : typeof useResult === "function"
+        ? useResult(result, owned)
+        : useResult
+          ? this.#result(result, owned)
+          : owned
+            ? this.#release(result)
+            : "";
     return `${before}${rep === "void" ? "" : `${rep} r=`}${this.#invoke(f, args)};${check}${use}${after}`;
   }
 
@@ -442,8 +523,11 @@ export class Emitter {
       return this.#made(`(i64)(${shifts[op] ?? x + op + y})`, "i64");
     }
     if (type.bits & T.STRING) {
-      if (T.within(a.type, T.STRING) && T.within(b.type, T.STRING))
-        return this.#made(`str_add(${a.code},${b.code})`, "P");
+      if (T.within(a.type, T.STRING)) {
+        const add = this.#append(this.#instr);
+        if (T.within(b.type, T.STRING)) return this.#made(add(a.code, b.code), "P");
+        return `{P t=to_string(${as(b, "V")});${this.#made(add(a.code, "t"), "P")}str_release(t);}`;
+      }
       return this.#made(`add_values(${as(a, "V")},${as(b, "V")})`, "V");
     }
     const named = ({ "%": "mod", "**": "pow", min: "min", max: "max" } as Record<string, string>)[op];
@@ -468,6 +552,7 @@ export class Emitter {
     return guards.length ? `if(LIKELY(${guards.join("&&")})){${fast}}else{${slow}}` : fast;
   }
   #equals(a: Value, b: Value): string {
+    if ([a, b].every(v => unguessed(v).rep === "i64")) return `(${as(a, "i64")}==${as(b, "i64")})`;
     const common = T.equalPart(a.type, b.type);
     const either = a.type.bits | b.type.bits;
     if (T.within(common, T.SPECIAL))
@@ -499,6 +584,7 @@ export class Emitter {
     const args = i.args.map(v => this.#value(v));
     const [a, b, c] = args;
     const absent = () => this.#result(this.#literal(undefined));
+    const mayBeNegative = b && (b.type.lo < 0 || b.type.bits & (T.DOUBLE | T.STRING));
     const elements = (body: (array: Value, cls: Class) => string) =>
       this.#dispatch(a, i.arms, (arm, array) => body(array, arm.type.cls[0]));
     const checkedIndex = (array: Value, index = b, name = "n") =>
@@ -507,13 +593,21 @@ export class Emitter {
       const { type } = plan.inference.globals.get(i.x)!;
       return this.#typed(`g${i.x.id}`, type);
     };
-    if (i.error && !i.arms.some(arm => arm.how === "trap")) return this.#trap(i.error);
+    if (i.error && !i.arms.some(arm => arm.error === i.error)) return this.#trap(i.error);
 
     switch (i.op) {
       case "const":
       case "runtimeOnly":
-      case "freeze":
         return "";
+      case "fold":
+        return this.#result(this.#literal(i.x));
+      case "freeze":
+        return elements((o, cls) =>
+          cls.attributed ? `table_set(${this.#attributes(o, cls)},WHOLE,0,READ_ONLY|PERMANENT);` : "",
+        );
+      case "attributes":
+        if (c) return elements(o => `set_attributes(${o.code},${as(b, "V")},${as(c, "i64")});`);
+        return this.#made(`get_attributes(${as(a, "P")},${as(b, "V")})`, "i64");
       case "param":
         return this.#made(`a${i.x}`, plan.rep(i.type));
       case "pi":
@@ -572,23 +666,21 @@ export class Emitter {
       case "gt":
       case "ge": {
         const compare = (x: string, y: string) => this.#made(`(${x}${OPERATORS[i.op]}${y})`, "B");
-        const numeric = this.#ifIntegers(a, b, [], compare(a.code, b.code), compare(this.#double(a), this.#double(b)));
+        const [x, y] = args.map(unguessed);
+        const numeric = this.#ifIntegers(x, y, [], compare(x.code, y.code), compare(this.#double(a), this.#double(b)));
         if (!(a.type.bits & T.STRING && b.type.bits & T.STRING)) return numeric;
         return `if(${this.#isKind(a, "string")}&&${this.#isKind(b, "string")}){${compare(`str_compare(${as(a, "P")},${as(b, "P")})`, "0")}}else{${numeric}}`;
       }
       case "instanceof":
-        return this.#dispatch(
-          b,
-          b.type.cls.map(f => ({ type: T.instanceOf(f), how: "call" })),
-          ({ type }) =>
-            this.#made(
-              this.#test(
-                a,
-                plan.inference.instancePart(a.type, type, true),
-                plan.inference.instancePart(a.type, type, false),
-              ),
-              "B",
+        return this.#dispatch(b, i.arms, ({ type }) =>
+          this.#made(
+            this.#test(
+              a,
+              plan.inference.instancePart(a.type, type, true),
+              plan.inference.instancePart(a.type, type, false),
             ),
+            "B",
+          ),
         );
       case "hash":
         return this.#made(T.within(a.type, T.STRING) ? `str_hash(${a.code})` : `hash_value(${as(a, "V")})`, "i64");
@@ -597,9 +689,16 @@ export class Emitter {
         const operands = args.map((v, n) =>
           params[n] === "d" ? this.#double(v) : as(v, params[n] === "i" ? "i64" : "P"),
         );
-        return this.#hasVariable(i)
-          ? `{${plan.rep(result)} r=${i.x}(${operands});${this.#made("r", plan.rep(result))}}`
-          : `${i.x}(${operands});`;
+        const doubtful = args.filter((v, n) => params[n] === "p" && v.type.bits & ~T.STRING);
+        const checks = doubtful
+          .map(v => `if(!V_is_ref(${as(v, "V")}))${this.#trap("this operand of a built-in")}`)
+          .join("");
+        return (
+          checks +
+          (this.#hasVariable(i)
+            ? `{${plan.rep(result)} r=${i.x}(${operands});${this.#made("r", plan.rep(result))}}`
+            : `${i.x}(${operands});`)
+        );
       }
 
       case "gready":
@@ -628,13 +727,18 @@ export class Emitter {
         return this.#dispatch(a, i.arms, (arm, o) => {
           const cls = arm.type.cls[0];
           if (arm.how === "named") return this.#steps(arm, o, arm.steps!);
+          if (arm.how === "absent") return `${this.#index(b)};${absent()}`;
           if (arm.how === "length") return this.#made(`length_of(${o.code})`, "i64");
           if (arm.how === "computed")
             return `V r=reflect_get(${o.code},${as(b, "V")},${+(i.op === "ownValue")});${this.#result({ code: "r", rep: "V", type: i.type })}`;
+          if (this.#integers?.hits.has(i)) {
+            const found = this.#loadElement(o, cls, "n");
+            return `u64 n=${this.#index(b)};if(UNLIKELY(n>=LEN(${o.code})||!${this.#isKind(found, "number")}))${this.#leave("before")}${this.#result(found)}`;
+          }
           const load = cls
             ? this.#unlessHole(this.#loadElement(o, cls, "n"), absent())
             : this.#made(`str_unit(str_code(${o.code},n))`, "P");
-          return `u64 n=${this.#index(b)};${arm.safe ? load : `if(LIKELY(n<LEN(${o.code}))){${load}}else{${absent()}}`}`;
+          return `u64 n=${this.#index(b)};${arm.safe ? load : `if(LIKELY(n<LEN(${o.code}))){${load}}else{${this.#unlessHole(mayBeNegative ? this.#spilled(o, cls) : HOLE, absent())}}`}`;
         });
       case "set":
         return this.#dispatch(a, i.arms, (arm, o) => {
@@ -642,10 +746,15 @@ export class Emitter {
           if (arm.target) return this.#call(arm.target, [undefined, o, c], false);
           if (arm.field)
             return i.x === "declare" && cls.has(keyOf(i.args[1])!) ? "" : this.#storeField(o, arm.field, c);
-          if (arm.how === "computed") return `reflect_set(${o.code},${as(b, "V")},${as(c, "V")});`;
+          if (arm.how === "computed") return `reflect_set(${o.code},${as(b, "V")},${as(c, "V")},${+!!i.x});`;
           if (arm.how === "length")
             return `u64 n=${this.#index(c)};${this.#truncate(o, cls)}${this.#padWithHoles(o, cls)}${this.#release(c)}`;
-          const outside = cls.kind === "typed" ? this.#release(c) : this.#padWithHoles(o, cls) + this.#push(o, cls, c);
+          let outside = cls.kind === "typed" ? this.#release(c) : this.#padWithHoles(o, cls) + this.#push(o, cls, c);
+          if (cls.kind === "typed" && T.hasRef(b.type))
+            outside += `if(n==NO_INDEX&&V_is_ref(${as(b, "V")}))${this.#trap("a computed name on a typed array")}`;
+          if (mayBeNegative && plan.spills(cls))
+            outside = `if(UNLIKELY(is_negative_key(n)))table_set(${this.#table(o, cls)},2*n+1,0,${as(c, "V")});else{${outside}}`;
+          if (this.#integers?.hits.has(i)) outside = this.#leave("before");
           return `u64 n=${this.#index(b)};if(${arm.safe ? 1 : `LIKELY(n<LEN(${o.code}))`}){${this.#storeElement(o, cls, c)}}else{${outside}}`;
         });
       case "present":
@@ -656,7 +765,7 @@ export class Emitter {
           if (arm.how === "computed")
             return this.#made(`reflect_has(${o.code},${as(b, "V")},${+(i.x === "own")})`, "B");
           if (arm.how === "element")
-            return `u64 n=${this.#index(b)};${this.#made(`(n<LEN(${o.code})&&${present(this.#loadElement(o, arm.type.cls[0], "n"))})`, "B")}`;
+            return `u64 n=${this.#index(b)};${this.#made(`(n<LEN(${o.code})?${present(this.#loadElement(o, arm.type.cls[0], "n"))}:${present(mayBeNegative ? this.#spilled(o, arm.type.cls[0]) : HOLE)})`, "B")}`;
           const tests = arm.steps!.map(s =>
             "field" in s ? present(this.#loadField(s.object ? this.#literal(s.object) : o, s.field)) : "1",
           );
@@ -666,20 +775,18 @@ export class Emitter {
         return this.#dispatch(a, i.arms, (arm, o) => {
           const cls = arm.type.cls[0];
           if (arm.how === "element")
-            return `u64 n=${this.#index(b)};if(n<LEN(${o.code})){${this.#storeElement(o, cls, HOLE)}}`;
-          return arm.field && !arm.field.external
-            ? this.#storeField(o, arm.field, HOLE)
-            : `table_delete(${this.#table(o, cls)},${as(b, "V")});`;
+            return `u64 n=${this.#index(b)};if(n<LEN(${o.code})){${this.#storeElement(o, cls, HOLE)}}${plan.spills(cls) ? `else if(is_negative_key(n))table_delete(${this.#table(o, cls)},2*n+1);` : ""}`;
+          if (!arm.field) return `reflect_delete(${o.code},${as(b, "V")});`;
+          return arm.field.external
+            ? `table_delete(${this.#table(o, cls)},${this.image.key(arm.field.key)});`
+            : this.#storeField(o, arm.field, HOLE);
         });
       case "keys":
-        return `reflect_keys(${a.code},${as(b, "P")},${c.code});`;
+        return `reflect_keys(${a.code},${as(b, "P")},${i.x});`;
       case "copy":
         for (const from of b.type.cls)
           for (const slot of plan.slots(from)) for (const held of plan.pointees(slot.type)) this.shared.add(held);
-        return elements(
-          o => `if(${this.#isKind(b, "%indexed")}||${this.#isKind(b, "string")})${this.#trap("spreading elements into an object")}
-          if(${this.#isKind(b, "%object")})reflect_copy(${o.code},${as(b, "P")});`,
-        );
+        return elements(o => `reflect_copy(${o.code},${as(b, "P")});`);
 
       case "at":
         return elements(
@@ -714,10 +821,11 @@ export class Emitter {
           return `if(!LEN(${array.code}))out_of_bounds();u64 n=--LEN(${array.code});${take}${advance}`;
         });
 
+      case "create":
+        return this.#dispatch(a, i.arms, ({ creates }) => this.#allocate(creates!) + this.#finish(creates!));
       case "object":
       case "closure":
-      case "cell":
-      case "create": {
+      case "cell": {
         const cls = i.cls!;
         const stores = (i.x?.keys ?? []).map((key: Key, n: number) =>
           this.#storeField(this.#self(cls), cls.fields.get(key)!, args[n], true),
@@ -745,16 +853,73 @@ export class Emitter {
           values[1] = this.#self(creates);
           const partial = plan.values.has(creates) ? this.#typed("s", values[1].type) : values[1];
           const discard = this.ownership.onStack.has(i) ? `clear${creates.id}(o,0);` : this.#release(partial, true);
-          return this.#allocate(creates) + this.#call(target!, values, false, discard) + this.#finish(creates);
+          if (!target!.result.type.cls.length)
+            return this.#allocate(creates) + this.#call(target!, values, false, discard) + this.#finish(creates);
+          const choose = (r: Value, owned: boolean) =>
+            `if(${this.#isKind(r, "%object")}){${this.#result(r, owned)}${discard}}else{${owned ? this.#release(r) : ""}${this.#finish(creates)}}`;
+          return this.#allocate(creates) + this.#call(target!, values, choose, discard);
         });
     }
     throw new Error(`cannot emit ${i.op}`);
   }
 
-  #block(b: Block): string {
+  /** Goes on in the copy of the function that does not guess. */
+  #leave(where: "before" | "after"): string {
+    const i = this.#instr;
+    const { guessed, liveAfter } = this.#integers!;
+    const live = new Set([...liveAfter.get(i)!, ...(where === "before" ? i.args.filter(v => guessed.has(v)) : [])]);
+    return `{${[...live].map(v => `v${v.id}=${this.#value(v).code};`).join("")}goto ${where}${i.id};}`;
+  }
+  #guess(i: Instr): string {
+    const integers = this.#integers!;
+    if (!integers.follows(i))
+      return `${this.#operation(i)}if(UNLIKELY(!guess_${this.plan.rep(i.type)}(v${i.id},&w${i.id})))${this.#leave("after")}`;
+    const operands = i.args.map(v => as(this.#value(v), "i64"));
+    if (i.op !== "binary") return `w${i.id}=${operands[0]};`;
+    const fits = integers.small.has(i) ? "t==(i32)t" : "is_safe(t)";
+    return `{i64 t;if(UNLIKELY(!(guess_${GUESSES[i.x]}(${operands},&t)&&${fits})))${this.#leave("before")}w${i.id}=t;}`;
+  }
+  /** `a + b` writes into `a` when nothing else can see it, as Rust's String does. */
+  #append(i: Instr): (a: string, b: string) => string {
+    const { ownership } = this;
+    const left = base(i.args[0]);
+    const dies = !ownership.liveAfter.get(i)!.has(left) && !ownership.needs(i.args[1]).includes(left);
+    if (dies && ownership.tracked(i.args[0]) && this.#held.delete(left))
+      return (a, b) => `str_append(${a},${b},${+(left.op === "phi")})`;
+    const store = i.block.instrs
+      .slice(i.block.instrs.indexOf(i) + 1)
+      .find(next =>
+        next.op === "nonnull"
+          ? left.op !== "get" || base(next.args[0]) !== base(left.args[0])
+          : next.op !== "load" || next.x === left.x,
+      )!;
+    const same = (x: Instr, y: Instr): boolean =>
+      base(x) === base(y) ||
+      (x.op === "load" &&
+        y.op === "load" &&
+        x.x === y.x &&
+        x.args[0] === y.args[0] &&
+        !x.arms.some(a => a.field!.assigned));
+    const own = (arm: Arm) => arm.field && arm.field.cls.has(arm.field.key);
+    const overwrites =
+      store.op === "gset"
+        ? left.op === "gget" && left.x === store.x
+        : store.op === "store"
+          ? left.op === "load" && left.x === store.x && same(left.args[0], store.args[0])
+          : store.op === "set" &&
+            left.op === "get" &&
+            left.args[1] === store.args[1] &&
+            same(left.args[0], store.args[0]) &&
+            store.arms.every(own) &&
+            !store.x;
+    const name = overwrites && store.args.at(-1) === i && dies && ownership.loans.has(left) ? "str_replace" : "str_add";
+    return (a, b) => `${name}(${a},${b})`;
+  }
+
+  #block(b: Block, { guessed, hits }: Integers): string {
     const { ownership } = this;
     const held = (this.#held = new Set([...ownership.liveIn.get(b)!].filter(v => ownership.isOwned(v))));
-    let out = `b${b.id}:;\n`;
+    let out = `${this.#label(b)}:;\n`;
     for (const i of b.instrs.slice(0, b.length)) {
       this.#instr = i;
       const live = ownership.liveAfter.get(i)!;
@@ -768,7 +933,10 @@ export class Emitter {
         const moved = !live.has(base(v)) && !borrowed.has(base(v)) && held.delete(base(v));
         if (!moved) code += this.#retain(this.#value(v));
       });
-      code += this.#operation(i);
+      if (this.#integers) code += guessed.has(i) ? this.#guess(i) : this.#operation(i);
+      else
+        code +=
+          guessed.has(i) || hits.has(i) ? `before${i.id}:;${this.#operation(i)}after${i.id}:;` : this.#operation(i);
       if (ownership.isOwned(i)) held.add(i);
       if (!isNever(i.type)) for (const v of held) if (!live.has(v) && held.delete(v)) code += this.#drop(v);
       if (code) out += code + "\n";
@@ -780,10 +948,16 @@ export class Emitter {
   #function(f: Instance): string {
     this.#instance = f;
     this.#locals = [...f.instrs()].filter(v => this.#hasVariable(v)).map(v => `${this.plan.rep(v.type)} v${v.id};`);
-    this.#jumpedTo = new Set([f.blocks[0]]);
-    const blocks: string[] = [];
-    for (const b of this.#jumpedTo) blocks[b.id] = this.#block(b);
-    return `${this.#signature(f)}{\n${this.#locals.join("")}\n${blocks.join("")}}\n`;
+    const integers = new Integers(f, !this.plan.options.without.includes("integers"));
+    for (const v of integers.guessed) this.#locals.push(`${integers.small.has(v) ? "i32" : "i64"} w${v.id};`);
+    let body = "";
+    for (this.#integers of integers.any ? [integers, undefined] : [undefined]) {
+      this.#jumpedTo = new Set([f.blocks[0]]);
+      const blocks: string[] = [];
+      for (const b of this.#jumpedTo) blocks[b.id] = this.#block(b, integers);
+      body += blocks.join("");
+    }
+    return `${this.#signature(f)}{\n${[...new Set(this.#locals)].join("")}\n${body}}\n`;
   }
 
   #children(c: Class, each: (v: Value) => string) {
@@ -799,26 +973,36 @@ export class Emitter {
   #description(c: Class): string {
     const { plan, image } = this;
     const { snapshot } = plan.inference;
-    const { table } = plan.layout(c);
-    const position = (f: Field) => c.ordered!.indexOf(f.key) >>> 0;
+    const { table, attributes } = plan.layout(c);
+    const order = new Map((c.ordered ?? []).map((key, n) => [key, n]));
+    const position = (f: Field) => order.get(f.key) ?? order.size;
+    for (const key of c.fields.keys()) if (!isHidden(key)) image.key(key);
     const fields = plan
       .inlineFields(c)
       .filter(f => !isHidden(f.key))
       .sort((a, b) => position(a) - position(b));
-    const rows = fields.map(f => {
-      const d = (c.singleton && snapshot.properties(c.singleton).get(f.key)) || {
-        enumerable: true,
-        writable: true,
-        value: 0,
-      };
-      return `{${image.address(f.key)},${f.offset},REP_${plan.fieldRep(f)},${+d.enumerable},${+!!d.writable},${+!("value" in d)}},`;
+    const rows = fields.flatMap(f => {
+      const d = c.accessors.get(f.key) ?? (c.singleton && snapshot.properties(c.singleton).get(f.key));
+      return [image.key(f.key), f.offset, MEMBER_REPS.indexOf(plan.fieldRep(f)) | (d ? flagsOf(d) << 16 : 0)];
     });
+    const members = image.array([...rows, 0]);
+    const index = image.keySet(
+      fields.map(f => f.key),
+      n => members + 12 * n,
+    );
     const builtin = snapshot.builtins.has(c.proto);
-    const inherited: Key[] = [];
-    for (let o = builtin ? c.proto : null; o; o = Object.getPrototypeOf(o)) inherited.push(...Reflect.ownKeys(o));
     const proto = !builtin && plan.inference.objects.get(c.proto)?.reflected ? image.address(c.proto) : 0;
-    const isError = plan.inference.inherits(c, snapshot.realm.Error.prototype);
-    return `[${plan.tags.get(c)}]={(const Member[]){${rows.join("")}{0}},(const R[]){${[...inherited.map(k => image.address(k)), 0]}},${proto},${table},${+isError}},\n`;
+    const unordered = [...c.accessors].some(([key, d]) => d.enumerable && (c.deletesComputed || !order.has(key)));
+    const isError = !c.singleton && plan.inference.inherits(c, snapshot.realm.Error.prototype);
+    return `[${plan.tags.get(c)}]={${[members, index, image.keySet(builtin ? allKeys(c.proto) : []), proto, table, attributes, +isError, +unordered]}},\n`;
+  }
+  #keyDefinitions(): string {
+    const { plan, image } = this;
+    const { realm } = plan.inference.snapshot;
+    const indexed = [...plan.tags.keys()].filter(c => c.indexed);
+    const prototypes = new Set([realm.String.prototype, realm.Number.prototype, ...indexed.map(c => c.proto)]);
+    const keys = new Set([...[...prototypes].flatMap(allKeys), ...indexed.flatMap(c => [...c.fields.keys()])]);
+    return `#define SEQUENCE_KEYS ${image.keySet([...keys])}\n#define ERROR_KEYS ${image.keySet(["message", "cause", "stack"])}\n#define PROTO_KEY ${image.key("__proto__")}\n`;
   }
 
   program(): { source: string; image: Uint8Array } {
@@ -836,6 +1020,7 @@ export class Emitter {
       const clear =
         this.#children(c, v => this.#release(v, true, "d")) +
         withTable(c, "table_free", "d") +
+        (c.attributed ? `table_free(${this.#attributes(this.#self(c), c)},d);` : "") +
         (c.indexed ? "array_free(o);" : "");
       const free = plan.recursive.has(c)
         ? `if(UNLIKELY(d>MAX_DEPTH))return defer_free(o);clear${c.id}(o,d+1);free_cell(o);if(!d&&UNLIKELY(deferred.length))free_deferred();`
@@ -871,9 +1056,11 @@ export class Emitter {
         .join("")}};
       COLD void type_error(P message){thrown=P_V(${this.#invoke(roots.newTypeError, [undefined, undefined, message])});throwing=1;}
       COLD void uncaught(void){throwing=0;${this.#invoke(roots.uncaught, [undefined, undefined, this.#typed("thrown", thrown.type, "V")])};sys_exit(1);}
-      static void run(void){${variables.map(v => v.start).join("")}
+      static void run(void){${[...plan.inference.snapshot.unset].map(name => `assume_unset((P)${image.address(name)});`).join("")}${variables.map(v => v.start).join("")}
         ${this.#resultRep(roots.main) === "void" ? "" : `${mainResult.rep} r=`}${this.#invoke(roots.main, [])};${this.#release(mainResult)}${this.#invoke(roots.drainJobs, [])};}\n`;
-    const bytes = image.finish();
+    const patterns = compilePatterns(image);
+    const keys = this.#keyDefinitions();
+    const { bytes, atoms, mask } = image.finish();
     const teardown = `static void release_roots(void){${variables.map(v => v.end).join("")}
       static const R objects[]={${[...image.objects.map(([, at]) => at), 0]}};for(const R*o=objects;*o;o++)clear_any(R_P(*o));}\n`;
 
@@ -893,6 +1080,7 @@ export class Emitter {
     const source = [
       `#define TAG_COUNT ${tagCount}\n#define TAG_BITS ${Math.max(8, Math.ceil(Math.log2(tagCount)))}\n`,
       `#define HAS_CYCLES ${+(plan.cyclic.size > 0)}\n#define CHECKING ${+this.checking}\n#define IMAGE_SIZE ${bytes.length}\n`,
+      `${keys}#define ATOMS ${atoms}\n#define ATOM_MASK ${mask}\n`,
       `#include "runtime.h"\n#pragma pack(4)\n`,
       ...structs.values(),
       ...[...this.#accessTypes.values()].map(([n, rep]) =>
@@ -902,10 +1090,12 @@ export class Emitter {
         c =>
           `enum{UNIQUE${c.id}=${+(!this.shared.has(c) && !c.statics.length && !plan.cyclic.has(c))}};OUTLINE void free${c.id}(P,int);\n`,
       ),
+      ...[...this.#tagSets].map(([members, n]) => `static const B tags${n}[TAG_COUNT]={${members}};\n`),
       ...variables.map(v => v.declaration),
       ...plan.instances.map(f => `${this.#signature(f)};\n`),
       ...destructors,
       ...functions,
+      patterns,
       tail,
       this.checking ? teardown : "",
     ];

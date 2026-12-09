@@ -3,12 +3,26 @@
 // `$name(...)` is an operation of the compiler, `$c_name(...)` a function of runtime.h, and `.$$name` an internal slot.
 // "use shared": one specialization per class of receiver. "use factory": `new` is a plain call. "use call": no `new`.
 
+/** What `this` of a built-in has to be: a constructor's instance, or a kind of types.ts. */
+function receiverOf(proto, key) {
+  const C = proto.constructor;
+  if ([Map, Set, RegExp, ArrayBuffer, DataView].includes(C)) return C;
+  if ([Number, Boolean, Symbol].includes(C) || (C === String && (key === "valueOf" || key === "toString")))
+    return C.name.toLowerCase();
+  if (C.name === "TypedArray" && key !== "toString" && key !== Symbol.toStringTag) return "%typed";
+}
 function implement(target, members) {
   for (const key of Reflect.ownKeys(members)) {
     const ours = Object.getOwnPropertyDescriptor(members, key);
     const native = Object.getOwnPropertyDescriptor(target, key);
-    __native(native.get ?? native.value, ours.get ?? ours.value);
+    __native(native.get ?? native.value, ours.get ?? ours.value, receiverOf(target, key));
   }
+}
+function unsupportedFunction(what) {
+  return function () {
+    "use factory";
+    $unsupported(what);
+  };
 }
 const indexOf = x =>
   typeof x === "number" && x === (x | 0) ? $max($min(x | 0, 536870912), -536870912) : $c_num_clamp(+x);
@@ -23,12 +37,20 @@ function relative(x, length, fallback) {
 for (const E of [Error, TypeError, RangeError, SyntaxError, ReferenceError, EvalError, URIError]) {
   __native(E, function (message, options) {
     "use shared";
-    if (this === undefined) return new E(message, options);
+    if (!(this instanceof E)) return new E(message, options);
     if (message !== undefined) this.message = `${message}`;
     if ($is(options, "object") && "cause" in options) this.cause = options.cause;
   });
 }
-Object.defineProperty(Error.prototype, "stack", { get: () => $unsupported("error.stack") });
+Object.defineProperty(Error.prototype, "stack", {
+  get() {
+    return $unsupported("error.stack");
+  },
+  // Only the build calls this. At run time the store is an ordinary one.
+  set(value) {
+    Object.defineProperty(this, "stack", { value, writable: true, configurable: true });
+  },
+});
 implement(Error.prototype, {
   toString() {
     "use shared";
@@ -321,7 +343,8 @@ for (const proto of [Array.prototype, TypedArray.prototype]) {
   implement(proto, {
     at(index) {
       const n = indexOf(index);
-      return this[n < 0 ? n + this.length : n];
+      const i = n < 0 ? n + this.length : n;
+      if (i >= 0) return this[i];
     },
     forEach(f, self) {
       for (let i = 0, n = this.length; i < n && i < this.length; i++)
@@ -397,7 +420,7 @@ for (const proto of [Array.prototype, TypedArray.prototype]) {
       return reverseRange(this, 0, this.length);
     },
     sort(compare) {
-      return mergeSort(this, compare ?? ($is(this, "array") ? byText : byNumber));
+      return mergeSort(this, compare ?? ($is(this, "typed") ? byNumber : byText));
     },
     keys() {
       return new IndexSteps(this, "keys");
@@ -480,6 +503,7 @@ implement(Array.prototype, {
 for (const Typed of [
   Int8Array,
   Uint8Array,
+  Uint8ClampedArray,
   Int16Array,
   Uint16Array,
   Int32Array,
@@ -488,8 +512,10 @@ for (const Typed of [
   Float64Array,
 ]) {
   const name = Typed.name;
-  __native(Typed, function (source) {
+  Object.defineProperty(Typed.prototype, "$$size", { value: Typed.BYTES_PER_ELEMENT });
+  __native(Typed, function (source, offset, length) {
     "use factory";
+    if (source instanceof ArrayBuffer) return viewOfBuffer($typed(name, 0), source, offset, length);
     if (!$is(source, "object")) return $typed(name, arrayLength(Math.trunc(source) || 0));
     const items = $is(source, "indexed") ? source : arrayFrom(source);
     const out = $typed(name, items.length);
@@ -502,7 +528,10 @@ implement(TypedArray.prototype, {
     const at = indexOf(offset);
     if (at < 0 || at + source.length > this.length)
       throw new RangeError("Range consisting of offset and length are out of bounds");
-    for (let i = 0; i < source.length; i++) this[at + i] = +source[i];
+    if ($is(this, "typed") && $is(source, "typed") && source.constructor === this.constructor)
+      return $c_bytes_copy(this, at, source, this.$$size);
+    const items = this.$$buffer && source.$$buffer === this.$$buffer ? source.slice() : source;
+    for (let i = 0; i < items.length; i++) this[at + i] = +items[i];
   },
   slice(start, end) {
     const from = relative(start, this.length, 0);
@@ -679,7 +708,11 @@ implement(Set.prototype, {
 /** Called by the compiler for each build-time object. */
 function internalSlots(o, isMap, isSet, isRegExp) {
   if (typeof o === "symbol") return { $$description: o.description };
-  if (isRegExp) return { $$pattern: compilePattern(o.source, o.flags), $$lastIndex: o.lastIndex };
+  if (ArrayBuffer.isView(o) && o instanceof DataView)
+    return { $$view: new Uint8Array(o.buffer, o.byteOffset, o.byteLength) };
+  if (ArrayBuffer.isView(o) && !(o instanceof Bytes)) return { $$buffer: o.buffer };
+  if (o instanceof ArrayBuffer) return { $$bytes: new Bytes(o) };
+  if (isRegExp) return { $$pattern: knownPattern(o.source, o.flags), $$lastIndex: o.lastIndex };
   if (!isMap && !isSet) return;
   const { keys, values } = isMap ? Map.prototype : Set.prototype;
   const slots = { $$unhashed: true };
@@ -698,15 +731,16 @@ function keysOf(o, inherited) {
   else if ($is(o, "indexed")) for (let i = 0; i < o.length; i++) $present(o, i) && $push(out, `${i}`);
   // The runtime fills an array of strings only, and the program may store anything in `out`.
   const names = [];
-  if ($is(o, "object")) $keys(names, o, inherited);
+  if ($is(o, "object")) inherited ? $keys(names, o, 1) : $keys(names, o, 0);
   else if (o == null && !inherited) throwTypeError("undefined or null is not an object");
   return append(out, names);
 }
 const stillHas = (o, key) => !$is(o, "object") || key in o;
 const ownValue = (o, key) => ($is(o, "indexed") || !$is(o, "object") ? o[key] : $ownValue(o, key));
 __native(Object, function (x) {
-  "use call";
-  if (this !== undefined) return;
+  "use factory";
+  // As a base constructor.
+  if ($is(this, "object") && this.Object !== Object) return;
   return x == null ? {} : $is(x, "object") ? x : $c_sys_trap("wrapper objects");
 });
 implement(Object, {
@@ -719,21 +753,21 @@ implement(Object, {
     return out;
   },
   assign(target, ...sources) {
-    if ($is(target, "indexed")) $unsupported("Object.assign on an array");
-    for (const source of sources) $copy(target, source);
+    for (const source of sources)
+      $is(target, "plain") && $is(source, "plain") ? $copy(target, source) : assignSlowly(target, source);
     return target;
   },
-  create: (proto, descriptors) => (descriptors ? $unsupported("property descriptors at run time") : $create(proto)),
-  freeze: o => ($freeze(o), o),
+  create: (proto, descriptors) => (descriptors ? defineProperties($create(proto), descriptors) : $create(proto)),
+  freeze: o => ($is(o, "object") && $freeze(o), o),
   getPrototypeOf: o => $prototypeOf(o),
-  hasOwn: (o, key) => $hasOwn(o, key),
+  hasOwn: (o, key) => hasOwn(o, key),
   is: (a, b) => sameValueZero(a, b) && (typeof a !== "number" || typeof b !== "number" || a !== 0 || 1 / a === 1 / b),
 });
 function builtinTag(x) {
   if (x == null) return x === null ? "Null" : "Undefined";
   const tag = x[Symbol.toStringTag];
   if (typeof tag === "string") return tag;
-  if ($is(x, "array")) return "Array";
+  if ($is(x, "indexed")) return $is(x, "array") ? "Array" : "Arguments";
   if (typeof x === "object") return x instanceof Error ? "Error" : x instanceof RegExp ? "RegExp" : "Object";
   return typeof x === "string"
     ? "String"
@@ -745,7 +779,7 @@ function builtinTag(x) {
 }
 implement(Object.prototype, {
   hasOwnProperty(key) {
-    return $hasOwn(this, key);
+    return hasOwn(this, key);
   },
   toString() {
     "use shared";
@@ -755,7 +789,7 @@ implement(Object.prototype, {
     return $prototypeOf(this);
   },
 });
-for (const { prototype } of [Object, String, Number, Boolean]) {
+for (const { prototype } of [Object, String, Number, Boolean, Symbol]) {
   implement(prototype, {
     valueOf() {
       "use shared";
@@ -897,6 +931,7 @@ implement(Math, {
 // Strings
 
 const textOf = x => (x == null ? throwTypeError("undefined or null is not a string") : `${x}`);
+const notRegExp = x => (x instanceof RegExp ? throwTypeError("Argument cannot be a RegExp") : `${x}`);
 const clamp = (x, length) => $min($max(indexOf(x), 0), length);
 const isSpace = c => (c < 128 ? c === 32 || (c >= 9 && c <= 13) : +$c_str_unit(c) === 0);
 function trimmed(s, start, end) {
@@ -926,7 +961,8 @@ __native(String, function (x) {
 implement(String, {
   fromCharCode: (...codes) =>
     codes.length === 1 ? $c_str_unit(codes[0] & 65535) : codes.map(c => $c_str_unit(c & 65535)).join(""),
-  fromCodePoint: (...codes) => codes.map(c => codePointText(+c)).join(""),
+  fromCodePoint: (...codes) =>
+    codes.length === 1 ? codePointText(+codes[0]) : codes.map(c => codePointText(+c)).join(""),
 });
 implement(String.prototype, {
   toString() {
@@ -980,15 +1016,15 @@ implement(String.prototype, {
     return i;
   },
   includes(part, from) {
-    return $c_str_find(textOf(this), `${part}`, indexOf(from)) >= 0;
+    return $c_str_find(textOf(this), notRegExp(part), indexOf(from)) >= 0;
   },
   startsWith(part, at) {
     const s = textOf(this);
-    return $c_str_matches(s, `${part}`, clamp(at, s.length));
+    return $c_str_matches(s, notRegExp(part), clamp(at, s.length));
   },
   endsWith(part, end) {
     const s = textOf(this);
-    const text = `${part}`;
+    const text = notRegExp(part);
     return $c_str_matches(s, text, (end === undefined ? s.length : clamp(end, s.length)) - text.length);
   },
   concat(...parts) {
@@ -1022,10 +1058,10 @@ implement(String.prototype, {
     return trimmed(textOf(this), false, true);
   },
   toLowerCase() {
-    return $c_str_case(textOf(this), 0);
+    return changeCase(textOf(this), 0);
   },
   toUpperCase() {
-    return $c_str_case(textOf(this), 1);
+    return changeCase(textOf(this), 1);
   },
   [Symbol.iterator]() {
     const s = textOf(this);
@@ -1038,31 +1074,31 @@ implement(String.prototype, {
 // JSON
 
 const isOmitted = x => x === undefined || typeof x === "function" || typeof x === "symbol";
-function jsonValue(x, key) {
-  if (!$is(x, "object")) return x;
-  const method = x.toJSON;
-  return typeof method === "function" ? $call(method, x, `${key}`) : x;
+function jsonValue(holder, x, key, replacer) {
+  const method = $is(x, "object") && x.toJSON;
+  const value = typeof method === "function" ? $call(method, x, `${key}`) : x;
+  return replacer ? $call(replacer, holder, `${key}`, value) : value;
 }
-function writeJSON(at, x, gap, indent, depth) {
+function writeJSON(at, x, gap, indent, depth, replacer) {
   "use shared";
   if (typeof x === "string") return $c_text_quote(at, x);
   if (typeof x === "number") return $c_text_add(at, x - x === 0 ? `${x}` : "null");
   if (typeof x !== "object" || x === null) return $c_text_add(at, x === true ? "true" : x === false ? "false" : "null");
   if (depth > 5000) throwTypeError("JSON.stringify cannot serialize cyclic structures.");
-  const inner = indent + gap;
+  const inner = gap && indent + gap;
   const first = (at = $c_text_add(at, $is(x, "array") ? "[" : "{"));
   if ($is(x, "array")) {
     for (let i = 0; i < x.length; i++) {
       if (i) at = $c_text_add(at, ",");
-      at = writeJSON($c_text_add(at, inner), jsonValue($at(x, i), i), gap, inner, depth + 1);
+      at = writeJSON($c_text_add(at, inner), jsonValue(x, $at(x, i), i, replacer), gap, inner, depth + 1, replacer);
     }
   } else {
     for (const key of keysOf(x, false)) {
-      const value = jsonValue(ownValue(x, key), key);
+      const value = jsonValue(x, ownValue(x, key), key, replacer);
       if (isOmitted(value)) continue;
       if (at > first) at = $c_text_add(at, ",");
       at = $c_text_add($c_text_quote($c_text_add(at, inner), key), gap ? ": " : ":");
-      at = writeJSON(at, value, gap, inner, depth + 1);
+      at = writeJSON(at, value, gap, inner, depth + 1, replacer);
     }
   }
   return $c_text_add(at > first ? $c_text_add(at, indent) : at, $is(x, "array") ? "]" : "}");
@@ -1089,7 +1125,11 @@ class JSONReader {
     return this.peek() === code && ++this.at > 0;
   }
   word(word) {
-    return this.text.startsWith(word, this.at) && (this.at += word.length) > 0;
+    return (
+      this.text.charCodeAt(this.at) === word.charCodeAt(0) &&
+      $c_str_matches(this.text, word, this.at) &&
+      (this.at += word.length) > 0
+    );
   }
   digits() {
     "use shared";
@@ -1097,15 +1137,15 @@ class JSONReader {
     while (digitValue(this.text.charCodeAt(this.at)) < 10) this.at++;
     this.expect(this.at > start);
   }
-  string() {
+  string(isKey) {
     "use shared";
     this.expect(this.eat(34));
     const text = this.text;
     for (let out = "", i = this.at; ; i++) {
-      const c = text.charCodeAt(i);
-      if (c >= 32 && c !== 34 && c !== 92) continue;
+      const c = text.charCodeAt((i = $c_str_plain_end(text, i)));
       this.expect(c >= 32);
-      out += text.slice(this.at, i);
+      const piece = isKey ? $c_key_slice(text, this.at, i) : $c_str_slice(text, this.at, i);
+      out = out ? out + piece : piece;
       this.at = i + 1;
       if (c === 34) return out;
       const escape = '"\\/bfnrtu'.indexOf(text[++i] ?? "?");
@@ -1121,8 +1161,9 @@ class JSONReader {
   }
   value() {
     "use shared";
-    if (this.peek() === 34) return this.string();
-    if (this.eat(91)) {
+    const first = this.peek();
+    if (first === 34) return this.string(false);
+    if (first === 91 && this.eat(91)) {
       const list = [];
       if (this.eat(93)) return list;
       do $push(list, this.value());
@@ -1130,13 +1171,13 @@ class JSONReader {
       this.expect(this.eat(93));
       return list;
     }
-    if (this.eat(123)) {
+    if (first === 123 && this.eat(123)) {
       const object = {};
       if (this.eat(125)) return object;
       do {
-        const key = this.string();
+        const key = this.string(true);
         this.expect(this.eat(58));
-        object[key] = this.value();
+        $define(object, key, this.value());
       } while (this.eat(44));
       this.expect(this.eat(125));
       return object;
@@ -1157,24 +1198,23 @@ class JSONReader {
 }
 implement(JSON, {
   stringify(input, replacer, space) {
-    if (replacer != null) $unsupported("a JSON replacer");
-    const value = jsonValue(input, "");
+    if (replacer && typeof replacer !== "function") $unsupported("a list as a JSON replacer");
+    const value = jsonValue(replacer && { "": input }, input, "", replacer);
     if (isOmitted(value)) return;
     const gap =
       typeof space === "number" ? " ".repeat(clamp(space, 10)) : typeof space === "string" ? space.slice(0, 10) : "";
     const start = $c_text_begin();
     try {
-      return $c_text_end(start, writeJSON(start, value, gap, gap ? "\n" : "", 0));
+      return $c_text_end(start, writeJSON(start, value, gap, gap ? "\n" : "", 0, replacer));
     } finally {
       $c_text_reset(start);
     }
   },
   parse(text, reviver) {
-    if (reviver != null) $unsupported("a JSON reviver");
     const reader = new JSONReader(`${text}`);
     const value = reader.value();
     reader.expect(isNaN(reader.peek()));
-    return value;
+    return typeof reviver === "function" ? revive({ "": value }, "", reviver) : value;
   },
 });
 
@@ -1312,7 +1352,7 @@ for (const key of Reflect.ownKeys(globalThis.Promise))
   if (!(key in Promise)) Object.defineProperty(Promise, key, { get: () => $unsupported("this member of Promise") });
 Object.defineProperty(Promise.prototype, Symbol.toStringTag, { value: "Promise" });
 
-// The host. Touching any of this ends the build-time part of the program.
+// Output
 
 function printable(x) {
   if ($is(x, "object")) return $c_sys_trap("console.log of an object");
@@ -1326,44 +1366,3 @@ function print(fd, items) {
   }
   $c_sys_write(fd, items.map(printable).join(" ") + "\n");
 }
-let argv;
-Math.random = () => $c_sys_random();
-Object.assign(globalThis, {
-  Promise,
-  queueMicrotask: job => void $push(jobs, job),
-  Date: __host(
-    Object.assign(
-      function Date(year, month, day, hours, minutes, seconds, ms) {
-        $unsupported("Date objects");
-      },
-      { now: () => Math.floor($c_sys_clock(0)) },
-    ),
-  ),
-  performance: __host({ now: () => $c_sys_clock(1) }),
-  console: __host({ log: (...items) => print(1, items), error: (...items) => print(2, items) }),
-  process: __host({
-    get argv() {
-      "use shared";
-      if (argv) return argv;
-      const list = [$c_sys_arg(0)];
-      for (let i = 0; i < $c_sys_argc(); i++) $push(list, $c_sys_arg(i));
-      return (argv = list);
-    },
-    stdout: __host({
-      write: text => ($c_sys_write(1, typeof text === "string" ? text : $c_sys_trap("writing bytes")), true),
-    }),
-    exit: code => $c_sys_exit(code | 0),
-  }),
-  __fs: __host({
-    readFileSync(path, encoding) {
-      if (typeof path !== "string" || (encoding !== "utf8" && encoding !== "utf-8"))
-        return $c_sys_trap("readFileSync without a path and utf8");
-      const text = $c_sys_read(path);
-      if (text !== undefined) return text;
-      const error = new Error(`${$c_sys_read_error()}: cannot read '${path}'`);
-      error.code = $c_sys_read_error();
-      throw error;
-    },
-  }),
-  __annotations: { region: body => $region(body), noHeap: body => $noHeap(body) },
-});

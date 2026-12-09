@@ -1,13 +1,24 @@
 // Decides, for each class, how its instances are represented and what frees them.
 
-import { Field, TYPED, type Class, type Inference, type Instance, type Region, type Slot } from "./infer";
+import {
+  changesProtocol,
+  parts,
+  Field,
+  TYPED,
+  type Class,
+  type Inference,
+  type Instance,
+  type Region,
+  type Slot,
+} from "./infer";
+import { HIDDEN } from "./scope";
 import { isHidden } from "./snapshot";
 import type { Instr } from "./ssa";
 import * as T from "./types";
 import { constantOf, isNever, type Type } from "./types";
 
 export interface Options {
-  /** Optimizations to leave out: values, stack, borrow, regions. */
+  /** Optimizations to leave out: values, stack, borrow, regions, integers, patterns. */
   without: string[];
 }
 
@@ -32,16 +43,24 @@ const MAX_OPTIONAL_FIELDS = 8;
 const FIRST_TAG = 16;
 const ELEMENT_WRITES = ["push", "put", "pop", "shift", "truncate", "clear", "swap", "keys"];
 
+/** As in object.h. */
+export const flagsOf = (d: PropertyDescriptor) =>
+  +!d.enumerable | (d.configurable ? 0 : 4) | (!("value" in d) ? 8 : d.writable ? 0 : 2);
+export const isVisible = (slot: Slot) =>
+  !(slot instanceof Field) || !isHidden(slot.key) || slot.key === HIDDEN + "lastIndex";
 export const targets = (i: Instr) => i.arms.flatMap(a => a.target ?? []);
 export const created = (i: Instr) => (i.cls ? [i.cls] : i.arms.flatMap(a => a.creates ?? []));
 
 /** The storage that an instruction itself writes. */
-export function written(i: Instr): [Class, Slot][] {
+export function written(i: Instr, arms = i.arms): [Class, Slot][] {
   if (!["set", "store", "take", "delete", "copy", ...ELEMENT_WRITES].includes(i.op)) return [];
-  return i.arms.flatMap(arm => {
+  return arms.flatMap(arm => {
     const c = arm.type.cls[0];
     if (arm.target || arm.how === "trap") return [];
-    const slots = arm.how === "computed" ? [c.computed, ...c.fields.values()] : [arm.field ?? c.elements];
+    const slots =
+      arm.how === "computed"
+        ? (arm.slots ?? [c.computed, c.elements, ...c.fields.values()])
+        : [arm.field ?? c.elements];
     return slots.map(slot => [c, slot] as [Class, Slot]);
   });
 }
@@ -58,6 +77,22 @@ function convertPhisEarly(instance: Instance) {
   for (const phi of phis) phi.type = T.make(T.DOUBLE);
 }
 
+/** A product that is only added up and then truncated or used as an index does not have to keep the sign of zero. */
+function forgetNegativeZero(instance: Instance) {
+  const instrs = [...instance.instrs()];
+  const unsigned = new Set(instrs.filter(i => i.op === "binary" && ["+", "-", "*"].includes(i.x) && !T.hasRef(i.type)));
+  const ignores = (i: Instr, operand: number) =>
+    unsigned.has(i) ||
+    (i.op === "binary" && (T.BITWISE.has(i.x) || (i.x === "+" && i.type.bits === T.INT))) ||
+    ((i.op === "get" || i.op === "set") && operand === 1);
+  for (let before = -1; before !== unsigned.size;) {
+    before = unsigned.size;
+    for (const i of instrs) i.args.forEach((a, n) => ignores(i, n) || unsigned.delete(a));
+  }
+  for (const i of unsigned)
+    if (i.type.bits === (T.INT | T.NEGZERO)) i.type = T.filter(T.rangeOf(i.type), ~T.NEGZERO, false);
+}
+
 export class Plan {
   /** Reachable specializations, callees first. */
   instances: Instance[] = [];
@@ -67,7 +102,7 @@ export class Plan {
   arena = new Set<Class>();
   /** Classes of a region that outlive it, with the reason. */
   escaped = new Map<Class, string>();
-  /** Classes that may be part of a cycle, with a store that may close it. */
+  /** Classes that may be part of a cycle or lie between two, with a store that may close it. */
   cyclic = new Map<Class, Instr>();
   /** Classes whose instances can own others of the same class, to any depth. */
   recursive = new Set<Class>();
@@ -75,7 +110,7 @@ export class Plan {
   errors: [Instr, string][] = [];
   owner = new Map<Instr, Instance>();
   #lateStores = new Map<Slot, Instr>();
-  #layouts = new Map<Class, { size: number; table: number }>();
+  #layouts = new Map<Class, { size: number; table: number; attributes: number }>();
 
   constructor(
     public inference: Inference,
@@ -92,10 +127,11 @@ export class Plan {
         for (const c of created(i)) this.allocated.set(c, i);
         for (const [c, slot] of i.init ? [] : written(i)) {
           this.#lateStores.set(slot, i);
-          if (c.frozen) throw new Error(`unsupported: a store to ${c.name}, which may be frozen`);
+          if (c.frozen && isVisible(slot)) c.attributed = true;
         }
       }
       convertPhisEarly(instance);
+      forgetNegativeZero(instance);
       this.instances.push(instance);
     };
     Object.values(inference.roots).forEach(visit);
@@ -107,29 +143,50 @@ export class Plan {
       const sparse = optional.filter(f => !f.constructed && !isNever(f.type)).length > MAX_OPTIONAL_FIELDS;
       for (const f of optional)
         f.external = c.enumerated || c.deletesComputed || (!f.constructed && (sparse || this.isDictionary(c)));
+      for (const [key, d] of c.statics.flatMap(o => [...inference.snapshot.properties(o)]))
+        if (
+          flagsOf(d) &&
+          !isHidden(key) &&
+          (!c.has(key) || (!c.singleton && (c.reflected || c.fields.get(key)!.assigned) && !c.accessors.has(key)))
+        ) {
+          c.attributed = true;
+          c.fields.get(key)!.external ||= !c.has(key);
+        }
     }
+    for (const i of this.owner.keys()) if (i.op === "freeze" || (i.op === "attributes" && i.args[2])) this.#restrict(i);
     if (!options.without.includes("values")) this.#findValues();
     if (!options.without.includes("regions")) this.#findArenas();
     this.#findCycles();
   }
 
+  /** A store checks the attributes of its own object only. */
+  #restrict(i: Instr) {
+    i.arms = parts(i.args[0].type).map(type => ({ type, how: "call" }));
+    for (const arm of i.arms) {
+      const proto = arm.type.cls[0];
+      const overrides = (c: Class) =>
+        this.isDictionary(c) ||
+        c.fields.values().some(f => (f.assigned || f.constructed) && isVisible(f) && proto.fields.has(f.key));
+      if (!this.tags.keys().some(c => proto.statics.some(o => this.inference.inherits(c, o)) && overrides(c))) continue;
+      arm.how = "trap";
+      this.errors.push([i, (arm.error = "restricting a prototype whose properties are overridden")]);
+    }
+  }
   /** Element access, iteration and the prelude take built-in objects to behave as specified. */
   #refuseExotic(c: Class) {
-    const { builtins, library } = this.inference.snapshot;
-    const fields = [...c.fields.values()];
-    const changesElements = ({ key }: Field) =>
-      typeof key === "symbol" || /^(constructor|undefined|null|true|false|NaN|Infinity|[-\d].*)$/.test(key);
-    if (c.indexed && (!builtins.has(c.proto) || fields.some(changesElements)))
+    if (
+      c.indexed &&
+      (!this.inference.snapshot.builtins.has(c.proto) || c.accessors.size || c.fields.keys().some(changesProtocol))
+    )
       throw new Error("unsupported: an array with a prototype or protocol of its own");
-    const steps = this.inference.snapshot.prelude("Steps").prototype;
-    if (this.inference.inherits(c, steps) && (this.isDictionary(c) || fields.some(f => f.assigned && !isHidden(f.key))))
-      throw new Error("unsupported: changing a built-in iterator");
-    if (library.has(c.singleton) && (this.isDictionary(c) || fields.some(f => f.assigned)))
-      throw new Error("unsupported: changing a built-in object at run time");
   }
 
   isDictionary(c: Class) {
-    return c.deletesComputed || !isNever(c.computed.type);
+    return c.deletesComputed || !isNever(c.computed.type) || (!c.indexed && !isNever(c.elements.type));
+  }
+  /** Whether an array keeps elements at negative indices. A side table cannot hold a value class. */
+  spills(c: Class) {
+    return c.negative && !this.valueClass(c.elements.type);
   }
   slots(c: Class): Slot[] {
     return [...c.fields.values(), c.elements, c.computed];
@@ -150,6 +207,7 @@ export class Plan {
       if (i.op === "seq" || i.op === "leq") boxed(T.equalPart(i.args[0].type, i.args[1].type));
     }
     for (const instance of this.instances) check(instance.result.type);
+    for (const instance of this.instances) if (instance.constructs) boxed(instance.result.type);
     for (const slot of inference.globals.values()) check(slot.type);
     boxed(inference.thrown.type);
     for (const c of inference.classes.values()) {
@@ -227,6 +285,18 @@ export class Plan {
       }
     };
     for (const c of this.allocated.keys()) if (!low.has(c) && this.onHeap(c)) visit(c);
+
+    // The collector has to see through whatever lies between two cycles, or it would free one layer per collection.
+    const held = (c: Class) => this.slots(c).flatMap(s => this.pointees(s.type));
+    const below = new Set(this.cyclic.keys());
+    for (const c of below) for (const next of held(c)) below.add(next);
+    for (let before = -1; before !== this.cyclic.size;) {
+      before = this.cyclic.size;
+      for (const c of below) {
+        const next = !this.cyclic.has(c) && held(c).find(next => this.cyclic.has(next));
+        if (next) this.cyclic.set(c, this.cyclic.get(next)!);
+      }
+    }
   }
 
   onHeap(c: Class) {
@@ -284,12 +354,14 @@ export class Plan {
     let layout = this.#layouts.get(c);
     if (layout) return layout;
     let size = this.values.has(c) ? 0 : c.indexed ? 16 : 4;
-    const table = this.isDictionary(c) || [...c.fields.values()].some(f => f.external) ? (size += 4) - 4 : 0;
+    const attributes = c.attributed ? (size += 4) - 4 : 0;
+    const table =
+      this.isDictionary(c) || this.spills(c) || [...c.fields.values()].some(f => f.external) ? (size += 4) - 4 : 0;
     for (const f of this.inlineFields(c)) {
       f.offset = size;
       size += this.sizeOf(this.fieldRep(f));
     }
-    this.#layouts.set(c, (layout = { size: Math.max((size + 3) & ~3, 4), table }));
+    this.#layouts.set(c, (layout = { size: Math.max((size + 3) & ~3, 4), table, attributes }));
     return layout;
   }
 }

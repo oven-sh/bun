@@ -1,10 +1,11 @@
 // Random programs that alias, overwrite, capture and throw across an object graph, compared with Bun under --check.
-// bun test/fuzz.ts <first seed> <count>
+// bun test/fuzz.ts <first seed> <count> [graph | keys | strings | numbers | patterns]
 
 import { $ } from "bun";
 import { mkdtempSync, rmSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
+import { generators } from "./generators";
 
 function generate(seed: number): string {
   let state = Bun.hash.crc32(`${seed}`);
@@ -64,6 +65,7 @@ function generate(seed: number): string {
 }
 
 const [first, count] = process.argv.slice(2).map(Number);
+const kind = process.argv[4] ?? "graph";
 const directory = mkdtempSync(join(tmpdir(), "bun-static-fuzz-"));
 const seeds = Array.from({ length: count }, (_, n) => first + n).values();
 let failures = 0;
@@ -71,12 +73,12 @@ await Promise.all(
   Array.from({ length: availableParallelism() }, async (_, worker) => {
     for (const seed of seeds) {
       const [file, exe] = [join(directory, `${seed}.mjs`), join(directory, `program${worker}`)];
-      await Bun.write(file, generate(seed));
+      await Bun.write(file, kind === "graph" ? generate(seed) : generators[kind](seed));
       const expected = await $`${process.execPath} ${file}`.text();
       // Only the ordinary build reuses memory.
       for (const flags of [["--check"], []]) {
         const actual =
-          await $`${process.execPath} ${import.meta.dir}/../cli.ts ${file} -o ${exe} ${flags} > /dev/null && ${exe}`
+          await $`${process.execPath} ${import.meta.dir}/../cli.ts ${file} -o ${exe} ${flags} > /dev/null && timeout 60 ${exe}`
             .nothrow()
             .quiet();
         if (!actual.exitCode && actual.text() === expected) continue;

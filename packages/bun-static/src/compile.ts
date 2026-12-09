@@ -1,5 +1,6 @@
 import { parse } from "acorn";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Emitter } from "./emit";
@@ -19,6 +20,8 @@ export interface CompileOptions {
   noCollector?: boolean;
   /** Compile what is unsupported to an abort instead of failing the build. */
   allowTraps?: boolean;
+  /** Let module initialization read `process.env` during the build, as if it were empty. */
+  assumeEnv?: boolean;
   without?: string[];
   /** Keep the generated C in this directory. */
   keep?: string;
@@ -26,19 +29,25 @@ export interface CompileOptions {
 
 /** One script without types, imports or exports. */
 async function flatten(entry: string): Promise<string> {
-  const transpiler = new Bun.Transpiler({ loader: /\.m?ts$/.test(entry) ? "ts" : "js", target: "bun", inline: true });
+  // Bun would otherwise fill these in from the environment of the build.
+  const define = { "process.env.NODE_ENV": "process.env.NODE_ENV", "process.env.BUN_ENV": "process.env.BUN_ENV" };
+  const transpiler = new Bun.Transpiler({
+    loader: /\.m?ts$/.test(entry) ? "ts" : "js",
+    target: "bun",
+    inline: true,
+    define,
+  });
   let source = transpiler.transformSync(await Bun.file(entry).text());
-  const isFs = (path: string) => path === "fs" || path === "node:fs";
-  if (transpiler.scanImports(source).some(i => !isFs(i.path))) {
-    const { outputs } = await Bun.build({ entrypoints: [entry], target: "bun", format: "esm" });
+  if (transpiler.scanImports(source).some(i => !isBuiltin(i.path) || i.kind !== "import-statement")) {
+    const { outputs } = await Bun.build({ entrypoints: [entry], target: "bun", format: "esm", env: "disable", define });
     source = await outputs[0].text();
   }
   let imports = "";
   for (const s of (parse(source, { ecmaVersion: "latest", sourceType: "module" }).body as Node[]).reverse()) {
     if (!/^(Import|Export)/.test(s.type)) continue;
-    if (s.source && !isFs(s.source.value)) throw new Error(`unsupported: the module ${s.source.value}`);
+    if (s.source && !isBuiltin(s.source.value)) throw new Error(`unsupported: the module ${s.source.value}`);
     for (const { local, imported } of s.source ? s.specifiers : [])
-      imports += `const ${local.name}=__fs${imported ? `.${imported.name}` : ""};`;
+      imports += `const ${local.name}=__module(${JSON.stringify(s.source.value)})${imported && imported.name !== "default" ? `.${imported.name}` : ""};`;
     const kept = s.declaration ? source.slice(s.declaration.start, s.declaration.end) : "";
     source =
       source.slice(0, s.start) +
@@ -51,7 +60,7 @@ async function flatten(entry: string): Promise<string> {
 export async function compile(entry: string, options: CompileOptions) {
   if (resolve(entry) === resolve(options.outfile)) throw new Error(`the output would overwrite "${entry}"`);
   const source = await flatten(resolve(entry));
-  const plan = new Plan(new Inference(new Snapshot(source)), { without: options.without ?? [] });
+  const plan = new Plan(new Inference(new Snapshot(source, options.assumeEnv)), { without: options.without ?? [] });
   const ownership = new Ownership(plan);
 
   const errors: [Instr, string][] = brokenNoHeapContracts(ownership);

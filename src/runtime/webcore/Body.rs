@@ -750,10 +750,7 @@ impl Value {
                 }
                 return self.locked_to_native_stream(cx, false);
             }
-            Value::Empty(_)
-            | Value::InternalBlob(_)
-            | Value::Blob(_)
-            | Value::WTFStringImpl(_) => {
+            Value::Empty(_) | Value::InternalBlob(_) | Value::Blob(_) | Value::WTFStringImpl(_) => {
                 let blob = self.use_();
                 blob.resolve_size();
                 let blob_size = blob.size.get();

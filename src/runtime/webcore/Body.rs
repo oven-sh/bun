@@ -387,7 +387,11 @@ pub(crate) extern "C" fn Body__finishBlobOfStream(
         return;
     };
     let facts = BodyFacts::from_bits_truncate(facts);
-    blob.body_facts.set(facts);
+    blob.body_facts.set(if blob.store.get().is_some() {
+        facts
+    } else {
+        facts.of_empty_stream()
+    });
     // What comes out of the program's own stream has no type unless the program gave it one.
     set_type_of_body_blob(
         &blob,

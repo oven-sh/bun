@@ -207,7 +207,7 @@ impl StaticRoute {
             // Consuming the body left a plain `Blob` behind, which no longer implies
             // the `text/plain` a string body carried. Record it on the response's own
             // headers so re-registering the same `Response` serves the same type.
-            if was_string {
+            if was_string && !HTTPStatusText::is_null_body(response.status_code()) {
                 let text_mime = bun_http_types::MimeType::TEXT;
                 response.ensure_headers(global_this)?;
                 let mut headers = response.swap_init_headers().unwrap();

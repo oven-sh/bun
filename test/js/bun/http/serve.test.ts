@@ -17,6 +17,7 @@ import {
   isLinux,
   isMusl,
   isPosix,
+  isRoot,
   isWindows,
   libcPathForDlopen,
   MAX_PATH_BYTES,
@@ -3083,6 +3084,13 @@ it("request body and signal life cycle", async () => {
 }, 30_000);
 
 describe("content-type of a response without a body", () => {
+  // A tee() branch is the program's stream: nothing says that its zero bytes were a string.
+  const closedBranch = async () => {
+    const branch = new Response("").body!.tee()[0];
+    await new Promise(resolve => setImmediate(resolve));
+    return branch;
+  };
+
   it.each([
     ["new Response()", () => new Response()],
     ["Response.redirect()", () => Response.redirect("http://example.com/", 302)],
@@ -3096,6 +3104,15 @@ describe("content-type of a response without a body", () => {
     ["an empty string with a 204", () => new Response("", { status: 204 })],
     ["a tee() branch of a string", () => new Response(new Response("hello").body!.tee()[0])],
     ["a tee() branch of an empty string", () => new Response(new Response("").body!.tee()[0])],
+    ["a tee() branch of an empty string that has closed", async () => new Response(await closedBranch())],
+    [
+      "the Blob of a tee() branch of an empty string",
+      async () => new Response(await new Response(new Response("").body!.tee()[0]).blob()),
+    ],
+    [
+      "the Blob of a tee() branch of an empty string that has closed",
+      async () => new Response(await new Response(await closedBranch()).blob()),
+    ],
     [
       "an untyped ReadableStream",
       () =>
@@ -3178,6 +3195,27 @@ describe("content-type of an empty string body", () => {
       "Content-Length": { type: text, length: "5", encoding: null },
       "Transfer-Encoding": { type: text, length: null, encoding: "chunked" },
     });
+  });
+
+  it.each(["", "hello"])("a static route with a null-body status sends none for the string body %j", async body => {
+    const responses = Object.fromEntries([204, 205, 304].map(status => [status, new Response(body, { status })]));
+    using server = Bun.serve({
+      port: 0,
+      routes: Object.fromEntries(Object.entries(responses).map(([status, response]) => ["/" + status, response])),
+      fetch: () => new Response(),
+    });
+    const actual: Record<string, unknown> = {};
+    const expected: Record<string, unknown> = {};
+    for (const [status, response] of Object.entries(responses)) {
+      for (const method of ["GET", "HEAD"]) {
+        const res = await fetch(new URL(status, server.url), { method });
+        actual[`${method} ${status}`] = { status: res.status, type: res.headers.get("content-type") };
+        expected[`${method} ${status}`] = { status: Number(status), type: null };
+      }
+      actual[`headers of ${status}`] = response.headers.get("content-type");
+      expected[`headers of ${status}`] = null;
+    }
+    expect(actual).toEqual(expected);
   });
 
   it.each(["GET", "HEAD"])("is the handler's Content-Type for %s when it set one", async method => {
@@ -3357,19 +3395,6 @@ it.each(["hello", "héllo", ""])("sends text/plain for the string body %j after 
   expect(actual).toEqual(expected);
   expect(checked(new Response(body)).headers.get("content-type")).toBeNull();
   expect(new Response(new Response(body).body, new Response(body)).headers.get("content-type")).toBeNull();
-});
-
-// A tee() branch is a stream that the program made, so its bytes are not a string's.
-it.each([
-  ["hello", "application/octet-stream"],
-  ["", null],
-])("a Blob read from a tee() branch of the string body %j is sent as bytes", async (body, type) => {
-  using server = Bun.serve({
-    port: 0,
-    fetch: async () => new Response(await new Response(new Response(body).body!.tee()[0]).blob()),
-  });
-  const res = await fetch(server.url);
-  expect({ type: res.headers.get("content-type"), text: await res.text() }).toEqual({ type, text: body });
 });
 
 it("unix socket connection in Bun.serve", async () => {
@@ -3687,7 +3712,7 @@ describe.each([false, true])("error() without a Response (development: %p)", dev
 });
 
 // Root can bind a port below 1024.
-if (process.platform === "linux" && process.getuid!() !== 0)
+if (isLinux && !isRoot)
   it("should use correct error when using a root range port(#7187)", () => {
     expect(() => {
       using server = Bun.serve({

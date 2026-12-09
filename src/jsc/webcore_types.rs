@@ -163,6 +163,15 @@ impl BodyFacts {
             Encoding::Identity | Encoding::Chunked => Self::empty(),
         }
     }
+
+    /// The facts of a body that its stream ended with no bytes. Nothing says that no bytes were a string, unless Bun made the stream.
+    pub fn of_empty_stream(self) -> Self {
+        if self.contains(Self::NATIVE_STREAM) {
+            self
+        } else {
+            self.difference(Self::STRING)
+        }
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────

@@ -192,6 +192,7 @@ impl ReadableStream {
         &mut self,
         global_this: &JSGlobalObject,
     ) -> Option<webcore::blob::Any> {
+        let mut facts = self.body_facts();
         let mut blob = match self.tag_if_unstarted()?.source().get() {
             Source::Blob(blobby) => blobby.to_any_blob(global_this)?,
             Source::File(blobby) => {
@@ -217,11 +218,12 @@ impl ReadableStream {
             }
             // Closed before anything read from it: the same store-less empty Blob `new Blob([])` gives.
             Source::JavaScript if ReadableStream__isClosedUnread(self.value, global_this) => {
+                facts = facts.of_empty_stream();
                 webcore::blob::Any::Blob(Blob::init_empty(global_this))
             }
             Source::JavaScript => return None,
         };
-        blob.set_facts(self.body_facts());
+        blob.set_facts(facts);
 
         self.done();
         ReadableStream__closeConsumedAsBody(self.value, global_this);

@@ -78,6 +78,7 @@ struct RawSheet {
 
 unsafe extern "C" {
     safe fn highway_inflate_is_supported() -> bool;
+    safe fn highway_inflate_precode(lens: u64, columns: &mut MaybeUninit<Precode>) -> bool;
     fn highway_inflate_build(
         litlens: &Litlens,
         distances: &Distances,
@@ -110,6 +111,16 @@ unsafe extern "C" {
     );
     fn highway_inflate_literals(row: *const u32, groups: usize, to: &mut *mut u8) -> usize;
     fn highway_inflate_write(segments: *const RawSegment, sheet: &mut RawSheet);
+}
+
+/// By the next 7 bits: how many a symbol for code lengths takes with and without extra bits, how often it repeats at least, and which length, with 16 for the last.
+pub type Precode = [u8; 4 * 128];
+
+/// From the lengths of the codewords as they are in a header, if they make a complete code.
+#[inline(always)]
+pub fn build_precode(lens: u64, room: &mut MaybeUninit<Precode>) -> Option<&Precode> {
+    // SAFETY: it has set all.
+    highway_inflate_precode(lens, room).then(|| unsafe { room.assume_init_ref() })
 }
 
 /// Where a lane goes on.

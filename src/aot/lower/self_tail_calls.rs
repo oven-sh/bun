@@ -6,6 +6,7 @@ use bun_sema::hir::{
     PatKind, StmtKind, VarKind,
 };
 use bun_sema::import_sites::is_exported;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 use crate::ir::{BlockId, LocalVariable, PositionFlags, ValueId};
@@ -301,7 +302,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         calls.retain(|&mut call| {
             matches!(hir[call].kind, ExprKind::Call(site) if self.is_call_of(function, &hir[site]))
         });
-        calls.sort_unstable();
+        calls.sort_numbers();
         let mut computes_argument = false;
         let mut passes_quotient = false;
         for &call in &calls {

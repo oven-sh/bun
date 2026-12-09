@@ -18,8 +18,6 @@ import { locksEnvironment } from "./aot/hardened";
 import { ownTemporaryFolder } from "./aot/harness/temporary-folders";
 import { temporaryFolderThatInstalls } from "./aot/harness/without-installing-packages";
 
-export const BREAKING_CHANGES_BUN_1_2 = false;
-
 export const isMacOS = process.platform === "darwin";
 export const isLinux = process.platform === "linux";
 export const isFreeBSD = process.platform === "freebsd";
@@ -54,7 +52,6 @@ export const libcFamily: "glibc" | "musl" =
 export const isMusl = isLinux && libcFamily === "musl";
 export const isGlibc = isLinux && libcFamily === "glibc";
 export const isBuildKite = process.env.BUILDKITE === "true";
-export const isVerbose = process.env.DEBUG === "1";
 
 // Use these to mark a test as flaky or broken.
 // This will help us keep track of these tests.
@@ -2387,7 +2384,7 @@ export async function hostedGitRepository(cloneUrls: string[], files: Record<str
     return stdout.trim();
   };
   await git("-c", "init.defaultBranch=main", "init", "--quiet");
-  await git("add", "-A");
+  await git("add", "-A", "--force");
   await git("-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "init");
   const key = `url.${Bun.pathToFileURL(String(dir)).href}.insteadOf`;
   const config: Record<string, string> = { GIT_ALLOW_PROTOCOL: "file", GIT_CONFIG_COUNT: `${cloneUrls.length}` };

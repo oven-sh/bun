@@ -37,7 +37,6 @@ from prover.ir.memory import (
     ForAll,
     Hostile,
     Mixed,
-    Part,
     Partial,
     Pointer,
     Pointers,
@@ -59,9 +58,14 @@ FAR, NONE, STRIDE, INDEX, BITS = 1 << 15, 40 << 16 | 40 + (1 << 15), 2088, 8191,
 UNIONS = {
     0: {"candidates": (0, 33536, 4), "starts": (0, 16640, 2), "ends": (16640, 16896, 2)},
     33536: {"steps": (0, 83520, 8), "folded": (0, 83520, None)},
-    117056: {"distances": (0, 33024, 4), "groups": (0, 33024, 8)},
+    117056: {"distances": (0, 33024, 4)},
     150080: {"next": (0, 16512, 2)},
 }
+FOUND = {"positions": 4352, "earlier": 4352, "firsts found": 4352, "ends found": 4416, "places": 4416, "gaps": 4352}
+UNIONS[33536] |= {a: (b - FOUND[a], FOUND[a], 2) for a, b in zip(FOUND, accumulate(FOUND.values()))}
+UNIONS[33536]["words"] = 26240, 34816, 4
+# With 32 cells in front.
+PADDED = "starts", "ends found", "places"
 # Sizes, and those of cells.
 LADDER = {"near": (8704 * 32, 2), "symbols": (8704 * 16, None), "longest": (8704 * 8, 8), "ending": (8704 * 4, 4)}
 LADDER |= {"costs": (8704 * 4, 4), "lens": (8704 * 2, 2), "longer": (33536, 4)}
@@ -75,17 +79,8 @@ unscaled = lambda it: LShR(whole_part(it), 1) + (~whole_part(it) & 1)
 is_scaled = lambda it: ULT(LShR(it, 23) - 128, 15)
 
 
-class Overlay(Part):
-    """One of two, as the ghost `is_second` tells."""
-
-    def __init__(self, *parts):
-        super().__init__(parts[1].start, parts[1].stop, True, "overlay")
-        for name in ("check", "load", "store"):
-            setattr(self, name, lambda s, *rest, name=name: getattr(parts[s["is_second"].as_long()], name)(s, *rest))
-
-
 class Memory(World):
-    ghosts = "samples", "ready"
+    ghosts = ("ready",)
 
     def __init__(self, module, members):
         """`members` of the unions are in the scratch memory. The others are only talked about."""
@@ -103,10 +98,7 @@ class Memory(World):
             for name, (at, size, cell) in union.items():
                 at = (start + at) * (name in members)
                 self.parts[name] = Cells(at, size, cell, None, name=name) if cell else Partial(at, at + size, at, name)
-        real = [self.parts[it] for it in members if it != "ranks"]
-        if "ranks" in members:
-            self.parts["ranks"] = Partial(256, 256 + 8320, 256, "ranks")
-            real[0] = Overlay(self.parts["ranks"], real[0])
+        real = [self.parts[it] for it in members]
         self.scratch = Region("scratch", *real, align=64)
         for name, it in self.parts.items():
             it.region = self.scratch if name in members else Region(name, it)
@@ -118,7 +110,7 @@ class Memory(World):
             }
         self.batch = {name: BitVec(f"batch.{name}", 8 * size) for name, (_, size) in fields.items()}
         others = {
-            "input": Hostile(-wide(self.history) - 64, wide(self.end) + 96),
+            "input": Hostile(-wide(self.history) - 64, wide(self.end) + 224),
             "tokens": Partial(0, 4 * wide(LShR(self.end - self.from_, 1) + 16), 0),
             "links": Cells(0, 2 * (FAR + 8), 2, None),
             # A ghost: whether the match can be part of the result.
@@ -215,7 +207,7 @@ class Memory(World):
 
     def cell(self, s, name, it):
         part = self.part(s, name)
-        return part.read(s, self.scaled(it, part.cell_size) + 64 * (name == "starts"))
+        return part.read(s, self.scaled(it, part.cell_size) + 64 * (name in PADDED))
 
     def get(self, s, name, it):
         term = self.cell(s, name, it).term
@@ -236,7 +228,7 @@ class Memory(World):
 
     def each(self, s, name, holds):
         part = self.part(s, name)
-        return {name: ForAll(part, lambda at: holds(self.number_at(at, part.cell_size) - 32 * (name == "starts")))}
+        return {name: ForAll(part, lambda at: holds(self.number_at(at, part.cell_size) - 32 * (name in PADDED)))}
 
     def all_(self, s, name, is_in, holds=lambda *_: True):
         """`is_in` may be a count."""
@@ -254,7 +246,7 @@ class Memory(World):
     def is_own(self, at, it):
         is_found = And(self.is_candidate(it, at), position(it) == at)
         return If(
-            And(ULT(at, 64 - self.lanes), self.batch["finder"] != 5),
+            And(ULT(at, 64 - self.overwritten), self.batch["finder"] != 5),
             it == NONE,
             Or(it == 0, If(ULT(at, 64), it == NONE, is_found)),
         )
@@ -300,7 +292,8 @@ class Step(Stage):
     def __init__(self, world, function):
         super().__init__(world, function)
         self.w, self.flags = world, [it == "1" for it in re.findall(r"Lb(\d)E", function.name)]
-        self.lanes = world.lanes = 8 if "AVX2" in function.name else 4
+        self.lanes = 8 if "AVX2" in function.name else 4
+        world.overwritten = self.lanes * ("NEON" not in function.name)
         overlap = lambda a, b: a[0] < b[0] + b[1] and b[0] < a[0] + a[1]
         others = [b for it in UNIONS.values() for a in it.keys() & {*self.writes} for b in it if overlap(it[a], it[b])]
         self.changes = dict.fromkeys([*self.writes, *others])
@@ -329,7 +322,8 @@ class Step(Stage):
         return And([ULT(s[it], 1 << 16) for it in names])
 
 
-HASHING = ("candidates", "folded", "groups", "next")
+HASHING = ("candidates", "folded", "distances", "next")
+SAMPLING = ("candidates", *FOUND, "words", "next")
 
 
 class EndOfMatch(Step):
@@ -418,21 +412,30 @@ class Hash(WithTable):
         return self.found(s, self.w.hashed)
 
     def cuts(self, a):
-        w, lanes = self.w, self.lanes
+        w, lanes, is_neon = self.w, self.lanes, "NEON" in self.function.name
 
-        def ring(s, first, count):
-            is_slot = lambda at, it: Or(UGE(at, 64), ULE(it, w.batch["mask0"]))
+        def ring(s, first, count, is_old=False):
+            is_slot = lambda at, it: Or(is_old, UGE(at, 64), ULE(it, w.batch["mask0"]))
             return w.all_(s, "ring", lambda it: ULT(it - resized(first) & 63, count), is_slot)
 
         def starting(s):
             done = s["i"] - s["at"]
+            if is_neon:
+                return {"i": And(done & 15 == 0, ULE(done, 32))} | ring(s, s["at"], resized(done))
             return {"i": And(done & lanes - 1 == 0, ULE(done, 32 + lanes))} | ring(s, s["at"] - lanes, resized(done))
 
         def carried(s, last):
             return And([w.is_last(last, it) for it in s.lanes("carried", 4)])
 
+        def apart(at):
+            return [64 + at + it // 4 + it % 4 * 4 for it in range(16)]
+
         def hashing(s, ahead=number(0)):
             at = resized(s["at"]) + ahead
+            if is_neon:
+                facts = {"here": And([b == a * 0x10001 + FAR for a, b in zip(apart(at), s.lanes("heres", 4))])}
+                facts |= {"at": And(s["at"] & 15 == 0, ULE(s["at"], wide(w.len))), "carried": carried(s, 63 + at)}
+                return facts | ring(s, at, 32) | self.found(s, 64 + at)
             first, pairs = 64 + at - lanes, zip(s.lanes("back", 4), s.lanes("farthest", 4))
             is_near = lambda it: And(at != 0, ULT(-it - 1, FAR), ULE(-it, w.reach + first))
             return (
@@ -461,6 +464,13 @@ class Hash(WithTable):
             pairs = zip(s.lanes("here", 4), s.lanes("back", 4)) if 3 <= s["step"].as_long() < 7 else ()
             return dict(enumerate(Or(b == 0, w.is_last(position(a) - lanes, b)) for a, b in pairs))
 
+        def chosen(s, first=0, count=16):
+            pairs = list(zip(apart(resized(s["Hash.at"])), s.lanes("kept", 4)))[first : first + count]
+            return dict(enumerate((w.is_last if self.flags[2] else w.is_own)(*it) for it in pairs))
+
+        def merged(s):
+            return chosen(s) | {"latest": And(not self.flags[2] or s.value("latest").term == s.value("kept")[48:].term)}
+
         def finishing(s):
             facts = {"at": And(ULE(s["began"], s["at"]), ULE(s["at"], wide(w.len)))}
             return facts | self.found(s, 64 + resized(s["at"]))
@@ -468,6 +478,30 @@ class Hash(WithTable):
         is_near = lambda s: {
             "distance": And(ULT(s["distance"] - 1, FAR), ULE(s["distance"], wide(w.reach) + s["at"] + 56))
         }
+        rest = [
+            Cut("const size_t end = std::min(len,", is_near, forget={"distance": 8}, defined=["distance"]),
+            Loop("i < resume && distance", lambda s: {"i": self.small(s, "i")}, up("i")),
+            Loop("at < resume; at += lanes32)", skipping, up("at"), forget={"here": 4}),
+            Loop("for (; at < len; at++)", finishing, up("at")),
+        ]
+        if is_neon:
+            vectors = dict(forget={"carried": 4, "heres": 4}, defined=["stamps", "carried", "heres"])
+            exchanged = lambda s: {"ring": both(ring(s, s["at"] + 16, 32), ring(s, s["at"], 16, True))}
+            return [
+                Loop("i < at + ahead; i += group)", starting, up("i"), defined=["stamps"]),
+                Loop("while (at + group <= len)", hashing, up("at"), note=lambda s: {"began": s["at"]}, **vectors),
+                Loop("uint32_t *slots = ring +", in_stretch, up("at"), **vectors),
+                Cut("Fence(slots);", exchanged, defined=["stamps"]),
+                Note("heres[i] = hn::Add(heres[i],", lemmas=lambda s: chosen(s, 4 * s["i"].as_long(), 4)),
+                *[Cut("latest = hn::Max(latest,", merged, forget={"kept": 4}, defined=["kept"])] * self.flags[2],
+                Cut(
+                    "hn::StoreInterleaved2(",
+                    lambda s: chosen(s) | {"carried": carried(s, 79 + resized(s["Hash.at"]))},
+                    forget={"kept": 4, "carried": 4},
+                    defined=["kept", "carried"],
+                ),
+                *rest,
+            ]
         hashes, kept = ["gram", "rest", "hashes", "stamps"], ["back", "farthest", "carried", "here"]
         vectors = dict(forget=dict.fromkeys(hashes + kept, 4), defined=hashes + kept)
         in_group = lambda s: {"i": And(s["i"] & lanes - 1 == 0, ULE(s["i"], 16))} | in_stretch(s, resized(s["i"]))
@@ -477,10 +511,7 @@ class Hash(WithTable):
             Loop("uint32_t *slots = ring +", in_stretch, up("at"), **vectors),
             Loop("i < group; i += lanes32)", in_group, up("i"), **vectors),
             Note("if (step >= 3 && step < 7)", lemmas=keeping),
-            Cut("const size_t end = std::min(len,", is_near, forget={"distance": 8}, defined=["distance"]),
-            Loop("i < resume && distance", lambda s: {"i": self.small(s, "i")}, up("i")),
-            Loop("at < resume; at += lanes32)", skipping, up("at"), forget={"here": 4}),
-            Loop("for (; at < len; at++)", finishing, up("at")),
+            *rest,
         ]
 
 
@@ -490,133 +521,187 @@ def both(facts, more):
     return ForAll(it.part, lambda at, first=facts[name]: And(first.holds(at), it.holds(at)))
 
 
+def counts(s, name, size, first):
+    return And([it == resized(first + at, 8 * size) for at, it in enumerate(s.lanes(name, size))])
+
+
 def with_bits(part):
     part.bits = BITS
     return part
 
 
 class HashSome(WithTable):
-    members, notes = ("candidates", "folded", "groups", "next", "ranks"), ("ranks",)
-    writes, sets = WithTable.writes + ["groups", "next"], ("samples",)
-    options = {"variables": {"staged": lambda: [with_bits(Cells(0, 1024, 4, False))]}}
-    # Any position.
-    place = BitVec("place", 32)
+    members, writes = SAMPLING, ["words", "table0"]
+
+    def words(self, s, end, first=None):
+        """From `first` on, they are slots."""
+        is_slot = lambda at, it: first is None or Or(UGE(at - first, end - first), ULE(it, self.w.batch["mask0"]))
+        return self.w.all_(s, "words", lambda it: Or(ULT(it, end), ULT(it - 4352, end)), is_slot)
 
     def pre(self, s, a):
-        return self.is_table(a) | self.w.all_(s, "candidates", number(64), self.w.is_last)
-
-    def index_of(self, s, place):
-        group = self.w.get(s, "groups", LShR(place, 5))
-        bits = resized(group) << (~place & 31)
-        return resized(LShR(group, 32)) + sum(LShR(bits, it) & 1 for it in range(32))
-
-    def leads(self, s, place, count):
-        """To a candidate that is not behind it."""
-        w, index = self.w, self.index_of(s, place)
-        is_fine = And(
-            w.has(s, "groups", LShR(place, 5)),
-            ULT(index - 63, count + 1),
-            w.has(s, "candidates", index, partial(w.is_last, place)),
-        )
-        return Implies(ULT(place, w.hashed), is_fine)
+        return self.is_table(a) | {"first": vars(a)["table.coerce0"] == self.w.batch["table0"]}
 
     def post(self, s, a, new, result):
-        return {"samples": ULE(new.samples, 8192), "place": self.leads(s, self.place, new.samples)}
+        count = LShR(self.w.len, 1 + ("ILm4E" in self.function.name))
+        return self.words(s, count + 4 * self.lanes - 1 & -4 * self.lanes)
 
     def cuts(self, a):
-        w, place, ranks = self.w, self.place, self.w.parts["ranks"]
-        vector = 4 * self.lanes
-        is_sample = lambda s: lambda at, it: And(ULT(it, w.len), Or(at == 0, UGE(it, w.get(s, "next", at - 1))))
+        w, shift = self.w, 1 + ("ILm4E" in self.function.name)
+        group, count = 16 if "NEON" in self.function.name else self.lanes, LShR(w.len, shift)
+        offset = lambda s, name: s.offset(name, w.parts["words"]) - w.parts["words"].start
+        is_at = lambda s, at: s.offset("bytes", w.parts["input"]) == 64 + (wide(at) << shift)
 
-        def ranking(s):
-            facts = {"at": And(s["at"] & vector - 1 == 0, ULT(s["at"], 8320))}
-            return facts | {"ranks": ForAll(ranks, lambda at: at < 256 + s["at"])}
-
-        def sampled(s, count, end, groups):
-            index, is_next = self.index_of(s, place), is_sample(s)
-            is_in = And(w.has(s, "groups", LShR(place, 5)), ULT(index - 63, count + 1))
-            is_in = And(is_in, Or(index == 63, ULE(w.get(s, "next", index - 64) + 64, place)))
-            facts = {"place": Implies(ULT(place, groups), is_in)}
-            return (
-                facts
-                | w.all_(s, "next", count, lambda at, it: And(is_next(at, it), ULT(it, end)))
-                | w.all_(s, "groups", number(0))
-            )
-
-        def sampling(s):
+        def starting(s):
             at = resized(s["at"])
-            facts = {"first": And([it == resized(at, 16) for it in s.lanes("first", 2)])}
-            facts["at"] = And(s["at"] & 31 == 0, ULT(s["at"], wide(w.len) + 32), ULE(s["count"], s["at"]))
-            facts["one"] = w.has(s, "next", number(0))
-            return facts | sampled(s, resized(s["count"]), at, 64 + at)
+            return {"at": And(s["at"] & group - 1 == 0, ULE(s["at"], 32), is_at(s, at))} | self.words(s, at, number(0))
 
-        def listing(s):
-            at, done, group = (
-                resized(s["at"] + s["i"]),
-                resized(s["i"]),
-                w.get(s, "groups", LShR(resized(s["at"]), 5) + 2),
-            )
-            taken = sum(If(ULT(it, done), LShR(s["chosen"], it) & 1, 0) for it in range(32))
-            facts = {
-                "first": And([it == resized(at, 16) for it in s.lanes("first", 2)]),
-                "chosen": resized(group) == s["chosen"],
-            }
-            facts["count"] = And(
-                resized(LShR(group, 32)) + taken == 63 + resized(s["count"]), ULE(s["count"], wide(at))
-            )
-            facts["group"] = And(w.has(s, "groups", LShR(resized(s["at"]), 5) + 2), w.has(s, "next", number(0)))
-            return facts | sampled(s, resized(s["count"]), at, 64 + at)
+        def exchanging(s, is_rest=False):
+            slots = offset(s, "slots")
+            facts = {"slots": And(slots & 3 == 0, ULE(slots, wide(4 * count)))}
+            facts["entries"] = offset(s, "entries") == slots + 17408
+            at = w.number_at(slots, 4)
+            if is_rest:
+                return facts | self.words(s, (count & -group) + 32, at)
+            return facts | {"bytes": And(at & group - 1 == 0, is_at(s, at + 32))} | self.words(s, at + 32, at)
 
-        def exchanged(s, done):
-            last = lambda it: If(ULT(it, 64), 0, w.get(s, "next", it - 64) + 64)
-            facts = {"carried": And([w.is_last(last(63 + done), it) for it in s.lanes("carried", 4)])}
-            return facts | w.all_(s, "candidates", 64 + done, lambda at, it: w.is_last(last(at), it))
-
-        def staged(s, grams, slots):
-            is_in = lambda it: Or(ULT(it, 2 * resized(grams)), And(UGE(it, 128), ULT(it & 63, resized(slots))))
-            is_slot = lambda at, it: Or(UGE(at - 128, 64), ULE(it, w.batch["mask0"]))
-            return {"i": ULE(s["i"], s["some"])} | w.all_(s, "staged", is_in, is_slot)
-
-        def ascending(s):
-            done = resized(s["done"] + s["i"])
-            places = [If(done == 0, 0, w.get(s, "next", done - 1)), *s.lanes("at'", 4), number(8191)]
-            return dict(enumerate(ULE(a, b) for a, b in zip(places, places[1:]))) | {
-                "all": And([ULT(it, 8192) for it in places])
-            }
-
-        def found(s):
-            pairs = zip(s.lanes("HashSome.at'", 4), s.lanes("values", 4))
-            return dict(enumerate(Or(b == 0, w.is_candidate(b, 64 + a)) for a, b in pairs))
-
-        whole = lambda s: {"step": s["i"] & self.lanes - 1 == 0}
-        chosen = lambda s: {"chosen": LShR(wide(s["chosen"]), s["len"] - s["at"]) == 0}
-        padded = lambda s: sampled(s, resized(s["count"]), w.len, w.hashed) | w.all_(
-            s, "next", If(s["count"] == 0, 0, s["count"] + 8), is_sample(s)
-        )
+        left = lambda s: ~offset(s, "slots")
         return [
-            Note("const uint8_t* bytes =", note=lambda s: {"is_second": number(0)}),
-            Loop("at < len + 64;", ranking, up("at")),
-            Loop("at < len; at += 32)", sampling, up("at"), defined=["lowest", "leading"]),
-            Cut("scratch.groups[(origin + at) / 32] =", chosen, forget={"chosen": 4}, defined=["chosen"]),
-            Loop("i < 32; i += 8)", listing, up("i"), lambda s: [s["i"] == it for it in range(0, 40, 8)]),
-            Cut("const auto used =", padded, note=lambda s: {"is_second": number(1), "samples": resized(s["count"])}),
-            Loop(
-                "done < count; done += group)",
-                lambda s: {"done": And(s["done"] & 63 == 0, ULE(s["done"], 8192))}
-                | exchanged(s, least(resized(s["done"]), resized(s["count"]) + 7 & -8)),
-                up("done"),
-                defined=["carried"],
-            ),
-            Loop("i < some; i++)", lambda s: staged(s, s["i"], number(0)), up("i")),
-            Loop("i < some; i += lanes32)", lambda s: whole(s) | staged(s, s["some"], s["i"]), up("i")),
-            NthLoop(
-                "i < some; i += lanes32)",
-                lambda s: whole(s) | {"i": ULE(s["i"], s["some"])} | exchanged(s, resized(s["done"] + s["i"])),
-                up("i"),
-                defined=["carried"],
-            ),
-            Note("const auto here =", lemmas=ascending),
-            Cut("for (size_t step = 0;", found, forget={"values": 4}, defined=["values"], within="LargestSoFar"),
+            Loop("at < ahead; at += group)", starting, up("at"), defined=["stamps"]),
+            Loop("slots + group <= end;", exchanging, left, defined=["stamps"]),
+            Loop("slots != end; slots++)", partial(exchanging, is_rest=True), left),
+        ]
+
+
+class Thin(HashSome):
+    writes = ["positions", "earlier"]
+
+    def is_found(self, at, earlier):
+        return And(ULT(at - 64, self.w.len + 128), ULE(at + FAR - earlier, least(self.w.reach + at - 64, number(FAR))))
+
+    def found(self, s, count):
+        w = self.w
+        return w.all_(s, "earlier", count, lambda at, it: w.has(s, "positions", at, lambda at: self.is_found(at, it)))
+
+    def pre(self, s, a):
+        count = LShR(self.w.len, LShR(a.few, 1)) + 4 * self.lanes - 1 & -4 * self.lanes
+        return {"few": Or(a.few == 2, a.few == 4)} | self.words(s, count)
+
+    def post(self, s, a, new, result):
+        return {"count": ULE(result, 2048)} | self.found(s, result)
+
+    def cuts(self, a):
+        w, old = self.w, lambda s: s.offset("old", self.w.parts["words"]) - self.w.parts["words"].start
+
+        def thinning(s):
+            done = w.number_at(old(s), 4)
+            pairs = [resized(64 + (done + 2 * it << LShR(a.few, 1)), 16) for it in range(2 * self.lanes)]
+            facts = {"old": And(old(s) & 16 * self.lanes - 1 == 0, ULE(old(s), 4 * 4096))}
+            facts["count"] = ULE(s["count"], LShR(old(s), 3))
+            facts["pairs"] = And([a == b for a, b in zip(s.lanes("pairs", 2), pairs)])
+            return facts | self.found(s, s["count"])
+
+        def chosen(s):
+            pairs = zip(s.lanes("positions", 2), s.lanes("distances", 2))
+            return dict(enumerate(self.is_found(resized(a), resized(a - b ^ FAR)) for a, b in pairs))
+
+        vectors = ["positions", "distances", "one", "other"]
+        return [
+            Loop("old < end; old += 2 * lanes16)", thinning, lambda s: ~old(s), defined=["before", "pairs"]),
+            Cut("const auto goesOn =", chosen, forget=dict.fromkeys(vectors, 2), defined=vectors),
+        ]
+
+
+class Measure(Thin):
+    writes = ["positions", "earlier", "firsts found", "ends found", "words", "next"]
+
+    def matches(self, s, count, also=lambda *_: True):
+        is_end = lambda at, it: And(ULE(it, self.w.end), also(at, it))
+        return self.w.all_(s, "firsts found", count) | self.w.all_(s, "ends found", count, is_end)
+
+    def pre(self, s, a):
+        return {"count": And(ULE(a.count, 2048), a.end == self.w.end)} | self.found(s, a.count)
+
+    def post(self, s, a, new, result):
+        w = self.w
+        return w.all_(s, "positions", a.count + 16) | w.all_(s, "earlier", a.count + 16) | self.matches(s, a.count)
+
+    def cuts(self, a):
+        w, lanes = self.w, 2 * self.lanes
+        measured = lambda s, count: self.matches(s, count, lambda a, b: UGE(b, least(w.get(s, "positions", a), w.end)))
+        listed = lambda s, is_in: w.all_(s, "next", is_in, lambda _, it: ULT(it, a.count))
+
+        def padded(s):
+            brings_up = lambda at, _: ULT(w.get(s, "earlier", at), 1 << 16)
+            return self.found(s, a.count + 16) | w.all_(s, "positions", a.count + 16, brings_up)
+
+        def comparing(s):
+            is_in = lambda it: Or(ULT(wide(it), s["i"]), ULT(it - a.count, lanes))
+            return {"i": ULE(s["i"], wide(a.count))} | w.all_(s, "words", lambda it: Or(is_in(it), is_in(it - 4352)))
+
+        def measuring(s):
+            facts = {"i": And(s["i"] & lanes - 1 == 0, ULE(s["i"], 2048), ULE(s["unfinished"], s["i"]))}
+            facts["indices"] = counts(s, "indices", 2, resized(s["i"]))
+            return facts | measured(s, s["i"]) | listed(s, s["unfinished"])
+
+        def rounds(s):
+            facts = {"equal": And(ULE(s["equalSoFar"], 96), ULE(s["unfinished"], 2048))}
+            return facts | measured(s, a.count) | listed(s, s["unfinished"])
+
+        def extending(s):
+            is_in = lambda it: Or(ULT(wide(it), s["kept"]), And(UGE(wide(it), s["i"]), ULT(wide(it), s["unfinished"])))
+            facts = {"kept": And(ULE(s["kept"], s["i"]), ULE(s["i"], s["unfinished"]))}
+            return facts | measured(s, a.count) | listed(s, is_in)
+
+        is_short = lambda s: dict(enumerate(ULE(it, 255) for it in s.lanes("ahead", 2)))
+        is_neon = "NEON" in self.function.name
+        return [Loop("i < count; i++)", comparing, up("i"))] * (not is_neon) + [
+            Cut("const auto oldest =" if is_neon else "std::fill_n(found.words[0]", padded),
+            Loop("i < count; i += lanes16)", measuring, up("i"), defined=["indices"]),
+            Cut("const auto positions =", is_short, forget={"back": 2, "ahead": 2}, defined=["back", "ahead"]),
+            Loop("equalSoFar += 32)", rounds, up("equalSoFar")),
+            Loop("i = 0; i < unfinished; i++)", extending, up("i")),
+            Loop("covered = 0; i <", lambda s: measured(s, a.count), up("i"), defined=["covered"]),
+        ]
+
+
+class TakeUseful(Measure):
+    writes = ["positions", "firsts found", "ends found", "places", "gaps"]
+
+    def pre(self, s, a):
+        return {"count": ULE(a.count, 2048)} | Measure.post(self, s, a, a, 0)
+
+    def post(self, s, a, new, result):
+        return {"count": ULE(result, 2048)} | self.w.all_(s, "positions", result) | self.matches(s, result)
+
+    def cuts(self, a):
+        w, lanes = self.w, 2 * self.lanes
+
+        def padding(s):
+            done = s["i"] - wide(a.count)
+            return {"i": And(done & lanes - 1 == 0, ULE(done, 80))} | self.matches(s, s["i"])
+
+        def kept(s, done):
+            facts = {"taken": ULE(s["taken"], wide(done))} | w.all_(s, "positions", a.count + 16)
+            return facts | self.matches(s, a.count + 80)
+
+        def taking(s):
+            first = resized(s["first"])
+            facts = {"first": And(s["first"] & 15 == 0, ULT(s["first"], wide(a.count) + 48))}
+            facts |= w.all_(s, "places", least(first + 32, a.count + 64)) | w.all_(s, "gaps", first)
+            return facts | kept(s, most(first, number(32)) - 32)
+
+        def packing(s):
+            done = s["i"] + 32 - s["first"]
+            return {"i": And(done & lanes - 1 == 0, ULE(done, 16))} | kept(s, resized(s["i"]))
+
+        covered = lambda s: w.all_(s, "gaps", s["first"] + 16)
+        prepared = lambda s: w.all_(s, "places", least(resized(s["first"]) + 48, a.count + 64))
+        return [
+            Loop("i < count + 2 * lag + group;", padding, up("i")),
+            Loop("first < count + lag;", taking, up("first"), defined=["at"]),
+            Cut("Fence(&found);", prepared),
+            Cut("if (first < lag)", covered, forget={"at": 4}, defined=["at"]),
+            Loop("i < first - lag + group;", packing, up("i")),
         ]
 
 
@@ -749,9 +834,9 @@ class PutTokens(Step):
 
     def post(self, s, a, new, result):
         count = new.parsed.tokens
-        return {"count": ULE(count, LShR(self.w.end - self.w.from_, 1) + 1)} | self.w.written(4 * wide(count))
+        return {"count": ULE(count, LShR(self.w.end - self.w.from_, 1) + 2)} | self.w.written(4 * wide(count))
 
-    def cuts(self, a):
+    def cuts(self, a, more=0):
         w, to = self.w, lambda s: s.offset("tokens", self.w.parts["tokens"])
 
         def putting(s):
@@ -763,7 +848,7 @@ class PutTokens(Step):
         def literals(s):
             at = s.offset("bytes", w.parts["input"])
             facts = {"bytes": And(at == s["stop"] - s["len"], ULE(s["len"], s["stop"] - wide(w.from_)))}
-            return facts | {"to": And(to(s) & 3 == 0, ULE(to(s), 2 * (at - wide(w.from_))))} | w.written(to(s))
+            return facts | {"to": And(to(s) & 3 == 0, ULE(to(s), 2 * (at - wide(w.from_)) + more))} | w.written(to(s))
 
         return [
             Loop("while (match != 0)", putting, up("at"), lemmas=self.touch("match"), defined=["at", "match"]),
@@ -772,6 +857,60 @@ class PutTokens(Step):
                 note=lambda s: {"stop": s.offset("bytes", w.parts["input"]) + s["len"]},
             ),
             Loop("len -= lanes16, bytes += lanes16", literals, lambda s: s["len"]),
+        ]
+
+
+class PutTaken(TakeUseful):
+    writes, sets = [*TakeUseful.writes, "words", "next", "tokens"], PutTokens.sets
+    post = PutTokens.post
+
+    def pre(self, s, a):
+        facts = {"ends": And(a.tokens == 0, a.to == self.w.to, a.end == self.w.end, ULE(a.endsInput, 1))}
+        return facts | TakeUseful.post(self, s, a, a, a.count)
+
+    def cuts(self, a):
+        w, lanes = self.w, 2 * self.lanes
+        from_first = lambda count: lambda it: ULT(it + 1, resized(count) + 1)
+        is_place = lambda s, it: ULE(it, most(resized(s["room"]), number(2)))
+        all_ = lambda s: 2 * wide(w.get(s, "places", a.count - 1))
+        some = lambda s: s.offset("some", w.parts["tokens"])
+
+        def ends(s, count):
+            return w.all_(s, "ends found", from_first(count), lambda _, it: ULE(it, w.end))
+
+        def padded(s):
+            count = a.count + lanes
+            return w.all_(s, "positions", count) | w.all_(s, "firsts found", count) | ends(s, count)
+
+        def placing(s):
+            facts = {"i": And(s["i"] & lanes - 1 == 0, ULT(s["i"], wide(a.count) + lanes))}
+            facts["unfinished"] = ULE(s["unfinished"], s["i"])
+            facts["indices"] = counts(s, "indices", 2, resized(s["i"]))
+            follows = lambda at, it: And(is_place(s, it), If(at == -1, it == 0, UGE(it, 2)))
+            facts |= w.all_(s, "words", s["i"]) | w.all_(s, "places", from_first(s["i"]), follows)
+            facts |= w.all_(s, "gaps", s["i"], lambda _, it: ULE(wide(it), s["room"]))
+            return facts | w.all_(s, "next", s["unfinished"], lambda _, it: ULT(wide(it), s["i"]))
+
+        def putting(s):
+            is_at = s["place"] == wide(w.get(s, "places", resized(s["i"]) - 1))
+            facts = {"i": ULE(s["i"], wide(a.count)), "place": is_at, "in": is_place(s, resized(s["place"]))}
+            return facts | w.written(all_(s))
+
+        is_in = lambda s: {"at": And(ULE(wide(w.from_), s["at"]), ULE(s["at"], wide(w.end)))} | ends(s, a.count)
+        zeroing = lambda s: {"some": And(some(s) & 63 == 0, ULT(some(s), all_(s) + 64))} | w.written(some(s))
+        small = lambda name: lambda s: {name: ULT(s[name], 1 << 16)} | w.written(all_(s))
+        vectors = ["places", "needed", "literals", "pieces", "carried"]
+        return [
+            Cut("const size_t room =", is_in, forget={"at": 8}, defined=["at"]),
+            Cut("auto indices =", padded),
+            Loop("i < count; i += lanes16)", placing, up("i"), defined=["indices", "carried"]),
+            Cut("hn::Store(hn::Max(within(places)", forget=dict.fromkeys(vectors, 2), defined=vectors),
+            Loop("some < stop; some += 64)", zeroing, lambda s: ~some(s)),
+            Loop("i < count; i++)", putting, up("i"), defined=["place"]),
+            Loop("i < unfinished; i++)", small("i"), up("i")),
+            Loop("more += 16)", lambda s: {"on": UGE(s["more"], s["from"])} | small("more")(s), up("more")),
+            Loop("next += 2)", small("next"), up("next"), defined=["len"]),
+            *PutTokens.cuts(self, a, 4)[1:],
         ]
 
 
@@ -806,19 +945,13 @@ class Fold(Step):
 
 
 class Walk(Step):
-    members, writes = ("candidates", "steps", "groups", "next"), ["steps", "firsts", "lasts", "count", "rest"]
+    members, writes = ("candidates", "steps", "distances", "next"), ["steps", "firsts", "lasts", "count", "rest"]
     # Any of them.
     segment = BitVec("segment", 32)
 
-    @property
-    def options(self):
-        return {"dead": ["!areAllHashed; c++", ".lastBefore +"] * any(self.flags)}
-
     def pre(self, s, a):
         w, facts = self.w, {"hashed": And(a.hashed == self.w.hashed, ULT(self.w.from_, a.hashed), ULE(a.isShort, 1))}
-        if self.flags[0]:
-            return facts | w.all_(s, "candidates", w.hashed, w.is_last)
-        return facts | HashSome(w, self.function).post(s, a, a, 0)
+        return facts | w.all_(s, "candidates", w.hashed, w.is_last)
 
     def is_step(self, s, it, is_first):
         def holds(step):
@@ -858,7 +991,7 @@ class Walk(Step):
             return Implies(And(is_in, last != first), wide(self.before(s, w.number_at(last, 8) - 1)) == at)
 
         def short(s, done=0):
-            lasts, places = [offset(s, it) for it in s.lanes("to", 8)], s.lanes("at", 8)[:2]
+            lasts, places = [offset(s, it) for it in s.lanes("to", 8)[:2]], s.lanes("at", 8)[:2]
             is_in = [
                 And(b & 7 == 0, ULE(b - 16 * STRIDE * a, 16 * STRIDE), ULT(places[a], wide(w.hashed)))
                 for a, b in enumerate(lasts)
@@ -898,18 +1031,14 @@ class Walk(Step):
 
         def rounds(s, more=0):
             step = offset(s, "step") - 8 * more
-            return {"step": And(step & 31 == 0, ULT(step, 8 * 2048), ULE(more + 0 * step, 4))} | long(s)
+            facts = {"step": And(step & 31 == 0, ULT(step, 8 * 2048), ULE(more + 0 * step, 4))}
+            lasts = enumerate(s.lanes("to", 8) * is_neon)
+            return facts | {a: offset(s, b) == offset(s, "step") + 8 * STRIDE * a for a, b in lasts} | long(s)
 
         def checking(s):
             step = offset(s, "step")
             facts = {"step": And(step & 31 == 0, ULE(step, 8 * 2048), (s["isFull"] == 1) == (step == 8 * 2048))}
             return facts | long(s, s["c"], s["isFull"] == 1)
-
-        def look_up(s):
-            """What holds for any place."""
-            for it in s.lanes("at", 8) * (not self.flags[0]):
-                s.assume(HashSome.leads(HashSome(w, self.function), s, resized(it), a.samples))
-            return {}
 
         def found(s):
             pairs = zip(s.lanes("earlier", 8), s.lanes("at", 8))
@@ -924,8 +1053,8 @@ class Walk(Step):
 
         each = lambda count: lambda s: [s["c"] == it for it in range(count + 1)]
         left = lambda s: ~(offset(s, s.lanes("to", 8)[0]) + offset(s, s.lanes("to", 8)[1]))
-        places = {"at": [range(0, 16, 8)], "to": 8}
-        cuts = self.flags[0] * [
+        places, is_neon = dict.fromkeys(["at", "to"], [range(0, 16, 8)]), "NEON" in self.function.name
+        cuts = [Note("Comparison comparisons[cursors];", lemmas=found)] * (not is_neon) + [
             Loop("bool areBusy = true;", short, left, forget=places),
             NthLoop("c < few; c++) {", lambda s: short(s, s["c"]), up("c"), each(2), keeps_cases=True),
             Loop("while (isBusy(c))", lambda s: short(s, s["c"]), left, forget=places),
@@ -946,9 +1075,8 @@ class Walk(Step):
                 lambda s: rounds(s, s["i"]) | {"began": offset(s, "step") == s["began"] + 8 * s["i"]},
                 up("i"),
                 defined=["at"],
-                note=lambda s: look_up(s) | {"earlier": s["at"]},
+                note=lambda s: {"earlier": s["at"]},
             ),
-            Note("Comparison comparisons[cursors];", lemmas=found),
             NthLoop("c < cursors; c++) {", checking, up("c"), each(5), defined=["at", "busy"], within="Walk"),
         ]
 
@@ -1239,9 +1367,6 @@ class Choose(Merge):
 
             return w.each(s, "saved", holds)
 
-        counts = lambda s, name, size, first: And(
-            [it == resized(first + at, 8 * size) for at, it in enumerate(s.lanes(name, size))]
-        )
         here = lambda s: resized(s["operator().first"] + s["operator().i"])
 
         def preparing(s, narrow=0, wide_=0):
@@ -1934,7 +2059,7 @@ class FindPath(FollowPath, SetPrices):
                 defined=moving,
                 note=lambda s: {"began": s["at"]},
             ),
-            Note("const auto some = hn::Or(", lemmas=lambda s: {"symbols": Not(formula(s.value("symbols").poison))}),
+            Note("const auto some = ", lemmas=lambda s: {"symbols": Not(formula(s.value("symbols").poison))}),
             Cut("if (isInside) {", ready, defined=["isInside"]),
             Loop("i <= group; i++)", inside, up("i"), defined=["relative"]),
             Loop("i-- > 0 && !isInside;", outside, lambda s: s["i"], defined=moving),
@@ -2033,7 +2158,7 @@ class ParseThoroughly(Link):
 
 class Parse(ParseThoroughly):
     notes = ()
-    writes, sets = [*ParseThoroughly.writes, *Walk.writes], [*ParseThoroughly.sets, "parsed.candidates", "samples"]
+    writes, sets = [*ParseThoroughly.writes, *Walk.writes], [*ParseThoroughly.sets, "parsed.candidates"]
 
     def __init__(self, world, function):
         super().__init__(world, function)
@@ -2046,16 +2171,14 @@ class Parse(ParseThoroughly):
 
     def cuts(self, a):
         w, finder = self.w, self.w.batch["finder"]
-        none = lambda s: w.all_(s, "candidates", If(finder == 4, 0, number(64)), lambda _, it: it == NONE)
+        none = lambda s: w.all_(s, "candidates", If(ULT(finder - 3, 2), 0, number(64)), lambda _, it: it == NONE)
 
         def hashing(s):
             holds = lambda at, it: If(UGT(s["i"], s["last"]), w.is_last(at, it), w.is_own(at, it))
             return {"i": ULE(s["i"], s["last"] + 1)} | w.all_(s, "candidates", If(s["i"] == 0, 64, w.hashed), holds)
 
         def found(s):
-            samples = HashSome(w, self.function).post(s, a, SimpleNamespace(samples=s["samples"]), 0)
-            facts = {"samples": Implies(finder == 3, And(*samples.values()))}
-            facts |= w.all_(s, "candidates", If(ULT(finder - 1, 2), w.hashed, 0), w.is_last)
+            facts = w.all_(s, "candidates", If(ULT(finder - 1, 2), w.hashed, 0), w.is_last)
             return facts | {
                 "candidates": both(facts, w.all_(s, "candidates", If(finder == 5, number(64), 0), w.is_own))
             }
@@ -2084,13 +2207,13 @@ STEPS = {
     Scaled: 1,
     FindRuns: 1,
     Hash: 5,
-    HashSome: 1,
+    HashSome: 2,
     BeforeLongMatch: 1,
     TakeFirst: 2,
     PutPieces: 1,
     PutTokens: 1,
 }
-STEPS |= {Fold: 1, Walk: 2, Link: 1, Merge: 1, Choose: 1, Extend: 1}
+STEPS |= {Thin: 1, Measure: 1, TakeUseful: 1, PutTaken: 1, Fold: 1, Walk: 1, Link: 1, Merge: 1, Choose: 1, Extend: 1}
 STEPS |= dict.fromkeys([Sift, Spread, NoteMatches, FollowPath, Count, SetPrices, FindPath, ParseThoroughly, Parse], 1)
 
 
@@ -2125,7 +2248,7 @@ def kernel(arch, namespace, kind, instance):
     name, step = [it for it in all_.items() if type(it[1]) is kind][instance]
     contracts = {name: it.call for name, it in takewhile(lambda it: it[1] is not step, all_.items())}
     contracts |= {it: step.make_code for it in all_modules[1].bodies if "L8MakeCodeE" in it and kind is SetPrices}
-    contracts |= {it: fill_n for it in all_modules[1].bodies if re.match("_ZSt6fill_nIP[tjm][im][ij]E", it)}
+    contracts |= {it: fill_n for it in all_modules[1].bodies if re.match("_ZSt6fill_nIP[tjm][im][ijm]E", it)}
     options = dict(contracts=contracts | {"asm Carry": lower_half_up}, masks_hide=True) | step.options
     return highway.kernel(all_modules, name, *step.specification({}), **options)
 
@@ -2232,10 +2355,13 @@ def wrapper(arch, namespace, best, has_links):
         s.run.assume_all(s, lambda s: here(parse.post(s, a, new, 0)))
         w.parts["tokens"] = own
 
+    place = module.layout("deflate::Batch")[2]["tables"][0]
+
     def raw_tables(s):
-        words, is_table = s.lanes("raw_tables", 8), lambda it: ULT(it, s.lanes("tables'", 8)[1])
+        words, is_table = s.value("raw")[place : place + 112].lanes(8), lambda it: ULT(it, s.lanes("tables'", 8)[1])
         is_fine = lambda a, b, it: And(a == it.region.anchor, 4 * wide(resized(b)) < it.stop, ULT(LShR(b, 32) - 3, 22))
-        return {at: Implies(is_table(at), is_fine(*it)) for at, it in enumerate(zip(words[::2], words[1::2], entries))}
+        facts = {at: Implies(is_table(at), is_fine(*it)) for at, it in enumerate(zip(words[::2], words[1::2], entries))}
+        return facts | {"defined": Not(formula(s.value("raw")[place : place + 112].poison))}
 
     def enter(s):
         s.set_field(tokens.struct, "start", s.point(Pointer(tokens.part.region, tokens.part.start, 0)).term)
@@ -2267,10 +2393,10 @@ def wrapper(arch, namespace, best, has_links):
     parts = [batch, links, tables, input_, costs, ring, tokens.struct, tokens.part, w.parts["known"], w.parts["price"]]
     parts += [*entries, *spare.values()]
     cuts = [
-        Cut("let chains = match", raw_tables, forget={"raw_tables": 8}, defined=["raw_tables"]),
-        Cut("let raw = RawBatch"),
+        Cut("= &mut links {", raw_tables, forget={"raw": [range(place, place + 112, 8)]}),
+        Cut("let scratch = aligned("),
     ]
-    dead = ["_ => (null_mut(), 0,"] if has_links else ["links", "mask", ".filter("]
+    dead = [] if has_links else ["links", "mask", ".filter(", "raw.linked_from"]
     return highway.kernel(all_modules, "parse", parts, enter, cuts, invariant, best, {symbol: call}, dead)
 
 
@@ -2293,7 +2419,7 @@ def replayed(seed):
         bytes((824 + 164 + 2 << 10) + 1600 + 2064)
         + known
         + bytes([1 + seed % 5, [3, 6, 12][seed % 3], seed % 4, 1 + seed % 2])
-        + text[:900]
+        + text[:1028]
     )
 
 

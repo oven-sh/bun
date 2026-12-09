@@ -54,7 +54,6 @@ pub trait Handler: 'static {
     const HAS_ON_WRITABLE: bool = false;
     const HAS_ON_CLOSE: bool = false;
     const HAS_ON_TIMEOUT: bool = false;
-    const HAS_ON_LONG_TIMEOUT: bool = false;
     const HAS_ON_END: bool = false;
     const HAS_ON_CONNECT_ERROR: bool = false;
     const HAS_ON_CONNECTING_ERROR: bool = false;
@@ -76,9 +75,6 @@ pub trait Handler: 'static {
         unreachable!()
     }
     fn on_timeout(_s: &SocketWithExt<Self::Ext>) {
-        unreachable!()
-    }
-    fn on_long_timeout(_s: &SocketWithExt<Self::Ext>) {
         unreachable!()
     }
     fn on_end(_s: &SocketWithExt<Self::Ext>) {
@@ -134,11 +130,6 @@ impl<H: Handler> Make<H> {
         },
         on_timeout: if H::HAS_ON_TIMEOUT {
             Some(Trampolines::<H>::on_timeout)
-        } else {
-            None
-        },
-        on_long_timeout: if H::HAS_ON_LONG_TIMEOUT {
-            Some(Trampolines::<H>::on_long_timeout)
         } else {
             None
         },
@@ -212,11 +203,6 @@ impl<H: Handler> Trampolines<H> {
 
     extern "C" fn on_timeout(s: &SocketWithExt<H::Ext>) -> *mut us_socket_t {
         H::on_timeout(s);
-        s.as_mut_ptr()
-    }
-
-    extern "C" fn on_long_timeout(s: &SocketWithExt<H::Ext>) -> *mut us_socket_t {
-        H::on_long_timeout(s);
         s.as_mut_ptr()
     }
 

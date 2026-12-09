@@ -673,7 +673,6 @@ JSC_DEFINE_HOST_FUNCTION(functionDrainMicrotasks,
     auto scope = DECLARE_THROW_SCOPE(vm);
     vm.drainMicrotasks();
     RETURN_IF_EXCEPTION(scope, {});
-    // Not EventLoop::tick(): it runs queued tasks beneath the caller.
     defaultGlobalObject()->drainMicrotasks();
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(jsUndefined());
@@ -857,7 +856,7 @@ JSC_DEFINE_HOST_FUNCTION(functionSerialize,
     (JSGlobalObject * lexicalGlobalObject,
         CallFrame* callFrame))
 {
-    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(StructuredClone, functionSerialize);
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(ExternalSerializedValues, functionSerialize);
     auto* globalObject = uncheckedDowncast<JSDOMGlobalObject>(lexicalGlobalObject);
     auto& vm = JSC::getVM(globalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
@@ -908,7 +907,8 @@ JSC_DEFINE_HOST_FUNCTION(functionSerialize,
 }
 JSC_DEFINE_HOST_FUNCTION(functionDeserialize, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(StructuredClone, functionDeserialize);
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(ExternalSerializedValues, functionDeserialize);
+    BUN_BEGIN_REMOVABLE_ENTRY_POINT(StructuredClone, Abort, JSC::EncodedJSValue)
     auto& vm = JSC::getVM(globalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     JSValue value = callFrame->argument(0);
@@ -927,6 +927,7 @@ JSC_DEFINE_HOST_FUNCTION(functionDeserialize, (JSGlobalObject * globalObject, Ca
 
     RETURN_IF_EXCEPTION(throwScope, {});
     RELEASE_AND_RETURN(throwScope, JSValue::encode(result));
+    BUN_END_REMOVABLE_ENTRY_POINT
 }
 
 extern "C" JSC::EncodedJSValue BunTest__codeCoverageForFile(
@@ -936,6 +937,7 @@ JSC_DEFINE_HOST_FUNCTION(functionCodeCoverageForFile,
     (JSGlobalObject * globalObject,
         CallFrame* callFrame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(CodeCoverage, functionCodeCoverageForFile);
     VM& vm = globalObject->vm();
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 

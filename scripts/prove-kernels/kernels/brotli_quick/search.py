@@ -1,18 +1,22 @@
 """What looks for matches in `src/jsc/bindings/highway_brotli_quick.cpp`."""
 
 from functools import partial
+from operator import eq
+from types import SimpleNamespace
 
-from z3 import And, Extract, If, Implies, LShR, Not, Or, UGE, ULE, ULT
+from z3 import And, Extract, If, Implies, LShR, Not, Or, UGE, ULE, ULT, simplify
 
+from prover.ir.assembly import Block
 from prover.ir.engine import Cut, Loop, Note, NthLoop
 from prover.ir.memory import ForAll, Partial
 from prover.ir.staged import resized
 from prover.values import Value, formula
 
 from .world import CHUNK, PATH_END, ROUNDS, TABLES, WORD, Step, down, least, local, number, order
-from .world import PATHS, SCRATCH, overlapping, provided, signed, up, wide
+from .world import PATHS, PICKS, SCRATCH, SOURCE, overlapping, provided, signed, up, wide
 
 WALKERS = ["chunk", "limit", *(f"{a}{b}" for a in ("bounds", "rounds") for b in range(6)), "state", "scratch"]
+spare = lambda bits: wide((1 << bits) + 31) << 34
 
 
 class MatchEnd(Step):
@@ -62,7 +66,29 @@ class Indexing(Step):
 
     def is_pair(self, a, table, it):
         bits = self.w.array("table_bits")[table]
-        return Or(ULT(Extract(63, 32, it), 1 << least(a.state.table_bits, bits)), it == wide(1 << bits) << 32)
+        return Or(Extract(63, 32, it) & ~((4 << least(a.state.table_bits, bits)) - 4) == 0, it == spare(bits))
+
+    def picked(self, s, base, length, count, past=62):
+        return self.w.all_(s, "picks", lambda it: ULT(it - 16, count), lambda _, it: ULE(it - base, length + past))
+
+    def swapped(self, s, base, length, count, past=62, more=8):
+        steps = self.w.all_(s, "steps", lambda it: ULT(it - 16, count))
+        return self.picked(s, base, length, count + more, past) | steps
+
+    def filtered(self, s, chunk, length, count):
+        def holds(it):
+            here, there = self.w.get(s, "here", it), self.w.get(s, "there", it)
+            is_near = And(ULE(here, length), ULE(here - there, least(self.w.max_backward, chunk + here - 16)))
+            return Implies(ULT(it, resized(count)), And(self.w.have(s, "here there", it), is_near))
+
+        return self.w.each(s, "here there", holds)
+
+    def looked_up(self, s, state, is_barren, chunk, length):
+        """By `IndexAll()`."""
+        is_sparse, is_few = self.w.is_sparse(state), self.w.has(s, "listed", 0, lambda it: ULE(it, PICKS))
+        facts = provided(is_sparse, {"kept": is_few} | self.filtered(s, chunk, length, self.count(s)))
+        facts |= provided(And(Not(is_sparse), is_barren), self.listed(s, chunk, length))
+        return facts | provided(Not(Or(is_sparse, is_barren)), self.indexed(s, chunk, length))
 
 
 class Index(Indexing):
@@ -70,7 +96,7 @@ class Index(Indexing):
 
     @property
     def options(self):
-        dead = ["- third)", "- second)", "best = t ?"][: [3, 1, 0][self.template[0] - 1]]
+        dead = ["- third)", "Add(more,", "- second)", "best = t ?"][: [4, 2, 0][self.template[0] - 1]]
         return {"variables": {"pairs": local(1024 * self.template[0], 8)}, "dead": dead}
 
     def pre(self, s, a):
@@ -95,27 +121,20 @@ class Index(Indexing):
         run = lambda s: steps(s, self.lanes, s["done"], s["i"], s["done"] + 128) | up_to(
             s, resized(s["i"]), self.sources
         )
-        hashing = lambda s: steps(s, self.lanes, s["i"], s["count"]) | pairs(s, s["i"])
+        hashing = lambda s: steps(s, 8, s["i"], s["count"]) | pairs(s, s["i"])
         looking = lambda s: steps(s, 4 * self.lanes, s["i"], s["count"]) | up_to(s, resized(s["done"] + s["i"]))
         return [
             Loop("done < length; done += count)", batches, up("done")),
             Loop("i += kLanes, relative += step)", run, up("i")),
-            Loop("i += kLanes, position += step)", hashing, up("i")),
+            Loop("i += 8, position +=", hashing, up("i")),
             Loop("i = length - done; i < count", lambda s: pairs(s, s["count"]), up("i")),
             Loop("i += 4 * kLanes)", looking, up("i")),
         ]
 
 
 class IndexSome(Indexing):
-    members, instances, sets = ["sources", "pairs", "ranks", "choices"], 2, ["state.favorite", "state.trust"]
-    writes = [*members, "previous", "distances", "starts", "listed", "tables0"]
-
-    @property
-    def options(self):
-        return {"opaque": ["kLast", "kRest"], "dead": ["8 * next), hn::Set(dh"] * (self.template == [0])}
-
-    def pre(self, s, a):
-        return super().pre(s, a) | {"sparse": Or(self.template == [1], a.settings.sparsity != 0)}
+    members, sets = ["sources", "pairs", "ranks", "choices"], ["state.favorite", "state.trust"]
+    writes, options = [*members, "previous", "distances", "starts", "listed", "tables0"], {"opaque": ["kLast", "kRest"]}
 
     def post(self, s, a, new, result):
         return self.listed(s, a.at, a.length)
@@ -139,13 +158,11 @@ class IndexSome(Indexing):
 
         def is_pair(count):
             is_near = lambda it: And(self.is_pair(a, 0, it), ULE(resized(it) - start & CHUNK - 1, a.length + 14))
-            return lambda at, it: If(ULT(at, count), is_near(it), it == wide(1 << w.table_bits0) << 32)
+            return lambda at, it: If(ULT(at, count), is_near(it), it == spare(w.table_bits0))
 
         def hashing(s):
-            i, count = resized(s["i"]), resized(s["count"])
+            count = resized(s["count"])
             facts = self.steps(s, lanes // 4, s["i"], 512) | {"count": ULE(s["count"], 4 * s["i"])}
-            if self.template == [0] and lanes == 8:
-                facts["base"] = And([b == start + 8 * i + 2 * (a & 4) for a, b in enumerate(s.lanes("base", 4))])
             return facts | w.all_(s, "pairs", count, is_pair(count))
 
         def padded(s):
@@ -165,7 +182,7 @@ class IndexSome(Indexing):
             Loop("ptrdiff_t i = -16", ranking, lambda s: CHUNK + 64 - s["i"]),
             Loop("i < length; i += hn::Lanes(d8))", choosing, up("i")),
             Cut("uint16_t* const groups", chosen),
-            *[Loop("i < all; i += 8)", grouping, up("i"))] * self.template[0],
+            Loop("i < all; i += 8)", grouping, up("i")),
             Loop("i < group_count;", hashing, up("i"), defined=["count"]),
             Cut("uint32_t* const table", padded),
             Loop("i < count; i += kLanes)", exchanging, up("i")),
@@ -187,27 +204,182 @@ class FindLandmarks(Indexing):
         return [Loop("i += kBatch)", is_in, up("i")), Cut("const uint8_t* const span", in_batch, forget={"found": 8})]
 
 
+class Pick(Indexing):
+    members, writes, instances = ["picks", "steps", "here", "there"], ["picks"], 4
+
+    def pre(self, s, a):
+        return self.chunk(a.chunk, a.length) | {"base": ULT(a.base, WORD)}
+
+    def post(self, s, a, new, result):
+        return {"count": ULE(result, PICKS)} | self.picked(s, a.base, a.length, result)
+
+    def cuts(self, a):
+        picks, is_arm = self.w.parts["picks"], "NEON" in self.function.name
+        written = lambda s: s.offset("Pick.to", picks) - picks.start - 64
+        done = lambda s: s.offset("Pick.at", self.w.parts["bytes"]) - wide(a.chunk) + self.template[0]
+
+        def listed(s, most):
+            facts = {"to": And(written(s) & 3 == 0, ULE(written(s), most))}
+            return facts | self.picked(s, a.base, a.length, resized(LShR(written(s), 2)))
+
+        def picking(s):
+            step = 64 if is_arm else 4 * self.lanes
+            facts = {"done": And(done(s) & step - 1 == 0, ULT(done(s), wide(a.length) + step))}
+            facts["before"] = And([it == a.base - 1 + resized(done(s)) for it in s.lanes("before", 4)])
+            if not is_arm:
+                is_near, signs = lambda it: ULE(it - a.base, a.length + 62), s.lanes("signs", 4)
+                facts["waiting"] = And([Or(b >= 0, is_near(a)) for a, b in zip(s.lanes("waiting", 4), signs)])
+                order_, count = s.lanes("kept", 4)[: self.lanes], s.lanes("kept", 8)[self.lanes // 2]
+                index = lambda it: it if self.lanes == 8 else it * 0x04040404 + 0x03020100
+                is_good = lambda it: Or([And(it == index(a), is_near(b)) for a, b in enumerate(s.lanes("pending", 4))])
+                facts["count"] = ULE(count, self.lanes)
+                facts["kept"] = And([Or(ULE(count, a), is_good(b)) for a, b in enumerate(order_)])
+            return facts | listed(s, 2 * done(s))
+
+        numbers = lambda s: {"numbers": And([ULE(it, 64) for it in s.lanes("numbers", 1)])}
+        return [
+            Loop("at < end; at +=", picking, lambda s: ~done(s)),
+            *[Cut("const uint64x2_t bits", numbers, forget={"numbers": 1})] * is_arm,
+            Loop("while (to != picks", lambda s: listed(s, 4 * PICKS), written),
+        ]
+
+
+class PickAny(Pick):
+    instances = 1
+
+    def pre(self, s, a):
+        return {"range": And(ULT(a.base, WORD), ULE(a.length, CHUNK), order(4, a.bits, 7))}
+
+    def cuts(self, a):
+        return [Loop("i < length >> bits", lambda s: self.picked(s, a.base, a.length, s["i"]), up("i"))]
+
+
+class Swap(Indexing):
+    members, writes, pointers = Pick.members, ["picks", "steps", "tables0"], {"table": "tables0"}
+
+    def whole(self, a):
+        is_ready = And(UGE(a.tables0, (4 << self.w.table_bits0) + 128), vars(a)["special tables0"] != 0)
+        return {"whole": And(self.w.radius != 0, is_ready, order(3, a.gram, 8))}
+
+    def pre(self, s, a):
+        facts = {"known": And(a.table == 0, a.bits == self.w.table_bits0, ULT(a.base, WORD), ULE(a.count, PICKS))}
+        return facts | self.chunk(a.chunk, a.chunk_size) | self.whole(a) | self.picked(s, a.base, a.chunk_size, a.count)
+
+    def post(self, s, a, new, result):
+        return self.swapped(s, a.base, a.chunk_size, a.count)
+
+    def cuts(self, a):
+        picks = self.w.parts["picks"]
+        done = lambda s: s.offset("at", picks) - picks.start - 64
+
+        def invariant(s):
+            facts = {"done": And(done(s) & 15 == 0, ULE(done(s), 4 * wide(a.count)))}
+            facts["next"] = And([ULT(it, (1 << 48) + (1 << 32)) for it in s.lanes("next", 8)])
+            return facts | self.w.all_(s, "steps", lambda it: ULT(it - 16, resized(LShR(done(s), 2))))
+
+        return [
+            Cut("uint64_t next[4]", lambda s: self.picked(s, a.base, a.chunk_size, a.count + 8)),
+            Loop("at != end;", invariant, lambda s: ~done(s), defined=["next"]),
+        ]
+
+
+class TryRuns(Indexing):
+    members = writes = Pick.members
+
+    def pre(self, s, a):
+        facts = {"count": ULE(a.count, PICKS)} | self.chunk(a.chunk, a.chunk_size)
+        return facts | self.swapped(s, a.base, a.chunk_size, a.count)
+
+    def post(self, s, a, new, result):
+        return {"count": ULE(result, PICKS)} | self.swapped(s, a.base, a.chunk_size, result, 63)
+
+    def cuts(self, a):
+        def copied(s):
+            is_near = lambda _, it: ULE(it - a.base, a.chunk_size + 62)
+            return self.w.all_(s, "here", s["k"], is_near) | self.w.all_(s, "there", s["k"])
+
+        def invariant(s):
+            facts = {"i": ULE(s["i"], s["count"]), "to": ULE(s["to"], s["i"] + PICKS - s["count"])}
+            return facts | self.swapped(s, a.base, a.chunk_size, resized(s["to"]), 63, 0)
+
+        return [Loop("k < count;", copied, up("k")), Loop("i < count;", invariant, up("i"), defined=["last"])]
+
+
+class Filter(Indexing):
+    members = writes = Pick.members
+
+    def pre(self, s, a):
+        facts = {"count": And(ULE(a.count, PICKS), self.w.radius != 0)}
+        return facts | self.chunk(a.at, a.length) | self.swapped(s, a.base, a.length, a.count, 63)
+
+    def post(self, s, a, new, result):
+        return {"count": ULE(result, PICKS)} | self.filtered(s, a.at, a.length, result)
+
+    def cuts(self, a):
+        def invariant(s):
+            written = s.offset("out", self.w.parts["here"]) - self.w.parts["here"].start
+            facts = {"out": And(written & 3 == 0, ULE(written, 4 * s["i"] - 64))}
+            facts |= self.steps(s, self.lanes, 16, s["i"], PICKS + 16)
+            return facts | self.filtered(s, a.at, a.length, LShR(written, 2))
+
+        return [Loop("i += kLanes)", invariant, up("i"), defined=["out"])]
+
+
+class Compare(Indexing):
+    members, writes = Pick.members, ["here", "there", "starts", "ends"]
+
+    def pre(self, s, a):
+        facts = {"count": ULE(a.count, PICKS)} | self.chunk(a.chunk, a.chunk_size)
+        return facts | self.filtered(s, a.chunk, a.chunk_size, a.count)
+
+    def compared(self, s, first, end):
+        is_in, is_small = lambda it: And(ULE(first, it - 16), ULT(it - 16, end)), lambda _, it: ULT(it, 256)
+        return self.w.all_(s, "starts", is_in, is_small, " to do") | self.w.all_(s, "ends", is_in, is_small, " to do")
+
+    def post(self, s, a, new, result):
+        return self.filtered(s, a.chunk, a.chunk_size, a.count) | self.compared(s, 0, a.count)
+
+    def cuts(self, a):
+        name, step = ("i", 8) if "NEON" in self.function.name else ("first", 4)
+        invariant = lambda s: self.steps(s, step, s[name], PICKS, name=name) | self.compared(s, 0, resized(s[name]))
+        return [
+            Cut("= [&](size_t i)", lambda s: self.filtered(s, a.chunk, a.chunk_size, a.count + 8), within="Compare"),
+            Loop(f"{name} < count;", invariant, up(name), defined=["next"] * (step == 4)),
+        ]
+
+
+class StartTables(Step):
+    writes = [it for it in TABLES if it != "seams"]
+    sets = ["state.table_bits", "state.flags", *writes, *(f"special {it}" for it in writes)]
+
+    def post(self, s, a, new, result):
+        return self.w.tables(new, new.state) | {"flags": new.state.flags | 8 == a.state.flags | 8}
+
+
 class IndexAll(Indexing):
-    writes = [*Index.writes, *IndexSome.writes, "landmarks"]
-    sets = [*FindLandmarks.sets, "state.indexed", "state.table_bits", "state.flags"]
-    sets += [a + b for a in ("", "special ") for b in TABLES if b != "seams"]
+    members, writes = Pick.members, [*Index.writes, *IndexSome.writes, *Pick.members, "landmarks"]
+    sets = [*FindLandmarks.sets, *StartTables.sets, "state.indexed", "chunk_size"]
 
     def pre(self, s, a):
         tables = And(*self.w.tables(a, a.state).values())
         return self.chunk(a.at, a.length) | {"tables": Or(a.state.table_bits == 0, tables), "flag": ULE(a.is_barren, 1)}
 
     def post(self, s, a, new, result):
-        is_listed, facts = Or(a.is_barren != 0, a.settings.sparsity != 0), self.w.tables(new, new.state)
-        facts["flags"] = new.state.flags | 8 == a.state.flags | 8
-        facts |= provided(is_listed, self.listed(s, a.at, a.length))
-        return facts | provided(Not(is_listed), self.indexed(s, a.at, a.length))
+        facts = {"flags": And(new.state.flags | 40 == a.state.flags | 40, new.chunk_size == a.length)}
+        return facts | self.w.tables(new, new.state) | self.looked_up(s, a.state, a.is_barren != 0, a.at, a.length)
 
     def cuts(self, a):
         def tables(s):
             state = self.state(s)
             return self.w.tables(self.ghosts(s), state) | {"flags": state.flags | 8 == a.state.flags | 8}
 
-        return [Cut("if (settings.landmark_bits)", tables)]
+        swapped = lambda s: self.swapped(s, s["base"], a.length, resized(s["count"]))
+        outer = lambda s: {"i": ULE(s["i"], s["count"])} | swapped(s)
+        return [
+            Cut("if (settings.landmark_bits)", tables, note=lambda s: {"chunk_size": a.length}),
+            Loop("state.favorite *= !!", outer, up("i"), note=lambda s: {"began": s["i"]}),
+            Loop("i < end; ++i)", lambda s: {"i": order(s["began"], s["i"], s["end"])} | swapped(s), up("i")),
+        ]
 
 
 class BrotliQuickIndex(Indexing):
@@ -215,7 +387,7 @@ class BrotliQuickIndex(Indexing):
 
     def tables(self, a, old, state):
         tables = Or(state.table_bits == 0, And(*self.w.tables(a, state).values()))
-        return {"tables": tables, "flags": state.flags | 8 == old.flags | 8}
+        return {"tables": tables, "flags": state.flags | 40 == old.flags | 40}
 
     def pre(self, s, a):
         facts = {"range": And(order(32, a.at, WORD), order(80, self.w.size), ULE(a.end, self.w.size - 80))}
@@ -425,7 +597,7 @@ class DropWhatLeftTheWindow(Indexing):
 class LookBack(Walking):
     writes, negative = ["starts", "ends", "distances", "list", "equal_before"], ["lowest"]
 
-    def nodes(self, s, a, count, lowest=lambda _: -256, highest=CHUNK + 48):
+    def nodes(self, s, a, count, lowest=lambda _: -256, highest=CHUNK + 48, first=0):
         def holds(it):
             start, distance = signed(resized(self.w.get(s, "starts", it), 16)), self.w.get(s, "distances", it)
             is_in = And(lowest(it) <= start, start <= highest, start >= -a.at)
@@ -433,8 +605,9 @@ class LookBack(Walking):
                 order(16, it, resized(count) - 1), And(self.w.has(s, "starts", it), is_in, ULE(distance, self.w.reach))
             )
 
-        facts = self.w.all_(s, "ends", count, lambda at, it: Or(UGE(at, 16), it == 32768))
-        return facts | self.w.all_(s, "distances", count, title=" are set") | self.w.each(s, "starts distances", holds)
+        is_in = lambda it: order(first, it, resized(count) - 1)
+        facts = self.w.all_(s, "ends", is_in, lambda at, it: Or(UGE(at, 16), it == 32768))
+        return facts | self.w.all_(s, "distances", is_in, title=" are set") | self.w.each(s, "starts distances", holds)
 
     def pre(self, s, a):
         facts = {"at": And(a.at == a.chunk, order(16, a.count, 17))} | self.chunk(a.at, a.chunk_size)
@@ -610,6 +783,195 @@ class Choose(LookBack):
         return {"small": self.small(s, "node")}
 
 
+class Measure(Compare, LookBack):
+    writes = [*Compare.writes, "distances"]
+
+    def pre(self, s, a):
+        is_in = And(order(a.chunk_size, a.limit, a.chunk_size + 32), ULE(a.chunk + a.limit + 80, self.w.size))
+        return super().pre(s, a) | {"limit": is_in}
+
+    def measured(self, s, a, count):
+        return self.nodes(s, SimpleNamespace(at=a.chunk), least(resized(count), a.count) + 16, first=16)
+
+    def post(self, s, a, new, result):
+        return {"count": result == a.count + 16} | self.measured(s, a, a.count)
+
+    def cuts(self, a):
+        w, lanes = self.w, 2 * self.lanes
+
+        def up_to(s, done):
+            is_after = lambda it: And(ULT(it - 16 - a.count, lanes), UGE(it - 16, resized(done)))
+            facts = {"covered": ULE(s["Measure.covered"], s["limit"])}
+            facts |= w.all_(s, "ends", is_after, lambda _, it: it == 0, " after")
+            return facts | self.measured(s, a, done) | self.compared(s, resized(done), a.count)
+
+        def marked(s, done):
+            within = lambda it: wide(it - 16) - s["first"]
+            goes_on = lambda it: And(ULT(within(it), 64), LShR(s["go_on"], within(it)) & 1 == 1)
+            is_in = lambda at, it: ULE(w.get(s, "distances", at), a.chunk + least(it, a.limit))
+            facts = {"go on": LShR(s["go_on"], least(done, s["count"]) - s["first"]) == 0}
+            return facts | up_to(s, done) | w.all_(s, "ends", goes_on, is_in, " go on")
+
+        outer = lambda s: self.steps(s, 64, s["first"], PICKS + 64, name="first") | up_to(s, s["first"])
+        inner = lambda s: self.steps(s, lanes, s["first"], s["i"], s["first"] + 64) | marked(s, s["i"])
+        return [
+            Loop("first += 64)", outer, up("first"), defined=["last"]),
+            Loop("i += kLanes16)", inner, up("i"), defined=["go_on"]),
+            Loop("go_on &= go_on - 1)", lambda s: marked(s, s["first"] + 64), down("go_on"), defined=["last"]),
+        ]
+
+
+class Repeated(Step):
+    def pre(self, s, a):
+        return {"count": order(16, a.count, CHUNK + 32)} | self.w.all_(s, "distances", a.count)
+
+    def cuts(self, a):
+        return [Loop("i += kLanes)", lambda s: self.steps(s, self.lanes, 16, s["i"], WORD), up("i"), defined=["sum"])]
+
+
+def follows(w, before, start, end, distance, lowest, nearest, top):
+    is_in = And(order(start, start + 2, end, top), order(lowest, before, before + 2, end), end > nearest)
+    return And(is_in, w.is_before(distance, start))
+
+
+def appended(w, s, first, end, *limits):
+    """Matches that end after the first two `limits`."""
+
+    def holds(it):
+        before = If(it == first, limits[0], w.get(s, "path.ends", it - 1))
+        is_fine = follows(w, before, *(w.get(s, part, it) for part in PATHS[:3]), *limits)
+        return Implies(And(ULE(first, it), ULT(it, end)), And(w.have(s, " ".join(PATHS[:3]), it), is_fine))
+
+    return {"appended": order(first, end, first + 1800)} | w.each(s, " ".join(PATHS[:3]), holds)
+
+
+class Cover(Choose):
+    members, writes = [], ["starts", "ends", "distances", "first", "previous", *PATHS[:3]]
+
+    @property
+    def options(self):
+        is_arm = "NEON" in self.function.name
+        return {} if is_arm else {"assembly": {"Cover": Block(SOURCE, self.function.name)}}
+
+    def pre(self, s, a):
+        facts = {it: super(Cover, self).pre(s, a)[it] for it in ("at", "count")}
+        facts["range"] = And(a.lowest <= 1024, a.lowest >= -a.at, ULE(a.limit, CHUNK + 32), order(1, a.to, 16))
+        return facts | self.nodes(s, a, a.count, first=16)
+
+    def limits(self, a):
+        return a.at + a.lowest, a.at - 256, a.at + a.limit
+
+    def post(self, s, a, new, result):
+        return appended(self.w, s, a.to, result, *self.limits(a))
+
+    def cuts(self, a):
+        w, lanes = self.w, 2 * self.lanes
+        written = lambda s: s.offset("Cover.out", w.parts["path.starts"]) - w.parts["path.starts"].start
+        to = lambda s: resized(LShR(written(s), 2))
+        last = lambda s: If(to(s) == a.to, a.at + a.lowest, w.get(s, "path.ends", to(s) - 1))
+        is_early = lambda last, end: Or(last == -32768, And(last < end, last < end - 1))
+        early = lambda s: {"last": And(list(map(is_early, s.lanes("last", 2), s.lanes("end", 2))))}
+
+        def prepared(s, count):
+            def holds(it):
+                limit, end, distance = (w.get(s, name, it) for name in ("first", "previous", "distances"))
+                start = signed(resized(w.get(s, "starts", it), 16))
+                is_in = And(order(768, start + 1024, limit, limit + 2, end, a.limit + 1024), start >= -a.at)
+                is_fine = Or(limit == 0, And(is_in, w.is_before(distance, a.at + start)))
+                return Implies(order(16, it, count - 1), And(w.have(s, "first previous", it), is_fine))
+
+            facts = w.each(s, "first previous starts distances", holds, " prepared")
+            return facts | self.nodes(s, a, a.count + 64, highest=32767, first=16)
+
+        def path(s, covered):
+            facts = {"out": And(written(s) & 3 == 0, ULT(written(s), 8192))}
+            facts["covered"] = order(3 * (to(s) - a.to), covered, CHUNK + 1056)
+            facts["last"] = And(order(a.at + a.lowest, last(s), WORD + 1024), ULE(last(s) + 1024, a.at + covered))
+            return facts | self.post(s, a, None, to(s))
+
+        def covering(s):
+            facts = self.steps(s, lanes, 16, s["i"], wide(a.count) + 15)
+            return facts | prepared(s, resized(s["i"]) + lanes) | path(s, s["Cover.covered"])
+
+        def turns(s):
+            """Whether it is taken, the node, and what is covered before."""
+            covered = s["earlier"]
+            for it in range(lanes + 1):
+                is_taken, node = 2 * s["taken"] >> lanes - it & 1 == 1, resized(s["i"]) + it
+                yield is_taken, node, covered
+                covered = If(is_taken, w.get(s, "previous", node), covered)
+
+        def taken(s):
+            *all_, last = turns(s)
+            is_free = [Implies(a, ULT(c, w.get(s, "first", b))) for a, b, c in all_]
+            return {"taken": And(s["Cover.covered"] == last[2], *is_free)}
+
+        half = lambda s: s.offset("__begin3", s.pointer(s["__end3"]).part)
+        so_far = lambda s: [it[2] for it in turns(s)][:: self.lanes]
+        putting = lambda s: path(s, If(half(s) == 0, so_far(s)[0], If(half(s) == 8, *so_far(s)[1:])))
+
+        def put(s):
+            count, before, all_ = number(0), last(s), []
+            for is_taken, node, covered in list(turns(s))[simplify(s["half"]).as_long() :][: self.lanes + 1]:
+                start = a.at + signed(resized(w.get(s, "starts", node), 16))
+                match = before, start, a.at + w.get(s, "previous", node) - 1024, w.get(s, "distances", node)
+                is_covered = And(order(a.at + a.lowest, before, WORD + 1024), ULE(before + 1024, a.at + covered))
+                yield f"counted {len(all_)}", And(order(3 * (to(s) - a.to + count), covered, CHUNK + 1056), is_covered)
+                yield f"fine {len(all_)}", Implies(is_taken, follows(w, *match, *self.limits(a)))
+                all_.append((is_taken, count, match))
+                count, before = count + If(is_taken, number(1), 0), If(is_taken, match[2], before)
+            for lane in range(self.lanes):
+                before = w.get(s, "path.ends", to(s) + lane - 1) if lane else last(s)
+                match = before, *(w.get(s, it, to(s) + lane) for it in PATHS[:3])
+                is_from = [And(a, b == lane, *map(eq, match, c)) for a, b, c in all_[lane:-1]]
+                yield f"from {lane}", Or(ULE(all_[-1][1], lane), *is_from)
+                yield f"follows {lane}", Or(ULE(all_[-1][1], lane), follows(w, *match, *self.limits(a)))
+
+        return [
+            Cut("prepare(kFirstNode);", lambda s: prepared(s, number(16))),
+            Cut("(last > start,", early, forget={"last": 2}, defined=["last"]),
+            Loop("i += kLanes16)", covering, up("i"), defined=["Cover.covered", "out"]),
+            Cut(
+                "size_t taken = 0;",
+                lambda s: prepared(s, resized(s["i"]) + 2 * lanes),
+                note=lambda s: {"earlier": s["Cover.covered"]},
+            ),
+            Cut("size_t half :", taken, forget={"taken": 8, "Cover.covered": 4}, defined=["taken", "Cover.covered"]),
+            Loop(
+                "size_t half :",
+                putting,
+                lambda s: ~half(s),
+                lambda s: [half(s) == it for it in (0, 8, 16)],
+                defined=["out"],
+            ),
+            Note("out += kept.count;", lemmas=lambda s: dict(put(s))),
+        ]
+
+
+class Stride(Swap):
+    members, writes, pointers, long = [], ["tables0", *PATHS[:3]], {}, ["last"]
+    structs, sets = {"count": (8, 8, {"it": (0, 8)})}, ["count.it"]
+
+    def pre(self, s, a):
+        is_in = And(order(self.w.origin + 64, a.at, a.end, a.end + 80, self.w.size), ULE(a.end - a.at, CHUNK + 32))
+        return {"range": And(is_in, order(1, a.count.it, 16))} | self.whole(a)
+
+    def post(self, s, a, new, result):
+        facts = {"on": order(least(a.at + 1, a.end), result, a.end)}
+        return facts | appended(self.w, s, a.count.it, new.count.it, a.at, a.at, result)
+
+    def cuts(self, a):
+        def invariant(s):
+            at, to = resized(s["at"]), resized(s["to"])
+            facts = {"at": And(order(wide(a.at), s["at"], s["stop"], s["end"]), self.small(s, "to"))}
+            facts["stop"] = UGE(s["stop"], wide(least(a.at + 1, a.end)))
+            facts["last"] = order(1, s["last"], least(s["at"] - s["lowest"], s["max_backward"]))
+            facts["to"] = ULE(4 * (to - a.count.it), at - a.at)
+            return facts | appended(self.w, s, a.count.it, to, a.at, a.at, at)
+
+        return [Loop("at < stop;", invariant, up("at"))]
+
+
 class Reading(Step):
     """Only the input, from `bytes` on."""
 
@@ -663,6 +1025,16 @@ class Matched(Step):
         return [Loop("from < to", partial(self.is_in, a=a), up("from"), defined=["sum"])]
 
 
+class Shorter(Matched):
+    pass
+
+
+class Near(Matched):
+    def pre(self, s, a):
+        is_in = lambda it: And(UGE(it, vars(a)["from"]), ULT(it, a.to))
+        return super().pre(s, a) | self.w.all_(s, "path.distances", is_in)
+
+
 class Missed(Matched):
     long, options = ["result"], {"variables": {"seen": lambda: [Partial(0, 4096, 0)]}}
 
@@ -675,6 +1047,7 @@ class Missed(Matched):
         return [Loop("at < stop -", outer, up("at")), Loop("while (from < to", is_in, up("from"))]
 
 
-STEPS = [MatchEnd, Index, IndexSome, FindLandmarks, IndexAll, BrotliQuickIndex, Continue, GoFar, Walk]
+STEPS = [MatchEnd, Index, IndexSome, FindLandmarks, Pick, PickAny, Swap, TryRuns, Filter, Compare, StartTables]
+STEPS += [IndexAll, BrotliQuickIndex, Continue, GoFar, Walk]
 STEPS += [GoFarInList, WalkList, DropWhatLeftTheWindow, LookBack, Choose, BitsInUse, OddBytes, Period, FindStride]
-STEPS += [Matched, Missed]
+STEPS += [Measure, Repeated, Cover, Stride, Matched, Shorter, Near, Missed]

@@ -297,11 +297,16 @@ def as_float(term):
     return z3.fpBVToFP(term, {32: z3.Float32(), 64: z3.Float64()}[term.size()])
 
 
-@op("fsub fmul")
+@op("fadd fsub fmul")
 def _(m, it, *values):
-    """Which NaN it is cannot be told."""
-    exact = {"fsub": z3.fpSub, "fmul": z3.fpMul}[it.opcode](z3.RNE(), *(as_float(a.term) for a in values))
-    return Value.of(m.bits_of_float(exact), any_of([Value.join(values).poison, m.violates("NaN", z3.fpIsNaN(exact))]))
+    """Which NaN it is cannot be told. Lanes may have any."""
+
+    def lane(*values):
+        exact = getattr(z3, "fp" + it.opcode[1:].title())(z3.RNE(), *(as_float(a.term) for a in values))
+        is_odd = (it.type.kind != "vector" or m.compares_bits) and m.violates("NaN", z3.fpIsNaN(exact))
+        return Value.of(m.bits_of_float(exact), any_of([Value.join(values).poison, is_odd]))
+
+    return Value.join(map(lane, *(a.split(it.type.lane.size) for a in values)))
 
 
 def whole_part(x):
@@ -471,6 +476,7 @@ LANEWISE = {
     "bitreverse": lambda x: concat(bits_of(x)[::-1]),
     "pext": extracted,
     "fshl": lambda a, b, by: a << (by & a.size() - 1) | LShR(LShR(b, 1), ~by & a.size() - 1),
+    "fshr": lambda a, b, by: LShR(b, by & a.size() - 1) | a << 1 << (~by & a.size() - 1),
     "umin aarch64.neon.umin": lambda a, b: If(ULE(a, b), a, b),
     "umax aarch64.neon.umax": lambda a, b: If(UGE(a, b), a, b),
     "smin aarch64.neon.smin": lambda a, b: If(a <= b, a, b),
@@ -485,6 +491,8 @@ LANEWISE = {
     "x86.avx2.pmulh.w x86.sse2.pmulh.w": lambda a, b: Extract(31, 16, SignExt(16, a) * SignExt(16, b)),
     "x86.sse2.cvtps2dq": nearest_integer,
     "aarch64.neon.umull": lambda a, b: ZeroExt(a.size(), a) * ZeroExt(a.size(), b),
+    "aarch64.neon.sqdmulh": lambda a, b: saturated(Extract(31, 15, SignExt(16, a) * SignExt(16, b)), 16),
+    "x86.avx2.pavg.w x86.sse2.pavg.w aarch64.neon.urhadd": lambda a, b: (a | b) - LShR(a ^ b, 1),
     "aarch64.neon.ushl": shifted_either_way,
     "aarch64.neon.sshl": lambda x, by: shifted_either_way(x, by, operator.rshift),
     "aarch64.neon.sqxtn": lambda x: saturated(x, x.size() // 2),
@@ -592,10 +600,23 @@ op("llvm.aarch64.neon.saddlp")(summed(lambda bits, a: SignExt(bits // 2, a), 2))
 op("llvm.aarch64.neon.uaddlp")(summed(lambda bits, a: ZeroExt(bits // 2, a), 2))
 
 
-@op("llvm.aarch64.neon.tbl2")
-def _(m, it, low, high, indices):
-    halves = [looked_up(table, indices, lambda index, at=at: index >> 4 != at) for at, table in enumerate([low, high])]
-    return lanewise(operator.or_, halves, 8)
+@op("llvm.aarch64.neon.tbl2 llvm.aarch64.neon.tbl4")
+def _(m, it, *values):
+    parts = [looked_up(table, values[-1], lambda index, at=at: index >> 4 != at) for at, table in enumerate(values[:-1])]
+    return lanewise(lambda *x: reduce(operator.or_, x), parts, 8)
+
+
+@op("llvm.aarch64.neon.tbx4")
+def _(m, it, others, *tables_and_indices):
+    *tables, indices = tables_and_indices
+    cells, pairs = Value.join(tables).split(1), zip(others.split(1), indices.split(1))
+    return Value.join(chosen(known(UGE(b.term, 64)), a, picked(b.term, cells), b.poison) for a, b in pairs)
+
+
+@op("llvm.aarch64.neon.vsri")
+def _(m, it, kept, moved, by):
+    bits, by = it.type.lane.bits, by.term.as_long()
+    return lanewise(lambda a, b: a & -1 << bits - by | LShR(b, by), [kept, moved], bits)
 
 
 def looked_up(table, indices, is_out):
@@ -654,7 +675,13 @@ def _(m, it, a, b):
     return Value.of(If(holds, BitVecVal(1, 32), 0), (a + b).poison)
 
 
-@op("llvm.aarch64.neon.addp")
+@op("llvm.aarch64.neon.addp llvm.aarch64.neon.uminp llvm.aarch64.neon.umaxp")
 def _(m, it, a, b):
-    lanes = (a + b).split(it.type.lane.size)
-    return Value.join(computed(operator.add, pair, it.type.lane.bits) for pair in zip(lanes[::2], lanes[1::2]))
+    lanes, function = (a + b).split(it.type.lane.size), LANEWISE.get(name_of(it)[:-1], operator.add)
+    return Value.join(computed(function, pair, it.type.lane.bits) for pair in zip(lanes[::2], lanes[1::2]))
+
+
+@op("llvm.aarch64.neon.uaddv")
+def _(m, it, value):
+    lane = it.operands[0].type.lane
+    return computed(lambda *x: ZeroExt(it.type.bits - lane.bits, z3.Sum(x)), value.split(lane.size), lane.bits)

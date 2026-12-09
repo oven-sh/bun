@@ -3,7 +3,7 @@ title: "Isolated installs"
 description: "Strict dependency isolation similar to pnpm's approach"
 ---
 
-With **isolated installs**, each package can only import the dependencies it declares, as with pnpm. This prevents phantom dependencies: imports that only work because some other package happened to install what they need.
+With **isolated installs**, each package gets a folder that holds only the dependencies it declares, as with pnpm. This keeps your code from importing phantom dependencies: packages it never declared, which only work because some other package happened to install them.
 
 Isolated installs are the default for **new** workspace/monorepo projects (with `configVersion = 1` in the lockfile). Existing projects continue using hoisted installs unless explicitly configured.
 
@@ -13,8 +13,8 @@ The traditional "hoisted" strategy of npm and Yarn flattens dependencies into on
 
 ### Key benefits
 
-- **No phantom dependencies**: a package can't import a dependency it hasn't declared
-- **The same tree everywhere**: what a package can import doesn't depend on what else is installed
+- **No phantom dependencies in your code**: it can't import a package that only your dependencies depend on. For the packages you install, see `install.hoist = false` below
+- **The same tree everywhere**: a package's folder holds the same dependencies, whatever else is installed
 - **Better for monorepos**: one workspace's dependencies don't leak into another
 
 ## Using isolated installs
@@ -126,14 +126,14 @@ In monorepos, Bun handles workspace dependencies specially:
 
 ## Comparison with hoisted installs
 
-| Aspect                    | Hoisted (npm/Yarn)                         | Isolated (pnpm-like)                    |
-| ------------------------- | ------------------------------------------ | --------------------------------------- |
-| **Dependency access**     | Packages can access any hoisted dependency | Packages only see declared dependencies |
-| **Phantom dependencies**  | ❌ Possible                                | ✅ Prevented                            |
-| **Disk usage**            | ✅ Lower (shared installs)                 | ✅ Similar (uses symlinks)              |
-| **Determinism**           | ❌ Less deterministic                      | ✅ More deterministic                   |
-| **Node.js compatibility** | ✅ Standard behavior                       | ✅ Compatible via symlinks              |
-| **Best for**              | Single projects, legacy code               | Monorepos, strict dependency management |
+| Aspect                    | Hoisted (npm/Yarn)                         | Isolated (pnpm-like)                      |
+| ------------------------- | ------------------------------------------ | ----------------------------------------- |
+| **Dependency access**     | Packages can access any hoisted dependency | Your code only sees declared dependencies |
+| **Phantom dependencies**  | ❌ Possible                                | ✅ Prevented in your code                 |
+| **Disk usage**            | ✅ Lower (shared installs)                 | ✅ Similar (uses symlinks)                |
+| **Determinism**           | ❌ Less deterministic                      | ✅ More deterministic                     |
+| **Node.js compatibility** | ✅ Standard behavior                       | ✅ Compatible via symlinks                |
+| **Best for**              | Single projects, legacy code               | Monorepos, strict dependency management   |
 
 ## Advanced features
 
@@ -198,7 +198,7 @@ If you encounter issues, you can:
    bun install --linker hoisted
    ```
 
-   Switching linkers in either direction reinstalls `node_modules` from scratch. Bun keeps the folders of other tools, such as `.cache` and `.vite`, and removes another package manager's, such as `.pnpm`. The old tree is deleted once the install succeeds. If it fails, [`bun prune`](/pm/cli/prune) removes what's left.
+   Switching linkers in either direction reinstalls `node_modules` from scratch. Bun keeps the folders of other tools, such as `.cache` and `.vite`, and removes another package manager's, such as `.pnpm`. The old tree is moved to `node_modules/.old_modules-<random>` and deleted once the install succeeds. If it fails, [`bun prune`](/pm/cli/prune) removes what's left.
 
    If `node_modules` is a symlink, Bun clears nothing behind it and prints a warning. Empty the folder yourself before you switch.
 

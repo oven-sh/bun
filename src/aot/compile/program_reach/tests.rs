@@ -369,6 +369,7 @@ fn assert_same_on_any_number_of_threads(
             admits_inspector: false,
             isolates_code_from_disk: false,
             mocks_any_module: false,
+            makes_executable: true,
             files_started_by_runner: &[],
             files_with_kept_imports: &[],
             starts_of_workers: &[],

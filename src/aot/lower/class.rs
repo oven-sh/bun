@@ -6,6 +6,7 @@ mod members;
 mod plan;
 mod slots;
 
+use bun_sort::SortByNumber;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -199,7 +200,7 @@ pub(in crate::lower) fn find_this_super_returns(
     places.extend(returns.map(|id| hir[id].loc.pos));
     let evals = bound.runtime.eval_scopes().iter();
     places.extend(evals.map(|entry| hir[entry.0].pos));
-    places.sort_unstable();
+    places.sort_numbers();
     places
 }
 

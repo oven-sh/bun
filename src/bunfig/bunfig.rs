@@ -62,7 +62,7 @@ fn estring_to_specifier(s: &E::EString, bump: &Bump) -> Box<[u8]> {
 /// `StringArrayHashMap` newtype boundary that `bun_resolver`'s copy uses.
 fn parse_macros_json(
     macros: &Expr,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     json_source: &bun_ast::Source,
     bump: &Bump,
 ) -> MacroMap {
@@ -157,23 +157,32 @@ fn num_to_u32(n: f64) -> u32 {
 // Parser
 // ─────────────────────────────────────────────────────────────────────────────
 
-struct Parser<'a, 'tool> {
-    json: Expr,
+/// Parser state for the sections that do not write to `ContextData`.
+struct SectionParser<'a> {
     source: &'a bun_ast::Source<'a>,
-    log: &'a mut bun_ast::Log,
-    // Holding both a `TransformOptions` pointer (= `&ctx.args`) and `ctx`
-    // would be an overlapping borrow, so `bunfig` writes route through
-    // `self.ctx.args` directly.
-    ctx: &'a mut ContextData,
+    log: &'a bun_ast::Log,
     /// Arena backing `EString::string()` UTF-16→UTF-8 transcodes; lifetime
     /// matches the `Expr` tree (same bump used for the TOML/JSON parse).
     bump: &'a Bump,
     /// True for `./bunfig.toml`, which comes with the project. False for the user's own file and
     /// for `--config`.
     is_project_file: bool,
+}
+
+struct Parser<'a, 'tool> {
+    json: Expr,
+    section_parser: SectionParser<'a>,
+    ctx: &'a mut ContextData,
     /// Reads `[lint]` and `[fmt]`.
     tool: Option<&'a mut crate::ToolReader<'tool>>,
     counts: Counts,
+}
+
+impl<'a> core::ops::Deref for Parser<'a, '_> {
+    type Target = SectionParser<'a>;
+    fn deref(&self) -> &SectionParser<'a> {
+        &self.section_parser
+    }
 }
 
 /// What of a bunfig.toml counts.
@@ -182,13 +191,11 @@ pub(crate) enum Counts {
     Everything,
     /// `[lint]` and `[fmt]`: the file is above the working directory.
     OnlyForTheTool,
-    /// Only the `[install]` section, which holds the package manager's settings.
-    OnlyInstall,
 }
 
-impl<'a> Parser<'a, '_> {
+impl SectionParser<'_> {
     /// A string or an array of strings.
-    fn strings(&mut self, expr: &Expr, error: &'static [u8]) -> crate::Result<Vec<Box<[u8]>>> {
+    fn strings(&self, expr: &Expr, error: &'static [u8]) -> crate::Result<Vec<Box<[u8]>>> {
         match &expr.data {
             ExprData::EString(s) => Ok(vec![estring_to_owned(s, self.bump)]),
             ExprData::EArray(array) => {
@@ -209,7 +216,7 @@ impl<'a> Parser<'a, '_> {
         }
     }
 
-    fn add_error(&mut self, loc: bun_ast::Loc, text: &'static [u8]) -> crate::Result<()> {
+    fn add_error(&self, loc: bun_ast::Loc, text: &'static [u8]) -> crate::Result<()> {
         self.log.add_error_opts(
             text,
             bun_ast::ErrorOpts {
@@ -223,7 +230,7 @@ impl<'a> Parser<'a, '_> {
     }
 
     fn add_error_format(
-        &mut self,
+        &self,
         loc: bun_ast::Loc,
         args: core::fmt::Arguments<'_>,
     ) -> crate::Result<()> {
@@ -239,7 +246,7 @@ impl<'a> Parser<'a, '_> {
         Err(crate::Error::InvalidBunfig)
     }
 
-    fn expect_string(&mut self, expr: &Expr) -> crate::Result<()> {
+    fn expect_string(&self, expr: &Expr) -> crate::Result<()> {
         match &expr.data {
             ExprData::EString(_) => Ok(()),
             _ => self.add_error_format(
@@ -249,6 +256,22 @@ impl<'a> Parser<'a, '_> {
         }
     }
 
+    fn expect(&self, expr: &Expr, token: ExprTag) -> crate::Result<()> {
+        if expr.data.tag() != token {
+            return self.add_error_format(
+                expr.loc,
+                format_args!(
+                    "expected {} but received {}",
+                    token.type_name(),
+                    expr.data.tag_name()
+                ),
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Parser<'_, '_> {
     fn apply_coverage_reporter_item(&mut self, item: &Expr) -> crate::Result<()> {
         let item_str = item.as_string(self.bump).unwrap_or(b"");
         if !self.ctx.test_options.coverage.reporters.add(item_str) {
@@ -323,20 +346,6 @@ impl<'a> Parser<'a, '_> {
             if bun_core::strings::contains_char(item.as_string(self.bump).unwrap_or(b""), 0) {
                 return self.add_error(item.loc, b"expected a string without null bytes");
             }
-        }
-        Ok(())
-    }
-
-    fn expect(&mut self, expr: &Expr, token: ExprTag) -> crate::Result<()> {
-        if expr.data.tag() != token {
-            return self.add_error_format(
-                expr.loc,
-                format_args!(
-                    "expected {} but received {}",
-                    token.type_name(),
-                    expr.data.tag_name()
-                ),
-            );
         }
         Ok(())
     }
@@ -482,14 +491,6 @@ impl<'a> Parser<'a, '_> {
 
         if self.counts == Counts::OnlyForTheTool {
             return self.read_for_tool(&json);
-        }
-
-        if self.counts == Counts::OnlyInstall {
-            if let Some(install_obj) = json.get_object(b"install") {
-                self.ctx.install = Some(Box::default());
-                self.parse_install(&install_obj)?;
-            }
-            return Ok(());
         }
 
         if let Some(expr) = json.get(b"logLevel") {
@@ -1004,13 +1005,14 @@ impl<'a> Parser<'a, '_> {
                     }
                 }
 
-                self.parse_install(&install_obj)?;
+                let install = self.ctx.install.get_or_insert_default();
+                self.section_parser.parse_install(install, &install_obj)?;
             }
 
             if let Some(run_expr) = json.get(b"run") {
                 if let Some(silent) = run_expr.get(b"silent") {
                     if let Some(value) = silent.as_bool() {
-                        self.ctx.debug.silent = value;
+                        self.ctx.args.silent = value;
                     } else {
                         self.add_error(silent.loc, b"Expected boolean")?;
                     }
@@ -1066,7 +1068,7 @@ impl<'a> Parser<'a, '_> {
                     if let Some(n) = depth.as_number() {
                         let depth_value = n as u16;
                         // Treat depth=0 as maxInt(u16) for infinite depth
-                        self.ctx.runtime_options.console_depth = Some(if depth_value == 0 {
+                        self.ctx.args.console_depth = Some(if depth_value == 0 {
                             u16::MAX
                         } else {
                             depth_value
@@ -1339,17 +1341,8 @@ impl Bunfig {
         tool: Option<&mut crate::ToolReader<'_>>,
         counts: Counts,
     ) -> crate::Result<()> {
-        // SAFETY: ctx.log is populated by `create_context_data()` before any
-        // bunfig load; single-threaded CLI startup invariant. The raw pointer
-        // is copied out so the resulting `&mut Log` does not borrow `ctx`
-        // (Parser later needs `&mut ctx` alongside `&mut log`).
-        let log_ptr: *mut bun_ast::Log = ctx.log;
-        debug_assert!(!log_ptr.is_null());
-        // SAFETY: `log_ptr` is non-null (asserted above) and points to the Log
-        // owned by single-threaded CLI startup; Parser only touches the log via
-        // this borrow (never via `ctx.log`), so the `&mut` is exclusive.
-        let log: &mut bun_ast::Log = unsafe { &mut *log_ptr };
-        let log_count = log.errors + log.warnings;
+        let log = ctx.log;
+        let log_count = log.errors.get() + log.warnings.get();
 
         // This previously called `Arena::new()` (= `mi_heap_new` +
         // `mi_heap_destroy` on drop), which perf attributed ~1.6% of
@@ -1365,7 +1358,7 @@ impl Bunfig {
             match TOML::parse(source, log, &bump, true) {
                 Ok(e) => e,
                 Err(e) => {
-                    if log.errors + log.warnings == log_count {
+                    if log.errors.get() + log.warnings.get() == log_count {
                         log.add_error_opts(
                             b"Failed to parse",
                             bun_ast::ErrorOpts {
@@ -1382,7 +1375,7 @@ impl Bunfig {
             match json_parser::parse_ts_config(source, log, &bump) {
                 Ok(e) => e,
                 Err(e) => {
-                    if log.errors + log.warnings == log_count {
+                    if log.errors.get() + log.warnings.get() == log_count {
                         log.add_error_opts(
                             b"Failed to parse",
                             bun_ast::ErrorOpts {
@@ -1399,17 +1392,16 @@ impl Bunfig {
 
         // Parser cannot hold both `&mut ctx` and `&mut ctx.args`
         // simultaneously, so bunfig
-        // writes route through `self.ctx.args` directly. `log` is derived from the
-        // copied raw pointer above so it does not overlap the `&mut ctx` borrow.
-        // SAFETY: Parser never reaches `ctx.log` (only `self.log`), so no two
-        // live `&mut` to the same `Log` coexist.
+        // writes route through `self.ctx.args` directly.
         let mut parser = Parser {
             json: expr,
-            log,
-            source,
+            section_parser: SectionParser {
+                source,
+                log,
+                bump: &bump,
+                is_project_file,
+            },
             ctx,
-            bump: &bump,
-            is_project_file,
             tool,
             counts,
         };
@@ -1422,7 +1414,7 @@ impl Bunfig {
         // parsing a module whose nodes live in the same store.
         bun_ast::initialize_store();
         let bump = Bump::borrowing_default();
-        let file = TOML::parse(source, &mut bun_ast::Log::init(), &bump, true)?;
+        let file = TOML::parse(source, &bun_ast::Log::init(), &bump, true)?;
         let security = file.get(b"install").and_then(|it| it.get(b"security"));
         Ok(security.is_some_and(|it| it.get(b"scanner").is_some()))
     }
@@ -1434,14 +1426,21 @@ impl Bunfig {
         // The AST store is not reset afterwards, because the caller may be in the middle of
         // parsing a module whose nodes live in the same store.
         bun_ast::initialize_store();
-        let mut log = bun_ast::Log::init();
-        let mut ctx = ContextData {
-            log: &raw mut log,
-            ..Default::default()
+        let (log, bump) = (&bun_ast::Log::init(), &Bump::borrowing_default());
+        let file = TOML::parse(source, log, bump, true)?;
+        bun_analytics::features::bunfig.fetch_add(1, Ordering::Relaxed);
+        let Some(section) = file.get_object(b"install") else {
+            return Ok(None);
         };
-        let cmd = CommandTag::InstallCommand;
-        Self::parse(cmd, source, true, &mut ctx, None, Counts::OnlyInstall)?;
-        Ok(ctx.install)
+        let mut install = Box::default();
+        SectionParser {
+            source,
+            log,
+            bump,
+            is_project_file: true,
+        }
+        .parse_install(&mut install, &section)?;
+        Ok(Some(install))
     }
 }
 
@@ -1450,8 +1449,8 @@ impl Bunfig {
 // Split into a second `impl` block purely to keep `parse(cmd)` readable.
 // ─────────────────────────────────────────────────────────────────────────────
 
-impl<'a> Parser<'a, '_> {
-    fn parse_registry_object(&mut self, obj: &E::Object) -> crate::Result<api::NpmRegistry> {
+impl SectionParser<'_> {
+    fn parse_registry_object(&self, obj: &E::Object) -> crate::Result<api::NpmRegistry> {
         // `user:pass@` / `:token@` in the URL are credentials, as in the string form.
         let mut registry = match obj.get(b"url") {
             Some(url) => {
@@ -1491,7 +1490,7 @@ impl<'a> Parser<'a, '_> {
         Ok(registry)
     }
 
-    fn parse_registry(&mut self, expr: &Expr) -> crate::Result<api::NpmRegistry> {
+    fn parse_registry(&self, expr: &Expr) -> crate::Result<api::NpmRegistry> {
         match &expr.data {
             ExprData::EString(s) => Ok(api::NpmRegistry::from_url(s.string(self.bump)?)),
             ExprData::EObject(o) => self.parse_registry_object(o),
@@ -1511,20 +1510,8 @@ impl<'a> Parser<'a, '_> {
         api::BunInstall::resolve_path(dir, &from_portable(path))
     }
 
-    fn parse_install(&mut self, install_obj: &Expr) -> crate::Result<()> {
-        // The helper methods (`expect*`, `add_error`, `parse_registry`) take
-        // `&mut self`, which under Stacked Borrows would invalidate any
-        // long-lived `&mut` derived from `self.ctx.install`. Move the box
-        // out so the install borrow is provably disjoint from `self`, then
-        // restore it on every exit path.
-        let mut install = self.ctx.install.take().expect("install slot primed");
-        let result = self.parse_install_inner(&mut install, install_obj);
-        self.ctx.install = Some(install);
-        result
-    }
-
-    fn parse_install_inner(
-        &mut self,
+    fn parse_install(
+        &self,
         install: &mut api::BunInstall,
         install_obj: &Expr,
     ) -> crate::Result<()> {
@@ -1847,7 +1834,9 @@ impl<'a> Parser<'a, '_> {
 
         Ok(())
     }
+}
 
+impl Parser<'_, '_> {
     fn parse_serve_static(&mut self, serve_obj: &Expr) -> crate::Result<()> {
         if let Some(config_plugins) = serve_obj.get(b"plugins") {
             let plugins: Option<Vec<Box<[u8]>>> = 'plugins: {

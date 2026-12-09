@@ -24,7 +24,6 @@ members = [
   "src/resolver",
   "src/safety",
   "src/aot",
-  "src/aot/absent",
   "src/aot/builtins",
   "src/aot/interface",
   "src/sema",
@@ -56,6 +55,7 @@ members = [
   "src/threading",
   "src/valkey",
   "src/watcher",
+  "src/zip",
   "src/clap",
   "src/clap_macros",
   "src/crash_handler",
@@ -68,7 +68,7 @@ members = [
   "src/event_loop",
   "src/executable",
   "src/exe_format",
-  "src/sort_by_number",
+  "src/sort",
   "src/trim",
   "src/trim/removable_features",
   "src/highway",
@@ -384,6 +384,8 @@ libc = "0.2"
 rustix = { version = "0.38", default-features = false, features = ["std", "fs", "event", "process", "net"] }
 bitflags = "2"
 thiserror = "2"
+# `rustc-hash`, except that hashing bytes is a call.
+rustc-hash = { package = "bun_hash", path = "src/hash" }
 smallvec = "1"
 itoa = "1"
 encoding_rs = "0.8.35"
@@ -410,7 +412,6 @@ bun_paths = { path = "src/paths" }
 bun_resolver = { path = "src/resolver" }
 bun_safety = { path = "src/safety" }
 bun_aot = { path = "src/aot" }
-bun_aot_absent = { path = "src/aot/absent" }
 bun_aot_builtins = { path = "src/aot/builtins" }
 bun_aot_interface = { path = "src/aot/interface" }
 bun_builtin_sources = { path = "src/builtin_sources" }
@@ -442,6 +443,7 @@ bun_tar = { path = "src/tar" }
 bun_threading = { path = "src/threading" }
 bun_valkey = { path = "src/valkey" }
 bun_watcher = { path = "src/watcher" }
+bun_zip = { path = "src/zip" }
 bun_clap = { path = "src/clap" }
 bun_clap_macros = { path = "src/clap_macros" }
 bun_crash_handler = { path = "src/crash_handler" }
@@ -453,7 +455,7 @@ bun_dns_client = { path = "src/dns/client" }
 bun_dotenv = { path = "src/dotenv" }
 bun_event_loop = { path = "src/event_loop" }
 bun_exe_format = { path = "src/exe_format" }
-bun_sort_by_number = { path = "src/sort_by_number" }
+bun_sort = { path = "src/sort" }
 bun_trim = { path = "src/trim" }
 bun_removable_features = { path = "src/trim/removable_features" }
 bun_highway = { path = "src/highway" }
@@ -566,6 +568,8 @@ opt-level = 3
 
 # Runs for every byte that is compressed or decompressed.
 [profile.dev.package.bun_zlib]
+opt-level = 3
+[profile.dev.package.bun_zip]
 opt-level = 3
 
 # Runs under all of `Intl`, `Date` and `Temporal`, and for every character that is normalized, compared or changes case.

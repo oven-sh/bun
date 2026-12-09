@@ -382,6 +382,9 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
     parse_param!("--trace-exit"),
     parse_param!("--expose-internals"),
     parse_param!("--stack-trace-limit <STR>"),
+    // node:net reads these two from `process.execArgv`.
+    parse_param!("--network-family-autoselection-attempt-timeout <STR>"),
+    parse_param!("--tls-keylog <STR>"),
     // For bun's own use and tests: no help text.
     parse_param!("--debug-aot"),
     parse_param!("--aot-huge-heap"),
@@ -443,6 +446,8 @@ pub(crate) const UNHANDLED_REJECTIONS_PARAM: usize =
     startup_options::index_of_long(AUTO_PARAMS, b"unhandled-rejections");
 pub(crate) const CODE_GENERATION_PARAM: usize =
     startup_options::index_of_long(AUTO_PARAMS, b"disallow-code-generation-from-strings");
+pub(crate) const BUNDLED_CA_PARAM: usize =
+    startup_options::index_of_long(AUTO_PARAMS, b"use-bundled-ca");
 pub(crate) const INSTALL_PARAM: usize = startup_options::index_of_long(AUTO_PARAMS, b"install");
 /// These need `Feature::HotReload` besides what their rows say.
 pub(crate) const HOT_RELOAD_PARAMS: [usize; 2] = [
@@ -559,6 +564,11 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
         (Long(b"tls-min-v1.3"), Nothing),
         (Long(b"tls-max-v1.2"), Nothing),
         (Long(b"tls-max-v1.3"), Nothing),
+        (
+            Long(b"network-family-autoselection-attempt-timeout"),
+            Nothing,
+        ),
+        (Long(b"tls-keylog"), Nothing),
         (
             Long(b"redis-preconnect"),
             RuntimeRequirement::Feature(Feature::Valkey),
@@ -1125,16 +1135,6 @@ fn replace_pid_placeholder(name: &'static [u8]) -> &'static [u8] {
     out.leak()
 }
 
-use crate::generated_bindgen::node_tls_binding::CAStore;
-
-pub(crate) fn get_ca_store() -> CAStore {
-    match Global::ca_store() {
-        Global::CAStore::Bundled => CAStore::Bundled,
-        Global::CAStore::System => CAStore::System,
-        Global::CAStore::OpenSSL => CAStore::Openssl,
-    }
-}
-
 // ─── bunfig loading ──────────────────────────────────────────────────────────
 // their private helpers moved to `bun_bunfig::arguments` so `bun_install` can
 // call them without a tier-6 dependency. Re-export here so existing
@@ -1310,7 +1310,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         ctx.no_exit_on_error = args.flag(b"--no-exit-on-error");
         // Set before bunfig.toml is loaded so that `--silent` hides the warning about an unreadable
         // bunfig.toml. It is set again below so that the flag overrides `run.silent`.
-        ctx.debug.silent = args.flag(b"--silent");
+        ctx.args.silent = args.flag(b"--silent");
 
         if let Some(elide_lines) = args.option(b"--elide-lines") {
             if !elide_lines.is_empty() {
@@ -1689,11 +1689,15 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                 }
             };
             // Treat depth=0 as maxInt(u16) for infinite depth
-            ctx.runtime_options.console_depth = Some(if depth == 0 { u16::MAX } else { depth });
+            opts.console_depth = Some(if depth == 0 { u16::MAX } else { depth });
         }
 
         if let Some(order) = args.option(b"--dns-result-order") {
             ctx.runtime_options.dns_result_order = order.into();
+            // `run_command` rejects an invalid value.
+            if let Some(order) = bun_dns::Order::from_string(order) {
+                bun_dns::Order::set_for_connect(order);
+            }
         }
 
         let has_cron_title = args.option(b"--cron-title");
@@ -1978,7 +1982,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     if matches!(cmd, CommandTag::AutoCommand | CommandTag::RunCommand) {
         // "run.silent" in bunfig.toml
         if args.flag(b"--silent") {
-            ctx.debug.silent = true;
+            opts.silent = true;
         }
 
         if let Some(elide_lines) = args.option(b"--elide-lines") {
@@ -2092,11 +2096,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             api::MessageLevel::Warn => bun_ast::Level::Warn,
             _ => bun_ast::Level::Err,
         });
-        // SAFETY: `ctx.log` is the CLI log, owned by the caller and not yet
-        // shared with another thread.
-        unsafe {
-            (*ctx.log).level = bun_ast::DEFAULT_LOG_LEVEL.load();
-        }
+        ctx.log.level.set(bun_ast::DEFAULT_LOG_LEVEL.load());
     }
 
     if args.flag(b"--no-macros") {
@@ -2315,23 +2315,17 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
     }
     if let Some(name_pattern) = args.option(b"--test-name-pattern") {
         ctx.test_options.test_filter_pattern = Some(name_pattern.into());
-        let regex = match RegularExpression::init(
+        let Some(regex) = RegularExpression::init(
             &bun_core::StringView::from_bytes(name_pattern),
             RegexFlags::None,
-        ) {
-            Ok(r) => r,
-            Err(_) => {
-                bun_core::pretty_errorln!(
-                    "<r><red>error<r>: --test-name-pattern expects a valid regular expression but received {}",
-                    bun_core::fmt::QuotedFormatter { text: name_pattern },
-                );
-                Global::exit(1);
-            }
+        ) else {
+            bun_core::pretty_errorln!(
+                "<r><red>error<r>: --test-name-pattern expects a valid regular expression but received {}",
+                bun_core::fmt::QuotedFormatter { text: name_pattern },
+            );
+            Global::exit(1);
         };
-        // The compiled regex lives in `bun_jsc::RegularExpression` (T6); the
-        // T3 `TestOptions` field is type-erased to `NonNull<()>` to break the
-        // back-edge. High tier owns construction/destruction.
-        ctx.test_options.test_filter_regex = Some(regex.cast::<()>());
+        ctx.test_options.test_filter_regex = Some(regex.leak());
     }
     if let Some(since) = args.option(b"--changed") {
         ctx.test_options.changed = Some(since.into());

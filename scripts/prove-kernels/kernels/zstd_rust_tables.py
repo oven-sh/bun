@@ -1,6 +1,6 @@
 """`src/highway/unzstd/sequences/tables.rs`"""
 
-from z3 import And, BitVec, BitVecVal, If, Implies, LShR, Not, Or, UGE, ULE, ULT
+from z3 import And, BitVec, BitVecVal, Implies, LShR, Not, Or, UGE, ULE, ULT
 
 from prover import memory
 from prover.ir.engine import Loops
@@ -11,7 +11,7 @@ from prover.values import Value, formula
 
 from .zstd_rust import ZstdWorld, for_all_processors
 from .zstd_rust_sequences import data
-from .zstd_sequences import KINDS, bits, wide
+from .zstd_sequences import KINDS, wide
 
 FILE = "sequences/tables.rs"
 
@@ -33,16 +33,8 @@ class Tables(ZstdWorld):
         self.anchor = self.add(Region("tables", *self.rows.values(), rest, align=self.tables.align)).region.anchor
         self.codes = self.shape("tables::Codes", {"rows": 8})
 
-    def is_ranked(self, kind, row):
-        """A code, with anything in place of the next row."""
-        code = row & ~(0xFFFF << self.d.constants["NEXT_SHIFT"])
-        return self.d.is_finished_row(kind, code, BitVecVal(0, 16), BitVecVal(0, 32))
-
     def are_codes(self, kind, rows):
-        return {"codes": And([And(self.is_ranked(kind, it), self.rank(it) == 0) for it in rows])}
-
-    def rank(self, row):
-        return wide(bits(row, self.d.constants["NEXT_SHIFT"], 16))
+        return {"codes": And([self.d.is_finished_row(kind, it, BitVecVal(0, 16), BitVecVal(0, 32)) for it in rows])}
 
     def all_rows(self, s, kind, holds, applies=lambda at: True):
         index, now, rows = self.d.constants[kind], Snapshot(s, self.tables, self.anchor), self.rows[kind]
@@ -84,22 +76,12 @@ def setters(arch, kind, array=array):
         is_done = lambda at: Or(ULT(at, 8 * done), UGE(at, 8 * (done + left)))
         return {
             "from both ends": And(start == first + 8 * done, ULE(done, size), ULE(left, size), left + 2 * done == size),
-            "upwards": And([And(w.is_ranked(kind, it), ULE(w.rank(it), 1023 + done)) for it in s.lanes("upwards", 8)]),
-            "downwards": And(
-                [And(w.is_ranked(kind, it), UGE(w.rank(it), 1023 - done)) for it in s.lanes("downwards", 8)]
-            ),
-            "ranked": w.all_rows(s, kind, lambda at, row, _: w.is_ranked(kind, row), is_done),
+            "upwards": And([ULE(wide(it) - 2 * size, size + done) for it in s.lanes("upwards", 2)]),
+            "downwards": And([ULE(4 * size - wide(it), 2 * size + done) for it in s.lanes("downwards", 2)]),
+            "finished": w.all_rows(s, kind, lambda at, row, is_finished: is_finished, is_done),
         }
 
-    def finishing(s):
-        done = s.lanes("for", 8)[0] - first
-        holds = lambda at, row, is_finished: If(ULT(at, done), is_finished, w.is_ranked(kind, row))
-        return {"within": And(done & 7 == 0, ULE(done, 8 << wide(s["log"]))), "finished": w.all_rows(s, kind, holds)}
-
-    cuts = [
-        Loops("while let [first, middle", spreading, lambda s: s.lanes("rest", 8)[1]),
-        Loops("for row in unsafe", finishing, lambda s: first - s.lanes("for", 8)[0] - 1),
-    ]
+    cuts = [Loops("while let [first, middle", spreading, lambda s: s.lanes("rest", 8)[1])]
     counts = Shape(128, 2, {"all": (0, 2, 64)})
     dead = ["has_long_matches = ", "has_far_matches = ", "counts.iter()", "rows.sum"]
     for name, parameters, cuts in [

@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use bun_core::strings;
 use bun_lint::prelude::*;
 
@@ -54,7 +55,7 @@ fn find_candidates(file: &File) -> Vec<u32> {
         }
     }
     if 0 < escapes && escapes < found.len() {
-        found.sort_unstable();
+        found.sort_numbers();
     }
     found
 }

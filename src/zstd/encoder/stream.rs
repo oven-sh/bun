@@ -449,6 +449,14 @@ impl Encoder {
         }
     }
 
+    /// Less input is only put aside, unless it is flushed.
+    pub fn room_in_block(&self) -> usize {
+        match &self.frame {
+            Some(Frame::Buffered(frame)) => frame.target - frame.filled,
+            _ => 0,
+        }
+    }
+
     /// Appends a frame for all of `input`, between frames.
     pub fn compress_whole(&mut self, mut input: &[u8], out: &mut Vec<u8>) -> Result<()> {
         let room = worst_case_len(input.len());

@@ -833,7 +833,7 @@ impl Checker<'_, '_> {
             return;
         }
         // `instanceNames`, `staticNames`: 1 for a property, 2 for an accessor, 3 once errors have been reported.
-        let mut names: SmallVec<[(Atom, bool, u8); 4]> = SmallVec::new();
+        let mut names: FxHashMap<(Atom, bool), u8> = FxHashMap::default();
         // 1 for an instance member, 2 for a static member.
         let mut private_names: FxHashMap<Atom, u8> = FxHashMap::default();
         for m in members.iter() {
@@ -872,10 +872,12 @@ impl Checker<'_, '_> {
                 if count < 2 || kind == 0 {
                     continue;
                 }
-                match names.iter_mut().find(|n| (n.0, n.1) == (name, is_static)) {
-                    None => names.push((name, is_static, kind)),
-                    Some(state) if state.2 == 1 || state.2 == 2 && kind != 2 => {
-                        state.2 = 3;
+                match names.get_mut(&(name, is_static)) {
+                    None => {
+                        names.insert((name, is_static), kind);
+                    }
+                    Some(state) if *state == 1 || *state == 2 && kind != 2 => {
+                        *state = 3;
                         let class = if matches!(member.key, PropKey::Private(_)) {
                             DiagnosticClass::EarlyError
                         } else {

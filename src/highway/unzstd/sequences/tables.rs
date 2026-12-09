@@ -20,8 +20,6 @@ const SPARE_BIAS: [u32; 3] = [64, REFILLED, 64];
 const STATE_BITS_SHIFT: u32 = 8;
 /// The low 16 bits of the address of the first row that may be next. Their sum has two more.
 const NEXT_SHIFT: u32 = 16;
-/// In its place, while a table is filled.
-const RANK: u64 = 1 << NEXT_SHIFT;
 const EXTRA_BITS_SHIFT: [u32; 3] = [34, 53, 43];
 /// What is above the extra bits in a length.
 const PREFIX_SHIFT: [u32; 3] = [39, 0, 48];
@@ -120,17 +118,24 @@ pub struct Tables {
     pub(super) has_far_matches: bool,
 }
 
-/// From a code with a rank from 1 on in `log + 1` bits. As a float, that has the next state for a mantissa.
+/// By a rank from 1 on in `log + 1` bits, with a bit above them: what it adds to a row.
+static TRANSITIONS: [u32; 4 * ROWS_MAX] = {
+    let (mut all, mut index) = ([0; _], 2u32);
+    while index < all.len() as u32 {
+        let log = index.ilog2() - 1;
+        let rank = index - (2 << log);
+        let bits = log - (rank | 1).ilog2();
+        let next = (rank << bits) % (1 << log);
+        all[index as usize] = (next << (NEXT_SHIFT + 3)) + (bits << STATE_BITS_SHIFT) - bits;
+        index += 1;
+    }
+    all
+};
+
 #[inline(always)]
-fn finished_row(ranked: u64, log: u32, address: u16) -> u64 {
-    const LARGE: f64 = (1u64 << (53 - NEXT_SHIFT)) as f64;
-    const PER_BIT: u64 = (1 << STATE_BITS_SHIFT) - 1;
-    let twice = f64::from_bits(ranked & (((2 << log) - 1) * RANK) | LARGE.to_bits()) - LARGE;
-    // This only changes 0.
-    let float = twice.to_bits() | 2f64.to_bits();
-    let next = float >> (52 - 3 - NEXT_SHIFT - log) & (((8 << log) - 1) * RANK);
-    let fixed = (1024 + log) as u64 * PER_BIT + address as u64 * RANK;
-    (ranked & !(0xFFFF * RANK) | next).wrapping_add(fixed.wrapping_sub((float >> 52) * PER_BIT))
+fn finished_row(code: u64, ranked: u16, address: u16) -> u64 {
+    let transition = TRANSITIONS[usize::from(ranked) % TRANSITIONS.len()];
+    code.wrapping_add(u64::from(transition) + (u64::from(address) << NEXT_SHIFT))
 }
 
 impl Tables {
@@ -217,29 +222,22 @@ impl Tables {
             _ => {}
         }
         assert!(log != 0);
-        let (rows, address) = self.rows_for(codes.kind, log);
-        // From both ends, as rows with the same symbol wait for each other.
-        let ranked = |code: usize, factor, offset| {
-            let rank = factor * u64::from(counts[code].unsigned_abs() % 1024) + offset;
-            codes.rows[code] | rank << NEXT_SHIFT
-        };
-        let mut upwards: [_; CODES_MAX] = core::array::from_fn(|code| ranked(code, 1, 0));
-        let mut downwards: [_; CODES_MAX] = core::array::from_fn(|code| ranked(code, 2, 1023));
-        let mask = (rows.len() - 1) % ROWS_MAX;
-        let (mut rest, mut index) = (&mut *rows, 0usize);
+        let (mut rest, address) = self.rows_for(codes.kind, log);
+        // From both ends, as rows with the same symbol wait for each other. Their number is even.
+        let mut upwards = counts.map(move |it| it.unsigned_abs().min(1 << log) | 2 << log);
+        // Wrong counts get no further than to the transitions of a table of half the size.
+        let mut downwards = upwards.map(move |it| (it << 1).wrapping_sub(2 << log));
+        let (mask, mut index) = ((rest.len() - 1) % ROWS_MAX, 0usize);
+        let finished = |code: usize, rank| finished_row(codes.rows[code], rank, address);
         while let [first, middle @ .., last] = rest {
-            let ranked = &mut upwards[symbols[index & mask] as usize % CODES_MAX];
-            first.write(*ranked);
-            *ranked = ranked.wrapping_add(RANK);
+            let code = symbols[index & mask] as usize % CODES_MAX;
+            first.write(finished(code, upwards[code]));
+            upwards[code] = upwards[code].wrapping_add(1);
             index = index.wrapping_add(stride);
-            let ranked = &mut downwards[symbols[index.wrapping_neg() & mask] as usize % CODES_MAX];
-            last.write(*ranked);
-            *ranked = ranked.wrapping_sub(RANK);
+            let code = symbols[index.wrapping_neg() & mask] as usize % CODES_MAX;
+            downwards[code] = downwards[code].wrapping_sub(1);
+            last.write(finished(code, downwards[code]));
             rest = middle;
-        }
-        // SAFETY: they are an even number, so all are set.
-        for row in unsafe { rows.assume_init_mut() } {
-            *row = finished_row(*row, log, address);
         }
     }
 

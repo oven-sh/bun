@@ -1,3 +1,4 @@
+use bun_sort::{SharedSort, SortByNumber};
 use core::mem::take;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -121,7 +122,7 @@ fn find_opened_functions(
             *lengths_inside.entry(around).or_default() += length;
         }
     }
-    long.sort_unstable_by_key(|&function| bound.fns[function.idx()].scope);
+    long.sort_by_number(|&function| bound.fns[function.idx()].scope);
     let mut opened = FxHashSet::default();
     for function in long {
         let is_outermost = match unit_around(bound, bound.fns[function.idx()].scope) {
@@ -189,7 +190,7 @@ impl PartsOfFile {
         if count < 2 {
             return None;
         }
-        roots.sort_unstable();
+        roots.shared_sort();
         let mut parts = PartsOfFile {
             count,
             of_functions: vec![UNPLACED; hir.fns.len()],

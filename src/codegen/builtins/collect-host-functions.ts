@@ -2,6 +2,7 @@
 import { readdirSync } from "node:fs";
 import { basename, join } from "node:path";
 import { windowsOnlyBuiltinFunctions } from "../builtin-function-ids.ts";
+import { isTypeScriptSource } from "../helpers.ts";
 import {
   declarationOf,
   findExportedFunctions,
@@ -20,7 +21,7 @@ const windowsOnly: readonly TargetPlatform[] = ["Windows"];
 
 export function collectPreludeFunctions(bunRoot: string): FoundFunction[] {
   return readdirSync(join(bunRoot, preludeDirectory))
-    .filter(name => name.endsWith(".ts") && !name.endsWith(".d.ts"))
+    .filter(isTypeScriptSource)
     .sort(compareBytes)
     .flatMap(name =>
       findExportedFunctions(bunRoot, `${preludeDirectory}/${name}`, `prelude/${basename(name, ".ts")}`, "Host"),

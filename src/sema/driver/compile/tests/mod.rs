@@ -3,6 +3,7 @@ mod support;
 mod called_declarations;
 mod check;
 mod code_imports;
+mod computed_fields;
 mod file_walk;
 mod finish_and_order;
 mod first_look;

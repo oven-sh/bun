@@ -36,12 +36,12 @@ pub(crate) struct AstBuilder<'a, 'bump> {
     pub(crate) source: &'a Source<'a>,
     pub(crate) source_index: u32,
     pub(crate) stmts: Vec<Stmt>,
-    pub(crate) symbols: Vec<Symbol>,
+    pub(crate) symbols: Vec<Symbol<'bump>>,
     pub(crate) import_records: Vec<ImportRecord<'bump>>,
     pub(crate) named_imports: NamedImports,
     pub(crate) named_exports: NamedExports,
     pub(crate) import_records_for_current_part: Vec<u32>,
-    pub(crate) current_scope: Scope,
+    pub(crate) current_scope: Scope<'bump>,
     pub(crate) module_ref: Ref,
     pub(crate) declared_symbols: DeclaredSymbolList,
     /// When set, codegen is altered
@@ -65,7 +65,6 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             current_scope: Scope {
                 kind: ScopeKind::Entry,
                 label_ref: Ref::NONE,
-                parent: None,
                 ..Default::default()
             },
             source,
@@ -86,11 +85,15 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
         Ok(ab)
     }
 
-    pub(crate) fn new_symbol(&mut self, kind: SymbolKind, identifier: &[u8]) -> Result<Ref, OOM> {
+    pub(crate) fn new_symbol(
+        &mut self,
+        kind: SymbolKind,
+        identifier: &'bump [u8],
+    ) -> Result<Ref, OOM> {
         let inner_index: RefInt = RefInt::try_from(self.symbols.len()).unwrap();
         self.symbols.push(Symbol {
             kind,
-            original_name: bun_ast::StoreStr::new(identifier),
+            original_name: identifier,
             ..Default::default()
         });
         let ref_ = Ref::new(inner_index, self.source_index, RefTag::Symbol);
@@ -102,7 +105,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
         Ok(ref_)
     }
 
-    pub(crate) fn get_symbol(&mut self, ref_: Ref) -> &mut Symbol {
+    pub(crate) fn get_symbol(&mut self, ref_: Ref) -> &mut Symbol<'bump> {
         debug_assert!(ref_.source_index() == self.source.index.0);
         &mut self.symbols[ref_.inner_index() as usize]
     }
@@ -139,9 +142,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
         let non_unique =
             MutableString::ensure_valid_identifier(path_name.non_unique_name_string_base())?;
         let name = strings::append(b"import_", &non_unique);
-        // Copy into the arena so the raw `*const [u8]` stored on the
-        // Symbol outlives this stack frame.
-        let name: &[u8] = self.bump.alloc_slice_copy(&name);
+        let name = self.bump.alloc_slice_copy(&name);
         let namespace_ref = self.new_symbol(SymbolKind::Other, name)?;
 
         let clauses: &mut [ClauseItem] = self.bump.alloc_slice_fill_default(N);
@@ -202,7 +203,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
         Expr::init::<T>(data, Loc::EMPTY)
     }
 
-    pub(crate) fn new_external_symbol(&mut self, name: &[u8]) -> Result<Ref, OOM> {
+    pub(crate) fn new_external_symbol(&mut self, name: &'bump [u8]) -> Result<Ref, OOM> {
         let ref_ = self.new_symbol(SymbolKind::Other, name)?;
         let sym = self.get_symbol(ref_);
         sym.set_must_not_be_renamed(true);
@@ -334,10 +335,10 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
                                 let original_name =
                                     self.symbols[ref_.inner_index() as usize].original_name;
                                 // ImportScanner.recordExportedBinding → recordExport
-                                self.record_export(binding.loc, original_name.slice(), ref_)?;
+                                self.record_export(binding.loc, original_name, ref_)?;
                                 export_props.push(G::Property {
                                     key: Some(Expr::init(
-                                        E::String::init(original_name.slice()),
+                                        E::String::init(original_name),
                                         binding.loc,
                                     )),
                                     value: Some(Expr::init_identifier(ref_, binding.loc)),
@@ -527,7 +528,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
 
     // stub methods for ImportScanner duck typing
 
-    pub(crate) fn generate_temp_ref(&mut self, name: Option<&[u8]>) -> Ref {
+    pub(crate) fn generate_temp_ref(&mut self, name: Option<&'bump [u8]>) -> Ref {
         self.new_symbol(SymbolKind::Other, name.unwrap_or(b"temp"))
             .expect("OOM")
         // Rust aborts on OOM by default; explicit expect for clarity
@@ -558,7 +559,7 @@ impl<'a, 'bump> AstBuilder<'a, 'bump> {
             B::BIdentifier(ident) => {
                 // Reshaped for borrowck — capture original_name before calling &mut self method
                 let original_name = self.symbols[ident.r#ref.inner_index() as usize].original_name;
-                self.record_export(binding.loc, original_name.slice(), ident.r#ref)
+                self.record_export(binding.loc, original_name, ident.r#ref)
                     .expect("unreachable");
             }
             B::BArray(array) => {

@@ -109,6 +109,7 @@ fn settings_for_compile<'a>(options: &CompileParseOptions<'a>) -> ParseSettings<
         keeps_comma_statements: false,
         skips_function_blocks: false,
         reads_module_statements_alone: false,
+        end_of_head: None,
         drops_comments: false,
         may_use_helpers: false,
     }

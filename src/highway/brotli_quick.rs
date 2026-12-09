@@ -1,4 +1,4 @@
-//! Qualities 2 to 9 of `bun_brotli`, from src/jsc/bindings/highway_brotli_quick.cpp.
+//! Qualities 0 to 9 of `bun_brotli`, from src/jsc/bindings/highway_brotli_quick.cpp.
 
 use core::ops::Range;
 use std::collections::TryReserveError;
@@ -147,8 +147,8 @@ pub struct Settings {
     pub landmark_bits: u32,
     /// Of the table of the places where matches have ended, or 0.
     pub seam_bits: u32,
-    /// To look at one in so many positions. Zero for all.
-    pub sparsity: u32,
+    /// To look only at the positions that stand out among so many on each side.
+    pub radius: u32,
     /// With less in 4 KiB, it looks at few positions until it finds more.
     pub few_matches: u32,
     /// How many tries of the last distances a success is worth.
@@ -175,13 +175,15 @@ pub struct Settings {
     pub haste: u32,
     /// In hundredths of a bit for each byte, from which a meta-block is stored as is.
     pub max_size: u32,
+    /// From 1: short matches are taken as they come, and meta-blocks without contexts are not split. 2: little else is tried.
+    pub shortcuts: u32,
 }
 
 impl Settings {
     fn table_sizes(&self) -> impl Iterator<Item = usize> {
         let used = self.table_bits.into_iter().take(self.table_count as usize);
         let all = [self.landmark_bits, self.seam_bits].into_iter().chain(used);
-        all.map(|bits| (1 << bits) + 16)
+        all.map(|bits| (1 << bits) + 32)
     }
 
     fn reach_past_window(&self, by: usize) -> bool {
@@ -198,13 +200,17 @@ impl Settings {
 
     fn are_valid(&self) -> bool {
         let [a, b, c] = self.grams;
+        let has_plain_distances = self.postfix_bits == [0; 3] && self.direct_codes == 0;
         (1..=3).contains(&self.table_count)
             && self.table_bits.iter().all(|&bits| bits <= 24)
             && self.landmark_bits.max(self.seam_bits) <= 24
             && (3..=8).contains(&a)
-            && ((a..=24).contains(&b) && (a..=24).contains(&c))
+            && ((a..=24).contains(&b) || (self.shortcuts == 2 && b >= 3))
+            && (a..=24).contains(&c)
             && self.join_toll < 256
-            && matches!(self.sparsity, 0 | 3..=5)
+            && self.radius <= 3
+            && (self.radius == 0 || (self.table_bits[0] <= 20 && self.max_backward >= 1 << 13))
+            && (self.shortcuts != 2 || (self.radius != 0 && b <= 8 && has_plain_distances))
             && (12..=30).contains(&self.position_bits)
             && (1 << 9..1 << 30).contains(&self.max_backward)
             && (self.postfix_bits.iter().all(|&bits| bits <= 3) && self.direct_codes <= 120)
@@ -263,11 +269,10 @@ impl Input<'_> {
 #[repr(C)]
 struct Memory {
     tables: [*mut u32; 5],
-    commands: *mut u64,
-    distances: *mut u64,
+    codes: *mut u64,
     literal_ends: *mut u16,
     literals: *mut u32,
-    packed: *mut u8,
+    items: *mut u16,
     words: *const Words,
     dictionary: *const u8,
     contexts: *const u8,
@@ -309,8 +314,10 @@ struct Line([u8; 64]);
 const STATE_LINES: usize = size_of::<State>() / size_of::<Line>();
 const COUNTS_LINES: usize = 84;
 const SCRATCH_LINES: usize = 3210;
+/// Up to `kFirstCommand`.
+const CODES_LINES: usize = 257;
 /// `kMaxWeight`, what one step and a held match add to it, and the bytes at both ends of the input that are not parsed.
-const MAX_SYMBOLS: usize = 48000 + 8704;
+const MAX_SYMBOLS: usize = 48000 + 8832;
 
 /// A meta-block that is ready.
 pub struct Ready {
@@ -405,11 +412,15 @@ impl Compressor {
     pub fn resume(&mut self, start: usize, limit: usize) -> Result<(), TryReserveError> {
         assert!(self.is_paused() && self.settings.table_count != 0 && start < 1 << 31);
         let room = (limit - start).min(MAX_SYMBOLS).next_multiple_of(64) + 128;
-        let lines = STATE_LINES + 2 * COUNTS_LINES + SCRATCH_LINES + room / 64 * 15;
+        let lines = STATE_LINES + 2 * COUNTS_LINES + SCRATCH_LINES + CODES_LINES + room / 64 * 15;
         if lines > self.work.capacity() {
             self.shrink();
         }
         self.work.try_reserve_exact(lines)?;
+        if self.settings.shortcuts == 2 {
+            // For how many chunks it has found nothing.
+            self.state.indexed = 0;
+        }
         self.state.now.covered = start as u32;
         self.state.settled.covered = start as u32;
         // SAFETY: the first lines of the capacity have the size and the alignment.
@@ -450,14 +461,14 @@ impl Compressor {
         }
         let state = self.work.as_mut_ptr();
         let scratch = state.wrapping_add(STATE_LINES + 2 * COUNTS_LINES);
-        let part = |start: usize| scratch.wrapping_add(SCRATCH_LINES + self.room / 64 * start);
+        let codes = scratch.wrapping_add(SCRATCH_LINES);
+        let part = |start: usize| codes.wrapping_add(CODES_LINES + self.room / 64 * start);
         let memory = Memory {
             tables,
-            commands: part(0).cast(),
-            distances: part(4).cast(),
+            codes: codes.cast(),
             literal_ends: part(8).cast(),
             literals: part(9).cast::<u32>().wrapping_add(8),
-            packed: part(13).cast(),
+            items: part(13).cast(),
             words: self.format.words,
             dictionary: self.format.dictionary.as_ptr(),
             contexts: self.format.contexts.as_ptr().cast(),
@@ -495,6 +506,7 @@ impl Compressor {
         let start = input.origin.max(input.dictionary_end);
         assert!((start..=end).contains(&(state.now.covered as usize)));
         assert!(input.dictionary_end == 0 || self.settings.reach_past_window(input.dictionary_end));
+        assert!(input.dictionary_end == 0 || self.settings.radius == 0);
         assert!(held_distance == 0 || held_end as usize <= end);
         assert!(input.has_padding(&(self.parsed..self.parsed)));
     }
@@ -541,7 +553,7 @@ impl Compressor {
         let Mark {
             commands, literals, ..
         } = self.state().settled;
-        14 * commands as usize + 2 * literals as usize + 4096
+        14 * commands as usize + 2 * literals as usize + 4224
     }
 
     /// What follows the header of the meta-block that is ready, unless its `length` bytes hardly shrink. Positions are in bits.
@@ -551,7 +563,7 @@ impl Compressor {
         self.state().is_ready = 0;
         let (memory, state, scratch) = self.memory();
         let start = out.as_mut_ptr();
-        // SAFETY: a write advances by seven bytes at most. There are two for each command, and a literal takes up to 12 bits.
+        // SAFETY: a write advances by seven bytes at most. There is one for four symbols, or else the kernel checks how far it is.
         let end = unsafe {
             highway_brotli_quick_write(
                 &self.settings,
@@ -575,6 +587,9 @@ impl Compressor {
 }
 
 pub fn looks_binary(bytes: &[u8]) -> bool {
+    if cfg!(any(feature = "test_support", miri)) {
+        return bytes.first() == Some(&0);
+    }
     // SAFETY: the kernel reads within the slice.
     unsafe { highway_brotli_quick_looks_binary(bytes.as_ptr(), bytes.len()) }
 }
@@ -609,7 +624,7 @@ mod tests {
         table_count: 3,
         landmark_bits: 0,
         seam_bits: 10,
-        sparsity: 0,
+        radius: 0,
         few_matches: 0,
         repeat_gain: 0,
         word_toll: 0,
@@ -625,6 +640,7 @@ mod tests {
         min_insert: 0,
         haste: 0,
         max_size: 0,
+        shortcuts: 0,
     };
     /// With 64 symbols.
     const MAX_DISTANCE: u32 = (1 << 26) - 4;
@@ -667,7 +683,16 @@ mod tests {
         assert!(!accepts(|it| it.grams[0] = 2));
         assert!(!accepts(|it| it.grams[0] = 9));
         assert!(!accepts(|it| it.grams[2] = 25));
-        assert!(!accepts(|it| it.sparsity = 1));
+        assert!(!accepts(|it| it.radius = 4));
+        assert!(accepts(|it| (it.radius, it.table_bits[0]) = (1, 20)));
+        assert!(!accepts(|it| (it.radius, it.table_bits[0]) = (1, 21)));
+        assert!(!accepts(|it| (it.radius, it.max_backward) = (1, 8191)));
+        assert!(accepts(
+            |it| (it.shortcuts, it.radius, it.grams[1]) = (2, 1, 3)
+        ));
+        assert!(!accepts(|it| (it.shortcuts, it.radius) = (2, 1)));
+        assert!(!accepts(|it| (it.shortcuts, it.grams[1]) = (2, 8)));
+        assert!(!accepts(|it| it.grams[1] = 4));
         assert!(!accepts(|it| it.position_bits = 11));
         assert!(!accepts(|it| it.max_trees = 9));
         assert!(!accepts(|it| it.haste = i32::MAX as u32));

@@ -1,7 +1,6 @@
 //! Blocks of symbols that share a type, and how to find them.
 
-use bun_highway::brotli::find_switches;
-use bun_highway::with_avx2;
+use bun_highway::brotli::{block_costs, find_switches};
 
 use super::cluster::{self, Clusters, Counts, Items, Limit, Prices, cost_of};
 use super::histogram::count_symbols;
@@ -231,7 +230,6 @@ impl<'a> PathFinder<'a> {
         }
     }
 
-    #[inline(always)]
     fn set_costs(&mut self, histograms: &[u32], groups: usize) {
         let mut column = [0; COMMAND_SYMBOLS];
         for (i, histogram) in histograms.chunks_exact(self.alphabet_size).enumerate() {
@@ -243,14 +241,10 @@ impl<'a> PathFinder<'a> {
             } else {
                 0
             };
-            for ((cost, &count), prior) in column.iter_mut().zip(histogram).zip(&self.prior) {
-                let bits = log2_total
-                    - fixed_point_log2(
-                        ((count << point) + (prior >> (POINT - point))) as i32 as f32,
-                    );
-                *cost = (bits >> 18)
-                    .clamp(BIT as i32, 24 * BIT as i32)
-                    .max(if count == 0 { absent } else { 0 });
+            let shifts = [point, POINT - point];
+            let counts = histogram.as_chunks().0.iter().zip(self.prior.as_chunks().0);
+            for ((counts, priors), costs) in counts.zip(column.as_chunks_mut().0) {
+                block_costs(counts, priors, &shifts, log2_total, absent, costs);
             }
             for (costs, &cost) in self.costs.chunks_exact_mut(groups).zip(&column) {
                 costs[i / LANES][i % LANES] = cost as u16;
@@ -273,10 +267,7 @@ impl<'a> PathFinder<'a> {
         if self.bits.len() < end * groups {
             self.bits = memory::zeroed(end * groups)?;
         }
-        with_avx2(
-            #[inline(always)]
-            || self.set_costs(histograms, groups),
-        );
+        self.set_costs(histograms, groups);
         find_switches(
             self.data,
             stride,

@@ -75,7 +75,9 @@ fn oxlint_counts_as_used<'a>(
         is_function_or_class |= matches!(def, Declaration::Fn(_) | Declaration::Class(_));
     }
     let kinds = variable.symbol().declaration_kinds();
+    // oxlint's `is_maybe_callable`: no self-call check for a name that is also a type or a namespace.
     let is_callable = (is_variable || is_function_or_class)
+        && !kinds.intersects(DeclarationKinds::TYPE | DeclarationKinds::TS_MODULE_NAME)
         && !(kinds.contains(DeclarationKinds::CATCH_CLAUSE)
             && variable.defs().any(Declaration::is_catch_parameter));
     let statements = DeclarationKinds::TYPE
@@ -96,8 +98,9 @@ fn oxlint_counts_as_used<'a>(
     }
     let walks = &mut *walks.borrow_mut();
     walks.values = None;
-    // oxc has no reference to `React` for a JSX element.
+    // oxc has no reference to `React` for a JSX element. A class is one symbol in oxc, also inside its own scope.
     variable
+        .symbol()
         .references()
         .filter(|it| !it.is_jsx_pragma())
         .any(|it| {

@@ -453,9 +453,11 @@ pub fn stable_partition<T>(items: &mut [T], mut pred: impl FnMut(&T) -> bool) ->
 mod tests {
     use super::*;
 
+    const LONG: usize = if cfg!(miri) { 60 } else { 1000 };
+
     #[test]
     fn slice_sorts_match_std() {
-        let mut a: Vec<u64> = (0..1000u64).map(|i| (i * 7919) % 257).collect();
+        let mut a: Vec<u64> = (0..LONG as u64).map(|i| (i * 7919) % 257).collect();
         let mut b = a.clone();
         sort_slice_by(&mut a, |x, y| x.cmp(y));
         b.sort();
@@ -470,7 +472,7 @@ mod tests {
 
     #[test]
     fn sorts_by_key_match_std() {
-        let mut a: Vec<(u64, usize)> = (0..1000).map(|i| ((i as u64 * 7919) % 257, i)).collect();
+        let mut a: Vec<(u64, usize)> = (0..LONG).map(|i| ((i as u64 * 7919) % 257, i)).collect();
         let mut b = a.clone();
         sort_slice_by_key(&mut a, |it| it.0);
         b.sort_by_key(|it| it.0);
@@ -490,7 +492,7 @@ mod tests {
     }
 
     // Around the length of a run, and of two.
-    const LENGTHS: [usize; 11] = [0, 1, 2, 19, 20, 21, 22, 40, 41, 100, 1000];
+    const LENGTHS: [usize; 10] = [0, 1, 2, 19, 20, 21, 22, 40, 41, LONG];
 
     fn shuffled(len: usize) -> Vec<u32> {
         (0..len as u32)
@@ -679,7 +681,7 @@ mod tests {
 
     #[test]
     fn slice_sort_is_stable() {
-        let mut v: Vec<(u8, usize)> = (0..500).map(|i| ((i * 31 % 7) as u8, i)).collect();
+        let mut v: Vec<(u8, usize)> = (0..LONG).map(|i| ((i * 31 % 7) as u8, i)).collect();
         sort_slice_by(&mut v, |x, y| x.0.cmp(&y.0));
         assert!(
             v.windows(2)

@@ -359,7 +359,6 @@ fn long_os_path(parts: &[&[u8]]) -> OSPath {
 }
 
 /// The project's file system has no links, so packages are copied instead.
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct FileSystemWithoutLinks {
     /// Such as `exFAT`.
     pub(crate) name: String,

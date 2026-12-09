@@ -1161,6 +1161,7 @@ impl<'s> Program<'s> {
             keys_of_properties_in_progress: Vec::new(),
             instantiations_up_to_a_limit: Default::default(),
             members_up_to_a_limit: Default::default(),
+            tuples_with_known_length: Default::default(),
             property_types_up_to_a_limit: Default::default(),
             mapped_constraints_up_to_a_limit: Default::default(),
             relations_cut_short: Default::default(),
@@ -2490,6 +2491,8 @@ pub struct Checker<'p, 's> {
     /// The members of the references whose index infos were instantiated up to the limit, where they can't be stored.
     /// `ObjectFlagsMembersResolved` is set at any limit, so the next request reports nothing.
     members_up_to_a_limit: FxHashMap<TypeId, shape::Built<'p>>,
+    /// See `type_of_tuple_length`. The instantiations that their members take are counted already.
+    tuples_with_known_length: crate::util::FxHashSet<TypeId>,
     /// The types of the properties that were requested past 5,000,000 instantiations: `links.resolvedType`.
     property_types_up_to_a_limit: FxHashMap<(Atom, TypeId, MapperId), TypeId>,
     /// The same for `mapped_constraint`: tsgo assigns `constraintType` at any depth, and each level of `Partial<Partial<..>>`

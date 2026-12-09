@@ -144,10 +144,7 @@ use crate::node::node_fs_stat_watcher::StatWatcherScheduler;
 use crate::node::node_fs_watcher::FSWatchTask;
 
 use crate::dns_jsc::Resolver as DNSResolver;
-use crate::server::{
-    DebugHTTPSServer, DebugHTTPServer, FileResponseStream, HTTPSServer, HTTPServer,
-    ServerAllConnectionsClosedTask,
-};
+use crate::server::{FileResponseStream, HTTPSServer, HTTPServer, ServerAllConnectionsClosedTask};
 
 use crate::cli::test::parallel::worker::Worker as TestParallelWorker;
 use crate::cli::{filter_run, multi_run};
@@ -400,14 +397,6 @@ pub(crate) fn run_task(
         task_tag::HTTPSServerDeinit => task_arm!(task, [TlsSockets], |server: HTTPSServer| {
             drop(server);
         }),
-        task_tag::DebugHTTPServerDeinit => task_arm!(task, [Serve], |server: DebugHTTPServer| {
-            drop(server);
-        }),
-        task_tag::DebugHTTPSServerDeinit => {
-            task_arm!(task, [TlsSockets], |server: DebugHTTPSServer| {
-                drop(server);
-            })
-        }
         #[cfg(windows)]
         task_tag::ChromePipeEvent => task_arm!(
             task,
@@ -716,7 +705,7 @@ fn run_task_cold(task: Task) {
 /// `release_task_unrun` track `bun_event_loop::task_tag::COUNT`. Bump when
 /// adding a variant — and give it an arm in both.
 const _: () = assert!(
-    task_tag::COUNT == 87,
+    task_tag::COUNT == 85,
     "dispatch::run_task / release_task_unrun arm count out of sync with bun_event_loop::task_tag",
 );
 
@@ -1498,8 +1487,6 @@ unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
         task_tag::GraphContextStopAndFree => release!(GraphContextStopAndFree),
         task_tag::HTTPServerDeinit => release_in!([Serve], HTTPServer),
         task_tag::HTTPSServerDeinit => release_in!([TlsSockets], HTTPSServer),
-        task_tag::DebugHTTPServerDeinit => release_in!([Serve], DebugHTTPServer),
-        task_tag::DebugHTTPSServerDeinit => release_in!([TlsSockets], DebugHTTPSServer),
         task_tag::NapiAsyncWork => release_in!([NativeAddons], FinishedAsyncWork),
         task_tag::NapiFinalizerTask => release_in!([NativeAddons], NapiFinalizerTask),
         task_tag::NativePromiseContextDeferredDerefTask => {

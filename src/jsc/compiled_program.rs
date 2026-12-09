@@ -3,9 +3,9 @@ use core::sync::atomic::Ordering;
 use std::collections::BTreeSet;
 
 use bun_aot::ir::generated::{AdmittedCode, ImageVerdict};
-use bun_core::ffi::FfiSlice;
 #[cfg(bun_locked_environment)]
-use bun_core::{CStrRef, ZBox};
+use bun_core::CStrRef;
+use bun_core::ffi::FfiSlice;
 use bun_exe_format::identity::{HostDescription, IdentityError, find_process_identity};
 use bun_options_types::standalone_path::is_bun_standalone_file_path;
 use bun_resolver::StandaloneModuleGraph;
@@ -112,8 +112,6 @@ unsafe extern "C" {
 unsafe extern "C" {
     /// ZigGlobalObject.cpp
     safe fn Bun__isOptionThatCompiledCodeDoesNotTake(entry: CStrRef<'_>) -> bool;
-    /// mimalloc, compiled with MI_GETENV_ALLOWED (scripts/build/deps/mimalloc.ts)
-    safe fn mi_is_read_from_environment(name_in_lower_case: CStrRef<'_>) -> bool;
 }
 
 /// The program that this thread runs.
@@ -884,8 +882,7 @@ fn is_never_read(entry: CStrRef<'_>, name: &[u8]) -> bool {
         .get(..9)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"mimalloc_"))
     {
-        let name = ZBox::from_vec(name.to_ascii_lowercase());
-        return !mi_is_read_from_environment(name.as_zstr().into());
+        return !bun_alloc::mimalloc::mi_is_read_from_environment(name);
     }
     bun_core::is_never_read(name) || Bun__isOptionThatCompiledCodeDoesNotTake(entry)
 }

@@ -430,7 +430,8 @@ function emitBunError({ n, cfg, sources, o }: Ctx): void {
  * Release builds embed these via `bun_zstd::embed_compressed!` and inflate on
  * first use instead of carrying the plain text in `.rodata`. Anything that runs
  * inside Bun (builtin modules, bake.server.js, FFI headers, …) stays as-is,
- * except text that only `bun lint`, `bun fmt` and `bun check` read.
+ * except text that only `bun lint`, `bun fmt`, `bun check` and a build with
+ * `--aot` read.
  * Output: `<codegenDir>/compressed/<name>.zst`.
  */
 function emitCompressedEmbeds(ctx: Ctx): void {
@@ -449,6 +450,13 @@ function emitCompressedEmbeds(ctx: Ctx): void {
       "src/lint/oxlint_help.txt",
       "src/sema/messages.txt",
       "src/lint/js_plugin/worker/eslint_patch.js",
+      "src/aot/prelude/array-search.ts",
+      "src/aot/prelude/array-sort.ts",
+      "src/aot/prelude/decorators.ts",
+      "src/aot/prelude/iterator-consumers.ts",
+      "src/aot/prelude/rejected-imports.ts",
+      "src/aot/prelude/test-files.ts",
+      "src/aot/prelude/written-lists.ts",
     ].map(rel => ({ inputs: [resolve(cfg.cwd, rel)], name: rel })),
     // Codegen outputs (browser bundles, lint rule docs), named `codegen/<path in codegenDir>`.
     ...[

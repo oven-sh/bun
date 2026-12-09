@@ -16,8 +16,6 @@ macro_rules! with_server {
         match $server {
             BunServer::Http($s) => $body,
             BunServer::Https($s) => $body,
-            BunServer::DebugHttp($s) => $body,
-            BunServer::DebugHttps($s) => $body,
         }
     };
 }
@@ -75,8 +73,6 @@ pub(crate) fn set_bun_server_socket_handlers<'a>(
     match server {
         BunServer::Http(server) => apply!(server),
         BunServer::Https(server) => apply!(server),
-        BunServer::DebugHttp(server) => apply!(server),
-        BunServer::DebugHttps(server) => apply!(server),
     }
 }
 
@@ -148,9 +144,7 @@ pub(crate) fn upgrade_socket_to_web_socket<'a>(
     }
     Ok(match (server, socket) {
         (BunServer::Http(server), SocketHandle::Tcp(socket)) => adopt!(server, socket),
-        (BunServer::DebugHttp(server), SocketHandle::Tcp(socket)) => adopt!(server, socket),
         (BunServer::Https(server), SocketHandle::Tls(socket)) => adopt!(server, socket),
-        (BunServer::DebugHttps(server), SocketHandle::Tls(socket)) => adopt!(server, socket),
         _ => Ok(None),
     }?
     .unwrap_or(JSValue::UNDEFINED))

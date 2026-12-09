@@ -137,8 +137,6 @@ const prototypesWithoutConstructor = [
   "%BytesInternalReadableStreamSource%.prototype",
   "%Comment%.prototype",
   "%CronJob%.prototype",
-  "%DebugHTTPSServer%.prototype",
-  "%DebugHTTPServer%.prototype",
   "%DocEnd%.prototype",
   "%DocType%.prototype",
   "%DoneCallback%.prototype",

@@ -876,8 +876,16 @@ function fill_besideWhatTheCatchReads(): string {
   }
   return "never";
 }
+// A block with a survivor stays with its size class, so the pair in front of the try always finds a free cell.
+const survivors: unknown[] = ((globalThis as any).survivors = []);
+function fillWithRoomForPairs(): string {
+  for (let i = 0; i < 100_000; i++) slots[i] = { first: i, second: 0 };
+  for (let i = 0; i < 100_000; i += 100) survivors.push(slots[i]);
+  slots.fill(null);
+  return fill_besideWhatTheCatchReads();
+}
 const answers: string[] = [];
-const all: Record<string, () => string> = { instances: fill_instances, instancesOfHeir: fill_instancesOfHeir, closures: fill_closures, closuresOfTwo: fill_closuresOfTwo, lists: fill_lists, listsOfLists: fill_listsOfLists, texts: fill_texts, templates: fill_templates, spreads: fill_spreads, listSpreads: fill_listSpreads, bigints: fill_bigints, generators: fill_generators, asyncResults: fill_asyncResults, rests: fill_rests, holes: fill_holes, created: fill_created, regexps: fill_regexps, wide: fill_wide, boundMethods: fill_boundMethods, weak: fill_weak, proxies: fill_proxies, mapsOfPairs: fill_mapsOfPairs, views: fill_views, substrings: fill_substrings, numbersAsText: fill_numbersAsText, classes: fill_classes, getters: fill_getters, symbolsFor: fill_symbolsFor, boundConstructs: fill_boundConstructs, proxyConstructs: fill_proxyConstructs, heirsOfError: fill_heirsOfError, heirsOfMap: fill_heirsOfMap, copiesWithOneMore: fill_copiesWithOneMore, changedOnOneWay: fill_changedOnOneWay, holders: fill_holders, besideWhatTheCatchReads: fill_besideWhatTheCatchReads };
+const all: Record<string, () => string> = { instances: fill_instances, instancesOfHeir: fill_instancesOfHeir, closures: fill_closures, closuresOfTwo: fill_closuresOfTwo, lists: fill_lists, listsOfLists: fill_listsOfLists, texts: fill_texts, templates: fill_templates, spreads: fill_spreads, listSpreads: fill_listSpreads, bigints: fill_bigints, generators: fill_generators, asyncResults: fill_asyncResults, rests: fill_rests, holes: fill_holes, created: fill_created, regexps: fill_regexps, wide: fill_wide, boundMethods: fill_boundMethods, weak: fill_weak, proxies: fill_proxies, mapsOfPairs: fill_mapsOfPairs, views: fill_views, substrings: fill_substrings, numbersAsText: fill_numbersAsText, classes: fill_classes, getters: fill_getters, symbolsFor: fill_symbolsFor, boundConstructs: fill_boundConstructs, proxyConstructs: fill_proxyConstructs, heirsOfError: fill_heirsOfError, heirsOfMap: fill_heirsOfMap, copiesWithOneMore: fill_copiesWithOneMore, changedOnOneWay: fill_changedOnOneWay, holders: fill_holders, besideWhatTheCatchReads: fillWithRoomForPairs };
 for (const name of Object.keys(all)) {
   const fill = all[name];
   let answer = "";
@@ -2319,7 +2327,8 @@ const taken: unknown[] = [];
 for (let size = 64 * 1024 * 1024; size >= 64 * 1024; size /= 2) {
   try { for (;;) taken.push(new Uint8Array(size)); } catch {}
 }
-for (let size = 16 * 1024 * 1024; size >= 512; size /= 2) {
+// Shorter strings would use up what malloc keeps for small blocks, and the first buffer needs one for its weak handle.
+for (let size = 16 * 1024 * 1024; size >= 16 * 1024; size /= 2) {
   for (const eighths of [14, 12, 10, 8]) {
     try { for (;;) taken.push("x".repeat((size / 8) * eighths)); } catch {}
   }
@@ -2336,7 +2345,6 @@ console.log("caught", caught, made > 0);
 `,
         });
         await build(String(folder));
-        // Which allocation meets the limit first depends on the limit. At 3 GB it was often the ArrayBuffer's own C++ object.
         for (const limit of [1048576, 2097152, 3145728])
           await expectWithAddressSpaceUsedUp(limit, String(folder), "caught RangeError true\n");
       },

@@ -334,17 +334,12 @@ BunString toStringView(StringView view)
     };
 }
 
-// We don't want to ban atomiziation for tiny strings that are potentially going
-// to appear as properties/identifiers in JS. So we should only do this for long
-// strings that are unlikely to ever be atomized.
-static constexpr unsigned int kMinCrossThreadShareableLength = 256;
-
 // An isolated copy still gets handed to (possibly several) receiving threads —
 // BroadcastChannel fans a single SerializedScriptValue out to N contexts, each
 // of which deserializes the same stored string — so the copy needs the same
 // pre-hash + never-atomize treatment as a directly-shared original. Otherwise
 // a receiver atomizes it into its own thread's table, or writes the flags word, which StringImpl::setMutableFlags() stores atomically only above one reference. Static strings are immortal, pre-hashed and safe to share as-is.
-Ref<WTF::StringImpl> threadShareableCopy(const WTF::StringImpl& impl)
+static Ref<WTF::StringImpl> threadShareableCopy(const WTF::StringImpl& impl)
 {
     Ref<WTF::StringImpl> copy = impl.isolatedCopy();
     if (!copy->isStatic()) {
@@ -354,9 +349,18 @@ Ref<WTF::StringImpl> threadShareableCopy(const WTF::StringImpl& impl)
     return copy;
 }
 
+static std::atomic<bool> hasThreadBoundExternalStrings;
+
+void didCreateThreadBoundExternalString() { hasThreadBoundExternalStrings.store(true, std::memory_order_relaxed); }
+
+bool belongsToItsThread(const WTF::StringImpl& impl)
+{
+    return impl.isAtom() || impl.isSymbol() || impl.isSubString() || (impl.isExternal() && !impl.isStatic() && hasThreadBoundExternalStrings.load(std::memory_order_relaxed));
+}
+
 Ref<WTF::StringImpl> makeThreadShareable(WTF::StringImpl& impl)
 {
-    if (impl.isAtom() || impl.isSymbol() || impl.isSubString())
+    if (belongsToItsThread(impl))
         return threadShareableCopy(impl);
     if (!impl.isStatic()) {
         impl.hash();
@@ -365,16 +369,6 @@ Ref<WTF::StringImpl> makeThreadShareable(WTF::StringImpl& impl)
             impl.setNeverAtomize();
     }
     return impl;
-}
-
-WTF::String toCrossThreadShareable(const WTF::String& string)
-{
-    auto* impl = string.impl();
-    if (!impl)
-        return string;
-    if (impl->length() < kMinCrossThreadShareableLength)
-        return threadShareableCopy(*impl);
-    return makeThreadShareable(*impl);
 }
 
 std::optional<UTF8View> UTF8View::tryCreate(JSC::JSGlobalObject* globalObject, JSC::ThrowScope& scope, WTF::StringView view)

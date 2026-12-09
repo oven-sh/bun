@@ -15,6 +15,8 @@ use crate::{
     WrapperGuard,
 };
 
+#[path = "bindgen/clone.rs"]
+pub mod clone;
 #[path = "bindgen/extern_types.rs"]
 pub mod extern_types;
 #[path = "bindgen/reg_exp.rs"]

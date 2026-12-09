@@ -50,11 +50,17 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionStructuredClone, (JSC::JSGlobalObject * globa
     JSC::JSValue value = callFrame->argument(0);
     JSC::JSValue options = callFrame->argument(1);
 
+    if (options.isUndefined())
+        RELEASE_AND_RETURN(throwScope, JSValue::encode(SerializedScriptValue::clone(*globalObject, value)));
+
     // https://html.spec.whatwg.org/multipage/structured-data.html#dom-structuredclone
     // Convert the options dictionary (including its `transfer` sequence) per WebIDL
     // before serializing, so an invalid transfer list throws without detaching anything.
     auto serializeOptions = convertDictionary<StructuredSerializeOptions>(*globalObject, options);
     RETURN_IF_EXCEPTION(throwScope, {});
+
+    if (serializeOptions.transfer.isEmpty())
+        RELEASE_AND_RETURN(throwScope, JSValue::encode(SerializedScriptValue::clone(*globalObject, value)));
 
     Vector<RefPtr<MessagePort>> ports;
     // structuredClone never leaves this agent cluster, so SABs may share their backing store per
@@ -69,7 +75,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionStructuredClone, (JSC::JSGlobalObject * globa
     }
     RETURN_IF_EXCEPTION(throwScope, {});
 
-    JSValue deserialized = serialized.releaseReturnValue()->deserialize(*globalObject, globalObject, ports);
+    JSValue deserialized = SerializedScriptValue::consume(serialized.releaseReturnValue(), *globalObject, ports);
     RETURN_IF_EXCEPTION(throwScope, {});
 
     return JSValue::encode(deserialized);
@@ -136,7 +142,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionStructuredCloneAdvanced, (JSC::JSGlobalObject
     }
     RETURN_IF_EXCEPTION(throwScope, {});
 
-    JSValue deserialized = serialized.releaseReturnValue()->deserialize(*globalObject, globalObject, ports);
+    JSValue deserialized = SerializedScriptValue::consume(serialized.releaseReturnValue(), *globalObject, ports);
     RETURN_IF_EXCEPTION(throwScope, {});
 
     return JSValue::encode(deserialized);

@@ -355,7 +355,7 @@ JSValue MessagePort::tryTakeMessage(JSGlobalObject* lexicalGlobalObject, bool& h
 
     hadMessage = true;
     auto ports = MessagePort::entanglePorts(*context, WTF::move(message->transferredPorts));
-    return message->message.releaseNonNull()->deserialize(*lexicalGlobalObject, lexicalGlobalObject, WTF::move(ports), SerializationErrorMode::Throwing);
+    return SerializedScriptValue::consume(message->message.releaseNonNull(), *lexicalGlobalObject, ports);
 }
 
 void MessagePort::dispatchEvent(Event& event)

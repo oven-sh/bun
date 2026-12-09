@@ -37,7 +37,6 @@ namespace WebCore {
 class CachedScript;
 class DeferredPromise;
 
-void throwDataCloneError(JSC::JSGlobalObject&, JSC::ThrowScope&);
 WEBCORE_EXPORT void throwNonFiniteTypeError(JSC::JSGlobalObject&, JSC::ThrowScope&);
 WEBCORE_EXPORT void throwSequenceTypeError(JSC::JSGlobalObject&, JSC::ThrowScope&, ASCIILiteral functionName = {}, ASCIILiteral argumentName = {});
 

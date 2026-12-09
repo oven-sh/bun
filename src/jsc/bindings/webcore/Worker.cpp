@@ -250,8 +250,8 @@ JSC_DEFINE_HOST_FUNCTION(jsReceiveMessageOnPort, (JSGlobalObject * lexicalGlobal
         RETURN_IF_EXCEPTION(scope, {});
         if (!hadMessage)
             return JSC::JSValue::encode(jsUndefined());
-        auto* result = JSC::constructEmptyObject(lexicalGlobalObject, lexicalGlobalObject->objectPrototype(), 1);
-        Bun::putDirectNamed(vm, result, "message"_s, message);
+        auto* result = JSC::constructEmptyObject(lexicalGlobalObject);
+        result->putDirect(vm, vm.propertyNames->message, message);
         return JSC::JSValue::encode(result);
     } else if (dynamicDowncast<JSBroadcastChannel>(port)) {
         // TODO: support broadcast channels
@@ -317,13 +317,13 @@ JSValue createNodeWorkerThreadsBinding(Zig::GlobalObject* globalObject)
         RefPtr<WebCore::SerializedScriptValue> serialized = WTF::move(options.workerDataAndEnvironmentData);
         // `workerDataAndEnvironmentData` is moved-from on the first call. If
         // this binding is created twice (lazy-init re-entry), `serialized` is
-        // null and `->deserialize` would UB → garbage → SIGTRAP at the
+        // null and consuming it would UB → garbage → SIGTRAP at the
         // uncheckedDowncast below (#53748 darwin). Guard both: skip the
         // deserialize on second call (workerData stays jsUndefined), and use a
         // checked cast so a non-Array deserialize result doesn't trap.
         if (serialized) {
             auto ports = MessagePort::entanglePorts(*globalObject->scriptExecutionContext(), WTF::move(options.dataMessagePorts));
-            JSValue deserialized = serialized->deserialize(*globalObject, globalObject, WTF::move(ports));
+            JSValue deserialized = SerializedScriptValue::consume(serialized.releaseNonNull(), *globalObject, ports);
             RETURN_IF_EXCEPTION(scope, {});
             // Should always be set to an Array of length 2 in the constructor in JSWorker.cpp
             if (auto* pair = dynamicDowncast<JSArray>(deserialized)) {

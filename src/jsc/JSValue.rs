@@ -13,8 +13,8 @@ use core::mem::{ManuallyDrop, MaybeUninit};
 use crate::array_buffer::MarkedArrayBuffer_deallocator;
 use crate::{
     AnyPromise, ArrayBuffer, BuiltinName, JSArrayIterator, JSGlobalObject, JSObject, JSPromise,
-    JSString, JSStringView, JSType, JsClass, JsError, JsResult, StringJsc as _, WrapperGuard,
-    ZigException, bun_string_jsc, host_fn,
+    JSString, JSStringView, JSType, JsClass, JsResult, StringJsc as _, WrapperGuard, ZigException,
+    bun_string_jsc, host_fn,
 };
 
 const DOUBLE_ENCODE_OFFSET: i64 = 1 << 49;
@@ -2085,43 +2085,11 @@ pub enum TemporalType {
     Duration = 8,
 }
 
-/// `JSValue.SerializedFlags`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SerializedFlags {
-    pub for_cross_process_transfer: bool,
-    pub for_storage: bool,
-}
-
-/// `JSValue.SerializedScriptValue` — owned view over a
-/// `WebCore::SerializedScriptValue` byte buffer. Call `deinit` to free.
-pub struct SerializedScriptValue {
-    bytes: *const u8,
-    size: usize,
-    handle: *mut c_void,
-}
-impl SerializedScriptValue {
-    /// Borrow the serialized bytes. Valid only while `self` is alive (the
-    /// backing buffer is freed on drop); the lifetime is tied to `&self`.
-    #[inline]
-    pub fn data(&self) -> &[u8] {
-        // SAFETY: C++ guarantees `bytes[..size]` is valid for the lifetime of
-        // `handle` (until `Bun__SerializedScriptSlice__free`); the returned
-        // borrow is tied to `&self` so it cannot outlive `Drop`.
-        unsafe { bun_core::ffi::slice(self.bytes, self.size) }
-    }
-}
-impl Drop for SerializedScriptValue {
-    #[inline]
-    fn drop(&mut self) {
-        // SAFETY: `handle` is the non-null opaque returned by `Bun__serializeJSValue`.
-        unsafe { Bun__SerializedScriptSlice__free(self.handle) }
-    }
-}
-#[repr(C)]
-struct SerializedScriptValueExternal {
-    bytes: *const u8,
-    size: usize,
-    handle: *mut c_void,
+/// Where the bytes of [`JSValue::serialize`] go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SerializeFor {
+    AnotherProcess,
+    Storage,
 }
 
 /// Callback signature for [`JSValue::for_each`].
@@ -2570,35 +2538,21 @@ impl JSValue {
     // ── Structured clone. ────────────────────────
     /// `JSValue.deserialize(bytes, global)`.
     pub fn deserialize(bytes: &[u8], global: &JSGlobalObject) -> JsResult<JSValue> {
-        // SAFETY: `global` is live; `bytes` valid for the call.
-        host_fn::from_js_host_call(global, || unsafe {
-            Bun__JSValue__deserialize(global, bytes.as_ptr(), bytes.len())
-        })
+        host_fn::from_js_host_call(global, || Bun__JSValue__deserialize(global, &bytes.into()))
     }
-    /// `JSValue.serialize(global, flags)` — structured-clone to bytes.
-    pub fn serialize(
-        self,
-        global: &JSGlobalObject,
-        flags: SerializedFlags,
-    ) -> JsResult<SerializedScriptValue> {
-        let mut bits: u8 = 0;
-        if flags.for_cross_process_transfer {
-            bits |= 1 << 0;
-        }
-        if flags.for_storage {
-            bits |= 1 << 1;
-        }
-        let ext = host_fn::from_js_host_call_generic(global, || {
-            Bun__serializeJSValue(global, self, bits)
+    /// Structured-clone to bytes.
+    pub fn serialize(self, global: &JSGlobalObject, to: SerializeFor) -> JsResult<Vec<u8>> {
+        let mut bytes = Vec::new();
+        crate::call_false_is_throw(global, || {
+            Bun__serializeJSValue(
+                global,
+                self,
+                to == SerializeFor::Storage,
+                to == SerializeFor::AnotherProcess,
+                &mut bytes,
+            )
         })?;
-        if ext.bytes.is_null() || ext.handle.is_null() {
-            return Err(JsError::Thrown);
-        }
-        Ok(SerializedScriptValue {
-            bytes: ext.bytes,
-            size: ext.size,
-            handle: ext.handle,
-        })
+        Ok(bytes)
     }
 }
 
@@ -2650,17 +2604,18 @@ unsafe extern "C" {
     safe fn Bun__JSValue__getArrayBufferViewByteOffset(this: JSValue) -> usize;
     safe fn Bun__JSValue__materializeArrayBufferViewBuffer(this: JSValue) -> bool;
     safe fn Bun__Process__queueNextTick1(global: &JSGlobalObject, func: JSValue, arg: JSValue);
-    fn Bun__JSValue__deserialize(
-        global: *const JSGlobalObject,
-        data: *const u8,
-        len: usize,
+    safe fn Bun__JSValue__deserialize(
+        global: &JSGlobalObject,
+        bytes: &bun_core::ffi::FfiSlice<'_>,
     ) -> JSValue;
+    #[expect(improper_ctypes, reason = "C++ only hands `bytes` back")]
     safe fn Bun__serializeJSValue(
         global: &JSGlobalObject,
         value: JSValue,
-        flags: u8,
-    ) -> SerializedScriptValueExternal;
-    fn Bun__SerializedScriptSlice__free(handle: *mut c_void);
+        for_storage: bool,
+        for_cross_process_transfer: bool,
+        bytes: &mut Vec<u8>,
+    ) -> bool;
 }
 
 // ──────────────────────────────────────────────────────────────────────────

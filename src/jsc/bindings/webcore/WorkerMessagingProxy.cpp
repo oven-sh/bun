@@ -476,13 +476,14 @@ void WorkerMessagingProxy::postMessageErrorToWorkerObject(String&& message)
 bool WorkerMessagingProxy::postSerializedErrorToWorkerObject(Zig::GlobalObject& workerGlobalObject, const String& message, JSC::JSValue value)
 {
     // Top of the worker's error-dispatch stack: neither the structured clone (which can run script
-    // through getters even in NonThrowing mode) nor the `code` read may leave an exception behind.
+    // through getters) nor the `code` read may leave an exception behind.
     auto& vm = JSC::getVM(&workerGlobalObject);
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
 
-    auto serialized = SerializedScriptValue::create(workerGlobalObject, value, SerializationForStorage::No, SerializationErrorMode::NonThrowing);
+    Vector<RefPtr<MessagePort>> noPorts;
+    auto serialized = SerializedScriptValue::create(workerGlobalObject, value, {}, noPorts);
     CLEAR_IF_EXCEPTION(scope);
-    if (!serialized)
+    if (serialized.hasException())
         return false;
 
     // Structured clone keeps only the standard Error fields; Node's worker 'error' event also
@@ -495,7 +496,7 @@ bool WorkerMessagingProxy::postSerializedErrorToWorkerObject(Zig::GlobalObject& 
         CLEAR_IF_EXCEPTION(scope);
     }
 
-    return ScriptExecutionContext::postTaskTo(m_loaderContextIdentifier, [protectedThis = Ref { *this }, serialized = serialized.releaseNonNull(), errorCode = WTF::move(errorCode).isolatedCopy(), message = message.isolatedCopy()](ScriptExecutionContext& context) {
+    return ScriptExecutionContext::postTaskTo(m_loaderContextIdentifier, [protectedThis = Ref { *this }, serialized = serialized.releaseReturnValue(), errorCode = WTF::move(errorCode).isolatedCopy(), message = message.isolatedCopy()](ScriptExecutionContext& context) mutable {
         RefPtr workerObject = protectedThis->m_workerObject;
         if (!workerObject)
             return;
@@ -503,7 +504,7 @@ bool WorkerMessagingProxy::postSerializedErrorToWorkerObject(Zig::GlobalObject& 
         auto& vm = JSC::getVM(globalObject);
         auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
         bool didFail = false;
-        JSC::JSValue deserialized = serialized->deserialize(*globalObject, globalObject, SerializationErrorMode::NonThrowing, &didFail);
+        JSC::JSValue deserialized = SerializedScriptValue::consume(WTF::move(serialized), *globalObject, {}, SerializationErrorMode::NonThrowing, &didFail);
         CLEAR_AND_RETURN_IF_EXCEPTION(scope, );
         ErrorEvent::Init init;
         if (didFail) {

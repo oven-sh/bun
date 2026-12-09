@@ -612,9 +612,6 @@ public:
 
     JSFunction* nativeMicrotaskTrampoline() const { return m_nativeMicrotaskTrampoline.getInitializedOnMainThread(this); }
 
-    String agentClusterID() const;
-    static String defaultAgentClusterID();
-
     BunPlugin::OnLoad onLoadPlugins {};
     BunPlugin::OnResolve onResolvePlugins {};
 

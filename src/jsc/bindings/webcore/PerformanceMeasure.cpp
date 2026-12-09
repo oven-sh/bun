@@ -58,7 +58,7 @@ JSC::JSValue PerformanceMeasure::detail(JSC::JSGlobalObject& globalObject)
         return JSC::jsNull();
     }
 
-    return m_serializedDetail->deserialize(globalObject, &globalObject);
+    return m_serializedDetail->deserialize(globalObject);
 }
 
 }

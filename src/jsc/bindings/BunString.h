@@ -52,11 +52,10 @@ private:
 };
 
 // Pre-hashed and never atomized in place, so any number of threads may hold
-// the result and use it as a property key. `threadShareableCopy` always
-// copies; `makeThreadShareable` copies only an atom/symbol/substring;
-// `toCrossThreadShareable` also copies short strings so they stay atomizable.
-Ref<WTF::StringImpl> threadShareableCopy(const WTF::StringImpl&);
+// the result and use it as a property key. Copies only what belongsToItsThread().
 Ref<WTF::StringImpl> makeThreadShareable(WTF::StringImpl&);
-WTF::String toCrossThreadShareable(const WTF::String&);
+bool belongsToItsThread(const WTF::StringImpl&);
+// For one that has to be freed on its own thread. From then on, that is assumed of all external strings.
+void didCreateThreadBoundExternalString();
 
 }

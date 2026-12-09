@@ -86,7 +86,6 @@
 #include "BunProcess.h"
 #include "BunSecureContextCache.h"
 #include "NodeV8.h"
-#include "ProcessIdentifier.h"
 #include "GlobalEventScope.h"
 #include "CallSite.h"
 #include "CallSitePrototype.h"
@@ -186,7 +185,6 @@
 #include "ProcessBindingTTYWrap.h"
 #include "streams/BunStreamConsumers.h"
 #include "streams/WebStreamsInternals.h"
-#include "SerializedScriptValue.h"
 #include "StructuredClone.h"
 #include "WebCoreJSBuiltins.h"
 #include "webcrypto/JSCryptoKey.h"
@@ -1407,19 +1405,6 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
     {                                                                                                                                                                    \
         return JSC::JSValue::encode(WebCore::JS##ConstructorName::getConstructor(lexicalGlobalObject->vm(), uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject))); \
     }
-
-String GlobalObject::defaultAgentClusterID()
-{
-    return makeString(WebCore::Process::identifier().toUInt64(), "-default"_s);
-}
-
-String GlobalObject::agentClusterID() const
-{
-    // TODO: workers
-    // if (is<SharedWorkerGlobalScope>(scriptExecutionContext()))
-    //     return makeString(WProcess::identifier().toUInt64(), "-sharedworker");
-    return defaultAgentClusterID();
-}
 
 namespace Zig {
 

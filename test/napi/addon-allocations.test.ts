@@ -135,5 +135,13 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
         0,
       );
     }, 120_000);
+
+    test("a message does not keep an external string", async () => {
+      const result = await run("messages.js", [], { ...env, ADDON: addon });
+      expect(result).toEqual({ stdout: expect.any(String), stderr: "", exitCode: 0, signalCode: null });
+      const report = JSON.parse(result.stdout.split("\n")[0]);
+      expect(report.intact).toBe(200);
+      expect(report.blocksOnLoan).toBeLessThan(10);
+    });
   });
 });

@@ -287,6 +287,9 @@ public:
     // "process", "stdout" and "stderr", atomized by the first jsFunctionIsStandardOutputStream.
     std::array<JSC::Identifier, 3> standardOutputStreamNames;
 
+    // Made by the first structured clone (SerializedScriptValue.cpp).
+    std::unique_ptr<JSC::HeapObserver> structuredCloneWorkspace;
+
     // Linked list of StrongRootBlock cells backing bun_jsc::Strong handles
     // (see StrongRootBlock.h). Raw pointers into the GC heap: they are rooted
     // by a SimpleMarkingConstraint registered in JSVMClientData::create(), so

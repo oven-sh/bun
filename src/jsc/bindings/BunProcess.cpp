@@ -64,7 +64,6 @@
 #include "JSEventListener.h"
 #include <JavaScriptCore/StructureCache.h>
 
-#include <webcore/SerializedScriptValue.h>
 #include "ProcessBindingTTYWrap.h"
 #include "wtf/Threading.h"
 #include "wtf/text/ASCIILiteral.h"

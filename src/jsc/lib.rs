@@ -47,8 +47,6 @@ pub use bun_jsc_macros::{JsAffine, host_call};
 // ──────────────────────────────────────────────────────────────────────────
 pub mod error;
 pub use error::{Error as CrateError, Result as CrateResult};
-#[path = "CloneSerializer.rs"]
-pub(crate) mod clone_serializer;
 #[path = "CommonAbortReason.rs"]
 pub mod common_abort_reason;
 #[path = "CustomGetterSetter.rs"]
@@ -175,8 +173,7 @@ pub mod weak;
 
 pub use self::js_value::{
     CoerceTo, ComparisonResult, ForEachCallback, FromAny, FromJsEnum, JSValue,
-    Protected as ProtectedJSValue, ProxyField, SerializedFlags, SerializedScriptValue,
-    TemporalType,
+    Protected as ProtectedJSValue, ProxyField, SerializeFor, TemporalType,
 };
 
 // LAYERING (PORTING.md §Dispatch): the task dispatch covers every concrete
@@ -368,7 +365,6 @@ pub use self::common_strings::{CommonStrings, CommonStringsForRust as CommonStri
 pub use self::dom_url::DOMURL;
 pub use self::js_big_int::JSBigInt;
 
-pub use self::clone_serializer::CloneSerializer;
 pub use self::common_abort_reason::{CommonAbortReason, CommonAbortReasonExt};
 pub(crate) use self::custom_getter_setter::CustomGetterSetter;
 /// Some drafts spell this `jsc::ErrCode` — keep both until call-sites converge.

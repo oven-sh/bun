@@ -23,6 +23,8 @@ pub(crate) mod s3_client;
 pub(crate) mod s3_file;
 #[path = "webcore/S3Stat.rs"]
 pub(crate) mod s3_stat;
+#[path = "webcore/structured_clone.rs"]
+mod structured_clone;
 #[path = "webcore/TextEncoder.rs"]
 pub(crate) mod text_encoder;
 #[path = "webcore/TextEncoderStreamEncoder.rs"]

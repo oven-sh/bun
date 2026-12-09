@@ -28,7 +28,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::js_value::Protected;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
-    JSGlobalObject, JSObject, JSValue, JsError, JsResult, SerializedFlags, StringJsc as _, Task,
+    JSGlobalObject, JSObject, JSValue, JsError, JsResult, SerializeFor, StringJsc as _, Task,
 };
 #[cfg(not(windows))]
 use bun_sys::CloseOnDrop;
@@ -124,7 +124,7 @@ pub(crate) enum SerializeAndSendResult {
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, strum::IntoStaticStr)]
 pub enum Mode {
-    /// Uses SerializedScriptValue to send data. Only valid for bun <--> bun communication.
+    /// Uses structured clone to send data. Only valid for bun <--> bun communication.
     /// The first packet sent here is a version packet so that the version of the other end is known.
     Advanced,
     /// Uses JSON messages, one message per line.
@@ -369,17 +369,9 @@ mod advanced {
             }
         };
 
-        let serialized = value.serialize(
-            global,
-            SerializedFlags {
-                // IPC sends across process.
-                for_cross_process_transfer: true,
-                for_storage: false,
-            },
-        )?;
-        // `serialized` Drops at scope exit (defer serialized.deinit()).
+        let serialized = value.serialize(global, SerializeFor::AnotherProcess)?;
 
-        let size: u32 = u32::try_from(serialized.data().len()).expect("int cast");
+        let size: u32 = u32::try_from(serialized.len()).expect("int cast");
 
         let payload_length: usize = size_of::<IPCMessageType>() + size_of::<u32>() + size as usize;
 
@@ -391,7 +383,7 @@ mod advanced {
 
         writer.write_type_as_bytes_assume_capacity(message_type);
         writer.write_type_as_bytes_assume_capacity(size);
-        writer.write_assume_capacity(serialized.data());
+        writer.write_assume_capacity(&serialized);
 
         Ok(payload_length)
     }

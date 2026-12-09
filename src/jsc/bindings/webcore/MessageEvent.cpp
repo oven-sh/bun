@@ -90,15 +90,13 @@ auto MessageEvent::create(JSC::JSGlobalObject& globalObject, Ref<SerializedScrip
     auto& vm = globalObject.vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
-    JSValue deserialized = data->deserialize(globalObject, &globalObject, ports, SerializationErrorMode::Throwing);
+    JSValue deserialized = SerializedScriptValue::consume(WTF::move(data), globalObject, ports);
     RETURN_IF_EXCEPTION(scope, std::nullopt);
     JSC::Strong<JSC::Unknown> strongData(vm, deserialized);
 
-    auto event = adoptRef(*new MessageEvent(eventNames().messageEvent, WTF::move(data), origin, lastEventId, WTF::move(source), WTF::move(ports)));
+    auto event = adoptRef(*new MessageEvent(eventNames().messageEvent, JSValueTag {}, origin, lastEventId, WTF::move(source), WTF::move(ports)));
     JSC::Strong<JSC::JSObject> strongWrapper(vm, uncheckedDowncast<JSC::JSObject>(toJS(&globalObject, uncheckedDowncast<JSDOMGlobalObject>(&globalObject), event.get())));
     RETURN_IF_EXCEPTION(scope, std::nullopt);
-    // Since we've already deserialized the SerializedScriptValue, cache the result so we don't have to deserialize
-    // again the next time JSMessageEvent::data() gets called by the main world.
     event->cachedData().set(vm, strongWrapper.get(), deserialized);
 
     return MessageEventWithStrongData { event, WTF::move(strongWrapper) };
@@ -132,7 +130,6 @@ size_t MessageEvent::memoryCost() const
     return std::visit(
         WTF::makeVisitor(
             [](JSValueTag) -> size_t { return 0; },
-            [](const Ref<SerializedScriptValue>& data) -> size_t { return data->memoryCost(); },
             [](const String& string) -> size_t { return string.sizeInBytes(); },
             [](const Ref<Blob>& blob) -> size_t { return blob->memoryCost(); },
             [](const Ref<ArrayBuffer>& buffer) -> size_t { return buffer->byteLength(); }),

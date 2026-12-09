@@ -879,17 +879,8 @@ JSC_DEFINE_HOST_FUNCTION(functionSerialize,
         }
     }
 
-    Vector<JSC::Strong<JSC::JSObject>> transferList;
-    Vector<RefPtr<MessagePort>> dummyPorts;
-    ExceptionOr<Ref<SerializedScriptValue>> serialized = SerializedScriptValue::create(*globalObject, value, WTF::move(transferList), dummyPorts, SerializationForStorage::Yes);
-    EXCEPTION_ASSERT(serialized.hasException() == !!throwScope.exception());
-    if (serialized.hasException()) {
-        WebCore::propagateException(*globalObject, throwScope, serialized.releaseException());
-        RELEASE_AND_RETURN(throwScope, {});
-    }
-
-    auto serializedValue = serialized.releaseReturnValue();
-    auto arrayBuffer = serializedValue->toArrayBuffer();
+    auto arrayBuffer = SerializedScriptValue::toArrayBuffer(*globalObject, value);
+    RETURN_IF_EXCEPTION(throwScope, {});
 
     if (asNodeBuffer) {
         size_t byteLength = arrayBuffer->byteLength();
@@ -899,11 +890,7 @@ JSC_DEFINE_HOST_FUNCTION(functionSerialize,
         return JSValue::encode(uint8Array);
     }
 
-    if (arrayBuffer->isShared()) {
-        return JSValue::encode(JSArrayBuffer::create(vm, globalObject->arrayBufferStructureWithSharingMode<ArrayBufferSharingMode::Shared>(), WTF::move(arrayBuffer)));
-    }
-
-    return JSValue::encode(JSArrayBuffer::create(vm, globalObject->arrayBufferStructure(), WTF::move(arrayBuffer)));
+    return JSValue::encode(JSArrayBuffer::create(vm, globalObject->arrayBufferStructureWithSharingMode<ArrayBufferSharingMode::Shared>(), WTF::move(arrayBuffer)));
 }
 JSC_DEFINE_HOST_FUNCTION(functionDeserialize, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
@@ -912,20 +899,30 @@ JSC_DEFINE_HOST_FUNCTION(functionDeserialize, (JSGlobalObject * globalObject, Ca
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     JSValue value = callFrame->argument(0);
 
-    JSValue result;
+    RefPtr<ArrayBuffer> buffer;
+    std::span<const uint8_t> bytes;
 
     if (auto* jsArrayBuffer = dynamicDowncast<JSArrayBuffer>(value)) {
-        result = SerializedScriptValue::fromArrayBuffer(*globalObject, globalObject, jsArrayBuffer->impl(), 0, jsArrayBuffer->impl()->byteLength());
+        buffer = jsArrayBuffer->impl();
+        bytes = buffer->span();
     } else if (auto* view = dynamicDowncast<JSArrayBufferView>(value)) {
-        auto arrayBuffer = view->possiblySharedImpl()->possiblySharedBuffer();
-        result = SerializedScriptValue::fromArrayBuffer(*globalObject, globalObject, arrayBuffer.get(), view->byteOffset(), view->byteLength());
+        buffer = view->possiblySharedBuffer();
+        if (!buffer) [[unlikely]] {
+            throwOutOfMemoryError(globalObject, throwScope);
+            return {};
+        }
+        bytes = view->span();
     } else {
         throwTypeError(globalObject, throwScope, "First argument must be an ArrayBuffer"_s);
         return {};
     }
 
-    RETURN_IF_EXCEPTION(throwScope, {});
-    RELEASE_AND_RETURN(throwScope, JSValue::encode(result));
+    if (buffer->isDetached()) {
+        throwTypeError(globalObject, throwScope, "Cannot deserialize a detached ArrayBuffer"_s);
+        return {};
+    }
+
+    RELEASE_AND_RETURN(throwScope, JSValue::encode(SerializedScriptValue::fromBytes(*globalObject, bytes)));
 }
 
 extern "C" JSC::EncodedJSValue ByteRangeMapping__findExecutedLines(

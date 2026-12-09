@@ -27,6 +27,20 @@
   "src/jsc/RuntimeTranspilerStore.rs": {
     "WorkPool::schedule*": 1
   },
+  "src/jsc/bindgen/clone.rs": {
+    "unsafe impl Send": [
+      "Contents",
+      "Module",
+      "SharedMemory",
+      "SharedString"
+    ],
+    "unsafe impl Sync": [
+      "Contents",
+      "Module",
+      "SharedMemory",
+      "SharedString"
+    ]
+  },
   "src/jsc/hot_reloader.rs": {
     "thread spawn": 1
   },

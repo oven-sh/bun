@@ -287,7 +287,7 @@ const heapsReadByClone = [
   "ExternalState",
 ];
 const heapsWrittenByTransfer = ["TypedArrayStorage", "TypedArrayElements", "ExternalState"];
-// A view that keeps its bytes in its cell gets a buffer.
+// A view that keeps its bytes in its cell can get a buffer.
 const heapsWrittenByClone = ["TypedArrayStorage", "ExternalState"];
 const membersReadByClone = ["name", "message", "stack", "cause"];
 const cloned = [

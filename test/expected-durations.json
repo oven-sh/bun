@@ -7213,6 +7213,13 @@
     "windows": 15400,
     "windows-aarch64": 15800
   },
+  "bundler/bun-build-compile-bytecode-order.test.ts": {
+    "default": 34100,
+    "asan": 62700,
+    "musl": 20900,
+    "windows": 25000,
+    "windows-aarch64": 23600
+  },
   "bundler/bun-build-compile-sourcemap.test.ts": {
     "default": 3000,
     "asan": 6200,
@@ -7228,11 +7235,11 @@
     "windows-aarch64": 800
   },
   "bundler/bun-build-compile.test.ts": {
-    "default": 64400,
-    "asan": 118300,
-    "musl": 39500,
-    "windows": 47100,
-    "windows-aarch64": 44600
+    "default": 30300,
+    "asan": 55600,
+    "musl": 18600,
+    "windows": 22100,
+    "windows-aarch64": 21000
   },
   "bundler/bun-build-dts.test.ts": {
     "default": 300,

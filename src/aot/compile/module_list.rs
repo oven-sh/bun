@@ -1,21 +1,23 @@
 use super::{BoundBuild, LoadedBuild};
 use crate::engine::EngineResult;
-use crate::ir::Id;
 use crate::ir::generated::ModuleRequestKind;
+use crate::ir::{Id, LayoutId, Program};
 use crate::link::ProgramModule;
 use crate::load::module_paths::compute_display_path;
 use crate::load::sources::parsed_source;
-use crate::load::{EntryPointKind, ProgramFile, ProjectId, SourceKind, Sources};
+use crate::load::{EntryPointKind, ProgramFile, ProjectId, SourceKind, Sources, is_host_path};
 use crate::module_list::{
-    DataType, ImportTarget, ModuleFormat, ModuleImport, ModuleImportKind, ModuleInput, ModuleList,
+    DataType, ImportTarget, ModuleFormat, ModuleImport, ModuleInput, ModuleList,
 };
 use crate::modules::{Candidates, ModuleGraph, ModuleKind, ModuleRef, SiteAnswer};
-use bun_ast::{Loader, Target};
+use bun_ast::{ImportKind, Loader, Target};
+use bun_core::strings;
 use bun_resolve_builtins::{Alias, Cfg};
 use bun_sema::atom::{Atom, Interner};
 use bun_sema::import_sites::{ImportSite, ImportSiteKind, ImportSpecifier};
 use bun_sema::program::{FileId, Files};
 use bun_sema::util::{FxHashSet, SharedSort};
+use std::borrow::Cow;
 
 pub(super) struct ListedModules {
     list: ModuleList,
@@ -34,6 +36,7 @@ struct Collector<'a, 's> {
 pub(super) fn collect_module_list(
     loaded: &LoadedBuild<'_, '_>,
     bound: &BoundBuild,
+    program: &Program,
     modules: &[ProgramModule],
     runs_tests: bool,
 ) -> ListedModules {
@@ -81,11 +84,18 @@ pub(super) fn collect_module_list(
     let main = entry_points
         .find(|it| it.kind == EntryPointKind::Main)
         .map(|it| it.file);
+    let described = listed_files.iter().map(|&file| collector.describe(file));
+    let mut inputs: Vec<ModuleInput> = described.collect();
+    let of_types = find_files_of_expected_names(loaded, program, &listed_files);
+    inputs.extend(of_types.into_iter().map(|(file, byte_count)| ModuleInput {
+        path: collector.path(file),
+        byte_count,
+        format: None,
+        imports: Vec::new(),
+        code_byte_count: 0,
+    }));
     let list = ModuleList {
-        inputs: listed_files
-            .iter()
-            .map(|&file| collector.describe(file))
-            .collect(),
+        inputs,
         entry_point: main.and_then(|file| collector.input_of_file[file.idx()]),
         exports: main.map_or_else(Vec::new, |file| collector.export_names(file)),
         inlined_strings: Vec::new(),
@@ -94,6 +104,80 @@ pub(super) fn collect_module_list(
         list,
         input_of_module,
     }
+}
+
+/// A parser makes objects with the members of the type that is written over what it returns, so their names are in the executable.
+fn collect_expected_names(program: &Program) -> FxHashSet<&[u8]> {
+    let expected = program.expected_results.iter();
+    let layouts: FxHashSet<LayoutId> = expected.flat_map(|it| it.layouts.iter().copied()).collect();
+    let fields = (layouts.iter()).flat_map(|layout| &program.layouts[layout.index()].fields);
+    let names = fields.filter_map(|field| program.property_keys.get(field.key?).text);
+    names
+        .filter(|&name| program.strings.builtin_name(name).is_none())
+        .map(|name| program.strings.get(name))
+        .collect()
+}
+
+fn find_names<'n>(names: &FxHashSet<&'n [u8]>, text: &[u8]) -> Vec<&'n [u8]> {
+    let is_of_word =
+        |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | 0x80..);
+    let words = text.split(|&byte| !is_of_word(byte));
+    let mut found: Vec<&[u8]> = words.filter_map(|word| names.get(word).copied()).collect();
+    let quoted = names.iter().copied();
+    let quoted = quoted.filter(|name| !name.iter().copied().all(is_of_word));
+    found.extend(quoted.filter(|name| strings::contains(text, name)));
+    found
+}
+
+/// The files that are read for their types alone and have names that are in the executable and in no listed file, with their sizes.
+fn find_files_of_expected_names(
+    loaded: &LoadedBuild<'_, '_>,
+    program: &Program,
+    listed: &[FileId],
+) -> Vec<(FileId, u64)> {
+    let application = loaded.project(ProjectId::Application);
+    let files = application.loaded.files();
+    let read = |file: FileId| match &files.hir(file).text[..] {
+        [] => {
+            let text = application.host.read(files.module(file).file_name());
+            text.unwrap_or_default()
+        }
+        text => Cow::Borrowed(text),
+    };
+    let mut names = collect_expected_names(program);
+    let of_bun = loaded.project(ProjectId::Runtime).loaded.files();
+    let of_bun_texts = of_bun.compiled_files().iter();
+    let of_bun_texts = of_bun_texts.map(|&file| Cow::Borrowed(&of_bun.hir(file).text[..]));
+    for text in of_bun_texts.chain(listed.iter().map(|&file| read(file))) {
+        if names.is_empty() {
+            return Vec::new();
+        }
+        for name in find_names(&names, &text) {
+            names.remove(name);
+        }
+    }
+
+    let listed: FxHashSet<FileId> = listed.iter().copied().collect();
+    let mut unexplained = names.clone();
+    let mut found = Vec::new();
+    for file in (0..files.modules.len() as u32).map(FileId) {
+        let module = files.module(file);
+        if module.is_lib || is_host_path(module.file_name()) || listed.contains(&file) {
+            continue;
+        }
+        let text = read(file);
+        let names_of_file = find_names(&names, &text);
+        for name in &names_of_file {
+            unexplained.remove(name);
+        }
+        found.push((file, text.len() as u64, !names_of_file.is_empty()));
+    }
+    // A type can put a name together out of pieces, so it may be out of any of them.
+    let is_any = !unexplained.is_empty();
+    let found = found
+        .into_iter()
+        .filter(|&(_, _, has_names)| has_names || is_any);
+    found.map(|(file, size, _)| (file, size)).collect()
 }
 
 impl ListedModules {
@@ -229,8 +313,8 @@ impl Collector<'_, '_> {
         }
         for request in self.graph.requests(file) {
             let kind = match request.kind {
-                ModuleRequestKind::Import => ModuleImportKind::ImportStatement,
-                ModuleRequestKind::Require => ModuleImportKind::RequireCall,
+                ModuleRequestKind::Import => ImportKind::Stmt,
+                ModuleRequestKind::Require => ImportKind::Require,
             };
             let Some(import) = self.import_of_file(kind, request.target, b"") else {
                 continue;
@@ -251,7 +335,7 @@ impl Collector<'_, '_> {
 
     fn import_of(
         &self,
-        kind: ModuleImportKind,
+        kind: ImportKind,
         module: ModuleRef,
         written: Atom,
     ) -> Option<ModuleImport> {
@@ -270,7 +354,7 @@ impl Collector<'_, '_> {
 
     fn import_of_file(
         &self,
-        kind: ModuleImportKind,
+        kind: ImportKind,
         module: ModuleRef,
         original: &[u8],
     ) -> Option<ModuleImport> {
@@ -285,7 +369,7 @@ impl Collector<'_, '_> {
         Some(ModuleImport {
             target: ImportTarget::Input(self.input_of_file[target.idx()]?),
             kind: match loader {
-                Loader::Html => ModuleImportKind::HtmlManifest,
+                Loader::Html => ImportKind::HtmlManifest,
                 _ => kind,
             },
             original: original.to_vec(),
@@ -299,7 +383,7 @@ impl Collector<'_, '_> {
     }
 }
 
-fn external_import(kind: ModuleImportKind, path: Vec<u8>, original: &[u8]) -> ModuleImport {
+fn external_import(kind: ImportKind, path: Vec<u8>, original: &[u8]) -> ModuleImport {
     ModuleImport {
         target: ImportTarget::External(path),
         kind,
@@ -308,22 +392,22 @@ fn external_import(kind: ModuleImportKind, path: Vec<u8>, original: &[u8]) -> Mo
     }
 }
 
-fn import_kind(site: ImportSiteKind) -> Option<ModuleImportKind> {
+fn import_kind(site: ImportSiteKind) -> Option<ImportKind> {
     Some(match site {
         ImportSiteKind::JsxRuntime
         | ImportSiteKind::JsxPackage
         | ImportSiteKind::Import(_)
         | ImportSiteKind::ExportFrom(_)
-        | ImportSiteKind::ExportStar(_) => ModuleImportKind::ImportStatement,
+        | ImportSiteKind::ExportStar(_) => ImportKind::Stmt,
         ImportSiteKind::ImportEquals(_)
         | ImportSiteKind::Require(_)
         | ImportSiteKind::ImportMetaRequire(_)
-        | ImportSiteKind::RequireByTestRunner(_) => ModuleImportKind::RequireCall,
+        | ImportSiteKind::RequireByTestRunner(_) => ImportKind::Require,
         ImportSiteKind::ImportCall(_) | ImportSiteKind::ImportByTestRunner(_) => {
-            ModuleImportKind::DynamicImport
+            ImportKind::Dynamic
         }
         ImportSiteKind::RequireResolve(_) | ImportSiteKind::ImportMetaResolve(_) => {
-            ModuleImportKind::RequireResolve
+            ImportKind::RequireResolve
         }
         ImportSiteKind::GetBuiltinModule(_) | ImportSiteKind::MockModule(_) => return None,
     })
@@ -369,6 +453,32 @@ mod tests {
     fn code_byte_counts(list: &ModuleList) -> Vec<u64> {
         let inputs = list.inputs.iter();
         inputs.map(|input| input.code_byte_count).collect()
+    }
+
+    #[test]
+    fn a_name_is_found_as_a_word_or_in_quotes() {
+        let names: FxHashSet<&[u8]> = [
+            &b"okapi"[..],
+            b"content-type",
+            b"\xC3\xA9t\xC3\xA9",
+            b"tapir",
+        ]
+        .into_iter()
+        .collect();
+        let find = |text: &str| {
+            let mut found = find_names(&names, text.as_bytes());
+            found.shared_sort_unstable();
+            found.dedup();
+            found
+        };
+        let nothing: [&[u8]; 0] = [];
+        assert_eq!(
+            find("interface Okapi { okapis: string; _tapir?: 1; $okapi: 2 }"),
+            nothing
+        );
+        assert_eq!(find("{ okapi: 1 } | { okapi?: 2 }"), [b"okapi"]);
+        assert_eq!(find("type Header = 'content-type';"), [b"content-type"]);
+        assert_eq!(find("\u{e9}t\u{e9}"), ["\u{e9}t\u{e9}".as_bytes()]);
     }
 
     #[test]

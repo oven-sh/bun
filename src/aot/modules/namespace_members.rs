@@ -848,10 +848,8 @@ impl FileBinder<'_, '_> {
         if !matches!(self.hir[pattern].kind, PatKind::Ident(_)) {
             return None;
         }
-        let holder = bound.declared_symbol(Decl::Var(pattern));
-        let is_holder = holder.is_some()
-            && bound.is_stable_binding(holder)
-            && bound.dynamic_lookup_scope(NodeData::Pat(pattern)).is_none()
+        let holder = bound.static_initialized_symbol(pattern)?;
+        let is_holder = bound.is_stable_binding(holder)
             && !self.is_exported(holder)
             && !bound.is_visible_to_eval(holder);
         is_holder.then_some(holder)
@@ -933,7 +931,7 @@ impl FileBinder<'_, '_> {
         }
     }
 
-    fn may_be_undefined(&self, reference: ExprId) -> bool {
+    pub(super) fn may_be_undefined(&self, reference: ExprId) -> bool {
         let reference = self.hir.skip_type_assertions(reference);
         matches!(self.hir[reference].kind, ExprKind::Ident(_))
             && match self.bound.binding(reference) {

@@ -123,12 +123,9 @@ function preprocessModule(id: string): string {
     macros,
     x => requireTransformer(x, id),
   );
-  // Guard rail: builtin-parser.ts's regex-position heuristic only recognises
-  // `/` as regex-start after `[(,=;:{]|return|=>`; a regex whose body has `)`
-  // or `}` in any other position silently truncates. Fail loudly here.
   if (processed.rest.trim() !== "") {
     throw new Error(
-      `sliceSourceCode truncated ${id} — likely a regex literal in a position builtin-parser.ts doesn't recognise. ` +
+      `sliceSourceCode truncated ${id} — likely a regex literal that builtin-parser.ts took for a division. ` +
         `Leftover starts: ${processed.rest.slice(0, 80)}`,
     );
   }

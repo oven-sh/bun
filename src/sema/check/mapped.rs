@@ -1650,7 +1650,21 @@ impl<'p, 's> Checker<'p, 's> {
             let value = self.reduced(value);
             if value.is_never() || self.is_union(value) {
                 let distributed_over = mapper;
+                let filter = match for_constraint {
+                    true => None,
+                    false => self.filter_by_conditional(file, node, check_declared, mapper),
+                };
                 let map_member = |c: &mut Self, part: TypeId| {
+                    if let Some((extends_ty, keeps_assignable)) = filter
+                        && !c.has_any_flag(part)
+                        && part != TypeId::WILDCARD
+                        && !c.could_contain_type_variables(part)
+                    {
+                        return match c.is_assignable(part, extends_ty) == keeps_assignable {
+                            true => part,
+                            false => TypeId::NEVER,
+                        };
+                    }
                     let one = c.prepend_type_mapping(check_declared, part, distributed_over);
                     if for_constraint {
                         // The type arguments of the union that is distributed over.
@@ -1690,6 +1704,60 @@ impl<'p, 's> Checker<'p, 's> {
             for_constraint,
             alias,
         )
+    }
+
+    /// FOR SPEED: if the conditional type at `node` is `T extends U ? T : never` or `T extends U ? never : T`, like `Extract` and
+    /// `Exclude`, returns `U` and whether it keeps what is assignable to `U`. `T` is `check_declared`. No mapper is made for
+    /// each member of a union then.
+    fn filter_by_conditional(
+        &mut self,
+        file: FileId,
+        node: TypeNodeId,
+        check_declared: TypeId,
+        mapper: MapperId,
+    ) -> Option<(TypeId, bool)> {
+        let hir = self.hir(file);
+        let TypeNodeKind::Cond {
+            check,
+            extends,
+            yes,
+            no,
+        } = hir[node].kind
+        else {
+            return None;
+        };
+        let plain_name = |node: TypeNodeId| match hir[node].kind {
+            TypeNodeKind::Ref { name, args } if name.len() == 1 && args.is_empty() => {
+                hir.texts(name).next()
+            }
+            _ => None,
+        };
+        let is_never =
+            |node: TypeNodeId| matches!(hir[node].kind, TypeNodeKind::Keyword(Keyword::Never));
+        let checked = plain_name(check)?;
+        let keeps_assignable = is_never(no);
+        let kept = match keeps_assignable {
+            true => yes,
+            false if is_never(yes) => no,
+            false => return None,
+        };
+        if plain_name(kept) != Some(checked) {
+            return None;
+        }
+        let extends_declared = self.type_from_node(file, extends);
+        // Neither depends on a member that `T` stands for.
+        let is_other_type_param = extends_declared != check_declared
+            && self.flags(extends_declared) & tf::TYPE_PARAMETER != 0;
+        if !is_other_type_param && self.could_contain_type_variables(extends_declared) {
+            return None;
+        }
+        let extends_ty = self.instantiate(extends_declared, mapper);
+        let is_plain = extends_ty != TypeId::UNKNOWN
+            && extends_ty != TypeId::WILDCARD
+            && extends_ty != TypeId::UNRESOLVED
+            && !self.has_any_flag(extends_ty)
+            && !self.could_contain_type_variables(extends_ty);
+        is_plain.then_some((extends_ty, keeps_assignable))
     }
 
     /// Returns the element count of the tuple type node at `node`, if it has no optional or rest elements.
@@ -2078,7 +2146,7 @@ impl<'p, 's> Checker<'p, 's> {
     // ───────────────────────────── mapped types ─────────────────────────────
 
     pub(super) fn mapped_decl(&self, file: FileId, node: TypeNodeId) -> &'p Mapped {
-        let hir = self.hir(file);
+        let hir = &self.trees_of_any_file(file).hir;
         let TypeNodeKind::Mapped(m) = hir[node].kind else {
             unreachable!("not a mapped type node")
         };

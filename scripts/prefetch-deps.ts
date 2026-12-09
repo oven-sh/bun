@@ -33,11 +33,13 @@ import {
   downloadWithRetry,
   extractTarGz,
   extractZip,
+  githubArchiveUrl,
   pinnedSha256,
   prebuiltIsCurrent,
   prefetchPathForUrl,
   sha256OfFile,
   stampPrebuilt,
+  unpackGithubArchive,
 } from "./build/download.ts";
 
 const dest = process.argv[2];
@@ -74,6 +76,8 @@ for (const asan of [false, true]) {
 interface Item {
   url: string;
   sha256?: string | undefined;
+  /** For the archive of a commit: what `unpackGithubArchive` checks. */
+  sha256OfFiles?: string;
   /** If set, also extract into `<extractedDir>/<name>/` and stamp it. */
   extract?: {
     name: string;
@@ -118,10 +122,10 @@ for (const partial of variants) {
     if (dep.enabled !== undefined && !dep.enabled(cfg)) continue;
     const src = dep.source(cfg);
     if (src.kind === "github-archive") {
-      add({ url: `https://github.com/${src.repo}/archive/${src.commit}.tar.gz` });
+      add({ url: githubArchiveUrl(src.repo, src.commit), sha256OfFiles: src.sha256 });
     } else if (src.kind === "prebuilt") {
       const destDir = src.destDir ?? resolve(cfg.vendorDir, dep.name);
-      const sha256 = src.sha256sums !== undefined ? pinnedSha256(src.sha256sums, src.url) : undefined;
+      const sha256 = src.sha256sums !== undefined ? pinnedSha256(src.sha256sums, src.url) : src.sha256;
       if (src.sha256sums !== undefined && sha256 === undefined) {
         unpinned.add(src.url);
         continue;
@@ -177,6 +181,12 @@ async function fetchOne(item: Item): Promise<void> {
       }
       throw err;
     }
+  }
+  if (item.sha256OfFiles !== undefined) {
+    const files = `${path}.files`;
+    await unpackGithubArchive(path, files, item.sha256OfFiles).finally(() =>
+      rm(files, { recursive: true, force: true }),
+    );
   }
   ok++;
 

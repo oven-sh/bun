@@ -350,7 +350,7 @@ fn sort<T, E: Entry>(list: &mut [T], mut number: impl FnMut(&T) -> u128) {
 
 /// Where the numbers say everything, nothing has to be moved.
 #[optimize(size)]
-#[inline]
+#[inline(never)]
 fn sort_numbers_alone<K: NumberKey>(list: &mut [K], from_number: fn(u128) -> K) {
     let len = list.len();
     if len < 2 {

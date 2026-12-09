@@ -4591,6 +4591,8 @@ impl<'p, 's> Types<'p, 's> {
 
     /// `pairs` need not be sorted. A parameter mapped to itself is preserved, because it records that
     /// the origin depends on it.
+    // FOR STACK: many of its callers recurse.
+    #[inline(never)]
     pub fn mapper(&self, mut pairs: Vec<(TypeId, TypeId)>) -> MapperId {
         if pairs.is_empty() {
             return MapperId::IDENTITY;

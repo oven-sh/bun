@@ -34,10 +34,12 @@ const allowed: Record<string, Record<string, string>> = {
 };
 
 // Nothing in here is in the executable.
-const isLeftOut = (file: string) =>
-  /^src\/(?:sort|bun_core_macros|format\/conformance|lint\/conformance|sema\/(?:baselines|standalone)|aot\/standalone)\//.test(
-    file,
-  ) || /\/(?:(?:tests|source_tests|benches)\/|(?:tests|testing|build)\.rs$)/.test(file);
+const leftOut =
+  /^src\/(?:sort|bun_core_macros|format\/conformance|lint\/conformance|sema\/(?:baselines|standalone)|aot\/standalone)\/|\/source_tests\//;
+
+/** Whether `file` belongs to the build script, the tests or the benchmarks of one of the crates in the folders `crates`. */
+const isBesideCrate = (file: string, crates: string[]) =>
+  crates.some(it => file.startsWith(it) && /^(?:build\.rs$|tests\/|benches\/)/.test(file.slice(it.length)));
 
 const testModule =
   /#\[cfg\((?:test\)|all\(test\b[^\]]*|any\(test, feature = "test_support"\)\))\]\s*(?:#\[path = "(\w+)\.rs"\]\s*)?(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;/g;
@@ -56,7 +58,8 @@ function* withoutTests(lines: string[]) {
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index];
     if (end !== undefined) {
-      if (line === end) end = undefined;
+      // What ends with `};` is a `use` or a `const`.
+      if (line === end || line === end + ";") end = undefined;
       continue;
     }
     const indent = /^(\s*)#\[cfg\((?:all\()?test\b/.exec(line)?.[1];
@@ -75,10 +78,15 @@ test("a sort is one of those that are compiled once", async () => {
   const unused = new Set(
     Object.entries(allowed).flatMap(([file, starts]) => Object.keys(starts).map(it => file + ": " + it)),
   );
+  const scan = async (glob: string) => {
+    const files = await Array.fromAsync(new Glob(glob).scan({ cwd: repoRoot }));
+    return files.map(it => it.replaceAll("\\", "/"));
+  };
+  const crates = (await scan("src/**/Cargo.toml")).map(it => it.slice(0, -"Cargo.toml".length));
   const texts = new Map<string, string>();
-  for await (const rel of new Glob("src/**/*.rs").scan({ cwd: repoRoot })) {
-    const file = rel.replaceAll("\\", "/");
-    if (!isLeftOut(file)) texts.set(file, readFileSync(path.join(repoRoot, file), "utf8"));
+  for (const file of await scan("src/**/*.rs")) {
+    if (leftOut.test(file) || isBesideCrate(file, crates)) continue;
+    texts.set(file, readFileSync(path.join(repoRoot, file), "utf8"));
   }
   // Guard against repoRoot resolving wrong, which would make the ban pass vacuously.
   expect(texts.size).toBeGreaterThan(2000);

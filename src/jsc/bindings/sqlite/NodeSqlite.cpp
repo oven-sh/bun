@@ -2388,7 +2388,8 @@ bool JSStatementSync::bindParams(JSGlobalObject* globalObject, ThrowScope& scope
     // parameter below `anonIdx` has a value: the positional ones in order, the named ones from the object.
     if (!m_mayHaveBindings)
         return true;
-    int first = skippedUnbound ? 1 : keysInOrder ? std::max(namedEnd, anonIdx) : anonIdx;
+    int first = skippedUnbound ? 1 : keysInOrder ? std::max(namedEnd, anonIdx)
+                                                 : anonIdx;
     for (int i = first; i <= paramCount; ++i) {
         if (keysInOrder ? i < namedEnd : boundByName.quickGet(static_cast<size_t>(i))) continue;
         if (i < anonIdx) {

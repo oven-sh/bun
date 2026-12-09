@@ -250,12 +250,30 @@ test.concurrent.each([1, 8])("instantiations that a comparison makes, in two fil
 
 // TypeScript has checked an imported file before the file that imports it, unless the file isn't checked at all. These are the answers of
 // `tsc --singleThreaded`.
-test.concurrent.each([1, 8])("levels that the declarations of another file say, %d threads", async threads => {
-  const levels = declared(inner => `: ${inner}`).map(line => `export ${line}\n`);
-  const main = ['import type { Box, I3, J3 } from "./levels";', ...assigned("Box<J3[][][]>", "Box<I3[][][]>")];
-  const files = { "levels.ts": levels.join(""), "main.ts": main.join("\n") + "\n" };
-  expect(await check(files, `--threads=${threads}`)).toEqual({ errors: ["main.ts(3,14) TS2322"], exitCode: 1 });
+const main = ['import type { Box, I3, J3 } from "./levels";', ...assigned("Box<J3[][][]>", "Box<I3[][][]>")];
+const inAnotherFile = (levels: string[]) => ({
+  "levels.ts": levels.map(line => `export ${line}\n`).join(""),
+  "main.ts": main.join("\n") + "\n",
+});
+const as = (to: (name: string, holds: string) => string) =>
+  declared(inner => `: ${inner}`).map(line =>
+    line.replace(/^type ([IJ]\d) = \{ b: (.*) \};$/, (_, name, holds) => to(name, holds)),
+  );
+test.concurrent.each(
+  [
+    ["type literals", declared(inner => `: ${inner}`)],
+    ["type literals with optional properties", declared(inner => `?: ${inner}`)],
+    ["interfaces", as((name, holds) => `interface ${name} { b: ${holds} }`)],
+    ["classes", as((name, holds) => `declare class ${name} { b: ${holds} }`)],
+    ["function types", as((name, holds) => `type ${name} = () => ${holds};`)],
+    ["methods", as((name, holds) => `interface ${name} { b(): ${holds} }`)],
+  ].flatMap(([name, levels]) => [1, 8].map(threads => [name, threads, levels] as [string, number, string[]])),
+)("levels that the declarations of another file say: %s, %d threads", async (_, threads, levels) => {
+  const told = await check(inAnotherFile(levels), `--threads=${threads}`);
+  expect(told).toEqual({ errors: ["main.ts(3,14) TS2322"], exitCode: 1 });
+});
 
+test.concurrent.each([1, 8])("levels that a file that isn't checked declares, %d threads", async threads => {
   const ambient = [
     "type Box<T> = { v: T };",
     "interface I0 { next: Box<number> }",

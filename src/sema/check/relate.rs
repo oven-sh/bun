@@ -5552,10 +5552,6 @@ impl<'p, 's> Checker<'p, 's> {
                 origin: Origin::TypeLiteral(file, _),
                 mapper,
             } => is_identity(mapper).then_some(file),
-            &TypeData::Anon {
-                origin: Origin::Function(symbol),
-                mapper,
-            } => is_identity(mapper).then_some(symbol.file),
             TypeData::Fns { decls, mapper } => decls
                 .first()
                 .filter(|_| is_identity(*mapper))
@@ -5579,8 +5575,8 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let mut obtained = std::mem::take(&mut self.types_obtained_earlier.0);
         let mut waiting: SmallVec<[TypeId; 16]> = SmallVec::new();
-        for (place, &of_reference) in self.types_obtained_in_visit.iter().enumerate().skip(noted) {
-            waiting.push(of_reference);
+        for (place, &got) in self.types_obtained_in_visit.iter().enumerate().skip(noted) {
+            waiting.push(got);
             while let Some(t) = waiting.pop() {
                 if obtained.contains_key(&t) {
                     continue;

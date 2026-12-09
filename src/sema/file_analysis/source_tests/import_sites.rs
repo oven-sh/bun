@@ -4390,7 +4390,7 @@ const KNOWN_LOAD_NAMES: &[(&str, &str, &[&str])] = &[
         &["./../a.json"],
     ),
     (
-        "a.cjs",
+        "a.js",
         "exports.run = function (text) { return eval(text); }; var path, root, json; function init() { path = require('path'); root = path.join(__dirname, '..'); json = require(path.join(root, 'a.json')); } init();",
         &["./../a.json"],
     ),
@@ -4398,6 +4398,11 @@ const KNOWN_LOAD_NAMES: &[(&str, &str, &[&str])] = &[
         "a.cjs",
         "'use strict'; exports.run = text => eval(text); var import_path = __toESM(require('path')); var root = import_path.default.join(__dirname, '..'); var json = require(import_path.default.join(root, 'a.json'));",
         &["./../a.json"],
+    ),
+    (
+        "a.js",
+        "exports.run = function (text) { return eval(text); }; const path = require('path'); const root = path.join(__dirname, '..'); const json = require(path.join(root, 'a.json')); require(__dirname + '/b.json');",
+        &["./../a.json", "./b.json"],
     ),
     (
         "a.cjs",

@@ -2,7 +2,7 @@ use super::call_sites::{expr_kind, is_free_common_js, is_free_name, is_process};
 use super::changed_files::{find_list_iterated_by_read, find_name_resolved_at_run_time};
 use super::made_requires::{
     find_imported_export, find_mentions_of, follow_settled_bindings, may_be_modified,
-    names_own_file, settled_symbol,
+    may_be_modified_outside_eval, names_own_file, settled_symbol,
 };
 use super::parameters::{
     ExportedNames, find_name_of, find_only_name_of, find_parameter_key_path, find_parameter_place,
@@ -2077,7 +2077,10 @@ impl Follower<'_, '_, '_> {
             Folder::OfCaller => return false,
         }
         if is_free_common_js(hir, bound, e, CommonJsVariable::Dirname) {
-            return !may_be_modified(hir, bound, CommonJsVariable::Dirname);
+            return match self.skips_reassigned_bindings {
+                true => !may_be_modified_outside_eval(hir, bound, CommonJsVariable::Dirname),
+                false => !may_be_modified(hir, bound, CommonJsVariable::Dirname),
+            };
         }
         if let Some(ExprKind::Call(call)) = expr_kind(hir, e) {
             let call = hir[call];

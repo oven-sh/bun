@@ -282,13 +282,21 @@ impl<'a, 'h, 'b, 'd> Text<'a, 'h, 'b, 'd> {
 }
 
 pub fn may_be_modified(hir: &File<'_>, bound: &Bound<'_>, variable: CommonJsVariable) -> bool {
+    may_be_modified_outside_eval(hir, bound, variable) || !bound.runtime.eval_scopes().is_empty()
+}
+
+/// Leaves out what a direct eval may do.
+pub(super) fn may_be_modified_outside_eval(
+    hir: &File<'_>,
+    bound: &Bound<'_>,
+    variable: CommonJsVariable,
+) -> bool {
     let mut redeclared = bound.runtime.redeclared_commonjs_variables().iter();
     let is_redeclared = redeclared.any(|it| it.1 == variable);
     let variable = Binding::CommonJs(variable);
     let mut stores = bound.runtime.unbound_name_stores().iter();
     is_redeclared
         || stores.any(|&(target, _)| bound.binding(target) == variable)
-        || !bound.runtime.eval_scopes().is_empty()
         || bound.file_uses_arguments() && has_mapped_arguments(hir, CodeUnit::File)
 }
 

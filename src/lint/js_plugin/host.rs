@@ -86,7 +86,9 @@ pub struct RunKey {
     /// Its length and hash.
     text: (usize, u64),
     settings: u32,
-    rules: Vec<u32>,
+    /// How many rules, and the hash of each one's number and options. A comment in the file that configures a rule
+    /// makes a new [`Configured`] every time the file is linted, so their ids don't compare.
+    rules: (usize, u64),
     wants_fixes: bool,
     physical_path_len: Option<usize>,
 }
@@ -100,10 +102,16 @@ impl RunKey {
         wants_fixes: bool,
         physical_path_len: Option<usize>,
     ) -> RunKey {
+        let (mut count, mut rules) = (0, bun_wyhash::Wyhash::init(0));
+        for configured in enabled {
+            count += 1;
+            rules.update(&(configured.json.len() as u64).to_le_bytes());
+            rules.update(&configured.json);
+        }
         RunKey {
             text: (text.len(), bun_wyhash::hash(text)),
             settings: settings.id,
-            rules: enabled.map(|it| it.id).collect(),
+            rules: (count, rules.final_()),
             wants_fixes,
             physical_path_len,
         }
@@ -128,8 +136,9 @@ pub struct Loading {
     pub need_config_file: Vec<Box<[u8]>>,
     /// How many texts were passed to ESLint's own `Linter`.
     pub linted_by_eslint: u64,
-    /// How many times a thread that has a realm parsed a text again, to run rules on it for a thread that has none.
-    pub parsed_again: u64,
+    /// How many times a thread without a realm handed a file's rules to a thread that has one, which parsed the
+    /// text again, and waited for it.
+    pub waited: u64,
     /// [`Engine::sizes`]
     pub sizes: (usize, usize),
 }
@@ -689,7 +698,7 @@ impl<'e> Host<'e> {
                 outcome = self.run_in(vm, file, &run_options)
             })?;
         } else if let Some(parse_again) = parse_again {
-            self.state.lock().loading.parsed_again += 1;
+            self.state.lock().loading.waited += 1;
             self.engine.with_vm(size, &mut |vm| {
                 parse_again(&mut |file| outcome = self.run_in(vm, file, &run_options));
             })?;

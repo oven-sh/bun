@@ -20,16 +20,18 @@
 
 use crate::lint::Context;
 use crate::results::{Counts, FileResult};
-use crate::run::{self, Environment, Realms};
+use crate::run::Environment;
 use bun_core::strings;
 use bun_lint::ast::File;
 use bun_lint::context::Severity;
 use bun_lint::glob::Picomatch;
 use bun_lint::js_plugin::HEAVY;
+use bun_lint::language::Parser;
 use bun_lint::linter::config::strings_of;
 use bun_lint::linter::globals::{InferredGlobal, InferredGlobals, ProgramGlobals};
+use bun_lint::linter::ConfiguredJsRule;
 use bun_lint::linter::{
-    Details, JsDone, JsRules, LintMessage, LintOptions, LintResult, MAX_AUTOFIX_PASSES,
+    Details, JsDone, JsRules, JsSlot, LintMessage, LintOptions, LintResult, MAX_AUTOFIX_PASSES,
     ResolvedConfig, RuleId, apply_fixes, breaks_syntax,
 };
 use bun_sema::json::Json;
@@ -64,7 +66,7 @@ fn check_and_lint(
     indices: &[usize],
     already_read: AlreadyRead,
     is_first_pass: bool,
-    js_done: &[OnceLock<JsDone>],
+    js_done: &[JsSlot],
 ) -> Vec<Option<Linted>> {
     // tsgolint picks each file's project itself. oxlint doesn't pass it `--tsconfig`.
     let (like_oxlint, others): (Vec<usize>, Vec<usize>) =
@@ -365,7 +367,7 @@ fn check_and_lint_in(
     already_read: AlreadyRead,
     project: Project<'_>,
     is_first_pass: bool,
-    js_done: &[OnceLock<JsDone>],
+    js_done: &[JsSlot],
 ) -> (Vec<Option<Linted>>, Vec<ProgramKind>) {
     // What an earlier pass of `--fix`, or another program, couldn't check is checked again.
     {
@@ -457,7 +459,7 @@ fn check_and_lint_in(
                 let parse_again = |then: &mut dyn for<'f> FnMut(&'f File<'f>)| {
                     context.parse_again(path, text, config, then);
                 };
-                let js_done = js_done.get(indices[at]).and_then(OnceLock::get);
+                let js_done = js_done.get(indices[at]);
                 let options = LintOptions {
                     js_rules: js_done.map_or(JsRules::Run, JsRules::Done),
                     parse_again: Some(&parse_again),
@@ -906,63 +908,75 @@ struct Fixing {
     tolerated_before: usize,
 }
 
-/// Runs the rules of JavaScript plugins on the `pending` files whose config has any, on the threads that have a realm.
-/// A file's text is the one in `already_read`, or else the one on disk, as the type checker reads it.
+/// Runs the rules of JavaScript plugins on the `pending` files, on the threads that have a realm. A file's text is the
+/// one in `already_read`, or else the one on disk, as the type checker reads it.
 ///
-/// Returns what the rules did on each of `files`. It's empty if none of them has such a rule.
+/// Returns what the rules did on each of `files`. It's empty if they run on none of them here. Then, and for each file
+/// whose slot stays empty, the thread that lints the file runs them.
 fn run_js_rules_first(
     context: &Context,
     files: &[Typed],
     states: &[Fixing],
     pending: &[usize],
     already_read: &AlreadyRead,
-    realms: &Realms,
-) -> Vec<OnceLock<JsDone>> {
-    let has_js_rules = |&index: &usize| {
-        let mut rules = files[index].config.js_rules.iter();
-        rules.any(|it| it.severity != Severity::Off)
-    };
-    let mut with_rules: Vec<usize> = pending.iter().copied().filter(has_js_rules).collect();
-    if with_rules.is_empty() {
-        return Vec::new();
-    }
+) -> Vec<JsSlot> {
+    let filter = context.lint_options().rule_filter;
     let size_of = |index: usize| match &states[index].current {
         Some(text) => text.len() as u64,
         None => files[index].size,
     };
-    bun_lint::utils::sort::sort_by_cached_key(&mut with_rules, |&index| {
+    let is_for_realm = |&index: &usize| {
+        let config = files[index].config;
+        let runs = |it: &ConfiguredJsRule| {
+            let id = RuleId::Js(Arc::clone(&it.configured.rule));
+            it.severity != Severity::Off && filter.is_none_or(|runs| runs(&id, it.severity))
+        };
+        // A file that's in no program is handed to that parser. A heavy file would keep the first realm busy while
+        // nothing else runs.
+        config.language.parser != Parser::Other
+            && size_of(index) < HEAVY as u64
+            && config.js_rules.iter().any(runs)
+    };
+    let mut for_realms: Vec<usize> = pending.iter().copied().filter(is_for_realm).collect();
+    if for_realms.is_empty() {
+        return Vec::new();
+    }
+    let started = std::time::Instant::now();
+    // Slowest first, so no thread starts a slow file when the others are nearly done.
+    bun_lint::utils::sort::sort_by_cached_key(&mut for_realms, |&index| {
         std::cmp::Reverse(size_of(index))
     });
-    let heavy = with_rules.partition_point(|&index| size_of(index) >= HEAVY as u64);
-    let done: Vec<OnceLock<JsDone>> = files.iter().map(|_| OnceLock::new()).collect();
-    let run = |index: usize| {
-        let file = &files[index];
-        let started = context.timing.now();
+    let done: Vec<JsSlot> = files.iter().map(|_| JsSlot::new(None)).collect();
+    let run = |at: usize| {
+        let (file, slot) = (&files[for_realms[at]], &done[for_realms[at]]);
+        let read = context.timing.now();
         let text = match already_read.get(&from_native(file.path)) {
             Some(text) => Cow::Borrowed(&text[..]),
             None => match crate::git::read(context.only, file.path) {
-                Ok(text) => Cow::Owned(as_read(file.path, text, true)),
-                // The type checker can't read it either, so it's linted without types.
+                // The type checker decodes it, and without types it's linted as it is.
+                Ok(text) if text.starts_with(&[0xFF, 0xFE]) || text.starts_with(&[0xFE, 0xFF]) => {
+                    return;
+                }
+                Ok(text) => Cow::Owned(text),
                 Err(_) => return,
             },
         };
-        context.timing.add(&context.timing.read, started);
-        context.run_js_rules(file.path, &text, file.config, &done[index]);
+        context.timing.add(&context.timing.read, read);
+        context.run_js_rules(file.path, &text, file.config, slot);
     };
-    let host = context.js_plugins;
-    let work = run::Files::new(host, realms, &with_rules, (0, heavy), size_of, true, &[], &run);
-    // If no realm could start, each file fails with the reason when it's linted.
-    let _ = host.work_off(&work, &mut || ());
+    (context.js_plugins).for_each(for_realms.len(), &|_| false, &run);
+    let elapsed = started.elapsed().as_nanos() as u64;
+    (context.timing.js_rules_first).fetch_add(elapsed, std::sync::atomic::Ordering::Relaxed);
     done
 }
 
 /// Lints `files` with types. `Err` for a file that has to be linted without them, with what the rules of JavaScript
-/// plugins did on it, if they ran.
+/// plugins did on it, if they ran. `js_rules_first`: see [`run_js_rules_first`].
 pub(crate) fn lint(
     context: &Context,
     environment: &Environment,
     files: &[Typed],
-    realms: &Realms,
+    js_rules_first: bool,
     on_circular_fixes: &dyn Fn(&[u8]),
 ) -> Vec<Result<FileResult, Option<JsDone>>> {
     let mut done: Vec<Option<FileResult>> = files.iter().map(|_| None).collect();
@@ -995,7 +1009,10 @@ pub(crate) fn lint(
             .zip(files)
             .filter_map(|(state, file)| Some((from_native(file.path), state.current.clone()?)));
         let changed: AlreadyRead = staged.clone().into_iter().chain(changed).collect();
-        let mut js_done = run_js_rules_first(context, files, &states, &pending, &changed, realms);
+        let mut js_done = match js_rules_first {
+            true => run_js_rules_first(context, files, &states, &pending, &changed),
+            false => Vec::new(),
+        };
         let linted = check_and_lint(
             context,
             environment,
@@ -1018,12 +1035,12 @@ pub(crate) fn lint(
                         current,
                         file.config,
                         state.previous.is_some(),
-                        js_done.get(index).and_then(OnceLock::get),
+                        js_done.get(index),
                     ),
                     Some(current.clone()),
                 ),
                 (None, None) => {
-                    let kept = js_done.get_mut(index).and_then(OnceLock::take);
+                    let kept = js_done.get_mut(index).and_then(|it| it.get_mut().take());
                     js_done_without_types.extend(kept.map(|it| (index, it)));
                     continue;
                 }

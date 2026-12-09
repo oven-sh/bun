@@ -91,7 +91,7 @@ pub(crate) use directives::Label;
 use instances::Instances;
 use message::Locator;
 use std::borrow::Cow;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 /// ESLint's `VerifyOptions`: the command line's linting options.
 #[derive(Copy, Clone)]
@@ -145,13 +145,16 @@ pub enum JsRules<'o> {
     #[default]
     Run,
     /// Only they run, and what they did is put here. The result is empty.
-    Keep(&'o OnceLock<JsDone>),
-    /// They ran before on the same text. What they did then is used if they'd run the same way now. Otherwise they
-    /// run again.
-    Done(&'o JsDone),
+    Keep(&'o JsSlot),
+    /// If they ran before on the same text, and would run the same way now, what they did then is taken from here.
+    /// Otherwise they run.
+    Done(&'o JsSlot),
 }
 
-/// See [`JsRules`].
+/// See [`JsRules`]. Empty if the rules didn't run, or once what they did is used.
+pub type JsSlot = bun_threading::Guarded<Option<JsDone>>;
+
+/// What the rules of JavaScript plugins did on a text.
 pub struct JsDone {
     key: js_plugin::RunKey,
     /// The rules that didn't run because they ask for types.
@@ -782,25 +785,29 @@ impl<S: RuleSet> Linter<S> {
             options.again,
         ) && !running_js.is_empty()
         {
-            let key = match options.js_rules {
-                JsRules::Run => None,
-                JsRules::Keep(_) | JsRules::Done(_) => Some(js_plugin::RunKey::new(
+            let key = || {
+                js_plugin::RunKey::new(
                     file.text(),
                     settings,
                     running_js.iter().map(|it| &**it.configured),
                     !options.disables_fixes,
                     options.physical_path_len,
-                )),
+                )
             };
-            let done = match options.js_rules {
-                JsRules::Done(done) if Some(&done.key) == key.as_ref() => Some(done),
-                _ => None,
+            let (key, done) = match options.js_rules {
+                JsRules::Run => (None, None),
+                JsRules::Keep(_) => (Some(key()), None),
+                JsRules::Done(slot) => {
+                    let mut slot = slot.lock();
+                    let is_same = slot.as_ref().is_some_and(|it| it.key == key());
+                    (None, slot.take().filter(|_| is_same))
+                }
             };
             let ignored_before = rules_to_ignore.len();
             // There's no telling what a rule that doesn't run would have reported.
             running_js.retain(|it| {
                 let rule = &it.configured.rule;
-                let has_asked = match done {
+                let has_asked = match &done {
                     Some(done) => (done.asked_for_types.iter()).any(|it| Arc::ptr_eq(it, rule)),
                     None => host.has_asked_for_types(rule),
                 };
@@ -809,9 +816,10 @@ impl<S: RuleSet> Linter<S> {
                 }
                 !has_asked
             });
-            let mut ran = done.and_then(|it| it.ran.clone());
+            let is_done = done.is_some();
+            let mut ran = done.and_then(|it| it.ran);
             // Runs once more for each rule that asks for types.
-            while done.is_none() && !running_js.is_empty() {
+            while !is_done && !running_js.is_empty() {
                 let enabled: Vec<&js_plugin::Configured> =
                     running_js.iter().map(|it| &**it.configured).collect();
                 let returned = host.run_block(
@@ -836,7 +844,7 @@ impl<S: RuleSet> Linter<S> {
             }
             if let (JsRules::Keep(kept), Some(key)) = (options.js_rules, key) {
                 let asked = rules_to_ignore.iter().skip(ignored_before);
-                let _ = kept.set(JsDone {
+                *kept.lock() = Some(JsDone {
                     key,
                     asked_for_types: asked
                         .filter_map(|it| match it {

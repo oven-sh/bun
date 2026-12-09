@@ -18,7 +18,7 @@ use bun_lint::js_plugin::{Host, ParseAgain, Route};
 use bun_lint::language::Parser;
 use bun_lint::languages::{Dialect, LineBreaks, Parsed};
 use bun_lint::linter::{
-    Again, JsDone, JsRules, LintMessage, LintOptions, LintResult, ResolvedConfig, RuleId,
+    Again, JsRules, JsSlot, LintMessage, LintOptions, LintResult, ResolvedConfig, RuleId,
     Suggestion, apply_fixes, is_parse_error, is_redeclaration, may_be_misread, redeclarations,
 };
 use bun_lint::rule::{Kind, Plugin};
@@ -28,7 +28,7 @@ use bun_sema::bind::{BindOptions, Recycled, bind_for_lint_in};
 use bun_sema::resolve::ScriptKind;
 use bun_sema::session::Session;
 use bun_threading::Guarded;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Instant;
 
 /// State shared by all files in a run.
@@ -332,7 +332,7 @@ impl Context<'_, '_> {
         text: &[u8],
         config: &ResolvedConfig,
         is_fixed: bool,
-        js_done: Option<&JsDone>,
+        js_done: Option<&JsSlot>,
     ) -> LintResult {
         let how = How {
             is_fixed,
@@ -349,7 +349,7 @@ impl Context<'_, '_> {
         path: &[u8],
         text: &[u8],
         config: &ResolvedConfig,
-        kept: &OnceLock<JsDone>,
+        kept: &JsSlot,
     ) {
         self.parse_again(path, text, config, &mut |file| {
             let parsed = self.timing.now();
@@ -878,7 +878,7 @@ impl Context<'_, '_> {
         &self,
         target: &Target,
         on_circular_fixes: &dyn Fn(&[u8]),
-        js_done: Option<&JsDone>,
+        js_done: Option<&JsSlot>,
     ) -> Result<Option<FileResult>, Fatal> {
         let Status::Matched(config) = &target.status else {
             // oxlint silently skips such a file.

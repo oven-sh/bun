@@ -50,7 +50,8 @@ const SKIP_FILES: &[&OSPathSlice] = &[
 
 const NEVER_CONFLICT: &[&[u8]] = &[b"README.md", b"gitignore", b".git/"];
 
-/// Runs one `bun-create` task like a package.json script. A non-zero exit ends the process.
+/// Runs one `bun-create` task like a package.json script. A non-zero exit ends the process,
+/// and so does a shell that cannot be spawned or waited for.
 fn exec_task(
     ctx: Command::Context<'_>,
     task: &[u8],

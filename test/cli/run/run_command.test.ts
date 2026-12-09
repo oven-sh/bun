@@ -1,7 +1,7 @@
 import { spawnSync } from "bun";
 import { dlopen } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { bunEnv, bunExe, bunRun, isLinux, isWindows, tempDir } from "harness";
 import { delimiter, dirname, join } from "path";
 
@@ -64,6 +64,71 @@ describe("bun", () => {
     expect(stderr.toString()).toMatch(/Script not found/);
     expect(exitCode).toBe(1);
   });
+});
+
+// POSIX only: the trigger is `posix_spawn` of the system shell failing with E2BIG.
+describe.concurrent.skipIf(isWindows)("a script whose shell cannot be spawned", () => {
+  // A command line past ARG_MAX.
+  const big = "echo " + Buffer.alloc(3_000_000, "a").toString();
+
+  async function run(cmd: string[], scripts: Record<string, string>, env: Record<string, string | undefined> = bunEnv) {
+    using dir = tempDir("spawn-fail-script", {
+      "package.json": JSON.stringify({ name: "spawn-fail", version: "1.0.0", scripts }),
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...cmd],
+      cwd: String(dir),
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return {
+      stdout,
+      stderr,
+      failed: stderr.match(/^error: Failed to run script \w+:\n\w+/gm) ?? [],
+      tarballs: readdirSync(String(dir)).filter(name => name.endsWith(".tgz")),
+      exitCode,
+    };
+  }
+
+  describe.each([
+    ["the script itself", { go: big }, "go", ""],
+    ["its pre-script, so the script does not run", { prego: big, go: "echo MAIN_RAN" }, "prego", ""],
+    ["its post-script", { go: "echo MAIN_RAN", postgo: big }, "postgo", "MAIN_RAN\n"],
+  ])("exits 1 when it is %s", (_, scripts, failing, stdout) => {
+    test("and prints the error", async () => {
+      const { stderr, tarballs, ...result } = await run(["run", "--shell=system", "go"], scripts);
+      expect(result).toEqual({ stdout, failed: [`error: Failed to run script ${failing}:\nE2BIG`], exitCode: 1 });
+    });
+
+    test("and prints nothing with --silent", async () => {
+      const { failed, tarballs, ...result } = await run(["run", "--silent", "--shell=system", "go"], scripts);
+      expect(result).toEqual({ stdout, stderr: "", exitCode: 1 });
+    });
+  });
+
+  test("bun pm pack stops at a prepack script that cannot be spawned", async () => {
+    const { stdout, stderr, ...result } = await run(["pm", "pack"], { prepack: big });
+    expect(result).toEqual({ failed: ["error: Failed to run script prepack:\nE2BIG"], tarballs: [], exitCode: 1 });
+  });
+
+  // `bun run` adds `node_modules/.bin` directories to a `PATH` that is one byte under the limit
+  // for one environment string, 32 pages. With larger pages that string is over the limit for the
+  // whole environment, and the test cannot start `bun run`.
+  test.skipIf(!isLinux || !/KernelPageSize:\s+4 kB/.test(readFileSync("/proc/self/smaps", "latin1")))(
+    "exits 1 when its PATH no longer fits in one environment string",
+    async () => {
+      const PATH = `${bunEnv.PATH}:/`;
+      const env = { ...bunEnv, PATH: PATH + Buffer.alloc(32 * 4096 - 1 - "PATH=".length - PATH.length, "a") };
+      const { stderr, tarballs, ...result } = await run(
+        ["run", "--shell=system", "go"],
+        { prego: "echo PRE_RAN", go: "echo MAIN_RAN" },
+        env,
+      );
+      expect(result).toEqual({ stdout: "", failed: ["error: Failed to run script prego:\nE2BIG"], exitCode: 1 });
+    },
+  );
 });
 
 // A working directory can be PATH_MAX - 1 bytes long. A file in it whose own path no longer fits a path buffer

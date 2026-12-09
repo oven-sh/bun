@@ -28,6 +28,8 @@ const {
   asyncContext,
 } = require("internal/process/next_tick_queue");
 let statusMessageLastChecked = "";
+// The tick that write() queued last.
+let lastFlushTick: import("internal/process/tick_ring").Tick | undefined;
 const kFlowing = 1 << 24;
 const kHasPaused = 1 << 25;
 const kPaused = 1 << 26;
@@ -5279,6 +5281,18 @@ function queueRestOfExchange(
   }
 }
 
+// The tick of write() and the tick of end() in one.
+const finishWrittenExchange = function emitResponseFinished(exchange: Exchange): void {
+  try {
+    flushWriteAccountingNT(exchange.response);
+  } catch (error) {
+    const { queueTickInFront } = require("internal/process/tick_ring");
+    queueTickInFront(finishExchange, 1, exchange, undefined);
+    throw error;
+  }
+  return finishExchange(exchange);
+};
+
 const finishExchangeAmongOthers = function emitResponseFinished(
   exchange: Exchange,
   res: $Node.ServerResponse,
@@ -5742,7 +5756,18 @@ ServerResponse.prototype.end = function (
     }
     // The word as it is now: nothing of the program's runs from here to the stores.
     exchange.flags |= ExchangeFlags.ended_clean;
-    enqueueTick1(finishExchange, exchange);
+    const flushTick = lastFlushTick;
+    if (
+      flushTick !== undefined &&
+      flushTick.next === ring.write &&
+      flushTick.first === this &&
+      flushTick.callback === flushWriteAccountingNT &&
+      flushTick.frame === $getInternalField(asyncContext, 0)
+    ) {
+      // Nothing has been queued since write(), so its tick finishes the response too.
+      flushTick.callback = finishWrittenExchange;
+      flushTick.first = exchange;
+    } else enqueueTick1(finishExchange, exchange);
     return this;
   }
 
@@ -5959,6 +5984,7 @@ function scheduleWriteAccountingFlush(res: $Node.ServerResponse) {
   if (exchange !== undefined) exchange.flags |= ExchangeFlags.counts_bytes;
   if (res[kAccountingFlushScheduled]) return;
   res[kAccountingFlushScheduled] = true;
+  lastFlushTick = ring.write;
   queueTick1(flushWriteAccountingNT, res);
 }
 

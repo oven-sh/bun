@@ -4,6 +4,7 @@ mod helpers;
 pub mod memory;
 
 pub use helpers::{InParallel, has_helpers, lend_helpers, prefault, with_helpers};
+pub(crate) use memory::out_of_bounds;
 pub use memory::{AppendVec, LocalVec, SmallLocalVec};
 
 use crate::table::Alloc;
@@ -12,7 +13,6 @@ use memory::{Fixed, FreeWhenUnread, Growing, Newest, Series, free_with_all};
 use smallvec::{SmallVec, smallvec};
 use std::alloc::{Allocator, Global};
 use std::hash::Hasher;
-use std::hint::cold_path;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -156,15 +156,20 @@ impl<T> std::ops::Deref for List<'_, T> {
     fn deref(&self) -> &[T] {
         match self {
             List::Permanent(borrowed) => borrowed,
-            List::Own(own) => {
-                cold_path();
-                own
-            }
-            List::Shared(shared) => {
-                cold_path();
-                shared
-            }
             List::One(one) => std::slice::from_ref(one),
+            List::Own(_) | List::Shared(_) => self.heap_items(),
+        }
+    }
+}
+
+impl<T> List<'_, T> {
+    #[cold]
+    #[inline(never)]
+    fn heap_items(&self) -> &[T] {
+        match self {
+            List::Own(own) => own,
+            List::Shared(shared) => shared,
+            List::Permanent(_) | List::One(_) => &[],
         }
     }
 }

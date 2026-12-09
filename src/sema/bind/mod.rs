@@ -31,7 +31,7 @@ use crate::atom::{Atom, known};
 use crate::fold::{DefineRoot, PathInPlace};
 use crate::hir::*;
 use crate::session::{Arena, ArenaHashMap, ArenaVec, transfer_arena};
-use crate::util::{FxBuild, FxHashMap, SharedSort};
+use crate::util::{FxBuild, FxHashMap, SharedSort, out_of_bounds};
 use smallvec::SmallVec;
 use std::hint::cold_path;
 use std::ops::ControlFlow;
@@ -1914,7 +1914,7 @@ impl<S: Storage> BoundIn<S> {
     pub fn symbol(&self, id: SymbolId) -> Symbol<'_> {
         match self.symbols.get(id.idx()) {
             Some(symbol) => symbol,
-            None => crate::hir::out_of_bounds(),
+            None => out_of_bounds(),
         }
     }
 
@@ -1922,7 +1922,7 @@ impl<S: Storage> BoundIn<S> {
     pub fn symbol_flags(&self, id: SymbolId) -> SymFlags {
         match self.symbols.flags(id.idx()) {
             Some(flags) => flags,
-            None => crate::hir::out_of_bounds(),
+            None => out_of_bounds(),
         }
     }
 

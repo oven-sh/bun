@@ -6,7 +6,7 @@ use crate::local::is_local_number;
 use crate::session::Session;
 use crate::types::{OwnStore, Sharing};
 use crate::util::memory::Cells;
-use crate::util::{AppendVec, GrowingSlots, SHARDS, spread_hash};
+use crate::util::{AppendVec, GrowingSlots, SHARDS, out_of_bounds, spread_hash};
 use smallvec::SmallVec;
 use std::alloc::Global;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -145,7 +145,7 @@ impl std::ops::Deref for Text {
         match self {
             Text::Short { len, bytes } => match bytes.get(..usize::from(*len)) {
                 Some(text) => text,
-                None => crate::hir::out_of_bounds(),
+                None => out_of_bounds(),
             },
             Text::Long(text) => text,
         }

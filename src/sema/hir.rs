@@ -7,7 +7,7 @@
 use crate::atom::Atom;
 pub use crate::node::{Kind, Node, NodeBases, NodeData, Part, RangeSet, ToNode};
 use crate::session::{Arena, ArenaBox, ArenaHashMap, ArenaVec, Session};
-use crate::util::{FxHashMap, FxHashSet, SharedSort};
+use crate::util::{FxHashMap, FxHashSet, SharedSort, out_of_bounds};
 use bun_alloc::BlockChunk;
 use bun_sort::SortByNumber;
 use std::borrow::Cow;
@@ -3220,13 +3220,6 @@ pub type File<'s> = FileIn<InArena<'s>>;
 /// The HIR of a file that is being parsed.
 pub type FileBuilder = FileIn<Growable>;
 
-/// The trees are indexed in thousands of places, and the panic of a slice takes 20 bytes in each.
-#[cold]
-#[inline(never)]
-pub(crate) fn out_of_bounds() -> ! {
-    panic!("index out of bounds in the type checker")
-}
-
 macro_rules! arenas {
     ($($field:ident: $node:ident => $id:ident $(, $add:ident, $add_all:ident)?;)*) => {
         impl FileBuilder {
@@ -3721,7 +3714,10 @@ impl<S: Storage> FileIn<S> {
     #[inline]
     pub fn id_at<T: From<u32>>(&self, list: IdList<T>, i: usize) -> T {
         debug_assert!(i < list.len());
-        T::from(self.ids[list.start as usize + i])
+        match self.ids[..].get(list.start as usize + i) {
+            Some(&id) => T::from(id),
+            None => out_of_bounds(),
+        }
     }
 }
 

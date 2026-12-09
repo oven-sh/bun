@@ -52,7 +52,7 @@ use crate::session::{
 };
 use crate::table::{Bases, ByNode, ByNodeIndirect, Frozen, RawWord};
 use crate::util::SharedSort;
-use crate::util::{FxBuild, FxHashMap, FxHashSet, List, ShardedMap, is_listed};
+use crate::util::{FxBuild, FxHashMap, FxHashSet, List, ShardedMap, is_listed, out_of_bounds};
 use crate::verify::{ConfigLocation, Problem};
 use bstr::ByteSlice;
 use bun_core::file_steps::{self, FileStep};
@@ -9617,10 +9617,7 @@ impl<'s> Files<'s> {
 
     #[inline]
     pub fn module(&self, file: FileId) -> &Module<'s> {
-        match self.modules[..].get(file.idx()) {
-            Some(module) => module,
-            None => crate::hir::out_of_bounds(),
-        }
+        self.module_cell(file)
     }
 
     /// `SkipTypeChecking`
@@ -9671,9 +9668,17 @@ impl<'s> Files<'s> {
         )
     }
 
+    #[inline(always)]
+    fn module_cell(&self, file: FileId) -> &ModuleCell<'s> {
+        match self.modules[..].get(file.idx()) {
+            Some(cell) => cell,
+            None => out_of_bounds(),
+        }
+    }
+
     #[inline]
     fn trees(&self, file: FileId) -> &ModuleTrees<'s> {
-        self.modules[file.idx()].trees()
+        self.module_cell(file).trees()
     }
 
     #[inline]
@@ -9688,7 +9693,7 @@ impl<'s> Files<'s> {
 
     #[inline(always)]
     pub fn symbol(&self, sym: Sym) -> Symbol<'_> {
-        self.modules[sym.file.idx()].trees().bound.symbol(sym.id)
+        self.module_cell(sym.file).trees().bound.symbol(sym.id)
     }
 
     #[inline]

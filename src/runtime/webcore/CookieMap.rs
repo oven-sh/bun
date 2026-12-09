@@ -1,8 +1,7 @@
-use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use bun_jsc::{JSGlobalObject, JsResult};
-use bun_uws::ResponseKind;
+use bun_uws::{AnyResponse, ErasedResponse, ResponseKind};
 
 bun_opaque::opaque_handle! {
     /// Opaque FFI handle.
@@ -12,12 +11,11 @@ bun_opaque::opaque_handle! {
 unsafe extern "C" {
     // Reference params discharge the non-null/aligned preconditions; `JSGlobalObject`
     // wraps `UnsafeCell` so `&JSGlobalObject` permits C++ interior mutation.
-    // `uws_http_response` is an opaque pass-through validated by the caller.
-    safe fn CookieMap__write(
+    safe fn CookieMap__write<'r>(
         cookie_map: &CookieMap,
         global_this: &JSGlobalObject,
-        kind: ResponseKind,
-        uws_http_response: *mut c_void,
+        kind: ResponseKind<'r>,
+        uws_http_response: ErasedResponse<'r>,
     );
 
     fn CookieMap__deref(cookie_map: *mut CookieMap);
@@ -26,15 +24,10 @@ unsafe extern "C" {
 }
 
 impl CookieMap {
-    pub(crate) fn write(
-        &self,
-        global_this: &JSGlobalObject,
-        kind: ResponseKind,
-        uws_http_response: *mut c_void,
-    ) -> JsResult<()> {
+    pub(crate) fn write(&self, global_this: &JSGlobalObject, res: AnyResponse) -> JsResult<()> {
         // @src() is supplied via `#[track_caller]` on `from_js_host_call_generic`.
         bun_jsc::from_js_host_call_generic(global_this, || {
-            CookieMap__write(self, global_this, kind, uws_http_response)
+            res.with_erased(|kind, res| CookieMap__write(self, global_this, kind, res))
         })
     }
 }

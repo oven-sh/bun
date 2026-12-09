@@ -21,7 +21,7 @@ mod retire;
 
 pub use self::code_file::byte_range_of_node;
 pub use self::code_graph::*;
-pub use self::code_imports::may_name_type_at_run_time;
+pub use self::code_imports::{may_name_type_at_run_time, writes_out_options_without_type};
 pub use self::code_load::CompileInputs;
 pub use self::earlier_outputs::{BuildFiles, package_around, written_by_build};
 pub use self::retire::{ModuleCell, ReadingTask, ReadingWithoutKeeping};
@@ -72,6 +72,7 @@ use std::sync::{Arc, OnceLock};
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct FileId(pub u32);
+bun_sort::id_key! { FileId, |it| it.0, |number| FileId(number); }
 
 impl FileId {
     #[inline]
@@ -86,6 +87,7 @@ pub struct Sym {
     pub file: FileId,
     pub id: SymbolId,
 }
+bun_sort::number_key! { Sym: (FileId, SymbolId), |it| (it.file, it.id); }
 
 /// A symbol synthesized for an alias of a file, which no file declares (`SymbolFlagsTransient`):
 /// the one `cloneTypeAsModuleType` creates for `import * as ns`, or `combineValueAndTypeSymbols`
@@ -8583,7 +8585,9 @@ impl<'s> Files<'s> {
         self.order_code_files(&mut seen, &mut libs, &mut others);
         if self.options.orders_files_as_listed {
             let path_of = |file: FileId| self.modules[file.idx()].file_name();
-            others.shared_sort_by(|&left, &right| compare_as_listed(path_of(left), path_of(right)));
+            others.shared_sort_by_as_go(|&left, &right| {
+                compare_as_listed(path_of(left), path_of(right))
+            });
         }
         libs.shared_sort_by_cached_key(|&file| self.default_lib_file_priority(file));
         libs.extend(others);
@@ -9937,7 +9941,7 @@ impl<'s> Files<'s> {
                     .any(|part| is_project_file(part.file) && is_variable(part)),
             });
         }
-        names.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        names.shared_sort_by(|a, b| a.name.cmp(&b.name));
         Some(names)
     }
 

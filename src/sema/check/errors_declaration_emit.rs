@@ -32,6 +32,7 @@ use crate::resolve::{
 use crate::util::SharedSort;
 use bstr::ByteSlice;
 use bun_core::strings;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -1926,7 +1927,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if !candidates.is_empty() {
             // The first of the shortest chains.
-            candidates.shared_sort_by(|a, b| self.compare_symbol_chains(a, b));
+            candidates.shared_sort_by_as_go(|a, b| self.compare_symbol_chains(a, b));
             return candidates.swap_remove(0);
         }
         if table == Table::Globals {
@@ -2017,7 +2018,7 @@ impl<'p, 's> Checker<'p, 's> {
                     candidates.push(alias);
                 }
             }
-            candidates.shared_sort_by(|&a, &b| self.compare_symbols_of_chain(a, b));
+            candidates.shared_sort_by_as_go(|&a, &b| self.compare_symbols_of_chain(a, b));
             if let Some(&first) = candidates.first() {
                 return Some(first);
             }
@@ -2247,7 +2248,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             positions.push(position);
         }
-        positions.sort_unstable();
+        positions.sort_numbers();
         positions.dedup();
         let mut modules: Vec<Sym> = (positions.iter())
             .map(|&position| files.file_symbol(files.order[position as usize]))
@@ -2381,7 +2382,7 @@ impl<'p, 's> Checker<'p, 's> {
                     break;
                 }
             }
-            matches.shared_sort_by(|&a, &b| self.compare_symbols_of_chain(a, b));
+            matches.shared_sort_by_as_go(|&a, &b| self.compare_symbols_of_chain(a, b));
         }
         let matches = Rc::new(matches);
         self.emit_resolver_links
@@ -6678,7 +6679,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         // `comparePathsByRedirect`. In tsgo, names that differ only in case are in no particular order.
         let is_case_sensitive = self.files().is_case_sensitive;
-        paths.shared_sort_by(|a, b| {
+        paths.shared_sort_by_as_go(|a, b| {
             distance(&a.0)
                 .cmp(&distance(&b.0))
                 .then(b.1.cmp(&a.1))
@@ -7164,7 +7165,7 @@ impl<'p, 's> Checker<'p, 's> {
             };
             named.push((parent, name));
         }
-        named.shared_sort_by(|a, b| self.sort_by_best_name(a, b));
+        named.shared_sort_by_as_go(|a, b| self.sort_by_best_name(a, b));
         named.into_iter().map(|parent| parent.0).collect()
     }
 

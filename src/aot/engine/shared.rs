@@ -1,3 +1,5 @@
+use bun_core::ffi::FfiSlice;
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct ExecutableIdentity(pub [u8; 16]);
 
@@ -46,21 +48,8 @@ pub fn has_compiler() -> bool {
 
 /// The strings that the compiled images in `file`, a finished executable, store.
 pub fn read_stored_strings(file: &[u8], form: StoredStringsForm) -> StoredStrings {
-    unsafe extern "C" fn take(
-        stored: *mut core::ffi::c_void,
-        strings: *const u8,
-        strings_size: usize,
-        report: *const u8,
-        report_size: usize,
-    ) {
-        let copy = |bytes: *const u8, size: usize| match size {
-            0 => Vec::new(),
-            // SAFETY: the engine hands `size` bytes that live until this function returns.
-            _ => unsafe { core::slice::from_raw_parts(bytes, size) }.to_vec(),
-        };
-        // SAFETY: the pointer that `read_stored_strings` passed, which nothing else uses meanwhile.
-        let stored = unsafe { &mut *stored.cast::<StoredStrings>() };
-        (stored.strings, stored.report) = (copy(strings, strings_size), copy(report, report_size));
+    extern "C" fn take(stored: &mut StoredStrings, strings: FfiSlice<'_>, report: FfiSlice<'_>) {
+        (stored.strings, stored.report) = (strings.as_slice().to_vec(), report.as_slice().to_vec());
     }
     let mut stored = StoredStrings {
         verdict: 2,
@@ -69,13 +58,7 @@ pub fn read_stored_strings(file: &[u8], form: StoredStringsForm) -> StoredString
     };
     // SAFETY: the engine reads `file.len()` bytes and calls `take` once, with `stored`, before it returns.
     stored.verdict = unsafe {
-        Bun__AOT__readStoredStrings(
-            file.as_ptr(),
-            file.len(),
-            form as u8,
-            (&raw mut stored).cast(),
-            take,
-        )
+        Bun__AOT__readStoredStrings(file.as_ptr(), file.len(), form as u8, &mut stored, take)
     };
     stored
 }
@@ -172,12 +155,13 @@ unsafe extern "C" {
     safe fn Bun__AOT__imageAlignment() -> usize;
     fn Bun__AOT__relocateImage(image: *mut u8, size: usize, address: u64);
     safe fn Bun__AOT__hasCompiler() -> bool;
+    #[expect(improper_ctypes, reason = "C++ only passes `stored` back to `take`")]
     fn Bun__AOT__readStoredStrings(
         file: *const u8,
         size: usize,
         form: u8,
-        stored: *mut core::ffi::c_void,
-        take: unsafe extern "C" fn(*mut core::ffi::c_void, *const u8, usize, *const u8, usize),
+        stored: &mut StoredStrings,
+        take: extern "C" fn(&mut StoredStrings, FfiSlice<'_>, FfiSlice<'_>),
     ) -> u32;
     fn Bun__AOT__describeDifferenceOfRuntime(
         description: *const u8,

@@ -9,7 +9,7 @@ use bun_io::FileType;
 use bun_ptr::RefPtr;
 use bun_resolver::fs::StatHash;
 use bun_sys::{self, Fd, File};
-use bun_uws::{AnyRequest, AnyResponse};
+use bun_uws::{AnyRequest, AnyResponse, StoredResponse};
 
 use crate::server::file_response_stream::{StartOptions as FileResponseStreamOptions, StreamOwner};
 use crate::server::file_route::{status_for_preconditions, write_alt_svc, write_content_range};
@@ -220,7 +220,8 @@ impl DirectoryRoute {
         let server = route.server.get().unwrap();
         FileResponseStream::start(FileResponseStreamOptions {
             fd: file.into(),
-            resp,
+            // SAFETY: `resp` is open, as this route runs no script. The stream is responsible for ending it.
+            resp: unsafe { StoredResponse::new(resp) },
             vm: bun_ptr::BackRef::new(server.vm()),
             file_type: FileType::File,
             pollable: false,

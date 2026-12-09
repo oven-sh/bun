@@ -22,6 +22,7 @@ use bun_core::{
     strings,
 };
 use bun_js_printer::{self as js_printer, PrintResult};
+use bun_sort::SharedSort;
 use bun_sourcemap as SourceMap;
 
 use crate::IndexInt;
@@ -193,7 +194,7 @@ fn cjs_export_names_annotation(
         let dynamic = it.names.iter().filter(|_| ast.exports_kind.is_dynamic());
         names.extend(dynamic.chain(&it.const_enums).map(|name| &**name));
     }
-    names.sort_unstable();
+    names.shared_sort_unstable();
     names.dedup();
     // Node adds these two itself. A scanned `module.exports` aborts Node 23.0 to 23.9.
     names.retain(|name| *name != b"default" && *name != b"module.exports");

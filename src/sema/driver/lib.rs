@@ -2289,6 +2289,15 @@ pub fn check_provided_then<R>(
     provided: host::Provided,
     then: impl FnOnce(Report) -> R,
 ) -> R {
+    let (mut then, mut result) = (Some(then), None);
+    check_provided(request, provided, &mut |report| {
+        result = then.take().map(|then| then(report));
+    });
+    result.expect("`check_provided` calls `then`")
+}
+
+/// `check_provided_then`. Calls `then` once.
+fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn FnMut(Report)) {
     // It's somebody else's if `bun lint` or `bun fmt` already created a pool.
     let pool = PoolOfChecks::get();
     let threads = match request.threads {
@@ -2338,7 +2347,7 @@ pub fn check_provided_then<R>(
     // Work outside a parallel region runs on this thread.
     let lent = disk.caches.lend();
     let report = check_request(&disk, request);
-    let then = |mut report: Report| {
+    let mut then = |mut report: Report| {
         report.is_case_sensitive = disk.is_case_sensitive();
         report.is_quiet = tristate(request.compiler_options, b"quiet") == Some(true);
         report.not_installed =
@@ -2347,7 +2356,7 @@ pub fn check_provided_then<R>(
     };
     if disk.ends_the_process {
         let mut sessions = std::mem::take(&mut *disk.to_drop_before_the_process_ends.lock());
-        let (mut then, mut result) = (Some((then, report)), None);
+        let mut report = Some(report);
         // The system unmaps a small program faster than threads wake up to free it.
         let size: usize = sessions.iter().map(Session::allocated_bytes).sum();
         if size < 64 << 20 && !bun_core::feature_flags::HELP_CATCH_MEMORY_ISSUES {
@@ -2356,17 +2365,17 @@ pub fn check_provided_then<R>(
         Session::drop_before_the_process_ends(sessions, |count, work| {
             let threads = disk.threads().min(16);
             for_each_parallel_while(&disk.caches, threads, count, 1, work, &mut || {
-                result = then.take().map(|(then, report)| then(report));
+                report.take().into_iter().for_each(&mut then);
             });
         });
-        let result = result.expect("`parallel_while` calls `meanwhile`");
+        assert!(report.is_none(), "`parallel_while` calls `meanwhile`");
         if !bun_core::feature_flags::HELP_CATCH_MEMORY_ISSUES {
             let _not_dropped = std::mem::ManuallyDrop::new(lent);
             let _not_dropped = std::mem::ManuallyDrop::new(disk);
         }
-        return result;
+        return;
     }
-    let result = then(report);
+    then(report);
     drop(lent);
     disk.caches.idle.lock().clear();
     // The process continues, so the free pages are returned to the system.
@@ -2377,7 +2386,6 @@ pub fn check_provided_then<R>(
         }
     }
     bun_core::Global::mimalloc_cleanup(true);
-    result
 }
 
 /// The dependencies of a `package.json` that an error mentions and that aren't in any `node_modules`.
@@ -4598,11 +4606,13 @@ fn sort_and_deduplicate_with(
             }
         }
     }
-    by_file.shared_sort_by(|a, b| typescript_path(&a.0[0].path).cmp(typescript_path(&b.0[0].path)));
+    by_file.shared_sort_by_as_go(|a, b| {
+        typescript_path(&a.0[0].path).cmp(typescript_path(&b.0[0].path))
+    });
     diagnostics.reserve_exact(by_file.iter().map(|it| it.0.len()).sum());
     for (mut file_diagnostics, is_in_order) in by_file {
         if !is_in_order {
-            file_diagnostics.shared_sort_by(compare_diagnostics);
+            file_diagnostics.shared_sort_by_as_go(compare_diagnostics);
         }
         diagnostics.append(&mut file_diagnostics);
     }
@@ -4613,7 +4623,7 @@ fn sort_and_deduplicate_with(
             first.class = first.class.stricter(next.class);
             first.subject = first.subject.or(next.subject);
             first.related.append(&mut next.related);
-            first.related.shared_sort_by(compare_diagnostics);
+            first.related.shared_sort_by_as_go(compare_diagnostics);
             first
                 .related
                 .dedup_by(|next, first| equal_diagnostics(first, next));
@@ -5603,7 +5613,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         if let Some(progress) = request.progress {
             progress.errors.fetch_add(rendered.len(), Ordering::Relaxed);
         }
-        rendered.shared_sort_by(compare_diagnostics);
+        rendered.shared_sort_by_as_go(compare_diagnostics);
         found.lock().push(rendered);
     };
     // The kind of check that `Request::after_file` follows.

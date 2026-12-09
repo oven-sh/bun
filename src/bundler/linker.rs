@@ -31,7 +31,7 @@ const RUNTIME_SOURCE_PATH: &[u8] = b"bun:wrap";
 // fallback under a `LazyLock` instead — same lifetime semantics
 // (process-static, never freed), just not BSS-backed. Swap to the macro once
 // the crate-level feature flag lands.
-type ImportPathsListPtr = bun_alloc::BSSStringListPtr<{ 512 * 2 }, { 128 + 1 }>;
+type ImportPathsListPtr = &'static bun_alloc::BSSStringList<{ 512 * 2 }, { 128 + 1 }>;
 
 static RELATIVE_PATHS_LIST: std::sync::LazyLock<ImportPathsListPtr> =
     std::sync::LazyLock::new(bun_alloc::BSSStringList::init);

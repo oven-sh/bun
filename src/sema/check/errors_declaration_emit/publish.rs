@@ -495,7 +495,7 @@ impl<'p, 's> Checker<'p, 's> {
         let top_level = parsed.ids(parsed.body);
         let declared: Vec<_> = (top_level.flat_map(|it| names_declared_by(parsed, it))).collect();
         let mut used: Vec<Atom> = names_used_in(parsed, text, 0..u32::MAX).collect();
-        used.sort_unstable_by_key(|&it| atoms.bytes(it));
+        used.shared_sort_unstable_by_key(|&it| atoms.bytes(it));
         used.dedup();
         let mut named = Vec::new();
         for used in used {

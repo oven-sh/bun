@@ -4325,7 +4325,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 None => ((1, (false, 0, 0), name), prop),
             });
         }
-        keyed.shared_sort_by(|a, b| a.0.cmp(&b.0));
+        keyed.shared_sort_by_as_go(|a, b| a.0.cmp(&b.0));
         keyed.into_iter().map(|entry| entry.1).collect()
     }
 

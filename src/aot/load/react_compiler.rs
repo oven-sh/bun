@@ -19,7 +19,7 @@ use bun_sema::hir::{self, ExprKind, FileBuilder, FnBody, FnId};
 use bun_sema::resolve::{EarlyTransformRequest, JsxSettings, TreeChange};
 use bun_sema::session::Arena;
 use bun_sema_driver::host::to_native;
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 
 pub(crate) use self::module_items::POSITION;
 use self::names_bound_again::find_name_bound_elsewhere;

@@ -10,6 +10,7 @@ use bun_sema::hir::{
 use bun_sema::program::{FileId, Sym};
 use bun_sema::resolve::{Dialect, is_relative, join, parent_directory, remove_file_extension};
 use bun_sema::session::Session;
+use bun_sort::SortByNumber;
 
 /// What a module specifier or a `/// <reference path>` of a declaration file names.
 #[derive(Debug, PartialEq, Eq)]
@@ -348,7 +349,7 @@ fn resolve_imports_in(
             ..Import::added(pos.saturating_sub(1) as usize, true, target)
         });
     }
-    list.sort_unstable_by_key(|import| import.start);
+    list.sort_by_number(|import| import.start);
     list
 }
 

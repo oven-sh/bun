@@ -27,6 +27,7 @@ use crate::hir::{
 use bun_ast::expr::Data as ExprData;
 use bun_ast::stmt::Data as StmtData;
 use bun_ast::{self as ast, Expr, G, Loc, Ref, Stmt, StmtOrExpr, b};
+use bun_sort::SortByNumber;
 
 use super::find_context_identifiers::find_context_identifiers;
 use super::hir_builder::{
@@ -452,7 +453,7 @@ pub(super) fn gather_captured_context<'h>(
     // Sort captured entries by source position so context declarations appear
     // in source order, matching the TS compiler's position-ordered traversal.
     let mut sorted: Vec<_> = captured.into_iter().collect();
-    sorted.sort_unstable_by_key(|(ref_, (pos, _))| (*pos, ref_.inner_index()));
+    sorted.sort_by_number(|(ref_, (pos, _))| (*pos, ref_.inner_index()));
 
     Ok(sorted
         .into_iter()

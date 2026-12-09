@@ -3673,7 +3673,8 @@ describe.each([false, true])("error() without a Response (development: %p)", dev
   });
 });
 
-if (process.platform === "linux")
+// Root can bind a port below 1024.
+if (process.platform === "linux" && process.getuid!() !== 0)
   it("should use correct error when using a root range port(#7187)", () => {
     expect(() => {
       using server = Bun.serve({

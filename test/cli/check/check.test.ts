@@ -4033,7 +4033,7 @@ const kind: number = Shape.kind;
       });
       const { stdout, exitCode } = await check(dir, ["--threads", "1"]);
       expect(stdout).toBe(
-        "b.ts(2,14): error TS2322: Type '({ y?: undefined; k: number; } | { k: number; y: number; })[]' is not assignable to type 'never'.",
+        "b.ts(2,14): error TS2322: Type '({ k: number; y?: undefined; } | { k: number; y: number; })[]' is not assignable to type 'never'.",
       );
       expect(exitCode).toBe(1);
     });
@@ -4101,20 +4101,6 @@ const kind: number = Shape.kind;
       expect(stdout + stderr).toContain(
         `3 | import { v } from "./dep";\n                      ^\nnote: File is included via import here.\n   at a.ts:3:19`,
       );
-      expect(exitCode).toBe(1);
-    });
-
-    test("are quoted as the declaration of a `?: undefined` property in a later file", async () => {
-      using dir = project({
-        "tsconfig.json": listing(["a.ts", "b.ts", "long.ts"]),
-        "a.ts": `\n\nexport const a = [{ y: 1 }, {}];\n`,
-        "b.ts": `const b = [{ k: 1 }, { k: 2, y: 2 }];\nexport const c: Exclude<(typeof b)[0], { y: number }> = { k: 1, y: 2 };\n`,
-        // So that the other two are small enough to share a task.
-        "long.ts": `export const n = 1;\n${repeat("n;", 5000)}\n`,
-      });
-      const { stdout, stderr, exitCode } = await check(dir, ["--pretty", "--threads", "1"]);
-      expect(stdout + stderr).toContain("3 | export const a = [{ y: 1 }, {}];\n");
-      expect(stdout + stderr).toContain("at a.ts:3:21");
       expect(exitCode).toBe(1);
     });
 

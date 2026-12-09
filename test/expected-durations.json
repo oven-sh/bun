@@ -51828,6 +51828,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/arrays-that-a-loop-searches-and-fills.test.ts": {
+    "default": 600,
+    "asan": 3000
+  },
   "cli/check/awaited-imports-of-commonjs-packages.test.ts": {
     "default": 1500,
     "asan": 6000
@@ -53112,6 +53116,18 @@
     "default": 1300,
     "asan": 5500
   },
+  "cli/check/object-assign-with-empty-types.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
+  "cli/check/object-literals-as-defaults-in-patterns.test.ts": {
+    "default": 600,
+    "asan": 3000
+  },
+  "cli/check/overloads-in-loops.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/parameters-in-cycles-of-compared-signatures.test.ts": {
     "default": 1500,
     "asan": 6000
@@ -53214,6 +53230,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/services-that-share-a-context.test.ts": {
+    "default": 1000,
+    "asan": 4000
+  },
   "cli/check/short-cuts-count-what-they-pass.test.ts": {
     "default": 3300,
     "asan": 230,
@@ -53251,6 +53271,10 @@
     "windows": 150,
     "windows-aarch64": 190
   },
+  "cli/check/this-of-calls-in-parentheses.test.ts": {
+    "default": 1500,
+    "asan": 6000
+  },
   "cli/check/type-predicates-in-cycles.test.ts": {
     "default": 500,
     "asan": 2000
@@ -53287,6 +53311,10 @@
     "musl": 90,
     "windows": 130,
     "windows-aarch64": 160
+  },
+  "cli/check/undeclared-names-in-messages.test.ts": {
+    "default": 1500,
+    "asan": 6000
   },
   "cli/check/unfinished-type-arguments.test.ts": {
     "default": 800,

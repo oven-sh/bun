@@ -67,7 +67,7 @@ fn relate_to_open_brace(diagnostics: &mut [Diagnostic], open: u32) {
     }
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// True if the file is parsed the way acorn or Babel parse it. They report as syntax errors
     /// what TypeScript's parser leaves to the checker.
     #[inline]

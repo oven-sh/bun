@@ -11,7 +11,7 @@ use bun_sema::atom::Atom;
 use bun_sema::check::aot::TypeIdentity;
 use bun_sema::erasure::PackedTypeRanges;
 use bun_sema::program::FileId;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::CheckerTypeId;
 use super::convert::FamilyFacts;
@@ -20,8 +20,8 @@ use super::tables::{SharedTables, TableLengths, TaskState, UnitTables};
 use crate::builtins::id::BuiltinId;
 use crate::ir::generated::{
     Data, DeclaredRecord, EvalScope, ExpectedResult, Field, Function, FunctionRole,
-    FunctionVisibility, Layout, LayoutFlags, ModuleInstance, ModuleLink, RuntimeFunctionEntry,
-    SourcePositions, SourceRange, Variable,
+    FunctionVisibility, Layout, LayoutFlags, ModuleInstance, ModuleLink, ModuleReferenceKind,
+    RuntimeFunctionEntry, SourcePositions, SourceRange, Variable,
 };
 use crate::ir::{
     DataId, EvalScopeId, ExpectedResultId, FunctionId, FunctionKey, Id, LayoutId, LayoutKey,
@@ -40,6 +40,8 @@ pub struct ModuleFragment {
     /// In the order of their starts.
     pub appended_texts: Vec<AppendedText>,
     pub throws_at_load: bool,
+    /// The code names a variable of each, and the `import()` that would load it is never reached.
+    pub files_named_without_load: Vec<FileId>,
 }
 
 /// An evaluated string, which the loader has put behind the text of a file.
@@ -575,6 +577,30 @@ impl FragmentBuilder {
             words[word] |= bit;
             self.read_keys.push(key);
         }
+    }
+
+    /// `owners`: `ModuleGraph::owners_behind_import_calls`. A body has no blocks that are never reached, but the functions that they make are lowered.
+    pub(crate) fn find_files_named_without_load(&self, owners: &[(FileId, FileId)]) -> Vec<FileId> {
+        if owners.is_empty() {
+            return Vec::new();
+        }
+        let (mut loaded, mut named) = (FxHashSet::default(), FxHashSet::default());
+        for (_, function) in &self.functions {
+            function.body.for_each_reference(&mut |it| match it {
+                Reference::Module(module, ModuleReferenceKind::Target) => {
+                    loaded.insert(self.module_keys.key_of(module));
+                }
+                Reference::Variable(variable) => {
+                    let owner = self.variable_keys.key_of(variable).home_file();
+                    named.extend(owner.filter(|&owner| owner != self.file));
+                }
+                _ => {}
+            });
+        }
+        let unloaded = owners.iter().filter(|(imported, owner)| {
+            !loaded.contains(&ModuleRef::File(*imported)) && named.remove(owner)
+        });
+        unloaded.map(|&(_, owner)| owner).collect()
     }
 
     fn note_what_is_built(&mut self, reference: Reference) {

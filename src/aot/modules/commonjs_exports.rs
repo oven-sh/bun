@@ -33,15 +33,15 @@ use crate::load::SourceKind;
 use crate::load::sources::parsed_source;
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{
-    AssignmentTarget, Binding, BindingInitializer, BindingKind, Bound, CodeUnit, CommonJsVariable,
-    Decl, FnOwner, FunctionFlags, Parent, PatParent, ScopeKind, SymbolId,
+    AssignmentTarget, Binding, BindingInitializer, BindingKind, BindingStability, Bound, CodeUnit,
+    CommonJsVariable, Decl, FnOwner, FunctionFlags, Parent, PatParent, ScopeKind, SymbolId,
 };
 use bun_sema::components::strongly_connected_components;
 use bun_sema::file_analysis::FileAnalysis;
 use bun_sema::fold::{Constant, Decisions, FoldedValue};
 use bun_sema::hir::{
     self, BinOp, CallId, Chain, ExportSpecId, ExprId, ExprKind, Flags, FnBody, FnId, FnKind,
-    MemberKey, NodeData, PatKind, PropKey, PropKind, StmtId, StmtKind, UnOp,
+    MemberKey, PatKind, PropKey, PropKind, StmtId, StmtKind, UnOp,
 };
 use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::module_format::ThisPositions;
@@ -773,12 +773,12 @@ fn find_holder_declared_with(text: &Text<'_, '_>, value: ExprId) -> Option<Symbo
     let pattern = hir[declaration].pat;
     if !matches!(hir[pattern].kind, PatKind::Ident(_))
         || hir[declaration].flags.contains(Flags::EXPORT)
-        || bound.dynamic_lookup_scope(NodeData::Pat(pattern)).is_some()
     {
         return None;
     }
-    let holder = bound.declared_symbol(Decl::Var(pattern)).some()?;
-    (!bound.is_visible_to_eval(holder)).then_some(holder)
+    let holder = bound.static_initialized_symbol(pattern)?;
+    let is_mapped = bound.binding_stability(holder) == BindingStability::MappedArgument;
+    (!is_mapped && !bound.is_visible_to_eval(holder)).then_some(holder)
 }
 
 fn find_call_of_helper_with_argument(

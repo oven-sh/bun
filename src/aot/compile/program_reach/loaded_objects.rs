@@ -3,11 +3,12 @@ use core::cell::OnceCell;
 
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{
-    Binding, BindingKind, BindingStability, Decl, FnOwner, FunctionFlags, Parent, SymbolId,
+    Binding, BindingInitializer, BindingKind, BindingStability, CodeUnit, Decl, FnOwner,
+    FunctionFlags, Parent, PatParent, SymbolId, has_mapped_arguments,
 };
 use bun_sema::fold::{Constant, FoldedValue};
 use bun_sema::hir::{
-    BinOp, CallId, ExprId, ExprKind, Flags, FnId, FnKind, MemberKey, NodeData, PatId, PatKind,
+    BinOp, CallId, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, MemberKey, PatId, PatKind,
     PropKey, PropKind, StmtId, StmtKind, UnOp, VarKind,
 };
 use smallvec::{SmallVec, smallvec};
@@ -18,6 +19,8 @@ use crate::ir::generated::ImportPhase;
 use crate::modules::{
     ExportBinding, ImportBinding, ModuleRef, calls_promise_all, find_method_of_promise,
 };
+
+const MOST_STEPS_TO_PROMISE: usize = 16;
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) enum Holds {
@@ -197,6 +200,20 @@ impl FileScan<'_, '_> {
             || (self.input.graph.commonjs()).is_exported_binding(self.file, symbol)
     }
 
+    /// The code that TypeScript writes for an export of a namespace or a parameter property reads the variable.
+    fn is_read_by_typescript(&self, symbol: SymbolId) -> bool {
+        let (hir, bound) = (self.hir, self.bound);
+        let mut declarations = bound.symbol(symbol).decls.iter();
+        bound.exported_value(symbol) != symbol
+            || declarations.any(|&declaration| match declaration {
+                Decl::Param(name) => matches!(
+                    bound.pat_parent[name.idx()],
+                    PatParent::Param(it) if hir[it].flags.contains(Flags::PARAMETER_PROPERTY)
+                ),
+                _ => false,
+            })
+    }
+
     fn is_followed_variable(&self, symbol: SymbolId) -> bool {
         let bound = self.bound;
         let is_variable = matches!(
@@ -224,6 +241,7 @@ impl FileScan<'_, '_> {
             && !copied_parameters.any(|it| it.parameter == symbol)
             && !bound.is_visible_to_eval(symbol)
             && !self.is_read_elsewhere(symbol)
+            && !self.is_read_by_typescript(symbol)
     }
 
     fn find_function_around(&self, mut statement: StmtId) -> Option<FnId> {
@@ -548,13 +566,7 @@ impl Search<'_, '_, '_> {
         match hir[pattern].kind {
             PatKind::Missing => Some(()),
             PatKind::Ident(_) => {
-                let is_static = bound.dynamic_lookup_scope(NodeData::Pat(pattern)).is_none();
-                match bound.initialized_binding(pattern) {
-                    Binding::Symbol(variable) if is_static => {
-                        self.follow_into_variable(variable, holds)
-                    }
-                    _ => None,
-                }
+                self.follow_into_variable(bound.static_initialized_symbol(pattern)?, holds)
             }
             PatKind::Object(properties) if holds == Holds::Object => {
                 let graph = self.scan.input.graph;
@@ -589,10 +601,77 @@ impl Search<'_, '_, '_> {
         Some(())
     }
 
+    fn find_initializer_of_stable(&self, name: ExprId) -> Option<BindingInitializer> {
+        let (hir, bound) = (self.scan.hir, self.scan.bound);
+        match bound.static_binding(name)? {
+            Binding::Symbol(symbol) if bound.is_stable_binding(symbol) => {
+                Some(bound.binding_initializer(hir, symbol))
+            }
+            _ => None,
+        }
+    }
+
+    fn find_called_function(&self, callee: ExprId) -> Option<FnId> {
+        let hir = self.scan.hir;
+        let function = match hir[callee].kind {
+            ExprKind::Fn(function) => function,
+            ExprKind::Ident(_) => self.find_initializer_of_stable(callee)?.function(hir)?,
+            _ => return None,
+        };
+        (!hir[function].flags.contains(Flags::GENERATOR)).then_some(function)
+    }
+
+    fn find_only_result(&self, function: FnId) -> Option<ExprId> {
+        let hir = self.scan.hir;
+        match hir[function].body {
+            FnBody::Expr(result) => Some(result),
+            FnBody::Block(statements) => match hir[hir.ids(statements).next()?].kind {
+                StmtKind::Return(result) => result.some(),
+                _ => None,
+            },
+            FnBody::None => None,
+        }
+    }
+
+    /// `None` if `value` may be an object that is no promise.
+    fn prove_promise(&self, mut value: ExprId) -> Option<()> {
+        let (hir, files) = (self.scan.hir, self.scan.input.files);
+        for _ in 0..MOST_STEPS_TO_PROMISE {
+            value = hir.skip_type_assertions(value);
+            value = match hir[value].kind {
+                ExprKind::ImportCall { .. } => return Some(()),
+                ExprKind::Ident(_) => match self.find_initializer_of_stable(value)? {
+                    BindingInitializer::Expression(initializer) => initializer,
+                    _ => return None,
+                },
+                ExprKind::Call(call) => {
+                    let callee = hir.skip_type_assertions(hir[call].callee);
+                    if calls_promise_all(files, self.scan.file, callee) {
+                        return Some(());
+                    }
+                    if let Some((promise, MemberKey::Name(name))) = hir.member_key(callee) {
+                        find_method_of_promise(&files.atoms, name)?;
+                        promise
+                    } else {
+                        let function = self.find_called_function(callee)?;
+                        if hir[function].flags.contains(Flags::ASYNC) {
+                            return Some(());
+                        }
+                        self.find_only_result(function)?
+                    }
+                }
+                _ => return None,
+            };
+        }
+        None
+    }
+
     fn follow_out_of(&mut self, function: FnId, holds: Holds) -> Option<()> {
         let (hir, bound) = (self.scan.hir, self.scan.bound);
         let callbacks = &self.callbacks_of_then;
         if let Some(&(_, call)) = callbacks.iter().find(|it| it.0 == function) {
+            // The `then` of another object sees what its callback returns.
+            self.prove_promise(call)?;
             self.resolve_promise_with(holds);
             self.pending.push((call, Holds::Promise));
             return Some(());
@@ -613,7 +692,13 @@ impl Search<'_, '_, '_> {
             false => holds,
         };
         let name = match bound.fns[function.idx()].owner {
-            FnOwner::Stmt(_) => bound.declared_symbol(Decl::Fn(function)).some()?,
+            FnOwner::Stmt(_) => {
+                let has_callee = has_mapped_arguments(hir, CodeUnit::Function(function));
+                if has_callee && bound.finds_itself(hir, function) {
+                    return None;
+                }
+                bound.declared_symbol(Decl::Fn(function)).some()?
+            }
             FnOwner::Expr(written) => {
                 if bound.finds_itself(hir, function) {
                     return None;
@@ -626,8 +711,8 @@ impl Search<'_, '_, '_> {
                     return None;
                 };
                 let pattern = hir[declaration].pat;
-                match (hir[pattern].kind, bound.initialized_binding(pattern)) {
-                    (PatKind::Ident(_), Binding::Symbol(name)) => name,
+                match hir[pattern].kind {
+                    PatKind::Ident(_) => bound.static_initialized_symbol(pattern)?,
                     _ => return None,
                 }
             }

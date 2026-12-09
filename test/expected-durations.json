@@ -16,6 +16,26 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/transpiler-parity-5.test.ts": {
+    "default": 17000,
+    "asan": 68000
+  },
+  "aot/transpiler-parity-6.test.ts": {
+    "default": 26000,
+    "asan": 104000
+  },
+  "aot/transpiler-parity-7.test.ts": {
+    "default": 22000,
+    "asan": 88000
+  },
+  "aot/transpiler-parity-8.test.ts": {
+    "default": 23000,
+    "asan": 92000
+  },
+  "aot/transpiler-parity-9.test.ts": {
+    "default": 20000,
+    "asan": 80000
+  },
   "aot/a-long-chain-of-generic-functions-builds-in-seconds.test.ts": {
     "default": 3000,
     "asan": 12000

@@ -1118,6 +1118,11 @@ impl ModuleGraph {
         &self.row(file).members_of_import_calls
     }
 
+    /// A file that an `import()` of `file` loads, and the file that declares a variable which is read off the result.
+    pub fn owners_behind_import_calls(&self, file: FileId) -> &[(FileId, FileId)] {
+        (self.find_row(file)).map_or(&[], |row| &row.owners_behind_import_calls)
+    }
+
     /// The module of `const { name } = await import("./module")`, where each name is a variable of the module.
     pub fn module_of_pattern(&self, file: FileId, pattern: PatId) -> Option<ModuleRef> {
         find(&self.row(file).patterns_of_import_calls, pattern)

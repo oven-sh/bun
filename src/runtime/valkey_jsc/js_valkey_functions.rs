@@ -1350,6 +1350,19 @@ impl JSValkeyClient {
         self.unsubscribe_listeners(this, global, &PUNSUBSCRIBE, values)
     }
 
+    /// The promise of a command that `send()` would reject without sending it. Such a call stores no listener and
+    /// removes none. The dial comes first, as in `send()`, so a fresh client with the offline queue off is
+    /// rejected the way `get()` is: connecting, not never connected.
+    fn rejected_outright(
+        self: &RefPtr<Self>,
+        this: JsWrapper<'_, Self>,
+        global: &JSGlobalObject,
+    ) -> Option<JSValue> {
+        self.ensure_dialing(this.into());
+        let error = self.rejection(global)?;
+        Some(JSPromise::rejected_promise(global, error).to_js())
+    }
+
     #[inline(never)]
     fn punsubscribe_each(
         self: &RefPtr<Self>,
@@ -1368,6 +1381,9 @@ impl JSValkeyClient {
                 ));
             };
             patterns.push(pattern);
+        }
+        if let Some(rejected) = self.rejected_outright(this, global) {
+            return Ok(rejected);
         }
         let object = Object::from(this);
         if object.callback_map(from.listens).is_some() {
@@ -1407,12 +1423,9 @@ impl JSValkeyClient {
         // outright, must not keep the listeners: a listener with no
         // subscription behind it pins the event loop and the client, and
         // cannot be removed with unsubscribe(). The dial comes after the
-        // argument checks, as for every other command, and before the state
-        // check, as in `send()`, so a fresh client with the offline queue off
-        // is rejected the way get() is: connecting, not never connected.
-        self.ensure_dialing(this.into());
-        if let Some(error) = self.rejection(global) {
-            return Ok(JSPromise::rejected_promise(global, error).to_js());
+        // argument checks, as for every other command.
+        if let Some(rejected) = self.rejected_outright(this, global) {
+            return Ok(rejected);
         }
 
         // What we do here is add our receive handler. Notice that this doesn't really do anything until the
@@ -1441,6 +1454,9 @@ impl JSValkeyClient {
 
         // The first argument can be a name or an array of names
         let Some(&name_or_many) = args_view.first() else {
+            if let Some(rejected) = self.rejected_outright(this, global) {
+                return Ok(rejected);
+            }
             // If no arguments, unsubscribe from all of them
             object.clear_all_receive_handlers(global, from.listens)?;
             return Ok(self.send(this, global, wire, &[] as &[JSArgument], Reply::Value));
@@ -1488,6 +1504,12 @@ impl JSValkeyClient {
             // In this case, we only want to send the unsubscribe command to redis if there are no more listeners for this
             // name.
             if remaining_listeners == 0 {
+                if let Some(rejected) = self.rejected_outright(this, global) {
+                    // The call changes nothing: the listener goes back.
+                    let key = from.key(global, name_or_many, &redis_names[0])?;
+                    self.upsert_receive_handler(object, global, from.listens, key, listener_cb)?;
+                    return Ok(rejected);
+                }
                 return Ok(self.send(this, global, wire, &redis_names, Reply::Value));
             }
 
@@ -1506,6 +1528,9 @@ impl JSValkeyClient {
             ));
         }
         let redis_names = from.names(global, name_or_many)?;
+        if let Some(rejected) = self.rejected_outright(this, global) {
+            return Ok(rejected);
+        }
         from.for_each_key(global, name_or_many, &redis_names, |key| {
             object.clear_receive_handlers(global, from.listens, key)
         })?;

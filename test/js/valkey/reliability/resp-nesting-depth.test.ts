@@ -682,22 +682,21 @@ describe("Valkey: RESP push frame routing", () => {
       });
     });
 
-    test("punsubscribe() and psubscribe() after a reconnect deliver to the listener again", async () => {
-      // One list of replies for each connection, after `+OK` for its HELLO.
-      const replies = [
-        [ack("psubscribe", "p*", 1)],
-        [
-          Buffer.from(`>3\r\n${bulk("punsubscribe")}$-1\r\n:0\r\n`),
-          Buffer.concat([ack("psubscribe", "p*", 1), pmessage("p*", "pq", "again")]),
-        ],
-      ];
-      const sockets: net.Socket[] = [];
+    // `replies` has one list for each connection, for the commands after HELLO. The server ends a connection at `null`.
+    async function withReconnectingClient(
+      replies: (Buffer | null)[][],
+      options: Bun.RedisOptions,
+      body: (client: Bun.RedisClient, reconnected: Promise<void>) => Promise<void>,
+    ) {
+      let connections = 0;
       const server = net.createServer(socket => {
-        const mine = replies[sockets.push(socket) - 1];
+        const mine = replies[connections++];
         let commandsSeen = 0;
         socket.on("data", data => {
           for (let i = countRespCommands(data); i > 0; i--) {
-            socket.write(commandsSeen++ === 0 ? "+OK\r\n" : mine[commandsSeen - 2]);
+            const reply = commandsSeen++ === 0 ? "+OK\r\n" : mine[commandsSeen - 2];
+            if (reply === null) return socket.destroy();
+            socket.write(reply);
           }
         });
         socket.on("error", () => {});
@@ -705,8 +704,27 @@ describe("Valkey: RESP push frame routing", () => {
       const { promise: listening, resolve: onListening } = Promise.withResolvers<void>();
       server.listen(0, "127.0.0.1", onListening);
       await listening;
-      const client = new Bun.RedisClient(`redis://127.0.0.1:${(server.address() as net.AddressInfo).port}`);
+      const client = new Bun.RedisClient(`redis://127.0.0.1:${(server.address() as net.AddressInfo).port}`, options);
       try {
+        await client.connect();
+        const reconnected = Promise.withResolvers<void>();
+        client.onconnect = () => reconnected.resolve();
+        await body(client, reconnected.promise);
+      } finally {
+        client.close();
+        server.close();
+      }
+    }
+
+    test("punsubscribe() and psubscribe() after a reconnect deliver to the listener again", async () => {
+      const replies = [
+        [ack("psubscribe", "p*", 1), null],
+        [
+          Buffer.from(`>3\r\n${bulk("punsubscribe")}$-1\r\n:0\r\n`),
+          Buffer.concat([ack("psubscribe", "p*", 1), pmessage("p*", "pq", "again")]),
+        ],
+      ];
+      await withReconnectingClient(replies, {}, async (client, reconnected) => {
         const messages: string[] = [];
         const delivered = Promise.withResolvers<void>();
         const listener = (message: string) => {
@@ -714,21 +732,50 @@ describe("Valkey: RESP push frame routing", () => {
           delivered.resolve();
         };
         await client.psubscribe("p*", listener);
-
-        const reconnected = Promise.withResolvers<void>();
-        client.onconnect = () => reconnected.resolve();
-        sockets[0].destroy();
-        await reconnected.promise;
+        await expect(client.ping()).rejects.toMatchObject({ code: "ERR_REDIS_CONNECTION_CLOSED" });
+        await reconnected;
 
         await client.punsubscribe();
         await client.psubscribe("p*", listener);
         await delivered.promise;
         expect(messages).toEqual(["again"]);
-      } finally {
-        client.close();
-        server.close();
-      }
+      });
     });
+
+    test.each([
+      ["unsubscribe", "SUBSCRIBE", "a", push("message", "a", "m")],
+      ["punsubscribe", "PSUBSCRIBE", "a*", pmessage("a*", "ab", "m")],
+    ] as const)(
+      "%s() that the client rejects without sending it removes no listener",
+      async (method, wire, name, message) => {
+        const subscribed = ack(wire.toLowerCase(), name, 1);
+        const replies = [
+          [subscribed, null],
+          [Buffer.concat([subscribed, message]), Buffer.from("+PONG\r\n")],
+        ];
+        await withReconnectingClient(replies, { enableOfflineQueue: false }, async (client, reconnected) => {
+          const messages: string[] = [];
+          const listener = (message: string) => void messages.push(message);
+          const subscribe = method === "unsubscribe" ? "subscribe" : "psubscribe";
+          await client[subscribe](name, listener);
+          await expect(client.ping()).rejects.toMatchObject({ code: "ERR_REDIS_CONNECTION_CLOSED" });
+
+          // The client waits to dial again, and a command cannot wait with it.
+          const unsubscribe = client[method] as (...args: unknown[]) => Promise<void>;
+          for (const args of [[], [name], [[name]], [name, listener]]) {
+            await expect(unsubscribe.apply(client, args)).rejects.toMatchObject({
+              code: "ERR_REDIS_CONNECTION_CLOSED",
+              message: "Connection is closed and offline queue is disabled",
+            });
+          }
+
+          await reconnected;
+          await client.send(wire, [name]);
+          expect(await client.ping()).toBe("PONG");
+          expect(messages).toEqual(["m"]);
+        });
+      },
+    );
 
     test("psubscribe() on a fresh client with the offline queue off rejects and keeps no listener", async () => {
       const payloads = [

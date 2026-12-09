@@ -485,6 +485,7 @@ impl Checker<'_, '_> {
 
     /// `NewDiagnosticForNode`
     #[cold]
+    #[inline(never)]
     pub(super) fn new_diagnostic(
         &mut self,
         at: (FileId, u32, u32),

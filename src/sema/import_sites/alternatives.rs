@@ -1,8 +1,8 @@
 use super::call_sites::{expr_kind, is_free_common_js, is_free_name, is_process};
 use super::changed_files::{find_list_iterated_by_read, find_name_resolved_at_run_time};
 use super::made_requires::{
-    find_imported_export, find_mentions_of, follow_settled_bindings, may_be_modified,
-    names_own_file, settled_symbol,
+    find_imported_export, find_mentions_of, follow_settled_bindings, is_declared_or_assigned,
+    may_be_modified, names_own_file, settled_symbol,
 };
 use super::parameters::{
     ExportedNames, find_name_of, find_only_name_of, find_parameter_key_path, find_parameter_place,
@@ -898,6 +898,7 @@ pub(super) struct Found {
 }
 
 impl<'i, 'a, 's> Follower<'i, 'a, 's> {
+    #[inline(never)]
     fn new(
         inputs: &'i ScanInputs<'a, 's>,
         written_names: &'i WrittenNames,
@@ -2076,15 +2077,21 @@ impl Follower<'_, '_, '_> {
             Folder::OfCaller => return false,
         }
         if is_free_common_js(hir, bound, e, CommonJsVariable::Dirname) {
-            return !may_be_modified(hir, bound, CommonJsVariable::Dirname);
+            return !self.may_be_modified(CommonJsVariable::Dirname);
         }
         if let Some(ExprKind::Call(call)) = expr_kind(hir, e) {
             let call = hir[call];
-            return call.args.len() == 1
-                && self.find_export_of(call.callee, &[b"path", b"node:path"])
-                    == Some(known::meta_dirname)
-                && (names_own_file(hir, bound, hir.id_at(call.args, 0))
-                    || self.names_own_module_by(hir.id_at(call.args, 0), known::meta_filename));
+            if call.args.len() != 1
+                || self.find_export_of(call.callee, &[b"path", b"node:path"])
+                    != Some(known::meta_dirname)
+            {
+                return false;
+            }
+            let file = hir.id_at(call.args, 0);
+            return names_own_file(hir, bound, file)
+                || self.names_own_module_by(file, known::meta_filename)
+                || is_free_common_js(hir, bound, file, CommonJsVariable::Filename)
+                    && !self.may_be_modified(CommonJsVariable::Filename);
         }
         if self.names_own_module_by(e, known::path) {
             return true;
@@ -2115,13 +2122,21 @@ impl Follower<'_, '_, '_> {
             && matches!(expr_kind(hir, hir.skip_type_assertions(e)), Some(ExprKind::Dot { obj, name, chain: Chain::No, .. })
                 if name == property
                     && is_free_common_js(hir, bound, hir.skip_type_assertions(obj), CommonJsVariable::Module))
-            && !may_be_modified(hir, bound, CommonJsVariable::Module)
+            && !self.may_be_modified(CommonJsVariable::Module)
+    }
+
+    fn may_be_modified(&self, variable: CommonJsVariable) -> bool {
+        let &ScanInputs { hir, bound, .. } = self.inputs;
+        match self.skips_reassigned_bindings {
+            true => is_declared_or_assigned(bound, variable),
+            false => may_be_modified(hir, bound, variable),
+        }
     }
 
     fn find_own_file(&self, e: ExprId) -> Option<Text> {
         let &ScanInputs { hir, bound, .. } = self.inputs;
         let is_file_url = if is_free_common_js(hir, bound, e, CommonJsVariable::Filename) {
-            if may_be_modified(hir, bound, CommonJsVariable::Filename) {
+            if self.may_be_modified(CommonJsVariable::Filename) {
                 return None;
             }
             false
@@ -2497,9 +2512,9 @@ impl Follower<'_, '_, '_> {
         let Binding::Symbol(symbol) = bound.binding(name) else {
             return None;
         };
-        if bound.dynamic_lookup_scope(NodeData::Expr(name)).is_some()
-            || bound.is_visible_to_eval(symbol)
-        {
+        // What a direct eval stores is unknown. A load of something else fails as it does without the file.
+        let is_unknown = bound.is_visible_to_eval(symbol) && !self.skips_reassigned_bindings;
+        if bound.dynamic_lookup_scope(NodeData::Expr(name)).is_some() || is_unknown {
             return None;
         }
         if self.stand_in == Some(symbol) {
@@ -3125,12 +3140,24 @@ impl Follower<'_, '_, '_> {
         })
     }
 
+    fn is_assigned_once(&self, symbol: SymbolId) -> bool {
+        let &ScanInputs { hir, bound, .. } = self.inputs;
+        let &[Decl::Var(pattern)] = bound.symbol(symbol).decls else {
+            return false;
+        };
+        let is_initialized = bound.pat_parent[pattern.idx()].initializer(hir).is_some();
+        bound.stores_to(symbol).len() + usize::from(is_initialized) == 1
+    }
+
     fn values_of_variable(&mut self, symbol: SymbolId) -> Option<Values> {
         let &ScanInputs { hir, bound, .. } = self.inputs;
         let is_followed = match bound.binding_stability(symbol) {
             BindingStability::Stable => true,
             BindingStability::Stored | BindingStability::NotInitializedOnce => {
-                !self.skips_reassigned_bindings
+                !self.skips_reassigned_bindings || self.is_assigned_once(symbol)
+            }
+            BindingStability::VisibleToEval => {
+                self.skips_reassigned_bindings && self.is_assigned_once(symbol)
             }
             _ => false,
         };
@@ -3177,6 +3204,12 @@ impl Follower<'_, '_, '_> {
         }
         if bound.binding_kind(symbol) == BindingKind::Var && overwriting.is_none() {
             add(&mut values, Held::Primitive(Constant::Undefined));
+        }
+        // A load sees what its path is made of, not what was there before.
+        if self.skips_reassigned_bindings && self.is_assigned_once(symbol) {
+            let held = values.all.into_iter();
+            let held = held.filter(|it| *it != Held::Primitive(Constant::Undefined));
+            values = Distinct::from(held.collect::<Values>());
         }
         let mut appended: Vec<(ExprId, ExprId)> = Vec::new();
         for store in bound.stores_to(symbol) {
@@ -7166,6 +7199,7 @@ impl Follower<'_, '_, '_> {
         let passes = Passes {
             awaited_imports: false,
             wrappers,
+            variables_assigned_once: wrappers && self.skips_reassigned_bindings,
         };
         find_export_of_module_with(
             hir,

@@ -78,7 +78,8 @@ impl Checker<'_, '_> {
             }
             // The loop at the end of `resolveEntityName`: an alias that's merged with a namespace isn't resolved
             // further.
-            let Some(resolved) = files.resolve_alias_as_with(namespace, SymFlags::NAMESPACE, self)
+            let Some(resolved) =
+                files.resolve_alias_as_with(namespace, SymFlags::NAMESPACE, &mut &mut *self)
             else {
                 return;
             };

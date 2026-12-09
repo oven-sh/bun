@@ -377,12 +377,18 @@ function computeLenientHeaderValidation(message: $Node.OutgoingMessage): boolean
   if (typeof insecureHTTPParser === "boolean") return insecureHTTPParser;
   // ServerResponse can access via the server
   const serverOption = server.insecureHTTPParser;
-  return typeof serverOption === "boolean" ? serverOption : isLenient();
+  return typeof serverOption === "boolean" ? serverOption : isLenientByDefault();
+}
+
+// The flag of the command line, which isLenient() warns of once.
+let lenientByDefault: boolean | undefined;
+function isLenientByDefault(): boolean {
+  return (lenientByDefault ??= isLenient());
 }
 
 function isLenientWithoutServer(message: $Node.OutgoingMessage): boolean {
   const insecureHTTPParser = message.insecureHTTPParser;
-  return typeof insecureHTTPParser === "boolean" ? insecureHTTPParser : isLenient();
+  return typeof insecureHTTPParser === "boolean" ? insecureHTTPParser : isLenientByDefault();
 }
 
 ObjectDefineProperty(OutgoingMessage.prototype, "errored", {

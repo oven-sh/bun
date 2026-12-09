@@ -1411,7 +1411,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         let ref_ = p.new_symbol(js_ast::symbol::Kind::Label, name);
         data.name.ref_ = ref_;
         p.current_scope.label_ref = ref_;
-        match data.stmt.data {
+        // Every label in a row before a loop names the loop.
+        let mut labeled = data.stmt;
+        while let StmtData::SLabel(label) = labeled.data {
+            labeled = label.stmt;
+        }
+        match labeled.data {
             StmtData::SFor(_)
             | StmtData::SForIn(_)
             | StmtData::SForOf(_)

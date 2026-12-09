@@ -7,7 +7,7 @@
 use crate::atom::Atom;
 pub use crate::node::{Kind, Node, NodeBases, NodeData, Part, RangeSet, ToNode};
 use crate::session::{Arena, ArenaBox, ArenaHashMap, ArenaVec, Session};
-use crate::util::{FxHashMap, FxHashSet, SharedSort};
+use crate::util::{FxHashMap, FxHashSet, SharedSort, out_of_bounds};
 use bun_alloc::BlockChunk;
 use bun_sort::SortByNumber;
 use std::borrow::Cow;
@@ -233,10 +233,12 @@ impl BranchesAt {
     /// `ids` must be the file's [`File::ids`].
     #[inline]
     pub fn of(self, ids: &[u32]) -> Branches {
-        let at = self.0 as usize;
-        Branches {
-            yes: ExprId(ids[at]),
-            no: ExprId(ids[at + 1]),
+        match ids[..].get(self.0 as usize..) {
+            Some(&[yes, no, ..]) => Branches {
+                yes: ExprId(yes),
+                no: ExprId(no),
+            },
+            _ => out_of_bounds(),
         }
     }
 }
@@ -306,11 +308,16 @@ impl<T> Default for ArenaFew<'_, T> {
     }
 }
 
+#[inline(never)]
+fn free_elements<T>(list: &mut ArenaVec<'_, T>) {
+    *list = ArenaVec::new_in(list.allocator());
+}
+
 impl<T> Drop for ArenaFew<'_, T> {
     /// Frees the elements. The three words of the list header stay in the arena.
     fn drop(&mut self) {
         if let Some(list) = self.0.take() {
-            *list = ArenaVec::new_in(list.allocator());
+            free_elements(list);
         }
     }
 }
@@ -724,6 +731,7 @@ impl<'s> ListBlock<'s> {
         self.take_items(list, arena)
     }
 
+    #[inline(never)]
     fn take_items<T: Copy>(&mut self, list: &mut Vec<T>, arena: &'s Arena) -> Fixed<'s, T> {
         let exact = self.copy(list, arena);
         list.clear();
@@ -985,7 +993,7 @@ pub(crate) fn copy_to_arena<'s, T: Copy>(list: &mut Vec<T>, arena: &'s Arena) ->
     exact
 }
 
-#[inline]
+#[inline(never)]
 pub(crate) fn few_to_arena<'s, T>(list: Vec<T>, arena: &'s Arena) -> ArenaFew<'s, T> {
     match list.is_empty() {
         true => ArenaFew::default(),
@@ -3242,7 +3250,10 @@ macro_rules! arenas {
                 type Output = $node;
                 #[inline]
                 fn index(&self, id: $id) -> &$node {
-                    &self.$field[id.idx()]
+                    match self.$field[..].get(id.idx()) {
+                        Some(node) => node,
+                        None => out_of_bounds(),
+                    }
                 }
             }
             impl<S: Storage> std::ops::IndexMut<$id> for FileIn<S> {
@@ -3495,6 +3506,7 @@ impl<S: Storage> FileIn<S> {
         }
     }
 
+    #[inline(never)]
     fn find_written_position(&self, pos: u32) -> u32 {
         let copied = self.copied_factory_at(pos);
         copied.map_or(pos, |it| pos - it.start + it.written_start)
@@ -3669,7 +3681,11 @@ impl<S: Storage> FileIn<S> {
         &self,
         list: IdList<T>,
     ) -> impl DoubleEndedIterator<Item = T> + ExactSizeIterator + Clone + '_ {
-        self.ids[list.range()].iter().map(|&i| T::from(i))
+        let ids = match self.ids[..].get(list.range()) {
+            Some(ids) => ids,
+            None => out_of_bounds(),
+        };
+        ids.iter().map(|&i| T::from(i))
     }
 
     /// Returns the texts of an entity name's names.
@@ -3705,7 +3721,10 @@ impl<S: Storage> FileIn<S> {
     #[inline]
     pub fn id_at<T: From<u32>>(&self, list: IdList<T>, i: usize) -> T {
         debug_assert!(i < list.len());
-        T::from(self.ids[list.start as usize + i])
+        match self.ids[..].get(list.start as usize + i) {
+            Some(&id) => T::from(id),
+            None => out_of_bounds(),
+        }
     }
 }
 

@@ -2,7 +2,7 @@
 
 use bun_core::String as BunString;
 use bun_core::{Timespec, TimespecMockMode};
-use bun_jsc::bindgen::{self, JsHeap};
+use bun_jsc::bindgen::{self, JsHeap, JsLocal};
 use bun_jsc::event_loop::EventLoop;
 use bun_jsc::virtual_machine::{AsyncHooksEvent, VirtualMachine};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _};
@@ -583,6 +583,13 @@ pub(crate) mod internal_bindings {
     /// clock that is used to schedule timers.
     pub(crate) fn timer_clock_ms() -> f64 {
         Timespec::now(TimespecMockMode::AllowMockedTime).ms() as f64
+    }
+
+    pub(crate) fn timer_clock_ms_if_armed(timer: JsLocal<'_>, idle_timeout: f64) -> f64 {
+        match TimeoutObject::is_armed_for(timer.to_js(), idle_timeout) {
+            true => timer_clock_ms(),
+            false => -1.0,
+        }
     }
 
     /// Unlike `Date.now()` and `performance.now()`, this ignores bun:test's fake timers.

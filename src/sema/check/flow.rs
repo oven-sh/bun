@@ -6635,7 +6635,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         call_statements_by_symbol.sort_by_u32(|&(symbol, _)| symbol.0);
-        finally_block_ends.sort_unstable();
+        finally_block_ends.sort_numbers();
         finally_block_ends.dedup();
         NarrowingIndex {
             first_narrowing_node: first_nodes,

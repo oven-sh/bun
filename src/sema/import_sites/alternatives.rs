@@ -2480,7 +2480,7 @@ impl Follower<'_, '_, '_> {
                     _ => None,
                 })
                 .collect();
-            mentions.sort_unstable();
+            mentions.sort_numbers();
             mentions
         });
         let first = mentions.partition_point(|it| it.0 < symbol);

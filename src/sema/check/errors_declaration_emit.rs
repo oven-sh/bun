@@ -32,6 +32,7 @@ use crate::resolve::{
 use crate::util::SharedSort;
 use bstr::ByteSlice;
 use bun_core::strings;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -2228,7 +2229,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             positions.push(position);
         }
-        positions.sort_unstable();
+        positions.sort_numbers();
         positions.dedup();
         let mut modules: Vec<Sym> = (positions.iter())
             .map(|&position| files.file_symbol(files.order[position as usize]))

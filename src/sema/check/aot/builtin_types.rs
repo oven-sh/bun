@@ -3,6 +3,7 @@ use crate::atom::Atom;
 use crate::hir::File;
 use crate::program::{Files, Sym};
 use crate::util::FxHashMap;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 use std::sync::OnceLock;
 
@@ -71,11 +72,11 @@ impl BuiltinTypeSymbols {
             .filter(|path| path.denotation == Denotation::Exact);
         let mut classes_with_exact_type: Vec<BuiltinClassIndex> =
             exact_types.map(|path| path.class).collect();
-        classes_with_exact_type.sort_unstable();
+        classes_with_exact_type.sort_numbers();
         classes_with_exact_type.dedup();
         let types = classes.iter().map(|(&symbol, found)| (found.class, symbol));
         let mut types_by_class: Vec<(BuiltinClassIndex, Sym)> = types.collect();
-        types_by_class.sort_unstable();
+        types_by_class.sort_numbers();
         BuiltinTypeSymbols {
             classes_with_exact_type,
             types_by_class,

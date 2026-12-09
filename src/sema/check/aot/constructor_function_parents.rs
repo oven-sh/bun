@@ -20,6 +20,7 @@ use crate::program::{FileId, Sym};
 use crate::session::Arena;
 use crate::types::{TypeData, TypeId};
 use crate::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -66,7 +67,7 @@ impl<'s> LinkedFunctions<'s> {
             });
         }
         of_functions.shared_sort_by_key(|link| link.child);
-        ends.sort_unstable();
+        ends.sort_numbers();
         ends.dedup();
         LinkedFunctions {
             links: list_in(arena, &of_functions),

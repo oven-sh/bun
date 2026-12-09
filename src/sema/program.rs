@@ -9935,7 +9935,7 @@ impl<'s> Files<'s> {
                     .any(|part| is_project_file(part.file) && is_variable(part)),
             });
         }
-        names.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        names.shared_sort_by(|a, b| a.name.cmp(&b.name));
         Some(names)
     }
 

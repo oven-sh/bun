@@ -9,6 +9,7 @@ pub use crate::node::{Kind, Node, NodeBases, NodeData, Part, RangeSet, ToNode};
 use crate::session::{Arena, ArenaBox, ArenaHashMap, ArenaVec, Session};
 use crate::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_alloc::BlockChunk;
+use bun_sort::SortByNumber;
 use std::borrow::Cow;
 use std::hint::cold_path;
 use std::marker::PhantomData;
@@ -3577,7 +3578,7 @@ impl<S: Storage> FileIn<S> {
                 Some((function, code))
             })
             .collect();
-        found.sort_unstable_by_key(|it| it.0.0);
+        found.sort_by_number(|it| it.0.0);
         found
     }
 

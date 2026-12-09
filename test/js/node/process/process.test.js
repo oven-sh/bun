@@ -15,8 +15,11 @@ import {
   isRoot,
   isWindows,
   tempDir,
+  tls as tlsCert,
   tmpdirSync,
 } from "harness";
+import { once } from "node:events";
+import { connect as connectTLS, createServer as createTLSServer } from "node:tls";
 import { constants as zlibConstants } from "node:zlib";
 import { cpus, networkInterfaces } from "os";
 import { basename, join, resolve } from "path";
@@ -2121,6 +2124,30 @@ console.log(load());
   it("process.report", () => {
     // TODO: write better tests
     JSON.stringify(process.report.getReport(), null, 2);
+  });
+
+  it("process.report lists TLS sockets whose handshake has to wait", async () => {
+    const clients = [];
+    let accepted = 0;
+    const server = createTLSServer(tlsCert, socket => socket.on("error", () => {}));
+    try {
+      server.on("connection", () => accepted++);
+      await once(server.listen(0, "127.0.0.1"), "listening");
+      const { port } = server.address();
+      const { promise, resolve } = Promise.withResolvers();
+      server.once("secureConnection", () => {
+        const { libuv } = process.report.getReport();
+        resolve([accepted, libuv.filter(it => it.localEndpoint?.port === port && it.remoteEndpoint).length]);
+      });
+      for (let i = 0; i < 40; i++) {
+        clients.push(connectTLS({ port, host: "127.0.0.1", rejectUnauthorized: false }).on("error", () => {}));
+      }
+      const [expected, listed] = await promise;
+      expect(listed).toBe(expected);
+    } finally {
+      for (const client of clients) client.destroy();
+      server.close();
+    }
   });
 
   // A pending worker.terminate() is delivered at the exception checks inside the

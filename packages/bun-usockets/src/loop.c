@@ -385,6 +385,9 @@ void us_loop_for_each_socket(struct us_loop_t *loop, void *context, void (*callb
             callback(context, s, !s->read_eof, !us_socket_is_shut_down(s));
         }
     }
+    for (struct us_socket_t *s = loop->data.low_prio_head; s; s = s->next) {
+        callback(context, s, !s->read_eof, !us_socket_is_shut_down(s));
+    }
 }
 
 /* Hold a parked socket's timeouts back for at most 120 s, Node's default TLS handshakeTimeout. */

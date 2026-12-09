@@ -4374,6 +4374,46 @@ const KNOWN_LOAD_NAMES: &[(&str, &str, &[&str])] = &[
         "import path from 'node:path'; import.meta.resolve(path.join(process.argv[2] ?? import.meta.dirname, 'a.json'));",
         &[],
     ),
+    (
+        "a.cjs",
+        "var path, root, json; function init() { path = require('path'); root = path.join(__dirname, '..'); json = require(path.join(root, 'a.json')); } init();",
+        &["./../a.json"],
+    ),
+    (
+        "a.cjs",
+        "var import_path, root, json; var init_a = __esm({ 'src/a.ts'() { import_path = __toESM(require('path')); root = import_path.default.join(__dirname, '..'); json = require(import_path.default.join(root, 'a.json')); } }); init_a();",
+        &["./../a.json"],
+    ),
+    (
+        "a.cjs",
+        "var import_path = __toESM(require('path')); var root = import_path.default.join(__dirname, '..'); var json = require(import_path.default.join(root, 'a.json'));",
+        &["./../a.json"],
+    ),
+    (
+        "a.cjs",
+        "exports.run = function (text) { return eval(text); }; var path, root, json; function init() { path = require('path'); root = path.join(__dirname, '..'); json = require(path.join(root, 'a.json')); } init();",
+        &["./../a.json"],
+    ),
+    (
+        "a.cjs",
+        "'use strict'; exports.run = text => eval(text); var import_path = __toESM(require('path')); var root = import_path.default.join(__dirname, '..'); var json = require(import_path.default.join(root, 'a.json'));",
+        &["./../a.json"],
+    ),
+    (
+        "a.cjs",
+        "let path, root; exports.init = () => { path = require('path'); root = __dirname; return require(root + '/a.json'); };",
+        &["./a.json"],
+    ),
+    (
+        "a.cjs",
+        "var path, root, json; function init(folder) { path = require('path'); root = path.join(__dirname, '..'); if (folder) root = folder; json = require(path.join(root, 'a.json')); } init();",
+        &[],
+    ),
+    (
+        "a.cjs",
+        "var path, root; function init() { path = require('path'); path = other; root = __dirname; require(path.join(root, 'a.json')); } init();",
+        &[],
+    ),
 ];
 
 const PATHS_CREATED: &[(&str, &[&str])] = &[

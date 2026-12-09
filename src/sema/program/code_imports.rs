@@ -11,7 +11,7 @@ use crate::resolve::{
     CodeFailure, CodeFile, CodeImportForm, CodeImportKind, CodeRequest, CodeResolution,
     ComputedCandidate, ComputedCodeRequest, ComputedResolution, ComputedUnknown, ExternalKind,
     FinishedFile, HostPayload, HostResolution, LoaderRequest, SiteOfComputedLoad, SiteResolution,
-    join,
+    join, may_load_computed,
 };
 
 pub(super) fn resolve_code_imports<'s, 'r>(
@@ -112,7 +112,7 @@ pub(super) fn resolve_code_imports<'s, 'r>(
         let written_count = files_of(resolution).count();
         let followed = analyzed.analysis.known_load_names_at(site.specifier_node);
         let followed: SmallVec<[Atom; 2]> = followed.collect();
-        let resolution = add_written_arms(context, key, site, &followed, resolution);
+        let resolution = add_followed_names(context, key, site, &followed, resolution);
         let resolution = match may_require_files_noted(site.kind) {
             true => {
                 let attributes = LoaderAttributes::of_site(hir, site);
@@ -282,6 +282,29 @@ fn add_written_arms<'r>(
                 CodeResolution::File(file) => Some(file),
                 _ => None,
             }
+        })
+    })
+}
+
+/// Code of an installed package gets no file of another package by a path that it makes.
+fn add_followed_names<'r>(
+    context: &CodeLoadContext<'_, '_, 'r>,
+    key: LoadKey<'r>,
+    site: &ImportSite,
+    names: &[Atom],
+    resolution: SiteResolution<'r>,
+) -> SiteResolution<'r> {
+    let kind = (
+        CodeImportKind::from_site(site.kind),
+        CodeImportForm::from_site(site.kind),
+    );
+    add_files_to_unknown(context, resolution, || {
+        names.iter().filter_map(move |&name| {
+            let name = context.atoms.bytes(name);
+            let CodeResolution::File(file) = resolve_specifier(context, key, name, kind) else {
+                return None;
+            };
+            may_load_computed(key.path, name, file.path).then_some(file)
         })
     })
 }

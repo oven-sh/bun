@@ -2527,6 +2527,18 @@ pub fn get_declaration_file_extension(path: &[u8]) -> &[u8] {
     }
 }
 
+/// Whether `importer` may load the file at `path` by a `name` that it makes when it runs. Code of an installed package may load only files of its own package by their paths.
+pub fn may_load_computed(importer: &[u8], name: &[u8], path: &[u8]) -> bool {
+    let is_path = is_relative(name) || root_length(name) != 0 || name.starts_with(b"file:");
+    let find_end_of_package = |path: &[u8]| node_module_path_parts(path).map(|parts| parts.2);
+    match find_end_of_package(importer) {
+        Some(end) if is_path => {
+            find_end_of_package(path) == Some(end) && path[..end] == importer[..end]
+        }
+        Some(_) | None => true,
+    }
+}
+
 /// `GetNodeModulePathParts`: the start of the first `/node_modules` in `path`, the index of the `/`
 /// after it, and the end of the innermost package directory. Returns `None` if `path` isn't in a
 /// package in a `node_modules`.

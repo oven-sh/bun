@@ -325,6 +325,7 @@ fn find_members_below_holder(
     let passes = Passes {
         awaited_imports: true,
         wrappers: true,
+        variables_assigned_once: false,
     };
     let members = find_members_below_module(hir, bound, e, &find_constant, &is_module, passes)?;
     Some((holder.get(), members))
@@ -435,6 +436,7 @@ fn find_functions_of_other_files_called<'a>(
     let passes = Passes {
         awaited_imports: true,
         wrappers: false,
+        variables_assigned_once: false,
     };
     let members = find_members_below_module(hir, bound, callee, &find_constant, &is_module, passes);
     let export = match members.as_deref() {

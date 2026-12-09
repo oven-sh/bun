@@ -2498,9 +2498,9 @@ impl Follower<'_, '_, '_> {
         let Binding::Symbol(symbol) = bound.binding(name) else {
             return None;
         };
-        if bound.dynamic_lookup_scope(NodeData::Expr(name)).is_some()
-            || bound.is_visible_to_eval(symbol)
-        {
+        // What a direct eval stores is unknown. A load of something else fails as it does without the file.
+        let is_unknown = bound.is_visible_to_eval(symbol) && !self.skips_reassigned_bindings;
+        if bound.dynamic_lookup_scope(NodeData::Expr(name)).is_some() || is_unknown {
             return None;
         }
         if self.stand_in == Some(symbol) {
@@ -3126,12 +3126,24 @@ impl Follower<'_, '_, '_> {
         })
     }
 
+    fn is_assigned_once(&self, symbol: SymbolId) -> bool {
+        let &ScanInputs { hir, bound, .. } = self.inputs;
+        let &[Decl::Var(pattern)] = bound.symbol(symbol).decls else {
+            return false;
+        };
+        let is_initialized = bound.pat_parent[pattern.idx()].initializer(hir).is_some();
+        bound.stores_to(symbol).len() + usize::from(is_initialized) == 1
+    }
+
     fn values_of_variable(&mut self, symbol: SymbolId) -> Option<Values> {
         let &ScanInputs { hir, bound, .. } = self.inputs;
         let is_followed = match bound.binding_stability(symbol) {
             BindingStability::Stable => true,
             BindingStability::Stored | BindingStability::NotInitializedOnce => {
-                !self.skips_reassigned_bindings
+                !self.skips_reassigned_bindings || self.is_assigned_once(symbol)
+            }
+            BindingStability::VisibleToEval => {
+                self.skips_reassigned_bindings && self.is_assigned_once(symbol)
             }
             _ => false,
         };
@@ -3178,6 +3190,12 @@ impl Follower<'_, '_, '_> {
         }
         if bound.binding_kind(symbol) == BindingKind::Var && overwriting.is_none() {
             add(&mut values, Held::Primitive(Constant::Undefined));
+        }
+        // A load sees what its path is made of, not what was there before.
+        if self.skips_reassigned_bindings && self.is_assigned_once(symbol) {
+            let held = values.all.into_iter();
+            let held = held.filter(|it| *it != Held::Primitive(Constant::Undefined));
+            values = Distinct::from(held.collect::<Values>());
         }
         let mut appended: Vec<(ExprId, ExprId)> = Vec::new();
         for store in bound.stores_to(symbol) {
@@ -7167,6 +7185,7 @@ impl Follower<'_, '_, '_> {
         let passes = Passes {
             awaited_imports: false,
             wrappers,
+            variables_assigned_once: wrappers && self.skips_reassigned_bindings,
         };
         find_export_of_module_with(
             hir,

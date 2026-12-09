@@ -15,6 +15,7 @@ test.each(crates)("src/%s does not ask for memory in a way that aborts on a refu
   const functions = `
     with_capacity reserve reserve_exact shrink_to shrink_to_fit into_boxed_slice to_vec to_owned into_owned to_string
     ${name === "icu" ? "" : "clone cloned"} clone_from collect from_iter concat split_off sort sort_by sort_by_key sort_by_cached_key
+    sort_by_number sort_by_number_then_by sort_short_by_number sort_by_u32 sort_by_u64 shared_sort\\w*
     unwrap_or_oom handle_oom out_of_memory
   `;
   const aborts = new RegExp(

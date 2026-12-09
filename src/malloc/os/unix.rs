@@ -77,6 +77,21 @@ pub(crate) fn call_at_thread_exit(thread: &'static Thread) {
     }
 }
 
+/// No other live thread has it, unless it is 0.
+pub(crate) fn thread_id() -> u32 {
+    if cfg!(miri) {
+        return 0;
+    }
+    // SAFETY: each only asks about the calling thread.
+    unsafe {
+        cfg_select! {
+            target_os = "macos" => libc::pthread_mach_thread_np(libc::pthread_self()),
+            target_os = "freebsd" => libc::pthread_getthreadid_np() as u32,
+            _ => libc::syscall(libc::SYS_gettid) as u32,
+        }
+    }
+}
+
 pub(crate) fn at_fork(prepare: extern "C" fn(), parent: extern "C" fn(), child: extern "C" fn()) {
     // SAFETY: the functions live for good.
     unsafe { libc::pthread_atfork(Some(prepare), Some(parent), Some(child)) };

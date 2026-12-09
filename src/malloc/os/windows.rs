@@ -43,6 +43,7 @@ unsafe extern "system" {
     fn VirtualAlloc(start: *mut c_void, size: usize, kind: u32, protection: u32) -> *mut c_void;
     fn VirtualFree(start: *mut c_void, size: usize, kind: u32) -> i32;
     safe fn VirtualUnlock(start: *mut c_void, size: usize) -> i32;
+    safe fn GetCurrentThreadId() -> u32;
     safe fn GetLastError() -> u32;
     safe fn SetLastError(error: u32);
     safe fn Sleep(milliseconds: u32);
@@ -176,6 +177,10 @@ pub(crate) fn is_elevated() -> bool {
 pub(crate) fn call_at_thread_exit(_: &'static Thread) {
     // Keeps the linker from dropping it.
     core::hint::black_box(&TLS_CALLBACK);
+}
+
+pub(crate) fn thread_id() -> u32 {
+    GetCurrentThreadId()
 }
 
 #[inline]

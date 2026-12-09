@@ -482,6 +482,10 @@ const isOfAotCompiler =
 // unless it says "Runs alone", so they can run beside one another.
 const waitsForChildProcesses = (testPath: string) =>
   buildsManyExecutables(testPath) || isOfAotCompiler.test(testPath.replaceAll("\\", "/"));
+// Each of their tests runs `bun install` on git dependencies, and an install starts git for every step of each one: up to a
+// hundred processes in one test.
+const startsGitInEveryTest = (testPath: string) =>
+  /^cli\/install\/bun-install-git-deps[.-]/.test(testPath.replaceAll("\\", "/"));
 const hasSanitizer = (execPath: string) => basename(execPath).includes("asan") || !!options.step?.includes("-asan-");
 const linuxDistro = isLinux ? getDistro() : undefined;
 // Asked once: with glibc getAbi() starts `ldd`.
@@ -2691,7 +2695,11 @@ async function spawnBunTest(
   // A test holds the executables that it has built until it ends, and `bun test` has twenty tests under way. More of them than
   // there are processors end no sooner: their executables only lie there together. And macOS looks at new executables one at a
   // time, so the files beside this one wait behind all that it starts.
-  if (waitsForChildProcesses(pathInTests)) testArgs.push(`--max-concurrency=${Math.min(20, availableParallelism())}`);
+  // Tests that start git end no sooner either, and the time limit of each counts the starts of all that are under way beside
+  // it: on the Windows machines that start a process slowly (#49907), up to twenty of them ran into it at once.
+  if (waitsForChildProcesses(pathInTests) || startsGitInEveryTest(pathInTests)) {
+    testArgs.push(`--max-concurrency=${Math.min(20, availableParallelism())}`);
+  }
 
   // This will be set if a JUnit file is generated
   let junitFilePath: string | null = null;

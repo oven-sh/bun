@@ -1,4 +1,3 @@
-import { dlopen } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { mkfifo } from "mkfifo";
@@ -111,65 +110,6 @@ test.skipIf(isWindows)("Ctrl+C in a terminal while an executable is written", as
   await child.exited;
   expect({ signal: child.signalCode, names: readdirSync(join(cwd, "out")) }).toEqual({
     signal: "SIGINT",
-    names: ["app"],
-  });
-});
-
-if (isWindows) {
-  // CI starts the tests with Ctrl+C ignored, which every process that they start inherits.
-  const kernel32 = dlopen("kernel32.dll", { SetConsoleCtrlHandler: { args: ["ptr", "i32"], returns: "i32" } });
-  kernel32.symbols.SetConsoleCtrlHandler(null, 0);
-}
-
-// The build copies a pipe here too. Another process in its console raises the Ctrl+C.
-test.skipIf(!isWindows)("Ctrl+C in Windows' console while an executable is written", async () => {
-  using dir = tempDir("compile-interrupted", {
-    "entry.ts": files["entry.ts"],
-    "out/app": "old",
-    "interrupt.ts": String.raw`
-      import { dlopen } from "bun:ffi";
-      import { readdirSync, writeFileSync } from "node:fs";
-      import { createServer } from "node:net";
-
-      const kernel32 = dlopen("kernel32.dll", { GenerateConsoleCtrlEvent: { args: ["u32", "u32"], returns: "i32" } });
-      const CTRL_C_EVENT = 0;
-      process.on("SIGINT", () => {});
-      const pipe = "compile-interrupted-" + crypto.randomUUID();
-      const server = createServer(() => {});
-      await new Promise(resolve => server.listen("\\.\pipe\" + pipe, resolve));
-      const child = Bun.spawn({
-        cmd: [
-          process.execPath,
-          "build",
-          "--compile",
-          "--target=bun-linux-x64",
-          "--compile-executable-path=\\?\pipe\" + pipe,
-          "--outfile=./out/app",
-          "./entry.ts",
-        ],
-        stdio: ["inherit", "inherit", "inherit"],
-      });
-      const hasTemporaryFile = () => readdirSync("out").some(name => name.endsWith(".bun-build"));
-      while (child.exitCode === null && !hasTemporaryFile()) await Bun.sleep(1);
-      const isWriting = hasTemporaryFile();
-      kernel32.symbols.GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
-      const exitCode = await child.exited;
-      writeFileSync("result.json", JSON.stringify({ isWriting, exitCode: exitCode & 0xff, names: readdirSync("out") }));
-      process.exit();
-    `,
-  });
-  const cwd = String(dir);
-  await using child = Bun.spawn({
-    cmd: [bunExe(), "interrupt.ts"],
-    cwd,
-    env: bunEnv,
-    terminal: { cols: 80, rows: 24 },
-  });
-  await child.exited;
-  const STATUS_CONTROL_C_EXIT = 0xc000013a;
-  expect(await Bun.file(join(cwd, "result.json")).json()).toEqual({
-    isWriting: true,
-    exitCode: STATUS_CONTROL_C_EXIT & 0xff,
     names: ["app"],
   });
 });

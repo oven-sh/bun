@@ -2345,65 +2345,10 @@ impl CompileResult {
     }
 }
 
-/// The executable while it's written.
-pub(crate) struct TemporaryExecutable {
-    file: ExecutableFile,
-    path: UnlinkOnDrop<path::Path>,
-    /// Cloned from the template, so it starts with the template's bytes.
-    is_clone: bool,
-    _unfinished: UnfinishedFile,
-}
-
-impl TemporaryExecutable {
-    fn create(template: &ZStr, dir: Fd, path: path::Path) -> bun_sys::Result<Self> {
-        use bun_sys::O;
-        #[cfg(windows)]
-        let unfinished = UnfinishedFile::new(&bun_sys::win32_path(&path, bun_sys::Tag::open)?);
-        #[cfg(not(windows))]
-        let unfinished = UnfinishedFile::new(dir, &path);
-
-        let (file, is_clone) = match Self::clone_template(template, dir, &path) {
-            Some(file) => (file, true),
-            None => {
-                let flags = O::CLOEXEC | O::RDWR | O::CREAT | O::EXCL;
-                // Not 0: WSL2 DrvFS re-checks the mode on ftruncate() (#40111).
-                let create = || ExecutableFile::openat(dir, &path, flags, 0o600);
-                let is_transient = |err: &bun_sys::Error| {
-                    matches!(err.get_errno(), E::EPERM | E::EAGAIN | E::EBUSY)
-                };
-                let mut file = create();
-                for _ in 0..2 {
-                    if file.as_ref().is_err_and(is_transient) {
-                        file = create();
-                    }
-                }
-                (file?, false)
-            }
-        };
-        Ok(Self {
-            file,
-            path: UnlinkOnDrop::new(dir, path),
-            is_clone,
-            _unfinished: unfinished,
-        })
-    }
-
-    /// Not every file system can.
-    #[cfg(target_os = "macos")]
-    fn clone_template(template: &ZStr, dir: Fd, path: &ZStr) -> Option<ExecutableFile> {
-        Syscall::clonefileat(Fd::cwd(), template, dir, path).ok()?;
-        let flags = bun_sys::O::RDWR | bun_sys::O::CLOEXEC;
-        let file = ExecutableFile::openat(dir, path, flags, 0);
-        if file.is_err() {
-            let _ = Syscall::unlinkat(dir, path);
-        }
-        file.ok()
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    fn clone_template(_template: &ZStr, _dir: Fd, _path: &ZStr) -> Option<ExecutableFile> {
-        None
-    }
+/// The copy of the executable that `inject` wrote the module graph into, under the name that the caller renames.
+pub(crate) struct Injected<'a> {
+    pub file: ExecutableFile,
+    pub temp_path: UnlinkOnDrop<&'a ZStr>,
 }
 
 #[cfg(unix)]
@@ -2411,19 +2356,108 @@ type ExecutableFile = bun_sys::close_on_fork::File;
 #[cfg(windows)]
 type ExecutableFile = bun_sys::File;
 
-pub(crate) fn inject(
+pub(crate) fn inject<'a>(
     payload: &mut PayloadParts<'_>,
     self_exe: &ZStr,
     inject_options: &InjectOptions,
     target: &CompileTarget,
-    temporary: &TemporaryExecutable,
+    dir: Fd,
+    temp_path: &'a ZStr,
     additions: &mut InjectionAdditions<'_>,
-) -> Option<()> {
+) -> Option<Injected<'a>> {
     additions.name_executable(payload);
     additions.log_part("behind the engine: name of the executable");
 
-    let cloned_executable_fd = temporary.file.fd();
-    if !temporary.is_clone {
+    let (cloned_executable_fd, copy) = 'brk: {
+        #[cfg(windows)]
+        {
+            // copy self and then open it for writing
+
+            use bun_sys::windows::{self as w, Win32ErrorExt as _};
+            let out: &bun_core::WStr = &path::OSPath::from(temp_path);
+            let exe = path::OSPath::from(self_exe);
+            if let Err(err) = w::CopyFileW(&exe, out, false) {
+                bun_core::pretty_errorln!(
+                    "<r><red>error<r><d>:<r> failed to copy bun executable into temporary file: {}",
+                    err.to_e()
+                );
+                return None;
+            }
+            let temp_path = UnlinkOnDrop::new(dir, temp_path);
+            let file = match Syscall::open_file_at_windows(
+                Fd::invalid(),
+                out,
+                Syscall::NtCreateFileOptions {
+                    access_mask: w::SYNCHRONIZE | w::GENERIC_WRITE | w::GENERIC_READ | w::DELETE,
+                    disposition: w::FILE_OPEN,
+                    options: w::FILE_SYNCHRONOUS_IO_NONALERT | w::FILE_OPEN_REPARSE_POINT,
+                    ..Default::default()
+                },
+            ) {
+                Ok(fd) => ExecutableFile::from_fd(fd),
+                Err(e) => {
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> failed to open temporary file to copy bun into\n{}",
+                        e
+                    );
+                    return None;
+                }
+            };
+
+            break 'brk (file.fd(), Injected { file, temp_path });
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            // if we're on a mac, use clonefile() if we can
+            // failure is okay, clonefile is just a fast path.
+            if let Ok(()) = Syscall::clonefileat(Fd::cwd(), self_exe, dir, temp_path) {
+                let temp_path = UnlinkOnDrop::new(dir, temp_path);
+                let flags = bun_sys::O::RDWR | bun_sys::O::CLOEXEC;
+                if let Ok(file) = ExecutableFile::openat(dir, &temp_path, flags, 0) {
+                    break 'brk (file.fd(), Injected { file, temp_path });
+                }
+            }
+        }
+
+        // otherwise, just copy the file
+
+        #[cfg(not(windows))]
+        let file = 'brk2: {
+            for retry in 0..3 {
+                match ExecutableFile::openat(
+                    dir,
+                    temp_path,
+                    bun_sys::O::CLOEXEC | bun_sys::O::RDWR | bun_sys::O::CREAT | bun_sys::O::EXCL,
+                    // Not 0: WSL2 DrvFS re-checks the mode on ftruncate() (#40111).
+                    0o600,
+                ) {
+                    Ok(res) => break 'brk2 res,
+                    Err(err) => {
+                        if retry < 2 {
+                            match err.get_errno() {
+                                // try again
+                                bun_sys::E::EPERM | bun_sys::E::EAGAIN | bun_sys::E::EBUSY => {
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        }
+                        bun_core::pretty_errorln!(
+                            "<r><red>error<r><d>:<r> failed to open temporary file to copy bun into\n{}",
+                            err
+                        );
+                        return None;
+                    }
+                }
+            }
+            unreachable!()
+        };
+        #[cfg(not(windows))]
+        let temp_path = UnlinkOnDrop::new(dir, temp_path);
+        #[cfg(not(windows))]
+        let (fd, copy) = (file.fd(), Injected { file, temp_path });
+        #[cfg(not(windows))]
         let template = 'brk2: {
             for retry in 0..3 {
                 match Syscall::open(self_exe, bun_sys::O::CLOEXEC | bun_sys::O::RDONLY, 0) {
@@ -2450,24 +2484,26 @@ pub(crate) fn inject(
             unreachable!()
         };
 
-        // From the template's bytes: every executable for Windows, and a trimmed one, for ELF if it has compiled code.
-        let is_written_whole = match target.os {
-            CompileTargetOs::Windows => true,
-            CompileTargetOs::Linux | CompileTargetOs::Freebsd => {
-                additions.trims() && additions.has_code
-            }
-            CompileTargetOs::Mac => additions.trims(),
-            _ => false,
-        };
-        if !is_written_whole && let Err(e) = bun_sys::copy_file(template.fd(), cloned_executable_fd)
+        #[cfg(not(windows))]
         {
-            bun_core::pretty_errorln!(
-                "<r><red>error<r><d>:<r> failed to copy bun executable into temporary file: {}",
-                e
-            );
-            return None;
+            // A trimmed executable is written whole, from the template's bytes: an ELF one where it has compiled code.
+            let is_written_whole = additions.trims()
+                && match target.os {
+                    CompileTargetOs::Linux | CompileTargetOs::Freebsd => additions.has_code,
+                    CompileTargetOs::Mac => true,
+                    _ => false,
+                };
+            if !is_written_whole && let Err(e) = bun_sys::copy_file(template.fd(), fd) {
+                bun_core::pretty_errorln!(
+                    "<r><red>error<r><d>:<r> failed to copy bun executable into temporary file: {}",
+                    e
+                );
+                return None;
+            }
+
+            break 'brk (fd, copy);
         }
-    }
+    };
     additions.log_part("behind the engine: copy of the template");
 
     match target.os {
@@ -2527,11 +2563,11 @@ pub(crate) fn inject(
             {
                 bun_sys::c::fchmod(cloned_executable_fd.native(), 0o755);
             }
-            return Some(());
+            return Some(copy);
         }
         CompileTargetOs::Windows => {
             let bytes = payload.joined();
-            let mut input_bytes = match bun_sys::File::read_from(Fd::cwd(), self_exe) {
+            let mut input_bytes = match bun_sys::File::borrow(&cloned_executable_fd).read_to_end() {
                 Ok(b) => b,
                 Err(err) => {
                     bun_core::pretty_errorln!("Error reading standalone module graph: {}", err);
@@ -2584,7 +2620,7 @@ pub(crate) fn inject(
             {
                 bun_sys::c::fchmod(cloned_executable_fd.native(), 0o755);
             }
-            return Some(());
+            return Some(copy);
         }
         CompileTargetOs::Linux | CompileTargetOs::Freebsd => {
             // ELF section approach: find .bun section and expand it
@@ -2681,7 +2717,7 @@ pub(crate) fn inject(
             {
                 bun_sys::c::fchmod(cloned_executable_fd.native(), 0o755);
             }
-            return Some(());
+            return Some(copy);
         }
         _ => {
             if additions.needs_executable_format() {
@@ -2762,7 +2798,7 @@ pub(crate) fn inject(
                 bun_sys::c::fchmod(cloned_executable_fd.native(), 0o755);
             }
 
-            return Some(());
+            return Some(copy);
         }
     }
 }
@@ -3064,27 +3100,6 @@ fn output_path(root_dir: Fd, outfile: &[u8]) -> bun_sys::Result<path::Path> {
     Ok(path::Path::resolve(&[&cwd_buf[..len], name]))
 }
 
-/// The executable that's there already, to write over. Not one with another name, under which it would change too.
-#[cfg(not(windows))]
-fn open_to_overwrite(root_dir: Fd, output_path: &ZStr) -> Option<ExecutableFile> {
-    use bun_sys::O;
-    // `NONBLOCK`: opening a pipe waits for its reader.
-    let flags = O::WRONLY | O::CLOEXEC | O::NOFOLLOW | O::NONBLOCK;
-    let file = ExecutableFile::openat(root_dir, output_path, flags, 0).ok()?;
-    let stat = Syscall::fstat(file.fd()).ok()?;
-    let has_one_name = stat.st_nlink == 1;
-    (bun_sys::is_regular_file(stat.st_mode as _) && has_one_name).then_some(file)
-}
-
-#[cfg(not(windows))]
-fn overwrite(existing: Fd, contents: Fd) -> bun_sys::Result<()> {
-    Syscall::set_file_offset(contents, 0)?;
-    Syscall::ftruncate(existing, 0)?;
-    Syscall::copy_file(contents, existing)?;
-    let _ = Syscall::fchmod(existing, 0o755);
-    Ok(())
-}
-
 pub fn to_executable(
     target: &CompileTarget,
     output_files: &[OutputFile],
@@ -3151,6 +3166,7 @@ pub fn to_executable(
             )));
         }
     };
+    // Beside the output file, so that a rename puts it in place.
     let mut temp_name_buf = bun_paths::path_buffer_pool::get();
     let temp_name = match bun_fs::FileSystem::tmpname(
         b"bun-build",
@@ -3170,54 +3186,29 @@ pub fn to_executable(
             )));
         }
     };
-    // Beside the output file, so that a rename puts it in place.
     let temp_path = path::Path::from_parts(&[output_path.dirname().unwrap_or(b""), temp_name]);
-    let temporary = TemporaryExecutable::create(&self_exe, root_dir, temp_path);
-    // A directory that takes no new file may still have an executable that can be written over.
+    #[cfg(windows)]
+    let temp_w = bun_sys::win32_path(&temp_path, bun_sys::Tag::rename)?;
+    #[cfg(windows)]
+    let _unfinished = UnfinishedFile::new(&temp_w);
     #[cfg(not(windows))]
-    let overwritten = match &temporary {
-        Ok(_) => None,
-        Err(_) => open_to_overwrite(root_dir, &output_path),
-    };
-    #[cfg(not(windows))]
-    let temporary = if overwritten.is_some() {
-        let tmpdir = bun_bundler::bun_fs::RealFS::tmpdir_path();
-        let temp_path = path::Path::from_parts(&[tmpdir, temp_name]);
-        TemporaryExecutable::create(&self_exe, Fd::cwd(), temp_path).or(temporary)
-    } else {
-        temporary
-    };
-    let temporary = match temporary {
-        Ok(temporary) => temporary,
-        Err(err) => {
-            let mut buf = bun_paths::path_buffer_pool::get();
-            let directory = match output_path.dirname() {
-                Some(directory) => directory,
-                None => bun_sys::get_fd_path(root_dir, &mut buf).map_or(&b"."[..], |path| path),
-            };
-            return Ok(CompileResult::fail_fmt(format_args!(
-                "failed to create a temporary file in {}: {}",
-                bstr::BStr::new(directory),
-                bstr::BStr::new(err.name())
-            )));
-        }
-    };
-    let injected = inject(
+    let _unfinished = UnfinishedFile::new(root_dir, &temp_path);
+    let Some(injected) = inject(
         &mut payload,
         &self_exe,
         windows_options,
         target,
-        &temporary,
+        root_dir,
+        &temp_path,
         &mut injection,
-    );
-    if injected.is_none() {
+    ) else {
         // inject() has already printed the specific error.
         return Ok(CompileResult::fail_fmt(format_args!(
             "failed to write compiled executable {}",
             bstr::BStr::new(outfile)
         )));
-    }
-    let fd = temporary.file.fd();
+    };
+    let fd = injected.file.fd();
     additions.details = injection.into_details(fd);
     debug_assert!(fd.kind() == bun_sys::FdKind::System);
 
@@ -3229,11 +3220,10 @@ pub fn to_executable(
 
     #[cfg(windows)]
     {
-        let temp_w = bun_sys::win32_path(&temporary.path, bun_sys::Tag::rename)?;
         let dest_w = bun_sys::win32_path(&output_path, bun_sys::Tag::rename)?;
 
         // Close the file handle before moving (Windows requires this)
-        drop(temporary.file);
+        drop(injected.file);
 
         use bun_sys::windows::{self, Win32ErrorExt as _};
         if let Err(err) = windows::MoveFileExW(
@@ -3254,7 +3244,7 @@ pub fn to_executable(
                 err
             )));
         }
-        temporary.path.keep();
+        injected.temp_path.keep();
 
         // Set Windows icon and/or metadata using unified function
         if windows_options.icon.is_some()
@@ -3285,24 +3275,16 @@ pub fn to_executable(
 
     #[cfg(not(windows))]
     {
-        let rename = || Syscall::renameat(root_dir, &temporary.path, root_dir, &output_path);
-        let placed = match overwritten {
-            Some(existing) => overwrite(existing.fd(), fd),
-            None => rename().or_else(|err| match err.get_errno() {
-                // An empty directory is replaced.
-                E::EISDIR => {
-                    let _ = Syscall::rmdirat(root_dir, &output_path);
-                    rename()
-                }
-                // In a sticky directory only the owner of a file can replace it.
-                E::EPERM | E::EACCES => match open_to_overwrite(root_dir, &output_path) {
-                    Some(existing) => overwrite(existing.fd(), fd),
-                    None => Err(err),
-                },
-                _ => Err(err),
-            }),
-        };
-        if let Err(e) = placed {
+        let rename = || Syscall::renameat(root_dir, &temp_path, root_dir, &output_path);
+        let renamed = rename().or_else(|err| {
+            if err.get_errno() != E::EISDIR {
+                return Err(err);
+            }
+            // An empty directory is replaced.
+            let _ = Syscall::rmdirat(root_dir, &output_path);
+            rename()
+        });
+        if let Err(e) = renamed {
             if e.get_errno() == bun_errno::SystemErrno::EISDIR {
                 return Ok(CompileResult::fail_fmt(format_args!(
                     "{} is a directory. Please choose a different --outfile or delete the directory",
@@ -3310,12 +3292,15 @@ pub fn to_executable(
                 )));
             } else {
                 return Ok(CompileResult::fail_fmt(format_args!(
-                    "failed to write {}: {}",
+                    "failed to rename {} to {}: {}",
+                    bstr::BStr::new(temp_path.as_bytes()),
                     bstr::BStr::new(outfile),
                     bstr::BStr::new(e.name())
                 )));
             }
         }
+        injected.temp_path.keep();
+
         Ok(CompileResult::Success)
     }
 }

@@ -47,7 +47,7 @@ impl UnfinishedFile {
         file
     }
 
-    /// To be called before the file is made. Whoever opens it has to let others delete it.
+    /// To be called before the file is made.
     #[cfg(windows)]
     pub fn new(path: &WStr) -> Self {
         let mut path = path.as_slice().to_vec();
@@ -104,10 +104,20 @@ struct OwnedPath(Vec<u16>);
 #[cfg(windows)]
 impl OwnedPath {
     fn remove(&self) {
+        use bun_windows_sys::{BOOL, FALSE, Win32Error};
         #[link(name = "kernel32")]
         unsafe extern "system" {
-            safe fn DeleteFileW(path: WStrRef<'_>) -> bun_windows_sys::BOOL;
+            safe fn DeleteFileW(path: WStrRef<'_>) -> BOOL;
         }
-        DeleteFileW(WStr::from_slice_with_nul(&self.0).into());
+        let path = WStr::from_slice_with_nul(&self.0);
+        // `CopyFileW` lets nobody else delete the file that it writes.
+        for _ in 0..100 {
+            if DeleteFileW(path.into()) != FALSE
+                || Win32Error::get() != Win32Error::SHARING_VIOLATION
+            {
+                return;
+            }
+            std::thread::sleep(core::time::Duration::from_millis(10));
+        }
     }
 }

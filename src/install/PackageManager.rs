@@ -2079,6 +2079,36 @@ pub fn project_directory(cwd: &[u8]) -> Option<&[u8]> {
     .map(|(project, _)| project)
 }
 
+/// If the project's file system has no links, makes this install use the hoisted linker and copy
+/// what it would link.
+#[cfg(windows)]
+fn copy_if_links_are_unsupported(options: &mut Options) {
+    use crate::package_install::{FILE_SYSTEM_WITHOUT_LINKS, FileSystemWithoutLinks};
+    use bun_install_types::NodeLinker::NodeLinker;
+
+    let top_level_dir = Path::from_top_level_dir();
+    let Some(name) = bun_sys::windows::file_system_without_links(&top_level_dir) else {
+        return;
+    };
+    // A network file system can have links without saying so.
+    let mut probe = Path::from_top_level_dir();
+    probe.push_fmt(format_args!(".bun-link-{:x}", bun_core::fast_random()));
+    let target = Path::from_parts(&[&top_level_dir, b"node_modules"]);
+    let Err(err) = bun_sys::symlink_or_junction(&probe, &target, None) else {
+        let _ = bun_sys::rmdir(&probe);
+        return;
+    };
+    // The volume reports `ERROR_INVALID_FUNCTION`, which maps to `EISDIR`.
+    if !matches!(err.get_errno(), bun_sys::E::EISDIR | bun_sys::E::ENOTSUP) {
+        return;
+    }
+    let _ = FILE_SYSTEM_WITHOUT_LINKS.set(FileSystemWithoutLinks {
+        name,
+        replaces_isolated: options.node_linker == NodeLinker::Isolated,
+    });
+    options.node_linker = NodeLinker::Hoisted;
+}
+
 /// Returns `&'static mut PackageManager` — the process-singleton (held in
 /// `holder::RAW_PTR`) is leaked for the process lifetime and `init()` is called
 /// exactly once on the single CLI dispatch thread. Every
@@ -2446,6 +2476,8 @@ pub fn init(
             [None, None],
             subcommand,
         )?;
+        #[cfg(windows)]
+        copy_if_links_are_unsupported(&mut manager.options);
 
         // `install.prefer = "offline"` in bunfig (also what `bun --prefer-offline` sets
         // for the runtime's auto-install) means prefer-offline for `bun install` too,

@@ -1,13 +1,9 @@
 use core::cell::Cell;
-#[cfg(windows)]
-use core::sync::atomic::AtomicBool;
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use bun_collections::{ArrayHashMap, DynamicBitSet};
 use bun_core::strings;
 use bun_core::{MutableString, ZStr};
-#[cfg(windows)]
-use bun_install_types::NodeLinker::NodeLinker;
 #[cfg(windows)]
 use bun_paths::OSPath;
 use bun_paths::{self as path, OSPathSlice};
@@ -82,6 +78,8 @@ pub struct Summary {
     pub(crate) places: Vec<(u64, PackageID)>,
 
     pub(crate) offline_misses: OfflineMisses,
+
+    pub(crate) copied_workspaces: Vec<crate::package_installer::CopiedWorkspace>,
 }
 
 /// Only used with `--offline`. Has one entry per folder. `report_offline_misses` decides which ones
@@ -360,44 +358,54 @@ fn long_os_path(parts: &[&[u8]]) -> OSPath {
     path
 }
 
-/// The file system of `directory`, if `err`, from creating a link in it, means that the file system
-/// has no links.
-#[cfg(windows)]
-pub(crate) fn file_system_without_links(directory: &[u8], err: &sys::Error) -> Option<String> {
-    // The volume reports `ERROR_INVALID_FUNCTION`, which maps to `EISDIR`.
-    if !matches!(err.get_errno(), sys::E::EISDIR | sys::E::ENOTSUP) {
-        return None;
-    }
-    sys::windows::file_system_without_links(&path::Path::from(directory))
+/// The project's file system has no links, so packages are copied instead.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) struct FileSystemWithoutLinks {
+    /// Such as `exFAT`.
+    pub(crate) name: String,
+    /// The isolated linker was asked for.
+    pub(crate) replaces_isolated: bool,
 }
 
-/// Only the first call prints.
-#[cfg(windows)]
-pub(crate) fn report_file_system_without_links(
-    directory: &[u8],
-    file_system: &str,
-    linker: NodeLinker,
-) {
-    static REPORTED: AtomicBool = AtomicBool::new(false);
-    if REPORTED.swap(true, Ordering::Relaxed) {
-        return;
+/// Only set on Windows.
+pub(crate) static FILE_SYSTEM_WITHOUT_LINKS: std::sync::OnceLock<FileSystemWithoutLinks> =
+    std::sync::OnceLock::new();
+
+pub(crate) static COPIED_INSTEAD_OF_LINKING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn copies_instead_of_linking() -> bool {
+    FILE_SYSTEM_WITHOUT_LINKS.get().is_some()
+}
+
+/// Copies the folder at the absolute path `src` to `dest_name` in `dest`, whose path is
+/// `dest_path`.
+pub(crate) fn copy_instead_of_linking(
+    src: &[u8],
+    dest: &Dir,
+    #[cfg_attr(not(windows), expect(unused_variables))] dest_path: &[u8],
+    dest_name: &ZStr,
+    with_node_modules: bool,
+) -> InstallResult {
+    let mut dest_buf = bun_paths::path_buffer_pool::get();
+    // Otherwise the copy would contain itself.
+    let contains_dest = sys::get_fd_path(dest.fd(), &mut dest_buf).map_or(true, |real_dest| {
+        path::strip_prefix(&*real_dest, src).is_some()
+    });
+    let mut skip_dirs: Vec<&OSPathSlice> = vec![bun_paths::os_path_literal!(".git")];
+    if contains_dest || !with_node_modules {
+        skip_dirs.push(bun_paths::os_path_literal!("node_modules"));
     }
-    bun_core::output::err_generic(
-        "cannot create links in \"{}\": its file system ({}) supports neither symlinks nor junctions",
-        (
-            bun_core::fmt::escape_control_chars(directory),
-            bun_core::fmt::escape_control_chars(file_system.as_bytes()),
-        ),
-    );
-    bun_core::note!(
-        "workspaces, \"link:\" dependencies and the isolated linker need links, for example on a local NTFS or ReFS volume"
-    );
-    if linker == NodeLinker::Isolated {
-        bun_core::note!(
-            "without workspaces and \"link:\" dependencies, --linker=hoisted does not need links"
-        );
+    COPIED_INSTEAD_OF_LINKING.store(true, Ordering::Relaxed);
+    PackageFiles {
+        cache_dir: Fd::cwd(),
+        cache_dir_path: b"",
+        cache_dir_subpath: &path::Path::from(src),
+        #[cfg(windows)]
+        destination_dir_path: dest_path,
+        destination_dir_subpath: dest_name,
     }
-    bun_core::output::flush();
+    .install_with_copyfile(dest, &skip_dirs)
+    .report()
 }
 
 /// Open a directory handle relative to `dir`.
@@ -1077,6 +1085,11 @@ impl<'a> PackageInstall<'a> {
                 &|tag| tarball_tag_matches(tag, integrity, skips_verify),
                 root_node_modules_dir,
             ),
+            resolution::Tag::Root | resolution::Tag::Symlink | resolution::Tag::Workspace
+                if copies_instead_of_linking() =>
+            {
+                false
+            }
             resolution::Tag::Root => self.verify_directory_exists(root_node_modules_dir),
             resolution::Tag::Symlink | resolution::Tag::Workspace => {
                 self.verify_link(root_node_modules_dir)
@@ -1553,7 +1566,10 @@ impl PackageFiles<'_> {
             if let Err(windows::Win32Error::FILE_EXISTS | windows::Win32Error::ALREADY_EXISTS) =
                 result
             {
-                let _ = sys::unlink_w(dest);
+                if sys::unlink_w(dest).is_err() {
+                    // It also deletes a read-only file.
+                    let _ = sys::unlink(&path::Path::from(&dest[..]));
+                }
                 result = windows::CopyFileW(src, dest, true);
             }
             result.map_err(|err| copy_failed(err.to_e().into(), entry_path, &mut failed_file))
@@ -1792,6 +1808,7 @@ impl<'a> PackageInstall<'a> {
         &mut self,
         skip_delete: bool,
         destination_dir: &Dir,
+        resolution_tag: resolution::Tag,
         total_tasks: &Cell<u32>,
     ) -> InstallResult {
         // If this fails, we don't care.
@@ -1799,10 +1816,13 @@ impl<'a> PackageInstall<'a> {
         if !skip_delete && self.destination_dir_subpath.as_bytes() != b"." {
             self.uninstall_before_install(destination_dir, total_tasks);
         }
-        self.link_into(destination_dir)
+        // See `package_installer::copy_workspaces`.
+        let with_node_modules = resolution_tag != resolution::Tag::Workspace;
+        self.link_into(destination_dir, with_node_modules)
     }
 
-    fn link_into(&mut self, destination_dir: &Dir) -> InstallResult {
+    /// `with_node_modules` matters if the folder is copied, because it cannot be linked.
+    fn link_into(&mut self, destination_dir: &Dir, with_node_modules: bool) -> InstallResult {
         let dest_path = self.destination_dir_subpath;
         // `None` when there is no directory component.
         let subdir = path::dirname(dest_path.as_bytes());
@@ -1851,6 +1871,15 @@ impl<'a> PackageInstall<'a> {
                 }
             }
         };
+        if copies_instead_of_linking() {
+            return copy_instead_of_linking(
+                to_path,
+                destination_dir,
+                &self.node_modules.path,
+                dest_path,
+                with_node_modules,
+            );
+        }
         // When we're linking on Windows, we want to avoid keeping the source directory handle open
         #[cfg(windows)]
         {
@@ -1874,19 +1903,6 @@ impl<'a> PackageInstall<'a> {
                             Err(e) => err = e,
                             Ok(_) => break 'brk,
                         }
-                    }
-
-                    let directory = &self.node_modules.path;
-                    if let Some(file_system) = file_system_without_links(directory, &err) {
-                        report_file_system_without_links(
-                            directory,
-                            &file_system,
-                            NodeLinker::Hoisted,
-                        );
-                        return InstallResult::fail(
-                            bun_errno::SystemErrno::ENOTSUP.into(),
-                            Step::LinkingDependency,
-                        );
                     }
 
                     return InstallResult::fail(
@@ -1947,6 +1963,9 @@ impl<'a> PackageInstall<'a> {
 
     pub(crate) fn get_install_method(&self) -> Method {
         if self.cache_dir_subpath.as_bytes() == b"." {
+            if copies_instead_of_linking() {
+                return Method::Copyfile;
+            }
             Method::Symlink
         } else {
             Self::supported_method()
@@ -2051,7 +2070,7 @@ impl<'a> PackageInstall<'a> {
                 destination_dir_subpath: &dest,
                 ..*self
             }
-            .link_into(destination_dir);
+            .link_into(destination_dir, true);
         }
     }
 }

@@ -1037,6 +1037,8 @@ pub fn install_with_manager(
 
     if runs_root_scripts {
         run_root_lifecycle_scripts(manager, log_level)?;
+        install_summary.fail +=
+            crate::package_installer::copy_workspaces(&install_summary.copied_workspaces);
     }
 
     if log_level != Options::LogLevel::Silent {

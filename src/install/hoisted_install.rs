@@ -13,7 +13,9 @@ use crate::PackageManager;
 use crate::bin_real as bin;
 use crate::lockfile::tree;
 use crate::package_install;
-use crate::package_installer::{DeferredLinks, NodeModulesFolder, PackageInstaller, TreeContext};
+use crate::package_installer::{
+    DeferredLinks, NodeModulesFolder, PackageInstaller, TreeContext, copy_workspaces,
+};
 use crate::package_manager::{self, WorkspaceFilter};
 use crate::package_manager_real::run_tasks::{Caller, run_tasks};
 use crate::prune::LinkedNodeModules;
@@ -351,6 +353,7 @@ pub(crate) fn install_hoisted_packages(
                 skip_verify_installed_version_number,
                 skip_delete,
                 workspaces_seen: Vec::new(),
+                refreshes_copy: false,
                 summary: &mut summary,
                 successfully_installed: Bitset::init_empty(pkg_len)?,
                 tree_ids_to_trees_the_id_depends_on,
@@ -402,7 +405,7 @@ pub(crate) fn install_hoisted_packages(
                 link_deferred(mgr_ptr, &mut installer, log_level)?;
             }
 
-            installer.node_modules.set_path(node_modules.relative_path);
+            installer.set_tree_path(node_modules.tree_id, node_modules.relative_path);
             installer.node_modules.tree_id = node_modules.tree_id;
             let mut remaining: &[DependencyID] = node_modules.dependencies;
             installer.set_inside_replaced_folder(node_modules.tree_id);
@@ -485,6 +488,8 @@ pub(crate) fn install_hoisted_packages(
 
             this.sleep();
         }
+        let failed = copy_workspaces(&installer.summary.copied_workspaces);
+        installer.summary.fail += failed;
         installer.link_bins_after_scripts();
         // Bin linking reads `successfully_installed`, so move it into the summary only afterwards.
         installer.summary.successfully_installed =
@@ -495,5 +500,32 @@ pub(crate) fn install_hoisted_packages(
         }
     }
 
+    if packages_to_install.is_none() && log_level != package_manager::Options::LogLevel::Silent {
+        warn_about_copied_links();
+    }
+
     Ok(summary)
+}
+
+fn warn_about_copied_links() {
+    let Some(file_system) = package_install::FILE_SYSTEM_WITHOUT_LINKS.get() else {
+        return;
+    };
+    let has_copies = package_install::COPIED_INSTEAD_OF_LINKING.load(Ordering::Relaxed);
+    if !has_copies && !file_system.replaces_isolated {
+        return;
+    }
+    bun_core::warn!(
+        "this file system ({}) supports neither symlinks nor junctions, so packages are copied instead of linked",
+        bun_core::fmt::escape_control_chars(file_system.name.as_bytes()),
+    );
+    if file_system.replaces_isolated {
+        bun_core::note!("the isolated linker needs links, so the hoisted linker was used");
+    }
+    if has_copies {
+        bun_core::note!(
+            "run \"bun install\" again after changing a workspace or \"link:\" dependency"
+        );
+    }
+    Output::flush();
 }

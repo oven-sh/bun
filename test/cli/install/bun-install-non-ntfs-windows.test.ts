@@ -14,12 +14,13 @@ import {
   readFileSync,
   renameSync,
   rmdirSync,
+  rmSync,
   statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 // `net session` exits non-zero with "Access is denied" unless the process is
 // elevated; diskpart's `create vdisk` / `attach vdisk` need elevation too.
@@ -155,8 +156,8 @@ describe.skipIf(!isElevatedWindows)("bun install on a non-NTFS Windows volume", 
     }
   }, 60_000); // diskpart creates, formats and mounts a volume
 
-  test("names the file system when a package cannot be linked on an exFAT volume", async () => {
-    using dir = tempDir("install-exfat", { cache: {}, volume: {} });
+  test("copies what it cannot link on an exFAT volume", async () => {
+    using dir = tempDir("install-exfat", { volume: {} });
     const root = String(dir);
     const mount = join(root, "volume");
     const vhd = join(root, "exfat.vhd");
@@ -172,69 +173,106 @@ describe.skipIf(!isElevatedWindows)("bun install on a non-NTFS Windows volume", 
       expect(created).toEqual({ exitCode: 0, output: expect.any(String) });
       expect(fileSystemOf(mount)).toBe("exFAT");
 
-      const install = async (name: string, files: Record<string, object>, linker: string, cache: string) => {
-        const project = join(mount, name);
-        mkdirSync(project);
-        for (const [path, json] of Object.entries(files)) {
-          mkdirSync(join(project, path, ".."), { recursive: true });
-          writeFileSync(join(project, path), JSON.stringify(json));
-        }
-        copyFileSync(join(import.meta.dir, "bar-0.0.2.tgz"), join(project, "bar-0.0.2.tgz"));
+      const run = async (project: string, args: string[], cache = join(root, "cache")) => {
         await using proc = Bun.spawn({
-          cmd: [bunExe(), "install", `--linker=${linker}`],
+          cmd: [bunExe(), ...args],
           cwd: project,
           env: { ...bunEnv, BUN_INSTALL_CACHE_DIR: cache },
           stdout: "pipe",
           stderr: "pipe",
         });
-        const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-        // The isolated linker tries to create this link first.
-        expect(readdirSync(project).filter(entry => entry.startsWith(".bun-link"))).toEqual([]);
-        return { project, stderr, exitCode };
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect({ project, args, stderr, exitCode }).toEqual({
+          project,
+          args,
+          stderr: expect.not.stringContaining("EISDIR"),
+          exitCode: 0,
+        });
+        return { stdout, stderr };
       };
-
-      const cache = join(root, "cache");
-      const workspaces = {
-        "package.json": { name: "root", workspaces: ["packages/*"], dependencies: { a: "workspace:*" } },
-        "packages/a/package.json": { name: "a", version: "1.0.0" },
-        "packages/b/package.json": { name: "b", version: "1.0.0" },
-        "node_modules/existing/package.json": { name: "existing" },
+      const create = (name: string, files: Record<string, string | object>) => {
+        const project = join(mount, name);
+        for (const [path, contents] of Object.entries(files)) {
+          mkdirSync(join(project, path, ".."), { recursive: true });
+          writeFileSync(join(project, path), typeof contents === "string" ? contents : JSON.stringify(contents));
+        }
+        return project;
       };
-      const link = {
-        "package.json": { name: "root", dependencies: { a: "link:./a" } },
-        "a/package.json": { name: "a", version: "1.0.0" },
-      };
-      const tarball = { "package.json": { name: "root", dependencies: { bar: "file:./bar-0.0.2.tgz" } } };
+      const copied = `run "bun install" again after changing`;
+      const tgz = (name: string) => join(import.meta.dir, name).replaceAll("\\", "/");
+      const tarball = { "package.json": { name: "root", dependencies: { bar: `file:${tgz("bar-0.0.2.tgz")}` } } };
 
       await Promise.all([
-        ...(
-          [
-            ["workspaces-hoisted", workspaces, "hoisted"],
-            ["workspaces-isolated", workspaces, "isolated"],
-            ["link-hoisted", link, "hoisted"],
-            ["link-isolated", link, "isolated"],
-            ["tarball-isolated", tarball, "isolated"],
-          ] as const
-        ).map(async ([name, files, linker]) => {
-          const { project, stderr, exitCode } = await install(name, files, linker, cache);
-          expect({ name, stderr, reports: stderr.split("its file system (exFAT)").length - 1, exitCode }).toEqual({
-            name,
-            stderr: expect.not.stringContaining("EISDIR"),
-            reports: 1,
-            exitCode: 1,
+        ...["auto", "isolated", "hoisted"].map(async linker => {
+          const project = create(`workspaces-${linker}`, {
+            "package.json": {
+              name: "root",
+              workspaces: ["packages/*"],
+              // The root's `dep` is not the one that `a` depends on.
+              dependencies: { a: "workspace:*", dep: "file:./dep" },
+            },
+            "dep/package.json": { name: "dep", version: "1.0.0" },
+            "packages/a/package.json": {
+              name: "a",
+              version: "1.0.0",
+              scripts: { postinstall: `${JSON.stringify(bunExe())} script.js` },
+              dependencies: { dep: `file:${tgz("bar-0.0.2.tgz")}` },
+            },
+            "packages/a/index.js": "module.exports = 'first ' + require('dep/package.json').name;",
+            "packages/a/script.js":
+              "require('fs').writeFileSync('made.js', 'module.exports = ' + JSON.stringify(__dirname))",
+            "packages/b/package.json": { name: "b", version: "1.0.0", dependencies: { a: "workspace:*" } },
+            "packages/b/index.js": "console.log(require('a'))",
           });
-          // The isolated linker leaves node_modules alone.
-          if (name === "workspaces-isolated") {
-            expect(readdirSync(join(project, "node_modules"))).toEqual(["existing"]);
-          }
+          const args = linker === "auto" ? ["install"] : ["install", `--linker=${linker}`];
+          const { stderr } = await run(project, args);
+          expect(stderr).toContain(copied);
+          expect(stderr.includes("the hoisted linker was used")).toBe(linker === "isolated");
+          expect((await run(project, ["packages/b/index.js"])).stdout).toBe("first bar\n");
+          // The workspace itself resolves its own dependencies too.
+          expect((await run(project, ["-p", "require('./packages/a')"])).stdout).toBe("first bar\n");
+
+          // The script ran in the workspace, and the copy has what it made.
+          const { stdout } = await run(project, ["-p", "require('a/made.js')"]);
+          expect(basename(dirname(stdout.trim()))).toBe("packages");
+          expect(readdirSync(project).filter(entry => entry.startsWith(".bun-link"))).toEqual([]);
+
+          // The next install copies the workspace again.
+          writeFileSync(
+            join(project, "packages", "a", "index.js"),
+            "module.exports = 'second ' + require('dep/package.json').name;",
+          );
+          await run(project, args);
+          expect((await run(project, ["packages/b/index.js"])).stdout).toBe("second bar\n");
+
+          rmSync(join(project, "packages", "b"), { recursive: true });
+          await run(project, args);
+          expect(existsSync(join(project, "node_modules", "b"))).toBe(false);
         }),
-        // What the error suggests works, with the cache on the same volume too.
-        ...[
-          ["tarball-hoisted", cache],
-          ["tarball-hoisted-cache", join(mount, "cache")],
-        ].map(async ([name, cacheDir]) => {
-          const { project, stderr, exitCode } = await install(name, tarball, "hoisted", cacheDir);
-          expect({ name, stderr, exitCode }).toEqual({ name, stderr: expect.any(String), exitCode: 0 });
+        ...["isolated", "hoisted"].map(async linker => {
+          const project = create(`link-${linker}`, {
+            "package.json": { name: "root", dependencies: { a: "link:./a" } },
+            "a/package.json": { name: "a", version: "1.0.0" },
+            "a/index.js": "module.exports = 'linked'",
+          });
+          const { stderr } = await run(project, ["install", `--linker=${linker}`]);
+          expect(stderr).toContain(copied);
+          expect((await run(project, ["-p", "require('a')"])).stdout).toBe("linked\n");
+        }),
+        ...["link:.", "file:."].map(async (version, index) => {
+          const project = create(`self-${index}`, {
+            "package.json": { name: "root", dependencies: { self: version } },
+            "index.js": "module.exports = 'self'",
+          });
+          for (let i = 0; i < 2; i++) await run(project, ["install"]);
+          expect((await run(project, ["-p", "require('self')"])).stdout).toBe("self\n");
+          expect(existsSync(join(project, "node_modules", "self", "node_modules"))).toBe(false);
+        }),
+        ...["isolated", "hoisted"].map(async linker => {
+          const project = create(`tarball-${linker}`, tarball);
+          // The cache is on the same volume.
+          const { stderr } = await run(project, ["install", `--linker=${linker}`], join(mount, `cache-${linker}`));
+          expect(stderr).not.toContain(copied);
           expect(existsSync(join(project, "node_modules", "bar", "package.json"))).toBe(true);
         }),
       ]);

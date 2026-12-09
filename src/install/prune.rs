@@ -1102,7 +1102,10 @@ impl<'a> HoistedTree<'a> {
         }
         match res.tag {
             ResolutionTag::Symlink | ResolutionTag::Workspace => {
-                return if kind == EntryKind::SymLink {
+                return if kind == EntryKind::SymLink
+                    || (kind == EntryKind::Directory
+                        && crate::package_install::copies_instead_of_linking())
+                {
                     Installed::Matches
                 } else {
                     Installed::Mismatch

@@ -20,6 +20,13 @@ A column is a label, then environment variables. `%n` in a variable or a build f
 | `p99`, `start`         | Milliseconds of latency with 32 connections, and to the first response                                |
 | `wake`                 | Milliseconds for the first answer after being idle                                                    |
 
+To build with layout profiles:
+
+```sh
+bun bench/compiler/memory/run.ts run after,BUN_JSC_aotLayoutProfilePath=$PWD/%n.layouts --rounds 1 --idle 0
+bun bench/compiler/memory/run.ts build packed <bun> -- --aot-order=$PWD/%n.layouts
+```
+
 ## Settings
 
 | Variable                             | Default | What it does                                                                                                              |

@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/objects-take-the-room-of-what-they-hold.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
   "aot/a-heap-stays-close-to-what-is-live.test.ts": {
     "default": 3000,
     "asan": 12000

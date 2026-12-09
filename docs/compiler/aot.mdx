@@ -174,6 +174,27 @@ await Bun.build({
 - Recording works on Linux, in executables built with `--aot-record-order`. A recording run is several times slower.
 - `%p` in `BUN_AOT_ORDER_OUT` becomes the process id. `Worker` threads are recorded too.
 
+### Shrink objects by a recorded run
+
+<Warning>This is experimental.</Warning>
+
+A layout profile records which properties your objects have and which kinds of values they hold. With it, Bun stores references and integers in 4 bytes and booleans in 1, gives properties that are added later a place in the object, and moves rarely used ones out of it.
+
+```sh
+bun compile ./cli.ts --outfile myapp
+BUN_JSC_aotLayoutProfilePath=myapp.layouts ./myapp typical-input
+bun compile ./cli.ts --aot-order=myapp.layouts --outfile myapp
+```
+
+- **Use it for programs that keep many objects**, such as compilers and language servers. A server with a small heap saves almost nothing and can get about 10% slower.
+- **Record typical work.** A value of a kind that the recording did not see still works, but that object becomes larger and slower.
+- **Record again when the code or the version of Bun changes**, with an executable that was built without a layout profile.
+- Bun looks at the heap of the main thread before each garbage collection, and counts what survived an earlier one. A run needs at least two collections.
+- `%p` in the path becomes the process id. Use it if the program starts copies of itself.
+- With a profile, arrays that seem to stay empty get no storage. Creating many `[]` and filling them much later is slower.
+- The profile contains counts and property names that appear in your code. It contains no values.
+- To use both kinds of profile, list both: `--aot-order=myapp.order,myapp.layouts`.
+
 ## Read next
 
 - [Types](/compiler/types): how your types change the compiled program.

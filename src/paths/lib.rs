@@ -459,6 +459,8 @@ pub mod fs {
         pub dir: &'a [u8],
         /// includes the leading `.`; extensionless files report `""`
         pub ext: &'a [u8],
+        /// What follows the separator that ends the directory, also when `dir` is empty because
+        /// that directory is the root. The whole path if it has no directory. Empty for a root.
         pub filename: &'a [u8],
     }
 
@@ -550,29 +552,33 @@ pub mod fs {
             let mut path = path_;
             let mut base = path;
             let ext: &[u8];
-            let mut dir = path;
-            let mut is_absolute = true;
+            let mut dir: &[u8] = b"";
+            let mut filename = path_;
             let has_disk_designator = cfg!(windows)
                 && path.len() > 2
                 && path[1] == b':'
                 && path[0].is_ascii_alphabetic()
                 && is_sep(path[2]);
-            if has_disk_designator {
-                path = &path[2..];
-            }
+            let disk_designator_len = if has_disk_designator { 2 } else { 0 };
+            path = &path[disk_designator_len..];
 
             while let Some(i) = last_index_of_sep::<Host>(path) {
                 // Stop if we found a non-trailing slash
                 if i + 1 != path.len() && path.len() > i + 1 {
                     base = &path[i + 1..];
-                    dir = &path[0..i];
-                    is_absolute = false;
+                    dir = &path_[..disk_designator_len + i];
+                    filename = &path_[disk_designator_len + i + 1..];
                     break;
                 }
 
                 // Ignore trailing slashes
                 path = &path[0..i];
                 base = path;
+                // Nothing but separators: a root.
+                if i == 0 {
+                    filename = b"";
+                    break;
+                }
             }
 
             // Strip off the extension
@@ -582,20 +588,6 @@ pub mod fs {
             } else {
                 ext = b"";
             }
-
-            if is_absolute {
-                dir = b"";
-            }
-
-            if !is_absolute && has_disk_designator {
-                dir = &path_[0..dir.len() + 2];
-            }
-
-            let filename = if !dir.is_empty() {
-                &path_[dir.len() + 1..]
-            } else {
-                path_
-            };
 
             PathName {
                 dir,

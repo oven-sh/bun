@@ -1818,3 +1818,52 @@ fn write_fmt_rolls_back_when_display_ignores_error() {
     );
     assert_eq!(path.as_bytes_with_nul(), b"a\0");
 }
+
+#[test]
+fn path_name_parts() {
+    use crate::fs::PathName;
+
+    // path, dir, base, ext, filename
+    let rows: &[[&str; 5]] = &[
+        ["", "", "", "", ""],
+        ["a.js", "", "a", ".js", "a.js"],
+        ["a/", "", "a", "", "a/"],
+        ["./a.js", ".", "a", ".js", "a.js"],
+        ["/p/a.js", "/p", "a", ".js", "a.js"],
+        ["/p/q/", "/p", "q", "", "q/"],
+        ["//a.js", "/", "a", ".js", "a.js"],
+        // In the root `dir` is empty, and the name is what it is in any other directory.
+        ["/a.js", "", "a", ".js", "a.js"],
+        ["/a.js/", "", "a", ".js", "a.js/"],
+        ["/package.json", "", "package", ".json", "package.json"],
+        ["/.gitignore", "", "", ".gitignore", ".gitignore"],
+        // A root has no name.
+        ["/", "", "", "", ""],
+        ["//", "", "", "", ""],
+        #[cfg(not(windows))]
+        ["\\a.js", "", "\\a", ".js", "\\a.js"],
+        #[cfg(not(windows))]
+        ["C:\\a.js", "", "C:\\a", ".js", "C:\\a.js"],
+        #[cfg(windows)]
+        ["\\a.js", "", "a", ".js", "a.js"],
+        #[cfg(windows)]
+        ["C:\\a.js", "C:", "a", ".js", "a.js"],
+        #[cfg(windows)]
+        ["C:\\p\\a.js", "C:\\p", "a", ".js", "a.js"],
+        #[cfg(windows)]
+        ["C:a.js", "", "C:a", ".js", "C:a.js"],
+        #[cfg(windows)]
+        ["C:\\", "", "", "", ""],
+    ];
+    for &[path, dir, base, ext, filename] in rows {
+        let name = PathName::init(path.as_bytes());
+        let parts = [name.dir, name.base, name.ext, name.filename].map(text);
+        assert_eq!(parts, [dir, base, ext, filename], "{path:?}");
+    }
+
+    let dir_of =
+        |path: &'static str| text(PathName::init(path.as_bytes()).dir_with_trailing_slash());
+    assert_eq!(dir_of("/p/a.js"), "/p/");
+    #[cfg(windows)]
+    assert_eq!(dir_of("C:\\a.js"), "C:\\");
+}

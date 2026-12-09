@@ -239,10 +239,14 @@ mod tests {
         ];
         for path in jsonc_paths {
             assert_eq!(loader_by_name(path), Loader::Jsonc);
+            let in_the_root = &path[b"/project".len()..];
+            assert_eq!(loader_by_name(in_the_root), Loader::Jsonc);
         }
         assert_eq!(loader_by_name(b"/project/data.json"), Loader::Json);
         assert_eq!(loader_by_name(b"/project/my-tsconfig.json"), Loader::Json);
         assert_eq!(loader_by_name(b"/project/tsconfig.ts"), Loader::Ts);
+        assert_eq!(loader_by_name(b"/data.json"), Loader::Json);
+        assert_eq!(loader_by_name(b"/my-tsconfig.json"), Loader::Json);
     }
 
     #[test]

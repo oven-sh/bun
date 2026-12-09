@@ -1,5 +1,5 @@
 import { fileURLToPath, Loader } from "bun";
-import { describe, expect } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import fs, { readdirSync } from "node:fs";
 import { join } from "path";
 import { itBundled } from "./expectBundled";
@@ -364,6 +364,32 @@ describe("bundler", async () => {
       expect(api.readFile("/out.js").split("only-once").length - 1).toBe(1);
     },
     run: { stdout: "only-once only-once" },
+  });
+
+  // itBundled writes `files` into a temporary folder. A key of `files` of Bun.build is the path itself,
+  // so these files are directly in the filesystem root.
+  describe("in the filesystem root", () => {
+    const jsonc = `{\n  // a comment\n  "name": "in-the-root",\n}`;
+
+    test.each(["package.json", "bun.lock", "tsconfig.json", "tsconfig.base.json", "jsconfig.json"])(
+      "/%s is jsonc",
+      async name => {
+        const build = await Bun.build({
+          entrypoints: ["/entry.js"],
+          files: {
+            "/entry.js": `import config from "./${name}"; console.log(config);`,
+            [`/${name}`]: jsonc,
+          },
+        });
+        const entry = build.outputs.find(output => output.kind === "entry-point")!;
+        expect(await entry.text()).toContain(`name: "in-the-root"`);
+      },
+    );
+
+    test("/data.json is json", async () => {
+      const build = await Bun.build({ entrypoints: ["/data.json"], files: { "/data.json": jsonc }, throw: false });
+      expect(build.logs.map(log => log.message)).toEqual(["JSON does not support comments"]);
+    });
   });
 
   // shim.txt loaded as js is a `module.exports = require()` redirect to

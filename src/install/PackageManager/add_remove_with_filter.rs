@@ -116,6 +116,8 @@ pub(crate) fn load_workspace_members(manager: &mut PackageManager) -> WorkspaceM
                 (BStr::new(&root_path), err.name()),
             );
         }
+        // An optimized build keeps no pointer to these past here, and LeakSanitizer would report them.
+        drop((root_path, root_name));
         Global::crash();
     }
 

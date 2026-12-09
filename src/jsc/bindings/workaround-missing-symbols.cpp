@@ -507,5 +507,3 @@ void std::__libcpp_verbose_abort(char const* format, ...) BUN_VERBOSE_ABORT_NOEX
 #undef BUN_VERBOSE_ABORT_NOEXCEPT
 
 #endif
-
-extern "C" __attribute__((weak)) void mi_thread_set_in_threadpool() {}

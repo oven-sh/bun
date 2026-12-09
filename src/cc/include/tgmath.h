@@ -11,7 +11,7 @@
 #define _TGMATH_H
 
 /* An integer counts as a double. */
-#define __bun_cc_both(suffix, like) __typeof__(0.##suffix): 0.##like, __typeof__(0.##suffix##i): 0.##like##i,
+#define __bun_cc_both(suffix, like) __typeof__(0.##suffix) : 0.##like, __typeof__(0.##suffix##i) : 0.##like##i,
 #ifdef __linux__
 #define __bun_cc_wider __bun_cc_both(f64x, L) __bun_cc_both(f128, L)
 #elif __LDBL_MANT_DIG__ > 53

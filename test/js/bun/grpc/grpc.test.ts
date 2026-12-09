@@ -529,7 +529,10 @@ describe.concurrent("errors", () => {
     }
     expect(await failure(it.client.clientStream(requests()))).toBe(mine);
     expect(await serverSide.promise).toMatchObject({ code: Status.CANCELLED });
-    expect(await failure(it.client.clientStream([{ number: "1" }]))).toBeInstanceOf(TypeError);
+    expect(await failure(it.client.clientStream([{ number: "1" }]))).toMatchObject({
+      name: "TypeError",
+      message: 'Expected an int32, received "1"',
+    });
   });
 
   test.each([

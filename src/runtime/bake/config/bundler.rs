@@ -9,6 +9,8 @@ use bun_jsc::{JSGlobalObject, JSValue, JsResult};
 #[derive(Default)]
 pub(crate) struct SplitBundlerOptions {
     pub(crate) plugin: Option<OwnedPlugin>,
+    /// The promise of the `setup()` calls that have not finished. Nothing is bundled until it settles.
+    pub(crate) plugin_setup: bun_jsc::StrongOptional,
     pub(crate) client: BuildConfigSubset,
     pub(crate) server: BuildConfigSubset,
     pub(crate) ssr: BuildConfigSubset,
@@ -83,24 +85,10 @@ impl SplitBundlerOptions {
                 }
             };
 
-            let plugin_result =
-                plugin.add_plugin(function, empty_object, JSValue::NULL, false, true)?;
-
-            if let Some(promise) = plugin_result.as_any_promise() {
-                promise.set_handled(global.vm());
-                // TODO: remove this call, replace with a promise list that must
-                // be resolved before the first bundle task can begin.
-                global
-                    .bun_vm()
-                    .wait_for_promise(promise)
-                    .map_err(|stopped| stopped.throw(global))?;
-                match promise.unwrap(global.vm(), bun_jsc::PromiseUnwrapMode::MarkHandled) {
-                    bun_jsc::PromiseResult::Pending => unreachable!("wait_for_promise returned Ok"),
-                    bun_jsc::PromiseResult::Fulfilled(_val) => {}
-                    bun_jsc::PromiseResult::Rejected(err) => {
-                        return Err(global.throw_value(err));
-                    }
-                }
+            let previous = self.plugin_setup.get().unwrap_or(JSValue::NULL);
+            let setup = plugin.add_plugin(function, empty_object, previous, false, true)?;
+            if setup.as_promise().is_some() {
+                self.plugin_setup.set(global, setup);
             }
         }
         Ok(())

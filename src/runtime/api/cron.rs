@@ -102,7 +102,7 @@ pub(crate) struct CronJob {
     /// The context of the script that called `Bun.cron()`: its ticks are that script's.
     context: jsc::ContextId,
     /// The job stops with that context, as its timers do.
-    abort_handle: AbortHandle,
+    abort_handle: jsc::AbortHandleOf<Self>,
 }
 
 /// `CronTick`, declared in `cron.bind.ts`. The promise holds it, so it must not hold a stopped job.

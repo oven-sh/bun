@@ -61,6 +61,10 @@ impl<'t> TextLocator<'t> {
         }
     }
 
+    pub fn line(&self, offset: u32) -> u32 {
+        self.starts.partition_point(|&start| start <= offset) as u32
+    }
+
     pub fn line_and_column(&self, offset: u32) -> (u32, u32) {
         let (line, character) = line_and_character(self.text, &self.starts, offset, &self.counted);
         (line + 1, character + 1)

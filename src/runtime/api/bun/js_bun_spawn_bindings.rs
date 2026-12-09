@@ -1,5 +1,4 @@
 use core::cell::Cell;
-use core::ffi::c_char;
 use core::ptr::NonNull;
 
 use crate::ipc as IPC;
@@ -15,6 +14,7 @@ use bun_jsc::{
     SystemError,
 };
 use bun_jsc::{JsCell, SysErrorJsc as _};
+use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 #[cfg(unix)]
 use bun_sys::Fd;
 use bun_sys::UV_E;
@@ -33,6 +33,7 @@ use crate::api::bun_subprocess::{
 use crate::api::bun_terminal_body::{
     self as terminal_body, InitError as TerminalInitError, Options as TerminalOptions, Terminal,
 };
+use crate::removed_feature::throw_for_removed_feature;
 use crate::webcore as WebCore;
 
 // ── local extension shims (real-body wrappers, not stubs) ───────────────────
@@ -58,13 +59,6 @@ fn subprocess_ipc_owner(ptr: *mut SubprocessT<'_>) -> Option<IPC::SendQueueOwner
 }
 
 bun_output::declare_scope!(Subprocess, hidden);
-
-// Reading the symbol address has no precondition (the value itself is a
-// rodata `const char*`); kept `safe` to match the identical declaration in
-// `runtime/shell/subproc.rs` so the two extern blocks don't diverge.
-unsafe extern "C" {
-    safe static BUN_DEFAULT_PATH_FOR_SPAWN: *const c_char;
-}
 
 struct Argv0Result {
     argv0: ZBox,
@@ -116,8 +110,9 @@ fn get_argv0(
         path
     } else if cfg!(unix) {
         // If the user explicitly passed an empty $PATH, we fallback to the OS-specific default (which libuv also does)
-        // SAFETY: BUN_DEFAULT_PATH_FOR_SPAWN is a NUL-terminated static C string.
-        unsafe { bun_core::ffi::cstr(BUN_DEFAULT_PATH_FOR_SPAWN) }.to_bytes()
+        bun_spawn::ffi::BUN_DEFAULT_PATH_FOR_SPAWN
+            .to_cstr()
+            .to_bytes()
     } else {
         b""
     };
@@ -263,14 +258,17 @@ pub(crate) fn spawn_sync(
         && result.is_ok()
         && !cx.global().has_exception()
         && let Some(runner) = crate::test_runner::jest::Jest::runner()
-        && let Some(active_file) = runner.bun_test_root.clone_active_file()
     {
-        runner.remove_active_timeout();
-        crate::test_runner::bun_test::BunTest::bun_test_timeout_callback(
-            &active_file,
-            &deadline,
-            cx.vm(),
-        );
+        removable_body_behind_value!(Test, {
+            if let Some(active_file) = runner.bun_test_root.clone_active_file() {
+                runner.remove_active_timeout();
+                crate::test_runner::bun_test::BunTest::bun_test_timeout_callback(
+                    &active_file,
+                    &deadline,
+                    cx.vm(),
+                );
+            }
+        });
         if cx.global().has_exception() {
             return Ok(JSValue::ZERO);
         }
@@ -333,7 +331,6 @@ fn spawn_maybe_sync(
         // We skip this on Windows due to test failures.
         #[cfg(not(windows))]
         {
-            // Since the event loop is recursively called, we need to check if it's safe to recurse.
             if !StackCheck::init().is_safe_to_recurse() {
                 return Err(cx.global().throw_stack_overflow());
             }
@@ -747,6 +744,9 @@ fn spawn_maybe_sync(
 
             if !is_sync {
                 if let Some(terminal_val) = args.get_truthy(cx.global(), "terminal")? {
+                    if is_removed(Feature::Terminal) {
+                        return Err(throw_for_removed_feature(cx.global(), Feature::Terminal));
+                    }
                     // Check if it's an existing Terminal object
                     terminal_slot = terminal_val;
                     if let Some(term) = terminal_body::js::from_js(&terminal_slot) {
@@ -1056,7 +1056,7 @@ fn spawn_maybe_sync(
         Err(err) => {
             return Err(cx
                 .global()
-                .throw_error(crate::Error::from(err), ": failed to spawn process"));
+                .throw_error(crate::Error::from(err), "failed to spawn process"));
         }
         Ok(maybe) => match maybe {
             sys::Result::Err(err) => {
@@ -1188,7 +1188,7 @@ fn spawn_maybe_sync(
     let mut promise_for_stream: JSValue = JSValue::ZERO;
     let [stdin, stdout, stderr] = stdio;
     let stdin_stream = match &stdin {
-        Stdio::ReadableStream(stream) => Some(stream.value),
+        Stdio::ReadableStream(stream) => Some(stream.value()),
         _ => None,
     };
 
@@ -1224,7 +1224,6 @@ fn spawn_maybe_sync(
         subprocess_nn,
         spawned_stdout,
         subprocess.stdout_maxbuf.get().as_ref(),
-        is_sync,
     ));
     subprocess.stderr.set(Readable::init(
         &stderr,
@@ -1232,7 +1231,6 @@ fn spawn_maybe_sync(
         subprocess_nn,
         spawned_stderr,
         subprocess.stderr_maxbuf.get().as_ref(),
-        is_sync,
     ));
 
     // Inline terminals keep slave_fd until on_process_exit (BSD kernels flush
@@ -1267,9 +1265,19 @@ fn spawn_maybe_sync(
     });
 
     #[cfg(unix)]
+    let mut posix_ipc_err: Option<sys::Error> = None;
+    #[cfg(unix)]
     if !is_sync && let Some(mode) = maybe_ipc_mode {
         let owner = subprocess_ipc_owner(subprocess_ptr);
-        (subprocess.ipc_data).set(IPC::SendQueue::open(mode, owner, jsc_vm, posix_ipc_fd));
+        match IPC::SendQueue::open(mode, owner, jsc_vm, posix_ipc_fd) {
+            Ok(queue) => subprocess.ipc_data.set(Some(queue)),
+            Err(err) => {
+                posix_ipc_err = Some(err);
+                subprocess.stdio_pipes.with_mut(|v| {
+                    v[usize::try_from(ipc_channel).expect("int cast")] = ExtraPipe::Unavailable;
+                });
+            }
+        }
     }
 
     let (sync_wrapper, wrapper);
@@ -1397,9 +1405,14 @@ fn spawn_maybe_sync(
         }
         _ => None,
     };
-    if let Some(err) = &setup_err {
+    #[cfg(unix)] // Windows adopts the pipe at create and start() cannot fail there.
+    if setup_err.is_some() {
         // A Buffer left here pins the wrapper.
         subprocess.close_stdin_buffer();
+    } else {
+        setup_err = posix_ipc_err;
+    }
+    if let Some(err) = &setup_err {
         // Only this call can reap a sync child: it is killed once watched, and the error thrown after the wait.
         if !is_sync {
             // Not `kill_signal`, which the child may ignore: nobody is handed it to end it another way.
@@ -1532,7 +1545,7 @@ fn spawn_maybe_sync(
             let bun_test_timeout: Timespec = if bun_test_fired {
                 Timespec::EPOCH
             } else if let Some(runner) = crate::test_runner::jest::Jest::runner() {
-                runner.get_active_timeout()
+                removable_body_behind_value!(Test, { runner.get_active_timeout() })
             } else {
                 Timespec::EPOCH
             };
@@ -1585,11 +1598,13 @@ fn spawn_maybe_sync(
                     {
                         bun_test_fired = true;
                         *bun_test_deadline = Some(absolute_timespec);
-                        if let Some(active_file) =
-                            crate::test_runner::bun_test::clone_active_strong()
-                        {
-                            crate::test_runner::execution::Execution::kill_dangling_processes_on_timeout(&active_file, cx.global());
-                        }
+                        removable_body_behind_value!(Test, {
+                            if let Some(active_file) =
+                                crate::test_runner::bun_test::clone_active_strong()
+                            {
+                                crate::test_runner::execution::Execution::kill_dangling_processes_on_timeout(&active_file, cx.global());
+                            }
+                        });
                         let _ = subprocess.try_kill(subprocess.kill_signal);
                     }
                 }
@@ -1684,20 +1699,28 @@ fn spawn_maybe_sync(
 }
 
 fn throw_spawn_sync_loop_init_failed(global_this: &JSGlobalObject) -> JsError {
-    // us_create_loop returns NULL without the errno; EMFILE is the common cause.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (code, errno, syscall) = {
+        let errno = sys::Errno::from_raw(sys::last_errno() as u16);
+        let syscall = match errno {
+            sys::Errno::ENOSPC => "epoll_ctl",
+            _ => "epoll_create1",
+        };
+        (<&'static str>::from(errno), errno as i32, syscall)
+    };
+    // A failure of mach or Win32 sets no errno; EMFILE is the common cause.
+    #[cfg(windows)]
+    let (code, errno, syscall) = ("EMFILE", UV_E::MFILE, "CreateIoCompletionPort");
+    #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+    let (code, errno, syscall) = ("EMFILE", UV_E::MFILE, "kqueue");
     let err = SystemError {
         message: BunString::static_(
             b"spawnSync failed to initialize its event loop (system resource exhaustion)",
         ),
-        code: BunString::static_("EMFILE"),
-        errno: -UV_E::MFILE,
+        code: BunString::static_(code),
+        errno: -errno,
         path: BunString::EMPTY,
-        #[cfg(windows)]
-        syscall: BunString::static_("CreateIoCompletionPort"),
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        syscall: BunString::static_("epoll_create1"),
-        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
-        syscall: BunString::static_("kqueue"),
+        syscall: BunString::static_(syscall),
         hostname: BunString::EMPTY,
         fd: -1,
         dest: BunString::EMPTY,

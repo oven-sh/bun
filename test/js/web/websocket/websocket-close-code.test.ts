@@ -517,8 +517,9 @@ describe.concurrent("WebSocket closing handshake", () => {
 
   describe("when the server stopped reading", () => {
     const CHUNK = Buffer.alloc(64 * 1024, "x").toString();
-    // Winsock may take any write whole, whatever SO_SNDBUF says.
-    const CHUNKS = isWindows ? 256 : 16;
+    const CHUNKS = 16;
+    // Winsock takes a write of any size as soon as the socket is writable. With this much waiting for the peer it is not.
+    const FIRST = isWindows ? [Buffer.alloc(16 * 1024 * 1024, "x").toString()] : [];
 
     // Opens a client and sends more than the kernel's socket buffer can hold, so some of it stays buffered.
     async function flood(url: string) {
@@ -526,7 +527,7 @@ describe.concurrent("WebSocket closing handshake", () => {
       const observed = observe(ws);
       await opened(ws);
       setSocketOptions(ws, 1, 64 * 1024);
-      for (let i = 0; i < CHUNKS; i++) ws.send(CHUNK);
+      for (const message of [...FIRST, ...Array(CHUNKS).fill(CHUNK)]) ws.send(message);
       expect(ws.bufferedAmount).toBeGreaterThan(0);
       return { ws, ...observed };
     }
@@ -547,7 +548,13 @@ describe.concurrent("WebSocket closing handshake", () => {
       peer.socket.resume();
       expect(await closed).toEqual([{ code: 1000, reason: "bye", wasClean: true }]);
       await peer.closed;
-      expect(seen(peer)).toEqual([...Array(CHUNKS).fill("text 65536 bytes"), 'close 1000 "bye"', "end", "close"]);
+      expect(seen(peer)).toEqual([
+        ...FIRST.map(message => `text ${message.length} bytes`),
+        ...Array(CHUNKS).fill("text 65536 bytes"),
+        'close 1000 "bye"',
+        "end",
+        "close",
+      ]);
     });
 
     it("terminate() after the server's Close frame reports the received code", async () => {

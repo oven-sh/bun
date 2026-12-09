@@ -1,7 +1,7 @@
 use super::support::{TestProgram, check, with_program};
 use crate::Report;
-use crate::compile::FileWork;
 use crate::compile::queue::{LOWERING_ROUNDS, ROLE_ROUNDS, run_queue};
+use crate::compile::{CompileRequest, FileWork};
 use bun_sema::check::{Checker, Requested};
 use bun_sema::program::{FileId, Files, ReadingTask};
 use bun_sema::util::SharedSort;
@@ -660,6 +660,71 @@ fn task_numbers_differ_between_passes() {
     }
 }
 
+/// Returns what the check with little stack says about the stack, and the codes that the check of the whole program reports.
+fn check_chain_with_small_stack(step: &str) -> (bool, Vec<u32>) {
+    use std::fmt::Write;
+    let length = 400;
+    let mut chain = "import { run } from \"./run\";\n".to_owned();
+    for index in 0..length {
+        let call = step.replace("next", &format!("step{}", index + 1));
+        writeln!(chain, "export function step{index}(x: number) {{ {call} }}").unwrap();
+    }
+    writeln!(
+        chain,
+        "export function step{length}(x: number) {{ return {{ end: x }}; }}\n\
+         export const last: {{ end: string }} = step0(0);"
+    )
+    .unwrap();
+    let run = "export declare function run<T, U>(x: T, get: (y: T) => U): U;";
+    let files = [("run.ts", run), ("chain.ts", &chain[..])];
+    with_program(&files, &["./chain.ts"], 1, |program| {
+        let (run, chain) = (program.file("run.ts"), program.file("chain.ts"));
+        let rank_of = |file: FileId| program.files().rank_of_file(file);
+        assert!(rank_of(run) < rank_of(chain));
+        let overflows = AtomicUsize::new(0);
+        let report = check_all_files(program, LOWERING_PASS, &|checker, file| {
+            if file == run {
+                checker.set_stack_limit(1 << 20);
+                checker.set_requested(Requested::All);
+                checker.check_file(chain);
+                let has_overflowed = checker.take_ran_out_of_stack();
+                overflows.fetch_add(usize::from(has_overflowed), Ordering::Relaxed);
+                checker.begin_stack_budget();
+            }
+        });
+        let of_chain = report
+            .diagnostics
+            .iter()
+            .filter(|it| it.file == Some(chain));
+        let codes = of_chain.map(|it| it.code).collect();
+        (overflows.load(Ordering::Relaxed) != 0, codes)
+    })
+}
+
+#[test]
+fn deep_call_chain_in_arguments_fits_small_stack() {
+    for step in [
+        "return run(x, (y) => next(y));",
+        "return run(x, (y) => { const result = next(y); return result; });",
+        "return run(x, () => run(x, (y) => next(y)));",
+        "return run(next(x), (y) => y);",
+    ] {
+        let checked = check_chain_with_small_stack(step);
+        assert_eq!(checked, (false, vec![2322]), "{step}");
+    }
+}
+
+#[test]
+fn deep_call_chain_in_loops_fits_small_stack() {
+    for step in [
+        "let result; for (;;) { if (result) return result; result = next(x); }",
+        "let result; while (!result) { result = run(x, (y) => next(y)); } return result;",
+    ] {
+        let checked = check_chain_with_small_stack(step);
+        assert_eq!(checked, (false, vec![2322]), "{step}");
+    }
+}
+
 #[test]
 fn variances_measured_around_a_type_that_asks_for_them_are_not_shared_before_the_commit() {
     let files = [
@@ -735,4 +800,159 @@ fn variances_measured_around_a_type_that_asks_for_them_are_not_shared_before_the
         }
         assert_eq!(codes_reported(&report, ring), [0; 0]);
     });
+}
+
+#[test]
+fn measuring_cyclic_variances_returns_unused_ids() {
+    let rings = [
+        "export interface N0<T> { m0(x: N1<T>): N1<T>; m3: T }\n\
+         export interface N1<T> { m1: (x: N0<() => T>) => void }\n",
+        "export interface N0<T> { m0: <U extends T>(x: U) => N1<T[]>; m1: N2<T> }\n\
+         export interface N1<T> { m0: N1<() => T>; m1: <U extends T>(x: U) => N2<T>; m2: (x: T) => void }\n\
+         export interface N2<T> { m0: T[]; m1: N0<{ a: T }>; m2: <U extends T>(x: U) => N2<() => T> }\n",
+        "export interface N0<T> { m0: (x: N1<T>) => N1<T>; m1: N2<T | string> }\n\
+         export interface N1<T> { m0: N2<{ a: T; b(x: T): T }>; m1: T }\n\
+         export interface N2<T> { m0: () => N0<[T, { a: T }]>; m1: N1<(x: T) => T> }\n",
+        "export interface N0<T> { m0(x: N1<string>): N1<string>; m1(x: N1<T[]>): N1<T[]> }\n\
+         export interface N1<T> { m0: N2<T>; m1(x: N2<N0<T>>): N2<N0<T>>; m2: (x: N2<T[]>) => void }\n\
+         export interface N2<T> { readonly m0: T; readonly m1: N0<T>; m2: (x: N1<string>) => void; m3: (x: T) => void }\n",
+        "export interface N0<T> { m0: N1<{ a: T }>; m1: (x: T) => void }\n\
+         export interface N1<T> { m0: N0<{ b: () => T }>; m1: () => T }\n",
+    ];
+    let names: Vec<[String; 2]> = (0..rings.len())
+        .map(|ring| [format!("ring{ring}.ts"), format!("uses{ring}.ts")])
+        .collect();
+    let uses: Vec<String> = (0..rings.len())
+        .map(|ring| {
+            format!(
+                "import type {{ N0 }} from \"./ring{ring}\";\n\
+                 export const v: N0<{{ a: string }}> = null! as N0<{{ a: \"x\"; b: number }}>;\n"
+            )
+        })
+        .collect();
+    let imports: String = (0..rings.len())
+        .map(|ring| format!("import \"./uses{ring}\";\n"))
+        .collect();
+    let main = format!("import \"./first\";\n{imports}");
+    let mut files = vec![
+        ("main.ts", &main[..]),
+        ("first.ts", "export const first = 1;\n"),
+    ];
+    for ((names, ring), uses) in names.iter().zip(rings).zip(&uses) {
+        files.extend([(&names[0][..], ring), (&names[1][..], &uses[..])]);
+    }
+    with_program(&files, &["./main.ts"], 1, |program| {
+        let first = program.file("first.ts");
+        let readers: Vec<FileId> = names.iter().map(|it| program.file(&it[1])).collect();
+        let visits = AtomicUsize::new(0);
+        let mut to_check: Vec<FileId> = (0..program.files().modules.len() as u32)
+            .map(FileId)
+            .collect();
+        to_check.shared_sort_by_key(|&file| program.files().rank_of_file(file));
+        let report = run_queue(
+            program.loaded,
+            program.host,
+            program.request,
+            to_check,
+            &FileWork {
+                requested: &|_| Requested::All,
+                after_file: Some(&|checker, file, parts| {
+                    if file != first {
+                        return;
+                    }
+                    let check_reader = |checker: &mut Checker<'_, '_>, part: usize| {
+                        checker.set_first_in_order(false, false);
+                        checker.set_first_in_round(false);
+                        checker.set_requested(Requested::All);
+                        drop(checker.check_file(readers[part]));
+                        visits.fetch_add(1, Ordering::Relaxed);
+                    };
+                    let types = &checker.p.types;
+                    let before = types.count_unreturned_ids();
+                    parts.run(readers.len(), &check_reader, &mut || {});
+                    assert_eq!(types.count_unreturned_ids(), before);
+                }),
+                after_commit: &|_| {},
+                frees_tree: &|_| false,
+                is_last_pass: &|| false,
+                note_cycles_entered: None,
+                cycles_entered_before: &Default::default,
+                first_round: LOWERING_ROUNDS,
+                left_out_bodies: None,
+            },
+        );
+        assert_eq!(visits.into_inner(), readers.len());
+        drop(report);
+    });
+}
+
+fn check_file_at_limits(limited: &str, discards_first_visits: bool) -> (usize, [usize; 2]) {
+    let letters = ('a'..='z').chain('A'..='Z');
+    let letters: Vec<String> = letters.map(|it| format!("\"{it}\"")).collect();
+    let types = format!(
+        "type Letter = {};\n\
+         type Triple = `${{Letter}}${{Letter}}${{Letter}}`;\n\
+         type Triples<A extends string> = {{ [K in A]: `${{K}}${{Triple}}` }};\n",
+        letters.join(" | ")
+    );
+    let limited = format!("import type {{ Count }} from \"./count\";\n{limited}\n");
+    let files = [
+        (
+            "main.ts",
+            "import \"./limited\";\nimport \"./types\";\nexport const last: string = 1;\n",
+        ),
+        ("limited.ts", &limited[..]),
+        (
+            "count.ts",
+            "export type Count<N, A extends 0[] = []> = A[\"length\"] extends N ? A : Count<N, [...A, 0]>;\n",
+        ),
+        ("types.ts", &types[..]),
+    ];
+    with_program(&files, &["./main.ts"], 1, |program| {
+        let request = CompileRequest {
+            discards_first_visits,
+            ..*program.request
+        };
+        let mut to_check: Vec<FileId> = (0..program.files().modules.len() as u32)
+            .map(FileId)
+            .collect();
+        to_check.shared_sort_by_key(|&file| program.files().rank_of_file(file));
+        let report = run_queue(
+            program.loaded,
+            program.host,
+            &request,
+            to_check,
+            &FileWork {
+                requested: &|_| Requested::All,
+                after_file: None,
+                after_commit: &|_| {},
+                frees_tree: &|_| false,
+                is_last_pass: &|| false,
+                note_cycles_entered: None,
+                cycles_entered_before: &Default::default,
+                first_round: LOWERING_ROUNDS,
+                left_out_bodies: None,
+            },
+        );
+        let (limited, main) = (program.file("limited.ts"), program.file("main.ts"));
+        assert_eq!(count_reported(&report, main, 2322), 1);
+        let reported = [2589, 2590].map(|code| count_reported(&report, limited, code));
+        (report.rounds.len(), reported)
+    })
+}
+
+const COUNT: &str = "export const count: { k: number } = null! as Count<1001>;";
+const TRIPLE: &str = "export function triple(): Triples<\"x\" | \"y\">[\"x\"] { return null!; }";
+
+#[test]
+fn a_limit_that_every_evaluation_reaches_does_not_wait_for_the_last_round() {
+    assert_eq!(check_file_at_limits(COUNT, false), (1, [1, 0]));
+    assert_eq!(check_file_at_limits(TRIPLE, false), (1, [0, 1]));
+}
+
+#[test]
+fn a_limit_is_reported_again_after_its_visit_is_thrown_away() {
+    let both = format!("{TRIPLE}\n{COUNT}");
+    let (_, reported) = check_file_at_limits(&both, true);
+    assert_eq!(reported, [1, 1]);
 }

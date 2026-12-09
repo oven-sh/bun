@@ -268,7 +268,19 @@ impl<'p, 's> Checker<'p, 's> {
         mapper: MapperId,
     ) -> bool {
         let constraint = self.mapped_keys(ty);
-        if self.is_generic_index_type(constraint) {
+        let is_generic = if self.types().member_flags(constraint) & tf::OBJECT == 0 {
+            self.is_generic_index_type(constraint)
+        } else if self.mapped_types_with_object_keys.contains(&ty) {
+            // The keys of `ty` are `ty` itself, as in `type A = [...[{ [P in A[0]]: 1 }]]`.
+            // `isGenericMappedType` has no guard.
+            false
+        } else {
+            self.mapped_types_with_object_keys.push(ty);
+            let is_generic = self.is_generic_index_type(constraint);
+            self.mapped_types_with_object_keys.pop();
+            is_generic
+        };
+        if is_generic {
             return true;
         }
         // It's also generic if its `as` clause mentions something generic other than the key, so
@@ -622,6 +634,13 @@ impl<'p, 's> Checker<'p, 's> {
                 )) => {
                     let key = self.key_of_assignment_declaration(file, e);
                     (file, (key, Default::default()))
+                }
+                // `export = x` is keyed by "x".
+                Some((file, Decl::ExportExpr(statement)))
+                    if let StmtKind::ExportAssign(e) = self.hir(file)[statement].kind
+                        && let ExprKind::Ident(name) = self.hir(file)[e].kind =>
+                {
+                    return Some(self.string_literal(name, false));
                 }
                 // An alias: `export { x as "0" }`.
                 None if !text.starts_with(crate::atom::SYMBOL_NAME_PREFIX) => {
@@ -1385,7 +1404,9 @@ impl<'p, 's> Checker<'p, 's> {
                     && !access_flags.contains(AccessFlags::SUPPRESS_NO_IMPLICIT_ANY_ERROR)
                 {
                     let printed = self.apparent_type_of_intersection(object);
+                    let from = self.reported.len();
                     self.report_implicit_any_element((file, e), printed, (index, full_index), name);
+                    self.keep_reported_about_early_members(object, from);
                 }
                 return None;
             }
@@ -1629,7 +1650,21 @@ impl<'p, 's> Checker<'p, 's> {
             let value = self.reduced(value);
             if value.is_never() || self.is_union(value) {
                 let distributed_over = mapper;
+                let filter = match for_constraint {
+                    true => None,
+                    false => self.filter_by_conditional(file, node, check_declared, mapper),
+                };
                 let map_member = |c: &mut Self, part: TypeId| {
+                    if let Some((extends_ty, keeps_assignable)) = filter
+                        && !c.has_any_flag(part)
+                        && part != TypeId::WILDCARD
+                        && !c.could_contain_type_variables(part)
+                    {
+                        return match c.is_assignable(part, extends_ty) == keeps_assignable {
+                            true => part,
+                            false => TypeId::NEVER,
+                        };
+                    }
                     let one = c.prepend_type_mapping(check_declared, part, distributed_over);
                     if for_constraint {
                         // The type arguments of the union that is distributed over.
@@ -1669,6 +1704,60 @@ impl<'p, 's> Checker<'p, 's> {
             for_constraint,
             alias,
         )
+    }
+
+    /// FOR SPEED: if the conditional type at `node` is `T extends U ? T : never` or `T extends U ? never : T`, like `Extract` and
+    /// `Exclude`, returns `U` and whether it keeps what is assignable to `U`. `T` is `check_declared`. No mapper is made for
+    /// each member of a union then.
+    fn filter_by_conditional(
+        &mut self,
+        file: FileId,
+        node: TypeNodeId,
+        check_declared: TypeId,
+        mapper: MapperId,
+    ) -> Option<(TypeId, bool)> {
+        let hir = self.hir(file);
+        let TypeNodeKind::Cond {
+            check,
+            extends,
+            yes,
+            no,
+        } = hir[node].kind
+        else {
+            return None;
+        };
+        let plain_name = |node: TypeNodeId| match hir[node].kind {
+            TypeNodeKind::Ref { name, args } if name.len() == 1 && args.is_empty() => {
+                hir.texts(name).next()
+            }
+            _ => None,
+        };
+        let is_never =
+            |node: TypeNodeId| matches!(hir[node].kind, TypeNodeKind::Keyword(Keyword::Never));
+        let checked = plain_name(check)?;
+        let keeps_assignable = is_never(no);
+        let kept = match keeps_assignable {
+            true => yes,
+            false if is_never(yes) => no,
+            false => return None,
+        };
+        if plain_name(kept) != Some(checked) {
+            return None;
+        }
+        let extends_declared = self.type_from_node(file, extends);
+        // Neither depends on a member that `T` stands for.
+        let is_other_type_param = extends_declared != check_declared
+            && self.flags(extends_declared) & tf::TYPE_PARAMETER != 0;
+        if !is_other_type_param && self.could_contain_type_variables(extends_declared) {
+            return None;
+        }
+        let extends_ty = self.instantiate(extends_declared, mapper);
+        let is_plain = extends_ty != TypeId::UNKNOWN
+            && extends_ty != TypeId::WILDCARD
+            && extends_ty != TypeId::UNRESOLVED
+            && !self.has_any_flag(extends_ty)
+            && !self.could_contain_type_variables(extends_ty);
+        is_plain.then_some((extends_ty, keeps_assignable))
     }
 
     /// Returns the element count of the tuple type node at `node`, if it has no optional or rest elements.
@@ -2057,7 +2146,7 @@ impl<'p, 's> Checker<'p, 's> {
     // ───────────────────────────── mapped types ─────────────────────────────
 
     pub(super) fn mapped_decl(&self, file: FileId, node: TypeNodeId) -> &'p Mapped {
-        let hir = self.hir(file);
+        let hir = &self.trees_of_any_file(file).hir;
         let TypeNodeKind::Mapped(m) = hir[node].kind else {
             unreachable!("not a mapped type node")
         };
@@ -2129,14 +2218,14 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let outermost = self.active_mappers.serial_of_outermost();
         if self.instantiation_limit_hits != 0
-            && let Some(&(under, known)) = self.mapped_constraints_up_to_a_limit.get(&key)
-            && (under == 0 || under == outermost)
+            && let Some(&(under, known, tainted_under)) =
+                self.mapped_constraints_up_to_a_limit.get(&key)
+            && (under == 0 || under == outermost && tainted_under == self.serial_of_outermost())
         {
             // A cache hit records the same marks as recomputing it would.
             self.instantiation_limit_hits += 1;
             if under != 0 {
-                self.note_limit();
-                self.mark_tainted_from(0);
+                self.mark_tainted_by_limit();
             }
             return match (self.p.circular_mapped_constraints).get(&self.task, &key) {
                 Some(()) => TypeId::ERROR,
@@ -2154,7 +2243,8 @@ impl<'p, 's> Checker<'p, 's> {
             && (!is_tainted || outermost != 0)
         {
             let under = if is_tainted { outermost } else { 0 };
-            (self.mapped_constraints_up_to_a_limit).insert(key, (under, constraint));
+            let entry = (under, constraint, self.serial_of_outermost());
+            (self.mapped_constraints_up_to_a_limit).insert(key, entry);
         }
         // `!popTypeResolution()` in `getResolvedBaseConstraint`
         if (self.mapped_constraints_in_progress.pop()).is_some_and(|it| it.2) {
@@ -2606,9 +2696,7 @@ impl<'p, 's> Checker<'p, 's> {
             match mapped.optional {
                 // `getTemplateTypeFromMappedType` adds the optionality to the declared template type.
                 MappedModifier::Add => c.optional_property(ty),
-                MappedModifier::Remove if is_optional => {
-                    c.filter(ty, |_, m| !m.is_undefined() && m != TypeId::VOID)
-                }
+                MappedModifier::Remove if is_optional => c.type_with_ne_undefined(ty),
                 _ => ty,
             }
         };
@@ -2963,7 +3051,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
                 keys.extend(self.structured(m).index_infos().iter().map(|i| i.key));
-                List::Own(keys)
+                List::from(keys)
             }
             // A type that can be anything is iterated as if every string were a property name.
             _ if over_keyof && modifiers_ty.is_some_and(|ty| self.has_any_flag(ty)) => {
@@ -3177,8 +3265,13 @@ impl<'p, 's> Checker<'p, 's> {
                 (self.p.mapped_prop_types).insert(&self.task, (of, prop.name), ty, stored)
             }
             Err(open) => {
-                self.cache_provisionally(q, u64::from(ty.0), open);
-                ty
+                // `if links.resolvedType == nil`: the type that an inner evaluation above a `resolution_start` barrier has
+                // assigned stays.
+                let assigned = (self.p.mapped_prop_types).get(&self.task, &(of, prop.name));
+                assigned.unwrap_or_else(|| {
+                    self.cache_provisionally(q, u64::from(ty.0), open);
+                    ty
+                })
             }
         }
     }

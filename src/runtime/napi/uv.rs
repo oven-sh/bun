@@ -1,7 +1,7 @@
 //! Implements the event loop part of libuv's API for N-API addons:
 //! `uv_default_loop`, the `uv_async_t`, `uv_idle_t`, `uv_prepare_t`, `uv_check_t`
 //! and `uv_timer_t` handles, `uv_queue_work`, and the `uv_handle_t` functions.
-//! Every other `uv_*` symbol is a crash stub (uv-stubs.c) or needs no loop
+//! Every other `uv_*` symbol is a crash stub (uv_stubs.rs) or needs no loop
 //! (uv-polyfills.c, uv_windows.rs). Bun doesn't run a libuv loop, so these
 //! functions run on the VM's event loop. They follow libuv's ABI and
 //! threading rules:
@@ -22,6 +22,7 @@
 //!   `after_work_cb` when it completes.
 //! - A handle keeps the process alive while it is started and ref'd ([`RefState`]).
 
+use bun_sort::SharedSort;
 use core::cell::Cell;
 use core::convert::Infallible;
 use core::ffi::{c_int, c_uint, c_void};
@@ -34,7 +35,7 @@ use bun_event_loop::{ContextId, TaskTag, Taskable, task_tag};
 use bun_jsc::event_loop::ConcurrentTaskItem as ConcurrentTask;
 use bun_jsc::job::{OwnedJob, Running};
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JSGlobalObject, Job, JsError, JsResult, JsThread, LoopKind, Posted, VmHandle};
+use bun_jsc::{JSGlobalObject, Job, JsError, JsResult, JsThread, Posted, VmHandle};
 use bun_ptr::{AliasableBox, CellExt};
 use bun_sys::UV_E;
 use bun_threading::Guarded;
@@ -164,9 +165,6 @@ pub(crate) struct UvLoop {
     shared: UvLoopShared,
     /// Async handles that are initialized and not closed.
     asyncs: HandleList<AsyncFields>,
-    /// True while a pass is on the stack. A nested event loop run skips the pass.
-    in_pass: Cell<bool>,
-    has_skipped_pass: Cell<bool>,
     /// The [`UvWorkJob`]s of this thread.
     work_count: Cell<u32>,
     /// libuv calls `async_cb` and `after_work_cb` from its poll, so the check handles run right after them.
@@ -229,7 +227,7 @@ impl UvLoopShared {
         if !try_runtime_state()
             .is_some_and(|state| core::ptr::eq(&raw const state.uv_loop.shared, self))
         {
-            self.handle.add_keep_alive(LoopKind::Regular, delta);
+            self.handle.add_keep_alive(delta);
         } else if delta > 0 {
             VirtualMachine::get().event_loop().ref_keep_alive();
         } else {
@@ -239,7 +237,7 @@ impl UvLoopShared {
 
     /// Posts the dispatch task. The state is `Pending`, so no other thread posts one.
     fn post_dispatch(&self) {
-        if let Posted::Refused(()) = self.handle.post::<UvLoop>(LoopKind::Regular, ()) {
+        if let Posted::Refused(()) = self.handle.post::<UvLoop>(()) {
             // The VM is gone, so drop the callback like a closed libuv loop does.
             self.dispatch_state
                 .store(DispatchState::Idle as u8, Ordering::SeqCst);
@@ -327,15 +325,12 @@ impl<T> HandleList<T> {
 /// Lists the started handles of one watcher type. `walk` is libuv's `uv__run_idle` and friends.
 struct WatcherList {
     started: HandleList<WatcherFields>,
-    /// True while a walk is on the stack. A nested event loop run skips the walk.
-    in_walk: Cell<bool>,
 }
 
 impl WatcherList {
     fn new() -> WatcherList {
         WatcherList {
             started: HandleList::new(),
-            in_walk: Cell::new(false),
         }
     }
 
@@ -343,13 +338,16 @@ impl WatcherList {
         self.started.is_empty()
     }
 
+    /// Only once an addon has started a handle: `--trim` removes it with the addons.
+    #[inline(never)]
     fn walk(&self, vm: &VirtualMachine) {
-        if self.is_empty() || self.in_walk.replace(true) {
+        bun_removable_features::removable_definition!(NativeAddons, Self::walk);
+        if self.is_empty() {
             return;
         }
         self.started.begin_walk();
         let global = vm.global();
-        // SAFETY: nothing ticks the event loop before the callback, which gets the handle.
+        // SAFETY: the loop's thread, and the callback is the last use of the handle.
         while let Some(watcher) = unsafe { self.started.walk_next() } {
             let Some(cb) = watcher.body.cb.get() else {
                 continue;
@@ -368,7 +366,6 @@ impl WatcherList {
             }
         }
         self.started.end_walk();
-        self.in_walk.set(false);
     }
 }
 
@@ -388,8 +385,6 @@ impl UvLoop {
                 closing: Guarded::default(),
             },
             asyncs: HandleList::new(),
-            in_pass: Cell::new(false),
-            has_skipped_pass: Cell::new(false),
             work_count: Cell::new(0),
             is_check_due: Cell::new(false),
             closing_batch: Cell::default(),
@@ -466,9 +461,6 @@ impl UvLoop {
 
     /// Runs the task that `schedule_dispatch` posted.
     pub(crate) fn dispatch(&self, vm: &VirtualMachine) {
-        if self.in_pass.replace(true) {
-            return self.has_skipped_pass.set(true);
-        }
         // A send during the pass posts the next one ahead of what its thread posts later.
         self.shared
             .dispatch_state
@@ -476,10 +468,6 @@ impl UvLoop {
         // A stopping VM runs callbacks only while it waits for a `work_cb`, which may wait for them.
         if vm.script_allowed() || (self.work_count.get() > 0 && completes_work_at_exit(vm)) {
             self.run_pass(vm.global());
-        }
-        self.in_pass.set(false);
-        if self.has_skipped_pass.take() {
-            self.shared.post_dispatch();
         }
     }
 
@@ -494,11 +482,13 @@ impl UvLoop {
         // On Windows libuv calls back in the order of the sends.
         if cfg!(windows) {
             self.asyncs.update(|_, walking| {
-                // SAFETY: a listed handle is live.
-                walking.sort_by_cached_key(|&async_| age(&unsafe { HandleRef::new(async_) }.body));
+                walking.shared_sort_by_cached_key(|&async_| {
+                    // SAFETY: a listed handle is live.
+                    age(&unsafe { HandleRef::new(async_) }.body)
+                });
             });
         }
-        // SAFETY: nothing ticks the event loop before the callback, which gets the handle.
+        // SAFETY: the loop's thread, and the callback is the last use of the handle.
         while let Some(async_) = unsafe { self.asyncs.walk_next() } {
             if cfg!(windows) && age(&async_.body) < 0 {
                 continue;
@@ -519,7 +509,7 @@ impl UvLoop {
             if global.has_exception()
                 && bun_jsc::task::report_error_or_terminate(global, JsError::Thrown).is_err()
             {
-                // The VM outlives the termination of a `node:vm` script.
+                // For the handles not reached: a `work_cb` may wait for them.
                 self.shared.schedule_dispatch();
                 break;
             }
@@ -1269,7 +1259,7 @@ pub(crate) unsafe extern "C" fn uv_close(handle: HandleRef<'_>, close_cb: Option
     closing.extend(close_cb.map(|close_cb| (AtomicPtr::new(handle.ptr.as_ptr()), close_cb)));
     // The queued task keeps the loop alive until `close_cb` has run, like libuv's
     // closing list. If the VM is gone, the task is refused and `close_cb` never runs.
-    let _ = (shared.handle).post_without_waking::<UvHandle>(LoopKind::Regular, ());
+    let _ = (shared.handle).post_without_waking::<UvHandle>(());
     match any {
         AnyHandle::Async(async_) => {
             async_.body.stop_sends();
@@ -1442,10 +1432,10 @@ impl WorkRef {
 
     /// For a thread without a VM, which cannot make a [`Job`].
     fn schedule_for(self, vm: &VmHandle) -> c_int {
-        let Some(ticket) = vm.try_ticket(LoopKind::Regular) else {
+        let Some(ticket) = vm.try_ticket() else {
             return UV_ECANCELED;
         };
-        vm.add_keep_alive(LoopKind::Regular, 1);
+        vm.add_keep_alive(1);
         let _ = WorkPool::go((self, ticket), |(req, ticket)| {
             req.run();
             ticket.post(ConcurrentTask::create::<WorkRef>(req));

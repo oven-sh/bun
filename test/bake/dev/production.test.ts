@@ -398,6 +398,30 @@ export default function () {
     expect(exitCode).toBe(1);
   });
 
+  test.concurrent.each([
+    ["resolves", `build.onLoad({ filter: /index\\.ts$/ }, () => { throw new Error("from the plugin"); });`],
+    ["rejects", `throw new Error("from the plugin");`],
+  ])("waits for a plugin setup() that %s later", async (_, later) => {
+    using dir = tempDir("bake-production-async-setup", {
+      "app.ts": `
+        const plugin = { name: "p", async setup(build) { await new Promise(setImmediate); ${later} } };
+        export default { app: { framework: ${JSON.stringify(minimalFramework)}, plugins: [plugin] } };
+      `,
+      "routes/index.ts": `export default () => new Response("Hello");`,
+    });
+
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--app", "./app.ts", "--outdir", "./dist"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain("error: from the plugin");
+    expect(exitCode).toBe(1);
+  });
+
   // A production build has no client references without a separate SSR graph.
   // The build used to abort instead of reporting the file: in the parser when it
   // wraps an exported value, and in the linker when it has nothing to wrap.

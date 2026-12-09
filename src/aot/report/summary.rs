@@ -1,31 +1,23 @@
-use core::cmp::Reverse;
-
 use bun_options_types::aot_options::{AotOptions, ExplainSet};
 use bun_sema::util::SharedSort;
 use bun_trim::UnseenCodeCause;
 
+use super::ReportInput;
 use super::build_rows::write_note_row;
-use super::format::{self, PathPrinter};
+use super::format;
 use super::json::JsonWriter;
 use super::levels::{
     ASCENDING_LEVELS, AccessColumn, CostCounts, LevelCounts, ProgramTotals, SiteTotals,
-    compute_totals, totals_of,
 };
+use super::model::OriginCounts;
 use super::positions::{PathStyle, Positions, write_shown_position};
 use super::runtime_use::record_at;
-use super::source_texts::ModuleOrigin;
-use super::wording::{
-    column_description, column_key, column_label, level_label, unseen_code_sentence,
-};
-use super::{ReportEntry, ReportInput};
+use super::wording::{column_key, level_label, unseen_code_sentence};
 use crate::builtins::table;
 use crate::diagnostics::{SourcePosition, package_with_slow_code};
-use crate::engine::{AccessCountRecord, UnseenCodeRecord, builtin_of};
+use crate::engine::{UnseenCodeRecord, builtin_of};
 use crate::ir::generated::AccessCost;
-use crate::ir::ids::ModuleId;
-use crate::statistics::{StatisticId, Statistics};
 
-const MAX_LISTED_FILES: usize = 5;
 const MAX_LISTED_PLACES: usize = 3;
 
 pub fn write_summary(input: &ReportInput<'_>, has_colors: bool, out: &mut Vec<u8>) {
@@ -37,21 +29,6 @@ pub fn write_summary(input: &ReportInput<'_>, has_colors: bool, out: &mut Vec<u8
         write_note_row("harden", &[names], has_colors, out);
     }
     write_developer_words(options, out);
-    if options.explain.contains(ExplainSet::TEXT) {
-        write_access_lines(&compute_totals(input), out);
-    }
-}
-
-pub(super) fn collect_details(input: &ReportInput<'_>, out: &mut Vec<ReportEntry>) {
-    let texts = input.texts;
-    let text = details_text(
-        input.engine.access_counts(),
-        |module| texts.path(module),
-        |module| texts.origin(module),
-        input.statistics,
-        &PathPrinter::new(),
-    );
-    out.extend(text.map(|text| ReportEntry::line(ExplainSet::TEXT, text)));
 }
 
 pub(super) fn write_level_counts(json: &mut JsonWriter, key: &str, counts: &LevelCounts) {
@@ -62,7 +39,12 @@ pub(super) fn write_level_counts(json: &mut JsonWriter, key: &str, counts: &Leve
     json.end_object();
 }
 
-pub(super) fn write_access_counts(json: &mut JsonWriter, key: &str, totals: &SiteTotals) {
+pub(super) fn write_access_counts(
+    json: &mut JsonWriter,
+    key: &str,
+    totals: &SiteTotals,
+    without_fix: u64,
+) {
     let costs = &totals.access_costs;
     json.begin_object(key);
     for column in AccessColumn::ALL.into_iter().rev() {
@@ -70,26 +52,23 @@ pub(super) fn write_access_counts(json: &mut JsonWriter, key: &str, totals: &Sit
     }
     json.number("testedSlotOnly", costs.get(AccessCost::TestsSlot));
     json.number("provenWithoutAnyTest", totals.accesses.typed());
+    json.number("needNoFix", without_fix);
     json.end_object();
 }
 
-fn free_tenths(costs: &CostCounts) -> u32 {
-    format::percent_tenths(costs.free(), costs.total())
-}
-
-fn write_columns_line(out: &mut Vec<u8>, label: &str, costs: &CostCounts) {
-    out.extend_from_slice(label.as_bytes());
-    format::write_percent(out, free_tenths(costs));
-    let mut separator: &[u8] = b" of property accesses are one load: ";
-    for column in AccessColumn::ALL {
-        out.extend_from_slice(separator);
-        format::write_count(out, costs.in_column(column));
-        format::write_parts(out, &[b" ", column_label(column).as_bytes()]);
-        separator = b", ";
+fn write_speed_line(out: &mut Vec<u8>, whose: &[u8], accesses: &CostCounts, without_fix: u64) {
+    let fast = accesses.free();
+    let counted = fast + accesses.not_free().saturating_sub(without_fix);
+    if counted == 0 {
+        return;
     }
-    out.extend_from_slice(b" (");
-    format::write_count(out, costs.total());
-    out.extend_from_slice(b")\n");
+    format::write_percent(out, format::percent_tenths(fast, counted));
+    format::write_parts(out, &[b" of property accesses in ", whose]);
+    out.extend_from_slice(b" run at full speed (");
+    format::write_count(out, fast);
+    out.extend_from_slice(b" of ");
+    format::write_count(out, counted);
+    out.extend_from_slice(b"), not counting those that need no fix.\n");
 }
 
 /// `--aot-harden` is a public flag, so the words that it stands for are not listed.
@@ -117,15 +96,15 @@ pub fn write_developer_options(options: &AotOptions, out: &mut Vec<u8>) {
     write_developer_words(options, out);
 }
 
-fn write_access_lines(totals: &ProgramTotals, out: &mut Vec<u8>) {
-    let program = &totals.program.access_costs;
-    let dependencies = &totals.dependencies.access_costs;
-    if dependencies.total() > 0 {
-        write_columns_line(out, "Dependencies: ", dependencies);
-    }
-    if program.total() > 0 {
-        write_columns_line(out, "", program);
-    }
+pub(super) fn write_speed_lines(
+    totals: &ProgramTotals,
+    without_fix: OriginCounts,
+    out: &mut Vec<u8>,
+) {
+    let accesses = &totals.dependencies.access_costs;
+    write_speed_line(out, b"packages", accesses, without_fix.dependencies);
+    let accesses = &totals.program.access_costs;
+    write_speed_line(out, b"your code", accesses, without_fix.program);
 }
 
 fn write_slow_code_in_packages(input: &ReportInput<'_>, has_colors: bool, out: &mut Vec<u8>) {
@@ -240,76 +219,6 @@ fn write_trim_causes(input: &ReportInput<'_>, has_colors: bool, out: &mut Vec<u8
         }
     }
     write_note_row("trim", &lines, has_colors, out);
-}
-
-fn details_text<'r>(
-    records: &[AccessCountRecord],
-    path_of: impl Fn(ModuleId) -> &'r [u8],
-    origin_of: impl Fn(ModuleId) -> ModuleOrigin,
-    statistics: &Statistics,
-    printer: &PathPrinter,
-) -> Option<Vec<u8>> {
-    let all = totals_of(records, &origin_of).combined().access_costs;
-    if all.total() == 0 {
-        return None;
-    }
-    let mut files = Vec::new();
-    for record in records {
-        let module = record.module_id();
-        let accesses = CostCounts::from_words(record.access_costs);
-        if accesses.not_free() > 0 && origin_of(module) == ModuleOrigin::Program {
-            files.push((path_of(module), accesses));
-        }
-    }
-    files.shared_sort_by_key(|(path, accesses)| (Reverse(accesses.not_free()), *path));
-
-    let mut text = Vec::new();
-    write_access_columns(&mut text, &all);
-    text.extend_from_slice(b"\nCalls: ");
-    format::write_count(&mut text, statistics.get(StatisticId::DirectCalls));
-    text.extend_from_slice(b" direct, ");
-    format::write_count(&mut text, statistics.get(StatisticId::IndirectCalls));
-    text.extend_from_slice(b" indirect");
-    write_untyped_files(&mut text, &files, printer);
-    Some(text)
-}
-
-fn write_access_columns(out: &mut Vec<u8>, all: &CostCounts) {
-    let rows = AccessColumn::ALL.map(|column| {
-        let mut count = Vec::new();
-        format::write_count(&mut count, all.in_column(column));
-        (count, column_description(column))
-    });
-    let width = rows.iter().map(|(count, _)| count.len()).max().unwrap_or(0);
-    out.extend_from_slice(b"All property accesses, including dependencies:");
-    for (count, description) in &rows {
-        out.extend_from_slice(b"\n  ");
-        out.resize(out.len() + width - count.len(), b' ');
-        format::write_parts(out, &[count, b"  ", description.as_bytes()]);
-    }
-}
-
-fn write_untyped_files(out: &mut Vec<u8>, files: &[(&[u8], CostCounts)], printer: &PathPrinter) {
-    if files.is_empty() {
-        return;
-    }
-    out.extend_from_slice(b"\nFiles with the most untyped accesses:");
-    for (path, accesses) in files.iter().take(MAX_LISTED_FILES) {
-        out.extend_from_slice(b"\n  ");
-        out.extend_from_slice(&printer.posix_path(path));
-        out.extend_from_slice(b"  ");
-        format::write_percent(out, free_tenths(accesses));
-        out.extend_from_slice(b" typed (");
-        format::write_count(out, accesses.free());
-        out.extend_from_slice(b" of ");
-        format::write_count(out, accesses.total());
-        out.push(b')');
-    }
-    if files.len() > MAX_LISTED_FILES {
-        out.extend_from_slice(b"\n  and ");
-        format::write_count(out, (files.len() - MAX_LISTED_FILES) as u64);
-        out.extend_from_slice(b" more");
-    }
 }
 
 #[cfg(test)]

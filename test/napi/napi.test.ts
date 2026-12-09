@@ -2433,8 +2433,7 @@ describe.skipIf(!canBuildNodeAddons())("cleanup hooks", () => {
     `;
 
     // Returns stdout as a sorted list of lines. The addons print with printf(),
-    // which on Windows ends lines with \r\n and buffers each addon's output in
-    // its own CRT until exit, so only the set of lines is stable there.
+    // which on Windows ends lines with \r\n.
     async function run(code: string, env: Record<string, string>) {
       await using proc = spawn({
         cmd: [bunExe(), "-e", code],

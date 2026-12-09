@@ -7,6 +7,7 @@ import { describe, expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "path";
+import { bunOfScripts } from "./harness/bun-of-scripts";
 import { slot, spawned, unsupported, withoutCrashReport } from "./harness/commands";
 import { test } from "./harness/default-timeout";
 import { expectFaultyBuild } from "./harness/fault-injection";
@@ -67,7 +68,7 @@ describe.skipIf(!!unsupported)("what a loop asks of a variable in front of its t
       slot(async () => {
         using written = tempDir("aot-question-in-front-of-a-loop-cell", {});
         const wrote = await spawned(
-          [bunExe(), writer, "named", `^${cell.replaceAll(".", "[.]")}$`, String(written), "1"],
+          [bunOfScripts, writer, "named", `^${cell.replaceAll(".", "[.]")}$`, String(written), "1"],
           String(written),
           env,
         );

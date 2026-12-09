@@ -145,7 +145,7 @@ function functionOption(options, key: string): UserFunction | undefined {
 
 function parameterCount(fn: UserFunction): number {
   const length = fn.length;
-  if (!isInteger(length) || length < 0) throw new TypeError("Expected function.length to be a positive integer");
+  if (!isInteger(length) || length < 0) throw new TypeError("Expected function.length to be a non-negative integer");
   return length;
 }
 

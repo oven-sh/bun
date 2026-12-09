@@ -46,7 +46,7 @@ test.skipIf(!isPosix)("stdin: 'pipe' fd is closed on child exit without reading 
   // fd closes go through bun.Async.Closer on POSIX; give the close thread
   // a moment — but do NOT invoke GC, since the bug was that cleanup only
   // happened via Subprocess finalization.
-  for (let i = 0; i < 20 && countOpenFds() - baseline > N / 4; i++) await Bun.sleep(20);
+  for (let i = 0; i < 100 && countOpenFds() - baseline >= N / 4; i++) await Bun.sleep(20);
 
   const afterExit = countOpenFds() - baseline;
 

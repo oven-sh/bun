@@ -31,7 +31,7 @@
 struct us_loop_t {
     alignas(LIBUS_EXT_ALIGNMENT) struct us_internal_loop_data_t data;
 
-    /* Number of non-fallthrough polls in the loop */
+    /* Number of polls that keep the loop running */
     int num_polls;
 
     /* Number of ready polls this iteration */

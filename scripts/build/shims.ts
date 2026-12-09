@@ -2,8 +2,8 @@
  * Platform shims — small host tools/objects used at link time to
  * work around toolchain or OS bugs.
  *
- * Each shim is a ninja build edge (source → output), so ninja handles
- * rebuild-on-change. `emitShims()` registers the edges and returns the
+ * Each shim is a build edge (source → output), so it is rebuilt on
+ * change. `emitShims()` registers the edges and returns the
  * implicit inputs to spread into the final link() call.
  *
  * Every shim MUST have an entry in workarounds.ts that fails configure
@@ -13,7 +13,7 @@
 import { resolve } from "node:path";
 import type { Config } from "./config.ts";
 import { DARWIN_STACK_SIZE } from "./flags.ts";
-import type { Ninja } from "./ninja.ts";
+import type { Graph } from "./graph.ts";
 import { quote } from "./shell.ts";
 import { toolIdentityFile } from "./tools.ts";
 
@@ -89,7 +89,7 @@ export function machoPostlinkImplicitInputs(cfg: Config): string[] {
  * Register shim compile rules. Call once from rules.ts alongside the
  * other registerXxxRules() calls.
  */
-export function registerShimRules(n: Ninja, cfg: Config): void {
+export function registerShimRules(n: Graph, cfg: Config): void {
   const q = (p: string) => quote(p, false);
 
   if (needsMachoPostlink(cfg)) {
@@ -107,7 +107,7 @@ export function registerShimRules(n: Ninja, cfg: Config): void {
  *
  * See scripts/build/workarounds.ts for the self-obsoleting check on each.
  */
-export function emitShims(n: Ninja, cfg: Config): string[] {
+export function emitShims(n: Graph, cfg: Config): string[] {
   const implicitInputs: string[] = [];
 
   if (needsMachoPostlink(cfg)) {

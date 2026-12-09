@@ -74,8 +74,14 @@ impl RangesInProgress {
         from: usize,
         add: impl FnMut(Range<usize>),
     ) {
-        let kept = frames.partition_point(|frame| frame.serial <= self.innermost);
         let innermost = frames.last().map_or(0, |frame| frame.serial);
+        let last = self.ranges.last();
+        if innermost == self.innermost
+            && last.is_some_and(|last| last.contains(&from) && last.end == frames.len())
+        {
+            return;
+        }
+        let kept = frames.partition_point(|frame| frame.serial <= self.innermost);
         self.add(from..frames.len(), kept, innermost, add);
     }
 
@@ -156,9 +162,13 @@ pub struct Task<'s> {
     is_trusted: bool,
     /// See `discard_until_recheck`.
     can_recheck_early: Cell<bool>,
+    /// See `discard_until_imports_are_checked`.
+    waits_for_imports: Cell<bool>,
     /// See `close_cycle`.
     is_first_in_order: Cell<bool>,
     is_first_in_component: Cell<bool>,
+    is_first_in_round: Cell<bool>,
+    has_unshared_variances: Cell<bool>,
     /// See `take_cycle_members`.
     cycle_members: RefCell<Vec<u64>>,
     members_in_progress: RefCell<RangesInProgress>,
@@ -185,11 +195,13 @@ pub struct Task<'s> {
     /// Length of the prefix of `diagnostics` that was logged before `stop_writing_immediately`. `usize::MAX` if it
     /// hasn't been called since the last commit.
     diagnostics_logged_before_stop: Cell<usize>,
+    commits_only_between_files: Cell<bool>,
     /// The types, signatures, mappers and component lists the task has created.
     pub(crate) own: OwnStore<'s>,
-    /// Interior-mutable because every table access takes `&Task`, and some happen under `&Checker`. See `Task::buffer`.
+    /// Interior-mutable because `Buffered` tables take `&Task`, sometimes under `&Checker`. See `Task::buffer`.
     buffer: UnsafeCell<Buffer<'s>>,
-    file_local: UnsafeCell<FileLocalTables>,
+    /// The entries of the `FileLocal` tables.
+    pub(crate) file_local: FileLocalTables,
 }
 
 impl<'s> Task<'s> {
@@ -208,8 +220,11 @@ impl<'s> Task<'s> {
             was_discarded: Cell::new(false),
             is_trusted: false,
             can_recheck_early: Cell::new(false),
+            waits_for_imports: Cell::new(false),
             is_first_in_order: Cell::new(false),
             is_first_in_component: Cell::new(false),
+            is_first_in_round: Cell::new(false),
+            has_unshared_variances: Cell::new(false),
             cycle_members: RefCell::default(),
             members_in_progress: RefCell::default(),
             cycle_members_added: Cell::new(0),
@@ -222,9 +237,10 @@ impl<'s> Task<'s> {
             immediate_tables: Cell::new(0),
             immediate_tables_after_commit: 0,
             diagnostics_logged_before_stop: Cell::new(usize::MAX),
+            commits_only_between_files: Cell::new(false),
             own: OwnStore::new_in(arena, types),
             buffer: UnsafeCell::new(Buffer::new()),
-            file_local: UnsafeCell::new(FileLocalTables::new()),
+            file_local: FileLocalTables::new(),
         }
     }
 
@@ -295,6 +311,7 @@ impl<'s> Task<'s> {
     /// Call at the start and after a commit. By then the task's notes are known to be valid and its deferred entries
     /// are published.
     pub(super) fn resume_writing_immediately(&self) {
+        self.commits_only_between_files.set(false);
         if !self.was_discarded() {
             self.immediate_tables
                 .set(self.immediate_tables_after_commit);
@@ -304,6 +321,17 @@ impl<'s> Task<'s> {
             };
             self.diagnostics_logged_before_stop.set(logged);
         }
+    }
+
+    /// Call where the visit reports what only the first evaluation of a type reports. If the visit is discarded later, the
+    /// next one has to evaluate the type again, so nothing of it is published before the file is checked.
+    pub(super) fn commit_only_between_files(&self) {
+        self.commits_only_between_files.set(true);
+        self.stop_writing_immediately();
+    }
+
+    pub(super) fn commits_only_between_files(&self) -> bool {
+        self.commits_only_between_files.get()
     }
 
     /// Length of the prefix of `diagnostics` that was logged while the task wrote immediately.
@@ -344,6 +372,18 @@ impl<'s> Task<'s> {
         self.discard();
     }
 
+    /// Discards the task because of something that a file which the visited one refers to has to report first. The recheck would
+    /// be discarded too before that file is checked.
+    pub(super) fn discard_until_imports_are_checked(&self) {
+        self.waits_for_imports
+            .set(!self.was_discarded() || self.waits_for_imports.get());
+        self.discard_until_recheck();
+    }
+
+    pub(super) fn waits_for_imports(&self) -> bool {
+        self.waits_for_imports.get()
+    }
+
     pub(super) fn can_recheck_early(&self) -> bool {
         self.can_recheck_early.get()
     }
@@ -364,6 +404,33 @@ impl<'s> Task<'s> {
         self.is_first_in_order.get() || self.is_trusted
     }
 
+    /// `is_first`: every earlier file in program order is final or waits for the last round.
+    pub(super) fn set_first_in_round(&self, is_first: bool) {
+        self.is_first_in_round.set(is_first);
+        self.has_unshared_variances.set(false);
+    }
+
+    /// True if something that the task measured depends on where it entered a cycle.
+    pub(super) fn has_entry_dependent_variances(&self) -> bool {
+        (self.order_dependent_variances.iter()).any(|it| it.depends_on_entry)
+    }
+
+    /// The task didn't share variances that it measured, only because it doesn't decide them.
+    pub(super) fn note_unshared_variances(&self) {
+        self.has_unshared_variances.set(true);
+    }
+
+    pub(super) fn has_unshared_variances(&self) -> bool {
+        self.has_unshared_variances.get()
+    }
+
+    /// True if the variances that the task measures are those that every other task uses, wherever it enters a cycle. A
+    /// file that waits for the last round, because it reached a limit, doesn't decide them: the last round finds what
+    /// was committed before it.
+    pub(super) fn decides_variances(&self) -> bool {
+        self.is_first_in_round.get() || self.is_trusted_about_every_cycle()
+    }
+
     /// The task has re-entered a query that's in progress, and the results of that cycle's members depend on where the
     /// cycle was entered. tsc enters it from the first file in program order that reaches it. That's this task if every
     /// earlier file is final: none of them reached the cycle, or the task would have hit the members' results. Any
@@ -382,19 +449,28 @@ impl<'s> Task<'s> {
     }
 
     /// `close_cycle` for a cycle whose members are `stack[from..]`. `stack` and `frames` are the checker's.
+    ///
+    /// `is_reachable_only_by_importers`: for the members at these positions. It isn't called again for those of an earlier
+    /// cycle that are still in progress: a task that isn't first after one is discarded.
     pub(super) fn close_cycle_in_progress(
         &self,
-        is_reachable_only_by_importers: impl FnOnce() -> bool,
+        is_reachable_only_by_importers: impl Fn(Range<usize>) -> bool,
         stack: &[Query],
         frames: &[QueryFrame],
         from: usize,
     ) {
-        self.close_cycle_of(is_reachable_only_by_importers, from, |all| {
+        let is_reachable_by_others = Cell::new(false);
+        let is_in_doubt = !self.is_trusted_about_every_cycle() && self.is_first_in_component.get();
+        let add_members = |all: &mut Vec<u64>| {
             let mut in_progress = self.members_in_progress.borrow_mut();
             in_progress.add_from(frames, from, |new| {
-                all.extend(stack[new].iter().map(crate::util::fx_hash));
+                all.extend(stack[new.clone()].iter().map(crate::util::fx_hash));
+                if is_in_doubt && !is_reachable_only_by_importers(new) {
+                    is_reachable_by_others.set(true);
+                }
             });
-        });
+        };
+        self.close_cycle_of(|| !is_reachable_by_others.get(), from, add_members);
     }
 
     /// `add_members` adds the hashes of the queries in the cycle that `cycle_members` may lack.
@@ -421,6 +497,9 @@ impl<'s> Task<'s> {
             self.keep_results_of_cycle(from);
         } else {
             self.discard_until_recheck();
+            if let Some(view) = self.view() {
+                view.hide_commits_of_later_files_under_pinned();
+            }
         }
     }
 
@@ -443,9 +522,10 @@ impl<'s> Task<'s> {
         }
     }
 
-    /// For a cycle whose members are `stack[from..]`, in a task that isn't discarded because of it.
+    /// For a cycle whose members are `stack[from..]`, in a task that isn't discarded because of it. If `from` is 0, all that
+    /// the task stores until it's idle belongs to the cycle.
     #[inline(never)]
-    fn keep_results_of_cycle(&self, from: usize) {
+    pub(super) fn keep_results_of_cycle(&self, from: usize) {
         if self.cycle_since_idle.get().is_none() {
             let logged = self.buffer().log_lengths();
             self.cycle_since_idle.set(Some(logged));
@@ -595,7 +675,7 @@ impl<'s> Task<'s> {
             self.own.add_unimported_file(file);
         }
         self.buffer.get_mut().begin_file(file.0, is_imported);
-        self.file_local.get_mut().begin_file(file.0);
+        self.file_local.begin_file(file.0);
         if let Some(view) = &self.view {
             view.pin(file);
         }
@@ -616,8 +696,11 @@ impl<'s> Task<'s> {
             was_discarded,
             is_trusted,
             can_recheck_early,
+            waits_for_imports,
             is_first_in_order,
             is_first_in_component,
+            is_first_in_round,
+            has_unshared_variances,
             cycle_members,
             members_in_progress,
             cycle_members_added,
@@ -630,6 +713,7 @@ impl<'s> Task<'s> {
             immediate_tables,
             immediate_tables_after_commit,
             diagnostics_logged_before_stop,
+            commits_only_between_files,
             own,
             buffer,
             file_local,
@@ -642,8 +726,11 @@ impl<'s> Task<'s> {
         held_back.set(0);
         was_discarded.set(false);
         can_recheck_early.set(false);
+        waits_for_imports.set(false);
         is_first_in_order.set(false);
         is_first_in_component.set(false);
+        is_first_in_round.set(false);
+        has_unshared_variances.set(false);
         cycle_members.get_mut().clear();
         members_in_progress.get_mut().clear();
         cycle_members_added.set(0);
@@ -656,9 +743,10 @@ impl<'s> Task<'s> {
         immediate_tables.set(0);
         *immediate_tables_after_commit = 0;
         diagnostics_logged_before_stop.set(usize::MAX);
+        commits_only_between_files.set(false);
         own.clear();
         buffer.get_mut().clear();
-        file_local.get_mut().clear();
+        file_local.clear();
     }
 
     /// The task-local parts of the `Buffered` tables.
@@ -671,14 +759,6 @@ impl<'s> Task<'s> {
         // `LocalVec`, whose elements don't move until `end`, `begin` or the drop.
         unsafe { &mut *self.buffer.get() }
     }
-
-    /// The entries of the `FileLocal` tables.
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
-    pub(crate) fn file_local(&self) -> &mut FileLocalTables {
-        // SAFETY: same as in `buffer`.
-        unsafe { &mut *self.file_local.get() }
-    }
 }
 
 /// Variances that a task computed during a cycle (`variances_worker` was re-entered for a symbol in progress), so their
@@ -687,6 +767,8 @@ impl<'s> Task<'s> {
 pub struct OrderDependent<'s> {
     pub(super) sym: Sym,
     pub(super) variances: &'s [u8],
+    /// The value depends on where a cycle was entered, so the first file in program order that measures it decides it.
+    pub(super) depends_on_entry: bool,
     /// Two different type arguments were compared under this variance and are related.
     pub(super) compared: u32,
     /// Two type arguments were compared under this variance and aren't related, so comparing the type argument lists

@@ -38,7 +38,6 @@ pub mod kernel32 {
         HRESULT, IO_COUNTERS, LPCWSTR, LPOVERLAPPED, LPOVERLAPPED_COMPLETION_ROUTINE, OVERLAPPED,
         SRWLOCK, STARTUPINFOW, SYSTEMTIME, ULONG, ULONG_PTR, WStrRef,
     };
-    pub use bun_windows_sys::externs::{GetConsoleMode, GetExitCodeProcess};
     pub use bun_windows_sys::kernel32::*;
     use core::ffi::c_void;
     use std::os::windows::io::{BorrowedHandle, HandleOrInvalid, HandleOrNull};
@@ -215,7 +214,6 @@ pub mod kernel32 {
 
 pub use bun_windows_sys::BOOL;
 pub use bun_windows_sys::BOOLEAN;
-pub use bun_windows_sys::CHAR;
 pub use bun_windows_sys::DWORD;
 pub use bun_windows_sys::LPVOID;
 pub use bun_windows_sys::PATH_MAX_WIDE;
@@ -223,22 +221,17 @@ pub use bun_windows_sys::WORD;
 
 pub use bun_windows_sys::COORD;
 pub use bun_windows_sys::FALSE;
-pub use bun_windows_sys::FILE_BEGIN;
 pub use bun_windows_sys::FILE_END;
 pub use bun_windows_sys::FILE_OPEN;
 pub use bun_windows_sys::INVALID_HANDLE_VALUE;
 pub use bun_windows_sys::LARGE_INTEGER;
-pub use bun_windows_sys::LPCVOID;
 pub use bun_windows_sys::LPCWSTR;
-pub use bun_windows_sys::LPSTR;
 pub use bun_windows_sys::LPWSTR;
 pub use bun_windows_sys::NT_ERROR;
 pub use bun_windows_sys::NT_SUCCESS;
 pub use bun_windows_sys::NTSTATUS;
 pub use bun_windows_sys::TRUE;
-pub use bun_windows_sys::UINT;
 pub use bun_windows_sys::ULONG;
-pub use bun_windows_sys::UNICODE_STRING;
 pub use bun_windows_sys::WCHAR;
 /// `STARTF_USESTDHANDLES` (winbase.h).
 pub use bun_windows_sys::externs::STARTF_USESTDHANDLES;
@@ -253,43 +246,29 @@ pub use bun_windows_sys::FILETIME;
 
 pub use bun_core::windows_sys::STD_ERROR_HANDLE;
 pub use bun_windows_sys::DUPLICATE_SAME_ACCESS;
-pub use bun_windows_sys::FILE_ALL_INFORMATION;
 pub use bun_windows_sys::FILE_ATTRIBUTE_DIRECTORY;
-pub use bun_windows_sys::FILE_ATTRIBUTE_HIDDEN;
 pub use bun_windows_sys::FILE_ATTRIBUTE_NORMAL;
 pub use bun_windows_sys::FILE_ATTRIBUTE_READONLY;
 pub use bun_windows_sys::FILE_ATTRIBUTE_REPARSE_POINT;
-pub use bun_windows_sys::FILE_ATTRIBUTE_TEMPORARY;
-pub use bun_windows_sys::FILE_BASIC_INFORMATION;
-pub use bun_windows_sys::FILE_DEVICE_CONSOLE;
-pub use bun_windows_sys::FILE_DEVICE_NAMED_PIPE;
-pub use bun_windows_sys::FILE_DEVICE_NULL;
 pub use bun_windows_sys::FILE_DIRECTORY_FILE;
-pub use bun_windows_sys::FILE_FS_DEVICE_INFORMATION;
-pub use bun_windows_sys::FILE_FS_VOLUME_INFORMATION;
-pub use bun_windows_sys::FILE_INFO_BY_HANDLE_CLASS;
-pub use bun_windows_sys::FILE_INFORMATION_CLASS;
 pub use bun_windows_sys::FILE_NON_DIRECTORY_FILE;
 pub use bun_windows_sys::FILE_OPEN_REPARSE_POINT;
 pub use bun_windows_sys::FILE_SHARE_DELETE;
 pub use bun_windows_sys::FILE_SHARE_READ;
 pub use bun_windows_sys::FILE_SHARE_WRITE;
 pub use bun_windows_sys::FILE_SYNCHRONOUS_IO_NONALERT;
-pub use bun_windows_sys::FS_INFORMATION_CLASS;
 pub use bun_windows_sys::IO_STATUS_BLOCK;
-pub use bun_windows_sys::OBJECT_ATTRIBUTES;
 pub use bun_windows_sys::STANDARD_RIGHTS_READ;
-pub use bun_windows_sys::advapi32;
 pub use bun_windows_sys::kernel32::SetConsoleCtrlHandler;
-pub use bun_windows_sys::user32;
-pub use bun_windows_sys::{CONSOLE_SCREEN_BUFFER_INFO, SMALL_RECT};
 pub use bun_windows_sys::{CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT};
 pub use bun_windows_sys::{DELETE, GENERIC_READ, GENERIC_WRITE, SYNCHRONIZE};
 pub use bun_windows_sys::{
     FILE_FLAG_OVERLAPPED, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
     SYMBOLIC_LINK_FLAG_DIRECTORY,
 };
-pub use bun_windows_sys::{FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_TRAVERSE};
+pub use bun_windows_sys::{
+    FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
+};
 
 const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
 
@@ -297,9 +276,6 @@ pub(crate) const LONG_PATH_PREFIX: [u16; 4] =
     [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
 
 pub(crate) const NT_OBJECT_PREFIX_U8: [u8; 4] = *b"\\??\\";
-
-pub use bun_paths::PathBuffer;
-pub use bun_paths::WPathBuffer;
 
 pub use bun_windows_sys::HANDLE;
 pub use bun_windows_sys::HMODULE;
@@ -740,8 +716,6 @@ pub const FILE_TYPE_CHAR: DWORD = 0x0002;
 pub const FILE_TYPE_PIPE: DWORD = 0x0003;
 pub(crate) const FILE_TYPE_REMOTE: DWORD = 0x8000;
 
-pub use bun_windows_sys::externs::RtlNtStatusToDosError;
-
 pub use bun_windows_sys::externs::SaferiIsExecutableFileType;
 
 /// Codes from <https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-erref/18d8fbe8-a967-4f1c-ae50-99ca8e491d2d>.
@@ -817,9 +791,6 @@ pub fn CopyFileW(source: &WStr, dest: &WStr, fail_if_exists: bool) -> Result<(),
     check(unsafe { externs::CopyFileW(path_ref(source)?.as_ptr(), dest, fail_if_exists.into()) })
 }
 
-/// `bun.windows.Error` — alias for `Win32Error`.
-pub type Error = Win32Error;
-
 /// `bun.windows.translateNTStatusToErrno` — thin wrapper over the canonical
 /// table in `bun_errno::windows::translate_ntstatus_to_errno`. This crate only
 /// adds the debug-build `Output::debug_warn` diagnostics (which `bun_errno`
@@ -876,7 +847,7 @@ pub fn GetCurrentProcessId() -> DWORD {
     GetCurrentProcessId()
 }
 
-pub use bun_windows_sys::{PEB, RTL_USER_PROCESS_PARAMETERS, TEB, teb};
+pub use bun_windows_sys::teb;
 
 pub fn AssignProcessToJobObject(job: &impl AsHandle, process: HANDLE) -> Result<(), Win32Error> {
     check(kernel32::AssignProcessToJobObject(job.as_handle(), process))
@@ -997,9 +968,7 @@ pub fn set_abort_handler(handler: Option<extern "C" fn(c_int)>) {
 // Job Object structures + JOBOBJECTINFOCLASS consts — canonical definitions
 // live in bun_windows_sys::externs. Do NOT re-declare here.
 pub use bun_windows_sys::externs::{
-    IO_COUNTERS, JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_BASIC_LIMIT_INFORMATION,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectAssociateCompletionPortInformation,
-    JobObjectExtendedLimitInformation,
+    IO_COUNTERS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
 };
 
 pub fn OpenProcess(desired_access: DWORD, process_id: DWORD) -> Result<OwnedHandle, Win32Error> {
@@ -1359,13 +1328,6 @@ pub const ENABLE_LINE_INPUT: DWORD = 0x002;
 pub const ENABLE_PROCESSED_INPUT: DWORD = 0x001;
 pub const ENABLE_WINDOW_INPUT: DWORD = 0x008;
 pub const ENABLE_VIRTUAL_TERMINAL_INPUT: DWORD = 0x200;
-pub const ENABLE_WRAP_AT_EOL_OUTPUT: DWORD = 0x0002;
-pub const ENABLE_PROCESSED_OUTPUT: DWORD = 0x0001;
-
-pub use bun_windows_sys::externs::GetConsoleCP;
-pub use bun_windows_sys::externs::GetConsoleOutputCP;
-pub use bun_windows_sys::externs::SetConsoleCP;
-pub use bun_windows_sys::externs::SetStdHandle;
 
 pub struct DeleteFileOptions {
     pub(crate) dir: Option<HANDLE>,
@@ -1470,7 +1432,6 @@ pub const MS_VC_EXCEPTION: u32 = 0x406d1388;
 #[allow(nonstandard_style)]
 pub mod disposition {
     use core::ffi::c_long;
-    pub const ExceptionContinueExecution: c_long = 0;
     pub const ExceptionContinueSearch: c_long = 1;
 }
 
@@ -1520,10 +1481,6 @@ pub fn detect_runtime_version() -> &'static str {
     })
 }
 
-pub use bun_windows_sys::externs::InitializeProcThreadAttributeList;
-
-pub use bun_windows_sys::externs::UpdateProcThreadAttribute;
-
 pub(crate) const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x80000;
 pub(crate) const PROC_THREAD_ATTRIBUTE_JOB_LIST: DWORD = 0x2000D;
 
@@ -1571,146 +1528,6 @@ pub fn create_kill_on_close_job() -> Option<OwnedHandle> {
     let job = CreateJobObjectA().ok()?;
     set_job_limit_flags(&job, JOB_LIMIT_FLAGS_KILL_TREE_ON_CLOSE).ok()?;
     Some(job)
-}
-
-pub mod rescle {
-    use super::*;
-
-    unsafe extern "C" {
-        fn rescle__setWindowsMetadata(
-            exe_path: *const u16,    // exe_path
-            icon_path: *const u16,   // icon_path (nullable)
-            title: *const u16,       // title (nullable)
-            publisher: *const u16,   // publisher (nullable)
-            version: *const u16,     // version (nullable)
-            description: *const u16, // description (nullable)
-            copyright: *const u16,   // copyright (nullable)
-        ) -> c_int;
-    }
-
-    #[derive(thiserror::Error, strum::IntoStaticStr, Debug)]
-    pub enum RescleError {
-        #[error("IconEditError")]
-        IconEditError,
-        #[error("InvalidVersionFormat")]
-        InvalidVersionFormat,
-        #[error("FailedToLoadExecutable")]
-        FailedToLoadExecutable,
-        #[error("FailedToSetIcon")]
-        FailedToSetIcon,
-        #[error("FailedToSetProductName")]
-        FailedToSetProductName,
-        #[error("FailedToSetCompanyName")]
-        FailedToSetCompanyName,
-        #[error("FailedToSetDescription")]
-        FailedToSetDescription,
-        #[error("FailedToSetCopyright")]
-        FailedToSetCopyright,
-        #[error("FailedToSetFileVersion")]
-        FailedToSetFileVersion,
-        #[error("FailedToSetProductVersion")]
-        FailedToSetProductVersion,
-        #[error("FailedToSetFileVersionString")]
-        FailedToSetFileVersionString,
-        #[error("FailedToSetProductVersionString")]
-        FailedToSetProductVersionString,
-        #[error("FailedToCommit")]
-        FailedToCommit,
-        #[error("WindowsMetadataEditError")]
-        WindowsMetadataEditError,
-        #[error(transparent)]
-        Utf16(#[from] bun_core::strings::ToUTF16Error),
-    }
-
-    pub fn set_windows_metadata(
-        exe_path: &WStr,
-        icon: Option<&[u8]>,
-        title: Option<&[u8]>,
-        publisher: Option<&[u8]>,
-        version: Option<&[u8]>,
-        description: Option<&[u8]>,
-        copyright: Option<&[u8]>,
-    ) -> Result<(), RescleError> {
-        const _: () = assert!(cfg!(windows));
-
-        // Validate version string format if provided
-        if let Some(v) = version {
-            // Empty version string is invalid
-            if v.is_empty() {
-                return Err(RescleError::InvalidVersionFormat.into());
-            }
-
-            // Basic validation: check format and ranges
-            let mut parts_count: u32 = 0;
-            for part in bun_core::strings::tokenize(v, b".") {
-                if parts_count >= 4 {
-                    return Err(RescleError::InvalidVersionFormat.into());
-                }
-                let Ok(_num) = bun_core::fmt::parse_int::<u16>(part, 10) else {
-                    return Err(RescleError::InvalidVersionFormat.into());
-                };
-                // u16 already ensures value is 0-65535
-                parts_count += 1;
-            }
-            if parts_count == 0 {
-                return Err(RescleError::InvalidVersionFormat.into());
-            }
-        }
-
-        // Allocate UTF-16 strings (global mimalloc; allocator param dropped)
-
-        let icon_path = icon.map(|icon| {
-            let mut path = bun_paths::OSPath::from(bun_paths::without_trailing_sep(icon));
-            bun_paths::to_native_in_place(path.as_mut_slice());
-            path
-        });
-        let icon_w: Option<&bun_core::WStr> = icon_path.as_deref();
-
-        let title_w = title
-            .map(|t| bun_core::strings::to_utf16_alloc_for_real(t, false, true))
-            .transpose()?;
-        let publisher_w = publisher
-            .map(|p| bun_core::strings::to_utf16_alloc_for_real(p, false, true))
-            .transpose()?;
-        let version_w = version
-            .map(|v| bun_core::strings::to_utf16_alloc_for_real(v, false, true))
-            .transpose()?;
-        let description_w = description
-            .map(|d| bun_core::strings::to_utf16_alloc_for_real(d, false, true))
-            .transpose()?;
-        let copyright_w = copyright
-            .map(|cr| bun_core::strings::to_utf16_alloc_for_real(cr, false, true))
-            .transpose()?;
-
-        // SAFETY: all pointers are NUL-terminated wide strings or null
-        let status = unsafe {
-            rescle__setWindowsMetadata(
-                exe_path.as_ptr(),
-                icon_w.map_or(ptr::null(), |iw| iw.as_ptr()),
-                title_w.as_ref().map_or(ptr::null(), |tw| tw.as_ptr()),
-                publisher_w.as_ref().map_or(ptr::null(), |pw| pw.as_ptr()),
-                version_w.as_ref().map_or(ptr::null(), |vw| vw.as_ptr()),
-                description_w.as_ref().map_or(ptr::null(), |dw| dw.as_ptr()),
-                copyright_w.as_ref().map_or(ptr::null(), |cw| cw.as_ptr()),
-            )
-        };
-        match status {
-            0 => Ok(()),
-            -1 => Err(RescleError::FailedToLoadExecutable.into()),
-            -2 => Err(RescleError::FailedToSetIcon.into()),
-            -3 => Err(RescleError::FailedToSetProductName.into()),
-            -4 => Err(RescleError::FailedToSetCompanyName.into()),
-            -5 => Err(RescleError::FailedToSetDescription.into()),
-            -6 => Err(RescleError::FailedToSetCopyright.into()),
-            -7 => Err(RescleError::FailedToSetFileVersion.into()),
-            -8 => Err(RescleError::FailedToSetProductVersion.into()),
-            -9 => Err(RescleError::FailedToSetFileVersionString.into()),
-            -10 => Err(RescleError::FailedToSetProductVersionString.into()),
-            -11 => Err(RescleError::InvalidVersionFormat.into()),
-            -12 => Err(RescleError::FailedToCommit.into()),
-            _ => Err(RescleError::WindowsMetadataEditError.into()),
-        }
-    }
 }
 
 /// In 100-ns ticks.
@@ -1778,7 +1595,6 @@ pub fn GetProcessMemoryInfo(process: HANDLE) -> Result<PROCESS_MEMORY_COUNTERS, 
     check(unsafe { K32GetProcessMemoryInfo(process, &mut out, cb) })?;
     Ok(out)
 }
-pub use bun_windows_sys::externs::GetConsoleMode;
 
 #[derive(Default)]
 pub struct UpdateStdioModeFlagsOpts {
@@ -2281,6 +2097,7 @@ mod network_interfaces;
 pub use network_interfaces::network_interfaces;
 pub mod process_info;
 mod registry;
+pub mod rescle;
 pub mod system;
 mod user;
 pub use user::home_directory;

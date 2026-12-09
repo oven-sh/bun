@@ -4,6 +4,7 @@
 #![warn(unused_must_use)]
 
 pub mod error;
+use bun_sort::SortByNumber;
 pub use error::{ApplyError, Error, Result};
 
 use core::mem;
@@ -149,7 +150,7 @@ fn apply_patch(patch: &FilePatch<'_>, parent: Fd, base: &ZStr) -> Result<(), App
     // With the hunks sorted by start line, one pass over the old lines is enough. Only a
     // hand-edited patch has them out of order.
     let mut hunks: Vec<(usize, &Hunk<'_>)> = patch.hunks.iter().enumerate().collect();
-    hunks.sort_by_key(|(_, hunk)| hunk.header.original.start);
+    hunks.sort_by_number(|(_, hunk)| hunk.header.original.start);
     let mut patched: Vec<&[u8]> = Vec::with_capacity(lines.len());
     // Index of the first old line that has not yet been copied to `patched` or deleted.
     let mut line_cursor: usize = 0;
@@ -768,29 +769,29 @@ mod json {
 
 #[derive(thiserror::Error, strum::IntoStaticStr, Debug, Copy, Clone, PartialEq, Eq)]
 pub enum ParseErr {
-    #[error("unrecognized_pragma")]
+    #[error("a line that starts with \"\\\" is not \"\\ No newline at end of file\"")]
     unrecognized_pragma,
-    #[error("no_newline_at_eof_pragma_encountered_without_context")]
+    #[error("\"\\ No newline at end of file\" follows no line of a hunk")]
     no_newline_at_eof_pragma_encountered_without_context,
-    #[error("hunk_lines_encountered_before_hunk_header")]
+    #[error("a line of a hunk comes before its \"@@\" header")]
     hunk_lines_encountered_before_hunk_header,
-    #[error("hunk_header_integrity_check_failed")]
+    #[error("a hunk has a different number of lines than its \"@@\" header says")]
     hunk_header_integrity_check_failed,
-    #[error("bad_diff_line")]
+    #[error("a \"diff --git\" line does not have the form \"diff --git a/<path> b/<path>\"")]
     bad_diff_line,
-    #[error("bad_header_line")]
+    #[error("a hunk header does not have the form \"@@ -<start>,<count> +<start>,<count> @@\"")]
     bad_header_line,
-    #[error("rename_from_and_to_not_give")]
+    #[error("a rename needs both a \"rename from\" and a \"rename to\" line")]
     rename_from_and_to_not_give,
-    #[error("no_path_given_for_file_deletion")]
+    #[error("a deleted file has no path")]
     no_path_given_for_file_deletion,
-    #[error("no_path_given_for_file_creation")]
+    #[error("a new file has no path")]
     no_path_given_for_file_creation,
-    #[error("bad_file_mode")]
+    #[error("a file mode is not valid")]
     bad_file_mode,
-    #[error("git_binary_patch_not_supported")]
+    #[error("binary patches (\"GIT binary patch\") are not supported")]
     git_binary_patch_not_supported,
-    #[error("no_path_given_for_hunk")]
+    #[error("a hunk follows no file path")]
     no_path_given_for_hunk,
 }
 

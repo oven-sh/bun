@@ -27,7 +27,7 @@ use crate::types::{
     MapperId, Prop, PropFlags, PropSource, Shape, SigId, SigParam, TypeData, TypeId,
 };
 use crate::util::{FxHashMap, FxHashSet};
-use bun_sort_by_number::{SortByNumber, number_of_pair};
+use bun_sort::{SharedSort, SortByNumber, number_of_pair};
 use smallvec::SmallVec;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
@@ -2728,7 +2728,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
 
     fn is_implied_by_pattern(&self, ty: TypeId, pattern: PatId) -> bool {
         let position = (self.file, self.hir()[pattern].pos);
-        matches!(self.c.data(ty), TypeData::Synth(shape) if shape.pattern_at == Some(position))
+        matches!(self.c.data(ty), TypeData::Synth(shape) if shape.pattern_at() == Some(position))
     }
 
     fn find_this_subject(&self, of: FileId, function: FnId) -> Option<Subject> {
@@ -3206,7 +3206,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             }
             let first = open.iter().rposition(|&other| other == subject);
             let mut members: Vec<Subject> = open.drain(first.unwrap_or(0)..).collect();
-            members.sort_unstable();
+            members.shared_sort();
             let cycles = &mut self.memo.types_in_progress.cycles;
             let cycle = cycles.len() as u32;
             for &member in &members {
@@ -4179,7 +4179,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 names.push(name);
             }
         }
-        names.sort_unstable_by_key(|name| name.0);
+        names.sort_by_number(|name| name.0);
         names.dedup();
         names
     }
@@ -5411,9 +5411,9 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             }
         }
         for listed in classes.by_name.values_mut() {
-            listed.on_prototype.sort_unstable();
+            listed.on_prototype.sort_numbers();
             listed.on_prototype.dedup_by_key(|entry| entry.0);
-            listed.in_instances.sort_unstable();
+            listed.in_instances.sort_numbers();
             listed.in_instances.dedup();
         }
         classes
@@ -5578,7 +5578,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         if candidates.is_empty() {
             return None;
         }
-        candidates.sort_unstable();
+        candidates.sort_numbers();
         let hir = self.hir();
         let has_every_name = |&literal: &ExprId| match hir[literal].kind {
             ExprKind::Object(properties) => !members.any(|member| {
@@ -5717,7 +5717,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let mut props: Vec<(u64, Prop)> = (props.into_iter())
             .map(|prop| (first_bytes_of(atoms.bytes(prop.name)), prop))
             .collect();
-        props.sort_unstable_by(|a, b| {
+        props.shared_sort_by(|a, b| {
             let whole_names = || atoms.bytes(a.1.name).cmp(atoms.bytes(b.1.name));
             a.0.cmp(&b.0).then_with(whole_names)
         });

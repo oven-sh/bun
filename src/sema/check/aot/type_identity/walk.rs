@@ -10,7 +10,9 @@ use crate::check::aot::trust::Trust;
 use crate::check::aot::type_shape::{ShapeKind, TupleElement};
 use crate::hir::TypeNodeId;
 use crate::program::{FileId, Sym};
-use crate::types::{Literalness, Origin, Prop, PropFlags, PropSource, Shape, TypeData, TypeId};
+use crate::types::{
+    Literalness, Origin, Prop, PropFlags, PropSource, StoredShape, TypeData, TypeId,
+};
 use crate::util::FxHashMap;
 use bun_sort::SharedSort;
 
@@ -64,7 +66,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     }
 }
 
-fn is_made_by_a_check_of_a_literal(shape: &Shape<'_>) -> bool {
+fn is_made_by_a_check_of_a_literal(shape: &StoredShape<'_>) -> bool {
     let is_written_in_literal = |property: &Prop<'_>| {
         property.flags.contains(PropFlags::DECLARED_IN_LITERAL)
             || matches!(property.source, PropSource::Literal(..))

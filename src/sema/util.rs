@@ -4,6 +4,7 @@ mod helpers;
 pub mod memory;
 
 pub use helpers::{InParallel, has_helpers, lend_helpers, prefault, with_helpers};
+pub(crate) use memory::out_of_bounds;
 pub use memory::{AppendVec, LocalVec, SmallLocalVec};
 
 use crate::table::Alloc;
@@ -12,7 +13,6 @@ use memory::{Fixed, FreeWhenUnread, Growing, Newest, Series, free_with_all};
 use smallvec::{SmallVec, smallvec};
 use std::alloc::{Allocator, Global};
 use std::hash::Hasher;
-use std::hint::cold_path;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -145,7 +145,8 @@ impl PositionSet {
 #[derive(Clone, Debug)]
 pub enum List<'p, T> {
     Permanent(&'p [T]),
-    Own(Vec<T>),
+    /// Its items are behind one pointer, as those of `Shared` are. A `Vec` would take more code to drop.
+    Own(Arc<Vec<T>>),
     Shared(Arc<Vec<T>>),
     One(T),
 }
@@ -156,15 +157,19 @@ impl<T> std::ops::Deref for List<'_, T> {
     fn deref(&self) -> &[T] {
         match self {
             List::Permanent(borrowed) => borrowed,
-            List::Own(own) => {
-                cold_path();
-                own
-            }
-            List::Shared(shared) => {
-                cold_path();
-                shared
-            }
             List::One(one) => std::slice::from_ref(one),
+            List::Own(_) | List::Shared(_) => self.heap_items(),
+        }
+    }
+}
+
+impl<T> List<'_, T> {
+    #[cold]
+    #[inline(never)]
+    fn heap_items(&self) -> &[T] {
+        match self {
+            List::Own(items) | List::Shared(items) => items,
+            List::Permanent(_) | List::One(_) => &[],
         }
     }
 }
@@ -174,8 +179,7 @@ impl<T: Clone> List<'_, T> {
     pub fn into_vec(self) -> Vec<T> {
         match self {
             List::Permanent(borrowed) => borrowed.to_vec(),
-            List::Own(own) => own,
-            List::Shared(shared) => Arc::unwrap_or_clone(shared),
+            List::Own(items) | List::Shared(items) => Arc::unwrap_or_clone(items),
             List::One(one) => vec![one],
         }
     }
@@ -191,7 +195,7 @@ impl<T> Default for List<'_, T> {
 impl<T> From<Vec<T>> for List<'_, T> {
     #[inline]
     fn from(own: Vec<T>) -> Self {
-        List::Own(own)
+        List::Own(Arc::new(own))
     }
 }
 
@@ -200,8 +204,7 @@ impl<T: Clone> From<List<'_, T>> for Box<[T]> {
     fn from(list: List<'_, T>) -> Self {
         match list {
             List::Permanent(borrowed) => borrowed.into(),
-            List::Own(own) => own.into(),
-            List::Shared(shared) => shared.as_slice().into(),
+            List::Own(items) | List::Shared(items) => items.as_slice().into(),
             List::One(one) => Box::new([one]),
         }
     }

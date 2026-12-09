@@ -2082,6 +2082,12 @@ function Socket(this: $Node.Socket, options?: $Node.SocketOptions): void {
   this.$isPrepared = false;
   this.$ownReadableState = undefined;
   this.$resumeUnlessFlowing = undefined;
+  // It never is. node:http stores these later, and they too lie in the object itself if the constructor names them.
+  if (this._events === undefined) {
+    this.parser = undefined;
+    this._httpMessage = undefined;
+    this._paused = undefined;
+  }
 
   // Shut down the socket when we're finished with it.
   this.on("end", onSocketEnd);

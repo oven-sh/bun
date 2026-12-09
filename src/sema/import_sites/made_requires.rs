@@ -282,14 +282,18 @@ impl<'a, 'h, 'b, 'd> Text<'a, 'h, 'b, 'd> {
 }
 
 pub fn may_be_modified(hir: &File<'_>, bound: &Bound<'_>, variable: CommonJsVariable) -> bool {
+    is_declared_or_assigned(bound, variable)
+        || bound.file_uses_arguments() && has_mapped_arguments(hir, CodeUnit::File)
+        || !bound.runtime.eval_scopes().is_empty()
+}
+
+/// Leaves out what a direct eval and the `arguments` of the file may do.
+pub(super) fn is_declared_or_assigned(bound: &Bound<'_>, variable: CommonJsVariable) -> bool {
     let mut redeclared = bound.runtime.redeclared_commonjs_variables().iter();
     let is_redeclared = redeclared.any(|it| it.1 == variable);
     let variable = Binding::CommonJs(variable);
     let mut stores = bound.runtime.unbound_name_stores().iter();
-    is_redeclared
-        || stores.any(|&(target, _)| bound.binding(target) == variable)
-        || !bound.runtime.eval_scopes().is_empty()
-        || bound.file_uses_arguments() && has_mapped_arguments(hir, CodeUnit::File)
+    is_redeclared || stores.any(|&(target, _)| bound.binding(target) == variable)
 }
 
 fn is_exported(bound: &Bound<'_>, holder: SymbolId) -> bool {

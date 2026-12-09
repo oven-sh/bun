@@ -1,5 +1,16 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isLinux, isRoot, isWindows, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  isASAN,
+  isDebug,
+  isLinux,
+  isMacOS,
+  isRoot,
+  isWindows,
+  runCommandMaxRSS,
+  tempDir,
+} from "harness";
 import {
   chmodSync,
   existsSync,
@@ -3992,7 +4003,125 @@ const kind: number = Shape.kind;
     });
   });
 
+  describe("the body of an imported function with a return type", () => {
+    // A debug or sanitized build is too slow for this many types, and holds on to freed memory.
+    test.skipIf(isDebug || isASAN)("doesn't keep its types after it's checked", async () => {
+      const names = Array.from({ length: 200 }, (_, i) => `m${i}`);
+      async function peakMegabytes(returnType: string) {
+        const module = `export function f()${returnType} {\n${repeat("[{ a: () => ({ b: [{ c: 1 }] }) }];\n", 400)}}\n`;
+        using dir = project({
+          "main.ts": names.map(name => `import "./${name}";\n`).join(""),
+          ...Object.fromEntries(names.map(name => [`${name}.ts`, module])),
+        });
+        const cmd = [bunExe(), "check", "--threads", "1"];
+        const { stdout, exitCode, maxRSS } = await runCommandMaxRSS({ cmd, cwd: String(dir), env });
+        expect(stdout).toBe("");
+        expect(exitCode).toBe(0);
+        return maxRSS / 1024 / 1024;
+      }
+      const [inferred, declared] = await Promise.all([peakMegabytes(""), peakMegabytes(": void")]);
+      expect(inferred - declared).toBeGreaterThan(30);
+    });
+
+    test.each([
+      ["a name", "const l = [{ y: 1 }, {}];"],
+      ["an enum member", `enum E { y = "y" } const l = [{ [E.y]: 1 }, {}];`],
+    ])("gives an exported type its `?: undefined` property for every importer: %s", async (_, body) => {
+      using dir = project({
+        "a.ts": `function g(): void { ${body} }\nexport const a = [{ k: 1 }, { k: 2, y: 2 }];\n`,
+        // Object types share such a property only if there's one source file.
+        "b.d.ts": `import { a } from "./a";\ntype Never<T extends never> = T;\nexport type B = Never<typeof a>;\n`,
+        // Beside the default library the two are small enough to share a task.
+        "tsconfig.json": JSON.stringify({
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, skipLibCheck: false, skipDefaultLibCheck: true },
+        }),
+      });
+      const { stdout, exitCode } = await check(dir, ["--threads", "1"]);
+      expect(stdout).toBe(
+        "b.d.ts(3,23): error TS2344: Type '({ y?: undefined; k: number; } | { k: number; y: number; })[]' does not satisfy the constraint 'never'.",
+      );
+      expect(exitCode).toBe(1);
+    });
+
+    // In the import cycle b.ts is checked first, so it evaluates what it needs of a.ts before a.ts's own check does.
+    // A second copy of the type of `k` would be a TS2719.
+    const k = "const k: unique symbol = Symbol();";
+    test.each<[string, string, string, string[]]>([
+      ["nothing", `export function f(): symbol { ${k} return k; }`, "f()", []],
+      ["its return type", `export function f(): typeof k { ${k} return k; }`, "f()", []],
+      ["a method's return type", `export const f = { m(): typeof k { ${k} return k; } };`, "f.m()", []],
+      ["a computed key", `export function f(): { [k]: 1 } { ${k} return { [k]: 1 }; }`, "{ ...f() }", []],
+      ["a constraint", `export function f<K extends typeof k>(): K[] { ${k} return []; }`, "f()", []],
+      ["a parameter", `export function f(p?: typeof g): 1 { ${k} function g(a: typeof k) {} return 1; }`, "f", []],
+      ["a name that a type parameter has too", `export function f<k>(): typeof k { ${k} return k; }`, "f()", []],
+      [
+        "a call in place",
+        `let v: object | "" = "";\n(function (): void { ${k} v = { [k]: 1 }; })();\nexport const f = v;`,
+        "f",
+        [],
+      ],
+      [
+        "an error about an expression body",
+        `declare function g(p: () => { n: 1 }): 1;\nexport const f = g((): object => ({ n: () => { ${k} return [k] as const; } }));`,
+        "f",
+        ["a.ts TS2322"],
+      ],
+      [
+        "a misplaced `export default`",
+        `export function f(): void { ${k} export default [k] as const; }`,
+        "f.default",
+        ["a.ts TS1258"],
+      ],
+      [
+        "a misplaced namespace",
+        `export function f(): N.K { ${k} namespace N { export type K = typeof k; } return k; }`,
+        "f()",
+        ["a.ts TS1235"],
+      ],
+    ])("has one type for each declaration if another file reaches it through %s", async (_, source, use, inA) => {
+      using dir = project({
+        "a.ts": `import "./b";\n${source}\n`,
+        "b.ts": `import { f } from "./a";\nexport const b: never = ${use};\n`,
+      });
+      const { stdout, exitCode } = await check(dir, ["--threads", "1"]);
+      const errors = Array.from(stdout.matchAll(/^(\S+)\(\d+,\d+\): error (TS\d+)/gm), it => `${it[1]} ${it[2]}`);
+      expect(errors).toEqual([...inA, "b.ts TS2322"]);
+      expect(exitCode).toBe(1);
+    });
+  });
+
   describe("files that aren't imported", () => {
+    const listing = (files: string[], options = {}) =>
+      JSON.stringify({ compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, ...options }, files });
+
+    test("are quoted by an error in another file, though they have none themselves", async () => {
+      using dir = project({
+        "tsconfig.json": listing(["a.ts", "b.ts"]),
+        "dep.ts": `export const v = 1;\n`,
+        "Dep.ts": `export const v = 1;\n`,
+        "a.ts": `\n\nimport { v } from "./dep";\n`,
+        "b.ts": `import { v } from "./Dep";\n`,
+      });
+      const { stdout, stderr, exitCode } = await check(dir, ["--pretty"]);
+      expect(stdout + stderr).toContain(
+        `3 | import { v } from "./dep";\n                      ^\nnote: File is included via import here.\n   at a.ts:3:19`,
+      );
+      expect(exitCode).toBe(1);
+    });
+
+    test("don't declare a `?: undefined` property in a later file", async () => {
+      using dir = project({
+        "tsconfig.json": listing(["a.ts", "b.ts", "long.ts"]),
+        "a.ts": `\n\nexport const a = [{ y: 1 }, {}];\n`,
+        "b.ts": `const b = [{ k: 1 }, { k: 2, y: 2 }];\nexport const c: Exclude<(typeof b)[0], { y: number }> = { k: 1, y: 2 };\n`,
+        // So that the other two are small enough to share a task.
+        "long.ts": `export const n = 1;\n${repeat("n;", 5000)}\n`,
+      });
+      const { stdout, stderr, exitCode } = await check(dir, ["--pretty", "--threads", "1"]);
+      expect(stdout + stderr).toContain("on type '{ k: number; y?: undefined; }'\n   at b.ts:1:30");
+      expect(exitCode).toBe(1);
+    });
+
     test("checks a test file and the helper it imports", async () => {
       using dir = project({
         "src/add.ts": `export const add = (a: number, b: number) => a + b;\n`,
@@ -4037,6 +4166,255 @@ const kind: number = Shape.kind;
           /^test\/t\d+\.test\.ts\(3,16\): error TS2322: Type 'string' is not assignable to type 'number'\.$/,
         );
       }
+    });
+  });
+
+  // From 2,000 root files on, fewer trees are held at a time.
+  describe("a large program", () => {
+    let filler: ReturnType<typeof tempDir> | undefined;
+    afterAll(() => filler?.[Symbol.dispose]());
+
+    /** `project`, with enough empty files to make it large. */
+    function largeProject(files: Record<string, string>) {
+      filler ??= tempDir("bun-check", Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`${i}.d.ts`, ""])));
+      const config = JSON.parse(files["tsconfig.json"] ?? tsconfig);
+      const include = [...(config.files ? [] : ["."]), String(filler).replaceAll("\\", "/")];
+      return project({ ...files, "tsconfig.json": JSON.stringify({ ...config, include }) });
+    }
+
+    /** Returns the errors, after checking that a small program has the same ones. */
+    async function errorsOf(files: Record<string, string>, args: string[] = []) {
+      // A file is only parsed late if its imports and global declarations are in its first half.
+      const end = `\ntype Last = 0;\n//${repeat(" ", 2000)}`;
+      const padded = Object.entries(files).map(([name, text]) => [name, name.endsWith(".ts") ? text + end : text]);
+      using small = project(Object.fromEntries(padded));
+      using large = largeProject(Object.fromEntries(padded));
+      const [expected, actual] = await Promise.all([check(small, args), check(large, args)]);
+      expect(actual.stdout).toBe(expected.stdout);
+      expect(actual.exitCode).toBe(1);
+      return actual.stdout.match(/^(\S+ )?error TS\d+/gm);
+    }
+
+    async function peakMegabytes(files: Record<string, string>) {
+      using dir = largeProject(files);
+      // On macOS, pages that were given back stay resident until they're needed. They only leave the footprint.
+      const cmd = [...(isMacOS ? ["/usr/bin/time", "-l"] : []), bunExe(), "check", "--threads", "1"];
+      const { stdout, stderr, exitCode, maxRSS } = await runCommandMaxRSS({ cmd, cwd: String(dir), env });
+      expect(stdout).toBe("");
+      expect(exitCode).toBe(0);
+      const peak = isMacOS ? Number(stderr.match(/(\d+) +peak memory footprint/)![1]) : maxRSS;
+      return peak / 1024 / 1024;
+    }
+
+    const listing = (files: string[]) => JSON.stringify({ ...JSON.parse(tsconfig), files });
+    const lib = `export const one = 1;\nexport interface Options { a: 1 }`;
+    const head = `import { one } from "./lib";\nconst two = one + 1;\n`;
+
+    test("resolves the imports, namespaces and conditional types of an unimported file", async () => {
+      const errors = await errorsOf({
+        "lib.ts": lib,
+        "callable.d.cts": `declare function f(): void;\ndeclare namespace f { const n: number }\nexport = f;`,
+        "both.d.cts": `declare namespace o { interface K { k: 1 } }\ndeclare const o: { K: string };\nexport = o;`,
+        "a.ts": [
+          `import * as callable from "./callable.cjs";`,
+          `import { K } from "./both.cjs";`,
+          `import type { one, missing } from "./lib";`,
+          `import ping = pong;`,
+          `import pong = ping;`,
+          `import deep = N.M;`,
+          `callable(one);`,
+          `const k: K = K;`,
+          `namespace N { export namespace M { export const m = callable.n; } }`,
+          `const m: string = deep.m;`,
+          `type Upper<T> = T extends string ? Uppercase<T> : never;`,
+          `export default nowhere;`,
+        ].join("\n"),
+      });
+      expect(errors).toMatchInlineSnapshot(`
+        [
+          "a.ts(3,20): error TS2305",
+          "a.ts(4,1): error TS2303",
+          "a.ts(5,1): error TS2303",
+          "a.ts(7,1): error TS2349",
+          "a.ts(7,10): error TS1361",
+          "a.ts(8,7): error TS2322",
+          "a.ts(10,7): error TS2322",
+          "a.ts(12,16): error TS2304",
+        ]
+      `);
+    });
+
+    test.each([
+      ["a global", `declare global { var added: string }`, `added`],
+      ["a global behind a comment", `declare global /* */ { var added: string }`, `added`],
+      ["a global behind a no-break space", `declare global { var added: string }`, `added`],
+      ["a global with an escaped keyword", `declare gl\\u006fbal { var added: string }`, `added`],
+      ["an augmentation", `declare module "./lib" { interface Options { added: string } }`, `options.added`],
+      ["an import call", `const copy = { ...import("./unlisted") };`, `added`],
+      ["an import type", `type T = typeof import("./unlisted");`, `added`],
+      ["a re-export", `export { zero } from "./unlisted";`, `added`],
+      ["a type re-export", `export type { zero } from "./unlisted";`, `added`],
+      ["an `export *`", `export * from "./unlisted";`, `added`],
+    ])("sees %s in an unimported file", async (_, statement, use) => {
+      const errors = await errorsOf({
+        "tsconfig.json": listing(["a.ts", "z.ts"]),
+        "lib.ts": lib,
+        "unlisted.ts": `export const zero = 0;\ndeclare global { var added: string }`,
+        "a.ts": `import type { Options } from "./lib";\ndeclare const options: Options;\nconst n: number = ${use};`,
+        "z.ts": head + statement,
+      });
+      expect(errors).toEqual(["a.ts(3,7): error TS2322"]);
+    });
+
+    test("reports the export collisions that an unimported file brings out", async () => {
+      const errors = await errorsOf({
+        "x.ts": `export const same = 1;`,
+        "y.ts": `export const same = 2;`,
+        "inner.ts": `export * from "./x";\nexport * from "./y";`,
+        "outer.ts": `export * from "./inner";`,
+        "a.ts": `import * as inner from "./inner";\nimport { same } from "./outer";\nconst s: "" = inner.same + same;`,
+      });
+      expect(errors).toMatchInlineSnapshot(`
+        [
+          "a.ts(3,7): error TS2322",
+          "inner.ts(2,1): error TS2308",
+        ]
+      `);
+    });
+
+    test("follows a cycle of re-exports from an unimported file", async () => {
+      const errors = await errorsOf(
+        {
+          "c1.ts": `export { x } from "./c2";`,
+          "c2.ts": `export type { x } from "./c1";`,
+          "z.ts": `import { x } from "./c1";\nconst y = x;`,
+        },
+        ["--verbatimModuleSyntax"],
+      );
+      expect(errors).toContain("z.ts(2,11): error TS1362");
+    });
+
+    test("follows an import that comes right behind a number", async () => {
+      const errors = await errorsOf({
+        "tsconfig.json": listing(["a.ts"]),
+        "lib.ts": lib,
+        "a.ts": `${head}1import("./unlisted");`,
+        "unlisted.ts": `export const u = (;`,
+      });
+      expect(errors).toContain("unlisted.ts(1,19): error TS1109");
+    });
+
+    test("names the missing reference of a file that's nested too deeply", async () => {
+      const text = `/// <reference path="./nope.ts" />\n${head}${repeat("(", 1 << 20)}`;
+      using dir = largeProject({ "lib.ts": lib, "a.ts": text, "b.ts": text, "c.ts": `import "./b";` });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout.match(/^.*TS6053.*/gm)).toEqual([
+        "a.ts(1,22): error TS6053: File './nope.ts' not found.",
+        "b.ts(1,22): error TS6053: File './nope.ts' not found.",
+      ]);
+      expect(exitCode).toBe(1);
+    });
+
+    test("reports the syntax errors of all the files that are parsed together", async () => {
+      const statements = [
+        `two +;`,
+        `1import("./x");`,
+        `1class A { #x = 1 }`,
+        `1module "x" {}`,
+        `1global {}`,
+        `1export * from "./lib";`,
+      ];
+      const files = Object.fromEntries(statements.map((statement, i) => [`a${i}.ts`, head + statement]));
+      // So that they are a small part of the program.
+      const errors = await errorsOf({ ...files, "lib.ts": `${lib}\n//${repeat(" ", 2 << 20)}` }, ["--threads", "1"]);
+      expect([...new Set(errors!.map(error => error.slice(0, 5)))]).toEqual(Object.keys(files));
+    });
+
+    const broken = {
+      "lib.ts": `${lib}\nexport const wrong: string = 1;`,
+      "a.ts": `${head}const s: string = two;`,
+      "b.ts": `${head}const = (;`,
+      "c.ts": `${head}two +;`,
+    };
+    test.each([
+      ["type errors", {}, [], "bc"],
+      ["type errors, on one thread", {}, ["--threads", "1"], "bc"],
+      ["an error in the options", { "tsconfig.json": listing(["a.ts", "b.ts", "c.ts", "missing.ts"]) }, [], "bc"],
+      ["a syntax error in an imported file", { "lib.ts": `${lib}\none +;` }, [], "bcl"],
+      ["a file that wasn't asked for", {}, ["a.ts", "c.ts"], "c"],
+    ])("reports only the syntax errors of unimported files beside %s", async (_, files, args, initials) => {
+      const errors = await errorsOf({ ...broken, ...files }, args);
+      expect([...new Set(errors!.map(error => error[0]))].join("")).toBe(initials);
+      expect(errors!.filter(error => !/TS1\d{3}$/.test(error))).toEqual([]);
+    });
+
+    // A debug or sanitized build is too slow for this many nodes, and holds on to freed memory.
+    test.skipIf(isDebug || isASAN)("doesn't hold the trees of all its unimported files at once", async () => {
+      const peakWith = (prefix: string) => {
+        const text = `${head}${prefix}${repeat("one;", 20_000)}\n`;
+        const leaves = Array.from({ length: 100 }, (_, i) => [`leaf${i}.ts`, text]);
+        return peakMegabytes({ "lib.ts": lib, ...Object.fromEntries(leaves) });
+      };
+      const [withoutTrees, withTrees] = await Promise.all([peakWith("//"), peakWith("")]);
+      // Together the trees take about 150 MB.
+      expect(withTrees - withoutTrees).toBeLessThan(75);
+    });
+
+    // On Windows no pages are given back.
+    test.skipIf(isDebug || isASAN || isWindows)("frees the function bodies that it has checked", async () => {
+      const names = Array.from({ length: 100 }, (_, i) => `m${i}`);
+      const unions = Array.from({ length: 160 }, (_, i) => `export type U${i} = \`${i}-${repeat("${D}", 4)}\`;\n`);
+      const peakWith = (prefix: string) => {
+        const text = `export function f(one: 1): void {\n${prefix}${repeat("one;", 20_000)}\n}\n`;
+        return peakMegabytes({
+          "tsconfig.json": listing([...names, "main"].map(name => `${name}.ts`)),
+          ...Object.fromEntries(names.map(name => [`${name}.ts`, text])),
+          // It's checked last, and its types take more than the bodies did.
+          "main.ts": `${names.map(name => `import "./${name}";\n`).join("")}type D = 0|1|2|3|4|5|6|7|8|9;\n${unions.join("")}`,
+        });
+      };
+      const [withoutBodies, withBodies] = await Promise.all([peakWith("//"), peakWith("")]);
+      // Together the bodies take about 150 MB.
+      expect(withBodies - withoutBodies).toBeLessThan(75);
+    });
+
+    const long = (name: string, first = "") =>
+      `function ${name}(n: 1): void { ${first} ${repeat(`n;${repeat(" ", 200)}`, 400)} }`;
+
+    test("reads what's between freed function bodies after an error about that file", async () => {
+      const errors = await errorsOf(
+        {
+          "a.ts": ["export interface I {}", long("first"), "export const f = () => ({ k: 1 });", long("second")].join(
+            "\n",
+          ),
+          "b.ts": `import { f, type I } from "./a";\ndeclare const i: I;\ni.missing;\nconst s: string = f().k;`,
+        },
+        ["--threads", "1"],
+      );
+      expect(errors).toEqual(["b.ts(3,3): error TS2339", "b.ts(4,7): error TS2322"]);
+    });
+
+    test("reads what's between freed function bodies, and what was in one", async () => {
+      const errors = await errorsOf(
+        {
+          "a.ts": [
+            long("first", "const l = [{ y: 1 }, {}];"),
+            `export const list = [{ k: 1 }, { k: 2, y: 2 }];`,
+            long("second"),
+            `export const pick = <T,>(it: T | undefined) => { if (it) return { it, 0: list.length }; };`,
+            long("third"),
+          ].join("\n"),
+          "b.ts": [
+            `import { list, pick } from "./a";`,
+            // The `y?: undefined` of the first element is declared in the first function's body.
+            `type Keys<T> = T extends unknown ? { [K in keyof T]-?: [K] }[keyof T] : never;`,
+            `const keys: Keys<(typeof list)[number]> = 0;`,
+            `const picked: Keys<ReturnType<typeof pick<string>>> = 0;`,
+          ].join("\n"),
+        },
+        ["--threads", "1"],
+      );
+      expect(errors).toEqual(["b.ts(3,7): error TS2322", "b.ts(4,7): error TS2322"]);
     });
   });
 
@@ -8074,7 +8452,7 @@ export const b: number = obj;
       const { stdout, exitCode } = await check(dir);
       expect(stdout).toMatchInlineSnapshot(`
         "a.ts(3,14): error TS2322: Type '{ obj: { items: ({ x: number; y?: undefined; err?: undefined; } | { x: number; y: number; err?: undefined; } | { y?: undefined; x: number; err: boolean; })[]; }; }' is not assignable to type 'number'.
-        a.ts(4,14): error TS2322: Type '{ obj: { items: ({ y?: undefined; err?: undefined; x: number; } | { err?: undefined; x: number; y: number; } | { y?: undefined; x: number; err: boolean; })[]; }; }' is not assignable to type 'number'."
+        a.ts(4,14): error TS2322: Type '{ obj: { items: ({ x: number; y?: undefined; err?: undefined; } | { x: number; y: number; err?: undefined; } | { y?: undefined; x: number; err: boolean; })[]; }; }' is not assignable to type 'number'."
       `);
       expect(exitCode).toBe(1);
     });

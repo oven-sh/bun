@@ -16,6 +16,7 @@ use crate::hir::{
 };
 use crate::program::FileId;
 use crate::util::{FxHashMap, FxHashSet};
+use bun_sort::{SharedSort, SortByNumber};
 use smallvec::SmallVec;
 
 fn is_member_of_receiver_or_prototype_object(
@@ -571,7 +572,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 });
             }
         }
-        functions.sort_unstable_by(|one, other| {
+        functions.shared_sort_by(|one, other| {
             let order = one.cmp_path(other.root, other.names);
             order.then_with(|| one.function.cmp(&other.function))
         });
@@ -594,7 +595,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 seen.push((function, index));
             }
         }
-        seen.sort_unstable();
+        seen.sort_numbers();
         seen.dedup();
         list_in(self.c.arena, &seen)
     }
@@ -620,7 +621,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 }
             }
         }
-        handed_on.sort_unstable_by_key(|entry| (entry.0, entry.2));
+        handed_on.sort_by_number(|entry| (entry.0, entry.2));
         handed_on.dedup();
         let mut is_used: FxHashSet<(FnId, u32)> = used.iter().copied().collect();
         let mut handed_to: FxHashMap<(FnId, u32), Vec<(FnId, u32)>> = FxHashMap::default();
@@ -644,7 +645,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 }
             }
         }
-        used.sort_unstable();
+        used.sort_numbers();
         list_in(self.c.arena, &used)
     }
 
@@ -736,7 +737,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 }
             }
         }
-        used.sort_unstable();
+        used.sort_numbers();
         used.dedup();
         list_in(self.c.arena, &used)
     }
@@ -828,7 +829,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 functions.push(function);
             }
         }
-        functions.sort_unstable();
+        functions.sort_numbers();
         functions.dedup();
         list_in(self.c.arena, &functions)
     }
@@ -856,7 +857,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 named.push(symbol);
             }
         }
-        named.sort_unstable();
+        named.sort_numbers();
         named.dedup();
         list_in(self.c.arena, &named)
     }
@@ -938,7 +939,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 named.push(function.function);
             }
         }
-        named.sort_unstable();
+        named.sort_numbers();
         named.dedup();
         list_in(self.c.arena, &named)
     }
@@ -1013,7 +1014,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             .filter(|functions| functions.len() == 1)
             .map(|functions| functions[0])
             .collect();
-        constructed.sort_unstable();
+        constructed.sort_numbers();
         constructed.dedup();
         list_in(self.c.arena, &constructed)
     }
@@ -1056,7 +1057,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         let mut constructed = self.functions_named_by_new(file);
         constructed.extend_from_slice(at_paths);
         constructed.extend_from_slice(self.functions_named_through_variables(file));
-        constructed.sort_unstable();
+        constructed.sort_numbers();
         constructed.dedup();
         if constructed.is_empty() {
             return &[];
@@ -1215,7 +1216,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             }
             initializers.extend(found.into_iter().map(|method| (constructor, method)));
         }
-        initializers.sort_unstable();
+        initializers.sort_numbers();
         initializers.dedup();
         list_in(self.c.arena, &initializers)
     }
@@ -1298,7 +1299,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 symbols.push(symbol);
             }
         }
-        symbols.sort_unstable();
+        symbols.sort_numbers();
         symbols.dedup();
         list_in(self.c.arena, &symbols)
     }

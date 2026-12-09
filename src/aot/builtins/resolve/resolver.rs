@@ -24,6 +24,7 @@ use bun_sema::fold::{Constant, Decision, KnownSets};
 use bun_sema::hir::{self, BinOp, Chain, ExprId, ExprKind, Flags, FnId, MemberKey, UnOp};
 use bun_sema::import_sites::find_module_printed_as_require;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sort::SortByNumber;
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ops::Range;
 use smallvec::SmallVec;
@@ -195,7 +196,7 @@ fn list_names_by_variable(input: &ResolveInput<'_, '_>) -> Vec<(u32, u32)> {
             Binding::Arguments(_) | Binding::CommonJs(_) | Binding::Free => None,
         })
         .collect();
-    names_by_variable.sort_unstable();
+    names_by_variable.sort_numbers();
     names_by_variable
 }
 
@@ -208,7 +209,7 @@ fn list_names_by_text(hir: &hir::File<'_>) -> Vec<(u32, u32)> {
             _ => None,
         })
         .collect();
-    names.sort_unstable();
+    names.sort_numbers();
     names
 }
 
@@ -251,7 +252,7 @@ impl FileFacts {
             facts.aliases_by_position.push((hir[name].pos, index));
             facts.declared_aliases.push((symbol, source));
         }
-        facts.exprs_by_position.sort_unstable();
+        facts.exprs_by_position.sort_numbers();
         facts.aliases_by_position.shared_sort_unstable();
         facts.aliases_by_initializer.shared_sort_unstable();
         facts
@@ -303,6 +304,7 @@ pub(super) struct ResolverOutput {
     pub(super) stores_with_module_exports: Vec<ExprId>,
     pub(super) replaced_members: Vec<BuiltinId>,
     pub(super) opened_holders: Vec<BuiltinId>,
+    pub(super) replaces_promise: bool,
     pub(super) names_added: Vec<(BuiltinId, Atom)>,
     pub(super) spy_calls: Vec<SpyCall>,
     pub(super) hands_spy_on: bool,
@@ -909,7 +911,7 @@ impl<'a, 's> Resolver<'a, 's> {
                 false => self.resolve(expr),
             }
         }
-        self.found_or_this.sort_unstable();
+        self.found_or_this.sort_numbers();
     }
 
     fn resolve(&mut self, start: ExprId) {
@@ -1239,6 +1241,7 @@ impl<'a, 's> Resolver<'a, 's> {
             stores_with_module_exports: output.stores_with_module_exports.into_boxed_slice(),
             replaced_members: sorted_unique(output.replaced_members),
             opened_holders: sorted_unique(output.opened_holders),
+            replaces_promise: output.replaces_promise,
             names_added: output.names_added.into_boxed_slice(),
             spy_calls: output.spy_calls.into_boxed_slice(),
             hands_spy_on: output.hands_spy_on,

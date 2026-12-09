@@ -1,4 +1,5 @@
 use bun_collections::VecExt;
+use bun_sort::SortByNumber;
 // This file defines the `P` parser struct (generic over typescript/jsx/scan_only
 // const params) and its core methods.
 
@@ -1758,7 +1759,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             }
         }
         generated(self.symbols.as_slice(), self.module_scope(), &mut spans);
-        spans.sort_unstable();
+        spans.sort_numbers();
         spans.dedup();
 
         let list = ScopeUseList {

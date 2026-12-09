@@ -1,6 +1,8 @@
 import { describe, expect, it } from "bun:test";
+import { tempDir } from "harness";
 import { once } from "node:events";
 import net from "node:net";
+import { join } from "node:path";
 
 describe("body-mixin-errors", () => {
   it.concurrent.each([
@@ -376,6 +378,33 @@ describe("body-mixin-errors", () => {
 
       expect(err).toBeInstanceOf(TypeError);
       expect((err as any).code).toBe("ERR_BODY_ALREADY_USED");
+    });
+  });
+});
+
+describe("a body whose file does not open counts as used once something has tried to read it", () => {
+  const reads: Record<string, (body: ReadableStream) => unknown> = {
+    "getReader().read()": body => body.getReader().read(),
+    "pipeTo()": body => body.pipeTo(new WritableStream()),
+    "pipeThrough()": body => body.pipeThrough(new TransformStream()).getReader().read(),
+    "tee()": body => body.tee()[0].getReader().read(),
+    "for await": async body => {
+      for await (const _ of body);
+    },
+  };
+  const bodies: Record<string, (file: Blob) => Request | Response> = {
+    Response: file => new Response(file),
+    Request: file => new Request("http://example.com/", { method: "POST", body: file }),
+    "Response of a stream": file => new Response(file.stream()),
+  };
+  describe.each(Object.entries(reads))("%s", (_, read) => {
+    it.each(Object.entries(bodies))("of a %s", async (_, bodyOf) => {
+      using dir = tempDir("body-missing-file", {});
+      const body = bodyOf(Bun.file(join(String(dir), "missing.txt")));
+      await expect((async () => await read(body.body!))()).rejects.toMatchObject({ code: "ENOENT" });
+      expect(body.bodyUsed).toBe(true);
+      await expect(body.text()).rejects.toMatchObject({ code: "ERR_BODY_ALREADY_USED" });
+      expect(() => body.clone()).toThrow(expect.objectContaining({ code: "ERR_BODY_ALREADY_USED" }));
     });
   });
 });

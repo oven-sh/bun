@@ -34,7 +34,7 @@ impl From<&[u8]> for Bytes {
 /// LTO does not inline a function that returns `Bytes`: clang and rustc give it different types.
 type Out<'a> = &'a mut MaybeUninit<Bytes>;
 
-/// The handlers return null if the read is over, as it is once the parser is destroyed.
+/// The handlers return null if the read is over, as after a close or an upgrade.
 #[repr(C)]
 struct Socket {
     parser: *mut RequestParser,
@@ -93,11 +93,9 @@ extern "C" fn Bun__RequestParser__construct(
     parser.write(RequestParser::new(default_max_head_len));
 }
 
-/// SAFETY: `parser` was constructed, and is not used again.
 #[unsafe(no_mangle)]
-unsafe extern "C" fn Bun__RequestParser__destruct(parser: &mut MaybeUninit<RequestParser>) {
-    // SAFETY: forwarded.
-    unsafe { parser.assume_init_drop() }
+extern "C" fn Bun__RequestParser__releaseBuffers(parser: &mut RequestParser) {
+    parser.release_buffers();
 }
 
 /// SAFETY: `data` has `len` bytes.

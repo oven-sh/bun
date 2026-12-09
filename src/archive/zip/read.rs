@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use core::cmp::Reverse;
 use core::ops::Range;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -8,7 +9,7 @@ use bun_collections::DynamicBitSet;
 use bun_collections::index_sort::try_sort_slice_unstable_by as sort_by;
 use bun_core::{slice_as_bytes, strings};
 use bun_paths::{MAX_PATH_BYTES, OSPath, OSPathChar, Path};
-use bun_sys::{E, Mode, S, Stat, Tag};
+use bun_sys::{Mode, S, Stat};
 use bun_threading::{Guarded, Mutex};
 use bun_zip::{
     Archive, Checksum, Contents, Decode, Encryption, Entry, EntryKind, Modified, Problem, Progress,
@@ -18,8 +19,8 @@ use bun_zip::{
 use crate::Failure;
 use crate::crew::{Shift, Work, work_together};
 use crate::extract::{
-    DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, Identity, destination_of, identity,
-    is_excluded, most_contents_of, path_for, selects, with_path,
+    DIRECTORY_LEN, DeferredSymlinks, Destination, Filter, Identity, MAX_DEPTH, destination_of,
+    folded, identity, is_excluded, most_contents_of, path_for, selects, with_path,
 };
 use crate::input::{Input, Result, SharedBytes, View};
 
@@ -65,7 +66,7 @@ impl ByHash {
 
     /// For each hash its numbers, in order.
     fn sorted(&mut self) -> impl Iterator<Item = impl ExactSizeIterator<Item = usize>> {
-        self.0.sort_unstable();
+        self.0.sort_numbers();
         let alike = self.0.chunk_by(|a, b| a >> 64 == b >> 64);
         alike.map(|alike| alike.iter().map(|&it| it as usize))
     }
@@ -87,7 +88,7 @@ struct Target {
     path: Range<usize>,
     perm: Option<Mode>,
     modified: Option<i64>,
-    /// The same for paths that differ in case at most, and in their order.
+    /// The same for paths that are [`folded`] to the same, and in their order.
     first_alike: usize,
     /// In `Extraction::lanes`, of which a directory has a few.
     lane: u8,
@@ -715,44 +716,17 @@ fn follow_symlinks(
     Ok(has_followed)
 }
 
-/// Sorted. Fails if the file system has made one file of entries with different paths, which it does not leave there.
+/// Sorted
 #[optimize(size)]
-fn identities(
-    files: &[Chosen],
-    paths: &[OSPathChar],
-    disk: &Destination,
-) -> Result<Vec<(Identity, usize)>> {
+fn identities(files: &[Chosen], paths: &[OSPathChar], disk: &Destination) -> Result<Vec<Identity>> {
     let (mut all, mut path) = (Vec::new(), OSPath::new());
     all.try_reserve_exact(files.len())?;
-    for (at, file) in files.iter().enumerate() {
+    for file in files {
         path.set(file.with.path_in(paths));
-        all.extend(disk.identity_of(&path).map(|identity| (identity, at)));
+        all.extend(disk.identity_of(&path));
     }
-    sort_by_key(&mut all, |&(identity, at)| (identity, files[at].index))?;
-    let mut first_failure: Option<&Chosen> = None;
-    for &[(identity, first), (next_identity, next)] in all.array_windows() {
-        let (first, next) = (files[first].with.path_in(paths), &files[next]);
-        if identity != next_identity || first == next.with.path_in(paths) {
-            continue;
-        }
-        // Somebody else can have replaced one, and the other can have got its number.
-        let mut is_still = |it| {
-            path.set(it);
-            disk.identity_of(&path) == Some(identity)
-        };
-        if is_still(first) && is_still(next.with.path_in(paths)) {
-            let _ = disk.remove_file(&path);
-            first_failure = first_failure
-                .filter(|it| it.index < next.index)
-                .or(Some(next));
-        }
-    }
-    let Some(file) = first_failure else {
-        return Ok(all);
-    };
-    path.set(file.with.path_in(paths));
-    let taken = bun_sys::Error::from_code(E::EEXIST, Tag::open);
-    Err(Failure::Write(with_path(&taken, &path)))
+    sort_by(&mut all, Ord::cmp)?;
+    Ok(all)
 }
 
 /// Those of `directories` that have one of `taken` in them, outer ones first.
@@ -781,67 +755,63 @@ fn on_the_way<'a>(
     Ok(directories)
 }
 
-fn last_name(path: &[u8]) -> &[u8] {
-    let path = strings::trim_right(path, b"/");
-    strings::last_index_of_char(path, b'/').map_or(path, |at| &path[at + 1..])
+/// Those with more than ASCII in them, in whatever folder: the way to one can lead through symlinks.
+struct Names {
+    /// Sorted
+    hashes: Vec<u64>,
+    /// Whether any is stored in another encoding
+    are_mixed: bool,
 }
 
-/// As it is stored, and in UTF-8
-type Spelling<'a> = (&'a [u8], Cow<'a, [u8]>);
-
-/// Of the last name in each path, unless it is ASCII. Sorted.
-#[optimize(size)]
-fn spellings_in(archive: &Archive) -> Result<Vec<Spelling<'_>>> {
-    let mut all = Vec::new();
-    for Entry { header, .. } in archive.entries() {
-        let stored = last_name(header.raw_name());
-        if stored.is_ascii() {
-            continue;
+impl Names {
+    #[optimize(size)]
+    fn of(archive: &Archive) -> Result<Self> {
+        let (mut hashes, mut are_mixed) = (Vec::new(), false);
+        for Entry { header, .. } in archive.entries() {
+            let (stored, path) = (header.raw_name(), header.name()?);
+            are_mixed |= !stored.is_ascii() && *path != *stored;
+            for name in strings::tokenize_any(&path, b"/\\").filter(|it| !it.is_ascii()) {
+                hashes.try_reserve(1)?;
+                hashes.push(hash(name));
+            }
         }
-        let name = match header.name()? {
-            Cow::Borrowed(path) => last_name(path).into(),
-            Cow::Owned(path) => gathered(last_name(&path).iter().copied())?.into(),
-        };
-        all.try_reserve(1)?;
-        all.push((stored, name));
+        hashes.sort_numbers();
+        Ok(Self { hashes, are_mixed })
     }
-    sort_by(&mut all, Ord::cmp)?;
-    Ok(all)
+
+    /// For a target that can be UTF-8 as well as what it is `decoded` from
+    #[optimize(size)]
+    fn speak_for(&self, target: &[u8], decoded: &[u8]) -> bool {
+        let is_known = |name: &&[u8]| self.hashes.binary_search(&hash(name)).is_ok();
+        let [known, others] =
+            [target, decoded].map(|it| strings::split(it, b"/").filter(is_known).count());
+        known >= others && (known > 0 || !self.are_mixed)
+    }
 }
 
-/// Like the names that it leads to, and `None` if that is too long. `encoding` is for those that are not in `spellings`.
+/// Name by name, each of which need not be in `encoding`
 #[optimize(size)]
-fn decode_target(
-    target: &[u8],
-    spellings: &[Spelling<'_>],
-    encoding: Option<Decode<'_>>,
-    may_be_utf8: bool,
-) -> Result<Option<Vec<u8>>> {
-    let (usual, mut decoded, mut other) = (decode_name(target)?, Vec::new(), Vec::new());
-    decoded.try_reserve_exact(MAX_PATH_BYTES)?;
-    // Otherwise, the path of what it leads to is not either, whatever its folders are flagged as.
-    let is_utf8 = *usual == *target;
+fn decode_target(target: &[u8], encoding: Option<Decode<'_>>) -> Result<Vec<u8>> {
+    // Where there are symlinks, a backslash is no slash. `decode_name` goes by whether there is one.
+    let mut with_slash = Path::from(target);
+    with_slash.extend_from_slice(b"/");
+    let usual = decode_name(&with_slash)?;
+    let (mut decoded, mut other) = (Vec::new(), Vec::new());
     for (stored, usual) in strings::split(target, b"/").zip(strings::split(&usual, b"/")) {
-        let listed = spellings.get(spellings.partition_point(|it| it.0 < stored));
-        let listed = listed.filter(|it| it.0 == stored && (is_utf8 || *it.1 != *stored));
-        let is_unicode = stored.is_ascii() || (may_be_utf8 && is_utf8);
         other.clear();
-        let name = match (listed, encoding) {
-            (Some((_, name)), _) => name,
-            (None, Some(decode)) if !is_unicode => match decode(stored, &mut other) {
+        let name = match encoding.filter(|_| !stored.is_ascii()) {
+            Some(decode) => match decode(stored, &mut other) {
                 Err(Problem::OtherEncoding) => usual,
                 result => result.map(|()| &*other)?,
             },
-            (None, _) => usual,
+            None => usual,
         };
-        if decoded.len() + name.len() >= MAX_PATH_BYTES {
-            return Ok(None);
-        }
+        decoded.try_reserve(name.len() + 1)?;
         decoded.extend_from_slice(name);
         decoded.push(b'/');
     }
     decoded.pop();
-    Ok(Some(decoded))
+    Ok(decoded)
 }
 
 /// Returns how many files, directories and symlinks there are now. With `to_ms`, they have the times of their entries.
@@ -900,10 +870,7 @@ pub fn extract(
 
     let (mut symlinks, mut target) = (DeferredSymlinks::default(), Vec::new());
     let mut reader = reader_with(options.password.as_ref());
-    let spellings = match cfg!(unix) && has_links {
-        true => spellings_in(&archive)?,
-        false => Vec::new(),
-    };
+    let mut names = None;
     for link in (chosen[count..].iter()).filter(|it| it.contents.size < MAX_PATH_BYTES as u64) {
         target.clear();
         let read = reader.read_all(&input.view(), link.contents, Checksum::Verify, &mut target);
@@ -918,11 +885,21 @@ pub fn extract(
             ));
         }
         let mut target = Cow::Borrowed(in_header.unwrap_or(&target));
-        if entry.is_some_and(|it| it.header.lacks_encoding_of(&target)) {
-            let may_be_utf8 = !archive.has_decoded_names();
-            match decode_target(&target, &spellings, options.encoding, may_be_utf8)? {
-                Some(decoded) => target = decoded.into(),
-                None => continue,
+        if cfg!(unix)
+            && entry.is_some_and(|it| it.header.lacks_encoding_of(&target))
+            && strings::count_char(&target, b'/') < MAX_DEPTH
+        {
+            let decoded = decode_target(&target, options.encoding)?;
+            // A symlink whose own name is ASCII has no reason to be flagged.
+            let is_utf8 = *decoded != *target && strings::is_valid_utf8(&target) && {
+                let names = match &names {
+                    Some(names) => names,
+                    None => names.insert(Names::of(&archive)?),
+                };
+                names.speak_for(&target, &decoded)
+            };
+            if !is_utf8 {
+                target = decoded.into();
             }
         }
         path.set(link.with.path_in(&paths));
@@ -964,7 +941,8 @@ pub fn extract(
             .wrapping_add(at / 16 % 3) as u8;
     }
     let spellings = gathered(files.iter().map(|file| {
-        bun_wyhash::hash_ascii_lowercase(0, slice_as_bytes(file.with.path_in(&paths)))
+        path.set(file.with.path_in(&paths));
+        hash(&folded(&Path::from(&path).into_portable()))
     }))?;
     for (file, first) in files.iter_mut().zip(first_of_each(&spellings)?) {
         file.with.first_alike = first;
@@ -982,12 +960,12 @@ pub fn extract(
     let Extraction {
         queue, paths, disk, ..
     } = work_together(extraction, helpers);
-    let extracted = match disk.has_made_way() || symlinks.may_replace(&disk) {
-        true => identities(&queue.files, &paths, &disk),
-        false => Ok(Vec::new()),
+    let files = queue.finish(&archive)?;
+    let extracted = match symlinks.may_replace(&disk) {
+        true => identities(&files, &paths, &disk)?,
+        false => Vec::new(),
     };
-    let extracted = queue.finish(&archive).and(extracted)?;
-    let is_extracted = |identity| (extracted.binary_search_by_key(&identity, |it| it.0)).is_ok();
+    let is_extracted = |identity| extracted.binary_search(&identity).is_ok();
     let is_kept = |stat: &Stat| match S::ISLNK(stat.st_mode as _) {
         true => has_followed,
         false => identity(stat).is_none_or(is_extracted),

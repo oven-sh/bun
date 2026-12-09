@@ -533,11 +533,9 @@ pub(crate) fn run_task(
                 vm.transpiler_store.run_from_js_thread(el, global, vm);
             }
         ),
-        task_tag::MacroInvocation => task_arm!(
-            task,
-            [RuntimeTranspiler, Bundler],
-            |invocation: MacroInvocation| { invocation.run(VirtualMachine::get()) }
-        ),
+        task_tag::MacroInvocation => task_arm!(task, [Macros], |invocation: MacroInvocation| {
+            invocation.run(VirtualMachine::get())
+        }),
 
         // ── hot-reload (early-returns from the drain loop) ───────────────
         task_tag::HotReloadTask => {
@@ -1119,7 +1117,11 @@ pub(crate) unsafe fn fire_timer(
                 |c, _now, vm| (*c).on_gc_repeating_timer(vm)
             )
         }
-        EventLoopTimerTag::FakeTimersTick => crate::timer::FakeTimers::on_tick_timer(vm.global()),
+        EventLoopTimerTag::FakeTimersTick => {
+            in_features!([Test], (vm: &VirtualMachine = vm) -> JsResult<()> {
+                crate::timer::FakeTimers::on_tick_timer(vm.global())
+            })
+        }
         EventLoopTimerTag::DateHeaderTimer => {
             timer_arm!(DateHeaderTimer, event_loop_timer, |c, _now, vm| (*c)
                 .run(vm))
@@ -1401,7 +1403,7 @@ unsafe fn __bun_release_task_unrun(task: bun_event_loop::Task) {
         task_tag::JSBundleCompletionTask => release_in!([Bundler], JSBundleCompletionTask),
         task_tag::StuckBuildsProbe => release_in!([Bundler], StuckBuildsProbe),
         task_tag::JSCDeferredWorkTask => release!(JSCDeferredWorkTask),
-        task_tag::MacroInvocation => release_in!([RuntimeTranspiler, Bundler], MacroInvocation),
+        task_tag::MacroInvocation => release_in!([Macros], MacroInvocation),
         task_tag::BundleV2PluginResolveAnswered => {
             release_in!(
                 [Bundler],

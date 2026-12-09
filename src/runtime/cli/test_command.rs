@@ -2519,6 +2519,13 @@ fn write_lcov_report(
 
 #[unsafe(no_mangle)]
 extern "C" fn BunTest__shouldGenerateCodeCoverage(test_name_str: &bun_core::String) -> bool {
+    use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
+    // `node:inspector` turns the profiler on too.
+    !is_removed(Feature::CodeCoverage)
+        && removable_body_behind_value!(CodeCoverage, { is_covered(test_name_str) })
+}
+
+fn is_covered(test_name_str: &bun_core::String) -> bool {
     let zig_slice = test_name_str.to_utf8();
     // In this particular case, we don't actually care about non-ascii latin1 characters.
     // so we skip the ascii check
@@ -2806,7 +2813,9 @@ impl TestCommand {
                 t.options.minify_whitespace = false;
                 t.options.dead_code_elimination = false;
             });
-            vm.global().vm().enable_control_flow_profiler();
+            bun_removable_features::removable_body!(CodeCoverage, Abort, {
+                vm.global().vm().enable_control_flow_profiler();
+            });
         }
 
         // For tests, we default to UTC time zone
@@ -3944,9 +3953,6 @@ impl TestCommand {
                         continue;
                     }
                     vm.event_loop().auto_tick_asleep();
-                    if buntest.phase.get() == bun_test::Phase::Done {
-                        break;
-                    }
                     vm.event_loop().tick();
 
                     while prev_unhandled_count < vm.unhandled_error_counter.get() {

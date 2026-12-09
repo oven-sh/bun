@@ -11,7 +11,7 @@ use crate::resolve::{
     CodeFailure, CodeFile, CodeImportForm, CodeImportKind, CodeRequest, CodeResolution,
     ComputedCandidate, ComputedCodeRequest, ComputedResolution, ComputedUnknown, ExternalKind,
     FinishedFile, HostPayload, HostResolution, LoaderRequest, SiteOfComputedLoad, SiteResolution,
-    join,
+    join, may_load_computed,
 };
 
 pub(super) fn resolve_code_imports<'s, 'r>(
@@ -112,7 +112,7 @@ pub(super) fn resolve_code_imports<'s, 'r>(
         let written_count = files_of(resolution).count();
         let followed = analyzed.analysis.known_load_names_at(site.specifier_node);
         let followed: SmallVec<[Atom; 2]> = followed.collect();
-        let resolution = add_written_arms(context, key, site, &followed, resolution);
+        let resolution = add_followed_names(context, key, site, &followed, resolution);
         let resolution = match may_require_files_noted(site.kind) {
             true => {
                 let attributes = LoaderAttributes::of_site(hir, site);
@@ -136,6 +136,10 @@ pub(super) fn resolve_code_imports<'s, 'r>(
                 ImportSiteKind::Import(_)
                     | ImportSiteKind::ExportFrom(_)
                     | ImportSiteKind::ExportStar(_)
+            ),
+            is_export: matches!(
+                site.kind,
+                ImportSiteKind::ExportFrom(_) | ImportSiteKind::ExportStar(_)
             ),
             increases_depth: (alternatives.iter())
                 .any(|&specifier| !is_relative(constant_prefix(atoms, specifier))),
@@ -278,6 +282,29 @@ fn add_written_arms<'r>(
                 CodeResolution::File(file) => Some(file),
                 _ => None,
             }
+        })
+    })
+}
+
+/// Code of an installed package gets no file of another package by a path that it makes.
+fn add_followed_names<'r>(
+    context: &CodeLoadContext<'_, '_, 'r>,
+    key: LoadKey<'r>,
+    site: &ImportSite,
+    names: &[Atom],
+    resolution: SiteResolution<'r>,
+) -> SiteResolution<'r> {
+    let kind = (
+        CodeImportKind::from_site(site.kind),
+        CodeImportForm::from_site(site.kind),
+    );
+    add_files_to_unknown(context, resolution, || {
+        names.iter().filter_map(move |&name| {
+            let name = context.atoms.bytes(name);
+            let CodeResolution::File(file) = resolve_specifier(context, key, name, kind) else {
+                return None;
+            };
+            may_load_computed(key.path, name, file.path).then_some(file)
         })
     })
 }
@@ -752,7 +779,7 @@ fn written_member(hir: &hir::File<'_>, object: ExprId, name: Atom) -> WrittenMem
     found
 }
 
-fn writes_out_options_without_type(hir: &hir::File<'_>, site: &ImportSite) -> bool {
+pub fn writes_out_options_without_type(hir: &hir::File<'_>, site: &ImportSite) -> bool {
     let ImportSiteKind::ImportCall(call) = site.kind else {
         return false;
     };
@@ -856,6 +883,7 @@ struct TargetOrigin<'a> {
     may_have_unread_type: bool,
     embed_attribute: Option<&'a [u8]>,
     is_statement: bool,
+    is_export: bool,
     increases_depth: bool,
     is_name_followed: bool,
     may_import_module_form: bool,
@@ -868,6 +896,7 @@ const IMPLIED_IMPORT: TargetOrigin<'static> = TargetOrigin {
     may_have_unread_type: false,
     embed_attribute: None,
     is_statement: true,
+    is_export: false,
     increases_depth: false,
     is_name_followed: false,
     may_import_module_form: false,
@@ -887,6 +916,7 @@ fn add_target<'r>(
         may_have_unread_type,
         embed_attribute,
         is_statement,
+        is_export,
         increases_depth,
         is_name_followed,
         may_import_module_form,
@@ -908,6 +938,11 @@ fn add_target<'r>(
     let index = targets.len() as u32;
     let has_type_of_shared_kind =
         may_have_unread_type || type_attribute.is_some_and(|it| it != b"json");
+    let is_code_export =
+        is_export && has_type_of_shared_kind && host.loads_as_code(file.path, loader) && {
+            let untyped = resolver.loader_request(file.path, kind, None, None);
+            host.loads_as_code(file.path, host.loader_of(&untyped))
+        };
     targets.push(CodeTarget {
         key,
         host_module: file.host_module,
@@ -918,6 +953,7 @@ fn add_target<'r>(
         is_loaded_with_importer: is_statement,
         has_shared_type: is_statement && has_type_of_shared_kind,
         has_type_of_shared_kind,
+        is_code_export,
         is_name_followed,
     });
     index

@@ -123,7 +123,7 @@ impl Checker<'_, '_> {
         self.push_replaced_functions(file, &mut dead_code);
         self.push_left_out_functions(&mut dead_code);
         for &(start, end) in &dead_code {
-            self.never_check(start, end);
+            self.never_check(file, start, end);
         }
         dead_code
     }

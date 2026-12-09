@@ -9,7 +9,7 @@ use bun_io::FileType;
 use bun_ptr::RefPtr;
 use bun_resolver::fs::StatHash;
 use bun_sys::{self, Fd};
-use bun_uws::{AnyRequest, AnyResponse};
+use bun_uws::{AnyRequest, AnyResponse, StoredResponse};
 
 use crate::node::types::PathOrFileDescriptor;
 use crate::server::file_response_stream::{
@@ -237,7 +237,7 @@ impl FileRoute {
         self.on(req, resp, method);
     }
 
-    pub(crate) fn on(self: RefPtr<Self>, mut req: AnyRequest, resp: AnyResponse, method: Method) {
+    pub(crate) fn on(self: RefPtr<Self>, req: AnyRequest, resp: AnyResponse, method: Method) {
         debug_assert!(self.server.get().is_some());
         let route = PendingRequest::new(self);
         let store = route.blob.store().unwrap().clone();
@@ -256,7 +256,7 @@ impl FileRoute {
         };
         let fd = StreamFd::from(bun_sys::File::from_fd(fd));
 
-        match route.serve(fd.get(), path, &mut req, resp, method) {
+        match route.serve(fd.get(), path, &req, resp, method) {
             Serve::Done => {}
             Serve::Stream {
                 file_type,
@@ -267,7 +267,8 @@ impl FileRoute {
                 let server = route.server.get().unwrap();
                 FileResponseStream::start(FileResponseStreamOptions {
                     fd,
-                    resp,
+                    // SAFETY: `resp` is open, as this route runs no script. The stream is responsible for ending it.
+                    resp: unsafe { StoredResponse::new(resp) },
                     vm: bun_ptr::BackRef::new(server.vm()),
                     file_type,
                     pollable,
@@ -283,7 +284,7 @@ impl FileRoute {
         &self,
         fd: Fd,
         path: &[u8],
-        req: &mut AnyRequest,
+        req: &AnyRequest,
         resp: AnyResponse,
         method: Method,
     ) -> Serve {

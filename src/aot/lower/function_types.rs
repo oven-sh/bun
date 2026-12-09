@@ -1,6 +1,7 @@
 use bun_sema::check::aot::{ClassRef, FunctionRef};
 use bun_sema::hir::MemberKind;
 use bun_sema::types::SigId as SignatureId;
+use bun_sort::SharedSort;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use std::sync::Arc;
@@ -105,7 +106,7 @@ impl FileLowering<'_, '_, '_, '_> {
 
     pub(in crate::lower) fn define_signatures(&mut self) {
         let mut declared = core::mem::take(&mut self.types.function_types.declared);
-        declared.sort_unstable_by_key(|&function_type| self.function_key(function_type));
+        declared.shared_sort_by_key(|&function_type| self.function_key(function_type));
         let signature = Arc::new(Function {
             name: None,
             module: self.module_id(),

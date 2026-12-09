@@ -1,7 +1,7 @@
 #[cfg(test)]
 mod tests;
 
-use bun_sema::atom::{Atom, known, written_name};
+use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{CommonJsVariable, Parent};
 use bun_sema::fold::Decision;
 use bun_sema::hir::{BinOp, Call, Chain, ExprFlags, ExprId, ExprKind, MemberKey, NodeData};
@@ -342,8 +342,8 @@ impl FileLowering<'_, '_, '_, '_> {
         match hir.member_key(inner) {
             Some((_, MemberKey::Name(name))) => Some(self.intern_atom(name)),
             Some((_, MemberKey::PrivateName(name))) => {
-                let text = written_name(self.queries.atom_bytes(name));
-                Some(self.intern_bytes(text))
+                let text = self.name_shown_at(inner, name);
+                Some(self.intern_bytes(&text))
             }
             Some((_, MemberKey::Computed(_))) | None => None,
         }
@@ -408,10 +408,11 @@ impl FileLowering<'_, '_, '_, '_> {
                 if !self.append_written_path(obj, chain == Chain::No, path) {
                     return false;
                 }
+                let shown = self.name_shown_at(inner, name);
                 let name = self.queries.atom_bytes(name);
                 if hir.is_name_resolved_by_transpiler(inner, name) {
                     path.extend_from_slice(if chain == Chain::Start { b"?." } else { b"." });
-                    append_printed_name(written_name(name), path);
+                    append_printed_name(&shown, path);
                 } else {
                     path.extend_from_slice(if chain == Chain::Start { b"?.[" } else { b"[" });
                     append_printed_string(name, path);

@@ -67,7 +67,7 @@ members = [
   "src/event_loop",
   "src/executable",
   "src/exe_format",
-  "src/sort_by_number",
+  "src/sort",
   "src/trim",
   "src/trim/removable_features",
   "src/highway",
@@ -383,6 +383,8 @@ libc = "0.2"
 rustix = { version = "0.38", default-features = false, features = ["std", "fs", "event", "process", "net"] }
 bitflags = "2"
 thiserror = "2"
+# `rustc-hash`, except that hashing bytes is a call.
+rustc-hash = { package = "bun_hash", path = "src/hash" }
 smallvec = "1"
 itoa = "1"
 encoding_rs = "0.8.35"
@@ -451,7 +453,7 @@ bun_dns_client = { path = "src/dns/client" }
 bun_dotenv = { path = "src/dotenv" }
 bun_event_loop = { path = "src/event_loop" }
 bun_exe_format = { path = "src/exe_format" }
-bun_sort_by_number = { path = "src/sort_by_number" }
+bun_sort = { path = "src/sort" }
 bun_trim = { path = "src/trim" }
 bun_removable_features = { path = "src/trim/removable_features" }
 bun_highway = { path = "src/highway" }

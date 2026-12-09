@@ -5,6 +5,7 @@ use bun_sema::hir::{
     self, BinOp, Chain, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, PropKey, PropKind, StmtId,
     StmtKind,
 };
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashSet;
 
 use super::function::{EntryArguments, create_header_of_copy};
@@ -438,7 +439,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 _ => return None,
             }
         }
-        literals.sort_unstable();
+        literals.sort_numbers();
         let mut getters = Vec::new();
         let mut names = FxHashSet::default();
         names.insert(known::__esModule);

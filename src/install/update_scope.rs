@@ -529,7 +529,7 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
         Global::exit(0);
     }
 
-    index_sort::sort_vec_unstable_by(&mut names, |a, b| a.cmp(b));
+    index_sort::sort_slice_unstable_by(&mut names, |a, b| a.cmp(b));
     static EXPANDED_NAMES: OnceLock<Vec<Box<[u8]>>> = OnceLock::new();
     static EXPANDED_POSITIONALS: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
     let expanded = EXPANDED_NAMES.get_or_init(|| names);

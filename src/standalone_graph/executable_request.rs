@@ -154,6 +154,13 @@ impl InjectionAdditions<'_> {
         self.trim.is_some()
     }
 
+    /// A later build may start from the executable.
+    pub(crate) fn others_may_add_native_code(&self) -> bool {
+        self.trim.is_some_and(|plan| {
+            plan.leaves_template() || !plan.removed().contains(bun_trim::Feature::CCompiler)
+        })
+    }
+
     pub(crate) fn needs_executable_format(&self) -> bool {
         self.has_code || self.trim.is_some()
     }

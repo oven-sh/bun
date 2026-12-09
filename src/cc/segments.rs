@@ -65,7 +65,7 @@ pub struct Placement<'a> {
     pub address: u64,
     /// The largest size of pages.
     pub page: u32,
-    /// The `RUNTIME_FUNCTION`s that the module has so far.
+    /// What ends with the `RUNTIME_FUNCTION`s that the module has so far.
     pub functions_ahead: &'a [u8],
 }
 

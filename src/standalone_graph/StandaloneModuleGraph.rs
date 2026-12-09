@@ -2427,7 +2427,7 @@ fn add_native_code(
     let page = bun_exe_format::native_code::page_size(Pe, Aarch64);
     let added = match file.place_for_native_code() {
         Ok((address, functions)) => {
-            let native = placed_or_report(native.place(address.into(), page, functions))?;
+            let native = placed_or_report(native.place(address.into(), page, &functions))?;
             warn_unless_aligned(&native, 64 << 10);
             file.add_native_code(native.parts(), native.functions.clone(), last)
         }
@@ -2449,7 +2449,7 @@ pub(crate) fn inject(
     use bun_exe_format::image::{Architecture::Aarch64, ExecutableFormat::MachO};
     use bun_exe_format::macho_ranges::prepare_for_native_code;
     use bun_exe_format::native_code::page_size;
-    use bun_exe_format::pe_ranges::keep_slots_for_native_code;
+    use bun_exe_format::pe_ranges;
 
     additions.name_executable(payload);
     additions.log_part("behind the engine: name of the executable");
@@ -2765,9 +2765,9 @@ pub(crate) fn inject(
                     return None;
                 }
             };
+            let keeps_slots = !payload.native.is_empty() || additions.others_may_add_native_code();
             if additions.trims()
-                && !payload.native.is_empty()
-                && let Err(e) = keep_slots_for_native_code(&mut input_bytes)
+                && let Err(e) = pe_ranges::prepare_for_native_code(&mut input_bytes, keeps_slots)
             {
                 bun_core::pretty_errorln!("Error making room for compiled C code: {}", e);
                 return None;

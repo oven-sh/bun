@@ -1500,7 +1500,9 @@ impl Run<'_> {
         let has_type_errors = match unchecked {
             None => false,
             Some(Unchecked::Main(loader)) => {
-                let watching = crate::cli::check_command::watching(vm);
+                let watching = bun_removable_features::removable_body_behind_value!(Check, {
+                    crate::cli::check_command::watching(vm)
+                });
                 let main = (vm.main()).expect("a file entry point has a path");
                 let has_type_errors = !RunCommand::check_main(ctx, main, loader, vm.argv, watching);
                 if has_type_errors {
@@ -1510,7 +1512,9 @@ impl Run<'_> {
                 has_type_errors
             }
             Some(Unchecked::Project) => {
-                let watching = crate::cli::check_command::watching(vm);
+                let watching = bun_removable_features::removable_body_behind_value!(Check, {
+                    crate::cli::check_command::watching(vm)
+                });
                 !crate::cli::check_command::check_project_before(&ctx.args, watching)
             }
         };

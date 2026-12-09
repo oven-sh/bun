@@ -57,6 +57,7 @@ not_called_by_tests! {
     JSBundlerPlugin__anyMatches
     highway_byte_set_prefix_length
     highway_classify_c
+    highway_length_ahead_of_triple
 }
 
 #[unsafe(no_mangle)]

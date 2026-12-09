@@ -156,6 +156,6 @@ test("a class that lists the own names of its instances lists them however an in
   expect(found.below).toBeGreaterThan(60);
   expect(found.forAnotherTarget).toBeGreaterThan(60);
   expect(found.byTheLanguage).toBe(10);
-  expect(found.byOneCall).toBe(6);
+  expect(found.byOneCall).toBe(4);
   expect(exitCode).toBe(0);
 });

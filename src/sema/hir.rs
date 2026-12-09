@@ -3241,7 +3241,7 @@ pub type File<'s> = FileIn<InArena<'s>>;
 pub type FileBuilder = FileIn<Growable>;
 
 macro_rules! arenas {
-    ($($field:ident: $node:ident => $id:ident $(, $add:ident, $add_all:ident)?;)*) => {
+    ($get:ident: $($field:ident: $node:ident => $id:ident $(, $add:ident, $add_all:ident)?;)*) => {
         impl FileBuilder {
             $($(
                 #[inline]
@@ -3264,7 +3264,7 @@ macro_rules! arenas {
                 type Output = $node;
                 #[inline]
                 fn index(&self, id: $id) -> &$node {
-                    match self.$field[..].get(id.idx()) {
+                    match self.$field.$get(id.idx()) {
                         Some(node) => node,
                         None => out_of_bounds(),
                     }
@@ -3280,9 +3280,15 @@ macro_rules! arenas {
     };
 }
 
-arenas! {
+// As a slice, a trimmed list parses its file again.
+arenas! { item:
     exprs: Expr => ExprId;
     stmts: Stmt => StmtId, add_stmt_node, add_stmt_nodes;
+    props: Prop => PropId, add_prop, add_props;
+    calls: Call => CallId, add_call, add_calls;
+}
+
+arenas! { get:
     types: TypeNode => TypeNodeId, add_type_node, add_type_nodes;
     pats: Pat => PatId, add_pat_node, add_pat_nodes;
     pat_props: PatProp => PatPropId, add_pat_prop, add_pat_props;
@@ -3297,9 +3303,7 @@ arenas! {
     enum_members: EnumMember => EnumMemberId, add_enum_member, add_enum_members;
     modules: Module => ModuleId, add_module, add_modules;
     members: Member => MemberId, add_member, add_members;
-    props: Prop => PropId, add_prop, add_props;
     var_decls: VarDecl => VarDeclId, add_var_decl, add_var_decls;
-    calls: Call => CallId, add_call, add_calls;
     cases: Case => CaseId, add_case, add_cases;
     jsx: Jsx => JsxId, add_jsx, add_jsxs;
     imports: Import => ImportId, add_import, add_imports;

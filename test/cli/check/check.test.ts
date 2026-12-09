@@ -4357,16 +4357,24 @@ const kind: number = Shape.kind;
     });
 
     // On Windows no pages are given back.
-    test.skipIf(isDebug || isASAN || isWindows)("frees the function bodies that it has checked", async () => {
+    test.skipIf(isDebug || isASAN || isWindows).each([
+      ["nothing", "export {};", (name: string) => `import "./${name}";\n`],
+      // `new C()` reads the statement that declares the class.
+      [
+        "a class",
+        "export class C { c = 1 }",
+        (name: string) => `import { C as ${name} } from "./${name}";\nnew ${name}().c;\n`,
+      ],
+    ])("frees the function bodies that it has checked, if the importer reads %s", async (_, declaration, use) => {
       const names = Array.from({ length: 100 }, (_, i) => `m${i}`);
       const unions = Array.from({ length: 160 }, (_, i) => `export type U${i} = \`${i}-${repeat("${D}", 4)}\`;\n`);
       const peakWith = (prefix: string) => {
-        const text = `export function f(one: 1): void {\n${prefix}${repeat("one;", 20_000)}\n}\n`;
+        const text = `${declaration}\nexport function f(one: 1): void {\n${prefix}${repeat("one;", 20_000)}\n}\n`;
         return peakMegabytes({
           "tsconfig.json": listing([...names, "main"].map(name => `${name}.ts`)),
           ...Object.fromEntries(names.map(name => [`${name}.ts`, text])),
           // It's checked last, and its types take more than the bodies did.
-          "main.ts": `${names.map(name => `import "./${name}";\n`).join("")}type D = 0|1|2|3|4|5|6|7|8|9;\n${unions.join("")}`,
+          "main.ts": `${names.map(use).join("")}type D = 0|1|2|3|4|5|6|7|8|9;\n${unions.join("")}`,
         });
       };
       const [withoutBodies, withBodies] = await Promise.all([peakWith("//"), peakWith("")]);

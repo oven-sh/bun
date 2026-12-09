@@ -1487,9 +1487,9 @@ impl JSValkeyClient {
             let redis_names = from.names(global, name_or_many)?;
             let key = from.key(global, name_or_many, &redis_names[0])?;
 
-            let remaining_listeners =
+            let removed =
                 match object.remove_receive_handler(global, from.listens, key, listener_cb) {
-                    Ok(Some(n)) => n,
+                    Ok(Some(removed)) => removed,
                     Ok(None) => {
                         // Listeners weren't present in the first place, so we can return a
                         // resolved promise.
@@ -1503,11 +1503,11 @@ impl JSValkeyClient {
 
             // In this case, we only want to send the unsubscribe command to redis if there are no more listeners for this
             // name.
-            if remaining_listeners == 0 {
+            if removed.remaining == 0 {
                 if let Some(rejected) = self.rejected_outright(this, global) {
-                    // The call changes nothing: the listener goes back.
+                    // The call changes nothing.
                     let key = from.key(global, name_or_many, &redis_names[0])?;
-                    self.upsert_receive_handler(object, global, from.listens, key, listener_cb)?;
+                    object.put_back_receive_handlers(global, from.listens, key, removed)?;
                     return Ok(rejected);
                 }
                 return Ok(self.send(this, global, wire, &redis_names, Reply::Value));

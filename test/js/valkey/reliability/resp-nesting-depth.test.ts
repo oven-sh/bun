@@ -750,13 +750,15 @@ describe("Valkey: RESP push frame routing", () => {
       async (method, wire, name, message) => {
         const subscribed = ack(wire.toLowerCase(), name, 1);
         const replies = [
-          [subscribed, null],
+          [subscribed, subscribed, null],
           [Buffer.concat([subscribed, message]), Buffer.from("+PONG\r\n")],
         ];
         await withReconnectingClient(replies, { enableOfflineQueue: false }, async (client, reconnected) => {
           const messages: string[] = [];
           const listener = (message: string) => void messages.push(message);
           const subscribe = method === "unsubscribe" ? "subscribe" : "psubscribe";
+          // Twice: each registration of a listener gets the message.
+          await client[subscribe](name, listener);
           await client[subscribe](name, listener);
           await expect(client.ping()).rejects.toMatchObject({ code: "ERR_REDIS_CONNECTION_CLOSED" });
 
@@ -772,7 +774,7 @@ describe("Valkey: RESP push frame routing", () => {
           await reconnected;
           await client.send(wire, [name]);
           expect(await client.ping()).toBe("PONG");
-          expect(messages).toEqual(["m"]);
+          expect(messages).toEqual(["m", "m"]);
         });
       },
     );

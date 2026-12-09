@@ -46,6 +46,13 @@ pub(crate) enum Listens {
     ToPattern,
 }
 
+/// What [`Object::remove_receive_handler`] did to the handlers of one name.
+pub(crate) struct Removed {
+    pub(crate) remaining: usize,
+    /// The array that the map had, which the removal left as it was.
+    previous: JSValue,
+}
+
 impl<'a> Object<'a> {
     /// `None` until the first `subscribe()`, or the first `psubscribe()` with a listener.
     #[inline]
@@ -111,7 +118,7 @@ impl<'a> Object<'a> {
         of: Listens,
         name: JSValue,
         callback: JSValue,
-    ) -> JsResult<Option<usize>> {
+    ) -> JsResult<Option<Removed>> {
         let Some(map) = self.callback_map(of) else {
             return Ok(None);
         };
@@ -148,7 +155,24 @@ impl<'a> Object<'a> {
             map.set(global_object, name, updated_array)?;
         }
 
-        Ok(Some(new_length as usize))
+        Ok(Some(Removed {
+            remaining: new_length as usize,
+            previous: existing,
+        }))
+    }
+
+    /// Undoes [`Self::remove_receive_handler`] for the same name.
+    pub(crate) fn put_back_receive_handlers(
+        self,
+        global_object: &JSGlobalObject,
+        of: Listens,
+        name: JSValue,
+        removed: Removed,
+    ) -> JsResult<()> {
+        match self.callback_map(of) {
+            Some(map) => map.set(global_object, name, removed.previous),
+            None => Ok(()),
+        }
     }
 }
 

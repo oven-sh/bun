@@ -163,12 +163,15 @@ impl Blocked {
         let resolutions = lockfile.buffers.resolutions.as_slice();
 
         let mut blocked: Vec<Blocked> = Vec::new();
-        let mut top_level_dir = Path::from_top_level_dir();
 
         let mut tree_iterator =
             tree::Iterator::<{ tree::IteratorPathStyle::NodeModules }>::init(lockfile);
         while let Some(node_modules) = tree_iterator.next(None) {
-            let mut path = top_level_dir.push_scoped(node_modules.relative_path);
+            let mut path = bun_install::package_installer::tree_path(
+                lockfile,
+                node_modules.tree_id,
+                node_modules.relative_path,
+            );
             if !bun_sys::exists_z(&path) {
                 continue;
             }

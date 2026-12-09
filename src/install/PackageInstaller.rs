@@ -459,7 +459,7 @@ fn find_native_binlink_target_tree(
 /// The path of a workspace's tree goes through the link to the workspace. Where there is a copy
 /// instead, this is the path in the workspace itself, where its packages belong and its scripts run.
 /// `from_root` is the path of `tree_id`.
-fn path_in_copied_workspace(
+pub(crate) fn path_in_copied_workspace(
     lockfile: &Lockfile,
     mut tree_id: lockfile::tree::Id,
     from_root: &[u8],
@@ -486,6 +486,15 @@ fn path_in_copied_workspace(
     Some(path)
 }
 
+/// The absolute path of the `node_modules` of `tree_id`, whose path in the tree is `from_root`.
+pub fn tree_path(lockfile: &Lockfile, tree_id: lockfile::tree::Id, from_root: &[u8]) -> Path {
+    path_in_copied_workspace(lockfile, tree_id, from_root).unwrap_or_else(|| {
+        let mut path = Path::from_top_level_dir();
+        path.push(from_root);
+        path
+    })
+}
+
 /// A package that is linked, not installed.
 fn is_link_tag(tag: resolution::Tag) -> bool {
     matches!(tag, resolution::Tag::Symlink | resolution::Tag::Workspace)
@@ -499,8 +508,8 @@ fn workspace_folder(lockfile: &Lockfile, package_id: PackageID) -> Path {
     ])
 }
 
-/// Copies each workspace and `link:` package that could not be linked once more, with the packages
-/// that were installed into it and what scripts made. Returns how many failed.
+/// Copies each folder of `copied_folders` once more, with the packages that were installed into it
+/// and what scripts made. Returns how many failed.
 pub(crate) fn copy_folders_again(copied_folders: &[CopiedFolder]) -> u32 {
     let mut failed = 0;
     // A workspace inside another one's `node_modules` comes later.
@@ -2341,6 +2350,23 @@ impl<'a> PackageInstaller<'a> {
                     );
                 }
             };
+
+            let is_project = resolution.tag == resolution::Tag::Root
+                || (resolution.tag == resolution::Tag::Folder
+                    && installer.cache_dir == Fd::cwd()
+                    && installer.cache_dir_subpath.as_bytes() == b".");
+            if is_project
+                && package_install::copies_instead_of_linking()
+                && matches!(install_result, package_install::InstallResult::Success)
+            {
+                let copied = CopiedFolder {
+                    folder: Path::from_top_level_dir(),
+                    node_modules: self.node_modules.path.clone(),
+                    alias: bun_core::ZBox::from_bytes(alias.slice(string_buf!())),
+                    own_node_modules: OwnNodeModules::Skip,
+                };
+                self.summary.copied_folders.push(copied);
+            }
 
             // A folder that a published package ships inside itself is copied from that package's
             // directory, not from the cwd, so its symlinks are not recreated.

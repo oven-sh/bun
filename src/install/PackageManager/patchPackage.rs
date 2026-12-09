@@ -1761,7 +1761,18 @@ fn pkg_info_for_name_and_version(
             Global::crash();
         };
         if let Some(&id) = (pairs.iter()).find(|id| node_modules.dependencies.contains(&id.0)) {
-            break (id, node_modules.relative_path.as_bytes().to_vec());
+            let copied = crate::package_installer::path_in_copied_workspace(
+                lockfile,
+                node_modules.tree_id,
+                node_modules.relative_path,
+            );
+            break (
+                id,
+                copied.map_or_else(
+                    || node_modules.relative_path.as_bytes().to_vec(),
+                    |path| path.to_vec(),
+                ),
+            );
         }
     };
 

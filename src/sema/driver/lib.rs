@@ -5831,30 +5831,15 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         }
         seen
     };
-    // Whether the files in the import cycle of `to_check[index]` that come before it are final, and those in other import cycles
-    // that lead to it. `final_files`: what the lock holds.
+    // Whether the files in the import cycle of `to_check[index]` that come before it are final. `final_files`: what the lock holds.
     let is_first_in_component = |index: usize, final_files: &(Vec<bool>, usize)| {
         let (is_checked, next) = final_files;
         let components = &program.files.components;
-        let component_of = |file: FileId| {
-            let component = components.of_file.get(file.idx());
-            component.and_then(|&at| components.all.get(at as usize))
-        };
-        let component = component_of(to_check[index]);
+        let component = components.of_file.get(to_check[index].idx());
+        let component = component.and_then(|&at| components.all.get(at as usize));
         let same_component = component.map_or(&[][..], |it| it.files);
         // Every file before `next` is final, and both lists are in program order.
         let rank = |file: FileId| program.files.rank_of_file(file);
-        if let Some(component) = component
-            && component.files.first() != Some(&component.first_importer)
-        {
-            let first = rank(component.first_importer);
-            let from = to_check.partition_point(|&it| rank(it) < first).max(*next);
-            let is_in_cycle =
-                |file: FileId| component_of(file).is_some_and(|it| it.files.len() > 1);
-            if (from..index).any(|before| !is_checked[before] && is_in_cycle(to_check[before])) {
-                return false;
-            }
-        }
         let final_members = to_check.get(*next).map_or(same_component.len(), |&first| {
             same_component.partition_point(|&it| rank(it) < rank(first))
         });

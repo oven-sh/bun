@@ -14,9 +14,6 @@ pub struct Component<'s> {
     pub level: u32,
     /// Indices in `Components::all` of the other components that its files import, without duplicates.
     pub imports: &'s [u32],
-    /// The first file in program order that leads here. An importer can come before this component if it's in an import cycle:
-    /// what the last file of a cycle imports can come after the first one.
-    pub first_importer: FileId,
 }
 
 pub struct Components<'s> {
@@ -80,12 +77,6 @@ impl<'s> Components<'s> {
                 }
             }
         }
-        let mut first_importers: Vec<usize> = numbered.iter().map(|nodes| nodes[0]).collect();
-        for number in (0..numbered.len()).rev() {
-            for &imported in &imports[number] {
-                first_importers[imported] = first_importers[imported].min(first_importers[number]);
-            }
-        }
         let mut in_program_order: Vec<usize> = (0..numbered.len()).collect();
         in_program_order.sort_by_u64(|&number| numbered[number][0] as u64);
         let mut index_of = vec![0u32; numbered.len()];
@@ -96,7 +87,6 @@ impl<'s> Components<'s> {
             files: arena.alloc_slice_fill_iter(numbered[number].iter().map(|&node| order[node])),
             level: levels[number],
             imports: arena.alloc_slice_fill_iter(imports[number].iter().map(|&it| index_of[it])),
-            first_importer: order[first_importers[number]],
         };
         let index_of_node = |&node: &u32| match number_of.get(node as usize) {
             Some(&number) => index_of[number as usize],

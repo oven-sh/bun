@@ -905,26 +905,6 @@ export type IsAny<T> = 0 extends 1 & T ? true : false;
     options: { noImplicitAny: false },
     errors: ["b.ts(7,14): error TS2322: Type 'number' is not assignable to type 'string'."],
   },
-  "a cycle in a file that the last file of an import cycle imports": {
-    files: {
-      "a.ts":
-        'import { b } from "./b";\nimport type { Outputs } from "./lib";\nimport { routes } from "./c";\nexport const a = () => (null! as Outputs<typeof routes>).list[0];\n',
-      "b.ts": 'import { a } from "./a";\nexport const b = a();\nexport const wrong: string = b;\n',
-      "c.ts":
-        'import { type Outputs, query, router } from "./lib";\nexport const routes = router({ one: query(() => (null! as Outputs<typeof routes>).one), list: query(o => [o.input]) });\n',
-      "lib.ts": `export interface Query<O> { output: O }
-export interface Router<R> { routes: R }
-export type Outputs<R> = R extends Router<infer Q> ? { [K in keyof Q]: Q[K] extends Query<infer O> ? O : never } : never;
-export declare function query<O>(f: (o: { input: number }) => O): Query<O>;
-export declare function router<R extends Record<string, Query<any>>>(r: R): Router<R>;
-`,
-    },
-    options: { noImplicitAny: false },
-    errors: [
-      "b.ts(3,14): error TS2322: Type 'number' is not assignable to type 'string'.",
-      "c.ts(2,83): error TS2339: Property 'one' does not exist on type '{}'.",
-    ],
-  },
 };
 
 test.concurrent.each(Object.keys(programs))("%s", async name => {

@@ -15,6 +15,25 @@ import { frames, tamperingRelay } from "./tampering-relay";
 const keysDir = join(import.meta.dir, "..", "test", "fixtures", "keys");
 const key = createPrivateKey(readFileSync(join(keysDir, "agent1-key.pem")));
 const cert = readFileSync(join(keysDir, "agent1-cert.pem"));
+const sensitive = Symbol.for("nodejs.http2.sensitiveHeaders");
+
+// buildNgHeaderString reads an array value's length once more after it has joined the elements, so a block with this
+// value joins `joined` fields and declares `declared`. Each call of sendHeaders() needs a new one.
+function miscounted(joined: number, declared: number) {
+  let joinedAll = false;
+  let reads = 0;
+  return new Proxy(
+    Array.from({ length: joined }, () => "v"),
+    {
+      get(target, key, receiver) {
+        if (key === String(joined - 1)) joinedAll = true;
+        // The first read after the last element ends the loop. The second is the count.
+        if (key === "length" && joinedAll && ++reads === 2) return declared;
+        return Reflect.get(target, key, receiver);
+      },
+    },
+  );
+}
 
 describe("QuicStream.destroy after the app ended the send side", () => {
   test("delivers the committed response instead of retracting it with RESET_STREAM", async () => {
@@ -123,10 +142,11 @@ describe("HTTP/3 header encoding", () => {
   });
 
   // U+0100 truncates to 0x00 under that same latin1 write, so a plain
-  // `value.indexOf("\0")` guard never fires: the encoded value carries the
-  // `name\0value\0flags` delimiters itself and splices an extra header out of
-  // one user-supplied string. The declared pair count is what rejects it
-  // (node/src/node_http_common-inl.h bails the same way on `n >= count_`).
+  // `value.indexOf("\0")` guard never fires: the encoded value would carry the
+  // `name\0value\0flags` delimiters itself and splice an extra header out of
+  // one user-supplied string. The native side refuses the block before it
+  // writes it. Node writes it, and then only its pair count can refuse it
+  // (node/src/node_http_common-inl.h, `n >= count_`).
   test("rejects a value whose latin1 encoding splices in an extra header", async () => {
     const seen: Record<string, string>[] = [];
     await using server = await listen(
@@ -182,6 +202,290 @@ describe("HTTP/3 header encoding", () => {
 
     expect(seen.length).toBe(1);
     expect(Object.keys(seen[0])).not.toContain("authorization");
+  });
+
+  // A code unit whose low byte is zero is a NUL once the block is Latin-1: U+0100, "一" (U+4E00), the accent
+  // of an NFD "à" (U+0300), the second half of "😀" (U+DE00). The pair count can't reject it beside a sensitive
+  // header. That header's flag byte is 0x01 and not NUL, so a block can lose a NUL there and still have the pairs
+  // it declares: a value that ends in such a unit takes its flags from its own terminator, and the next name
+  // starts at the 0x01.
+  describe("a value that Latin-1 writes with a NUL, beside a sensitive header", () => {
+    const request = { ":method": "GET", ":path": "/", ":scheme": "https", ":authority": "localhost" };
+    const spliced = { "x-secret": "token\u0100", "x-next": "v", [sensitive]: ["x-secret"] };
+    const serve = (options: object) =>
+      listen(
+        async serverSession => {
+          serverSession.onstream = (stream: any) => {
+            stream.closed.catch(() => {});
+          };
+          await serverSession.closed.catch(() => {});
+        },
+        { sni: { "*": { keys: [key], certs: [cert] } }, transportParams: { maxIdleTimeout: 1 }, ...options },
+      );
+    const dial = (server: QuicEndpoint) =>
+      connect(server.address!, {
+        servername: "localhost",
+        verifyPeer: "manual",
+        transportParams: { maxIdleTimeout: 1 },
+      } as SessionOptions);
+    const outcome = (closed: Promise<unknown>) =>
+      closed.then(
+        () => "closed",
+        (err: any) => `${err.code} ${err.errorCode}`,
+      );
+
+    test("sendHeaders() returns false and sends nothing", async () => {
+      const arrived: Record<string, unknown>[] = [];
+      await using server = await serve({
+        onheaders(this: any, headers: Record<string, any>) {
+          arrived.push({ ...headers });
+          this.sendHeaders({ ":status": "200" }, { terminal: true });
+        },
+      });
+      const client = await dial(server);
+      // The last of these blocks closes the connection if it is sent.
+      const died = outcome(client.closed);
+      await client.opened;
+
+      const after = (value: string) => ({ "x-secret": value, "x-next": "v", [sensitive]: ["x-secret"] });
+      // Before a sensitive header with no value, what follows the unit becomes the name of a field.
+      const inside = (value: string) => ({
+        "x-secret": value,
+        "x-empty": "",
+        "x-next": "v",
+        [sensitive]: ["x-secret", "x-empty"],
+      });
+      const blocks: Record<string, object> = {
+        "U+0100": spliced,
+        "U+FF00": after("token\uff00"),
+        "一": after("token一"),
+        "NFD à": after("voila\u0300"),
+        "😀": after("token😀"),
+        "a lone surrogate": after("token\ud800"),
+        "in the middle of a value": inside("to\u0100Zken"),
+        "first in a value": inside("\u0100Zauthorization"),
+        "in an array value": { "x-secret": ["a\u0100", "b"], [sensitive]: ["x-secret"] },
+        "in a pseudo-header": { ":authority": "localhost\u0100", "x-next": "v", [sensitive]: [":authority"] },
+        // The name of x-secret becomes a value here, and the field before it has no name.
+        "before the sensitive header": {
+          "x-first": "a\u0100",
+          "x-secret": "",
+          "x-next": "v",
+          [sensitive]: ["x-secret"],
+        },
+      };
+      // U+00FF is the last character that Latin-1 has. h3 delivers this request after anything that the
+      // stream before it put on the wire.
+      const intact = { ...request, "x-secret": "token\u00ff", "x-next": "v" };
+      const result: Record<string, unknown> = {};
+      for (const [name, block] of Object.entries(blocks)) {
+        const stream = await client.createBidirectionalStream();
+        stream.closed.catch(() => {});
+        const sent = stream.sendHeaders({ ...request, ...block }, { terminal: true });
+        const answered = Promise.withResolvers<string>();
+        await client.createBidirectionalStream({
+          headers: { ...intact, [sensitive]: ["x-secret"] },
+          onheaders() {
+            answered.resolve("answered");
+          },
+        });
+        const how = await Promise.race([answered.promise, died]);
+        result[name] = { sent, seen: how === "answered" ? arrived.splice(0) : how };
+        stream.destroy();
+        if (how !== "answered") break;
+      }
+      client.close();
+      expect(result).toEqual(
+        Object.fromEntries(Object.keys(blocks).map(name => [name, { sent: false, seen: [intact] }])),
+      );
+    });
+
+    test("an interim response, a response and trailers are refused, and the stream can still send them", async () => {
+      const sent: Record<string, boolean> = {};
+      await using server = await serve({
+        onheaders(this: any) {
+          sent.info = this.sendInformationalHeaders({ ":status": "103", ...spliced });
+          sent.response = this.sendHeaders({ ":status": "200", ...spliced });
+          sent.secondResponse = this.sendHeaders({ ":status": "200", "x-ok": "response" });
+          this.writer.endSync();
+        },
+        onwanttrailers(this: any) {
+          sent.trailers = this.sendTrailers(spliced);
+          sent.secondTrailers = this.sendTrailers({ "x-ok": "trailers" });
+        },
+      });
+      const client = await dial(server);
+      await client.opened;
+
+      const seen: Record<string, unknown> = {};
+      const withoutStatus = ({ ":status": _, ...fields }: Record<string, unknown>) => fields;
+      const stream = await client.createBidirectionalStream({
+        headers: request,
+        oninfo: (headers: Record<string, unknown>) => (seen.info = withoutStatus(headers)),
+        onheaders: (headers: Record<string, unknown>) => (seen.response = withoutStatus(headers)),
+        ontrailers: (headers: Record<string, unknown>) => (seen.trailers = withoutStatus(headers)),
+      });
+      for await (const _ of stream);
+      await stream.closed;
+      client.close();
+      expect({ sent, seen }).toEqual({
+        sent: { info: false, response: false, secondResponse: true, trailers: false, secondTrailers: true },
+        seen: { response: { "x-ok": "response" }, trailers: { "x-ok": "trailers" } },
+      });
+    });
+
+    test("request headers are reported as for any block that can't be sent", async () => {
+      const seen: Record<string, unknown>[] = [];
+      await using server = await serve({
+        onheaders(this: any, headers: Record<string, any>) {
+          seen.push({ ...headers });
+          this.sendHeaders({ ":status": "200" }, { terminal: true });
+        },
+      });
+      const client = await dial(server);
+      // These wait for the handshake, so only `closed` can report them.
+      const created = await client.createBidirectionalStream({ headers: { ...request, ...spliced } });
+      const pending = await client.createBidirectionalStream();
+      const queued = pending.sendHeaders({ ...request, ...spliced }, { terminal: true });
+      const closed = [await outcome(created.closed), await outcome(pending.closed)];
+
+      await client.opened;
+      const opened = await client.createBidirectionalStream({ headers: { ...request, ...spliced } }).then(
+        () => "opened",
+        err => err.code,
+      );
+
+      const answered = Promise.withResolvers<void>();
+      await client.createBidirectionalStream({
+        headers: request,
+        onheaders() {
+          answered.resolve();
+        },
+      });
+      await answered.promise;
+      client.close();
+      expect({ queued, closed, opened, seen }).toEqual({
+        queued: true,
+        closed: ["ERR_QUIC_APPLICATION_ERROR 258", "ERR_QUIC_APPLICATION_ERROR 258"],
+        opened: "ERR_QUIC_OPEN_STREAM_FAILED",
+        seen: [request],
+      });
+    });
+
+    // As in Node, any other code unit above U+00FF goes out as its low byte.
+    test("a value with no such code unit still arrives", async () => {
+      const seen: Record<string, unknown>[] = [];
+      let answered = Promise.withResolvers<void>();
+      await using server = await serve({
+        onheaders(this: any, headers: Record<string, any>) {
+          seen.push({ ...headers });
+          this.sendHeaders({ ":status": "200" }, { terminal: true });
+        },
+      });
+      const client = await dial(server);
+      await client.opened;
+      // A slice of a 16-bit string is a 16-bit string, so the second block takes the same path with Latin-1 only.
+      for (const value of ["a\u20acb", "caf\u00e9\u0100".slice(0, 4)]) {
+        answered = Promise.withResolvers();
+        await client.createBidirectionalStream({
+          headers: { ...request, "x-secret": value, "x-next": "v", [sensitive]: ["x-secret"] },
+          onheaders() {
+            answered.resolve();
+          },
+        });
+        await answered.promise;
+      }
+      client.close();
+      expect(seen).toEqual([
+        { ...request, "x-secret": "a\u00acb", "x-next": "v" },
+        { ...request, "x-secret": "caf\u00e9", "x-next": "v" },
+      ]);
+    });
+
+    // A literal NUL is the delimiter itself, so only buildNgHeaderString can refuse it.
+    test("a literal NUL throws when String.prototype.indexOf is replaced", async () => {
+      await using server = await serve({});
+      const client = await dial(server);
+      const stream = await client.createBidirectionalStream();
+      stream.closed.catch(() => {});
+      const { indexOf } = String.prototype;
+      let thrown: string | undefined;
+      String.prototype.indexOf = () => -1;
+      try {
+        stream.sendHeaders({ ...request, "x-secret": "token\0", "x-next": "v", [sensitive]: ["x-secret"] });
+      } catch (err: any) {
+        thrown = err.code;
+      } finally {
+        String.prototype.indexOf = indexOf;
+      }
+      client.destroy();
+      expect(thrown).toBe("ERR_INVALID_CHAR");
+    });
+  });
+
+  // The count bounds the array of fields in the shim: 128 declared is its length on the stack, and 129 is one past it.
+  test("refuses a block that declares another number of fields than it has", async () => {
+    const seen = Promise.withResolvers<number>();
+    await using server = await listen(
+      async serverSession => {
+        serverSession.onstream = (stream: any) => {
+          stream.closed.catch(() => {});
+        };
+        await serverSession.closed.catch(() => {});
+      },
+      {
+        sni: { "*": { keys: [key], certs: [cert] } },
+        transportParams: { maxIdleTimeout: 1 },
+        onheaders(this: any, headers: Record<string, any>) {
+          seen.resolve(Object.values(headers).flat().length);
+          this.sendHeaders({ ":status": "200" }, { terminal: true });
+        },
+      },
+    );
+    const client = await connect(server.address!, {
+      servername: "localhost",
+      verifyPeer: "manual",
+      transportParams: { maxIdleTimeout: 1 },
+    } as SessionOptions);
+    try {
+      await client.opened;
+      // Each block also has these 4 fields.
+      const request = { ":method": "GET", ":path": "/", ":scheme": "https", ":authority": "localhost" };
+      const sent: Record<string, boolean> = {};
+      let last: any;
+      for (const [name, values] of Object.entries({
+        "128 declared, one more": miscounted(125, 124),
+        "128 declared, one less": miscounted(123, 124),
+        "129 declared, one more": miscounted(126, 125),
+        "129 declared, one less": miscounted(124, 125),
+        "128 declared, as many": miscounted(124, 124),
+      })) {
+        const stream = (last = await client.createBidirectionalStream());
+        stream.closed.catch(() => {});
+        sent[name] = stream.sendHeaders({ ...request, "x-field": values }, { terminal: true });
+        if (!sent[name]) stream.destroy();
+      }
+      // If the last block is refused too, its stream closes and ends the wait.
+      const arrived = await Promise.race([
+        seen.promise,
+        last.closed.then(
+          () => "closed",
+          (err: any) => err.code,
+        ),
+      ]);
+      expect({ sent, arrived }).toEqual({
+        sent: {
+          "128 declared, one more": false,
+          "128 declared, one less": false,
+          "129 declared, one more": false,
+          "129 declared, one less": false,
+          "128 declared, as many": true,
+        },
+        arrived: 128,
+      });
+    } finally {
+      client.close();
+    }
   });
 
   test("a value of more than 64 KB arrives intact in both directions, up to a raised maxHeaderLength", async () => {
@@ -1584,8 +1888,14 @@ describe("a client's limit for the streams its server opens", () => {
 describe("pendingTrailers that can't be sent", () => {
   test.each([
     ["sendTrailers() throws", { connection: "close" }, "ERR_HTTP2_INVALID_CONNECTION_HEADERS"],
-    // U+0100 becomes a NUL in Latin-1, so the block has more pairs than it declares and the native side refuses it.
+    // U+0100 would be a NUL in Latin-1 and end the value early, so the native side refuses the block.
     ["sendTrailers() returns false", { "x-bad": "a\u0100b" }, "ERR_QUIC_STREAM_ABORTED"],
+    // Beside a sensitive header that block would still have the pairs it declares.
+    [
+      "sendTrailers() returns false beside a sensitive header",
+      { "x-secret": "token\u0100", "x-next": "v", [sensitive]: ["x-secret"] },
+      "ERR_QUIC_STREAM_ABORTED",
+    ],
   ])("destroy the stream when %s", async (_name, trailers, code) => {
     const closed = Promise.withResolvers<string>();
     await using server = await listen(
@@ -2166,10 +2476,23 @@ describe("a stream that's still open when its connection closes", () => {
   });
 });
 
-// One sendHeaders() call takes 128 fields at most, so it returns false for this block.
-describe("a response after sendHeaders() returned false", () => {
-  const refused: Record<string, string> = { ":status": "200" };
-  for (let i = 0; i < 128; i++) refused[`x-field-${i}`] = "v";
+// sendHeaders() returns false for each of these blocks: lsquic isn't given the second, and the shim refuses the others.
+describe.each<[string, () => object]>([
+  [
+    // One sendHeaders() call takes 128 fields at most.
+    "it has more than 128 fields",
+    () => {
+      const refused: Record<string, string> = { ":status": "200" };
+      for (let i = 0; i < 128; i++) refused[`x-field-${i}`] = "v";
+      return refused;
+    },
+  ],
+  [
+    "Latin-1 writes one of its values with a NUL",
+    () => ({ ":status": "200", "x-secret": "token\u0100", "x-next": "v", [sensitive]: ["x-secret"] }),
+  ],
+  ["it has one field more than it declares", () => ({ ":status": "200", "x-field": miscounted(3, 2) })],
+])("a response after sendHeaders() returned false because %s", (_why, refused) => {
   const encoder = new TextEncoder();
   const outcome = (closed: Promise<unknown>) =>
     closed.then(
@@ -2223,7 +2546,7 @@ describe("a response after sendHeaders() returned false", () => {
   test("a body write resets the stream with H3_INTERNAL_ERROR", async () => {
     expect(
       await roundTrip(stream => {
-        const sent = stream.sendHeaders(refused);
+        const sent = stream.sendHeaders(refused());
         stream.writer.writeSync(encoder.encode("body"));
         stream.writer.endSync();
         return sent;
@@ -2234,7 +2557,7 @@ describe("a response after sendHeaders() returned false", () => {
   test("ending the stream resets it instead of sending a bare FIN", async () => {
     expect(
       await roundTrip(stream => {
-        const sent = stream.sendHeaders(refused);
+        const sent = stream.sendHeaders(refused());
         stream.writer.endSync();
         return sent;
       }),
@@ -2246,7 +2569,7 @@ describe("a response after sendHeaders() returned false", () => {
       await roundTrip(async stream => {
         stream.writer.writeSync(encoder.encode("body"));
         for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
-        return stream.sendHeaders(refused);
+        return stream.sendHeaders(refused());
       }),
     ).toEqual(reset);
   });
@@ -2254,7 +2577,7 @@ describe("a response after sendHeaders() returned false", () => {
   test("another sendHeaders() call can still answer", async () => {
     expect(
       await roundTrip(stream => {
-        const sent = stream.sendHeaders(refused);
+        const sent = stream.sendHeaders(refused());
         stream.sendHeaders({ ":status": "500" }, { terminal: true });
         return sent;
       }),

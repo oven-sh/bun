@@ -81,8 +81,8 @@ fn oxlint_counts_as_used<'a>(
         | DeclarationKinds::TS_ENUM_NAME
         | DeclarationKinds::TS_MODULE_NAME
         | DeclarationKinds::IMPORT_BINDING;
-    // oxlint's `is_maybe_callable`: if the name is also a type or a namespace, a read inside its own function or class
-    // is a use.
+    // oxlint's `is_maybe_callable`: if the name is also a type, a namespace or an import, a read inside its own
+    // function or class is a use.
     let is_callable = (is_variable || is_function_or_class)
         && !kinds.intersects(statements)
         && !(kinds.contains(DeclarationKinds::CATCH_CLAUSE)
@@ -142,7 +142,8 @@ fn oxlint_counts_as_used<'a>(
 
 /// oxlint's `is_type_self_usage` for a name that a class declares: true if the innermost class, interface or type
 /// alias around `reference` declares the name, and `reference` isn't in a variable declaration or in a `typeof` type
-/// on the way there. A class contains its decorators, so `@dec<A>() class A {}` doesn't use `A`.
+/// on the way there. A class contains its decorators, so `@dec<A>() class A {}` doesn't use `A`. A type alias can't
+/// declare the name of a class, so it only ends the search.
 fn oxlint_is_type_self_usage<'a>(symbol: Symbol<'a>, reference: Reference<'a>) -> bool {
     for ancestor in reference.node().ancestors() {
         match ancestor {
@@ -152,7 +153,12 @@ fn oxlint_is_type_self_usage<'a>(symbol: Symbol<'a>, reference: Reference<'a>) -
             {
                 return symbol.declarations().any(|it| it.node() == Some(ancestor));
             }
-            Node::VarDecl(_) => return false,
+            // For oxc, the `e` of `catch (e)` isn't a variable declaration.
+            Node::VarDecl(it)
+                if !matches!(it.parent(), Node::Stmt(it) if it.tag() == StmtTag::Try) =>
+            {
+                return false;
+            }
             Node::Type(ty) if ty.tag() == TypeTag::Typeof => return false,
             _ => {}
         }

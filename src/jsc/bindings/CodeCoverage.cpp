@@ -4,11 +4,13 @@
 
 using namespace JSC;
 
+static_assert(sizeof(BasicBlockRange) == 24 && offsetof(BasicBlockRange, m_hasExecuted) == 8 && offsetof(BasicBlockRange, m_executionCount) == 16, "BasicBlockRange in CodeCoverage.rs");
+
 extern "C" bool CodeCoverage__withBlocksAndFunctions(
     JSC::VM* vmPtr,
     JSC::SourceID sourceID,
     void* ctx,
-    void (*blockCallback)(void* ctx, JSC::BasicBlockRange* range, size_t len, size_t functionOffset))
+    void (*blockCallback)(void* ctx, FfiSlice<JSC::BasicBlockRange> ranges, size_t functionOffset))
 {
 
     VM& vm = *vmPtr;
@@ -17,7 +19,7 @@ extern "C" bool CodeCoverage__withBlocksAndFunctions(
         sourceID, vm);
 
     if (basicBlocks.isEmpty()) {
-        blockCallback(ctx, nullptr, 0, 0);
+        blockCallback(ctx, {}, 0);
         return true;
     }
 
@@ -42,6 +44,6 @@ extern "C" bool CodeCoverage__withBlocksAndFunctions(
         basicBlocks.append(range);
     }
 
-    blockCallback(ctx, basicBlocks.begin(), basicBlocks.size(), functionStartOffset);
+    blockCallback(ctx, { basicBlocks.begin(), basicBlocks.size() }, functionStartOffset);
     return true;
 }

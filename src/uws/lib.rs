@@ -15,7 +15,7 @@ use bun_core::{CStrRef, ZStr};
 
 pub use bun_uws_sys::{
     AnyWebSocket, BodyReaderMixin, ConnectingSocket, NewApp, Request, WebSocketBehavior,
-    WebSocketUpgradeContext, us_socket_t, uws_res,
+    WebSocketUpgradeContext, us_socket_t,
 };
 
 /// `#[uws_callback]` — wraps a `&self`/`&mut self` method in an `extern "C"`
@@ -24,7 +24,7 @@ pub use bun_uws_sys::{
 /// contract. With `panic = "abort"` Rust panics terminate in the crash-handler
 /// hook, so no `catch_unwind` wrapper is emitted.
 pub use bun_jsc_macros::uws_callback;
-pub use bun_uws_sys::response::State;
+pub use bun_uws_sys::response::{ErasedResponse, ResponseKind, State};
 pub use bun_uws_sys::{h3 as H3, quic, socket_group, socket_transfer, udp, vtable};
 pub type Socket = us_socket_t;
 
@@ -33,29 +33,6 @@ pub type Socket = us_socket_t;
 /// `us_ssl_ctx_from_options`, so there's no wrapper struct. `Option<&SslCtx>`
 /// is what listen/connect/adopt take.
 pub type SslCtx = bun_boringssl::c::SSL_CTX;
-
-/// Recovers the concrete uWS response type from `*mut c_void` across the
-/// Rust→C++ boundary. Mirrors `UWSResponseKind` in headers-handwritten.h.
-#[repr(i32)]
-#[derive(Copy, Clone, Eq, PartialEq, Debug)]
-pub enum ResponseKind {
-    Tcp = 0,
-    Ssl = 1,
-    H2 = 2,
-    H3 = 3,
-}
-
-impl ResponseKind {
-    #[inline]
-    pub const fn of(resp: AnyResponse) -> ResponseKind {
-        match resp {
-            AnyResponse::TCP(_) => ResponseKind::Tcp,
-            AnyResponse::SSL(_) => ResponseKind::Ssl,
-            AnyResponse::H2(_) => ResponseKind::H2,
-            AnyResponse::H3(_) => ResponseKind::H3,
-        }
-    }
-}
 
 pub use bun_uws_sys::web_socket::{
     DEDICATED_COMPRESSOR_3KB, SHARED_COMPRESSOR, SHARED_DECOMPRESSOR,
@@ -1357,16 +1334,12 @@ pub use bun_uws_sys::socket::{
 /// handler body serves HTTP/1.1 and HTTP/3. Re-exported from `bun_uws_sys` —
 /// the sys-crate version already carries `header`/`method`/`url`/`set_yield`,
 /// so route handlers need no local extension trait.
-/// Variants: `H1(*mut Request)`, `H3(*mut H3::Request)` (same field types as
-/// the previous local enum — both crates name `bun_uws_sys::{Request, h3::Request}`).
 pub use bun_uws_sys::AnyRequest;
 
 /// Transport-agnostic response handle. Re-exported from `bun_uws_sys` — the
 /// sys-crate version already carries the full dispatch impl (`write`, `end`,
 /// `try_end`, `on_aborted`, `on_writable`, `corked`, `write_status`,
-/// `write_header`, `end_stream`, `clear_*`, `timeout`, `state`, `upgrade`, ...).
-/// Variants: `SSL(*mut Response<true>)`, `TCP(*mut Response<false>)`,
-/// `H3(*mut H3::Response)`.
-pub use bun_uws_sys::AnyResponse;
+/// `write_header`, `end_stream`, `clear_*`, `timeout`, `state`, ...).
+pub use bun_uws_sys::{AnyResponse, ResponseCell, StoredResponse};
 
 pub use bun_uws_sys::response::WriteResult;

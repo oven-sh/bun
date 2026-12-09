@@ -513,7 +513,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     fn has_transparent_defaults(&self, symbol: Sym) -> bool {
         let lists = self.c.files().type_param_lists(symbol);
         self.find_type_alias(symbol).is_none()
-            && lists.iter().all(|&(file, parameters)| {
+            && lists.iter().all(|&(file, parameters, ..)| {
                 parameters.is_empty() || self.is_type_function_file(file)
             })
     }
@@ -565,7 +565,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
         if let Some((alias_file, declaration)) = self.find_type_alias(symbol) {
             self.collect_named_types(alias_file, [declaration.ty], &mut named);
         }
-        for (file, parameters) in self.c.files().type_param_lists(symbol) {
+        for (file, parameters, ..) in self.c.files().type_param_lists(symbol) {
             let hir = self.c.hir(file);
             let defaults = parameters.iter().map(|parameter| hir[parameter].default);
             self.collect_named_types(file, defaults, &mut named);

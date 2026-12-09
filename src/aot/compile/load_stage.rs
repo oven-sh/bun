@@ -711,13 +711,10 @@ impl<'a> Build<'a> {
         self.clock.start(Stage::Load);
         let mut steps = StepClock::new(Stage::Load);
         let options = self.options;
-        self.chosen_threads = match options.aot.thread_count {
-            None => {
-                fit_threads_to_sources();
-                None
-            }
-            Some(_) => Some(ChosenThreads::new(self.threads)),
-        };
+        self.chosen_threads = Some(match options.aot.thread_count {
+            None => fit_threads_to_sources(),
+            Some(_) => ChosenThreads::new(self.threads),
+        });
         let mut disk = create_disk(options, self.threads);
         if self.provider.has_resolve_plugins() {
             // A plugin may wait for another build.
@@ -1020,8 +1017,12 @@ impl<'a> Build<'a> {
             application,
             runtime: &runtime,
         };
-        let sources = self.freeze_projects(shared, programs, &roots, frozen_application)?;
+        let mut sources = self.freeze_projects(shared, programs, &roots, frozen_application)?;
         self.stop_if_errors(Stage::Load)?;
+        let provider = self.provider;
+        sources.application.find_files_left_on_disk(files, &|path| {
+            provider.is_in_asset(path) || provider.find_package_folder(path).is_some()
+        });
         steps.end("freeze the library, paths across the projects");
         let view = ProgramView {
             loaded: application,

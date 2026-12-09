@@ -671,7 +671,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let [(file, func)] = decls[..] else {
                     return None;
                 };
-                match self.bound(file).fns[func.idx()].owner {
+                match self.trees_of_any_file(file).bound.fns[func.idx()].owner {
                     crate::bind::FnOwner::Type(node) => Some((file, node)),
                     _ => None,
                 }
@@ -2092,7 +2092,7 @@ impl<'p, 's> Checker<'p, 's> {
         let declared = self.declared_sig(target);
         let is_method = match self.sig_decl(declared) {
             Some((file, func, _)) => matches!(
-                self.hir(file)[func].kind,
+                self.trees_of_any_file(file).hir[func].kind,
                 FnKind::Method | FnKind::Constructor
             ),
             None => false,
@@ -2815,6 +2815,10 @@ impl<'p, 's> Checker<'p, 's> {
         if !self.hir(file)[func].type_params.is_empty() {
             return Vec::new();
         }
+        // The contextual signature leads back to the function, so there are no type parameters to adopt.
+        if self.adopting_type_params.contains(&(file, func)) {
+            return Vec::new();
+        }
         let Some(owner) = self.takes_context(file, func) else {
             return Vec::new();
         };
@@ -2823,13 +2827,13 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // tsc stored the type parameters when it checked the function, so a cycle through this
         // lookup isn't an error.
+        self.adopting_type_params.push((file, func));
         self.eager.push(self.stack.len());
         let contextual = self.assigned_contextual_signature(file, func);
         self.eager.pop();
-        let Some(contextual) = contextual else {
-            return Vec::new();
-        };
-        let mut params = self.sig_type_params(contextual).into_vec();
+        let params = contextual.map(|contextual| self.sig_type_params(contextual).into_vec());
+        self.adopting_type_params.pop();
+        let mut params = params.unwrap_or_default();
         params.retain(|&param| {
             self.types()
                 .map(mapper, param)
@@ -3084,6 +3088,9 @@ impl<'p, 's> Checker<'p, 's> {
         let param = n.params[index];
         if param == TypeId::ERROR {
             return param;
+        }
+        if c.priority & PRIORITY_RETURN != 0 && c.covariant.contains(&TypeId::ANY) {
+            self.type_arguments_from_any += 1;
         }
         // The type containing the signature has been instantiated. A clone already reflects that.
         let outer = if self.is_cloned_type_param(param) {

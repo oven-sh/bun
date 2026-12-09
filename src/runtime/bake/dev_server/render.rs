@@ -157,7 +157,6 @@ impl DevServer {
         let global = self.vm().global();
         let params_js_value = {
             let url_bunstr = match &req {
-                // SAFETY: r is a uws Request ptr valid for the duration of the handler callback
                 SavedRequestUnion::Stack(r) => bun_core::StringView::borrow_utf8((**r).url()),
                 SavedRequestUnion::Saved(data) => bun_core::StringView::new(data.request.url.get()),
             };
@@ -428,16 +427,18 @@ impl DevServer {
                 route_bundle_index: bundle_index,
                 generation,
                 response: ::core::cell::Cell::new(Some(ResponseAndMethod {
-                    response: resp,
+                    // SAFETY: `resp` is open, as no script has run since the caller received it. The abort handler
+                    // clears `response`, and its only reader, `finalize_bundle_cleanup`, responds immediately.
+                    response: unsafe { uws::StoredResponse::new(resp) },
                     method,
                 })),
             });
-            // `script_requests` keeps `deferred` alive until the response removes this handler.
-            resp.on_aborted_ref(
-                |deferred: bun_ptr::RefPtr<DeferredScriptRequest>, _: AnyResponse| {
-                    deferred.response.set(None)
+            resp.on_aborted(
+                |deferred: *mut DeferredScriptRequest, _| {
+                    // SAFETY: `script_requests` keeps `deferred` alive until the response removes this handler.
+                    unsafe { (*deferred).response.set(None) }
                 },
-                &deferred,
+                deferred.as_ptr(),
             );
             resp.suspend_timeout();
             current_bundle.script_requests.push(deferred);

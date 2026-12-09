@@ -15162,6 +15162,7 @@
       "a.ts(3,31): error TS2339: Property 'z' does not exist on type '{ m(): any; f(): any; g: () => any; }'.",
       "a.ts(3,37): error TS7023: 'f' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
       "a.ts(3,55): error TS2339: Property 'z' does not exist on type '{ m(): any; f(): any; g: () => any; }'.",
+      "a.ts(3,73): error TS2304: Cannot find name 'nope'.",
       "a.ts(4,13): error TS7023: 'm' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",
       "a.ts(4,31): error TS2339: Property 'z' does not exist on type '{ m(): any; f(): any; g: () => number; }'.",
       "a.ts(4,37): error TS7023: 'f' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.",

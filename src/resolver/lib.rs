@@ -105,12 +105,17 @@ pub mod fs {
                 pub fn append_parts(&self, parts: &[&[u8]]) -> crate::CrateResult<&'static [u8]> {
                     $backing().append(&parts).map_err(crate::Error::Alloc)
                 }
-                /// Format directly into the store's tail; no intermediate `String`.
+                /// Format into the store; no intermediate `String`.
                 pub fn print(
                     &self,
                     args: core::fmt::Arguments<'_>,
                 ) -> core::result::Result<&'static [u8], bun_alloc::AllocError> {
-                    $backing().print(args)
+                    // The stack buffer avoids the length-counting pass unless the output is longer.
+                    let mut scratch = bun_core::BoundedArray::<u8, 512>::new();
+                    match core::fmt::write(&mut scratch, args) {
+                        Ok(()) => $backing().append(&scratch.as_slice()),
+                        Err(_) => $backing().append(&args),
+                    }
                 }
                 /// `value` with the store's lifetime, if it already points into the store.
                 #[inline]
@@ -961,7 +966,7 @@ pub mod fs {
                     // scrutinee directly so no second `&mut *cached_ptr` is materialized
                     // while the first is on the borrow stack (Stacked Borrows hygiene).
                     match unsafe { &mut *cached_ptr } {
-                        EntriesOption::Entries(e) if e.generation < generation => {
+                        EntriesOption::Entries(e) if e.is_stale_for(generation) => {
                             in_place = Some(std::ptr::from_mut::<DirEntry>(*e));
                         }
                         cached => return Ok(cached),
@@ -1296,7 +1301,7 @@ pub mod fs {
             let result_ptr = std::ptr::from_mut::<EntriesOption>(self.entries.at_index(index)?);
             // SAFETY: BSSMap-owned slot; uniquely held under `entries_mutex`.
             if let EntriesOption::Entries(existing) = unsafe { &mut *result_ptr } {
-                if existing.generation < generation {
+                if existing.is_stale_for(generation) {
                     let e_ptr: *mut DirEntry = std::ptr::from_mut::<DirEntry>(*existing);
                     // SAFETY: BSSMap-owned `DirEntry` (boxed/leaked into `EntriesOption`); `entries_mutex` held.
                     let dir = unsafe { (*e_ptr).dir };

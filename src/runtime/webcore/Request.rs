@@ -184,6 +184,22 @@ impl Request {
         self.headers.set(headers);
     }
 
+    /// Copies the URL and headers out of `req`, which is `None` for HTTP/2 and HTTP/3.
+    pub(crate) fn detach_uws_request(&self, req: Option<&bun_uws::Request>) {
+        if self.ensure_url().is_err() {
+            self.url.set(BunString::EMPTY);
+        }
+
+        // we have to clone the request headers here since they will soon belong to a different request
+        if !self.has_fetch_headers()
+            && let Some(req) = req
+        {
+            self.set_fetch_headers(Some(HeadersRef::create_from_uws(req)));
+        }
+
+        self.request_context.get().detach_request();
+    }
+
     /// Returns the headers of the request. If the headers are not already cached, it will create a new FetchHeaders object.
     /// If the headers are empty, it will look at request_context to get the headers.
     /// If the headers are empty and request_context is null, it will create an empty FetchHeaders object.
@@ -196,11 +212,9 @@ impl Request {
             return Ok(headers);
         }
 
-        if let Some(req) = self.request_context.get().get_request() {
+        if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
             // we have a request context, so we can get the headers from it
-            self.headers.set(Some(HeadersRef::create_from_uws(
-                req.cast::<core::ffi::c_void>(),
-            )));
+            self.headers.set(Some(HeadersRef::create_from_uws(req)));
         } else {
             // we don't have a request context, so we need to create an empty headers object
             let mut headers = HeadersRef::create_empty();
@@ -229,11 +243,9 @@ impl Request {
 
     pub(crate) fn get_fetch_headers_unless_empty(&self) -> Option<&FetchHeaders> {
         if self.headers.get().is_none() {
-            if let Some(req) = self.request_context.get().get_request() {
+            if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
                 // we have a request context, so we can get the headers from it
-                self.headers.set(Some(HeadersRef::create_from_uws(
-                    req.cast::<core::ffi::c_void>(),
-                )));
+                self.headers.set(Some(HeadersRef::create_from_uws(req)));
             }
         }
 
@@ -255,10 +267,8 @@ impl Request {
         global_this: &JSGlobalObject,
     ) -> JsResult<Option<HeadersRef>> {
         if self.headers.get().is_none() {
-            if let Some(uws_req) = self.request_context.get().get_request() {
-                self.headers.set(Some(HeadersRef::create_from_uws(
-                    uws_req.cast::<core::ffi::c_void>(),
-                )));
+            if let Some(uws_req) = AnyRequestContext::get_request(&self.request_context) {
+                self.headers.set(Some(HeadersRef::create_from_uws(uws_req)));
             }
         }
 
@@ -279,9 +289,7 @@ impl Request {
             if let Some(value) = headers.fast_get(HTTPHeaderName::ContentType) {
                 return Some(value.to_utf8());
             }
-        } else if let Some(req) = self.request_context.get().get_request() {
-            // S008: `uws::Request` is an `opaque_ffi!` ZST handle — safe deref.
-            let req = bun_opaque::opaque_deref(req);
+        } else if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
             if let Some(value) = req.header(b"content-type") {
                 return Some(bun_core::Utf8Bytes::Borrowed(value));
             }
@@ -646,9 +654,7 @@ impl Request {
             return url.byte_slice().len();
         }
 
-        if let Some(req) = self.request_context.get().get_request() {
-            // S008: `uws::Request` is an `opaque_ffi!` ZST handle — safe deref.
-            let req = bun_opaque::opaque_deref(req);
+        if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
             let req_url = Self::request_target_path(req.url());
             if !req_url.is_empty() && req_url[0] == b'/' {
                 if let Some(host) = req
@@ -738,9 +744,7 @@ impl Request {
             return Ok(());
         }
 
-        if let Some(req) = self.request_context.get().get_request() {
-            // S008: `uws::Request` is an `opaque_ffi!` ZST handle — safe deref.
-            let req = bun_opaque::opaque_deref(req);
+        if let Some(req) = AnyRequestContext::get_request(&self.request_context) {
             let req_url = Self::request_target_path(req.url());
             if !req_url.is_empty() && req_url[0] == b'/' {
                 if let Some(host) = req

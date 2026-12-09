@@ -1206,6 +1206,14 @@ describe("spawn()", () => {
         expect((await spawned.exited)[0]).toBe(0);
       });
 
+      // macOS gives a socket pair 8 KiB, and libuv raises that to 64 KiB.
+      it.if(isMacOS || isLinux)("take 64 KiB that the child doesn't read", async () => {
+        using spawned = spawnWithExtraPipes(`setInterval(() => {}, 1e9)`, 1);
+        const pipe = spawned.child.stdio[3] as net.Socket;
+        pipe.write(Buffer.alloc(64 * 1024));
+        expect(pipe.writableLength).toBe(0);
+      });
+
       it("deliver a write larger than the pipe buffer", async () => {
         using spawned = spawnWithExtraPipes(
           `const fs = require("fs"), buf = Buffer.alloc(65536);
@@ -2068,6 +2076,35 @@ it.skipIf(!isPosix)("emits 'close' when an unread stdio pipe closed without any 
   expect(stdout).toBe("OUT:hello\nclosed true true\n");
   expect(stderr).toBe("");
   expect(exitCode).toBe(0);
+});
+
+// The pipes outlive the child, so the end of the last one is what emits 'close'.
+it.skipIf(isWindows)("process.exit() from 'close' destroys the VM at a pipe's end of file", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const { spawn } = require("node:child_process");
+        const child = spawn("sh", ["-c", "sleep 0.2 & exit 0"]);
+        child.stdout.on("data", () => {});
+        child.stderr.on("data", () => {});
+        child.on("close", () => {
+          console.log("closed");
+          process.exit(0);
+        });
+      `,
+    ],
+    env: { ...bunEnv, BUN_DESTRUCT_VM_ON_EXIT: "1" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, exitCode, signalCode: proc.signalCode }).toEqual({
+    stdout: "closed\n",
+    exitCode: 0,
+    signalCode: null,
+  });
 });
 
 // child.stdout.pause() must stop the native reader so the kernel pipe fills

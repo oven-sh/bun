@@ -243,12 +243,11 @@ impl<'s, 'r> LoadedCode<'s, 'r> {
         let asked_under_unread_types: Vec<CodeFile<'r>> = sites
             .zip(&self.resolutions)
             .filter(|(site, _)| {
-                may_have_unread_type(hir, site) && !writes_out_options_without_type(hir, site)
+                may_have_unread_type(hir, site)
+                    && !writes_out_options_without_type(hir, site)
+                    && !matches!(site.specifier, ImportSpecifier::Pattern { .. })
             })
-            .filter_map(|(_, &resolution)| match resolution {
-                SiteResolution::Constant(resolution) => file_of(resolution),
-                SiteResolution::Computed(_) => None,
-            })
+            .flat_map(|(_, &resolution)| files_of(resolution))
             .collect();
         for file in asked_under_unread_types {
             for &type_attribute in host.types_asked_where_options_are_unread(file.path) {

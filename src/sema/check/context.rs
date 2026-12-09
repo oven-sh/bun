@@ -805,8 +805,10 @@ impl<'p, 's> Checker<'p, 's> {
         let t = self.contextual_type(file, node, ContextFlags::empty());
         // `isConstContext` also requests the contextual type of the parentheses around `node`. No type is cached for those, so
         // what it depends on is checked again, even if `node` is already being checked further down the stack.
+        // But `checkExpressionWithContextualType` pushes a type for the parentheses.
         if is_parenthesized(self.hir(file), node)
             && self.find_contextual_node(file, node, true).is_some()
+            && self.find_contextual_node(file, node, false).is_none()
         {
             cold_path();
             self.contextual_type_from_parent(file, node, ContextFlags::empty());
@@ -2356,8 +2358,8 @@ impl<'p, 's> Checker<'p, 's> {
                 ExprKind::Ident(name) => {
                     // The values exported by `module.exports = value` and `exports.a = value` have
                     // no contextual type.
-                    if self
-                        .symbol_of_identifier(file, obj, name)
+                    let symbol = self.symbol_of_identifier(file, obj, name);
+                    if symbol
                         .is_some_and(|s| self.files().flags(s).contains(SymFlags::MODULE_EXPORTS))
                     {
                         return None;
@@ -2373,18 +2375,14 @@ impl<'p, 's> Checker<'p, 's> {
                                     | crate::bind::JsDeclarationKind::ExportsProperty(_)
                             )
                     {
-                        // An annotated variable provides the contextual types of its properties.
-                        let symbol = bound.symbol_of_expr(obj);
-                        if symbol.is_some()
-                            && let Some(pat) =
-                                bound.symbol(symbol).decls.iter().find_map(|&d| match d {
-                                    crate::bind::Decl::Var(pat) => Some(pat),
-                                    _ => None,
-                                })
-                            && let PatParent::Var(d) = bound.pat_parent[pat.idx()]
-                            && hir[d].ty.is_some()
+                        // An annotated variable provides the contextual types of its properties. It's
+                        // in another file if a script declares a function with its name (2300).
+                        let declaration = symbol.and_then(|s| self.files().value_declaration(s));
+                        if let Some((of, Decl::Var(pat))) = declaration
+                            && let PatParent::Var(d) = self.bound(of).pat_parent[pat.idx()]
+                            && self.hir(of)[d].ty.is_some()
                         {
-                            let declared = self.type_from_node(file, hir[d].ty);
+                            let declared = self.type_from_node(of, self.hir(of)[d].ty);
                             return match hir.checked_kind(target) {
                                 ExprKind::Dot { name, .. } => {
                                     self.contextual_property(declared, name)
@@ -2668,6 +2666,16 @@ impl<'p, 's> Checker<'p, 's> {
                 return None;
             }
             found.push(sig);
+        }
+        // One of the members can be what the enclosing call inferred from `func` itself. TypeScript knows what `func` returns
+        // once that call is resolved. Here another task may have resolved the call, and then the answer isn't known yet.
+        if found.len() > 1
+            && let Some(own) = found
+                .iter()
+                .position(|&sig| self.is_signature_of_declaration(sig, file, func))
+            && (self.p.fn_return_types.get(&self.task, &(file, func))).is_none()
+        {
+            found.remove(own);
         }
         match found[..] {
             [] => None,

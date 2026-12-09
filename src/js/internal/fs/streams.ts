@@ -10,7 +10,7 @@ type FileHandle = import("node:fs/promises").FileHandle & {
 type FSStream = Omit<import("node:fs").ReadStream & import("node:fs").WriteStream, "path" | "_write" | "_writev"> & {
   fd: number | null;
   // null / undefined only for the internal fast-path WriteStream, which is given a FileSink and no path.
-  path: string | null | undefined;
+  path: string | Uint8Array | null | undefined;
   _write: import("node:fs").WriteStream["_write"] | null;
   _writev: import("node:fs").WriteStream["_writev"] | null;
   _writableState?: { ending: boolean; destroyed: boolean };
@@ -31,7 +31,7 @@ type FSStream = Omit<import("node:fs").ReadStream & import("node:fs").WriteStrea
 };
 type FD = number;
 
-const { validateInteger, validateInt32, validateFunction } = require("internal/validators");
+const { validateInteger, validateInt32, validateFunction, getValidatedFsPath } = require("internal/validators");
 
 const isWindows = process.platform === "win32";
 const windowsHandleToFd = $bindgen("node_fs_binding.bind.ts", "windowsHandleToFd");
@@ -97,15 +97,6 @@ function streamFileHandleClose(this: FileHandle, fd: FD, cb: (err?: any) => void
   $assert(this[kFd] == fd, "fd mismatch");
   this[kUnref]();
   this.close().then(() => cb(), cb);
-}
-
-function getValidatedPath(p: any) {
-  if (typeof p !== "string") {
-    const path = require("internal/url").toPathIfFileURL(p);
-    if (typeof path !== "string") throw $ERR_INVALID_ARG_TYPE("path", "string or URL", p);
-    return path;
-  }
-  return p;
 }
 
 function copyObject(source) {
@@ -180,7 +171,7 @@ function ReadStream(this: FSStream, path, options): void {
   } else if (fd == null) {
     this[kFs] = customFs || fs;
     this.fd = null;
-    this.path = getValidatedPath(path);
+    this.path = getValidatedFsPath(path);
     const { flags, mode } = options;
     this.flags = flags === undefined ? "r" : flags;
     this.mode = mode === undefined ? 0o666 : mode;
@@ -414,7 +405,7 @@ function closeAfterSync(stream, err, cb) {
   stream.fd = null;
 }
 
-function WriteStream(this: FSStream, path: string | null | undefined, options?: any): void {
+function WriteStream(this: FSStream, path: string | Uint8Array | null | undefined, options?: any): void {
   if (!(this instanceof WriteStream)) {
     return new WriteStream(path, options);
   }
@@ -436,7 +427,7 @@ function WriteStream(this: FSStream, path: string | null | undefined, options?: 
     // Internal $fastPath callers (writableFromFileSink) discard .path; do not
     // resolve it - path.resolve("") needs process.cwd(), which throws when
     // the cwd has been deleted (Node still spawns children in that state).
-    this.path = fastPath ? path : getValidatedPath(path);
+    this.path = fastPath ? path : getValidatedFsPath(path);
     const { flags, mode } = options;
     this.flags = flags === undefined ? "w" : flags;
     this.mode = mode === undefined ? 0o666 : mode;
@@ -663,7 +654,7 @@ function underscoreWriteFast(this: FSStream, data: any, encoding: any, cb: any) 
   }
   try {
     if (fileSink === true) {
-      fileSink = this[kWriteStreamFastPath] = Bun.file(this.path!).writer();
+      fileSink = this[kWriteStreamFastPath] = Bun.file(this.path as string).writer();
       // @ts-expect-error
       this.fd = fileSink._getFd();
     }

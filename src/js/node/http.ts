@@ -10,8 +10,8 @@ const { Server, ServerResponse, _connectionListener } = require("node:_http_serv
 const { METHODS, STATUS_CODES, setMaxHTTPHeaderSize, getMaxHTTPHeaderSize } = require("internal/http");
 
 if (process.env.NODE_DEBUG) {
-  const { debuglog, debuglogImpl } = require("internal/util/debuglog");
-  debuglogImpl(debuglog("http").enabled, "HTTP");
+  const { emitWarningIfNeeded, isSetEnabled } = require("internal/util/debuglog");
+  if (isSetEnabled("HTTP")) emitWarningIfNeeded("HTTP");
 }
 
 function createServer(options, callback) {

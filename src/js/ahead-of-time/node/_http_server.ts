@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 c6a7abff17b4b8e44c567e6831e91651b5898cda50af4f38428c6b2874b6baf1.
+// Written against that file with the SHA-256 aee838c964d60bddaa79a0bd6921de847990fb07c1e4ed60faeefca0b19ff083.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -562,12 +562,12 @@ function normalizeServerTls(tls: $Node.HttpServerTLSOptions) {
 
 // uWS parses the connections it accepts. Every other Duplex gets Node's connection listener.
 function connectionListener(this: $Node.HttpServer, socket: $Node.HttpServerSocket) {
-  // A socket that 'connect' or 'upgrade' got is a connection like any other when it's emitted again.
-  if (staysWithNativeParser(socket)) return;
   if (socket[kAcceptedTLS] === this) {
     socket[kAcceptedTLS] = null;
     return;
   }
+  // A socket that 'connect' or 'upgrade' got is a connection like any other when it's emitted again.
+  if (staysWithNativeParser(socket)) return;
   const tlsServer = this[tlsSymbol];
   // Its 'connection' listener wraps the socket in a TLSSocket, which comes back as 'secureConnection'.
   if (!tlsServer) return connectionListenerInternal(this, socket);
@@ -1738,6 +1738,7 @@ Server.prototype[kRealListen] = function (
           // is false; the next response-finish refreshes it in place.
           socket.timeout = 0;
         }
+        socket._parent?._unrefTimer();
       } else {
         // Request bytes are socket activity for the inactivity timeout.
         socket._unrefTimer();
@@ -2124,6 +2125,7 @@ function onNodeHTTPRequest(
       ("unlikely");
       socket.setTimeout(serverTimeout);
     } else socket.timeout = 0;
+    socket._parent?._unrefTimer();
   } else {
     socket._unrefTimer();
   }

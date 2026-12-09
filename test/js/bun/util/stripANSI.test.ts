@@ -22,8 +22,8 @@ describe("Bun.stripANSI", () => {
     const input = "hello world";
     const result = Bun.stripANSI(input);
     expect(result).toBe("hello world");
-    expect(cellsOf(input, result)).toBe(1);
-    expect(cellsOf(input, Buffer.from(input).toString())).toBe(2);
+    const copy = Buffer.from(input).toString();
+    expect(cellsOf(input, result, copy)).toBe(2);
   });
 
   test("returns new string when ANSI sequences are removed", () => {

@@ -238,6 +238,11 @@ impl FileLowering<'_, '_, '_, '_> {
             && self.is_path_from_own_directory(argument)
     }
 
+    fn is_path_of_file_left_on_disk(&self, name: Atom, module: ModuleRef) -> bool {
+        let (sources, name) = (self.inputs.sources, self.queries.atom_bytes(name));
+        matches!(module, ModuleRef::File(file) if sources.is_path_of_file_left_on_disk(name, file))
+    }
+
     fn is_name_for_transpiler_alone(&self, name: Atom) -> bool {
         Alias::bun_prefixed_builtin(self.queries.atom_bytes(name)).is_some()
     }
@@ -2685,8 +2690,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 true => self.file.find_url_of_source(spelled.module),
                 false => None,
             };
-            if url_of_source.is_some() || (!is_url && self.file.has_source_path_of(spelled.module))
-            {
+            let has_path_on_disk = self.file.has_source_path_of(spelled.module)
+                || (self.file).is_path_of_file_left_on_disk(spelled.spelling, spelled.module);
+            if url_of_source.is_some() || (!is_url && has_path_on_disk) {
                 self.continue_in(other);
                 let other_answer = match url_of_source {
                     Some(url) => self.emit_text(&url),
@@ -2919,6 +2925,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             && let ModuleRef::File(file) = module
             && let Some(path) = self.file.inputs.sources.source_path(file)
         {
+            return self.emit_text(&path);
+        }
+        if !is_url && self.file.is_path_of_file_left_on_disk(name, module) {
+            let path = bun_paths::Path::resolve(&[self.file.queries.atom_bytes(name)]);
             return self.emit_text(&path);
         }
         self.emit_path_in_program(name, given, module, is_url)

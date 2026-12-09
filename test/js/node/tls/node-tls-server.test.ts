@@ -7048,3 +7048,24 @@ describe.concurrent.each([
     expect([await written.promise, isSecure]).toEqual(["ECANCELED", false]);
   });
 });
+
+it.concurrent.each([
+  ["tls", tls],
+  ["https", https],
+])("%s: the socket of 'connection' keeps its byte counts after 'close'", async (_, module) => {
+  const server = module.createServer(cert1);
+  const accepted = once(server, "connection");
+  server.on("secureConnection", socket => socket.resume().end("HTTP/1.1 200 OK\r\n\r\n"));
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const client = connect({
+    port: (server.address() as AddressInfo).port,
+    host: "127.0.0.1",
+    rejectUnauthorized: false,
+  });
+  client.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+  const [socket] = await accepted;
+  await Promise.all([once(socket, "close"), once(client.resume(), "close")]);
+  server.close();
+  expect(socket.bytesRead).toBeGreaterThan(0);
+  expect(socket.bytesWritten).toBeGreaterThan(0);
+});

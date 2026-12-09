@@ -1,7 +1,7 @@
 use core::mem::take;
 use core::ops::Range;
 
-use bun_sema::bind::{Binding, ClassOwner, Decl, FnOwner, Parent, PrivateNameId, SymbolId};
+use bun_sema::bind::{ClassOwner, Decl, FnOwner, Parent, PrivateNameId, SymbolId};
 use bun_sema::hir::{
     self, BinOp, ClassId, ExprId, ExprKind, Flags, FnId, MemberId, MemberKey, MemberKind, PatKind,
     PropKey, StmtId, StmtKind, UnOp, VarKind,
@@ -103,10 +103,8 @@ impl FileScan<'_, '_> {
         let is_plain = matches!(node.kind, VarKind::Var | VarKind::Let | VarKind::Const)
             && matches!(self.hir[node.pat].kind, PatKind::Ident(_))
             && !node.flags.contains(Flags::AMBIENT);
-        match self.bound.initialized_binding(node.pat) {
-            Binding::Symbol(symbol) if is_plain && self.is_stable(symbol) => Some(symbol),
-            _ => None,
-        }
+        let symbol = self.bound.static_initialized_symbol(node.pat)?;
+        (is_plain && self.is_stable(symbol)).then_some(symbol)
     }
 
     fn is_in_variable_alone(&self, symbol: SymbolId) -> bool {

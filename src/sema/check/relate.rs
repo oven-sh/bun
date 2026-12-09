@@ -760,8 +760,13 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline]
     pub(super) fn are_different_literals(&self, a: TypeId, b: TypeId) -> bool {
         let (a_data, b_data) = (self.data(a), self.data(b));
-        (are_literals_of_one_kind(a_data, b_data)
-            || Self::are_enum_members_with_other_values(a_data, b_data))
+        if let (&TypeData::EnumLit { value: a, .. }, &TypeData::EnumLit { value: b, .. }) =
+            (a_data, b_data)
+        {
+            // A member that is `NaN` is the same type as itself.
+            return a != b && !Self::is_equal_value(a, b);
+        }
+        are_literals_of_one_kind(a_data, b_data)
             && self.regular_as(a, a_data).0 != self.regular_as(b, b_data).0
     }
 
@@ -2927,6 +2932,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if self.variances_in_progress.contains(&sym) {
             self.measurements_crossed += 1;
+            self.has_other_assumptions = true;
             return true;
         }
         self.p.variances.get(&self.task, &sym).is_some()
@@ -3166,6 +3172,9 @@ impl<'p, 's> Checker<'p, 's> {
         let resolution_start = self.resolution_start;
         if !was_computing {
             self.variances_measured.clear();
+            self.assumed_comparisons.clear();
+            self.decisive_symbols.clear();
+            self.has_other_assumptions = false;
             self.measured_before_crossing = 0;
             self.crossed_before_measuring = self.measurements_crossed;
             self.resolution_start = self.stack.len();
@@ -3419,6 +3428,9 @@ impl<'p, 's> Checker<'p, 's> {
         if self.variances_measured.len() > LARGEST_CYCLE || self.is_half_of_stack_in_use() {
             return false;
         }
+        if self.do_assumed_comparisons_hold() {
+            return true;
+        }
         let mut spare = self.spare_of_probes.take();
         let mut measured = self.variances_measured.clone();
         let mut entry = self.measured_before_crossing;
@@ -3458,6 +3470,65 @@ impl<'p, 's> Checker<'p, 's> {
         }
         self.spare_of_probes = spare;
         is_independent
+    }
+
+    /// True if what has just been measured can't depend on which symbol of the cycle is measured first. That only decides
+    /// which comparisons find variances in progress and are assumed to hold. So it makes no difference if all comparisons by
+    /// variances of the cycle hold, the assumed ones included.
+    fn do_assumed_comparisons_hold(&mut self) -> bool {
+        let cycle = &self.variances_measured[self.measured_before_crossing..];
+        let is_decisive = |sym: Sym| self.decisive_symbols.contains(&sym);
+        let is_uncertain = |variances: &[u8]| {
+            let mut variances = variances.iter();
+            variances.any(|it| it & ALLOWS_STRUCTURAL_FALLBACK != 0)
+        };
+        if self.has_other_assumptions
+            || (cycle.iter()).any(|&(sym, variances)| is_decisive(sym) || is_uncertain(variances))
+        {
+            return false;
+        }
+        let before = (self.variances_measured.len(), self.measurements_crossed);
+        let reliability = self.reliability;
+        self.in_variance_computation = true;
+        let assumed = std::mem::take(&mut self.assumed_comparisons);
+        let hold = (assumed.iter()).all(|&(source, target)| self.is_assignable(source, target));
+        self.in_variance_computation = false;
+        self.reliability = reliability;
+        hold && (self.variances_measured.len(), self.measurements_crossed) == before
+    }
+
+    #[cold]
+    fn note_decisive_symbol(&mut self, sym: Sym) {
+        if !self.decisive_symbols.contains(&sym) {
+            self.decisive_symbols.push(sym);
+        }
+    }
+
+    /// Call where a comparison of two types with the data `sd` and `td` has failed.
+    #[inline]
+    fn note_failed_comparison(&mut self, r: &Relater, sd: &TypeData, td: &TypeData) {
+        if self.in_variance_computation {
+            self.note_failed_in_measurement(r, sd, td);
+        }
+    }
+
+    /// What's being measured is compared as well, and that fails in at least one direction. So it doesn't count.
+    #[cold]
+    fn note_failed_in_measurement(&mut self, r: &Relater, sd: &TypeData, td: &TypeData) {
+        if let (TypeData::Ref { target: s, .. }, TypeData::Ref { target: t, .. }) = (sd, td)
+            && s == t
+            && !(r.source_stack.is_empty() && r.target_stack.is_empty())
+        {
+            self.note_decisive_symbol(*s);
+        }
+    }
+
+    /// Call where `source` is taken to be related to `target`, because the variances that decide it are being measured.
+    fn note_assumed_comparison(&mut self, relation: Relation, source: TypeId, target: TypeId) {
+        match relation {
+            Relation::Assignable => self.assumed_comparisons.push((source, target)),
+            _ => self.has_other_assumptions = true,
+        }
     }
 
     fn note_variances_awaiting_commit(&mut self) {
@@ -3503,6 +3574,9 @@ impl<'p, 's> Checker<'p, 's> {
         targets: &[TypeId],
         holds: bool,
     ) {
+        if !holds && self.in_variance_computation {
+            self.note_decisive_symbol(sym);
+        }
         if let Some(&at) = self.order_dependent.get(&sym) {
             self.order_dependent_uses += 1;
             self.task.hold_back();
@@ -3535,6 +3609,9 @@ impl<'p, 's> Checker<'p, 's> {
     /// Call when `infer_from_type_arguments` has read the variances of the first `count` type parameters of `sym`.
     #[inline]
     pub(super) fn note_inferred_by_variances(&mut self, sym: Sym, count: usize) {
+        if self.in_variance_computation {
+            self.note_decisive_symbol(sym);
+        }
         if let Some(&at) = self.order_dependent.get(&sym) {
             self.order_dependent_uses += 1;
             self.task.hold_back();
@@ -4836,7 +4913,11 @@ impl<'p, 's> Checker<'p, 's> {
                 // The comparison was aborted when it ran.
                 r.hit_cached_overflow = true;
             }
-            return Ternary::of(entry & SUCCEEDED != 0);
+            let succeeded = entry & SUCCEEDED != 0;
+            if !succeeded {
+                self.note_failed_comparison(r, sd, td);
+            }
+            return Ternary::of(succeeded);
         }
         if !REPORT && r.stores_failures_locally && r.failed.contains(&key) {
             return Ternary::FALSE;
@@ -4996,6 +5077,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.stores_relations_per_task = outer_per_task;
             }
         } else {
+            self.note_failed_comparison(r, sd, td);
             // A result that's false under assumptions is false without them, and so is one that an overflow cut
             // off. That doesn't hold if the native stack ran low, which isn't an overflow in typescript-go.
             let is_cut_short = r.overflow && (r.is_for_query || r.relation_count > 0);
@@ -6053,6 +6135,7 @@ impl<'p, 's> Checker<'p, 's> {
             let variances = self.variances_of(alias);
             // The variances are being measured.
             if variances.is_empty() {
+                self.note_assumed_comparison(r.relation, source, target);
                 return Ternary::UNKNOWN;
             }
             let result = self.relate_variances::<REPORT>(
@@ -6657,6 +6740,7 @@ impl<'p, 's> Checker<'p, 's> {
                 // The variance computation is in progress. So only occurrences that aren't inside
                 // instantiations of the type itself count.
                 if variances.is_empty() {
+                    self.note_assumed_comparison(relation, source, target);
                     return Ternary::UNKNOWN;
                 }
                 let (sa, ta) = (self.type_arguments(source), self.type_arguments(target));
@@ -7432,7 +7516,12 @@ impl<'p, 's> Checker<'p, 's> {
             else {
                 continue;
             };
-            if self.is_same_property_symbol((sp, source_mapper), (tp, tm.mapper)) {
+            // `getWidenedProperty` creates a symbol if the widened type is another one. Only a subtype relation tells them apart:
+            // of the members of a union with `{}` that leaves `{}`, to which no object literal is a subtype.
+            let is_widened = (sp.flags ^ tp.flags).contains(PropFlags::WIDEN);
+            if (!is_widened || r.relation.is_lenient())
+                && self.is_same_property_symbol((sp, source_mapper), (tp, tm.mapper))
+            {
                 continue;
             }
             let related = self.property_related_to::<REPORT>(

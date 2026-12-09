@@ -135,3 +135,28 @@ test.concurrent.each([
   expect(stdout).toBe("ERR_SCRIPT_EXECUTION_TIMEOUT true\ndone\n");
   expect(exitCode).toBe(0);
 });
+
+test("createHook() leaves the order of a socket's events as it is", async () => {
+  const source = `
+    const { createHook, executionAsyncId } = require("async_hooks");
+    const { once } = require("events");
+    const net = require("net");
+    async function orderOfEnd(isInRequest) {
+      const order = [];
+      const socket = net.connect(server.address().port, "127.0.0.1").resume();
+      await once(socket, "connect");
+      socket.on("prefinish", () => order.push("prefinish", isInRequest()));
+      socket.end(() => order.push("finish"));
+      setImmediate(() => order.push("immediate"));
+      await once(socket, "close");
+      return order;
+    }
+    const server = net.createServer(socket => socket.resume()).listen(0, "127.0.0.1", async () => {
+      console.log(...(await orderOfEnd(() => false)));
+      const requests = new Set();
+      createHook({ init: (id, type) => type === "SHUTDOWNWRAP" && requests.add(id) }).enable();
+      console.log(...(await orderOfEnd(() => requests.has(executionAsyncId()))));
+      server.close();
+    });`;
+  expect(await bunRun(["-e", source])).toSpawn("prefinish false finish immediate\nprefinish true finish immediate");
+});

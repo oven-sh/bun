@@ -1465,3 +1465,27 @@ process.once('message', (_, bound) => {
   expect(stdout).toBe("served\n");
   expect(exitCode).toBe(0);
 });
+
+test.skipIf(isWindows)("a server on a path closes while a child that got one of its sockets runs", async () => {
+  using dir = tempDir("ipc-handle-path", {
+    "parent.js": `
+const child = require('node:child_process').fork('child.js');
+const net = require('node:net');
+const server = net.createServer(socket => {
+  child.send('socket', socket, () => {
+    server.getConnections((error, count) => {
+      server.close(() => {
+        console.log(error, typeof count, child.connected);
+        child.disconnect();
+      });
+    });
+  });
+});
+server.listen('s.sock', () => net.connect('s.sock').resume());
+`,
+    "child.js": `process.on('message', (message, socket) => socket.end());`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "parent.js"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "null number true\n", stderr: "", exitCode: 0 });
+});

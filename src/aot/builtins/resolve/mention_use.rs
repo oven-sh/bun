@@ -424,9 +424,6 @@ impl Resolver<'_, '_> {
             }
             Some((_, MemberKey::Name(_) | MemberKey::PrivateName(_))) => MentionUse::Holder,
             Some((_, MemberKey::Computed(_))) if self.is_resolved(member) => MentionUse::Holder,
-            Some((_, MemberKey::Computed(key))) if self.names_no_builtin_member(object, key) => {
-                MentionUse::Holder
-            }
             Some((_, MemberKey::Computed(_))) => MentionUse::ReadByComputedKey,
             None => MentionUse::Exposed,
         }

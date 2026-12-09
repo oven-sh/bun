@@ -479,8 +479,8 @@ impl UvLoop {
         // On Windows libuv calls back in the order of the sends.
         if cfg!(windows) {
             self.asyncs.update(|_, walking| {
-                // SAFETY: a listed handle is live.
                 walking.shared_sort_by_cached_key(|&async_| {
+                    // SAFETY: a listed handle is live.
                     age(&unsafe { HandleRef::new(async_) }.body)
                 });
             });

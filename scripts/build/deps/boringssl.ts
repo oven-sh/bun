@@ -25,6 +25,7 @@ import type { Dependency, DirectBuild } from "../source.ts";
 import { LIBC_ALLOCATION_SYMBOLS, depSourceDir } from "../source.ts";
 
 const BORINGSSL_COMMIT = "3b0ec9f1c48faf732ff266a876053a503da3cb2d";
+const BORINGSSL_SHA256 = "93ea7767b03f92a8ce1abab9c7c6b03750652ac8bb2efc6e84924b5a358cf1c5";
 
 export const boringssl: Dependency = {
   name: "boringssl",
@@ -34,6 +35,7 @@ export const boringssl: Dependency = {
     kind: "github-archive",
     repo: "oven-sh/boringssl",
     commit: BORINGSSL_COMMIT,
+    sha256: BORINGSSL_SHA256,
   }),
 
   patches: [

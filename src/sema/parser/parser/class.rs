@@ -56,7 +56,7 @@ fn is_class_member_modifier(token: T) -> bool {
     )
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `parseClassDeclaration`
     pub(crate) fn class_declaration(&mut self, start: Start, base: usize, flags: Flags) -> StmtId {
         // For `default class {}` without `export`, `default` is only recorded in the modifiers.

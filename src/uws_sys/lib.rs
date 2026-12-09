@@ -373,8 +373,7 @@ pub use body_reader_mixin::BodyReaderMixin;
 pub use connecting_socket::ConnectingSocket;
 pub use listen_socket::{ListenSocket, OwnedListenSocket};
 pub use request::{AnyRequest, Request};
-pub use response::c::uws_res;
-pub use response::{AnyResponse, SocketAddress};
+pub use response::{AnyResponse, ResponseCell, SocketAddress, StoredResponse};
 pub use socket_context::BunSocketContextOptions;
 pub use socket_group::{ConnectTarget, InitializedGroup, ListenTarget, SocketGroup};
 pub use socket_owner::{

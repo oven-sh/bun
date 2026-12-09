@@ -1300,6 +1300,21 @@ impl RecordBuilder<'_, '_, '_> {
                 unreachable!("a file is never a Runtime or External module")
             }
         }
+        // The engine refuses code that names a variable of a module to which no request or load leads. This request evaluates nothing.
+        for &named in &fragment.files_named_without_load {
+            let target = input.id_of(file.project, ModuleRef::File(named));
+            if !record.requests.iter().any(|it| it.target == target) {
+                record.requests.push(generated::ModuleRequest {
+                    target,
+                    phase: ImportPhase::Evaluation,
+                    is_dynamic_star_export: false,
+                    kind: ModuleRequestKind::Require,
+                    completes: false,
+                    is_hoisted: false,
+                    star_place: None,
+                });
+            }
+        }
         record
     }
 

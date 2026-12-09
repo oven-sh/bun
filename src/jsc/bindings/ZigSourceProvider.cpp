@@ -213,10 +213,10 @@ extern "C" void Bun__EncoderStringTable__destroy(JSC::EncoderStringTable* table)
     delete table;
 }
 
-extern "C" void Bun__EncoderStringTable__serialize(JSC::EncoderStringTable* table, const uint64_t* hotStringHashes, size_t hotStringHashCount, void* ctx, void (*append)(void* ctx, const uint8_t* bytes, size_t len))
+extern "C" void Bun__EncoderStringTable__serialize(JSC::EncoderStringTable* table, const uint64_t* hotStringHashes, size_t hotStringHashCount, void* ctx, void (*append)(void* ctx, FfiSlice<uint8_t> bytes))
 {
     Vector<uint8_t> bytes = table->serialize(std::span { hotStringHashes, hotStringHashCount });
-    append(ctx, bytes.span().data(), bytes.size());
+    append(ctx, { bytes.span().data(), bytes.size() });
 }
 
 extern "C" void JSC__Heap__setInitialAllocationBudget(JSC::VM* vm, size_t bytes)
@@ -377,12 +377,12 @@ extern "C" void Bun__BytecodeOrder__setLinkedPayload(JSC::VM* vm, const uint8_t*
 
 // BUN_BYTECODE_ORDER_OUT, when the process exits: what every VM of the process recorded (JSC::bytecodeOrderRecording),
 // for bun_bundler::bytecode_order::write to name. `take` is called once; what it is given is gone when it returns.
-extern "C" void Bun__BytecodeOrder__takeRecording(void* ctx, void (*take)(void* ctx, const JSC::RecordedOrderSource* sources, size_t sourceCount, const JSC::RecordedOrderFunction* functions, size_t functionCount, const unsigned* evaluatedSources, size_t evaluatedSourceCount, const unsigned* rejectedSources, size_t rejectedSourceCount, const uint64_t* strings, size_t stringCount))
+extern "C" void Bun__BytecodeOrder__takeRecording(void* ctx, void (*take)(void* ctx, FfiSlice<JSC::RecordedOrderSource> sources, FfiSlice<JSC::RecordedOrderFunction> functions, FfiSlice<unsigned> evaluatedSources, FfiSlice<unsigned> rejectedSources, FfiSlice<uint64_t> strings))
 {
     static_assert(sizeof(JSC::RecordedOrderSource) == 16 && offsetof(JSC::RecordedOrderSource, entryOffset) == 8, "bun_bundler::bytecode_order::RecordedSource");
     static_assert(sizeof(JSC::RecordedOrderFunction) == 12 && offsetof(JSC::RecordedOrderFunction, key) == 4 && offsetof(JSC::OrderFunctionKey, kind) == 4, "bun_bundler::bytecode_order::RecordedFunction");
     auto recording = JSC::bytecodeOrderRecording();
-    take(ctx, recording.sources.span().data(), recording.sources.size(), recording.functions.span().data(), recording.functions.size(), recording.evaluatedSources.span().data(), recording.evaluatedSources.size(), recording.rejectedSources.span().data(), recording.rejectedSources.size(), recording.strings.span().data(), recording.strings.size());
+    take(ctx, { recording.sources.span().data(), recording.sources.size() }, { recording.functions.span().data(), recording.functions.size() }, { recording.evaluatedSources.span().data(), recording.evaluatedSources.size() }, { recording.rejectedSources.span().data(), recording.rejectedSources.size() }, { recording.strings.span().data(), recording.strings.size() });
 }
 
 // BUN_BYTECODE_DIGEST_OUT: JSC::digestOfAllCachedCode for one module of the executable.

@@ -73,7 +73,7 @@ test.concurrent("-t refuses a tool it does not have", async () => {
   expect(exitCode).toBe(1);
 });
 
-test.concurrent.skipIf(!Bun.which("perl")).each([
+test.concurrent.each([
   [["-t", "targets"], "codegen: phony\n"],
   [["-n"], "] gen ErrorCode+*.h\n"],
 ])("%p answers while a build has the directory, and writes nothing", async (question, answer) => {

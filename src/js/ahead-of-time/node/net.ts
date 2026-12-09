@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/net.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 55a422ead4d0aaaffa0cbdc542ce059137043ff8b5389cabf7a1673a5ba4e614.
+// Written against that file with the SHA-256 1694a8cc19f036f3c80121a3e859e787f1ccfdcc870745505479d37498cab575.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:net"
@@ -4558,6 +4558,8 @@ Server.prototype[kRealListen] = function (
   if (addr && typeof addr === "object") {
     const familyLast = String(addr.family).slice(-1);
     this._connectionKey = `${familyLast}:${addr.address}:${port}`;
+  } else if (typeof addr === "string") {
+    this._connectionKey = `-1:${addr}:-1`;
   }
 
   if (contexts) {

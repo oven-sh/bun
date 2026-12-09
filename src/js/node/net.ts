@@ -4093,6 +4093,8 @@ Server.prototype[kRealListen] = function (
   if (addr && typeof addr === "object") {
     const familyLast = String(addr.family).slice(-1);
     this._connectionKey = `${familyLast}:${addr.address}:${port}`;
+  } else if (typeof addr === "string") {
+    this._connectionKey = `-1:${addr}:-1`;
   }
 
   if (contexts) {

@@ -64,6 +64,7 @@ pub(crate) struct Found {
 impl Page {
     /// Takes over `span`, also if it fails. The caller holds the page.
     #[inline]
+    #[expect(unsafe_code)]
     pub(crate) fn create(heap: &'static Heap, class: usize, span: Span) -> Option<&'static Page> {
         let slab = SLABS.get(class);
         let order = bitmap::order_for(class);
@@ -122,6 +123,7 @@ impl Page {
 
     /// Ends a page that the caller holds if no block of it is live. Otherwise returns what `destination` does.
     #[inline]
+    #[expect(unsafe_code)]
     pub(crate) fn release_if_empty(&'static self) -> Option<(List, usize)> {
         let destination = self.destination();
         if destination.is_none() {
@@ -133,6 +135,7 @@ impl Page {
 
     /// # Safety
     /// The caller must hold the page, and none of its blocks may be used again.
+    #[expect(unsafe_code)]
     pub(crate) unsafe fn release(&'static self) {
         assert!(self.list() == List::HELD);
         self.merge_all();
@@ -372,6 +375,7 @@ impl Page {
     ///
     /// # Safety
     /// No other thread may allocate in the page or release it meanwhile.
+    #[expect(unsafe_code)]
     pub(crate) unsafe fn punch_holes(&'static self) {
         let (idle, unit_size) = match self.kind() {
             Kind::Slab(slab) => (slab::idle_units(self, slab), crate::class::UNIT),

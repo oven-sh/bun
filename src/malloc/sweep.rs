@@ -89,6 +89,7 @@ fn has_changed(page: &Page) -> bool {
 }
 
 /// For a page that the caller holds, or that is in a shard of the thread being swept.
+#[expect(unsafe_code)]
 fn punch_holes(page: &'static Page) {
     page.is_swept.set(true);
     if Opt::PurgeHoles.is_on() && Opt::PurgeDelay.get() >= 0 {

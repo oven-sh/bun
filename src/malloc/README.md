@@ -70,8 +70,11 @@ the process registers its handlers, so no other thread may `fork` during that on
 ## `unsafe`
 
 Records live in memory that is never unmapped and never reused for another type (`meta.rs`), and every field that changes is
-an atomic (`cell.rs`). So a record is a plain `&'static`, and a race or a stale reference is not undefined behavior. `lib.rs`
-marks the modules that cannot have `unsafe`. A logic error in them can still hand out a block twice.
+an atomic (`cell.rs`). So a record is a plain `&'static`, and a race or a stale reference is not undefined behavior. A logic
+error in safe code can still hand out a block twice.
+
+The crate denies `unsafe`. `lib.rs` allows it in seven modules and forbids it in all but five others, where each function that
+needs it says so.
 
 What is left is system calls (`os/`), the C interface (`capi.rs`, `global.rs`), touching a block's bytes (`block.rs`), two
 hints to the processor (`cpu.rs`), and the places that give memory away.

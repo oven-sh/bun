@@ -67,6 +67,7 @@ impl Spares {
         span
     }
 
+    #[expect(unsafe_code)]
     pub(crate) fn release_all(&self) {
         self.room.set(0);
         while let Some((span, contents)) = self

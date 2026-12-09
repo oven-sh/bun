@@ -311,6 +311,7 @@ impl Group {
 impl Arena {
     /// # Safety
     /// The range must be mapped for good, be as `traits` says and be used by nothing else.
+    #[expect(unsafe_code)]
     pub(crate) unsafe fn adopt(
         start: usize,
         size: usize,
@@ -347,6 +348,7 @@ impl Arena {
     }
 
     /// The caller has `GROW_LOCK`.
+    #[expect(unsafe_code)]
     fn reserve(size: usize, os_page_size: Option<usize>) -> Option<&'static Arena> {
         static NEXT_ADDRESS: AtomicUsize = AtomicUsize::new(0);
         let size = size.min(ADDRESS_LIMIT).next_multiple_of(GROUP);
@@ -527,6 +529,7 @@ impl Arena {
 
     /// Commits slices that the caller took, and a few after them to save the next calls.
     #[cold]
+    #[expect(unsafe_code)]
     fn commit(&self, index: usize, count: usize) -> bool {
         let ahead = self.free_from(index + count, COMMIT_AHEAD);
         let ahead = ahead * usize::from(self.try_take(index + count, ahead));
@@ -610,6 +613,7 @@ impl Arena {
     }
 
     /// `mask` has dirty slices that the caller took and that hold no block.
+    #[expect(unsafe_code)]
     fn purge_taken(&self, index: usize, mask: u64) {
         let group = &self.groups[index];
         // A few bitmaps free no system page, and their next thread would compete with their last for cache lines.
@@ -818,6 +822,7 @@ fn map(slices: usize, align: usize) -> Option<Claim> {
 }
 
 /// A span that is in no arena and that faults after `accessible` bytes, a multiple of the page size.
+#[expect(unsafe_code)]
 pub(crate) fn map_guarded(accessible: usize) -> Option<Claim> {
     let claim = map(accessible / SLICE + 1, SLICE)?;
     // SAFETY: the mapping was just made.
@@ -834,6 +839,7 @@ pub(crate) fn map_guarded(accessible: usize) -> Option<Claim> {
 }
 
 /// Like `release`, for a span from `map_guarded`. Its address keeps faulting for a while.
+#[expect(unsafe_code)]
 pub(crate) unsafe fn quarantine(span: Span) {
     static SPANS: [AtomicUsize; 256] = [const { AtomicUsize::new(0) }; 256];
     static NEXT: AtomicUsize = AtomicUsize::new(0);
@@ -857,6 +863,7 @@ pub(crate) unsafe fn quarantine(span: Span) {
 /// # Safety
 /// The span must be claimed, and not be used again. It may be part of a claim only if it is in an arena.
 #[inline]
+#[expect(unsafe_code)]
 pub(crate) unsafe fn release(span: Span, contents: Contents) {
     if let Some(arena) = containing(span.start) {
         arena.release(span, contents);
@@ -873,6 +880,7 @@ pub(crate) unsafe fn release(span: Span, contents: Contents) {
 ///
 /// # Safety
 /// The range must be whole system pages whose contents nothing needs.
+#[expect(unsafe_code)]
 pub(crate) unsafe fn discard(start: usize, size: usize) -> bool {
     if containing(start).is_some_and(|arena| arena.is_pinned) {
         return false;
@@ -883,6 +891,7 @@ pub(crate) unsafe fn discard(start: usize, size: usize) -> bool {
 }
 
 #[cfg(all(test, not(miri)))]
+#[expect(unsafe_code)]
 mod tests {
     extern crate std;
 

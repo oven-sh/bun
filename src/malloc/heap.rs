@@ -163,6 +163,7 @@ impl Heap {
     ///
     /// # Safety
     /// No thread may use the heap or one of its blocks meanwhile or afterwards.
+    #[expect(unsafe_code)]
     pub(crate) unsafe fn destroy(&'static self) {
         if self.is_main() {
             return;

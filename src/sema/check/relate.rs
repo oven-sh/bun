@@ -933,17 +933,17 @@ impl<'p, 's> Checker<'p, 's> {
         matches!(self.data(ty), TypeData::Synth(shape) if Self::is_any_function_shape(shape))
     }
 
-    fn is_any_function_shape(shape: &Shape) -> bool {
+    fn is_any_function_shape(shape: &StoredShape) -> bool {
         shape.literal == Literalness::Partial
             && shape.symbol_declared_at.is_none()
             && Self::has_no_members(shape)
     }
 
-    fn has_no_members(shape: &Shape) -> bool {
+    fn has_no_members(shape: &StoredShape) -> bool {
         shape.props.is_empty()
-            && shape.call.is_empty()
-            && shape.construct.is_empty()
-            && shape.index.is_empty()
+            && shape.call().is_empty()
+            && shape.construct().is_empty()
+            && shape.index().is_empty()
     }
 
     /// `is_any_function_shape` for the shape that `listed` was built from.
@@ -963,8 +963,8 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `t.symbol != nil` for a synthesized object type. Not exact for the type of a signature, see
     /// `Shape::has_no_instantiable_symbol`.
-    pub(super) fn shape_has_symbol(shape: &Shape) -> bool {
-        !(shape.has_no_instantiable_symbol
+    pub(super) fn shape_has_symbol(shape: &StoredShape) -> bool {
+        !(shape.has_no_instantiable_symbol()
             || matches!(
                 shape.literal,
                 Literalness::EmptyObject
@@ -9091,7 +9091,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             // The symbol of an instantiation expression type has no flags.
             TypeData::Synth(ref shape)
-                if !Self::shape_has_symbol(shape) || shape.instantiation_expression.is_some() =>
+                if !Self::shape_has_symbol(shape) || shape.instantiation_expression().is_some() =>
             {
                 return false;
             }

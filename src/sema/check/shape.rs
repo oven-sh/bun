@@ -124,8 +124,8 @@ impl<P: std::ops::DerefMut<Target = [u32]>> Names<P> {
     }
 }
 
-/// Two cache lines. The fields a lookup by name reads are in the first.
-#[repr(C, align(64))]
+/// The fields a lookup by name reads are in the first 32 bytes, so they share a cache line.
+#[repr(C, align(32))]
 pub struct Resolved<'s> {
     names: Names<ArenaBox<'s, [u32]>>,
     pub shape: Listed<'s>,
@@ -134,6 +134,8 @@ pub struct Resolved<'s> {
     /// Only meaningful with more than `FEW` properties: true if all their names are distinct.
     has_distinct_names: bool,
 }
+
+const _: () = assert!(size_of::<Resolved<'static>>() == 96);
 
 /// Every field is listed so that adding one is a compile error. The fields other than `shape` are derived from it, so
 /// they aren't visited.
@@ -579,7 +581,7 @@ impl SymbolOfSpread {
     }
 
     /// True if `put_on` would change nothing.
-    pub(super) fn is_on(self, shape: &Shape) -> bool {
+    pub(super) fn is_on(self, shape: &StoredShape) -> bool {
         (!self.is_non_inferrable() || shape.literal == Literalness::Partial)
             && (!self.contains_widening_type() || shape.contains_widening_type)
             && shape.symbol_declared_at == Some(self.declared_at)
@@ -1096,7 +1098,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `shape_memo` for a synthesized type. Its members are the lists of its own `shape`, so nothing is built, and none
     /// of the requests in the meantime that `shape_memo_bound` answers can occur.
-    fn members_of_synthesized_type(&mut self, key: TypeId, shape: &Shape) -> Built<'p> {
+    fn members_of_synthesized_type(&mut self, key: TypeId, shape: &StoredShape) -> Built<'p> {
         if let Some(shape_handle) = self.p.shapes.handle(&self.task, &key) {
             return Built {
                 resolved: self.p.shapes.at(&self.task, shape_handle),
@@ -6394,6 +6396,22 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// The type of `prop`, which was found in a type whose mapper is `outer`.
     pub fn type_of_prop(&mut self, prop: &Prop, outer: MapperId) -> TypeId {
+        self.type_of_prop_as::<true>(prop, outer)
+    }
+
+    /// `type_of_prop` if that's a unit type. No function type is one, so this avoids instantiating them: an array has
+    /// dozens of methods, and a type is never freed.
+    pub(super) fn unit_type_of_prop(&mut self, prop: &Prop, outer: MapperId) -> Option<TypeId> {
+        let ty = self.type_of_prop_as::<false>(prop, outer);
+        self.is_unit(ty).then_some(ty)
+    }
+
+    #[inline(always)]
+    fn type_of_prop_as<const INSTANTIATES_FUNCTIONS: bool>(
+        &mut self,
+        prop: &Prop,
+        outer: MapperId,
+    ) -> TypeId {
         let mut adds_undefined = false;
         let mut own_mapper = prop.mapper;
         // `base` is `links.resolvedType` of the instantiated symbol: the mapper has been applied.
@@ -6455,6 +6473,9 @@ impl<'p, 's> Checker<'p, 's> {
             // `getTypeOfInstantiatedSymbol`: for an inherited member, the mapper of the base type
             // that `resolveObjectTypeMembers` has instantiated.
             let mapper = self.compose_for_member(prop, own_mapper, outer);
+            if !INSTANTIATES_FUNCTIONS && self.skip_instantiation_of_function(base, mapper) {
+                return base;
+            }
             self.type_of_instantiated_symbol(base, mapper)
         } else {
             base

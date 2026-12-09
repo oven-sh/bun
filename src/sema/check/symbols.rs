@@ -2570,7 +2570,7 @@ impl<'p, 's> Checker<'p, 's> {
                     mapper: *mapper,
                 }),
                 TypeData::Synth(shape) => {
-                    let mut shape = shape.clone_in(self.arena);
+                    let mut shape = shape.to_shape(self.arena);
                     (shape.literal, shape.is_regular) = shape.literal.widened();
                     shape.contains_widening_type = false;
                     for prop in &mut shape.props {
@@ -2591,7 +2591,7 @@ impl<'p, 's> Checker<'p, 's> {
                     shape.instantiation_target = shape
                         .instantiation_target
                         .map(|target| self.get_widened_type(target));
-                    self.intern(TypeData::Synth(shape))
+                    self.intern(TypeData::synth_in(shape, self.arena))
                 }
                 _ => ty,
             };
@@ -2635,9 +2635,9 @@ impl<'p, 's> Checker<'p, 's> {
         shape.mapper = self.mapper_of_object_literal_type(ty);
         if let TypeData::Synth(widened) = self.data(ty) {
             (shape.created_from, shape.spread_rank) = (widened.created_from, widened.spread_rank);
-            shape.has_no_instantiable_symbol = widened.has_no_instantiable_symbol;
-            shape.pattern_at = widened.pattern_at;
-            shape.default_of = widened.default_of;
+            shape.has_no_instantiable_symbol = widened.has_no_instantiable_symbol();
+            shape.pattern_at = widened.pattern_at();
+            shape.default_of = widened.default_of();
             (shape.literal, shape.is_regular) = widened.literal.widened();
         }
         shape.is_js_literal = self.has_js_literal_flag(ty);

@@ -2559,7 +2559,7 @@ impl<'p, 's> Checker<'p, 's> {
                             },
                             is_regular: is_spread,
                             default_of: Some(module),
-                            ..(**shape).clone_in(self.arena)
+                            ..shape.to_shape(self.arena)
                         })
                     }
                     _ => m,
@@ -3985,7 +3985,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.intersection(&parts)
             }
             TypeData::Synth(shape) if shape.literal.is_of_expression() && !symbol.is_on(shape) => {
-                let mut shape = (**shape).clone_in(self.arena);
+                let mut shape = shape.to_shape(self.arena);
                 symbol.put_on(&mut shape);
                 self.synth(shape)
             }

@@ -778,7 +778,8 @@ impl<'p, 's> Checker<'p, 's> {
         // them, which reports 7023. When the access is queried first, as here, it closes no
         // circularity and the functions keep their inferred return types.
         // `contextuallyCheckFunctionExpressionOrObjectLiteralMethod` has already called
-        // `getReturnTypeFromBody`, outside any resolution, for a function with a contextual signature.
+        // `getReturnTypeFromBody`, outside any resolution, for a function with a contextual signature. So has
+        // `checkAllCodePathsInNonVoidFunctionReturnOrThrow`, for an access in the callee of a call in a comma expression.
         let hir = self.hir(file);
         let innermost = self.stack[visible..].iter().rposition(|&q| match q {
             Query::Return(f, func) if f == file => {
@@ -792,6 +793,7 @@ impl<'p, 's> Checker<'p, 's> {
                 && self.hir(f)[func].ret.is_none()
                 && self.is_function_expression_or_object_literal_method(f, func)
                 && !self.stack[..depth].contains(&self.stack[i])
+                && self.checking_end_of != Some((f, func))
                 && self.contextual_signature(f, func).is_none()
             {
                 (self.p.circular_returns).insert(&self.task, (f, func), (), Stored::new());

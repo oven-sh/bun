@@ -368,6 +368,9 @@ impl<'s> Checker<'_, 's> {
                         self.type_of_literal_prop(file, getter.unwrap_or(p));
                     }
                 } else if hir[func].ret.is_none() {
+                    if matches!(hir[func].body, FnBody::Block(_)) {
+                        self.check_calls_in_comma_expressions(file, func);
+                    }
                     self.return_type_of_fn(file, func);
                 }
                 self.check_all_code_paths_in_non_void_function_return_or_throw(file, func);

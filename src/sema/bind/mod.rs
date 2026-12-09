@@ -1794,6 +1794,8 @@ pub struct BoundIn<S: Storage> {
     /// the cached type depends on which reference was checked first. `has_loop_types_that_depend_on_order`, the function,
     /// lists the ways that can happen.
     pub has_loop_types_that_depend_on_order: bool,
+    /// A `Flow::Call` is an operand of a comma operator.
+    pub has_calls_in_comma_expressions: bool,
     /// Only [`bind_for_lint_in`] fills in this field and the ones after it. Otherwise they're
     /// empty.
     ///
@@ -2978,6 +2980,7 @@ impl BoundBuilder {
             flow_shared,
             flow_depth,
             has_loop_types_that_depend_on_order,
+            has_calls_in_comma_expressions,
             expr_kinds,
             expr_kind_counts,
             kind_counts,
@@ -3075,6 +3078,7 @@ impl BoundBuilder {
         flow_shared.clear();
         *flow_depth = Default::default();
         *has_loop_types_that_depend_on_order = Default::default();
+        *has_calls_in_comma_expressions = Default::default();
         expr_kinds.clear();
         expr_kind_counts.clear();
         kind_counts.clear();
@@ -3223,6 +3227,7 @@ impl BoundBuilder {
             flow_shared: block.take(&mut self.flow_shared, arena),
             flow_depth: self.flow_depth,
             has_loop_types_that_depend_on_order: self.has_loop_types_that_depend_on_order,
+            has_calls_in_comma_expressions: self.has_calls_in_comma_expressions,
             expr_kinds: block.take(&mut self.expr_kinds, arena),
             expr_kind_counts: block.take(&mut self.expr_kind_counts, arena),
             kind_counts: block.take(&mut self.kind_counts, arena),
@@ -3385,6 +3390,7 @@ impl Bound<'_> {
             flow_shared: Fixed::shared(&self.flow_shared),
             flow_depth: self.flow_depth,
             has_loop_types_that_depend_on_order: self.has_loop_types_that_depend_on_order,
+            has_calls_in_comma_expressions: self.has_calls_in_comma_expressions,
             expr_kinds: Fixed::shared(&self.expr_kinds),
             expr_kind_counts: Fixed::shared(&self.expr_kind_counts),
             kind_counts: Fixed::shared(&self.kind_counts),
@@ -3471,6 +3477,7 @@ impl<'s> Bound<'s> {
                     names_resolved_for_arguments: Default::default(),
                     flow_depth: 0,
                     has_loop_types_that_depend_on_order: false,
+                    has_calls_in_comma_expressions: false,
                     runtime: Default::default(),
                 }
             };

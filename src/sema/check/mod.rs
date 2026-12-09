@@ -1038,6 +1038,7 @@ impl<'s> Program<'s> {
             permanently_early_bound: Default::default(),
             declared_members_in_progress: Vec::new(),
             reporting_nonexistent: Vec::new(),
+            checking_end_of: None,
             resolving_aliases_in_reach: Vec::new(),
             declared_index_infos_in_progress: Vec::new(),
             anonymous_members_in_place: Vec::new(),
@@ -2938,6 +2939,8 @@ pub struct Checker<'p, 's> {
     /// `nonExistentProperties`: property accesses whose 2339 message is being printed, with
     /// `stack.len()` when printing started.
     reporting_nonexistent: Vec<(FileId, ExprId, usize)>,
+    /// The function that `checkAllCodePathsInNonVoidFunctionReturnOrThrow` is checking before its return type is resolved.
+    checking_end_of: Option<(FileId, FnId)>,
     /// How many queries were in progress at each search for a suggestion, which resolves the aliases in reach of a name.
     resolving_aliases_in_reach: Vec<usize>,
     /// The `resolveDeclaredMembers` calls that are inside `getIndexInfosOfSymbol`, with `declaredMembersResolved` set.

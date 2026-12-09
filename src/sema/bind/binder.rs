@@ -3029,6 +3029,12 @@ impl<'f, 's> Binder<'f, 's> {
         }
     }
 
+    fn call_flow_of_comma_operand(&mut self, e: ExprId) {
+        let before = self.flow;
+        self.maybe_call_flow(e);
+        self.b.has_calls_in_comma_expressions |= self.flow != before;
+    }
+
     fn switch(&mut self, id: StmtId, expr: ExprId, cases: Span<CaseId>) {
         let me = Parent::Stmt(id);
         let post = self.branch_label();
@@ -5716,11 +5722,11 @@ impl<'f, 's> Binder<'f, 's> {
             }
             // Each side of a comma may be a call that asserts something or never returns.
             if op == BinOp::Comma {
-                self.maybe_call_flow(left);
+                self.call_flow_of_comma_operand(left);
             }
             self.expr(right, me);
             if op == BinOp::Comma {
-                self.maybe_call_flow(right);
+                self.call_flow_of_comma_operand(right);
             }
             match self.b.parent_of_expr(node) {
                 Parent::Expr(parent) if node != root => node = parent,

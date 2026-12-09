@@ -812,17 +812,16 @@ export function substDrive(dir: string): Disposable & { root: string } {
   throw new Error("no free drive letter for subst");
 }
 
-let rootCanChange: boolean | undefined;
-
-/** Whether `bunInRoot` works here. Most containers do not allow a private user and mount namespace. */
+/**
+ * Whether a private user and mount namespace is allowed here, which `bunInRoot` needs. Most containers do not allow
+ * one. Nothing else is probed: where the script of `bunInRoot` breaks, the tests have to fail and not skip.
+ */
 export function canChangeRoot(): boolean {
-  if (!isLinux || Bun.which("unshare") === null) return false;
-  if (rootCanChange === undefined) {
-    using root = tempDir("can-change-root", {});
-    const cmd = bunInRoot(String(root), "/", ["-e", ""]);
-    rootCanChange = Bun.spawnSync({ cmd, env: bunEnv, stdio: ["ignore", "ignore", "ignore"] }).exitCode === 0;
-  }
-  return rootCanChange;
+  return (
+    isLinux &&
+    Bun.which("unshare") !== null &&
+    Bun.spawnSync({ cmd: ["unshare", "-Urm", "true"], stdio: ["ignore", "ignore", "ignore"] }).exitCode === 0
+  );
 }
 
 // Arguments: the new root, the folder of Bun, the cwd in the new root, the command.

@@ -1130,9 +1130,25 @@ pub(crate) mod strings_impl {
         // vtable load + indirect call) → impl; on the `path.dirname` micro the
         // 2-hop dispatch was ~60% of the SIMD work for 14-byte inputs.
         if slice.len() <= 32 {
-            return slice.iter().all(|&b| b < 0x80);
+            return is_all_ascii_in_words(slice);
         }
         simdutf::validate::ascii(slice)
+    }
+
+    /// For short slices.
+    #[inline]
+    fn is_all_ascii_in_words(slice: &[u8]) -> bool {
+        if let Some(last) = slice.last_chunk() {
+            let (words, _) = slice.as_chunks();
+            let bits = words.iter().fold(u64::from_ne_bytes(*last), |bits, word| {
+                bits | u64::from_ne_bytes(*word)
+            });
+            return bits & 0x8080_8080_8080_8080 == 0;
+        }
+        if let (Some(first), Some(last)) = (slice.first_chunk(), slice.last_chunk()) {
+            return (u32::from_ne_bytes(*first) | u32::from_ne_bytes(*last)) & 0x8080_8080 == 0;
+        }
+        slice.iter().fold(0, |bits, byte| bits | byte) < 0x80
     }
 
     /// Byte index of the first non-ASCII byte, or None if all-ASCII.

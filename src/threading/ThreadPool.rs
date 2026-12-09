@@ -945,11 +945,6 @@ pub(crate) fn note_no_thread(err: &std::io::Error) {
     }
 }
 
-unsafe extern "C" {
-    /// Marks this OS thread as a mimalloc threadpool worker so deferred frees are processed eagerly.
-    pub(crate) safe fn mi_thread_set_in_threadpool();
-}
-
 /// A refused thread is the environment's limit, not a bug: no crash reporter.
 #[cold]
 #[inline(never)]
@@ -962,13 +957,6 @@ fn exit_spawn_failed(err: &std::io::Error) -> ! {
     }
     bun_core::Global::crash()
 }
-
-// NOTE: a `prewarm_mimalloc_numa()` helper was tried here to call
-// `_mi_os_numa_node_count()` once on the spawning thread so workers don't race
-// the `/sys/devices/system/node/node%u` slow path, but mimalloc is built as
-// `-x c++` (see scripts/build/deps/mimalloc.ts `lang: "cxx"`) so that internal
-// symbol is C++-mangled (`_Z22_mi_os_numa_node_countv`) and not reachable via
-// `extern "C"`. Left for a follow-up that adds an `extern "C"` shim.
 
 impl ThreadPool {
     /// Warm the thread pool up to the given number of threads.
@@ -1395,7 +1383,6 @@ impl Thread {
 
     /// Thread entry point which runs a worker for the ThreadPool
     fn run(thread_pool: bun_ptr::BackRef<ThreadPool>, mut first_task: Option<NonNull<Task>>) {
-        mi_thread_set_in_threadpool();
         if thread_pool.get().forbids_blocking {
             bun_core::blocking::forbid_on_this_thread();
         }

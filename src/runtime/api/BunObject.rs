@@ -1056,14 +1056,6 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
                 }
                 match entry.tag {
                     t if t == AnyServerTag::HTTPServer as u8 => reload!(crate::api::HTTPServer),
-                    t if t == AnyServerTag::DebugHTTPServer as u8 => {
-                        reload!(crate::api::DebugHTTPServer)
-                    }
-                    t if t == AnyServerTag::DebugHTTPSServer as u8 => {
-                        return bun_removable_features::removable_body!(TlsSockets, Abort, {
-                            reload!(crate::api::DebugHTTPSServer)
-                        });
-                    }
                     t if t == AnyServerTag::HTTPSServer as u8 => {
                         return bun_removable_features::removable_body!(TlsSockets, Abort, {
                             reload!(crate::api::HTTPSServer)
@@ -1166,30 +1158,16 @@ pub(crate) fn serve(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSVa
         }};
     }
 
-    // Monomorphized over (development, tls), expanded here.
-    let tls = config.tls.is_on();
-    let development = config.is_development();
-    match (development, tls) {
-        (true, true) => bun_removable_features::removable_body!(TlsSockets, Abort, {
-            serve_with!(
-                crate::api::DebugHTTPSServer,
-                js_DebugHTTPSServer,
-                AnyServerTag::DebugHTTPSServer
-            )
-        }),
-        (true, false) => serve_with!(
-            crate::api::DebugHTTPServer,
-            js_DebugHTTPServer,
-            AnyServerTag::DebugHTTPServer
-        ),
-        (false, true) => bun_removable_features::removable_body!(TlsSockets, Abort, {
+    // Monomorphized over tls, expanded here.
+    match config.tls.is_on() {
+        true => bun_removable_features::removable_body!(TlsSockets, Abort, {
             serve_with!(
                 crate::api::HTTPSServer,
                 js_HTTPSServer,
                 AnyServerTag::HTTPSServer
             )
         }),
-        (false, false) => serve_with!(
+        false => serve_with!(
             crate::api::HTTPServer,
             js_HTTPServer,
             AnyServerTag::HTTPServer

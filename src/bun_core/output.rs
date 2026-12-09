@@ -195,7 +195,7 @@ impl Source {
 
     fn init(stream: StreamType, err_stream: StreamType) {
         if crate::env::IS_DEBUG && bun_alloc::USE_MIMALLOC && !SOURCE_SET.get() {
-            bun_alloc::mimalloc::mi_option_set(bun_alloc::mimalloc::Option::show_errors, 1);
+            bun_alloc::mimalloc::Opt::ShowErrors.set(1);
         }
         SOURCE_SET.set(true);
 

@@ -91,6 +91,49 @@ show("built-ins", [Map.name, parseInt.name, Array.prototype.map.name, Promise.pr
 `,
 };
 
+const underKeys = {
+  "app.ts": `const table = {
+  Same: function Same() {},
+  Other: function Written() {},
+  later: async function asynchronous() {},
+  made: function* generator() {},
+  Class: class Class {},
+  "with spaces": class Quoted {},
+  0: function numbered() {},
+};
+const nested = { Inner: class Nested { x = 1; } };
+console.log(JSON.stringify([...Object.values(table), nested.Inner].map(value => value.name)));
+console.log(JSON.stringify(Bun.inspect(new nested.Inner())));
+const heir: object = { __proto__: function Prototype() {} };
+console.log(Object.getPrototypeOf(heir).name === "__proto__");
+`,
+};
+
+const readInside = {
+  "app.ts": `const table = {
+  Unread: function UnreadOfTheTest() {},
+  UnreadClass: class UnreadClassOfTheTest {},
+  Hidden: function HiddenOfTheTest(HiddenOfTheTest: number) {
+    return HiddenOfTheTest;
+  },
+  Read: function ReadOfTheTest(count: number): number {
+    return count > 0 ? ReadOfTheTest(count - 1) : count;
+  },
+  ReadInside: function ReadInsideOfTheTest() {
+    return () => ReadInsideOfTheTest.length;
+  },
+  ReadClass: class ReadClassOfTheTest {
+    next() {
+      return new ReadClassOfTheTest();
+    }
+  },
+};
+const named = Object.entries(table).filter(([key, value]) => value.name === key);
+console.log(JSON.stringify(named.map(([key]) => key)));
+console.log(Object.values(table).filter(value => value.name.includes("OfTheTest")).length);
+`,
+};
+
 const written = [
   "NotFoundOfTheTest",
   "PointOfTheTest",
@@ -165,6 +208,42 @@ describe.concurrent("names that the program reads", () => {
         const restored = [...map.names, ...map.x_facebook_sources.flatMap(([functions]) => functions.names)];
         expect(restored).toEqual(expect.arrayContaining(["NotFoundOfTheTest", "arrowOfTheTest"]));
         expect(restored.filter(name => shown.includes(JSON.stringify(name)))).toEqual([]);
+      }),
+    buildLimit,
+  );
+
+  // Sass, which is compiled Dart, looks classes up by name. It didn't start when it was built with --aot --minify.
+  test.each([
+    ["--minify", ["--minify"]],
+    ["--aot --minify", ["--aot", "--minify"]],
+    ["--aot --minify --sourcemap=external", ["--aot", "--minify", "--sourcemap=external"]],
+  ] as [string, string[]][])(
+    "are the keys that functions and classes are under, built with %s",
+    (_, flags) =>
+      slot(async () => {
+        using dir = tempDir("aot-names-under-keys", underKeys);
+        const { stdout } = await run(String(dir), "app", flags);
+        expect(linesOf(stdout)).toEqual([
+          '["0","Same","Other","later","made","Class","with spaces","Inner"]',
+          '"Inner {\\n  x: 1,\\n}"',
+          "false",
+        ]);
+      }),
+    buildLimit,
+  );
+
+  test.each([
+    ["--minify", ["--minify"], '["Unread","UnreadClass","Hidden"]'],
+    ["--aot --minify", ["--aot", "--minify"], '["Unread","UnreadClass","Hidden"]'],
+    ["--minify-identifiers", ["--minify-identifiers"], "[]"],
+    ["--aot --minify-identifiers", ["--aot", "--minify-identifiers"], "[]"],
+  ] as [string, string[], string][])(
+    "are short and not the keys where the functions and classes read their own names, built with %s",
+    (_, flags, keys) =>
+      slot(async () => {
+        using dir = tempDir("aot-names-read-inside", readInside);
+        const { stdout } = await run(String(dir), "app", flags);
+        expect(linesOf(stdout)).toEqual([keys, "0"]);
       }),
     buildLimit,
   );

@@ -1,17 +1,6 @@
 //! Symbols that the rest of Bun provides, for this crate's `cargo test` binary.
 
 #[unsafe(no_mangle)]
-extern "C" fn mi_on_thread_idle() {}
-
-#[unsafe(no_mangle)]
-extern "C" fn mi_on_thread_idle_start() -> bool {
-    false
-}
-
-#[unsafe(no_mangle)]
-extern "C" fn mi_on_thread_idle_end() {}
-
-#[unsafe(no_mangle)]
 unsafe extern "C" fn highway_index_of_char(haystack: *const u8, len: usize, needle: u8) -> usize {
     // SAFETY: `bun_highway` passes a slice.
     let haystack = unsafe { core::slice::from_raw_parts(haystack, len) };

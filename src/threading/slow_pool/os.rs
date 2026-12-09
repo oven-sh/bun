@@ -5,8 +5,6 @@ use bun_sys::headroom::Headroom;
 use bun_sys::mounts::MountTable;
 use bun_sys::thread_probe::{Activity, Progress, ThreadProbe};
 
-use crate::thread_pool;
-
 pub(super) trait Probe: Send + Sync {
     fn progress(&self) -> Progress;
     fn activity_since(&self, earlier: Progress) -> Activity;
@@ -49,7 +47,6 @@ impl Os for System {
     }
 
     fn begin_thread(&self, name: &ZStr) {
-        thread_pool::mi_thread_set_in_threadpool();
         bun_core::Output::Source::configure_named_thread(name);
     }
 

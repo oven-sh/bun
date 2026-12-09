@@ -46,7 +46,6 @@ macro_rules! not_called_by_tests {
 
 not_called_by_tests! {
     ERR_get_error ERR_error_string_n ERR_load_ERR_strings ERR_load_crypto_strings
-    mi_malloc mi_realloc mi_free mi_usable_size
 }
 
 #[unsafe(no_mangle)]

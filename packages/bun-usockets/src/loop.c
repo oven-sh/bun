@@ -24,7 +24,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
-#include <mimalloc.h>
+#include "bun_malloc.h"
 #ifndef WIN32
 #include <fcntl.h>
 #include <sys/ioctl.h>

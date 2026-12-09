@@ -10,6 +10,7 @@
 //! Floyd–Steinberg error diffusion (`dither: true`).
 
 use bun_alloc::AllocError;
+use bun_sort::SortByNumber;
 
 pub(crate) struct QuantizeResult {
     /// `[colors][4]u8` RGBA palette, of at most the requested `colors`.
@@ -116,7 +117,7 @@ pub(crate) fn quantize(
         let slice = &mut order[b.lo as usize..b.hi as usize];
         // u32 ×4 overflows past ~1.07B pixels (allowed when the user raises
         // `maxPixels`); the other order-index sites already widen first.
-        slice.sort_unstable_by_key(|&p| rgba[p as usize * 4 + ch as usize]);
+        slice.sort_by_number(|&p| rgba[p as usize * 4 + ch as usize]);
         let mid = b.lo + (b.hi - b.lo) / 2;
         boxes[pick] = shrink(rgba, &order, b.lo, mid);
         boxes.push(shrink(rgba, &order, mid, b.hi));

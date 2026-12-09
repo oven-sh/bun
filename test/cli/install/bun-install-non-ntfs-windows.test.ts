@@ -312,6 +312,23 @@ describe.skipIf(!isElevatedWindows)("bun install on a non-NTFS Windows volume", 
           const { stdout } = await run(project, ["patch", "bar"]);
           expect(stdout.replaceAll("\\", "/")).toContain("  packages/a/node_modules/dep");
         })(),
+        (async () => {
+          const postinstall = `${JSON.stringify(bunExe())} -e "require('fs').writeFileSync('made.txt', '')"`;
+          const project = create("marker", {
+            "package.json": { name: "root", dependencies: { dep: "file:./dep.tgz" } },
+            "elsewhere/package.json": { name: "dep", version: "1.0.0", scripts: { postinstall } },
+          });
+          // The package claims to be a copy of a folder that is not its own.
+          const archive = new Bun.Archive({
+            "package/package.json": JSON.stringify({ name: "dep", version: "1.0.0", scripts: { postinstall } }),
+            "package/.bun-copy": join(project, "elsewhere"),
+          });
+          await Bun.write(join(project, "dep.tgz"), Bun.gzipSync(await archive.bytes()));
+          await run(project, ["install"]);
+          await run(project, ["pm", "trust", "dep"]);
+          expect(existsSync(join(project, "node_modules", "dep", "made.txt"))).toBe(true);
+          expect(existsSync(join(project, "elsewhere", "made.txt"))).toBe(false);
+        })(),
         ...["link:.", "file:."].map(async (version, index) => {
           const project = create(`self-${index}`, {
             "package.json": { name: "root", dependencies: { self: version } },

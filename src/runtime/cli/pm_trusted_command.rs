@@ -191,7 +191,9 @@ impl Blocked {
                 let node_modules_path = path.to_vec();
                 let folder = path.push_scoped(alias.slice(buf));
                 // Its scripts run in the original, as in an install.
-                let copied_from = bun_install::package_install::copy_source(&folder);
+                let copied_from = bun_install::package_installer::link_package_source(
+                    lockfile, package_id, &folder,
+                );
                 let scripts_folder: &[u8] = match &copied_from {
                     Some(src) => src,
                     None => &folder,
@@ -206,7 +208,7 @@ impl Blocked {
                         depth: node_modules.depth,
                         scripts_list,
                         in_global_store: false,
-                        copy: copied_from.map(|src| (src, node_modules_path)),
+                        copy: copied_from.map(|src| (src.to_vec(), node_modules_path)),
                         action: Action::Skip,
                     });
                 }

@@ -393,16 +393,16 @@ pub(crate) fn is_copy(folder: &[u8]) -> bool {
         .is_ok_and(|marker| sys::exists_z(&marker))
 }
 
-/// The path that `folder` was copied from instead of linked.
-pub fn copy_source(folder: &[u8]) -> Option<Vec<u8>> {
+/// Whether `folder` is a copy of `src`. The marker is only compared, because a package from a
+/// registry can contain one too.
+pub(crate) fn is_copy_of(folder: &[u8], src: &[u8]) -> bool {
     if !copies_instead_of_linking() {
-        return None;
+        return false;
     }
     let marker = path::Path::from_parts(&[folder, COPY_MARKER]);
     sys::File::openat(Fd::cwd(), &marker, sys::O::RDONLY, 0)
         .and_then(|marker| marker.read_to_end())
-        .ok()
-        .filter(|src| !src.is_empty())
+        .is_ok_and(|copied_from| copied_from == src)
 }
 
 /// Two packages that link to each other contain copies of each other. Without this, each install

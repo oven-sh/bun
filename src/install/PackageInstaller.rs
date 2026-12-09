@@ -510,6 +510,29 @@ fn workspace_folder(lockfile: &Lockfile, package_id: PackageID) -> Path {
     ])
 }
 
+/// The folder that the `link:` package at `installed` was copied from instead of linked. `None` for
+/// every other package.
+pub fn link_package_source(
+    lockfile: &Lockfile,
+    package_id: PackageID,
+    installed: &[u8],
+) -> Option<Path> {
+    let resolution = &lockfile.packages.items_resolution()[package_id as usize];
+    if !package_install::copies_instead_of_linking()
+        || resolution.tag != resolution::Tag::Symlink
+        || !lockfile.is_trusted_folder_package(package_id)
+    {
+        return None;
+    }
+    let target = *resolution.symlink();
+    let target = target.slice(lockfile.buffers.string_bytes.as_slice());
+    if !crate::dependency::is_link_path(target) {
+        return None;
+    }
+    let src = Path::resolve(&[FileSystem::get().top_level_dir(), target]);
+    package_install::is_copy_of(installed, &src).then_some(src)
+}
+
 /// Copies `src` to `node_modules/<alias>` again, after its scripts ran.
 pub fn copy_link_package_again(src: &[u8], node_modules: &[u8], alias: &[u8]) {
     copy_folders_again(&[CopiedFolder {
@@ -2169,10 +2192,7 @@ impl<'a> PackageInstaller<'a> {
                             installer.cache_dir_subpath,
                         ]);
                         self.refreshes_copy = !self.skip_verify_installed_version_number
-                            && dest.is_ok_and(|dest| {
-                                package_install::copy_source(&dest)
-                                    .is_some_and(|old_src| strings::eql_long(&old_src, &src))
-                            });
+                            && dest.is_ok_and(|dest| package_install::is_copy_of(&dest, &src));
                         self.copied_from = Some(src);
                     }
                     let result = installer.install_from_link(

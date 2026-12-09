@@ -107,6 +107,7 @@ pub(super) struct FileRow {
     pub destructured_holders: Vec<(ExprId, (SymbolId, ModuleRef))>,
     pub patterns_of_import_calls: Vec<(PatId, ModuleRef)>,
     pub members_of_import_calls: Vec<ExprId>,
+    pub owners_behind_import_calls: Vec<(FileId, FileId)>,
     pub holders: Vec<Holder>,
     pub holders_by_call: OnceLock<Vec<u32>>,
     pub answer_members: Vec<(ExprId, AnswerMember)>,
@@ -1030,7 +1031,7 @@ impl ModuleGraph {
         })
     }
 
-    fn find_row(&self, file: FileId) -> Option<&FileRow> {
+    pub(super) fn find_row(&self, file: FileId) -> Option<&FileRow> {
         let index = self.row_by_file.get(file.idx()).copied().flatten()?;
         Some(&self.rows[index as usize])
     }

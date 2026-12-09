@@ -142,6 +142,7 @@ pub(crate) fn freeze_sources(
         found_entry_point_count: input.found_entry_points.len(),
         manifest: input.manifest,
         hides_source_paths: input.options.aot.hides_names(),
+        files_left_on_disk: Vec::new(),
         holds_source_paths: Default::default(),
         platform: input.options.aot.platform,
     };

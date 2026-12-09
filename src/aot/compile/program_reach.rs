@@ -18,9 +18,9 @@ use bun_sema::hir::{
     self, ClassId, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, IdList, MemberKey, MemberKind,
     ModifierKind, NodeData, PatId, PatKind, PropKey, StmtId, StmtKind, UnOp, VarDeclId, VarKind,
 };
-use bun_sema::import_sites::ImportSiteKind;
+use bun_sema::import_sites::{ImportSite, ImportSiteKind};
 use bun_sema::module_format::{ThisPositions, evaluates_own_this};
-use bun_sema::program::{CodeAnswer, FileId, Files, Sym};
+use bun_sema::program::{CodeAnswer, FileId, Files, Sym, writes_out_options_without_type};
 use bun_sema::resolve::DeclaredSideEffects;
 use bun_sema::util::{ShardedMap, SharedSort};
 use bun_sort_by_number::{SortByNumber, number_of_pair};
@@ -1085,21 +1085,14 @@ impl<'a, 's> FileScan<'a, 's> {
     }
 
     fn is_called(&self, callee: ExprId) -> bool {
-        let hir = self.hir;
-        let mut node = callee;
-        loop {
-            let Parent::Expr(parent) = self.bound.parent_of_expr(node) else {
-                return false;
-            };
-            match hir[parent].kind {
-                ExprKind::As { .. }
-                | ExprKind::Satisfies { .. }
-                | ExprKind::AsConst(_)
-                | ExprKind::NonNull(_) => node = parent,
-                ExprKind::Call(call) => return hir[call].callee == node,
-                ExprKind::TaggedTemplate(template) => return hir[template].callee == node,
-                _ => return false,
+        let (callee, Parent::Expr(user)) = self.find_parent(callee) else {
+            return false;
+        };
+        match self.hir[user].kind {
+            ExprKind::Call(call) | ExprKind::TaggedTemplate(call) => {
+                self.hir[call].callee == callee
             }
+            _ => false,
         }
     }
 
@@ -1981,6 +1974,7 @@ impl<'a, 's> FileScan<'a, 's> {
                     self.add_file_loaded_by_call(target);
                     self.units.interests[region].push(Interest::Evaluation(target));
                     if let ImportSiteKind::ImportCall(call) = site.kind {
+                        self.add_forms_that_options_may_ask_for(site, region, [target]);
                         // The loader finds it by its path and type.
                         if let ModuleRef::File(file) = target
                             && !self.is_written_out(site.specifier_node)
@@ -2040,6 +2034,8 @@ impl<'a, 's> FileScan<'a, 's> {
                     }
                     let names = match site.kind {
                         ImportSiteKind::ImportCall(call) => {
+                            let targets = candidates.iter().map(|it| it.module);
+                            self.add_forms_that_options_may_ask_for(site, region, targets);
                             self.find_names_read_off(call, Holds::Promise)
                         }
                         _ => None,
@@ -2059,9 +2055,12 @@ impl<'a, 's> FileScan<'a, 's> {
                     }
                     let files = self.input.files;
                     let is_import_call = matches!(site.kind, ImportSiteKind::ImportCall(_));
+                    // With options the name goes to the loader, which finds the file by its path.
+                    let has_options = self.is_import_call_with_options(site);
                     let left_to_loader = candidates.iter().filter_map(|it| match it.module {
                         ModuleRef::File(file)
                             if it.is_left_to_loader
+                                || has_options
                                 || (is_import_call && is_code_form(files, file)) =>
                         {
                             Some(Interest::FileLeftToLoader(file))
@@ -2085,6 +2084,42 @@ impl<'a, 's> FileScan<'a, 's> {
                     | SiteAnswer::Erased,
                 )
                 | None => {}
+            }
+        }
+    }
+
+    fn is_import_call_with_options(&self, site: &ImportSite) -> bool {
+        let call = site.kind.call().map(|call| self.hir[call].kind);
+        matches!(call, Some(ExprKind::ImportCall { args }) if args.len() > 1)
+    }
+
+    /// A type that isn't known until the program runs gives the module that another import has made of the file with that type.
+    fn add_forms_that_options_may_ask_for(
+        &mut self,
+        site: &ImportSite,
+        region: usize,
+        targets: impl IntoIterator<Item = ModuleRef>,
+    ) {
+        if !self.is_import_call_with_options(site)
+            || (self.hir).is_import_attribute_settled(site.attributes, known::r#type)
+            || writes_out_options_without_type(self.hir, site)
+        {
+            return;
+        }
+        let files = self.input.files;
+        let path_of = |file: FileId| files.module(file).path.text;
+        let paths = targets.into_iter().filter_map(|target| match target {
+            ModuleRef::File(file) => Some(path_of(file)),
+            _ => None,
+        });
+        let paths: FxHashSet<&[u8]> = paths.collect();
+        for &form in files.compiled_files() {
+            if is_code_form(files, form) && paths.contains(path_of(form)) {
+                self.add_file_loaded_by_call(ModuleRef::File(form));
+                self.units.interests[region].extend([
+                    Interest::FileLeftToLoader(form),
+                    Interest::EveryExport(ModuleRef::File(form)),
+                ]);
             }
         }
     }

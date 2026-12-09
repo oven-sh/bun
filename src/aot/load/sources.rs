@@ -12,8 +12,9 @@ use bun_options_types::aot_options::{TargetPlatform, spell_for_target};
 use bun_paths::is_absolute;
 use bun_sema::atom::{Atom, known};
 use bun_sema::hir::{CallId, ExprId, ExprKind, File, PropKey, UnOp};
-use bun_sema::program::{CodeView, FileId, Files};
+use bun_sema::program::{CodeAnswer, CodeView, ComputedTargets, FileId, Files};
 use bun_sema::resolve::HostPayload;
+use rustc_hash::FxHashSet;
 
 pub(crate) use self::freeze::{
     FreezeInput, FrozenSources, check_unique_paths_across_projects, count_levels_above_root,
@@ -28,7 +29,7 @@ use crate::load::module_paths::compute_display_path;
 #[cfg(test)]
 use crate::load::project::ProjectId;
 use crate::lower;
-use crate::module_keys::is_name_of_text;
+use crate::module_keys::{is_code, is_name_of_text, loader_by_name};
 use crate::test_runs::FileOfRun;
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
@@ -280,6 +281,8 @@ pub struct Sources {
     manifest: &'static Manifest,
     /// `--obfuscate`: the program sees the paths that its files have in the executable, and no path of the machine that built it.
     hides_source_paths: bool,
+    /// Sorted. With hidden paths: the files outside the root that are neither modules nor embedded.
+    files_left_on_disk: Vec<FileId>,
     holds_source_paths: Arc<AtomicBool>,
     platform: Option<TargetPlatform>,
 }
@@ -380,6 +383,49 @@ impl Sources {
         let path = self.find_source_path(file)?;
         self.holds_source_paths.store(true, Ordering::Relaxed);
         Some(spell_for_target(self.platform, &path).into_owned())
+    }
+
+    pub(crate) fn find_files_left_on_disk(
+        &mut self,
+        files: &Files<'_>,
+        may_be_embedded: &dyn Fn(&[u8]) -> bool,
+    ) {
+        let (true, Some(root)) = (self.hides_source_paths, &self.root_of_executable) else {
+            return;
+        };
+        let path_of = |file: FileId| files.module(file).path.text;
+        // Their `__filename` is their path in the executable. Data is loaded by either path, and `fs` reads it by the one on the disk alone.
+        let mut loaded_as_code = FxHashSet::default();
+        for compiled in (files.compiled_files().iter()).filter_map(|&file| files.compiled(file)) {
+            let sites = (compiled.analysis.import_sites.iter()).zip(compiled.code_answers);
+            for (_, answer) in sites.filter(|(site, _)| site.kind.loads_module()) {
+                let loaded = match answer {
+                    CodeAnswer::File(file) => core::slice::from_ref(file),
+                    CodeAnswer::Computed(ComputedTargets::Modules { files, .. }) => files,
+                    _ => continue,
+                };
+                let code = (loaded.iter()).filter(|&&file| self.kind(file) == SourceKind::Program);
+                loaded_as_code.extend(code.map(|&file| path_of(file)));
+            }
+        }
+        let entries = (0..).map(FileId).zip(self.entries.iter());
+        let left = entries.filter(|&(file, entry)| {
+            let loader = loader_by_name(&entry.diagnostic_path);
+            let has_ending = !bun_paths::extension(&entry.diagnostic_path).is_empty();
+            let is_module = has_ending && (is_code(loader) || loader == Loader::Json);
+            !is_module
+                && !loaded_as_code.contains(path_of(file))
+                && !bun_paths::to_portable(&entry.public_path).starts_with(root)
+                && !may_be_embedded(&entry.diagnostic_path)
+                && !self.entry_points.iter().any(|it| it.file == file)
+        });
+        self.files_left_on_disk = left.map(|(file, _)| file).collect();
+    }
+
+    pub fn is_path_of_file_left_on_disk(&self, name: &[u8], file: FileId) -> bool {
+        self.files_left_on_disk.binary_search(&file).is_ok()
+            && bun_paths::portable::is_absolute(name)
+            && bun_paths::basename(name) == bun_paths::basename(self.diagnostic_path(file))
     }
 
     pub fn note_source_paths_at_run_time(&self) {

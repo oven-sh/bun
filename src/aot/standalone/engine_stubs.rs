@@ -52,7 +52,7 @@ functions_of_no_engine! {
         usize,
         u8,
         *mut c_void,
-        unsafe extern "C" fn(*mut c_void, *const u8, usize, *const u8, usize)
+        extern "C" fn(*mut c_void, Bytes, Bytes)
     ) -> u32;
     fn Bun__AOT__describeDifferenceOfRuntime(*const u8, usize, *mut u8, usize) -> usize;
     fn Bun__AOT__describeRegExpSyntaxError(*const u8, usize, *const u8, usize, *mut u8, usize) -> usize;

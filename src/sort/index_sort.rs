@@ -349,29 +349,6 @@ fn sort_slice_with<T>(
     unsafe { sort_and_move(algorithm, first.cast(), len, size_of::<T>(), &mut compare) };
 }
 
-/// Reorders `items` in place so that `items[i]` becomes the element that was at `order[i]`;
-/// `order` must be a permutation of `0..items.len()`.
-pub fn apply_permutation<T>(items: &mut Vec<T>, order: &[u32]) {
-    debug_assert_eq!(items.len(), order.len());
-    let mut taken: Vec<Option<T>> = items.drain(..).map(Some).collect();
-    items.extend(
-        order
-            .iter()
-            .map(|&i| taken[i as usize].take().expect("order is a permutation")),
-    );
-}
-
-/// Sorts a `Vec` of arbitrary elements through the shared index sort: one driftsort instance
-/// per program instead of one per element type, at the cost of a list of indices and one pass to reorder.
-pub fn sort_vec_by<T>(items: &mut [T], cmp: impl FnMut(&T, &T) -> Ordering) {
-    sort_slice_by(items, cmp);
-}
-
-/// Unstable counterpart of [`sort_vec_by`].
-pub fn sort_vec_unstable_by<T>(items: &mut [T], cmp: impl FnMut(&T, &T) -> Ordering) {
-    sort_slice_unstable_by(items, cmp);
-}
-
 /// Reorders `items` in place so that `items[i]` becomes the element that was at `order[i]`,
 /// without a scratch `Vec`; `order` must be a permutation of `0..items.len()` and is consumed.
 pub fn apply_permutation_in_place<T>(items: &mut [T], order: &mut [u32]) {
@@ -396,7 +373,8 @@ pub fn apply_permutation_in_place<T>(items: &mut [T], order: &mut [u32]) {
     }
 }
 
-/// [`sort_vec_by`] for a slice.
+/// Sorts arbitrary elements through the shared index sort: one driftsort instance
+/// per program instead of one per element type, at the cost of a list of indices and one pass to reorder.
 pub fn sort_slice_by<T>(items: &mut [T], cmp: impl FnMut(&T, &T) -> Ordering) {
     sort_slice_with(Algorithm::Stable, items, cmp);
 }

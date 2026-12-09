@@ -162,7 +162,7 @@ impl Plan {
 
     fn sort_rows(&mut self) {
         let mut removals = core::mem::take(&mut self.removals);
-        index_sort::sort_vec_unstable_by(&mut removals, |a, b| {
+        index_sort::sort_slice_unstable_by(&mut removals, |a, b| {
             (&a.alias, self.location(a), &a.version).cmp(&(&b.alias, self.location(b), &b.version))
         });
         self.removals = removals;
@@ -235,7 +235,7 @@ fn split_store_key(key: &[u8]) -> (Box<[u8]>, Option<Box<[u8]>>) {
 }
 
 pub(crate) fn sort_names(names: &mut [Box<[u8]>]) {
-    index_sort::sort_vec_unstable_by(names, |a, b| a.cmp(b));
+    index_sort::sort_slice_unstable_by(names, |a, b| a.cmp(b));
 }
 
 fn contains(sorted: &[Box<[u8]>], name: &[u8]) -> bool {
@@ -445,7 +445,7 @@ impl<'a> LayoutEvidence<'a> {
             })
             .map(|(dep, _)| dep.name.slice(buf))
             .collect();
-        index_sort::sort_vec_unstable_by(&mut extracted_aliases, |a, b| a.cmp(b));
+        index_sort::sort_slice_unstable_by(&mut extracted_aliases, |a, b| a.cmp(b));
         extracted_aliases.dedup();
         LayoutEvidence {
             extracted_aliases,
@@ -938,7 +938,7 @@ impl<'a> HoistedTree<'a> {
                     resolutions[dep_id as usize],
                 )
             }));
-            index_sort::sort_vec_unstable_by(&mut scratch, |a, b| a.cmp(b));
+            index_sort::sort_slice_unstable_by(&mut scratch, |a, b| a.cmp(b));
             let start = expected.len();
             for &item in &scratch {
                 if expected.len() == start || expected[expected.len() - 1].0 != item.0 {
@@ -1208,7 +1208,7 @@ fn plan_hoisted(
         .filter(|t| t.dependencies.len > 0 && !t.is_unlinked_member(trees, rows, deps))
         .map(|t| (t.parent, t.folder_name(deps, buf)))
         .collect();
-    index_sort::sort_vec_unstable_by(&mut nested_trees, |a, b| a.cmp(b));
+    index_sort::sort_slice_unstable_by(&mut nested_trees, |a, b| a.cmp(b));
 
     let tree_importer: Vec<PackageID> = match selection {
         Some(_) => tree_importers(lockfile),
@@ -2028,7 +2028,7 @@ fn tree_paths<'a>(hoisted: &'a HoistedTree<'_>) -> Vec<(&'a [u8], tree::Id)> {
         .filter(|&i| !hoisted.path(i).is_empty())
         .map(|i| (hoisted.path(i), i as tree::Id))
         .collect();
-    index_sort::sort_vec_unstable_by(&mut paths, |a, b| a.0.cmp(b.0));
+    index_sort::sort_slice_unstable_by(&mut paths, |a, b| a.0.cmp(b.0));
     paths
 }
 
@@ -2995,7 +2995,7 @@ fn hand_over_names(plan: &Plan, lost_bins: &[usize], layout: Layout, manager: &P
     let pkg_res = lockfile.packages.items_resolution();
     let lost_a_bin = |path: &[u8]| (lost_bins.iter()).any(|&idx| &*plan.folders[idx].path == path);
     let link_bins = |path: &[u8], mut placed: Vec<(LinkOrder<'_>, PackageID)>| {
-        index_sort::sort_vec_unstable_by(&mut placed, |a, b| a.cmp(b));
+        index_sort::sort_slice_unstable_by(&mut placed, |a, b| a.cmp(b));
         let placed: Vec<(&[u8], PackageID)> = (placed.iter())
             .map(|(order, pkg_id)| (order.dependency_name, *pkg_id))
             .collect();

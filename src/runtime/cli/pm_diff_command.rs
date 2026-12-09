@@ -826,7 +826,7 @@ fn with_published_versions(
             edits.push((at, end, published));
         }
     });
-    bun_collections::index_sort::sort_vec_unstable_by(&mut edits, |a, b| a.0.cmp(&b.0));
+    bun_collections::index_sort::sort_slice_unstable_by(&mut edits, |a, b| a.0.cmp(&b.0));
     let mut out: Vec<u8> = Vec::with_capacity(manifest.len());
     let mut copied = 0usize;
     for (at, end, published) in &edits {

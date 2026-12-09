@@ -2062,7 +2062,7 @@ function onNodeHTTPRequest(
   exchange.awaitsClose = true;
   res[fakeSocketSymbol] = socket;
   res[kCloseCallback] = onClose;
-  const streamsEmitAsEmittersDo = StreamPrototype.emit === eventEmitterEmit;
+  const streamsEmitAsEmittersDo = plainStream.emit === eventEmitterEmit;
   if (!(IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(res, "emit") && streamsEmitAsEmittersDo)) {
     ("unlikely");
     // Read once: an accessor may give another function at the next read.
@@ -5381,7 +5381,7 @@ const finishHeardExchange = function emitResponseFinished(
 function emitsUnseen(res: $Node.ServerResponse): boolean {
   return (
     ((IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(res, "emit")) || res.emit === responseEmit) &&
-    StreamPrototype.emit === eventEmitterEmit
+    plainStream.emit === eventEmitterEmit
   );
 }
 
@@ -5537,7 +5537,7 @@ function connectionRemovesListenersUnseen(socket: $Node.HttpServerSocket): boole
   return (
     ((IS_COMPILED_AHEAD_OF_TIME && $findsDeclaredMember(socket, "removeListener")) ||
       socket.removeListener === duplexRemoveListener) &&
-    StreamPrototype.removeListener === eventEmitterRemoveListener
+    plainStream.removeListener === eventEmitterRemoveListener
   );
 }
 
@@ -5735,7 +5735,7 @@ ServerResponse.prototype.end = function (
     // What a listener of 'prefinish' queues runs behind the tick that marks the response ended. Without one nobody sees the event.
     if (
       !(guardsAnswer
-        ? StreamPrototype.emit === eventEmitterEmit
+        ? plainStream.emit === eventEmitterEmit
         : callsPendingCallbacksUnseen(this) && emitsUnseen(this)) ||
       (!isUnheard(this, exchange) && (this._events === undefined || this._events.prefinish !== undefined))
     ) {

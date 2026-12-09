@@ -600,7 +600,19 @@ function trySortManyNumbers<T>(array: T[], kind: number, count: number, directio
   if (kind !== $arrayStorageInt32 && kind !== $arrayStorageContiguous) return false;
   if (!$hasContiguousIndex(array, 0)) return false;
   const first: unknown = $getContiguousIndex<unknown>(array, 0);
-  if (typeof first !== "number" || !isWritableBehindFirstStore<T>(array, kind, count, first)) return false;
+  if (typeof first !== "number") return false;
+  const isStored: boolean = $tryPutIndex(array, 0, first);
+  if (!isStored) {
+    // The conversions of what isn't a number run before a frozen array throws.
+    if (kind === $arrayStorageContiguous) {
+      for (let index = 1; index < count; index = (index + 1) | 0) {
+        if (!$hasContiguousIndex(array, index)) return false;
+        const value: unknown = $getContiguousIndex<unknown>(array, index);
+        if (typeof value !== "number") return false;
+      }
+    }
+    if (!isWritableBehindFirstStore<T>(array, kind, count, first)) return false;
+  }
   return $sortNumbers(array, direction);
 }
 

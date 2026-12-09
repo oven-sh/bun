@@ -885,24 +885,6 @@ function normalizeExecArgs(command, options, callback) {
   };
 }
 
-const hasPermissionModel: boolean = !IS_COMPILED_AHEAD_OF_TIME && $bindgen("permission.bind.ts", "isEnabled")();
-
-function isPermissionFlag(token: string) {
-  return /^--permission(?:-audit)?(?:=|$)/.test(token);
-}
-
-function copyPermissionModelFlagsToEnv(env, key: string, args: string[]) {
-  if (args.includes("--permission") || args.includes("--permission-audit")) return;
-  if (env[key] && env[key].split(/\s+/).some(isPermissionFlag)) return;
-
-  const flagsToCopy = [...require("internal/process/permission").availableFlags(), "--permission"];
-  for (const arg of process.execArgv) {
-    for (const flag of flagsToCopy) {
-      if (arg.startsWith(flag)) env[key] = env[key] ? env[key] + " " + arg : arg;
-    }
-  }
-}
-
 let emittedDEP0190Already = false;
 function normalizeSpawnArguments(file, args, options?) {
   validateString(file, "file");
@@ -1028,11 +1010,6 @@ function normalizeSpawnArguments(file, args, options?) {
 
   let env = options.env || process.env;
   const bunEnv = {};
-
-  if (!IS_COMPILED_AHEAD_OF_TIME && hasPermissionModel) {
-    env = options.env || { ...env };
-    copyPermissionModelFlagsToEnv(env, "NODE_OPTIONS", args);
-  }
 
   // process.env.NODE_V8_COVERAGE always propagates, making it possible to
   // collect coverage for programs that spawn with white-listed environment.

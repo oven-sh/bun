@@ -721,3 +721,21 @@ test.each([
   const { stdout, exitCode } = await run(String(dir), ["--permission", `--allow-fs-read=${grant}`, "-e", script]);
   expect({ stdout, exitCode }).toEqual({ stdout: "true", exitCode: 0 });
 });
+
+test("the grants of a child name the directories of its parent, whatever its cwd", async () => {
+  using dir = tempDir("permission-child-cwd", {
+    "beside.txt": "",
+    "a b/app.js": `
+      const { spawnSync } = require("node:child_process");
+      const source = 'for (const path of process.argv.slice(1)) console.log(process.permission.has("fs.read", path))';
+      const { stdout } = spawnSync(process.execPath, ["-e", source, __filename, require("node:path").resolve("..", "beside.txt")], { cwd: "..", encoding: "utf8" });
+      process.stdout.write(stdout);`,
+  });
+  const { stdout, exitCode } = await run(join(String(dir), "a b"), [
+    "--permission",
+    "--allow-child-process",
+    "--allow-fs-read=.",
+    "app.js",
+  ]);
+  expect({ stdout, exitCode }).toEqual({ stdout: "true\nfalse", exitCode: 0 });
+});

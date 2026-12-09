@@ -918,13 +918,9 @@ impl RuntimeUses {
         }
         exposed.sort_numbers();
         exposed.dedup();
-        RuntimeUses::of_exposed(&exposed, platform)
-    }
-
-    pub fn of_exposed(exposed: &[BuiltinId], platform: Platforms) -> RuntimeUses {
         let mentions = Mentions {
-            mentioned: exposed,
-            exposed,
+            mentioned: &exposed,
+            exposed: &exposed,
             ..Mentions::default()
         };
         RuntimeUses::of_mentions(&mentions, platform)

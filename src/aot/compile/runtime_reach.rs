@@ -1407,10 +1407,6 @@ impl<'a, 's> Walk<'a, 's> {
         match self.input.application {
             Application::Bound { files, graph } => {
                 self.reach_what_application_asks(files, graph, in_parallel);
-                if !self.reads_imports_by_name {
-                    let process = [BuiltinId::Process];
-                    self.reach_uses(&RuntimeUses::of_exposed(&process, self.input.platform));
-                }
             }
             Application::Asks(uses) => self.reach_uses(uses),
         }

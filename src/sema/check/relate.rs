@@ -999,7 +999,8 @@ impl<'p, 's> Checker<'p, 's> {
                 if is_large && let Some(&is_empty) = self.unions_with_empty_member.get(&ty) {
                     return is_empty;
                 }
-                let is_empty = parts.iter().any(|&p| self.is_empty_object_type(p));
+                let is_empty = !self.has_only_unrelated_classes(ty)
+                    && parts.iter().any(|&p| self.is_empty_object_type(p));
                 if is_large && self.unresolved_members.is_empty() {
                     self.unions_with_empty_member.insert(ty, is_empty);
                 }

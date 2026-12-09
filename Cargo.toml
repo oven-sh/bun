@@ -386,6 +386,8 @@ libc = "0.2"
 rustix = { version = "0.38", default-features = false, features = ["std", "fs", "event", "process", "net"] }
 bitflags = "2"
 thiserror = "2"
+# `rustc-hash`, except that hashing bytes is a call.
+rustc-hash = { package = "bun_hash", path = "src/hash" }
 smallvec = "1"
 itoa = "1"
 encoding_rs = "0.8.35"

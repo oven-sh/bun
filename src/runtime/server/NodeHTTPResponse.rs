@@ -384,8 +384,6 @@ fn any_server_from_packed(packed: u64) -> AnyServer {
     let tag = match repr.data() {
         1024 => AnyServerTag::HTTPServer,
         1023 => AnyServerTag::HTTPSServer,
-        1022 => AnyServerTag::DebugHTTPServer,
-        1021 => AnyServerTag::DebugHTTPSServer,
         _ => unreachable!("Invalid pointer tag"),
     };
     AnyServer {

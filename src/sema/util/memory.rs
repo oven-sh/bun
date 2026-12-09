@@ -298,7 +298,9 @@ impl<T, L: Length, A: Allocator + Clone, const FIRST: u32> Stable<T, L, A, FIRST
     #[inline]
     pub fn get(&self, index: u32) -> &T {
         if L::IS_CHECKED {
-            assert!(index < self.len.get());
+            if index >= self.len.get() {
+                out_of_bounds();
+            }
         } else {
             debug_assert!(index < self.len.get());
         }
@@ -471,9 +473,10 @@ impl<T, L: Length, A: Allocator + Clone> Segmented<'_, T, L, A> {
     #[inline]
     fn slot(&self, index: u32) -> *mut MaybeUninit<T> {
         let segment = self.segment((index >> SEGMENT_BITS) as usize);
-        (segment.expect("the index is out of range"))
-            .load(Ordering::Relaxed)
-            .wrapping_add(index as usize % SEGMENT)
+        let Some(segment) = segment else {
+            out_of_bounds();
+        };
+        (segment.load(Ordering::Relaxed)).wrapping_add(index as usize % SEGMENT)
     }
 
     /// Allocates the segment for element `index`. If several threads race here, the first to
@@ -545,7 +548,9 @@ impl<T, L: Length, A: Allocator + Clone> Segmented<'_, T, L, A> {
     #[inline]
     pub(crate) fn get(&self, index: u32) -> &T {
         if L::IS_CHECKED {
-            assert!(index < self.len.get());
+            if index >= self.len.get() {
+                out_of_bounds();
+            }
         } else {
             debug_assert!(index < self.len.get());
         }
@@ -749,7 +754,9 @@ impl<'a, T, A: Allocator + Clone> Segmented<'a, T, Cell<u32>, A> {
     pub(crate) fn get_layered(&self, number: u32) -> &T {
         let which = (number >> 30) as usize;
         // Before `layer_over`, `limits[0]` is 0, so this rejects every number without `OWN`.
-        assert!(number < self.limits[which].get());
+        if number >= self.limits[which].get() {
+            out_of_bounds();
+        }
         let segment =
             (self.directories[which].get()).wrapping_add((number >> SEGMENT_BITS) as usize);
         // SAFETY: the directory that the number selects has an entry for every number below the
@@ -760,6 +767,13 @@ impl<'a, T, A: Allocator + Clone> Segmented<'a, T, Cell<u32>, A> {
             (*start.wrapping_add(number as usize % SEGMENT)).assume_init_ref()
         }
     }
+}
+
+/// Trees, types and lists are indexed in thousands of places, and the panic of a slice takes 20 bytes in each.
+#[cold]
+#[inline(never)]
+pub(crate) fn out_of_bounds() -> ! {
+    panic!("index out of bounds in the type checker")
 }
 
 // ───────────────────────────── cells ─────────────────────────────
@@ -855,6 +869,9 @@ impl<C: Zeroed, A: Allocator + Clone> Granules<C, A> {
         assert!(number < 1 << (32 - GRANULE_BITS), "too many granules");
         self.cells
             .slot_or_install((number - 1) << GRANULE_BITS, C::zeroed_slice_in);
+        // A cell is read before it's written. See `touch_pages`.
+        self.cell(number, 0).touch();
+        self.cell(number, GRANULE_MASK).touch();
         match entry.compare_exchange(0, number, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => number,
             Err(named) => named,

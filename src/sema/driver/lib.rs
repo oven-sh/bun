@@ -552,19 +552,24 @@ impl Drop for PlaceOfThread {
 fn run_with_stack_of_last_round(host: &dyn Host, work: &(dyn Fn() + Sync)) {
     let place = PlaceOfThread::take();
     let sizes = last_round_stack_sizes(memory_for_last_rounds(), place.0);
-    let started = sizes.iter().any(|&size| {
-        std::thread::scope(|scope| {
-            let thread = std::thread::Builder::new().stack_size(size);
-            let started = thread.spawn_scoped(scope, || {
-                bun_core::Output::Source::configure_named_thread(bun_core::zstr!("Bun Check Last"));
-                host.run_regions_inline(&mut || work());
-            });
-            started.is_ok()
-        })
-    });
-    if !started {
+    if !sizes
+        .iter()
+        .any(|&size| run_on_new_thread(host, size, work))
+    {
         host.parallel(1, &|_| work());
     }
+}
+
+/// Returns false if there can be no thread with a stack of that `size`.
+fn run_on_new_thread(host: &dyn Host, size: usize, work: &(dyn Fn() + Sync)) -> bool {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(size);
+        let started = thread.spawn_scoped(scope, || {
+            bun_core::Output::Source::configure_named_thread(bun_core::zstr!("Bun Check Last"));
+            host.run_regions_inline(&mut || work());
+        });
+        started.is_ok()
+    })
 }
 
 /// A pool thread that waited until other pool threads have started its tasks could wait forever, because they may all be waiting like it.
@@ -1299,32 +1304,36 @@ const RUNS_PER_THREAD: usize = 4;
 /// `RUNS_PER_THREAD` where the files are lowered. A task ends with its run where the next run lies behind it.
 const RUNS_PER_THREAD_OF_A_BUILD: usize = 2;
 
-/// A thread calls this after each file it has checked. `files_left` is the number of files no thread has finished.
+/// From this many root files on, a plain check holds as few trees as it can. A smaller program would only get slower.
+const MIN_ROOTS_TO_SPARE_TREES: usize = 2000;
+
+/// A task parses the leaves among this much source in one go. One by one, the parser and the checker evict each other
+/// from the processor's caches.
+const BYTES_PARSED_TOGETHER: usize = 1 << 20;
+
+/// A thread calls this after each file it has checked. No thread has finished `files_left` of the `files`.
 ///
 /// What a thread frees after a file lies between blocks that stay until the end of the check, so the pages stay
-/// resident, and no other thread can use them. On 157 MB of TypeScript that's 22 MB for each thread. Memory use is
-/// highest when the last files are checked, so the thread gives that memory back each time the number of files left
-/// has fallen by an eighth: under a hundred times in a check of 30,000 files, and most often near the end. At each
-/// halving it left 250 MB more at the peak of a program of 45,000 modules on 16 threads, and took the same time. More
-/// often than this gains nothing and takes longer.
-fn give_back_free_memory(files_left: usize) {
+/// resident, and no other thread can use them. On 157 MB of TypeScript that's 22 MB for each thread. Giving it back
+/// takes a system call for each gap, and each call interrupts every running thread to flush its TLB.
+fn give_back_free_memory(files_left: usize, files: usize) {
     thread_local! {
-        /// `files_left` when the thread last gave memory back, or at its first file.
+        /// `files_left` after the thread's previous file.
         static LEFT_BEFORE: Cell<usize> = const { Cell::new(0) };
     }
-    let before = LEFT_BEFORE.get();
-    let is_due = has_fallen_by_an_eighth(before, files_left);
-    // With more files left than before, this is the thread's first file of another check.
-    if is_due || files_left > before {
-        LEFT_BEFORE.set(files_left);
-    }
-    if is_due {
+    if is_time_to_give_back(LEFT_BEFORE.replace(files_left), files_left, files) {
         bun_sema::session::give_back_free_memory();
     }
 }
 
-fn has_fallen_by_an_eighth(before: usize, files_left: usize) -> bool {
-    files_left < before && files_left <= before - before / 8
+/// After each quarter of the files, and after each eighth of the last quarter, when memory use is highest.
+fn is_time_to_give_back(before: usize, files_left: usize, files: usize) -> bool {
+    let stage = |left: usize| match left * 32 / files {
+        part @ ..8 => part,
+        part => part / 8 * 8,
+    };
+    // Otherwise `before` is from another check.
+    before < files && stage(files_left) < stage(before)
 }
 
 /// How many files a task checks. See `PlanOptions::task_size`.
@@ -1350,6 +1359,7 @@ pub struct PlanOptions {
     /// on it, and tests use this and `discards_first_visits` to verify that.
     pub task_size: TaskSize,
     /// The first visit of every file is discarded like one that ends with an invalid commit, so the file is rechecked.
+    /// Trees are parsed late and trimmed too, however small the program or the file.
     pub discards_first_visits: bool,
     /// `Request::after_file` is only called for the files that are checked, not at the end for the declaration files
     /// and JSON files that aren't. The project's own declaration files, which aren't in the default library or in
@@ -3520,6 +3530,8 @@ impl Graph<'_> {
             };
             references.map(name).collect()
         };
+        let is_only_checked =
+            !self.request.build && !self.request.plan_options.rejects_broken_configurations;
         let load = |config: &[u8]| -> Option<config::Project> {
             let over = |_: bool| {
                 let mut options = self.overrides.clone();
@@ -3531,7 +3543,14 @@ impl Graph<'_> {
                 return None;
             }
             // The parse result is freed immediately, because there can be tens of thousands.
-            config::load_overriding(self.host, &Session::new(), config, &over).ok()
+            let mut project =
+                config::load_overriding(self.host, &Session::new(), config, &over).ok()?;
+            project.options.is_only_checked = is_only_checked;
+            if is_only_checked {
+                // "can only be used when one of 'noEmit', [...] is set"
+                project.errors.retain(|error| error.code != 5096);
+            }
+            Some(project)
         };
         // Loads on all threads, by name: what the root references, then what those reference, and so on.
         let mut ahead: FxHashMap<Vec<u8>, Option<config::Project>> = FxHashMap::default();
@@ -3877,6 +3896,16 @@ impl Host for WithOutputs<'_> {
         options: bun_sema::resolve::ParseOptions,
     ) -> bun_sema::hir::File<'s> {
         self.disk.parse(arena, path, text, atoms, options)
+    }
+    fn parse_head<'s>(
+        &self,
+        arena: &'s Arena,
+        path: &[u8],
+        text: &[u8],
+        atoms: &bun_sema::atom::Interner<'s>,
+        options: bun_sema::resolve::ParseOptions,
+    ) -> Option<bun_sema::hir::File<'s>> {
+        self.disk.parse_head(arena, path, text, atoms, options)
     }
     fn parse_top_level<'s>(
         &self,
@@ -5215,6 +5244,14 @@ fn check_named_files(
     let raw_options = std::mem::take(&mut project.raw_compiler_options);
     let is_true = |name: &[u8]| raw_options.contains(&(name.to_vec(), Json::Bool(true)));
     project.options.keeps_comments = request.after_file.is_some();
+    let spares_trees = request.after_file.is_none()
+        && (included >= MIN_ROOTS_TO_SPARE_TREES || request.plan_options.discards_first_visits);
+    // After a syntax error, declaration emit and `explainFiles` still read the leaves, so none may be checked by then.
+    project.options.parses_leaves_when_checked = spares_trees
+        && !request.plan_options.only_globals
+        && !project.options.no_check
+        && !project.options.emits_declarations
+        && !is_true(b"explainFiles");
     // Declared before everything that's allocated in it, so it's dropped last.
     let dropped = Dropped {
         session: Session::new(),
@@ -5425,6 +5462,14 @@ fn check_named_files(
         checking,
         file_work: None,
         files_left_to_loader: &[],
+        reparser: spares_trees.then_some(bun_sema::program::Reparser {
+            host,
+            with_more_stack: |host, work| {
+                if !run_on_new_thread(host, LAST_ROUND_STACK_SIZES[1], work) {
+                    run_on_new_thread(host, WORKER_STACK_SIZE as usize, work);
+                }
+            },
+        }),
     });
     root.release();
     report
@@ -5450,6 +5495,8 @@ struct LoadedFiles<'a, 's> {
     checking: Instant,
     file_work: Option<&'a compile::FileWork<'a, 's>>,
     files_left_to_loader: &'a [FileId],
+    /// `Some`: a file's function bodies are freed once it's checked.
+    reparser: Option<bun_sema::program::Reparser<'s>>,
 }
 
 fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
@@ -5472,6 +5519,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         checking,
         file_work,
         files_left_to_loader,
+        reparser,
     } = loaded;
     let session = program.session;
     let first_round = file_work.map_or(0, |work| work.first_round);
@@ -5493,7 +5541,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             }
         }
     }
-    drop(checker);
+    checker.end();
     let is_any_type_checked = !type_checked.is_empty();
     let (to_check, only_emitted) = match is_any_type_checked {
         true => (type_checked, only_emitted),
@@ -5517,10 +5565,13 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     let deepest_stack = AtomicUsize::new(0);
     let has_run_out_of_stack = AtomicBool::new(false);
     let queries = AtomicUsize::new(0);
-    // `Files::parse_and_bind` retains the text of every file except those of the default library.
+    // The reason why a file is included can point into any leaf.
+    let frees_texts = file_work.is_none() && program.files.files_with_include_problems().is_empty();
+    // `Files::parse_and_bind` retains the text of every file except those of the default library. A leaf without
+    // diagnostics gives its text up (`Files::free_text`).
     let text_of = |file: FileId| {
         let module = &program.files.modules[file.idx()];
-        if module.is_lib {
+        if module.is_lib || module.is_leaf && program.files.hir(file).text.is_empty() {
             host.read(module.file_name()).unwrap_or_default()
         } else {
             std::borrow::Cow::Borrowed(&program.files.hir(file).text[..])
@@ -5675,6 +5726,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         }
         deepest_stack.fetch_max(checker.deepest_stack(), Ordering::Relaxed);
         queries.fetch_add(checker.work as usize, Ordering::Relaxed);
+        checker.end();
         Outcome {
             checked,
             incomplete,
@@ -5844,7 +5896,12 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         let same_component = component.map_or(&[][..], |it| it.files);
         // Every file before `next` is final, and both lists are in program order.
         let rank = |file: FileId| program.files.rank_of_file(file);
-        if let Some(component) = component
+        // Except for JavaScript that a build doesn't check for errors: to compute the types of a large library twice is expensive.
+        let is_unchecked_js = |file: FileId| {
+            program.files.module(file).facts.is_js && !program.files.is_check_js(file)
+        };
+        if (file_work.is_none() || !is_unchecked_js(to_check[index]))
+            && let Some(component) = component
             && component.files.first() != Some(&component.first_importer)
         {
             let first = rank(component.first_importer);
@@ -5864,6 +5921,35 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             .take_while(|&it| it < index)
             .all(|before| is_checked[before])
     };
+    let awaits_parse: Vec<Guarded<bool>> = (to_check.iter())
+        .map(|&file| Guarded::new(program.files.awaits_parse(file)))
+        .collect();
+    let parse_leaf = |index: usize| {
+        let mut awaits_parse = awaits_parse[index].lock();
+        if *awaits_parse {
+            // SAFETY: only the task that checks a leaf reads it, and that takes the lock first.
+            unsafe { program.files.parse_leaf(host, to_check[index]) };
+        }
+        std::mem::take(&mut *awaits_parse)
+    };
+    let bytes_of_all: usize = (0..to_check.len()).map(bytes_of).sum();
+    let batch = BYTES_PARSED_TOGETHER.min(bytes_of_all / MIN_TASKS);
+    let parse_leaves_from = |first: usize| {
+        if !parse_leaf(first) {
+            return;
+        }
+        let mut bytes = bytes_of(first);
+        for index in first + 1..to_check.len() {
+            bytes += bytes_of(index);
+            if bytes > batch {
+                break;
+            }
+            parse_leaf(index);
+        }
+    };
+    // The leaves in which a task has found syntax errors, which end the check. Their trees aren't freed.
+    let late_syntax_errors: Guarded<Vec<FileId>> = Guarded::new(Vec::new());
+    let has_stopped = &AtomicBool::new(false);
     // A task that starts with a rechecked file gets its own round number, starting here, so task numbers stay unique.
     const FIRST_RECHECK_ROUND: usize = 2;
     // Every thread takes files from one queue until it's empty. `files`: in program order. `is_last_round`: one thread
@@ -6169,10 +6255,15 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             let reading = bun_sema::program::ReadingTask::begin();
             checker.begin_task(first_round + round as u32, first as u32);
             checker.see_commits(is_last_round);
-            let mut trees_to_free = Vec::new();
+            if file_work.is_none() && request.after_file.is_none() {
+                checker.keep_bodies_private();
+            }
+            let (mut trees_to_free, mut texts_to_free) = (Vec::new(), Vec::new());
+            let mut trees_to_trim = Vec::new();
             let (mut spent, mut index) = (0, first);
             let upcoming = loop {
                 let file = to_check[index];
+                parse_leaves_from(index);
                 {
                     let visit = &mut visits.lock()[index];
                     visit.commits_compared = program.last_commit();
@@ -6247,7 +6338,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         deepest_stack.fetch_max(checker.deepest_stack(), Ordering::Relaxed);
                         queries.fetch_add(checker.work as usize, Ordering::Relaxed);
                         checker.end_task_after_commits();
-                        drop(checker);
+                        checker.end();
                         drop(reading);
                         bun_sema::session::give_back_free_memory();
                     };
@@ -6411,11 +6502,19 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         program.files.note_commit(file);
                     }
                 }
-                give_back_free_memory(to_check.len().saturating_sub(done));
-                if program.files.modules[file.idx()].is_leaf
+                give_back_free_memory(to_check.len().saturating_sub(done), to_check.len());
+                if request.stops_like_tsc && checked.has_syntax_errors() && expected == wanted {
+                    late_syntax_errors.lock().push(file);
+                    has_stopped.store(true, Ordering::Relaxed);
+                } else if program.files.modules[file.idx()].is_leaf
                     && file_work.is_none_or(|work| (work.frees_tree)(file))
                 {
                     trees_to_free.push(file);
+                    if frees_texts && checked.has_no_diagnostics() {
+                        texts_to_free.push(file);
+                    }
+                } else if let Some(reparser) = reparser {
+                    trees_to_trim.push((file, reparser));
                 }
                 accept(Outcome {
                     checked: vec![(file, checked)],
@@ -6438,6 +6537,17 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             // The checker borrows the files' HIR, so it must be gone before their trees are freed.
             spares.lock().push((thread, checker.into_spare()));
             free_trees(trees_to_free);
+            for file in texts_to_free {
+                if !program.files.is_tree_kept(file) && !program.has_buffered_diagnostics(file) {
+                    // SAFETY: as for its trees.
+                    unsafe { program.files.free_text(file) };
+                }
+            }
+            for (file, reparser) in trees_to_trim {
+                let is_any_size = request.plan_options.discards_first_visits;
+                // SAFETY: during a round only tasks read trees. Only a build repins, or frees the trees of such a file.
+                unsafe { program.files.trim_bodies(file, reparser, is_any_size) };
+            }
             let is_longest = logs_round && since_round_began() - task_began > longest_task.lock().0;
             let trees_gone = if is_longest { count_trees_gone() } else { 0 };
             drop(reading);
@@ -6526,6 +6636,9 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             let (mut first, mut is_active) = (None, false);
             move || {
                 let mut next = || {
+                    if has_stopped.load(Ordering::Relaxed) {
+                        return None;
+                    }
                     if let Some(file) = take_file_to_recheck(false) {
                         return Some(file);
                     }
@@ -6697,7 +6810,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             checker.enter_cycles_again(&cycles);
             checker.commit_after_file(true);
             checker.end_task_after_commits();
-            drop(checker);
+            checker.end();
             drop(reading);
         });
         if bun_core::env_var::BUN_JSC_logAOTPhaseTimes.get() == Some(true) {
@@ -6721,7 +6834,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         }
         run_tasks(0, &all, expected, false);
         let mut again = std::mem::take(&mut *lost.lock());
-        if !again.is_empty() {
+        if !again.is_empty() && !has_stopped.load(Ordering::Relaxed) {
             again.shared_sort_unstable();
             run_tasks(1, &again, expected, true);
         }
@@ -6782,28 +6895,58 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     };
     // The per-file lists that `show` built, in addition to `report.diagnostics`.
     let mut per_file_lists: Vec<Vec<Diagnostic>> = Vec::new();
+    let reached_files = || {
+        let is_reached = |&i: &usize| is_reached.as_ref().is_none_or(|reached| reached[i]);
+        let reached = (0..program.files.modules.len()).filter(is_reached);
+        reached.map(|i| FileId(i as u32)).collect::<Vec<_>>()
+    };
+    let may_have_syntax_errors = |&file: &FileId| {
+        let hir = program.files.hir(file);
+        // A file that's nested too deeply is only reported when it's visited.
+        hir.has_parse_diagnostics
+            || hir.has_parse_or_grammar_diagnostics()
+            || hir.may_have_javascript_diagnostics()
+            || hir.ran_out_of_stack
+    };
+    let syntax_errors_of = |suspects: &[FileId]| {
+        // A checker per file would cost more than checking the files.
+        let chunks = suspects.chunks(suspects.len().div_ceil(MIN_TASKS).max(1));
+        let chunks: Vec<&[FileId]> = chunks.collect();
+        host.parallel(chunks.len(), &|i| {
+            accept(check_chunk(chunks[i], Requested::Syntactic));
+        });
+        finish_files();
+        std::mem::take(&mut *found.lock())
+    };
+    let mut late_leaves = reached_files();
+    late_leaves.retain(|&file| program.files.awaits_parse(file));
+    // Returns those that aren't checked and `may_have_syntax_errors`. No file is checked afterwards.
+    let parse_remaining_leaves = || {
+        let mut leaves = late_leaves.clone();
+        leaves.retain(|file| (index_of_file.get(file)).is_none_or(|&it| !final_files.lock().0[it]));
+        host.parallel(leaves.len(), &|at| {
+            // SAFETY: no checker is alive, and each thread reads no leaf but its own.
+            unsafe {
+                if program.files.awaits_parse(leaves[at]) {
+                    program.files.parse_leaf(host, leaves[at]);
+                }
+                if !may_have_syntax_errors(&leaves[at]) {
+                    program.files.free_tree(leaves[at]);
+                }
+            }
+        });
+        leaves.retain(may_have_syntax_errors);
+        leaves
+    };
     'stages: {
         if stops {
-            let suspects: Vec<FileId> = (0..program.files.modules.len())
-                .filter(|&i| {
-                    let hir = program.files.hir(FileId(i as u32));
-                    // A file that's nested too deeply is only reported when it's visited.
-                    (hir.has_parse_diagnostics
-                        || hir.has_parse_or_grammar_diagnostics()
-                        || hir.may_have_javascript_diagnostics()
-                        || hir.ran_out_of_stack)
-                        && is_reached.as_ref().is_none_or(|reached| reached[i])
-                })
-                .map(|i| FileId(i as u32))
-                .collect();
-            // A checker per file would cost more than checking the files.
-            let chunks = suspects.chunks(suspects.len().div_ceil(MIN_TASKS).max(1));
-            let chunks: Vec<&[FileId]> = chunks.collect();
-            host.parallel(chunks.len(), &|i| {
-                accept(check_chunk(chunks[i], Requested::Syntactic));
-            });
-            finish_files();
-            let syntactic = std::mem::take(&mut *found.lock());
+            let mut suspects = reached_files();
+            suspects.retain(may_have_syntax_errors);
+            let mut syntactic = syntax_errors_of(&suspects);
+            let errors = report.diagnostics.len() + about_options.len() + global_errors().len();
+            if !syntactic.is_empty() || lists_files_only || errors > always_reported {
+                syntactic.extend(syntax_errors_of(&parse_remaining_leaves()));
+            }
             if !syntactic.is_empty() {
                 // `GetProgramDiagnostics` isn't called. An incremental program requests them when `Emit` writes its
                 // build info (`ensureHasErrorsForState`).
@@ -6843,6 +6986,19 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 report.diagnostics.extend(global_errors());
             }
         }
+        if stops && options.parses_leaves_when_checked {
+            let mut suspects = parse_remaining_leaves();
+            suspects.append(&mut late_syntax_errors.lock());
+            let syntactic = syntax_errors_of(&suspects);
+            // The report is the same as if they had been found before the check.
+            if !syntactic.is_empty() {
+                report.diagnostics.truncate(always_reported);
+                per_file_lists = syntactic;
+                incomplete.lock().retain(|it| it.is_nested_too_deeply);
+                report.files_not_checked = std::mem::take(&mut report.files_checked);
+                break 'stages;
+            }
+        }
         let left = program.take_declarations_left();
         if !left.is_empty() {
             let chunks: Vec<&[FileId]> = left.chunks(left.len().div_ceil(MIN_TASKS)).collect();
@@ -6857,6 +7013,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 let files = with_include_problems.iter();
                 let checked = files.map(|&it| (it, checker.check_included_files(it)));
                 unfinished.lock().extend(checked);
+                checker.end();
             });
             finish_files();
             per_file_lists.append(&mut found.lock());
@@ -6894,6 +7051,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 let mut checker = boxed_checker(None);
                 checker.begin_stack_budget();
                 after_file(&mut checker, file);
+                checker.end();
             }
         }
     }

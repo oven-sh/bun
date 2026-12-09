@@ -1198,6 +1198,7 @@ impl<'s> Checker<'_, 's> {
                 self.instantiations_up_to_a_limit.clear();
                 self.mapped_constraints_up_to_a_limit.clear();
                 self.members_up_to_a_limit.clear();
+                self.property_types_up_to_a_limit.clear();
                 let hits = self.instantiation_limit_hits;
                 self.instantiate(ty, mapper);
                 self.instantiations_spent_on_refused += u64::from(self.instantiation_count);
@@ -1224,6 +1225,7 @@ impl<'s> Checker<'_, 's> {
         self.instantiations_up_to_a_limit.clear();
         self.mapped_constraints_up_to_a_limit.clear();
         self.members_up_to_a_limit.clear();
+        self.property_types_up_to_a_limit.clear();
         match has_computed {
             true => RefusedInstantiations::Computed,
             false => RefusedInstantiations::StillRefused,
@@ -1500,9 +1502,11 @@ impl<'s> Checker<'_, 's> {
 }
 
 impl<'p, 's> Checker<'p, 's> {
-    /// Drops the checker after `end_task_after_commits`. Returns what `Program::checker_reusing` can reuse.
-    pub fn into_spare(self: Box<Self>) -> Box<Spare<'s>> {
-        let mut spare = Box::new(Spare {
+    /// Drops the checker, except for what another one can reuse. It's a lot of code, and whatever drops one where it goes out of
+    /// scope has a copy.
+    #[inline(never)]
+    fn take_apart(self: Box<Self>) -> Box<Spare<'s>> {
+        Box::new(Spare {
             task: self.task,
             task_facts: self.task_facts,
             simplified: self.simplified,
@@ -1513,7 +1517,17 @@ impl<'p, 's> Checker<'p, 's> {
             apparent_types_of_intersections: self.apparent_types_of_intersections,
             aot_answers: self.aot_answers,
             spare_of_probes: self.spare_of_probes,
-        });
+        })
+    }
+
+    /// Drops the checker.
+    pub fn end(self: Box<Self>) {
+        drop(self.take_apart());
+    }
+
+    /// Drops the checker after `end_task_after_commits`. Returns what `Program::checker_reusing` can reuse.
+    pub fn into_spare(self: Box<Self>) -> Box<Spare<'s>> {
+        let mut spare = self.take_apart();
         spare.task_facts.clear();
         spare.simplified.iter_mut().for_each(|map| map.clear());
         spare.reduced_unions.clear();

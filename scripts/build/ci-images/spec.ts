@@ -363,10 +363,19 @@ export const pins = {
   // Packer runs the Windows bakes from a Linux machine of the hosted queue.
   packer: {
     version: "1.15.0",
-    azurePlugin: "2.5.0",
+    // The release's SHA256SUMS on releases.hashicorp.com.
     sha256: {
       x64: "2fd1149c5c6c7604ced64d7b56638af05f6b7ed3f6835182bc913ddaba1f16b8",
       aarch64: "1687f43bd120601f62e54b970b1cc06f83e95897357dc5c679b57ec9d2fb40a7",
+    },
+  },
+  packerAzurePlugin: {
+    source: "github.com/hashicorp/azure",
+    version: "2.5.0",
+    // The release's SHA256SUMS on releases.hashicorp.com.
+    sha256: {
+      x64: "0817b59e20eab4acac1a18b4d1186923abfd6f927ce842b0b754145a8a5dcc42",
+      aarch64: "326637b4472e35f1d34110da17402daeff83dbcac7f3ce4adb13a1595cf0e0d3",
     },
   },
   /**
@@ -3190,15 +3199,14 @@ function heredoc(text: string): string {
 }
 
 function renderPackerTemplate(image: WindowsImage): string {
-  const pin = pins.packer;
   return `# Generated from scripts/build/ci-images/spec.ts. Do not edit.
 
 packer {
-  required_version = "= ${pin.version}"
+  required_version = "= ${pins.packer.version}"
   required_plugins {
     azure = {
-      source  = "github.com/hashicorp/azure"
-      version = "= ${pin.azurePlugin}"
+      source  = "${pins.packerAzurePlugin.source}"
+      version = "= ${pins.packerAzurePlugin.version}"
     }
   }
 }

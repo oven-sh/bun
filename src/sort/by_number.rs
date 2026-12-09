@@ -446,6 +446,9 @@ pub const fn number_of_signed(value: i64) -> u64 {
 mod tests {
     use super::*;
 
+    const MEDIUM: u32 = if cfg!(miri) { 30 } else { 100 };
+    const LONG: u32 = if cfg!(miri) { 40 } else { 1000 };
+
     fn scrambled(length: u32) -> Vec<u32> {
         (0..length)
             .map(|index| index.wrapping_mul(2_654_435_761) % 97)
@@ -456,8 +459,7 @@ mod tests {
         make: impl Fn(u32, u32) -> T,
         number: impl Fn(&T) -> u32,
     ) {
-        let longest = if cfg!(miri) { 200 } else { 1000 };
-        for length in [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 64, longest] {
+        for length in [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, MEDIUM, LONG] {
             let list: Vec<T> = scrambled(length)
                 .into_iter()
                 .zip(0..)
@@ -509,7 +511,7 @@ mod tests {
 
     #[test]
     fn elements_with_the_same_number_are_compared() {
-        for length in [0, 1, 2, 8, 9, 40, 1000] {
+        for length in [0, 1, 2, 8, 9, MEDIUM, LONG] {
             let mut list: Vec<(u32, String)> = scrambled(length)
                 .into_iter()
                 .zip(0..)
@@ -565,15 +567,15 @@ mod tests {
         id_key! {
             Id, |it| it.0.get() - 1, |number| Id(core::num::NonZeroU32::new(number + 1).unwrap());
         }
-        let mut ids: Vec<Id> = (1..100u32)
+        let mut ids: Vec<Id> = (1..=MEDIUM)
             .map(|it| Id(core::num::NonZeroU32::new(it * 37 % 101).unwrap()))
             .collect();
         is_ordered_as_number(&ids);
-        for len in [0, 1, 2, 30, 99] {
+        for len in [0, 1, 2, 30, MEDIUM] {
             let pairs = ids
                 .iter()
                 .rev()
-                .take(len)
+                .take(len as usize)
                 .map(|&id| (id.0.get() % 7 == 0, id));
             let mut pairs: Vec<(bool, Id)> = pairs.collect();
             let mut triples: Vec<(u8, u16, Id)> = pairs.iter().map(|it| (2, 3, it.1)).collect();
@@ -598,12 +600,12 @@ mod tests {
 
     #[test]
     fn a_number_that_panics_leaves_the_list_as_it_was() {
-        let mut texts: Vec<String> = scrambled(100)
+        let mut texts: Vec<String> = scrambled(MEDIUM)
             .into_iter()
             .map(|number| number.to_string())
             .collect();
         let before = texts.clone();
-        let mut left = 50;
+        let mut left = MEDIUM / 2;
         let outcome = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             texts.sort_by_u32(|text| {
                 left -= 1;

@@ -1,9 +1,12 @@
+import { setSocketOptions } from "bun:internal-for-testing";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isMacOS, tempDir } from "harness";
+import { bunEnv, bunExe, isAndroid, isASAN, isLinux, isMacOS, tempDir, tls as tlsCert } from "harness";
+import { subscribe, unsubscribe } from "node:diagnostics_channel";
 import { once } from "node:events";
 import net from "node:net";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import tls from "node:tls";
 
 // Aborting a fetch whose request body stream is still uploading must also
 // settle the response side. The failure callback used to return right after
@@ -645,7 +648,7 @@ test.concurrent("abort reaches an in-flight fetch whose signal nothing else refe
 // the server drains what was buffered and sees end-of-stream. Linux and
 // Windows deliver the RST in window, and a FIN would put every aborted upload
 // into TIME_WAIT (ephemeral-port exhaustion under abort churn), so they keep
-// the RST and this test is macOS-only.
+// the RST mid-body and this test is macOS-only.
 test.skipIf(!isMacOS)("server socket sees 'end' when a fetch upload is aborted mid-body", async () => {
   const events: string[][] = [];
   const sockets: net.Socket[] = [];
@@ -706,4 +709,239 @@ test.skipIf(!isMacOS)("server socket sees 'end' when a fetch upload is aborted m
     for (const s of sockets) s.destroy();
     server.close();
   }
+});
+
+// A proxy that has the whole request may have stopped reading. Envoy then polls for EPOLLRDHUP
+// alone: it cancels the upstream request on a FIN, and learns of an RST at its next write.
+describe.skipIf(!isLinux && !isAndroid)("how the peer sees an aborted fetch close", () => {
+  const body = Buffer.alloc(2 * 1024 * 1024, "x");
+
+  /** `closedWith` is "end" or the error code, as the first connection sees it. */
+  async function listen(server: net.Server, event = "connection") {
+    const sockets = new Set<net.Socket>();
+    const closedWith = Promise.withResolvers<string>();
+    server.on("error", closedWith.reject).on(event, (socket: net.Socket) => {
+      sockets.add(socket);
+      socket.on("end", () => closedWith.resolve("end"));
+      socket.on("error", (error: NodeJS.ErrnoException) => closedWith.resolve(error.code!));
+      socket.on("close", () => closedWith.resolve("closed from this side"));
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    return {
+      port: (server.address() as net.AddressInfo).port,
+      closedWith: closedWith.promise,
+      [Symbol.dispose]() {
+        for (const socket of sockets) socket.destroy();
+        server.close();
+      },
+    };
+  }
+
+  /** Reads one request and writes `reply` after its last byte. */
+  async function origin({ reply = "", secure = false } = {}) {
+    const request = Promise.withResolvers<void>();
+    const onSocket = (socket: net.Socket) => {
+      let head = "";
+      let left = NaN;
+      let tail = "";
+      socket.on("close", () => request.reject(new Error("closed before the request was complete")));
+      socket.on("data", (data: Buffer) => {
+        if (Number.isNaN(left)) {
+          head += data.toString("latin1");
+          const end = head.indexOf("\r\n\r\n");
+          if (end === -1) return;
+          data = Buffer.from(head.slice(end + 4), "latin1");
+          head = head.slice(0, end).toLowerCase();
+          left = head.includes("transfer-encoding: chunked")
+            ? Infinity
+            : Number(/content-length: (\d+)/.exec(head)?.[1] ?? 0);
+        }
+        left -= data.length;
+        tail = (tail + data.subarray(-7).toString("latin1")).slice(-7);
+        if (left !== 0 && tail !== "\r\n0\r\n\r\n") return;
+        if (reply) socket.write(reply);
+        request.resolve();
+      });
+    };
+    const server = secure
+      ? await listen(tls.createServer(tlsCert, onSocket), "secureConnection")
+      : await listen(net.createServer(onSocket));
+    return { ...server, request: request.promise, url: `${secure ? "https" : "http"}://127.0.0.1:${server.port}/` };
+  }
+
+  /** Shows the close at the TCP level, below TLS. */
+  function relay(port: number, { connect = false } = {}) {
+    return listen(
+      net.createServer(client => {
+        const upstream = net.connect(port, "127.0.0.1").on("error", () => client.destroy());
+        client.on("close", () => upstream.destroy());
+        if (!connect) return void client.pipe(upstream).pipe(client);
+        client.once("data", () => {
+          client.write("HTTP/1.1 200 Connection established\r\n\r\n");
+          client.pipe(upstream).pipe(client);
+        });
+      }),
+    );
+  }
+
+  /** Aborts once `ready` has resolved, and returns when the request is over. */
+  async function abortAfter(ready: Promise<unknown>, url: string, init: BunFetchRequestInit) {
+    const controller = new AbortController();
+    const response = fetch(url, { method: "POST", ...init, signal: controller.signal });
+    await Promise.race([ready, response]);
+    controller.abort();
+    await expect(response).rejects.toHaveProperty("name", "AbortError");
+  }
+
+  describe("FIN once all of the request has left", () => {
+    test.concurrent.each<[string, () => BodyInit]>([
+      ["whole", () => body],
+      ["one byte", () => "x"],
+      [
+        "streamed",
+        () => {
+          let offset = 0;
+          return new ReadableStream({
+            pull(controller) {
+              controller.enqueue(body.subarray(offset, (offset += 256 * 1024)));
+              if (offset === body.length) controller.close();
+            },
+          });
+        },
+      ],
+    ])("%s", async (_, makeBody) => {
+      using server = await origin();
+      await abortAfter(server.request, server.url, { body: makeBody() });
+      expect(await server.closedWith).toBe("end");
+    });
+
+    test.concurrent("Bun.file()", async () => {
+      using dir = tempDir("fetch-abort-fin", { body });
+      using server = await origin();
+      await abortAfter(server.request, server.url, { body: Bun.file(join(String(dir), "body")) });
+      expect(await server.closedWith).toBe("end");
+    });
+
+    test.concurrent("to an http:// proxy", async () => {
+      using proxy = await origin();
+      await abortAfter(proxy.request, "http://example.invalid/", { body, proxy: proxy.url });
+      expect(await proxy.closedWith).toBe("end");
+    });
+
+    test.concurrent.each(["abort()", "body.cancel()"])("%s while the response is idle", async how => {
+      using server = await origin({ reply: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n1" });
+      const controller = new AbortController();
+      const response = await fetch(server.url, { method: "POST", body, signal: controller.signal });
+      if (how === "abort()") controller.abort();
+      else await response.body!.cancel();
+      expect(await server.closedWith).toBe("end");
+    });
+  });
+
+  describe("RST", () => {
+    test.concurrent("no body", async () => {
+      using server = await origin();
+      await abortAfter(server.request, server.url, { method: "GET" });
+      expect(await server.closedWith).toBe("ECONNRESET");
+    });
+
+    test.concurrent("a body that has not ended", async () => {
+      const chunk = Promise.withResolvers<void>();
+      let received = "";
+      using server = await listen(
+        net.createServer(socket =>
+          socket.on("data", data => {
+            if ((received += data).endsWith("\r\n1\r\nx\r\n")) chunk.resolve();
+          }),
+        ),
+      );
+      await abortAfter(chunk.promise, `http://127.0.0.1:${server.port}/`, {
+        body: new ReadableStream({ start: controller => controller.enqueue(Buffer.from("x")) }),
+      });
+      expect(await server.closedWith).toBe("ECONNRESET");
+    });
+
+    test.concurrent("TLS", async () => {
+      using server = await origin({ secure: true });
+      using tcp = await relay(server.port);
+      await abortAfter(server.request, `https://127.0.0.1:${tcp.port}/`, { body, tls: { ca: tlsCert.cert } });
+      expect(await tcp.closedWith).toBe("ECONNRESET");
+    });
+
+    test.concurrent("a CONNECT tunnel", async () => {
+      using server = await origin({ secure: true });
+      using proxy = await relay(server.port, { connect: true });
+      await abortAfter(server.request, "https://example.invalid/", {
+        body,
+        tls: { rejectUnauthorized: false },
+        proxy: `http://127.0.0.1:${proxy.port}`,
+      });
+      expect(await proxy.closedWith).toBe("ECONNRESET");
+    });
+
+    // There a FIN ends one direction.
+    test.concurrent("an upgraded connection", async () => {
+      using server = await origin({
+        reply: "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n",
+      });
+      const controller = new AbortController();
+      const response = await fetch(server.url, {
+        method: "POST",
+        body,
+        headers: { Connection: "Upgrade", Upgrade: "tcp" },
+        signal: controller.signal,
+      });
+      expect(response.status).toBe(101);
+      controller.abort();
+      expect(await server.closedWith).toBe("ECONNRESET");
+    });
+
+    // The server may have switched already.
+    test.concurrent("an upgrade that has no answer yet", async () => {
+      using server = await origin();
+      await abortAfter(server.request, server.url, { body, headers: { Connection: "Upgrade", Upgrade: "tcp" } });
+      expect(await server.closedWith).toBe("ECONNRESET");
+    });
+
+    test.concurrent("an error that is not an abort", async () => {
+      using server = await origin({ reply: "this is not an HTTP response\r\n\r\n" });
+      await expect(fetch(server.url, { method: "POST", body })).rejects.toHaveProperty(
+        "code",
+        "Malformed_HTTP_Response",
+      );
+      expect(await server.closedWith).toBe("ECONNRESET");
+    });
+
+    // A FIN would wait behind those bytes, and the peer would get the whole request when it reads again.
+    // Not concurrent: a subscriber turns tracing on for every fetch() of the process.
+    test("a body that the kernel has yet to send", async () => {
+      const accepted = Promise.withResolvers<net.Socket>();
+      using server = await listen(
+        net.createServer({ pauseOnConnect: true }, socket => {
+          setSocketOptions(socket, 2, 65536);
+          accepted.resolve(socket);
+        }),
+      );
+      const url = `http://127.0.0.1:${server.port}`;
+      const written = Promise.withResolvers<void>();
+      const onBodySent = ({ request }: any) => request.origin === url && written.resolve();
+      subscribe("undici:request:bodySent", onBodySent);
+      using _ = { [Symbol.dispose]: () => unsubscribe("undici:request:bodySent", onBodySent) };
+
+      // More than that receive buffer takes, less than the send buffer does.
+      const size = 512 * 1024;
+      await abortAfter(written.promise, url, {
+        body: new ReadableStream({
+          async pull(controller) {
+            await accepted.promise;
+            controller.enqueue(body.subarray(0, size));
+            controller.close();
+          },
+        }),
+      });
+      const socket = (await accepted.promise).resume();
+      expect(await server.closedWith).toBe("ECONNRESET");
+      expect(socket.bytesRead).toBeLessThan(size);
+    });
+  });
 });

@@ -27,13 +27,11 @@
 #include <mimalloc.h>
 #ifndef WIN32
 #include <fcntl.h>
-#include <sys/ioctl.h>
 #include <unistd.h>
 #endif
 #ifdef __linux__
 #include <netinet/in.h>
 #include <linux/errqueue.h>
-#include <linux/sockios.h>
 #include <sys/mman.h>
 #endif
 
@@ -123,17 +121,6 @@ static int us_internal_lingers_idly(struct us_socket_t *s) {
     return s->lingering && s->lingered_bytes <= 1024 && !s->ssl_spilled;
 }
 
-/* Whether a reset would cut off what the kernel has yet to send. Elsewhere that can't be told from what a vanished peer never acknowledges. */
-static int us_internal_has_unsent_bytes(struct us_socket_t *s) {
-    int unsent = 0;
-#ifdef __linux__
-    ioctl(us_poll_fd(&s->p), SIOCOUTQNSD, &unsent);
-#else
-    (void) s;
-#endif
-    return unsent > 0;
-}
-
 /* For a listener that has no descriptor to accept with. Runs close handlers. */
 static void us_internal_close_oldest_lingering_sockets(struct us_loop_t *loop) {
     enum { MAX_CLOSED = 32 };
@@ -144,7 +131,7 @@ static void us_internal_close_oldest_lingering_sockets(struct us_loop_t *loop) {
         /* Newest first. */
         for (struct us_socket_t *s = group->head_sockets; s && left; s = s->next) {
             left -= s->lingering;
-            if (!us_internal_lingers_idly(s) || s->timeout > deadline || us_internal_has_unsent_bytes(s)) continue;
+            if (!us_internal_lingers_idly(s) || s->timeout > deadline || us_socket_has_unsent_bytes(s)) continue;
             if (s->timeout < deadline) {
                 deadline = s->timeout;
                 found = 0;

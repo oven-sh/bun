@@ -333,6 +333,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
     /// Windows delivers it, and a FIN would put the aborting client into
     /// TIME_WAIT for every aborted upload (ephemeral-port exhaustion under
     /// abort churn), so those platforms keep `terminate_socket`.
+    /// Except Linux, for an abort after the last byte of a plain HTTP request left: Envoy can stop reading by then, and it acts on a FIN at once but on an RST at its next write.
     pub(crate) fn fail_socket(socket: HTTPSocket<SSL>) {
         Self::mark_socket_as_dead(socket);
         socket.close(uws::CloseKind::FastShutdown);

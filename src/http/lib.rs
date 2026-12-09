@@ -3481,12 +3481,35 @@ impl<'a> HTTPClient<'a> {
         socket: HttpSocket<IS_SSL>,
     ) -> ControlFlow<NextStep> {
         bun_core::scoped_log!(fetch, "closeAndFail: {:?}", err);
-        if cfg!(target_os = "macos") && self.state.original_request_body.len() > 0 {
+        if self.fails_with_fin(err, socket) {
             GenHttpContext::<IS_SSL>::fail_socket(socket);
         } else {
             GenHttpContext::<IS_SSL>::terminate_socket(socket);
         }
         self.fail(err)
+    }
+
+    /// See [`HTTPContext::fail_socket`].
+    fn fails_with_fin<const IS_SSL: bool>(
+        &self,
+        err: crate::Error,
+        socket: HttpSocket<IS_SSL>,
+    ) -> bool {
+        if self.state.original_request_body.len() == 0 {
+            return false;
+        }
+        if cfg!(target_os = "macos") {
+            return true;
+        }
+        cfg!(any(target_os = "linux", target_os = "android"))
+            && !IS_SSL
+            && err == crate::Error::Aborted
+            // On these two, a FIN ends one direction.
+            && self.proxy_tunnel.is_none()
+            && self.flags.upgrade_state == HTTPUpgradeState::None
+            // A FIN would wait behind the rest, and then the peer would have the whole request.
+            && self.is_request_fully_sent()
+            && !socket.has_unsent_bytes()
     }
 
     fn start_proxy_handshake<const IS_SSL: bool>(

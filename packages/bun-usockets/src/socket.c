@@ -26,6 +26,10 @@
 #include <fcntl.h>
 #include <poll.h>
 #endif
+#ifdef __linux__
+#include <sys/ioctl.h>
+#include <linux/sockios.h>
+#endif
 
 int us_socket_local_port(struct us_socket_t *s) {
     struct bsd_addr_t addr;
@@ -162,6 +166,16 @@ int us_socket_queued_input(struct us_socket_t *s) {
         return LIBUS_QUEUED_INPUT_NONE;
     }
     return bsd_queued_input(us_poll_fd(&s->p));
+}
+
+int us_socket_has_unsent_bytes(struct us_socket_t *s) {
+    int unsent = 0;
+#ifdef __linux__
+    ioctl(us_poll_fd(&s->p), SIOCOUTQNSD, &unsent);
+#else
+    (void) s;
+#endif
+    return unsent > 0;
 }
 
 /* Detach c from its group + drop the borrowed SSL_CTX ref, but leave c

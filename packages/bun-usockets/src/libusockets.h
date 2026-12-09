@@ -676,6 +676,9 @@ int us_socket_is_closed(us_socket_r s) nonnull_fn_decl;
  * from one the peer has already written to or closed. */
 int us_socket_queued_input(us_socket_r s) nonnull_fn_decl;
 
+/* Whether a reset would cut off what the kernel has yet to send. Linux only: elsewhere that can't be told from what a vanished peer never acknowledges. */
+int us_socket_has_unsent_bytes(us_socket_r s) nonnull_fn_decl;
+
 /* Why the kernel rejected a send for good (LIBUS_ERR numbering), or 0. The socket reads on, then closes by itself with ECONNRESET. */
 int us_socket_rejected_send_error(us_socket_r s) nonnull_fn_decl;
 

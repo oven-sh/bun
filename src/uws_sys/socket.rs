@@ -319,6 +319,15 @@ impl<'a, const IS_SSL: bool> NewSocketHandler<'a, IS_SSL> {
         )
     }
 
+    /// Whether the kernel has yet to send bytes that `write` counted as written. Only Linux can tell.
+    pub fn has_unsent_bytes(&self) -> bool {
+        on_socket!(self.socket;
+            connected s => s.has_unsent_bytes(),
+            transport _t => false,
+            else => false,
+        )
+    }
+
     pub fn get_verify_error(&self) -> us_bun_verify_error_t {
         self.with_open_ssl(crate::ssl::us_ssl_socket_verify_error_from_ssl)
             .unwrap_or_default()

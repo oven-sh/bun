@@ -9176,16 +9176,29 @@ impl Scandir {
 
     /// Sorts names that agree before `offset`. Integers sort much faster than slices, so each index gets the next bytes of its name in front.
     fn sort(order: &mut [u64], entries: &[ScannedName], names: &[u8], mut offset: u32) {
-        let word = |index: u64, offset| entries[index as usize].word(names, offset);
-        let first = word(order[0], offset);
-        let differing = (order.iter()).fold(0, |bits, &index| bits | (word(index, offset) ^ first));
-        if differing != 0 {
-            offset += differing.leading_zeros() / 8;
+        if let [a, b] = order {
+            let rest = |index: u64| &entries[index as usize].of(names)[offset as usize..];
+            if rest(*a) > rest(*b) {
+                core::mem::swap(a, b);
+            }
+            return;
         }
         let index_bits = (entries.len().ilog2() + 1).next_multiple_of(8);
         let index_mask = (1 << index_bits) - 1;
-        for key in order.iter_mut() {
-            *key |= word(*key, offset) & !index_mask;
+        loop {
+            let first = entries[(order[0] & index_mask) as usize].word(names, offset);
+            let mut differing = 0;
+            for key in order.iter_mut() {
+                let index = *key & index_mask;
+                let word = entries[index as usize].word(names, offset);
+                differing |= word ^ first;
+                *key = word & !index_mask | index;
+            }
+            let shared_bytes = differing.leading_zeros() / 8;
+            if shared_bytes == 0 || differing == 0 {
+                break;
+            }
+            offset += shared_bytes;
         }
         order.sort_numbers();
         for run in order.chunk_by_mut(|a, b| (a ^ b) <= index_mask) {

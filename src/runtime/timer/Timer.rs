@@ -3,7 +3,6 @@
 use bun_core::String as BunString;
 use bun_core::{Timespec, TimespecMockMode};
 use bun_jsc::bindgen::{self, JsHeap, JsLocal};
-use bun_jsc::event_loop::EventLoop;
 use bun_jsc::virtual_machine::{AsyncHooksEvent, VirtualMachine};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _};
 use bun_removable_features::removable_body_behind_value;
@@ -196,7 +195,6 @@ impl All {
             wrapped_callback,
             arguments,
             all.fake_timers.clock_while_active(clock),
-            EventLoop::enqueue_immediate_task,
         );
         cx.vm()
             .emit_async_hooks_event(AsyncHooksEvent::ImmediateInit, immediate);
@@ -371,20 +369,9 @@ pub(crate) fn set_immediate_export(
 }
 
 // HOST_EXPORT(Bun__Timer__setNativeImmediate, c)
-pub(crate) fn set_native_immediate_export(
-    global: &JSGlobalObject,
-    callback: JSValue,
-    arguments: JSValue,
-) -> JsResult<JSValue> {
-    let context = global.bun_vm().context_of_caller();
-    Ok(ImmediateObject::init(
-        &global.js_thread(context),
-        timer_all().next_id(),
-        callback.with_async_context_if_needed(global),
-        arguments,
-        Clock::Real,
-        EventLoop::enqueue_native_immediate,
-    ))
+pub(crate) fn set_native_immediate_export(global: &JSGlobalObject, callback: JSValue) {
+    let event_loop = global.bun_vm().event_loop();
+    event_loop.enqueue_native_immediate(callback, global);
 }
 
 // HOST_EXPORT(Bun__FakeTimers__setImmediate, c)

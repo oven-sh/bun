@@ -1,5 +1,5 @@
 use bun_jsc::bindgen::{JsScope, JsWrapper};
-use bun_jsc::event_loop::{EventLoop, QueuedImmediate};
+use bun_jsc::event_loop::QueuedImmediate;
 use bun_jsc::virtual_machine::{AsyncHooksEvent, VirtualMachine};
 use bun_jsc::{JSValue, JsCell, JsThread, ScriptTimer, Stopped, WrapperGuard};
 use bun_ptr::{RefCount, RefPtr};
@@ -37,7 +37,6 @@ impl ImmediateObject {
         callback: JSValue,
         arguments: JSValue,
         clock: Clock,
-        enqueue: fn(&EventLoop, QueuedImmediate),
     ) -> JSValue {
         let (vm, global) = (cx.vm(), cx.global());
         let tag = EventLoopTimerTag::ImmediateObject;
@@ -57,7 +56,7 @@ impl ImmediateObject {
 
         let mut armed = Armed::new(this, vm);
         match queued {
-            Some(queued) => enqueue(vm.event_loop(), Self::into_queue(queued)),
+            Some(queued) => (vm.event_loop()).enqueue_immediate_task(Self::into_queue(queued)),
             None => {
                 let timers = timer_all_of(vm);
                 let min_delay = i64::from(timers.fake_timers.min_delay_ms());

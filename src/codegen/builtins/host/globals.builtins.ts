@@ -2145,7 +2145,10 @@ export default b.declarations(
   ),
   b.fn("setImmediate", immediate),
   b.static("native:NewCppFunction:node/NodeTimers.cpp:functionSetImmediate", immediate),
-  b.static("native:NewCppFunction:node/NodeTimers.cpp:functionSetNativeImmediate", immediate),
+  b.static("native:NewCppFunction:node/NodeTimers.cpp:functionSetNativeImmediate", {
+    ...immediate,
+    returns: b.undefined,
+  }),
   b.fn("clearTimeout", timerCancellation),
   b.static("native:NewCppFunction:node/NodeTimers.cpp:functionClearTimeout", timerCancellation),
   b.fn("clearInterval", timerCancellation),

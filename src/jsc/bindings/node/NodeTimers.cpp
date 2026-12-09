@@ -181,7 +181,12 @@ JSC_DEFINE_HOST_FUNCTION(functionSetImmediate,
 JSC_DEFINE_HOST_FUNCTION(functionSetNativeImmediate,
     (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
-    return scheduleImmediate(globalObject, callFrame, Bun__Timer__setNativeImmediate);
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    JSValue callback = callFrame->argument(0);
+    if (!callback.isCallable()) [[unlikely]]
+        return Bun::ERR::INVALID_ARG_TYPE(scope, globalObject, "callback"_s, "function"_s, callback);
+    Bun__Timer__setNativeImmediate(globalObject, JSValue::encode(callback));
+    return JSValue::encode(jsUndefined());
 }
 
 JSC_DEFINE_HOST_FUNCTION(functionClearImmediate,

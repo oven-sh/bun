@@ -53200,6 +53200,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/overloads-that-never-return.test.ts": {
+    "default": 900,
+    "asan": 6300
+  },
   "cli/check/parameters-in-cycles-of-compared-signatures.test.ts": {
     "default": 1500,
     "asan": 6000

@@ -10703,7 +10703,14 @@ impl<'p, 's> Checker<'p, 's> {
         if self.sig_predicate(sig).is_some() {
             return true;
         }
-        let Some((file, func, _)) = self.sig_decl(sig) else {
+        // A signature made of several has the first one's declaration.
+        let mut declared = sig;
+        while let SigData::Synth(several) = *self.types().sig(declared)
+            && let Some(&first) = several.of.first()
+        {
+            declared = first;
+        }
+        let Some((file, func, _)) = self.sig_decl(declared) else {
             return false;
         };
         // `getReturnTypeFromAnnotation`

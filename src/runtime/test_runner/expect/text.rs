@@ -33,10 +33,12 @@ macro_rules! in_the_width_of_the_text {
                 $found
             }
             (CodeUnits::U8($text), CodeUnits::U16($needle)) => {
-                let $needle: Option<Vec<u8>> = $needle.iter().map(|&unit| u8::try_from(unit).ok()).collect();
-                match $needle.as_deref() {
-                    Some($needle) => $found,
-                    None => $absent,
+                if $needle.iter().any(|&unit| unit > 0xFF) {
+                    $absent
+                } else {
+                    let $needle: Vec<u8> = $needle.iter().map(|&unit| unit as u8).collect();
+                    let $needle = $needle.as_slice();
+                    $found
                 }
             }
         }
@@ -64,6 +66,10 @@ impl Searched for u16 {
         bun_highway::memmem16(text, needle).is_some()
     }
     fn count(text: &[u16], needle: &[u16]) -> usize {
+        // One pass, as `strings::count` has for one byte.
+        if let &[unit] = needle {
+            return text.iter().filter(|&&it| it == unit).count();
+        }
         let (mut total, mut rest) = (0, text);
         while let Some(at) = bun_highway::memmem16(rest, needle) {
             total += 1;

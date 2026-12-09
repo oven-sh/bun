@@ -176,7 +176,7 @@ impl StaticRoute {
                         )));
                     }
 
-                    BodyValue::Null | BodyValue::Empty => {
+                    BodyValue::Null | BodyValue::Empty(_) => {
                         break 'brk AnyBlob::InternalBlob(InternalBlob::default());
                     }
 

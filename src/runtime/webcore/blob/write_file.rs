@@ -216,7 +216,7 @@ impl WriteFileWaitFromLockedValueTask {
             body::Value::WTFStringImpl(_)
             | body::Value::InternalBlob(_)
             | body::Value::Null
-            | body::Value::Empty
+            | body::Value::Empty(_)
             | body::Value::Blob(_) => {
                 let mut blob = value.use_();
                 // TODO: this should be one promise not two!

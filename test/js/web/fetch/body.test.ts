@@ -99,6 +99,33 @@ for (const { body, fn } of bodyTypes) {
             expect(await fn(string).text()).toBe(string);
           });
         }
+        // An empty string is a string: https://fetch.spec.whatwg.org/#concept-bodyinit-extract
+        test("blob() of an empty string is text/plain", async () => {
+          const afterBody = (owner: Request | Response) => (owner.body, owner);
+          const type = "text/plain;charset=utf-8";
+          expect({
+            "a string": (await fn("hello").blob()).type,
+            "an empty string": (await fn("").blob()).type,
+            "an empty String object": (await fn(new String("") as unknown as string).blob()).type,
+            "a clone": (await fn("").clone().blob()).type,
+            "after .body": (await afterBody(fn("")).blob()).type,
+            "with a Content-Type": (await fn("", { "content-type": "text/x-custom" }).blob()).type,
+            "an empty Uint8Array": (await fn(new Uint8Array(0)).blob()).type,
+            "an empty Blob": (await fn(new Blob([])).blob()).type,
+          }).toEqual({
+            "a string": type,
+            "an empty string": type,
+            "an empty String object": type,
+            "a clone": type,
+            "after .body": type,
+            "with a Content-Type": "text/x-custom",
+            "an empty Uint8Array": "",
+            "an empty Blob": "",
+          });
+        });
+        test("json() of an empty string rejects", async () => {
+          await expect(fn("").json()).rejects.toBeInstanceOf(SyntaxError);
+        });
       });
       for (const bufferType of bufferTypes) {
         const buffers = [

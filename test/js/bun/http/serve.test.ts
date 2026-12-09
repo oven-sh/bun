@@ -3088,6 +3088,12 @@ describe("content-type of a response without a body", () => {
     ["Response.redirect()", () => Response.redirect("http://example.com/", 302)],
     ["a 204", () => new Response(null, { status: 204 })],
     ["a 304", () => new Response(null, { status: 304 })],
+    ["new Response(null)", () => new Response(null)],
+    ["an empty Uint8Array", () => new Response(new Uint8Array(0))],
+    ["the stream of an empty Uint8Array", () => new Response(new Response(new Uint8Array(0)).body)],
+    ["an empty Blob", () => new Response(new Blob([]))],
+    ["the stream of an empty Blob", () => new Response(new Blob([]).stream())],
+    ["an empty string with a 204", () => new Response("", { status: 204 })],
     [
       "an untyped ReadableStream",
       () =>
@@ -3115,6 +3121,71 @@ describe("content-type of a response without a body", () => {
     const res = await globalThis.fetch(`http://127.0.0.1:${server.port}/`);
     await res.arrayBuffer();
     expect(res.headers.get("content-type")).toBe("multipart/form-data");
+  });
+});
+
+// An empty string is a string: https://fetch.spec.whatwg.org/#concept-bodyinit-extract
+describe("content-type of an empty string body", () => {
+  const text = "text/plain;charset=utf-8";
+
+  it.each(["GET", "HEAD"])("is text/plain for %s", async method => {
+    const reused = new Response("");
+    const responses: Record<string, () => Response | Promise<Response>> = {
+      'new Response("")': () => new Response(""),
+      'new Response(new String(""))': () => new Response(new String("") as unknown as string),
+      "a status and headers": () => new Response("", { status: 404, headers: { "x-a": "1" } }),
+      "a promise": async () => new Response(""),
+      "the same Response, first": () => reused,
+      "the same Response, second": () => reused,
+    };
+    using server = Bun.serve({
+      port: 0,
+      routes: { "/static": new Response("") },
+      fetch: req => responses[decodeURIComponent(new URL(req.url).pathname.slice(1))](),
+    });
+
+    const actual: Record<string, unknown> = {};
+    const expected: Record<string, unknown> = {};
+    for (const name of [...Object.keys(responses), "static"]) {
+      const res = await fetch(new URL(encodeURIComponent(name), server.url), { method });
+      actual[name] = { type: res.headers.get("content-type"), length: res.headers.get("content-length") };
+      expected[name] = { type: text, length: "0" };
+      await res.arrayBuffer();
+    }
+    expect(actual).toEqual(expected);
+    expect(reused.bodyUsed).toBe(false);
+  });
+
+  it("HEAD sends it with the framing that the handler's headers give", async () => {
+    using server = Bun.serve({
+      port: 0,
+      fetch: req => new Response("", { headers: Object.fromEntries(new URL(req.url).searchParams) }),
+    });
+    const head = async (query: string) => {
+      const res = await fetch(new URL(query, server.url), { method: "HEAD" });
+      return {
+        type: res.headers.get("content-type"),
+        length: res.headers.get("content-length"),
+        encoding: res.headers.get("transfer-encoding"),
+      };
+    };
+    expect({
+      "Content-Length": await head("?content-length=5"),
+      "Transfer-Encoding": await head("?transfer-encoding=chunked"),
+    }).toEqual({
+      "Content-Length": { type: text, length: "5", encoding: null },
+      "Transfer-Encoding": { type: text, length: null, encoding: "chunked" },
+    });
+  });
+
+  it.each(["GET", "HEAD"])("is the handler's Content-Type for %s when it set one", async method => {
+    using server = Bun.serve({
+      port: 0,
+      fetch: () => new Response("", { headers: { "content-type": "text/html" } }),
+    });
+    const res = await fetch(server.url, { method });
+    await res.arrayBuffer();
+    expect(res.headers.get("content-type")).toBe("text/html");
   });
 });
 
@@ -3253,7 +3324,7 @@ describe("a reader gives the same result whether or not the request body has arr
   });
 });
 
-it.each(["hello", "héllo"])("sends text/plain for the string body %j after .body was read", async body => {
+it.each(["hello", "héllo", ""])("sends text/plain for the string body %j after .body was read", async body => {
   const shapes: Record<string, (res: Response) => Response> = {
     direct: res => res,
     checked: res => (res.body, res),

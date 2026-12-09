@@ -565,7 +565,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
     fn cancel_unread_body(response: &Response, global_this: &JSGlobalObject) {
         match response.get_body_value() {
             // Nothing to release, and the handler can return this Response again.
-            Body::Value::Null | Body::Value::Empty => return,
+            Body::Value::Null | Body::Value::Empty(_) => return,
             Body::Value::Locked(locked) if locked.has_consumer() => return,
             _ => {}
         }
@@ -2288,6 +2288,11 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             return;
         }
 
+        // Before every exit below, so that HEAD sends the Content-Type GET sends.
+        if let Body::Value::Empty(facts) = response.get_body_value() {
+            this.keep_facts_of_empty_body(*facts);
+        }
+
         let Some(server) = this.try_server() else {
             // server detached?
             this.render_metadata();
@@ -2301,7 +2306,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         // Response leaves those headers as what GET would have sent (#15355).
         let body_decides_framing = !matches!(
             response.get_body_value(),
-            Body::Value::Used | Body::Value::Null | Body::Value::Empty | Body::Value::Error(_)
+            Body::Value::Used | Body::Value::Null | Body::Value::Empty(_) | Body::Value::Error(_)
         );
         if !body_decides_framing {
             if let Some(headers) = response.get_init_headers() {
@@ -2371,10 +2376,13 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
                 let close_connection = this.should_close_connection();
                 this.end_head(|resp| resp.end_head_of_stream(close_connection));
             }
-            Body::Value::Used | Body::Value::Null | Body::Value::Empty | Body::Value::Error(_) => {
+            Body::Value::Used
+            | Body::Value::Null
+            | Body::Value::Empty(_)
+            | Body::Value::Error(_) => {
                 // Only an empty body says what GET would send. RFC 9110 §8.6 forbids a
                 // Content-Length that differs from GET's, so the others send none.
-                let is_empty = matches!(body_value, Body::Value::Empty);
+                let is_empty = matches!(body_value, Body::Value::Empty(_));
                 this.render_metadata();
                 if !is_empty {
                     return this.end_head_without_length();
@@ -2779,6 +2787,13 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         self.run_error_handler(js_err);
     }
 
+    /// A body of zero bytes leaves `self.blob` as it is, so `render_metadata` learns from here that it was a string.
+    fn keep_facts_of_empty_body(&self, facts: BodyFacts) {
+        if !facts.is_empty() {
+            self.blob.with_mut(|blob| blob.set_facts(facts));
+        }
+    }
+
     pub(crate) fn do_render_with_body(
         &self,
         value: *mut Body::Value,
@@ -2997,7 +3012,8 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
 
                 return;
             }
-            _ => {}
+            Body::Value::Empty(facts) => this.keep_facts_of_empty_body(*facts),
+            Body::Value::Null => {}
         }
 
         this.do_render_blob();

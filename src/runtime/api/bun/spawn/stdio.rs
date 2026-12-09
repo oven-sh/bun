@@ -253,7 +253,7 @@ impl Stdio {
         }
 
         match body {
-            webcore::body::Value::Null | webcore::body::Value::Empty => {
+            webcore::body::Value::Null | webcore::body::Value::Empty(_) => {
                 *out_stdio = Stdio::Ignore;
                 return Ok(());
             }

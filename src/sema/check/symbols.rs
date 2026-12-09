@@ -3140,7 +3140,7 @@ impl<'p, 's> Checker<'p, 's> {
             true => c.check_expression_ex(file, e, check_mode),
             false => c.type_of_expr(file, e),
         };
-        if !self.begin_flow_loop_check() {
+        if !self.begin_flow_loop_check(false) {
             let ty = check(self);
             self.type_only_node = outside;
             return ty;
@@ -3180,6 +3180,25 @@ impl<'p, 's> Checker<'p, 's> {
             }
             _ => {}
         }
+    }
+
+    /// Computes the type of `e` by `compute`, and then calls `check_expression_in_flow_loop`.
+    pub(super) fn with_check_in_flow_loop<R>(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        compute: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if !self.begin_flow_loop_check(true) {
+            return compute(self);
+        }
+        let computed = compute(self);
+        if let Some(check) = self.flow_loop_checks.last_mut() {
+            check.is_walk = true;
+        }
+        self.check_expression_in_flow_loop(file, e);
+        self.flow_loop_checks.pop();
+        computed
     }
 
     /// Call after `type_of_expr(e)`. tsgo's `checkExpression` is the whole check of `e`, and nothing it reports is

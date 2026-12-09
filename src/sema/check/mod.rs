@@ -1367,7 +1367,6 @@ impl<'s> Program<'s> {
             decorator_signatures_in_progress: Vec::new(),
             is_call_re_resolved: false,
             untyped_call_resolved_again: None,
-            syntax_errors: None,
             assigned_parameters: Vec::new(),
             assigned_from_declarations: Vec::new(),
             reported_in_cycle: Default::default(),
@@ -3356,8 +3355,6 @@ pub struct Checker<'p, 's> {
     /// resolved and its callee is `any`. See
     /// `contextually_check_function_expression_or_object_literal_method`.
     untyped_call_resolved_again: Option<(FileId, ExprId)>,
-    /// Where the syntax errors of a file start, sorted.
-    syntax_errors: Option<(FileId, Vec<u32>)>,
     /// `checkMode` of the non-memoized check. See `check_mode`.
     mode_of_recheck: CheckMode,
     /// The heights of `stack` where `instantiateTypeWithSingleGenericCallSignature` is requesting the signatures of a type.

@@ -1860,7 +1860,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `getUnmatchedProperty(source, target, false, matchDiscriminantProperties) != nil`
-    pub(super) fn has_unmatched_property(
+    fn has_unmatched_property(
         &mut self,
         source: TypeId,
         target: TypeId,

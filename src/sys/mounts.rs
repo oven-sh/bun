@@ -1,5 +1,7 @@
 //! Which file system a path names, found without asking one that may not answer.
 
+use bun_sort::SharedSort;
+
 /// A snapshot. Empty on Windows, where the root of a path names its volume.
 #[derive(Default)]
 pub struct MountTable {
@@ -14,7 +16,7 @@ impl MountTable {
 
     pub fn new(points: impl IntoIterator<Item = Box<[u8]>>) -> MountTable {
         let mut points: Vec<_> = points.into_iter().collect();
-        points.sort_unstable();
+        points.shared_sort();
         MountTable { points }
     }
 

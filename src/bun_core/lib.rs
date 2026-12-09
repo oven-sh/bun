@@ -27,6 +27,7 @@ pub mod scoped;
 pub mod signal;
 pub mod thread_id;
 pub mod tty;
+pub mod unfinished_file;
 pub mod util;
 pub use atomic_cell::{Atom, AtomicCell, ThreadCell};
 pub use c_str_list::{CStrList, CStrRef, CStringList};

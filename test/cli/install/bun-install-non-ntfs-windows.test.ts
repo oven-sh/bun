@@ -251,6 +251,14 @@ describe.skipIf(!isElevatedWindows)("bun install on a non-NTFS Windows volume", 
             keptNodeModules: existsSync(join(project, "node_modules", "kept.txt")),
           }).toEqual({ ranScriptAgain: false, keptNodeModules: true });
 
+          // Without a `dep` of its own, the copy of the workspace finds the root's.
+          writeFileSync(
+            join(project, "packages", "a", "package.json"),
+            JSON.stringify({ name: "a", version: "1.0.0" }),
+          );
+          await run(project, args);
+          expect((await run(project, ["packages/b/index.js"])).stdout).toBe("second dep\n");
+
           rmSync(join(project, "packages", "b"), { recursive: true });
           await run(project, args);
           expect(existsSync(join(project, "node_modules", "b"))).toBe(false);

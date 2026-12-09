@@ -445,6 +445,13 @@ pub(crate) fn mark_as_copy(dir: &Dir, folder: &[u8], src: &[u8]) {
         sys::File::openat(dir.fd(), &marker, flags, 0o644).and_then(|marker| marker.write_all(src));
 }
 
+/// Empties `folder` and marks it, so that the next install recognizes a copy that was interrupted.
+pub(crate) fn begin_copy(dir: &Dir, folder: &[u8]) {
+    let _ = dir.delete_tree(folder);
+    let _ = dir.make_path(folder);
+    mark_as_copy(dir, folder, b"");
+}
+
 /// Copies the folder at the absolute path `src` to `dest_name` in `dest`, whose path is
 /// `dest_path`.
 pub(crate) fn copy_instead_of_linking(
@@ -486,10 +493,7 @@ fn replace_with_copy(
     dest_name: &ZStr,
     own_node_modules: OwnNodeModules,
 ) -> InstallResult {
-    let _ = dest.delete_tree(dest_name);
-    // So that the next install recognizes the copy if this one is interrupted.
-    let _ = dest.make_path(dest_name.as_bytes());
-    mark_as_copy(dest, dest_name.as_bytes(), b"");
+    begin_copy(dest, dest_name.as_bytes());
     copy_instead_of_linking(src, dest, dest_path, dest_name, own_node_modules)
 }
 

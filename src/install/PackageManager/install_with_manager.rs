@@ -1025,6 +1025,7 @@ pub fn install_with_manager(
             core::mem::take(&mut install_summary.places),
         );
     }
+    install_summary.fail += crate::package_installer::prune_copies(&install_summary.copied_folders);
     if manager.options.global && manager.options.do_.install_packages() {
         crate::bin_real::link_free_global_bins(&manager.lockfile, manager.options.bin_path);
     }

@@ -1411,6 +1411,30 @@ pub(crate) fn remove_collapsed_copies(manager: &mut PackageManager, before: &Loc
     restore_tree(&mut manager.lockfile, saved);
 }
 
+/// Removes the packages and bins in the subfolder `folder` of `copy` that `original` no longer has.
+pub(crate) fn prune_copy(original: &Dir, copy: &Dir, folder: &[u8]) -> sys::Maybe<()> {
+    fn open_both(original: &Dir, copy: &Dir, name: &[u8]) -> Option<(Dir, Dir)> {
+        open_real_subdir(original, name).zip(open_real_subdir(copy, name))
+    }
+    let Some((original, copy)) = open_both(original, copy, folder) else {
+        return Ok(());
+    };
+    for (name, _) in read_entries(&copy) {
+        let name: &[u8] = &name;
+        if is_dangling(&original, name) {
+            copy.delete_tree(name)?;
+        } else if name.starts_with(b"@") {
+            prune_copy(&original, &copy, name)?;
+        } else if let Some((original, copy)) = open_both(&original, &copy, name) {
+            prune_copy(&original, &copy, b"node_modules")?;
+        }
+    }
+    if folder == b"node_modules" {
+        prune_bins(&copy);
+    }
+    Ok(())
+}
+
 fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile) {
     let after: &Lockfile = &manager.lockfile;
     let workspace_names = collect_workspace_names(manager);

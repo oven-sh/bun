@@ -615,7 +615,11 @@ pub fn copy_package_again(src: &[u8], node_modules: &[u8], alias: &[u8]) -> bool
     }
     let dest = Path::from_parts(&[node_modules, alias]);
     let is_link_package = package_install::is_copy_of(&dest, src);
-    let _ = Dir::cwd().delete_tree(&dest);
+    if is_link_package {
+        package_install::begin_copy(&Dir::cwd(), &dest);
+    } else {
+        let _ = Dir::cwd().delete_tree(&dest);
+    }
     let failed = copy_folders_again(&[CopiedFolder {
         folder: Path::from(src),
         node_modules: node_modules.to_vec(),
@@ -662,6 +666,36 @@ pub(crate) fn copy_folders_again(copied_folders: &[CopiedFolder]) -> u32 {
             "failed to copy <b>{}<r> to node_modules",
             (bun_core::fmt::escape_control_chars(copied.alias.as_bytes()),),
         );
+    }
+    failed
+}
+
+/// An install removes packages from a workspace after it copied it. This removes them from the
+/// copies too. Returns how many failed.
+pub(crate) fn prune_copies(copied_folders: &[CopiedFolder]) -> u32 {
+    let mut failed = 0;
+    for copied in copied_folders {
+        // Any other copy has packages installed into it that the original never had.
+        let is_workspace_at_root = !copied.is_link_package
+            && copied.own_node_modules == OwnNodeModules::Copy
+            && bun_paths::strip_prefix(&copied.node_modules, FileSystem::get().top_level_dir())
+                == Some(b"node_modules".as_slice());
+        if !is_workspace_at_root {
+            continue;
+        }
+        let dest = Path::from_parts(&[&copied.node_modules, copied.alias.as_bytes()]);
+        let pruned = Dir::open(&copied.folder).and_then(|original| {
+            crate::prune::prune_copy(&original, &Dir::open(&dest)?, b"node_modules")
+        });
+        if let Err(err) = pruned {
+            failed += 1;
+            Output::err(
+                err,
+                "failed to remove old packages from {}",
+                (bun_core::fmt::quote(&dest),),
+            );
+            bun_core::note!("run \"bun install\" to copy it again");
+        }
     }
     failed
 }

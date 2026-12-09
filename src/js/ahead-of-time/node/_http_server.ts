@@ -761,7 +761,6 @@ declare global {
     interface HttpSocket {
       requestsCount?: number;
       [kHandedOff]?: boolean;
-      [kUpgradeStream]?: UpgradeStream;
       [kTimeout]?: Timeout | null;
       [kKeepAliveTimeoutSet]?: boolean;
       [kDetachedWhileClosing]?: ServerResponse;
@@ -778,10 +777,7 @@ declare global {
       $isPrepared: boolean | undefined;
       $ownReadableState: ReadableState | undefined;
       $resumeUnlessFlowing: ((asksWhetherReadable: boolean) => void) | undefined;
-      [kHandle]: NodeHTTPServerSocket | undefined;
-      [kCloseCallback]: ((this: HttpSocket) => void) | undefined;
       [kHandedOff]: boolean | undefined;
-      [kUpgradeStream]?: UpgradeStream;
       [kKeepAliveTimeoutSet]: boolean | undefined;
       [kDetachedWhileClosing]: ServerResponse | undefined;
       [kBoundOnAbort]: ((event: number) => void) | undefined;
@@ -792,6 +788,8 @@ declare global {
       [kFinishedAtClose]: ServerResponse | undefined;
       [kHandleClosed]?: (this: HttpServerSocket) => void;
     }
+
+    type HttpUpgradeStream = UpgradeStream;
 
     /** A connection of the native listener: a `net.Socket` or a `tls.TLSSocket`. */
     type HttpServerSocket = Socket;

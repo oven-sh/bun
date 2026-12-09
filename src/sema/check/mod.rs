@@ -228,6 +228,8 @@ struct ContextCheck {
     assigned_parameter_count: usize,
     /// What `assignNonContextualParameterTypes` has assigned to a `this` parameter without an annotation.
     assigned_this: Option<TypeId>,
+    /// False for `CheckModeNormal`.
+    has_check_mode: bool,
 }
 
 /// A stack in which no function is twice.
@@ -277,6 +279,7 @@ impl ContextChecks {
             assigned,
             assigned_parameter_count: 0,
             assigned_this: None,
+            has_check_mode: false,
         });
         if position >= Self::FEW {
             let known = self.positions.len();
@@ -6118,6 +6121,31 @@ impl<'p, 's> Checker<'p, 's> {
             Parent::Stmt(s) => s.is_some() && matches!(hir[s].kind, StmtKind::Return(_)),
             _ => false,
         }
+    }
+
+    /// True if `getReturnTypeFromBody` infers what `func` returns with a check mode. `checkExpressionCached` doesn't store the
+    /// types of the function's expressions then, so `checkReturnStatement` checks them again.
+    fn infers_return_type_with_check_mode(&self, file: FileId, func: FnId) -> bool {
+        let Some(check) = self.context_checking.get(file, func) else {
+            return false;
+        };
+        let is_of_function = |q: &&Query| match **q {
+            Query::Return(of, f) | Query::ReturnAtFirstLook(of, f) => (of, f) == (file, func),
+            _ => false,
+        };
+        check.has_check_mode
+            && matches!(
+                self.stack.iter().rfind(is_of_function),
+                Some(Query::ReturnAtFirstLook(..))
+            )
+    }
+
+    /// True if an argument of a call that's being resolved is being checked. `checkExpressionWithContextualType` does that with
+    /// a check mode.
+    fn is_checking_argument(&self) -> bool {
+        let is_check = |q: &&Query| matches!(q, Query::Expr(..) | Query::LiteralProp(..));
+        let mut below = self.stack.iter().rev().skip_while(is_check);
+        matches!(below.next(), Some(Query::Call(..)))
     }
 
     /// True if `checkExpressionCached` assigns the type of `e`, even if that isn't the only check of `e`, as for the body of

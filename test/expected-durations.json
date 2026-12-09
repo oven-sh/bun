@@ -51868,6 +51868,10 @@
     "default": 600,
     "asan": 3000
   },
+  "cli/check/assignments-in-nested-loops.test.ts": {
+    "default": 300,
+    "asan": 3000
+  },
   "cli/check/awaited-imports-of-commonjs-packages.test.ts": {
     "default": 1500,
     "asan": 6000

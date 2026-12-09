@@ -602,10 +602,21 @@ impl<'p, 's> Checker<'p, 's> {
         }
         if self.is_flow_loop_or_exhaustive_state_in_progress() {
             cold_path();
+            if !is_uncached
+                && !self.flow_loop_checks.is_empty()
+                && let Some(ty) = self.type_of_flow_loop_check(file, e)
+            {
+                return ty;
+            }
+            let before = (self.work, self.reported.len());
             if let Some(ty) = self.recheck_in_flow_loop(file, e, is_rechecked) {
+                if !is_uncached && !self.flow_loop_checks.is_empty() {
+                    self.note_type_in_flow_loop(file, e, ty, before);
+                }
                 return ty;
             }
         }
+        let before = (self.work, self.reported.len());
         let hir = self.hir(file);
         let kind = hir.checked_kind(e);
         match kind {
@@ -661,6 +672,9 @@ impl<'p, 's> Checker<'p, 's> {
                 if let Err(open) = left {
                     cold_path();
                     if !is_uncached {
+                        if !self.flow_loop_checks.is_empty() {
+                            self.note_type_in_flow_loop(file, e, ty, before);
+                        }
                         if !self.is_left_with_errors() {
                             self.note_cached_in_cycle(file, e, ty);
                         }

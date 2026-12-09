@@ -166,6 +166,9 @@ pub(super) struct FlowLoopCheck {
     pub(super) is_walk: bool,
     /// The last signature of each call, with the index from which computing it tainted frames.
     calls: crate::util::FxHashMap<(FileId, ExprId), (ResolvedCall, usize)>,
+    /// The same for the types of references, with what was reported. A check that only looks ahead drops that, and leaves it
+    /// to the visit.
+    types: crate::util::FxHashMap<(FileId, ExprId), (TypeId, usize, Vec<super::sink::Reported>)>,
 }
 
 /// An entry of `Checker::resolved_meanwhile`.
@@ -603,6 +606,7 @@ impl<'p, 's> Checker<'p, 's> {
             skips_context_sensitive,
             is_walk: false,
             calls: Default::default(),
+            types: Default::default(),
         });
         true
     }
@@ -612,19 +616,70 @@ impl<'p, 's> Checker<'p, 's> {
     /// then. Otherwise it resolves each call again, and all the calls around it, for the contextual type of an argument.
     #[cold]
     fn signature_of_flow_loop_check(&mut self, file: FileId, call: ExprId) -> Option<ResolvedCall> {
-        let check = self.flow_loop_checks.last()?;
-        if !check.is_walk
-            || !self.is_checking_in_flow_loop
-            || check.contexts != self.inference_contexts.len()
-        {
-            return None;
-        }
-        let (pushed_at, &(resolved, taint)) = (check.pushed_at, check.calls.get(&(file, call))?);
-        if self.flow_loop_pushed_at() != Some(pushed_at) {
-            return None;
-        }
+        let check = self.flow_loop_check_in_walk()?;
+        let &(resolved, taint) = check.calls.get(&(file, call))?;
         self.taint_from(taint);
         Some(resolved)
+    }
+
+    /// `signature_of_flow_loop_check` for the type of `e`, which isn't cached either. Otherwise the visit of each
+    /// expression in `e` computes its type again, along with the types of all the loops that it leads to.
+    #[cold]
+    pub(super) fn type_of_flow_loop_check(&mut self, file: FileId, e: ExprId) -> Option<TypeId> {
+        let check = self.flow_loop_check_in_walk()?;
+        let &(ty, taint, ref reported) = check.types.get(&(file, e))?;
+        let reported = reported.clone();
+        self.taint_from(taint);
+        self.reported.extend(reported);
+        Some(ty)
+    }
+
+    fn flow_loop_check_in_walk(&self) -> Option<&FlowLoopCheck> {
+        let check = self.flow_loop_checks.last()?;
+        let is_in_walk = check.is_walk
+            && self.is_checking_in_flow_loop
+            && check.contexts == self.inference_contexts.len()
+            && self.flow_loop_pushed_at() == Some(check.pushed_at);
+        is_in_walk.then_some(check)
+    }
+
+    /// Call when `e`'s type was computed, and not cached, while a loop is being analyzed. `serial` is `work` when that
+    /// began, and `from` is how many diagnostics there were.
+    #[cold]
+    pub(super) fn note_type_in_flow_loop(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        ty: TypeId,
+        (serial, from): (u64, usize),
+    ) {
+        let pushed_at = self.flow_loop_pushed_at();
+        if self.rejected_at >= serial || ty == TypeId::UNRESOLVED {
+            return;
+        }
+        // Only these lead to loops by themselves. The visit of any other expression reports what finding its type doesn't.
+        let is_reference = matches!(
+            self.hir(file).checked_kind(e),
+            ExprKind::Ident(_) | ExprKind::Dot { .. } | ExprKind::Index { .. }
+        );
+        if !is_reference {
+            return;
+        }
+        let taint = self.lowest_taint_since(serial);
+        let contexts = self.inference_contexts.len();
+        if let Some(check) = self.flow_loop_checks.last_mut()
+            && pushed_at == Some(check.pushed_at)
+            && check.contexts == contexts
+        {
+            let known = (check.types.entry((file, e))).or_insert((ty, taint, Vec::new()));
+            (known.0, known.1) = (ty, taint);
+            // What was reported one time isn't always reported again.
+            for reported in self.reported.iter().skip(from) {
+                if reported.deferred.is_none() && !known.2.contains(reported) {
+                    known.2.push(reported.clone());
+                }
+            }
+        }
     }
 
     /// Call when `call`'s signature was resolved while a loop is being analyzed. `serial` is `work` when that began.

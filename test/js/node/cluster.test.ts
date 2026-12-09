@@ -1556,12 +1556,15 @@ test.skipIf(isWindows)("dgram worker releases a shared fd it failed to adopt", a
     "main.ts": `
 const cluster = require("node:cluster");
 const dgram = require("node:dgram");
+const { once } = require("node:events");
 const fs = require("node:fs");
 
 if (cluster.isPrimary) {
+  const parentClosed = once(process.stdin.resume(), "end");
   const worker = cluster.fork();
-  worker.on("message", m => {
+  worker.on("message", async m => {
     console.log("worker error code:", m.code);
+    await parentClosed;
     // The port is free once both processes have closed their copy.
     const probe = dgram.createSocket("udp4");
     probe.on("listening", () => { console.log("probe: listening"); probe.close(finish); });
@@ -1593,10 +1596,11 @@ if (cluster.isPrimary) {
     env: { ...bunEnv, PORT: String(udp.port) },
     cwd: String(dir),
     // Becomes fd 3 in the primary.
-    stdio: ["ignore", "pipe", "pipe", (udp as typeof udp & { fd: number }).fd],
+    stdio: ["pipe", "pipe", "pipe", (udp as typeof udp & { fd: number }).fd],
   });
   // Close this process's copy, which would otherwise keep the port bound.
   udp.close();
+  await proc.stdin.end();
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout: stdout.trim(), stderr }).toEqual({
     stdout: "worker error code: ENOTSOCK\nprobe: listening",

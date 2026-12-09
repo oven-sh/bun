@@ -147,6 +147,10 @@ impl Session {
         self.are_readers_tasks.store(false, Ordering::Relaxed);
     }
 
+    pub(crate) fn number(&self) -> u64 {
+        self.number
+    }
+
     pub(crate) fn number_if_readers_are_tasks(&self) -> Option<u64> {
         (self.are_readers_tasks.load(Ordering::Relaxed)).then_some(self.number)
     }
@@ -155,20 +159,26 @@ impl Session {
     #[inline]
     pub fn arena(&self) -> &Arena {
         OWN_ARENAS.with(|own| {
-            for remembered in own {
-                let (number, arena) = remembered.get();
-                if number == self.number {
-                    // SAFETY: the node that holds it is freed with the session, which is borrowed, and no other session has the number.
-                    return unsafe { &*arena };
-                }
+            if own[0].get().0 != self.number {
+                self.remember_arena(own);
             }
-            let arena = self.find_arena();
-            for at in (1..own.len()).rev() {
-                own[at].set(own[at - 1].get());
-            }
-            own[0].set((self.number, std::ptr::from_ref(arena)));
-            arena
+            // SAFETY: the node that holds it is freed with the session, which is borrowed, and no other session has the number.
+            unsafe { &*own[0].get().1 }
         })
+    }
+
+    /// Makes the arena the first one in `own`.
+    #[inline(never)]
+    fn remember_arena(&self, own: &[Cell<(u64, *const Arena)>; ARENAS_REMEMBERED]) {
+        if let Some(remembered) = own.iter().find(|it| it.get().0 == self.number) {
+            own[0].swap(remembered);
+            return;
+        }
+        let arena = self.find_arena();
+        for at in (1..own.len()).rev() {
+            own[at].set(own[at - 1].get());
+        }
+        own[0].set((self.number, std::ptr::from_ref(arena)));
     }
 
     /// The lookup is linear in the number of threads.

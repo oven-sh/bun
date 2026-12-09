@@ -23,5 +23,5 @@ bun_alloc.workspace = true
 bun_core.workspace = true
 bun_wyhash.workspace = true
 bun_ptr.workspace = true
-rustc-hash = "2"
+rustc-hash.workspace = true
 scopeguard.workspace = true

@@ -3359,6 +3359,19 @@ it.each(["hello", "héllo", ""])("sends text/plain for the string body %j after 
   expect(new Response(new Response(body).body, new Response(body)).headers.get("content-type")).toBeNull();
 });
 
+// A tee() branch is a stream that the program made, so its bytes are not a string's.
+it.each([
+  ["hello", "application/octet-stream"],
+  ["", null],
+])("a Blob read from a tee() branch of the string body %j is sent as bytes", async (body, type) => {
+  using server = Bun.serve({
+    port: 0,
+    fetch: async () => new Response(await new Response(new Response(body).body!.tee()[0]).blob()),
+  });
+  const res = await fetch(server.url);
+  expect({ type: res.headers.get("content-type"), text: await res.text() }).toEqual({ type, text: body });
+});
+
 it("unix socket connection in Bun.serve", async () => {
   const unix = join(tmpdir(), "bun." + Date.now() + ((Math.random() * 32) | 0).toString(16) + ".sock");
   using server = Bun.serve({

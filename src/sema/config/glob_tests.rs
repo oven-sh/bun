@@ -56,8 +56,8 @@ fn directory_pattern_matches_paths() {
         b"b",
     ];
     let folders: [&[u8]; 5] = [b"src", b"a", b"node_modules", b".hidden", b"b"];
-    let (deepest, name_step) = if cfg!(miri) { (1, 4) } else { (4, 1) };
-    for spec in specs {
+    let (deepest, name_step, spec_step) = if cfg!(miri) { (1, 4, 6) } else { (4, 1, 1) };
+    for spec in specs.into_iter().step_by(spec_step) {
         for usage in [Usage::Files, Usage::Directories, Usage::Exclude] {
             let prefix_only = usage == Usage::Directories;
             let Some(pattern) = GlobPattern::compile(spec, b"/base", usage, true) else {

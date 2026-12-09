@@ -4699,8 +4699,7 @@ impl Follower<'_, '_, '_> {
             return false;
         };
         let name = atoms.bytes(name);
-        let mut parts = name.rsplit(|&it| it == b'/' || it == b'\\');
-        let last = parts.next().unwrap_or(name);
+        let last = strings::after_last_char(strings::after_last_char(name, b'/'), b'\\');
         let stem = file.own_name.rsplitn(2, |&it| it == b'.').last();
         let stem = stem.unwrap_or(file.own_name);
         !file.own_name.is_empty()
@@ -8099,8 +8098,8 @@ fn name_from_url_of_folder(folder: &[u8], text: &Text) -> Option<Text> {
         return None;
     }
     let mut name = text.clone();
-    let last = name.start.rsplit(|&byte| byte == b'/').next();
-    if name.end.is_none() && matches!(last, Some(b"." | b"..")) {
+    let last = strings::after_last_char(&name.start, b'/');
+    if name.end.is_none() && matches!(last, b"." | b"..") {
         name.start.push(b'/');
     }
     if folder == b"./" && name.start.starts_with(b"../") {

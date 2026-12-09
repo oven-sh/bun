@@ -202,7 +202,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
     }
 
     /// Spawns the script body via the bun-shell or system shell. Exits on
-    /// non-zero, and exits 1 when the shell cannot be spawned or waited for.
+    /// non-zero, and exits 1 when the shell cannot be spawned.
     ///
     /// `passthrough` is `&[Box<[u8]>]` to match `ctx.passthrough` directly.
     pub(crate) fn run_package_script_foreground(
@@ -426,7 +426,16 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 }
                 Global::exit(1);
             }
-            Ok(Err(err)) => Self::run_script_generic_error(name, silent, &err),
+            Ok(Err(err)) => {
+                if !silent {
+                    pretty_errorln!(
+                        "<r><red>error<r>: Failed to run script <b>{}<r>:\n{}",
+                        bstr::BStr::new(name),
+                        err,
+                    );
+                }
+                Global::exit(1);
+            }
             Ok(Ok(result)) => result,
         };
 
@@ -496,23 +505,25 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
                 Global::raise_ignoring_panic_handler_raw(::core::ffi::c_int::from(raw_signal));
             }
 
-            SpawnStatus::Err(ref err) => Self::run_script_generic_error(name, silent, err),
+            // The script ran, and the wait for it failed. A parent process that ignores SIGCHLD
+            // does that to every script: Linux reaps the script itself, and its status is lost.
+            SpawnStatus::Err(ref err) => {
+                if !silent {
+                    pretty_errorln!(
+                        "<r><red>error<r>: Failed to run script <b>{}<r>:\n{}",
+                        bstr::BStr::new(name),
+                        err,
+                    );
+                }
+
+                Output::flush();
+                return Ok(());
+            }
 
             SpawnStatus::Running => panic!("Unexpected state: process is running"),
         }
 
         Ok(())
-    }
-
-    fn run_script_generic_error(name: &[u8], silent: bool, err: &sys::Error) -> ! {
-        if !silent {
-            pretty_errorln!(
-                "<r><red>error<r>: Failed to run script <b>{}<r>:\n{}",
-                bstr::BStr::new(name),
-                err,
-            );
-        }
-        Global::exit(1);
     }
 
     /// Puts a `Transpiler` in `this_transpiler`, primes its resolver/env, reads the

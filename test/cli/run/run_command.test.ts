@@ -66,7 +66,7 @@ describe("bun", () => {
   });
 });
 
-describe.concurrent("a script whose shell cannot be spawned or waited for", () => {
+describe.concurrent("a script whose shell cannot be spawned", () => {
   // A command line over the limit of every platform.
   const big = "echo " + Buffer.alloc(3_000_000, "a").toString();
   const tooBig = isWindows ? "ENAMETOOLONG" : "E2BIG";
@@ -134,16 +134,6 @@ describe.concurrent("a script whose shell cannot be spawned or waited for", () =
       expect(result).toEqual({ stdout: "", failed: failedWith("prego", "E2BIG"), exitCode: 1 });
     },
   );
-
-  // With SIGCHLD ignored, Linux reaps the script itself and bun cannot wait for it. Bun then
-  // treats a script that exited 0 as failed.
-  test.skipIf(!isLinux)("exits 1 when bun can't wait for its pre-script, so the script does not run", async () => {
-    const { tarballs, ...result } = await run(
-      ["bash", "-c", 'trap "" CHLD; exec "$0" "$@"', bunExe(), "run", "--shell=system", "go"],
-      { prego: "echo PRE_RAN", go: "echo MAIN_RAN" },
-    );
-    expect(result).toEqual({ stdout: "PRE_RAN\n", failed: failedWith("prego", "ECHILD"), exitCode: 1 });
-  });
 });
 
 // A working directory can be PATH_MAX - 1 bytes long. A file in it whose own path no longer fits a path buffer

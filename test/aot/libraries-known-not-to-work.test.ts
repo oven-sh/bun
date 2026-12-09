@@ -45,7 +45,7 @@ const rows = section
     rule: /\]\((#[a-z0-9-]+)\)/.exec(rule)?.[1],
   }));
 
-// `steps` keeps the build from knowing that a write runs. A write that always runs stops the build, which is what one row is about.
+// `steps` keeps the build from knowing that a write runs. A write that always runs stops the build.
 const inSteps = (...code: string[]) =>
   `const steps = [${code.map(each => `function () { ${each} }`).join(", ")}];\nfor (const step of steps) step();\n`;
 
@@ -55,8 +55,6 @@ type Program = {
   plain: string;
   /** What the executable prints to stdout, where the row has no message. */
   compiled?: string;
-  /** The messages come from the build, which fails. */
-  stopsBuild?: true;
 };
 
 const programs: Record<string, Program> = {
@@ -289,16 +287,6 @@ const programs: Record<string, Program> = {
     plain: "1\n2\n",
     compiled: "1\n1\n",
   },
-  "@js-temporal/polyfill": {
-    files: {
-      "main.js": `
-        function instant() { return this.getTime(); }
-        Date.prototype.toTemporalInstant = instant;
-        console.log(new Date(5).toTemporalInstant());`,
-    },
-    plain: "5\n",
-    stopsBuild: true,
-  },
   "next": {
     files: {
       "main.js": `
@@ -328,7 +316,7 @@ describe.skipIf(!!unsupported)("libraries that are known not to work", () => {
   test.concurrent.each(rows.filter(row => row.name in programs))(
     "$name",
     async ({ name, sees, rule }) => {
-      const { files, plain, compiled, stopsBuild } = programs[name];
+      const { files, plain, compiled } = programs[name];
       using dir = tempDir("aot-known-libraries", { "package.json": `{ "name": "program" }`, ...files });
       const cwd = String(dir);
       const [before, build] = await Promise.all([
@@ -346,14 +334,6 @@ describe.skipIf(!!unsupported)("libraries that are known not to work", () => {
             : !lines.includes(message),
         );
       };
-      if (stopsBuild) {
-        expect({ missing: missingIn(build.stderr, sees), said: build.stderr }).toEqual({
-          missing: [],
-          said: build.stderr,
-        });
-        expect(build.exitCode).toBe(1);
-        return;
-      }
       expect({ exitCode: build.exitCode, stderr: build.exitCode ? build.stderr : "" }).toEqual({
         exitCode: 0,
         stderr: "",

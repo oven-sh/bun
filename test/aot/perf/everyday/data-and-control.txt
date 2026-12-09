@@ -202,6 +202,11 @@ function turn(i: number): number {
 function turn(i: number): number {
   return new Date(1700000000000 + i * 1000).getTime() % 1000;
 }
+//// date-to-temporal-instant
+const date = new Date(5);
+function turn(i: number): number {
+  return date.toTemporalInstant().epochMilliseconds + (i & 1);
+}
 //// date-parts-utc
 function turn(i: number): number {
   const date = new Date(1700000000000 + i * 60000);

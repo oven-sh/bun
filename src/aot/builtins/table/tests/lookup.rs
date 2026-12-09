@@ -378,7 +378,7 @@ fn members_of_locked_object_are_locked() {
     assert_mutability(&[BuiltinId::ErrorCaptureStackTrace], ConstantUnlessWritten);
 }
 
-const MEMBERS_LEFT_WRITABLE: [BuiltinId; 67] = [
+const MEMBERS_LEFT_WRITABLE: [BuiltinId; 72] = [
     BuiltinId::BufferPoolSize,
     BuiltinId::DateNow,
     BuiltinId::DateParse,
@@ -386,9 +386,14 @@ const MEMBERS_LEFT_WRITABLE: [BuiltinId; 67] = [
     BuiltinId::DatePrototypeToLocaleString,
     BuiltinId::DatePrototypeToLocaleDateString,
     BuiltinId::DatePrototypeToLocaleTimeString,
+    BuiltinId::DatePrototypeToTemporalInstant,
     BuiltinId::IteratorPrototypeChunks,
+    BuiltinId::IteratorPrototypeIncludes,
+    BuiltinId::IteratorPrototypeJoin,
     BuiltinId::IteratorPrototypeWindows,
+    BuiltinId::JSONIsRawJSON,
     BuiltinId::JSONParse,
+    BuiltinId::JSONRawJSON,
     BuiltinId::JSONStringify,
     BuiltinId::MapGroupBy,
     BuiltinId::MapPrototypeGetOrInsert,

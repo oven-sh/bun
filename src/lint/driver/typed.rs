@@ -8,9 +8,10 @@
 //!
 //! # Rules of JavaScript plugins
 //!
-//! They don't get types, and a thread that checks types has no realm to run them in. So the threads that have one run
-//! them on every file before it's checked ([`run_js_rules_first`]), and the thread that lints the file with types
-//! takes what they reported from there.
+//! They don't get types, and a thread that checks types has no realm to run them in. If nearly every thread has a
+//! realm, those threads run them on the files before the type check ([`run_js_rules_first`]), and the thread that lints
+//! a file with types takes what they reported from there. Otherwise that thread hands the file to a thread that has a
+//! realm and waits for it.
 //!
 //! # Fixes
 //!
@@ -931,8 +932,8 @@ fn run_js_rules_first(
             let id = RuleId::Js(Arc::clone(&it.configured.rule));
             it.severity != Severity::Off && filter.is_none_or(|runs| runs(&id, it.severity))
         };
-        // A file that's in no program is handed to that parser. A heavy file would keep the first realm busy while
-        // nothing else runs.
+        // With another parser, a file that's in no program isn't linted here. A heavy file would keep the first realm
+        // busy while nothing else runs.
         config.language.parser != Parser::Other
             && size_of(index) < HEAVY as u64
             && config.js_rules.iter().any(runs)
@@ -941,13 +942,17 @@ fn run_js_rules_first(
     if for_realms.is_empty() {
         return Vec::new();
     }
-    let started = std::time::Instant::now();
+    let started = context.timing.now();
     // Slowest first, so no thread starts a slow file when the others are nearly done.
     bun_lint::utils::sort::sort_by_cached_key(&mut for_realms, |&index| {
         std::cmp::Reverse(size_of(index))
     });
     let done: Vec<JsSlot> = files.iter().map(|_| JsSlot::new(None)).collect();
     let run = |at: usize| {
+        // No realm could start. The thread that lints the file reports why.
+        if !context.js_plugins.thread_has_realm() {
+            return;
+        }
         let (file, slot) = (&files[for_realms[at]], &done[for_realms[at]]);
         let read = context.timing.now();
         let text = match already_read.get(&from_native(file.path)) {
@@ -965,8 +970,7 @@ fn run_js_rules_first(
         context.run_js_rules(file.path, &text, file.config, slot);
     };
     (context.js_plugins).for_each(for_realms.len(), &|_| false, &run);
-    let elapsed = started.elapsed().as_nanos() as u64;
-    (context.timing.js_rules_first).fetch_add(elapsed, std::sync::atomic::Ordering::Relaxed);
+    (context.timing).add(&context.timing.js_rules_first, started);
     done
 }
 

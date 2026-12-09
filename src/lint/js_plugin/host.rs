@@ -377,6 +377,11 @@ impl<'e> Host<'e> {
         self.engine.work_off(work, meanwhile)
     }
 
+    /// [`Engine::thread_has_realm`]
+    pub fn thread_has_realm(&self) -> bool {
+        self.engine.thread_has_realm()
+    }
+
     /// [`Engine::realms_that_fit`]
     pub fn realms_that_fit(&self) -> usize {
         self.engine.realms_that_fit()

@@ -1000,8 +1000,8 @@ impl Run<'_> {
             }
             let (targets, files): (Vec<&Target>, Vec<Typed>) = with_types.into_iter().unzip();
             // The type check only starts when those rules are done, and until then the threads without a realm have
-            // nothing to do. On 12 cores that took 16 % off a run with 9 realms and 12 threads and 10 % off one with 6
-            // and 8. With 6 and 12 it changed nothing, and a run with 3 and 8 took 14 % longer.
+            // nothing to do. Measured on 12 cores, a run with 9 realms for 12 threads or 6 for 8 got 10 to 16 % shorter,
+            // one with 6 for 12 stayed the same, and one with 3 for 8 got 14 % longer.
             let threads = pool.threads();
             let js_rules_first = 3 * realms_for(size, threads) >= 2 * threads;
             let linted = typed::lint(

@@ -10,7 +10,7 @@ use bun_sema::hir::{
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::resolve::JsxSettings;
 use bun_sema::session::Arena;
-use bun_sort_by_number::{SortByNumber, number_of_pair};
+use bun_sort::{SortByNumber, number_of_pair};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Debug)]

@@ -907,6 +907,7 @@ impl<const FOR_PARENTS: bool, V: FnMut(Node) -> bool + ?Sized> Children<'_, '_, 
             || self.span(func.params)
             || self.one(func.ret)
             || self.one(self.file.jsdoc_type(JsDocTypeOwner::Fn(f)))
+            || self.one(self.file.jsdoc_type(JsDocTypeOwner::Arguments(f)))
             || match func.body {
                 FnBody::None => false,
                 FnBody::Block(_) => self.one(node.with(Part::Body)),
@@ -1446,9 +1447,14 @@ impl<'s> File<'s> {
                     break Some(depths[at]);
                 }
                 below.push(at);
-                match rows[at] {
+                let mut parent = rows[at];
+                // A part may be around its own HIR node (`Part::Span`).
+                while parent.is_some() && parent.part().is_some() {
+                    parent = self.parent_of_part(parent);
+                }
+                match parent {
                     Node::NONE => break None,
-                    parent => at = parent.row().idx(),
+                    parent => at = parent.idx(),
                 }
             };
             while let Some(node) = below.pop() {
@@ -1724,6 +1730,14 @@ impl<'s> File<'s> {
     /// True for `<T>operand`, which starts before its operand (parentheses included), and false for `operand as T`.
     pub(crate) fn is_type_assertion(&self, e: ExprId, operand: ExprId) -> bool {
         self[e].pos < open_parenthesis(self, operand).unwrap_or(self[operand].pos)
+    }
+
+    /// True if the const assertion `e` was made from a `@type {const}` tag (`makeNewCast`), so nothing of it but its
+    /// operand is in the source.
+    pub(crate) fn is_reparsed_const_assertion(&self, e: ExprId, operand: ExprId) -> bool {
+        let last = parentheses_around(self, operand).last();
+        let (pos, end) = last.map_or((self[operand].pos, self[operand].end), |p| (p.1, p.2));
+        (self[e].pos, self[e].end) == (pos, end)
     }
 
     /// Returns the position of the `:` of the `JsxNamespacedName` that starts at `pos`, or `None` if the name there is
@@ -2069,6 +2083,11 @@ impl<'s> File<'s> {
                 .get(kind as usize)
                 .map_or(Kind::Unknown, |&kind| kind),
         }
+    }
+
+    /// `kind` for a check that runs in almost every file, and would make each of them allocate `known_kinds`.
+    pub(crate) fn kind_uncached(&self, node: Node) -> Kind {
+        self.kind_from_hir(node)
     }
 
     /// Returns the kind of each HIR node that `kind` has computed, and 0, which is `Kind::Unknown`, for the others.
@@ -3095,8 +3114,8 @@ impl File<'_> {
 
     /// `IsPrologueDirective`
     fn is_prologue_directive(&self, node: Node) -> bool {
-        self.kind(node) == Kind::ExpressionStatement
-            && self.kind(self.expression(node)) == Kind::StringLiteral
+        self.kind_uncached(node) == Kind::ExpressionStatement
+            && self.kind_uncached(self.expression(node)) == Kind::StringLiteral
     }
 
     /// `FindUseStrictPrologue`
@@ -3873,6 +3892,29 @@ impl File<'_> {
             _ => ControlFlow::Continue(()),
         });
         found.is_some()
+    }
+
+    /// See `Checker::unchecked_jsdoc_types`.
+    pub(crate) fn unchecked_jsdoc_types(&self) -> &RangeSet<Box<[TextRange]>> {
+        self.lazy.cells.unchecked_jsdoc_ranges.get_or_init(|| {
+            if !self.is_js {
+                return RangeSet::new(std::iter::empty()).into_boxed();
+            }
+            let assigned = self.jsdoc_types.iter().map(|assigned| assigned.1);
+            let operands = self.types.iter().filter_map(|node| match node.kind {
+                TypeNodeKind::JSDoc {
+                    ty,
+                    kind: JSDocTypeKind::Optional | JSDocTypeKind::Variadic,
+                    ..
+                } => Some(ty),
+                _ => None,
+            });
+            RangeSet::new(assigned.chain(operands).map(|ty| TextRange {
+                pos: self[ty].pos,
+                end: self[ty].end,
+            }))
+            .into_boxed()
+        })
     }
 
     fn type_query_ranges(&self) -> &RangeSet<Box<[TextRange]>> {

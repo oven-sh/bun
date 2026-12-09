@@ -40,6 +40,7 @@ pub struct Span {
     pub start: u32,
     pub end: u32,
 }
+bun_sort::number_key! { Span: (FileId, u32, u32), |it| (it.file, it.start, it.end); }
 
 impl Span {
     pub fn of_node(hir: &File<'_>, file: FileId, node: NodeData) -> Span {

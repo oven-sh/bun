@@ -103,6 +103,7 @@ using namespace JSC;
     macro(hostname) \
     macro(httpOnly) \
     macro(ignoreBOM) \
+    macro(ignoresNonReadEvents) \
     macro(importer) \
     macro(inherits) \
     macro(initialExports) \
@@ -228,6 +229,7 @@ using namespace JSC;
 // ordinary property that nothing lists: a Proxy reads and writes it on its target, without a trap. Keep this list sorted.
 #define BUN_MODULE_PRIVATE_IDENTIFIERS_EACH_PROPERTY_NAME(macro) \
     macro(exchange) \
+    macro(ignoresNonReadEvents) \
     macro(isOpen) \
     macro(isPrepared) \
     macro(ownReadableState) \

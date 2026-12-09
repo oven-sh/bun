@@ -43,7 +43,7 @@ const dir = String(
       import http from "node:http";
       import https from "node:https";
       export function serve() {
-        const server = Bun.serve({ port: control.httpPort, fetch: () => new Response("graph " + TAG) });
+        const server = Bun.serve({ hostname: "127.0.0.1", port: control.httpPort, fetch: () => new Response("graph " + TAG) });
         control.httpPort = server.port;
         const watch = setInterval(() => { if (control.stop) { clearInterval(watch); server.stop(true); } }, 1);
       }
@@ -87,7 +87,7 @@ const dir = String(
       // A stop() that waits for a request nobody answers, with a reaction that reaches the server.
       export async function stopThatWaitsForARequest() {
         const asked = Promise.withResolvers();
-        const server = Bun.serve({ port: control.httpPort, fetch() { asked.resolve(); return new Promise(() => {}); } });
+        const server = Bun.serve({ hostname: "127.0.0.1", port: control.httpPort, fetch() { asked.resolve(); return new Promise(() => {}); } });
         fetch("http://127.0.0.1:" + server.port + "/").catch(asked.reject);
         await asked.promise;
         server.stop().then(() => control.heard.push("stopped " + server.id));

@@ -1,4 +1,5 @@
 use crate::mal_prelude::*;
+use bun_sort::SortByNumber;
 use core::sync::atomic::Ordering;
 
 use crate::Error as BunError;
@@ -1787,31 +1788,18 @@ impl<'a> LinkerContext<'_, 'a> {
 
         let enable_source_maps =
             self.options.source_maps != SourceMapOption::None && !source_index.is_runtime();
-        let result = if enable_source_maps {
-            js_printer::print_with_writer::<&mut js_printer::BufferPrinter, true>(
-                &mut printer,
-                alloc,
-                ast.target,
-                &printer_ast,
-                source,
-                print_options,
-                ast.import_records.as_slice(),
-                parts_to_print,
-                r,
-            )
-        } else {
-            js_printer::print_with_writer::<&mut js_printer::BufferPrinter, false>(
-                &mut printer,
-                alloc,
-                ast.target,
-                &printer_ast,
-                source,
-                print_options,
-                ast.import_records.as_slice(),
-                parts_to_print,
-                r,
-            )
-        };
+        let result = js_printer::print_with_writer(
+            &mut printer,
+            alloc,
+            ast.target,
+            &printer_ast,
+            source,
+            print_options,
+            ast.import_records.as_slice(),
+            parts_to_print,
+            r,
+            enable_source_maps,
+        );
 
         // `defer writer.* = printer.ctx;`
         *writer = printer.ctx;
@@ -2171,7 +2159,7 @@ impl LinkerContext<'_, '_> {
                 asked @ LoadedFiles::AskedOnce => {
                     let mut files = Vec::new();
                     self.for_each_file_loaded_by(source_index, |other| files.push(other));
-                    files.sort_unstable();
+                    files.sort_numbers();
                     files.dedup();
                     files.iter().copied().for_each(&mut load);
                     *asked = LoadedFiles::Listed(files.into_boxed_slice());

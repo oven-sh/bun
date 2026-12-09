@@ -712,10 +712,16 @@ const disconnected = new Promise(function poll(resolve) {
   if (require("node:fs").existsSync("disconnected")) resolve();
   else if (Date.now() < deadline) setImmediate(poll, resolve);
 });`;
+// The end of the channel and the end of the process reach a busy primary in either order, in Node too.
+const exitBehindDisconnect = `
+process.on("exit", () => {
+  const deadline = Date.now() + 120_000;
+  while (!process.getBuiltinModule("node:fs").existsSync("disconnected") && Date.now() < deadline);
+});`;
 
 describe.concurrent("worker.disconnect() right after fork()", () => {
   test("lets the worker say that it is online and send", async () => {
-    const job = { "job.js": `require("node:cluster"); process.send("ready");` };
+    const job = { "job.js": `${exitBehindDisconnect} require("node:cluster"); process.send("ready");` };
     expect(await runWorker(`worker.disconnect();`, job)).toEqual({
       stdout: ["online, ready, disconnect, exit 0"],
       stderr: "",
@@ -725,7 +731,10 @@ describe.concurrent("worker.disconnect() right after fork()", () => {
 
   test.each(["job.js", "job.mjs"])("delivers what was sent before it, to %s without node:cluster too", async name => {
     const send = `worker.send(Buffer.alloc(2 << 20, "x").toString()); worker.disconnect();`;
-    const job = { [name]: `process.on("message", message => console.log(message.length)); process.send("ready");` };
+    const job = {
+      [name]: `${exitBehindDisconnect}
+      process.on("message", message => console.log(message.length)); process.send("ready");`,
+    };
     expect(await runWorker(send, job)).toEqual({
       stdout: [String(2 << 20), "ready, disconnect, exit 0"],
       stderr: "",
@@ -827,16 +836,18 @@ test.concurrent.each([
     worker.send({ cmd: "NODE_example" }, ${handle}, () => server.close());
   });`;
   const job = {
-    "job.js": `
-    setTimeout(() => process.exit(1), 120_000);
+    "job.js": `${exitBehindDisconnect}
+    const timeout = setTimeout(() => process.exit(1), 120_000);
     process.on("internalMessage", (message, handle) => {
       if (message.cmd !== "NODE_example") return;
       console.log(String(handle?.constructor.name));
-      process.exit(0);
+      clearTimeout(timeout);
+      handle?.close();
+      process.disconnect();
     });`,
   };
   const result = await runWorker(send, job);
-  // node:net loads node:cluster. On Windows its 'online' still waits behind the ack when the worker exits.
+  // node:net loads node:cluster. On Windows its 'online' can still wait behind the ack when the worker leaves.
   result.stdout = result.stdout.map(line => line.replace("online, ", ""));
   expect(result).toEqual({ stdout: [received, "disconnect, exit 0"], stderr: "", exitCode: 0 });
 });

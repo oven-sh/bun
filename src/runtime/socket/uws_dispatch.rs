@@ -255,28 +255,31 @@ pub(crate) extern "C" fn us_dispatch_server_identity(
     ssl: &mut bun_boringssl_sys::SSL,
 ) -> c_int {
     use bun_boringssl::ServerIdentity::Unchecked;
+    use bun_removable_features::removable_body_behind_value;
     let socket = NewSocketHandler::from(s);
     macro_rules! ask_owner {
-        ($($Owner:ty => $check:path,)*) => {
+        ($($feature:ident, $Owner:ty => $check:path,)*) => {
             match s.kind() {
-                // SAFETY: the kind of that handler.
-                SocketKind::HttpClientTls => unsafe {
-                    http_context::Handler::<true>::server_identity(socket, ssl)
-                },
-                $(<$Owner as SocketOwner<true>>::KIND => socket
-                    .ext::<SocketOwnerRef<$Owner, true>>()
-                    // SAFETY: the kind says what the ext holds. A name check runs no script and closes nothing.
-                    .and_then(|ext| unsafe { (*ext).with_owner(|owner| $check(owner, ssl)) })
-                    .unwrap_or(Unchecked),)*
+                SocketKind::HttpClientTls => removable_body_behind_value!(HttpClient, {
+                    // SAFETY: the kind of that handler.
+                    unsafe { http_context::Handler::<true>::server_identity(socket, ssl) }
+                }),
+                $(<$Owner as SocketOwner<true>>::KIND => removable_body_behind_value!($feature, {
+                    socket
+                        .ext::<SocketOwnerRef<$Owner, true>>()
+                        // SAFETY: the kind says what the ext holds. A name check runs no script and closes nothing.
+                        .and_then(|ext| unsafe { (*ext).with_owner(|owner| $check(owner, ssl)) })
+                        .unwrap_or(Unchecked)
+                }),)*
                 _ => Unchecked,
             }
         };
     }
     let verdict = ask_owner! {
-        NewHttpUpgradeClient<true> => NewHttpUpgradeClient::server_identity,
-        PostgresSQLConnection => PostgresSQLConnection::server_identity,
-        JSMySQLConnection => JSMySQLConnection::server_identity,
-        Hold => js_valkey::SocketHandler::<true>::server_identity,
+        WebSocket, NewHttpUpgradeClient<true> => NewHttpUpgradeClient::server_identity,
+        Sql, PostgresSQLConnection => PostgresSQLConnection::server_identity,
+        Sql, JSMySQLConnection => JSMySQLConnection::server_identity,
+        Valkey, Hold => js_valkey::SocketHandler::<true>::server_identity,
     };
     verdict as c_int
 }

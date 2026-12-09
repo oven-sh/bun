@@ -117,8 +117,6 @@ impl BuildCommand {
         let this_transpiler: &mut transpiler::Transpiler<'static> = arena.alloc(
             transpiler::Transpiler::init(arena, log, ctx.args.clone(), None)?,
         );
-        let args = &this_transpiler.options.transform_options;
-        bun_options_types::context::set_shared_args(std::sync::Arc::clone(args));
         bun_core::asan::register_root_region(
             std::ptr::from_ref::<transpiler::Transpiler>(this_transpiler).cast(),
             core::mem::size_of::<transpiler::Transpiler>(),
@@ -520,7 +518,7 @@ impl BuildCommand {
         }
 
         this_transpiler.configure_defines()?;
-        this_transpiler.configure_linker();
+        this_transpiler.configure_from_tsconfig();
 
         // After configure_defines(): downloading the target reads proxy/TLS settings from the loaded env.
         this_transpiler.options.compile_target_builtins = if ctx.bundler_options.compile

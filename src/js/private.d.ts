@@ -25,27 +25,6 @@ declare module "bun" {
         foundRows?: boolean;
         transform?: any;
       };
-
-    /**
-     * Represents the result of the `parseOptions()` function in the sqlite path
-     */
-    type DefinedSQLiteOptions = Define<Bun.SQL.SQLiteOptions> & {
-      filename: string;
-      transform?: import("internal/sql/shared").Transform;
-    };
-
-    /**
-     * Represents the result of the `parseOptions()` function in the postgres, mysql or mariadb path
-     */
-    type DefinedPostgresOrMySQLOptions = Define<Bun.SQL.PostgresOrMySQLOptions, "max" | "prepare"> & {
-      sslMode: import("internal/sql/options").SSLMode;
-      channelBinding: ChannelBinding;
-      foundRows: boolean;
-      query: string;
-      transform?: import("internal/sql/shared").Transform;
-    };
-
-    type DefinedOptions = DefinedSQLiteOptions | DefinedPostgresOrMySQLOptions;
   }
 }
 
@@ -2413,6 +2392,19 @@ declare namespace $Node {
       autoHeaderBits: number,
       keepAliveTimeoutSecs: number,
     ): number | undefined;
+    /** `writeHeadAndWrite` where the arguments are the usual ones. `undefined`: nothing was written. */
+    writeFirstChunk(
+      statusCode: number,
+      statusMessage: string | undefined,
+      headers: string[],
+      chunk: HttpChunk | null | undefined,
+      encoding: string | null | undefined,
+      strictContentLength: number | undefined,
+      autoHeaderBits: number,
+      keepAliveTimeoutSecs: number,
+    ): number | undefined;
+    /** `end()` behind a body that has been written whole. `undefined`: nothing was done. */
+    endWrittenBody(strictContentLength: number | undefined): number | undefined;
     /** `NodeHTTPBodyReadState` */
     readonly hasBody: number;
     /** `event` is a `NodeHTTPResponseAbortEvent`. */
@@ -2434,7 +2426,7 @@ declare namespace $Node {
   /** The native class `NodeHTTPServerSocket` (src/jsc/bindings/node/JSNodeHTTPServerSocket.cpp): one connection. */
   interface NodeHTTPServerSocket {
     /** With the socket: the connection is open, and it's the socket's from here on. */
-    onclose: ((left?: HttpServerSocket) => void) | undefined;
+    onclose: ((left?: HttpServerSocket, head?: Buffer) => void) | undefined;
     duplex: HttpServerSocket | null;
     readonly closed: boolean;
     readonly response: NodeHTTPResponse | null;
@@ -2463,7 +2455,7 @@ declare namespace $Node {
     _idleTimeout: number;
   }
 
-  /** What `Bun.serve()` returns: the native classes `HTTPServer`, `HTTPSServer`, `DebugHTTPServer`, `DebugHTTPSServer`. */
+  /** What `Bun.serve()` returns: the native classes `HTTPServer` and `HTTPSServer`. */
   interface NativeHTTPServer {
     readonly address: SocketAddressInfo | string | null;
     readonly hostname: string | undefined;

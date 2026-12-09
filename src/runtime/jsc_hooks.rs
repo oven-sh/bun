@@ -35,6 +35,7 @@ use bun_jsc::{
 use bun_ast::ImportKind;
 use bun_ast::Loader;
 use bun_bundler::options::{self, ModuleType};
+use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_resolve_builtins::Module as HardcodedModule;
 use bun_resolver::fs as Fs;
 use bun_resolver::node_fallbacks;
@@ -330,7 +331,7 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
                 .is_some_and(|program| program.allows_code_from_disk)
         });
         if reads_tsconfig {
-            t.configure_linker();
+            t.configure_from_tsconfig();
         }
     });
 
@@ -602,9 +603,10 @@ fn continue_load<'a>(
     unsafe {
         (*transpiler).options.test_file_imports_vitest = false;
         if (*transpiler).options.rewrite_jest_for_tests {
-            (*transpiler).options.own_test_globals =
+            (*transpiler).options.own_test_globals = removable_body_behind_value!(Test, {
                 crate::test_runner::jest::Jest::own_globals(global)
-                    .map_err(|_| bun_jsc::CrateError::JSError)?;
+            })
+            .map_err(|_| bun_jsc::CrateError::JSError)?;
         }
     }
 
@@ -822,6 +824,7 @@ fn auto_tick(vm: &VirtualMachine) {
             // Before `get_timeout`: the first call arms the idle GC timer, and a
             // timer armed after the poll deadline is computed is not in that deadline.
             el.process_gc_timer();
+            trim_pipe_read_scratch(vm, loop_);
             // `get_timeout` reads CLOCK_MONOTONIC to compare against the timer heap; hand that
             // same reading to the tick for the park hook's idle-sweep rate limit. It is lazy,
             // and so is the hook: NOW_NS_UNKNOWN means it took none.
@@ -842,6 +845,15 @@ fn auto_tick(vm: &VirtualMachine) {
     vm.on_after_event_loop();
     // SAFETY: `vm.global` is set during `VirtualMachine::init` and outlives the VM.
     let _ = unsafe { (*vm.global.get()).handle_rejected_promises() };
+}
+
+#[inline]
+fn trim_pipe_read_scratch(vm: &VirtualMachine, loop_: &bun_uws::Loop) {
+    if let Some(rare) = vm.rare_data.get()
+        && let Some(due) = rare.pipe_read_scratch.trim_if_due()
+    {
+        loop_.internal_loop_data.wake_to_trim_scratch(due);
+    }
 }
 
 fn run_pending_test_step(global: &JSGlobalObject) {
@@ -889,6 +901,7 @@ fn auto_tick_active(vm: &VirtualMachine) {
         if loop_.is_active() {
             // Before `get_timeout` — see the matching call in `auto_tick`.
             el.process_gc_timer();
+            trim_pipe_read_scratch(vm, loop_);
             // `get_timeout` reads CLOCK_MONOTONIC to compare against the timer heap; hand that
             // same reading to the tick for the park hook's idle-sweep rate limit. It is lazy,
             // and so is the hook: NOW_NS_UNKNOWN means it took none.
@@ -1025,7 +1038,6 @@ fn body_mixin_get_blob(
     global: &JSGlobalObject,
 ) -> bun_jsc::JsResult<Option<JSValue>> {
     use crate::webcore::body::{Action, BodyMixin as _};
-    use bun_removable_features::removable_body_behind_value;
     let cx = global.js_thread_of_caller();
     if let Some(resp) = value.as_class_ref::<crate::webcore::Response>() {
         return removable_body_behind_value!(Bodies, {
@@ -1375,7 +1387,9 @@ fn cancel_timers(vm: &VirtualMachine, only: Option<&bun_jsc::ScriptExecutionCont
         return;
     }
     // Fake-timer state lives in the per-thread `timer::All`, so it would outlive this global.
-    all.fake_timers.forget_realm(vm.global());
+    if !is_removed(Feature::Test) {
+        removable_body_behind_value!(Test, { all.fake_timers.forget_realm(vm.global()) });
+    }
     all.cancel_all_timeout_objects();
 }
 
@@ -1442,6 +1456,16 @@ fn retroactively_report_discovered_tests(
     agent: &bun_jsc::debugger::TestReporterHandle,
     next_test_id: i32,
 ) -> i32 {
+    if crate::test_runner::jest::Jest::runner().is_none() {
+        return next_test_id;
+    }
+    removable_body_behind_value!(Test, { report_tests_of_active_file(agent, next_test_id) })
+}
+
+fn report_tests_of_active_file(
+    agent: &bun_jsc::debugger::TestReporterHandle,
+    next_test_id: i32,
+) -> i32 {
     use crate::test_runner::bun_test::{Phase, ScopeId, TestScheduleEntry, clone_active_strong};
     use bun_jsc::debugger::TestType;
     use bun_ptr::CellExt as _;
@@ -1504,7 +1528,7 @@ fn retroactively_report_discovered_tests(
 /// line state before user `console.log` output interleaves with it.
 fn console_on_before_print() {
     if let Some(runner) = crate::test_runner::jest::Jest::runner() {
-        runner.bun_test_root.on_before_print();
+        removable_body_behind_value!(Test, { runner.bun_test_root.on_before_print() });
     }
 }
 
@@ -3764,7 +3788,9 @@ fn transpile_file<const DATA_ONLY: bool>(
             ModuleType::Cjs => ResolvedSourceTag::PackageJsonTypeCommonjs,
             ModuleType::Unknown => ResolvedSourceTag::Javascript,
         };
-        let loaded = crate::read_ahead::load(jsc_vm, specifier, &lr.path, loader, module_type, tag);
+        let loaded = removable_body_behind_value!(LintModuleLoading, {
+            crate::read_ahead::load(jsc_vm, specifier, &lr.path, loader, module_type, tag)
+        });
         if let Some(loaded) = loaded {
             *ret = ErrorableResolvedSource::ok(loaded);
             return ptr::null_mut();

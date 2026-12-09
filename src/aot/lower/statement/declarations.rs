@@ -167,6 +167,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             self.names_that_maker_stores_under = names;
         }
         let dynamic_scope = bound.dynamic_lookup_scope(NodeData::Pat(decl.pat));
+        if dynamic_scope.is_none() && self.try_bind_parts_of_value(decl.pat, initializer) {
+            return;
+        }
         let target = dynamic_scope.map(|_| self.resolve_pattern_target(decl.pat));
         let value = match hir[decl.pat].kind {
             PatKind::Ident(_)

@@ -5,22 +5,24 @@
 
 mod arithmetic;
 mod rules;
+mod store;
 
 use std::rc::Rc;
 
 use bun_sema::atom::Atom;
 use bun_sema::bind::Parent;
 use bun_sema::check::aot::{
-    LayoutTag, MemberLookup, MemberName, ObjectMember, ObjectMemberKind, PositionTypes, ShapeKind,
-    TupleElementKind, WrittenType,
+    LayoutTag, MemberLookup, MemberName, ObjectMember, ObjectMemberKind, ObjectOrigin, ShapeKind,
+    TupleElementKind,
 };
 use bun_sema::hir::{
-    BinOp, Chain, ExprFlags, ExprId, ExprKind, MemberKey, PropId, PropKey, PropKind,
+    Chain, ExprFlags, ExprId, ExprKind, MemberKey, PatId, PatKind, PropKey, PropKind,
 };
 use rustc_hash::FxHashMap;
 use smallvec::{SmallVec, smallvec};
 
 use self::rules::UseOfValue;
+use self::store::WrittenValue;
 use super::member::{PropertyName, Reference, emit_member_read};
 use super::{CheckerTypeId, FileLowering, FunctionLowering, object};
 use crate::diagnostic_codes::Code;
@@ -38,6 +40,7 @@ enum Leaf {
 }
 
 /// A value or a part of one.
+#[derive(Clone)]
 pub(super) struct Part {
     ty: CheckerTypeId,
     /// None in a tuple and for the whole.
@@ -53,13 +56,12 @@ impl Part {
         self.parts.first().is_some_and(|part| part.name.is_none())
     }
 
-    fn for_each_leaf(&self, visit: &mut dyn FnMut(Leaf, u32)) {
-        if let Some(leaf) = self.leaf {
-            visit(leaf, self.offset);
-        }
-        for part in &self.parts {
-            part.for_each_leaf(visit);
-        }
+    fn is_flat(&self) -> bool {
+        self.parts.iter().all(|part| part.leaf.is_some())
+    }
+
+    fn names(&self) -> impl Iterator<Item = Atom> {
+        self.parts.iter().filter_map(|part| part.name)
     }
 }
 
@@ -68,22 +70,31 @@ pub(super) struct ValueType {
     description: Vec<u8>,
 }
 
-/// An expression, and the property whose value it is.
-type Written = (ExprId, Option<(Atom, PropId)>);
-
-/// A literal whose leaves are evaluated, in order, and which is not made.
-pub(super) struct WrittenValue {
-    ty: Rc<ValueType>,
-    leaves: SmallVec<[ValueId; 8]>,
-}
-
-/// Of `node.loc.start.line`, the root is `node.loc`, and the links are the other two accesses, the last one first.
+/// Of `node.loc.start.line`, the holder is `node`, the root `node.loc`, and the links the other two accesses, the last one first.
 struct Path {
+    holder: ExprId,
     root: ExprId,
     links: SmallVec<[ExprId; 4]>,
     name: Atom,
     ty: Rc<ValueType>,
+    /// Whether the rules apply.
     is_of_exact: bool,
+}
+
+/// A part of what a holder has under a key. `place` is 0 unless that is embedded, and counts until code runs.
+pub(super) struct Located {
+    holder: ValueId,
+    key: PropertyKeyId,
+    place: ValueId,
+    part: Part,
+}
+
+impl Located {
+    pub(super) fn under(&self, name: Atom) -> Option<Located> {
+        let mut parts = self.part.parts.iter();
+        let part = parts.find(|it| it.name == Some(name))?.clone();
+        Some(Located { part, ..*self })
+    }
 }
 
 #[derive(Default)]
@@ -131,6 +142,11 @@ impl FileLowering<'_, '_, '_, '_> {
     fn may_be_exact(&mut self, ty: CheckerTypeId) -> bool {
         let alternatives = self.alternatives_of(ty);
         alternatives.iter().any(|&ty| self.is_exact(ty))
+    }
+
+    fn may_be_value(&mut self, ty: CheckerTypeId) -> bool {
+        let alternatives = self.alternatives_of(ty);
+        (alternatives.iter()).any(|&ty| self.queries.has_layout_tag(ty, LayoutTag::Value))
     }
 
     fn leaf_of(&mut self, ty: CheckerTypeId) -> Option<Leaf> {
@@ -243,10 +259,10 @@ impl FileLowering<'_, '_, '_, '_> {
         if let Some(known) = self.exact_types.values.get(&declared) {
             return Some(known.clone());
         }
-        let alternatives = self.alternatives_of(declared);
-        if !(alternatives.iter()).any(|&ty| self.queries.has_layout_tag(ty, LayoutTag::Value)) {
+        if !self.may_be_value(declared) {
             return None;
         }
+        let alternatives = self.alternatives_of(declared);
         let mut described = alternatives.iter().map(|&ty| {
             let mut out = Describing::default();
             let whole = self.describe_part(ty, None, &mut out)?;
@@ -282,18 +298,79 @@ impl FileLowering<'_, '_, '_, '_> {
         }
     }
 
-    /// For `node.loc`: the name, the type of the value, and whether `node` may be an `Exact`.
-    fn find_value_at(&mut self, access: ExprId) -> Option<(Atom, Rc<ValueType>, bool)> {
-        let (object, key) = self.hir.member_key(access)?;
+    /// As in `lower_static_member`. The object of such an access, a module for one, may not exist when the program runs.
+    fn is_read_without_its_object(&mut self, access: ExprId) -> bool {
+        let modules = self.inputs.modules;
+        self.is_statically_resolved(access)
+            || modules.member_binding(self.file, access).is_some()
+            || modules.member(self.file, access).is_some()
+            || modules.answer_member(self.file, access).is_some()
+            || self.find_data_member_read(access).is_some()
+    }
+
+    /// The path without links that `node.loc` is.
+    fn find_value_at(&mut self, root: ExprId) -> Option<Path> {
+        let (holder, key) = self.hir.member_key(root)?;
         let name = self.name_written_by(key)?;
-        if matches!(self.hir[object].kind, ExprKind::Super) || self.is_statically_resolved(access) {
+        if matches!(self.hir[holder].kind, ExprKind::Super) || self.is_read_without_its_object(root)
+        {
             return None;
         }
-        let holder = self.queries.expression_type(object).ok()?;
-        let value = self.find_value_under(holder, name)?;
-        let alternatives = self.alternatives_of(holder);
-        let is_inner = |&ty: &CheckerTypeId| self.queries.has_layout_tag(ty, LayoutTag::Value);
-        (!alternatives.iter().any(is_inner)).then(|| (name, value, self.may_be_exact(holder)))
+        let own = self.queries.expression_type(holder).ok()?;
+        let ty = self.find_value_held_by(own, name)?;
+        Some(Path {
+            holder,
+            root,
+            links: SmallVec::new(),
+            name,
+            ty,
+            is_of_exact: self.may_be_exact(own),
+        })
+    }
+
+    /// None for a value inside another, and in an instance of a class.
+    fn find_value_held_by(&mut self, own: CheckerTypeId, name: Atom) -> Option<Rc<ValueType>> {
+        let created_as = self.find_exact_type_behind(own).unwrap_or(own);
+        let ty = self.find_value_under(created_as, name)?;
+        let is_instance = self.alternatives_of(own).into_iter().all(|it| {
+            let kind = self.queries.type_shape(it).map(|shape| shape.kind);
+            matches!(kind, Ok(ShapeKind::Class(_)))
+        });
+        (!is_instance && !self.may_be_value(own)).then_some(ty)
+    }
+
+    fn find_whole_path(&mut self, mut expression: ExprId) -> Option<Path> {
+        while let ExprKind::NonNull(operand) = self.hir[expression].kind {
+            expression = operand;
+        }
+        self.find_path(expression, false)
+    }
+
+    /// Behind `satisfies` and a generic function, a literal that was created as an `Exact` has its own type.
+    fn find_exact_type_behind(&mut self, ty: CheckerTypeId) -> Option<CheckerTypeId> {
+        if !matches!(self.queries.type_shape(ty).ok()?.kind, ShapeKind::Object) {
+            return None;
+        }
+        match self.queries.object_origin(ty) {
+            ObjectOrigin::ObjectLiteral { file, expression } if file == self.file => {
+                self.exact_type_of_literal(expression)
+            }
+            _ => None,
+        }
+    }
+
+    fn find_value_referred_to(
+        &mut self,
+        reference: &Reference,
+    ) -> Option<((ValueId, PropertyKeyId), Path)> {
+        match *reference {
+            Reference::Property {
+                object,
+                name: PropertyName::Constant(key),
+                access: Some(access),
+            } if self.has_exact_types() => Some(((object, key), self.find_value_at(access)?)),
+            _ => None,
+        }
     }
 
     fn find_path(&mut self, access: ExprId, is_in_chain: bool) -> Option<Path> {
@@ -301,14 +378,9 @@ impl FileLowering<'_, '_, '_, '_> {
         let mut links: SmallVec<[ExprId; 4]> = SmallVec::new();
         let mut root = access;
         while links.len() < MOST_PARTS_OF_VALUE && (is_in_chain || !self.is_chain_root(root)) {
-            if let Some((name, ty, is_of_exact)) = self.find_value_at(root) {
-                return Some(Path {
-                    root,
-                    links,
-                    name,
-                    ty,
-                    is_of_exact,
-                });
+            if let Some(path) = self.find_value_at(root) {
+                let is_walked = !links.iter().any(|&it| self.is_read_without_its_object(it));
+                return is_walked.then_some(Path { links, ..path });
             }
             links.push(root);
             root = hir.member_key(root)?.0;
@@ -327,9 +399,19 @@ impl FileLowering<'_, '_, '_, '_> {
         None
     }
 
+    fn follow_links<'v>(&self, whole: &'v Part, links: &[ExprId]) -> Option<&'v Part> {
+        (links.iter().rev()).try_fold(whole, |part, &link| self.find_part_read_by(part, link))
+    }
+
     fn find_part_at<'v>(&self, path: &'v Path) -> Option<&'v Part> {
-        (path.links.iter().rev())
-            .try_fold(&path.ty.whole, |part, &it| self.find_part_read_by(part, it))
+        self.follow_links(&path.ty.whole, &path.links)
+    }
+
+    fn find_tuple_measured_by<'v>(&self, path: &'v Path) -> Option<&'v Part> {
+        let (&last, links) = path.links.split_first()?;
+        let name = self.name_written_by(self.hir.member_key(last)?.1)?;
+        let part = self.follow_links(&path.ty.whole, links)?;
+        (part.is_tuple() && name == bun_sema::atom::known::length).then_some(part)
     }
 
     fn find_part_read_by<'v>(&self, outer: &'v Part, access: ExprId) -> Option<&'v Part> {
@@ -469,46 +551,6 @@ impl FileLowering<'_, '_, '_, '_> {
         });
         if holds_references { b'r' } else { b'x' }
     }
-
-    /// Lists where each leaf is written, or answers the first expression that is no literal of its part.
-    fn list_written_leaves(
-        &self,
-        part: &Part,
-        written: Written,
-        leaves: &mut Vec<(CheckerTypeId, Written)>,
-    ) -> Result<(), ExprId> {
-        if part.leaf.is_some() {
-            leaves.push((part.ty, written));
-            return Ok(());
-        }
-        let hir = self.hir;
-        let (expression, _) = written;
-        let inner: Option<SmallVec<[Written; 4]>> =
-            match hir[hir.skip_type_assertions(expression)].kind {
-                ExprKind::Array(items) => (hir.ids(items))
-                    .map(|item| match hir[item].kind {
-                        ExprKind::Spread(_) | ExprKind::Missing => None,
-                        _ => Some((item, None)),
-                    })
-                    .collect(),
-                ExprKind::Object(properties) => (properties.iter())
-                    .map(|id| match (hir[id].kind, hir.runtime_property_key(id)) {
-                        (PropKind::Init | PropKind::Shorthand, PropKey::Name(name)) => {
-                            Some((hir[id].value, Some((name, id))))
-                        }
-                        _ => None,
-                    })
-                    .collect(),
-                _ => None,
-            };
-        let inner = inner.ok_or(expression)?;
-        let names = inner.iter().map(|&(_, under)| under.map(|(name, _)| name));
-        if !names.eq(part.parts.iter().map(|part| part.name)) {
-            return Err(expression);
-        }
-        (part.parts.iter().zip(inner))
-            .try_for_each(|(part, inner)| self.list_written_leaves(part, inner, leaves))
-    }
 }
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
@@ -574,67 +616,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.builder.declare_exact_layout(layout, &keys, letters);
     }
 
-    fn lower_written_value(
-        &mut self,
-        name: Atom,
-        ty: Rc<ValueType>,
-        expression: ExprId,
-        must_be_literal: bool,
-    ) -> Option<WrittenValue> {
-        let mut written = Vec::new();
-        if let Err(other) =
-            (self.file).list_written_leaves(&ty.whole, (expression, None), &mut written)
-        {
-            if must_be_literal && !self.file.is_nullish_by_type(expression) {
-                self.file.report_value_not_written_out(other, name, &ty);
-            }
-            return None;
-        }
-        let lower_leaf = |(ty, (leaf, under)): (CheckerTypeId, Written)| {
-            let value = match under {
-                Some((name, property)) => {
-                    let prop = self.file.hir[property];
-                    let key = PropertyName::Constant(self.file.name_key(name));
-                    let given = self.name_under_property(&prop, PropKey::Name(name), key);
-                    self.lower_named_evaluation(leaf, given)
-                }
-                None => self.lower_expression(leaf),
-            };
-            let written = WrittenType::Written(ty);
-            let checked = Ok(ty);
-            let types = PositionTypes { written, checked };
-            match self.file.find_int32_position(types, written, false) {
-                Some(position) => self.convert_initializer(value, position, Some(leaf)),
-                None => value,
-            }
-        };
-        let leaves = written.into_iter().map(lower_leaf).collect();
-        Some(WrittenValue { ty, leaves })
-    }
-
-    /// `target = value` where nothing takes the result. False if that is an ordinary assignment, of which `value` is not lowered yet.
-    pub(super) fn try_assign_value(&mut self, reference: &Reference, value: ExprId) -> bool {
-        let &Reference::Property {
-            object,
-            name: PropertyName::Constant(key),
-            access: Some(access),
-        } = reference
-        else {
-            return false;
-        };
-        let Some((name, ty, is_of_exact)) = self.file.find_value_at(access) else {
-            return false;
-        };
-        let Some(written) = self.lower_written_value(name, ty, value, is_of_exact) else {
-            return false;
-        };
-        self.embed_value(object, key, &written, &mut |lowering, ordinary| {
-            lowering.report_at_member(access);
-            lowering.emit_set(object, PropertyName::Constant(key), ordinary);
-        });
-        true
-    }
-
     fn continue_if(&mut self, split: super::condition::Split, otherwise: BlockId) -> ValueId {
         (self.builder).set_frequency(split.not_taken, BlockFrequency::Unlikely);
         self.builder.switch_to(split.not_taken);
@@ -643,84 +624,37 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         split.taken_value
     }
 
-    fn embed_value(
-        &mut self,
-        object: ValueId,
-        key: PropertyKeyId,
-        value: &WrittenValue,
-        store_ordinary: &mut dyn FnMut(&mut Self, ValueId),
-    ) {
-        let ordinary = self.create_block();
-        let join = self.create_block();
-        let mut tested: SmallVec<[(Leaf, u32, ValueId); 8]> = SmallVec::new();
-        value.ty.whole.for_each_leaf(&mut |leaf, offset| {
-            let mut held = value.leaves[tested.len()];
-            if leaf == Leaf::Boolean {
-                let split = self.split_on_type(held, TypeTable::BOOLEAN);
-                let boolean = self.continue_if(split, ordinary);
-                let zero = self.builder.integer(0);
-                held = self.emit_binary(BinOp::BitOr, boolean, zero);
-            }
-            let split = match leaf {
-                Leaf::Number => self.split_on_type(held, TypeTable::NUMBER),
-                Leaf::Int32 | Leaf::Boolean => self.split_on_type(held, TypeTable::INT32),
-            };
-            tested.push((leaf, offset, self.continue_if(split, ordinary)));
-        });
-        let description = self.file.key_of_description(&value.ty);
-        let place = self.builder.claim_embedded_value(object, key, description);
-        let split = self.split_on_truthiness(place);
-        let place = self.continue_if(split, ordinary);
-        for (leaf, offset, held) in tested {
-            let builder = &mut self.builder;
-            match leaf {
-                Leaf::Number => builder.put_embedded_number(object, place, held, key, offset),
-                _ => builder.put_embedded_int32(object, place, held, key, offset),
-            };
-        }
-        self.jump(join);
-
-        // The engine's analyses see this store alone. It has to stand for the object that a read may make of an embedded value.
-        (self.builder).set_frequency(ordinary, BlockFrequency::Unlikely);
-        self.continue_in(ordinary);
-        let made = self.make_part(&value.ty.whole, &mut value.leaves.iter().copied());
-        let made = self.builder.forget_origin(made);
-        store_ordinary(self, made);
-        self.jump(join);
-        self.continue_in(join);
-    }
-
-    fn make_part(&mut self, part: &Part, leaves: &mut dyn Iterator<Item = ValueId>) -> ValueId {
-        if part.leaf.is_some() {
-            return leaves.next().expect("there is a value for each leaf");
-        }
-        let inner = part.parts.iter().map(|inner| self.make_part(inner, leaves));
-        let inner: SmallVec<[ValueId; 4]> = inner.collect();
+    fn make_part(&mut self, part: &Part, inner: &[ValueId]) -> ValueId {
         if part.is_tuple() {
-            return self.builder.new_array(TypeTable::ANYTHING, &[], &inner);
+            return self.builder.new_array(TypeTable::ANYTHING, &[], inner);
         }
         let mut object = match self.file.object_type_layout(part.ty) {
             Some(layout) => self.begin_object(layout),
             None => self.begin_dictionary(),
         };
-        for (name, value) in part.parts.iter().filter_map(|it| it.name).zip(inner) {
+        for (name, &value) in part.names().zip(inner) {
             let key = self.file.name_key(name);
             self.add_unconverted_property(&mut object, key, value);
         }
         object::finish_object(self, object)
     }
 
-    fn find_embedded(
+    /// If a value that `is_expected` is not embedded, a loop around this goes on in its generic version.
+    fn locate(
         &mut self,
-        holder: ValueId,
-        key: PropertyKeyId,
+        (holder, key): (ValueId, PropertyKeyId),
         ty: &ValueType,
-        otherwise: BlockId,
-    ) -> ValueId {
+        part: &Part,
+        is_expected: bool,
+    ) -> Located {
         let description = self.file.key_of_description(ty);
-        let place = self.builder.find_embedded_value(holder, key, description);
-        let split = self.split_on_truthiness(place);
-        self.continue_if(split, otherwise)
+        let place = (self.builder).find_embedded_value(holder, key, description, is_expected);
+        Located {
+            holder,
+            key,
+            place,
+            part: part.clone(),
+        }
     }
 
     fn read_embedded(
@@ -730,61 +664,66 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         place: ValueId,
         part: &Part,
     ) -> ValueId {
-        let mut leaves: SmallVec<[ValueId; 8]> = SmallVec::new();
         let builder = &mut self.builder;
-        part.for_each_leaf(&mut |leaf, offset| {
-            let read = match leaf {
-                Leaf::Number => builder.get_embedded_number(holder, place, key, offset),
-                _ => builder.get_embedded_int32(holder, place, key, offset),
-            };
-            leaves.push(match leaf {
-                Leaf::Boolean => builder.to_boolean(read),
-                _ => read,
-            });
-        });
-        self.make_part(part, &mut leaves.into_iter())
+        match part.leaf {
+            Some(Leaf::Number) => builder.get_embedded_number(holder, place, key, part.offset),
+            Some(Leaf::Int32) => builder.get_embedded_int32(holder, place, key, part.offset),
+            Some(Leaf::Boolean) => {
+                let bit = builder.get_embedded_int32(holder, place, key, part.offset);
+                builder.to_boolean(bit)
+            }
+            None => {
+                let read = |inner| self.read_embedded(holder, key, place, inner);
+                let inner: SmallVec<[ValueId; 4]> = part.parts.iter().map(read).collect();
+                self.make_part(part, &inner)
+            }
+        }
     }
 
-    /// `node.loc.start.line`, and a shorter path where `UseOfValue` allows one.
-    pub(super) fn try_lower_read_of_value(
+    fn read_value(
         &mut self,
-        access: ExprId,
-        exit: Option<BlockId>,
-    ) -> Option<ValueId> {
-        let hir = self.file.hir;
-        let path = self.file.find_path(access, exit.is_some())?;
-        let part = self.file.find_part_at(&path)?;
-        let Path {
-            root,
-            ref links,
-            name,
-            ref ty,
-            is_of_exact,
-        } = path;
-        let Some(usage) = self.file.find_use_of_value(access, part) else {
-            if is_of_exact {
-                (self.file).report_about_name(Code::ValueUsedAsObject, access, name);
-            }
-            return None;
-        };
-
-        let holder = self.lower_member_base(root, hir.member_key(root)?.0, exit);
-        let key = self.file.name_key(name);
+        at: &Located,
+        usage: UseOfValue,
+        read_ordinary: &mut dyn FnMut(&mut Self) -> ValueId,
+    ) -> ValueId {
         let result = self.builder.create_variable(None);
         let ordinary = self.create_block();
         let join = self.create_block();
-        let place = self.find_embedded(holder, key, ty, ordinary);
+        let split = self.split_on_truthiness(at.place);
+        let place = self.continue_if(split, ordinary);
         let embedded = match usage {
             UseOfValue::IsTested => self.builder.boolean(true),
-            UseOfValue::LeavesAreRead => self.read_embedded(holder, key, place, part),
+            UseOfValue::TypeIsAsked => self.builder.null(),
+            UseOfValue::LeavesAreRead => self.read_embedded(at.holder, at.key, place, &at.part),
+            UseOfValue::LengthIsRead => self.emit_number(at.part.parts.len() as f64),
         };
         self.builder.write_variable(result, embedded);
         self.jump(join);
 
         (self.builder).set_frequency(ordinary, BlockFrequency::Unlikely);
         self.continue_in(ordinary);
-        let mut read = emit_member_read(self, root, holder, PropertyName::Constant(key));
-        for &link in links.iter().rev() {
+        let read = read_ordinary(self);
+        self.builder.write_variable(result, read);
+        self.jump(join);
+        self.continue_in(join);
+        self.builder.read_variable(result)
+    }
+
+    fn lower_holder(&mut self, path: &Path, exit: Option<BlockId>) -> (ValueId, PropertyKeyId) {
+        let holder = self.lower_member_base(path.root, path.holder, exit);
+        (holder, self.file.name_key(path.name))
+    }
+
+    fn read_path_of_objects(
+        &mut self,
+        holder: ValueId,
+        path: &Path,
+        exit: Option<BlockId>,
+    ) -> ValueId {
+        let hir = self.file.hir;
+        let name = PropertyName::Constant(self.file.name_key(path.name));
+        let mut read = emit_member_read(self, path.root, holder, name);
+        for &link in path.links.iter().rev() {
             let (object, key) = hir.member_key(link).expect("a link is a member access");
             if let ExprKind::Dot { chain, .. } | ExprKind::Index { chain, .. } = hir[link].kind
                 && let (Chain::Start, Some(exit)) = (chain, exit)
@@ -794,9 +733,97 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let name = self.lower_member_key(key);
             read = emit_member_read(self, link, read, name);
         }
-        self.builder.write_variable(result, read);
-        self.jump(join);
-        self.continue_in(join);
-        Some(self.builder.read_variable(result))
+        read
+    }
+
+    /// `node.loc.start.line`, and a shorter path where `UseOfValue` allows one.
+    pub(super) fn try_lower_read_of_value(
+        &mut self,
+        access: ExprId,
+        exit: Option<BlockId>,
+    ) -> Option<ValueId> {
+        let path = self.file.find_path(access, exit.is_some())?;
+        let (part, usage) = match self.file.find_part_at(&path) {
+            Some(part) => (part, self.file.find_use_of_value(access, part)),
+            None => (
+                self.file.find_tuple_measured_by(&path)?,
+                Some(UseOfValue::LengthIsRead),
+            ),
+        };
+        let Some(usage) = usage else {
+            if path.is_of_exact {
+                (self.file).report_about_name(Code::ValueUsedAsObject, access, path.name);
+            }
+            return None;
+        };
+        let field = self.lower_holder(&path, exit);
+        let has_to_be_there = exit.is_none() && matches!(usage, UseOfValue::LeavesAreRead);
+        let at = self.locate(field, &path.ty, part, path.is_of_exact && has_to_be_there);
+        Some(self.read_value(&at, usage, &mut |lowering| {
+            lowering.read_path_of_objects(at.holder, &path, exit)
+        }))
+    }
+
+    /// What `{ loc: pattern }` reads from `object`, if that is a value which the pattern takes apart.
+    pub(super) fn locate_for_pattern(
+        &mut self,
+        object: ValueId,
+        own: CheckerTypeId,
+        name: Atom,
+        pattern: PatId,
+        has_default: bool,
+    ) -> Option<Located> {
+        let ty = self.file.find_value_held_by(own, name)?;
+        let key = self.file.name_key(name);
+        let is_expected = !has_default && self.file.may_be_exact(own);
+        (self.file.takes_apart(pattern, &ty.whole))
+            .then(|| self.locate((object, key), &ty, &ty.whole, is_expected))
+    }
+
+    /// An object pattern reads what is embedded through `at`, so all that it needs of that is something that is not nullish.
+    pub(super) fn read_located_for_pattern(
+        &mut self,
+        at: &Located,
+        is_object_pattern: bool,
+        object: ValueId,
+        name: PropertyName,
+    ) -> ValueId {
+        let usage = match is_object_pattern {
+            true => UseOfValue::IsTested,
+            false => UseOfValue::LeavesAreRead,
+        };
+        self.read_value(at, usage, &mut |lowering| lowering.emit_get(object, name))
+    }
+
+    /// `const { line } = node.loc.start`. False, with nothing lowered, for any other declaration.
+    pub(super) fn try_bind_parts_of_value(&mut self, pattern: PatId, initializer: ExprId) -> bool {
+        if self.file.has_exact_types()
+            && matches!(self.file.hir[pattern].kind, PatKind::Object(_))
+            && let Some(path) = self.file.find_whole_path(initializer)
+            && let Some(part) = self.file.find_part_at(&path)
+            && self.file.takes_apart(pattern, part)
+        {
+            let counted = self.enter_counted_expression(initializer);
+            let field = self.lower_holder(&path, None);
+            let at = self.locate(field, &path.ty, part, path.is_of_exact);
+            let value = self.read_value(&at, UseOfValue::IsTested, &mut |lowering| {
+                lowering.read_path_of_objects(at.holder, &path, None)
+            });
+            self.leave_counted_expression(counted);
+            self.bind_located_pattern(pattern, value, &at, initializer);
+            return true;
+        }
+        false
+    }
+
+    /// `get_reference`, where only whether the value is there matters.
+    pub(super) fn get_tested_reference(&mut self, reference: &Reference) -> ValueId {
+        let Some((field, path)) = self.file.find_value_referred_to(reference) else {
+            return self.get_reference(reference);
+        };
+        let at = self.locate(field, &path.ty, &path.ty.whole, false);
+        self.read_value(&at, UseOfValue::IsTested, &mut |lowering| {
+            lowering.get_reference(reference)
+        })
     }
 }

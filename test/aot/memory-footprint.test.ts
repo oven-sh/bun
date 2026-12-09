@@ -73,10 +73,11 @@ const source = `
       return { size: heapStats().heapSize, printed: Bun.inspect(all.slice(0, 3)) };
     },
     async coldHeap() {
+      const anon = status("RssAnon");
       const kept = items(500_000);
       Bun.gc(true);
-      const [anon, { heapSize }] = [status("RssAnon"), heapStats()];
-      const hasShrunk = () => status("RssAnon") < anon - heapSize / MB / 2;
+      const { heapSize } = heapStats();
+      const hasShrunk = () => status("RssAnon") < anon + heapSize / MB / 2;
       const deadline = performance.now() + 10_000;
       while (!hasShrunk() && performance.now() < deadline) await Bun.sleep(10);
       const shrank = hasShrunk();
@@ -339,8 +340,10 @@ describe("Exact and Value", () => {
       }));
       console.log(sizeOf((i): Exact<{ x: string; y: Value<[number, number, number, number]> }> => ({ x: "a", y: [i, i, i, i] })));
       console.log(sizeOf((i): Exact<{ x: string; y: Pos }> => ({ x: "a", y: { line: i, column: i } })));
+      function* marks(i: int32): Generator<Exact<{ from: Pos; to: Pos }>> { yield { from: { line: i, column: 0 }, to: { line: i, column: 1 } }; }
+      console.log(sizeOf(i => marks(i).next().value));
       console.log(sizeOf(i => ({ x: i + 0.5, y: i + 0.25 })));`);
-    expect({ said, stdout }).toEqual({ said: [], stdout: "64\n64\n48\n48\n" });
+    expect({ said, stdout }).toEqual({ said: [], stdout: "64\n64\n48\n48\n48\n" });
   });
 
   test("the build refuses what would take more memory than they say", async () => {
@@ -360,7 +363,15 @@ describe("Exact and Value", () => {
       ["TS100313", `type Ring = Value<{ next: Ring }>; const i: Exact<{ v?: Ring }> = {}; console.log(i);`],
       ["TS100314", `const pos: Pos = { line: 1, column: 1 }; make(1).loc = { start: pos, end: pos };`],
       ["TS100314", `const j: Exact<{ v: Pos }> = { v: { column: 1, line: 1 } }; console.log(j);`],
+      ["TS100314", `make(1).loc = { ...{ start: pos, end: pos } };`],
+      ["TS100314", `make(1).loc = { start: { ...{ ...pos, more: 1 } }, end: { ...pos } };`],
+      ["TS100314", `make(1).loc = { start: process.pid ? pos : { ...pos }, end: { ...pos } };`],
+      [
+        "TS100314",
+        `const loose = { line: Math.random(), column: 1 }; make(1).loc = { start: { ...loose }, end: { ...pos } };`,
+      ],
       ["TS100315", `console.log(make(1).loc);`],
+      ["TS100315", `namespace Q { export const { line } = make(1).loc.start; } console.log(Q);`],
       ["TS100315", `console.log(make(1).loc.start === pos);`],
       ["TS100315", `console.log(make(1).range![process.pid & 1]);`],
       ["TS100315", `console.log({ ...make(1) });`],
@@ -370,11 +381,60 @@ describe("Exact and Value", () => {
       ["TS100315", `console.log({ ...(process.pid ? make(1) : make(2)) });`],
       ["TS100315", `let taken; ({ loc: taken } = make(1)); console.log(taken);`],
       ["TS100315", `[make(1).loc] = [{ start: pos, end: pos }];`],
-      ["TS100315", `make(1).range ??= [1, 2];`],
+      ["TS100315", `console.log((make(1).range ??= [1, 2]));`],
+      ["TS100315", `const { loc: { start } } = make(1); console.log(start);`],
+      ["TS100315", `const [, ...others] = make(1).range!; console.log(others);`],
       ["TS100315", `console.log((make(1).range = [1, 2]));`],
       ["TS100316", `const k: Exact<{ v: Pos }> = { v: { line: 1, column: 1 }, ...JSON.parse("{}") }; console.log(k);`],
     ];
     expect(await compile(refused.map(([, line]) => line).join("\n"))).toEqual({ said: refused, stdout: null });
+  });
+
+  // A `return` that appears while a loop runs resumes the generator in a body that is compiled apart.
+  test("a generator creates them, also where it is resumed", async () => {
+    const { said, stdout } = await compile(`
+      type Token = Exact<{ text: string; id: int32; isLast: boolean; at: Value<{ line: int32; scale: number }> }>;
+      function* tokens(limit: number): Generator<Token> {
+        for (let i = 0; i < limit; i++) yield { text: "t", id: 1, isLast: true, at: { line: 2, scale: i } };
+      }
+      const all = [...tokens(2)];
+      const generators = Object.getPrototypeOf(Object.getPrototypeOf((function* () {})())), { next } = generators;
+      const hidden = {
+        get value() {
+          const resume = function (this: unknown) { all.push(next.call(this).value, next.call(this).value); return {}; };
+          Object.setPrototypeOf(tokens.prototype, Object.assign(Object.create(generators), { ["RETURN".toLowerCase()]: resume }));
+          return 1;
+        },
+      };
+      function first() { for (const token of tokens(4)) if (hidden.value) return token.at.line; }
+      console.log(first() + " " + first(), all.map(token => token.at.scale).join(), JSON.stringify(all[3]));`);
+    expect({ said, stdout }).toEqual({
+      said: [],
+      stdout: `2 2 0,1,1,2,1,2 {"text":"t","id":1,"isLast":true,"at":{"line":2,"scale":2}}\n`,
+    });
+  });
+
+  test("coverage counts the arms of a store", async () => {
+    using dir = tempDir("aot-exact-coverage", {
+      "item.ts": `${types}export function store(isFirst: boolean) {
+        const item = make(1);
+        item.range = isFirst
+          ? [
+              1, 2,
+            ]
+          : undefined;
+        item.range ??= [
+          3, 4,
+        ];
+        return item.range[0];
+      }`,
+      "item.test.ts": `import { expect, test } from "bun:test";
+        import { store } from "./item";
+        test("both", () => expect([store(true), store(false)]).toEqual([1, 3]));`,
+    });
+    const { stderr, exitCode } = await run([bunExe(), "test", "--aot", "--coverage"], String(dir), bunEnv);
+    expect(stderr.match(/^ *item\.ts *\|.*/m)?.[0].replaceAll(" ", "")).toBe("item.ts|100.00|100.00|");
+    expect(exitCode).toBe(0);
   });
 
   test("an int32 in a value has to be proven", async () => {
@@ -383,8 +443,9 @@ describe("Exact and Value", () => {
   });
 
   test("the build warns of an Exact type that it can't lay out", async () => {
-    const line = `function* all(): Generator<Exact<{ at: Pos }>> { yield { at: { line: 1, column: 2 } }; }`;
-    expect(await compile(`${line}\nfor (const it of all()) console.log(it.at.column);`)).toEqual({
+    const [type, value] = ["number", "2"].map(leaf => `[${Array(63).fill(leaf)}]`);
+    const line = `const large: Exact<{ a: Value<${type}>; b: Value<${type}> }> = { a: ${value}, b: ${value} };`;
+    expect(await compile(`${line}\n(globalThis as any).large = large; console.log(large.b[62]);`)).toEqual({
       said: [["TS100058", line]],
       stdout: "2\n",
     });

@@ -103,11 +103,13 @@ Without the types → with them. No profile, `$gc` as above, Linux x64 with LTO,
 
 | particles |    bytes | create, ns |  read, ns | replace, ns |
 | --------: | -------: | ---------: | --------: | ----------: |
-|     1,000 | 105 → 72 |  9.0 → 6.3 | 1.6 → 2.4 |   4.5 → 6.0 |
-| 1,000,000 | 108 → 76 |    64 → 49 | 9.7 → 6.7 |    25 → 9.0 |
+|     1,000 | 105 → 72 |  8.9 → 6.3 | 1.6 → 1.5 |   4.5 → 4.6 |
+| 1,000,000 | 108 → 76 |    65 → 48 | 8.8 → 5.6 |    22 → 7.3 |
+
+Two forms are slower in such a loop over 1,000 objects: `p.at = { ...variable }` (3.7 → 48 ns) and destructuring a tuple (5.2 → 9.0 ns).
 
 meriyah, from its TypeScript sources, parsing `three.webgpu.js` with `ranges` and `loc`. Its base node type is `Exact`, and `loc` and `range` are `Value`s. That takes about 20 lines, and its `source` option had to go, because a `Value` holds no string. Every node has four such objects, so this is a favorable case.
 
 | live heap, MiB | peak RSS, MiB | parse, ms | read every position, ms | `JSON.stringify`, ms |
 | -------------: | ------------: | --------: | ----------------------: | -------------------: |
-|    65.0 → 22.7 |       99 → 55 |   96 → 64 |                33 → 3.9 |            373 → 446 |
+|    65.0 → 22.7 |       99 → 54 |   91 → 63 |                31 → 2.9 |            363 → 297 |

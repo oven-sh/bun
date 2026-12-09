@@ -143,7 +143,14 @@ The build stops where code would lose the saving:
 | `show(token.loc.start)`               | `show({ ...token.loc.start })`                  | `TS100315` |
 | `{ ...token }`                        | A literal that lists each property              | `TS100315` |
 
-A `Value` property can be optional or `null`. You can test for that, and use `?.` and `!`.
+A declaration can destructure a `Value` down to its numbers and booleans, and so can a parameter that takes its holder. A spread can copy a `Value` object that holds only those:
+
+```ts token.ts icon="/icons/typescript.svg"
+const { line, column } = token.loc.start;
+token.loc = { start: { ...token.loc.start }, end: { ...token.loc.end, column: 5 } };
+```
+
+A `Value` property can be optional or `null`. You can test for that, use `?.`, `!` and `??=`, and store `condition ? { ... } : null`.
 
 The build can't check `any`, type assertions, JavaScript or code that takes objects of any type. Such code gets the same results as under `bun run`, but saves less:
 
@@ -152,9 +159,10 @@ The build can't check `any`, type assertions, JavaScript or code that takes obje
 
 Limits:
 
-- Each read of a `Value` checks that it's still stored inside its holder. A tight loop over a few thousand objects can be slower than without these types.
-- If a generator function creates objects of an `Exact` type, they're all stored like ordinary objects, and the build warns. Move the literal into a function that the generator calls.
+- Each read of a `Value` checks that it's still stored inside its holder. Where it isn't, the read is several times slower than without these types.
+- Spreading a variable into a `Value` is slower than listing its properties. If the object has other keys at runtime, or has them in another order, the whole `Value` is stored as ordinary objects.
+- The build doesn't report two reads that create the object: through a union whose members have different `Value` types under one name, and by a nested destructuring assignment.
 - Two `Exact` types with the same property names use eight bytes for a property whose type differs between them.
 - Ordinary objects with the same property names as an object that holds a `Value` can grow by 16 bytes.
 - `keyof` includes the optional key that marks the type: `"bun.Exact"` or `"bun.Value"`. No object has it.
-- With `--aot-huge-heap`, a `Value` is always an object of its own.
+- With `--aot-huge-heap`, a `Value` is always an object of its own, and slower than without these types.

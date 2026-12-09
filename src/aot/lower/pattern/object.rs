@@ -2,13 +2,14 @@ use bun_sema::bind::Binding;
 use bun_sema::hir::{ExprId, ExprKind, PatId, PatKind, PropKey};
 use smallvec::SmallVec;
 
-use super::view::PatternProperty;
+use super::view::{NodeShape, PatternProperty};
 use super::{DefaultHolder, PatternNode};
 use crate::builtins::table::BuiltinId;
 use crate::ir::generated::RuntimeErrorKind;
 use crate::ir::{LayoutId, ValueId};
-use crate::lower::FunctionLowering;
+use crate::lower::exact_types::Located;
 use crate::lower::member::PropertyName;
+use crate::lower::{CheckerTypeId, FunctionLowering};
 use crate::modules::ModuleRef;
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
@@ -53,7 +54,65 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         value
     }
 
-    pub(super) fn destructure_object(&mut self, node: PatternNode, value: ValueId) {
+    /// `ty` is the type of `object`, in a program that has `Exact` types.
+    fn locate_value_under(
+        &mut self,
+        property: &PatternProperty,
+        object: ValueId,
+        ty: Option<CheckerTypeId>,
+        within: Option<&Located>,
+    ) -> Option<Located> {
+        let PropKey::Name(key) = property.key else {
+            return None;
+        };
+        if let Some(within) = within {
+            return within.under(key);
+        }
+        if let PatternNode::Binding(inner) = property.target
+            && let Some(located) =
+                self.locate_for_pattern(object, ty?, key, inner, property.default.is_some())
+        {
+            return Some(located);
+        }
+        (self.file).refuse_value_in_pattern(ty?, &|name| name == key, property.position);
+        None
+    }
+
+    fn destructure_located(&mut self, node: PatternNode, value: ValueId, at: &Located) {
+        if self.enter_pattern(node) {
+            self.destructure_object(node, value, None, Some(at));
+            self.leave_nesting();
+        }
+    }
+
+    pub(in crate::lower) fn bind_located_pattern(
+        &mut self,
+        pattern: PatId,
+        value: ValueId,
+        at: &Located,
+        source: ExprId,
+    ) {
+        let position = self.file.destructured_position(source);
+        let outer = core::mem::replace(&mut self.destructured_position, position);
+        self.destructure_located(PatternNode::Binding(pattern), value, at);
+        self.destructured_position = outer;
+    }
+
+    /// Where `within` is embedded, nothing is read from `value`.
+    pub(super) fn destructure_object(
+        &mut self,
+        node: PatternNode,
+        value: ValueId,
+        source: Option<ExprId>,
+        within: Option<&Located>,
+    ) {
+        let ty = match node {
+            _ if !self.file.has_exact_types() => None,
+            PatternNode::Binding(pattern) => self.file.queries.binding_type(pattern).ok(),
+            PatternNode::Assignment(_) => {
+                source.and_then(|it| self.file.queries.expression_type(it).ok())
+            }
+        };
         let properties = self.file.pattern_properties(node);
         let object = self.check_destructured_value(&properties, value);
         let has_rest = properties.iter().any(|property| property.is_rest);
@@ -61,6 +120,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         for property in &properties {
             self.set_position(property.position);
             if property.is_rest {
+                if let Some(ty) = ty {
+                    let is_left = |name| {
+                        !properties.iter().any(|it| {
+                            !it.is_rest && matches!(it.key, PropKey::Name(key) if key == name)
+                        })
+                    };
+                    (self.file).refuse_value_in_pattern(ty, &is_left, property.position);
+                }
                 let prepared = self.prepare_target(property.target);
                 let position = self.file.node_position(node);
                 self.set_position(position);
@@ -84,13 +151,20 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             };
             let prepared = self.prepare_target(property.target);
             self.set_position(property.position);
-            let read = match self.find_locked_builtin_bound_by(property.target) {
-                Some(builtin) => self.emit_locked_builtin(builtin),
-                None => self.emit_get(object, name),
+            let located = self.locate_value_under(property, object, ty, within);
+            let is_nested =
+                located.is_some() && self.file.node_shape(property.target) == NodeShape::Object;
+            let read = match (self.find_locked_builtin_bound_by(property.target), &located) {
+                (Some(builtin), _) => self.emit_locked_builtin(builtin),
+                (None, Some(at)) => self.read_located_for_pattern(at, is_nested, object, name),
+                (None, None) => self.emit_get(object, name),
             };
             let holder = DefaultHolder::ObjectPattern;
             let read = super::apply_default(self, read, property.default, property.target, holder);
-            self.finish_target(property.target, prepared, read);
+            match located {
+                Some(at) if is_nested => self.destructure_located(property.target, read, &at),
+                _ => self.finish_target(property.target, prepared, read),
+            }
             if has_rest {
                 read_names.push(name);
             }

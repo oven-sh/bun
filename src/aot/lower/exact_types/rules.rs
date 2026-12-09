@@ -1,8 +1,8 @@
 use bun_sema::atom::Atom;
-use bun_sema::bind::Parent;
+use bun_sema::bind::{Binding, BindingStability, Parent};
 use bun_sema::check::aot::{ObjectOrigin, ShapeKind};
 use bun_sema::hir::{
-    BinOp, ExprId, ExprKind, NodeData, PatKind, PropId, PropKey, PropKind, StmtKind, UnOp,
+    BinOp, ExprId, ExprKind, NodeData, PatId, PatKind, PropId, PropKey, PropKind, StmtKind, UnOp,
     is_proto_setter,
 };
 
@@ -11,11 +11,15 @@ use crate::diagnostic_codes::Code;
 use crate::lower::{CheckerTypeId, FileLowering};
 
 /// What can be done with a value without an object that has its identity.
+#[derive(Copy, Clone)]
 pub(super) enum UseOfValue {
     /// Only whether it is there matters.
     IsTested,
-    /// It is a leaf, or it holds nothing but leaves, which are taken out at once.
+    /// It is a leaf, or leaves alone are taken out of it, with no code run in between that could change it.
     LeavesAreRead,
+    LengthIsRead,
+    /// `typeof` says of it what it says of null.
+    TypeIsAsked,
 }
 
 impl FileLowering<'_, '_, '_, '_> {
@@ -61,7 +65,7 @@ impl FileLowering<'_, '_, '_, '_> {
             ExprKind::Null | ExprKind::Unary { op: UnOp::Void, .. } => true,
             ExprKind::Ident(name) => {
                 name == bun_sema::atom::known::undefined
-                    && self.bound.binding(expression) == bun_sema::bind::Binding::Free
+                    && self.bound.binding(expression) == Binding::Free
             }
             _ => false,
         }
@@ -100,6 +104,17 @@ impl FileLowering<'_, '_, '_, '_> {
             return Some(UseOfValue::LeavesAreRead);
         }
         let hir = self.hir;
+        if let Parent::Expr(parent) = self.bound.parent_of_expr(read)
+            && matches!(
+                hir[parent].kind,
+                ExprKind::Unary {
+                    op: UnOp::Typeof,
+                    ..
+                }
+            )
+        {
+            return Some(UseOfValue::TypeIsAsked);
+        }
         while let Parent::Expr(parent) = self.bound.parent_of_expr(read)
             && matches!(hir[parent].kind, ExprKind::NonNull(_))
         {
@@ -109,19 +124,39 @@ impl FileLowering<'_, '_, '_, '_> {
             return Some(UseOfValue::IsTested);
         }
         let is_taken_apart = match self.bound.parent_of_expr(read) {
-            Parent::Prop(property) => hir[property].kind == PropKind::Spread,
-            // No code runs between two of these reads, which could change the value.
-            Parent::VarInit(declaration) => match hir[hir[declaration].pat].kind {
-                PatKind::Object(properties) => properties.iter().all(|id| {
-                    matches!(hir[hir[id].value].kind, PatKind::Ident(_))
-                        && matches!(hir[id].key, PropKey::Name(name) if part.parts.iter().any(|it| it.name == Some(name)))
-                }),
-                _ => false,
-            },
+            Parent::Prop(property) => hir[property].kind == PropKind::Spread && part.is_flat(),
+            Parent::VarInit(declaration) => self.takes_apart(hir[declaration].pat, part),
+            Parent::Expr(parent) => {
+                matches!(hir[parent].kind, ExprKind::Spread(_)) && part.is_tuple() && part.is_flat()
+            }
             _ => false,
         };
-        let is_flat = part.parts.iter().all(|inner| inner.leaf.is_some());
-        (is_taken_apart && is_flat).then_some(UseOfValue::LeavesAreRead)
+        is_taken_apart.then_some(UseOfValue::LeavesAreRead)
+    }
+
+    /// Whether the pattern binds nothing but leaves. No default runs then, and a compiled program cannot change how arrays iterate.
+    pub(super) fn takes_apart(&self, pattern: PatId, part: &Part) -> bool {
+        let hir = self.hir;
+        match hir[pattern].kind {
+            PatKind::Missing => true,
+            // To bind an export of a namespace is to store a property, which may have a setter.
+            PatKind::Ident(_) => {
+                let bound = self.bound;
+                let is_property = matches!(bound.initialized_binding(pattern), Binding::Symbol(it) if bound.binding_stability(it) == BindingStability::ContainerMember);
+                part.leaf.is_some() && !is_property && bound.dynamic_lookup_scope(NodeData::Pat(pattern)).is_none()
+            }
+            PatKind::Object(properties) => properties.iter().map(|id| hir[id]).all(|property| {
+                let is_named = |inner: &&Part| matches!(property.key, PropKey::Name(name) if inner.name == Some(name));
+                let inner = part.parts.iter().find(is_named);
+                !property.is_rest && inner.is_some_and(|it| self.takes_apart(property.value, it))
+            }),
+            PatKind::Array(elements) => {
+                let mut parts = part.parts.iter();
+                part.is_tuple() && elements.iter().map(|id| hir[id]).all(|element| {
+                    !element.is_rest && parts.next().is_some_and(|it| self.takes_apart(element.pat, it))
+                })
+            }
+        }
     }
 
     /// Whether this member of a literal cannot replace what an earlier one has under `name`.
@@ -283,20 +318,18 @@ impl FileLowering<'_, '_, '_, '_> {
             return;
         }
         let target = self.skip_type_syntax(target);
-        if let Some((name, _, true)) = self.find_value_at(target) {
-            self.report_about_name(Code::ValueUsedAsObject, target, name);
+        if let Some(path) = self.find_value_at(target).filter(|path| path.is_of_exact) {
+            self.report_about_name(Code::ValueUsedAsObject, target, path.name);
         }
     }
 
-    /// `key` is None for a rest element.
     pub(in crate::lower) fn refuse_value_in_pattern(
         &mut self,
         holder: CheckerTypeId,
-        key: Option<PropKey>,
+        is_taken: &dyn Fn(Atom) -> bool,
         position: u32,
     ) {
-        let is_taken = |name| key.is_none_or(|key| matches!(key, PropKey::Name(it) if it == name));
-        if let Some(name) = self.find_value_member(holder, &is_taken) {
+        if let Some(name) = self.find_value_member(holder, is_taken) {
             let (span, name) = (self.span_at(position), self.queries.atom_bytes(name));
             (self.diagnostics).report(Code::ValueUsedAsObject, span, &[name]);
         }

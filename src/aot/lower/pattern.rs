@@ -88,8 +88,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                         self.leave_nesting();
                     }
                 } else if self.enter_pattern(node) {
-                    self.refuse_values_taken_by(node, source);
-                    self.destructure_object(node, value);
+                    self.destructure_object(node, value, source, None);
                     self.leave_nesting();
                 }
             }
@@ -99,19 +98,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     self.leave_nesting();
                 }
             }
-        }
-    }
-
-    fn refuse_values_taken_by(&mut self, node: PatternNode, source: Option<ExprId>) {
-        let holder = match (self.file.has_exact_types(), node, source) {
-            (true, PatternNode::Binding(pattern), _) => self.file.queries.binding_type(pattern),
-            (true, PatternNode::Assignment(_), Some(it)) => self.file.queries.expression_type(it),
-            _ => return,
-        };
-        let Ok(holder) = holder else { return };
-        for property in self.file.pattern_properties(node) {
-            let key = (!property.is_rest).then_some(property.key);
-            (self.file).refuse_value_in_pattern(holder, key, property.position);
         }
     }
 

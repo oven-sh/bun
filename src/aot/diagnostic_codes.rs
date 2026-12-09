@@ -123,8 +123,8 @@ diagnostic_codes! {
         UndeclaredPropertyOfExact = 100311, Error, "This object has a property '{0}' that its Exact type doesn't declare";
         InvalidExactObject = 100312, Error, "An Exact object can't have {0}";
         InvalidValueType = 100313, Error, "The Value type of '{0}' can't be stored inside an object: {1}";
-        ValueNotWrittenOut = 100314, Error, "'{0}' is a Value, so it has to be stored as a literal with its parts in the declared order: {1}";
-        ValueUsedAsObject = 100315, Error, "'{0}' is a Value, which is stored inside its holder, but this needs it as an object. Read its numbers and booleans one by one, or assign it in a statement of its own";
+        ValueNotWrittenOut = 100314, Error, "'{0}' is a Value, so it has to be stored as a literal with its parts in the declared order: {1}. An object of numbers and booleans can also start with a spread of something that is declared with its Value type";
+        ValueUsedAsObject = 100315, Error, "'{0}' is a Value, which is stored inside its holder, but this needs it as an object. Read its numbers and booleans one by one or by destructuring in a declaration, or assign it in a statement of its own";
         ValueMayBeReplaced = 100316, Error, "This could replace the Value '{0}'. Move it in front of '{0}'";
         LibraryFileHasTopLevelCode = 100501, Error, "A library file can only declare functions and types";
         InvalidRegExpFlags = 100515, Error, "Invalid flags \"{0}\" in regular expression";

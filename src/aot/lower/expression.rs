@@ -282,7 +282,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
         if self.file.has_exact_types() {
             self.file.check_expression_against_exact_types(expression);
-            if let Some(value) = self.try_lower_arithmetic_on_values(expression) {
+            if matches!(self.file.hir[expression].kind, ExprKind::Binary { .. })
+                && let Some(value) =
+                    self.try_lower_arithmetic_on_values(expression, &mut |_, it| it)
+            {
                 return value;
             }
         }

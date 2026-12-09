@@ -15,6 +15,8 @@ function make(i: int32, text: string): Holder {
 for (const gap of [undefined, 1, "\t", "0123456789"]) {
   for (const text of ["a", "日本語"]) {
     console.log(JSON.stringify(numbers.map((_, i) => make(i | 0, text)), null, gap).replaceAll("\n", "|"));
+    // A toJSON sends all of it down the general path.
+    console.log(JSON.stringify({ toJSON: () => numbers.map((_, i) => make(i | 0, text)) }, null, gap).replaceAll("\n", "|"), JSON.stringify([/a/, make(1, text)], null, gap).length);
     // The end of the first buffer falls on each character of a value in turn.
     let all = "";
     for (let length = 7900; length < 8200; length++) all += JSON.stringify(["x".repeat(length), make(length | 0, text)], null, gap);

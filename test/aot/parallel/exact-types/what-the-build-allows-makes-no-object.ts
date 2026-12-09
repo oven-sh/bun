@@ -27,6 +27,22 @@ function visit(node: Node, out: unknown[]) {
   if (node.type === "Sum") visit(node.right, visit(node.left, out));
   return out;
 }
+function widen(node: Node, from: Position) {
+  node.range ??= [0, 0];
+  const { start: { column }, end: { line } } = node.loc!, [first] = node.range;
+  node.loc = line ? { start: { ...from }, end: { ...node.loc!.end, column } } : undefined;
+  return [first, node.range.length, typeof node.loc, Math.min(...node.range)];
+}
+type Mark = Exact<{ at: Position }>;
+const mark = { at: { line: 1, column: 2 } } satisfies Mark, marks: Mark[] = [{ at: { ...JSON.parse('{"line":3,"column":4}') } }];
+(globalThis as any).kept = [mark, marks];
+console.log(widen(parse(1), { line: 7, column: 8 }), mark.at.column, marks.map(({ at: { line } }) => line));
+type Cell = Exact<{ name: string; at: Value<{ kind: 0 | 1 | 2 }> }>;
+const following = (cell: Cell): int32 => cell.at.kind + 1;
+const cell: Cell = { name: "a", at: { kind: 1 } };
+const { at: { kind }, ...rest } = cell, { at: { line: lineOfMark } } = mark;
+console.log(following(cell), kind, rest, lineOfMark);
+
 const tree = parse(3);
 console.log(visit(tree, []).join(), tree.loc?.start.column);
 Bun.gc(true);

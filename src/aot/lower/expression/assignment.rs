@@ -102,7 +102,8 @@ pub(super) fn lower_assignment(
     let ExprKind::Assign { op, target, value } = lowering.file.hir[expression].kind else {
         unreachable!("lower_assignment takes an Assign expression");
     };
-    if op.is_some() || usage == ResultUsage::Value {
+    let reads_target = !matches!(op, None | Some(BinOp::And | BinOp::Or | BinOp::Nullish));
+    if reads_target || usage == ResultUsage::Value {
         lowering.file.refuse_value_as_target(target);
     }
     match op {
@@ -138,8 +139,14 @@ pub(super) fn lower_assignment(
             let reference = lowering.lower_reference(target, KeyConversion::Once);
             let old = lowering.get_reference(&reference);
             let old = lowering.convert_through_assertions(target, old);
-            let right = lowering.lower_expression(value);
-            let updated = lowering.emit_binary(op, old, right);
+            let of_values = lowering
+                .try_lower_arithmetic_on_values(value, &mut |lowering, right| {
+                    lowering.emit_binary(op, old, right)
+                });
+            let updated = of_values.unwrap_or_else(|| {
+                let right = lowering.lower_expression(value);
+                lowering.emit_binary(op, old, right)
+            });
             lowering.set_position(lowering.file.hir[target].pos);
             lowering.put_reference(&reference, updated, Some(expression))
         }
@@ -199,10 +206,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
             _ => {
                 let reference = self.lower_reference(target, KeyConversion::AtAccess);
-                if self.file.has_exact_types()
-                    && usage != ResultUsage::Value
-                    && self.try_assign_value(&reference, value)
-                {
+                if usage != ResultUsage::Value && self.try_assign_value(&reference, value) {
                     return self.builder.undefined();
                 }
                 let assigned = self.lower_assigned_value(target, value);
@@ -240,7 +244,10 @@ fn lower_logical_assignment(
         unreachable!("lower_logical_assignment takes an Assign expression");
     };
     let reference = lowering.lower_reference(target, KeyConversion::Once);
-    let old = lowering.get_reference(&reference);
+    let old = match usage == ResultUsage::Value {
+        true => lowering.get_reference(&reference),
+        false => lowering.get_tested_reference(&reference),
+    };
     let result = (usage == ResultUsage::Value).then(|| lowering.builder.create_variable(None));
     let assign = lowering.create_block();
     let join = lowering.create_block();
@@ -248,6 +255,11 @@ fn lower_logical_assignment(
     lowering.branch_on_logical_operator(old, operator, result, assign, join);
 
     lowering.continue_in(assign);
+    if result.is_none() && lowering.try_assign_value(&reference, value) {
+        lowering.jump(join);
+        lowering.continue_in(join);
+        return old;
+    }
     let assigned = lowering.lower_assigned_value(target, value);
     lowering.set_position(hir[target].pos);
     let stored = lowering.put_reference(&reference, assigned, Some(value));

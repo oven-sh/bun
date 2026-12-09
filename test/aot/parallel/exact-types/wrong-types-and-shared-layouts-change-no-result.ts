@@ -8,7 +8,7 @@ const make = (n: number, b: boolean): Holder => ({ v: { inner: { n, b }, pair: [
 function store(it: Holder, n: number, b: boolean) { it.v = { inner: { n, b }, pair: [n, b] }; }
 function add(leaves: Leaves) { let sum = leaves.n; for (let i = 0; i < 3; i++) sum += leaves.n; return [sum, typeof leaves.n, leaves.b === true, leaves.b]; }
 const show = (it: Holder) => [it.v.inner.n + it.v.pair[0], it.v.inner.b, it.v.pair[1], add({ ...it.v.inner }), add((it as any).v.inner)];
-const anything: any[] = [1.5, 7, true, "text", -0, null, undefined, { valueOf: () => 2 }, [3]];
+const anything: any[] = [1.5, 7, true, "text", -0, 5n, null, undefined, { valueOf: () => 2 }, [3]];
 const holders = anything.flatMap(n => anything.flatMap(b => { const stored = make(0, false); store(stored, n, b); return [make(n, b), stored]; }));
 holders.push({ v: { inner: { n: "written" as any, b: {} as any }, pair: [[] as any, 0.5 as any] } });
 Bun.gc(true);

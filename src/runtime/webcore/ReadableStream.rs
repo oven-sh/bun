@@ -271,6 +271,7 @@ impl ReadableStream {
     pub(crate) fn error(&self, global_this: &JSGlobalObject, reason: JSValue) -> JsResult<()> {
         let result = bun_jsc::cpp::ReadableStream__error(self.value, global_this, reason);
         match self.source().get() {
+            Source::Blob(blob) => blob.error_native_consumer(),
             Source::Bytes(bytes) => bytes.error_native_consumer(reason),
             Source::File(file) => file.error_native_consumer(reason),
             _ => {}

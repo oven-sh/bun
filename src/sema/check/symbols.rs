@@ -4504,7 +4504,7 @@ impl<'p, 's> Checker<'p, 's> {
             }) if of.len() > 1 => {}
             SigData::Synth(&SynthSig { ret, .. }) => {
                 return if self.is_resolving_return_type(sig) {
-                    self.any_for_return_type_in_resolution()
+                    self.any_for_return_type_in_resolution(sig)
                 } else {
                     ret
                 };
@@ -4525,11 +4525,25 @@ impl<'p, 's> Checker<'p, 's> {
     /// progress, and `r.relation.set` stores its result over the result of this one. `relations` retains the first
     /// entry, so this one isn't stored there. See `keep_any_return_comparison`.
     #[cold]
-    fn any_for_return_type_in_resolution(&mut self) -> TypeId {
+    fn any_for_return_type_in_resolution(&mut self, sig: SigId) -> TypeId {
         let height = self.stack.len();
-        if self.non_circular_returns.iter().any(|&at| at < height) {
+        if let Some(&first) = self.non_circular_returns.iter().find(|&&at| at < height) {
             self.any_returns_in_resolution += 1;
             self.mark_tainted_from(self.frames.len());
+            // Where the cycle is entered decides whether the classes of a union are compared in it.
+            if let Some(&comparison) = self.class_comparisons.last() {
+                let resolution = match *self.types().sig(sig) {
+                    SigData::Decl { file, func, mapper } if !self.is_instantiating(mapper) => {
+                        Query::Return(file, func)
+                    }
+                    _ => Query::ReturnOfSignature(sig),
+                };
+                let at = self.positions_in_progress(resolution).next();
+                let above = at.unwrap_or(first) + 1;
+                if comparison >= above {
+                    self.close_cycle_above(above);
+                }
+            }
         }
         TypeId::ANY
     }
@@ -4537,7 +4551,7 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline(never)]
     fn resolve_non_circular_return_type_of_signature(&mut self, sig: SigId) -> TypeId {
         if self.is_resolving_return_type(sig) {
-            return self.any_for_return_type_in_resolution();
+            return self.any_for_return_type_in_resolution(sig);
         }
         self.return_type_not_in_resolution(sig)
     }

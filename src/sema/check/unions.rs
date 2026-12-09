@@ -69,6 +69,8 @@ pub(super) struct UnrelatedClasses {
     /// Unions in which every member is the instance type of one of `classes`, or a primitive, and `void` doesn't stand beside
     /// `undefined`.
     unions: FxHashSet<TypeId>,
+    /// Those of `unions` whose classes `compare_unrelated_classes` has compared.
+    compared: FxHashSet<TypeId>,
 }
 
 /// Not in tsgo. `[() => import("./a"), () => import("./b"), ..]`: what the members of a union give in the end. `ways` are the ways
@@ -1174,9 +1176,17 @@ impl<'p, 's> Checker<'p, 's> {
             return union;
         };
         if self.has_only_unrelated_members(types, members) {
+            let has_compared = !self.unrelated_classes.compared.contains(&union)
+                && self.is_resolving_any_return_type();
+            if has_compared {
+                self.compare_unrelated_classes(types, members);
+            }
             if before == self.non_cacheable_mark() {
                 self.unions_without_subtypes.insert(union, false);
                 self.unrelated_classes.unions.insert(union);
+                if has_compared {
+                    self.unrelated_classes.compared.insert(union);
+                }
             }
             return union;
         }
@@ -1272,6 +1282,7 @@ impl<'p, 's> Checker<'p, 's> {
         // all the pairs of that union again to find that they were compared takes the cube of the number of joins.
         let not_compared: Vec<usize> = (0..len).filter(|&j| !was_compared[j]).collect();
         let literals = self.literals_of_union(&members);
+        let mut compares_unrelated_classes = None;
         // The places of the members that are removed here, descending: the members are gone through from the last.
         let mut removed_places: Vec<usize> = Vec::new();
         let mut units_behind_results = UnitsBehindResults {
@@ -1387,10 +1398,13 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 // A class type is removed only in favor of a class it derives from, regardless of
                 // structural similarity. That is asked first: it costs a hundredth of the comparison.
-                if self.is_class_instance(source)
-                    && self.is_class_instance(target)
-                    && !self.is_type_derived_from(source, target)
-                {
+                let are_classes = self.is_class_instance(source) && self.is_class_instance(target);
+                if are_classes && !self.is_type_derived_from(source, target) {
+                    let compares = *compares_unrelated_classes
+                        .get_or_insert_with(|| self.is_resolving_any_return_type());
+                    if compares {
+                        self.compare_unrelated_class(source, target);
+                    }
                     continue;
                 }
                 if key_property.is_none() {
@@ -1400,7 +1414,12 @@ impl<'p, 's> Checker<'p, 's> {
                         continue;
                     }
                 }
-                if self.is_strict_subtype(source, target) {
+                let is_subtype = if are_classes {
+                    self.is_strict_subtype_class(source, target)
+                } else {
+                    self.is_strict_subtype(source, target)
+                };
+                if is_subtype {
                     keep[i] = false;
                     removed_places.push(i);
                     break;
@@ -1428,6 +1447,52 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         reduced
+    }
+
+    fn is_resolving_any_return_type(&self) -> bool {
+        let mut queries = self.stack.iter().rev();
+        queries.any(|query| matches!(query, Query::Return(..) | Query::ReturnOfSignature(_)))
+    }
+
+    /// `removeSubtypes` for the union of `types`, whose `members` are primitives and classes none of which derives from
+    /// another. That removes nothing, but the comparisons resolve types, so they may come to a return type that's being
+    /// resolved.
+    fn compare_unrelated_classes(&mut self, types: &[TypeId], members: &[TypeId]) {
+        let has_compared = |ty: TypeId| self.unrelated_classes.compared.contains(&ty);
+        let added = match *types {
+            [whole, added] if has_compared(whole) && !self.is_union(added) => Some(added),
+            [added, whole] if has_compared(whole) && !self.is_union(added) => Some(added),
+            _ => None,
+        };
+        for &source in members.iter().rev() {
+            let targets = match &added {
+                Some(added) if *added != source => std::slice::from_ref(added),
+                _ => members,
+            };
+            for &target in targets {
+                if source != target
+                    && self.is_class_instance(source)
+                    && self.is_class_instance(target)
+                {
+                    self.compare_unrelated_class(source, target);
+                }
+            }
+        }
+    }
+
+    fn compare_unrelated_class(&mut self, source: TypeId, target: TypeId) {
+        let may_resolve_types = !self.has_unmatched_property(source, target, false);
+        if may_resolve_types {
+            self.is_strict_subtype_class(source, target);
+        }
+    }
+
+    /// `is_strict_subtype` for two classes in a union.
+    fn is_strict_subtype_class(&mut self, source: TypeId, target: TypeId) -> bool {
+        self.class_comparisons.push(self.stack.len());
+        let is_subtype = self.is_strict_subtype(source, target);
+        self.class_comparisons.pop();
+        is_subtype
     }
 
     /// True if the members of the union of `types`, `members`, are primitives and classes none of which stands above another

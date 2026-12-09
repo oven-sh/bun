@@ -1016,6 +1016,7 @@ impl<'s> Program<'s> {
             unmarked_rejections: 0,
             interrupted_barrier: None,
             interrupted_cycle_at: 0,
+            class_comparisons: Vec::new(),
             non_circular_returns: Vec::new(),
             any_returns_in_resolution: 0,
             comparisons_waiting_for_returns: Vec::new(),
@@ -3024,6 +3025,8 @@ pub struct Checker<'p, 's> {
     /// The entries of `eager` that represent the value assigned on the back edge of a loop in
     /// progress. TypeScript requests that value there as well, so a cycle through it is an error.
     loop_values: Vec<usize>,
+    /// The height of `stack` at each comparison in progress of two classes in a union.
+    class_comparisons: Vec<usize>,
     /// The height of `stack` at each request of `getNonCircularReturnTypeOfSignature` in progress.
     non_circular_returns: Vec<usize>,
     /// How often `any` was read for one of those return types while it was being resolved.

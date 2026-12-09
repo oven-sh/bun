@@ -2135,12 +2135,12 @@ impl<'a> PackageInstaller<'a> {
                     let mut own_node_modules = OwnNodeModules::Copy;
                     if copies {
                         let dest = self.package_path(installer.destination_dir_subpath);
-                        self.refreshes_copy = !self.skip_verify_installed_version_number
-                            && dest.is_ok_and(|dest| package_install::is_copy(&dest));
                         let folder = Path::resolve(&[
                             FileSystem::get().top_level_dir(),
                             installer.cache_dir_subpath,
                         ]);
+                        self.refreshes_copy = !self.skip_verify_installed_version_number
+                            && dest.is_ok_and(|dest| package_install::is_copy_of(&dest, &folder));
                         // A `link:` package that links to this project has a copy of it. With that
                         // in it, the copy would grow with every install.
                         let project = self.names[0].slice(string_buf!());
@@ -2171,6 +2171,7 @@ impl<'a> PackageInstaller<'a> {
                         package_install::mark_as_copy(
                             destination_dir,
                             installer.destination_dir_subpath,
+                            folder,
                         );
                         let copied = CopiedFolder {
                             folder: Path::from(folder),
@@ -2474,9 +2475,21 @@ impl<'a> PackageInstaller<'a> {
                         resolution,
                     );
 
+                let is_newly_trusted = is_trusted_through_update_request || {
+                    let dep =
+                        &self.lockfile().buffers.dependencies.as_slice()[dependency_id as usize];
+                    let pkg_name_hash = self.pkg_name_hashes[package_id as usize];
+                    let (_, trusted_name_hash) = resolution.trusted_name(
+                        (alias, dep.name_hash as TruncatedPackageNameHash),
+                        (pkg_name, pkg_name_hash as TruncatedPackageNameHash),
+                    );
+                    (self.manager().summary.added_trusted_dependencies)
+                        .get(&trusted_name_hash)
+                        .is_some()
+                };
                 if resolution.tag != resolution::Tag::Root
                     && (resolution.tag == resolution::Tag::Workspace || is_trusted)
-                    && !is_refresh
+                    && (!is_refresh || is_newly_trusted)
                 {
                     self.enqueue_lifecycle_scripts_for_trusted(
                         log_level,

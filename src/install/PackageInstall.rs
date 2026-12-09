@@ -383,7 +383,8 @@ pub(crate) enum OwnNodeModules {
     Skip,
 }
 
-/// In the folder of a package that was copied instead of linked, once all of it was.
+/// In the folder of a package that was copied instead of linked, once all of it was. Contains the
+/// path that it was copied from.
 const COPY_MARKER: &[u8] = b".bun-copy";
 
 pub(crate) fn is_copy(folder: &[u8]) -> bool {
@@ -392,9 +393,20 @@ pub(crate) fn is_copy(folder: &[u8]) -> bool {
         .is_ok_and(|marker| sys::exists_z(&marker))
 }
 
-pub(crate) fn mark_as_copy(dir: &Dir, folder: &[u8]) {
+/// Whether `folder` is a copy of `src`.
+pub(crate) fn is_copy_of(folder: &[u8], src: &[u8]) -> bool {
     let marker = path::Path::from_parts(&[folder, COPY_MARKER]);
-    let _ = sys::File::openat(dir.fd(), &marker, sys::O::WRONLY | sys::O::CREAT, 0o644);
+    sys::File::openat(Fd::cwd(), &marker, sys::O::RDONLY, 0)
+        .and_then(|marker| marker.read_to_end())
+        .is_ok_and(|copied_from| copied_from == src)
+}
+
+/// If this fails, the next install takes the copy for a new package and runs its scripts again.
+pub(crate) fn mark_as_copy(dir: &Dir, folder: &[u8], src: &[u8]) {
+    let marker = path::Path::from_parts(&[folder, COPY_MARKER]);
+    let flags = sys::O::WRONLY | sys::O::CREAT | sys::O::TRUNC;
+    let _ =
+        sys::File::openat(dir.fd(), &marker, flags, 0o644).and_then(|marker| marker.write_all(src));
 }
 
 /// Copies the folder at the absolute path `src` to `dest_name` in `dest`, whose path is

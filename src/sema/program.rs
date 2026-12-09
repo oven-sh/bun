@@ -299,6 +299,17 @@ pub(crate) struct ModuleTrees<'s> {
     transient_symbols: ArenaVec<'s, TransientSymbol>,
 }
 
+impl<'s> ModuleTrees<'s> {
+    pub(crate) fn empty_in(session: &'s Session) -> ModuleTrees<'s> {
+        let arena = session.arena();
+        ModuleTrees {
+            hir: hir::File::empty_in(arena, session),
+            bound: Bound::empty_in(arena),
+            transient_symbols: ArenaVec::new_in(arena),
+        }
+    }
+}
+
 /// Copied from the `ModuleTrees`, for the tasks that ask about files whose trees they may not read.
 #[derive(Copy, Clone)]
 pub struct TreeFacts {

@@ -293,9 +293,14 @@ impl ContextChecks {
     }
 }
 
+/// The number of no file.
+const NOT_A_FILE: FileId = FileId(u32::MAX / 2);
+
 pub struct Program<'s> {
     /// Owns the arenas for the program and everything computed from it.
     pub session: &'s Session,
+    /// What `Checker::visited_trees` has before the first visit, with `NOT_A_FILE`.
+    no_trees: &'s ModuleTrees<'s>,
     /// `Task::order_dependent_variances` of the valid commits so far: the first value for each
     /// symbol. Written at a commit and by `share_variances`, read on a cache miss in `variances_worker`. Any thread
     /// can add to this map, so it's on the regular heap. See `release`.
@@ -759,6 +764,7 @@ impl<'s> Program<'s> {
         types.share_records();
         let mut program = Program {
             session,
+            no_trees: session.arena().alloc(ModuleTrees::empty_in(session)),
             serial_variances: Guarded::default(),
             variances_of_cycles: Guarded::default(),
             variances_of_discarded_visits: Guarded::default(),
@@ -974,7 +980,7 @@ impl<'s> Program<'s> {
             left_frame: None,
             files: self.files,
             modules: &self.files.modules,
-            visited_trees: std::cell::Cell::new((FileId(u32::MAX), None)),
+            visited_trees: std::cell::Cell::new((NOT_A_FILE, self.no_trees)),
             variance_type_parameter: Atom::NONE,
             auto_array_type: self.auto_array_type,
             stack: Vec::new(),
@@ -2267,7 +2273,7 @@ impl RecentSymbolTypes {
 pub struct Checker<'p, 's> {
     files: &'p Files<'s>,
     modules: &'s [ModuleCell<'s>],
-    visited_trees: std::cell::Cell<(FileId, Option<&'s ModuleTrees<'s>>)>,
+    visited_trees: std::cell::Cell<(FileId, &'s ModuleTrees<'s>)>,
     pub p: &'p Program<'s>,
     /// The arena of the thread that runs the task. It's for the records the task creates, which may
     /// be published. Everything else that a task allocates is on the regular heap.
@@ -3439,13 +3445,13 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline]
     fn module_trees(&self, file: FileId) -> &'s ModuleTrees<'s> {
         match self.visited_trees.get() {
-            (visited, Some(trees)) if visited == file => trees,
+            (visited, trees) if visited == file => trees,
             _ => self.look_up_trees(file),
         }
     }
 
     #[inline(never)]
-    fn look_up_trees(&self, file: FileId) -> &'s ModuleTrees<'s> {
+    extern "rust-cold" fn look_up_trees(&self, file: FileId) -> &'s ModuleTrees<'s> {
         self.trees_of_any_file(file)
     }
 
@@ -3457,8 +3463,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Call where `task` begins to visit `file`.
     fn note_visited_trees(&self, file: FileId) {
-        self.visited_trees
-            .set((file, Some(self.look_up_trees(file))));
+        self.visited_trees.set((file, self.look_up_trees(file)));
     }
 
     #[inline]

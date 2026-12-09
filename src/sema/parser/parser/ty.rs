@@ -24,7 +24,7 @@ fn flags_of_type_member_name(name_token: T, name_kind: NameKind, key: PropKey) -
     }
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(always)]
     pub(crate) fn add_type(&mut self, kind: TypeNodeKind, pos: u32, end: u32) -> TypeNodeId {
         let id = TypeNodeId(self.f.types.len() as u32);
@@ -786,7 +786,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         if !matches!(self.lx.first_byte_of_next(), 0 | b'.') {
             return self.token_type(TypeNodeKind::Keyword(keyword));
         }
-        if COMMENTS {
+        if GENERAL {
             return match self.peek() {
                 T::Dot => self.type_reference(),
                 _ => self.token_type(TypeNodeKind::Keyword(keyword)),

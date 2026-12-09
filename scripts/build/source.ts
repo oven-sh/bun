@@ -54,10 +54,11 @@ export type Source =
       /**
        * Commit sha or tag. Both work for github archive URLs
        * (`/archive/<ref>.tar.gz`). Prefer commit shas — tags can move,
-       * breaking the identity hash. A tag works, but be aware a retag
-       * will silently change what we fetch.
+       * and then the fetch fails on `sha256`.
        */
       commit: string;
+      /** Of the files of the archive, before patches: `sha256OfTree` in download.ts. A fetch that fails on it prints it. */
+      sha256: string;
     }
   | {
       /**
@@ -106,8 +107,10 @@ export type Source =
        * affect which tarball you need).
        */
       identity: string;
+      /** What the download must hash to. */
+      sha256?: string;
       /**
-       * Absolute path of the file that pins the download's sha256 (format:
+       * Instead of `sha256`: absolute path of the file that pins the download's sha256 (format:
        * `pinnedSha256` in download.ts). The fetch fails if it has no line for
        * `url`, or if the download hashes to something else.
        */
@@ -486,11 +489,11 @@ export function registerDepRules(n: Graph, cfg: Config): void {
   const stream = { name: "$name" };
 
   // Fetch: downloads github archive tarball, extracts, patches, writes .ref.
-  // The command encodes: name, repo, commit, dest path, cache path, and patch
+  // The command encodes: name, repo, commit, pin, dest path, cache path, and patch
   // files. If any of those change, the command changes, and the fetch
   // re-runs. The fetch script is also an implicit input.
   n.rule("dep_fetch", {
-    command: `${cfg.jsRuntime} ${fetchCli} dep $name $repo $commit $dest $cache $patches`,
+    command: `${cfg.jsRuntime} ${fetchCli} dep $name $repo $commit $sha256 $dest $cache $patches`,
     description: "fetch $name",
     stream,
     pool: "dep",
@@ -504,7 +507,7 @@ export function registerDepRules(n: Graph, cfg: Config): void {
   // $rm_paths: space-separated paths (relative to dest) to delete after
   // extraction. Trailing positional args to fetch-cli, may be empty.
   n.rule("dep_fetch_prebuilt", {
-    command: `${cfg.jsRuntime} ${fetchCli} prebuilt $name $url $dest $identity $sha256sums $rm_paths`,
+    command: `${cfg.jsRuntime} ${fetchCli} prebuilt $name $url $dest $identity $pin $rm_paths`,
     description: "fetch $name (prebuilt)",
     stream,
     pool: "dep",
@@ -781,6 +784,7 @@ function emitFetch(
       name,
       repo: source.repo,
       commit: source.commit,
+      sha256: quote(source.sha256, cfg.host.os === "windows"),
       dest: srcDir,
       cache: resolve(cfg.cacheDir, "tarballs"),
       // Pass patches space-separated. Shell-safe because patch paths are
@@ -827,12 +831,14 @@ function emitPrebuilt(
     return inc === "." ? destDir : resolve(destDir, inc);
   });
 
+  const pin = source.sha256 ?? source.sha256sums;
+
   // Outputs: stamp + all libs and files. Stamp is the explicit output; the
   // rest are implicit (so deleting them correctly retriggers fetch).
   n.build({
     outputs: [stamp],
     // .sha256: a checkout with no pin for this version can have filled the shared cache since.
-    implicitOutputs: [...libs, ...files, ...(source.sha256sums !== undefined ? [resolve(destDir, ".sha256")] : [])],
+    implicitOutputs: [...libs, ...files, ...(pin !== undefined ? [resolve(destDir, ".sha256")] : [])],
     rule: "dep_fetch_prebuilt",
     inputs: [],
     // Not download.ts: it has a lot of shared helpers — editing
@@ -843,7 +849,7 @@ function emitPrebuilt(
       url: source.url,
       dest: destDir,
       identity: source.identity,
-      sha256sums: source.sha256sums !== undefined ? quote(source.sha256sums, cfg.host.os === "windows") : "-",
+      pin: quote(pin ?? "-", cfg.host.os === "windows"),
       // Space-separated relative paths. No quoting needed — paths are
       // under our control (include/node/openssl etc.), no spaces.
       rm_paths: (source.rmAfterExtract ?? []).join(" "),

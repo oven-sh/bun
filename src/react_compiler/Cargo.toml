@@ -17,6 +17,7 @@ fixtures = []
 workspace = true
 
 [dependencies]
+bun_sort.workspace = true
 bun_ast = { path = "../ast" }
 bun_alloc.workspace = true
 bun_core.workspace = true

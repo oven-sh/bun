@@ -24,6 +24,7 @@ use bun_sema::atom::{Atom, known};
 use bun_sema::components::strongly_connected_components;
 use bun_sema::program::{FileId, Files, Sym};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
+use bun_sort::SortByNumber;
 use core::ops::Range;
 use entries::{CollectedEntries, ExportEntries, ExportEntry, WrittenImport};
 use std::collections::hash_map::Entry;
@@ -1313,7 +1314,7 @@ impl ExportTables {
         });
         let imports = imported.collect();
         let mut namespace_loads = asked.namespace_loads;
-        namespace_loads.sort_unstable();
+        namespace_loads.sort_numbers();
         namespace_loads.dedup();
         steps.end("exports: imports from CommonJS modules");
         ImportsFoundInCommonJs {

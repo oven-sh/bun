@@ -7,6 +7,7 @@ use crate::hir::{
     ExprId, ExprKind, File, Flags, FnBody, Func, ImportEqualsId, ImportEqualsTarget, ImportId,
     NodeData, PatKind, PropKey, StmtId, StmtKind, TypeNodeKind,
 };
+use bun_sort::SortByNumber;
 
 fn has_macro_type(hir: &File<'_>, attributes: ExprId) -> bool {
     hir.import_attribute(attributes, known::r#type) == Some(known::r#macro)
@@ -243,7 +244,7 @@ pub fn find_sites_by_name(
             _ => {}
         }
     }
-    operands_of_types.sort_unstable();
+    operands_of_types.sort_numbers();
     let mut is_used = vec![false; imported.len()];
     let mut has_free_name = false;
     for (e, node) in (0..).map(ExprId).zip(hir.exprs.iter()) {

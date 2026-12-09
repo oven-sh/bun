@@ -3106,7 +3106,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.taint_from(pushed_at);
         }
         if in_flow_loop {
-            self.quick_initializers.pop();
+            self.pop_quick_initializer();
         }
         if let Some(raw) = provisional {
             return TypeId(raw as u32);
@@ -3572,7 +3572,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let resolutions = self.resolutions_below_type_node();
                 self.quick_initializers.push(resolutions);
                 let narrowed = self.type_of_expr(file, expr);
-                self.quick_initializers.pop();
+                self.pop_quick_initializer();
                 let narrowed = self.get_widened_type(narrowed);
                 // `checkPropertyAccessExpressionOrQualifiedName`: the missing name of `typeof a.`
                 // doesn't resolve to a property, so the result is the error type.
@@ -4693,7 +4693,11 @@ impl<'p, 's> Checker<'p, 's> {
             SigData::Synth(SynthSig { type_params, .. }) => return List::Permanent(type_params),
             SigData::WithReturn { sig: inner, .. } => return self.sig_type_params(*inner),
             // Most functions have none.
-            SigData::Decl { file, func, .. } if self.hir(*file)[*func].type_params.is_empty() => {
+            SigData::Decl { file, func, .. }
+                if self.trees_of_any_file(*file).hir[*func]
+                    .type_params
+                    .is_empty() =>
+            {
                 // `assignContextualParameterTypes`: `sig.typeParameters = context.typeParameters`
                 // It isn't final until the function is checked, so it isn't cached.
                 return match self.takes_context(*file, *func) {
@@ -5064,7 +5068,9 @@ impl<'p, 's> Checker<'p, 's> {
     ) {
         let (file, func, mapper) = match *self.types().sig(sig) {
             SigData::Decl { file, func, mapper }
-                if !self.hir(file)[func].type_params.is_empty() =>
+                if !self.trees_of_any_file(file).hir[func]
+                    .type_params
+                    .is_empty() =>
             {
                 (file, func, mapper)
             }
@@ -5172,7 +5178,7 @@ impl<'p, 's> Checker<'p, 's> {
         count: usize,
         (file, func, mapper): (FileId, FnId, MapperId),
     ) -> List<'p, SigParam> {
-        let trees = self.module_trees(file);
+        let trees = self.trees_of_any_file(file);
         let may_infer = trees.bound.fns[func.idx()].may_infer_parameter_types;
         let (count, is_counted) = match count {
             TO_COUNT if may_infer && self.has_type_to_request(file, func) => (0, true),
@@ -5917,7 +5923,8 @@ impl<'p, 's> Checker<'p, 's> {
             SigData::Decl { file, func, mapper } => (file, func, mapper),
             _ => return None,
         };
-        let declaration = &self.hir(file)[func];
+        let trees = self.trees_of_any_file(file);
+        let declaration = &trees.hir[func];
         if declaration.this_param.is_some() {
             let this_parameter = declaration.this_param;
             let declared = self.type_of_this_parameter(file, func);
@@ -5951,7 +5958,7 @@ impl<'p, 's> Checker<'p, 's> {
             let declared_by = self.sig_of_fn(of, other);
             return Some((self.instantiate(declared, mapper), declared_by));
         }
-        let takes_one_from_context = match self.bound(file).fns[func.idx()].owner {
+        let takes_one_from_context = match trees.bound.fns[func.idx()].owner {
             crate::bind::FnOwner::Expr(owner) => self.is_context_sensitive(file, owner),
             _ => false,
         };
@@ -5994,7 +6001,7 @@ impl<'p, 's> Checker<'p, 's> {
             SigData::Decl { file, func, mapper } => (file, func, mapper),
             _ => return None,
         };
-        let hir = self.hir(file);
+        let hir = &self.trees_of_any_file(file).hir;
         let f = &hir[func];
         if f.ret.is_none() {
             return self.inferred_predicate(file, func).map(|mut p| {

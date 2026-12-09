@@ -293,7 +293,7 @@ impl PmLicensesCommand {
             }
         }
 
-        index_sort::sort_vec_by(&mut entries, |a, b| {
+        index_sort::sort_slice_by(&mut entries, |a, b| {
             license_order(&a.license, &b.license)
                 .then_with(|| a.name.cmp(&b.name))
                 .then_with(|| match (a.semver, b.semver) {
@@ -548,7 +548,7 @@ fn list_dir(path: &[u8]) -> Vec<(Box<[u8]>, FileKind)> {
     while let Ok(Some(entry)) = iter.next() {
         out.push((entry.name.slice_u8().into(), entry.kind));
     }
-    index_sort::sort_vec_unstable_by(&mut out, |a, b| a.0.cmp(&b.0));
+    index_sort::sort_slice_unstable_by(&mut out, |a, b| a.0.cmp(&b.0));
     out
 }
 

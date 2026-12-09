@@ -529,6 +529,64 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
     expect(exitCode).toBe(0);
   });
 
+  // A debug build writes a canary behind each block.
+  test.skipIf(isDebug).each([1024, 4096, 16384, 262144])(
+    "takes no memory for an untouched Uint32Array(%d), new or reused",
+    async length => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+          const megabytes = () => (${isMacOS} ? Bun.unsafe.memoryFootprint() : process.memoryUsage.rss()) / 2 ** 20;
+          const allocate = () => Array.from({ length: 2 ** 25 / ${length} }, () => new Uint32Array(${length}));
+          const start = megabytes();
+          let arrays = allocate();
+          const fresh = megabytes() - start;
+          for (const array of arrays) array.fill(1);
+          const filled = megabytes() - start;
+          for (const array of arrays) array.buffer.transfer(0);
+          arrays = undefined;
+          Bun.gc(true);
+          for (const deadline = Date.now() + 3000; megabytes() - start > 32 && Date.now() < deadline; ) await Bun.sleep(20);
+          arrays = allocate();
+          const reused = megabytes() - start;
+          console.log(JSON.stringify({ fresh, filled, reused, hasOldBytes: arrays.some(array => array.includes(1)) }));
+          `,
+        ],
+        env: bunEnv,
+        stderr: "inherit",
+      });
+      const [{ fresh, filled, reused, hasOldBytes }, exitCode] = await Promise.all([proc.stdout.json(), proc.exited]);
+      expect(hasOldBytes).toBe(false);
+      // Of 128 MB.
+      expect(fresh).toBeLessThan(64);
+      expect(filled).toBeGreaterThan(64);
+      expect(reused).toBeLessThan(64);
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  test("does not reserve an arena for each size of a growing buffer", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const reserved = () => require("bun:jsc").heapStats().mimalloc.reserved.current;
+        const before = reserved();
+        for (let megabytes = 4; megabytes <= 256; megabytes += 4) new ArrayBuffer(megabytes * 2 ** 20).transfer(0);
+        console.log(Math.round((reserved() - before) / 2 ** 20));
+        `,
+      ],
+      env: { ...bunEnv, MIMALLOC_ARENA_RESERVE: "64KiB" },
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(Number(stdout)).toBeWithin(256, 2048);
+    expect(exitCode).toBe(0);
+  });
+
   // A system call fails where a load would end the process.
   test.skipIf(!isLinux)("puts a guard page after a sampled block, and over it once it is freed", async () => {
     using dir = tempDir("guarded-block", {});

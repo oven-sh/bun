@@ -45,6 +45,25 @@ pub(crate) fn set_errno(value: c_int) {
     errno().set(value);
 }
 
+/// Bypasses the C library, where a preloaded library can wrap even `syscall` with something that allocates.
+#[cfg(all(target_os = "linux", not(miri)))]
+unsafe fn system_call(number: libc::c_long, [a, b, c, d]: [usize; 4]) -> isize {
+    let result;
+    // SAFETY: the caller's arguments suit the call.
+    unsafe {
+        #[cfg(target_arch = "x86_64")]
+        core::arch::asm!(
+            "syscall", inlateout("rax") number as isize => result, in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d,
+            lateout("rcx") _, lateout("r11") _, options(nostack),
+        );
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!(
+            "svc 0", in("x8") number, inlateout("x0") a => result, in("x1") b, in("x2") c, in("x3") d, options(nostack),
+        );
+    }
+    result
+}
+
 pub(crate) fn init() {
     unsafe extern "C" fn thread_exits(thread: *mut c_void) {
         // SAFETY: `call_at_thread_exit` stored it, and this is not called for null.
@@ -58,7 +77,10 @@ pub(crate) fn init() {
     let mut key = 0;
     // SAFETY: `key` is writable.
     unsafe {
-        PAGE_SIZE.set(libc::sysconf(libc::_SC_PAGESIZE) as usize);
+        PAGE_SIZE.set(cfg_select! {
+            all(target_os = "linux", not(miri)) => libc::getauxval(libc::AT_PAGESZ) as usize,
+            _ => libc::sysconf(libc::_SC_PAGESIZE) as usize,
+        });
         if libc::pthread_key_create(&raw mut key, Some(thread_exits)) == 0 {
             EXIT_KEY.set(key as usize + 1);
         }
@@ -87,6 +109,7 @@ pub(crate) fn thread_id() -> u32 {
         cfg_select! {
             target_os = "macos" => libc::pthread_mach_thread_np(libc::pthread_self()),
             target_os = "freebsd" => libc::pthread_getthreadid_np() as u32,
+            all(target_os = "linux", not(miri)) => system_call(libc::SYS_gettid, [0; 4]) as u32,
             _ => libc::syscall(libc::SYS_gettid) as u32,
         }
     }
@@ -123,14 +146,17 @@ pub(crate) fn has_overcommit() -> bool {
     ANSWER.get() != 0
 }
 
-fn map(hint: usize, size: usize, protection: c_int, flags: c_int) -> Option<usize> {
-    let _errno = keep_errno();
-    // macOS takes a tag for the memory in place of the file.
-    let tag = match Opt::OsTag.get() {
+/// macOS takes a tag for the memory in place of the file.
+fn tag() -> c_int {
+    match Opt::OsTag.get() {
         _ if !cfg!(target_os = "macos") || cfg!(miri) => -1,
         tag @ 100..=255 => (tag as c_int) << 24,
         _ => 254 << 24,
-    };
+    }
+}
+
+fn map(hint: usize, size: usize, protection: c_int, flags: c_int) -> Option<usize> {
+    let _errno = keep_errno();
     // `PROT_MAX`, which may otherwise be implied to be `protection`.
     #[cfg(target_os = "freebsd")]
     let protection = protection | ((libc::PROT_READ | libc::PROT_WRITE) << 16);
@@ -142,7 +168,7 @@ fn map(hint: usize, size: usize, protection: c_int, flags: c_int) -> Option<usiz
             size,
             protection,
             flags,
-            tag,
+            tag(),
             0,
         )
     };
@@ -265,12 +291,10 @@ pub(crate) unsafe fn discard(start: usize, size: usize) -> Purged {
                 true
             }
             target_os = "macos" => {
-                const MADV_ZERO: c_int = 11;
-                let is_zeroed = advise(start, size, MADV_ZERO);
                 // No `MADV_FREE_REUSE` follows: it would charge the whole range again, touched or not.
                 _ = advise(start, size, libc::MADV_FREE_REUSABLE)
                     || advise(start, size, libc::MADV_DONTNEED);
-                is_zeroed
+                false
             }
             _ => advise(start, size, libc::MADV_DONTNEED) && IS_LINUX,
         }
@@ -279,6 +303,30 @@ pub(crate) unsafe fn discard(start: usize, size: usize) -> Purged {
         Purged::Zeroed
     } else {
         Purged::Undefined
+    }
+}
+
+/// Replaces the range with pages that hold zeros and take no memory until they are touched. No advice does that on macOS.
+pub(crate) unsafe fn remap(_start: usize, _size: usize) -> Option<Purged> {
+    cfg_select! {
+        all(target_os = "macos", not(miri)) => {
+            unsafe extern "C" {
+                static mut mach_task_self_: u32;
+                fn mach_vm_allocate(task: u32, address: &mut u64, size: u64, flags: c_int)
+                -> c_int;
+            }
+            // Each call leaves a region of its own, which the system does not merge with its neighbors.
+            if _size < 1 << 20 {
+                return None;
+            }
+            const VM_FLAGS_FIXED_OVERWRITE: c_int = 0x4000;
+            let flags = VM_FLAGS_FIXED_OVERWRITE | tag();
+            let (mut address, size) = (_start as u64, _size as u64);
+            // SAFETY: the range is whole pages that `reserve` mapped, and nothing uses it.
+            let result = unsafe { mach_vm_allocate(mach_task_self_, &mut address, size, flags) };
+            (result == libc::KERN_SUCCESS).then_some(Purged::Zeroed)
+        }
+        _ => None,
     }
 }
 
@@ -298,7 +346,14 @@ pub(crate) fn now() -> u64 {
     let mut time = MaybeUninit::<libc::timespec>::zeroed();
     // SAFETY: `time` is writable, and all zeros is a `timespec`.
     let time = unsafe {
-        libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr());
+        let (clock, out) = (libc::CLOCK_MONOTONIC, time.as_mut_ptr());
+        cfg_select! {
+            all(target_os = "linux", not(miri)) => system_call(
+                libc::SYS_clock_gettime,
+                [clock as usize, out.expose_provenance(), 0, 0],
+            ),
+            _ => libc::clock_gettime(clock, out),
+        };
         time.assume_init()
     };
     time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000
@@ -436,6 +491,15 @@ pub(crate) fn random() -> u64 {
     unsafe {
         cfg_select! {
             any(target_os = "macos", target_os = "freebsd") => libc::arc4random_buf(out, size),
+            all(target_os = "linux", not(miri)) => system_call(
+                libc::SYS_getrandom,
+                [
+                    out.expose_provenance(),
+                    size,
+                    libc::GRND_NONBLOCK as usize,
+                    0,
+                ],
+            ),
             _ => libc::syscall(libc::SYS_getrandom, out, size, libc::GRND_NONBLOCK),
         }
     };
@@ -496,8 +560,22 @@ pub(crate) struct File(c_int);
 impl File {
     fn with_flags(path: &CStr, flags: c_int) -> Option<File> {
         let _errno = keep_errno();
+        let (path, flags) = (path.as_ptr(), flags | libc::O_CLOEXEC);
         // SAFETY: the path is a C string.
-        let fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC, 0o600) };
+        let fd = unsafe {
+            cfg_select! {
+                all(target_os = "linux", not(miri)) => system_call(
+                    libc::SYS_openat,
+                    [
+                        libc::AT_FDCWD as usize,
+                        path.expose_provenance(),
+                        flags as usize,
+                        0o600,
+                    ],
+                ) as c_int,
+                _ => libc::open(path, flags, 0o600),
+            }
+        };
         (fd >= 0).then(|| File(fd))
     }
 
@@ -516,8 +594,17 @@ impl File {
     /// Empty at the end of the file, or after an error.
     pub(crate) fn read<'a>(&self, buffer: &'a mut [u8]) -> &'a [u8] {
         let _errno = keep_errno();
+        let (out, size) = (buffer.as_mut_ptr(), buffer.len());
         // SAFETY: `buffer` is writable.
-        let length = unsafe { libc::read(self.0, buffer.as_mut_ptr().cast(), buffer.len()) };
+        let length = unsafe {
+            cfg_select! {
+                all(target_os = "linux", not(miri)) => system_call(
+                    libc::SYS_read,
+                    [self.0 as usize, out.expose_provenance(), size, 0],
+                ),
+                _ => libc::read(self.0, out.cast(), size),
+            }
+        };
         &buffer[..length.max(0) as usize]
     }
 
@@ -529,7 +616,14 @@ impl File {
 impl Drop for File {
     fn drop(&mut self) {
         // SAFETY: the descriptor is this value's.
-        unsafe { libc::close(self.0) };
+        unsafe {
+            cfg_select! {
+                all(target_os = "linux", not(miri)) => {
+                    system_call(libc::SYS_close, [self.0 as usize, 0, 0, 0])
+                }
+                _ => libc::close(self.0),
+            }
+        };
     }
 }
 

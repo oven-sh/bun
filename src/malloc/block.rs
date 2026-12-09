@@ -159,8 +159,8 @@ fn allocate_slowly(size: usize, zero: bool, heap: Target, align: usize) -> *mut 
         let shard = heap.map_or(Some(&me.main), |heap| heap.shard(me))?;
         let size = size.checked_add(TRAILER)?;
         match sample::RATE.get() {
-            0 => shard.allocate(size, align),
-            _ => sample::allocate(me, shard, size, align),
+            0 => shard.allocate(size, align, zero),
+            _ => sample::allocate(me, shard, size, align, zero),
         }
     });
     let Some(block) = block else {

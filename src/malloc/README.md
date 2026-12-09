@@ -53,6 +53,9 @@ The scavenger's thread purges slices that stay free, within `purge_delay`. A thr
 `mi_on_thread_idle_start`, and the scavenger _sweeps_ it while it sleeps: it releases the thread's empty pages and discards
 the free parts of the others (`sweep.rs`).
 
+Purged memory reads as zeros without being resident, so `calloc` does not touch it. On macOS that takes a new mapping, which is only
+made for 1 MiB or more, and not in an arena from `mi_manage_os_memory_ex`.
+
 A purge of many slices also discards their bitmaps and page records. They stay mapped, and a stale reference reads
 zeros. The records of heaps and threads are only kept for reuse.
 

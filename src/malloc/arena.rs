@@ -16,10 +16,13 @@ pub(crate) const ADDRESS_LIMIT: usize = SLICE << 32;
 const GROUP: usize = 64 * SLICE;
 /// JavaScriptCore counts on this size when `arena_reserve` is refused: `askForAddressSpaceToStart`.
 const FALLBACK_SIZE: usize = 128 << 20;
+/// Leaves room to set `LAST_RESORT` aside.
+const SMALLEST_STEP: usize = if cfg!(miri) { GROUP } else { 8 * GROUP };
+const LARGEST_STEP: usize = 16 << 30;
 const COMMIT_AHEAD: usize = 7;
 pub(crate) const LIGHT_UNITS: u64 = 0b1111;
 
-/// A bit for each of 64 slices. Only the thread that set a bit of `used` changes that bit of the next four.
+/// A bit for each of 64 slices. Only the thread that set a bit of `used` changes that bit of the next five.
 #[repr(C, align(64))]
 struct Group {
     used: AtomicU64,
@@ -31,7 +34,9 @@ struct Group {
     stale: AtomicU64,
     /// Differs from `Arena::starts_uncommitted`.
     commit_changed: AtomicU64,
-    /// Free and dirty since the last purge.
+    /// On Windows, counts against the commit limit until it is purged, even if it is not dirty.
+    charged: AtomicU64,
+    /// Purgeable since the last purge.
     aged: AtomicU64,
     is_a_home: AtomicBool,
 }
@@ -96,6 +101,7 @@ pub struct Arena {
     starts_uncommitted: bool,
     is_pinned: bool,
     is_exclusive: bool,
+    is_adopted: bool,
     next: Link<Arena>,
 }
 
@@ -105,6 +111,8 @@ pub(crate) struct Traits {
     pub(crate) is_pinned: bool,
     pub(crate) is_zero: bool,
     pub(crate) is_exclusive: bool,
+    /// Its mapping is somebody else's, and must not be replaced.
+    pub(crate) is_adopted: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -303,8 +311,20 @@ impl Group {
     }
 
     #[inline]
+    fn charge(&self, mask: u64) {
+        if cfg!(windows) {
+            set_bits(&self.charged, mask);
+        }
+    }
+
+    #[inline]
+    fn unpurged(&self) -> u64 {
+        self.dirty.get() | if cfg!(windows) { self.charged.get() } else { 0 }
+    }
+
+    #[inline]
     fn purgeable(&self) -> u64 {
-        self.available(Want::Any) & self.dirty.get()
+        self.available(Want::Any) & self.unpurged()
     }
 }
 
@@ -341,6 +361,7 @@ impl Arena {
             starts_uncommitted: !traits.is_committed,
             is_pinned: traits.is_pinned,
             is_exclusive: traits.is_exclusive,
+            is_adopted: traits.is_adopted,
             next: Link::none(),
         })?;
         all().last().map_or(&FIRST, |it| &it.next).set(Some(arena));
@@ -369,6 +390,7 @@ impl Arena {
             is_pinned: large.is_some(),
             is_zero: true,
             is_exclusive: false,
+            is_adopted: false,
         };
         let set_aside = GROUP * usize::from(LAST_RESORT.get().is_none() && size >= 8 * GROUP);
         let Some(arena) = Arena::add(start, size - set_aside, traits) else {
@@ -537,8 +559,9 @@ impl Arena {
         // SAFETY: the slices are in the arena.
         let is_done = unsafe { os::commit(self.start + index * SLICE, (count + ahead) * SLICE) };
         for part in parts(index, count + ahead).filter(|_| is_done) {
-            let changed = &self.groups[part.group].commit_changed;
-            changed.fetch_xor(self.uncommitted(part), Relaxed);
+            let group = &self.groups[part.group];
+            (group.commit_changed).fetch_xor(self.uncommitted(part), Relaxed);
+            group.charge(part.mask);
         }
         self.put_back(index + count, ahead);
         is_done
@@ -596,6 +619,7 @@ impl Arena {
                 (own << part.mask.trailing_zeros()) & part.mask
             };
             set_bits(&group.dirty, place(contents.resident));
+            group.charge(part.mask);
             match contents.is_light {
                 true => set_bits(&group.light, part.mask),
                 false => clear_bits(&group.light, place(contents.resident)),
@@ -604,7 +628,7 @@ impl Arena {
             let dirty = group.dirty.get() & part.mask;
             clean += bits::count(part.mask & !dirty);
             if Opt::PurgeDelay.get() == 0 && !self.is_pinned {
-                self.purge_taken(part.group, dirty);
+                self.purge_taken(part.group, group.unpurged() & part.mask);
                 bitmap::purge();
             }
         }
@@ -612,7 +636,7 @@ impl Arena {
         self.put_back(index, span.slices);
     }
 
-    /// `mask` has dirty slices that the caller took and that hold no block.
+    /// `mask` has unpurged slices that the caller took and that hold no block.
     #[expect(unsafe_code)]
     fn purge_taken(&self, index: usize, mask: u64) {
         let group = &self.groups[index];
@@ -621,12 +645,18 @@ impl Arena {
         for run in bits::runs(mask) {
             let start = self.start + index * GROUP + run.start * SLICE;
             let (size, mask) = (run.len() * SLICE, bits::range(run.start, run.end));
+            let at_once = Opt::PurgeDecommits.is_on();
             // SAFETY: the slices are in the arena, and only the caller can hand them out.
-            let purged = unsafe { os::purge(start, size, Opt::PurgeDecommits.is_on()) };
+            let purged = unsafe {
+                let remapped = (at_once && !self.is_adopted).then(|| os::remap(start, size));
+                (remapped.flatten()).unwrap_or_else(|| os::purge(start, size, at_once))
+            };
             if takes_bitmaps {
                 map::records(start, run.len()).for_each(|it| _ = it.give_back_bitmap());
             }
+            stats::COMMITTED.sub(bits::count(group.dirty.get() & mask) * SLICE);
             clear_bits(&group.dirty, mask);
+            clear_bits(&group.charged, mask);
             clear_bits(&group.aged, mask);
             match purged {
                 os::Purged::Undefined => set_bits(&group.stale, mask),
@@ -637,7 +667,6 @@ impl Arena {
                 group.commit_changed.fetch_xor(mask, Relaxed);
             }
             stats::did_purge(size);
-            stats::COMMITTED.sub(size);
         }
     }
 
@@ -663,7 +692,7 @@ impl Arena {
             let due = bits::whole_groups(group.purgeable() & aged, granule);
             if due != 0 {
                 let taken = due & !group.used.fetch_or(due, SeqCst);
-                self.purge_taken(index, taken & group.dirty.get());
+                self.purge_taken(index, taken & group.unpurged());
                 group.used.fetch_and(!taken, SeqCst);
                 self.announce(index);
                 self.purge_records(index * 64);
@@ -741,7 +770,10 @@ fn search_again_or_grow(only: Option<&'static Arena>, slices: usize) -> Option<T
         return None;
     }
     let needed = (slices + 1) * SLICE;
-    let size = (step << (all().count() / 8).min(4)).max(needed);
+    let step = step.max(SMALLEST_STEP);
+    let step = (step << (all().count() / 8).min(9)).min(step.max(LARGEST_STEP));
+    // Arenas are never unmapped, so a buffer that keeps growing must not get one for each size.
+    let size = step.max(needed.next_multiple_of(needed.next_power_of_two() / 4));
     let arena = Arena::reserve(size, large_page_size()).or_else(|| {
         let is_worth_trying = (needed..size).contains(&FALLBACK_SIZE);
         is_worth_trying.then(|| Arena::reserve(FALLBACK_SIZE, None))?
@@ -882,12 +914,17 @@ pub(crate) unsafe fn release(span: Span, contents: Contents) {
 /// The range must be whole system pages whose contents nothing needs.
 #[expect(unsafe_code)]
 pub(crate) unsafe fn discard(start: usize, size: usize) -> bool {
-    if containing(start).is_some_and(|arena| arena.is_pinned) {
+    let arena = containing(start);
+    if arena.is_some_and(|arena| arena.is_pinned) {
         return false;
     }
     stats::did_purge(size);
+    let may_remap = arena.is_none_or(|arena| !arena.is_adopted);
     // SAFETY: caller contract.
-    unsafe { os::discard(start, size) != os::Purged::Undefined }
+    unsafe {
+        (may_remap && os::remap(start, size).is_some())
+            || os::discard(start, size) != os::Purged::Undefined
+    }
 }
 
 #[cfg(all(test, not(miri)))]
@@ -905,6 +942,7 @@ mod tests {
             is_pinned: true,
             is_zero: true,
             is_exclusive: true,
+            is_adopted: true,
         };
         // SAFETY: nothing touches the slices of an arena that no heap has.
         let arena = unsafe { Arena::adopt(1 << 45, 200 * GROUP, traits) }.unwrap();
@@ -954,6 +992,37 @@ mod tests {
         };
         assert_eq!(misses.find(8, Want::Any, overtaken_by_a_release), None);
         assert_eq!(misses.find(9, Want::Any, || Some(1)), Some(1));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_purge_decommits_slices_that_are_not_resident() {
+        let traits = Traits {
+            is_committed: false,
+            is_pinned: false,
+            is_zero: true,
+            is_exclusive: true,
+            is_adopted: true,
+        };
+        let start = os::reserve(0, 16 * GROUP, false).unwrap();
+        // SAFETY: the range was just reserved.
+        let arena = unsafe { Arena::adopt(start, 16 * GROUP, traits) }.unwrap();
+        let heap = crate::mi_heap_new_in_arena(Some(arena)).unwrap();
+        let blocks: Vec<_> = (0..200)
+            .map(|_| crate::mi_heap_malloc(heap, 200_000))
+            .collect();
+        for others in blocks.chunks(8).map(|it| &it[1..]) {
+            // SAFETY: the blocks are not used.
+            others.iter().for_each(|&it| unsafe { crate::mi_free(it) });
+        }
+        for kept in blocks.iter().step_by(8) {
+            // SAFETY: only this thread uses the heap.
+            unsafe { Page::containing(kept.addr()).unwrap().punch_holes() };
+        }
+        // SAFETY: the blocks are not used.
+        unsafe { crate::mi_heap_destroy(heap) };
+        crate::mi_collect(true);
+        assert!(parts(0, arena.slices).all(|part| arena.uncommitted(part) == part.mask));
     }
 
     #[test]

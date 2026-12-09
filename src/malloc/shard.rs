@@ -101,13 +101,13 @@ impl Shard {
     }
 
     #[inline(always)]
-    pub(crate) fn allocate(&self, size: usize, align: usize) -> Option<Block> {
+    pub(crate) fn allocate(&self, size: usize, align: usize, zero: bool) -> Option<Block> {
         let class = class::of(size, align);
         match SLABS.get(class) {
             Some(&slab) => {
                 let cursor = self.cursor(class);
                 if cursor.remaining() == 0 {
-                    slab::refill(self, class, slab)?;
+                    slab::refill(self, class, slab, zero)?;
                 }
                 let (address, is_zero) = cursor.pop::<true>()?;
                 Block::new(address, if is_zero { 0 } else { slab.size() })

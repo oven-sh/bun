@@ -4,6 +4,7 @@
 #include "BunCompiledModules.h"
 #include "CodeGenerationFromStrings.h"
 #include "EventLoopKeepAlive.h"
+#include "RemovableFeatures.h"
 #include "ZigGlobalObject.h"
 
 #include <JavaScriptCore/InspectorFrontendChannel.h>
@@ -426,6 +427,20 @@ static void dispatchToInspector(Zig::GlobalObject* globalObject, String&& messag
     }
 }
 
+static NEVER_INLINE void registerTestReporterAgent(JSC::JSGlobalObject* globalObject)
+{
+    BUN_REMOVABLE_DEFINITION(Test, registerTestReporterAgent);
+    globalObject->inspectorController().registerAlternateAgent(
+        WTF::makeUniqueRef<Inspector::InspectorTestReporterAgent>(*globalObject));
+}
+
+static NEVER_INLINE void registerDevServerAgent(JSC::JSGlobalObject* globalObject)
+{
+    BUN_REMOVABLE_DEFINITION(Bundler, registerDevServerAgent);
+    globalObject->inspectorController().registerAlternateAgent(
+        WTF::makeUniqueRef<Inspector::InspectorBunFrontendDevServerAgent>(*globalObject));
+}
+
 static bool alternateAgentsRegistered = false;
 
 static void registerBunAlternateAgents(JSC::JSGlobalObject* globalObject)
@@ -434,10 +449,10 @@ static void registerBunAlternateAgents(JSC::JSGlobalObject* globalObject)
         return;
     globalObject->inspectorController().registerAlternateAgent(
         WTF::makeUniqueRef<Inspector::InspectorLifecycleAgent>(*globalObject));
-    globalObject->inspectorController().registerAlternateAgent(
-        WTF::makeUniqueRef<Inspector::InspectorTestReporterAgent>(*globalObject));
-    globalObject->inspectorController().registerAlternateAgent(
-        WTF::makeUniqueRef<Inspector::InspectorBunFrontendDevServerAgent>(*globalObject));
+    if (!JSC::isFeatureRemoved(Bun::Feature::Test))
+        registerTestReporterAgent(globalObject);
+    if (!JSC::isFeatureRemoved(Bun::Feature::Bundler))
+        registerDevServerAgent(globalObject);
     globalObject->inspectorController().registerAlternateAgent(
         WTF::makeUniqueRef<Inspector::InspectorHTTPServerAgent>(*globalObject));
 }

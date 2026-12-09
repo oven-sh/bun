@@ -554,7 +554,9 @@ impl HttpThread {
                 {
                     https_context_mut(ctx).close_idle_sockets(pool_id);
                 }
-                h3::ClientContext::close_idle_sessions(pool_id);
+                if !crate::is_h3_removed() {
+                    h3::ClientContext::close_idle_sessions(pool_id);
+                }
             }
         }
     }
@@ -596,7 +598,9 @@ impl HttpThread {
         // no-op and the request is never transmitted after a same-tick abort.
         self.drain_queued_cert_check_resumes();
         self.drain_queued_pool_closes();
-        h3::PendingConnect::drain_resolved();
+        if !crate::is_h3_removed() {
+            h3::PendingConnect::drain_resolved();
+        }
 
         let mut count: usize = 0;
         let mut active = ACTIVE_REQUESTS_COUNT.load(Ordering::Relaxed);

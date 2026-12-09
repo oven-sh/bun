@@ -373,11 +373,18 @@ pub const DECODED_BODY_RETAIN_CAP: usize = 512 * 1024;
 /// response that arrived over a request shape h3 can't serve (proxy, sendfile,
 /// pinned to h1) still carries an authoritative Alt-Svc for the origin.
 pub(crate) fn h3_alt_svc_enabled() -> bool {
+    if is_h3_removed() {
+        return false;
+    }
     // SAFETY: set once at startup before HTTP thread spawns; only read thereafter.
     let cli = EXPERIMENTAL_HTTP3_CLIENT_FROM_CLI.load(Ordering::Relaxed);
     cli || bun_core::env_var::feature_flag::BUN_FEATURE_FLAG_EXPERIMENTAL_HTTP3_CLIENT
         .get()
         .unwrap_or(false)
+}
+
+pub(crate) fn is_h3_removed() -> bool {
+    bun_removable_features::is_removed(bun_removable_features::Feature::FetchHttp3)
 }
 
 /// What `handle_response_metadata` read from a response head.
@@ -2677,6 +2684,9 @@ impl InFlightRequest {
         }
 
         if self.flags.forced_protocol == Some(Protocol::Http3) {
+            if is_h3_removed() {
+                return self.fail(crate::Error::HTTP3Unsupported);
+            }
             // h3 never routes through `check_server_identity`; refuse the
             // combination instead of silently skipping the JS callback.
             if self.signals.get(signals::Field::CertErrors) {

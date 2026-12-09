@@ -99,6 +99,9 @@ pub(crate) fn enable(args: &bun_clap::Args<bun_clap::Help>) {
             _ => {}
         }
     }
+    if args.flag(b"--allow-fs-vfs") {
+        for_children.extend(b" --allow-fs-vfs");
+    }
     grants::set_flags_for_children(for_children);
     let preloads = [&b"--preload"[..], b"--require", b"--import"];
     let _ = PRELOADS_OF_COMMAND_LINE.set(

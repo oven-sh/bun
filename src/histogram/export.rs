@@ -146,8 +146,8 @@ impl Histogram {
             .map(|(index, n)| ((index + len - self.exported_index_offset) % len, n))
             .collect();
         // In order but for the offset.
-        let first = (counts.iter().position(|it| it.0 < counts[0].0)).unwrap_or(0);
-        counts.rotate_left(first);
+        let lowest = (counts.first()).and_then(|first| counts.iter().position(|it| it.0 < first.0));
+        counts.rotate_left(lowest.unwrap_or(0));
         write_head(&mut out, ARRAY, counts.len() as u64 * 2);
         let mut previous = 0;
         for (index, n) in counts {

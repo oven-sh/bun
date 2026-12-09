@@ -1,5 +1,7 @@
 feature NodeQuic "node:quic"
-  c-function us_quic_loop_process us_quic_loop_flush_if_pending
+  cxx-function lsquic_ ^lsquic_
+  cxx-function lsqpack_ ^lsqpack_
+  cxx-function us_quic_ ^us_quic_
 
 feature NodeDtls "node:dtls"
 

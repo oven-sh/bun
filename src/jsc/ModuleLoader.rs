@@ -244,19 +244,15 @@ extern "C" fn Bun__exposesInternals() -> bool {
 /// Node's `--expose-internals`.
 pub fn exposed_internal_tag(spec: &[u8]) -> Option<(Vec<u8>, crate::ResolvedSourceTag)> {
     let rest = spec.strip_prefix(b"internal/")?;
-    if !bun_resolve_builtins::expose_internals_enabled() {
+    if !bun_resolve_builtins::expose_internals_enabled()
+        || bun_removable_features::is_removed(bun_removable_features::Feature::InternalForTesting)
+    {
         return None;
     }
     let mut name = Vec::with_capacity(b"internal:".len() + rest.len());
     name.extend_from_slice(b"internal:");
     name.extend_from_slice(rest);
     let tag = crate::ResolvedSourceTag::try_from_name(&name)?;
-    let internal_for_testing = bun_removable_features::Feature::InternalForTesting;
-    if tag.feature() == Some(internal_for_testing)
-        && bun_removable_features::is_removed(internal_for_testing)
-    {
-        return None;
-    }
     Some((name, tag))
 }
 

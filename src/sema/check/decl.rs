@@ -1279,8 +1279,12 @@ impl<'p, 's> Checker<'p, 's> {
             return MapperId::IDENTITY;
         }
         // `getObjectTypeInstantiation`, `getTypeFromConditionalTypeNode`: the type a generic alias
-        // refers to depends on all of them, referenced or not.
-        if self.is_body_of_generic_alias(file, scope, node) {
+        // refers to depends on all of them, referenced or not. That of a type query has no alias.
+        let is_type_query = matches!(
+            self.hir(file)[node].kind,
+            TypeNodeKind::Typeof { .. } | TypeNodeKind::Import { .. }
+        );
+        if !is_type_query && self.is_body_of_generic_alias(file, scope, node) {
             return self.identity_mapper(file, scope);
         }
         let mut mentioned = Mentioned {

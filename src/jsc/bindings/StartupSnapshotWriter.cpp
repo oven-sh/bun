@@ -560,11 +560,14 @@ public:
 
     void didCreateBinding(unsigned id, JSValue binding)
     {
-        if (m_depth || m_isReifying || !binding || !binding.isCell() || nameOf.contains(binding.asCell()))
+        if (m_depth || m_isReifying || !binding || !binding.isCell() || nameOf.contains(binding.asCell()) || m_functionBindings.get(id))
             return;
         DeferGC deferGC(vm);
         events.append({});
         addName(binding, { .edge = Edge::Binding, .number = id });
+        // Built-in code can make one for each call. No snapshot refers to it, but calls that are made again need each.
+        if (trustsItsCallers(Edge::Binding, binding.asCell()) && !originalFunctions().contains(binding.asCell()))
+            m_functionBindings.set(id);
         expand();
         if (m_withLazyProperties.isEmpty())
             return;
@@ -1025,6 +1028,7 @@ private:
     Deque<unsigned> m_unexpanded;
     Deque<unsigned> m_withLazyProperties;
     ListHashSet<unsigned> m_weakMaps;
+    BitVector m_functionBindings;
     Vector<State> m_before;
     HashSet<JSCell*> m_olderCells;
     std::optional<DeferGC> m_deferGC;

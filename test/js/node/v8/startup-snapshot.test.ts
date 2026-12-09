@@ -363,6 +363,31 @@ test.concurrent("bun run builds and loads a snapshot", async () => {
   expect(await bunRun("a", "b")).toMatchObject({ stdout: '["a","b"]', exitCode: 0 });
 });
 
+test.concurrent("a built-in that makes a native binding for each call", async () => {
+  using dir = tempDir("snapshot", {
+    "builder.js": withMain(
+      `const { heapStats } = require("bun:jsc");
+      const { internalBinding } = require("internal/test/binding");
+      const { unwatchFile } = require("fs");
+      const count = calls => {
+        while (calls--) unwatchFile("a");
+        return heapStats().protectedObjectTypeCounts.Function;
+      };
+      count(1);
+      const before = count(0);
+      const kept = count(100) - before;
+      const [first, second] = [internalBinding("icu"), internalBinding("icu")];`,
+      `return [kept, first === second, second.toASCII("\u00fc.test")]`,
+    ),
+  });
+  const runWithInternals = (...args: string[]) => run(String(dir), ["--expose-internals", ...args]);
+  expect(await runWithInternals("--build-snapshot", "builder.js")).toMatchObject({ exitCode: 0 });
+  expect(await runWithInternals("--snapshot-blob", "snapshot.blob")).toMatchObject({
+    stdout: '[0,false,"xn--tda.test"]',
+    exitCode: 0,
+  });
+});
+
 test.concurrent("one call ends the counter or timer of a console label", async () => {
   using dir = tempDir("snapshot", {
     "builder.js": withMain(

@@ -51888,10 +51888,6 @@
     "default": 1500,
     "asan": 500
   },
-  "cli/check/classes-compared-in-cycles.test.ts": {
-    "default": 1500,
-    "asan": 6000
-  },
   "cli/check/commonjs-modules-that-require-each-other.test.ts": {
     "default": 1500,
     "asan": 6000

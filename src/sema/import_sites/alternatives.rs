@@ -898,6 +898,7 @@ pub(super) struct Found {
 }
 
 impl<'i, 'a, 's> Follower<'i, 'a, 's> {
+    #[inline(never)]
     fn new(
         inputs: &'i ScanInputs<'a, 's>,
         written_names: &'i WrittenNames,

@@ -726,6 +726,7 @@ impl<'s> ListBlock<'s> {
         self.take_items(list, arena)
     }
 
+    #[inline(never)]
     fn take_items<T: Copy>(&mut self, list: &mut Vec<T>, arena: &'s Arena) -> Fixed<'s, T> {
         let exact = self.copy(list, arena);
         list.clear();
@@ -987,7 +988,7 @@ pub(crate) fn copy_to_arena<'s, T: Copy>(list: &mut Vec<T>, arena: &'s Arena) ->
     exact
 }
 
-#[inline]
+#[inline(never)]
 pub(crate) fn few_to_arena<'s, T>(list: Vec<T>, arena: &'s Arena) -> ArenaFew<'s, T> {
     match list.is_empty() {
         true => ArenaFew::default(),
@@ -3500,6 +3501,7 @@ impl<S: Storage> FileIn<S> {
         }
     }
 
+    #[inline(never)]
     fn find_written_position(&self, pos: u32) -> u32 {
         let copied = self.copied_factory_at(pos);
         copied.map_or(pos, |it| pos - it.start + it.written_start)

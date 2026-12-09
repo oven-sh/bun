@@ -947,10 +947,11 @@ impl<'s> Interner<'s> {
     #[inline]
     pub fn bytes_inline(&self, atom: Atom) -> &[u8] {
         debug_assert!(!atom.is_own(), "only `Atoms` can read a task-local atom");
-        match atom.0.checked_sub(self.first) {
-            Some(own) => self.tables.texts.get(own),
-            None => self.base.texts.get(atom.0),
-        }
+        let (tables, number) = match atom.0.checked_sub(self.first) {
+            Some(own) => (self.tables, own),
+            None => (self.base, atom.0),
+        };
+        tables.texts.get(number)
     }
 
     /// Returns the property name for `[Symbol.name]` (`getPropertyNameForKnownSymbolName`). Given

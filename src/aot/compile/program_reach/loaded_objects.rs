@@ -176,6 +176,49 @@ impl FileScan<'_, '_> {
         }
     }
 
+    /// `names.call()`, where `names` is the object that `import()` gives.
+    pub(super) fn add_calls_off_loaded_modules(&mut self) {
+        let graph = self.input.graph;
+        let decisions = &self.input.files.analysis(self.file).decisions;
+        for &member in graph.members_of_import_calls(self.file) {
+            if let Some(ImportBinding::Variable(function)) = graph.member_binding(self.file, member)
+                && let Some(module) = graph.find_module_accessed(self.file, member)
+                && !decisions.is_dead_expr(member)
+                && self.is_called(member)
+            {
+                let is_handed_on = self.modules_handed_on.contains(&module);
+                let called = Interest::CalledOffLoaded {
+                    function,
+                    module,
+                    is_handed_on,
+                };
+                self.add_interest(member, called);
+            }
+        }
+    }
+
+    /// `names.inner.read`, where `inner` is the namespace of another module.
+    pub(super) fn add_names_read_off_member(&mut self, object: ExprId, interest: Interest) -> bool {
+        let (Interest::Export(module, _), true) = (interest, self.input.makes_executable) else {
+            return false;
+        };
+        let Some((member, name)) = self.find_member_read_from(object) else {
+            return false;
+        };
+        let read = NameRead {
+            name,
+            reader: Some(Reader::Expression(member)),
+            is_called: false,
+            is_variable: false,
+            known: None,
+        };
+        let is_namespace = self.find_namespace_read(module, read).is_some();
+        if is_namespace {
+            self.add_names_read(object, module, &[read]);
+        }
+        is_namespace
+    }
+
     /// `export * as name`
     fn find_namespace_read(
         &self,
@@ -446,10 +489,21 @@ impl<'f, 'a, 's> Search<'f, 'a, 's> {
                 target,
                 value: assigned,
             } => return self.follow_assignment(user, op, target, assigned == value, holds),
+            ExprKind::Array(_) if self.is_assigned_to(user) => {}
             ExprKind::Array(_) => return self.follow_into_promise_all(user, value, holds),
             _ => return None,
         }
         Some(())
+    }
+
+    /// `[value] = list`
+    fn is_assigned_to(&self, list: ExprId) -> bool {
+        let (list, Parent::Expr(user)) = self.scan.find_parent(list) else {
+            return false;
+        };
+        user.some().is_some_and(|user| {
+            matches!(self.scan.hir[user].kind, ExprKind::Assign { op: None, target, .. } if target == list)
+        })
     }
 
     fn fold(&self, expression: ExprId) -> FoldedValue {

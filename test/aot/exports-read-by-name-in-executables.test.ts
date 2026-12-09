@@ -18,6 +18,10 @@ const used = {
 }`,
   wrapped: (form: string) => `const wrap = (made: Function): any => (process.argv.length > 99 ? null : made);
 export const ${form}UsedQ1 = wrap(() => "${form}UsedTextQ2");`,
+  wrappedReadingThis: (form: string) => `const wrap = (made: Function): any => (process.argv.length > 99 ? null : made);
+export const ${form}UsedQ1 = wrap(function (this: object) {
+  return "${form}UsedTextQ2" + Object.keys(this).length;
+});`,
   readingThis: (form: string) => `export function ${form}UsedQ1(this: object): string {
   return "${form}UsedTextQ2" + Object.keys(this).length;
 }`,
@@ -184,6 +188,11 @@ const readByName: Record<string, Form> = {
     files: { "starInPatternOfLoadedBetween.ts": `import * as names from MODULE;\nexport { names };` },
     statements: `const { names: { USED } } = await import("./starInPatternOfLoadedBetween"); show(USED());`,
   },
+  starOfImportedAndLoaded: {
+    top: `import * as starOfImportedAndLoadedNames from "./starOfImportedAndLoadedBetween";`,
+    files: { "starOfImportedAndLoadedBetween.ts": `export * as names from MODULE;` },
+    statements: `const between = await import("./starOfImportedAndLoadedBetween"); show(between.names.USED(), starOfImportedAndLoadedNames.names.USED());`,
+  },
   starOfStarOfLoaded: {
     files: {
       "starOfStarOfLoadedBetween.ts": `export * as outer from "./starOfStarOfLoadedInner";`,
@@ -311,6 +320,14 @@ const outOfSight: Record<string, Form> = {
   readsThis: {
     files: { "readsThis.ts": moduleNamed("readsThis", "readingThis") },
     statements: `const names = await import(MODULE); show(names.USED());`,
+  },
+  readsThisOfHandedOn: {
+    files: { "readsThisOfHandedOn.ts": moduleNamed("readsThisOfHandedOn", "readingThis") },
+    statements: `const names = await import(MODULE); show(Object.keys(names).length, names.USED?.());`,
+  },
+  readsThisInWrappedFunction: {
+    files: { "readsThisInWrappedFunction.ts": moduleNamed("readsThisInWrappedFunction", "wrappedReadingThis") },
+    statements: `const names = await import(MODULE); show(Object.keys(names).length, names.USED());`,
   },
   exportedOn: {
     files: { "exportedOnBetween.ts": `export const names = await import(MODULE);` },

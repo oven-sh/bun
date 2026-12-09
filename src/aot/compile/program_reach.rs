@@ -102,6 +102,11 @@ enum Interest {
     TestedBinding(Sym),
     CalledBinding(Sym, ModuleRef),
     CalledOffNamespace(Sym, ModuleRef),
+    CalledOffLoaded {
+        function: Sym,
+        module: ModuleRef,
+        is_handed_on: bool,
+    },
     Evaluation(ModuleRef),
     Require {
         referrer: ModuleRef,
@@ -392,6 +397,8 @@ struct FileScan<'a, 's> {
     units_of_private_names: FxHashMap<PrivateNameId, u32>,
     units_of_references: RefCell<Vec<u32>>,
     references: ReferencesOfFile,
+    /// Modules that `import()` loads and whose objects go out of sight.
+    modules_handed_on: FxHashSet<ModuleRef>,
     has_compiled_components: bool,
 }
 
@@ -421,6 +428,7 @@ impl<'a, 's> FileScan<'a, 's> {
             units_of_private_names: FxHashMap::default(),
             units_of_references: RefCell::new(Vec::new()),
             references: ReferencesOfFile::default(),
+            modules_handed_on: FxHashSet::default(),
             has_compiled_components: parsed_source(input.files, file)
                 .is_some_and(|source| source.has_compiled_components),
         }
@@ -1489,6 +1497,7 @@ impl<'a, 's> FileScan<'a, 's> {
                             self.add_interest(reference, needed);
                         }
                     }
+                    None if self.add_names_read_off_member(reference, interest) => {}
                     None => self.add_interest(reference, interest),
                 }
                 if let Interest::Export(module, _)
@@ -2004,6 +2013,7 @@ impl<'a, 's> FileScan<'a, 's> {
                             self.add_names_read(call, target, &names);
                             continue;
                         }
+                        self.modules_handed_on.insert(target);
                         if !self.input.makes_executable {
                             let mut interests = take(&mut self.units.interests[region]);
                             let is_read_by_names = self.add_names_read_from_awaited_import(
@@ -2340,6 +2350,7 @@ impl<'a, 's> FileScan<'a, 's> {
         self.add_holders();
         self.add_destructured_holders();
         self.add_loads();
+        self.add_calls_off_loaded_modules();
         self.add_loads_by_unknown_names();
         if asks_what_files_spell {
             self.add_files_spelled();
@@ -3936,6 +3947,19 @@ impl Reacher<'_, '_, '_> {
                 self.reach_files_between(file, ExportedItem::Variable(defined));
                 let can_read_this = self.reach_binding(defined);
                 self.call_off_namespace(defined, accessed, can_read_this);
+            }
+            Interest::CalledOffLoaded {
+                function,
+                module,
+                is_handed_on,
+            } => {
+                let can_read_this = self.reach_binding(function);
+                if is_handed_on && can_read_this {
+                    self.found.functions_given_namespaces.push(function);
+                    self.reach_every_export(module);
+                } else {
+                    self.call_off_namespace(function, module, can_read_this);
+                }
             }
             Interest::Evaluation(module) => self.evaluate(module),
             Interest::Require { referrer, target } => {

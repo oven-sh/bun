@@ -1,5 +1,5 @@
 // The constructor lays `works` by a data descriptor, read-only and not configurable, and its slot is held to what is seen defined. Code out of a text tries eight roads that the language refuses on such a field, which one by a parameter or all. The field stays in its slot.
-// STATISTIC: FieldTypesEnforced >= 1
+// STATISTIC: FieldTypesEnforced >= 2
 // COUNTER: FieldsEvictedByTypeMismatch = 0
 // COUNTER: FieldsEvictedByRedefinition = 0
 // COUNTER: FieldsEvictedByDelete = 0

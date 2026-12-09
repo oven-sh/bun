@@ -143,7 +143,10 @@ impl std::ops::Deref for Text {
     #[inline]
     fn deref(&self) -> &[u8] {
         match self {
-            Text::Short { len, bytes } => &bytes[..usize::from(*len)],
+            Text::Short { len, bytes } => match bytes.get(..usize::from(*len)) {
+                Some(text) => text,
+                None => crate::hir::out_of_bounds(),
+            },
             Text::Long(text) => text,
         }
     }

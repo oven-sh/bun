@@ -9617,7 +9617,10 @@ impl<'s> Files<'s> {
 
     #[inline]
     pub fn module(&self, file: FileId) -> &Module<'s> {
-        &self.modules[file.idx()]
+        match self.modules[..].get(file.idx()) {
+            Some(module) => module,
+            None => crate::hir::out_of_bounds(),
+        }
     }
 
     /// `SkipTypeChecking`

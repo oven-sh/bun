@@ -1912,14 +1912,18 @@ impl<S: Storage> BoundIn<S> {
 
     #[inline]
     pub fn symbol(&self, id: SymbolId) -> Symbol<'_> {
-        let symbol = self.symbols.get(id.idx());
-        symbol.expect("the symbol belongs to this file")
+        match self.symbols.get(id.idx()) {
+            Some(symbol) => symbol,
+            None => crate::hir::out_of_bounds(),
+        }
     }
 
     #[inline]
     pub fn symbol_flags(&self, id: SymbolId) -> SymFlags {
-        let flags = self.symbols.flags(id.idx());
-        flags.expect("the symbol belongs to this file")
+        match self.symbols.flags(id.idx()) {
+            Some(flags) => flags,
+            None => crate::hir::out_of_bounds(),
+        }
     }
 
     /// Returns the parent of `e`, or `Parent::None` if `e` isn't an expression of this file.

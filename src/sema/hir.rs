@@ -233,10 +233,12 @@ impl BranchesAt {
     /// `ids` must be the file's [`File::ids`].
     #[inline]
     pub fn of(self, ids: &[u32]) -> Branches {
-        let at = self.0 as usize;
-        Branches {
-            yes: ExprId(ids[at]),
-            no: ExprId(ids[at + 1]),
+        match ids[..].get(self.0 as usize..) {
+            Some(&[yes, no, ..]) => Branches {
+                yes: ExprId(yes),
+                no: ExprId(no),
+            },
+            _ => out_of_bounds(),
         }
     }
 }
@@ -3218,6 +3220,13 @@ pub type File<'s> = FileIn<InArena<'s>>;
 /// The HIR of a file that is being parsed.
 pub type FileBuilder = FileIn<Growable>;
 
+/// The trees are indexed in thousands of places, and the panic of a slice takes 20 bytes in each.
+#[cold]
+#[inline(never)]
+pub(crate) fn out_of_bounds() -> ! {
+    panic!("index out of bounds in the type checker")
+}
+
 macro_rules! arenas {
     ($($field:ident: $node:ident => $id:ident $(, $add:ident, $add_all:ident)?;)*) => {
         impl FileBuilder {
@@ -3242,7 +3251,10 @@ macro_rules! arenas {
                 type Output = $node;
                 #[inline]
                 fn index(&self, id: $id) -> &$node {
-                    &self.$field[id.idx()]
+                    match self.$field[..].get(id.idx()) {
+                        Some(node) => node,
+                        None => out_of_bounds(),
+                    }
                 }
             }
             impl<S: Storage> std::ops::IndexMut<$id> for FileIn<S> {
@@ -3669,7 +3681,11 @@ impl<S: Storage> FileIn<S> {
         &self,
         list: IdList<T>,
     ) -> impl DoubleEndedIterator<Item = T> + ExactSizeIterator + Clone + '_ {
-        self.ids[list.range()].iter().map(|&i| T::from(i))
+        let ids = match self.ids[..].get(list.range()) {
+            Some(ids) => ids,
+            None => out_of_bounds(),
+        };
+        ids.iter().map(|&i| T::from(i))
     }
 
     /// Returns the texts of an entity name's names.

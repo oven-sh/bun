@@ -146,7 +146,10 @@ impl<T, const N: usize, L: std::ops::Deref<Target = [T]>> std::ops::Deref for Sh
     #[inline]
     fn deref(&self) -> &[T] {
         match self {
-            ShortList::Inline(len, items) => &items[..usize::from(*len)],
+            ShortList::Inline(len, items) => match items.get(..usize::from(*len)) {
+                Some(items) => items,
+                None => crate::hir::out_of_bounds(),
+            },
             ShortList::Spilled(items) => {
                 cold_path();
                 items
@@ -1925,7 +1928,10 @@ impl<'s> MapperRecord<'s> {
     #[inline]
     fn pairs(&self) -> &[(TypeId, TypeId)] {
         match self {
-            MapperRecord::Inline(len, _, pairs) => &pairs[..usize::from(*len)],
+            MapperRecord::Inline(len, _, pairs) => match pairs.get(..usize::from(*len)) {
+                Some(pairs) => pairs,
+                None => crate::hir::out_of_bounds(),
+            },
             MapperRecord::Spilled(_, pairs) => {
                 cold_path();
                 pairs

@@ -3,7 +3,7 @@ use bun_core::slice_to_nul;
 use super::*;
 use crate::cut_model::RemovableBytes;
 use crate::image::{ImageEditor, KnownSection, SectionLocation};
-use crate::macho::MachoFile;
+use crate::macho::{MachoError, MachoFile};
 use crate::macho_types::{dyld_chained_fixups_header, load_command};
 
 mod toy;
@@ -318,6 +318,16 @@ fn read_payload(bytes: &[u8]) -> (Vec<u8>, Vec<Range<u64>>) {
     }
     let length = u64::from_le_bytes(*contents.first_chunk().unwrap()) as usize;
     (contents[8..8 + length].to_vec(), executable)
+}
+
+/// An x86-64 executable needs no signature, so it keeps that of its template.
+fn assert_signed_where_needed(written: &[u8], template: &[u8]) {
+    match architecture(template).unwrap() {
+        Architecture::X86_64 => assert!(
+            find_blob(written, LC::CODE_SIGNATURE) == find_blob(template, LC::CODE_SIGNATURE)
+        ),
+        Architecture::Aarch64 => assert_ad_hoc_signature(written),
+    }
 }
 
 fn create_program(page_count: usize) -> Vec<u8> {
@@ -768,7 +778,7 @@ fn only_the_pages_that_hold_code_are_executable() {
         let template = toy_macho(architecture);
         let written = write_program(&template, &program, Some(pages_of_payload(2, 5)));
         assert!(read_payload(&written) == (program.clone(), vec![2 * PAGE..5 * PAGE]));
-        assert_ad_hoc_signature(&written);
+        assert_signed_where_needed(&written, &template);
         assert_removal_can_be_planned(&written);
 
         let names = read_segment_names(&written);
@@ -818,6 +828,45 @@ fn file_without_room_for_segments_has_one_executable_segment() {
 }
 
 #[test]
+fn file_that_is_not_signed_is_split() {
+    let program = create_program(6);
+    for has_signature in [false, true] {
+        let template = create_toy(ToyOptions {
+            architecture: Architecture::X86_64,
+            has_signature,
+            ..LINKED_TOY
+        });
+        let with_bytes_behind = [&template[..], &[9; 100]].concat();
+        for template in [&template, &with_bytes_behind] {
+            let written = write_program(template, &program, Some(pages_of_payload(2, 3)));
+            assert!(read_payload(&written) == (program.clone(), vec![2 * PAGE..3 * PAGE]));
+            assert_removal_can_be_planned(&written);
+            let signature = find_blob(template, LC::CODE_SIGNATURE);
+            assert!(find_blob(&written, LC::CODE_SIGNATURE) == signature);
+            let again = write_program(&written, &program, Some(pages_of_payload(1, 4)));
+            assert!(read_payload(&again) == (program.clone(), vec![PAGE..4 * PAGE]));
+            assert!(find_blob(&again, LC::CODE_SIGNATURE) == signature);
+        }
+    }
+}
+
+#[test]
+fn file_that_cannot_be_split_is_refused() {
+    let program = create_program(6);
+    let mut template = toy();
+    edit_section(&mut template, TEXT_INDEX, TEXT_SECTION_INDEX, |section| {
+        section.nreloc = 1;
+    });
+    let mut file = MachoFile::init(&template, program.len()).unwrap();
+    assert_eq!(
+        file.write_section(&program, Some(pages_of_payload(2, 3))),
+        Err(MachoError::Image(ImageError::MalformedHeaders))
+    );
+    let mut file = MachoFile::init(&template, program.len()).unwrap();
+    assert_eq!(file.write_section(&program, None), Ok(()));
+}
+
+#[test]
 fn cuts_leave_room_for_the_segments_of_code() {
     let mut template = toy();
     let mut editor = ImageEditor::open(&mut template).unwrap();
@@ -834,11 +883,11 @@ fn executable_with_code_is_a_template() {
         let first = write_program(&template, &large, Some(pages_of_payload(3, 8)));
         let again = write_program(&first, &small, Some(pages_of_payload(1, 2)));
         assert!(read_payload(&again) == (small.clone(), vec![PAGE..2 * PAGE]));
-        assert_ad_hoc_signature(&again);
+        assert_signed_where_needed(&again, &template);
         let third = write_program(&again, &large, Some(pages_of_payload(3, 8)));
         assert!(read_payload(&third) == read_payload(&first));
         assert_eq!(read_segment_names(&third), read_segment_names(&first));
-        assert_ad_hoc_signature(&third);
+        assert_signed_where_needed(&third, &template);
 
         assert_eq!(
             read_segment_names(&third).len(),
@@ -855,7 +904,7 @@ fn executable_with_code_is_a_template() {
             read_sections(&without_code).len(),
             read_sections(&template).len()
         );
-        assert_ad_hoc_signature(&without_code);
+        assert_signed_where_needed(&without_code, &template);
     }
 }
 

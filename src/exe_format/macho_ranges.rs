@@ -59,12 +59,22 @@ struct FileOffsetMap {
     growth: u64,
 }
 
+/// What becomes of the signature that a file has. It is not valid any more either way.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum OldSignature {
+    /// For a file that is not signed here: `codesign` takes none with a signature that it can't read.
+    Kept,
+    /// Zeros, with room for the signature that `MachoSigner` makes.
+    Replaced,
+}
+
 struct Plan {
     map: FileOffsetMap,
     old_symbols: Range<usize>,
     new_ordinals: Vec<Vec<(u64, u8)>>,
     fixups: Vec<u8>,
     signature: Range<usize>,
+    old_signature: OldSignature,
     headers: Vec<u8>,
 }
 
@@ -160,7 +170,11 @@ const fn pad_name(name: &[u8]) -> [u8; SEGMENT_NAME_SIZE] {
 
 /// Splits the payload's segment in front of `pages` and behind them. `pages` is relative to the segment. An error leaves
 /// the file as it is.
-pub(crate) fn split_payload(macho: &mut dyn ImageBytes, pages: Range<u64>) -> Result<()> {
+pub(crate) fn split_payload(
+    macho: &mut dyn ImageBytes,
+    pages: Range<u64>,
+    signature: OldSignature,
+) -> Result<()> {
     let parsed = parse(macho)?;
     let index = PAYLOAD
         .find(&parsed.segments)
@@ -218,13 +232,13 @@ pub(crate) fn split_payload(macho: &mut dyn ImageBytes, pages: Range<u64>) -> Re
     let removed = RemovedFileRanges::new(Vec::new())?;
     let mut pieces = split_segments(&parsed, &[], &removed)?;
     pieces[index] = parts;
-    let plan = plan_segments(macho, &parsed, pieces, removed)?;
+    let plan = plan_segments(macho, &parsed, pieces, removed, signature)?;
     apply_plan(macho, parsed.header_room_end, &plan);
     Ok(())
 }
 
 /// Undoes `split_payload`.
-pub(crate) fn join_payload(macho: &mut dyn ImageBytes) -> Result<()> {
+pub(crate) fn join_payload(macho: &mut dyn ImageBytes, signature: OldSignature) -> Result<()> {
     let parsed = parse(macho)?;
     let Some(index) = DATA_BEFORE_CODE.find(&parsed.segments) else {
         return Ok(());
@@ -253,7 +267,7 @@ pub(crate) fn join_payload(macho: &mut dyn ImageBytes) -> Result<()> {
         sections: vec![(first.first_ordinal, section)],
     }];
     pieces[index + 1..index + part_count].fill_with(Vec::new);
-    let plan = plan_segments(macho, &parsed, pieces, removed)?;
+    let plan = plan_segments(macho, &parsed, pieces, removed, signature)?;
     apply_plan(macho, parsed.header_room_end, &plan);
     Ok(())
 }
@@ -457,7 +471,7 @@ fn find_command<T: AnyBitPattern>(macho: &[u8], parsed: &Parsed, cmd: u32) -> Re
 fn plan_removal(macho: &[u8], parsed: &Parsed, cuts: &[AddressRange]) -> Result<Plan> {
     let removed = find_removed_file_ranges(parsed, cuts)?;
     let pieces = split_segments(parsed, cuts, &removed)?;
-    plan_segments(macho, parsed, pieces, removed)
+    plan_segments(macho, parsed, pieces, removed, OldSignature::Replaced)
 }
 
 fn split_segments(
@@ -477,6 +491,7 @@ fn plan_segments(
     parsed: &Parsed,
     mut pieces: Vec<Vec<NewSegment>>,
     removed: RemovedFileRanges,
+    use_of_old_signature: OldSignature,
 ) -> Result<Plan> {
     let linkedit_segment = &parsed.segments[parsed.linkedit];
     let old_linkedit = linkedit_segment.command.fileoff..macho.len() as u64;
@@ -511,7 +526,7 @@ fn plan_segments(
         old_fixups_end: old_fixups.end as u64,
         growth: (fixups.len() - old_fixups.len()) as u64,
     };
-    let signature = plan_signature(&map, old_signature)?;
+    let signature = plan_signature(&map, old_signature, use_of_old_signature)?;
     let linkedit = &mut pieces[parsed.linkedit][0].command;
     linkedit.filesize = signature.end as u64 - linkedit.fileoff;
     linkedit.vmsize = align_up(linkedit.filesize, CUT_ALIGNMENT);
@@ -522,6 +537,7 @@ fn plan_segments(
         new_ordinals,
         fixups,
         signature,
+        old_signature: use_of_old_signature,
         headers,
     })
 }
@@ -537,6 +553,7 @@ fn find_linkedit_blob(linkedit: &Range<u64>, offset: u32, size: usize) -> Result
 fn plan_signature(
     map: &FileOffsetMap,
     old_signature: Option<Range<usize>>,
+    use_of_old_signature: OldSignature,
 ) -> Result<Range<usize>> {
     let old_file_size = map.old_linkedit.end;
     let Some(old_signature) = old_signature else {
@@ -547,7 +564,10 @@ fn plan_signature(
         return Err(ImageError::MalformedHeaders);
     }
     let start = map.move_linkedit_offset(old_signature.start as u64)?;
-    let size = MachoSigner::compute_signature_size(start);
+    let size = match use_of_old_signature {
+        OldSignature::Kept => old_signature.len(),
+        OldSignature::Replaced => MachoSigner::compute_signature_size(start),
+    };
     Ok(start as usize..start as usize + size)
 }
 
@@ -803,8 +823,10 @@ fn apply_plan(macho: &mut dyn ImageBytes, header_room_end: usize, plan: &Plan) {
     macho.grow(compacted_size + growth);
     macho.copy_within(fixups_end - growth..compacted_size, fixups_end);
     macho[fixups_end - plan.fixups.len()..fixups_end].copy_from_slice(&plan.fixups);
-    macho.truncate(plan.signature.start);
-    macho.grow(plan.signature.end);
+    if plan.old_signature == OldSignature::Replaced {
+        macho.truncate(plan.signature.start);
+        macho.grow(plan.signature.end);
+    }
     let (headers, padding) = macho[..header_room_end].split_at_mut(plan.headers.len());
     headers.copy_from_slice(&plan.headers);
     padding.fill(0);

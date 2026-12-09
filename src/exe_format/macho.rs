@@ -2,8 +2,8 @@ use core::mem::size_of;
 
 // `std.macho` types ported locally (see macho_types.rs).
 use crate::align_up as align_size;
-use crate::image::KnownSection;
-use crate::macho_ranges::CUT_ALIGNMENT;
+use crate::image::{ImageError, KnownSection};
+use crate::macho_ranges::{CUT_ALIGNMENT, OldSignature};
 use crate::macho_types as macho;
 use crate::macho_types::{BlobIndex, CodeDirectory, CommandKind, SuperBlob, command_kind};
 use crate::mapped_file::{Blocks, FileBytes, ReadOnce};
@@ -59,6 +59,8 @@ pub enum MachoError {
     ExecutableTooLarge,
     #[error("cannot move the file offsets of unknown Mach-O load command {0:#x}")]
     UnknownLoadCommand(u32),
+    #[error(transparent)]
+    Image(#[from] ImageError),
 }
 bun_core::oom_from_alloc!(MachoError);
 
@@ -154,8 +156,8 @@ impl MachoFile {
             .filter_map(|entry| entry.cast::<macho::segment_command_64>())
             .any(|segment| segment.seg_name() == b"__BUN_CODE");
         if is_split {
-            crate::macho_ranges::join_payload(&mut self.data)
-                .map_err(|_| MachoError::InvalidObject)?;
+            let signature = self.use_of_old_signature();
+            crate::macho_ranges::join_payload(&mut self.data, signature)?;
             self.header = read_macho_header(&self.data)?;
         }
         let blob_alignment: u64 = 16 * 1024;
@@ -447,17 +449,29 @@ impl MachoFile {
             .filter(|segment| segment.seg_name() == SEG_LINKEDIT)
             .map(|segment| segment.fileoff + segment.filesize)
             .last();
-        // Until the file is signed it can have more or fewer bytes of a signature than `__LINKEDIT`.
-        if self.should_sign()
-            && let Some(end) = linkedit_end
-        {
-            self.data.resize(usize::try_from(end).expect("int cast"));
+        // Until the file is signed it can have more or fewer bytes of a signature than `__LINKEDIT`. One that is not
+        // signed can have more bytes, which no segment holds.
+        if let Some(end) = linkedit_end {
+            let end = usize::try_from(end).expect("int cast");
+            if self.should_sign() || end < self.data.len() {
+                self.data.resize(end);
+            }
         }
-        if crate::macho_ranges::split_payload(&mut self.data, pages).is_ok() {
-            self.header = read_macho_header(&self.data)?;
-            self.validate_segments()?;
+        let signature = self.use_of_old_signature();
+        match crate::macho_ranges::split_payload(&mut self.data, pages, signature) {
+            // The load commands have no room for more segments, so the one segment stays executable.
+            Err(ImageError::HeaderRoomExhausted) => return Ok(()),
+            result => result?,
         }
-        Ok(())
+        self.header = read_macho_header(&self.data)?;
+        self.validate_segments()
+    }
+
+    fn use_of_old_signature(&self) -> OldSignature {
+        match self.should_sign() {
+            true => OldSignature::Replaced,
+            false => OldSignature::Kept,
+        }
     }
 
     // Helper function to update load command offsets when resizing an existing section

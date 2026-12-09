@@ -177,11 +177,7 @@ pub(crate) fn out_of_memory() {
 /// Calls `mi_new` or `mi_new_nothrow`, which back C++ `operator new` where mimalloc overrides it.
 /// Only `mi_new_nothrow` may return null.
 pub(crate) fn operator_new(nothrow: bool) -> Option<bool> {
-    unsafe extern "C" {
-        // safe: both accept any size, and the result is never dereferenced.
-        safe fn mi_new(size: usize) -> *mut core::ffi::c_void;
-        safe fn mi_new_nothrow(size: usize) -> *mut core::ffi::c_void;
-    }
+    use bun_global_allocator::{mi_new, mi_new_nothrow};
     if nothrow {
         let refused = mi_new_nothrow(usize::MAX / 2).is_null();
         return Some(refused);

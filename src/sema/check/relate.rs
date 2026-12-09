@@ -4998,7 +4998,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.comparisons_of_deeply_nested_types += 1;
             return Ternary::MAYBE;
         }
-        if self.is_stack_low() {
+        if self.is_stack_low() || self.rejects_comparison() {
             r.overflow = true;
             return Ternary::FALSE;
         }
@@ -5195,11 +5195,14 @@ impl<'p, 's> Checker<'p, 's> {
         self.comparisons_waiting_for_returns.push(waiting);
         let ty = self.non_circular_return_type_of_signature(sig);
         r.maybe_keys = (self.comparisons_waiting_for_returns.pop()).unwrap_or_default();
+        if !self.replaced_any_return_comparisons.is_empty() {
+            self.forget_any_return_comparisons(&r.maybe_keys);
+        }
         ty
     }
 
-    /// `relation.set(key, entry)` for a comparison that read `any` for a return type another comparison waits for. Nothing
-    /// replaces the entry, unless that one compares the same types. It's only valid for the task, which began there.
+    /// `relation.set(key, entry)` for a comparison that read `any` for a return type another comparison waits for. If that
+    /// one compares the same types, it replaces the entry. It's only valid for the task, which began there.
     #[cold]
     #[inline(never)]
     fn keep_any_return_comparison(&mut self, key: Key, result: Ternary, propagating: u8) {
@@ -5208,17 +5211,39 @@ impl<'p, 's> Checker<'p, 's> {
             _ if result.holds() => return,
             _ => FAILED,
         };
-        if !(self.comparisons_waiting_for_returns.iter()).any(|keys| keys.contains(&key)) {
-            let entries = &mut self.relations_of_this_task;
-            entries.entry(key).or_insert(entry | propagating);
+        self.insert_relation_of_this_task(key, entry | propagating);
+    }
+
+    fn insert_relation_of_this_task(&mut self, key: Key, entry: u8) {
+        let entries = &mut self.relations_of_this_task;
+        let count = entries.len();
+        entries.entry(key).or_insert(entry);
+        if entries.len() != count
+            && (self.comparisons_waiting_for_returns.iter()).any(|keys| keys.contains(&key))
+        {
+            self.replaced_any_return_comparisons.push(key);
         }
+    }
+
+    /// `waiting` have the return type they waited for, so what was stored for them until then no longer holds.
+    #[cold]
+    #[inline(never)]
+    fn forget_any_return_comparisons(&mut self, waiting: &[Key]) {
+        let entries = &mut self.relations_of_this_task;
+        self.replaced_any_return_comparisons.retain(|key| {
+            let is_replaced = waiting.contains(key);
+            if is_replaced {
+                entries.remove(key);
+            }
+            !is_replaced
+        });
     }
 
     /// `relation.set(key, entry)` for a key that has no entry.
     fn insert_relation(&mut self, key: Key, entry: u8, stored: Stored) {
         self.relation_sizes[usize::from(key.2 & 0xf)] += 1;
         if self.stores_relations_per_task {
-            self.relations_of_this_task.entry(key).or_insert(entry);
+            self.insert_relation_of_this_task(key, entry);
             return;
         }
         // A task that finds a comparison of marker types doesn't measure the variances that it's part of. So they're
@@ -5459,7 +5484,7 @@ impl<'p, 's> Checker<'p, 's> {
                     matches!(self.data(t), TypeData::Cond { .. })
                         && matches!(self.data(last), TypeData::Cond { .. })
                         && pushed_at(t, stacks) > pushed_at(last, stacks)
-                        && !self.types().is_built_from(last, t)
+                        && !self.is_conditional_type_built_from(last, t)
                         || orders_by_parts && self.is_made_from_parts_of(t, last, stacks)
                 }
             }
@@ -5544,6 +5569,16 @@ impl<'p, 's> Checker<'p, 's> {
             .is_built_from_within(whole, part, MOST_TYPES_LOOKED_THROUGH);
         self.parts_of_types.insert((whole, part), is_part);
         is_part
+    }
+
+    /// `Types::is_built_from`. Every comparison asks it about the same types on the stacks again.
+    fn is_conditional_type_built_from(&mut self, whole: TypeId, part: TypeId) -> bool {
+        if let Some(&known) = self.conditional_types_built_from.get(&(whole, part)) {
+            return known;
+        }
+        let is_built_from = self.types().is_built_from(whole, part);
+        (self.conditional_types_built_from).insert((whole, part), is_built_from);
+        is_built_from
     }
 
     /// Remembers what `normalized` has made of the deferred reference `t`, for `is_among_declared_aliases`.
@@ -5978,13 +6013,19 @@ impl<'p, 's> Checker<'p, 's> {
         state: u8,
     ) -> Ternary {
         if !self.is_intersection(source) {
-            return self.properties_related_to::<REPORT>(
+            // A mapped type over a type parameter that extends an array type has that array's properties.
+            let properties = is_mapped_kind(self.data(source))
+                .then(|| self.apparent_type(source))
+                .filter(|&apparent| apparent != source);
+            return self.properties_related_to_ex::<REPORT>(
                 r,
                 source,
+                properties,
                 target,
                 &[],
                 optionals_only,
                 state,
+                &mut None,
             );
         }
         let apparent = self.apparent_type(source);

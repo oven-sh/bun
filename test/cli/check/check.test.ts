@@ -4031,8 +4031,9 @@ const kind: number = Shape.kind;
         "a.ts": `function g(): void { ${body} }\nexport const a = [{ k: 1 }, { k: 2, y: 2 }];\n`,
         // Object types share such a property only if there's one source file.
         "b.d.ts": `import { a } from "./a";\ntype Never<T extends never> = T;\nexport type B = Never<typeof a>;\n`,
+        // Beside the default library the two are small enough to share a task.
         "tsconfig.json": JSON.stringify({
-          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, skipLibCheck: false },
+          compilerOptions: { ...JSON.parse(tsconfig).compilerOptions, skipLibCheck: false, skipDefaultLibCheck: true },
         }),
       });
       const { stdout, exitCode } = await check(dir, ["--threads", "1"]);

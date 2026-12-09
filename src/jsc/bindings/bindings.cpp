@@ -658,7 +658,7 @@ static bool canPerformFastPropertyEnumerationForIterationBun(Structure* s)
         return false;
     if (s->hasAnyKindOfGetterSetterProperties())
         return false;
-    if (s->isUncacheableDictionary())
+    if (s->isUncacheableDictionary() && s->typeInfo().type() != FinalObjectType)
         return false;
     // Cannot perform fast [[Put]] to |target| if the property names of the |source| contain "__proto__".
     if (s->hasUnderscoreProtoPropertyExcludingOriginalProto())

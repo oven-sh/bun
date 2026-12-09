@@ -346,15 +346,7 @@ export interface Provides {
  * one is a type error here rather than a missing target later.
  */
 export type DepName =
-  | "WebKit"
-  | "boringssl"
-  | "highway"
-  | "lolhtml"
-  | "lsqpack"
-  | "lsquic"
-  | "nodejs"
-  | "rust-argon2"
-  | "sqlite";
+  "WebKit" | "boringssl" | "highway" | "lolhtml" | "lsqpack" | "lsquic" | "nodejs" | "rust-argon2" | "sqlite";
 
 /**
  * A vendored dependency definition. Lives in scripts/build/deps/<name>.ts.

@@ -1093,6 +1093,7 @@ impl<'s> Program<'s> {
             partial_sig_params: Default::default(),
             declared_parameters: Default::default(),
             listed_in_unions: Default::default(),
+            conditional_types_built_from: Default::default(),
             quick_initializers: Vec::new(),
             contextual: Default::default(),
             pulls_contextual_types_at: usize::MAX,
@@ -2613,6 +2614,8 @@ pub struct Checker<'p, 's> {
     /// Pairs of a type and a union for which `is_empty_intersection` has looked up every property
     /// name of the type in the union, and the results are stored.
     listed_in_unions: crate::util::FxHashSet<(TypeId, TypeId)>,
+    /// The results of `is_conditional_type_built_from`.
+    conditional_types_built_from: FxHashMap<(TypeId, TypeId), bool>,
     /// The results of `declared_parameter` for all parameters of a function, once `is_declared_parameter_settled`.
     declared_parameters: FxHashMap<(FileId, FnId), &'p [SigParam]>,
     /// `cachedTypes[CachedTypeKindRestrictiveInstantiation][t] == t`: the conditional types that

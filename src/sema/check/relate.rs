@@ -5407,7 +5407,12 @@ impl<'p, 's> Checker<'p, 's> {
     /// is a conditional type that was pushed later and that `last`, a conditional type too, isn't built from. No
     /// declaration names it. The comparison made it after `last`, as `Exclude<A, 3>` for the constraint of
     /// `Exclude<Exclude<A, 2>, 3>`.
-    fn is_at_least_as_new(&self, t: TypeId, last: TypeId, stacks: [&[(TypeId, u32)]; 2]) -> bool {
+    fn is_at_least_as_new(
+        &mut self,
+        t: TypeId,
+        last: TypeId,
+        stacks: [&[(TypeId, u32)]; 2],
+    ) -> bool {
         let pushed = |t: TypeId| {
             let first = |stack: &[(TypeId, u32)]| Some(stack.iter().find(|it| it.0 == t)?.1);
             stacks.into_iter().filter_map(first).min()
@@ -5420,9 +5425,19 @@ impl<'p, 's> Checker<'p, 's> {
                     matches!(self.data(t), TypeData::Cond { .. })
                         && matches!(self.data(last), TypeData::Cond { .. })
                         && pushed(t) > pushed(last)
-                        && !self.types().is_built_from(last, t)
+                        && !self.is_conditional_type_built_from(last, t)
                 }
             }
+    }
+
+    /// `Types::is_built_from`. Every comparison asks it about the same types on the stacks again.
+    fn is_conditional_type_built_from(&mut self, whole: TypeId, part: TypeId) -> bool {
+        if let Some(&known) = self.conditional_types_built_from.get(&(whole, part)) {
+            return known;
+        }
+        let is_built_from = self.types().is_built_from(whole, part);
+        (self.conditional_types_built_from).insert((whole, part), is_built_from);
+        is_built_from
     }
 
     /// Remembers what `normalized` has made of the deferred reference `t`, for `is_among_declared_aliases`.

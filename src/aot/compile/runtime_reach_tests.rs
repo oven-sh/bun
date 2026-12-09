@@ -317,6 +317,17 @@ fn computed_load_in_a_file_that_is_left_out_finds_no_module() {
 }
 
 #[test]
+fn load_of_an_unknown_name_finds_the_modules_behind_process() {
+    for program in [
+        "console.log(require(process.argv[2]));",
+        "console.log(process.getBuiltinModule(process.argv[2]));",
+    ] {
+        assert!(reaches_node_dgram(program, &[]), "{program}");
+    }
+    assert!(!reaches_node_dgram("console.log(process.argv[2]);", &[]));
+}
+
+#[test]
 fn load_whose_every_name_is_written_finds_the_modules_of_those_names_alone() {
     let library =
         format!("{DECODE}function encode() {{ return 1; }}\nexport default {{ encode, decode }};");

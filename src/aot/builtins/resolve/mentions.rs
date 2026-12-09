@@ -724,6 +724,9 @@ impl Resolver<'_, '_> {
             }
             MentionUse::Holder => self.note_names_that_tests_may_lay_above(id, &[expr]),
             MentionUse::Inspected => {
+                if self.is_receiver(expr) {
+                    self.output.receivers.push(table::canonical_id(id));
+                }
                 self.note_imported_replacements(expr, id);
                 let holders = self.find_where_variable_holds_what_is_stored(expr);
                 self.note_names_that_tests_may_lay_above(id, &holders);

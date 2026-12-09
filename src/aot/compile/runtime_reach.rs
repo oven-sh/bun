@@ -1364,6 +1364,10 @@ impl<'a, 's> Walk<'a, 's> {
         for &function in &uses.functions {
             self.reach_function(function);
         }
+        if !uses.receivers.is_empty() && !self.reads_imports_by_name {
+            let exposed = RuntimeUses::of_exposed(&uses.receivers, self.input.platform);
+            self.reach_uses(&exposed);
+        }
     }
 
     fn reach_named_imports(

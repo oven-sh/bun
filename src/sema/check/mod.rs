@@ -758,13 +758,13 @@ impl<'s> Program<'s> {
                     args: TypeArguments::given_in(&[TypeId::AUTO], arena),
                 },
                 // It's only a marker, so without a global `Array` it still has to be a distinct type.
-                None => TypeData::Synth(ArenaBox::new_in(
+                None => TypeData::synth_in(
                     Shape {
                         literal: Literalness::AutoArray,
                         ..Shape::new_in(arena)
                     },
                     arena,
-                )),
+                ),
             });
         types.share_records();
         let mut program = Program {
@@ -1112,6 +1112,8 @@ impl<'s> Program<'s> {
             outermost_comparison: None,
             instantiation_count: 0,
             instantiations_computed: 0,
+            skipped_instantiations: Default::default(),
+            keeps_bodies_private: false,
             recent_instantiations: Default::default(),
             type_parameters_in: Default::default(),
             recent_composed: Default::default(),
@@ -2702,6 +2704,10 @@ pub struct Checker<'p, 's> {
     rechecks_at: usize,
     /// How many instantiations missed every cache.
     instantiations_computed: u64,
+    /// What `skip_instantiation_of_function` has added to `instantiation_count` since `check_file` began.
+    skipped_instantiations: instantiate::SkippedInstantiations,
+    /// See `keep_bodies_private`.
+    keeps_bodies_private: bool,
     /// How many times `members` skipped the inherited members. Each one also counts in `cycles`.
     unresolved_members_hits: u64,
     /// How many times a request for members got the members in place. That covers `unresolved_members_hits`,
@@ -3627,11 +3633,6 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline]
     pub fn list_of<T>(&self, items: impl IntoIterator<Item = T>) -> ArenaBox<'s, [T]> {
         ArenaBox::from_iter_in(items, self.arena)
-    }
-
-    #[inline]
-    pub fn boxed<T>(&self, value: T) -> ArenaBox<'s, T> {
-        ArenaBox::new_in(value, self.arena)
     }
 
     /// `IndexInfo.components`
@@ -8138,7 +8139,7 @@ impl<'p, 's> Checker<'p, 's> {
                 prop.mapper = MapperId::IDENTITY;
             }
         }
-        self.intern(TypeData::Synth(self.boxed(shape)))
+        self.intern(TypeData::synth_in(shape, self.arena))
     }
 
     /// `addOptionality`: `T | undefined`, which only strictNullChecks distinguishes from `T`.

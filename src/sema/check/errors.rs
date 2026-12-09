@@ -54,6 +54,27 @@ pub(super) struct UnusedImport {
 }
 
 impl Checked {
+    pub fn has_syntax_errors(&self) -> bool {
+        !self.syntactic.is_empty()
+    }
+
+    /// True if `finish_file` only returns what is in the file's buffer (`Program::has_buffered_diagnostics`).
+    pub fn has_no_diagnostics(&self) -> bool {
+        let Checked {
+            syntactic,
+            semantic,
+            declaration,
+            include,
+            expected_errors,
+            never_checked: _,
+            unused_private_members: _,
+            unused_imports: _,
+            declaration_file: _,
+        } = self;
+        let lists = [syntactic, declaration, include, expected_errors];
+        lists.into_iter().chain(semantic).all(Vec::is_empty)
+    }
+
     /// Moves the declaration diagnostics (`GetDeclarationDiagnostics`) into their own `Checked`, so that `finish_file`
     /// converts them separately. Returns `None` if there are none.
     pub fn take_declaration_diagnostics(&mut self) -> Option<Checked> {
@@ -328,6 +349,10 @@ impl Checker<'_, '_> {
         self.task
             .begin_file(file, !self.files().module(file).is_leaf);
         self.note_visited_trees(file);
+        if self.keeps_bodies_private && !self.files().module(file).is_leaf {
+            let trees = self.module_trees(file);
+            self.task.own.add_private_bodies(file, trees);
+        }
         self.provisional.clear();
         self.forget_rejected();
         self.forget_unwound();
@@ -342,6 +367,7 @@ impl Checker<'_, '_> {
         self.outermost_comparison = None;
         self.checked_type_references.0 = None;
         self.instantiation_limit_hits = 0;
+        self.skipped_instantiations.clear();
         self.instantiations_up_to_a_limit.clear();
         self.mapped_constraints_up_to_a_limit.clear();
         self.members_up_to_a_limit.clear();

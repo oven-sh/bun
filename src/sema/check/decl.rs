@@ -3312,7 +3312,7 @@ impl<'p, 's> Checker<'p, 's> {
         if self.types().is_from_type_node(ty) {
             return;
         }
-        if !ty.is_local() {
+        if self.keeps_flags_of_first_request(ty) {
             if !self.files.is_compile_build() {
                 return;
             }
@@ -3354,10 +3354,16 @@ impl<'p, 's> Checker<'p, 's> {
         let ty = (self.types()).as_first_request(FirstRequest::FROM_TYPE_NODE, || {
             self.deferred_type_reference(reference, alias)
         });
-        if ty.is_local() || self.files.is_compile_build() {
+        if !self.keeps_flags_of_first_request(ty) || self.files.is_compile_build() {
             self.types().mark_from_type_node(ty, first_new_type_id);
         }
         ty
+    }
+
+    /// True for a published type, and for one that is only task-local because of `keep_bodies_private`.
+    fn keeps_flags_of_first_request(&self, ty: TypeId) -> bool {
+        !ty.is_local()
+            || (self.task.file).is_some_and(|file| self.task.own.has_private_bodies(file))
     }
 
     /// `core.Map(node.Elements(), c.getTypeFromTypeNode)` for a tuple type node.

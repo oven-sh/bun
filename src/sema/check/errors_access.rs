@@ -514,7 +514,9 @@ impl<'p> Checker<'p, '_> {
         let Some(symbol) = self.symbol_of_identifier(file, index, name) else {
             return false;
         };
-        if !self.files().flags(symbol).intersects(SymFlags::VARIABLE) {
+        if !self.files().flags(symbol).intersects(SymFlags::VARIABLE)
+            || !self.may_be_in_for_in_statement(file, index)
+        {
             return false;
         }
         let (mut child, mut node) = (hir.child(index), hir.parent(hir.child(index)));
@@ -532,6 +534,25 @@ impl<'p> Checker<'p, '_> {
             (child, node) = (node, hir.parent(node));
         }
         false
+    }
+
+    /// Reads the binder's tables, so that a file doesn't allocate `File::parents` for an ordinary `a[i]`.
+    fn may_be_in_for_in_statement(&self, file: FileId, e: ExprId) -> bool {
+        let (hir, bound) = (self.hir(file), self.bound(file));
+        let mut node = Parent::Expr(e);
+        loop {
+            node = match self.parent_of_node(file, node) {
+                // The tables leave out the statements around an import's attributes and an invalid heritage clause.
+                Parent::File => {
+                    return !matches!(node, Parent::Stmt(_)) || bound.is_unchecked(e.idx());
+                }
+                Parent::None => return true,
+                Parent::Stmt(s) if s.is_some() && matches!(hir[s].kind, StmtKind::ForIn { .. }) => {
+                    return true;
+                }
+                parent => parent,
+            };
+        }
     }
 
     /// `getForInVariableSymbol`

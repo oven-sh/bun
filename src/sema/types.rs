@@ -4,9 +4,10 @@
 //! enclosing type parameters), not its members. The checker resolves the members on demand, once.
 
 use crate::atom::{Atom, Interner};
-use crate::hir::{ExprId, FnId, ParamId, TypeNodeId, TypeParamId};
+use crate::bind::{Decl, SymbolId};
+use crate::hir::{ExprId, FnBody, FnId, FnKind, ParamId, StmtKind, TypeNodeId, TypeParamId};
 use crate::local::{HashIndex, LOCAL, MaybeLocal};
-use crate::program::{FileId, Sym};
+use crate::program::{FileId, ModuleTrees, Sym};
 use crate::session::{Arena, ArenaVec, Session};
 use crate::table::{ById, Frozen};
 use crate::util::memory::{AppendVec, OWN, Placeholder, Placeholders, Segmented, out_of_bounds};
@@ -617,7 +618,7 @@ pub enum TypeData<'s> {
         mapper: MapperId,
     },
     /// An object type that was computed: a spread, a rest, `Pick<T, K>`.
-    Synth(ArenaBox<'s, Shape<'s>>),
+    Synth(ArenaBox<'s, StoredShape<'s>>),
     /// The type for which `{ [P in keyof T]: X }` (`mapped`) yields `source`. `of` is the `T`. Its
     /// members are resolved on demand. `createReverseMappedType`
     ReverseMapped {
@@ -937,6 +938,195 @@ pub struct Shape<'s> {
     pub mapper: MapperId,
 }
 
+/// The `Shape` of a synthesized type, in the form in which the type keeps it. The fields are documented on `Shape`.
+#[derive(PartialEq, Eq, Hash, Debug)]
+pub struct StoredShape<'s> {
+    pub symbol_declared_at: Option<(FileId, u32, ExprId)>,
+    pub props: List<'s, Prop<'s>>,
+    /// `None` if and only if every field has its default value, so equal shapes are stored alike.
+    rest: Option<ArenaBox<'s, RestOfShape<'s>>>,
+    pub literal: Literalness,
+    pub is_regular: bool,
+    pub contains_widening_type: bool,
+    pub is_js_literal: bool,
+    pub created_from: Option<(TypeId, TypeId)>,
+    pub spread_rank: u32,
+    pub mapper: MapperId,
+}
+
+const _: () = assert!(size_of::<StoredShape<'static>>() == 64);
+
+/// What few synthesized types have.
+#[derive(PartialEq, Eq, Hash, Debug, Default)]
+pub struct RestOfShape<'s> {
+    symbol: Option<Sym>,
+    call: List<'s, SigId>,
+    construct: List<'s, SigId>,
+    index: List<'s, IndexInfo>,
+    is_object_rest_type: bool,
+    instantiation_expression: Option<InstantiationExpression>,
+    instantiation_target: Option<TypeId>,
+    default_of: Option<Sym>,
+    properties_of: Option<TypeId>,
+    single_signature_arguments: Option<TypeId>,
+    has_no_instantiable_symbol: bool,
+    pattern_at: Option<(FileId, u32)>,
+    constructed_by: ConstructedBy,
+}
+
+/// The getters of `StoredShape` for the fields of `RestOfShape`.
+macro_rules! rest_of_shape {
+    (lists { $($list:ident: $item:ty,)* } values { $($value:ident: $ty:ty,)* }) => {
+        impl StoredShape<'_> {
+            $(#[inline]
+            pub fn $list(&self) -> &[$item] {
+                self.rest.as_ref().map_or(&[], |rest| &rest.$list)
+            })*
+            $(#[inline]
+            pub fn $value(&self) -> $ty {
+                self.rest.as_ref().map(|rest| rest.$value).unwrap_or_default()
+            })*
+        }
+    };
+}
+
+rest_of_shape! {
+    lists {
+        call: SigId,
+        construct: SigId,
+        index: IndexInfo,
+    }
+    values {
+        symbol: Option<Sym>,
+        is_object_rest_type: bool,
+        instantiation_expression: Option<InstantiationExpression>,
+        instantiation_target: Option<TypeId>,
+        default_of: Option<Sym>,
+        properties_of: Option<TypeId>,
+        single_signature_arguments: Option<TypeId>,
+        has_no_instantiable_symbol: bool,
+        pattern_at: Option<(FileId, u32)>,
+        constructed_by: ConstructedBy,
+    }
+}
+
+/// `List::from` keeps a block that's at least half full, as `mi_realloc` does.
+#[inline]
+fn without_spare_capacity<'s, T>(items: ArenaVec<'s, T>) -> List<'s, T> {
+    if items.len() == items.capacity() {
+        return items.into();
+    }
+    let arena: &'s Arena = items.allocator();
+    List::from_iter_in(items, arena)
+}
+
+impl<'s> StoredShape<'s> {
+    #[inline]
+    fn new_in(shape: Shape<'s>, arena: &'s Arena) -> StoredShape<'s> {
+        let rest = RestOfShape {
+            symbol: shape.symbol,
+            call: shape.call.into(),
+            construct: shape.construct.into(),
+            index: shape.index.into(),
+            is_object_rest_type: shape.is_object_rest_type,
+            instantiation_expression: shape.instantiation_expression,
+            instantiation_target: shape.instantiation_target,
+            default_of: shape.default_of,
+            properties_of: shape.properties_of,
+            single_signature_arguments: shape.single_signature_arguments,
+            has_no_instantiable_symbol: shape.has_no_instantiable_symbol,
+            pattern_at: shape.pattern_at,
+            constructed_by: shape.constructed_by,
+        };
+        StoredShape {
+            symbol_declared_at: shape.symbol_declared_at,
+            props: without_spare_capacity(shape.props),
+            rest: (rest != RestOfShape::default()).then(|| ArenaBox::new_in(rest, arena)),
+            literal: shape.literal,
+            is_regular: shape.is_regular,
+            contains_widening_type: shape.contains_widening_type,
+            is_js_literal: shape.is_js_literal,
+            created_from: shape.created_from,
+            spread_rank: shape.spread_rank,
+            mapper: shape.mapper,
+        }
+    }
+
+    /// See `Shape::is_plain`.
+    fn is_plain(&self) -> bool {
+        let has_plain_rest = matches!(
+            self.rest.as_deref(),
+            None | Some(RestOfShape {
+                symbol: None,
+                call: _,
+                construct: _,
+                index: _,
+                is_object_rest_type: false,
+                instantiation_expression: None,
+                instantiation_target: None,
+                default_of: None,
+                properties_of: None,
+                single_signature_arguments: None,
+                has_no_instantiable_symbol: false,
+                pattern_at: None,
+                constructed_by: ConstructedBy(None),
+            })
+        );
+        has_plain_rest
+            && matches!(
+                self,
+                StoredShape {
+                    symbol_declared_at: None,
+                    props: _,
+                    rest: _,
+                    literal: Literalness::No,
+                    is_regular: false,
+                    contains_widening_type: false,
+                    is_js_literal: false,
+                    created_from: None,
+                    spread_rank: 0,
+                    mapper: MapperId::IDENTITY,
+                }
+            )
+    }
+
+    /// A copy to make another type from. `arena` must belong to the calling thread.
+    pub fn to_shape<'t>(&self, arena: &'t Arena) -> Shape<'t> {
+        Shape {
+            symbol_declared_at: self.symbol_declared_at,
+            symbol: self.symbol(),
+            props: vec_from_iter_in(self.props.iter().map(|it| it.clone_in(arena)), arena),
+            call: vec_from_iter_in(self.call().iter().copied(), arena),
+            construct: vec_from_iter_in(self.construct().iter().copied(), arena),
+            index: vec_from_iter_in(self.index().iter().copied(), arena),
+            literal: self.literal,
+            is_regular: self.is_regular,
+            contains_widening_type: self.contains_widening_type,
+            is_js_literal: self.is_js_literal,
+            is_object_rest_type: self.is_object_rest_type(),
+            instantiation_expression: self.instantiation_expression(),
+            instantiation_target: self.instantiation_target(),
+            default_of: self.default_of(),
+            created_from: self.created_from,
+            spread_rank: self.spread_rank,
+            properties_of: self.properties_of(),
+            single_signature_arguments: self.single_signature_arguments(),
+            has_no_instantiable_symbol: self.has_no_instantiable_symbol(),
+            pattern_at: self.pattern_at(),
+            constructed_by: self.constructed_by(),
+            mapper: self.mapper,
+        }
+    }
+}
+
+impl<'s> TypeData<'s> {
+    /// `arena` must belong to the calling thread.
+    #[inline]
+    pub fn synth_in(shape: Shape<'s>, arena: &'s Arena) -> TypeData<'s> {
+        TypeData::Synth(ArenaBox::new_in(StoredShape::new_in(shape, arena), arena))
+    }
+}
+
 /// The resolved members of an object type. The other `Shape` fields only distinguish one synthesized type from another,
 /// and are read from the type itself.
 #[derive(Debug)]
@@ -1029,7 +1219,7 @@ impl<'s> From<Shape<'s>> for Listed<'s> {
     fn from(shape: Shape<'s>) -> Listed<'s> {
         Listed {
             is_plain: shape.is_plain(),
-            props: ListedItems::own(shape.props.into()),
+            props: ListedItems::own(without_spare_capacity(shape.props)),
             call: ListedItems::own(shape.call.into()),
             construct: ListedItems::own(shape.construct.into()),
             index: ListedItems::own(shape.index.into()),
@@ -1046,16 +1236,16 @@ impl<'s> Listed<'s> {
     ///
     /// # Safety
     /// `shape` stays where it is, unchanged, for as long as the result is used.
-    pub unsafe fn lent_by(shape: &Shape<'_>) -> Listed<'s> {
+    pub unsafe fn lent_by(shape: &StoredShape<'_>) -> Listed<'s> {
         // SAFETY: caller contract.
-        let shape: &Shape<'s> = unsafe { &*std::ptr::from_ref(shape).cast() };
+        let shape: &StoredShape<'s> = unsafe { &*std::ptr::from_ref(shape).cast() };
         Listed {
             is_plain: shape.is_plain(),
             props: ListedItems::lent(&shape.props),
-            call: ListedItems::lent(&shape.call),
-            construct: ListedItems::lent(&shape.construct),
-            index: ListedItems::lent(&shape.index),
-            properties_of: shape.properties_of.unwrap_or(TypeId::UNRESOLVED),
+            call: ListedItems::lent(shape.call()),
+            construct: ListedItems::lent(shape.construct()),
+            index: ListedItems::lent(shape.index()),
+            properties_of: shape.properties_of().unwrap_or(TypeId::UNRESOLVED),
             literal: shape.literal,
             has_symbol_declared_at: shape.symbol_declared_at.is_some(),
             is_lent: true,
@@ -1737,9 +1927,7 @@ impl TypeKey<'_> {
             TypeKey::Union(types) | TypeKey::Intersection(types) => types.is_bound(own),
             TypeKey::Tuple { elems, flags, .. } => elems.is_bound(own) || flags.is_bound(own),
             TypeKey::Ref { target, args } => target.is_bound(own) || args.is_bound(own),
-            TypeKey::Fns { decls, mapper } => {
-                decls.iter().any(|decl| decl.0.is_bound(own)) || mapper.is_bound(own)
-            }
+            TypeKey::Fns { decls, mapper } => decls.is_bound(own) || mapper.is_bound(own),
         }
     }
 
@@ -2393,6 +2581,111 @@ impl Bits {
     }
 }
 
+/// The function bodies of an imported file that only its own check evaluates: blocks behind a declared return type. A
+/// record that references a node or a symbol in one is bound, like a record of a file that nothing imports.
+///
+/// An expression body isn't one, because `elaborateArrowFunction` checks it for whoever resolves the call around it.
+pub(crate) struct PrivateBodies<'s> {
+    trees: &'s ModuleTrees<'s>,
+    /// Positions in the text. Sorted, and none inside another.
+    ranges: Vec<(u32, u32)>,
+}
+
+impl<'s> PrivateBodies<'s> {
+    pub(crate) fn of(trees: &'s ModuleTrees<'s>) -> Option<PrivateBodies<'s>> {
+        let ModuleTrees { hir, bound, .. } = trees;
+        // In JavaScript an assignment in any function can declare a property.
+        if hir.is_js || bound.has_signature_that_names_a_local {
+            return None;
+        }
+        let mut ranges: Vec<(u32, u32)> = (hir.fns.iter().zip(bound.fns.iter()))
+            // With an `exit`, control flow analysis enters the body from outside.
+            .filter(|(function, info)| function.ret.is_some() && info.exit.is_none())
+            .filter_map(|(function, _)| {
+                let FnBody::Block(body) = function.body else {
+                    return None;
+                };
+                let (first, last) = (hir.ids(body).next()?, hir.ids(body).next_back()?);
+                Some((hir[first].start, hir[last].loc.end))
+            })
+            .collect();
+        ranges.sort_by_u32(|range| range.0);
+        ranges.dedup_by(|inner, outer| inner.1 <= outer.1);
+        let mut bodies = (!ranges.is_empty()).then_some(PrivateBodies { trees, ranges })?;
+        // A namespace, an import or an export is an error in a body, but a signature or an importer can still reach it.
+        // `getUndefinedProperty` passes an enum member that is a name, and an accessor, on to any later object type.
+        let statements = hir.stmts.iter().filter(|it| {
+            matches!(
+                it.kind,
+                StmtKind::Module(_)
+                    | StmtKind::Import(_)
+                    | StmtKind::ImportEquals(_)
+                    | StmtKind::ExportNamed(_)
+                    | StmtKind::ExportStar { .. }
+                    | StmtKind::ExportDefault(_)
+                    | StmtKind::ExportAssign(_)
+                    | StmtKind::Enum(_)
+            )
+        });
+        let accessors =
+            (hir.fns.iter()).filter(|it| matches!(it.kind, FnKind::Getter | FnKind::Setter));
+        for position in (statements.map(|it| it.start)).chain(accessors.map(|it| it.start)) {
+            if let Some(index) = bodies.index_at(position) {
+                bodies.ranges[index].1 = 0;
+            }
+        }
+        bodies.ranges.retain(|range| range.1 != 0);
+        (!bodies.ranges.is_empty()).then_some(bodies)
+    }
+
+    /// How much text they have.
+    pub(crate) fn bytes(&self) -> u32 {
+        self.ranges.iter().map(|range| range.1 - range.0).sum()
+    }
+
+    pub(crate) fn are_outside(
+        &self,
+        positions: impl Iterator<Item = u32>,
+    ) -> impl Iterator<Item = bool> {
+        let mut last = (0, 0);
+        positions.map(move |position| {
+            if (last.0..last.1).contains(&position) {
+                return false;
+            }
+            let body = self.index_at(position).map(|index| self.ranges[index]);
+            last = body.unwrap_or(last);
+            body.is_none()
+        })
+    }
+
+    fn index_at(&self, position: u32) -> Option<usize> {
+        let begun = self.ranges.partition_point(|range| range.0 <= position);
+        (begun.checked_sub(1)).filter(|&index| position < self.ranges[index].1)
+    }
+
+    fn contains(&self, place: Place) -> bool {
+        let ModuleTrees { hir, bound, .. } = self.trees;
+        let position = match place {
+            Place::Expr(id) => hir.exprs.get(id.idx()).map(|it| it.pos),
+            Place::Fn(id) => hir.fns.get(id.idx()).map(|it| it.start),
+            Place::Member(id) => hir.members.get(id.idx()).map(|it| it.start),
+            Place::Param(id) => hir.params.get(id.idx()).map(|it| it.pos),
+            Place::Prop(id) => hir.props.get(id.idx()).map(|it| it.pos),
+            Place::Type(id) => hir.types.get(id.idx()).map(|it| it.pos),
+            Place::TypeParam(id) => hir.type_params.get(id.idx()).map(|it| it.pos),
+            Place::Symbol(id) => (id.idx() < bound.symbols.len())
+                .then_some(id)
+                .and_then(|id| bound.symbol(id).decls.first())
+                .map(|&decl| match decl {
+                    // Their node is the name's parent, and finding that allocates `File::parents`.
+                    Decl::Var(name) | Decl::Param(name) | Decl::Require(name) => hir[name].pos,
+                    _ => hir.start(hir.node(decl)),
+                }),
+        };
+        position.is_some_and(|position| self.index_at(position).is_some())
+    }
+}
+
 struct IdSet {
     words_of_runs: LocalVec<Cell<u32>>,
     words: LocalVec<Cell<u64>>,
@@ -2559,8 +2852,10 @@ impl Destination<'_> {
 pub struct OwnStore<'s> {
     types: Own<'s, TypeRecord<'s>>,
     /// The files that the task has visited and that nothing imports, indexed by `FileId`. No other
-    /// task can reference a node or a symbol of such a file. If it's empty, nothing is bound.
+    /// task can reference a node or a symbol of such a file.
     unimported_files: Bits,
+    /// False while `unimported_files` and `private_bodies` are empty.
+    may_bind: bool,
     /// Files the task has visited, indexed by `FileId`.
     visited_files: Bits,
     /// Arena of the thread that runs the task. Records and their lists are allocated from it, and
@@ -2579,6 +2874,8 @@ pub struct OwnStore<'s> {
     /// By kind, the records this task published that reference a node or symbol in one of `visited_files`, directly or
     /// through another record. Indexed by id.
     of_visited_files: [IdSet; 5],
+    /// Of those of `visited_files` that have any.
+    private_bodies: FxHashMap<FileId, PrivateBodies<'s>>,
     /// Number of ids the task has used for published records, by kind.
     published: [Cell<u32>; 5],
     sharing: Sharing,
@@ -2604,6 +2901,8 @@ impl<'s> OwnStore<'s> {
             summaries,
             ranks: LocalVec::new_in(arena),
             unimported_files: Bits(Vec::new()),
+            may_bind: false,
+            private_bodies: FxHashMap::default(),
             has_unresolved_names: Cell::new(false),
             first_request: Cell::new(FirstRequest::NONE),
             sharing: Sharing::Finds,
@@ -2644,6 +2943,8 @@ impl<'s> OwnStore<'s> {
             sigs,
             types,
             unimported_files,
+            may_bind,
+            private_bodies,
             has_unresolved_names,
             first_request,
             sharing,
@@ -2662,6 +2963,8 @@ impl<'s> OwnStore<'s> {
         summaries.clear();
         ranks.clear();
         unimported_files.0.clear();
+        *may_bind = false;
+        private_bodies.clear();
         has_unresolved_names.set(false);
         first_request.set(FirstRequest::NONE);
         *sharing = Sharing::Finds;
@@ -2684,6 +2987,8 @@ impl<'s> OwnStore<'s> {
             sigs,
             types,
             unimported_files,
+            may_bind,
+            private_bodies,
             has_unresolved_names,
             first_request,
             sharing,
@@ -2708,6 +3013,8 @@ impl<'s> OwnStore<'s> {
             && summaries.len() == 0
             && ranks.len() == 0
             && unimported_files.0.is_empty()
+            && !may_bind
+            && private_bodies.is_empty()
             && !has_unresolved_names.get()
             && first_request.get() == FirstRequest::NONE
             && *sharing == Sharing::Finds
@@ -2726,11 +3033,25 @@ impl<'s> OwnStore<'s> {
     /// references `file` is bound.
     pub fn add_unimported_file(&mut self, file: FileId) {
         self.unimported_files.set(file.0 as usize);
+        self.may_bind = true;
     }
 
-    #[inline]
-    fn has_unimported_files(&self) -> bool {
-        !self.unimported_files.0.is_empty()
+    /// Call this before the task visits `file`, which is imported. From now on every record that references one of its
+    /// `PrivateBodies` is bound.
+    pub(crate) fn add_private_bodies(&mut self, file: FileId, trees: &'s ModuleTrees<'s>) {
+        if let Some(bodies) = PrivateBodies::of(trees) {
+            self.private_bodies.insert(file, bodies);
+            self.may_bind = true;
+        }
+    }
+
+    pub(crate) fn has_private_bodies(&self, file: FileId) -> bool {
+        self.private_bodies.contains_key(&file)
+    }
+
+    #[inline(never)]
+    fn is_in_private_body(&self, file: FileId, place: Place) -> bool {
+        (self.private_bodies.get(&file)).is_some_and(|bodies| bodies.contains(place))
     }
 
     /// True if nothing has been created.
@@ -3252,7 +3573,7 @@ impl<'s> TypeStore<'s> {
         }
         let booleans = ShortList::copy_from_slice_in(&[TypeId::FALSE, TypeId::TRUE], arena);
         assert_eq!(publish(TypeData::Union(booleans)), TypeId::BOOLEAN);
-        let synth = |shape| TypeData::Synth(ArenaBox::new_in(shape, arena));
+        let synth = |shape| TypeData::synth_in(shape, arena);
         assert_eq!(
             publish(synth(Shape {
                 literal: Literalness::EmptyObject,
@@ -3888,10 +4209,10 @@ impl<'p, 's> Types<'p, 's> {
                     }
                 }
                 flags |= property_flags;
-                for i in &shape.index {
+                for i in shape.index() {
                     flags |= self.object_flags(i.key) | self.object_flags(i.value);
                 }
-                for &s in shape.call.iter().chain(&shape.construct) {
+                for &s in shape.call().iter().chain(shape.construct()) {
                     flags |= self.sig_flags(s);
                 }
                 flags |=
@@ -3912,7 +4233,7 @@ impl<'p, 's> Types<'p, 's> {
                 if is_plain {
                     flags.remove(ObjectFlags::REQUIRES_WIDENING);
                 }
-                if shape.has_no_instantiable_symbol {
+                if shape.has_no_instantiable_symbol() {
                     flags.remove(ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES);
                 }
                 flags
@@ -4330,14 +4651,18 @@ impl<'p, 's> Types<'p, 's> {
         let TypeData::Synth(shape) = data else {
             return;
         };
-        if !shape.has_no_instantiable_symbol || shape.call.is_empty() && shape.construct.is_empty()
-        {
+        let Some(rest) = &mut shape.rest else {
+            return;
+        };
+        if !rest.has_no_instantiable_symbol || rest.call.is_empty() && rest.construct.is_empty() {
             return;
         }
-        shape.has_no_instantiable_symbol = false;
+        rest.has_no_instantiable_symbol = false;
         let flags = self.object_flags_of(data);
-        if let TypeData::Synth(shape) = data {
-            shape.has_no_instantiable_symbol =
+        if let TypeData::Synth(shape) = data
+            && let Some(rest) = &mut shape.rest
+        {
+            rest.has_no_instantiable_symbol =
                 flags.contains(ObjectFlags::COULD_CONTAIN_TYPE_VARIABLES);
         }
     }
@@ -4402,7 +4727,7 @@ impl<'p, 's> Types<'p, 's> {
             |own| &own.types,
             (spread, key),
             |(data, provenance)| {
-                self.own.has_unimported_files()
+                self.own.may_bind
                     && (data.is_bound(self.own)
                         || provenance.is_some_and(|it| it.is_bound(self.own)))
             },
@@ -4700,9 +5025,22 @@ impl<'p, 's> Types<'p, 's> {
 
 // ───────────────────────────── references between records: `visit` ─────────────────────────────
 
+/// A node or a symbol of a file.
+#[derive(Copy, Clone)]
+pub enum Place {
+    Expr(ExprId),
+    Fn(FnId),
+    Member(crate::hir::MemberId),
+    Param(ParamId),
+    Prop(crate::hir::PropId),
+    Type(TypeNodeId),
+    TypeParam(TypeParamId),
+    Symbol(SymbolId),
+}
+
 /// Receives what `Follow::visit` reports for a value: every id, every file, and everything else as
 /// data to hash.
-pub trait Visitor {
+pub trait Visitor: Sized {
     fn atom(&mut self, atom: Atom);
     fn components(&mut self, id: ComponentsId);
     fn mapper(&mut self, id: MapperId);
@@ -4711,6 +5049,14 @@ pub trait Visitor {
     /// A node or a symbol of `file` is referenced.
     fn file(&mut self, file: FileId);
     fn plain<T: Hash + ?Sized>(&mut self, value: &T);
+    /// `place` is in the file that was reported last. Its id is reported as data too.
+    #[inline]
+    fn place(&mut self, _place: Place) {}
+    /// The symbols from which a property has only its `Declarations`, not its type.
+    #[inline]
+    fn declarations(&mut self, declared: &impl Follow) {
+        declared.visit(self);
+    }
     /// Reports the number of a `crate::table::Handle`. Two copies of the same value have different
     /// numbers.
     #[inline]
@@ -4743,19 +5089,19 @@ pub trait Follow {
         visitor.is_of_visited_file
     }
 
-    /// True if it references a node or a symbol of a file that nothing imports, or a task-local
+    /// True if it references a node or a symbol of a file that nothing imports or of `PrivateBodies`, or a task-local
     /// record that does. Such a value is never published.
     #[inline]
     fn is_bound(&self, own: &OwnStore) -> bool {
-        own.has_unimported_files() && self.is_bound_to_unimported_file(own)
+        own.may_bind && self.finds_bound(own)
     }
 
-    #[cold]
-    #[inline(never)]
-    fn is_bound_to_unimported_file(&self, own: &OwnStore) -> bool {
+    fn finds_bound(&self, own: &OwnStore) -> bool {
         let mut visitor = IsBound {
             own,
             is_bound: false,
+            visited_file: None,
+            places_bind: true,
         };
         self.visit(&mut visitor);
         visitor.is_bound
@@ -4831,6 +5177,28 @@ follow_id! {
     TypeId: ty;
 }
 
+macro_rules! follow_place {
+    ($($name:ty: $place:ident;)*) => {$(
+        impl Follow for $name {
+            #[inline]
+            fn visit<V: Visitor>(&self, visitor: &mut V) {
+                visitor.plain(self);
+                visitor.place(Place::$place(*self));
+            }
+        }
+    )*};
+}
+
+follow_place! {
+    ExprId: Expr;
+    FnId: Fn;
+    crate::hir::MemberId: Member;
+    ParamId: Param;
+    crate::hir::PropId: Prop;
+    TypeNodeId: Type;
+    TypeParamId: TypeParam;
+}
+
 impl Follow for FileId {
     #[inline]
     fn visit<V: Visitor>(&self, visitor: &mut V) {
@@ -4843,6 +5211,7 @@ impl Follow for Sym {
     fn visit<V: Visitor>(&self, visitor: &mut V) {
         visitor.file(self.file);
         visitor.plain(&self.id);
+        visitor.place(Place::Symbol(self.id));
     }
 }
 
@@ -4950,13 +5319,6 @@ has_no_references!(
     u32,
     u64,
     usize,
-    ExprId,
-    FnId,
-    ParamId,
-    TypeNodeId,
-    TypeParamId,
-    crate::hir::MemberId,
-    crate::hir::PropId,
     crate::node::Node,
     Intrinsic,
     StringMappingKind,
@@ -5046,15 +5408,33 @@ follow_enum!(TypeData<'_> {
     TypeData::Template { texts, types } => (texts, types),
     TypeData::StringMapping { kind, ty } => (kind, ty),
 });
-follow_enum!(PropSource<'_> {
-    PropSource::Type(a) => (a),
-    PropSource::Literal(a, b) => (a, b),
-    PropSource::Symbol(a) => (a),
-    PropSource::Intersected(a, b) => (a, b),
-    PropSource::Mapped(a, b, c) => (a, b, c),
-    PropSource::Copy(a, b, c) => (a, b, c),
-    PropSource::ReverseMapped(a, b) => (a, b),
-});
+impl Follow for PropSource<'_> {
+    fn visit<V: Visitor>(&self, visitor: &mut V) {
+        visitor.plain(&std::mem::discriminant(self));
+        match self {
+            PropSource::Type(ty) => ty.visit(visitor),
+            PropSource::Literal(file, prop) => (*file, *prop).visit(visitor),
+            PropSource::Symbol(symbol) => symbol.visit(visitor),
+            PropSource::Intersected(ty, parts) => {
+                ty.visit(visitor);
+                parts.visit(visitor);
+            }
+            PropSource::Mapped(ty, strips_optional, declared) => {
+                (*ty, *strips_optional).visit(visitor);
+                visitor.declarations(declared);
+            }
+            PropSource::Copy(ty, declared, has_value_declaration) => {
+                ty.visit(visitor);
+                visitor.declarations(declared);
+                has_value_declaration.visit(visitor);
+            }
+            PropSource::ReverseMapped(ty, declared) => {
+                ty.visit(visitor);
+                visitor.declarations(declared);
+            }
+        }
+    }
+}
 follow_struct!(Prop<'_> {
     name,
     flags,
@@ -5087,30 +5467,61 @@ impl Follow for ConstructedBy {
     }
 }
 
-follow_struct!(Shape<'_> {
-    symbol_declared_at,
-    symbol,
-    props,
-    call,
-    construct,
-    index,
-    literal,
-    is_regular,
-    contains_widening_type,
-    is_js_literal,
-    is_object_rest_type,
-    instantiation_expression,
-    instantiation_target,
-    default_of,
-    created_from,
-    spread_rank,
-    properties_of,
-    single_signature_arguments,
-    has_no_instantiable_symbol,
-    pattern_at,
-    constructed_by,
-    mapper
-});
+/// `Rank::content` hashes the fields in the order they're visited, so that order decides how types are sorted.
+impl Follow for StoredShape<'_> {
+    fn visit<V: Visitor>(&self, visitor: &mut V) {
+        let StoredShape {
+            symbol_declared_at,
+            props,
+            rest,
+            literal,
+            is_regular,
+            contains_widening_type,
+            is_js_literal,
+            created_from,
+            spread_rank,
+            mapper,
+        } = self;
+        let none = RestOfShape::default();
+        let RestOfShape {
+            symbol,
+            call,
+            construct,
+            index,
+            is_object_rest_type,
+            instantiation_expression,
+            instantiation_target,
+            default_of,
+            properties_of,
+            single_signature_arguments,
+            has_no_instantiable_symbol,
+            pattern_at,
+            constructed_by,
+        } = rest.as_deref().unwrap_or(&none);
+        symbol_declared_at.visit(visitor);
+        symbol.visit(visitor);
+        props.visit(visitor);
+        call.visit(visitor);
+        construct.visit(visitor);
+        index.visit(visitor);
+        literal.visit(visitor);
+        is_regular.visit(visitor);
+        contains_widening_type.visit(visitor);
+        is_js_literal.visit(visitor);
+        is_object_rest_type.visit(visitor);
+        instantiation_expression.visit(visitor);
+        instantiation_target.visit(visitor);
+        default_of.visit(visitor);
+        created_from.visit(visitor);
+        spread_rank.visit(visitor);
+        properties_of.visit(visitor);
+        single_signature_arguments.visit(visitor);
+        has_no_instantiable_symbol.visit(visitor);
+        pattern_at.visit(visitor);
+        constructed_by.visit(visitor);
+        mapper.visit(visitor);
+    }
+}
 follow_struct!(Listed<'_> {
     props,
     call,
@@ -5366,29 +5777,32 @@ clone_in_struct!(Prop {
     mapper,
     name_type
 });
-clone_in_struct!(Shape {
+clone_in_struct!(StoredShape {
     symbol_declared_at,
-    symbol,
     props,
-    call,
-    construct,
-    index,
+    rest,
     literal,
     is_regular,
     contains_widening_type,
     is_js_literal,
+    created_from,
+    spread_rank,
+    mapper
+});
+clone_in_struct!(RestOfShape {
+    symbol,
+    call,
+    construct,
+    index,
     is_object_rest_type,
     instantiation_expression,
     instantiation_target,
     default_of,
-    created_from,
-    spread_rank,
     properties_of,
     single_signature_arguments,
     has_no_instantiable_symbol,
     pattern_at,
-    constructed_by,
-    mapper
+    constructed_by
 });
 impl CloneIn for Listed<'_> {
     type In<'t> = Listed<'t>;
@@ -5495,6 +5909,9 @@ impl Visitor for IsOfVisitedFile<'_, '_> {
 struct IsBound<'a, 's> {
     own: &'a OwnStore<'s>,
     is_bound: bool,
+    /// The file that was reported last, if the task has visited it.
+    visited_file: Option<FileId>,
+    places_bind: bool,
 }
 
 impl Visitor for IsBound<'_, '_> {
@@ -5520,6 +5937,20 @@ impl Visitor for IsBound<'_, '_> {
     #[inline]
     fn file(&mut self, file: FileId) {
         self.is_bound |= self.own.unimported_files.has(file.0 as usize);
+        self.visited_file = (self.own.visited_files.has(file.0 as usize)).then_some(file);
+    }
+    #[inline]
+    fn place(&mut self, place: Place) {
+        if let (Some(file), false, true) = (self.visited_file, self.is_bound, self.places_bind) {
+            self.is_bound = self.own.is_in_private_body(file, place);
+        }
+    }
+    /// An exported type can have some from a private body: `getUndefinedProperty` takes those of the first property of
+    /// that name that it's asked for.
+    fn declarations(&mut self, declared: &impl Follow) {
+        let before = std::mem::replace(&mut self.places_bind, false);
+        declared.visit(self);
+        self.places_bind = before;
     }
     #[inline]
     fn plain<T: Hash + ?Sized>(&mut self, _: &T) {}

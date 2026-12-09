@@ -233,6 +233,17 @@ APART wide bits_stay(float f, uint64_t u) {
 }
 APART int literals_as_outputs(int n) { asm("" : "+r"((int){ n++ }), "=m"((char[8]){ 0 }), "+r"((struct { wide a; }){ 1 }.a)); return n; }
 
+static long long in_memory[3] = { 1, 20, 300 };
+APART long long reads_variable_again(void) {
+  long long sum, turns = 2;
+#ifdef __x86_64__
+  asm("movq 8+%2, %0\n1:\taddq %2, %0\n\taddq %H2, %0\n\tdecq %1\n\tjnz 1b" : "=&r"(sum), "+r"(turns) : "m"(in_memory[1]), "r"(in_memory) : "memory");
+#else
+  asm("mov %0, #900\n1:\tldr x9, %2\n\tadd %0, %0, x9\n\tsubs %1, %1, #1\n\tb.ne 1b" : "=&r"(sum), "+r"(turns) : "m"(in_memory[1]) : "x9", "cc");
+#endif
+  return sum;
+}
+
 int main(void) {
   wide word = 4;
   struct bits s = { 1, 5 };
@@ -259,4 +270,5 @@ int main(void) {
     for (size_t j = 0; j < sizeof all / sizeof *all; j++) printf("%lld%c", all[j], j % 10 == 9 ? '\n' : ' ');
     printf("%s %s\n", text, message);
   }
+  printf("%lld\n", reads_variable_again());
 }

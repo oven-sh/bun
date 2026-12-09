@@ -822,7 +822,7 @@ impl Link {
     #[inline(always)]
     pub(crate) fn note_end(&mut self, at: u32, size: i64) {
         if (AREAS[ASIDE]..AREAS[ASIDE + 1]).contains(&at) {
-            self.top[ASIDE] = self.top[ASIDE].max(at + size as u32);
+            self.top[ASIDE] = self.top[ASIDE].max(at + size.max(0) as u32);
         }
     }
     pub(crate) fn fetch_from_aside(&mut self, g: u32, size: u32, align: u64, notes: &mut Notes) {
@@ -945,6 +945,20 @@ impl Link {
     fn write_jump_to(&mut self, g: u32, area: usize) -> u32 {
         let slot = self.slot(g);
         self.write_jump_through(area, slot)
+    }
+    /// The function to which a word in a list of constructors or destructors leads.
+    pub(crate) fn function_listed_at(&mut self, at: u32) -> Option<u64> {
+        let listed = u64::from_le_bytes(self.read_array(at));
+        if listed.wrapping_sub(self.base) < BYTES_OF_PROGRAM as u64 {
+            return Some(listed);
+        } else if self.runs_here() {
+            return Some(listed).filter(|it| ![0, u64::MAX].contains(it));
+        }
+        let &[_, g] = self.imports.all().iter().find(|it| it[0] == at)?;
+        if self.syms[g].slot == 0 {
+            self.syms[g].fl &= !G_WANTED;
+        }
+        (!self.may_be_null(g)).then(|| self.base + self.write_jump_to(g, CODE) as u64)
     }
     pub(crate) fn write_jump_through(&mut self, area: usize, slot: u32) -> u32 {
         match self.target.arch {

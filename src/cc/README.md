@@ -101,6 +101,7 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - A program that is compiled while it runs reserves 1.5 GB of address space, and its code is writable.
 - Shared libraries see neither the symbols of a program nor, with `dl_iterate_phdr`, its memory. A collector of garbage has to be compiled or linked statically.
 - Frames change their size when a function is optimized, which a program can tell in other ways than the one that is looked for.
+- On the way into the compiler registers are saved on the stack, where `explicit_bzero` does not reach them.
 - A thread keeps its copies of the thread-local variables of a program that is gone.
 - In an object file `__ImageBase` is the start of the program, which is no module.
 

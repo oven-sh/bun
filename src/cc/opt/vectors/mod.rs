@@ -688,6 +688,7 @@ impl<'a> Plan<'a> {
             index_of_back,
             ..
         } = self.shape;
+        let first_new = f.insts.n();
         self.flatten(f)?;
         self.goes_on = self.flat.value(f, f.end(test).a);
         if f.block(test).succs[0] != back {
@@ -781,7 +782,8 @@ impl<'a> Plan<'a> {
             at = to[0];
             copier.begin();
             let is_in_memory = |v: V| {
-                (self.carried.iter()).any(|it| it.is_in_memory && [it.phi, it.next].contains(&v))
+                let mut all = self.carried.iter().filter(|_| v >= first_new);
+                all.any(|it| it.is_in_memory && [it.phi, it.next].contains(&v))
             };
             for it in outcomes
                 .iter()

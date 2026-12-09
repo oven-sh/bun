@@ -1,11 +1,12 @@
 //! Instructions whose registers the code generators choose.
 use super::constraint::{VECTOR0, name_of_register};
-use super::{Assembler, HOLE, Shared, Within};
+use super::{Assembler, GIVEN, HOLE, Shared, Within};
 use crate::ir::*;
 use crate::link::{Link, hash};
+use crate::object::{Kind, Pending, Place};
 use crate::program::Diagnostic;
 use crate::target::{Arch, Target};
-use crate::util::UVec;
+use crate::util::{UVec, chunk_mut};
 use core::ops::Range;
 
 // In a hole, in place of the number of an operand.
@@ -60,7 +61,7 @@ struct Encoded {
     manner: Manner,
     first_bound: u32,
     bytes: [u32; 2],
-    distance_at: u32,
+    distances: [u32; 2],
 }
 
 #[derive(Default, Clone)]
@@ -79,6 +80,7 @@ pub(crate) struct Encoder {
     table: Vec<u32>,
     bound: Vec<Bound>,
     bytes: Vec<u8>,
+    distances: Vec<u32>,
 }
 
 #[derive(Copy, Clone)]
@@ -316,6 +318,12 @@ impl Encoder {
                             name(it.register, MT_SIZE[it.ty as usize] as u32, modifier)?
                         }
                         (B_NUMBER, _) => name_of_number(it.value, modifier, arch),
+                        // It may do with the operand as it likes.
+                        (B_NEAR, _) if words[pattern + 2] & P_IS_STATEMENT != 0 => {
+                            self.filled.extend((modifier == b'A').then_some(b'*'));
+                            self.filled.push(GIVEN);
+                            format!("o{number}+{offset}(%rip)")
+                        }
                         (B_NEAR, _) => format!("{STANDS_FOR_DISTANCE}(%rip)"),
                         (_, Arch::Arm64) if offset == 0 => format!("[x{}]", it.register),
                         (_, Arch::Arm64) => format!("[x{}, #{offset}]", it.register),
@@ -353,9 +361,21 @@ impl Encoder {
         let used = core::mem::replace(it, new());
         it.shared = Shared::with_tables_of(used.shared);
         let assembled = result?;
+        let is_near = |it: &Pending| {
+            (it.kind, it.is_indirect) == (Kind::Operand32, false)
+                && i16::try_from(it.addend).is_ok()
+                && matches!(assembled.symbols[it.symbol].place, Place::OfOperand(_))
+        };
         match &assembled.sections[..] {
-            [code] if code.relocations.is_empty() && !assembled.defines_for_others() => {
+            [code] if code.relocations.iter().all(is_near) && !assembled.defines_for_others() => {
+                let start = self.bytes.len();
                 self.bytes.extend(&code.bytes);
+                for it in &code.relocations {
+                    let more = code.bytes.len() as i64 - it.offset as i64 + it.addend;
+                    *chunk_mut(&mut self.bytes, start + it.offset as usize) =
+                        (more as u32).to_le_bytes();
+                    self.distances.push(it.offset as u32);
+                }
                 Ok(())
             }
             _ => Err("it depends on what lies around it".into()),
@@ -394,7 +414,7 @@ impl Encoder {
         bound: &[Bound],
         manner: Manner,
         target: Target,
-    ) -> Result<(&[u8], u32), String> {
+    ) -> Result<(&[u8], &[u32]), String> {
         const MOST_REMEMBERED: usize = 1 << 12;
         if self.table.is_empty() || self.encoded.len() == MOST_REMEMBERED {
             self.table.clear();
@@ -402,6 +422,7 @@ impl Encoder {
             self.encoded.clear();
             self.bound.clear();
             self.bytes.clear();
+            self.distances.clear();
         }
         let entry = self.entry_for(pattern, bound, manner);
         if self.table[entry] == 0 {
@@ -413,8 +434,10 @@ impl Encoder {
                 target.arch,
             )
             .ok_or("an operand does not go with its modifier")?;
-            let start = self.bytes.len();
-            let (all, is_near) = (self.filled.len(), bound.iter().any(|it| it.kind == B_NEAR));
+            let (start, first_distance) = (self.bytes.len(), self.distances.len());
+            let is_near = patterns.at(pattern).effects & P_IS_STATEMENT == 0
+                && bound.iter().any(|it| it.kind == B_NEAR);
+            let all = self.filled.len();
             let near = bun_highway::memmem(&self.filled, b"(%rip)").filter(|_| is_near);
             let cut = near.and_then(|at| {
                 Some(at + 1 + bun_highway::index_of_char(&self.filled[at..], b';')?)
@@ -428,20 +451,21 @@ impl Encoder {
             if let Some(at) = distance_at {
                 let behind = (self.bytes.len() - end) as u32;
                 self.bytes[start + at..][..4].copy_from_slice(&behind.to_le_bytes());
+                self.distances.push(at as u32);
             }
             self.encoded.push(Encoded {
                 pattern,
                 manner,
                 first_bound: self.bound.len() as u32,
                 bytes: [start as u32, self.bytes.len() as u32],
-                distance_at: distance_at.unwrap_or(0) as u32,
+                distances: [first_distance as u32, self.distances.len() as u32],
             });
             self.bound.extend(bound);
             self.table[entry] = self.encoded.len() as u32;
         }
         let it = &self.encoded[self.table[entry] as usize - 1];
-        let [start, end] = it.bytes;
-        Ok((&self.bytes[start as usize..end as usize], it.distance_at))
+        let [bytes, distances] = [it.bytes, it.distances].map(|it| it[0] as usize..it[1] as usize);
+        Ok((&self.bytes[bytes], &self.distances[distances]))
     }
 }
 
@@ -477,7 +501,7 @@ impl Link {
         pattern: u32,
         bound: &[Bound],
         manner: Manner,
-    ) -> Result<(&[u8], u32), Diagnostic> {
+    ) -> Result<(&[u8], &[u32]), Diagnostic> {
         Ok((self.encoder).encode(&self.patterns, pattern, bound, manner, self.target)?)
     }
 }

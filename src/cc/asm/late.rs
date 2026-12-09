@@ -89,7 +89,7 @@ impl Tu {
             }
         }
         let general = one(VECTOR0) - 1;
-        let mut restricted = Vec::new();
+        let (mut restricted, mut read_where_pinned) = (Vec::new(), Vec::new());
         for i in (0..count).filter(|&i| values[i] == 0 && same_as[i].is_none()) {
             let operand = &it.operands[i];
             let e = operand.e;
@@ -124,9 +124,20 @@ impl Tu {
                 None => return Ok(false),
             }
             if let Some(register) = pinned {
-                if among & one(register) == 0 {
+                let read = if operand.is_output {
+                    operand.first
+                } else {
+                    Some(e)
+                };
+                let is_plain = |it: Ex| it.k == E_VAR && it.ty & Q_VOL == 0;
+                let read = read.map(|it| (register, is_plain(it).then_some(it.n)));
+                let is_rival = |it: &(u8, Option<u32>)| {
+                    read.is_some_and(|own| own.0 == it.0 && (own.1.is_none() || own.1 != it.1))
+                };
+                if among & one(register) == 0 || read_where_pinned.iter().any(is_rival) {
                     return Ok(false);
                 }
+                read_where_pinned.extend(read);
                 l.note(one(register), usage);
                 how[i] = registers.for_generator(one(register)).trailing_zeros();
             } else if among & class != registers.of_variables & class {

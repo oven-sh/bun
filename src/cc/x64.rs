@@ -2291,14 +2291,15 @@ impl<'a> Gen<'a> {
             scratch_integer: R11,
         };
         match self.link.encode(pattern, bound, manner) {
-            Ok((bytes, distance_at)) => {
+            Ok((bytes, distances)) => {
+                let distance_at = distances.first().copied();
                 let (start, end) = (self.pc, self.pc + bytes.len());
                 if end > self.code.len() {
                     self.code.resize(end + (1 << 14), 0);
                 }
                 self.code[start..end].copy_from_slice(bytes);
                 self.pc = end;
-                if distance_at != 0 {
+                if let Some(distance_at) = distance_at {
                     let distance = (near.disp as u32).wrapping_sub(self.here());
                     let place = chunk_mut(&mut self.code, start + distance_at as usize);
                     *place = (distance.wrapping_add(u32::from_le_bytes(*place))).to_le_bytes();

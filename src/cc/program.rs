@@ -3,7 +3,7 @@ use crate::entries::Engine;
 use crate::features::{self, Features};
 use crate::ir::{AGG, F64, FN_ASM, FnIr, I8, I32, Ir, labels_of_asm};
 use crate::lex::{Text, tidy};
-use crate::link::{BYTES_OF_PROGRAM, G_FUNC, G_OF_OBJECT, G_POINTED_TO, Link, hash};
+use crate::link::{G_FUNC, G_OF_OBJECT, G_POINTED_TO, Link, hash};
 use crate::object::{Place, Surroundings};
 use crate::pp::{File, OWN_HEADERS};
 use crate::target::{Arch, System, Target};
@@ -882,10 +882,8 @@ impl Tu {
                     continue;
                 }
                 for at in (0..l.syms[f].size & !7).step_by(8) {
-                    let listed = u64::from_le_bytes(l.read_array((address - l.base) as u32 + at));
-                    if listed.wrapping_sub(l.base) < BYTES_OF_PROGRAM as u64 {
-                        all.push(listed as usize);
-                    }
+                    let listed = l.function_listed_at((address - l.base) as u32 + at);
+                    all.extend(listed.map(|it| it as usize));
                 }
             }
             all

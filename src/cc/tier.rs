@@ -200,6 +200,11 @@ impl Link {
                 return (g, it.addend as i64);
             }
             (T_SYMBOL, true) => (self.final_address(g) - self.base) as u32,
+            // It calls itself, and has been inlined ahead of its first call.
+            (T_CODE, true) if self.syms[g].fl & G_DEFINED == 0 => {
+                let slot = self.call_slot(g);
+                self.write_jump_through(CODE, slot)
+            }
             (T_CODE, true) => (self.syms[g].addr - self.base) as u32,
             (T_WORD_WITH_CODE, true) => self.call_slot(g),
             (T_WORD_WITH_ADDRESS, true) => {

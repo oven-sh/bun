@@ -126,6 +126,11 @@ pub(super) fn start(code: &Interface, arguments: Option<Arguments>) -> Vec<NapiM
     os::forget_error_of_loader();
     let outer = REGISTERED.take();
     let arguments = arguments.unwrap_or_else(os::no_arguments);
+    // SAFETY: it is this thread's.
+    #[cfg(unix)]
+    unsafe {
+        *bun_core::ffi::errno_ptr() = 0
+    };
     for &constructor in &code.constructors {
         call_entry_point(constructor, arguments);
     }
@@ -186,8 +191,10 @@ pub(super) fn symbol(name: &CStr, find: Find<'_>) -> *const c_void {
 mod os {
     use super::*;
     use crate::ffi::ffi_body::Bun__FFI__replaceSignalFunction;
+    use bun_core::ffi::zeroed;
     use core::ffi::c_char;
     use core::mem::MaybeUninit;
+    use core::sync::atomic::Ordering::Relaxed;
 
     unsafe extern "C" {
         #[cfg_attr(target_os = "macos", link_name = "__stdoutp")]
@@ -354,7 +361,10 @@ mod os {
     }
 
     /// The state in which a C program expects to find its process.
-    pub(in super::super) struct Alone(Vec<(c_int, MaybeUninit<libc::sigaction>)>);
+    pub(in super::super) struct Alone {
+        actions: Vec<(c_int, libc::sigaction)>,
+        stack_for_signals: libc::stack_t,
+    }
 
     impl Alone {
         pub(in super::super) fn begin() -> Alone {
@@ -370,30 +380,47 @@ mod os {
                 // SAFETY: the buffer is never freed.
                 unsafe { libc::setvbuf(stdout, buffer.as_mut_ptr().cast(), mode, buffer.len()) };
             }
+            const IGNORED_BY_BUN: [c_int; 2] = [libc::SIGPIPE, libc::SIGXFSZ];
+            let ignored = bun_core::SIGNALS_IGNORED_BY_PARENT.load(Relaxed);
             let reset = |signal| {
-                let mut before = MaybeUninit::uninit();
+                let (mut before, mut inherited): (libc::sigaction, libc::sigaction) =
+                    (zeroed(), zeroed());
                 // SAFETY: `before` is writable.
-                unsafe {
-                    libc::sigaction(signal, core::ptr::null(), before.as_mut_ptr());
-                    libc::signal(signal, libc::SIG_DFL);
+                unsafe { libc::sigaction(signal, core::ptr::null(), &raw mut before) };
+                let is_untouched =
+                    before.sa_sigaction == libc::SIG_IGN && !IGNORED_BY_BUN.contains(&signal);
+                if is_untouched || (ignored >> signal) & 1 != 0 {
+                    inherited.sa_sigaction = libc::SIG_IGN;
                 }
+                // SAFETY: it names no handler.
+                unsafe { libc::sigaction(signal, &raw const inherited, core::ptr::null_mut()) };
                 (signal, before)
             };
             let signals = bun_core::CRASH_HANDLER_SIGNALS.into_iter();
-            Alone(
-                signals
-                    .chain([libc::SIGPIPE, libc::SIGXFSZ])
-                    .map(reset)
-                    .collect(),
-            )
+            let signals = signals.chain(IGNORED_BY_BUN).chain([libc::SIGSYS]);
+            let none = libc::stack_t {
+                ss_sp: core::ptr::null_mut(),
+                ss_flags: libc::SS_DISABLE,
+                ss_size: libc::MINSIGSTKSZ,
+            };
+            let mut stack_for_signals = none;
+            // SAFETY: as above.
+            unsafe { libc::sigaltstack(&raw const none, &raw mut stack_for_signals) };
+            Alone {
+                actions: signals.map(reset).collect(),
+                stack_for_signals,
+            }
         }
     }
 
     impl Drop for Alone {
         fn drop(&mut self) {
-            for (signal, before) in &self.0 {
-                // SAFETY: `begin` has initialized it.
-                unsafe { libc::sigaction(*signal, before.as_ptr(), core::ptr::null_mut()) };
+            // SAFETY: as the system has told them.
+            unsafe {
+                libc::sigaltstack(&raw const self.stack_for_signals, core::ptr::null_mut());
+                for (signal, before) in &self.actions {
+                    libc::sigaction(*signal, before, core::ptr::null_mut());
+                }
             }
         }
     }

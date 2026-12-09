@@ -171,13 +171,16 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const CStrRef<'static>)
     bun_crash_handler::init();
 
     // SIGPIPE/SIGXFSZ → SIG_IGN.
-    // SAFETY: `SIGPIPE`/`SIGXFSZ` are valid signal numbers and `SIG_IGN` is a
-    // valid disposition; called once on the main thread before any other
-    // thread is spawned, so there is no concurrent sigaction.
     #[cfg(unix)]
-    unsafe {
-        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
-        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+    for signal in [libc::SIGPIPE, libc::SIGXFSZ] {
+        // SAFETY: `SIGPIPE`/`SIGXFSZ` are valid signal numbers and `SIG_IGN` is a
+        // valid disposition; called once on the main thread before any other
+        // thread is spawned, so there is no concurrent sigaction.
+        let was_ignored = unsafe { libc::signal(signal, libc::SIG_IGN) } == libc::SIG_IGN;
+        bun_core::SIGNALS_IGNORED_BY_PARENT.fetch_or(
+            u32::from(was_ignored) << signal,
+            core::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     // Windows-only startup. Must run before anything reads

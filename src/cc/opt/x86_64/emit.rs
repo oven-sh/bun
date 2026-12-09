@@ -960,7 +960,7 @@ impl Emitter<'_> {
             scratch_vector: self.scratch,
             scratch_integer: places.get(d.x as usize).map_or(R11, |&it| it as u8),
         };
-        let Ok((bytes, distance_at)) =
+        let Ok((bytes, distances)) =
             self.encoder
                 .encode(patterns, d.imm as u32, &bound, manner, self.f.target)
         else {
@@ -970,10 +970,11 @@ impl Emitter<'_> {
         };
         let (start, size) = (self.out.len() as u32, bytes.len() as u32);
         self.out.extend(bytes);
-        if distance_at != 0 {
+        for &distance_at in distances {
             let at = start + distance_at;
             let more = u32::from_le_bytes(*crate::util::chunk(&self.out, at as usize));
-            self.near.push((at, size - distance_at - 4 - more, near));
+            let behind = (size - distance_at - 4).wrapping_sub(more);
+            self.near.push((at, behind, near));
         }
     }
 
@@ -2071,7 +2072,10 @@ pub(in crate::opt) fn emit(
         (at, behind, target, m.symbol, m.offset)
     });
     for (at, behind, target, symbol, offset) in calls.chain(near) {
-        let (offset_in_code, addend) = (moved(at), offset - 4 - behind as i32);
+        let (offset_in_code, addend) = (
+            moved(at),
+            offset.wrapping_sub_unsigned(behind.wrapping_add(4)),
+        );
         let own = match target {
             T_CODE if symbol == f.symbol => 0,
             _ if target == AT_LABEL | 128 => label(symbol),

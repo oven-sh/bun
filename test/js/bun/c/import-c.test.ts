@@ -342,12 +342,14 @@ describe.skipIf(!isSupported).concurrent("import", () => {
     ["a call", "if (no()) absent();", ""],
     ["an argument", "unless(1);", ""],
     ["a function in a table", "table[0]();", ""],
+    ["a function that calls itself", "volatile int n = 4; if (no()) absent(); if (sum(n) != 5) return 1;", ""],
   ])("what is never called may be missing, as %s tells", async (_, statements, attribute) => {
     const source = `
       void absent(void);
       static int no(void) { return 0; }
       static void unless(int is_fine) { if (!is_fine) absent(); }
       static void listed(void) { unless(1); }
+      static int sum(int n) { unless(1); if (no()) absent(); return n < 2 ? 1 : sum(n - 1) + sum(n - 2); }
       void (*table[])(void) = { listed };
       ${attribute} int main(void) { ${statements} return 7; }`;
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 7 });
@@ -887,6 +889,7 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       ["struct { int a; } v = { .a 1 };", "'=' expected"],
       ["int a[2][2] = { [0][1] 1 };", "'=' expected"],
       ["void f(void) { int a[2], b[2] = a; }", "bad initializer"],
+      [`__attribute__((section("set"))) int a[] = a;`, "bad initializer"],
     ],
     "statements": [
       ["void f(void) { case 1:; }", "there is no switch around this label"],
@@ -1346,6 +1349,19 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stdout: "abc-ba", stderr: "", exitCode: 0 });
   });
 
+  test.skipIf(isWindows).each([[["main.c"]], [["out/main.js"]]])(
+    "%j calls a function of a library in .init_array",
+    async args => {
+      const source = `
+      #include <unistd.h>
+      __attribute__((section(".init_array"), used)) static void (*first)(int) = _exit;
+      int main(void) { return 9; }`;
+      using dir = tempDir("c-init-array", { "main.c": source });
+      await spawn([bunExe(), "build", "--target=bun", "--outdir=out", "main.c"], String(dir));
+      expect(await spawn([bunExe(), ...args, "a", "b"], String(dir))).toMatchObject({ stderr: "", exitCode: 3 });
+    },
+  );
+
   // It ends the process if the code that calls it is not replaced.
   const caller = `
     #include <stdlib.h>
@@ -1772,6 +1788,30 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
       "main.c",
     );
     expect({ stderr, signalCode }).toEqual({ stderr: "", signalCode: "SIGSEGV" });
+  });
+
+  test("errno is zero at the start", async () => {
+    const source = `#include <errno.h>\nint main(void) { return errno + 3; }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 3 });
+  });
+
+  test.skipIf(isWindows).each([
+    ["", "0 0 0 0 1"],
+    ["trap '' PIPE XFSZ ABRT;", "1 1 1 0 1"],
+  ])("signals are as the parent has left them: %j", async (trap, stdout) => {
+    const source = `
+      #include <signal.h>
+      #include <stdio.h>
+      int main(void) {
+        int numbers[] = { SIGPIPE, SIGXFSZ, SIGABRT, SIGSYS };
+        for (int i = 0; i < 4; i++) printf("%ld ", (long)signal(numbers[i], SIG_DFL));
+        stack_t stack;
+        sigaltstack(0, &stack);
+        printf("%d", stack.ss_flags == SS_DISABLE);
+      }`;
+    using dir = tempDir("c-signals", { "main.c": source });
+    const result = await spawn(["sh", "-c", `${trap} exec "$0" main.c`, bunExe()], String(dir));
+    expect(result).toMatchObject({ stdout, stderr: "", exitCode: 0 });
   });
 
   test.skipIf(isWindows)("JavaScript gets its signal handlers back", async () => {

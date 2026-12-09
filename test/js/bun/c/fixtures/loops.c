@@ -330,7 +330,10 @@ static u16 two_at(const u8 *p) { u16 it; memcpy(&it, p, 2); return it; }
   X(assumed_of_end, u64, u64, u64, 0, if (n < 8) return 0; static u64 copy[150]; u64 *e = d, *c = copy; u32 s = 0; int i = 0; do *e++ = i; while (++i < n / 2); if (!e) __builtin_unreachable(); \
     i = 0; do *c++ = a[2 * i]; while (++i < n / 2); for (i = 0; i < 3; i++) s = s * 3 + e[i + 1]; return s + copy[n / 4];) \
   X(assumed_among_rows, u8, u8, u8, 0, if (n < 8) return 0; u32 z = a[2] | b[2]; if (z == k + 256) __builtin_unreachable(); u32 x = a[0] | b[0], y = a[1] | b[1], w = a[3] | b[3], e = a[4] | b[4], f = a[5] | b[5], g = a[6] | b[6]; \
-    d[0] = -x, d[1] = -y, d[2] = -z, d[3] = -w, d[4] = -e, d[5] = -f, d[6] = -g, d[7] = x; return k + 256;)
+    d[0] = -x, d[1] = -y, d[2] = -z, d[3] = -w, d[4] = -e, d[5] = -f, d[6] = -g, d[7] = x; return k + 256;) \
+  X(in_memory_and_behind, u32, u32, u32, 1, u32 t = latest = k; EACH { d[i] = t; d[i] = latest + 1; latest = t = a[i] + 7; } return t;)
+
+u32 latest;
 
 #define X(name, D, A, B, overlaps, ...) \
   NOINLINE static u64 name(void *to, const void *from, const void *other, int n, int k) { D *d = to; const A *a = from; const B *b = other; (void)d, (void)a, (void)b, (void)k; __VA_ARGS__ }

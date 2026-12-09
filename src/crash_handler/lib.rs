@@ -1767,10 +1767,15 @@ mod draft {
             .map(|a| std::ptr::from_ref(a))
             .unwrap_or(core::ptr::null());
         for signal in bun_core::CRASH_HANDLER_SIGNALS {
-            // SAFETY: valid sigaction pointer or null; null oldact is permitted.
+            let mut before: libc::sigaction = bun_core::ffi::zeroed();
+            // SAFETY: valid sigaction pointer or null; `before` is writable.
             unsafe {
-                libc::sigaction(signal, act_ptr, core::ptr::null_mut());
+                libc::sigaction(signal, act_ptr, &raw mut before);
             }
+            bun_core::SIGNALS_IGNORED_BY_PARENT.fetch_or(
+                u32::from(before.sa_sigaction == libc::SIG_IGN) << signal,
+                Ordering::Relaxed,
+            );
         }
         Ok(())
     }

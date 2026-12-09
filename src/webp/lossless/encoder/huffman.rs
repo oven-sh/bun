@@ -1,5 +1,6 @@
 //! Prefix codes: how they are made from a histogram, and how they are stored.
 
+use bun_sort::SortByNumber;
 use core::ops::Range;
 
 use super::bit_writer::BitWriter;
@@ -217,7 +218,7 @@ impl Builder {
         // The rarest symbols are taken to be less and less rare until the tree is flat enough.
         let mut min_count = 1;
         loop {
-            self.by_count.sort_unstable();
+            self.by_count.sort_numbers();
             self.build_tree();
             let deepest = self.inner_nodes.first().map_or(0, |node| node.parent);
             if usize::from(deepest) < max_len {

@@ -1,5 +1,6 @@
 //! Expands Vite's `import.meta.glob()` into `{ [file]: () => import(file) }`, or static imports with `eager`.
 
+use bun_sort::SharedSort;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::ptr::NonNull;
@@ -449,7 +450,7 @@ fn find_files(
                 .iter()
                 .any(|pattern| pattern.negated && pattern.matches(file))
     });
-    files.sort_by_cached_key(|file| with_posix_separators(file));
+    files.shared_sort_by_cached_key(|file| with_posix_separators(file));
     files.dedup();
     Ok(files)
 }

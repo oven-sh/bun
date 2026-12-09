@@ -32,7 +32,7 @@ use bun_sema::import_sites::ImportSiteKind;
 use bun_sema::program::{FileId, Files, Sym};
 use bun_sema::resolve::ExternalKind;
 use bun_sema::util::{FxHashMap, FxHashSet};
-use bun_sort_by_number::SortByNumber;
+use bun_sort::SortByNumber;
 use core::ops::Range;
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -199,7 +199,7 @@ fn find_ways(
         let leads_to_ring = is_ring || imported().any(|it| ways[it.idx()].leads_to_ring);
         for &file in ring {
             let mut distinct = by_importer[file].clone();
-            distinct.sort_unstable();
+            distinct.sort_numbers();
             distinct.dedup();
             let way = &mut ways[file];
             way.targets_below = below;
@@ -737,7 +737,7 @@ pub(super) struct Plan {
 
 impl Plan {
     pub(super) fn new(order: OrderParts, mut erased_statements: Vec<(FileId, StmtId)>) -> Plan {
-        erased_statements.sort_unstable();
+        erased_statements.sort_numbers();
         let inner_modules = order.numbers.inner_modules().iter();
         Plan {
             inner_callbacks: inner_modules.map(|inner| inner.1).collect(),
@@ -926,13 +926,13 @@ impl Plan {
     }
 
     pub(super) fn set_replaced_variables(&mut self, mut variables: Vec<Sym>) {
-        variables.sort_unstable();
+        variables.sort_numbers();
         variables.dedup();
         self.replaced_variables = variables;
     }
 
     pub(super) fn set_makers_of_imported_requires(&mut self, mut makers: Vec<FileId>) {
-        makers.sort_unstable();
+        makers.sort_numbers();
         makers.dedup();
         self.makers_of_imported_requires = makers;
     }
@@ -1116,6 +1116,11 @@ impl ModuleGraph {
     /// Sorted. `names.name` with `const names = await import("./module")`, where the name is a variable of the module.
     pub fn members_of_import_calls(&self, file: FileId) -> &[ExprId] {
         &self.row(file).members_of_import_calls
+    }
+
+    /// A file that an `import()` of `file` loads, and the file that declares a variable which is read off the result.
+    pub fn owners_behind_import_calls(&self, file: FileId) -> &[(FileId, FileId)] {
+        (self.find_row(file)).map_or(&[], |row| &row.owners_behind_import_calls)
     }
 
     /// The module of `const { name } = await import("./module")`, where each name is a variable of the module.
@@ -1936,7 +1941,7 @@ impl ModuleGraph {
 
     pub fn find_check_of_copy_that_nothing_stores(&self) -> Option<(FileId, ModuleRef)> {
         let mut roots: Vec<FileId> = self.plan.final_checks.keys().copied().collect();
-        roots.sort_unstable();
+        roots.sort_numbers();
         roots.retain(|&root| !self.is_loaded_by_loader(ModuleRef::File(root)));
         roots.into_iter().find_map(|root| {
             let requests = self.requests_of(ModuleRef::File(root)).iter();
@@ -2113,7 +2118,7 @@ impl ModuleGraph {
         };
         let mut prefixes: Vec<Prefix> = collect_from_each(roots, in_parallel, &follow);
         let mut walks: Vec<(FileId, bool)> = prefixes.iter().filter_map(Prefix::walk).collect();
-        walks.sort_unstable();
+        walks.sort_numbers();
         walks.dedup();
         let parts: Vec<&[(FileId, bool)]> = walks
             .chunks(walks.len().div_ceil(MOST_PARTS).max(16))

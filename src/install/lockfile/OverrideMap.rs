@@ -552,7 +552,7 @@ impl OverrideMap {
         self.map.sort(|_, deps: &[Dependency], l, r| {
             deps[l].name.order(deps[r].name, string_bytes, string_bytes) == Ordering::Less
         });
-        index_sort::sort_vec_by(&mut self.scoped, |l, r| {
+        index_sort::sort_slice_by(&mut self.scoped, |l, r| {
             l.parent
                 .is_some()
                 .cmp(&r.parent.is_some())

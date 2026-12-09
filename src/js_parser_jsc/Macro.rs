@@ -38,6 +38,7 @@ fn is_macro_path(str: &[u8]) -> bool {
     strings::has_prefix(str, NAMESPACE_WITH_COLON)
 }
 
+#[inline(never)] // --trim cuts macros at the call.
 fn call_macro(
     ctx: MacroContext<'_>,
     bump: &bun_alloc::Arena,
@@ -193,7 +194,18 @@ fn __bun_macro_context_call(
 ) -> Result<Expr, bun_js_parser::Error> {
     let caller_loc = caller.loc;
     let _blocking = bun_core::blocking::allow();
-    call_macro(
+    bun_removable_features::call_removable_or!(
+        Macros,
+        ReturnDefault,
+        {
+            log.add_range_error(
+                Some(source),
+                import_range,
+                b"Macros cannot be used in this executable: --trim removed them",
+            );
+            Err(crate::Error::MacroFailed)
+        },
+        call_macro,
         ctx,
         bump,
         import_record_path,

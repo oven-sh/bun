@@ -664,7 +664,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let atoms = &self.atoms();
                 shape
                     .props
-                    .shared_sort_by(|a, b| atoms.bytes(a.name).cmp(atoms.bytes(b.name)));
+                    .shared_sort_by_as_go(|a, b| atoms.bytes(a.name).cmp(atoms.bytes(b.name)));
                 // `patternForType`
                 if for_context == IncludePatternInType::Yes {
                     shape.literal = if has_computed_names {
@@ -2544,8 +2544,8 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[inline]
     pub(super) fn takes_context(&self, file: FileId, func: FnId) -> Option<ExprId> {
-        let f = &self.hir(file)[func];
-        match (f.kind, self.bound(file).fns[func.idx()].owner) {
+        let trees = self.trees_of_any_file(file);
+        match (trees.hir[func].kind, trees.bound.fns[func.idx()].owner) {
             (FnKind::Expr | FnKind::Arrow | FnKind::Method, FnOwner::Expr(owner)) => Some(owner),
             _ => None,
         }

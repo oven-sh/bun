@@ -293,6 +293,28 @@ const cases: Case[] = [
     },
     errors: ["a.ts(3,3): error TS1231: An export assignment must be at the top level of a file or module declaration."],
   },
+  {
+    // Following every import from both of the others would take 2 ** 32 steps.
+    name: "a class beside files that import a name from each other twice",
+    files: {
+      "a.ts": "import './b';\n{ export = class { m() {} }; }\n",
+      "b.ts": "import { x } from './c';\nimport { x } from './c';\nimport './a';\nexport const b = 1;\n",
+      "c.ts": "import { x } from './b';\nimport { x } from './b';\nexport const c = 1;\n",
+    },
+    errors: [
+      "a.ts(2,3): error TS1231: An export assignment must be at the top level of a file or module declaration.",
+      "b.ts(1,10): error TS2300: Duplicate identifier 'x'.",
+      "b.ts(1,10): error TS2303: Circular definition of import alias 'x'.",
+      "b.ts(1,10): error TS2459: Module '\"./c\"' declares 'x' locally, but it is not exported.",
+      "b.ts(2,10): error TS2300: Duplicate identifier 'x'.",
+      "b.ts(2,10): error TS2459: Module '\"./c\"' declares 'x' locally, but it is not exported.",
+      "c.ts(1,10): error TS2300: Duplicate identifier 'x'.",
+      "c.ts(1,10): error TS2303: Circular definition of import alias 'x'.",
+      "c.ts(1,10): error TS2459: Module '\"./b\"' declares 'x' locally, but it is not exported.",
+      "c.ts(2,10): error TS2300: Duplicate identifier 'x'.",
+      "c.ts(2,10): error TS2459: Module '\"./b\"' declares 'x' locally, but it is not exported.",
+    ],
+  },
 ];
 
 test.concurrent.each(cases)("$name", async ({ files, errors }) => {

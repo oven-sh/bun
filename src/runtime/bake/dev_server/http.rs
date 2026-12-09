@@ -147,9 +147,9 @@ pub(super) fn origin_forbidden(resp: AnyResponse) {
 pub(super) fn on_dev_route<const SSL: bool, const ID: DevHandlerId>(
     dev: &mut DevServer,
     req: &Request,
-    res: &mut bun_uws_sys::response::Response<SSL>,
+    res: &bun_uws_sys::response::Response<SSL>,
 ) -> JsResult<()> {
-    let resp = AnyResponse::from(&mut *res);
+    let resp = AnyResponse::from(res);
     if !is_allowed_dev_host(dev, req) {
         host_forbidden(resp);
         return Ok(());
@@ -348,7 +348,7 @@ impl UnrefSourceMapRequest {
     fn run<const SSL: bool>(
         dev: &mut DevServer,
         _: &Request,
-        resp: &mut bun_uws_sys::response::Response<SSL>,
+        resp: &bun_uws_sys::response::Response<SSL>,
     ) {
         let dev = PendingRequest::new(bun_ptr::BackRef::new_mut(dev));
         uws::BodyReaderMixin::read_body(UnrefSourceMapRequest { dev }, resp);

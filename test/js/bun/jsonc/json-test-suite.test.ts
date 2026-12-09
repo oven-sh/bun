@@ -1,6 +1,8 @@
 // JSONTestSuite (https://github.com/nst/JSONTestSuite @ 1ef36fa01286573e846ac449e8683f8833c5b26a,
 // MIT, (c) Nicolas Seriot) test_parsing/ corpus, vendored inline as UTF-8.
 import { describe, expect, test } from "bun:test";
+import { tempDir } from "harness";
+import { join } from "node:path";
 
 type Case = [name: string, source: string];
 
@@ -394,6 +396,62 @@ describe("JSONTestSuite", () => {
         expect(bunAccepted).toBe(true);
         expect(bun).toStrictEqual(jsc);
       }
+    });
+  });
+
+  // `bun run` hands a `.json` file to JSON.parse, so the json loader of the bundler takes what JSON.parse takes.
+  describe("the json loader of Bun.build agrees with JSON.parse", () => {
+    const cases: Case[] = [
+      ...Y_VALID,
+      ...N_INVALID,
+      ...N_VALID_JSONC.map(([name, source]): Case => [name, source]),
+      ...I_IMPLEMENTATION_DEFINED,
+    ];
+    // A json module drops one leading byte order mark, as a file read at run time does.
+    const parse = (source: string) => JSON.parse(source.startsWith("\ufeff") ? source.slice(1) : source);
+    const isJson = ([, source]: Case) => {
+      try {
+        parse(source);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const files = (list: Case[]) => Object.fromEntries(list.map(([, source], i) => [`/case${i}.json`, source]));
+
+    test("on which files are JSON", async () => {
+      const build = await Bun.build({
+        entrypoints: ["/entry.js"],
+        files: { "/entry.js": cases.map((_, i) => `import "/case${i}.json";`).join("\n"), ...files(cases) },
+        throw: false,
+      });
+      const refused = new Set(
+        build.logs
+          .filter(log => log.level === "error")
+          .map(log => /case(\d+)\.json$/.exec((log.position?.file ?? "").replaceAll("\\", "/"))?.[1]),
+      );
+      const taken = cases.filter((_, i) => !refused.has(String(i)));
+      expect(taken.map(([name]) => name)).toEqual(cases.filter(isJson).map(([name]) => name));
+    });
+
+    test("on the value of each file that is JSON", async () => {
+      // The bundle is JavaScript, and 500 nested array literals are too deep for the parser of a debug build.
+      const valid = cases.filter(isJson).filter(([name]) => name !== "i_structure_500_nested_arrays.json");
+      const build = await Bun.build({
+        entrypoints: ["/entry.js"],
+        files: {
+          "/entry.js": `module.exports = [${valid.map((_, i) => `require("/case${i}.json")`).join(", ")}];`,
+          ...files(valid),
+        },
+        format: "cjs",
+        target: "bun",
+        throw: false,
+      });
+      expect(build.logs.filter(log => log.level === "error").map(log => log.message)).toEqual([]);
+      using dir = tempDir("json-test-suite-bundle", {});
+      const bundle = join(String(dir), "bundle.cjs");
+      await Bun.write(bundle, await build.outputs[0].text());
+      expect(require(bundle)).toStrictEqual(valid.map(([, source]) => parse(source)));
     });
   });
 });

@@ -43,7 +43,7 @@ const many_baz = ["baz","baz","baz","baz","baz","baz","baz"]
 console.log(JSON.stringify(json));
 values;`,
       "stuff.ts": `export default { foo: "bar", baz: "baz" }`,
-      "lmao.json": ``,
+      "lmao.json": `{}`,
       "binding.gyp": /* gyp */ `{
         "targets": [
           {

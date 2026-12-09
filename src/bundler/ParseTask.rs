@@ -1422,7 +1422,7 @@ pub mod parse_worker {
                 if let Some(file_map) = ctx.file_map {
                     if let Some(contents) = file_map.get(file_path.text) {
                         break 'brk Ok(CacheEntry {
-                            contents,
+                            contents: json_without_byte_order_mark(loader, contents),
                             file: None,
                         });
                     }
@@ -1518,6 +1518,14 @@ pub mod parse_worker {
                 contents,
                 file: None,
             }),
+        }
+    }
+
+    /// The reader of a file drops one leading byte order mark. A json-loader module that is given as text drops it here.
+    fn json_without_byte_order_mark(loader: Loader, contents: &[u8]) -> &[u8] {
+        match loader {
+            Loader::Json => strings::without_utf8_bom(contents),
+            _ => contents,
         }
     }
 
@@ -2126,6 +2134,10 @@ pub mod parse_worker {
             // SAFETY: `options` is a disjoint field of the live `*transpiler` (see .rs:1955).
             .or_else(|| file_path.loader(unsafe { &(*transpiler).options.loaders }))
             .unwrap_or(Loader::File);
+        let contents = match task.contents_or_fd {
+            ContentsOrFd::Contents(_) => json_without_byte_order_mark(loader, contents),
+            ContentsOrFd::Fd { .. } => contents,
+        };
 
         *step = Step::Parse;
 

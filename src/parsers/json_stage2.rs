@@ -86,6 +86,64 @@ pub(crate) fn is_exotic_whitespace(cp: CodePoint) -> bool {
         || strings::is_unicode_space_separator(cp as u32)
 }
 
+/// What follows a scalar in its run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunRest {
+    /// Whitespace and comments.
+    Blank,
+    /// The same, and in it whitespace that `JSON.parse` does not take.
+    BlankInJs,
+    Junk,
+}
+
+#[cold]
+#[inline(never)]
+fn run_rest(rest: &[u8]) -> RunRest {
+    if rest
+        .iter()
+        .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+    {
+        return RunRest::Blank;
+    }
+    run_rest_slow(rest)
+}
+
+// Apart from `run_rest`, which then saves no register on its way in.
+#[cold]
+#[inline(never)]
+fn run_rest_slow(rest: &[u8]) -> RunRest {
+    let mut blank = RunRest::Blank;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i] {
+            b' ' | b'\t' | b'\n' | b'\r' => i += 1,
+            b'/' => match rest.get(i + 1) {
+                Some(b'/') => {
+                    i += 2;
+                    i += strings::index_of_any(&rest[i..], b"\n\r").unwrap_or(rest.len() - i);
+                }
+                Some(b'*') => {
+                    let Some(close) = strings::index_of(&rest[i + 2..], b"*/") else {
+                        return RunRest::Junk;
+                    };
+                    i += 2 + close + 2;
+                }
+                _ => return RunRest::Junk,
+            },
+            _ => {
+                let iterator = strings::CodepointIterator::init(&rest[i..]);
+                let mut iter = strings::Cursor::default();
+                if !iterator.next(&mut iter) || !is_exotic_whitespace(iter.c) {
+                    return RunRest::Junk;
+                }
+                blank = RunRest::BlankInJs;
+                i += (iter.width as usize).max(1);
+            }
+        }
+    }
+    blank
+}
+
 impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
     pub(crate) fn new(
         source: &'s Source<'s>,
@@ -230,6 +288,9 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
     #[cold]
     fn skip_unicode_ws(&mut self) -> Option<usize> {
         let start = self.pos_at(self.cursor);
+        if self.opts.json_parse_grammar {
+            return Some(start);
+        }
         let mut p = start;
         'outer: loop {
             let from = p;
@@ -321,7 +382,8 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
             let q = self.pos_at(j);
             let b = self.contents[q];
             let run = self.run(j);
-            if (b >= 0x80 || b == 0x0B || b == 0x0C) && self.rest_is_ws_cold(run) {
+            // Not `rest_is_ws_cold`: the document took every run that the cursor passed.
+            if (b >= 0x80 || b == 0x0B || b == 0x0C) && run_rest(run) != RunRest::Junk {
                 if strings::contains_any(&self.contents[q..hi], b"\n\r") {
                     return true;
                 }
@@ -365,12 +427,51 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         match self.contents[start] {
             b'{' => self.parse_object(loc),
             b'[' => self.parse_array(loc),
-            b'"' | b'\'' => {
+            b'"' => {
                 let s = self.parse_string()?;
                 Ok(Expr::init(s, loc))
             }
+            b'\'' => {
+                let s = self.single_quoted_value(cursor)?;
+                Ok(Expr::init(E::EString::init(s.slice()), loc))
+            }
             _ => self.parse_scalar(loc),
         }
+    }
+
+    #[cold]
+    fn single_quoted(&mut self, cursor: usize) -> PResult {
+        if !self.opts.json_parse_grammar {
+            return Ok(());
+        }
+        let r = self.token_range(cursor);
+        let _ = self.add_range_error(r, format_args!("JSON strings must use double quotes"));
+        Err(crate::Error::SyntaxError)
+    }
+
+    #[cold]
+    fn single_quoted_value(&mut self, cursor: usize) -> PResult<E::Str> {
+        self.single_quoted(cursor)?;
+        let open = self.pos_at(cursor);
+        self.parse_string_utf8_at(open)
+    }
+
+    #[cold]
+    fn key_without_double_quote(&mut self, b: u8, cursor: usize) -> PResult<E::Str> {
+        if b != b'\'' {
+            self.expected(cursor, "string");
+            return Err(self.unexpected(cursor));
+        }
+        self.single_quoted_value(cursor)
+    }
+
+    /// A token that JavaScript has and JSON lacks.
+    #[cold]
+    fn js_literal(&mut self) -> PResult {
+        if !self.opts.json_parse_grammar {
+            return Ok(());
+        }
+        Err(self.unexpected(self.cursor))
     }
 
     /// The tape allocation's own pointer, for the nodes that store it.
@@ -448,7 +549,8 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
                 };
                 Ok((E::JsonValue::Array(r), e.loc))
             }
-            b'"' | b'\'' => Ok((E::JsonValue::String(self.parse_string_utf8_at(start)?), loc)),
+            b'"' => Ok((E::JsonValue::String(self.parse_string_utf8_at(start)?), loc)),
+            b'\'' => Ok((E::JsonValue::String(self.single_quoted_value(cursor)?), loc)),
             _ => {
                 let e = self.parse_scalar(loc)?;
                 let value_loc = e.loc;
@@ -569,48 +671,35 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn run_rest_is_ws(&mut self, cursor: usize, n: usize) -> bool {
+        match self.run_rest_after(cursor, n) {
+            RunRest::Blank => true,
+            rest => self.is_blank_in_js(rest),
+        }
+    }
+
+    #[inline]
+    fn run_rest_after(&mut self, cursor: usize, n: usize) -> RunRest {
         let run = self.run(cursor);
-        run.len() == n || self.rest_is_ws_cold(&run[n..])
+        if run.len() == n {
+            return RunRest::Blank;
+        }
+        run_rest(&run[n..])
+    }
+
+    #[inline(always)]
+    fn rest_is_ws_cold(&self, rest: &[u8]) -> bool {
+        rest.is_empty()
+            || match run_rest(rest) {
+                RunRest::Blank => true,
+                rest => self.is_blank_in_js(rest),
+            }
     }
 
     #[cold]
-    fn rest_is_ws_cold(&self, rest: &[u8]) -> bool {
-        if rest
-            .iter()
-            .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-        {
-            return true;
-        }
-        let mut i = 0;
-        while i < rest.len() {
-            match rest[i] {
-                b' ' | b'\t' | b'\n' | b'\r' => i += 1,
-                b'/' => match rest.get(i + 1) {
-                    Some(b'/') => {
-                        i += 2;
-                        i += strings::index_of_any(&rest[i..], b"\n\r").unwrap_or(rest.len() - i);
-                    }
-                    Some(b'*') => {
-                        let Some(close) = strings::index_of(&rest[i + 2..], b"*/") else {
-                            return false;
-                        };
-                        i += 2 + close + 2;
-                    }
-                    _ => return false,
-                },
-                _ => {
-                    let iterator = strings::CodepointIterator::init(&rest[i..]);
-                    let mut iter = strings::Cursor::default();
-                    if !iterator.next(&mut iter) || !is_exotic_whitespace(iter.c) {
-                        return false;
-                    }
-                    i += (iter.width as usize).max(1);
-                }
-            }
-        }
-        true
+    fn is_blank_in_js(&self, rest: RunRest) -> bool {
+        rest == RunRest::BlankInJs && !self.opts.json_parse_grammar
     }
 
     fn parse_array(&mut self, loc: Loc) -> PResult<Expr> {
@@ -770,14 +859,16 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
             let key_start = p;
             debug_assert_eq!(key_start, self.pos_at(key_cursor));
             self.token_start = key_start;
-            let key = if b == b'"' || b == b'\'' {
+            let key = if b == b'"' {
                 match self.parse_string_utf8_at(key_start) {
                     Ok(d) => d,
                     Err(e) => break Err(e),
                 }
             } else {
-                self.expected(key_cursor, "string");
-                break Err(self.unexpected(key_cursor));
+                match self.key_without_double_quote(b, key_cursor) {
+                    Ok(d) => d,
+                    Err(e) => break Err(e),
+                }
             };
             let key_loc = usize2loc(key_start);
 
@@ -900,6 +991,25 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
     fn parse_negative_number_at(&mut self, minus_pos: usize, loc: Loc) -> PResult<Expr> {
         self.token_start = minus_pos;
         let contents = self.contents;
+        let q = if contents.get(minus_pos + 1).is_some_and(u8::is_ascii_digit) {
+            minus_pos + 1
+        } else {
+            self.after_minus(minus_pos)?
+        };
+        self.token_start = q;
+        let run = &contents[q..self.pos_at(self.cursor + 1)];
+        let (value, used) = self.parse_number_text(run, q)?;
+        if !self.rest_is_ws_cold(&run[used..]) {
+            return Err(self.number_trailing_junk(q + used));
+        }
+        self.cursor += 1;
+        Ok(Expr::init(E::Number::new(-value), loc))
+    }
+
+    /// Where the number starts when no digit follows the minus sign at once.
+    #[cold]
+    fn after_minus(&mut self, minus_pos: usize) -> PResult<usize> {
+        let contents = self.contents;
         let Some(q) = crate::json::skip_ws_and_comments(contents, minus_pos + 1) else {
             while self.pos_at(self.cursor) < contents.len() {
                 self.cursor += 1;
@@ -914,14 +1024,15 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
             self.expected(self.cursor, "number");
             return Err(self.unexpected(self.cursor));
         }
-        self.token_start = q;
-        let run = &contents[q..self.pos_at(self.cursor + 1)];
-        let (value, used) = self.parse_number_text(run, q)?;
-        if !self.rest_is_ws_cold(&run[used..]) {
-            return Err(self.number_trailing_junk(q + used));
+        if q != minus_pos + 1 && self.opts.json_parse_grammar {
+            let minus = Range {
+                loc: usize2loc(minus_pos),
+                len: 1,
+            };
+            let _ = self.add_range_error(minus, format_args!("Unexpected -"));
+            return Err(crate::Error::ParserError);
         }
-        self.cursor += 1;
-        Ok(Expr::init(E::Number::new(-value), loc))
+        Ok(q)
     }
 
     #[cold]
@@ -938,14 +1049,81 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         }
     }
 
+    /// A number of the JSON grammar. Every other number goes to [`Self::parse_number_text_slow`].
     fn parse_number_text(&mut self, t: &[u8], pos: usize) -> PResult<(f64, usize)> {
         self.token_start = pos;
+        let n = t.len();
+        let mut i = 0;
+        while i < n && t[i].is_ascii_digit() {
+            i += 1;
+        }
+        let integer = i;
+        let mut has_dot_or_exp = false;
+        if i < n && t[i] == b'.' {
+            i += 1;
+            let fraction = i;
+            while i < n && t[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == fraction {
+                return self.parse_number_text_slow(t, pos);
+            }
+            has_dot_or_exp = true;
+        }
+        if i < n && (t[i] == b'e' || t[i] == b'E') {
+            i += 1;
+            if i < n && (t[i] == b'+' || t[i] == b'-') {
+                i += 1;
+            }
+            let exponent = i;
+            while i < n && t[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i == exponent {
+                return self.parse_number_text_slow(t, pos);
+            }
+            has_dot_or_exp = true;
+        }
+        let leading_zero = t[0] == b'0' && integer != 1;
+        let continues =
+            i < n && (t[i] == b'_' || (i == 1 && t[0] == b'0' && t[1].is_ascii_alphabetic()));
+        if integer == 0 || leading_zero || continues {
+            return self.parse_number_text_slow(t, pos);
+        }
+        let text = &t[..i];
+        let value: f64 = if !has_dot_or_exp && text.len() < 10 {
+            let mut v: u32 = 0;
+            for &c in text {
+                v = v * 10 + (c - b'0') as u32;
+            }
+            v as f64
+        } else {
+            match core::str::from_utf8(text)
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+            {
+                Some(v) => v,
+                None => {
+                    self.add_error(pos, format_args!("Invalid number"));
+                    return Err(crate::Error::SyntaxError);
+                }
+            }
+        };
+        Ok((value, i))
+    }
+
+    /// A number with a token of JavaScript in it, or one that is cut off.
+    #[cold]
+    fn parse_number_text_slow(&mut self, t: &[u8], pos: usize) -> PResult<(f64, usize)> {
         let n = t.len();
         let first = t[0];
         let mut i = 1;
 
-        if first == b'.' && (n < 2 || !t[1].is_ascii_digit()) {
-            return Err(self.syntax_err_at(pos));
+        if first == b'.' {
+            if n < 2 || !t[1].is_ascii_digit() {
+                return Err(self.syntax_err_at(pos));
+            }
+            self.js_literal()?;
         }
 
         if first == b'0' && n > 1 {
@@ -971,6 +1149,7 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
                     match t[i] {
                         b'0'..=b'9' => i += 1,
                         b'_' => {
+                            self.js_literal()?;
                             if last_underscore_end != usize::MAX && i == last_underscore_end + 1 {
                                 return Err(self.syntax_err_at(pos));
                             }
@@ -997,6 +1176,9 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
             i += 1;
             if i < n && t[i] == b'_' {
                 return Err(self.syntax_err_at(pos));
+            }
+            if i >= n || !t[i].is_ascii_digit() {
+                self.js_literal()?;
             }
             digits!();
         } else if first == b'.' {
@@ -1057,6 +1239,7 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         prefix_len: usize,
         legacy_octal: bool,
     ) -> PResult<(f64, usize)> {
+        self.js_literal()?;
         let n = t.len();
         let mut i = prefix_len;
         let mut integer = bun_core::fmt::RadixInteger::default();
@@ -1221,6 +1404,7 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
 
     #[cold]
     fn parse_escaped_identifier(&mut self, start: usize, loc: Loc) -> PResult<Expr> {
+        self.js_literal()?;
         let cursor = self.cursor;
         let run = &self.contents[start..self.pos_at(cursor + 1)];
         self.token_start = start;
@@ -1308,7 +1492,25 @@ fn read_trail_surrogate_escape(
     Some(value as u16)
 }
 
-fn decode_string_escapes<'s, const ALLOW_RAW_CONTROL: bool, L: LexerLog<'s, Err = crate::Error>>(
+/// Whether a string takes `\v`, `\xHH`, `\8` and `\9` beside the escapes JSON has.
+trait JsEscapes {
+    fn js_escapes(&self) -> bool;
+}
+
+impl JsEscapes for Parser<'_, '_, '_, '_> {
+    // Out of line, so that a string of JSON escapes does not load the option.
+    #[cold]
+    #[inline(never)]
+    fn js_escapes(&self) -> bool {
+        !self.opts.json_parse_grammar
+    }
+}
+
+fn decode_string_escapes<
+    's,
+    const ALLOW_RAW_CONTROL: bool,
+    L: LexerLog<'s, Err = crate::Error> + JsEscapes,
+>(
     l: &mut L,
     body: &[u8],
     buf: &mut Vec<u8>,
@@ -1339,9 +1541,9 @@ fn decode_string_escapes<'s, const ALLOW_RAW_CONTROL: bool, L: LexerLog<'s, Err 
             0x6E => buf.push(0x0a),
             0x72 => buf.push(0x0d),
             0x74 => buf.push(0x09),
-            0x76 => buf.push(0x0b),
-            0x38 | 0x39 => push_codepoint(buf, c2),
-            0x78 => {
+            0x76 if l.js_escapes() => buf.push(0x0b),
+            0x38 | 0x39 if l.js_escapes() => push_codepoint(buf, c2),
+            0x78 if l.js_escapes() => {
                 let mut value: CodePoint = 0;
                 for _ in 0..2 {
                     if !iterator.next(&mut iter) {
@@ -1383,6 +1585,13 @@ struct MiniLog<'a, 's> {
     log: &'a Log,
     source: &'s Source<'s>,
     prev_error_loc: Loc,
+    js_escapes: bool,
+}
+
+impl JsEscapes for MiniLog<'_, '_> {
+    fn js_escapes(&self) -> bool {
+        self.js_escapes
+    }
 }
 
 impl<'s> LexerLog<'s> for MiniLog<'_, 's> {
@@ -1415,6 +1624,7 @@ pub(crate) fn decode_auto_quoted(
         log,
         source,
         prev_error_loc: Loc::EMPTY,
+        js_escapes: !opts.json_parse_grammar,
     };
     let mut body = body;
     if opts.ignore_leading_escape_sequences && body.first() == Some(&b'\\') {

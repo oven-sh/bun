@@ -16,6 +16,8 @@ use crate::json_stage2::Parser;
 pub struct JSONOptions {
     pub allow_comments: bool,
     pub allow_trailing_commas: bool,
+    /// Only the tokens and the whitespace of `JSON.parse`: no `0x10`, `017`, `1_000`, `.5`, `5.`, `- 1`, `'a'`, `"\x41"` or `\u0074rue`, no no-break space or byte order mark.
+    pub json_parse_grammar: bool,
     pub ignore_leading_escape_sequences: bool,
     pub json_warn_duplicate_keys: bool,
     pub was_originally_macro: bool,
@@ -27,6 +29,7 @@ impl JSONOptions {
     pub const DEFAULT: JSONOptions = JSONOptions {
         allow_comments: false,
         allow_trailing_commas: false,
+        json_parse_grammar: false,
         ignore_leading_escape_sequences: false,
         json_warn_duplicate_keys: true,
         was_originally_macro: false,
@@ -36,6 +39,11 @@ impl JSONOptions {
 }
 
 const JSON_OPTS: JSONOptions = JSONOptions::DEFAULT;
+
+const JSON_PARSE_OPTS: JSONOptions = JSONOptions {
+    json_parse_grammar: true,
+    ..JSONOptions::DEFAULT
+};
 
 const DOTENV_JSON_OPTS: JSONOptions = JSONOptions {
     allow_trailing_commas: true,
@@ -312,6 +320,15 @@ pub fn parse_utf8(
     parse_utf8_impl::<false>(source, log, bump)
 }
 
+/// The text of a json-loader module into the classic AST. Only what `JSON.parse` takes: [`parse_utf8`] also takes JavaScript literals, empty input and text after the value.
+pub fn parse_json_text(
+    source: &bun_ast::Source,
+    log: &bun_ast::Log,
+    bump: &Bump,
+) -> crate::Result<Expr> {
+    Ok(parse_classic(source, log, bump, JSON_PARSE_OPTS, true)?.root)
+}
+
 #[inline]
 pub fn parse_utf8_impl<const CHECK_LEN: bool>(
     source: &bun_ast::Source,
@@ -414,16 +431,17 @@ impl ParsedJson {
     }
 }
 
-/// [`ParsedJson::parse_json`], with the whole document (tape included) allocated in `arena`.
-pub fn parse_json_into_arena(
+/// [`parse_json_text`] as rows, with the whole document (tape included) allocated in `arena`.
+pub fn parse_json_text_into_arena(
     source: &bun_ast::Source,
     log: &bun_ast::Log,
     arena: &Bump,
 ) -> crate::Result<Expr> {
-    parse_to_rows_in(source, log, JSON_OPTS, arena)
+    let tape_alloc = E::TapeAlloc::Arena(arena);
+    Ok(parse_impl_in(source, log, JSON_PARSE_OPTS, true, tape_alloc)?.root)
 }
 
-/// [`parse_json_into_arena`] for the JSONC dialect (comments, trailing commas).
+/// JSONC (comments, trailing commas) as rows, with the whole document (tape included) allocated in `arena`.
 pub fn parse_jsonc_into_arena(
     source: &bun_ast::Source,
     log: &bun_ast::Log,
@@ -1091,6 +1109,7 @@ mod tests {
         errors: usize,
         warnings: usize,
         first_msg: String,
+        first_loc: Option<(usize, usize)>,
         _bump: Box<Bump>,
         _tape: Option<Box<E::JsonTape<'static>>>,
         _scope: js_ast::StoreResetGuard,
@@ -1105,6 +1124,8 @@ mod tests {
         let mut tape = None;
         let r = match which {
             Which::Utf8 => parse_utf8(&source, &mut log, &bump),
+            Which::JsonText => parse_json_text(&source, &mut log, &bump),
+            Which::JsonTextRows => parse_json_text_into_arena(&source, &mut log, &bump),
             Which::TsConfig => parse_ts_config(&source, &mut log, &bump),
             Which::Env => parse_env_json(&source, &mut log, &bump),
             Which::PackageJson => parse_package_json_utf8(&source, &mut log, &bump),
@@ -1129,11 +1150,18 @@ mod tests {
             .first()
             .map(|m| String::from_utf8_lossy(&m.data.text).into_owned())
             .unwrap_or_default();
+        let first_loc = log
+            .msgs
+            .get_mut()
+            .first()
+            .and_then(|m| m.data.location.as_ref())
+            .map(|l| (l.offset, l.length));
         Parsed {
             root: r.ok(),
             errors: log.errors.get() as usize,
             warnings: log.warnings.get() as usize,
             first_msg,
+            first_loc,
             _bump: bump,
             _tape: tape,
             _scope: scope,
@@ -1143,6 +1171,8 @@ mod tests {
     #[derive(Clone, Copy)]
     enum Which {
         Utf8,
+        JsonText,
+        JsonTextRows,
         TsConfig,
         Env,
         PackageJson,
@@ -1447,41 +1477,165 @@ mod tests {
         );
     }
 
+    /// Every entry point that reads a dialect with the JavaScript literal tokens.
+    const JS_LITERAL_DIALECTS: [Which; 6] = [
+        Which::Utf8,
+        Which::Immutable,
+        Which::TsConfig,
+        Which::PackageJson,
+        Which::Jsonc,
+        Which::JsoncDocument,
+    ];
+
+    /// The entry points of a json-loader module, which read the tokens of JSON only.
+    const JSON_TOKEN_DIALECTS: [Which; 2] = [Which::JsonText, Which::JsonTextRows];
+
+    #[track_caller]
+    fn expect_error_in(which: Which, input: &str, msg_contains: &str) {
+        let p = run(input.as_bytes(), which);
+        assert!(p.root.is_none(), "expected no value for {input:?}");
+        assert!(p.errors > 0, "expected an error for {input:?}");
+        assert!(
+            p.first_msg.contains(msg_contains),
+            "expected error containing {msg_contains:?} for {input:?}, got {:?}",
+            p.first_msg
+        );
+    }
+
+    #[track_caller]
+    fn expect_value_in(which: Which, input: &str, expected_compact_json: &str) {
+        let p = run(input.as_bytes(), which);
+        assert_eq!(p.errors, 0, "{input:?}: {}", p.first_msg);
+        let mut got = String::new();
+        to_json_string(p.root.as_ref().unwrap(), &mut got);
+        assert_eq!(got, expected_compact_json, "{input:?}");
+    }
+
     #[test]
     fn single_quoted_strings() {
-        for which in [Which::Utf8, Which::TsConfig] {
-            let p = run("{'key': 'va\"lé'}".as_bytes(), which);
-            assert_eq!(p.errors, 0, "{}", p.first_msg);
-            let mut got = String::new();
-            to_json_string(p.root.as_ref().unwrap(), &mut got);
-            assert_eq!(got, "{\"key\":\"va\\\"lé\"}");
+        for which in JS_LITERAL_DIALECTS.into_iter().chain([Which::Env]) {
+            expect_value_in(which, "{'key': 'va\"lé'}", "{\"key\":\"va\\\"lé\"}");
+        }
+        for which in JSON_TOKEN_DIALECTS {
+            for src in ["{'key': 1}", "{\"key\": 'value'}", "['a']", "'a'"] {
+                expect_error_in(which, src, "JSON strings must use double quotes");
+            }
+        }
+        let p = run(b"{\"a\": 'bc'}", Which::JsonText);
+        assert_eq!(p.first_loc, Some((6, 4)));
+    }
+
+    #[test]
+    fn js_number_literals() {
+        for (src, want) in [
+            ("[0x10]", "[16]"),
+            ("[0X10]", "[16]"),
+            ("[0b101]", "[5]"),
+            ("[0o17]", "[15]"),
+            ("[017]", "[15]"),
+            ("[018]", "[18]"),
+            ("[00]", "[0]"),
+            ("[-01]", "[-1]"),
+            ("[1_000_000]", "[1000000]"),
+            ("[1.0_1]", "[1.01]"),
+            ("[1e1_0]", "[10000000000]"),
+            ("[.5]", "[0.5]"),
+            ("[-.5]", "[-0.5]"),
+            ("[5.]", "[5]"),
+            ("[5.e1]", "[50]"),
+        ] {
+            for which in JS_LITERAL_DIALECTS.into_iter().chain([Which::Env]) {
+                expect_value_in(which, src, want);
+            }
+            let token = &src[1..src.len() - 1];
+            for which in JSON_TOKEN_DIALECTS {
+                expect_error_in(which, src, &format!("Unexpected {token}"));
+            }
+        }
+        for src in ["[- 5]", "[-\t5]", "[-\n5]"] {
+            for which in JS_LITERAL_DIALECTS.into_iter().chain([Which::Env]) {
+                expect_value_in(which, src, "[-5]");
+            }
+            for which in JSON_TOKEN_DIALECTS {
+                let p = run(src.as_bytes(), which);
+                assert!(p.root.is_none(), "{src:?}");
+                assert_eq!(
+                    (p.first_msg.as_str(), p.first_loc),
+                    ("Unexpected -", Some((1, 1))),
+                    "{src:?}"
+                );
+            }
+        }
+        for src in ["[1__0]", "[1_]", "[1._5]", "[1_.5]", "[0_1]", "[0x]", "[.]"] {
+            for which in JS_LITERAL_DIALECTS {
+                expect_error_in(which, src, "Syntax Error");
+            }
+        }
+        let p = run(b"{\"a\": 0x10 }", Which::JsonText);
+        assert_eq!(p.first_loc, Some((6, 4)));
+    }
+
+    #[test]
+    fn json_numbers() {
+        for (src, want) in [
+            ("0", "0"),
+            ("-0", "-0"),
+            ("[105, -7]", "[105,-7]"),
+            ("[0.5, -0.25, 10.0]", "[0.5,-0.25,10]"),
+            (
+                "[0e1, 0E+1, 1e5, 1E-2, -10.25e-1]",
+                "[0,0,100000,0.01,-1.025]",
+            ),
+            ("[1e400, -1e400]", "[inf,-inf]"),
+            (
+                "[123456789012345678901234567890]",
+                "[123456789012345680000000000000]",
+            ),
+        ] {
+            for which in JSON_TOKEN_DIALECTS.into_iter().chain(JS_LITERAL_DIALECTS) {
+                expect_value_in(which, src, want);
+            }
+        }
+        for which in JSON_TOKEN_DIALECTS.into_iter().chain(JS_LITERAL_DIALECTS) {
+            for src in ["[1e]", "[1e+]", "[-]", "[1n]", "[1.5.2]", "[--1]"] {
+                let p = run(src.as_bytes(), which);
+                assert!(p.root.is_none() && p.errors > 0, "{src:?}");
+            }
+            expect_error_in(which, "[+1]", "Operators are not allowed in JSON");
+            expect_error_in(which, "[NaN]", "Unexpected NaN");
+            expect_error_in(which, "[-Infinity]", "Expected number");
         }
     }
 
     #[test]
-    fn lenient_numbers() {
+    fn js_string_escapes() {
         for (src, want) in [
-            ("[0x10]", 16.0),
-            ("[0X10]", 16.0),
-            ("[0b101]", 5.0),
-            ("[0o17]", 15.0),
-            ("[017]", 15.0),
-            ("[018]", 18.0),
-            ("[1_000_000]", 1e6),
-            ("[.5]", 0.5),
-            ("[5.]", 5.0),
-            ("[- 5]", -5.0),
-            ("[1e400]", f64::INFINITY),
+            (r#"["\x41"]"#, "[\"A\"]"),
+            (r#"["\v"]"#, "[\"\\u000b\"]"),
+            (r#"["\8\9"]"#, "[\"89\"]"),
         ] {
-            let p = run(src.as_bytes(), Which::Utf8);
-            assert_eq!(p.errors, 0, "{src}: {}", p.first_msg);
-            let Data::EArray(a) = &p.root.as_ref().unwrap().data else {
-                panic!()
-            };
-            let Data::ENumber(n) = &a.items[0].data else {
-                panic!("{src}")
-            };
-            assert_eq!(n.value(), want, "{src}");
+            for which in JS_LITERAL_DIALECTS {
+                expect_value_in(which, src, want);
+            }
+            for which in JSON_TOKEN_DIALECTS {
+                expect_error_in(which, src, "Syntax Error");
+            }
+        }
+        for which in JSON_TOKEN_DIALECTS.into_iter().chain(JS_LITERAL_DIALECTS) {
+            expect_value_in(
+                which,
+                r#"["\"\\\/\b\f\n\r\t\u00e9\ud83d\ude00"]"#,
+                "[\"\\\"\\\\/\\u0008\\u000c\\n\\u000d\\u0009é😀\"]",
+            );
+            for src in [
+                r#"["\0"]"#,
+                r#"["\'"]"#,
+                r#"["\a"]"#,
+                r#"["\u{41}"]"#,
+                r#"["\u12"]"#,
+            ] {
+                expect_error_in(which, src, "Syntax Error");
+            }
         }
     }
 
@@ -1493,26 +1647,88 @@ mod tests {
             "{\x0b\"a\"\x0c:\u{2028}1\u{2029}}",
             "\u{FEFF}\u{FEFF}[1]",
         ] {
-            let p = run(src.as_bytes(), Which::Utf8);
-            assert_eq!(p.errors, 0, "{src:?}: {}", p.first_msg);
+            for which in [Which::Utf8, Which::Immutable, Which::TsConfig, Which::Jsonc] {
+                let p = run(src.as_bytes(), which);
+                assert_eq!(p.errors, 0, "{src:?}: {}", p.first_msg);
+            }
+            for which in [Which::JsonText, Which::JsonTextRows] {
+                let p = run(src.as_bytes(), which);
+                assert!(p.root.is_none() && p.errors > 0, "{src:?}");
+            }
         }
     }
 
     #[test]
     fn escaped_keyword_identifiers() {
-        let p = run(br"[\u0074rue, \u0066alse, \u006eull]", Which::Utf8);
-        assert_eq!(p.errors, 0, "{}", p.first_msg);
-        let mut got = String::new();
-        to_json_string(p.root.as_ref().unwrap(), &mut got);
-        assert_eq!(got, "[true,false,null]");
-        let p = run(
-            "[\u{a0}\\u0074rue, \u{feff}\\u006eull]".as_bytes(),
-            Which::Utf8,
-        );
-        assert_eq!(p.errors, 0, "{}", p.first_msg);
-        let mut got = String::new();
-        to_json_string(p.root.as_ref().unwrap(), &mut got);
-        assert_eq!(got, "[true,null]");
+        for which in JS_LITERAL_DIALECTS {
+            expect_value_in(
+                which,
+                r"[\u0074rue, \u0066alse, \u006eull]",
+                "[true,false,null]",
+            );
+            expect_value_in(
+                which,
+                "[\u{a0}\\u0074rue, \u{feff}\\u006eull]",
+                "[true,null]",
+            );
+        }
+        for which in JSON_TOKEN_DIALECTS {
+            expect_error_in(which, r"[\u0074rue]", r"Unexpected \u0074rue");
+            expect_error_in(which, r"{\u0061: 1}", "Expected string");
+        }
+    }
+
+    #[test]
+    fn json_text_is_what_json_parse_takes() {
+        for which in [Which::JsonText, Which::JsonTextRows] {
+            for (src, msg) in [
+                ("", "Unexpected end of file"),
+                (" \n", "Unexpected end of file"),
+                ("\u{feff}", "Unexpected \u{feff}"),
+                ("\u{feff}1", "Unexpected \u{feff}1"),
+                ("[1,\u{a0}2]", "Unexpected \u{a0}2"),
+                ("[1\u{a0}]", "Unexpected 1\u{a0}"),
+                ("{\x0b\"a\": 1}", "Expected string"),
+                ("[\x0c1]", "Unexpected \\x0c1"),
+                ("[true\u{2028}]", "Unexpected true\\u2028"),
+                ("{\"a\":1}\u{2028}", "Unexpected \\u2028"),
+                ("{\"a\":1}\u{feff}", "Unexpected \u{feff}"),
+                ("1 2", "Unexpected 2"),
+                ("{} {}", "Unexpected {"),
+                ("{\"a\":1} x", "Unexpected x"),
+                ("{\"a\":1},", "Unexpected ,"),
+                ("{\"a\":1}]", "Unexpected ]"),
+                ("\"a\" \"b\"", "Unexpected \"b\""),
+                ("[1]\0", "Unexpected \\x00"),
+                ("[1,]", "JSON does not support trailing commas"),
+                ("[1] // c", "JSON does not support comments"),
+                ("/* c */ 1", "JSON does not support comments"),
+                ("undefined", "Unexpected undefined"),
+            ] {
+                expect_error_in(which, src, msg);
+            }
+            for (src, want) in [
+                ("null", "null"),
+                ("\"\"", "\"\""),
+                (" \t\r\n[ 1 ,\n2 ]\r\n ", "[1,2]"),
+                (
+                    "\"a\u{a0}\u{2028}\u{feff}b\"",
+                    "\"a\u{a0}\u{2028}\u{feff}b\"",
+                ),
+                (
+                    "{\"a\":{\"b\":[false,{}],\"\":[]},\"a b\":\"c\",\"a\":2}",
+                    "{\"a\":{\"b\":[false,{}],\"\":[]},\"a b\":\"c\",\"a\":2}",
+                ),
+            ] {
+                expect_value_in(which, src, want);
+            }
+        }
+        // The entry points that are not for a json-loader module keep their document rules.
+        for which in [Which::Utf8, Which::Immutable] {
+            expect_value_in(which, "", "{}");
+            expect_value_in(which, "[1,\u{a0}2]", "[1,2]");
+            expect_value_in(which, "{\"a\":1} x", "{\"a\":1}");
+        }
     }
 
     #[test]

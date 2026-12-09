@@ -25,11 +25,12 @@ bool takeTerminationOutsideScript(JSC::VM&, JSC::TopExceptionScope&);
 }
 extern "C" bool Bun__VM__takeTerminationOutsideScript(JSC::JSGlobalObject*);
 
-namespace WebCore {
-class WorkerMessagingProxy;
-class EventLoopTask;
-}
-extern "C" void Bun__VmHandle__post(const BunVmHandleRef*, WebCore::EventLoopTask*);
+// `bun_jsc::web_worker::WorkerKind`, or none.
+enum class WorkerKind : uint8_t {
+    None,
+    Web,
+    Node,
+};
 extern "C" void Bun__VmHandle__refKeepAlive(const BunVmHandleRef*, int delta);
 extern "C" void Bun__VmHandle__wake(const BunVmHandleRef*); // any thread
 // Node's can_call_into_js(): false once the VM's stop was requested (terminate()/exit/teardown). Any thread.
@@ -195,8 +196,7 @@ private:
 DECLARE_ALLOCATOR_WITH_HEAP_IDENTIFIER(JSVMClientData);
 
 // WebCore's JSVMClientDataClient: something holding JSC::Weak<> handles into a VM whose C++ owner
-// can outlive that VM (a JSEventListener on an AbortSignal an in-flight request holds, or on a
-// MessagePort in transit) registers here so ~JSVMClientData can tell it to let go first
+// can outlive that VM registers here so ~JSVMClientData can tell it to let go first
 // (willDestroyVM). As upstream, only worker VMs' clients register — the main VM lives for the
 // process. Unlike upstream (WeakHashSet), Bun links clients intrusively: two pointer stores to
 // register, and the client unlinks itself in its destructor (VM thread, which the Weak<> handles
@@ -216,8 +216,7 @@ public:
 
     virtual ~JSVMClientData();
 
-    // `worker` is the WorkerMessagingProxy this VM is being created for, or null on the main thread.
-    static void create(JSC::VM*, void* bunVM, WorkerMessagingProxy* worker);
+    static void create(JSC::VM*, void* bunVM, WorkerKind);
 
     JSHeapData& heapData() { return *m_heapData; }
     BunBuiltinNames& builtinNames() { return m_builtinNames; }
@@ -286,9 +285,6 @@ public:
 
     // "process", "stdout" and "stderr", atomized by the first jsFunctionIsStandardOutputStream.
     std::array<JSC::Identifier, 3> standardOutputStreamNames;
-
-    // Made by the first structured clone (SerializedScriptValue.cpp).
-    std::unique_ptr<JSC::HeapObserver> structuredCloneWorkspace;
 
     // Linked list of StrongRootBlock cells backing bun_jsc::Strong handles
     // (see StrongRootBlock.h). Raw pointers into the GC heap: they are rooted
@@ -364,14 +360,12 @@ private:
 
     SentinelLinkedList<JSVMClientDataClient, BasicRawSentinelNode<JSVMClientDataClient>> m_clients;
     Vector<VersionSqlite3*> m_sqliteDatabases;
-    bool m_isWorkerVM { false };
-    bool m_isNodeWorkerVM { false };
+    WorkerKind m_workerKind { WorkerKind::None };
 
 public:
     // upstream's `&vm != commonVMOrNull()`
-    bool isWorkerVM() const { return m_isWorkerVM; }
-    // Created by node:worker_threads' Worker (WorkerOptions::Kind::Node), as opposed to the Web Worker constructor.
-    bool isNodeWorkerVM() const { return m_isNodeWorkerVM; }
+    bool isWorkerVM() const { return m_workerKind != WorkerKind::None; }
+    bool isNodeWorkerVM() const { return m_workerKind == WorkerKind::Node; }
     // VM thread. Unlinking is the client's own (`remove()` in its destructor).
     void addClient(JSVMClientDataClient& client) { m_clients.append(&client); }
     // VM thread. The bun:sqlite connections this VM has; each one removes itself in its destructor.

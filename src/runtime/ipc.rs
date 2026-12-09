@@ -231,7 +231,7 @@ mod advanced {
     // HEADER_LENGTH is a 5-byte compile-time constant; narrowing to u32 is provably safe.
     const HEADER_LENGTH_U32: u32 = HEADER_LENGTH as u32;
 
-    /// Returns the longest body the deserializer's `WTF::Vector<uint8_t>` can store without crashing.
+    /// The longest body that is buffered.
     fn max_message_len() -> usize {
         BunString::max_length()
     }
@@ -336,7 +336,7 @@ mod advanced {
                 let message = &data[HEADER_LENGTH..][..message_len as usize];
                 throw_if_removed(global)?;
                 let deserialized = removable_body_behind_value!(ExternalSerializedValues, {
-                    JSValue::deserialize(message, global)
+                    JSValue::deserialize(message, global, SerializeFor::AnotherProcess)
                 })?;
 
                 Ok(DecodeIPCMessageResult {

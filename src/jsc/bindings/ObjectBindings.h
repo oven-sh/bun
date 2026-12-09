@@ -1,5 +1,6 @@
 #pragma once
 #include "root.h"
+#include "headers-handwritten.h"
 #include <JavaScriptCore/IteratorOperations.h>
 #include <utility>
 
@@ -47,6 +48,18 @@ ALWAYS_INLINE bool putDirectOrThrow(JSC::JSGlobalObject* globalObject, JSC::JSOb
     JSC::PropertyDescriptor descriptor(value, attributes);
     return object->methodTable()->defineOwnProperty(object, globalObject, propertyName, descriptor, true);
 }
+
+// worker_threads.markAsUncloneable() and markAsUntransferable().
+void markAsUncloneable(JSC::VM&, JSC::JSObject&);
+void markAsUntransferable(JSC::VM&, JSC::JSObject&);
+
+// Whether a name is worth a place in the cache of identifiers.
+enum class NameIs : uint8_t {
+    Common,
+    Rare,
+};
+
+JSC::Identifier toIdentifier(JSC::VM&, const EncodedSlice&, NameIs);
 
 // Whether `getIteratorResult` runs `get(value)` on a result whose `done` is true. IteratorStepValue never does.
 enum class IteratorDoneValue : uint8_t {

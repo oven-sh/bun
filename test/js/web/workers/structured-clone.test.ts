@@ -486,9 +486,8 @@ for (const structuredCloneFn of [structuredClone, jscSerializeRoundtrip, jscSeri
         // Bun's native borrows call ArrayBuffer::pin(), which makes the buffer
         // non-detachable without setting the C-API lock flag. Transferring a
         // pinned buffer must copy via transferTo()'s copyTo() fallback, not
-        // throw (see bindings.cpp JSC__JSValue__pinArrayBuffer). Locks this in
-        // so a future WebKit sync that re-adds upstream's !isDetachable() gate
-        // in SerializedScriptValue::create fails CI.
+        // throw (see bindings.cpp JSC__JSValue__pinArrayBuffer). WebKit's own
+        // structured clone throws.
         test("A Bun-pinned ArrayBuffer copies on transfer instead of detaching", async () => {
           const ab = new ArrayBuffer(64);
           new Uint8Array(ab).fill(42);
@@ -2239,6 +2238,92 @@ test("a long array arrives with memory for its holes if it had that", () => {
   expect([...received, deserialize(serialize(new Array(2_000_000)))].map(hasMemory)).toEqual([true, true, true]);
 });
 
+test.each([
+  ["a number", [7], 1],
+  ["numbers from the start", [0, 1, 2], 1.5],
+  ["an object", [7], {}],
+  ["elements that are far apart", [5, 50_000, 60_000], "a"],
+])("a sparse array with %s that is read from bytes gets no memory for its holes", (_, indices, value) => {
+  for (const length of [99_000, 2 ** 26, 2 ** 32 - 1]) {
+    const sparse: any[] = Object.assign([], Object.fromEntries(indices.map(it => [it, value])), { length, named: 1 });
+    sparse[indices[0] + 20] = sparse;
+    const [, read] = deserialize(serialize([Object.assign([], { length: 2 ** 22 }), sparse]));
+    expect({ length: read.length, keys: Object.keys(read) }).toEqual({ length, keys: Object.keys(sparse) });
+    expect(indices.map(it => read[it])).toEqual(indices.map(() => value));
+    expect(read[indices[0] + 20]).toBe(read);
+    expect(+/vector length: (\d+)/.exec(jscDescribeArray(read))![1]).toBeLessThan(100);
+  }
+});
+
+test("an array that gets no memory for its holes gets it when it is filled", () => {
+  const vectorLength = (array: any[]) => +/vector length: (\d+)/.exec(jscDescribeArray(array))![1];
+  const holes = (length: number) => Object.assign([], { length });
+  const [, read] = deserialize(serialize([holes(2 ** 22), holes(200_000)]));
+  expect(vectorLength(read)).toBeLessThan(100);
+  expect(vectorLength(read.fill(0))).toBeGreaterThanOrEqual(200_000);
+});
+
+// Only a debug build has the option.
+test.concurrent.skipIf(!isDebug)("no memory for the entries of a Set is an error", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { serialize, deserialize } = require("bun:jsc");
+       const one = serialize(new Set([2]), { binaryType: "nodebuffer" });
+       const [head, entry, tail] = [one.subarray(0, 5), one.subarray(5, 10), one.subarray(10)];
+       const entries = Buffer.alloc(150_000 * entry.length, entry);
+       for (let i = 0; i < entries.length; i += entry.length) entries.writeInt32LE(i, i + 1);
+       try {
+         deserialize(Buffer.concat([head, entries, tail]));
+       } catch (error) {
+         console.log(error.name);
+       }`,
+    ],
+    env: { ...bunEnv, BUN_JSC_maxSingleAllocationSize: "1000000" },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "RangeError\n", stderr: "", exitCode: 0 });
+});
+
+test("the record of an S3 file is not read", () => {
+  const file = Bun.s3.file("k", { accessKeyId: "a", secretAccessKey: "b", bucket: "c" });
+  const { port1, port2 } = new MessageChannel();
+  for (const value of [file, file, file.slice(1, 3), [file, Buffer.alloc(100, "x").toString()]]) {
+    const bytes = serialize(value);
+    port1.postMessage(value);
+    for (const read of [() => deserialize(bytes), () => receiveMessageOnPort(port2), () => structuredClone(value)]) {
+      expect(read).toThrow(new TypeError("Unable to deserialize data."));
+    }
+  }
+  port1.close();
+});
+
+// Only a debug build has `$vm`.
+test.concurrent.skipIf(!isDebug)("the copy of an object with constant properties can be written to", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `"use strict";
+       const make = () => $vm.makePropertiesImmutable({ a: 1, b: 2 }, ["a"]);
+       for (const copy of [structuredClone(make()), structuredClone([make()])[0]]) {
+         copy.a = 5;
+         console.log(JSON.stringify(copy), delete copy.a);
+       }`,
+    ],
+    env: { ...bunEnv, BUN_JSC_useDollarVM: "1" },
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: '{"a":5,"b":2} true\n'.repeat(2),
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 test("the same part of a long string in one message after the other", () => {
   const { port1, port2 } = new MessageChannel();
   const whole = Buffer.alloc(1000, "abc").toString();
@@ -2285,8 +2370,41 @@ test.concurrent.skipIf(!isLinux)("a timeout stops a clone between two buffers", 
   expect(await proc.exited).toBe(0);
 });
 
-test.concurrent("long strings from another thread count towards the next collection", async () => {
-  using dir = tempDir("long-strings-and-collections", {
+test.concurrent.skipIf(!isLinux)("a timeout stops deserialize() in an array, whatever its indices are", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const { serialize, deserialize } = require("bun:jsc");
+       const fs = require("fs");
+       const one = Buffer.from(serialize([new Date(0)]));
+       const element = one.subarray(9, -4);
+       const bytes = Buffer.alloc(one.length + element.length * 10_000_000);
+       bytes.fill(element, one.copy(bytes, 0, 0, 9)).fill(0xff, bytes.length - 4);
+       const peak = () => +/VmHWM:\\s+(\\d+) kB/.exec(fs.readFileSync("/proc/self/status", "utf8"))[1];
+       const before = peak();
+       try {
+         require("vm").runInNewContext("run()", { run: () => deserialize(bytes) }, { timeout: 5 });
+       } catch (error) {
+         console.log(error.code);
+       }
+       // All of it takes 600 MB.
+       console.log(peak() - before < 400 * 1024);`,
+    ],
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  expect(await proc.stdout.text()).toBe("ERR_SCRIPT_EXECUTION_TIMEOUT\ntrue\n");
+  expect(await proc.exited).toBe(0);
+});
+
+test.concurrent.each([
+  ["long strings", `bytes.toString("latin1")`],
+  ["short strings", `Array.from({ length: 4000 }, (_, i) => bytes.latin1Slice(0, 240) + i)`],
+  ["keys", `await crypto.subtle.importKey("raw", bytes, "HKDF", false, ["deriveBits"])`],
+  ["shared memories", `new WebAssembly.Memory({ initial: 64, maximum: 64, shared: true })`],
+])("%s from another thread count towards the next collection", async (_, message) => {
+  using dir = tempDir("messages-and-collections", {
     "index.js": `
       const { Worker, MessageChannel, isMainThread, receiveMessageOnPort, workerData } = require("worker_threads");
       if (isMainThread) {
@@ -2299,7 +2417,10 @@ test.concurrent("long strings from another thread count towards the next collect
         console.log(garbage.some(it => !it.deref()));
         process.exit();
       } else {
-        for (let i = 0; i < 40; i++) workerData.postMessage(Buffer.alloc(4_000_000, "x").toString("latin1"));
+        (async () => {
+          const bytes = Buffer.alloc(4_000_000, "x");
+          for (let i = 0; i < 40; i++) workerData.postMessage(${message});
+        })();
       }`,
   });
   await using proc = Bun.spawn({ cmd: [bunExe(), "index.js"], env: bunEnv, cwd: String(dir), stderr: "inherit" });

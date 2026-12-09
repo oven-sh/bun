@@ -333,6 +333,21 @@ describe("ipc mode advanced", () => {
     expect(exitCode).toBe(0);
   });
 
+  it.concurrent.skipIf(isWindows)("rejects what send() does not write", async () => {
+    const { stdout, stderr } = await runReceiver(
+      "advanced",
+      `
+      const body = require("bun:jsc").serialize(new Blob(["a"]), { binaryType: "nodebuffer" });
+      const head = Buffer.alloc(5, 2);
+      head.writeUInt32LE(body.length, 1);
+      write(Buffer.concat([head, body]));
+      `,
+      1,
+    );
+    expect(stdout.filter(line => line.startsWith("MESSAGE"))).toEqual([]);
+    expect(stderr).toContain("Unable to deserialize data.");
+  });
+
   it.skipIf(isWindows)("rejects a Buffer envelope whose buffer list holds a non-Uint8Array view", async () => {
     // Frame type 4 carries a [message, buffers] envelope and the receiver puts
     // Buffer.prototype on every entry of `buffers`. Only Uint8Arrays may be

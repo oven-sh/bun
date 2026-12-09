@@ -143,5 +143,33 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
       expect(report.intact).toBe(200);
       expect(report.blocksOnLoan).toBeLessThan(10);
     });
+
+    test("the finalizer of an external string does not run in the middle of a call", async () => {
+      const result = await run("names.js", [], { ...env, ADDON: addon });
+      expect(result).toEqual({ stdout: expect.any(String), stderr: "", exitCode: 0, signalCode: null });
+      const report = JSON.parse(result.stdout.split("\n")[0]);
+      expect(report.interrupted).toBe(0);
+      expect(report.blocksOnLoan).toBeLessThan(10);
+    });
+
+    // AddressSanitizer sees the allocations of the engine if Malloc is set.
+    test.skipIf(!isASAN)("the environment is there for the last finalizer of an external string", async () => {
+      const result = await run("last-name.js", [], { ...env, ADDON: addon, Malloc: "1" });
+      expect(result).toEqual({
+        stdout: expect.stringMatching(/^exit 0 0$/m),
+        stderr: "",
+        exitCode: 0,
+        signalCode: null,
+      });
+    });
+
+    test("a message does not keep an external buffer", async () => {
+      const result = await run("transfers.js", [], { ...env, ADDON: addon });
+      expect(result).toEqual({ stdout: expect.any(String), stderr: "", exitCode: 0, signalCode: null });
+      const report = JSON.parse(result.stdout.replace(/^released by .*\n/gm, ""));
+      expect(report).toMatchObject({ left: [0, 0], intact: [true, true] });
+      // The two of the worker went back when it ended.
+      expect(report.blocksOnLoan).toBeLessThanOrEqual(2);
+    });
   });
 });

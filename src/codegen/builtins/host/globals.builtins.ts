@@ -183,8 +183,8 @@ const listenerRegistration = (eventTarget: b.TableType) =>
       listener: [
         b.retained,
         // dispatchEvent hands the listener the event that it was handed. What native code dispatches on a signal, and `open` and `close` elsewhere, is an Event. The events of the classes below Event are made by
-        // MessagePort.cpp, BroadcastChannel.cpp, WebSocket.cpp, Worker.cpp, WorkerMessagingProxy.cpp and src/runtime/webview/ChromeBackend.cpp alone. Worker says so in its rows (eventsOfWorker). WHOEVER GIVES MessageChannel,
-        // BroadcastChannel, WebSocket, Bun.WebView OR THE BINDINGS createNodeWorkerConstructor, createNodeWorkerThreadsBinding, createWebSocketBindingForWs ROWS SAYS THERE WHICH EVENTS THEY MAKE.
+        // envelope.rs, Worker.rs, worker_mailbox.rs, websocket/events.rs and src/runtime/webview/ChromeBackend.cpp alone. Worker says so in its rows (eventsOfWorker). WHOEVER GIVES MessageChannel,
+        // BroadcastChannel, WebSocket, Bun.WebView OR THE BINDINGS OF Worker.bind.ts AND WebSocket.bind.ts ROWS SAYS THERE WHICH EVENTS THEY MAKE.
         b.called({
           afterwards: "TouchesOnlyWhatRowNames",
           times: "PerEvent",
@@ -241,7 +241,7 @@ const eventHandlerAttribute = (eventTarget: b.TableType) =>
     },
   }) satisfies b.GetterField;
 
-// JSEventListener.cpp, eventHandlerAttribute(): it answers the object that was stored last, and null after anything else.
+// EventTarget.rs, event_handler(): it answers the object that was stored last, and null after anything else.
 const eventHandlerAttributeKeptIn = (cell: string, eventTarget: b.TableType) => {
   const attribute = eventHandlerAttribute(eventTarget);
   const { uses } = attribute.setter;
@@ -332,7 +332,7 @@ const timelineEntries = newArrayOf(timelineEntry);
 // `timing` and toJSON() hand out one object, which the first of them makes.
 const madeAtFirstRequest = b.createdIn(b.instance("PerformanceTiming").fresh, b.nativeCell(performanceTimingCell));
 
-// JSPerformanceTimingPrototypeTableValues in webcore/JSPerformanceTiming.cpp.
+// As in src/jsc/webcore/Performance.bind.ts.
 const momentsOfPageLoad = [
   "navigationStart",
   "unloadEventStart",
@@ -1943,11 +1943,11 @@ export default b.declarations(
   // Whatever it is called on, the target is the global object.
   b.fn("dispatchEvent", { ...eventDispatch(globalObject), this: b.any, implementation: b.generic }),
 
-  b.namespace("performance", { now: clockReading("AOT__performanceNow") }),
+  b.namespace("performance", { now: clockReading("Bun__Bindgen__PerformanceMemberFunction__now") }),
   b.inherits("performance", "Performance.prototype"),
   b.class("Performance", {
     extends: "EventTarget",
-    instanceCppClass: b.cppClass("JSPerformance"),
+    instanceCppClass: b.cppClass("Bun::Bindgen::Generated::JSPerformance", "GeneratedPerformance.h"),
     proto: {
       timeOrigin: {
         this: timeline,
@@ -2033,7 +2033,7 @@ export default b.declarations(
     },
   }),
   b.class("PerformanceTiming", {
-    instanceCppClass: b.cppClass("JSPerformanceTiming"),
+    instanceCppClass: b.cppClass("Bun::Bindgen::Generated::JSPerformanceTiming", "GeneratedPerformance.h"),
     proto: {
       ...Object.fromEntries(
         momentsOfPageLoad.map(name => [

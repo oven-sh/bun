@@ -335,7 +335,7 @@ BunString toStringView(StringView view)
 }
 
 // An isolated copy still gets handed to (possibly several) receiving threads —
-// BroadcastChannel fans a single SerializedScriptValue out to N contexts, each
+// BroadcastChannel fans a single message out to N contexts, each
 // of which deserializes the same stored string — so the copy needs the same
 // pre-hash + never-atomize treatment as a directly-shared original. Otherwise
 // a receiver atomizes it into its own thread's table, or writes the flags word, which StringImpl::setMutableFlags() stores atomically only above one reference. Static strings are immortal, pre-hashed and safe to share as-is.
@@ -347,6 +347,20 @@ static Ref<WTF::StringImpl> threadShareableCopy(const WTF::StringImpl& impl)
         copy->setNeverAtomize();
     }
     return copy;
+}
+
+template<typename CharacterType>
+static RefPtr<WTF::StringImpl> tryCopyCharacters(std::span<const uint8_t> bytes)
+{
+    std::span<CharacterType> characters;
+    auto impl = WTF::StringImpl::tryCreateUninitialized(bytes.size() / sizeof(CharacterType), characters);
+    memcpySpan(asWritableBytes(characters), bytes.first(characters.size_bytes()));
+    return impl;
+}
+
+RefPtr<WTF::StringImpl> tryCopyCharacters(std::span<const uint8_t> bytes, bool is8Bit)
+{
+    return is8Bit ? tryCopyCharacters<Latin1Character>(bytes) : tryCopyCharacters<char16_t>(bytes);
 }
 
 static std::atomic<bool> hasThreadBoundExternalStrings;
@@ -714,6 +728,31 @@ extern "C" bool URL__hasOpaquePath(const WTF::URL* url)
     return url->hasOpaquePath();
 }
 
+extern "C" bool URL__hasFragmentIdentifier(const WTF::URL* url)
+{
+    return url->hasFragmentIdentifier();
+}
+
+extern "C" EncodedSlice URL__queryWithLeadingQuestionMark(const WTF::URL* url)
+{
+    return Zig::toEncodedSlice(url->queryWithLeadingQuestionMark());
+}
+
+extern "C" BunString URL__protocolHostAndPort(const WTF::URL* url)
+{
+    return Bun::toStringRef(url->protocolHostAndPort()).leak();
+}
+
+extern "C" void URL__setProtocol(WTF::URL* url, const EncodedSlice* value)
+{
+    url->setProtocol(Zig::toStringView(*value));
+}
+
+extern "C" void URL__removeCredentials(WTF::URL* url)
+{
+    url->removeCredentials();
+}
+
 extern "C" void URL__setUsername(WTF::URL* url, const EncodedSlice* value)
 {
     url->setUser(Zig::toStringView(*value));
@@ -931,6 +970,18 @@ extern "C" [[ZIG_EXPORT(nothrow)]] bool WTFStringImpl__isThreadShareable(
 extern "C" [[ZIG_EXPORT(nothrow)]] void Bun__WTFStringImpl__ensureHash(WTF::StringImpl* str)
 {
     str->hash();
+}
+
+extern "C" uint32_t WTFStringImpl__hash(const WTF::StringImpl& string) { return string.hash(); }
+
+extern "C" bool WTFStringImpl__belongsToItsThread(const WTF::StringImpl& string) { return Bun::belongsToItsThread(string); }
+
+extern "C" WTF::StringImpl* WTFStringImpl__tryShare(WTF::StringImpl& string)
+{
+    if (!Bun::belongsToItsThread(string))
+        return &Bun::makeThreadShareable(string).leakRef();
+    RefPtr copy = Bun::tryCopyCharacters(string.is8Bit() ? asBytes(string.span8()) : asBytes(string.span16()), string.is8Bit());
+    return copy ? &Bun::makeThreadShareable(*copy).leakRef() : nullptr;
 }
 
 extern "C" JSC::EncodedJSValue JSC__JSValue__upsertBunStringArray(

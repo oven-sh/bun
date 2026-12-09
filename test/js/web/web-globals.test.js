@@ -6,6 +6,7 @@ import { once } from "node:events";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { text } from "node:stream/consumers";
+import { runInNewContext } from "node:vm";
 import storesThatEndInADefinition from "../bun/jsc/stores-that-end-in-a-definition-fixture.js";
 
 test("exists", () => {
@@ -788,4 +789,89 @@ test("dispatchEvent skips a listener that is a WebAssembly GC object", () => {
   target.addEventListener("a", () => calls++);
   target.dispatchEvent(new Event("a"));
   expect(calls).toBe(1);
+});
+
+test("event.target is the object that dispatched the event, also after a collection", () => {
+  class Target extends EventTarget {}
+  const events = Array.from({ length: 50 }, (_, tag) => {
+    const event = new Event("a");
+    Object.assign(new Target(), { tag }).dispatchEvent(event);
+    return event;
+  });
+  Bun.gc(true);
+  expect(events.map(it => [it.target.tag, it.target instanceof Target])).toEqual(events.map((_, tag) => [tag, true]));
+});
+
+test.each([
+  [
+    "dispatchEvent()",
+    () => new EventTarget(),
+    (it, listener) => it.addEventListener("a", listener),
+    `it.dispatchEvent(new Event("a"))`,
+  ],
+  [
+    "abort()",
+    () => new AbortController(),
+    (it, listener) => it.signal.addEventListener("abort", listener),
+    `it.abort()`,
+  ],
+])("a timeout of node:vm in a listener ends the script that called %s", (_, create, listen, fire) => {
+  const it = create();
+  const log = [];
+  listen(it, () => {
+    log.push("first");
+    for (;;);
+  });
+  listen(it, () => log.push("second"));
+  expect(() => runInNewContext(`${fire}; log.push("after");`, { it, log, Event }, { timeout: 200 })).toThrow(
+    expect.objectContaining({ code: "ERR_SCRIPT_EXECUTION_TIMEOUT" }),
+  );
+  expect(log).toEqual(["first"]);
+});
+
+test.concurrent("a handleEvent that is not callable is reported, not an error that has been caught", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `process.on("uncaughtException", error => console.log(error.name, error.message));
+       try {
+         throw new Error("caught");
+       } catch {}
+       const target = new EventTarget();
+       target.addEventListener("a", { handleEvent: 1 });
+       target.dispatchEvent(new Event("a"));`,
+    ],
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  expect(await proc.stdout.text()).toBe("TypeError 'handleEvent' property of event listener should be callable\n");
+  expect(await proc.exited).toBe(0);
+});
+
+test.concurrent("a timeout of node:vm in the handler of what a listener throws ends the script", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `process.on("uncaughtException", () => {
+         console.log("handler");
+         for (;;);
+       });
+       const target = new EventTarget();
+       target.addEventListener("a", () => {
+         throw new Error("thrown");
+       });
+       const fire = () => target.dispatchEvent(new Event("a"));
+       try {
+         require("node:vm").runInNewContext("fire(); log('after')", { fire, log: console.log }, { timeout: 200 });
+       } catch (error) {
+         console.log(error.code);
+       }`,
+    ],
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  expect(await proc.stdout.text()).toBe("handler\nERR_SCRIPT_EXECUTION_TIMEOUT\n");
+  expect(await proc.exited).toBe(0);
 });

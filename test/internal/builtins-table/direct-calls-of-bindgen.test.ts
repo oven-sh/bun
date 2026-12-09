@@ -235,3 +235,26 @@ test("a function whose body is C++ is entered at that function", () => {
     "cppInlineBody goes with a cppSymbol",
   );
 });
+
+test("a call with fewer arguments than are required has an overload of its own", () => {
+  const member = declare(b.fn({ args: { first: b.any, second: b.any, third: b.any }, requiredArguments: 2 }));
+  expect<unknown>(summarize(member).map(it => it.accepted)).toEqual([
+    [anything, { type: "Primitive", primitive: "NotPassed" }],
+    [anything, anything, anything],
+  ]);
+  expect(member.dispatches).toMatchObject([
+    { root: { argument: 1, branches: [{ then: { signature: 0 } }, { then: { signature: 1 } }] } },
+  ]);
+  expect(member.signatures[0].result).toEqual(member.signatures[1].result);
+});
+
+test("a function that looks for a termination can throw", () => {
+  const throws = (options: Parameters<typeof b.fn>[0]) => declare(b.fn(options)).signatures.map(it => it.throws);
+  expect(throws({ args: { value: b.any } })).toEqual([false]);
+  expect(throws({ args: { value: b.any }, checksTermination: true })).toEqual([true]);
+  expect(throws({ args: { value: b.any }, webIDL: true })).toEqual([true]);
+  const cppInlineBody = { name: "body", header: '"Body.h"' };
+  expect(() => b.fn({ cppSymbol: "symbol", cppInlineBody, checksTermination: true })).toThrow(
+    "checksTermination: a cppInlineBody looks by itself",
+  );
+});

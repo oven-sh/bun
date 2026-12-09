@@ -413,18 +413,22 @@ impl Shared {
             recordable: js_RecordableHistogram::from_js(&wrapper).is_some(),
         }
     }
+}
 
-    pub(crate) fn to_js(&self, global: &JSGlobalObject) -> JSValue {
+impl bun_jsc::webcore_types::serializable::Shared for Shared {
+    fn to_js<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
         let histogram = Histogram {
             counts: RefCell::new(Counts::Shared(Arc::clone(&self.state))),
             size: Arc::clone(&self.size),
             interval: None,
         };
         if self.recordable {
-            js_RecordableHistogram::create_wrapper(global, histogram).to_js()
+            js_RecordableHistogram::create(heap, histogram)
+                .as_value()
+                .as_value()
         } else {
             // The clone of an `ELDHistogram` is of neither subclass.
-            histogram.into_js_wrapper(global).to_js()
+            histogram.into_js(heap).as_value().as_value()
         }
     }
 }

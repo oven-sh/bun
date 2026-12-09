@@ -438,7 +438,7 @@ declare var TextEncoder: {
 
 // Host classes under their public names: the built-ins table binds a native class to the path of its type.
 
-// src/jsc/bindings/webcore/JSEventTarget.cpp
+// src/jsc/webcore/EventTarget.rs
 interface EventTarget {
   addEventListener<E>(
     type: string,
@@ -457,7 +457,7 @@ declare var EventTarget: {
   prototype: EventTarget;
 };
 
-// src/jsc/bindings/webcore/JSAbortSignal.cpp
+// src/jsc/webcore/AbortSignal.rs
 interface AbortSignal extends EventTarget {
   readonly aborted: boolean;
   readonly reason: unknown;
@@ -473,7 +473,7 @@ declare var AbortSignal: {
   any(signals: Iterable<AbortSignal>): AbortSignal;
 };
 
-// src/jsc/bindings/webcore/JSAbortController.cpp
+// src/jsc/webcore/AbortController.rs
 interface AbortController {
   readonly signal: AbortSignal;
   abort(reason?: unknown): void;
@@ -612,7 +612,7 @@ declare var ReadableStreamDefaultReader: {
   new <R = any>(stream: ReadableStream<R>): ReadableStreamDefaultReader<R>;
 };
 
-// src/jsc/bindings/webcore/JSMessagePort.cpp
+// src/jsc/webcore/MessagePort.rs
 interface MessagePort extends EventTarget {
   postMessage(message: unknown, transfer?: Iterable<object> | { transfer?: Iterable<object> }): void;
   start(): void;
@@ -632,7 +632,7 @@ declare var MessagePort: {
   new (): MessagePort;
 };
 
-// src/jsc/bindings/webcore/JSMessageChannel.cpp
+// src/jsc/webcore/MessageChannel.rs
 interface MessageChannel {
   readonly port1: MessagePort;
   readonly port2: MessagePort;
@@ -642,7 +642,7 @@ declare var MessageChannel: {
   new (): MessageChannel;
 };
 
-// src/jsc/bindings/webcore/JSWebSocket.cpp
+// src/runtime/webcore/WebSocket.rs
 interface WebSocket extends EventTarget {
   readonly url: string;
   readonly readyState: number;
@@ -2602,7 +2602,7 @@ declare module "node:string_decoder" {
 }
 // #endregion node:http
 
-// src/jsc/bindings/webcore/JSPerformance*.cpp.
+// src/jsc/webcore/Performance*.rs
 interface PerformanceEntry {
   readonly name: string;
   readonly entryType: string;
@@ -2706,7 +2706,7 @@ declare namespace $Bindgen {
   }
 }
 
-// src/jsc/bindings/webcore/JSWorker.cpp
+// src/jsc/webcore/Worker.rs
 interface Worker extends EventTarget {
   readonly threadId: number;
   postMessage(message: unknown, transfer?: Iterable<object> | { transfer?: Iterable<object> }): void;

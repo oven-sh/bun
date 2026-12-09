@@ -1,0 +1,387 @@
+//! `structuredClone()`, `postMessage()`, `serialize()` of `bun:jsc` and `node:v8`, and advanced IPC.
+
+use core::cell::Cell;
+
+use bun_alloc::AllocError;
+use bun_core::RacyBytes;
+
+use bun_removable_features::{removable_body, removable_body_behind_value};
+
+use super::transfer_list;
+use crate::bindgen::{self, BufferSource, Error, IntoError, JsHeap, JsLocal, JsScope};
+use crate::generated_bindgen::structured_clone::CloneContext as Context;
+use crate::js_array_buffer::SharedBytesAs;
+use crate::virtual_machine::VirtualMachine;
+use crate::webcore::MessagePortRef;
+use crate::{
+    DOMExceptionCode, JSArray, JSArrayBuffer, JSArrayBufferView, JSObject, JsError, MarkedList,
+    SerializeFor, Stopped,
+};
+
+#[path = "structured_clone/copier.rs"]
+mod copier;
+#[path = "structured_clone/crypto_key.rs"]
+mod crypto_key;
+#[path = "structured_clone/deserializer.rs"]
+mod deserializer;
+#[path = "structured_clone/format.rs"]
+mod format;
+#[path = "structured_clone/message.rs"]
+mod message;
+#[path = "structured_clone/names.rs"]
+mod names;
+#[path = "structured_clone/serializer.rs"]
+mod serializer;
+#[path = "structured_clone/table.rs"]
+mod table;
+#[path = "structured_clone/value.rs"]
+mod value;
+
+use message::Attachments;
+pub(crate) use message::{Message, TransferList, each_in};
+use serializer::{Dialect, Request};
+
+/// As wide as a value, so that a `Result` of either fits two registers.
+#[repr(u64)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// Not yet: what is left to do is in the frames, to which the caller adds its own.
+    Suspended,
+    /// Not yet: there was a terminator in the place of a string.
+    NoString,
+    /// Not yet: there was `ABSENT` in the place of a value.
+    Absent,
+    Thrown,
+    TerminationTaken,
+    OutOfMemory,
+    StackOverflow,
+    Invalid,
+    Unspecified,
+    DataClone,
+    Untransferable,
+    BufferListedTwice,
+    BufferOfWasmMemory,
+    BufferDetachedMeanwhile,
+    PortListedTwice,
+    PortNotListed,
+    PortIsGone,
+    PortIsSource,
+    InvalidTransferable,
+}
+
+impl From<JsError> for Failure {
+    #[cold]
+    fn from(error: JsError) -> Self {
+        match error {
+            JsError::Thrown => Self::Thrown,
+            JsError::OutOfMemory => Self::OutOfMemory,
+            JsError::Terminated => Self::TerminationTaken,
+        }
+    }
+}
+
+impl From<AllocError> for Failure {
+    #[cold]
+    fn from(_: AllocError) -> Self {
+        Self::OutOfMemory
+    }
+}
+
+impl<'a> IntoError<'a> for Failure {
+    #[cold]
+    fn into_error(self, heap: &JsHeap<'a>) -> Error<'a> {
+        let message = match self {
+            Self::Thrown => return JsError::Thrown.into(),
+            Self::TerminationTaken => return JsError::Terminated.into(),
+            Self::OutOfMemory => return JsError::OutOfMemory.into(),
+            Self::StackOverflow => return heap.stack_overflow(),
+            Self::Invalid | Self::Suspended | Self::NoString | Self::Absent => {
+                return heap.type_error(format_args!("Unable to deserialize data."));
+            }
+            Self::Unspecified => return heap.type_error(format_args!("Type error")),
+            Self::BufferOfWasmMemory => {
+                return heap.type_error(format_args!("Cannot transfer a WebAssembly.Memory"));
+            }
+            Self::DataClone => "",
+            Self::Untransferable => "Cannot transfer object marked as untransferable",
+            Self::BufferListedTwice => "Transfer list contains duplicate ArrayBuffer",
+            Self::BufferDetachedMeanwhile => {
+                "ArrayBuffer in transfer list was detached during serialization"
+            }
+            Self::PortListedTwice => "Transfer list contains duplicate MessagePort",
+            Self::PortNotListed => {
+                "Object that needs transfer was found in message but not listed in transferList"
+            }
+            Self::PortIsGone => "MessagePort in transfer list is already detached",
+            Self::PortIsSource => "Transfer list contains source port",
+            Self::InvalidTransferable => "Found invalid value in transferList.",
+        };
+        heap.dom_exception(DOMExceptionCode::DataCloneError, format_args!("{message}"))
+    }
+}
+
+impl Failure {
+    /// As [`JsScope::catch`].
+    #[cold]
+    pub(crate) fn catch(self, cx: &mut JsScope<'_>) -> core::result::Result<(), Stopped> {
+        match self {
+            Self::Thrown => cx.catch(JsError::Thrown),
+            Self::TerminationTaken => Err(Stopped),
+            _ => cx.take_termination(),
+        }
+    }
+}
+
+pub(crate) type Result<T> = core::result::Result<T, Failure>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Purpose {
+    pub(crate) context: Context,
+    pub(crate) is_for_storage: bool,
+    pub(crate) crosses_processes: bool,
+}
+
+impl Purpose {
+    pub(crate) const COPY: Self = Self {
+        context: Context::Default,
+        is_for_storage: false,
+        crosses_processes: false,
+    };
+    pub(crate) const POST_MESSAGE: Self = Self {
+        context: Context::WorkerPostMessage,
+        ..Self::COPY
+    };
+    const STORAGE: Self = Self {
+        is_for_storage: true,
+        ..Self::COPY
+    };
+    const ANOTHER_PROCESS: Self = Self {
+        crosses_processes: true,
+        ..Self::COPY
+    };
+
+    fn has_blobs(self) -> bool {
+        !self.crosses_processes
+    }
+
+    fn leaves_memory(self) -> bool {
+        self.is_for_storage || self.crosses_processes
+    }
+}
+
+impl From<SerializeFor> for Purpose {
+    fn from(destination: SerializeFor) -> Self {
+        match destination {
+            SerializeFor::Storage => Self::STORAGE,
+            SerializeFor::AnotherProcess => Self::ANOTHER_PROCESS,
+        }
+    }
+}
+
+/// How deep the graph is followed on the native stack at a time.
+const MAX_NESTED_CALLS: u32 = 16;
+
+/// In bytes. A message shares such a string with the sender, where it can no longer become an atom.
+const LONG_STRING: usize = 256;
+/// How many cheap steps there are between two looks at whether to stop.
+const STEPS_PER_POLL: u32 = 1 << 16;
+
+#[inline]
+fn poll(heap: &JsHeap<'_>, step: u32) -> Result<()> {
+    if step % STEPS_PER_POLL == STEPS_PER_POLL - 1 {
+        heap.check_termination()?;
+    }
+    Ok(())
+}
+
+/// Of each list in [`Scratch`].
+const MAX_KEPT_ITEMS: usize = 1 << 12;
+
+/// What a VM keeps from one call to the next.
+#[derive(Default)]
+pub(crate) struct Scratch {
+    serializer: Kept<serializer::Scratch>,
+    deserializer: Kept<deserializer::Scratch>,
+    copier: Kept<copier::Scratch>,
+}
+
+impl Scratch {
+    #[inline]
+    fn get() -> &'static Self {
+        &VirtualMachine::get().structured_clone_scratch
+    }
+}
+
+/// Empty while a call has it.
+#[derive(Default)]
+struct Kept<T>(Cell<Option<Box<T>>>);
+
+impl<T: Default> Kept<T> {
+    #[inline]
+    fn take(&self) -> Result<Box<T>> {
+        self.0.take().map_or_else(Self::create, Ok)
+    }
+
+    #[cold]
+    fn create() -> Result<Box<T>> {
+        Box::try_new(T::default()).map_err(|_| Failure::OutOfMemory)
+    }
+
+    #[inline]
+    fn put(&self, it: Box<T>) {
+        self.0.set(Some(it));
+    }
+
+    #[inline]
+    fn if_there<R>(&self, f: impl FnOnce(&mut T) -> Option<R>) -> Option<R> {
+        let mut it = self.0.take()?;
+        let result = f(&mut it);
+        self.put(it);
+        result
+    }
+}
+
+pub(crate) fn to_bytes<'a>(
+    cx: &mut JsScope<'a>,
+    value: JsLocal<'a>,
+    purpose: Purpose,
+) -> Result<Vec<u8>> {
+    assert!(purpose.context == Context::Default && purpose.leaves_memory());
+    let request = Request {
+        purpose,
+        dialect: Dialect::Wire,
+        has_version: true,
+        transferred: None,
+        attachments: &mut Attachments::new(),
+    };
+    let mut bytes = Vec::new();
+    serializer::serialize(cx, value, request, &mut |writer| bytes = writer.take())?;
+    cx.heap.check_termination()?;
+    Ok(bytes)
+}
+
+/// `purpose` is what they have been written for.
+pub(crate) fn from_bytes<'a>(
+    heap: &JsHeap<'a>,
+    bytes: RacyBytes<'_>,
+    purpose: Purpose,
+) -> Result<JsLocal<'a>> {
+    removable_body_behind_value!(StructuredClone, {
+        heap.check_termination()?;
+        if bytes.is_empty() {
+            return Ok(JsLocal::NULL);
+        }
+        deserializer::read_bytes(heap, bytes, purpose)
+    })
+}
+
+/// A port in the transfer list stays what it is.
+fn clone_through_message<'a>(
+    cx: &mut JsScope<'a>,
+    value: JsLocal<'a>,
+    purpose: Purpose,
+    transfer_list: TransferList<'_, 'a>,
+) -> Result<JsLocal<'a>> {
+    let mut message = Message::empty();
+    message.write(cx, value, purpose, transfer_list)?;
+    let is_port = |it: JsLocal<'a, JSObject>| it.as_wrapper::<MessagePortRef>().is_some();
+    let ports = each_in(transfer_list).enumerate();
+    let ports: Vec<_> = ports
+        .filter_map(|it| is_port(it.1).then_some(it.0))
+        .collect();
+    let port_at = |index: usize| Some(transfer_list?.get(*ports.get(index)?)?.as_value());
+    message.consume(&cx.heap, Some(&port_at))
+}
+
+#[inline]
+fn clone<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<JsLocal<'a>> {
+    match copier::try_copy(&cx.heap, value)? {
+        Some(copy) => Ok(copy),
+        None => clone_through_message(cx, value, Purpose::POST_MESSAGE, None),
+    }
+}
+
+// ── bindings ──
+
+pub(crate) fn structured_clone<'a>(
+    cx: &mut JsScope<'a>,
+    value: Option<JsLocal<'a>>,
+    options: JsLocal<'a>,
+) -> bindgen::Result<'a, JsLocal<'a>> {
+    let Some(value) = value else {
+        return Err((cx.heap).type_error(format_args!("structuredClone requires 1 argument")));
+    };
+    let copy = if options.is_undefined_or_null() {
+        clone(cx, value)
+    } else {
+        MarkedList::scope(|list| {
+            transfer_list::read_options(cx, options, list)?;
+            bindgen::Result::Ok(match transfer_list::unless_empty(list) {
+                None => clone(cx, value),
+                list => clone_through_message(cx, value, Purpose::POST_MESSAGE, list),
+            })
+        })?
+    };
+    copy.map_err(|failure| failure.into_error(&cx.heap))
+}
+
+pub(crate) fn structured_clone_advanced<'a>(
+    cx: &mut JsScope<'a>,
+    value: JsLocal<'a>,
+    transferred: JsLocal<'a, JSArray>,
+    crosses_processes: bool,
+    is_for_storage: bool,
+    context: Context,
+) -> bindgen::Result<'a, JsLocal<'a>> {
+    let purpose = Purpose {
+        context,
+        is_for_storage,
+        crosses_processes,
+    };
+    MarkedList::scope(|list| {
+        transfer_list::read_sequence(cx, transferred.as_value(), list)?;
+        clone_through_message(cx, value, purpose, transfer_list::unless_empty(list))
+            .map_err(|failure| failure.into_error(&cx.heap))
+    })
+}
+
+pub(crate) fn serialize<'a>(
+    cx: &mut JsScope<'a>,
+    value: JsLocal<'a>,
+    options: JsLocal<'a>,
+) -> bindgen::Result<'a, JsLocal<'a>> {
+    let mut kind = SharedBytesAs::SharedArrayBuffer;
+    if let Some(options) = options.downcast::<JSObject>()
+        && let Some(binary_type) = options.get_named_if_exists(cx, "binaryType")?
+    {
+        let Some(binary_type) = binary_type.as_string() else {
+            return Err((cx.heap).type_error(format_args!("binaryType must be a string")));
+        };
+        binary_type.resolve(&cx.heap)?;
+        if binary_type.eq_ascii(&cx.heap, b"nodebuffer") {
+            kind = SharedBytesAs::Buffer;
+        }
+    }
+    let bytes = to_bytes(cx, value, Purpose::STORAGE);
+    let bytes = bytes.map_err(|failure| failure.into_error(&cx.heap))?;
+    Ok(cx.heap.share_bytes(bytes, kind)?)
+}
+
+pub(crate) fn deserialize<'a>(
+    heap: &JsHeap<'a>,
+    bytes: JsLocal<'a>,
+) -> bindgen::Result<'a, JsLocal<'a>> {
+    let buffer = (bytes.downcast::<JSArrayBuffer>()).map(|it| (it.upcast(), it.is_detached()));
+    let view =
+        || Some(bytes.downcast::<JSArrayBufferView>()?).map(|it| (it.upcast(), it.is_detached()));
+    let Some::<(JsLocal<'a, BufferSource>, _)>((source, is_detached)) = buffer.or_else(view) else {
+        return Err(heap.type_error(format_args!("First argument must be an ArrayBuffer")));
+    };
+    if is_detached {
+        return Err(heap.type_error(format_args!("Cannot deserialize a detached ArrayBuffer")));
+    }
+    removable_body!(StructuredClone, Abort, {
+        source.with_racy_bytes(heap, |bytes| from_bytes(heap, bytes, Purpose::STORAGE))
+    })
+    .map_err(|failure| failure.into_error(heap))
+}

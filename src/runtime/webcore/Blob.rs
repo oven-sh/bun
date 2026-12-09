@@ -10,7 +10,6 @@ use core::ffi::c_void;
 use core::ptr::NonNull;
 
 use bun_jsc::JsCell;
-use bun_jsc::bindgen::clone::Input;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper};
 
 use crate::webcore::jsc::{
@@ -525,14 +524,11 @@ impl BlobExt for Blob {
         writer.write_all(ct)?;
         writer.write_int_le::<u8>(self.content_type_was_set.get() as u8)?;
 
-        let store_tag: store::SerializeTag = if let Some(store) = self.store.get() {
-            if matches!(store.data, store::Data::File(_)) {
-                store::SerializeTag::File
-            } else {
-                store::SerializeTag::Bytes
-            }
-        } else {
-            store::SerializeTag::Empty
+        let store_tag = match self.store.get().as_ref().map(|store| &store.data) {
+            Some(store::Data::File(_)) => store::SerializeTag::File,
+            Some(store::Data::Bytes(_)) => store::SerializeTag::Bytes,
+            Some(store::Data::S3(_)) => store::SerializeTag::S3,
+            None => store::SerializeTag::Empty,
         };
 
         writer.write_int_le::<u8>(store_tag as u8)?;
@@ -546,13 +542,13 @@ impl BlobExt for Blob {
                 let stored_name = &bytes.stored_name[..];
                 writer.write_int_le::<u32>(stored_name.len() as u32)?;
                 writer.write_all(stored_name)?;
-            } else {
+            } else if let store::Data::File(file) = &store.data {
                 // Version 4: a file-backed slice's window end. Written before
                 // resolve_size() so an unresolved blob stays MAX_SIZE (unknown)
                 // on the wire and the receiver stats it locally, like v3.
                 writer.write_int_le::<u64>(self.size.get())?;
                 self.resolve_size();
-                store.serialize(writer)?;
+                file.serialize(writer)?;
             }
         }
 
@@ -2709,21 +2705,23 @@ fn write_float<W: bun_io::Write>(value: f64, writer: &mut W) -> crate::Result<()
     Ok(writer.write_all(&value.to_ne_bytes())?)
 }
 
-fn read_number<T: bun_core::AnyBitPattern>(reader: &mut Input<'_>) -> crate::Result<T> {
+fn read_number<T: bun_core::AnyBitPattern>(
+    reader: &mut bun_core::RacyBytes<'_>,
+) -> crate::Result<T> {
     let (number, rest) = (reader.split_at(size_of::<T>())).ok_or(crate::Error::TooSmall)?;
     *reader = rest;
     number.first().ok_or(crate::Error::TooSmall)
 }
 
-fn read_slice(reader: &mut Input<'_>, len: usize) -> crate::Result<Vec<u8>> {
+fn read_slice(reader: &mut bun_core::RacyBytes<'_>, len: usize) -> crate::Result<Vec<u8>> {
     let (slice, rest) = reader.split_at(len).ok_or(crate::Error::TooSmall)?;
     *reader = rest;
-    Ok(slice.try_to_vec().ok_or(bun_alloc::AllocError)?)
+    Ok(slice.try_to_vec()?)
 }
 
 pub(crate) fn on_structured_clone_deserialize(
     global_this: &JSGlobalObject,
-    reader: &mut Input<'_>,
+    reader: &mut bun_core::RacyBytes<'_>,
 ) -> crate::Result<JSValue> {
     let version = read_number::<u8>(reader)?;
     let offset = read_number::<u64>(reader)?;
@@ -2814,6 +2812,7 @@ pub(crate) fn on_structured_clone_deserialize(
             }
         }
         store::SerializeTag::Empty => Blob::init_empty(global_this),
+        store::SerializeTag::S3 => return Err(crate::Error::InvalidValue),
     };
 
     'versions: {
@@ -4510,8 +4509,7 @@ pub(crate) extern "C" fn Blob__sharedView(
     BlobBytes::InMemory
 }
 
-// HOST_EXPORT(Blob__fromBytes, c)
-pub(crate) fn from_bytes(
+fn from_bytes(
     global_this: &JSGlobalObject,
     bytes: &[u8],
 ) -> bun_ptr::RefPtr<crate::webcore::blob::RefCountedBlob> {
@@ -4522,7 +4520,7 @@ pub(crate) fn from_bytes(
     Blob::new(Blob::init_with_store(store, global_this))
 }
 
-/// Same as Blob__fromBytes but stamps content_type with a copy of `mime`.
+/// Same as [`from_bytes`] but stamps content_type with a copy of `mime`.
 // HOST_EXPORT(Blob__fromBytesWithType, c)
 pub(crate) fn from_bytes_with_type(
     global_this: &JSGlobalObject,

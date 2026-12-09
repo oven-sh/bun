@@ -1,0 +1,379 @@
+use bun_core::RacyBytes;
+use bun_core::ffi::FfiSlice;
+
+use crate::bindgen::{BufferSource, Fresh, FreshIfFillable, JsHeap, JsLocal, JsScope, Maybe};
+use crate::{JSGlobalObject, JSType, JsResult};
+
+bun_opaque::opaque_handle! {
+    /// An `ArrayBuffer` or a `SharedArrayBuffer`.
+    pub struct JSArrayBuffer;
+    /// A typed array or a `DataView`.
+    pub struct JSArrayBufferView;
+    pub struct RawArrayBufferContents;
+}
+
+bun_opaque::owned_handle! {
+    /// The memory of an `ArrayBuffer`, between two owners.
+    pub ArrayBufferContents(RawArrayBufferContents) => JSC__ArrayBufferContents__delete;
+}
+
+// SAFETY: it belongs to no VM, and any thread can free it: the memory of an addon is copied, and who gives `bun:ffi` a pointer answers for it. What takes a `&RawArrayBufferContents` only reads it.
+unsafe impl Send for ArrayBufferContents {}
+// SAFETY: as above.
+unsafe impl Sync for ArrayBufferContents {}
+
+/// The [`JSType`] of a [`JSArrayBufferView`].
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ViewType(JSType);
+
+impl ViewType {
+    #[inline]
+    pub const fn from_js_type(kind: JSType) -> Option<Self> {
+        if kind.0 >= JSType::MIN_TYPED_ARRAY.0 && kind.0 <= JSType::MAX_TYPED_ARRAY.0 {
+            Some(Self(kind))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn element_size(self) -> u64 {
+        JSC__elementSize(self)
+    }
+
+    #[inline]
+    pub fn is_data_view(self) -> bool {
+        self.0 == JSType::DataView
+    }
+}
+
+type Buffer<'a> = JsLocal<'a, JSArrayBuffer>;
+type View<'a> = JsLocal<'a, JSArrayBufferView>;
+type NewView<'h, 'a> = JsLocal<'a, Fresh<'h, JSArrayBufferView>>;
+
+unsafe extern "C" {
+    safe fn JSC__elementSize(kind: ViewType) -> u64;
+    safe fn JSC__JSArrayBuffer__byteLength(buffer: Buffer<'_>) -> u64;
+    safe fn JSC__JSArrayBuffer__maxByteLength(buffer: Buffer<'_>) -> u64;
+    safe fn JSC__JSArrayBuffer__isDetached(buffer: Buffer<'_>) -> bool;
+    safe fn JSC__JSArrayBuffer__isShared(buffer: Buffer<'_>) -> bool;
+    safe fn JSC__JSArrayBuffer__isResizableOrGrowableShared(buffer: Buffer<'_>) -> bool;
+    safe fn JSC__JSArrayBuffer__isWasmMemory(buffer: Buffer<'_>) -> bool;
+    safe fn JSC__JSArrayBuffer__tryCopy<'a>(
+        buffer: Buffer<'a>,
+        heap: &JsHeap<'a>,
+    ) -> Maybe<'a, JSArrayBuffer>;
+    safe fn JSC__JSArrayBuffer__tryShareContents(buffer: Buffer<'_>)
+    -> Option<ArrayBufferContents>;
+    safe fn JSC__JSArrayBuffer__tryTransferContents(
+        buffer: Buffer<'_>,
+        global: &JSGlobalObject,
+    ) -> Option<ArrayBufferContents>;
+    safe fn JSC__JSArrayBuffer__tryCreate<'a>(
+        heap: &JsHeap<'a>,
+        bytes: &RacyBytes<'_>,
+    ) -> Maybe<'a, JSArrayBuffer>;
+    safe fn JSC__JSArrayBuffer__tryCreateResizable<'a>(
+        heap: &JsHeap<'a>,
+        bytes: &RacyBytes<'_>,
+        max_byte_length: u64,
+    ) -> Maybe<'a, JSArrayBuffer>;
+    safe fn JSC__JSArrayBuffer__tryAdopt<'a>(
+        heap: &JsHeap<'a>,
+        contents: ArrayBufferContents,
+    ) -> Maybe<'a, JSArrayBuffer>;
+    safe fn JSC__JSArrayBufferView__byteOffsetRaw(view: View<'_>) -> u64;
+    safe fn JSC__JSArrayBufferView__byteLengthRaw(view: View<'_>) -> u64;
+    safe fn JSC__JSArrayBufferView__isDetached(view: View<'_>) -> bool;
+    safe fn JSC__JSArrayBufferView__isShared(view: View<'_>) -> bool;
+    safe fn JSC__JSArrayBufferView__isResizableOrGrowableShared(view: View<'_>) -> bool;
+    safe fn JSC__JSArrayBufferView__isOutOfBounds(view: View<'_>) -> bool;
+    safe fn JSC__JSArrayBufferView__isAutoLength(view: View<'_>) -> bool;
+    safe fn JSC__JSArrayBufferView__hasArrayBuffer(view: View<'_>) -> bool;
+    fn JSC__JSArrayBufferView__buffer<'a>(
+        view: View<'a>,
+        heap: &JsHeap<'a>,
+    ) -> Maybe<'a, JSArrayBuffer>;
+    safe fn JSC__JSArrayBufferView__create<'a>(
+        heap: &JsHeap<'a>,
+        kind: ViewType,
+        buffer: Buffer<'a>,
+        byte_offset: u64,
+        length: Option<&u64>,
+    ) -> Maybe<'a>;
+    safe fn JSC__JSArrayBufferView__createOfContents<'a>(
+        heap: &JsHeap<'a>,
+        kind: ViewType,
+        contents: ArrayBufferContents,
+        byte_offset: u64,
+        length: u64,
+    ) -> Maybe<'a>;
+    safe fn JSC__JSTypedArray__createFromBytes<'h, 'a>(
+        heap: &'h JsHeap<'a>,
+        kind: ViewType,
+        bytes: &RacyBytes<'_>,
+    ) -> Maybe<'a, Fresh<'h, JSArrayBufferView>>;
+    safe fn JSC__JSTypedArray__copy<'h, 'a>(
+        source: View<'a>,
+        heap: &'h JsHeap<'a>,
+    ) -> Maybe<'a, Fresh<'h, JSArrayBufferView>>;
+    fn JSC__BufferSource__copyBytes(
+        source: JsLocal<'_, BufferSource>,
+        destination: *mut u8,
+        capacity: usize,
+    ) -> usize;
+    fn JSC__BufferSource__contents(source: JsLocal<'_, BufferSource>, contents: &mut RacyBytes<'_>);
+    fn JSC__JSArrayBuffer__adoptAsShared<'a>(
+        default_realm: &JsHeap<'a>,
+        bytes: &FfiSlice<'_, u8>,
+        as_node_buffer: bool,
+    ) -> Maybe<'a>;
+    safe fn JSC__BufferSource__tryCopyContents(
+        source: JsLocal<'_, BufferSource>,
+    ) -> Option<ArrayBufferContents>;
+    safe fn JSC__ArrayBufferContents__tryClone(
+        contents: &RawArrayBufferContents,
+    ) -> Option<ArrayBufferContents>;
+    safe fn JSC__ArrayBufferContents__byteLength(contents: &RawArrayBufferContents) -> usize;
+    fn JSC__ArrayBufferContents__delete(contents: *mut RawArrayBufferContents);
+}
+
+impl<'a> Buffer<'a> {
+    #[inline]
+    pub fn byte_length(self) -> u64 {
+        JSC__JSArrayBuffer__byteLength(self)
+    }
+
+    /// `None` if it cannot change its length.
+    #[inline]
+    pub fn max_byte_length(self) -> Option<u64> {
+        JSC__JSArrayBuffer__isResizableOrGrowableShared(self)
+            .then(|| JSC__JSArrayBuffer__maxByteLength(self))
+    }
+
+    #[inline]
+    pub fn is_detached(self) -> bool {
+        JSC__JSArrayBuffer__isDetached(self)
+    }
+
+    #[inline]
+    pub fn is_shared(self) -> bool {
+        JSC__JSArrayBuffer__isShared(self)
+    }
+
+    #[inline]
+    pub fn is_wasm_memory(self) -> bool {
+        JSC__JSArrayBuffer__isWasmMemory(self)
+    }
+
+    pub fn try_copy(self, heap: &JsHeap<'a>) -> Option<Self> {
+        JSC__JSArrayBuffer__tryCopy(self, heap).get()
+    }
+
+    /// Of a `SharedArrayBuffer`.
+    pub fn try_share_contents(self) -> Option<ArrayBufferContents> {
+        JSC__JSArrayBuffer__tryShareContents(self)
+    }
+
+    /// Detaches it, unless native code has pinned it. Then it is a copy.
+    pub fn try_transfer_contents(self, cx: &mut JsScope<'a>) -> Option<ArrayBufferContents> {
+        JSC__JSArrayBuffer__tryTransferContents(self, cx.global())
+    }
+}
+
+impl<'a> View<'a> {
+    #[inline]
+    pub fn view_type(self) -> ViewType {
+        ViewType(self.to_js().js_type())
+    }
+
+    /// As it was created.
+    #[inline]
+    pub fn raw_byte_offset(self) -> u64 {
+        JSC__JSArrayBufferView__byteOffsetRaw(self)
+    }
+
+    /// As it was created.
+    #[inline]
+    pub fn raw_byte_length(self) -> u64 {
+        JSC__JSArrayBufferView__byteLengthRaw(self)
+    }
+
+    #[inline]
+    pub fn is_detached(self) -> bool {
+        JSC__JSArrayBufferView__isDetached(self)
+    }
+
+    #[inline]
+    pub fn is_shared(self) -> bool {
+        JSC__JSArrayBufferView__isShared(self)
+    }
+
+    /// Whether its buffer can change its length.
+    #[inline]
+    pub fn is_resizable(self) -> bool {
+        JSC__JSArrayBufferView__isResizableOrGrowableShared(self)
+    }
+
+    #[inline]
+    pub fn is_out_of_bounds(self) -> bool {
+        JSC__JSArrayBufferView__isOutOfBounds(self)
+    }
+
+    #[inline]
+    pub fn is_auto_length(self) -> bool {
+        JSC__JSArrayBufferView__isAutoLength(self)
+    }
+
+    /// A typed array gets its `ArrayBuffer` when something asks for it, and its bytes can move there.
+    #[inline]
+    pub fn has_buffer(self) -> bool {
+        JSC__JSArrayBufferView__hasArrayBuffer(self)
+    }
+
+    #[inline]
+    pub fn buffer(self, cx: &mut JsScope<'a>) -> JsResult<Buffer<'a>> {
+        self.ask_for_buffer(&cx.heap)
+    }
+
+    #[inline]
+    pub fn existing_buffer(self, heap: &JsHeap<'a>) -> JsResult<Option<Buffer<'a>>> {
+        (self.has_buffer().then(|| self.ask_for_buffer(heap))).transpose()
+    }
+
+    #[inline]
+    fn ask_for_buffer(self, heap: &JsHeap<'a>) -> JsResult<Buffer<'a>> {
+        // SAFETY: the caller has all of the scope, or the bytes stay, or they are new and only borrowed by what keeps them.
+        heap.empty_is_throw(|| unsafe { JSC__JSArrayBufferView__buffer(self, heap) })
+    }
+
+    /// Without an `ArrayBuffer`. Aborts if it is a `DataView`, or if its buffer can change its length.
+    pub fn copy_typed_array<'h>(self, heap: &'h JsHeap<'a>) -> JsResult<NewView<'h, 'a>> {
+        heap.empty_is_throw(|| JSC__JSTypedArray__copy(self, heap))
+    }
+}
+
+impl<'a> JsLocal<'a, FreshIfFillable<'_>> {
+    pub fn buffer_if_view(self, heap: &JsHeap<'a>) -> JsResult<Option<Buffer<'a>>> {
+        let view: Option<View<'a>> = self.downcast();
+        view.map(|it| it.ask_for_buffer(heap)).transpose()
+    }
+}
+
+/// For bytes that another thread can write meanwhile.
+impl<'a> JsLocal<'a, BufferSource> {
+    #[inline]
+    pub fn with_racy_bytes<R>(self, _: &JsHeap<'a>, f: impl FnOnce(RacyBytes<'_>) -> R) -> R {
+        let mut bytes = RacyBytes::from(&[][..]);
+        // SAFETY: as in `with_bytes`. Another thread can only add to the memory.
+        unsafe { JSC__BufferSource__contents(self, &mut bytes) };
+        let result = f(bytes);
+        self.keep_alive();
+        core::hint::black_box(bytes);
+        result
+    }
+
+    /// As many as fit. Returns how many.
+    #[inline]
+    pub fn copy_bytes_to(self, to: &mut [u8]) -> usize {
+        // SAFETY: C++ writes `to.len()` bytes at most.
+        unsafe { JSC__BufferSource__copyBytes(self, to.as_mut_ptr(), to.len()) }
+    }
+
+    /// As many as `to` has room for, and `max` at most.
+    pub fn append_bytes_to(self, to: &mut Vec<u8>, max: usize) {
+        let spare = to.spare_capacity_mut();
+        let room = max.min(spare.len());
+        // SAFETY: C++ writes `room` bytes at most, and returns how many.
+        unsafe {
+            let written = JSC__BufferSource__copyBytes(self, spare.as_mut_ptr().cast(), room);
+            to.set_len(to.len() + written);
+        }
+    }
+
+    pub fn try_copy_contents(self) -> Option<ArrayBufferContents> {
+        JSC__BufferSource__tryCopyContents(self)
+    }
+}
+
+impl ArrayBufferContents {
+    pub fn byte_length(&self) -> usize {
+        JSC__ArrayBufferContents__byteLength(self)
+    }
+
+    /// The same memory if it is shared, a copy if not.
+    pub fn try_clone(&self) -> Option<Self> {
+        JSC__ArrayBufferContents__tryClone(self)
+    }
+
+    pub fn try_into_js<'a>(self, heap: &JsHeap<'a>) -> Option<Buffer<'a>> {
+        JSC__JSArrayBuffer__tryAdopt(heap, self).get()
+    }
+
+    /// As [`JsHeap::create_view`]. The object for its buffer is created when something asks for it.
+    pub fn into_view<'a>(
+        self,
+        heap: &JsHeap<'a>,
+        kind: ViewType,
+        byte_offset: u64,
+        length: u64,
+    ) -> JsResult<JsLocal<'a>> {
+        heap.empty_is_throw(|| {
+            JSC__JSArrayBufferView__createOfContents(heap, kind, self, byte_offset, length)
+        })
+    }
+}
+
+/// What JavaScript gets for shared memory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SharedBytesAs {
+    SharedArrayBuffer,
+    Buffer,
+}
+
+impl<'a> JsHeap<'a> {
+    /// It takes over the allocation of `bytes`, of which there are some.
+    pub fn share_bytes(&self, bytes: Vec<u8>, kind: SharedBytesAs) -> JsResult<JsLocal<'a>> {
+        assert!(!bytes.is_empty());
+        let (realm, bytes) = (self.default_realm(), FfiSlice::new(bytes.leak()));
+        // SAFETY: the global allocator has them, and nothing else does.
+        self.empty_is_throw(|| unsafe {
+            JSC__JSArrayBuffer__adoptAsShared(realm, &bytes, kind == SharedBytesAs::Buffer)
+        })
+    }
+
+    pub fn try_create_array_buffer(&self, bytes: RacyBytes<'_>) -> Option<Buffer<'a>> {
+        JSC__JSArrayBuffer__tryCreate(self, &bytes).get()
+    }
+
+    pub fn try_create_resizable_array_buffer(
+        &self,
+        bytes: RacyBytes<'_>,
+        max_byte_length: u64,
+    ) -> Option<Buffer<'a>> {
+        JSC__JSArrayBuffer__tryCreateResizable(self, &bytes, max_byte_length).get()
+    }
+
+    /// `null` if that is no part of `buffer`. Aborts without a `length` unless `buffer` can change its length.
+    pub fn create_view(
+        &self,
+        kind: ViewType,
+        buffer: Buffer<'a>,
+        byte_offset: u64,
+        length: Option<u64>,
+    ) -> JsResult<JsLocal<'a>> {
+        self.empty_is_throw(|| {
+            JSC__JSArrayBufferView__create(self, kind, buffer, byte_offset, length.as_ref())
+        })
+    }
+
+    /// Without an `ArrayBuffer`. Aborts if `kind` is that of a `DataView`.
+    pub fn create_typed_array(
+        &self,
+        kind: ViewType,
+        bytes: RacyBytes<'_>,
+    ) -> JsResult<NewView<'_, 'a>> {
+        self.empty_is_throw(|| JSC__JSTypedArray__createFromBytes(self, kind, &bytes))
+    }
+}

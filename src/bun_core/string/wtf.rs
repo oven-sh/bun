@@ -10,6 +10,44 @@ pub use bun_alloc::{WTFStringImpl, WTFStringImplPtr, WTFStringImplStruct};
 /// the impl since the type is foreign — defined in `bun_alloc`).
 pub use crate::external_shared::WTFString;
 
+impl From<&WTFStringImplStruct> for WTFString {
+    #[inline]
+    fn from(string: &WTFStringImplStruct) -> Self {
+        // SAFETY: it is alive, and only C++ makes one.
+        unsafe { Self::clone_from_raw(core::ptr::from_ref(string).cast_mut()) }
+    }
+}
+
+/// A string that any number of threads can hold.
+#[repr(transparent)]
+#[derive(Clone)]
+pub struct SharedString(WTFString);
+
+// SAFETY: it belongs to no VM. Its count is atomic, and `makeThreadShareable` has left one flag to set, which WTF sets atomically and Rust does not look at.
+unsafe impl Send for SharedString {}
+// SAFETY: as above.
+unsafe impl Sync for SharedString {}
+
+unsafe extern "C" {
+    safe fn WTFStringImpl__tryShare(this: &WTFStringImplStruct) -> Option<SharedString>;
+}
+
+impl SharedString {
+    /// `None` if there is no memory for a copy.
+    #[inline]
+    pub fn try_new(string: &WTFStringImplStruct) -> Option<Self> {
+        WTFStringImpl__tryShare(string)
+    }
+}
+
+impl core::ops::Deref for SharedString {
+    type Target = WTFStringImplStruct;
+    #[inline]
+    fn deref(&self) -> &WTFStringImplStruct {
+        &self.0
+    }
+}
+
 /// Extension methods on [`WTFStringImplStruct`] that depend on
 /// `bun_core` types ([`Utf8Bytes`], `crate::ZBox`) or
 /// `crate::strings::*` transcoding. Kept as a trait because the struct is

@@ -11,6 +11,8 @@ use core::marker::PhantomData;
 use core::mem::{ManuallyDrop, MaybeUninit};
 
 use crate::array_buffer::MarkedArrayBuffer_deallocator;
+use crate::bindgen::{IntoError as _, JsHeap, JsLocal, JsScope};
+use crate::webcore::structured_clone;
 use crate::{
     AnyPromise, ArrayBuffer, BuiltinName, JSArrayIterator, JSGlobalObject, JSObject, JSPromise,
     JSString, JSStringView, JSType, JsClass, JsResult, StringJsc as _, WrapperGuard, ZigException,
@@ -2330,26 +2332,32 @@ impl JSValue {
         global: &JSGlobalObject,
         each: F,
     ) -> JsResult<()> {
-        struct Iteration<F> {
-            each: F,
-            result: JsResult<()>,
-        }
-        extern "C" fn next<F: FnMut(JSValue) -> JsResult<()>>(
-            _: *mut crate::VM,
-            _: &JSGlobalObject,
-            iteration: &mut Iteration<F>,
-            item: JSValue,
-        ) {
-            if iteration.result.is_ok() {
-                iteration.result = (iteration.each)(item);
-            }
-        }
-        let mut iteration = Iteration {
-            each,
-            result: Ok(()),
-        };
-        self.for_each(global, &mut iteration, next)?;
+        let mut iteration = Iteration::new(each);
+        self.for_each(global, &mut iteration, Iteration::next)?;
         iteration.result
+    }
+}
+
+pub(crate) struct Iteration<F> {
+    each: F,
+    pub(crate) result: JsResult<()>,
+}
+
+impl<F: FnMut(JSValue) -> JsResult<()>> Iteration<F> {
+    pub(crate) fn new(each: F) -> Self {
+        let result = Ok(());
+        Self { each, result }
+    }
+
+    pub(crate) extern "C" fn next(
+        _: *mut crate::VM,
+        _: &JSGlobalObject,
+        iteration: &mut Self,
+        item: JSValue,
+    ) {
+        if iteration.result.is_ok() {
+            iteration.result = (iteration.each)(item);
+        }
     }
 }
 
@@ -2537,22 +2545,24 @@ impl JSValue {
 
     // ── Structured clone. ────────────────────────
     /// `JSValue.deserialize(bytes, global)`.
-    pub fn deserialize(bytes: &[u8], global: &JSGlobalObject) -> JsResult<JSValue> {
-        host_fn::from_js_host_call(global, || Bun__JSValue__deserialize(global, &bytes.into()))
+    pub fn deserialize(
+        bytes: &[u8],
+        global: &JSGlobalObject,
+        written: SerializeFor,
+    ) -> JsResult<JSValue> {
+        let heap = JsHeap::from_global(global);
+        match structured_clone::from_bytes(heap, bytes.into(), written.into()) {
+            Ok(value) => Ok(value.to_js()),
+            Err(failure) => Err(failure.into_error(heap).into_js_error(global)),
+        }
     }
     /// Structured-clone to bytes.
     pub fn serialize(self, global: &JSGlobalObject, to: SerializeFor) -> JsResult<Vec<u8>> {
-        let mut bytes = Vec::new();
-        crate::call_false_is_throw(global, || {
-            Bun__serializeJSValue(
-                global,
-                self,
-                to == SerializeFor::Storage,
-                to == SerializeFor::AnotherProcess,
-                &mut bytes,
-            )
-        })?;
-        Ok(bytes)
+        let bytes = JsScope::of(global, |cx| {
+            structured_clone::to_bytes(cx, JsLocal::new(&cx.heap, self), to.into())
+        });
+        let heap = JsHeap::from_global(global);
+        bytes.map_err(|failure| failure.into_error(heap).into_js_error(global))
     }
 }
 
@@ -2604,18 +2614,6 @@ unsafe extern "C" {
     safe fn Bun__JSValue__getArrayBufferViewByteOffset(this: JSValue) -> usize;
     safe fn Bun__JSValue__materializeArrayBufferViewBuffer(this: JSValue) -> bool;
     safe fn Bun__Process__queueNextTick1(global: &JSGlobalObject, func: JSValue, arg: JSValue);
-    safe fn Bun__JSValue__deserialize(
-        global: &JSGlobalObject,
-        bytes: &bun_core::ffi::FfiSlice<'_>,
-    ) -> JSValue;
-    #[expect(improper_ctypes, reason = "C++ only hands `bytes` back")]
-    safe fn Bun__serializeJSValue(
-        global: &JSGlobalObject,
-        value: JSValue,
-        for_storage: bool,
-        for_cross_process_transfer: bool,
-        bytes: &mut Vec<u8>,
-    ) -> bool;
 }
 
 // ──────────────────────────────────────────────────────────────────────────

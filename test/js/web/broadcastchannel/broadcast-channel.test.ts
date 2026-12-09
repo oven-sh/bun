@@ -293,3 +293,26 @@ test.concurrent.each([
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
 });
+
+test.concurrent("a message is not delivered in a realm that is dead and has yet to be swept", async () => {
+  const code = `
+    const sender = new BroadcastChannel("x");
+    const receiver = new BroadcastChannel("x");
+    // The first few cells of a class are swept at once.
+    for (const count of [24, 24, 16, 32]) {
+      let realms = Array.from({ length: count }, () => new ShadowRealm());
+      for (const realm of realms) realm.evaluate('new BroadcastChannel("x").unref(); 0');
+      realms = null;
+      await new Promise(resolve => setImmediate(resolve));
+      require("bun:jsc").fullGC();
+      for (const message of [1, 2]) {
+        await new Promise(resolve => ((receiver.onmessage = resolve), sender.postMessage(message)));
+      }
+    }
+    sender.close();
+    receiver.close();
+    console.log("done");`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", code], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
+});

@@ -48,8 +48,10 @@ pub mod task_tag {
         (@count $n:expr,) => { $n };
     }
     tags! {
+        AbortSteps,
         AnyTaskJob,               // bun_jsc::Job<C> (typed pool job, one erased tag)
         BakePendingReloadEvent,   // bake::dev_server::PendingReloadEvent
+        BroadcastMessage,
         BundleV2DeferredBatchTask, // bun_bundler::DeferredBatchTask::DeferredBatch
         BundleV2PluginResolve,    // bun.bundle_v2.Resolve (JS-thread hop)
         BundleV2PluginLoad,       // bun.bundle_v2.Load (JS-thread hop)
@@ -74,6 +76,7 @@ pub mod task_tag {
         GraphContextStopAgain,
         GraphContextStopAndFree,
         DeadContextStopAgain,
+        DomContext,
         H2HeldInput,              // bun_runtime::api::H2FrameParser
         HandledPromise,
         HotReloadTask,
@@ -82,9 +85,13 @@ pub mod task_tag {
         StuckBuildsProbe,
         JSCDeferredWorkTask,
         MacroInvocation,
+        MessagePipe,
+        MessagePortCloseEvent,
         NapiAsyncWork,            // FinishedAsyncWork
         NapiFinalizerTask,
         NativePromiseContextDeferredDerefTask,
+        ParentToWorker,
+        PerformanceObservers,
         PosixSignalTask,
         MemoryPressureTask,
         ProcessWaiterThreadTask,
@@ -125,7 +132,9 @@ pub mod task_tag {
         UvLoopDispatch,           // an addon's uv_async_send
         UvWorkDone,               // work that an addon thread queued
         ValkeyDeferredClose,
+        WebSocket,
         WindowsNamedPipe,
+        WorkerToParent,
     }
 }
 

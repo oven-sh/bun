@@ -869,6 +869,9 @@ impl<C: Zeroed, A: Allocator + Clone> Granules<C, A> {
         assert!(number < 1 << (32 - GRANULE_BITS), "too many granules");
         self.cells
             .slot_or_install((number - 1) << GRANULE_BITS, C::zeroed_slice_in);
+        // A cell is read before it's written. See `touch_pages`.
+        self.cell(number, 0).touch();
+        self.cell(number, GRANULE_MASK).touch();
         match entry.compare_exchange(0, number, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => number,
             Err(named) => named,

@@ -2084,6 +2084,11 @@ impl<'s> File<'s> {
         }
     }
 
+    /// `kind` for a check that runs in almost every file, and would make each of them allocate `known_kinds`.
+    pub(crate) fn kind_uncached(&self, node: Node) -> Kind {
+        self.kind_from_hir(node)
+    }
+
     /// Returns the kind of each HIR node that `kind` has computed, and 0, which is `Kind::Unknown`, for the others.
     #[inline]
     fn known_kinds(&self) -> &[AtomicU16] {
@@ -3108,8 +3113,8 @@ impl File<'_> {
 
     /// `IsPrologueDirective`
     fn is_prologue_directive(&self, node: Node) -> bool {
-        self.kind(node) == Kind::ExpressionStatement
-            && self.kind(self.expression(node)) == Kind::StringLiteral
+        self.kind_uncached(node) == Kind::ExpressionStatement
+            && self.kind_uncached(self.expression(node)) == Kind::StringLiteral
     }
 
     /// `FindUseStrictPrologue`

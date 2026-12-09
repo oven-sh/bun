@@ -4154,6 +4154,8 @@ function ServerResponse(
   this[kHandle] = handleFor(req, options);
   this.statusCode = 200;
   this.statusMessage = undefined;
+  // It never is. A response that has ended stores this, and it lies in the object itself if the constructor names it.
+  if (this._events === undefined) this._ended = false;
   if (onResponseCreatedChannel.hasSubscribers) publishResponseCreated(req, this);
 }
 $toClass(ServerResponse, "ServerResponse", OutgoingMessage);

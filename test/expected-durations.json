@@ -8599,12 +8599,47 @@
     "windows": 1300,
     "windows-aarch64": 3000
   },
+  "cli/install/bun-install-git-deps-cache.test.ts": {
+    "default": 3000,
+    "asan": 4400,
+    "musl": 11000,
+    "windows": 6300,
+    "windows-aarch64": 13600
+  },
+  "cli/install/bun-install-git-deps-commands.test.ts": {
+    "default": 700,
+    "asan": 1000,
+    "musl": 7200,
+    "windows": 4900,
+    "windows-aarch64": 10700
+  },
+  "cli/install/bun-install-git-deps-contents.test.ts": {
+    "default": 700,
+    "asan": 1000,
+    "musl": 4400,
+    "windows": 5700,
+    "windows-aarch64": 12300
+  },
+  "cli/install/bun-install-git-deps-optional.test.ts": {
+    "default": 600,
+    "asan": 900,
+    "musl": 5400,
+    "windows": 6300,
+    "windows-aarch64": 13700
+  },
+  "cli/install/bun-install-git-deps-upstream.test.ts": {
+    "default": 400,
+    "asan": 700,
+    "musl": 3400,
+    "windows": 4300,
+    "windows-aarch64": 9400
+  },
   "cli/install/bun-install-git-deps.test.ts": {
-    "default": 5800,
-    "asan": 8700,
-    "musl": 36200,
-    "windows": 33800,
-    "windows-aarch64": 73100
+    "default": 500,
+    "asan": 800,
+    "musl": 4800,
+    "windows": 6200,
+    "windows-aarch64": 13400
   },
   "cli/install/bun-install-hardlink-fallback.test.ts": {
     "default": 1700,

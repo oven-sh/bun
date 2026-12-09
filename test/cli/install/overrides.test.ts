@@ -37,7 +37,7 @@ async function bun(dir: string, ...args: string[]) {
     cmd: [bunExe(), ...args],
     cwd: dir,
     // CI exports BUN_INSTALL_CACHE_DIR, which overrides the bunfig's per-test `cache`; concurrent tests sharing one cache race on Windows.
-    // BUN_FEATURE_FLAG_NO_ORPHANS: see `runBun` in bun-install-git-deps.test.ts.
+    // BUN_FEATURE_FLAG_NO_ORPHANS: see `runBun` in bun-install-git-deps-harness.ts.
     env: { ...bunEnv, BUN_INSTALL_CACHE_DIR: join(dir, ".bun-cache"), BUN_FEATURE_FLAG_NO_ORPHANS: undefined },
     stdin: "ignore",
     stdout: "pipe",

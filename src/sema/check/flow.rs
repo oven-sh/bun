@@ -2594,16 +2594,45 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// The same for what asks from `stack[..below]`.
     pub(super) fn is_flow_loop_visible_below(&self, mut below: usize, depth: usize) -> bool {
+        let mut quick = self.quick_initializers.iter().rev().peekable();
         loop {
             let height = self.height_of_nearest_resolution(below);
             if height <= depth {
                 return true;
             }
-            let is_quick = |&(from, to): &(usize, usize)| (from..to).contains(&(height - 1));
-            if !self.quick_initializers.iter().any(is_quick) {
+            while quick.next_if(|&&(from, _)| from >= height).is_some() {}
+            // They're in the order of their ends.
+            let is_quick = quick.peek().is_some_and(|&&(_, to)| height <= to);
+            if !is_quick {
                 return false;
             }
             below = height - 1;
+        }
+    }
+
+    /// True if `stack[at]` is in one of `quick_initializers`.
+    pub(super) fn is_in_quick_initializer(&self, at: usize) -> bool {
+        let quick = &self.quick_initializers;
+        let mut end_above = quick[quick.partition_point(|&(_, to)| to <= at)..].iter();
+        let first = end_above.find(|&&(from, to)| from < to);
+        first.is_some_and(|&(from, _)| from <= at)
+    }
+
+    /// The resolutions in the last of `quick_initializers` may stay on `stack`, and from now on `taint_from` taints them like
+    /// any other.
+    #[inline]
+    pub(super) fn pop_quick_initializer(&mut self) {
+        let Some((from, to)) = self.quick_initializers.pop() else {
+            return;
+        };
+        let may_leave_out = self.fully_marked.may_leave_out_from(from);
+        if from < to && may_leave_out {
+            cold_path();
+            // The others have nothing above the end of the last one that isn't empty.
+            let mut others = self.quick_initializers.iter().rev();
+            let last = others.find(|&&(from, to)| from < to);
+            let end = last.map_or(0, |&(_, to)| to);
+            self.fully_marked.end_leaving_out_from(&self.frames, end);
         }
     }
 
@@ -5273,7 +5302,8 @@ impl<'p, 's> Checker<'p, 's> {
                     None => {
                         let begun = self.begin_effects_signature();
                         let mut required_resolution = false;
-                        let receiver = self.non_nullable(ty);
+                        let receiver = self.type_of_narrowed_receiver(reference, ty, obj);
+                        let receiver = self.non_nullable(receiver);
                         let declared = self.type_of_property(receiver, name);
                         let sig = match declared {
                             Some(declared) if !self.is_any(declared) => {
@@ -5316,6 +5346,33 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         }
         Some(self.apply_predicate(reference, ty, sig, predicate, c, sense))
+    }
+
+    /// `checkExpression(receiver)`, where `receiver` is the reference that's being narrowed and `ty` is the type narrowed so
+    /// far. An array without a type annotation is checked again: in a loop its type may not be known yet, which is an error.
+    fn type_of_narrowed_receiver(
+        &mut self,
+        reference: &Reference,
+        ty: TypeId,
+        mut receiver: ExprId,
+    ) -> TypeId {
+        let file = reference.file;
+        let hir = self.hir(file);
+        while let ExprKind::NonNull(operand) = hir[receiver].kind {
+            receiver = operand;
+        }
+        let Root::Symbol(symbol) = reference.root else {
+            return ty;
+        };
+        if !reference.path.is_empty() || !matches!(hir[receiver].kind, ExprKind::Ident(_)) {
+            return ty;
+        }
+        let sym = self.files().sym(file, symbol);
+        let declared = self.type_of_symbol(sym);
+        if !self.is_automatic_type(declared) {
+            return ty;
+        }
+        self.narrow_reference(file, receiver, sym, declared)
     }
 
     /// `hasMatchingArgument`
@@ -7622,9 +7679,6 @@ impl<'p, 's> Checker<'p, 's> {
         if !self.is_parameter_or_mutable_local_variable(file, symbol) {
             return false;
         }
-        if self.serialization_level != 0 {
-            self.look_up_assigned_names_in_message(file, symbol, e);
-        }
         let last = self.last_assignment_pos(file, symbol);
         let hir = self.hir(file);
         let pos = match hir.is_in_copied_factory(last) {
@@ -8834,11 +8888,16 @@ impl<'p, 's> Checker<'p, 's> {
             Some(member) if self.is_assignable(assigned, member) => member,
             Some(_) => TypeId::NEVER,
             None => {
-                // FOR SPEED. Two unions with the same members list them in the same order.
-                let mut next = 0;
+                // FOR SPEED. Two unions with the same members list them in the same order, or in the opposite order.
+                let mut next = 0usize;
                 self.filter(declared, |c, m| {
                     let parts = c.parts(assigned);
-                    let mut places = (next..parts.len()).chain(0..next);
+                    let mut places = (0..parts.len())
+                        .flat_map(|distance| {
+                            [Some(next + distance), next.checked_sub(distance + 1)]
+                        })
+                        .flatten()
+                        .filter(|&place| place < parts.len());
                     let found = places.find(|&place| c.is_assignable(parts[place], m));
                     next = found.map_or(next, |place| place + 1);
                     found.is_some()

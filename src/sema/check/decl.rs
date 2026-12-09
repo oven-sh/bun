@@ -3795,7 +3795,7 @@ impl<'p, 's> Checker<'p, 's> {
         // `resolveEntityName` resolves an alias to the first symbol in the chain that has a type meaning.
         let files = self.files();
         let mut target = match files.flags(found).contains(SymFlags::ALIAS) {
-            true => files.resolve_alias_as_with(found, SymFlags::TYPE, self)?,
+            true => files.resolve_alias_as_with(found, SymFlags::TYPE, &mut &mut *self)?,
             false => found,
         };
         if !files.flags(target).intersects(SymFlags::TYPE)

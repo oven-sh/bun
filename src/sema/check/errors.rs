@@ -2935,7 +2935,8 @@ impl Checker<'_, '_> {
         // `checkAndReportErrorForUsingTypeAsNamespace`
         if meaning == SymFlags::NAMESPACE
             && let Some(symbol) = resolve_name(self, SymFlags::TYPE.difference(SymFlags::NAMESPACE))
-            && let Some(symbol) = files.resolve_alias_as_with(symbol, SymFlags::TYPE, self)
+            && let Some(symbol) =
+                files.resolve_alias_as_with(symbol, SymFlags::TYPE, &mut &mut *self)
             && files.flags(symbol).intersects(SymFlags::TYPE)
         {
             let parent = hir.parent(location);
@@ -3383,7 +3384,7 @@ fn spelling_suggestion_in_scope(
         location,
         name,
         meaning,
-        c,
+        &mut &mut *c,
         match is_cacheable {
             true => SuggestionGlobals::Cached(&among_globals),
             false => SuggestionGlobals::Searched,
@@ -3400,7 +3401,7 @@ pub(crate) trait SuggestionLookup: crate::program::EntityNameLookup {
     fn try_resolve_alias(&mut self, candidate: Sym) -> Option<SymFlags>;
 }
 
-impl SuggestionLookup for Checker<'_, '_> {
+impl SuggestionLookup for &mut Checker<'_, '_> {
     fn try_resolve_alias(&mut self, candidate: Sym) -> Option<SymFlags> {
         self.try_resolve_alias_ex(candidate, false)
     }
@@ -3501,7 +3502,7 @@ impl crate::program::EntityNameLookup for AliasInReach<'_, '_, '_> {
     }
 
     fn resolve_alias(&mut self, alias: Sym) -> Option<Sym> {
-        crate::program::EntityNameLookup::resolve_alias(self.checker, alias)
+        crate::program::EntityNameLookup::resolve_alias(&mut self.checker, alias)
     }
 }
 
@@ -3524,7 +3525,7 @@ impl crate::program::EntityNameLookup for AliasesInReach<'_, '_, '_> {
     }
 
     fn resolve_alias(&mut self, alias: Sym) -> Option<Sym> {
-        crate::program::EntityNameLookup::resolve_alias(self.0, alias)
+        crate::program::EntityNameLookup::resolve_alias(&mut self.0, alias)
     }
 }
 

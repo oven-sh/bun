@@ -5493,7 +5493,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             }
         }
     }
-    drop(checker);
+    checker.end();
     let is_any_type_checked = !type_checked.is_empty();
     let (to_check, only_emitted) = match is_any_type_checked {
         true => (type_checked, only_emitted),
@@ -5675,6 +5675,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         }
         deepest_stack.fetch_max(checker.deepest_stack(), Ordering::Relaxed);
         queries.fetch_add(checker.work as usize, Ordering::Relaxed);
+        checker.end();
         Outcome {
             checked,
             incomplete,
@@ -6232,7 +6233,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                         deepest_stack.fetch_max(checker.deepest_stack(), Ordering::Relaxed);
                         queries.fetch_add(checker.work as usize, Ordering::Relaxed);
                         checker.end_task_after_commits();
-                        drop(checker);
+                        checker.end();
                         drop(reading);
                         bun_sema::session::give_back_free_memory();
                     };
@@ -6682,7 +6683,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
             checker.enter_cycles_again(&cycles);
             checker.commit_after_file(true);
             checker.end_task_after_commits();
-            drop(checker);
+            checker.end();
             drop(reading);
         });
         if bun_core::env_var::BUN_JSC_logAOTPhaseTimes.get() == Some(true) {
@@ -6842,6 +6843,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 let files = with_include_problems.iter();
                 let checked = files.map(|&it| (it, checker.check_included_files(it)));
                 unfinished.lock().extend(checked);
+                checker.end();
             });
             finish_files();
             per_file_lists.append(&mut found.lock());
@@ -6879,6 +6881,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
                 let mut checker = boxed_checker(None);
                 checker.begin_stack_budget();
                 after_file(&mut checker, file);
+                checker.end();
             }
         }
     }

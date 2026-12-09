@@ -921,7 +921,9 @@ impl<'s> Program<'s> {
         }
         let mut required = self.required_global_types();
         if required.any(|(name, arity)| self.files.get_global_type(name, arity).is_err()) {
-            self.checker().check_required_global_types(None);
+            let mut checker = Box::new(self.checker());
+            checker.check_required_global_types(None);
+            checker.end();
         }
         self.global_errors.lock().iter().cloned().collect()
     }

@@ -48,7 +48,8 @@ impl AliasTarget {
     }
 }
 
-impl EntityNameLookup for Checker<'_, '_> {
+/// For a borrowed checker, because a `dyn EntityNameLookup` of a checker would have the code that drops it.
+impl EntityNameLookup for &mut Checker<'_, '_> {
     fn get_symbol(&mut self, table_symbol: Option<Sym>, meaning: SymFlags) -> Option<Sym> {
         Checker::get_symbol(self, table_symbol, meaning)
     }
@@ -1489,7 +1490,8 @@ impl<'p, 's> Checker<'p, 's> {
                 &many[..]
             }
         };
-        let found = files.resolve_entity_with(file, scope, texts, meaning, !ignore_errors, self);
+        let found =
+            files.resolve_entity_with(file, scope, texts, meaning, !ignore_errors, &mut &mut *self);
         if found.is_none() && !ignore_errors {
             self.report_unresolved_entity_name(file, scope, names, meaning);
         }

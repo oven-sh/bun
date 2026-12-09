@@ -291,6 +291,10 @@ const ArrayBufferIsView = ArrayBuffer.isView;
 const MathMin = Math.min;
 const MathFloor = Math.floor;
 const timerClockMs = $bindgen("Timer.bind.ts", "timerClockMs") as () => number;
+const timerClockMsIfArmed = $bindgen("Timer.bind.ts", "timerClockMsIfArmed") as (
+  timer: unknown,
+  idleTimeout: number,
+) => number;
 
 let cluster: typeof import("internal/cluster/child").default | undefined;
 
@@ -5225,13 +5229,20 @@ const finishConnection = function onResponseFinishHandleSocket(
     if (parser != null && parser.incoming === req && (req.readableEnded || req.destroyed)) parser.incoming = null;
   }
   const idleTimeout = exchange.idleTimeout;
-  socket[kLastResponseWrite] = timerClockMs();
-  if (isArmedFor(socket, idleTimeout)) socket.timeout = idleTimeout;
-  else {
-    ("unlikely");
-    socket.setTimeout(idleTimeout);
-  }
+  // In front of the read of the timer, which takes longer before the first store into the socket.
   socket[kKeepAliveTimeoutSet] = true;
+  // One call in place of the clock's and those of two getters of the timer.
+  const now = timerClockMsIfArmed(socket[kTimeout], idleTimeout);
+  if (now >= 0) {
+    socket[kLastResponseWrite] = now;
+    socket.timeout = idleTimeout;
+  } else {
+    ("unlikely");
+    socket[kLastResponseWrite] = timerClockMs();
+    // A timer of the program's own setTimeout().
+    if (isArmedFor(socket, idleTimeout)) socket.timeout = idleTimeout;
+    else socket.setTimeout(idleTimeout);
+  }
   if (
     ((exchange.flags & ExchangeFlags.may_be_detached) === 0 &&
       IS_COMPILED_AHEAD_OF_TIME &&

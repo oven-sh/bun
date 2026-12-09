@@ -1,0 +1,14 @@
+--- a/src/liblsquic/lsquic_qenc_hdl.c
++++ b/src/liblsquic/lsquic_qenc_hdl.c
+@@ -126,6 +126,11 @@ lsquic_qeh_settings (struct qpack_enc_hd
+     qeh->qeh_tsu_sz = sizeof(qeh->qeh_tsu_buf);
+     if (QENC_MIN_DYN_TABLE_SIZE > dyn_table_size)
+         dyn_table_size = 0;
++    /* bun: with no dynamic table nothing reads the encoder's history, and this
++     * option's one effect is that ls-qpack allocates none.  It grows a history
++     * by a full copy for every 4 fields of a header block. */
++    if (dyn_table_size == 0)
++        enc_opts |= LSQPACK_ENC_OPT_IX_AGGR;
+     if (0 != lsqpack_enc_init(&qeh->qeh_encoder, (void *) qeh->qeh_conn,
+                 max_table_size, dyn_table_size, max_risked_streams, enc_opts,
+                 qeh->qeh_tsu_buf, &qeh->qeh_tsu_sz))

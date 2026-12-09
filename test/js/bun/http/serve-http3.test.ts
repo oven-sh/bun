@@ -2560,6 +2560,118 @@ describe("Bun.serve HTTP/3 request validation", () => {
   });
 });
 
+// ls-qpack records every encoded field in a history that it reads only to fill
+// the dynamic table. It grows that history 4 elements at a time with a full
+// copy: the first header block of N fields on a connection cost N^2 / 8
+// copies, and a later block found the history already grown. Bun.serve and
+// node:quic encode without a dynamic table, and lsquic is patched to give such
+// an encoder no history.
+//
+// `set-cookie` is the one name that a Headers object keeps as separate fields.
+// An empty value is in the QPACK static table, and the history skips those.
+describe("Bun.serve HTTP/3 response header blocks of many fields", () => {
+  test("the first block of a connection takes the CPU time of the next one", async () => {
+    // A history that grows takes a release build 170 ms for this many fields, and 44 ms for
+    // half as many, which is under the limit below.
+    const fields = 32_000;
+    await withCustomServer(
+      `
+      const headers = new Headers();
+      for (let i = 0; i < ${fields}; i++) headers.append("set-cookie", "a");
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls: ${JSON.stringify(tls)},
+        http3: true,
+        routes: {
+          // A static route, so that a request costs little more than the encoding of its response.
+          "/block": new Response("ok", { headers }),
+          "/cpu": () => {
+            const { user, system } = process.cpuUsage();
+            return new Response(String(user + system));
+          },
+        },
+      });
+      console.error("PORT=" + server.port);
+      ${STOP_ON_STDIN_END}
+      `,
+      async port => {
+        let first = Infinity;
+        let second = Infinity;
+        // The best of two connections, so that a busy machine does not decide the result.
+        for (let connection = 0; connection < 2; connection++) {
+          await using endpoint = new QuicEndpoint();
+          const client = await connect(`127.0.0.1:${port}`, {
+            endpoint,
+            servername: "localhost",
+            verifyPeer: "manual",
+            transportParams: { maxIdleTimeout: 5 },
+            onerror() {},
+          } as SessionOptions);
+          client.closed.catch(() => {});
+          await client.opened;
+          const get = async (path: string) => {
+            let status = "";
+            const stream = await client.createBidirectionalStream({
+              headers: requestHeaders(path),
+              onheaders(received) {
+                status = received[":status"] as string;
+              },
+            });
+            stream.closed.catch(() => {});
+            let body = "";
+            for await (const batch of stream as AsyncIterable<Uint8Array[]>) {
+              for (const chunk of batch) body += Buffer.from(chunk).toString("latin1");
+            }
+            return `${status} ${body}`;
+          };
+          const cpu = async () => Number((await get("/cpu")).slice("200 ".length));
+
+          const start = await cpu();
+          const firstBlock = await get("/block");
+          const between = await cpu();
+          const secondBlock = await get("/block");
+          const end = await cpu();
+          // A field takes 3 bytes: the static index of its name, the length of its value, the value.
+          expect({ firstBlock, secondBlock, allFieldsSent: client.stats.bytesReceived > 2 * 3 * fields }).toEqual({
+            firstBlock: "200 ok",
+            secondBlock: "200 ok",
+            allFieldsSent: true,
+          });
+          first = Math.min(first, between - start);
+          second = Math.min(second, end - between);
+          if (!client.destroyed) client.close().catch(() => {});
+        }
+        // In microseconds. The two are about equal when the cost is linear in the fields. A
+        // history that grows makes the first 50 times the second, or more. A coarse clock can
+        // report 0 for the second, so it counts as 10 ms at least.
+        expect(first).toBeLessThan(5 * Math.max(second, 10_000));
+      },
+    );
+  });
+
+  test("every field arrives", async () => {
+    const cookies = Array.from({ length: 2_000 }, (_, i) => `c${i}=v`);
+    await using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls,
+      http3: true,
+      fetch() {
+        const headers = new Headers();
+        for (const cookie of cookies) headers.append("set-cookie", cookie);
+        return new Response("ok", { headers });
+      },
+    });
+    const res = await fetchH3(server.port!, "/");
+    // Not toEqual(cookies): a mismatch would print the values.
+    expect({ status: res.status, intact: Bun.deepEquals(res.headers.getSetCookie(), cookies) }).toEqual({
+      status: 200,
+      intact: true,
+    });
+  });
+});
+
 // RFC 9110 section 10.1.1: a client that sent Expect: 100-continue can hold the
 // request content until it has the 100. The handler answers only when it has
 // all of the content, so the client ends the request only if the 100 arrived

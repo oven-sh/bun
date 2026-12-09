@@ -986,6 +986,63 @@ test("strips leading and trailing whitespace from a response field value", async
   }
 });
 
+// fetch's QPACK encoder has a dynamic table. Bun.serve's and node:quic's have
+// none, and lsquic is patched to give only those no history of sent fields.
+// ls-qpack reads the history to tell which entries of the table are in use.
+// An encoder with a table and no history takes all of them as in use: it keeps
+// the first set of fields below in the table, and the second set does not fit.
+test("sends a repeated request field as a reference to the QPACK dynamic table", async () => {
+  const sessions: any[] = [];
+  const origin = await listen(
+    async (session: any) => {
+      sessions.push(session);
+      session.onstream = (stream: any) => stream.closed.catch(() => {});
+      await session.closed.catch(() => {});
+    },
+    {
+      sni: { "*": { keys: [createPrivateKey(tls.key)], certs: [Buffer.from(tls.cert)] } },
+      transportParams: { maxIdleTimeout: 5 },
+      onheaders(this: any) {
+        this.sendHeaders({ ":status": "204" }, { terminal: true });
+      },
+    },
+  );
+  try {
+    // The bytes of the QUIC packets that the origin received.
+    const received = () => sessions.reduce((bytes, session) => bytes + Number(session.stats.bytesReceived), 0);
+    // An entry takes about 141 bytes of the table: 32, the name and the value. ls-qpack stops
+    // inserting from a block once that block filled half of the 4,096 bytes.
+    const fields = (name: string, count: number) =>
+      Object.fromEntries(
+        Array.from({ length: count }, (_, i) => [
+          `${name}-${i}`,
+          Buffer.alloc(100, `${i}abcdefghijklmnopqrstuvwxyz`).toString(),
+        ]),
+      );
+    // What each of `requests` requests with these fields adds to the bytes received.
+    const send = async (headers: Record<string, string>, requests: number) => {
+      const cost: number[] = [];
+      for (let request = 0; request < requests; request++) {
+        const before = received();
+        const res = await fetch(`https://127.0.0.1:${origin.address!.port}/`, { ...h3, headers });
+        await res.arrayBuffer();
+        cost.push(received() - before);
+      }
+      return cost;
+    };
+    const first = await send(fields("x-field", 12), 6);
+    const second = await send(fields("x-later", 13), 8);
+    // One connection, so the table had the first set when the second one came.
+    expect(sessions.length).toBe(1);
+    // A set takes more than 1,000 bytes as literals, and 2 bytes for each field as references.
+    expect(Math.min(...first.slice(3))).toBeLessThan(300);
+    expect(Math.min(...second.slice(3))).toBeLessThan(300);
+  } finally {
+    // Not close(): it waits for the session that fetch() keeps in its pool.
+    await origin.destroy();
+  }
+});
+
 test("a gzip body that waits for its consumer ends at its Content-Length, with the stream still open", async () => {
   const size = 768 * 1024;
   const wire = gzipSync(Buffer.alloc(size));

@@ -1702,7 +1702,8 @@ if (cluster.isPrimary) {
     await new Promise(resolve => server.close(resolve));
     console.log("a file opened before the primary's close() is a file:", fs.fstatSync(file).isFile());
     console.log("client after the primary's close():", await get(port));
-    worker.kill();
+    // One that disconnected ends by itself, and LeakSanitizer complains if it is killed on the way.
+    if (worker.isConnected()) worker.kill();
   });
 } else {
   const server = http.createServer((req, res) => res.end("worker"));

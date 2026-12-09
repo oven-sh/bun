@@ -1115,6 +1115,7 @@ impl<'s> Program<'s> {
             references_of_declared_aliases: Default::default(),
             types_obtained_in_visit: Vec::new(),
             types_obtained_earlier: Default::default(),
+            types_built_from: Default::default(),
             relations_of_this_task: Default::default(),
             relations_of_query: Default::default(),
             spare_relations_of_query: Vec::new(),
@@ -2624,6 +2625,8 @@ pub struct Checker<'p, 's> {
     types_obtained_in_visit: Vec<TypeId>,
     /// What `note_types_obtained_in_visit` has made of `types_obtained_in_visit`, and of how many entries of it.
     types_obtained_earlier: (FxHashMap<TypeId, u32>, usize),
+    /// What `Types::is_built_from` has answered since the visit of the file began.
+    types_built_from: FxHashMap<(TypeId, TypeId), bool>,
     /// How many times a base constraint was cut short, or an entry of `constraints_of_this_task` was read.
     constraint_cuts: std::cell::Cell<u64>,
     /// `Relation.size()`, indexed by `relate::Relation`: the entries of `relations` that this task has

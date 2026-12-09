@@ -5432,7 +5432,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// same height, exactly one is newer. Of two with different heights, the lower one is the newer only if
     /// `is_lower_made_later`.
     fn is_at_least_as_new(
-        &self,
+        &mut self,
         t: TypeId,
         run: &[TypeId],
         identity: RecursionId,
@@ -5471,7 +5471,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// The caller doesn't ask for a reference or a tuple. Whether one counts at all depends on whether a type node or an
     /// instantiation asked for it first (`Types::mark_from_type_node`), and so on the files that the task has checked.
     fn is_lower_made_later(
-        &self,
+        &mut self,
         lower: TypeId,
         older: &[TypeId],
         stacks: [&[(TypeId, u32)]; 2],
@@ -5481,7 +5481,87 @@ impl<'p, 's> Checker<'p, 's> {
         };
         pushed_at(lower, stacks) > pushed_at(higher, stacks)
             && self.obtained_at(lower).is_none()
-            && !(older.iter().rev()).any(|&it| self.types().is_built_from(it, lower))
+            && !(older.iter().rev()).any(|&it| self.is_built_from(it, lower))
+            && !self.is_written_in_earlier_file(lower, stacks)
+    }
+
+    /// `Types::is_built_from`, which walks all of `whole`. A comparison asks about the same two types at every level
+    /// below them.
+    fn is_built_from(&mut self, whole: TypeId, part: TypeId) -> bool {
+        if let Some(&known) = self.types_built_from.get(&(whole, part)) {
+            return known;
+        }
+        let is_built_from = self.types().is_built_from(whole, part);
+        self.types_built_from.insert((whole, part), is_built_from);
+        is_built_from
+    }
+
+    /// True if a declaration in a file that's checked before the visited one says `t`. tsgo has created `t` by then. A
+    /// task knows what the check of its own file has got, and nothing of what the checks of other files have. So this
+    /// reads how the comparison came to `t`: from a class, an interface, a type literal or a function type as it's
+    /// declared, through nothing but types that are built from `t`, which the declaration says too. What an
+    /// instantiation holds is created when a comparison first asks for it, and so is everything in a file that isn't
+    /// checked.
+    fn is_written_in_earlier_file(&mut self, t: TypeId, stacks: [&[(TypeId, u32)]; 2]) -> bool {
+        let Some(visited) = self.task.file else {
+            return false;
+        };
+        for stack in stacks {
+            let Some(at) = stack.iter().position(|it| it.0 == t) else {
+                continue;
+            };
+            let mut inner = t;
+            for &(before, _) in stack[..at].iter().rev() {
+                if let Some(file) = self.file_that_declares(before) {
+                    if file != visited
+                        && self.reports_semantic_errors(file)
+                        && self.files().rank_of_file(file) < self.files().rank_of_file(visited)
+                    {
+                        return true;
+                    }
+                    break;
+                }
+                if !self.is_built_from(before, inner) {
+                    break;
+                }
+                inner = before;
+            }
+        }
+        false
+    }
+
+    /// The file of the declaration of `t`, if `t` is a class, an interface, a type literal or a function type as it's
+    /// declared. The types of its members are then what the type nodes in the declaration say.
+    fn file_that_declares(&self, t: TypeId) -> Option<FileId> {
+        let is_identity = |mapper| self.types().mapping(mapper).iter().all(|p| p.0 == p.1);
+        match self.data(t) {
+            TypeData::Ref { target, args } => {
+                let is_as_declared = args.actual().is_some_and(|arguments| {
+                    arguments.iter().all(|&argument| match self.data(argument) {
+                        &TypeData::TypeParam(file, _, mapper) => {
+                            file == target.file && mapper == MapperId::IDENTITY
+                        }
+                        _ => false,
+                    })
+                });
+                let flags = self.files().flags(*target);
+                (is_as_declared && flags.intersects(SymFlags::CLASS | SymFlags::INTERFACE))
+                    .then_some(target.file)
+            }
+            &TypeData::Anon {
+                origin: Origin::TypeLiteral(file, _),
+                mapper,
+            } => is_identity(mapper).then_some(file),
+            &TypeData::Anon {
+                origin: Origin::Function(symbol),
+                mapper,
+            } => is_identity(mapper).then_some(symbol.file),
+            TypeData::Fns { decls, mapper } => decls
+                .first()
+                .filter(|_| is_identity(*mapper))
+                .map(|it| it.0),
+            _ => None,
+        }
     }
 
     /// The place in `types_obtained_in_visit` of the first type that is `t`, or that has `t` as a type argument or as a

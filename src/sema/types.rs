@@ -4148,7 +4148,12 @@ impl<'p, 's> Types<'p, 's> {
     /// others aren't entered.
     pub fn is_built_from(&self, whole: TypeId, part: TypeId) -> bool {
         let floor = self.rank(part).height;
+        if self.rank(whole).height <= floor {
+            return false;
+        }
+        // The first few are in `entered`, the rest in `entered_later`.
         let mut entered: SmallVec<[TypeId; 16]> = SmallVec::new();
+        let mut entered_later = crate::util::FxHashSet::default();
         let mut waiting: SmallVec<[TypeId; 16]> = SmallVec::new();
         waiting.push(whole);
         while let Some(next) = waiting.pop() {
@@ -4162,10 +4167,15 @@ impl<'p, 's> Types<'p, 's> {
                 if id == part {
                     return true;
                 }
-                if self.rank(id).height > floor && !entered.contains(&id) {
-                    entered.push(id);
-                    waiting.push(id);
+                if self.rank(id).height <= floor || entered.contains(&id) {
+                    continue;
                 }
+                if entered.len() < entered.inline_size() {
+                    entered.push(id);
+                } else if !entered_later.insert(id) {
+                    continue;
+                }
+                waiting.push(id);
             }
         }
         false

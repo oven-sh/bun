@@ -318,6 +318,7 @@ impl Checker<'_, '_> {
         self.types_obtained_in_visit.clear();
         self.types_obtained_earlier.0.clear();
         self.types_obtained_earlier.1 = 0;
+        self.types_built_from.clear();
         if let Some(previous) = self.task.file
             && previous != file
             && self.files().module(previous).is_leaf

@@ -533,7 +533,12 @@ impl ReadableStream {
     ) -> JsResult<JSValue> {
         let Some(store) = blob.store.get() else {
             let stream = ReadableStream::empty(cx.global())?;
-            let facts = blob.body_facts.get();
+            let mut facts = blob.body_facts.get();
+            // The empty stream has no place for the Blob's type. Alone, `STRING` would say text/plain for a Blob of another type.
+            let content_type = blob.content_type_slice();
+            if !content_type.is_empty() && content_type != &*bun_http_types::MimeType::TEXT.value {
+                facts.remove(BodyFacts::STRING);
+            }
             if !facts.is_empty() {
                 Self::set_body_facts(stream, facts);
             }

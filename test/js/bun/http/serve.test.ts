@@ -3086,8 +3086,8 @@ it("request body and signal life cycle", async () => {
 describe("content-type of a response without a body", () => {
   // A tee() branch is the program's stream: nothing says that its zero bytes were a string.
   const closedBranch = async () => {
-    const branch = new Response("").body!.tee()[0];
-    await new Promise(resolve => setImmediate(resolve));
+    const [branch, other] = new Response("").body!.tee();
+    await other.getReader().closed;
     return branch;
   };
 
@@ -3112,6 +3112,12 @@ describe("content-type of a response without a body", () => {
     [
       "the Blob of a tee() branch of an empty string that has closed",
       async () => new Response(await new Response(await closedBranch()).blob()),
+    ],
+    [
+      // An empty stream does not carry the type of its Blob, and that Blob is not text/plain.
+      "the stream of the Blob of an empty string with another type",
+      async () =>
+        new Response((await new Response("", { headers: { "content-type": "application/json" } }).blob()).stream()),
     ],
     [
       "an untyped ReadableStream",

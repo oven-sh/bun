@@ -635,7 +635,7 @@ fn transpile(
         allow_commonjs: true,
         inject_jest_globals: false,
         is_test_entry_point: false,
-        is_covered: false,
+        coverage: None,
         set_breakpoint_on_first_line: false,
         runtime_transpiler_cache: match RuntimeTranspilerCache::is_disabled() {
             true => None,

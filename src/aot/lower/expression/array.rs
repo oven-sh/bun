@@ -196,7 +196,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if !self.enter_nesting(hir[iterable].pos) {
             return;
         }
-        let counted = self.enter_counted_expression(iterable);
         match hir[iterable].kind {
             ExprKind::Array(elements) => {
                 for element in hir.ids(elements) {
@@ -218,7 +217,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
             _ => unreachable!("ends_in_array_literal has looked"),
         }
-        self.leave_counted_expression(counted);
         self.leave_nesting();
     }
 

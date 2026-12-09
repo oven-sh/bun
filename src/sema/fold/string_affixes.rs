@@ -769,9 +769,9 @@ fn returns_parameter_as_default(hir: &File<'_>, bound: &Bound<'_>, function: FnI
         return false;
     }
     let returned = match function.body {
-        FnBody::Expr(returned) => returned,
+        FnBody::Expr(returned) => hir.without_counters(returned),
         FnBody::Block(statements) => {
-            let mut statements = hir.ids(statements);
+            let mut statements = hir.statements_without_counters(statements);
             match (statements.next().map(|it| hir[it].kind), statements.next()) {
                 (Some(StmtKind::Return(returned)), None) if returned.is_some() => returned,
                 _ => return false,
@@ -780,10 +780,11 @@ fn returns_parameter_as_default(hir: &File<'_>, bound: &Bound<'_>, function: FnI
         FnBody::None => return false,
     };
     let names_parameter = |e: ExprId| {
-        let e = hir.skip_type_assertions(e);
+        let e = hir.skip_type_assertions(hir.without_counters(e));
         matches!(hir[e].kind, ExprKind::Ident(_)) && bound.binding(e) == Binding::Symbol(parameter)
     };
     let holds_parameter_as_default = |e: ExprId| {
+        let e = hir.without_counters(e);
         let ExprKind::Object(properties) = hir[hir.skip_type_assertions(e)].kind else {
             return false;
         };

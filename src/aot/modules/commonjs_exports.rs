@@ -1379,14 +1379,15 @@ impl Scan<'_, '_, '_> {
             return None;
         }
         match function.body {
-            FnBody::Expr(returned) => Some(returned),
-            FnBody::Block(statements) if statements.len() == 1 => {
-                match hir[hir.id_at::<StmtId>(statements, 0)].kind {
-                    StmtKind::Return(returned) => returned.some(),
+            FnBody::Expr(returned) => Some(hir.without_counters(returned)),
+            FnBody::Block(statements) => {
+                let mut statements = hir.statements_without_counters(statements);
+                match (hir[statements.next()?].kind, statements.next()) {
+                    (StmtKind::Return(returned), None) => returned.some(),
                     _ => None,
                 }
             }
-            FnBody::Block(_) | FnBody::None => None,
+            FnBody::None => None,
         }
     }
 

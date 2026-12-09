@@ -1527,6 +1527,9 @@ pub struct Call {
 /// [`Call::close_pos`] of a tagged template whose last piece of text is missing or unterminated (`callIsIncomplete`).
 pub const INCOMPLETE_TEMPLATE: u32 = u32::MAX - 1;
 
+/// [`Call::close_pos`] of what adds to a counter of `bun test --coverage`. The callee is its number.
+pub const COUNTS_COVERAGE: u32 = u32::MAX - 2;
+
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum PropKey {
     None,
@@ -3777,6 +3780,20 @@ impl FileBuilder {
     pub fn pat(&mut self, kind: PatKind, pos: u32, end: u32) -> PatId {
         self.add_pat_node(Pat { kind, pos, end })
     }
+    pub fn add_count(&mut self, counter: u32, pos: u32) -> ExprId {
+        let number = ExprKind::Number(self.number(counter.into()));
+        let callee = self.expr(number, pos, pos);
+        let call = self.add_call(Call {
+            callee,
+            args: IdList::EMPTY,
+            type_args: ListAt::EMPTY,
+            close_pos: COUNTS_COVERAGE,
+            chain: Chain::No,
+            is_pure: false,
+        });
+        self.expr(ExprKind::Call(call), pos, pos)
+    }
+
     pub fn number(&mut self, value: f64) -> u32 {
         self.numbers.push(value);
         self.numbers.len() as u32 - 1

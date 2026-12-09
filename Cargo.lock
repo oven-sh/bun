@@ -441,6 +441,7 @@ version = "0.0.0"
 dependencies = [
  "bstr",
  "bun_ast",
+ "bun_base64",
  "bun_collections",
  "bun_core",
  "bun_glob",
@@ -451,10 +452,10 @@ dependencies = [
  "bun_resolver",
  "bun_sema",
  "bun_sema_parser",
- "bun_sort_by_number",
- "bun_sourcemap",
+ "bun_sort",
  "bun_sys",
  "bun_threading",
+ "bun_url",
 ]
 
 [[package]]

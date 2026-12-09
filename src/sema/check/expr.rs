@@ -123,6 +123,7 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         }
         let hir = self.hir(file);
+        let e = hir.without_counters(e);
         match hir[e].kind {
             ExprKind::Await(x) => {
                 let ty = self.quick_type_of_expr(file, x)?;
@@ -2158,6 +2159,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
             // `checkCallExpression`: the type of a `require` call is the module.
             // `resolveExternalModuleTypeByLiteral`
+            ExprKind::Call(c) if hir[c].close_pos == crate::hir::COUNTS_COVERAGE => {
+                (TypeId::VOID, false)
+            }
             ExprKind::Call(_) if self.is_commonjs_require(file, e) => {
                 // `getEmitSyntaxForUsageLocationWorker`. `require`'s argument resolves as CommonJS
                 // in every file.

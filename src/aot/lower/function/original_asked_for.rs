@@ -261,6 +261,7 @@ impl FileLowering<'_, '_, '_, '_> {
         for statement in hir.ids(list) {
             let declarations = match hir[statement].kind {
                 StmtKind::Var(declarations) => declarations,
+                StmtKind::Expr(it) if hir.is_count(it) => continue,
                 StmtKind::Directive { .. }
                 | StmtKind::Empty
                 | StmtKind::Debugger
@@ -290,7 +291,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 consts.consts.insert(
                     declaration.pat,
                     ConstOfPrefix {
-                        value: declaration.init,
+                        value: hir.without_counters(declaration.init),
                         is_dropped: are_declarations_dropped,
                         prefix,
                     },

@@ -1317,7 +1317,7 @@ impl Resolver<'_, '_> {
 
     fn step_to_keys_of_object(&self, object: ExprId, walk: &mut WalkOverKeys) -> bool {
         let (hir, bound) = (self.input.hir, self.input.bound);
-        let object = hir.skip_type_assertions(object);
+        let object = hir.skip_type_assertions(hir.without_counters(object));
         if !walk.objects_seen.insert(object) {
             return true;
         }

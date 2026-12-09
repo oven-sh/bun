@@ -130,15 +130,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         declaration: VarDeclId,
         behind: IdList<StmtId>,
     ) {
-        let Some(initializer) = self.file.hir[declaration].init.some() else {
-            return self.lower_counted_declaration(declaration, behind);
-        };
-        let counted = self.enter_counted_expression(initializer);
-        self.lower_counted_declaration(declaration, behind);
-        self.leave_counted_expression(counted);
-    }
-
-    fn lower_counted_declaration(&mut self, declaration: VarDeclId, behind: IdList<StmtId>) {
         let (hir, bound) = (self.file.hir, self.file.bound);
         let decl = hir[declaration];
         if decl.flags.contains(Flags::AMBIENT) || self.is_unread_export(decl.pat) {

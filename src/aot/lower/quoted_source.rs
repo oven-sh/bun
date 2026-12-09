@@ -671,7 +671,7 @@ impl Printer<'_, '_, '_, '_, '_> {
         let hir = self.file.hir;
         let mut open: SmallVec<[OpenOperator; 2]> = SmallVec::new();
         loop {
-            expression = self.file.skip_type_syntax(expression);
+            expression = self.file.skip_what_is_not_printed(expression);
             let ExprKind::Binary { op, left, right } = hir[expression].kind else {
                 self.expression(expression, level, around);
                 break;
@@ -686,7 +686,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             }
             let known = match op {
                 BinOp::And | BinOp::Or | BinOp::Nullish => {
-                    self.constant_of(self.file.skip_type_syntax(left))
+                    self.constant_of(self.file.skip_what_is_not_printed(left))
                 }
                 _ => None,
             };
@@ -709,13 +709,15 @@ impl Printer<'_, '_, '_, '_, '_> {
             }
             let names_callee = || {
                 matches!(
-                    hir[self.file.skip_type_syntax(right)].kind,
+                    hir[self.file.skip_what_is_not_printed(right)].kind,
                     ExprKind::Dot { .. } | ExprKind::Index { .. } | ExprKind::Ident(_)
                 )
             };
             if op == BinOp::Comma
                 && self.minifies_syntax()
-                && self.constant_of(self.file.skip_type_syntax(left)).is_some()
+                && self
+                    .constant_of(self.file.skip_what_is_not_printed(left))
+                    .is_some()
                 && !names_callee()
             {
                 expression = right;
@@ -724,7 +726,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             let own = level_and_text_of(op).0;
             let begins_with_literal = self.brace_would_open_block()
                 && matches!(
-                    hir[self.file.skip_type_syntax(left)].kind,
+                    hir[self.file.skip_what_is_not_printed(left)].kind,
                     ExprKind::Object(_)
                 );
             let wraps =
@@ -740,7 +742,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             }
             let is_and_or_or = |operand: ExprId| {
                 matches!(
-                    hir[self.file.skip_type_syntax(operand)].kind,
+                    hir[self.file.skip_what_is_not_printed(operand)].kind,
                     ExprKind::Binary {
                         op: BinOp::And | BinOp::Or,
                         ..
@@ -756,7 +758,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 }
             }
             if op == BinOp::Pow {
-                let base = self.file.skip_type_syntax(left);
+                let base = self.file.skip_what_is_not_printed(left);
                 let is_prefixed = matches!(
                     hir[base].kind,
                     ExprKind::Await(_)
@@ -952,7 +954,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 let wraps = self.begin_link(chain, &mut around);
                 let start = around.start_of_new.unwrap_or(self.text.len());
                 self.expression(obj, Level::Postfix, around);
-                let name = match self.constant_of(self.file.skip_type_syntax(index)) {
+                let name = match self.constant_of(self.file.skip_what_is_not_printed(index)) {
                     Some(Constant::String(text)) => Some(self.file.queries.atom_bytes(text)),
                     _ => None,
                 };
@@ -1030,7 +1032,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             }
             ExprKind::Cond { test, branches }
                 if let Some(is_truthy) = self
-                    .constant_of(self.file.skip_type_syntax(test))
+                    .constant_of(self.file.skip_what_is_not_printed(test))
                     .and_then(|known| {
                         is_truthy(known, |text| self.file.queries.atom_bytes(text).is_empty())
                     }) =>
@@ -1154,7 +1156,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 let start = self.text.len();
                 match hir[function].body {
                     FnBody::Expr(body) => self.arrow(function, body),
-                    FnBody::Block(statements) if statements.is_empty() => {
+                    FnBody::Block(all) if hir.ids(all).all(|it| hir.is_count_statement(it)) => {
                         self.function_without_statements(function)
                     }
                     FnBody::None | FnBody::Block(_) => self.gaps += 1,
@@ -1262,9 +1264,19 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
         end <= line.1
     }
 
+    fn skip_what_is_not_printed(&self, mut expression: ExprId) -> ExprId {
+        loop {
+            let typed = self.skip_type_syntax(expression);
+            expression = self.hir.without_counters(typed);
+            if expression == typed {
+                return expression;
+            }
+        }
+    }
+
     #[inline]
     fn skip_to_written_expression(&self, expression: ExprId) -> ExprId {
-        let written = self.skip_type_syntax(expression);
+        let written = self.skip_what_is_not_printed(expression);
         match self.hir[written].kind {
             ExprKind::Cond { .. } => {
                 skip_to_written_use(self.hir, |name| self.queries.atom_bytes(name), written)
@@ -1321,7 +1333,7 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
             }
             ExprKind::Fn(function) => match self.hir[function].body {
                 FnBody::Expr(_) => true,
-                FnBody::Block(statements) => statements.is_empty(),
+                FnBody::Block(all) => (self.hir.ids(all)).all(|it| self.hir.is_count_statement(it)),
                 FnBody::None => false,
             },
             ExprKind::Class(_)

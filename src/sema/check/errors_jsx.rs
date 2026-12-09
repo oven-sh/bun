@@ -365,6 +365,7 @@ impl Checker<'_, '_> {
     /// `checkGrammarJsxExpression` for an expression in braces.
     fn check_grammar_jsx_expression(&mut self, file: FileId, x: ExprId) -> bool {
         let hir = self.hir(file);
+        let x = hir.without_counters(x);
         let is_comma_sequence = x.is_some()
             && !is_parenthesized(hir, x)
             && matches!(

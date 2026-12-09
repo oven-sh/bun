@@ -92,7 +92,6 @@ function f(v: any, g: any) {
   r = v ? «1»(g)<any> : «1»(g)\`\`;
   r = v ? «1»@g class {} : «1»r;
   r = [v, («2»v || «1»g) as any];
-  r = (v«1»?.a!«0»?.b)«0»?.c;
 }
 f(1, Object);
 f(null, Object);
@@ -129,7 +128,7 @@ function attempt(f) {
 }
 // What comes first throws.
 attempt((v, n) => fail()(«0»v || «0»n));
-attempt((v, n) => v«1»?.a.b(«0»v || «0»n));
+attempt((v, n) => v?.a.b(«0»v || «0»n));
 attempt((v, n) => (fail().a = «0»v || «0»n));
 attempt((v, n) => fail() + («0»v || «0»n));
 attempt((v, n) => fail()\`\${«0»v || «0»n}\`);
@@ -158,36 +157,20 @@ f(0, {});
 f(1, { b: 1 });
 f(1, { b: 1 });
 `,
+  // `?.` is no branch.
   "chains.js": `
 function f(o) {
   let r;
-  r = o«2»?.a;
-  r = o«2»?.a«1»?.b;
-  r = o«2»?.a«1»?.b.c(«1»o && «1»1);
-  r = o«2»?.["a"];
-  r = o«2»?.f«0»?.();
-  r = (o«2»?.a)«1»?.b;
-  r = ((o«2»?.a)«1»?.b)«1»?.["c"];
-  r = (o«2»?.f)«0»?.();
-  r = (o«2»?.toString())«2»?.a;
-  r = (o«2»?.valueOf().f)«0»?.();
-  r = (o«2»?.a«1»?.b.c())«0»?.();
-  r = («3»o || «1»r)«2»?.a;
-  r = (o«2»?.[String("a")]«1»?.b)«1»?.c;
-  try {
-    r = (o«2»?.a).b«1»?.c;
-  } «2»catch {}
-  r = «3»o«2»?.a && «1»1;
-  r = «3»o«2»?.a ?? «2»1;
-  r = o
-    «2»?.a /* ?. */
-    «1»?.b;
-  r = /a/«3»?.test("a");
-  delete o«2»?.z;
+  r = o?.a?.b.c(«1»o && «1»1);
+  r = o?.[o.a ? «1»"a" : «1»"b"];
+  r = («3»o || «1»r)?.a;
+  r = «3»o?.a && «1»1;
+  r = «3»o?.a ?? «2»1;
+  switch (o) { «0»case («3»"a"?.length && «3»1): }
 }
-f({ a: { b: { c() {} } } });
-f({ a: null });
 f(null);
+f({});
+f({ a: { b: { c() {} } } });
 `,
   "defaults.js": `
 function parameters(a = «1»1, { b = «2»2 } = «2»{}, [c = «2»3] = «2»[]) {
@@ -269,7 +252,7 @@ function f(v, o) {
       return;
     «0»case «3»o && «2»o.a:
       break;
-    «0»case o«2»?.a:
+    «0»case o?.a:
       break;
     «0»case (o ??= «1»{}):
   }
@@ -307,7 +290,6 @@ class Fields {
   static none: any;
   a = «2»Fields.none ?? «2»1;
   static b = «1»this.none || «1»2;
-  #c = Fields.none«0»?.c;
   @mark d = «2»Fields.none ?? «2»3;
   accessor e = «2»Fields.none ?? «2»4;
   [«1»mark.name || «0»"f"] = 5;
@@ -333,12 +315,10 @@ function inlined(v: any, o: any, t = «3»M) {
   r = L ? «3»v : «0»1;
   r = «3»L && «3»v;
   r = «3»!(«3»v || «2»o) ?? «0»L;
-  r = o«2»?.[L];
-  r = [o«2»?.[KEY], o«2»?.[Mode.C], o«2»?.["a" + "b"], «3»o && «2»o[KEY]];
-  r = (o«2»?.toString as any)«2»?.name;
+  r = «3»o && «2»[o[KEY]];
   r ??= «1»L;
-  r = (/* istanbul ignore next */ <any>o?.[v || L])«0»?.name;
-  r = ((/* istanbul ignore next */ o?.[v || L]) as any)«0»?.name;
+  r = (/* istanbul ignore next */ <any>o?.[v || L])?.name;
+  r = ((/* istanbul ignore next */ o?.[v || L]) as any)?.name;
   const { x = «3»L } = «3»o ?? «1»{};
   r = «3»v && «1»process.env.NODE_ENV;
   r = «3»v && «1»import.meta.dir;
@@ -421,8 +401,6 @@ function nodes(v) {
   «1»if (v) v;
   /* istanbul ignore next */
   else v;
-  v /* istanbul ignore next */ ?.a;
-  v?./* istanbul ignore next */ a?.b(v || v);
   v ||= /* istanbul ignore next */ v || v;
   v /* istanbul ignore next */ ||= v;
   v /* istanbul ignore next */ &&= v;
@@ -442,7 +420,6 @@ function nodes(v) {
   [/* istanbul ignore next */ e = 1] = [];
   (/* istanbul ignore next */ ...[g = 1]) => g;
   e = (/* istanbul ignore next */ v && v) || «0»v;
-  e = (/* istanbul ignore next */ v?.a)«0»?.b;
   e = [/* istanbul ignore next */ v ? v : v];
   e = v ? /* istanbul ignore next */ (v) : «0»v;
   e = (/* istanbul ignore next */ Object(v || v)).a;
@@ -628,6 +605,9 @@ const Unnamed = «1»class { field = «0»1; static both = («1»one, two); };
 «1»enum Color { Red }
 «1»namespace Space.Inner { export const value = «1»1; }
 declare namespace Ambient { const value: 1; }
+namespace Types.Only { export type A = 1; }
+namespace Around { export namespace Types.Only { export type A = 1; } import alias = Space.Inner; }
+«1»namespace Beside { namespace Types.Only { export type A = 1; } «1»one; }
 async function stuck() { «1»await new Promise(() => {}); «0»one; }
 «1»stuck();
 function* generator() { «1»yield 1; «0»yield 2; }
@@ -701,6 +681,72 @@ function disposes() {
 export const value = «1»Inlined.A;
 import common = require("./common.cjs");
 «1»common;
+`,
+  "after-throw.ts": `
+function fails(): any { «7»throw 1; }
+function constant() { «1»fails(); «0»const enum E { A = 1 } }
+function enumeration() { «1»fails(); «0»enum E { A = 1 } }
+function unused() { «1»fails(); «0»"text"; «0»1 + 1; const a = «0»1; }
+function returns() { «1»fails(); «0»return undefined; }
+function breaks() { «1»switch (1) { case 1: { «1»fails(); «0»break; } } }
+function continues() { «1»for (;;) { «1»fails(); «0»continue; } }
+function declares() { «1»fails(); «0»class A {} }
+«1»for (const it of [constant, enumeration, unused, returns, breaks, continues, declares]) «7»try { «7»it(); } catch {}
+`,
+  // What has another meaning next to other code.
+  "shapes.ts": `
+function same(actual: unknown, expected: unknown) { «14»if (String(actual) !== expected) «0»throw new Error(String(actual)); }
+const names = «1»(...all: any[]) => «7»all.map(it => «21»it.name);
+const named = «1»(value: any, context: any) => { «6»value.seen = context.name; };
+{
+  let a = «1»() => {}, b = «1»() => {}, c = («1»function () {}), d = «1»class {}, e = «1»(() => {}) as any;
+  «1»same(names(a, b, c, d, e), "a,b,c,d,e");
+}
+{
+  let a, b, c = «1»1 as any;
+  «1»a ??= () => {}, b ||= class {}, c &&= function () {};
+  «1»same(names(a, b, c), "a,b,c");
+}
+{
+  let { a = () => {} } = «1»{} as any, [b = class {}] = «1»[], c, d;
+  «1»({ c = () => {} } = {} as any), ([d = () => {}] = []);
+  «1»same(names(a, b, c, d), "a,b,c,d");
+}
+«1»same(((a = () => {}, { b = () => {} } = {} as any) => «1»names(a, b))(), "a,b");
+«1»class Fields { a = «1»() => {}; static b = «1»() => {}; static ["c"] = «1»class {}; static #d = «1»() => {}; static e = «1»Fields.#d; }
+«1»same(names(new Fields().a, Fields.b, Fields.c, Fields.e), "a,b,c,#d");
+{
+  const a = «1»null ?? (() => {}), b = «1»a ? () => {} : 0;
+  «1»same(names(a, b), ",");
+}
+{
+  let z = «1»0, a = «1»@named class {}, { b = @named class {} } = «1»{} as any, [c = @named class {}] = «1»[] as any, d, e;
+  «1»({ d = @named class {} } = {} as any), ([e = @named class {}] = []);
+  «1»class F { static f = «1»@named class {}; }
+  «1»same([a, b, c, d, e, F.f].map((it: any) => «6»it.seen), "a,b,c,d,e,f");
+}
+«1»same(names(Moved), "Moved");
+«1»class Moved { static a = «1»1; static b = «1»() => {}; }
+const self = «1»{ get() { «3»return typeof this; } };
+«1»same([(self.get)(), (self && self.get)(), (self ? self.get : 0 as any)()], "object,undefined,undefined");
+«1»same(typeof require(self ? "node:fs" : self && names ? "node:os" : "node:path").readFileSync, "function");
+«1»same(require.resolve(self && !names ? "node:fs" : "node:os"), "node:os");
+function dangling(a, b) { «2»if (a) { «1»if (b) «0»return 1; } else «1»return 2; «1»return 4; }
+«1»same([dangling(0, 0), dangling(1, 0)], "2,4");
+«1»same((null ?? (0 || 1)) + ((0 || null) ?? 1), "2");
+«1»same((() => «1»undefined)(), "undefined");
+export {};
+`,
+  "shapes.cjs": `
+function strict() { "use strict"; «1»return this; }
+«1»if (strict()) «0»throw new Error("It is not strict");
+«1»if (module) function inBody() {}
+«1»label: function labeled() {}
+«1»outer: «1»inner: «1»for (;;) «1»for (;;) «1»break outer;
+«1»do «1»module; while (0);
+«1»switch (1) { case 1: { «1»module; } }
+«1»with ({ get a() { «0»throw 1; } }) var a = «1»1;
+«1»try { «1»with (new Proxy({}, { has() { «1»throw 1; } })) var b = «0»1; } catch {}
 `,
   "hints.js": `
 /* istanbul ignore next */
@@ -809,187 +855,73 @@ function body() /* istanbul ignore next */ «body 0»{}
 /** At the end of each line that `lcov.info` lists. */
 export const lines: Record<string, string> = {
   "lines.ts": `
+"use strict";
+import "./alone.js";
 export
-async function«1»
-split() {}«1»
-split();«1»
-const Class =«1»
+async function
+split(
+  a = 1,
+) {}
+split(«1»
+  0 || 1,
+);
+const Class =
   class {«1»
-    static field«1»
+    static field
       = 1;«1»
+    other = 2;«0»
+    bare;
+    method() {}
   };
-new Class(«1»
-);«1»
 enum Color {«1»
-  Red,«1»
+  Red,
 }
 abstract class Types {«1»
-  [key: string]: unknown;
-  [Symbol.iterator](): void;
-  [Symbol.iterator]() {}«1»
   declare a: number;
-  abstract b: number;
 }
-Object(«1»
-  0 || 1,«1»
-);«1»
 for («1»
   let i = 0;«1»
-  i <«1»
-  0;«1»
-  i++«0»
+  i < 0;
+  i++
 ) split();«0»
-do {«1»
-} while (
-  0«1»
-);
+let i = 0;«1»
+while (i < 2)«1»
+  i++;«2»
+while (true) if (!i--) break;«3»
+if (!i) split();«1»
+const unused =
+  () => 1;«1»
+const later = () =>«1»
+  1;«0»
 try {«1»
-  (null as any).a;«1»
-  let unset;«0»
+  [«1»
+    (null as any).a,
+    split(),
+  ];
+  let unset;
   {
     unset;«0»
   }
-  let last;«0»
-} catch {}«1»
-<any>"/* c8 ignore next */";«1»
-`,
-  "lines.js": `
-"use strict";«1»
-Object({«1»
-  get a() {},«0»
-  set a(v) {},«0»
-});«1»
-Object([«1»
-  ,
-]);«1»
-try {«1»
-} finally {«1»
-}
-let i = 0;«1»
-while (i < 2)«3»
-  i++;«2»
-do i--;«2»
-while (i);«2»
-for (; i < 2; i++);«3»
-for (;;) break;«1»
-while (true) if (!i--) break;«3»
-null«1»
-  ?.a;«0»
-i ||=«1»
-  0;«0»
-(«1»
-  i«1»
-) ||= 0;«0»
-function defaults(«1»
-  {«1»
-    a,«1»
-  } = {},«0»
-  [«1»
-    b,«1»
-  ] = [],«0»
-) {}
-defaults({}, []);«1»
-try {«1»
-  («1»
-    null.a«1»
-  ) ? 1 : 2;«0»
-} catch {}«1»
-const unused =«1»
-  () => 1;«0»
-Object([{ a: new Object(Object ||«1»
-  1) }]);«0»
-Object(Object ||«1»
-  1) || 1;«0»
-for (; !Object(Object ||«1»
-  1); i) {}«0»
-Object(Object || {«1»
-}) || 1;«1»
-Object({«1»
-}); (function () {});«1»
-if (!Object({«1»
-})) i;«0»
-/* c8 ignore next */
-Object()«1»
-  || 1;«0»
-/* c8 ignore next */
-i ||=«1»
-  1;«0»
-/* c8 ignore next 2 */
-Object()
-  || 1;
-/* c8 ignore next */
-Object(«1»
-) || 1;«1»
-Object || [«1»
-], Object;«1»
-[i =«1»
-  1] = [i];«1»
-class Fields { m() {«1»
-  i; } a;«0»
-  b; }«1»
-class More {«1»
-  a; m() {} }«0»
-null«1»
-  // istanbul ignore next
-  ?.a;
-try {«1»
 } catch {
-  // istanbul ignore next
+} finally {
 }
+/* c8 ignore next */
+Object(
+) || 1;
+<any>"/* c8 ignore next */";«1»
+i;«1»
+export { i };
 `,
   "alone.js": `
-let unset;«1»
-`,
-  "types.tsx": `
-Object<«1»
-  string
->(1);«1»
+let unset;
 `,
   "text.jsx": `
 /** @jsxRuntime classic */
 /** @jsx Object */
 <p>«1»
-  text«1»
-  <b />«1»
-  /* c8 ignore next */«1»
-</p>;«1»
+  /* c8 ignore next */
+</p>; Object();«1»
 `,
-};
-
-/** What `bun build` writes in another way, or leaves out. */
-export const bundled: Record<string, string> = {
-  "statements/exports.cjs": `«1»exports.one = function () { «4»return Object; };`,
-  "statements/rewritten.js": `
-    import { one } from "./exports.cjs";
-    const unused = «1»[];
-    const flipped = «1»c => «1»"a" == c;
-    «1»flipped();
-    const curried = «1»() => «1»c => «0»"a" == c;
-    «1»curried();
-    function operand() { «1»Object(); const a = «1»one(); «1»return typeof a; }
-    function right() { «1»Object(); const a = «1»one(); «1»return "" + a; }
-    function callee() { «1»Object(); const A = «1»one(); «1»return new A(); }
-    function parenthesized(b) { «1»Object(); const a = «1»b = one(); «1»return "" + a; }
-    function base() { const a = «1»1; const none = «1»null; «1»return class extends none {}; }
-    async function awaited() { «1»Object(); const a = «1»Object(); «1»return await a; }
-    «1»try { «1»Object.none(); «0»Object(); } catch {}
-    «1»operand(), right(), callee(), parenthesized(), base(), awaited();
-    const last = «1»typeof one;`,
-  "statements/inlined.js": `
-    function arm(v) { const a = «1»1; «1»return v ? a : 2; }
-    function assigned(v) { const a = «1»1; «1»while (v) «0»v = a; }
-    function tested(v) { const a = «1»1; const b = «1»2; «1»switch (v) { case a: case b: case 3: } }
-    «1»arm(), assigned(), tested();`,
-  "branches/folded.js": `
-    const all = (v, w) => [[1 ? 1 : 2], v[1 ? "a-b" : "c"], v.apply(v, 1 ? [] : 0), (w += 1 ? v + "!" : 0)];
-    switch (all(Object)) { «0»case 1 ? 1 : 0: «0»case 2: «0»case 3: Object(); }`,
-  "branches/flipped.js": `«0»«1»if («1»Object.none && "object" == typeof Object) Object();`,
-  "branches/member.js": `import * as all from "../statements/exports.cjs";\nglobalThis.member = «1»Object.none ?? «1»all.one;`,
-  "statements/after-declaration.js": `const kept = «1»Object();\nconst dropped = «1»1;`,
-  // Nothing says whether control gets there.
-  "statements/after-if.js": `«1»if (Object.none) «0»throw 1;\nconst dropped = 1;`,
-  "lines/directive.js": `"use strict";«1»\nObject();«1»\n`,
-  "functions/accessor.js": `({ set a(v) «set a 1»{} }).a = 1;`,
 };
 
 export const statementsWithExperimentalDecorators = `

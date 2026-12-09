@@ -56,7 +56,6 @@ use crate::ir::{DeclaredType, ModuleId, PropertyKey, PropertyKeyId, StringId, We
 use crate::known_helpers::KnownHelpers;
 use crate::load::contents::FixedBuiltins;
 use crate::load::hoisted_mocks::shown_name_of_namespace;
-use crate::load::sources::parsed_source;
 use crate::load::test_runner_names::written_name_of_local;
 use crate::load::{self, Sources};
 use crate::modules::{CommonJsExports, KnownMemberValues, KnownObjects, ModuleGraph, ModuleRef};
@@ -243,7 +242,7 @@ pub(crate) struct FileLowering<'a, 'c, 'p, 's> {
     pub(in crate::lower) statements_that_nest: OnceCell<StatementsThatNest>,
     pub(in crate::lower) values_that_consts_were_followed_to: ValuesThatConstsWereFollowedTo,
     pub(in crate::lower) consts_of_prefixes: ConstsOfPrefixes,
-    pub(in crate::lower) counted_places: Option<CountedPlaces>,
+    pub(in crate::lower) counted_places: Option<CountedPlaces<'a>>,
     pub(in crate::lower) quoted_sources: QuotedSources,
     pub(in crate::lower) written_path: Vec<u8>,
     pub(in crate::lower) known_helpers_lowered: KnownHelpersLowered,
@@ -357,21 +356,7 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
             analysis: scopes,
             fields_under_signed_members,
         } = scopes;
-        let counted_places = is_counted.then(|| {
-            let (path, loader) = (
-                bun_paths::to_native(inputs.sources.diagnostic_path(file)),
-                inputs.sources.loader(file),
-            );
-            let source = parsed_source(queries.files(), file);
-            let is_rewritten = source.is_some_and(|it| it.has_compiled_components);
-            CountedPlaces::find(
-                hir,
-                &compiled.analysis.decisions,
-                &path,
-                loader,
-                is_rewritten,
-            )
-        });
+        let counted_places = inputs.sources.counted(file).map(CountedPlaces::of);
         let simplified_expressions = match shared {
             Some(shared) => Arc::clone(&shared.simplified_expressions),
             None if is_counted => Arc::default(),

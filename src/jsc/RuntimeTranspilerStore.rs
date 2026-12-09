@@ -632,7 +632,7 @@ impl TranspilerJob {
             allow_commonjs: true,
             inject_jest_globals: transpiler.options.rewrite_jest_for_tests,
             is_test_entry_point: false,
-            is_covered: coverage.is_some(),
+            coverage: coverage.map(|it| it.find_places()),
             set_breakpoint_on_first_line: debugger()
                 .is_some_and(|d| d.set_breakpoint_on_first_line)
                 && is_main
@@ -732,7 +732,7 @@ impl TranspilerJob {
             this.resolved_source = ResolvedSource {
                 source_code: String::clone_latin1(&parse_result.source.contents),
                 already_bundled: true,
-                coverage: loading.and_then(|it| it.count_bundle(&parse_result.source.contents)),
+                coverage: coverage.map(|it| it.count_as_written(&parse_result.source.contents)),
                 bytecode_cache,
                 is_commonjs_module,
                 tag: this_tag,
@@ -826,7 +826,7 @@ impl TranspilerJob {
                 js_printer::Format::EsmAscii,
                 &mapper,
                 module_info.as_deref_mut(),
-                coverage.as_mut().map(|it| &mut it.printing),
+                coverage.as_mut().map(|it| &mut it.placed),
             )
         };
         drop(data_url_body);

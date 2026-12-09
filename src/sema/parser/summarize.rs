@@ -5,8 +5,8 @@
 mod compile;
 
 pub use compile::{
-    CompileParseOptions, parse_appended_expressions, parse_for_compile, parse_for_compile_in,
-    with_file_as_written,
+    CompileParseOptions, parse_appended_expressions, parse_counted_for_compile, parse_for_compile,
+    parse_for_compile_in, with_file_as_written,
 };
 
 use crate::parser::FirstParseStage;

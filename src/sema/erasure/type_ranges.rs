@@ -358,6 +358,7 @@ impl<'a, 's> Finder<'a, 's> {
                 | StmtKind::With { body, .. } => [body, StmtId::NONE],
                 _ => continue,
             };
+            let bodies = bodies.map(|it| file.body_without_counters(it));
             for body in bodies.into_iter().filter_map(StmtId::some) {
                 if file.is_erased_statement(body) {
                     self.ends_of_statements.push(file[body].start);

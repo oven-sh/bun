@@ -11153,7 +11153,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let info = bound.fns[func.idx()];
         Some(match f.body {
-            FnBody::Expr(e) => (e, FlowId::NONE),
+            FnBody::Expr(e) => (hir.without_counters(e), FlowId::NONE),
             FnBody::Block(_) => {
                 let mut returns = bound.ids(info.returns);
                 let (Some(only), None) = (returns.next(), returns.next()) else {

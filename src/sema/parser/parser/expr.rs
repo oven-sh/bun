@@ -392,8 +392,49 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
     }
 
+    /// The counter before the current token.
+    #[inline(always)]
+    pub(crate) fn take_count(&mut self) -> Option<ExprId> {
+        self.coverage?;
+        self.take_count_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn take_count_slow(&mut self) -> Option<ExprId> {
+        let start = self.pos();
+        let reached = bun_ast::coverage::Event::Reached;
+        let counter = self.coverage?.counter_at(start, reached)?;
+        (core::mem::replace(&mut self.counted_token, start) != start)
+            .then(|| self.f.add_count(counter, start))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn counted_assignment_expression(&mut self, left: ExprId, allow_return_type: bool) -> ExprId {
+        if self.is_too_deep() {
+            return ExprId::NONE;
+        }
+        let (op, start) = (BinOp::Comma, self.pos());
+        let right = self.assignment_expression_or_higher(allow_return_type);
+        self.finish_expr(ExprKind::Binary { op, left, right }, start)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn counted_binary_expression(&mut self, left: ExprId, precedence: u8) -> ExprId {
+        if self.is_too_deep() {
+            return ExprId::NONE;
+        }
+        let (op, start, right) = (BinOp::Comma, self.pos(), self.binary_expression(precedence));
+        self.finish_expr(ExprKind::Binary { op, left, right }, start)
+    }
+
     /// `parseAssignmentExpressionOrHigher`
     pub(crate) fn assignment_expression_or_higher(&mut self, allow_return_type: bool) -> ExprId {
+        if let Some(count) = self.take_count() {
+            return self.counted_assignment_expression(count, allow_return_type);
+        }
         let (start, full) = (self.pos(), self.full_start());
         // Most arguments, elements and initializers are a name or a literal and nothing more.
         let Some(primary) = self.name_or_literal() else {
@@ -689,6 +730,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `parseBinaryExpressionOrHigher`
     #[inline]
     fn binary_expression(&mut self, precedence: u8) -> ExprId {
+        if let Some(count) = self.take_count() {
+            return self.counted_binary_expression(count, precedence);
+        }
         let start = self.pos();
         if self.token() == T::PrivateIdentifier && self.is_ecmascript {
             self.private_name_before_in(precedence);

@@ -204,6 +204,7 @@ impl<'p, 's> Checker<'p, 's> {
             return false;
         }
         let hir = self.hir(file);
+        let e = hir.without_counters(e);
         match hir[e].kind {
             // There is no case for an accessor.
             ExprKind::Fn(f) => {
@@ -320,7 +321,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let value = match func.body {
             FnBody::None => return None,
-            FnBody::Expr(body) => body,
+            FnBody::Expr(body) => hir.without_counters(body),
             FnBody::Block(_) => {
                 let bound = self.bound(file);
                 let mut returns = bound.ids(bound.fns[f.idx()].returns);
@@ -648,7 +649,9 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     pub fn resolved_signature(&mut self, file: FileId, call: ExprId) -> ResolvedCall {
-        if !self.iife_resolving.is_empty() && self.iife_resolving.contains(&(file, call)) {
+        if !self.iife_resolving.is_empty() && self.iife_resolving.contains(&(file, call))
+            || self.hir(file).is_count(call)
+        {
             return self.any_signature_while_arguments_are_checked();
         }
         if self.calls_to_resolve_afresh.is_some()

@@ -226,8 +226,8 @@ pub mod Runtime {
         /// This comment must never be used manually.
         pub dont_bundle_twice: bool,
 
-        /// The file is printed with `js_printer::Options::coverage`.
-        pub code_coverage: bool,
+        /// See `count_coverage`.
+        pub code_coverage: Option<(bun_ast::coverage::FindPlaces, bun_ast::Loader)>,
         /// If it were not for `code_coverage`.
         pub would_minify_syntax: bool,
 
@@ -313,7 +313,7 @@ pub mod Runtime {
                 auto_polyfill_require: false,
                 replace_exports: ReplaceableExportMap::default(),
                 dont_bundle_twice: false,
-                code_coverage: false,
+                code_coverage: None,
                 would_minify_syntax: false,
                 unwrap_commonjs_packages: &[],
                 commonjs_at_runtime: false,
@@ -355,6 +355,17 @@ pub mod Runtime {
             Some(Box::new(set))
         }
 
+        /// The tree gets the counters of `bun test --coverage`, and keeps its shape.
+        pub fn count_coverage(
+            &mut self,
+            find_places: bun_ast::coverage::FindPlaces,
+            loader: bun_ast::Loader,
+        ) {
+            self.code_coverage = Some((find_places, loader));
+            self.would_minify_syntax = core::mem::take(&mut self.minify_syntax);
+            self.dead_code_elimination = false;
+        }
+
         // The hashed field list is maintained by hand — keep it in sync with
         // the feature fields that affect transpiled output.
         //
@@ -392,7 +403,7 @@ pub mod Runtime {
             }
 
             // Another build may number the counters in another way.
-            if self.code_coverage {
+            if self.code_coverage.is_some() {
                 hasher.update(bun_core::Global::package_json_version_with_revision.as_bytes());
             }
 

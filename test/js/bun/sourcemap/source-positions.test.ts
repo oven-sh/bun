@@ -357,7 +357,8 @@ describe("bun test --coverage", () => {
       const ranges: string[] = [];
       counts.forEach((count, i) => {
         if (count !== " 0") return;
-        if (counts[i - 1] === " 0") ranges[ranges.length - 1] = `${ranges[ranges.length - 1].split("-")[0]}-${i + 1}`;
+        if (counts.slice(0, i).findLast(it => it !== " -") === " 0")
+          ranges[ranges.length - 1] = `${ranges[ranges.length - 1].split("-")[0]}-${i + 1}`;
         else ranges.push(String(i + 1));
       });
       const executable = counts.filter(count => count !== " -");

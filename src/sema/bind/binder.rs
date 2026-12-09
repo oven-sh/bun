@@ -1442,7 +1442,7 @@ impl<'f, 's> Binder<'f, 's> {
             (self.f[expr].kind, sense),
             (ExprKind::True, false) | (ExprKind::False, true)
         ) && !is_parenthesized(self.f, expr)
-            && !matches!(self.b.parent_of_expr(expr), Parent::Expr(p)
+            && !matches!(self.b.parent_of_expr(self.with_counters(expr)), Parent::Expr(p)
                 if matches!(self.f[p].kind, ExprKind::Binary { op: BinOp::Nullish, .. })
                     || self.chain_of(p).is_some_and(|(inner, is_root)| is_root && inner == expr))
         {
@@ -1502,7 +1502,7 @@ impl<'f, 's> Binder<'f, 's> {
                 ExprKind::Unary {
                     op: UnOp::Not,
                     operand,
-                } => e = operand,
+                } => e = self.f.without_counters(operand),
                 ExprKind::Binary {
                     op: BinOp::And | BinOp::Or | BinOp::Nullish,
                     ..
@@ -1510,6 +1510,15 @@ impl<'f, 's> Binder<'f, 's> {
                 _ => return false,
             }
         }
+    }
+
+    fn with_counters(&self, mut e: ExprId) -> ExprId {
+        while let Parent::Expr(parent) = self.b.parent_of_expr(e)
+            && self.f.without_counters(parent) != parent
+        {
+            e = parent;
+        }
+        e
     }
 
     fn condition(&mut self, e: ExprId, parent: Parent, on_true: FlowId, on_false: FlowId) {
@@ -1520,6 +1529,7 @@ impl<'f, 's> Binder<'f, 's> {
             self.expr(e, parent);
         }
         (self.true_target, self.false_target) = saved;
+        let e = self.f.without_counters(e);
         // An optional chain handles its own conditions.
         if e.is_none() || !self.is_logical(e) && self.chain_of(e).is_none() {
             self.flow_conditions(e, on_true, on_false);
@@ -3080,7 +3090,8 @@ impl<'f, 's> Binder<'f, 's> {
             self.flow = self.finish_label(pre_case);
             self.case(cases.at(i), id);
             fallthrough = self.flow;
-            if i + 1 < n && self.flow != UNREACHABLE {
+            let mut written = (self.f).statements_without_counters(self.f[cases.at(i)].body);
+            if i + 1 < n && self.flow != UNREACHABLE && written.next().is_some() {
                 self.b.case_fallthrough[cases.at(i).idx()] = self.flow;
             }
             i += 1;
@@ -3755,6 +3766,7 @@ impl<'f, 's> Binder<'f, 's> {
     fn is_context_sensitive_expression(&self, mut e: ExprId) -> bool {
         let hir = self.f;
         loop {
+            e = hir.without_counters(e);
             match hir[e].kind {
                 ExprKind::Fn(function) => {
                     return !matches!(hir[function].kind, FnKind::Getter | FnKind::Setter)
@@ -5293,6 +5305,15 @@ impl<'f, 's> Binder<'f, 's> {
                 left,
                 right,
             } => self.logical(id, left, right, targets, false),
+            ExprKind::Binary {
+                op: BinOp::Comma,
+                left,
+                right,
+            } if self.f.is_count(left) => {
+                self.expr(left, me);
+                (self.true_target, self.false_target) = targets;
+                self.expr(right, me);
+            }
             ExprKind::Assign {
                 op: Some(BinOp::And | BinOp::Or | BinOp::Nullish),
                 target,
@@ -5604,7 +5625,8 @@ impl<'f, 's> Binder<'f, 's> {
     /// `isTopLevelLogicalExpression`. `enter_expr` records the parents.
     fn is_top_level_logical_expression(&self, mut node: ExprId) -> bool {
         while let Parent::Expr(parent) = self.b.parent_of_expr(node)
-            && matches!(self.f[parent].kind, ExprKind::Unary { op: UnOp::Not, .. })
+            && (matches!(self.f[parent].kind, ExprKind::Unary { op: UnOp::Not, .. })
+                || self.f.without_counters(parent) != parent)
         {
             node = parent;
         }
@@ -5725,7 +5747,7 @@ impl<'f, 's> Binder<'f, 's> {
                 self.maybe_call_flow(left);
             }
             self.expr(right, me);
-            if op == BinOp::Comma {
+            if op == BinOp::Comma && !self.f.is_count(left) {
                 self.maybe_call_flow(right);
             }
             match self.b.parent_of_expr(node) {

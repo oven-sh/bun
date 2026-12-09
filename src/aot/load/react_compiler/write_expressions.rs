@@ -186,6 +186,9 @@ impl TreeWriter<'_, '_> {
             ExprData::ERequireMain => {
                 return Ok(self.write_member_of_global(known::require, b"main", range));
             }
+            ExprData::ESpecial(E::Special::Count(counter)) => {
+                return Ok(self.file.add_count(*counter, range.0));
+            }
             ExprData::ESpecial(E::Special::ModuleExports) => {
                 return Ok(self.write_member_of_global(known::module, b"exports", range));
             }
@@ -576,11 +579,8 @@ impl TreeWriter<'_, '_> {
         let (obj, chain) = self.write_chain_base(&dot.target, dot.optional_chain)?;
         let (pos, end) = self.range_of_shape(loc, NodeShape::Member);
         let name = self.atoms.intern(dot.name.slice());
-        let name_start = match u32::try_from(dot.name_loc.start) {
-            Ok(start) if chain == Chain::Start => start,
-            _ => end.saturating_sub(dot.name.slice().len() as u32).max(pos),
-        };
-        let name_range = (name_start, end.max(name_start));
+        let name_start = end.saturating_sub(dot.name.slice().len() as u32).max(pos);
+        let name_range = (name_start, end);
         if !is_identifier(dot.name.slice()) {
             let index = self.add_expression_at(ExprKind::String(name), name_range);
             return Ok(self

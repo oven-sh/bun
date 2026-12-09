@@ -1947,6 +1947,7 @@ impl<'s> Checker<'_, 's> {
                     check_template_spans(self, file, exprs);
                 }
             }
+            ExprKind::Call(c) if hir[c].close_pos == crate::hir::COUNTS_COVERAGE => {}
             // `resolveCall`: the type arguments of `super<T>()` are those of the `extends` clause.
             ExprKind::Call(c) | ExprKind::New(c) | ExprKind::TaggedTemplate(c) => {
                 let serialization_level = self.serialization_level;

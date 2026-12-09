@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 bstr.workspace = true
 bun_ast.workspace = true
+bun_base64.workspace = true
 bun_collections.workspace = true
 bun_core.workspace = true
 bun_glob.workspace = true
@@ -22,7 +23,7 @@ bun_removable_features.workspace = true
 bun_resolver.workspace = true
 bun_sema.workspace = true
 bun_sema_parser.workspace = true
-bun_sort_by_number.workspace = true
-bun_sourcemap.workspace = true
+bun_sort.workspace = true
 bun_sys.workspace = true
 bun_threading.workspace = true
+bun_url.workspace = true

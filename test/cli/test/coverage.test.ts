@@ -13,14 +13,7 @@ import { mkfifo } from "mkfifo";
 import { chmodSync, existsSync, readdirSync, readFileSync, statSync, symlinkSync } from "node:fs";
 import { open } from "node:fs/promises";
 import path from "path";
-import {
-  branches,
-  bundled,
-  functions,
-  lines,
-  statements,
-  statementsWithExperimentalDecorators,
-} from "./coverage-corpus";
+import { branches, functions, lines, statements, statementsWithExperimentalDecorators } from "./coverage-corpus";
 
 test("coverage crash", () => {
   using dir = tempDir("cov", {
@@ -232,9 +225,9 @@ test("coverage leaves out the modules generated for ?worker, ?init and ?inline, 
   });
   const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stderr).toContain("1 pass");
+  expect(messagesOf(stderr)).toEqual([warning(reasons.noMap, `"lib.ts?supplied"`)]);
   expect(readFileSync(path.join(String(dir), "coverage", "lcov.info"), "utf-8").match(/^SF:.*$/gm)).toEqual([
     "SF:lib.ts",
-    "SF:lib.ts?supplied",
   ]);
   expect(exitCode).toBe(0);
 });
@@ -345,7 +338,7 @@ Ran 1 test across 1 file."
   expect(result.exitCode).toBe(0);
 });
 
-test("a directive in a function body is a line of that function", () => {
+test("a directive is no line", () => {
   using dir = tempDir("cov", {
     "bunfig.toml": `
 [test]
@@ -389,8 +382,8 @@ test("calls one function", () => {
 -----------|---------|---------|---------|----------|-------------------
 File       | % Funcs | % Lines | % Stmts | % Branch | Uncovered Line #s
 -----------|---------|---------|---------|----------|-------------------
-All files  |   50.00 |   62.50 |   66.66 |   100.00 |
- lib.cjs   |   50.00 |   62.50 |   66.66 |   100.00 | 6-8
+All files  |   50.00 |   66.66 |   66.66 |   100.00 |
+ lib.cjs   |   50.00 |   66.66 |   66.66 |   100.00 | 8
 -----------|---------|---------|---------|----------|-------------------
 
  1 pass
@@ -453,8 +446,8 @@ test("should call only some functions", () => {
 ---------------|---------|---------|---------|----------|-------------------
 File           | % Funcs | % Lines | % Stmts | % Branch | Uncovered Line #s
 ---------------|---------|---------|---------|----------|-------------------
-All files      |   66.66 |   75.00 |   80.00 |   100.00 |
- include-me.ts |   50.00 |   50.00 |   50.00 |   100.00 | 6-7
+All files      |   66.66 |   80.00 |   80.00 |   100.00 |
+ include-me.ts |   50.00 |   50.00 |   50.00 |   100.00 | 7
  test.test.ts  |  100.00 |  100.00 |  100.00 |   100.00 | 
 ---------------|---------|---------|---------|----------|-------------------
 
@@ -648,10 +641,9 @@ FN:2,includeMe
 FNF:1
 FNH:1
 FNDA:1,includeMe
-DA:2,1
 DA:3,1
-LF:2
-LH:2
+LF:1
+LH:1
 BRF:0
 BRH:0
 end_of_record
@@ -664,9 +656,8 @@ FNDA:1,(anonymous_0)
 DA:6,1
 DA:7,1
 DA:8,1
-DA:9,1
-LF:4
-LH:4
+LF:3
+LH:3
 BRF:0
 BRH:0
 end_of_record"
@@ -897,7 +888,7 @@ test("only imports the function", () => {
   const record = lcov.split("end_of_record").find(r => r.includes("SF:subject.ts"));
   expect(record).toBeDefined();
   expect(record).not.toContain("DA:5,");
-  expect(record).toMatch(/LF:4\nLH:4\n/);
+  expect(record).toMatch(/LF:3\nLH:3\n/);
 
   expect(stderr).toMatch(/ subject\.ts +\|( +100\.00 \|){4} \n/);
   expect(exitCode).toBe(0);
@@ -999,7 +990,6 @@ test("ran", () => {
     "DA:4,1",
     "DA:5,1",
     "DA:6,0",
-    "DA:7,1",
     "DA:8,1",
     "DA:10,1",
   ]);
@@ -1290,7 +1280,7 @@ test("b", () => {
       lines: "66.66",
       statements: "66.66",
       branches: "100.00",
-      uncovered: "7-8",
+      uncovered: "8",
     });
   });
 
@@ -1313,7 +1303,7 @@ test("b", () => {
 
   test("bun:jsc codeCoverageForFile()", () => {
     expect(JSON.parse(loaded.stdout.split("\n").find(line => line.startsWith("{"))!)).toEqual({
-      hostAlone: expect.stringMatching(/host-and-graph\.ts \| +100\.00 \| +75\.00 \| +66\.66 \| +50\.00 \| 3$/),
+      hostAlone: expect.stringMatching(/host-and-graph\.ts \| +100\.00 \| +66\.66 \| +66\.66 \| +50\.00 \| 3$/),
       both: expect.stringMatching(/host-and-graph\.ts \|( +100\.00 \|){4} $/),
     });
   });
@@ -1365,117 +1355,6 @@ test("reports an uncalled function on the last line of a // @bun file without a 
   expect(exitCode).toBe(0);
 });
 
-// `braces.ts` in `source-positions-corpus.ts` has this for a file that Bun transpiles and reports by its source map.
-test.concurrent.each(["// @bun", "// @bun with a source map", "coverageIgnoreSourcemaps"])(
-  "both braces of an object are listed and no brace of a block is: %s",
-  async mode => {
-    // Laid out as the printer prints it, so that the lines are the same with coverageIgnoreSourcemaps.
-    const lib = `export function f() {
-  {
-    globalThis.list = [
-      {
-        one: 1
-      }
-    ];
-  }
-  for (const item of globalThis.list) {
-    return item;
-  }
-}
-`;
-    using dir = tempDir("cov-braces", {
-      "lib.test.ts": `
-        import { expect, test } from "bun:test";
-        import { f } from "./lib.js";
-        test("f", () => { expect(f()).toEqual({ one: 1 }); });
-      `,
-      ...(mode === "// @bun"
-        ? { "lib.js": "// @bun\n" + lib + "await 0;\nif (false) globalThis.list = [\n  {\n  }\n];\n" }
-        : mode === "// @bun with a source map"
-          ? { "src/lib.js": lib }
-          : { "lib.js": lib, "bunfig.toml": "[test]\ncoverageIgnoreSourcemaps = true\n" }),
-    });
-    if (mode === "// @bun with a source map") {
-      await using build = Bun.spawn({
-        cmd: [bunExe(), "build", "./src/lib.js", "--target=bun", "--sourcemap=linked", "--outdir=."],
-        env: bunEnv,
-        cwd: String(dir),
-        stdout: "ignore",
-        stderr: "inherit",
-      });
-      expect(await build.exited).toBe(0);
-      expect(readFileSync(path.join(String(dir), "lib.js"), "utf-8")).toStartWith("// @bun\n");
-    }
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "test", "--coverage", "--coverage-reporter=lcov"],
-      env: bunEnv,
-      cwd: String(dir),
-      stdout: "ignore",
-      stderr: "inherit",
-    });
-    const exitCode = await proc.exited;
-
-    const lcov = readFileSync(path.join(String(dir), "coverage", "lcov.info"), "utf-8");
-    const record = lcov.split("end_of_record").find(r => r.includes("lib.js\n"));
-    expect(record).toBeDefined();
-    const above = mode === "// @bun" ? 1 : 0;
-    const count = (line: number) => record!.match(new RegExp(`^DA:${line + above},(\\d+)$`, "m"))?.[1];
-    expect([2, 4, 6, 8, 11, 12].map(count)).toEqual([undefined, "1", "1", undefined, undefined, undefined]);
-    if (mode === "// @bun") {
-      expect(record).toContain("DA:16,0");
-      expect(record).toContain("DA:17,0");
-    }
-    expect(exitCode).toBe(0);
-  },
-);
-
-test("the braces of an object are listed when the file comes from the transpiler cache", async () => {
-  using dir = tempDir("cov-transpiler-cache", {
-    // The cache leaves out a file of less than 4 KB.
-    "lib.ts": `export const list = [
-  {
-    one: 1,
-  },
-];
-// ${Buffer.alloc(4096, "-")}
-`,
-    "lib.test.ts": `
-import { test } from "bun:test";
-import { list } from "./lib.ts";
-test("list", () => { Object(list); });
-`,
-  });
-  const cache = path.join(String(dir), "cache");
-  const run = async () => {
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "test", "--coverage", "--coverage-reporter=lcov"],
-      env: {
-        ...bunEnv,
-        BUN_RUNTIME_TRANSPILER_CACHE_PATH: cache,
-        // A debug build only writes the cache without it.
-        BUN_DEBUG_ENABLE_RESTORE_FROM_TRANSPILER_CACHE: "1",
-      },
-      cwd: String(dir),
-      stdout: "ignore",
-      stderr: "inherit",
-    });
-    const exitCode = await proc.exited;
-    const lcov = readFileSync(path.join(String(dir), "coverage", "lcov.info"), "utf-8");
-    return { record: lcov.split("end_of_record").find(r => r.includes("lib.ts\n")), exitCode };
-  };
-  // A run that does not take the entry writes it again.
-  const written = () =>
-    readdirSync(cache).map(name => [name, statSync(path.join(cache, name), { bigint: true }).mtimeNs]);
-  const printed = await run();
-  const entries = written();
-  expect(entries).not.toBeEmpty();
-  expect(printed.record).toContain("DA:2,1\n");
-  expect(printed.record).toContain("DA:4,1\n");
-  expect(await run()).toEqual(printed);
-  expect(written()).toEqual(entries);
-  expect(printed.exitCode).toBe(0);
-});
-
 test("objects that are not in the file do not move the lines that are listed", async () => {
   using dir = tempDir("cov-generated-objects", {
     "macro.ts": `export const make = () => ({ a: { b: 1 }, c: [{}] });`,
@@ -1517,7 +1396,7 @@ test("lib", () => { Object(lib); });
   const exitCode = await proc.exited;
   const lcov = readFileSync(path.join(String(dir), "coverage", "lcov.info"), "utf-8");
   const record = lcov.split("end_of_record").find(r => r.includes("lib.ts\n"));
-  expect(record!.match(/^DA:.*$/gm)).toEqual([7, 8, 9, 10, 11, 12, 13, 14].map(line => `DA:${line},1`));
+  expect(record!.match(/^DA:.*$/gm)).toEqual([7, 9, 10].map(line => `DA:${line},1`));
   expect(exitCode).toBe(0);
 });
 
@@ -1601,7 +1480,7 @@ async function bun(cwd: string, args: string[], env: NodeJS.Dict<string> = {}) {
 const rowsOf = (stderr: string) =>
   stderr
     .split("\n")
-    .filter(line => / \d+\.\d\d \|/.test(line))
+    .filter(line => / (\d+\.\d\d|-) \|/.test(line))
     .map(line => line.replaceAll(" ", "").replaceAll("\\", "/"));
 /** But for those of the type checker and about `Bun.plugin`, which come where this file is run with `--aot`. */
 const messagesOf = (stderr: string) =>
@@ -1616,14 +1495,45 @@ const withoutLeakCheck = {
 // A build with assertions reports test files unless it is told not to.
 const bunfig = (...lines: string[]) => ["[test]", "coverageSkipTestFiles = true", ...lines, ""].join("\n");
 
-const debugId = "0123456789ABCDEF64756E2164756E21";
-const built = (code: string) => `// @bun\n${code}\n//# debugId=${debugId}\n`;
-const sourceMap = (sources: string[], sourcesContent: (string | null)[], mappings: string) =>
-  JSON.stringify({ version: 3, sources, sourcesContent, mappings, debugId, names: [] });
+const notMeasured = (name: string) => `${name}|-|-|-|-|notmeasured`;
+const reasons = {
+  unread: "Failed to read the file",
+  unparsed: "Failed to parse the code",
+  changed: "The file changed after it was loaded",
+  differs: "The code was not the same each time it was loaded",
+  noMap: "The code that ran is not that of the file, and has no inline source map",
+  invalidMap: "The source map of the code that ran is invalid",
+  otherText: "The source map of the code that ran is not about the text of the file",
+  emptyMap: "The source map of the code that ran has no position in the file",
+};
+const warning = (reason: string, names: string) => `warn: ${reason}. Coverage is not measured for ${names}`;
 
 type Kind = "branches" | "statements" | "functions" | "lines";
 const unmarked = (text: string) => text.replace(/«.*?»/g, "");
 const repeated = (text: string, times: number) => text.replace(/(\d+)»/g, (_, count) => `${count * times}»`);
+
+function vlq(value) {
+  let [rest, encoded] = [value < 0 ? -value * 2 + 1 : value * 2, ""];
+  do encoded += btoa(String.fromCharCode(((rest & 31) | (rest > 31 ? 32 : 0)) << 2))[0];
+  while ((rest >>= 5));
+  return encoded;
+}
+
+/** `«2:4»` maps to a line and a column of the first source, `«2:4:1»` of the second, and `«»` to none. */
+function mappingsOf(code: string) {
+  let last = [0, 0, 0, 0];
+  const segments = (line: string) =>
+    line.matchAll(/«(.*?)»/g).map(({ 1: to, index }) => {
+      const [row, column, source = 0] = to.split(":").map(Number);
+      const now = [unmarked(line.slice(0, index)).length, source, row - 1, column].slice(0, to ? 4 : 1);
+      const deltas = now.map((it, field) => vlq(it - last[field]));
+      return (last.splice(0, now.length, ...now), deltas.join(""));
+    });
+  return code
+    .split("\n")
+    .map(line => ((last[0] = 0), [...segments(line)].join()))
+    .join(";");
+}
 
 /** `text` with the entries of a member of `coverage-final.json`. */
 function mark(kind: Kind, text: string, file: any) {
@@ -1762,19 +1672,21 @@ describe.concurrent("what is counted", () => {
     return check(programs, files);
   });
 
-  test("a file that is also loaded with another text", () => {
-    const texts = [
-      ["operator", `exports?.a?.b;`, `exports.a = exports ? «1»1 : «0»2;`],
-      ["statement", `{} exports.a = exports ? 1 : 2;`, `Object(); exports.a = exports ? «1»1 : «0»2;`],
-      [
-        "order",
-        `exports ? 1 : 2; class A { constructor() { a; } m() { b; } }`,
-        `exports ? «1»1 : «0»2; class A { m() { b; } constructor() { a; } }`,
-      ],
-      ["value", `/**/ exports.a = exports ? 3 : 4;`, `exports.a = exports ? «2»1 : «0»2;`],
+  test.each([
+    ["mjs", "", ["--inspect=127.0.0.1:0"]],
+    ["cjs", `require("module").wrapper = ["(function (exports) {", "\\n\\n});"];`, []],
+  ])("up to the end of a file, if text is added to what is printed: %s", (extension, before, flags) => {
+    const programs = { [`statements/end.${extension}`]: "«1»Object(); «1»debugger; «1»debugger;" };
+    return check(programs, { "a.test.ts": before + requires(programs) }, { flags: ["--drop=debugger", ...flags] });
+  });
+
+  test("a file that is also loaded while it has another text", () => {
+    const loads = [
+      ["statements/later.cjs", "«1»Object();", "Array();", "Object();"],
+      ["statements/restored.cjs", "«1»Object();", "Object();", "Array();"],
+      // The transpiler prints them alike.
+      ["statements/alike.ts", "export const a = «1»1;", "export const a: 1 = 1;", "export const a = 1;"],
     ];
-    const loads = texts.map(([name, other, now]) => [`branches/${name}.cjs`, now, other, now]);
-    loads.push(["branches/restored.cjs", texts[0][2], texts[0][2], texts[0][1]]);
     return check(Object.fromEntries(loads), {
       "a.test.ts": `
         for (const [name, now, ...texts] of ${unmarked(JSON.stringify(loads))}) {
@@ -1785,55 +1697,13 @@ describe.concurrent("what is counted", () => {
     });
   });
 
-  test("an ES module that had another text, which the transpiler prints alike", () => {
-    const now = `«1»class A { constructor(public a) {} } «1»export default new A(1);`;
-    return check(
-      { "statements/edited.ts": now },
-      {
-        "a.test.ts": `
-          const file = require.resolve("./statements/edited.ts");
-          for (const text of ["class A { a; constructor(a) { this.a = a; } } export default new A(1);", "${unmarked(now)}"]) {
-            await Bun.write(file, text);
-            delete require.cache[file];
-            require(file);
-          }`,
-      },
-    );
-  });
-
-  test("a file that is loaded in two languages", () => {
-    const programs = { "statements/both.ts": `«1»Object<((a) => «0»1)>(2);` };
-    return check(programs, {
-      "a.test.ts": `
-        const file = process.cwd() + "/statements/both.ts";
-        await import(file);
-        await import(file + "?again", { with: { type: "js" } });`,
-    });
-  });
-
-  test.each(["--isolate", "--parallel=2"])("%s, with files in which a plugin replaces a value", flag => {
-    const text = `export const id = 0, pick = v => (v ? «1»1 : «1»2);`;
-    const values = [
-      { always: "1", first: "'longer'", second: "0", again: "'longer'" },
-      { always: "2", first: "0", second: "'longer'", again: "'longer'" },
-    ];
-    // They wait for each other, so that one worker does not run both.
-    const [a, b] = values.map(
-      (values, index) => `
-        import { existsSync, writeFileSync } from "node:fs";
-        let contents;
-        Bun.plugin({ setup: build => void build.onLoad({ filter: /branches/ }, () => ({ contents, loader: "js" })) });
-        for (const [name, value] of ${JSON.stringify([...Object.entries(values), ["again", "1"]])}) {
-          const file = require.resolve("./branches/" + name + ".js");
-          contents = ${JSON.stringify(unmarked(text))}.replace("0", value);
-          delete require.cache[file], require(file).pick(${index});
-        }
-        writeFileSync("started-${index}", "");
-        while (${flag !== "--isolate"} && !existsSync("started-${1 - index}")) await new Promise(setImmediate);`,
-    );
-    const programs = Object.keys(values[0]).map(it => [`branches/${it}.js`, repeated(text, it === "again" ? 2 : 1)]);
-    const options = { flags: [flag], env: { BUN_TEST_PARALLEL_SCALE_MS: "0" } };
-    return check(Object.fromEntries(programs), { "a.test.ts": a, "b.test.ts": b }, options);
+  test("a file that a plugin returns as it is, and that is loaded without it", () => {
+    const test = `
+      const file = process.cwd() + "/statements/same.js";
+      require(file), delete require.cache[file];
+      Bun.plugin({ setup: build => void build.onLoad({ filter: /same/ }, () => ({ contents: "Object();", loader: "js" })) });
+      require(file);`;
+    return check({ "statements/same.js": "«2»Object();" }, { "a.test.ts": test });
   });
 
   test.each<[string, string, string[]]>([
@@ -1844,15 +1714,17 @@ describe.concurrent("what is counted", () => {
     const programs = mapValues(pragma ? javascript : corpus, text =>
       text
         .replace(/^"use strict";.*/, "")
-        .replace(/(?<=^}?\);? .*)«1»$/gm, "«0»")
         .replace(/^(?=.)/gm, "/*é汉🎉*/ ")
         .replaceAll("\n", newline),
     );
     const test = `
+      ${vlq}
       function load({ path }) {
+        let column = 0;
+        const back = line => vlq(-column, (column = line.length));
         const [text, loader] = [require("node:fs").readFileSync(path, "utf8"), path.match(/[jt]sx?$/)[0]];
         const added = ${JSON.stringify(pragma)} + "function added(a) { return a ? () => 1 : 2; }\\n";
-        const mappings = added.replace(/.*\\n/g, ";") + "AAAA" + text.replace(/.*\\r?\\n/g, ";AACA");
+        const mappings = added.replace(/.*\\n/g, ";") + text.replace(/(.*)\\r?\\n/g, (_, line, at) => (at ? "AAC" : "AAA") + back(line) + ",CAAC".repeat(line.length) + ";");
         const map = JSON.stringify({ version: 3, sources: [""], mappings });
         return { contents: added + text + "\\n//# sourceMappingURL=data:application/json;charset=utf-8;base64," + btoa(map), loader };
       }
@@ -1874,6 +1746,22 @@ describe.concurrent("what is counted", () => {
   test.each(["", "// @bun\n"])("columns are in UTF-16 code units after %j", pragma => {
     const programs = mapValues(pragma ? javascript : corpus, text => pragma + text.replace(/^(?=.)/gm, "/*é汉🎉*/ "));
     return check(programs, { "a.test.ts": imports(programs) }, { bom: pragma ? "" : "\uFEFF" });
+  });
+
+  test("after comments that are printed", () => {
+    const programs = mapValues(corpus, text => text.replace(/^(?=.)/gm, "/*!*/ ") + "//!");
+    return check(programs, { "a.test.ts": imports(programs) });
+  });
+
+  test("while node:inspector measures too", () => {
+    const test = `
+      import inspector from "node:inspector/promises";
+      const session = new inspector.Session();
+      session.connect();
+      await session.post("Profiler.enable");
+      await session.post("Profiler.startPreciseCoverage", { callCount: true, detailed: true });
+      ${each(corpus, it => `await import(${it});`)}`;
+    return check(corpus, { "a.test.ts": test });
   });
 
   test.each([
@@ -1932,115 +1820,32 @@ describe.concurrent("what is counted", () => {
     expect(exitCode).toBe(0);
   });
 
-  // The bundler drops what has no effect.
-  const withEffects = Object.fromEntries(Object.entries(javascript).filter(([name]) => !/hints|lines/.test(name)));
-
-  test.each([
-    ["--sourcemap=linked", withEffects],
-    ["--sourcemap=inline", withEffects],
-    ["--sourcemap=external", withEffects],
-    ["--sourcemap --minify-syntax", bundled],
-  ])("from a bundle with %s", async (flags, programs) => {
-    using dir = tempDir("cov-corpus-bundle", {
-      ...mapValues(programs, unmarked),
-      "entry.js": imports(programs),
-      "a.test.ts": `import "./out/entry.js";`,
-      "bunfig.toml": bunfig(),
-    });
-    const built = await bun(String(dir), ["build", "entry.js", "--target=bun", "--outdir=out", ...flags.split(" ")]);
-    expect(built.exitCode).toBe(0);
-    const reporters = ["json", "lcov", "text"].map(it => `--coverage-reporter=${it}`);
-    const { stderr, exitCode } = await bun(String(dir), ["test", ...reporters]);
-    expect(reported(String(dir), programs)).toEqual(programs);
-    expect(stderr).not.toContain("entry.js");
-    expect(exitCode).toBe(0);
-  });
-
-  test("from a bundle that is built again with what the first build left out", () => {
-    const programs = { "branches/lib.js": `globalThis.a = process.env.ON ? «0»Object() : «2»Array();` };
-    return check(programs, {
-      "a.test.ts": `
-        for (const define of [{ "process.env.ON": "0" }, {}]) {
-          const options = { outdir: "out", target: "bun", sourcemap: "inline", define };
-          const [{ path }] = (await Bun.build({ entrypoints: ["./branches/lib.js"], ...options })).outputs;
-          await import(path + "?" + Object.keys(define));
-        }`,
-    });
-  });
-
-  test("from a bundle that is built again from other files", () => {
-    const programs = { "statements/a.js": `«2»Object();`, "statements/b.js": `«2»Object();` };
-    return check(programs, {
-      "a.test.ts": `
-        for (const names of [["a"], ["b"], ["a", "b"]]) {
-          const sources = names.map(it => "statements/" + it + ".js");
-          const sourcesContent = names.map(() => "Object();");
-          const mappings = ";AAAA;ACAA".slice(0, 5 * names.length);
-          await Bun.write("bundle.js.map", JSON.stringify({ sources, sourcesContent, mappings, debugId: "${debugId}" }));
-          await Bun.write("bundle.js", ["// @bun", ...sourcesContent, "//# debugId=${debugId}"].join("\\n"));
-          await import(process.cwd() + "/bundle.js?" + names);
-        }`,
-    });
-  });
-
-  test("from a bundle that has no file", () => {
-    const programs = { "branches/lib.js": `export const pick = v => (v ? «1»1 : «1»2);` };
-    return check(programs, {
-      "a.test.ts": `
-        const built = await Bun.build({ entrypoints: ["branches/lib.js"], target: "bun", sourcemap: "inline" });
-        const contents = await built.outputs[0].text();
-        Bun.plugin({ setup: build => void build.module("made-up", () => ({ contents, loader: "js" })) });
-        process.chdir("branches");
-        require("made-up").pick(0), require("./branches/lib.js").pick(1);`,
-    });
-  });
-
-  test("from a bundle without a loop that its source has", () => {
-    const programs = { "lines/lib.js": `Object();«1»\nwhile (Object«1»\n.none) Object();\n` };
-    return check(programs, {
-      "bundle.js": built("Object();"),
-      "bundle.js.map": sourceMap(Object.keys(programs), Object.values(programs).map(unmarked), ";AAAA"),
-      "a.test.ts": `await import(process.cwd() + "/bundle.js");`,
-    });
-  });
-
-  test.each([
-    ["mjs", built("\nObject();\nif (Object) Object();")],
-    ["cjs", built("(function () {\nObject();\nif (Object) Object();\n})").replace("@bun", "@bun @bun-cjs")],
-  ])("from a .%s bundle that a second Bun.ModuleGraph loads with more mappings", (extension, bundle) => {
-    const programs = { "statements/lib.js": `«2»Object();\n«2»if (Object) «1»Object();` };
-    const maps = [";;AAAA", ";;AAAA;AACA"].map(mappings =>
-      sourceMap(Object.keys(programs), Object.values(programs).map(unmarked), mappings),
-    );
-    return check(programs, {
-      [`bundle.${extension}`]: bundle,
-      "a.test.ts": `
-        const graphs = [new Bun.ModuleGraph({}), new Bun.ModuleGraph({})];
-        for (const [index, map] of ${JSON.stringify(maps)}.entries()) {
-          await Bun.write("bundle.${extension}.map", map);
-          await graphs[index].import(process.cwd() + "/bundle.${extension}");
-        }`,
-    });
-  });
-
-  // Without a place: the function in `typeof function () {}`.
-  test("JavaScriptCore generates code for every place that the printer marks", async () => {
+  async function printed(...options: string[]) {
     using dir = tempDir("cov-corpus-places", {
       ...mapValues(corpus, unmarked),
+      "bunfig.toml": bunfig(...options),
       "a.test.ts": `
         import { checkCoverageCounters } from "bun:internal-for-testing";
-        for (const name of ${JSON.stringify(Object.keys(corpus))}) {
-          const [printed, counters, placed, ...offsets] = checkCoverageCounters(require.resolve("./" + name));
-          if (placed < counters) console.log(name, counters - placed, "without a place");
-          for (const offset of offsets) console.log(name, printed.slice(offset).split("\\n")[0]);
-        }`,
+        const all = ${JSON.stringify(Object.keys(corpus))}.map(it => [it, ...checkCoverageCounters(require.resolve("./" + it))]);
+        await Bun.write("printed.json", JSON.stringify(all).replaceAll(JSON.stringify(process.cwd()).slice(1, -1), ""));`,
     });
-    const { stdout, exitCode } = await bun(String(dir), ["test", "--coverage"]);
-    expect(normalizeBunSnapshot(stdout)).toMatchInlineSnapshot(`
-      "bun test <version> (<revision>)
-      functions/functions.ts 1 without a place"
-    `);
-    expect(exitCode).toBe(0);
+    expect((await bun(String(dir), ["test", "--coverage"])).exitCode).toBe(0);
+    const all: [string, string, number, number, ...number[]][] = await Bun.file(`${dir}/printed.json`).json();
+    return all;
+  }
+
+  test("every counter has a place in what is printed, and JavaScriptCore generates code for it", async () => {
+    const lost = (await printed()).filter(([, , counters, placed, ...unused]) => placed !== counters || unused.length);
+    // The function in `typeof function () {}`
+    expect(lost.map(([name, , counters, placed, ...unused]) => [name, counters - placed, unused])).toEqual([
+      ["functions/functions.ts", 1, []],
+    ]);
+  });
+
+  test("the counters do not change what is printed", async () => {
+    // These are found in what is printed.
+    const [counted, plain] = await Promise.all([printed(), printed("coverageIgnoreSourcemaps = true")]);
+    expect(counted.map(it => it[1])).toEqual(plain.map(it => it[1]));
   });
 
   test("code that is optimized", () => {
@@ -2059,7 +1864,7 @@ describe.concurrent("what is counted", () => {
             «1000»case 0:
             «2000»case 1:
           }
-          return «3000»some[i % 3]«2000»?.a«1000»?.b ?? «2000»given;
+          return «3000»some[i % 3]?.a?.b ?? «2000»given;
         }
         for (let i = 0; i < 3000; i++) inlined(i), hot(i, i % 2 ? «1500»inlined : «1500»undefined);
       `,
@@ -2096,6 +1901,11 @@ describe.concurrent("what is counted", () => {
   test("a module that throws while it loads", () => {
     const programs = { "statements/throws.ts": `«1»Object(1); «1»null!.a; «0»Object(2);` };
     return check(programs, { "a.test.ts": `await import("./statements/throws.ts").catch(() => {});` });
+  });
+
+  test("a class that is moved to the start of a module that throws", () => {
+    const programs = { "statements/moved.js": `«1»null.a;\n«1»class A {}\n/** @typedef {A} B */\n«1»class C {}` };
+    return check(programs, { "a.test.ts": `await import("./statements/moved.js").catch(() => {});` });
   });
 
   test("a file that runs though TypeScript reports a syntax error", () => {
@@ -2144,7 +1954,7 @@ describe.concurrent("what is counted", () => {
       "branches/component.jsx": `
         function Component({ items, title = «1»"none" }) {
           «1»«1»if (!items) return <p>{title}</p>;
-          const shown = items.filter(item => «2»item«1»?.shown ?? «1»false);
+          const shown = items.filter(item => «2»item?.shown ?? «1»false);
           return <ul title={«1»title && «1»title.trim()}>{shown.length ? «1»shown : «0»<li />}</ul>;
         }
         Component({});
@@ -2154,9 +1964,9 @@ describe.concurrent("what is counted", () => {
       "branches/rewritten.tsx": `
         import * as React from "react";
         function Component({ item }) {
-          const members = [«1»item || «0»React.none, «1»item && «1»React["none"], «1»React.none«0»?.a ?? «1»item];
+          const members = [«1»item || «0»React.none, «1»item && «1»React["none"], «1»React.none?.a ?? «1»item];
           const title = item ? «1»void 0 : «0»(React).none!;
-          let assigned = [(item).a«0»?.b, item«1»?.["a"], «1»item && «1»item["a"]];
+          let assigned = [(item).a?.b, item?.["a"], «1»item && «1»item["a"]];
           Object(«1»item || («0»assigned = 1), («1»assigned = item) || «0»item, «1»item || «0»React.none());
           Object(<p title={(() => ({ data: true ? «1»1 : /* v8 ignore next */ 2 }))()} />);
           return <p title={title}>{members}{assigned}{«1»React.none ?? «1»item}</p>;
@@ -2185,6 +1995,17 @@ describe.concurrent("what is counted", () => {
         const Memoized = «1»() => «2»<br />;
         «1»globalThis.cache = [Symbol.for("react.memo_cache_sentinel")];
         «1»Memoized(), Memoized();
+      `,
+      "statements/removed.jsx": `
+        function Breaks({ a }) { «1»switch (a) { case 1: { «1»a.none(); «0»break; } } «0»return <p>{a}</p>; }
+        function Unused({ a }) { «1»a.none(); const unused = «0»1; «0»return <p>{a}</p>; }
+        function Loops({ a }) { «1»for (let i = «1»0, unused = «1»1; i < a; i++) { «1»continue; } «1»return <p>{a}</p>; }
+        export function Pure({ a }) { «1»a ?? 1; «1»a ? 1 : 2; «1»if (!"a") «0»require("none"); «1»return <p>{a}</p>; }
+        «1»for (const it of [Breaks, Unused, Loops, Pure]) {
+          «4»globalThis.isCompiled = false;
+          «4»try { «4»it({ a: 1 }); } catch {}
+          «4»if (!globalThis.isCompiled) «0»throw new Error(it.name + " is not compiled");
+        }
       `,
     };
     const others = {
@@ -2276,14 +2097,25 @@ export const never = (v: number) => (v ? 1 : 2);
     expect(exitCode).toBe(0);
   });
 
+  test("text has ranges that go on over lines on which no statement starts", async () => {
+    using dir = tempDir("cov-ranges", {
+      "bunfig.toml": bunfig(),
+      "lib.js": "function a() {\n  a(\n  );\n}\nfunction b() {\n  b();\n}\nif (!a)\n  a();\n",
+      "a.test.ts": `import "./lib.js";`,
+    });
+    const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage"]);
+    expect(rowsOf(stderr)[1]).toBe("lib.js|0.00|25.00|25.00|50.00|2-6,9");
+    expect(exitCode).toBe(0);
+  });
+
   test("text has colors", async () => {
-    using dir = tempDir("cov-colors", { ...files, "never.ts": "export function f() {}" });
+    using dir = tempDir("cov-colors", { ...files, "never.ts": "f();" });
     const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage-include=*.ts"], { FORCE_COLOR: "1" });
     const colors = { 31: "<red>", 32: "<green>", 33: "<yellow>" };
     expect(rowsOf(stderr.replace(/\x1b\[(\d+)m/g, (_, code) => colors[code] ?? "")).slice(1)).toEqual([
       "<green>empty.ts|<green>100.00|<green>100.00|<green>100.00|<green>100.00|",
       "<red>lib.ts|<red>50.00|<green>100.00|<red>80.00|<red>50.00|<yellow>3,<yellow>5",
-      "<red>never.ts|<red>0.00|<red>0.00|<green>100.00|<green>100.00|<red>1",
+      "<red>never.ts|<green>100.00|<red>0.00|<red>0.00|<green>100.00|<red>1",
     ]);
     expect(exitCode).toBe(0);
   });
@@ -2417,12 +2249,11 @@ export const never = (v: number) => (v ? 1 : 2);
       FNH:1
       FNDA:2,pick
       FNDA:0,never
-      DA:1,2
       DA:2,2
       DA:3,1
       DA:5,1
-      LF:4
-      LH:4
+      LF:3
+      LH:3
       BRDA:2,0,0,1
       BRDA:2,0,1,1
       BRDA:3,1,0,1
@@ -2447,9 +2278,9 @@ export const never = (v: number) => (v ? 1 : 2);
 
   test("json-summary", async () => {
     expect(await report("json-summary", "coverage-summary.json")).toMatchInlineSnapshot(`
-      "{"total": {"functions":{"total":2,"covered":1,"skipped":0,"pct":50},"lines":{"total":4,"covered":4,"skipped":0,"pct":100},"statements":{"total":5,"covered":4,"skipped":0,"pct":80},"branches":{"total":6,"covered":3,"skipped":0,"pct":50}}
+      "{"total": {"functions":{"total":2,"covered":1,"skipped":0,"pct":50},"lines":{"total":3,"covered":3,"skipped":0,"pct":100},"statements":{"total":5,"covered":4,"skipped":0,"pct":80},"branches":{"total":6,"covered":3,"skipped":0,"pct":50}}
       ,"<dir>/empty.ts": {"functions":{"total":0,"covered":0,"skipped":0,"pct":100},"lines":{"total":0,"covered":0,"skipped":0,"pct":100},"statements":{"total":0,"covered":0,"skipped":0,"pct":100},"branches":{"total":0,"covered":0,"skipped":0,"pct":100}}
-      ,"<dir>/lib.ts": {"functions":{"total":2,"covered":1,"skipped":0,"pct":50},"lines":{"total":4,"covered":4,"skipped":0,"pct":100},"statements":{"total":5,"covered":4,"skipped":0,"pct":80},"branches":{"total":6,"covered":3,"skipped":0,"pct":50}}
+      ,"<dir>/lib.ts": {"functions":{"total":2,"covered":1,"skipped":0,"pct":50},"lines":{"total":3,"covered":3,"skipped":0,"pct":100},"statements":{"total":5,"covered":4,"skipped":0,"pct":80},"branches":{"total":6,"covered":3,"skipped":0,"pct":50}}
       }
       "
     `);
@@ -2480,7 +2311,7 @@ export const never = (v: number) => (v ? 1 : 2);
   });
 
   test("json has what Istanbul lacks after what it has", async () => {
-    const line = `a ??= b?.c.d; try {} catch {} class A { #e() {} f() {} } /* istanbul ignore if */ if (a || b);`;
+    const line = `a ??= b; try {} catch {} class A { #e() {} f() {} } /* istanbul ignore if */ if (a || b);`;
     using dir = tempDir("cov-json-order", { "lib.js": line, "a.test.ts": "" });
     const { exitCode } = await bun(String(dir), ["test", "--coverage-reporter=json", "--coverage-include=lib.js"]);
     const [file] = Object.values<any>(await Bun.file(path.join(String(dir), "coverage", "coverage-final.json")).json());
@@ -2493,8 +2324,7 @@ export const never = (v: number) => (v ? 1 : 2);
       branches: [
         ["else", "if (a || b);", "if"],
         ["binary-expr", "a || b", "a", "b"],
-        ["logical-assignment", "a ??= b?.c.d", "b?.c.d"],
-        ["optional-chain", "?.c.d", "?.c.d"],
+        ["logical-assignment", "a ??= b", "b"],
         ["catch", "catch", "catch"],
       ],
       functions: ["A.f", "A.#e"],
@@ -2503,58 +2333,18 @@ export const never = (v: number) => (v ? 1 : 2);
     expect(exitCode).toBe(0);
   });
 
-  test("an ignored line on which a branch starts is in lcov, but does not count", async () => {
+  test("a branch that starts on an ignored line has the arms on other lines", async () => {
     using dir = tempDir("cov-ignored-branch", {
-      "bunfig.toml": bunfig(`coverageReporter = ["text", "lcov"]`, "coverageThreshold = { lines = -1 }"),
+      "bunfig.toml": bunfig(`coverageReporter = ["text", "lcov"]`),
       "lib.js": `export const never = (a = 1) =>\n  /* c8 ignore next */\n  a && a ? a : a ||\n  a ? a : a;`,
       "a.test.ts": `import "./lib.js";`,
     });
     const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage"]);
-    expect(rowsOf(stderr)[1]).toBe("lib.js|0.00|50.00|100.00|0.00|4");
+    expect(rowsOf(stderr)[1]).toBe("lib.js|0.00|100.00|100.00|0.00|1,3-4");
     expect(readFileSync(path.join(String(dir), "coverage", "lcov.info"), "utf8").replaceAll("\n", " ")).toBe(
-      "TN: SF:lib.js FN:1,never FNF:1 FNH:0 FNDA:0,never DA:1,1 DA:3,0 DA:4,0 LF:2 LH:1 " +
+      "TN: SF:lib.js FN:1,never FNF:1 FNH:0 FNDA:0,never DA:1,1 LF:1 LH:1 " +
         "BRDA:1,0,0,0 BRDA:3,3,0,0 BRDA:3,3,1,0 BRDA:3,4,0,0 BRF:4 BRH:0 end_of_record ",
     );
-    expect(exitCode).toBe(0);
-  });
-
-  // genhtml refuses the file otherwise.
-  test("lcov has a line for each branch and function, which ran if that did", async () => {
-    using dir = tempDir("cov-lcov-lines", {
-      ...mapValues({ ...branches, ...functions }, unmarked),
-      "lines.js": `
-        export function pattern(
-          {
-            a = 1,
-          } = {},
-        ) {}
-        pattern();
-        export const afterBrace = function () {
-        }
-        || 2;
-        export const chain = null
-          ?.a;
-        export
-        function
-        split() {}
-        split();
-        function
-        ignored() {} /* c8 ignore next */`,
-      "a.test.ts": ["lines.js", ...Object.keys({ ...branches, ...functions })].map(it => `import "./${it}";`).join(""),
-    });
-    const { exitCode } = await bun(String(dir), ["test", "--coverage-reporter=lcov"]);
-    const wrong: string[] = [];
-    let checked = 0;
-    for (const record of readFileSync(path.join(String(dir), "coverage", "lcov.info"), "utf8").split("end_of_record")) {
-      const lines = new Map(record.matchAll(/^DA:(\d+),(\d+)$/gm).map(([, line, count]) => [line, Number(count)]));
-      const calls = new Map(record.matchAll(/^FNDA:(\d+),(.*)$/gm).map(([, count, name]) => [name, count]));
-      for (const [entry, line, last] of record.matchAll(/^(?:BRDA|FN):(\d+),(?:\d+,\d+,)?(.*)$/gm)) {
-        checked++;
-        if (!(lines.get(line)! >= (Number(calls.get(last) ?? last) > 0 ? 1 : 0))) wrong.push(entry);
-      }
-    }
-    expect(wrong).toEqual([]);
-    expect(checked).toBeGreaterThan(300);
     expect(exitCode).toBe(0);
   });
 
@@ -2623,13 +2413,10 @@ export const never = (v: number) => (v ? 1 : 2);
   });
 
   // The child waits for the pipe, which takes less than it prints.
-  test.skipIf(isWindows).each([
-    ["its warnings", "const = ;", "Failed to parse", "an older report"],
-    ["the table", "", "All files", "TN:"],
-  ])("a run that is killed while it prints %s leaves no other file", async (_, code, printed, start) => {
+  test.skipIf(isWindows)("a run that is killed while it prints the table leaves no other file", async () => {
     const names = Array.from({ length: 400 }, (_, index) => `${index}.js`.padStart(200, "a"));
     using dir = tempDir("cov-killed", {
-      ...Object.fromEntries(names.map(name => [name, code])),
+      ...Object.fromEntries(names.map(name => [name, ""])),
       "a.test.ts": "",
       "coverage/lcov.info": "an older report",
     });
@@ -2642,12 +2429,12 @@ export const never = (v: number) => (v ? 1 : 2);
       stdout: "ignore",
       stderr: pipe.fd,
     });
-    for (let stderr = ""; !stderr.includes(printed);) stderr += (await pipe.read(Buffer.alloc(1024))).buffer;
+    for (let stderr = ""; !stderr.includes("All files");) stderr += (await pipe.read(Buffer.alloc(1024))).buffer;
     proc.kill("SIGKILL");
     await proc.exited;
     expect(proc.signalCode).toBe("SIGKILL");
     expect(readdirSync(path.join(String(dir), "coverage"))).toEqual(["lcov.info"]);
-    expect(readFileSync(path.join(String(dir), "coverage", "lcov.info"), "utf8")).toStartWith(start);
+    expect(readFileSync(path.join(String(dir), "coverage", "lcov.info"), "utf8")).toStartWith("TN:");
   });
 
   test("a report that is written in parts is whole", async () => {
@@ -2757,7 +2544,7 @@ describe.concurrent("coverageThreshold", () => {
   ])("has its messages around the table with %s", async (flag, starts) => {
     using dir = tempDir("cov-threshold", {
       "bunfig.toml": bunfig("coverageThreshold = { line = 1, lines = 1 }"),
-      "lib.ts": `export function never() {}`,
+      "lib.ts": `never();`,
       "a.test.ts": `test("a", () => {});`,
     });
     const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage-include=lib.ts", flag]);
@@ -2783,6 +2570,26 @@ describe.concurrent("coverageThreshold", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each<[string, string, string[]]>([
+    ["1", "", []],
+    ["{ lines = 1, perFile = true }", "", []],
+    [`{ "." = { lines = 1 } }`, "", []],
+    [`{ "b*" = { lines = 1 } }`, "", [`error: No file that matches "b*" is measured, so its thresholds are not met`]],
+    ["1", "a.js", [`error: No file is in the coverage report, so "coverageThreshold" is not met`]],
+    ["0", "a.js", []],
+  ])("of %s, with a file that is not measured and without %j", async (threshold, ignored, errors) => {
+    using dir = tempDir("cov-threshold", {
+      "bunfig.toml": bunfig(`coverageThreshold = ${threshold}`, `coveragePathIgnorePatterns = "${ignored}"`),
+      "a.js": "Object();",
+      "b.js": "Object();",
+      "a.test.ts": `import "./a.js"; import "./b.js"; await Bun.write("b.js", "Array();");`,
+    });
+    const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage"]);
+    expect(rowsOf(stderr).at(-1)).toBe(notMeasured("b.js"));
+    expect(messagesOf(stderr)).toEqual([warning(reasons.changed, `"b.js"`), ...errors]);
+    expect(exitCode).toBe(errors.length);
+  });
+
   test.each(["functions", "lines", "statements", "branches"])("for a pattern colors its %s", async key => {
     const code = `export function never(v) { return v ? 1 : 2; }`;
     using dir = tempDir("cov-threshold", {
@@ -2806,7 +2613,7 @@ describe.concurrent("coverageThreshold", () => {
 
 // https://github.com/oven-sh/bun/issues/5928
 describe.concurrent("coverageInclude", () => {
-  const code = `export function f() {}\n`;
+  const code = `export function f() { return; }\n`;
   const files = {
     "app/src/loaded.ts": code + "f();",
     "app/src/unloaded.ts": code,
@@ -2885,7 +2692,7 @@ describe.concurrent("coverageInclude", () => {
     const app = path.join(String(dir), "app");
     const include = `--coverage-include=${path.join(app, "src", "unloaded.ts")}`;
     const { stderr, exitCode } = await bun(app, ["test", include, "./a.test.ts"]);
-    expect(rowsOf(stderr).slice(1)).toEqual(["src/unloaded.ts|0.00|0.00|100.00|100.00|1"]);
+    expect(rowsOf(stderr).slice(1)).toEqual(["src/unloaded.ts|0.00|0.00|0.00|100.00|1"]);
     expect(exitCode).toBe(0);
   });
 
@@ -2961,13 +2768,13 @@ describe.concurrent("coverageInclude", () => {
     using dir = tempDir("cov-include", {
       ...Object.fromEntries(names.map(it => [it, code])),
       "a.test.ts": `
-        const contents = "Object();";
+        const contents = ${JSON.stringify(code)};
         Bun.plugin({ setup: build => void build.onLoad({ filter: /query$/ }, () => ({ contents, loader: "ts" })) });
         ${names.map(it => `require("./${it}?query")`)};`,
       "bunfig.toml": bunfig(`coverageInclude = ["[gio]*.ts", "name.ts", "!i*.ts", "!o*query"]`),
     });
     const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage"]);
-    expect(linesByFile(stderr)).toEqual(["glob.ts?query 100.00", "name.ts?query 100.00", "other.ts 0.00"]);
+    expect(linesByFile(stderr)).toEqual(["glob.ts?query 0.00", "name.ts?query 0.00", "other.ts 0.00"]);
     expect(exitCode).toBe(0);
   });
 
@@ -2993,34 +2800,6 @@ describe.concurrent("coverageInclude", () => {
     expect(exitCode).toBe(0);
   });
 
-  test("a file that is bundled with its test", async () => {
-    using dir = tempDir("cov-include", {
-      "src/lib.ts": code + "f();",
-      "src/a.test.ts": `import "./lib.ts";`,
-      "bunfig.toml": bunfig(),
-    });
-    const built = await bun(String(dir), ["build", "src/a.test.ts", "--target=bun", "--sourcemap", "--outdir=out"]);
-    expect(built.exitCode).toBe(0);
-    const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage-include=.", "./out/a.test.js"]);
-    expect(linesByFile(stderr)).toEqual(["src/lib.ts 100.00"]);
-    expect(exitCode).toBe(0);
-  });
-
-  test("a file with a source map that no test loads is left out if Bun would report its sources", async () => {
-    const map = sourceMap(["a.js"], [code], "");
-    using dir = tempDir("cov-include", {
-      "a.js": code,
-      "bundle.js": built(code),
-      "bundle.js.map": map,
-      "emitted.js": built(code).replace("@bun", ""),
-      "emitted.js.map": map,
-      "a.test.ts": "",
-    });
-    const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage-include=*.js"]);
-    expect(linesByFile(stderr)).toEqual(["a.js 0.00", "emitted.js 0.00"]);
-    expect(exitCode).toBe(0);
-  });
-
   test.skipIf(isWindows || process.getuid?.() === 0)("what cannot be read does not hide the rest", async () => {
     using dir = tempDir("cov-include", {
       "src/a/a.ts": code,
@@ -3033,10 +2812,11 @@ describe.concurrent("coverageInclude", () => {
     for (const it of locked) chmodSync(it, 0);
     const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage-include=src", "./a.test.ts"]);
     chmodSync(locked[0], 0o755);
-    expect(messagesOf(stderr)).toEqual(
-      locked.map(it => `warn: Failed to read "${it}" (EACCES). It is not in the coverage report.`),
-    );
-    expect(linesByFile(stderr)).toEqual(["src/a/a.ts 0.00", "src/c/c.ts 0.00"]);
+    expect(messagesOf(stderr)).toEqual([
+      `warn: Failed to read "${locked[0]}" (EACCES). It is not in the coverage report.`,
+      warning(reasons.unread, `"src/d.ts"`),
+    ]);
+    expect(linesByFile(stderr)).toEqual(["src/a/a.ts 0.00", "src/c/c.ts 0.00", "src/d.ts -"]);
     expect(exitCode).toBe(0);
   });
 
@@ -3095,12 +2875,11 @@ describe.concurrent("coverageInclude", () => {
     });
     const flags = ["--coverage-include=scr/**", "--coverage-include={broken*,fine}.ts"];
     const { stderr, exitCode } = await bun(String(dir), ["test", ...flags]);
-    expect(messagesOf(stderr).map(it => it.replace(/".*broken/, `"broken`))).toEqual([
+    expect(messagesOf(stderr)).toEqual([
       `warn: No file matches the coverage include pattern "scr/**"`,
-      `warn: Failed to parse "broken-deep.ts". It is not in the coverage report.`,
-      `warn: Failed to parse "broken.ts". It is not in the coverage report.`,
+      warning(reasons.unparsed, `"broken-deep.ts", "broken.ts"`),
     ]);
-    expect(rowsOf(stderr).slice(1)).toEqual(["fine.ts|0.00|0.00|100.00|100.00|1"]);
+    expect(linesByFile(stderr)).toEqual(["fine.ts 0.00", "broken-deep.ts -", "broken.ts -"]);
     expect(exitCode).toBe(0);
   });
 });
@@ -3130,7 +2909,7 @@ test.concurrent("what is no source file is not listed", async () => {
 
 describe.concurrent("a file is listed once it begins to run", () => {
   const ran = (name: string) => `${name}|100.00|100.00|100.00|100.00|`;
-  const lib = "lib.js|0.00|0.00|100.00|100.00|1";
+  const lib = "lib.js|0.00|100.00|100.00|100.00|1";
   const all = [ran("all.js"), ran("empty.mjs"), lib, ran("types.mts")];
   const inWorker = (...args: string[]) =>
     `new Promise(resolve => new (require("worker_threads").Worker)(${args}).on("exit", resolve))`;
@@ -3145,7 +2924,7 @@ describe.concurrent("a file is listed once it begins to run", () => {
     [`import("./behind-throw.js")`, "--coverage-include=lib.js", [lib]],
     [`import("./not-linked.js")`, "--coverage", []],
     [`import("./defers.js")`, "--coverage", [ran("defers.js")]],
-    [`import("./hoists.js")`, "--coverage", [ran("calls.js"), "hoists.js|100.00|50.00|0.00|100.00|3"]],
+    [`import("./hoists.js")`, "--coverage", [ran("calls.js"), "hoists.js|100.00|0.00|0.00|100.00|3"]],
   ])("%s, %s", async (load, flags, rows) => {
     using dir = tempDir("cov-begins", {
       "bunfig.toml": bunfig(),
@@ -3182,188 +2961,24 @@ test.concurrent.each(["istanbul", "c8", "v8"])("%s ignore file", async tool => {
 });
 
 describe.concurrent("a // @bun file is reported as it is", () => {
-  const map = (sources: string[], firstText: string | null = "export {};", mappings = ";AAAA") => {
-    const sourcesContent = sources.map((_, index) => (index ? "export {};" : firstText));
-    return sourceMap(sources, sourcesContent, mappings);
-  };
-  // Windows doesn't allow it in a file name, and has it after the drive.
-  const withColon = isWindows ? "colon.es" : "co:lon.es";
-
-  /** Each row has a folder of its number. */
-  async function check(rows: [name: string, map: string, listed: string[], id?: string][], option = "", load = true) {
-    const folders = rows.map(([, map, , id = debugId]) => ({
-      "source.ts": "export {};",
-      "source.svelte": "{#if a}{/if}",
-      "data.json": "{}",
-      "folder.ts/file.txt": "",
-      "node_modules/dependency.ts": "export {};",
-      "marked.es": "// @bun",
-      [withColon]: "",
-      "bundle.js": built("export function f() {\n  return 1;\n}").replace(debugId, id),
-      "bundle.js.map": ({ root }: { root: string }) =>
-        map.replace(debugId, id).replace("<folder>", root.replaceAll("\\", "/")),
-    }));
+  test.each(["linked", "inline", "external"])("with --sourcemap=%s", async kind => {
     using dir = tempDir("cov-bundle", {
-      "outside.ts": "export {};",
-      "app": Object.fromEntries(folders.entries()),
-      "app/bunfig.toml": bunfig(option),
-      "app/a.test.ts": load
-        ? `for (let i = 0; i < ${rows.length}; i++) await import(process.cwd() + "/" + i + "/bundle.js");`
-        : "",
+      "src/lib.ts": `export const pick = (v: number) => (v ? 1 : 2);`,
+      "a.test.ts": `(await import(process.cwd() + "/out/lib.js")).pick(1);`,
     });
-    const { stderr, exitCode } = await bun(path.join(String(dir), "app"), ["test", "--coverage"]);
-    const counts = (name: string) =>
-      name === "bundle.js" ? "0.00|0.00|0.00|100.00|2-3" : "100.00|100.00|100.00|100.00|";
-    const [, ...shown] = rowsOf(stderr).map(it => it.replace(/^\d+/, index => rows[Number(index)][0]));
-    expect(shown.sort()).toEqual(rows.flatMap(row => row[2].map(it => `${row[0]}/${it}|${counts(it)}`)).sort());
-    expect(exitCode).toBe(0);
-  }
-
-  const checkSources = (
-    rows: [sources: string[], listed?: string[], text?: string | null][],
-    option = "",
-    load = true,
-  ) =>
-    check(
-      rows.map(([sources, listed = sources, text = "Object();"]) => [`${sources} ${text}`, map(sources, text), listed]),
-      option,
-      load,
-    );
-
-  test("if its source map is of no use", () =>
-    check(
-      [
-        ["the files that it was made from are not there", map(["gone.ts"])],
-        ["they were outside of the project", map(["../../gone.ts"])],
-        ["only a dependency is there", map(["gone.ts", "node_modules/dependency.ts"])],
-        ["only data is there", map(["gone.ts", "data.json"])],
-        ["only a file outside of the project is there", map(["gone.ts", "../../outside.ts"])],
-        ["only a test file is there", map(["gone.ts", "../a.test.ts"])],
-        ["the name of a file is there up to a null byte", map(["source.ts\0.ts"])],
-        ["the name is that of a folder", map(["folder.ts"])],
-        ["the name is empty", map([""])],
-        ["the name is that of the project", map([".."])],
-        ["the name is its own", map(["bundle.js"])],
-        ["the name is that of what a build wrote", map(["marked.es"])],
-        ["most are not there, and the rest has another text", map(["source.ts", "a.ts", "b.ts"], "export { };")],
-        ["the name is made up", map(["made-up:a"])],
-        ["the name is made up, and the rest is a dependency", map(["made-up:a", "node_modules/dependency.ts"])],
-        ["the name is made up, and leads to a file", map(["made-up:a/../source.ts"])],
-        ["the text is nested too deeply", map(["source.ts"], Buffer.alloc(200_000, "[").toString())],
-        ["another tool wrote it", map(["source.ts"]), debugId.replace("756E", "0000")],
-        ["it is from another build", map(["source.ts"]).replace("0123", "3210")],
-        ["it does not say which build it is from", map(["source.ts"]).replace("debugId", "file")],
-        ["it does not have the text", map(["source.ts"], null)],
-        ["it does not have any text", map(["source.ts"]).replace("sourcesContent", "x_texts")],
-        ["it is not JSON", "{"],
-        ["it cannot be decoded", map(["source.ts"], undefined, ";!")],
-      ].map(([name, map, id]) => [name, map, ["bundle.js"], id]),
-    ));
-
-  test("if source maps are ignored", () =>
-    checkSources([[["source.ts"], ["bundle.js"]]], "coverageIgnoreSourcemaps = true"));
-
-  test("if nothing else is included", () => {
-    const rows: [sources: string[], listed: string[], entries: string][] = [
-      [["source.ts"], ["bundle.js"], "*.js"],
-      [["source.ts"], ["bundle.js"], "*.js !*.ts"],
-      [["source.svelte", "source.ts"], ["bundle.js"], "*s !*.ts"],
-      [["source.ts", "gone.ts"], ["source.ts"], "*.js source.ts"],
-      [["../../outside.ts"], [], "** !*.ts"],
-    ];
-    const entries = rows.flatMap((it, index) => it[2].split(" ").map(it => it.replace(/^!?/, `$&${index}/`)));
-    return check(
-      rows.map(([sources, listed, entries]) => [entries, map(sources, "Object();"), listed]),
-      `coverageInclude = ${JSON.stringify(entries)}`,
-    );
-  });
-
-  test("if no test loads it and nothing is listed in its place", () => {
-    const both = ["bundle.js", "source.ts"];
-    return checkSources(
-      [
-        [["gone.ts"], both],
-        [["bundle.js"], both],
-        [["made-up:a"], both],
-        [["source.svelte"], both],
-        [["source.svelte", "gone.ts"], both],
-        [["source.ts"], both, null],
-        [["source.ts", "a.ts", "b.ts"], both],
-        [["source.ts"]],
-        [["source.ts?query"], ["source.ts"]],
-        [["source.ts", "gone.ts"], ["source.ts"]],
-      ],
-      `coverageInclude = "."`,
-      false,
-    );
-  });
-
-  test("unless its source map fits", () =>
-    checkSources([
-      [["source.ts"]],
-      [["source.ts?query"]],
-      [["source.svelte"]],
-      [["source.svelte"], undefined, "<a>></a>"],
-      [["marked.es"], undefined, "// @bun\nObject();"],
-      [["a.ts", "b.ts", "source.ts"]],
-      [["a.b/go:ne.ts", "source.ts"]],
-      [["source.ts", "gone.ts"]],
-      [[withColon + "?query"]],
-      [["<folder>/" + withColon], [withColon]],
-      [["folder.ts\\..\\source.ts"], ["source.ts"]],
-      [["source.ts", "node_modules/dependency.ts"], ["source.ts"]],
-      [["source.ts", "../../gone.ts"], ["source.ts"]],
-      [["source.ts", "dataurl:data:text/javascript,"], ["source.ts"]],
-      [["source.ts", "made-up:a"], ["source.ts"]],
-      [["source.ts", "@made/up:a"], ["source.ts"]],
-      [[]],
-      [["node_modules/dependency.ts"], []],
-      [["node_modules/gone.ts"], []],
-      [["../../outside.ts"], []],
-      [["../../outside.ts?query"], []],
-      [["source.ts?raw"], []],
-    ]));
-
-  test("unless all that it was made from is ignored", () =>
-    check(
-      [
-        ["a file", map(["source.ts"]), []],
-        ["a file that is not there", map(["gone.ts"]), []],
-        ["and a URL", map(["gone.ts", "dataurl:data:text/javascript,"]), []],
-        ["outside of the project", map(["../../gone.ts"]), []],
-        ["a name that is made up", map(["made-up:a"]), []],
-        ["not this one, with an id in lower case", map(["source.svelte"]), ["source.svelte"], debugId.toLowerCase()],
-      ],
-      `coveragePathIgnorePatterns = ["?/*.ts", "../*.ts", "made-up:*"]`,
-    ));
-
-  test.skipIf(isWindows)("if its source map is a pipe", async () => {
-    using dir = tempDir("cov-bundle", {
-      "loaded.js": built("Object();"),
-      "unloaded.js": built("Object();"),
-      "a.test.ts": `import "./loaded.js";`,
-    });
-    for (const name of ["loaded.js.map", "unloaded.js.map"]) mkfifo(path.join(String(dir), name));
-    const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage-include=*.js"]);
-    expect(rowsOf(stderr).slice(1)).toEqual([
-      "loaded.js|100.00|100.00|100.00|100.00|",
-      "unloaded.js|100.00|0.00|0.00|100.00|2",
+    const build = await bun(String(dir), [
+      "build",
+      "src/lib.ts",
+      "--target=bun",
+      "--outdir=out",
+      "--sourcemap=" + kind,
     ]);
-    expect(exitCode).toBe(0);
-  });
-
-  test("if a plugin makes it up, and the file of that name has a source map", async () => {
-    using dir = tempDir("cov-bundle", {
-      "bunfig.toml": bunfig(),
-      "source.ts": "export {};",
-      "made-up.js.map": map(["source.ts"]),
-      "a.test.ts": `
-        const contents = ${JSON.stringify(built("Object();"))};
-        Bun.plugin({ setup: build => void build.module("made-up.js", () => ({ contents, loader: "js" })) });
-        require("made-up.js");`,
-    });
-    const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage"]);
-    expect(rowsOf(stderr).slice(1)).toEqual(["made-up.js|100.00|100.00|100.00|100.00|"]);
+    expect(build.exitCode).toBe(0);
+    const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage-include={out,src}/*"]);
+    expect(rowsOf(stderr).slice(1)).toEqual([
+      "out/lib.js|100.00|100.00|100.00|50.00|3",
+      "src/lib.ts|0.00|0.00|0.00|0.00|1",
+    ]);
     expect(exitCode).toBe(0);
   });
 
@@ -3383,311 +2998,106 @@ describe.concurrent("a // @bun file is reported as it is", () => {
   });
 });
 
-test.concurrent.each<[string, string[]]>([
-  ["", ["out/unmapped.js", "src/a.js", "src/b.js"]],
-  [`coverageInclude = "src/a.js"`, ["src/a.js"]],
-  [`coverageInclude = "."`, ["out/unmapped.js", "src/a.js", "src/b.js"]],
-  [`coverageInclude = "!out"`, ["src/a.js", "src/b.js"]],
-  [`coveragePathIgnorePatterns = "src/a.js"`, ["out/unmapped.js", "src/b.js"]],
-  [`coveragePathIgnorePatterns = "out/**"`, []],
-])("the files that are listed for a // @bun file, with %j", async (option, listed) => {
-  const sources = ["../src/a.js", "../src/b.js", "../node_modules/c/source.js"];
-  const sourcesContent = sources.map(() => "Object();");
-  using dir = tempDir("cov-bundle", {
-    ...Object.fromEntries(sources.map(it => [it.slice(3), "Object();"])),
-    "bunfig.toml": bunfig(option),
-    "out/mapped.js": built(sourcesContent.join("\n")),
-    "out/mapped.js.map": sourceMap(sources, sourcesContent, ";AAAA;ACAA;ACAA"),
-    "out/unmapped.js": "// @bun\nObject();\n",
-    "node_modules/c/index.js": "// @bun\nObject();\n",
-    "a.test.ts": `import "./out/unmapped.js"; import "c"; await import(process.cwd() + "/out/mapped.js");`,
-  });
-  const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage"]);
-  expect(rowsOf(stderr).slice(1)).toEqual(listed.map(it => `${it}|100.00|100.00|100.00|100.00|`));
-  expect(exitCode).toBe(0);
-});
-
-test.concurrent.each<[string, string[]]>([
-  ["--coverage", ["loaded.ts|100.00|100.00|100.00|100.00|"]],
-  ["--coverage-include=*.js", ["other.js|100.00|0.00|0.00|100.00|1", "same.js|100.00|100.00|100.00|100.00|"]],
-])("%s, with // @bun files in node_modules", async (flag, rows) => {
-  using dir = tempDir("cov-bundle", {
-    "bunfig.toml": bunfig(),
-    "loaded.ts": "Object();",
-    "same.js": "Object();",
-    "other.js": "Array();",
-    "node_modules/same.js": built("Object();"),
-    "node_modules/same.js.map": sourceMap(["../same.js"], ["Object();"], ";AAAA"),
-    "node_modules/other.js": built("Object();"),
-    "node_modules/other.js.map": sourceMap(["../other.js"], ["Object();"], ";AAAA"),
-    "a.test.ts": `
-      import "./loaded.ts";
-      for (const name of ["same.js", "other.js"]) await import(process.cwd() + "/node_modules/" + name);`,
-  });
-  const { stderr, exitCode } = await bun(String(dir), ["test", flag]);
-  expect(rowsOf(stderr).slice(1)).toEqual(rows);
-  expect(exitCode).toBe(0);
-});
-
-test.concurrent("the sources of a // @bun file are listed wherever it is", async () => {
-  using dir = tempDir("cov-bundle", {
-    "app/bunfig.toml": bunfig(),
-    "app/a.js": "Object();",
-    "b.js": "Object();",
-    "mapped.js": built("Object();\nObject();"),
-    "mapped.js.map": sourceMap(["app/a.js", "b.js"], ["Object();", "Object();"], ";AAAA;ACAA"),
-    "unmapped.js": "// @bun\nObject();\n",
-    "app/a.test.ts": `import "../unmapped.js"; await import(process.cwd() + "/../mapped.js");`,
-  });
-  const { stderr, exitCode } = await bun(path.join(String(dir), "app"), ["test", "--coverage"]);
-  expect(rowsOf(stderr).slice(1)).toEqual(["a.js|100.00|100.00|100.00|100.00|"]);
-  expect(exitCode).toBe(0);
-});
-
-describe.concurrent("the files that are listed for what a test builds", () => {
-  const code = `export const pick = v => (v ? 1 : 2);\n`;
-  const picked = (name: string, line = 1) => `${name}|100.00|100.00|100.00|50.00|${line}`;
-  const ran = (name: string) => `${name}|100.00|100.00|100.00|100.00|`;
-
-  async function rowsAfter(steps: string, files: Record<string, string>, flags = ["--coverage"]) {
-    using dir = tempDir("cov-build", {
-      "app": files,
-      "app/bunfig.toml": bunfig(),
-      "app/b.test.js": "",
-      "app/a.test.js": `
-        const build = async (entrypoints, options) =>
-          (await Bun.build({ entrypoints, target: "bun", sourcemap: "inline", ...options })).outputs[0];
-        const load = (name, value = 1) => require(process.cwd() + "/" + name).pick?.(value);
-        const loadBlob = async blob => (await import(URL.createObjectURL(blob))).pick(1);
-        async function loadAs(name, built) {
-          const contents = await built.text();
-          Bun.plugin({ setup: build => void build.module(name, () => ({ contents, loader: "js" })) });
-          require(name).pick(1);
-        }
-        ${steps}`,
-    });
-    const { stderr, exitCode } = await bun(path.join(String(dir), "app"), ["test", ...flags]);
-    // A build with assertions reports its own modules.
-    return { rows: rowsOf(stderr).filter(it => !/^(Allfiles|node:|internal:)/.test(it)), exitCode };
+describe.concurrent("a file is not measured", () => {
+  async function run(files: Record<string, string>, ...flags: string[]) {
+    using dir = tempDir("cov-not-measured", { "bunfig.toml": bunfig(), ...files });
+    const reporters = ["text", "lcov", "json", "json-summary"].map(it => `--coverage-reporter=${it}`);
+    const env = { BUN_TEST_PARALLEL_SCALE_MS: "0" };
+    const { stderr, exitCode } = await bun(String(dir), ["test", ...reporters, ...flags], env);
+    const reports = readdirSync(`${dir}/coverage`).map(it => readFileSync(`${dir}/coverage/${it}`, "utf8"));
+    return { rows: rowsOf(stderr).slice(1), messages: messagesOf(stderr), written: /lib/.test(`${reports}`), exitCode };
   }
+  const alone = (name: string, reason: string) => ({
+    rows: [notMeasured(name)],
+    messages: [warning(reason, `"${name}"`)],
+    written: false,
+    exitCode: 0,
+  });
+  const load = (contents: string, ...names: string[]) => `
+    Bun.plugin({ setup: build => void build.onLoad({ filter: /lib/ }, () => ({ contents: ${JSON.stringify(contents)}, loader: "js" })) });
+    for (const name of ${JSON.stringify(names)}) require(process.cwd() + "/" + name);`;
 
-  test.each<[string, string[]]>([
-    ["--coverage", [picked("src/a.js"), picked("made-up", 3)]],
-    ["--coverage-include=!src/c.js", ["c.js|0.00|0.00|100.00|100.00|1", picked("src/a.js"), picked("src/b.js")]],
-  ])("%s, in memory", async (flag, rows) => {
-    const steps = `
-      await loadAs("@made/up", await build(["src/a.js"]));
-      await loadBlob(await build(["src/b.js"]));
-      process.chdir("src"), await loadAs("made-up", await build(["c.js"]));`;
-    const files = { "c.js": "export function untested() {}", "src/a.js": code, "src/b.js": code, "src/c.js": code };
-    expect(await rowsAfter(steps, files, [flag])).toEqual({ rows, exitCode: 0 });
+  test("if it is loaded in two languages", async () => {
+    const test = `
+      await import(process.cwd() + "/lib.ts");
+      await import(process.cwd() + "/lib.ts?again", { with: { type: "js" } });`;
+    const files = { "lib.ts": "Object<((a) => 1)>(2);", "a.test.ts": test };
+    expect(await run(files)).toEqual(alone("lib.ts", reasons.differs));
   });
 
-  test.each([[[]], [["--parallel=2"]]])("from a file that it deletes at the end: %j", async flags => {
-    const steps = `await build(["a.js"], { outdir: "out" }), load("out/a.js"), await Bun.file("a.js").delete()`;
-    expect(await rowsAfter(steps, { "a.js": code }, ["--coverage-include=.", ...flags])).toEqual({
-      rows: [picked("a.js")],
-      exitCode: 0,
-    });
-  });
-
-  test.each<[string, string, string[]]>([
-    ["esm", "out/a.js", ["a.js|0.00|0.00|100.00|100.00|1"]],
-    ["cjs", "out/a.js", ["a.js|0.00|0.00|100.00|100.00|1"]],
-    ["esm", "out/not-linked.js", []],
-  ])("as %s, and of which nothing runs when it loads %s", async (format, loaded, rows) => {
-    const steps = `
-      await build(["a.js"], { outdir: "out", format: "${format}" });
-      await Bun.write("out/not-linked.js", "export { missing } from './a.js';");
-      try { load("${loaded}"); } catch {}`;
-    expect(await rowsAfter(steps, { "a.js": "export function untested() {}" })).toEqual({ rows, exitCode: 0 });
-  });
-
-  test.each(["--coverage", "--coverage-include=*.js"])("%s, and imports behind a file that throws", async flag => {
-    const steps = `
-      await build(["a.js"], { outdir: "out" }), load("out/a.js");
-      try { load("behind-throw.js"); } catch {}`;
+  test.each(["--isolate", "--parallel=2"])("if a plugin makes other code of it each time: %s", async flag => {
+    const map = `\n//# sourceMappingURL=data:application/json,{"sources":[""],"mappings":"AAAA"}`;
     const files = {
-      "a.js": `export { used } from "./shaken.js";`,
-      "shaken.js": `export const used = 1, unused = null ?? 2;`,
-      "throws.js": "throw 1;",
-      "behind-throw.js": `import "./throws.js"; import "./shaken.js";`,
+      "lib.js": "Map;",
+      "a.test.ts": load("Set;" + map, "lib.js"),
+      "b.test.ts": load("Date;" + map, "lib.js"),
     };
-    const { rows, exitCode } = await rowsAfter(steps, files, [flag]);
-    expect(rows).toContain(ran("shaken.js"));
-    expect(exitCode).toBe(0);
+    expect(await run(files, flag)).toEqual(alone("lib.js", reasons.differs));
+  });
+
+  test("if a plugin changes it for some tests", async () => {
+    const files = { "lib.js": "Map;", "a.test.ts": `import "./lib.js";`, "b.test.ts": load("Set;", "lib.js") };
+    expect(await run(files, "--isolate")).toEqual(alone("lib.js", reasons.differs));
+  });
+
+  test.each(["--isolate", "--parallel=2"])("if it changes after it is loaded: %s", async flag => {
+    const test = `import "./lib.js"; await Bun.write("lib.js", "Set;");`;
+    expect(await run({ "lib.js": "Map;", "a.test.ts": test, "b.test.ts": "" }, flag)).toEqual(
+      alone("lib.js", reasons.changed),
+    );
+  });
+
+  test.each(["lib.js", "lib.js?query", "lib.svelte"])("if a plugin changes %s", async name => {
+    const files = { [name.split("?")[0]]: "Map;", "a.test.ts": load("Set;", name) };
+    expect(await run(files)).toEqual(alone(name, reasons.noMap));
+  });
+
+  test("and the warning names five files", async () => {
+    const names = [..."1234567"].map(it => `lib${it}.svg`);
+    const files = { ...Object.fromEntries(names.map(it => [it, ""])), "a.test.ts": load("Set;", ...names) };
+    expect(await run(files)).toMatchObject({
+      rows: names.map(notMeasured),
+      messages: [warning(reasons.noMap, `"${names.slice(0, 5).join(`", "`)}" and 2 more`)],
+    });
   });
 
   test.each([
-    ["--coverage", "out"],
-    ["--coverage", "../out"],
-    ["--coverage-include=!out", "out"],
-  ])("%s, with a plugin, into %s", async (flag, outdir) => {
-    const steps = `
-      const load = () => ({ contents: "Object(function (a) { return <number>a; });", loader: "ts" });
-      function setup(build) {
-        build.onResolve({ filter: /^made-up:/ }, () => ({ path: "a", namespace: "made-up" }));
-        build.onLoad({ filter: /./, namespace: "made-up" }, load).onLoad({ filter: /(svelte|b.js)$/ }, load);
-      }
-      require((await build(["a.js"], { outdir: "${outdir}", plugins: [{ name: "a", setup }] })).path);`;
-    const files = {
-      "a.js": `/* v8 ignore file */ import "./a.svelte"; import "./b.js"; import "made-up:a";`,
-      "a.svelte": "{#if a}{/if}",
-      "b.js": "",
-    };
-    expect(await rowsAfter(`{${steps}}`, files, [flag])).toEqual({
-      rows: ["a.svelte|0.00|100.00|50.00|100.00|1", "b.js|0.00|100.00|50.00|100.00|1"],
+    ["the plugin keeps the byte order mark", "lib.js", "\uFEFFMap;", "\uFEFFMap;", true],
+    ["it has nothing to count", "lib.ts", "export type A = 1;", "", true],
+    ["it is ignored", "lib.js", "/* v8 ignore file */ Map;", "Set;", false],
+    ["it is ignored in another language", "lib.svelte", "<!-- v8 ignore file -->", "Set;", false],
+    ["the code is", "lib.js", "Map;", "/* v8 ignore file */ Set;", false],
+  ])("unless %s", async (_, name, text, contents, written) => {
+    expect(await run({ [name]: text, "a.test.ts": load(contents, name) })).toEqual({
+      rows: written ? [`${name}|100.00|100.00|100.00|100.00|`] : [],
+      messages: [],
+      written,
       exitCode: 0,
     });
-  });
-
-  test("with a plugin that it also loads the files with", async () => {
-    const steps = `
-      const setup = build => void build.onLoad({ filter: /[ab].js$/ }, () => ({ contents: ${JSON.stringify(code)}, loader: "js" }));
-      const plugins = [{ name: "a", setup }];
-      Bun.plugin(plugins[0]), load("a.js", 0), load("b.js", 0);
-      await build(["a.js"], { plugins, outdir: "out", naming: "c.js" }), load("out/c.js");
-      await loadBlob(await build(["b.js"], { plugins }));`;
-    expect(await rowsAfter(steps, { "a.js": "", "b.js": "" }, ["--coverage-include=."])).toEqual({
-      rows: [ran("a.js"), ran("b.js")],
-      exitCode: 0,
-    });
-  });
-
-  test.each([[[]], [["--parallel=2"]]])("with a plugin that makes other code each time: %j", async flags => {
-    const orders = ["a-b", "a-file", "b-a", "b-file-a", "c-b", "file-a"];
-    const steps = `
-      const plugin = contents => ({
-        name: "a",
-        setup: build => void build.onLoad({ filter: /svelte$/ }, () => ({ contents, loader: "js" })),
-      });
-      const orders = ${JSON.stringify(orders)};
-      for (const [outdir, code] of [["a", "Object(() => {});"], ["b", "Object();"], ["c", "Date(); function removed() {}"]])
-        await build(orders.map(it => it + ".svelte"), { outdir, plugins: [plugin(code)] });
-      Bun.plugin(plugin("Object();"));
-      for (const order of orders)
-        for (const it of order.split("-")) load(it === "file" ? order + ".svelte" : it + "/" + order + ".js");`;
-    const files = Object.fromEntries(orders.map(it => [`${it}.svelte`, "{#if a}{/if}"]));
-    expect(await rowsAfter(steps, files, ["--coverage", ...flags])).toEqual({
-      rows: Object.keys(files).map(it => (it.includes("file") ? ran(it) : `${it}|0.00|100.00|100.00|100.00|1`)),
-      exitCode: 0,
-    });
-  });
-
-  test("and loads with a plugin", async () => {
-    const steps = `
-      async function serve(filter, built) {
-        const contents = await built.text();
-        Bun.plugin({ setup: build => void build.onLoad({ filter }, () => ({ contents, loader: "js" })) });
-      }
-      await serve(/query$/, await build(["a.js"], { outdir: "out", sourcemap: "linked" })), load("out/a.js?a/query");
-      await serve(/entry.js$/, await build(["src/entry.js"])), load("src/entry.js");`;
-    const files = { "a.js": code, "src/b.js": code, "src/entry.js": `export * from "./b.js"; Object();` };
-    expect(await rowsAfter(steps, files)).toEqual({
-      rows: [picked("a.js"), picked("src/b.js"), ran("src/entry.js")],
-      exitCode: 0,
-    });
-  });
-
-  test("with a comment after the source map, or another one before it", async () => {
-    const steps = `
-      await Bun.write("c.js", [await build(["a.js"]), "/* license */"]), load("c.js");
-      await build(["b.js"], { outdir: "out", sourcemap: "external" }), load("out/b.js");`;
-    const text = `Object(\`\n//# sourceMappingURL=data:application/json,${sourceMap([], [], "")}\n\`);`;
-    expect(await rowsAfter(steps, { "a.js": code, "b.js": text })).toEqual({
-      rows: [picked("a.js"), ran("b.js")],
-      exitCode: 0,
-    });
-  });
-
-  test("from files that take a plugin, and loads in part", async () => {
-    const steps = `
-      const load = async ({ path }) => ({ contents: await Bun.file(path).text(), loader: "js" });
-      const plugins = [{ name: "a", setup: build => void build.onLoad({ filter: /svelte$/ }, load) }];
-      require((await build(["a.svelte", "b.svelte"], { outdir: "out", plugins })).path);`;
-    const files = { "a.svelte": "Object();", "b.svelte": `import "./a.svelte"; Array();` };
-    expect(await rowsAfter(`{${steps}}`, files, ["--coverage-include=."])).toEqual({
-      rows: [ran("a.svelte"), "out/b.js|100.00|0.00|0.00|100.00|3,6"],
-      exitCode: 0,
-    });
-  });
-
-  test("over its sources, and loads in part", async () => {
-    const steps = `await build(["a.js", "b.js", "c.js"], { outdir: "." }), load("b.js")`;
-    const files = { "a.js": `export * from "./b.js"; Object();`, "b.js": code, "c.js": `export * from "./b.js";` };
-    expect(await rowsAfter(steps, files, ["--coverage-include=."])).toEqual({
-      rows: ["a.js|0.00|0.00|0.00|0.00|3,6", picked("b.js", 3), "c.js|0.00|0.00|0.00|0.00|3"],
-      exitCode: 0,
-    });
-  });
-
-  // Windows doesn't allow these in a file name.
-  test.skipIf(isWindows)("with :, \\ and ? in the names", async () => {
-    const outdirs = { "a.js": "o?t", "a:b.js": ".", "a\\b.js": "out" };
-    const steps = `
-      for (const [name, outdir] of ${JSON.stringify(Object.entries(outdirs))})
-        await loadBlob(Bun.file((await build([process.cwd() + "/" + name], { outdir, naming: "b.js" })).path));`;
-    const files = mapValues(outdirs, () => code);
-    expect(await rowsAfter(steps, files)).toEqual({
-      rows: [picked("a.js"), picked("a:b.js"), picked("a/b.js")],
-      exitCode: 0,
-    });
-  });
-
-  test("with the loader that the name starts with", async () => {
-    const files = {
-      "js.es": `switch (0) { case (Object): Array => 1; }`,
-      "js.js": `Object(Object<((a) => 1)>(2));`,
-      "ts.es": `export const pick = v => (v ? 1 : Object<{\n a: Number,\n}>(2));`,
-      "ts.js": `export const pick = v => (<any>v ? 1 : 2);`,
-      "tsx.js": `export const pick = (v: any) => (v ? 1 : Object<{\n a: Number,\n}>(2));`,
-      "tsx.ts": `export const pick = (v: any) => (<a>'</a>, v ? 1 : 2); /** @jsxRuntime classic @jsx Object */`,
-    };
-    const steps = `
-      for (const name of ${JSON.stringify(Object.keys(files))}) {
-        const [loader, extension] = name.split(".");
-        require((await build([name], { outdir: extension, loader: { ["." + extension]: loader } })).path).pick?.(1);
-      }`;
-    expect(await rowsAfter(steps, files)).toEqual({
-      rows: [
-        "js.es|0.00|100.00|33.33|0.00|1",
-        "js.js|0.00|100.00|50.00|100.00|1",
-        "ts.es|100.00|50.00|100.00|50.00|3",
-        picked("ts.js"),
-        "tsx.js|100.00|50.00|100.00|50.00|3",
-        picked("tsx.ts"),
-      ],
-      exitCode: 0,
-    });
-  });
-
-  test.each(["--coverage", "--coverage-include=."])("%s, with a chunk that has only the helpers", async flag => {
-    const steps = `await build(["a.cjs", "b.cjs"], { outdir: "out", splitting: true }), load("out/a.js"), load("out/b.js")`;
-    const files = { "a.cjs": "module.exports = Object(this);", "b.cjs": "module.exports = Array(this);" };
-    expect(await rowsAfter(steps, files, [flag])).toEqual({ rows: [ran("a.cjs"), ran("b.cjs")], exitCode: 0 });
   });
 });
 
 describe.concurrent("the source map at the end of what a plugin returns", () => {
   const comment = "\n//# sourceMappingURL=";
-  const url = (sources: (string | null)[], mappings: string, sourcesContent?: string[] | null) =>
-    "data:application/json;base64," + btoa(JSON.stringify({ version: 3, sources, sourcesContent, mappings }));
-  const file = "<a>\n  one two\n  Map)\n</a>\n";
+  const url = (sources: (string | null)[], mappings: string, more = {}) =>
+    "data:application/json;base64," + Buffer.from(JSON.stringify({ sources, mappings, ...more })).toString("base64");
+  const file = "<a>\n  one two\n  three\n</a>\n";
   type Show = (report: any, lines: string) => unknown;
-  type Row = { name: string; code: string; url: string; expected: string; text?: string; show?: Show; load?: string };
+  type Row = { name: string; code: string; expected: string; text?: string; show?: Show; load?: string };
 
   /** Each row has a folder of its name. */
-  async function check(rows: Row[], option = "") {
+  async function check(rows: Row[], option = "", messages: string[] = []) {
     using dir = tempDir("cov-plugin-map", {
-      ...Object.fromEntries(rows.map(({ name, text = file }) => [name, { "a.svelte": text, "c.svelte": "" }])),
-      "code.json": JSON.stringify(Object.fromEntries(rows.map(it => [it.name, it.code + comment + it.url]))),
+      ...Object.fromEntries(rows.map(({ name, text = file }) => [name, { "a.svelte": text }])),
+      "code.json": JSON.stringify(Object.fromEntries(rows.map(it => [it.name, it.code]))),
       "bunfig.toml": bunfig(`coverageReporter = ["json", "lcov"]`, option),
-      "a.svelte": "",
-      "b.svelte": "",
       "a.test.js": `
-        const made = ({ path }) => ({ contents: require("./code.json")[path.split(/[\\\\/]/).at(-2)], loader: "js" });
-        const plugin = { name: "a", setup: build => void build.onLoad({ filter: /svelte/ }, made) };
-        Bun.plugin(plugin);
+        function made({ path }) {
+          const code = require("./code.json")[path.split(/[\\\\/]/).at(-2)];
+          const [name, url] = [path, Bun.pathToFileURL(path)].map(it => encodeURIComponent(JSON.stringify(it)));
+          return { contents: code.replace("<path>", name).replace("<url>", url), loader: "js" };
+        }
+        Bun.plugin({ setup: build => void build.onLoad({ filter: /svelte/ }, made) });
         let file;
         ${rows.map(({ name, load = "require(file)" }) => `file = process.cwd() + "/${name}/a.svelte", ${load}`)};`,
     });
@@ -3696,276 +3106,203 @@ describe.concurrent("the source map at the end of what a plugin returns", () => 
     const range = ({ start, end }: any) => `${start.line}:${start.column}-${end.line}:${end.column}`;
     const reports = JSON.parse(read("coverage-final.json"), (_, it) => (it.start ? range(it) : it));
     const shown = rows.map(({ name, show = (_, lines) => lines }) => {
-      const [record] = read("lcov.info").split(`SF:${name}${path.sep}`)[1].split("LF:");
-      const warning = new RegExp(`(?<=^warn: The source map for ".*\\W${name}\\W+a.svelte" ).*`, "m");
-      const lines = [...(record.match(/(?<=^DA:).*/gm) ?? []), ...(stderr.match(warning) ?? [])].join(" ");
+      const record = read("lcov.info").split(`SF:${name}${path.sep}`)[1]?.split("LF:")[0];
+      const lines = record ? (record.match(/(?<=^DA:).*/gm) ?? []).join(" ") : "not measured";
       return [name, String(show(reports[path.join(String(dir), name, "a.svelte")], lines))];
     });
     expect(shown).toEqual(rows.map(it => [it.name, it.expected]));
+    expect(stderr.match(/(?<=^warn: ).*(?=\. Coverage is not measured)/gm) ?? []).toEqual(messages);
     expect(exitCode).toBe(0);
   }
 
   const [toThirdLine, json] = [url(["a.svelte"], ";AAEA"), `{"sources":[""],"mappings":";AAEA"}`];
   const allGive = (expected: string, rows: [name: string, url: string, text?: string, load?: string][]) =>
-    rows.map(([name, url, text, load]) => ({ name, code: "// @bun\nObject();", url, expected, text, load }));
+    rows.map(([name, url, text, load]) => ({ name, code: "//\nObject();" + comment + url, expected, text, load }));
   const mapped = (rows: string[][], show?: Show, file?: string) =>
-    rows.map(([name, code, mappings, expected, text = file]) => {
-      return { name, code, url: url(["", "node_modules"], mappings), expected, text, show };
+    rows.map(([name, code, expected, text = file]) => {
+      return { name, code: unmarked(code) + comment + url(["", "b.js"], mappingsOf(code)), expected, text, show };
     });
 
-  test("is used if it fits", () => {
-    const used = allGive("3,1", [
-      ["from the root", url(["from the root/a.svelte"], ";AAEA")],
-      ["with the name of no file", url(["unknown"], ";AAEA", null)],
-      ["without a name", url([null], ";AAEA", [])],
-      ["with the name of another file and the text of this one", url(["b.svelte"], ";AAEA", [file])],
-      ["with two names for the file", url(["a.svelte", "./a.svelte"], ";ACEA")],
-      ["with dependencies", url(["../node_modules/a.svelte", "a.svelte"], "AAgBA;ACdA")],
-      ["with what esbuild defines", url(["<define:A>", "<stdin>"], "AAgBA;ACdA")],
-      ["with a column that is on a later line", url([""], ";AACY")],
-      ["as JSON", "data:application/json," + json],
-      ["with escapes", "data:application/json;charset=utf-8," + encodeURIComponent(json)],
-      ["before other comments", toThirdLine + "\r\n\n  //# sourceURL=a\n"],
-      ["for a file that ends in a template", toThirdLine, `${file}\`${comment}data:\``],
-      ["for a file that links to a source map", toThirdLine, file + comment + "a.map"],
-      ["for a file with a query", toThirdLine, file, `require(file + "?a")`],
-      [
-        "in a build",
-        toThirdLine,
-        file,
-        `await Bun.build({ entrypoints: [file], outdir: "out", target: "bun", sourcemap: "linked", plugins: [plugin] }), require(process.cwd() + "/out/a.js")`,
-      ],
-    ]);
-    const unread = allGive("2,1", [
-      ["the file has one itself", toThirdLine, file + comment + "data:"],
-      ["it is not inline", "a.svelte.map"],
-      ["code follows", toThirdLine + "\n;"],
-      ["the file is gone", toThirdLine, file, `require(file), await Bun.file(file).delete()`],
-    ]);
-    const refused = allGive("2,1 does not fit. The coverage report has the lines of the code that ran.", [
-      ["it is about a file in the root", url(["b.svelte"], ";AAEA")],
-      ["it is about a file in the folder", url(["c.svelte"], ";AAEA")],
-      ["it is about more files", url(["a.svelte", "unknown"], ";AAEA")],
-      ["it is about no file", url([], ";AAEA")],
-      ["the file is too short", url(["a.svelte"], "AAKA;AAHA", [file + file])],
-      ["its own text is too short", url(["a.svelte"], ";AAEA", [""])],
-      ["though the file fits", url(["a.svelte"], ";AAEA", [""]), "\n\nObject"],
-      ["it has no mappings", "data:application/json,{}"],
-      ["it cannot be decoded", url(["a.svelte"], "!")],
-      ["it is not JSON", "data:application/json,{"],
-      ["it is not base64", "data:application/json;base64,{"],
-      ["it has no data", "data:"],
-    ]);
-    const empty = allGive("", [
-      ["no line is mapped", url([""], ";;")],
-      ["all is from a dependency", url(["node_modules/a.js"], ";AAAA")],
-      ["it is empty", `data:application/json,{"mappings":""}`],
-    ]);
-    return check([...used, ...refused, ...empty, ...unread]);
-  });
+  test("is used if it is about the file", () =>
+    check([
+      ...allGive("3,1", [
+        ["by its name", toThirdLine],
+        ["by its path", "data:application/json," + json.replace(`""`, "<path>")],
+        ["by its URL", "data:application/json," + json.replace(`""`, "<url>")],
+        ["from a root", url(["a.svelte"], ";AAEA", { sourceRoot: "../from a root/" })],
+        ["by two names", url(["a.svelte", "./a.svelte"], ";ACEA")],
+        ["by its text", url(["<stdin>"], ";AAEA", { sourcesContent: [file] })],
+        ["without a name", url([null], ";AAEA", { sourcesContent: [file] })],
+        ["after a byte order mark", url([""], ";AAEA", { sourcesContent: ["\uFEFF" + file] }), "\uFEFF" + file],
+        ["with null for the text", url(["a.svelte"], ";AAEA", { sourcesContent: [null] })],
+        ["and others", url(["b.svelte", "a.svelte"], "AAgBA;ACdA")],
+        ["with names", url([""], ";AAEAA", { names: ["a"] })],
+        ["with escapes", "data:application/json;charset=utf-8," + encodeURIComponent(json)],
+        ["before other comments", toThirdLine + "\r\n\n  //# sourceURL=a\n/**/"],
+        ["after another one", "data:" + comment + toThirdLine],
+        ["for a file with a query", toThirdLine, file, `require(file + "?a")`],
+      ]),
+      { name: "in a block", code: `//\nObject();\n/*# sourceMappingURL=${toThirdLine} */`, expected: "3,1" },
+      { name: "in the old form", code: `//\nObject();\n//@ sourceMappingURL=${toThirdLine}`, expected: "3,1" },
+      { name: "for what Bun has printed", code: "// @bun\nObject();" + comment + toThirdLine, expected: "3,1" },
+      ...allGive("2,1", [["but not if it is gone", toThirdLine, file, `require(file), await Bun.file(file).delete()`]]),
+    ]));
 
-  test("is ignored if no plugin has loaded the file", () => {
-    const load = `Bun.plugin.clearAll(), await Bun.write(file, made({ path: file }).contents), require(file), await Bun.write(file, "1\\n2\\n3")`;
-    return check(allGive("2,1", [["a", toThirdLine, file, load]]), `[loader]\n".svelte" = "js"`);
-  });
+  test.each<[string, [string, string][]]>([
+    [
+      reasons.noMap,
+      [
+        ["it is not inline", "a.svelte.map"],
+        ["the last one is not", toThirdLine + comment + "a.svelte.map"],
+        ["code follows", toThirdLine + "\n;"],
+        ["it is in a template", `\n\`${comment}${toThirdLine}\``],
+      ],
+    ],
+    [
+      reasons.otherText,
+      [
+        ["another name", url(["b.svelte"], ";AAEA")],
+        ["from another folder", url(["from another folder/a.svelte"], ";AAEA")],
+        ["another root", url(["a.svelte"], ";AAEA", { sourceRoot: ".." })],
+        ["another text", url(["a.svelte"], ";AAEA", { sourcesContent: [file + " "] })],
+        ["no name", url([null], ";AAEA")],
+        ["no source", url([], "")],
+        ["sections", `data:application/json,{"sections":[{"offset":{"line":0,"column":0},"map":${json}}]}`],
+      ],
+    ],
+    [
+      reasons.invalidMap,
+      [
+        ["the file is too short", url([""], ";AAKA")],
+        ["the code is", url([""], ";;;AAAA")],
+        ["a line before the first", url([""], ";AADA")],
+        ["a source after the last", url([""], ";ACAA")],
+        ["two fields", url([""], ";AA")],
+        ["six", url([""], ";AAAAAA")],
+        ["a number that does not end", url([""], ";AAAg")],
+        ["what is no digit", url([""], ";+BAAA,!AAAA")],
+        ["no mappings", `data:application/json,{"sources":[""]}`],
+        ["no JSON", "data:application/json,{"],
+        ["no base64", "data:application/json;base64,{"],
+        ["no data", "data:"],
+      ],
+    ],
+    [
+      reasons.emptyMap,
+      [
+        ["no line is mapped", url([""], ";;")],
+        ["all is from another file", url(["", "b.js"], ";ACAA")],
+      ],
+    ],
+  ])("%s", (reason, rows) => check(allGive("not measured", rows), "", [reason]));
 
   test("is ignored with coverageIgnoreSourcemaps", () =>
-    check(allGive("2,1", [["a", toThirdLine]]), "coverageIgnoreSourcemaps = true"));
+    check(allGive("1,1", [["a", toThirdLine]]), "coverageIgnoreSourcemaps = true"));
 
   test("gives the positions", () => {
-    const text: Row = {
-      name: "in the text that it has",
-      code: "Map; Set;",
-      url: url([""], "AACA", ["\nMap; Set;"]),
-      expected: "2:0-2:4,2:5-2:9",
-      show: it => Object.values(it.statementMap),
-    };
-    const lines = mapped([
-      ["what is around code that did not run", "Object(() => Set, Set, []);", "AAAA,aACE", "1,1 2,0"],
-      ["what is before it", "Object(() => Set);", "aACE", "2,0"],
-      ["what is mapped like it", "Object(() => Set, Set);", "AAAA,aACE,KAAA", "1,1 2,0"],
-      ["what is mapped to the end of it", "Object(() => Set, Set);", "AAAA,aACM,KAAG", "1,1 2,0"],
-      ["a parenthesis that is mapped to a word", "Object(Set);", "AAAA,UACE", "1,1"],
-      ["a branch around it", "Object(!Set || (() => Set));", "AAAA,sBACE", "1,1 2,0"],
-      ["what is in parentheses", "((0, Object))(() => Set);", "AACE,oBAAI", "2,1"],
-      ["what is in more of them than the line is long", "((((Set))));", "AAAE", "1,1"],
-      ["the same text after a mapping", "Object(() => {}, Map);", "AAAA,eACA", "1,1 2,1", "a\n, Map"],
-      ["the same text before a mapping", "Object(() => Set);", "AAAA,aACE,GAAG,CACC", "1,1 2,0 3,1"],
-      ["such text that has a mapping itself", "Object(() => Map);", "AAAA,aACE,GACG", "1,1 2,0 3,1"],
-      ["no such text on other lines", "Map;\nSet;\nDate;", ";AACA", "2,1", "Map;\nSet;\nDate;"],
-      ["what follows a tab that is mapped", "\tObject(() => Set);", "AACE", "2,1"],
-      ["a statement without a mapping", "/**/ Object();", "AACE", "2,1"],
-      ["one that did not run", "if (!Set)\n/**/ Object();", ";AACE", "2,0"],
-      ["one that took no branch", "Object(() => Set);\n/**/ switch (1) { case 2: }", "aACE;AAAI", "2,0"],
-      ["a branch without a mapping", "Object(\n/**/ Map ? 1 : 2);", ";AACE", "2,1"],
-    ]);
     const statements = mapped(
       [
-        ["a mapping at the space before it", "  Map;", "AAEE", "3:2-3:5 1"],
-        ["to the space before it", "Map;", "AAEA", "3:2-3:5 1"],
-        ["to another word", "Set;", "AACE", "2:2-2:5 1"],
-        ["to no word", "Set;", "AAAA", "1:0-1:3 1"],
-        ["to a word that is not read to its end", "Set;", "AAAA", "1:0-1:1024 1", Buffer.alloc(1100, "a") + ""],
-        ["to spaces that are not", "Set;", "AAAA", "1:1024-1:1101 1", Buffer.alloc(1100, " ") + "a"],
-        ["further on in the line", "Set; Object(Set);", "YACE", "2:2-2:5 1"],
-        ["before it and in it", "/**/ Object(Set);", "AACE,YAAI", "2:6-2:9 1"],
-        ["at a parenthesis and after it", "(Set);", "AACE,CAAI", "2:2-2:9 1"],
-        ["to more of the same text", "Object(() => Map);", "aAEE", "3:2-3:6 1,3:2-3:5 0"],
-        ["to the end of the line", "Set;", "AACS", "2:9-2:10 1"],
-        ["past the end of its own line", "Set;\nSet;", "eAAA;AACE", "2:2-2:5 1"],
-        ["to the end of the file", "Set;", "AAIA", ""],
-        ["for its start only", "Object(\n);", "AACE", "2:2-2:5 1"],
-        ["for its start and its end", "Object(\n);", "AACE;AACG", "2:2-3:6 1"],
-        ["to an end that comes first", "Object(\n);", "AACE;AADF", "2:2-2:9 1"],
-        ["to an end in a dependency", "Object(\n);", "AACE;ACoBA", "2:2-2:9 1"],
-        ["for its end only", "Object(\n);", ";AACE", ""],
-        ["like one in it", "Object(() => Set);", "aACE", "2:2-2:5 0"],
-        ["like some after it", "[() => Set, () => Set].map(f => f());", "AAAA,OACE,WAAA", "1:0-2:5 1,2:2-2:5 4"],
+        ["up to the end of the line", "«2:2»Set;", "2:2-2:9 1"],
+        ["up to the next one", "«2:2»Set;«2:6»", "2:2-2:6 1"],
+        ["before it", "«2:2»/**/ Set;", "2:2-2:9 1"],
+        ["on the line before it", "«2:2»/**/\nSet;", ""],
+        ["before one to nothing", "«2:2»Set; «»Map;", "2:2-2:9 1"],
+        ["before one to another file", "«2:2»Set; «9:9:1»Map;", "2:2-2:9 1"],
+        ["the last of two", "«1:0»«2:2»Set;", "2:2-2:9 1"],
+        ["in it", "Set; Object(\n«2:2»Set);", "2:2-2:9 1"],
+        ["after it", "{ Set; «2:2»}", ""],
+        ["in a function in it", "Object(() => «2:2»Set);", "2:2-2:9 0"],
+        ["at the space before that", "Object(() => {\n«2:2»  /**/ Set; });", "2:2-2:9 0"],
+        ["after that", "Object(() => Set, «2:2»Map);", ""],
+        ["in an arm", "Object(Set || «2:2»Map);", ""],
+        ["in the first operand", "if («2:2»Set«» || Map);", "2:2-2:9 1"],
+        ["for its start and its end", "«2:2»Object(\n«3:2»);", "2:2-3:7 1"],
+        ["to an end that comes first", "«2:2»Object(\n«1:0»);", "2:2-2:9 1"],
+        ["to the end of a line", "«2:9»Set;", "2:9-2:10 1"],
+        ["past it", "«2:99»Set;", "2:9-2:10 1"],
+        ["to the end of the file", "«5:0»Set;", "5:0-5:0 1"],
+        ["for several", "«2:2»Set; () => Set;", "2:2-2:9 1,2:2-2:9 1,2:2-2:9 0"],
+        ["in UTF-16", "'é汉🎉'; «1:4»Set;", "1:4-1:6 1", "é汉🎉🎉"],
       ],
       ({ s, statementMap }) => Object.keys(s).map(it => `${statementMap[it]} ${s[it]}`),
       file.replaceAll("\n", "\r\n"),
     );
+    const unsorted = { name: "unsorted", code: "Set; Map;" + comment + url([""], "KAEA,LADA"), expected: "2,1 3,1" };
     const functions = mapped(
       [
-        ["a mapping after the head", "Object(a =>\n1);", "UACE", "(anonymous_0) 2:2-2:5 2:2-2:5 0"],
-        ["one in the other", "function a() { return () => 1; } a();", "AACE", "a 2:2-2:5 2:2-2:5 0"],
-        ["one after the other", "[function a() {}, function b() {}][0]();", "AACE", "a 2:2-2:5 2:2-2:5 1"],
-        [
-          "with other heads",
-          "[function a() {}, function b() {}][0]();",
-          "UAAA,IACE,aAAI,IAAJ",
-          "a 1:0-1:3 2:2-2:5 1,b 2:6-2:9 2:2-2:5 0",
-        ],
+        ["at the name and the body", "function «1:0»a() «2:2»{}", "1:0-1:3 2:2-2:9 0"],
+        ["at a parameter", "function a(«2:2»b«») {}", "2:2-2:9 2:2-2:9 0"],
+        ["in the body", "function a() { «2:2»Set; }", ""],
       ],
-      ({ f, fnMap }) => Object.keys(f).map(it => `${fnMap[it].name} ${fnMap[it].decl} ${fnMap[it].loc} ${f[it]}`),
+      ({ f, fnMap }) => Object.keys(f).map(it => `${fnMap[it].decl} ${fnMap[it].loc} ${f[it]}`),
     );
     const branches = mapped(
       [
-        ["one start", "Object(Map && Set ? 1 : 2);", "OAAA", "cond-expr 1,0,binary-expr 1,1"],
-        ["one range", "Object(Date ? 1 : 2);\nif (Date) Date;", "AAAA;AAAA", "cond-expr 1,0,if 1,0"],
-        ["the same arms", "void [Date ? 3 : 4,\nDate ? 3 : 4];", "MAAA,OAAc;AAAP,OAAO", "cond-expr 1,0,cond-expr 1,0"],
-        ["a copy", "if (Date) Date;\nif (!Date) Date;", "AAAA;AAAA", "if 1,1"],
-        ["past another start", "if (Date) 1;\nif (Date) 1;\nif (!Date) 1;", "AAAA;AAAC;AAAD", "if 1,1,if 1,0"],
-        ["past another end", "if (Date) 1;\nif (Date)\n1;\nif (!Date) 1;", "AAAA;AAAA;AAAO;AAAP", "if 1,1,if 1,0"],
-        ["what Istanbul lacks", "Object(Date ?? 1, Date ??= 1);", "AAAA", "binary-expr 1,0"],
-        ["with a mapping", "Object(Date ?? 1, Date ??= 1);", "AAAA,kBAAO", "binary-expr 1,0,logical-assignment 0"],
+        ["at all parts", "«1:0»Set ? «2:2»1 : «3:2»2;", "1:0-3:7 2:2-2:9,3:2-3:7 1,0"],
+        ["at the test", "«2:2»Set«» ? 1 : 2;", "2:2-2:9 2:2-2:9,2:2-2:9 1,0"],
+        ["at one arm", "Set ? 1 : «2:2»2;", "2:2-2:9 2:2-2:9,2:2-2:9 1,0"],
+        ["no else", "«2:2»if (Set);", "2:2-2:9 2:2-2:9,undefined:undefined-undefined:undefined 1,0"],
+        ["in a body", "if (Set) { «2:2»Set;«» } else {}", ""],
       ],
-      ({ b, branchMap }) => Object.keys(b).map(it => `${branchMap[it].type} ${b[it]}`),
-      "Map && Set ? 1 : 2",
+      ({ b, branchMap }) => Object.keys(b).map(it => `${branchMap[it].loc} ${branchMap[it].locations} ${b[it]}`),
     );
-    const arms = mapped(
-      [
-        ["without a mapping", "Object(Set\n? 1\n: 2);", "AACM", "2:6-2:9,2:6-2:9"],
-        ["not written", "if (Set) Set;", "AACM", "2:6-2:9,undefined:undefined-undefined:undefined"],
-        ["in new parentheses", "(Map) || Set;", "CACE,QAAI", "2:2-2:5,2:6-2:9"],
-        ["in more of them", "((Map) || Set) || Set;", "EACE,QAAI,QACN", "2:2-2:5,2:6-2:9,3:2-3:5"],
-      ],
-      it => it.branchMap[0].locations,
-    );
-    return check([text, ...lines, ...statements, ...functions, ...branches, ...arms]);
+    return check([...statements, unsorted, ...functions, ...branches]);
   });
 
-  const [next, three, toThree] = ["/* c8 ignore next */", "Set;\nMap;\nDate;", "AACA;AACA;AACA"];
+  const [next, three] = ["/* c8 ignore next */", "«2:0»Set;\n«3:0»Map;\n«4:0»Date;"];
 
   test("gives the lines that the comments in the file leave out", () => {
     const lines = mapped(
       [
-        ["the tool drops the comment", three, toThree, "3,1 4,1"],
-        ["it moves it", `${next} Set;\nMap;`, "qBACA;AACA", "3,1"],
-        ["it breaks the line", `${next}\nif (!Set)\nMap;`, ";AACA;AAAC", ""],
-        ["it adds one", `${next}\nSet;`, ";AAEA", "3,1"],
-        ["a statement without a mapping at its start", "Object(Set);", "OACA", ""],
-        ["one without any", "/**/ Object();", "AACA", ""],
-        ["in what is text in JSX", three, toThree, "4,1", `<a>\n${next}\n3\n</a>`],
-        ["up to the end of the line", three, toThree, "3,1 4,1", "// c8 ignore next\r2\r3\r4 */"],
-        ["of two lines", three, toThree, "4,1", "/* c8 ignore next\n*/\n3\n4"],
-        ["in another comment", three, toThree, "4,1", "<!-- /* v8 ignore start */ -->\n2\n# /* v8 ignore stop */\n4"],
-        ["of other languages", three, toThree, "4,1", "<!-- v8 ignore start -->\n2\n### v8 ignore stop ###\n4"],
-        ["without spaces", three, toThree, "4,1", "#c8 ignore start\n2\n<!--c8 ignore stop-->\n4"],
-        ["with the text on the next line", three, toThree, "4,1", "###*\nc8 ignore next ###\n3\n4"],
-        ["with the end there", three, toThree, "4,1", "### c8 ignore next\n###\n3\n4"],
-        ["without an end", three, toThree, "3,1 4,1", "### c8 ignore next\n2\n3\n4"],
-        ["that only starts like a block", three, toThree, "3,1 4,1", "//* c8 ignore next\n2\n3\n4 */"],
-        ["like that in CoffeeScript", three, toThree, "3,1 4,1", "#### c8 ignore next\n2\n3\n4 ###"],
-        ["like that in HTML", three, toThree, "4,1", "<!-- c8 ignore next\n-->\n3\n4"],
-        ["before code", three, toThree, "2,1 4,1", "1\n<!-- node:coverage ignore next --> 2\n3\n4"],
-        ["alone", three, toThree, "4,1", "1\r\n\t<!-- node:coverage ignore next --> \r\n3\r\n4"],
-        ["alone after a hash", three, toThree, "4,1", "1\n# node:coverage ignore next\n3\n4"],
-        ["of none", three, toThree, "2,1 3,1 4,1", "-- c8 ignore start\n* c8 ignore start\n/ c8 ignore start\n4"],
-        ["a branch after a mapping", "Object(!Set ? Map : Date);", "AACA,cACA", "2,1 3,0"],
-        ["the parenthesis after an element", "Object(Map);", "AACA,UACA", "", `${next}\n<a />\n)`],
-        ["after one that follows the same text", "Set;Object(Map);", "AACA,WAAK,GACL", "", `${next}\nSet;<a />\n)`],
-        ["after one that counts", "Object(Map);", "AACA,UACA", "2,1 3,1", `1\n<a />\n)\n${next}`],
-        ["that of a call", "Object(Map);", "AACA,UACA", "3,1", `${next}\nObject(\n)`],
-        ["code that is mapped to the comment", three, "AAAA;AACA;AACA", "3,1", "// node:coverage ignore next\n2\n3"],
-        ["after what looks like one", three, toThree, "3,1", `1\n"a//b" ${next}\n"a/*"\n4 ${next}`],
-        ["that does not end", three, toThree, "2,1 3,1 4,1", "/* c8 ignore next\n2\n3\n4/"],
+        ["the tool drops the comment", three, "3,1 4,1"],
+        ["it breaks the line", `${next}\n«2:0»if (!Set)\n«2:1»Map;`, ""],
+        ["it adds one", `${next}\n«3:0»Set;`, "3,1"],
+        ["but for a node", `/* v8 ignore next */\n«3:0»Set;`, ""],
+        ["up to the end of the line", three, "3,1 4,1", "// c8 ignore next\r2\r3\r4 */"],
+        ["of two lines", three, "4,1", "/* c8 ignore next\n*/\n3\n4"],
+        ["in another comment", three, "4,1", "<!-- /* v8 ignore start */ -->\n2\n# /* v8 ignore stop */\n4"],
+        ["of other languages", three, "4,1", "<!-- v8 ignore start -->\n2\n### v8 ignore stop ###\n4"],
+        ["without spaces", three, "4,1", "#c8 ignore start\n2\n<!--c8 ignore stop-->\n4"],
+        ["with the text on the next line", three, "4,1", "###*\nc8 ignore next ###\n3\n4"],
+        ["without an end", three, "3,1 4,1", "### c8 ignore next\n2\n3\n4"],
+        ["that only starts like a block", three, "3,1 4,1", "//* c8 ignore next\n2\n3\n4 */"],
+        ["like that in CoffeeScript", three, "3,1 4,1", "#### c8 ignore next\n2\n3\n4 ###"],
+        ["before code", three, "2,1 4,1", "1\n<!-- node:coverage ignore next --> 2\n3\n4"],
+        ["alone", three, "4,1", "1\r\n\t<!-- node:coverage ignore next --> \r\n3\r\n4"],
+        ["alone after a hash", three, "4,1", "1\n# node:coverage ignore next\n3\n4"],
+        ["of none", three, "2,1 3,1 4,1", "-- c8 ignore start\n* c8 ignore start\n/ c8 ignore start\n4"],
+        ["after what looks like one", three, "3,1", `1\n"a//b" ${next}\n"a/*"\n4 ${next}`],
+        ["that does not end", three, "2,1 3,1 4,1", "/* c8 ignore next\n2\n3\n4/"],
       ],
       undefined,
       `${next}\none\ntwo\nthree`,
     );
-    const letters = "AACA,CAAC,CAAC,CAAC,CAAC,CAAC,CAAC,CAAC,";
     const others = mapped(
       [
-        ["a function that is listed on the line", "Object(() => Set);", "AACA,aACA", ""],
-        ["with a mapping after its head", "Object(a =>\n1);", "UACA", ""],
-        ["one that only has its keyword there", "function a() {}", "AACA,SACA", "", `${next}\nfunction\na`],
-        ["with a mapping for each letter", "function a() {}", letters + "EACP", "", `${next}\nfunction\na`],
-        ["of which only the start is from the file", "function a() {}", "AACA,SACA", "0", `${next}\nfor\na`],
-        ["only the end", "function a() {}", letters + "EACP", "0", `${next}\njunction\na`],
-        ["only its name", "Object(function a() {});", "OAEA,SADA,IACA", ""],
-        ["one that is all of the body of another", "(a =>\nb => 1)();", "AAEA;AADA", "1"],
-        ["the other", "(a =>\nb => 1)();", "AACA;AACA", "0", `${next}\na\nb`],
-        ["with what the tool has put around its code", "(a =>\nb => c => 1)();", "AACA;AACA", ""],
-        ["but not around other code", "(a =>\nb => 1)();", "AACA;AACA,KAAC", "0"],
-        ["or after it", "(a =>\n1)(b => 1);", "AACA;AACA", "0"],
-        ["or in a dependency", "(a =>\nb => 1)();", "AAEA;ACFA,EDGA", "", `b\n${next}\n3\n4`],
-        ["only its body", "Object(function a() {});", "OAEA,SAAA,IADA", "0"],
-        ["only the parenthesis before it", "Object((a) => a);", "MACC,EACA", "0", `${next}\na(\n(a) => a`],
-        ["bodies without a mapping at their start", "if (Set)\n{ Map; } else\n{ Date; }", "AAEA;EADA;EAAA", ""],
-        ["one after a mapping", "if (Set\n&& Map) {}", "AAEA;GADA", "3 0,3 1"],
-        ["one before a mapping", "if (Set)\n{} else Map;", "AAEA;QADA", "3 1"],
-        ["bodies without any", "if (Set)\nMap;\nelse\nDate;", "AACA", ""],
-        ["those of another line", "if (Set)\nMap;\nelse\nDate;", "AAEA", "3 1,0"],
-        ["a mapping only after the else", "if (!Set) Map; else if (Set) Date;", "wBACA", ""],
-        ["arms without any", "Object(Set\n? 1\n: 2);", "OACA", ""],
-        ["arms after a mapping", "Object(Set ? 1 : 2);", "OACA,IACA", "2 1,0"],
-        ["new parentheses", "(Map.name) || Set;", "AACA,CAAA,IACA,QACA", "2 0", `${next}\nMap\n3\n4`],
-        ["no first operand", "[(/* v8 ignore next */ Map) || Set];", "AAAA,+BAEA", "1 0"],
+        ["the keyword of a function", "«2:0»function «3:0»a() {}", ""],
+        ["its name", "«3:0»function «2:0»a«3:0»() {}", ""],
+        ["a parameter that it is listed at", "function a(«2:0»b) {}", ""],
+        ["its body", "«3:0»function a() «2:0»{}", "0"],
+        ["the first body of an if", "«3:0»if (Set) «2:0»Map; else «3:0»Date;", "3 0"],
+        ["the second", "«3:0»if (Set) Map; else «2:0»Date;", "3 1"],
+        ["both", "«3:0»if (Set) «2:0»Map; else Date;", ""],
+        ["the test of bodies without a mapping", "«2:0»if (Set)\nMap;\nelse\nDate;", ""],
+        ["of arms with one", "«2:0»Set ? «3:0»1 : 2;", "2 1,0"],
       ],
       ({ b, branchMap, f }) => [...Object.values(f), ...Object.keys(b).map(it => `${branchMap[it].line} ${b[it]}`)],
       `${next}\none\ntwo\nthree`,
     );
-    const texts = [
-      ["the text in the map", "4", "4", "4,1"],
-      ["the file if it has more words of the code", "4", "  Date", "3,1 4,1"],
-      ["with a mapping to the end of a line", "4", "Date", "3,1 4,1", "AACA;AACA;AACA,IAAI"],
-      ["or of the last one", "4", "Date", "3,1 4,1", "AACA;AACA;AACA,IACC"],
-      ["or code in a column that the text lacks", "Date", "words;", "3,1 4,1", "AACA;AACA;AACA,IAAK"],
-      ["in one of two", "4", "  Date,", "3,1 4,1", "AACA;AACA;AACE,IAAI"],
-      ["but has on the next line", "4\nDate", "4 Date", "3,1 4,1", "AACA;AACA;AACE"],
-      ["at a place that earlier code is mapped to", "4", "Date", "3,1 4,1", "AAGA;AADA;AACA"],
-      ["but not the code right before", "4", "Date", "4,1", "AAEA;AACA;AAAA"],
-      ["or such a column against two words", "Date Map", "words, no;", "4,1", "AAEA;AACK;AAAL,IAAS"],
-      ["or other text in such a column", "Date", "words,", "4,1", "AACA;AACA;AACA,IAAK"],
-      ["or if a line is too short", "44444", "Date", "4,1", "AACA;AACA;AACA,IAAK"],
-      ["in both", "4", "  Date", "5,1", "AACA;AACA;AACE,IAAO"],
-      ["or the last one is", "4", "Date", "4,1", "AACA;AACA;AACA,IACE"],
-      ["or as many", "Date", "Date", "4,1"],
-      ["or fewer", "Date", "4", "4,1"],
-      ["or a longer one", "4", "Dates", "4,1"],
-      ["or a shorter one", "4", "Dat", "4,1"],
-      ["or what is no word", "44", "4;", "4,1", "AACA;AACA;IACC"],
-      ["or if the mapping is to a dependency", "4", "Date", "", "AACA;AACA;ACCA"],
-    ].map(([name, inMap, inFile, expected, mappings = toThree]) => {
-      const map = url(["", "node_modules"], mappings, [`1\n${next}\n3\n${inMap}\n5`]);
-      return { name, code: three, url: map, text: `${next}\n2\n3\n${inFile}\né`, expected };
-    });
-    return check([...lines, ...others, ...texts]);
+    return check([...lines, ...others]);
   });
 
-  test("does so if the file has a syntax error", () =>
-    check(mapped([["a", three, toThree, "4,1", `<a>\n${next}\n3\n</b>`]]), `[loader]\n".svelte" = "js"`));
+  test("goes by the syntax of the file if that is known", () =>
+    check(
+      mapped([
+        ["text", three, "2,1 3,1 4,1", `<a>\n${next}\n/* c8 ignore file */\n</a>`],
+        ["an error", three, "4,1", `<a>\n${next}\n3\n</b>`],
+      ]),
+      `[loader]\n".svelte" = "js"`,
+    ));
 });
 
 test.concurrent.each<[string, string[], number]>([
@@ -4043,41 +3380,40 @@ test.concurrent.each([
       `coverageReporter = ["text", "json"]`,
     ),
     "real/app/setup.js": "Object();",
-    "real/app/built.js": "Object();",
     "real/app/ignored.js": "Object();",
     "real/app/loaded.js": "Object();",
     "real/app/unloaded.js": "Object();",
-    "real/app/bundle.js": built("Object();"),
-    "real/app/bundle.js.map": sourceMap(["../shared/built.js"], ["Object();"], ";AAAA"),
-    "real/shared/built.js": "Object();",
+    "real/app/mapped.js": "Object();",
     "real/shared/loaded.js": "Object();",
     "real/shared/relative.js": "Object();",
     "real/shared/unloaded.js": "Object();",
     "real/app/a.test.js": `
       import { realpathSync } from "node:fs";
       import { resolve } from "node:path";
-      await Bun.build({ entrypoints: ["built.js"], outdir: "out", target: "bun", sourcemap: "linked" });
+      const map = JSON.stringify({ sources: [realpathSync("mapped.js")], mappings: "AAAA" });
+      const contents = "Set;\\n//# sourceMappingURL=data:application/json," + encodeURIComponent(map);
+      Bun.plugin({ setup: build => void build.onLoad({ filter: /mapped/ }, () => ({ contents, loader: "js" })) });
+      require(resolve("mapped.js"));
       Bun.plugin({ setup: build => void build.module(resolve("made-up.js"), () => ({ contents: "", loader: "js" })) });
       require(resolve("made-up.js"));
       await import(URL.createObjectURL(Bun.file("../shared/relative.js")));
-      for (const name of ["out/built.js", "bundle.js", "ignored.js", "loaded.js", resolve("${shared}/loaded.js")])
+      for (const name of ["ignored.js", "loaded.js", resolve("${shared}/loaded.js")])
         for (const file of [name, realpathSync(name)]) await import(URL.createObjectURL(Bun.file(file)));`,
   });
   symlinkSync(path.join(String(dir), "real"), path.join(String(dir), "link"), "junction");
   symlinkSync(path.join(String(dir), "real", "app"), path.join(String(dir), "link-to-app"), "junction");
   const { stderr, exitCode } = await bun(path.join(String(dir), cwd), ["test", "--coverage"]);
   expect(rowsOf(stderr).slice(1)).toEqual([
-    "built.js|100.00|100.00|100.00|100.00|",
     "loaded.js|100.00|100.00|100.00|100.00|",
     "made-up.js|100.00|100.00|100.00|100.00|",
+    "mapped.js|100.00|100.00|100.00|100.00|",
     "unloaded.js|100.00|0.00|0.00|100.00|1",
-    `${shared}/built.js|100.00|100.00|100.00|100.00|`,
     `${shared}/loaded.js|100.00|100.00|100.00|100.00|`,
     `${shared}/relative.js|100.00|100.00|100.00|100.00|`,
     `${shared}/unloaded.js|100.00|0.00|0.00|100.00|1`,
   ]);
   const report = readFileSync(path.join(String(dir), "real", "shared", "coverage", "coverage-final.json"), "utf8");
-  expect(Object.keys(JSON.parse(report))[0]).toBe(path.join(String(dir), isWindows ? cwd : "real/app", "built.js"));
+  expect(Object.keys(JSON.parse(report))[0]).toBe(path.join(String(dir), isWindows ? cwd : "real/app", "loaded.js"));
   expect(exitCode).toBe(0);
 });
 
@@ -4136,29 +3472,22 @@ test.concurrent.each([
 
 // Windows doesn't allow `?` and `:` in a file name.
 test.concurrent.skipIf(isWindows).each<[string, string[]]>([
-  ["--coverage", ["lib.js?\0", "lib.js?\0bundle", "source.js", "made-up:\0", "made-up:\0bundle"]],
-  ["--coverage-include=*.js", ["lib.js?\0", "lib.js?\0bundle", "source.js"]],
+  ["--coverage", ["lib.js?\0", "made-up:\0"]],
+  ["--coverage-include=*.js", ["lib.js?\0"]],
   ["--coverage-include=lib.js?", []],
 ])("%s: a name does not end at a null byte", async (flag, listed) => {
-  const map = (source: string) => sourceMap([source], ["Object();"], ";AAAA");
-  const url = `//# sourceMappingURL=data:application/json;base64,${btoa(map("source.js"))}`;
-  const test = (code: string) => `
-    const texts = ${JSON.stringify({ "": code, bundle: built(code), mapped: built("Object();") + url })};
-    const load = ({ path }) => ({ contents: texts[path.split("\\0")[1]], loader: "js" });
-    for (const namespace of ["file", "made-up"])
-      Bun.plugin({ setup: build => void build.onLoad({ filter: /\\0/, namespace }, load) });
-    for (const name of ["./lib.js?\\0", "made-up:\\0"]) await import(name), await import(name + "bundle");
-    await import("./lib.js?\\0mapped");`;
   using dir = tempDir("cov-null-byte", {
     "bunfig.toml": bunfig(),
     "lib.js": "Object();",
-    "source.js": "Object();",
-    "lib.js?": map("lib.js"),
-    "made-up:": map("lib.js"),
-    "a.test.ts": test("Object();"),
-    "b.test.ts": test("Array();"),
+    "lib.js?": "Array();",
+    "made-up:": "Array();",
+    "a.test.ts": `
+      const load = () => ({ contents: "Object();", loader: "js" });
+      for (const namespace of ["file", "made-up"])
+        Bun.plugin({ setup: build => void build.onLoad({ filter: /\\0/, namespace }, load) });
+      for (const name of ["./lib.js?\\0", "made-up:\\0"]) await import(name);`,
   });
-  const { stderr, exitCode } = await bun(String(dir), ["test", "--isolate", flag]);
+  const { stderr, exitCode } = await bun(String(dir), ["test", flag]);
   expect(rowsOf(stderr).slice(1)).toEqual(listed.map(it => `${it}|100.00|100.00|100.00|100.00|`));
   expect(exitCode).toBe(0);
 });
@@ -4173,11 +3502,11 @@ test.concurrent.skipIf(isWindows)("a module with the name of a pipe is loaded ag
   using dir = tempDir("cov-pipe", {
     "bunfig.toml": bunfig(),
     "a.test.ts": test("Object();", "Object(() => {});"),
-    "b.test.ts": test("Array();", "Object();"),
+    "b.test.ts": test("Object();", "Object();"),
   });
   for (const name of ["0.js", "1.js"]) mkfifo(path.join(String(dir), name));
   const { stderr, exitCode } = await bun(String(dir), ["test", "--isolate", "--coverage"]);
-  expect(rowsOf(stderr).slice(1)).toEqual(["0.js|100.00|100.00|100.00|100.00|", "1.js|100.00|100.00|100.00|100.00|"]);
+  expect(rowsOf(stderr).slice(1)).toEqual(["0.js|100.00|100.00|100.00|100.00|", notMeasured("1.js")]);
   expect(exitCode).toBe(0);
 });
 

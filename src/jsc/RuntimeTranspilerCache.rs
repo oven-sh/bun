@@ -575,7 +575,7 @@ impl Entry {
                 return Err(crate::CrateError::InvalidHash);
             }
 
-            self.coverage = PlacedInText::decode(&coverage);
+            self.coverage = PlacedInText::decode(&coverage, self.metadata.input_byte_length);
         }
 
         Ok(())
@@ -843,10 +843,15 @@ impl RuntimeTranspilerCache {
     pub fn will_print(
         &mut self,
         coverage: Option<&Loading>,
-        ParseResult { source, loader, .. }: &ParseResult<'_>,
+        ParseResult {
+            source,
+            loader,
+            ast,
+            ..
+        }: &ParseResult<'_>,
     ) -> Option<Transpiling> {
-        let transpiling = coverage?.will_print(*loader, &source.contents);
-        if !transpiling.can_be_cached {
+        let transpiling = coverage?.will_print(*loader, &source.contents, ast.coverage_counters);
+        if ast.coverage_counters.is_none() {
             self.parsed = None;
         }
         Some(transpiling)
@@ -894,7 +899,7 @@ impl bun_js_parser::TranspilerCache for RuntimeTranspilerCache {
         let defers_more = features.defers_requires && has_react_compiler(source.path.text);
         let variant = u64::from(features.lists_loads)
             + u64::from(defers_more)
-            + 4 * u64::from(features.code_coverage);
+            + 4 * u64::from(features.code_coverage.is_some());
         let input_hash = hash(&source.contents).wrapping_add(variant);
 
         let mut features_hasher = Wyhash::init(SEED);
@@ -917,7 +922,9 @@ impl bun_js_parser::TranspilerCache for RuntimeTranspilerCache {
             [features_hash, test_features_hash, vitest_features_hash],
             source.contents.len() as u64,
         ) {
-            Ok(e) if features.code_coverage && e.coverage.is_none() => return self.miss(),
+            Ok(e) if features.code_coverage.is_some() && e.coverage.is_none() => {
+                return self.miss();
+            }
             Ok(e) => Some(e),
             Err(err) => {
                 bun_core::scoped_log!(

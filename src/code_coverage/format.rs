@@ -7,6 +7,7 @@ use bun_core::printer::json_stringify;
 use bun_core::strings::visible::width::exclude_ansi_colors::utf8 as width_of;
 use bun_core::write_pretty;
 use bun_options_types::code_coverage_options::Thresholds;
+use bun_sort::SortByNumber;
 
 use crate::report::{Report, Summary, Total};
 
@@ -53,7 +54,7 @@ pub(crate) fn write_lcov(out: &mut Vec<u8>, name: &[u8], report: &Report<'_>, su
         put!(out, "\nFNDA:", it.body.count, ",");
         out.extend_from_slice(&it.name);
     }
-    for (line, count) in report.lines_for_lcov() {
+    for (line, count) in report.lines() {
         put!(out, "\nDA:", line, ",", count);
     }
     put!(out, "\nLF:", summary.lines.total);
@@ -175,16 +176,20 @@ pub(crate) fn metrics(
 
 /// The lines that did not run. If all did, those on which something did not.
 pub(crate) fn write_uncovered_lines(out: &mut Vec<u8>, report: &Report<'_>, has_colors: bool) {
-    let mut lines: Vec<usize> = (report.lines().filter(|it| it.1 == 0).map(|it| it.0)).collect();
+    // With what makes neighbors of them.
+    let mut lines: Vec<(usize, usize)> = (report.lines().enumerate())
+        .filter_map(|(index, (line, count))| (count == 0).then_some((line, index)))
+        .collect();
     let have_all_run = lines.is_empty();
     if have_all_run {
         let parts = (report.branches.iter().flat_map(|it| &it.arms))
             .chain(report.statements.iter().map(|it| &it.1))
             .chain(report.functions.iter().map(|it| &it.body));
-        lines.extend((parts.filter(|it| it.count == 0)).map(|it| report.line_of(it.start)));
-        lines.sort_unstable();
+        let in_part = (parts.filter(|it| it.count == 0)).map(|it| report.line_of(it.start));
+        lines.extend(in_part.map(|it| (it, it)));
+        lines.sort_by_number(|it| it.0);
     }
-    for (index, range) in lines.chunk_by(|a, b| b - a <= 1).enumerate() {
+    for (index, range) in lines.chunk_by(|a, b| b.1 - a.1 <= 1).enumerate() {
         if index > 0 {
             let _ = write_pretty!(out, has_colors, "<r><d>,<r>");
         }
@@ -193,8 +198,8 @@ pub(crate) fn write_uncovered_lines(out: &mut Vec<u8>, report: &Report<'_>, has_
             false => write_pretty!(out, has_colors, "<red>"),
         };
         match *range {
-            [first, .., last] if first < last => put!(out, first, "-", last),
-            _ => put!(out, range[0]),
+            [first, .., last] if first < last => put!(out, first.0, "-", last.0),
+            _ => put!(out, range[0].0),
         }
     }
 }
@@ -244,6 +249,16 @@ impl Table {
         self.write_numbers(out, " ", &row.name, Some(&row.summary), &row.thresholds);
         let _ = write_pretty!(out, self.has_colors, "<r><d> | <r>");
         out.extend_from_slice(&row.uncovered_lines);
+    }
+
+    pub(crate) fn write_row_without_numbers(&self, out: &mut Vec<u8>, name: &[u8]) {
+        put!(out, " ");
+        out.extend_from_slice(name);
+        out.resize(out.len() + self.width_of_names - width_of(name), b' ');
+        put!(
+            out,
+            " |       - |       - |       - |        - | not measured\n"
+        );
     }
 
     fn write_color(&self, out: &mut Vec<u8>, is_low: bool) {

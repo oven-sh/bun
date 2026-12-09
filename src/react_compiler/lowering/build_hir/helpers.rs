@@ -1000,6 +1000,7 @@ pub(super) fn lower_assignment_pattern_default(
     let continuation_block = builder.reserve(builder.current_block_kind());
 
     let consequent = builder.try_enter(BlockKind::Value, |builder, _| {
+        let default = &super::expr::lower_counters(builder, default)?;
         let default_value = lower_reorderable_expression(builder, default)?;
         lower_value_to_temporary(
             builder,
@@ -1327,7 +1328,7 @@ fn lower_optional_member_expression_impl(
             test: test_block,
             fallthrough: continuation_id,
             id: EvaluationOrder(0),
-            loc: loc_of_link(expr),
+            loc,
         },
         continuation_block,
     );
@@ -1512,7 +1513,7 @@ fn lower_optional_call_expression_impl(
             test: test_block,
             fallthrough: continuation_id,
             id: EvaluationOrder(0),
-            loc: loc_of_link(expr),
+            loc,
         },
         continuation_block,
     );
@@ -1520,20 +1521,5 @@ fn lower_optional_call_expression_impl(
     Ok(InstructionValue::LoadLocal {
         loc: place.loc,
         place,
-    })
-}
-
-/// Ends at the name, the index or the `)`, for codegen to put back.
-fn loc_of_link(expr: &Expr) -> Option<SourceLocation> {
-    let end = match &expr.data {
-        Data::EDot(it) => it.name_loc,
-        Data::EIndex(it) => it.index.loc,
-        Data::ECall(it) => it.close_paren_loc,
-        _ => expr.loc,
-    };
-    let start = convert_loc(expr.loc)?;
-    Some(SourceLocation {
-        end: convert_loc(end).unwrap_or(start).end,
-        ..start
     })
 }

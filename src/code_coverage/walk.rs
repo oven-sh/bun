@@ -1,30 +1,51 @@
-//! Numbers the counters of a file by its code alone: once to place them, and once more to read their counts.
+//! Finds the places of the counters of a file by its code alone: once to count, and once more to read the counts.
 
-use bun_ast::coverage::{Anchor, Anchors, Event, GoesOn, Role};
+use bun_ast::Loader;
+use bun_ast::coverage::{Event, PlacesInFile};
 use bun_core::strings;
 use bun_sema::atom::{Atom, Intern, known};
-use bun_sema::check::spans::token_end;
+use bun_sema::check::spans::{skip_trivia, token_end};
 use bun_sema::hir::{
     BinOp, CaseId, ClassId, ExprId, ExprKind, FileBuilder, Flags, FnBody, FnId, FnKind, IdList,
     ModifierId, ModifierKind, PatId, PatKind, PropId, PropKey, PropKind, Span, StmtId, StmtKind,
-    VarDeclId, end_of_expr, has_body, parentheses_around,
+    VarDeclId, end_of_expr, has_body, is_nested_namespace, parentheses_around,
 };
 
 use crate::hints::{Hint, Hints};
 use crate::inline_map::InlineMap;
-use crate::locs::{self, starts_with, token_after};
 use crate::positions::Positions;
-use crate::report::{Arms, Branch, Counted, Function, KnownTo, Report, Token, UNKNOWN};
+use crate::report::{Arms, Branch, Counted, Function, KnownTo, Report};
 
-pub(crate) fn find_anchors(hir: &FileBuilder, text: &[u8]) -> Anchors {
-    let mut walk = Walk::new(hir, text, None);
-    walk.run();
-    walk.anchors
+pub(crate) fn token_after(text: &[u8], end: u32) -> u32 {
+    skip_trivia(text, end as usize) as u32
+}
+
+pub(crate) fn find_places(hir: &FileBuilder, text: &[u8]) -> PlacesInFile {
+    Walk::new(hir, text, None).run().number_places()
 }
 
 pub(crate) enum NoReport {
     IsIgnored,
+    IsNotMeasured(Reason),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Reason {
+    CannotBeRead,
     CannotBeParsed,
+    HasChanged,
+    RanAsDifferentCode,
+    HasNoMap,
+    HasInvalidMap,
+    HasMapOfOtherText,
+    HasEmptyMap,
+}
+
+/// What other code ran in the place of.
+pub(crate) struct ReplacedFile<'a> {
+    pub(crate) path: &'a [u8],
+    pub(crate) loader: Loader,
+    pub(crate) text: &'a [u8],
 }
 
 /// `counts`: `None` if the file was not loaded.
@@ -33,30 +54,40 @@ pub(crate) fn report<'a>(
     atoms: &dyn Intern,
     text: &'a [u8],
     counts: Option<&[u64]>,
-    map: Option<&'a InlineMap>,
+    replaced: Option<ReplacedFile<'a>>,
 ) -> Result<Report<'a>, NoReport> {
     let positions = Positions::new(text);
-    let mut hints = Hints::of(hir, text, &positions);
+    let mut hints = Hints::of(hir, &positions);
+    let replaced = replaced.map(|it| {
+        let positions = Positions::new(it.text);
+        hints.take_lines_from(it.loader, &positions);
+        (it.path, positions)
+    });
     if hints.ignores_file {
         return Err(NoReport::IsIgnored);
     }
-    if counts.is_none() && hir.syntax_errors().next().is_some() {
-        return Err(NoReport::CannotBeParsed);
+    let found = counts.map(|_| Walk::new(hir, text, None).run());
+    let starts = found.iter().flat_map(|it| &it.places).map(|it| it.0);
+    let map = (replaced.as_ref())
+        .map(|(path, file)| InlineMap::find(hir, &positions, (path, file), starts))
+        .transpose()
+        .map_err(NoReport::IsNotMeasured)?;
+    let counts = found.map(Walk::number_places).zip(counts);
+    // The thread that loaded it can have run out of stack.
+    if (counts.as_ref()).is_some_and(|it| it.0.counters as usize != it.1.len()) {
+        return Err(NoReport::IsNotMeasured(Reason::CannotBeParsed));
     }
-    let mut report = Report::new(positions, map);
-    if let Some(map) = map {
-        hints.take_lines_from(map, &report.positions);
-    }
+    let mut report = Report::new(replaced.map_or(positions, |it| it.1));
     let reporting = Reporting {
         report: &mut report,
         counts,
         atoms,
         hints: &hints,
+        map: map.as_ref(),
     };
-    let mut walk = Walk::new(hir, text, Some(reporting));
-    walk.run();
-    if counts.is_some_and(|it| it.len() != walk.anchors.counters as usize) {
-        return Err(NoReport::CannotBeParsed);
+    Walk::new(hir, text, Some(reporting)).run();
+    if let Some(map) = &map {
+        report.move_to_file(map);
     }
     report.finish(&hints);
     Ok(report)
@@ -64,36 +95,20 @@ pub(crate) fn report<'a>(
 
 struct Reporting<'a, 't> {
     report: &'a mut Report<'t>,
-    counts: Option<&'a [u64]>,
+    counts: Option<(PlacesInFile, &'a [u64])>,
     atoms: &'a dyn Intern,
     hints: &'a Hints,
+    map: Option<&'a InlineMap>,
 }
 
-/// The counter of the code around.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct At {
-    counter: u32,
-    /// Nothing has run since it went up.
-    is_exact: bool,
     is_ignored: bool,
-    /// In a function that is not in the code that ran.
-    is_gone: bool,
+    /// The name that `var` assigns to is looked up in the object first, which can run code.
+    is_in_with: bool,
 }
 
 impl At {
-    fn later(self) -> At {
-        let is_exact = false;
-        At { is_exact, ..self }
-    }
-
-    fn counted_by(self, counter: u32) -> At {
-        At {
-            counter,
-            is_exact: true,
-            ..self
-        }
-    }
-
     fn ignored_if(self, is_ignored: bool) -> At {
         let is_ignored = is_ignored || self.is_ignored;
         At { is_ignored, ..self }
@@ -118,7 +133,8 @@ impl Name {
 
 enum Work {
     Statements(IdList<StmtId>, At),
-    Statement(StmtId, At),
+    /// With the start of its first label, or its own.
+    Statement(StmtId, u32, At),
     Expression(ExprId, At, Name),
     Target(ExprId, At),
     Pattern(PatId, At),
@@ -127,11 +143,12 @@ enum Work {
 struct Walk<'a, 't> {
     hir: &'a FileBuilder,
     text: &'a [u8],
-    anchors: Anchors,
+    places: Vec<(u32, Event)>,
+    /// The other places. They are reached whenever the code before them is done.
+    first_operands: Vec<(u32, Event)>,
     reporting: Option<Reporting<'a, 't>>,
     work: Vec<Work>,
-    links: Vec<ExprId>,
-    operands: Vec<(ExprId, At)>,
+    operands: Vec<(ExprId, u64, At)>,
 }
 
 impl<'a, 't> Walk<'a, 't> {
@@ -139,32 +156,32 @@ impl<'a, 't> Walk<'a, 't> {
         Walk {
             hir,
             text,
-            anchors: Anchors::default(),
+            places: Vec::new(),
+            first_operands: Vec::new(),
             reporting,
             work: Vec::new(),
-            links: Vec::new(),
             operands: Vec::new(),
         }
     }
 
-    fn run(&mut self) {
-        let file = At {
-            counter: self.counter(Role::File, Event::Reached, 0),
-            is_exact: false,
-            is_ignored: false,
-            is_gone: false,
-        };
+    fn run(mut self) -> Self {
         let body = self.body_of_commonjs_wrapper().unwrap_or(self.hir.body);
-        self.statements(body, file);
+        self.statements(body, At::default());
         while let Some(work) = self.work.pop() {
             match work {
                 Work::Statements(it, at) => self.statements(it, at),
-                Work::Statement(it, at) => _ = self.statement(it, at),
+                Work::Statement(it, place, at) => self.statement(it, place, at),
                 Work::Expression(it, at, name) => self.expression(it, at, name),
                 Work::Target(it, at) => self.target(it, at),
                 Work::Pattern(it, at) => self.pattern(it, at),
             }
         }
+        self
+    }
+
+    fn number_places(self) -> PlacesInFile {
+        let all = self.places.into_iter().chain(self.first_operands);
+        PlacesInFile::new(self.text.len(), all)
     }
 
     /// In what the transpiler or the bundler printed.
@@ -185,53 +202,37 @@ impl<'a, 't> Walk<'a, 't> {
         }
     }
 
-    fn counter(&mut self, role: Role, event: Event, loc: u32) -> u32 {
-        let counter = self.anchors.counters;
-        self.anchors.counters += 1;
-        self.anchor(counter, role, event, loc);
-        counter
+    fn count(&mut self, place: u32, event: Event) -> u64 {
+        let Some(reporting) = &self.reporting else {
+            self.places.push((place, event));
+            return 0;
+        };
+        let counts = reporting.counts.as_ref();
+        let count = counts.and_then(|it| it.1.get(it.0.counter_at(place, event)? as usize));
+        count.copied().unwrap_or(0)
     }
 
-    fn anchor(&mut self, counter: u32, role: Role, event: Event, loc: u32) {
-        if self.reporting.is_none() {
-            self.anchors.all.push(Anchor {
-                loc,
-                role,
-                event,
-                counter,
-            });
+    fn reached(&mut self, place: u32) -> u64 {
+        self.count(place, Event::Reached)
+    }
+
+    fn evaluated(&mut self, e: ExprId) -> u64 {
+        let parentheses = parentheses_around(self.hir, e).iter();
+        self.reached(parentheses.fold(self.start(e), |start, open| start.min(open.1)))
+    }
+
+    /// `end`: where the token after `list` starts.
+    fn entered(&mut self, list: IdList<StmtId>, end: u32) -> u64 {
+        let hir = self.hir;
+        let first = (hir.ids(list)).find(|&it| !matches!(hir[it].kind, StmtKind::Directive { .. }));
+        self.reached(first.map_or(end, |it| hir[it].start))
+    }
+
+    fn entered_body(&mut self, s: StmtId) -> u64 {
+        match self.hir[s].kind {
+            StmtKind::Block(list) => self.entered(list, self.hir[s].loc.end - 1),
+            _ => self.reached(self.hir[s].start),
         }
-    }
-
-    fn reached(&mut self, role: Role, loc: u32, at: At) -> At {
-        if !at.is_exact {
-            return at.counted_by(self.counter(role, Event::Reached, loc));
-        }
-        self.anchor(at.counter, role, Event::Reached, loc);
-        at
-    }
-
-    fn evaluated(&mut self, e: ExprId, at: At) -> At {
-        self.reached(Role::Expression, locs::of_expression(self.hir, e), at)
-    }
-
-    /// For what a test decides about.
-    fn sometimes_evaluated(&mut self, e: ExprId, at: At) -> At {
-        self.evaluated(e, at.later().ignored_if(self.is_hinted(e)))
-    }
-
-    fn count(&self, at: At) -> u64 {
-        let counts = self.reporting.as_ref().and_then(|it| it.counts);
-        match counts.and_then(|it| it.get(at.counter as usize)) {
-            Some(&count) if !at.is_gone => count,
-            _ => 0,
-        }
-    }
-
-    fn called(&mut self, body: u32, outside: At) -> At {
-        let mut called = self.reached(Role::Body, body, outside);
-        called.is_gone |= self.count(called) == UNKNOWN;
-        called
     }
 
     fn has_hint(&self, node: u32, hint: Hint) -> bool {
@@ -250,48 +251,25 @@ impl<'a, 't> Walk<'a, 't> {
         })
     }
 
-    /// `at`, for what `Report::finish` cannot leave out by its start. `part` of `whole` decides.
+    /// `at`, for what `Report::finish` cannot leave out by its start.
     fn on_line(&self, part: (u32, u32), whole: (u32, u32), at: At) -> At {
         let reporting = (self.reporting.as_ref()).filter(|it| it.hints.ignores_lines());
         at.ignored_if(reporting.is_some_and(|it| {
-            let in_file = match it.report.map {
-                Some(map) => (map.range(part, part.1)).or_else(|| map.range(whole, whole.1)),
+            let in_file = match it.map {
+                Some(map) => map.in_file(part).or_else(|| map.in_file(whole)),
                 None => Some(part),
             };
             in_file.is_some_and(|part| it.hints.ignores_line_at(part.0))
         }))
     }
 
-    fn is_as_in_file(&self, start: u32) -> bool {
-        let map = self.reporting.as_ref().and_then(|it| it.report.map);
-        map.is_none_or(|it| it.is_as_in_file(start))
-    }
-
     fn report_for(&mut self, at: At) -> Option<&mut Report<'t>> {
-        let is_left_out = at.is_ignored || self.count(at) == UNKNOWN;
-        (self.reporting.as_mut().filter(|_| !is_left_out)).map(|it| &mut *it.report)
+        (self.reporting.as_mut().filter(|_| !at.is_ignored)).map(|it| &mut *it.report)
     }
 
-    fn count_line(&mut self, start: u32, at: At, token: Token) {
-        let count = self.count(at);
+    fn add_statement(&mut self, order: u64, (start, end): (u32, u32), count: u64, at: At) {
         if let Some(report) = self.report_for(at) {
-            report.count_line_at(start, count, token);
-        }
-    }
-
-    fn token(&mut self, start: u32, at: At) {
-        self.count_line(start, at, Token::Code);
-    }
-
-    fn last_token(&mut self, end: u32, at: At) {
-        self.count_line(end.saturating_sub(1), at, Token::Closing);
-    }
-
-    fn add_statement(&mut self, known_to: KnownTo, owner: u32, (start, end): (u32, u32), at: At) {
-        let count = self.count(at);
-        if let Some(report) = self.report_for(at) {
-            let statement = Counted { start, end, count };
-            report.statements.push((known_to.order(owner), statement));
+            (report.statements).push((order, Counted { start, end, count }));
         }
     }
 
@@ -302,24 +280,12 @@ impl<'a, 't> Walk<'a, 't> {
         decision: (u32, u32),
         at: At,
     ) -> Option<Branch> {
-        self.token(decision.0, at);
-        (self.reporting.is_some() && !at.is_ignored).then(|| Branch {
+        self.report_for(at).map(|_| Branch {
             order: known_to.order(decision.0),
             kind,
             decision,
-            first_operand: decision.0,
             arms: Arms::new(),
         })
-    }
-
-    fn arm(&self, branch: &mut Option<Branch>, (start, end): (u32, u32), at: At) {
-        let count = self.count(at);
-        if let Some(branch) = branch
-            && !at.is_ignored
-            && count != UNKNOWN
-        {
-            branch.arms.push(Counted { start, end, count });
-        }
     }
 
     fn add(&mut self, branch: Option<Branch>) {
@@ -329,9 +295,15 @@ impl<'a, 't> Walk<'a, 't> {
     }
 
     /// Code of which Istanbul does not say whether it ran.
-    fn add_only_arm(&mut self, kind: &'static str, decision: (u32, u32), arm: (u32, u32), at: At) {
+    fn add_only_arm(
+        &mut self,
+        kind: &'static str,
+        [decision, arm]: [(u32, u32); 2],
+        count: u64,
+        at: At,
+    ) {
         let mut branch = self.branch(KnownTo::Bun, kind, decision, at);
-        self.arm(&mut branch, arm, at);
+        add_arm(&mut branch, arm, count, at);
         self.add(branch);
     }
 
@@ -358,18 +330,17 @@ impl<'a, 't> Walk<'a, 't> {
 
     fn walk_named(&mut self, e: ExprId, at: At, name: Name) {
         match self.hir.exprs.get(e.idx()).map(|it| it.kind) {
-            None => {}
-            Some(
+            None
+            | Some(
                 ExprKind::Ident(_) | ExprKind::This | ExprKind::String(_) | ExprKind::Number(_),
-            ) if self.reporting.is_none() => {}
+            ) => {}
             Some(_) => self.work.push(Work::Expression(e, at, name)),
         }
     }
 
-    fn walk_all(&mut self, list: IdList<ExprId>, mut at: At) {
+    fn walk_all(&mut self, list: IdList<ExprId>, at: At) {
         for e in self.hir.ids(list) {
             self.walk(e, at);
-            at = at.later();
         }
     }
 
@@ -379,14 +350,14 @@ impl<'a, 't> Walk<'a, 't> {
 
     fn walk_pattern(&mut self, pattern: PatId, at: At) {
         match self.hir[pattern].kind {
-            PatKind::Ident(_) => self.token(self.hir[pattern].pos, at),
+            PatKind::Ident(_) => {}
             _ => self.work.push(Work::Pattern(pattern, at)),
         }
     }
 
     fn walk_statement(&mut self, s: StmtId, at: At) {
         if s.is_some() {
-            self.work.push(Work::Statement(s, at));
+            self.work.push(Work::Statement(s, self.hir[s].start, at));
         }
     }
 
@@ -394,67 +365,29 @@ impl<'a, 't> Walk<'a, 't> {
         self.work.push(Work::Statements(list, at));
     }
 
-    fn statements(&mut self, list: IdList<StmtId>, mut at: At) {
-        let hir = self.hir;
-        let mut counted_with_next = Vec::new();
-        for s in kept_statements(hir, list) {
-            let runs_nothing = match hir[s].kind {
-                StmtKind::Var(all) => all.iter().all(|it| hir[it].init.is_none()),
-                kind => matches!(kind, StmtKind::Directive { .. }),
-            };
-            if runs_nothing {
-                counted_with_next.push(s);
-            } else if let Some(counter) = self.statement(s, at) {
-                at = at.counted_by(counter).later();
-                for s in counted_with_next.drain(..) {
-                    self.walk_statement(s, at);
-                }
-                if self.reporting.is_none() {
-                    self.anchors
-                        .statements
-                        .push((counter, goes_on(hir[s].kind)));
-                }
-            }
-        }
-        for s in counted_with_next {
-            self.walk_statement(s, at);
-        }
-        if let Some(last) = self.anchors.statements.last_mut() {
-            last.1 = GoesOn::Never;
+    fn statements(&mut self, list: IdList<StmtId>, at: At) {
+        for s in kept_statements(self.hir, list) {
+            self.statement(s, self.hir[s].start, at);
         }
     }
 
-    /// The counter that goes up when control gets to it, if it has one.
-    fn statement(&mut self, s: StmtId, at: At) -> Option<u32> {
+    fn statement(&mut self, s: StmtId, place: u32, at: At) {
         let hir = self.hir;
         let range @ (start, end) = (hir[s].start, hir[s].loc.end);
         let at = self.hinted(start, at);
         let known_to = match hir[s].kind {
-            StmtKind::Expr(e) => {
-                let at = self.evaluated(e, at);
-                self.add_statement(KnownTo::Istanbul, start, range, at);
-                self.walk(e, at);
-                return Some(at.counter);
+            StmtKind::Var(all) => {
+                return self.variables(all, (!at.is_in_with).then_some(place), at);
             }
-            StmtKind::Var(all) => return self.variables(start, all, at),
             StmtKind::Fn(it) => {
                 let range = (hir[it].text_start, end);
-                self.function(KnownTo::Istanbul, it, range, Name::new(known::default), at);
-                return None;
+                return self.function(KnownTo::Istanbul, it, range, Name::new(known::default), at);
             }
-            StmtKind::Block(list) => {
-                let at = self.reached(Role::Statement, start, at);
-                self.walk_statements(list, at);
-                return Some(at.counter);
-            }
-            StmtKind::Empty | StmtKind::Directive { .. } => {
-                self.token(start, at);
-                return None;
-            }
-            // The `b` of `namespace a.b`
-            StmtKind::Module(it) if hir[it].name_pos == start => {
-                self.walk_statements(hir[it].body, at);
-                return None;
+            StmtKind::Block(list) => return self.walk_statements(list, at),
+            StmtKind::Empty | StmtKind::Directive { .. } => return,
+            StmtKind::Module(_) if has_only_types(hir, s) => return,
+            StmtKind::Module(it) if is_nested_namespace(hir, s) => {
+                return self.walk_statements(hir[it].body, at);
             }
             // A name can be that of a type.
             StmtKind::ExportDefault(e) | StmtKind::ExportAssign(e)
@@ -463,61 +396,55 @@ impl<'a, 't> Walk<'a, 't> {
                 KnownTo::Bun
             }
             StmtKind::Class(_) | StmtKind::Enum(_) | StmtKind::Module(_) => KnownTo::Bun,
-            kind if kind.may_have_modifiers() => return None,
+            kind if kind.may_have_modifiers() => return,
             _ => KnownTo::Istanbul,
         };
-        let at = self.reached(Role::Statement, locs::of_statement(hir, self.text, s), at);
-        self.add_statement(known_to, start, range, at);
-        self.token(start, at);
+        let count = self.reached(place);
+        self.add_statement(known_to.order(start), range, count, at);
         match hir[s].kind {
-            StmtKind::Class(it) => self.class(it, at.later(), known::default),
+            StmtKind::Class(it) => self.class(it, at, known::default),
             StmtKind::Enum(it) => {
                 for it in hir[it].members.iter() {
-                    let at = self.hinted(hir[it].pos, at.later());
-                    self.token(hir[it].pos, at);
-                    self.walk(hir[it].init, at);
+                    self.walk(hir[it].init, self.hinted(hir[it].pos, at));
                 }
             }
             StmtKind::Module(it) => self.walk_statements(hir[it].body, at),
             StmtKind::ExportDefault(e) | StmtKind::ExportAssign(e) => {
                 self.walk_named(e, at, Name::new(known::default));
             }
-            StmtKind::Return(e) | StmtKind::Throw(e) if e.is_some() => {
-                self.evaluated(e, at);
-                self.walk(e, at);
-            }
+            StmtKind::Expr(e) | StmtKind::Return(e) | StmtKind::Throw(e) => self.walk(e, at),
             StmtKind::If { test, yes, no } => self.if_statement(range, test, (yes, no), at),
             StmtKind::For { test, body, .. }
             | StmtKind::While { test, body }
-            | StmtKind::DoWhile { body, test } => {
+            | StmtKind::DoWhile { body, test }
+            | StmtKind::With { object: test, body } => {
                 if let StmtKind::For { init, update, .. } = hir[s].kind {
                     match init.some().map(|it| hir[it].kind) {
                         Some(StmtKind::Expr(e)) => self.walk(e, at),
-                        _ => self.walk_statement(init, at),
+                        Some(StmtKind::Var(all)) => {
+                            self.variables(all, None, self.hinted(hir[init].start, at));
+                        }
+                        _ => {}
                     }
-                    let updated = self.updated(start, update, at);
-                    self.walk(update, updated);
+                    self.walk(update, at);
                 }
-                if test.is_some() {
-                    let tested = self.evaluated(test, at.later());
-                    self.walk(test, tested);
-                }
-                self.loop_body(start, body, at);
+                self.walk(test, at);
+                let is_in_with = at.is_in_with || matches!(hir[s].kind, StmtKind::With { .. });
+                self.walk_statement(body, At { is_in_with, ..at });
             }
             StmtKind::ForIn { left, expr, body }
             | StmtKind::ForOf {
                 left, expr, body, ..
             } => {
                 self.walk(expr, at);
-                let entered = self.loop_body(start, body, at);
+                self.walk_statement(body, at);
                 match hir[left].kind {
-                    StmtKind::Expr(e) => self.walk_target(e, entered.later()),
-                    _ => self.walk_statement(left, entered.later()),
+                    StmtKind::Expr(e) => self.walk_target(e, at),
+                    StmtKind::Var(all) => {
+                        self.variables(all, None, self.hinted(hir[left].start, at));
+                    }
+                    _ => {}
                 }
-            }
-            StmtKind::With { object, body } => {
-                self.walk(object, at);
-                self.walk_statement(body, at.later());
             }
             StmtKind::Switch { expr, cases } => {
                 self.walk(expr, at);
@@ -535,39 +462,32 @@ impl<'a, 't> Walk<'a, 't> {
                     self.catch_clause(keyword, param, handler, at);
                 }
                 if finalizer.is_some() {
-                    let brace = locs::of_finally_block(hir, self.text, finalizer);
-                    let at = self.clause(hir[finalizer].start, brace, at);
+                    let after_keyword = self.keyword(hir[finalizer].start).1;
+                    let at = self.hinted(token_after(self.text, after_keyword), at);
                     self.walk_statement(finalizer, at);
                 }
             }
-            StmtKind::Labeled { body, .. } => self.walk_statement(body, at),
+            StmtKind::Labeled { body, .. } => self.work.push(Work::Statement(body, place, at)),
             _ => {}
         }
-        Some(at.counter)
     }
 
-    fn variables(&mut self, start: u32, all: Span<VarDeclId>, mut at: At) -> Option<u32> {
+    fn variables(&mut self, all: Span<VarDeclId>, mut start: Option<u32>, at: At) {
         let hir = self.hir;
-        let first = all.iter().find(|&it| hir[it].init.is_some());
-        if let Some(first) = first {
-            at = self.evaluated(hir[first].init, at);
-        }
-        let reached = first.map(|_| at.counter);
-        self.token(start, at);
-        for id in all.iter() {
-            let it = hir[id];
+        for it in all.iter().map(|it| hir[it]) {
             let owner = hir[it.pat].pos;
+            let (at, start) = (self.hinted(owner, at), start.take());
             if it.init.is_some() {
-                if Some(id) != first {
-                    at = self.evaluated(it.init, at.later());
-                }
-                let at = self.hinted(owner, at);
-                self.add_statement(KnownTo::Istanbul, owner, self.range(it.init), at);
+                let order = KnownTo::Istanbul.order(owner);
+                let count = match start {
+                    Some(start) => self.reached(start),
+                    None => self.evaluated(it.init),
+                };
+                self.add_statement(order, self.range(it.init), count, at);
                 self.walk_named(it.init, at, self.name_of(it.pat));
             }
-            self.walk_pattern(it.pat, self.hinted(owner, at.later()));
+            self.walk_pattern(it.pat, at);
         }
-        reached
     }
 
     fn if_statement(
@@ -578,90 +498,63 @@ impl<'a, 't> Walk<'a, 't> {
         at: At,
     ) {
         let hir = self.hir;
-        let ignores = |hint, arm: StmtId| {
-            self.has_hint(start, hint) || arm.is_some() && self.has_hint(hir[arm].start, Hint::Next)
+        let at_arm = |hint, arm: StmtId| {
+            (at.ignored_if(self.has_hint(start, hint)))
+                .ignored_if(arm.is_some() && self.has_hint(hir[arm].start, Hint::Next))
         };
-        let ignores = (ignores(Hint::If, yes), ignores(Hint::Else, no));
-        let taken = self.reached(Role::Guarded, start, at.later().ignored_if(ignores.0));
-        let not_taken = self.counter(Role::Guarded, Event::Skipped, start);
-        let mut not_taken = at.counted_by(not_taken).ignored_if(ignores.1);
-        self.walk_statement(yes, taken);
-        let mut last_keyword = start;
-        if no.is_some() {
-            last_keyword = token_after(self.text, hir[yes].loc.end);
-            self.token(last_keyword, not_taken);
-            self.walk_statement(no, not_taken);
-        }
-        let mut other = no.some().map_or((start, start), |it| (hir[it].start, end));
-        let taken = self.on_line((hir[yes].start, hir[yes].loc.end), range, taken);
+        let (at_yes, mut at_no) = (at_arm(Hint::If, yes), at_arm(Hint::Else, no));
+        self.walk_statement(yes, at_yes);
+        self.walk_statement(no, at_no);
+        let taken = self.entered_body(yes);
+        let (not_taken, mut other) = match no.is_some() {
+            true => (self.entered_body(no), (hir[no].start, end)),
+            false => (self.count(start, Event::Skipped), (start, start)),
+        };
         let mut branch = self.branch(KnownTo::Istanbul, "if", range, at);
-        self.arm(&mut branch, range, taken);
+        let at_yes = self.on_line((hir[yes].start, hir[yes].loc.end), range, at_yes);
+        add_arm(&mut branch, range, taken, at_yes);
         // Istanbul merges branches whose first arms have one range, and its HTML report throws if there is none.
         if let Some(branch) = branch.as_mut().filter(|it| it.arms.is_empty()) {
-            not_taken = self.on_line((other.0, end), range, not_taken);
+            at_no = self.on_line(other, range, at_no);
+            let last_keyword = match no.is_some() {
+                true => token_after(self.text, hir[yes].loc.end),
+                false => start,
+            };
             (branch.kind, other) = ("else", self.keyword(last_keyword));
         }
-        self.arm(&mut branch, other, not_taken);
+        add_arm(&mut branch, other, not_taken, at_no);
         self.add(branch);
         self.walk(test, at);
-    }
-
-    /// On another line than the `for` it has a count of its own.
-    fn updated(&mut self, start: u32, e: ExprId, at: At) -> At {
-        let header =
-            (e.some()).and_then(|e| self.text.get(start as usize..self.hir[e].end as usize));
-        match header.is_some_and(|it| strings::contains_char(it, b'\n')) {
-            true => self.evaluated(e, at.later()),
-            false => at.later(),
-        }
-    }
-
-    fn loop_body(&mut self, start: u32, body: StmtId, at: At) -> At {
-        let entered = self.reached(Role::Guarded, start, at.later());
-        self.walk_statement(body, entered);
-        entered
     }
 
     fn cases(&mut self, range: (u32, u32), cases: Span<CaseId>, at: At) {
         let hir = self.hir;
         let mut branch = self.branch(KnownTo::Istanbul, "switch", range, at);
-        for case in cases.iter().map(|it| hir[it]) {
-            let at = self.hinted(case.pos, at.later());
-            let reached = self.reached(Role::Case, case.pos, at);
-            self.arm(&mut branch, (case.pos, case.end), reached);
-            self.token(case.pos, reached);
-            self.walk(case.test, reached.later());
-            self.walk_statements(case.body, reached);
+        let ends = (cases.iter().skip(1).map(|it| hir[it].pos)).chain([range.1 - 1]);
+        for (case, end) in cases.iter().map(|it| hir[it]).zip(ends) {
+            let at = self.hinted(case.pos, at);
+            let count = self.entered(case.body, end);
+            add_arm(&mut branch, (case.pos, case.end), count, at);
+            self.walk(case.test, at);
+            self.walk_statements(case.body, at);
         }
         self.add(branch);
     }
 
-    fn catch_clause(&mut self, keyword: u32, param: VarDeclId, handler: StmtId, mut at: At) {
+    fn catch_clause(&mut self, keyword: u32, param: VarDeclId, handler: StmtId, at: At) {
         let (hir, brace) = (self.hir, self.hir[handler].start);
-        let is_empty = match hir[handler].kind {
-            StmtKind::Block(list) => kept_statements(hir, list).next().is_none(),
-            _ => false,
-        };
-        if is_empty {
-            at = self.hinted(token_after(self.text, brace + 1), at);
+        let mut at = self.hinted(keyword, self.hinted(brace, at));
+        match hir[handler].kind {
+            StmtKind::Block(list) if kept_statements(hir, list).next().is_none() => {
+                at = self.hinted(token_after(self.text, brace + 1), at);
+                let count = self.entered_body(handler);
+                self.add_only_arm("catch", [self.keyword(keyword); 2], count, at);
+            }
+            _ => self.walk_statement(handler, at),
         }
-        let caught = self.clause(keyword, brace, at);
-        self.walk_statement(handler, caught);
         if param.is_some() {
-            self.walk_pattern(hir[param].pat, caught.later());
+            self.walk_pattern(hir[param].pat, at);
         }
-        if is_empty {
-            let keyword = self.keyword(keyword);
-            self.add_only_arm("catch", keyword, keyword, caught);
-        }
-    }
-
-    /// `catch` or `finally`
-    fn clause(&mut self, keyword: u32, brace: u32, at: At) -> At {
-        let at = self.hinted(keyword, self.hinted(brace, at.later()));
-        let at = self.reached(Role::Body, brace, at);
-        self.token(keyword, at);
-        at
     }
 
     fn name_of(&self, pattern: PatId) -> Name {
@@ -692,10 +585,10 @@ impl<'a, 't> Walk<'a, 't> {
     }
 
     fn default_value(&mut self, start: u32, value: ExprId, at: At, name: Name) {
-        let used = self.sometimes_evaluated(value, at);
+        let (count, used) = (self.evaluated(value), at.ignored_if(self.is_hinted(value)));
         let range = (start, end_of_expr(self.hir, value));
         let mut branch = self.branch(KnownTo::Istanbul, "default-arg", range, at);
-        self.arm(&mut branch, self.range(value), used);
+        add_arm(&mut branch, self.range(value), count, used);
         self.add(branch);
         self.walk_named(value, used, name);
     }
@@ -715,7 +608,7 @@ impl<'a, 't> Walk<'a, 't> {
             PatKind::Object(all) => {
                 for it in all.iter().map(|it| hir[it]) {
                     let at = self.hinted(it.pos, at);
-                    self.key(it.key, it.pos, at);
+                    self.computed_key(it.key, at);
                     self.binding(it.value, it.default, at);
                 }
             }
@@ -733,20 +626,18 @@ impl<'a, 't> Walk<'a, 't> {
         match hir[e].kind {
             ExprKind::Array(all) => {
                 for it in hir.ids(all) {
-                    self.element_of_target(it, at.later());
+                    self.element_of_target(it, at);
                 }
             }
             ExprKind::Object(all) => {
                 for it in all.iter().map(|it| hir[it]) {
-                    let at = self.hinted(it.start, at.later());
-                    self.key(it.key, it.pos, at);
+                    let at = self.hinted(it.start, at);
+                    self.computed_key(it.key, at);
                     self.element_of_target(it.value, at);
                 }
             }
-            _ => return self.walk(e, at),
+            _ => self.walk(e, at),
         }
-        self.token(hir[e].pos, at);
-        self.last_token(hir[e].end, at);
     }
 
     fn element_of_target(&mut self, e: ExprId, at: At) {
@@ -763,11 +654,6 @@ impl<'a, 't> Walk<'a, 't> {
             ExprKind::Spread(it) => self.walk_target(it, at),
             _ => self.walk_target(e, at),
         }
-    }
-
-    fn key(&mut self, key: PropKey, start: u32, at: At) -> Atom {
-        self.token(start, at);
-        self.computed_key(key, at)
     }
 
     fn computed_key(&mut self, key: PropKey, at: At) -> Atom {
@@ -795,39 +681,31 @@ impl<'a, 't> Walk<'a, 't> {
     ) {
         let hir = self.hir;
         let function = &hir[id];
-        let outside = self.hinted(function.text_start, outside.later());
-        let (body, called) = match function.body {
+        let at = self.hinted(function.text_start, outside);
+        let (body, count) = match function.body {
             FnBody::None => return,
             FnBody::Block(list) if function.kind == FnKind::StaticBlock => {
-                return self.walk_statements(list, outside);
+                return self.walk_statements(list, at);
             }
             FnBody::Block(list) => {
-                let Some(brace) = locs::of_function_block(hir, id) else {
+                let Ok(found) = hir.body_starts.binary_search_by_key(&id, |it| it.0) else {
                     return;
                 };
-                let called = self.called(brace, outside);
-                let first = match function.kind {
-                    // Fields can be initialized in between.
-                    FnKind::Constructor => self.hinted(brace, called.later()),
-                    _ => self.hinted(brace, called),
-                };
-                self.walk_statements(list, first);
-                ((brace, end), called)
+                let brace = hir.body_starts[found].1;
+                self.walk_statements(list, self.hinted(brace, at));
+                ((brace, end), self.entered(list, end - 1))
             }
             FnBody::Expr(e) => {
-                let called = self.called(function.anchor, outside);
-                self.evaluated(e, called);
-                self.add_statement(KnownTo::Istanbul, self.start(e), self.range(e), called);
-                self.walk(e, called);
-                (self.range(e), called)
+                let (order, count) = (KnownTo::Istanbul.order(self.start(e)), self.evaluated(e));
+                self.add_statement(order, self.range(e), count, at);
+                self.walk(e, at);
+                (self.range(e), count)
             }
         };
-        self.reached(Role::Body, function.text_start, called);
-        self.token(function.text_start, called);
         for id in function.params.iter() {
             let it = &hir[id];
-            self.decorators(hir.param_modifiers(id), outside);
-            self.binding(it.pat, it.default, self.hinted(it.pos, called.later()));
+            self.decorators(hir.param_modifiers(id), at);
+            self.binding(it.pat, it.default, self.hinted(it.pos, at));
         }
         let Some(&Reporting { atoms, .. }) = self.reporting.as_ref() else {
             return;
@@ -845,22 +723,13 @@ impl<'a, 't> Walk<'a, 't> {
                 (function.text_start, function.text_start + 1),
             ),
         };
-        self.token(declaration.0, called);
-        let keyword = (function.text_start, self.keyword(function.text_start + 1).1);
-        let is_generated = !self.is_as_in_file(keyword.0) || !self.is_as_in_file(keyword.1 - 1);
-        let is_ignored = |part, whole| self.on_line(part, whole, called).is_ignored;
-        let count = match is_ignored(declaration, (declaration.0, body.1))
-            || !is_generated && is_ignored(keyword, keyword)
-        {
-            true => UNKNOWN,
-            false => self.count(called),
-        };
-        if let Some(report) = self.report_for(called) {
+        let whole = (function.text_start, end);
+        let at = self.on_line(declaration, whole, self.on_line(whole, whole, at));
+        if let Some(report) = self.report_for(at) {
             report.functions.push(Function {
                 order: known_to.order(start),
                 name,
                 declaration,
-                is_generated,
                 body: Counted {
                     start: body.0,
                     end: body.1,
@@ -879,7 +748,6 @@ impl<'a, 't> Walk<'a, 't> {
         } else {
             name
         };
-        self.token(class.text_start, at);
         self.decorators(class.modifiers, at);
         self.walk(class.extends, at);
         for it in class.members.iter().map(|it| &hir[it]) {
@@ -899,12 +767,9 @@ impl<'a, 't> Walk<'a, 't> {
             if it.func.is_some() {
                 self.function(known_to, it.func, (it.start, it.loc.end), name, at);
             } else if it.init.is_some() {
-                let at = self.evaluated(it.init, at);
-                self.token(it.name_pos, at);
-                self.add_statement(known_to, it.start, self.range(it.init), at);
+                let count = self.evaluated(it.init);
+                self.add_statement(known_to.order(it.start), self.range(it.init), count, at);
                 self.walk_named(it.init, at, name);
-            } else {
-                self.count_line(it.name_pos, at, Token::Minor);
             }
         }
     }
@@ -923,7 +788,7 @@ impl<'a, 't> Walk<'a, 't> {
                     self.function(KnownTo::Istanbul, id, range, Name { owner, name }, at);
                 }
                 _ => {
-                    let name = self.key(it.key, it.start, at);
+                    let name = self.computed_key(it.key, at);
                     self.walk_named(it.value, at, Name { owner, name });
                 }
             }
@@ -931,22 +796,19 @@ impl<'a, 't> Walk<'a, 't> {
     }
 
     fn logical(&mut self, e: ExprId, at: At) {
-        let at = self.reached(Role::FirstOperand, locs::of_expression(self.hir, e), at);
         let mut branch = self.branch(KnownTo::Istanbul, "binary-expr", self.range(e), at);
-        if let Some(branch) = &mut branch {
-            let on_the_left = core::iter::successors(Some(e), |&it| Some(self.as_logical(it)?.0));
-            branch.first_operand = self.start(on_the_left.last().unwrap_or(e));
-        }
-        self.operands.push((e, at));
-        while let Some((it, at)) = self.operands.pop() {
+        let count = self.reached(self.start(e));
+        self.first_operands.extend(self.places.pop());
+        self.operands.push((e, count, at));
+        while let Some((it, count, at)) = self.operands.pop() {
             let Some((left, right)) = self.as_logical(it) else {
-                self.arm(&mut branch, self.range(it), at);
+                add_arm(&mut branch, self.range(it), count, at);
                 self.walk(it, at);
                 continue;
             };
-            let evaluated = self.sometimes_evaluated(right, at);
-            let at = at.ignored_if(self.is_hinted(left));
-            self.operands.extend([(right, evaluated), (left, at)]);
+            let operands = [(right, self.evaluated(right)), (left, count)]
+                .map(|(it, count)| (it, count, at.ignored_if(self.is_hinted(it))));
+            self.operands.extend(operands);
         }
         self.add(branch);
     }
@@ -962,66 +824,11 @@ impl<'a, 't> Walk<'a, 't> {
         }
     }
 
-    /// `a.b`, `a[b]`, `a(b)` and what they are applied to.
-    fn links(&mut self, e: ExprId, outside: At) {
-        let hir = self.hir;
-        let mut base = e;
-        while let Some(before) = starts_with(hir, base) {
-            self.links.push(base);
-            base = before;
-            let is_link = matches!(
-                hir[base].kind,
-                ExprKind::Dot { .. }
-                    | ExprKind::Index { .. }
-                    | ExprKind::Call(_)
-                    | ExprKind::NonNull(_)
-            );
-            if !is_link || !parentheses_around(hir, base).is_empty() {
-                self.walk(base, outside);
-                break;
-            }
-        }
-        let mut at = outside.later();
-        while let Some(link) = self.links.pop() {
-            if let Some(loc) = locs::of_optional_link(hir, link) {
-                let went_on = self.reached(Role::Chain, loc, at).later();
-                at = self.optional_chain(base, hir[e].end, went_on);
-            }
-            match hir[link].kind {
-                ExprKind::Dot { .. } => self.token(hir.name_pos(link), at),
-                ExprKind::Index { index, .. } => self.walk(index, at),
-                ExprKind::Call(it) => {
-                    self.walk_all(hir[it].args, at);
-                    let call = self.range(link);
-                    // In place of an element, it can end at the parenthesis around that.
-                    let at = match self.is_as_in_file(call.0) {
-                        true => at,
-                        false => self.on_line(call, call, at),
-                    };
-                    self.last_token(call.1, at);
-                }
-                _ => {}
-            }
-            base = link;
-        }
-    }
-
-    fn optional_chain(&mut self, base: ExprId, end: u32, went_on: At) -> At {
-        if self.reporting.is_none() {
-            return went_on;
-        }
-        let start = token_after(self.text, end_of_expr(self.hir, base));
-        let next = token_after(self.text, start + "?.".len() as u32);
-        let at = self.hinted(start, self.hinted(next, went_on));
-        self.add_only_arm("optional-chain", (start, end), (start, end), at);
-        at
-    }
-
     fn conditional(&mut self, e: ExprId, test: ExprId, arms: [ExprId; 2], at: At) {
         let mut branch = self.branch(KnownTo::Istanbul, "cond-expr", self.range(e), at);
         for it in arms {
-            let at = self.sometimes_evaluated(it, at);
-            self.arm(&mut branch, self.range(it), at);
+            let at = at.ignored_if(self.is_hinted(it));
+            add_arm(&mut branch, self.range(it), self.evaluated(it), at);
             self.walk(it, at);
         }
         self.add(branch);
@@ -1030,84 +837,57 @@ impl<'a, 't> Walk<'a, 't> {
 
     fn assignment(&mut self, e: ExprId, op: Option<BinOp>, target: ExprId, value: ExprId, at: At) {
         self.walk_target(target, at);
-        let name = self.name_of_target(target);
-        match (op, self.hir[target].kind) {
-            (Some(BinOp::And | BinOp::Or | BinOp::Nullish), _) => {
-                self.token(self.start(e), at);
-                let at = self.sometimes_evaluated(value, at);
-                self.add_only_arm("logical-assignment", self.range(e), self.range(value), at);
-                self.walk_named(value, at, name);
-            }
-            (None, ExprKind::Ident(_)) => self.walk_named(value, at, name),
-            _ => self.walk_named(value, at.later(), name),
+        if let Some(BinOp::And | BinOp::Or | BinOp::Nullish) = op {
+            let (count, at) = (self.evaluated(value), at.ignored_if(self.is_hinted(value)));
+            let ranges = [self.range(e), self.range(value)];
+            self.add_only_arm("logical-assignment", ranges, count, at);
         }
+        self.walk_named(value, at, self.name_of_target(target));
     }
 
     fn expression(&mut self, e: ExprId, at: At, name: Name) {
         let hir = self.hir;
         let at = at.ignored_if(self.is_hinted(e));
-        let (start, end) = (hir[e].pos, hir[e].end);
         match hir[e].kind {
-            ExprKind::Missing => return,
-            ExprKind::Binary { .. } if self.as_logical(e).is_some() => return self.logical(e, at),
-            ExprKind::Binary { left, right, .. } => {
+            ExprKind::Binary { .. } if self.as_logical(e).is_some() => self.logical(e, at),
+            ExprKind::Binary { left, right, .. }
+            | ExprKind::Index {
+                obj: left,
+                index: right,
+                ..
+            } => {
                 self.walk(left, at);
-                return self.walk(right, at.later());
+                self.walk(right, at);
             }
             ExprKind::Cond { test, branches } => {
                 let branches = hir.branches(branches);
-                return self.conditional(e, test, [branches.yes, branches.no], at);
+                self.conditional(e, test, [branches.yes, branches.no], at);
             }
-            ExprKind::Assign { op, target, value } => {
-                return self.assignment(e, op, target, value, at);
-            }
-            ExprKind::Dot { .. } | ExprKind::Index { .. } | ExprKind::Call(_) => {
-                return self.links(e, at);
-            }
-            ExprKind::TaggedTemplate(it) => {
+            ExprKind::Assign { op, target, value } => self.assignment(e, op, target, value, at),
+            ExprKind::Call(it) | ExprKind::New(it) | ExprKind::TaggedTemplate(it) => {
                 self.walk(hir[it].callee, at);
-                return self.walk_all(hir[it].args, at.later());
+                self.walk_all(hir[it].args, at);
             }
-            ExprKind::Fn(it) => {
-                return self.function(KnownTo::Istanbul, it, (start, end), name, at);
-            }
-            ExprKind::Class(it) => return self.class(it, at.later(), name.name),
+            ExprKind::Fn(it) => self.function(KnownTo::Istanbul, it, self.range(e), name, at),
+            ExprKind::Class(it) => self.class(it, at, name.name),
             _ if let Some(operand) = hir.type_assertion_operand(e) => {
-                return self.walk_named(operand, at, name);
+                self.walk_named(operand, at, name);
             }
-            ExprKind::JsxText(_) => {
-                let text = self.text.get(start as usize..end as usize);
-                let length = text.unwrap_or_default().trim_ascii_start().len() as u32;
-                return self.token(end - length, at);
-            }
-            ExprKind::New(it) => {
-                self.walk(hir[it].callee, at);
-                self.walk_all(hir[it].args, at.later());
-                self.last_token(end, at);
-            }
-            ExprKind::Array(all) => {
-                self.walk_all(all, at);
-                self.last_token(end, at);
-            }
-            ExprKind::Object(all) => {
-                self.properties(all, at.later(), name.name);
-                self.last_token(end, at);
-            }
+            ExprKind::Object(all) => self.properties(all, at, name.name),
             ExprKind::Jsx(it) => {
-                self.properties(hir[it].attrs, at.later(), Atom::NONE);
-                self.walk_all(hir[it].children, at.later());
-                self.last_token(end, at);
+                self.properties(hir[it].attrs, at, Atom::NONE);
+                self.walk_all(hir[it].children, at);
             }
-            ExprKind::Template { exprs: all } | ExprKind::ImportCall { args: all } => {
-                self.walk_all(all, at);
-            }
-            ExprKind::Unary { operand: it, .. }
+            ExprKind::Array(all)
+            | ExprKind::Template { exprs: all }
+            | ExprKind::ImportCall { args: all } => self.walk_all(all, at),
+            ExprKind::Dot { obj: it, .. }
+            | ExprKind::Unary { operand: it, .. }
             | ExprKind::Spread(it)
             | ExprKind::Await(it)
             | ExprKind::Yield { value: it, .. } => self.walk(it, at),
             _ => {}
         }
-        self.token(start, at);
     }
 }
 
@@ -1116,14 +896,20 @@ fn kept_statements(hir: &FileBuilder, list: IdList<StmtId>) -> impl Iterator<Ite
         .filter(|&s| !matches!(hir[s].kind, StmtKind::Empty) && !hir.is_erased_statement(s))
 }
 
-fn goes_on(statement: StmtKind) -> GoesOn {
-    match statement {
-        StmtKind::Break(_) | StmtKind::Continue(_) | StmtKind::Return(_) | StmtKind::Throw(_) => {
-            GoesOn::Never
-        }
-        StmtKind::Expr(_) => GoesOn::Always,
-        _ if statement.may_have_modifiers() => GoesOn::Always,
-        _ => GoesOn::Sometimes,
+/// The transpiler makes an object of the `a` of such a `namespace a.b`. TypeScript does not.
+fn has_only_types(hir: &FileBuilder, namespace: StmtId) -> bool {
+    let mut pending = vec![namespace];
+    while let Some(StmtKind::Module(it)) = pending.last().map(|&s| hir[s].kind) {
+        pending.pop();
+        let kept = (hir.ids(hir[it].body)).filter(|&s| hir.is_kept_in_namespace(s));
+        pending.extend(kept.filter(|_| !hir[it].is_erased));
+    }
+    pending.is_empty()
+}
+
+fn add_arm(branch: &mut Option<Branch>, (start, end): (u32, u32), count: u64, at: At) {
+    if let Some(branch) = branch.as_mut().filter(|_| !at.is_ignored) {
+        branch.arms.push(Counted { start, end, count });
     }
 }
 

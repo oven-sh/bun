@@ -29,7 +29,6 @@ struct Bytes {
 }
 
 type PathCallback<'a> = dyn FnMut(&[u8]) -> bool + 'a;
-type CountedFileCallback<'a> = dyn FnMut(&[u8], &[u64]) + 'a;
 type FirstLoadCallback<'a> = dyn FnMut(&[u8], bool) + 'a;
 
 #[repr(C)]

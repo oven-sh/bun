@@ -1,4 +1,3 @@
-use bun_code_coverage::Target;
 use bun_sema::hir::{ExprId, ExprKind, FnBody, FnId};
 
 use crate::builtins::SourceDialect;
@@ -25,7 +24,6 @@ impl FileLowering<'_, '_, '_, '_> {
         lowering.emit_coroutine_start();
         lowering.emit_fast_path(source);
         lowering.begin_self_tail_loop(source);
-        lowering.count(Target::Function(source));
         lowering.lower_function_body(source);
         lowering.end_self_tail_loop();
         lowering.leave_scope(top);

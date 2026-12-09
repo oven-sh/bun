@@ -121,12 +121,13 @@ impl BinaryExpressionVisitor {
         let is_call_target = p
             .called_binary
             .is_some_and(|it| core::ptr::eq(it.as_ptr(), e_ptr));
-        let was_anonymous_named_expr = e_.right.is_anonymous_named();
+        let was_anonymous_named_expr =
+            e_.op == Op::Code::BinAssign && e_.right.is_anonymous_named();
         let prev_decorator_class_name = p.decorator_class_name;
 
         // Propagate name for anonymous decorated class expressions in assignments
-        if e_.op == Op::Code::BinAssign && was_anonymous_named_expr {
-            if let ExprData::EClass(class) = &e_.right.data {
+        if was_anonymous_named_expr {
+            if let ExprData::EClass(class) = &e_.right.without_counters().data {
                 if class.should_lower_standard_decorators {
                     if let ExprData::EIdentifier(ident) = e_.left.data {
                         p.decorator_class_name = Some(p.load_name_from_ref(ident.ref_));
@@ -435,7 +436,7 @@ impl BinaryExpressionVisitor {
                         p.arena,
                         FoldStringAdditionKind::Normal,
                     ) {
-                        return p.in_place_of(v.loc, res);
+                        return res;
                     }
 
                     // "(x + 'abc') + 'xyz'" => "'abcxyz'"
@@ -698,7 +699,7 @@ impl BinaryExpressionVisitor {
                 if let Some(dot) = e_.left.data.e_dot() {
                     if let Some(obj) = dot.target.data.e_object() {
                         if obj.properties.len_u32() == 0 {
-                            if dot.name != b"__proto__" && !p.options.features.code_coverage {
+                            if dot.name != b"__proto__" {
                                 return e_.right;
                             }
                         }

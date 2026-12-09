@@ -291,9 +291,7 @@ fn freeze_file(
         loader,
         byte_count: payload.map_or(0, |payload| payload.byte_count as u64),
         depends_on_more_than_source: payload.is_some_and(|it| it.depends_on_more_than_source),
-        is_in_coverage_report: kind == SourceKind::Program
-            && (input.options.aot.covered_files.as_ref())
-                .is_some_and(|it| (it.0)(&bun_paths::to_native(&diagnostic_path), loader)),
+        counted: payload.and_then(|it| it.counted.clone()),
         is_second_form: context.maps.is_second_form(file, module.path.text),
         public_path,
         display_path,

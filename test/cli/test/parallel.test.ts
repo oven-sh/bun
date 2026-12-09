@@ -927,16 +927,16 @@ test("--parallel --coverage drops the counts that a test makes up if they do not
       const send = (...bytes) => part(0, 0, ...bytes);
       const [js, css] = [1, 4], largest = [255, 255, 255, 255, 255, 255, 255, 255, 255, 1];
       test("a", () => {
-        part(0, 1, js, 0, ...string("/unfinished.js"), ...string("a;"), 1, 1);
-        send(js, 0, ...string("/fits.js"), ...string("a;"), 1, 0);
-        send(js, 0, ...string("/fits.js"), ...string("a;"), 1, 254, ...largest.slice(1));
-        send(js, 0, ...string("/fits.js"), ...string("a;"), 1, 254, ...largest.slice(1));
-        send(js, 0, ...string("/too-few.js"), ...string("a;"), 1);
-        send(js, 0, ...string("/too-many.js"), ...string("a;"), 1, 1, 1);
-        send(css, 0, ...string("/no-code.css"), ...string("a;"), 1, 1);
-        send(js, 3, ...string("/no-origin.js"), ...string("a;"), 1, 1);
-        send(js, 0, ...string("/cut.js"), ...string("a;"), 1, 128);
-        send(js, 0, ...string("/long-number.js"), ...string("a;"), 1, 255, ...largest);
+        part(0, 1, js, 0, ...string("/unfinished.js"), ...string("a;"), 1);
+        send(js, 0, ...string("/fits.js"), ...string("a;"), 0);
+        send(js, 0, ...string("/fits.js"), ...string("a;"), 254, ...largest.slice(1));
+        send(js, 0, ...string("/fits.js"), ...string("a;"), 254, ...largest.slice(1));
+        send(js, 0, ...string("/too-few.js"), ...string("a;"));
+        send(js, 0, ...string("/too-many.js"), ...string("a;"), 1, 1);
+        send(css, 0, ...string("/no-code.css"), ...string("a;"), 1);
+        send(js, 2, ...string("/no-origin.js"), ...string("a;"), 1);
+        send(js, 0, ...string("/cut.js"), ...string("a;"), 128);
+        send(js, 0, ...string("/long-number.js"), ...string("a;"), 255, ...largest);
         send(js, 0, ...string("/long-text.js"), ...largest);
         send(js, 0, ...largest);
         send(js);
@@ -953,12 +953,11 @@ test("--parallel --coverage drops the counts that a test makes up if they do not
     stdout: "ignore",
   });
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-  expect(stderr.match(/^warn: .*$/gm)).toEqual([
-    `warn: Failed to parse "/too-few.js". It is not in the coverage report.`,
-    `warn: Failed to parse "/too-many.js". It is not in the coverage report.`,
+  expect(stderr.replace(/(?<=")[./\\]+/g, "").match(/^warn: .*$/gm)).toEqual([
+    `warn: Failed to parse the code. Coverage is not measured for "too-few.js", "too-many.js"`,
   ]);
   const lcov = await Bun.file(String(dir) + "/coverage/lcov.info").text();
-  expect(lcov.match(/[^/\\]+\.\w+$|^DA:.*$/gm)).toEqual(["fits.js", `DA:1,${2n ** 64n - 2n}`]);
+  expect(lcov.match(/[^/\\]+\.\w+$|^DA:.*$/gm)).toEqual(["fits.js", `DA:1,${2n ** 64n - 1n}`]);
   expect(exitCode).toBe(0);
 });
 

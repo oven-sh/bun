@@ -58,14 +58,16 @@ bun test --coverage --changed=main
 
 ## What Counts as Covered
 
-Bun measures the code as you wrote it. Types, `import` statements, `export { … }` lists and code that the transpiler generates are not part of the report. Code that the [React Compiler](/test/configuration#react-compiler) removes, moves or caches can be missing or have another count.
+Bun measures the code as you wrote it. Types, `import` statements, `export { … }` lists and code that the transpiler generates are not part of the report. The [React Compiler](/test/configuration#react-compiler) skips code whose result it has cached, so a count can be lower than the number of renders.
 
 | Metric     | Covered when                    |
 | ---------- | ------------------------------- |
 | Functions  | The body of the function starts |
-| Lines      | Any code on the line runs       |
 | Statements | The statement starts            |
+| Lines      | A statement on the line starts  |
 | Branches   | The code goes that way          |
+
+A line counts if a statement begins on it.
 
 ### Branches
 
@@ -76,15 +78,13 @@ Bun measures the code as you wrote it. Types, `import` statements, `export { …
 | `switch`                             | Each `case` is entered             |
 | `function f(a = 1)`, `{ a = 1 } = b` | The default is used                |
 | `a &&= b`, `a \|\|= b`, `a ??= b`    | `b` is evaluated                   |
-| `a?.b`                               | `b` is evaluated                   |
 | `catch {}` with an empty body        | It is entered                      |
 
 ### Differences from Istanbul
 
 Bun reports what [Istanbul](https://istanbul.js.org) reports, which is what Jest, Vitest and `nyc` go by. It also reports code that Istanbul doesn't look at:
 
-- The last three kinds of branches above.
-- Every line with code. Istanbul counts the lines on which a statement starts. A closing bracket doesn't cover such a line, or the code before it. A line with only the head of a function is covered when the function is called.
+- The last two kinds of branches above.
 - Private methods as functions, and `class`, `enum`, `namespace` and `export default` as statements.
 
 Methods and arrow functions have names like `Cart.total`. Istanbul calls them `(anonymous_0)`.
@@ -93,9 +93,19 @@ Methods and arrow functions have names like `Cart.total`. Istanbul calls them `(
 
 - Code that comes from a string: `eval()`, `new Function()`, `node:vm`, `module._compile()`, `data:` and `blob:` URLs
 - Code that runs in a subprocess
-- Code that runs in a [macro](/bundler/macros) on another thread, which is where most files that you `import` run their macros
+- Code that runs in a [macro](/bundler/macros)
 
 Code that runs in a `Worker` is measured.
+
+### Files That Are Not Measured
+
+If Bun can't say what ran of a file, it prints a warning and lists the file as `not measured`. The file is not in the totals or in the reports in `coverageDir`. This happens if:
+
+- Bun can't read or parse the file
+- A [plugin](#plugins) changes the file and doesn't return a source map, or returns different code each time
+- The file changed after the last time it was loaded
+
+To silence the warning, add the file to [`coveragePathIgnorePatterns`](#ignore-specific-paths-and-patterns).
 
 ## Coverage Thresholds
 
@@ -120,7 +130,7 @@ coverageThreshold = 0.9
 coverageThreshold = { lines = 0.9, functions = 0.9, statements = 0.9, branches = 0.8 }
 ```
 
-Bun checks only the keys you set. If `coverageInclude` leaves no file to report, the thresholds are not met.
+Bun checks only the keys you set. Thresholds apply to the files that are [measured](#files-that-are-not-measured). They are not met if none is, or if `coverageInclude` leaves no file to report.
 
 A negative number is the most that may be left uncovered:
 
@@ -312,15 +322,15 @@ if (process.platform === "linux") setup();
 
 `if`, `else`, `start`, `stop`, `end` and `file` work after `istanbul`, `v8` and `c8`. After code on the same line, `c8 ignore next` leaves out that line. `node:coverage enable` ends the lines of a `next 3` early. So do `stop` and `end`, if both comments are for `c8` or `v8`.
 
-A branch on a later line than its condition still counts if only the condition is left out. If `lcov.info` lists the branch on a line that is left out, it has that line too, as `genhtml` needs it.
+A branch on a later line than its condition still counts if only the condition is left out.
 
 ## Sourcemaps
 
-Bun reports positions in your source files. If a test loads the output of `bun build --target=bun --sourcemap`, Bun reports the files it was built from. The report is about their text at the time of the build. Modules in the namespace of a plugin are not in it. Branches and statements that the bundler removes or merges can be missing from it.
+Bun reports positions in the files that your tests load. If a test loads a bundle or another file that a tool has written, Bun reports that file, not its sources.
 
-Bun reports the bundle itself if these files are not where the source map says, or if they are in your project and `coverageInclude` matches only the bundle.
+### Plugins
 
-If a [plugin](/runtime/plugins) compiles a file, Bun measures the code that `onLoad` returns, and goes by the ignore comments in that code. To get positions in the file, end the code with an inline source map of that file. Lines of the code without a mapping are not in the report. Comments that leave out lines are then read from `sourcesContent`, or from the file if the map has none or fits the file better. They leave out what is mapped to these lines. If Bun can't parse the file, any such text after `/*`, `//`, `#` or `<!--` is a comment.
+If a [plugin](/runtime/plugins) changes a file, Bun counts the code that `onLoad` returns. End the code with an inline source map, which tells Bun where to show the counts.
 
 ```ts title="preload.ts" icon="/icons/typescript.svg"
 import { plugin } from "bun";
@@ -337,9 +347,13 @@ plugin({
 });
 ```
 
-Don't edit code after its source map is written. If that moves the code, the report is wrong. Bun warns and doesn't use the map of a plugin if it points to a line that the file or `sourcesContent` doesn't have.
+- The positions are as good as the source map. What it doesn't map to the file is not in the report. Code that the plugin adds is, if it is mapped.
+- The source map has to be about the file as it is on disk. `sourcesContent` has to have its text or, without that, `sources` its name.
+- [Comments](#excluding-code-from-coverage) that leave out lines or the file are read from the file. If Bun can't parse it, any such text after `/*`, `//`, `#` or `<!--` is a comment. The others have to be in the code that `onLoad` returns.
 
-To report the code that runs instead, which is the output of the transpiler or the bundle itself, set `coverageIgnoreSourcemaps` to `true`. You rarely want this outside of debugging.
+### Transpiled Code
+
+To report the output of Bun's transpiler instead, set `coverageIgnoreSourcemaps` to `true`. You rarely want this outside of debugging.
 
 ```toml title="bunfig.toml" icon="settings"
 [test]
@@ -438,7 +452,7 @@ test:coverage:
 ### Text Output Explanation
 
 - **% Funcs**: Percentage of functions that ran
-- **% Lines**: Percentage of lines with code that ran
+- **% Lines**: Percentage of lines with a statement that ran
 - **% Stmts**: Percentage of statements that ran
 - **% Branch**: Percentage of branches that were taken
 - **Uncovered Line #s**: The lines that never ran, in red. If every line ran, the lines with a branch, statement or function that didn't, in yellow.

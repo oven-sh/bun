@@ -719,7 +719,7 @@ pub fn is_name_read_by_transpiler(
 
 pub fn is_name_written_out(hir: &File<'_>, mut name: ExprId) -> bool {
     loop {
-        name = match hir[hir.skip_type_assertions(name)].kind {
+        name = match hir[hir.skip_type_assertions(hir.without_counters(name))].kind {
             ExprKind::String(_) => return true,
             ExprKind::Template { exprs } => return hir.ids(exprs).next().is_none(),
             ExprKind::Binary {

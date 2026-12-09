@@ -113,7 +113,8 @@ describe.concurrent("bun test --changed", () => {
       ...fixture,
       "src/untested.ts": `export const untested = () => 0;\n`,
       "d.test.ts": `
-      Bun.plugin({ setup: build => void build.onLoad({ filter: /query$/ }, () => ({ contents: "", loader: "ts" })) });
+      const load = ({ path }) => ({ contents: require("fs").readFileSync(path.split("?")[0]), loader: "ts" });
+      Bun.plugin({ setup: build => void build.onLoad({ filter: /query$/ }, load) });
       for (const name of ["other", "util"]) require("./src/" + name + ".ts?query");\n`,
       "e.test.ts": `import { other } from "./link/other";\nother(), require("./link/" + ["util"]).util();\n`,
       "f.test.ts": `(await import(URL.createObjectURL(Bun.file("src/other.ts")))).other();\n`,
@@ -132,7 +133,7 @@ describe.concurrent("bun test --changed", () => {
       [["src/helper.ts", "src/untested.ts"], ["--coverage-include=src"], ["All files", "helper.ts", "untested.ts"], 1],
       [["src/untested.ts"], ["--coverage-include=src"], ["All files", "untested.ts"], 1],
       [["src/untested.ts"], ["--coverage"], [], 0],
-      [["src/other.ts", "d.test.ts"], ["--coverage", "./d.test.ts"], ["All files", "other.ts?query"], 0],
+      [["src/other.ts", "d.test.ts"], ["--coverage", "./d.test.ts"], ["All files", "other.ts?query"], 1],
       [["src/other.ts", "f.test.ts"], ["--coverage", "./f.test.ts"], ["All files", "other.ts"], 0],
       [["a.test.ts"], ["--coverage-include=src"], ["All files", "util.ts"], 0],
       [["c.test.ts"], ["--coverage-include=src"], ["All files"], 0],

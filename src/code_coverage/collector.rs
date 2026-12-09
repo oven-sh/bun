@@ -2,40 +2,32 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bun_ast::Loader;
-use bun_ast::coverage::{Anchors, Place, Placed, PlacedInText, Placement, Printing};
+use bun_ast::coverage::{FindPlaces, Place, PlacedInText};
 use bun_collections::{StringArrayHashMap, StringSet};
 use bun_core::strings;
 use bun_options_types::code_coverage_options::CodeCoverageOptions;
 use bun_paths::Path;
 use bun_removable_features::removable_definition;
-use bun_sema::hir::find_transpiled_mark;
-use bun_sema::session::Session;
 use bun_threading::Guarded;
 use bun_threading::thread_pool::{Config, ThreadPool};
 
-use crate::bundle::Bundle;
 use crate::files::{Counts, Files, Origin, Text};
 use crate::filter::{Filter, Project, absolute_path};
-use crate::report::UNKNOWN;
-use crate::{Target, find_anchors, mark_nodes, with_tree};
+use crate::find_places;
 
 /// The coverage of this process.
 pub struct Collector {
     pub(crate) options: CodeCoverageOptions,
     pub(crate) filter: Filter,
-    /// By the path of the module, in the order of their last loads.
+    /// By the path of the module.
     running: Guarded<StringArrayHashMap<Vec<Running>>>,
     of_other_processes: Guarded<Files>,
     /// Tests can leave all threads of `WorkPool` waiting for a pipe.
     pub(crate) pool: ThreadPool,
 }
 
-/// The files that a module is made from, and how many counters each has.
-type Sources = Vec<(Arc<Text>, u32)>;
-
 struct Running {
-    sources: Sources,
-    unplaced: Vec<u32>,
+    text: Arc<Text>,
     /// By the thread that adds to them. The last of each is for `Bun::countStartOfModule`.
     counts: Vec<(u64, Arc<[AtomicU64]>)>,
 }
@@ -64,14 +56,8 @@ impl Running {
                 continue;
             }
             counts.pop();
-            for &counter in &self.unplaced {
-                counts[counter as usize] = UNKNOWN;
-            }
-            for (text, counters) in self.sources.iter().rev() {
-                let counts = counts.split_off(counts.len() - *counters as usize);
-                let text = Arc::clone(text);
-                files.add(Counts { text, counts });
-            }
+            let text = Arc::clone(&self.text);
+            files.add(Counts { text, counts });
         }
     }
 }
@@ -79,8 +65,7 @@ impl Running {
 /// For the `JSC::SourceProvider` of a module.
 pub struct CountedText {
     collector: &'static Collector,
-    path: Box<[u8]>,
-    sources: Sources,
+    text: Arc<Text>,
     placed: PlacedInText,
     counts: Option<Arc<[AtomicU64]>>,
 }
@@ -94,20 +79,20 @@ pub struct Loading {
 }
 
 impl Loading {
-    #[inline(never)]
-    pub fn will_print(&self, loader: Loader, text: &[u8]) -> Transpiling {
-        removable_definition!(TestCommand, Loading::will_print);
-        let anchors = match self.collector.ignores_source_maps() {
-            true => None,
-            false => find_anchors(loader, text),
-        };
+    pub fn find_places(&self) -> FindPlaces {
+        match self.collector.ignores_source_maps() {
+            true => |_, _| None,
+            false => find_places,
+        }
+    }
+
+    pub fn will_print(&self, loader: Loader, text: &[u8], counters: Option<u32>) -> Transpiling {
         Transpiling {
             collector: self.collector,
-            text: Text::new(&self.path, loader, text, self.origin),
-            can_be_cached: anchors.is_some(),
-            printing: Printing {
-                placement: Placement::new(anchors.unwrap_or_default()),
-                placed: PlacedInText::default(),
+            text: Text::new(&self.path, self.origin, loader, text),
+            placed: PlacedInText {
+                counters: counters.unwrap_or(0),
+                places: Vec::with_capacity(counters.unwrap_or(0) as usize),
             },
         }
     }
@@ -118,38 +103,20 @@ impl Loading {
         placed: PlacedInText,
         printed: &[u8],
     ) -> Box<CountedText> {
-        let text = Text::new(&self.path, loader, text, self.origin);
+        let text = Text::new(&self.path, self.origin, loader, text);
         self.collector.count_printed(text, placed, printed)
     }
 
     /// JavaScriptCore gets a character for each byte of `code`.
     pub fn count_as_written(&self, code: &[u8]) -> Box<CountedText> {
-        (self.collector).count_as_written(&self.path, code, self.origin)
+        (self.collector).count_as_written(&self.path, self.origin, code)
     }
 
-    /// `// @bun`
-    #[inline(never)]
-    pub fn count_bundle(&self, code: &[u8]) -> Option<Box<CountedText>> {
-        removable_definition!(TestCommand, Loading::count_bundle);
-        let (collector, path) = (self.collector, self.path.as_bytes());
-        if collector.options.include_patterns.is_empty()
-            && (!collector.filter.is_source_file(path) || collector.filter.is_ignored(path))
-        {
-            return None;
-        }
-        let bundle = collector.find_bundle(path, code);
-        let Some((joined, anchors)) = bundle.as_ref().and_then(|it| it.join(code)) else {
-            return self.is_covered.then(|| self.count_as_written(code));
-        };
-        (!joined.texts.is_empty()).then(|| {
-            Box::new(CountedText {
-                collector,
-                path: path.into(),
-                placed: place_as_written(code, anchors, |loc| joined.locs_of(loc)),
-                sources: joined.texts,
-                counts: None,
-            })
-        })
+    /// `code` is a function in parentheses, which JavaScriptCore creates without running the statement.
+    pub fn count_function_as_written(&self, code: &[u8]) -> Box<CountedText> {
+        let mut counted = self.count_as_written(code);
+        counted.placed.places.retain(|it| it.offset != 0);
+        counted
     }
 }
 
@@ -157,13 +124,12 @@ impl Loading {
 pub struct Transpiling {
     collector: &'static Collector,
     text: Arc<Text>,
-    pub printing: Printing,
-    pub can_be_cached: bool,
+    pub placed: PlacedInText,
 }
 
 impl Transpiling {
     pub fn finish(self, printed: &[u8]) -> Box<CountedText> {
-        (self.collector).count_printed(self.text, self.printing.placed, printed)
+        (self.collector).count_printed(self.text, self.placed, printed)
     }
 }
 
@@ -200,7 +166,7 @@ impl Collector {
 
     #[inline(never)]
     pub fn will_load(&'static self, name: &[u8], loader: Loader, origin: Origin) -> Loading {
-        removable_definition!(TestCommand, Collector::will_load);
+        removable_definition!(CodeCoverage, Collector::will_load);
         let path = self.path_of(name, origin);
         Loading {
             collector: self,
@@ -220,7 +186,7 @@ impl Collector {
         printed: &[u8],
     ) -> Box<CountedText> {
         match self.ignores_source_maps() {
-            true => self.count_as_written(&text.path, printed, text.origin),
+            true => self.count_as_written(&text.path, Origin::Memory, printed),
             false => self.count(text, placed),
         }
     }
@@ -229,29 +195,24 @@ impl Collector {
     fn count_as_written(
         &'static self,
         path: &[u8],
-        code: &[u8],
         origin: Origin,
+        code: &[u8],
     ) -> Box<CountedText> {
-        removable_definition!(TestCommand, Collector::count_as_written);
-        let anchors = find_anchors(Loader::Js, code).unwrap_or_default();
-        let placed = place_as_written(code, anchors, |loc| [loc]);
-        self.count(Text::new(path, Loader::Js, code, origin), placed)
-    }
-
-    pub(crate) fn find_bundle(&self, path: &[u8], text: &[u8]) -> Option<Bundle> {
-        find_transpiled_mark(text).filter(|_| !self.ignores_source_maps())?;
-        Bundle::find(path, text, &self.filter)
+        removable_definition!(CodeCoverage, Collector::count_as_written);
+        let placed = find_places(Loader::Js, code).unwrap_or_default();
+        self.count(
+            Text::new(path, origin, Loader::Js, code),
+            placed.as_written(),
+        )
     }
 
     /// `description`: the characters of what `describe_compiled_file` returned.
     pub fn count_compiled(&'static self, description: &[u8]) -> Option<Box<CountedText>> {
         let Counts { mut text, counts } = Counts::decode(description)?;
         Arc::get_mut(&mut text)?.path = self.filter.by_way_of_root(&text.path).as_bytes().into();
-        let unplaced = (counts.iter().zip(0..)).filter(|it| *it.0 == UNKNOWN);
         let placed = PlacedInText {
             counters: counts.len() as u32,
             places: Vec::new(),
-            unplaced: unplaced.map(|it| it.1).collect(),
         };
         Some(self.count(text, placed))
     }
@@ -259,8 +220,7 @@ impl Collector {
     fn count(&'static self, text: Arc<Text>, placed: PlacedInText) -> Box<CountedText> {
         Box::new(CountedText {
             collector: self,
-            path: text.path.clone(),
-            sources: vec![(text, placed.counters)],
+            text,
             placed,
             counts: None,
         })
@@ -299,47 +259,16 @@ impl Collector {
     }
 }
 
-/// `locs_of_anchors`: for a `loc` in `text`.
-fn place_as_written<Locs: IntoIterator<Item = u32>>(
-    text: &[u8],
-    anchors: Anchors,
-    locs_of_anchors: impl Fn(u32) -> Locs,
-) -> PlacedInText {
-    let mut placement = Placement::new(anchors);
-    with_tree(Loader::Js, text, |hir, _| {
-        let session = Session::new();
-        let mut hir = hir.lend(session.arena(), &session);
-        hir.finish_nodes();
-        hir.text = text.into();
-        mark_nodes(&hir, &|_| false, &mut |role, loc, target| {
-            let around = match target {
-                Target::Expression(e) => hir.start(hir.parent(hir.child(e))),
-                _ => loc,
-            };
-            // The value of a variable that is inlined is written before the code that it is in now.
-            let around = locs_of_anchors(around).into_iter().min();
-            for loc in locs_of_anchors(loc) {
-                if around <= Some(loc) {
-                    placement.mark(role, loc, target.offset(&hir));
-                }
-            }
-        });
-    });
-    placement.finish_in(text)
-}
-
 /// A string, in UTF-8, for a compiled program to hold.
-pub fn describe_compiled_file<T>(
+pub fn describe_compiled_file(
     path: &[u8],
+    origin: Origin,
     loader: Loader,
     text: &[u8],
-    placed: &Placed<T>,
+    counters: u32,
 ) -> Vec<u8> {
-    let mut counts = vec![0; placed.counters as usize];
-    for &counter in &placed.unplaced {
-        counts[counter as usize] = UNKNOWN;
-    }
-    let (text, mut encoded) = (Text::new(path, loader, text, Origin::Disk), Vec::new());
+    let counts = vec![0; counters as usize];
+    let (text, mut encoded) = (Text::new(path, origin, loader, text), Vec::new());
     Counts { text, counts }.encode(&mut encoded);
     bun_core::handle_oom(strings::allocate_latin1_into_utf8(&encoded))
 }
@@ -357,25 +286,18 @@ struct Counters {
 #[inline(never)]
 #[unsafe(no_mangle)]
 extern "C" fn Bun__CountedText__start(this: &mut CountedText) -> Counters {
-    removable_definition!(TestCommand, Bun__CountedText__start);
+    removable_definition!(CodeCoverage, Bun__CountedText__start);
     let mut running = this.collector.running.lock();
-    let versions = bun_core::handle_oom(running.get_or_put(&this.path)).value_ptr;
-    let (sources, unplaced) = (core::mem::take(&mut this.sources), &this.placed.unplaced);
+    let versions = bun_core::handle_oom(running.get_or_put(&this.text.path)).value_ptr;
     let is_same = |it: &mut Running| {
-        let mut both = it.sources.iter().zip(&sources);
-        it.sources.len() == sources.len()
-            && both.all(|(old, new)| old.1 == new.1 && old.0.is_numbered_like(&new.0))
+        it.text.is_same(&this.text) && it.counts[0].1.len() == this.placed.counters as usize + 1
     };
     let same = versions.extract_if(.., is_same).next();
     let mut version = same.unwrap_or_else(|| Running {
-        sources: sources.clone(),
-        unplaced: unplaced.clone(),
+        text: Arc::clone(&this.text),
         counts: Vec::new(),
     });
-    for (old, new) in version.sources.iter_mut().zip(sources) {
-        Text::update(&mut old.0, new.0);
-    }
-    (version.unplaced).retain(|it| unplaced.binary_search(it).is_ok());
+    this.text = Arc::clone(&version.text);
     let counts = (this.counts).insert(version.counts_for_this_thread(this.placed.counters));
     versions.push(version);
     Counters {

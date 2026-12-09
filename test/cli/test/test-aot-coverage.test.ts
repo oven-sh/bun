@@ -698,6 +698,41 @@ test("an import finds a getter that is not enumerable, as it does without --cove
   expect((await report(["--aot"], "", project)).exitCode).toBe(0);
 });
 
+test("the type errors are those of the code as it is written", async () => {
+  using dir = tempDir("test-aot-coverage-types", {
+    "node_modules/@types/bun/package.json": `{ "name": "@types/bun", "version": "1.3.0", "types": "index.d.ts" }`,
+    "node_modules/@types/bun/index.d.ts": `declare module "bun" {}`,
+    "tsconfig.json": `{ "compilerOptions": { "strict": true, "types": ["bun"], "noFallthroughCasesInSwitch": true } }`,
+    "typed.ts": `export function typed(a?: string | number, b?: string) {
+      let one = 1, list = [];
+      list.push(one);
+      switch (one) { case 0: case 1: break; case 2: one++; case 3: }
+      if (typeof a === "string" && b) return a.and + b.length;
+      if (!(typeof a === "string" || !a)) return a.not;
+      if (typeof a !== "string" || false) return;
+      if (b && (a === "c" || a === "d")) return a.inner;
+      return a.or;
+    }`,
+    "typed.test.js": `import { typed } from "./typed.ts"; typed();`,
+  });
+  await using proc = spawn({
+    cmd: [bunExe(), "test", "--aot", "--coverage"],
+    cwd: String(dir),
+    env: { ...bunEnv, NO_COLOR: "1" },
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr.match(/^warn: .*/gm)).toEqual([
+    "warn: TS7029: Fallthrough case in switch.",
+    "warn: TS2339: Property 'and' does not exist on type 'string'.",
+    "warn: TS2339: Property 'not' does not exist on type 'number'.",
+    `warn: TS2339: Property 'inner' does not exist on type '"c" | "d"'.`,
+    "warn: TS2339: Property 'or' does not exist on type 'string'.",
+  ]);
+  expect(exitCode).toBe(0);
+});
+
 test("coverageIgnoreSourcemaps is said to have no effect", async () => {
   const bunfig = "[test]\ncoverageIgnoreSourcemaps = true\n";
   const [plain, compiled] = await Promise.all([report([], "", neverRead), report(["--aot"], bunfig, neverRead)]);

@@ -42,7 +42,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return;
         }
         self.set_position(position);
-        let counted = self.enter_counted_expression(expression);
         if self.file.decisions().is_truthy_without_effects(expression) {
             self.lower_member_reads(expression);
             let value = self.builder.boolean(true);
@@ -52,7 +51,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         } else {
             self.lower_condition_by_kind(expression, if_true, if_false);
         }
-        self.leave_counted_expression(counted);
         self.leave_nesting();
     }
 
@@ -85,18 +83,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(crate) fn branch_if_undefined(&mut self, value: ValueId, if_undefined: BlockId) -> ValueId {
         let split = self.split_on_type(value, TypeTable::UNDEFINED);
         self.jump_if_taken(split, if_undefined)
-    }
-
-    pub(in crate::lower) fn branch_if_expression_nullish(
-        &mut self,
-        tested: ExprId,
-        value: ValueId,
-        if_nullish: BlockId,
-    ) -> ValueId {
-        let split = self.split_on_type(value, TypeTable::NULLISH);
-        let value = self.jump_if_taken(split, if_nullish);
-        self.count_rest_of_chain(tested);
-        value
     }
 
     pub(in crate::lower) fn try_lower_test_value(&mut self, expression: ExprId) -> Option<ValueId> {
@@ -290,7 +276,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 let value = self.lower_expression(left);
                 self.set_position(hir[expression].pos);
                 let right_block = self.create_block();
-                let present = self.branch_if_expression_nullish(left, value, right_block);
+                let present = self.branch_if_nullish(value, right_block);
                 self.branch_on_truthiness(present, if_true, if_false);
                 self.continue_in(right_block);
                 self.lower_condition(right, if_true, if_false);

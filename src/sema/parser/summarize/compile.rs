@@ -1,6 +1,7 @@
 use super::{JsDoc, ParseSettings, SCRATCH, parse_into_arena, take_scratch, with_own_atoms};
 use crate::{AppendedExpression, AppendedExpressionFilter};
 use bun_alloc::Arena;
+use bun_ast::coverage::PlacesInFile;
 use bun_sema::atom::{Intern, Interner};
 use bun_sema::hir::{DiagnosticClass, ExprId, File, FileBuilder};
 use bun_sema::resolve::{Dialect, ScriptKind};
@@ -59,6 +60,24 @@ pub fn parse_for_compile_in<'s>(
     SCRATCH.with_borrow_mut(|all| {
         let scratch = all[0].get_or_insert_default();
         parse_into_arena(scratch, how, memory, text, atoms)
+    })
+}
+
+/// With the counters of `bun test --coverage` in the tree. `places` stays as it is.
+pub fn parse_counted_for_compile<'s>(
+    arena: &'s Arena,
+    options: &CompileParseOptions<'_>,
+    text: &[u8],
+    atoms: &Interner<'s>,
+    places: &mut Option<PlacesInFile>,
+) -> File<'s> {
+    let (how, memory) = (settings_for_compile(options), (arena, atoms.session()));
+    SCRATCH.with_borrow_mut(|all| {
+        let scratch = all[0].get_or_insert_default();
+        scratch.coverage = places.take();
+        let file = parse_into_arena(scratch, how, memory, text, atoms);
+        *places = scratch.coverage.take();
+        file
     })
 }
 

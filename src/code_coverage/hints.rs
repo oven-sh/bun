@@ -1,10 +1,10 @@
+use bun_ast::Loader;
 use bun_core::strings;
 use bun_sema::check::spans::token_end;
 use bun_sema::hir::FileBuilder;
 
-use crate::inline_map::InlineMap;
-use crate::locs::token_after;
 use crate::positions::Positions;
+use crate::walk::token_after;
 use crate::with_tree;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -24,7 +24,7 @@ pub(crate) struct Hints {
     ranges: Vec<(u32, u32)>,
 }
 
-pub(crate) fn is_in_word(byte: u8) -> bool {
+fn is_in_word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
@@ -43,8 +43,9 @@ fn start_of_next_node(text: &[u8], token: u32) -> u32 {
     }
 }
 
-/// What looks like one, in any language.
-fn find_comments(text: &[u8], positions: &Positions<'_>) -> impl Iterator<Item = [u32; 4]> {
+/// In a language that only a plugin knows. The tools that the comments name search the text too.
+fn find_comments(positions: &Positions<'_>) -> impl Iterator<Item = [u32; 4]> {
+    let text = positions.text;
     let mut blocks: [(&[u8], &[u8], u32); 3] =
         [(b"/*", b"*/", 0), (b"<!--", b"-->", 0), (b"###", b"###", 0)];
     let mut start = 0;
@@ -70,31 +71,24 @@ fn find_comments(text: &[u8], positions: &Positions<'_>) -> impl Iterator<Item =
 }
 
 impl Hints {
-    pub(crate) fn of(hir: &FileBuilder, text: &[u8], positions: &Positions<'_>) -> Hints {
+    pub(crate) fn of(hir: &FileBuilder, positions: &Positions<'_>) -> Hints {
         let mut comments =
             (hir.comments.iter()).map(|it| [it.pos, it.pos + 2, it.end, it.next_token_start]);
-        Hints::find(&mut comments, text, positions)
+        Hints::find(&mut comments, positions)
     }
 
-    /// A tool moves and drops comments, and breaks lines in other places.
-    pub(crate) fn take_lines_from(&mut self, map: &InlineMap, positions: &Positions<'_>) {
-        let file = &*map.file;
-        self.ranges = Hints::find(&mut find_comments(file, positions), file, positions).ranges;
-        if self.ignores_lines() && map.loader.is_javascript_like() {
-            with_tree(map.loader, file, |hir, _| {
-                if hir.syntax_errors().next().is_none() {
-                    self.ranges = Hints::of(hir, file, positions).ranges;
-                }
-            });
+    /// A plugin drops comments, and breaks lines in other places.
+    pub(crate) fn take_lines_from(&mut self, loader: Loader, file: &Positions<'_>) {
+        let mut found = Hints::find(&mut find_comments(file), file);
+        if (found.ignores_lines() || found.ignores_file) && loader.is_javascript_like() {
+            with_tree(loader, file.text, |hir, _| found = Hints::of(hir, file));
         }
+        self.ranges = found.ranges;
+        self.ignores_file |= found.ignores_file;
     }
 
-    fn find(
-        comments: &mut dyn Iterator<Item = [u32; 4]>,
-        text: &[u8],
-        positions: &Positions<'_>,
-    ) -> Hints {
-        let mut hints = Hints::default();
+    fn find(comments: &mut dyn Iterator<Item = [u32; 4]>, positions: &Positions<'_>) -> Hints {
+        let (mut hints, text) = (Hints::default(), positions.text);
         let (mut first_of_ignored_lines, mut last_for_node) = (None, 0);
         for [start, inside, end, next_token] in comments {
             let inside = text.get(inside as usize..end as usize);

@@ -176,6 +176,7 @@ pub(crate) struct Checkpoint {
     context: u32,
     lists: u32,
     class_depth: u32,
+    counted_token: u32,
     has_top_level_await: bool,
     names_await_at_top_level: bool,
     has_await_identifier: bool,
@@ -203,6 +204,9 @@ pub(crate) struct Parser<'a, const GENERAL: bool> {
     pub(crate) f: FileBuilder,
     pub(crate) s: Stacks,
     pub(crate) jsdoc: jsdoc::State,
+    pub(crate) coverage: Option<&'a bun_ast::coverage::PlacesInFile>,
+    /// The start of the last token whose counter is taken.
+    pub(crate) counted_token: u32,
     /// The private names the enclosing classes have declared so far.
     pub(crate) declared_private_names: Vec<Atom>,
     pub(crate) declared: Declared,
@@ -444,6 +448,7 @@ pub(crate) fn run<'a>(
     } = match is_general {
         true => {
             let mut parser = Parser::<true>::new(lx, file, stacks, declared, options, jsdoc);
+            parser.coverage = scratch.coverage.as_ref();
             parser.first_parse = scratch.first_parse.clone();
             parser
                 .not_arrows
@@ -452,6 +457,7 @@ pub(crate) fn run<'a>(
         }
         false => {
             let mut parser = Parser::<false>::new(lx, file, stacks, declared, options, jsdoc);
+            parser.coverage = scratch.coverage.as_ref();
             parser.ahead = std::mem::take(&mut scratch.ahead);
             parser.parse_source()
         }
@@ -758,6 +764,8 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             s: stacks,
             context,
             class_depth: 0,
+            coverage: None,
+            counted_token: u32::MAX,
             options,
             recovers: options.recovers,
             reads_jsdoc: jsdoc.wanted != 0,
@@ -949,6 +957,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             if parsed_ahead.len() == 0 && self.may_be_parsed_ahead() {
                 parsed_ahead = self.take_parsed_ahead().into_iter();
             }
+            let count = self.take_count().map(|it| self.count_statement(it).0);
             let statement = match parsed_ahead.next() {
                 Some(statement) => statement,
                 None if self.recovers() => self.top_level_statement(),
@@ -968,6 +977,8 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
                 self.statement_jsdoc(statement);
                 self.list_reparsed(reparsed);
             }
+            // What moves a statement of the file finds its counter right before it.
+            self.s.ids.extend(count);
             self.push_statement(statement);
         }
         if !self.first_parse.is_off() {
@@ -1361,6 +1372,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             context: self.context,
             lists: self.lists,
             class_depth: self.class_depth,
+            counted_token: self.counted_token,
             has_top_level_await: self.has_top_level_await,
             names_await_at_top_level: self.names_await_at_top_level,
             has_await_identifier: self.has_await_identifier,
@@ -1377,6 +1389,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         self.context = to.context;
         self.lists = to.lists;
         self.class_depth = to.class_depth;
+        self.counted_token = to.counted_token;
         self.has_top_level_await = to.has_top_level_await;
         self.names_await_at_top_level = to.names_await_at_top_level;
         if !self.options.dialect.oxc {

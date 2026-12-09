@@ -29,21 +29,14 @@ test/cli/test/bun-test.test.ts: --react-compiler > true
 test/cli/test/bun-test.test.ts: a test file that can never finish loading > --watch reports it and keeps watching
 test/cli/test/bun-test.test.ts: a test file that can never finish loading > the next file re-evaluates the modules it left unfinished
 test/cli/test/coverage.test.ts: a file with ? in its name is not left out of coverage: it cannot be loaded
-# A compiled run does not read the source map of a bundle, as docs/compiler/debugging.mdx says.
-test/cli/test/coverage.test.ts: both braces of an object are listed and no brace of a block is: // @bun with a source map
-test/cli/test/coverage.test.ts: coverageInclude > a file that is bundled with its test
-test/cli/test/coverage.test.ts: what is counted > from a bundle with --sourcemap --minify-syntax
-test/cli/test/coverage.test.ts: what is counted > from a bundle with --sourcemap=external
-test/cli/test/coverage.test.ts: what is counted > from a bundle with --sourcemap=inline
-test/cli/test/coverage.test.ts: what is counted > from a bundle with --sourcemap=linked
 # A preload that starts with file:// stops the build of a compiled run with TS100160.
 test/cli/test/coverage.test.ts: a preload is listed if test files are: "[test]\ncoverageSkipTestFiles = true\n" ["--preload=file://./setup.ts"]
 # --aot refuses --inspect, as docs/compiler/debugging.mdx says.
 test/cli/test/coverage.test.ts: a define is applied to brackets as in a file that is not covered: --coverage --inspect=127.0.0.1:0
+test/cli/test/coverage.test.ts: what is counted > up to the end of a file, if text is added to what is printed: mjs
 # A file with a syntax error is not compiled.
 test/cli/test/coverage.test.ts: what is counted > a file that runs though TypeScript reports a syntax error
 # These cannot pass: they look into the transpiler cache, and a compiled file is not transpiled.
-test/cli/test/coverage.test.ts: the braces of an object are listed when the file comes from the transpiler cache
 test/cli/test/coverage.test.ts: what is counted > from the transpiler cache, by import
 test/cli/test/coverage.test.ts: what is counted > from the transpiler cache, by require()
 # The next one cannot pass: the compile cache is disabled in standalone executables.

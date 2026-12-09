@@ -102,7 +102,7 @@ impl<'a> ReactCompiler<'a> {
                 path: provider_path,
             },
         };
-        let compiled_tree = self.compile_components(arena, atoms, request, module, source.loader);
+        let compiled_tree = self.compile_components(arena, atoms, request, module, source);
         let Some(compiled_tree) = compiled_tree else {
             return TreeChange::Unchanged;
         };
@@ -129,7 +129,7 @@ impl<'a> ReactCompiler<'a> {
         atoms: &Interner<'s>,
         request: &EarlyTransformRequest<'_, 's>,
         module: ModuleName<'_>,
-        loader: Loader,
+        source: &ParsedSource,
     ) -> Option<hir::File<'s>> {
         let tree: &hir::File<'s> = request.hir;
         if tree.fns.is_empty() {
@@ -150,10 +150,11 @@ impl<'a> ReactCompiler<'a> {
         let file = ComponentFile {
             module,
             contents: &tree.text,
-            loader,
+            loader: source.loader,
             mode: self.mode,
             settings: request.settings,
             is_entry_point: request.import_meta_main != Some(false),
+            coverage: (source.counted.is_some()).then_some(bun_code_coverage::find_places),
         };
         let is_parsed = self.provider.compile_components(&file, &mut output);
         match output.failure {

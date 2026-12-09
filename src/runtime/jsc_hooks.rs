@@ -2059,7 +2059,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     module_type: module_type_only_for_wrappables,
                     inject_jest_globals: options.rewrite_jest_for_tests,
                     is_test_entry_point: (is_main || is_preload) && options.rewrite_jest_for_tests,
-                    is_covered: coverage.is_some(),
+                    coverage: coverage.map(|it| it.find_places()),
                     keep_json_and_toml_as_one_statement: true,
                     allow_bytecode_cache: true,
                     set_breakpoint_on_first_line,
@@ -2288,7 +2288,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         source_code: bun_core::String::clone_latin1(&source.contents),
                         source_url: input_specifier.create_if_different(path.text),
                         already_bundled: true,
-                        coverage: loading.and_then(|it| it.count_bundle(&source.contents)),
+                        coverage: coverage.map(|it| it.count_as_written(&source.contents)),
                         bytecode_cache,
                         is_commonjs_module,
                         ..Default::default()
@@ -2304,7 +2304,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                             source_url: input_specifier.create_if_different(path.text),
                             is_commonjs_module: true,
                             tag: ResolvedSourceTag::Javascript,
-                            coverage: coverage.map(|it| it.count_as_written(b"")),
+                            coverage: coverage.map(|it| it.count_as_written(&source.contents)),
                             ..Default::default()
                         });
                     }
@@ -2445,7 +2445,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         bun_js_printer::Format::EsmAscii,
                         &mapper,
                         module_info.as_deref_mut(),
-                        coverage.as_mut().map(|it| &mut it.printing),
+                        coverage.as_mut().map(|it| &mut it.placed),
                     );
                     drop(data_url_body);
                     // The printer never took ownership of `module_info`;

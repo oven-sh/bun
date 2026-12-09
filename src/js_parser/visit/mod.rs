@@ -285,7 +285,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
 
             self.visit_binding(decl.binding, None);
 
-            if let Some(mut val) = decl.value {
+            if let Some(counted) = decl.value {
+                let mut val = counted.without_counters();
                 let was_anonymous_named_expr = val.is_anonymous_named();
 
                 let prev_require_to_convert_count = self.imports_to_convert_from_require.len();
@@ -590,6 +591,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                         },
                     },
                 );
+                if self.coverage.is_some() {
+                    decl.value = decl.value.map(|it| counted.with_counted_value(it));
+                }
             } else if can_replace_exports {
                 if let BData::BIdentifier(id) = decl.binding.data {
                     let id_ref = id.r#ref;
@@ -824,7 +828,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                         let was_anonymous_named_expr = default_value.is_anonymous_named();
                         let prev_decorator_class_name2 = self.decorator_class_name;
                         if was_anonymous_named_expr {
-                            if let ExprData::EClass(e_class) = &default_value.data {
+                            if let ExprData::EClass(e_class) =
+                                &default_value.without_counters().data
+                            {
                                 if e_class.should_lower_standard_decorators {
                                     if let BData::BIdentifier(id) = item.binding.data {
                                         let id = id.get();
@@ -862,7 +868,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                         let was_anonymous_named_expr = default_value.is_anonymous_named();
                         let prev_decorator_class_name3 = self.decorator_class_name;
                         if was_anonymous_named_expr {
-                            if let ExprData::EClass(e_class) = &default_value.data {
+                            if let ExprData::EClass(e_class) =
+                                &default_value.without_counters().data
+                            {
                                 if e_class.should_lower_standard_decorators {
                                     if let BData::BIdentifier(id) = property.value.data {
                                         let id = id.get();
@@ -926,6 +934,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
     }
 
     pub(crate) fn visit_single_stmt(&mut self, stmt: Stmt, kind: StmtsKind) -> Stmt {
+        if let Some(counted) = stmt.as_counted() {
+            if let [_, body] = counted.stmts.slice_mut() {
+                *body = self.visit_single_stmt(*body, kind);
+            }
+            return stmt;
+        }
+
         if matches!(stmt.data, StmtData::SBlock(_)) {
             return self.visit_single_stmt_block(stmt, kind);
         }
@@ -1181,7 +1196,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                     if let Some(name) = name_to_keep {
                         let was_anon = val.is_anonymous_named();
                         let prev_dcn2 = self.decorator_class_name;
-                        if let ExprData::EClass(e_class) = &val.data {
+                        if let ExprData::EClass(e_class) = &val.without_counters().data {
                             if e_class.class_name.is_none()
                                 && e_class.should_lower_standard_decorators
                             {
@@ -2206,6 +2221,7 @@ pub(crate) fn leading_directive_count(stmts: &[Stmt]) -> usize {
         match stmt.data {
             bun_ast::stmt::Data::SDirective(_) => count = i + 1,
             bun_ast::stmt::Data::SComment(_) => {}
+            _ if stmt.as_count().is_some() => {}
             _ => break,
         }
     }

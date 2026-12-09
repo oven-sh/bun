@@ -662,7 +662,7 @@ pub struct ParseOptions<'a, 'b> {
     pub inject_jest_globals: bool,
     pub is_test_entry_point: bool,
     /// `bun test --coverage` reports the file.
-    pub is_covered: bool,
+    pub coverage: Option<bun_ast::coverage::FindPlaces>,
     pub set_breakpoint_on_first_line: bool,
     pub emit_decorator_metadata: bool,
     pub experimental_decorators: bool,
@@ -1175,8 +1175,6 @@ impl<'a> Transpiler<'a> {
                 // @bun annotation
                 opts.features.dont_bundle_twice = this_parse.dont_bundle_twice;
 
-                opts.features.code_coverage = this_parse.is_covered;
-
                 opts.features.commonjs_at_runtime = this_parse.allow_commonjs;
                 opts.features.lists_loads =
                     self.options.defers_requires && this_parse.allow_commonjs;
@@ -1204,11 +1202,12 @@ impl<'a> Transpiler<'a> {
                 opts.features.vitest_globals =
                     self.options.vitest_globals || self.options.test_file_imports_vitest;
                 opts.features.own_test_globals = self.options.own_test_globals;
-                opts.features.minify_syntax = self.options.minify_syntax && !this_parse.is_covered;
-                opts.features.would_minify_syntax = self.options.minify_syntax;
+                opts.features.minify_syntax = self.options.minify_syntax;
                 opts.features.minify_identifiers = self.options.minify_identifiers;
-                opts.features.dead_code_elimination =
-                    self.options.dead_code_elimination && !this_parse.is_covered;
+                opts.features.dead_code_elimination = self.options.dead_code_elimination;
+                if let Some(find_places) = this_parse.coverage {
+                    opts.features.count_coverage(find_places, loader);
+                }
                 opts.features.remove_cjs_module_wrapper = this_parse.remove_cjs_module_wrapper;
                 // `Features.bundler_feature_flags` is currently owned
                 // (`Option<Box<StringSet>>`), so clone by value.
@@ -1849,7 +1848,7 @@ impl<'a> Transpiler<'a> {
         format: js_printer::Format,
         source_map_context: Option<js_printer::SourceMapHandler<'_>>,
         module_info: Option<&mut analyze_transpiled_module::ModuleInfo>,
-        coverage: Option<&mut bun_ast::coverage::Printing>,
+        coverage: Option<&mut bun_ast::coverage::PlacedInText>,
     ) -> crate::Result<usize> {
         // Routed through the T0 ftrace subset like the
         // other bundler spans (`Bundler.computeChunks` etc.) —
@@ -2021,7 +2020,7 @@ impl<'a> Transpiler<'a> {
         source_map_context: Option<js_printer::SourceMapHandler<'_>>,
         exports_kind: bun_ast::ExportsKind,
         module_info: Option<&mut analyze_transpiled_module::ModuleInfo>,
-        coverage: Option<&mut bun_ast::coverage::Printing>,
+        coverage: Option<&mut bun_ast::coverage::PlacedInText>,
     ) -> crate::Result<usize> {
         let opts = js_printer::Options {
             bundling: false,
@@ -2107,7 +2106,7 @@ impl<'a> Transpiler<'a> {
         format: js_printer::Format,
         handler: js_printer::SourceMapHandler<'_>,
         module_info: Option<&mut analyze_transpiled_module::ModuleInfo>,
-        coverage: Option<&mut bun_ast::coverage::Printing>,
+        coverage: Option<&mut bun_ast::coverage::PlacedInText>,
     ) -> crate::Result<usize> {
         // env_var feature_flag getters return `Option<bool>`
         // (Some(default) when unset).
@@ -2439,7 +2438,7 @@ impl<'a> Transpiler<'a> {
                     replace_exports: Default::default(),
                     inject_jest_globals: false,
                     is_test_entry_point: false,
-                    is_covered: false,
+                    coverage: None,
                     set_breakpoint_on_first_line: false,
                     remove_cjs_module_wrapper: false,
                     dont_bundle_twice: false,

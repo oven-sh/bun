@@ -1,10 +1,10 @@
 use bun_ast::Loader;
-use bun_code_coverage::find_anchors;
+use bun_code_coverage::find_places;
 
 use crate::compile::testing::lower_covered_files;
 use crate::ir::Opcode;
 
-/// For each counter of `covered.ts` or `covered.cjs`: what it is tied to, and how many instructions add to it.
+/// For each counter of `covered.ts` or `covered.cjs`: the word at its place, and how many instructions add to it.
 fn count_instructions(files: &[(&str, &str)]) -> Vec<(String, usize)> {
     let &(name, text) = (files.iter())
         .find(|it| it.0.starts_with("covered."))
@@ -13,13 +13,11 @@ fn count_instructions(files: &[(&str, &str)]) -> Vec<(String, usize)> {
         "covered.ts" => Loader::Ts,
         _ => Loader::Js,
     };
-    let anchors = find_anchors(loader, text.as_bytes()).expect("the file can be parsed");
-    let mut counters = vec![(String::new(), 0); anchors.counters as usize];
-    for it in anchors.all.iter().rev() {
-        let word = text[it.loc as usize..].split_whitespace().next();
-        let word = word.unwrap_or_default();
-        counters[it.counter as usize].0 = format!("{:?} {:?} {word}", it.role, it.event);
-    }
+    let places = find_places(loader, text.as_bytes()).expect("the file can be parsed");
+    let words = (places.as_written().places.into_iter())
+        .map(|it| text[it.offset as usize..].split_whitespace().next())
+        .chain([Some("the file")]);
+    let mut counters: Vec<_> = (words.map(|it| (it.unwrap_or_default().to_owned(), 0))).collect();
     let name = name.to_owned();
     for (_, file) in lower_covered_files(files, move |path| path.ends_with(name.as_bytes())) {
         let functions = file.fragment.functions.iter();
@@ -50,7 +48,7 @@ fn a_file_that_is_not_covered_counts_nothing() {
         ("main.ts", "import './covered'; if (Date.now()) Date.now();"),
         ("covered.ts", ""),
     ];
-    let expected = [("File Reached ".to_owned(), 1)];
+    let expected = [("the file".to_owned(), 1)];
     assert_eq!(count_instructions(&files), expected);
 }
 
@@ -152,25 +150,8 @@ while (!ON) Date.UTC(1);
 ";
     assert_eq!(
         never_counted(&[("covered.ts", source)]),
-        [
-            "Expression Reached 2,",
-            "Expression Reached a,",
-            "Expression Reached a];",
-            "Guarded Reached while",
-            "Guarded Skipped if",
-        ]
+        ["2,", "Date.UTC(1);", "Date.parse('');", "a,", "a];"]
     );
-}
-
-#[test]
-fn a_chain_goes_on_behind_what_the_build_knows() {
-    let source = "import * as other from './other';
-export const all = () => [other?.a , other?.b (), Math?.PI , require?.('./other') ];
-other?.c ;
-";
-    let other = "export const a = 1, b = () => 2, c = 3;";
-    let files = [("covered.ts", source), ("other.ts", other)];
-    assert_eq!(never_counted(&files), [""; 0]);
 }
 
 #[test]

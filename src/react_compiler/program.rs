@@ -1157,7 +1157,7 @@ fn build_outlined_decl(outlined: CodegenFunction) -> Stmt {
                 name: outlined.id,
                 args: leak_args(outlined.params),
                 body: G::FnBody {
-                    loc: outlined.id.map_or(Loc::EMPTY, |it| it.loc),
+                    loc: Loc::EMPTY,
                     stmts: leak_stmts(outlined.body),
                 },
                 flags: fn_flags,

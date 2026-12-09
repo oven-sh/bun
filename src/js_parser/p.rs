@@ -164,6 +164,7 @@ pub(crate) struct ParserSnapshot<'a> {
     should_fold_typescript_constant_expressions: bool,
     fn_or_arrow_data_parse: FnOrArrowDataParse,
     latest_arrow_arg_loc: bun_ast::Loc,
+    counted_token: usize,
     forbid_suffix_after_as_loc: bun_ast::Loc,
     after_arrow_body_loc: bun_ast::Loc,
     esm_import_keyword: bun_ast::Range,
@@ -254,6 +255,9 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
     // allocated_names: ListManaged(string) = ListManaged(string).init(bun.default_allocator),
     // allocated_names_pool: ?*AllocatedNamesPool.Node = null,
     pub(crate) latest_arrow_arg_loc: bun_ast::Loc,
+    pub(crate) coverage: Option<js_ast::coverage::PlacesInFile>,
+    /// The start of the last token whose counter is taken.
+    pub(crate) counted_token: usize,
     pub(crate) forbid_suffix_after_as_loc: bun_ast::Loc,
     /// The parse pass builds the tree of scopes, and the visit pass opens them again.
     pub(crate) current_scope: &'a mut js_ast::Scope<'a>,
@@ -934,8 +938,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         arg: Expr,
         leaf: &mut impl FnMut(&mut Self, Expr) -> Expr,
     ) -> Option<Expr> {
-        let js_ast::ExprData::EIf(first) = arg.data else {
-            return Some(leaf(self, arg));
+        let js_ast::ExprData::EIf(first) = arg.without_counters().data else {
+            return Some(arg.with_counted_value(leaf(self, arg.without_counters())));
         };
         if !self.stack_check.is_safe_to_recurse() || self.reported_stack_overflow.get() {
             self.report_stack_overflow(arg.loc);
@@ -944,16 +948,15 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         let root = Expr::init(E::If { ..*first }, arg.loc);
         let mut link = root.data.e_if().expect("infallible: variant checked");
         loop {
-            let yes = self.transpose_each_branch(link.yes, leaf)?;
-            link.yes = self.in_place_of(link.yes.loc, yes);
+            link.yes = self.transpose_each_branch(link.yes, leaf)?;
             let no = link.no;
-            let js_ast::ExprData::EIf(next) = no.data else {
-                let transposed = leaf(self, no);
-                link.no = self.in_place_of(no.loc, transposed);
-                return Some(root);
+            let js_ast::ExprData::EIf(next) = no.without_counters().data else {
+                link.no = no.with_counted_value(leaf(self, no.without_counters()));
+                return Some(arg.with_counted_value(root));
             };
-            link.no = Expr::init(E::If { ..*next }, no.loc);
-            link = link.no.data.e_if().expect("infallible: variant checked");
+            let next = Expr::init(E::If { ..*next }, no.loc);
+            link.no = no.with_counted_value(next);
+            link = next.data.e_if().expect("infallible: variant checked");
         }
     }
 
@@ -2111,7 +2114,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             if let Some(replacement) = self.const_values.get(&ref_) {
                 let replacement = *replacement;
                 self.ignore_usage(ref_);
-                return self.in_place_of(loc, replacement);
+                return replacement;
             }
         }
 
@@ -5245,6 +5248,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
 
         self.visit_stmts_and_prepend_temp_refs(&mut part_stmts, &mut opts)?;
 
+        // The end of what is printed is no place for a counter: it moves if a source map or a wrapper is added.
+        if let ([_, removed], [left]) = (&*stmts, &*part_stmts)
+            && left.as_count().is_some()
+        {
+            part_stmts.push(self.s(S::Block::default(), removed.loc));
+        }
+
         // Insert any relocated variable statements now
         if !self.relocated_top_level_vars.is_empty() {
             let mut already_declared = RefMap::default();
@@ -6766,18 +6776,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
     // These are leaf utilities (no parse_*/visit_* deps) that block
     // handle_identifier / jsx_import / record_usage_of_runtime_require.
 
-    /// Coverage knows an expression by its `loc`.
-    pub(crate) fn in_place_of(&mut self, loc: bun_ast::Loc, value: Expr) -> Expr {
-        match value.data {
-            _ if !self.options.features.code_coverage => value,
-            js_ast::ExprData::EInlinedEnum(inlined) => {
-                let data = inlined.value.data;
-                self.wrap_inlined_enum(Expr { loc, data }, inlined.comment.slice())
-            }
-            data => Expr { loc, data },
-        }
-    }
-
     #[cold]
     #[inline(never)]
     pub(crate) fn wrap_inlined_enum(&mut self, value: Expr, comment: &'a [u8]) -> Expr {
@@ -7936,6 +7934,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 .should_fold_typescript_constant_expressions,
             fn_or_arrow_data_parse: self.fn_or_arrow_data_parse.clone(),
             latest_arrow_arg_loc: self.latest_arrow_arg_loc,
+            counted_token: self.counted_token,
             forbid_suffix_after_as_loc: self.forbid_suffix_after_as_loc,
             after_arrow_body_loc: self.after_arrow_body_loc,
             esm_import_keyword: self.esm_import_keyword,
@@ -7968,6 +7967,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             snapshot.should_fold_typescript_constant_expressions;
         self.fn_or_arrow_data_parse = snapshot.fn_or_arrow_data_parse;
         self.latest_arrow_arg_loc = snapshot.latest_arrow_arg_loc;
+        self.counted_token = snapshot.counted_token;
         self.forbid_suffix_after_as_loc = snapshot.forbid_suffix_after_as_loc;
         self.after_arrow_body_loc = snapshot.after_arrow_body_loc;
         self.esm_import_keyword = snapshot.esm_import_keyword;
@@ -9010,6 +9010,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             uses_module_ref,
             uses_exports_ref,
             uses_require_ref,
+            coverage_counters: self.coverage.as_ref().map(|it| it.counters),
             commonjs_module_exports_assigned_deoptimized: self
                 .commonjs_module_exports_assigned_deoptimized,
             top_level_await_keyword: self.top_level_await_keyword,
@@ -9304,6 +9305,8 @@ impl<'a, 'log, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, 'log, TYPESC
             fn_only_data_visit: FnOnlyDataVisit::default(),
             allocated_names: BumpVec::new_in(arena),
             latest_arrow_arg_loc: bun_ast::Loc::EMPTY,
+            coverage: None,
+            counted_token: usize::MAX,
             forbid_suffix_after_as_loc: bun_ast::Loc::EMPTY,
             symbols: BumpVec::with_capacity_in(estimated_symbol_count, arena),
             ts_use_counts: BumpVec::new_in(arena),

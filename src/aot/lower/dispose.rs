@@ -79,7 +79,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let mut scope = self.begin_resource_scope(is_async);
         for (index, statement) in (0..).zip(hir.ids(statements)) {
             if decisions.is_dead_stmt(statement) {
-                self.count_statement(statement);
                 continue;
             }
             if self.lower_store_at_birth(statement) {
@@ -89,7 +88,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 self.lower_statement_in_list(statement, statements_behind(statements, index));
                 continue;
             };
-            self.count_statement(statement);
             for declaration in declarations.iter() {
                 self.lower_resource_declaration(&mut scope, declaration);
             }

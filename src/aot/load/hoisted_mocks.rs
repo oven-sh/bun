@@ -118,7 +118,7 @@ impl<'a, 'r, 's> Planner<'a, 'r, 's> {
     }
 
     fn without_type_syntax(&self, expression: ExprId) -> ExprId {
-        self.hir.skip_type_assertions(expression)
+        (self.hir).skip_type_assertions(self.hir.without_counters(expression))
     }
 
     fn find_mock_call(&self, expression: ExprId) -> Option<(MockApi, Atom)> {
@@ -425,6 +425,11 @@ pub(crate) fn plan<'s>(
             (statement, place)
         })
         .collect();
+    for next in 1..places.len() {
+        if hir.is_count_statement(places[next - 1].0) {
+            places[next - 1].1 = places[next].1;
+        }
+    }
     let import_of = |statement: StmtId| match hir[statement].kind {
         StmtKind::Import(import) => Some(import),
         _ => None,

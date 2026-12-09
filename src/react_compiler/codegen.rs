@@ -619,7 +619,13 @@ fn codegen_block_no_reset(
                     if !label.implicit {
                         let inner = if let StmtData::SBlock(bs) = stmt.data {
                             let body = bs.stmts.slice();
-                            if body.len() == 1 { body[0] } else { stmt }
+                            match after_counters(body) {
+                                [it] => {
+                                    statements.extend(&body[..body.len() - 1]);
+                                    *it
+                                }
+                                _ => stmt,
+                            }
                         } else {
                             stmt
                         };
@@ -994,13 +1000,14 @@ fn codegen_terminal(
             let stmt_loc = convert_loc(*loc);
             let consequent_block = codegen_block(cx, consequent)?;
             let alternate_stmt = if let Some(alt) = alternate {
-                let mut block = codegen_block(cx, alt)?;
-                if block.is_empty() {
-                    None
-                } else if block.len() == 1 && matches!(block[0].data, StmtData::SIf(_)) {
-                    Some(block.pop().unwrap())
-                } else {
-                    Some(body_stmt(block, stmt_loc))
+                let block = codegen_block(cx, alt)?;
+                match after_counters(&block) {
+                    _ if block.is_empty() => None,
+                    [] => Some(without_braces(block, stmt_loc)),
+                    [it] if matches!(it.data, StmtData::SIf(_)) => {
+                        Some(without_braces(block, stmt_loc))
+                    }
+                    _ => Some(body_stmt(block, stmt_loc)),
                 }
             } else {
                 None
@@ -1033,7 +1040,7 @@ fn codegen_terminal(
                     .map(|b| codegen_block(cx, b))
                     .transpose()?;
                 let consequent = match block {
-                    Some(b) if b.is_empty() => StmtNodeList::EMPTY,
+                    Some(b) if after_counters(&b).is_empty() => leak_stmts(b),
                     Some(b) => leak_stmts(vec![block_stmt(b, stmt_loc)]),
                     None => StmtNodeList::EMPTY,
                 };
@@ -1354,10 +1361,15 @@ fn codegen_for_init(cx: &mut Context, init: &ReactiveValue) -> Result<Option<Stm
         let body = codegen_block(cx, &block_items)?;
         let mut declarators: G::DeclList = AstAlloc::vec();
         let mut kind = S::Kind::KConst;
+        let mut counters = Vec::new();
         for instr in body {
             // `for (;;)`: what is left of the `undefined` that lowering puts in place of an initializer. Upstream refuses it.
             match instr.data {
                 StmtData::SEmpty(_) => continue,
+                _ if instr.as_count().is_some() => {
+                    counters.push(instr);
+                    continue;
+                }
                 StmtData::SExpr(it) if matches!(it.value.data, ExprData::EUndefined(_)) => continue,
                 _ => {}
             }
@@ -1368,7 +1380,8 @@ fn codegen_for_init(cx: &mut Context, init: &ReactiveValue) -> Result<Option<Stm
                             if let Some(top) = declarators.last_mut() {
                                 if let b::B::BIdentifier(top_ident) = top.binding.data {
                                     if top_ident.r#ref == left_ident.ref_ && top.value.is_none() {
-                                        top.value = Some(assign.right);
+                                        let counters = core::mem::take(&mut counters);
+                                        top.value = Some(with_counters(&counters, assign.right));
                                         continue;
                                     }
                                 }
@@ -1394,12 +1407,16 @@ fn codegen_for_init(cx: &mut Context, init: &ReactiveValue) -> Result<Option<Stm
                 for d in var_decl.decls.iter() {
                     declarators.push(G::Decl {
                         binding: d.binding,
-                        value: d.value,
+                        value: (d.value)
+                            .map(|it| with_counters(&core::mem::take(&mut counters), it)),
                     });
                 }
             } else {
                 return Err(for_init_decl_err(<&str>::from(instr.data.tag())));
             }
+        }
+        if !counters.is_empty() {
+            return Err(for_init_decl_err("counter"));
         }
         if declarators.is_empty() {
             return Ok(None);
@@ -1438,6 +1455,10 @@ fn codegen_instruction_nullable(
             InstructionValue::StartMemoize { .. } | InstructionValue::FinishMemoize { .. } => {
                 return Ok(None);
             }
+            InstructionValue::Debugger {
+                counter: Some(counter),
+                ..
+            } => return Ok(Some(expr_stmt(Expr::count(*counter), Loc::EMPTY))),
             InstructionValue::Debugger { .. } => {
                 return Ok(Some(Stmt {
                     loc: convert_loc(instr.loc),
@@ -1814,28 +1835,12 @@ fn codegen_instruction_value(
                 Ok(final_expr)
             } else {
                 expressions.push(final_expr);
-                let mut it = expressions.into_iter();
-                let first = it.next().unwrap();
-                Ok(it.fold(first, |acc, next| {
-                    Expr::init(
-                        E::Binary {
-                            op: OpCode::BinComma,
-                            left: acc,
-                            right: next,
-                        },
-                        Loc::EMPTY,
-                    )
-                }))
+                Ok(comma_seq(expressions, Loc::EMPTY))
             }
         }
         ReactiveValue::OptionalExpression {
-            value,
-            optional,
-            loc,
-            ..
+            value, optional, ..
         } => {
-            let end = loc.and_then(|it| it.end.index);
-            let end = end.map(|it| Loc { start: it as i32 });
             let opt_value = codegen_instruction_value_to_expression(cx, value)?;
             let chain = Some(if *optional {
                 OptionalChain::Start
@@ -1845,17 +1850,14 @@ fn codegen_instruction_value(
             match opt_value.data {
                 ExprData::ECall(mut c) => {
                     c.optional_chain = chain;
-                    c.close_paren_loc = end.unwrap_or(c.close_paren_loc);
                     Ok(opt_value)
                 }
                 ExprData::EDot(mut d) => {
                     d.optional_chain = chain;
-                    d.name_loc = end.unwrap_or(d.name_loc);
                     Ok(opt_value)
                 }
                 ExprData::EIndex(mut i) => {
                     i.optional_chain = chain;
-                    i.index.loc = end.unwrap_or(i.index.loc);
                     Ok(opt_value)
                 }
                 other => Err(invariant_err(
@@ -2385,9 +2387,17 @@ fn codegen_function_expression(
     let fn_result = codegen_reactive_function(&mut inner_cx, &reactive_fn_mut)?;
     let arena = cx.cg.arena;
 
+    let mut body = fn_result.body;
+    if let [last] = *after_counters(&body)
+        && let StmtData::SReturn(mut it) = last.data
+        && let Some(value) = &mut it.value
+    {
+        *value = with_counters(&body, *value);
+        body = vec![last];
+    }
     let body = G::FnBody {
         loc,
-        stmts: leak_stmts(fn_result.body),
+        stmts: leak_stmts(body),
     };
     let args = leak_args(fn_result.params);
 
@@ -3326,7 +3336,10 @@ fn string_expr(s: &str, loc: Loc) -> Expr {
 }
 
 #[inline]
-fn comma_seq(exprs: Vec<Expr>, loc: Loc) -> Expr {
+fn comma_seq(mut exprs: Vec<Expr>, loc: Loc) -> Expr {
+    exprs.reverse();
+    exprs.dedup_by(|it, next| (it.as_count().map(|_| *next = it.join_with_comma(*next))).is_some());
+    exprs.reverse();
     let mut it = exprs.into_iter();
     let first = it.next().expect("comma_seq: nonempty");
     it.fold(first, |acc, next| {
@@ -3371,11 +3384,31 @@ fn block_stmt(body: Vec<Stmt>, loc: Loc) -> Stmt {
 }
 
 /// Unwrap only `SExpr` to avoid dangling-else and lexical-declaration-as-body.
-fn body_stmt(mut body: Vec<Stmt>, loc: Loc) -> Stmt {
-    if body.len() == 1 && matches!(body[0].data, StmtData::SExpr(_)) {
-        return body.pop().unwrap();
+fn body_stmt(body: Vec<Stmt>, loc: Loc) -> Stmt {
+    match after_counters(&body) {
+        [it] if matches!(it.data, StmtData::SExpr(_)) => without_braces(body, loc),
+        _ => block_stmt(body, loc),
     }
-    block_stmt(body, loc)
+}
+
+fn after_counters(body: &[Stmt]) -> &[Stmt] {
+    &body[body.iter().map_while(Stmt::as_count).count()..]
+}
+
+fn without_braces(body: Vec<Stmt>, loc: Loc) -> Stmt {
+    if let [it] = *body {
+        return it;
+    }
+    let block = S::Block {
+        stmts: leak_stmts(body),
+        close_brace_loc: bun_ast::coverage::NO_BRACES,
+    };
+    Stmt::alloc(block, loc)
+}
+
+fn with_counters(counters: &[Stmt], value: Expr) -> Expr {
+    (counters.iter().rev().filter_map(Stmt::as_count))
+        .fold(value, |value, it| Expr::count(it).join_with_comma(value))
 }
 
 fn leak_stmts(body: Vec<Stmt>) -> StmtNodeList {

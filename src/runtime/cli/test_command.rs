@@ -24,7 +24,7 @@ use bun_options_types::context::{JunitSuites, ReactCompilerScope, TestEnvironmen
 use bun_paths as bun_path;
 use bun_paths::{Path, dirname_or_root, without_trailing_sep};
 use bun_ptr::{CellExt as _, Interned};
-use bun_removable_features::removable_definition;
+use bun_removable_features::{removable_body, removable_definition};
 use bun_resolver::fs::FileSystem;
 use bun_sys::{self, Fd, File};
 
@@ -2281,7 +2281,7 @@ extern "C" fn BunTest__countCompiledFile(
     vm: &VirtualMachine,
     description: &bun_core::String,
 ) -> Option<Box<CountedText>> {
-    removable_definition!(TestCommand, BunTest__countCompiledFile);
+    removable_definition!(CodeCoverage, BunTest__countCompiledFile);
     vm.coverage.get()?.count_compiled(description.latin1())
 }
 
@@ -2296,7 +2296,7 @@ extern "C" fn BunTest__countInternalModule(
     let loading = coverage.will_load(&name.to_utf8(), bun_ast::Loader::Js, Origin::Memory);
     (!text.is_utf16() && loading.is_covered).then(|| {
         // `@name` is a name there.
-        loading.count_as_written(&strings::replace_owned(text.latin1(), b"@", b"_"))
+        loading.count_function_as_written(&strings::replace_owned(text.latin1(), b"@", b"_"))
     })
 }
 
@@ -2531,10 +2531,12 @@ impl TestCommand {
             .set(true);
 
         if ctx.test_options.coverage.enabled {
-            vm.coverage.set(Some(reporter.coverage.get_or_init(|| {
-                let project = project_for_coverage(vm, &ctx.preloads);
-                bun_code_coverage::Collector::new(ctx.test_options.coverage.clone(), project)
-            })));
+            removable_body!(CodeCoverage, Abort, {
+                vm.coverage.set(Some(reporter.coverage.get_or_init(|| {
+                    let project = project_for_coverage(vm, &ctx.preloads);
+                    bun_code_coverage::Collector::new(ctx.test_options.coverage.clone(), project)
+                })));
+            });
         }
 
         // For tests, we default to UTC time zone

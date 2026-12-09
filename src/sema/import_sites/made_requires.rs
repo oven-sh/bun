@@ -1416,14 +1416,15 @@ fn return_value_of_function(hir: &File<'_>, call: Call, function: FnId) -> Optio
         return None;
     }
     match function.body {
-        FnBody::Expr(value) => Some(value),
-        FnBody::Block(statements) if statements.len() == 1 => {
-            match hir[hir.id_at(statements, 0)].kind {
-                StmtKind::Return(value) => value.some(),
+        FnBody::Expr(value) => Some(hir.without_counters(value)),
+        FnBody::Block(statements) => {
+            let mut statements = hir.statements_without_counters(statements);
+            match (hir[statements.next()?].kind, statements.next()) {
+                (StmtKind::Return(value), None) => value.some(),
                 _ => None,
             }
         }
-        FnBody::Block(_) | FnBody::None => None,
+        FnBody::None => None,
     }
 }
 

@@ -3,17 +3,11 @@ use std::io::Write;
 
 use bun_collections::StringHashMap;
 use bun_collections::smallvec::SmallVec;
-use bun_sort_by_number::{SortByNumber, number_of_pair};
+use bun_sort::SortByNumber;
 
 use crate::hints::Hints;
 use crate::inline_map::InlineMap;
 use crate::positions::Positions;
-
-/// The count of a counter that has no place in the code that ran, and of a line without code.
-pub(crate) const UNKNOWN: u64 = u64::MAX;
-
-/// In place of where the code starts, for a line that is ignored. lcov needs the line of a branch.
-const ONLY_FOR_LCOV: u32 = u32::MAX - 1;
 
 /// Reports are merged by the numbers that Istanbul gives, so what it lacks comes last.
 #[derive(Clone, Copy)]
@@ -28,15 +22,6 @@ impl KnownTo {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum Token {
-    Code,
-    /// It counts on a line without code.
-    Minor,
-    /// It also counts before code, unless a statement that did not run starts on the line.
-    Closing,
-}
-
 /// `[start, end)` in bytes of the text.
 #[derive(Clone, Copy)]
 pub(crate) struct Counted {
@@ -45,22 +30,10 @@ pub(crate) struct Counted {
     pub(crate) count: u64,
 }
 
-impl Counted {
-    fn range(&self) -> (u32, u32) {
-        (self.start, self.end)
-    }
-
-    fn add(&mut self, other: Counted) {
-        self.count = self.count.saturating_add(other.count).min(UNKNOWN - 1);
-    }
-}
-
 pub(crate) struct Function {
     pub(crate) order: u64,
     pub(crate) name: Vec<u8>,
     pub(crate) declaration: (u32, u32),
-    pub(crate) is_generated: bool,
-    /// The count is `UNKNOWN` if it is on a line that is ignored.
     pub(crate) body: Counted,
 }
 
@@ -70,20 +43,14 @@ pub(crate) struct Branch {
     pub(crate) order: u64,
     pub(crate) kind: &'static str,
     pub(crate) decision: (u32, u32),
-    /// After the parentheses that a logical expression starts with.
-    pub(crate) first_operand: u32,
     /// One that is not written is empty. A branch without arms still takes up a number.
     pub(crate) arms: Arms,
 }
 
 pub(crate) struct Report<'a> {
     pub(crate) positions: Positions<'a>,
-    /// Until it is finished, the offsets are in the code that has the map.
-    pub(crate) map: Option<&'a InlineMap>,
-    /// The count, and where the code starts.
-    lines: Vec<(u64, u32)>,
-    /// The line, the offset and the count of what is not `Token::Code`.
-    other_tokens: Vec<(u32, u32, u64)>,
+    /// The most of the statements that start on each.
+    lines: Vec<Option<u64>>,
     pub(crate) statements: Vec<(u64, Counted)>,
     pub(crate) functions: Vec<Function>,
     pub(crate) branches: Vec<Branch>,
@@ -141,12 +108,6 @@ impl Summary {
     }
 }
 
-fn raise(most: &mut u64, count: u64) {
-    if *most == UNKNOWN || *most < count {
-        *most = count;
-    }
-}
-
 /// lcov knows a function by its name.
 fn make_unique(name: &mut Vec<u8>, uses_of_names: &mut StringHashMap<u32>) {
     loop {
@@ -159,172 +120,64 @@ fn make_unique(name: &mut Vec<u8>, uses_of_names: &mut StringHashMap<u32>) {
     }
 }
 
-/// Istanbul knows an entry by its range. What a tool puts around code gets the range of the code, and so does a copy.
-fn move_to_file<T>(
-    all: &mut Vec<T>,
-    counted: fn(&mut T) -> &mut Counted,
-    mut range_in_file: impl FnMut(&mut T) -> Option<(u32, u32)>,
-    is_generated: fn(&T) -> bool,
-    are_alike: fn(&T, &T) -> bool,
-) {
-    let mut found: Vec<_> = (all.drain(..))
-        .filter_map(|mut it| Some((range_in_file(&mut it)?, *counted(&mut it), it)))
-        .collect();
-    found.sort_by_u32(|it| it.1.start);
-    found.sort_by_u64(|it| number_of_pair(it.0.0, it.0.1));
-    let is_in = |inner: &(_, Counted, T), outer: &(_, Counted, T)| {
-        inner.0 == outer.0 && inner.1.start < outer.1.end
-    };
-    found.dedup_by(|it, outer| outer.1.count == UNKNOWN && is_generated(&it.2) && is_in(it, outer));
-    found.retain(|it| it.1.count != UNKNOWN);
-    found.dedup_by(|it, outer| is_in(it, outer).then(|| outer.1 = it.1).is_some());
-    found.dedup_by(|copy, it| {
-        (copy.0 == it.0 && are_alike(&copy.2, &it.2))
-            .then(|| it.1.add(copy.1))
-            .is_some()
-    });
-    all.extend(found.into_iter().map(|((start, end), in_code, mut it)| {
-        *counted(&mut it) = Counted {
-            start,
-            end,
-            ..in_code
-        };
-        it
-    }));
-}
-
 impl<'a> Report<'a> {
-    pub(crate) fn new(positions: Positions<'a>, map: Option<&'a InlineMap>) -> Report<'a> {
-        let positions = map.map_or(positions, |it| Positions::new(&it.file));
+    pub(crate) fn new(positions: Positions<'a>) -> Report<'a> {
         Report {
-            lines: vec![(UNKNOWN, u32::MAX); positions.line_count()],
-            other_tokens: Vec::new(),
+            lines: vec![None; positions.line_count()],
             positions,
-            map,
             statements: Vec::new(),
             functions: Vec::new(),
             branches: Vec::new(),
         }
     }
 
-    /// A line ran as often as what ran most on it.
-    pub(crate) fn count_line_at(&mut self, offset: u32, count: u64, token: Token) {
-        let Some(offset) = (self.map).map_or(Some(offset), |it| Some(it.token(offset)?.0)) else {
-            return;
-        };
-        let line = self.positions.line_of(offset);
-        let (most, start) = &mut self.lines[line];
-        let offset = match token {
-            Token::Code => {
-                *start = offset.min(*start);
-                return raise(most, count);
-            }
-            // That of a generated call can be mapped to any parenthesis.
-            Token::Closing if self.map.is_none() => offset,
-            _ => u32::MAX - 1,
-        };
-        if offset < *start {
-            self.other_tokens.push((line as u32, offset, count));
-        }
-    }
-
-    fn move_to_file(&mut self, map: &InlineMap) {
-        let range = |it: (u32, u32)| map.range(it, it.1);
-        move_to_file(
-            &mut self.statements,
-            |it| &mut it.1,
-            |it| range(it.1.range()),
-            |_| false,
-            |_, _| true,
-        );
-        move_to_file(
-            &mut self.functions,
-            |it| &mut it.body,
-            |it| {
-                let whole = range((it.declaration.0, it.body.end))?;
-                it.declaration = range(it.declaration).unwrap_or(whole);
-                range(it.body.range()).or(Some(whole))
-            },
-            |it| it.is_generated,
-            |a, b| a.declaration == b.declaration,
-        );
+    pub(crate) fn move_to_file(&mut self, map: &InlineMap) {
+        let in_file = |it: &Counted| map.in_file((it.start, it.end));
+        (self.statements).retain_mut(|(_, it)| {
+            in_file(it)
+                .map(|range| (it.start, it.end) = range)
+                .is_some()
+        });
+        self.functions.retain_mut(|it| {
+            let Some(whole) = map.in_file((it.declaration.0, it.body.end)) else {
+                return false;
+            };
+            it.declaration = map.in_file(it.declaration).unwrap_or(whole);
+            (it.body.start, it.body.end) = in_file(&it.body).unwrap_or(whole);
+            true
+        });
         self.branches.retain_mut(|it| {
-            let (start, end) = it.decision;
-            let later_arms = it.arms.iter().map(|it| it.start);
-            let later_arms = later_arms.filter(|&arm| arm > it.first_operand);
-            let test = (start, later_arms.min().unwrap_or(end));
-            let Some(whole) = map
-                .range(test, end)
-                .filter(|_| it.order < KnownTo::Bun.order(0) || map.first_token_in(test).is_some())
-            else {
+            let whole = map.in_file(it.decision);
+            let Some(whole) = whole.or_else(|| it.arms.iter().find_map(in_file)) else {
                 return false;
             };
             for arm in &mut it.arms {
                 (arm.start, arm.end) = match arm.start == arm.end {
                     true => (whole.0, whole.0),
-                    false => range(arm.range()).unwrap_or(whole),
+                    false => in_file(arm).unwrap_or(whole),
                 };
             }
             it.decision = whole;
             true
         });
-        (self.branches).sort_by_u64(|it| number_of_pair(it.decision.0, !it.decision.1));
-        self.branches.dedup_by(|copy, it| {
-            let [of_copy, ranges] = [&*copy, it].map(|it| it.arms.iter().map(Counted::range));
-            (copy.decision == it.decision && of_copy.eq(ranges))
-                .then(|| (it.arms.iter_mut().zip(&copy.arms)).for_each(|it| it.0.add(*it.1)))
-                .is_some()
-        });
-        for index in 0..self.statements.len() {
-            let Counted { start, count, .. } = self.statements[index].1;
-            self.count_line_at(start, count, Token::Minor);
-        }
     }
 
     fn leave_out_lines(&mut self, hints: &Hints) {
         (self.statements).retain(|it| !hints.ignores_line_at(it.1.start));
-        (self.functions).retain(|it| it.body.count != UNKNOWN);
         for it in &mut self.branches {
             // It does not start with its code.
             let mut is_first_of_if = matches!(it.kind, "if" | "else");
             (it.arms).retain(|it| take(&mut is_first_of_if) || !hints.ignores_line_at(it.start));
-            if !it.arms.is_empty() && hints.ignores_line_at(it.decision.0) {
-                self.lines[self.positions.line_of(it.decision.0)].1 = ONLY_FOR_LCOV;
-            }
-        }
-        for (line, (count, start)) in self.lines.iter_mut().enumerate() {
-            if *start != ONLY_FOR_LCOV && hints.ignores_line_at(self.positions.start_of_line(line))
-            {
-                *count = UNKNOWN;
-            }
         }
     }
 
     pub(crate) fn finish(&mut self, hints: &Hints) {
-        if let Some(map) = self.map.take() {
-            self.move_to_file(map);
-        }
-        for (_, it) in self.statements.iter().filter(|it| it.1.count == 0) {
-            let (most, start) = &mut self.lines[self.positions.line_of(it.start)];
-            if *most != UNKNOWN {
-                *start = 0;
-            }
-        }
-        for (line, offset, count) in self.other_tokens.drain(..) {
-            let (most, start) = &mut self.lines[line as usize];
-            if offset < *start {
-                raise(most, count);
-            }
-        }
-        // genhtml refuses a branch on a line without code, or that was taken on a line that did not run.
-        for index in 0..self.branches.len() {
-            let branch = &self.branches[index];
-            if let Some(most) = branch.arms.iter().map(|it| it.count).max() {
-                self.count_line_at(branch.decision.0, most, Token::Code);
-            }
-        }
         if hints.ignores_lines() {
             self.leave_out_lines(hints);
+        }
+        for (_, it) in &self.statements {
+            let most = &mut self.lines[self.positions.line_of(it.start)];
+            *most = Some(it.count).max(*most);
         }
         self.statements.sort_by_u64(|it| it.0);
         self.functions.sort_by_u64(|it| it.order);
@@ -339,15 +192,9 @@ impl<'a> Report<'a> {
         }
     }
 
-    /// The lines with code, from 1, and their counts.
+    /// From 1, with their counts.
     pub(crate) fn lines(&self) -> impl Iterator<Item = (usize, u64)> {
-        (self.lines_for_lcov()).filter(|it| self.lines[it.0 - 1].1 != ONLY_FOR_LCOV)
-    }
-
-    pub(crate) fn lines_for_lcov(&self) -> impl Iterator<Item = (usize, u64)> {
-        (1..)
-            .zip(self.lines.iter().map(|it| it.0))
-            .filter(|it| it.1 != UNKNOWN)
+        ((1..).zip(&self.lines)).filter_map(|(line, &count)| Some((line, count?)))
     }
 
     /// With their numbers.

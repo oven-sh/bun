@@ -1488,7 +1488,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                             .was_originally_macro
                     {
                         if let Some(obj) = e_.target.get(&e_.name) {
-                            *e = p.in_place_of(e.loc, obj);
+                            *e = obj;
                             return;
                         }
                     }
@@ -1595,13 +1595,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                         let was_anonymous_named_expr = e2.right.is_anonymous_named();
                         // Propagate name for anonymous decorated class expressions
                         if was_anonymous_named_expr
-                            && matches!(e2.right.data, Data::EClass(..))
-                            && e2
-                                .right
-                                .data
-                                .e_class()
-                                .expect("infallible: variant checked")
-                                .should_lower_standard_decorators
+                            && (e2.right.without_counters().data.e_class())
+                                .is_some_and(|it| it.should_lower_standard_decorators)
                             && matches!(e2.left.data.tag(), Tag::EIdentifier)
                         {
                             p.decorator_class_name = Some(
@@ -1743,14 +1738,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             if property.initializer.is_some() {
                 let was_anonymous_named_expr = property.initializer.unwrap().is_anonymous_named();
                 if was_anonymous_named_expr
-                    && matches!(property.initializer.unwrap().data, Data::EClass(..))
-                    && property
+                    && (property
                         .initializer
                         .unwrap()
+                        .without_counters()
                         .data
-                        .e_class()
-                        .unwrap()
-                        .should_lower_standard_decorators
+                        .e_class())
+                    .is_some_and(|it| it.should_lower_standard_decorators)
                 {
                     if let Some(val) = property.value {
                         if matches!(val.data.tag(), Tag::EIdentifier) {
@@ -2179,11 +2173,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                         *e = p.transpose_require(first, &state);
                         return;
                     }
-                    Data::EIf(..) => {
+                    _ if matches!(first.without_counters().data, Data::EIf(..)) => {
                         // require(FOO  ? '123' : '456') => FOO ? require('123') : require('456')
                         // This makes static analysis later easier
                         if let Some(transposed) = p.maybe_transpose_if_require(first, &state) {
-                            *e = p.in_place_of(e.loc, transposed);
+                            *e = transposed;
                         }
                         return;
                     }
@@ -2237,7 +2231,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                         *e = p.transpose_require_resolve_known_string(first, expr.loc);
                         return;
                     }
-                    Data::EIf(..) => {
+                    _ if matches!(first.without_counters().data, Data::EIf(..)) => {
                         // require.resolve(FOO  ? '123' : '456')
                         //  =>
                         // FOO ? require.resolve('123') : require.resolve('456')
@@ -2245,7 +2239,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                         if let Some(transposed) =
                             p.maybe_transpose_if_require_resolve(first, e_.target)
                         {
-                            *e = p.in_place_of(e.loc, transposed);
+                            *e = transposed;
                         }
                         return;
                     }
@@ -2341,9 +2335,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 if !matches!(macro_result.data, Data::ECall(..)) {
                     *e = macro_result;
                     p.visit_expr(e);
-                    if p.options.features.code_coverage {
-                        forget_locs_inside(*e);
-                    }
                     return;
                 }
             }
@@ -2801,26 +2792,6 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             && p.symbols[e_.class_name.unwrap().ref_.inner_index() as usize].use_count_estimate == 0
         {
             e_.class_name = None;
-        }
-    }
-}
-
-/// For data that is not written in this file, which coverage would take for what is.
-#[cold]
-fn forget_locs_inside(data: Expr) {
-    let mut parts = vec![data];
-    while let Some(part) = parts.pop() {
-        let forget = |it: &mut Expr| {
-            if !core::mem::replace(&mut it.loc, js_ast::Loc::EMPTY).is_empty() {
-                parts.push(*it);
-            }
-        };
-        match part.data {
-            Data::EArray(mut it) => it.items.iter_mut().for_each(forget),
-            Data::EObject(mut it) => (it.properties.iter_mut())
-                .flat_map(|it| it.key.iter_mut().chain(&mut it.value))
-                .for_each(forget),
-            _ => {}
         }
     }
 }

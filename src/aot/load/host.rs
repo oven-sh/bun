@@ -2,10 +2,12 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bstr::BStr;
 use bun_ast::{Loader, Loc, Log};
+use bun_code_coverage::{Origin, describe_compiled_file, find_places};
 use bun_core::CodeGenerationFromStrings;
 use bun_core::strings::{contains_char, is_all_whitespace};
 use bun_paths::fs::PathName;
@@ -31,7 +33,9 @@ use bun_sema_driver::Libs;
 use bun_sema_driver::host::{
     AlreadyRead, Disk, from_argument, from_native, is_bundled, is_regular_file, to_native,
 };
-use bun_sema_parser::{CompileParseOptions, appears_to_be_binary, parse_for_compile};
+use bun_sema_parser::{
+    CompileParseOptions, appears_to_be_binary, parse_counted_for_compile, parse_for_compile,
+};
 use bun_threading::Guarded;
 
 use crate::builtins::{BuiltinNames, Platforms};
@@ -75,14 +79,16 @@ use crate::load::modules_with_queries::{
     ModulesWithQueries, find_worker_constructor, has_vite_suffix,
 };
 use crate::load::objects_created_below::construct_objects_created_below;
-use crate::load::plugin_modules::{DeferredReads, ModuleText, PluginModules, PluginResolution};
+use crate::load::plugin_modules::{
+    DeferredReads, ENTRY_TEXT_NAMESPACE, ModuleText, PluginModules, PluginResolution,
+};
 use crate::load::react_compiler::{self, ReactCompiler};
 use crate::load::runtime_modules::{RuntimeModules, RuntimeResolution};
 use crate::load::runtime_types;
 use crate::load::source_provider::{SourceFile, SourceProvider, is_short_blank_text};
 use crate::load::sources::{
-    FileWithQuery, JSON_PARSE_ERROR_FOR_BLANK_TEXT, ParsedSource, PluginModuleName, SourceKind,
-    parsed_source_mut,
+    CountedFile, FileWithQuery, JSON_PARSE_ERROR_FOR_BLANK_TEXT, ParsedSource, PluginModuleName,
+    SourceKind, parsed_source_mut,
 };
 use crate::load::test_runner_names;
 use crate::load::text_for_json_parse::is_taken_by_json_parse;
@@ -937,6 +943,29 @@ impl<'a> LoadHost<'a> {
             file: it.file.as_slice().into(),
             query: it.query.as_slice().into(),
         })
+    }
+
+    fn name_in_coverage_report(
+        &self,
+        path: &[u8],
+        loader: Loader,
+        is_from_plugin: bool,
+    ) -> Option<Vec<u8>> {
+        let is_covered = &self.input.options.aot.covered_files.as_ref()?.0;
+        let name = match (
+            self.plugins.virtual_module(path),
+            self.file_with_query(path),
+        ) {
+            (Some((namespace, path)), _) if namespace == ENTRY_TEXT_NAMESPACE => path.to_vec(),
+            (Some((namespace, path)), _) => [namespace, b":", path].concat(),
+            (None, Some(it)) if is_from_plugin || has_vite_suffix(&it.query) => {
+                [to_native(&it.file), &it.query].concat()
+            }
+            (None, Some(it)) => to_native(&it.file).to_vec(),
+            (None, None) => to_native(path).to_vec(),
+        };
+        let name = bun_paths::to_native(&name).to_vec();
+        is_covered(&name, loader).then_some(name)
     }
 
     fn requested_loader(&self, loader: HostLoader, path: &[u8]) -> Loader {
@@ -1911,20 +1940,25 @@ impl CodeHost for LoadHost<'_> {
             ignores_pure_comments: self.input.options.removable.ignores_pure_annotations
                 || hir::find_transpiled_mark(text).is_some(),
         };
+        let name_in_report = self.name_in_coverage_report(path, loader, is_from_plugin);
+        let mut places = (name_in_report.as_ref()).and_then(|_| find_places(loader, text));
+        let mut parse_counted = |text: &[u8]| {
+            parse_counted_for_compile(arena, &compile_options, text, atoms, &mut places)
+        };
         let is_bundled_commonjs = is_bundled_commonjs(text);
         let mut body_of_bundle = match is_bundled_commonjs {
             true => blank_commonjs_wrapper(text),
             false => None,
         };
         let parsed_text = body_of_bundle.as_deref().unwrap_or(text);
-        let mut hir = parse_for_compile(arena, &compile_options, parsed_text, atoms);
+        let mut hir = parse_counted(parsed_text);
         // A last line that begins with `//` may be a comment or the rest of a template, so then the parser finds the end.
         if is_bundled_commonjs
             && (body_of_bundle.is_none() || syntax_errors_of(&hir).next().is_some())
             && let Some(tail) = find_tail_of_bundled_function(&compile_options, text)
             && let Some(body) = blank_commonjs_wrapper_with_tail(text, tail)
         {
-            hir = parse_for_compile(arena, &compile_options, &body, atoms);
+            hir = parse_counted(&body);
             body_of_bundle = Some(body);
         }
         let parsed_text = body_of_bundle.as_deref().unwrap_or(text);
@@ -1963,6 +1997,17 @@ impl CodeHost for LoadHost<'_> {
         if is_only_read_as_typescript || self.runs_despite_its_name(path) {
             hir.check_directive = Some(false);
         }
+        let counted = name_in_report.map(|name| {
+            let counters = places.map_or(0, |it| it.counters);
+            let origin = match is_from_plugin {
+                true => Origin::Memory,
+                false => Origin::Disk,
+            };
+            Arc::new(CountedFile {
+                description: describe_compiled_file(&name, origin, loader, text, counters),
+                counters,
+            })
+        });
         ParsedCode {
             hir,
             host_values: &[],
@@ -1972,6 +2017,7 @@ impl CodeHost for LoadHost<'_> {
                 parse_failure,
                 is_language_assumed,
                 byte_count: text.len(),
+                counted,
                 ..ParsedSource::new(SourceKind::Program, loader)
             })),
         }

@@ -257,6 +257,11 @@ pub(crate) fn collect_runtime_roots(
             .iter()
             .filter(|&&it| exists_on(it, platform)),
     );
+    if contents.loads_by_unknown_name {
+        let process = RuntimeUses::of_exposed(&[BuiltinId::Process], platform);
+        host_loaded.extend(&process.modules);
+        functions.extend(&process.functions);
+    }
     let mut host_loaded_modules: Vec<RuntimeModule> = host_loaded.into_iter().collect();
     host_loaded_modules.shared_sort_unstable_by_key(|module| module.registry_id());
     let imported = application.host_modules().iter().copied();

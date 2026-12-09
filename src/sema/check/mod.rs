@@ -1361,6 +1361,7 @@ impl<'s> Program<'s> {
             reported_unreachable_nodes: Default::default(),
             renamed_binding_elements_in_types: Vec::new(),
             unvisited_exprs: Vec::new(),
+            unvisited_type_nodes: Vec::new(),
             checked_with_contextual_type: Vec::new(),
             contextual_signatures_at_check: Vec::new(),
             call_resolution_errors: None,
@@ -3236,6 +3237,9 @@ pub struct Checker<'p, 's> {
     /// (`checkVariableLikeDeclaration`), operands of `yield` (`checkYieldExpression`). Such an
     /// expression is checked only if the type of a declaration is computed from it.
     unvisited_exprs: Vec<(u32, ExprId)>,
+    /// The type nodes in the type arguments of import types in the file being checked whose members or signature are only
+    /// resolved if something needs them.
+    unvisited_type_nodes: Vec<TypeNodeId>,
     /// The initializers in the parameters of functions without a body that `getTypeFromBindingElement`
     /// has checked. `checkExpressionWithContextualType` doesn't store a type, and with a type parameter in scope nothing
     /// else does either.

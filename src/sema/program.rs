@@ -339,6 +339,8 @@ impl<'s> ModuleTrees<'s> {
             hir: hir::File::empty_in(arena, session),
             bound: Bound::empty_in(arena),
             transient_symbols: ArenaVec::new_in(arena),
+            kept_text: None,
+            late_links: Default::default(),
         }
     }
 }

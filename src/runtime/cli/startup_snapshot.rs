@@ -15,6 +15,8 @@ use bun_removable_features::removable_definition;
 use bun_sys::{Fd, File};
 
 use super::node_options;
+use crate::jsc_hooks::timer_all;
+use crate::timer;
 
 const MAGIC: [u8; 8] = *b"\x19\xda\x43\x01bun\x01";
 const HAS_MAIN_FUNCTION: u8 = 1;
@@ -124,14 +126,13 @@ fn read_blob(path: &[u8]) -> (u8, &'static [u8]) {
     let length = cursor.u64();
     let checksum = cursor.u64();
     let body = cursor.take(usize::try_from(length).unwrap_or(usize::MAX));
-    match body {
-        [flags, heap @ ..]
-            if cursor.0.is_empty() && bun_highway::xxhash3_64(0, body) == checksum =>
-        {
-            (*flags, heap)
-        }
-        _ => fail(FAILURE, format_args!("The startup snapshot is corrupted.")),
+    if !cursor.0.is_empty() || bun_highway::xxhash3_64(0, body) != checksum {
+        fail(FAILURE, format_args!("The startup snapshot is corrupted."));
     }
+    let mut cursor = Cursor(body);
+    let flags = cursor.take(1)[0];
+    timer::FIRST_ID.store(cursor.u64(), Ordering::Relaxed);
+    (flags, cursor.0)
 }
 
 /// The builder script and `withoutCodeCache`.
@@ -266,6 +267,7 @@ pub(crate) fn write(vm: &VirtualMachine) {
         out.extend_from_slice(bytes.as_slice());
     }
     let mut body = vec![0u8];
+    body.extend_from_slice(&timer_all().last_id.get().to_le_bytes());
     let mut has_main_function = false;
     let is_written = Bun__StartupSnapshot__write(
         vm.global(),

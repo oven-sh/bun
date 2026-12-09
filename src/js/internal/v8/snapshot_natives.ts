@@ -28,6 +28,7 @@ function classesOf(namespace: object | undefined, method: string) {
 
 const globalChannel = $bindgen("dns_internals.bind.ts", "globalChannel");
 const markAsFired = $bindgen("Timer.bind.ts", "markAsFired");
+const replaceNextTimerId = $bindgen("Timer.bind.ts", "replaceNextTimerId");
 const timerDelay = $bindgen("Timer.bind.ts", "timerDelay");
 const timerRepeats = $bindgen("Timer.bind.ts", "timerRepeats");
 const timerWasCleared = $bindgen("Timer.bind.ts", "timerWasCleared");
@@ -69,7 +70,15 @@ function prepare() {
   const readController = reader(AbortController.prototype, "signal");
   const readSignal = reader(AbortSignal.prototype, "aborted", "reason");
   const readDecoder = reader(StringDecoder.prototype, "encoding", "lastChar", "lastNeed", "lastTotal");
-  const readTimeout = reader(getPrototypeOf(timeout), "_destroyed", "_onTimeout", "_idleTimeout", "_repeat", "hasRef");
+  const readTimeout = reader(
+    getPrototypeOf(timeout),
+    Symbol.toPrimitive,
+    "_destroyed",
+    "_onTimeout",
+    "_idleTimeout",
+    "_repeat",
+    "hasRef",
+  );
   const readImmediate = reader(getPrototypeOf(immediate), "_destroyed");
   const readTextDecoder = reader(TextDecoder.prototype, "encoding", "fatal", "ignoreBOM");
   const { decode } = TextDecoder.prototype;
@@ -165,11 +174,12 @@ function prepare() {
       return description;
     },
     Timeout(timer, contextAndArgs) {
-      const { 0: destroyed, 1: callback, 2: after, 3: repeat, 4: hasRef } = readTimeout(timer);
+      const { 0: id, 1: destroyed, 2: callback, 3: after, 4: repeat, 5: hasRef } = readTimeout(timer);
       // What a timer holds may have been made from the timer. StartupSnapshotReader.cpp puts these back.
       const finish = [callback, after, repeat, destroyed ? undefined : withoutDisabledStores(contextAndArgs[0])];
       for (let i = 1; i < contextAndArgs.length; i++) $arrayPush(finish, contextAndArgs[i]);
-      return ["Timeout", [destroyed, timerWasCleared(timer), timerDelay(timer), timerRepeats(timer), hasRef], finish];
+      const create = [id, destroyed, timerWasCleared(timer), timerDelay(timer), timerRepeats(timer), hasRef];
+      return ["Timeout", create, finish];
     },
     Immediate: timer => (readImmediate(timer)[0] ? ["Immediate", []] : undefined),
     PerformanceObserver: (_, inner) => ["PerformanceObserver", [inner[0]], [inner[1], inner[2]]],
@@ -236,8 +246,12 @@ export default {
       decoder.write(new Uint8Array(pending));
       return decoder;
     },
-    Timeout(isDestroyed, isCleared, delay, repeats, hasRef) {
+    Timeout(id, isDestroyed, isCleared, delay, repeats, hasRef) {
+      const nextId = replaceNextTimerId(id);
       const timer = (repeats ? setInterval : setTimeout)(() => {}, delay);
+      replaceNextTimerId(nextId);
+      // clearTimeout() only knows the numbers that were read.
+      void +timer;
       if (isCleared) clearTimeout(timer);
       else if (isDestroyed) markAsFired(timer as unknown as $Bindgen.Timeout);
       return hasRef ? timer : timer.unref();

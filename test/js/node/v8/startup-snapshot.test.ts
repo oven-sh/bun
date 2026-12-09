@@ -90,6 +90,13 @@ const settings: [name: string, builder: string, main: string, expected: unknown]
     true,
   ],
   [
+    "the number of a timer",
+    `const timers = [0, 1].map(() => setInterval(() => {}, 1e6).unref()).reverse(), numbers = timers.map(Number);
+    const last = +setTimeout(() => {}, 1);`,
+    `clearTimeout(numbers[0]); return [...timers.map(timer => timer._destroyed), +setImmediate(() => {}) > last]`,
+    [true, false, true],
+  ],
+  [
     "an interval that is pending",
     `let fire = () => {}; const timer = setInterval(() => fire(), 1).unref();`,
     `let count = 0; timer.ref(); await new Promise(resolve => (fire = () => ++count === 2 && resolve(timer.close()))); return count`,

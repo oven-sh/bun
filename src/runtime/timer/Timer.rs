@@ -613,6 +613,10 @@ pub(crate) mod internal_bindings {
         timer.mark_as_fired();
     }
 
+    pub(crate) fn replace_next_timer_id(id: u64) -> u64 {
+        timer_all().last_id.replace(id)
+    }
+
     /// Implements `timerInternals.setNextTimerId(id)`. The id can only increase, so ids never repeat.
     pub(crate) fn set_next_timer_id<'a>(
         heap: &JsHeap<'a>,

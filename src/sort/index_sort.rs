@@ -363,12 +363,12 @@ pub fn apply_permutation<T>(items: &mut Vec<T>, order: &[u32]) {
 
 /// Sorts a `Vec` of arbitrary elements through the shared index sort: one driftsort instance
 /// per program instead of one per element type, at the cost of a list of indices and one pass to reorder.
-pub fn sort_vec_by<T>(items: &mut Vec<T>, cmp: impl FnMut(&T, &T) -> Ordering) {
+pub fn sort_vec_by<T>(items: &mut [T], cmp: impl FnMut(&T, &T) -> Ordering) {
     sort_slice_by(items, cmp);
 }
 
 /// Unstable counterpart of [`sort_vec_by`].
-pub fn sort_vec_unstable_by<T>(items: &mut Vec<T>, cmp: impl FnMut(&T, &T) -> Ordering) {
+pub fn sort_vec_unstable_by<T>(items: &mut [T], cmp: impl FnMut(&T, &T) -> Ordering) {
     sort_slice_unstable_by(items, cmp);
 }
 

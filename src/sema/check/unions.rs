@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::util::{FxHashMap, FxHashSet, PositionSet, fx_hash};
+use bun_sort::{SharedSort, SortByNumber};
 
 /// A declaration's sort key for `compareNodes`: library files first, then by file, then by position.
 type DeclarationPosition = (bool, FileId, u32);
@@ -372,7 +373,7 @@ impl<'p> PatternsByPrefix<'p> {
     }
 
     fn from_texts(mut sorted: Vec<(&'p [u8], u32)>, others: Vec<u32>) -> Self {
-        sorted.sort_unstable();
+        sorted.shared_sort();
         let mut parent = Vec::with_capacity(sorted.len());
         let mut prefixes: Vec<u32> = Vec::new();
         for (at, &(text, _)) in sorted.iter().enumerate() {
@@ -411,7 +412,7 @@ impl<'p> PatternsByPrefix<'p> {
                 at = self.parent[at as usize];
             }
         }
-        into.sort_unstable();
+        into.sort_numbers();
     }
 }
 
@@ -445,7 +446,7 @@ fn some_first<T: Ord>(a: Option<T>, b: Option<T>) -> std::cmp::Ordering {
 }
 
 fn sort_by_id(types: &mut [TypeId]) {
-    types.sort_unstable_by_key(|ty| ty.arrival_order());
+    types.sort_by_u32(|ty| ty.arrival_order());
 }
 
 /// A stable sort for `CompareTypes`. Comparing two instantiations of one alias is expensive, and the input is often
@@ -893,7 +894,7 @@ impl<'p, 's> Checker<'p, 's> {
         for &u in &named {
             in_named.extend_from_slice(self.parts(u));
         }
-        in_named.sort_unstable_by_key(|m| m.arrival_order());
+        in_named.sort_short_by_number(|m| m.arrival_order());
         let is_in_named = |m: &TypeId| {
             in_named
                 .binary_search_by_key(&m.arrival_order(), |n| n.arrival_order())
@@ -1129,7 +1130,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         if changed {
-            members.sort_unstable_by_key(|m| m.arrival_order());
+            members.sort_short_by_number(|m| m.arrival_order());
             members.dedup();
         }
     }
@@ -3279,7 +3280,12 @@ impl<'p, 's> Checker<'p, 's> {
     /// Sorts by `CompareTypes`.
     fn sort_types(&self, types: &mut [TypeId]) {
         if types.len() < 3 {
-            return types.sort_by(|&a, &b| self.compare_types(a, b));
+            if let [a, b] = types
+                && self.compare_types(*b, *a).is_lt()
+            {
+                std::mem::swap(a, b);
+            }
+            return;
         }
         let mut ranked: Run<'p> = types.iter().map(|&ty| self.ranked(ty)).collect();
         self.sort_ranked(&mut ranked);
@@ -3316,8 +3322,17 @@ impl<'p, 's> Checker<'p, 's> {
         for ranked in types.iter_mut() {
             self.look_up_name(ranked);
         }
-        types.sort_by(|a, b| a.flags.cmp(&b.flags).then_with(|| a.compare_names(b)));
+        types.sort_short_by_number(|it| (it.flags, it.name_start));
         let mut buffer = Vec::new();
+        let start = |it: &Ranked<'p>| (it.flags, it.name_start);
+        for same_start in types.chunk_by_mut(|a, b| start(a) == start(b)) {
+            if same_start.len() > 1 && same_start.iter().any(|it| it.name != same_start[0].name) {
+                let mut compare = |a: &Ranked<'p>, b: &Ranked<'p>| -> std::cmp::Ordering {
+                    some_first(a.name, b.name)
+                };
+                merge_sort_by(same_start, &mut compare, &mut buffer);
+            }
+        }
         for same_name_group in types.chunk_by_mut(|a, b| (a.flags, a.name) == (b.flags, b.name)) {
             if same_name_group.len() < 2 {
                 continue;

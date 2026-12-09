@@ -41,6 +41,7 @@ mod resolved;
 mod schema;
 mod syntax;
 
+use bun_sort::SortByNumber;
 pub use config::{
     Config, ConfigError, FileConfig, LegacyFailure, LegacyFile, LegacyKind, LegacyOptions,
     LoadLegacy, LoadLocatedPlugin, LoadPlugin, NamedPlugin, ShadowedBuiltinPlugin,
@@ -454,7 +455,7 @@ impl<S: RuleSet> Linter<S> {
                 options_error = self.options_error(rule).map(Arc::from);
             }
         }
-        order.sort_by_key(|it| it.0);
+        order.sort_by_number(|it| it.0);
         let rules: Vec<Arc<S>> = order.iter().map(|it| Arc::clone(&it.2)).collect();
         let numbers: Vec<u16> = order.iter().map(|it| it.1.number).collect();
         Prepared {

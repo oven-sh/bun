@@ -11,6 +11,7 @@ import { basename, dirname, join, relative, resolve } from "node:path";
 import { generateBuildOptionsRs } from "../../scripts/build/buildOptionsRs.ts";
 import { cxx } from "../../scripts/build/compile.ts";
 import { resolveConfig, type Config, type PartialConfig, type Toolchain } from "../../scripts/build/config.ts";
+import { allDeps } from "../../scripts/build/deps/index.ts";
 import { lsqpack } from "../../scripts/build/deps/lsqpack.ts";
 import {
   jscPrograms,
@@ -872,7 +873,7 @@ describe("DirectBuild groups and steps", () => {
     const out = join(buildDir, "deps", "lsquic");
     const dep: Dependency = {
       name: "lsquic",
-      source: () => ({ kind: "github-archive", repo: "x/y", commit: "0" }),
+      source: () => ({ kind: "github-archive", repo: "x/y", commit: "0", sha256: "" }),
       build: () => ({
         kind: "direct",
         sources: [],
@@ -959,7 +960,7 @@ describe("what a generator reads", () => {
     });
     const dep: Dependency = {
       name: "lsquic",
-      source: () => ({ kind: "github-archive", repo: "x/y", commit: "0" }),
+      source: () => ({ kind: "github-archive", repo: "x/y", commit: "0", sha256: "" }),
       build: () => ({
         kind: "direct",
         sources: ["a.c"],
@@ -995,7 +996,7 @@ describe("what configure leaves for the build to write", () => {
     const cfg = { ...linux({ buildDir: at("build") }), vendorDir: at("vendor") };
     const dep: Dependency = {
       name: "lsquic",
-      source: () => ({ kind: "github-archive", repo: "x/y", commit: "0" }),
+      source: () => ({ kind: "github-archive", repo: "x/y", commit: "0", sha256: "" }),
       build: () => ({ kind: "direct", sources: [], stale: [at("build/left.h")] }),
       provides: () => ({ libs: [], includes: [] }),
     };
@@ -1034,6 +1035,25 @@ describe("what configure leaves for the build to write", () => {
   });
 });
 
+test("every fetch of a dependency is given a pin", () => {
+  using dir = tempDir("build-pins", {});
+  const cfg = linux({ buildDir: join(String(dir), "build") });
+  const n = new Graph({ buildDir: cfg.buildDir });
+  registerAllRules(n, cfg);
+  const resolved = new Map<DepName, ResolvedDep>();
+  for (const dep of allDeps) {
+    const result = resolveDep(n, cfg, dep, resolved);
+    if (result !== null) resolved.set(dep.name, result);
+  }
+  const fetches = n.edges.filter(edge => edge.rule.startsWith("dep_fetch") && edge.vars.name !== "WebKit");
+  expect(fetches.length).toBeGreaterThan(5);
+  expect(fetches.map(edge => [edge.vars.name, edge.vars.sha256 ?? edge.vars.pin])).toEqual(
+    fetches.map(edge => [edge.vars.name, expect.stringMatching(/^[0-9a-f]{64}$/)]),
+  );
+  const headers = fetches.find(edge => edge.vars.name === "nodejs")!;
+  expect(headers.implicitOutputs.map(output => basename(output))).toEqual([".sha256"]);
+});
+
 describe("Provides.files", () => {
   function graph() {
     const dir = tempDir("build-provides-files", {});
@@ -1061,7 +1081,7 @@ describe("Provides.files", () => {
     const fetch = g.n.edges.find(edge => edge.rule === "dep_fetch_prebuilt")!;
     expect(fetch.implicitInputs).toContain(webkitSha256Sums);
     expect(fetch.implicitOutputs.some(output => basename(output) === ".sha256")).toBe(true);
-    expect(fetch.vars.sha256sums).toBe(quote(webkitSha256Sums, g.cfg.host.os === "windows"));
+    expect(fetch.vars.pin).toBe(quote(webkitSha256Sums, g.cfg.host.os === "windows"));
   });
 
   test("decide the graph, which is made again once WebKit's tarball is fetched", () => {
@@ -1075,7 +1095,7 @@ describe("Provides.files", () => {
     using g = graph();
     const dep: Dependency = {
       name: "lsquic",
-      source: () => ({ kind: "github-archive", repo: "x/y", commit: "0" }),
+      source: () => ({ kind: "github-archive", repo: "x/y", commit: "0", sha256: "" }),
       build: () => ({ kind: "direct", sources: [] }),
       provides: () => ({ libs: [], includes: [], files: ["COPYING"] }),
     };

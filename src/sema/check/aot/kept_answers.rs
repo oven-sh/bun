@@ -13,6 +13,7 @@ use crate::program::{FileId, Sym};
 use crate::session::Arena;
 use crate::types::{SigId, TypeId};
 use crate::util::FxHashMap;
+use bun_sort::SortByNumber;
 
 #[derive(Default)]
 pub(crate) struct KeptAnswers {
@@ -535,7 +536,7 @@ impl<'c> KeptMemo<'c> {
                 (first_object + objects.len()) as u32
             };
         let mut changed = std::mem::take(&mut self.changed_rows);
-        changed.sort_unstable();
+        changed.sort_numbers();
         changed.dedup();
         for &row in &changed {
             let answers = self.types[row as usize];
@@ -578,7 +579,7 @@ impl<'c> KeptMemo<'c> {
             self.rows.set(answers.ty, *new_row);
         }
         let mut changed = std::mem::take(&mut self.changed_objects);
-        changed.sort_unstable();
+        changed.sort_numbers();
         changed.dedup();
         for &row in &changed {
             let mut copy = copy_object(&self.objects[row as usize], arena);

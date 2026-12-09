@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use std::iter::successors;
 use std::mem::take;
 
@@ -41,7 +42,7 @@ impl ShownNames {
         let mut scopes_around_evals: Vec<ScopeId> = evals
             .flat_map(|(_, eval)| successors(eval.scope.some(), parent_of))
             .collect();
-        scopes_around_evals.sort_unstable();
+        scopes_around_evals.sort_numbers();
         scopes_around_evals.dedup();
         ShownNames {
             shortens_bindings: true,

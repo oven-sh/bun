@@ -24,6 +24,7 @@ use bun_lint::linter::{
 };
 use bun_sema::resolve::ScriptKind;
 use bun_sema::util::{FxHashMap, FxHashSet};
+use bun_sort::SharedSort;
 use bun_threading::Guarded;
 use std::io::Write;
 use std::num::NonZeroUsize;
@@ -2111,7 +2112,7 @@ impl NotBuiltIn {
 
     fn notes(mut self) -> impl Iterator<Item = String> {
         for names in [&mut self.about_layout, &mut self.plugins] {
-            names.sort_unstable();
+            names.shared_sort();
             names.dedup();
         }
         let about_layout = match &self.about_layout[..] {

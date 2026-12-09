@@ -15,6 +15,7 @@ use crate::rule::Kind;
 use crate::selector::Selector;
 use bun_core::printer::json_stringify;
 use bun_core::strings::Utf16OffsetTable;
+use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use core::cell::RefCell;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -675,7 +676,7 @@ impl<'e> Host<'e> {
     fn plugins_to_load(enabled: &[&Configured]) -> Vec<u32> {
         let without_module = enabled.iter().filter(|it| it.rule.location().is_none());
         let mut positions: Vec<u32> = without_module.map(|it| it.rule.plugin).collect();
-        positions.sort_unstable();
+        positions.sort_numbers();
         positions.dedup();
         positions
     }

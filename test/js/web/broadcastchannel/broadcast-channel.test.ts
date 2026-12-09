@@ -33,6 +33,14 @@ test("broadcast channel properties", () => {
   c1.close();
 });
 
+test("ref() and unref() return the channel", () => {
+  const channel = new BroadcastChannel("chain");
+  expect(channel.unref()).toBe(channel);
+  expect(channel.ref()).toBe(channel);
+  channel.close();
+  expect(channel.ref()).toBe(channel);
+});
+
 test("broadcast channel worker wait", done => {
   var worker = new Worker(new URL("broadcast-channel-worker-simple.ts", import.meta.url).href);
   worker.ref();

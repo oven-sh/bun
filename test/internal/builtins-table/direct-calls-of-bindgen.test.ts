@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
+import { tempDir } from "harness";
+import { join, resolve } from "node:path";
 import { Type, type FunctionDefinition } from "../../../src/codegen/bindgen-lib-internal.ts";
 import * as b from "../../../src/codegen/bindgen-lib.ts";
-import { declareFunction } from "../../../src/codegen/builtins/collect-bindgen.ts";
-import type { MemberDeclaration } from "../../../src/codegen/builtins/declarations.ts";
+import { collectBindgen, declareFunction } from "../../../src/codegen/builtins/collect-bindgen.ts";
+import { Problems, type MemberDeclaration } from "../../../src/codegen/builtins/declarations.ts";
 
 const boolean = { type: "Primitive", primitive: "Boolean" };
 const number = { type: "Primitive", primitive: "Number" };
@@ -246,6 +248,35 @@ test("a call with fewer arguments than are required has an overload of its own",
     { root: { argument: 1, branches: [{ then: { signature: 0 } }, { then: { signature: 1 } }] } },
   ]);
   expect(member.signatures[0].result).toEqual(member.signatures[1].result);
+});
+
+test("a construction with fewer arguments than are required has the first overload", async () => {
+  using dir = tempDir("direct-calls-of-bindgen", {
+    "thing.bind.ts": `import * as b from ${JSON.stringify(resolve(import.meta.dir, "../../../src/codegen/bindgen-lib.ts"))};
+export const Thing = b.class({
+  rustPath: "crate::thing::Thing",
+  webIDL: true,
+  construct: [
+    { rustName: "of_one", args: { first: b.any }, requiredArguments: 1 },
+    { rustName: "of_two", args: { first: b.any, second: b.any }, requiredArguments: 1 },
+  ],
+});`,
+  });
+  const problems = new Problems();
+  const source = `bun_runtime=${join(String(dir), "thing.bind.ts")}`;
+  const { declarations } = await collectBindgen(String(dir), [source], new Map(), new Set(), new Map(), problems);
+  expect(problems.lines).toEqual([]);
+  const member = declarations.map(it => it.declaration).find(it => it.declares === "Member") as MemberDeclaration;
+  const notPassed = { type: "Primitive", primitive: "NotPassed" };
+  expect<unknown>(summarize(member).map(it => it.accepted)).toEqual([
+    [notPassed],
+    [anything, notPassed],
+    [anything, anything],
+  ]);
+  const others = { argument: 1, branches: [{ then: { signature: 1 } }, { then: { signature: 2 } }] };
+  expect(member.dispatches).toMatchObject([
+    { root: { argument: 0, branches: [{ then: { signature: 0 } }, { then: others }] } },
+  ]);
 });
 
 test("a function that looks for a termination can throw", () => {

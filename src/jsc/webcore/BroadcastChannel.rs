@@ -257,7 +257,7 @@ impl BroadcastChannel {
             keep_alive: EventLoopKeepAlive::default(),
         });
         drop(characters);
-        channel.do_ref();
+        channel.keep_alive.set_active(!channel.is_closed.get());
         let target = EventTarget::new(context, &OVERRIDES);
         let this = structure.create(heap, (target, BroadcastChannelRef(channel)));
         this.set_js_ref_weak();
@@ -288,8 +288,9 @@ impl BroadcastChannel {
         Ok(())
     }
 
-    pub(crate) fn do_ref(&self) {
+    pub(crate) fn do_ref<'a>(&self, this: Object<'a>) -> Object<'a> {
         self.keep_alive.set_active(!self.is_closed.get());
+        this
     }
 
     pub(crate) fn do_unref<'a>(&self, this: Object<'a>) -> Object<'a> {

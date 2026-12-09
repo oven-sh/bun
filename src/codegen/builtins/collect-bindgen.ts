@@ -474,12 +474,11 @@ function createFieldsOfShortCall(
 
 function dispatchShortCall(
   { signatures: [{ requiredArguments }] }: FunctionDefinition,
-  shortCall: number,
   otherwise: DispatchDeclaration,
 ): DispatchDeclaration {
   if (requiredArguments === 0) return otherwise;
   const branches = [
-    { tested: b.notPassed.spec, then: { signature: shortCall } },
+    { tested: b.notPassed.spec, then: { signature: 0 } },
     { tested: typeOfKind("other"), then: otherwise },
   ];
   return { argument: requiredArguments - 1, branches };
@@ -647,9 +646,7 @@ function collectFunction(
   return setMemberParts(isUnderPrototype ? b.method(path, written) : b.fn(path, written), {
     length: fn.length,
     // The last overload of a member that nobody has read is for the receivers that are no instances, which no argument tells.
-    dispatches: isUnread
-      ? []
-      : [{ mode: "Call", root: dispatchShortCall(fn, 0, dispatchOfBindgen(fn, dispatchWithin)) }],
+    dispatches: isUnread ? [] : [{ mode: "Call", root: dispatchShortCall(fn, dispatchOfBindgen(fn, dispatchWithin)) }],
   });
 }
 
@@ -942,7 +939,14 @@ function collectConstruction(type: ClassType, construction: Construction): Decla
 
 function collectConstructions(type: ClassType): DeclaredField[] {
   const fields = type.constructions.map(construction => collectConstruction(type, construction));
-  return fields.length === 0 ? [] : [...fields, ...createFieldsOfShortCall(type.constructions[0], fields[0])];
+  return fields.length === 0 ? [] : [...createFieldsOfShortCall(type.constructions[0], fields[0]), ...fields];
+}
+
+function dispatchOfConstructor(construct: FunctionDefinition): DispatchDeclaration {
+  const { signatures } = construct;
+  const first = signatures[0].requiredArguments === 0 ? 0 : 1;
+  const within = (signature: Signature) => ({ signature: first + signatures.indexOf(signature) });
+  return dispatchShortCall(construct, dispatchOfBindgen(construct, within));
 }
 
 const byName = (left: ClassMember, right: ClassMember) => compareBytes(left.name, right.name);
@@ -961,15 +965,7 @@ function collectConstructorBinding(type: ClassType, path: BuiltinPath, { nativeB
 
 const partsOfConstructor = ({ construct }: ClassType): Pick<MemberDeclaration, "length" | "dispatches"> => ({
   length: construct?.length ?? null,
-  dispatches:
-    construct === null
-      ? []
-      : [
-          {
-            mode: "Construct",
-            root: dispatchShortCall(construct, construct.signatures.length, dispatchOfBindgen(construct)),
-          },
-        ],
+  dispatches: construct === null ? [] : [{ mode: "Construct", root: dispatchOfConstructor(construct) }],
 });
 
 /** Of a global class that a file of the table declares. A row written by hand wins, and data/own-properties.txt has the method for util.inspect. */

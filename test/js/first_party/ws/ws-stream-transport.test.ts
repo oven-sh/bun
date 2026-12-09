@@ -1,7 +1,7 @@
 // Tests `ws` sockets that run over a plain JS stream: handleUpgrade() with an arbitrary Duplex, or a client with
 // `createConnection`. The other end of the stream is either a raw peer or a second `ws` socket. See ws-raw-peer.ts.
 import { describe, expect, test } from "bun:test";
-import { tempDir } from "harness";
+import { tempDir, withVmTimeout } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { openAsBlob } from "node:fs";
 import type { IncomingMessage } from "node:http";
@@ -1353,23 +1353,20 @@ describe.each(implementations)("ws over a JS stream ($name)", ({ ws: implementat
     test.concurrent(
       "a timeout of node:vm in a listener ends the script that pushed the frame",
       async () => {
-        const { lines, exitCode } = await runScript(
-          { specifier },
-          connectScript +
-            `
-            connect().then(([client]) => setImmediate(() => {
-              client.on("message", () => {
-                console.log("message");
-                for (;;);
-              });
-              const push = () => client._socket.push(Buffer.from([0x81, 1, 0x61]));
-              try {
-                require("node:vm").runInNewContext("push(); log('after')", { push, log: console.log }, { timeout: 200 });
-              } catch (error) {
-                console.log(error.code);
-              }
-            }));
-          `,
+        const script = `
+          connect().then(([client]) => setImmediate(() => {
+            client.on("message", () => {
+              console.log("message");
+              hang();
+            });
+            withTimeout(() => {
+              client._socket.push(Buffer.from([0x81, 1, 0x61]));
+              console.log("after");
+            });
+          }));
+        `;
+        const { lines, exitCode } = await withVmTimeout(prelude =>
+          runScript({ specifier }, prelude + connectScript + script),
         );
         expect(lines).toEqual(["message", "ERR_SCRIPT_EXECUTION_TIMEOUT"]);
         expect(exitCode).toBe(0);
@@ -1381,23 +1378,17 @@ describe.each(implementations)("ws over a JS stream ($name)", ({ ws: implementat
     test.concurrent.skipIf(!builtin)(
       "the frames after the one whose listener a timeout of node:vm has ended arrive later",
       async () => {
-        const { lines, exitCode } = await runScript(
-          { specifier },
-          connectScript +
-            `
-            connect().then(([client]) => setImmediate(() => {
-              client.on("message", message => {
-                console.log(String(message));
-                while (String(message) === "a");
-              });
-              const push = () => client._socket.push(Buffer.from([0x81, 1, 0x61, 0x81, 1, 0x62, 0x81, 1, 0x63]));
-              try {
-                require("node:vm").runInNewContext("push()", { push }, { timeout: 200 });
-              } catch (error) {
-                console.log(error.code);
-              }
-            }));
-          `,
+        const script = `
+          connect().then(([client]) => setImmediate(() => {
+            client.on("message", message => {
+              console.log(String(message));
+              if (String(message) === "a") hang();
+            });
+            withTimeout(() => client._socket.push(Buffer.from([0x81, 1, 0x61, 0x81, 1, 0x62, 0x81, 1, 0x63])));
+          }));
+        `;
+        const { lines, exitCode } = await withVmTimeout(prelude =>
+          runScript({ specifier }, prelude + connectScript + script),
         );
         expect(lines).toEqual(["a", "ERR_SCRIPT_EXECUTION_TIMEOUT", "b", "c"]);
         expect(exitCode).toBe(0);

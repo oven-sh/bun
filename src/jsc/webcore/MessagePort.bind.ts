@@ -130,7 +130,7 @@ export const BroadcastChannel = b.class({
       ...js,
     },
     close: { rustName: "do_close" },
-    ref: { rustName: "do_ref" },
+    ref: { rustName: "do_ref", returns: b.self, passThis: true, answersThis: true },
     unref: { rustName: "do_unref", returns: b.self, passThis: true, answersThis: true },
     "@@inspectCustom": {
       args: { depth: b.any, options: b.any },

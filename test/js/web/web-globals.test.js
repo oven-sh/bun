@@ -1,12 +1,11 @@
 import { spawn } from "bun";
 import { describe, expect, it, test } from "bun:test";
-import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir, withoutAggressiveGC } from "harness";
+import { bunEnv, bunExe, isLinux, isMacOS, isWindows, tempDir, withoutAggressiveGC, withVmTimeout } from "harness";
 import { spawn as nodeSpawn } from "node:child_process";
 import { once } from "node:events";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { text } from "node:stream/consumers";
-import { runInNewContext } from "node:vm";
 import storesThatEndInADefinition from "../bun/jsc/stores-that-end-in-a-definition-fixture.js";
 
 test("exists", () => {
@@ -802,31 +801,29 @@ test("event.target is the object that dispatched the event, also after a collect
   expect(events.map(it => [it.target.tag, it.target instanceof Target])).toEqual(events.map((_, tag) => [tag, true]));
 });
 
-test.each([
-  [
-    "dispatchEvent()",
-    () => new EventTarget(),
-    (it, listener) => it.addEventListener("a", listener),
-    `it.dispatchEvent(new Event("a"))`,
-  ],
-  [
-    "abort()",
-    () => new AbortController(),
-    (it, listener) => it.signal.addEventListener("abort", listener),
-    `it.abort()`,
-  ],
-])("a timeout of node:vm in a listener ends the script that called %s", (_, create, listen, fire) => {
-  const it = create();
-  const log = [];
-  listen(it, () => {
-    log.push("first");
-    for (;;);
+const runWithVmTimeout = script =>
+  withVmTimeout(async prelude => {
+    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", prelude + script], env: bunEnv, stderr: "inherit" });
+    return { stdout: await proc.stdout.text(), exitCode: await proc.exited };
   });
-  listen(it, () => log.push("second"));
-  expect(() => runInNewContext(`${fire}; log.push("after");`, { it, log, Event }, { timeout: 200 })).toThrow(
-    expect.objectContaining({ code: "ERR_SCRIPT_EXECUTION_TIMEOUT" }),
+
+test.concurrent.each([
+  ["dispatchEvent()", `target = new EventTarget()`, `target.dispatchEvent(new Event("abort"))`, ""],
+  ["abort()", `controller = new AbortController(), target = controller.signal`, `controller.abort()`, "second\n"],
+])("a timeout of node:vm in a listener ends the script that called %s", async (_, declare, fire, later) => {
+  const result = await runWithVmTimeout(
+    `const ${declare};
+     target.addEventListener("abort", () => {
+       console.log("first");
+       hang();
+     });
+     target.addEventListener("abort", () => console.log("second"));
+     withTimeout(() => {
+       ${fire};
+       console.log("after");
+     });`,
   );
-  expect(log).toEqual(["first"]);
+  expect(result).toEqual({ stdout: "first\nERR_SCRIPT_EXECUTION_TIMEOUT\n" + later, exitCode: 0 });
 });
 
 test.concurrent("a handleEvent that is not callable is reported, not an error that has been caught", async () => {
@@ -850,28 +847,19 @@ test.concurrent("a handleEvent that is not callable is reported, not an error th
 });
 
 test.concurrent("a timeout of node:vm in the handler of what a listener throws ends the script", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `process.on("uncaughtException", () => {
-         console.log("handler");
-         for (;;);
-       });
-       const target = new EventTarget();
-       target.addEventListener("a", () => {
-         throw new Error("thrown");
-       });
-       const fire = () => target.dispatchEvent(new Event("a"));
-       try {
-         require("node:vm").runInNewContext("fire(); log('after')", { fire, log: console.log }, { timeout: 200 });
-       } catch (error) {
-         console.log(error.code);
-       }`,
-    ],
-    env: bunEnv,
-    stderr: "inherit",
-  });
-  expect(await proc.stdout.text()).toBe("handler\nERR_SCRIPT_EXECUTION_TIMEOUT\n");
-  expect(await proc.exited).toBe(0);
+  const result = await runWithVmTimeout(
+    `process.on("uncaughtException", () => {
+       console.log("handler");
+       hang();
+     });
+     const target = new EventTarget();
+     target.addEventListener("a", () => {
+       throw new Error("thrown");
+     });
+     withTimeout(() => {
+       target.dispatchEvent(new Event("a"));
+       console.log("after");
+     });`,
+  );
+  expect(result).toEqual({ stdout: "handler\nERR_SCRIPT_EXECUTION_TIMEOUT\n", exitCode: 0 });
 });

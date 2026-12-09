@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { watch, writeFileSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir, tmpdirSync } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir, tmpdirSync, withVmTimeout } from "harness";
 import { tmpdir } from "os";
 import { join } from "path";
 
@@ -362,28 +362,18 @@ test("a listener that is added to a dependent signal while its source is aborted
 });
 
 describe.concurrent("after a timeout of node:vm in an abort listener", () => {
-  async function run(script: string) {
-    const prelude = `
-      const withTimeout = f => {
-        try {
-          require("node:vm").runInNewContext("f()", { f }, { timeout: 100 });
-        } catch (error) {
-          console.log(error.code);
-        }
-      };
-      const spin = () => {
-        for (;;);
-      };`;
-    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", prelude + script], env: bunEnv, stderr: "pipe" });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    return { lines: stdout.trim().split("\n"), stderr, exitCode };
-  }
+  const run = (script: string) =>
+    withVmTimeout(async prelude => {
+      await using proc = Bun.spawn({ cmd: [bunExe(), "-e", prelude + script], env: bunEnv, stderr: "pipe" });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { lines: stdout.trim().split("\n"), stderr, exitCode };
+    });
 
   test("a dependent signal still tells its listeners and its pipe", async () => {
     const result = await run(`
       const controller = new AbortController();
       const signal = AbortSignal.any([controller.signal]);
-      controller.signal.onabort = spin;
+      controller.signal.onabort = hang;
       signal.onabort = () => console.log("dependent");
       const piped = new ReadableStream().pipeTo(new WritableStream(), { signal });
       withTimeout(() => controller.abort());
@@ -403,7 +393,7 @@ describe.concurrent("after a timeout of node:vm in an abort listener", () => {
       const server = Bun.serve({
         port: 0,
         fetch(request) {
-          request.signal.onabort = () => aborted++ || spin();
+          request.signal.onabort = () => aborted++ || hang();
           endings.push(request.text().catch(error => error.name));
           if (endings.length === 3) setImmediate(arrived.resolve);
           return new Promise(() => {});
@@ -428,7 +418,7 @@ describe.concurrent("after a timeout of node:vm in an abort listener", () => {
     const result = await run(`
       const controller = new AbortController();
       const signal = AbortSignal.any([controller.signal]);
-      controller.signal.addEventListener("abort", spin);
+      controller.signal.addEventListener("abort", hang);
       controller.signal.addEventListener("abort", () => console.log("second"));
       const started = () => new ReadableStream({ start: it => it.enqueue(new Uint8Array(1)) });
       const server = Bun.serve({ port: 0, fetch: () => new Response(started()) });
@@ -452,10 +442,11 @@ describe.concurrent("after a timeout of node:vm in an abort listener", () => {
     const result = await run(`
       const controller = new AbortController();
       const signal = AbortSignal.any([controller.signal]);
-      controller.signal.onabort = spin;
+      controller.signal.onabort = hang;
       fetch(Bun.serve({ port: 0, fetch() {} }).url, { signal }).catch(() => {});
       const cmd = [process.execPath, "-e", "setTimeout(console.log, 3000, 'alive')"];
-      Bun.spawn({ cmd, signal, stdout: "inherit" });
+      const child = Bun.spawn({ cmd, signal, stdout: "inherit" });
+      process.on("exit", code => code && child.kill());
       withTimeout(() => controller.abort());
       process.exit(0);`);
     expect(result).toEqual({ lines: ["ERR_SCRIPT_EXECUTION_TIMEOUT"], stderr: "", exitCode: 0 });
@@ -469,7 +460,7 @@ describe.concurrent("after a timeout of node:vm in an abort listener", () => {
       const server = Bun.serve({
         port: 0,
         fetch(request) {
-          request.signal.onabort = () => ++aborted === 2 && spin();
+          request.signal.onabort = () => ++aborted === 2 && hang();
           return new Response(new ReadableStream({ start: it => it.enqueue(new Uint8Array(1)), cancel }));
         },
       });
@@ -484,7 +475,7 @@ describe.concurrent("after a timeout of node:vm in an abort listener", () => {
 
   test("a writable stream is aborted", async () => {
     const result = await run(`
-      for (const onabort of [() => {}, spin]) {
+      for (const onabort of [() => {}, hang]) {
         const writer = new WritableStream({ start: it => void (it.signal.onabort = onabort) }).getWriter();
         await null;
         withTimeout(() => writer.abort("closed"));
@@ -505,7 +496,7 @@ describe.concurrent("after a timeout of node:vm in an abort listener", () => {
         },
         websocket: { open: it => opened.resolve(it), message() {}, close: () => console.log("close") },
       });
-      for (onabort of [() => {}, spin]) {
+      for (onabort of [() => {}, hang]) {
         opened = Promise.withResolvers();
         new WebSocket(server.url.href.replace("http", "ws"));
         const socket = await opened.promise;

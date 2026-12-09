@@ -362,7 +362,7 @@ fn basic_authorization_from_userinfo(userinfo: &[u8]) -> Vec<u8> {
     value
 }
 
-#[derive(thiserror::Error, Debug, strum::IntoStaticStr)]
+#[derive(thiserror::Error, Debug)]
 pub enum ForManifestError {
     #[error("OutOfMemory")]
     OutOfMemory,
@@ -376,11 +376,6 @@ impl From<ForManifestError> for crate::Error {
             ForManifestError::OutOfMemory => crate::Error::Alloc(bun_alloc::AllocError),
             ForManifestError::InvalidURL => crate::Error::InvalidURL,
         }
-    }
-}
-impl bun_core::output::ErrName for ForManifestError {
-    fn name(&self) -> &[u8] {
-        <&'static str>::from(self).as_bytes()
     }
 }
 

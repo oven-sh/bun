@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/a-test-run-reads-below-a-built-in-that-the-realm-lacks.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
   "aot/transpiler-parity-5.test.ts": {
     "default": 17000,
     "asan": 68000

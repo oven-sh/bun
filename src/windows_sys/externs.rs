@@ -329,6 +329,7 @@ impl FS_INFORMATION_CLASS {
     pub const FileFsVolumeInformation: Self = Self(1);
     pub const FileFsSizeInformation: Self = Self(3);
     pub const FileFsDeviceInformation: Self = Self(4);
+    pub const FileFsAttributeInformation: Self = Self(5);
 }
 
 /// `FILE_STANDARD_INFORMATION` (`wdm.h`).
@@ -457,6 +458,19 @@ pub struct FILE_FS_VOLUME_INFORMATION {
     pub VolumeLabel: [WCHAR; 1],
 }
 
+/// `FILE_FS_ATTRIBUTE_INFORMATION` (`ntifs.h`). `FileSystemName` is variable-length in the header;
+/// `FileSystemNameLength` is its full length in bytes, even where the buffer truncated it.
+#[repr(C)]
+pub struct FILE_FS_ATTRIBUTE_INFORMATION {
+    pub FileSystemAttributes: ULONG,
+    pub MaximumComponentNameLength: i32,
+    pub FileSystemNameLength: ULONG,
+    pub FileSystemName: [WCHAR; 16],
+}
+
+/// In `FILE_FS_ATTRIBUTE_INFORMATION::FileSystemAttributes` (`winnt.h`).
+pub const FILE_SUPPORTS_REPARSE_POINTS: ULONG = 0x0000_0080;
+
 // Layout asserts against the C headers (checked via clang on Windows). Gated on
 // `windows` because this crate is also compiled on LP64 targets where
 // `c_ulong` is 64-bit, which perturbs these offsets.
@@ -474,6 +488,7 @@ const _: () = {
     assert!(core::mem::size_of::<FILE_FS_SIZE_INFORMATION>() == 24);
     assert!(core::mem::size_of::<FILE_FS_DEVICE_INFORMATION>() == 8);
     assert!(core::mem::size_of::<FILE_FS_VOLUME_INFORMATION>() == 24);
+    assert!(core::mem::offset_of!(FILE_FS_ATTRIBUTE_INFORMATION, FileSystemName) == 12);
     assert!(core::mem::offset_of!(FILE_FS_VOLUME_INFORMATION, VolumeSerialNumber) == 8);
 };
 

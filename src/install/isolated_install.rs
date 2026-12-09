@@ -35,6 +35,8 @@ use bun_collections::{
     index_sort,
 };
 use bun_core::{Global, Output, fast_random, fmt as bun_fmt};
+#[cfg(windows)]
+use bun_install_types::NodeLinker::NodeLinker;
 use bun_paths::{self as paths, Path};
 use bun_semver as semver;
 use bun_sys::{self as sys, Fd};
@@ -1662,6 +1664,42 @@ fn check_link_entries(manager: &mut PackageManager, lockfile: &Lockfile, store: 
     }
 }
 
+/// Exits before the existing `node_modules` is moved aside if the project's file system has no links.
+#[cfg(windows)]
+fn check_file_system_has_links(store: &Store) {
+    let dependencies = store.entries.items_dependencies();
+    if dependencies.iter().all(|deps| deps.slice().is_empty())
+        // It can hold copies of the packages, which need no links.
+        || sys::directory_exists_at(Fd::cwd(), paths::path_literal!("node_modules/.bun"))
+            .unwrap_or(false)
+    {
+        return;
+    }
+    let top_level_dir = Path::from_top_level_dir();
+    let Some(file_system) = sys::windows::file_system_without_links(&top_level_dir) else {
+        return;
+    };
+    // A network file system can have links without saying so.
+    let mut probe = Path::from_top_level_dir();
+    probe.push_fmt(format_args!(".bun-link-{:x}", fast_random()));
+    let target = Path::from_parts(&[&top_level_dir, b"node_modules"]);
+    match sys::symlink_or_junction(&probe, &target, None) {
+        Ok(()) => {
+            let _ = installer::remove_link(&probe);
+        }
+        Err(err) if matches!(err.get_errno(), sys::E::EISDIR | sys::E::ENOTSUP) => {
+            crate::package_install::report_file_system_without_links(
+                &top_level_dir,
+                &file_system,
+                NodeLinker::Isolated,
+            );
+            Global::exit(1);
+        }
+        // Linking the packages reports it.
+        Err(_) => {}
+    }
+}
+
 /// Runs on main thread
 pub(crate) fn install_isolated_packages(
     manager: &mut PackageManager,
@@ -1687,6 +1725,8 @@ pub(crate) fn install_isolated_packages(
         manager.options.log_level.is_verbose(),
     )?;
     check_link_entries(manager, &*lockfile, &store);
+    #[cfg(windows)]
+    check_file_system_has_links(&store);
     if warn_incorrect_peers {
         let linked = linked_nodes(&store, &*lockfile)?;
         manager.warn_incorrect_peers(&peers_served_in(&store, &*lockfile, Some(&linked)));

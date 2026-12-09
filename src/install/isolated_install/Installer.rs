@@ -416,6 +416,12 @@ impl<'a> Installer<'a> {
         let pkg = (&pkg_name, &pkg_res_fmt);
 
         match err {
+            #[cfg(windows)]
+            TaskError::LinkPackage(err) | TaskError::SymlinkDependencies(err)
+                if report_without_links(err) =>
+            {
+                Output::err("ENOTSUP", "failed to link package: {}@{}", pkg);
+            }
             TaskError::LinkPackage(err) => {
                 Output::err(err.clone(), "failed to link package: {}@{}", pkg);
             }
@@ -2853,6 +2859,25 @@ pub(crate) fn remove_link(path: &ZStr) -> sys::Result<()> {
         }
     }
     sys::unlink(path)
+}
+
+/// If `err` is from a link on a file system that has none, explains it and returns true.
+#[cfg(windows)]
+fn report_without_links(err: &sys::Error) -> bool {
+    use crate::package_install::{file_system_without_links, report_file_system_without_links};
+
+    let Some(directory) = paths::dirname(&err.dest) else {
+        return false;
+    };
+    let Some(file_system) = file_system_without_links(directory, err) else {
+        return false;
+    };
+    report_file_system_without_links(
+        directory,
+        &file_system,
+        bun_install_types::NodeLinker::NodeLinker::Isolated,
+    );
+    true
 }
 
 /// EACCES/EPERM: FUSE (e.g. Android SDCARD) does not support hardlinks. ENOTSUP: nor does exFAT.

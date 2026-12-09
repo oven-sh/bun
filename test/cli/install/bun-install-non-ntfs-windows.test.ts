@@ -1,3 +1,4 @@
+// Volumes that are not NTFS. exFAT and FAT32 have neither symlinks nor junctions, and
 // `FileRenameInformationEx`, the NT rename class bun replaces `bun.lock` with,
 // is only implemented by NTFS, so exFAT and FAT32 volumes need the legacy
 // `FileRenameInformation` fallback. https://github.com/oven-sh/bun/issues/10169
@@ -150,6 +151,94 @@ describe.skipIf(!isElevatedWindows)("bun install on a non-NTFS Windows volume", 
     } finally {
       // The vdisk has to be detached before `dir`'s disposal can remove the
       // mount point and the backing .vhd; failures here are non-actionable.
+      diskpart(root, "detach.txt", [`select vdisk file="${vhd}"`, `detach vdisk`]);
+    }
+  }, 60_000); // diskpart creates, formats and mounts a volume
+
+  test("names the file system when a package cannot be linked on an exFAT volume", async () => {
+    using dir = tempDir("install-exfat", { cache: {}, volume: {} });
+    const root = String(dir);
+    const mount = join(root, "volume");
+    const vhd = join(root, "exfat.vhd");
+    const created = diskpart(root, "create.txt", [
+      `create vdisk file="${vhd}" maximum=64 type=expandable`,
+      `select vdisk file="${vhd}"`,
+      `attach vdisk`,
+      `create partition primary`,
+      `format fs=exfat quick`,
+      `assign mount="${mount}"`,
+    ]);
+    try {
+      expect(created).toEqual({ exitCode: 0, output: expect.any(String) });
+      expect(fileSystemOf(mount)).toBe("exFAT");
+
+      const install = async (name: string, files: Record<string, object>, linker: string, cache: string) => {
+        const project = join(mount, name);
+        mkdirSync(project);
+        for (const [path, json] of Object.entries(files)) {
+          mkdirSync(join(project, path, ".."), { recursive: true });
+          writeFileSync(join(project, path), JSON.stringify(json));
+        }
+        copyFileSync(join(import.meta.dir, "bar-0.0.2.tgz"), join(project, "bar-0.0.2.tgz"));
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), "install", `--linker=${linker}`],
+          cwd: project,
+          env: { ...bunEnv, BUN_INSTALL_CACHE_DIR: cache },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        // The isolated linker tries to create this link first.
+        expect(readdirSync(project).filter(entry => entry.startsWith(".bun-link"))).toEqual([]);
+        return { project, stderr, exitCode };
+      };
+
+      const cache = join(root, "cache");
+      const workspaces = {
+        "package.json": { name: "root", workspaces: ["packages/*"], dependencies: { a: "workspace:*" } },
+        "packages/a/package.json": { name: "a", version: "1.0.0" },
+        "packages/b/package.json": { name: "b", version: "1.0.0" },
+        "node_modules/existing/package.json": { name: "existing" },
+      };
+      const link = {
+        "package.json": { name: "root", dependencies: { a: "link:./a" } },
+        "a/package.json": { name: "a", version: "1.0.0" },
+      };
+      const tarball = { "package.json": { name: "root", dependencies: { bar: "file:./bar-0.0.2.tgz" } } };
+
+      await Promise.all([
+        ...(
+          [
+            ["workspaces-hoisted", workspaces, "hoisted"],
+            ["workspaces-isolated", workspaces, "isolated"],
+            ["link-hoisted", link, "hoisted"],
+            ["link-isolated", link, "isolated"],
+            ["tarball-isolated", tarball, "isolated"],
+          ] as const
+        ).map(async ([name, files, linker]) => {
+          const { project, stderr, exitCode } = await install(name, files, linker, cache);
+          expect({ name, stderr, reports: stderr.split("its file system (exFAT)").length - 1, exitCode }).toEqual({
+            name,
+            stderr: expect.not.stringContaining("EISDIR"),
+            reports: 1,
+            exitCode: 1,
+          });
+          // The isolated linker leaves node_modules alone.
+          if (name === "workspaces-isolated") {
+            expect(readdirSync(join(project, "node_modules"))).toEqual(["existing"]);
+          }
+        }),
+        // What the error suggests works, with the cache on the same volume too.
+        ...[
+          ["tarball-hoisted", cache],
+          ["tarball-hoisted-cache", join(mount, "cache")],
+        ].map(async ([name, cacheDir]) => {
+          const { project, stderr, exitCode } = await install(name, tarball, "hoisted", cacheDir);
+          expect({ name, stderr, exitCode }).toEqual({ name, stderr: expect.any(String), exitCode: 0 });
+          expect(existsSync(join(project, "node_modules", "bar", "package.json"))).toBe(true);
+        }),
+      ]);
+    } finally {
       diskpart(root, "detach.txt", [`select vdisk file="${vhd}"`, `detach vdisk`]);
     }
   }, 60_000); // diskpart creates, formats and mounts a volume

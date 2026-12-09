@@ -170,6 +170,7 @@ impl_nt_information!(FILE_INFORMATION_CLASS:
     FILE_STAT_BASIC_INFORMATION = FileStatBasicInformation,
 );
 impl_nt_information!(FS_INFORMATION_CLASS:
+    FILE_FS_ATTRIBUTE_INFORMATION = FileFsAttributeInformation,
     FILE_FS_DEVICE_INFORMATION = FileFsDeviceInformation,
     FILE_FS_SIZE_INFORMATION = FileFsSizeInformation,
     FILE_FS_VOLUME_INFORMATION = FileFsVolumeInformation,

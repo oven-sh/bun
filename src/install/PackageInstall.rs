@@ -1,9 +1,13 @@
 use core::cell::Cell;
+#[cfg(windows)]
+use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use bun_collections::{ArrayHashMap, DynamicBitSet};
 use bun_core::strings;
 use bun_core::{MutableString, ZStr};
+#[cfg(windows)]
+use bun_install_types::NodeLinker::NodeLinker;
 #[cfg(windows)]
 use bun_paths::OSPath;
 use bun_paths::{self as path, OSPathSlice};
@@ -354,6 +358,46 @@ fn long_os_path(parts: &[&[u8]]) -> OSPath {
     let mut path = OSPath::from_parts(parts);
     path.make_long_path();
     path
+}
+
+/// The file system of `directory`, if `err`, from creating a link in it, means that the file system
+/// has no links.
+#[cfg(windows)]
+pub(crate) fn file_system_without_links(directory: &[u8], err: &sys::Error) -> Option<String> {
+    // The volume reports `ERROR_INVALID_FUNCTION`, which maps to `EISDIR`.
+    if !matches!(err.get_errno(), sys::E::EISDIR | sys::E::ENOTSUP) {
+        return None;
+    }
+    sys::windows::file_system_without_links(&path::Path::from(directory))
+}
+
+/// Only the first call prints.
+#[cfg(windows)]
+pub(crate) fn report_file_system_without_links(
+    directory: &[u8],
+    file_system: &str,
+    linker: NodeLinker,
+) {
+    static REPORTED: AtomicBool = AtomicBool::new(false);
+    if REPORTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    bun_core::output::err_generic(
+        "cannot create links in \"{}\": its file system ({}) supports neither symlinks nor junctions",
+        (
+            bun_core::fmt::escape_control_chars(directory),
+            bun_core::fmt::escape_control_chars(file_system.as_bytes()),
+        ),
+    );
+    bun_core::note!(
+        "workspaces, \"link:\" dependencies and the isolated linker need links, for example on a local NTFS or ReFS volume"
+    );
+    if linker == NodeLinker::Isolated {
+        bun_core::note!(
+            "without workspaces and \"link:\" dependencies, --linker=hoisted does not need links"
+        );
+    }
+    bun_core::output::flush();
 }
 
 /// Open a directory handle relative to `dir`.
@@ -1830,6 +1874,19 @@ impl<'a> PackageInstall<'a> {
                             Err(e) => err = e,
                             Ok(_) => break 'brk,
                         }
+                    }
+
+                    let directory = &self.node_modules.path;
+                    if let Some(file_system) = file_system_without_links(directory, &err) {
+                        report_file_system_without_links(
+                            directory,
+                            &file_system,
+                            NodeLinker::Hoisted,
+                        );
+                        return InstallResult::fail(
+                            bun_errno::SystemErrno::ENOTSUP.into(),
+                            Step::LinkingDependency,
+                        );
                     }
 
                     return InstallResult::fail(

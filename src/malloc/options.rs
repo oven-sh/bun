@@ -81,20 +81,16 @@ const OTHER_NAMES: [(&str, Opt); 6] = [
     ("reset_delay", Opt::PurgeDelay),
 ];
 
-/// Sizes and pace: nothing that prints, writes a file or changes what is checked. Some no longer have an effect.
+/// Sizes and pace: nothing that prints, writes a file or changes what is checked.
 const ALLOWED_IN_LOCKED_ENVIRONMENT: &[&str] = &[
     "mimalloc_allow_thp",
     "mimalloc_arena_eager_commit",
     "mimalloc_arena_purge_mult",
     "mimalloc_arena_reserve",
-    "mimalloc_generic_collect",
     "mimalloc_minimal_purge_size",
-    "mimalloc_page_full_retain",
     "mimalloc_purge_decommits",
     "mimalloc_purge_delay",
     "mimalloc_purge_holes",
-    "mimalloc_purge_holes_eager_zero",
-    "mimalloc_purge_holes_full_every",
     "mimalloc_purge_holes_large_floor",
     "mimalloc_purge_holes_large_floor_epochs",
     "mimalloc_purge_holes_min_interval",

@@ -5235,6 +5235,168 @@ const tables: [title: string, config: object | undefined, rows: Row[]][] = [
     ],
   ],
   [
+    'no-unused-vars says "only used as a type" for `typeof` in a type and for a parameter in its function\'s type predicate',
+    { "categories": { "correctness": "off" }, "rules": { "no-unused-vars": "error" } },
+    [
+      [
+        "ts",
+        "declare function make<T>(): T;\nconst A = make<A>();\ntype A = { a: 1 };",
+        [
+          "eslint(no-unused-vars) | Type alias 'A' is declared but never used. Unused type aliases should start with a '_'. | Consider removing this declaration. | 37+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "declare function make<T>(): T;\nconst L = make<L>();\ninterface L { a: 1 }",
+        [
+          "eslint(no-unused-vars) | Interface 'L' is declared but never used. Unused interfaces should start with a '_'. | Consider removing this declaration. | 37+1 'L' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "const A = 1;\ntype A = { next: A | null };",
+        [
+          "eslint(no-unused-vars) | Type alias 'A' is declared but never used. Unused type aliases should start with a '_'. | Consider removing this declaration. | 6+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "declare function make<T>(): T;\nconst { A } = make<{ A: A }>();\ntype A = 1;",
+        [
+          "eslint(no-unused-vars) | Type alias 'A' is declared but never used. Unused type aliases should start with a '_'. | Consider removing this declaration. | 39+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "declare function make<T>(): T;\nconst E = make<E.a>();\nnamespace E { export type a = 1; }",
+        [
+          "eslint(no-unused-vars) | Variable 'E' is declared but never used. Unused variables should start with a '_'. | Consider removing this declaration. | 37+1 'E' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "let x = 1;\nexport function f(y: unknown): x is string { return !!y; }",
+        [
+          "eslint(no-unused-vars) | Variable 'x' is declared but never used. Unused variables should start with a '_'. | Consider removing this declaration. | 4+1 'x' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "export function f(x: unknown) { return (y: unknown): x is string => !!y; }",
+        [
+          "eslint(no-unused-vars) | Parameter 'x' is declared but never used. Unused parameters should start with a '_'. | Consider removing this parameter. | 18+1 'x' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "export function f(x: unknown): (y: unknown) => x is string { return (y): y is string => !!y; }",
+        [
+          "eslint(no-unused-vars) | Parameter 'x' is declared but never used. Unused parameters should start with a '_'. | Consider removing this parameter. | 18+1 'x' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "export function f(A: number): void { var A: number; type A = { next: A | null }; }",
+        [
+          "eslint(no-unused-vars) | Parameter 'A' is declared but never used. Unused parameters should start with a '_'. | Consider removing this parameter. | 18+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "const x: typeof x = null!;",
+        [
+          "eslint(no-unused-vars) | Variable is declared but only used as a type. Unused variables should start with a '_'. | Consider removing this declaration. | 6+1 'x' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "const o: typeof o.a = null!;",
+        [
+          "eslint(no-unused-vars) | Variable is declared but only used as a type. Unused variables should start with a '_'. | Consider removing this declaration. | 6+1 'o' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "export function f(x: unknown): x is string { return true; }",
+        [
+          "eslint(no-unused-vars) | Parameter 'x' is declared but only used as a type. Unused parameters should start with a '_'. | Consider removing this parameter. | 18+1 'x' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "export function f(x: unknown): asserts x {}",
+        [
+          "eslint(no-unused-vars) | Parameter 'x' is declared but only used as a type. Unused parameters should start with a '_'. | Consider removing this parameter. | 18+1 'x' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "export function f({ x }: { x: unknown }): x is string { return true; }",
+        [
+          "eslint(no-unused-vars) | Parameter 'x' is declared but only used as a type. Unused parameters should start with a '_'. | Consider removing this parameter. | 20+1 'x' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "export function f(x: typeof x) {}",
+        [
+          "eslint(no-unused-vars) | Parameter 'x' is declared but only used as a type. Unused parameters should start with a '_'. | Consider removing this parameter. | 18+1 'x' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "let a: typeof a;\na = 1;",
+        [
+          "eslint(no-unused-vars) | Variable 'a' is assigned a value but never used. Unused variables should start with a '_'. | Did you mean to use this variable? | 4+1 'a' is declared here | 17+1 it was last assigned here",
+        ],
+      ],
+    ],
+  ],
+  [
+    'no-unused-vars with reportVarsOnlyUsedAsTypes says "only used as a type" for `typeof` in a type',
+    {
+      "categories": { "correctness": "off" },
+      "rules": { "no-unused-vars": ["error", { "reportVarsOnlyUsedAsTypes": true }] },
+    },
+    [
+      [
+        "ts",
+        "const a = 1;\nexport type T = typeof a;",
+        [
+          "eslint(no-unused-vars) | Variable is declared but only used as a type. | Consider removing this declaration. | 6+1 'a' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "const o = { a: 1 };\nexport type T = typeof o.a;",
+        [
+          "eslint(no-unused-vars) | Variable is declared but only used as a type. | Consider removing this declaration. | 6+1 'o' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "let a = 1;\na = 2;\nexport type T = typeof a;",
+        [
+          "eslint(no-unused-vars) | Variable 'a' is assigned a value but never used. | Did you mean to use this variable? | 4+1 'a' is declared here | 11+1 it was last assigned here",
+        ],
+      ],
+      [
+        "ts",
+        "function g(p: number) { type Q = typeof p; const r: Q = 1; return r; }\nexport { g };",
+        [
+          "eslint(no-unused-vars) | Parameter 'p' is declared but only used as a type. | Consider removing this parameter. | 11+1 'p' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "declare function make<T>(): T;\nconst A = make<A>();\ntype A = { a: 1 };",
+        [
+          "eslint(no-unused-vars) | Type alias 'A' is declared but never used. | Consider removing this declaration. | 37+1 'A' is declared here",
+        ],
+      ],
+    ],
+  ],
+  [
     "no-unused-vars doesn't count JSX as a use of React",
     { "categories": { "correctness": "off" }, "rules": { "no-unused-vars": "error" } },
     [

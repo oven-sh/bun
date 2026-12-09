@@ -8,7 +8,7 @@ use bun_lint::utils::oxlint::AmbientAncestors;
 use bun_lint::utils::ts_scope::{
     SymbolSet, UsedMarks, Variable, VariableAnalysis, collect_unused_variables, collect_variables,
     has_rest_sibling, is_defined_in_array_pattern, is_referenced_in_array_pattern,
-    is_type_only_reference, is_used_global_variable,
+    is_type_only_reference, is_used_global_variable, reference_contains_type_query,
 };
 use bun_lint::utils::ts_utils::is_definition_file;
 use bun_lint_eslint::rules::no_unused_vars::{
@@ -405,6 +405,23 @@ fn oxlint_is_in_own_declaration(variable: Variable, reference: Reference) -> boo
         None => None,
     };
     declaration.is_some_and(|it| it.span().contains(reference.span()))
+}
+
+/// oxlint's `is_used_in_return_type_predicate`: `variable` is a parameter, and the return type of its function is
+/// `x is T` or `asserts x` with its name.
+fn oxlint_is_used_in_return_type_predicate(variable: Variable) -> bool {
+    let Some(Declaration::Param(pat)) = variable.defs().next() else {
+        return false;
+    };
+    let parameter = Node::Pat(pat).ancestors().find_map(|it| match it {
+        Node::Param(parameter) => Some(parameter),
+        _ => None,
+    });
+    parameter
+        .and_then(Param::func)
+        .and_then(Func::return_type)
+        .and_then(TypeNode::predicate_param)
+        .is_some_and(|it| it.bytes() == variable.name().bytes())
 }
 
 /// True if oxlint 1.87 doesn't report `variable` because of how it's declared: its rule's `should_skip_symbol`,
@@ -1495,8 +1512,8 @@ impl NoUnusedVars {
         }
     }
 
-    /// oxlint's text for `variable` where typescript-eslint's message is `message`.
-    fn oxlint_text(&self, variable: Variable, message: &'static Message) -> Vec<u8> {
+    /// oxlint's text for `variable`: unused, or with `is_used_ignored` used although its name matches an ignore pattern.
+    fn oxlint_text(&self, variable: Variable, is_used_ignored: bool) -> Vec<u8> {
         let name = variable.name().bytes();
         let (pronoun, plural) = oxlint_pronoun_for_symbol(variable);
         let message_text = |what: &str, hint: &str| {
@@ -1511,10 +1528,9 @@ impl NoUnusedVars {
             ]
             .concat()
         };
-        if message.id == USED_IGNORED_VAR.id {
+        if is_used_ignored {
             return message_text("marked as ignored but is used", "");
         }
-        let is_only_used_as_type = message.id == USED_ONLY_AS_TYPE.id;
         let hint_for_vars =
             || self.oxlint_hint(self.base.vars_ignore_pattern.as_ref(), true, plural);
         match variable.defs().next() {
@@ -1532,6 +1548,8 @@ impl NoUnusedVars {
                         self.oxlint_hint(self.base.args_ignore_pattern.as_ref(), true, "parameters")
                     }
                 };
+                let is_only_used_as_type = oxlint_is_used_in_return_type_predicate(variable)
+                    || variable.references().any(reference_contains_type_query);
                 let what: &[u8] = match is_only_used_as_type {
                     true => b"' is declared but only used as a type.",
                     false => b"' is declared but never used.",
@@ -1546,20 +1564,28 @@ impl NoUnusedVars {
                     plural,
                 ),
             ),
-            Some(Declaration::Var(_))
-                if variable
-                    .references()
-                    .any(|it| it.is_write() && !it.is_init()) =>
-            {
-                message_text("assigned a value but never used", &hint_for_vars())
+            Some(Declaration::Var(_)) => {
+                // oxlint's `has_reference_used_as_type_query`: only `typeof a` in a type makes it "used as a type".
+                let (mut is_assigned, mut is_in_type_query) = (false, false);
+                for it in variable.references() {
+                    is_assigned = it.is_write() && !it.is_init();
+                    if is_assigned {
+                        break;
+                    }
+                    is_in_type_query |= reference_contains_type_query(it);
+                }
+                match (is_assigned, is_in_type_query) {
+                    (true, _) => message_text("assigned a value but never used", &hint_for_vars()),
+                    (false, true) => [
+                        pronoun.as_bytes(),
+                        b" is declared but only used as a type.",
+                        hint_for_vars().as_bytes(),
+                    ]
+                    .concat(),
+                    (false, false) => message_text("declared but never used", &hint_for_vars()),
+                }
             }
-            Some(Declaration::Var(_)) if is_only_used_as_type => [
-                pronoun.as_bytes(),
-                b" is declared but only used as a type.",
-                hint_for_vars().as_bytes(),
-            ]
-            .concat(),
-            Some(Declaration::Var(_) | Declaration::TypeParam(_)) => {
+            Some(Declaration::TypeParam(_)) => {
                 message_text("declared but never used", &hint_for_vars())
             }
             _ => message_text("declared but never used", ""),
@@ -1786,7 +1812,10 @@ impl NoUnusedVars {
         }
         if is_oxlint {
             report = report
-                .data("text", self.oxlint_text(unused_var, message))
+                .data(
+                    "text",
+                    self.oxlint_text(unused_var, message.id == USED_IGNORED_VAR.id),
+                )
                 .help_with(|| self.oxlint_help(unused_var, message))
                 .labels_with(|labels| {
                     let def = unused_var

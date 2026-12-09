@@ -495,6 +495,13 @@ fn is_identity_of_reference(identity: RecursionId) -> bool {
     matches!(identity.0, 1 | 5)
 }
 
+/// The number of the first push of `t` on either stack.
+#[inline]
+fn pushed_at(t: TypeId, stacks: [&[(TypeId, u32)]; 2]) -> Option<u32> {
+    let first = |stack: &[(TypeId, u32)]| Some(stack.iter().find(|it| it.0 == t)?.1);
+    stacks.into_iter().filter_map(first).min()
+}
+
 /// Returns one of 64 bits for `identity`.
 #[inline]
 fn identity_bit(identity: RecursionId) -> u64 {
@@ -5381,96 +5388,144 @@ impl<'p, 's> Checker<'p, 's> {
     /// stack. True if `max_depth` of them are each at least as new as the one before. No two are ordered once too few
     /// are left for that.
     fn has_as_many_newer(
-        &self,
+        &mut self,
         matching: &[TypeId],
         identity: RecursionId,
         stacks: [&[(TypeId, u32)]; 2],
         max_depth: usize,
     ) -> bool {
-        let mut count = 0;
-        let mut last = None;
-        for (i, &on_stack) in matching.iter().enumerate() {
+        if matching.len() < max_depth {
+            return false;
+        }
+        self.note_types_obtained_in_visit();
+        let mut count = 1;
+        // The entries from here to the one before `on_stack` are each at least as new as the one before.
+        let mut run = 0;
+        for i in 1..matching.len() {
             if count + matching.len() - i < max_depth {
                 return false;
             }
-            if last.is_none_or(|last| self.is_at_least_as_new(on_stack, last, identity, stacks)) {
+            if self.is_at_least_as_new(matching[i], &matching[run..i], identity, stacks) {
                 count += 1;
                 if count >= max_depth {
                     return true;
                 }
+            } else {
+                run = i;
             }
-            last = Some(on_stack);
         }
-        false
+        count >= max_depth
     }
 
-    /// True if `t.id >= last.id` in tsgo, for `isDeeplyNestedType`. `identity` is the recursion identity that both have.
-    /// Height doesn't order two instantiations with the same height. Counting each as newer than the other would cut
-    /// off a comparison that only swaps the same two types between the source stack and the target stack. tsgo creates
-    /// an instantiation when a comparison first reaches it, and the target's before the source's, so the type that was
-    /// pushed first is the older one. Push numbers grow with every level, and a level's target has a lower one than its
-    /// source. No two entries share one, so of two different types with the same height, exactly one is newer.
+    /// True if `t.id >= last.id` in tsgo, for `isDeeplyNestedType`, where `last` is the last of `run`. `identity` is the
+    /// recursion identity that both have, and every entry of `run` is at least as new as the one before it.
     ///
-    /// A lower type is older if `last` is built from it, as a walk into a finite type meets its parts, or if a
-    /// declaration says it, as tsgo checks the declaration first. Any other lower type that was pushed later is an
-    /// instantiation the comparison made after `last`: the member `Deep<R[K]>` of `Deep<R>`, or `Exclude<A, 3>` for the
-    /// constraint of `Exclude<Exclude<A, 2>, 3>`. A reference or a tuple is the exception. Whether one counts at all
-    /// depends on which of a type node and an instantiation made it first in this task (`Types::mark_from_type_node`),
-    /// and what is reported must not depend on which files share a task. So a lower one is always older.
+    /// tsgo creates the type of a type reference or of an expression when its check first gets there, so before any
+    /// type that a later comparison makes. A type that the check of the visited file has got is older than one that it
+    /// hasn't, and of two that it has got, the first one is the older.
+    ///
+    /// Otherwise height and push order decide. Height doesn't order two instantiations with the same height. Counting
+    /// each as newer than the other would cut off a comparison that only swaps the same two types between the source
+    /// stack and the target stack. tsgo creates an instantiation when a comparison first reaches it, and the target's
+    /// before the source's, so the type that was pushed first is the older one. Push numbers grow with every level, and
+    /// a level's target has a lower one than its source. No two entries share one, so of two different types with the
+    /// same height, exactly one is newer. Of two with different heights, the lower one is the newer only if
+    /// `is_lower_made_later`.
     fn is_at_least_as_new(
         &self,
         t: TypeId,
-        last: TypeId,
+        run: &[TypeId],
         identity: RecursionId,
         stacks: [&[(TypeId, u32)]; 2],
     ) -> bool {
-        let pushed = |t: TypeId| {
-            let first = |stack: &[(TypeId, u32)]| Some(stack.iter().find(|it| it.0 == t)?.1);
-            stacks.into_iter().filter_map(first).min()
+        let Some(&last) = run.last() else {
+            return true;
         };
-        t == last
-            || match self.types().nesting_order(t, last) {
-                std::cmp::Ordering::Greater => true,
-                std::cmp::Ordering::Equal => pushed(t) >= pushed(last),
-                std::cmp::Ordering::Less => {
-                    !is_identity_of_reference(identity)
-                        && pushed(t) > pushed(last)
-                        && !self.is_written_in_declaration(t, stacks)
-                        && !self.types().is_built_from(last, t)
-                }
+        if t == last {
+            return true;
+        }
+        let follows_push_order = !is_identity_of_reference(identity);
+        if follows_push_order {
+            match (self.obtained_at(t), self.obtained_at(last)) {
+                (Some(t), Some(last)) if t != last => return t > last,
+                (Some(_), None) => return false,
+                _ => {}
             }
+        }
+        match self.types().nesting_order(t, last) {
+            std::cmp::Ordering::Greater => {
+                !(follows_push_order && self.is_lower_made_later(last, &[t], stacks))
+            }
+            std::cmp::Ordering::Equal => pushed_at(t, stacks) >= pushed_at(last, stacks),
+            std::cmp::Ordering::Less => {
+                follows_push_order && self.is_lower_made_later(t, run, stacks)
+            }
+        }
     }
 
-    /// True if the entry pushed before `t` is a class, an interface, a type literal or a function type as it's declared,
-    /// in a file that's checked. `t` is then what a type node in that declaration says, and tsgo creates it when it
-    /// checks the declaration. What an instantiation holds is created when a comparison first asks for it, and so is
-    /// everything in a file that isn't checked.
-    fn is_written_in_declaration(&self, t: TypeId, stacks: [&[(TypeId, u32)]; 2]) -> bool {
-        let is_identity = |mapper| self.types().mapping(mapper).iter().all(|p| p.0 == p.1);
-        stacks.into_iter().any(|stack| {
-            let before = match stack.iter().position(|it| it.0 == t) {
-                Some(at) if at > 0 => stack[at - 1].0,
-                _ => return false,
-            };
-            let file = match self.data(before) {
-                TypeData::Ref { target, .. } => {
-                    let declared = self.p.declared_types.get(&self.task, target);
-                    declared
-                        .is_some_and(|it| it.0 == before)
-                        .then_some(target.file)
+    /// True if the comparison made `lower` after `higher`, the last of `older`, which is higher. That's so if `lower` was
+    /// pushed later, the check of the file hasn't got it before, and none of `older` is built from it: the member
+    /// `Deep<R[K]>` of `Deep<R>`, or `Exclude<A, 3>` for the constraint of `Exclude<Exclude<A, 2>, 3>`. A walk into a
+    /// finite type meets its parts, which are older than it, and so older than what is at least as new as it.
+    ///
+    /// The caller doesn't ask for a reference or a tuple. Whether one counts at all depends on whether a type node or an
+    /// instantiation asked for it first (`Types::mark_from_type_node`), and so on the files that the task has checked.
+    fn is_lower_made_later(
+        &self,
+        lower: TypeId,
+        older: &[TypeId],
+        stacks: [&[(TypeId, u32)]; 2],
+    ) -> bool {
+        let Some(&higher) = older.last() else {
+            return false;
+        };
+        pushed_at(lower, stacks) > pushed_at(higher, stacks)
+            && self.obtained_at(lower).is_none()
+            && !(older.iter().rev()).any(|&it| self.types().is_built_from(it, lower))
+    }
+
+    /// The place in `types_obtained_in_visit` of the first type that is `t`, or that has `t` as a type argument or as a
+    /// member of a union or an intersection: those exist before it does.
+    #[inline]
+    fn obtained_at(&self, t: TypeId) -> Option<u32> {
+        self.types_obtained_earlier.0.get(&t).copied()
+    }
+
+    /// Brings `types_obtained_earlier` up to date with `types_obtained_in_visit`.
+    fn note_types_obtained_in_visit(&mut self) {
+        let noted = self.types_obtained_earlier.1;
+        if noted == self.types_obtained_in_visit.len() {
+            return;
+        }
+        let mut obtained = std::mem::take(&mut self.types_obtained_earlier.0);
+        let mut waiting: SmallVec<[TypeId; 16]> = SmallVec::new();
+        for (place, &of_reference) in self.types_obtained_in_visit.iter().enumerate().skip(noted) {
+            waiting.push(of_reference);
+            while let Some(t) = waiting.pop() {
+                if obtained.contains_key(&t) {
+                    continue;
                 }
-                &TypeData::Anon {
-                    origin: Origin::TypeLiteral(file, _),
-                    mapper,
-                } => is_identity(mapper).then_some(file),
-                TypeData::Fns { decls, mapper } => decls
-                    .first()
-                    .filter(|_| is_identity(*mapper))
-                    .map(|it| it.0),
-                _ => None,
-            };
-            file.is_some_and(|file| self.reports_semantic_errors(file))
-        })
+                obtained.insert(t, place as u32);
+                match self.data(t) {
+                    TypeData::Union(parts) | TypeData::Intersection(parts) => {
+                        waiting.extend_from_slice(parts);
+                    }
+                    TypeData::Ref {
+                        args: TypeArguments::Given(arguments),
+                        ..
+                    }
+                    | TypeData::Tuple {
+                        elems: TypeArguments::Given(arguments),
+                        ..
+                    } => waiting.extend_from_slice(arguments),
+                    &TypeData::Anon { mapper, .. } | &TypeData::Fns { mapper, .. } => {
+                        waiting.extend(self.types().mapping(mapper).iter().map(|pair| pair.1));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.types_obtained_earlier = (obtained, self.types_obtained_in_visit.len());
     }
 
     /// Remembers what `normalized` has made of the deferred reference `t`, for `is_among_declared_aliases`.

@@ -836,6 +836,9 @@ impl Checker<'_, '_> {
         let before = (self.reported.len(), self.taints, self.non_cacheable_mark());
         let hir = self.hir(file);
         let referenced = self.type_from_node(file, node);
+        if self.task.file == Some(file) {
+            self.types_obtained_in_visit.push(referenced);
+        }
         // `getTypeParametersForTypeReferenceOrImport`
         let (args, sym) = match hir[node].kind {
             TypeNodeKind::Ref { name, args } if !args.is_empty() => {

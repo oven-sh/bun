@@ -1536,7 +1536,10 @@ impl<'s> Checker<'_, 's> {
             // `checkUnionOrIntersectionType`
             TypeNodeKind::Union(parts) | TypeNodeKind::Intersection(parts) => {
                 self.check_type_nodes(file, parts);
-                self.type_from_node(file, node);
+                let ty = self.type_from_node(file, node);
+                if self.task.file == Some(file) {
+                    self.types_obtained_in_visit.push(ty);
+                }
             }
             // `checkSignatureDeclaration`
             TypeNodeKind::Fn(func) => self.check_signature_declaration(file, func),

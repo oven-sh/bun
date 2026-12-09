@@ -1113,6 +1113,8 @@ impl<'s> Program<'s> {
             limits_in_earlier_files: 0,
             comparisons_of_deeply_nested_types: 0,
             references_of_declared_aliases: Default::default(),
+            types_obtained_in_visit: Vec::new(),
+            types_obtained_earlier: Default::default(),
             relations_of_this_task: Default::default(),
             relations_of_query: Default::default(),
             spare_relations_of_query: Vec::new(),
@@ -2616,6 +2618,12 @@ pub struct Checker<'p, 's> {
     /// without type parameters, since the visit of the file began. The number is `scopes_begun` when it last did. See
     /// `is_among_declared_aliases`.
     references_of_declared_aliases: FxHashMap<TypeId, u64>,
+    /// The types that the check of the visited file has got for its type references, for its union and intersection
+    /// types and for its expressions, in that order.
+    /// tsgo creates a type when its check first gets it. See `is_at_least_as_new`.
+    types_obtained_in_visit: Vec<TypeId>,
+    /// What `note_types_obtained_in_visit` has made of `types_obtained_in_visit`, and of how many entries of it.
+    types_obtained_earlier: (FxHashMap<TypeId, u32>, usize),
     /// How many times a base constraint was cut short, or an entry of `constraints_of_this_task` was read.
     constraint_cuts: std::cell::Cell<u64>,
     /// `Relation.size()`, indexed by `relate::Relation`: the entries of `relations` that this task has

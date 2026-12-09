@@ -677,6 +677,9 @@ impl<'p, 's> Checker<'p, 's> {
             && (self.task.file == Some(file) || !self.has_side_effect_for_check_file(file, e))
         {
             self.cache_type_of_expr(file, e, ty, stored);
+            if self.task.file == Some(file) {
+                self.types_obtained_in_visit.push(ty);
+            }
             if may_be_nested {
                 self.note_stored_by_nested_visit(Query::Expr(file, e));
             }

@@ -28,9 +28,9 @@ use bun_ast::Log;
 use bun_options_types::aot_options::AotOptions;
 use bun_resolver::package_names::{
     BuildPaths, FurtherPackageName, PackageName, PathAlias, add_hidden_names, add_written_names,
+    keep_names_of_entry_points, merge_further_names,
 };
 use bun_sema_driver::Libs;
-use bun_sort::SharedSort;
 use core::ptr::NonNull;
 pub use database_log::read_database_with_log;
 pub use metafile::{MetafileFiles, MetafileOutput, write_metafile, write_metafile_files};
@@ -82,7 +82,7 @@ pub struct AotBuild {
     pub names_plugin: bool,
     /// `Compilation::names_added_to_builtins`
     pub names_added_to_builtins: Vec<(u32, Vec<u8>)>,
-    /// `Resolver::find_further_package_names`
+    /// The names that lead to compiled files: `Resolver::find_package_names`, `Resolver::find_further_package_names`, and those that the build followed.
     pub further_package_names: Vec<FurtherPackageName>,
     /// `CompiledProgram::refused_data`
     pub refused_data: Vec<u8>,
@@ -97,7 +97,7 @@ pub struct AotBuild {
     pub starts_workers_from_unseen_code: bool,
     pub entry_points: Vec<AotEntryPoint>,
     pub root_directory: Vec<u8>,
-    /// The names of packages that lead to entry points. The positions are those in `entry_points`.
+    /// What the program writes where it starts a Worker, and the marks of names that are hidden. The positions are those in `entry_points`.
     pub package_names: Vec<PackageName>,
     /// "paths" and "baseUrl" of the tsconfig.json files of the program.
     pub path_aliases: Vec<PathAlias>,
@@ -236,8 +236,7 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             let written: Vec<BuildPaths<'_>> = written
                 .map(|it| paths(&it.source_path, &it.public_path))
                 .collect();
-            let names = found_beside_engine.of_entry_points_and_folders;
-            let names = add_written_names(names, &written, &entry_points);
+            let names = add_written_names(Vec::new(), &written, &entry_points);
             (names, found_beside_engine.path_aliases)
         }
         Ok(_) | Err(_) => (Vec::new(), Vec::new()),
@@ -265,20 +264,26 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
         false => package_names,
     };
     let further_package_names = match &result {
-        Ok(_) => found_beside_engine.further,
+        Ok(compilation) => {
+            let mut names = found_beside_engine.of_packages_and_folders;
+            if aot.hides_names() {
+                let entry_points = compilation.summary.entry_points.iter();
+                let entry_points: Vec<&[u8]> = entry_points.map(|it| &it.public_path[..]).collect();
+                names = keep_names_of_entry_points(names, &entry_points);
+            }
+            names.extend(found_beside_engine.further);
+            let followed = compilation.names_followed.iter();
+            names.extend(followed.map(|name| FurtherPackageName {
+                path: name.folder_and_name_as_written.clone(),
+                required: name.public_path_for_require.clone(),
+                imported: name.public_path_for_import.clone(),
+                hides_other_paths: false,
+            }));
+            // The executable takes its names in their order, each once.
+            merge_further_names(names)
+        }
         Err(_) => Vec::new(),
     };
-    let mut further_package_names = further_package_names;
-    if let Ok(compilation) = &result {
-        let followed = compilation.names_followed.iter();
-        further_package_names.extend(followed.map(|name| FurtherPackageName {
-            path: name.folder_and_name_as_written.clone(),
-            required: name.public_path_for_require.clone(),
-            imported: name.public_path_for_import.clone(),
-            hides_other_paths: false,
-        }));
-        further_package_names.shared_sort_by(|a, b| a.path.cmp(&b.path));
-    }
     drop(bundle);
     bun_sema_driver::wake_idle_region_threads();
 

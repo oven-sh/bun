@@ -79,7 +79,7 @@ pub struct FileFinder(Resolver<'static>);
 
 // SAFETY: one thread at a time holds it. What it points to belongs to the transpiler it was made from, which is not
 // written while it lives, or to every resolver of the process, which share it under their own locks.
-// Only `find` and `is_named_by_tsconfig` use the resolver, after replacing `log`, which borrows the transpiler's log.
+// Whoever uses the resolver replaces `log` first, which borrows the transpiler's log.
 unsafe impl Send for FileFinder {}
 
 impl FileFinder {
@@ -441,7 +441,7 @@ pub(crate) struct NamesWanted {
 
 #[derive(Default)]
 pub(crate) struct NamesOfPackages {
-    pub(crate) of_entry_points_and_folders: Vec<PackageName>,
+    pub(crate) of_packages_and_folders: Vec<FurtherPackageName>,
     pub(crate) path_aliases: Vec<PathAlias>,
     pub(crate) nearer: Vec<PackageName>,
     pub(crate) that_lead_outside: Vec<PackageName>,
@@ -663,21 +663,30 @@ impl SourceProvider for BundlerServices {
                 .resolver
         };
         let mut names = NamesOfPackages::default();
+        let root = pair(&wanted.root_directory, &self.context.module_prefix);
+        let levels = paths.levels_above_root;
+        // A program that runs in place asks the disk.
+        if !wanted.runs_in_place {
+            // A name leads to the file that the build took for it, under the conditions of the build.
+            self.with_file_finder(|finder| {
+                with_ast_scope(|_| {
+                    let found = finder.0.find_package_names(&files, &folders, root, levels);
+                    names.of_packages_and_folders = found;
+                    if wanted.loads_code_from_disk && !files.is_empty() {
+                        names.further = finder.0.find_further_package_names(&files, root);
+                    }
+                })
+            });
+        }
         with_ast_scope(|_| {
-            // A program that runs in place asks the disk, and one entry point is loaded by nobody.
+            // The aliases of a program with one entry point are not written down.
             if !wanted.runs_in_place && entry_points.len() > 1 {
-                names.of_entry_points_and_folders =
-                    resolver.find_package_names(&entry_points, &folders);
                 names.path_aliases = resolver.find_path_aliases(&folders);
             }
             if !wanted.runs_in_place {
-                names.nearer = resolver.find_nearer_packages(&folders);
+                names.nearer = resolver.find_nearer_packages(&folders, root, levels);
                 names.that_lead_outside =
                     resolver.find_names_that_lead_outside(&files, &entry_points);
-            }
-            if wanted.loads_code_from_disk && !files.is_empty() {
-                let root = pair(&wanted.root_directory, &self.context.module_prefix);
-                names.further = resolver.find_further_package_names(&files, root);
             }
         });
         *self.names_of_packages.lock() = names;

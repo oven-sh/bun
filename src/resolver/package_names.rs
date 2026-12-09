@@ -1,4 +1,4 @@
-//! What a build asks so that an executable finds its entry points by the names of their packages.
+//! What a build asks so that an executable finds its compiled files by the names of their packages.
 
 use bun_sort::SharedSort;
 use core::ops::DerefMut;
@@ -9,10 +9,10 @@ use bun_core::strings;
 use bun_paths::{Path, is_sep, to_portable};
 
 use crate::compiled_program::{
-    ENDS_SEARCH, LEADS_OUTSIDE, LEADS_OUTSIDE_AS_FOLDER, compare_source_paths,
-    public_path_from_root,
+    ENDS_SEARCH, GIVES_NAMES_BY_PATTERN, LEADS_OUTSIDE, LEADS_OUTSIDE_AS_FOLDER,
+    compare_source_paths, is_in_directory, public_path_from_root, sorts_before_directory_contents,
 };
-use crate::package_json::Package;
+use crate::package_json::{ExportsMap, Package};
 use crate::resolver::{Resolver, TSConfigRef, rewritten_file_extensions};
 
 /// A file or a folder: where it is on the disk of the build, and where in the executable.
@@ -28,7 +28,6 @@ pub struct PackageName {
     pub public_path: Vec<u8>,
     pub required: Option<u32>,
     pub imported: Option<u32>,
-    pub hides_other_paths: bool,
     pub is_hidden_from_require: bool,
     pub is_hidden_from_import: bool,
 }
@@ -50,13 +49,164 @@ pub struct PathAlias {
     pub is_base_url: bool,
 }
 
-/// A name that code from disk may ask for and that leads to a file of the program, which need not be an entry point: public paths.
+/// A name that leads to a compiled file of the program, which need not be an entry point: public paths.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct FurtherPackageName {
     pub path: Vec<u8>,
     pub required: Option<Vec<u8>>,
     pub imported: Option<Vec<u8>>,
+    /// The name is that of a package with `exports`: below it only what is written down is found.
     pub hides_other_paths: bool,
+}
+
+/// The files that `require` and `import` find under a name on the disk of the build, compiled or not.
+#[derive(Default)]
+struct FoundFiles {
+    required: Option<Vec<u8>>,
+    imported: Option<Vec<u8>>,
+}
+
+impl FoundFiles {
+    fn each(&self) -> impl Iterator<Item = &[u8]> {
+        let files = [&self.required, &self.imported].into_iter();
+        files.filter_map(|file| file.as_deref())
+    }
+}
+
+/// The compiled files, in the order of the paths of their sources.
+struct CompiledFiles<'a> {
+    by_source_path: Vec<BuildPaths<'a>>,
+}
+
+impl<'a> CompiledFiles<'a> {
+    fn new(files: &[BuildPaths<'a>]) -> CompiledFiles<'a> {
+        let mut by_source_path = files.to_vec();
+        // A file that an attribute asks for too stands a second time, under its path, a question mark and the name of the form. A name leads to the code.
+        by_source_path.shared_sort_by(|a, b| {
+            compare_source_paths(a.source_path, b.source_path)
+                .then(a.public_path.len().cmp(&b.public_path.len()))
+        });
+        by_source_path.dedup_by(|later, earlier| {
+            compare_source_paths(later.source_path, earlier.source_path).is_eq()
+        });
+        CompiledFiles { by_source_path }
+    }
+
+    fn public_path_of(&self, source_path: &[u8]) -> Option<&'a [u8]> {
+        let files = &self.by_source_path;
+        let position = files
+            .binary_search_by(|file| compare_source_paths(file.source_path, source_path))
+            .ok()?;
+        Some(files[position].public_path)
+    }
+
+    /// The path inside `directory` of each file below it, as a package.json writes it: `/lib/a.js`.
+    fn paths_below(&self, directory: &[u8]) -> impl Iterator<Item = Vec<u8>> {
+        let files = &self.by_source_path;
+        let start = files
+            .partition_point(|file| sorts_before_directory_contents(file.source_path, directory));
+        files[start..]
+            .iter()
+            .take_while(move |file| is_in_directory(file.source_path, directory))
+            .map(move |file| to_portable(&file.source_path[directory.len()..]).into_owned())
+    }
+
+    /// What is written down under `path` for a name that leads to `found`: of those files the compiled ones.
+    fn name(
+        &self,
+        path: Vec<u8>,
+        found: &FoundFiles,
+        hides_other_paths: bool,
+    ) -> FurtherPackageName {
+        let compiled = |file: &Option<Vec<u8>>| {
+            let public_path = self.public_path_of(file.as_deref()?)?;
+            Some(public_path.to_vec())
+        };
+        FurtherPackageName {
+            path,
+            required: compiled(&found.required),
+            imported: compiled(&found.imported),
+            hides_other_paths,
+        }
+    }
+}
+
+/// `names` in the order of their paths, each path once: of two with one path the first.
+pub fn merge_further_names(mut names: Vec<FurtherPackageName>) -> Vec<FurtherPackageName> {
+    names.shared_sort_by(|a, b| a.path.cmp(&b.path));
+    names.dedup_by(|later, earlier| later.path == earlier.path);
+    names
+}
+
+/// Of `names`, which are in the order of their paths, what leads to one of `entry_points`, their public paths: a name tells the path of the file that it leads to, and an executable that hides its sources tells the path of no other file.
+pub fn keep_names_of_entry_points(
+    mut names: Vec<FurtherPackageName>,
+    entry_points: &[&[u8]],
+) -> Vec<FurtherPackageName> {
+    let entry_point = |file: Option<Vec<u8>>| {
+        file.filter(|file| {
+            entry_points
+                .iter()
+                .any(|entry_point| *entry_point == &file[..])
+        })
+    };
+    for name in &mut names {
+        name.required = entry_point(name.required.take());
+        name.imported = entry_point(name.imported.take());
+    }
+    let leads_to_one =
+        |name: &FurtherPackageName| name.required.is_some() || name.imported.is_some();
+    let found: Vec<Vec<u8>> = names
+        .iter()
+        .filter(|name| leads_to_one(name))
+        .map(|name| name.path.clone())
+        .collect();
+    // A package still hides the paths that its `exports` do not list where one of them is found.
+    let holds_one = |name: &FurtherPackageName| {
+        let below = [&name.path[..], b"/"].concat();
+        let start = found.partition_point(|path| path[..] < below[..]);
+        let holds_name = found
+            .get(start)
+            .is_some_and(|path| path.starts_with(&below));
+        holds_name || entry_points.iter().any(|file| file.starts_with(&below))
+    };
+    names.retain(|name| leads_to_one(name) || (name.hides_other_paths && holds_one(name)));
+    names
+}
+
+/// The folders above the root directory of the build, up to the one that the mount of the executable stands for, each with its public path. One of them may hold a `node_modules` and no compiled file.
+fn list_folders_above_root(
+    root: BuildPaths<'_>,
+    levels_above_root: usize,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    // The build may spell the root directory with forward slashes, and `parent()` goes by those of the host.
+    let folder = bun_paths::to_native(root.source_path);
+    let mut folder = parent(bun_paths::without_trailing_sep(&folder));
+    let mut above = Vec::new();
+    for level in 1..=levels_above_root {
+        let Some(source_path) = folder else {
+            break;
+        };
+        let public_path =
+            public_path_from_root(root.public_path, levels_above_root, &b"../".repeat(level));
+        above.push((source_path.to_vec(), public_path));
+        folder = parent(source_path);
+    }
+    above
+}
+
+/// The subpaths under which the `exports` of a package may give the compiled file at `path` in it, which the resolver is then asked for: it gives a target that names no file its extension.
+fn list_subpaths_of_file(exports: &ExportsMap, path: &[u8]) -> Vec<Vec<u8>> {
+    let (folder, base) = path.split_at(path.len() - last_component(path).len());
+    let mut spellings = vec![path.to_vec()];
+    let other_names = list_other_names(base);
+    spellings.extend(other_names.iter().map(|name| [folder, &name[..]].concat()));
+    let by_exports = spellings.iter();
+    let mut subpaths: Vec<Vec<u8>> = by_exports
+        .flat_map(|spelling| exports.subpaths_that_lead_to(spelling))
+        .collect();
+    subpaths.push(path.to_vec());
+    subpaths
 }
 
 const NODE_MODULES: &[u8] = b"node_modules";
@@ -108,6 +258,28 @@ fn with_folders_above<'a>(folder: BuildPaths<'a>) -> impl Iterator<Item = BuildP
     })
 }
 
+/// `list_places`, and of `above_root`, which `list_folders_above_root` lists, those that it lacks.
+fn list_places_with<'a>(
+    folders: &[BuildPaths<'a>],
+    above_root: &'a [(Vec<u8>, Vec<u8>)],
+) -> Vec<BuildPaths<'a>> {
+    let mut places = list_places(folders);
+    let listed = places.len();
+    for (source_path, public_path) in above_root {
+        let is_listed = places[..listed]
+            .binary_search_by(|place| place.source_path.cmp(source_path))
+            .is_ok();
+        if !is_listed && last_component(source_path) != NODE_MODULES {
+            places.push(BuildPaths {
+                source_path,
+                public_path,
+            });
+        }
+    }
+    places.shared_sort();
+    places
+}
+
 /// The folders and those above them, but for `node_modules` folders. A folder comes after those above it.
 fn list_places<'a>(folders: &[BuildPaths<'a>]) -> Vec<BuildPaths<'a>> {
     let mut places: Vec<BuildPaths<'a>> = folders
@@ -156,7 +328,6 @@ pub fn add_written_names(
             public_path: to_portable(name.public_path).into_owned(),
             required: Some(position as u32),
             imported: Some(position as u32),
-            hides_other_paths: false,
             is_hidden_from_require: false,
             is_hidden_from_import: false,
         });
@@ -206,19 +377,16 @@ impl Resolver<'_> {
         SetForScope::new(self, |this| &mut this.prefer_module_field, false)
     }
 
-    fn find_entry_point_named(
-        &mut self,
-        folder: &[u8],
-        specifier: &'static [u8],
-        kind: ImportKind,
-        entry_points: &[BuildPaths<'_>],
-    ) -> Option<u32> {
-        let found = self.resolve(folder, specifier, kind).ok()?;
-        let path = found.path_pair.primary.text();
-        let position = entry_points
-            .iter()
-            .position(|entry_point| compare_source_paths(entry_point.source_path, path).is_eq());
-        position.map(|index| index as u32)
+    /// The file that `bun run` finds under `specifier` from `folder`, for each kind of load.
+    fn find_files_named(&mut self, folder: &[u8], specifier: &'static [u8]) -> FoundFiles {
+        let mut find = |kind: ImportKind| {
+            let found = self.resolve(folder, specifier, kind).ok()?;
+            Some(found.path_pair.primary.text().to_vec())
+        };
+        FoundFiles {
+            required: find(ImportKind::Require),
+            imported: find(ImportKind::Dynamic),
+        }
     }
 
     /// What code from disk finds by the name of a package of the program, and by the name of the program itself, wherever that code lies: names below the root directory.
@@ -227,11 +395,7 @@ impl Resolver<'_> {
         files: &[BuildPaths<'_>],
         root: BuildPaths<'_>,
     ) -> Vec<FurtherPackageName> {
-        let mut public_paths: Vec<(&[u8], &[u8])> = files
-            .iter()
-            .map(|file| (file.source_path, file.public_path))
-            .collect();
-        public_paths.shared_sort_by(|a, b| compare_source_paths(a.0, b.0));
+        let compiled = CompiledFiles::new(files);
         let mut packages: Vec<Vec<u8>> = files
             .iter()
             .filter_map(|file| find_name_of_package(file.source_path))
@@ -267,23 +431,11 @@ impl Resolver<'_> {
             let Ok(specifier) = store.append_parts(&[specifier]) else {
                 return;
             };
-            let mut find = |kind: ImportKind| {
-                let found = resolver.resolve(folder, specifier, kind).ok()?;
-                let path = found.path_pair.primary.text();
-                let position = public_paths
-                    .binary_search_by(|file| compare_source_paths(file.0, path))
-                    .ok()?;
-                Some(public_paths[position].1.to_vec())
-            };
-            let required = find(ImportKind::Require);
-            let imported = find(ImportKind::Dynamic);
-            if required.is_some() || imported.is_some() || hides_other_paths {
-                names.push(FurtherPackageName {
-                    path: [public_root, b"/node_modules/", name].concat(),
-                    required,
-                    imported,
-                    hides_other_paths,
-                });
+            let path = [public_root, b"/node_modules/", name].concat();
+            let found = resolver.find_files_named(folder, specifier);
+            let name = compiled.name(path, &found, hides_other_paths);
+            if name.required.is_some() || name.imported.is_some() || hides_other_paths {
+                names.push(name);
             }
         };
         for package in &packages {
@@ -321,9 +473,7 @@ impl Resolver<'_> {
             }
             own_folder = parent(place);
         }
-        names.shared_sort_by(|a, b| a.path.cmp(&b.path));
-        names.dedup_by(|later, earlier| later.path == earlier.path);
-        names
+        merge_further_names(names)
     }
 
     /// The names in the cached listing of `folder`, in lower case and in their order.
@@ -341,6 +491,45 @@ impl Resolver<'_> {
         });
         names.shared_sort();
         names
+    }
+
+    /// Those of `packages`, each a name in lower case and as written, in their order, that `node_modules` lists: as written.
+    fn list_packages_in<'p>(
+        &mut self,
+        node_modules: &[u8],
+        packages: &'p [(Vec<u8>, Vec<u8>)],
+    ) -> Vec<&'p [u8]> {
+        let mut installed = self.list_names_in(node_modules);
+        for scope in installed.clone() {
+            if !scope.starts_with(b"@") {
+                continue;
+            }
+            let start_of_names = [&scope[..], b"/"].concat();
+            let start = packages.partition_point(|(lower, _)| lower < &start_of_names);
+            let mut scopes_as_written: Vec<&[u8]> = packages[start..]
+                .iter()
+                .take_while(|(lower, _)| lower.starts_with(&start_of_names))
+                .map(|(_, written)| &written[..scope.len()])
+                .collect();
+            scopes_as_written.shared_sort();
+            scopes_as_written.dedup();
+            for written in scopes_as_written {
+                let inside = self.list_names_in(&Path::from_parts(&[node_modules, written]));
+                installed.extend(
+                    inside
+                        .iter()
+                        .map(|it| [&start_of_names[..], &it[..]].concat()),
+                );
+            }
+        }
+        let mut listed_as_written = Vec::new();
+        for listed in &installed {
+            let start = packages.partition_point(|(lower, _)| lower < listed);
+            let same = packages[start..].iter();
+            let same = same.take_while(|(lower, _)| lower == listed);
+            listed_as_written.extend(same.map(|(_, written)| &written[..]));
+        }
+        listed_as_written
     }
 
     /// Where `<place>/node_modules/<package>` leads: packages may be links into a store.
@@ -364,7 +553,12 @@ impl Resolver<'_> {
     }
 
     /// A mark for each place, a folder with compiled files or one above, whose copy of a package with compiled files is another than that of the next place further up. It is hidden from a kind of load that finds the name of the package outside the copy further up.
-    pub fn find_nearer_packages(&mut self, folders: &[BuildPaths<'_>]) -> Vec<PackageName> {
+    pub fn find_nearer_packages(
+        &mut self,
+        folders: &[BuildPaths<'_>],
+        root: BuildPaths<'_>,
+        levels_above_root: usize,
+    ) -> Vec<PackageName> {
         let separator = &[bun_paths::SEP][..];
         let mut compiled: Vec<(Vec<u8>, Vec<u8>)> = folders
             .iter()
@@ -376,57 +570,28 @@ impl Resolver<'_> {
         let _unread_log = self.log.set_for_scope(Log::default());
         let mut this = self.preferring_main_field();
         let this = &mut *this;
-        let mut places = list_places(folders);
+        let above_root = list_folders_above_root(root, levels_above_root);
+        let mut places = list_places_with(folders, &above_root);
         places.retain(|place| {
             this.read_dir_info_ignore_error(place.source_path)
                 .is_some_and(|directory| directory.has_node_modules())
         });
         let mut names = Vec::new();
         for place in &places {
-            let above: Vec<&[u8]> = with_folders_above(*place)
-                .skip(1)
-                .map(|it| it.source_path)
-                .filter(|it| {
-                    places
-                        .binary_search_by(|place| place.source_path.cmp(it))
-                        .is_ok()
-                })
-                .collect();
+            // The folders above the root directory are spelled otherwise in the executable than on disk.
+            let above: Vec<&[u8]> =
+                core::iter::successors(parent(place.source_path), |it| parent(it))
+                    .filter(|it| {
+                        places
+                            .binary_search_by(|place| place.source_path.cmp(it))
+                            .is_ok()
+                    })
+                    .collect();
             if above.is_empty() {
                 continue;
             }
             let node_modules = Path::from_parts(&[place.source_path, NODE_MODULES]);
-            let mut installed = this.list_names_in(&node_modules);
-            for scope in installed.clone() {
-                if !scope.starts_with(b"@") {
-                    continue;
-                }
-                let start_of_names = [&scope[..], b"/"].concat();
-                let start = compiled.partition_point(|(lower, _)| lower < &start_of_names);
-                let mut scopes_as_written: Vec<&[u8]> = compiled[start..]
-                    .iter()
-                    .take_while(|(lower, _)| lower.starts_with(&start_of_names))
-                    .map(|(_, written)| &written[..scope.len()])
-                    .collect();
-                scopes_as_written.shared_sort();
-                scopes_as_written.dedup();
-                for written in scopes_as_written {
-                    let inside = this.list_names_in(&Path::from_parts(&[&node_modules, written]));
-                    installed.extend(
-                        inside
-                            .iter()
-                            .map(|it| [&start_of_names[..], &it[..]].concat()),
-                    );
-                }
-            }
-            let as_written = |listed: &Vec<u8>| {
-                let start = compiled.partition_point(|(lower, _)| lower < listed);
-                let same = compiled[start..].iter();
-                same.take_while(|(lower, _)| lower == listed)
-                    .map(|(_, written)| &written[..])
-                    .collect::<Vec<&[u8]>>()
-            };
-            for package in installed.iter().flat_map(as_written) {
+            for package in this.list_packages_in(&node_modules, &compiled) {
                 let nearer = this.find_folder_of_package(place.source_path, package);
                 let mut further_up = above.iter();
                 let further = further_up.find_map(|it| this.find_folder_of_package(it, package));
@@ -456,7 +621,6 @@ impl Resolver<'_> {
                     .into_owned(),
                     required: None,
                     imported: None,
-                    hides_other_paths: false,
                     is_hidden_from_require,
                     is_hidden_from_import,
                 });
@@ -543,7 +707,6 @@ impl Resolver<'_> {
                 .into_owned(),
                 required: None,
                 imported: None,
-                hides_other_paths: false,
                 is_hidden_from_require: for_require,
                 is_hidden_from_import: for_import,
             };
@@ -675,138 +838,120 @@ impl Resolver<'_> {
         aliases
     }
 
-    /// The names that lead to one of `entry_points` from one of `folders`, the folders of the compiled files, and each folder above an entry point whose `package.json` names its main file. Each name once.
+    /// The names that lead to one of `files`, the compiled files, from one of `folders`, their folders, or from a folder above: that of each package that such a folder has installed, each name that its `exports` give one of its compiled files, and each folder whose `package.json` names its main file. Each name once.
     pub fn find_package_names(
         &mut self,
-        entry_points: &[BuildPaths<'_>],
+        files: &[BuildPaths<'_>],
         folders: &[BuildPaths<'_>],
-    ) -> Vec<PackageName> {
-        let files = entry_points.iter();
+        root: BuildPaths<'_>,
+        levels_above_root: usize,
+    ) -> Vec<FurtherPackageName> {
+        let compiled = CompiledFiles::new(files);
+        let above_root = list_folders_above_root(root, levels_above_root);
+        let places = list_places_with(folders, &above_root);
         let mut packages: Vec<Vec<u8>> = files
+            .iter()
             .filter_map(|file| find_name_of_package(file.source_path))
             .collect();
-        packages.shared_sort();
-        packages.dedup();
-        let places = list_places(folders);
 
         // A name that leads nowhere is no error of the build.
         let _unread_log = self.log.set_for_scope(Log::default());
         let mut this = self.preferring_main_field();
         let this = &mut *this;
         let mut names = Vec::new();
-        // Only a folder above an entry point can lead to one.
-        let mut folders_of_entry_points: Vec<BuildPaths<'_>> = entry_points
-            .iter()
-            .filter_map(|file| {
-                Some(BuildPaths {
-                    source_path: parent(file.source_path)?,
-                    public_path: parent(file.public_path)?,
-                })
-            })
-            .flat_map(with_folders_above)
-            .collect();
-        folders_of_entry_points.shared_sort();
-        folders_of_entry_points.dedup();
-        for place in &folders_of_entry_points {
-            let names_main_file = this
+        for place in &places {
+            let manifest = this
                 .read_dir_info_ignore_error(place.source_path)
-                .and_then(|directory| directory.package_json)
-                .is_some_and(|manifest| manifest.main_fields.count() > 0);
-            if !names_main_file {
+                .and_then(|directory| directory.package_json);
+            let Some(manifest) = manifest else {
                 continue;
+            };
+            // A package that is linked into a `node_modules` lies outside of it.
+            if !manifest.name.is_empty() {
+                packages.push(manifest.name.to_vec());
             }
-            let folder = place.source_path;
-            names.push(PackageName {
-                public_path: to_portable(&[place.public_path, b"/"].concat()).into_owned(),
-                required: this.find_entry_point_named(
-                    folder,
-                    b"./",
-                    ImportKind::Require,
-                    entry_points,
-                ),
-                imported: this.find_entry_point_named(
-                    folder,
-                    b"./",
-                    ImportKind::Dynamic,
-                    entry_points,
-                ),
-                hides_other_paths: false,
-                is_hidden_from_require: false,
-                is_hidden_from_import: false,
-            });
+            if manifest.main_fields.count() > 0 {
+                let path = to_portable(&[place.public_path, b"/"].concat()).into_owned();
+                let found = this.find_files_named(place.source_path, b"./");
+                names.push(compiled.name(path, &found, false));
+            }
         }
-        for (place, package) in places
-            .iter()
-            .flat_map(|place| packages.iter().map(move |package| (place, &package[..])))
-        {
-            let directory = Path::from_parts(&[place.source_path, NODE_MODULES, package]);
-            let Some(directory) = this.read_dir_info_ignore_error(&directory) else {
+        let mut packages: Vec<(Vec<u8>, Vec<u8>)> = packages
+            .into_iter()
+            .map(|name| (name.to_ascii_lowercase(), name))
+            .collect();
+        packages.shared_sort();
+        packages.dedup();
+        let mut this = SetForScope::new(this, |this| &mut this.passes_over_tsconfig, true);
+        let this = &mut *this;
+        for place in &places {
+            let has_node_modules = this
+                .read_dir_info_ignore_error(place.source_path)
+                .is_some_and(|directory| directory.has_node_modules());
+            if !has_node_modules {
                 continue;
-            };
-            let exports = directory
-                .package_json
-                .and_then(|manifest| manifest.exports.as_ref());
-            let real_directory = match directory.abs_real_path {
-                b"" => directory.abs_path,
-                real_path => real_path,
-            };
-            let mut subpaths = vec![Vec::new()];
-            if let Some(exports) = exports {
-                subpaths.extend(exports.written_subpaths().into_iter().map(<[u8]>::to_vec));
-                let real_directory = bun_paths::without_trailing_sep(real_directory);
-                let inside = entry_points
-                    .iter()
-                    .filter_map(|file| strip_folder(file.source_path, real_directory));
-                for path in inside.filter(|path| path.first().is_some_and(|&byte| is_sep(byte))) {
-                    let path: Vec<u8> = path
-                        .iter()
-                        .map(|&byte| if is_sep(byte) { b'/' } else { byte })
-                        .collect();
-                    subpaths.extend(exports.subpaths_by_pattern(&path));
-                    subpaths.push(path);
-                }
-                subpaths.shared_sort();
-                subpaths.dedup();
             }
-            for subpath in &subpaths {
-                // The resolver keeps what it is asked for.
-                let store = &this.fs_ref().dirname_store;
-                let Ok(specifier) = store.append_parts(&[package, &subpath[..]]) else {
+            let node_modules = Path::from_parts(&[place.source_path, NODE_MODULES]);
+            for package in this.list_packages_in(&node_modules, &packages) {
+                let directory = Path::from_parts(&[&node_modules, package]);
+                let Some(directory) = this.read_dir_info_ignore_error(&directory) else {
                     continue;
                 };
-                let folder = place.source_path;
-                let required = this.find_entry_point_named(
-                    folder,
-                    specifier,
-                    ImportKind::Require,
-                    entry_points,
-                );
-                let imported = this.find_entry_point_named(
-                    folder,
-                    specifier,
-                    ImportKind::Dynamic,
-                    entry_points,
-                );
-                let hides_other_paths = subpath.is_empty() && exports.is_some();
-                if required.is_some() || imported.is_some() || hides_other_paths {
-                    names.push(PackageName {
-                        // The run time joins what it looks for with forward slashes.
-                        public_path: to_portable(
-                            &[place.public_path, b"/node_modules/", specifier].concat(),
-                        )
-                        .into_owned(),
-                        required,
-                        imported,
-                        hides_other_paths,
-                        is_hidden_from_require: false,
-                        is_hidden_from_import: false,
+                let exports = directory
+                    .package_json
+                    .and_then(|manifest| manifest.exports.as_ref());
+                let real_directory = match directory.abs_real_path {
+                    b"" => directory.abs_path,
+                    real_path => real_path,
+                };
+                let real_directory = bun_paths::without_trailing_sep(real_directory);
+                // A copy none of whose files is compiled is found by no name.
+                let held: Vec<Vec<u8>> = compiled.paths_below(real_directory).collect();
+                if held.is_empty() {
+                    continue;
+                }
+                let mut subpaths = Vec::new();
+                if let Some(exports) = exports {
+                    subpaths.extend(exports.written_subpaths().into_iter().map(<[u8]>::to_vec));
+                    for path in &held {
+                        subpaths.extend(list_subpaths_of_file(exports, path));
+                    }
+                    subpaths.shared_sort();
+                    subpaths.dedup();
+                }
+                subpaths.insert(0, Vec::new());
+                let pattern_keys = exports.map_or_else(Vec::new, |exports| exports.pattern_keys());
+                if !pattern_keys.is_empty() {
+                    let mark = [place.public_path, b"/node_modules/", package].concat();
+                    let keys = Some(pattern_keys.join(&b'\n'));
+                    names.push(FurtherPackageName {
+                        path: [&to_portable(&mark)[..], GIVES_NAMES_BY_PATTERN].concat(),
+                        required: keys.clone(),
+                        imported: keys,
+                        hides_other_paths: false,
                     });
+                }
+                for subpath in &subpaths {
+                    // The resolver keeps what it is asked for.
+                    let store = &this.fs_ref().dirname_store;
+                    let Ok(specifier) = store.append_parts(&[package, &subpath[..]]) else {
+                        continue;
+                    };
+                    let found = this.find_files_named(place.source_path, specifier);
+                    let hides = subpath.is_empty() && exports.is_some();
+                    // The run time joins what it looks for with forward slashes.
+                    let path = [place.public_path, b"/node_modules/", specifier].concat();
+                    let name = compiled.name(to_portable(&path).into_owned(), &found, hides);
+                    // A name that the `exports` give a file that is not compiled is not hidden: the disk may hold the file.
+                    let is_given_by_exports = exports.is_some() && found.each().next().is_some();
+                    let leads_to_compiled_file = name.required.is_some() || name.imported.is_some();
+                    if leads_to_compiled_file || hides || is_given_by_exports {
+                        names.push(name);
+                    }
                 }
             }
         }
-        names.shared_sort_by(|a, b| a.public_path.cmp(&b.public_path));
-        names.dedup_by(|later, earlier| later.public_path == earlier.public_path);
-        names
+        merge_further_names(names)
     }
 
     /// `refused`, each under the public path that it would have as a file: below the `node_modules` that holds its package.
@@ -843,7 +988,6 @@ impl Resolver<'_> {
                 .into_owned(),
                 required: None,
                 imported: None,
-                hides_other_paths: false,
                 is_hidden_from_require: name.is_require,
                 is_hidden_from_import: !name.is_require,
             });
@@ -892,6 +1036,129 @@ mod tests {
                 String::from_utf8_lossy(file)
             );
         }
+    }
+
+    #[test]
+    fn files_below_a_folder() {
+        let file = |source_path, public_path| BuildPaths {
+            source_path,
+            public_path,
+        };
+        let files = [
+            file(
+                &b"/app/node_modules/kit/lib/b.js"[..],
+                &b"/$bunfs/root/b"[..],
+            ),
+            file(b"/app/node_modules/kit-more/a.js", b"/$bunfs/root/more"),
+            file(b"/app/node_modules/kit/a.js", b"/$bunfs/root/a"),
+            file(b"/app/node_modules/kit.js", b"/$bunfs/root/kit"),
+        ];
+        let compiled = CompiledFiles::new(&files);
+        let below: Vec<Vec<u8>> = compiled.paths_below(b"/app/node_modules/kit").collect();
+        assert_eq!(below, [&b"/a.js"[..], b"/lib/b.js"]);
+        assert_eq!(compiled.paths_below(b"/app/node_modules/k").count(), 0);
+        let find = |source_path: &[u8]| compiled.public_path_of(source_path);
+        assert_eq!(
+            find(b"/app/node_modules/kit/a.js"),
+            Some(&b"/$bunfs/root/a"[..])
+        );
+        assert_eq!(find(b"/app/node_modules/kit"), None);
+    }
+
+    fn name(
+        path: &[u8],
+        required: Option<&[u8]>,
+        imported: Option<&[u8]>,
+        hides_other_paths: bool,
+    ) -> FurtherPackageName {
+        FurtherPackageName {
+            path: path.to_vec(),
+            required: required.map(<[u8]>::to_vec),
+            imported: imported.map(<[u8]>::to_vec),
+            hides_other_paths,
+        }
+    }
+
+    #[test]
+    fn first_name_of_a_path_is_kept_whole() {
+        let merged = merge_further_names(vec![
+            name(b"/r/node_modules/b", None, Some(b"/r/b.mjs"), false),
+            name(b"/r/node_modules/a", Some(b"/r/a.js"), None, false),
+            name(b"/r/node_modules/b", Some(b"/r/own.cjs"), None, true),
+            name(b"/r/node_modules/a", Some(b"/r/other.js"), None, false),
+        ]);
+        let expected = [
+            name(b"/r/node_modules/a", Some(b"/r/a.js"), None, false),
+            name(b"/r/node_modules/b", None, Some(b"/r/b.mjs"), false),
+        ];
+        assert_eq!(merged, expected);
+    }
+
+    #[test]
+    fn names_of_an_executable_that_hides_its_sources() {
+        let (entry, other): (&[u8], &[u8]) = (b"/r/node_modules/b/lib/e.js", b"/r/o.js");
+        let names = vec![
+            name(b"/r/node_modules/a", Some(other), Some(other), true),
+            name(b"/r/node_modules/a/x", Some(other), None, false),
+            name(b"/r/node_modules/b", Some(other), Some(other), true),
+            name(b"/r/node_modules/b-more", Some(other), Some(entry), false),
+            name(b"/r/node_modules/b/e", Some(entry), Some(other), false),
+            name(b"/r/node_modules/c", None, None, true),
+            name(b"/r/node_modules/d", Some(other), None, true),
+        ];
+        let entry_points = [entry, b"/r/node_modules/d/main.js"];
+        let expected = [
+            name(b"/r/node_modules/b", None, None, true),
+            name(b"/r/node_modules/b-more", None, Some(entry), false),
+            name(b"/r/node_modules/b/e", Some(entry), None, false),
+            name(b"/r/node_modules/d", None, None, true),
+        ];
+        assert_eq!(keep_names_of_entry_points(names, &entry_points), expected);
+    }
+
+    #[test]
+    fn folders_above_the_root() {
+        let root = BuildPaths {
+            source_path: b"/work/repo/packages/app/src",
+            public_path: b"/$bunfs/root/",
+        };
+        let above = list_folders_above_root(root, 3);
+        let expected: [(&[u8], &[u8]); 3] = [
+            (b"/work/repo/packages/app", b"/$bunfs/_.._/_.._/_.._"),
+            (b"/work/repo/packages", b"/$bunfs/_.._/_.._"),
+            (b"/work/repo", b"/$bunfs/_.._"),
+        ];
+        let expected = expected.map(|(source, public)| (source.to_vec(), public.to_vec()));
+        assert_eq!(above, expected);
+        assert!(list_folders_above_root(root, 0).is_empty());
+        let folder = BuildPaths {
+            source_path: b"/work/repo/node_modules/dep",
+            public_path: b"/$bunfs/_.._/node_modules/dep",
+        };
+        let places = list_places_with(&[folder], &above);
+        let places: Vec<&[u8]> = places.iter().map(|place| place.source_path).collect();
+        let expected: [&[u8]; 4] = [
+            b"/work/repo",
+            b"/work/repo/node_modules/dep",
+            b"/work/repo/packages",
+            b"/work/repo/packages/app",
+        ];
+        assert_eq!(places, expected);
+    }
+
+    #[test]
+    fn file_that_an_attribute_asks_for_too_is_found_as_code() {
+        let file = |source_path, public_path| BuildPaths {
+            source_path,
+            public_path,
+        };
+        let files = [
+            file(&b"/app/a.js"[..], &b"/$bunfs/root/a.js?text"[..]),
+            file(b"/app/a.js", b"/$bunfs/root/a.js"),
+        ];
+        let compiled = CompiledFiles::new(&files);
+        let found = compiled.public_path_of(b"/app/a.js");
+        assert_eq!(found, Some(&b"/$bunfs/root/a.js"[..]));
     }
 
     #[test]

@@ -52,15 +52,17 @@ const EMBEDDED_FILES_DEVICE: u32 = 0x6275_6e66;
 
 /// Behind the loaders: the length of `CompiledProgramInput::files_for_file_system_alone`, then the bytes.
 const HAS_FILES_FOR_FILE_SYSTEM_ALONE: u32 = 8192;
-/// The length of the path, what `require` and what `import` find, and what the name hides.
+/// The length of the path, what `require` and what `import` find, and what the name is hidden from.
 const PACKAGE_NAME_SIZE: usize = 4 * size_of::<u32>();
 /// The number of names and the size of their records and strings.
 const NAMES_HEADER_SIZE: usize = 2 * size_of::<u32>();
-const HIDES_OTHER_PATHS: u32 = 1;
 const IS_HIDDEN_FROM_REQUIRE: u32 = 2;
 const IS_HIDDEN_FROM_IMPORT: u32 = 4;
 const PATH_ALIAS_SIZE: usize = 4 * size_of::<u32>();
 const NO_ENTRY_POINT: u32 = u32::MAX;
+/// In place of the length of a string of a further name.
+const ABSENT: u32 = u32::MAX;
+const SAME_AS_REQUIRED: u32 = u32::MAX - 1;
 const SHARED_LIBRARY_EXTENSIONS: [&[u8]; 3] = [b".dylib", b".dll", b".so"];
 const VERSIONED_SHARED_LIBRARY_EXTENSION: &[u8] = b".so.";
 
@@ -97,7 +99,6 @@ pub struct CompiledPackageNameInput<'a> {
     pub path: &'a [u8],
     pub required: Option<u32>,
     pub imported: Option<u32>,
-    pub hides_other_paths: bool,
     pub is_hidden_from_require: bool,
     pub is_hidden_from_import: bool,
 }
@@ -437,8 +438,7 @@ fn encode_package_names(names: &[CompiledPackageNameInput<'_>], places: &[u32]) 
             length,
             place_of(name.required)?,
             place_of(name.imported)?,
-            (u32::from(name.hides_other_paths) * HIDES_OTHER_PATHS)
-                | (u32::from(name.is_hidden_from_require) * IS_HIDDEN_FROM_REQUIRE)
+            (u32::from(name.is_hidden_from_require) * IS_HIDDEN_FROM_REQUIRE)
                 | (u32::from(name.is_hidden_from_import) * IS_HIDDEN_FROM_IMPORT),
         ];
         bytes.extend(words.into_iter().flat_map(u32::to_le_bytes));
@@ -469,7 +469,7 @@ fn skip_names(payload: &Payload, at: &mut usize) -> Option<&'static [u8]> {
     })
 }
 
-// A header of `NAMES_HEADER_SIZE` bytes, then for each name its three strings, each preceded by its length (u32::MAX if absent), and a word for `hides_other_paths`.
+// A header of `NAMES_HEADER_SIZE` bytes, then for each name its three strings, each preceded by its length (`ABSENT` if there is none), and a word for `hides_other_paths`. Most names lead both kinds of load to one file, which is written once: `SAME_AS_REQUIRED` stands for the third string.
 fn encode_further_package_names(names: &[FurtherPackageName]) -> Vec<u8> {
     if names.is_empty() {
         return Vec::new();
@@ -480,12 +480,15 @@ fn encode_further_package_names(names: &[FurtherPackageName]) -> Vec<u8> {
             bytes.extend_from_slice(&(text.len() as u32).to_le_bytes());
             bytes.extend_from_slice(text);
         }
-        None => bytes.extend_from_slice(&u32::MAX.to_le_bytes()),
+        None => bytes.extend_from_slice(&ABSENT.to_le_bytes()),
     };
     for name in names {
         add(&mut bytes, Some(&name.path));
         add(&mut bytes, name.required.as_deref());
-        add(&mut bytes, name.imported.as_deref());
+        match name.imported.is_some() && name.imported == name.required {
+            true => bytes.extend_from_slice(&SAME_AS_REQUIRED.to_le_bytes()),
+            false => add(&mut bytes, name.imported.as_deref()),
+        }
         bytes.extend_from_slice(&u32::from(name.hides_other_paths).to_le_bytes());
     }
     add_names_header(names.len(), bytes).expect("the names of packages fit 32 bits")
@@ -500,10 +503,13 @@ fn read_further_package_names(
         *rest = after;
         Some(u32::from_le_bytes(bytes.try_into().ok()?))
     };
-    let text = |rest: &mut &'static [u8]| -> Option<Option<&'static [u8]>> {
+    let text = |rest: &mut &'static [u8], same: Option<&'static [u8]>| {
         let length = word(rest)?;
-        if length == u32::MAX {
+        if length == ABSENT {
             return Some(None);
+        }
+        if length == SAME_AS_REQUIRED {
+            return same.map(Some);
         }
         let (bytes, after) = rest.split_at_checked(length as usize)?;
         *rest = after;
@@ -514,9 +520,9 @@ fn read_further_package_names(
     word(&mut rest)?;
     let mut names = Vec::new();
     for _ in 0..count {
-        let path = text(&mut rest)??;
-        let required = text(&mut rest)?;
-        let imported = text(&mut rest)?;
+        let path = text(&mut rest, None)??;
+        let required = text(&mut rest, None)?;
+        let imported = text(&mut rest, required)?;
         let hides_other_paths = word(&mut rest)? != 0;
         names.push(CompiledFurtherPackageName {
             path,
@@ -550,7 +556,6 @@ fn read_package_names(
             path,
             required: entry_point(u32::from_le_bytes(*required))?,
             imported: entry_point(u32::from_le_bytes(*imported))?,
-            hides_other_paths: hidden & HIDES_OTHER_PATHS != 0,
             is_hidden_from_require: hidden & IS_HIDDEN_FROM_REQUIRE != 0,
             is_hidden_from_import: hidden & IS_HIDDEN_FROM_IMPORT != 0,
         });
@@ -2739,11 +2744,10 @@ pub(crate) mod tests {
             entry_point(11, b"/$bunfs/root/node_modules/both/es.mjs"),
             entry_point(12, b"/$bunfs/root/node_modules/both/common.cjs"),
         ];
-        let name = |path, required, imported, hides_other_paths| CompiledPackageNameInput {
+        let name = |path, required, imported| CompiledPackageNameInput {
             path,
             required,
             imported,
-            hides_other_paths,
             is_hidden_from_require: false,
             is_hidden_from_import: false,
         };
@@ -2752,26 +2756,15 @@ pub(crate) mod tests {
                 &b"/$bunfs/root/node_modules/both/feature"[..],
                 None,
                 Some(1),
-                false,
             ),
-            name(b"/$bunfs/root/node_modules/both", Some(2), Some(1), true),
+            name(b"/$bunfs/root/node_modules/both", Some(2), Some(1)),
             CompiledPackageNameInput {
                 is_hidden_from_require: true,
-                ..name(
-                    b"/$bunfs/root/node_modules/open/inner.js",
-                    None,
-                    None,
-                    false,
-                )
+                ..name(b"/$bunfs/root/node_modules/open/inner.js", None, None)
             },
             CompiledPackageNameInput {
                 is_hidden_from_import: true,
-                ..name(
-                    b"/$bunfs/root/node_modules/open/other.js",
-                    None,
-                    None,
-                    false,
-                )
+                ..name(b"/$bunfs/root/node_modules/open/other.js", None, None)
             },
         ];
         let mut input = program(&IMAGE, ALIGNMENT, &entry_points, false);
@@ -2845,21 +2838,51 @@ pub(crate) mod tests {
             Some(CORRUPTED)
         );
 
-        let twice = [
-            name(&b"/a"[..], Some(0), None, false),
-            name(b"/a", None, Some(0), false),
-        ];
+        let twice = [name(&b"/a"[..], Some(0), None), name(b"/a", None, Some(0))];
         input.package_names = &twice;
         assert_eq!(
             write(&input, &[Some(2), Some(0), Some(1)], 0).err(),
             Some(CORRUPTED)
         );
-        let no_such_entry_point = [name(&b"/a"[..], Some(3), None, false)];
+        let no_such_entry_point = [name(&b"/a"[..], Some(3), None)];
         input.package_names = &no_such_entry_point;
         assert_eq!(
             write(&input, &[Some(2), Some(0), Some(1)], 0).err(),
             Some(CORRUPTED)
         );
+    }
+
+    #[test]
+    fn further_package_names_round_trip() {
+        let name = |path: &[u8], required: Option<&[u8]>, imported: Option<&[u8]>, hides| {
+            FurtherPackageName {
+                path: path.to_vec(),
+                required: required.map(<[u8]>::to_vec),
+                imported: imported.map(<[u8]>::to_vec),
+                hides_other_paths: hides,
+            }
+        };
+        let (common, es): (&[u8], &[u8]) = (b"/r/both/common.cjs", b"/r/both/es.mjs");
+        let names = [
+            name(b"/r/node_modules/both", Some(common), Some(es), true),
+            name(b"/r/node_modules/closed", None, None, true),
+            name(b"/r/node_modules/one", Some(common), Some(common), false),
+            name(b"/r/node_modules/only", None, Some(es), false),
+        ];
+        let encoded: &'static [u8] =
+            Box::leak(encode_further_package_names(&names).into_boxed_slice());
+        let read = read_further_package_names(encoded, 0).unwrap();
+        let read = read
+            .iter()
+            .map(|it| name(it.path, it.required, it.imported, it.hides_other_paths));
+        assert_eq!(read.collect::<Vec<_>>(), names);
+        // A file that both kinds of load find is written once.
+        let strings: usize = names.iter().map(|name| name.path.len()).sum();
+        let strings = strings + 2 * common.len() + 2 * es.len();
+        let words = names.len() * 4 * size_of::<u32>();
+        assert_eq!(encoded.len(), NAMES_HEADER_SIZE + words + strings);
+        assert!(read_further_package_names(&encoded[..encoded.len() - 1], 0).is_none());
+        assert!(encode_further_package_names(&[]).is_empty());
     }
 
     #[test]

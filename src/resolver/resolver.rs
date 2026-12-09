@@ -454,6 +454,10 @@ pub struct Resolver<'a> {
     /// over "module" in package.json
     pub prefer_module_field: bool,
 
+    /// No tsconfig.json applies: a build asks what a `node_modules` folder holds under a name, for every folder that
+    /// looks there, and "paths" lead the name elsewhere for the folders of one tsconfig.json alone.
+    pub(crate) passes_over_tsconfig: bool,
+
     /// This is an array of paths to resolve against. Used for passing an
     /// object '{ paths: string[] }' to `require` and `resolve`; This field
     /// is overwritten while the resolution happens.
@@ -518,6 +522,7 @@ impl<'a> Resolver<'a> {
             mutex: from.mutex,
             dir_cache: from.dir_cache,
             prefer_module_field: from.prefer_module_field,
+            passes_over_tsconfig: false,
             // Transient per-resolve scratch (only set for `require(..., {paths})`);
             // never carried across worker init.
             custom_dir_paths: None,
@@ -771,6 +776,7 @@ impl<'a> Resolver<'a> {
             standalone_module_graph: None,
             outfile_of_build: None,
             prefer_module_field: true,
+            passes_over_tsconfig: false,
             custom_dir_paths: None,
             resolves_for_code_from_disk: false,
             packages_of_code_from_disk: Vec::new(),
@@ -924,6 +930,7 @@ impl<'a> Resolver<'a> {
         source_dir: &[u8],
         specifier: &[u8],
         kind: ast::ImportKind,
+        finds_entry_points_alone: bool,
     ) -> PackageLookup {
         let search = crate::compiled_program::ExtensionSearch {
             extensions: self.opts.ext_order_slice(self.extension_order),
@@ -937,15 +944,23 @@ impl<'a> Resolver<'a> {
         let Some(graph) = self.standalone_module_graph else {
             return PackageLookup::Unknown;
         };
-        graph.resolve_package(source_dir, specifier, is_require(kind), &search)
+        graph.resolve_package(
+            source_dir,
+            specifier,
+            is_require(kind),
+            finds_entry_points_alone,
+            &search,
+        )
     }
 
     /// What the executable holds under `import_path` for whoever looks from `source_dir`.
+    /// `finds_entry_points_alone`: `CompiledProgram::resolve_package_to_entry_point`.
     fn look_in_executable(
         &self,
         source_dir: &[u8],
         import_path: &[u8],
         kind: ast::ImportKind,
+        finds_entry_points_alone: bool,
     ) -> PackageLookup {
         let Some(graph) = self.standalone_module_graph else {
             return PackageLookup::Unknown;
@@ -980,7 +995,12 @@ impl<'a> Resolver<'a> {
         }
         let look = |kind| match self.resolve_embedded_module(source_dir, import_path, kind) {
             Some(file_name) => PackageLookup::Found(file_name),
-            None => self.resolve_embedded_package(source_dir, import_path, kind),
+            None => self.resolve_embedded_package(
+                source_dir,
+                import_path,
+                kind,
+                finds_entry_points_alone,
+            ),
         };
         match look(kind) {
             // The disk does not answer to `a\b` for what the executable holds as `a/b`. A compiled program does as `bun run`.
@@ -1051,13 +1071,14 @@ impl<'a> Resolver<'a> {
         folder: &[u8],
         import_path: &[u8],
         kind: ast::ImportKind,
+        finds_entry_points_alone: bool,
     ) -> Option<ResultUnion<'static>> {
         let is_compiled =
             (self.standalone_module_graph).is_some_and(|graph| graph.compiled_program().is_some());
         if !is_compiled {
             return None;
         }
-        match self.look_in_executable(folder, import_path, kind) {
+        match self.look_in_executable(folder, import_path, kind, finds_entry_points_alone) {
             PackageLookup::Found(file_name) => {
                 let found = Self::result_of_module_in_executable(file_name, kind);
                 Some(ResultUnion::Success(found))
@@ -1065,6 +1086,29 @@ impl<'a> Resolver<'a> {
             PackageLookup::Hidden => Some(ResultUnion::NotFound),
             PackageLookup::Unknown => None,
         }
+    }
+
+    /// Neither the disk nor the executable can say what `import_path` leads to from `given`, a folder that `require.resolve(name, { paths })` was given: the disk has no such folder, which is `on_disk` there, and the executable holds no file in it.
+    fn knows_nothing_of_given_folder(
+        &mut self,
+        given: &[u8],
+        on_disk: &[u8],
+        import_path: &[u8],
+    ) -> bool {
+        let graph = self.standalone_module_graph;
+        let holds_nothing = graph.is_some_and(|graph| {
+            let Some(program) = graph.compiled_program() else {
+                return false;
+            };
+            if ::bun_options_types::standalone_path::is_bun_standalone_file_path(given) {
+                let folder = bun_paths::to_portable(bun_paths::without_trailing_sep(given));
+                return bun_paths::is_package_path(import_path)
+                    && !program.holds_module_below(&folder);
+            }
+            let public_root = graph.base_public_path_with_default_suffix();
+            program.looks_for_package_from_disk(public_root, given, import_path)
+        });
+        holds_nothing && self.read_dir_info_ignore_error(on_disk).is_none()
     }
 
     /// Where the disk is asked for what is looked for from `folder`. A folder of the executable stands for one on disk, as it does for a module that imports.
@@ -1161,6 +1205,7 @@ impl<'a> Resolver<'a> {
         let how = crate::compiled_program::HowNamed {
             names_directory: Self::import_path_names_directory(specifier),
             is_require: is_require(kind),
+            finds_entry_points_alone: false,
         };
         program
             .resolve_module_at_source_path(path, how, &search)
@@ -1420,7 +1465,7 @@ impl<'a> Resolver<'a> {
                     && !bun_paths::is_absolute(import_path);
                 let embedded = match looks_from_given_folders {
                     true => PackageLookup::Unknown,
-                    false => this.look_in_executable(source_dir, import_path, kind),
+                    false => this.look_in_executable(source_dir, import_path, kind, false),
                 };
                 if embedded == PackageLookup::Hidden {
                     return ResultUnion::NotFound;
@@ -2014,6 +2059,7 @@ impl<'a> Resolver<'a> {
                         custom_utf8.slice(),
                         import_path,
                         kind,
+                        false,
                     ) {
                         return answer;
                     }
@@ -2141,6 +2187,9 @@ impl<'a> Resolver<'a> {
 
             if let Some(custom_paths) = self.custom_dir_paths {
                 bun_core::hint::cold();
+                // Behind a folder that nobody answers for, a name that the build wrote down may be another folder's package: it leads only to
+                // an entry point, which is what the build brings of a list of folders that it can read.
+                let mut passed_folder_unknown = false;
                 for custom_path in custom_paths {
                     let custom_utf8 = custom_path.to_utf8();
                     // From each folder in its turn. From a folder on disk: the disk, as in an executable built without --aot, then what the executable
@@ -2148,10 +2197,16 @@ impl<'a> Resolver<'a> {
                     let given = custom_utf8.slice();
                     let is_of_executable =
                         ::bun_options_types::standalone_path::is_bun_standalone_file_path(given);
-                    if is_of_executable
-                        && let Some(answer) =
-                            self.look_in_executable_from_given_folder(given, import_path, kind)
-                    {
+                    let look = |this: &Self| {
+                        let only_entry_points = passed_folder_unknown;
+                        this.look_in_executable_from_given_folder(
+                            given,
+                            import_path,
+                            kind,
+                            only_entry_points,
+                        )
+                    };
+                    if is_of_executable && let Some(answer) = look(self) {
                         return answer;
                     }
                     let on_disk = self.folder_on_disk_of_given_folder(given);
@@ -2160,12 +2215,11 @@ impl<'a> Resolver<'a> {
                         ResultUnion::Failure(p) => return ResultUnion::Failure(p),
                         ResultUnion::NotFound => {}
                     }
-                    if !is_of_executable
-                        && let Some(answer) =
-                            self.look_in_executable_from_given_folder(given, import_path, kind)
-                    {
+                    if !is_of_executable && let Some(answer) = look(self) {
                         return answer;
                     }
+                    passed_folder_unknown = passed_folder_unknown
+                        || self.knows_nothing_of_given_folder(given, &on_disk, import_path);
                 }
             } else {
                 match self.check_package_path(source_dir, import_path, kind, global_cache) {
@@ -6223,6 +6277,9 @@ impl<'a> Resolver<'a> {
         &mut self,
         dir_info: &DirInfo::DirInfo,
     ) -> Option<TSConfigRef> {
+        if self.passes_over_tsconfig {
+            return None;
+        }
         match self.tsconfig_override() {
             Some(it) => it.map(TSConfigRef::Override),
             None => dir_info

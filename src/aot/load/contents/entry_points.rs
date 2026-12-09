@@ -11,8 +11,8 @@ use bun_sema::hir::{ExprId, ExprKind, Flags, StmtKind};
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier, ResolvedForm};
 use bun_sema::program::{CodeAnswer, CodeView, EntryPointsFound, FileId, Files, NamingLoad};
 use bun_sema::resolve::{
-    CodeHost, CodeOptions, Host, is_declaration_file_name, join_unrooted, may_load_computed,
-    normalize_slashes, to_path,
+    CodeHost, CodeImportKind, CodeOptions, Host, is_declaration_file_name, join_unrooted,
+    may_load_computed, normalize_slashes, to_path,
 };
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sema_driver::host::{from_native, to_native};
@@ -669,8 +669,9 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                     .iter()
                     .all(|it| host.is_dir(it) && !answers_from_above(it))
                 {
-                    let find_from =
-                        |folder: &Vec<u8>| host.find_file_that_require_finds(folder, name);
+                    let find_from = |folder: &Vec<u8>| {
+                        host.find_file_that_bun_run_finds(folder, name, CodeImportKind::Require)
+                    };
                     let holds_it = |folder: &&Vec<u8>| {
                         host.is_dir(folder) && (package.is_none() || holds_package(folder))
                     };

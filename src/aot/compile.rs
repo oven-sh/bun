@@ -668,6 +668,7 @@ impl<'a> Build<'a> {
             entry_points: &output.entry_points,
             folders: &output.folders,
             program_files: &self.started_workers.program_files,
+            levels_above_root: self.started_workers.levels_above_root,
         };
         let ((), (engine, time_in_engine)) = run_beside(
             &beside,

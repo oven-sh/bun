@@ -260,6 +260,14 @@ if (typeof Promise === "undefined") globalThis.Promise = class {};`,
     top: `import * as starInAllNames from MODULE;`,
     statements: `const [names] = await Promise.all([starInAllNames]); show(names.USED());`,
   },
+  requiredOnCycle: {
+    top: `import { requiredOnCycleLoad } from "./requiredOnCycleBetween";`,
+    files: {
+      "requiredOnCycle.ts": `import "./requiredOnCycleBetween";\n${moduleNamed("requiredOnCycle")}`,
+      "requiredOnCycleBetween.ts": `export function requiredOnCycleLoad() { const { USED } = require(MODULE); return USED(); }`,
+    },
+    statements: `show(requiredOnCycleLoad());`,
+  },
   // Resolving a promise with the namespace object of a module calls the module's `then`.
   thenOfImport: {
     files: { "thenOfImport.ts": moduleWithThen },

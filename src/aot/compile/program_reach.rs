@@ -2030,6 +2030,10 @@ impl<'a, 's> FileScan<'a, 's> {
                     let interest = match call {
                         Some(call) if is_object_followed => {
                             self.units.interests[region].push(Interest::AnswerOfLoader(target));
+                            if let Some(names) = self.find_names_read_off_required(call, target) {
+                                self.add_names_read(call, target, &names);
+                                continue;
+                            }
                             self.interest_in_module_object(target, call)
                         }
                         Some(_) | None => Interest::EveryExport(target),

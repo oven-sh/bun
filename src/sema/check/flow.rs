@@ -1537,6 +1537,14 @@ fn is_skipped_by_mark_node_assignments(kind: Kind) -> bool {
         )
 }
 
+/// True for `x = y`, `x ??= y` and the like, and `(x = y)!`.
+fn is_assignment(hir: &File, mut e: ExprId) -> bool {
+    while let ExprKind::NonNull(operand) = hir[e].kind {
+        e = operand;
+    }
+    matches!(hir[e].kind, ExprKind::Assign { .. })
+}
+
 /// True if `markNodeAssignments` reaches the identifier `node` from one of the functions in `marked`.
 pub(super) fn is_marked(hir: &File, marked: &crate::util::FxHashSet<Node>, node: Node) -> bool {
     let mut is_marked = false;
@@ -5299,9 +5307,13 @@ impl<'p, 's> Checker<'p, 's> {
         let sig = match hir.checked_kind(data.callee) {
             // `checkPropertyAccessExpression` of a member of the reference being narrowed: the type
             // of the object is already available here, and querying it would re-enter. If it's the
-            // type being inferred, that's an error (7022).
-            ExprKind::Dot { obj, name, .. }
-                if !reference.infers_property && self.matches(reference, obj) =>
+            // type being inferred, that's an error (7022). And the type of `x = y` is that of `y`,
+            // even if `x` stays `any`.
+            ExprKind::Dot {
+                obj, name, chain, ..
+            } if !reference.infers_property
+                && self.matches(reference, obj)
+                && !(self.is_any(ty) && is_assignment(hir, obj)) =>
             {
                 // `links.effectsSignature`: only the first evaluation takes the type of this walk.
                 let known = self.p.effects_signatures.get(&self.task, &(file, call));
@@ -5310,7 +5322,7 @@ impl<'p, 's> Checker<'p, 's> {
                     None => {
                         let begun = self.begin_effects_signature();
                         let mut required_resolution = false;
-                        let receiver = self.type_of_narrowed_receiver(reference, ty, obj);
+                        let receiver = self.type_of_narrowed_receiver(reference, ty, obj, chain);
                         let receiver = self.non_nullable(receiver);
                         let declared = self.type_of_property(receiver, name);
                         let sig = match declared {
@@ -5357,16 +5369,20 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// `checkExpression(receiver)`, where `receiver` is the reference that's being narrowed and `ty` is the type narrowed so
-    /// far. An array without a type annotation is checked again: in a loop its type may not be known yet, which is an error.
+    /// far. A variable without a type annotation is checked again: in a loop its type may not be known yet, which is an
+    /// error, and so is `undefined`, even if the type turns out to be `any`.
     fn type_of_narrowed_receiver(
         &mut self,
         reference: &Reference,
         ty: TypeId,
         mut receiver: ExprId,
+        chain: Chain,
     ) -> TypeId {
         let file = reference.file;
         let hir = self.hir(file);
+        let mut is_checked = chain == Chain::No;
         while let ExprKind::NonNull(operand) = hir[receiver].kind {
+            is_checked = false;
             receiver = operand;
         }
         let Root::Symbol(symbol) = reference.root else {
@@ -5380,7 +5396,11 @@ impl<'p, 's> Checker<'p, 's> {
         if !self.is_automatic_type(declared) {
             return ty;
         }
-        self.narrow_reference(file, receiver, sym, declared)
+        let narrowed = self.narrow_reference(file, receiver, sym, declared);
+        match is_checked {
+            true => self.check_non_null_type(file, receiver, narrowed),
+            false => narrowed,
+        }
     }
 
     /// `hasMatchingArgument`

@@ -33,9 +33,8 @@ function eachMode(run: (mode: LoaderMode) => BundlerTestRunOptions): BundlerTest
   });
 }
 
-// What an executable's pre-resolved module graph holds for its requests: how many each module has, and the request
-// index each import entry packs into its upper 16 bits (`PrelinkedModuleGraph::KindBits`). null without a graph.
-function prelinkedRequests(outfile: string) {
+// An executable's pre-resolved module graph: where it starts, and its header words. null without a graph.
+function prelinkedGraph(outfile: string) {
   const file = readFileSync(outfile);
   const trailer = file.lastIndexOf("\n---- Bun! ----\n", undefined as any, "latin1");
   expect(trailer).toBeGreaterThan(0);
@@ -57,11 +56,32 @@ function prelinkedRequests(outfile: string) {
   const header = (word: number) => u32(graph + word * 4);
   // "PLMG"; anything else means the layout above is stale.
   expect(header(0)).toBe(0x474d4c50);
+  return { u32, graph, header };
+}
+
+// What an executable's pre-resolved module graph holds for its requests: how many each module has, and the request
+// index each import entry packs into its upper 16 bits (`PrelinkedModuleGraph::KindBits`). null without a graph.
+function prelinkedRequests(outfile: string) {
+  const found = prelinkedGraph(outfile);
+  if (!found) return null;
+  const { u32, graph, header } = found;
   const [moduleCount, importCount, modulesOffset, importsOffset] = [header(3), header(5), header(8), header(10)];
   return {
     requestCounts: Array.from({ length: moduleCount }, (_, i) => u32(graph + modulesOffset + i * 40 + 12)),
     importRequests: Array.from({ length: importCount }, (_, i) => u32(graph + importsOffset + i * 24 + 8) >>> 16),
   };
+}
+
+// What the graph's record of each module says of the module's code (`PrelinkedModuleGraph::Module::Flags`): that it
+// uses `import.meta`, and that it awaits at the top level. Sorted: which chunk is which module is not pinned here.
+function prelinkedModuleFeatures(outfile: string) {
+  const found = prelinkedGraph(outfile);
+  if (!found) return null;
+  const { u32, graph, header } = found;
+  const [moduleCount, modulesOffset] = [header(3), header(8)];
+  return Array.from({ length: moduleCount }, (_, i) => u32(graph + modulesOffset + i * 40 + 4) & 0b101)
+    .sort((a, b) => a - b)
+    .map(flags => ({ importMeta: (flags & 0b001) !== 0, topLevelAwait: (flags & 0b100) !== 0 }));
 }
 
 // `requests` distinct external specifiers, "p0000" up: side-effect imports, then one named import. Byte writes into
@@ -977,6 +997,82 @@ describe.concurrent("bundler", () => {
     files: { "/entry.ts": `console.log("entry");` },
     run: eachMode(() => ({ stdout: "banner awaited\nentry\nfooter awaited", stderr: "" })),
   });
+
+  // An executable does not parse a chunk that has a record, and JavaScriptCore resumes a module after a top-level
+  // await only if the record says that the module has one. Without the flag the module stops at its first top-level
+  // await, and the process still exits with code 0. The linker prints awaits that are in no input file: the await of
+  // the async function that it wraps a module in.
+  const linkerAwaitCases: { name: string; files: Record<string, string>; stdout: string; topLevelAwait: boolean }[] = [
+    {
+      // /tla.ts is imported and import()ed, so it is wrapped, and the `await` of its function is where the import was.
+      name: "AwaitOfWrappedImport",
+      files: {
+        "/entry.ts": `
+          import { x } from "./tla";
+          import("./tla").then(again => console.log("again", again.x === x));
+          console.log("entry", x);
+        `,
+        "/tla.ts": `
+          await Promise.resolve();
+          console.log("tla");
+          export const x = 1;
+        `,
+      },
+      stdout: "tla\nentry 1\nagain true",
+      topLevelAwait: true,
+    },
+    {
+      // The entry point is import()ed, so it is wrapped too, and the `await` of its function ends the chunk. What that
+      // function rejects with is the error of the module, as it is without --bytecode. Without the flag nothing
+      // handles it.
+      name: "AwaitOfWrappedEntryPoint",
+      files: {
+        "/entry.ts": `
+          import { lazy } from "./helper";
+          process.on("uncaughtException", err => console.log("uncaughtException:", err.message));
+          process.on("unhandledRejection", err => console.log("unhandledRejection:", err.message));
+          console.log("entry:", typeof lazy);
+          await Promise.reject(new Error("tla rejected"));
+        `,
+        "/helper.ts": `export const lazy = () => import("./entry");`,
+      },
+      stdout: "entry: function\nuncaughtException: tla rejected",
+      topLevelAwait: true,
+    },
+    {
+      // /a.ts is wrapped, and it awaits /tla.ts inside its own function: the chunk has no await at the top level.
+      name: "AwaitInsideWrappedImport",
+      files: {
+        "/entry.ts": `
+          import("./a").then(a => console.log("a", a.y));
+          console.log("entry");
+        `,
+        "/a.ts": `
+          import { x } from "./tla";
+          export const y = x + 1;
+        `,
+        "/tla.ts": `
+          await Promise.resolve();
+          console.log("tla");
+          export const x = 1;
+        `,
+      },
+      stdout: "entry\ntla\na 2",
+      topLevelAwait: false,
+    },
+  ];
+  for (const c of linkerAwaitCases) {
+    itBundled(`compile/prelinked/${c.name}`, {
+      compile: true,
+      bytecode: true,
+      format: "esm",
+      files: c.files,
+      onAfterBundle(api) {
+        expect(prelinkedModuleFeatures(api.outfile)).toEqual([{ importMeta: false, topLevelAwait: c.topLevelAwait }]);
+      },
+      run: eachMode(() => ({ stdout: c.stdout, stderr: "" })),
+    });
+  }
 
   // An entry has 16 bits for its request index, and JSC refuses a graph module with more than 65535 requests. A chunk
   // at the limit gets a graph whose last request has index 65534. One more request and the chunk gets no graph.

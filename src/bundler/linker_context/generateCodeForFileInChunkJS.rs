@@ -33,7 +33,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
     stmts: &mut StmtList,
     arena: &Bump,
     temp_arena: &Bump,
-    module_info: Option<&mut ModuleInfo>,
+    mut module_info: Option<&mut ModuleInfo>,
 ) -> js_printer::PrintResult {
     let source_index = part_range.source_index.get() as usize;
     let source_ref = &c.parse_graph().input_files.items_source()[source_index];
@@ -457,6 +457,14 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
     stmts
         .all_stmts
         .extend_from_slice(stmts.inside_wrapper_suffix.as_slice());
+    // `await init_foo()` for an import of a wrapped module that awaits. Without a closure around this file's
+    // statements it is a top-level await of the chunk, and one that is in no input file.
+    if stmts.inside_wrapper_prefix.has_async_dependency
+        && !needs_wrapper
+        && let Some(module_info) = module_info.as_deref_mut()
+    {
+        module_info.flags.has_tla = true;
+    }
     stmts.inside_wrapper_prefix.reset();
     stmts.inside_wrapper_suffix.clear();
 

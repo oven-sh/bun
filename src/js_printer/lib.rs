@@ -7620,24 +7620,24 @@ pub fn print_ast<'a>(
         source,
         tree.approximate_newline_count,
     );
-    let mut printer = Printer::init(
-        writer,
-        bump,
-        tree.import_records.as_slice(),
-        opts,
-        renamer,
-        source_map_builder,
-    );
-    printer.is_bun_platform = is_bun_platform;
-    printer.generate_source_map = generate_source_map;
-    printer.was_lazy_export = tree.has_lazy_export;
-    // Borrowck: `opts` was moved into `Printer::init`; populate
-    // `printer.module_info` by taking it back out of `printer.options`
-    // (see `print_with_writer`).
-    if is_bun_platform {
-        printer.module_info = printer.options.module_info.take();
-    }
-    printer.binary_expression_stack = Vec::new();
+    let mut printer = Printer {
+        is_bun_platform,
+        generate_source_map,
+        was_lazy_export: tree.has_lazy_export,
+        module_info: if is_bun_platform {
+            opts.module_info.take()
+        } else {
+            None
+        },
+        ..Printer::init(
+            writer,
+            bump,
+            tree.import_records.as_slice(),
+            opts,
+            renamer,
+            source_map_builder,
+        )
+    };
 
     // The directive prologue comes ahead of every statement the printer adds.
     for stmt in tree.directives.slice() {
@@ -7804,24 +7804,24 @@ pub fn print_with_writer<'a, W: WriterTrait>(
         source,
         ast.approximate_newline_count,
     );
-    let mut printer = Printer::init(
-        writer,
-        bump,
-        import_records,
-        opts,
-        renamer,
-        source_map_builder,
-    );
-    printer.is_bun_platform = is_bun_platform;
-    printer.generate_source_map = generate_source_maps;
-    printer.was_lazy_export = ast.has_lazy_export;
-    // `Printer::init` already moved `opts.module_info` (it's a field of
-    // `Options`); `printer.module_info` was set to `None` by `init`, so take
-    // it back out of `printer.options`.
-    if is_bun_platform {
-        printer.module_info = printer.options.module_info.take();
-    }
-    printer.binary_expression_stack = Vec::new();
+    let mut printer = Printer {
+        is_bun_platform,
+        generate_source_map: generate_source_maps,
+        was_lazy_export: ast.has_lazy_export,
+        module_info: if is_bun_platform {
+            opts.module_info.take()
+        } else {
+            None
+        },
+        ..Printer::init(
+            writer,
+            bump,
+            import_records,
+            opts,
+            renamer,
+            source_map_builder,
+        )
+    };
 
     // `Index::is_runtime` ⇔ `index.value == 0`.
     if module_type == bundle_opts::Format::InternalBakeDev && source.index.0 != 0 {

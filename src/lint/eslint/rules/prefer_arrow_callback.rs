@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use super::no_extra_bind::{OwnKeywords, own_keywords};
 use bun_lint::prelude::*;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
@@ -28,7 +29,7 @@ impl<'a> State<'a> {
         let keywords = self.keywords.get_or_insert_with(|| {
             let all = [ExprTag::This, ExprTag::Super, ExprTag::NewTarget].into_iter().flat_map(|tag| file.exprs_of_kind(tag));
             let mut starts: Vec<u32> = all.map(|it| it.span().start).collect();
-            starts.sort_unstable();
+            starts.sort_numbers();
             starts
         });
         let first = keywords.get(keywords.partition_point(|it| *it < span.start));

@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use core::cmp::Reverse;
 use core::ops::Range;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -65,7 +66,7 @@ impl ByHash {
 
     /// For each hash its numbers, in order.
     fn sorted(&mut self) -> impl Iterator<Item = impl ExactSizeIterator<Item = usize>> {
-        self.0.sort_unstable();
+        self.0.sort_numbers();
         let alike = self.0.chunk_by(|a, b| a >> 64 == b >> 64);
         alike.map(|alike| alike.iter().map(|&it| it as usize))
     }
@@ -777,7 +778,7 @@ impl Names {
                 hashes.push(hash(name));
             }
         }
-        hashes.sort_unstable();
+        hashes.sort_numbers();
         Ok(Self { hashes, are_mixed })
     }
 

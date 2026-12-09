@@ -12,6 +12,7 @@ use bun_core::Output;
 use bun_core::strings;
 use bun_dotenv::Loader as DotEnvLoader;
 use bun_event_loop::{BoxedTask, ContextId, Task, TaskTag, task_tag};
+use bun_options_types::schema::api::TransformOptions;
 
 use crate::Error;
 use bun_js_parser::Macro::MacroContext;
@@ -37,6 +38,7 @@ fn is_macro_path(str: &[u8]) -> bool {
     strings::has_prefix(str, NAMESPACE_WITH_COLON)
 }
 
+#[inline(never)] // --trim cuts macros at the call.
 fn call_macro(
     ctx: MacroContext<'_>,
     bump: &bun_alloc::Arena,
@@ -155,7 +157,9 @@ fn call_macro(
     static THREAD: OnceLock<crate::Result<VmHandle>> = OnceLock::new();
     let thread = THREAD.get_or_init(|| {
         // SAFETY: the contract of `MacroContext::new`.
-        start_thread(unsafe { &*transpiler }.env().clone_loaded()?)
+        let transpiler = unsafe { &*transpiler };
+        let cli_args = TransformOptions::clone(transpiler.options.cli_args());
+        start_thread(transpiler.env().clone_loaded()?, cli_args)
     });
     let thread = thread.as_ref().map_err(|err| *err)?;
 
@@ -189,7 +193,18 @@ fn __bun_macro_context_call(
     function_name: &[u8],
 ) -> Result<Expr, bun_js_parser::Error> {
     let caller_loc = caller.loc;
-    call_macro(
+    bun_removable_features::call_removable_or!(
+        Macros,
+        ReturnDefault,
+        {
+            log.add_range_error(
+                Some(source),
+                import_range,
+                b"Macros cannot be used in this executable: --trim removed them",
+            );
+            Err(crate::Error::MacroFailed)
+        },
+        call_macro,
         ctx,
         bump,
         import_record_path,
@@ -238,7 +253,7 @@ enum Failure {
     Message(String),
 }
 
-fn start_thread(mut env: DotEnvLoader) -> crate::Result<VmHandle> {
+fn start_thread(mut env: DotEnvLoader, cli_args: TransformOptions) -> crate::Result<VmHandle> {
     let (started, has_started) = sync_channel(1);
     let thread = std::thread::Builder::new()
         .stack_size(bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize)
@@ -246,7 +261,7 @@ fn start_thread(mut env: DotEnvLoader) -> crate::Result<VmHandle> {
             // LSan does not scan the JS heap, and this VM is alive when the program exits.
             bun_core::asan::disable_leak_checks_on_current_thread();
             Output::Source::configure_named_thread(bun_core::zstr!("Bun Macros"));
-            Log::init().with_static(|log| match init_vm(log, &mut env) {
+            Log::init().with_static(|log| match init_vm(log, &mut env, cli_args) {
                 Ok(vm) => {
                     let _ = started.send(Ok(vm.handle()));
                     vm.run_with_api_lock(|| {
@@ -271,8 +286,11 @@ fn start_thread(mut env: DotEnvLoader) -> crate::Result<VmHandle> {
     has_started.recv().expect("sent above")
 }
 
-fn init_vm(log: &'static Log, env: &mut DotEnvLoader) -> crate::Result<&'static VirtualMachine> {
-    let mut transform_options = bun_options_types::context::shared_args().clone();
+fn init_vm(
+    log: &'static Log,
+    env: &mut DotEnvLoader,
+    mut transform_options: TransformOptions,
+) -> crate::Result<&'static VirtualMachine> {
     // Build-only flags about the output bundle. The macro module's own
     // imports must still resolve.
     transform_options.external = Vec::new();

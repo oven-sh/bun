@@ -77,7 +77,10 @@ pub(crate) fn filter<'a>(
             Ok(set) => set,
             Err(GitError::GitNotFound) => {
                 Output::err_generic(
-                    "<b>--changed<r> requires <b>git<r> to be installed and in PATH",
+                    bun_core::pretty_str!(
+                        stderr,
+                        "<b>--changed<r> requires <b>git<r> to be installed and in PATH"
+                    ),
                     (),
                 );
                 Global::exit(1);
@@ -140,7 +143,7 @@ pub(crate) fn filter<'a>(
     scan_transpiler.options.ignore_module_resolution_errors = true;
     scan_transpiler.options.output_dir = Box::default();
     scan_transpiler.options.tree_shaking = false;
-    scan_transpiler.configure_linker();
+    scan_transpiler.configure_from_tsconfig();
     let _ = scan_transpiler.configure_defines();
     // `Transpiler::init` already projected resolver.opts, so sync only the
     // fields we changed above.

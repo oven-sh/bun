@@ -1210,6 +1210,8 @@ pub struct BundleOptions<'a> {
     /// pointer-clone instead of a deep clone of the (large) struct —
     /// workers never mutate it.
     pub transform_options: std::sync::Arc<api::TransformOptions>,
+    /// `None` if `transform_options` are the command's arguments.
+    pub cli_args: Option<std::sync::Arc<api::TransformOptions>>,
     pub(crate) polyfill_node_globals: bool,
     pub transform_only: bool,
     pub load_tsconfig_json: bool,
@@ -1457,6 +1459,7 @@ impl<'a> BundleOptions<'a> {
             defines_loaded: self.defines_loaded,
             env: self.env.clone(),
             transform_options: std::sync::Arc::clone(&self.transform_options),
+            cli_args: self.cli_args.clone(),
             polyfill_node_globals: self.polyfill_node_globals,
             transform_only: self.transform_only,
             load_tsconfig_json: self.load_tsconfig_json,
@@ -1606,6 +1609,11 @@ impl<'a> BundleOptions<'a> {
         self.loaders.get(ext).copied().unwrap_or(Loader::File)
     }
 
+    /// `ContextData::args` of the command that started the process.
+    pub fn cli_args(&self) -> &std::sync::Arc<api::TransformOptions> {
+        self.cli_args.as_ref().unwrap_or(&self.transform_options)
+    }
+
     pub(crate) fn from_api(
         log: &bun_ast::Log,
         transform: api::TransformOptions,
@@ -1642,6 +1650,7 @@ impl<'a> BundleOptions<'a> {
             out_extensions: StringHashMap::default(), // filled below
             env: Env::default(),
             transform_options: std::sync::Arc::clone(&transform),
+            cli_args: None,
             css_chunking: false,
             min_chunk_size: None,
             fold_chunks: true,

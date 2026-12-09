@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { helperModules, moduleList, nativeStartIndex, specifierOf } from "../builtins-manifest-model.ts";
+import { isHidden } from "../helpers.ts";
 import { idToEnumName } from "../internal-module-registry-scanner.ts";
 import {
   GeneratorError,
@@ -195,6 +196,7 @@ function findNativeExports(bunRoot: string): Map<string, NativeExports> {
   );
   const found = new Map<string, NativeExports>();
   for (const file of readdirSync(path.join(bunRoot, nativeModulesDirectory)).sort()) {
+    if (isHidden(file)) continue;
     for (const [, name, body] of read(file).matchAll(nativeModuleBodyPattern)) {
       const specifier = specifiers.get(name);
       if (specifier === undefined) continue;

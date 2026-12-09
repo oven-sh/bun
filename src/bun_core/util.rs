@@ -3756,7 +3756,7 @@ pub fn maybe_handle_panic_during_process_reload() {
     if is_process_reload_in_progress_on_another_thread() {
         crate::output::flush();
         #[cfg(debug_assertions)]
-        crate::output::debug_warn("panic() called during process reload, ignoring\n");
+        crate::debug_warn!("panic() called during process reload, ignoring");
         park_until_reloaded();
     }
 }

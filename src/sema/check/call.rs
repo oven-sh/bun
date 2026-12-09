@@ -154,6 +154,20 @@ enum SigParent {
     Lone(FileId, FnId),
 }
 
+/// An entry of `Checker::flow_loop_checks`.
+pub(super) struct FlowLoopCheck {
+    /// `Checker::flow_loop_pushed_at` when it began.
+    pushed_at: usize,
+    /// `Checker::inference_contexts.len()` when it began.
+    contexts: usize,
+    /// A call that has a context-sensitive argument isn't listed in `calls`.
+    skips_context_sensitive: bool,
+    /// The type is computed, and `check_expression` visits the expression.
+    pub(super) is_walk: bool,
+    /// The last signature of each call, with the index from which computing it tainted frames.
+    calls: crate::util::FxHashMap<(FileId, ExprId), (ResolvedCall, usize)>,
+}
+
 /// An entry of `Checker::resolved_meanwhile`.
 #[derive(Copy, Clone)]
 pub(super) struct ResolvedMeanwhile {
@@ -172,6 +186,17 @@ pub(super) struct ResolvedMeanwhile {
 #[inline]
 fn class_of_call(file: FileId, call: ExprId) -> usize {
     (crate::util::fx_hash(&(file, call)) >> 56) as usize
+}
+
+/// An instantiation expression whose error is being printed.
+pub(super) struct InstantiationExpressionInError {
+    node: InstantiationExpression,
+    /// The type of its operand.
+    operand: TypeId,
+    result: TypeId,
+    stack_height: usize,
+    /// The type in the message has led back to it.
+    is_reached_again: bool,
 }
 
 impl<'p, 's> Checker<'p, 's> {
@@ -402,6 +427,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `links.resolvedSignature = result`. The first value wins, and is returned: "it's possible
     /// that this inner resolution sets the resolvedSignature first. In such a case we ignore the
     /// local result and reuse the correct one that was cached."
+    #[inline(always)]
     fn cache_call(
         &mut self,
         file: FileId,
@@ -467,6 +493,13 @@ impl<'p, 's> Checker<'p, 's> {
             entry.next_of_class;
     }
 
+    /// True if `links.resolvedSignature` of `call` is assigned.
+    #[cold]
+    pub(super) fn is_resolved_signature_assigned(&self, file: FileId, call: ExprId) -> bool {
+        self.find_resolved_meanwhile(file, call).is_some()
+            || (self.p.calls).get(&self.task, &(file, call)).is_some()
+    }
+
     /// Returns the position of the innermost entry of `resolved_meanwhile` for the call.
     fn find_resolved_meanwhile(&self, file: FileId, call: ExprId) -> Option<usize> {
         let mut next = self.resolved_meanwhile_of_class[class_of_call(file, call)];
@@ -494,13 +527,133 @@ impl<'p, 's> Checker<'p, 's> {
         // the guard.
         if in_progress_at.is_some_and(|at| {
             self.flow_loop_pushed_since(at).is_some()
-                || self.stack[at..].iter().any(|&q| self.is_resolution(q))
+                || self.first_resolution_from(at) < self.stack.len()
         }) {
             self.resolution_start = self.stack.len();
         }
         let entered = self.enter(Query::Call(file, call));
         self.resolution_start = resolution_start;
         entered.then_some(in_progress_at.is_some())
+    }
+
+    fn forget_signature_resolved_within(&mut self, file: FileId, call: ExprId) {
+        if !self.signatures_resolved_within.is_empty() {
+            self.signatures_resolved_within.remove(&(file, call));
+            self.signatures_assigned_within.remove(&(file, call));
+        }
+    }
+
+    /// `links.resolvedSignature` of a call in progress that a nested resolution of it has assigned. Every request from then on
+    /// gets that. `None` if there's none.
+    #[cold]
+    #[inline(never)]
+    fn signature_resolved_within(&mut self, file: FileId, call: ExprId) -> Option<ResolvedCall> {
+        let known = *self.signatures_assigned_within.get(&(file, call))?;
+        let is_assigned = match known.sig {
+            Some(_) => known.ret != TypeId::SILENT_NEVER,
+            None => !matches!(known.ret, TypeId::SILENT_NEVER | TypeId::UNRESOLVED),
+        };
+        if !is_assigned {
+            return None;
+        }
+        self.position_in_progress(Query::Call(file, call), 0)?;
+        self.task.stop_writing_immediately();
+        if known.sig.is_none() {
+            return Some(known);
+        }
+        Some(self.with_known_signature(file, call, known.sig))
+    }
+
+    /// `checkCallExpression` for a call with the known signature `sig`.
+    #[cold]
+    #[inline(never)]
+    fn with_known_signature(
+        &mut self,
+        file: FileId,
+        call: ExprId,
+        sig: Option<SigId>,
+    ) -> ResolvedCall {
+        // `new` on something that isn't a constructor yields `any`.
+        if let ExprKind::New(c) = self.hir(file)[call].kind
+            && let Some(known) = sig
+            && let Some((of, func, _)) = self.sig_decl(self.types().sig_origin(known))
+            && !matches!(
+                self.hir(of)[func].kind,
+                FnKind::Constructor | FnKind::ConstructSignature | FnKind::ConstructorType
+            )
+        {
+            let callee = self.hir(file)[c].callee;
+            let constructed = self.type_constructed_by_function(file, callee, sig);
+            let ret = constructed.unwrap_or(TypeId::ANY);
+            return ResolvedCall { sig, ret };
+        }
+        let ret = TypeId::UNRESOLVED;
+        self.with_return_type(ResolvedCall { sig, ret })
+    }
+
+    /// Call before the type is computed of an expression that `check_expression_in_flow_loop` then checks. Returns false if
+    /// no loop is being analyzed. Otherwise pop `flow_loop_checks` after that check.
+    pub(super) fn begin_flow_loop_check(&mut self, skips_context_sensitive: bool) -> bool {
+        let Some(pushed_at) = self.flow_loop_pushed_at() else {
+            return false;
+        };
+        self.flow_loop_checks.push(FlowLoopCheck {
+            pushed_at,
+            contexts: self.inference_contexts.len(),
+            skips_context_sensitive,
+            is_walk: false,
+            calls: Default::default(),
+        });
+        true
+    }
+
+    /// `getResolvedSignature` stores nothing while `flowLoopStack` isn't empty, and tsgo's `checkExpression` computes the type
+    /// and reports in one visit. Here `check_expression` visits the expression after that, so it takes the signatures found by
+    /// then. Otherwise it resolves each call again, and all the calls around it, for the contextual type of an argument.
+    #[cold]
+    fn signature_of_flow_loop_check(&mut self, file: FileId, call: ExprId) -> Option<ResolvedCall> {
+        let check = self.flow_loop_checks.last()?;
+        if !check.is_walk
+            || !self.is_checking_in_flow_loop
+            || check.contexts != self.inference_contexts.len()
+        {
+            return None;
+        }
+        let (pushed_at, &(resolved, taint)) = (check.pushed_at, check.calls.get(&(file, call))?);
+        if self.flow_loop_pushed_at() != Some(pushed_at) {
+            return None;
+        }
+        self.taint_from(taint);
+        Some(resolved)
+    }
+
+    /// Call when `call`'s signature was resolved while a loop is being analyzed. `serial` is `work` when that began.
+    #[cold]
+    fn note_signature_in_flow_loop(
+        &mut self,
+        file: FileId,
+        call: ExprId,
+        resolved: ResolvedCall,
+        serial: u64,
+        is_nested: bool,
+    ) {
+        let pushed_at = self.flow_loop_pushed_at();
+        if self.rejected_at >= serial || resolved.ret == TypeId::UNRESOLVED {
+            return;
+        }
+        let skips_context_sensitive = is_nested
+            || (self.flow_loop_checks.last()).is_some_and(|it| it.skips_context_sensitive);
+        if skips_context_sensitive && self.has_context_sensitive_argument(file, call) {
+            return;
+        }
+        let taint = self.lowest_taint_since(serial);
+        let contexts = self.inference_contexts.len();
+        if let Some(check) = self.flow_loop_checks.last_mut()
+            && pushed_at == Some(check.pushed_at)
+            && (!check.is_walk || check.contexts == contexts)
+        {
+            check.calls.insert((file, call), (resolved, taint));
+        }
     }
 
     pub fn resolved_signature(&mut self, file: FileId, call: ExprId) -> ResolvedCall {
@@ -512,14 +665,33 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return resolved;
         }
-        if let Some(known) = self.cached_resolved_signature(file, call) {
-            return known;
+        if let Some(sig) = self.p.calls.get(&self.task, &(file, call)) {
+            let key = (file, call);
+            let Some(ret) = self.p.call_return_types.get(&self.task, &key) else {
+                // The signature was assigned in a cycle.
+                return self.with_known_signature(file, call, sig);
+            };
+            return ResolvedCall { sig, ret };
         }
         if let Some(at) = self.find_resolved_meanwhile(file, call) {
             return self.resolved_meanwhile[at].resolved;
         }
+        if !self.signatures_resolved_within.is_empty()
+            && let Some(known) = self.signature_resolved_within(file, call)
+        {
+            return known;
+        }
+        if !self.flow_loop_checks.is_empty()
+            && let Some(known) = self.signature_of_flow_loop_check(file, call)
+        {
+            return known;
+        }
         if let Some(raw) = self.provisional(Query::Call(file, call)) {
-            return crate::table::Packed::unpack(raw);
+            let known: ResolvedCall = crate::table::Packed::unpack(raw);
+            if known.sig.is_some() && self.is_cycle_behind_result(Query::Call(file, call)) {
+                return self.with_known_signature(file, call, known.sig);
+            }
+            return known;
         }
         if self.prepare_query_for_expr(file, call)
             && let Some(known) = self.cached_resolved_signature(file, call)
@@ -542,14 +714,18 @@ impl<'p, 's> Checker<'p, 's> {
             self.resolution_start = self.stack.len();
         }
         let serial = self.work;
-        if !is_in_progress {
+        let is_call = |it: &mut (FileId, ExprId)| *it == (file, call);
+        if !is_in_progress && self.signature_resolved_in_callee.take_if(is_call).is_none() {
             // Drop what a resolution inside `re_resolve_signature` left behind.
-            self.signatures_resolved_within
-                .retain(|r| !(r.0 == file && r.1 == call));
+            self.forget_signature_resolved_within(file, call);
         }
         let outer_errors = self.call_resolution_errors.take();
         let is_re_resolved = std::mem::replace(&mut self.is_call_re_resolved, is_in_progress);
+        let cycles = self.cycles;
         let resolved = self.resolve_signature(file, call);
+        // `resolveUntypedCall`
+        let is_untyped_in_cycle =
+            self.cycles != cycles && resolved.sig.is_none() && resolved.ret == TypeId::ANY;
         self.is_call_re_resolved = is_re_resolved;
         let reported = std::mem::replace(&mut self.call_resolution_errors, outer_errors);
         self.resolution_start = resolution_start;
@@ -558,13 +734,10 @@ impl<'p, 's> Checker<'p, 's> {
         self.pop_resolved_meanwhile();
         // `getResolvedSignature`: `links.resolvedSignature != c.resolvingSignature`, "this inner
         // resolution sets the resolvedSignature first", and `result = links.resolvedSignature`.
-        let assigned_within = (self.signatures_resolved_within.iter())
-            .find(|r| r.0 == file && r.1 == call)
-            .map(|r| r.2);
+        let assigned_within = (self.signatures_resolved_within.get(&(file, call))).copied();
         let resolved = assigned_within.unwrap_or(resolved);
         if !is_in_progress {
-            self.signatures_resolved_within
-                .retain(|r| !(r.0 == file && r.1 == call));
+            self.forget_signature_resolved_within(file, call);
             self.store_errors_of_nested_resolutions(file, call);
         }
         // tsgo stores `links.resolvedSignature` even while `contextualBindingPatterns` is
@@ -572,48 +745,49 @@ impl<'p, 's> Checker<'p, 's> {
         let left = self.leave(Query::Call(file, call));
         if let Err(open) = left
             && !is_in_progress
+            && !self.is_in_flow_loop()
         {
+            let is_first =
+                assigned_within.is_none() || reported.as_ref().is_some_and(|it| !it.is_empty());
+            let assigned = self.assign_call_in_cycle(file, call, resolved, is_first, &reported);
             let raw = crate::table::Packed::pack(resolved);
             self.cache_provisionally(Query::Call(file, call), raw, open);
+            if let Some(assigned) = assigned {
+                return assigned;
+            }
         }
         let is_tainted_by_patterns_only = !self.contextual_binding_patterns.is_empty()
             && self.taints == self.taints_before_patterns;
         let stored = (left.ok()).or_else(|| is_tainted_by_patterns_only.then(Stored::new));
-        // A call that's requested while it's being resolved is resolved again, and `resolveCall`
-        // reports its errors in the state at that time.
+        if stored.is_none()
+            && !is_in_progress
+            && self.rejected_at < serial
+            && let Some(reported) = &reported
+        {
+            self.store_errors_of_call_in_loop(file, call, reported);
+        }
         if is_in_progress {
-            if let Some(reported) = reported {
-                let all = &mut self.errors_of_nested_resolutions;
-                match all.iter_mut().find(|r| r.0 == file && r.1 == call) {
-                    Some((.., known)) => {
-                        for diagnostic in reported {
-                            if !known.contains(&diagnostic) {
-                                known.push(diagnostic);
-                            }
-                        }
-                    }
-                    None => all.push((file, call, reported)),
-                }
+            let resolved = self.keep_nested_resolution(
+                file,
+                call,
+                resolved,
+                (left, assigned_within, serial),
+                reported,
+            );
+            if !self.flow_loop_checks.is_empty() {
+                self.note_signature_in_flow_loop(file, call, resolved, serial, true);
             }
-            // The enclosing resolution takes the result from `Program::calls` or, if it depends on
-            // a frame in progress, from `signatures_resolved_within`. It doesn't take a result that
-            // was cut short by a rejected query.
-            if let Ok(stored) = left
-                && !self.is_in_flow_loop()
-            {
-                return self.cache_call(file, call, resolved, stored);
-            }
-            if left.is_err()
-                && assigned_within.is_none()
-                && self.rejected_at < serial
-                && !self.is_in_flow_loop()
-            {
-                self.signatures_resolved_within.push((file, call, resolved));
-            }
-        } else if let Some(stored) = stored
+            return resolved;
+        }
+        if let Some(stored) = stored
             && !self.is_in_flow_loop()
         {
-            // A task that sees the call resolved also sees this, because one commit publishes both.
+            // A task that sees the call resolved also sees these, because one commit publishes them all.
+            if is_untyped_in_cycle
+                && let ExprKind::Call(c) | ExprKind::New(c) = self.hir(file)[call].kind
+            {
+                self.keep_access_of_any(file, self.hir(file)[c].callee, stored);
+            }
             if let Some(reported) = reported {
                 (self.p.call_diagnostics).insert_ref(&self.task, (file, call), reported, stored);
             }
@@ -628,7 +802,183 @@ impl<'p, 's> Checker<'p, 's> {
             }
             self.reported.extend(reported);
         }
+        if !self.flow_loop_checks.is_empty() {
+            self.note_signature_in_flow_loop(file, call, resolved, serial, false);
+        }
         resolved
+    }
+
+    /// Call where a resolution of `call` ends that another one encloses. A call that's requested while it's being resolved is
+    /// resolved again, and `resolveCall` reports its errors in the state at that time.
+    #[cold]
+    #[inline(never)]
+    fn keep_nested_resolution(
+        &mut self,
+        file: FileId,
+        call: ExprId,
+        resolved: ResolvedCall,
+        (left, assigned_within, serial): (Result<Stored, Open>, Option<ResolvedCall>, u64),
+        reported: Option<Vec<super::sink::Reported>>,
+    ) -> ResolvedCall {
+        if let Some(reported) = reported
+            && self.rejected_at < serial
+        {
+            let all = &mut self.errors_of_nested_resolutions;
+            match all.iter_mut().find(|r| r.0 == file && r.1 == call) {
+                Some((.., known)) => {
+                    for diagnostic in reported {
+                        if !known.contains(&diagnostic) {
+                            known.push(diagnostic);
+                        }
+                    }
+                }
+                None => all.push((file, call, reported)),
+            }
+        }
+        // The enclosing resolution takes the result from `Program::calls` or, if it depends on
+        // a frame in progress, from `signatures_resolved_within`. It doesn't take a result that
+        // was cut short by a rejected query.
+        if let Ok(stored) = left
+            && !self.is_in_flow_loop()
+        {
+            return self.cache_call(file, call, resolved, stored);
+        }
+        if left.is_err()
+            && self.rejected_at < serial
+            && !self.is_in_flow_loop()
+            && self.eager.len() <= self.loop_values.len()
+        {
+            (self.signatures_assigned_within)
+                .entry((file, call))
+                .or_insert(resolved);
+        }
+        let is_cut = resolved.sig.is_none()
+            && resolved.ret == TypeId::UNRESOLVED
+            && self.eager.len() > self.loop_values.len();
+        if left.is_err()
+            && !is_cut
+            && assigned_within.is_none()
+            && self.rejected_at < serial
+            && !self.is_in_flow_loop()
+        {
+            (self.signatures_resolved_within)
+                .entry((file, call))
+                .or_insert(resolved);
+        }
+        resolved
+    }
+
+    /// In a loop the signature of a call isn't stored, but the errors of one in a cycle are reported.
+    #[cold]
+    #[inline(never)]
+    fn store_errors_of_call_in_loop(
+        &self,
+        file: FileId,
+        call: ExprId,
+        reported: &[super::sink::Reported],
+    ) {
+        let key = (file, call);
+        let all = &self.p.diagnostics_of_re_resolved_calls;
+        if !reported.is_empty()
+            && self.eager.len() <= self.loop_values.len()
+            && self.is_in_flow_loop()
+            && all.get_ref(&self.task, &key).is_none()
+        {
+            all.insert_ref(&self.task, key, reported.to_vec(), Stored::new());
+        }
+    }
+
+    /// `cache_call`, for a call that `leave` has returned `Err` for. `links.resolvedSignature` is assigned in a cycle as well. The
+    /// return type isn't part of it.
+    #[cold]
+    #[inline(never)]
+    fn assign_call_in_cycle(
+        &mut self,
+        file: FileId,
+        call: ExprId,
+        resolved: ResolvedCall,
+        is_first: bool,
+        reported: &Option<Vec<super::sink::Reported>>,
+    ) -> Option<ResolvedCall> {
+        if self.is_in_flow_loop() {
+            return None;
+        }
+        let has_failed = reported.as_ref().is_some_and(|it| !it.is_empty());
+        let is_assigned = match resolved.sig {
+            Some(_) => {
+                resolved.ret != TypeId::SILENT_NEVER
+                    && (is_first || !self.has_context_sensitive_argument_within(file, call))
+                    && (has_failed || !self.has_context_sensitive_argument(file, call))
+            }
+            None => !matches!(resolved.ret, TypeId::SILENT_NEVER | TypeId::UNRESOLVED),
+        };
+        if !is_assigned {
+            return None;
+        }
+        let stored = self.stored_in_cycle()?;
+        let key = (file, call);
+        if let Some(reported) = reported {
+            (self.p.call_diagnostics).insert_ref(&self.task, key, reported.clone(), stored);
+        }
+        let sig = (self.p.calls).insert(&self.task, key, resolved.sig, stored);
+        if sig.is_none() {
+            (self.p.call_return_types).insert(&self.task, key, resolved.ret, stored);
+        }
+        self.keep_accesses_of_any(file, call, stored);
+        Some(ResolvedCall { sig, ..resolved })
+    }
+
+    /// See `Program::accesses_of_any_in_cycles`.
+    fn keep_accesses_of_any(&mut self, file: FileId, call: ExprId, stored: Stored) {
+        let hir = self.hir(file);
+        let (ExprKind::Call(c) | ExprKind::New(c)) = hir[call].kind else {
+            return;
+        };
+        let callee = hir[c].callee;
+        for e in hir.ids(hir[c].args).chain([callee]) {
+            let is_access = match hir[e].kind {
+                ExprKind::Dot { .. } | ExprKind::Index { .. } => true,
+                ExprKind::Ident(_) => e == callee,
+                _ => false,
+            };
+            let is_any = |entry: &Provisional| entry.raw == u64::from(TypeId::ANY.0);
+            if is_access && (self.provisional.get(&Query::Expr(file, e))).is_some_and(is_any) {
+                self.keep_access_of_any(file, e, stored);
+            }
+        }
+    }
+
+    fn keep_access_of_any(&self, file: FileId, access: ExprId, stored: Stored) {
+        let p = self.p;
+        (p.has_accesses_of_any_in_cycles).store(true, std::sync::atomic::Ordering::Relaxed);
+        (p.accesses_of_any_in_cycles).insert(&self.task, (file, access), (), stored);
+    }
+
+    /// What `assignContextualParameterTypes` assigns in a cycle isn't stored, so the next resolution of such a call assigns it
+    /// again, unless it has failed.
+    #[cold]
+    fn has_context_sensitive_argument(&self, file: FileId, call: ExprId) -> bool {
+        let hir = self.hir(file);
+        match hir[call].kind {
+            ExprKind::Call(c) | ExprKind::New(c) => hir
+                .ids(hir[c].args)
+                .any(|a| self.is_context_sensitive(file, a)),
+            _ => true,
+        }
+    }
+
+    /// The same for the calls among the arguments.
+    #[cold]
+    fn has_context_sensitive_argument_within(&self, file: FileId, call: ExprId) -> bool {
+        let hir = self.hir(file);
+        match hir[call].kind {
+            ExprKind::Call(c) | ExprKind::New(c) => hir.ids(hir[c].args).any(|a| {
+                self.is_context_sensitive(file, a)
+                    || matches!(hir[a].kind, ExprKind::Call(_) | ExprKind::New(_))
+                        && self.has_context_sensitive_argument_within(file, a)
+            }),
+            _ => true,
+        }
     }
 
     fn store_errors_of_nested_resolutions(&mut self, file: FileId, call: ExprId) {
@@ -759,9 +1109,11 @@ impl<'p, 's> Checker<'p, 's> {
             return None;
         };
         let (call, c) = match hir[parent].kind {
-            ExprKind::Call(c) if hir[c].callee == e => (parent, c),
+            ExprKind::Call(c) if hir[c].callee == e => (Some(parent), c),
+            // The copy has no types, but what is written there calls the factory, whose parameters may have them.
             ExprKind::Binary { left, right, .. } if left == e => {
-                (right, hir.copied_factory_of(parent)?.call)
+                let copied = hir.copied_factory_of(parent)?;
+                (hir.is_js.then_some(right), copied.call)
             }
             _ => return None,
         };
@@ -786,12 +1138,13 @@ impl<'p, 's> Checker<'p, 's> {
         Some(self.sig_return(signature))
     }
 
+    /// `call`: the call whose arguments get no contextual type from it.
     fn iife_param_type_from_args(
         &mut self,
         file: FileId,
         func: FnId,
         index: usize,
-        call: ExprId,
+        call: Option<ExprId>,
         args: IdList<ExprId>,
     ) -> Option<TypeId> {
         let hir = self.hir(file);
@@ -812,9 +1165,11 @@ impl<'p, 's> Checker<'p, 's> {
             Some(&Arg::Expr(a)) => {
                 // `links.resolvedSignature = c.anySignature`: the contextual type of the argument is
                 // what is being computed.
-                self.iife_resolving.push((file, call));
+                self.iife_resolving.extend(call.map(|call| (file, call)));
                 let ty = self.with_flow_loops_visible(|c| c.type_of_expr(file, a));
-                self.iife_resolving.pop();
+                if call.is_some() {
+                    self.iife_resolving.pop();
+                }
                 Some(self.widen_literal(ty))
             }
             Some(&(Arg::Type(ty, ..) | Arg::Spread(ty, ..) | Arg::SpreadElement(ty, ..))) => {
@@ -884,7 +1239,8 @@ impl<'p, 's> Checker<'p, 's> {
         if !is_open
             && spread.is_none()
             && !rest.is_some_and(|p| self.is_tuple(p.ty))
-            && !(params.iter()).any(|p| p.is_named_by_pattern() || p.ty == TypeId::UNRESOLVED)
+            && !(params.iter())
+                .any(|p| p.is_named_by_pattern() || p.ty == TypeId::UNRESOLVED && !p.optional)
         {
             if actual > params.len() {
                 return rest.is_some();
@@ -895,8 +1251,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         let count = self.parameter_count(params);
+        let is_known = self.known_min_argument_count(sig).is_some();
         let least = self.min_argument_count_for(Some(sig), params);
-        if is_open {
+        if is_open && !is_known {
             // `getParameterCount`, then `getMinArgumentCount`: from the last required parameter
             // down to one that doesn't accept `void`.
             let required = &params[..Self::min_args(params)];
@@ -1084,6 +1441,13 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let class = self.class_sym(file, class);
         let sigs = self.super_constructor_sigs(class);
+        // `resolveCall` returns `unknownSignature` before `getEffectiveCallArguments`.
+        if sigs.is_empty() {
+            return ResolvedCall {
+                sig: None,
+                ret: TypeId::ERROR,
+            };
+        }
         let args = self.effective_args(file, args);
         self.resolve_call(
             file,
@@ -1488,10 +1852,18 @@ impl<'p, 's> Checker<'p, 's> {
         let resolved = self.resolved_to(file, call, sig, expects_return);
         if !is_chosen {
             // `resolvedSignature = result`, before the errors are reported.
+            let is_decorator = matches!(node, CallLike::Decorator(_));
+            let outer = match is_decorator {
+                true => self.replace_resolved_decorator(file, call, Some(resolved)),
+                false => None,
+            };
             self.push_resolved_meanwhile(file, call, resolved, true);
             let since = self.reported.len();
             self.report_call_resolution_errors(&s, signatures, head_message);
             self.pop_resolved_meanwhile();
+            if is_decorator {
+                self.replace_resolved_decorator(file, call, outer);
+            }
             // Another checker may be the one to report it.
             let reported = self.take_reported_from(since);
             // If `addDiagnostic` discarded them, the entry still records that
@@ -1587,7 +1959,7 @@ impl<'p, 's> Checker<'p, 's> {
             if !s.type_args.is_empty() || !self.has_correct_arity(s, candidate, &params) {
                 return None;
             }
-            if !self.is_signature_applicable(s, candidate, relation, CheckMode::empty(), false) {
+            if !self.is_signature_applicable(s, candidate, relation, CheckMode::empty(), None) {
                 s.candidates_for_argument_error.push(candidate);
                 return None;
             }
@@ -1640,8 +2012,7 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
             }
-            if !self.is_signature_applicable(s, check_candidate, relation, s.arg_check_mode, false)
-            {
+            if !self.is_signature_applicable(s, check_candidate, relation, s.arg_check_mode, None) {
                 s.candidates_for_argument_error.push(check_candidate);
                 continue;
             }
@@ -1668,7 +2039,7 @@ impl<'p, 's> Checker<'p, 's> {
                     check_candidate,
                     relation,
                     CheckMode::empty(),
-                    false,
+                    None,
                 ) {
                     s.candidates_for_argument_error.push(check_candidate);
                     continue;
@@ -1695,70 +2066,7 @@ impl<'p, 's> Checker<'p, 's> {
             return self.infer_jsx_type_arguments(file, call, signature, check_mode, context);
         }
         if matches!(s.node, CallLike::Call(_)) {
-            let mut skip_binding_patterns = true;
-            for i in 0..context.params.len() {
-                skip_binding_patterns =
-                    skip_binding_patterns && self.has_default(context.params[i]);
-            }
-            let context_flags = if skip_binding_patterns {
-                ContextFlags::SKIP_BINDING_PATTERNS
-            } else {
-                ContextFlags::empty()
-            };
-            if let Some(contextual_type) = self.contextual_type(file, call, context_flags) {
-                let inference_target_type = self.return_type_in_chain(file, call, signature);
-                if self.could_contain_type_variables(inference_target_type) {
-                    let outer_context = self.get_inference_context(file, call);
-                    let is_from_binding_pattern = !skip_binding_patterns && {
-                        self.requested_assignment_target = None;
-                        self.contextual_type(file, call, ContextFlags::SKIP_BINDING_PATTERNS)
-                            != Some(contextual_type)
-                            || self.is_contextual_type_newly_created(contextual_type)
-                    };
-                    if !is_from_binding_pattern {
-                        // `getMapperFromContext(cloneInferenceContext(outerContext, InferenceFlagsNoDefault))`
-                        let instantiated_type = outer_context
-                            .and_then(|level| {
-                                self.with_inference_context(level, |c, outer| {
-                                    let mut clone = Self::clone_inference_context(outer, true);
-                                    let outer_mapper = c.fixing_mapper(&mut clone, contextual_type);
-                                    c.instantiate(contextual_type, outer_mapper)
-                                })
-                            })
-                            .unwrap_or(contextual_type);
-                        let inference_source_type =
-                            match self.single_call_signature(instantiated_type) {
-                                Some(generic) if !self.sig_type_params(generic).is_empty() => {
-                                    let plain = self.without_filling_in_type_arguments(generic);
-                                    self.type_of_signature(plain, false)
-                                }
-                                _ => instantiated_type,
-                            };
-                        self.infer(
-                            context,
-                            inference_source_type,
-                            inference_target_type,
-                            PRIORITY_RETURN,
-                        );
-                    }
-                    let mut return_context =
-                        Inference::for_params(&context.params, Some(signature));
-                    return_context.any_default = context.any_default;
-                    let return_source_type = match outer_context {
-                        Some(level) => {
-                            self.instantiate_with_outer_return_mapper(level, contextual_type)
-                        }
-                        None => contextual_type,
-                    };
-                    self.infer(
-                        &mut return_context,
-                        return_source_type,
-                        inference_target_type,
-                        0,
-                    );
-                    context.return_context = Self::clone_inferred_part_of_context(&return_context);
-                }
-            }
+            self.infer_from_contextual_type(s, signature, context);
         }
         // `getTypeAtPosition(signature, i)` for every argument.
         let params = self.sig_params_up_to(signature, args.len());
@@ -1801,6 +2109,80 @@ impl<'p, 's> Checker<'p, 's> {
             self.infer(context, spread_type, rest, 0);
         }
         self.inference_mapper(context)
+    }
+
+    /// The part of `inferTypeArguments` about the contextual type of a call. FOR STACK: it isn't inlined, because what it builds
+    /// takes 2 KB, and a ring of generic functions recurses in the rest of `infer_type_arguments`.
+    #[inline(never)]
+    fn infer_from_contextual_type(
+        &mut self,
+        s: &CallState<'_>,
+        signature: SigId,
+        context: &mut Box<Inference>,
+    ) {
+        let (file, call) = (s.file, s.call);
+        let mut skip_binding_patterns = true;
+        for i in 0..context.params.len() {
+            skip_binding_patterns = skip_binding_patterns && self.has_default(context.params[i]);
+        }
+        let context_flags = if skip_binding_patterns {
+            ContextFlags::SKIP_BINDING_PATTERNS
+        } else {
+            ContextFlags::empty()
+        };
+        if let Some(contextual_type) = self.contextual_type(file, call, context_flags) {
+            let inference_target_type = self.return_type_in_chain(file, call, signature);
+            if self.could_contain_type_variables(inference_target_type) {
+                let outer_context = self.get_inference_context(file, call);
+                let is_from_binding_pattern = !skip_binding_patterns && {
+                    self.requested_assignment_target = None;
+                    self.contextual_type(file, call, ContextFlags::SKIP_BINDING_PATTERNS)
+                        != Some(contextual_type)
+                        || self.is_contextual_type_newly_created(contextual_type)
+                };
+                if !is_from_binding_pattern {
+                    // `getMapperFromContext(cloneInferenceContext(outerContext, InferenceFlagsNoDefault))`
+                    let instantiated_type = outer_context
+                        .and_then(|level| {
+                            self.with_inference_context(level, |c, outer| {
+                                let mut clone = Self::clone_inference_context(outer, true);
+                                let outer_mapper = c.fixing_mapper(&mut clone, contextual_type);
+                                c.instantiate(contextual_type, outer_mapper)
+                            })
+                        })
+                        .unwrap_or(contextual_type);
+                    let inference_source_type = match self.single_call_signature(instantiated_type)
+                    {
+                        Some(generic) if !self.sig_type_params(generic).is_empty() => {
+                            let plain = self.without_filling_in_type_arguments(generic);
+                            self.type_of_signature(plain, false)
+                        }
+                        _ => instantiated_type,
+                    };
+                    self.infer(
+                        context,
+                        inference_source_type,
+                        inference_target_type,
+                        PRIORITY_RETURN,
+                    );
+                }
+                let mut return_context = Inference::for_params(&context.params, Some(signature));
+                return_context.any_default = context.any_default;
+                let return_source_type = match outer_context {
+                    Some(level) => {
+                        self.instantiate_with_outer_return_mapper(level, contextual_type)
+                    }
+                    None => contextual_type,
+                };
+                self.infer(
+                    &mut return_context,
+                    return_source_type,
+                    inference_target_type,
+                    0,
+                );
+                context.return_context = Self::clone_inferred_part_of_context(&return_context);
+            }
+        }
     }
 
     /// True if the `getContextualType` call that just returned `contextual_type` created it, so no
@@ -1923,7 +2305,6 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> TypeId {
         let (ty, node) = match arg {
             Arg::Expr(e) => {
-                let contextual_type = self.without_no_infer(contextual_type);
                 return self.check_expression_with_contextual_type(
                     file,
                     e,
@@ -1948,7 +2329,6 @@ impl<'p, 's> Checker<'p, 's> {
         };
         // A synthetic expression isn't a node here. Whatever is pushed for it is pushed for the
         // node it's positioned at, in which nothing is checked meanwhile.
-        let contextual_type = self.without_no_infer(contextual_type);
         self.push_contextual_type(file, node, Some(contextual_type), false);
         let ty = self.check_with_inference_context(
             file,
@@ -1957,6 +2337,11 @@ impl<'p, 's> Checker<'p, 's> {
             inference_context,
             check_mode,
             |c, check_mode| {
+                if !check_mode
+                    .intersects(CheckMode::INFERENTIAL | CheckMode::SKIP_GENERIC_FUNCTIONS)
+                {
+                    return ty;
+                }
                 c.instantiate_type_with_single_generic_call_signature(file, node, ty, check_mode)
             },
         );
@@ -2329,6 +2714,16 @@ impl<'p, 's> Checker<'p, 's> {
         if ty == TypeId::SILENT_NEVER || self.is_error_type(ty) {
             return ty;
         }
+        // `instantiationExpressionTypes`. The result is stored before the error is reported, and the type in its message
+        // can lead back to the expression.
+        let in_error = (self.instantiation_expressions_in_error.iter_mut())
+            .find(|it| (it.node, it.operand) == (node, ty));
+        if let Some(in_error) = in_error {
+            in_error.is_reached_again = true;
+            let (result, stack_height) = (in_error.result, in_error.stack_height);
+            self.close_cycle_above(stack_height);
+            return result;
+        }
         // `hasSomeApplicableSignature`, `nonApplicableType`
         let mut found = (false, None);
         let result = self.instantiated_type(ty, args, node, &mut found);
@@ -2336,7 +2731,22 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(error_type) = error_type
             && let Some(loc) = self.range_of_type_argument_list(node)
         {
-            self.error_at(loc, 2635, &[super::sink::Arg::Type(error_type)]);
+            self.instantiation_expressions_in_error
+                .push(InstantiationExpressionInError {
+                    node,
+                    operand: ty,
+                    result,
+                    stack_height: self.stack.len(),
+                    is_reached_again: false,
+                });
+            let error = self.new_diagnostic(loc, 2635, &[super::sink::Arg::Type(error_type)]);
+            let printed = self.instantiation_expressions_in_error.pop();
+            if printed.is_some_and(|it| it.is_reached_again) {
+                // The innermost query may have been evaluated and stored in between, without the error.
+                self.add_diagnostic_of(self.stack.last().copied(), error);
+            } else {
+                self.add_diagnostic(error);
+            }
         }
         result
     }
@@ -2636,7 +3046,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return List::Permanent(ordered);
             }
         }
-        List::Own(ordered.into_vec())
+        List::from(ordered.into_vec())
     }
 
     /// Returns the second half of an entry of `candidate_orders`, if the first half is `sigs`.
@@ -2688,7 +3098,6 @@ impl<'p, 's> Checker<'p, 's> {
         e: ExprId,
         param: TypeId,
     ) -> TypeId {
-        let param = self.without_no_infer(param);
         self.push_contextual_type(file, e, Some(param), false);
         self.inference_contexts.push(InferenceContextInfo {
             file,
@@ -2747,7 +3156,7 @@ impl<'p, 's> Checker<'p, 's> {
             let spread_type = match args.last() {
                 Some(&Arg::Spread(_, list, ..)) => Some(list),
                 Some(&Arg::SpreadElement(_, _, operand, _)) => {
-                    let contextual_type = self.without_no_infer(rest);
+                    let contextual_type = rest;
                     Some(self.check_expression_with_contextual_type(
                         file,
                         operand,
@@ -2963,20 +3372,23 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getResolvedSignature` calls it: the callee is checked with `resolvingSignature` in place
     /// and the resolution stack reset. Returns true if the call is deferred.
     pub(super) fn defers_call_of_generic_function(&mut self, file: FileId, e: ExprId) -> bool {
-        let is_in_progress = self
-            .stack
-            .iter()
-            .any(|q| matches!(*q, Query::Call(f, c) if f == file && c == e));
-        if !self.enter(Query::Call(file, e)) {
+        let Some(is_in_progress) = self.enter_call(file, e) else {
             return false;
-        }
+        };
         let resolution_start = self.resolution_start;
         if !is_in_progress {
             self.resolution_start = self.stack.len();
+            self.forget_signature_resolved_within(file, e);
         }
         let defers = self.is_call_of_generic_function_returning_function(file, e);
         self.resolution_start = resolution_start;
         self.settle_reported_without_entry();
+        if !is_in_progress {
+            self.store_errors_of_nested_resolutions(file, e);
+            if self.signatures_resolved_within.contains_key(&(file, e)) {
+                self.signature_resolved_in_callee = Some((file, e));
+            }
+        }
         let _ = self.leave(Query::Call(file, e));
         defers
     }
@@ -3453,13 +3865,13 @@ impl<'p, 's> Checker<'p, 's> {
                 source = self.optional(source);
             }
             if let Some(target) = self.param_type_at(&expected, i) {
-                self.with_inference_context(level, |c, n| c.infer(n, source, target, 0));
+                self.infer_in_visible_context(level, source, target);
             }
         }
         if hir[func].ret.is_some() {
             let source = self.type_from_node(file, hir[func].ret);
             let target = self.sig_return(contextual);
-            self.with_inference_context(level, |c, n| c.infer(n, source, target, 0));
+            self.infer_in_visible_context(level, source, target);
         }
     }
 
@@ -3533,9 +3945,10 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let resolved = self.resolved_signature(file, call);
         // `resolveUntypedCall`, `resolveErrorCall`: a signature that yields `any` has no
-        // parameters.
+        // parameters. `super(..)` yields `void` whatever its signature yields.
         let Some(sig) = resolved.sig else {
-            return (self.has_any_flag(resolved.ret)).then_some(TypeId::ANY);
+            let is_super_call = matches!(hir[hir[id].callee].kind, ExprKind::Super);
+            return (is_super_call || self.has_any_flag(resolved.ret)).then_some(TypeId::ANY);
         };
         let params = self.sig_params_with_first(sig, 0);
         let param = match params.last() {
@@ -3545,9 +3958,9 @@ impl<'p, 's> Checker<'p, 's> {
             }
             // `getTypeAtPosition`: where there's no parameter the contextual type is `any`.
             _ => self
-                .param_type_asked_at(sig, &params, index)
+                .contextual_param_type_at(sig, &params, index)
                 .unwrap_or(TypeId::ANY),
         };
-        Some(self.without_no_infer(param))
+        Some(param)
     }
 }

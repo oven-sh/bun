@@ -15,6 +15,7 @@ use bun_sema::hir::{
     PropKey, PropKind, Span, StmtId, StmtKind, UnOp, VarDeclId, VarKind,
 };
 use bun_sema::util::FxHashMap;
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 pub(super) struct Bootstrap {
@@ -726,7 +727,7 @@ impl Finder<'_, '_> {
             }
         };
         let mut bodies: Vec<(u32, u32)> = candidates.iter().map(position).collect();
-        bodies.sort_unstable();
+        bodies.sort_numbers();
         bodies
     }
 
@@ -1089,7 +1090,7 @@ impl Finder<'_, '_> {
         let bodies = self.candidates[bootstrap.first_candidate as usize..].iter();
         let parameters = bodies.filter_map(|candidate| candidate.module.require_parameter);
         let mut names: Vec<SymbolId> = parameters.chain([bootstrap.require]).collect();
-        names.sort_unstable();
+        names.sort_numbers();
         names.into_boxed_slice()
     }
 

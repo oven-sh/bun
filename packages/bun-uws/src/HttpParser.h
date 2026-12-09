@@ -73,7 +73,7 @@ struct Options {
     bool requireHostHeader, useInsecureHTTPParser, useLenientTransferEncoding;
 };
 
-/* A handler that upgraded or closed the socket, which destroys the parser, has to return nullptr. */
+/* A handler that closed or upgraded the socket has to return nullptr. */
 struct Socket {
     HttpParser *parser;
     void *user;
@@ -93,7 +93,7 @@ struct Result {
 };
 
 extern "C" void Bun__RequestParser__construct(HttpParser *, size_t defaultMaxHeadLength);
-extern "C" void Bun__RequestParser__destruct(HttpParser *);
+extern "C" void Bun__RequestParser__releaseBuffers(HttpParser *);
 extern "C" Result Bun__RequestParser__read(Socket *, const char *data, size_t length, const Options *);
 extern "C" Result Bun__RequestParser__readForNode(Socket *, const char *data, size_t length, const Options *);
 extern "C" bool Bun__RequestParser__hasPartialHead(const HttpParser *);
@@ -166,10 +166,11 @@ struct alignas(8) HttpParser {
     bool parkAtNextBoundary;
 
     HttpParser() { http1::Bun__RequestParser__construct(this, BUN_DEFAULT_MAX_HTTP_HEADER_SIZE); }
-    ~HttpParser() { http1::Bun__RequestParser__destruct(this); }
+    ~HttpParser() { releaseBuffers(); }
     HttpParser(const HttpParser &) = delete;
     HttpParser &operator=(const HttpParser &) = delete;
 
+    void releaseBuffers() { http1::Bun__RequestParser__releaseBuffers(this); }
     bool hasBufferedPartialRequestHeaders() const { return http1::Bun__RequestParser__hasPartialHead(this); }
     bool hasIncompleteRequestBody() const { return http1::Bun__RequestParser__hasIncompleteBody(this); }
 

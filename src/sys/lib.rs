@@ -61,7 +61,7 @@ impl core::fmt::Display for SystemError {
     /// Emits the colorless variant
     /// (`<r>/<red>/<d>/<b>` markup collapsed to nothing) so
     /// `Display` stays side-effect-free. The colored path is handled by
-    /// `bun_core::Output::pretty*` at the call site that prints the error.
+    /// `bun_core::pretty*!` at the call site that prints the error.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         self.fmt_with_path(&self.path, f)
     }
@@ -1044,6 +1044,7 @@ pub mod O {
 pub mod close_on_fork;
 pub mod file;
 mod iovec;
+pub mod memory_limit;
 pub use iovec::{IoVec, IoVecMut};
 mod mmap;
 pub use mmap::Mmap;
@@ -2546,7 +2547,7 @@ mod posix_impl {
             })?;
             attributes.push((name.to_vec(), value));
         }
-        attributes.sort_unstable();
+        bun_sort::index_sort::sort_slice(&mut attributes);
         Ok(attributes)
     }
     pub fn ftruncate(fd: Fd, len: i64) -> Maybe<()> {
@@ -4612,7 +4613,7 @@ pub mod darwin {
     use core::ffi::{c_char, c_int, c_void};
     use core::sync::atomic::AtomicU32;
 
-    bun_opaque::opaque_ffi! {
+    bun_opaque::opaque_handle! {
         /// Opaque `os_log_t` handle (`<os/log.h>`).
         pub struct OSLog;
     }
@@ -6781,6 +6782,8 @@ pub mod posix {
     #[repr(i32)]
     pub enum RlimitResource {
         NOFILE = libc::RLIMIT_NOFILE as _,
+        AS = libc::RLIMIT_AS as _,
+        DATA = libc::RLIMIT_DATA as _,
         /// FreeBSD changes the protection of the pages between the old limit and the new one.
         #[cfg(not(target_os = "freebsd"))]
         STACK = libc::RLIMIT_STACK as _,

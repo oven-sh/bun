@@ -65,7 +65,10 @@ fn oxlint_reports_at_declaration(file: &File) -> bool {
 /// True for declarations where oxlint's `is_type_self_usage` skips a type reference to the name itself
 /// (`interface A { next: A }`). Elsewhere only the first declaration's own references are skipped.
 fn oxlint_can_use_itself_as_type(def: Declaration) -> bool {
-    matches!(def, Declaration::TypeAlias(_) | Declaration::Interface(_))
+    matches!(
+        def,
+        Declaration::TypeAlias(_) | Declaration::Interface(_) | Declaration::Class(_)
+    )
 }
 
 /// True if oxlint 1.87 counts `variable` as used although typescript-eslint doesn't. This is its rule's `has_usages`,
@@ -234,8 +237,9 @@ fn oxlint_matches_tree_walk<'a>(
 }
 
 /// Returns the variables that typescript-eslint counts as used and oxlint may not: targets of a logical assignment, as
-/// in `a ||= 1;`, variables mentioned where a value is discarded, as in `(a, 0)`, and variables modified in the middle
-/// of an expression, as in `b && a++` and `for (;; a = a + 1);`. Most files have none.
+/// in `a ||= 1;`, variables mentioned where a value is discarded, as in `(a, 0)`, variables modified in the middle
+/// of an expression, as in `b && a++` and `for (;; a = a + 1);`, and decorated classes, which can be named in their own
+/// decorators, as in `@register<A>() class A {}`. Most files have none.
 ///
 /// `commas` holds the comma operators, `updates` the `++` and `--` expressions.
 fn oxlint_unused_candidates<'a>(
@@ -291,6 +295,24 @@ fn oxlint_unused_candidates<'a>(
                 .for_each(|it| named.add(it)),
             (Some(None), Some((_, target, _))) => named.enter(Node::Expr(target)),
             _ => {}
+        }
+    }
+    // oxlint's `is_maybe_callable` is false for a class merged with an interface or a namespace, so a read of it is
+    // always a use, even in its own decorator.
+    let is_read_as_merged = |symbol: Symbol<'a>| {
+        symbol
+            .declarations()
+            .any(|it| matches!(it, Declaration::Interface(_) | Declaration::Module(_)))
+            && symbol.references().any(|it| it.is_value() && it.is_read())
+    };
+    let classes = file
+        .stmts_of_kind(StmtTag::Class)
+        .filter_map(Stmt::as_class);
+    for class in classes.filter(|it| it.decorators().next().is_some()) {
+        if let Some(symbol) = class.symbol()
+            && !is_read_as_merged(symbol)
+        {
+            named.add(symbol);
         }
     }
     named.all

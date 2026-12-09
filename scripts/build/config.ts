@@ -141,6 +141,11 @@ export interface Config {
    */
   jit: boolean;
   /**
+   * Experimental, default false. Properties, elements and closure variables take 4 bytes instead of 8
+   * (JavaScriptCore/heap/CompressedHeap.md). Limits the size of the heap, and programs compiled with `--aot` do not run.
+   */
+  compressedHeap: boolean;
+  /**
    * Linux with glibc: the relative relocations of the executable are packed (DT_RELR). Smaller, and faster to load.
    * Only glibc 2.36 and later load such a file, so it is for a build whose users are known.
    */
@@ -455,6 +460,7 @@ export interface PartialConfig {
   lto?: boolean;
   trimmable?: boolean;
   jit?: boolean;
+  compressedHeap?: boolean;
   relr?: boolean;
   pgoGenerate?: string;
   pgoUse?: string;
@@ -1227,6 +1233,12 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
   );
   assert(jit || (linux && x64), "jit=false requires os=linux and arch=x64");
   assert(jit || !(partial.trimmable ?? false), "jit=false can't be combined with trimmable=true");
+
+  const compressedHeap = partial.compressedHeap ?? false;
+  assert(
+    !compressedHeap || (webkit === "local" && linux && x64 && !asan),
+    "compressedHeap=true requires webkit=local, os=linux, arch=x64 and asan=false",
+  );
   assert(
     !hardened || webkit === "local" || (x64 && abi === "gnu" && release && !asan && !assertions && !fuzzilli),
     "hardened=true requires a Linux x64 glibc release build without asan, assertions or fuzzilli, or webkit=local",
@@ -1496,6 +1508,7 @@ export function resolveConfig(partial: PartialConfig, toolchain: Toolchain): Con
     mode: "full",
     lto,
     jit,
+    compressedHeap,
     trimmable:
       (partial.trimmable ?? false) &&
       release &&
@@ -1892,6 +1905,7 @@ export function formatConfig(cfg: Config, exe: string): string {
   if (cfg.lto) features.push("lto");
   if (cfg.trimmable) features.push("trimmable");
   if (!cfg.jit) features.push("no-jit");
+  if (cfg.compressedHeap) features.push("compressed-heap");
   if (cfg.relr) features.push("relr");
   if (cfg.pgoGenerate) features.push("pgo-gen");
   if (cfg.pgoUse) features.push("pgo-use");

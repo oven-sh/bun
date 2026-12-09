@@ -7481,6 +7481,12 @@ extern "C" const JSC::EncodedJSValue* Bun__JSArray__getContiguousVector(
     JSC::JSArray* array = uncheckedDowncast<JSC::JSArray>(cell);
     JSC::IndexingType indexing = array->indexingType();
 
+#if ENABLE(COMPRESSED_HEAP)
+    // No shape stores EncodedJSValues.
+    if (JSC::isHeapCompressed)
+        return nullptr;
+#endif
+
     // Int32 and Contiguous shapes both store boxed EncodedJSValue in the
     // butterfly. Double / ArrayStorage / Undecided are excluded.
     if (!hasInt32(indexing) && !hasContiguous(indexing))

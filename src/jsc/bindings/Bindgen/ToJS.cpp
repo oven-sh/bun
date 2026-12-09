@@ -118,9 +118,14 @@ extern "C" EncodedJSValue Bun__Bindgen__createObject(JSGlobalObject* globalObjec
         if (!structure) [[unlikely]]
             structure = createReturnedDictionaryStructure(vm, owner, cached, firstMemberNameIndex, count);
         JSObject* object = constructEmptyObject(vm, structure);
+#if ENABLE(COMPRESSED_HEAP)
+        for (size_t i = 0; i < count; ++i)
+            object->inlineStorage()[i].set(vm, object, std::bit_cast<JSValue>(values[i]));
+#else
         // Nothing was allocated since, so the collector has not looked at the object, and no write needs a barrier.
         static_assert(sizeof(WriteBarrier<Unknown>) == sizeof(JSValue));
         memcpy(static_cast<void*>(object->inlineStorage()), values, count * sizeof(JSValue));
+#endif
         return JSValue::encode(object);
     }
     JSObject* object = constructEmptyObject(globalObject, globalObject->objectPrototype(), std::min<unsigned>(count, JSFinalObject::maxInlineCapacity));

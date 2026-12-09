@@ -234,8 +234,13 @@ static JSC::JSValue toJS(JSC::VM& vm, JSC::JSGlobalObject* globalObject, DataCel
         uint32_t length = cell.value.numbers.length;
         IndexingType indexingType = ArrayWithInt32;
         for (JSValue value : std::span { values, length }) {
+#if ENABLE(COMPRESSED_HEAP)
+            if (fitsInt32Shape(value))
+                continue;
+#else
             if (value.isInt32())
                 continue;
+#endif
             if (!value.isDouble() || std::isnan(value.asDouble())) {
                 indexingType = ArrayWithContiguous;
                 break;
@@ -257,7 +262,7 @@ static JSC::JSValue toJS(JSC::VM& vm, JSC::JSGlobalObject* globalObject, DataCel
         } else if (indexingType == ArrayWithInt32 || indexingType == ArrayWithContiguous) {
             auto slots = array->butterfly()->contiguous();
             for (uint32_t i = 0; i < length; i++)
-                slots.atUnsafe(i).setWithoutWriteBarrier(values[i]);
+                slots.at(array, i).setWithoutWriteBarrier(values[i]);
         } else {
             for (uint32_t i = 0; i < length; i++)
                 array->initializeIndexWithoutBarrier(initializationScope, i, values[i], indexingType);

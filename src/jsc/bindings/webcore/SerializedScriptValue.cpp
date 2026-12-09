@@ -4673,7 +4673,7 @@ ExceptionOr<Ref<SerializedScriptValue>> SerializedScriptValue::create(JSGlobalOb
                 if (arrayType == ArrayWithInt32) {
                     auto* data = array->butterfly()->contiguous().data();
                     if (!containsHole(data, length)) {
-                        size_t byteSize = sizeof(JSValue) * length;
+                        size_t byteSize = sizeof(*data) * length;
                         Vector<uint8_t> buffer(std::span<const uint8_t> { reinterpret_cast<const uint8_t*>(data), byteSize });
                         return SerializedScriptValue::createInt32ArrayFastPath(WTF::move(buffer), length);
                     }
@@ -5223,9 +5223,10 @@ NEVER_INLINE JSValue SerializedScriptValue::deserialize(JSGlobalObject& lexicalG
 
         unsigned outOfLineStorage = resultStructure->outOfLineCapacity();
         unsigned vectorLength = Butterfly::optimalContiguousVectorLength(resultStructure, m_arrayLength);
+        size_t elementSize = arrayType == ArrayWithDouble ? sizeof(double) : sizeof(*ContiguousJSValues().data());
         void* memory = vm.auxiliarySpace().allocate(
             vm,
-            Butterfly::totalSize(0, outOfLineStorage, true, vectorLength * sizeof(EncodedJSValue)),
+            Butterfly::totalSize(0, outOfLineStorage, true, vectorLength * elementSize),
             nullptr, AllocationFailureMode::ReturnNull);
 
         if (!memory) [[unlikely]] {

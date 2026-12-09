@@ -445,6 +445,7 @@ const configFlags: { [K in keyof Required<PartialConfig>]: ConfigFlagKind<NonNul
   lto: "boolean",
   trimmable: "boolean",
   jit: "boolean",
+  compressedHeap: "boolean",
   relr: "boolean",
   pgoGenerate: "string",
   pgoUse: "string",

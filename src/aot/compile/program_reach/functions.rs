@@ -246,6 +246,7 @@ impl FileScan<'_, '_> {
             | Interest::CalledExport(..)
             | Interest::BoundExport(..)
             | Interest::CalledBoundExport(..)
+            | Interest::NamespaceExport(..)
             | Interest::EveryExport(_)
             | Interest::Name(..)
             | Interest::CalledName(..)
@@ -308,6 +309,7 @@ impl FileScan<'_, '_> {
             | Interest::CalledExport(module, _)
             | Interest::BoundExport(module, _)
             | Interest::CalledBoundExport(module, _)
+            | Interest::NamespaceExport(module, _)
             | Interest::EveryExport(module) => self.holds_code_of(module),
             Interest::Evaluation(_)
             | Interest::Require { .. }

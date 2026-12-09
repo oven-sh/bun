@@ -174,6 +174,23 @@ const readByName: Record<string, Form> = {
     top: `import * as awaitedStarNames from MODULE;`,
     statements: `const names = await awaitedStarNames; show(names.USED());`,
   },
+  readOffRest: { statements: `const { other, ...others } = await import(MODULE); show(other, others.USED());` },
+  readOffRestInThen: { statements: `await import(MODULE).then(({ ...others }) => show(others.USED()));` },
+  starOfLoaded: {
+    files: { "starOfLoadedBetween.ts": `export * as names from MODULE;` },
+    statements: `const between = await import("./starOfLoadedBetween"); show(between.names.USED());`,
+  },
+  starInPatternOfLoaded: {
+    files: { "starInPatternOfLoadedBetween.ts": `import * as names from MODULE;\nexport { names };` },
+    statements: `const { names: { USED } } = await import("./starInPatternOfLoadedBetween"); show(USED());`,
+  },
+  starOfStarOfLoaded: {
+    files: {
+      "starOfStarOfLoadedBetween.ts": `export * as outer from "./starOfStarOfLoadedInner";`,
+      "starOfStarOfLoadedInner.ts": `export * as outer from "./starOfStarOfLoadedInner";\nexport * as names from MODULE;`,
+    },
+    statements: `let between: any = await import("./starOfStarOfLoadedBetween"); between = between.outer; between = between.outer; show(between.names.USED());`,
+  },
   starOfAsyncFunction: {
     top: `import * as starOfAsyncFunctionNames from MODULE;`,
     statements: `const load = async () => starOfAsyncFunctionNames; show((await load()).USED());`,
@@ -282,6 +299,10 @@ const outOfSight: Record<string, Form> = {
   listSpread: { statements: `const list = await Promise.all([import(MODULE)]); show([...list][0].USED());` },
   listIndexed: {
     statements: `const list = await Promise.all([import(MODULE)]); show(list[argumentCount - 1].USED());`,
+  },
+  starOfLoadedPassedOn: {
+    files: { "starOfLoadedPassedOnBetween.ts": `export * as names from MODULE;` },
+    statements: `const { names } = await import("./starOfLoadedPassedOnBetween"); show(Object.keys(names).length);`,
   },
   // The `then` of this object hands what the callback returns to somebody else.
   thenOfOtherObject: {

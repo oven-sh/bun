@@ -117,6 +117,8 @@ enum Interest {
     CalledExport(ModuleRef, Atom),
     BoundExport(ModuleRef, Atom),
     CalledBoundExport(ModuleRef, Atom),
+    /// The names that are read off the namespace are interests of their own.
+    NamespaceExport(ModuleRef, Atom),
     EveryExport(ModuleRef),
     Name(SyntheticExportId, ModuleRef),
     CalledName(SyntheticExportId, ModuleRef),
@@ -3993,6 +3995,19 @@ impl Reacher<'_, '_, '_> {
                     }
                     _ if can_read_this => self.reach_every_export(module),
                     _ => {}
+                }
+            }
+            Interest::NamespaceExport(module, name) => {
+                let module = module_with_code(module);
+                if let ModuleRef::File(file) = module {
+                    self.read_name_from_object(file, name);
+                }
+                let (graph, atoms) = (walk.input.graph, &walk.input.files.atoms);
+                if let ExportLookup::Found(binding) = graph.find_export(module, name, atoms)
+                    && let ExportBinding::Namespace { module: shown, .. } = binding
+                {
+                    self.reach_exporter(module, binding);
+                    self.evaluate(shown);
                 }
             }
             Interest::EveryExport(module) => self.reach_every_export(module),

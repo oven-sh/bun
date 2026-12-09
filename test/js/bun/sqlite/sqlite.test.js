@@ -4500,6 +4500,9 @@ describe("binding values", () => {
   describe("a call with values does not make SQLite compile the statement again", () => {
     const compiledAgain = internalForTesting.sqliteStatementReprepareCount;
     const ORDERED = "SELECT id FROM t WHERE g = ? ORDER BY pos";
+    // macOS loads the system's SQLite. For 3.54.0 and 3.54.1 the binders keep the clear (sqliteBeforeBind), because
+    // those give wrong rows without it, so there every call compiles the statement again.
+    const keepsTheClear = isMacOS && /^3\.54\.[01]$/.test(new Database(":memory:").query("SELECT sqlite_version() AS v").get().v); // prettier-ignore
 
     function open(options) {
       const db = new Database(":memory:", options);
@@ -4516,7 +4519,7 @@ describe("binding values", () => {
       return compiledAgain(statement) - before;
     }
 
-    it.each([
+    it.skipIf(keepsTheClear).each([
       ["numbers", ORDERED, i => [i + 2]],
       ["the number 0", ORDERED, () => [0]],
       ["the number 1", ORDERED, () => [1]],
@@ -4538,7 +4541,7 @@ describe("binding values", () => {
       }).toEqual({ "db.query()": 0, "db.prepare()": 0 });
     });
 
-    it("strict and safeIntegers", () => {
+    it.skipIf(keepsTheClear)("strict and safeIntegers", () => {
       using db = open({ strict: true, safeIntegers: true });
       const statement = db.query("SELECT id FROM t WHERE g = $g ORDER BY pos");
       expect(compiledAgainIn100Calls(db, statement, i => [{ g: BigInt(i + 2) }])).toBe(0);

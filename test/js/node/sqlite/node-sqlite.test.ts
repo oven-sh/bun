@@ -1168,6 +1168,9 @@ describe("StatementSync.prototype.run()", () => {
 // SQLite 3.54 the plan of `g = ?` under an ORDER BY does that, and each call compiled the SQL again (#50273).
 describe("binding without sqlite3_clear_bindings()", () => {
   const ORDERED = "SELECT id FROM t WHERE g = ? ORDER BY pos";
+  // macOS loads the system's SQLite. For 3.54.0 and 3.54.1 the binders keep the clear (sqliteBeforeBind), because
+  // those give wrong rows without it, so there every call compiles the statement again.
+  const keepsTheClear = isMacOS && /^3\.54\.[01]$/.test(String(new DatabaseSync(":memory:").prepare("SELECT sqlite_version() AS v").get()!.v)); // prettier-ignore
 
   // The authorizer runs whenever SQLite compiles a statement, so also when sqlite3_step() does that again.
   function compiledIn100Calls(call: (db: DatabaseSync, i: number) => unknown) {
@@ -1188,7 +1191,7 @@ describe("binding without sqlite3_clear_bindings()", () => {
     return (db: DatabaseSync, i: number) => use((statement ??= db.prepare(sql)), i);
   }
 
-  test.each<[string, string, (i: number) => any[]]>([
+  test.skipIf(keepsTheClear).each<[string, string, (i: number) => any[]]>([
     ["bigints", ORDERED, i => [BigInt(i + 2)]],
     ["the bigint 0n", ORDERED, () => [0n]],
     ["the bigint 1n", ORDERED, () => [1n]],
@@ -1212,7 +1215,7 @@ describe("binding without sqlite3_clear_bindings()", () => {
     }).toEqual({ run: 0, get: 0, all: 0, iterate: 0 });
   });
 
-  test("a cached statement of a tag store is not compiled again", () => {
+  test.skipIf(keepsTheClear)("a cached statement of a tag store is not compiled again", () => {
     let sql: ReturnType<DatabaseSync["createTagStore"]> | undefined;
     const tagged = (use: (sql: ReturnType<DatabaseSync["createTagStore"]>, g: bigint) => unknown) =>
       compiledIn100Calls((db, i) => use((sql = i ? sql! : db.createTagStore()), BigInt(i + 2)));

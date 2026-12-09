@@ -1208,10 +1208,17 @@ pub(crate) fn scan_imports_and_exports(
                             // and subtle set of transpiler interop issues. See for example
                             // https://github.com/evanw/esbuild/issues/1591.
                             if kind == ImportKind::Require {
+                                let returns_module_exports =
+                                    meta.resolved_exports[other_id].contains(b"module.exports");
+                                let flag = if returns_module_exports {
+                                    ImportRecordFlags::RETURNS_MODULE_EXPORTS
+                                } else {
+                                    to_common_js_uses += 1;
+                                    ImportRecordFlags::WRAP_WITH_TO_COMMONJS
+                                };
                                 ast.import_records[id].as_mut_slice()[import_record_index as usize]
                                     .flags
-                                    .insert(ImportRecordFlags::WRAP_WITH_TO_COMMONJS);
-                                to_common_js_uses += 1;
+                                    .insert(flag);
                             }
                         }
                     } else if kind == ImportKind::Stmt

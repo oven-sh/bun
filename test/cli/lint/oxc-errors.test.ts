@@ -5526,6 +5526,24 @@ const tables: [title: string, config: object | undefined, rows: Row[]][] = [
       ],
       [
         "ts",
+        "declare const B: any;\ninterface A { a: 1 }\nabstract class A { static k: any; abstract [(B ? 1 : 2) + A.k]: number; }",
+        [
+          "eslint(no-unused-vars) | Class 'A' is declared but never used. | Consider removing this declaration. | 32+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "declare const B: any;\ninterface A { a: 1 }\nabstract class A { static k: any; abstract [[B ? 1 : 2][0] + A.k]: number; }",
+        [],
+      ],
+      ["ts", 'interface A { a: 1 }\nabstract class A { static k: any; abstract ["a".length + A.k]: number; }', []],
+      [
+        "ts",
+        'declare const B: any;\ninterface A { a: 1 }\nabstract class A { static k: any; abstract [B ? "a".length : A.k]: number; }',
+        [],
+      ],
+      [
+        "ts",
         "class A { m() { const x: A = this; return x; } }\ninterface A { a: 1 }",
         [
           "eslint(no-unused-vars) | Class 'A' is declared but never used. | Consider removing this declaration. | 6+1 'A' is declared here",
@@ -5543,6 +5561,21 @@ const tables: [title: string, config: object | undefined, rows: Row[]][] = [
       ["ts", "declare function f<T>(): T;\ninterface A { a: 1 }\nclass A { m(x: typeof f<A>) { return x; } }", []],
       ["ts", "interface A { a: 1 }\nclass A { m() { class B { x?: A } return B; } }", []],
       ["ts", "interface A { a: 1 }\nclass A { m() { interface B { x: A } return null as unknown as B; } }", []],
+    ],
+  ],
+  [
+    "no-unused-vars follows oxc's flag through a computed key with 20,000 conditionals",
+    { "categories": { "correctness": "off" }, "rules": { "no-unused-vars": "error" } },
+    [
+      [
+        "ts",
+        "declare const B: any;\ninterface A { a: 1 }\nabstract class A { static k: any; abstract [(" +
+          "B ? 1 : 2, ".repeat(20_000) +
+          "A.k)]: number; }",
+        [
+          "eslint(no-unused-vars) | Class 'A' is declared but never used. | Consider removing this declaration. | 32+1 'A' is declared here",
+        ],
+      ],
     ],
   ],
   [

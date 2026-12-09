@@ -415,10 +415,10 @@ fn oxlint_counts_type_query_as_use(variable: Variable, reference: Reference) -> 
         && !oxlint_is_in_own_declaration(variable, reference)
 }
 
-/// True for the first identifier of an expression that's never evaluated at run time: the computed name of an interface
-/// or type literal member, of an `abstract` or `declare` class member, or of an ambient class's member, and an ambient
-/// class's `extends` expression. Inside the variable's own declaration oxlint doesn't count that as a use, just as it
-/// doesn't count a type reference there.
+/// True for the identifier that oxc flags ([`OxlintTypeFlag`]) in an expression that's never evaluated at run time: the
+/// computed name of an interface or type literal member, of an `abstract` or `declare` class member, or of an ambient
+/// class's member, and an ambient class's `extends` expression. Inside the variable's own declaration oxlint doesn't
+/// count that as a use, just as it doesn't count a type reference there.
 fn oxlint_is_type_only_read<'a>(file: &'a File<'a>, reference: Reference<'a>) -> bool {
     let Some(name) = reference.expr() else {
         return false;
@@ -442,30 +442,60 @@ fn oxlint_is_type_only_read<'a>(file: &'a File<'a>, reference: Reference<'a>) ->
         _ => None,
     };
     evaluated.is_some_and(|e| {
-        e.span().contains(name.span())
-            && oxlint_is_first_identifier(file, e.span().start, name.span().start)
+        if !e.span().contains(name.span()) {
+            return false;
+        }
+        let mut flag = OxlintTypeFlag {
+            name,
+            is_set: true,
+            tests: SmallVec::new(),
+            is_on_name: false,
+        };
+        walk_node(Node::Expr(e), &mut flag);
+        flag.is_on_name
     })
 }
 
-/// True if oxc visits no identifier between `start` and `at`, as far as its flag for the first one tells. After the
-/// test of a conditional it restores the flag that the conditional started with, so the `B` in `[a ? B.c : 1]` is a
-/// first identifier too.
-fn oxlint_is_first_identifier<'a>(file: &'a File<'a>, start: u32, at: u32) -> bool {
-    let Some(earlier) = file
-        .references_within(Span::new(start, at))
-        .rfind(|it| it.expr().is_some())
-    else {
-        return true;
-    };
-    let earlier = earlier.span().start;
-    let restored = file.exprs_of_kind(ExprTag::Cond).filter_map(|it| {
-        let end_of_test = it.as_cond()?.0.outer_span().end;
-        (it.span().start >= start && earlier < end_of_test && end_of_test <= at)
-            .then_some((end_of_test, it.span().start))
-    });
-    restored
-        .max()
-        .is_some_and(|(_, conditional)| oxlint_is_first_identifier(file, start, conditional))
+/// Follows the flag that oxc sets before it visits an expression that's never evaluated, and that the first
+/// identifier takes. After the test of a conditional oxc restores what the conditional started with, so the `B` in
+/// `[a ? B.c : 1]` has the flag too. A member expression clears the flag where it ends: the `B` in `[this.a + B.c]`
+/// doesn't have it.
+struct OxlintTypeFlag<'a> {
+    name: Expr<'a>,
+    is_set: bool,
+    /// The tests of the conditionals around the current node that aren't over, each with the flag at its start.
+    tests: SmallVec<[(Expr<'a>, bool); 2]>,
+    /// The result: true if `name` took the flag.
+    is_on_name: bool,
+}
+
+impl<'a> Visitor<'a> for OxlintTypeFlag<'a> {
+    fn enter(&mut self, node: Node<'a>) {
+        let Node::Expr(e) = node else {
+            return;
+        };
+        if let Some((test, _, _)) = e.as_cond() {
+            self.tests.push((test, self.is_set));
+        } else if e.reference().is_some() {
+            self.is_on_name |= self.is_set && e == self.name;
+            self.is_set = false;
+        }
+    }
+
+    fn exit(&mut self, node: Node<'a>) {
+        let Node::Expr(e) = node else {
+            return;
+        };
+        if matches!(e.tag(), ExprTag::Dot | ExprTag::Index) {
+            self.is_set = false;
+        }
+        if let Some(&(test, was_set)) = self.tests.last()
+            && test == e
+        {
+            self.is_set = was_set;
+            self.tests.pop();
+        }
+    }
 }
 
 /// True if `reference` is in `variable`'s first declaration, which for a parameter is the parameter.

@@ -121,37 +121,58 @@ if (isWindows) {
   kernel32.symbols.SetConsoleCtrlHandler(null, 0);
 }
 
-// Another process in the build's console raises the Ctrl+C. The build may have ended by then.
-test.skipIf(!isWindows)("Ctrl+C in Windows' console while an executable is written", async () => {
-  using dir = tempDir("compile-interrupted", {
-    "entry.ts": files["entry.ts"],
-    "out/app.exe": "old",
-    "interrupt.ts": `
-      import { dlopen } from "bun:ffi";
-      import { readdirSync, writeFileSync } from "node:fs";
+// Another process in the build's console raises the Ctrl+C. A build that ends before the Ctrl+C reaches it shows nothing, so
+// there are a few attempts, and the large file makes each take longer.
+test.skipIf(!isWindows)(
+  "Ctrl+C in Windows' console while an executable is written",
+  async () => {
+    using dir = tempDir("compile-interrupted", {
+      "entry.ts": `import large from "./large.bin" with { type: "file" };\nconsole.log(large);`,
+      "large.bin": Buffer.alloc(64 * 1024 * 1024, "x"),
+      "out/app.exe": "old",
+      "interrupt.ts": `
+        import { dlopen } from "bun:ffi";
+        import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 
-      const kernel32 = dlopen("kernel32.dll", { GenerateConsoleCtrlEvent: { args: ["u32", "u32"], returns: "i32" } });
-      const CTRL_C_EVENT = 0;
-      process.on("SIGINT", () => {});
-      const child = Bun.spawn({
-        cmd: [process.execPath, "build", "--compile", "--outfile=./out/app.exe", "./entry.ts"],
-        stdio: ["inherit", "inherit", "inherit"],
-      });
-      const hasTemporaryFile = () => readdirSync("out").some(name => name.endsWith(".bun-build"));
-      while (child.exitCode === null && !hasTemporaryFile()) await Bun.sleep(1);
-      kernel32.symbols.GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
-      await child.exited;
-      writeFileSync("result.json", JSON.stringify(readdirSync("out")));
-      process.exit();
-    `,
-  });
-  const cwd = String(dir);
-  await using child = Bun.spawn({
-    cmd: [bunExe(), "interrupt.ts"],
-    cwd,
-    env: bunEnv,
-    terminal: { cols: 80, rows: 24 },
-  });
-  await child.exited;
-  expect(await Bun.file(join(cwd, "result.json")).json()).toEqual(["app.exe"]);
-});
+        const kernel32 = dlopen("kernel32.dll", { GenerateConsoleCtrlEvent: { args: ["u32", "u32"], returns: "i32" } });
+        const CTRL_C_EVENT = 0;
+        const STATUS_CONTROL_C_EXIT = 0xc000013a;
+        process.on("SIGINT", () => {});
+        const hasTemporaryFile = () => readdirSync("out").some(name => name.endsWith(".bun-build"));
+        const exitCodes = [];
+        let namesAfterInterruption = "no build was interrupted before it ended";
+        while (exitCodes.length < 8) {
+          const child = Bun.spawn({
+            cmd: [process.execPath, "build", "--compile", "--outfile=./out/app.exe", "./entry.ts"],
+            stdio: ["inherit", "inherit", "inherit"],
+          });
+          while (child.exitCode === null && !hasTemporaryFile()) await Bun.sleep(1);
+          if (child.exitCode === null) kernel32.symbols.GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0);
+          const exitCode = await child.exited;
+          exitCodes.push(exitCode);
+          const isOld = readFileSync("out/app.exe").equals(Buffer.from("old"));
+          if (isOld && (exitCode & 0xff) === (STATUS_CONTROL_C_EXIT & 0xff)) {
+            namesAfterInterruption = readdirSync("out");
+            break;
+          }
+          writeFileSync("out/app.exe", "old");
+        }
+        writeFileSync("result.json", JSON.stringify({ exitCodes, namesAfterInterruption }));
+        process.exit();
+      `,
+    });
+    const cwd = String(dir);
+    await using child = Bun.spawn({
+      cmd: [bunExe(), "interrupt.ts"],
+      cwd,
+      env: bunEnv,
+      terminal: { cols: 80, rows: 24 },
+    });
+    await child.exited;
+    expect(await Bun.file(join(cwd, "result.json")).json()).toEqual({
+      exitCodes: expect.any(Array),
+      namesAfterInterruption: ["app.exe"],
+    });
+  },
+  60_000,
+);

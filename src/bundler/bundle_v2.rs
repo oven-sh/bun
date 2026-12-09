@@ -2338,6 +2338,7 @@ pub mod bv2_impl {
                 entry_points: &mut entry_points,
                 sources: &mut sources,
                 outdir: &self.transpiler.options.output_dir,
+                root_dir: Some(&self.transpiler.options.root_dir),
                 is_external: &is_external,
                 declared_exports: &mut self.graph.declared_exports,
             };

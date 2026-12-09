@@ -165,6 +165,20 @@ describe.concurrent("bun build --dts", () => {
   });
 
   test.each([
+    ["--format=esm", ": number"],
+    ["--no-bundle", " = 1"],
+  ])("%s: a JavaScript entry point whose types package.json names gets a declaration file", async (flag, type) => {
+    using dir = tempDir("build-dts-named-types", {
+      "package.json": JSON.stringify({ name: "shapes", module: "src/a.js", types: "index.d.ts" }),
+      "src/a.js": `export const a = 1;\n`,
+      "index.d.ts": `export declare const a: number;\n`,
+    });
+    const built = await bun(String(dir), "build", "./src/a.js", "--outdir", "out", "--dts", flag);
+    expect({ stderr: built.stderr, exitCode: built.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    expect(readFileSync(join(String(dir), "out/a.d.ts"), "utf8")).toBe(`export declare const a${type};\n`);
+  });
+
+  test.each([
     ["--packages=external", "./own.js"],
     ["--external=dependency", "./own.js"],
     ["--external=depend*", "./own.js"],

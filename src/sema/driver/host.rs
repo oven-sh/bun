@@ -9,16 +9,16 @@ use bun_core::strings::{
     BOM, contains, contains_char, is_valid_utf8, last_index_of_char, rsplit_once_char,
     split_once_char, without_trailing_slash,
 };
-use bun_paths::{Path, path_buffer_pool};
+use bun_paths::{Path, path_buffer_pool, without_leading_dot_slash, without_leading_sep};
 use bun_sema::atom::Interner;
 use bun_sema::hir;
 use bun_sema::json::Json;
 use bun_sema::program::BuildFiles;
 use bun_sema::resolve::{
     CachedConfig, FileStamp, Host, ModuleDetection, ParseOptions, Paths, ScriptKind, ancestors,
-    basename, case_insensitive_hash, inside, is_declaration_file_name, is_plainly_normalized,
-    is_same_path, join, parent_directory, root_length, to_file_name_lower_case, to_path,
-    typescript_path,
+    basename, case_insensitive_hash, inside, is_declaration_file_name, is_javascript,
+    is_plainly_normalized, is_same_path, join, output_declaration_file_name, parent_directory,
+    remove_file_extension, root_length, to_file_name_lower_case, to_path, typescript_path,
 };
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::SharedSort;
@@ -154,39 +154,99 @@ pub fn package_around(path: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((to_native(directory).to_vec(), name))
 }
 
-/// The declaration file that the nearest `package.json` names for the file at `path`. Both paths are native.
-pub fn types_named_for(path: &[u8]) -> Option<Vec<u8>> {
-    /// `types`: of the conditions around `exports`.
-    fn find<'j>(
+/// What `require()` adds to `main` to find the file.
+pub const ENDS_OF_MAIN: [&[u8]; 3] = [b"", b".js", b"/index.js"];
+
+/// `"./a"` for `a.js` and for `a/index.js`.
+pub fn subpath_named_after(portable_path: &[u8]) -> Vec<u8> {
+    let extension = bun_paths::extension(portable_path);
+    let stem = &portable_path[..portable_path.len() - extension.len()];
+    match stem.strip_suffix(b"index") {
+        Some([]) => b".".to_vec(),
+        Some([folder @ .., b'/']) => [&b"./"[..], folder].concat(),
+        _ => [&b"./"[..], stem].concat(),
+    }
+}
+
+/// The specifier that imports the entry point at `path` from its package, and the declaration file that `package.json`
+/// names for it, or for what is built from it. Both paths are native. `in_outdir`: where it would be if `root` were
+/// `outdir`. `inputs`: of `BuildFiles`.
+pub fn types_named_for(
+    path: &[u8],
+    in_outdir: Option<&[u8]>,
+    inputs: &[Vec<u8>],
+) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    /// Adds each subpath with a file and its types. `types`: of the conditions around `exports`.
+    fn add<'j>(
         exports: &'j Json,
-        types: Option<&'j [u8]>,
-        is_meant: &dyn Fn(&[u8]) -> bool,
-    ) -> Option<&'j [u8]> {
+        (subpath, types): (&'j [u8], Option<&'j [u8]>),
+        named: &mut Vec<[&'j [u8]; 3]>,
+    ) {
         match exports {
-            Json::String(file) => types.filter(|_| is_meant(file)),
-            Json::Array(items) => items.iter().find_map(|it| find(it, types, is_meant)),
-            Json::Object(members) => members.iter().find_map(|(name, value)| {
-                let is_other_subpath = name.starts_with(b".") && name != b".";
-                let own = exports.get(b"types").and_then(Json::as_str);
-                find(
-                    value,
-                    own.or_else(|| types.filter(|_| !is_other_subpath)),
-                    is_meant,
-                )
-            }),
-            _ => None,
+            Json::String(file) => named.extend(types.map(|types| [subpath, file, types])),
+            Json::Array(items) => (items.iter()).for_each(|it| add(it, (subpath, types), named)),
+            Json::Object(members) => {
+                let types = exports.get(b"types").and_then(Json::as_str).or(types);
+                let is_types = |name: &[u8]| name == b"types" || name.starts_with(b"types@");
+                for (name, value) in members.iter().filter(|it| !is_types(&it.0)) {
+                    match name.starts_with(b".") && name != b"." {
+                        true => add(value, (name, None), named),
+                        false => add(value, (subpath, types), named),
+                    }
+                }
+            }
+            _ => {}
         }
     }
     let path = from_native(path);
     let (session, disk) = (Session::new(), UncachedDisk::new(&path));
-    let (directory, _) = bun_sema::program::package_around(&disk, &path)?;
+    let (directory, name) = bun_sema::program::package_around(&disk, &path)?;
     let text = disk.read(&inside(directory, b"package.json"))?;
     let json = disk.parse_package_json(session.arena(), &text)?;
     let types = (json.get(b"types").or_else(|| json.get(b"typings"))).and_then(Json::as_str);
+    let is_implied = types.is_none() && json.get(b"exports").is_none();
+    let types = types.or_else(|| is_implied.then_some(b"index.d.ts"));
+    let mut named = Vec::new();
     let fields = [&b"exports"[..], b"module", b"main"].into_iter();
-    let found = (fields.filter_map(|it| json.get(it)))
-        .find_map(|it| find(it, types, &|file| join(directory, file) == path))?;
-    Some(to_native(&join(directory, found)).to_vec())
+    (fields.filter_map(|it| json.get(it))).for_each(|it| add(it, (b".", types), &mut named));
+    if json.get(b"exports").or_else(|| json.get(b"main")).is_none() {
+        named.extend(types.map(|types| [&b"."[..], b"index.js", types]));
+    }
+
+    let is_source = |[_, file, _]: &&[&[u8]; 3]| {
+        (ENDS_OF_MAIN.iter()).any(|end| join(directory, &[b"./", *file, end].concat()) == path)
+    };
+    let bundle = in_outdir.map(remove_file_extension);
+    let is_bundle =
+        |[_, file, _]: &&[&[u8]; 3]| bundle == Some(remove_file_extension(&join(directory, file)));
+    let in_package = without_leading_sep(&path[directory.len()..]);
+    let own = subpath_named_after(in_package.strip_prefix(b"src/").unwrap_or(in_package));
+    let is_built_by_another_tool = |[subpath, file, _]: &&[&[u8]; 3]| {
+        let file = join(directory, file);
+        *subpath == own
+            && parent_directory(&file) != parent_directory(&path)
+            && !inputs.contains(&file)
+    };
+    // The tool that wrote `lib/cjs/index.js` wrote `lib/types/index.d.ts` too.
+    let folder = |it| bun_core::strings::split(without_leading_dot_slash(it), b"/").next();
+    let hand_written = || (named.iter()).filter(|it| !is_implied && folder(it[1]) != folder(it[2]));
+    let found = (named.iter().find(is_source))
+        .or_else(|| hand_written().find(is_bundle))
+        .or_else(|| hand_written().find(is_built_by_another_tool));
+    let types = found.map(|it| join(directory, it[2])).and_then(|types| {
+        let spellings = [
+            Some(types.clone()).filter(|it| !is_javascript(it)),
+            output_declaration_file_name(&types, None),
+            Some([&types[..], b".d.ts"].concat()),
+            Some(inside(&types, b"index.d.ts")),
+        ];
+        spellings.into_iter().flatten().find(|it| disk.is_file(it))
+    });
+    let subpath = found.map_or(&own[..], |it| it[0]);
+    Some((
+        [&name, &subpath[1..]].concat(),
+        types.map(|it| to_native(&it).to_vec()),
+    ))
 }
 
 /// Converts a command-line path, which is relative to `cwd`. Where `/` is the file system root, a path that begins with

@@ -224,6 +224,7 @@ impl BuildCommand {
                 entry_points: &mut entry_points.map(|path| &**path),
                 sources: &mut core::iter::empty(),
                 outdir: &ctx.bundler_options.outdir,
+                root_dir: None,
                 is_external: &|it| {
                     (are_packages_external || options::is_marked_external(external, it))
                         .then_some(true)

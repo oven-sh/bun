@@ -70,6 +70,21 @@ impl<'p, 's> Checker<'p, 's> {
         (self.file_at(path)).is_some_and(|it| self.files().module(it).is_module())
     }
 
+    pub fn has_exports_at(&self, path: &[u8]) -> bool {
+        let files = self.files();
+        let module = (self.file_at(path)).filter(|&it| files.module(it).is_module());
+        module.is_some_and(|it| {
+            files.module(it).facts.has_export_stars
+                || files.each_export(files.file_symbol(it)).len() > 0
+        })
+    }
+
+    /// True if a file has `declare module "name"`.
+    pub fn is_ambient_module(&self, name: &[u8]) -> bool {
+        let files = self.files();
+        (files.atoms.lookup(name)).is_some_and(|it| files.try_find_ambient_module(it).is_some())
+    }
+
     /// The text of a declaration file, which is written as it is.
     pub fn file_text(&self, file: FileId) -> Option<&'p [u8]> {
         let module = self.files().module(file);
@@ -679,14 +694,17 @@ impl<'p, 's> Checker<'p, 's> {
             && !declarations.iter().any(is_kept)
     }
 
-    /// The names that `import` gets from the declaration file of `file`: `getExportsAndPropertiesOfModule`.
+    /// The names that `import` gets from the declaration file of `file`.
     pub fn declared_exports(&mut self, file: FileId) -> Vec<(Vec<u8>, ExportKind)> {
-        let files = self.files();
-        if !files.module(file).is_module() {
-            return Vec::new();
+        match self.files().module(file).is_module() {
+            true => self.exports_and_properties(self.files().file_symbol(file)),
+            false => Vec::new(),
         }
-        let module = files.file_symbol(file);
-        let atoms = self.atoms();
+    }
+
+    /// `getExportsAndPropertiesOfModule`
+    pub fn exports_and_properties(&mut self, module: Sym) -> Vec<(Vec<u8>, ExportKind)> {
+        let (files, atoms) = (self.files(), self.atoms());
         let is_written = |name: Atom| {
             name != known::export_equals
                 && name != known::prototype
@@ -713,7 +731,7 @@ impl<'p, 's> Checker<'p, 's> {
                 ExportKind::ConstEnum
             } else if files.flags(symbol).intersects(SymFlags::CLASS_MEMBER) {
                 ExportKind::Property
-            } else if symbol.file == file {
+            } else if symbol.file == module.file {
                 ExportKind::OwnValue
             } else if files.module(symbol.file).is_module() && !self.is_installed(symbol.file) {
                 ExportKind::ValueOfProject

@@ -1142,6 +1142,8 @@ pub struct TypeChecked<'a, 'i> {
     pub sources: &'i mut dyn Iterator<Item = (&'a [u8], &'a [u8], Loader)>,
     /// `output_dir`
     pub outdir: &'a [u8],
+    /// `None`: nothing is bundled.
+    pub root_dir: Option<&'a [u8]>,
     /// Whether a module specifier stays an import. `None`: only types are imported, and no option names it.
     pub is_external: &'i (dyn Fn(&[u8]) -> Option<bool> + Sync),
     /// For the check to fill, if it emits declaration files.

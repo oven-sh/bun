@@ -12,6 +12,7 @@ use bun_paths::{from_portable, to_portable, to_portable_in_place};
 use bun_sema::json::Json;
 use bun_sema::resolve::AOT_CONDITION;
 use bun_sema::util::SharedSort;
+use bun_sema_driver::host::{ENDS_OF_MAIN, subpath_named_after};
 use bun_sema_driver::typed_files::typed_path_beside;
 
 use super::declarations::{declaration_path_beside, is_declaration_file};
@@ -139,13 +140,7 @@ fn posix_dest_path(file: &OutputFile) -> Vec<u8> {
 /// By the source, because `--entry-naming` can add or drop a folder, or add a hash.
 fn subpath_of(bundle: &OutputFile, root_directory: &[u8]) -> Vec<u8> {
     let in_root = bun_paths::strip_prefix(&bundle.src_path, root_directory).map(to_portable);
-    let path = in_root.map_or_else(|| posix_dest_path(bundle), |it| it.to_vec());
-    let stem = &path[..path.len() - bun_paths::extension(&path).len()];
-    match stem.strip_suffix(b"index") {
-        Some([]) => b".".to_vec(),
-        Some([folder @ .., b'/']) => [&b"./"[..], folder].concat(),
-        _ => [&b"./"[..], stem].concat(),
-    }
+    subpath_named_after(&in_root.map_or_else(|| posix_dest_path(bundle), |it| it.to_vec()))
 }
 
 fn find_exported_files(root_directory: &[u8], output_files: &[OutputFile]) -> Vec<ExportedFile> {
@@ -462,13 +457,16 @@ impl WrittenFiles<'_> {
         warnings: &mut Warnings<'_>,
     ) -> WrittenExports {
         let field = |name: &[u8]| existing.and_then(|it| it.get(name));
-        let is_built =
-            |it: &Expr| (it.as_utf8_string_literal()).is_some_and(|it| self.find(it).is_some());
+        let built = |it: Expr| {
+            let written = it.as_utf8_string_literal()?;
+            let mut files = ENDS_OF_MAIN.iter().map(|end| [written, end].concat());
+            (files.find(|it| self.find(it).is_some())).map(|it| self.json.string(&it))
+        };
         let main = || {
             [&b"module"[..], b"main"]
                 .into_iter()
                 .filter_map(field)
-                .find(is_built)
+                .find_map(built)
         };
         let authored = field(b"exports")
             .or_else(|| main().filter(|_| self.exported.iter().all(|it| it.subpath != b".")));

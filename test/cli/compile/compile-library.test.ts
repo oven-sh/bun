@@ -836,6 +836,42 @@ export = twice;
       { "index.d.ts": `export declare const old = 1;\n` },
     ],
     [
+      "a .d.ts that only has globals counts for a module that exports nothing",
+      ["index.js"],
+      {
+        "index.js": `import "./other.js";\nglobalThis.old = 1;\n`,
+        "other.js": `export {};\n`,
+        "index.d.ts": `declare var old: number;\n`,
+      },
+      {
+        "index-2.d.ts": `declare var old: number;\n// Written by bun build for shapes from ../index.d.ts\n`,
+        "index.d.ts": `import "./index-2.js";\nexport {};\n// Written by bun build, like the JavaScript beside it, for shapes from ../index.js\n`,
+      },
+    ],
+    [
+      "a declare module with the name of an entry point has its types",
+      ["src/index.js", "src/extra.js"],
+      {
+        "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", types: "shapes.d.ts" }),
+        "src/index.js": `export const area = size => size;\n`,
+        "src/extra.js": `module.exports = size => size;\n`,
+        "shapes.d.ts": `type Size = number;\ndeclare module "shapes" {\n  export function area(size: Size): number;\n}\ndeclare module "shapes/extra" {\n  import { area } from "shapes";\n  const twice: typeof area;\n  export default twice;\n}\n`,
+      },
+      {
+        "_.._/shapes.globals.d.cts": `export type Size = number;\n`,
+        "extra.d.ts": `import value = require("./shapes_extra.cjs");\nexport default value.default;\n`,
+        "index.d.ts": `export * from "./shapes.cjs";\n`,
+        "shapes.d.cts": `export function area(size: Size): number;\nexport {};\nimport { Size } from "./_.._/shapes.globals.cjs";\n`,
+        "shapes_extra.d.cts": `import { area } from "./shapes.cjs";\ndeclare const twice: typeof area;\nexport default twice;\n`,
+      },
+    ],
+    ...[`declare module "shapes";\n`, `declare module "*" {\n  const a: 2;\n}\n`].map((declared): Case => [
+      `${declared.split(/[;{]/)[0].trim()} does not have the types of an entry point`,
+      ["index.js"],
+      { "index.js": `export const a = 1;\n`, "index.d.ts": declared },
+      { "index.d.ts": `export declare const a = 1;\n` },
+    ]),
+    [
       "a source outside the root directory that is not in the bundle is written inside the package",
       ["src/old.js"],
       {
@@ -1339,6 +1375,7 @@ export = twice;
   test.each<[string, object, Record<string, string>]>([
     [`"." is what module names`, { module: "src/b.js", main: "src/a.js" }, { ".": "b", "./a": "a" }],
     [`"." is what main names`, { module: "esm/built.js", main: "src/b.js" }, { ".": "b", "./a": "a" }],
+    [`"." is what main names without an extension`, { main: "src/b" }, { ".": "b", "./a": "a" }],
     [
       `there is no "." if exports has none`,
       { main: "src/b.js", exports: { "./x": "./src/a.js" } },
@@ -1362,6 +1399,46 @@ export = twice;
       ...Object.fromEntries(Object.entries(expected).map(([subpath, stem]) => [subpath, untypedConditions(stem)])),
       "./package.json": "./package.json",
     });
+  });
+
+  test.each<[string, object, string, "copied" | "ignored"]>([
+    ["index.js", { types: "types/index.d.ts" }, "types/index.d.ts", "copied"],
+    ["a.js", { main: "a.js" }, "index.d.ts", "copied"],
+    ["lib/a.js", { main: "lib/a", types: "a.d.ts" }, "a.d.ts", "copied"],
+    ["lib/index.js", { main: "./lib/", types: "a.d.ts" }, "a.d.ts", "copied"],
+    ["a.js", { main: "a.js", types: "types" }, "types/index.d.ts", "copied"],
+    ["a.js", { main: "a.js", types: "types/a" }, "types/a.d.ts", "copied"],
+    ["a.js", { main: "a.js", types: "types/a.js" }, "types/a.d.ts", "copied"],
+    ["source/a.js", { main: "dist/a.js", types: "index.d.ts" }, "index.d.ts", "copied"],
+    ["source/a.js", { exports: { "./b": { types: "./b.d.ts", default: "./dist/a.mjs" } } }, "b.d.ts", "copied"],
+    ["src/index.js", { types: "index.d.ts" }, "index.d.ts", "copied"],
+    ["src/index.js", { main: "lib/built.js", types: "index.d.ts" }, "index.d.ts", "copied"],
+    [
+      "src/a.js",
+      { exports: { "./a": { import: { types: "./a.d.mts", default: "./es/b.mjs" } } } },
+      "a.d.mts",
+      "copied",
+    ],
+    ["src/index.js", { main: "lib/cjs/index.js", types: "./lib/types/index.d.ts" }, "lib/types/index.d.ts", "ignored"],
+    ["src/index.js", { main: "lib", types: "lib/index.d.ts" }, "lib/index.d.ts", "ignored"],
+    ["src/index.js", { main: "src/other.js", types: "index.d.ts" }, "index.d.ts", "ignored"],
+    ["src/index.js", { main: "other.js", types: "index.d.ts" }, "index.d.ts", "ignored"],
+    ["src/cli.js", { main: "dist/index.js", types: "index.d.ts" }, "index.d.ts", "ignored"],
+    ["src/index.js", { main: "dist/index.js" }, "index.d.ts", "ignored"],
+    ["a.js", { exports: "./a.js" }, "index.d.ts", "ignored"],
+  ])("for %s with %j, %s is %s", async (entryPoint, fields, types, result) => {
+    using dir = tempDir("library-named-types", {
+      "package.json": JSON.stringify({ name: "shapes", version: "1.0.0", ...fields }),
+      "other.js": `export {};\n`,
+      [entryPoint]: `import "${entryPoint.includes("/") ? ".." : "."}/other.js";\nexport const a = 1;\n`,
+      [types]: `export declare const a: number;\n`,
+    });
+    const built = await bun(String(dir), "build", "--library", entryPoint);
+    expect(built.stderr.split("\n").filter(line => !line.endsWith("no entry point builds it"))).toEqual([""]);
+    expect(text(join(String(dir), "dist", json(join(String(dir), "dist/package.json")).types))).toEndWith(
+      `export declare const a${result === "copied" ? ": number" : " = 1"};\n`,
+    );
+    expect(built.exitCode).toBe(0);
   });
 
   test.each([

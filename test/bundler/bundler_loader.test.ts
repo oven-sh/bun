@@ -1,5 +1,7 @@
 import { fileURLToPath, Loader } from "bun";
-import { describe, expect } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
+import { isUtf8 } from "node:buffer";
 import fs, { readdirSync } from "node:fs";
 import { join } from "path";
 import { itBundled } from "./expectBundled";
@@ -582,6 +584,115 @@ describe("bundler", async () => {
       file: "/test.js",
       stdout: `{"1":"one","true":"t","null":"tilde","1.5":"f","-1":"neg","Infinity":"i","NaN":"n","a,b":"seq","[object Object]":"map","ok":1} ["default","ok"]`,
     },
+  });
+
+  // The strings of a data file are those of its text, which a UTF-8 decoder reads: U+FFFD for bytes that are not
+  // UTF-8, as in `JSON.parse(await Bun.file(path).text())` and in Node. A bundle had NUL for a lead byte,
+  // without the bytes after it, and the Latin-1 character for any other byte.
+  describe("a file that is not UTF-8", () => {
+    const bytes = (...parts: (string | number)[]) =>
+      Buffer.concat(parts.map(part => Buffer.from(typeof part === "number" ? [part] : part)));
+    // In double quotes, each is a string in all four languages.
+    const strings = {
+      stray: bytes(0xff),
+      continuation: bytes(0xa9),
+      lead: bytes("caf", 0xe9, " au lait"),
+      cutOff: bytes("x", 0xe2, 0x82, "y"),
+      overlong: bytes(0xc0, 0x80, "z"),
+      surrogate: bytes(0xed, 0xa0, 0x80),
+      besideAnEscape: bytes(0xff, "\\n", 0xe9, "!"),
+      valid: bytes("é😀"),
+    };
+    const keys = [bytes("k", 0xff, "y"), bytes("caf", 0xe9, " key")];
+    const properties = (name: (name: string) => string, separator: string) =>
+      bytes(
+        ...Object.entries(strings).flatMap(([key, body]) => [name(key), ': "', body, '"', separator]),
+        ...keys.flatMap((key, index) => [index ? separator : "", '"', key, '": ', String(index)]),
+      );
+    const files = {
+      json: bytes("{", properties(JSON.stringify, ","), "}"),
+      // The comment is for the indexer that is not SIMD.
+      jsonc: bytes("{ // a comment\n", properties(JSON.stringify, ","), ",}"),
+      json5: bytes(
+        "{",
+        properties(name => name, ","),
+        "}",
+      ),
+      yaml: properties(name => name, "\n"),
+      txt: Buffer.concat(Object.values(strings)),
+      md: bytes("caf", 0xe9, " ", 0xff, "\n"),
+    };
+    const decoded = (file: Buffer) => new TextDecoder().decode(file);
+    const data = JSON.parse(decoded(files.json));
+    const expected = {
+      json: data,
+      jsonc: data,
+      json5: data,
+      yaml: data,
+      txt: decoded(files.txt),
+      md: "<p>caf\ufffd \ufffd</p>\n",
+    };
+    const ascii = (value: unknown) =>
+      JSON.stringify(value).replace(/[^ -~]/g, unit => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0"));
+    const entry = (loader: string) => `import data from "./data.${loader}";\nconsole.log((${ascii})(data));`;
+
+    for (const loader of Object.keys(files) as (keyof typeof files)[]) {
+      for (const target of ["bun", "browser"] as const) {
+        itBundled(`bun/loader-${loader}-that-is-not-utf8-for-${target}`, {
+          target,
+          files: { "/entry.js": entry(loader), [`/data.${loader}`]: files[loader] },
+          onAfterBundle(api) {
+            expect(isUtf8(fs.readFileSync(api.outfile))).toBe(true);
+          },
+          run: { stdout: ascii(expected[loader]) },
+        });
+      }
+    }
+
+    test("is the same at run time", async () => {
+      using dir = tempDir("loader-not-utf8", {
+        ...Object.fromEntries(Object.entries(files).map(([loader, file]) => [`data.${loader}`, file])),
+        ...Object.fromEntries(Object.keys(files).map(loader => [`${loader}.js`, entry(loader)])),
+      });
+      const run = async (loader: string) => {
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), `${loader}.js`],
+          env: bunEnv,
+          cwd: String(dir),
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout: stdout.trim(), stderr, exitCode };
+      };
+      const loaders = Object.keys(files) as (keyof typeof files)[];
+      expect(Object.fromEntries(await Promise.all(loaders.map(async loader => [loader, await run(loader)])))).toEqual(
+        Object.fromEntries(
+          loaders.map(loader => [loader, { stdout: ascii(expected[loader]), stderr: "", exitCode: 0 }]),
+        ),
+      );
+    });
+
+    // The escape is decoded after the bytes, so it is not U+FFFD as the bytes of a surrogate are.
+    for (const loader of ["json", "jsonc", "json5"]) {
+      itBundled(`bun/loader-${loader}-that-is-not-utf8-keeps-an-escaped-surrogate`, {
+        target: "browser",
+        files: {
+          "/entry.js": entry(loader),
+          [`/data.${loader}`]: bytes('["\\ud800", "', 0xed, 0xa0, 0x80, '\\udfff", "', 0xff, '"]'),
+        },
+        run: { stdout: ascii(["\ud800", "\ufffd\ufffd\ufffd\udfff", "\ufffd"]) },
+      });
+    }
+
+    // In JSON5 a character after a backslash is itself.
+    itBundled("bun/loader-json5-that-is-not-utf8-keeps-an-escaped-character", {
+      target: "browser",
+      files: {
+        "/entry.js": entry("json5"),
+        "/data.json5": bytes("['\\é\\", 0xff, "', '\\", 0xe2, 0x82, "z\\😀']"),
+      },
+      run: { stdout: ascii(["é\ufffd", "\ufffdz😀"]) },
+    });
   });
 
   itBundled("bun/loader-xml-proto-key-is-own-property", {

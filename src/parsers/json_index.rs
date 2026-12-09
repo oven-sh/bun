@@ -18,6 +18,17 @@ const REFILL_INPUT: usize = 8 * 1024;
 
 pub(crate) const LOOKBEHIND: usize = 16;
 
+/// What the indexer does about a byte of a string that is not ASCII.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum NonAscii {
+    /// Nothing: a string is the bytes that are written.
+    AsWritten,
+    /// Nothing before the first one. There a document that is UTF-8 becomes `AsWritten`, and any other `Marked`.
+    Unchecked,
+    /// It counts as a control byte, so stage 2 takes the string through its slow path, which decodes it.
+    Marked,
+}
+
 /// Errors the indexer itself can detect; the index stream is truncated at the error.
 #[derive(Clone, Copy)]
 pub enum IndexError {
@@ -42,6 +53,7 @@ pub struct StructuralIndex<'c> {
 
     src_off: usize,
     kernel_state: [u64; 3],
+    non_ascii: NonAscii,
 
     use_scalar: bool,
     s_i: usize,
@@ -82,12 +94,24 @@ impl<'c> StructuralIndex<'c> {
             done: false,
             src_off: 0,
             kernel_state: [0; 3],
+            non_ascii: NonAscii::AsWritten,
             use_scalar,
             s_i: 0,
             s_prev_scalar: false,
             s_pending_escape: false,
             s_skip: 0,
         }
+    }
+
+    /// For a document whose strings are decoded as UTF-8. Call it before the first index is asked for.
+    pub(crate) fn decode_utf8(&mut self) {
+        self.non_ascii = NonAscii::Unchecked;
+    }
+
+    /// Whether a string that is dirty can hold bytes that are not UTF-8, for stage 2 to decode.
+    #[inline]
+    pub(crate) fn has_strings_to_decode(&self) -> bool {
+        self.non_ascii == NonAscii::Marked
     }
 
     /// Byte position of index `logical`, producing more of the index as needed.
@@ -127,15 +151,38 @@ impl<'c> StructuralIndex<'c> {
             let chunk_len = (len - self.src_off).min(REFILL_INPUT);
             let word_off = self.src_off / 4096;
             let nwords = (chunk_len.div_ceil(64)).div_ceil(64);
-            let chunk_flags = bun_core::vec::append_with(&mut self.win, usize::MAX, |out| {
-                bun_highway::json_structural_index_chunk(
-                    &self.contents[self.src_off..self.src_off + chunk_len],
-                    self.src_off,
-                    out,
-                    &mut self.dirty[word_off..word_off + nwords],
-                    &mut self.kernel_state,
-                )
-            });
+            // While it is unchecked, what the index is before the chunk: the first chunk that has a marked
+            // byte is indexed again without the marks if the document is UTF-8.
+            let unchecked = (self.non_ascii == NonAscii::Unchecked)
+                .then(|| (self.kernel_state, self.win.len()));
+            let chunk_flags = loop {
+                let mark_non_ascii = self.non_ascii != NonAscii::AsWritten;
+                let flags = bun_core::vec::append_with(&mut self.win, usize::MAX, |out| {
+                    bun_highway::json_structural_index_chunk(
+                        &self.contents[self.src_off..self.src_off + chunk_len],
+                        self.src_off,
+                        out,
+                        &mut self.dirty[word_off..word_off + nwords],
+                        &mut self.kernel_state,
+                        mark_non_ascii,
+                    )
+                });
+                let Some((kernel_state, indexed)) = unchecked else {
+                    break flags;
+                };
+                if !mark_non_ascii || flags & FLAG_HAS_CTRL_IN_STRING == 0 {
+                    break flags;
+                }
+                // The kernel marked a byte that is not ASCII, or found a control byte. The document is
+                // validated here, once.
+                if !bun_core::strings::is_valid_utf8(self.contents) {
+                    self.non_ascii = NonAscii::Marked;
+                    break flags;
+                }
+                self.non_ascii = NonAscii::AsWritten;
+                self.kernel_state = kernel_state;
+                self.win.truncate(indexed);
+            };
             if chunk_flags & FLAG_ODDITY != 0 {
                 self.use_scalar = true;
                 self.s_skip = self.base + self.win.len();
@@ -147,6 +194,25 @@ impl<'c> StructuralIndex<'c> {
             return;
         }
         self.scalar_refill();
+    }
+
+    /// Whether the scalar indexer marks the byte of a string that it is at, which is not ASCII.
+    #[inline]
+    fn marks_non_ascii(&mut self) -> bool {
+        match self.non_ascii {
+            NonAscii::AsWritten => false,
+            NonAscii::Marked => true,
+            NonAscii::Unchecked => self.decide_non_ascii(),
+        }
+    }
+
+    #[cold]
+    fn decide_non_ascii(&mut self) -> bool {
+        self.non_ascii = match bun_core::strings::is_valid_utf8(self.contents) {
+            true => NonAscii::AsWritten,
+            false => NonAscii::Marked,
+        };
+        self.non_ascii == NonAscii::Marked
     }
 
     fn finish(&mut self) {
@@ -224,7 +290,7 @@ impl<'c> StructuralIndex<'c> {
                             self.flags |= FLAG_HAS_BACKSLASH_IN_STRING;
                             mark_dirty!(i);
                             if let Some(&e) = s.get(i + 1) {
-                                if e < 0x20 {
+                                if (e as i8) < 0x20 && (e < 0x20 || self.marks_non_ascii()) {
                                     self.flags |= FLAG_HAS_CTRL_IN_STRING;
                                     mark_dirty!(i + 1);
                                 }
@@ -232,7 +298,8 @@ impl<'c> StructuralIndex<'c> {
                             i += 2;
                             continue;
                         }
-                        if b < 0x20 {
+                        // As signed, one comparison finds a control byte and a byte that is not ASCII.
+                        if (b as i8) < 0x20 && (b < 0x20 || self.marks_non_ascii()) {
                             self.flags |= FLAG_HAS_CTRL_IN_STRING;
                             mark_dirty!(i);
                         }
@@ -493,6 +560,146 @@ mod tests {
             x.flags & FLAG_HAS_BACKSLASH_IN_STRING,
             FLAG_HAS_BACKSLASH_IN_STRING
         );
+    }
+
+    /// The positions, the flags and the dirty bitmap of a document.
+    fn index_of(
+        contents: &[u8],
+        use_scalar: bool,
+        decode_utf8: bool,
+    ) -> Option<(Vec<u32>, u32, Vec<u64>)> {
+        let mut idx = StructuralIndex::with_producer(contents, use_scalar);
+        if decode_utf8 {
+            idx.decode_utf8();
+        }
+        let (positions, flags) = collect(&mut idx);
+        idx.index_error
+            .is_none()
+            .then(|| (positions, flags, idx.dirty.clone()))
+    }
+
+    #[test]
+    fn simd_and_scalar_indexers_agree_on_strings_to_decode() {
+        let mut state = 0x9E3779B97F4A7C15u64;
+        let mut rng = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let valid = [
+            "{", "}", "[", "]", ":", ",", "\"", "\"", "\"", "\\", " ", "\n", "0", "7", "a", "e",
+            "n", ".", "-", "\x01", "é", "€", "😀",
+        ];
+        let invalid: [&[u8]; 5] = [b"\xFF", b"\x80", b"\xE2\x82", b"\xED\xA0\x80", b"\xC3"];
+        for round in 0..20_000 {
+            // Longer than a chunk now and then, so that a string crosses the seam of two kernel calls.
+            let len = match round % 500 {
+                0 | 1 => REFILL_INPUT + (rng() % 200) as usize,
+                _ => (rng() % 200) as usize,
+            };
+            // Every other document is UTF-8.
+            let is_utf8 = round % 2 == 0;
+            let tokens = valid.len() + usize::from(!is_utf8) * invalid.len();
+            let mut buf = Vec::with_capacity(len + 4);
+            while buf.len() < len {
+                let token = (rng() as usize) % tokens;
+                buf.extend_from_slice(match valid.get(token) {
+                    Some(token) => token.as_bytes(),
+                    None => invalid[token - valid.len()],
+                });
+            }
+            for use_scalar in [!bun_core::env::IS_NATIVE, true] {
+                let decoding = index_of(&buf, use_scalar, true);
+                let as_written = index_of(&buf, use_scalar, false);
+                let (Some(decoding), Some(as_written)) = (decoding, as_written) else {
+                    continue;
+                };
+                let doc = bstr::BStr::new(&buf);
+                assert_eq!(decoding.0, as_written.0, "positions of {doc:?}");
+                if is_utf8 {
+                    // Nothing is marked in a document that is UTF-8.
+                    assert_eq!(decoding, as_written, "index of {doc:?}");
+                }
+            }
+            // The blocks that the two indexers mark for an escape differ, so the bitmaps are not compared.
+            let simd = index_of(&buf, !bun_core::env::IS_NATIVE, true);
+            let scalar = index_of(&buf, true, true);
+            if let (Some(simd), Some(scalar)) = (simd, scalar) {
+                let doc = bstr::BStr::new(&buf);
+                assert_eq!(
+                    (simd.0, simd.1),
+                    (scalar.0, scalar.1),
+                    "mismatch for {doc:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_document_that_is_utf8_has_no_strings_to_decode() {
+        for use_scalar in [!bun_core::env::IS_NATIVE, true] {
+            // The character crosses the seam of two 64-byte blocks, and of two kernel calls.
+            for pad in [0, 58, 59, 60, 61, REFILL_INPUT - 6, REFILL_INPUT - 5] {
+                let src = format!(r#"{{"a": "{}é😀", "b": "x\ny"}}"#, "x".repeat(pad));
+                let mut decoding = StructuralIndex::with_producer(src.as_bytes(), use_scalar);
+                decoding.decode_utf8();
+                let mut as_written = StructuralIndex::with_producer(src.as_bytes(), use_scalar);
+                assert_eq!(collect(&mut decoding), collect(&mut as_written), "{pad}");
+                assert_eq!(decoding.dirty, as_written.dirty, "{pad}");
+                assert_eq!(decoding.non_ascii, NonAscii::AsWritten, "{pad}");
+                assert!(!decoding.has_strings_to_decode());
+            }
+        }
+    }
+
+    #[test]
+    fn a_document_that_is_not_utf8_marks_its_strings_that_are_not_ascii() {
+        for use_scalar in [!bun_core::env::IS_NATIVE, true] {
+            for pad in [
+                0,
+                59,
+                60,
+                61,
+                REFILL_INPUT - 6,
+                REFILL_INPUT - 5,
+                3 * REFILL_INPUT,
+            ] {
+                let mut src = format!(r#"{{"ascii": "{}", "valid": "é", "k"#, "x".repeat(pad));
+                let bad = src.len();
+                src.push_str(r#"?y": "plain"}"#);
+                let mut src = src.into_bytes();
+                src[bad] = 0xFF;
+                let valid = bun_core::strings::index_of(&src, "é".as_bytes()).unwrap();
+
+                let mut idx = StructuralIndex::with_producer(&src, use_scalar);
+                idx.decode_utf8();
+                let (positions, flags) = collect(&mut idx);
+                assert!(idx.has_strings_to_decode(), "{pad}");
+                assert_eq!(flags & FLAG_HAS_CTRL_IN_STRING, FLAG_HAS_CTRL_IN_STRING);
+                assert!(idx.is_dirty(bad, bad + 1), "{pad}");
+                assert!(idx.is_dirty(valid, valid + 2), "{pad}");
+
+                // Without `decode_utf8` nothing is marked, and the positions are the same.
+                let mut as_written = StructuralIndex::with_producer(&src, use_scalar);
+                let (written_positions, written_flags) = collect(&mut as_written);
+                assert_eq!(positions, written_positions, "{pad}");
+                assert_eq!(written_flags, 0, "{pad}");
+                assert!(as_written.dirty.iter().all(|&word| word == 0), "{pad}");
+            }
+        }
+    }
+
+    #[test]
+    fn bytes_outside_of_strings_do_not_decide() {
+        for use_scalar in [!bun_core::env::IS_NATIVE, true] {
+            let mut idx = StructuralIndex::with_producer(b"[\"a\", \xFF, \"b\"]", use_scalar);
+            idx.decode_utf8();
+            let (_, flags) = collect(&mut idx);
+            assert_eq!(flags, 0);
+            assert_eq!(idx.non_ascii, NonAscii::Unchecked);
+            assert!(idx.dirty.iter().all(|&word| word == 0));
+        }
     }
 
     #[test]

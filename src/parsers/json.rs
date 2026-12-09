@@ -21,6 +21,10 @@ pub struct JSONOptions {
     pub was_originally_macro: bool,
     pub guess_indentation: bool,
     pub record_value_locs: bool,
+    /// The document is the bytes of a file that a program imports. A string is then what `JSON.parse` has for the
+    /// text of the file, where a UTF-8 decoder puts U+FFFD for bytes that are not UTF-8. Without it a string is the
+    /// bytes that are written, which a path in a package.json needs.
+    pub decode_utf8: bool,
 }
 
 impl JSONOptions {
@@ -32,10 +36,16 @@ impl JSONOptions {
         was_originally_macro: false,
         guess_indentation: false,
         record_value_locs: false,
+        decode_utf8: false,
     };
 }
 
 const JSON_OPTS: JSONOptions = JSONOptions::DEFAULT;
+
+const JSON_IMPORT_OPTS: JSONOptions = JSONOptions {
+    decode_utf8: true,
+    ..JSON_OPTS
+};
 
 const DOTENV_JSON_OPTS: JSONOptions = JSONOptions {
     allow_trailing_commas: true,
@@ -47,6 +57,11 @@ const TSCONFIG_OPTS: JSONOptions = JSONOptions {
     allow_comments: true,
     allow_trailing_commas: true,
     ..JSONOptions::DEFAULT
+};
+
+const JSONC_IMPORT_OPTS: JSONOptions = JSONOptions {
+    decode_utf8: true,
+    ..TSCONFIG_OPTS
 };
 
 const MACRO_JSON_OPTS: JSONOptions = JSONOptions {
@@ -106,6 +121,9 @@ fn parse_impl_in<'t>(
     let mut sidx = StructuralIndex::new(contents);
     if let Some(e) = sidx.index_error {
         return Err(report_index_error(e, source, log));
+    }
+    if opts.decode_utf8 {
+        sidx.decode_utf8();
     }
     let log_mark = (log.errors.get(), log.msgs.len());
     let result = run_stage2(source, log, &mut sidx, opts, check_len, tape_alloc);
@@ -414,13 +432,14 @@ impl ParsedJson {
     }
 }
 
-/// [`ParsedJson::parse_json`], with the whole document (tape included) allocated in `arena`.
+/// [`ParsedJson::parse_json`] for a file that a program imports ([`JSONOptions::decode_utf8`]), with the whole
+/// document (tape included) allocated in `arena`.
 pub fn parse_json_into_arena(
     source: &bun_ast::Source,
     log: &bun_ast::Log,
     arena: &Bump,
 ) -> crate::Result<Expr> {
-    parse_to_rows_in(source, log, JSON_OPTS, arena)
+    parse_to_rows_in(source, log, JSON_IMPORT_OPTS, arena)
 }
 
 /// [`parse_json_into_arena`] for the JSONC dialect (comments, trailing commas).
@@ -429,7 +448,7 @@ pub fn parse_jsonc_into_arena(
     log: &bun_ast::Log,
     arena: &Bump,
 ) -> crate::Result<Expr> {
-    parse_to_rows_in(source, log, TSCONFIG_OPTS, arena)
+    parse_to_rows_in(source, log, JSONC_IMPORT_OPTS, arena)
 }
 
 fn parse_to_rows(
@@ -535,6 +554,30 @@ pub fn parse_ts_config(
         return Ok(empty_object_expr());
     }
     Ok(parse_classic(source, log, bump, TSCONFIG_OPTS, false)?.root)
+}
+
+/// [`parse_utf8`] for a file that a program imports: see [`JSONOptions::decode_utf8`].
+pub fn parse_json_import(
+    source: &bun_ast::Source,
+    log: &bun_ast::Log,
+    bump: &Bump,
+) -> crate::Result<Expr> {
+    if source.contents.is_empty() {
+        return Ok(empty_object_expr());
+    }
+    Ok(parse_classic(source, log, bump, JSON_IMPORT_OPTS, false)?.root)
+}
+
+/// [`parse_json_import`] for the JSONC dialect (comments, trailing commas).
+pub fn parse_jsonc_import(
+    source: &bun_ast::Source,
+    log: &bun_ast::Log,
+    bump: &Bump,
+) -> crate::Result<Expr> {
+    if source.contents.is_empty() {
+        return Ok(empty_object_expr());
+    }
+    Ok(parse_classic(source, log, bump, JSONC_IMPORT_OPTS, false)?.root)
 }
 
 /// `.env` / `--define` values: JSON, keywords, or an implicitly-quoted string.

@@ -13,10 +13,13 @@ const CONTROL = 0x40;
 
 const LUT_LO = [0x50, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x60, 0x40, 0x48, 0x4c, 0x41, 0x42, 0x49, 0x40, 0x60];
 const LUT_HI = [0x48, 0x40, 0x32, 0x04, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+// For a document whose strings are checked for UTF-8: a byte that is not ASCII is a control byte too,
+// so the kernel marks the string it is in with no more work for each block.
+const LUT_HI_NON_ASCII = LUT_HI.map((hi, nibble) => (nibble < 8 ? hi : hi | CONTROL));
 
-const classOf = (b: number): number => {
+const classOf = (b: number, lutHi = LUT_HI): number => {
   const lo = LUT_LO[b & 0xf];
-  const hi = LUT_HI[b >> 4];
+  const hi = lutHi[b >> 4];
   assert(lo !== undefined && hi !== undefined, `${b} is not a byte`);
   return lo & hi;
 };
@@ -45,6 +48,15 @@ function check() {
   for (let b = 0x80; b < 0x100; b++) {
     if (classOf(b) !== 0) {
       throw new Error(`json_byte_class: non-ASCII byte 0x${b.toString(16)} must not classify`);
+    }
+  }
+  for (let b = 0; b < 0x100; b++) {
+    const expected = b < 0x80 ? classOf(b) : CONTROL;
+    const got = classOf(b, LUT_HI_NON_ASCII);
+    if (got !== expected) {
+      throw new Error(
+        `json_byte_class: with non-ASCII marked, byte 0x${b.toString(16)} classifies as 0x${got.toString(16)}, expected 0x${expected.toString(16)}`,
+      );
     }
   }
 }
@@ -77,6 +89,8 @@ export function generateJsonByteClass(n: Graph, cfg: Pick<Config, "codegenDir">)
     "",
     `alignas(16) static const uint8_t kBunJsonLutLo[16] = { ${LUT_LO.map(hex).join(", ")} };`,
     `alignas(16) static const uint8_t kBunJsonLutHi[16] = { ${LUT_HI.map(hex).join(", ")} };`,
+    "// kBunJsonLutHi, and a byte >= 0x80 is in the control class.",
+    `alignas(16) static const uint8_t kBunJsonLutHiNonAscii[16] = { ${LUT_HI_NON_ASCII.map(hex).join(", ")} };`,
     "",
   ].join("\n");
 

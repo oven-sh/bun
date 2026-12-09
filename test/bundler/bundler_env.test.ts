@@ -167,3 +167,30 @@ test("Bun.build inlines the env values from when it was called", async () => {
   expect(stderr).toBe("");
   expect(exitCode).toBe(0);
 });
+
+// An inlined value is what `process.env` has for the bytes of the .env file, where a UTF-8 decoder puts U+FFFD. The
+// bundle had NUL for a lead byte, and under --minify-syntax the value took the start of the string joined to it.
+test.concurrent("an inlined env value that is not UTF-8 is what process.env has", async () => {
+  using dir = tempDir("bun-build-env-not-utf8", {
+    ".env": Buffer.from("PUB_LEAD=Caf\xE9\nPUB_CUT_OFF=a\xE2\x82\nPUB_STRAY=a\xA9b\n", "latin1"),
+    "entry.mjs": /* js */ `
+      console.log(JSON.stringify([process.env.PUB_LEAD + "!", "<" + process.env.PUB_CUT_OFF + ">", process.env.PUB_STRAY]));
+    `,
+  });
+  const run = async (...cmd: string[]) => {
+    await using proc = Bun.spawn({ cmd: [bunExe(), ...cmd], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  };
+  const bundled = async (outfile: string, ...flags: string[]) => {
+    const build = await run("build", "--env", "PUB_*", "--target=node", ...flags, "entry.mjs", "--outfile", outfile);
+    expect({ stderr: build.stderr, exitCode: build.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+    return run(outfile);
+  };
+  const expected = { stdout: '["Caf\uFFFD!","<a\uFFFD>","a\uFFFDb"]\n', stderr: "", exitCode: 0 };
+  expect(await run("entry.mjs")).toEqual(expected);
+  expect(await Promise.all([bundled("plain.mjs"), bundled("minified.mjs", "--minify-syntax")])).toEqual([
+    expected,
+    expected,
+  ]);
+});

@@ -34,7 +34,9 @@ static HWY_INLINE uint64_t PrefixXor(uint64_t x)
     return x;
 }
 
-size_t JsonIndexImpl(const uint8_t* HWY_RESTRICT input, size_t len, size_t base_offset,
+// `lut_hi_bytes` is a constant of each caller, so that each has the code that it has with one table.
+static HWY_INLINE size_t JsonIndexWithClasses(const uint8_t* HWY_RESTRICT lut_hi_bytes,
+    const uint8_t* HWY_RESTRICT input, size_t len, size_t base_offset,
     uint32_t* HWY_RESTRICT out, uint64_t* HWY_RESTRICT out_dirty,
     uint64_t* HWY_RESTRICT inout_state, uint32_t* HWY_RESTRICT out_flags)
 {
@@ -47,7 +49,7 @@ size_t JsonIndexImpl(const uint8_t* HWY_RESTRICT input, size_t len, size_t base_
     const auto v_quote = hn::Set(d, (uint8_t)'"');
     const auto v_0f = hn::Set(d, (uint8_t)0x0f);
     const auto lut_lo = hn::LoadDup128(d, kBunJsonLutLo);
-    const auto lut_hi = hn::LoadDup128(d, kBunJsonLutHi);
+    const auto lut_hi = hn::LoadDup128(d, lut_hi_bytes);
     const auto v_op_bits = hn::Set(d, (uint8_t)BUN_JSON_CLASS_STRUCTURAL);
     const auto v_opws_bits = hn::Set(d, (uint8_t)(BUN_JSON_CLASS_STRUCTURAL | BUN_JSON_CLASS_WHITESPACE));
     const auto v_odd_bits = hn::Set(d, (uint8_t)BUN_JSON_CLASS_ODDITY);
@@ -160,6 +162,22 @@ size_t JsonIndexImpl(const uint8_t* HWY_RESTRICT input, size_t len, size_t base_
     return n_out;
 }
 
+size_t JsonIndexImpl(const uint8_t* HWY_RESTRICT input, size_t len, size_t base_offset,
+    uint32_t* HWY_RESTRICT out, uint64_t* HWY_RESTRICT out_dirty,
+    uint64_t* HWY_RESTRICT inout_state, uint32_t* HWY_RESTRICT out_flags)
+{
+    return JsonIndexWithClasses(kBunJsonLutHi, input, len, base_offset, out, out_dirty, inout_state, out_flags);
+}
+
+// JsonIndexImpl for a document whose strings are checked for UTF-8: a byte >= 0x80 in a string counts
+// as a control byte, so it marks its block dirty and sets BUN_JSON_IDX_HAS_CTRL_IN_STRING.
+size_t JsonIndexMarkingNonAsciiImpl(const uint8_t* HWY_RESTRICT input, size_t len, size_t base_offset,
+    uint32_t* HWY_RESTRICT out, uint64_t* HWY_RESTRICT out_dirty,
+    uint64_t* HWY_RESTRICT inout_state, uint32_t* HWY_RESTRICT out_flags)
+{
+    return JsonIndexWithClasses(kBunJsonLutHiNonAscii, input, len, base_offset, out, out_dirty, inout_state, out_flags);
+}
+
 // NOLINTNEXTLINE(google-readability-namespace-comments)
 } // namespace HWY_NAMESPACE
 } // namespace bun
@@ -168,11 +186,17 @@ HWY_AFTER_NAMESPACE();
 #if HWY_ONCE
 namespace bun {
 HWY_EXPORT(JsonIndexImpl);
+HWY_EXPORT(JsonIndexMarkingNonAsciiImpl);
 
 // Resumable form. Sentinels are the caller's job.
 extern "C" size_t highway_json_index_chunk(const uint8_t* input, size_t len, size_t base_offset,
-    uint32_t* out_indices, uint64_t* out_dirty, uint64_t* inout_state, uint32_t* out_flags)
+    uint32_t* out_indices, uint64_t* out_dirty, uint64_t* inout_state, uint32_t* out_flags,
+    bool mark_non_ascii)
 {
+    if (mark_non_ascii) {
+        return BUN_HWY_DISPATCH(JsonIndexMarkingNonAsciiImpl)(
+            input, len, base_offset, out_indices, out_dirty, inout_state, out_flags);
+    }
     return BUN_HWY_DISPATCH(JsonIndexImpl)(
         input, len, base_offset, out_indices, out_dirty, inout_state, out_flags);
 }

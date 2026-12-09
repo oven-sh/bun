@@ -963,6 +963,7 @@ unsafe extern "C" fn highway_json_index_chunk(
     _out_dirty: *mut u64,
     _inout_state: *mut u64,
     out_flags: *mut u32,
+    _mark_non_ascii: bool,
 ) -> usize {
     // SAFETY: the caller passes a valid pointer for the flags.
     unsafe { *out_flags = 1 << 3 };

@@ -30,6 +30,19 @@ pub struct JSON5Parser<'a> {
     is_jsonc: bool,
     /// [`SourceTokens::not_in_json`]
     not_in_json: Option<usize>,
+    strings: Strings,
+}
+
+/// What a quoted string of the text becomes.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Strings {
+    /// A copy that has its escapes decoded.
+    Copied,
+    /// The same, and a slice of the source if it has no escapes: with `as_written`.
+    AsWritten,
+    /// What a UTF-8 decoder reads in it, with its escapes decoded: [`JSON5Parser::parse_import`] of a file that is
+    /// not UTF-8.
+    Decoded,
 }
 
 struct Token<'a> {
@@ -127,6 +140,7 @@ impl<'a> SourceTokens<'a> {
             as_written: true,
             is_jsonc,
             not_in_json: None,
+            strings: Strings::AsWritten,
         }))
     }
 
@@ -362,6 +376,29 @@ impl<'a> JSON5Parser<'a> {
     }
 
     pub fn parse(source: &'a Source<'a>, log: &Log, bump: &'a Bump) -> Result<Expr, ExternalError> {
+        Self::parse_with(source, log, bump, Strings::Copied)
+    }
+
+    /// [`JSON5Parser::parse`] for a file that a program imports. A quoted string is then what a parser has for the
+    /// text of the file, where a UTF-8 decoder puts U+FFFD for bytes that are not UTF-8.
+    pub fn parse_import(
+        source: &'a Source<'a>,
+        log: &Log,
+        bump: &'a Bump,
+    ) -> Result<Expr, ExternalError> {
+        let strings = match strings::is_valid_utf8(&source.contents) {
+            true => Strings::Copied,
+            false => Strings::Decoded,
+        };
+        Self::parse_with(source, log, bump, strings)
+    }
+
+    fn parse_with(
+        source: &'a Source<'a>,
+        log: &Log,
+        bump: &'a Bump,
+        strings: Strings,
+    ) -> Result<Expr, ExternalError> {
         source.check_parseable_len(log, "JSON5 document")?;
         let mut parser = JSON5Parser {
             source: source.contents.as_ref(),
@@ -375,6 +412,7 @@ impl<'a> JSON5Parser<'a> {
             as_written: false,
             is_jsonc: false,
             not_in_json: None,
+            strings,
         };
         match parser.parse_root() {
             Ok(result) => Ok(result),
@@ -812,8 +850,14 @@ impl<'a> JSON5Parser<'a> {
             if c == quote {
                 let rest = &source[uncopied..self.pos];
                 self.pos += 1;
-                if self.as_written && uncopied == start {
-                    return Ok(rest);
+                match self.strings {
+                    Strings::Copied => {}
+                    Strings::AsWritten if uncopied == start => return Ok(rest),
+                    Strings::AsWritten => {}
+                    Strings::Decoded => {
+                        self.pos = start;
+                        return self.scan_decoded_string(quote);
+                    }
                 }
                 buf.extend_from_slice(rest);
                 return Ok(buf.into_bump_slice());
@@ -844,6 +888,37 @@ impl<'a> JSON5Parser<'a> {
             }
         }
 
+        Err(ParseError::UnterminatedString)
+    }
+
+    /// The body of a string that [`Self::scan_string`] found valid, again from its start: each run between
+    /// two escapes is what a UTF-8 decoder reads.
+    #[cold]
+    fn scan_decoded_string(&mut self, quote: u8) -> Result<&'a [u8], ParseError> {
+        let source: &'a [u8] = self.source;
+        let mut buf: BumpVec<'a, u8> = BumpVec::new_in(self.bump);
+        let mut uncopied = self.pos;
+        while let Some(&c) = source.get(self.pos) {
+            if c != quote && c != b'\\' {
+                self.pos += 1;
+                continue;
+            }
+            buf.extend_from_slice(&strings::utf8_decoded(&source[uncopied..self.pos]));
+            self.pos += 1;
+            if c == quote {
+                return Ok(buf.into_bump_slice());
+            }
+            // A character that is not ASCII and ends no line is itself. It starts the next run, to be
+            // decoded whole.
+            let escaped = source.get(self.pos).copied().unwrap_or(0);
+            if escaped >= 0x80 && !crate::json_index::is_ls_ps(source, self.pos) {
+                uncopied = self.pos;
+                self.pos += 1;
+                continue;
+            }
+            self.parse_escape_sequence(&mut buf)?;
+            uncopied = self.pos;
+        }
         Err(ParseError::UnterminatedString)
     }
 

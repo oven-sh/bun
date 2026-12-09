@@ -2,6 +2,8 @@
 //! a string literal such as `"\uD800"` has, is the three bytes that its code point would have.
 //! What is counted in UTF-16 code units is counted as `String.prototype.length` counts.
 
+use std::borrow::Cow;
+
 use super::unicode_draft::decode_wtf8_rune_t_multibyte;
 use super::{
     UNICODE_REPLACEMENT, decode_wtf16_raw, element_length_utf8_into_utf16, first_non_ascii,
@@ -123,6 +125,22 @@ pub fn utf8_decoded_len_utf16(text: &[u8]) -> u32 {
             })
             .sum(),
     }
+}
+
+/// `new TextDecoder().decode(text)`, as UTF-8: the text of a file as `TextDecoder` and Node read it.
+/// [`utf8_decoded_len_utf16`] is its length.
+pub fn utf8_decoded(text: &[u8]) -> Cow<'_, [u8]> {
+    if is_valid_utf8(text) {
+        return Cow::Borrowed(text);
+    }
+    let mut decoded = Vec::with_capacity(text.len() + 2);
+    for chunk in text.utf8_chunks() {
+        decoded.extend_from_slice(chunk.valid().as_bytes());
+        if !chunk.invalid().is_empty() {
+            decoded.extend_from_slice("\u{FFFD}".as_bytes());
+        }
+    }
+    Cow::Owned(decoded)
 }
 
 /// The offset in bytes of the UTF-16 index `index` of `text`. An index past the end is the length
@@ -362,6 +380,39 @@ mod tests {
         for (text, units) in texts {
             let decoded: Vec<u16> = wtf8_decoded_units(text).collect();
             assert_eq!(decoded, *units, "{text:x?}");
+        }
+    }
+
+    #[test]
+    fn decoded_text_is_what_a_utf8_decoder_reads() {
+        // What `new TextDecoder().decode()` and Node's `readFileSync(path, "utf8")` give.
+        let texts: &[(&[u8], &str)] = &[
+            (b"", ""),
+            (b"plain \r\n\0", "plain \r\n\0"),
+            ("a😀é\u{FFFD}".as_bytes(), "a😀é\u{FFFD}"),
+            (b"caf\xE9 au lait", "caf\u{FFFD} au lait"),
+            (b"a\xFF\xFEb", "a\u{FFFD}\u{FFFD}b"),
+            (b"\x80", "\u{FFFD}"),
+            (b"a\xE2\x82b", "a\u{FFFD}b"),
+            (b"a\xF0\x9F\x98b", "a\u{FFFD}b"),
+            (b"a\xF0\x9F\x98", "a\u{FFFD}"),
+            (b"\xF0\x9F\xF0\x9F\x98\x80", "\u{FFFD}😀"),
+            (b"a\xC0\x80b", "a\u{FFFD}\u{FFFD}b"),
+            (b"a\xED\xA0\x80b", "a\u{FFFD}\u{FFFD}\u{FFFD}b"),
+            (b"\xF4\x90\x80\x80", "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"),
+        ];
+        for (text, decoded) in texts {
+            assert_eq!(&*utf8_decoded(text), decoded.as_bytes(), "{text:x?}");
+            assert_eq!(
+                matches!(utf8_decoded(text), Cow::Borrowed(_)),
+                is_valid_utf8(text),
+                "{text:x?}"
+            );
+            assert_eq!(
+                utf8_decoded_len_utf16(text) as usize,
+                decoded.encode_utf16().count(),
+                "{text:x?}"
+            );
         }
     }
 

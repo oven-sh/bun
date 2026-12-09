@@ -93,8 +93,8 @@ impl JsonCache {
         self.parse_rows(log, source, json_parser::ParsedJson::parse_package_json)
     }
 
-    /// Parses JSON source into the cache arena using `mode` to pick strict
-    /// JSON vs JSONC.
+    /// Parses the source of a file that a program imports into the cache arena, using `mode` to pick
+    /// strict JSON vs JSONC.
     #[inline]
     pub fn parse_json(
         &mut self,
@@ -109,8 +109,8 @@ impl JsonCache {
             log,
             source,
             match mode {
-                JsonMode::Jsonc => json_parser::parse_ts_config,
-                JsonMode::Json => json_parser::parse_utf8,
+                JsonMode::Jsonc => json_parser::parse_jsonc_import,
+                JsonMode::Json => json_parser::parse_json_import,
             },
         )
     }

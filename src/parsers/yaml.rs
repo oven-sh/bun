@@ -16,6 +16,7 @@ use bun_ast::{self, E, Expr, G};
 use bun_ast::{self as ast, Loc};
 use bun_collections::{StringHashMap, VecExt};
 use bun_core::scoped::SetForScope;
+use bun_core::strings;
 use bun_core::{self, StackCheck};
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -77,6 +78,55 @@ impl YAML {
                 ))
             }
         }
+    }
+}
+
+impl YAML {
+    /// [`YAML::parse`] for a file that a program imports. A string is then what a parser has for the text of
+    /// the file, where a UTF-8 decoder puts U+FFFD for bytes that are not UTF-8.
+    pub fn parse_import(
+        source: &bun_ast::Source,
+        log: &bun_ast::Log,
+        bump: &bun_alloc::Arena,
+    ) -> Result<Expr, YamlParseError> {
+        let mut root = Self::parse(source, log, bump, CyclicAliases::Reject)?;
+        if !strings::is_valid_utf8(source.contents()) {
+            decode_strings(&mut root, bump, StackCheck::init());
+        }
+        Ok(root)
+    }
+}
+
+/// Makes each string of `expr`, which the parser made of a text that is not UTF-8, what a UTF-8 decoder reads.
+/// An escape names no half of a surrogate pair, so what is not UTF-8 in a string is bytes of the text. What an alias
+/// shares is read once for each alias, which the parser's budget for them bounds.
+#[cold]
+fn decode_strings(expr: &mut Expr, bump: &bun_alloc::Arena, stack_check: StackCheck) {
+    if !stack_check.is_safe_to_recurse() {
+        return;
+    }
+    match &mut expr.data {
+        ast::ExprData::EString(string) if string.is_utf8() => {
+            if let std::borrow::Cow::Owned(decoded) = strings::utf8_decoded(string.slice8()) {
+                *expr = Expr::init(E::String::init(bump.alloc_slice_copy(&decoded)), expr.loc);
+            }
+        }
+        ast::ExprData::EArray(array) => {
+            for item in array.items.slice_mut() {
+                decode_strings(item, bump, stack_check);
+            }
+        }
+        ast::ExprData::EObject(object) => {
+            for property in object.properties.slice_mut() {
+                for node in [&mut property.key, &mut property.value]
+                    .into_iter()
+                    .flatten()
+                {
+                    decode_strings(node, bump, stack_check);
+                }
+            }
+        }
+        _ => {}
     }
 }
 

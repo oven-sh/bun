@@ -183,16 +183,10 @@ fn parse_tree<'a>(
             bun_parsers::json::parse_jsonc_into_arena(source, log, scratch).ok()
         }
         StructuredFormat::Json5 => {
-            bun_parsers::json5::JSON5Parser::parse(source, log, scratch).ok()
+            bun_parsers::json5::JSON5Parser::parse_import(source, log, scratch).ok()
         }
         StructuredFormat::Toml => bun_parsers::toml::TOML::parse(source, log, scratch, false).ok(),
-        StructuredFormat::Yaml => bun_parsers::yaml::YAML::parse(
-            source,
-            log,
-            scratch,
-            bun_parsers::yaml::CyclicAliases::Reject,
-        )
-        .ok(),
+        StructuredFormat::Yaml => bun_parsers::yaml::YAML::parse_import(source, log, scratch).ok(),
         StructuredFormat::Xml => {
             bun_core::analytics::Features::xml_parse_inc();
             let options = bun_parsers::xml::Options {

@@ -193,6 +193,7 @@ unsafe extern "C" {
         out_dirty: *mut u64,
         inout_state: *mut u64,
         out_flags: *mut u32,
+        mark_non_ascii: bool,
     ) -> usize;
 
     fn highway_xml_index_chunk(
@@ -1414,6 +1415,7 @@ pub fn count_mapping_delims(bytes: &[u8]) -> usize {
 }
 
 /// JSON structural index (simdjson-style stage 1) for one chunk of a document. Returns the flags; an oddity appends nothing.
+/// With `mark_non_ascii`, a byte of a string that is not ASCII counts as a control byte.
 #[inline(always)]
 pub fn json_structural_index_chunk(
     chunk: &[u8],
@@ -1421,6 +1423,7 @@ pub fn json_structural_index_chunk(
     mut out: BorrowedCursor<'_, u32>,
     dirty: &mut [u64],
     state: &mut [u64; 3],
+    mark_non_ascii: bool,
 ) -> u32 {
     assert!(out.capacity() >= chunk.len() + 66);
     assert!(dirty.len() >= (chunk.len().div_ceil(64)).div_ceil(64));
@@ -1437,6 +1440,7 @@ pub fn json_structural_index_chunk(
             dirty.as_mut_ptr(),
             state.as_mut_ptr(),
             &raw mut flags,
+            mark_non_ascii,
         );
         out.advance(n);
     }

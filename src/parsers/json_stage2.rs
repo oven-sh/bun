@@ -1,6 +1,7 @@
 //! Stage 2 of the JSON parser: recursive descent over the structural index built by
 //! [`crate::json_index`] (stage 1) into the immutable JSON AST (`E::JsonTape` rows).
 use core::ptr::NonNull;
+use std::borrow::Cow;
 
 use bun_alloc::Arena as Bump;
 use bun_ast::LexerLog;
@@ -514,17 +515,31 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
             }
         }
         let Some(k) = first_special else {
-            return Ok(E::EString::init(body));
+            return Ok(E::EString::init(match self.utf8_decoded(body) {
+                Cow::Borrowed(body) => body,
+                Cow::Owned(decoded) => self.alloc_owned_str(&decoded).slice(),
+            }));
         };
         if body[k] != b'\\' {
             return Err(self.string_control_char_error(body[k]));
         }
+        let body = self.utf8_decoded(body);
         let mut buf = core::mem::take(&mut self.scratch_str);
         buf.clear();
-        self.decode_escapes(body, &mut buf)?;
+        self.decode_escapes(&body, &mut buf)?;
         let owned = self.alloc_owned_str(&buf);
         self.scratch_str = buf;
         Ok(E::EString::init(owned.slice()))
+    }
+
+    /// The body of a string as a UTF-8 decoder reads it, where the document is read that way
+    /// ([`JSONOptions::decode_utf8`]) and is not UTF-8. An escape is decoded after this, so half of a
+    /// surrogate pair that an escape names stays.
+    fn utf8_decoded<'b>(&self, body: &'b [u8]) -> Cow<'b, [u8]> {
+        match self.idx.has_strings_to_decode() {
+            true => strings::utf8_decoded(body),
+            false => Cow::Borrowed(body),
+        }
     }
 
     #[cold]

@@ -1432,17 +1432,12 @@ fn parse_data_loader<'a>(
             Ok(e) => e,
             Err(_) => return None,
         },
-        options::Loader::Yaml => match bun_parsers::yaml::YAML::parse(
-            source,
-            log,
-            arena,
-            bun_parsers::yaml::CyclicAliases::Reject,
-        ) {
+        options::Loader::Yaml => match bun_parsers::yaml::YAML::parse_import(source, log, arena) {
             Ok(e) => e,
             Err(_) => return None,
         },
         options::Loader::Json5 => {
-            match bun_parsers::json5::JSON5Parser::parse(source, log, arena) {
+            match bun_parsers::json5::JSON5Parser::parse_import(source, log, arena) {
                 Ok(e) => e,
                 Err(_) => return None,
             }
@@ -1653,6 +1648,15 @@ fn parse_data_loader<'a>(
     });
 }
 
+/// The text that an import of a file of text has: what a UTF-8 decoder reads, so U+FFFD for bytes that
+/// are not UTF-8.
+pub(crate) fn text_of_import<'a>(arena: &'a Arena, contents: &'a [u8]) -> &'a [u8] {
+    match strings::utf8_decoded(contents) {
+        std::borrow::Cow::Borrowed(text) => text,
+        std::borrow::Cow::Owned(text) => arena.alloc_slice_copy(&text),
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn parse_text_loader<'a>(
@@ -1661,7 +1665,7 @@ fn parse_text_loader<'a>(
     arena: &'a Arena,
 ) -> Option<ParseResult<'a>> {
     let expr = bun_ast::Expr::init(
-        bun_ast::E::EString::init(&source.contents),
+        bun_ast::E::EString::init(text_of_import(arena, &source.contents)),
         bun_ast::Loc::EMPTY,
     );
     let stmt = bun_ast::Stmt::alloc(
@@ -1702,7 +1706,7 @@ fn parse_md_loader<'a>(
         // `arena` (the per-parse arena), so it is freed with the
         // arena. Arena-copy the heap `Box<[u8]>` and let it drop;
         // PORTING.md §Forbidden patterns bars `Box::leak` here.
-        Ok(h) => arena.alloc_slice_copy(&h),
+        Ok(h) => arena.alloc_slice_copy(&strings::utf8_decoded(&h)),
         Err(_) => {
             let _ = log.add_error_fmt(
                 None,

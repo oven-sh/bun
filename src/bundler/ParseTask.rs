@@ -886,12 +886,8 @@ pub mod parse_worker {
                 let _trace = perf::trace("Bundler.ParseYAML");
                 let temp_log = Log::init();
                 let result = (|| -> core::result::Result<JSAst<'static>, AnyError> {
-                    let root: Expr = bun_parsers::yaml::YAML::parse(
-                        source,
-                        &temp_log,
-                        bump,
-                        bun_parsers::yaml::CyclicAliases::Reject,
-                    )?;
+                    let root: Expr =
+                        bun_parsers::yaml::YAML::parse_import(source, &temp_log, bump)?;
                     Ok(JSAst::init(
                         js_parser::new_lazy_export_ast(
                             bump,
@@ -913,7 +909,7 @@ pub mod parse_worker {
                 let temp_log = Log::init();
                 let result = (|| -> core::result::Result<JSAst<'static>, AnyError> {
                     let root: Expr =
-                        bun_parsers::json5::JSON5Parser::parse(source, &temp_log, bump)?;
+                        bun_parsers::json5::JSON5Parser::parse_import(source, &temp_log, bump)?;
                     Ok(JSAst::init(
                         js_parser::new_lazy_export_ast(
                             bump,
@@ -976,7 +972,7 @@ pub mod parse_worker {
                 } else {
                     Expr::init(
                         E::String {
-                            data: source.contents().into(),
+                            data: crate::transpiler::text_of_import(bump, source.contents()).into(),
                             ..Default::default()
                         },
                         Loc { start: 0 },
@@ -1015,7 +1011,7 @@ pub mod parse_worker {
                         return Err(crate::Error::ParserError);
                     }
                 };
-                let html: &[u8] = bump.alloc_slice_copy(&html);
+                let html: &[u8] = bump.alloc_slice_copy(&strings::utf8_decoded(&html));
                 let root = Expr::init(
                     E::String {
                         data: html.into(),

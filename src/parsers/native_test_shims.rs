@@ -75,6 +75,28 @@ unsafe extern "C" fn highway_last_index_of_char(
 }
 
 #[unsafe(no_mangle)]
+unsafe extern "C" fn highway_last_index_of_slash(path: *const u8, len: usize) -> usize {
+    unsafe { highway_last_index_of_char(path, len, b'/') }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn highway_index_of_needs_escape_for_javascript_string(
+    text: *const u8,
+    text_len: usize,
+    quote_char: u8,
+) -> usize {
+    let t = unsafe { core::slice::from_raw_parts(text, text_len) };
+    t.iter()
+        .position(|&c| {
+            c == quote_char
+                || c == b'\\'
+                || !(0x20..=0x7E).contains(&c)
+                || (quote_char == b'`' && c == b'$')
+        })
+        .unwrap_or(text_len)
+}
+
+#[unsafe(no_mangle)]
 unsafe extern "C" fn highway_index_of_not_char(
     haystack: *const u8,
     haystack_len: usize,

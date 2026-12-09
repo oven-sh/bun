@@ -579,7 +579,8 @@ error: Hello World`,
     },
   });
 
-  // The bundle does not hold these modules. The output keeps each call as written, but CommonJS has `require()`.
+  // The bundle does not hold these modules. The output keeps each call as written, but CommonJS has no `import.meta`:
+  // there each call is a call of `require()`.
   for (const format of ["esm", "iife", "cjs"] as const) {
     itBundled(`bun/ImportMetaRequireOfModuleOutsideTheBundle${format[0].toUpperCase()}${format.slice(1)}`, {
       target: "bun",
@@ -621,26 +622,21 @@ error: Hello World`,
         "/out/optional-present.cjs": `exports.name = "present";`,
       },
       onAfterBundle(api) {
-        if (format === "cjs") return;
         const js = api.readFile("/out/entry.js");
+        const callee = format === "cjs" ? "require" : "import.meta.require";
         for (const written of [
-          `import.meta.require("external-pkg")`,
+          `${callee}("external-pkg")`,
           // The resolver writes the name of a built-in module without the prefix.
-          `import.meta.require("path")`,
-          `import.meta.require("./optional-present.cjs")`,
-          `import.meta.require("./optional-absent.cjs")`,
+          `${callee}("path")`,
+          `${callee}("./optional-present.cjs")`,
+          `${callee}("./optional-absent.cjs")`,
         ]) {
           expect(js).toContain(written);
         }
         expect(js).not.toContain("__require");
+        if (format === "cjs") expect(js).not.toContain("import.meta");
       },
-      run: {
-        file: "/out/entry.js",
-        // In CommonJS, a guarded call of a missing path is what a guarded require() of it is.
-        ...(format === "cjs"
-          ? { partialStdout: "external string " }
-          : { stdout: "external string present MODULE_NOT_FOUND undefined" }),
-      },
+      run: { file: "/out/entry.js", stdout: "external string present MODULE_NOT_FOUND undefined" },
     });
   }
 

@@ -2803,10 +2803,11 @@ pub(crate) mod __gated_printer {
             if record.kind != ImportKind::Dynamic {
                 self.print_space_before_identifier();
 
-                let is_written_import_meta_require = module_type.keeps_import_meta_require()
-                    && record
-                        .flags
-                        .contains(ImportRecordFlags::WRITTEN_AS_IMPORT_META_REQUIRE);
+                let is_from_import_meta_require = record
+                    .flags
+                    .contains(ImportRecordFlags::WRITTEN_AS_IMPORT_META_REQUIRE);
+                let is_written_import_meta_require =
+                    is_from_import_meta_require && module_type.keeps_import_meta_require();
 
                 if self.options.inline_require_and_import_errors {
                     if record.path.is_disabled
@@ -2815,23 +2816,18 @@ pub(crate) mod __gated_printer {
                                 | ImportRecordFlags::WAS_UNRESOLVED,
                         )
                     {
-                        if is_written_import_meta_require {
-                            if let Some(mi) = self.module_info() {
-                                mi.flags.contains_import_meta = true;
-                            }
-                            self.print(b"import.meta.require(");
-                            self.print_import_record_path(record);
-                            self.print(b")");
-                        } else {
+                        // A guarded `import.meta.require()` of a module that the build did not find stays a call
+                        // below. The guard gets the error of the run-time, or the module if it is there by then.
+                        if !is_from_import_meta_require
+                            || module_type == bundle_opts::Format::InternalBakeDev
+                        {
                             self.print_require_error(record.path.text);
+                            if wrap {
+                                self.print(b")");
+                            }
+                            return;
                         }
-                        if wrap {
-                            self.print(b")");
-                        }
-                        return;
-                    }
-
-                    if record.path.is_disabled {
+                    } else if record.path.is_disabled {
                         self.print_disabled_import();
                         if wrap {
                             self.print(b")");

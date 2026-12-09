@@ -259,6 +259,59 @@ describe.skipIf(!isElevatedWindows)("bun install on a non-NTFS Windows volume", 
           expect(stderr).toContain(copied);
           expect((await run(project, ["-p", "require('a')"])).stdout).toBe("linked\n");
         }),
+        (async () => {
+          // Says which folder it ran in.
+          const postinstall = `${JSON.stringify(bunExe())} -e "require('fs').writeFileSync('made.txt', process.cwd())"`;
+          const manifest = (folder: string, trustedDependencies: string[]) => ({
+            name: "root",
+            dependencies: { a: `link:./${folder}` },
+            trustedDependencies,
+          });
+          const project = create("scripts", {
+            "package.json": manifest("one", []),
+            "one/package.json": { name: "a", version: "1.0.0", scripts: { postinstall } },
+            "two/package.json": { name: "a", version: "1.0.0", scripts: { postinstall } },
+          });
+          const made = () => basename(readFileSync(join(project, "node_modules", "a", "made.txt"), "utf8"));
+
+          await run(project, ["install"]);
+          expect(existsSync(join(project, "one", "made.txt"))).toBe(false);
+
+          // It runs the scripts in the original and updates the copy. The next install keeps that.
+          await run(project, ["pm", "trust", "a"]);
+          expect(made()).toBe("one");
+          await run(project, ["install"]);
+          expect(made()).toBe("one");
+
+          // The same name for another folder is another package, whose scripts have not run.
+          writeFileSync(join(project, "package.json"), JSON.stringify(manifest("two", ["a"])));
+          await run(project, ["install"]);
+          expect(made()).toBe("two");
+        })(),
+        (async () => {
+          const project = create("root-dependency", {
+            "package.json": {
+              name: "root",
+              version: "1.0.0",
+              workspaces: ["packages/*"],
+              dependencies: { dep: "file:./dep" },
+              scripts: { prepare: `${JSON.stringify(bunExe())} -e "require('fs').writeFileSync('made.txt', '')"` },
+            },
+            "dep/package.json": { name: "dep", version: "1.0.0" },
+            "packages/a/package.json": {
+              name: "a",
+              version: "1.0.0",
+              dependencies: { root: "workspace:*", dep: `file:${tgz("bar-0.0.2.tgz")}` },
+            },
+          });
+          await run(project, ["install"]);
+          // The copy of the project has what its script made.
+          expect(existsSync(join(project, "node_modules", "root", "made.txt"))).toBe(true);
+
+          // The folder to edit is the workspace's own, not the one in its copy.
+          const { stdout } = await run(project, ["patch", "bar"]);
+          expect(stdout.replaceAll("\\", "/")).toContain("  packages/a/node_modules/dep");
+        })(),
         ...["link:.", "file:."].map(async (version, index) => {
           const project = create(`self-${index}`, {
             "package.json": { name: "root", dependencies: { self: version } },

@@ -66,6 +66,9 @@ struct Blocked {
     /// Other projects share the directory, so nothing runs there until an install moves the
     /// package.
     in_global_store: bool,
+    /// For a `link:` package that was copied instead of linked: where it was copied from, and the
+    /// `node_modules` that the copy is in.
+    copy: Option<(Vec<u8>, Vec<u8>)>,
     action: Action,
 }
 
@@ -151,6 +154,7 @@ impl Blocked {
                 scripts_list,
                 in_global_store: !is_link
                     && bun_sys::readlink(&entry_dir, &mut link_buf[..]).is_ok(),
+                copy: None,
                 action: Action::Skip,
             });
         }
@@ -184,8 +188,17 @@ impl Blocked {
                     continue;
                 }
                 let alias = &lockfile.buffers.dependencies.as_slice()[dep_id as usize].name;
+                let node_modules_path = path.to_vec();
                 let folder = path.push_scoped(alias.slice(buf));
-                if let Some(scripts_list) = Self::scripts_at(pm, dep_id, package_id, &folder)? {
+                // Its scripts run in the original, as in an install.
+                let copied_from = bun_install::package_install::copy_source(&folder);
+                let scripts_folder: &[u8] = match &copied_from {
+                    Some(src) => src,
+                    None => &folder,
+                };
+                if let Some(scripts_list) =
+                    Self::scripts_at(pm, dep_id, package_id, scripts_folder)?
+                {
                     blocked.push(Blocked {
                         dep_id,
                         package_id,
@@ -193,6 +206,7 @@ impl Blocked {
                         depth: node_modules.depth,
                         scripts_list,
                         in_global_store: false,
+                        copy: copied_from.map(|src| (src, node_modules_path)),
                         action: Action::Skip,
                     });
                 }
@@ -559,6 +573,15 @@ impl TrustCommand {
 
             while pm.pending_lifecycle_script_tasks.load(Ordering::Relaxed) > 0 {
                 pm.sleep();
+            }
+        }
+
+        for info in &blocked {
+            if info.action == Action::Run
+                && let Some((src, node_modules)) = &info.copy
+            {
+                let (alias, _) = info.names(&pm.lockfile);
+                bun_install::package_installer::copy_link_package_again(src, node_modules, alias);
             }
         }
 

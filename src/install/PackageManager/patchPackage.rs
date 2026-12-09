@@ -1766,13 +1766,12 @@ fn pkg_info_for_name_and_version(
                 node_modules.tree_id,
                 node_modules.relative_path,
             );
-            break (
-                id,
-                copied.map_or_else(
-                    || node_modules.relative_path.as_bytes().to_vec(),
-                    |path| path.to_vec(),
-                ),
-            );
+            // The caller expects a relative path, which one outside the project does not have.
+            let top_level_dir = FileSystem::get().top_level_dir();
+            let relative = (copied.as_ref())
+                .and_then(|path| bun_paths::strip_prefix(path, top_level_dir))
+                .unwrap_or(node_modules.relative_path);
+            break (id, relative.to_vec());
         }
     };
 

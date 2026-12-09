@@ -393,12 +393,39 @@ pub(crate) fn is_copy(folder: &[u8]) -> bool {
         .is_ok_and(|marker| sys::exists_z(&marker))
 }
 
-/// Whether `folder` is a copy of `src`.
-pub(crate) fn is_copy_of(folder: &[u8], src: &[u8]) -> bool {
+/// The path that `folder` was copied from instead of linked.
+pub fn copy_source(folder: &[u8]) -> Option<Vec<u8>> {
+    if !copies_instead_of_linking() {
+        return None;
+    }
     let marker = path::Path::from_parts(&[folder, COPY_MARKER]);
     sys::File::openat(Fd::cwd(), &marker, sys::O::RDONLY, 0)
         .and_then(|marker| marker.read_to_end())
-        .is_ok_and(|copied_from| copied_from == src)
+        .ok()
+        .filter(|src| !src.is_empty())
+}
+
+/// Two packages that link to each other contain copies of each other. Without this, each install
+/// would nest them one level deeper.
+pub(crate) fn trim_nested_copies(folder: &[u8]) {
+    fn trim(dir: &path::Path) {
+        let Ok(opened) = Dir::open(dir) else {
+            return;
+        };
+        let mut iter = sys::iterate_dir(opened.fd());
+        while let Ok(Some(entry)) = iter.next() {
+            let name = entry.name.slice_u8();
+            let path = path::Path::from_parts(&[dir, name]);
+            if strings::starts_with_char(name, b'@') {
+                trim(&path);
+            } else if is_copy(&path)
+                && let Ok(copy) = Dir::open(&path)
+            {
+                let _ = copy.delete_tree(b"node_modules");
+            }
+        }
+    }
+    trim(&path::Path::from_parts(&[folder, b"node_modules"]));
 }
 
 /// If this fails, the next install takes the copy for a new package and runs its scripts again.
@@ -1909,6 +1936,8 @@ impl<'a> PackageInstall<'a> {
             }
         };
         if copies_instead_of_linking() {
+            // What could not be moved aside must not be mixed with the new files.
+            let _ = destination_dir.delete_tree(dest_path);
             return copy_instead_of_linking(
                 to_path,
                 destination_dir,

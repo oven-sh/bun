@@ -216,6 +216,8 @@ pub(crate) struct CopiedFolder {
     node_modules: Vec<u8>,
     alias: bun_core::ZBox,
     own_node_modules: OwnNodeModules,
+    /// Not a workspace, and not the project itself.
+    is_link_package: bool,
 }
 
 impl NodeModulesFolder {
@@ -508,6 +510,17 @@ fn workspace_folder(lockfile: &Lockfile, package_id: PackageID) -> Path {
     ])
 }
 
+/// Copies `src` to `node_modules/<alias>` again, after its scripts ran.
+pub fn copy_link_package_again(src: &[u8], node_modules: &[u8], alias: &[u8]) {
+    copy_folders_again(&[CopiedFolder {
+        folder: Path::from(src),
+        node_modules: node_modules.to_vec(),
+        alias: bun_core::ZBox::from_bytes(alias),
+        own_node_modules: OwnNodeModules::Copy,
+        is_link_package: true,
+    }]);
+}
+
 /// Copies each folder of `copied_folders` once more, with the packages that were installed into it
 /// and what scripts made. Returns how many failed.
 pub(crate) fn copy_folders_again(copied_folders: &[CopiedFolder]) -> u32 {
@@ -522,7 +535,15 @@ pub(crate) fn copy_folders_again(copied_folders: &[CopiedFolder]) -> u32 {
                 &copied.alias,
                 copied.own_node_modules,
             ) {
-                package_install::InstallResult::Success => continue,
+                package_install::InstallResult::Success => {
+                    if copied.is_link_package {
+                        package_install::trim_nested_copies(&Path::from_parts(&[
+                            &copied.node_modules,
+                            copied.alias.as_bytes(),
+                        ]));
+                    }
+                    continue;
+                }
                 package_install::InstallResult::Failure(failure) => failure.err,
             },
             Err(err) => err.into(),
@@ -2141,7 +2162,6 @@ impl<'a> PackageInstaller<'a> {
                     let copies = package_install::copies_instead_of_linking();
                     self.refreshes_copy = false;
                     self.copied_from = None;
-                    let mut own_node_modules = OwnNodeModules::Copy;
                     if copies {
                         let dest = self.package_path(installer.destination_dir_subpath);
                         let src = Path::resolve(&[
@@ -2149,19 +2169,10 @@ impl<'a> PackageInstaller<'a> {
                             installer.cache_dir_subpath,
                         ]);
                         self.refreshes_copy = !self.skip_verify_installed_version_number
-                            && dest.is_ok_and(|dest| package_install::is_copy_of(&dest, &src));
-                        // A `link:` package that links to this project has a copy of it. With that
-                        // in it, the copy would grow with every install.
-                        let project = self.names[0].slice(string_buf!());
-                        if !project.is_empty()
-                            && package_install::is_copy(&Path::from_parts(&[
-                                &src,
-                                b"node_modules",
-                                project,
-                            ]))
-                        {
-                            own_node_modules = OwnNodeModules::Skip;
-                        }
+                            && dest.is_ok_and(|dest| {
+                                package_install::copy_source(&dest)
+                                    .is_some_and(|old_src| strings::eql_long(&old_src, &src))
+                            });
                         self.copied_from = Some(src);
                     }
                     let result = installer.install_from_link(
@@ -2170,7 +2181,7 @@ impl<'a> PackageInstaller<'a> {
                         // The ones of a workspace are installed later.
                         match resolution.tag {
                             resolution::Tag::Workspace => OwnNodeModules::Skip,
-                            _ => own_node_modules,
+                            _ => OwnNodeModules::Copy,
                         },
                         &self.manager().total_tasks,
                     );
@@ -2186,7 +2197,8 @@ impl<'a> PackageInstaller<'a> {
                             folder: Path::from(src),
                             node_modules: self.node_modules.path.clone(),
                             alias: bun_core::ZBox::from_bytes(alias.slice(string_buf!())),
-                            own_node_modules,
+                            own_node_modules: OwnNodeModules::Copy,
+                            is_link_package: resolution.tag == resolution::Tag::Symlink,
                         };
                         self.summary.copied_folders.push(copied);
                     }
@@ -2364,6 +2376,7 @@ impl<'a> PackageInstaller<'a> {
                     node_modules: self.node_modules.path.clone(),
                     alias: bun_core::ZBox::from_bytes(alias.slice(string_buf!())),
                     own_node_modules: OwnNodeModules::Skip,
+                    is_link_package: false,
                 };
                 self.summary.copied_folders.push(copied);
             }
@@ -2505,13 +2518,13 @@ impl<'a> PackageInstaller<'a> {
                     let dep =
                         &self.lockfile().buffers.dependencies.as_slice()[dependency_id as usize];
                     let pkg_name_hash = self.pkg_name_hashes[package_id as usize];
-                    let (_, trusted_name_hash) = resolution.trusted_name(
+                    let (trusted_name, trusted_name_hash) = resolution.trusted_name(
                         (alias, dep.name_hash as TruncatedPackageNameHash),
                         (pkg_name, pkg_name_hash as TruncatedPackageNameHash),
                     );
                     (self.manager().summary.added_trusted_dependencies)
                         .get(&trusted_name_hash)
-                        .is_some()
+                        .is_some_and(|added| **added == *trusted_name.slice(string_buf!()))
                 };
                 if resolution.tag != resolution::Tag::Root
                     && (resolution.tag == resolution::Tag::Workspace || is_trusted)

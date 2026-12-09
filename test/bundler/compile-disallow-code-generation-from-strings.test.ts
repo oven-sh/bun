@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunExe, isWindows, tempDir, testsAtOnce } from "harness";
+import { bunExe, isMacOS, isWindows, tempDir, testsAtOnce } from "harness";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/commands";
 import { run } from "../aot/harness/run";
@@ -49,7 +49,7 @@ if (!unsupported && !isWindows && canTrim) kinds.push(["--compile --aot --trim",
 
 describe.concurrent("bun build --compile --disallow-code-generation-from-strings", () => {
   // macOS scans new executables one at a time, so the files beside this one wait behind all that it has started.
-  testsAtOnce(2);
+  if (isMacOS) testsAtOnce(1);
 
   describe.each(kinds)("%s", (_, more) => {
     test.each([

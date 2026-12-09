@@ -541,8 +541,6 @@ declare interface AddEventListenerOptions {
    * internal `kResistStopPropagation`.
    */
   $kResistStopPropagation?: boolean;
-  /** The listener lives only as long as this object does. Mirrors Node.js's internal `kWeakHandler`. */
-  $kWeakHandler?: object;
 }
 
 // Provided by the C++ Web Streams implementation.

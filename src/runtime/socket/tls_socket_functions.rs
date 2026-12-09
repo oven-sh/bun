@@ -19,8 +19,8 @@ use crate::api::bun_x509 as X509;
 // ──────────────────────────────────────────────────────────────────────────
 #[allow(non_upper_case_globals)]
 pub(super) mod ffi {
-    use super::boringssl::{OwnedX509Store, SSL, SSL_CIPHER, SSL_CTX, SSL_SESSION, X509};
-    use core::ffi::{c_char, c_int, c_void};
+    use super::boringssl::{SSL, SSL_CIPHER, SSL_CTX, SSL_SESSION, X509};
+    use core::ffi::{c_int, c_void};
 
     pub(crate) use bun_uws_sys::ssl::*;
 
@@ -73,7 +73,6 @@ pub(super) mod ffi {
 
     unsafe extern "C" {
         // ── SSL session/handshake info ───────────────────────────────────
-        pub(crate) safe fn SSL_get_version(ssl: &SSL) -> bun_core::CStrRef<'static>;
         pub(crate) safe fn SSL_version(ssl: &SSL) -> c_int;
         pub(crate) safe fn SSL_get_negotiated_group(ssl: &SSL) -> c_int;
         pub(crate) safe fn SSL_set_max_send_fragment(ssl: &SSL, max_send_fragment: usize) -> c_int;
@@ -94,18 +93,6 @@ pub(super) mod ffi {
             rsig: Option<&mut u8>,
             rhash: Option<&mut u8>,
         ) -> c_int;
-        // SAFETY (unsafe fn): `out`/`label`/`context` must be valid for the given lengths.
-        pub(crate) fn SSL_export_keying_material(
-            ssl: *mut SSL,
-            out: *mut u8,
-            out_len: usize,
-            label: *const c_char,
-            label_len: usize,
-            context: *const u8,
-            context_len: usize,
-            use_context: c_int,
-        ) -> c_int;
-        pub(crate) safe fn SSL_session_reused(ssl: &SSL) -> c_int;
         // Copies at most `min(max_out, 32)` bytes, so a 32-byte `out` leaves no precondition.
         pub(crate) safe fn SSL_get_client_random(
             ssl: &SSL,
@@ -114,7 +101,6 @@ pub(super) mod ffi {
         ) -> usize;
 
         // ── SSL_SESSION ───────────────────────────────────────────────────
-        pub(crate) safe fn SSL_get_session(ssl: &SSL) -> *mut SSL_SESSION;
         pub(crate) safe fn SSL_SESSION_get0_ticket(
             session: &SSL_SESSION,
             out_ticket: &mut *const u8,
@@ -134,11 +120,6 @@ pub(super) mod ffi {
         pub(crate) fn us_internal_ssl_loop_state_save(ssl: &SSL, out: &mut SavedLoopState);
         safe fn us_internal_ssl_loop_state_restore(saved: &SavedLoopState);
         pub(crate) safe fn SSL_is_server(ssl: &SSL) -> c_int;
-        // Swaps the cert/key/chain (and session-related state) this connection
-        // serves to those of `ctx`; takes its own reference to `ctx`.
-        pub(crate) fn SSL_set_SSL_CTX(ssl: *mut SSL, ctx: *mut SSL_CTX) -> *mut SSL_CTX;
-        // The process-wide default root store.
-        pub(crate) safe fn us_get_shared_default_ca_store() -> Option<OwnedX509Store>;
         pub(crate) safe fn us_ssl_ctx_has_user_ca(ctx: &SSL_CTX) -> c_int;
         // Returns X509_V_OK (0) when `issuer` could have issued `subject`.
         pub(crate) safe fn X509_check_issued(issuer: &X509, subject: &X509) -> c_int;
@@ -239,7 +220,7 @@ impl Members<'_> {
         let Some(ssl) = (unsafe { self.tls_socket().ssl_mut() }) else {
             return Ok(JSValue::NULL);
         };
-        let slice = ffi::SSL_get_version(ssl).to_cstr().to_bytes();
+        let slice = boringssl::SSL_get_version(ssl).to_cstr().to_bytes();
         if slice.is_empty() {
             return Ok(JSValue::NULL);
         }
@@ -538,27 +519,7 @@ impl Members<'_> {
             return Ok(result);
         };
 
-        let to_js = |name: bun_core::CStrRef<'_>| {
-            bun_string_jsc::create_utf8_for_js(global, name.to_cstr().to_bytes())
-        };
-        let name = to_js(boringssl::SSL_CIPHER_get_name(cipher))?;
-        result.put(global, b"name", name);
-        let standard_name = to_js(boringssl::SSL_CIPHER_standard_name(cipher))?;
-        result.put(global, b"standardName", standard_name);
-
-        // BoringSSL's SSL_CIPHER_get_version is a constant; these are OpenSSL's per-cipher minimum versions.
-        let version = match ffi::SSL_CIPHER_get_min_version(cipher) {
-            ffi::TLS1_3_VERSION => "TLSv1.3",
-            ffi::TLS1_2_VERSION => "TLSv1.2",
-            _ if ffi::SSL_CIPHER_get_kx_nid(cipher) == ffi::NID_kx_ecdhe => "TLSv1.0",
-            _ => "SSLv3",
-        };
-        result.put(
-            global,
-            b"version",
-            BunString::static_(version).to_js(global)?,
-        );
-
+        describe_cipher(global, result, cipher)?;
         Ok(result)
     }
 
@@ -614,7 +575,7 @@ impl Members<'_> {
         unsafe {
             let ctx = &sc.ctx;
             if ffi::SSL_is_server(&*ssl_ptr) == 0 {
-                ffi::SSL_set_SSL_CTX(ssl_ptr.cast(), ctx.as_ptr().cast());
+                boringssl::SSL_set_SSL_CTX(ssl_ptr.cast(), ctx.as_ptr().cast());
                 // A client keeps no session id context (see `us_internal_ssl_attach`).
                 boringssl::SSL_set_session_id_context(ssl_ptr, core::ptr::null(), 0);
             } else {
@@ -693,7 +654,7 @@ impl Members<'_> {
         boringssl::ERR_clear_error();
         // SAFETY: ssl_ptr is a live *mut SSL; buffer_ptr/label_slice/context are valid for the lengths passed (context is null with use_context=0).
         let result = unsafe {
-            ffi::SSL_export_keying_material(
+            boringssl::SSL_export_keying_material(
                 ssl_ptr,
                 buffer_ptr,
                 buffer_size,
@@ -725,7 +686,7 @@ impl Members<'_> {
         let result = JSValue::create_empty_object(global, 0);
 
         // A resumed TLS <= 1.2 handshake has no key exchange, but its session still names the original group.
-        if ffi::SSL_session_reused(ssl) != 0
+        if boringssl::SSL_session_reused(ssl) != 0
             && ffi::SSL_version(ssl) < c_int::from(ffi::TLS1_3_VERSION)
         {
             return Ok(result);
@@ -859,7 +820,7 @@ impl Members<'_> {
         let Some(ssl) = (unsafe { self.tls_socket().ssl_mut() }) else {
             return false;
         };
-        ffi::SSL_session_reused(ssl) == 1
+        boringssl::SSL_session_reused(ssl) == 1
     }
 
     /// Resumes the handshake that an asynchronous SNICallback suspended. `None` keeps the listener's context.
@@ -869,6 +830,35 @@ impl Members<'_> {
             .map(|context| context.ctx.clone());
         self.tls_socket().sni_resolve(ctx, is_error);
     }
+}
+
+/// Adds the members of what `getCipher()` returns.
+pub(crate) fn describe_cipher(
+    global: &JSGlobalObject,
+    result: JSValue,
+    cipher: &boringssl::SSL_CIPHER,
+) -> JsResult<()> {
+    let to_js = |name: bun_core::CStrRef<'_>| {
+        bun_string_jsc::create_utf8_for_js(global, name.to_cstr().to_bytes())
+    };
+    let name = to_js(boringssl::SSL_CIPHER_get_name(cipher))?;
+    result.put(global, b"name", name);
+    let standard_name = to_js(boringssl::SSL_CIPHER_standard_name(cipher))?;
+    result.put(global, b"standardName", standard_name);
+
+    // BoringSSL's SSL_CIPHER_get_version is a constant; these are OpenSSL's per-cipher minimum versions.
+    let version = match ffi::SSL_CIPHER_get_min_version(cipher) {
+        ffi::TLS1_3_VERSION => "TLSv1.3",
+        ffi::TLS1_2_VERSION => "TLSv1.2",
+        _ if ffi::SSL_CIPHER_get_kx_nid(cipher) == ffi::NID_kx_ecdhe => "TLSv1.0",
+        _ => "SSLv3",
+    };
+    result.put(
+        global,
+        b"version",
+        BunString::static_(version).to_js(global)?,
+    );
+    Ok(())
 }
 
 /// Skips the prefix of `wrapSessionState` in internal/tls.ts.
@@ -886,7 +876,7 @@ fn current_session(ssl: &boringssl::SSL) -> *mut boringssl::SSL_SESSION {
     if !latest.is_null() {
         return latest;
     }
-    ffi::SSL_get_session(ssl)
+    boringssl::SSL_get_session(ssl)
 }
 
 impl<const SSL: bool> TlsHandle for NewSocket<SSL> {

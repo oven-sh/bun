@@ -5245,62 +5245,52 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
   const hooks = (store: string | undefined, modules: string[]) =>
     modules.flatMap(name => [`onLoad ${name}: ${store}`, `onResolve ${name}: ${store}`]);
 
-  it("onResolve, onLoad and the module bodies of static imports see the store of their import()", async () => {
-    expect(
-      await run(
-        "entry.mjs",
-        `
-          import { report, storage } from "./storage.mjs";
-          import "./virt.mjs";
-          const load = name => import("virt:" + name);
-          await Promise.all([storage.run("A", () => load("a")), storage.run("B", () => load("x")), load("n")]);
-          report();
-        `,
-      ),
-    ).toEqual(
-      [
-        ...graph("A", ["a", "b", "c", "d"], ["c"]),
-        ...graph("B", ["x", "y"], ["y"]),
-        ...graph(undefined, ["n", "m"]),
-      ].sort(),
-    );
-  });
-
-  it("as do an import() from a timer, one from a promise reaction and one after exit()", async () => {
-    expect(
-      await run(
-        "entry.mjs",
-        `
-          import { report, storage } from "./storage.mjs";
-          import "./virt.mjs";
-          const load = name => import("virt:" + name);
-          await storage.run("timer", () => new Promise(resolve => setImmediate(() => resolve(load("a")))));
-          await storage.run("reaction", () => Promise.resolve().then(() => load("x")));
-          await storage.run("exited", () => storage.exit(() => load("n")));
-          report();
-        `,
-      ),
-    ).toEqual(
-      [
-        ...graph("timer", ["a", "b", "c", "d"], ["c"]),
-        ...graph("reaction", ["x", "y"], ["y"]),
-        ...graph(undefined, ["n", "m"]),
-      ].sort(),
-    );
-  });
-
-  it("as does what Module.runMain() loads", async () => {
+  const threeGraphs = [
+    ...graph("A", ["a", "b", "c", "d"], ["c"]),
+    ...graph("B", ["x", "y"], ["y"]),
+    ...graph(undefined, ["n", "m"]),
+  ];
+  it.each([
+    [
+      "import()",
+      `await Promise.all([storage.run("A", () => load("a")), storage.run("B", () => load("x")), load("n")]); report();`,
+      threeGraphs,
+    ],
+    [
+      "import() from a timer, from a promise reaction and after exit()",
+      `await storage.run("A", () => new Promise(resolve => setImmediate(() => resolve(load("a")))));
+       await storage.run("B", () => Promise.resolve().then(() => load("x")));
+       await storage.run("exited", () => storage.exit(() => load("n")));
+       report();`,
+      threeGraphs,
+    ],
+    [
+      "Module.runMain()",
+      `storage.run("A", () => runMain("virt:main"));`,
+      graph("A", ["main", "a", "b", "c", "d"], ["c"]),
+    ],
+    [
+      "import.defer()",
+      // The transpiler does not take import.defer(). The engine does. The promise is resolved with the namespace, which
+      // is asked for then(): that runs the modules.
+      `const importDefer = new Function("specifier", "return import.defer(specifier)");
+       await storage.run("A", () => importDefer("virt:deferred"));
+       report();`,
+      graph("A", ["deferred", "below-deferred"]),
+    ],
+  ])("onResolve, onLoad and the module bodies of static imports see the store of their %s", async (_, loads, seen) => {
     expect(
       await run(
         "entry.mjs",
         `
           import { runMain } from "node:module";
-          import { storage } from "./storage.mjs";
+          import { report, storage } from "./storage.mjs";
           import "./virt.mjs";
-          storage.run("runMain", () => runMain("virt:main"));
+          const load = name => import("virt:" + name);
+          ${loads}
         `,
       ),
-    ).toEqual(graph("runMain", ["main", "a", "b", "c", "d"], ["c"]).sort());
+    ).toEqual(seen.toSorted());
   });
 
   it("a CommonJS body, what it requires, an object's getter and a build.module() factory see it too", async () => {
@@ -5342,23 +5332,6 @@ describe.concurrent("AsyncLocalStorage in what an import() loads", () => {
         "then of thenable: T",
       ].sort(),
     );
-  });
-
-  it("as does what import.defer() loads", async () => {
-    expect(
-      await run(
-        "entry.mjs",
-        `
-          import { report, storage } from "./storage.mjs";
-          import "./virt.mjs";
-          // The transpiler does not take import.defer(). The engine does.
-          const importDefer = new Function("specifier", "return import.defer(specifier)");
-          // The promise is resolved with the namespace, which is asked for then(): that runs the modules.
-          await storage.run("call", () => importDefer("virt:deferred"));
-          report();
-        `,
-      ),
-    ).toEqual(graph("call", ["deferred", "below-deferred"]).sort());
   });
 
   it("a load that fails keeps the store up to the hook that fails it", async () => {

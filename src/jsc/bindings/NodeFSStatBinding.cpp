@@ -304,8 +304,7 @@ static const Identifier& nanosecondsIdentifier(JSC::VM& vm, DateFieldType dateFi
     RELEASE_ASSERT_NOT_REACHED();
 }
 
-template<DateFieldType field, bool isBigInt>
-static JSC::JSValue getInstantField(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName)
+static JSC::JSValue getInstantField(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName, DateFieldType field, bool isBigInt)
 {
     auto& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -320,7 +319,7 @@ static JSC::JSValue getInstantField(JSC::JSGlobalObject* globalObject, JSC::Enco
     }
 
     JSValue nanoseconds;
-    if constexpr (isBigInt) {
+    if (isBigInt) {
         nanoseconds = thisObject->get(globalObject, nanosecondsIdentifier(vm, field, true));
         RETURN_IF_EXCEPTION(scope, {});
     } else {
@@ -350,35 +349,35 @@ static JSC::JSValue getInstantField(JSC::JSGlobalObject* globalObject, JSC::Enco
 
 JSC_DEFINE_CUSTOM_GETTER(jsStatsPrototypeGetter_atimeInstant, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName))
 {
-    return JSValue::encode(getInstantField<DateFieldType::atime, false>(globalObject, thisValue, propertyName));
+    return JSValue::encode(getInstantField(globalObject, thisValue, propertyName, DateFieldType::atime, false));
 }
 JSC_DEFINE_CUSTOM_GETTER(jsStatsPrototypeGetter_mtimeInstant, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName))
 {
-    return JSValue::encode(getInstantField<DateFieldType::mtime, false>(globalObject, thisValue, propertyName));
+    return JSValue::encode(getInstantField(globalObject, thisValue, propertyName, DateFieldType::mtime, false));
 }
 JSC_DEFINE_CUSTOM_GETTER(jsStatsPrototypeGetter_ctimeInstant, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName))
 {
-    return JSValue::encode(getInstantField<DateFieldType::ctime, false>(globalObject, thisValue, propertyName));
+    return JSValue::encode(getInstantField(globalObject, thisValue, propertyName, DateFieldType::ctime, false));
 }
 JSC_DEFINE_CUSTOM_GETTER(jsStatsPrototypeGetter_birthtimeInstant, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName))
 {
-    return JSValue::encode(getInstantField<DateFieldType::birthtime, false>(globalObject, thisValue, propertyName));
+    return JSValue::encode(getInstantField(globalObject, thisValue, propertyName, DateFieldType::birthtime, false));
 }
 JSC_DEFINE_CUSTOM_GETTER(jsBigIntStatsPrototypeGetter_atimeInstant, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName))
 {
-    return JSValue::encode(getInstantField<DateFieldType::atime, true>(globalObject, thisValue, propertyName));
+    return JSValue::encode(getInstantField(globalObject, thisValue, propertyName, DateFieldType::atime, true));
 }
 JSC_DEFINE_CUSTOM_GETTER(jsBigIntStatsPrototypeGetter_mtimeInstant, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName))
 {
-    return JSValue::encode(getInstantField<DateFieldType::mtime, true>(globalObject, thisValue, propertyName));
+    return JSValue::encode(getInstantField(globalObject, thisValue, propertyName, DateFieldType::mtime, true));
 }
 JSC_DEFINE_CUSTOM_GETTER(jsBigIntStatsPrototypeGetter_ctimeInstant, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName))
 {
-    return JSValue::encode(getInstantField<DateFieldType::ctime, true>(globalObject, thisValue, propertyName));
+    return JSValue::encode(getInstantField(globalObject, thisValue, propertyName, DateFieldType::ctime, true));
 }
 JSC_DEFINE_CUSTOM_GETTER(jsBigIntStatsPrototypeGetter_birthtimeInstant, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName propertyName))
 {
-    return JSValue::encode(getInstantField<DateFieldType::birthtime, true>(globalObject, thisValue, propertyName));
+    return JSValue::encode(getInstantField(globalObject, thisValue, propertyName, DateFieldType::birthtime, true));
 }
 
 JSC_DEFINE_CUSTOM_SETTER(jsStatsPrototypeFunction_DatePutter, (JSGlobalObject * globalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue encodedValue, JSC::PropertyName propertyName))

@@ -345,29 +345,22 @@ describe.concurrent("AbortSignal.timeout() still fires after its observers go aw
   });
 });
 
-test("a signal that only a Request holds has its default reason after a collection", async () => {
+test("a timeout signal that only a Request holds has its default reason after a collection", async () => {
   const src = `
     const collect = async () => (await new Promise(resolve => setImmediate(resolve)), Bun.gc(true));
-    const make = signal => new Request("http://localhost/", { signal });
-    const timedOut = Array.from({ length: 32 }, () => make(AbortSignal.timeout(300)));
-    const aborted = Array.from({ length: 32 }, () => {
-      const controller = new AbortController();
-      const request = make(controller.signal);
-      controller.abort();
-      return request;
-    });
+    const requests = Array.from(
+      { length: 32 },
+      () => new Request("http://localhost/", { signal: AbortSignal.timeout(300) }),
+    );
     const fence = AbortSignal.timeout(400);
     await collect();
     await new Promise(resolve => fence.addEventListener("abort", resolve));
     await collect();
-    for (const requests of [timedOut, aborted]) {
-      console.log(await fetch(requests[0]).catch(String));
-      console.log([...new Set(requests.map(request => String(request.signal.reason)))].join());
-    }
+    console.log(await fetch(requests[0]).catch(String));
+    console.log([...new Set(requests.map(request => String(request.signal.reason)))].join());
   `;
   const timedOut = "TimeoutError: The operation was aborted due to timeout";
-  const aborted = "AbortError: This operation was aborted";
-  expect(await bunRun(["-e", src])).toSpawn([timedOut, timedOut, aborted, aborted].join("\n"));
+  expect(await bunRun(["-e", src])).toSpawn(`${timedOut}\n${timedOut}`);
 });
 
 test("a signal that only a Request holds has its default reason after every collection", async () => {

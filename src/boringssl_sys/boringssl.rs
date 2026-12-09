@@ -281,6 +281,7 @@ bun_opaque::owned_handle! {
     pub OwnedSslSession(SSL_SESSION) => SSL_SESSION_free;
     pub OwnedX509(X509) => X509_free;
     pub OwnedX509Store(X509_STORE) => X509_STORE_free;
+    pub OwnedX509StoreCtx(X509_STORE_CTX) => X509_STORE_CTX_free;
 }
 
 impl OwnedSsl {
@@ -335,39 +336,21 @@ impl OwnedX509 {
 }
 
 /// Finds the issuer of a certificate in a trust store.
-pub struct IssuerLookup<'a>(
-    core::ptr::NonNull<X509_STORE_CTX>,
-    core::marker::PhantomData<&'a X509_STORE>,
-);
+pub struct IssuerLookup<'a>(OwnedX509StoreCtx, core::marker::PhantomData<&'a X509_STORE>);
 
 impl<'a> IssuerLookup<'a> {
     pub fn new(store: &'a X509_STORE) -> Option<Self> {
-        let ctx = core::ptr::NonNull::new(X509_STORE_CTX_new())?;
-        let lookup = Self(ctx, core::marker::PhantomData);
+        let ctx = X509_STORE_CTX_new()?;
         // SAFETY: the context keeps a pointer to `store`, which outlives it.
-        let ready = unsafe {
-            X509_STORE_CTX_init(
-                ctx.as_ptr(),
-                store,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-            )
-        };
-        (ready == 1).then_some(lookup)
+        let ready = unsafe { X509_STORE_CTX_init(&ctx, Some(store), None, None) };
+        (ready == 1).then_some(Self(ctx, core::marker::PhantomData))
     }
 
     pub fn issuer_of(&self, cert: &X509) -> Option<OwnedX509> {
         let mut issuer = None;
         // SAFETY: `new` initialized the context.
-        unsafe { X509_STORE_CTX_get1_issuer(&mut issuer, self.0.as_ptr(), cert) };
+        unsafe { X509_STORE_CTX_get1_issuer(&mut issuer, &self.0, cert) };
         issuer
-    }
-}
-
-impl Drop for IssuerLookup<'_> {
-    fn drop(&mut self) {
-        // SAFETY: we own the context, freed once.
-        unsafe { X509_STORE_CTX_free(self.0.as_ptr()) }
     }
 }
 
@@ -1090,6 +1073,24 @@ unsafe extern "C" {
         arg: *mut c_void,
     );
 
+    pub safe fn SSL_get_version(ssl: &SSL) -> CStrRef<'static>;
+    // SAFETY (unsafe fn): `out`/`label`/`context` must be valid for the given lengths.
+    pub fn SSL_export_keying_material(
+        ssl: *mut SSL,
+        out: *mut u8,
+        out_len: usize,
+        label: *const c_char,
+        label_len: usize,
+        context: *const u8,
+        context_len: usize,
+        use_context: c_int,
+    ) -> c_int;
+    pub safe fn SSL_session_reused(ssl: &SSL) -> c_int;
+    pub safe fn SSL_get_session(ssl: &SSL) -> *mut SSL_SESSION;
+    // Swaps the cert/key/chain (and session-related state) this connection
+    // serves to those of `ctx`; takes its own reference to `ctx`.
+    pub fn SSL_set_SSL_CTX(ssl: *mut SSL, ctx: *mut SSL_CTX) -> *mut SSL_CTX;
+
     // ── SSL_CIPHER ───────────────────────────────────────────────────────
     pub safe fn SSL_get_current_cipher(ssl: &SSL) -> Option<&'static SSL_CIPHER>;
     pub safe fn SSL_CIPHER_get_name(cipher: &SSL_CIPHER) -> CStrRef<'_>;
@@ -1280,18 +1281,19 @@ unsafe extern "C" {
     pub safe fn X509_verify_cert_error_string(err: c_long) -> CStrRef<'static>;
 
     fn X509_STORE_free(store: *mut X509_STORE);
-    safe fn X509_STORE_CTX_new() -> *mut X509_STORE_CTX;
-    fn X509_STORE_CTX_init(
-        ctx: *mut X509_STORE_CTX,
-        store: &X509_STORE,
-        x509: *mut X509,
-        chain: *mut struct_stack_st_X509,
+    pub safe fn X509_STORE_CTX_new() -> Option<OwnedX509StoreCtx>;
+    /// The context keeps pointers to all that it is given.
+    pub fn X509_STORE_CTX_init(
+        ctx: &X509_STORE_CTX,
+        store: Option<&X509_STORE>,
+        x509: Option<&X509>,
+        chain: Option<&struct_stack_st_X509>,
     ) -> c_int;
     fn X509_STORE_CTX_free(ctx: *mut X509_STORE_CTX);
     /// Leaves `issuer` as it is when there is none.
     fn X509_STORE_CTX_get1_issuer(
         issuer: &mut Option<OwnedX509>,
-        ctx: *mut X509_STORE_CTX,
+        ctx: &X509_STORE_CTX,
         x: &X509,
     ) -> c_int;
 

@@ -113,7 +113,7 @@ use crate::api::SSLContextCache::SSLContextCache;
 use crate::api::bun::h2_frame_parser::H2FrameParser;
 use crate::api::bun_secure_context::SecureContext;
 use crate::socket::udp_socket::get_us_error;
-pub(crate) use tls_socket_functions::TlsHandle;
+pub(crate) use tls_socket_functions::{TlsHandle, describe_cipher};
 
 bun_output::declare_scope!(Socket, visible);
 macro_rules! log {

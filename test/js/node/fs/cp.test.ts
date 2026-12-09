@@ -849,29 +849,16 @@ test.skipIf(!isLinux)("fs.cp and fs.copyFile create the destination with the sou
 });
 
 test("copies a file within a mounted virtual file system", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "--no-warnings",
-      "--experimental-vfs",
-      "-e",
-      `const fs = require("fs");
-      const { join } = require("path");
-      const vfs = require("node:vfs").create();
-      vfs.writeFileSync("/source", "text");
-      const mount = vfs.mount();
-      for (const [name, cp] of Object.entries({ sync: fs.cpSync, promise: fs.promises.cp, callback: require("util").promisify(fs.cp) })) {
-        await cp(join(mount, "source"), join(mount, name));
-        console.log(name, fs.readFileSync(join(mount, name), "utf8"));
-      }`,
-    ],
-    env: bunEnv,
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({
-    stdout: "sync text\npromise text\ncallback text\n",
-    stderr: "",
-    exitCode: 0,
-  });
+  const script = `const fs = require("fs");
+    const { join } = require("path");
+    const vfs = require("node:vfs").create();
+    vfs.writeFileSync("/source", "text");
+    const mount = vfs.mount();
+    for (const [name, cp] of Object.entries({ sync: fs.cpSync, promise: fs.promises.cp, callback: require("util").promisify(fs.cp) })) {
+      await cp(join(mount, "source"), join(mount, name));
+      console.log(name, fs.readFileSync(join(mount, name), "utf8"));
+    }`;
+  expect(await bunRun(["--no-warnings", "--experimental-vfs", "-e", script])).toSpawn(
+    "sync text\npromise text\ncallback text",
+  );
 });

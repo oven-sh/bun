@@ -1,6 +1,6 @@
 import assert, { AssertionError } from "assert";
 import { beforeEach, describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, tempDir } from "harness";
 
 describe("assert(expr)", () => {
   // https://github.com/oven-sh/bun/issues/941
@@ -138,27 +138,20 @@ it("the message of assert(expr) shows the code that ran", async () => {
 });
 
 it("the message of assert(expr) does not show the call of a function that returns what it returns", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `"use strict";
-      const messages = new Set();
-      function returns(value) { return assert(value > 5); }
-      function calls(value) { assert(value > 5); }
-      function run(value) {
-        try { returns(value); } catch (error) { messages.add(error.message); }
-        try { calls(value); } catch (error) { messages.add(error.message); }
-      }
-      run(1);
-      for (let i = 0; i < 20_000; i++) run(6);
-      run(1);
-      console.log(JSON.stringify([...messages]));`,
-    ],
-    env: bunEnv,
-    stderr: "inherit",
-  });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  const source = `
+    "use strict";
+    const messages = new Set();
+    function returns(value) { return assert(value > 5); }
+    function calls(value) { assert(value > 5); }
+    function run(value) {
+      try { returns(value); } catch (error) { messages.add(error.message); }
+      try { calls(value); } catch (error) { messages.add(error.message); }
+    }
+    run(1);
+    for (let i = 0; i < 20_000; i++) run(6);
+    run(1);
+    console.log(JSON.stringify([...messages]));`;
+  const { stdout, exitCode } = await bunRun(["-e", source]);
   expect(JSON.parse(stdout)).toEqual([
     "false == true",
     "The expression evaluated to a falsy value:\n\n  assert(value > 5)\n",

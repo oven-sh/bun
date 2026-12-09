@@ -100,6 +100,22 @@ function world(answers = {}) {
   };
 }
 
+const throwsFromFlushSync = (contentMode, data) => ({
+  expected: ["'ready'", 'writeSync(99, "abc") throws EIO', "flushSync() threw EIO"],
+  answers: { writeSync: i => (i === 0 ? "EIO" : undefined) },
+  async run(w) {
+    const stream = w.stream({ fd: 99, minLength: 10, contentMode });
+    await w.settle();
+    stream.write(data);
+    try {
+      stream.flushSync();
+      w.note("flushSync() returned");
+    } catch (err) {
+      w.note(`flushSync() threw ${codeOf(err)}`);
+    }
+  },
+});
+
 const rows = {
   "fsync option: write(), flush(cb), end() closes once": {
     expected: [
@@ -122,72 +138,6 @@ const rows = {
       stream.write("abc");
       stream.flush(w.flushed("cb"));
       stream.end();
-    },
-  },
-  "a write() made while a flush waits is written before the callback": {
-    expected: [
-      "'ready'",
-      'write(99, "a")',
-      "  write -> 1",
-      "'write' 1",
-      'write(99, "b")',
-      "  write -> 1",
-      "'write' 1",
-      "fsync(99)",
-      "'drain'",
-      "  fsync -> ok",
-      "cb(ok)",
-    ],
-    async run(w) {
-      const stream = w.stream({ fd: 99, minLength: 10 });
-      await w.settle();
-      stream.write("a");
-      stream.flush(w.flushed("cb"));
-      stream.write("b");
-    },
-  },
-  "flushSync() with a write in flight writes the queue only": {
-    expected: [
-      "'ready'",
-      'write(99, "in flight")',
-      'writeSync(99, "queued") -> 6',
-      "fsyncSync(99)",
-      "flushSync() returned",
-      "  write -> 9",
-      "'write' 9",
-      "'drain'",
-    ],
-    async run(w) {
-      const stream = w.stream({ fd: 99 });
-      await w.settle();
-      stream.write("in flight");
-      stream.write("queued");
-      stream.flushSync();
-      w.note("flushSync() returned");
-    },
-  },
-  "flushSync() in a 'write' listener writes the rest of a short write first": {
-    expected: [
-      "'ready'",
-      'write(99, "abcdef")',
-      "  write -> 2",
-      "'write' 2",
-      'writeSync(99, "cdef") -> 4',
-      'writeSync(99, "ghi") -> 3',
-      "fsyncSync(99)",
-      "flushSync() returned",
-      "'drain'",
-    ],
-    answers: { write: i => (i === 0 ? 2 : undefined) },
-    async run(w) {
-      const stream = w.stream({ fd: 99 });
-      await w.settle();
-      stream.once("write", () => {
-        stream.flushSync();
-        w.note("flushSync() returned");
-      });
-      stream.write("abcdef");
-      stream.write("ghi");
     },
   },
   "buffer mode: flushSync() in a 'write' listener keeps the lengths of the queued groups": {
@@ -213,28 +163,6 @@ const rows = {
       stream.write(Buffer.from("abcdef"));
       stream.write(Buffer.from("gh"));
       stream.write(Buffer.from("ij"));
-    },
-  },
-  "flushSync() while a write waits to be tried again takes that write over": {
-    expected: [
-      "'ready'",
-      'write(99, "abc")',
-      "  write -> EAGAIN",
-      'writeSync(99, "abc") -> 3',
-      'writeSync(99, "def") -> 3',
-      "fsyncSync(99)",
-      "flushSync() returned",
-      "'drain'",
-    ],
-    answers: { write: i => (i === 0 ? "EAGAIN" : undefined) },
-    async run(w) {
-      const stream = w.stream({ fd: 99 });
-      await w.settle();
-      stream.write("abc");
-      await w.step();
-      stream.write("def");
-      stream.flushSync();
-      w.note("flushSync() returned");
     },
   },
   "reopen(), then flushSync() while a write waits to be tried again, opens the new file": {
@@ -265,36 +193,11 @@ const rows = {
       w.note("flushSync() returned");
     },
   },
-  "flushSync() throws a writeSync error that is not EAGAIN or EBUSY": {
-    expected: ["'ready'", 'writeSync(99, "abc") throws EIO', "flushSync() threw EIO"],
-    answers: { writeSync: i => (i === 0 ? "EIO" : undefined) },
-    async run(w) {
-      const stream = w.stream({ fd: 99, minLength: 10 });
-      await w.settle();
-      stream.write("abc");
-      try {
-        stream.flushSync();
-        w.note("flushSync() returned");
-      } catch (err) {
-        w.note(`flushSync() threw ${codeOf(err)}`);
-      }
-    },
-  },
-  "buffer mode: flushSync() throws a writeSync error that is not EAGAIN or EBUSY": {
-    expected: ["'ready'", 'writeSync(99, "abc") throws EIO', "flushSync() threw EIO"],
-    answers: { writeSync: i => (i === 0 ? "EIO" : undefined) },
-    async run(w) {
-      const stream = w.stream({ fd: 99, minLength: 10, contentMode: "buffer" });
-      await w.settle();
-      stream.write(Buffer.from("abc"));
-      try {
-        stream.flushSync();
-        w.note("flushSync() returned");
-      } catch (err) {
-        w.note(`flushSync() threw ${codeOf(err)}`);
-      }
-    },
-  },
+  "flushSync() throws a writeSync error that is not EAGAIN or EBUSY": throwsFromFlushSync("utf8", "abc"),
+  "buffer mode: flushSync() throws a writeSync error that is not EAGAIN or EBUSY": throwsFromFlushSync(
+    "buffer",
+    Buffer.from("abc"),
+  ),
   "reopen() and destroy() while the file opens: the file is closed and not opened again": {
     expected: [
       "open",

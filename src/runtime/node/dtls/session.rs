@@ -15,7 +15,7 @@ use bun_event_loop::EventLoopTimer::{OwnedTimer, State as TimerState, Tag as Tim
 use bun_jsc::bindgen::{self, BufferSource, JsHeap, JsLocal, JsScope};
 use bun_jsc::{
     ArrayBuffer, ContextId, ErrorCode, JSGlobalObject, JSValue, JsCell, JsError, JsRef, JsResult,
-    StringJsc, bun_string_jsc,
+    bun_string_jsc,
 };
 use bun_ptr::{BackRef, RefPtr};
 
@@ -24,6 +24,7 @@ use super::cookie::ClientHello;
 use super::endpoint::{Endpoint, address_to_js};
 use super::{Event, add, ffi, now_ns, uv_message};
 use crate::generated_bindgen::dtls::js_DTLSSessionHandle as js;
+use crate::socket::socket_body::describe_cipher;
 
 /// RFC 6347, section 4.2.4.1.
 const INITIAL_RETRANSMIT_MS: u32 = 1000;
@@ -177,7 +178,7 @@ fn take_ssl_error() -> Failure {
 }
 
 fn verify_code(result: c_int) -> &'static [u8] {
-    ffi::Bun__X509__validationErrorCode(result)
+    crate::node::quic::tls::Bun__X509__validationErrorCode(result)
         .to_cstr()
         .to_bytes()
 }
@@ -484,7 +485,7 @@ impl Session {
                 return Err([prefix, verify_code(verdict)].concat().into());
             }
         }
-        let protocol = ffi::SSL_get_version(ssl).to_cstr().to_bytes();
+        let protocol = ssl::SSL_get_version(ssl).to_cstr().to_bytes();
         for line in &keylog_lines {
             self.emit_made(Event::Keylog, |global| {
                 bun_string_jsc::create_utf8_for_js(global, line.as_bytes())
@@ -741,7 +742,7 @@ impl Session {
         let exported = self.open_ssl().filter(|_| !is_reserved).is_some_and(|ssl| {
             // SAFETY: each pointer has the length that is passed with it.
             unsafe {
-                ffi::SSL_export_keying_material(
+                ssl::SSL_export_keying_material(
                     ffi::raw(ssl),
                     out.as_mut_ptr(),
                     out.len(),
@@ -770,9 +771,9 @@ impl Session {
     /// Until the server has answered, BoringSSL describes the session that was offered to it.
     fn answered_ssl(&self) -> Option<&SSL> {
         self.ssl().filter(|ssl| {
-            ffi::SSL_session_reused(ssl) == 1
+            ssl::SSL_session_reused(ssl) == 1
                 || (self.offered.as_deref())
-                    .is_none_or(|offered| !ptr::eq(offered, ffi::SSL_get_session(ssl)))
+                    .is_none_or(|offered| !ptr::eq(offered, ssl::SSL_get_session(ssl)))
         })
     }
 
@@ -817,7 +818,7 @@ impl Session {
     }
 
     pub(crate) fn get_protocol(&self) -> Option<&'static [u8]> {
-        Some(ffi::SSL_get_version(self.ssl()?).to_cstr().to_bytes())
+        Some(ssl::SSL_get_version(self.ssl()?).to_cstr().to_bytes())
     }
 
     pub(crate) fn get_cipher(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
@@ -825,21 +826,8 @@ impl Session {
         let Some(cipher) = self.answered_ssl().and_then(ssl::SSL_get_current_cipher) else {
             return Ok(JSValue::UNDEFINED);
         };
-        let version = match ffi::SSL_CIPHER_get_min_version(cipher) {
-            ffi::TLS1_2_VERSION => "TLSv1.2",
-            _ if ffi::SSL_CIPHER_get_kx_nid(cipher) == ffi::NID_KX_ECDHE => "TLSv1.0",
-            _ => "SSLv3",
-        };
         let result = JSValue::create_empty_object(global, 3);
-        for (key, name) in [
-            ("name", ssl::SSL_CIPHER_get_name(cipher)),
-            ("standardName", ssl::SSL_CIPHER_standard_name(cipher)),
-        ] {
-            let name = bun_string_jsc::create_utf8_for_js(global, name.to_cstr().to_bytes())?;
-            result.put(global, key.as_bytes(), name);
-        }
-        let version = bun_core::String::static_(version).to_js(global)?;
-        result.put(global, b"version", version);
+        describe_cipher(global, result, cipher)?;
         Ok(result)
     }
 
@@ -881,7 +869,7 @@ impl Session {
 
     pub(crate) fn get_reused(&self) -> bool {
         self.ssl()
-            .is_some_and(|ssl| ffi::SSL_session_reused(ssl) == 1)
+            .is_some_and(|ssl| ssl::SSL_session_reused(ssl) == 1)
     }
 
     pub(crate) fn get_session<'a>(
@@ -890,7 +878,7 @@ impl Session {
     ) -> bindgen::Result<'a, Option<JsLocal<'a, BufferSource>>> {
         self.open_ssl()
             // SAFETY: null, or the session that `ssl` holds.
-            .and_then(|ssl| unsafe { ffi::SSL_get_session(ssl).as_ref() })
+            .and_then(|ssl| unsafe { ssl::SSL_get_session(ssl).as_ref() })
             .and_then(SSL_SESSION::to_der)
             .map(|der| heap.create_buffer(&der))
             .transpose()

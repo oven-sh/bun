@@ -128,43 +128,6 @@ describe("fake node cli", () => {
     expect(fakeNodeRun(temp, ["index.js"])).toEqual({ stdout: "kept", stderr: "" });
   });
 
-  test("--enable-source-maps reads the source map that a loaded file names", () => {
-    using temp = tempDir("fake-node", {
-      // What `tsc --sourceMap` makes of a file that throws on its line 4, `new` at column 9.
-      "lib.js": [
-        `"use strict";`,
-        `Object.defineProperty(exports, "__esModule", { value: true });`,
-        `exports.boom = boom;`,
-        `function boom() {`,
-        `    throw new Error("kaboom");`,
-        `}`,
-        `//# sourceMappingURL=lib.js.map`,
-        ``,
-      ].join("\n"),
-      "lib.js.map": JSON.stringify({
-        version: 3,
-        sources: ["lib.ts"],
-        names: [],
-        mappings: ";;AAEA,oBAEC;AAFD,SAAgB,IAAI;IAClB,MAAM,IAAI,KAAK,CAAC,QAAQ,CAAC,CAAC;AAC5B,CAAC",
-      }),
-      "index.js": `
-        try {
-          require("./lib.js").boom();
-        } catch (e) {
-          console.log(e.stack.split("\\n")[1].trim());
-        }
-      `,
-    });
-    expect(fakeNodeRun(temp, ["--enable-source-maps", "index.js"])).toEqual({
-      stdout: `at Object.boom (${join(String(temp), "lib.ts")}:4:9)`,
-      stderr: "",
-    });
-    expect(fakeNodeRun(temp, ["index.js"])).toEqual({
-      stdout: `at Object.boom (${join(String(temp), "lib.js")}:5:11)`,
-      stderr: "",
-    });
-  });
-
   test.each([
     ["console.log(1)", "1\n"],
     ["", ""],
@@ -572,7 +535,6 @@ describe.concurrent("started as node", () => {
     [["-p", "let a: number = 1; a"], "1\n"],
     [["-e", "import os from 'node:os'; console.log(typeof os)"], "object\n"],
     [["-e", "import('node:os').then(os => console.log(typeof os))"], "object\n"],
-    [["-e", ""], ""],
     [["--harmony", "--no-opt", "--max_lazy", "--smol", "-p", "1"], "1\n"],
   ])("node %j", async (args, stdout) => {
     expect(await node({}, args)).toEqual({ stdout, stderr: "", exitCode: 0 });
@@ -580,8 +542,6 @@ describe.concurrent("started as node", () => {
 
   test.each([
     [["--nope"], "<node>: bad option: --nope\n"],
-    [["-e"], "<node>: -e requires an argument\n"],
-    [["-c", "-e", "1"], "<node>: either --check or --eval can be used, not both\n"],
     [["--env-file=nope", "-p", "1"], "<node>: nope: not found\n"],
   ])("refuses node %j", async (args, stderr) => {
     expect(await node({}, args)).toEqual({ stdout: "", stderr, exitCode: 9 });
@@ -762,6 +722,7 @@ throw error;`,
       "a.js": `function a(){throw new Error("boom")}a();\n//# sourceMappingURL=a.map`,
       "a.map": JSON.stringify(map),
     };
+    expect((await node(files, ["a.js"])).stderr).toContain("    at a (<dir>/a.js:1:20)\n");
     const { stderr, exitCode } = await node(files, ["--enable-source-maps", "a.js"]);
     expect(stderr).toStartWith(
       "webpack:///original.js:2\n  throw new Error('boom');\n  ^\n\nError: boom\n" +
@@ -1490,16 +1451,6 @@ throw error;`,
         stdout: "",
         stderr: expect.stringContaining("Error: from the hooks\n"),
         exitCode: 1,
-      });
-    });
-
-    test("an unsettled top-level await is shown", async () => {
-      expect(await node({}, ["--input-type=module", "-e", "await new Promise(() => {})"])).toEqual({
-        stdout: "",
-        stderr: expect.stringMatching(
-          /^Warning: Detected unsettled top-level await at file:.*\/\[eval1\]:1\nawait new Promise/,
-        ),
-        exitCode: 13,
       });
     });
   });

@@ -1,2 +1,0 @@
-see("inner");
-export {};

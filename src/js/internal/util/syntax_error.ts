@@ -68,6 +68,15 @@ function rewordSyntaxError(error: Error) {
   }
 }
 
+const commonJSGlobalIsMissing = new RegExp("^(require|module|exports|__filename|__dirname) is not defined$");
+
+/** What the message becomes if `error` is a module's use of a global of CommonJS. */
+function messageInModuleScope(error: unknown) {
+  if (!(error instanceof ReferenceError && commonJSGlobalIsMissing.test(error.message))) return undefined;
+  const { message } = error;
+  return `${message} in ES module scope${message.startsWith("require ") ? ", you can use import instead" : ""}`;
+}
+
 function compiles(source: string, compile: (source: string) => unknown) {
   try {
     compile(source);
@@ -124,4 +133,4 @@ function compileAroundGlobalsOfBun<Script>(source: string, name: string, compile
   );
 }
 
-export default { compileAroundGlobalsOfBun, rewordSyntaxError };
+export default { compileAroundGlobalsOfBun, messageInModuleScope, rewordSyntaxError };

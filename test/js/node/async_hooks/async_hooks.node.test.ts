@@ -1,6 +1,6 @@
 import assert from "assert";
 import { AsyncLocalStorage, AsyncResource } from "async_hooks";
-import { bunEnv, bunExe, bunRun } from "harness";
+import { bunRun } from "harness";
 
 test("enterWith at main-module scope does not drop a subsequent process.nextTick", async () => {
   const source = `const { AsyncLocalStorage } = require("async_hooks"); new AsyncLocalStorage().enterWith(1); process.nextTick(() => console.log("tick"));`;
@@ -111,29 +111,20 @@ test.concurrent.each([
   ["during", "", `executionAsyncId();`],
   ["after", "", ""],
 ])("a vm timeout leaves the scope of an AsyncResource, ids asked for %s it", async (_, before, during) => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `const { AsyncResource, executionAsyncId } = require("async_hooks");
-       const [outer, inner] = [new AsyncResource("outer"), new AsyncResource("inner")];
-       const run = () => inner.runInAsyncScope(() => { ${during} for (;;); });
-       ${before}
-       outer.runInAsyncScope(() => {
-         try {
-           require("vm").runInNewContext("run()", { run }, { timeout: 5 });
-         } catch (error) {
-           console.log(error.code, executionAsyncId() === outer.asyncId());
-         }
-       });
-       console.log("done");`,
-    ],
-    env: bunEnv,
-    stderr: "inherit",
-  });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(stdout).toBe("ERR_SCRIPT_EXECUTION_TIMEOUT true\ndone\n");
-  expect(exitCode).toBe(0);
+  const source = `
+    const { AsyncResource, executionAsyncId } = require("async_hooks");
+    const [outer, inner] = [new AsyncResource("outer"), new AsyncResource("inner")];
+    const run = () => inner.runInAsyncScope(() => { ${during} for (;;); });
+    ${before}
+    outer.runInAsyncScope(() => {
+      try {
+        require("vm").runInNewContext("run()", { run }, { timeout: 5 });
+      } catch (error) {
+        console.log(error.code, executionAsyncId() === outer.asyncId());
+      }
+    });
+    console.log("done");`;
+  expect(await bunRun(["-e", source])).toSpawn("ERR_SCRIPT_EXECUTION_TIMEOUT true\ndone");
 });
 
 test("createHook() leaves the order of a socket's events as it is", async () => {

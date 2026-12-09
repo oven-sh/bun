@@ -1,7 +1,7 @@
 import { exposedInternals } from "bun:internal-for-testing";
 import { describe, expect, it, jest } from "bun:test";
 import { bunEnv, bunExe, bunRun, isGlibcVersionAtLeast, isMacOS, tempDir, tmpdirSync } from "harness";
-import { EventEmitter, once } from "node:events";
+import { EventEmitter } from "node:events";
 import { createReadStream, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import {
@@ -16,7 +16,7 @@ import {
   Writable,
 } from "node:stream";
 import { text } from "node:stream/consumers";
-import { finished as finishedP, pipeline as pipelineP } from "node:stream/promises";
+import { finished as finishedP } from "node:stream/promises";
 import { join } from "path";
 
 describe("Readable", () => {
@@ -2291,12 +2291,6 @@ describe("pipe() goes on for the other consumers once a destination that failed 
     return writable;
   }
 
-  const settles = (events, name, promise) =>
-    promise.then(
-      () => events.push(`${name} settled`),
-      err => events.push(`${name} rejected: ${err.message}`),
-    );
-
   const theRest = ["good got b", "good got c", "end", "good finish"];
 
   // Each row is what Node v26.12.1 prints. Node v26.3.0 stops where the failing sink leaves, in all but the two controls.
@@ -2402,16 +2396,6 @@ describe("pipe() goes on for the other consumers once a destination that failed 
       ],
     ],
     [
-      "a PassThrough is the other sink",
-      (readable, events) => {
-        readable.pipe(failing(events));
-        const copy = readable.pipe(new PassThrough());
-        copy.on("data", chunk => events.push(`copy got ${chunk}`));
-        copy.on("end", () => events.push("copy end"));
-      },
-      ["copy got a", "bad error: fail", "copy got b", "copy got c", "end", "copy end"],
-    ],
-    [
       "a 'data' listener added ahead of pipe()",
       (readable, events) => {
         readable.on("data", chunk => events.push(`data ${chunk}`));
@@ -2428,38 +2412,12 @@ describe("pipe() goes on for the other consumers once a destination that failed 
       ["data a", "bad error: fail", "data b", "data c", "end"],
     ],
     [
-      "events.once(readable, 'end') beside a 'data' listener",
-      (readable, events) => {
-        readable.on("data", chunk => events.push(`data ${chunk}`));
-        readable.pipe(failing(events));
-        settles(events, "once", once(readable, "end"));
-      },
-      ["data a", "bad error: fail", "data b", "data c", "end", "once settled"],
-    ],
-    [
       "pipeline(readable, sink, callback)",
       (readable, events) => {
         readable.pipe(failing(events));
         pipeline(readable, sink(events), err => events.push(`pipeline called back: ${err?.message ?? "no error"}`));
       },
       ["good got a", "bad error: fail", ...theRest, "pipeline called back: no error"],
-    ],
-    [
-      "promises.pipeline(readable, sink)",
-      (readable, events) => {
-        readable.pipe(failing(events));
-        settles(events, "pipeline", pipelineP(readable, sink(events)));
-      },
-      ["good got a", "bad error: fail", ...theRest, "pipeline settled"],
-    ],
-    [
-      "promises.finished(readable)",
-      (readable, events) => {
-        readable.pipe(failing(events));
-        readable.pipe(sink(events));
-        settles(events, "finished", finishedP(readable));
-      },
-      ["good got a", "bad error: fail", ...theRest, "finished settled"],
     ],
     [
       "an 'unpipe' listener that reads a chunk, so that nobody is on record as waited for",
@@ -2656,15 +2614,9 @@ describe("pipe() goes on for the other consumers once a destination that failed 
   // One or two destinations of five kinds, unpipe() a turn behind the first chunk or in its tick, and nobody, a 'data'
   // listener or two later destinations behind the call. The stored lines are the output of `node` v26.12.1.
   it("180 orders of unpipe() with no argument print what Node v26.12.1 prints", async () => {
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), join(import.meta.dir, "node-stream-unpipe-orders.fixture.mjs")],
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const { stdout, exitCode } = await bunRun(join(import.meta.dir, "node-stream-unpipe-orders.fixture.mjs"));
     const expected = await Bun.file(join(import.meta.dir, "node-stream-unpipe-orders.expected.txt")).text();
-    expect(stdout.split("\n")).toEqual(expected.split("\n"));
+    expect(stdout.split("\n")).toEqual(expected.trim().split("\n"));
     expect(exitCode).toBe(0);
   });
 

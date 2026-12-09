@@ -14,8 +14,8 @@ const {
   validateObject,
   validateString,
   validateBoolean,
-  validateArray,
   validateInteger,
+  validateStringArray,
 } = require("internal/validators");
 const { join, resolve, relative, basename, dirname, isAbsolute, parse, sep } = require("node:path");
 const { kEmptyObject, optionOf } = require("internal/shared");
@@ -133,23 +133,9 @@ function getDirentSync(path: string) {
 }
 
 function validateStringArrayOrFunction(value: unknown, name: string) {
-  if ($isArray(value)) {
-    for (let i = 0; i < value.length; ++i) {
-      if (typeof value[i] !== "string") {
-        throw $ERR_INVALID_ARG_TYPE(`${name}[${i}]`, "string", value[i]);
-      }
-    }
-    return;
-  }
+  if ($isArray(value)) return validateStringArray(value, name);
   if (typeof value !== "function") {
     throw $ERR_INVALID_ARG_TYPE(name, ["string[]", "function"], value);
-  }
-}
-
-function validateStringArray(value: string[], name: string) {
-  validateArray(value, name);
-  for (let i = 0; i < value.length; ++i) {
-    validateString(value[i], `${name}[${i}]`);
   }
 }
 

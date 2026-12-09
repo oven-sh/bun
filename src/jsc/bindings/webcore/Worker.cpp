@@ -214,12 +214,12 @@ extern "C" void WebWorker__parentContextWillDestroy(WorkerMessagingProxy* proxy)
 
 extern "C" void WebWorker__postOutOfMemoryError(WorkerMessagingProxy* proxy)
 {
-    proxy->postOutOfMemoryErrorToWorkerObject();
+    proxy->postThreadErrorToWorkerObject(WorkerMessagingProxy::ThreadError::OutOfMemory);
 }
 
 extern "C" void WebWorker__postHeapSizeLimitError(WorkerMessagingProxy* proxy)
 {
-    proxy->postHeapSizeLimitErrorToWorkerObject();
+    proxy->postThreadErrorToWorkerObject(WorkerMessagingProxy::ThreadError::HeapSizeLimit);
 }
 
 extern "C" bool WebWorker__fetchesItsScript(WorkerMessagingProxy* proxy)
@@ -252,12 +252,12 @@ extern "C" double WebWorker__stackSizeInMegabytes(WorkerMessagingProxy* proxy)
 
 extern "C" void WebWorker__postFailedToStartError(WorkerMessagingProxy* proxy)
 {
-    proxy->postFailedToStartErrorToWorkerObject();
+    proxy->postThreadErrorToWorkerObject(WorkerMessagingProxy::ThreadError::FailedToStart);
 }
 
 extern "C" void WebWorker__postInitFailedError(WorkerMessagingProxy* proxy, Bun::OwnedString reason)
 {
-    proxy->postInitFailedErrorToWorkerObject(reason.transferToWTFString());
+    proxy->postThreadErrorToWorkerObject(WorkerMessagingProxy::ThreadError::InitFailed, reason.transferToWTFString());
 }
 
 // An uncaught error inside the worker: dispatch 'error' on the worker's own global scope, then report

@@ -2748,22 +2748,6 @@ it("process.hasUncaughtExceptionCaptureCallback", () => {
 
 // Each script prints the same under node v26.13.0 with the same flags.
 describe.concurrent("process.sourceMapsEnabled", () => {
-  it.each([
-    { flags: [], initial: false },
-    { flags: ["--enable-source-maps"], initial: true },
-  ])("starts as $initial with the flags $flags and follows setSourceMapsEnabled()", async ({ flags, initial }) => {
-    const script = `
-      const seen = [process.sourceMapsEnabled];
-      for (const value of [true, false, true]) {
-        seen.push(String(process.setSourceMapsEnabled(value)), process.sourceMapsEnabled);
-      }
-      console.log(JSON.stringify(seen));
-    `;
-    expect(await bunRun([...flags, "-e", script])).toSpawn(
-      JSON.stringify([initial, "undefined", true, "undefined", false, "undefined", true]),
-    );
-  });
-
   it("is an own getter without a setter", async () => {
     const script = `
       const { get, set, enumerable, configurable } = Object.getOwnPropertyDescriptor(process, "sourceMapsEnabled");

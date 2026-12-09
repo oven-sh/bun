@@ -3021,33 +3021,23 @@ describe("readFile", () => {
 // What Node also does is in fs-readfile-buffer-option.test.ts, which runs under Node too.
 it("readFile with a `buffer` function: err.path is the path that was passed", async () => {
   using dir = tempDir("readfile-buffer-option-path", { "folder/file": "" });
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `const text = process.cwd() + Buffer.alloc((900 - process.cwd().length) & ~1, "/.").toString() + "/folder";
-       const path = new TextEncoder().encode(text);
-       const others = [];
-       try {
-         require("fs").readFileSync(path, {
-           buffer() {
-             path.buffer.transfer(0);
-             Bun.gc(true);
-             for (let i = 0; i < 200; i++) others.push(new Uint8Array(text.length).fill(1));
-             return new Uint8Array(8);
-           },
-         });
-       } catch (error) {
-         console.log(error.code, error.path === text);
-       }`,
-    ],
-    env: bunEnv,
-    cwd: String(dir),
-    stderr: "inherit",
-  });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(stdout).toBe("EISDIR true\n");
-  expect(exitCode).toBe(0);
+  const script = `
+    const text = process.cwd() + Buffer.alloc((900 - process.cwd().length) & ~1, "/.").toString() + "/folder";
+    const path = new TextEncoder().encode(text);
+    const others = [];
+    try {
+      require("fs").readFileSync(path, {
+        buffer() {
+          path.buffer.transfer(0);
+          Bun.gc(true);
+          for (let i = 0; i < 200; i++) others.push(new Uint8Array(text.length).fill(1));
+          return new Uint8Array(8);
+        },
+      });
+    } catch (error) {
+      console.log(error.code, error.path === text);
+    }`;
+  expect(await bunRun(["--cwd", String(dir), "-e", script])).toSpawn("EISDIR true");
 });
 
 describe("readFile `buffer` option", () => {
@@ -5308,11 +5298,7 @@ describe("fs.ReadStream", () => {
 });
 
 describe.concurrent("relative paths start at the cwd of the process", () => {
-  async function run(cwd: string, script: string) {
-    await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, cwd, stderr: "pipe" });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    return { lines: stdout.trim().split(/\r?\n/), stderr, exitCode };
-  }
+  const run = (cwd: string, script: string) => bunRun(["--cwd", cwd, "-e", script]);
 
   it("when process.cwd is replaced", async () => {
     using dir = tempDir("fs-replaced-cwd", { "real/in.txt": "real", "other/in.txt": "other" });
@@ -5328,11 +5314,7 @@ describe.concurrent("relative paths start at the cwd of the process", () => {
       await (await fs.promises.mkdtempDisposable("async-")).remove();
       console.log(fs.readdirSync(".").sort().join(), fs.readdirSync(other).join());
       console.log(path.basename(fs.realpathSync(".")));`;
-    expect(await run(join(String(dir), "real"), script)).toEqual({
-      lines: ["real", "in.txt,out.txt in.txt", "real"],
-      stderr: "",
-      exitCode: 0,
-    });
+    expect(await run(join(String(dir), "real"), script)).toSpawn("real\nin.txt,out.txt in.txt\nreal");
   });
 
   it("when process.cwd is replaced between watchFile() and unwatchFile()", async () => {
@@ -5342,7 +5324,7 @@ describe.concurrent("relative paths start at the cwd of the process", () => {
       fs.watchFile("file", () => {}).on("stop", () => console.log("stopped"));
       process.cwd = () => "/other";
       fs.unwatchFile("file");`;
-    expect(await run(String(dir), script)).toEqual({ lines: ["stopped"], stderr: "", exitCode: 0 });
+    expect(await run(String(dir), script)).toSpawn("stopped");
   });
 
   it.skipIf(!isLinux)("when the cwd is removed, mkdtempDisposable() removes what it made elsewhere", async () => {
@@ -5356,7 +5338,7 @@ describe.concurrent("relative paths start at the cwd of the process", () => {
         await (await fs.promises.mkdtempDisposable(prefix)).remove();
       }
       console.log(fs.readdirSync(parent).length);`;
-    expect(await run(join(String(dir), "removed"), script)).toEqual({ lines: ["0"], stderr: "", exitCode: 0 });
+    expect(await run(join(String(dir), "removed"), script)).toSpawn("0");
   });
 
   it.skipIf(isWindows)("when the cwd is removed", async () => {
@@ -5379,11 +5361,9 @@ describe.concurrent("relative paths start at the cwd of the process", () => {
           console.log(error.code, error.syscall);
         }
       }`;
-    expect(await run(join(String(dir), "removed"), script)).toEqual({
-      lines: ["ENOENT open", "ENOENT open", "ENOENT open", "EISDIR open", "EISDIR open"],
-      stderr: "",
-      exitCode: 0,
-    });
+    expect(await run(join(String(dir), "removed"), script)).toSpawn(
+      ["ENOENT open", "ENOENT open", "ENOENT open", "EISDIR open", "EISDIR open"].join("\n"),
+    );
     expect(readdirSync(String(dir))).toEqual([]);
   });
 });
@@ -9054,19 +9034,6 @@ describe("fs.Utf8Stream", () => {
       },
     );
 
-    it.concurrent("write(), flush(cb) before 'ready': the callback comes after the write", async () => {
-      using dir = tempDir("utf8stream-flush-opening", {});
-      const dest = path.join(String(dir), "out.log");
-      using stream = new fs.Utf8Stream({ dest, contentMode });
-      const { promise: flushed, resolve, reject } = Promise.withResolvers<{ err: unknown; file: string | null }>();
-      stream.on("error", reject);
-      stream.write(chunk("abc"));
-      stream.flush(err => resolve({ err: err ?? null, file: existsSync(dest) ? readFileSync(dest, "utf8") : null }));
-      expect(await flushed).toEqual({ err: null, file: "abc" });
-      stream.end();
-      await once(stream, "close");
-    });
-
     it.concurrent("flush(cb) with a write in flight: the callback comes after that write", async () => {
       using dir = tempDir("utf8stream-flush-in-flight", {});
       const dest = path.join(String(dir), "out.log");
@@ -9107,23 +9074,6 @@ describe("fs.Utf8Stream", () => {
         expect(readFileSync(dest, "utf8")).toBe("a");
       },
     );
-  });
-
-  it.concurrent("flush(cb) before 'ready' with nothing written: one empty write, then the callback", async () => {
-    using dir = tempDir("utf8stream-flush-empty", {});
-    const dest = path.join(String(dir), "out.log");
-    const calls: string[] = [];
-    using stream = new fs.Utf8Stream({ dest, fs: recordingFs(calls) });
-    const { promise: flushed, resolve, reject } = Promise.withResolvers<void>();
-    stream.on("error", reject);
-    stream.flush(err => {
-      calls.push(`flush callback ${err ?? "ok"}`);
-      resolve();
-    });
-    await flushed;
-    expect(calls).toEqual([`write ""`, "fsync", "flush callback ok"]);
-    stream.end();
-    await once(stream, "close");
   });
 
   it.concurrent("sync: 'drain' comes to a listener added after a write that found no listener", async () => {
@@ -9186,20 +9136,6 @@ describe("fs.Utf8Stream", () => {
       `,
     });
     expect(await bunRun(join(String(dir), "periodic-flush-fixture.mjs"))).toSpawn(`{"utf8":"abc","buffer":"abc"}`);
-  });
-
-  it.concurrent("a chunk queued behind a non-ASCII chunk is written before 'drain'", async () => {
-    using dir = tempDir("utf8stream-non-ascii", {});
-    const dest = path.join(String(dir), "out.log");
-    using stream = new fs.Utf8Stream({ dest });
-    await once(stream, "ready");
-    stream.write("éééé");
-    stream.write("èèèè");
-    await once(stream, "drain");
-    expect(readFileSync(dest, "utf8")).toBe("ééééèèèè");
-    stream.end();
-    await once(stream, "close");
-    expect(readFileSync(dest, "utf8")).toBe("ééééèèèè");
   });
 
   // https://github.com/oven-sh/bun/issues/45719

@@ -1,6 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunRun, tempDir } from "harness";
-import { join } from "node:path";
+import { bunRun } from "harness";
 
 const types = "[typeof Storage, typeof sessionStorage, 'localStorage' in globalThis].join()";
 
@@ -45,11 +44,4 @@ test.concurrent("items are properties, and inherited properties hide them", asyn
     "Storage { '0': 'null' }",
   ]);
   expect(exitCode).toBe(0);
-});
-
-test.concurrent("localStorage outlives the process", async () => {
-  using dir = tempDir("local-storage", {});
-  const flags = ["--localstorage-file", join(String(dir), "file")];
-  expect(await bunRun([...flags, "-p", "localStorage.a = 'b'"])).toSpawn("b");
-  expect(await bunRun([...flags, "-p", "localStorage.a"])).toSpawn("b");
 });

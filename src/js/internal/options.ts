@@ -44,6 +44,14 @@ function getOptionNames(): string[] {
   return words;
 }
 
+/** `--preload` is for the main thread. Its modules are among those of `--require`. */
+function withoutPreloadsOfMainThread(preloads: string[]): string[] {
+  const { execArgv } = process;
+  return preloads.filter(
+    preload => !execArgv.includes(`--preload=${preload}`) && execArgv[execArgv.indexOf(preload) - 1] !== "--preload",
+  );
+}
+
 function getCLIOptionsInfo() {
   const options = new Map<string, { envVarSettings: number; type: number; defaultIsTrue: boolean }>();
   for (const { name, kind, isAllowedInEnvironment, defaultIsTrue } of optionTable()) {
@@ -100,4 +108,5 @@ export default {
   optionName,
   getOptionsAsFlagsFromBinding,
   startedAsNode,
+  withoutPreloadsOfMainThread,
 };

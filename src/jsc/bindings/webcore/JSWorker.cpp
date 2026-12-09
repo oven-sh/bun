@@ -700,24 +700,57 @@ JSC_DEFINE_HOST_FUNCTION(jsWorkerPrototypeFunction_unref, (JSGlobalObject * lexi
     return IDLOperation<JSWorker>::call<jsWorkerPrototypeFunction_unrefBody>(*lexicalGlobalObject, *callFrame, "unref");
 }
 
-// Resolve a cross-VM introspection promise on the parent thread. The promise lives in
-// WorkerMessagingProxy::m_pendingCrossVMRequests keyed by reqId. Nothing is built or settled if it
-// was already drained by workerGlobalScopeDestroyedInternal's rejectAllCrossVMRequests, or if the
-// parent's own VM is being stopped meanwhile (the Strong just drops).
-// createError() comes back empty only with a termination pending on this VM: nothing to settle then.
-static void rejectWorkerNotRunning(VM& vm, Zig::GlobalObject* globalObject, JSPromise* promise)
+using WorkerAnswer = WTF::Function<JSValue(VM&, JSGlobalObject*)>;
+
+// Calls `ask` on the worker's thread, and what that returns on this one, for what the promise resolves with.
+// Of a worker that is not running, the answer is `answerOfStoppedWorker`, or an error without one.
+static JSC::EncodedJSValue askWorker(JSGlobalObject* lexicalGlobalObject, Worker& worker, WTF::Function<WorkerAnswer(ScriptExecutionContext&)>&& ask, const String& answerOfStoppedWorker = {})
 {
-    if (auto* error = Bun::createError(globalObject, Bun::ErrorCode::ERR_WORKER_NOT_RUNNING, "Worker instance not running"_s))
-        promise->reject(vm, error);
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    auto& vm = JSC::getVM(globalObject);
+    auto& proxy = worker.contextProxy();
+
+    // No up-front isOnline() gate: a worker can post to its parent (e.g. from
+    // a microtask the entry module scheduled while it was still loading) while
+    // m_state is still Pending. postTaskToWorkerGlobalScope queues into
+    // m_pendingTasks for Pending and returns false only for Closing/Closed,
+    // which the !accepted reject below handles. If the worker never reaches
+    // Running (entry threw or failed to load), workerGlobalScopeDestroyedInternal
+    // clears m_pendingTasks on the parent thread and rejectAllCrossVMRequests()
+    // rejects + frees the Strong<>.
+    auto* promise = JSC::JSPromise::create(vm, globalObject->promiseStructure());
+
+    // The promise is registered in a parent-side map keyed by reqId; only the id
+    // crosses threads, so the worker thread never touches the parent VM's
+    // HandleSet. workerGlobalScopeDestroyedInternal rejects any entries still in
+    // the map (worker terminated mid-round-trip), so the promise always settles.
+    uint64_t reqId = proxy.registerCrossVMRequest(vm, promise);
+    auto parentId = globalObject->scriptExecutionContext()->identifier();
+    bool accepted = proxy.postTaskToWorkerGlobalScope([reqId, parentId, protectedProxy = Ref { proxy }, ask = WTF::move(ask)](ScriptExecutionContext& workerCtx) mutable {
+        auto answer = ask(workerCtx);
+        ScriptExecutionContext::postTaskTo(parentId, [reqId, protectedProxy = WTF::move(protectedProxy), answer = WTF::move(answer)](ScriptExecutionContext& parentCtx) {
+            // Nothing is built or settled if rejectAllCrossVMRequests() took the promise already, or if
+            // the parent's own VM is being stopped meanwhile (the Strong just drops).
+            auto handle = protectedProxy->takeCrossVMRequest(reqId);
+            if (!handle || parentCtx.isJSExecutionForbidden())
+                return;
+            handle->resolve(parentCtx.globalObject(), parentCtx.vm(), answer(parentCtx.vm(), parentCtx.globalObject()));
+        });
+    });
+    if (!accepted) {
+        proxy.takeCrossVMRequest(reqId);
+        if (!answerOfStoppedWorker.isNull())
+            promise->resolve(globalObject, vm, jsString(vm, answerOfStoppedWorker));
+        // createError() comes back empty only with a termination pending on this VM: nothing to settle then.
+        else if (auto* error = Bun::createError(globalObject, Bun::ErrorCode::ERR_WORKER_NOT_RUNNING, "Worker instance not running"_s))
+            promise->reject(vm, error);
+    }
+    return JSValue::encode(promise);
 }
 
-template<typename BuildValue>
-static void resolveCrossVMRequest(WorkerMessagingProxy& proxy, uint64_t reqId, ScriptExecutionContext& parentCtx, const BuildValue& buildValue)
+static WorkerAnswer answerWithString(const String& string)
 {
-    auto handle = proxy.takeCrossVMRequest(reqId);
-    if (!handle || parentCtx.isJSExecutionForbidden())
-        return;
-    handle->resolve(parentCtx.globalObject(), parentCtx.vm(), buildValue(parentCtx.vm(), parentCtx.globalObject()));
+    return [string = string.isolatedCopy()](VM& vm, JSGlobalObject*) -> JSValue { return jsString(vm, string); };
 }
 
 static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_getHeapSnapshotBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperation<JSWorker>::ClassParameter castedThis)
@@ -726,7 +759,6 @@ static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_getHeapSnapshotBody(
     auto& vm = JSC::getVM(globalObject);
     auto options = callFrame->argument(0);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto& worker = castedThis->wrapped();
 
     bool exposesNumericValues = false;
     if (!options.isUndefined()) {
@@ -747,23 +779,7 @@ static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_getHeapSnapshotBody(
         }
     }
 
-    // No up-front isOnline() gate: a worker can post to its parent (e.g. from
-    // a microtask the entry module scheduled while it was still loading) while
-    // m_state is still Pending. postTaskToWorkerGlobalScope queues into
-    // m_pendingTasks for Pending and returns false only for Closing/Closed,
-    // which the !accepted reject below handles. If the worker never reaches
-    // Running (entry threw or failed to load), workerGlobalScopeDestroyedInternal
-    // clears m_pendingTasks on the parent thread and rejectAllCrossVMRequests()
-    // rejects + frees the Strong<>.
-    auto* promise = JSC::JSPromise::create(vm, globalObject->promiseStructure());
-
-    // The promise is registered in a parent-side map keyed by reqId; only the id
-    // crosses threads, so the worker thread never touches the parent VM's
-    // HandleSet. workerGlobalScopeDestroyedInternal rejects any entries still in
-    // the map (worker terminated mid-round-trip), so the promise always settles.
-    uint64_t reqId = worker.contextProxy().registerCrossVMRequest(vm, promise);
-    auto parentId = globalObject->scriptExecutionContext()->identifier();
-    bool accepted = worker.contextProxy().postTaskToWorkerGlobalScope([reqId, parentId, exposesNumericValues, protectedProxy = Ref { worker.contextProxy() }](ScriptExecutionContext& workerCtx) mutable {
+    return askWorker(globalObject, castedThis->wrapped(), [exposesNumericValues](ScriptExecutionContext& workerCtx) {
         auto& vm = workerCtx.vm();
         vm.ensureHeapProfiler();
         auto& heapProfiler = *vm.heapProfiler();
@@ -772,157 +788,87 @@ static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_getHeapSnapshotBody(
         builder.setExposesNumericValues(exposesNumericValues);
         String snapshot = builder.json();
         heapProfiler.clearSnapshots();
-
-        ScriptExecutionContext::postTaskTo(parentId,
-            [reqId, protectedProxy = WTF::move(protectedProxy), snapshot = snapshot.isolatedCopy()](ScriptExecutionContext& parentCtx) {
-                resolveCrossVMRequest(protectedProxy.get(), reqId, parentCtx, [&](VM& vm, JSGlobalObject*) -> JSValue { return jsString(vm, snapshot); });
-            });
+        return answerWithString(snapshot);
     });
-    if (!accepted) {
-        // postTaskToWorkerGlobalScope returns false only for Closing/Closed.
-        worker.contextProxy().takeCrossVMRequest(reqId);
-        rejectWorkerNotRunning(vm, globalObject, promise);
-    }
-    return JSValue::encode(promise);
 }
 
 static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_getHeapStatisticsBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperation<JSWorker>::ClassParameter castedThis)
 {
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    auto& vm = JSC::getVM(globalObject);
-    auto& worker = castedThis->wrapped();
-
-    auto* promise = JSC::JSPromise::create(vm, globalObject->promiseStructure());
-    uint64_t reqId = worker.contextProxy().registerCrossVMRequest(vm, promise);
-    auto parentId = globalObject->scriptExecutionContext()->identifier();
-    bool accepted = worker.contextProxy().postTaskToWorkerGlobalScope([reqId, parentId, protectedProxy = Ref { worker.contextProxy() }](ScriptExecutionContext& workerCtx) mutable {
+    return askWorker(lexicalGlobalObject, castedThis->wrapped(), [](ScriptExecutionContext& workerCtx) -> WorkerAnswer {
         auto& wvm = workerCtx.vm();
         double heapSize = static_cast<double>(wvm.heap.size());
         double capacity = static_cast<double>(wvm.heap.capacity());
         double extra = static_cast<double>(wvm.heap.extraMemorySize());
-        ScriptExecutionContext::postTaskTo(parentId, [reqId, protectedProxy = WTF::move(protectedProxy), heapSize, capacity, extra](ScriptExecutionContext& parentCtx) {
-            resolveCrossVMRequest(protectedProxy.get(), reqId, parentCtx, [&](VM& pvm, JSGlobalObject* go) -> JSValue {
-                JSObject* o = constructEmptyObject(go);
-                auto set = [&](ASCIILiteral k, double v) { o->putDirect(pvm, Identifier::fromString(pvm, k), jsNumber(v)); };
-                double avail = capacity > heapSize ? capacity - heapSize : 0;
-                set("total_heap_size"_s, heapSize);
-                set("total_heap_size_executable"_s, heapSize / 2.0);
-                set("total_physical_size"_s, capacity);
-                set("total_available_size"_s, avail);
-                set("used_heap_size"_s, heapSize);
-                set("heap_size_limit"_s, capacity * 10.0);
-                set("malloced_memory"_s, heapSize);
-                set("peak_malloced_memory"_s, capacity);
-                o->putDirect(pvm, Identifier::fromString(pvm, "does_zap_garbage"_s), jsBoolean(false));
-                set("number_of_native_contexts"_s, 1);
-                set("number_of_detached_contexts"_s, 0);
-                set("total_global_handles_size"_s, 8192);
-                set("used_global_handles_size"_s, 2208);
-                set("external_memory"_s, extra);
-                set("total_allocated_bytes"_s, heapSize);
-                return o;
-            });
-        });
+        return [=](VM& pvm, JSGlobalObject* go) -> JSValue {
+            JSObject* o = constructEmptyObject(go);
+            auto set = [&](ASCIILiteral k, double v) { o->putDirect(pvm, Identifier::fromString(pvm, k), jsNumber(v)); };
+            double avail = capacity > heapSize ? capacity - heapSize : 0;
+            set("total_heap_size"_s, heapSize);
+            set("total_heap_size_executable"_s, heapSize / 2.0);
+            set("total_physical_size"_s, capacity);
+            set("total_available_size"_s, avail);
+            set("used_heap_size"_s, heapSize);
+            set("heap_size_limit"_s, capacity * 10.0);
+            set("malloced_memory"_s, heapSize);
+            set("peak_malloced_memory"_s, capacity);
+            o->putDirect(pvm, Identifier::fromString(pvm, "does_zap_garbage"_s), jsBoolean(false));
+            set("number_of_native_contexts"_s, 1);
+            set("number_of_detached_contexts"_s, 0);
+            set("total_global_handles_size"_s, 8192);
+            set("used_global_handles_size"_s, 2208);
+            set("external_memory"_s, extra);
+            set("total_allocated_bytes"_s, heapSize);
+            return o;
+        };
     });
-    if (!accepted) {
-        worker.contextProxy().takeCrossVMRequest(reqId);
-        rejectWorkerNotRunning(vm, globalObject, promise);
-    }
-    return JSValue::encode(promise);
 }
 
 static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_startCpuProfileInternalBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperation<JSWorker>::ClassParameter castedThis)
 {
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    auto& vm = JSC::getVM(globalObject);
-    auto& worker = castedThis->wrapped();
-    auto* promise = JSC::JSPromise::create(vm, globalObject->promiseStructure());
-    uint64_t reqId = worker.contextProxy().registerCrossVMRequest(vm, promise);
-    auto parentId = globalObject->scriptExecutionContext()->identifier();
-    bool accepted = worker.contextProxy().postTaskToWorkerGlobalScope([reqId, parentId, protectedProxy = Ref { worker.contextProxy() }](ScriptExecutionContext& workerCtx) mutable {
+    return askWorker(lexicalGlobalObject, castedThis->wrapped(), [](ScriptExecutionContext& workerCtx) -> WorkerAnswer {
         if (!Bun::isCPUProfilerRunning())
             Bun::startCPUProfiler(workerCtx.vm());
-        ScriptExecutionContext::postTaskTo(parentId, [reqId, protectedProxy = WTF::move(protectedProxy)](ScriptExecutionContext& parentCtx) {
-            resolveCrossVMRequest(protectedProxy.get(), reqId, parentCtx, [](VM&, JSGlobalObject*) -> JSValue { return jsUndefined(); });
-        });
+        return [](VM&, JSGlobalObject*) -> JSValue { return jsUndefined(); };
     });
-    if (!accepted) {
-        worker.contextProxy().takeCrossVMRequest(reqId);
-        rejectWorkerNotRunning(vm, globalObject, promise);
-    }
-    return JSValue::encode(promise);
 }
 
 static constexpr ASCIILiteral kEmptyCpuProfileJSON = "{\"nodes\":[],\"startTime\":0,\"endTime\":0,\"samples\":[],\"timeDeltas\":[]}"_s;
 
 static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_stopCpuProfileInternalBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperation<JSWorker>::ClassParameter castedThis)
 {
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    auto& vm = JSC::getVM(globalObject);
-    auto& worker = castedThis->wrapped();
-    auto* promise = JSC::JSPromise::create(vm, globalObject->promiseStructure());
-    uint64_t reqId = worker.contextProxy().registerCrossVMRequest(vm, promise);
-    auto parentId = globalObject->scriptExecutionContext()->identifier();
-    bool accepted = worker.contextProxy().postTaskToWorkerGlobalScope([reqId, parentId, protectedProxy = Ref { worker.contextProxy() }](ScriptExecutionContext& workerCtx) mutable {
+    auto stop = [](ScriptExecutionContext& workerCtx) {
         WTF::String result;
         if (Bun::isCPUProfilerRunning())
             Bun::stopCPUProfiler(workerCtx.vm(), &result, nullptr);
-        if (result.isEmpty())
-            result = kEmptyCpuProfileJSON;
-        ScriptExecutionContext::postTaskTo(parentId, [reqId, protectedProxy = WTF::move(protectedProxy), result = result.isolatedCopy()](ScriptExecutionContext& parentCtx) {
-            resolveCrossVMRequest(protectedProxy.get(), reqId, parentCtx, [&](VM& vm, JSGlobalObject*) -> JSValue { return jsString(vm, result); });
-        });
-    });
-    if (!accepted) {
-        // Worker already gone: resolve with an empty profile rather than reject,
-        // so a handle.stop() after terminate still yields parseable JSON.
-        worker.contextProxy().takeCrossVMRequest(reqId);
-        promise->resolve(globalObject, vm, jsString(vm, String(kEmptyCpuProfileJSON)));
-    }
-    return JSValue::encode(promise);
+        return answerWithString(result.isEmpty() ? String(kEmptyCpuProfileJSON) : result);
+    };
+    // A handle.stop() after terminate still yields parseable JSON.
+    return askWorker(lexicalGlobalObject, castedThis->wrapped(), WTF::move(stop), kEmptyCpuProfileJSON);
 }
 
 // (interval, stackDepth) starts, and answers whether it did. () stops, and answers the profile.
 static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_heapProfileInternalBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperation<JSWorker>::ClassParameter castedThis)
 {
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    auto& vm = JSC::getVM(globalObject);
-    auto& worker = castedThis->wrapped();
     bool starts = callFrame->argument(0).isNumber() && callFrame->argument(1).isNumber();
     size_t interval = starts ? clampTo<size_t>(callFrame->argument(0).asNumber(), 1) : 0;
     unsigned stackDepth = starts ? clampTo<unsigned>(callFrame->argument(1).asNumber()) : 0;
-    auto* promise = JSC::JSPromise::create(vm, globalObject->promiseStructure());
-    uint64_t reqId = worker.contextProxy().registerCrossVMRequest(vm, promise);
-    auto parentId = globalObject->scriptExecutionContext()->identifier();
-    bool accepted = worker.contextProxy().postTaskToWorkerGlobalScope([=, protectedProxy = Ref { worker.contextProxy() }](ScriptExecutionContext& workerCtx) mutable {
+    return askWorker(lexicalGlobalObject, castedThis->wrapped(), [=](ScriptExecutionContext& workerCtx) -> WorkerAnswer {
         bool didStart = false;
-        WTF::String profile;
         if (starts) {
             didStart = Bun::startSamplingHeap(workerCtx.vm(), interval, stackDepth);
         } else {
-            profile = Bun::samplingHeapProfile(workerCtx.vm());
+            WTF::String profile = Bun::samplingHeapProfile(workerCtx.vm());
             Bun::stopSamplingHeap(workerCtx.vm());
+            if (!profile.isNull())
+                return answerWithString(profile);
         }
-        ScriptExecutionContext::postTaskTo(parentId, [reqId, didStart, protectedProxy = WTF::move(protectedProxy), profile = WTF::move(profile).isolatedCopy()](ScriptExecutionContext& parentCtx) {
-            resolveCrossVMRequest(protectedProxy.get(), reqId, parentCtx, [&](VM& vm, JSGlobalObject*) -> JSValue { return profile.isNull() ? jsBoolean(didStart) : jsString(vm, profile); });
-        });
+        return [didStart](VM&, JSGlobalObject*) -> JSValue { return jsBoolean(didStart); };
     });
-    if (!accepted) {
-        worker.contextProxy().takeCrossVMRequest(reqId);
-        rejectWorkerNotRunning(vm, globalObject, promise);
-    }
-    return JSValue::encode(promise);
 }
 
 static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_cpuUsageInternalBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, typename IDLOperation<JSWorker>::ClassParameter castedThis)
 {
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    auto& vm = JSC::getVM(globalObject);
-    auto& worker = castedThis->wrapped();
-    auto* promise = JSC::JSPromise::create(vm, globalObject->promiseStructure());
-    uint64_t reqId = worker.contextProxy().registerCrossVMRequest(vm, promise);
-    auto parentId = globalObject->scriptExecutionContext()->identifier();
-    bool accepted = worker.contextProxy().postTaskToWorkerGlobalScope([reqId, parentId, protectedProxy = Ref { worker.contextProxy() }](ScriptExecutionContext&) mutable {
+    return askWorker(lexicalGlobalObject, castedThis->wrapped(), [](ScriptExecutionContext&) -> WorkerAnswer {
         double user = 0;
         double sys = 0;
 #if OS(WINDOWS)
@@ -951,20 +897,13 @@ static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_cpuUsageInternalBody
         user = static_cast<double>(ru.ru_utime.tv_sec) * 1e6 + static_cast<double>(ru.ru_utime.tv_usec);
         sys = static_cast<double>(ru.ru_stime.tv_sec) * 1e6 + static_cast<double>(ru.ru_stime.tv_usec);
 #endif
-        ScriptExecutionContext::postTaskTo(parentId, [reqId, protectedProxy = WTF::move(protectedProxy), user, sys](ScriptExecutionContext& parentCtx) {
-            resolveCrossVMRequest(protectedProxy.get(), reqId, parentCtx, [&](VM& pvm, JSGlobalObject* go) -> JSValue {
-                JSObject* o = constructEmptyObject(go);
-                o->putDirect(pvm, Identifier::fromString(pvm, "user"_s), jsNumber(user));
-                o->putDirect(pvm, Identifier::fromString(pvm, "system"_s), jsNumber(sys));
-                return o;
-            });
-        });
+        return [user, sys](VM& pvm, JSGlobalObject* go) -> JSValue {
+            JSObject* o = constructEmptyObject(go);
+            o->putDirect(pvm, Identifier::fromString(pvm, "user"_s), jsNumber(user));
+            o->putDirect(pvm, Identifier::fromString(pvm, "system"_s), jsNumber(sys));
+            return o;
+        };
     });
-    if (!accepted) {
-        worker.contextProxy().takeCrossVMRequest(reqId);
-        rejectWorkerNotRunning(vm, globalObject, promise);
-    }
-    return JSValue::encode(promise);
 }
 
 static inline JSC::EncodedJSValue jsWorkerPrototypeFunction_loopTimesInternalBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame*, typename IDLOperation<JSWorker>::ClassParameter castedThis)

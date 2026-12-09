@@ -1,4 +1,4 @@
-import { bunEnv, bunExe, isWindows, tempDir, tempDirWithFiles } from "harness";
+import { bunRun, isWindows, tempDir, tempDirWithFiles } from "harness";
 import { mkfifo } from "mkfifo";
 import { join } from "path";
 const assert = require("assert");
@@ -245,25 +245,16 @@ test("errors from fs.promises include async stack frames", async () => {
 });
 
 test("errors from fs.promises include async stack frames with and after an async hook", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `async function caller() {
-        await require("fs/promises").readFile("/nonexistent-path/x.txt");
-      }
-      const print = error => console.log(error.stack.includes("at async caller"));
-      const hook = require("async_hooks").createHook({ init() {} }).enable();
-      await caller().catch(print);
-      hook.disable();
-      await caller().catch(print);`,
-    ],
-    env: bunEnv,
-    stderr: "inherit",
-  });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(stdout).toBe("true\ntrue\n");
-  expect(exitCode).toBe(0);
+  const script = `
+    async function caller() {
+      await require("fs/promises").readFile("/nonexistent-path/x.txt");
+    }
+    const print = error => console.log(error.stack.includes("at async caller"));
+    const hook = require("async_hooks").createHook({ init() {} }).enable();
+    await caller().catch(print);
+    hook.disable();
+    await caller().catch(print);`;
+  expect(await bunRun(["-e", script])).toSpawn("true\ntrue");
 });
 
 test("fs.promises async stack through Promise subclass", async () => {

@@ -2,29 +2,18 @@
 // mess with timers, producing unreliable results. You must manually test this
 // in Node.
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, tempDir } from "harness";
 const isBun = !!process.versions.bun;
 
 it("a callback whose exception a listener takes leaves no store to the next callback", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `
-        const storage = new (require("async_hooks").AsyncLocalStorage)();
-        process.on("uncaughtException", () => {});
-        for (const schedule of [setImmediate, setTimeout]) {
-          schedule(() => { storage.enterWith("left"); throw new Error("thrown"); });
-          schedule(() => console.log(storage.getStore()));
-        }
-      `,
-    ],
-    env: bunEnv,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "undefined\nundefined\n", stderr: "", exitCode: 0 });
+  const script = `
+    const storage = new (require("async_hooks").AsyncLocalStorage)();
+    process.on("uncaughtException", () => {});
+    for (const schedule of [setImmediate, setTimeout]) {
+      schedule(() => { storage.enterWith("left"); throw new Error("thrown"); });
+      schedule(() => console.log(storage.getStore()));
+    }`;
+  expect(await bunRun(["-e", script])).toSpawn("undefined\nundefined");
 });
 
 it("a tick that throws goes to uncaughtException and the ticks queued after it run after the next callback, in order", async () => {

@@ -2,7 +2,7 @@ use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 
 use bun_boringssl_sys::{
     BIO, ENGINE, HMAC_CTX, OwnedSsl, OwnedSslCtx, OwnedX509, OwnedX509Store, SSL, SSL_CIPHER,
-    SSL_CTX, SSL_SESSION, X509, X509_STORE, X509_STORE_CTX, pem_password_cb, struct_stack_st_X509,
+    SSL_CTX, X509, X509_STORE, X509_STORE_CTX, pem_password_cb, struct_stack_st_X509,
 };
 use bun_core::CStrRef;
 
@@ -15,7 +15,6 @@ bun_opaque::opaque_handle! {
 
 bun_opaque::owned_handle! {
     pub(super) OwnedPkey(EVP_PKEY) => EVP_PKEY_free;
-    pub(super) OwnedStoreCtx(X509_STORE_CTX) => X509_STORE_CTX_free;
 }
 
 pub(super) fn raw(ssl: &SSL) -> *mut SSL {
@@ -38,14 +37,12 @@ pub(super) struct SRTP_PROTECTION_PROFILE {
 }
 
 pub(super) const DTLS1_2_VERSION: u16 = 0xfefd;
-pub(super) const TLS1_2_VERSION: u16 = 0x0303;
 pub(super) const SSL3_RT_MAX_PLAIN_LENGTH: usize = 16384;
 pub(super) const DTLS1_RT_HEADER_LENGTH: usize = 13;
 pub(super) const SSL_AD_BAD_CERTIFICATE: u8 = 42;
 pub(super) const SSL_MODE_NO_AUTO_CHAIN: u32 = 0x8;
 pub(super) const SSL_OP_NO_QUERY_MTU: u32 = 0x1000;
 pub(super) const SSL_SESS_CACHE_OFF: c_int = 0;
-pub(super) const NID_KX_ECDHE: c_int = 952;
 pub(super) const NID_AUTH_PSK: c_int = 956;
 pub(super) const ERR_LIB_PEM: u32 = 9;
 pub(super) const PEM_R_NO_START_LINE: u32 = 110;
@@ -172,14 +169,6 @@ unsafe extern "C" {
     pub(super) safe fn X509_STORE_CTX_get_error(ctx: &X509_STORE_CTX) -> c_int;
     pub(super) safe fn X509_STORE_CTX_set_error(ctx: &X509_STORE_CTX, error: c_int);
     pub(super) safe fn X509_STORE_CTX_get0_cert(ctx: &X509_STORE_CTX) -> Option<&X509>;
-    pub(super) safe fn X509_STORE_CTX_new() -> Option<OwnedStoreCtx>;
-    fn X509_STORE_CTX_free(ctx: *mut X509_STORE_CTX);
-    pub(super) fn X509_STORE_CTX_init(
-        ctx: &X509_STORE_CTX,
-        store: Option<&X509_STORE>,
-        leaf: &X509,
-        untrusted: Option<&struct_stack_st_X509>,
-    ) -> c_int;
     pub(super) safe fn X509_STORE_CTX_get0_store(ctx: &X509_STORE_CTX) -> Option<&X509_STORE>;
     pub(super) safe fn X509_STORE_CTX_get0_untrusted(
         ctx: &X509_STORE_CTX,
@@ -188,27 +177,6 @@ unsafe extern "C" {
     pub(super) fn X509_VERIFY_PARAM_set1(to: *mut c_void, from: *const c_void) -> c_int;
     pub(super) fn X509_VERIFY_PARAM_set_flags(param: *mut c_void, flags: c_ulong) -> c_int;
     pub(super) fn X509_check_ip(cert: &X509, ip: *const u8, len: usize, flags: c_uint) -> c_int;
-
-    // As src/runtime/socket/tls_socket_functions.rs and src/runtime/node/quic/tls.rs declare them.
-    pub(super) safe fn SSL_get_version(ssl: &SSL) -> CStrRef<'static>;
-    pub(super) fn SSL_export_keying_material(
-        ssl: *mut SSL,
-        out: *mut u8,
-        out_len: usize,
-        label: *const c_char,
-        label_len: usize,
-        context: *const u8,
-        context_len: usize,
-        use_context: c_int,
-    ) -> c_int;
-    pub(super) safe fn SSL_session_reused(ssl: &SSL) -> c_int;
-    pub(super) safe fn SSL_get_session(ssl: &SSL) -> *mut SSL_SESSION;
-    pub(super) safe fn SSL_CIPHER_get_min_version(cipher: &SSL_CIPHER) -> u16;
-    pub(super) safe fn SSL_CIPHER_get_kx_nid(cipher: &SSL_CIPHER) -> c_int;
-    pub(super) fn SSL_set_SSL_CTX(ssl: *mut SSL, ctx: *mut SSL_CTX) -> *mut SSL_CTX;
-    pub(super) safe fn us_get_shared_default_ca_store() -> Option<OwnedX509Store>;
-    pub(super) safe fn Bun__X509__validationErrorCode(err: i32) -> CStrRef<'static>;
-    pub(super) fn us_ssl_ctx_set_verify_signature_algorithms(ctx: *mut SSL_CTX) -> c_int;
 
     // packages/bun-usockets/src/crypto/openssl.cpp
     pub(super) safe fn us_x509_verify_cert(ctx: &X509_STORE_CTX, purpose: c_int) -> c_int;

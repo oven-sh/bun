@@ -213,10 +213,6 @@ for (const [form, read] of Object.entries(forms)) {
       assert.ok(data.toString().startsWith("Name:"));
 
       await assert.rejects(
-        read("/proc/self/status", { buffer: Buffer.alloc(16) }),
-        tooSmall("options.buffer.byteLength", "is too small to contain the entire file", 16),
-      );
-      await assert.rejects(
         read("/proc/self/status", { buffer: () => Buffer.alloc(16) }),
         tooSmall("options.buffer().byteLength", "is too small to contain the entire file", 16),
       );

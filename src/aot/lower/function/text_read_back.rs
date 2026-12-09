@@ -434,13 +434,17 @@ fn find_parts_of_tree<'t>(
     of_tree
 }
 
-/// For the text of the file, and for what is kept of it.
+struct Readers<'r, 's> {
+    of_file: Reader<'r, 's>,
+    of_kept_text: Reader<'r, 's>,
+}
+
 fn make_readers<'r, 's>(
     hir: &File<'_>,
     path: &'r [u8],
     session: &'s Session,
     atoms: &'r Interner<'s>,
-) -> (Reader<'r, 's>, Reader<'r, 's>) {
+) -> Readers<'r, 's> {
     let read_as = |script_kind| Reader {
         session,
         atoms,
@@ -454,11 +458,15 @@ fn make_readers<'r, 's>(
             ignores_pure_comments: false,
         },
     };
-    match (hir.is_js, hir.kind) {
-        (true, FileKind::Tsx) => (read_as(ScriptKind::Jsx), read_as(ScriptKind::Js)),
-        (true, _) => (read_as(ScriptKind::Js), read_as(ScriptKind::Js)),
-        (false, FileKind::Tsx) => (read_as(ScriptKind::Tsx), read_as(ScriptKind::Js)),
-        (false, _) => (read_as(ScriptKind::Ts), read_as(ScriptKind::Js)),
+    let kind_of_file = match (hir.is_js, hir.kind) {
+        (true, FileKind::Tsx) => ScriptKind::Jsx,
+        (true, _) => ScriptKind::Js,
+        (false, FileKind::Tsx) => ScriptKind::Tsx,
+        (false, _) => ScriptKind::Ts,
+    };
+    Readers {
+        of_file: read_as(kind_of_file),
+        of_kept_text: read_as(ScriptKind::Js),
     }
 }
 
@@ -533,7 +541,10 @@ pub(super) fn find_difference_in_printed_functions(
     let printed = beside.printed.as_ref()?;
     let session = Session::new();
     let atoms_of_text = Interner::new_in(&session);
-    let (reader_of_file, reader) = make_readers(hir, path, &session, &atoms_of_text);
+    let Readers {
+        of_file: reader_of_file,
+        of_kept_text: reader,
+    } = make_readers(hir, path, &session, &atoms_of_text);
     let mut dead = changes.dead;
     dead.extend(&printed.left_out);
     let dead = Stretches::new(dead);
@@ -649,7 +660,10 @@ pub(super) fn find_difference_in_kept_texts(
     packed.remove_from(&hir.text, &mut kept);
     let session = Session::new();
     let atoms_of_kept = Interner::new_in(&session);
-    let (reader_of_file, reader) = make_readers(hir, path, &session, &atoms_of_kept);
+    let Readers {
+        of_file: reader_of_file,
+        of_kept_text: reader,
+    } = make_readers(hir, path, &session, &atoms_of_kept);
     let dead = Stretches::new(changes.dead);
     let written = Stretches::new(ranges.texts_written_over().collect());
     let written_anew = Stretches::new(changes.written_anew);

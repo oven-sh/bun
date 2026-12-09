@@ -264,6 +264,11 @@ impl Printer<'_, '_, '_, '_, '_> {
                 ExprKind::Ident(_) => {
                     matches!(self.file.bound.binding(expression), Binding::Symbol(_))
                 }
+                ExprKind::Binary {
+                    op: BinOp::Comma,
+                    left,
+                    right,
+                } => self.does_nothing(left) && self.does_nothing(right),
                 ExprKind::Binary { op, left, .. } => {
                     matches!(self.find_left_constant(op, left), Some((_, false)))
                 }
@@ -277,6 +282,46 @@ impl Printer<'_, '_, '_, '_, '_> {
         self.whole.left_out.push(range);
     }
 
+    /// Prints the operands of commas that do something.
+    fn unused_operands(&mut self, list: ExprId, level: Level) {
+        let hir = self.file.hir;
+        let mut operands: SmallVec<[ExprId; 4]> = SmallVec::new();
+        let mut first = list;
+        while let ExprKind::Binary {
+            op: BinOp::Comma,
+            left,
+            right,
+        } = hir[first].kind
+        {
+            operands.push(right);
+            first = self.file.skip_to_written_expression(left);
+        }
+        operands.push(first);
+        operands.reverse();
+        let (idle, printed): (SmallVec<[ExprId; 4]>, SmallVec<[ExprId; 4]>) =
+            operands.into_iter().partition(|&it| self.does_nothing(it));
+        for operand in idle {
+            self.leave_out(operand);
+            self.skip_replaced_texts_of(operand);
+        }
+        match printed[..] {
+            [] => return self.number(0.0, level),
+            [operand] => return self.unused_expression(operand, level),
+            _ => {}
+        }
+        let wraps = level >= Level::Comma;
+        if wraps {
+            self.text.push(b'(');
+        }
+        for (index, &operand) in printed.iter().enumerate() {
+            self.comma_between(index);
+            self.unused_expression(operand, Level::Comma);
+        }
+        if wraps {
+            self.text.push(b')');
+        }
+    }
+
     fn unused_expression(&mut self, expression: ExprId, level: Level) {
         let hir = self.file.hir;
         let written = self.file.skip_to_written_expression(expression);
@@ -286,6 +331,9 @@ impl Printer<'_, '_, '_, '_, '_> {
                 op: UnOp::Void | UnOp::Not,
                 operand,
             } => return self.unused_expression(operand, level),
+            ExprKind::Binary {
+                op: BinOp::Comma, ..
+            } => return self.unused_operands(written, level),
             _ => return self.expression(expression, level, Around::default()),
         };
         let branches = hir.branches(branches);
@@ -982,11 +1030,13 @@ impl Printer<'_, '_, '_, '_, '_> {
         let hir = self.file.hir;
         let member = hir[id];
         if member.kind == MemberKind::StaticBlock {
+            let open = self.open_function(hir[member.func].text_start);
             self.word(b"static");
             match hir[member.func].body {
                 FnBody::Block(statements) => self.braces(statements, true),
                 FnBody::Expr(_) | FnBody::None => self.gaps += 1,
             }
+            self.close_function(open, self.file.find_end_of_function(member.func));
             return;
         }
         if member.flags.contains(Flags::STATIC) {

@@ -66,19 +66,25 @@ describe.concurrent.each(unsupported ? [[]] : [[], ["--aot"]])("fork() in an exe
           fork("./disk.js", ["three"]).on("message", message => process.send(message, () => process.disconnect()));
         `,
       };
-      const { lines, stderr, exitCode } = await run(files, ["./held.ts", "./disk.js", "above", "./missing.js", "own"]);
+      // An executable that is compiled with --aot runs no source text, so no file on disk.
+      const onDisk = flags.includes("--aot") ? [] : ["./disk.js", "above", "./missing.js"];
+      const { lines, stderr, exitCode } = await run(files, ["./held.ts", ...onDisk, "own"]);
       expect(lines).toEqual([
         `./held.ts says {"held":["one","two"]}`,
         `./held.ts ends with 0`,
-        `./disk.js says {"disk":["one","two"]}`,
-        `./disk.js ends with 0`,
-        `above says {"disk":["three"]}`,
-        `above ends with 0`,
-        `./missing.js ends with 1`,
+        ...(onDisk.length
+          ? [
+              `./disk.js says {"disk":["one","two"]}`,
+              `./disk.js ends with 0`,
+              `above says {"disk":["three"]}`,
+              `above ends with 0`,
+              `./missing.js ends with 1`,
+            ]
+          : []),
         `the program again: one two`,
         expect.stringMatching(/ ends with 3$/),
       ]);
-      expect(stderr).toContain("missing.js");
+      if (onDisk.length) expect(stderr).toContain("missing.js");
       expect(exitCode).toBe(0);
     },
     TIMEOUT,

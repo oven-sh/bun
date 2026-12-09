@@ -4336,7 +4336,7 @@ const KNOWN_LOAD_NAMES: &[(&str, &str, &[&str])] = &[
     ),
     (
         "a.mjs",
-        "import path from 'node:path'; let file; if (process.env.FILE) file = './a.mjs'; await import(file ? file : new URL('./b.mjs', import.meta.url).href);",
+        "import path from 'node:path'; let file; if (process.env.FILE) file = './a.mjs'; await import(file ? file : path.resolve(import.meta.dirname, 'b.mjs'));",
         &["./a.mjs", "./b.mjs"],
     ),
     (

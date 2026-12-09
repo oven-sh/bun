@@ -579,7 +579,7 @@ public:
 
     /* The socket must be corked, with the 101 already written. The caller adopts it in place: onData tells the upgrade by the kind of its socket. */
     void destroyForUpgrade() {
-        static_assert(sizeof(UpgradedSocketData) + 128 <= sizeof(HttpResponseData<SSL>));
+        static_assert(sizeof(UpgradedSocketData) + 144 <= sizeof(HttpResponseData<SSL>));
         BackPressure backpressure = leaveHttp().backpressure;
         new (us_socket_ext((us_socket_t *) this)) UpgradedSocketData{{std::move(backpressure)}, nullptr, nullptr};
     }
@@ -610,31 +610,12 @@ public:
             return;
         }
         httpResponseData->readPauseReasons &= ~reason;
-        if (httpResponseData->readPauseReasons & ~HttpResponseData<SSL>::READ_PAUSE_NESTED_TICK) {
+        if (httpResponseData->readPauseReasons) {
             return;
         }
-        if (!httpResponseData->readPauseReasons) {
-            Super::resume();
-        }
+        Super::resume();
         this->resetTimeout();
         setParked(false);
-    }
-
-    /* READ_PAUSE_NESTED_TICK, which leaves the timer and the writes as they are. */
-    void holdReads() {
-        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
-        if (!httpResponseData->isParserDetached()) {
-            us_socket_hold_reads((us_socket_t *) this);
-            httpResponseData->readPauseReasons |= HttpResponseData<SSL>::READ_PAUSE_NESTED_TICK;
-        }
-    }
-
-    void releaseReads() {
-        HttpResponseData<SSL> *httpResponseData = getHttpResponseData();
-        httpResponseData->readPauseReasons &= ~HttpResponseData<SSL>::READ_PAUSE_NESTED_TICK;
-        if (!httpResponseData->readPauseReasons) {
-            us_socket_release_reads((us_socket_t *) this);
-        }
     }
 
     /* node:http: unsent response bytes hold the reads, however many responses wait behind them (Node's socketOnDrain). */
@@ -797,12 +778,6 @@ public:
      * Starts a timeout in some cases. Returns [ok, hasResponded] */
     std::pair<bool, bool> tryEnd(std::string_view data, uintmax_t totalSize = 0, bool closeConnection = false) {
         bool ok = internalEnd(data, totalSize, true, closeConnection);
-        /* internalEnd's close gate may have closed the socket (destructing the
-         * ext hasResponded() reads); that only happens once the response has
-         * completed, so report responded without touching it. */
-        if (us_socket_is_closed((us_socket_t *) this)) {
-            return {ok, true};
-        }
         return {ok, hasResponded()};
     }
 
@@ -941,8 +916,6 @@ public:
 
      /* Corks the response if possible. Leaves already corked socket be. */
     HttpResponse *cork(MoveOnlyFunction<void()> &&handler) {
-        auto hold = Super::holdClosedSockets();
-
         if (!Super::isCorked()) {
             LoopData *loopData = Super::getLoopData();
             Super::cork();
@@ -950,7 +923,7 @@ public:
 
             /* If we're no longer in a cork slot, either: (a) the handler wrote
              * large data that triggered an internal uncork, (b) our empty slot
-             * was stolen by another request during an await, or (c) we were
+             * was taken by a write to another socket, or (c) we were
              * upgraded to a WebSocket (upgrade() uncorked it). In all cases
              * our data (if any) was already flushed; nothing to do. After an
              * upgrade HttpResponseData is already destructed, so don't read it. */

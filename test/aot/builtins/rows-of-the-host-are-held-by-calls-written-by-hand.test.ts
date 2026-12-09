@@ -1065,8 +1065,6 @@ function distinct(types: DumpedType[]): DumpedType[] {
 }
 
 function defineTests() {
-  if (dump.entries.length === 0) return void test.skip("this build of Bun has no ahead-of-time compiler", () => {});
-
   describe.skipIf(isWindows)(
     "what native code hands out lies in the type that the row says, and every part of the type is brought out",
     () => {

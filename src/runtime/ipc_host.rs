@@ -353,7 +353,7 @@ pub(crate) struct IPCInstance {
     pub data: Attached<SendQueue>,
 }
 
-/// One channel per JS thread; a `Worker`'s VM records no `PendingIpc`, so its thread's stays `None`.
+/// One channel per JS thread; the VMs of Workers and macros record no `PendingIpc`, so theirs stay `None`.
 #[thread_local]
 static CHANNEL: core::cell::Cell<Option<&'static IPCInstance>> = core::cell::Cell::new(None);
 

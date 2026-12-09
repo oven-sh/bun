@@ -117,6 +117,14 @@ impl RequestParser {
         !matches!(self.body, Body::None | Body::AfterTrailers)
     }
 
+    pub fn release_buffers(&mut self) {
+        *self = Self {
+            partial_head: Vec::new(),
+            trailers: Vec::new(),
+            ..*self
+        };
+    }
+
     /// The trailer section of the current request, with the empty line that ends it.
     pub fn take_trailers(&mut self) -> Vec<u8> {
         take(&mut self.trailers)
@@ -194,7 +202,7 @@ impl<'a, const IS_NODE: bool> Read<'a, IS_NODE> {
         let parser = connection.parser();
         if parser.is_body_until_eof || parser.body != Body::None {
             (connection, rest) = self.continue_body(connection, rest)?;
-        } else if parser.has_partial_head() && !parser.is_parking::<IS_NODE>() {
+        } else if parser.has_partial_head() {
             (connection, rest) = self.continue_head(connection)?;
         }
 

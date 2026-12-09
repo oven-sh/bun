@@ -12,6 +12,7 @@ use crate::hir::TypeNodeId;
 use crate::program::{FileId, Sym};
 use crate::types::{Literalness, Origin, Prop, PropFlags, PropSource, Shape, TypeData, TypeId};
 use crate::util::FxHashMap;
+use bun_sort::SharedSort;
 
 impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     pub(in crate::check::aot) fn compute_type_identity(
@@ -228,7 +229,7 @@ impl Walk {
             }
             let class_count = classes.len();
             classes.clone_from(&keys);
-            classes.sort_unstable();
+            classes.shared_sort();
             classes.dedup();
             if classes.len() == class_count {
                 break;
@@ -445,7 +446,7 @@ impl Walk {
         for &member in members {
             keys.push(self.describe_part(queries, member)?);
         }
-        keys.sort_unstable();
+        keys.shared_sort();
         keys.dedup();
         let mut description = Description::new(Tag::Union);
         description.word(keys.len() as u64);
@@ -535,7 +536,7 @@ impl Walk {
             let source = self.describe_part(queries, source)?;
             pairs.push((source, self.describe_part(queries, target)?));
         }
-        pairs.sort_unstable();
+        pairs.shared_sort();
         description.word(pairs.len() as u64);
         for (source, target) in pairs {
             description.written(source);
@@ -561,7 +562,7 @@ impl Walk {
             let written = self.describe_written(queries, member.types.written)?;
             described.push((name, member.kind, member.is_optional, written));
         }
-        described.sort_by_key(|&(name, ..)| name);
+        described.shared_sort_by_key(|&(name, ..)| name);
         for (name, kind, is_optional, written) in described {
             description.member(name, kind, is_optional, written);
         }
@@ -570,7 +571,7 @@ impl Walk {
             let written = self.describe_written(queries, signature.types.written)?;
             index_keys.push((signature.key as u8, written));
         }
-        index_keys.sort_unstable();
+        index_keys.shared_sort();
         description.word(index_keys.len() as u64);
         for (key, written) in index_keys {
             description.word(u64::from(key));

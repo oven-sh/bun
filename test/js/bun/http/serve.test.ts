@@ -29,7 +29,7 @@ import { connect } from "net";
 import { join, resolve } from "path";
 // import { renderToReadableStream } from "react-dom/server";
 // import app_jsx from "./app.jsx";
-import { runEventLoopUntil, setSocketOptions, sweepSocketTimers } from "bun:internal-for-testing";
+import { setSocketOptions, sweepSocketTimers } from "bun:internal-for-testing";
 import { heapStats } from "bun:jsc";
 import { spawn } from "child_process";
 import { on, once } from "node:events";
@@ -40,6 +40,7 @@ import { Duplex } from "node:stream";
 import nodeTls from "node:tls";
 import { Worker } from "node:worker_threads";
 import { tmpdir } from "os";
+import { reservedPort } from "../../../_util/reserved-port";
 
 let renderToReadableStream: any = null;
 let app_jsx: any = null;
@@ -882,6 +883,40 @@ describe("does not dispatch a pipelined request after Connection: close", () => 
 
     expect(raw).toEndWith("body:/a");
     expect({ handled, responses, closedByServer }).toEqual({ handled: ["/a"], responses: 1, closedByServer: true });
+  });
+
+  it.each([false, true])("behind the response to a CONNECT that is still draining (tls: %p)", async secure => {
+    const handled: string[] = [];
+    const responded = Promise.withResolvers<void>();
+    using server = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      tls: secure ? tls : undefined,
+      fetch(req) {
+        if (req.method !== "CONNECT") return (handled.push(new URL(req.url).pathname), new Response());
+        return new Response(
+          new ReadableStream({
+            type: "direct",
+            pull(controller) {
+              // Many writes, because Windows takes a first send of any size whole.
+              for (let i = 0; i < 16; i++) controller.write(Buffer.alloc(1024 * 1024));
+              controller.close();
+              responded.resolve();
+            },
+          }),
+        );
+      },
+    });
+    const to = { port: server.port!, host: "127.0.0.1" };
+    const client = secure ? nodeTls.connect({ ...to, ca: tls.cert }) : net.connect(to);
+    await once(client, secure ? "secureConnect" : "connect");
+    client.pause().write("CONNECT a:80 HTTP/1.1\r\nHost: a:80\r\n\r\n");
+    await responded.promise;
+    client.write(pipelinedB);
+    // The server has read /b by the time it answers a request sent after it.
+    await fetch(new URL("/probe", server.url), { tls: { ca: tls.cert } });
+    await once(client.resume(), "close");
+    expect(handled).toEqual(["/probe"]);
   });
 
   it.each([
@@ -3667,7 +3702,8 @@ it.concurrent("should work with dispose keyword", async () => {
   let url: URL;
   {
     using server = Bun.serve({
-      port: 0,
+      port: await reservedPort(),
+      hostname: "127.0.0.1",
       fetch() {
         return new Response("OK");
       },
@@ -4116,6 +4152,42 @@ it("allow custom timeout per request", async () => {
 
   const res = await longRequest;
   expect({ status: res.status, body: await res.text() }).toEqual({ status: 200, body: "Hello, World!" });
+});
+
+// Windows resets the sockets of a process that exits unless they were shut down, which drops what the kernel has yet to send.
+it.each([
+  ["Connection: close", 8 * 1024 * 1024],
+  ["stop()", 1],
+])("sends a FIN behind the close_notify of the last tls response (%s, %d bytes)", async (closer, size) => {
+  using server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    tls,
+    fetch(_req, server) {
+      if (closer === "stop()") void server.stop();
+      return new Response(Buffer.alloc(size, "x"));
+    },
+  });
+  const tcp = net.connect({ port: server.port!, host: "127.0.0.1", allowHalfOpen: true });
+  // Nothing of the client's follows the request, so the server is not answering a close_notify or a FIN.
+  let isMute = false;
+  const transport = new Duplex({
+    read() {},
+    write: (chunk, _encoding, callback) => void (isMute ? callback() : tcp.write(chunk, callback)),
+  });
+  tcp.on("data", chunk => transport.push(chunk));
+  const client = nodeTls.connect({ socket: transport, host: "127.0.0.1", ca: tls.cert });
+  try {
+    const header = closer === "stop()" ? "" : closer + "\r\n";
+    client.write(`GET / HTTP/1.1\r\nHost: x\r\n${header}\r\n`);
+    let received = 0;
+    client.on("data", chunk => ((isMute = true), (received += chunk.length)));
+    await Promise.all([once(client, "end"), once(tcp, "end")]);
+    expect(received).toBeGreaterThan(size);
+  } finally {
+    client.destroy();
+    tcp.destroy();
+  }
 });
 
 // Not concurrent: a forced sweep moves every socket in this process one tick closer to its timeout.
@@ -5701,92 +5773,6 @@ describe.concurrent("request body backpressure", () => {
   );
 });
 
-it("a direct stream survives a pull() that ends it and runs the event loop until the connection is closed", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `
-      import { runEventLoopUntil } from "bun:internal-for-testing";
-      import net from "node:net";
-      const pulled = Promise.withResolvers();
-      using server = Bun.serve({
-        hostname: "127.0.0.1",
-        port: 0,
-        async fetch() {
-          // From a timer, so that no tick of the socket loop is on the stack.
-          await Bun.sleep(1);
-          return new Response(new ReadableStream({
-            type: "direct",
-            pull(controller) {
-              controller.write("body");
-              controller.end();
-              let waited = false;
-              runEventLoopUntil(closed.then(() => void (waited = true)));
-              pulled.resolve(waited);
-            },
-          }));
-        },
-      });
-      const client = net.connect(server.port, "127.0.0.1").on("error", () => {}).resume();
-      const closed = new Promise(resolve => client.on("close", resolve));
-      client.write("GET / HTTP/1.1\\r\\nHost: a\\r\\nConnection: close\\r\\n\\r\\n");
-      console.log(await pulled.promise, server.pendingRequests);
-      `,
-    ],
-    env: bunEnv,
-    stdout: "pipe",
-    stderr: "inherit",
-  });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(stdout).toBe("true 0\n");
-  expect(exitCode).toBe(0);
-});
-
-it.each(["http", "https"])(
-  "a request keeps its head and body while its handler runs the event loop (%s)",
-  async protocol => {
-    const message = (name: string) =>
-      `POST /${name} HTTP/1.1\r\nHost: a\r\nX-Name: ${name}\r\nContent-Length: 1\r\n\r\n${name}`;
-    const otherArrived = Promise.withResolvers<void>();
-    const seen = Promise.withResolvers<string[]>();
-    let requests = 0;
-    using server = serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      tls: protocol === "https" ? tls : undefined,
-      async fetch(req) {
-        if (req.method === "GET") return new Response();
-        if (requests++) {
-          otherArrived.resolve();
-          return new Response();
-        }
-        other.write(message("b"));
-        runEventLoopUntil(otherArrived.promise);
-        seen.resolve([`${requests} requests`, req.url, req.headers.get("x-name")!, await req.text()]);
-        return new Response();
-      },
-    });
-    async function open() {
-      const options = { port: server.port!, host: "127.0.0.1", rejectUnauthorized: false };
-      const socket = protocol === "https" ? nodeTls.connect(options) : net.connect(options);
-      await once(socket, protocol === "https" ? "secureConnect" : "connect");
-      return socket;
-    }
-    const [first, other] = await Promise.all([open(), open()]);
-    try {
-      // A nested libuv tick doesn't see the events that the outer one has collected, so the server ends this handshake first.
-      other.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
-      await once(other, "data");
-      first.write(message("a"));
-      expect(await seen.promise).toEqual(["2 requests", `${protocol}://a/a`, "a", "a"]);
-    } finally {
-      first.destroy();
-      other.destroy();
-    }
-  },
-);
-
 // https://github.com/oven-sh/bun/issues/32469
 it("type: direct stream awaiting flush(true) under backpressure does not re-enter pull", async () => {
   const CHUNK = Buffer.alloc(256 * 1024, 67);
@@ -6789,87 +6775,6 @@ describe("requests pipelined behind a pending response", () => {
     handler.release("/hold/2");
     expect(await client.responses(3)).toEqual([ok("/hold/1"), ok("/hold/2"), ok("/last")]);
     expect(client.closed).toBe(false);
-  });
-
-  describe.each([
-    ["http", false],
-    ["https", true],
-  ] as const)("keeps the order of the wire while a handler runs the event loop (%s)", (_, secure) => {
-    const post = (framing: string) => `POST /waits HTTP/1.1\r\nHost: x\r\n${framing}\r\n\r\n`;
-    const large = Buffer.alloc(2 * 1024 * 1024, "0123456789").toString();
-    it.each([
-      ["a request", get("/waits") + get("/2"), get("/3"), ["/waits", "/2", "/3"]],
-      ["a request, in a replay", get("/slow") + get("/waits") + get("/2"), get("/3"), ["/slow", "/waits", "/2", "/3"]],
-      ["the rest of a head", get("/waits") + get("/2").slice(0, 9), get("/2").slice(9), ["/waits", "/2"]],
-      ["the rest of the body", post("Content-Length: 4") + "12", "34" + get("/2"), ["/waits1234", "/2"]],
-      ["a chunked body", post("Transfer-Encoding: chunked"), "4\r\n1234\r\n0\r\n\r\n", ["/waits1234"]],
-      ["more than a read holds", post(`Content-Length: ${large.length}`), large, ["/waits" + large]],
-      ["the end of the stream", post("Content-Length: 4") + "1234", null, ["/waits1234"]],
-    ])("and gets %s", async (_, first, later, expected) => {
-      using server = serve({
-        port: 0,
-        hostname: "127.0.0.1",
-        tls: secure ? tls : undefined,
-        async fetch(req, server) {
-          const path = new URL(req.url).pathname;
-          if (path === "/slow") await probe(server);
-          if (path === "/waits") {
-            later === null ? client.end() : client.write(later);
-            runEventLoopUntil(probe(server));
-          }
-          return new Response(path + (await req.text()));
-        },
-      });
-      using client = await connectRaw(server, secure);
-      client.write(first);
-      const bodies = (await client.responses(expected.length)).map(response => response.body);
-      expect(bodies.map(Bun.hash)).toEqual(expected.map(Bun.hash));
-    });
-
-    it("and leaves the idle timer off for a request whose body is complete", async () => {
-      using server = serve({
-        port: 0,
-        hostname: "127.0.0.1",
-        tls: secure ? tls : undefined,
-        idleTimeout: 4,
-        async fetch(req, server) {
-          if (req.method === "GET") return echoPath(req);
-          runEventLoopUntil(probe(server));
-          const body = await req.text();
-          await probe(server);
-          sweepSocketTimers(3);
-          return new Response(body);
-        },
-      });
-      using client = await connectRaw(server, secure);
-      // The writable event that follows a TLS handshake arms the timer.
-      client.write(get("/first"));
-      await client.responses(1);
-      client.write(post("Content-Length: 4") + "1234");
-      expect(await client.responses(2)).toEqual([ok("/first"), ok("1234")]);
-    });
-
-    it("and gets frames for the WebSocket that it becomes", async () => {
-      const text = (letter: string) => Buffer.from([0x81, 0x81, 0, 0, 0, 0, letter.charCodeAt(0)]);
-      using server = serve({
-        port: 0,
-        hostname: "127.0.0.1",
-        tls: secure ? tls : undefined,
-        fetch(req, server) {
-          if (!req.headers.has("upgrade")) return echoPath(req);
-          client.write(text("b"));
-          runEventLoopUntil(probe(server));
-          server.upgrade(req);
-        },
-        websocket: { message: (ws, message) => void ws.send(message) },
-      });
-      using client = await connectRaw(server, secure);
-      const upgrade =
-        "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
-      client.write(Buffer.concat([Buffer.from(get("/", upgrade)), text("a")]));
-      await client.until(() => /\r\n\r\n.{6}$/s.test(client.reply));
-      expect(client.reply).toEndWith("\r\n\r\n\x81\x01a\x81\x01b");
-    });
   });
 
   it("holds a request that arrives in a later read", async () => {

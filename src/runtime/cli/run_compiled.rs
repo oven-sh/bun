@@ -1,3 +1,4 @@
+use bun_sort::{SharedSort, SortByNumber};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
@@ -149,7 +150,7 @@ pub(crate) fn start(ctx: Context<'_>, entry_points: Vec<Box<[u8]>>, test_file_co
         if shares_process {
             let replaced = &mut aot.replaced_by_tests.builtins;
             replaced.extend(bun_aot::builtins::lists_laid_anew_between_test_files());
-            replaced.sort_unstable();
+            replaced.sort_numbers();
             replaced.dedup();
         }
     }
@@ -167,9 +168,8 @@ pub(crate) fn start(ctx: Context<'_>, entry_points: Vec<Box<[u8]>>, test_file_co
         })));
     }
 
-    let mut said_before_the_build = bun_ast::Log::init();
-    // SAFETY: nothing else borrows the log in front of the build.
-    unsafe { ctx.log_mut() }.append_to(&mut said_before_the_build);
+    let said_before_the_build = bun_ast::Log::init();
+    ctx.log.append_to(&said_before_the_build);
 
     let mut entry_points = entry_points;
     if has_globals_of_vitest {
@@ -192,30 +192,27 @@ pub(crate) fn start(ctx: Context<'_>, entry_points: Vec<Box<[u8]>>, test_file_co
     let outcome = match compile_from_context(&mut *ctx, product) {
         Err(error) => {
             print_log(&said_before_the_build);
-            print_log(ctx.log_ref());
+            print_log(ctx.log);
             Output::err_generic("{}", (BStr::new(error.name()),));
             exit_or_wait_for_change(watched)
         }
         Ok(Err(failure)) => {
-            // SAFETY: nothing else borrows the log behind a build.
-            let log = unsafe { ctx.log_mut() };
-            if !log.has_errors() {
-                log.add_error_fmt(None, bun_ast::Loc::EMPTY, format_args!("the build failed"));
+            if !ctx.log.has_errors() {
+                ctx.log
+                    .add_error_fmt(None, bun_ast::Loc::EMPTY, format_args!("the build failed"));
             }
             let target = &ctx.bundler_options.compile_target;
             print_log(&said_before_the_build);
-            print_failure(ctx.log_ref(), RequestOrigin::BuildFlag, target, &failure);
+            print_failure(ctx.log, RequestOrigin::BuildFlag, target, &failure);
             exit_or_wait_for_change(watched)
         }
         Ok(Ok(outcome)) => outcome,
     };
     // A program forked this process, and what goes to its stderr is the program's to read. One that reads nothing would leave it waiting in write().
     if env_var::NODE_CHANNEL_FD.get().is_some() {
-        // SAFETY: nothing else borrows the log behind a build.
-        let messages = &mut unsafe { ctx.log_mut() }.msgs;
-        messages.retain(|message| message.kind == bun_ast::Kind::Err);
+        (ctx.log.msgs).with_taken(|msgs| msgs.retain(|message| message.kind == bun_ast::Kind::Err));
     }
-    print_log(ctx.log_ref());
+    print_log(ctx.log);
     // A run from the sources has no image to say which names the files add to built-in objects.
     #[cfg(unix)]
     let program = outcome.unnamed_file.map(Program::Written);
@@ -350,20 +347,16 @@ pub(crate) fn log_account_of_process(who: core::fmt::Arguments<'_>) {
     #[cfg(unix)]
     if env_var::BUN_JSC_logAOTPhaseTimes.get() == Some(true) {
         let usage_of = |who: libc::c_int| {
-            let mut usage = core::mem::MaybeUninit::<libc::rusage>::zeroed();
-            // SAFETY: all zeroes is a valid `rusage`, and the kernel writes one.
-            unsafe {
-                libc::getrusage(who, usage.as_mut_ptr());
-                usage.assume_init()
-            }
+            let mut usage: libc::rusage = bun_core::ffi::zeroed();
+            bun_sys::c::getrusage(who, &mut usage);
+            usage
         };
         let (own, children) = (usage_of(libc::RUSAGE_SELF), usage_of(libc::RUSAGE_CHILDREN));
         let mut main_thread = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        // SAFETY: the kernel writes the time into it.
-        unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &raw mut main_thread) };
+        bun_core::ffi::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut main_thread);
         let ms = |time: libc::timeval| time.tv_sec as i64 * 1000 + time.tv_usec as i64 / 1000;
         bun_core::print_errorln!(
             "AOT account | {} | wall {} ms | user {} ms | system {} ms | main thread {} ms | waited for: user {} ms | system {} ms | minor faults {} | major faults {} | switches of its own will {} | against it {} | peak {} MB",
@@ -515,7 +508,7 @@ fn write_check_result(watched: Option<&WatchedFiles>, names_added: &[(u32, Vec<u
     let mut paths = watched.map_or_else(Vec::new, |watched| {
         core::mem::take(&mut *watched.paths.lock())
     });
-    paths.sort_unstable();
+    paths.shared_sort();
     paths.dedup();
     let mut result = Vec::new();
     for path in paths {
@@ -580,7 +573,7 @@ const NO_DESCRIPTOR: &[u8] = b"-";
 #[inline(never)]
 pub(crate) fn print_failure_and_exit(ctx: &ContextData, failure: &CompileFailure) -> ! {
     exit_with_failure(
-        ctx.log_ref(),
+        ctx.log,
         RequestOrigin::BuildFlag,
         &ctx.bundler_options.compile_target,
         failure,
@@ -1146,11 +1139,11 @@ pub(crate) fn load_program_file() -> bun_standalone_graph::Result<Option<&'stati
     Ok(graph)
 }
 
-pub(crate) fn graph() -> Option<&'static dyn bun_resolver::StandaloneModuleGraph> {
+pub(crate) fn graph() -> Option<&'static Graph> {
     if !runs_compiled_code() {
         return None;
     }
-    Some(Graph::get_ref()?)
+    Graph::get_ref()
 }
 
 /// The compiled program, to pass on to the workers of `bun test --parallel`.
@@ -1450,7 +1443,7 @@ pub(crate) fn find_why_askers_are_of_product(refusals: &[Vec<u8>]) -> Vec<(Vec<u
             place.rsplitn(3, |&byte| byte == b':').nth(2)
         })
         .collect();
-    askers.sort_unstable();
+    askers.shared_sort();
     askers.dedup();
     if askers.is_empty() {
         return Vec::new();

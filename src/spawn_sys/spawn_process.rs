@@ -355,11 +355,10 @@ impl Default for SpawnOptions<'_> {
 /// the spawn-sys layer leaf. Re-exported up through `bun_spawn::process` →
 /// `bun_runtime::api::{bun_process, JscSubprocess}` → `shell::subproc`.
 ///
-/// `EnumSetType` is load-bearing for `closed: EnumSet<StdioKind>` on both
-/// `Subprocess` and `ShellSubprocess`; `IntoStaticStr` for close-IO logging.
+/// `EnumSetType` is load-bearing for `Subprocess::closed`.
 /// (`EnumSetType` auto-supplies `Copy + Clone + Eq + PartialEq`; do not add
 /// `#[repr(u8)]` — the derive forbids it, and no caller casts `as u8`.)
-#[derive(enumset::EnumSetType, Debug, strum::IntoStaticStr)]
+#[derive(enumset::EnumSetType, Debug)]
 #[enumset(repr = "u8")]
 pub enum StdioKind {
     Stdin,
@@ -882,6 +881,14 @@ pub fn spawn_process_posix(
                         Ok(p) => p,
                         Err(e) => return Ok(Err(e)),
                     };
+
+                // As for stdin, stdout and stderr, but both ends read and write.
+                #[cfg(target_os = "macos")]
+                for fd in fds {
+                    use bun_sys::net::setsockopt_int;
+                    let _ = setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_RCVBUF, 1024 * 512);
+                    let _ = setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_SNDBUF, 1024 * 512);
+                }
 
                 cleanup.to_close_at_end.push(File::from_fd(fds[1]));
                 extra_fds.push(ExtraPipe::OwnedFd(File::from_fd(fds[0])));

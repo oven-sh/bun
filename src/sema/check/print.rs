@@ -350,6 +350,7 @@ impl Checker<'_, '_> {
             _ => SignatureKind::Call,
         };
         let flags = IGNORE_ERRORS | WRITE_TYPE_PARAMETERS_IN_QUALIFIED_NAME;
+        self.printing_closes_cycles = !self.reprinting;
         let mut text = with_printer(self, None, None, flags, |printer| {
             printer.never_ascii_escape = true;
             printer.signature_to_text(signature, kind, b"", false, None)
@@ -601,6 +602,8 @@ pub(super) fn type_to_string_with(
 ) -> Vec<u8> {
     let counts = !checker.reprinting;
     if counts && checker.serialization_level >= super::sink::MAX_SERIALIZATION_LEVEL {
+        // Printing the type could have closed a cycle.
+        checker.discard_task_unless_first();
         return b"?".to_vec();
     }
     let no_truncation = checker.files().options.no_error_truncation || flags & NO_TRUNCATION != 0;
@@ -4320,7 +4323,7 @@ impl<'p, 's> Printer<'_, 'p, 's> {
                 None => ((1, (false, 0, 0), name), prop),
             });
         }
-        keyed.shared_sort_by(|a, b| a.0.cmp(&b.0));
+        keyed.shared_sort_by_as_go(|a, b| a.0.cmp(&b.0));
         keyed.into_iter().map(|entry| entry.1).collect()
     }
 

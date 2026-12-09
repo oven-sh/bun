@@ -3,7 +3,6 @@ import { connect, fileURLToPath, SocketHandler, spawn } from "bun";
 import {
   createSocketPair,
   putBoringSSLErrorForTesting,
-  runEventLoopUntil,
   setSocketOptions,
   socketFaultInjection,
   sweepSocketTimers,
@@ -2025,13 +2024,15 @@ describe("TLS write() that ends short while another TLS socket is stalled", () =
         if (!socket.data.stalled) peerClosed.resolve();
       },
     };
+    const opened = new Set<object>();
     const side = (handlers: typeof writer | typeof reader) => ({
       data() {},
       error() {},
       ...handlers,
       open(socket: Socket<Pair>) {
-        // The first connection is the stalled pair.
-        socket.data ??= { stalled: sockets.length < 2 };
+        // The first connection is the stalled pair. Its reader opens after the handshake, maybe after the next writer.
+        socket.data ??= { stalled: !opened.has(handlers) };
+        opened.add(handlers);
         sockets.push(socket);
       },
     });
@@ -2462,7 +2463,7 @@ it.each([
     while (sweeps < 8 && !heard.length) {
       const before = read;
       peer.write("still here");
-      for (let turn = 0; turn < 1000 && read === before; turn++) await new Promise(resolve => setImmediate(resolve));
+      while (read === before && !heard.length) await new Promise(resolve => setImmediate(resolve));
       sweeps++;
       sweepSocketTimers(1);
     }
@@ -8347,6 +8348,56 @@ describe.concurrent("end(data) larger than the send buffer", () => {
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: "close ETIMEDOUT\n", stderr: "", exitCode: 0 });
   });
 
+  it.skipIf(isWindows || !socketFaultInjection.available())(
+    "a stopped listener outlives that wait when open() throws behind the tail",
+    async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          /* js */ `
+          import { socketFaultInjection } from "bun:internal-for-testing";
+          import { once } from "node:events";
+          import net from "node:net";
+          const closed = Promise.withResolvers();
+          function listen() {
+            let listener = Bun.listen({
+              hostname: "127.0.0.1",
+              port: 0,
+              socket: {
+                open(socket) {
+                  listener = listener.stop();
+                  socketFaultInjection.set({ syscall: "send", action: "short", bytes: 1, repeat: 1 });
+                  socket.end("tail");
+                  socket.flush();
+                  throw new Error("from open()");
+                },
+                data() {},
+                error: (_socket, error) => console.log(error.message),
+                close: () => closed.resolve(),
+              },
+            });
+            return listener.port;
+          }
+          const peer = net.connect({ port: listen(), host: "127.0.0.1", allowHalfOpen: true });
+          let received = "";
+          await once(peer.on("data", chunk => (received += chunk)), "end");
+          Bun.gc(true);
+          peer.end();
+          await closed.promise;
+          console.log(received, "close");
+          `,
+        ],
+        env: bunEnv,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect({ stdout, stderr }).toEqual({ stdout: "from open()\ntail close\n", stderr: "" });
+      expect(exitCode).toBe(0);
+    },
+  );
+
   it("stop(true) delivers what a write() that fell short took", async () => {
     let taken = -1;
     let received = 0;
@@ -9742,65 +9793,4 @@ it.skipIf(!isWindows)("sockets work if only Winsock may open the socket driver",
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
   expect(stdout).toBe("true served served served received received\n");
   expect(exitCode).toBe(0);
-});
-
-// True if the timer fired under the call.
-function tickEventLoop() {
-  let ticked = false;
-  runEventLoopUntil(Bun.sleep(1).then(() => void (ticked = true)));
-  return ticked;
-}
-
-it.skipIf(isWindows)("a nested event-loop tick dispatches the rest of the outer tick's batch", async () => {
-  const [socketFd, socketPeer] = createSocketPair();
-  const [streamFd, streamPeer] = createSocketPair();
-  const received = Promise.withResolvers<void>();
-  using _socket = await Bun.connect({ fd: socketFd, socket: { data: () => received.resolve() } } as any);
-  // The stream polls its fd one-shot, like a subprocess's stdout.
-  const text = new Response(Bun.file(streamFd).stream()).text();
-  await new Promise(resolve => setImmediate(resolve));
-  // Both fds are ready before the next poll, the socket first.
-  writeSync(socketPeer, "x");
-  writeSync(streamPeer, "hi");
-  closeSync(streamPeer);
-  closeSync(socketPeer);
-  await received.promise;
-  // This runs in a microtask under the socket's poll callback, so waiting for the timer ticks the loop from inside it.
-  expect(tickEventLoop()).toBe(true);
-  expect(await text).toBe("hi");
-});
-
-// kqueue reports a socket's read and write filters as two events of one batch, and the loop merges them into one dispatch.
-it.skipIf(isWindows)("a nested event-loop tick doesn't dispatch a socket's writable event again", async () => {
-  const [fd, peerFd] = createSocketPair();
-  const big = Buffer.alloc(4 * 1024 * 1024, "x");
-  const scratch = Buffer.alloc(1024 * 1024);
-  const received = Promise.withResolvers<void>();
-  const ticked = Promise.withResolvers<boolean>();
-  let drains = 0;
-  try {
-    using _socket = await Bun.connect({
-      fd,
-      socket: {
-        open(socket) {
-          // The partial write polls for writable. The peer then makes the socket readable first, writable second.
-          const written = socket.write(big);
-          writeSync(peerFd, "x");
-          for (let read = 0; read < written;) read += readSync(peerFd, scratch);
-        },
-        drain(socket) {
-          if (++drains > 1) return;
-          // Fill the send buffer again, so the socket still polls for writable while the loop ticks from inside this handler.
-          socket.write(big);
-          ticked.resolve(tickEventLoop());
-        },
-        data: () => received.resolve(),
-      },
-    } as any);
-    await received.promise;
-    // The nested tick delivers the data, so this runs inside it. Count the drains once the handler has returned.
-    expect({ ticked: await ticked.promise, drains }).toEqual({ ticked: true, drains: 1 });
-  } finally {
-    closeSync(peerFd);
-  }
 });

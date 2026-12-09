@@ -60,7 +60,7 @@ Once Bun determines a version or version range, it:
 
 With `bun --prefer-offline` (or [`install.prefer = "offline"`](/runtime/bunfig#install-prefer)), Bun resolves versions and tags from the cached registry metadata, however old it is, and only asks the registry for a package that isn't in the cache.
 
-- The first import of a package that isn't cached blocks the thread until the download finishes. Timers and other handlers don't run inside that `require()`, `import()` or `Bun.resolveSync()`.
+- The first import of a package that isn't cached blocks the thread until the download finishes.
 - The import fails if the registry sends nothing for about 30 seconds. `BUN_CONFIG_HTTP_IDLE_TIMEOUT` changes the limit.
 - A package that the registry says doesn't exist (404) isn't requested again for 5 minutes, or less if the response's `Cache-Control` says so. Other failures, such as a 500 or a dropped connection, are retried a few times (a 501 is not), and an import in a later turn of the event loop tries again.
 - When Bun can't write to the cache, as on a read-only file system, cached packages still load. An import that needs a download fails with the reason in a note.

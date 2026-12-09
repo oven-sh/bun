@@ -315,6 +315,8 @@ The summary at the end lists the changes worth a second look:
 
 For a published version, `bun install` takes the dependencies, `bin`, `os` and `cpu` from the registry's metadata, not from the `package.json` in the tarball. Where the two disagree, the summary shows both.
 
+If only one side has a `package.json`, or Bun can't parse one, or a field nests too deep to compare, the summary says so. Bun prints no summary when no file changed, unless you pass `--json`. It leaves these checks out when a path filter excludes `package.json`.
+
 ### On a terminal
 
 Bun compares JavaScript, TypeScript, JSON and CSS by what the code means. It shows JavaScript and TypeScript lines as they are written, and JSON and CSS reformatted, marked `normalized`:

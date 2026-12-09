@@ -13,6 +13,7 @@ use bun_jsc::{
     self as jsc, ArrayBuffer, JSGlobalObject, JSType, JSValue, JsCell, JsRef, JsResult, StringJsc,
 };
 use bun_lsquic_sys::{self as lsquic, PathAddr};
+use bun_ptr::OptionCellExt as _;
 use bun_uws as uws;
 use bun_uws::quic::PassPoint;
 
@@ -136,7 +137,7 @@ impl Default for BindConfig {
 
 impl BindConfig {
     /// Returns the errno of the first option the OS rejects. Node reports that as a bind failure too.
-    fn apply_socket_options(&self, socket: &mut uws::udp::Socket) -> Result<(), c_int> {
+    fn apply_socket_options(&self, socket: &uws::udp::Socket) -> Result<(), c_int> {
         let check = |rc: c_int| match get_us_error::<true>(rc, bun_sys::Tag::setsockopt) {
             Some(err) => Err(c_int::from(err.errno)),
             None => Ok(()),
@@ -167,8 +168,8 @@ pub(crate) struct QuicEndpoint {
     closing: Cell<bool>,
     closed: Cell<bool>,
 
-    /// Null until the endpoint binds or closes. Owns both engines and `udp`.
-    driver: Cell<*mut uws::quic::Driver>,
+    /// `None` until the endpoint binds or closes. Owns both engines and `udp`.
+    driver: Cell<Option<uws::quic::OwnedDriver>>,
     /// Null unless bound. The `peer_ctx` of this endpoint's connections.
     udp: Cell<*mut uws::quic::Udp>,
     bind_config: JsCell<BindConfig>,
@@ -225,25 +226,21 @@ enum FollowUp {
 impl QuicEndpoint {
     /// Creates the driver on first use, so an endpoint that's never used costs the loop nothing.
     fn driver(&self) -> &uws::quic::Driver {
-        if self.driver.get().is_null() {
-            // SAFETY: `free_driver` runs before this endpoint is freed.
-            self.driver.set(unsafe {
-                uws::quic::Driver::create(
-                    uws::Loop::get(),
-                    driver_pass,
-                    core::ptr::from_ref(self).cast_mut().cast(),
-                )
-            });
+        if self.driver.is_none() {
+            self.driver.set(Some(uws::quic::OwnedDriver::new(
+                uws::Loop::get(),
+                driver_pass,
+                core::ptr::from_ref(self).cast_mut().cast(),
+            )));
         }
-        uws::quic::Driver::opaque_ref(self.driver.get())
+        // SAFETY: unchecked invariant of this type: the field is not cleared while a caller uses the result.
+        unsafe { &*self.driver.as_ptr() }.as_deref().unwrap()
     }
 
-    fn free_driver(&self) {
-        let driver = self.driver.replace(null_mut());
-        if !driver.is_null() {
-            // SAFETY: `driver` came from `Driver::create`, and the field no longer has it.
-            unsafe { uws::quic::Driver::free(driver) };
-        }
+    fn udp(&self) -> Option<&uws::quic::Udp> {
+        // SAFETY: `release_native` clears the field before it closes the driver. No caller runs script while it
+        // uses the result.
+        unsafe { self.udp.get().as_ref() }
     }
 
     /// Returns the µs until the next pass is due, or -1.
@@ -277,12 +274,13 @@ impl QuicEndpoint {
         // A session must not end in the middle of a microtask chain.
         let draining = point == PassPoint::AfterMicrotasks;
         let global_ptr = self.global.get();
-        // A pass that's already on the stack flushes at its end. At the other points, one of its callbacks is running the loop.
-        if (draining && self.scope_held()) || global_ptr.is_null() {
+        // A pass that's already on the stack flushes at its end.
+        if self.scope_held() || global_ptr.is_null() {
             return 0;
         }
         // SAFETY: `global_ptr` is the realm that created this endpoint and outlives it.
         let global = unsafe { &*global_ptr };
+        debug_assert!(!global.vm().is_entered() || !global.bun_vm().script_allowed());
         let follow_up_is_due = match (point, self.follow_up.get()) {
             (PassPoint::BeforePoll, FollowUp::Requested) => {
                 self.follow_up.set(FollowUp::AfterNextPoll);
@@ -301,9 +299,9 @@ impl QuicEndpoint {
                 ran = true;
             }
         } else if follow_up_is_due || self.driver().is_pending() || self.next_pass_us() == 0 {
-            let outer = self.defer_closes.replace(draining);
+            self.defer_closes.set(draining);
             self.process(global);
-            self.defer_closes.set(outer);
+            self.defer_closes.set(false);
             ran = true;
         }
         if (ran && point == PassPoint::BeforePoll)
@@ -315,13 +313,17 @@ impl QuicEndpoint {
     }
 }
 
-unsafe extern "C" fn driver_pass(driver: *mut uws::quic::Driver, point: PassPoint) -> c_int {
-    let owner = uws::quic::Driver::opaque_ref(driver).owner();
+extern "C" fn driver_pass(driver: &uws::quic::Driver, point: PassPoint) -> c_int {
     // SAFETY: the owner is the endpoint, which frees the driver before it's freed itself.
-    unsafe { &*owner.cast::<QuicEndpoint>() }.run_driver_pass(point)
+    unsafe { &*driver.owner().cast::<QuicEndpoint>() }.run_driver_pass(point)
 }
 
-extern "C" fn on_recv_error(_socket: *mut uws::udp::Socket, _errno: c_int, _is_errqueue: c_int) {}
+extern "C" fn on_recv_error(
+    _socket: &uws::udp::WithUser<uws::quic::Udp>,
+    _errno: c_int,
+    _is_errqueue: c_int,
+) {
+}
 
 thread_local! {
     /// A server may advertise another local endpoint's address as its
@@ -365,16 +367,16 @@ fn sockaddr_of(storage: &uws::udp::sockaddr_storage) -> &sockaddr {
     unsafe { &*core::ptr::from_ref(storage).cast() }
 }
 
-fn on_data(socket: *mut uws::udp::Socket, packets: uws::udp::Packets<'_>) {
-    let udp = uws::udp::Socket::opaque_mut(socket)
-        .user()
-        .cast::<uws::quic::Udp>();
+fn udp_peer(addr: &PathAddr) -> uws::udp::Peer<'_> {
+    // SAFETY: `PathAddr` has the size and alignment of `sockaddr_in6`, and its family is always initialized.
+    let inet = unsafe { &*core::ptr::from_ref(addr).cast::<uws::udp::InetSockaddr>() };
+    uws::udp::Peer { inet }
+}
+
+fn on_data(socket: &uws::udp::WithUser<uws::quic::Udp>, packets: uws::udp::Packets<'_>) {
+    let udp = socket.user();
     // SAFETY: the owner of the socket's `Udp` is the endpoint, which closes the socket before it's freed.
-    let this = unsafe {
-        &*uws::quic::Udp::opaque_ref(udp)
-            .owner()
-            .cast::<QuicEndpoint>()
-    };
+    let this = unsafe { &*udp.owner().cast::<QuicEndpoint>() };
     let global_ptr = this.global.get();
     if global_ptr.is_null() {
         return;
@@ -806,7 +808,7 @@ impl QuicEndpoint {
             stats: null_mut(),
             closing: Cell::new(false),
             closed: Cell::new(false),
-            driver: Cell::new(null_mut()),
+            driver: Cell::new(None),
             udp: Cell::new(null_mut()),
             bind_config: JsCell::new(bind_config),
             local_addr: Cell::new(PathAddr::default()),
@@ -983,7 +985,7 @@ impl QuicEndpoint {
         }
         let mut err: c_int = 0;
         let cfg = self.bind_config.get();
-        // SAFETY: `cfg.host` is NUL-terminated.
+        // SAFETY: `cfg.host` is NUL-terminated. `on_data` uses the `Udp` only on entry.
         let udp = unsafe {
             self.driver().create_udp(
                 cfg.host.as_ptr().cast(),
@@ -994,13 +996,11 @@ impl QuicEndpoint {
                 on_recv_error,
             )
         };
-        let bound = if udp.is_null() {
-            Err(err)
+        let bound = if let Some(udp) = udp {
+            self.udp.set(udp.as_mut_ptr());
+            cfg.apply_socket_options(udp.socket().unwrap())
         } else {
-            self.udp.set(udp);
-            cfg.apply_socket_options(uws::udp::Socket::opaque_mut(
-                uws::quic::Udp::opaque_ref(udp).socket(),
-            ))
+            Err(err)
         };
         if let Err(errno) = bound {
             this_value.set_js_ref_strong(global);
@@ -1009,7 +1009,7 @@ impl QuicEndpoint {
             self.deliver_endpoint_close(global, CLOSECONTEXT_BIND_FAILURE, errno);
             return Ok(false);
         }
-        let udp = uws::quic::Udp::opaque_ref(udp);
+        let udp = udp.unwrap();
         // SAFETY: `stats` is a `[u64; ENDPOINT_STATS_FIELDS.len()]` that the wrapper keeps alive for as long as `self`.
         unsafe {
             udp.count_sent(
@@ -1473,8 +1473,10 @@ impl QuicEndpoint {
             engine.raw.take();
         }
         self.udp.set(null_mut());
-        if !self.driver.get().is_null() {
-            self.driver().close();
+        if self.driver.is_some() {
+            // SAFETY: `engines` and `udp` are empty. Unchecked invariant of this type: it is not released while an
+            // engine is on the stack.
+            unsafe { self.driver().close() };
         }
         let me = core::ptr::from_ref(self).cast_mut();
         ENDPOINT_REGISTRY.with_borrow_mut(|v| v.retain(|&e| e != me));
@@ -1540,7 +1542,7 @@ impl QuicEndpoint {
         );
         self.this_value.with_mut(|r| r.downgrade());
         self.vtable.set(None);
-        self.free_driver();
+        self.driver.set(None);
     }
 
     fn check_open(&self, global: &JSGlobalObject) -> JsResult<()> {
@@ -1686,7 +1688,7 @@ impl QuicEndpoint {
         // `apply_options`, which reads own data properties of an object that quic.ts builds, so no
         // script runs there.
         let conn = unsafe {
-            let conn = uws::quic::Udp::opaque_ref(self.udp.get()).connect(
+            let conn = self.udp().unwrap().connect(
                 engine.raw.get().cast(),
                 remote.as_ptr().cast(),
                 tls.raw(),
@@ -1758,13 +1760,11 @@ impl QuicEndpoint {
         self.schedule_process();
         self.sessions.with_mut(|v| v.push(session));
         self.add_stat(IDX_STATS_CLIENT_SESSIONS, 1);
-        let socket = uws::quic::Udp::opaque_ref(self.udp.get()).socket();
-        if !socket.is_null() {
-            uws::udp::Socket::opaque_mut(socket).send(
-                &[probe.as_ptr()],
-                &[probe.len()],
-                &[remote.as_ptr().cast()],
-            );
+        if let Some(socket) = self.udp().unwrap().socket() {
+            socket.send(&[uws::udp::Datagram {
+                payload: probe.as_slice().into(),
+                address: udp_peer(&remote),
+            }]);
             self.add_stat(IDX_STATS_PACKETS_SENT, 1);
             self.add_stat(IDX_STATS_BYTES_SENT, probe.len() as u64);
         }
@@ -1827,6 +1827,14 @@ impl QuicEndpoint {
         if self.this_value.get().is_empty() {
             this_value.set_js_ref_strong(cx.global());
         }
+        for session in self.sessions.get().clone() {
+            let is_queued = self.pending_new_sessions.get().contains(&session);
+            if let Some(session) = self.live_session(session)
+                && (is_queued || session.waits_for_client_hello())
+            {
+                session.refuse(QUIC_TRANSPORT_CONNECTION_REFUSED);
+            }
+        }
         if self.sessions.get().is_empty() && self.engine_conn_count() == 0 {
             self.finish_close();
         } else {
@@ -1837,7 +1845,7 @@ impl QuicEndpoint {
     pub(crate) fn release_socket(&self, _: &mut JsScope<'_>) {
         self.pending_endpoint_close.set(false);
         self.teardown();
-        self.free_driver();
+        self.driver.set(None);
         self.poll_ref.disable();
     }
 
@@ -1942,6 +1950,6 @@ impl Drop for QuicEndpoint {
     fn drop(&mut self) {
         self.detach_for_finalize();
         self.release_native();
-        self.free_driver();
+        self.driver.set(None);
     }
 }

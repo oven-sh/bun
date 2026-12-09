@@ -1,4 +1,5 @@
 use bun_removable_features::{Feature, FeatureSet};
+use bun_sort::SharedSort;
 
 use crate::error::TrimRequestError;
 use crate::model::{
@@ -93,7 +94,7 @@ pub(crate) fn resolve_wanted_groups(
         groups.push(english);
         fallback = Some(LocaleFallback::English(LocaleTag(tag.clone())));
     }
-    groups.sort_unstable();
+    groups.shared_sort();
     groups.dedup();
     Ok((WantedLocaleGroups::Listed(groups), fallback))
 }

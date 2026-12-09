@@ -8,8 +8,10 @@
 //! `WebCore::ScriptExecutionContext` does the same for `ActiveDOMObject`s, and
 //! owns the Rust context of a graph.
 
+use core::marker::PhantomData;
 use core::ptr;
 
+use bun_core::IntrusiveField;
 use bun_event_loop::EventLoopTimer::{Clock, EventLoopTimer, OwnedTimer, Tag};
 
 use crate::abort_signal::WebCore__AbortSignal__addListener;
@@ -348,10 +350,21 @@ pub struct AbortHandle {
     only_waits_to_be_closed: core::cell::Cell<bool>,
 }
 
+/// An [`AbortHandle`] whose callback is `O::on_abort`.
+#[repr(transparent)]
+pub struct AbortHandleOf<O>(AbortHandle, PhantomData<fn() -> O>);
+
+impl<O> core::ops::Deref for AbortHandleOf<O> {
+    type Target = AbortHandle;
+
+    fn deref(&self) -> &AbortHandle {
+        &self.0
+    }
+}
+
 impl AbortHandle {
-    /// The handle `O` embeds (at the field [`AbortHandleOwner::abort_handle`] names).
-    pub const fn for_owner<O: AbortHandleOwner>() -> Self {
-        Self {
+    pub const fn for_owner<O: AbortHandleOwner>() -> AbortHandleOf<O> {
+        let handle = Self {
             prev: JsCell::new(ptr::null_mut()),
             next: JsCell::new(ptr::null_mut()),
             context: JsCell::new(ptr::null()),
@@ -359,7 +372,8 @@ impl AbortHandle {
             signal: JsCell::new(None),
             context_stopped: core::cell::Cell::new(false),
             only_waits_to_be_closed: core::cell::Cell::new(false),
-        }
+        };
+        AbortHandleOf(handle, PhantomData)
     }
 
     pub fn set_only_waits_to_be_closed(&self) {
@@ -470,36 +484,18 @@ impl Drop for AbortHandle {
 /// Implemented by the owner that embeds an [`AbortHandle`]; gives it
 /// [`arm_owner`](AbortHandle::arm_owner) / [`follow_owner`](AbortHandle::follow_owner)
 /// with the container-of recovery written once. Use [`impl_abort_handle_owner!`].
-pub trait AbortHandleOwner: Sized {
-    /// What keeps the owner alive while [`on_abort`](Self::on_abort) runs.
-    type KeepAlive;
-
-    /// # Safety
-    /// `this` is live.
-    unsafe fn abort_handle(this: *mut Self) -> *mut AbortHandle;
-
-    /// SAFETY: `this` is live. Taken before anything else runs.
-    unsafe fn keep_alive(this: *mut Self) -> Self::KeepAlive;
-
-    /// # Safety
-    /// `handle` came from [`abort_handle`](Self::abort_handle) of a live `Self`.
-    unsafe fn from_abort_handle(handle: *mut AbortHandle) -> *mut Self;
-
+pub trait AbortHandleOwner: IntrusiveField<AbortHandleOf<Self>> {
     /// JS thread. `this` may free itself.
     ///
     /// # Safety
-    /// `this` is live.
+    /// `this` is live and is the pointer passed to [`arm_owner`](AbortHandle::arm_owner).
     unsafe fn on_abort(this: *mut Self, cause: AbortCause);
 }
 
 impl AbortHandle {
     unsafe fn owner_aborted<O: AbortHandleOwner>(handle: *mut AbortHandle, cause: AbortCause) {
         // SAFETY: armed/followed through `*_owner::<O>`, so `handle` is `O`'s field.
-        unsafe {
-            let owner = O::from_abort_handle(handle);
-            let _keep_alive = O::keep_alive(owner);
-            O::on_abort(owner, cause)
-        }
+        unsafe { O::on_abort(O::from_field_ptr(handle.cast()), cause) }
     }
 
     /// Join `context` (JS thread): from here until the handle is disarmed,
@@ -509,7 +505,7 @@ impl AbortHandle {
     /// `owner` is live and heap-pinned until its handle is disarmed or dropped.
     pub unsafe fn arm_owner<O: AbortHandleOwner>(owner: *mut O, context: &ScriptExecutionContext) {
         // SAFETY: fn contract.
-        unsafe { Self::arm(O::abort_handle(owner), context) }
+        unsafe { Self::arm(O::field_of(owner).cast(), context) }
     }
 
     /// `O::on_abort(owner, ..)` also runs when `signal` fires; before this
@@ -519,34 +515,18 @@ impl AbortHandle {
     /// As [`arm_owner`](Self::arm_owner).
     pub unsafe fn follow_owner<O: AbortHandleOwner>(owner: *mut O, signal: AbortSignalRef) {
         // SAFETY: fn contract.
-        unsafe { Self::follow(O::abort_handle(owner), signal) }
+        unsafe { Self::follow(O::field_of(owner).cast(), signal) }
     }
 }
 
 /// `impl_abort_handle_owner!(Owner, field, |this, cause| body)`: `Owner` embeds
-/// an [`AbortHandle`] at `field`; `body` is [`AbortHandleOwner::on_abort`].
+/// an [`AbortHandleOf`] at `field`; `body` is [`AbortHandleOwner::on_abort`].
 /// Generic owners: `impl_abort_handle_owner!([const N: bool] Owner<N>, field, ..)`.
 #[macro_export]
 macro_rules! impl_abort_handle_owner {
-    ([$($generics:tt)*] $Owner:ty, $field:ident, keep_alive = |$pinned:ident| -> $KeepAlive:ty $pin:block, |$this:ident, $cause:ident| $body:expr) => {
+    ([$($generics:tt)*] $Owner:ty, $field:ident, |$this:ident, $cause:ident| $body:expr) => {
+        ::bun_core::intrusive_field!([$($generics)*] $Owner, $field: $crate::AbortHandleOf<Self>);
         impl<$($generics)*> $crate::script_execution_context::AbortHandleOwner for $Owner {
-            type KeepAlive = $KeepAlive;
-            #[inline]
-            unsafe fn abort_handle(
-                this: *mut Self,
-            ) -> *mut $crate::script_execution_context::AbortHandle {
-                // SAFETY: caller contract — `this` is live.
-                unsafe { ::core::ptr::addr_of_mut!((*this).$field) }
-            }
-            #[inline]
-            unsafe fn keep_alive($pinned: *mut Self) -> $KeepAlive $pin
-            #[inline]
-            unsafe fn from_abort_handle(
-                handle: *mut $crate::script_execution_context::AbortHandle,
-            ) -> *mut Self {
-                // SAFETY: caller contract — `handle` addresses `Self.$field`.
-                unsafe { ::bun_core::from_field_ptr!(Self, $field, handle) }
-            }
             unsafe fn on_abort(
                 $this: *mut Self,
                 $cause: $crate::script_execution_context::AbortCause,
@@ -554,12 +534,6 @@ macro_rules! impl_abort_handle_owner {
                 $body
             }
         }
-    };
-    ([$($generics:tt)*] $Owner:ty, $field:ident, |$this:ident, $cause:ident| $body:expr) => {
-        $crate::impl_abort_handle_owner!([$($generics)*] $Owner, $field, keep_alive = |_this| -> () {}, |$this, $cause| $body);
-    };
-    ($Owner:ty, $field:ident, keep_alive = |$pinned:ident| -> $KeepAlive:ty $pin:block, |$this:ident, $cause:ident| $body:expr) => {
-        $crate::impl_abort_handle_owner!([] $Owner, $field, keep_alive = |$pinned| -> $KeepAlive $pin, |$this, $cause| $body);
     };
     ($Owner:ty, $field:ident, |$this:ident, $cause:ident| $body:expr) => {
         $crate::impl_abort_handle_owner!([] $Owner, $field, |$this, $cause| $body);

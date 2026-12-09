@@ -11,6 +11,7 @@
 #include <JavaScriptCore/JSFunction.h>
 #include "JSFetchHeaders.h"
 #include "HTTPLatin1String.h"
+#include "_libusockets.h"
 #include <bun-uws/src/App.h>
 #include <bun-uws/src/Http3Response.h>
 #include <bun-uws/src/Http2Context.h>
@@ -51,8 +52,9 @@ static String headerValueString(NodeHTTPRequestHeaderValues& remembered, HTTPHea
 }
 
 // The next [u32 nameLen][u32 valueLen][name][value] of what capture_headers (NodeHTTPResponse.rs) captured.
-static bool nextCapturedHeader(const uint8_t* data, size_t length, size_t& offset, std::span<const Latin1Character>& name, std::span<const Latin1Character>& value)
+static bool nextCapturedHeader(FfiSlice<uint8_t> section, size_t& offset, std::span<const Latin1Character>& name, std::span<const Latin1Character>& value)
 {
+    auto [data, length] = section;
     if (offset + 8 > length)
         return false;
     const uint32_t nameLen = static_cast<uint32_t>(data[offset]) | (static_cast<uint32_t>(data[offset + 1]) << 8)
@@ -72,7 +74,7 @@ static bool nextCapturedHeader(const uint8_t* data, size_t length, size_t& offse
 // order of the request. Answers undefined for the requests where it makes something else, which the caller
 // (NodeHTTPResponse.headersObject, for the `headers` getter) then builds from rawHeaders: a repeated name, a
 // Set-Cookie (an array), a name that Object.prototype has too (it reads through), a name that is an index.
-extern "C" EncodedJSValue Bun__NodeHTTP__buildHeadersObject(JSC::JSGlobalObject* globalObject, const uint8_t* data, size_t length)
+extern "C" EncodedJSValue Bun__NodeHTTP__buildHeadersObject(JSC::JSGlobalObject* globalObject, FfiSlice<uint8_t> section)
 {
     auto& vm = JSC::getVM(globalObject);
     std::span<const Latin1Character> nameBytes, valueBytes;
@@ -86,7 +88,7 @@ extern "C" EncodedJSValue Bun__NodeHTTP__buildHeadersObject(JSC::JSGlobalObject*
     // Past these, the object being built tells that an unknown name is repeated.
     std::array<std::span<const Latin1Character>, 8> otherNames;
     size_t otherNameCount = 0;
-    for (size_t offset = 0; nextCapturedHeader(data, length, offset, nameBytes, valueBytes);) {
+    for (size_t offset = 0; nextCapturedHeader(section, offset, nameBytes, valueBytes);) {
         HTTPHeaderName name;
         if (!WebCore::findHTTPHeaderName(StringView(nameBytes), name)) {
             // The parser lets nothing but a token through as a field name (src/http1/request), so lowercasing
@@ -115,7 +117,7 @@ extern "C" EncodedJSValue Bun__NodeHTTP__buildHeadersObject(JSC::JSGlobalObject*
     JSObject* headers = constructEmptyObject(globalObject, objectPrototype, inlineCapacity);
 
     size_t index = 0;
-    for (size_t offset = 0; nextCapturedHeader(data, length, offset, nameBytes, valueBytes); index++) {
+    for (size_t offset = 0; nextCapturedHeader(section, offset, nameBytes, valueBytes); index++) {
         Identifier identifier;
         JSValue value;
         if (names[index] == otherName) {
@@ -154,7 +156,7 @@ static JSString* sameHeaderValue(VM& vm, JSObject* headers, const Identifier& na
 // touches req.rawHeaders, or req.headers of a request that Bun__NodeHTTP__buildHeadersObject
 // leaves to JS (via NodeHTTPResponse.takeRawHeaders). `encodedHeaders` is req.headers when
 // that was read first: built from these bytes, it has the value strings already.
-extern "C" EncodedJSValue Bun__NodeHTTP__buildRawHeadersArray(JSC::JSGlobalObject* globalObject, const uint8_t* data, size_t length, EncodedJSValue encodedHeaders)
+extern "C" EncodedJSValue Bun__NodeHTTP__buildRawHeadersArray(JSC::JSGlobalObject* globalObject, FfiSlice<uint8_t> section, EncodedJSValue encodedHeaders)
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -169,7 +171,7 @@ extern "C" EncodedJSValue Bun__NodeHTTP__buildRawHeadersArray(JSC::JSGlobalObjec
         headers = nullptr;
 
     std::span<const Latin1Character> nameBytes, valueBytes;
-    for (size_t offset = 0; nextCapturedHeader(data, length, offset, nameBytes, valueBytes);) {
+    for (size_t offset = 0; nextCapturedHeader(section, offset, nameBytes, valueBytes);) {
         HTTPHeaderName name;
         JSString* jsValue = nullptr;
         JSString* nameString = nullptr;
@@ -220,7 +222,7 @@ static constexpr uWS::NodeHttpSocketHooks nodeHttpSocketHooks = {
     .onReadParsed = [](void* socketData) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onReadParsed(); },
     .onParseFailed = [](void* socketData) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->detachParserIfDue(); },
     .onUnheardRead = [](void* socketData) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onUnheardRead(); },
-    .onUpgradeBodyEnded = [](void* socketData) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onUpgradeBodyEnded(); },
+    .onUpgradeBodyEnded = [](void* socketData, const char* head, size_t headLength) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onUpgradeBodyEnded({ reinterpret_cast<const uint8_t*>(head), headLength }); },
     .onHandshake = [](void* socketData, int success, us_bun_verify_error_t verifyError) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onHandshake(success, verifyError); },
     .onPeerEnded = [](void* socketData) { return reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->onPeerEnded(); },
     .halfCloseAfterDrain = [](void* socketData) { reinterpret_cast<JSNodeHTTPServerSocket*>(socketData)->halfCloseAfterDrain(); },
@@ -235,12 +237,12 @@ extern "C" void NodeHTTP_assignOnNodeJSCompat(bool is_ssl, void* uws_app)
     }
 }
 
-extern "C" void NodeHTTP_setUsingCustomExpectHandler(bool is_ssl, void* uws_app, bool value)
+extern "C" void NodeHTTP_setUsingCustomExpectHandler(const uws_any_app_t* app, bool value)
 {
-    if (is_ssl) {
-        reinterpret_cast<uWS::TemplatedApp<true>*>(uws_app)->setUsingCustomExpectHandler(value);
+    if (app->ssl) {
+        reinterpret_cast<uWS::TemplatedApp<true>*>(app->app)->setUsingCustomExpectHandler(value);
     } else {
-        reinterpret_cast<uWS::TemplatedApp<false>*>(uws_app)->setUsingCustomExpectHandler(value);
+        reinterpret_cast<uWS::TemplatedApp<false>*>(app->app)->setUsingCustomExpectHandler(value);
     }
 }
 
@@ -563,8 +565,11 @@ private:
     WTF::Vector<String> m_converted;
 };
 
-template<bool isSSL>
-static bool tryWriteWholeResponse(uWS::HttpResponse<isSSL>* response, std::string_view status, JSC::JSArray* pairs, uint32_t autoHeaderBits, uint32_t keepAliveTimeoutSecs, std::string_view body)
+enum class BodyPart : uint8_t { Whole,
+    First };
+
+template<BodyPart part, bool isSSL>
+static bool tryWriteHeadAndBody(uWS::HttpResponse<isSSL>* response, std::string_view status, JSC::JSArray* pairs, uint32_t autoHeaderBits, uint32_t keepAliveTimeoutSecs, std::string_view body)
 {
     using Data = uWS::HttpResponseData<isSSL>;
     ResponseHead head(status, autoHeaderBits, keepAliveTimeoutSecs);
@@ -578,6 +583,12 @@ static bool tryWriteWholeResponse(uWS::HttpResponse<isSSL>* response, std::strin
         | Data::HTTP_FRAMING_DECIDED | Data::HTTP_NODE_HAS_RESPONSE_TRAILERS;
     if ((state & framedOtherwise) || httpResponseData->offset)
         return false;
+    // Without a Content-Length, the parts of a body are chunks.
+    if constexpr (part == BodyPart::First) {
+        if (!(state & Data::HTTP_WROTE_CONTENT_LENGTH_HEADER))
+            return false;
+        state |= Data::HTTP_WRITE_CALLED;
+    }
 
     char digits[uWS::utils::U64_MAX_DIGITS];
     std::string_view contentLength;
@@ -600,6 +611,8 @@ static bool tryWriteWholeResponse(uWS::HttpResponse<isSSL>* response, std::strin
     }
     at = ResponseHead::append(at, "\r\n"sv);
     ResponseHead::append(at, body);
+    if constexpr (part == BodyPart::First)
+        response->resetTimeout();
     return true;
 }
 
@@ -626,7 +639,8 @@ extern "C" bool NodeHTTPServer__bytesOfChunk(EncodedJSValue encodedChunk, const 
     return true;
 }
 
-extern "C" bool NodeHTTPServer__writeWholeResponse(bool isSSL, void* response, const char* status, size_t statusLength, EncodedJSValue headers, uint32_t autoHeaderBits, uint32_t keepAliveTimeoutSecs, const char* body, size_t bodyLength)
+template<BodyPart part>
+static bool writeHeadAndBody(bool isSSL, void* response, const char* status, size_t statusLength, EncodedJSValue headers, uint32_t autoHeaderBits, uint32_t keepAliveTimeoutSecs, const char* body, size_t bodyLength)
 {
     auto* pairs = dynamicDowncast<JSC::JSArray>(JSValue::decode(headers));
     if (!pairs)
@@ -634,8 +648,18 @@ extern "C" bool NodeHTTPServer__writeWholeResponse(bool isSSL, void* response, c
     std::string_view statusText(status, statusLength);
     std::string_view bodyText = bodyLength ? std::string_view(body, bodyLength) : std::string_view();
     if (isSSL)
-        return tryWriteWholeResponse<true>(reinterpret_cast<uWS::HttpResponse<true>*>(response), statusText, pairs, autoHeaderBits, keepAliveTimeoutSecs, bodyText);
-    return tryWriteWholeResponse<false>(reinterpret_cast<uWS::HttpResponse<false>*>(response), statusText, pairs, autoHeaderBits, keepAliveTimeoutSecs, bodyText);
+        return tryWriteHeadAndBody<part, true>(reinterpret_cast<uWS::HttpResponse<true>*>(response), statusText, pairs, autoHeaderBits, keepAliveTimeoutSecs, bodyText);
+    return tryWriteHeadAndBody<part, false>(reinterpret_cast<uWS::HttpResponse<false>*>(response), statusText, pairs, autoHeaderBits, keepAliveTimeoutSecs, bodyText);
+}
+
+extern "C" bool NodeHTTPServer__writeWholeResponse(bool isSSL, void* response, const char* status, size_t statusLength, EncodedJSValue headers, uint32_t autoHeaderBits, uint32_t keepAliveTimeoutSecs, const char* body, size_t bodyLength)
+{
+    return writeHeadAndBody<BodyPart::Whole>(isSSL, response, status, statusLength, headers, autoHeaderBits, keepAliveTimeoutSecs, body, bodyLength);
+}
+
+extern "C" bool NodeHTTPServer__writeFirstChunk(bool isSSL, void* response, const char* status, size_t statusLength, EncodedJSValue headers, uint32_t autoHeaderBits, uint32_t keepAliveTimeoutSecs, const char* body, size_t bodyLength)
+{
+    return writeHeadAndBody<BodyPart::First>(isSSL, response, status, statusLength, headers, autoHeaderBits, keepAliveTimeoutSecs, body, bodyLength);
 }
 
 template<bool isSSL>
@@ -800,11 +824,11 @@ extern "C" void WebCore__FetchHeaders__toUWSResponse(WebCore::FetchHeaders* arg0
     }
 }
 
-extern "C" void WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade(WebCore::FetchHeaders* arg0, bool isSSL, void* arg1)
+extern "C" void WebCore__FetchHeaders__toUWSResponseForWebSocketUpgrade(WebCore::FetchHeaders* arg0, UWSResponseKind kind, void* arg1)
 {
-    if (isSSL) {
+    if (kind == UWSResponseKind::SSL) {
         writeFetchHeadersToUWSResponse<true>(*arg0, reinterpret_cast<uWS::HttpResponse<true>*>(arg1));
-    } else {
+    } else if (kind == UWSResponseKind::TCP) {
         writeFetchHeadersToUWSResponse<true>(*arg0, reinterpret_cast<uWS::HttpResponse<false>*>(arg1));
     }
 }

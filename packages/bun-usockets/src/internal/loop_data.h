@@ -83,14 +83,14 @@ struct us_internal_loop_data_t {
     /* We do not care if this flips or not, it doesn't matter */
     size_t iteration_nr;
     void* jsc_vm;
-    /* Reentrancy depth of us_loop_run_bun_tick. When >1, we are inside a
-     * nested tick (e.g. waitForPromise from a poll callback). Freeing closed
-     * sockets must be deferred to the outermost tick so the outer dispatch
-     * doesn't read a freed poll. */
-    int tick_depth;
     /* Filled by us_socket_resume(), closed by us_internal_loop_post(). */
     int num_unresumable_sockets;
     struct us_internal_unresumable_socket_t *unresumable_sockets;
+    /* A second after the last large read or write, monotonic ns, or 0: when the pages that it left resident in
+     * the buffers of this loop are given back. Folded into the poll timeout. Linux only. */
+    long long scratch_trim_ns;
+    /* 0 when the deadline is only a wakeup, for a buffer that the embedder trims. */
+    int scratch_has_grown;
     /* Absolute monotonic ns at which the listeners that backed off after a
      * failed accept() are polled again, or 0 if there are none. epoll only. */
     long long accept_retry_ns;

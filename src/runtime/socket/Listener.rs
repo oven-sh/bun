@@ -71,7 +71,7 @@ pub(crate) struct Listener {
     /// has connections, downgraded to weak once idle so GC can reclaim it.
     pub this_value: JsCell<JsRef>,
     /// Armed while listening: the listener stops with the context that opened it.
-    pub(crate) abort_handle: bun_jsc::AbortHandle,
+    pub(crate) abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// That context: where an accepted socket that leaves the listener's group (a TLS upgrade) goes.
     pub(crate) context: bun_jsc::ContextId,
     /// This listener's key in `VirtualMachine::hot_map()` while it's registered there.

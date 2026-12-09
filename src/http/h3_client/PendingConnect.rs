@@ -26,9 +26,9 @@ pub struct PendingConnect {
 // SAFETY: a DNS thread only moves it into `RESOLVED`. The HTTP thread uses and drops it.
 unsafe impl Send for PendingConnect {}
 
-unsafe extern "Rust" {
+bun_core::declare_linked! {
     /// Defined in `bun_runtime::dns_jsc::internal`, which this crate cannot depend on.
-    safe fn __bun_dns_register_quic(pc: PendingConnect);
+    fn __bun_dns_register_quic(pc: PendingConnect);
 }
 
 impl PendingConnect {

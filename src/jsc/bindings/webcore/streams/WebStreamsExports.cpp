@@ -19,7 +19,7 @@
 #include <JavaScriptCore/JSPromise.h>
 
 // The extern "C" / Rust FFI surface. Every symbol name, signature, and ReadableStreamTag
-// discriminant (Invalid=-1, JavaScript=0, Blob=1, File=2, Direct=3 [never emitted], Bytes=4)
+// discriminant (Invalid=-1, JavaScript=0, Blob=1, File=2, Bytes=4)
 // is frozen by ReadableStream.rs's assert_ffi_discr!.
 
 namespace Bun {
@@ -126,8 +126,8 @@ extern "C" bool ReadableStream__tee(JSC::EncodedJSValue possibleReadableStream, 
 
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    // A branch copies a chunk when script reads it, not at tee time, so an N-deep clone chain keeps one copy of the body.
-    auto branches = readableStreamTee(globalObject, stream, /* cloneForBranch2 */ true);
+    // Both bodies share each chunk on purpose. The spec's copy (cloneForBranch2) costs the size of the body for each clone (whatwg/streams#1156).
+    auto branches = readableStreamTee(globalObject, stream, /* isBodyClone */ true);
     RETURN_IF_EXCEPTION(scope, false);
 
     *possibleReadableStream1 = JSValue::encode(branches.first);
@@ -306,7 +306,7 @@ extern "C" JSC::EncodedJSValue ReadableStream__used(Zig::GlobalObject* globalObj
         readableStreamClose(globalObject, stream);
         RETURN_IF_EXCEPTION(scope, {});
     }
-    acquireReadableStreamDefaultReader(globalObject, stream, ReaderOwner::Native);
+    acquireReadableStreamDefaultReader(globalObject, stream);
     RETURN_IF_EXCEPTION(scope, {});
     return JSValue::encode(stream);
 }

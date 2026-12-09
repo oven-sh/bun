@@ -80,6 +80,14 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
     using OnTimeoutCallback = void (*)(uWS::HttpResponse<SSL>*, void*);
     using OnDataCallback = void (*)(uWS::HttpResponse<SSL>* response, const char* chunk, size_t chunk_length, bool, void*);
 
+    /* Must free every allocation: onClose calls this instead of the destructor. */
+    void releaseBuffers() {
+        this->buffer.clear();
+        HttpParser::releaseBuffers();
+        parkedRequestBytes.clear();
+        parkedRequestBytesStart = 0;
+    }
+
     /* When we are done with a response we mark it like so */
     void markDone(uWS::HttpResponse<SSL> *uwsRes) {
         onAborted = nullptr;
@@ -120,7 +128,7 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
         /* Run borrowed onWritable */
         bool ret = borrowedOnWritable(response, offset, writableUserData);
 
-        /* The callback runs application code; if it closed or upgraded the socket, this object is destructed. */
+        /* The callback runs application code; if it upgraded the socket, this object is destructed. */
         if (HttpContext<SSL>::isClosedOrUpgraded((us_socket_t *) response)) {
             return ret;
         }
@@ -241,8 +249,6 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
         READ_PAUSE_FLOOD = 4,
         /* node:http: the JS socket stopped reading. */
         READ_PAUSE_SOCKET = 8,
-        /* A handler ticks the loop under a read of this socket (LoopData::Read). */
-        READ_PAUSE_NESTED_TICK = 16,
     };
 
     /* What the head that was just parsed says about its response: HTTP/1.0 gets no keep-alive and no chunked framing, `Connection: close` no keep-alive. */
@@ -313,9 +319,8 @@ struct HttpResponseData : AsyncSocketData<SSL>, HttpParser {
     void parkRequestBytes(char *data, unsigned int length) {
         /* A replay parks the tail of its own buffer. Take the buffer back and move the start, so N parked requests don't cost N copies. */
         if (WTF::Vector<char> *replayed = std::exchange(replayedRequestBytes, nullptr)) {
-            const uintptr_t begin = (uintptr_t) replayed->mutableSpan().data();
-            if (parkedRequestBytes.isEmpty() && length >= replayed->size() / 2 && (uintptr_t) data >= begin && (uintptr_t) data + length <= begin + replayed->size()) {
-                parkedRequestBytesStart = (unsigned int) ((uintptr_t) data - begin);
+            if (length >= replayed->size() / 2) {
+                parkedRequestBytesStart = (unsigned int) (data - replayed->mutableSpan().data());
                 replayed->shrink(parkedRequestBytesStart + length);
                 parkedRequestBytes = std::exchange(*replayed, {});
                 return;
@@ -388,6 +393,12 @@ struct HttpResponseData<SSL, true> : HttpResponseData<SSL, false> {
     bool requestTimeoutReported = false;
     /* The parse error that set HTTP_NODE_PARSING_STOPPED, if one did. */
     HttpParserError parseError = HTTP_PARSER_ERROR_NONE;
+
+    void releaseBuffers() {
+        HttpResponseData<SSL, false>::releaseBuffers();
+        std::string().swap(nodeHttpResponseTrailers);
+        this->state &= ~HttpResponseData<SSL>::HTTP_NODE_HAS_RESPONSE_TRAILERS;
+    }
 };
 
 /* Readable name for the IsNodeHttp=true specialization (used by the node:http

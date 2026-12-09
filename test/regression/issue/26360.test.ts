@@ -8,11 +8,11 @@ import { bunEnv, bunExe, tempDir } from "harness";
 // Root cause: The bundler uses a singleton thread for processing Bun.build calls.
 // When a macro is evaluated during bundling and that macro calls Bun.build:
 // 1. The singleton bundler thread is processing the outer Bun.build
-// 2. The macro runs on the bundler thread and calls Bun.build
+// 2. The macro calls Bun.build
 // 3. The inner Bun.build tries to enqueue to the same singleton thread
 // 4. The singleton thread is blocked waiting for the macro to complete -> deadlock
 //
-// Fix: Detect when Bun.build is called from within macro mode and throw a clear error.
+// Fix: Detect when Bun.build is called from within a macro and throw a clear error.
 
 test("Bun.build from macro during bundling throws instead of hanging", async () => {
   using dir = tempDir("issue-26360", {

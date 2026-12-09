@@ -1,3 +1,4 @@
+use bun_sort::SharedSort;
 use core::ops::Range;
 
 use core::mem::offset_of;
@@ -176,7 +177,7 @@ fn edges_and_needs_of_builtins(table: &TrimTable) -> FeatureEdges {
             }
         }
     }
-    needs.sort_unstable();
+    needs.shared_sort();
     needs.dedup();
     table.edges.clone().with_needs_of_builtins(needs)
 }

@@ -34,6 +34,7 @@
 #include <netinet/in.h>
 #include <linux/errqueue.h>
 #include <linux/sockios.h>
+#include <sys/mman.h>
 #endif
 
 #if __has_include("wtf/Platform.h")
@@ -80,6 +81,39 @@ void us_internal_disable_sweep_timer(struct us_loop_t *loop) {
     loop->data.sweep_timer_count--;
     if (loop->data.sweep_timer_count == 0) {
         loop->data.sweep_next_tick_ns = -1;
+    }
+}
+
+void us_internal_loop_scratch_did_grow(struct us_loop_t *loop) {
+#ifdef __linux__
+    loop->data.scratch_trim_ns = (long long) us_internal_monotonic_ns() + 1000000000LL;
+    loop->data.scratch_has_grown = 1;
+#else
+    (void) loop;
+#endif
+}
+
+void us_internal_discard_grown_scratch(char *buffer) {
+#ifdef __linux__
+    const uintptr_t page_mask = (uintptr_t) sysconf(_SC_PAGESIZE) - 1;
+    const uintptr_t data = (uintptr_t) buffer + LIBUS_RECV_BUFFER_PADDING;
+    const uintptr_t start = (data + LIBUS_SCRATCH_KEPT_LENGTH + page_mask) & ~page_mask;
+    const uintptr_t end = (data + LIBUS_RECV_BUFFER_LENGTH) & ~page_mask;
+    madvise((void *) start, end - start, MADV_DONTNEED);
+#else
+    (void) buffer;
+#endif
+}
+
+static void us_internal_trim_scratch(struct us_loop_t *loop) {
+    loop->data.scratch_trim_ns = 0;
+    if (!loop->data.scratch_has_grown) {
+        return;
+    }
+    loop->data.scratch_has_grown = 0;
+    us_internal_discard_grown_scratch(loop->data.recv_buf);
+    if (loop->data.ssl_data && !us_internal_ssl_trim_scratch(loop)) {
+        us_internal_loop_scratch_did_grow(loop);
     }
 }
 
@@ -177,11 +211,13 @@ static void us_internal_accept_retry_if_due(struct us_loop_t *loop) {
 }
 #endif
 
-/* The soonest of the sweep, staggered-connect and accept-retry deadlines, or -1. */
+/* The soonest of the sweep, staggered-connect, accept-retry and scratch deadlines, or -1. */
 static long long us_internal_next_tick_ns(struct us_loop_t *loop) {
     long long next = loop->data.sweep_next_tick_ns;
     long long connect = loop->data.connect_next_tick_ns;
     if (connect >= 0 && (next < 0 || connect < next)) next = connect;
+    long long trim = loop->data.scratch_trim_ns;
+    if (trim && (next < 0 || trim < next)) next = trim;
     long long retry = loop->data.accept_retry_ns;
     if (UNLIKELY(retry) && (next < 0 || retry < next)) next = retry;
     return next;
@@ -208,6 +244,9 @@ void us_internal_sweep_if_due(struct us_loop_t *loop) {
         return;
     }
     long long now = (long long) us_internal_monotonic_ns();
+    if (loop->data.scratch_trim_ns && now >= loop->data.scratch_trim_ns) {
+        us_internal_trim_scratch(loop);
+    }
     if (loop->data.connect_next_tick_ns >= 0 && now >= loop->data.connect_next_tick_ns) {
         us_internal_connect_sweep(loop);
     }
@@ -447,7 +486,6 @@ void us_internal_handle_low_priority_sockets(struct us_loop_t *loop) {
 
     for (s = loop_data->low_prio_head; s && loop_data->low_prio_budget > 0; s = loop_data->low_prio_head, loop_data->low_prio_budget--) {
         /* Unlink this socket from the low-priority queue */
-        if (s == loop_data->low_prio_iterator) loop_data->low_prio_iterator = s->next;
         loop_data->low_prio_head = s->next;
         if (s->next) s->next->prev = 0;
         s->next = 0;
@@ -585,16 +623,8 @@ void us_internal_loop_post(struct us_loop_t *loop) {
 #ifdef LIBUS_USE_QUIC
     if (loop->data.quic_head) us_quic_loop_process(loop, US_QUIC_AFTER_POLL);
 #endif
-    /* Runs at every tick depth because a nested tick may be waiting for this close. */
     us_internal_close_unresumable_sockets(loop);
-    /* A poll callback may re-enter the loop (e.g. expect().toThrow() →
-     * waitForPromise → us_loop_run_bun_tick). The inner tick must not free
-     * closed sockets: the outer tick's dispatch is mid-iteration and may still
-     * hold a pointer to one (it reads s->flags right after on_data returns).
-     * Defer to the outermost tick's loop_post. */
-    if (loop->data.tick_depth <= 1) {
-        us_internal_free_closed_sockets(loop);
-    }
+    us_internal_free_closed_sockets(loop);
     loop->data.post_cb(loop);
 }
 
@@ -628,18 +658,8 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
     if (!us_internal_loop_has_polls(loop))
         return;
 
-    loop->data.tick_depth++;
-
     /* Emit pre callback */
     us_internal_loop_pre(loop);
-
-#ifndef LIBUS_USE_IOCP
-    if (us_internal_loop_dispatch_rest_of_batch(loop)) {
-        us_internal_loop_post(loop);
-        loop->data.tick_depth--;
-        return;
-    }
-#endif
 
     /* loop_pre ran the QUIC drivers and stored the soonest tick they want, so their timers fire without other I/O. The pass can have freed the last driver. */
     struct timespec quic_ts;
@@ -700,7 +720,6 @@ void us_loop_run_bun_tick(struct us_loop_t *loop, const struct timespec* timeout
 
     /* Emit post callback */
     us_internal_loop_post(loop);
-    loop->data.tick_depth--;
 }
 
 /* The peer's FIN is the end of a socket whose TLS spill still goes out: from here on it only writes, and its writable event closes it. */
@@ -711,22 +730,6 @@ static int us_internal_defer_end(struct us_socket_t *s, struct us_loop_t *loop) 
     s->read_eof = 1;
     us_poll_change(&s->p, loop, LIBUS_SOCKET_WRITABLE);
     return 1;
-}
-
-/* A handler can tick the loop (waitForPromise) while its caller still parses the buffer, so the reads under it get another one. */
-static char *us_internal_take_recv_buf(struct us_loop_t *loop) {
-    char *recv_buf = loop->data.recv_buf;
-    loop->data.recv_buf = NULL;
-    if (UNLIKELY(!recv_buf)) {
-        recv_buf = us_malloc(LIBUS_RECV_BUFFER_LENGTH + LIBUS_RECV_BUFFER_PADDING * 2);
-        if (!recv_buf) Bun__outOfMemory();
-    }
-    return recv_buf;
-}
-
-static void us_internal_put_recv_buf(struct us_loop_t *loop, char *recv_buf) {
-    if (UNLIKELY(loop->data.recv_buf)) us_free(loop->data.recv_buf);
-    loop->data.recv_buf = recv_buf;
 }
 
 void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, int events) {
@@ -970,7 +973,7 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                 }
 
                 size_t repeat_recv_count = 0;
-                char *recv_buf = us_internal_take_recv_buf(loop);
+                char *recv_buf = loop->data.recv_buf;
 
                 do {
                     #ifdef _WIN32
@@ -1050,6 +1053,9 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                     #endif
 
                     if (length > 0) {
+                        if (length > LIBUS_SCRATCH_KEPT_LENGTH) {
+                            us_internal_loop_scratch_did_grow(loop);
+                        }
                         if (UNLIKELY(s->lingering) && (s->lingered_bytes += length) >= LIBUS_LINGER_MAX_BYTES) {
                             us_socket_pause(s);
                         }
@@ -1115,15 +1121,12 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                          * surface as `tlsClientError` → uncaught in node:http2.
                          * main called us_socket_close(ssl=0, …) at every loop
                          * close site for exactly this reason. */
-                        int read_error = LIBUS_ERR;
-                        us_internal_put_recv_buf(loop, recv_buf);
-                        s = us_internal_socket_close_raw(s, read_error, NULL);
+                        s = us_internal_socket_close_raw(s, LIBUS_ERR, NULL);
                         return;
                     }
 
                     break;
                 } while (s);
-                us_internal_put_recv_buf(loop, recv_buf);
             }
 
             /* A peer that refuses our bytes may never send its FIN, so a plain socket closes once nothing is left to read. */
@@ -1339,12 +1342,15 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
             if (run_recv && !u->closed) {
                 /* Return to the event loop after 32 reads, as libuv's uv__udp_recvmsg does, so timers and other polls run in between. The poll is level-triggered, so the next turn reads on. */
                 int reads_left = 32;
-                char *recv_buf = us_internal_take_recv_buf(u->loop);
                 do {
                     struct udp_recvbuf recvbuf;
-                    bsd_udp_setup_recvbuf(&recvbuf, recv_buf, LIBUS_RECV_BUFFER_LENGTH);
+                    bsd_udp_setup_recvbuf(&recvbuf, u->loop->data.recv_buf, LIBUS_RECV_BUFFER_LENGTH);
                     int npackets = bsd_recvmmsg(us_poll_fd(p), &recvbuf, MSG_DONTWAIT, u->shared_fd ? 1 : LIBUS_UDP_RECV_COUNT);
                     if (npackets > 0) {
+                        /* Each packet has a slot of its own. */
+                        if (npackets > 1 || bsd_udp_packet_buffer_payload_length(&recvbuf, 0) > LIBUS_SCRATCH_KEPT_LENGTH) {
+                            us_internal_loop_scratch_did_grow(u->loop);
+                        }
                         u->on_data(u, &recvbuf, npackets);
                     } else {
                         if (npackets == LIBUS_SOCKET_ERROR) {
@@ -1392,7 +1398,6 @@ void us_internal_dispatch_ready_poll(struct us_poll_t *p, int error, int eof, in
                         break;
                     }
                 } while (!u->closed && --reads_left);
-                us_internal_put_recv_buf(u->loop, recv_buf);
 #if defined(__linux__)
                 /* Datagrams are left, so a residual EPOLLERR is the next turn's to judge. */
                 if (reads_left == 0) {

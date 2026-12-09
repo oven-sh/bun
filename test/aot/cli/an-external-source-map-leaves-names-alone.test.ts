@@ -1,7 +1,7 @@
 // docs/compiler/debugging.mdx, "Minified executables and external source maps": --sourcemap=external moves what stack frames show out of the
 // executable. What the program itself reads stays: `name` of a function or a class is what `bun run` and an executable built without --aot
 // say. It used to be "", as with --obfuscate: `this.name = new.target.name` printed "gone" for "NotFound: gone".
-// With --minify the names of bindings are short, as in every minified build, each its own, and the map has them as they are written.
+// With --minify the names of bindings and private names are short, as in every minified build, each its own, and the map has them as they are written.
 // --obfuscate, asked for by name, empties them.
 import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDirWithBunTypes as tempDir } from "harness";
@@ -141,8 +141,8 @@ describe.concurrent("names that the program reads", () => {
         const plain = linesOf((await spawned([bunExe(), "app.ts"], folder, env)).stdout);
         const { executable, stdout } = await run(folder, "app", ["--aot", "--minify", "--sourcemap=external"]);
         const lines = linesOf(stdout);
-        const isOfBinding = (line: string) => line.startsWith("binding: ");
-        expect(lines.filter(line => !isOfBinding(line))).toEqual(plain.filter(line => !isOfBinding(line)));
+        const isShortened = (line: string) => /^(binding: |private )/.test(line);
+        expect(lines.filter(line => !isShortened(line))).toEqual(plain.filter(line => !isShortened(line)));
 
         const rows = rowsOf(stdout);
         const short = /^"[A-Za-z_$][\w$]{0,5}"$/;
@@ -151,6 +151,8 @@ describe.concurrent("names that the program reads", () => {
         const shown = names.map(name => rows["binding: " + name]);
         expect(shown).toEqual(names.map(() => expect.stringMatching(short)));
         expect(new Set(shown).size).toBe(names.length);
+        expect(rows["private method"]).toMatch(/^"#[A-Za-z_$][\w$]{0,5}"$/);
+        expect(rows["private method"]).not.toBe('"#hidden"');
         expect(rows["binding: constructor of an instance"]).toBe(rows["binding: class"]);
         expect(rows["binding: String(error)"]).toBe(JSON.stringify(JSON.parse(rows["binding: class"]) + ": gone"));
         expect(rows["binding: bound"]).toBe(JSON.stringify("bound " + JSON.parse(rows["binding: function"])));

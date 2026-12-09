@@ -476,7 +476,11 @@ void materializeNativeSource(JSGlobalObject* globalObject, JSReadableStream* str
     startArgs.append(jsNumber(static_cast<double>(autoAllocateChunkSize)));
     ASSERT(!startArgs.hasOverflowed());
     JSValue startResult = invokeMethod(vm, globalObject, handle, builtinNames(vm).startPublicName(), startArgs);
-    RETURN_IF_EXCEPTION(scope, );
+    if (scope.exception()) [[unlikely]] {
+        // The source did not open and cannot be started again, so this counts as a read.
+        stream->m_disturbed = true;
+        return;
+    }
 
     double chunkSize = 0;
     JSValue drainValue;
@@ -1119,7 +1123,7 @@ static void rsisBegin(JSC::VM& vm, JSGlobalObject* globalObject, JSReadableStrea
     auto scope = DECLARE_THROW_SCOPE(vm);
     stream->materializeIfNeeded(globalObject);
     RETURN_IF_EXCEPTION(scope, );
-    auto* reader = acquireReadableStreamDefaultReader(globalObject, stream, ReaderOwner::Native);
+    auto* reader = acquireReadableStreamDefaultReader(globalObject, stream);
     RETURN_IF_EXCEPTION(scope, );
     // The sink consumes the stream as a body: it stays locked after rsisFinally releases the pump's reader.
     stream->markConsumedAsBody();

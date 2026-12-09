@@ -3238,7 +3238,7 @@ declare module "bun" {
      * Transpile code from TypeScript or JSX into valid JavaScript.
      * This function does not resolve imports.
      * @param code The code to transpile
-     * @param ctx An object to pass to macros
+     * @param ctx An object to pass to macros. They receive a copy, as if by `structuredClone()`
      */
     transformSync(code: Bun.StringOrBuffer, ctx: object): string;
 
@@ -10348,10 +10348,28 @@ declare module "bun" {
 
     /** Set output format to JPEG. */
     jpeg(options?: {
-      /** 1–100, default 80. */
+      /**
+       * 1–100, default 80.
+       *
+       * With `maxBytes`, this is the highest quality to use: a lower one is
+       * used if the image would be over the limit.
+       */
       quality?: number;
       /** Emit a progressive (multi-scan) JPEG. Default `false`. */
       progressive?: boolean;
+      /**
+       * The size to fit the encoded image into, in bytes (before any base64),
+       * by lowering `quality`. If `quality` itself does not fit, up to five
+       * lower qualities are tried, without decoding the source again.
+       *
+       * This is not a hard limit: if none of those fits, the result is the
+       * smallest of them, **which is over `maxBytes`**.
+       *
+       * As the body of a `Response` or `Request`, the image is encoded on the
+       * calling thread, every try included. Await `bytes()` or `blob()` first
+       * to keep that off the thread.
+       */
+      maxBytes?: number;
     }): this;
     /** Set output format to PNG. */
     png(options?: {
@@ -11085,6 +11103,70 @@ declare module "bun" {
   }
 
   /**
+   * Options for reading an existing zip archive with {@link Archive.files} and {@link Archive.extract}.
+   *
+   * Both methods reject with `"ERR_INVALID_ARG_VALUE"` if you set `password` or `encoding` and the data
+   * is a tarball.
+   *
+   * @example
+   * ```ts
+   * const archive = new Bun.Archive(Bun.file("report.zip"), {
+   *   password: process.env.ZIP_PASSWORD,
+   *   encoding: "shift_jis",
+   * });
+   * ```
+   */
+  interface ZipArchiveReadOptions {
+    /**
+     * Bun detects the format. If you set this option anyway, every method rejects when the data is not a zip archive.
+     */
+    format?: "zip" | undefined;
+    /**
+     * The password of encrypted entries. Bun decrypts ZipCrypto and the AES encryption of WinZip (AE-1 and AE-2,
+     * with keys of 128, 192 and 256 bits). Entries that are not encrypted are read as usual.
+     *
+     * A string is encoded as UTF-8. For a password in another encoding, pass its bytes.
+     *
+     * The `code` of the error is `"ERR_ZIP_MISSING_PASSWORD"` without this option, and `"ERR_ZIP_INVALID_PASSWORD"`
+     * for the wrong password. ZipCrypto lets up to 1 in 128 wrong passwords pass its check. The `code` is
+     * `"ERR_ZIP_ENTRY_CORRUPT"` then.
+     *
+     * This option does not encrypt anything: `bytes()`, `blob()` and `Bun.write()` give the archive as it is.
+     */
+    password?: StringOrBuffer | ArrayBufferView | undefined;
+    /**
+     * The encoding of paths that the archive does not mark as UTF-8 and does not also have in Unicode.
+     * Windows writes them in the code page of the system, such as `"shift_jis"`, `"gbk"`, `"cp866"` or `"cp850"`.
+     *
+     * The `code` of the error is `"ERR_ENCODING_INVALID_ENCODED_DATA"` if a path is not valid in this encoding.
+     *
+     * By default, Bun takes each name in a path for UTF-8 if it is valid UTF-8, and for CP437 otherwise.
+     */
+    encoding?: ZipArchiveEncoding | undefined;
+  }
+
+  /**
+   * A label of `TextDecoder` other than those of UTF-16 and ISO-2022-JP, or a code page that Windows uses for zip archives.
+   */
+  type ZipArchiveEncoding =
+    | Exclude<
+        Encoding,
+        | "csiso2022jp"
+        | "iso-2022-jp"
+        | "unicodefffe"
+        | "utf-16be"
+        | "csunicode"
+        | "iso-10646-ucs-2"
+        | "ucs-2"
+        | "unicode"
+        | "unicodefeff"
+        | "utf-16"
+        | "utf-16le"
+      >
+    | `${"cp" | "ibm"}${437 | 720 | 737 | 775 | 850 | 852 | 855 | 857 | 862}`
+    | `cp${874 | 932 | 936 | 949 | 950}`;
+
+  /**
    * Options for extracting archive contents.
    */
   interface ArchiveExtractOptions {
@@ -11118,6 +11200,14 @@ declare module "bun" {
      * ```
      */
     glob?: string | readonly string[];
+
+    /**
+     * Whether files, directories and symlinks get the modification times in the archive.
+     * With `false`, they get the current time. A time that cannot be set is not an error.
+     *
+     * @default true
+     */
+    mtime?: boolean;
   }
 
   /**
@@ -11185,6 +11275,19 @@ declare module "bun" {
    * ```
    */
   export class Archive {
+    /**
+     * Wrap an existing zip archive, with what it takes to read it.
+     *
+     * @param data - The zip archive
+     * @param options - The password and the encoding of paths
+     *
+     * @example
+     * ```ts
+     * const archive = new Bun.Archive(Bun.file("secret.zip"), { password: process.env.ZIP_PASSWORD });
+     * await archive.extract("./output");
+     * ```
+     */
+    constructor(data: Blob | ArrayBufferView | ArrayBufferLike, options: ZipArchiveReadOptions | undefined);
     /**
      * Create an `Archive` instance from input data.
      *
@@ -11282,20 +11385,23 @@ declare module "bun" {
      * Extract the archive contents to a directory on disk.
      *
      * Creates the target directory and any necessary parent directories if they don't exist.
-     * Existing files are overwritten.
+     * Existing files are replaced. Permissions and modification times are those in the archive.
+     *
+     * The promise rejects when a file or directory cannot be created or written. The error has the `code` of the
+     * system call, and its `path` is the path of the entry relative to the target directory.
      *
      * On Linux and macOS, nothing is written through a symlink in the target directory that is absolute or leads out of it.
-     * The promise rejects when a file entry needs such a symlink, unless `options.glob` is set, which skips the entry.
-     * The `code` of the error is `"EXDEV"`, and its `path` is the path of the entry relative to the target directory.
+     * The `code` of the error is `"EXDEV"`.
      *
      * The files of a zip archive are extracted on several threads, and each is checked against its CRC-32.
-     * With or without `options.glob`, the promise rejects when one of its files or directories cannot be created.
      * The `code` of an error about the zip archive itself is `"ERR_ZIP_INVALID_ARCHIVE"`, `"ERR_ZIP_UNSUPPORTED_FEATURE"`,
-     * `"ERR_ZIP_ENTRY_CORRUPT"` or `"ERR_ZIP_ARCHIVE_TOO_LARGE"`.
+     * `"ERR_ZIP_ENTRY_CORRUPT"`, `"ERR_ZIP_ARCHIVE_TOO_LARGE"`, `"ERR_ZIP_MISSING_PASSWORD"` or
+     * `"ERR_ZIP_INVALID_PASSWORD"`.
      *
      * @param path - The directory path to extract to
      * @param options - Optional extraction options
      * @param options.glob - Glob pattern(s) to filter entries (positive patterns include, negative patterns starting with `!` exclude)
+     * @param options.mtime - Whether to restore modification times (default `true`)
      * @returns A promise that resolves with the number of entries extracted (files, directories, and symlinks)
      *
      * @example

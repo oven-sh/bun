@@ -54,9 +54,6 @@ pub(crate) fn on_internal_message_child<'a>(
     singleton.worker = StrongOptional::create(worker.to_js(), global);
     singleton.cb = StrongOptional::create(callback.to_js(), global);
     for message in core::mem::take(&mut singleton.messages) {
-        if !is_child_listening() {
-            break; // the channel closed
-        }
         if let Some(message) = message.get() {
             handle_internal_message_child(global, message, JSValue::NULL)?;
         }
@@ -85,7 +82,6 @@ pub(crate) fn handle_internal_message_child(
         crate::hw_exports::close_child_ipc(global);
     }
 
-    // The listener can close the channel, which drops the singleton.
     let singleton = child_singleton();
     let Some((cb, worker)) = singleton.cb.get().zip(singleton.worker.get()) else {
         // Queued messages drop their handle; the cluster listener is

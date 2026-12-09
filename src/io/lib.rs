@@ -11,6 +11,8 @@
 pub mod error;
 pub use error::Error;
 
+pub enum LinkedSignatures {}
+
 // ── merged from bun_io ──────────────────────────────────────────────────────
 //
 // `bun_io`'s `FilePoll`/`EventLoopCtx`/`ParentDeathWatchdog`/`Loop`/`Waker`
@@ -181,33 +183,25 @@ pub use posix_event_loop::{FilePoll, OwnedFilePoll};
 
 pub use owner::{IoEvent, Owner, PollTag};
 
-#[cfg(not(windows))]
-pub type OpaqueCallback = unsafe extern "C" fn(*mut core::ffi::c_void);
-
 // At crate root so the per-method `$crate::__EventLoopCtx__*` type aliases the
 // macro emits (and the impl-macro reads back) actually resolve from impl
 // crates.
 bun_dispatch::link_interface! {
-    pub EventLoopCtx[Js, Mini, SpawnSync] {
+    pub EventLoopCtx &[Js, Mini, SpawnSync] {
         fn loop_() -> &'static bun_uws_sys::Loop;
         #[cfg(not(windows))]
-        fn file_polls_ptr() -> *const Store;
+        fn file_polls() -> &Store;
         fn increment_pending_unref_counter();
         #[cfg(not(windows))]
-        fn after_event_loop_callback() -> Option<OpaqueCallback>;
+        fn free_file_polls_after_tick();
         #[cfg(not(windows))]
-        fn set_after_event_loop_callback(
-            cb: Option<OpaqueCallback>,
-            ctx: Option<core::ptr::NonNull<core::ffi::c_void>>,
-        );
-        #[cfg(not(windows))]
-        fn pipe_read_scratch() -> *const PipeReadScratch;
+        fn pipe_read_scratch() -> &PipeReadScratch;
     }
 }
 
-unsafe extern "Rust" {
-    /// Defined `#[no_mangle]` in `bun_runtime::jsc_hooks`.
-    safe fn __bun_get_vm_ctx() -> EventLoopCtx;
+bun_core::declare_linked! {
+    /// Defined in `bun_runtime::jsc_hooks`.
+    fn __bun_get_vm_ctx() -> EventLoopCtx;
 }
 
 /// JS-thread [`EventLoopCtx`] for `KeepAlive::{ref_,unref}` / `FilePoll`.
@@ -217,19 +211,6 @@ pub fn js_vm_ctx() -> EventLoopCtx {
 }
 
 impl EventLoopCtx {
-    #[inline]
-    #[cfg(not(windows))]
-    fn file_polls(&self) -> &Store {
-        // SAFETY: owned by the VM/Mini loop, which is live (`EventLoopCtx::new`).
-        unsafe { &*self.file_polls_ptr() }
-    }
-    /// Claims the per-loop pipe-read scratch; `None` while a read further up the stack holds it.
-    #[inline]
-    #[cfg(not(windows))]
-    fn claim_pipe_read_scratch(&self) -> Option<PipeReadScratchGuard<'_>> {
-        // SAFETY: as in `file_polls`.
-        unsafe { (*self.pipe_read_scratch()).claim() }
-    }
     #[inline]
     pub(crate) fn loop_ref(&self) {
         self.loop_().ref_();

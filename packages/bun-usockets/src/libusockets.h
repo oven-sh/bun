@@ -184,6 +184,7 @@ struct us_udp_packet_buffer_t;
  * SSL_CTX` / `typedef struct ssl_st SSL`. */
 struct ssl_ctx_st;
 struct ssl_st;
+struct x509_st;
 
 /* Public interface for UDP sockets */
 
@@ -201,7 +202,14 @@ int us_udp_socket_bound_port(struct us_udp_socket_t *s);
 /* Peeks peer addr (sockaddr) of received packet */
 char *us_udp_packet_buffer_peer(struct us_udp_packet_buffer_t *buf, int index);
 
-int us_udp_socket_send(struct us_udp_socket_t *s, void** payloads, size_t* lengths, void** addresses, int num);
+/* address is a sockaddr, or NULL for the peer of a connected socket */
+struct us_udp_datagram_t {
+    void *payload;
+    size_t length;
+    void *address;
+};
+
+int us_udp_socket_send(struct us_udp_socket_t *s, const struct us_udp_datagram_t *datagrams, int num);
 
 /* Creates a (heavy-weight) UDP socket with a user space ring buffer. Again, this one is heavy weight and
  * shoud be reused. One entire QUIC server can be implemented using only one single UDP socket so weight
@@ -421,7 +429,9 @@ int us_ssl_sni_refused(const struct ssl_st *ssl);
 /* For a server-side SSL, before its handshake starts. us_dispatch_alpn_offer then runs before BoringSSL picks the
  * cipher, the certificate and the session: ahead of the server name resolvers on TLS 1.3, after them on TLS 1.2. */
 void us_ssl_on_alpn_offer(struct ssl_st *ssl);
-/* node:tls setKeyCert() on a server: gives this connection `ctx`'s certificate, key and CAs, with `sid_ctx` as its session
+/* The local certificate, borrowed: of several, the one the handshake selected, like OpenSSL's SSL_get_certificate. */
+struct x509_st *us_ssl_get_certificate(struct ssl_st *ssl);
+/* node:tls setKeyCert() on a server: gives this connection `ctx`'s certificates, keys and CAs, with `sid_ctx` as its session
  * id context. A context that SNI selects later replaces them. Returns 0 if `ctx` has no certificate. */
 int us_ssl_set_key_cert(struct ssl_st *ssl, struct ssl_ctx_st *ctx, const unsigned char *sid_ctx, size_t sid_ctx_length);
 
@@ -743,9 +753,6 @@ int us_socket_set_tos(us_socket_r s, int tos);
 int us_socket_get_tos(us_socket_r s);
 void us_socket_resume(us_socket_r s);
 void us_socket_pause(us_socket_r s);
-/* Pause and resume without the writable event that those ask for. */
-void us_socket_hold_reads(us_socket_r s);
-void us_socket_release_reads(us_socket_r s);
 #ifndef WIN32
 void us_socket_read_now(us_socket_r s);
 #endif

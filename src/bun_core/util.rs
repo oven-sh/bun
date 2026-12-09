@@ -1214,7 +1214,6 @@ pub mod io {
     use core::cell::Cell;
 
     use crate::Fd;
-    use crate::output::output_sink;
 
     /// Best-effort writer. Takes `&self` because a `Display` impl can print re-entrantly.
     pub struct Writer<Buf: ?Sized = [Cell<u8>]> {
@@ -1253,7 +1252,7 @@ pub mod io {
                 self.flush()?;
                 // Large writes bypass the buffer so the next small write still coalesces.
                 if bytes.len() >= self.buf.len() {
-                    let _ = output_sink().write_all_quiet(self.fd.get(), bytes);
+                    let _ = crate::__bun_sys_write_all_to_stdio(self.fd.get(), bytes);
                     return Ok(());
                 }
                 spare = &self.buf;
@@ -1267,11 +1266,11 @@ pub mod io {
         pub fn flush(&self) -> crate::CrateResult<()> {
             let pos = self.pos.get();
             if pos > 0 {
-                // SAFETY: `write_all` keeps `pos` within `buf`. `Self` is not `Sync` and the sink
+                // SAFETY: `write_all` keeps `pos` within `buf`. `Self` is not `Sync` and the callee
                 // does not print, so nothing writes to `buf` while this is live.
                 let buffered =
                     unsafe { core::slice::from_raw_parts(self.buf.as_ptr().cast(), pos) };
-                let _ = output_sink().write_all_quiet(self.fd.get(), buffered);
+                let _ = crate::__bun_sys_write_all_to_stdio(self.fd.get(), buffered);
                 self.pos.set(0);
             }
             Ok(())
@@ -1773,13 +1772,6 @@ unsafe extern "C" {
     safe fn Bun__StackCheck__initialize();
     /// No preconditions; returns the cached stack-bound pointer for this thread.
     safe fn Bun__StackCheck__getMaxStack() -> *mut core::ffi::c_void;
-    /// `&mut libc::timespec` is ABI-identical to libc's `struct timespec *`
-    /// (thin non-null pointer to a `#[repr(C)]` struct); the type encodes the
-    /// only pointer-validity precondition, so `safe fn` discharges the
-    /// link-time proof and `nano_timestamp`/`Timespec::now_real` call it
-    /// directly.
-    #[cfg(unix)]
-    safe fn clock_gettime(clk_id: libc::clockid_t, tp: &mut libc::timespec) -> core::ffi::c_int;
     /// Bun C++ shim over `QueryPerformanceCounter` (c-bindings.cpp). Infallible
     /// on Windows XP+; out-params are `&mut i64` so pointer validity is typed.
     #[cfg(windows)]
@@ -2488,7 +2480,7 @@ pub mod time {
                 tv_sec: 0,
                 tv_nsec: 0,
             };
-            super::clock_gettime(libc::CLOCK_REALTIME, &mut ts);
+            crate::ffi::clock_gettime(libc::CLOCK_REALTIME, &mut ts);
             (ts.tv_sec as i128) * NS_PER_S as i128 + (ts.tv_nsec as i128)
         }
         #[cfg(not(unix))]
@@ -3246,7 +3238,7 @@ static ARGV: core::sync::atomic::AtomicPtr<&'static [&'static ZStr]> =
 /// the kernel-provided block ourselves from a clang-linked
 /// `extern "C" fn main`.
 static OS_ARGC: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static OS_ARGV: core::sync::atomic::AtomicPtr<*const core::ffi::c_char> =
+static OS_ARGV: core::sync::atomic::AtomicPtr<crate::CStrRef<'static>> =
     core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 
 /// Capture the raw `argc`/`argv` passed to `main` by the C runtime. Must be
@@ -3258,7 +3250,7 @@ static OS_ARGV: core::sync::atomic::AtomicPtr<*const core::ffi::c_char> =
 /// the entire process (the kernel/crt argv block does). Calling this after
 /// [`argv()`] has been observed is a logic error — the `Once` slot will
 /// already have been populated from the fallback path.
-pub unsafe fn init_argv(argc: core::ffi::c_int, argv: *const *const core::ffi::c_char) {
+pub unsafe fn init_argv(argc: core::ffi::c_int, argv: *const crate::CStrRef<'static>) {
     OS_ARGC.store(argc.max(0) as usize, core::sync::atomic::Ordering::Relaxed);
     OS_ARGV.store(argv.cast_mut(), core::sync::atomic::Ordering::Relaxed);
 }
@@ -3266,7 +3258,7 @@ pub unsafe fn init_argv(argc: core::ffi::c_int, argv: *const *const core::ffi::c
 /// Kernel-provided argv slice if [`init_argv`] was called, else `None`.
 #[inline]
 #[cfg(not(windows))]
-fn raw_os_argv() -> Option<&'static [*const core::ffi::c_char]> {
+fn raw_os_argv() -> Option<&'static [crate::CStrRef<'static>]> {
     let p = OS_ARGV.load(core::sync::atomic::Ordering::Relaxed);
     if p.is_null() {
         return None;
@@ -3302,12 +3294,7 @@ fn argv_storage() -> &'static [ZBox] {
         let args = match raw_os_argv() {
             Some(raw) => raw
                 .iter()
-                .map(|&p| {
-                    // SAFETY: kernel argv entries are NUL-terminated and live
-                    // for the process; `init_argv` guarantees `p` is valid.
-                    let s = unsafe { core::ffi::CStr::from_ptr(p) };
-                    ZBox::from_bytes(s.to_bytes())
-                })
+                .map(|arg| ZBox::from_bytes(arg.to_cstr().to_bytes()))
                 .collect(),
             // Entry points that don't go through `extern "C" fn main` (the
             // `cargo test` harness, Rust `fn main()` via `lang_start`). On
@@ -3699,8 +3686,7 @@ pub(crate) fn which<'a>(
         buf.0[n..n + bin.len()].copy_from_slice(bin);
         n += bin.len();
         let path = ZStr::nul_terminate(buf, n);
-        // SAFETY: `path` is NUL-terminated (`ZStr`).
-        (unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0).then_some(path)
+        (crate::ffi::access(path.into(), libc::X_OK) == 0).then_some(path)
     }
     // Absolute `bin` → probe it directly without joining `cwd`.
     if bin.starts_with(b"/") {
@@ -3882,9 +3868,7 @@ pub fn reload_process(clear_terminal: bool, may_return: bool) {
         crate::err_generic!(
             "Failed to reload \"<b>{}<r>\": {} <d>(execve)<r>",
             bstr::BStr::new(exec_path.as_bytes()),
-            crate::ErrnoNames::SYS
-                .name(errno)
-                .unwrap_or("unknown error"),
+            crate::system_errno_name(errno).unwrap_or("unknown error"),
         );
         if may_return {
             return;
@@ -4501,7 +4485,7 @@ impl Timespec {
                 tv_sec: 0,
                 tv_nsec: 0,
             };
-            clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+            crate::ffi::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
             Timespec {
                 sec: ts.tv_sec,
                 nsec: ts.tv_nsec,
@@ -4525,7 +4509,7 @@ impl Timespec {
                 tv_sec: 0,
                 tv_nsec: 0,
             };
-            if clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut ts) == 0 {
+            if crate::ffi::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut ts) == 0 {
                 return Timespec {
                     sec: ts.tv_sec,
                     nsec: ts.tv_nsec,

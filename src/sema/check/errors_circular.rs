@@ -34,6 +34,7 @@ impl Checker<'_, '_> {
                 || bound.type_param_scope[p].is_none()
                 || bound.type_param_symbol[p].is_none()
                 || unchecked.contain(hir[constraint].pos)
+                || self.is_never_checked(hir[constraint].pos)
             {
                 continue;
             }
@@ -105,6 +106,8 @@ impl Checker<'_, '_> {
                 || unchecked.contain(hir[pat].pos)
                 || self.is_never_checked(hir[pat].pos)
                 || self.returns_before_type_of_symbol(file, pat)
+                // "For a commonjs `const x = require`, validate the alias and exit"
+                || bound.required_by(hir, pat).is_some()
             {
                 continue;
             }
@@ -149,12 +152,20 @@ impl Checker<'_, '_> {
             {
                 continue;
             }
-            // An annotated accessor of a class, an interface or a type literal was already requested above, along with
-            // the property it declares.
-            let is_member = matches!(hir[func].kind, FnKind::Getter | FnKind::Setter)
-                && !(hir[func].kind == FnKind::Getter
-                    && matches!(bound.fns[i].owner, FnOwner::Expr(_)));
-            if hir[func].ret.is_some() && !is_member
+            let is_annotation_requested = match hir[func].kind {
+                // An annotated accessor of a class, an interface or a type literal was already requested above, along
+                // with the property it declares.
+                FnKind::Getter => matches!(bound.fns[i].owner, FnOwner::Expr(_)),
+                FnKind::Setter => false,
+                // `checkSignatureDeclaration` is all that visits them. It doesn't call `getReturnTypeFromAnnotation`.
+                FnKind::CallSignature
+                | FnKind::ConstructSignature
+                | FnKind::FunctionType
+                | FnKind::ConstructorType
+                | FnKind::IndexSignature => false,
+                _ => true,
+            };
+            if hir[func].ret.is_some() && is_annotation_requested
                 || hir[func].ret.is_none()
                     && !matches!(hir[func].body, FnBody::None)
                     && self.is_inferred_return_type_requested(file, func)
@@ -178,7 +189,9 @@ impl Checker<'_, '_> {
             }
             _ => true,
         };
-        is_requested_at_declaration || !info.returns.is_empty()
+        // `checkWithStatement` doesn't check the body.
+        is_requested_at_declaration
+            || (self.bound(file).ids(info.returns)).any(|s| !hir.is_in_with(hir[s].start))
     }
 
     /// The end of `getTypeOfAccessors`, where `popTypeResolution` finds the cycle. `members` are the declarations of

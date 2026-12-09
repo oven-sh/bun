@@ -90,8 +90,6 @@ struct us_quic_driver_s : us_allocated_t {
     int pending;
     /* An engine called into the owner since us_quic_context_pass cleared this. */
     int called_owner;
-    /* A nested loop tick found `processing` set and stopped polling `udps`. */
-    int polls_stopped;
     /* lsquic keeps a socket as the peer_ctx of its paths after the fd closes, so both lists are freed after the engines. */
     std::unique_ptr<us_quic_udp_t> udps;
     std::unique_ptr<us_quic_udp_t> closed_udps;
@@ -121,7 +119,7 @@ struct us_quic_socket_context_s : us_allocated_t {
     /* serverName -> SSL_CTX*, in the tree TCP listeners use (crypto/sni_tree.h). */
     std::unique_ptr<sni_node<us_ssl_ctx_ptr>> sni;
     int closing;
-    /* us_quic_socket_context_shutdown ran while the driver was processing. */
+    /* us_quic_socket_context_shutdown left the rest to the next pass. */
     int shutdown_pending;
     /* us_quic_listen_socket_close ran, or the last UDP fd closed under live conns, while the driver was processing. */
     int abort_pending;
@@ -129,6 +127,7 @@ struct us_quic_socket_context_s : us_allocated_t {
     /* lsquic only advertises es_max_header_list_size. This is what us_quic_hsi_process enforces. */
     unsigned int max_header_set_size;
     unsigned int conn_count;
+    unsigned int stream_count;
     unsigned int conn_ext_size;
     unsigned int stream_ext_size;
     /* Client only: shared UDP endpoint for all outbound conns on this loop. */
@@ -204,17 +203,8 @@ static int us_quic_driver_enter(us_quic_driver_t *d) {
     return 1;
 }
 
-static void us_quic_driver_poll_udps(us_quic_driver_t *d, int events) {
-    for (us_quic_udp_t *qu = d->udps.get(); qu; qu = qu->next.get()) us_poll_change((struct us_poll_t *) qu->udp, d->loop, events);
-}
-
 static void us_quic_driver_leave(us_quic_driver_t *d) {
     d->processing = 0;
-    if (d->polls_stopped) {
-        d->polls_stopped = 0;
-        /* on_drain takes WRITABLE back out if no send was waiting for it. */
-        us_quic_driver_poll_udps(d, LIBUS_SOCKET_READABLE | LIBUS_SOCKET_WRITABLE);
-    }
     if (d->on_leave) d->on_leave(d);
 }
 
@@ -501,8 +491,6 @@ static int us_quic_packets_out(void *out_ctx, const struct lsquic_out_spec *spec
 static void us_quic_udp_on_data(struct us_udp_socket_t *u, void *recvbuf, int npackets) {
     us_quic_udp_t *ls = (us_quic_udp_t *) us_udp_socket_user(u);
     us_quic_socket_context_t *ctx = (us_quic_socket_context_t *) ls->driver->owner;
-    /* An error event reads even with the poll stopped. To the peer these are lost packets. */
-    if (ls->driver->processing) return;
     for (int i = 0; i < npackets; i++) {
         char *payload = us_udp_packet_buffer_payload((struct us_udp_packet_buffer_t *) recvbuf, i);
         int len = us_udp_packet_buffer_payload_length((struct us_udp_packet_buffer_t *) recvbuf, i);
@@ -781,6 +769,7 @@ static lsquic_stream_ctx_t *us_quic_on_new_stream(void *if_ctx, lsquic_stream_t 
     if (!s) { lsquic_stream_close(stream); return NULL; }
     s->stream = stream;
     s->ctx = ctx;
+    ctx->stream_count++;
     ctx->driver->called_owner = 1;
     if (ctx->on_stream_open) ctx->on_stream_open(s.get(), ctx->is_client);
     lsquic_stream_wantread(stream, 1);
@@ -848,6 +837,7 @@ static void us_quic_on_close(lsquic_stream_t *stream, lsquic_stream_ctx_t *h) {
     (void) stream;
     std::unique_ptr<us_quic_stream_t> s{(us_quic_stream_t *) h};
     if (!s) return;
+    s->ctx->stream_count--;
     s->ctx->driver->called_owner = 1;
     if (s->ctx->on_stream_close) s->ctx->on_stream_close(s.get());
     s->stream = NULL;
@@ -972,12 +962,6 @@ void us_quic_driver_remove_engine(us_quic_driver_t *d, lsquic_engine_t *engine) 
 static void us_quic_after_engine_call(us_quic_driver_t *d);
 
 static int us_quic_context_pass(us_quic_driver_t *d, enum us_quic_pass_point point) {
-    if (d->processing) {
-        /* A callback is running the loop. Datagrams wait in the kernel until the engine can take them. */
-        us_quic_driver_poll_udps(d, 0);
-        d->polls_stopped = 1;
-        return -1;
-    }
     d->called_owner = 0;
     us_quic_driver_process(d);
     return point == US_QUIC_BEFORE_POLL && d->called_owner ? 0 : us_quic_driver_next_tick_us(d);
@@ -1071,9 +1055,10 @@ static void us_quic_socket_context_finish_shutdown(us_quic_socket_context_t *ctx
 void us_quic_socket_context_shutdown(us_quic_socket_context_t *ctx) {
     if (!ctx || ctx->closing) return;
     ctx->closing = 1;
-    /* stop() from a request handler, or from a microtask it resolved. */
-    if (ctx->driver->processing) {
+    /* A pass calls the handlers of the open streams. With none open, the port is free when this returns. */
+    if (ctx->driver->processing || ctx->stream_count) {
         ctx->shutdown_pending = 1;
+        ctx->driver->pending = 1;
         return;
     }
     us_quic_socket_context_finish_shutdown(ctx);

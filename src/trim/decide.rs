@@ -1,3 +1,4 @@
+use bun_sort::SharedSort;
 use std::collections::VecDeque;
 
 use bun_removable_features::{EnteredFrom, Feature, FeatureSet, TrimFeature};
@@ -316,7 +317,7 @@ fn close(retained: &mut RetainedFeatures, edges: &FeatureEdges) {
 }
 
 fn collect_retained(present: &FeatureSet, mut reasons: Vec<Retained>) -> Vec<Retained> {
-    reasons.sort_unstable_by_key(|retained| retained.feature);
+    reasons.shared_sort_by_key(|retained| retained.feature);
     let reason_of = |feature: Feature| match reasons
         .binary_search_by_key(&feature, |retained| retained.feature)
     {

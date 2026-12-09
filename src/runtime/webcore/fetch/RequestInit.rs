@@ -1,9 +1,8 @@
 //! Where each member of `fetch(input, init)` and `new Request(input, init)` comes from, and how the members they share are read.
 
-use core::ptr::NonNull;
-
 use bun_jsc::{
     AbortSignalRef, BuiltinName, CommonString, JSGlobalObject, JSValue, JsError, JsResult,
+    WrapperGuard,
 };
 
 use crate::webcore::response::HeadersRef;
@@ -93,21 +92,20 @@ pub(crate) fn signal_member(
 }
 
 /// A `headers` member that has fields.
-pub(crate) enum HeadersInit {
-    /// The caller's own `Headers`, which whoever passed the value keeps alive.
-    Borrowed(NonNull<FetchHeaders>),
+pub(crate) enum HeadersInit<'a> {
+    /// The caller's own `Headers`.
+    Borrowed(WrapperGuard<'a, FetchHeaders>),
     /// Made from a record or a sequence of pairs.
     Created(HeadersRef),
 }
 
-impl HeadersInit {
+impl<'a> HeadersInit<'a> {
     /// Returns `None` if `value` has no fields.
-    pub(crate) fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Option<Self>> {
+    pub(crate) fn from_js(global: &JSGlobalObject, value: &'a JSValue) -> JsResult<Option<Self>> {
         let Some(headers) = FetchHeaders::cast_as_init(value) else {
-            return Ok(HeadersRef::create_from_js(global, value)?.map(Self::Created));
+            return Ok(HeadersRef::create_from_js(global, *value)?.map(Self::Created));
         };
-        let is_empty = bun_opaque::opaque_deref_mut(headers.as_ptr()).is_empty();
-        Ok((!is_empty).then_some(Self::Borrowed(headers)))
+        Ok((!headers.is_empty()).then_some(Self::Borrowed(headers)))
     }
 
     /// A list of its own for a `RequestInit` or `ResponseInit` `headers` member. Returns `None` if it's empty.
@@ -115,17 +113,17 @@ impl HeadersInit {
         global: &JSGlobalObject,
         value: JSValue,
     ) -> JsResult<Option<HeadersRef>> {
-        match Self::from_js(global, value)? {
-            Some(Self::Created(headers)) => Ok(Some(headers)),
+        match HeadersInit::from_js(global, &value)? {
+            Some(HeadersInit::Created(headers)) => Ok(Some(headers)),
             Some(borrowed) => borrowed.get().clone_this(global),
             None => Ok(None),
         }
     }
 
-    pub(crate) fn get(&self) -> &mut FetchHeaders {
-        bun_opaque::opaque_deref_mut(match self {
-            Self::Borrowed(headers) => headers.as_ptr(),
-            Self::Created(headers) => headers.as_ptr(),
-        })
+    pub(crate) fn get(&self) -> &FetchHeaders {
+        match self {
+            Self::Borrowed(headers) => headers,
+            Self::Created(headers) => headers,
+        }
     }
 }

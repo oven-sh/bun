@@ -1,5 +1,6 @@
 //! `bun pm diff` — show what changed between two versions of a package (or a package and a folder/tarball).
 
+use bun_sort::{SharedSort, SortByNumber};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Write as _;
@@ -364,9 +365,9 @@ fn package_name_in(tree: &Tree) -> Vec<u8> {
 fn package_json_name(bytes: &[u8]) -> Option<Vec<u8>> {
     let bump = Bump::new();
     let src: &[u8] = bump.alloc_slice_copy(bytes);
-    let json = bun_parsers::json::parse_utf8(
+    let json = bun_parsers::json::parse_package_json_utf8(
         &bun_ast::Source::init_path_string(b"package.json", src),
-        &mut bun_ast::Log::init(),
+        &bun_ast::Log::init(),
         &bump,
     )
     .ok()?;
@@ -425,9 +426,9 @@ fn root_package_name(pm: &PackageManager, original_cwd: &[u8]) -> Vec<u8> {
 fn installed_version(pm: &mut PackageManager, name: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     // Detach the lockfile while it loads so it and the manager are not borrowed through each other.
     let mut lockfile = core::mem::take(&mut pm.lockfile);
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
     let log_level = pm.options.log_level;
-    let loaded = match lockfile.load_from_cwd::<true>(Some(pm), &mut log) {
+    let loaded = match lockfile.load_from_cwd::<true>(Some(pm), &log) {
         LoadResult::Ok(_) => true,
         LoadResult::NotFound => false,
         // A lockfile that exists but will not load is reported as that, not as "package not installed".
@@ -646,9 +647,9 @@ fn read_dir_tree(
             let manifests = as_published_by.and_then(|pm| manifests_for(pm, root, &pkg));
             let bump = Bump::new();
             let src: &[u8] = bump.alloc_slice_copy(&pkg);
-            if let Ok(json) = bun_parsers::json::parse_utf8(
+            if let Ok(json) = bun_parsers::json::parse_package_json_utf8(
                 &bun_ast::Source::init_path_string(b"package.json", src),
-                &mut bun_ast::Log::init(),
+                &bun_ast::Log::init(),
                 &bump,
             ) {
                 crate::cli::pack_command::drop_shadowed_properties(json);
@@ -825,7 +826,7 @@ fn with_published_versions(
             edits.push((at, end, published));
         }
     });
-    bun_collections::index_sort::sort_vec_unstable_by(&mut edits, |a, b| a.0.cmp(&b.0));
+    bun_collections::index_sort::sort_slice_unstable_by(&mut edits, |a, b| a.0.cmp(&b.0));
     let mut out: Vec<u8> = Vec::with_capacity(manifest.len());
     let mut copied = 0usize;
     for (at, end, published) in &edits {
@@ -865,10 +866,10 @@ fn fetch_registry_tree(
         Some((name, version)),
     )?;
 
-    let mut log = bun_ast::Log::init();
+    let log = bun_ast::Log::init();
     let manifest = match PackageManifest::parse(
         scope.manifest_cache_key(),
-        &mut log,
+        &log,
         body.list.as_slice(),
         name,
         b"",
@@ -945,7 +946,7 @@ fn fetch_registry_tree(
     // same entry that `found` was built from.
     let registry_entry = bun_parsers::json::parse_utf8(
         &bun_ast::Source::init_path_string(b"", body.list.as_slice()),
-        &mut bun_ast::Log::init(),
+        &bun_ast::Log::init(),
         &bump,
     )
     .ok()
@@ -1533,12 +1534,14 @@ fn compare_all(
         &mut parts,
     );
     let largest = parts.iter().map(|(memory, _)| memory.likely).max();
+    let mut parts_by_memory = BTreeMap::new();
+    for (at, (memory, part)) in parts.into_iter().enumerate() {
+        parts_by_memory.insert((memory.at_most, at), part);
+    }
     let shared = Guarded::new(Queue {
         running: Vec::with_capacity(workers),
         beside_largest: largest.unwrap_or(0).clamp(MIN_BESIDE, MAX_BESIDE),
-        parts: (parts.into_iter().enumerate())
-            .map(|(at, (memory, part))| ((memory.at_most, at), part))
-            .collect(),
+        parts: parts_by_memory,
     });
     let has_room = Condvar::new();
     let work = || {
@@ -1675,7 +1678,8 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         }
     }
     if let Some(n) = &norm_new {
-        let mut seen: BTreeSet<&Vec<u8>> = norm_old.iter().flat_map(|o| &o.imports).collect();
+        let mut seen: BTreeSet<&Vec<u8>> = BTreeSet::new();
+        seen.extend(norm_old.iter().flat_map(|o| &o.imports));
         for imp in &n.imports {
             if seen.insert(imp) {
                 change.new_imports.push(imp.clone());
@@ -1900,7 +1904,7 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
         .chain(right.files.keys())
         .map(Vec::as_slice)
         .collect();
-    paths.sort_unstable();
+    paths.shared_sort();
     paths.dedup();
     for path in paths {
         let old = left.files.get(path).map(Vec::as_slice);
@@ -2413,7 +2417,7 @@ fn collect_notes(
     }
     let mut invisible: Vec<_> = changes.iter().filter(|c| c.gained_invisible > 0).collect();
     if !invisible.is_empty() {
-        invisible.sort_by_key(|c| core::cmp::Reverse(c.gained_invisible));
+        invisible.sort_by_number(|c| core::cmp::Reverse(c.gained_invisible));
         let (shown, more) = invisible.split_at(if colors {
             invisible.len().min(6)
         } else {
@@ -2720,25 +2724,41 @@ fn install_view(json: &bun_ast::Expr, field: &[u8], bump: &Bump) -> Vec<(Vec<u8>
         }
         _ => {}
     }
-    pairs.sort_unstable();
+    pairs.shared_sort();
     pairs
 }
 
 fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors: bool) {
+    const NAME: &[u8] = b"package.json";
+    if !left.files.contains_key(NAME) && !right.files.contains_key(NAME) {
+        return;
+    }
     bun_ast::initialize_store();
     let bump = Bump::new();
     let parse = |bytes: &[u8]| {
         let src: &[u8] = bump.alloc_slice_copy(bytes);
-        bun_parsers::json::parse_utf8(
+        bun_parsers::json::parse_package_json_utf8(
             &bun_ast::Source::init_path_string(b"package.json", src),
-            &mut bun_ast::Log::init(),
+            &bun_ast::Log::init(),
             &bump,
         )
-        .ok()
     };
     let mut side = |tree: &Tree| -> Option<Manifest> {
-        let file = parse(tree.files.get(b"package.json".as_slice())?)?;
-        let entry = tree.registry_entry.as_deref().and_then(parse);
+        let file = tree.files.get(NAME).map(|file| parse(file));
+        let Some(Ok(file)) = file else {
+            let why = match file {
+                None => "is missing",
+                Some(Err(bun_parsers::Error::StackOverflow)) => "nests too deep to be read",
+                Some(_) => "could not be parsed",
+            };
+            notes.push(note!(
+                colors,
+                "<b>package.json<r> of {} {}, so scripts, dependencies and its other fields are not compared",
+                &[BStr::new(&tree.label).to_string(), why.to_string()],
+            ));
+            return None;
+        };
+        let entry = (tree.registry_entry.as_deref()).and_then(|entry| parse(entry).ok());
         let mut overridden = Vec::new();
         for field in INSTALL_FIELDS {
             let Some(entry) = &entry else { break };
@@ -2837,7 +2857,8 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
         // Of several entries with one name the first counts, so it is inserted last.
         let mut old_versions = BTreeMap::new();
         old_versions.extend(o.iter().rev().map(|(name, ver)| (name, ver)));
-        let new_names: BTreeSet<_> = n.iter().map(|(name, _)| name).collect();
+        let mut new_names = BTreeSet::new();
+        new_names.extend(n.iter().map(|(name, _)| name));
         let mut bumps: Vec<String> = Vec::new();
         for (name, ver) in &n {
             match old_versions.get(name) {
@@ -2913,19 +2934,31 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
         b"bundledDependencies",
     ] {
         // Compare the full values. Only the text shown in a note is truncated.
+        let mut is_complete = true;
+        let mut text = |e: bun_ast::Expr| {
+            let (text, printed_all) = print_json_text(&e, true);
+            is_complete &= printed_all;
+            text
+        };
         let differ = |(o, n): &(Option<bun_ast::Expr>, Option<bun_ast::Expr>)| {
-            o.map(|e| json_text(&e, true)) != n.map(|e| json_text(&e, true))
+            o.map(&mut text) != n.map(&mut text)
         };
         // Compare the values `bun install` uses first, then the package.json files, which other
         // tools read.
-        let Some((o, n)) = [
+        let change = [
             (old.get(field), new.get(field)),
             (old.file.get(field), new.file.get(field)),
         ]
         .into_iter()
-        .find(differ) else {
-            continue;
-        };
+        .find(differ);
+        if !is_complete {
+            notes.push(note!(
+                colors,
+                "<b>{}<r> nests too deep to be compared in full",
+                &[BStr::new(field).to_string()],
+            ));
+        }
+        let Some((o, n)) = change else { continue };
         match (o, n) {
             (Some(o), Some(n)) => {
                 let (o, n) = (expr_text(&o, &bump), expr_text(&n, &bump));
@@ -2961,9 +2994,14 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
 /// Prints `e` as JSON. With `minify_whitespace`, the text does not depend on how the file that `e`
 /// was read from is formatted.
 fn json_text(e: &bun_ast::Expr, minify_whitespace: bool) -> Vec<u8> {
+    print_json_text(e, minify_whitespace).0
+}
+
+/// Also returns whether the text is complete. The printer leaves out what it has no stack for.
+fn print_json_text(e: &bun_ast::Expr, minify_whitespace: bool) -> (Vec<u8>, bool) {
     let mut printer = bun_js_printer::BufferPrinter::init(bun_js_printer::BufferWriter::init());
     let source = bun_ast::Source::init_path_string(b"package.json", b"".as_slice());
-    let _ = bun_js_printer::print_json(
+    let result = bun_js_printer::print_json(
         &mut printer,
         *e,
         &source,
@@ -2977,7 +3015,7 @@ fn json_text(e: &bun_ast::Expr, minify_whitespace: bool) -> Vec<u8> {
             minify_whitespace,
         },
     );
-    printer.ctx.get_written().to_vec()
+    (printer.ctx.get_written().to_vec(), result.is_ok())
 }
 
 /// Prints `e` on a single line, for use in a note.
@@ -3633,7 +3671,7 @@ fn rebase_key_onto(
         .filter(|m| m.gen_line >= shown.skipped)
         .map(|m| ((m.orig_line, m.orig_col), (m.gen_line, m.gen_col)))
         .collect();
-    at.sort_unstable();
+    at.sort_numbers();
     key.map.retain_mut(|m| {
         let original = (m.orig_line, m.orig_col);
         match at.get(at.partition_point(|it| it.0 < original)) {

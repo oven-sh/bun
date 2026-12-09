@@ -234,7 +234,7 @@ fn split_store_key(key: &[u8]) -> (Box<[u8]>, Option<Box<[u8]>>) {
     (alias, Some(version.into()))
 }
 
-pub(crate) fn sort_names(names: &mut Vec<Box<[u8]>>) {
+pub(crate) fn sort_names(names: &mut [Box<[u8]>]) {
     index_sort::sort_vec_unstable_by(names, |a, b| a.cmp(b));
 }
 

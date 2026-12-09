@@ -51872,6 +51872,10 @@
     "default": 1500,
     "asan": 6000
   },
+  "cli/check/calls-after-commas.test.ts": {
+    "default": 900,
+    "asan": 6000
+  },
   "cli/check/calls-nested-in-a-loop.test.ts": {
     "default": 600,
     "asan": 5000

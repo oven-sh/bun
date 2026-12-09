@@ -2667,6 +2667,16 @@ impl<'p, 's> Checker<'p, 's> {
             }
             found.push(sig);
         }
+        // One of the members can be what the enclosing call inferred from `func` itself. TypeScript knows what `func` returns
+        // once that call is resolved. Here another task may have resolved the call, and then the answer isn't known yet.
+        if found.len() > 1
+            && let Some(own) = found
+                .iter()
+                .position(|&sig| self.is_signature_of_declaration(sig, file, func))
+            && (self.p.fn_return_types.get(&self.task, &(file, func))).is_none()
+        {
+            found.remove(own);
+        }
         match found[..] {
             [] => None,
             [only] => Some(only),

@@ -51952,6 +51952,10 @@
     "default": 1300,
     "asan": 5500
   },
+  "cli/check/functions-returned-by-arguments.test.ts": {
+    "default": 1500,
+    "asan": 10500
+  },
   "cli/check/generated-apis-of-modules.test.ts": {
     "default": 1500,
     "asan": 6000

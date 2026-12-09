@@ -5894,13 +5894,19 @@ impl<'p, 's> Checker<'p, 's> {
         state: u8,
     ) -> Ternary {
         if !self.is_intersection(source) {
-            return self.properties_related_to::<REPORT>(
+            // A mapped type over a type parameter that extends an array type has that array's properties.
+            let properties = is_mapped_kind(self.data(source))
+                .then(|| self.apparent_type(source))
+                .filter(|&apparent| apparent != source);
+            return self.properties_related_to_ex::<REPORT>(
                 r,
                 source,
+                properties,
                 target,
                 &[],
                 optionals_only,
                 state,
+                &mut None,
             );
         }
         let apparent = self.apparent_type(source);

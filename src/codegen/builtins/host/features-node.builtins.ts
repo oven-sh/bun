@@ -239,6 +239,7 @@ export default b.declarations(
       "extractedSplitNewLinesFastPathStringsOnly",
       "internalErrorEntries",
       "internalErrorName",
+      "moduleToForkInExecutable",
       "normalizeEncoding",
       "parseEnv",
       "uvTranslateSysError",

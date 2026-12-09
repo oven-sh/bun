@@ -2476,7 +2476,7 @@ declare namespace $Node {
     _idleTimeout: number;
   }
 
-  /** What `Bun.serve()` returns: the native classes `HTTPServer`, `HTTPSServer`, `DebugHTTPServer`, `DebugHTTPSServer`. */
+  /** What `Bun.serve()` returns: the native classes `HTTPServer` and `HTTPSServer`. */
   interface NativeHTTPServer {
     readonly address: SocketAddressInfo | string | null;
     readonly hostname: string | undefined;

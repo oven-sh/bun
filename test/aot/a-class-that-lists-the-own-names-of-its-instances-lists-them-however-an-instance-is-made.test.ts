@@ -120,8 +120,6 @@ const certificate = JSON.parse(process.argv[2]);
 const byOneCall = {
   HTTPServer: () => serve({ development: false }),
   HTTPSServer: () => serve({ development: false, tls: certificate }),
-  DebugHTTPServer: () => serve({ development: true }),
-  DebugHTTPSServer: () => serve({ development: true, tls: certificate }),
   NodeJSFS: () => require("internal/fs/binding"),
   NetworkSink: () => new Bun.S3Client({ accessKeyId: "a", secretAccessKey: "b", bucket: "c", endpoint: "http://127.0.0.1:1" }).file("x").writer(),
 };

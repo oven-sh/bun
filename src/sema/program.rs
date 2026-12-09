@@ -52,7 +52,7 @@ use crate::session::{
 };
 use crate::table::{Bases, ByNode, ByNodeIndirect, Frozen, RawWord};
 use crate::util::SharedSort;
-use crate::util::{FxBuild, FxHashMap, FxHashSet, List, ShardedMap, is_listed};
+use crate::util::{FxBuild, FxHashMap, FxHashSet, List, ShardedMap, is_listed, out_of_bounds};
 use crate::verify::{ConfigLocation, Problem};
 use bstr::ByteSlice;
 use bun_core::file_steps::{self, FileStep};
@@ -297,6 +297,17 @@ pub(crate) struct ModuleTrees<'s> {
     /// Lives as long as `bound`. Whether an alias resolves to the symbol synthesized for it can
     /// only be decided from types.
     transient_symbols: ArenaVec<'s, TransientSymbol>,
+}
+
+impl<'s> ModuleTrees<'s> {
+    pub(crate) fn empty_in(session: &'s Session) -> ModuleTrees<'s> {
+        let arena = session.arena();
+        ModuleTrees {
+            hir: hir::File::empty_in(arena, session),
+            bound: Bound::empty_in(arena),
+            transient_symbols: ArenaVec::new_in(arena),
+        }
+    }
 }
 
 /// Copied from the `ModuleTrees`, for the tasks that ask about files whose trees they may not read.
@@ -9606,7 +9617,13 @@ impl<'s> Files<'s> {
 
     #[inline]
     pub fn module(&self, file: FileId) -> &Module<'s> {
-        &self.modules[file.idx()]
+        self.module_cell(file)
+    }
+
+    /// `IsCheckJSEnabledForFile`
+    pub fn is_check_js(&self, file: FileId) -> bool {
+        (self.module(file).facts.check_directive)
+            .unwrap_or_else(|| self.options.check_js == Some(true))
     }
 
     /// `SkipTypeChecking`
@@ -9657,9 +9674,17 @@ impl<'s> Files<'s> {
         )
     }
 
+    #[inline(always)]
+    fn module_cell(&self, file: FileId) -> &ModuleCell<'s> {
+        match self.modules[..].get(file.idx()) {
+            Some(cell) => cell,
+            None => out_of_bounds(),
+        }
+    }
+
     #[inline]
     fn trees(&self, file: FileId) -> &ModuleTrees<'s> {
-        self.modules[file.idx()].trees()
+        self.module_cell(file).trees()
     }
 
     #[inline]
@@ -9674,7 +9699,7 @@ impl<'s> Files<'s> {
 
     #[inline(always)]
     pub fn symbol(&self, sym: Sym) -> Symbol<'_> {
-        self.modules[sym.file.idx()].trees().bound.symbol(sym.id)
+        self.module_cell(sym.file).trees().bound.symbol(sym.id)
     }
 
     #[inline]
@@ -9727,7 +9752,7 @@ impl<'s> Files<'s> {
     }
 
     /// Returns every declaration of `sym`, which is canonical. The list is cached permanently if there are several.
-    #[inline(always)]
+    #[inline(never)]
     pub fn decls_of(&self, sym: Sym) -> List<'_, (FileId, Decl)> {
         let symbol = self.symbol(sym);
         if !symbol.flags.contains(SymFlags::MERGED) {
@@ -9748,7 +9773,7 @@ impl<'s> Files<'s> {
             None => {
                 let mut decls = Vec::new();
                 self.collect_decls(sym, &mut decls);
-                List::Own(decls)
+                List::from(decls)
             }
         }
     }
@@ -10165,10 +10190,14 @@ impl<'s> Files<'s> {
     /// only re-parents symbols that were actually merged. A symbol that exists only in the source table keeps its
     /// parent, for example the `declare module "m"` block that contains it.
     pub fn symbol_parent(&self, sym: Sym) -> Option<Sym> {
-        if let Some(&parent) = self.parents_in_other_files.get(&sym) {
+        let symbol = self.symbol(sym);
+        // `mergeSymbolTable` only sets the parent of a transient symbol.
+        if symbol.flags.contains(SymFlags::TRANSIENT)
+            && let Some(&parent) = self.parents_in_other_files.get(&sym)
+        {
             return Some(parent);
         }
-        let (file, id) = (sym.file, self.symbol(sym).parent);
+        let (file, id) = (sym.file, symbol.parent);
         if id.is_some() {
             return Some(Sym { file, id });
         }
@@ -12046,6 +12075,7 @@ macro_rules! resolutions {
         impl Files<'_> {
             $(
                 #[doc = concat!("See `Resolve::", stringify!($name), "`.")]
+                #[inline(never)]
                 $visibility fn $name(&self, $($argument: $type),*) -> $result {
                     resolve!(self, resolver => resolver.$name($($argument),*))
                 }

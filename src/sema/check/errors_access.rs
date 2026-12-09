@@ -308,6 +308,9 @@ impl<'p> Checker<'p, '_> {
         let ExprKind::Index { obj, index, .. } = self.hir(file).checked_kind(e) else {
             return;
         };
+        if self.may_have_symbol_index_signature(object, key) {
+            return;
+        }
         let at_access = self.span_of_expr(file, e);
         let at_index = self.span_of_parenthesized_expr(file, index);
         let is_target = self.is_assignment_target(file, e);

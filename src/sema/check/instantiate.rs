@@ -1170,8 +1170,16 @@ impl<'p, 's> Checker<'p, 's> {
             return TypeId(known);
         }
         let (count, computed) = (self.instantiation_count, self.instantiations_computed);
+        let limits = self.limits;
         let ty = self.instantiate_and_cache_after_recent_miss(declared, mapper);
-        if self.instantiations_computed == computed && self.instantiation_count < 5_000_000 {
+        if self.instantiation_count >= 5_000_000 {
+            cold_path();
+            // Otherwise the next statement that gets here goes on from here, up to the limit again.
+            if self.limits == limits && ty != TypeId::UNRESOLVED {
+                self.instantiations_up_to_a_limit
+                    .insert((declared, mapper), (0, ty, None));
+            }
+        } else if self.instantiations_computed == computed {
             self.instantiation_count = count;
         }
         ty

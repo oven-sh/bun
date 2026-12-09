@@ -1882,6 +1882,32 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    #[inline(never)]
+    fn map_union(
+        &mut self,
+        ty: TypeId,
+        members: &[TypeId],
+        f: &mut dyn FnMut(&mut Self, TypeId) -> TypeId,
+        no_reductions: bool,
+    ) -> TypeId {
+        let origin = self.origin(ty);
+        let may_hold_unions = matches!(origin, UnionOrigin::Union(_));
+        let types: &[TypeId] = match origin {
+            UnionOrigin::Union(origin) => origin,
+            _ => members,
+        };
+        let mut mapped: smallvec::SmallVec<[TypeId; 8]> =
+            smallvec::SmallVec::with_capacity(types.len());
+        for &s in types {
+            let mapped_member = match may_hold_unions.then(|| self.data(s)) {
+                Some(TypeData::Union(members)) => self.map_union(s, members, f, no_reductions),
+                _ => f(self, s),
+            };
+            mapped.push(mapped_member);
+        }
+        self.mapped_union(ty, types, &mapped, no_reductions)
+    }
+
     /// `mapTypeEx`
     fn map_type_ex<F: FnMut(&mut Self, TypeId) -> TypeId>(
         &mut self,
@@ -1890,23 +1916,7 @@ impl<'p, 's> Checker<'p, 's> {
         no_reductions: bool,
     ) -> TypeId {
         match self.data(ty) {
-            TypeData::Union(members) => {
-                let origin = self.origin(ty);
-                let may_hold_unions = matches!(origin, UnionOrigin::Union(_));
-                let types: &[TypeId] = match origin {
-                    UnionOrigin::Union(origin) => origin,
-                    _ => members,
-                };
-                let mut mapped: smallvec::SmallVec<[TypeId; 8]> = smallvec::SmallVec::new();
-                for &s in types {
-                    mapped.push(if may_hold_unions && self.is_union(s) {
-                        self.map_type_ex(s, f, no_reductions)
-                    } else {
-                        f(self, s)
-                    });
-                }
-                self.mapped_union(ty, types, &mapped, no_reductions)
-            }
+            TypeData::Union(members) => self.map_union(ty, members, f, no_reductions),
             TypeData::Intrinsic(
                 Intrinsic::Never
                 | Intrinsic::SilentNever

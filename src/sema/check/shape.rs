@@ -4063,7 +4063,7 @@ impl<'p, 's> Checker<'p, 's> {
                     let bases = self.list(&bases);
                     List::Permanent(self.p.base_types.insert_ref(&self.task, sym, bases, stored))
                 }
-                None => List::Own(bases),
+                None => List::from(bases),
             },
         };
         // `popTypeResolution`: they were requested again while being resolved. The error is
@@ -4104,7 +4104,7 @@ impl<'p, 's> Checker<'p, 's> {
         // `return data.resolvedBaseTypes`
         let mut in_progress = self.base_types_so_far.iter().rev();
         let so_far = in_progress.find(|it| it.0 == sym);
-        let so_far = so_far.map_or_else(List::default, |it| List::Own(it.1.clone()));
+        let so_far = so_far.map_or_else(List::default, |it| List::from(it.1.clone()));
         let (Some(own), Some(head)) = (own, head) else {
             return so_far;
         };
@@ -9793,7 +9793,7 @@ impl<'p, 's> Checker<'p, 's> {
             };
             return List::Permanent(known);
         }
-        List::Own(signatures.to_vec())
+        List::from(signatures.to_vec())
     }
 
     /// `resolveUnionTypeMembers`: the call signatures, the construct signatures and the index

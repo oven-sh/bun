@@ -1104,7 +1104,7 @@ impl<'a> HoistedTree<'a> {
             ResolutionTag::Symlink | ResolutionTag::Workspace => {
                 return if kind == EntryKind::SymLink
                     || (kind == EntryKind::Directory
-                        && crate::package_install::copies_instead_of_linking())
+                        && crate::package_install::is_copy_at(&folder, alias))
                 {
                     Installed::Matches
                 } else {

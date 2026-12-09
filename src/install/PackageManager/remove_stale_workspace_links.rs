@@ -48,9 +48,7 @@ fn remove_link_in(package_dir: &[u8], name: &[u8]) {
     let mut link_target = bun_paths::path_buffer_pool::get();
     if bun_sys::readlink(&path, &mut link_target).is_ok() {
         let _ = remove_link(&path);
-    } else if crate::package_install::copies_instead_of_linking()
-        && crate::package_install::is_copy(&path)
-    {
+    } else if crate::package_install::is_copy(&path) {
         let _ = bun_sys::Fd::cwd().delete_tree(&path);
     }
 }

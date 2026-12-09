@@ -1,5 +1,5 @@
 use core::cell::Cell;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use bun_collections::{ArrayHashMap, DynamicBitSet};
 use bun_core::strings;
@@ -358,22 +358,24 @@ fn long_os_path(parts: &[&[u8]]) -> OSPath {
     path
 }
 
-/// The project's file system has no links, so packages are copied instead.
-pub(crate) struct FileSystemWithoutLinks {
-    /// Such as `exFAT`.
-    pub(crate) name: String,
-    /// The isolated linker was asked for.
-    pub(crate) replaces_isolated: bool,
-}
-
-/// Only set on Windows.
-pub(crate) static FILE_SYSTEM_WITHOUT_LINKS: std::sync::OnceLock<FileSystemWithoutLinks> =
+/// Such as `exFAT`. Set on Windows by the first link that fails because it has none.
+pub(crate) static FILE_SYSTEM_WITHOUT_LINKS: std::sync::OnceLock<String> =
     std::sync::OnceLock::new();
 
-pub(crate) static COPIED_INSTEAD_OF_LINKING: AtomicBool = AtomicBool::new(false);
+pub(crate) fn copies_instead_of_linking() -> bool {
+    cfg!(windows) && FILE_SYSTEM_WITHOUT_LINKS.get().is_some()
+}
 
-pub fn copies_instead_of_linking() -> bool {
-    FILE_SYSTEM_WITHOUT_LINKS.get().is_some()
+/// Called when a link in `directory` could not be created. If its file system has no links, this
+/// returns true and the rest of the install copies instead.
+#[cfg(windows)]
+#[cold]
+fn switch_to_copying(directory: &[u8]) -> bool {
+    let Some(name) = sys::windows::file_system_without_links(&path::Path::from(directory)) else {
+        return false;
+    };
+    let _ = FILE_SYSTEM_WITHOUT_LINKS.set(name);
+    true
 }
 
 /// Whether a package that is copied instead of linked keeps its own `node_modules`.
@@ -388,15 +390,22 @@ pub(crate) enum OwnNodeModules {
 const COPY_MARKER: &[u8] = b".bun-copy";
 
 pub(crate) fn is_copy(folder: &[u8]) -> bool {
-    path::Path::from_parts(&[folder, COPY_MARKER])
-        .check_len()
-        .is_ok_and(|marker| sys::exists_z(&marker))
+    cfg!(windows)
+        && crate::isolated_install::installer::is_link(&path::Path::from(folder)) == Some(false)
+        && path::Path::from_parts(&[folder, COPY_MARKER])
+            .check_len()
+            .is_ok_and(|marker| sys::exists_z(&marker))
+}
+
+/// Like `is_copy`, for a `folder` in `dir` that is known not to be a link.
+pub(crate) fn is_copy_at(dir: &Dir, folder: &[u8]) -> bool {
+    cfg!(windows) && sys::exists_at(dir.fd(), &path::Path::from_parts(&[folder, COPY_MARKER]))
 }
 
 /// Whether `folder` is a copy of `src`. The marker is only compared, because a package from a
 /// registry can contain one too.
 pub(crate) fn is_copy_of(folder: &[u8], src: &[u8]) -> bool {
-    if !copies_instead_of_linking() {
+    if !is_copy(folder) {
         return false;
     }
     let marker = path::Path::from_parts(&[folder, COPY_MARKER]);
@@ -457,7 +466,6 @@ pub(crate) fn copy_instead_of_linking(
     if own_node_modules == OwnNodeModules::Skip || contains_dest().unwrap_or(true) {
         skip_dirs.push(bun_paths::os_path_literal!("node_modules"));
     }
-    COPIED_INSTEAD_OF_LINKING.store(true, Ordering::Relaxed);
     PackageFiles {
         cache_dir: Fd::cwd(),
         cache_dir_path: b"",
@@ -468,6 +476,18 @@ pub(crate) fn copy_instead_of_linking(
     }
     .install_with_copyfile(dest, &skip_dirs)
     .report()
+}
+
+/// Like `copy_instead_of_linking`, but nothing that is at `dest_name` is mixed with the new files.
+fn replace_with_copy(
+    src: &[u8],
+    dest: &Dir,
+    dest_path: &[u8],
+    dest_name: &ZStr,
+    own_node_modules: OwnNodeModules,
+) -> InstallResult {
+    let _ = dest.delete_tree(dest_name);
+    copy_instead_of_linking(src, dest, dest_path, dest_name, own_node_modules)
 }
 
 /// Open a directory handle relative to `dir`.
@@ -1152,7 +1172,9 @@ impl<'a> PackageInstall<'a> {
             {
                 false
             }
-            resolution::Tag::Root => self.verify_directory_exists(root_node_modules_dir),
+            resolution::Tag::Root => {
+                self.verify_directory_exists(root_node_modules_dir) && !self.destination_is_copy()
+            }
             resolution::Tag::Symlink | resolution::Tag::Workspace => {
                 self.verify_link(root_node_modules_dir)
             }
@@ -1191,6 +1213,16 @@ impl<'a> PackageInstall<'a> {
         };
         sys::fstatat(self.cache_dir, self.cache_dir_subpath)
             .is_ok_and(|target| target.st_ino == linked.st_ino && target.st_dev == linked.st_dev)
+            // Every inode is 0 on a file system that has no file IDs.
+            && (linked.st_ino != 0 || !self.destination_is_copy())
+    }
+
+    fn destination_is_copy(&self) -> bool {
+        cfg!(windows)
+            && is_copy(&path::Path::from_parts(&[
+                &self.node_modules.path,
+                self.destination_dir_subpath.as_bytes(),
+            ]))
     }
 
     /// A folder's contents can change while its lockfile entry stays the same, so this compares the
@@ -1793,6 +1825,27 @@ impl PackageFiles<'_> {
         #[cfg(not(windows))]
         let result = copy(&state.subdir, &mut state.walker, &mut self.source_path());
 
+        // EPERM: without the privilege to create symlinks, the file system is never asked.
+        #[cfg(windows)]
+        if matches!(
+            result,
+            Err(crate::Error::Sys(
+                bun_errno::SystemErrno::EISDIR
+                    | bun_errno::SystemErrno::ENOTSUP
+                    | bun_errno::SystemErrno::EPERM
+            ))
+        ) && switch_to_copying(self.destination_dir_path)
+        {
+            drop(state);
+            return Ok(replace_with_copy(
+                &self.source_path(),
+                dest_dir,
+                self.destination_dir_path,
+                self.destination_dir_subpath,
+                OwnNodeModules::Skip,
+            ));
+        }
+
         Ok(match result {
             Ok(()) => InstallResult::Success,
             Err(err) => InstallResult::fail(err, Step::CopyingFiles),
@@ -1935,16 +1988,17 @@ impl<'a> PackageInstall<'a> {
                 }
             }
         };
-        if copies_instead_of_linking() {
-            // What could not be moved aside must not be mixed with the new files.
-            let _ = destination_dir.delete_tree(dest_path);
-            return copy_instead_of_linking(
-                to_path,
+        let copy = |src: &[u8]| {
+            replace_with_copy(
+                src,
                 destination_dir,
                 &self.node_modules.path,
-                dest_path,
+                self.destination_dir_subpath,
                 own_node_modules,
-            );
+            )
+        };
+        if copies_instead_of_linking() {
+            return copy(to_path);
         }
         // When we're linking on Windows, we want to avoid keeping the source directory handle open
         #[cfg(windows)]
@@ -1969,6 +2023,16 @@ impl<'a> PackageInstall<'a> {
                             Err(e) => err = e,
                             Ok(_) => break 'brk,
                         }
+                    }
+
+                    // EISDIR: the volume's `ERROR_INVALID_FUNCTION`. EINVAL: a junction to a share.
+                    // EEXIST: an earlier copy is in use, so it could not be moved aside.
+                    if matches!(
+                        err.get_errno(),
+                        sys::E::EISDIR | sys::E::ENOTSUP | sys::E::EINVAL | sys::E::EEXIST
+                    ) && switch_to_copying(&self.node_modules.path)
+                    {
+                        return copy(target_z.as_bytes());
                     }
 
                     return InstallResult::fail(
@@ -2029,9 +2093,6 @@ impl<'a> PackageInstall<'a> {
 
     pub(crate) fn get_install_method(&self) -> Method {
         if self.cache_dir_subpath.as_bytes() == b"." {
-            if copies_instead_of_linking() {
-                return Method::Copyfile;
-            }
             Method::Symlink
         } else {
             Self::supported_method()
@@ -2245,12 +2306,7 @@ impl PackageFiles<'_> {
         // A folder is hardlinked instead of cloned, so that edits to it show up in the copy. It
         // also may not be on the same file system as the cache.
         let is_folder = resolution_tag == resolution::Tag::Folder;
-        let skip_dirs: &[&OSPathSlice] = if is_folder && copies_instead_of_linking() {
-            &[
-                bun_paths::os_path_literal!("node_modules"),
-                bun_paths::os_path_literal!(".git"),
-            ]
-        } else if is_folder {
+        let skip_dirs: &[&OSPathSlice] = if is_folder {
             &[bun_paths::os_path_literal!("node_modules")]
         } else {
             &[]

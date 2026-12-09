@@ -458,43 +458,74 @@ fn find_native_binlink_target_tree(
     }
 }
 
-/// The path of a workspace's tree goes through the link to the workspace. Where there is a copy
-/// instead, this is the path in the workspace itself, where its packages belong and its scripts run.
-/// `from_root` is the path of `tree_id`.
-pub(crate) fn path_in_copied_workspace(
+/// The path of a workspace's tree, `from_root`, goes through the link to the workspace. Returns the
+/// path of that link, and the absolute path of the tree in the workspace itself.
+fn split_at_workspace_link<'p>(
     lockfile: &Lockfile,
     mut tree_id: lockfile::tree::Id,
-    from_root: &[u8],
-) -> Option<Path> {
-    if !package_install::copies_instead_of_linking() || tree_id == 0 {
-        return None;
-    }
+    from_root: &'p [u8],
+) -> Option<(&'p [u8], Path)> {
     let buffers = &lockfile.buffers;
     let trees = buffers.trees.as_slice();
     while trees[tree_id as usize].parent != 0 {
-        tree_id = trees[tree_id as usize].parent;
+        // A parent comes before its children, and the root has none.
+        let parent = trees[tree_id as usize].parent;
+        if parent >= tree_id {
+            return None;
+        }
+        tree_id = parent;
     }
     let tree = &trees[tree_id as usize];
     let deps = buffers.dependencies.as_slice();
-    if !lockfile.is_importer_tree_id(tree_id)
+    if tree_id == 0
+        || !lockfile.is_importer_tree_id(tree_id)
         || tree.is_unlinked_member(trees, buffers.hoisted_dependencies.as_slice(), deps)
     {
         return None;
     }
     let alias = tree.folder_name(deps, buffers.string_bytes.as_slice());
-    let package_id = buffers.resolutions[tree.dependency_id as usize];
-    let mut path = workspace_folder(lockfile, package_id);
-    path.push(&from_root[b"node_modules/".len() + alias.len()..]);
-    Some(path)
+    let (link, rest) = from_root.split_at_checked(b"node_modules/".len() + alias.len())?;
+    let mut path = workspace_folder(lockfile, buffers.resolutions[tree.dependency_id as usize]);
+    path.push(rest);
+    Some((link, path))
+}
+
+/// If this install copied the workspace that `tree_id` is in, the path of the tree in the workspace
+/// itself, where its packages belong and its scripts run.
+fn path_in_copied_workspace(
+    lockfile: &Lockfile,
+    tree_id: lockfile::tree::Id,
+    from_root: &[u8],
+) -> Option<Path> {
+    if !package_install::copies_instead_of_linking() {
+        return None;
+    }
+    split_at_workspace_link(lockfile, tree_id, from_root).map(|(_, path)| path)
+}
+
+/// Like `path_in_copied_workspace`, for a command that goes by what an earlier install left on disk.
+pub(crate) fn path_in_workspace_copied_earlier(
+    lockfile: &Lockfile,
+    tree_id: lockfile::tree::Id,
+    from_root: &[u8],
+) -> Option<Path> {
+    if cfg!(not(windows)) {
+        return None;
+    }
+    let (link, path) = split_at_workspace_link(lockfile, tree_id, from_root)?;
+    let top_level_dir = FileSystem::get().top_level_dir();
+    package_install::is_copy(&Path::from_parts(&[top_level_dir, link])).then_some(path)
 }
 
 /// The absolute path of the `node_modules` of `tree_id`, whose path in the tree is `from_root`.
 pub fn tree_path(lockfile: &Lockfile, tree_id: lockfile::tree::Id, from_root: &[u8]) -> Path {
-    path_in_copied_workspace(lockfile, tree_id, from_root).unwrap_or_else(|| {
-        let mut path = Path::from_top_level_dir();
-        path.push(from_root);
-        path
-    })
+    path_in_copied_workspace(lockfile, tree_id, from_root)
+        .or_else(|| path_in_workspace_copied_earlier(lockfile, tree_id, from_root))
+        .unwrap_or_else(|| {
+            let mut path = Path::from_top_level_dir();
+            path.push(from_root);
+            path
+        })
 }
 
 /// A package that is linked, not installed.
@@ -520,7 +551,7 @@ pub fn link_package_source(
 ) -> Option<Path> {
     let lockfile: &Lockfile = &manager.lockfile;
     let resolution = &lockfile.packages.items_resolution()[package_id as usize];
-    if !package_install::copies_instead_of_linking() || resolution.tag != resolution::Tag::Symlink {
+    if cfg!(not(windows)) || resolution.tag != resolution::Tag::Symlink {
         return None;
     }
     let target = *resolution.symlink();
@@ -606,12 +637,7 @@ pub(crate) fn abs_node_modules_path(
         &mut rel_buf,
         &mut depth_buf,
     );
-    if let Some(path) = path_in_copied_workspace(lockfile, tree_id, rel) {
-        return path.check_len().ok();
-    }
-    let mut abs = Path::from_top_level_dir();
-    abs.push(rel);
-    abs.check_len().ok()
+    tree_path(lockfile, tree_id, rel).check_len().ok()
 }
 
 /// For a workspace or a `link:` package, this only removes the link.
@@ -2189,19 +2215,13 @@ impl<'a> PackageInstaller<'a> {
 
             let install_result: package_install::InstallResult = match resolution.tag {
                 resolution::Tag::Symlink | resolution::Tag::Workspace => {
-                    let copies = package_install::copies_instead_of_linking();
-                    self.refreshes_copy = false;
-                    self.copied_from = None;
-                    if copies {
-                        let dest = self.package_path(installer.destination_dir_subpath);
-                        let src = Path::resolve(&[
-                            FileSystem::get().top_level_dir(),
-                            installer.cache_dir_subpath,
-                        ]);
-                        self.refreshes_copy = !self.skip_verify_installed_version_number
-                            && dest.is_ok_and(|dest| package_install::is_copy_of(&dest, &src));
-                        self.copied_from = Some(src);
-                    }
+                    let target = installer.cache_dir_subpath.as_bytes();
+                    let source = || Path::resolve(&[FileSystem::get().top_level_dir(), target]);
+                    let was_copy = cfg!(windows)
+                        && !self.skip_verify_installed_version_number
+                        && self
+                            .package_path(installer.destination_dir_subpath)
+                            .is_ok_and(|dest| package_install::is_copy_of(&dest, &source()));
                     let result = installer.install_from_link(
                         skip_delete,
                         destination_dir,
@@ -2212,6 +2232,9 @@ impl<'a> PackageInstaller<'a> {
                         },
                         &self.manager().total_tasks,
                     );
+                    let copies = package_install::copies_instead_of_linking();
+                    self.refreshes_copy = copies && was_copy;
+                    self.copied_from = copies.then(source);
                     if let Some(src) = &self.copied_from
                         && matches!(result, package_install::InstallResult::Success)
                     {
@@ -2405,6 +2428,11 @@ impl<'a> PackageInstaller<'a> {
                     own_node_modules: OwnNodeModules::Skip,
                     is_link_package: false,
                 };
+                package_install::mark_as_copy(
+                    destination_dir,
+                    installer.destination_dir_subpath,
+                    FileSystem::get().top_level_dir(),
+                );
                 self.summary.copied_folders.push(copied);
             }
 

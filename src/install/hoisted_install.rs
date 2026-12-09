@@ -512,21 +512,10 @@ fn warn_about_copied_links() {
     let Some(file_system) = package_install::FILE_SYSTEM_WITHOUT_LINKS.get() else {
         return;
     };
-    let has_copies = package_install::COPIED_INSTEAD_OF_LINKING.load(Ordering::Relaxed);
-    if !has_copies && !file_system.replaces_isolated {
-        return;
-    }
     bun_core::warn!(
         "this file system ({}) supports neither symlinks nor junctions, so packages are copied instead of linked",
-        bun_core::fmt::escape_control_chars(file_system.name.as_bytes()),
+        bun_core::fmt::escape_control_chars(file_system.as_bytes()),
     );
-    if file_system.replaces_isolated {
-        bun_core::note!("the isolated linker needs links, so the hoisted linker was used");
-    }
-    if has_copies {
-        bun_core::note!(
-            "run \"bun install\" again after changing a workspace or \"link:\" dependency"
-        );
-    }
+    bun_core::note!("run \"bun install\" again after changing a workspace or \"link:\" dependency");
     Output::flush();
 }

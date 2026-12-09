@@ -871,6 +871,8 @@ pub fn install_with_manager(
             config_version,
             !load_result.migrated_from_npm() && manager.lockfile.workspace_paths.len() > 0,
         );
+    #[cfg(windows)]
+    let isolated = isolated && !crate::isolated_install::fall_back_to_hoisted(manager);
     let mut removes_collapsed_copies = false;
     let mut install_summary: PackageInstallSummary = 'install_summary: {
         if !manager.options.do_.install_packages() {

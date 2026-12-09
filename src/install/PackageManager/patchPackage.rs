@@ -1761,7 +1761,7 @@ fn pkg_info_for_name_and_version(
             Global::crash();
         };
         if let Some(&id) = (pairs.iter()).find(|id| node_modules.dependencies.contains(&id.0)) {
-            let copied = crate::package_installer::path_in_copied_workspace(
+            let copied = crate::package_installer::path_in_workspace_copied_earlier(
                 lockfile,
                 node_modules.tree_id,
                 node_modules.relative_path,

@@ -227,7 +227,7 @@ describe.skipIf(!isElevatedWindows)("bun install on a non-NTFS Windows volume", 
           const args = linker === "auto" ? ["install"] : ["install", `--linker=${linker}`];
           const { stderr } = await run(project, args);
           expect(stderr).toContain(copied);
-          expect(stderr.includes("the hoisted linker was used")).toBe(linker === "isolated");
+          expect(stderr.includes("Using the hoisted linker")).toBe(linker === "isolated");
           expect((await run(project, ["packages/b/index.js"])).stdout).toBe("first bar\n");
           // The workspace itself resolves its own dependencies too.
           expect((await run(project, ["-p", "require('./packages/a')"])).stdout).toBe("first bar\n");
@@ -242,8 +242,14 @@ describe.skipIf(!isElevatedWindows)("bun install on a non-NTFS Windows volume", 
             join(project, "packages", "a", "index.js"),
             "module.exports = 'second ' + require('dep/package.json').name;",
           );
+          rmSync(join(project, "packages", "a", "made.js"));
+          writeFileSync(join(project, "node_modules", "kept.txt"), "");
           await run(project, args);
           expect((await run(project, ["packages/b/index.js"])).stdout).toBe("second bar\n");
+          expect({
+            ranScriptAgain: existsSync(join(project, "packages", "a", "made.js")),
+            keptNodeModules: existsSync(join(project, "node_modules", "kept.txt")),
+          }).toEqual({ ranScriptAgain: false, keptNodeModules: true });
 
           rmSync(join(project, "packages", "b"), { recursive: true });
           await run(project, args);
@@ -258,7 +264,29 @@ describe.skipIf(!isElevatedWindows)("bun install on a non-NTFS Windows volume", 
           const { stderr } = await run(project, ["install", `--linker=${linker}`]);
           expect(stderr).toContain(copied);
           expect((await run(project, ["-p", "require('a')"])).stdout).toBe("linked\n");
+
+          // The working directory of a process cannot be renamed or deleted.
+          await using holder = Bun.spawn({
+            cmd: [bunExe(), "-e", "console.log('ready'); await Bun.stdin.text()"],
+            cwd: join(project, "node_modules", "a"),
+            env: bunEnv,
+            stdin: "pipe",
+            stdout: "pipe",
+          });
+          expect((await holder.stdout.getReader().read()).done).toBe(false);
+          writeFileSync(join(project, "a", "index.js"), "module.exports = 'edited'");
+          await run(project, ["install", `--linker=${linker}`]);
+          expect((await run(project, ["-p", "require('a')"])).stdout).toBe("edited\n");
         }),
+        (async () => {
+          // A failed isolated install left its store behind, which selects that linker again.
+          const project = create("leftover-store", { ...tarball, "node_modules/.bun/bar/package.json": {} });
+          await run(project, ["install"]);
+          expect({
+            store: existsSync(join(project, "node_modules", ".bun")),
+            bar: existsSync(join(project, "node_modules", "bar", "package.json")),
+          }).toEqual({ store: false, bar: true });
+        })(),
         (async () => {
           // Says which folder it ran in.
           const postinstall = `${JSON.stringify(bunExe())} -e "require('fs').writeFileSync('made.txt', process.cwd())"`;
@@ -329,13 +357,30 @@ describe.skipIf(!isElevatedWindows)("bun install on a non-NTFS Windows volume", 
           expect(existsSync(join(project, "node_modules", "dep", "made.txt"))).toBe(true);
           expect(existsSync(join(project, "elsewhere", "made.txt"))).toBe(false);
         })(),
+        (async () => {
+          // A folder's dependency on the project is linked file by file.
+          const project = create("file-by-file", {
+            "package.json": { name: "root", dependencies: { sub: "file:./sub" } },
+            "sub/package.json": { name: "sub", version: "1.0.0", dependencies: { root: "file:.." } },
+            "sub/index.js": "module.exports = require('root')",
+          });
+          for (const text of ["first", "second"]) {
+            writeFileSync(join(project, "index.js"), `module.exports = '${text}'`);
+            await run(project, ["install"]);
+            expect((await run(project, ["-p", "require('sub')"])).stdout).toBe(`${text}\n`);
+          }
+        })(),
         ...["link:.", "file:."].map(async (version, index) => {
           const project = create(`self-${index}`, {
             "package.json": { name: "root", dependencies: { self: version } },
-            "index.js": "module.exports = 'self'",
+            ".git/HEAD": "",
           });
-          for (let i = 0; i < 2; i++) await run(project, ["install"]);
-          expect((await run(project, ["-p", "require('self')"])).stdout).toBe("self\n");
+          for (const text of ["first", "second"]) {
+            writeFileSync(join(project, "index.js"), `module.exports = '${text}'`);
+            expect((await run(project, ["install"])).stderr).toContain(copied);
+            expect((await run(project, ["-p", "require('self')"])).stdout).toBe(`${text}\n`);
+          }
+          expect(existsSync(join(project, "node_modules", "self", ".git"))).toBe(false);
           expect(existsSync(join(project, "node_modules", "self", "node_modules"))).toBe(false);
         }),
         ...["isolated", "hoisted"].map(async linker => {

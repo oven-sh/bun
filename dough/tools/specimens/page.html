@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en" class="no-js">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Example Seed Library &mdash; Spring catalogue</title>
+  <meta name="description" content="Borrow seeds in spring, bring some back in autumn.">
+  <meta property="og:title" content="Spring catalogue">
+  <meta http-equiv="X-UA-Compatible" content="IE=edge">
+  <link rel="canonical" href="https://example.com/catalogue">
+  <link rel="icon" href="image.svg" type="image/svg+xml">
+  <link rel="alternate" type="application/rss+xml" title="News" href="https://example.com/feed.xml">
+  <link rel="stylesheet" href="style.css">
+  <style>
+    /* Only what the first screen needs. */
+    body { margin: 0; font-family: sans-serif; }
+    .no-js .needs-script, [hidden] { display: none; }
+    .hero > h1 { color: #2f7d4f; margin-bottom: .25em }
+    @media (max-width: 600px) { .hero { padding: 1rem } }
+  </style>
+  <script>document.documentElement.className = "js";</script>
+  <script type="application/json" id="settings">{"currency": "EUR", "pageSize": 20, "tags": ["<new>"]}</script>
+  <script src="script.js" defer></script>
+</head>
+<body id="top" class="page" data-season="spring">
+  <a class="visually-hidden" href="#content">Skip to the content</a>
+
+  <header>
+    <a href="https://example.com/" rel="home"><img src="image.svg" alt="Example Seed Library" width="120" height="80"></a>
+    <nav aria-label="Main">
+      <ul class="nav">
+        <li><a href="#catalogue" aria-current="page">Catalogue</a></li>
+        <li><a href="#calendar">Calendar</a></li>
+        <li><a href="#guide">Guide</a>
+          <ul>
+            <li><a href="#sowing">Sowing</a>
+            <li><a href="#saving">Saving seed</a>
+          </ul>
+        </li>
+        <li><a href="#join" class="button">Join</a></li>
+      </ul>
+    </nav>
+  </header>
+
+  <!-- The sidebar comes first in the source and moves below the text on small screens. -->
+  <aside class="sidebar">
+    <h2>Opening hours</h2>
+    <dl>
+      <dt>Wednesday
+      <dd><time datetime="16:00">4 pm</time> to <time datetime="19:00">7 pm</time>
+      <dt>Saturday
+      <dt>Sunday
+      <dd>10 am to noon
+    </dl>
+    <address>
+      The shed behind the hall<br>
+      12 Garden Lane<br />
+      <a href="mailto:hello@example.com?subject=Seeds&amp;body=Hello">hello@example.com</a>
+    </address>
+    <details open>
+      <summary>What does it cost?</summary>
+      <p>Nothing. A donation of &euro;2 keeps the lights on.
+    </details>
+  </aside>
+
+  <main id="content">
+    <section class="hero">
+      <h1>Seeds for the spring</h1>
+      <p class="intro">Every packet on our shelves was <strong>grown nearby</strong> and <em>saved by hand</em>.
+        Take what you need, grow it, and let a few plants run to seed&hellip;</p>
+      <p>We keep about <b>240</b> varieties at 5&nbsp;&deg;C in <i lang="la">Silica</i> gel. Water is
+        H<sub>2</sub>O, a bed is 1.2&nbsp;m<sup>2</sup>, and <del>twelve</del> <ins>fourteen</ins> volunteers
+        run the <abbr title="Seed Library Committee">SLC</abbr>. <mark>New:</mark> press <kbd>Ctrl</kbd>+<kbd>F</kbd>
+        to search, <small>if your browser allows it</small>.</p>
+    </section>
+
+    <section id="catalogue" aria-labelledby="catalogue-title">
+      <h2 id="catalogue-title">Catalogue</h2>
+      <div class="cards clearfix">
+        <article class="card" data-id="1" data-tags="climbing edible">
+          <div class="card__cover" style="background-position: 50% 20%; height: 120px"></div>
+          <h3 class="card__title">Runner bean <span class="badge badge--neutral">12 left</span></h3>
+          <p>Climbs three metres. Scarlet flowers, long pods.</p>
+          <footer><a href="#join" class="button">Borrow</a></footer>
+        </article>
+        <article class="card" data-id="2" data-tags="">
+          <picture>
+            <source srcset="https://example.com/img/beet.webp 1x, https://example.com/img/beet@2x.webp 2x" type="image/webp" media="(min-width: 40em)">
+            <img src="image.svg" alt="" loading="lazy" decoding="async">
+          </picture>
+          <h3 class="card__title">Beetroot <span class="badge badge--warning">3 left</span></h3>
+          <p>Round, sweet &amp; slow to bolt.</p>
+        </article>
+        <article class='card' data-id=3 hidden>
+          <h3 class="card__title">Cornflower <span class="badge badge--danger">Sold out</span></h3>
+          <p title='The bees say "thanks"'>Back in <time datetime="2025-03">March</time>.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="calendar">
+      <h2>Sowing calendar</h2>
+      <table class="stock">
+        <caption>Months for sowing outdoors</caption>
+        <colgroup><col><col span="2" class="months"><col></colgroup>
+        <thead>
+          <tr><th scope="col" rowspan="2">Crop</th><th scope="colgroup" colspan="2">Sow</th><th scope="col" rowspan="2">Depth</th></tr>
+          <tr><th scope="col">from</th><th scope="col">until</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">Runner bean</th><td>May</td><td>July</td><td>5 cm</td></tr>
+          <tr><th scope="row">Beetroot</th><td>April</td><td>July</td><td>2 cm</td></tr>
+          <tr><th scope="row">Kale</th><td>April</td><td>June</td><td>1.5 cm</td></tr>
+          <tr><th scope="row">Garlic</th><td colspan="2">October</td><td>&gt; 6 cm</td></tr>
+          <tr>
+            <th scope="row">Squash
+            <td>May
+            <td>June
+            <td>&frac12; finger
+        <tfoot>
+          <tr><td colspan="4">Move everything two weeks later on high ground.</td></tr>
+        </tfoot>
+      </table>
+    </section>
+
+    <section id="guide" class="columns">
+      <h2>Guide</h2>
+      <h3 id="sowing">Sowing</h3>
+      <ol class="steps">
+        <li>Rake the bed until the soil is fine.</li>
+        <li>Draw a drill:
+          <ol type="a" start="2" reversed>
+            <li>shallow for small seeds,</li>
+            <li value="1">deeper for large ones.</li>
+          </ol>
+        </li>
+        <li>Water <u>before</u> you sow, <s>never</s> rarely after.</li>
+      </ol>
+      <figure>
+        <svg viewBox="0 0 120 40" width="240" height="80" role="img" aria-label="Three seedlings" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="earth" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stop-color="#8a6240"/><stop offset="1" stop-color="#4b3320"/>
+            </linearGradient>
+            <g id="sprout"><path d="M0 0V-14M0-8C-6-8-8-12-8-16-2-16 0-12 0-8z" fill="#4caf50" stroke="#2f7d4f"/></g>
+          </defs>
+          <rect y="30" width="120" height="10" fill="url(#earth)"/>
+          <use href="#sprout" x="20" y="30"/><use href="#sprout" x="60" y="30"/><use href="#sprout" x="100" y="30"/>
+          <text x="60" y="8" text-anchor="middle" font-size="6">40 cm apart</text>
+        </svg>
+        <figcaption>Thin the seedlings to the strongest.</figcaption>
+      </figure>
+      <h3 id="saving">Saving seed</h3>
+      <blockquote cite="https://example.com/handbook">
+        <p>One good year of seed is seven years of beans.</p>
+        <footer>&#8212; <cite>The members&#x2019; handbook</cite></footer>
+      </blockquote>
+      <p>A <dfn>landrace</dfn> is a variety shaped by one place. Label each envelope like
+        <code>&lt;crop&gt;-&lt;year&gt;</code>, where <var>year</var> has four digits. The kiosk then says
+        <samp>Saved.</samp> Our oldest label reads <q>broad<wbr>bean<wbr>1987</q>, another
+        <ruby>種<rp>(</rp><rt>tane</rt><rp>)</rp></ruby> and one <bdo dir="rtl">drawkcab</bdo>.
+      <pre><code class="language-text">bean-2024    40 g   dry
+  beet-2023   8 g   &lt; 8 % moisture
+</code></pre>
+      <h4>Watch and listen</h4>
+      <video controls muted preload="none" width="320" poster="image.svg">
+        <source src="https://example.com/media/threshing.mp4" type="video/mp4">
+        <track kind="captions" src="https://example.com/media/threshing.vtt" srclang="en" label="English" default>
+        Your browser does not play this video.
+      </video>
+      <audio src="https://example.com/media/talk.ogg" controls preload="none"></audio>
+      <h5>Where we are</h5>
+      <iframe src="about:blank" title="Map" width="300" height="150" loading="lazy"></iframe>
+      <h6>Rainfall</h6>
+      <canvas id="rain" width="300" height="60">No chart without a canvas.</canvas>
+      <hr>
+    </section>
+
+    <section id="join">
+      <h2>Join us</h2>
+      <form action="https://example.com/join" method="post" enctype="multipart/form-data" autocomplete="on" novalidate>
+        <input type="hidden" name="source" value="catalogue">
+        <fieldset>
+          <legend>About you</legend>
+          <p><label for="nick">Nickname</label> <input id="nick" name="nick" required minlength="2" maxlength="40" autofocus></p>
+          <p><label>Email <input type="email" name="email" placeholder="you@example.com" required></label></p>
+          <p><label>Password <input type="password" name="password" autocomplete="new-password"></label></p>
+          <p><label>Phone <input type="tel" name="phone" pattern="[0-9 +]{6,}"></label></p>
+          <p><label>Website <input type="url" name="site" value="https://example.com/"></label></p>
+          <p><label>Member number <input type="text" name="number" value="0042" readonly></label></p>
+        </fieldset>
+        <fieldset>
+          <legend>Your garden</legend>
+          <p><label>Size in m² <input type="number" name="size" min="1" max="500" step="0.5" value="12"></label>
+          <p><label>Sun <input type="range" name="sun" min="0" max="10" value="6"></label> <output name="level" for="nick">6</output>
+          <p><label>Last frost <input type="date" name="frost" value="2025-05-12"></label>
+            <label>at <input type="time" name="hour" value="05:30"></label>
+          <p><label>Visit <input type="datetime-local" name="visit"></label>
+            <label>Month <input type="month" name="month"></label> <label>Week <input type="week" name="week"></label>
+          <p><label>Shed colour <input type="color" name="colour" value="#2f7d4f"></label>
+          <p><label>Photo <input type="file" name="photo" accept="image/*" multiple></label>
+          <p><label>Crop <input type="search" name="crop" list="crops"></label>
+            <datalist id="crops"><option value="Bean"><option value="Beet"><option value="Kale"></datalist>
+          <p>
+            <label for="soil">Soil</label>
+            <select id="soil" name="soil">
+              <option value="">Choose&hellip;</option>
+              <optgroup label="Light">
+                <option>Sand
+                <option value="chalk">Chalk
+              </optgroup>
+              <optgroup label="Heavy">
+                <option value="loam" selected>Loam</option>
+                <option value="clay" disabled>Clay</option>
+              </optgroup>
+            </select>
+            <select name="days" multiple size="3" aria-label="Days">
+              <option selected>Wednesday</option>
+              <option>Saturday</option>
+              <option selected>Sunday</option>
+            </select>
+          </p>
+        </fieldset>
+        <fieldset>
+          <legend>Preferences</legend>
+          <input type="radio" id="post" name="contact" value="post"> <label for="post">Post</label>
+          <input type="radio" id="mail" name="contact" value="mail" checked> <label for="mail">Email</label>
+          <input type="checkbox" id="news" name="news" checked> <label for="news">Newsletter</label>
+          <input type="checkbox" id="help" name="help" value="yes"> <label for="help">I can help</label>
+        </fieldset>
+        <fieldset disabled>
+          <legend>For the committee</legend>
+          <label>Shelf space <meter value="0.7" low="0.2" high="0.8" optimum="0.5">70 %</meter></label>
+          <label>Drive <progress max="300" value="240">240 of 300</progress></label>
+        </fieldset>
+        <p><label for="note">Anything else?</label><br>
+          <textarea id="note" name="note" rows="3" cols="40" spellcheck="true">I grow <b>beans</b> &amp; peas.
+  Mostly beans.</textarea></p>
+        <div class="actions">
+          <button type="submit" name="intent" value="join">Join the library</button>
+          <button type="button" class="needs-script" onclick="this.form.reset(); return false">Start over</button>
+          <input type="reset" value="Reset">
+          <input type="image" src="image.svg" alt="Send" width="24" height="24">
+          <input type="submit" value="Save draft" formaction="https://example.com/draft" formnovalidate>
+        </div>
+      </form>
+    </section>
+
+    <template id="card-template">
+      <article class="card">
+        <h3 class="card__title"><slot name="title">Untitled</slot></h3>
+        <p data-field="summary"></p>
+      </article>
+    </template>
+
+    <dialog id="thanks" aria-label="Thanks">
+      <form method="dialog"><p>Thank you!</p><button>Close</button></form>
+    </dialog>
+    <seed-counter start="240" contenteditable="false" tabindex="-1">240 varieties</seed-counter>
+  </main>
+
+  <footer>
+    <ul class="nav">
+      <li><a href="doc.md">Handbook</a>
+      <li><a href="table.csv" download="stock.csv">Stock list</a>
+      <li><a href="https://partners.example.com/list?page=1&amp;sort=name" target="_blank" rel="noopener noreferrer">Partners</a>
+      <li><a href="#top" title="Back to the top">&uarr;</a>
+    </ul>
+    <p>&copy; 2025 Example Seed Library. Größe, café, naïve, Ελλάδα, 種子 🌱 &ndash; all welcome.</p>
+    <noscript><p>The counter needs scripts.</p></noscript>
+  </footer>
+
+  <script>
+    (function () {
+      var cards = document.querySelectorAll(".card:not([hidden])");
+      for (var i = 0; i < cards.length; i++) {
+        cards[i].setAttribute("data-position", String(i + 1));
+      }
+      if (cards.length > 1 && i < 10) document.body.classList.add("has-cards");
+    })();
+  </script>
+  <script type="module">
+    const year = document.querySelector("time[datetime^='20']")?.dateTime.slice(0, 4);
+    document.body.dataset.year = year ?? "";
+  </script>
+</body>
+</html>

@@ -1,0 +1,33 @@
+{
+  "compilerOptions": {
+    "target": "esnext",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
+    "strict": true,
+    "skipLibCheck": true,
+    "types": [],
+    "paths": {
+      "dough": [
+        "./dough.ts"
+      ],
+      "dough/foreign": [
+        "./dough-foreign.ts"
+      ]
+    },
+    "lib": [
+      "esnext"
+    ]
+  },
+  "include": [
+    "dough.d.ts",
+    "tools/host.d.ts",
+    "compiler/*.ts",
+    "bun/**/*.ts",
+    "engine/**/*.ts"
+  ],
+  "exclude": [
+    "bun/src/text"
+  ]
+}

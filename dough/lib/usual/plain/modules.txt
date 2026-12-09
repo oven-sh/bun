@@ -1,0 +1,162 @@
+events? stream? stream/promises? stream/web? stream/consumers? readline? readline/promises? fs? fs/promises? path? path/posix? path/win32? os? zlib? diagnostics_channel? punycode child_process? dns? dns/promises? http https tls v8 vm http2 inspector cluster domain dgram node-fetch isomorphic-fetch abort-controller utf-8-validate
+fs fs-streams?fs/streams createReadStream createWriteStream ReadStream WriteStream
+fs fs-streams FileReadStream FileWriteStream
+fs fs-callbacks? access appendFile chmod chown copyFile lchown link lstat lutimes mkdir mkdtemp open opendir readFile readdir readlink rename rm rmdir stat statfs symlink truncate unlink utimes writeFile close fchmod fchown fdatasync fstat fsync ftruncate futimes realpath cp exists read write readv writev
+fs fs-promises-whole? promises
+zlib zlib-streams?zlib/streams Deflate Inflate Gzip Gunzip DeflateRaw InflateRaw Unzip createDeflate createInflate createGzip createGunzip createDeflateRaw createInflateRaw createUnzip
+zlib zlib-brotli?zlib/brotli/streams BrotliCompress BrotliDecompress createBrotliCompress createBrotliDecompress
+zlib zlib-zstd?zlib/zstd/streams ZstdCompress ZstdDecompress createZstdCompress createZstdDecompress
+zlib zlib-brotli-calls?zlib/brotli brotliCompress brotliCompressSync brotliDecompress brotliDecompressSync
+zlib zlib-zstd-calls?zlib/zstd zstdCompress zstdCompressSync zstdDecompress zstdDecompressSync
+process process?process/input stdin
+util util? promisify callbackify deprecate
+util util?util/later aborted debuglog debug
+util util/env parseEnv
+util util/diff diff
+util util inherits isArray isBoolean isBuffer isNull isNullOrUndefined isNumber isString isSymbol isUndefined isRegExp isObject isDate isError isFunction isPrimitive
+util util-mime?util/mime MIMEType MIMEParams
+path path-flavours? posix
+path path-flavours?path/windows win32
+path path/glob matchesGlob
+path/posix path/glob matchesGlob
+fs fs-glob?fs/glob glob globSync
+fs fs-watch watch watchFile unwatchFile
+fs/promises fs-promises-watch watch
+fs/promises fs-promises-glob?fs/promises/glob glob
+os os-constants?os/constants constants
+os os/more cpus userInfo getPriority setPriority
+os os/interfaces networkInterfaces
+zlib zlib-constants? constants
+zlib zlib-constants codes
+util util/errors getSystemErrorMap getSystemErrorName getSystemErrorMessage
+buffer buffer-more?buffer/more kMaxLength kStringMaxLength constants isUtf8 isAscii
+buffer buffer-more INSPECT_MAX_BYTES
+buffer buffer/more transcode
+buffer =/ Blob File
+buffer object-urls resolveObjectURL
+URL object-urls createObjectURL revokeObjectURL
+util =/ TextDecoder TextEncoder
+- stream-web-core?stream/web ReadableStream ReadableStreamDefaultReader ReadableStreamDefaultController WritableStream WritableStreamDefaultWriter WritableStreamDefaultController
+- stream-web-core?stream/web TransformStream TransformStreamDefaultController ByteLengthQueuingStrategy CountQueuingStrategy
+- stream-web-bytes ReadableByteStreamController ReadableStreamBYOBReader ReadableStreamBYOBRequest
+stream/web stream-web-bytes ReadableByteStreamController ReadableStreamBYOBReader ReadableStreamBYOBRequest
+- stream-web-text?stream/web TextEncoderStream TextDecoderStream
+stream/web stream-web-text? TextEncoderStream TextDecoderStream
+- stream-web-zlib?stream/web/zlib CompressionStream DecompressionStream
+stream/web stream-web-zlib?stream/web/zlib CompressionStream DecompressionStream
+crypto crypto-constants?crypto/constants constants
+crypto!- crypto-web subtle webcrypto getRandomValues
+crypto! crypto-streams Hash Hmac createHash createHmac
+crypto! crypto-ciphers Cipheriv Decipheriv createCipheriv createDecipheriv
+crypto! crypto-hkdf hkdf hkdfSync
+crypto crypto-keys?crypto/keys KeyObject generateKey generateKeySync generateKeyPair generateKeyPairSync createSecretKey createPublicKey createPrivateKey getCurves
+crypto crypto-signatures?crypto/keys sign verify publicEncrypt publicDecrypt privateEncrypt privateDecrypt
+crypto crypto-signers?crypto/keys Sign Verify createSign createVerify
+crypto crypto-agreement checkPrime checkPrimeSync generatePrime generatePrimeSync DiffieHellman DiffieHellmanGroup createDiffieHellmanGroup getDiffieHellman createDiffieHellman
+crypto crypto-agreement?crypto/keys diffieHellman ECDH createECDH
+crypto crypto-certificates X509Certificate Certificate
+crypto crypto/lists getHashes getCiphers
+crypto crypto-more?crypto/lists randomFill
+crypto crypto-more?crypto/info getCipherInfo
+crypto crypto-more randomUUIDv7 secureHeapUsed setEngine getFips setFips argon2 argon2Sync
+- crypto-web Crypto CryptoKey SubtleCrypto
+-! crypto-web crypto
+binding host-binding cloneAs comparesAs dress hastenCrypto expectDigest showValues privateName promiseThen deliver coded withoutPlace kindOf mostAllocated writeToLive net
+binding host-binding option unpolluted nextTick warn
+binding crypto/natives newHash newMac feed finish copy digest digestLater mac pbkdf2 hkdf scrypt argon2 newCipher newOldCipher cipher setPadding lastBlock authenticate tag hasTag seal wrap
+binding crypto/natives fillRandomly randomLater randomNumber uuid isSame power isPrime newPrime
+binding crypto/key/natives readPrivateKey readPublicKey readPublicPem blocksOfPem faultOfKey keyOnCurve newKey publicHalf kindAndCurve publicParts secretPart checkedPoint agree sign verify
+binding crypto/key/natives signOnLattice verifyOnLattice encapsulate decapsulate pairFrom pairTo withPublicRsa withPrivateRsa isSignedWith isCertificate isExtension
+dns dns-resolver Resolver getServers setServers lookupService resolve resolve4 resolve6 resolveAny resolveCaa resolveCname resolveMx resolveNaptr resolveNs resolvePtr resolveSoa resolveSrv resolveTlsa resolveTxt reverse
+dns dns-resolver-promises? promises
+dns/promises dns-resolver-promises Resolver getServers setServers lookupService resolve resolve4 resolve6 resolveAny resolveCaa resolveCname resolveMx resolveNaptr resolveNs resolvePtr resolveSoa resolveSrv resolveTlsa resolveTxt reverse
+net net-addresses?net/addresses SocketAddress BlockList
+http http-server Server createServer
+http http-response ServerResponse
+http http-client ClientRequest request get
+http http-agent Agent globalAgent
+tls tls-roots rootCertificates getCACertificates
+url url-legacy resolveObject Url
+url url-legacy?url/legacy parse resolve format fileURLToPathBuffer
+process! process-output?process/output stdout stderr
+tty tty-output WriteStream
+stream stream-pair? duplexPair
+events events-resource EventEmitterAsyncResource
+async_hooks async-classes? AsyncLocalStorage AsyncResource
+string_decoder string-decoder-class? StringDecoder
+timers/promises timers-scheduler? scheduler
+async_hooks async_hooks/ids executionAsyncId triggerAsyncId executionAsyncResource
+async_hooks async-hooks createHook
+timers timers-promises-whole? promises
+console console?console/class Console
+console bun/lines lines
+- messages?messages/typed MessageChannel MessagePort BroadcastChannel
+worker_threads messages-of-node?messages/typed MessageChannel MessagePort BroadcastChannel receiveMessageOnPort
+readline readline-keys emitKeypressEvents
+readline! readline-terminal createInterface Interface promises
+readline/promises! readline-terminal-promises createInterface Interface Readline
+perf_hooks histogram?perf_hooks/histogram createHistogram monitorEventLoopDelay
+Intl intl-locale Locale getCanonicalLocales supportedLocalesOf supportedValuesOf
+Intl intl-durations DurationFormat
+Intl! intl-classes-numbers NumberFormat PluralRules
+Intl! intl-classes-words ListFormat RelativeTimeFormat
+Intl! intl-classes-dates DateTimeFormat
+Intl! intl-classes-names DisplayNames
+Intl! intl-classes-order Collator
+Intl! intl-classes-parts Segmenter
+net net-sockets?net/sockets Socket Stream Server createServer connect createConnection getDefaultAutoSelectFamily setDefaultAutoSelectFamily getDefaultAutoSelectFamilyAttemptTimeout setDefaultAutoSelectFamilyAttemptTimeout
+- bun/fetch fetch
+Bun bun/fetch fetch
+- bun/websocket WebSocket
+Bun bun/hash hash
+Bun bun/text escapeHTML stripANSI stringWidth wrapAnsi sliceAnsi
+Bun bun/semver semver
+Bun bun/zlib gzipSync gunzipSync deflateSync inflateSync
+Bun bun/zstd zstdCompress zstdCompressSync zstdDecompress zstdDecompressSync
+Bun bun/hashers CryptoHasher MD4 MD5 SHA1 SHA224 SHA256 SHA384 SHA512 SHA512_256 sha randomUUIDv5 randomUUIDv7
+Bun bun/bytes allocUnsafe indexOfLine concatArrayBuffers
+Bun bun/urls fileURLToPath pathToFileURL
+Bun bun/glob Glob
+Bun bun/equal deepEquals
+Bun bun/peek peek
+binding crypto/passwords bcrypt
+Bun bun/toml TOML
+Bun bun/yaml YAML
+Bun bun/json5 JSON5
+Bun bun/jsonc JSONC
+Bun! bun-holder-hash hash
+Bun! bun-holder-semver semver
+Bun! bun-holder-peek peek
+Bun! bun-holder-toml TOML
+Bun! bun-holder-yaml YAML
+Bun! bun-holder-json5 JSON5
+Bun! bun-holder-jsonc JSONC
+Bun! bun-holder-hashers CryptoHasher MD4 MD5 SHA1 SHA224 SHA256 SHA384 SHA512 SHA512_256
+Bun! bun-holder-glob Glob
+Bun! bun-holder-sink ArrayBufferSink
+Bun bun-password password
+Bun bun-streams?bun/streams readableStreamToArray readableStreamToText readableStreamToJSON readableStreamToBytes readableStreamToArrayBuffer readableStreamToBlob
+Bun bun/files file write stdin stdout stderr
+Bun bun/sink ArrayBufferSink
+Bun bun-shell?bun/shell $
+Bun! bun-shell $
+Bun bun/serve serve
+Bun bun-spawn?bun/subprocess spawn
+Bun bun-spawn?bun/spawn spawnSync which
+- url-pattern URLPattern
+url url-pattern URLPattern
+util! util-inspect inspect format formatWithOptions
+util process/files convertProcessSignalToExitCode
+process process/files loadEnvFile
+assert assert-error? AssertionError
+assert/strict assert-error? AssertionError
+assert assert-partial partialDeepStrictEqual
+assert/strict assert-partial partialDeepStrictEqual
+perf_hooks perf-observer?perf_hooks/observer PerformanceObserver PerformanceObserverEntryList
+perf_hooks perf-observer timerify eventLoopUtilization
+performance perf-observer timerify
+- perf-observer?perf_hooks/observer PerformanceObserver PerformanceObserverEntryList
+worker_threads worker-facts? isMainThread
+worker_threads worker-facts?worker_threads/facts isInternalThread parentPort workerData threadId threadName resourceLimits SHARE_ENV getEnvironmentData setEnvironmentData
+worker_threads! workers Worker isMainThread parentPort workerData threadId threadName
+- atomics?atomics/typed Atomics

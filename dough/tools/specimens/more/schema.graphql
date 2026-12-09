@@ -1,0 +1,435 @@
+# The public API of a ferry line: the schema first, then the operations of its apps.
+# import * from "./nothing.graphql" is what some tools would read in a line like this one.
+
+"""
+Booking API, version 4.
+
+    Indented lines keep their extra spaces,
+and a block may hold "quotes", \""" and \backslashes.
+"""
+schema @link(url: "https://example.com/specs/federation/v2.3", import: ["@key", { name: "@tag", as: "@label" }]) {
+  query: Root
+  subscription: Subscription
+}
+
+extend schema @link(url: "https://example.com/specs/cost/v0.1") {
+  mutation: Mutation
+}
+
+directive @link(url: String!, as: String, import: [link__Import]) repeatable on SCHEMA
+directive @key(fields: FieldSet!, resolvable: Boolean = true) repeatable on OBJECT | INTERFACE
+directive @deprecated(reason: String = "No longer supported") on FIELD_DEFINITION | ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | ENUM_VALUE
+directive @specifiedBy(url: String!) on SCALAR
+directive @oneOf on INPUT_OBJECT
+
+"Marks a part of the schema."
+directive @label(
+  "Free text."
+  name: String!
+) repeatable on
+  | SCALAR
+  | OBJECT
+  | FIELD_DEFINITION
+  | ARGUMENT_DEFINITION
+  | INTERFACE
+  | UNION
+  | ENUM
+  | ENUM_VALUE
+  | INPUT_OBJECT
+  | INPUT_FIELD_DEFINITION
+
+directive @auth(requires: [Role!]! = [GUEST], or: [[Role!]!]) on OBJECT | FIELD_DEFINITION
+directive @range(min: Float = -1.5e3, max: Float = 1E+3) on ARGUMENT_DEFINITION | INPUT_FIELD_DEFINITION | VARIABLE_DEFINITION
+directive @trace(sample: Float, tags: JSON) on QUERY | MUTATION | SUBSCRIPTION | FIELD | FRAGMENT_DEFINITION | FRAGMENT_SPREAD | INLINE_FRAGMENT
+directive @connection(key: String!, filter: [String]) on FIELD
+directive @defer(label: String, if: Boolean! = true) on FRAGMENT_SPREAD | INLINE_FRAGMENT
+
+# The operations below name these, so they are spelled out.
+scalar ID
+scalar Int
+scalar Float
+scalar String
+scalar Boolean
+
+scalar link__Import
+scalar FieldSet
+scalar JSON
+scalar Upload
+"""An instant, e.g. `2025-03-03T06:40:00Z`."""
+scalar DateTime @specifiedBy(url: "https://example.com/specs/date-time")
+scalar URL
+extend scalar URL @label(name: "absolute")
+
+enum Role { GUEST, CUSTOMER, CREW, ADMIN }
+
+"Where on board."
+enum Deck @label(name: "public") {
+  "For cars and lorries."
+  CAR
+  """
+  Beds for the night.
+  """
+  CABIN
+  SUN @label(name: "summer") @label(name: "open air")
+  # kept for old clients
+  STEERAGE @deprecated
+  lower_case
+  _1ST
+}
+
+enum Direction { ASC DESC }
+enum SailingStatus { SCHEDULED BOARDING AT_SEA }
+extend enum SailingStatus @label(name: "v3") { CANCELLED, ARRIVED }
+
+interface Node @key(fields: "id") {
+  "A global identifier."
+  id: ID!
+}
+
+interface Resource implements Node {
+  id: ID!
+  url(absolute: Boolean = true): URL!
+}
+
+interface Place implements & Node & Resource {
+  id: ID!
+  url(absolute: Boolean = true): URL!
+  name(locale: String): String
+}
+
+extend interface Place @label(name: "geo") {
+  position: [Float!]
+}
+
+interface Problem { message: String! }
+
+type Port implements Place & Resource & Node @key(fields: "id") @key(fields: "code country { code }") {
+  id: ID!
+  url(absolute: Boolean = true, utm: String): URL!
+  name(locale: String): String!
+  position: [Float!]!
+  code: String!
+  country: Country!
+  departures(
+    "Only those after this instant."
+    after: DateTime
+    first: Int = 10 @range(min: 1, max: 100)
+    cursor: String
+    order: [SailingOrder!] = [{ field: DEPARTS, direction: ASC }]
+    day: String @deprecated(reason: "Use `after`.")
+  ): SailingConnection! @label(name: "paged")
+  tides(days: Int! = 1): [[Float]]
+}
+
+type Country { code: String! name: String }
+
+"""
+
+  Blank lines around a description are dropped.
+
+  * **Markdown** is allowed: [docs](https://example.com/docs)
+  * tabs	too
+
+"""
+type Chart # a comment before the brace
+  @label(name: "beta")
+  # and one between directives
+  @auth
+{
+  # before the first field
+  depths(
+    # before the first argument
+    grid: [[Int!]!]! = [[0, 0], [1, 1]] # after it
+    """
+    In metres, unless `feet` is set.
+    """
+    below: Float = 0
+    feet: Boolean = false, tag: ID = 7, mode: Direction! = ASC
+  ): [[[Float!]!]] # after the type
+
+  "A one-line description" scale: Int! @deprecated(reason: "")
+  "" unnamed: String
+  # after the last field
+}
+
+extend type Port {
+  chart(revision: Int): Chart
+  neighbours(within: Float! = 50.0): [Single]
+}
+
+type Vessel implements Node @key(fields: "id", resolvable: false) {
+  id: ID!
+  name: String!
+  decks: [Deck!]!
+  capacity(deck: Deck = null): Int
+  built: Int @deprecated(reason: """
+    Use `details`.
+  """)
+  details: JSON
+  master: Person @auth(requires: [CREW], or: [[ADMIN], []])
+}
+
+type Sailing implements Node & Resource {
+  id: ID!
+  url(absolute: Boolean = true): URL!
+  from: Port!
+  to: Port!
+  via: [Port!]!
+  vessel: Vessel
+  departs: DateTime!
+  status: SailingStatus!
+  fare(party: PartyInput = {}, currency: String = "\u20ac"): Money!
+  # Keywords are fine as names.
+  type: String
+  query: String
+  fragment: String
+  on: Boolean
+  input(enum: Int, schema: Int): Int
+}
+
+enum SailingField { DEPARTS FARE }
+input SailingOrder { field: SailingField!, direction: Direction = DESC }
+
+type SailingConnection {
+  edges: [SailingEdge]
+  nodes: [Sailing]
+  pageInfo: PageInfo!
+  totalCount: Int!
+}
+type SailingEdge { cursor: String!, node: Sailing }
+type PageInfo {
+  hasNextPage: Boolean!
+  hasPreviousPage: Boolean!
+  startCursor: String
+  endCursor: String
+}
+
+type Money { amount: Float!, currency: String!, formatted(locale: String = "en-GB"): String! }
+
+type Person implements Node @auth(requires: [CUSTOMER]) {
+  id: ID!
+  name: String!
+  email: String @auth(requires: [ADMIN])
+  bookings(last: Int): [Booking!]!
+}
+
+type Booking {
+  id: ID!
+  sailing: Sailing!
+  holder: Person!
+  vehicles: [Vehicle!]!
+  total: Money!
+}
+extend type Booking implements Node
+extend type Booking @key(fields: "id")
+extend type Booking { notes: [String] }
+
+type Car { plate: String!, length: Float! }
+type Bike { folding: Boolean!, length: Float }
+type Lorry { plate: String, axles: Int! }
+union Vehicle @label(name: "cargo") = Car | Bike
+extend union Vehicle = | Lorry
+
+type SoldOut implements Problem { message: String!, alternatives: [Sailing!]! }
+type Invalid implements Problem { message: String!, path: [String!] }
+union BookResult = Booking | SoldOut | Invalid
+union Single = Country
+
+"Who travels."
+input PartyInput {
+  adults: Int! = 1 @range(min: 0)
+  children: [Int!] = []
+  "One entry for each vehicle."
+  vehicles: [VehicleInput!]
+  pets: Int @deprecated(reason: "They travel free.")
+}
+extend input PartyInput @label(name: "v4") { wheelchairs: Int = 0 }
+
+input VehicleInput @oneOf { car: CarInput, bike: Boolean, lorry: JSON }
+input CarInput { plate: String!, length: Float = 4.5 }
+
+input Filter {
+  and: [Filter!]
+  or: [Filter!]
+  not: Filter
+  port: ID
+  status_in: [SailingStatus!]
+  fare_lte: Float
+}
+
+input BookInput {
+  clientMutationId: String
+  sailing: ID!
+  party: PartyInput!
+  deck: Deck = SUN
+  meta: JSON = { source: "web", tags: ["a", 1, -0.5, true, null, ENUM], nested: { deep: [[]] } }
+}
+
+type Root
+
+extend type Root {
+  node(id: ID!): Node
+  nodes(ids: [ID!]!): [Node]!
+  port(code: String!): Port
+  places(near: [Float!], radius: Float = 1e4): [Place!]!
+  sailings(where: Filter, first: Int, after: String): SailingConnection!
+  me: Person
+  _service: JSON
+}
+
+type Mutation {
+  book(input: BookInput!): BookResult!
+  cancel(id: ID!, reason: String = ""): Booking @auth(requires: [CUSTOMER, CREW])
+  attach(booking: ID!, files: [Upload!]!): Boolean!
+  ping: Boolean
+}
+
+type Subscription {
+  sailingChanged(port: ID, statuses: [SailingStatus!] = [BOARDING, CANCELLED]): Sailing!
+}
+
+#
+# Operations
+#
+
+query Departures(
+  $code: String! = "NH"
+  $first: Int = 5 @range(max: 20)
+  $cursor: String,
+  $locale: String
+  $order: [SailingOrder!] = [{ field: FARE }, { field: DEPARTS, direction: ASC }]
+  $party: PartyInput = { adults: 2, children: [4, 9], vehicles: [{ bike: true }] }
+  $detailed: Boolean!
+) @trace(sample: 0.25, tags: { page: "home", code: $code }) {
+  port(code: $code) {
+    ...PlaceName
+    country { code, name }
+    departures(first: $first, cursor: $cursor, order: $order) @connection(key: "Departures_port", filter: ["order"]) {
+      edges {
+        cursor
+        node {
+          ...SailingRow @trace
+          fare(party: $party) { amount currency }
+          single: fare { formatted(locale: "nb-NO") }
+          ... @include(if: $detailed) {
+            via { ...PlaceName }
+            vessel { name decks cars: capacity(deck: CAR) all: capacity(deck: null) }
+          }
+          ... { id }
+        }
+      }
+      pageInfo { ...Page }
+      totalCount @skip(if: false) @include(if: true)
+    }
+    tides
+  }
+}
+
+query Lookup($id: ID!, $ids: [ID!]! = ["a", 2], $locale: String) {
+  node(id: $id) {
+    __typename
+    id
+    ... on Resource { url(absolute: false) }
+    ... on Place { ...PlaceName, position }
+    ... on Sailing @defer(label: "slow") { type query fragment on input(enum: 1, schema: -2) }
+    ... on Booking {
+      vehicles {
+        kind: __typename
+        ... on Car { plate carLength: length }
+        ... on Bike { folding length }
+        ... on Lorry { lorryPlate: plate axles }
+      }
+    }
+  }
+  nodes(ids: $ids) { id }
+  first: node(id: "UG9ydDox") { id } , , second: node(id: 42) { id }
+}
+
+query Search($port: ID, $max: Float, $near: [Float!]) {
+  sailings(first: 3, where: {
+    and: [
+      { or: [{ port: $port }, { port: "UG9ydDoy" }] }
+      { not: { status_in: [CANCELLED] } } # a comment inside a value
+      { fare_lte: $max, status_in: SCHEDULED }
+    ]
+  }) { nodes { ...SailingRow } }
+  places(near: $near, radius: 5000) { id }
+  fixed: places(near: [59.91, 10, -0.0]) { id }
+}
+
+query Viewer{me{id,name bookings(last:1){id total{amount}notes}}_service}
+
+query Depths(
+  # the corners
+  $grid: [[Int!]!]! = [[1, 2], [3, 4]]
+  $feet: Boolean # optional
+  $skip: Boolean = false
+) {
+  # first
+  port(
+    code: "IB" # the island
+  ) {
+    chart(revision: null) @skip(if: $skip) {
+      depths(grid: $grid, feet: $feet)
+      flat: depths(grid: 1, below: -1.5E-3, mode: DESC)
+    }
+    neighbours { ... on Country { code } }
+    departures { edges { node { vessel { master { bookings { sailing { to { country { name } } } } } } } } }
+    # last
+  }
+}
+
+query Introspection {
+  __schema {
+    queryType { name }
+    types { kind name fields(includeDeprecated: true) { name args { name defaultValue type { kind ofType { name } } } } }
+    directives { name locations }
+  }
+  __type(name: "Deck") { enumValues(includeDeprecated: false) { name description } }
+}
+
+mutation Book($sailing: ID!, $plate: String!, $meta: JSON) @trace {
+  book(input: {
+    clientMutationId: "tab\t quote\" slash\/ back\\ \b\f\r\n \u00e9\u00C5 é 港 🚢"
+    sailing: $sailing
+    party: { vehicles: [{ car: { plate: $plate } }, { lorry: { axles: 5, cargo: [] } }] }
+    meta: $meta
+  }) {
+    ... on Booking { id sailing { ...SailingRow } total { formatted } }
+    ... on Problem { message }
+    ... on SoldOut { alternatives { id departs } }
+    ... on Invalid { path }
+  }
+}
+
+mutation Housekeeping($id: ID!, $files: [Upload!]!) {
+  cancel(id: $id, reason: """""") { id }
+  again: cancel(id: $id, reason: """one line with a trailing "quote" """) { id }
+  attach(booking: $id, files: $files)
+  ping
+}
+
+subscription Board($port: ID) @trace(sample: 1) {
+  sailingChanged(port: $port) {
+    ...SailingRow
+  }
+}
+
+subscription Aliased { changed: sailingChanged(statuses: []) { id } }
+
+fragment PlaceName on Place @trace { id name(locale: $locale) }
+
+fragment SailingRow on Sailing {
+  id
+  departs
+  status
+  from { ...Code }
+  to { ...Code }
+}
+
+fragment Code on Port { code }
+
+fragment Page on PageInfo {
+  hasNextPage # more to come?
+  endCursor
+}

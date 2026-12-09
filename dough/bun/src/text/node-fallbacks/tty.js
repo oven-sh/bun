@@ -1,0 +1,1 @@
+var isatty=()=>!1;function WriteStream(){throw Error("tty.WriteStream is not implemented for browsers")}function ReadStream(){throw Error("tty.ReadStream is not implemented for browsers")}var tty_default={ReadStream,WriteStream,isatty};export{ReadStream,WriteStream,tty_default as default,isatty};

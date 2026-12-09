@@ -1,0 +1,56 @@
+---
+title: Sowing under glass
+tags: [seeds, spring]
+---
+
+import { Chart, Note } from './view.jsx'
+import table from './data.json'
+export const meta = { minutes: 4, authors: ['Ann', 'Bo'] }
+export function Degrees({ c }) {
+  return <span title={`${(c * 9) / 5 + 32} F`}>{c} &deg;C</span>
+}
+
+# Sowing under glass {/* a heading */}
+
+Most seeds want <Degrees c={18} /> and *even* moisture. It takes **{meta.minutes} minutes** to read this,
+and `no tools` at all. See [the table](#table "Below") or <a href="/ask">ask</a>.
+
+<Note kind="warning" open {...meta}>
+  ## Mind the frost
+
+  A tray that has frozen is lost.
+
+  - cover it at night
+  - lift the cover by day
+</Note>
+
+{meta.authors.map((name) => (
+  <li key={name}>{name}</li>
+))}
+
+1. Fill the tray.
+2. Press the soil.
+   > Not too hard.
+3. Sow thinly.
+
+| Seed | Days | Depth |
+| :--- | ---: | :---: |
+| Leek | 14 | 1 cm |
+| Kale | 7 | {0.5 + 0.5} cm |
+
+```js title="water.js"
+export const litres = (trays) => trays * 0.25
+```
+
+<>
+  <Chart.Bars data={table} labels={{ x: 'day', y: 'height' }} />
+  ![A tray](./image.svg)
+</>
+
+---
+
+Written by {meta.authors.join(' and ')}.[^1]
+
+[^1]: With muddy hands.
+
+export default ({ children }) => <article>{children}</article>

@@ -1,0 +1,33 @@
+(module
+  (type $binary (func (param i32 i32) (result i32)))
+  (import "host" "note" (func $note (param i32)))
+  (memory (export "memory") 1 4)
+  (table 2 funcref)
+  (global $calls (mut i32) (i32.const 0))
+  (elem (i32.const 0) $add $gcd)
+  (data (i32.const 16) "seeds\00\01\ff")
+  (func $add (type $binary) local.get 0 local.get 1 i32.add)
+  (func $gcd (param $a i32) (param $b i32) (result i32)
+    (local $t i32)
+    (block $done
+      (loop $again
+        (br_if $done (i32.eqz (local.get $b)))
+        (local.set $t (i32.rem_u (local.get $a) (local.get $b)))
+        (local.set $a (local.get $b))
+        (local.set $b (local.get $t))
+        (br $again)))
+    (local.get $a))
+  ;; The mean of n doubles
+  (func (export "mean") (param $at i32) (param $n i32) (result f64)
+    (local $sum f64) (local $i i32)
+    (loop $each
+      (local.set $sum (f64.add (local.get $sum) (f64.load offset=8 align=8 (i32.add (local.get $at) (i32.shl (local.get $i) (i32.const 3))))))
+      (br_if $each (i32.lt_s (local.tee $i (i32.add (local.get $i) (i32.const 1))) (local.get $n))))
+    (f64.div (local.get $sum) (f64.convert_i32_s (local.get $n))))
+  (func (export "pick") (param i32) (result i64)
+    (global.set $calls (i32.add (global.get $calls) (i32.const 1)))
+    (call $note (call_indirect (type $binary) (i32.const 12) (i32.const 18) (local.get 0)))
+    (block (block (block (br_table 0 1 2 (local.get 0))) (return (i64.const -1))) (return (i64.extend_i32_u (memory.size))))
+    (if (result i64) (local.get 0) (then (i64.const 0x7fff)) (else (select (i64.const 1) (i64.const 2) (i32.load8_u (i32.const 16))))))
+  (start $begin)
+  (func $begin (drop (memory.grow (i32.const 1))) nop))

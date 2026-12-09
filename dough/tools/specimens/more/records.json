@@ -1,0 +1,195 @@
+[
+  {
+    "id": 100231,
+    "type": "booking",
+    "reference": "FX-7Q2M",
+    "created_at": "2025-03-03T06:12:09Z",
+    "status": "paid",
+    "amount": 4133,
+    "currency": "eur",
+    "refunded": false,
+    "customer": {
+      "id": "cus_6513270e",
+      "name": "Passenger One",
+      "email": "one@example.com",
+      "phone": null,
+      "address": { "line1": "4 Quay Street", "line2": null, "city": "Nordhavn", "postal_code": "0420", "country": "XX" }
+    },
+    "items": [
+      { "sku": "SEAT", "qty": 3, "unit": 1450, "tags": [] },
+      { "sku": "BIKE", "qty": 1, "unit": 250, "tags": ["deck"], "note": "folding" },
+      { "qty": 1, "sku": "DISC", "unit": -467, "percent": 9.5 }
+    ],
+    "metadata": {},
+    "links": {
+      "self": "https://api.example.com/v1/bookings/100231",
+      "invoice": "https://api.example.com/v1/bookings/100231/invoice{?format,lang}",
+      "customer": "https:\/\/api.example.com\/v1\/customers\/cus_6513270e"
+    }
+  },
+  {
+    "type": "booking",
+    "id": 100232,
+    "status": "pending",
+    "reference": null,
+    "amount": 14.5,
+    "currency": "EUR",
+    "customer": "cus_d23f0824",
+    "items": { "sku": "SEAT", "qty": "1" },
+    "created_at": 1741000329,
+    "metadata": { "campaign": "spring-25", "utm.source": "newsletter", "retry": 2, "flags": ["a", "b"] }
+  },
+  {"id":100233,"type":"booking","reference":"FX-9ZK1","status":"cancelled","amount":0,"refunded":true,"customer":null,"items":[],"reason":"weather"},
+  {"id":"100234","type":"booking","reference":"","status":"paid","amount":"1,250.00","currency":"nok","items":[{"sku":"CAR","qty":1,"plate":"AB 12345","length_m":4.75}]},
+  {"id":100235,"type":"booking","status":"paid","amount":2.9e3,"refunded":null,"group":{"size":14,"leader":{"name":"Åse Eksempel","roles":["teacher","first aid"]}},"items":[null,{"sku":"SEAT","qty":14}]},
+  {
+    "_id": { "$oid": "65e41f0c9a1b2c3d4e5f6a70" },
+    "type": "position",
+    "vessel": "Kittiwake",
+    "at": { "$date": "2025-03-03T06:40:00.000Z" },
+    "seq": { "$numberLong": "9007199254740993" },
+    "loc": [10.7389701, 59.9133301],
+    "sog": 11.4, "cog": 182, "heel": -0.0, "depth": null
+  },
+  { "_id": { "$oid": "65e41f0c9a1b2c3d4e5f6a71" }, "type": "position", "vessel": "Kittiwake", "at": { "$date": 1741005660000 }, "loc": [10.74, 59.9, 0], "sog": 12, "cog": 181.5 },
+  { "_id": { "$oid": "65e41f0c9a1b2c3d4e5f6a72" }, "type": "position", "vessel": "Tern", "loc": null, "error": { "code": 7, "message": "no fix" } },
+  {
+    "type": "Feature",
+    "id": "route/north",
+    "bbox": [10.1, 59.2, 10.9, 59.95],
+    "geometry": {
+      "type": "MultiLineString",
+      "coordinates": [
+        [[10.738, 59.913], [10.701, 59.861], [10.652, 59.7804]],
+        [[10.652, 59.7804], [10.5, 59.5], [10.12345678901234, 59.21098765432109]]
+      ]
+    },
+    "properties": { "name": "North route", "name:nb": "Nordruta", "name:ja": "北航路", "ferry": "yes", "duration": "00:45", "stroke-width": 2 }
+  },
+  { "type": "Feature", "geometry": { "type": "Polygon", "coordinates": [[[0, 0], [0, 1.5], [1.5, 1.5], [0, 0]], []] }, "properties": null },
+  { "type": "Feature", "geometry": null, "properties": { } },
+  {
+	"type": "articles",
+	"id": "9531985d-5d9d-49f8-9818-e811892f902b",
+	"attributes": {
+		"title": "Winter timetable: what's \"new\"?",
+		"body-html": "<p>Fewer boats &amp; <a href=\"/tides?port=nh&day=1\">longer waits</a>.<\/p>\r\n<ul>\n\t<li>Mon&ndash;Fri<\/li>\n<\/ul>",
+		"body_md": "# Winter\n\n* one\n* two\n\n```\ncode\n```\n",
+		"published": true,
+		"word-count": 412
+	},
+	"relationships": {
+		"author": { "data": { "type": "people", "id": "9" }, "links": { "related": "/articles/1/author" } },
+		"comments": { "data": [ { "type": "comments", "id": "5" }, { "type": "comments", "id": "12" } ] },
+		"cover": { "data": null }
+	}
+  },
+  {
+    "id": 1764012345678901249,
+    "id_str": "1764012345678901249",
+    "type": "post",
+    "text": "Sunrise from the 06:40 \ud83c\udf05\ud83d\udea2 #ferry @example https://s.example.com/x1",
+    "truncated": false,
+    "entities": {
+      "hashtags": [{ "text": "ferry", "indices": [28, 34] }],
+      "mentions": [{ "name": "example", "id": 12, "indices": [35, 43] }],
+      "urls": [{ "url": "https://s.example.com/x1", "expanded": "https://example.com/p/1?a=b&c=%C3%A9", "indices": [44, 68] }],
+      "media": [{ "sizes": { "thumb": { "w": 150, "h": 150, "resize": "crop" }, "large": { "w": 2048, "h": 1152, "resize": "fit" } } }]
+    },
+    "in_reply_to": null, "geo": null, "likes": 128, "lang": "en", "possibly_sensitive": false
+  },
+  { "id": 1764012345678901300, "type": "post", "text": "صباح الخير من الميناء", "lang": "ar", "entities": {}, "likes": 0, "in_reply_to": 1764012345678901249 },
+  { "id": 3, "type": "post", "text": "Доброе утро! 早上好 🙂 e\u0301 vs é, a\u200db, \u202eRTL\u202c", "deleted": true },
+  {
+    "number": 498,
+    "type": "issue",
+    "node_id": "SV9rd0RPQUJDRDEyMzQ1Ng==",
+    "url": "https://api.example.com/repos/example/tidemark/issues/498",
+    "labels_url": "https://api.example.com/repos/example/tidemark/issues/498/labels{/name}",
+    "title": "`ports --near` ignores negative longitudes",
+    "user": { "login": "gull", "id": 5821, "site_admin": false, "avatar_url": "https://img.example.com/u/5821?v=4" },
+    "labels": [{ "id": 20811, "name": "bug", "color": "d73a4a", "default": true, "description": null }, { "id": 20812, "name": "good first issue", "color": "7057ff", "default": false }],
+    "state": "closed",
+    "locked": false,
+    "assignee": null,
+    "assignees": [],
+    "milestone": { "title": "4.2", "open_issues": 0, "closed_issues": 17, "due_on": null },
+    "comments": 4,
+    "closed_at": "2025-02-27T21:03:44+01:00",
+    "reactions": { "total_count": 5, "+1": 4, "-1": 0, "heart": 1 },
+    "body": "Steps:\r\n1. run `tidemark ports --near 51.5,-0.1`\r\n2. see nothing\r\n\r\nExpected: a list. The same happens with every value west of the meridian, on both machines that I could try, and it worked in the previous release, so I suppose that the new argument parser takes the minus sign for the start of an option."
+  },
+  {
+    "@context": { "@vocab": "https://example.com/ns#", "xsd": "http://www.w3.org/2001/XMLSchema#", "built": { "@type": "xsd:gYear" } },
+    "@id": "urn:uuid:36f675cc-81e7-4ef5-a8e2-5d940ed90475",
+    "@type": ["Vessel", "Museum"],
+    "type": "linked",
+    "name": [{ "@value": "Kittiwake", "@language": "en" }, { "@value": "Krykkje", "@language": "nb" }],
+    "built": "1958"
+  },
+  {
+    "type": "schema",
+    "$id": "https://example.com/schemas/seat.json",
+    "$defs": { "row": { "type": "integer", "minimum": 1, "exclusiveMaximum": 100, "multipleOf": 1 } },
+    "properties": {
+      "row": { "$ref": "#/$defs/row" },
+      "letter": { "enum": ["A", "B", null], "default": null },
+      "code": { "pattern": "^[A-Z]\\d{2}(\\.\\w+)?$", "examples": ["A01", "B12.x"] }
+    },
+    "anyOf": [{ "required": ["row"] }, { "not": {} }, true],
+    "additionalProperties": false
+  },
+  { "type": "numbers", "small": [0, -0, 1, -1, 127, 255, 256, 65535], "int32": [2147483647, -2147483648, 2147483648, 4294967296], "safe": [9007199254740991, -9007199254740991], "big": 123456789012345678901234567890 },
+  { "type": "numbers", "fractions": [0.1, 0.5, -0.25, 1.0, 100.00, 0.30000000000000004, 3.141592653589793238462643], "exponents": [1e0, 1E5, 1e+5, 1e-7, 1.5E-10, -2.5e+21, 0e0, 1.7976931348623157e308, 5e-324] },
+  { "type": "escapes", "all": "\" \\ \/ \b \f \n \r \t", "control": "\u0000\u0001\u001F\u007f\u0085", "latin": "\u00e9\u00C9 \u00a0", "separators": "\u2028\u2029\ufeff", "ascii": "\u0041\u005c\u0022\u002F", "backslashes": "\\\\server\\share\\", "not_an_escape": "\\u00e9" },
+  { "type": "keys", "": "empty", " ": "space", "0": "zero", "10": "ten", "2": "two", "-1": "negative", "1.5": "fraction", "007": "padded", "4294967295": "no index", "a.b": 1, "a b": 2, "a/b~c": 3, "a\"b": 4, "a\nb": 5, "\u0061": 6 },
+  { "type": "keys", "constructor": "c", "toString": "t", "valueOf": 1, "hasOwnProperty": false, "length": 3, "prototype": null, "class": "x", "default": "y", "__typename": "Keys", "$": 1, "_": 2, "ключ": "значение", "键": "值", "🚢": "ship" },
+  { "type": "nested", "a": { "b": { "c": { "d": { "e": { "f": { "g": { "h": { "i": { "j": { "k": [[[[[[[["deep"]]]]]]]] } } } } } } } } } } },
+  { "type": "empties", "s": "", "a": [], "o": {}, "aa": [[]], "ao": [{}], "oa": { "x": [] }, "oo": { "x": {} }, "spaced": [ ], "lines": [
+
+    ], "block": {
+    } },
+  { "type": "mixed", "list": [1, "1", 1.5, true, false, null, [], {}, [null], { "a": null }, "null", "true", "1e3", "0x10", "NaN", "-"] },
+  { "type": "embedded", "json": "{\"a\":[1,2,{\"b\":\"\\\"quoted\\\"\"}]}", "csv": "a,b\n1,\"x,y\"", "png": "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAAAAACMmsGiAAAAGklEQVR42mNgsKnYwiAS0HOCQSNlwR0Q7wMAPpQHgVesBlcAAAAASUVORK5CYII=", "comment": "/* no */ // comment", "script": "</script><!--" },
+  { "type" : "spacing" , "before" :1, "after":
+      2
+    , "comma first": [ 1
+      , 2
+      , 3 ]
+    ,"none":{"a":{"b":[{"c":1},{"c":2}]}}
+  },
+  { "type": "reading", "station": "NH-1", "t": "06:00", "level": 1.94, "wind": { "dir": 225, "ms": 7.2, "gust": 11 }, "ok": true },
+  { "type": "reading", "station": "NH-1", "t": "06:10", "level": 1.91, "wind": { "dir": 230, "ms": 7 }, "ok": true },
+  { "type": "reading", "station": "NH-1", "t": "06:20", "level": 2, "wind": { "dir": "SW", "ms": 6.8, "gust": null }, "ok": true },
+  { "type": "reading", "station": "IB-2", "t": "06:00", "level": -0.12, "wind": null, "ok": false, "flags": 5 },
+  { "type": "reading", "station": "IB-2", "t": "06:10", "level": null, "ok": false, "flags": [1, 4] },
+  { "type": "reading", "t": "06:20", "station": "IB-2", "ok": 1, "level": "n/a", "wind": [220, 9.1] },
+  { "type": "reading", "station": "AK-3", "t": "06:00", "level": 0.88, "wind": { "ms": 3.3, "dir": 90 }, "ok": true, "temp": { "air": -2.5, "sea": 4 } },
+  {
+    "type": "employee", "id": 17, "name": { "given": "Kari", "family": "Eksempel", "display": "K. Eksempel" },
+    "born": "1984-02-29", "active": true, "manager": 3, "reports": [21, 22, 40],
+    "shifts": { "mon": [["06:00", "10:00"], ["14:00", "18:00"]], "tue": [], "sat": null },
+    "certificates": [{ "name": "VHF", "expires": "2027-01-31" }, { "name": "First aid" }, "legacy: radar"]
+  },
+  { "type": "employee", "id": 21, "name": "Deck hand (seasonal)", "active": false, "manager": { "id": 17 }, "reports": 0, "shifts": {} },
+  {
+    "type": "product", "sku": "MUG-01", "title": { "en": "Enamel mug", "de": "Emaille-Becher", "fr": "Tasse émaillée" },
+    "price": { "EUR": 9.9, "NOK": 115, "GBP": "8.50" },
+    "variants": [
+      { "option": ["blue", "0.3 l"], "stock": 40, "ean": "0000000000017" },
+      { "option": ["white", "0.3 l"], "stock": 0, "ean": null, "backorder": { "eta": "2025-W14", "qty": 200 } }
+    ],
+    "dimensions": { "h": 8, "ø": 8.5, "unit": "cm" }, "rating": { "5": 31, "4": 9, "3": 0, "2": 1, "1": 0 }
+  },
+  { "type": "product", "sku": "CAP-02", "title": "Cap", "price": 15, "variants": null, "discontinued": "2024" },
+  {
+    "type": "trace", "trace_id": "8cb164bbe245d930de01ec1249ffa398", "level": "error", "msg": "booking failed",
+    "err": { "name": "AppError", "code": "FULL", "stack": "AppError: Only 1 seat left\n    at Sailing.book (/srv/app.js:168:13)\n    at async retry (/srv/app.js:216:14)", "cause": { "name": "RangeError", "cause": null } },
+    "req": { "method": "POST", "url": "/bookings", "headers": { "content-type": "application/json", "x-forwarded-for": "192.0.2.10, 2001:db8::1", "accept": "*/*" } },
+    "spans": [{ "id": 1, "parent": null, "ms": 12.031 }, { "id": 2, "parent": 1, "ms": 3 }, { "id": 3, "parent": 1, "ms": 0.4, "children": [{ "id": 4, "children": [] }] }]
+  },
+  { "type": "patch", "ops": [{ "op": "replace", "path": "/status", "value": "paid" }, { "op": "remove", "path": "/items/0" }, { "op": "move", "from": "/a", "path": "/b" }, { "op": "test", "path": "", "value": [1] }] },
+  { "type": "table", "columns": ["port", "lat", "lon", "open"], "rows": [["nh", 59.91, 10.74, true], ["ib", 59.78, 10.65, false], ["ak", null, null, null]], "next": null, "total": 3 },
+  { "id": null },
+  {}
+]

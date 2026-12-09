@@ -1,0 +1,112 @@
+kinds
+-*pretending %rehearsal&%writes
+-rehearsal %rehearsal
+-*brief %brief
+-alone
+ties
+-receiver
+text
+record
+object
+*sending sends
+iterators
+array
+string
+number
+collections
+-extended %extends
+-show
+-console
+json
+-dynamic
+-converted
+-process
++js
+-*errors %named&Error %named&TypeError %named&RangeError %named&SyntaxError %named&SuppressedError %unborn %untyped assign code NodeJS.ErrnoException ErrorOptions cause stack captureStackTrace AggregateError ReferenceError EvalError URIError any decodeURIComponent encodeURIComponent decodeURI encodeURI node:util node:assert node:assert/strict node:events node:crypto node:url URL URLSearchParams AbortController AbortSignal EventTarget DOMException custom node:fs node:fs/promises node:timers/promises crypto process.on node:async_hooks bodies() node:querystring performance&measure performance&mark node:timers node:zlib %$$urlOf plain()
+-*promise FinalizationRegistry %files %$$gaveUp %$$spaceOfNode %$$importingNode %$$arrival NodeJS.Timeout NodeJS.Timer NodeJS.Immediate Promise async PromiseLike setTimeout setInterval setImmediate nextTick sleep exitCode Bun promises node:events node:assert node:assert/strict node:util node:timers/promises node:url/legacy node:readline AbortController AbortSignal EventTarget crypto process.on node:async_hooks bodies() node:timers node:zlib Proxy() plain()
+promise-more FinalizationRegistry %files %$$gaveUp %$$spaceOfNode %$$importingNode %$$arrival NodeJS.Timeout NodeJS.Timer NodeJS.Immediate Promise async PromiseLike setTimeout setInterval setImmediate nextTick sleep exitCode Bun promises node:events node:assert node:assert/strict node:util node:timers/promises node:url/legacy node:readline AbortController AbortSignal EventTarget crypto process.on node:async_hooks bodies() node:timers node:zlib Proxy() plain()
+-*timers FinalizationRegistry %files %$$gaveUp %$$spaceOfNode %$$importingNode %$$arrival NodeJS.Timeout NodeJS.Timer NodeJS.Immediate Promise async PromiseLike setTimeout setInterval setImmediate nextTick sleep exitCode Bun promises node:events node:assert node:assert/strict node:util node:timers/promises node:url/legacy node:readline AbortController AbortSignal EventTarget crypto process.on node:async_hooks bodies() node:timers node:zlib Proxy() plain()
+async-iterators async node:timers/promises&setInterval
+-*async-sending async&sends
+-promise-open %untyped
+-*symbol FinalizationRegistry %untyped Symbol symbol node:events node:util process.on bodies() performance&measure performance&mark plain()
+-*objects %untyped
+-*errors-open %opened
+-resolvers-open %opened&withResolvers
+-decorators %$$notes
+-*date Date preserveTimestamps stat statSync lstat lstatSync fstat fstatSync toLocaleDateString toLocaleTimeString %$$DateTimeFormat Intl.DateTimeFormat Proxy()
+-weak rawJSON isRawJSON WeakMap WeakSet WeakRef Proxy()
+-json-parse parse node:stream/consumers&json rawJSON isRawJSON Bun bodies() %$$parsedWith
+-bigint node:bun/hash 0n bigint BigInt BigInt64Array BigUint64Array getBigUint64 getBigInt64
++js-bigint 0n bigint BigInt
+-regexp / RegExp %$$lastMatch match matchAll search stripVTControlCharacters
+-case sentence() toLowerCase toUpperCase toLocaleLowerCase toLocaleUpperCase
+-normalize normalize
+-fs-big-stats bigint&node:fs bigint&node:fs/promises
+-streams streams()
+-node-io-names node:io/names
+-node-child_process %$$promisedOutput
+-node-fs-handle-streams node:fs/handle/streams
+-stream-operators operators()
+-composing streams()&compose streams()&from
+-digesting node:crypto/flowing
+-*node-crypto-flowing node:crypto/flowing
+-dialogs alert confirm prompt
+-uri decodeURIComponent encodeURIComponent decodeURI encodeURI node:querystring escape unescape
+-typed BufferEncoding SharedArrayBuffer setFromHex setFromBase64 Uint8ClampedArray buffer byteOffset byteLength subarray Buffer TextDecoder DataView ArrayBuffer atob btoa Bun fs node:crypto crypto node:buffer bodies() node:querystring node:zlib TextEncoder&encoding TextEncoder&encodeInto plain()&Buffer
+-bytes BufferEncoding setFromHex setFromBase64 fromBase64 fromHex toBase64 toHex Buffer TextDecoder DataView ArrayBuffer atob btoa Bun fs node:crypto crypto node:buffer bodies() node:zlib TextEncoder&encoding TextEncoder&encodeInto plain()&Buffer
+-bytes-big Buffer&0n Buffer&BigInt readBigUInt64LE readBigUInt64BE readBigUint64LE readBigUint64BE readBigInt64LE readBigInt64BE getBigUint64 getBigInt64 setBigUint64 setBigInt64
+-bytes-more Buffer&poolSize copyBytesFrom Buffer&offset Buffer&parent Buffer&inspect Buffer&toLocaleString setFromHex setFromBase64 asciiSlice asciiWrite base64Slice base64Write base64urlSlice base64urlWrite hexSlice hexWrite latin1Slice latin1Write ucs2Slice ucs2Write utf16leSlice utf16leWrite utf8Slice utf8Write
+-string-tags anchor big bold blink fixed fontcolor fontsize italics link small strike sub sup
+-math-more f16round sumPrecise
+-bun Bun
+-intl-numbers toLocaleString %$$NumberFormat %$$PluralRules Intl.NumberFormat Intl.PluralRules
+-intl-words %$$ListFormat %$$RelativeTimeFormat Intl.ListFormat Intl.RelativeTimeFormat
+-intl-display %$$DisplayNames Intl.DisplayNames
+-intl-dates Date&toLocaleString toLocaleDateString toLocaleTimeString %$$DateTimeFormat Intl.DateTimeFormat
+-locale localeCompare %$$Collator Intl.Collator
+-abort %untyped&structuredClone Event CustomEvent MessageEvent ErrorEvent CloseEvent AbortController AbortSignal EventTarget DOMException node:events node:timers/promises process.on bodies() Proxy() plain()
+-url URL URLSearchParams node:url bodies() %$$urlOf
+-webcrypto crypto
+-node-crypto-subtle node:crypto/subtle
+-promisify node:util
+-table table
+-custom custom
+-reflect Reflect Proxy()
+math-values Math
+-disposable DisposableStack AsyncDisposableStack
+-*context node:async_hooks
+-*process-events %$$failsBy process.on
+-output stdout stderr
+-segments %$$Segmenter Intl.Segmenter
+-renamed %$$renamed
+-bodies bodies()
+-forms bodies()&formData
+-web-bodies node:stream/web
+-web-bridges node:stream/web&streams()&fromWeb node:stream/web&streams()&toWeb
+-polling polls()
+-marks performance&mark performance&measure timeOrigin node:perf_hooks getEntries PerformanceEntry PerformanceMark PerformanceMeasure eventLoopUtilization %$$observeEntries node:perf_hooks/observer
+-finalization FinalizationRegistry
+-meta %$$pathOf %$$directoryOf %$$fileOf %$$urlOf
+-reflect-open Reflect&%untyped Proxy()
+-methods Proxy() %untyped
+-proxy Proxy()
+-members %untyped
+-promise-heirs %heirs
+-for-plain plain()
+-arrival %files %$$gaveUp %$$spaceOfNode %$$importingNode %$$arrival
+-files %files %$$gaveUp %$$spaceOfNode %$$importingNode
+-texts %$$treeOf
+-for-zlib %$$zlibCoding
+-for-brotli %$$brotliCoding
+-for-zstd %$$zstdCoding
+-zoning TZ&env
+-global-values %$$global %$$filled %$$lookedFor %$$free %$$lacked %$$lackedFunction
+-for-widths %$$widthOf
+-process-more version_with_sha isBun browser connected features umask resourceUsage availableMemory constrainedMemory getActiveResourcesInfo hasUncaughtExceptionCaptureCallback debugPort setSourceMapsEnabled process&channel process&send process&disconnect getgroups abort revision
+-for-intl %$$knownOfIntl
+-shared-buffer SharedArrayBuffer node:atomics/typed %$$isUnshared
+-halves getFloat16 setFloat16
+-legacy-text legacy()
+-clone-open %untyped&structuredClone
+-json-raw rawJSON isRawJSON

@@ -1,0 +1,126 @@
+192.0.2.10 - - [03/Mar/2025:06:12:01 +0100] "GET / HTTP/1.1" 200 5120 "-" "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+192.0.2.10 - - [03/Mar/2025:06:12:01 +0100] "GET /site.min.css?v=5.0.2 HTTP/1.1" 200 12933 "https://example.com/" "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+198.51.100.7 - - [03/Mar/2025:06:12:04 +0100] "GET /tides/north?day=2025-03-03&unit=m HTTP/2.0" 304 0 "https://example.com/tides" "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1"
+2001:db8:85a3::8a2e:370:7334 - - [03/Mar/2025:06:12:09 +0100] "POST /bookings HTTP/2.0" 201 412 "https://example.com/book" "Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0"
+203.0.113.54 - kiosk7 [03/Mar/2025:06:12:15 +0100] "PUT /api/v1/sailings/F8/status HTTP/1.1" 204 - "-" "kiosk/2.4 (arm64)"
+203.0.113.99 - - [03/Mar/2025:06:12:30 +0100] "GET /robots.txt HTTP/1.0" 200 68 "-" "Mozilla/5.0 (compatible; ExampleBot/2.1; +https://example.com/bot.html)"
+::1 - - [03/Mar/2025:06:12:31 +0100] "OPTIONS * HTTP/1.0" 200 126 "-" "Server (internal dummy connection)"
+198.51.100.23 - - [03/Mar/2025:06:13:02 +0100] "GET /search?q=%C3%8Ele+Basse&sort=-price&f%5B%5D=bike HTTP/1.1" 200 2231 "https://search.example.com/?q=ferry" "Mozilla/5.0 (Linux; Android 14; SM-X000) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.6834.163 Mobile Safari/537.36"
+203.0.113.200 - - [03/Mar/2025:06:13:40 +0100] "\x16\x03\x01\x02\x00\x01\x00\x01\xFC\x03\x03" 400 157 "-" "-"
+203.0.113.200 - - [03/Mar/2025:06:13:41 +0100] "GET /wp-login.php HTTP/1.1" 404 153 "-" "script \"scanner\" v0.1"
+203.0.113.201 - - [03/Mar/2025:06:13:59 +0100] "-" 408 0 "-" "-"
+192.0.2.44 - - [03/Mar/2025:06:14:07 +0100] "HEAD /healthz HTTP/1.1" 200 0 "-" "curl/8.5.0"
+192.0.2.44 - - [03/Mar/2025:06:14:08 +0100] "DELETE /api/v1/bookings/100233 HTTP/1.1" 403 61
+example.com:443 198.51.100.7 - - [03/Mar/2025:06:14:20 +0100] "GET /drawing.svg HTTP/3.0" 206 4096 "https://example.com/" "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36 Edg/133.0.0.0"
+192.0.2.1 - - [03/Mar/2025:06:14:22 +0100] "GET /api/v1/ports HTTP/1.1" 502 157 "-" "python-requests/2.31.0" "198.51.100.88, 192.0.2.250" rt=30.001 uct="-" uht="-" urt="30.001" ua="127.0.0.1:8080"
+2025/03/03 06:14:22 [error] 811#811: *90412 upstream timed out (110: Connection timed out) while reading response header from upstream, client: 192.0.2.1, server: example.com, request: "GET /api/v1/ports HTTP/1.1", upstream: "http://127.0.0.1:8080/api/v1/ports", host: "example.com"
+2025/03/03 06:14:25 [warn] 811#811: *90420 a client request body is buffered to a temporary file /var/cache/web/body/0000000031
+[Mon Mar 03 06:14:30.412907 2025] [authz_core:error] [pid 2210:tid 140213] [client 203.0.113.200:51822] AH01630: client denied by server configuration: /var/www/html/.env
+[Mon Mar 03 06:14:31 2025] [notice] caught SIGTERM, shutting down
+[03-Mar-2025 06:14:33 Europe/Oslo] PHP Warning:  Undefined array key "port" in /var/www/old/index.php on line 88
+Mar  3 06:15:01 web-01 CRON[30211]: (booking) CMD (/usr/local/bin/export --since "1 hour ago" >/dev/null 2>&1)
+Mar  3 06:15:12 web-01 sshd[30240]: Failed publickey for invalid user admin from 203.0.113.9 port 40112 ssh2
+Mar  3 06:15:14 web-01 sshd[30240]: message repeated 3 times: [ Failed publickey for invalid user admin from 203.0.113.9 port 40112 ssh2]
+Mar  3 06:15:40 web-01 kernel: [812345.678901] IN=eth0 OUT= MAC=00:00:5e:00:53:01:00:00:5e:00:53:02:08:00 SRC=203.0.113.9 DST=192.0.2.2 LEN=60 TTL=49 PROTO=TCP SPT=40200 DPT=23 SYN
+Mar  3 06:16:00 web-01 systemd[1]: booking.service: Main process exited, code=killed, status=9/KILL
+Mar  3 06:16:05 web-01 systemd[1]: Started booking.service - Booking API.
+<165>1 2025-03-03T05:16:05.003Z web-01.example.com booking 30301 ID47 [origin@32473 ip="192.0.2.2" software="booking"][meta sequenceId="1" note="a \"quoted\" \] value"] ready
+<34>1 2025-03-03T06:16:06+01:00 web-01 su - - - 'su root' failed for ops on /dev/pts/1
+
+  .   ____
+ /\\ / ___'  booking :: v4.2.0
+2025-03-03T06:16:07.120+01:00  INFO 30301 --- [           main] c.e.booking.Application                  : Started Application in 2.318 seconds (process running for 2.9)
+2025-03-03 06:16:09,404 WARN  [pool-2-thread-1] com.example.booking.Fares - no fare for class=cabin season=low, using 48.00 €
+2025-03-03 06:16:11,977 ERROR [http-nio-8080-exec-4] com.example.booking.web.Api - request failed
+com.example.booking.BookingException: sailing F9 is full
+	at com.example.booking.Seats.reserve(Seats.java:114)
+	at com.example.booking.Api.lambda$book$3(Api.java:57)
+	at java.base/java.util.concurrent.ThreadPoolExecutor$Worker.run(ThreadPoolExecutor.java:635)
+	at java.base/jdk.internal.reflect.DirectMethodHandleAccessor.invoke(Native Method)
+	Suppressed: java.io.IOException: Broken pipe
+		... 9 more
+Caused by: java.sql.SQLIntegrityConstraintViolationException: Duplicate entry '9-12A' for key 'seat_unique'
+	at com.example.db.Statement.execute(Unknown Source) ~[db-driver-8.3.0.jar:8.3.0]
+	... 41 common frames omitted
+[2025-03-03 06:17:00 +0100] [412] [INFO] Booting worker with pid: 412
+INFO:tides.fit:37 constituents, residual 0.0183 m
+2025-03-03 06:17:02,118 - tides.api - CRITICAL - Unhandled exception
+Traceback (most recent call last):
+  File "/srv/tides/api.py", line 42, in handler
+    return predict(ports[name], days=int(days))
+                   ~~~~~^^^^^^
+KeyError: 'Åkerholm'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+tides.errors.UnknownPort: Åkerholm (did you mean 'Akerholm'?)
+{"level":30,"time":1740978000123,"pid":77,"hostname":"api-6d9f7c-x2k4p","req":{"id":"req-1a","method":"GET","url":"/v1/ports"},"responseTime":3.41,"msg":"request completed"}
+{"@timestamp":"2025-03-03T05:18:01.500Z","log.level":"error","message":"\u001b[31mpayment declined\u001b[0m","trace.id":"8cb164bbe245d930de01ec1249ffa398","amount":22.0,"retry":false}
+GET /v1/ports/nh/tides 200 4.512 ms - 1204
+POST /v1/bookings 500 1503.077 ms - -
+node:internal/process/promises:394
+      triggerUncaughtException(err, true /* fromPromise */);
+      ^
+
+AggregateError: Gave up after 3
+    at retry (/srv/app/app.js:231:9)
+    at async Object.book (file:///srv/app/app.js:288:38)
+    at async Promise.all (index 0)
+    at new Sailing (/srv/app/node_modules/@example/core/dist/index.cjs:1:20411) {
+  [errors]: [ [AppError], [AppError], [AppError] ],
+  code: 'FULL'
+}
+ts=2025-03-03T05:19:00.000412Z level=info caller=main.go:88 msg="listening" addr=:9090 tls=false
+at=error code=H12 desc="Request timeout" method=GET path="/report.csv" host=app.example.com request_id=a170b338-3926-4059-b28c-105d1fb17c23 fwd="198.51.100.4" dyno=web.2 connect=1ms service=30000ms status=503 bytes=0 protocol=https
+time="2025-03-03T06:19:12+01:00" level=warning msg="disk usage at 91.5%" mount=/var empty= flag
+I0303 06:19:20.004112       1 leaderelection.go:258] successfully acquired lease ferries/booking
+E0303 06:19:21.870001       1 reflector.go:147] failed to list *v1.Pod: Get "https://192.0.2.1:443/api/v1/pods?limit=500": dial tcp 192.0.2.1:443: i/o timeout
+panic: runtime error: index out of range [3] with length 3
+
+goroutine 18 [running]:
+main.(*Board).Next(0xc0000a4000, {0x6f2a10, 0x2})
+	/src/board.go:61 +0x1d4
+created by main.main in goroutine 1
+	/src/main.go:30 +0x85
+exit status 2
+thread 'worker-2' panicked at src/lib.rs:88:14:
+called `Result::unwrap()` on an `Err` value: Os { code: 2, kind: NotFound, message: "No such file or directory" }
+I, [2025-03-03T06:20:01.100231 #88]  INFO -- : [0fd630f1-f29d-4da9-953f-48f1a09f76b5] Started PATCH "/orders/17" for 198.51.100.23 at 2025-03-03 06:20:01 +0100
+I, [2025-03-03T06:20:01.101907 #88]  INFO -- : [0fd630f1-f29d-4da9-953f-48f1a09f76b5]   Parameters: {"_method"=>"patch", "order"=>{"seats"=>"2", "card"=>"[FILTERED]"}, "id"=>"17"}
+D, [2025-03-03T06:20:01.104002 #88] DEBUG -- :   Order Load (0.4ms)  SELECT "orders".* FROM "orders" WHERE "orders"."id" = $1 LIMIT $2  [["id", 17], ["LIMIT", 1]]
+I, [2025-03-03T06:20:01.131555 #88]  INFO -- : Completed 302 Found in 31ms (ActiveRecord: 6.2ms | Allocations: 9120)
+2025-03-03 06:20:30.512 CET [5512] booking@booking LOG:  duration: 2210.430 ms  statement: SELECT *
+	FROM sailings
+	WHERE departs > now() - interval '30 days';
+2025-03-03 06:20:31.000 CET [5519] booking@booking ERROR:  deadlock detected
+2025-03-03 06:20:31.000 CET [5519] booking@booking DETAIL:  Process 5519 waits for ShareLock on transaction 88123; blocked by process 5512.
+# Time: 2025-03-03T05:20:40.123456Z
+# Query_time: 4.200113  Lock_time: 0.000090 Rows_sent: 1  Rows_examined: 1204410
+1:M 03 Mar 2025 05:21:00.017 * 10000 changes in 60 seconds. Saving...
+2025-03-03T05:21:10.123456789Z stdout F checkpoint written (12.5 MiB, 98 %)
+2025-03-03T05:21:10.223456789Z stderr P a line that was split by the runt
+Mar 03 06:21:30 lb haproxy[900]: 198.51.100.7:50122 [03/Mar/2025:06:21:30.111] https~ api/web-02 0/0/1/12/13 200 612 - - --NI 41/40/3/1/0 0/0 {example.com} "GET /v1/ports HTTP/1.1"
+h2 2025-03-03T05:21:40.000001Z app/booking/50dc6c495c0c9188 198.51.100.9:2817 192.0.2.30:8080 0.000 0.012 0.000 200 200 34 366 "GET https://example.com:443/ HTTP/2.0" "curl/8.5.0" TLS_AES_128_GCM_SHA256 TLSv1.3
+#Software: Example Web Server 10.0
+#Fields: date time s-ip cs-method cs-uri-stem cs-uri-query s-port c-ip cs(User-Agent) sc-status time-taken
+2025-03-03 05:22:00 192.0.2.5 GET /default.aspx id=7 443 198.51.100.60 Mozilla/4.0+(compatible;+MSIE+8.0;+Windows+NT+6.1;+Trident/4.0) 200 46
+fail: Example.Kiosk.Printer[3]
+      System.IO.IOException: The device is not ready.
+         at Example.Kiosk.Printer.<PrintAsync>d__7.MoveNext() in D:\build\Kiosk\Printer.cs:line 52
+      --- End of stack trace from previous location ---
+03-03 06:22:30.412  1822  1901 W Tickets : sync took 5120ms, 3 retries
+CEF:0|Example|Gate|1.2|100|ticket scanned twice|5|src=192.0.2.77 suser=kiosk7 msg=seat 12A \= taken cs1Label=sailing cs1=F8
+[2025-03-03T05:23:00Z INFO  ferry::gps] fix lat=59.9133 lon=10.7389 sog=11.4kn hdop=0.8
+06:23:10.004 [main] TRACE gate - frame 7e 01 00 1f ff 3c 7e
+=== ✔ 214 passed, ✖ 1 failed, ⚠ 3 skipped in 00:01:12.5 ===
+192.0.2.10 - - [03/Mar/2025:06:24:00 +0100] "GET /report.csv HTTP/1.1" 200 9990 "https://example.com/admin" "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
+198.51.100.140 - - [03/Mar/2025:06:24:02 +0100] "GET /old/index.php HTTP/1.1" 301 169 "-" "Opera/9.80 (J2ME/MIDP; Opera Mini/8.0; U; en) Presto/2.12 Version/12.16"
+198.51.100.141 - - [03/Mar/2025:06:24:03 +0100] "PATCH /api/v1/me HTTP/1.1" 422 88 "-" "okhttp/4.12.0"
+198.51.100.142 - - [03/Mar/2025:06:24:03 +0100] "GET /ws HTTP/1.1" 101 48211 "-" "node"
+198.51.100.143 - - [03/Mar/2025:06:24:04 +0100] "POST /api/v1/login HTTP/1.1" 429 52 "-" "Go-http-client/1.1"
+198.51.100.144 - - [03/Mar/2025:06:24:05 +0100] "GET /%E6%B8%AF%E5%8F%A3/ HTTP/1.1" 200 3310 "android-app://com.example.reader/" "Mozilla/5.0 (iPad; CPU OS 16_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1"
+198.51.100.145 - - [03/Mar/2025:06:24:06 +0100] "CONNECT example.com:443 HTTP/1.1" 405 157 "-" "-"
+198.51.100.146 - - [03/Mar/2025:23:59:59 -0500] "GET /t.gif?e=click&u=https%3A%2F%2Fexample.com%2Fbook%3Ffrom%3Dnh%26to%3Dib&r=&sw=1920&sh=1080&l=en-GB&tz=-60&sid=90c192cf-d3ac-44af-8f21-ddb66cad4a26&n=17&t=Book%20a%20crossing%20%C2%B7%20Example%20Ferries&v=3.2.0 HTTP/1.1" 200 43 "https://example.com/book" "Mozilla/5.0 (SMART-TV; Linux; Tizen 7.0) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/5.0 Chrome/94.0.4606.31 TV Safari/537.36"
+192.0.2.10 - - [04/Mar/2025:00:00:00 +0100] "GET /cut-off-in-the-mid

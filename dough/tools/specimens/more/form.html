@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en-GB" dir="ltr" class="h-full antialiased" data-theme="light" style="--header: 4rem">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#0b6e99" media="(prefers-color-scheme: light)" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: https://*.example.com" />
+    <meta name="referrer" content="strict-origin-when-cross-origin" />
+    <meta property="og:image" content="https://cdn.example.com/og.png?w=1200&amp;h=630" />
+    <title>Book a crossing · Example Ferries</title>
+    <link rel="preconnect" href="https://cdn.example.com" crossorigin />
+    <link rel="preload" as="font" type="font/woff2" href="https://cdn.example.com/sans.woff2" crossorigin="anonymous" />
+    <link rel="modulepreload" href="https://cdn.example.com/assets/index-B3kq9xZt.js" />
+    <link rel="manifest" href="/site.webmanifest" />
+    <link rel="icon" href="drawing.svg" sizes="any" type="image/svg+xml" />
+    <link rel="alternate" hreflang="fr" href="https://example.com/fr/reserver" />
+    <link rel="stylesheet" href="site.min.css" blocking="render" />
+    <link rel="stylesheet" href="https://cdn.example.com/print.css" media="print" onload="this.media='all'"
+      integrity="sha384-dRsO2nt5GKNux/6bqU6ctzRprPiGPudpWbmia40E+csdHXy5cKEIlBBYe6DOzf8P" crossorigin="anonymous" />
+    <style>
+      @layer app {
+        .step[aria-current="step"] { font-weight: 600; &::before { content: "▸ " / ""; } }
+        [x-cloak], [hidden] { display: none !important; }
+        @media (width < 40rem) { .summary { position: static } }
+      }
+    </style>
+    <noscript><style>.needs-js { display: none }</style></noscript>
+    <script type="importmap">{ "imports": { "app/": "https://cdn.example.com/app/", "tackle": "./library.js" } }</script>
+    <script type="speculationrules">{"prefetch":[{"where":{"href_matches":"/tides/*"},"eagerness":"moderate"}]}</script>
+    <script type="application/ld+json">
+      { "@context": "https://schema.org", "@type": "BoatTrip", "name": "North route", "offers": [{ "@type": "Offer", "price": "11.00", "priceCurrency": "EUR" }] }
+    </script>
+    <script>
+      try { document.documentElement.dataset.theme = localStorage.getItem("theme") ?? "light"; } catch {}
+    </script>
+    <script src="bundle.min.js" defer fetchpriority="low"></script>
+    <script nomodule src="library.js" async></script>
+  </head>
+
+  <body class="flex min-h-full flex-col bg-white text-slate-900 dark:bg-slate-950 md:[&>main]:px-8" x-data="{ open: false, seats: 2 }" hx-boost="true">
+    <a href="#main" class="sr-only focus:not-sr-only">Skip to content</a>
+    <svg xmlns="http://www.w3.org/2000/svg" hidden aria-hidden="true">
+      <symbol id="i-boat" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"><path stroke-linecap="round" d="M3 17l2 4h14l2-4zM6 17V9h12v8M10 9V5h4v4" /></symbol>
+      <symbol id="i-swap" viewBox="0 0 24 24"><title>Swap</title><path d="M7 4 3 8l4 4V9h10V7H7zm10 8v3H7v2h10v3l4-4z" /></symbol>
+    </svg>
+
+    <header class="sticky top-0 z-40" data-v-7ba5bd90>
+      <nav aria-label="Primary" @click.outside="open = false" x-on:keydown.escape.window="open = false">
+        <a href="/" rel="home" translate="no"><svg class="size-6" role="img" aria-label="Home"><use href="#i-boat" /></svg> Example&nbsp;Ferries</a>
+        <button type="button" :aria-expanded="open.toString()" :class="{ 'is-open': open }" @click="open = !open">Menu</button>
+        <menu x-show="open" x-cloak x-transition.opacity.duration.150ms>
+          <!--[--><li><a href="/tides/north" data-v-7ba5bd90>Tides</a></li><li><a href="/help">Help</a></li><!--]-->
+          <li><button popovertarget="account" popovertargetaction="toggle">Account</button></li>
+          <!--v-if-->
+        </menu>
+        <div id="account" popover="auto" role="menu"><p role="menuitem" tabindex="0">Signed in as <bdi>مسافر</bdi></p></div>
+      </nav>
+      <search>
+        <form role="search" action="/search" hx-get="/search" hx-trigger="input changed delay:300ms, search" hx-target="#hits" hx-swap="innerHTML show:none">
+          <input type="search" name="q" aria-label="Search" placeholder="Port or route…" enterkeyhint="search" autocapitalize="off" spellcheck="false" />
+        </form>
+        <div id="hits" aria-live="polite" aria-busy="false"></div>
+      </search>
+    </header>
+
+    <main id="main" tabindex="-1">
+      <ol class="crumbs" itemscope itemtype="https://schema.org/BreadcrumbList">
+        <li itemprop="itemListElement" itemscope itemtype="https://schema.org/ListItem"><a itemprop="item" href="/"><span itemprop="name">Home</span></a><meta itemprop="position" content="1" /></li>
+        <li class="step" aria-current="step">Book</li>
+      </ol>
+      <hgroup>
+        <h1>Book a crossing</h1>
+        <p>From <data value="11.00">€11</data> <s>€14</s>, until <time datetime="2025-06-30T23:59+02:00">30&nbsp;June</time></p>
+      </hgroup>
+
+      <picture>
+        <source type="image/avif" srcset="https://cdn.example.com/bay-640.avif 640w, https://cdn.example.com/bay-1280.avif 1280w" sizes="(min-width: 64rem) 50vw, 100vw" />
+        <img
+          src="https://cdn.example.com/bay-640.jpg"
+          srcset="
+            https://cdn.example.com/bay-640.jpg   640w,
+            https://cdn.example.com/bay-1280.jpg 1280w
+          "
+          sizes="auto, 100vw"
+          width="640" height="360" alt="The bay at dawn" loading="lazy" decoding="async" referrerpolicy="no-referrer"
+        />
+      </picture>
+
+      <div role="tablist" aria-label="Kind of trip" data-controller="tabs" data-tabs-index-value="0">
+        <button role="tab" id="t1" aria-selected="true" aria-controls="p1" data-action="click->tabs#show keydown.right->tabs#next">Return</button>
+        <button role="tab" id="t2" aria-selected="false" aria-controls="p2" tabindex="-1">One way</button>
+      </div>
+      <section role="tabpanel" id="p2" aria-labelledby="t2" hidden="until-found"><p>One-way fares are half the return fare, plus 10&#x202F;%.</p></section>
+
+      <form id="booking" method="post" action="/bookings" accept-charset="utf-8" novalidate role="tabpanel" aria-labelledby="t1" data-turbo="false">
+        <input type="hidden" name="_token" value="" autocomplete="off" />
+        <fieldset class="grid grid-cols-[1fr_auto_1fr] gap-2">
+          <legend>Route</legend>
+          <label for="from">From</label>
+          <select id="from" name="from" required autocomplete="off">
+            <option value="" disabled selected hidden>Choose a port</option>
+            <option value="nh" data-zone="1">Nordhavn</option>
+            <hr />
+            <optgroup label="Islands"><option value="ib">Île Basse</option><option value="ak" label="Åkerholm (summer)">Åkerholm</option></optgroup>
+          </select>
+          <button type="button" aria-label="Swap ports" title="Swap"><svg width="24" height="24"><use href="#i-swap"></use></svg></button>
+          <label>To <input name="to" list="ports" required aria-describedby="to-hint to-error" aria-invalid="true" aria-errormessage="to-error" /></label>
+          <datalist id="ports"><option value="Nordhavn"></option><option value="Île Basse">45 min</option></datalist>
+          <p id="to-hint" class="hint">Start typing.</p>
+          <p id="to-error" role="alert"><strong>Error:</strong> choose a port&#8202;!</p>
+        </fieldset>
+
+        <fieldset>
+          <legend>When and who</legend>
+          <label>Out <input type="date" name="out" min="2025-05-01" max="2025-09-30" required /></label>
+          <label>Seats <input type="number" id="seats" name="seats" x-model.number="seats" min="1" max="9" value="2" inputmode="numeric" /></label>
+          <label>Bikes <input type="range" id="bikes" name="bikes" min="0" max="4" step="1" value="0" list="ticks" aria-valuetext="none" /></label>
+          <datalist id="ticks"><option value="0" label="0"></option><option value="4" label="4"></option></datalist>
+          <template x-for="n in seats" :key="n">
+            <label><span x-text="`Passenger ${n}`"></span> <input :name="'names[' + n + ']'" autocomplete="name" dirname="names.dir" /></label>
+          </template>
+          <label><input type="checkbox" role="switch" name="car" switch aria-controls="car" /> I bring a car</label>
+          <div id="car" inert>
+            <input name="plate" aria-label="Number plate" pattern="[A-Z]{1,3}[\-\s]?\d{1,5}" title="e.g. &quot;AB 123&quot;" size="10" maxlength="9" />
+            <input type="file" name="papers" aria-label="Papers" accept=".pdf,image/*" capture="environment" />
+          </div>
+        </fieldset>
+
+        <details name="extras" open>
+          <summary><h2>Contact</h2></summary>
+          <input type="email" name="email" aria-label="Email" autocomplete="section-buyer billing email" multiple required />
+          <input type="tel" name="phone" aria-label="Phone" autocomplete="tel-national" />
+          <input name="code" aria-label="Code" autocomplete="one-time-code webauthn" inputmode="numeric" pattern="\d{6}" />
+          <textarea name="note" aria-label="Note" rows="2" maxlength="280" placeholder="Wheelchair, pets&#10;or anything else"></textarea>
+        </details>
+        <details name="extras"><summary>How is the fare worked out?</summary>
+          <math display="block"><mrow><mi>F</mi><mo>=</mo><munderover><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>n</mi></munderover><msub><mi>p</mi><mi>i</mi></msub><mo>+</mo><msqrt><msup><mi>l</mi><mn>2</mn></msup></msqrt></mrow></math>
+        </details>
+      </form>
+
+      <table class="w-full">
+        <caption class="sr-only">Sailings</caption>
+        <thead><tr><th id="h-time" aria-sort="ascending"><button type="button">Time <span aria-hidden="true">▲</span></button></th><th id="h-free" abbr="Free">Free seats</th><td></td></tr></thead>
+        <tbody id="rows">
+          <!--$--><tr class="group" data-id="F8" draggable="true"><td headers="h-time">06<!-- -->:<!-- -->40</td><td headers="h-free"><meter min="0" max="40" low="5" value="3" title="seats">3</meter></td><td><input type="radio" name="sailing" value="F8" form="booking" aria-label="Pick 06:40" checked /></td></tr><!--/$-->
+          <!--$?--><template id="B:0"></template><tr><td colspan="3"><progress aria-label="Loading"></progress></td></tr><!--/$-->
+          <template id="row"><tr><td headers="h-time"></td><td headers="h-free"></td><td><input type="radio" name="sailing" form="booking" /></td></tr></template>
+        </tbody>
+      </table>
+
+      <fare-summary class="summary" currency="EUR" exportparts="total: fare-total">
+        <template shadowrootmode="open" shadowrootdelegatesfocus>
+          <style>:host { display: block } ::slotted(h2) { margin: 0 }</style>
+          <slot name="title"></slot>
+          <p part="total"><slot>–</slot></p>
+        </template>
+        <h2 slot="title">Total</h2>
+        <output name="total" for="seats bikes" form="booking" aria-live="polite">€22.00</output>
+      </fare-summary>
+      <astro-island uid="Z1kq" component-url="/_astro/Map.js" props="{&quot;zoom&quot;:[0,11],&quot;label&quot;:[0,&quot;North &amp; south&quot;]}" ssr client="visible"></astro-island>
+      <iframe title="Terms" sandbox="allow-popups" allow="fullscreen; clipboard-write 'none'" loading="lazy" srcdoc="<p>Read the <a href=&quot;https://example.com/terms?a=1&amp;amp;b=2&quot;>terms</a>.</p>"></iframe>
+      <video src="https://cdn.example.com/wake.webm" autoplay muted loop playsinline disablepictureinpicture preload="none"></video>
+      <p contenteditable="plaintext-only" is="note-pad" lang="fr" data-json='{"a":[1,2],"b":"it&#39;s"}'>Vos notes&nbsp;:</p>
+
+      <div class="actions needs-js">
+        <button form="booking" name="intent" value="pay" class="btn btn-primary disabled:opacity-50">Pay</button>
+        <button form="booking" formmethod="get" formaction="/quote" formtarget="_blank" formenctype="text/plain">Quote</button>
+        <button type="button" command="show-modal" commandfor="confirm">Cancel</button>
+      </div>
+      <dialog id="confirm" closedby="any" aria-labelledby="confirm-title">
+        <h2 id="confirm-title">Discard this booking?</h2>
+        <form method="dialog"><button value="no" autofocus>Keep</button><button value="yes">Discard</button></form>
+      </dialog>
+    </main>
+
+    <footer class="svelte-1x9k2ab"><small>&copy; 2025 Example Ferries &bull; <a href="tel:+00-555-0100">Call</a> &bull; <a href="/legal" ping="/ping" hreflang="en">Legal</a></small></footer>
+
+    <script id="__APP_DATA__" type="application/json">{"props":{"fares":{"seat":11,"bike":2.5},"html":"\u003cb\u003eSale\u003c/b\u003e \u0026 more"},"build":"Qx81","page":"/book"}</script>
+    <script type="module">
+      const { fares } = JSON.parse(document.getElementById("__APP_DATA__").textContent).props;
+      const form = document.forms.booking;
+      customElements.define("fare-summary", class extends HTMLElement {
+        static observedAttributes = ["currency"];
+        #format = new Intl.NumberFormat("en-GB", { style: "currency", currency: this.getAttribute("currency") });
+        update({ seats, bikes }) {
+          this.querySelector("output").value = this.#format.format(seats.value * fares.seat + bikes.value * fares.bike);
+        }
+      });
+      form.addEventListener("input", () => document.querySelector("fare-summary")?.update(form.elements), { passive: true });
+    </script>
+  </body>
+</html>

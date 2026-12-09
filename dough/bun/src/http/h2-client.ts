@@ -1,0 +1,47 @@
+"use on demand";
+import { only } from "../../rust/vec.ts";
+
+/**
+ * Advertised as SETTINGS_INITIAL_WINDOW_SIZE; replenished via WINDOW_UPDATE
+ * once half has been consumed.
+ */
+export const LOCAL_INITIAL_WINDOW_SIZE: u32 = 1 << 24;
+
+/**
+ * Advertised as SETTINGS_MAX_HEADER_LIST_SIZE and enforced as a hard cap on
+ * both the wire header block (HEADERS + CONTINUATION accumulation) and the
+ * decoded header list, so a CONTINUATION flood or HPACK-amplification bomb
+ * can't OOM the process. RFC 9113 §6.5.2 makes the setting advisory, so the
+ * cap is checked locally regardless of what the server honors.
+ */
+export const LOCAL_MAX_HEADER_LIST_SIZE: u32 = 0x100 * 0x400;
+
+/**
+ * CONTINUATION frames allowed per header block. Matches nghttp2's
+ * `NGHTTP2_DEFAULT_MAX_CONTINUATIONS` (CVE-2024-28182).
+ */
+export const LOCAL_MAX_CONTINUATIONS: u32 = 8;
+
+/**
+ * `writeBuffer` high-water mark. `writeDataWindowed` stops queueing once the
+ * userland send buffer crosses this even if flow-control window remains, so a
+ * large grant doesn't duplicate the whole body in memory before the first
+ * `flush()`. `onWritable → drainSendBodies` resumes once the socket drains.
+ */
+export const WRITE_BUFFER_HIGH_WATER: usize = 0x100 * 0x400;
+
+/**
+ * Abandon the connection (ENHANCE_YOUR_CALM) if queued control-frame replies
+ * (PING/SETTINGS ACKs) push `writeBuffer` past this while the socket is
+ * stalled — caps the PING-reflection growth at a fixed budget instead of OOM.
+ */
+export const WRITE_BUFFER_CONTROL_LIMIT: usize = 0x400 * 0x400;
+
+/**
+ * Live-object counters for the leak test in fetch-http2-leak.test.ts.
+ * Incremented at allocation, decremented in deinit. Read from the JS thread
+ * via `bun_http_jsc`'s `h2_live_counts` so they must be atomic.
+ */
+export const live_sessions: Lasting<i32[]> = only<i32>(0);
+
+export const live_streams: Lasting<i32[]> = only<i32>(0);

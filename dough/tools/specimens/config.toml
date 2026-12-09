@@ -1,0 +1,110 @@
+# Settings of the stock tool.
+
+title = "Seed stock"
+version = "2.3.1"
+edition = 2025
+enabled = true
+archived = false
+released = 2025-03-03T08:15:30Z
+keywords = ["seeds", "garden", "library"]
+
+[package]
+name = "stock"
+description = """
+Keeps the list of packets on the shelves \
+    and prints labels for them.
+Second line, with a "quote" inside."""
+license = 'CC0-1.0'
+homepage = "https://example.com/stock"
+authors = [
+  "The volunteers <hello@example.com>",
+  "The committee <board@example.com>", # may change every year
+]
+
+[server]
+host = "127.0.0.1"
+port = 8_080
+backlog = -1
+workers = +4
+timeout = 2.5
+ratio = -0.75
+max_bytes = 1e6
+epsilon = 6.5e-3
+large = 1_000_000.25
+started = 2025-03-03T09:15:30.250+01:00
+
+[server.tls]
+enabled = false
+ciphers = []
+
+[server.headers]
+"Cache-Control" = "no-store"
+"X-Frame-Options" = "DENY"
+'literal key' = 1
+dashed-key = 2
+2025 = "a bare key of digits"
+
+[strings]
+escapes = "tab\there, newline\nthere, quote \", slash \\, é \U0001F331"
+unicode = "Größe, café, Ελλάδα, 種子"
+empty = ""
+hash = "# not a comment"
+windows = 'shelves\north\drawer'
+pattern = '''^\d{4}-[a-z']+$'''
+letter = '''
+Dear member,
+  your seeds are ready.
+'''
+
+[database]
+url = "postgres://library@db.example.com:5432/seeds"
+pool = { min = 1, max = 8, idle = 30.0 }
+retry = { delays = [1, 2, 4], jitter = { on = true } }
+empty = {}
+
+[layout]
+rows = [[1, 2, 3], [4, 5], []]
+mixed = [["north", "south"], [20, 35]]
+widths = [ 0.5, 1.0, 1.5, ]
+points = [
+  { x = 0, y = 0 },
+  { x = 3, y = 4 },
+]
+
+[dependencies]
+labels = "1.4"
+scales = { version = "0.9", features = ["metric"], optional = true }
+
+[sites."example.com".mirror]
+weight = 10
+
+[[shelf]]
+id = "north"
+label = "North wall"
+drawers = [1, 2, 3]
+
+  [shelf.climate]
+  humidity = 28.5
+  cooled = false
+
+  [[shelf.packet]]
+  name = "runner bean"
+  grams = 40
+
+  [[shelf.packet]]
+  name = "beetroot"
+  grams = 8
+
+[[shelf]]
+id = "cold"
+label = "Fridge"
+
+  [[shelf.packet]]
+  name = "parsnip"
+  grams = 5
+  expires = 2026-01-31T00:00:00Z
+
+[[shelf]] # not in use yet
+
+[ profile . release ]
+strip = true

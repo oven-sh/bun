@@ -1,0 +1,94 @@
+﻿Order #,Date,Time,Route,Vessel,"Customer, name",E-mail,Pax,Fare (€),Discount %,Net,Paid?,Seat/Cabin,Plate,Ref.,"Notes
+(internal)"
+100201,2025-03-01,06:40,NH → IB,Kittiwake,"Example, Anna",anna@example.com,2,29.00,0,29.00,Y,12A,,00417,
+100202,2025-03-01,06:40,NH → IB,Kittiwake,Ben Example,ben@example.com,1,14.50,10%,13.05,Y,12C,AB 12345,00418,car on lower deck
+100203,2025-03-01,06:40,NH → IB,Kittiwake,School group,office@school.example.com,31,"1,116.00",15,948.6,N,,,00419,"invoice to follow; PO ""S-2025/14"""
+100204,2025-03-01,09:30,IB → AK,Tern,,,1,11,,11,Y,,,00420,walk-in
+100205,03/01/2025,9:30 AM,IB → AK,Tern,Chloé Exemple,chloe@example.com,3,33.00,5.0,31.35,yes,4A-4C,,00421,"poussette, chien"
+100206,03/01/2025,12:20 PM,AK → NH,Tern,Дмитрий Пример,dmitri@example.com,1,9.00,0,9.00,TRUE,7B,,00422,
+100207,1.3.2025,12.20,AK → NH,Tern,Åse Eksempel,aase@example.com,4,"36,00","2,5","35,10",ja,Cabin 2,EL 40021,00423,elbil – lading ønsket
+100208,01-Mar-25,15:10:00,NH → IB,Kittiwake,例 太郎,taro@example.com,2,22,0,22,1,9A/9B,,00424,ベジタリアン食
+"100209","2025-03-01","15:10","NH → IB","Kittiwake","All Quoted","quoted@example.com","1","11.00","0","11.00","Y","","","00425",""
+100210,2025-03-01,15:10,NH → IB,Kittiwake,Haulage Ltd.,dispatch@haulage.example.com,1,412.75,-,412.75,N,,XL 900-T,00426,"16.5 m, 5 axles
+cold cargo
+keep at 4 °C"
+100211,2025-03-02,06:40,NH → IB,Kittiwake,Refund,,-2,(29.00),0,-29.00,Y,12A,,R-00417,refund of 100201
+100212,2025-03-02,06:40,NH → IB,Kittiwake,Eve Example,eve+ferry@example.com,1,14.5,100%,0,Y,crew,,00427,staff ticket
+100213,2025-03-02,09:30,IB → AK,Tern,NULL,NULL,0,NULL,NULL,NULL,NULL,NULL,NULL,00428,NULL
+100214,2025-03-02,09:30,IB → AK,Tern,N/A,n/a,1,#N/A,#DIV/0!,#VALUE!,?,,,00429,broken import
+100215,2025-03-02,12:20,AK → NH,Tern,Finn Example,finn@example.com,2,18.00,0,=I17*(1-J17),Y,,,"=""00430""",formula left in
+100216,2025-03-02,12:20,AK → NH,Tern,'+00 555 0100,,1,9,0,9,Y,,,1.23457E+11,phone in the wrong column
+100217,2025-03-02T15:10:00Z,,NH → IB,Kittiwake,Gus Example,gus@example.com,1,1.1e1,0,1.1E+01,true,1A,,00431,ISO stamp
+100218,2025-03-02 15:10:00+01:00,,NH → IB,Kittiwake, leading space,trailing@example.com ,1, 11.00,0 ,11.00,Y,,,00432,  two spaces
+100219,45719,0.631944444,NH → IB,Kittiwake,Serial Date,serial@example.com,1,11,0,11,Y,,,00433,spreadsheet numbers
+100220,2025-03-03,06:40,NH → IB,Kittiwake,"O'Example, Hal ""Skip""",hal@example.com,5,72.50,5,68.875,Y,"2A, 2B, 2C, 3A, 3B",,00434,"""VIP"""
+100221,2025-03-03,06:40,NH → IB,Kittiwake,مثال ليلى,layla@example.com,2,29,0,29,Y,,,00435,شكرا
+100222,2025-03-03,09:30,IB → AK,Tern,Ida Example,ida@example.com,1,11.00,0,11.00,N,,,00436,"{""source"":""app"",""v"":[4,2],""promo"":null}"
+100223,2025-03-03,09:30,IB → AK,Tern,Jon Example,jon@example.com,1,11.00,0,11.00,Y,,MC 77,00437,https://example.com/t?id=437&utm=a%20b#x
+100224,2025-03-03,12:20,AK → NH,Tern,Kai Example,kai@example.com,2,18.00,0,18.00,Y,,,00438,tab	inside; semicolon; pipe | too
+100225,2025-03-03,12:20,AK → NH,Tern,Lis Example,lis@example.com,1,9.00,0,9.00,Y,,,00439,"first paragraph
+
+third line, after an empty one"
+100226,2025-03-03,15:10,NH → IB,Kittiwake,Max Example,max@example.com,1,€11.00,0,EUR 11,Y,,,00440,🚲🚲 + 🐕
+100227,2025-03-03,15:10,NH → IB,Kittiwake,Nia Example,nia@example.com,1,$12.10,0,12.1,Y,,,00441,paid in dollars
+100228,2025-03-03,15:10,NH → IB,Kittiwake,back\slash,slash@example.com,1,11,0,11,Y,,,00442,\N and \t stay as they are\
+100229,2025-03-04,06:40,NH → IB,Kittiwake,# not a comment,hash@example.com,1,14.50,0,14.50,Y,,,00443,// nor this
+100230,2025-03-04,06:40,NH → IB,Kittiwake,<b>Tag</b> & Co,tag@example.com,1,14.50,0,14.50,Y,,,00444,&amp; stays
+100231,2025-03-04,06:40,NH → IB,Kittiwake,Passenger One,one@example.com,3,43.50,5,41.33,Y,5A-5C,,00445,
+100232,2025-03-04,09:30,IB → AK,Tern,Passenger Two,two@example.com,1,11.00,0,11.00,N,,,00446,
+100233,2025-03-04,09:30,IB → AK,Tern,Passenger Three,three@example.com,2,22.00,0,22.00,Y,8A/8B,,00447,
+100234,2025-03-04,12:20,AK → NH,Tern,Passenger Four,four@example.com,1,9.00,0,9.00,Y,,,00448,late
+100235,2025-03-04,12:20,AK → NH,Tern,Passenger Five,five@example.com,6,54.00,15,45.90,Y,,VN 3310,00449,van
+100236,2025-03-04,15:10,NH → IB,Kittiwake,Passenger Six,six@example.com,1,48.00,0,48.00,Y,Cabin 1,,00450,
+100237,2025-03-05,06:40,NH → IB,Kittiwake,Cycling club,club@example.com,12,174.00,15,147.90,Y,,,00451,12 bikes
+100238,2025-03-05,06:40,NH → IB,Kittiwake,Post office,mail@post.example.com,0,60.00,0,60.00,N,,,00452,"freight: 14 bags, 210 kg"
+100239,2025-03-05,09:30,IB → AK,Skua,Oda Example,oda@example.com,2,22.00,0,22.00,Y,,,00453,replacement vessel
+100240,2025-03-05,12:20,AK → NH,Skua,Pål Eksempel,paal@example.com,1,9.00,50,4.50,Y,,,00454,senior
+100241,2025-03-05,12:20,AK → NH,Skua,Quin Example,quin@example.com,1,0,0,0,Y,,,00455,under 4
+100242,2025-03-05,15:10,NH → IB,Kittiwake,Rae Example,rae@example.com,2,22.00,0,22.00,N,,,00456,card declined
+100243,2025-03-05,15:10,NH → IB,Kittiwake,Rae Example,rae@example.com,2,22.00,0,22.00,Y,6C/6D,,00457,second try
+100244,2025-03-06,,NH → IB,,Sol Example,sol@example.com,1,14.50,0,0.00,N,,,00458,cancelled: gale warning
+100245,2025-03-06,,IB → AK,,Tor Example,tor@example.com,4,44.00,5,0.00,N,,HB 118,00459,cancelled: gale warning
+100246,2025-03-06,,AK → NH,,Una Example,una@example.com,1,9.00,0,0.00,N,,,00460,cancelled: gale warning
+100247,2025-03-07,06:40,NH → IB,Kittiwake,Sol Example,sol@example.com,1,14.50,0,14.50,Y,3C,,00461,rebooked from 100244
+100248,2025-03-07,06:40,NH → IB,Kittiwake,Vet practice,vet@example.com,1,26.50,0,26.50,Y,,DR 5,00462,"priority, first off"
+100249,2025-03-07,09:30,IB → AK,Tern,Tor Example,tor@example.com,4,44.00,5,41.80,Y,,HB 118,00463,rebooked from 100245
+100250,2025-03-07,12:20,AK → NH,Tern,Wen Example,wen@example.com,1,9.00,0,9.00,Y,,,00464,
+100251,2025-03-07,15:10,NH → IB,Kittiwake,Wedding party,yes@example.com,40,"1,920.00",20,"1,536.00",Y,whole sun deck,,00465,"charter; flowers, cake and a brass band come aboard at 14:30, the photographer at 14:45, and the couple, if all goes well, five minutes before we cast off"
+100252,2025-03-08,06:40,NH → IB,Kittiwake,Xia Example,xia@example.com,2,29.00,0,29.00,Y,,,00466,
+100253,2025-03-08,09:30,IB → AK,Tern,Yan Example,yan@example.com,1,11.00,0,11.00,Y,,,00467,kayak on roof
+100254,2025-03-08,09:30,IB → AK,Tern,Zoe Example,zoe@example.com,3,33.00,5,31.35,Y,,,00468,
+100255,2025-03-08,12:20,AK → NH,Tern,Bird watchers,birds@example.com,8,72.00,15,61.20,Y,aft deck,,00469,
+100256,2025-03-08,15:10,NH → IB,Kittiwake,Fuel delivery,ops@fuel.example.com,1,690.00,0,690.00,N,,TK 4410,00470,"hazard class 3, no passengers on car deck"
+100257,2025-03-09,09:30,IB → AK,Tern,Choir,sing@example.com,22,242.00,15,205.70,Y,,,00471,
+100258,2025-03-09,12:20,AK → NH,Tern,Choir,sing@example.com,21,189.00,15,160.65,Y,,,00472,one stayed behind
+100259,2025-03-09,15:10,NH → IB,Kittiwake,Season pass 0007,,1,0.00,0,0.00,Y,,,P-0007,
+100260,2025-03-09,15:10,NH → IB,Kittiwake,Season pass 0012,,1,0.00,0,0.00,Y,,,P-0012,
+100261,2025-03-10,06:40,NH → IB,Kittiwake,Builder,site@build.example.com,2,118.40,0,118.40,Y,,BY 2020,00473,trailer 3.2 m
+100262,2025-03-10,06:40,NH → IB,Kittiwake,Anna Example,anna@example.com,1,14.50,0,14.50,Y,12A,,00474,
+100263,2025-03-10,09:30,IB → AK,Tern,Survey team,geo@example.com,3,33.00,5,31.35,N,,,00475,59°46′49″N 10°39′07″E
+100264,2025-03-10,12:20,AK → NH,Tern,Ben Example,ben@example.com,1,9.00,10,8.10,Y,,AB 12345,00476,
+100265,2025-03-10,15:10,NH → IB,Kittiwake,Test order,test@example.com,999999999999,0.1,0.30000000000000004,-0.0,false,,,0,
+100266,2025-03-10,15:10,NH → IB,Kittiwake,Test order,test@example.com,007,.5,+5,5.,0,,,0x1F,Infinity
+100267,2025-03-10,15:10,NH → IB,Kittiwake,",",,1,11,0,11,Y,"""",",,","
+",""""""
+100268,2025-03-11,06:40,NH → IB,Kittiwake,Doctor on call,practice@example.com,1,14.50,100,0.00,Y,1A,,00477,
+100269,2025-03-11,09:30,IB → AK,Tern,Film crew,crew@film.example.com,9,99.00,0,99.00,N,,FX 24,00478,"needs power: 230 V, 16 A"
+100270,2025-03-11,12:20,AK → NH,Tern,Anglers,fish@example.com,5,45.00,5,42.75,Y,,,00479,
+100271,2025-03-11,15:10,NH → IB,Kittiwake,Library van,books@example.com,1,26.50,100,0.00,Y,,LB 1,00480,free by agreement
+100272,2025-03-12,06:40,NH → IB,Kittiwake,Chloé Exemple,chloe@example.com,3,43.50,5,41.33,Y,4A-4C,,00481,
+100273,2025-03-12,09:30,IB → AK,Tern,Sheep farmer,,1,88.00,0,88.00,Y,,,00482,"34 ewes, 1 dog"
+100274,2025-03-12,12:20,AK → NH,Tern,Dance school,dance@example.com,17,153.00,15,130.05,Y,,,00483,
+100275,2025-03-12,15:10,NH → IB,Kittiwake,Eve Example,eve+ferry@example.com,1,11.00,100,0.00,Y,crew,,00484,staff ticket
+100276,2025-03-13,06:40,NH → IB,Kittiwake,Telecom engineer,field@tel.example.com,1,26.50,0,26.50,N,,TL 809,00485,ladder on roof: 2.9 m high
+100277,2025-03-13,09:30,IB → AK,Tern,Finn Example,finn@example.com,2,22.00,0,22.00,Y,,,00486,
+100278,2025-03-13,12:20,AK → NH,Tern,Gus Example,gus@example.com,1,9.00,0,9.00,Y,,,00487,lost property: one glove
+100279,2025-03-13,15:10,NH → IB,Kittiwake,Football team U12,coach@example.com,16,176.00,15,149.60,Y,,,00488,won 3:1
+100280,2025-03-14,06:40,NH → IB,Kittiwake,Bakery,bread@example.com,0,12.00,0,12.00,Y,,,00489,freight: 6 crates
+100281,2025-03-14,09:30,IB → AK,Tern,Ida Example,ida@example.com,1,11.00,0,11.00,Y,,,00490,
+100282,2025-03-14,12:20,AK → NH,Tern,Jon Example,jon@example.com,1,9.00,0,9.00,Y,,MC 77,00491,
+100283,2025-03-14,15:10,NH → IB,Kittiwake,Inspector,audit@example.com,1,0,0,0,-,bridge,,00492,annual check – passed
+,,,,,,,,,,,,,,,
+Subtotal,,,NH → IB,,,,"1,000,000,000,180","5,310.15",,"4,606.68",,,,,
+Subtotal,,,other routes,,,,158,"1,542.00",,"1,291.35",,,,,
+Total,2025-03-01/2025-03-14,,,,,,,"6,852.15",13.9%,"5,898.03",,,,,"Generated by ""Reports 7.2"""

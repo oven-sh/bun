@@ -1,0 +1,180 @@
+// The part of support.c for arm64.
+#ifndef __IN_LIBRARY
+__OWN __attribute__((naked)) void _start(void) {
+    __asm__("mov x29,#0; mov x30,#0; mov x5,x0; ldr x1,[sp]; add x2,sp,#8; mov x6,sp;"
+            __OLD("adrp x3,__construct; add x3,x3,:lo12:__construct;", "mov x3,#0;") "mov x4,#0; adrp x0," __MAIN ";"
+            "add x0,x0,:lo12:" __MAIN "; adrp x16,:got:__libc_start_main; ldr x16,[x16,:got_lo12:__libc_start_main]; blr x16; brk #1");
+}
+#endif
+__OWN __attribute__((naked)) void __bun_cc_setjmp(void) { __asm__("mov x16,sp; stp x29,x30,[x0]; str x16,[x0,#16]; mov w0,#0; ret"); }
+__OWN __attribute__((naked)) void __bun_cc_longjmp(void) { __asm__("ldr x16,[x0,#16]; ldp x29,x30,[x0]; mov sp,x16; mov w0,#1; ret"); }
+__OWN void __bun_cc_clear_cache(__u64 __from, __u64 __to) {
+    __u64 __type;
+    __asm__("mrs %0,ctr_el0" : "=r"(__type));
+    for (__u64 __line = 4 << (__type >> 16 & 15), __at = __from & -__line; __at < __to; __at += __line) __asm__ volatile("dc cvau,%0" ::"r"(__at) : "memory");
+    __asm__ volatile("dsb ish" ::: "memory");
+    for (__u64 __line = 4 << (__type & 15), __at = __from & -__line; __at < __to; __at += __line) __asm__ volatile("ic ivau,%0" ::"r"(__at) : "memory");
+    __asm__ volatile("dsb ish; isb" ::: "memory");
+}
+__u64 getauxval(__u64);
+// For each feature: the bits in the two words that the system hands over.
+static const __u64 __features[][2] = { __FEATURES };
+__OWN _Bool __bun_cc_machine_has(__u64 __wanted, __u64 __more) {
+    for (; __wanted; __wanted &= __wanted - 1) {
+        const __u64* __f = __features[__builtin_ctzl(__wanted)];
+        if (__f[0] & ~getauxval(16) || __f[1] & ~getauxval(26)) return 0;
+    }
+    return !__more;
+}
+
+// Numbers with so many digits, and twice the bias and one for what is infinite or no number. They are rounded to the nearest.
+typedef union { long double __v; __u128 __u; } __Quad;
+#define __bits(v) ((__Quad){ .__v = (v) }.__u)
+#define __quad(u) ((__Quad){ .__u = (u) }.__v)
+#define __SIGN ((__u128)1 << 127)
+#define __INFINITY ((__u128)0x7fff << 112)
+#define __QUIET ((__u128)1 << 111)
+// m * 2^e. The lowest bit of m also stands for those that have been dropped.
+static __u128 __pack(int __digits, int __bias, int __e, __u128 __m) {
+    int __top = 127 - __zeros(__m), __x = __e + __top + __bias, __dropped = __top - __digits + 1 + (__x < 1 ? 1 - __x : 0);
+    if (!__m || __dropped > 128) return 0;
+    if (__x > 2 * __bias) return __left(2 * __bias + 1, __digits - 1);
+    __u128 __kept = __dropped > 0 ? __right(__m, __dropped) : __left(__m, -__dropped), __rest = __dropped > 0 ? __left(__m, 128 - __dropped) : 0;
+    __kept += __rest > __SIGN || (__rest == __SIGN && __kept & 1);
+    return __kept + (__x < 1 ? 0 : __left(__x - 1, __digits - 1));
+}
+// Of what is finite. The highest bit comes to lie at `top`.
+static __u128 __unpack(int __digits, int __bias, __u128 __u, int __top, int* __e) {
+    int __x = __right(__u, __digits - 1) & (2 * __bias + 1);
+    __u128 __m = (__u & (__left(1, __digits - 1) - 1)) | (__x ? __left(1, __digits - 1) : 0);
+    int __by = __m ? __zeros(__m) - 127 + __top : 0;
+    *__e = __m ? (__x ? __x : 1) - __bias - __digits + 1 - __by : -100000;
+    return __left(__m, __by);
+}
+// Without the sign
+static __u128 __resized(int __digits, int __bias, __u128 __u, int __to, int __biasTo) {
+    int __e;
+    __u128 __infinity = __left(2 * __bias + 1, __digits - 1), __m = __unpack(__digits, __bias, __u, 126, &__e);
+    if (__u < __infinity) return __pack(__to, __biasTo, __e, __m);
+    return __left(2 * __biasTo + 1, __to - 1) | __right(__m, 127 - __to) | (__u > __infinity ? __left(1, __to - 2) : 0);
+}
+static __u128 __narrowed(__u128 __u, int __digits, int __bias, int __size) {
+    return __resized(113, 16383, __u & ~__SIGN, __digits, __bias) | __left(__u >> 127, __size - 1);
+}
+#define __is_none(u) (((u) & ~__SIGN) > __INFINITY)
+#define __PASS_ON_NONE if (__is_none(__a) || __is_none(__b)) return __quad((__is_none(__a) ? __a : __b) | __QUIET)
+static long double __sum(__u128 __a, __u128 __b) {
+    if ((__a & ~__SIGN) < (__b & ~__SIGN)) __a ^= __b, __b ^= __a, __a ^= __b;
+    if ((__a & ~__SIGN) == __INFINITY) return __quad((__a ^ __b) == __SIGN ? __INFINITY | __QUIET : __a);
+    int __e, __f;
+    __u128 __m = __unpack(113, 16383, __a, 125, &__e), __n = __unpack(113, 16383, __b, 125, &__f), __part = __right(__n, __e - __f);
+    __part |= __left(__part, __e - __f) != __n;
+    __m = (__a ^ __b) & __SIGN ? __m - __part : __m + __part;
+    return __quad(__pack(113, 16383, __e, __m) | (__m ? __a : __a & __b) & __SIGN);
+}
+__OWN long double __addtf3(long double __x, long double __y) { __u128 __a = __bits(__x), __b = __bits(__y); __PASS_ON_NONE; return __sum(__a, __b); }
+__OWN long double __subtf3(long double __x, long double __y) { __u128 __a = __bits(__x), __b = __bits(__y); __PASS_ON_NONE; return __sum(__a, __b ^ __SIGN); }
+__OWN long double __multf3(long double __x, long double __y) {
+    __u128 __a = __bits(__x), __b = __bits(__y), __sign = (__a ^ __b) & __SIGN;
+    __PASS_ON_NONE;
+    __a &= ~__SIGN, __b &= ~__SIGN;
+    if (__a == __INFINITY || __b == __INFINITY) return __quad(__a && __b ? __INFINITY | __sign : __INFINITY | __QUIET);
+    int __e, __f;
+    __u128 __m = __unpack(113, 16383, __a, 127, &__e), __n = __unpack(113, 16383, __b, 127, &__f);
+    __u128 __low = (__u128)(__u64)__m * (__u64)__n, __one = (__m >> 64) * (__u64)__n + (__low >> 64), __other = (__n >> 64) * (__u64)__m + (__u64)__one;
+    __u128 __high = (__m >> 64) * (__n >> 64) + (__one >> 64) + (__other >> 64);
+    return __quad(__pack(113, 16383, __e + __f + 128, __high | ((__u64)__low || (__u64)__other)) | __sign);
+}
+__OWN long double __divtf3(long double __x, long double __y) {
+    __u128 __a = __bits(__x), __b = __bits(__y), __sign = (__a ^ __b) & __SIGN, __q = 0;
+    __PASS_ON_NONE;
+    __a &= ~__SIGN, __b &= ~__SIGN;
+    if (__a == __b && (!__a || __a == __INFINITY)) return __quad(__INFINITY | __QUIET);
+    if (__a == __INFINITY || !__b || __b == __INFINITY) return __quad((__b == __INFINITY ? 0 : __INFINITY) | __sign);
+    int __e, __f;
+    __u128 __m = __unpack(113, 16383, __a, 126, &__e), __n = __unpack(113, 16383, __b, 126, &__f);
+    for (int __i = 0; __i < 120; __i++, __m <<= 1) {
+        __q = __q << 1 | (__m >= __n);
+        if (__m >= __n) __m -= __n;
+    }
+    return __quad(__pack(113, 16383, __e - __f - 119, __q | !!__m) | __sign);
+}
+static int __order(long double __x, long double __y, int __without) {
+    __u128 __a = __bits(__x), __b = __bits(__y);
+    if (__is_none(__a) || __is_none(__b)) return __without;
+    if (__a == __b || !((__a | __b) & ~__SIGN)) return 0;
+    return (__a & __b & __SIGN ? __a > __b : (__int128)__a < (__int128)__b) ? -1 : 1;
+}
+__OWN int __eqtf2(long double __x, long double __y) { return __order(__x, __y, 1); }
+__OWN int __netf2(long double __x, long double __y) { return __order(__x, __y, 1); }
+__OWN int __lttf2(long double __x, long double __y) { return __order(__x, __y, 1); }
+__OWN int __letf2(long double __x, long double __y) { return __order(__x, __y, 1); }
+__OWN int __gttf2(long double __x, long double __y) { return __order(__x, __y, -1); }
+__OWN int __getf2(long double __x, long double __y) { return __order(__x, __y, -1); }
+__OWN int __unordtf2(long double __x, long double __y) { return __is_none(__bits(__x)) || __is_none(__bits(__y)); }
+__OWN long double __floatunditf(__u64 __x) { return __quad(__pack(113, 16383, 0, __x)); }
+__OWN long double __floatditf(long __x) { return __quad(__x < 0 ? __pack(113, 16383, 0, -(__u64)__x) | __SIGN : __pack(113, 16383, 0, __x)); }
+__OWN long double __floatsitf(int __x) { return __floatditf(__x); }
+// The magnitude, as far as it fits
+static __u128 __whole(__u128 __u) {
+    int __e;
+    __u128 __m = __unpack(113, 16383, __u, 127, &__e);
+    return __e > 0 ? ~(__u128)0 : __right(__m, -__e);
+}
+static long __fitted(long double __x, __u64 __most) {
+    __u128 __u = __bits(__x), __m = __whole(__u);
+    return __u & __SIGN ? (__m > __most ? ~__most : -(__u64)__m) : __m > __most ? __most : (__u64)__m;
+}
+__OWN int __fixtfsi(long double __x) { return __fitted(__x, 0x7fffffff); }
+__OWN long __fixtfdi(long double __x) { return __fitted(__x, -1ul >> 1); }
+__OWN __u64 __fixunstfdi(long double __x) { return __bits(__x) & __SIGN ? 0 : __fitted(__x, -1); }
+__OWN long double __extendsftf2(float __x) {
+    union { float __v; unsigned __u; } __it = { __x };
+    return __quad(__resized(24, 127, __it.__u & 0x7fffffff, 113, 16383) | (__u128)(__it.__u >> 31) << 127);
+}
+__OWN long double __extenddftf2(double __x) {
+    union { double __v; __u64 __u; } __it = { __x };
+    return __quad(__resized(53, 1023, __it.__u & -1ul >> 1, 113, 16383) | (__u128)(__it.__u >> 63) << 127);
+}
+__OWN float __trunctfsf2(long double __x) { return (union { unsigned __u; float __v; }){ __narrowed(__bits(__x), 24, 127, 32) }.__v; }
+__OWN double __trunctfdf2(long double __x) { return (union { __u64 __u; double __v; }){ __narrowed(__bits(__x), 53, 1023, 64) }.__v; }
+__OWN unsigned __bun_cc_half_from_long_double(const __u64* __w, _Bool __is_brain) {
+    return __narrowed(__join(__w[0], __w[1]), __is_brain ? 8 : 11, __is_brain ? 127 : 15, 16);
+}
+__OWN void __bun_cc_long_double_to_int128(__u64* __out, __u64 __a, __u64 __b) {
+    __u128 __x = __whole(__join(__a, __b));
+    if (__b >> 63) __x = -__x;
+    __out[0] = __x, __out[1] = __x >> 64;
+}
+// 63 bits with their sign, of which the lowest also stands for those that are dropped, and how many these are. The processor rounds.
+static long __shortened(__u64 __a, __u64 __b, unsigned __is_unsigned, int* __by) {
+    int __is_negative = !__is_unsigned && (long)__b < 0;
+    __u128 __x = __is_negative ? -__join(__a, __b) : __join(__a, __b);
+    *__by = __zeros(__x) < 65 ? 65 - __zeros(__x) : 0;
+    long __top = __right(__x, *__by) | (*__by && __left(__x, 128 - *__by));
+    return __is_negative ? -__top : __top;
+}
+__OWN double __bun_cc_int128_to_double(__u64 __a, __u64 __b, unsigned __u) {
+    int __by;
+    double __v = __shortened(__a, __b, __u, &__by);
+    return __v * (union { __u64 __u; double __v; }){ (1023ul + __by) << 52 }.__v;
+}
+__OWN float __bun_cc_int128_to_float(__u64 __a, __u64 __b, unsigned __u) {
+    int __by;
+    float __v = __shortened(__a, __b, __u, &__by);
+    return __v * (union { unsigned __u; float __v; }){ (127u + __by) << 23 }.__v;
+}
+
+#ifdef __FOR_BUN
+// By the numbers of x86-64
+__ONCE static long __system4(long __n, long __a, const void* __b, const void* __c, long __last) {
+    static const short __same[] = { 2, 56, 3, 57, 8, 62, 13, 134, 14, 135, 16, 29, 17, 67, 24, 124, 39, 172, 40, 71, 157, 167, 186, 178, 202, 98, 319, 279, 322, 281 };
+    const short* __it = __same;
+    while (*__it != __n) __it += 2;
+    if (__n == 2) __c = __b, __b = (void*)__a, __a = -100;
+    register long __x8 __asm__("x8") = __it[1], __x0 __asm__("x0") = __a, __x3 __asm__("x3") = __last, __x4 __asm__("x4") = (__n == 322) << 12;
+    register const void *__x1 __asm__("x1") = __b, *__x2 __asm__("x2") = __c;
+    __asm__ volatile("svc 0" : "+r"(__x0) : "r"(__x8), "r"(__x1), "r"(__x2), "r"(__x3), "r"(__x4) : "memory");
+    return __x0;
+}
+#endif

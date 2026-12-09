@@ -1,0 +1,83 @@
+// Colours and sizes
+ink = #1c1c22
+paper = lighten(#eee, 40%)
+gap ?= 8px
+sizes = { small: 12px, usual: 16px, large: 24px }
+fonts = 'Inter', Helvetica, sans-serif
+
+rounded(r = 4px)
+  -webkit-border-radius r
+  border-radius r
+
+scale(n, by = 1.25)
+  if n > 0
+    return scale(n - 1, by) * by
+  else
+    1rem
+
+shadow()
+  box-shadow arguments
+
+$card
+  padding gap (gap * 2)
+  rounded()
+
+@font-face
+  font-family Inter
+  src url('inter.woff2') format('woff2')
+
+body
+  margin 0
+  font sizes.usual/1.5 fonts
+  color ink
+  background paper url('paper.png') no-repeat
+
+for name, size in sizes
+  .text-{name}
+    font-size size
+
+for i in 1..4
+  h{i}
+    font-size scale(4 - i)
+    margin 0 0 (gap / i)
+
+.card
+  @extend $card
+  shadow 0 1px 2px rgba(ink, 0.2), 0 0 0 1px alpha(ink, 5%)
+  width 50%
+  height @width
+  &:hover, &.chosen
+    color darken(spin(#3a7, 30deg), 10%)
+  & > &__title
+    font-weight bold unless gap < 4px
+  .dark &
+    color invert(ink)
+  + .card
+    margin-top -(gap)
+
+a[href^='http']
+button:not(.plain)
+  transition color .2s ease-in-out, background .2s
+  color mix(ink, #06c, 25%) !important
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  width: 'calc(100% - %s)' % (gap * 2);
+}
+
+@keyframes slide
+  0%
+    transform translateX(-100%)
+  100%
+    transform none
+
+@media screen and (max-width: 600px)
+  .card
+    width auto
+    display none if length(fonts) > 5
+
+@supports (display: flex)
+  .row
+    display flex
+    content unquote(join(', ', a b c)) typeof(15px) unit(5, 'em') round(5.5px)

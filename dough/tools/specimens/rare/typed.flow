@@ -1,0 +1,25 @@
+/* @flow strict */
+import type { Node } from 'react';
+import { type Unit, typeof convert as Convert } from './units.mjs';
+
+export type Crop = {| +name: string, rows?: number, -secret: mixed, [key: string]: ?string |};
+export opaque type Id: string = string;
+type Tree<T: Object = {}> = { value: T, kids: Array<Tree<T>>, ... };
+type Call = { (n: number): string, label: 'a' | 'b' | 1 };
+declare function load(path: string, ...more: $ReadOnlyArray<number>): Promise<Crop>;
+declare class Shed<T> extends Map<string, T> { static open(): void; +size: number }
+interface Named { name: string; greet(other: Named): void }
+enum Season { Spring, Autumn }
+
+export default class Bed<+T, -U> implements Named {
+  static count: number = 0;
+  +name: string;
+  #crops: Array<T> = [];
+  constructor(name: string, unit?: Unit): void { this.name = name; }
+  greet(other: Named): void {}
+  async *each<V>(map: (T) => V): AsyncGenerator<V, void, void> { for (const crop of this.#crops) yield map(crop); }
+}
+
+export function isText(value: mixed): boolean %checks { return typeof value === 'string'; }
+export const first = <T>(all: T[]): T | void => (all[0]: any);
+export const show = ({ name, rows = 1 }: Crop): Node => <b title={name}>{rows}</b>;

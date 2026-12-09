@@ -1,0 +1,120 @@
+id,name,family,variety,price,grams,stock,change,organic,received,notes
+1,Runner bean,legume,early,2.20,40,2,-6,true,2022-07-19,
+2,Broad bean,legume,"tall, red",2.55,120,25,4,false,2023-06-13,from the north field
+3,Pea,legume,dwarf,1.20,70,4,4,false,2024-08-26,"très doux, à essayer"
+4,Lentil,legume,winter,1.00,50,26,6,true,2022-01-08,
+5,Kale,brassica,striped,2.90,2,18,-1,false,2022-04-07,"the ""old"" strain"
+6,Cabbage,brassica,"round, white",2.25,2,5,-4,true,2023-09-21,
+7,Turnip,brassica,giant,3.85,9,22,3,true,2024-12-12,"  padded on purpose  "
+8,Radish,brassica,sweet,3.90,5,22,-6,true,2022-12-21,
+9,Mustard,brassica,long,1.95,4,16,-6,false,2024-04-02,net against birds
+10,Leek,allium,purple,2.35,6.5,18,6,false,2023-12-04,größer als erwartet
+11,Onion,allium,wild,2.85,9.5,11,3,false,2024-11-12,
+12,Chives,allium,"late, hardy",2.95,1,10,3,false,2024-02-25,"keep moist, not wet"
+13,Squash,cucurbit,early,1.90,30,24,6,true,2022-07-08,
+14,Cucumber,cucurbit,"tall, red",3.95,4.5,11,1,false,2023-10-13,50% germination in 2024
+15,Melon,cucurbit,dwarf,1.25,5,9,-3,true,2023-10-28,
+16,Lettuce,aster,winter,2.35,1,14,3,true,2024-11-16,sow thinly
+17,Sunflower,aster,striped,3.25,12,18,1,true,2023-09-01,label faded; ask first
+18,Cornflower,aster,"round, white",3.50,6,2,4,true,2024-02-18,
+19,Marigold,aster,giant,2.95,9,4,-1,true,2022-11-06,needs poles
+20,Beetroot,amaranth,sweet,3.65,24,9,2,true,2024-07-10,
+21,Chard,amaranth,long,2.30,7,4,1,true,2024-09-28,tastes better after frost
+22,Spinach,amaranth,purple,1.85,9,24,3,false,2022-10-06,種 from the exchange
+23,"Carrot",umbel,wild,1.60,2,6,2,false,2022-03-12,soak overnight
+24,Parsnip,umbel,"late, hardy",3.95,9,6,4,false,2022-10-12,slow to bolt
+25,Dill,umbel,early,1.55,2.5,16,-2,false,2024-01-15,
+26,Tomato,nightshade,"tall, red",1.90,3,15,-2,true,2022-08-08,
+27,Pepper,nightshade,dwarf,3.80,2,13,0,true,2023-03-04,
+28,Basil,mint,winter,1.00,2.5,17,3,true,2023-08-28,from the north field
+29,Maize,grass,striped,1.10,30,8,-4,false,2024-08-21,"très doux, à essayer"
+30,Runner bean,legume,"round, white",2.30,120,28,-3,false,2022-06-02,needs poles
+31,Broad bean,legume,giant,3.75,180,21,2,true,2023-05-20,""
+32,Pea,legume,sweet,1.20,35,9,2,true,2023-05-27,tastes better after frost
+33,Lentil,legume,long,2.05,50,2,5,false,2022-02-26,種 from the exchange
+34,Kale,brassica,purple,3.10,6,13,-3,true,2024-11-07,soak overnight
+35,Cabbage,brassica,wild,2.85,4,12,2,true,2023-07-02,slow to bolt
+36,Turnip,brassica,"late, hardy",1.55,6,0,0,true,2022-09-25,
+37,Radish,brassica,early,2.95,15,8,2,true,2022-03-10,
+38,Mustard,brassica,"tall, red",1.60,8.5,13,-3,true,2023-10-11,
+39,Leek,allium,dwarf,1.10,2,14,-1,true,2023-07-19,from the north field
+40,Onion,allium,winter,1.45,3.5,11,-1,false,2024-01-19,"très doux, à essayer"
+41,Chives,allium,striped,2.55,1.5,20,4,true,2023-03-09,
+42,Squash,cucurbit,"round, white",1.25,45,6,-3,true,2024-01-09,"the ""old"" strain"
+43,Cucumber,cucurbit,giant,2.90,4,11,-1,false,2024-06-08,
+44,Melon,cucurbit,sweet,3.50,5.5,4,3,true,2023-07-19,"  padded on purpose  "
+45,Lettuce,aster,long,2.55,2,14,-1,true,2023-09-11,
+46,"Sunflower",aster,purple,3.30,12,24,-2,true,2022-10-07,net against birds
+47,Cornflower,aster,wild,2.25,6,16,1,true,2022-01-11,größer als erwartet
+48,Marigold,aster,"late, hardy",3.45,9.5,24,6,false,2022-04-26,
+49,Beetroot,amaranth,early,2.45,24,6,6,false,2024-03-04,"keep moist, not wet"
+50,Chard,amaranth,"tall, red",3.85,14.5,2,2,false,2023-07-24,
+51,Spinach,amaranth,dwarf,3.35,9,21,-6,true,2023-06-22,50% germination in 2024
+52,Carrot,umbel,winter,2.00,2,18,0,true,2024-12-28,
+53,Parsnip,umbel,striped,2.95,6,10,1,false,2023-04-24,sow thinly
+54,Dill,umbel,"round, white",3.15,6,22,-4,true,2024-06-15,label faded; ask first
+55,Tomato,nightshade,giant,1.60,1,3,-5,true,2024-10-27,
+56,Pepper,nightshade,sweet,2.70,2.5,4,-2,true,2022-11-01,needs poles
+57,Basil,mint,long,,3,8,-1,false,2022-08-19,
+58,Maize,grass,purple,3.25,30,1,-3,true,2022-05-26,tastes better after frost
+59,Runner bean,legume,wild,3.65,80.5,22,0,false,2024-02-28,
+60,Broad bean,legume,"late, hardy",3.35,180,5,-3,true,2022-05-26,"keep moist, not wet"
+61,Pea,legume,early,1.15,105,22,-4,true,2024-03-25,
+62,Lentil,legume,"tall, red",2.25,50,1,5,true,2023-03-04,"50% germination in 2024"
+63,Kale,brassica,dwarf,3.40,2,4,3,true,2023-04-27,
+64,Cabbage,brassica,winter,1.95,6.5,27,3,true,2022-02-17,sow thinly
+65,Turnip,brassica,striped,2.90,6,21,-2,true,2024-01-02,label faded; ask first
+66,Radish,brassica,"round, white",1.40,10,15,0,true,2024-03-13,
+67,Mustard,brassica,giant,2.50,12,15,4,false,2024-09-02,needs poles
+68,Leek,allium,sweet,3.90,4,21,3,true,2024-06-11,
+69,"Onion",allium,long,1.95,3.5,26,4,true,2023-10-10,tastes better after frost
+70,Chives,allium,purple,2.75,1,15,1,false,2022-07-12,種 from the exchange
+71,Squash,cucurbit,wild,1.55,45,19,-3,true,2024-02-03,soak overnight
+72,Cucumber,cucurbit,"late, hardy",2.95,8.5,29,1,false,2022-05-04,slow to bolt
+73,Melon,cucurbit,early,3.40,15,19,2,false,2023-01-01,
+74,Lettuce,aster,"tall, red",3.00,2,0,1,false,2022-09-07,
+75,Sunflower,aster,dwarf,1.75,12,24,0,true,2023-09-04,
+76,Cornflower,aster,winter,3.80,6,16,4,false,2024-03-13,from the north field
+77,Marigold,aster,striped,1.20,6.5,2,3,false,2024-12-15,"très doux, à essayer"
+78,Beetroot,amaranth,"round, white",1.80,24,28,2,true,2024-03-01,
+79,Chard,amaranth,giant,2.90,21,18,-3,false,2023-11-11,"the ""old"" strain"
+80,Spinach,amaranth,sweet,1.20,27.5,17,-2,true,2024-04-24,
+81,Carrot,umbel,long,1.70,6.5,17,0,true,2024-10-24,"  padded on purpose  "
+82,Parsnip,umbel,purple,3.00,6,19,6,true,2024-04-13,
+83,Dill,umbel,wild,2.80,2,29,-6,false,,net against birds
+84,Tomato,nightshade,"late, hardy",3.15,1,0,-3,false,2024-09-22,größer als erwartet
+85,Pepper,nightshade,early,2.40,2.5,20,-5,false,2023-03-08,
+86,Basil,mint,"tall, red",3.90,3,12,3,false,2022-03-05,"keep moist, not wet"
+87,Maize,grass,dwarf,3.85,90,1,2,true,2024-01-03,
+88,Runner bean,legume,winter,1.25,120,26,-5,true,2022-04-27,"très doux, à essayer"
+89,Broad bean,legume,striped,1.60,180,11,1,false,2022-07-07,
+90,Pea,legume,"round, white",3.15,105.5,29,-2,true,2022-06-24,"the ""old"" strain"
+91,Lentil,legume,giant,3.05,25,16,-5,true,2024-08-24,
+92,"Kale",brassica,sweet,1.50,4,3,-6,true,2024-10-27,"  padded on purpose  "
+93,Cabbage,brassica,long,1.80,2,0,3,true,2023-02-05,""
+94,Turnip,brassica,purple,2.60,6.5,9,-4,true,2022-07-14,net against birds
+95,Radish,brassica,wild,2.20,15.5,26,-2,false,2023-07-11,größer als erwartet
+96,Mustard,brassica,"late, hardy",1.90,4,18,1,false,2024-03-07,
+97,Leek,allium,early,2.75,4.5,19,4,true,2024-07-06,"keep moist, not wet"
+98,Onion,allium,"tall, red",1.35,3,4,6,false,2023-12-10,
+99,Chives,allium,dwarf,3.55,2,21,-2,false,2022-08-14,50% germination in 2024
+100,Squash,cucurbit,winter,1.20,30,1,-4,false,2022-03-25,
+101,Cucumber,cucurbit,striped,3.00,8,20,-1,true,2024-08-02,sow thinly
+102,Melon,cucurbit,"round, white",3.05,5,1,1,true,2022-08-26,label faded; ask first
+103,Lettuce,aster,giant,1.60,3,21,-1,true,2024-04-03,
+104,Sunflower,aster,sweet,1.10,36,17,1,true,2022-06-26,"first line
+second line"
+105,Cornflower,aster,long,1.45,4,13,5,true,2023-12-21,
+106,Marigold,aster,purple,3.55,9,0,6,true,2022-06-13,tastes better after frost
+107,Beetroot,amaranth,wild,1.60,16.5,2,4,false,2023-08-11,種 from the exchange
+108,Chard,amaranth,"late, hardy",2.95,21,9,-5,true,2023-04-26,soak overnight
+109,Spinach,amaranth,early,3.20,9,6,6,true,2022-03-03,slow to bolt
+110,Carrot,umbel,"tall, red",3.75,2,24,-4,false,2023-12-15,
+111,Parsnip,umbel,dwarf,3.35,9,22,5,false,2022-06-07,"said: ""dry it,
+then store it"""
+112,Dill,umbel,winter,2.95,2,15,4,true,2023-01-13,
+113,Tomato,nightshade,striped,3.55,3,23,5,true,2024-09-28,from the north field
+114,Pepper,nightshade,"round, white",2.70,2,21,5,true,2022-12-07,"très doux, à essayer"
+115,"Basil",mint,giant,1.45,2,25,3,true,2023-03-01,
+116,Maize,grass,sweet,2.90,60.5,4,3,true,2024-01-24,"the ""old"" strain"
+117,"Bean, unknown",legume,"",0.00,0,0,0,false,2025-01-14,"came in an envelope marked ""?"""

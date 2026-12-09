@@ -1,0 +1,41 @@
+ en-US en |–|~|other-other=other;other-one=other;one-other=other;one-one=other|one;other|one;two;few;other|en-Latn-US
+ en-GB |–|~|other-other=other;other-one=other;one-other=other;one-one=other|one;other|one;two;few;other|en-Latn-GB
+ en-CA |–|~|other-other=other;other-one=other;one-other=other;one-one=other|one;other|one;two;few;other|en-Latn-CA
+ en-AU |–|~|other-other=other;other-one=other;one-other=other;one-one=other|one;other|one;two;few;other|en-Latn-AU
+ en-NZ |–|~|other-other=other;other-one=other;one-other=other;one-one=other|one;other|one;two;few;other|en-Latn-NZ
+ en-IE |–|~|other-other=other;other-one=other;one-other=other;one-one=other|one;other|one;two;few;other|en-Latn-IE
+ en-IN |–|~|other-other=other;other-one=other;one-other=other;one-one=other|one;other|one;two;few;other|en-Latn-IN
+ en-ZA |–|~|other-other=other;other-one=other;one-other=other;one-one=other|one;other|one;two;few;other|en-Latn-ZA
+ en-SG |–|~|other-other=other;other-one=other;one-other=other;one-one=other|one;other|one;two;few;other|en-Latn-SG
+ de-DE de |–|≈|other-other=other;other-one=one;one-other=other;one-one=other|one;other|other|de-Latn-DE
+ de-AT |–|≈|other-other=other;other-one=one;one-other=other;one-one=other|one;other|other|de-Latn-AT
+ de-CH |–|≈|other-other=other;other-one=one;one-other=other;one-one=other|one;other|other|de-Latn-CH
+ fr-FR fr |–|≃|many-many=other;many-other=other;many-one=other;other-many=other;other-other=other;other-one=other;one-many=other;one-other=other;one-one=one|one;many;other|one;other|fr-Latn-FR
+ fr-CA |–|≈|many-many=other;many-other=other;many-one=other;other-many=other;other-other=other;other-one=other;one-many=other;one-other=other;one-one=one|one;many;other|one;other|fr-Latn-CA
+ fr-CH |–|≃|many-many=other;many-other=other;many-one=other;other-many=other;other-other=other;other-one=other;one-many=other;one-other=other;one-one=one|one;many;other|one;other|fr-Latn-CH
+ fr-BE |–|≃|many-many=other;many-other=other;many-one=other;other-many=other;other-other=other;other-one=other;one-many=other;one-other=other;one-one=one|one;many;other|one;other|fr-Latn-BE
+ es-ES es |-|~|many-many=other;many-other=other;many-one=other;other-many=other;other-other=other;other-one=other;one-many=other;one-other=other;one-one=other|one;many;other|other|es-Latn-ES
+ es-MX |-|~|many-many=other;many-other=other;many-one=other;other-many=other;other-other=other;other-one=other;one-many=other;one-other=other;one-one=other|one;many;other|other|es-Latn-MX
+ es-AR |-|~|many-many=other;many-other=other;many-one=other;other-many=other;other-other=other;other-one=other;one-many=other;one-other=other;one-one=other|one;many;other|other|es-Latn-AR
+ es-US |-|~|many-many=other;many-other=other;many-one=other;other-many=other;other-other=other;other-one=other;one-many=other;one-other=other;one-one=other|one;many;other|other|es-Latn-US
+ it-IT it |-|~|many-many=other;many-other=other;many-one=other;other-many=other;other-other=other;other-one=one;one-many=other;one-other=other;one-one=other|one;many;other|many;other|it-Latn-IT
+ pt-BR pt |–|~|many-many=other;many-other=other;many-one=other;other-many=other;other-other=other;other-one=other;one-many=other;one-other=other;one-one=one|one;many;other|other|pt-Latn-BR
+ pt-PT | - |~|many-many=other;many-other=other;many-one=other;other-many=other;other-other=other;other-one=other;one-many=other;one-other=other;one-one=one|one;many;other|other|pt-Latn-PT
+ nl-NL nl |-|~|other-other=other;other-one=one;one-other=other;one-one=other|one;other|other|nl-Latn-NL
+ nl-BE |-|~|other-other=other;other-one=one;one-other=other;one-one=other|one;other|other|nl-Latn-BE
+ sv-SE sv |‒|~|other-other=other;other-one=other;one-other=other;one-one=other|one;other|one;other|sv-Latn-SE
+ da-DK da |-|~|other-other=other;other-one=one;one-other=other;one-one=one|one;other|other|da-Latn-DK
+ nb-NO nb |–|ca.|other-other=other;other-one=other;one-other=other;one-one=other|one;other|other|nb-Latn-NO
+ no |–|ca.|other-other=other;other-one=other;one-other=other;one-one=other|one;other|other|no-Latn-NO
+ fi-FI fi |–|~|other-other=other;other-one=other;one-other=other;one-one=other|one;other|other|fi-Latn-FI
+ pl-PL pl |–|~|many-many=many;many-other=other;many-few=few;many-one=one;other-many=many;other-other=other;other-few=few;other-one=one;few-many=many;few-other=other;few-few=few;few-one=other;one-many=many;one-other=other;one-few=few;one-one=other|one;few;many;other|other|pl-Latn-PL
+ cs-CZ cs |–|~|other-other=other;other-many=many;other-few=few;other-one=one;many-other=other;many-many=many;many-few=few;many-one=one;few-other=other;few-many=many;few-few=few;few-one=other;one-other=other;one-many=many;one-few=few;one-one=other|one;few;many;other|other|cs-Latn-CZ
+ ru-RU ru |–|≈|many-many=many;many-other=other;many-few=few;many-one=one;other-many=many;other-other=other;other-few=few;other-one=one;few-many=many;few-other=other;few-few=few;few-one=one;one-many=many;one-other=other;one-few=few;one-one=one|one;few;many;other|other|ru-Cyrl-RU
+ uk-UA uk |–|~|many-many=many;many-other=other;many-few=few;many-one=one;other-many=many;other-other=other;other-few=few;other-one=one;few-many=many;few-other=other;few-few=few;few-one=one;one-many=many;one-other=other;one-few=few;one-one=one|one;few;many;other|few;other|uk-Cyrl-UA
+ tr-TR tr |–|~|other-other=other;other-one=one;one-other=other;one-one=other|one;other|other|tr-Latn-TR
+ ja-JP ja |～|約|other-other=other|other|other|ja-Jpan-JP
+ ko-KR ko |~|~|other-other=other|other|other|ko-Kore-KR
+ zh-CN zh |-|~|other-other=other|other|other|zh-Hans-CN
+ zh-TW |-|~|other-other=other|other|other|zh-Hant-TW
+ hi-IN hi |–|~|other-other=other;other-one=other;one-other=other;one-one=one|one;other|one;two;few;many;other|hi-Deva-IN
+ id-ID id |–|~|other-other=other|other|other|id-Latn-ID

@@ -1,0 +1,11 @@
+tools/cut-off.ts
+tools/finish.ts
+tools/first-pages.ts
+tools/fix-address.ts
+tools/image.ts
+tools/made-specimens.ts
+tools/readable.ts
+tools/rehearsals.ts
+tools/variables.ts
+tools/watch.ts
+tools/specimens

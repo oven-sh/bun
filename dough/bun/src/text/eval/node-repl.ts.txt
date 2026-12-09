@@ -1,0 +1,64 @@
+// @bun
+var __commonJS = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
+var __require = import.meta.require;
+
+// src/js/eval/node-repl.ts
+var require_node_repl = __commonJS(function() {
+  var evalScript = process._eval;
+  var ext = process.env.NODE_REPL_EXTERNAL_MODULE;
+  if (ext) {
+    __require(__require("path").resolve(ext));
+  } else {
+    const REPL = __require("repl");
+    const createInternalRepl = REPL[Symbol.for("bun.repl.createInternalRepl")];
+    console.log(`Welcome to Bun v${globalThis.Bun.version} (Node.js-compatible REPL, node:repl ${process.version}).
+` + 'Type ".help" for more information.');
+    createInternalRepl(process.env, (err, replServer) => {
+      if (err)
+        throw err;
+      replServer.on("exit", () => {
+        if (replServer.historyManager?.isFlushing) {
+          replServer.once("flushHistory", () => process.exit());
+          return;
+        }
+        process.exit();
+      });
+    });
+    if (evalScript !== undefined) {
+      evalWithNodeBindings(evalScript);
+    }
+  }
+  function evalWithNodeBindings(code) {
+    const Module = __require("module");
+    let cwd;
+    try {
+      cwd = process.cwd();
+    } catch {
+      cwd = __require("path").dirname(process.execPath);
+    }
+    const name = "[eval]";
+    const mod = new Module(name);
+    mod.filename = __require("path").join(cwd, name);
+    mod.paths = Module._nodeModulePaths(cwd);
+    const global_ = globalThis;
+    const origModule = global_.module;
+    global_.module = mod;
+    global_.exports = mod.exports;
+    global_.__dirname = ".";
+    global_.__filename = name;
+    global_.require = Module.createRequire(mod.filename);
+    try {
+      __require("vm").runInThisContext(code, { filename: name, displayErrors: true });
+    } catch (e) {
+      try {
+        process.setUncaughtExceptionCaptureCallback(null);
+      } catch {}
+      console.error(e);
+      process.exit(1);
+    } finally {
+      if (origModule !== undefined)
+        global_.module = origModule;
+    }
+  }
+});
+export default require_node_repl();

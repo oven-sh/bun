@@ -1,0 +1,253 @@
+#ifndef SRC_NODE_API_H_
+#define SRC_NODE_API_H_
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#define NAPI_VERSION_EXPERIMENTAL 2147483647
+#ifndef NAPI_VERSION
+#ifdef NAPI_EXPERIMENTAL
+#define NAPI_VERSION NAPI_VERSION_EXPERIMENTAL
+#else
+#define NAPI_VERSION 10
+#endif
+#endif
+#define NAPI_CDECL
+#define NAPI_EXTERN __attribute__((visibility("default")))
+#define NAPI_MODULE_EXPORT NAPI_EXTERN
+#define NAPI_NO_RETURN __attribute__((noreturn))
+#define NAPI_AUTO_LENGTH SIZE_MAX
+#define NAPI_MODULE_VERSION 1
+#define EXTERN_C_START
+#define EXTERN_C_END
+typedef uint16_t char16_t;
+struct uv_loop_s;
+typedef struct napi_env__* napi_env;
+typedef struct napi_value__* napi_value;
+typedef struct napi_ref__* napi_ref;
+typedef struct napi_handle_scope__* napi_handle_scope;
+typedef struct napi_escapable_handle_scope__* napi_escapable_handle_scope;
+typedef struct napi_callback_info__* napi_callback_info;
+typedef struct napi_deferred__* napi_deferred;
+typedef struct napi_callback_scope__* napi_callback_scope;
+typedef struct napi_async_context__* napi_async_context;
+typedef struct napi_async_work__* napi_async_work;
+typedef struct napi_threadsafe_function__* napi_threadsafe_function;
+typedef struct napi_async_cleanup_hook_handle__* napi_async_cleanup_hook_handle;
+typedef enum { napi_ok,napi_invalid_arg,napi_object_expected,napi_string_expected,napi_name_expected,napi_function_expected,napi_number_expected,napi_boolean_expected,napi_array_expected,napi_generic_failure,napi_pending_exception,napi_cancelled,napi_escape_called_twice,napi_handle_scope_mismatch,napi_callback_scope_mismatch,napi_queue_full,napi_closing,napi_bigint_expected,napi_date_expected,napi_arraybuffer_expected,napi_detachable_arraybuffer_expected,napi_would_deadlock,napi_no_external_buffers_allowed,napi_cannot_run_js } napi_status;
+typedef enum { napi_undefined,napi_null,napi_boolean,napi_number,napi_string,napi_symbol,napi_object,napi_function,napi_external,napi_bigint } napi_valuetype;
+typedef enum { napi_int8_array,napi_uint8_array,napi_uint8_clamped_array,napi_int16_array,napi_uint16_array,napi_int32_array,napi_uint32_array,napi_float32_array,napi_float64_array,napi_bigint64_array,napi_biguint64_array,napi_float16_array } napi_typedarray_type;
+typedef enum { napi_default=0,napi_writable=1,napi_enumerable=2,napi_configurable=4,napi_static=1024,napi_default_method=5,napi_default_jsproperty=7 } napi_property_attributes;
+typedef enum { napi_key_include_prototypes,napi_key_own_only } napi_key_collection_mode;
+typedef enum { napi_key_all_properties=0,napi_key_writable=1,napi_key_enumerable=2,napi_key_configurable=4,napi_key_skip_strings=8,napi_key_skip_symbols=16 } napi_key_filter;
+typedef enum { napi_key_keep_numbers,napi_key_numbers_to_strings } napi_key_conversion;
+typedef enum { napi_tsfn_release,napi_tsfn_abort } napi_threadsafe_function_release_mode;
+typedef enum { napi_tsfn_nonblocking,napi_tsfn_blocking } napi_threadsafe_function_call_mode;
+#if defined NAPI_EXPERIMENTAL && !defined NODE_API_EXPERIMENTAL_NOGC_ENV_OPT_OUT && !defined NODE_API_EXPERIMENTAL_BASIC_ENV_OPT_OUT
+typedef const struct napi_env__* node_api_nogc_env;
+#else
+typedef struct napi_env__* node_api_nogc_env;
+#endif
+typedef node_api_nogc_env node_api_basic_env;
+typedef napi_value (*napi_callback)(napi_env env, napi_callback_info info);
+typedef void (*napi_finalize)(napi_env env, void* data, void* hint);
+typedef void (*node_api_nogc_finalize)(node_api_nogc_env env, void* data, void* hint);
+typedef node_api_nogc_finalize node_api_basic_finalize;
+typedef void (*node_api_noenv_finalize)(void* data, void* hint);
+typedef void (*napi_cleanup_hook)(void* data);
+typedef void (*napi_async_cleanup_hook)(napi_async_cleanup_hook_handle handle, void* data);
+typedef void (*napi_async_execute_callback)(napi_env env, void* data);
+typedef void (*napi_async_complete_callback)(napi_env env, napi_status status, void* data);
+typedef void (*napi_threadsafe_function_call_js)(napi_env env, napi_value callback, void* context, void* data);
+typedef napi_value (*napi_addon_register_func)(napi_env env, napi_value exports);
+typedef int32_t (*node_api_addon_get_api_version_func)(void);
+typedef struct {
+  const char* utf8name;
+  napi_value name;
+  napi_callback method, getter, setter;
+  napi_value value;
+  napi_property_attributes attributes;
+  void* data;
+} napi_property_descriptor;
+typedef struct {
+  const char* error_message;
+  void* engine_reserved;
+  uint32_t engine_error_code;
+  napi_status error_code;
+} napi_extended_error_info;
+typedef struct { uint64_t lower, upper; } napi_type_tag;
+typedef struct { uint32_t major, minor, patch; const char* release; } napi_node_version;
+typedef struct napi_module {
+  int nm_version;
+  unsigned int nm_flags;
+  const char* nm_filename;
+  napi_addon_register_func nm_register_func;
+  const char* nm_modname;
+  void *nm_priv, *reserved[4];
+} napi_module;
+#define NAPI_MODULE_INIT() \
+  NAPI_MODULE_EXPORT int32_t node_api_module_get_api_version_v1(void) { return NAPI_VERSION; } \
+  NAPI_MODULE_EXPORT napi_value napi_register_module_v1(napi_env env, napi_value exports)
+#define NAPI_MODULE(name, init) NAPI_MODULE_INIT() { return init(env, exports); }
+#define NAPI_MODULE_X(name, init, priv, flags) NAPI_MODULE(name, init)
+void napi_module_register(napi_module* module);
+NAPI_NO_RETURN void napi_fatal_error(const char* place, size_t length, const char* message, size_t messageLength);
+napi_status napi_remove_async_cleanup_hook(napi_async_cleanup_hook_handle);
+napi_status napi_is_exception_pending(napi_env, bool*);
+napi_status napi_get_boolean(napi_env, bool, napi_value*);
+napi_status node_api_create_external_string_latin1(napi_env, char*, size_t, node_api_basic_finalize, void*, napi_value*, bool*);
+napi_status node_api_create_external_string_utf16(napi_env, char16_t*, size_t, node_api_basic_finalize, void*, napi_value*, bool*);
+napi_status napi_throw_error(napi_env, const char*, const char*);
+napi_status napi_throw_range_error(napi_env, const char*, const char*);
+napi_status napi_throw_type_error(napi_env, const char*, const char*);
+napi_status node_api_throw_syntax_error(napi_env, const char*, const char*);
+napi_status napi_create_function(napi_env, const char*, size_t, napi_callback, void*, napi_value*);
+napi_status napi_define_class(napi_env, const char*, size_t, napi_callback, void*, size_t, const napi_property_descriptor*, napi_value*);
+napi_status napi_create_string_latin1(napi_env, const char*, size_t, napi_value*);
+napi_status napi_create_string_utf8(napi_env, const char*, size_t, napi_value*);
+napi_status node_api_create_property_key_latin1(napi_env, const char*, size_t, napi_value*);
+napi_status node_api_create_property_key_utf8(napi_env, const char*, size_t, napi_value*);
+napi_status node_api_symbol_for(napi_env, const char*, size_t, napi_value*);
+napi_status napi_create_string_utf16(napi_env, const char16_t*, size_t, napi_value*);
+napi_status node_api_create_property_key_utf16(napi_env, const char16_t*, size_t, napi_value*);
+napi_status napi_create_date(napi_env, double, napi_value*);
+napi_status napi_create_double(napi_env, double, napi_value*);
+napi_status napi_create_bigint_words(napi_env, int, size_t, const uint64_t*, napi_value*);
+napi_status napi_create_int32(napi_env, int32_t, napi_value*);
+napi_status napi_create_bigint_int64(napi_env, int64_t, napi_value*);
+napi_status napi_create_int64(napi_env, int64_t, napi_value*);
+napi_status napi_async_destroy(napi_env, napi_async_context);
+napi_status napi_make_callback(napi_env, napi_async_context, napi_value, napi_value, size_t, const napi_value*, napi_value*);
+napi_status napi_delete_async_work(napi_env, napi_async_work);
+napi_status napi_get_new_target(napi_env, napi_callback_info, napi_value*);
+napi_status napi_get_cb_info(napi_env, napi_callback_info, size_t*, napi_value*, napi_value*, void**);
+napi_status napi_close_callback_scope(napi_env, napi_callback_scope);
+napi_status napi_create_promise(napi_env, napi_deferred*, napi_value*);
+napi_status napi_reject_deferred(napi_env, napi_deferred, napi_value);
+napi_status napi_resolve_deferred(napi_env, napi_deferred, napi_value);
+napi_status napi_close_escapable_handle_scope(napi_env, napi_escapable_handle_scope);
+napi_status napi_open_escapable_handle_scope(napi_env, napi_escapable_handle_scope*);
+napi_status napi_escape_handle(napi_env, napi_escapable_handle_scope, napi_value, napi_value*);
+napi_status napi_close_handle_scope(napi_env, napi_handle_scope);
+napi_status napi_open_handle_scope(napi_env, napi_handle_scope*);
+napi_status napi_get_reference_value(napi_env, napi_ref, napi_value*);
+napi_status napi_reference_ref(napi_env, napi_ref, uint32_t*);
+napi_status napi_reference_unref(napi_env, napi_ref, uint32_t*);
+napi_status napi_create_typedarray(napi_env, napi_typedarray_type, size_t, napi_value, size_t, napi_value*);
+napi_status napi_detach_arraybuffer(napi_env, napi_value);
+napi_status napi_fatal_exception(napi_env, napi_value);
+napi_status napi_object_freeze(napi_env, napi_value);
+napi_status napi_object_seal(napi_env, napi_value);
+napi_status napi_throw(napi_env, napi_value);
+napi_status napi_create_array(napi_env, napi_value*);
+napi_status napi_create_object(napi_env, napi_value*);
+napi_status napi_get_and_clear_last_exception(napi_env, napi_value*);
+napi_status napi_get_global(napi_env, napi_value*);
+napi_status napi_get_null(napi_env, napi_value*);
+napi_status napi_get_undefined(napi_env, napi_value*);
+napi_status napi_get_value_bool(napi_env, napi_value, bool*);
+napi_status napi_is_array(napi_env, napi_value, bool*);
+napi_status napi_is_arraybuffer(napi_env, napi_value, bool*);
+napi_status napi_is_buffer(napi_env, napi_value, bool*);
+napi_status napi_is_dataview(napi_env, napi_value, bool*);
+napi_status napi_is_date(napi_env, napi_value, bool*);
+napi_status napi_is_detached_arraybuffer(napi_env, napi_value, bool*);
+napi_status napi_is_error(napi_env, napi_value, bool*);
+napi_status napi_is_promise(napi_env, napi_value, bool*);
+napi_status napi_is_typedarray(napi_env, napi_value, bool*);
+napi_status node_api_is_sharedarraybuffer(napi_env, napi_value, bool*);
+napi_status napi_get_value_string_latin1(napi_env, napi_value, char*, size_t, size_t*);
+napi_status napi_get_value_string_utf8(napi_env, napi_value, char*, size_t, size_t*);
+napi_status napi_get_value_string_utf16(napi_env, napi_value, char16_t*, size_t, size_t*);
+napi_status napi_has_named_property(napi_env, napi_value, const char*, bool*);
+napi_status napi_set_named_property(napi_env, napi_value, const char*, napi_value);
+napi_status napi_get_named_property(napi_env, napi_value, const char*, napi_value*);
+napi_status napi_type_tag_object(napi_env, napi_value, const napi_type_tag*);
+napi_status napi_check_object_type_tag(napi_env, napi_value, const napi_type_tag*, bool*);
+napi_status node_api_create_object_with_properties(napi_env, napi_value, const napi_value*, const napi_value*, size_t, napi_value*);
+napi_status napi_get_date_value(napi_env, napi_value, double*);
+napi_status napi_get_value_double(napi_env, napi_value, double*);
+napi_status napi_get_value_bigint_words(napi_env, napi_value, int*, size_t*, uint64_t*);
+napi_status napi_get_value_int32(napi_env, napi_value, int32_t*);
+napi_status napi_get_value_int64(napi_env, napi_value, int64_t*);
+napi_status napi_get_value_bigint_int64(napi_env, napi_value, int64_t*, bool*);
+napi_status napi_open_callback_scope(napi_env, napi_value, napi_async_context, napi_callback_scope*);
+napi_status napi_get_all_property_names(napi_env, napi_value, napi_key_collection_mode, napi_key_filter, napi_key_conversion, napi_value*);
+napi_status napi_get_typedarray_info(napi_env, napi_value, napi_typedarray_type*, size_t*, void**, napi_value*, size_t*);
+napi_status node_api_set_prototype(napi_env, napi_value, napi_value);
+napi_status napi_coerce_to_bool(napi_env, napi_value, napi_value*);
+napi_status napi_coerce_to_number(napi_env, napi_value, napi_value*);
+napi_status napi_coerce_to_object(napi_env, napi_value, napi_value*);
+napi_status napi_coerce_to_string(napi_env, napi_value, napi_value*);
+napi_status napi_create_symbol(napi_env, napi_value, napi_value*);
+napi_status napi_get_property_names(napi_env, napi_value, napi_value*);
+napi_status napi_get_prototype(napi_env, napi_value, napi_value*);
+napi_status napi_run_script(napi_env, napi_value, napi_value*);
+napi_status napi_delete_property(napi_env, napi_value, napi_value, bool*);
+napi_status napi_has_own_property(napi_env, napi_value, napi_value, bool*);
+napi_status napi_has_property(napi_env, napi_value, napi_value, bool*);
+napi_status napi_instanceof(napi_env, napi_value, napi_value, bool*);
+napi_status napi_strict_equals(napi_env, napi_value, napi_value, bool*);
+napi_status napi_async_init(napi_env, napi_value, napi_value, napi_async_context*);
+napi_status napi_create_async_work(napi_env, napi_value, napi_value, napi_async_execute_callback, napi_async_complete_callback, void*, napi_async_work*);
+napi_status napi_set_property(napi_env, napi_value, napi_value, napi_value);
+napi_status napi_create_error(napi_env, napi_value, napi_value, napi_value*);
+napi_status napi_create_range_error(napi_env, napi_value, napi_value, napi_value*);
+napi_status napi_create_type_error(napi_env, napi_value, napi_value, napi_value*);
+napi_status napi_get_property(napi_env, napi_value, napi_value, napi_value*);
+napi_status node_api_create_syntax_error(napi_env, napi_value, napi_value, napi_value*);
+napi_status napi_create_threadsafe_function(napi_env, napi_value, napi_value, napi_value, size_t, size_t, void*, napi_finalize, void*, napi_threadsafe_function_call_js, napi_threadsafe_function*);
+napi_status napi_call_function(napi_env, napi_value, napi_value, size_t, const napi_value*, napi_value*);
+napi_status napi_typeof(napi_env, napi_value, napi_valuetype*);
+napi_status napi_get_dataview_info(napi_env, napi_value, size_t*, void**, napi_value*, size_t*);
+napi_status napi_define_properties(napi_env, napi_value, size_t, const napi_property_descriptor*);
+napi_status napi_new_instance(napi_env, napi_value, size_t, const napi_value*, napi_value*);
+napi_status node_api_create_buffer_from_arraybuffer(napi_env, napi_value, size_t, size_t, napi_value*);
+napi_status napi_get_array_length(napi_env, napi_value, uint32_t*);
+napi_status napi_get_value_uint32(napi_env, napi_value, uint32_t*);
+napi_status napi_delete_element(napi_env, napi_value, uint32_t, bool*);
+napi_status napi_has_element(napi_env, napi_value, uint32_t, bool*);
+napi_status napi_create_reference(napi_env, napi_value, uint32_t, napi_ref*);
+napi_status napi_set_element(napi_env, napi_value, uint32_t, napi_value);
+napi_status napi_get_element(napi_env, napi_value, uint32_t, napi_value*);
+napi_status napi_get_value_bigint_uint64(napi_env, napi_value, uint64_t*, bool*);
+napi_status napi_get_value_external(napi_env, napi_value, void**);
+napi_status napi_remove_wrap(napi_env, napi_value, void**);
+napi_status napi_unwrap(napi_env, napi_value, void**);
+napi_status napi_get_arraybuffer_info(napi_env, napi_value, void**, size_t*);
+napi_status napi_get_buffer_info(napi_env, napi_value, void**, size_t*);
+napi_status napi_add_finalizer(napi_env, napi_value, void*, node_api_basic_finalize, void*, napi_ref*);
+napi_status napi_wrap(napi_env, napi_value, void*, node_api_basic_finalize, void*, napi_ref*);
+napi_status napi_create_buffer_copy(napi_env, size_t, const void*, void**, napi_value*);
+napi_status napi_create_array_with_length(napi_env, size_t, napi_value*);
+napi_status napi_create_dataview(napi_env, size_t, napi_value, size_t, napi_value*);
+napi_status napi_create_arraybuffer(napi_env, size_t, void**, napi_value*);
+napi_status napi_create_buffer(napi_env, size_t, void**, napi_value*);
+napi_status node_api_create_sharedarraybuffer(napi_env, size_t, void**, napi_value*);
+napi_status napi_create_external_buffer(napi_env, size_t, void*, node_api_basic_finalize, void*, napi_value*);
+napi_status napi_create_uint32(napi_env, uint32_t, napi_value*);
+napi_status napi_create_bigint_uint64(napi_env, uint64_t, napi_value*);
+napi_status napi_create_external(napi_env, void*, node_api_basic_finalize, void*, napi_value*);
+napi_status napi_create_external_arraybuffer(napi_env, void*, size_t, node_api_basic_finalize, void*, napi_value*);
+napi_status node_api_create_external_sharedarraybuffer(napi_env, void*, size_t, node_api_noenv_finalize, void*, napi_value*);
+napi_status napi_acquire_threadsafe_function(napi_threadsafe_function);
+napi_status napi_release_threadsafe_function(napi_threadsafe_function, napi_threadsafe_function_release_mode);
+napi_status napi_get_threadsafe_function_context(napi_threadsafe_function, void**);
+napi_status napi_call_threadsafe_function(napi_threadsafe_function, void*, napi_threadsafe_function_call_mode);
+napi_status node_api_get_module_file_name(node_api_basic_env, const char**);
+napi_status napi_get_last_error_info(node_api_basic_env, const napi_extended_error_info**);
+napi_status napi_get_node_version(node_api_basic_env, const napi_node_version**);
+napi_status napi_adjust_external_memory(node_api_basic_env, int64_t, int64_t*);
+napi_status napi_add_async_cleanup_hook(node_api_basic_env, napi_async_cleanup_hook, void*, napi_async_cleanup_hook_handle*);
+napi_status napi_cancel_async_work(node_api_basic_env, napi_async_work);
+napi_status napi_queue_async_work(node_api_basic_env, napi_async_work);
+napi_status napi_add_env_cleanup_hook(node_api_basic_env, napi_cleanup_hook, void*);
+napi_status napi_remove_env_cleanup_hook(node_api_basic_env, napi_cleanup_hook, void*);
+napi_status node_api_post_finalizer(node_api_basic_env, napi_finalize, void*, void*);
+napi_status napi_delete_reference(node_api_basic_env, napi_ref);
+napi_status napi_ref_threadsafe_function(node_api_basic_env, napi_threadsafe_function);
+napi_status napi_unref_threadsafe_function(node_api_basic_env, napi_threadsafe_function);
+napi_status napi_get_uv_event_loop(node_api_basic_env, struct uv_loop_s**);
+napi_status napi_get_version(node_api_basic_env, uint32_t*);
+napi_status napi_get_instance_data(node_api_basic_env, void**);
+napi_status napi_set_instance_data(node_api_basic_env, void*, napi_finalize, void*);
+#endif

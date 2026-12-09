@@ -1,0 +1,65 @@
+{
+  "name": "example-seed-library",
+  "version": "2.3.1",
+  "description": "Keeps the ledger of a seed library: stock, loans and labels",
+  "private": true,
+  "license": "CC0-1.0",
+  "author": "The volunteers <hello@example.com> (https://example.com/)",
+  "homepage": "https://example.com/library#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://example.com/library/seed-library.git"
+  },
+  "bugs": {
+    "url": "https://example.com/library/issues",
+    "email": "bugs@example.com"
+  },
+  "keywords": ["seeds", "garden", "inventory", "ledger"],
+  "main": "./script.js",
+  "module": "./module.mjs",
+  "style": "./style.css",
+  "exports": {
+    ".": {
+      "import": "./module.mjs",
+      "require": "./script.js",
+      "default": "./script.js"
+    },
+    "./units": "./units.mjs",
+    "./style.css": "./style.css",
+    "./package.json": "./package.json"
+  },
+  "files": ["*.js", "*.mjs", "*.css", "image.svg"],
+  "sideEffects": ["./script.js", "*.css"],
+  "engines": {
+    "node": ">=16.14"
+  },
+  "scripts": {
+    "start": "node module.mjs",
+    "check": "tsc --project tsconfig.json",
+    "styles": "sass --no-source-map style.scss out/theme.css",
+    "minify": "terser script.js --compress --mangle --output out/script.min.js",
+    "format": "prettier --check \"*.{js,mjs,ts,tsx,css,md}\"",
+    "test": "node script.js && node modern.js"
+  },
+  "peerDependencies": {
+    "svelte": ">=3.46.0",
+    "vue": "^3.2.0 || ^2.7.0"
+  },
+  "peerDependenciesMeta": {
+    "svelte": { "optional": true },
+    "vue": { "optional": true }
+  },
+  "devDependencies": {
+    "prettier": "^3.2.0",
+    "sass": "~1.79.0",
+    "terser": "^5.31.0",
+    "typescript": ">=5.0.0"
+  },
+  "browserslist": ["> 0.5%", "last 2 versions", "not dead"],
+  "eslintConfig": {
+    "root": true,
+    "extends": "eslint:recommended",
+    "env": { "browser": true, "node": true, "es2021": true },
+    "parserOptions": { "ecmaVersion": "latest", "sourceType": "module", "ecmaFeatures": { "jsx": true } }
+  }
+}

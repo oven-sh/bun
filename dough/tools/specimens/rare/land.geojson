@@ -1,0 +1,9 @@
+{ "type": "FeatureCollection", "bbox": [8.0, 47.0, 9.0, 48.0], "features": [
+  { "type": "Feature", "id": 1, "properties": { "name": "well", "depth": 12.5 }, "geometry": { "type": "Point", "coordinates": [8.51, 47.38] } },
+  { "type": "Feature", "id": 2, "properties": { "name": "hives" }, "geometry": { "type": "MultiPoint", "coordinates": [[8.2, 47.1], [8.21, 47.12], [8.25, 47.11]] } },
+  { "type": "Feature", "id": 3, "properties": { "name": "lane", "paved": false }, "geometry": { "type": "LineString", "coordinates": [[8.1, 47.1], [8.2, 47.25], [8.35, 47.3], [8.5, 47.28], [8.62, 47.45], [8.8, 47.5], [8.9, 47.72]] } },
+  { "type": "Feature", "id": 4, "properties": { "name": "ditches" }, "geometry": { "type": "MultiLineString", "coordinates": [[[8.0, 47.9], [8.3, 47.8]], [[8.4, 47.75], [8.55, 47.6], [8.7, 47.66]]] } },
+  { "type": "Feature", "id": 5, "properties": { "name": "orchard", "trees": 40 }, "geometry": { "type": "Polygon", "coordinates": [[[8.3, 47.4], [8.6, 47.35], [8.75, 47.55], [8.6, 47.8], [8.35, 47.7], [8.3, 47.4]], [[8.45, 47.5], [8.5, 47.6], [8.55, 47.5], [8.45, 47.5]]] } },
+  { "type": "Feature", "id": 6, "properties": null, "geometry": { "type": "MultiPolygon", "coordinates": [[[[8.0, 47.0], [8.2, 47.0], [8.2, 47.2], [8.0, 47.2], [8.0, 47.0]]], [[[8.7, 47.0], [9.0, 47.1], [8.85, 47.3], [8.7, 47.0]]]] } },
+  { "type": "Feature", "id": 7, "properties": { "name": "yard" }, "geometry": { "type": "GeometryCollection", "geometries": [{ "type": "Point", "coordinates": [8.9, 47.9, 410] }, { "type": "LineString", "coordinates": [[8.85, 47.85], [8.95, 47.95]] }] } }
+] }

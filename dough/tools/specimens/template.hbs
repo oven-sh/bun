@@ -1,0 +1,62 @@
+{{! Reminder that members get before a loan is due. Renders without any data, too. }}
+<section class="letter {{theme}}" lang="{{locale.code}}">
+  {{!-- A long comment may hold {{mustaches}} and
+        run over several lines. --}}
+  <header>
+    <h1>{{title}}</h1>
+    {{#if member.nickname}}
+      <p>Dear {{member.nickname}},</p>
+    {{else if member.number}}
+      <p>Dear member no. {{member.number}},</p>
+    {{else}}
+      <p>Dear member,</p>
+    {{/if}}
+  </header>
+
+  {{#unless loans.length}}
+    <p>You have returned everything. Thank you &amp; happy sowing!</p>
+  {{/unless}}
+
+  <table>
+    <tbody>
+      {{#each loans as |loan index|}}
+        <tr class="row row-{{index}}" data-id="{{loan.id}}">
+          <td>{{loan.seed.name}}{{#if @first}} (oldest){{/if}}</td>
+          <td>{{formatNumber loan.grams digits=1 unit="g"}}</td>
+          <td title="{{formatDate loan.due 'long'}}">{{formatDate loan.due "short"}}</td>
+          <td>{{lookup @root.statusLabels loan.status}}</td>
+          <td>
+            {{~#each loan.tags~}}
+              <span>{{this}}</span>{{#unless @last}}, {{/unless}}
+            {{~/each~}}
+          </td>
+        </tr>
+      {{else}}
+        <tr><td colspan="5">No loans.</td></tr>
+      {{/each}}
+    </tbody>
+  </table>
+
+  {{#with address}}
+    <address>{{street}}<br />{{this.postcode}} {{town}}</address>
+  {{else}}
+    <p>We have no address of yours.</p>
+  {{/with}}
+
+  <dl>
+    {{#each hours}}
+      <dt>{{@key}}</dt>
+      <dd>{{#link (concat @root.baseUrl "/hours#" @key) external=true rank=-1.5 rel=null}}{{this}}{{/link}}</dd>
+    {{/each}}
+  </dl>
+
+  {{#if fee includeZero=true}}<p>Fee: {{fee}}</p>{{/if}}
+  {{#with (lookup events 0) as |next|}}<p>Next: {{next.title}}, {{next.[starts at]}}</p>{{/with}}
+  <p>{{shelves.[0].label}}</p>
+
+  <footer>
+    {{{signature}}}
+    <a href="https://example.com/stop?member={{member.number}}">Stop these letters</a>
+    <code>\{{not a placeholder}}</code>
+  </footer>
+</section>

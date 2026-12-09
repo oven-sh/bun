@@ -1,0 +1,22 @@
+{% comment %}The price list{% endcomment %}
+{%- assign names = "leek,kale,bean,pea" | split: "," -%}
+{% capture heading %}{{ shop.name | default: "Seeds" | upcase }} ({{ names | size }}){% endcapture %}
+<h1>{{ heading | escape }}</h1>
+<ul>
+{% for name in names limit: 3 offset: 1 %}
+  <li class="{% cycle 'odd', 'even' %}">{{ forloop.index }}. {{ name | capitalize | append: " seed" | prepend: "> " }}
+  {% if name == "kale" or name contains "ea" %}green{% elsif name != blank and forloop.last %}last{% else %}plain{% endif %}</li>
+{% else %}
+  <li>nothing</li>
+{% endfor %}
+</ul>
+{% for i in (1..6) reversed %}{% if i == 5 %}{% continue %}{% endif %}{% if i < 2 %}{% break %}{% endif %}{{ i | times: 2.5 | round: 1 | plus: 1 | minus: 0.5 | divided_by: 2 }} {% endfor %}
+{% case names.first %}{% when "leek", "onion" %}allium{% when "pea" %}legume{% else %}other{% endcase %}
+{% unless names == empty %}{{ names | sort | reverse | uniq | join: " / " | truncate: 14 | replace: "/", "|" }}{% endunless %}
+<table>{% tablerow name in names cols: 2 %}{{ name | slice: 0, 2 }}{% endtablerow %}</table>
+{% increment count %}{% increment count %}{% decrement left %} {{ "2001-02-03" | date: "%d %b %Y" }} {{ " a b " | strip | url_encode }}
+{% raw %}{{ as it is }}{% endraw %}
+{% liquid
+  assign total = names | map: "size" | compact | last
+  echo total
+%}

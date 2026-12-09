@@ -1,0 +1,269 @@
+// Theme of the seed library. Compiles on its own: only built-in modules are used.
+@use "sass:color";
+@use "sass:list";
+@use "sass:map";
+@use "sass:math";
+@use "sass:meta";
+@use "sass:string" as str;
+
+/* Settings
+   ========================================================================== */
+
+$leaf: #2f7d4f !default;
+$soil: #6b4a2f;
+$paper: #fffdf7;
+$base-size: 16px;
+$ratio: 1.25;
+$space: 0.75rem;
+$columns: 6;
+$rounded: true;
+$prefix: "sl";
+$stack: "Example Sans", Helvetica, Arial, sans-serif;
+$sides: top right bottom left;
+
+$breakpoints: (
+  "small": 480px,
+  "medium": 768px,
+  "large": 1100px,
+);
+
+$tones: (
+  neutral: (text: #333, fill: #e8e8e8),
+  warning: (text: #5c3d00, fill: #ffe08a),
+  danger: (text: white, fill: #c0392b),
+);
+
+// Functions
+// -----------------------------------------------------------------------------
+
+/// Converts pixels to rem.
+/// @param {Number} $px - a length in pixels
+@function to-rem($px, $base: $base-size) {
+  @return math.div($px, $base) * 1rem;
+}
+
+@function step($n) {
+  @return math.div(math.round(math.pow($ratio, $n) * 100), 100) * 1rem;
+}
+
+@function readable-on($background) {
+  @if lightness($background) > 60% {
+    @return #222;
+  } @else if alpha($background) < 0.5 {
+    @return $soil;
+  }
+  @return #fff;
+}
+
+@function replace($text, $search, $by: "") {
+  $at: str.index($text, $search);
+  @if not $at {
+    @return $text;
+  }
+  $rest: str.slice($text, $at + str.length($search));
+  @return str.slice($text, 1, $at - 1) + $by + replace($rest, $search, $by);
+}
+
+@function sum($numbers...) {
+  $total: 0;
+  @each $number in $numbers {
+    $total: $total + $number;
+  }
+  @return $total;
+}
+
+// Mixins and placeholders
+// -----------------------------------------------------------------------------
+
+@mixin from($name) {
+  @if not map.has-key($breakpoints, $name) {
+    @error "Unknown breakpoint `#{$name}`, expected one of #{map.keys($breakpoints)}.";
+  }
+  @media (min-width: map-get($breakpoints, $name)) {
+    @content;
+  }
+}
+
+@mixin box($padding: $space, $border: 1px solid lighten($soil, 45%), $radius: null) {
+  padding: $padding;
+  border: $border;
+  border-radius: $radius; // left out when null
+}
+
+@mixin prefixed($property, $values...) {
+  @each $vendor in webkit, moz {
+    -#{$vendor}-#{$property}: $values;
+  }
+  #{$property}: $values;
+}
+
+@mixin each-tone {
+  @each $name, $tone in $tones {
+    &--#{$name} {
+      @content (map.get($tone, text), map.get($tone, fill));
+    }
+  }
+}
+
+@mixin truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+%control {
+  font: inherit;
+  line-height: 1.2;
+  @include prefixed(appearance, none);
+
+  &:focus {
+    outline: 2px solid rgba($leaf, 0.5);
+  }
+}
+
+/* Rules
+   ========================================================================== */
+
+:root {
+  --#{$prefix}-leaf: #{$leaf};
+  --#{$prefix}-gutter: #{$space * 2};
+  @each $name, $width in $breakpoints {
+    --#{$prefix}-#{$name}: #{to-rem($width)};
+  }
+}
+
+body {
+  margin: 0;
+  color: darken($soil, 20%);
+  background: $paper;
+  font: {
+    family: $stack;
+    size: 100%;
+  }
+}
+
+@for $level from 1 through 4 {
+  h#{$level},
+  .h#{$level} {
+    margin: 0 0 math.div($space, $level);
+    font-size: step(5 - $level);
+  }
+}
+
+.nav {
+  display: flex;
+  gap: $space;
+
+  > li {
+    list-style: none;
+
+    + li { margin-left: -$space * 0.5; }
+  }
+
+  a {
+    color: $leaf;
+
+    &:hover,
+    &.is-active {
+      color: color.adjust($leaf, $lightness: -12%, $saturation: 5%);
+    }
+
+    .theme-dark & {
+      color: color.scale($leaf, $lightness: 40%);
+    }
+  }
+
+  @include from("medium") {
+    justify-content: space-between;
+  }
+}
+
+.card {
+  $cover: 160px;
+  @include box($radius: if($rounded, 6px, 0));
+  width: calc(100% - #{$space * 2});
+  background: mix($paper, $leaf, 92%);
+
+  &__cover {
+    height: $cover;
+    background: linear-gradient(to right, $leaf, transparentize($leaf, 0.7));
+  }
+
+  &__title {
+    @include truncate;
+    max-height: $cover * 0.25 + 2px;
+  }
+
+  & + & { margin-top: $space; }
+
+  @media screen and (orientation: landscape) {
+    float: left;
+
+    @include from(large) {
+      width: math.percentage(math.div(1, 3));
+    }
+  }
+
+  @at-root .card-list {
+    padding: sum(1px, 2px, 3px) list.nth(4px 8px 12px, -1);
+  }
+}
+
+.badge {
+  @include each-tone using ($text, $fill) {
+    color: $text;
+    background: $fill;
+    border-color: color.mix(black, $fill, 15%);
+  }
+}
+
+.button {
+  @extend %control;
+  @include box(0.5em 1em, $border: none);
+  @include prefixed(transition, color 0.2s, background 0.2s ease-in);
+  color: readable-on($leaf);
+  background: $leaf;
+
+  &--quiet {
+    @extend .button;
+    color: readable-on($paper);
+    background: color.change($leaf, $alpha: 0.1);
+  }
+}
+
+input[type="text"],
+select {
+  @extend %control;
+  width: min(100%, to-rem(320px));
+}
+
+@each $side in $sides {
+  $short: str.slice("#{$side}", 1, 1);
+  .m#{$short}-1 { margin-#{$side}: $space !important; }
+}
+
+$i: $columns;
+@while $i > 0 {
+  .col-#{$i} { width: math.div(100%, $columns) * $i; }
+  $i: $i - 2;
+}
+
+$sizes: map.merge((s: 12px), (m: 16px, l: 24px));
+@for $n from 1 to list.length($sizes) {
+  $name: nth(map-keys($sizes), $n);
+  .icon-#{$name}::before {
+    content: quote(to-upper-case("#{$name}")) "\2022";
+    width: map.get($sizes, $name) % 5 + math.max(1px, 2px);
+    font-family: unquote("monospace"), meta.type-of($n);
+  }
+}
+
+@keyframes #{$prefix}-grow {
+  from { transform: scale(math.div(1, 2)); }
+  to { transform: none; }
+}
+
+.#{replace("print only", " ", "-")} {
+  @supports (display: contents) { display: contents; }
+  @media not print { display: none; }
+}

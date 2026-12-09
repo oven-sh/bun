@@ -1,0 +1,140 @@
+// Theme of the seed library. Needs no other file.
+@import (css) url("https://example.com/assets/fonts.css");
+
+@leaf: #2f7d4f;
+@soil: #6b4a2f;
+@paper: #fffdf7;
+@space: 12px;
+@columns: 4;
+@prefix: sl;
+@assets: "https://example.com/assets";
+@tablet: ~"(min-width: 768px)";
+@accent-name: "leaf";
+@sizes: 12px, 16px, 24px;
+
+/* Mixins */
+.rounded(@radius: 4px) {
+  -webkit-border-radius: @radius;
+  border-radius: @radius;
+}
+
+.shadow(@x: 0; @y: 1px; @blur: 2px; @color: fade(#000, 20%)) {
+  box-shadow: @arguments;
+}
+
+.transition(@first; @rest...) {
+  transition+: @first @rest;
+}
+
+.readable(@background) when (lightness(@background) >= 60%) {
+  color: darken(@soil, 15%);
+}
+.readable(@background) when (default()) {
+  color: #fff;
+}
+
+.truncate() {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#theme() {
+  ink: #333;
+  .button(@fill) {
+    background: @fill;
+    border: 1px solid darken(@fill, 10%);
+    .readable(@fill);
+  }
+}
+
+@dimmed: {
+  opacity: 0.5;
+  pointer-events: none;
+};
+
+/* Rules */
+body {
+  margin: 0;
+  font-family: "Example Sans", Helvetica, sans-serif;
+  color: @@accent-name;
+  background: @paper url("@{assets}/leaf.svg") no-repeat;
+}
+
+.@{prefix}-nav {
+  display: flex;
+  padding: (@space / 2) @space (@space * 2);
+
+  > li + li {
+    margin-left: -@space;
+  }
+
+  a {
+    color: @leaf;
+    &:hover,
+    &.active {
+      color: lighten(@leaf, 12%);
+    }
+    .dark & {
+      color: spin(saturate(@leaf, 10%), 20);
+    }
+  }
+
+  @media @tablet {
+    justify-content: space-between;
+  }
+}
+
+.card {
+  @side: left;
+  .rounded(6px);
+  .shadow(@blur: 8px);
+  .transition(color; 0.2s; ease-in);
+  .transition(background; 0.4s);
+  width: ~"calc(100% - @{space})";
+  border-@{side}: 3px solid mix(@leaf, @paper, 40%);
+
+  &-title {
+    .truncate();
+    font-size: extract(@sizes, 3);
+    line-height: unit(round((24 / 16), 2));
+  }
+
+  &.disabled {
+    @dimmed();
+  }
+}
+
+.button {
+  #theme.button(@leaf);
+  .rounded() !important;
+
+  &-quiet {
+    &:extend(.button);
+    #theme.button(tint(@leaf, 85%));
+  }
+}
+
+.note:extend(.card all) {
+  color: #theme[ink];
+  background: fadeout(@soil, 90%);
+  padding: if((@columns > 2), @space, 0);
+}
+
+.columns(@i) when (@i > 0) {
+  .columns((@i - 1));
+  .col-@{i} {
+    width: percentage((@i / @columns));
+  }
+}
+.columns(@columns);
+
+each(@sizes, {
+  .icon-@{index} {
+    width: @value;
+  }
+});
+
+.wide when (@columns > 3) and (iscolor(@leaf)) {
+  max-width: ceil((@space * 80.5));
+}

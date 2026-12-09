@@ -1,0 +1,34 @@
+Received: from mail.example.org (mail.example.org [192.0.2.1]) by mx.example.com; Sat, 03 Feb 2001 04:05:06 +0100
+From: "Lee, Ann" <ann@example.org>
+To: bo@example.com, =?UTF-8?Q?Zo=C3=AB?= <zoe@example.com>
+Cc: Choir: a@example.net, b@example.net;
+Subject: =?UTF-8?B?U2VlZHMg4oCTIHRoZSBsaXN0?=
+ for spring
+Date: Sat, 03 Feb 2001 04:05:06 +0100
+Message-ID: <1@example.org>
+References: <0@example.org>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="outer"
+
+--outer
+Content-Type: multipart/alternative; boundary=inner
+
+--inner
+Content-Type: text/plain; charset=utf-8; format=flowed
+Content-Transfer-Encoding: quoted-printable
+
+Here is the list, Zo=C3=AB. It is a long line that has been broken softly =
+in two. See https://example.org/list.
+--inner
+Content-Type: text/html; charset=iso-8859-1
+
+<p>Here is <b>the list</b>. <img src="cid:dot"></p>
+--inner--
+--outer
+Content-Type: text/csv; name="list.csv"
+Content-Disposition: attachment; filename*=UTF-8''l%C3%ADst.csv
+Content-Transfer-Encoding: base64
+Content-ID: <dot>
+
+bGVlayw0CmthbGUsMgpiZWFuLDEyCg==
+--outer--

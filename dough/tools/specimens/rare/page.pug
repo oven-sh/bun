@@ -1,0 +1,86 @@
+doctype html
+//- The catalogue of a lending library for tools
+- var tools = [{ name: 'Plane', days: 7, tags: ['wood'] }, { name: 'Drill', days: 3, tags: ['wood', 'metal'] }, { name: 'Ladder', days: 0, tags: [] }]
+- var user = { name: 'Ann & Bo', admin: true }
+
+mixin badge(text, ...more)
+  span.badge(class=attributes.class title=more.join(', '))&attributes(attributes)= text
+  if block
+    block
+
+mixin row(tool, index)
+  tr(class={ odd: index % 2, away: !tool.days } data-index=index)
+    td: a(href='/tools/' + tool.name.toLowerCase(), rel='bookmark') #{tool.name}
+    td
+      case tool.days
+        when 0
+          em lent
+        when 3
+        when 4
+          | a few days
+        default
+          = tool.days + ' days'
+    td
+      each tag, i in tool.tags
+        +badge(tag, i, 'tag')(class='small')
+      else
+        | &mdash;
+
+html(lang='en')
+  head
+    meta(charset='utf-8')
+    title Tools for #{user.name}
+    link(rel='stylesheet' href='/style.css')
+    style.
+      body { margin: 0 auto; max-width: 40rem }
+      .away { opacity: .5 }
+    script(type='module').
+      if (location.hash) document.querySelector(location.hash)?.scrollIntoView();
+  body#top.page.wide(style={ color: 'black', 'background-color': '#fafafa' })
+    // A comment that stays
+    header
+      h1.title Tools
+      nav: ul
+        each label, path in { '/': 'Home', '/tools': 'Tools', '/about': 'About' }
+          li(class=path === '/' ? 'here' : null): a(href=path)= label
+    main
+      if user.admin
+        p Welcome back, #[strong= user.name]. You have #[a(href='/notes') notes].
+      else if user.name
+        p= 'Hello, ' + user.name
+      else
+        p Please sign in.
+      unless tools.length === 0
+        table
+          thead: tr
+            th Name
+            th(colspan=2) Loan
+          tbody
+            each tool, index in tools
+              +row(tool, index)
+      form(method='post' action='/ask')
+        input(type='checkbox' name='soon' checked)
+        input(
+          type='text'
+          name='what'
+          placeholder='What do you need?'
+          required=true
+          disabled=false
+        )
+        select(name='days')
+          - var n = 1
+          while n < 4
+            option(value=n selected=n === 2)= n++
+        textarea(rows=3).
+          Some text
+            that keeps its shape.
+        button.primary(type='submit') Ask
+      +badge('new')
+        b  this week
+      p!= '<i>as it is</i>'
+      p.
+        A long paragraph with !{'<b>raw</b>'} and #{1 + 1} values,
+        over two lines.
+      <p>Plain markup</p>
+      img(src='/logo.svg' alt='')/
+    footer: small &copy; the library

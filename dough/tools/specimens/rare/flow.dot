@@ -1,0 +1,10 @@
+strict digraph "loans" {
+  graph [rankdir=LR, label=<<b>Loans</b>>];
+  node [shape=box, style="rounded,filled", fillcolor="#eeeeee"];
+  subgraph cluster_desk { label="desk"; ask -> check -> lend [weight=2]; }
+  check -> refuse [label="owes", color=red];
+  lend -> { home shed } -> back:n;
+  back [shape=record, label="<n> back|{clean|mend}"];
+  back -> ask [style=dashed, constraint=false]; // again
+  { rank=same; refuse; back }
+}

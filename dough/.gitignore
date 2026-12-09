@@ -1,0 +1,5 @@
+# The rules of the directory above would leave out sources.
+!*.generated.ts
+!core/
+!*.log
+!*.wat

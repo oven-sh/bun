@@ -1,0 +1,145 @@
+# Operations of the catalogue pages, followed by the schema that serves them.
+
+query Catalogue($family: Family, $first: Int = 20, $after: String, $withStock: Boolean! = true) {
+  library {
+    name
+    total: seedCount
+  }
+  seeds(filter: { family: $family, tags: ["edible", "bees"], organic: true }, first: $first, after: $after) {
+    edges {
+      cursor
+      node {
+        ...SeedCard
+        stock @include(if: $withStock)
+      }
+    }
+    pageInfo { hasNextPage, endCursor }
+  }
+}
+
+query Search($text: String!, $brief: Boolean = false) {
+  search(text: $text, limit: 10) {
+    __typename
+    ... on Seed { ...SeedCard }
+    ... on Event {
+      title
+      startsAt(format: "YYYY-MM-DD")
+    }
+    ... on Node @skip(if: $brief) {
+      id
+    }
+  }
+  cheap: seeds(filter: { maxPrice: 2.5, minGrams: -1e-2, parent: null }, order: PRICE_ASC) {
+    edges { node { name } }
+  }
+}
+
+mutation Lend($seed: ID!, $grams: Float!, $members: [ID!]!) {
+  lend(input: { seed: $seed, grams: $grams, members: $members, note: "first \"loan\"\né" }) {
+    loans { id status }
+    errors { field message }
+  }
+  comment(
+    seed: $seed
+    text: """
+      Sow twice as deep as the seed is thick.
+        Keep "moist".
+    """
+  )
+}
+
+subscription StockChanged($shelf: String = "north") {
+  stockChanged(shelf: $shelf) { id stock }
+}
+
+fragment SeedCard on Seed {
+  id
+  name
+  family
+  small: picture(size: 64)
+  large: picture(size: 512)
+  sow { from to }
+}
+
+schema {
+  query: Query
+  mutation: Mutation
+  subscription: Subscription
+}
+
+# The built-in scalars are spelled out because the operations above name them.
+scalar ID
+scalar Int
+scalar Float
+scalar String
+scalar Boolean
+
+"A moment in time, as an ISO 8601 string."
+scalar DateTime
+
+directive @cached(seconds: Int! = 60) on FIELD_DEFINITION | OBJECT
+
+enum Family { LEGUME BRASSICA ALLIUM CUCURBIT ASTER }
+enum Order { NAME_ASC PRICE_ASC NEWEST @deprecated(reason: "Use NAME_ASC.") }
+enum Status { RESERVED LENT RETURNED }
+extend enum Status { LOST }
+
+interface Node { id: ID! }
+interface Named { name: String! }
+
+"""
+A variety kept on the shelves.
+"""
+type Seed implements Node & Named @cached(seconds: 300) {
+  id: ID!
+  name: String!
+  family: Family!
+  stock: Int!
+  "Months from 1 to 12."
+  sow: Span!
+  picture(size: Int = 128): String
+  grid: [[Int!]!]
+}
+
+type Span { from: Int!, to: Int! }
+type Event implements Node { id: ID!, title: String!, startsAt(format: String): DateTime! }
+type Loan implements Node { id: ID!, status: Status! }
+type Library implements Named { name: String!, seedCount: Int! @cached }
+type PageInfo { hasNextPage: Boolean!, endCursor: String }
+type SeedEdge { cursor: String!, node: Seed! }
+type SeedConnection { edges: [SeedEdge!]!, pageInfo: PageInfo! }
+type Problem { field: String, message: String! }
+type LendPayload { loans: [Loan!]!, errors: [Problem!]! }
+
+union SearchResult =
+  | Seed
+  | Event
+
+input SeedFilter {
+  family: Family
+  tags: [String!] = []
+  organic: Boolean
+  maxPrice: Float
+  minGrams: Float
+  parent: ID
+}
+
+input LendInput { seed: ID!, grams: Float!, members: [ID!]!, note: String }
+
+type Query {
+  library: Library!
+  seeds(filter: SeedFilter = { organic: false }, first: Int, after: String, order: Order = NAME_ASC): SeedConnection!
+}
+
+extend type Query {
+  search(text: String!, limit: Int): [SearchResult!]!
+}
+
+type Mutation {
+  lend(input: LendInput!): LendPayload!
+  comment(seed: ID!, text: String!): Boolean
+}
+
+type Subscription {
+  stockChanged(shelf: String): Seed!
+}

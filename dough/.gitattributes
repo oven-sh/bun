@@ -1,0 +1,12 @@
+# Every byte counts: tables, specimens, and sources whose hash is noted beside them.
+* -text -whitespace
+bun/icu/text/icu/data/* binary
+bun/src/** linguist-generated
+bun/cc/*.ts linguist-generated
+bun/icu/** linguist-generated
+bun/encoders/** linguist-generated
+bun/zstd/exact/** linguist-generated
+engine/host/js/bun/** linguist-generated
+*.hints linguist-generated
+tests/** linguist-documentation
+bench/** linguist-documentation

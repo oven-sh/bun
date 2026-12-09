@@ -1,0 +1,47 @@
+diff --git a/format.mjs b/format.mjs
+index 3f2a1bc..9d8e7f0 100644
+--- a/format.mjs
++++ b/format.mjs
+@@ -1,7 +1,8 @@
+ // Formats for the packing list
+-import { GRAM } from './units.mjs'
++import { GRAM, KILOGRAM } from './units.mjs'
++import path from 'node:path'
+ 
+ export function plural(n, word) {
+-  return n + ' ' + word + 's'
++  return n + ' ' + word + (n === 1 ? '' : 's')
+ }
+ 
+@@ -20,6 +21,5 @@ export function formatPrice(cents) {
+   const whole = Math.trunc(cents / 100)
+   const rest = cents % 100
+-  // for now
+   return whole + '.' + String(rest).padStart(2, '0')
+ }
+ 
+diff --git a/notes.txt b/notes.txt
+new file mode 100644
+index 0000000..1a2b3c4
+--- /dev/null
++++ b/notes.txt
+@@ -0,0 +1,2 @@
++Water on Mondays.
++Weed on Fridays.
+\ No newline at end of file
+diff --git a/old.txt b/new.txt
+similarity index 90%
+rename from old.txt
+rename to new.txt
+--- a/old.txt
++++ b/new.txt
+@@ -1 +1 @@
+-first
++second
+diff --git a/gone.txt b/gone.txt
+deleted file mode 100644
+--- a/gone.txt
++++ /dev/null
+@@ -1,2 +0,0 @@
+-one
+-two

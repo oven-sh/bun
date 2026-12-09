@@ -1,0 +1,68 @@
+syntax = "proto3";
+
+// What a lending library says over the wire.
+package library.v1;
+
+option java_package = "org.example.library";
+option optimize_for = SPEED;
+
+enum State {
+  option allow_alias = true;
+  STATE_UNKNOWN = 0;
+  ON_SHELF = 1;
+  LENT = 2;
+  AWAY = 2 [deprecated = true];
+  reserved 5 to 9;
+}
+
+message Tool {
+  /* Never used again */
+  uint64 id = 1;
+  string name = 2 [json_name = "title"];
+  State state = 3;
+  repeated string tags = 4;
+  repeated sint32 loans = 5 [packed = true];
+  map<string, Part> parts = 6;
+  optional double weight = 7;
+  bytes picture = 8;
+  oneof place {
+    string shelf = 9;
+    Member with = 10;
+  }
+  reserved 11, 15 to 20;
+  reserved "price";
+
+  message Part {
+    enum Wear { NEW = 0; USED = 1; WORN = 2; }
+    Wear wear = 1;
+    fixed32 count = 2;
+    float length = 3;
+    repeated Part parts = 4;
+  }
+}
+
+message Member {
+  int32 number = 1;
+  string name = 2;
+  bool honorary = 3;
+  map<int64, library.v1.Tool.Part> lost = 4;
+  sfixed64 since = 5;
+}
+
+message Query {
+  string text = 1;
+  uint32 page = 2;
+  repeated State states = 3;
+}
+
+message Answer {
+  repeated Tool tools = 1;
+  int64 total = 2;
+}
+
+service Desk {
+  option deprecated = false;
+  rpc Find(Query) returns (Answer);
+  rpc Watch(Query) returns (stream Tool) { option idempotency_level = NO_SIDE_EFFECTS; }
+  rpc Return(stream Tool) returns (Answer) {}
+}

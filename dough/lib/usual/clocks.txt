@@ -1,0 +1,155 @@
+ Africa/Abidjan Africa/Accra Africa/Bamako Africa/Banjul Africa/Bissau Africa/Conakry Africa/Dakar Africa/Freetown Africa/Lome Africa/Monrovia Africa/Nouakchott Africa/Ouagadougou Africa/Sao_Tome Atlantic/Reykjavik Atlantic/St_Helena |Greenwich Mean Time|
+ Africa/Addis_Ababa Africa/Asmara Africa/Dar_es_Salaam Africa/Djibouti Africa/Kampala Africa/Mogadishu Africa/Nairobi Indian/Antananarivo Indian/Comoro Indian/Mayotte |East Africa Time|
+ Africa/Algiers Africa/Ceuta Africa/Tunis Arctic/Longyearbyen Europe/Amsterdam Europe/Andorra Europe/Belgrade Europe/Berlin Europe/Brussels Europe/Budapest Europe/Busingen Europe/Copenhagen Europe/Gibraltar Europe/Ljubljana Europe/Luxembourg Europe/Madrid Europe/Malta Europe/Monaco Europe/Oslo Europe/Paris Europe/Podgorica Europe/Rome Europe/San_Marino Europe/Sarajevo Europe/Skopje Europe/Stockholm Europe/Tirane Europe/Vaduz Europe/Vatican Europe/Vienna Europe/Warsaw Europe/Zagreb Europe/Zurich |Central European Standard Time|Central European Summer Time|
+ Africa/Bangui Africa/Brazzaville Africa/Douala Africa/Kinshasa Africa/Lagos Africa/Libreville Africa/Luanda Africa/Malabo Africa/Niamey Africa/Porto-Novo |West Africa Standard Time|
+ Africa/Blantyre Africa/Bujumbura Africa/Gaborone Africa/Harare Africa/Kigali Africa/Lubumbashi Africa/Lusaka Africa/Maputo |Central Africa Time|
+ Africa/Cairo Africa/Tripoli Asia/Beirut Asia/Gaza Asia/Hebron Asia/Nicosia Europe/Athens Europe/Bucharest Europe/Chisinau Europe/Helsinki Europe/Kaliningrad Europe/Kyiv Europe/Mariehamn Europe/Riga Europe/Sofia Europe/Tallinn Europe/Vilnius |Eastern European Standard Time|Eastern European Summer Time|
+ Africa/Casablanca Africa/El_Aaiun Africa/Windhoek America/Punta_Arenas Antarctica/Palmer Asia/Amman Asia/Barnaul Asia/Damascus Asia/Srednekolymsk Asia/Tomsk Asia/Urumqi Etc/GMT+1 Etc/GMT+10 Etc/GMT+11 Etc/GMT+12 Etc/GMT+2 Etc/GMT+3 Etc/GMT+4 Etc/GMT+5 Etc/GMT+6 Etc/GMT+7 Etc/GMT+8 Etc/GMT+9 Etc/GMT-1 Etc/GMT-10 Etc/GMT-11 Etc/GMT-12 Etc/GMT-13 Etc/GMT-14 Etc/GMT-2 Etc/GMT-3 Etc/GMT-4 Etc/GMT-5 Etc/GMT-6 Etc/GMT-7 Etc/GMT-8 Etc/GMT-9 Europe/Astrakhan Europe/Bratislava Europe/Dublin Europe/Istanbul Europe/Kirov Europe/Prague Europe/Saratov Europe/Ulyanovsk Pacific/Bougainville ||
+ Africa/Johannesburg Africa/Maseru Africa/Mbabane |South Africa Standard Time||
+ Africa/Juba Africa/Khartoum |Central Africa Time||
+ Africa/Ndjamena |West Africa Standard Time|West Africa Summer Time|
+ America/Adak Pacific/Honolulu |Hawaii-Aleutian Standard Time|Hawaii-Aleutian Daylight Time|
+ America/Anchorage America/Juneau America/Metlakatla America/Nome America/Sitka America/Yakutat |Alaska Standard Time|Alaska Daylight Time|
+ America/Anguilla America/Antigua America/Aruba America/Barbados America/Blanc-Sablon America/Curacao America/Dominica America/Glace_Bay America/Goose_Bay America/Grenada America/Guadeloupe America/Halifax America/Kralendijk America/Lower_Princes America/Marigot America/Martinique America/Moncton America/Montserrat America/Port_of_Spain America/Puerto_Rico America/Santo_Domingo America/St_Barthelemy America/St_Kitts America/St_Lucia America/St_Thomas America/St_Vincent America/Thule America/Tortola Atlantic/Bermuda |Atlantic Standard Time|Atlantic Daylight Time|
+ America/Araguaina America/Bahia America/Belem America/Fortaleza America/Maceio America/Recife America/Santarem America/Sao_Paulo |Brasilia Standard Time|Brasilia Summer Time|
+ America/Argentina/Buenos_Aires America/Argentina/Catamarca America/Argentina/Cordoba America/Argentina/Jujuy America/Argentina/La_Rioja America/Argentina/Mendoza America/Argentina/Rio_Gallegos America/Argentina/Salta America/Argentina/San_Juan America/Argentina/San_Luis America/Argentina/Tucuman America/Argentina/Ushuaia |Argentina Standard Time|Argentina Summer Time|
+ America/Asuncion |Paraguay Standard Time|Paraguay Summer Time|
+ America/Atikokan America/Cayman America/Panama |Eastern Standard Time|
+ America/Bahia_Banderas America/Belize America/Chicago America/Chihuahua America/Costa_Rica America/El_Salvador America/Guatemala America/Indiana/Knox America/Indiana/Tell_City America/Managua America/Matamoros America/Menominee America/Merida America/Mexico_City America/Monterrey America/North_Dakota/Beulah America/North_Dakota/Center America/North_Dakota/New_Salem America/Ojinaga America/Rankin_Inlet America/Regina America/Resolute America/Swift_Current America/Tegucigalpa America/Winnipeg |Central Standard Time|Central Daylight Time|
+ America/Boa_Vista America/Campo_Grande America/Cuiaba America/Manaus America/Porto_Velho |Amazon Standard Time|Amazon Summer Time|
+ America/Bogota |Colombia Standard Time|Colombia Summer Time|
+ America/Boise America/Cambridge_Bay America/Ciudad_Juarez America/Creston America/Dawson_Creek America/Denver America/Edmonton America/Fort_Nelson America/Inuvik America/Phoenix |Mountain Standard Time|Mountain Daylight Time|
+ America/Cancun America/Detroit America/Grand_Turk America/Indiana/Indianapolis America/Indiana/Marengo America/Indiana/Petersburg America/Indiana/Vevay America/Indiana/Vincennes America/Indiana/Winamac America/Iqaluit America/Jamaica America/Kentucky/Louisville America/Kentucky/Monticello America/Nassau America/New_York America/Port-au-Prince America/Toronto |Eastern Standard Time|Eastern Daylight Time|
+ America/Caracas |Venezuela Time|
+ America/Cayenne |French Guiana Time|
+ America/Danmarkshavn Antarctica/Troll Europe/Guernsey Europe/Isle_of_Man Europe/Jersey |Greenwich Mean Time||
+ America/Dawson America/Whitehorse |Yukon Time||
+ America/Eirunepe America/Rio_Branco |Acre Standard Time|Acre Summer Time|
+ America/Guayaquil |Ecuador Time||
+ America/Guyana |Guyana Time|
+ America/Havana |Cuba Standard Time|Cuba Daylight Time|
+ America/Hermosillo America/Mazatlan |Mexican Pacific Standard Time|Mexican Pacific Daylight Time|
+ America/La_Paz |Bolivia Time||
+ America/Lima |Peru Standard Time|Peru Summer Time|
+ America/Los_Angeles America/Tijuana America/Vancouver |Pacific Standard Time|Pacific Daylight Time|
+ America/Miquelon |St. Pierre & Miquelon Standard Time|St. Pierre & Miquelon Daylight Time|
+ America/Montevideo |Uruguay Standard Time|Uruguay Summer Time|
+ America/Noronha |Fernando de Noronha Standard Time|Fernando de Noronha Summer Time|
+ America/Nuuk |West Greenland Standard Time|West Greenland Summer Time|
+ America/Paramaribo |Suriname Time|
+ America/Santiago |Chile Standard Time|Chile Summer Time|
+ America/Scoresbysund |East Greenland Standard Time|East Greenland Summer Time|
+ America/St_Johns |Newfoundland Standard Time|Newfoundland Daylight Time|
+ Antarctica/Casey |Casey Time|
+ Antarctica/Davis |Davis Time|
+ Antarctica/DumontDUrville |Dumont-d’Urville Time|
+ Antarctica/Macquarie Australia/Brisbane Australia/Hobart Australia/Lindeman Australia/Melbourne Australia/Sydney |Australian Eastern Standard Time|Australian Eastern Daylight Time|
+ Antarctica/Mawson |Mawson Time|
+ Antarctica/McMurdo Pacific/Auckland |New Zealand Standard Time|New Zealand Daylight Time|
+ Antarctica/Rothera |Rothera Time|
+ Antarctica/Syowa |Syowa Time|
+ Antarctica/Vostok |Vostok Time|
+ Asia/Aden Asia/Bahrain Asia/Kuwait Asia/Qatar Asia/Riyadh |Arabian Standard Time|
+ Asia/Almaty Asia/Qostanay |East Kazakhstan Time||
+ Asia/Anadyr |Anadyr Standard Time|Anadyr Summer Time|
+ Asia/Aqtau Asia/Aqtobe Asia/Atyrau Asia/Oral Asia/Qyzylorda |West Kazakhstan Time||
+ Asia/Ashgabat |Turkmenistan Standard Time|Turkmenistan Summer Time|
+ Asia/Baghdad |Arabian Standard Time|Arabian Daylight Time|
+ Asia/Baku |Azerbaijan Standard Time|Azerbaijan Summer Time|
+ Asia/Bangkok Asia/Ho_Chi_Minh Asia/Phnom_Penh Asia/Vientiane |Indochina Time|
+ Asia/Bishkek |Kyrgyzstan Time||
+ Asia/Brunei |Brunei Darussalam Time||
+ Asia/Chita Asia/Khandyga Asia/Yakutsk |Yakutsk Standard Time|Yakutsk Summer Time|
+ Asia/Choibalsan Asia/Ulaanbaatar |Ulaanbaatar Standard Time|Ulaanbaatar Summer Time|
+ Asia/Colombo Asia/Kolkata |India Standard Time||
+ Asia/Dhaka |Bangladesh Standard Time|Bangladesh Summer Time|
+ Asia/Dili |East Timor Time|
+ Asia/Dubai Asia/Muscat |Gulf Standard Time|
+ Asia/Dushanbe |Tajikistan Time||
+ Asia/Famagusta |||
+ Asia/Hong_Kong |Hong Kong Standard Time|Hong Kong Summer Time|
+ Asia/Hovd |Hovd Standard Time|Hovd Summer Time|
+ Asia/Irkutsk |Irkutsk Standard Time|Irkutsk Summer Time|
+ Asia/Jakarta Asia/Pontianak |Western Indonesia Time|
+ Asia/Jayapura |Eastern Indonesia Time|
+ Asia/Jerusalem |Israel Standard Time|Israel Daylight Time|
+ Asia/Kabul |Afghanistan Time|
+ Asia/Kamchatka |Petropavlovsk-Kamchatski Standard Time|Petropavlovsk-Kamchatski Summer Time|
+ Asia/Karachi |Pakistan Standard Time|Pakistan Summer Time|
+ Asia/Kathmandu |Nepal Time|
+ Asia/Krasnoyarsk Asia/Novokuznetsk |Krasnoyarsk Standard Time|Krasnoyarsk Summer Time|
+ Asia/Kuala_Lumpur Asia/Kuching |Malaysia Time||
+ Asia/Macau Asia/Shanghai |China Standard Time|China Daylight Time|
+ Asia/Magadan |Magadan Standard Time|Magadan Summer Time|
+ Asia/Makassar |Central Indonesia Time|
+ Asia/Manila |Philippine Standard Time|Philippine Summer Time|
+ Asia/Novosibirsk |Novosibirsk Standard Time|Novosibirsk Summer Time|
+ Asia/Omsk |Omsk Standard Time|Omsk Summer Time|
+ Asia/Pyongyang |Korean Standard Time|
+ Asia/Sakhalin |Sakhalin Standard Time|Sakhalin Summer Time|
+ Asia/Samarkand Asia/Tashkent |Uzbekistan Standard Time|Uzbekistan Summer Time|
+ Asia/Seoul |Korean Standard Time|Korean Daylight Time|
+ Asia/Singapore |Singapore Standard Time||
+ Asia/Taipei |Taipei Standard Time|Taipei Daylight Time|
+ Asia/Tbilisi |Georgia Standard Time|Georgia Summer Time|
+ Asia/Tehran |Iran Standard Time|Iran Daylight Time|
+ Asia/Thimphu |Bhutan Time|
+ Asia/Tokyo |Japan Standard Time|Japan Daylight Time|
+ Asia/Ust-Nera Asia/Vladivostok |Vladivostok Standard Time|Vladivostok Summer Time|
+ Asia/Yangon |Myanmar Time|
+ Asia/Yekaterinburg |Yekaterinburg Standard Time|Yekaterinburg Summer Time|
+ Asia/Yerevan |Armenia Standard Time|Armenia Summer Time|
+ Atlantic/Azores |Azores Standard Time|Azores Summer Time|
+ Atlantic/Canary Atlantic/Faroe Atlantic/Madeira Europe/Lisbon |Western European Standard Time|Western European Summer Time|
+ Atlantic/Cape_Verde |Cape Verde Standard Time|Cape Verde Summer Time|
+ Atlantic/South_Georgia |South Georgia Time|
+ Atlantic/Stanley |Falkland Islands Standard Time|Falkland Islands Summer Time|
+ Australia/Adelaide Australia/Broken_Hill Australia/Darwin |Australian Central Standard Time|Australian Central Daylight Time|
+ Australia/Eucla |Australian Central Western Standard Time|Australian Central Western Daylight Time|
+ Australia/Lord_Howe |Lord Howe Standard Time|Lord Howe Daylight Time|
+ Australia/Perth |Australian Western Standard Time|Australian Western Daylight Time|
+ Europe/London |Greenwich Mean Time|British Summer Time|
+ Europe/Minsk Europe/Moscow Europe/Simferopol |Moscow Standard Time|Moscow Summer Time|
+ Europe/Samara |Samara Standard Time|Samara Summer Time|
+ Europe/Volgograd |Volgograd Standard Time|Volgograd Summer Time|
+ Indian/Chagos |Indian Ocean Time|
+ Indian/Christmas |Christmas Island Time|
+ Indian/Cocos |Cocos Islands Time|
+ Indian/Kerguelen |French Southern & Antarctic Time|
+ Indian/Mahe |Seychelles Time|
+ Indian/Maldives |Maldives Time|
+ Indian/Mauritius |Mauritius Standard Time|Mauritius Summer Time|
+ Indian/Reunion |Réunion Time|
+ Pacific/Apia |Apia Standard Time|Apia Daylight Time|
+ Pacific/Chatham |Chatham Standard Time|Chatham Daylight Time|
+ Pacific/Chuuk |Chuuk Time|
+ Pacific/Easter |Easter Island Standard Time|Easter Island Summer Time|
+ Pacific/Efate |Vanuatu Standard Time|Vanuatu Summer Time|
+ Pacific/Fakaofo |Tokelau Time|
+ Pacific/Fiji |Fiji Standard Time|Fiji Summer Time|
+ Pacific/Funafuti |Tuvalu Time|
+ Pacific/Galapagos |Galapagos Time||
+ Pacific/Gambier |Gambier Time|
+ Pacific/Guadalcanal |Solomon Islands Time|
+ Pacific/Guam Pacific/Saipan |Chamorro Standard Time||
+ Pacific/Kanton |Phoenix Islands Time|
+ Pacific/Kiritimati |Line Islands Time|
+ Pacific/Kosrae |Kosrae Time|
+ Pacific/Kwajalein Pacific/Majuro |Marshall Islands Time|
+ Pacific/Marquesas |Marquesas Time|
+ Pacific/Midway Pacific/Pago_Pago |Samoa Standard Time|
+ Pacific/Nauru |Nauru Time|
+ Pacific/Niue |Niue Time|
+ Pacific/Norfolk |Norfolk Island Standard Time|Norfolk Island Daylight Time|
+ Pacific/Noumea |New Caledonia Standard Time|New Caledonia Summer Time|
+ Pacific/Palau |Palau Time|
+ Pacific/Pitcairn |Pitcairn Time|
+ Pacific/Pohnpei |Ponape Time|
+ Pacific/Port_Moresby |Papua New Guinea Time|
+ Pacific/Rarotonga |Cook Islands Standard Time|Cook Islands Half Summer Time|
+ Pacific/Tahiti |Tahiti Time|
+ Pacific/Tarawa |Gilbert Islands Time|
+ Pacific/Tongatapu |Tonga Standard Time|Tonga Summer Time|
+ Pacific/Wake |Wake Island Time|
+ Pacific/Wallis |Wallis & Futuna Time|
+ UTC |Coordinated Universal Time|

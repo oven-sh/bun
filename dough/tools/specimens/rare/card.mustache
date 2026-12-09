@@ -1,0 +1,11 @@
+{{! A card for a member }}
+<article class="card {{kind}}">
+  <h2>{{name}} {{{mark}}} {{&mark}}</h2>
+  {{#loans}}
+    <p>{{tool.name}}: {{days}} {{#late}}<b>late</b>{{/late}}{{^late}}in time{{/late}}</p>
+  {{/loans}}
+  {{^loans}}Nothing is lent.{{/loans}}
+  {{#tags}}<i>{{.}}</i>{{/tags}}
+  {{> footer}}
+  {{=<% %>=}}<% note %> {{ stays }}<%={{ }}=%>
+</article>

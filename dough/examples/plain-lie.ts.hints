@@ -1,0 +1,6 @@
+file 144 406813981 plain-lie.ts
+d 61 67 Config
+e 70 99 any
+x 70 80 (p0:string,p1:(undefined)|((p0:string,p1:any)=>any))=>any
+x 123 137 number
+x 123 129 Config

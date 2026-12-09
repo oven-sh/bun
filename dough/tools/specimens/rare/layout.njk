@@ -1,0 +1,20 @@
+{# The list of tools #}
+{% set tools = [{ name: "plane", days: 7, tags: ["wood"] }, { name: "drill", days: 0, tags: [] }, { name: "saw & file", days: 3, tags: ["wood", "metal"] }] %}
+{% macro badge(text, tone="plain") %}<span class="badge {{ tone }}">{{ text | upper }}{{ caller() if caller }}</span>{% endmacro %}
+<!doctype html>
+<title>{% block title %}{{ title | default("Tools") | title }}{% endblock %}</title>
+{% block content %}
+<ul>
+  {%- for tool in tools | sort(false, false, "days") %}
+  <li class="{{ 'first' if loop.first else 'other' }}">{{ loop.index }}. {{ tool.name | capitalize | escape }}
+    {% if tool.days > 5 and not tool.away %}long{% elif tool.days in [1, 2, 3] %}short{% else %}{{ badge("lent", tone="loud") }}{% endif %}
+    {% for tag in tool.tags %}{{ badge(tag) }}{% else %}&mdash;{% endfor %}
+  </li>
+  {%- endfor %}
+</ul>
+{% for key, value in { open: "9-17", shut: "Sunday" } %}<p>{{ key ~ ": " ~ value }}</p>{% endfor %}
+{% call badge("note") %} see {{ range(1, 4) | join(", ") }}{% endcall %}
+{% set note %}{{ 7 // 2 }} {{ 2 ** 3 }} {{ 10 % 4 }} {{ 1.55 | round(1) }}{% endset %}
+{% filter trim %}  {{ note | replace(" ", "/") | safe }}  {% endfilter %}
+{% raw %}{{ as it is }}{% endraw %} {{ tools | length }} {{ tools | first | dump }} {{ "a,b" | truncate(2) }}
+{% endblock %}

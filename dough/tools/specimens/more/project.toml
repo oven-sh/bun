@@ -1,0 +1,432 @@
+#:schema https://example.com/schemas/project.json
+# One file for everything: packaging, tools, the site and the deployment.
+
+schema-version = "1.4"
+site.title = "Tidemark"            # dotted keys before the first table
+site.base-url = 'https://example.com/tidemark/'
+site . "language code" = "en-GB"
+site.build.drafts = false
+
+[build-system]
+requires = ["setuptools>=68", "wheel", "example-scm[toml]~=8.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tidemark"
+dynamic = ["version"]
+description = "Tide tables for the command line"
+readme = { file = "manual.md", content-type = "text/markdown" }
+requires-python = ">=3.10, <4"
+license.text = "Public domain"
+authors = [{ name = "The maintainers", email = "team@example.com" }, {name="Contributors"}]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Programming Language :: Python :: 3 :: Only",
+
+    # "Typing :: Typed",
+    "Topic :: Scientific/Engineering"
+]
+dependencies = [
+    "harmonics >= 1.9, != 1.9.1",
+    'legacy-compat; python_version < "3.11"',
+    "colours; sys_platform == 'win32'",
+    "datum @ https://files.example.com/datum-2.4.1.zip#sha1=c42e69e9847c3c5af497d2a195dfded82a21fa3c",
+]
+
+[project.optional-dependencies]
+dev = ["tidemark[docs,test]"]
+docs = [ ]
+test = [
+  "runner>=8"
+  , "runner-cov"
+  ,
+]
+
+[project.scripts]
+tidemark = "tidemark.cli:main"
+
+[project.entry-points."tidemark.formats"]
+csv = "tidemark.formats:Csv"
+"i-cal" = "tidemark.formats.ical:ICal"
+
+[project.urls]
+Homepage = "https://example.com/tidemark"
+"Bug Tracker" = "https://example.com/tidemark/issues?q=is%3Aopen"
+'Change log' = "https://example.com/tidemark/changes#latest"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+exclude = ["tests*"]
+
+[tool.setuptools.package-data]
+"*" = ["*.tide", "py.typed"]
+
+[tool.formatter]
+line-length = 100
+target-version = ['py310', 'py311']
+include = '\.pyi?$'
+extend-exclude = '''
+/(
+    \.git
+  | build   # generated
+  | 'vendored'
+)/
+'''
+
+[tool.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]  # the formatter takes care of it
+per-file-ignores = { "tests/*" = ["S101"], "__init__.py" = ["F401", "F403"] }
+isort.known-first-party = ["tidemark"]
+isort.section-order = ["future", "standard-library", "third-party"]
+mccabe.max-complexity = 12
+
+[tool.typecheck]
+strict = true
+
+[[tool.typecheck.overrides]]
+module = ["harmonics.*", "datum"]
+ignore_missing_imports = true
+
+[[tool.typecheck.overrides]]
+module = "tests.*"
+disallow_untyped_defs = false
+
+[tool.test.ini_options]
+addopts = "-ra -q --strict-markers -p no:cacheprovider"
+markers = ["slow: takes more than a second (deselect with '-m \"not slow\"')"]
+filterwarnings = ["error", 'ignore:.*utcnow\(\).*:DeprecationWarning']
+
+[tool.coverage.report]
+fail_under = 92.5
+exclude_lines = [
+	"pragma: no cover",
+	"if __name__ == .__main__.:",
+]
+
+[tool]  # a super-table may come after its children
+managed = true
+
+# ---------------------------------------------------------------------------
+# The native extension
+# ---------------------------------------------------------------------------
+
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+package = { version = "4.2.0", edition = "2021", rust-version = "1.74" }
+
+[workspace.dependencies]
+codec = { version = "1.0.197", default-features = false, features = ["derive", "alloc"] }
+engine = { path = "crates/engine", version = "=4.2.0" }
+clock = { git = "https://git.example.com/clock.git", rev = "f7f0dfa" }
+
+[package]
+name = "tidemark-native"
+version.workspace = true
+edition.workspace = true
+publish = false
+metadata.docs.all-features = true
+metadata.docs.rustdoc-args = ["--cfg", "docsrs"]
+
+[lib]
+path = "lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "tidemark-bench"
+required-features = ["bench"]
+
+[[bin]]
+name = "tidemark-fit"
+
+[features]
+default = ["std"]
+std = ["codec/std", "engine?/std"]
+bench = ["dep:clock"]
+
+[dependencies]
+codec.workspace = true
+engine = { workspace = true, optional = true }
+
+[dependencies.bindings]
+version = "0.21"
+features = [
+    "extension-module",
+    "abi3-py310", # stable ABI
+]
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+libc = "0.2"
+
+[target.x86_64-pc-windows-msvc.build-dependencies]
+resource = "*"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+[profile.dev.package."*"]
+opt-level = "s"
+
+[patch.registry]
+engine = { path = "../engine" }
+
+# ---------------------------------------------------------------------------
+# Site and deployment
+# ---------------------------------------------------------------------------
+
+[site.menu]
+[[site.menu.main]]
+  name = "Docs"
+  url = "/docs/"
+  weight = 10
+[[site.menu.main]]
+  name = "Häfen"
+  url = "/de/häfen/"
+  weight = 20
+  [site.menu.main.params]
+    class = "highlight"
+  [[site.menu.main.children]]
+    name = "Nord"
+  [[site.menu.main.children]]
+    name = "Süd"
+    [[site.menu.main.children.links]]
+      href = "#"
+
+[site.build.render]
+hooks = true
+
+[[redirects]]
+from = "/old/*"
+to = "/docs/:splat"
+status = 301
+conditions = {Language = ["en", "nb"], Country = ["XX"]}
+headers = {X-From = "legacy"}
+
+[[redirects]]
+from = "/*"
+to = "/index.html"
+status = 200
+force = true
+
+[[headers]]
+for = "/*"
+[headers.values]
+Content-Security-Policy = """
+  default-src 'self'; \
+  img-src 'self' data:; \
+  frame-ancestors 'none'\
+  """
+cache-control = '''
+max-age=0,
+no-cache'''
+
+[env]
+LOG_LEVEL = "info"
+PATH = "${HOME}/bin:$PATH"
+
+[[services]]
+internal_port = 8080
+processes = ["app"]
+concurrency = { type = "requests", hard_limit = 250, soft_limit = 200 }
+
+  [[services.ports]]
+  handlers = ["http"]
+  port = 80
+
+  [[services.ports]]
+  handlers = ["tls", "http"]
+  port = 443
+
+  [[services.checks]]
+  interval = "15s"
+  grace_period = "5s"
+
+[[inputs.tail]]
+  files = ["/var/log/booking/**.log"]
+  data_format = "grok"
+  grok_patterns = ['%{COMBINED_LOG_FORMAT} %{NUMBER:ms:float}']
+  [inputs.tail.tags]
+    team = "harbour"
+
+# ---------------------------------------------------------------------------
+# What machines write: pinned packages
+# ---------------------------------------------------------------------------
+
+[[locked]]
+name = "codec"
+version = "1.0.197"
+source = "registry+https://registry.example.com/index"
+checksum = "8cb164bbe245d930de01ec1249ffa398a837d6e130f74c407dafe01ffe79f20c"
+dependencies = [
+ "codec_derive",
+ "memfind 2.7.1",
+]
+
+[[locked]]
+name = "codec_derive"
+version = "1.0.197"
+source = "registry+https://registry.example.com/index"
+checksum = "aafa1ff97a08e2fe0b3fd91dce5ac799303644fbc89b04712c9f9b8ca78af5a3"
+
+[[locked]]
+name = "harmonics"
+version = "1.9.2"
+description = "Sums of cosines, and nothing else"
+optional = false
+python-versions = ">=3.8,<4.0"
+groups = ["main", "dev"]
+markers = "platform_system == \"Windows\" or extra == \"fast\""
+files = [
+    {file = "harmonics-1.9.2-py3-none-any.whl", hash = "sha256:1723bd6261f32f6780703be829e79fce55a867f5658582e16da9e7b7879c6970"},
+    {file = "harmonics-1.9.2.tar.gz", hash = "sha256:f540a8135d96b35a7b726c2bb31d09abff50af7f001f0b39d74fdcf3012ee8ad"},
+]
+
+[locked.dependencies]
+fastmath = ">=0.4"
+legacy-compat = {version = ">=4.6.0,<4.7.0 || >4.7.0", markers = "python_version < \"3.11\""}
+
+[locked.extras]
+fast = ["fastmath[simd] (>=0.4)"]
+
+[[locked]]
+name = "datum"
+version = "2.4.1"
+source = { registry = "https://registry.example.com/simple" }
+sdist = { url = "https://files.example.com/d/datum-2.4.1.tar.gz", size = 48211, upload-time = 2025-02-17T09:12:44.031Z }
+wheels = [
+    { url = "https://files.example.com/d/datum-2.4.1-cp312-abi3-manylinux_2_17_x86_64.whl", size = 612044 },
+    { url = "https://files.example.com/d/datum-2.4.1-cp312-abi3-win_amd64.whl", size = 498120 },
+]
+
+[versions]
+engine = "4.2.0"
+junit = { strictly = "[5.9, 6.0[", prefer = "5.10.2" }
+
+[libraries]
+engine-core = { module = "com.example:engine-core", version.ref = "engine" }
+engine-cli = { group = "com.example", name = "engine-cli", version.ref = "engine" }
+
+[bundles]
+engine = ["engine-core", "engine-cli"]
+
+# ---------------------------------------------------------------------------
+# Every way to spell a value
+# ---------------------------------------------------------------------------
+
+[values.integers]
+zero = 0
+plus-zero = +0
+minus-zero = -0
+grouped = 1_2_345
+largest = 9_007_199_254_740_991
+hex = 0xDEAD_beef
+octal = 0o755
+binary = 0b1101_0110
+padded-hex = 0x00ff
+
+[values.floats]
+plain = 3.1415
+signed = +1.0
+exponent = 5e+22
+both = -6.626e-34
+upper = 1E6
+grouped = 224_617.445_991_228
+zeros = [0.0, +0.0, -0.0]
+special = [inf, +inf, -inf, nan, +nan, -nan]
+
+[values.dates]
+utc = 1979-05-27T07:32:00Z
+offset = 1979-05-27T00:32:00-07:00
+fraction = 1979-05-27T00:32:00.999999+05:45
+space = 1979-05-27 07:32:00Z
+local = 1979-05-27T07:32:00
+local-fraction = 1979-05-27 00:32:00.5
+date = 2024-02-29
+date-with-comment = 2024-12-31 # the last day
+time = 06:40:00
+time-fraction = 23:59:59.125
+season = [2025-05-01, 2025-09-30]
+sailings = [06:40:00, 09:30:00]
+window = { from = 2025-03-03T06:00:00Z, until = 2025-03-03T18:00:00Z }
+
+[values.strings]
+escapes = "\b\t\n\f\r\"\\ \u00e9 \u007F \U0001F6A2"
+tab = "a	b"
+quotes = 'say "hello"'
+apostrophe = "it's"
+hash = 'a # b' # c
+brackets = "[not.a.table]"
+equals = "a = b"
+share = '\\server\tides\new'
+wide = "Ελληνικά, 日本語, עברית, 🚢"
+one-line = """no break at all"""
+two-quotes = """a "" b \""" c"""
+trimmed = """\
+       The quick \
+
+
+         tide \
+    turns.\
+    """
+kept = """
+
+two breaks, the first one is dropped
+	and a tab
+"""
+literal = '''it's a ''raw'' \n string'''
+empty = ["", '', """""", '''''']
+
+[values.keys]
+1234 = "digits"
+3.14159 = "a dotted key, not a float"
+-_- = "dashes"
+true = "not a boolean"
+inf = "not a float"
+1979-05-27 = "not a date"
+"" = "empty"
+"a.b" = "one key"
+'c"d' = "quote"
+"é\u00e8\n" = "escaped"
+"ʎǝʞ" = "value"
+a.b.c = 1
+a.b.d = 2
+a."e f".'g' = 3
+	indented	=	"tabs"
+tight="none"
+
+[values.arrays]
+nested = [ [ 1, 2 ], ["a", 'b', """c"""], [ [ ], [[ true ]] ] ]
+tables = [ { a = 1 }, { b.c = 2, "d e" = [ { f = {} } ] }, {} ]
+multi = [ # after the bracket
+  1,      # one
+
+  # on its own line
+  2
+  # before the end
+] # after the end
+matrix = [
+  [1.0, 0.0],
+  [0.0, 1.0],
+]
+long = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"]
+
+[values.inline]
+point = {x=1,y=2}
+spaced = {   a = 1   ,   b = "two"   }
+deep = { a = { b = { c = { d = [] } } } }
+dotted = { type.name = "pug", type.age = 3 }
+with-array = { lines = [
+  "an array may break",
+  "inside an inline table",
+] }
+
+[ "quoted table" . 'with spaces' ]
+[ spaced . out ]
+[0.1]
+[[ a . b ]]
+[[a.b]]
+[empty-at-the-end]
+# no newline follows

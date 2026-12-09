@@ -1,0 +1,155 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!-- Created with a vector editor (https://example.com/editor) -->
+<!--! Public domain -->
+
+<svg
+   xmlns:dc="http://purl.org/dc/elements/1.1/"
+   xmlns:cc="http://creativecommons.org/ns#"
+   xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+   xmlns:svg="http://www.w3.org/2000/svg"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:xlink="http://www.w3.org/1999/xlink"
+   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+   xmlns:sketch="http://www.bohemiancoding.com/sketch/ns"
+   xmlns:unused="https://example.com/ns/unused"
+   width="210mm" height="148mm" x="0px" y="0px"
+   viewBox="0 0 210.00001 148.0"
+   enable-background="new 0 0 210 148"
+   version="1.1" baseProfile="full"
+   id="svg8" role="img" aria-labelledby="t d"
+   inkscape:version="1.2.2"
+   sodipodi:docname="harbour.svg">
+  <title id="t">Harbour at dusk</title>
+  <desc id="d">Created with a vector editor.</desc>
+  <sodipodi:namedview id="base" pagecolor="#ffffff" inkscape:zoom="1.4" inkscape:current-layer="layer2" showgrid="false">
+    <inkscape:grid type="xygrid" id="grid1" />
+    <sodipodi:guide position="105,74" orientation="1,0" />
+  </sodipodi:namedview>
+  <metadata id="metadata5">
+    <rdf:RDF><cc:Work rdf:about=""><dc:format>image/svg+xml</dc:format><dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage" /><dc:title /></cc:Work></rdf:RDF>
+  </metadata>
+  <style type="text/css">
+	.st0{fill:#FFFFFF;}
+	.st1{fill:none;stroke:#1D3557;stroke-width:0.5;stroke-miterlimit:10;}
+	.st2,.st3{fill-rule:evenodd;clip-rule:evenodd;fill:url(#SVGID_1_);}
+	.st4{font-family:'ExampleSans-Bold', sans-serif;font-size:6px;}
+	#flag path, g.crane &gt; line:first-child { stroke-linejoin: round }
+	a:hover .st0 { fill: gold }
+	.never-used { opacity: .3 }
+	@media (prefers-color-scheme: dark) { #dark { fill: #0b1d33 } }
+	@keyframes bob { 50% { transform: translateY(.6px) } }
+	.bob { animation: bob 4s ease-in-out infinite; transform-origin: 50% 100%; transform-box: fill-box }
+  </style>
+  <style media="print">.st1 { stroke: black !important }</style>
+  <defs id="defs2">
+    <linearGradient inkscape:collect="always" id="linearGradient821">
+      <stop style="stop-color:#f4a261;stop-opacity:1;" offset="0" id="stop817" />
+      <stop style="stop-color:#264653;stop-opacity:0.99999994" offset="1" id="stop819" />
+    </linearGradient>
+    <linearGradient xlink:href="#linearGradient821" id="linearGradient823" x1="105" y1="90.000001" x2="105" y2="0" gradientUnits="userSpaceOnUse" gradientTransform="matrix(1,0,0,1.0000000,0,0)" />
+    <linearGradient id="SVGID_1_" x1="0" x2="0.1" spreadMethod="reflect"><stop stop-color="currentColor"/><stop offset="100%" stop-color="rgb(10%,40%,60%)"/></linearGradient>
+    <radialGradient id="glow" r="50%" fr="5%" color-interpolation="linearRGB"><stop stop-color="hsl(45,100%,70%)"/><stop offset="1" stop-color="rgba(255,200,80,0)"/></radialGradient>
+    <linearGradient id="orphan"><stop offset="0"/></linearGradient>
+    <pattern id="brick" width="6" height="4" patternUnits="userSpaceOnUse" viewBox="0 0 6 4"><path d="M0 0h6v4H0zM0 2h6M3 0v2" fill="#a44" stroke="#733" stroke-width=".3"/></pattern>
+    <pattern id="brick2" xlink:href="#brick" patternTransform="scale(.5) rotate(0)"/>
+    <clipPath id="clip0" clipPathUnits="objectBoundingBox"><circle cx=".5" cy=".5" r=".5"/></clipPath>
+    <clipPath id="clip1"><use xlink:href="#hull" overflow="visible"/></clipPath>
+    <mask id="fade" maskUnits="userSpaceOnUse" x="0" y="90" width="210" height="58" style="mask-type:alpha"><rect y="90" width="210" height="58" fill="url(#glow)"/></mask>
+    <marker id="dot" viewBox="-2 -2 4 4" markerUnits="strokeWidth" markerWidth="3" markerHeight="3"><circle r="1.5" fill="context-stroke"/></marker>
+    <marker id="Arrow1Lend" orient="auto-start-reverse" refX="0.0" refY="0.0" style="overflow:visible;"><path d="M 0.0,0.0 L 5.0,-5.0 L -12.5,0.0 L 5.0,5.0 L 0.0,0.0 z " transform="scale(0.2) rotate(180) translate(12.5,0)"/></marker>
+    <filter id="ripple" filterUnits="userSpaceOnUse" x="0" y="90" width="210" height="58" color-interpolation-filters="sRGB">
+      <feTurbulence type="fractalNoise" baseFrequency="0.02 0.3" numOctaves="2" seed="7" stitchTiles="noStitch" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="3" xChannelSelector="R" yChannelSelector="G"/>
+      <feComponentTransfer>
+        <feFuncR type="table" tableValues="0 .5 1"/><feFuncG type="gamma" amplitude="1" exponent=".9" offset="0"/>
+        <feFuncB type="linear" slope="1.1" intercept="-.02"/><feFuncA type="discrete" tableValues="0 1"/>
+      </feComponentTransfer>
+    </filter>
+    <filter id="filter0_d" primitiveUnits="userSpaceOnUse">
+      <feFlood flood-opacity="0" result="BackgroundImageFix"/>
+      <feMorphology in="SourceAlpha" operator="dilate" radius=".4"/>
+      <feConvolveMatrix order="3" kernelMatrix="1 1 1, 1 2 1, 1 1 1" preserveAlpha="true"/>
+      <feColorMatrix type="saturate" values="0"/><feColorMatrix type="hueRotate" values="20"/><feColorMatrix type="luminanceToAlpha"/>
+      <feBlend mode="multiply" in2="BackgroundImageFix" result="e1"/>
+      <feDiffuseLighting in="SourceAlpha" surfaceScale="1" diffuseConstant="1" lighting-color="#ffe" result="d"><feDistantLight azimuth="45" elevation="60"/></feDiffuseLighting>
+      <feSpecularLighting in="SourceAlpha" specularExponent="20" result="s"><fePointLight x="20" y="-10" z="40"/></feSpecularLighting>
+      <feSpecularLighting><feSpotLight x="0" y="0" z="30" pointsAtX="50" pointsAtY="50" pointsAtZ="0" limitingConeAngle="30"/></feSpecularLighting>
+      <feImage xlink:href="#wave" result="i"/><feTile in="i"/>
+      <feComposite in="SourceGraphic" in2="s" operator="arithmetic" k1="0" k2="1" k3=".2" k4="0"/>
+      <feDropShadow dx="0" dy=".5" stdDeviation=".5 .2" flood-color="#000" flood-opacity=".4"/>
+    </filter>
+    <path id="wave" d="M0 0q2.5-2 5 0t5 0 5 0 5 0T25 0"/>
+    <symbol id="gull" viewBox="0 0 10 4" preserveAspectRatio="none" overflow="visible"><path class="st1" d="M0,3C1,1,3,0,5,3c2-3,4-2,5,0"/></symbol>
+    <font id="keel" horiz-adv-x="512"><font-face font-family="Keel Icons" units-per-em="512" ascent="480" descent="-32"/><missing-glyph horiz-adv-x="256"/>
+      <glyph unicode="&#xf101;" glyph-name="anchor" d="M256 480l64 -64h-32v-320h96l-128 -96l-128 96h96v320h-32z"/><hkern u1="a" u2="v" k="20"/></font>
+    <view id="zoom" viewBox="60 50 90 60"/>
+  </defs>
+
+  <g inkscape:label="Sky" inkscape:groupmode="layer" id="layer1" transform="translate(0,0)">
+    <rect id="dark"
+       style="opacity:1;vector-effect:none;fill:url(#linearGradient823);fill-opacity:1;fill-rule:nonzero;stroke:none;stroke-width:0.26458332;stroke-linecap:butt;stroke-linejoin:miter;stroke-miterlimit:4;stroke-dasharray:none;stroke-dashoffset:0;stroke-opacity:1;paint-order:normal"
+       width="210.00000" height="90" x="0" y="0" />
+    <path sodipodi:type="arc" sodipodi:cx="160" sodipodi:cy="60" sodipodi:rx="12" sodipodi:ry="12" style="fill:#ffd166;mix-blend-mode:screen;isolation:auto"
+       d="m 172,60 c 0,6.627417 -5.37258,12 -12,12 -6.62742,0 -12,-5.372583 -12,-12 0,-6.627417 5.37258,-12 12,-12 6.62742,0 12,5.372583 12,12 z" />
+    <ellipse cx="160" cy="60" rx="30" ry="30" fill="url(#glow) yellow"/>
+    <g fill="#FFF" fill-opacity=".6"><g><g transform="translate(20 18)"><path d="M0 6a5 5 0 105-5 7 7 0 0113 2 4 4 0 11.5 8H2A4.5,4.5,-30,0,1,0,6Z"/></g></g></g>
+    <use href="#gull" x="60" y="22" width="10" height="4"/><use href="#gull" width="7" height="3" transform="translate(75, 28) rotate(-8)"/>
+    <polygon points="12,8 13.2,11.6 17,11.6 14,13.8 15,17.4 12,15.2 9,17.4 10,13.8 7,11.6 10.8,11.6 " class="st0 st0  bob" transform="scale(0.4)"/>
+  </g>
+
+  <g inkscape:label="Sea" inkscape:groupmode="layer" id="layer2" color="#0b6e99" sketch:type="MSLayerGroup">
+    <rect class="st2" y="90" width="100%" height="58" filter="url(#ripple)"/>
+    <g mask="url(#fade)" stroke="white" stroke-width=".4" fill="none" stroke-opacity="50%">
+      <use xlink:href="#wave" x="130" y="98"/><use xlink:href="#wave" x="145" y="106"/><use xlink:href="#wave" x="120" y="116" transform="skewY(1)"/>
+    </g>
+    <g id="quay" transform="matrix(0.99999,1e-7,-1E-7,1,0,-2.5e0)">
+      <path fill="url('#brick')" d="M0,76 L0,76 L48,76 L48,96 l0,0 L0,96 L0,76 Z"/>
+      <rect x="6" y="52" width="26" height="24" rx="1.5" fill="url(#brick2)"/><rect x="10" y="58" width="5" height="6" ry="2" fill="#ffd166" stroke="inherit"/>
+      <g class="crane" stroke="#222222" stroke-width="1px"><line x1="40" y1="76" x2="40" y2="40"/><line x1="40" y1="42" x2="62" y2="48" stroke-dasharray="1, 0.5,2" stroke-dashoffset="-0"/></g>
+      <polyline points="62 48 62 60 60.5 62 63.5 62 62 60" fill="transparent" stroke="black" stroke-width=".4" marker-start="url(#dot)" marker-mid="url(#dot)" marker-end="url(#Arrow1Lend)"/>
+    </g>
+
+    <a href="https://example.com/ferries?from=nh&amp;to=ib" target="_blank" data-name="Ferry link">
+      <g id="ferry" class="bob" filter="url(#filter0_d)" onclick="return true">
+        <path id="hull" fill="#1D3557" d="M72.0001,88.5h58.25l-2.1,4.2c-1.5,3.1-4.2,5.3-8.15,5.3H84.5c-3.2,0-5.9-1.3-7.7-4.1L72,88.5z
+          M80,91.5a.8.8,0,1,0,1.6,0,.8.8,0,1,0-1.6,0z m6,0 a0.8 0.8 0 1 0 1.6 0 0.8 0.8 0 1 0 -1.6 0 Z"/>
+        <path class="st0" d="M82 88.5V80H118V88.5M88 80v-6h22l3 6"/>
+        <path class="st1" d="M90 84h3m2 0h3m2 0h3m2 0h3"/><path class="st1" d="M92 77 l4 0 4 0 4 0"/>
+        <path d="M100 74C100 72 100 70 100 66S100 62 100 60" stroke="#222" fill="none"/>
+        <g id="flag"><path d="M100 60l7 1.5.5.5-.5.5-7 1.5z" fill="RED"><animateTransform attributeName="transform" attributeType="XML" type="skewY" values="0;-2;0" dur="2s" additive="sum" repeatCount="indefinite"/></path></g>
+        <g clip-path="url(#clip1)"><rect x="70" y="94" width="64" height="6" fill="#e63946"/></g>
+      </g>
+    </a>
+
+    <circle r="1.2" fill="orange"><animateMotion dur="20s" rotate="auto" repeatCount="indefinite" keyPoints="0;1;0" keyTimes="0;.5;1" calcMode="linear"><mpath xlink:href="#course"/></animateMotion></circle>
+    <path id="course" d="M20 130Q60 110 100 128T190 120" fill="none" stroke="#fff" stroke-width=".3" pathLength="100" stroke-dasharray="2">
+      <animate attributeName="opacity" from="1" to=".2" begin="ferry.click+1s; 0s" dur="1.5s" fill="freeze" calcMode="spline" keyTimes="0;1" keySplines=".4 0 .2 1"/>
+      <set attributeName="visibility" to="hidden" begin="indefinite"/>
+    </path>
+    <image x="190" y="128" width="12" height="12" clip-path="url(#clip0)" preserveAspectRatio="xMinYMin slice" style="image-rendering:pixelated"
+       xlink:href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAE0lEQVR42mPgzpv55fFBBiAGsgAy
+pAdVT5g3qwAAAABJRU5ErkJggg=="/>
+    <svg x="170" y="8" width="30" height="30" viewBox="-12 -12 24 24"><g stroke="#fff" stroke-width=".5" fill="none"><circle r="10"/><path d="M0-11V11M-11 0H11"/></g><path d="M0-9 2 0 0 9-2 0z" fill="#fff"/></svg>
+  </g>
+
+  <g id="Labels" font-family="sans-serif" text-rendering="geometricPrecision">
+    <text xml:space="preserve" x="8" y="140" style="font-style:normal;font-weight:bold;font-size:7.05555534px;line-height:1.25;font-family:sans-serif;-inkscape-font-specification:'sans-serif Bold';letter-spacing:0px;word-spacing:0px;fill:#ffffff"><tspan sodipodi:role="line" id="tspan1" x="8" y="136">Nordhavn  &#8594;  Île Basse</tspan><tspan sodipodi:role="line" x="8" y="144" style="font-weight:normal">45&#160;min &amp; back</tspan></text>
+    <text transform="matrix(1 0 0 1 84 86.2)" class="st4 st0" textLength="30" lengthAdjust="spacingAndGlyphs">KITTIWAKE</text>
+    <text x="150 154 158" y="142" dx="0 .5" dy="0,-1,1" rotate="-5 0 5" font-size="5" fill="#fff" dominant-baseline="middle" text-decoration="underline">港口N</text>
+    <text x="204" y="50" writing-mode="tb" font-size="4pt" fill="#fff" direction="ltr" unicode-bidi="embed"> </text>
+    <flowRoot xml:space="preserve"><flowRegion><rect width="10" height="5"/></flowRegion><flowPara>Only one editor shows this</flowPara></flowRoot>
+    <switch>
+      <foreignObject requiredExtensions="http://www.w3.org/1999/xhtml" x="110" y="4" width="50" height="14"><div xmlns="http://www.w3.org/1999/xhtml" style="font:4px sans-serif;color:#fff">Last boat <b>18:45</b><br/></div></foreignObject>
+      <text systemLanguage="nb, nn" x="110" y="10" font-size="4">Siste båt 18.45</text>
+      <text requiredFeatures="http://www.w3.org/TR/SVG11/feature#Text" x="110" y="10" font-size="4">Last boat 18:45</text>
+    </switch>
+  </g>
+
+  <g display="none" id="Guides_1_"><rect width="210" height="148" fill="none" stroke="magenta"/></g>
+  <circle cx="5" cy="5" r="0"/><path d=""/><path d="M3 3"/><rect width="4" height="4" opacity="0"/><rect x="-50" y="-50" width="10" height="10" fill=""/>
+  <defs/><g id=""/><svg:g visibility="hidden"><svg:line x2="1"/></svg:g>
+  <script type="text/ecmascript"><![CDATA[
+    var seen = 0; if (seen < 1 && document.getElementById) seen++;
+  ]]></script>
+</svg>

@@ -1,0 +1,16 @@
+---
+import Layout from './view.jsx';
+import type { GetStaticPaths } from 'astro';
+interface Props { title: string; crops?: string[] }
+export const getStaticPaths = (() => [{ params: { bed: 'north' } }]) satisfies GetStaticPaths;
+const { title, crops = ['leek', 'kale'] } = Astro.props as Props;
+const sown = await Promise.resolve(crops.length);
+---
+<Layout title={title} client:visible>
+  <h1 class:list={['title', { many: sown > 1 }]}>{title}</h1>
+  {sown > 0 ? <ul>{crops.map((crop) => <li data-crop={crop}>{crop}</li>)}</ul> : <p>Fallow</p>}
+  <Fragment set:html={'<b>raw</b>'} />
+  <slot name="aside"><em>nothing</em></slot>
+</Layout>
+<style define:vars={{ sown }}>h1 { font-size: calc(1rem * var(--sown)); } :global(li) { margin: 0; }</style>
+<script>document.querySelector('h1')?.addEventListener('click', () => console.log('hello'));</script>

@@ -1,0 +1,17 @@
+// Settings of the greenhouse
+{
+  name: 'North house',
+  "owner": "Ann \"Bo\" Lee",
+  $id: 0x2A,
+  heat: { least: -2.5, most: +31., step: .5, off: Infinity, unknown: NaN },
+  /* In the order in which they are watered */
+  beds: [
+    { crop: 'leek', rows: 4, sown: '2001-03-04', },
+    { crop: "kale", rows: 2, notes: 'likes it cool,\
+ hates the wind', },
+    { crop: 'tomate à farcir', rows: 1e1, tags: [], extra: {} },
+  ],
+  valves: [true, false, null, [1, [2, [3, [4]]]]],
+  'key with spaces': '\t\n\x41\0',
+  ünï: 5e-3,
+}

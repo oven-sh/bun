@@ -1,0 +1,60 @@
+{"time":"2025-03-01T06:00:00Z","level":"info","event":"start","version":"2.3.1","pid":412}
+{"time":"2025-03-01T06:00:01Z","level":"debug","event":"config","file":"config.yaml","keys":31}
+{"time":"2025-03-01T06:00:01Z","level":"info","event":"listen","port":8080,"tls":false}
+{"time":"2025-03-01T06:15:00Z","level":"info","event":"reading","shelf":"north","celsius":9.5,"humidity":28}
+{"time":"2025-03-01T06:15:00Z","level":"info","event":"reading","shelf":"south","celsius":13.75,"humidity":35}
+{"time":"2025-03-01T06:15:00Z","level":"info","event":"reading","shelf":"cold","celsius":-1.25,"humidity":null}
+{"time":"2025-03-01T08:02:11Z","level":"info","event":"request","method":"GET","path":"/","status":200,"ms":4}
+{"time":"2025-03-01T08:02:11Z","level":"info","event":"request","method":"GET","path":"/style.css","status":200,"ms":1}
+{"time":"2025-03-01T08:02:12Z","level":"info","event":"request","method":"GET","path":"/image.svg","status":304,"ms":0}
+{"time":"2025-03-01T08:02:40Z","level":"info","event":"request","method":"GET","path":"/seeds?family=legume&page=1","status":200,"ms":12}
+{"time":"2025-03-01T08:03:05Z","level":"info","event":"request","method":"GET","path":"/seeds/1","status":200,"ms":7}
+{"time":"2025-03-01T08:03:59Z","level":"info","event":"loan","seed":1,"member":7,"grams":20,"tags":["climbing","edible"]}
+{"time":"2025-03-01T08:04:00Z","level":"info","event":"request","method":"POST","path":"/loans","status":201,"ms":33}
+{"time":"2025-03-01T08:11:27Z","level":"warn","event":"request","method":"GET","path":"/seeds/999","status":404,"ms":2}
+{"time":"2025-03-01T08:30:00Z","level":"debug","event":"cache","hits":41,"misses":9,"ratio":0.82}
+{"time":"2025-03-01T09:12:45Z","level":"info","event":"join","member":119,"newsletter":true,"plot":{"size":12.5,"soil":"loam"}}
+{"time":"2025-03-01T09:12:46Z","level":"info","event":"mail","to":"member119@example.com","subject":"Welcome!","queued":true}
+{"time":"2025-03-01T09:40:18Z","level":"info","event":"search","query":"Grünkohl","found":1}
+{"time":"2025-03-01T09:40:31Z","level":"info","event":"search","query":"mâche","found":1}
+{"time":"2025-03-01T09:41:02Z","level":"info","event":"search","query":"\"blue\" potato","found":0}
+{"time":"2025-03-01T10:00:00Z","level":"info","event":"door","open":true}
+{"time":"2025-03-01T10:05:09Z","level":"info","event":"loan","seed":4,"member":12,"grams":1,"tags":[]}
+{"time":"2025-03-01T10:07:50Z","level":"info","event":"loan","seed":2,"member":54,"grams":4,"tags":["root"]}
+{"time":"2025-03-01T10:09:33Z","level":"warn","event":"loan","seed":3,"member":88,"grams":1.5,"refused":"out of stock"}
+{"time":"2025-03-01T10:15:00Z","level":"info","event":"reading","shelf":"north","celsius":10.25,"humidity":29}
+{"time":"2025-03-01T10:15:00Z","level":"info","event":"reading","shelf":"south","celsius":15,"humidity":36}
+{"time":"2025-03-01T10:15:00Z","level":"info","event":"reading","shelf":"cold","celsius":-0.5,"humidity":null}
+{"time":"2025-03-01T10:22:14Z","level":"info","event":"return","seed":8,"member":102,"grams":61.5,"note":"from three plants"}
+{"time":"2025-03-01T10:22:58Z","level":"info","event":"label","text":"squash-2024\n61.5 g","copies":2}
+{"time":"2025-03-01T10:23:01Z","level":"error","event":"label","error":{"code":"E_PAPER","message":"Out of labels","retry":true}}
+{"time":"2025-03-01T10:26:44Z","level":"info","event":"label","text":"squash-2024\n61.5 g","copies":2}
+{"time":"2025-03-01T10:41:20Z","level":"info","event":"return","seed":1,"member":31,"grams":120,"note":""}
+{"time":"2025-03-01T10:58:02Z","level":"info","event":"donation","amount":5,"currency":"EUR"}
+{"time":"2025-03-01T11:03:37Z","level":"info","event":"loan","seed":7,"member":119,"grams":0.25,"tags":["herb"]}
+{"time":"2025-03-01T11:20:00Z","level":"debug","event":"cache","hits":310,"misses":22,"ratio":0.934}
+{"time":"2025-03-01T11:45:16Z","level":"info","event":"search","query":"紫蘇","found":1}
+{"time":"2025-03-01T12:00:00Z","level":"info","event":"door","open":false}
+{"time":"2025-03-01T12:00:05Z","level":"info","event":"summary","loans":4,"returns":2,"top":[{"seed":1,"count":2},{"seed":4,"count":1}]}
+{"time":"2025-03-01T13:31:48Z","level":"info","event":"request","method":"GET","path":"/feed.xml","status":200,"ms":9}
+{"time":"2025-03-01T13:52:07Z","level":"info","event":"request","method":"HEAD","path":"/table.csv","status":200,"ms":1}
+{"time":"2025-03-01T14:15:00Z","level":"info","event":"reading","shelf":"north","celsius":11,"humidity":30}
+{"time":"2025-03-01T14:15:00Z","level":"warn","event":"reading","shelf":"south","celsius":19.5,"humidity":41,"limit":40}
+{"time":"2025-03-01T14:15:00Z","level":"info","event":"reading","shelf":"cold","celsius":0,"humidity":null}
+{"time":"2025-03-01T14:15:02Z","level":"info","event":"mail","to":"board@example.com","subject":"Humidity > 40 %","queued":true}
+{"time":"2025-03-01T15:08:51Z","level":"info","event":"request","method":"PUT","path":"/seeds/3","status":200,"ms":18}
+{"time":"2025-03-01T15:09:30Z","level":"info","event":"request","method":"DELETE","path":"/loans/77","status":204,"ms":11}
+{"time":"2025-03-01T16:44:12Z","level":"error","event":"request","method":"POST","path":"/loans","status":500,"ms":1503,"error":{"code":"E_LOCK","message":"database is locked","retry":true}}
+{"time":"2025-03-01T16:44:14Z","level":"info","event":"request","method":"POST","path":"/loans","status":201,"ms":29}
+{ "time": "2025-03-01T17:00:00Z", "level": "info", "event": "note", "text": "written by hand, with spaces" }
+{"time":"2025-03-01T17:30:00Z","level":"debug","event":"memory","bytes":4.8e7,"limit":134217728}
+{"time":"2025-03-01T18:15:00Z","level":"info","event":"reading","shelf":"north","celsius":10.5,"humidity":29}
+{"time":"2025-03-01T18:15:00Z","level":"info","event":"reading","shelf":"south","celsius":14.25,"humidity":38}
+{"time":"2025-03-01T18:15:00Z","level":"info","event":"reading","shelf":"cold","celsius":-1,"humidity":null}
+{"time":"2025-03-01T19:02:26Z","level":"info","event":"search","query":"café 🌱","found":0}
+{"time":"2025-03-01T20:10:41Z","level":"warn","event":"input","raw":"tab\t back\\slash \/ \b\f\u0007","accepted":false}
+{"time":"2025-03-01T21:00:00Z","level":"info","event":"export","files":["data.json","table.csv"],"bytes":[8123,6540]}
+{"time":"2025-03-01T22:15:00Z","level":"info","event":"reading","shelf":"north","celsius":9.75,"humidity":28}
+{"time":"2025-03-02T02:30:00Z","level":"info","event":"backup","ok":true,"took":{"read":0.41,"write":1.07},"meta":{}}
+{"time":"2025-03-02T02:30:02Z","level":"debug","event":"rotate","kept":7,"removed":1}
+{"time":"2025-03-02T05:59:59Z","level":"info","event":"stop","signal":"SIGTERM","uptime":86399}

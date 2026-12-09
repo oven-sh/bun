@@ -1,0 +1,35 @@
+// for in, hot, while things change
+const N = 3000, run = (name, f) => { let was, out = []; for (let i = 0; i < N; i++) { let r; try { r = JSON.stringify(f(i)); } catch (e) { r = String(e); } if (r !== was) out.push(i + "=" + (was = r)); } console.log(name, out.join(" ; ")); };
+const mk = () => ({ a: 1, b: 2, c: 3 }), late = i => i > 2000;
+run("plain", i => { const r = []; for (const k in mk()) r.push(k); return r; });
+run("values", i => { const o = mk(); let t = 0; for (const k in o) t += o[k]; return t; });
+run("empty", i => { let t = 0; for (const k in {}) t++; return t; });
+run("first only", i => { for (const k in (late(i) ? {} : mk())) return k; return null; });
+run("delete ahead", i => { const o = mk(), r = []; for (const k in o) { if (late(i)) delete o.c; r.push(k, o[k]); } return r; });
+run("delete this", i => { const o = mk(), r = []; for (const k in o) { if (late(i)) delete o[k]; r.push(k, o[k], Object.hasOwn(o, k), o.hasOwnProperty(k), k in o); } return r; });
+run("add", i => { const o = mk(), r = []; for (const k in o) { if (late(i)) o[k + k] = 1; r.push(k); } return [r, o]; });
+run("hide ahead", i => { const o = mk(), r = []; for (const k in o) { if (late(i)) Object.defineProperty(o, "c", { enumerable: false }); r.push(k); } return r; });
+run("getter ahead", i => { const o = mk(), r = []; for (const k in o) { if (late(i)) Object.defineProperty(o, "c", { get: () => "g" }); r.push(o[k]); } return r; });
+run("other", i => { const o = mk(), p = late(i) ? { c: 9, a: 8 } : mk(), r = []; for (const k in o) r.push(p[k], Object.hasOwn(p, k)); return r; });
+run("other kinds", i => { const o = mk(), p = i < 1000 ? mk() : i < 1500 ? [1] : i < 2000 ? "s" : i < 2500 ? new Proxy(mk(), { get: () => 7 }) : null, r = []; for (const k in o) r.push(p[k]); return r; });
+run("over kinds", i => { const o = i < 500 ? mk() : i < 1000 ? [5, 6] : i < 1300 ? "ab" : i < 1600 ? null : i < 1900 ? undefined : i < 2200 ? 5 : i < 2500 ? Object.create(mk()) : i < 2700 ? new Proxy(mk(), {}) : new Uint8Array(2), r = []; for (const k in o) r.push(k, o[k]); return r; });
+run("shapes", i => { const o = [mk(), { x: 1 }, { 1: 1, 0: 0, z: 2 }, { get g() { return 4; }, h: 1 }, { [Symbol.iterator]: 1, s: 2 }][i % 7 % 5], r = []; for (const k in o) r.push(k, o[k]); return r.length > 0; });
+run("nested", i => { const o = mk(), r = []; for (const a in o) for (const b in o) r.push(a + b + o[a] + o[b]); return r; });
+run("nested other", i => { const o = { p: mk(), q: late(i) ? { z: 1 } : mk() }, r = []; for (const a in o) for (const b in o[a]) r.push(o[a][b]); return r; });
+run("break continue", i => { const o = mk(), r = []; out: for (let n = 0; n < 2; n++) for (const k in o) { if (k === "a") continue; if (k === "c" && late(i)) continue out; if (k === "c") break; r.push(k); } return r; });
+run("closures", i => { const o = mk(), r = []; for (const k in o) r.push(() => k + o[k]); return r.map(f => f()); });
+run("throws", i => { const o = mk(), r = []; try { for (const k in o) { try { if (late(i) && k === "b") throw k; r.push(k); } catch (e) { r.push("c" + e); if (i > 2500) throw e; } } } catch (e) { r.push("out"); } finally { r.push("f"); } return r; });
+run("leaves", i => { const o = mk(); let t = 0; for (const k in o) t += late(i) && k === "b" ? "x" : o[k]; return t; });
+function* g(o) { for (const k in o) yield k + o[k]; } run("yields", i => { const o = mk(), it = g(o), r = [it.next().value]; if (late(i)) delete o.b; return [...r, ...it]; });
+run("copy", i => { const o = late(i) ? { ...mk(), d: 4, e: 5, f: 6, g: 7, h: 8, i: 9 } : mk(), t = {}; for (const k in o) t[k] = o[k]; return t; });
+run("copy over", i => { const o = mk(), t = late(i) ? { b: 0 } : {}; if (i > 2500) Object.freeze(t); for (const k in o) t[k] = o[k]; return t; });
+run("copy setter", i => { if (i === 2000) Object.defineProperty(Object.prototype, "b", { set(v) { this.z = v; }, configurable: true }); const o = { a: 1, ["b"]: 2 }, t = {}; for (const k in o) t[k] = o[k]; if (i === 2500) delete Object.prototype.b; return t; });
+run("write", i => { const o = mk(); if (late(i)) Object.defineProperty(o, "b", { writable: false }); for (const k in o) o[k] = o[k] * 2; return o; });
+run("inherits late", i => { if (i === 2000) Object.prototype.up = 1; const r = []; for (const k in mk()) r.push(k); if (i === 2500) delete Object.prototype.up; return r; });
+run("proto moves", i => { const o = mk(), r = []; for (const k in o) { if (late(i) && k === "a") Object.setPrototypeOf(o, { q: 1 }); r.push(k); } return r; });
+{ const d = {}; for (let k = 0; k < 200; k++) d["k" + k] = k; run("dictionary", i => { if (i === 1000) d.more = 1; if (i === 1500) delete d.k3; let t = 0, n = 0; for (const k in d) { if (i === 2000 && n === 0) d.grown = 5; if (i === 2500 && n === 0) delete d.k199; t += d[k]; n++; } return [t, n]; }); }
+class C { x = 1; #p = 2; y = 3; static has(o) { return #p in o; } } run("instance", i => { const o = new C(), r = []; for (const k in o) r.push(k, o[k]); return r; });
+run("var and member", i => { const o = mk(), t = {}; var k; for (k in o); for (t.k in o); return [k, t]; });
+run("reassigned", i => { let o = mk(); const r = []; for (const k in o) { r.push(o[k]); if (late(i)) o = { a: 0, b: 7, c: 8 }; } return r; });
+const isEmpty = o => { for (const k in o) if (Object.hasOwn(o, k)) return false; return true; }; run("isEmpty", i => [isEmpty({}), isEmpty(mk()), isEmpty(late(i) ? Object.create(mk()) : {})]);
+(async () => { const r = []; for (let i = 0; i < N; i++) { const o = mk(); let t = ""; for (const k in o) { t += k + (await o[k]); if (late(i)) delete o.c; } if (r.at(-1) !== t) r.push(t); } console.log("awaits", r.join()); })();

@@ -1,0 +1,33 @@
+# Messages of the lending desk
+msgid ""
+msgstr ""
+"Language: de\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#. Above the list
+#: desk.js:12 desk.js:40
+msgid "Tools"
+msgstr "Werkzeuge"
+
+#, javascript-format
+msgid "%d day"
+msgid_plural "%d days"
+msgstr[0] "%d Tag"
+msgstr[1] "%d Tage"
+
+msgctxt "verb"
+msgid "Return"
+msgstr "Zurückgeben"
+
+#, fuzzy
+#| msgid "Hello"
+msgid ""
+"Hello \"%s\",\n"
+"welcome back."
+msgstr ""
+"Hallo „%s“,\n"
+"willkommen zurück."
+
+#~ msgid "Gone"
+#~ msgstr "Fort"

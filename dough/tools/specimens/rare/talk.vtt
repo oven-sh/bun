@@ -1,0 +1,18 @@
+WEBVTT - On bees
+
+NOTE The sound is poor at first.
+
+STYLE
+::cue(v[voice="Ann"]) { color: yellow }
+
+1
+00:00:01.000 --> 00:00:04.200 line:90% align:start
+<v Ann>A colony has <i>one</i> queen.
+
+2
+00:00:04.500 --> 00:00:08.000
+<v Bo>And how many <c.loud>workers</c>?
+Tens of <00:00:06.000>thousands &amp; more.
+
+01:02:03.040 --> 01:02:05.000 position:10%,line-left size:35%
+The end.

@@ -1,0 +1,153 @@
+# Settings of the seed library's web service.
+---
+name: seed-library
+version: 2.3.1
+description: Lends seeds in spring and takes
+  them back in autumn.
+homepage: https://example.com/library
+enabled: true
+maintenance: false
+owner: ~
+retired:
+released: 2025-03-03
+updated: 2025-03-03T08:15:30Z
+
+server:
+  host: 0.0.0.0
+  port: 8080
+  timeout: 2.5
+  max_body: 1.0e+6
+  backlog: -1
+  umask: 0o22
+  color: 0xFF8800
+  limit: .inf
+  tls:
+    enabled: false
+    certificate: null
+    ciphers: []
+  headers: {}
+  cors: { origins: ["https://example.com", "https://shop.example.com"], max_age: 600 }
+
+defaults: &defaults
+  adapter: sqlite
+  pool: 5
+  retries: &retries 3
+  options: &options
+    - foreign_keys
+    - wal
+
+databases:
+  development:
+    <<: *defaults
+    file: data/development.db
+  test:
+    <<: *defaults
+    file: ":memory:"
+    pool: 1
+  production:
+    <<: *defaults
+    adapter: postgres
+    url: "postgres://library@db.example.com:5432/seeds?sslmode=require"
+    options: *options
+
+strings:
+  plain: sow twice as deep as the seed is thick
+  single: 'it''s a # sign, not a comment'
+  double: "tab\there, newline\nthere, quote \", slash \\, é \x41 \U0001F331"
+  folded double: "one long line \
+    without a break"
+  empty: ""
+  looks_like_number: "0042"
+  looks_like_bool: 'yes'
+  forced: !!str 2025
+  whole: !!float 7.0
+  counted: !!int "12"
+  colon: a:b and http://example.com:80/
+  unicode: Größe, café, Ελλάδα, 種子
+  "quoted key": 1
+  42: the key is a number
+  ? explicit key
+  : explicit value
+
+messages:
+  welcome: |
+    Dear member,
+
+      your seeds are ready.
+    See you on Saturday.
+  footer: >
+    This message was sent because
+    you joined the library.
+
+    Reply to stop.
+  stripped: |-
+    no newline at the end
+  kept: >+
+    newlines stay
+
+  indented: |2
+      two extra spaces
+    none here
+
+shelves:
+  - id: north
+    label: North wall
+    drawers: [1, 2, 3, 5, 8]
+    humidity: { min: 20, max: 35.5 }
+  - id: south
+    label: South wall # warmer in summer
+    drawers:
+      - 13
+      - 21
+    humidity:
+      min: 25
+      max: 40
+  - { id: cold, label: Fridge, drawers: [], humidity: null }
+  -
+    id: attic
+    label: "Attic: overflow"
+    drawers: [
+      34, 55,
+      89,
+      ]
+
+grid:
+  - [bean, bean, kale]
+  - - beet
+    - ~
+    - squash
+  - []
+
+schedule:
+- name: backup
+  cron: "30 2 * * *"
+  steps:
+  - run: stock export --all > backup.json
+  - run: |
+      gzip backup.json
+      echo "done: $?"
+    retries: *retries
+- name: reminders
+  cron: '0 9 * * 1'
+  when: { months: [3, 4, 5], dry_run: no }
+  env:
+    TEMPLATE: ${TEMPLATE_DIR}/reminder.hbs
+    GREETING: "@all"
+
+logging:
+  level: info
+  outputs:
+    - type: console
+      colors: true
+    - type: file
+      path: logs/library.log
+      rotate: { size: 10MB, keep: 7 }
+
+families:
+  legume: [bean, pea, clover]
+  brassica: [kale, mustard]
+  allium: [garlic, onion]
+
+features: !!map
+  labels: true
+  waiting_list: false

@@ -1,0 +1,250 @@
+{
+  "library": "Example Seed Library",
+  "version": 3,
+  "exported": "2025-03-03T08:15:30.250Z",
+  "complete": true,
+  "previous": null,
+  "homepage": "https:\/\/example.com\/library",
+  "location": {
+    "type": "Point",
+    "coordinates": [8.125, 47.5],
+    "elevation": 412,
+    "address": {
+      "street": "12 Garden Lane",
+      "building": "The shed behind the hall",
+      "postcode": "00420",
+      "country": "XX"
+    }
+  },
+  "statistics": {
+    "varieties": 240,
+    "members": 118,
+    "grams": 15382.75,
+    "balance": -42.5,
+    "germination": 0.875,
+    "smallest": 1.5e-4,
+    "pollen": 2E+9,
+    "round": 10.0,
+    "zero": 0,
+    "largest": 9007199254740991
+  },
+  "seeds": [
+    {
+      "id": 1,
+      "name": "Runner bean",
+      "family": "legume",
+      "price": 2.8,
+      "grams": 40,
+      "stock": 12,
+      "organic": true,
+      "sow": { "from": 5, "to": 7 },
+      "tags": ["climbing", "edible", "bees"],
+      "notes": "Needs poles.\nScarlet flowers.",
+      "parent": null
+    },
+    {
+      "id": 2,
+      "name": "Beetroot",
+      "family": "amaranth",
+      "price": 1.95,
+      "grams": 8,
+      "stock": 3,
+      "organic": true,
+      "sow": { "from": 4, "to": 7 },
+      "tags": ["root", "edible"],
+      "notes": "Soak for an hour; \"slow to bolt\".",
+      "parent": null
+    },
+    {
+      "id": 3,
+      "name": "Cornflower",
+      "family": "aster",
+      "price": 2.4,
+      "grams": 1.5,
+      "stock": 0,
+      "organic": false,
+      "sow": { "from": 3, "to": 5 },
+      "tags": ["bees"],
+      "notes": "",
+      "parent": null
+    },
+    {
+      "id": 4,
+      "name": "Kale",
+      "family": "brassica",
+      "price": 2.1,
+      "grams": 2,
+      "stock": 25,
+      "organic": true,
+      "sow": { "from": 4, "to": 6 },
+      "tags": [],
+      "notes": "Sweeter after frost (below 0 °C).",
+      "parent": null
+    },
+    {
+      "id": 5,
+      "name": "Grünkohl, tall",
+      "family": "brassica",
+      "price": 2.1,
+      "grams": 2,
+      "stock": 7,
+      "organic": true,
+      "sow": { "from": 5, "to": 6 },
+      "tags": ["winter", "edible"],
+      "notes": "Größe: über 1 m",
+      "parent": 4
+    },
+    {
+      "id": 6,
+      "name": "Mâche",
+      "family": "honeysuckle",
+      "price": 1.75,
+      "grams": 3.25,
+      "stock": 14,
+      "organic": false,
+      "sow": { "from": 8, "to": 9 },
+      "tags": ["salad", "winter"],
+      "notes": "drawer\tB\\4",
+      "parent": null
+    },
+    {
+      "id": 7,
+      "name": "Shiso (紫蘇)",
+      "family": "mint",
+      "price": 3.5,
+      "grams": 0.5,
+      "stock": 2,
+      "organic": true,
+      "sow": { "from": 4, "to": 5 },
+      "tags": ["herb"],
+      "notes": "Chill first 🌱 then sow 🌱",
+      "parent": null
+    },
+    {
+      "id": 8,
+      "name": "Winter squash",
+      "family": "cucurbit",
+      "price": 3.2,
+      "grams": 15,
+      "stock": 9,
+      "organic": false,
+      "sow": { "from": 5, "to": 6 },
+      "tags": ["trailing", "edible", "stores"],
+      "notes": "Keep 500 m from other squashes <or> tie the flowers & pollinate by hand.",
+      "parent": null
+    }
+  ],
+  "loans": [
+    { "seed": 1, "member": 7, "grams": 20, "date": "2024-04-06", "returned": true },
+    { "seed": 1, "member": 31, "grams": 40, "date": "2024-04-13", "returned": false },
+    { "seed": 2, "member": 7, "grams": 4, "date": "2024-04-06", "returned": true },
+    { "seed": 3, "member": 88, "grams": 1.5, "date": "2024-03-16", "returned": true },
+    { "seed": 4, "member": 12, "grams": 1, "date": "2024-04-20", "returned": null },
+    { "seed": 5, "member": 54, "grams": 2, "date": "2024-05-04", "returned": false },
+    { "seed": 8, "member": 102, "grams": 7.5, "date": "2024-05-11", "returned": true },
+    { "seed": 6, "member": 31, "grams": 3.25, "date": "2024-08-24", "returned": false }
+  ],
+  "shelves": {
+    "north": {
+      "label": "North wall",
+      "climate": { "celsius": 9.5, "humidity": 28 },
+      "drawers": [
+        { "number": 1, "seeds": [1, 8] },
+        { "number": 2, "seeds": [4, 5] },
+        { "number": 3, "seeds": [] }
+      ]
+    },
+    "south": {
+      "label": "South wall",
+      "climate": { "celsius": 14, "humidity": 35 },
+      "drawers": [{ "number": 4, "seeds": [2, 3, 6] }]
+    },
+    "cold": {
+      "label": "Fridge",
+      "climate": { "celsius": -1.25, "humidity": null },
+      "drawers": [{ "number": 5, "seeds": [7] }]
+    },
+    "attic": {}
+  },
+  "rainfall": {
+    "unit": "mm",
+    "years": [2022, 2023, 2024],
+    "months": [
+      [61, 48.5, 55, 70, 92, 104, 88, 97.5, 73, 66, 71, 80],
+      [54, 39, 83, 91, 120, 46, 112, 130, 52, 79, 141, 118],
+      [77, 62, 58.25, 85, 149, 133, 69, 41, 128, 95, 38, 64]
+    ]
+  },
+  "families": {
+    "name": "plants",
+    "children": [
+      {
+        "name": "monocots",
+        "children": [
+          { "name": "allium", "children": [{ "name": "garlic" }, { "name": "leek" }] },
+          { "name": "grasses", "children": [{ "name": "maize" }] }
+        ]
+      },
+      {
+        "name": "eudicots",
+        "children": [
+          {
+            "name": "rosids",
+            "children": [
+              { "name": "legume", "children": [] },
+              { "name": "brassica", "children": [] },
+              { "name": "cucurbit", "children": [] }
+            ]
+          },
+          {
+            "name": "asterids",
+            "children": [
+              { "name": "aster", "children": [] },
+              { "name": "mint", "children": [] }
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "translations": {
+    "en": { "seed": "seed", "borrow": "Borrow", "thanks": "Thank you!" },
+    "de": { "seed": "Samen", "borrow": "Ausleihen", "thanks": "Danke schön!" },
+    "fr": { "seed": "graine", "borrow": "Emprunter", "thanks": "Merci !" },
+    "el": { "seed": "σπόρος", "borrow": "Δανεισμός", "thanks": "Ευχαριστώ!" },
+    "ja": { "seed": "種", "borrow": "借りる", "thanks": "ありがとう" },
+    "ar": { "seed": "بذرة", "borrow": "استعارة", "thanks": "شكرا" }
+  },
+  "events": [
+    {
+      "type": "swap",
+      "title": "Spring seed swap",
+      "start": "2025-03-15T10:00:00+01:00",
+      "free": true,
+      "seats": 40
+    },
+    {
+      "type": "course",
+      "title": "Saving seed, step by step",
+      "start": "2025-09-06T14:00:00+02:00",
+      "free": false,
+      "fee": { "amount": "12.00", "currency": "EUR" },
+      "sessions": [
+        { "week": 1, "topic": "Choosing plants" },
+        { "week": 2, "topic": "Drying and cleaning" },
+        { "week": 3, "topic": "Storage" }
+      ]
+    },
+    {
+      "type": "closure",
+      "title": "Winter break",
+      "start": "2025-12-20",
+      "reason": null
+    }
+  ],
+  "opening-hours": { "wed": ["16:00", "19:00"], "sat": ["10:00", "12:00"] },
+  "flags": [true, false, false, true],
+  "mixed": [1, "two", 3.0, false, { "five": 5 }],
+  "letter": "Dear member,\r\n\r\nyour seeds are ready.\r\n",
+  "compact":{"a":1,"b":[2,3],"c":{"d":"e"}}
+}

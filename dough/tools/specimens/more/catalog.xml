@@ -1,0 +1,253 @@
+<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<?xml-stylesheet href="https://example.com/catalog.xsl" type="text/xsl" media="screen"?>
+<?xml-model href="https://example.com/catalog.rnc" type="application/relax-ng-compact-syntax"?>
+<!-- Exported from the shop of a ship chandler. Do not edit by hand. -->
+<!DOCTYPE catalog [
+  <!-- structure -->
+  <!ELEMENT catalog ANY>
+  <!ELEMENT section (title, (product | section)*, note?)>
+  <!ELEMENT product (name+, description?, price*, (stock | discontinued), spec*, related?)>
+  <!ELEMENT title (#PCDATA)>
+  <!ELEMENT name (#PCDATA)>
+  <!ELEMENT description (#PCDATA | em | br | ref)*>
+  <!ELEMENT br EMPTY>
+  <!ATTLIST catalog
+      version  CDATA    #FIXED "2.1"
+      updated  CDATA    #REQUIRED>
+  <!ATTLIST product
+      id       ID                   #REQUIRED
+      status   (new|active|retired) "active"
+      tags     NMTOKENS             #IMPLIED>
+  <!ATTLIST related to IDREFS #REQUIRED>
+  <!ATTLIST picture format NOTATION (png | svg) #IMPLIED>
+  <!NOTATION png PUBLIC "-//EXAMPLE//NOTATION Portable Network Graphics//EN">
+  <!NOTATION svg SYSTEM "image/svg+xml">
+  <!-- text that repeats -->
+  <!ENTITY company "Example Chandlery">
+  <!ENTITY street  'Quay Street 4, "the blue house"'>
+  <!ENTITY nbsp    "&#160;">
+  <!ENTITY sign    "&company; &#x2014; since 1958">
+  <!ENTITY rule    '<hr class="thin"/>'>
+]>
+
+<catalog xmlns="https://example.com/ns/catalog"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xmlns:xs="http://www.w3.org/2001/XMLSchema"
+         xmlns:xi="http://www.w3.org/2001/XInclude"
+         xmlns:xlink="http://www.w3.org/1999/xlink"
+         xmlns:dc="http://purl.org/dc/elements/1.1/"
+         xmlns:h="http://www.w3.org/1999/xhtml"
+         xmlns:erp="urn:example:erp:v4"
+         xsi:schemaLocation="https://example.com/ns/catalog https://example.com/catalog.xsd
+                             urn:example:erp:v4 https://example.com/erp.xsd"
+         xml:lang="en" xml:base="https://shop.example.com/"
+         version="2.1" updated="2025-03-03T06:12:09.250+01:00">
+
+	<header>
+		<dc:title>Rope, paint &amp; brass</dc:title>
+		<dc:date xsi:type="xs:date">2025-03-03</dc:date>
+		<dc:subject>boats</dc:subject>
+		<dc:publisher xsi:nil="true"/>
+		<dc:subject>hardware</dc:subject>
+		<erp:export erp:batch="000417" batch="417" erp:full = 'true' host
+			=
+			"erp-01.example.com" />
+		<?page break?>
+		<?empty?>
+		<?php if ($draft && $count > 1) { echo "<draft/>"; } ?>
+	</header>
+
+  <section xml:id="rope">
+    <title>Rope and cord</title>
+    <product id="p1001" status="new" tags="rope  outdoor
+             best-seller">
+      <name>Braided line, 8&#x202F;mm</name>
+      <name xml:lang="nb">Flettet tau, 8 mm</name>
+      <name xml:lang="ja">編みロープ</name>
+      <description>Soft in the hand and <em>kind to winches</em>.<br/>Sold by the metre; see <ref to="p1002">the whipping twine</ref>, too.</description>
+      <price currency="EUR">1.95</price>
+      <price currency="NOK" erp:rounded="1">23</price>
+      <stock unit="m" warehouse="A">1200</stock>
+      <spec name="breaking load" unit="daN">1.15e3</spec>
+      <spec name="stretch" unit="%">&lt; 5</spec>
+      <spec name="colours"><value>white</value><value>navy</value><value>white/red</value></spec>
+      <related to="p1002 p2001"/>
+    </product>
+    <product id='p1002'>
+      <name>Whipping twine</name>
+      <price currency="EUR">04.50</price>
+      <stock unit="pc" warehouse="A">0</stock>
+      <spec name="length"/>
+      <spec name="wax"></spec>
+      <spec name="spool"> </spec>
+    </product>
+    <section>
+      <title>Remnants</title>
+      <product id="p1090" status="retired"><name>Manila, odd lengths</name><discontinued since="2019"/></product>
+      <section><title>Deeper</title><section><title>and deeper</title><section><title/></section></section></section>
+    </section>
+    <note>Cut lengths can't be returned -- sorry. "Quotes" and > need no escape, nor does ]] alone, but ]]&gt; does.</note>
+  </section>
+
+  <section xml:id="paint">
+    <title>Paint &#38; varnish</title>
+    <!-- Prices of this section include the solvent levy. -->
+    <product id="p2001" tags="hazard">
+      <name>Spar varnish</name>
+      <description><![CDATA[Thin the first coat <50 % & sand between coats.]]> Then wait.<![CDATA[]]></description>
+      <price currency="EUR" from="2025-01-01" until="2025-03-31">+29.90</price>
+      <price currency="EUR" from="2025-04-01">31.</price>
+      <stock unit="l" warehouse="B">.75</stock>
+      <spec name="un-number">0x4EF</spec>
+      <spec name="ean">04012345678901234567</spec>
+      <spec name="flash point" unit="&#176;C">-0</spec>
+      <spec name="flammable">true</spec>
+      <spec name="toxic">FALSE</spec>
+      <spec name="label" text="line one&#10;line two&#x9;tabbed&#13;" raw="a > b, 'single'" other='&quot;double&quot; &amp; &apos;single&apos; &lt;'/>
+      <spec name="script"><![CDATA[if (a[b[0]]]]><![CDATA[> 1) { return "]]]]><![CDATA[>"; }]]></spec>
+    </product>
+    <product id="p2002">
+      <name>
+        Antifouling,
+        hard
+      </name>
+      <h:div class="rich">
+        <h:p>Covers <h:b>10&#160;m<h:sup>2</h:sup></h:b> per litre. <h:a href="sheets/2002.pdf?lang=en&amp;v=3" title="">Data sheet</h:a></h:p>
+        <table xmlns="http://www.w3.org/1999/xhtml" border="1">
+          <tr><th>Coat</th><th>Wait</th></tr>
+          <tr><td>1</td><td>6 h</td></tr>
+          <tr><td>2</td><td><plain xmlns="">no namespace here <inner a="1"/></plain></td></tr>
+        </table>
+        <h:pre xml:space="preserve">
+  stir
+	well
+  </h:pre>
+      </h:div>
+      <stock unit="l" warehouse="B" >12</stock >
+      <picture format="svg" xlink:type="simple" xlink:href="drawing.svg#hull" xlink:show="embed">
+        <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="7" fill="#900"/></svg>
+      </picture>
+      <picture format="png" encoding="base64">
+        iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAE0lEQVR42mPgzpv55fFBBiAGsgAy
+        pAdVT5g3qwAAAABJRU5ErkJggg==
+      </picture>
+      <formula><math xmlns="http://www.w3.org/1998/Math/MathML"><mi>A</mi><mo>&#x2248;</mo><mi>L</mi><mo>&#xD7;</mo><mo>(</mo><mi>B</mi><mo>+</mo><mi>T</mi><mo>)</mo></math></formula>
+    </product>
+  </section>
+
+  <names>
+    <_private/>
+    <with.dots-and_2>x</with.dots-and_2>
+    <UPPER Case="A" case="b"/>
+    <größe einheit="cm">12</größe>
+    <商品 番号="7">錨 ⚓ &#x1F6A2; &#128674;</商品>
+    <erp:erp xmlns:erp="urn:example:erp:v5" erp:erp="redeclared"/>
+    <a:item xmlns:a="urn:same" xmlns:b="urn:same"><b:item/></a:item>
+    <item>1</item><other/><item>two</item><item n="3"/><item><item>nested</item></item>
+    <text>text</text><length>0</length><type>t</type><_>u</_>
+    <mixed>a<!-- b -->c<?d e?>f<g/>h<![CDATA[i]]>&#x6A;</mixed>
+  </names>
+
+  <xi:include href="https://example.com/shared/terms.xml" xpointer="element(/1/2)">
+    <xi:fallback><note>Terms are printed on the invoice.</note></xi:fallback>
+  </xi:include>
+
+  <xs:schema targetNamespace="urn:example:erp:v4" elementFormDefault="qualified">
+    <xs:annotation><xs:documentation xml:lang="en">The shape of an order.</xs:documentation></xs:annotation>
+    <xs:simpleType name="Sku">
+      <xs:restriction base="xs:token"><xs:pattern value="p\d{4}(-[A-Z]+)?"/><xs:maxLength value="12"/></xs:restriction>
+    </xs:simpleType>
+    <xs:element name="order">
+      <xs:complexType>
+        <xs:sequence>
+          <xs:element name="line" minOccurs="1" maxOccurs="unbounded" type="erp:Sku"/>
+          <xs:any namespace="##other" processContents="lax" minOccurs="0"/>
+        </xs:sequence>
+        <xs:attribute name="rush" type="xs:boolean" use="optional" default="false"/>
+      </xs:complexType>
+    </xs:element>
+  </xs:schema>
+
+  <xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:c="https://example.com/ns/catalog" exclude-result-prefixes="c">
+    <xsl:output method="html" indent="yes"/>
+    <xsl:key name="by-id" match="c:product" use="@id"/>
+    <xsl:template match="c:product[c:stock &gt; 0 and not(@status = 'retired')]">
+      <li id="{@id}"><xsl:value-of select="concat(c:name[1], ': ', format-number(c:price[1], '#,##0.00'))"/>
+        <xsl:choose>
+          <xsl:when test="c:stock &lt;= 10"><xsl:text> (few left)</xsl:text></xsl:when>
+          <xsl:otherwise/>
+        </xsl:choose>
+      </li>
+    </xsl:template>
+  </xsl:stylesheet>
+
+  <soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" soap:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><soap:Header><erp:Trace soap:mustUnderstand="0">6b0d549b-6f03-475a-9600-a35a099950d8</erp:Trace></soap:Header><soap:Body><erp:GetStockResponse><erp:Line sku="p1001" qty="1200"/><erp:Line sku="p1002" qty="0"/><erp:Payload>&lt;?xml version="1.0"?&gt;&lt;ack ok="1"/&gt;</erp:Payload></erp:GetStockResponse><soap:Fault><faultcode>soap:Client</faultcode><faultstring xml:lang="en">Unknown sku</faultstring><detail/></soap:Fault></soap:Body></soap:Envelope>
+
+  <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+    <rdf:Description rdf:about="#p2001" dc:format="tin">
+      <dc:relation rdf:resource="https://example.com/makers/17"/>
+      <dc:coverage><rdf:Bag><rdf:li>wood</rdf:li><rdf:li rdf:parseType="Literal"><h:i>teak</h:i></rdf:li></rdf:Bag></dc:coverage>
+    </rdf:Description>
+  </rdf:RDF>
+
+  <plist version="1.0" xmlns="">
+    <dict>
+      <key>Label</key><string>com.example.sync</string>
+      <key>Interval</key><integer>3600</integer>
+      <key>Ratio</key><real>0.5</real>
+      <key>Enabled</key><true/>
+      <key>Hosts</key>
+      <array><string>a.example.com</string><string/><dict/></array>
+      <key>Since</key><date>2024-11-02T00:00:00Z</date>
+      <key>Blob</key><data>SV9rd0RP</data>
+    </dict>
+  </plist>
+
+  <project xmlns="https://example.com/ns/build">
+    <properties><erp.version>4.2.0</erp.version><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding></properties>
+    <dependencies>
+      <dependency>
+        <groupId>com.example</groupId>
+        <artifactId>erp-client</artifactId>
+        <version>${erp.version}</version>
+        <exclusions><exclusion><groupId>*</groupId><artifactId>*</artifactId></exclusion></exclusions>
+      </dependency>
+      <!--
+      <dependency>
+        <artifactId>old-client</artifactId>
+      </dependency>
+      -->
+    </dependencies>
+  </project>
+
+  <ui:Layout xmlns:ui="https://example.com/ns/ui" xmlns:app="https://example.com/ns/ui-auto"
+      ui:layout_width="match_parent"
+      ui:layout_height="wrap_content"
+      app:behaviour="@string/scrolling">
+    <ui:Text ui:id="@+id/total" ui:text="@{order.total &gt; 0 ? order.label : `none`}" ui:textSize="14sp" />
+    <ui:Button Content="{Binding Path=Save, Mode=OneWay}" Grid.Row="1"><ui:Button.Style><ui:Style/></ui:Button.Style></ui:Button>
+  </ui:Layout>
+
+  <track name="Delivery round">
+    <pt lat="59.9133" lon="10.7389"><ele>2.0</ele><time>2025-03-03T06:40:00Z</time></pt>
+    <pt lat="59.8610" lon="10.7010"><ele>0</ele><time>2025-03-03T06:55:00Z</time></pt>
+    <pt lon="10.6520" lat="59.7804"><time>2025-03-03T07:25:00Z</time><ele>-0.5</ele><name>Île Basse</name></pt>
+    <pt lat="59.5" lon="10.5"/>
+  </track>
+
+  <sheet>
+    <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1"><v>1.95</v></c><c r="C1"><f>B1*1.25</f><v>2.4375</v></c></row>
+    <row r="2" hidden="1"><c r="A2" t="inlineStr"><is><t xml:space="preserve"> padded </t></is></c></row>
+    <row r="3"/>
+  </sheet>
+
+  <long>All prices are in the currency that the attribute names, include value added tax where the law asks for it, exclude freight to the islands, and may change without notice whenever our own suppliers change theirs, which, in the case of brass and of anything that is made from oil, happens more often than either of us would like.</long>
+
+  <footer owner="&company;">
+    <h:address>&company;,&nbsp;&street;</h:address>
+    &rule;
+    <h:small>&#169; &sign;</h:small>
+  </footer>
+</catalog>
+<!-- 4 products, written in 0.02 s -->
+<?export done="2025-03-03"?>

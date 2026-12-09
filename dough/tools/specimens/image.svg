@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<!-- A garden bed under the sun, drawn by hand. -->
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" version="1.1"
+     width="480" height="320" viewBox="0 0 480 320" preserveAspectRatio="xMidYMid meet">
+  <title>Garden bed</title>
+  <desc>Three plants, a watering can &amp; a sign.</desc>
+  <metadata>Public domain</metadata>
+  <style type="text/css"><![CDATA[
+    .leaf { fill: #4caf50; stroke: #2f7d4f; stroke-width: 1.5 }
+    .stem { fill: none; stroke: #2f7d4f; stroke-width: 3; stroke-linecap: round }
+    g > text.label { font: italic 14px serif; fill: #3b2a1a }
+    #unused { display: none }
+  ]]></style>
+  <defs>
+    <linearGradient id="sky" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#9fd8ff"/>
+      <stop offset="100%" style="stop-color:rgb(255,250,230);stop-opacity:1"/>
+    </linearGradient>
+    <radialGradient id="sun" cx="0.5" cy="0.5" r="0.5" fx="0.4" fy="0.4">
+      <stop offset="0" stop-color="#FFF7C2"/>
+      <stop offset=".7" stop-color="gold"/>
+      <stop offset="1" stop-color="orange" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="metal" xlink:href="#sky" gradientTransform="rotate(90)"/>
+    <pattern id="crumbs" width="12" height="12" patternUnits="userSpaceOnUse" patternTransform="skewX(10)">
+      <rect width="12" height="12" fill="#6b4a2f"/>
+      <circle cx="3" cy="4" r="1.2" fill="#8a6240"/>
+      <circle cx="9" cy="9" r="0.8" fill="#4b3320"/>
+    </pattern>
+    <clipPath id="frame"><rect x="4" y="4" width="472" height="312" rx="16" ry="16"/></clipPath>
+    <mask id="fade"><rect width="480" height="320" fill="white"/><ellipse cx="60" cy="70" rx="30" ry="8" fill="#444"/></mask>
+    <filter id="soft" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="2" result="blur"/>
+      <feOffset in="blur" dx="2" dy="3" result="shadow"/>
+      <feColorMatrix in="shadow" type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 .35 0"/>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <marker id="tip" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0,0 L8,4 L0,8 z" fill="#3b2a1a"/>
+    </marker>
+    <symbol id="plant" viewBox="-30 -90 60 90">
+      <path class="stem" d="M0 0 C-4.000 -30, 6.000 -50, 0 -80"/>
+      <path class="leaf" d="M0-30q-22-2-26-22 20 0 26 22z"/>
+      <path class="leaf" d="M2 -52 c4 -16 16 -20 26 -20 s-6 20 -26 20 Z"/>
+    </symbol>
+    <path id="arc" d="M150 90 A120 60 0 0 1 350 90"/>
+  </defs>
+
+  <g clip-path="url(#frame)">
+    <rect width="100%" height="100%" fill="url(#sky)"/>
+    <circle cx="410" cy="62" r="44" fill="url(#sun)">
+      <animate attributeName="r" values="44;48;44" dur="6s" repeatCount="indefinite"/>
+    </circle>
+    <g fill="#ffffff" opacity="0.9" mask="url(#fade)">
+      <ellipse cx="70" cy="60" rx="42" ry="16"/>
+      <ellipse cx="104" cy="52" rx="30" ry="14" transform="rotate(-6 104 52)"/>
+    </g>
+    <path d="M0 250 Q60 230 120 246 T240 244 T360 248 S440 232 480 246 V320 H0 Z" fill="url(#crumbs)"/>
+    <use xlink:href="#plant" x="90" y="150" width="60" height="96"/>
+    <use xlink:href="#plant" x="170" y="130" width="76" height="116"/>
+    <g transform="translate(330 0) scale(-1 1)">
+      <use xlink:href="#plant" x="0" y="160" width="56" height="88"/>
+    </g>
+    <g id="can" transform="matrix(1 0 0 1 350 190)" filter="url(#soft)" stroke="#456" stroke-width="2">
+      <polygon points="10,10 70,10 76,56 4,56" fill="url(#metal)"/>
+      <polyline points="8,30 -22,8 -30,14" fill="none" stroke-linejoin="round"/>
+      <path d="m70 18 a18 14 0 1 1 5 28" fill="none"/>
+    </g>
+    <line x1="60" y1="290" x2="300" y2="290" stroke="#3b2a1a" stroke-dasharray="6 4" marker-end="url(#tip)"/>
+    <g>
+      <text class="label" x="60" y="282">40&#160;cm <tspan dy="-4" font-size="10" font-weight="bold">apart</tspan></text>
+      <text font-family="sans-serif" font-size="20" fill="#2f7d4f" text-anchor="middle">
+        <textPath xlink:href="#arc" startOffset="50%">Sow, grow, share</textPath>
+      </text>
+    </g>
+    <a xlink:href="https://example.com/"><rect x="20.5" y="20.5" width="0" height="10" fill="red"/></a>
+    <g></g>
+  </g>
+  <rect x="4" y="4" width="472" height="312" rx="16" fill="none" stroke="#2f7d4f" stroke-width="4"/>
+</svg>

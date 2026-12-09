@@ -1,0 +1,13 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "jsx": "preserve",
+    "strict": true,
+    "noEmit": true,
+    "experimentalDecorators": true,
+    "types": []
+  },
+  "include": ["*.ts", "*.tsx"]
+}

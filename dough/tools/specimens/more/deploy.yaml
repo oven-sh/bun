@@ -1,0 +1,529 @@
+# Everything that it takes to ship the booking service.
+# yamllint disable rule:line-length rule:truthy
+name: CI
+
+on:
+  push:
+    branches: [ main, 'release/**' ]
+    tags:
+      - "v*.*.*"
+    paths-ignore: ['**.md', docs/**]
+  pull_request:
+  schedule:
+    - cron: '17 3 * * 1-5'   # weekdays
+  workflow_dispatch:
+    inputs:
+      dry-run: {description: Only print, type: boolean, default: false}
+
+permissions: read-all
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FORCE_COLOR: 1
+  NODE_OPTIONS: --max-old-space-size=4096
+  REGISTRY: registry.example.com:5000/ferries
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }}, ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node: [18, 20.x, "22", 22.10]
+        include:
+          - os: macos-latest
+            node: 20
+            experimental: yes
+        exclude:
+          - {os: windows-latest, node: 18}
+    steps:
+      - uses: example/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: example/cache@c42e69e9847c3c5af497d2a195dfded82a21fa3c # v4.0.2
+        with:
+          path: |
+            ~/.npm
+            **/node_modules
+            !**/node_modules/.cache
+          key: ${{ runner.os }}-${{ hashFiles('**/lock.yaml') }}
+      - run: npm ci --ignore-scripts && npm test -- --reporter="dot"
+      - name: "Report: coverage"
+        if: >-
+          always() &&
+          matrix.os == 'ubuntu-latest' &&
+          !contains(github.event.head_commit.message, '[skip report]')
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # not a YAML comment
+          echo "total=$(jq '.total' coverage.json)" >> "$GITHUB_OUTPUT"
+          cat <<'EOF'
+          key: value
+          	- a tab starts this line
+          EOF
+
+  release:
+    needs: [test]
+    if: ${{ startsWith(github.ref, 'refs/tags/') }}
+    uses: ./.github/workflows/release.yml
+    secrets: inherit
+...
+%YAML 1.2
+%TAG !y! tag:yaml.org,2002:
+--- # container orchestration
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: booking
+  namespace: ferries
+  creationTimestamp: null
+  labels: &labels
+    app.kubernetes.io/name: booking
+    app.kubernetes.io/version: !y!str 4.2
+  annotations:
+    example.com/scrape: "true"
+    example.com/last-applied: '{"kind":"Deployment","spec":{"replicas":2}}'
+spec:
+  replicas: 3
+  selector:
+    matchLabels: *labels
+    matchExpressions:
+    - {key: tier, operator: In, values: [web, api]}
+  strategy:
+    rollingUpdate: { maxSurge: 25%, maxUnavailable: 0 }
+  template:
+    metadata:
+      labels:
+        <<: *labels
+        tier: api
+    spec:
+      securityContext:
+        runAsUser: 10001
+      initContainers:
+      - name: migrate
+        image: &image registry.example.com/booking:4.2.0@sha256:8cb164bbe245d930de01ec1249ffa398a837d6e130f74c407dafe01ffe79f20c
+        command: ["sh", "-c"]
+        args:
+        - >
+          until nc -z db 5432;
+          do sleep 1; done;
+
+            echo "kept as it is"
+
+          exec migrate up
+      containers:
+        - name: app
+          image: *image
+          args: [--port=8080, -v, "--", -1]
+          ports:
+            - containerPort: 8080
+              protocol: TCP
+          env:
+            - name: TZ
+              value: Europe/Oslo
+            - name: POD_IP
+              valueFrom: {fieldRef: {fieldPath: status.podIP}}
+            - { name: EMPTY, value: "" }
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: 0.5, memory: 1G}
+          livenessProbe: &probe
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 10
+          readinessProbe:
+            <<: [*probe, {failureThreshold: 6}]
+            periodSeconds: 5
+          volumeMounts:
+            - mountPath: /etc/booking
+              name: config
+              readOnly: true
+      volumes:
+        - name: config
+          configMap: {name: booking, defaultMode: 0644}
+        - name: scratch
+          emptyDir: {}
+      tolerations: []
+status: {}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: booking}
+data:
+  app.properties: |-
+    greeting=Velkommen om bord ⛴
+    path=C:\temp
+  nginx.conf: |+
+    server {
+        listen 80;
+    }
+
+  leading-blank: |
+
+    second line
+  indented: |2-
+      two spaces kept
+  empty: |
+  "true": quoted key
+binaryData:
+  dot.png: !!binary |
+    iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAAAAACMmsGiAAAAGklEQVR42mNg
+    sKnYwiAS0HOCQSNlwR0Q7wMAPpQHgVesBlcAAAAASUVORK5CYII=
+---
+# a document with nothing but a comment
+---
+version: '3.8'
+x-common: &common
+  restart: unless-stopped
+  logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
+services:
+  web:
+    <<: *common
+    build:
+      context: .
+      args:
+        - VERSION=${TAG:-latest}
+    ports:
+      - "8080:80"
+      - 127.0.0.1:9229:9229
+      - 5000-5002:5000-5002/udp
+      - target: 443
+        published: 8443
+    environment:
+      DATABASE_URL: postgres://db.example.com/booking?pool=5#primary
+      DEBUG:
+      RATIO: .5
+    depends_on:
+      db: {condition: service_healthy}
+    command: npm run start -- --host 0.0.0.0
+      --port 80
+  db:
+    <<: *common
+    image: postgres:16-alpine
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER}"]
+      interval: 1m30s
+    volumes: [data:/var/lib/postgresql/data, ./init:/docker-entrypoint-initdb.d:ro]
+volumes:
+  data:
+networks: { default: { ipam: { config: [ { subnet: 192.0.2.0/24 } ] } } }
+---
+openapi: 3.0.3
+info:
+  title: Booking API
+  version: 1.0.0
+  description: >
+    Sell seats on **ferries**.
+
+
+    * rate limit: 60/min
+
+    * all times in UTC
+  contact: {email: api@example.com, url: 'https://example.com'}
+servers:
+  - url: https://{region}.api.example.com/v1
+    variables:
+      region: {default: eu, enum: [eu, us, no]}
+paths:
+  /sailings/{id}:
+    parameters:
+      - $ref: '#/components/parameters/Id'
+    get:
+      operationId: getSailing
+      summary: Find a sailing - by its id
+      tags: [sailings]
+      responses:
+        200:
+          description: OK
+          headers:
+            X-Rate-Limit: {schema: {type: integer}}
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Sailing"}
+              example: {"id":"F8","departs":"2025-03-03T06:40:00Z","free":3,"via":[],"note":null}
+        '404': &notFound
+          description: No such sailing
+        4XX: *notFound
+        default:
+          $ref: "#/components/responses/Error"
+    delete:
+      deprecated: true
+      security: [{oauth: ['write:sailings', admin]}, {}]
+      responses: {"204": {description: ''}}
+components:
+  parameters:
+    Id: {name: id, in: path, required: true, schema: {type: string, pattern: '^F\d{1,4}$'}}
+  responses:
+    Error:
+      description: "Something went wrong:
+        see the body.\n\
+        \  Indented by an escape."
+  schemas:
+    Sailing:
+      type: object
+      required:
+      - id
+      - departs
+      properties:
+        id: {type: string}
+        departs: {type: string, format: date-time}
+        free: {type: integer, minimum: 0, maximum: 1.5e+3, example: 3}
+        via:
+          type: array
+          items:
+            oneOf:
+              - type: string
+              - type: object
+                additionalProperties: false
+        note: {type: string, nullable: true}
+---
+- name: Prepare the ticket kiosks
+  hosts: kiosks:&north:!retired
+  become: yes
+  gather_facts: no
+  vars:
+    packages: [chrony, "fonts-{{ kiosk_font | default('sans') }}"]
+    motd: |
+      {% for port in ports %}
+      Next boat to {{ port.name }}: {{ port.departs }}
+      {% endfor %}
+
+  tasks:
+    - name: install packages
+      apt: name={{ item }} state=present update_cache=yes
+      loop: "{{ packages }}"
+      when:
+        - ansible_os_family == "Debian"
+        - item not in (skip | default([]))
+      notify: restart kiosk
+      tags: [ setup ]
+
+    - block:
+        - copy:
+            dest: /etc/motd
+            content: "{{ motd }}"
+            mode: '0644'
+        - shell: /usr/bin/kiosk --check 2>&1 | tail -n 1
+          register: check
+          changed_when: "'changed' in check.stdout"
+      rescue:
+        - debug: msg="failed on {{ inventory_hostname }}"
+
+  handlers:
+    - name: restart kiosk
+      service: { name: kiosk, state: restarted }
+---
+groups:
+- name: booking.rules
+  rules:
+  - record: job:requests:rate5m
+    expr: sum by (job) (rate(http_requests_total{code!~"5.."}[5m]))
+  - alert: SlowBookings
+    expr: |
+      histogram_quantile(0.99, sum(rate(latency_bucket[10m])) by (le))
+        > 1.5
+    for: 10m
+    labels:
+      severity: page
+    annotations:
+      summary: '{{ $labels.job }} is slow: {{ $value | printf "%.2f" }}s'
+      runbook: https://wiki.example.com/runbooks#slow
+---
+TemplateFormatVersion: "2010-09-09"
+Parameters:
+  Stage: {Type: String, AllowedValues: [dev, prod]}
+Conditions:
+  IsProd:
+    Fn::Equals: [{Ref: Stage}, prod]
+Resources:
+  Tickets:
+    Type: Example::Storage::Bucket
+    DeletionPolicy: Retain
+    Properties:
+      BucketName:
+        Fn::Sub: tickets-${Stage}-${Example::Region}
+      Policy:
+        Statement:
+          - Effect: Allow
+            Principal: "*"
+            Action: ['bucket:Get*']
+            Resource:
+              Fn::Join:
+                - ''
+                - - "urn:example:bucket:::"
+                  - Ref: Tickets
+                  - /*
+---
+nb:
+  date:
+    formats: {default: "%d.%m.%Y", short: '%e. %b'}
+    abbr_day_names: [søn, man, tir, ons, tor, fre, lør]
+    month_names:
+    -
+    - januar
+    - februar
+    order:
+      - :day
+      - :month
+  seats:
+    zero: Utsolgt!
+    one: "%{count} plass igjen"
+    other: ! '%{count} plasser igjen'
+  :symbol: value
+  terms_html: Les <a href="%{url}">vilkårene</a> før du bestiller, og husk at billetten
+    bare gjelder for avgangen som står på den, med mindre været gjør at båten
+    blir innstilt.
+spring:
+  datasource.url: ${DB_URL:jdbc:h2:mem:test}
+  headers:
+    "[X-Request.Id]": required
+--- !!map
+# Spellings that hand-written files contain.
+booleans: [true, True, TRUE, false, False, yes, No, on, OFF, y, n]
+nulls: [~, null, Null, NULL, ]
+integers: [0, -0, +12, 007, 0o17, 0x1F, 0b101, 1_000, 12:30:45]
+floats: [1., -.5, +1.5, 6.02e+23, 1e3, 1.0E-2, .inf, -.Inf, +.INF, .nan, .NaN]
+dates: [2025-03-03, 2025-03-03T06:40:00.5+01:00, 2025-03-03 06:40:00 -5, 2025-3-3]
+versions: [1.2.3, 1.10, v1, 1.2.x, ">=1 <2", ^1.0, ~1.0]
+plain:
+  - a, b [c] {d} in block context
+  - -dash, ?question and :colon may start a scalar
+  - hash#inside and a "quote" or 'two'
+  - http://example.com/a?b=c&d=e#f
+  - a line that
+    goes on
+
+    after an empty one
+  - \backslash\n stays
+  - <<not a merge
+  - ---
+  - 日本語 ελληνικά עברית 🚢
+quoted:
+  - "\0\a\b\t\n\v\f\r\e\ \"\/\\\N\_\L\P\x7f\u00e9\U0001F6A2"
+  - 'single '' quote
+
+    folded over
+      lines '
+  - "*alias, &anchor, - !tag: no"
+  - '@at'
+  - "`tick"
+  - '%percent'
+  - "{{ template }}"
+flow: {a, b: , "c":d, ? e : f, 'g h': [i: j, {k: l}, [ ]], http://example.com: url,
+  multi: line
+    scalar,   # a comment in between
+  &x anchored: &y value, *y : aliased key
+}
+tags:
+  str: !!str
+  nonspecific: ! 12
+  verbatim: !<tag:yaml.org,2002:int> "42"
+  float: !!float 1
+  bool: !!bool "true"
+  null: !!null
+  seq: !!seq [a]
+  time: !!timestamp 2001-12-14 21:59:43.10 -5
+  set: !!set {north, south}
+  blockset: !!set
+    ? east
+    ? west
+  omap: !!omap
+    - one: 1
+    - two: 2
+  pairs: !!pairs [a: 1, a: 2]
+  both: &anchor !!str value
+  swapped: !!str &other value
+? |
+  a block scalar
+  as a key
+: - one
+  - two
+? "quoted explicit"
+? &k anchored key
+: *k
+"": empty key
+1.5: float key
+2025-01-01: date key
+key with spaces   :    value with spaces   # and a comment
+nested:
+-
+  - - - deep
+      - a: b
+        c:
+        - d
+    -   wide: indent
+        more: here
+- # comment after the dash
+  x: 1
+-
+- &empty
+- ? a
+  : b
+- !!map
+  k: v
+- &seq
+  - 1
+reanchored: [&r 1, *r, &r 2, *r]
+comments: # after the key
+  # before the first entry
+  a: 1 # trailing
+
+      # indented too far
+  b: | # after the header
+    text
+# at the margin, inside a mapping
+  c:
+    # before a sequence
+    - x
+  # between entries
+    - y
+
+    # after the last entry
+  d: [ # in a flow sequence
+    1, # one
+    # alone
+    2
+    ]
+  e: "quoted" # after a quoted scalar
+  f: &f !!str # after the properties
+    value
+  #no space
+next-line:
+  plain on the next line
+next-line-quoted:
+  "double on the next line"
+next-line-flow:
+  {a: 1,
+   b: [2, 3]}
+containers: [
+  { name: web, ports: [ { containerPort: 80 } ] },
+  { name: sidecar, args: ["--a", "--b"] },
+]
+windows: C:\Program Files\booking\
+url-as-key:
+    https://example.com/hook: {on: push}
+    four: spaces
+long: a plain scalar that is much longer than eighty characters, which is where most emitters fold their lines, and where formatters have to make up their minds
+folded-keep: >+
+  text
+
+
+folded-strip: >2-
+    indented first line
+  second line
+--- >
+  A folded scalar
+  as a whole document.
+--- [a, flow, document]
+--- "quoted"
+...
+# the end

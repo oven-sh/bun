@@ -1,0 +1,121 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<?xml-stylesheet type="text/css" href="style.css"?>
+<!-- News of the seed library, rebuilt whenever an item is published. -->
+<rss version="2.0"
+     xmlns:atom="http://www.w3.org/2005/Atom"
+     xmlns:content="http://purl.org/rss/1.0/modules/content/"
+     xmlns:dc="http://purl.org/dc/elements/1.1/"
+     xmlns:seed="https://example.com/ns/seed">
+  <channel>
+    <title>Example Seed Library &#8212; News</title>
+    <link>https://example.com/</link>
+    <atom:link href="https://example.com/feed.xml" rel="self" type="application/rss+xml"/>
+    <description>Sowing tips, new arrivals &amp; dates for the diary</description>
+    <language>en</language>
+    <copyright>Public domain</copyright>
+    <managingEditor>editors@example.com (The editors)</managingEditor>
+    <pubDate>Mon, 03 Mar 2025 08:00:00 GMT</pubDate>
+    <lastBuildDate>Mon, 03 Mar 2025 08:15:30 GMT</lastBuildDate>
+    <generator>a shell script</generator>
+    <ttl>1440</ttl>
+    <category>Gardening</category>
+    <image>
+      <url>https://example.com/image.svg</url>
+      <title>Example Seed Library &#8212; News</title>
+      <link>https://example.com/</link>
+      <width>120</width>
+      <height>80</height>
+    </image>
+    <skipDays>
+      <day>Saturday</day>
+      <day>Sunday</day>
+    </skipDays>
+
+    <item>
+      <title>The spring catalogue is out</title>
+      <link>https://example.com/news/spring-catalogue</link>
+      <guid isPermaLink="true">https://example.com/news/spring-catalogue</guid>
+      <pubDate>Mon, 03 Mar 2025 08:00:00 GMT</pubDate>
+      <dc:creator>The editors</dc:creator>
+      <category domain="https://example.com/tags">catalogue</category>
+      <category domain="https://example.com/tags">spring</category>
+      <description>240 varieties, 31 of them new this year.</description>
+      <content:encoded><![CDATA[
+        <p>The shelves are full again. <strong>31 varieties</strong> are new & waiting:</p>
+        <ul><li>Runner beans</li><li>Beetroot</li><li>Kale</li></ul>
+        <p><a href="https://example.com/catalogue?season=spring&page=1">Browse the list</a></p>
+      ]]></content:encoded>
+      <enclosure url="https://example.com/files/spring.pdf" length="482113" type="application/pdf"/>
+    </item>
+
+    <item>
+      <title>When is it &lt; 5 &#xB0;C? A guide to the &quot;last frost&quot;</title>
+      <link>https://example.com/news/last-frost</link>
+      <guid isPermaLink="false">news-0118</guid>
+      <pubDate>Fri, 21 Feb 2025 17:30:00 +0100</pubDate>
+      <dc:creator>The weather group</dc:creator>
+      <category>weather</category>
+      <description>&lt;p&gt;Don&apos;t trust the calendar; watch the &lt;em&gt;hedge&lt;/em&gt;.&lt;/p&gt;</description>
+      <comments>https://example.com/news/last-frost#comments</comments>
+      <seed:readings unit='celsius' station="north field">
+        <seed:reading date="2025-02-17" low="-4.5" high="3"/>
+        <seed:reading date="2025-02-18" low="-2" high="5.5"/>
+        <seed:reading date="2025-02-19" low="0" high="7.25" note='said to be "mild"'/>
+        <seed:reading date="2025-02-20" low="" high=""></seed:reading>
+      </seed:readings>
+    </item>
+
+    <item>
+      <title xml:lang="fr">Échange de graines à la bibliothèque</title>
+      <link>https://example.com/news/echange?lang=fr&amp;year=2025</link>
+      <guid isPermaLink="false">news-0117</guid>
+      <pubDate>Sat, 08 Feb 2025 10:00:00 GMT</pubDate>
+      <dc:creator>The editors</dc:creator>
+      <dc:language>fr</dc:language>
+      <description>Apportez vos graines, repartez avec d’autres. Entrée libre.</description>
+      <seed:event start="2025-03-15T10:00:00+01:00" end="2025-03-15T13:00:00+01:00">
+        <seed:place>The hall, <seed:room floor="1">small room</seed:room>, by the stairs</seed:place>
+        <seed:free>true</seed:free>
+        <seed:seats>40</seed:seats>
+      </seed:event>
+    </item>
+
+    <item>
+      <title>New arrivals</title>
+      <link>https://example.com/news/arrivals</link>
+      <guid isPermaLink="false">news-0116</guid>
+      <pubDate>Tue, 14 Jan 2025 09:05:00 GMT</pubDate>
+      <description>Three packets came in the post, one of them labelled 種子.</description>
+      <source url="https://exchange.example.com/feed.xml">The regional exchange</source>
+      <seed:packets count="3">
+        <seed:packet id="p1" family="legume">
+          <seed:name>Field pea</seed:name>
+          <seed:grams>55</seed:grams>
+          <seed:germination year="2024">0.92</seed:germination>
+        </seed:packet>
+        <seed:packet id="p2" family="brassica">
+          <seed:name>Mustard greens</seed:name>
+          <seed:grams>4.5</seed:grams>
+          <seed:germination/>
+        </seed:packet>
+        <seed:packet id="p3" family="allium">
+          <!-- The label had faded. -->
+          <seed:name>Welsh onion (?)</seed:name>
+          <seed:grams>003</seed:grams>
+          <note xmlns="https://example.com/ns/notes" xml:space="preserve">  keep   apart  </note>
+        </seed:packet>
+      </seed:packets>
+    </item>
+
+    <item>
+      <title>Closed over the holidays</title>
+      <link>https://example.com/news/closed</link>
+      <guid isPermaLink="false">news-0115</guid>
+      <pubDate>Wed, 18 Dec 2024 12:00:00 GMT</pubDate>
+      <description>
+        The shed stays shut until the second week of January.
+        Leave returns in the tin by the door.
+      </description>
+    </item>
+  </channel>
+</rss>

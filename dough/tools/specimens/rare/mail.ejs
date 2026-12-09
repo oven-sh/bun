@@ -1,0 +1,22 @@
+<%# A reminder for those who have kept a tool too long %>
+<% const all = typeof loans === 'undefined' ? [{ tool: 'Plane <small>', days: 9 }, { tool: 'Drill', days: 2 }] : loans; -%>
+<!DOCTYPE html>
+<html>
+  <body>
+    <h1>Hello <%= locals.name || 'there' %></h1>
+    <%_ if (all.length === 0) { _%>
+      <p>Nothing is due.</p>
+    <%_ } else { _%>
+      <ul>
+        <% all.forEach(function (loan, i) { %>
+          <li class="<%= i % 2 ? 'odd' : 'even' %>"><%= loan.tool %>: <%- '<b>' + loan.days + '</b>' %> day<%= loan.days === 1 ? '' : 's' %></li>
+        <% }) %>
+      </ul>
+    <%_ } _%>
+    <% for (const [key, value] of Object.entries({ open: '9-17', shut: 'Sunday' })) { -%>
+      <p><%= key %> &ndash; <%= value %></p>
+    <% } -%>
+    <% switch (all.length) { case 1: %>One<% break; default: %>Many<% } %>
+    <pre><%% is written like this %%></pre>
+  </body>
+</html>

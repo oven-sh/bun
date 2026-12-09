@@ -1,0 +1,668 @@
+Instructions for x64. A line that starts with an equals sign lists operands, the destination first. The entries below it are
+name:prefixes, escape or mN for map N, opcode, fixed bytes, /digit of ModRM. src/cc/asm/x64.rs says what the letters mean.
+Of the forms that fit, the first one counts.
+
+= Ev Is
+ add:83/0 or:83/1 adc:83/2 sbb:83/3 and:83/4 sub:83/5 xor:83/6 cmp:83/7
+= As Iz
+ add:04 or:0c adc:14 sbb:1c and:24 sub:2c xor:34 cmp:3c test:a8
+= Z1 Ib
+ mov:b0
+= Z2 Iw
+ mov:66b8
+= Z4 Id
+ mov:b8
+= Es Iz
+ add:80/0 or:80/1 adc:80/2 sbb:80/3 and:80/4 sub:80/5 xor:80/6 cmp:80/7 test:f6/0 mov:c6/0
+= Z8 Iq
+ mov:48b8 movabs:48b8
+= A2 Z2
+ xchg:6690
+= Z2 A2
+ xchg:6690
+= A8 Z8
+ xchg:4890
+= Z8 A8
+ xchg:4890
+= Es Gs
+ add:00 or:08 adc:10 sbb:18 and:20 sub:28 xor:30 cmp:38 test:84 xchg:86 mov:88 cmpxchg:0fb0 xadd:0fc0
+= Gs Es
+ add:02 or:0a adc:12 sbb:1a and:22 sub:2a xor:32 cmp:3a test:84 xchg:86 mov:8a movrs:0f388a
+= As Os
+ movabs:a0 mov:a0
+= Os As
+ movabs:a2 mov:a2
+= Rv sg
+ mov:8c
+= M2 sg
+ mov:8c
+= sg Rd
+ mov:8e
+= sg E2
+ mov:8e
+= R8 cr
+ mov:0f20
+= cr R8
+ mov:0f22
+= R8 dr
+ mov:0f21
+= dr R8
+ mov:0f23
+= Es
+ inc:fe/0 dec:fe/1 not:f6/2 neg:f6/3 mul:f6/4 imul:f6/5 div:f6/6 idiv:f6/7
+ rol:d0/0 ror:d0/1 rcl:d0/2 rcr:d0/3 shl:d0/4 sal:d0/4 shr:d0/5 sar:d0/7
+= As Es
+ div:f6/6 idiv:f6/7
+= Es I1
+ rol:d0/0 ror:d0/1 rcl:d0/2 rcr:d0/3 shl:d0/4 sal:d0/4 shr:d0/5 sar:d0/7
+= Es Ib
+ rol:c0/0 ror:c0/1 rcl:c0/2 rcr:c0/3 shl:c0/4 sal:c0/4 shr:c0/5 sar:c0/7
+= Es cl
+ rol:d2/0 ror:d2/1 rcl:d2/2 rcr:d2/3 shl:d2/4 sal:d2/4 shr:d2/5 sar:d2/7
+= Ev Gv Ib
+ shld:0fa4 shrd:0fac
+= Ev Gv cl
+ shld:0fa5 shrd:0fad
+= Ev Gv
+ shld:0fa5 shrd:0fad bt:0fa3 bts:0fab btr:0fb3 btc:0fbb
+= Ev Ib
+ bt:0fba/4 bts:0fba/5 btr:0fba/6 btc:0fba/7
+= Gv Ev
+ imul:0faf bsf:0fbc bsr:0fbd cmovcc:0f40 popcnt:f30fb8 tzcnt:f30fbc lzcnt:f30fbd ud0:0fff ud1:0fb9
+= Gv Ev Is
+ imul:6b
+= Gv Ev Iz
+ imul:69
+= Gv M0
+ lea:8d lss:0fb2 lfs:0fb4 lgs:0fb5
+= Gv Mv
+ movbe:0f38f0
+= Mv Gv
+ movbe:0f38f1
+= Gv E1
+ movzx:0fb6 movzb:0fb6 movzxb:0fb6 movsx:0fbe movsb:0fbe movsxb:0fbe
+= Gv E2
+ movzx:0fb7 movzw:0fb7 movzxw:0fb7 movsx:0fbf movsw:0fbf movsxw:0fbf lar:0f02 lsl:0f03
+= Gv E4
+ movsxd:63 movsx:63 movsl:63 movslq:63 movsxl:63
+= Gv Rd
+ lar:0f02 lsl:0f03
+= Gy Ey
+ crc32:f20f38f1 adcx:660f38f6 adox:f30f38f6
+= Gy E1
+ crc32:f20f38f0 crc32b:f20f38f0
+= G4 E2
+ crc32:66f20f38f1 crc32w:66f20f38f1
+= My Gy
+ movnti:0fc3 movdiri:0f38f9 aadd:0f38fc aand:660f38fc aor:f20f38fc axor:f30f38fc
+= M4 G4
+ wrssd:0f38f6 wrussd:660f38f5
+= M8 G8
+ wrssq:480f38f6 wrussq:66480f38f5
+= G8 M0
+ movdir64b:660f38f8 enqcmd:f20f38f8 enqcmds:f30f38f8 invept:660f3880 invvpid:660f3881 invpcid:660f3882
+= G8 E8
+ vmwrite:0f79
+= E8 G8
+ vmread:0f78
+= G4 R4
+ encodekey128:f30f38fa encodekey256:f30f38fb
+= Zy
+ bswap:0fc8
+= E1
+ setcc:0f90/0
+= Zu
+ push:50 pop:58
+= Jz
+ jmp:eb jcc:70
+= Jd
+ call:e8 xbegin:c7f8
+= Jb
+ loopne:e0 loopnz:e0 loope:e1 loopz:e1 loop:e2 jrcxz:e3 jecxz:67e3
+= Eu
+ push:ff/6 pop:8f/0 call:ff/2 jmp:ff/4
+= Is u
+ push:6a
+= Iz u
+ push:68
+= fs u
+ push:0fa0 pop:0fa1
+= gs u
+ push:0fa8 pop:0fa9
+= Mv
+ lcall:ff/3 ljmp:ff/5
+= Iw u
+ ret:c2 retn:c2
+= Iw v
+ lret:ca retf:ca
+= Iw Ib u
+ enter:c8
+= u
+ ret:c3 retn:c3 leave:c9 pushf:9c popf:9d
+= v
+ lret:cb retf:cb iret:cf
+= y
+ sysret:0f07 sysexit:0f35
+= Ib
+ int:cd xabort:c6f8 hreset:f30f3af0c0
+= As Ib
+ in:e4
+= As dx
+ in:ec
+= Ib As
+ out:e6
+= dx As
+ out:ee
+= Ib s
+ in:e4 out:e6
+= dx s
+ in:ec out:ee
+= ** s
+ ins:6c outs:6e movs:a4 cmps:a6 stos:aa lods:ac scas:ae
+= **
+ xlat:d7 xlatb:d7 monitor:0f01c8 mwait:0f01c9 monitorx:0f01fa mwaitx:0f01fb clzero:0f01fc vmrun:0f01d8 vmload:0f01da vmsave:0f01db skinit:0f01de
+ invlpga:0f01df invlpgb:0f01fe pvalidate:f20f01ff rmpupdate:f20f01fe rmpadjust:f30f01fe rmpquery:f30f01fd psmash:f30f01ff
+= Ev
+ nop:0f1f/0
+= Rv
+ rdrand:0fc7/6 rdseed:0fc7/7 sldt:0f00/0 str:0f00/1 smsw:0f01/4
+= Ry
+ rdfsbase:f30fae/0 rdgsbase:f30fae/1 wrfsbase:f30fae/2 wrgsbase:f30fae/3
+= Ey
+ ptwrite:f30fae/4
+= R4
+ incsspd:f30fae/5 rdsspd:f30f1e/1 tpause:660fae/6 umwait:f20fae/6
+= R8
+ incsspq:f3480fae/5 rdsspq:f3480f1e/1 rdpid:f30fc7/7 senduipi:f30fc7/6 umonitor:f30fae/6
+= E2
+ sldt:0f00/0 str:0f00/1 lldt:0f00/2 ltr:0f00/3 verr:0f00/4 verw:0f00/5 smsw:0f01/4 lmsw:0f01/6 lkgs:f20f00/6
+= M0
+ cmpxchg8b:0fc7/1 cmpxchg16b:480fc7/1 prefetchnta:0f18/0 prefetcht0:0f18/1 prefetcht1:0f18/2 prefetcht2:0f18/3 prefetchrst2:0f18/4 prefetchit1:0f18/6
+ prefetchit0:0f18/7 prefetch:0f0d/0 prefetchw:0f0d/1 prefetchwt1:0f0d/2 clflush:0fae/7 clflushopt:660fae/7 clwb:660fae/6 cldemote:0f1c/0
+ fxsave:0fae/0 fxrstor:0fae/1 xsave:0fae/4 xrstor:0fae/5 xsaveopt:0fae/6 xrstors:0fc7/3 xsavec:0fc7/4 xsaves:0fc7/5 fxsave64:480fae/0
+ fxrstor64:480fae/1 xsave64:480fae/4 xrstor64:480fae/5 xsaveopt64:480fae/6 xrstors64:480fc7/3 xsavec64:480fc7/4 xsaves64:480fc7/5 fxsaveq:480fae/0
+ fxrstorq:480fae/1 xsaveq:480fae/4 xrstorq:480fae/5 xsaveoptq:480fae/6 sgdt:0f01/0 sidt:0f01/1 lgdt:0f01/2 lidt:0f01/3 sgdtq:0f01/0 sidtq:0f01/1
+ lgdtq:0f01/2 lidtq:0f01/3 invlpg:0f01/7 vmptrld:0fc7/6 vmptrst:0fc7/7 vmclear:660fc7/6 vmxon:f30fc7/6 rstorssp:f30f01/5 clrssbsy:f30fae/6
+ aesencwide128kl:f30f38d8/0 aesdecwide128kl:f30f38d8/1 aesencwide256kl:f30f38d8/2 aesdecwide256kl:f30f38d8/3
+ fldenv:d9/4 fnstenv:d9/6 fstenv:9bd9/6 frstor:dd/4 fnsave:dd/6 fsave:9bdd/6 fbld:df/4 fbstp:df/6
+=
+ nop:90 pause:f390 cbw:6698 cbtw:6698 cwde:98 cwtl:98 cdqe:4898 cltq:4898 cwd:6699 cwtd:6699 cdq:99 cltd:99 cqo:4899 cqto:4899 wait:9b fwait:9b
+ sahf:9e lahf:9f int3:cc int1:f1 icebp:f1 iretd:cf retfq:48cb hlt:f4 cmc:f5 clc:f8 stc:f9 cli:fa sti:fb cld:fc std:fd syscall:0f05 clts:0f06 invd:0f08
+ wbinvd:0f09 wbnoinvd:f30f09 ud2:0f0b ud2a:0f0b femms:0f0e wrmsr:0f30 rdtsc:0f31 rdmsr:0f32 rdpmc:0f33 sysenter:0f34 getsec:0f37 emms:0f77 cpuid:0fa2
+ rsm:0faa lfence:0faee8 mfence:0faef0 sfence:0faef8 endbr64:f30f1efa endbr32:f30f1efb enclv:0f01c0 vmcall:0f01c1 vmlaunch:0f01c2 vmresume:0f01c3
+ vmxoff:0f01c4 pconfig:0f01c5 wrmsrns:0f01c6 rdmsrlist:f20f01c6 wrmsrlist:f30f01c6 pbndkb:0f01c7 clac:0f01ca erets:f20f01ca eretu:f30f01ca
+ stac:0f01cb tdcall:660f01cc seamret:660f01cd seamops:660f01ce seamcall:660f01cf encls:0f01cf xgetbv:0f01d0 xsetbv:0f01d1 vmfunc:0f01d4 xend:0f01d5
+ xtest:0f01d6 enclu:0f01d7 vmmcall:0f01d9 stgi:0f01dc clgi:0f01dd serialize:0f01e8 xsusldtrk:f20f01e8 setssbsy:f30f01e8 xresldtrk:f20f01e9
+ saveprevssp:f30f01ea uiret:f30f01ec testui:f30f01ed rdpkru:0f01ee clui:f30f01ee wrpkru:0f01ef stui:f30f01ef swapgs:0f01f8 rdtscp:0f01f9 rdpru:0f01fd
+ tlbsync:0f01ff xstore:0fa7c0 xstorerng:0fa7c0 xcryptecb:f30fa7c8 xcryptcbc:f30fa7d0 xcryptctr:f30fa7d8 xcryptcfb:f30fa7e0 xcryptofb:f30fa7e8
+ xsha1:f30fa6c8 xsha256:f30fa6d0 montmul:f30fa6c0
+ fnop:d9d0 fchs:d9e0 fabs:d9e1 ftst:d9e4 fxam:d9e5 fld1:d9e8 fldl2t:d9e9 fldl2e:d9ea fldpi:d9eb fldlg2:d9ec fldln2:d9ed fldz:d9ee f2xm1:d9f0
+ fyl2x:d9f1 fptan:d9f2 fpatan:d9f3 fxtract:d9f4 fprem1:d9f5 fdecstp:d9f6 fincstp:d9f7 fprem:d9f8 fyl2xp1:d9f9 fsqrt:d9fa fsincos:d9fb frndint:d9fc
+ fscale:d9fd fsin:d9fe fcos:d9ff fucompp:dae9 fnclex:dbe2 fclex:9bdbe2 fninit:dbe3 finit:9bdbe3 fcompp:ded9 fnstsw:dfe0 fstsw:9bdfe0 fxch:d9c9
+ fcom:d8d1 fcomp:d8d9 fucom:dde1 fucomp:dde9 fucomi:dbe9 fcomi:dbf1 fucomip:dfe9 fucompi:dfe9 fcomip:dff1 fcompi:dff1
+ fadd:dec1 faddp:dec1 fmul:dec9 fmulp:dec9 fsubr:dee1 fsubrp:dee1 fsub:dee9 fsubp:dee9 fdivr:def1 fdivrp:def1 fdiv:def9 fdivp:def9
+= A2
+ fnstsw:dfe0 fstsw:9bdfe0
+= M2
+ fldcw:d9/5 fnstcw:d9/7 fstcw:9bd9/7 fnstsw:dd/7 fstsw:9bdd/7
+ fiadd:de/0 fimul:de/1 ficom:de/2 ficomp:de/3 fisub:de/4 fisubr:de/5 fidiv:de/6 fidivr:de/7 fild:df/0 fisttp:df/1 fist:df/2 fistp:df/3
+ fiadds:de/0 fimuls:de/1 ficoms:de/2 ficomps:de/3 fisubs:de/4 fisubrs:de/5 fidivs:de/6 fidivrs:de/7 filds:df/0 fisttps:df/1 fists:df/2 fistps:df/3
+= M4
+ fadd:d8/0 fmul:d8/1 fcom:d8/2 fcomp:d8/3 fsub:d8/4 fsubr:d8/5 fdiv:d8/6 fdivr:d8/7 fld:d9/0 fst:d9/2 fstp:d9/3
+ fadds:d8/0 fmuls:d8/1 fcoms:d8/2 fcomps:d8/3 fsubs:d8/4 fsubrs:d8/5 fdivs:d8/6 fdivrs:d8/7 flds:d9/0 fsts:d9/2 fstps:d9/3
+ fiadd:da/0 fimul:da/1 ficom:da/2 ficomp:da/3 fisub:da/4 fisubr:da/5 fidiv:da/6 fidivr:da/7 fild:db/0 fisttp:db/1 fist:db/2 fistp:db/3
+ fiaddl:da/0 fimull:da/1 ficoml:da/2 ficompl:da/3 fisubl:da/4 fisubrl:da/5 fidivl:da/6 fidivrl:da/7 fildl:db/0 fisttpl:db/1 fistl:db/2 fistpl:db/3
+= M8
+ fadd:dc/0 fmul:dc/1 fcom:dc/2 fcomp:dc/3 fsub:dc/4 fsubr:dc/5 fdiv:dc/6 fdivr:dc/7 fld:dd/0 fst:dd/2 fstp:dd/3
+ faddl:dc/0 fmull:dc/1 fcoml:dc/2 fcompl:dc/3 fsubl:dc/4 fsubrl:dc/5 fdivl:dc/6 fdivrl:dc/7 fldl:dd/0 fstl:dd/2 fstpl:dd/3
+ fild:df/5 fildll:df/5 fildq:df/5 fisttp:dd/1 fisttpll:dd/1 fisttpq:dd/1 fistp:df/7 fistpll:df/7 fistpq:df/7
+= Mt
+ fld:db/5 fldt:db/5 fstp:db/7 fstpt:db/7
+= st Xi
+ fadd:d8c0 fmul:d8c8 fcom:d8d0 fcomp:d8d8 fsub:d8e0 fsubr:d8e8 fdiv:d8f0 fdivr:d8f8 fcmovb:dac0 fcmovnae:dac0 fcmove:dac8 fcmovbe:dad0 fcmovna:dad0
+ fcmovu:dad8 fcmovnb:dbc0 fcmovae:dbc0 fcmovne:dbc8 fcmovnbe:dbd0 fcmova:dbd0 fcmovnu:dbd8 fucomi:dbe8 fcomi:dbf0 fucomip:dfe8 fucompi:dfe8
+ fcomip:dff0 fcompi:dff0 fxch:d9c8 fucom:dde0 fucomp:dde8
+= Xi st
+ fadd:dcc0 fmul:dcc8 fsubr:dce0 fsub:dce8 fdivr:dcf0 fdiv:dcf8 faddp:dec0 fmulp:dec8 fsubrp:dee0 fsubp:dee8 fdivrp:def0 fdivp:def8 fxch:d9c8
+= Xi
+ fadd:d8c0 fmul:d8c8 fcom:d8d0 fcomp:d8d8 fsub:d8e0 fsubr:d8e8 fdiv:d8f0 fdivr:d8f8 fld:d9c0 fxch:d9c8 ffree:ddc0 fst:ddd0 fstp:ddd8 fucom:dde0
+ fucomp:dde8 faddp:dec0 fmulp:dec8 fsubrp:dee0 fsubp:dee8 fdivrp:def0 fdivp:def8 ffreep:dfc0 fucomi:dbe8 fcomi:dbf0 fucomip:dfe8 fucompi:dfe8
+ fcomip:dff0 fcompi:dff0
+= Hx Ux Ib
+ psrlw:660f71/2,msv psraw:660f71/4,msv psllw:660f71/6,msv psrld:660f72/2,msv psrad:660f72/4,msv pslld:660f72/6,msv psrlq:660f73/2,msv
+ psrldq:660f73/3,sv psllq:660f73/6,msv pslldq:660f73/7,sv
+= E4 P8
+ movd:0f7e
+= VX W8
+ ucomisd:660f2e,svE vucomxsd:f20f2e,E comisd:660f2f,svE vcomxsd:f20f2f,E movq:f30f7e,svE vfrczsd:m983,x
+= W8 VX
+ movq:660fd6,svE
+= P8 Q8
+ movq:0f6f pi2fw:0f0f0c pi2fd:0f0f0d pf2iw:0f0f1c pf2id:0f0f1d pfnacc:0f0f8a pfpnacc:0f0f8e pfcmpge:0f0f90 pfmin:0f0f94 pfrcp:0f0f96 pfrsqrt:0f0f97
+ pfsub:0f0f9a pfadd:0f0f9e pfcmpgt:0f0fa0 pfmax:0f0fa4 pfrcpit1:0f0fa6 pfrsqit1:0f0fa7 pfsubr:0f0faa pfacc:0f0fae pfcmpeq:0f0fb0 pfmul:0f0fb4
+ pfrcpit2:0f0fb6 pmulhrw:0f0fb7 pswapd:0f0fbb pavgusb:0f0fbf
+= Q8 P8
+ movq:0f7f
+= Gd UX Ib
+ pextrw:660fc5,sve
+= Vx Hx Wx
+ unpcklps:0f14,sve unpcklpd:660f14,svE unpckhps:0f15,sve unpckhpd:660f15,svE pshufb:660f3800,msve phaddw:660f3801,msv phaddd:660f3802,msv
+ phaddsw:660f3803,msv pmaddubsw:660f3804,msve phsubw:660f3805,msv phsubd:660f3806,msv phsubsw:660f3807,msv psignb:660f3808,msv psignw:660f3809,msv
+ psignd:660f380a,msv pmulhrsw:660f380b,msve vpermilps:660f380c,ve vpermilpd:660f380d,vE vpsrlvw:660f3810,E vpsravw:660f3811,E vpsllvw:660f3812,E
+ vprorvd:660f3814,e vprorvq:660f3814,E vprolvd:660f3815,e vprolvq:660f3815,E vpermpd:660f3816,E vpermps:660f3816,ve pmuldq:660f3828,svE
+ pcmpeqq:660f3829,sv packusdw:660f382b,sve vscalefpd:660f382c,E vscalefps:660f382c,e vpermd:660f3836,ve vpermq:660f3836,E pcmpgtq:660f3837,sv
+ pminsb:660f3838,sve pminsd:660f3839,sve vpminsq:660f3839,E pminuw:660f383a,sve pminud:660f383b,sve vpminuq:660f383b,E pmaxsb:660f383c,sve
+ pmaxsd:660f383d,sve vpmaxsq:660f383d,E pmaxuw:660f383e,sve pmaxud:660f383f,sve vpmaxuq:660f383f,E pmulld:660f3840,sve vpmullq:660f3840,E
+ vpsrlvd:660f3845,ve vpsrlvq:660f3845,VE vpsravd:660f3846,ve vpsravq:660f3846,E vpsllvd:660f3847,ve vpsllvq:660f3847,VE vpdpbuud:0f3850,ve
+ vpdpbusd:660f3850,ev vpdpbssd:f20f3850,ve vpdpbsud:f30f3850,ve vpdpbuuds:0f3851,ve vpdpbusds:660f3851,ev vpdpbssds:f20f3851,ve vpdpbsuds:f30f3851,ve
+ vdpphps:0f3852,e vpdpwssd:660f3852,ev vdpbf16ps:f30f3852,e vpdpwssds:660f3853,ev vpblendmd:660f3864,e vpblendmq:660f3864,E vblendmpd:660f3865,E
+ vblendmps:660f3865,e vpblendmb:660f3866,e vpblendmw:660f3866,E vcvt2ps2phx:660f3867,e vpshldvw:660f3870,E vpshldvd:660f3871,e vpshldvq:660f3871,E
+ vpshrdvw:660f3872,E vcvtne2ps2bf16:f20f3872,e vpshrdvd:660f3873,e vpshrdvq:660f3873,E vcvt2ph2bf8:f20f3874,e vpermi2b:660f3875,e vpermi2w:660f3875,E
+ vpermi2d:660f3876,e vpermi2q:660f3876,E vpermi2pd:660f3877,E vpermi2ps:660f3877,e vpermt2b:660f387d,e vpermt2w:660f387d,E vpermt2d:660f387e,e
+ vpermt2q:660f387e,E vpermt2pd:660f387f,E vpermt2ps:660f387f,e vpmultishiftqb:660f3883,E vpermb:660f388d,e vpermw:660f388d,E
+ vfmaddsub132pd:660f3896,VE vfmaddsub132ps:660f3896,ve vfmsubadd132pd:660f3897,VE vfmsubadd132ps:660f3897,ve vfmadd132pd:660f3898,VE
+ vfmadd132ps:660f3898,ve vfmsub132pd:660f389a,VE vfmsub132ps:660f389a,ve vfnmadd132pd:660f389c,VE vfnmadd132ps:660f389c,ve vfnmsub132pd:660f389e,VE
+ vfnmsub132ps:660f389e,ve vpmadd52luq:660f38b4,EV vpmadd52huq:660f38b5,EV gf2p8mulb:660f38cf,sve vpdpwuud:0f38d2,ve vpdpwusd:660f38d2,ve
+ vpdpwsud:f30f38d2,ve vpdpwuuds:0f38d3,ve vpdpwusds:660f38d3,ve vpdpwsuds:f30f38d3,ve vsm4rnds4:f20f38da,ve vsm4key4:f30f38da,ve aesenc:660f38dc,sve
+ aesenclast:660f38dd,sve aesdec:660f38de,sve aesdeclast:660f38df,sve andps:0f54,sve andpd:660f54,svE andnps:0f55,sve andnpd:660f55,svE orps:0f56,sve
+ orpd:660f56,svE xorps:0f57,sve xorpd:660f57,svE addps:0f58,sve addpd:660f58,svE mulps:0f59,sve mulpd:660f59,svE subps:0f5c,sve subpd:660f5c,svE
+ minps:0f5d,sve minpd:660f5d,svE divps:0f5e,sve divpd:660f5e,svE maxps:0f5f,sve maxpd:660f5f,svE punpcklbw:660f60,msve punpcklwd:660f61,msve
+ punpckldq:660f62,msve packsswb:660f63,msve pcmpgtb:660f64,msv pcmpgtw:660f65,msv pcmpgtd:660f66,msv packuswb:660f67,msve punpckhbw:660f68,msve
+ punpckhwd:660f69,msve punpckhdq:660f6a,msve packssdw:660f6b,msve punpcklqdq:660f6c,svE punpckhqdq:660f6d,svE pcmpeqb:660f74,msv pcmpeqw:660f75,msv
+ pcmpeqd:660f76,msv haddpd:660f7c,sv haddps:f20f7c,sv hsubpd:660f7d,sv hsubps:f20f7d,sv addsubpd:660fd0,sv addsubps:f20fd0,sv paddq:660fd4,msvE
+ pmullw:660fd5,msve psubusb:660fd8,msve psubusw:660fd9,msve pminub:660fda,msve pand:660fdb,msv vpandd:660fdb,e vpandq:660fdb,E paddusb:660fdc,msve
+ paddusw:660fdd,msve pmaxub:660fde,msve pandn:660fdf,msv vpandnd:660fdf,e vpandnq:660fdf,E pavgb:660fe0,msve pavgw:660fe3,msve pmulhuw:660fe4,msve
+ pmulhw:660fe5,msve psubsb:660fe8,msve psubsw:660fe9,msve pminsw:660fea,msve por:660feb,msv vpord:660feb,e vporq:660feb,E paddsb:660fec,msve
+ paddsw:660fed,msve pmaxsw:660fee,msve pxor:660fef,msv vpxord:660fef,e vpxorq:660fef,E pmuludq:660ff4,msvE pmaddwd:660ff5,msve psadbw:660ff6,msve
+ psubb:660ff8,msve psubw:660ff9,msve psubd:660ffa,msve psubq:660ffb,msvE paddb:660ffc,msve paddw:660ffd,msve paddd:660ffe,msve vcvt2ph2hf8:f2m518,e
+ vcvt2ph2hf8s:f2m51b,e vaddbf16:66m558,e vaddph:m558,e vmulbf16:66m559,e vmulph:m559,e vsubbf16:66m55c,e vsubph:m55c,e vminbf16:66m55d,e vminph:m55d,e
+ vdivbf16:66m55e,e vdivph:m55e,e vmaxbf16:66m55f,e vmaxph:m55f,e vcvt2ph2bf8s:f2m574,e vscalefph:66m62c,e vscalefbf16:m62c,e vfcmaddcph:f2m656,e
+ vfmaddcph:f3m656,e vfmaddsub132ph:66m696,e vfmsubadd132ph:66m697,e vfmadd132ph:66m698,e vfmadd132bf16:m698,e vfmsub132ph:66m69a,e
+ vfmsub132bf16:m69a,e vfnmadd132ph:66m69c,e vfnmadd132bf16:m69c,e vfnmsub132ph:66m69e,e vfnmsub132bf16:m69e,e vfcmulcph:f2m6d6,e vfmulcph:f3m6d6,e
+= Vx Wx
+ movups:0f10,sve movupd:660f10,svE movsldup:f30f12,sve movshdup:f30f16,sve movaps:0f28,sve movapd:660f28,svE vtestps:660f380e,v vtestpd:660f380f,v
+ ptest:660f3817,sv pabsb:660f381c,msve pabsw:660f381d,msve pabsd:660f381e,msve vpabsq:660f381f,E vgetexppd:660f3842,E vgetexpps:660f3842,e
+ vplzcntd:660f3844,e vplzcntq:660f3844,E vrcp14pd:660f384c,E vrcp14ps:660f384c,e vrsqrt14pd:660f384e,E vrsqrt14ps:660f384e,e vpopcntb:660f3854,e
+ vpopcntw:660f3854,E vpopcntd:660f3855,e vpopcntq:660f3855,E vpexpandb:660f3862,e1 vpexpandw:660f3862,E2 vexpandpd:660f3888,E8 vexpandps:660f3888,e4
+ vpexpandd:660f3889,e4 vpexpandq:660f3889,E8 vpconflictd:660f38c4,e vpconflictq:660f38c4,E sqrtps:0f51,sve sqrtpd:660f51,svE rsqrtps:0f52,sv
+ rcpps:0f53,sv cvtdq2ps:0f5b,sve cvtps2dq:660f5b,sve cvttps2dq:f30f5b,sve movdqa:660f6f,sv vmovdqa32:660f6f,e vmovdqa64:660f6f,E vmovdqu16:f20f6f,E
+ vmovdqu8:f20f6f,e movdqu:f30f6f,sv vmovdqu32:f30f6f,e vmovdqu64:f30f6f,E vcvttps2udq:0f78,e vcvttpd2uqq:660f78,E vcvtps2udq:0f79,e
+ vcvtpd2uqq:660f79,E vcvttpd2qq:660f7a,E vcvtudq2ps:f20f7a,e vcvtuqq2pd:f30f7a,E vcvtpd2qq:660f7b,E vcvtqq2pd:f30fe6,E vsqrtbf16:66m551,e
+ vsqrtph:m551,e vcvttps2ibs:66m568,e vcvttbf162ibs:f2m568,e vcvttph2ibs:m568,e vcvtps2ibs:66m569,e vcvtbf162ibs:f2m569,e vcvtph2ibs:m569,e
+ vcvttps2iubs:66m56a,e vcvttbf162iubs:f2m56a,e vcvttph2iubs:m56a,e vcvtps2iubs:66m56b,e vcvtbf162iubs:f2m56b,e vcvtph2iubs:m56b,e
+ vcvttpd2uqqs:66m56c,E vcvttps2udqs:m56c,e vcvttpd2qqs:66m56d,E vcvttps2dqs:m56d,e vcvttph2w:66m57c,e vcvttph2uw:m57c,e vcvtph2w:66m57d,e
+ vcvtuw2ph:f2m57d,e vcvtw2ph:f3m57d,e vcvtph2uw:m57d,e vgetexpph:66m642,e vgetexpbf16:m642,e vrcpph:66m64c,e vrcpbf16:m64c,e vrsqrtph:66m64e,e
+ vrsqrtbf16:m64e,e vfrczps:m980,x vfrczpd:m981,x
+= VX WX
+ phminposuw:660f3841,sv sha1nexte:0f38c8 sha1msg1:0f38c9 sha1msg2:0f38ca sha256msg1:0f38cc sha256msg2:0f38cd aesimc:660f38db,sv vphaddbw:m9c1,x
+ vphaddbd:m9c2,x vphaddbq:m9c3,x vphaddwd:m9c6,x vphaddwq:m9c7,x vphadddq:m9cb,x vphaddubw:m9d1,x vphaddubd:m9d2,x vphaddubq:m9d3,x vphadduwd:m9d6,x
+ vphadduwq:m9d7,x vphaddudq:m9db,x vphsubbw:m9e1,x vphsubwd:m9e2,x vphsubdq:m9e3,x pblendvb:660f3810 blendvps:660f3814 blendvpd:660f3815
+ sha256rnds2:0f38cb
+= Vx Hx Wx Ib
+ vpblendd:660f3a02,v valignd:660f3a03,e valignq:660f3a03,E blendps:660f3a0c,sv blendpd:660f3a0d,sv pblendw:660f3a0e,sv palignr:660f3a0f,msve
+ vshuff32x4:660f3a23,e vshuff64x2:660f3a23,E vpternlogd:660f3a25,e vpternlogq:660f3a25,E dpps:660f3a40,sv mpsadbw:660f3a42,sv vdbpsadbw:660f3a42,e
+ vmpsadbw:f30f3a42,e vshufi32x4:660f3a43,e vshufi64x2:660f3a43,E pclmulqdq:660f3a44,sve vrangepd:660f3a50,E vrangeps:660f3a50,e vminmaxph:0f3a52,e
+ vminmaxpd:660f3a52,E vminmaxps:660f3a52,e vminmaxbf16:f20f3a52,e vfixupimmpd:660f3a54,E vfixupimmps:660f3a54,e vpshldw:660f3a70,E vpshldd:660f3a71,e
+ vpshldq:660f3a71,E vpshrdw:660f3a72,E vpshrdd:660f3a73,e vpshrdq:660f3a73,E gf2p8affineqb:660f3ace,sVE gf2p8affineinvqb:660f3acf,sVE cmpps:0fc2,sv
+ cmppd:660fc2,sv shufps:0fc6,sve shufpd:660fc6,svE
+= VX HX W4
+ vscalefss:660f382d,e vgetexpss:660f3843,e vrcp14ss:660f384d,e vrsqrt14ss:660f384f,e vfmadd132ss:660f3899,ve vfmsub132ss:660f389b,ve
+ vfnmadd132ss:660f389d,ve vfnmsub132ss:660f389f,ve sqrtss:f30f51,sve addss:f30f58,sve mulss:f30f59,sve cvtss2sd:f30f5a,sve subss:f30f5c,sve
+ minss:f30f5d,sve divss:f30f5e,sve maxss:f30f5f,sve vcvtss2sh:m51d,e vfcmulcsh:f2m6d7,e vfmulcsh:f3m6d7,e rsqrtss:f30f52,sv rcpss:f30f53,sv
+ vfcmaddcsh:f2m657,e vfmaddcsh:f3m657,e
+= VX HX W8
+ vscalefsd:660f382d,E vgetexpsd:660f3843,E vrcp14sd:660f384d,E vrsqrt14sd:660f384f,E vfmadd132sd:660f3899,VE vfmsub132sd:660f389b,VE
+ vfnmadd132sd:660f389d,VE vfnmsub132sd:660f389f,VE sqrtsd:f20f51,svE addsd:f20f58,svE mulsd:f20f59,svE cvtsd2ss:f20f5a,svE subsd:f20f5c,svE
+ minsd:f20f5d,svE divsd:f20f5e,svE maxsd:f20f5f,svE vcvtsd2sh:f2m55a,E
+= Kr Kv Km L1
+ kandq:0f41,V kandw:0f41,v kandb:660f41,v kandd:660f41,V kandnq:0f42,V kandnw:0f42,v kandnb:660f42,v kandnd:660f42,V korq:0f45,V korw:0f45,v
+ korb:660f45,v kord:660f45,V kxnorq:0f46,V kxnorw:0f46,v kxnorb:660f46,v kxnord:660f46,V kxorq:0f47,V kxorw:0f47,v kxorb:660f47,v kxord:660f47,V
+ kaddq:0f4a,V kaddw:0f4a,v kaddb:660f4a,v kaddd:660f4a,V kunpckdq:0f4b,V kunpckwd:0f4b,v kunpckbw:660f4b,v
+= VX HX W2
+ vsqrtsh:f3m551,e vaddsh:f3m558,e vmulsh:f3m559,e vcvtsh2sd:f3m55a,e vsubsh:f3m55c,e vminsh:f3m55d,e vdivsh:f3m55e,e vmaxsh:f3m55f,e vcvtsh2ss:m613,e
+ vrcpsh:66m64d,e vrsqrtsh:66m64f,e vfmadd132sh:66m699,e vfmsub132sh:66m69b,e vfnmadd132sh:66m69d,e vfnmsub132sh:66m69f,e vscalefsh:66m62d,e
+ vgetexpsh:66m643,e
+= Vx Wh
+ vcvtph2ps:660f3813,ve pmovsxbw:660f3820,sve pmovsxwd:660f3823,sve pmovsxdq:660f3825,sve pmovzxbw:660f3830,sve pmovzxwd:660f3833,sve
+ pmovzxdq:660f3835,sve cvtps2pd:0f5a,sve vcvttps2uqq:660f78,e vcvtps2uqq:660f79,e vcvttps2qq:660f7a,e vcvtudq2pd:f30f7a,e vcvtps2qq:660f7b,e
+ cvtdq2pd:f30fe6,sve vcvthf82ph:f2m51e,e vcvtph2dq:66m55b,e vcvttph2dq:f3m55b,e vcvttps2uqqs:66m56c,e vcvttps2qqs:66m56d,e vcvttph2udq:m578,e
+ vcvtph2udq:m579,e vcvtph2psx:66m613,e
+= Vx Wx Ib
+ vpermq:660f3a00,VE vpermpd:660f3a01,VE vpermilps:660f3a04,ve vpermilpd:660f3a05,vE vrndscaleph:0f3a08,e roundps:660f3a08,sv vrndscaleps:660f3a08,e
+ vrndscalebf16:f20f3a08,e roundpd:660f3a09,sv vrndscalepd:660f3a09,E vgetmantph:0f3a26,e vgetmantpd:660f3a26,E vgetmantps:660f3a26,e
+ vgetmantbf16:f20f3a26,e vreduceph:0f3a56,e vreducepd:660f3a56,E vreduceps:660f3a56,e vreducebf16:f20f3a56,e pshufd:660f70,sve pshuflw:f20f70,sve
+ pshufhw:f30f70,sve
+= Wx Vx
+ movups:0f11,sve movupd:660f11,svE movaps:0f29,sve movapd:660f29,svE vpcompressb:660f3863,e1 vpcompressw:660f3863,E2 vcompresspd:660f388a,E8
+ vcompressps:660f388a,e4 vpcompressd:660f388b,e4 vpcompressq:660f388b,E8 movdqa:660f7f,sv vmovdqa32:660f7f,e vmovdqa64:660f7f,E vmovdqu16:f20f7f,E
+ vmovdqu8:f20f7f,e movdqu:f30f7f,sv vmovdqu32:f30f7f,e vmovdqu64:f30f7f,E
+= VX WX Ib
+ pcmpestrm:660f3a60,sv pcmpestri:660f3a61,sv pcmpistrm:660f3a62,sv pcmpistri:660f3a63,sv sha1rnds4:0f3acc aeskeygenassist:660f3adf,sv vprotb:m8c0,x
+ vprotw:m8c1,x vprotd:m8c2,x vprotq:m8c3,x
+= Vh Wx
+ vcvtneps2bf16:f30f3872,ev vcvtph2bf8:f30f3874,eh cvtpd2ps:660f5a,svE vcvtqq2ps:0f5b,E vcvttpd2udq:0f78,E vcvtpd2udq:0f79,E vcvtuqq2ps:f20f7a,E
+ cvttpd2dq:660fe6,svE cvtpd2dq:f20fe6,svE vcvtph2hf8:f3m518,eh vcvtph2hf8s:f3m51b,eh vcvtps2phx:66m51d,e vcvtdq2ph:m55b,e vcvttpd2udqs:m56c,E
+ vcvttpd2dqs:m56d,E vcvtph2bf8s:f3m574,eh vcvtudq2ph:f2m57a,e
+= Kr Hx Wx
+ vptestmb:660f3826,e vptestmw:660f3826,E vptestnmb:f30f3826,e vptestnmw:f30f3826,E vptestmd:660f3827,e vptestmq:660f3827,E vptestnmd:f30f3827,e
+ vptestnmq:f30f3827,E vpcmpeqq:660f3829,E vpcmpgtq:660f3837,E vpshufbitqmb:660f388f,e vpcmpgtb:660f64,e vpcmpgtw:660f65,e vpcmpgtd:660f66,e
+ vpcmpeqb:660f74,e vpcmpeqw:660f75,e vpcmpeqd:660f76,e vp2intersectd:f20f3868,e vp2intersectq:f20f3868,E
+= Vx Hx Wx Lx
+ vblendvps:660f3a4a,v vblendvpd:660f3a4b,v vpblendvb:660f3a4c,v vfmaddsubps:660f3a5c,v vfmaddsubpd:660f3a5d,v vfmsubaddps:660f3a5e,v
+ vfmsubaddpd:660f3a5f,v vfmaddps:660f3a68,v vfmaddpd:660f3a69,v vfmsubps:660f3a6c,v vfmsubpd:660f3a6d,v vfnmaddps:660f3a78,v vfnmaddpd:660f3a79,v
+ vfnmsubps:660f3a7c,v vfnmsubpd:660f3a7d,v vpcmov:m8a2,x
+= Hx Wx Ib
+ vpsrlw:660f71/2,e vpsraw:660f71/4,e vpsllw:660f71/6,e vprord:660f72/0,e vprorq:660f72/0,E vprold:660f72/1,e vprolq:660f72/1,E vpsrld:660f72/2,e
+ vpsrad:660f72/4,e vpsraq:660f72/4,E vpslld:660f72/6,e vpsrlq:660f73/2,E vpsrldq:660f73/3,e vpsllq:660f73/6,E vpslldq:660f73/7,e
+= VX HX WX
+ vsm3msg1:0f38da,v vsm3msg2:660f38da,v vprotb:m990,X vprotw:m991,X vprotd:m992,X vprotq:m993,X vpshlb:m994,X vpshlw:m995,X vpshld:m996,X vpshlq:m997,X
+ vpshab:m998,X vpshaw:m999,X vpshad:m99a,X vpshaq:m99b,X
+= Vx Hx Lx Wx
+ vfmaddsubps:660f3a5c,V vfmaddsubpd:660f3a5d,V vfmsubaddps:660f3a5e,V vfmsubaddpd:660f3a5f,V vfmaddps:660f3a68,V vfmaddpd:660f3a69,V
+ vfmsubps:660f3a6c,V vfmsubpd:660f3a6d,V vfnmaddps:660f3a78,V vfnmaddpd:660f3a79,V vfnmsubps:660f3a7c,V vfnmsubpd:660f3a7d,V vpcmov:m8a2,X
+= VX HX WX LX
+ vpmacssww:m885,x vpmacsswd:m886,x vpmacssdql:m887,x vpmacssdd:m88e,x vpmacssdqh:m88f,x vpmacsww:m895,x vpmacswd:m896,x vpmacsdql:m897,x
+ vpmacsdd:m89e,x vpmacsdqh:m89f,x vpperm:m8a3,x vpmadcsswd:m8a6,x vpmadcswd:m8b6,x
+= Kr Hx Wx Ib
+ vpcmpud:660f3a1e,e vpcmpuq:660f3a1e,E vpcmpd:660f3a1f,e vpcmpq:660f3a1f,E vpcmpub:660f3a3e,e vpcmpuw:660f3a3e,E vpcmpb:660f3a3f,e vpcmpw:660f3a3f,E
+ vcmpph:0f3ac2,e vcmpbf16:f20f3ac2,e vcmpps:0fc2,e vcmppd:660fc2,E
+= Kr Km
+ knotq:0f44,V knotw:0f44,v knotb:660f44,v knotd:660f44,V kortestq:0f98,V kortestw:0f98,v kortestb:660f98,v kortestd:660f98,V ktestq:0f99,V
+ ktestw:0f99,v ktestb:660f99,v ktestd:660f99,V
+= Tr Tm Tv
+ tdpfp16ps:f20f385c,v tdpbf16ps:f30f385c,v tdpbuud:0f385e,v tdpbusd:660f385e,v tdpbssd:f20f385e,v tdpbsud:f30f385e,v tcmmrlfp16ps:0f386c,v
+ tcmmimfp16ps:660f386c,v tdphf8ps:66m5fd,v tdpbhf8ps:f2m5fd,v tdphbf8ps:f3m5fd,v tdpbf8ps:m5fd,v
+= VX WX HX
+ vprotb:m990,x vprotw:m991,x vprotd:m992,x vprotq:m993,x vpshlb:m994,x vpshlw:m995,x vpshld:m996,x vpshlq:m997,x vpshab:m998,x vpshaw:m999,x
+ vpshad:m99a,x vpshaq:m99b,x
+= VX HX WX Ib
+ dppd:660f3a41,sv vsm3rnds2:660f3ade,v vpcomb:m8cc,x vpcomw:m8cd,x vpcomd:m8ce,x vpcomq:m8cf,x vpcomub:m8ec,x vpcomuw:m8ed,x vpcomud:m8ee,x
+ vpcomuq:m8ef,x
+= Vx Mx
+ movntdqa:660f382a,sve vcvtneoph2ps:0f38b0,v vcvtneeph2ps:660f38b0,v vcvtneobf162ps:f20f38b0,v vcvtneebf162ps:f30f38b0,v lddqu:f20ff0,sv
+ vmovrsb:f2m56f,e vmovrsw:f2m56f,E vmovrsd:f3m56f,e vmovrsq:f3m56f,E
+= M8 VX
+ movlps:0f13,sve movlpd:660f13,svE movhps:0f17,sve movhpd:660f17,svE movntsd:f20f2b movsd:f20f11,svE
+= Vx Wq
+ pmovsxbd:660f3821,sve pmovsxwq:660f3824,sve pmovzxbd:660f3831,sve pmovzxwq:660f3834,sve vcvtph2pd:m55a,e vcvttph2uqq:66m578,e vcvtph2uqq:66m579,e
+ vcvttph2qq:66m57a,e vcvtph2qq:66m57b,e
+= Vx Hx WX
+ psrlw:660fd1,msve psrld:660fd2,msve psrlq:660fd3,msvE psraw:660fe1,msve psrad:660fe2,msve vpsraq:660fe2,E psllw:660ff1,msve pslld:660ff2,msve
+ psllq:660ff3,msvE
+= Wh Vx
+ vpmovuswb:f30f3810,e vpmovusdw:f30f3813,e vpmovusqd:f30f3815,e vpmovswb:f30f3820,e vpmovsdw:f30f3823,e vpmovsqd:f30f3825,e vpmovwb:f30f3830,e
+ vpmovdw:f30f3833,e vpmovqd:f30f3835,e
+= Kr Km Ib
+ kshiftrb:660f3a30,v kshiftrw:660f3a30,V kshiftrd:660f3a31,v kshiftrq:660f3a31,V kshiftlb:660f3a32,v kshiftlw:660f3a32,V kshiftld:660f3a33,v
+ kshiftlq:660f3a33,V
+= VX WX x0
+ pblendvb:660f3810 blendvps:660f3814 blendvpd:660f3815 sha256rnds2:0f38cb
+= VX W4
+ vfrczss:m982,x ucomiss:0f2e,sve vucomxss:f30f2e,e comiss:0f2f,sve vcomxss:f30f2f,e
+= VX UX
+ loadiwkey:f30f38dc extrq:660f79 insertq:f20f79 maskmovdqu:660ff7,sv
+= Gy W8
+ cvttsd2si:f20f2c,sve cvtsd2si:f20f2d,sve vcvttsd2usi:f20f78,e vcvtsd2usi:f20f79,e vcvttsd2usis:f2m56c,e vcvttsd2sis:f2m56d,e
+= VX HX Ey
+ cvtsi2sd:f20f2a,sve cvtsi2ss:f30f2a,sve vcvtusi2sd:f20f7b,e vcvtusi2ss:f30f7b,e vcvtsi2sh:f3m52a,e vcvtusi2sh:f3m57b,e
+= Gy W4
+ cvttss2si:f30f2c,sve cvtss2si:f30f2d,sve vcvttss2usi:f30f78,e vcvtss2usi:f30f79,e vcvttss2usis:f3m56c,e vcvttss2sis:f3m56d,e
+= VX HX W8 Ib
+ vrndscalesd:660f3a0b,E vgetmantsd:660f3a27,E vrangesd:660f3a51,E vminmaxsd:660f3a53,E vfixupimmsd:660f3a55,E vreducesd:660f3a57,E roundsd:660f3a0b,sv
+ cmpsd:f20fc2,sv
+= VX HX W4 Ib
+ vrndscaless:660f3a0a,e vgetmantss:660f3a27,e vrangess:660f3a51,e vminmaxss:660f3a53,e vfixupimmss:660f3a55,e vreducess:660f3a57,e roundss:660f3a0a,sv
+ cmpss:f30fc2,sv insertps:660f3a21,sve
+= Vx Km
+ vpmovm2b:f30f3828,e vpmovm2w:f30f3828,E vpbroadcastmb2q:f30f382a,E vpmovm2d:f30f3838,e vpmovm2q:f30f3838,E vpbroadcastmw2d:f30f383a,e
+= Wq Vx
+ vpmovusdb:f30f3811,e vpmovusqw:f30f3814,e vpmovsdb:f30f3821,e vpmovsqw:f30f3824,e vpmovdb:f30f3831,e vpmovqw:f30f3834,e
+= Gy Ey By
+ bzhi:0f38f5,v bextr:0f38f7,v shlx:660f38f7,v shrx:f20f38f7,v sarx:f30f38f7,v
+= VX M0
+ aesenc128kl:f30f38dc aesdec128kl:f30f38dd aesenc256kl:f30f38de aesdec256kl:f30f38df
+= Gy By Ey
+ andn:0f38f2,v pdep:f20f38f5,v pext:f30f38f5,v mulx:f20f38f6,v
+= VX HX M8
+ movlps:0f12,sve movlpd:660f12,svE movhps:0f16,sve movhpd:660f16,svE
+= Tr Mi
+ tileloaddrst1:660f384a,v tileloaddrs:f20f384a,v tileloaddt1:660f384b,v tileloadd:f20f384b,v
+= Vx W8
+ vbroadcastf32x2:660f3819,e vbroadcastsd:660f3819,vE vbroadcasti32x2:660f3859,e vpbroadcastq:660f3859,vE
+= Vx MX
+ vbroadcastf32x4:660f381a,e vbroadcastf64x2:660f381a,E vbroadcasti32x4:660f385a,e vbroadcasti64x2:660f385a,E
+= VZ MY L2
+ vbroadcastf32x8:660f381b,e vbroadcastf64x4:660f381b,E vbroadcasti32x8:660f385b,e vbroadcasti64x4:660f385b,E
+= Vh Hx Wx
+ vcvtbiasph2bf8:0f3874,e vcvtbiasph2hf8:m518,e vcvtbiasph2hf8s:m51b,e vcvtbiasph2bf8s:m574,e
+= Gy W2
+ vcvttsh2si:f3m52c,e vcvtsh2si:f3m52d,e vcvttsh2usi:f3m578,e vcvtsh2usi:f3m579,e
+= WX Vx Ib
+ vextractf32x4:660f3a19,e vextractf64x2:660f3a19,E vextracti32x4:660f3a39,e vextracti64x2:660f3a39,E
+= WY VZ Ib L2
+ vextractf32x8:660f3a1b,e vextractf64x4:660f3a1b,E vextracti32x8:660f3a3b,e vextracti64x4:660f3a3b,E
+= VX HX W8 LX
+ vfmaddsd:660f3a6b,v vfmsubsd:660f3a6f,v vfnmaddsd:660f3a7b,v vfnmsubsd:660f3a7f,v
+= VX HX LX W8
+ vfmaddsd:660f3a6b,V vfmsubsd:660f3a6f,V vfnmaddsd:660f3a7b,V vfnmsubsd:660f3a7f,V
+= VX HX W4 LX
+ vfmaddss:660f3a6a,v vfmsubss:660f3a6e,v vfnmaddss:660f3a7a,v vfnmsubss:660f3a7e,v
+= VX HX LX W4
+ vfmaddss:660f3a6a,V vfmsubss:660f3a6e,V vfnmaddss:660f3a7a,V vfnmsubss:660f3a7e,V
+= Kr Wx Ib
+ vfpclassph:0f3a66,eh vfpclasspd:660f3a66,E vfpclassps:660f3a66,e vfpclassbf16:f20f3a66,eh
+= Vx Hx WX Ib
+ vinsertf32x4:660f3a18,e vinsertf64x2:660f3a18,E vinserti32x4:660f3a38,e vinserti64x2:660f3a38,E
+= VZ HZ WY Ib L2
+ vinsertf32x8:660f3a1a,e vinsertf64x4:660f3a1a,E vinserti32x8:660f3a3a,e vinserti64x4:660f3a3a,E
+= Vx Hx Mx
+ vmaskmovps:660f382c,v vmaskmovpd:660f382d,v vpmaskmovd:660f388c,v vpmaskmovq:660f388c,V
+= Mx Hx Vx
+ vmaskmovps:660f382e,v vmaskmovpd:660f382f,v vpmaskmovd:660f388e,v vpmaskmovq:660f388e,V
+= Kr Ux
+ vpmovb2m:f30f3829,e vpmovw2m:f30f3829,E vpmovd2m:f30f3839,e vpmovq2m:f30f3839,E
+= Kr R4
+ kmovw:0f92,v kmovb:660f92,v kmovd:f20f92,v
+= G4 Km
+ kmovw:0f93,v kmovb:660f93,v kmovd:f20f93,v
+= P8 N8
+ maskmovq:0ff7
+= P8 E4
+ movd:0f6e
+= Gd Ux
+ movmskps:0f50,sv movmskpd:660f50,sv pmovmskb:660fd7,sv
+= Mx Vx
+ movntps:0f2b,sve movntpd:660f2b,svE movntdq:660fe7,sve
+= M8 P8
+ movntq:0fe7
+= P8 E8
+ movq:480f6e movd:480f6e
+= E8 P8
+ movq:480f7e movd:480f7e
+= Gd N8 Ib
+ pextrw:0fc5
+= P8 F2 Ib
+ pinsrw:0fc4
+= Gd N8
+ pmovmskb:0fd7
+= VX W2
+ vucomish:m52e,e vcomisbf16:66m52f,e vcomish:m52f,e vucomxsh:f3m52e,e vcomxsh:f3m52f,e
+= Vq Wx
+ vcvtpd2ph:66m55a,E vcvtqq2ph:m55b,E vcvtuqq2ph:f2m57a,E
+= VX HX W2 Ib
+ vgetmantsh:0f3a27,e vminmaxsh:0f3a53,e vreducesh:0f3a57,e vrndscalesh:0f3a0a,e
+= Vx R4
+ vpbroadcastb:660f387a,e vpbroadcastw:660f387b,e vpbroadcastd:660f387c,e
+= Wo Vx
+ vpmovusqb:f30f3812,e vpmovsqb:f30f3822,e vpmovqb:f30f3832,e
+= Gy Ey Ib
+ rorx:f20f3af0,v
+= P8 WX
+ cvttpd2pi:660f2c cvtpd2pi:660f2d
+= VX Q8
+ cvtpi2ps:0f2a cvtpi2pd:660f2a
+= P8 W8
+ cvttps2pi:0f2c cvtps2pi:0f2d
+= E4 VX Ib
+ pextrd:660f3a16,sve
+= VX HX UX
+ movhlps:0f12,sve movlhps:0f16,sve movss:f30f10,sve movsd:f20f10,svE vmovsh:f3m510,e
+= Vx Wo
+ pmovsxbq:660f3822,sve pmovzxbq:660f3832,sve
+= Vx M2
+ vbcstnesh2ps:660f38b1,v vbcstnebf162ps:f30f38b1,v
+= VY MX L1
+ vbroadcastf128:660f381a,v vbroadcasti128:660f385a,v
+= Vx W4
+ vbroadcastss:660f3818,ve vpbroadcastd:660f3858,ve
+= WX VY Ib L1
+ vextractf128:660f3a19,v vextracti128:660f3a39,v
+= Vx Dh8
+ vpgatherdq:660f3890,E vgatherdpd:660f3892,E
+= Vx Dh8 Hx
+ vpgatherdq:660f3890,V vgatherdpd:660f3892,V
+= Vx Dx4
+ vpgatherdd:660f3890,e vgatherdps:660f3892,e
+= Vx Dx4 Hx
+ vpgatherdd:660f3890,v vgatherdps:660f3892,v
+= Vx Dx8
+ vpgatherqq:660f3891,E vgatherqpd:660f3893,E
+= Vx Dx8 Hx
+ vpgatherqq:660f3891,V vgatherqpd:660f3893,V
+= Vh Dx4
+ vpgatherqd:660f3891,e vgatherqps:660f3893,e
+= Vh Dx4 Hh
+ vpgatherqd:660f3891,v vgatherqps:660f3893,v
+= VY HY WX Ib L1
+ vinsertf128:660f3a18,v vinserti128:660f3a38,v
+= VY HY WY Ib L1
+ vperm2f128:660f3a06,v vperm2i128:660f3a46,v
+= Vx Hx Wx Lx Ib
+ vpermil2ps:660f3a48,v vpermil2pd:660f3a49,v
+= Vx Hx Lx Wx Ib
+ vpermil2ps:660f3a48,V vpermil2pd:660f3a49,V
+= Dx4 Vx
+ vpscatterdd:660f38a0,e vscatterdps:660f38a2,e
+= Dh8 Vx
+ vpscatterdq:660f38a0,E vscatterdpd:660f38a2,E
+= Dx4 Vh
+ vpscatterqd:660f38a1,e vscatterqps:660f38a3,e
+= Dx8 Vx
+ vpscatterqq:660f38a1,E vscatterqpd:660f38a3,E
+= Kr HX W8 Ib
+ vcmpsd:f20fc2,E
+= Kr HX W4 Ib
+ vcmpss:f30fc2,e
+= VX UX Ib Ib
+ insertq:f20f78
+= Kr K1
+ kmovb:660f90,v
+= M1 Kr
+ kmovb:660f91,v
+= Kr K4
+ kmovd:660f90,V
+= M4 Kr
+ kmovd:660f91,V
+= Kr K8
+ kmovq:0f90,V
+= M8 Kr
+ kmovq:0f91,V
+= Kr R8
+ kmovq:f20f92,V
+= G8 Km
+ kmovq:f20f93,V
+= Kr K2
+ kmovw:0f90,v
+= M2 Kr
+ kmovw:0f91,v
+= VX E4
+ movd:660f6e,sve
+= E4 VX
+ movd:660f7e,sve
+= Vx Wd
+ movddup:f20f12,svE
+= P8 UX
+ movdq2q:f20fd6
+= VX M8
+ movsd:f20f10,svE
+= M4 VX
+ movntss:f30f2b movss:f30f11,sve
+= VX E8
+ movq:660f6e,sVE movd:66480f6e
+= E8 VX
+ movq:660f7e,sVE movd:66480f7e
+= VX N8
+ movq2dq:f30fd6
+= F1 VX Ib
+ pextrb:660f3a14,sve
+= E8 VX Ib
+ pextrq:660f3a16,sVE
+= F2 VX Ib
+ pextrw:660f3a15,sve
+= VX HX F1 Ib
+ pinsrb:660f3a20,sve
+= VX HX E4 Ib
+ pinsrd:660f3a22,sve
+= VX HX E8 Ib
+ pinsrq:660f3a22,sVE
+= VX HX F2 Ib
+ pinsrw:660fc4,sve
+= P8 Q8 Ib
+ pshufw:0f70
+= Mi Tr
+ tilestored:f30f384b,v
+= Kr HX W2 Ib
+ vcmpsh:f30f3ac2,e
+= Wh Vx Ib
+ vcvtps2ph:660f3a1d,ve
+= Kr W8 Ib
+ vfpclasssd:660f3a67,E
+= Kr W2 Ib
+ vfpclasssh:0f3a67,e
+= Kr W4 Ib
+ vfpclassss:660f3a67,e
+= VX F2
+ vmovw:66m56e,e
+= F2 VX
+ vmovw:66m57e,e
+= Vx W1
+ vpbroadcastb:660f3878,ve
+= Vx R8
+ vpbroadcastq:660f387c,E
+= Vx W2
+ vpbroadcastw:660f3879,ve
+= VX HX LX WX
+ vpperm:m8a3,X
+= VY UX L1
+ vsha512msg1:f20f38cc,v
+= VY UY L1
+ vsha512msg2:f20f38cd,v
+= VY HY UX L1
+ vsha512rnds2:f20f38cb,v
+= VX M4
+ movss:f30f10,sve
+= VX M2
+ vmovsh:f3m510,e
+= M2 VX
+ vmovsh:f3m511,e
+= By Ey
+ blsr:0f38f3/1,v blsmsk:0f38f3/2,v blsi:0f38f3/3,v blcfill:m901/1,x blsfill:m901/2,x blcs:m901/3,x tzmsk:m901/4,x blcic:m901/5,x blsic:m901/6,x
+ t1mskc:m901/7,x blcmsk:m902/1,x blci:m902/6,x
+= My Gy By
+ cmpccxadd:660f38e0,v
+= Gy Ey Id
+ bextr:ma10,x
+= UX Ib Ib
+ extrq:660f78/0
+= M4
+ ldmxcsr:0fae/2,sv stmxcsr:0fae/3,sv
+= M0
+ ldtilecfg:0f3849/0,v sttilecfg:660f3849/0,v
+= Tr
+ tilezero:f20f3849,v
+=
+ vzeroupper:0f77,v tilerelease:0f3849c0,v
+= L1
+ vzeroall:0f77,v
+= Ed VX Ib
+ extractps:660f3a17,sve

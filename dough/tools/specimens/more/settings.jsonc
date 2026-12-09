@@ -1,0 +1,312 @@
+// Workspace of the booking service. Open it from the repository's root.
+/*
+ * Personal preferences belong in your user settings, not in here.
+ * See https://example.com/handbook/editor#workspace
+ */
+{
+	"$schema": "https://example.com/schemas/workspace.json",
+	"folders": [
+		{ "name": "🚢 app", "path": "." },
+		{ "path": "../shared" }, // checked out next to this one
+		// { "path": "../legacy" },
+	],
+
+	"settings": {
+		// ── Editor ─────────────────────────────────────────────
+		"editor.fontFamily": "'Example Mono', Menlo, Consolas, \"Courier New\", monospace",
+		"editor.fontSize": 13.5,
+		"editor.tabSize": 2,
+		"editor.insertSpaces": true,
+		"editor.rulers": [80, 100, { "column": 120, "color": "#ff000040" }],
+		"editor.formatOnSave": true, /* also on paste? */ "editor.formatOnPaste": false,
+		"editor.wordSeparators": "`~!@#%^&*()-=+[{]}\\|;:'\",.<>/?",
+		"editor.quickSuggestions": { "other": "on", "comments": "off", "strings": true },
+		"editor.codeActionsOnSave": {
+			"source.fixAll.lint": "explicit",
+			"source.organizeImports": "never"
+		},
+		"editor.unicodeHighlight.allowedCharacters": { "–": true, "’": true, "×": true },
+		"editor.tokenColorCustomizations": {
+			"[Night Sea]": {
+				"textMateRules": [
+					{
+						"scope": ["comment", "punctuation.definition.comment"],
+						"settings": { "fontStyle": "italic", "foreground": "#6A9955" }
+					},
+					{ "scope": "keyword.operator.new, storage.type", "settings": { "fontStyle": "" } },
+				]
+			}
+		},
+
+		// ── Files ──────────────────────────────────────────────
+		"files.eol": "\n",
+		"files.insertFinalNewline": true,
+		"files.autoSaveDelay": 1e3,
+		"files.exclude": {
+			"**/.git": true,
+			"**/*.js": { "when": "$(basename).ts" }, // compiled output
+			"**/node_modules/**": true,
+			"out/*/tmp/*/": false
+		},
+		"files.associations": {
+			"*.tide": "csv",
+			".env.*": "dotenv",
+			"**/workflows/*.yml": "github-actions-workflow",
+			"tsconfig.*.json": "jsonc"
+		},
+		"search.exclude": { /* nothing yet */ },
+		"explorer.fileNesting.patterns": {
+			"package.json": "lock.yaml, .npmrc, tsconfig*.json",
+			"*.ts": "${capture}.js, ${capture}.d.ts, ${capture}.test.ts"
+		},
+
+		// ── Languages ──────────────────────────────────────────
+		"[markdown]": {
+			"editor.wordWrap": "on",
+			"files.trimTrailingWhitespace": false // two spaces are a line break
+		},
+		"[typescript][typescriptreact]": { "editor.defaultFormatter": "example.formatter" },
+		"[makefile]": { "editor.insertSpaces": false, "editor.tabSize": 8 },
+		"emmet.includeLanguages": { "handlebars": "html" },
+		"cSpell.words": [
+			"Nordhavn",
+			"Åkerholm", // a port
+			/* vessels */
+			"Kittiwake", "Tern"
+			// end of the list
+		],
+		"todo.regex": "(//|#|<!--|/\\*|^\\s*\\*)\\s*(TODO|FIXME|XXX)\\b",
+		"http.proxy": "http://proxy.example.com:3128/", // not a comment: "//" in a string
+		"http.proxyStrictSSL": null,
+
+		// ── Terminal ───────────────────────────────────────────
+		"terminal.integrated.profiles.windows": {
+			"PowerShell": { "source": "PowerShell", "args": ["-NoLogo"], "icon": "terminal-powershell" },
+			"Git Bash": { "path": ["C:\\Program Files\\Git\\bin\\bash.exe", "${env:HOME}\\bin\\bash.exe"], "args": [] },
+			"Command Prompt": null
+		},
+		"terminal.integrated.env.linux": { "PATH": "${workspaceFolder}/bin:${env:PATH}", "PAGER": "" },
+		"terminal.integrated.scrollback": 10000,
+		"window.zoomLevel": -0.5,
+		"window.title": "${dirty}${activeEditorShort}${separator}${rootName}",
+		"workbench.colorCustomizations": {
+			"statusBar.background" : "#0b6e99",
+			"statusBar.noFolderBackground" /* same */ : "#0b6e99",
+			"titleBar.activeBackground": /* darker */ "#084f6e",
+			"titleBar.activeForeground":
+				// on a line of its own
+				"#ffffff"
+			/* before the comma */ ,
+			"tab.border": "#0000"
+		}
+	},
+
+	"extensions": {
+		"recommendations": ["example.formatter", "example.lint", "example.spell-checker",],
+		"unwantedRecommendations": [
+			// none
+		]
+	},
+
+	"tasks": {
+		"version": "2.0.0",
+		"inputs": [
+			{ "id": "stage", "type": "pickString", "description": "Where to?", "options": ["dev", "prod"], "default": "dev" }
+		],
+		"tasks": [
+			{
+				"label": "build",
+				"type": "shell",
+				"command": "npm run build -- --stage=${input:stage}",
+				"windows": { "command": ".\\scripts\\build.cmd" },
+				"group": { "kind": "build", "isDefault": true },
+				"presentation": { "reveal": "silent", "panel": "shared", "clear": true },
+				"problemMatcher": "$tsc"
+			},
+			{
+				"label": "watch",
+				"type": "process",
+				"command": "make",
+				"args": ["-C", "${workspaceFolder}", { "value": "all targets", "quoting": "strong" }],
+				"isBackground": true,
+				"dependsOn": ["build"],
+				"runOptions": { "runOn": "folderOpen", "instanceLimit": 1 },
+				"problemMatcher": [
+					{
+						"owner": "cc",
+						"fileLocation": ["relative", "${workspaceFolder}"],
+						"pattern": {
+							"regexp": "^(.*):(\\d+):(\\d+):\\s+(warning|error):\\s+(.*)$",
+							"file": 1, "line": 2, "column": 3, "severity": 4, "message": 5
+						},
+						"background": { "activeOnStart": true, "beginsPattern": "^make: Entering", "endsPattern": "^make: Leaving" }
+					}
+				]
+			},
+			/*
+			{
+				"label": "deploy",
+				"command": "./run.sh deploy" // needs a review first
+			},
+			*/
+		]
+	},
+
+	"launch": {
+		"version": "0.2.0",
+		"configurations": [
+			{
+				"name": "Run app.js",
+				"type": "node",
+				"request": "launch",
+				"program": "${workspaceFolder}/app.js",
+				"args": ["list", "--after", "7:00"],
+				"env": { "FERRY_LOG": "debug", "NODE_OPTIONS": null },
+				"skipFiles": ["<node_internals>/**", "${workspaceFolder}/node_modules/**/*.js"],
+				"outFiles": ["${workspaceFolder}/out/**/*.js", "!**/node_modules/**"],
+				"preLaunchTask": "${defaultBuildTask}"
+			},
+			{ "name": "Attach", "type": "node", "request": "attach", "port": 9229, "restart": true, "timeout": 30000, },
+		],
+		"compounds": [{ "name": "Both", "configurations": ["Run app.js", "Attach"], "stopAll": true }]
+	},
+
+	"keybindings": [
+		{ "key": "ctrl+shift+b", "command": "workbench.action.tasks.build" },
+		{ "key": "ctrl+k ctrl+\\", "command": "-editor.action.toggleWordWrap" },
+		{
+			"key": "alt+enter",
+			"mac": "cmd+enter",
+			"command": "editor.action.insertSnippet",
+			"when": "editorTextFocus && editorLangId =~ /^(java|type)script/ && !suggestWidgetVisible",
+			"args": { "snippet": "console.log('${1:label}', $2);$0" }
+		}
+	],
+
+	"snippets": {
+		"Test case": {
+			"scope": "javascript,typescript",
+			"prefix": ["test", "it"],
+			"body": [
+				"test(\"${1:does something}\", async () => {",
+				"\t${2:// TODO}",
+				"\texpect(${3|result,error|}).toBe($0);",
+				"});"
+			],
+			"description": "A test /* with */ a body"
+		},
+		"File header": { "prefix": "hdr", "body": "// ${TM_FILENAME/(.*)\\..+$/$1/} – $CURRENT_YEAR" }
+	},
+
+    /* The compiler's options, as its own template lists them. */
+    "compilerOptions": {
+        /* Language and Environment */
+        "target": "es2022",                                  /* Language version of the output. */
+        "lib": ["ES2022", "DOM", "DOM.Iterable"],            /* Library declarations to include. */
+        // "jsx": "preserve",                                /* What to do with JSX. */
+        // "experimentalDecorators": true,                   /* Old-style decorators. */
+
+        /* Modules */
+        "module": "esnext",
+        "moduleResolution": "bundler",
+        "baseUrl": "./",
+        "paths": { "@app/*": ["src/*", "generated/*"], "~": ["src/index.ts"], "*": ["types/*"] },
+        "types": [],
+
+        /* Type Checking */
+        "strict": true,
+        "noUncheckedIndexedAccess": true,
+        "skipLibCheck": true,                                /***/
+        "plugins": [{ "name": "example-css-modules", "options": { "classnameTransform": "camelCase" } }]
+    },
+    "include": ["src/**/*", "tests/**/*.ts"],
+    "exclude": ["**/*.spec.ts", "out"],
+    "references": [ { "path": "./packages/tidemark" }, ],
+
+  "devcontainer": {
+    "name": "booking",
+    "build": { "dockerfile": "Dockerfile", "context": "..", "args": { "VARIANT": "20-bookworm" } },
+    "features": { "registry.example.com/features/git:1": {}, "registry.example.com/features/go:1": { "version": "1.22" } },
+    "forwardPorts": [8080, "db:5432"],
+    "portsAttributes": { "8080": { "label": "App", "onAutoForward": "notify" }, "9000-9100": { "onAutoForward": "ignore" } },
+    "mounts": ["source=booking-cache,target=/home/dev/.cache,type=volume"],
+    "postCreateCommand": { "deps": "npm ci", "hooks": ["sh", "-c", "echo \"ready\" && true"] },
+    "remoteUser": "dev"
+  },
+
+  "lint": {
+    "root": true,
+    "extends": ["example:recommended", "plugin:import/errors"],
+    "rules": {
+      "no-console": 0,
+      "eqeqeq": [2, "smart"],
+      "quotes": ["error", "single", { "avoidEscape": true, "allowTemplateLiterals": true }],
+      "max-len": ["warn", { "code": 120, "ignorePattern": "^\\s*// https?://" }],
+      "no-restricted-syntax": ["error", { "selector": "CallExpression[callee.name='eval']", "message": "Don't." }],
+      //
+      ////////////////////////////////////////
+      "camelcase": "off"/* no space */// and another
+    },
+    "overrides": [{ "files": ["*.test.js"], "env": { "jest": true }, "rules": {} }]
+  },
+
+  /**
+   * Configures how the API report is written.
+   *
+   * SUPPORTED TOKENS: <projectFolder>, <packageName>
+   * DEFAULT VALUE: "<projectFolder>/etc/"
+   */
+  "apiReport": {
+    /**
+     * (REQUIRED) Whether to write a report.
+     */
+    "enabled": true
+
+    /**
+     * The file name, without a path.
+     */
+    // "reportFileName": "<packageName>.api.md",
+  },
+
+  "worker": {
+    "name": "booking-edge",
+    "compatibility_date": "2025-03-01",
+    "routes": [{ "pattern": "example.com/api/*", "zone_name": "example.com" }],
+    "triggers": { "crons": ["*/15 * * * *", "0 3 */2 * 1-5"] }, // "*/" inside strings
+    "vars": { "GREETING": "caf\u00e9 \ud83d\udea2 \/ \b\f\r\t", "RAW": "café 🚢", "EMPTY": "" },
+    "env": { "staging": { "routes": [], "vars": { "DEBUG": true } } },
+  },
+
+  "updates": {
+    "extends": ["config:recommended", ":semanticCommits"],
+    "schedule": ["after 10pm every weekday", "before 5am"],
+    "packageRules": [
+      { "matchUpdateTypes": ["minor", "patch"], "automerge": true },
+      { "matchPackageNames": ["/^@example\\//", "!@example/legacy"], "groupName": "own packages", "minimumReleaseAge": null },
+    ],
+  },
+
+  "lock": {
+    "lockfileVersion": 1,
+    "workspaces": {
+      "": {
+        "name": "booking",
+        "dependencies": {
+          "millis": "^2.1.3",
+        },
+      },
+    },
+    "packages": {
+      "millis": ["millis@2.1.3", "", {}, "sha512-a3seHAO8TIc/0ZoD0h6BuggmQgqBYMnYC298Vaea2omf6+gyxQdETmK0l7gncyx89Sp61Ju+o15jzw2KYRFy7Q=="],
+
+      "hull-build": ["hull-build@0.21.5", "", { "optionalDependencies": { "@hull-build/linux-x64": "0.21.5" }, "bin": { "hull": "bin/hull" } }, "sha512-5aXzNILUWXv0ehibXA1VQ/Rh5zd+oinIm+vH/D2FHM2EqB/dl1jmetPu0xrKbSDf/yFia7g4Q/A35zL2IH60Fg=="],
+
+      "tidemark": ["tidemark@workspace:packages/tidemark"],
+    }
+  },
+
+  "limits": { "zero": 0, "negative": -1, "ratio": 0.25, "big": 4294967296, "tiny": 2.5E-3, "nested": [[1, 2,], [], [[]],], },
+  "": "a key may be empty"
+  // a last comment inside
+}
+// and one after the end, without a final newline

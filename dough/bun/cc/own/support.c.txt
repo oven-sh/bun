@@ -1,0 +1,422 @@
+// What compiled code calls, and what a C library leaves to be linked into each program. Only what is used is compiled.
+#define __OWN __attribute__((selectany, visibility("hidden")))
+typedef unsigned long __u64;
+typedef unsigned __int128 __u128;
+int __cxa_atexit(void (*)(void*), void*, void*), __cxa_at_quick_exit(void (*)(void*), void*), sched_yield(void);
+int __register_atfork(void (*)(void), void (*)(void), void (*)(void), void*);
+
+#ifdef __FOR_BUN
+#define __MAIN "__bun_c_main"
+#define __OF_ALL (void*)0xb0c // whose handlers Bun calls when it ends
+static void* __OF_EXIT = __OF_ALL;
+#else
+#define __MAIN "main"
+#define __OF_EXIT __dso_handle
+#endif
+#ifdef __FOR_OLD_GLIBC
+// Until 2.34 a program had to call its constructors.
+__u64 getauxval(__u64);
+__OWN void __construct(int __n, char** __v, char** __e) {
+    __u64 *__p = (void*)getauxval(3), __base = (__u64)__p - __p[2], __at = 0, __size = 0;
+    while ((unsigned)*__p != 2) __p += 7;
+    for (__p = (void*)(__base + __p[2]); *__p; __p += 2) *__p == 25 && (__at = __base + __p[1]), *__p == 27 && (__size = __p[1]);
+    for (; __size; __size -= 8, __at += 8) (*(void (**)(int, char**, char**))__at)(__n, __v, __e);
+}
+#define __OLD(yes, no) yes
+#else
+#define __OLD(yes, no) no
+#endif
+#if !defined __IN_LIBRARY && defined __x86_64__
+__OWN __attribute__((naked)) void _start(void) {
+    __asm__("xor %ebp,%ebp; mov %rdx,%r9; pop %rsi; mov %rsp,%rdx; and $-16,%rsp; push %rax; push %rsp; xor %r8d,%r8d;"
+            __OLD("lea __construct(%rip),%rcx;", "xor %ecx,%ecx;") "lea " __MAIN "(%rip),%rdi; call *__libc_start_main@GOTPCREL(%rip); hlt");
+}
+#endif
+__OWN void* __dso_handle = &__dso_handle;
+__OWN int atexit(void (*__f)(void)) { return __cxa_atexit((void (*)(void*))__f, 0, __OF_EXIT); }
+__OWN int at_quick_exit(void (*__f)(void)) { return __cxa_at_quick_exit((void (*)(void*))__f, __OF_EXIT); }
+__OWN int pthread_atfork(void (*__a)(void), void (*__b)(void), void (*__c)(void)) { return __register_atfork(__a, __b, __c, __dso_handle); }
+
+#ifdef __x86_64__
+__OWN __attribute__((naked)) void __bun_cc_setjmp(void) {
+    __asm__("mov %rbp,(%rdi); mov (%rsp),%rax; mov %rax,8(%rdi); lea 8(%rsp),%rax; mov %rax,16(%rdi); xor %eax,%eax; ret");
+}
+__OWN __attribute__((naked)) void __bun_cc_longjmp(void) { __asm__("mov (%rdi),%rbp; mov 16(%rdi),%rsp; mov $1,%eax; jmp *8(%rdi)"); }
+#endif
+
+static __u128 __join(__u64 __low, __u64 __high) { return (__u128)__high << 64 | __low; }
+static int __zeros(__u128 __x) { return __x >> 64 ? __builtin_clzl(__x >> 64) : __x ? 64 + __builtin_clzl(__x) : 128; }
+static __u128 __left(__u128 __x, unsigned __n) {
+    __u64 __low = __x, __high = __x >> 64;
+    return __n >= 128 ? 0 : __n >= 64 ? __join(0, __low << (__n - 64)) : __join(__low << __n, __high << __n | __low >> 1 >> (63 - __n));
+}
+static __u128 __right(__u128 __x, unsigned __n) {
+    __u64 __low = __x, __high = __x >> 64;
+    return __n >= 128 ? 0 : __n >= 64 ? __join(__high >> (__n - 64), 0) : __join(__low >> __n | __high << 1 << (63 - __n), __high >> __n);
+}
+__OWN void __bun_cc_shift128(__u64* __out, __u64 __a, __u64 __b, unsigned __n, unsigned __op) {
+    __u128 __x = __join(__a, __b), __flip = __op == 2 && (long)__b < 0 ? ~(__u128)0 : 0;
+    __x = __op ? __right(__x ^ __flip, __n & 127) ^ __flip : __left(__x, __n & 127);
+    __out[0] = __x, __out[1] = __x >> 64;
+}
+// 0 and 1 divide, 2 and 3 give the remainder. The odd ones have no sign.
+__OWN void __bun_cc_divide128(__u64* __out, __u64 __a, __u64 __b, __u64 __c, __u64 __d, unsigned __op) {
+    __u128 __x = __join(__a, __b), __y = __join(__c, __d), __q = 0;
+    int __nx = !(__op & 1) && (long)__b < 0, __ny = !(__op & 1) && (long)__d < 0;
+    if (__nx) __x = -__x;
+    if (__ny) __y = -__y;
+    __u64 __low = __x, __high = __x >> 64, __by = __y;
+    int __n = __zeros(__y);
+    if (__n < 64) __low = __x >> 1, __high >>= 1, __by = __left(__y, __n) >> 64;
+    else if (__high >= __by) __q = __join(0, __high / __by), __high %= __by;
+#ifdef __x86_64__
+    __asm__("div %2" : "+a"(__low), "+d"(__high) : "r"(__by));
+#else
+    if (!__high) __high = __low % __by, __low /= __by;
+    else
+        for (int __i = 0; __i < 64; __i++) {
+            __u64 __top = __high >> 63;
+            __high = __high << 1 | __low >> 63, __low <<= 1;
+            if (__top || __high >= __by) __high -= __by, __low++;
+        }
+#endif
+    if (__n >= 64) __q |= __low, __x = __high;
+    else {
+        // By the upper word alone it is right, or too much by one.
+        __low >>= 63 - __n;
+        __q = __low - !!__low;
+        __x -= __q * __y;
+        if (__x >= __y) __x -= __y, __q++;
+    }
+    __q = __op < 2 ? (__nx != __ny ? -__q : __q) : __nx ? -__x : __x;
+    __out[0] = __q, __out[1] = __q >> 64;
+}
+#ifdef __x86_64__
+// 64 bits, of which the lowest also stands for those that are dropped, and the power of two to multiply them by.
+static long double __rounded(__u64 __a, __u64 __b, unsigned __is_unsigned) {
+    __u128 __x = __join(__a, __b);
+    int __is_negative = !__is_unsigned && (long)__b < 0;
+    if (__is_negative) __x = -__x;
+    int __by = __zeros(__x) < 64 ? 64 - __zeros(__x) : 0;
+    long double __v = (__u64)__right(__x, __by) | (__by && __left(__x, 128 - __by));
+    if (__by) __v *= 2.0L * (1ul << (__by - 1));
+    return __is_negative ? -__v : __v;
+}
+__OWN double __bun_cc_int128_to_double(__u64 __a, __u64 __b, unsigned __u) { return __rounded(__a, __b, __u); }
+__OWN float __bun_cc_int128_to_float(__u64 __a, __u64 __b, unsigned __u) { return __rounded(__a, __b, __u); }
+__OWN void __bun_cc_long_double_to_int128(__u64* __out, __u64 __a, __u64 __b) {
+    int __by = (__b & 0x7fff) - 16383 - 63;
+    __u128 __x = __by >= 0 ? __left(__a, __by) : __right(__a, -__by);
+    if (__b & 0x8000) __x = -__x;
+    __out[0] = __x, __out[1] = __x >> 64;
+}
+#else
+void __bun_cc_long_double_to_int128(__u64*, __u64, __u64);
+unsigned __bun_cc_half_from_long_double(const __u64*, _Bool);
+#endif
+__OWN void __bun_cc_double_to_int128(__u64* __out, double __x) {
+    union { long double __v; __u64 __w[2]; } __u = { __x };
+    __bun_cc_long_double_to_int128(__out, __u.__w[0], __u.__w[1]);
+    if (__x != __x) __out[0] = __out[1] = 0;
+    else if (__x >= 0x1p128) __out[0] = __out[1] = -1;
+    else if (__x <= -0x1p127) __out[0] = 0, __out[1] = 1ul << 63;
+}
+
+static char __locks[256];
+__OWN void __bun_cc_lock(__u64 __at) { while (__atomic_exchange_n(&__locks[__at / 16 % 256], 1, 5)) sched_yield(); }
+__OWN void __bun_cc_unlock(__u64 __at) { __atomic_store_n(&__locks[__at / 16 % 256], 0, 5); }
+
+__OWN float __bun_cc_float_from_half(unsigned short __bits) {
+    unsigned __rest = __bits & 0x7fff;
+    union { float __f; unsigned __u; } __v = { __rest * 0x1p-24f };
+    if (__rest >= 0x400) __v.__u = __rest < 0x7c00 ? (__rest << 13) + (112 << 23) : __rest == 0x7c00 ? 0x7f800000 : __rest << 13 | 0x7fc00000;
+    __v.__u |= (__bits & 0x8000u) << 16;
+    return __v.__f;
+}
+static unsigned __half(__u64 __all, unsigned __top, _Bool __is_brain) {
+    int __digits = __is_brain ? 8 : 11, __bias = __is_brain ? 127 : 15, __e = (__top & 0x7fff) - 16383 + __bias;
+    unsigned __sign = __top & 0x8000, __infinity = (2 * __bias + 1) << (__digits - 1);
+    if ((__top & 0x7fff) == 0x7fff) return __sign | __infinity | (__all << 1 ? 1 << (__digits - 2) | __all << 1 >> (65 - __digits) : 0);
+    if (!__all) return __sign;
+    if (__e > 2 * __bias) return __sign | __infinity;
+    int __dropped = 64 - __digits + (__e < 1 ? 1 - __e : 0);
+    if (__dropped > 64) return __sign;
+    __u64 __kept = __all >> 1 >> (__dropped - 1), __rest = __all << (64 - __dropped);
+    __kept += __rest > 1ul << 63 || (__rest == 1ul << 63 && __kept & 1);
+    return __sign | (__kept + (__e < 1 ? 0 : (__e - 1) << (__digits - 1)));
+}
+#ifdef __x86_64__
+__OWN unsigned __bun_cc_half_from_long_double(const __u64* __w, _Bool __is_brain) { return __half(__w[0], __w[1], __is_brain); }
+#endif
+__OWN unsigned __bun_cc_half_from_double(double __x, _Bool __is_brain) {
+    union { double __v; __u64 __w; } __u = { __x };
+    unsigned __e = __u.__w >> 52 & 0x7ff;
+    return __half(1ul << 63 | __u.__w << 11, __u.__w >> 48 & 0x8000 | (__e == 0x7ff ? 0x7fff : __e + 15360), __is_brain);
+}
+
+#ifdef __x86_64__
+// For each feature: the leaf of cpuid, the subleaf, the register, the bit, and what the system has to save.
+static const unsigned __features[][5] = { __FEATURES };
+// In a virtual machine the instruction takes microseconds.
+static unsigned __leaf(unsigned __leaf, unsigned __sub, unsigned __register) {
+    static unsigned __known[128][5];
+    unsigned __once[5] = { 0 }, *__r = __leaf & 0x7fffffe0 || __sub > 1 ? __once : __known[__leaf & 31 | __leaf >> 31 << 5 | __sub << 6];
+    if (__r[4]) return __r[__register];
+    __asm__ volatile("cpuid" : "=a"(__r[0]), "=b"(__r[1]), "=c"(__r[2]), "=d"(__r[3]) : "a"(__leaf), "c"(__sub));
+    __asm__ volatile("" ::: "memory");
+    __r[4] = 1;
+    return __r[__register];
+}
+__OWN _Bool __bun_cc_machine_has(__u64 __wanted, __u64 __more) {
+    unsigned __saved = 0, __high;
+    if (__leaf(1, 0, 2) >> 27 & 1) __asm__("xgetbv" : "=a"(__saved), "=d"(__high) : "c"(0));
+    for (; __wanted; __wanted &= __wanted - 1) {
+        const unsigned* __f = __features[__builtin_ctzl(__wanted)];
+        if (__leaf(__f[0] & 0x80000000, 0, 0) < __f[0] || __f[4] & ~__saved || !(__leaf(__f[0], __f[1], __f[2]) >> __f[3] & 1)) return 0;
+    }
+    return !__more;
+}
+#endif
+
+#ifdef __COUNTERS
+int open(const char*, int, ...), ftruncate(int, long), close(int);
+void* mmap(void*, unsigned long, int, int, int, long);
+__attribute__((constructor(101))) static void __map_counters(void) {
+    int __file = open(__FILE_OF_COUNTERS, 0102, 0644);
+    if (ftruncate(__file, 1 << 30) || mmap((void*)__COUNTERS, 1 << 30, 3, 0x100001, __file, 0) != (void*)__COUNTERS) __builtin_trap();
+    close(__file);
+}
+#endif
+
+#ifdef __TAKES_NAMES
+// See names.ts. The loader calls it behind all other relocations. If a name is missing, nothing can be found in this library any more.
+extern const unsigned __private_names[] __attribute__((weak));
+__OWN long __places_of_names[6] = { 1 }; // how far it is to the relocations, that of the first word here, symbols, names, the hash table
+__attribute__((visibility("hidden"))) long __take_names(void) {
+    char* __here = (char*)__places_of_names;
+    const __u64 *__r = (void*)(__here + __places_of_names[1]), *__last = (void*)(__here + __places_of_names[2]);
+    const unsigned* __table = __private_names;
+    unsigned* __own = (void*)(__here + __places_of_names[5]);
+    for (; __r < __last; __r += 3) {
+        if ((unsigned)__r[1] != __ADDRESS) continue;
+        const __u64* __symbol = (__u64*)(__here + __places_of_names[3]) + (__r[1] >> 32) * 3;
+        __u64 *__to = (void*)(__here + (__r[0] - __last[0])), __h = 0xcbf29ce484222325;
+        for (const unsigned char* __c = (void*)(__here + __places_of_names[4] + (unsigned)*__symbol); *__c; __c++)
+            __h = (__h ^ *__c) * 0x100000001b3;
+        __h = (__h ^ __h >> 32) * 0x9e3779b97f4a7c15 | 1;
+        const unsigned* __row = __table ? __table + 1 + ((__h >> 32) * *__table >> 32) * 3 : (unsigned[]){ 0 };
+        while (*__row && (*__row != (unsigned)__h || __row[1] != __h >> 32)) __row += 3;
+        if (*__row) *__to = (__u64)__table + (int)__row[2] + __r[2];
+        else if (__symbol[2] && *__to == __r[2]) for (unsigned __i = 0; __i < 2 * __own[2]; __i++) __own[4 + __i] = 0;
+    }
+    return 0;
+}
+#endif
+
+#ifdef __FOR_BUN
+// See module.ts. None of the names is free for a program to define.
+#define __ONCE __attribute__((optnone, visibility("hidden")))
+typedef int __Entry(int, char**, char**, char**);
+extern char** __environ;
+void __cxa_finalize(void*);
+// How far it is to the constructors, how many, the same for the destructors, whether main is void, how far to the `__dso_handle` of objects
+__OWN long __places_of_lists[6] = { 1 };
+static int __state;
+static char* __no_strings;
+#ifdef __x86_64__
+enum { __WHERE = 21, __HELD = 37 }; // in the context of a signal
+__ONCE static long __system4(long __n, long __a, const void* __b, const void* __c, long __last) {
+    register long __d __asm__("r10") = __last;
+    __asm__ volatile("xor %%r8d,%%r8d; syscall" : "+a"(__n) : "D"(__a), "S"(__b), "d"(__c), "r"(__d) : "rcx", "r8", "r11", "memory");
+    return __n;
+}
+#else
+enum { __WHERE = 55, __HELD = 5 };
+static long __system4(long, long, const void*, const void*, long);
+#endif
+#define __system(n, a, b, c) __system4(n, a, b, c, 8)
+#define __wait(at, value) __system4(202, (long)(at), (void*)128, (void*)(long)(value), 0)
+__ONCE static void __start(int __n, char** __v, char** __e) {
+    int __was = 0;
+    if (!__atomic_compare_exchange_n(&__state, &__was, 1, 0, 5, 5)) {
+        while (__atomic_load_n(&__state, 5) != 2) __system(24, 0, 0, 0);
+        return;
+    }
+    char* __here = (char*)__places_of_lists;
+    __Entry **__first = (void*)(__here + __places_of_lists[0]), **__last = (void*)(__here + __places_of_lists[2]);
+    __cxa_atexit(__cxa_finalize, __dso_handle, __OF_ALL);
+    __cxa_atexit(__cxa_finalize, __here + __places_of_lists[5], __dso_handle);
+    for (long __i = 0; __i < __places_of_lists[3]; __i++) __cxa_atexit((void (*)(void*))__last[__i], 0, __OF_EXIT);
+    for (long __i = 0; __i < __places_of_lists[1]; __i++) __first[__i](__n, __v, __e, __v + __n);
+    __atomic_store_n(&__state, 2, 5);
+}
+// The engine has a use for faults of its own code. The handlers of the program get the others.
+struct __Action { void (*__handler)(int, int*, __u64*); __u64 __mask[16]; int __flags; void* __restorer; };
+int __sigaction(int, const struct __Action*, struct __Action*), _dl_find_object(__u64, __u64*) __attribute__((weak));
+__u64 getauxval(__u64);
+__OWN char* __bun_c_engine;
+static struct __Action __of_engine[12], __of_program[12];
+__ONCE static void __in_front(int __signal, int* __info, __u64* __context) {
+    struct __Action __it = __of_program[__signal];
+    __u64 __at = __context[__WHERE], __found[16], __of_bun[16], __held = __context[__HELD] | *__it.__mask | (__u64)!(__it.__flags & 1 << 30) << __signal - 1;
+    int __is_foreign = __info[2] <= 0 || __at - (1ul << 44) < 1ul << 44 || (!_dl_find_object(__at, __found) && !_dl_find_object(getauxval(9), __of_bun) && __found[1] != __of_bun[1]);
+    if (!__is_foreign || (__u64)__it.__handler < 2) return __of_engine[__signal].__handler(__signal, __info, __context);
+    if (__it.__flags < 0) __of_program[__signal].__handler = 0;
+    __system(14, 2, &__held, 0);
+#ifdef __x86_64__
+    // Who jumps out of the handler keeps its rights to pages, and the engine could not read its code.
+    if (__leaf(7, 0, 2) & 16) __asm__ volatile(".byte 15,1,0xef" ::"a"(*(int*)(__context[28] + __leaf(13, 9, 1))), "c"(0), "d"(0));
+#endif
+    __it.__handler(__signal, __info, __context);
+}
+#define __is_free(signal) (!__bun_c_engine || !_dl_find_object || signal > 11u || !(0x990 >> signal & 1))
+__OWN __ONCE int sigaction(int __signal, const struct __Action* __new, struct __Action* __old) {
+    if (__is_free(__signal)) return __sigaction(__signal, __new, __old);
+    struct __Action __was = __of_program[__signal];
+    if (__new) __of_program[__signal] = *__new;
+    if (__new && !__of_engine[__signal].__handler)
+        __sigaction(__signal, &(struct __Action){ __in_front, { -1 }, 0x08000004 }, &__of_engine[__signal]);
+    if (__old) *__old = __was;
+    return 0;
+}
+__ONCE static void* __handle(int __signal, void* __handler, int __flags) {
+    struct __Action __old;
+    return sigaction(__signal, &(struct __Action){ __handler, { 0 }, __flags }, &__old), __old.__handler;
+}
+void *ssignal(int, void*), *sysv_signal(int, void*);
+__OWN __ONCE void* signal(int __n, void* __handler) { return __is_free(__n) ? ssignal(__n, __handler) : __handle(__n, __handler, 0); }
+__OWN __ONCE void* __sysv_signal(int __n, void* __handler) { return __is_free(__n) ? sysv_signal(__n, __handler) : __handle(__n, __handler, 3u << 30); }
+// Who wants it for himself gets what ends it, or 0 if another has been first.
+__ONCE void* __bun_c_import(int __is_own) {
+    if (__is_own && __atomic_exchange_n(&__OF_EXIT, __dso_handle, 5) != __OF_ALL) return 0;
+    __bun_c_engine = "", __start(0, &__no_strings, __environ);
+    return __dso_handle;
+}
+#ifndef __IN_LIBRARY
+extern __Entry main __attribute__((weak));
+extern char _IO_2_1_stdout_, *__progname, *__progname_full;
+int _IO_setvbuf(void*, char*, int, __u64), _IO_fflush(void*);
+// The variable is from `stdbuf`.
+__ONCE static void __buffer(int __is_as_at_first) {
+    static char __room[8192];
+    const char* __how = 0;
+    for (char** __e = __environ; __e && *__e && !__how; __e++)
+        for (int __i = 0; (*__e)[__i] == "_STDBUF_O="[__i] && !__how;)
+            if (++__i == 10) __how = *__e + 10;
+    if (!__how && __is_as_at_first) return;
+    int __mode = !__how ? !__system(16, 1, (void*)0x5401, __room) : __how[0] && __how[1] ? 0 : *__how == '0' ? 2 : *__how == 'L';
+    _IO_setvbuf(&_IO_2_1_stdout_, __mode == 2 ? 0 : __room, __mode, __mode == 2 ? 0 : sizeof __room);
+}
+// A process ends with its last thread, and Bun has some that never end.
+void *dlsym(void*, const char*), *malloc(__u64), free(void*), exit(int) __attribute__((noreturn));
+int __pthread_key_create(unsigned*, void (*)(void*)), pthread_setspecific(unsigned, const void*);
+typedef void* __Start(void*);
+static unsigned __running, __has_no_main_thread, __key = -1;
+static __thread char __is_counted;
+__ONCE static void __in_child(void) { __running = __has_no_main_thread = __is_counted; }
+// It waits for the last round of destructors.
+__ONCE static void __at_end(void* __round) {
+    if ((long)__round < 4) return (void)pthread_setspecific(__key, (char*)__round + 1);
+    if (__atomic_sub_fetch(&__running, 1, 5)) return;
+    if (__has_no_main_thread) exit(0);
+    __system(202, (long)&__running, (void*)129, (void*)1);
+}
+__ONCE static void* __counted(void** __note) {
+    __Start* __f = __note[0];
+    void* __argument = __note[1];
+    free(__note);
+    __is_counted = 1;
+    pthread_setspecific(__key, (void*)1);
+    return __f(__argument);
+}
+__ONCE static void** __count(__Start* __f, void* __argument) {
+    void** __note = malloc(16);
+    __bun_cc_lock(0);
+    if (__key == -1) __pthread_key_create(&__key, __at_end), __register_atfork(0, 0, __in_child, __dso_handle);
+    __bun_cc_unlock(0);
+    __note[0] = __f, __note[1] = __argument;
+    __atomic_add_fetch(&__running, 1, 5);
+    return __note;
+}
+__ONCE static int __unless(int __error, void** __note) {
+    if (__error) free(__note), __atomic_sub_fetch(&__running, 1, 5);
+    return __error;
+}
+__OWN __ONCE int pthread_create(void* __to, const void* __how, __Start* __f, void* __argument) {
+    void** __note = __count(__f, __argument);
+    return __unless(((int (*)(void*, const void*, void*, void*))dlsym(0, "pthread_create"))(__to, __how, __counted, __note), __note);
+}
+__OWN __ONCE int thrd_create(void* __to, __Start* __f, void* __argument) {
+    void** __note = __count(__f, __argument);
+    return __unless(((int (*)(void*, void*, void*))dlsym(0, "thrd_create"))(__to, __counted, __note), __note);
+}
+__OWN __ONCE void pthread_exit(void* __result) {
+    __u64 __all = -1;
+    if (__is_counted || __system(186, 0, 0, 0) != __system(39, 0, 0, 0)) ((__Start*)dlsym(0, "pthread_exit"))(__result);
+    __system(14, 0, &__all, 0);
+    for (unsigned __left; (__left = __atomic_load_n(&__running, 5));) __wait(&__running, __left);
+    exit(0);
+}
+__OWN __ONCE void thrd_exit(int __result) { pthread_exit((void*)(long)__result); }
+__ONCE static int __status(int __n, char** __v, char** __e) {
+    __start(__n, __v, __e);
+    int __r = main(__n, __v, __e, __v + __n);
+    return __places_of_lists[4] ? 0 : __r;
+}
+// What `bun build --compile` has made ends with Bun, where that begins, and a mark.
+__ONCE static void __be_bun(char** __v, char** __e) {
+    long __end[2], __file = __system(2, (long)"/proc/self/exe", (void*)02000000, 0), __size = __system(8, __file, 0, (void*)2) - 16;
+    if (__system4(17, __file, __end, (void*)16, __size) == 16 && __end[1] == 0x65726568206e7562) {
+        long __copy = __system(319, (long)"bun", (void*)1, 0);
+        while (__end[0] < __size && __system4(40, __copy, (void*)__file, __end, __size - __end[0]) > 0) {}
+#ifdef __x86_64__
+        register long __flags __asm__("r8") = 0x1000, __variables __asm__("r10") = (long)__e, __n = 322;
+        __asm__ volatile("syscall" : "+a"(__n) : "D"(__copy), "S"(""), "d"(__v), "r"(__variables), "r"(__flags) : "rcx", "r11", "memory");
+#else
+        __system4(322, __copy, "", __v, (long)__e);
+#endif
+        __system(3, __copy, 0, 0);
+    }
+    __system(3, __file, 0, 0);
+}
+__ONCE int __bun_c_main(int __n, char** __v, char** __e) {
+    for (char** __it = __e; *__it; __it++)
+        for (int __i = 0; (*__it)[__i] == "BUN_BE_BUN=1"[__i];)
+            if (!(*__it)[__i++]) { __be_bun(__v, __e); break; }
+    // `bun compile` has set the flags of the file: no code is made from here on.
+    if (*(int*)(getauxval(3) - 16)) __system4(157, 65, (void*)3, 0, 0);
+    return __buffer(1), __status(__n, __v, __e);
+}
+// 0: whether main has not run since so many reloads. 1: Bun is about to call it. 2: it is called, in the state that it expects.
+__ONCE long __bun_c_run(int __what, int __n, char** __v) {
+    static const char __signals[] = { 11, 4, 7, 8, 6, 5, 13, 25 };
+    static unsigned __ran_after = -1;
+    if (__what == 0) return __atomic_exchange_n(&__ran_after, __n, 5) != __n;
+    __progname = __progname_full = *__v;
+    for (char* __c = *__v; *__c; __c++) if (*__c == '/') __progname = __c + 1;
+    if (__what == 1) return __bun_c_engine = "", __start(__n, __v, __environ), (long)__environ;
+    __u64 __before[8][4], __usual[4] = { 0 }, __held, __free = 1 << 12 | 1 << 24;
+    __buffer(0);
+    for (int __i = 0; __i < 8; __i++) __system(13, __signals[__i], __usual, __before[__i]);
+    __system(14, 1, &__free, &__held);
+    long __process = __system(39, 0, 0, 0);
+    int __r = __status(__n, __v, __environ);
+    if (__system(39, 0, 0, 0) != __process) exit(__r);
+    __cxa_finalize(__OF_EXIT);
+    _IO_fflush(0);
+    __system(14, 2, &__held, 0);
+    for (int __i = 0; __i < 8; __i++) __system(13, __signals[__i], __before[__i], 0);
+    return __r;
+}
+#endif
+#endif
+
+#ifdef __x86_64__
+// See opt/wide.ts. A program that defines it can say no.
+__OWN char __has_wide_vectors;
+__OWN __attribute__((naked)) void __ask_for_wide_vectors(void) {
+    __asm__("push %rbx; cmpb $0,__has_wide_vectors(%rip); jne 1f; xor %eax,%eax; cpuid; cmp $7,%eax; jb 1f; mov $1,%eax; cpuid; bt $27,%ecx; jnc 1f;"
+            "xor %ecx,%ecx; xgetbv; not %eax; test $6,%al; jnz 1f; mov $7,%eax; xor %ecx,%ecx; cpuid; shr $5,%ebx; and $1,%ebx;"
+            "mov %bl,__has_wide_vectors(%rip); 1: pop %rbx; ret");
+}
+#endif

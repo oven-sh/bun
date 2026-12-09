@@ -1,0 +1,456 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+catalogs:
+  default:
+    '@example/datum':
+      specifier: ^2.4.1
+      version: 2.4.1
+
+overrides:
+  left-fill@<1.3.0: '>=1.3.0'
+  knot-tie>rope-utils: ~0.8.2
+  '@example/harmonics@1': npm:@example/harmonics@1.9.2
+
+packageExtensionsChecksum: sha256-jLFku+JF2TDeAewSSf+jmKg31uEw90xAfa/gH/558gw=
+
+patchedDependencies:
+  buoy-log@3.0.1:
+    hash: aafa1ff97a08e2fe0b3fd91dce5ac799303644fbc89b04712c9f9b8ca78af5a3
+    path: patches/buoy-log@3.0.1.patch
+
+importers:
+
+  .:
+    devDependencies:
+      '@example/lint-config':
+        specifier: workspace:*
+        version: link:packages/lint-config
+      anchor-test:
+        specifier: ^5.2.0
+        version: 5.2.4(@example/types@20.11.5)(sea-dom@24.0.0)
+      hull-build:
+        specifier: 0.21.5
+        version: 0.21.5
+
+  apps/web:
+    dependencies:
+      '@example/datum':
+        specifier: 'catalog:'
+        version: 2.4.1
+      buoy-log:
+        specifier: ^3.0.0
+        version: 3.0.1(patch_hash=aafa1ff97a08e2fe0b3fd91dce5ac799303644fbc89b04712c9f9b8ca78af5a3)
+      knot-tie:
+        specifier: github:example/knot-tie#semver:^1.0.0
+        version: https://codeload.example.com/example/knot-tie/tar.gz/d1a2ef0da862ce04b47071cb5d0badcfcc45a913
+      old-fill:
+        specifier: npm:left-fill@^1.3.0
+        version: left-fill@1.3.0
+      tidemark:
+        specifier: workspace:^
+        version: link:../../packages/tidemark
+      view-core:
+        specifier: ^18.2.0 || ^19.0.0
+        version: 18.3.1
+      view-dom:
+        specifier: '*'
+        version: 18.3.1(view-core@18.3.1)
+    optionalDependencies:
+      fs-ripple:
+        specifier: ~2.3.2
+        version: 2.3.3
+    dependenciesMeta:
+      tidemark:
+        injected: true
+
+  packages/lint-config: {}
+
+  packages/tidemark:
+    dependencies:
+      '@example/harmonics':
+        specifier: npm:@example/harmonics@1.9.2
+        version: 1.9.2
+      chart-table:
+        specifier: file:../../vendor/chart-table-0.4.0.tgz
+        version: file:vendor/chart-table-0.4.0.tgz
+    publishDirectory: dist
+
+packages:
+
+  '@example/datum@2.4.1':
+    resolution: {integrity: sha512-g4FyIofVt8Dn0f98qS45V2PasUUmlGD/GhjI0WjzX8l8R6cGtR+zIdwPkatDg9WDPPkZ3h5wio3X168NfTBm/Q==}
+    engines: {node: '>=14.18'}
+
+  '@example/harmonics@1.9.2':
+    resolution: {integrity: sha512-DLI8RHituMtKBeTrViIs1gdeUiLmfJyQnzido1GTChmq4++bRuk/qaxMrgmQPijQ8I1wLV079N7KewthNfzXNw==}
+    engines: {node: ^14.17.0 || ^16.13.0 || >=18.0.0}
+
+  '@example/types@20.11.5':
+    resolution: {integrity: sha512-k1gia2mA0wjZJuQQB9+EgTtbIPSXPFFz5w9vByq0ddoHQAdWj5RNn4ywOPfhuFEcCQ473v4NTvx6gp1vyBn1aQ==}
+
+  '@hull-build/darwin-arm64@0.21.5':
+    resolution: {integrity: sha512-cqBSEW/E8AyjEjwSZCMXiyDtuAp7kidnVPyG+zia7LPO/MWDWZDVAHAHcsxU+edok0DKHxfTkIB/5ob96VqlKQ==}
+    engines: {node: '>=12'}
+    cpu: [arm64]
+    os: [darwin]
+
+  '@hull-build/linux-x64@0.21.5':
+    resolution: {integrity: sha512-+Jgy8JemfeSMATk8coWVgOxO+VyBn+qrsb1iLkjEVbmsvnyD6aI5HXfBnjBriRee6my3luu/QOPOhicsOLl/dg==}
+    engines: {node: '>=12'}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+
+  '@hull-build/win32-ia32@0.21.5':
+    resolution: {integrity: sha512-ayAjE4q1BoLUK3KXEVrSqSA0cyj8KxivzhyzcvicFZUdJjqIlnPNjo2a1IIhKP20RzyLhwxQOvMwnIp2gNv6Ig==}
+    engines: {node: '>=12'}
+    cpu: [ia32]
+    os: [win32]
+
+  anchor-test@5.2.4:
+    resolution: {integrity: sha512-ESVZVDnFnvr9Nvml+2iD3WVByNy/dxbnLV8AMUy8pmr99ysc8/0Wz8utbtFhCv5+17VvGK/IvC5CYOeF6jQFCA==}
+    engines: {node: ^18.0.0 || >=20.0.0}
+    hasBin: true
+    peerDependencies:
+      '@example/types': ^18.0.0 || >=20.0.0
+      fake-dom: '*'
+      sea-dom: '*'
+    peerDependenciesMeta:
+      '@example/types':
+        optional: true
+      fake-dom:
+        optional: true
+      sea-dom:
+        optional: true
+
+  ansi-tint@4.3.0:
+    resolution: {integrity: sha512-+0dPBH2G0ootl/QUUc8deD0uU1Cx/YI6dbIWbbR61qljKoG4DtlBXjg/FoZdMgK4WA3Bb+X57Idzf8Eq7/L5hQ==}
+    engines: {node: '>=8'}
+
+  ansi-tint@6.2.1:
+    resolution: {integrity: sha512-09H80VXU7t4zS4s+pUx9vvtSsWaj1NwRUHKYCW5Nwk2qiKvcJB5+44ZdKZVcwgvQIagAZqPkAdN5Sx983V1frw==}
+    engines: {node: '>=12'}
+
+  buoy-log@3.0.1:
+    resolution: {integrity: sha512-0LtbG3Ma8QiYqSGB34yySymvyjzJxHqQVbfUqTXfAH8Rf5bUJJkoB3o9elGilUTh2aOhIiMVp2Ju47yN/h980g==}
+    peerDependencies:
+      tint-support: '*'
+    peerDependenciesMeta:
+      tint-support:
+        optional: true
+
+  chart-table@file:vendor/chart-table-0.4.0.tgz:
+    resolution: {integrity: sha512-KVskiYkxDbKZvek/p5mcN4Ym7V4574DW5wM9yWJck5GiAQNYOj7EFikknvr8EsLe7H6wwJKIy70lX8jRxqMlng==, tarball: file:vendor/chart-table-0.4.0.tgz}
+    version: 0.4.0
+
+  entity-map@4.5.0:
+    resolution: {integrity: sha512-ZRuYtRgM3TCusbSWo4dEuezUnz1zUiy09ZssAPnfIbHF3zW7z9W7k+K4S87HQkiBZPYre4+YHjJ+hh4IhAU/BQ==}
+    engines: {node: '>=0.12'}
+
+  env-loosen@1.4.0:
+    resolution: {integrity: sha512-7LgBPascq9CGAeIZX+zowItAjwX5jHZDpYGRQzCXicyEbN/F8161xCNMjvF/SpGsCca5Ohg4BzZwWFE29arfhQ==}
+    hasBin: true
+
+  fastmath@0.4.1:
+    resolution: {integrity: sha1-xC5p6YR8PFr0l9Khld/e2Coh+jw=}
+    engines: {'0': node >=0.6.0}
+
+  fs-ripple@2.3.3:
+    resolution: {integrity: sha512-JnZoy+n4YVqzCdPIpZMlJWBr4uIkxKzn7wadouFbOOrnBXD1qum4sUr1Y01xvXYtmBGv4LAKPNUpFiplMGBy+w==}
+    engines: {node: ^8.16.0 || ^10.6.0 || >=11.0.0}
+    os: [darwin]
+
+  glob-net@7.2.3:
+    resolution: {integrity: sha512-Nat9iB41S6OAbbHdm1MX5wIKZ+pIzC3DZ13TaEJPAGkszvZYvVrRRlS38pif/hILf3l+StwpLILsZHnpiTlGIA==}
+    deprecated: Versions prior to v9 are no longer supported
+
+  hull-build@0.21.5:
+    resolution: {integrity: sha512-A1D62o21FQjqGWqLIpoYAEaRnfZh9Kz2xHs+f1iAVbCuwShRzB2YW9XF3waR6rWzXNPLrjhAMn4z6bTOmNvYRA==}
+    engines: {node: '>=12'}
+    hasBin: true
+
+  knot-tie@https://codeload.example.com/example/knot-tie/tar.gz/d1a2ef0da862ce04b47071cb5d0badcfcc45a913:
+    resolution: {tarball: https://codeload.example.com/example/knot-tie/tar.gz/d1a2ef0da862ce04b47071cb5d0badcfcc45a913}
+    version: 1.0.7
+    bundledDependencies:
+      - bowline
+      - '@example/hitch'
+
+  left-fill@1.3.0:
+    resolution: {integrity: sha512-XHSzTvec+HR421WPTeH1KxLHQ9jAysUMldm7flBa5oB20NzSv3vxHqmxo5LkmI/eNUBOPBbahJbk3wvhGKawNA==}
+    deprecated: use String.prototype.padStart()
+
+  lru-shelf@10.2.0:
+    resolution: {integrity: sha512-/WeXhoIaiON4x1bgDDH2ZCGSlR1UAZM4vWW3UlLeAAtK68SMyNBYBGzJHyxKB2fxq9W3H2H5q0tJxUPDL5+4Zw==}
+    engines: {node: 14 || >=16.14}
+
+  millis@2.1.3:
+    resolution: {integrity: sha512-dPz+Vh5WgCGU+bXgG17GwBNrk6i2Xwa9BbZ47H1HUpnM0f7lfuZLeuYuKC2PduyxCa1Vt8Lp5mbT3yiUDJhxgQ==}
+
+  once-only@1.4.0:
+    resolution: {integrity: sha512-xvSxNDED4F0zMVaMhkdAKG21O3TalWLiGb+sdPHBJ9WD2DmzBXa+ZzyZE1yKWsz4USQlzCcYXPbOiIQIe3XrWg==}
+
+  queue-tick@0.23.2:
+    resolution: {integrity: sha512-X0euh4cDr+qw8rsRJlUu91wTN8ohavqbB0Tc3cK2eTtHuzsHjdRQNRejEHXWPWP7X24J/xDaEbzJNkhG0sI1YA==}
+
+  rope-utils@0.8.2:
+    resolution: {integrity: sha512-6o8jMdEZMlpHRNN66010mf6Y1+dlPmj1YdHt3r6mZ/JgFTnsKPX+C5no9tmbuLa3UojcZti+Fs14ffSldARV0A==}
+    engines: {iojs: '>=1.0.0', node: '>= 0.10', npm: 1.2.8000 || >= 1.4.16}
+    deprecated: |-
+      This package is no longer maintained.
+
+      (For details see https://example.com/rope-utils#notice)
+
+  sea-dom@24.0.0:
+    resolution: {integrity: sha512-kDZdlPpNvNzmSF4zZ5Bp8uu77KtjYWl8kxV4SojVlHlfmZ30WduHwsccEMGcaRwQvyhmoY7BxUhkpUN5UFTrJA==}
+    engines: {node: '>=18'}
+    peerDependencies:
+      paint-canvas: ^2.11.2
+    peerDependenciesMeta:
+      paint-canvas:
+        optional: true
+
+  token-scan@4.0.0:
+    resolution: {integrity: sha512-ZWMGicERvX0vYvH5NZGUQ3CE3/QTXWBZ9dgEXt/gkm3KsekItAqsrVwdj4j1FHi7kqn1Kr786QbTx+mZgKCogA==}
+
+  view-core@18.3.1:
+    resolution: {integrity: sha512-BKK+PY3m8SaihPIiCoF8K4inxQwct+giXk6MB3khkROhuP7PE726Bf7we9lxGDS1aLoZuKx7ILj+9xhq2M5kSg==}
+    engines: {node: '>=0.10.0'}
+
+  view-dom@18.3.1:
+    resolution: {integrity: sha512-N3++h0ZQCwz7n3KM7ppPMS0GgdwPq34oOwaRIubwBiX3pIcAYLHDHjKpG1KRGRzhcu7EUiWWTD1AGN0UYxCqyQ==}
+    peerDependencies:
+      view-core: ^18.3.1
+
+  wire-types@5.26.5:
+    resolution: {integrity: sha512-HJwgqSt1lykkmf6jbrRsDR76KXOZ00mpV/FnkVqr1hDvI+gnes3u9WEG67UYkLJ3r4UhY27+k1d4BQLEP+6V+A==}
+
+  wrap-up@1.0.2:
+    resolution: {integrity: sha512-YZ82tdAP8gzgKOCm/O+UDKZhVx1/MM6ookzENFL+K8oZyhWdYLmyJ2VVmZLoQriE/BRdg/iTSqY+Yv+meQzLNw==}
+
+  ws-lite@8.16.0:
+    resolution: {integrity: sha512-duL8mpdUZzDlYwl/fQXuDFtndeLVfPZ54lNCRINiEWwYaz8zBhuYRN+EyOqHydHIEmIcFDHwwgxqUgojLJ5suQ==}
+    engines: {node: '>=10.0.0'}
+    peerDependencies:
+      buffer-boost: ^4.0.1
+      utf8-check: '>=5.0.2'
+    peerDependenciesMeta:
+      buffer-boost:
+        optional: true
+      utf8-check:
+        optional: true
+
+snapshots:
+
+  '@example/datum@2.4.1': {}
+
+  '@example/harmonics@1.9.2':
+    dependencies:
+      fastmath: 0.4.1
+      lru-shelf: 10.2.0
+
+  '@example/types@20.11.5':
+    dependencies:
+      wire-types: 5.26.5
+
+  '@hull-build/darwin-arm64@0.21.5':
+    optional: true
+
+  '@hull-build/linux-x64@0.21.5':
+    optional: true
+
+  '@hull-build/win32-ia32@0.21.5':
+    optional: true
+
+  anchor-test@5.2.4(@example/types@20.11.5)(sea-dom@24.0.0):
+    dependencies:
+      ansi-tint: 6.2.1
+      buoy-log: 3.0.1(patch_hash=aafa1ff97a08e2fe0b3fd91dce5ac799303644fbc89b04712c9f9b8ca78af5a3)
+      glob-net: 7.2.3
+      hull-build: 0.21.5
+    optionalDependencies:
+      '@example/types': 20.11.5
+      sea-dom: 24.0.0
+    transitivePeerDependencies:
+      - buffer-boost
+      - paint-canvas
+      - tint-support
+      - utf8-check
+
+  ansi-tint@4.3.0: {}
+
+  ansi-tint@6.2.1: {}
+
+  buoy-log@3.0.1(patch_hash=aafa1ff97a08e2fe0b3fd91dce5ac799303644fbc89b04712c9f9b8ca78af5a3):
+    dependencies:
+      millis: 2.1.3
+
+  chart-table@file:vendor/chart-table-0.4.0.tgz:
+    dependencies:
+      ansi-tint: 4.3.0
+
+  entity-map@4.5.0: {}
+
+  env-loosen@1.4.0:
+    dependencies:
+      token-scan: 4.0.0
+
+  fastmath@0.4.1: {}
+
+  fs-ripple@2.3.3:
+    optional: true
+
+  glob-net@7.2.3:
+    dependencies:
+      once-only: 1.4.0
+
+  hull-build@0.21.5:
+    optionalDependencies:
+      '@hull-build/darwin-arm64': 0.21.5
+      '@hull-build/linux-x64': 0.21.5
+      '@hull-build/win32-ia32': 0.21.5
+
+  knot-tie@https://codeload.example.com/example/knot-tie/tar.gz/d1a2ef0da862ce04b47071cb5d0badcfcc45a913:
+    dependencies:
+      rope-utils: 0.8.2
+
+  left-fill@1.3.0: {}
+
+  lru-shelf@10.2.0: {}
+
+  millis@2.1.3: {}
+
+  once-only@1.4.0:
+    dependencies:
+      wrap-up: 1.0.2
+
+  queue-tick@0.23.2:
+    dependencies:
+      env-loosen: 1.4.0
+
+  rope-utils@0.8.2: {}
+
+  sea-dom@24.0.0:
+    dependencies:
+      entity-map: 4.5.0
+      ws-lite: 8.16.0
+    transitivePeerDependencies:
+      - buffer-boost
+      - utf8-check
+
+  token-scan@4.0.0: {}
+
+  view-core@18.3.1:
+    dependencies:
+      env-loosen: 1.4.0
+
+  view-dom@18.3.1(view-core@18.3.1):
+    dependencies:
+      env-loosen: 1.4.0
+      queue-tick: 0.23.2
+      view-core: 18.3.1
+
+  wire-types@5.26.5: {}
+
+  wrap-up@1.0.2: {}
+
+  ws-lite@8.16.0: {}
+
+time:
+  /@example/datum/2.4.1: '2025-02-17T09:12:44.031Z'
+  /view-core/18.3.1: '2024-04-26T16:42:26.496Z'
+
+# Entries that an older tool left behind, in its own style.
+__metadata:
+  version: 8
+  cacheKey: 10c0
+
+"@example/hitch@npm:^1.0.0, @example/hitch@npm:~1.2.0":
+  version: 1.2.6
+  resolution: "@example/hitch@npm:1.2.6"
+  dependencies:
+    bowline: "npm:^2.0.0"
+  bin:
+    hitch: ./bin/hitch.js
+  checksum: 10c0/1723bd6261f32f6780703be829e79fce55a867f5658582e16da9e7b7879c6970f540a8135d96b35a7b726c2bb31d09abff50af7f001f0b39d74fdcf3012ee8ad
+  conditions: os=linux & (cpu=x64 | cpu=arm64)
+  languageName: node
+  linkType: hard
+
+? "bowline@patch:bowline@npm%3A^2.0.0#optional!builtin<compat/bowline>, bowline@patch:bowline@npm%3A~2.1.0#optional!builtin<compat/bowline>"
+:
+  version: 2.1.0
+  resolution: "bowline@patch:bowline@npm%3A2.1.0#optional!builtin<compat/bowline>::version=2.1.0&hash=df0bf1"
+  languageName: node
+  linkType: hard
+
+"root@workspace:.":
+  version: 0.0.0-use.local
+  resolution: "root@workspace:."
+  languageName: unknown
+  linkType: soft
+
+legacyPackages:
+  /@example/loader/8.2.5_x3k4q2mzv7tn5bd6yhw:
+    resolution:
+      integrity: >-
+        sha512-q+NzKIZLg5Kst0sALWkg17RrCi+cgfEiwkR40br3XGgl+HQ6u7Hh4ck++6RdAezotqxuqMgdpoOcdTDoRh5Yeg==
+    engines:
+      node: '>= 8.9'
+    requiresBuild: true
+    dev: true
+  git.example.com/example/cleat/2e58750:
+    resolution: {commit: 2e587504d156d1b31c23f8e700cf580a9a732f41, repo: git+ssh://git@git.example.com/example/cleat.git, type: git}
+    name: cleat
+    version: 0.0.0
+    prepare: true
+    dev: false
+
+PODS:
+  - ExampleKit (5.9.1)
+  - ExampleMaps/Core (2.4.0):
+    - ExampleKit (~> 5.0)
+    - "ExampleUtils/NSData+zlib (< 9.0, >= 7.8)"
+  - Tickets (from `../modules/tickets`)
+
+EXTERNAL SOURCES:
+  Tickets:
+    :path: "../modules/tickets"
+  Charts:
+    :branch: main
+    :git: https://git.example.com/charts.git
+
+SPEC CHECKSUMS:
+  ExampleKit: a84290e78e868879044272a596d6b5ed5b5150f1
+  Tickets: 5bf40d57a6a274df5f70f872fd757f29543fafa9
+
+pub:
+  async_queue:
+    dependency: transitive
+    description:
+      name: async_queue
+      sha256: "785206ff119b45df8b191e7c4831f550a72758dcf4a1a64c7bafeab335294883"
+      url: "https://pub.example.com"
+    source: hosted
+    version: "2.11.0"
+  ui:
+    dependency: "direct main"
+    description: ui
+    source: sdk
+    version: "0.0.0"
+sdks:
+  lang: ">=3.3.0 <4.0.0"
+
+dependencies:
+- name: postgresql
+  repository: oci://registry.example.com/charts
+  version: 13.4.4
+- name: common
+  repository: ""
+  version: 2.x.x
+digest: sha256:2a2e8685ca4c52689dc348e31e24c845341b69fe4d8a57f305b8020b2f3c9e8a
+generated: "2025-03-03T06:12:09.123456789+01:00"

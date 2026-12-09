@@ -1,0 +1,350 @@
+// Runs a program while another process compiles it, or is loaded by Bun for the files that it imports. See live.ts, which defines AT_*.
+typedef unsigned long u64;
+typedef int Entry(int, char**, char**, char**);
+void *dlsym(void*, const char*), *dlopen(const char*, int), *malloc(u64), *calloc(u64, u64), *realloc(void*, u64), *memcpy(void*, const void*, u64);
+void free(void*);
+int posix_memalign(void**, u64, u64), strcmp(const char*, const char*), fflush(void*), *__errno_location(void);
+int __cxa_atexit(void (*)(void*), void*, void*), __pthread_key_create(unsigned*, void (*)(void*)), pthread_setspecific(unsigned, const void*);
+extern char **__environ, *__progname, *__progname_full, *__bun_c_engine;
+
+struct Box {
+    unsigned state, wish, number, place, left, asked, answered, question;
+    u64 target, result, answer, unused;
+};
+// Into optimized code
+struct Way {
+    unsigned place, next, restart, unused;
+    u64 target, new_target, resume_at, code;
+};
+static char* stacks;
+#define word(at) ((unsigned*)((char*)base + at))
+#define look(at) __atomic_load_n(at, 5)
+#define put(at, value) __atomic_store_n(at, value, 5)
+
+static long call(long n, long a, long b, long c, long d, long e, long f) {
+    register long r10 __asm__("r10") = d, r8 __asm__("r8") = e, r9 __asm__("r9") = f;
+    __asm__ volatile("syscall" : "+a"(n) : "D"(a), "S"(b), "d"(c), "r"(r10), "r"(r8), "r"(r9) : "rcx", "r11", "memory");
+    return n;
+}
+enum { SHARED = 0x4001, PRIVATE = 0x4002, ZEROS = 0x4022, HERE = 0x10, HERE_IF_FREE = 0x100000 };
+static int map(char* base, int memory, u64 from, u64 to, int rights, int how) {
+    return from == to || call(9, (long)base + from, to - from, rights, how, how & 0x20 ? -1 : memory, how & 0x20 ? 0 : from) == (long)base + from;
+}
+static u64 page(u64 at) { return at + 4095 & -4096; }
+
+// ── Thread-local variables ──
+
+struct Copies { u64 count; char* of[]; };
+static __thread struct Copies* copies;
+static unsigned key_of_copies;
+static void forget(void* round) {
+    if ((long)round < 4) return (void)pthread_setspecific(key_of_copies, (char*)round + 1);
+    for (u64 i = 0; i < copies->count; i++) free(copies->of[i]);
+    free(copies), copies = 0;
+}
+__attribute__((noinline)) static char* first_access(const char* initial, const u64* variable) {
+    u64 all = -1, held, had = copies ? copies->count : 0, count = variable[0] + 8, alignment = (u64)initial & -(u64)initial;
+    int error = *__errno_location();
+    call(14, 2, (long)&all, (long)&held, 8, 0, 0);
+    if (!copies) pthread_setspecific(key_of_copies, (void*)1);
+    if (variable[0] >= had) {
+        if (!(copies = realloc(copies, 8 + 8 * count))) __builtin_trap();
+        for (copies->count = count; had < count;) copies->of[had++] = 0;
+    }
+    char** it = &copies->of[variable[0]];
+    if (!*it) {
+        if (posix_memalign((void**)it, alignment < 16 ? 16 : alignment > 4096 ? 4096 : alignment, variable[1] + 1)) __builtin_trap();
+        memcpy(*it, initial, variable[1]);
+    }
+    call(14, 2, (long)&held, 0, 8, 0, 0);
+    *__errno_location() = error;
+    return *it;
+}
+static char* thread_local(const char* initial, const u64* variable) {
+    struct Copies* all = copies;
+    return all && variable[0] < all->count && all->of[variable[0]] ? all->of[variable[0]] : first_access(initial, variable);
+}
+
+// ── What the compiler asks ──
+
+#define declared(name) extern char name __attribute__((visibility("hidden")));
+#define listed(name) { #name, &name },
+int atexit(void (*)(void)), clone(int (*)(void*), void*, int, void*);
+AT_HELPERS(declared)
+static const struct { const char* name; void* at; } own[] = { AT_HELPERS(listed) listed(atexit) { "__bun_cc_thread_local", thread_local } };
+static void* libraries[64];
+static int loaded, has_grown, file_of_program;
+
+static u64 address_of(const char* name) {
+    static void* of_numbers;
+    if (*name < 64) return (u64)dlsym(libraries[*name - 1], name + 1);
+    for (unsigned i = 0; i < sizeof own / sizeof *own; i++) if (!strcmp(own[i].name, name + 1)) return (u64)own[i].at;
+    void* found = dlsym(0, name + 1);
+    if (!found && !of_numbers && (of_numbers = dlopen("libm.so.6", 0x102))) found = dlsym(0, name + 1);
+    return (u64)found;
+}
+// What the program writes to is for each process.
+static int map_private(char* base, int memory, const unsigned* ends) {
+    static const unsigned starts[] = { AT_PRIVATE };
+    for (int i = 0; i < 5; i++)
+        if (!map(base, memory, starts[i], page(ends[i]), 3, (i < 3 ? PRIVATE : ZEROS) | HERE_IF_FREE)) {
+            while (i--) call(11, (long)base + starts[i], page(ends[i]) - starts[i], 0, 0, 0, 0);
+            return 0;
+        }
+    return 1;
+}
+u64 live_answer(char* base, unsigned question) {
+    static const unsigned ends[] = { AT_ENDS_OF_PRIVATE };
+    if (question == AT_ADDRESS) return address_of(base + AT_TEXT);
+    if (question == AT_ROOM) return has_grown = map_private(base, file_of_program, ends);
+    return loaded < 63 && (libraries[loaded] = dlopen(base + AT_TEXT, 0x102)) ? ++loaded : 0;
+}
+// The stack of the program may be small.
+__attribute__((naked)) static u64 call_on_stack(char* base, unsigned question, u64 (*f)(char*, unsigned), char* top) {
+    __asm__("push %rbp; mov %rsp,%rbp; mov %rcx,%rsp; call *%rdx; leave; ret");
+}
+
+// ── What the compiler is asked ──
+
+static char** words;
+static int skipped, compiler;
+// Bun does it in another way, or says what is wrong.
+__attribute__((noreturn)) static void give_up(char* why) {
+    u64 count = 0, none = 0;
+    while (__environ && __environ[count]) count++;
+    char** variables = calloc(count + 2, 8);
+    memcpy(variables, __environ, 8 * count);
+    variables[count] = why;
+    if (!words) __builtin_trap();
+    for (int i = skipped; i > 0; i--) words[i] = words[i - 1];
+    fflush(0);
+    if (compiler) call(62, compiler, 9, 0, 0, 0, 0), call(61, compiler, 0, 0x40000000, 0, 0, 0);
+    call(14, 2, (long)&none, 0, 8, 0, 0);
+    call(59, (long)words[1], (long)(words + 1), (long)variables, 0, 0, 0);
+    call(1, 2, (long)why, __builtin_strlen(why), 0, 0, 0);
+    call(231, 1, 0, 0, 0, 0, 0);
+    __builtin_trap();
+}
+static void ring(char* base) {
+    __atomic_fetch_add(word(AT_BELL), 1, 5);
+    if (look(word(AT_SLEEPS))) call(202, (long)word(AT_BELL), 1, 1, 0, 0, 0);
+}
+static int take(struct Box* box) {
+    unsigned free = 0;
+    return !box->state && __atomic_compare_exchange_n(&box->state, &free, AT_TAKEN, 0, 5, 5);
+}
+static void post(char* base, struct Box* box, unsigned wish, unsigned number, unsigned place, unsigned left, u64 target) {
+    box->wish = wish, box->number = number, box->place = place, box->left = left, box->target = target;
+    put(&box->state, AT_POSTED);
+    ring(base);
+}
+static u64 visit(char* base, unsigned wish, unsigned number, unsigned place, unsigned left, u64 target) {
+    u64 all = -1, held;
+    int error = *__errno_location();
+    call(14, 2, (long)&all, (long)&held, 8, 0, 0);
+    struct Box *boxes = (void*)(base + AT_BOXES), *box = boxes;
+    while (!take(box))
+        if (++box == boxes + AT_COUNT_OF_BOXES) box = boxes, call(24, 0, 0, 0, 0, 0, 0);
+    post(base, box, wish, number, place, left, target);
+    for (unsigned turns = 0;; turns++) {
+        unsigned news = look(word(AT_NEWS)), asked = look(&box->asked);
+        unsigned state = look(&box->state);
+        if (state >= AT_DONE) break;
+        if (state == AT_POSTED && wish == AT_ATTENDS && !look(word(AT_WANTED))) {
+            if (__atomic_compare_exchange_n(&box->state, &state, AT_TAKEN, 0, 5, 5)) break;
+        } else if (asked != box->answered) {
+            box->answer = call_on_stack(base, box->question, live_answer, stacks + (box - boxes + 1 << 16));
+            put(&box->answered, asked);
+            ring(base);
+            turns = 0;
+        } else if (turns < look(word(AT_SPINS))) {
+            __builtin_ia32_pause();
+        } else if (look(word(AT_COMPILER)) & 0x40000000) { // of a robust lock
+            if (wish == AT_BEGUN) give_up(look(word(AT_COMPILER)) == 0x40000000 && base[AT_TEXT] ? base + AT_TEXT : AT_VARIABLE);
+            if (wish == AT_CALLED) give_up(AT_VARIABLE "wrong 0 0 \n\nThe C compiler has ended before the program");
+            break;
+        } else {
+            long second[2] = { 1 };
+            __atomic_fetch_add(word(AT_SLEEPERS), 1, 5);
+            call(202, (long)word(AT_NEWS), 0, news, (long)second, 0, 0);
+            __atomic_fetch_sub(word(AT_SLEEPERS), 1, 5);
+        }
+    }
+    u64 result = box->result;
+    if (__atomic_exchange_n(&box->state, 0, 5) == AT_WRONG) give_up(base + AT_TEXT);
+    call(14, 2, (long)&held, 0, 8, 0, 0);
+    *__errno_location() = error;
+    return result;
+}
+
+// What Bun has compiled for itself has no compiler yet. It is a child of nobody here, and gets the files if these are still the same.
+static u64 root[18];
+static int become_compiler(void* base) {
+    u64 described[18], none[4] = { 0 }, *files = base + AT_FILES, copies[2];
+    if (call(4, (long)"/", (long)described, 0, 0, 0, 0) || described[0] != root[0] || described[1] != root[1]) return 1;
+    for (int i = 0; i < 2; i++) {
+        if (call(5, files[i], (long)described, 0, 0, 0, 0) || described[1] != files[2 + i]) return 1;
+        copies[i] = call(72, files[i], 0, 5, 0, 0, 0);
+    }
+    for (int i = 0; i < 2; i++) call(33, copies[i], 3 + i, 0, 0, 0, 0);
+    for (long i = 0, nowhere = call(2, (long)"/dev/null", 2, 0, 0, 0, 0); i < 3; i++) call(33, nowhere, i, 0, 0, 0, 0);
+    call(436, 5, -1u, 0, 0, 0, 0);
+    char** words = base + AT_COMMAND;
+    call(112, 0, 0, 0, 0, 0, 0);
+    for (int i = 1; i <= 64; i++) call(13, i, (long)none, 0, 8, 0, 0);
+    call(14, 2, (long)none, 0, 8, 0, 0);
+    return call(59, (long)words[1], (long)(words + 1), (long)words[0], 0, 0, 0);
+}
+static int step_between(void* base) { return clone(become_compiler, base + AT_ROOM_TO_START + 8192, 0x4100, base) < 0; }
+static long process;
+static void summon_at_end(void* base) {
+    if (call(39, 0, 0, 0, 0, 0, 0) != process || __atomic_exchange_n(word(AT_SUMMONED), 1, 5)) return;
+    u64 all = -1, held;
+    call(14, 2, (long)&all, (long)&held, 8, 0, 0);
+    clone(become_compiler, base + AT_ROOM_TO_START + 8192, 0x100, base);
+    call(14, 2, (long)&held, 0, 8, 0, 0);
+}
+static void summon(void* base) {
+    if (__atomic_exchange_n(word(AT_SUMMONED), 1, 5)) return;
+    u64 all = -1, held;
+    int error = *__errno_location();
+    call(14, 2, (long)&all, (long)&held, 8, 0, 0);
+    int between = clone(step_between, base + AT_ROOM_TO_START + 16384, 0x4100, base);
+    if (between > 0) call(61, between, 0, 0x40000000, 0, 0, 0);
+    call(14, 2, (long)&held, 0, 8, 0, 0);
+    *__errno_location() = error;
+}
+
+__attribute__((used)) static u64 compile(unsigned function, char* base) { return visit(base, AT_CALLED, function, 0, 0, 0); }
+// Nobody waits for the answer. Some boxes are left to those who do.
+static void leave_word(char* base, u64* saved, unsigned left) {
+    u64 all = -1, held;
+    call(14, 2, (long)&all, (long)&held, 8, 0, 0);
+    struct Box *boxes = (void*)(base + AT_BOXES), *box = boxes + AT_COUNT_OF_BOXES;
+    unsigned* note = word(saved[17] + 4);
+    if (!(__atomic_fetch_or(note, AT_TOLD, 5) & AT_TOLD)) {
+        while (--box >= boxes + 16 && !take(box));
+        if (box >= boxes + 16) post(base, box, AT_HOT, saved[17], saved[18], left, saved[0]);
+        else __atomic_fetch_and(note, ~AT_TOLD, 5);
+    }
+    call(14, 2, (long)&held, 0, 8, 0, 0);
+}
+// The registers, where to go on, the counter, the place. Behind the counter is the latest way, whether word has been left, and when it has been told to wait.
+__attribute__((used)) static u64 heat(u64* saved) {
+    char* base = (char*)saved[11];
+    unsigned *counter = word(saved[17]), left = *counter;
+    for (int has_asked = 0;; has_asked = 1) {
+        unsigned note = look(counter + 1);
+        struct Way *ways = (void*)(base + AT_WAYS), *way = ways + note % AT_TOLD;
+        for (; way != ways; way = ways + way->next) {
+            if (way->place != saved[18] || way->target != way->new_target && way->target != saved[0]) continue;
+            if (way->target != way->new_target) saved[0] = way->new_target;
+            *counter = way->restart, saved[16] = way->resume_at;
+            return way->code;
+        }
+        if (has_asked) return 0;
+        int is_gone = look(word(AT_COMPILER)) & 0x40000000;
+        *counter = is_gone ? 0x7ffffff0 : AT_SOON;
+        if (is_gone) return 0;
+        if (!*word(AT_SUMMONED)) summon(base);
+        if (look(word(AT_WANTED))) visit(base, AT_ATTENDS, 0, 0, 0, 0);
+        if (note & AT_TOLD || note / (2 * AT_TOLD) == look(word(AT_TURN))) return 0;
+        if (!*word(AT_AWAITED)) return leave_word(base, saved, left), 0;
+        visit(base, AT_HOT_AND_WAITS, saved[17], saved[18], left, saved[0]);
+    }
+}
+#define ARGUMENTS "push %rbp; mov %rsp,%rbp; push %rdi; push %rsi; push %rdx; push %rcx; push %r8; push %r9; push %rax; push %r10;"
+#define ARGUMENTS_AGAIN "lea -64(%rbp),%rsp; pop %r10; pop %rax; pop %r9; pop %r8; pop %rcx; pop %rdx; pop %rsi; pop %rdi; pop %rbp; add $8,%rsp; jmp *%r11"
+__attribute__((naked)) static void first_call(void) {
+    __asm__(ARGUMENTS "sub $512,%rsp; and $-16,%rsp; fxsave64 (%rsp); mov 8(%rbp),%edi; mov %r11,%rsi; call compile; mov %rax,%r11; fxrstor64 (%rsp);" ARGUMENTS_AGAIN);
+}
+__attribute__((naked)) static void first_call_with_avx(void) {
+    __asm__(ARGUMENTS "sub $1728,%rsp; and $-64,%rsp; lea 512(%rsp),%rdi; mov $8,%ecx; xor %eax,%eax; rep stosq;"
+            "mov $0x46,%eax; xor %edx,%edx; xsave (%rsp); vzeroupper; mov 8(%rbp),%edi; mov %r11,%rsi; call compile; mov %rax,%r11;"
+            "mov $0x46,%eax; xor %edx,%edx; xrstor (%rsp);" ARGUMENTS_AGAIN);
+}
+#define VECTORS(to) to(0) to(1) to(2) to(3) to(4) to(5) to(6) to(7) to(8) to(9) to(10) to(11) to(12) to(13) to(14)
+#define keep(n) "movups %xmm" #n "," #n "*16(%rsp);"
+#define fetch(n) "movups " #n "*16(%rsp),%xmm" #n ";"
+__attribute__((naked)) static void counter_ran_out(void) {
+    __asm__("push %r15; push %r14; push %r13; push %r12; push %r11; push %r10; push %r9; push %r8;"
+            "push %rdi; push %rsi; push %rbp; push %rsp; push %rbx; push %rdx; push %rcx; push %rax;"
+            "mov %rsp,%rbx; sub $256,%rsp; and $-16,%rsp;" VECTORS(keep) "mov %rbx,%rdi; call heat; test %rax,%rax; jz 1f;"
+            // Optimized code runs the rest of the call, and the end of the former returns.
+            "mov %rbx,%rdi; mov %rsp,%rsi; mov %rbp,%rdx; call *%rax; mov 128(%rbx),%r11; mov 24(%rbx),%rbx; jmp *%r11;"
+            "1:" VECTORS(fetch) "mov %rbx,%rsp; pop %rax; pop %rcx; pop %rdx; pop %rbx; add $8,%rsp; pop %rbp; pop %rsi; pop %rdi;"
+            "pop %r8; pop %r9; pop %r10; pop %r11; pop %r12; pop %r13; pop %r14; pop %r15; ret $16");
+}
+
+int live_open(char* base, int memory, int other) {
+    static const unsigned shared[][3] = { AT_SHARED };
+    if (!stacks) stacks = (char*)call(9, 0, AT_COUNT_OF_BOXES << 16, 3, ZEROS, -1, 0), __pthread_key_create(&key_of_copies, forget);
+    // The compiler ends when nothing has the other file any more.
+    if ((long)stacks < 0 || call(9, (long)base - 4096, 4096, 3, SHARED | HERE_IF_FREE, other, 0) < 0) return 0;
+    for (int i = 0; i < 5; i++) if (!map(base, memory, shared[i][0], shared[i][1], shared[i][2], SHARED | HERE_IF_FREE)) return 0;
+    ((void**)base)[0] = __builtin_cpu_supports("avx") ? first_call_with_avx : first_call;
+    ((void**)base)[1] = counter_ran_out;
+    base[AT_WIDE] = __builtin_cpu_supports("avx2");
+    return 1;
+}
+int live_complete(char* base, int memory) {
+    u64* list = (u64*)(base + AT_LISTS);
+    if (!has_grown && !map_private(base, memory, word(AT_TOPS))) return 0;
+    for (unsigned i = 0; i < *word(AT_FILLED); i++, list += 2) if (!map(base, memory, list[0], list[1], 3, PRIVATE | HERE)) return 0;
+    return 1;
+}
+static Entry* begin(char* base, int n, char** v, char** e) {
+    Entry **start = (Entry**)(base + AT_LISTS) + 2 * *word(AT_FILLED), **first = start + 1, **end = first + *word(AT_CONSTRUCTORS);
+    for (unsigned i = 0; i < *word(AT_DESTRUCTORS); i++) atexit((void*)end[i]);
+    while (first < end) (*first++)(n, v, e, v + n);
+    return *start;
+}
+
+// Each points to the one before.
+static char* latest;
+char* live_latest(void) { return __atomic_load_n(&latest, 5); }
+void live_note(char* base, int memory, int other) {
+    u64 described[18], *files = (u64*)(base + AT_FILES);
+    for (int i = 0; i < 2; i++) call(5, files[i] = i ? other : memory, (long)described, 0, 0, 0, 0), files[2 + i] = described[1];
+    if (!process) call(4, (long)"/", (long)root, 0, 0, 0, 0);
+    process = call(39, 0, 0, 0, 0, 0, 0);
+    *(char**)(base + AT_FORMER) = latest;
+    __atomic_store_n(&latest, base, 5);
+}
+void live_import(char* base) {
+    static char* no_strings;
+    unsigned was = 0;
+    if (!__atomic_compare_exchange_n(word(AT_IMPORTED), &was, 1, 0, 5, 5)) {
+        while (look(word(AT_IMPORTED)) != 2) call(24, 0, 0, 0, 0, 0, 0);
+        return;
+    }
+    __bun_c_engine = "";
+    __cxa_atexit(summon_at_end, base, (void*)0xb0c);
+    begin(base, 0, &no_strings, __environ);
+    put(word(AT_IMPORTED), 2);
+}
+
+// The last variable has the two files, the address, and how many arguments are for Bun. Signals are held up.
+int main(int n, char** v, char** e) {
+    char** last = e;
+    u64 given[4] = { 0 }, none = 0;
+    while (last[1]) last++;
+    char* c = *last;
+    while (*c != '=') *c++ = 0;
+    for (int i = -1; *c; *c++ = 0) if (*c < '0' || *c > '9') i++; else given[i] = given[i] * 10 + *c - '0';
+    *last = 0;
+    char* base = (char*)given[2];
+    file_of_program = given[0], skipped = given[3];
+    words = memcpy(malloc(8 * n + 8), v, 8 * n + 8);
+    n -= skipped, v += skipped;
+    for (c = __progname = __progname_full = *v; *c; c++) if (*c == '/') __progname = c + 1;
+    for (int i = 0; i < 2; i++) call(72, given[i], 2, 1, 0, 0, 0);
+    call(17, given[0], (long)&compiler, 4, AT_NUMBER, 0, 0);
+    call(14, 2, (long)&none, 0, 8, 0, 0);
+    if (!live_open(base, given[0], given[1])) give_up(AT_VARIABLE);
+    visit(base, AT_BEGUN, 0, 0, 0, 0);
+    if (!live_complete(base, given[0])) give_up(AT_VARIABLE);
+    for (int i = compiler = 0; i < 2; i++) call(3, given[i], 0, 0, 0, 0, 0);
+    int is_void = *word(AT_VOID), status = begin(base, n, v, e)(n, v, e, v + n);
+    return is_void ? 0 : status;
+}

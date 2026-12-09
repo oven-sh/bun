@@ -1,0 +1,412 @@
+@charset "UTF-8";
+//
+// Keel design system: tokens, tools and components in one file.
+//
+// stylelint-disable scss/dollar-variable-default
+
+@forward "sass:string" show quote, unquote;
+@use 'sass:math';
+@use "sass:map";
+@use "sass:meta";
+@use "sass:selector";
+@use "sass:color" as c;
+@use "sass:list" as *;
+
+@import url("https://example.com/fonts.css?family=Example+Sans");
+@import "https://example.com/vendor/reset.css", "//example.com/vendor/print.css" print;
+
+$version: "5.0.2";
+/*! Keel v#{$version} – public domain */
+
+// Tokens
+// ------
+
+$enable-rounded:   true !default;
+$enable-gradients: true !default;
+$enable-dark:      true !default;
+$debug:            false !default;
+$prefix:           k- !default;
+$asset_path:       "https://example.com/keel" !default;
+
+$white:    #fff !default;
+$gray-100: #f6f8f9 !default;
+$gray-300: #D5DBDF !default;
+$gray-600: hsl(204, 8%, 45%) !default;
+$gray-900: rgb(24, 32, 40) !default;
+$sea: #0b6e99; $kelp: #2e7d5b; $sand: #f4c95d; $coral: #e4572e;
+
+$theme-colors: () !default;
+$theme-colors: map-merge(
+  (
+    "primary":  $sea,
+    "success":  $kelp,
+    "warning":  $sand, // needs dark text
+    "danger":   $coral,
+    /* last */
+    "dark":     $gray-900
+  ),
+  $theme-colors
+);
+
+$spacer: 1rem !default;
+$spacers: (0: 0, 1: $spacer * .25, 2: ($spacer / 2), 3: $spacer, 4: $spacer*1.5, 5: 3 * $spacer,) !default;
+$breakpoints: (xs: 0, sm: 576px, md: 768px, lg: 992px, xl: 1200px) !default;
+$columns: 6 !default;
+$gutter: 1.5rem !default;
+$radius: .375rem !default;
+$font-stack: system-ui, -apple-system, "Example Sans", sans-serif !default;
+$headings: (h1: 2.5rem, h2: 2rem, h3: 1.5rem, h4: 1.125rem);
+$icons: (anchor: \f101, boat: \f102, "life-ring": \f1cd);
+$svg-escapes: (("<", "%3c"), (">", "%3e"), ("#", "%23")) !default;
+$config: map.deep-merge((form: (border: 1px, ring: (width: .25rem, alpha: .25))), (form: (ring: (alpha: .4))));
+$-registry: ();
+
+// Functions
+// ---------
+
+@function -strip($n) { @return math.div($n, $n * 0 + 1); }
+
+/// Relative luminance, from 0 to 1.
+/// @param {Color} $color
+/// @return {Number}
+@function luminance($color) {
+  $weights: .2126 .7152 .0722;
+  $sum: 0;
+  @each $channel, $weight in zip((red($color), green($color), blue($color)), $weights) {
+    $v: math.div($channel, 255);
+    $sum: $sum + $weight * if($v < .03928, math.div($v, 12.92), math.pow(math.div($v + .055, 1.055), 2.4));
+  }
+  @return $sum;
+}
+
+@function text-on($bg, $candidates: ($white, $gray-900), $min: 4.5) {
+  $best: null;
+  $best-ratio: 0;
+  @each $candidate in $candidates {
+    $pair: luminance($bg) + .05, luminance($candidate) + .05;
+    $ratio: math.div(math.max($pair...), math.min($pair...));
+    @if $ratio >= $min { @return $candidate; }
+    @else if $ratio > $best-ratio {
+      $best-ratio: $ratio;
+      $best: $candidate;
+    }
+  }
+  @warn "Nothing reaches #{$min}:1 on #{$bg}, using #{$best}.";
+  @return $best;
+}
+
+@function swap($text, $from, $to: '') {
+  $out: '';
+  $at: str-index($text, $from);
+  @while $at != null {
+    $out: $out + str-slice($text, 1, $at - 1) + $to;
+    $text: str-slice($text, $at + str-length($from));
+    $at: str-index($text, $from);
+  }
+  @return $out + $text;
+}
+
+@function svg-url($svg) {
+  @each $char, $code in $svg-escapes { $svg: swap($svg, $char, $code); }
+  @return url("data:image/svg+xml,#{$svg}");
+}
+
+@function plus($a, $b) {
+  @if $a == null { @return $b; }
+  @if type-of($a) == number and type-of($b) == 'number' and comparable($a, $b) { @return $a + $b; }
+  @return calc(#{$a} + #{$b});
+}
+
+@function fluid($size, $floor: 1.25rem, $until: map-get($breakpoints, xl)) {
+  @if unit($size) != "rem" or $size <= $floor { @return $size; }
+  $base: $floor + math.div($size - $floor, 10);
+  @return calc(#{$base} + #{math.div(-strip($size - $base) * 16, -strip($until)) * 100vw});
+}
+
+@function edge($name, $side: min) {
+  $names: map-keys($breakpoints);
+  $at: index($names, $name) or 0;
+  @if $at == 0 {
+    @error "Breakpoint `#{$name}` is not one of #{inspect($names)}.";
+  } @elseif $side == max {
+    @return if($at == length($names), null, map-get($breakpoints, nth($names, $at + 1)) - .02px);
+  }
+  $width: map-get($breakpoints, $name);
+  @return if($width > 0, $width, null);
+}
+
+@function map-each($map, $fn, $args...) {
+  $out: ();
+  @each $key, $value in $map {
+    $out: map.set($out, $key, meta.call(meta.get-function($fn), $value, $args...));
+  }
+  @return $out;
+}
+
+@function channels($color) { @return red($color), green($color), blue($color); }
+@function negate($map) {
+  $out: ();
+  @each $key, $value in map-remove($map, 0) { $out: map-merge($out, ("n" + $key: -$value)); }
+  @return $out;
+}
+
+// Mixins
+// ------
+
+@mixin up($name) {
+  $min: edge($name);
+  @if $min { @media (min-width: $min) { @content; } } @else { @content; }
+}
+
+@mixin between($low, $high) {
+  $min: edge($low);
+  $max: edge($high, max);
+  @if $min and $max {
+    @media (min-width: $min) and (max-width: $max) { @content; }
+  }
+  // open at the upper end
+  @else if $max == null { @include up($low) { @content; } }
+  @else { @media (max-width: $max) { @content; } }
+}
+
+@mixin vars($args...) {
+  @each $name, $value in keywords($args) { --#{$prefix}#{$name}: #{$value}; }
+}
+
+@mixin transition($list...) {
+  @if length($list) == 0 { $list: all .2s ease-in-out; }
+  transition: $list;
+  @media (prefers-reduced-motion: reduce) { transition: none; }
+}
+
+@mixin rounded($r: $radius) { @if $enable-rounded { border-radius: $r; } }
+
+@mixin gradient($from, $to, $angle: 180deg) {
+  background-color: $to;
+  @if $enable-gradients {
+    background-image: linear-gradient($angle, $from 0%, $to 100%);
+    filter: progid:DXImageTransform.Microsoft.gradient(startColorstr='#{ie-hex-str($from)}', endColorstr='#{ie-hex-str($to)}');
+  }
+}
+
+@mixin hover-focus() { &:hover, &:focus { @content } }
+
+@mixin dark {
+  @if $enable-dark and & {
+    @at-root #{selector.nest("[data-theme=dark]", &)} { @content; }
+  } @else if $enable-dark {
+    [data-theme="dark"] { @content; }
+  }
+}
+
+@mixin once($name) {
+  @if not index($-registry, $name) {
+    $-registry: append($-registry, $name, comma) !global;
+    @if content-exists() { @content; }
+  }
+}
+
+@mixin font-face($family, $file, $formats: woff2 woff, $weight: 400) {
+  $src: ();
+  @each $format in $formats { $src: append($src, url(#{$asset-path}/#{$file}.#{$format}) format(quote($format)), comma); }
+  @font-face { font-family: $family; font-weight: $weight; src: $src; unicode-range: U+0025-00FF, u+f1??; }
+}
+
+@mixin button-variant(
+  $bg,
+  $border: darken($bg, 5%),
+  $color: text-on($bg),
+  $hover: if($color == $white, darken($bg, 8%), lighten($bg, 8%)),
+) {
+  @include vars($btn-color: $color, $btn_bg: $bg, $btn-hover: $hover, $btn-ring: channels(mix($color, $border, 15%)));
+  border-color: $border;
+}
+
+@mixin utility($spec, $infix: "") {
+  $values: map-get($spec, values);
+  @if type-of($values) != map { $values: zip($values, $values); }
+  $properties: map-get($spec, property);
+  $class: map-get($spec, class) or nth($properties, 1);
+  @each $key, $value in $values {
+    $suffix: if($key == null, "", "-#{$key}");
+    .#{$class}#{$infix}#{$suffix} {
+      @each $property in $properties { #{$property}: $value !important; }
+    }
+    @each $state in (map-get($spec, state) or ()) {
+      .#{$class + $suffix}-#{$state}:#{$state} { #{nth($properties, 1)}: $value; }
+    }
+  }
+}
+
+// Base
+// ----
+
+@include font-face("Keel Icons", icons);
+@if $debug { @debug "tokens: #{meta.inspect($config)}"; }
+
+:root {
+  @each $name, $rgb in map-each($theme-colors, "channels") { --#{$prefix}#{$name}-rgb: #{$rgb}; }
+  --#{$prefix}font: #{inspect($font-stack)};
+  --#{$prefix}weight: #{null};
+  --raw: $not-a-variable [1, 2] calc(1px+2px);
+}
+@include dark { color-scheme: dark; }
+
+body {
+  margin: 0;
+  font: #{1rem}/#{1.5} $font-stack;
+  color: $gray-900;
+  @include dark { color: invert($gray-900); background: c.scale($gray-900, $lightness: -20%); }
+}
+
+%heading { margin: 0 0 map-get($spacers, 2); font-weight: 500; line-height: 1.2; }
+@each $tag, $size in $headings {
+  #{$tag} {
+    @extend %heading;
+    font-size: fluid($size);
+    @include up(xl) { font-size: $size; }
+  }
+  .#{$tag} { @extend #{$tag}; }
+}
+
+a {
+  color: RGBA(var(--#{$prefix}primary-rgb), 1);
+  @include hover-focus { color: adjust-color($sea, $hue: -10deg, $lightness: -10%); }
+  &:not([href]):not([class]) { &, &:hover { color: inherit; } }
+}
+
+// Grid
+// ----
+
+.row { display: flex; flex-wrap: wrap; margin: 0 (-$gutter * .5); }
+%column { position: relative; width: 100%; padding: 0 math.div($gutter, 2); }
+
+@each $name in map-keys($breakpoints) {
+  $infix: if(edge($name), "-#{$name}", "");
+  @for $i from 1 through $columns { .col#{$infix}-#{$i} { @extend %column; } }
+  @include up($name) {
+    @for $i from $columns through 1 {
+      .col#{$infix}-#{$i} { flex: 0 0 percentage(math.div($i, $columns)); }
+      @if $i % 2 == 0 and not ($i == $columns) { .offset#{$infix}-#{$i} { margin-left: math.div(100% * $i, $columns); } }
+    }
+  }
+}
+
+.tiles {
+  display: grid;
+  grid-template-columns: [full-start] join(repeat(3, 1fr), [full-end] auto, $separator: space);
+  grid-row: slash(1, -1);
+  gap: clamp(.5rem, 1vw + .25rem, $gutter) calc($gutter * 2 - 1px);
+  @media screen and (#{edge(sm)} <= width < #{edge(lg)}) { grid-area: 1 / 2 / span 2; }
+}
+
+// Components
+// ----------
+
+.btn {
+  @include vars($btn-px: .75rem);
+  display: inline-block;
+  padding: .375rem var(--#{$prefix}btn-px);
+  border: 1px solid transparent { left: { width: 2px; } }
+  color: var(--#{$prefix}btn-color);
+  background: var(--#{$prefix}btn-bg);
+  @include rounded;
+  @include transition(color .15s, background-color .15s ease-in-out);
+
+  &:focus-visible { box-shadow: 0 0 0 map.get($config, form, ring, width) rgba(var(--#{$prefix}btn-ring), map.get($config, form, ring, alpha)); }
+  &:not(&--static):active, .show > &.toggle { background: var(--#{$prefix}btn-hover); }
+  &[disabled], fieldset:disabled & { opacity: .65; filter: alpha(opacity=65); }
+  @at-root a#{&} { text-decoration: none; }
+
+  @each $name, $color in $theme-colors {
+    &-#{$name} { @include button-variant($color); }
+    &-outline-#{$name} { @include button-variant(transparent, (border: $color, "color": $color, hover: rgba($color, .1))...); }
+  }
+}
+.btn-sm, .btn-group-sm > .btn { padding: .25rem .5rem; @include rounded($radius - .125rem); }
+.close { @extend .btn, .btn-sm; @extend .not-defined !optional; }
+
+.card {
+  $self: &;
+  $pad: plus($spacer, 2px);
+  @include gradient(lighten($gray-100, 2%), $gray-100);
+  border: map.get($config, form, border) solid fade-out($gray-900, .875);
+  > hr, > .list:first-child { margin: { right: 0; left: 0; } }
+  &__head { padding: $pad; #{$self}--flat & { padding-top: 0; } }
+  & > &__img, #{&}__cover { @include rounded(plus($radius, -1px) plus($radius, -1px) 0 0); }
+  + #{$self} { margin-top: plus(null, $gutter); }
+  @at-root #{selector.unify(&, "article")} { overflow: hidden; }
+  @include between(sm, md) {
+    float: left;
+    @media (orientation: landscape) { width: 50%; }
+    @at-root (without: media) { &--wide { width: auto; } }
+  }
+  @container (min-width: #{20 * $spacer}) { &__head { display: flex; } }
+  word-wrap: break-word; // after the nested rules
+}
+
+@each $name, $color in map-remove($theme-colors, "dark") {
+  .alert-#{$name} {
+    color: mix(black, $color, 60%);
+    background: mix(white, $color, $weight: 80%);
+    border-color: change-color(desaturate($color, 10%), $alpha: .4) complement($color);
+    a { color: scale-color($color, $saturation: 20%, $lightness: -30%); }
+  }
+}
+
+.check {
+  &:checked[type="checkbox"] { background-image: svg-url("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 8'><path stroke='#{$white}' d='M1 4l2 2 4-5'/></svg>"); }
+  &:disabled { ~ label, + .hint { color: $gray-600; filter: grayscale(100%) opacity(.5); } }
+  background: url($asset-path + "/box.png") 0 (-$spacer) / #{2 * 8px} auto, $gray-300;
+}
+
+@include once(icons) {
+  @each $name, $code in $icons { .icon-#{$name}::before { content: unquote('"#{$code}"'); } }
+}
+@include once(icons) { .never { display: none; } }
+
+@keyframes #{$prefix}sway {
+  @for $i from 0 through 4 {
+    #{$i * 25%} { transform: rotate(math.round(math.sin($i * 90deg)) * 3deg); }
+  }
+}
+
+$corners: set-nth(top-left top-right bottom-right bottom, -1, bottom-left);
+$phone: "only screen and (max-width: #{edge(xs, max)})";
+@media #{$phone}, print and (min-resolution: 1.5dppx) {
+  .flat {
+    @each $corner in $corners { border-#{$corner}-radius: 0 }
+    &\:wide, &.\@sm:nth-child(#{$columns}n + 1) { clear: left; }
+  }
+}
+
+$sticky: "(position: sticky)";
+@supports #{$sticky} { .sticky { position: sticky; top: 1in - 72pt + 10px; } }
+@supports not (aspect-ratio: #{1 + 1}) { .ratio::before { padding-top: math.div(9, 16) * 100%; } }
+@layer parts { .note { @apply px-2 font-bold; width: min(100% - 2rem, 60ch); } }
+
+// Utilities
+// ---------
+
+$utilities: (
+  "display": (class: d, property: display, responsive: true, values: none inline block flex),
+  "margin": (class: m, property: margin, values: map-merge($spacers, (auto: auto))),
+  "negative": (class: mx, property: margin-right margin-left, responsive: true, values: negate($spacers)),
+  "opacity": (property: opacity, state: hover focus, values: (0: 0, 50: .5, 100: 1)),
+  "rounded": (class: rounded, property: border-radius, values: (null: $radius, 0: 0, pill: 50rem)),
+  "retired": null,
+) !default;
+
+@each $name in map-keys($breakpoints) {
+  @include up($name) {
+    @each $spec in map-values($utilities) {
+      @if type-of($spec) == map and (edge($name) == null or map-has-key($spec, responsive)) {
+        @include utility($spec, if(edge($name), "-" + $name, ""));
+      }
+    }
+  }
+}
+
+@if function-exists(luminance) and mixin-exists("dark") and variable-exists(sea) and not global-variable-exists(kelp-dark) {
+  .about::after { content: to-upper-case(str-insert("keel ", $version, -1)) + " (#{length($-registry)}, #{list-separator($font-stack)})"; }
+}

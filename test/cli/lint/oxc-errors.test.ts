@@ -5302,6 +5302,45 @@ const tables: [title: string, config: object | undefined, rows: Row[]][] = [
     ],
   ],
   [
+    "no-unused-vars counts a type reference in a later declaration of the name as a use",
+    { "categories": { "correctness": "off" }, "rules": { "no-unused-vars": "error" } },
+    [
+      ["ts", "declare function make<T>(): T;\ntype A = { a: 1 };\nconst A = make<A>();", []],
+      ["ts", "declare function make<T>(): T;\ninterface A { a: 1 }\nconst A = make<A>();", []],
+      ["ts", "type A = { a: 1 };\nconst A: A = { a: 1 };", []],
+      ["ts", "type F = number;\nfunction F(): F { return 1; }", []],
+      ["ts", "type N = { n: 1 };\nnamespace N { export const x: N = { n: 1 }; }", []],
+      [
+        "ts",
+        "function F(): F { return 1; }\ntype F = number;",
+        [
+          "eslint(no-unused-vars) | Function 'F' is declared but never used. | Consider removing this declaration. | 9+1 'F' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "function A() {}\ntype A = { next: A };",
+        [
+          "eslint(no-unused-vars) | Function 'A' is declared but never used. | Consider removing this declaration. | 9+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "interface A { a: 1 }\ninterface A { b: A }",
+        [
+          "eslint(no-unused-vars) | Interface 'A' is declared but never used. | Consider removing this declaration. | 10+1 'A' is declared here",
+        ],
+      ],
+      [
+        "ts",
+        "interface A { a: 1 }\nclass A { m(): A { return this; } }",
+        [
+          "eslint(no-unused-vars) | Class 'A' is declared but never used. | Consider removing this declaration. | 10+1 'A' is declared here",
+        ],
+      ],
+    ],
+  ],
+  [
     "no-shadow skips `declare` declarations in a .d.ts file",
     { "categories": { "correctness": "off" }, "rules": { "no-shadow": "error" } },
     [

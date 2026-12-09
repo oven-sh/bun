@@ -5845,9 +5845,11 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
         let same_component = component.map_or(&[][..], |it| it.files);
         // Every file before `next` is final, and both lists are in program order.
         let rank = |file: FileId| program.files.rank_of_file(file);
-        // Not in a build: it reports no type errors, and it computes the types of whole JavaScript libraries, for which a discarded
-        // check is expensive.
-        if file_work.is_none()
+        // Except for JavaScript that a build doesn't check for errors: to compute the types of a large library twice is expensive.
+        let is_unchecked_js = |file: FileId| {
+            program.files.module(file).facts.is_js && !program.files.is_check_js(file)
+        };
+        if (file_work.is_none() || !is_unchecked_js(to_check[index]))
             && let Some(component) = component
             && component.files.first() != Some(&component.first_importer)
         {

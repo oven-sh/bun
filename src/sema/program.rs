@@ -9620,6 +9620,12 @@ impl<'s> Files<'s> {
         self.module_cell(file)
     }
 
+    /// `IsCheckJSEnabledForFile`
+    pub fn is_check_js(&self, file: FileId) -> bool {
+        (self.module(file).facts.check_directive)
+            .unwrap_or_else(|| self.options.check_js == Some(true))
+    }
+
     /// `SkipTypeChecking`
     pub fn skips_type_checking(&self, file: FileId) -> bool {
         let (options, module) = (&self.options, self.module(file));

@@ -605,6 +605,8 @@ function isNewListenerUnheard(
     type !== "readable" &&
     typeof heard === "function" &&
     heard.$hearsOnlyReads === true &&
+    // A proxy would see what the event reads.
+    !$isProxyObject(target) &&
     target.emit === emit
   );
 }

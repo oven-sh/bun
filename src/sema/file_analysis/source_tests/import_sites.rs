@@ -4406,6 +4406,16 @@ const KNOWN_LOAD_NAMES: &[(&str, &str, &[&str])] = &[
     ),
     (
         "a.cjs",
+        "exports.run = text => eval(text); const path = require('path'); const root = path.join(__dirname, '..'); const json = require(path.join(root, 'a.json')); const folder = path.dirname(__filename); require(folder + '/b.json');",
+        &["./../a.json", "./b.json"],
+    ),
+    (
+        "a.js",
+        "exports.run = text => eval(text); const path = require('path'); const root = path.join(__dirname, '..'); const json = require(path.join(root, 'a.json')); const folder = path.dirname(__filename); require(folder + '/b.json');",
+        &["./../a.json", "./b.json"],
+    ),
+    (
+        "a.cjs",
         "let path, root; exports.init = () => { path = require('path'); root = __dirname; return require(root + '/a.json'); };",
         &["./a.json"],
     ),

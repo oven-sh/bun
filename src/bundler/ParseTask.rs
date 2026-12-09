@@ -2139,6 +2139,7 @@ pub mod parse_worker {
             // SAFETY: `options` is a disjoint field of the live `*transpiler` (see .rs:1955).
             .or_else(|| file_path.loader(unsafe { &(*transpiler).options.loaders }))
             .unwrap_or(Loader::File);
+        // `ThreadPool::schedule_with` sends given contents past `get_source_code`, so no reader and no native plugin has dropped a mark from them.
         let contents = match task.contents_or_fd {
             ContentsOrFd::Contents(_) => json_without_byte_order_mark(loader, contents),
             ContentsOrFd::Fd { .. } => contents,

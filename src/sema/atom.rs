@@ -938,8 +938,14 @@ impl<'s> Interner<'s> {
         self.find_in_base(spread, text).or_else(own)
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn bytes(&self, atom: Atom) -> &[u8] {
+        self.bytes_inline(atom)
+    }
+
+    /// `bytes`, for a loop.
+    #[inline]
+    pub fn bytes_inline(&self, atom: Atom) -> &[u8] {
         debug_assert!(!atom.is_own(), "only `Atoms` can read a task-local atom");
         match atom.0.checked_sub(self.first) {
             Some(own) => self.tables.texts.get(own),
@@ -1021,12 +1027,12 @@ impl<'p, 's> Atoms<'p, 's> {
         self.own.atom_bytes(atom)
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn bytes(&self, atom: Atom) -> &'p [u8] {
         if atom.is_own() {
             self.own_bytes(atom)
         } else {
-            self.published.bytes(atom)
+            self.published.bytes_inline(atom)
         }
     }
 
@@ -1036,7 +1042,7 @@ impl<'p, 's> Atoms<'p, 's> {
     }
 
     /// Returns `class_of` for `atom`'s text.
-    #[inline]
+    #[inline(never)]
     fn class(&self, atom: Atom) -> u32 {
         if atom.is_own() {
             return self.own_class(atom);

@@ -1429,6 +1429,7 @@ pub fn file_path<'s>(file_name: &'s [u8], is_case_sensitive: bool, arena: &'s Ar
 }
 
 /// True if two file names have the same `tspath.Path`.
+#[inline(never)]
 pub fn is_same_path(a: &[u8], b: &[u8], is_case_sensitive: bool) -> bool {
     a == b
         || !is_case_sensitive
@@ -1500,7 +1501,7 @@ pub fn ancestors(dir: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 /// The directory that `path` is in. `/` is its own.
-#[inline]
+#[inline(never)]
 pub fn parent_directory(mut path: &[u8]) -> &[u8] {
     loop {
         match strings::last_index_of_char(path, b'/') {

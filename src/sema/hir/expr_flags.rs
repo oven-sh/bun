@@ -67,7 +67,7 @@ impl<S: Storage> FileIn<S> {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn member_key(&self, e: ExprId) -> Option<(ExprId, MemberKey)> {
         match self.exprs.get(e.idx())?.kind {
             ExprKind::Dot { obj, name, .. }
@@ -165,7 +165,7 @@ impl<S: Storage> FileIn<S> {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn skip_type_assertions(&self, mut e: ExprId) -> ExprId {
         while let Some(operand) = self.type_assertion_operand(e) {
             e = operand;

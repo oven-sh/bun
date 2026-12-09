@@ -9741,7 +9741,7 @@ impl<'s> Files<'s> {
     }
 
     /// Returns every declaration of `sym`, which is canonical. The list is cached permanently if there are several.
-    #[inline(always)]
+    #[inline(never)]
     pub fn decls_of(&self, sym: Sym) -> List<'_, (FileId, Decl)> {
         let symbol = self.symbol(sym);
         if !symbol.flags.contains(SymFlags::MERGED) {
@@ -12064,6 +12064,7 @@ macro_rules! resolutions {
         impl Files<'_> {
             $(
                 #[doc = concat!("See `Resolve::", stringify!($name), "`.")]
+                #[inline(never)]
                 $visibility fn $name(&self, $($argument: $type),*) -> $result {
                     resolve!(self, resolver => resolver.$name($($argument),*))
                 }

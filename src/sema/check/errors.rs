@@ -3481,7 +3481,7 @@ impl Files<'_> {
                 |&(_, sym): &(Atom, Sym)| files.is_spelling_candidate(sym, meaning, &mut *symbols);
             let named = |(candidate, sym): (Atom, Sym)| {
                 (
-                    files.atoms.bytes(candidate),
+                    files.atoms.bytes_inline(candidate),
                     SpellingSuggestion::Symbol(sym),
                 )
             };

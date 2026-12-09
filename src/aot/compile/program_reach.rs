@@ -3319,22 +3319,39 @@ impl Reacher<'_, '_, '_> {
             return;
         }
         let mut is_led_by_statement = find_exporter(exporters, importer).is_some();
-        for request in graph.requests(importer) {
-            let (ModuleRef::File(target) | ModuleRef::Facade(target)) = request.target else {
-                continue;
-            };
-            if let Some(exporter) = find_exporter(exporters, target) {
-                is_led_by_statement |= request.kind == ModuleRequestKind::Import;
-                if !exporter.is_by_star
-                    || !graph.has_no_side_effects(target)
-                    || walk.is_run_by_call[target.idx()]
+        let requests = graph.requests(importer);
+        let mut reach = |request: &ModuleRequest, exporter: Exporter| {
+            is_led_by_statement |= request.kind == ModuleRequestKind::Import;
+            let target = exporter.file;
+            if !exporter.is_by_star
+                || !graph.has_no_side_effects(target)
+                || walk.is_run_by_call[target.idx()]
+            {
+                self.note_statement_runs(importer, request.target);
+                self.evaluate(request.target);
+            } else {
+                self.reach_imports_of_skipped_file(target);
+            }
+            self.reach_files_between(target, item);
+        };
+        // A file may have `export *` of many others, few of which export a given name.
+        if requests.len() > 16 && exporters.len() < requests.len() {
+            let mut found: SmallVec<[(u32, Exporter); 4]> = SmallVec::new();
+            for &exporter in exporters {
+                let places = graph.request_places(importer, exporter.file);
+                found.extend(places.map(|place| (place, exporter)));
+            }
+            found.shared_sort_unstable_by_key(|entry| entry.0);
+            for (place, exporter) in found {
+                reach(&requests[place as usize], exporter);
+            }
+        } else {
+            for request in requests {
+                if let ModuleRef::File(target) | ModuleRef::Facade(target) = request.target
+                    && let Some(exporter) = find_exporter(exporters, target)
                 {
-                    self.note_statement_runs(importer, request.target);
-                    self.evaluate(request.target);
-                } else {
-                    self.reach_imports_of_skipped_file(target);
+                    reach(request, exporter);
                 }
-                self.reach_files_between(target, item);
             }
         }
         if let ModuleRef::Runtime(module) = definer
@@ -3653,14 +3670,8 @@ impl Reacher<'_, '_, '_> {
                 continue;
             }
             // The run searches these stars too, and the name of a file hides the same name behind its own stars.
-            for request in graph.requests(file) {
-                if let ModuleRef::File(star) = request.target
-                    && request.is_dynamic_star_export
-                    && graph.has_dynamic_names(star)
-                    && graph.lists_export(request.target, name, atoms)
-                {
-                    read(star, name);
-                }
+            for &(_, star) in graph.dynamic_stars_that_list(file, name) {
+                read(star, name);
             }
         }
     }

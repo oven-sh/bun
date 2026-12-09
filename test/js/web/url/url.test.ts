@@ -5,7 +5,6 @@ import assert from "node:assert";
 import { resolveObjectURL } from "node:buffer";
 import fs from "node:fs";
 import { join } from "node:path";
-import { domainToASCII, domainToUnicode } from "node:url";
 import util from "node:util";
 import {
   cannotHoldLongestString,

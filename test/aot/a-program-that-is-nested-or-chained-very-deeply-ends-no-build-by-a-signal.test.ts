@@ -174,7 +174,7 @@ test.concurrent(`every shape at ${shallow} levels, as the modules of one program
   expect({ stderr: built.stderr, exitCode: built.exitCode, signal: built.signal }).toEqual(succeeds);
   const [plain, compiled] = await Promise.all([ended([bunExe(), "./all.mjs"], cwd), ended([join(cwd, "all")], cwd)]);
   const stdout = modules.map(({ name, printed }) => `shape: ${name}\n${printed}`).join("");
-  expect({ ...plain, stderr: "" }).toEqual({ stdout, stderr: "", exitCode: 0, signal: null });
+  expect(plain).toEqual({ stdout, stderr: "", exitCode: 0, signal: null });
   expect(compiled).toEqual(plain);
 });
 

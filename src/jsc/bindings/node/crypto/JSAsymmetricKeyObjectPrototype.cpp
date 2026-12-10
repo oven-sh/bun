@@ -69,6 +69,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsAsymmetricKeyObjectPrototype_asymmetricKeyDetails, (J
     ASSERT(keyObject);
 
     // Node returns a freshly-built details object on every access.
+    JSC::EnsureStillAliveScope keepsKeyObject { keyObject };
     JSObject* keyDetails = keyObject->handle().asymmetricKeyDetails(globalObject, scope);
     RETURN_IF_EXCEPTION(scope, {});
 

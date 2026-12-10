@@ -542,10 +542,10 @@ JSC_DEFINE_CUSTOM_SETTER(jsCookiePrototypeSetter_value, (JSGlobalObject * lexica
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
-    JSC::EnsureStillAliveScope keepThisAlive { JSValue::decode(thisValue) };
     auto* thisObject = dynamicDowncast<JSCookie>(JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]]
         return throwThisTypeError(*lexicalGlobalObject, throwScope, "Cookie"_s, "value"_s);
+    JSC::EnsureStillAliveScope keepsThisObject { thisObject };
     auto& impl = thisObject->wrapped();
     auto value = convert<IDLUSVString>(*lexicalGlobalObject, JSValue::decode(encodedValue));
     RETURN_IF_EXCEPTION(throwScope, false);
@@ -568,10 +568,10 @@ JSC_DEFINE_CUSTOM_SETTER(jsCookiePrototypeSetter_domain, (JSGlobalObject * lexic
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
-    JSC::EnsureStillAliveScope keepThisAlive { JSValue::decode(thisValue) };
     auto* thisObject = dynamicDowncast<JSCookie>(JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]]
         return throwThisTypeError(*lexicalGlobalObject, throwScope, "Cookie"_s, "domain"_s);
+    JSC::EnsureStillAliveScope keepsThisObject { thisObject };
     auto& impl = thisObject->wrapped();
     auto value = convert<IDLUSVString>(*lexicalGlobalObject, JSValue::decode(encodedValue));
     RETURN_IF_EXCEPTION(throwScope, false);
@@ -594,10 +594,10 @@ JSC_DEFINE_CUSTOM_SETTER(jsCookiePrototypeSetter_path, (JSGlobalObject * lexical
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
-    JSC::EnsureStillAliveScope keepThisAlive { JSValue::decode(thisValue) };
     auto* thisObject = dynamicDowncast<JSCookie>(JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]]
         return throwThisTypeError(*lexicalGlobalObject, throwScope, "Cookie"_s, "path"_s);
+    JSC::EnsureStillAliveScope keepsThisObject { thisObject };
     auto& impl = thisObject->wrapped();
     auto value = convert<IDLUSVString>(*lexicalGlobalObject, JSValue::decode(encodedValue));
     RETURN_IF_EXCEPTION(throwScope, false);
@@ -632,7 +632,6 @@ JSC_DEFINE_CUSTOM_SETTER(jsCookiePrototypeSetter_expires, (JSGlobalObject * lexi
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
-    JSC::EnsureStillAliveScope keepThisAlive { JSValue::decode(thisValue) };
     auto* thisObject = dynamicDowncast<JSCookie>(JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]]
         return throwThisTypeError(*lexicalGlobalObject, throwScope, "Cookie"_s, "expires"_s);
@@ -685,10 +684,10 @@ JSC_DEFINE_CUSTOM_SETTER(jsCookiePrototypeSetter_sameSite, (JSGlobalObject * lex
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
-    JSC::EnsureStillAliveScope keepThisAlive { JSValue::decode(thisValue) };
     auto* thisObject = dynamicDowncast<JSCookie>(JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]]
         return throwThisTypeError(*lexicalGlobalObject, throwScope, "Cookie"_s, "sameSite"_s);
+    JSC::EnsureStillAliveScope keepsThisObject { thisObject };
     auto& impl = thisObject->wrapped();
 
     auto sameSiteStr = convert<IDLUSVString>(*lexicalGlobalObject, JSValue::decode(encodedValue));
@@ -755,10 +754,10 @@ JSC_DEFINE_CUSTOM_SETTER(jsCookiePrototypeSetter_maxAge, (JSGlobalObject * lexic
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
-    JSC::EnsureStillAliveScope keepThisAlive { JSValue::decode(thisValue) };
     auto* thisObject = dynamicDowncast<JSCookie>(JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]]
         return throwThisTypeError(*lexicalGlobalObject, throwScope, "Cookie"_s, "maxAge"_s);
+    JSC::EnsureStillAliveScope keepsThisObject { thisObject };
     auto& impl = thisObject->wrapped();
     if (JSValue::decode(encodedValue).isUndefinedOrNull()) {
         impl.setMaxAge(std::numeric_limits<double>::quiet_NaN());

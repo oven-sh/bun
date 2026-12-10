@@ -1134,6 +1134,11 @@ Server.prototype[kRealListen] = function (
         connectHead?: Buffer,
         isPipelinedDispatch?: boolean,
       ) {
+        if (tls && !socket[kStopParsingOnCloseListener] && hasPendingWriteCallback(socket)) {
+          socket.destroy();
+          return;
+        }
+
         // An earlier response is still owed on this connection.
         let pipeline;
         if (isPipelinedDispatch) {
@@ -1435,6 +1440,7 @@ function applyServerCustomOptions(server: Server) {
     SocketClass,
     attachConnection,
     attachSecureConnection,
+    attachUnparsedConnection,
   );
   // The native side keeps the async context it's called in for every handler. What a socket emits runs in nobody's AsyncLocalStorage store, as in Node.
   const frame = AsyncContextFrame.current();
@@ -2597,6 +2603,7 @@ function attachConnection(server: Server, socket) {
   if (socket.encrypted) {
     // The native SNI dispatch asks the object in the handle's `data`, which is this socket.
     socket._SNICallback = server._SNICallback;
+    noWriteCallback ??= socket._writableState.writecb;
     socket.resetAndDestroy = resetAndDestroyNotTCP;
   } else {
     if (server[kListenerGeneration]?.isUnix) socket.resetAndDestroy = resetAndDestroyNotTCP;
@@ -2610,7 +2617,31 @@ function attachSecureConnection(server: Server, socket) {
   // What the peer's FIN ends is uWS's decision while it parses the connection, as on a plain one.
   socket.allowHalfOpen = true;
   socket[kSharesWrites] = true;
+  socket.end = nativeSocketEnd;
   nativeConnectionListener(server, socket);
+}
+
+function attachUnparsedConnection(server: Server, socket) {
+  if (socket[kHandle] === undefined) return;
+  // For the timeouts and closeAllConnections().
+  server[kTrackedConnections].add(socket);
+  leaveUnparsed(socket);
+}
+
+function leaveUnparsed(socket) {
+  if (!socket[kHandedOff]) socket[kHandle]?.stopParsing();
+}
+
+// What a Writable holds as the callback of a write() that has none.
+let noWriteCallback;
+function hasPendingWriteCallback(socket) {
+  const state = socket._writableState;
+  if (state.writecb !== noWriteCallback) return true;
+  const buffered = state.getBuffer();
+  for (let i = 0; i < buffered.length; i++) {
+    if (buffered[i].callback !== noWriteCallback) return true;
+  }
+  return false;
 }
 
 // https://github.com/nodejs/node/blob/v26.5.0/lib/net.js#L826-L829
@@ -2716,6 +2747,13 @@ function nativeSocketOnResume(this: any) {
 }
 function onSocketPause(this: any) {
   this._handle?.pause();
+}
+
+// _final waits for the writes ahead of it. As behind the FIN, no request follows meanwhile.
+function nativeSocketEnd(this: any) {
+  NetSocket.prototype.end.$apply(this, arguments);
+  if (this._writableState.writing && this.parser?.incoming?.complete !== false) leaveUnparsed(this);
+  return this;
 }
 
 // Without net.Socket's tick: what the response writes after socket.end() is dropped, as in Node, where both share the socket's Writable.

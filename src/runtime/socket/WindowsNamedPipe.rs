@@ -645,12 +645,6 @@ impl Transport for WindowsNamedPipe {
         }
     }
 
-    fn abandon_reads(&self) {
-        if let Some(wrapper) = self.wrapper_ref() {
-            wrapper.shutdown_read();
-        }
-    }
-
     fn flush(&self) {
         if let Some(w) = self.wrapper_ref() {
             w.flush(&mut &*self);

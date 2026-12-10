@@ -2218,11 +2218,6 @@ static int ssl_close_waits_for_peer(struct us_socket_t *s) {
          (us_internal_socket_can_raw_write(s) || s->ssl_close_sent_fin) && !s->ssl_shutdown_after_spill && !s->ssl_fatal_error;
 }
 
-/* A forceful close waits for the spill alone. Its owner let go, so nothing more is read for it. */
-static int ssl_reads_are_over(struct us_socket_t *s) {
-  return s->ssl_close_after_spill && s->ssl_pending_close_code == LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN;
-}
-
 /* Nothing waits for a lingering close, and Windows resets the sockets of a process that exits unless they were shut down. */
 static void ssl_send_lingering_fin(struct us_socket_t *s) {
   if (!s->lingering || s->ssl_spilled || !us_internal_socket_can_raw_write(s)) return;
@@ -2633,6 +2628,12 @@ struct us_socket_t *us_internal_ssl_on_writable(struct us_socket_t *s) {
   return s;
 }
 
+/* A forceful close ends the reads for its owner. */
+static struct us_socket_t *ssl_dispatch_read(struct us_socket_t *s, char *output, int read) {
+  if (s->ssl_close_after_spill && s->ssl_pending_close_code == LIBUS_SOCKET_CLOSE_CODE_FAST_SHUTDOWN) return s;
+  return us_dispatch_data(s, output, read);
+}
+
 /* The flight that SSL_read sealed stays held across the report, so what the owner writes there leaves with it. NULL once `s` is gone. */
 static struct us_socket_t *ssl_report_finished_handshake(struct us_socket_t *s, struct loop_ssl_data *loop_ssl_data,
                                                          int retry_parked_write) {
@@ -2666,8 +2667,8 @@ static struct us_socket_t *ssl_fail_established_session(struct us_socket_t *s, s
   s->ssl_handshake_state = HANDSHAKE_COMPLETED;
   ssl_flush_pending_events(s);
   if (ssl_gone(s)) return NULL;
-  if (read && !ssl_reads_are_over(s)) {
-    s = us_dispatch_data(s, output, read);
+  if (read) {
+    s = ssl_dispatch_read(s, output, read);
     if (!s || ssl_gone(s)) return NULL;
   }
   s->ssl_fatal_error = 1;
@@ -2711,7 +2712,6 @@ struct us_socket_t *us_internal_ssl_on_data(struct us_socket_t *socket, char *da
   loop_ssl_data->ssl_read_input_length = length;
 
   if (us_socket_is_closed(s)) return NULL;
-  if (ssl_reads_are_over(s)) return s;
   /* Neither SENT_SHUTDOWN (TLS half-close from `socket.shutdown()` / node:tls
    * `_final`) nor a sent FIN (POLL_TYPE_SOCKET_SHUT_DOWN) may skip the read
    * loop: a half-closed socket still reads. The peer may have application
@@ -2810,8 +2810,8 @@ restart:
            * decrypted data, then the EOF. */
           ssl_flush_pending_events(s);
           if (ssl_gone(s)) return NULL;
-          if (read && !ssl_reads_are_over(s)) {
-            s = us_dispatch_data(s, output, read);
+          if (read) {
+            s = ssl_dispatch_read(s, output, read);
             if (!s || ssl_gone(s)) return NULL;
           }
           /* close_notify only closed the PEER's write side; when it rides in
@@ -2889,8 +2889,7 @@ restart:
          * clobber pending ciphertext. */
         ssl_flush_pending_events(s);
         if (ssl_gone(s)) return NULL;
-        if (ssl_reads_are_over(s)) return s;
-        s = us_dispatch_data(s, output, read);
+        s = ssl_dispatch_read(s, output, read);
         if (!s || ssl_gone(s)) return NULL;
         break;
       }
@@ -2915,10 +2914,8 @@ restart:
        * JS the session handler runs. */
       ssl_flush_pending_events(s);
       if (ssl_gone(s)) return NULL;
-      if (ssl_reads_are_over(s)) return s;
-      s = us_dispatch_data(s, output, read);
+      s = ssl_dispatch_read(s, output, read);
       if (!s || ssl_gone(s)) return NULL;
-      if (ssl_reads_are_over(s)) return s;
       loop_ssl_data->ssl_read_input = saved_input;
       loop_ssl_data->ssl_read_input_length = saved_length;
       loop_ssl_data->ssl_read_input_offset = saved_offset;

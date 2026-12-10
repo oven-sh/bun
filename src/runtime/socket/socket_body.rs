@@ -1830,11 +1830,9 @@ impl<const SSL: bool> NewSocket<SSL> {
         // `REJECTED` is set before the callback runs so no write path can
         // deliver application data to a peer that is about to be rejected —
         // including the raw twin of an `upgradeTLS` pair, which shares the fd.
-        self.update_flags(|f| {
-            f.set(Flags::AUTHORIZED, authorized && !verify_failed);
-            f.set(Flags::REJECTED, transport_unusable);
-        });
+        self.update_flags(|f| f.set(Flags::AUTHORIZED, authorized && !verify_failed));
         if transport_unusable {
+            self.update_flags(|f| f.insert(Flags::REJECTED));
             if let Some(twin) = self.twin.cloned() {
                 twin.update_flags(|f| f.insert(Flags::REJECTED));
             }
@@ -2208,6 +2206,10 @@ impl<const SSL: bool> NewSocket<SSL> {
         if !self.has_handlers() {
             return false;
         }
+        // As in the write paths.
+        if SSL && self.flags.get().contains(Flags::REJECTED) {
+            return false;
+        }
         self.bytes_read
             .set(self.bytes_read.get() + data.len() as u64);
         true
@@ -2455,7 +2457,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         let socket = self.socket.get();
         !socket.is_shutdown()
             && !socket.is_closed()
-            // The program closed it. `data` still comes while the TLS layer sends what it holds.
+            // The program ended it, and the TLS layer still sends what it holds.
             && self.closing.get().is_detached()
             && !(SSL && self.flags.get().contains(Flags::REJECTED))
     }
@@ -2924,7 +2926,23 @@ impl<const SSL: bool> NewSocket<SSL> {
         let _ = self.internal_flush();
     }
 
+    /// A forceful close ends the reads of a socket that is already detached, and of the TLS half over it.
+    fn drop_reads_if_detached(&self) {
+        if SSL && self.socket.get().is_detached() {
+            self.update_flags(|f| f.insert(Flags::REJECTED));
+            if self.flags.get().contains(Flags::BYPASS_TLS)
+                && let Some(tls_half) = self.closing.get().ext::<SocketOwnerRef<Self, SSL>>()
+            {
+                // SAFETY: as in `tls_half_waits_to_send_tail`.
+                unsafe {
+                    (*tls_half).with_owner(|tls| tls.update_flags(|f| f.insert(Flags::REJECTED)))
+                };
+            }
+        }
+    }
+
     pub(crate) fn terminate(&self, _: &mut JsScope<'_>) {
+        self.drop_reads_if_detached();
         self.close_and_detach(uws::CloseCode::Failure);
         // Over TCP only the wait ends: the kernel has the whole tail and goes on delivering it.
         let code = if SSL {
@@ -2955,6 +2973,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         if !SSL && !self.closing.get().is_detached() {
             return self.js_unref();
         }
+        self.drop_reads_if_detached();
         let socket = self.socket.get();
         // `_handle.close()` is the net.Socket `_destroy()` path. Node closes the fd
         // with no close_notify (crypto_tls.cc sends the alert only from DoShutdown,
@@ -3408,8 +3427,9 @@ bitflags::bitflags! {
         /// `us_socket_raw_write` (bypassing the SSL layer) so node:net can pipe
         /// pre-handshake bytes / read the underlying TCP stream.
         const BYPASS_TLS           = 1 << 9;
-        /// The peer failed verification under an enforcing policy: the socket
-        /// refuses writes and is closed right after the handshake callback.
+        /// The socket refuses writes and delivers no data until it connects again. Set by a
+        /// handshake that failed or that the policy refused, and by a forceful close of a
+        /// detached socket.
         const REJECTED             = 1 << 10;
         const REJECT_UNAUTHORIZED  = 1 << 12;
         /// Set only by the node:net / node:tls socket constructors: their JS

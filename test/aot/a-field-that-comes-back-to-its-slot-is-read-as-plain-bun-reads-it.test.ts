@@ -55,6 +55,29 @@ run(3000, true);
 function toggle(o, n) { let s = 0; for (let i = 0; i < n; i++) { o.x = -0; s += 1 / o.x; o.x = i; s += o.x; o.y = "a"; s += o.y.length; o.y = i; s += o.y; } return s; }
 const many = Array.from({ length: 50 }, (_, i) => new P(i)); let total = 0;
 for (let k = 0; k < 400; k++) for (const o of many) { const q = toggle(o, 3); if (q !== -Infinity) total++; total += o.sum() | 0; }
+class Counts { i = 0; j = 0; k = 0; s = "t"; sum() { let r = 0; for (let t = 0; t < 4; t++) { this.i = (this.i + 1) & 1023; r = (r + this.i + this.j + this.k + this.s.length) | 0; } return r; } }
+function leave(o, n, v) { if (n === 0) o.i = v; else if (n === 1) o.j = v; else o.k = v; }
+for (let t = 0; t < 6000; t++) {
+  const o = t % 3 ? new Counts() : Object.assign(new Counts(), { i: -0, j: -0, before: 1 });
+  for (let k = 0, n = 2 + rnd(6); k < n; k++) {
+    try {
+      const name = "ijk"[rnd(3)];
+      switch (rnd(12)) {
+        case 0: case 1: case 2: case 3: leave(o, rnd(3), odd[rnd(4)]); break;
+        case 4: case 5: leave(o, rnd(3), rnd(9)); break;
+        case 6: o["more" + rnd(3)] = rnd(5); break;
+        case 7: o[Symbol.iterator] = rnd(5); break;
+        case 8: delete o["more" + rnd(3)]; break;
+        case 9: if (!rnd(3)) Object.defineProperty(o, name, { get() { return 7; }, configurable: true, enumerable: true }); else if (rnd(2)) Object.defineProperty(o, name, { value: rnd(4), writable: false, configurable: true, enumerable: true }); break;
+        case 10: if (!rnd(4)) Object.freeze(o); else if (!rnd(3)) delete o[name]; break;
+        case 11: mix(show(o.sum())); break;
+      }
+    } catch (e) { mix(e.constructor.name); }
+  }
+  for (const n of t & 1 ? [0, 1, 2] : [2, 0, 1]) { try { leave(o, n, rnd(9)); } catch (e) { mix(e.constructor.name); } mix(look(o)); }
+  try { mix(show(o.sum())); mix(show(o.sum())); leave(o, rnd(3), -0); mix(look(o)); mix(look({ ...o })); } catch (e) { mix(e.constructor.name); }
+  if (t % 1000 === 0) console.log(t, out, look(o));
+}
 console.log(total, many.map(look).join("|").length, out);
 `;
 

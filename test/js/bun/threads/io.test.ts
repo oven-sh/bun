@@ -47,6 +47,7 @@ describe.concurrent("I/O on threads", () => {
       "synchronous fs": perThread(i => `${i},xy ${i}xy 3 b,file ${i}/missing`),
       "asynchronous fs": perThread(i => `${i}${i}${i}${i}`),
       "fs.watch": perThread(i => `file${i}`),
+      "path changes after it is validated": "whole",
       "readSync into WebAssembly memory": [0, 97, 98, 99, 0, 97, 98, 0],
       "collects during spawnSync": [7, 7],
       "collects during calls that do not end": true,

@@ -1,8 +1,7 @@
-use bun_core::js_threads;
 use bun_jsc::bindgen::{JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::call_frame::ArgumentsSlice;
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_jsc::{JSGlobalObject, JSPromise, JSValue, JsResult, SysErrorJsc as _};
+use bun_jsc::{JSGlobalObject, JSPromise, JSValue, JsResult, SysErrorJsc as _, js_threads};
 use bun_sys::Maybe;
 use bun_sys_jsc::SystemErrorJsc as _;
 

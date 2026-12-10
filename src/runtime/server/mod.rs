@@ -302,6 +302,9 @@ pub(crate) struct NewServer<const SSL: bool> {
 
     pub(crate) inspector_server_id: core::cell::Cell<jsc::DebuggerId>,
 
+    /// Only with threads. Set before there is a wrapper.
+    shared_location: OnceCell<Box<server_body::Location>>,
+
     /// Callbacks for the `ws` package's sockets, set by its first upgrade on this server. Boxed
     /// because every such `ServerWebSocket` points at it. The wrapper's `wsPackageHandlers` slot
     /// keeps the callbacks alive.
@@ -1300,6 +1303,7 @@ impl<const SSL: bool> NewServer<SSL> {
             on_clienterror: core::cell::Cell::new(JSValue::ZERO),
             node_socket_config: JsCell::new(None),
             inspector_server_id: core::cell::Cell::new(jsc::DebuggerId::init(0)),
+            shared_location: OnceCell::new(),
             ws_package_handler: JsCell::new(None),
             _pin: core::marker::PhantomPinned,
         });

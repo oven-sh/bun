@@ -104,6 +104,13 @@ function exclusively<T>(fn: () => T): T {
   }
 }
 
+/** Whether another thread made `fn`, which then calls it. An event of process.stdout reaches the pipes of every thread. */
+function leavesCallToItsThread(fn: (argument?: any) => void, argument?: unknown): boolean {
+  if (!isOfAnotherThread(fn)) return false;
+  callOnThreadOf(fn, () => fn(argument));
+  return true;
+}
+
 /** For what goes on working from an event loop, where no Lock of the program can cover it. */
 function checkOwner(object: unknown, what: string): void {
   if (isOfAnotherThread(object) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, object as object))
@@ -122,6 +129,7 @@ export default {
   onSpawnedThread,
   isOfAnotherThread,
   callOnThreadOf,
+  leavesCallToItsThread,
   spawnedThread,
   ofThread,
   perThread,

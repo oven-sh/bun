@@ -6,7 +6,7 @@ import { readFile } from "node:fs/promises";
 const range = (length: number) => Array.from({ length }, (_, index) => index);
 const turn = () => new Promise(resolve => setImmediate(resolve));
 const where = (thread: Thread<unknown>) => (Thread.current === thread ? "here" : "elsewhere");
-const once = (event: string) => new Promise(resolve => process.once(event, resolve));
+const once = (event: string) => new Promise<void>(resolve => process.once(event, () => resolve()));
 
 // Other threads finish their turns before each handler is added.
 function handleInSameTurn() {

@@ -115,3 +115,35 @@ test.concurrent("Bun.file().text() reports a relative path as written inside the
     exitCode: 0,
   });
 });
+
+// `Dir` reads through a function of the binding of its own, which has to report errors as `readdirSync` does.
+test.concurrent("a Dir reports a path below an embedded file as readdirSync does", async () => {
+  using dir = tempDir("compile-embedded-root-dir-error", {
+    "asset.txt": "hello asset",
+    "main.ts": `
+      import fs from "node:fs";
+      import { basename, dirname } from "node:path";
+      import asset from "./asset.txt" with { type: "file" };
+      process.chdir(dirname(asset));
+      const below = basename(asset) + "/below";
+      const report = ({ code, path }) => ({ code, path: path === below ? "as written" : path });
+      const reportSync = run => { try { run(); return "fine"; } catch (error) { return report(error); } };
+      // A handle other than 1 skips the check of the path in the constructor.
+      console.log(JSON.stringify({
+        readdirSync: reportSync(() => fs.readdirSync(below, { withFileTypes: true })),
+        dirReadSync: reportSync(() => new fs.Dir(3, below).readSync()),
+        dirRead: await new fs.Dir(3, below).read().then(() => "fine", report),
+      }));
+    `,
+  });
+  const executable = join(String(dir), isWindows ? "main.exe" : "main");
+  const build = await runCommand([bunExe(), "build", "--compile", "main.ts", "--outfile", executable], String(dir));
+  expect(build).toMatchObject({ exitCode: 0 });
+  const { stdout, stderr, exitCode } = await runCommand([executable], String(dir));
+  const expected = { code: isWindows ? "ENOENT" : "ENOTDIR", path: "as written" };
+  expect({ result: JSON.parse(stdout || "null"), stderr, exitCode }).toEqual({
+    result: { readdirSync: expected, dirReadSync: expected, dirRead: expected },
+    stderr: "",
+    exitCode: 0,
+  });
+});

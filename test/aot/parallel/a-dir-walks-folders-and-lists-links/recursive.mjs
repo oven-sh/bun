@@ -11,11 +11,10 @@ try {
   fs.writeFileSync(path.join(top, "outside", "secret.txt"), "x");
   fs.writeFileSync(path.join(root, "inside.txt"), "x");
   fs.writeFileSync(path.join(root, "sub", "a.txt"), "x");
-  if (process.platform !== "win32") {
-    fs.symlinkSync(path.join(top, "outside"), path.join(root, "link"));
-    fs.symlinkSync("..", path.join(root, "sub", "up"));
-    fs.symlinkSync("self", path.join(root, "self"));
-  }
+  // On Windows a junction is a link to a folder that needs no privilege. Elsewhere the type is ignored.
+  fs.symlinkSync(path.join(top, "outside"), path.join(root, "link"), "junction");
+  fs.symlinkSync(root, path.join(root, "sub", "up"), "junction");
+  if (process.platform !== "win32") fs.symlinkSync("self", path.join(root, "self"));
   const below = entry => path.relative(root, path.join(entry.parentPath, entry.name)).replaceAll("\\", "/");
 
   const sync = fs.opendirSync(root, { recursive: true });

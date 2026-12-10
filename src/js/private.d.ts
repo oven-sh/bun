@@ -1828,6 +1828,8 @@ declare namespace $Node {
       length?: number,
       position?: number | bigint | null,
     ): Promise<number>;
+    /** `readdir` for `Dir.read`: a recursive walk lists a symlink to a directory and does not enter it. */
+    readdirNoFollow(path: PathLike, options: ReaddirOptions & { withFileTypes: true }): Promise<Dirent[]>;
     readdir(path: PathLike): Promise<string[]>;
     readdir(path: PathLike, options: ReaddirOptions & { withFileTypes: true }): Promise<Dirent[]>;
     readdir(
@@ -1943,7 +1945,7 @@ declare namespace $Node {
     mkdtempSync(prefix: PathLike, options?: TextEncodingOption): string;
     mkdtempSync(prefix: PathLike, options: EncodingOption | undefined): string | Buffer;
     openSync(path: PathLike, flags?: string | number, mode?: number | string): number;
-    /** `readdirSync` for `Dir.readSync`: a recursive walk lists a symlink to a directory and does not enter it. */
+    /** `readdirSync` for `Dir.readSync`, as `readdirNoFollow`. */
     readdirNoFollowSync(path: PathLike, options: ReaddirOptions & { withFileTypes: true }): Dirent[];
     readdirSync(path: PathLike): string[];
     readdirSync(path: PathLike, options: ReaddirOptions & { withFileTypes: true }): Dirent[];

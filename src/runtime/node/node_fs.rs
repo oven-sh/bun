@@ -3382,9 +3382,9 @@ pub(crate) mod args {
         pub(crate) encoding: Encoding,
         pub(crate) with_file_types: bool,
         pub(crate) recursive: bool,
-        /// Whether a recursive walk enters a symlink to a directory. `fs.readdir` does. node's `Dir` and its
-        /// `fs.promises.readdir` with `withFileTypes` recurse on `dirent.isDirectory()`, which lists the symlink and stops.
-        /// No argument of JavaScript sets it: the binding does, for those two.
+        /// Whether a recursive walk enters a symlink to a directory. Every `fs.readdir` does. node's `Dir` recurses on
+        /// `dirent.isDirectory()`, which lists the symlink and stops. No argument of JavaScript sets it: the binding
+        /// does, for `Dir`.
         pub(crate) follow_symlinks: bool,
     }
     impl Readdir<'_> {

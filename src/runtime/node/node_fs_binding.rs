@@ -245,7 +245,16 @@ impl Binding {
     /// `callAsync(.readdir)` — `args.recursive` selects
     /// `AsyncReaddirRecursiveTask` instead of the generic `AsyncFSTask`.
     pub(crate) fn readdir(&self, cx: &mut JsScope<'_>, args: &[JsLocal<'_>]) -> JsResult<JSValue> {
-        self.run_readdir(cx, args, AsyncArm::Promise)
+        self.run_readdir(cx, args, AsyncArm::Promise, true)
+    }
+
+    /// `readdir` for `Dir.read`: a recursive walk lists a symlink to a directory and does not enter it.
+    pub(crate) fn readdir_no_follow(
+        &self,
+        cx: &mut JsScope<'_>,
+        args: &[JsLocal<'_>],
+    ) -> JsResult<JSValue> {
+        self.run_readdir(cx, args, AsyncArm::Promise, false)
     }
 
     pub(crate) fn readdir_cb(
@@ -253,7 +262,7 @@ impl Binding {
         cx: &mut JsScope<'_>,
         args: &[JsLocal<'_>],
     ) -> JsResult<JSValue> {
-        self.run_readdir(cx, args, AsyncArm::Callback)
+        self.run_readdir(cx, args, AsyncArm::Callback, true)
     }
 
     fn run_readdir(
@@ -261,6 +270,7 @@ impl Binding {
         cx: &mut JsScope<'_>,
         args: &[JsLocal<'_>],
         arm: AsyncArm,
+        follow_symlinks: bool,
     ) -> JsResult<JSValue> {
         let cx = cx.js_thread();
         let global = cx.global();
@@ -271,11 +281,7 @@ impl Binding {
                 return reject_before_schedule(global, callback, error);
             }
         };
-        // `fs.promises.readdir` and `Dir.read` call this arm. With `withFileTypes` node lists a symlink to a directory
-        // and stops for both. Its callback `fs.readdir` enters the symlink.
-        if matches!(arm, AsyncArm::Promise) && rd_args.with_file_types {
-            rd_args.follow_symlinks = false;
-        }
+        rd_args.follow_symlinks = follow_symlinks;
         let vm: &VirtualMachine = global.bun_vm();
         // /$bunfs/ is in-memory; readdir_inner handles it (recursive included).
         let is_bunfs = bun_standalone_graph::Graph::get_ref()
@@ -429,7 +435,9 @@ impl Binding {
     ) -> JsResult<JSValue> {
         run_sync_with::<ret::Readdir, args::Readdir<'static>>(cx, args, |args| {
             args.follow_symlinks = false;
-            self.node_fs.with_mut(|nfs| nfs.readdir(args, Flavor::Sync))
+            self.node_fs.with_mut(|nfs| {
+                NodeFS::dispatch::<_, _, { NodeFSFunctionEnum::Readdir }>(nfs, args, Flavor::Sync)
+            })
         })
     }
 }

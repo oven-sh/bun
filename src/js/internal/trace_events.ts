@@ -564,6 +564,7 @@ function installFsInstrumentation() {
     read: ["read"],
     readFile: ["open", "fstat", "read", "close"],
     readdir: ["scandir"],
+    readdirNoFollow: ["scandir"],
     readlink: ["readlink"],
     realpath: ["realpath"],
     realpathNative: ["realpath"],

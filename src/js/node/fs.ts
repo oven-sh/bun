@@ -1141,7 +1141,7 @@ class Dir {
     if (this.#pendingCount > 0) throw this.#dirConcurrentError();
 
     // node's Dir recurses on dirent.isDirectory(): a symlink to a directory is listed, not entered.
-    // The promise readdir of the binding does the same with withFileTypes (#readOp below).
+    // fs.readdir enters it, so Dir has a readdir of its own in the binding.
     let entries = (this.#entries ??= fs.readdirNoFollowSync(this.#path, {
       withFileTypes: true,
       encoding: this.#options?.encoding,
@@ -1171,7 +1171,7 @@ class Dir {
     const entries = this.#entries;
     if (entries) return this.#entriesIdx < entries.length ? entries[this.#entriesIdx++] : null;
     return fs
-      .readdir(this.#path, {
+      .readdirNoFollow(this.#path, {
         withFileTypes: true,
         encoding: this.#options?.encoding,
         recursive: this.#options?.recursive,

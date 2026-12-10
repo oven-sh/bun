@@ -101,6 +101,11 @@ impl HTMLProcessorHandler for HTMLLoader<'_, '_> {
             return;
         }
 
+        if loader == Loader::Empty && import_record.kind != bun_ast::ImportKind::Url {
+            element.remove();
+            return;
+        }
+
         if self.linker.dev_server.is_some() {
             if !unique_key_for_additional_files.is_empty() {
                 set_attribute(element, url_attribute, unique_key_for_additional_files);

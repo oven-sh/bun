@@ -131,6 +131,7 @@ impl FileFinder {
         let mut resolver = SetForScope::new(&mut self.0, |it| &mut it.log, log);
         let kind = import_kind(search.kind);
         resolver.prefer_module_field = search.prefers_module_field;
+        resolver.care_about_path_attributes = true;
         resolver.esm_failure = None;
         let mut directory =
             bun_paths::Path::from(&bun_paths::to_native(to_native(search.directory)));
@@ -141,7 +142,7 @@ impl FileFinder {
             kind,
             GlobalCache::disable,
         );
-        let failure = resolver.esm_failure.take();
+        let failure = resolver.esm_failure.take().map(|it| it.status());
         let result = match result {
             ResultUnion::Success(result) => result,
             ResultUnion::Failure(_) | ResultUnion::NotFound => {

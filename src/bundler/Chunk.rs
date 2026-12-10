@@ -3,13 +3,12 @@ use core::fmt;
 use core::num::NonZeroU32;
 use core::sync::atomic::Ordering;
 use std::borrow::Cow;
-use std::io::Write as _;
 
 use bun_alloc::AllocError;
 use bun_ast::ImportKind;
 use bun_ast::{Ref, Stmt};
 use bun_collections::{ArrayHashMap, AutoBitSet, VecExt, index_sort};
-use bun_core::{FeatureFlags, Output};
+use bun_core::Output;
 // Note: `bun.ast.Index` is mirrored as both `crate::Index`
 // (`bun_ast::Index`) and `bun_ast::Index` via a
 // TYPE_ONLY split. `CssImportOrderKind::SourceIndex` carries the js_parser
@@ -49,13 +48,7 @@ pub struct Chunk<'a> {
     /// Like `unique_key`, but replaced with `id()` rather than the chunk's path.
     pub(crate) id_key: &'a [u8],
 
-    /// Maps source index to bytes contributed to this chunk's output (for metafile).
-    /// The value is updated during parallel chunk generation to track bytesInOutput.
-    /// CONCURRENCY: the key set is frozen before codegen starts; worker threads
-    /// only `fetch_add` the per-source counters (see
-    /// `generate_compile_result_for_{js,css}_chunk`), so the value type is
-    /// `AtomicUsize` rather than `usize` to avoid materializing aliased `&mut`.
-    pub(crate) files_with_parts_in_chunk: ArrayHashMap<IndexInt, core::sync::atomic::AtomicUsize>,
+    pub(crate) files_with_parts_in_chunk: ArrayHashMap<IndexInt, ()>,
 
     /// We must not keep pointers to this type until all chunks have been allocated.
     pub(crate) entry_bits: AutoBitSet,
@@ -73,6 +66,8 @@ pub struct Chunk<'a> {
     pub entry_point: EntryPoint,
 
     pub(crate) output_source_map: source_map::SourceMapPieces,
+    /// The contents of the `.LEGAL.txt` file.
+    pub(crate) external_legal_comments: Box<[u8]>,
 
     pub intermediate_output: IntermediateOutput,
     pub(crate) isolated_hash: u64,
@@ -124,6 +119,7 @@ impl Default for Chunk<'_> {
             content: Content::default(),
             entry_point: EntryPoint::default(),
             output_source_map: source_map::SourceMapPieces::default(),
+            external_legal_comments: Box::default(),
             intermediate_output: IntermediateOutput::default(),
             isolated_hash: u64::MAX,
             renamer: bun_renamer::ChunkRenamer::default(),
@@ -180,13 +176,25 @@ impl<'a> Chunk<'a> {
     }
 
     /// Returns the HTML closing tag that must be escaped when this chunk's content
-    /// is inlined into a standalone HTML file (e.g. "</script" for JS, "</style" for CSS).
+    /// is inlined into a standalone HTML file (e.g. "/script" for JS, "/style" for CSS).
     pub(crate) fn closing_tag_for_content(&self) -> &'static [u8] {
         match self.content {
-            Content::Javascript(_) => b"</script",
-            Content::Css(_) => b"</style",
+            Content::Javascript(_) => b"/script",
+            Content::Css(_) => b"/style",
             Content::Html => unreachable!(),
         }
+    }
+
+    /// This chunk's `content` as the text of an element of a standalone HTML file.
+    fn escape_for_html<'c>(&self, content: &'c [u8]) -> std::borrow::Cow<'c, [u8]> {
+        let mut text = strings::escape_closing_tag(content, self.closing_tag_for_content());
+        // After "<!--" and "<script", no "</script>" ends the element until there is a "-->".
+        if matches!(self.content, Content::Javascript(_))
+            && strings::last_index_of(content, b"<!--") > strings::last_index_of(content, b"-->")
+        {
+            text.to_mut().extend_from_slice(b"\n//-->");
+        }
+        text
     }
 
     pub(crate) fn get_js_chunk_for_html<'c>(
@@ -317,8 +325,6 @@ pub enum ReferencePathStyle {
     ImporterRelative,
     /// The outdir, wherever the emitting chunk lands (`bun build --compile`).
     OutdirRelative,
-    /// `ImporterRelative`, but never a URL.
-    Metafile,
 }
 
 impl ReferencePathStyle {
@@ -339,8 +345,8 @@ impl ReferencePathStyle {
 }
 
 /// Whether `code()` records how far each path it writes moves the text after it
-/// (`CodeResult::shifts`, which the chunk's source map is corrected with) and
-/// appends the `//# debugId` comment. Only wanted for a chunk that gets a map.
+/// (`CodeResult::shifts`, which the chunk's source map is corrected with).
+/// Only wanted for a chunk that gets a map.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SourceMapShiftTracking {
     Disabled,
@@ -388,49 +394,6 @@ impl IntermediateOutput {
         // mimalloc serves large allocations via mmap already, so the global
         // allocator suffices (see `alloc_buf`).
         &()
-    }
-
-    /// Count occurrences of a closing HTML tag (e.g. `</script`, `</style`) in content.
-    /// Used to calculate the extra bytes needed when escaping `</` → `<\/`.
-    fn count_closing_tags(content: &[u8], close_tag: &[u8]) -> usize {
-        let tag_suffix = &close_tag[2..];
-        let mut count: usize = 0;
-        let mut remaining = content;
-        while let Some(idx) = strings::index_of(remaining, b"</") {
-            remaining = &remaining[idx + 2..];
-            if remaining.len() >= tag_suffix.len()
-                && strings::eql_case_insensitive_ascii_ignore_length(
-                    &remaining[..tag_suffix.len()],
-                    tag_suffix,
-                )
-            {
-                count += 1;
-                remaining = &remaining[tag_suffix.len()..];
-            }
-        }
-        count
-    }
-
-    /// Appends `content` to `dest`, with `</` replaced by `<\/` where it starts `close_tag`.
-    fn append_escaping_closing_tags(dest: &mut Vec<u8>, content: &[u8], close_tag: &[u8]) {
-        let tag_suffix = &close_tag[2..];
-        let mut remaining = content;
-        while let Some(idx) = strings::index_of(remaining, b"</") {
-            dest.extend_from_slice(&remaining[..idx]);
-            remaining = &remaining[idx + 2..];
-
-            if remaining.len() >= tag_suffix.len()
-                && strings::eql_case_insensitive_ascii_ignore_length(
-                    &remaining[..tag_suffix.len()],
-                    tag_suffix,
-                )
-            {
-                dest.extend_from_slice(b"<\\/");
-            } else {
-                dest.extend_from_slice(b"</");
-            }
-        }
-        dest.extend_from_slice(remaining);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -565,7 +528,7 @@ impl IntermediateOutput {
                     } else {
                         Path::relative(from_chunk_dir, file_path)
                     };
-                    chunk.escape_reference(path.into_portable(), reference_path_style, linker_graph)
+                    chunk.escape_reference(path.into_portable(), linker_graph)
                 };
 
                 let urls_for_css: &[&[u8]] = if standalone_chunk_contents.is_some() {
@@ -593,12 +556,7 @@ impl IntermediateOutput {
                                     QueryKind::Chunk => {
                                         if let Some(content) = scc[index].as_deref() {
                                             // Account for escaping </script or </style inside inline content.
-                                            // Each occurrence of the closing tag adds 1 byte (`</` → `<\/`).
-                                            count += content.len()
-                                                + Self::count_closing_tags(
-                                                    content,
-                                                    chunks[index].closing_tag_for_content(),
-                                                );
+                                            count += chunks[index].escape_for_html(content).len();
                                             continue;
                                         }
                                     }
@@ -662,21 +620,8 @@ impl IntermediateOutput {
                     *amt = count;
                 }
 
-                let debug_id_len = if enable_source_map_shifts && FeatureFlags::SOURCE_MAP_DEBUG_ID
-                {
-                    bun_core::fmt::count(format_args!(
-                        "\n//# debugId={}\n",
-                        source_map::DebugIDFormatter {
-                            id: chunk.isolated_hash
-                        }
-                    ))
-                } else {
-                    0
-                };
-
                 let arena = allocator_to_use.unwrap_or_else(|| Self::allocator_for_size(count));
-                let total_len = count + debug_id_len;
-                let mut total_buf = alloc_buf(*arena, total_len)?;
+                let mut total_buf = alloc_buf(*arena, count)?;
 
                 for piece in pieces.slice() {
                     let data = piece.data();
@@ -739,10 +684,8 @@ impl IntermediateOutput {
                                     // For chunk content, escape closing tags (</script, </style)
                                     // that would prematurely terminate the inline tag.
                                     if piece.query.kind() == QueryKind::Chunk {
-                                        Self::append_escaping_closing_tags(
-                                            &mut total_buf,
-                                            content,
-                                            chunks[index].closing_tag_for_content(),
+                                        total_buf.extend_from_slice(
+                                            &chunks[index].escape_for_html(content),
                                         );
                                     } else {
                                         total_buf.extend_from_slice(content);
@@ -838,18 +781,7 @@ impl IntermediateOutput {
                     }
                 }
 
-                if enable_source_map_shifts && FeatureFlags::SOURCE_MAP_DEBUG_ID {
-                    // This comment must go before the //# sourceMappingURL comment
-                    let _ = write!(
-                        &mut total_buf,
-                        "\n//# debugId={}\n",
-                        source_map::DebugIDFormatter {
-                            id: chunk.isolated_hash
-                        }
-                    );
-                }
-
-                debug_assert!(total_buf.len() == total_len);
+                debug_assert!(total_buf.len() == count);
 
                 Ok(CodeResult {
                     buffer: total_buf.into_boxed_slice(),
@@ -861,35 +793,12 @@ impl IntermediateOutput {
                 })
             }
             IntermediateOutput::Joiner(joiner) => {
-                let arena =
-                    allocator_to_use.unwrap_or_else(|| Self::allocator_for_size(joiner.len));
-
                 if let Some(amt) = display_size {
                     *amt = joiner.len;
                 }
 
-                let buffer = 'brk: {
-                    if enable_source_map_shifts && FeatureFlags::SOURCE_MAP_DEBUG_ID {
-                        // This comment must go before the //# sourceMappingURL comment
-                        let mut debug_id_fmt = Vec::new();
-                        let _ = write!(
-                            &mut debug_id_fmt,
-                            "\n//# debugId={}\n",
-                            source_map::DebugIDFormatter {
-                                id: chunk.isolated_hash
-                            }
-                        );
-
-                        let _ = arena; // Note: StringJoiner::done* allocates from global mimalloc; arena token is plumbing-only.
-                        break 'brk joiner.done_with_end(&debug_id_fmt)?;
-                    }
-
-                    let _ = arena;
-                    break 'brk joiner.done()?;
-                };
-
                 Ok(CodeResult {
-                    buffer,
+                    buffer: joiner.done()?,
                     shifts: Vec::new(),
                 })
             }
@@ -1134,6 +1043,8 @@ pub struct JavaScriptChunk {
 
 pub struct CssChunk<'a> {
     pub(crate) imports_in_chunk_in_order: Vec<CssImportOrder<'a>>,
+    /// See `find_duplicate_css_rules`. Empty unless syntax is minified.
+    pub(crate) duplicate_rules: Vec<Vec<usize>>,
 }
 
 /// Borrows from `Graph::css_asts`.
@@ -1310,19 +1221,13 @@ impl Chunk<'_> {
     }
 
     /// `path` is printed as a JavaScript or JSON string, or as a URL, which is what a browser makes of a string too.
-    fn escape_reference(
-        &self,
-        path: Path,
-        style: ReferencePathStyle,
-        graph: &LinkerGraph<'_>,
-    ) -> Path {
+    fn escape_reference(&self, path: Path, graph: &LinkerGraph<'_>) -> Path {
         if !strings::contains_char(&path, b'\\') {
             return path;
         }
-        let is_url = style != ReferencePathStyle::Metafile
-            && (!self.content.is_javascript()
-                || graph.ast.items_target()[self.entry_point.source_index() as usize]
-                    == bun_ast::Target::Browser);
+        let is_url = !self.content.is_javascript()
+            || graph.ast.items_target()[self.entry_point.source_index() as usize]
+                == bun_ast::Target::Browser;
         let backslash: &[u8] = if is_url { b"%5C" } else { b"\\u005C" };
         Path::from(&strings::replace_owned(&path, b"\\", backslash))
     }
@@ -1391,10 +1296,13 @@ impl<'a> Content<'a> {
     }
     bun_core::enum_unwrap!(pub Content, Javascript => fn javascript / javascript_mut -> JavaScriptChunk);
 
-    pub(crate) fn sourcemap(&self, default: options::SourceMapOption) -> options::SourceMapOption {
+    pub(crate) fn sourcemap(
+        &self,
+        options: &crate::linker_context_mod::LinkerOptions,
+    ) -> options::SourceMapOption {
         match self {
-            Content::Javascript(_) => default,
-            Content::Css(_) => options::SourceMapOption::None, // TODO: css source maps
+            Content::Javascript(_) => options.source_maps,
+            Content::Css(_) => options.css_source_maps,
             Content::Html => options::SourceMapOption::None,
         }
     }

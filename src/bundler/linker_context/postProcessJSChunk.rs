@@ -1,18 +1,16 @@
 use crate::LinkerContext;
 use crate::analyze_transpiled_module::ModuleInfo;
 use crate::bundle_v2::bake_types::{HmrRuntimeSide, get_hmr_runtime};
+use crate::legal_comments::LegalCommentList;
 use crate::linker_context_mod::{GenerateChunkCtx, LinkerOptionsMode};
 use crate::mal_prelude::*;
 use crate::options;
 use crate::options_impl::TargetExt as _;
-use crate::{
-    Chunk, CompileResult, CompileResultForSourceMap, Index, RefImportData, ResolvedExports,
-    ThreadPool,
-};
+use crate::source_map::CompileResultsForSourceMap;
+use crate::{Chunk, CompileResult, Index, RefImportData, ResolvedExports, ThreadPool};
 use bun_alloc::Arena;
 use bun_ast::{self as js_ast, B, Binding, E, Expr, G, Part, Ref, S, Scope, Stmt, StmtOrExpr};
-use bun_ast::{ImportRecord, ImportRecordFlags, ImportRecordTag};
-use bun_collections::MultiArrayList;
+use bun_ast::{ImportRecord, ImportRecordFlags, ImportRecordTag, lexer_tables};
 use bun_collections::VecExt;
 use bun_core::perf;
 use bun_core::{
@@ -192,6 +190,7 @@ pub(crate) fn post_process_js_chunk(
             has_run_symbol_renamer: true,
 
             require_ref: runtime_require_ref,
+            line_limit: c.line_limit(),
             minify_whitespace: c.options.minify_whitespace,
             minify_identifiers: c.options.minify_identifiers,
             minify_syntax: c.options.minify_syntax,
@@ -199,7 +198,6 @@ pub(crate) fn post_process_js_chunk(
             print_dce_annotations: c.options.emit_dce_annotations,
             mangled_props: Some(&c.mangled_props),
             module_info: None,
-            // .const_values = c.graph.const_values,
             ..Default::default()
         };
 
@@ -216,6 +214,8 @@ pub(crate) fn post_process_js_chunk(
                 range: bun_ast::Range::NONE,
                 // Remaining fields (`ImportRecord` has no `Default` impl):
                 tag: ImportRecordTag::None,
+                phase: Default::default(),
+                attributes: Default::default(),
                 loader: None,
                 source_index: Index::INVALID,
                 original_path: b"",
@@ -340,10 +340,7 @@ pub(crate) fn post_process_js_chunk(
 
         break 'brk CompileResult::Javascript {
             source_index: Index::INVALID.value(),
-            result: PrintResult::Result(js_printer::PrintResultSuccess {
-                code: Box::default(),
-                source_map: None,
-            }),
+            result: PrintResult::Result(js_printer::PrintResultSuccess::default()),
             module_info: None,
         };
     };
@@ -419,7 +416,9 @@ pub(crate) fn post_process_js_chunk(
     }
 
     // Add @bun comments and CJS wrapper start for each chunk when targeting Bun.
-    let is_bun = c.graph.ast.items_target()[chunk.entry_point.source_index() as usize].is_bun();
+    // They tell Bun not to transpile the file, which it must do if JSX is left.
+    let is_bun = c.graph.ast.items_target()[chunk.entry_point.source_index() as usize].is_bun()
+        && !c.options.jsx_preserve;
     if is_bun {
         if c.options.generate_bytecode_cache && output_format == options::OutputFormat::Cjs {
             const INPUT: &[u8] =
@@ -535,12 +534,24 @@ pub(crate) fn post_process_js_chunk(
         }
     }
 
+    // Functions are hoisted to the start of the chunk, so any of its code can use them.
+    for compile_result in compile_results.iter() {
+        if let CompileResult::Javascript {
+            result: PrintResult::Result(result),
+            ..
+        } = compile_result
+            && !result.function_names.is_empty()
+        {
+            newline_before_comment = true;
+            line_offset.advance(&result.function_names);
+            j.push(&result.function_names);
+        }
+    }
+
     // Concatenate the generated JavaScript chunks together
     let mut prev_filename_comment: IndexInt = 0;
 
-    let mut compile_results_for_source_map: MultiArrayList<CompileResultForSourceMap> =
-        MultiArrayList::default();
-    bun_core::handle_oom(compile_results_for_source_map.set_capacity(compile_results.len()));
+    let mut compile_results_for_source_map = CompileResultsForSourceMap::default();
 
     let show_comments = c.options.mode == LinkerOptionsMode::Bundle && !c.options.minify_whitespace;
 
@@ -558,8 +569,6 @@ pub(crate) fn post_process_js_chunk(
             line_offset.advance(&preload_registration);
             j.push_owned(core::mem::take(&mut preload_registration).into_boxed_slice());
         }
-
-        // TODO: extracated legal comments
 
         // Add a comment with the file path before the file contents
         if show_comments
@@ -579,7 +588,7 @@ pub(crate) fn post_process_js_chunk(
                 Single,
             }
 
-            let pretty = sources[source_index as usize].path.pretty;
+            let pretty = c.options.code_path(&sources[source_index as usize].path);
 
             // TODO: quote this. This is really janky.
             let comment_type = if strings::index_of_newline_or_non_ascii(pretty, 0).is_some() {
@@ -652,24 +661,12 @@ pub(crate) fn post_process_js_chunk(
         } else {
             j.push(compile_result.code());
 
-            if let Some(source_map_chunk) = compile_result.source_map_chunk() {
-                if c.options.source_maps != options::SourceMapOption::None {
-                    bun_core::handle_oom(compile_results_for_source_map.append(
-                        CompileResultForSourceMap {
-                            source_map_chunk,
-                            generated_offset: match line_offset {
-                                SourceMap::LineColumnOffsetOptional::Value(v) => v,
-                                SourceMap::LineColumnOffsetOptional::Null => Default::default(),
-                            },
-                            source_index: compile_result.source_index(),
-                        },
-                    ));
-                }
-
-                line_offset.reset();
-            } else {
-                line_offset.advance(compile_result.code());
-            }
+            compile_results_for_source_map.push(
+                &mut line_offset,
+                compile_result.code(),
+                compile_result.source_map_chunk(),
+                source_index,
+            );
         }
 
         // TODO: metafile
@@ -680,6 +677,22 @@ pub(crate) fn post_process_js_chunk(
         line_offset.advance(&preload_registration);
         j.push_owned(preload_registration.into_boxed_slice());
         newline_before_comment = true;
+    }
+
+    let mut legal_comment_list = LegalCommentList::default();
+    for &source_index in &chunk.content.javascript().files_in_chunk_order {
+        let comments = c.graph.ast.items_trivia()[source_index as usize].legal_comments;
+        legal_comment_list.add(
+            &sources[source_index as usize].path,
+            comments.iter().copied(),
+        );
+    }
+    let mut legal_comments =
+        legal_comment_list.extract(c.options.legal_comments, chunk.closing_tag_for_content());
+    // Scripts rewrite the last "export {}" or "})();", so by default nothing comes after those.
+    if c.options.legal_comments.is_inline(true) && !legal_comments.end_of_file.is_empty() {
+        j.ensure_newline_at_end();
+        j.push_owned(core::mem::take(&mut legal_comments.end_of_file));
     }
 
     {
@@ -751,7 +764,8 @@ pub(crate) fn post_process_js_chunk(
     }
 
     j.ensure_newline_at_end();
-    // TODO: maybeAppendLegalComments
+    j.push_owned(legal_comments.end_of_file);
+    chunk.external_legal_comments = legal_comments.external;
 
     if !c.options.footer.is_empty() {
         if newline_before_comment {
@@ -785,17 +799,8 @@ pub(crate) fn post_process_js_chunk(
         .set(crate::chunk::Flags::IS_EXECUTABLE, is_executable);
 
     if c.options.source_maps != options::SourceMapOption::None {
-        let can_have_shifts = matches!(
-            chunk.intermediate_output,
-            crate::chunk::IntermediateOutput::Pieces(_)
-        );
-        chunk.output_source_map = c.generate_source_map_for_chunk(
-            chunk.isolated_hash,
-            worker,
-            &compile_results_for_source_map,
-            &c.resolver.opts.output_dir,
-            can_have_shifts,
-        )?;
+        chunk.output_source_map =
+            c.generate_source_map_for_chunk(chunk, &compile_results_for_source_map)?;
     }
 
     // Free the renamer now that printing is done; nothing reads it after
@@ -803,6 +808,81 @@ pub(crate) fn post_process_js_chunk(
     chunk.renamer = Default::default();
 
     Ok(())
+}
+
+/// The external modules whose exports reach this file through calls of `__reExport`.
+fn external_export_stars<'c>(
+    c: &'c LinkerContext,
+    source_index: IndexInt,
+) -> Vec<ImportRecord<'c>> {
+    let mut found: Vec<ImportRecord> = Vec::new();
+    let mut visited = bun_collections::HashMap::<IndexInt, ()>::default();
+    let mut pending = vec![source_index];
+    while let Some(file) = pending.pop() {
+        let id = file as usize;
+        if !c.graph.ast.items_exports_kind()[id].is_esm_with_dynamic_fallback()
+            || visited.insert(file, ()).is_some()
+        {
+            continue;
+        }
+        for &index in c.graph.ast.items_export_star_import_records()[id].iter() {
+            let record = &c.graph.ast.items_import_records()[id][index as usize];
+            if record.source_index.is_valid() {
+                pending.push(record.source_index.get());
+            } else if !record.path.is_disabled
+                && !record.flags.contains(ImportRecordFlags::IS_UNUSED)
+                && !found.iter().any(|it| it.path.text == record.path.text)
+            {
+                found.push(ImportRecord { ..*record });
+            }
+        }
+    }
+    found
+}
+
+/// "{a, b, if: null, ...require('external')}"
+fn export_names_for_node(
+    c: &LinkerContext,
+    source_index: IndexInt,
+    external_stars: &[ImportRecord],
+) -> Option<Expr> {
+    let loc = bun_ast::Loc::EMPTY;
+    let id = source_index as usize;
+
+    // In node the default export is always "module.exports"
+    let aliases = c.graph.meta.items_sorted_and_filtered_export_aliases()[id].iter();
+    let names = aliases
+        .filter(|alias| ***alias != *b"default")
+        .map(|alias| {
+            let can_be_shorthand = lexer_tables::is_identifier(alias)
+                && lexer_tables::keyword(alias).is_none()
+                && !lexer_tables::is_strict_mode_reserved_word(alias)
+                && **alias != *b"await";
+            G::Property {
+                key: Some(Expr::init(E::String::init(alias), loc)),
+                // "cjs-module-lexer" only supports identifiers here, and it thinks "null" is one
+                value: (!can_be_shorthand).then(|| Expr::init(E::Null {}, loc)),
+                ..Default::default()
+            }
+        });
+
+    let re_exports = (0..external_stars.len() as u32).map(|import_record_index| {
+        let require = E::RequireString {
+            import_record_index,
+            ..Default::default()
+        };
+        G::Property {
+            kind: G::PropertyKind::Spread,
+            value: Some(Expr::init(require, loc)),
+            ..Default::default()
+        }
+    });
+
+    let object = E::Object {
+        properties: bun_alloc::AstAlloc::vec_from_iter(names.chain(re_exports)),
+        ..Default::default()
+    };
+    (!object.properties.is_empty()).then(|| Expr::init(object, loc))
 }
 
 pub(crate) fn generate_entry_point_tail_js(
@@ -819,6 +899,20 @@ pub(crate) fn generate_entry_point_tail_js(
     let flags: crate::js_meta::Flags = c.graph.meta.items_flags()[source_index as usize];
     let mut stmts: Vec<Stmt> = Vec::new();
     let ast = c.graph.ast.get(source_index as usize);
+    let loc = bun_ast::Loc::EMPTY;
+    let external_stars = external_export_stars(c, source_index);
+
+    let call_wrapper = || {
+        Expr::init(
+            E::Call {
+                target: Expr::init_identifier(ast.wrapper_ref, loc),
+                ..Default::default()
+            },
+            loc,
+        )
+    };
+    // A file without a wrapper symbol prints unwrapped (`needs_wrapper_ref` in the parser).
+    let has_wrapper = flags.wrap != crate::WrapKind::None && ast.wrapper_ref.is_valid();
 
     match c.options.output_format {
         options::OutputFormat::Esm => {
@@ -831,64 +925,20 @@ pub(crate) fn generate_entry_point_tail_js(
                                 loc: bun_ast::Loc::EMPTY,
                                 ref_: ast.wrapper_ref,
                             },
-                            value: StmtOrExpr::Expr(Expr::init(
-                                E::Call {
-                                    target: Expr::init_identifier(
-                                        ast.wrapper_ref,
-                                        bun_ast::Loc::EMPTY,
-                                    ),
-                                    ..Default::default()
-                                },
-                                bun_ast::Loc::EMPTY,
-                            )),
+                            value: StmtOrExpr::Expr(call_wrapper()),
                         },
                         bun_ast::Loc::EMPTY,
                     ));
                 }
                 _ => {
-                    if flags.wrap == crate::WrapKind::Esm && ast.wrapper_ref.is_valid() {
+                    if has_wrapper {
+                        // "init_foo();"
+                        let mut value = call_wrapper();
                         if flags.is_async_or_has_async_dependency {
                             // "await init_foo();"
-                            stmts.push(Stmt::alloc(
-                                S::SExpr {
-                                    value: Expr::init(
-                                        E::Await {
-                                            value: Expr::init(
-                                                E::Call {
-                                                    target: Expr::init_identifier(
-                                                        ast.wrapper_ref,
-                                                        bun_ast::Loc::EMPTY,
-                                                    ),
-                                                    ..Default::default()
-                                                },
-                                                bun_ast::Loc::EMPTY,
-                                            ),
-                                        },
-                                        bun_ast::Loc::EMPTY,
-                                    ),
-                                    ..Default::default()
-                                },
-                                bun_ast::Loc::EMPTY,
-                            ));
-                        } else {
-                            // "init_foo();"
-                            stmts.push(Stmt::alloc(
-                                S::SExpr {
-                                    value: Expr::init(
-                                        E::Call {
-                                            target: Expr::init_identifier(
-                                                ast.wrapper_ref,
-                                                bun_ast::Loc::EMPTY,
-                                            ),
-                                            ..Default::default()
-                                        },
-                                        bun_ast::Loc::EMPTY,
-                                    ),
-                                    ..Default::default()
-                                },
-                                bun_ast::Loc::EMPTY,
-                            ));
+                            value = Expr::init(E::Await { value }, loc);
                         }
+                        stmts.push(Stmt::allocate_expr(temp_arena, value));
                     }
 
                     let sorted_and_filtered_export_aliases =
@@ -1143,6 +1193,16 @@ pub(crate) fn generate_entry_point_tail_js(
                         }
                     }
 
+                    // "export * from 'external';"
+                    stmts.extend((0..external_stars.len() as u32).map(|import_record_index| {
+                        let star = S::ExportStar {
+                            namespace_ref: Ref::NONE,
+                            alias: None,
+                            import_record_index,
+                        };
+                        Stmt::alloc(star, loc)
+                    }));
+
                     if default_is_namespace {
                         // "export default exports_foo;"
                         stmts.push(Stmt::alloc(
@@ -1163,8 +1223,13 @@ pub(crate) fn generate_entry_point_tail_js(
             }
         }
 
-        // TODO: iife
-        options::OutputFormat::Iife => {}
+        options::OutputFormat::Iife => {
+            if has_wrapper {
+                // "require_foo();"
+                // "init_foo();"
+                stmts.push(Stmt::allocate_expr(temp_arena, call_wrapper()));
+            }
+        }
 
         options::OutputFormat::InternalBakeDev => {
             // nothing needs to be done here, as the exports are already
@@ -1172,90 +1237,72 @@ pub(crate) fn generate_entry_point_tail_js(
         }
 
         options::OutputFormat::Cjs => {
-            match flags.wrap {
-                crate::WrapKind::Cjs => {
+            let assign_module_exports = |value| {
+                let module_exports = E::Dot {
+                    target: Expr::init_identifier(c.unbound_module_ref, loc),
+                    name: b"exports".into(),
+                    name_loc: loc,
+                    ..Default::default()
+                };
+                Expr::assign(Expr::init(module_exports, loc), value)
+            };
+
+            if has_wrapper {
+                // "init_foo();"
+                let mut value = call_wrapper();
+                if flags.wrap == crate::WrapKind::Cjs {
                     // "module.exports = require_foo();"
-                    stmts.push(Stmt::assign(
-                        Expr::init(
-                            E::Dot {
-                                target: Expr::init_identifier(
-                                    c.unbound_module_ref,
-                                    bun_ast::Loc::EMPTY,
-                                ),
-                                name: b"exports".into(),
-                                name_loc: bun_ast::Loc::EMPTY,
-                                ..Default::default()
-                            },
-                            bun_ast::Loc::EMPTY,
-                        ),
-                        Expr::init(
-                            E::Call {
-                                target: Expr::init_identifier(ast.wrapper_ref, bun_ast::Loc::EMPTY),
-                                ..Default::default()
-                            },
-                            bun_ast::Loc::EMPTY,
-                        ),
-                    ));
+                    value = assign_module_exports(value);
                 }
-                // A file without a wrapper symbol prints unwrapped (`needs_wrapper_ref`
-                // in the parser), so there is no `init_foo` to call.
-                crate::WrapKind::Esm if ast.wrapper_ref.is_valid() => {
-                    // "init_foo();"
-                    stmts.push(Stmt::alloc(
-                        S::SExpr {
-                            value: Expr::init(
-                                E::Call {
-                                    target: Expr::init_identifier(
-                                        ast.wrapper_ref,
-                                        bun_ast::Loc::EMPTY,
-                                    ),
-                                    ..Default::default()
-                                },
-                                bun_ast::Loc::EMPTY,
-                            ),
-                            ..Default::default()
-                        },
-                        bun_ast::Loc::EMPTY,
-                    ));
-                }
-                _ => {}
+                stmts.push(Stmt::allocate_expr(temp_arena, value));
             }
 
-            // TODO:
             // If we are generating CommonJS for node, encode the known export names in
             // a form that node can understand them. This relies on the specific behavior
             // of this parser, which the node project uses to detect named exports in
             // CommonJS files: https://github.com/guybedford/cjs-module-lexer. Think of
             // this code as an annotation for that parser.
+            if c.options.target == options::Target::Node
+                && let Some(names) = export_names_for_node(c, source_index, &external_stars)
+            {
+                if !c.options.minify_whitespace {
+                    let text = b"// Annotate the CommonJS export names for ESM import in node:";
+                    stmts.push(Stmt::alloc(S::Comment { text: text.into() }, loc));
+                }
+
+                // "0 && (module.exports = {a, b, if: null});"
+                let annotation = E::Binary {
+                    op: js_ast::OpCode::BinLogicalAnd,
+                    left: Expr::init(E::Number::new(0.0), loc),
+                    right: assign_module_exports(names),
+                };
+                stmts.push(Stmt::allocate_expr(temp_arena, Expr::init(annotation, loc)));
+            }
         }
     }
 
     if stmts.is_empty() {
         return CompileResult::Javascript {
             source_index,
-            result: PrintResult::Result(js_printer::PrintResultSuccess {
-                code: Box::default(),
-                source_map: None,
-            }),
+            result: PrintResult::Result(js_printer::PrintResultSuccess::default()),
             module_info: None,
         };
     }
 
     let print_options = js_printer::Options {
-        // TODO: IIFE indent
-        indent: Default::default(),
+        module_type: c.options.output_format,
         has_run_symbol_renamer: true,
 
         to_esm_ref,
         to_commonjs_ref: to_common_js_ref,
         require_or_import_meta_source: Some(c),
 
+        line_limit: c.line_limit(),
         minify_whitespace: c.options.minify_whitespace,
         print_dce_annotations: c.options.emit_dce_annotations,
         minify_syntax: c.options.minify_syntax,
         mangled_props: Some(&c.mangled_props),
         module_info,
-        // .const_values = c.graph.const_values,
         ..Default::default()
     };
 
@@ -1266,7 +1313,7 @@ pub(crate) fn generate_entry_point_tail_js(
             &ast.as_printer_view(),
             c.get_source(source_index),
             print_options,
-            ast.import_records.as_slice(),
+            &external_stars,
             &[Part {
                 stmts: bun_ast::StoreSlice::new_mut(stmts.as_mut_slice()),
                 ..Default::default()

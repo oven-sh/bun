@@ -40,7 +40,8 @@ fn reserved_names(
     c: &LinkerContext,
     chunks: &[Chunk],
 ) -> Result<StringHashMap<u32>, bun_alloc::AllocError> {
-    let mut reserved = renamer::compute_initial_reserved_names(c.options.output_format)?;
+    let mut reserved =
+        renamer::compute_initial_reserved_names(c.options.output_format, c.options.keep_names)?;
     let scopes = c.graph.ast.items_module_scope();
     let export_aliases = c.graph.meta.items_sorted_and_filtered_export_aliases();
     for chunk in chunks {
@@ -79,7 +80,9 @@ pub(crate) fn assign_unminified(
     let mut buf: Vec<u8> = Vec::new();
     c.cross_chunk_names.reserve(refs.len());
     for ref_ in refs {
-        let original = c.graph.symbols.get_const(ref_).unwrap().original_name;
+        let symbol = c.graph.symbols.get_const(ref_).unwrap();
+        let capitalized = symbol.capitalized_name_for_jsx();
+        let original = capitalized.as_deref().unwrap_or(symbol.original_name);
         let base = bun_core::MutableString::ensure_valid_identifier(original)?;
         let mut name: &[u8] = &base;
         // `used[base]` remembers the last suffix handed out for `base`, so a

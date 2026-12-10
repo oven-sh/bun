@@ -89,12 +89,16 @@ pub mod js_meta {
     pub struct ExportData {
         pub(crate) potentially_ambiguous_export_star_refs: AstVec<ImportData>,
         pub(crate) data: ImportTracker,
+        /// The `export *` on the way to this export that calls the wrapper of its file. Nothing
+        /// else keeps that statement if it is in a file without side effects.
+        pub(crate) initialized_by: Option<bun_ast::Dependency>,
     }
     impl Default for ExportData {
         fn default() -> Self {
             Self {
                 potentially_ambiguous_export_star_refs: AstAlloc::vec(),
                 data: ImportTracker::default(),
+                initialized_by: None,
             }
         }
     }
@@ -151,6 +155,10 @@ pub mod js_meta {
         pub(crate) needs_export_symbol_from_runtime: bool,
         pub(crate) did_wrap_dependencies: bool,
         pub(crate) needs_synthetic_default_export: bool,
+        /// Of a lazy export: an importer wrote `* as ns`, or a key that is not an identifier.
+        pub(crate) needs_string_exports: bool,
+        /// Entry points are linked together, so one of them may also be a part of another.
+        pub(crate) is_imported: bool,
         pub(crate) wrap: WrapKind,
     }
     pub use crate::WrapKind as Wrap;
@@ -250,7 +258,7 @@ pub struct LinkerGraph<'a> {
     pub(crate) is_scb_bitset: BitSet,
 
     /// This is for cross-module inlining of detected inlinable constants
-    // const_values: bun_ast::Ast::ConstValuesMap,
+    pub(crate) const_values: bun_ast::ConstValuesMap,
     /// This is for cross-module inlining of TypeScript enum constants
     pub(crate) ts_enums: bun_ast::ast_result::TsEnumsMap,
     pub(crate) import_member_bindings: bun_ast::ast_result::ImportMemberBindings,
@@ -304,6 +312,7 @@ impl<'a> LinkerGraph<'a> {
             reachable_files: Vec::new(),
             stable_source_indices: Vec::new(),
             is_scb_bitset: BitSet::default(),
+            const_values: bun_ast::ConstValuesMap::default(),
             ts_enums: bun_ast::ast_result::TsEnumsMap::default(),
             import_member_bindings: bun_ast::ast_result::ImportMemberBindings::default(),
             additional_output_files: Vec::new(),
@@ -818,7 +827,11 @@ impl<'a> LinkerGraph<'a> {
             self.symbols = symbol::Map::init_list(symbols);
         }
 
-        // TODO: const_values
+        for const_values in self.ast.items_const_values() {
+            for (&ref_, &value) in const_values.keys().iter().zip(const_values.values()) {
+                self.const_values.put(ref_, value)?;
+            }
+        }
 
         {
             let mut count: usize = 0;

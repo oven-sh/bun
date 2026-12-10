@@ -5,13 +5,10 @@
 
 use std::io::Write;
 
-use bun_aot::module_list::{
-    DataType, ImportTarget, ModuleFormat, ModuleImport, ModuleInput, ModuleList,
-};
+use bun_aot::module_list::{ImportTarget, ModuleFormat, ModuleImport, ModuleInput, ModuleList};
 use bun_ast::{ExportsKind, ImportKind, ImportRecord, ImportRecordFlags};
 use bun_core::fmt::format_json_string_utf8;
 use bun_sema::util::FxHashMap;
-use core::sync::atomic::Ordering;
 
 use crate::bundle_v2::write_metafile_output;
 use crate::linker_context::metafile_builder::generate_markdown;
@@ -135,15 +132,11 @@ fn write_import(json: &mut Vec<u8>, modules: &ModuleList, import: &ModuleImport)
     if matches!(import.target, ImportTarget::External(_)) {
         json.extend_from_slice(b",\n          \"external\": true");
     }
-    if let Some(data_type) = import.data_type {
-        json.extend_from_slice(b",\n          \"with\": { \"type\": \"");
-        json.extend_from_slice(match data_type {
-            DataType::Json => b"json",
-            DataType::Toml => b"toml",
-            DataType::Text => b"text",
-        });
-        json.extend_from_slice(b"\" }");
-    }
+    let _ = crate::linker_context::metafile_builder::write_with(
+        json,
+        &import.attributes,
+        import.loader,
+    );
     json.extend_from_slice(b"\n        }");
 }
 
@@ -159,6 +152,8 @@ pub(super) fn list_inputs_of_pages(
     let import_records = graph.ast.items_import_records();
     let exports_kinds = linker.graph.ast.items_exports_kind();
 
+    let input_of = |file: u32| linker.css_source_index(file).map_or(file, Index::get);
+
     let mut files: Vec<(u32, u64)> = Vec::new();
     let mut places: FxHashMap<u32, u32> = FxHashMap::default();
     for chunk in chunks {
@@ -166,7 +161,14 @@ pub(super) fn list_inputs_of_pages(
         if in_chunk.keys().contains(&entry_point.get()) {
             continue;
         }
-        for (&file, byte_count) in in_chunk.keys().iter().zip(in_chunk.values()) {
+        let printed = (chunk.compile_results_for_chunk.iter())
+            .filter(|result| {
+                !matches!(result, crate::CompileResult::Html { .. })
+                    && in_chunk.contains(&result.source_index())
+            })
+            .map(|result| (result.source_index(), result.code().len()));
+        for (file, byte_count) in in_chunk.keys().iter().map(|&file| (file, 0)).chain(printed) {
+            let file = input_of(file);
             if file == Index::RUNTIME.get() || sources[file as usize].path.pretty.is_empty() {
                 continue;
             }
@@ -174,7 +176,7 @@ pub(super) fn list_inputs_of_pages(
                 files.push((file, 0));
                 files.len() as u32 - 1
             });
-            files[place as usize].1 += byte_count.load(Ordering::Relaxed) as u64;
+            files[place as usize].1 += byte_count as u64;
         }
     }
 
@@ -200,17 +202,13 @@ pub(super) fn list_inputs_of_pages(
         let loader = file.map(|file| loaders[file as usize]);
         Some(ModuleImport {
             target: match file {
-                Some(file) => ImportTarget::Input(*places.get(&file)?),
+                Some(file) => ImportTarget::Input(*places.get(&input_of(file))?),
                 None => ImportTarget::External(record.path.text.to_vec()),
             },
             kind: record.kind,
             original: record.original_path.to_vec(),
-            data_type: match loader {
-                Some(Loader::Json) => Some(DataType::Json),
-                Some(Loader::Toml) => Some(DataType::Toml),
-                Some(Loader::Text) => Some(DataType::Text),
-                _ => None,
-            },
+            attributes: crate::bundle_v2::api::JSBundler::with_of(record.attributes),
+            loader,
         })
     };
     let described = files.iter().map(|&(file, code_byte_count)| {
@@ -240,7 +238,7 @@ pub(super) fn list_inputs_of_pages(
                     }
                 }
                 Loader::Json => Some(ModuleFormat::Json),
-                Loader::Css => Some(ModuleFormat::Css),
+                Loader::Css | Loader::LocalCss | Loader::GlobalCss => Some(ModuleFormat::Css),
                 _ => None,
             },
             imports: records.filter_map(describe_import).collect(),
@@ -369,7 +367,8 @@ mod tests {
             target: ImportTarget::Input(place),
             kind,
             original: Vec::new(),
-            data_type: None,
+            attributes: Vec::new(),
+            loader: None,
         }
     }
 
@@ -426,13 +425,15 @@ mod tests {
                 target: ImportTarget::Input(1),
                 kind: ImportKind::Stmt,
                 original: b"./\"b\".json".to_vec(),
-                data_type: Some(DataType::Json),
+                attributes: Vec::new(),
+                loader: Some(Loader::Json),
             },
             ModuleImport {
                 target: ImportTarget::External(b"fs".to_vec()),
                 kind: ImportKind::Require,
                 original: b"fs".to_vec(),
-                data_type: None,
+                attributes: Vec::new(),
+                loader: None,
             },
         ];
         let modules = ModuleList {

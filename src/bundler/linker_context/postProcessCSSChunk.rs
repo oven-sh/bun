@@ -1,12 +1,12 @@
 use crate::mal_prelude::*;
-use bun_collections::MultiArrayList;
 use bun_core::string_joiner::{StringJoiner, Watcher};
 use bun_sourcemap::{LineColumnOffset, LineColumnOffsetOptional};
 
-use crate::chunk::IntermediateOutput;
+use crate::legal_comments::LegalCommentList;
 use crate::linker_context_mod::{GenerateChunkCtx, LinkerOptionsMode};
+use crate::source_map::CompileResultsForSourceMap;
 use crate::thread_pool;
-use crate::{Chunk, CompileResultForSourceMap, Index, options};
+use crate::{Chunk, Index, options};
 
 /// This runs after we've already populated the compile results
 pub(crate) fn post_process_css_chunk(
@@ -23,7 +23,7 @@ pub(crate) fn post_process_css_chunk(
     };
 
     let mut line_offset: LineColumnOffsetOptional =
-        if c.options.source_maps != options::SourceMapOption::None {
+        if chunk.content.sourcemap(&c.options) != options::SourceMapOption::None {
             LineColumnOffsetOptional::Value(LineColumnOffset::default())
         } else {
             LineColumnOffsetOptional::Null
@@ -49,9 +49,7 @@ pub(crate) fn post_process_css_chunk(
     // Concatenate the generated CSS chunks together
     let compile_results = &chunk.compile_results_for_chunk;
 
-    let mut compile_results_for_source_map: MultiArrayList<CompileResultForSourceMap> =
-        MultiArrayList::default();
-    bun_core::handle_oom(compile_results_for_source_map.set_capacity(compile_results.len()));
+    let mut compile_results_for_source_map = CompileResultsForSourceMap::default();
 
     let sources: &[bun_ast::Source] = c.parse_graph().input_files.items_source();
     for compile_result in compile_results.iter() {
@@ -66,7 +64,7 @@ pub(crate) fn post_process_css_chunk(
                 line_offset.advance(b"\n");
             }
 
-            let pretty: &[u8] = sources[source_index as usize].path.pretty;
+            let pretty: &[u8] = c.options.code_path(&sources[source_index as usize].path);
 
             j.push_static(b"/* ");
             line_offset.advance(b"/* ");
@@ -101,31 +99,33 @@ pub(crate) fn post_process_css_chunk(
         // compile_results which outlives the joiner; treat as static (no copy/free).
         j.push_static(compile_result.code());
 
-        if let Some(source_map_chunk) = compile_result.source_map_chunk() {
-            if c.options.source_maps != options::SourceMapOption::None {
-                bun_core::handle_oom(compile_results_for_source_map.append(
-                    CompileResultForSourceMap {
-                        source_map_chunk,
-                        // Guaranteed `Value` here
-                        // because `source_maps != None` implies `line_offset` was
-                        // initialised to `Value(_)` above.
-                        generated_offset: match line_offset {
-                            LineColumnOffsetOptional::Value(v) => v,
-                            LineColumnOffsetOptional::Null => unreachable!(),
-                        },
-                        source_index: compile_result.source_index(),
-                    },
-                ));
-            }
-
-            line_offset.reset();
-        } else {
-            line_offset.advance(compile_result.code());
-        }
+        compile_results_for_source_map.push(
+            &mut line_offset,
+            compile_result.code(),
+            compile_result.source_map_chunk(),
+            source_index,
+        );
     }
 
     // Make sure the file ends with a newline
     j.ensure_newline_at_end();
+
+    let mut legal_comment_list = LegalCommentList::default();
+    for compile_result in compile_results.iter() {
+        let source_index = Index::init(compile_result.source_index());
+        if source_index.is_valid()
+            && let Some(sheet) = &c.parse_graph().css_asts[source_index.get() as usize]
+        {
+            let comments = sheet
+                .comments
+                .extracted_legal_comments(c.options.legal_comments);
+            legal_comment_list.add(&sources[source_index.get() as usize].path, comments);
+        }
+    }
+    let legal_comments =
+        legal_comment_list.extract(c.options.legal_comments, chunk.closing_tag_for_content());
+    j.push_owned(legal_comments.end_of_file);
+    chunk.external_legal_comments = legal_comments.external;
 
     let alloc = worker.arena();
     // SAFETY: every borrowed node in `j` points into `chunk.compile_results_for_chunk`
@@ -142,15 +142,9 @@ pub(crate) fn post_process_css_chunk(
     chunk.isolated_hash = c.generate_isolated_hash(chunk);
     // chunk.flags.is_executable = is_executable;
 
-    if c.options.source_maps != options::SourceMapOption::None {
-        let can_have_shifts = matches!(chunk.intermediate_output, IntermediateOutput::Pieces(_));
-        chunk.output_source_map = c.generate_source_map_for_chunk(
-            chunk.isolated_hash,
-            worker,
-            &compile_results_for_source_map,
-            &c.resolver.opts.output_dir,
-            can_have_shifts,
-        )?;
+    if chunk.content.sourcemap(&c.options) != options::SourceMapOption::None {
+        chunk.output_source_map =
+            c.generate_source_map_for_chunk(chunk, &compile_results_for_source_map)?;
     }
 
     Ok(())

@@ -1,21 +1,17 @@
 use bun_alloc::Arena;
-use bun_ast::expr::Data;
 use bun_ast::{Expr, Loc, Log};
-use bun_core::strings::contains_char;
-use bun_js_parser::defines::{Define as DefineTable, DefineData};
+use bun_js_parser::defines::{Define as DefineTable, DefineExpr, DefineFlags, parse_global_name};
 use bun_sema::atom::{Atom, Interner};
-use bun_sema::fold::{Constant, Define, DefinePath, DefineRoot, DefineValue, FoldOptions};
+use bun_sema::fold::{
+    Constant, Define, DefineOfParser, DefinePath, DefineRoot, DefineValue, FoldOptions,
+    NAME_OF_IMPORT_META,
+};
 use bun_sema::hir_from_data::DataValue;
 use bun_sema::util::SharedSort;
 
 use super::data_values::{NotData, data_value_from_expr, report_not_data};
 use super::services::with_ast_scope;
 use crate::options::BundleOptions;
-
-struct DefineEntry<'d> {
-    parts: Vec<&'d [u8]>,
-    data: &'d DefineData,
-}
 
 pub(crate) fn fold_options<'s>(
     options: &BundleOptions<'_>,
@@ -25,58 +21,22 @@ pub(crate) fn fold_options<'s>(
     log: &mut Log,
 ) -> FoldOptions<'s> {
     let table = &*options.define;
-    let defines = with_ast_scope(|scratch| convert_defines(table, scratch, arena, atoms, log));
-    let mut user_defined = paths_of_names(user_defined_names, arena, atoms);
-    let paths = defines.iter().map(|define| define.path);
-    user_defined.extend(paths.filter(|path| is_whole_path(path, atoms)));
+    let (defines, of_parser) =
+        with_ast_scope(|scratch| convert_defines(table, scratch, arena, atoms, log));
+    let user_defined = paths_of_names(user_defined_names, arena, atoms);
     let dropped_calls = paths_of_names(&options.drop, arena, atoms);
     let features = feature_atoms(options, atoms);
     FoldOptions {
         defines: arena.alloc_slice_copy(&defines),
+        of_parser: arena.alloc_slice_copy(&of_parser),
         user_defined: arena.alloc_slice_copy(&user_defined),
         dropped_calls: arena.alloc_slice_copy(&dropped_calls),
+        dropped_labels: intern_slice(options.drop_labels.iter().map(|it| &**it), arena, atoms),
         features: arena.alloc_slice_copy(&features),
         preserves_unused_imports: options.trim_unused_imports == Some(false),
         minifies_syntax: options.minify_syntax && !options.is_library,
         ..FoldOptions::default()
     }
-}
-
-fn collect_define_entries(table: &DefineTable) -> Vec<DefineEntry<'_>> {
-    let identifiers = table.identifiers.iter().map(|(key, data)| DefineEntry {
-        parts: vec![&**key],
-        data,
-    });
-    let dots = table.dots.values().flatten().map(|dot| DefineEntry {
-        parts: dot.parts.iter().map(|part| &**part).collect(),
-        data: &dot.data,
-    });
-    let mut entries: Vec<DefineEntry<'_>> = identifiers
-        .chain(dots)
-        .filter(|entry| !entry.data.valueless())
-        .collect();
-    // The parser writes a path in place of a name as one name, and so does the React Compiler.
-    let whole_paths: Vec<DefineEntry<'_>> = entries
-        .iter()
-        .filter_map(|entry| find_whole_path(entry.data))
-        .collect();
-    entries.extend(whole_paths);
-    entries.shared_sort_by(|a, b| a.parts.cmp(&b.parts));
-    entries.dedup_by(|later, first| later.parts == first.parts);
-    entries
-}
-
-fn find_whole_path(data: &DefineData) -> Option<DefineEntry<'_>> {
-    let path = data.original_name.as_deref()?;
-    let is_path = matches!(data.value, Data::EIdentifier(_)) && contains_char(path, b'.');
-    is_path.then(|| DefineEntry {
-        parts: vec![path],
-        data,
-    })
-}
-
-fn is_whole_path(path: &DefinePath<'_>, atoms: &Interner<'_>) -> bool {
-    matches!(path.root, DefineRoot::Global(name) if contains_char(atoms.bytes(name), b'.'))
 }
 
 fn convert_defines<'s>(
@@ -85,20 +45,27 @@ fn convert_defines<'s>(
     arena: &'s Arena,
     atoms: &Interner<'s>,
     log: &mut Log,
-) -> Vec<Define<'s>> {
-    let mut defines = Vec::new();
-    for entry in collect_define_entries(table) {
-        match define_value(entry.data, scratch, arena, atoms) {
-            Ok(value) => defines.push(Define {
-                path: define_path(&entry.parts, arena, atoms),
-                value,
-            }),
-            Err(error) => {
-                report_not_data(log, &entry.parts.join(&b'.'), "the --define value", error)
+) -> (Vec<Define<'s>>, Vec<DefineOfParser<'s>>) {
+    let mut entries: Vec<_> = (table.iter())
+        .filter_map(|(key, data)| Some((key, data.expr.as_ref()?, data.flags)))
+        .collect();
+    entries.shared_sort_by(|a, b| a.0.cmp(&b.0));
+
+    let (mut defines, mut of_parser) = (Vec::new(), Vec::new());
+    for (key, expr, flags) in entries {
+        match define_value(expr, scratch, arena, atoms) {
+            Ok(value) => {
+                let path = define_path(&key, arena, atoms);
+                defines.push(Define { path, value });
+                of_parser.push(DefineOfParser {
+                    path,
+                    matches_every_form: !flags.contains(DefineFlags::ONLY_MATCHES_PLAIN_DOT),
+                });
             }
+            Err(error) => report_not_data(log, &key.join(&b'.'), "the --define value", error),
         }
     }
-    defines
+    (defines, of_parser)
 }
 
 fn define_path<'s>(parts: &[&[u8]], arena: &'s Arena, atoms: &Interner<'s>) -> DefinePath<'s> {
@@ -123,38 +90,31 @@ fn intern_slice<'p, 's>(
 }
 
 fn define_value<'s>(
-    data: &DefineData,
+    expr: &DefineExpr,
     scratch: &Arena,
     arena: &'s Arena,
     atoms: &Interner<'s>,
 ) -> Result<DefineValue<'s>, NotData> {
-    match data.value {
-        Data::EUndefined(_)
-        | Data::ENull(_)
-        | Data::EBoolean(_)
-        | Data::EBranchBoolean(_)
-        | Data::ENumber(_)
-        | Data::EString(_)
-        | Data::EBigInt(_)
-        | Data::EObject(_)
-        | Data::EArray(_)
-        | Data::EObjectJSON(_)
-        | Data::EArrayJSON(_) => {
+    let mut parts: Vec<&[u8]> = match expr {
+        &(DefineExpr::Constant(data) | DefineExpr::Injected(data)) => {
             let root = Expr {
-                data: data.value,
+                data,
                 loc: Loc::EMPTY,
             };
-            data_value_from_expr(&root, scratch, arena, atoms).map(define_value_from_data)
+            return data_value_from_expr(&root, scratch, arena, atoms).map(define_value_from_data);
         }
-        Data::EIdentifier(_) => match data.original_name.as_deref() {
-            Some(name) if !name.is_empty() => {
-                let path = bun_core::strings::split(name, b".");
-                Ok(DefineValue::GlobalPath(intern_slice(path, arena, atoms)))
-            }
-            Some(_) | None => Err(NotData::Expression),
-        },
-        _ => Err(NotData::Expression),
+        DefineExpr::Parts(parts) => parts.iter().map(|part| &**part).collect(),
+    };
+    if let [b"import", b"meta", ..] = parts[..] {
+        parts.splice(..2, [NAME_OF_IMPORT_META]);
     }
+    Ok(match parts[..] {
+        [b"NaN"] => DefineValue::Constant(Constant::Number(f64::NAN)),
+        [b"Infinity"] => DefineValue::Constant(Constant::Number(f64::INFINITY)),
+        [b"null"] => DefineValue::Constant(Constant::Null),
+        [b"undefined"] => DefineValue::Constant(Constant::Undefined),
+        _ => DefineValue::GlobalPath(intern_slice(parts.into_iter(), arena, atoms)),
+    })
 }
 
 fn define_value_from_data<'s>(value: &'s DataValue<'s>) -> DefineValue<'s> {
@@ -175,10 +135,12 @@ fn paths_of_names<'s>(
     arena: &'s Arena,
     atoms: &Interner<'s>,
 ) -> Vec<DefinePath<'s>> {
-    let mut paths: Vec<Vec<&[u8]>> = names
+    let names: Vec<_> = names
         .iter()
-        .filter(|item| !item.is_empty())
-        .map(|item| bun_core::strings::split(item, b".").collect())
+        .filter_map(|it| parse_global_name(it))
+        .collect();
+    let mut paths: Vec<Vec<&[u8]>> = (names.iter())
+        .map(|parts| parts.iter().map(|part| &**part).collect())
         .collect();
     paths.shared_sort_unstable();
     paths.dedup();
@@ -238,6 +200,7 @@ mod tests {
             &mut Log::default(),
             Some(&input),
             Target::Bun,
+            true,
             None,
             None,
             None,
@@ -341,10 +304,6 @@ mod tests {
             Some(DefineValue::GlobalPath(&target))
         );
         assert_eq!(
-            global_value(&options, &atoms, b"b.c"),
-            Some(DefineValue::GlobalPath(&target))
-        );
-        assert_eq!(
             global_value(&options, &atoms, b"U"),
             Some(DefineValue::Constant(Constant::Undefined))
         );
@@ -421,13 +380,8 @@ mod tests {
             |options, scratch| {
                 let mut table = create_table(&[("LEVEL", "41")], &[], scratch);
                 let call = Expr::init(E::Call::default(), Loc::EMPTY);
-                let unusable = DefineData {
-                    value: call.data,
-                    ..Default::default()
-                };
-                table
-                    .insert(b"config.BAD", unusable)
-                    .expect("the table grows");
+                let unusable = bun_js_parser::DefineData::init_constant(call.data);
+                table.insert(&[b"config", b"BAD"], unusable);
                 options.define = table;
             },
             session.arena(),

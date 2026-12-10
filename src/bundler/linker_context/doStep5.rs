@@ -197,6 +197,9 @@ impl LinkerContext<'_, '_> {
         let tlsp_overlay = &c.graph.meta.items_top_level_symbol_to_parts_overlay()[id as usize];
         let tlsp_ast = &c.graph.ast.items_top_level_symbols_to_parts()[id as usize];
 
+        // No longer uses, but they still decide which files run (step 6).
+        let mut inlined_imports: Vec<Ref> = Vec::new();
+
         let our_imports_to_bind: &RefImportData = &imports_to_bind[id as usize];
         for (part_index, part) in parts.as_mut_slice().iter_mut().enumerate() {
             // Now that all files have been parsed, determine which property
@@ -263,26 +266,53 @@ impl LinkerContext<'_, '_> {
                 }
             }
 
-            // TODO: inline function calls here
+            // Also determine which function calls will be inlined, and so should not count as uses
+            let bound_to = |ref_| our_imports_to_bind.get(&ref_).map(|it| it.data.import_ref);
+            inlined_imports.clear();
+            for call in part.symbol_call_uses.slice() {
+                let callee_ref = bound_to(call.ref_).unwrap_or(call.ref_);
+                if let Some(callee) = c.graph.symbols.get_const(callee_ref)
+                    && (callee.is_empty_function()
+                        || (callee.is_identity_function() && call.is_single_non_spread_arg))
+                    && (c.graph.symbols.get_const(call.ref_)).is_some_and(|it| !it.calls_are_kept())
+                    && let Some(use_) = symbol_uses.get_ptr_mut(&call.ref_)
+                {
+                    use_.subtract(1);
+                    if use_.count_estimate() == 0 {
+                        let _ = symbol_uses.swap_remove(&call.ref_);
+                        inlined_imports.extend((callee_ref != call.ref_).then_some(call.ref_));
+                    }
+                }
+            }
 
-            // TODO: Inline cross-module constants
+            // Rare path: an import is an inlined const value
+            if !c.graph.const_values.is_empty() {
+                symbol_uses.retain(|&ref_, _| {
+                    let is_inlined = (c.graph.symbols.get_const(ref_))
+                        .is_some_and(|it| it.can_inline_imported_const())
+                        && bound_to(ref_).is_some_and(|it| c.graph.const_values.contains(&it));
+                    inlined_imports.extend(is_inlined.then_some(ref_));
+                    !is_inlined
+                });
+            }
+
+            // Which chunks a chunk loads, and in what order, follows from the symbols that it imports.
+            // A direct "eval" reads them by name.
+            if c.graph.code_splitting
+                || c.graph.ast.items_module_scope()[id as usize].contains_direct_eval
+            {
+                for ref_ in inlined_imports.drain(..) {
+                    bun_core::handle_oom(symbol_uses.put(ref_, SymbolUse::unscoped(1)));
+                }
+            }
 
             // Now that we know this, we can determine cross-part dependencies
             // PERF: iterate the keys slice directly (the index-based
             // form re-loaded `keys.len()` and bounds-checked each access).
             let part_index_u32 = part_index as u32;
             let dependencies = &mut part.dependencies;
-            for &ref_ in part.symbol_uses.keys() {
-                debug_assert!({
-                    let j = part
-                        .symbol_uses
-                        .keys()
-                        .iter()
-                        .position(|k| *k == ref_)
-                        .unwrap();
-                    part.symbol_uses.values()[j].count_estimate() > 0
-                });
-
+            debug_assert!((part.symbol_uses.values().iter()).all(|it| it.count_estimate() > 0));
+            for &ref_ in part.symbol_uses.keys().iter().chain(&inlined_imports) {
                 // Inlined `c.top_level_symbols_to_parts(id, ref_)` against the
                 // hoisted per-file maps so the column pointer math (and the
                 // `&LinkerContext` deref) is out of the inner loop.
@@ -412,6 +442,7 @@ impl LinkerContext<'_, '_> {
         for &alias in export_aliases {
             let exp = resolved_exports.get(alias).unwrap();
             let mut exp_data = exp.data;
+            ns_export_dependencies.extend(exp.initialized_by);
 
             // If this is an export of an import, reference the symbol that the import
             // was eventually resolved to. We need to do this because imports have
@@ -454,13 +485,11 @@ impl LinkerContext<'_, '_> {
                 stmts: stmts_eat1!(Stmt::allocate(arena, S::Return { value: Some(value) }, loc,)),
                 loc,
             };
+            // TODO: test emoji work as expected (relevant for WASM exports)
+            let key = Expr::allocate(arena, E::String::init(alias), loc);
             properties.push(G::Property {
-                key: Some(Expr::allocate(
-                    arena,
-                    // TODO: test emoji work as expected (relevant for WASM exports)
-                    E::String::init(alias),
-                    loc,
-                )),
+                flags: E::own_key_property_flags(&key),
+                key: Some(key),
                 value: Some(Expr::allocate(
                     arena,
                     E::Arrow {

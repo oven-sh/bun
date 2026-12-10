@@ -1,0 +1,328 @@
+//! Joins the mappings of each printed file into the source map of an output file.
+
+use std::io::Write as _;
+
+use bun_collections::ArrayHashMap;
+use bun_core::string_joiner::StringJoiner;
+use bun_core::{FeatureFlags, MutableString};
+use bun_paths::Path;
+use bun_sourcemap::input_source_map::{InputSourceMap, SourceLocation};
+use bun_sourcemap::{
+    DebugIDFormatter, LineColumnOffset, LineColumnOffsetOptional, SourceMapPieces, SourceMapState,
+    VLQ, url,
+};
+
+use crate::cheap_prefix_normalizer;
+use crate::options::SourceMapOption;
+
+struct CompileResultForSourceMap<'r> {
+    /// From the end of the previous result.
+    generated_offset: LineColumnOffset,
+    /// `None` for a "null" mapping, which says that the code after it has no source.
+    source_map_chunk: Option<&'r bun_sourcemap::Chunk>,
+    source_index: u32,
+}
+
+#[derive(Default)]
+pub(crate) struct CompileResultsForSourceMap<'r>(Vec<CompileResultForSourceMap<'r>>);
+
+pub(crate) struct DataForSourceMap<'r> {
+    pub(crate) path: &'r bun_paths::fs::Path<'r>,
+    pub(crate) quoted_contents: Option<&'r [u8]>,
+    pub(crate) input_source_map: Option<&'r InputSourceMap>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SourceMapOptions<'r> {
+    /// What `sources` are relative to.
+    pub(crate) chunk_abs_dir: &'r [u8],
+    pub(crate) sources_are_urls: bool,
+    pub(crate) debug_id: Option<u64>,
+    pub(crate) can_have_shifts: bool,
+}
+
+impl SourceMapOptions<'_> {
+    fn source_for_file(&self, abs_path: &[u8]) -> Vec<u8> {
+        let relative = Path::relative(self.chunk_abs_dir, abs_path).into_portable();
+        if self.sources_are_urls {
+            url::source_from_path(&relative)
+        } else {
+            relative.to_vec()
+        }
+    }
+}
+
+impl<'r> CompileResultsForSourceMap<'r> {
+    /// Records that `code` starts at `prev_offset`, and moves `prev_offset` past it.
+    pub(crate) fn push(
+        &mut self,
+        prev_offset: &mut LineColumnOffsetOptional,
+        code: &[u8],
+        source_map_chunk: Option<&'r bun_sourcemap::Chunk>,
+        source_index: u32,
+    ) {
+        let LineColumnOffsetOptional::Value(generated_offset) = *prev_offset else {
+            return;
+        };
+        let follows_mapping = (self.0.last()).is_some_and(|last| last.source_map_chunk.is_some());
+        if source_map_chunk.is_some() || (follows_mapping && !code.is_empty()) {
+            self.0.push(CompileResultForSourceMap {
+                generated_offset,
+                source_map_chunk,
+                source_index,
+            });
+            prev_offset.reset();
+        }
+        if source_map_chunk.is_none() {
+            prev_offset.advance(code);
+        }
+    }
+
+    pub(crate) fn generate_source_map<'d>(
+        &self,
+        data_for_source_map: impl Fn(u32) -> DataForSourceMap<'d>,
+        options: SourceMapOptions<'_>,
+    ) -> crate::Result<SourceMapPieces> {
+        let _trace = bun_core::perf::trace("Bundler.generateSourceMapForChunk");
+
+        // A file can have several results, but its sources are only written once.
+        let mut source_index_to_sources_index: ArrayHashMap<u32, i32> = ArrayHashMap::new();
+        let mut items: Vec<(Vec<u8>, Option<&[u8]>)> = Vec::new();
+        for result in self.0.iter().filter(|r| r.source_map_chunk.is_some()) {
+            let entry = source_index_to_sources_index.get_or_put(result.source_index)?;
+            if entry.found_existing {
+                continue;
+            }
+            *entry.value_ptr = items.len() as i32;
+
+            let data = data_for_source_map(result.source_index);
+            if let Some(input_source_map) = data.input_source_map {
+                items.extend(input_source_map.sources.iter().map(|source| {
+                    let url = match &source.location {
+                        SourceLocation::File(path) => options.source_for_file(path),
+                        SourceLocation::Url(url) => url.to_vec(),
+                    };
+                    (url, source.quoted_contents.as_deref())
+                }));
+            } else if data.path.is_file() {
+                items.push((
+                    options.source_for_file(data.path.text),
+                    data.quoted_contents,
+                ));
+            } else {
+                items.push((data.path.pretty.to_vec(), data.quoted_contents));
+            }
+        }
+
+        let mut sources = MutableString::init_empty();
+        for (i, (source, _)) in items.iter().enumerate() {
+            if i != 0 {
+                sources.list.extend_from_slice(b", ");
+            }
+            bun_js_printer::quote_for_json(source, &mut sources, false)?;
+        }
+
+        let mut j = StringJoiner::default();
+        j.push_static(b"{\n  \"version\": 3,\n  \"sources\": [");
+        j.push(&sources.list);
+        j.push_static(b"],\n  \"sourcesContent\": [");
+        for (i, (_, quoted_contents)) in items.iter().enumerate() {
+            j.push_static(if i == 0 { b"\n    " } else { b",\n    " });
+            j.push(quoted_contents.unwrap_or(b"null"));
+        }
+        j.push_static(b"\n  ],\n  \"mappings\": \"");
+
+        let mappings_start = j.len;
+        let mut prev_end_state = SourceMapState::default();
+        let mut prev_column_offset = 0;
+        let mut prev_original_name = 0;
+        let mut total_names = 0;
+        for result in &self.0 {
+            let sources_index = source_index_to_sources_index.get(&result.source_index);
+            let mut start_state = SourceMapState {
+                source_index: sources_index.copied().unwrap_or(0),
+                generated_line: result.generated_offset.lines.zero_based(),
+                generated_column: result.generated_offset.columns.zero_based(),
+                ..Default::default()
+            };
+            if start_state.generated_line == 0 {
+                start_state.generated_column += prev_column_offset;
+            }
+
+            let Some(chunk) = result.source_map_chunk else {
+                bun_sourcemap::append_null_mapping(&mut j, prev_end_state, start_state);
+                prev_end_state.generated_column = start_state.generated_column;
+                prev_column_offset = start_state.generated_column;
+                continue;
+            };
+
+            let mappings: &[u8] = &chunk.buffer.list;
+            let before_name =
+                (chunk.names.as_ref()).map_or(mappings.len(), |n| n.first_name_offset);
+            let (head, tail) = mappings.split_at(before_name);
+            bun_sourcemap::append_source_map_chunk(&mut j, prev_end_state, start_state, head)?;
+
+            // The first name of a chunk has index 0, which is one byte.
+            if let (Some(names), [_, rest @ ..]) = (&chunk.names, tail) {
+                j.push_cloned(VLQ::encode(total_names - prev_original_name).slice());
+                j.push(rest);
+                prev_original_name = total_names + names.last_index;
+                total_names += names.count;
+            }
+
+            prev_end_state = chunk.end_state;
+            prev_end_state.source_index += start_state.source_index;
+            prev_column_offset = chunk.final_generated_column;
+
+            // If this was all one line, include the column offset from the start
+            if prev_end_state.generated_line == 0 {
+                prev_end_state.generated_column += start_state.generated_column;
+                prev_column_offset += start_state.generated_column;
+            }
+        }
+        let mappings_end = j.len;
+
+        if let Some(id) = options.debug_id {
+            j.push_static(b"\",\n  \"debugId\": \"");
+            j.push_cloned(DebugIDFormatter { id }.to_string().as_bytes());
+        }
+        j.push_static(b"\",\n  \"names\": [");
+        let names = (self.0.iter()).filter_map(|result| result.source_map_chunk?.names.as_ref());
+        for (i, names) in names.enumerate() {
+            if i != 0 {
+                j.push_static(b", ");
+            }
+            j.push(&names.quoted.list);
+        }
+        j.push_static(b"]\n}");
+
+        let mut pieces = SourceMapPieces::init();
+        pieces.prefix = j.done()?.into_vec();
+        if options.can_have_shifts {
+            pieces.suffix = pieces.prefix.split_off(mappings_end);
+            pieces.mappings = pieces.prefix.split_off(mappings_start);
+        }
+        Ok(pieces)
+    }
+}
+
+pub(crate) fn css_source_map_chunk(
+    code: &[u8],
+    mappings: &[bun_css::printer::Mapping],
+    input_source_map: Option<&InputSourceMap>,
+) -> Option<bun_sourcemap::Chunk> {
+    let mut builder = bun_sourcemap::chunk::Builder {
+        input_source_map,
+        // This maps each declaration to its rule.
+        cover_lines_without_mappings: true,
+        ..Default::default()
+    };
+    for mapping in mappings {
+        // The last rule may have printed nothing.
+        if let Some((before, [_, ..])) = code.split_at_checked(mapping.generated_offset) {
+            builder.add_mapping_to_position(
+                mapping.original_line as i32,
+                mapping.original_column as i32,
+                before,
+            );
+        }
+    }
+    (!builder.source_map.should_ignore()).then(|| builder.generate_chunk(code))
+}
+
+/// How an output file refers to a file that is named after it, such as its source map.
+pub(crate) struct SidecarLink(Vec<u8>);
+
+impl SidecarLink {
+    pub(crate) fn new(public_path: &[u8], final_rel_path: &[u8]) -> Self {
+        Self::from_parts(if public_path.is_empty() {
+            [b"", bun_paths::basename(final_rel_path)]
+        } else {
+            cheap_prefix_normalizer(public_path, final_rel_path)
+        })
+    }
+
+    /// `prefix` is a URL already.
+    pub(crate) fn from_parts([prefix, path]: [&[u8]; 2]) -> Self {
+        let mut url = prefix.to_vec();
+        url::append_to_comment(&mut url, path);
+        Self(url)
+    }
+
+    /// Without the extension of the other file.
+    pub(crate) fn url(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// Appends the comments that lead from an output file to `source_map`. Returns the contents of the
+/// `.map` file, if there is one.
+pub(crate) fn link_source_map(
+    comments: &mut Vec<u8>,
+    source_map: Box<[u8]>,
+    option: SourceMapOption,
+    link: &SidecarLink,
+    debug_id: Option<u64>,
+    is_css: bool,
+) -> Option<Box<[u8]>> {
+    // This comment must go before the sourceMappingURL comment
+    if let Some(id) = debug_id {
+        let _ = write!(comments, "\n//# debugId={}\n", DebugIDFormatter { id });
+    }
+
+    if matches!(option, SourceMapOption::Linked | SourceMapOption::Inline) {
+        comments.extend_from_slice(if is_css { b"/*" } else { b"//" });
+        comments.extend_from_slice(b"# sourceMappingURL=");
+        if option == SourceMapOption::Linked {
+            comments.extend_from_slice(link.url());
+            comments.extend_from_slice(b".map");
+        } else {
+            comments.extend_from_slice(b"data:application/json;base64,");
+            bun_base64::encode_append(comments, &source_map);
+        }
+        comments.extend_from_slice(if is_css { b" */\n" } else { b"\n" });
+    }
+
+    option.has_external_files().then_some(source_map)
+}
+
+impl crate::Chunk<'_> {
+    pub(crate) fn debug_id(&self) -> Option<u64> {
+        (FeatureFlags::SOURCE_MAP_DEBUG_ID && self.content.is_javascript())
+            .then_some(self.isolated_hash)
+    }
+
+    /// Ends `code` with the comments that link to other files. Returns the contents of the `.map`
+    /// file, if there is one.
+    pub(crate) fn finish_code(
+        &mut self,
+        c: &crate::LinkerContext,
+        code: &mut crate::chunk::CodeResult,
+        link: &SidecarLink,
+    ) -> crate::Result<Option<Box<[u8]>>> {
+        let mut comments = Vec::new();
+        crate::legal_comments::append_link(
+            &mut comments,
+            c.options.legal_comments,
+            &self.external_legal_comments,
+            link,
+        );
+        let source_map = match self.content.sourcemap(&c.options) {
+            SourceMapOption::None => None,
+            option => link_source_map(
+                &mut comments,
+                self.output_source_map.finalize(&code.shifts)?,
+                option,
+                link,
+                self.debug_id(),
+                !self.content.is_javascript(),
+            ),
+        };
+
+        let mut buffer = core::mem::take(&mut code.buffer).into_vec();
+        buffer.reserve_exact(comments.len());
+        buffer.append(&mut comments);
+        code.buffer = buffer.into_boxed_slice();
+        Ok(source_map)
+    }
+}

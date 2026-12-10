@@ -15,7 +15,6 @@ use crate::{Chunk, Index, LinkerContext, Part, PartRange, WrapKind};
 
 use bun_ast::StoreRef;
 use bun_ast::{B, Binding, E, Expr, G, Ref, S, Stmt};
-use bun_js_parser::lexer as js_lexer;
 
 use super::convert_stmts_for_chunk::convert_stmts_for_chunk;
 use super::convert_stmts_for_chunk_for_dev_server::convert_stmts_for_chunk_for_dev_server;
@@ -384,8 +383,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                         }
                         _ => unreachable!(),
                     };
-                    if name == b"default" || name == b"__esModule" || !js_lexer::is_identifier(name)
-                    {
+                    if name == b"default" || name == b"__esModule" {
                         continue;
                     }
 
@@ -398,11 +396,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                         if parts_live.is_set(part_idx) {
                             let value_loc =
                                 prop.value.as_ref().expect("infallible: prop has value").loc;
-                            *prop = G::Property {
-                                key: prop.key,
-                                value: Some(Expr::init_identifier(export_ref, value_loc)),
-                                ..Default::default()
-                            };
+                            prop.value = Some(Expr::init_identifier(export_ref, value_loc));
                         }
                     }
                 }
@@ -513,24 +507,24 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     }
                 }
 
-                // TODO: variants of the runtime functions
-                let body_stmts = bun_ast::StoreSlice::new_mut(stmts.all_stmts.as_mut_slice());
                 // The wrapper must be a regular function, not an arrow, so that a
                 // top-level `arguments` reference in the CommonJS body binds to the
                 // wrapper's own `arguments` object (Node and esbuild both allow it).
-                let cjs_args = bun_ast::ExprNodeList::from_slice(&[Expr::init(
-                    E::Function {
-                        func: G::Fn {
-                            args: bun_ast::StoreSlice::new(args.into_bump_slice()),
-                            body: G::FnBody {
-                                stmts: body_stmts,
-                                loc: bun_ast::Loc::EMPTY,
-                            },
-                            ..Default::default()
-                        },
+                let func = G::Fn {
+                    args: bun_ast::StoreSlice::new(args.into_bump_slice()),
+                    body: G::FnBody {
+                        stmts: bun_ast::StoreSlice::new_mut(stmts.all_stmts.as_mut_slice()),
+                        loc: bun_ast::Loc::EMPTY,
                     },
-                    bun_ast::Loc::EMPTY,
-                )]);
+                    ..Default::default()
+                };
+                let cjs_args = bun_ast::ExprNodeList::from_slice(&[if c.options.profiler_names {
+                    // "__commonJS({ 'file.js'(exports, module) { ... } })"
+                    method_named_after_file(c.options.code_path(&source_ref.path), &func)
+                } else {
+                    // "__commonJS(function (exports, module) { ... })"
+                    Expr::init(E::Function { func }, bun_ast::Loc::EMPTY)
+                }]);
 
                 let commonjs_wrapper_definition = Expr::init(
                     E::Call {
@@ -666,8 +660,11 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                                 for decl in local.decls.slice() {
                                     if let Some(initializer) = decl.value {
                                         // Keep in sync with `needs_wrapper_ref` in the parser.
+                                        // Code in front of a "var" can read, assign or declare it.
                                         if initializer.can_be_moved()
-                                            && matches!(decl.binding.data, B::B::BIdentifier(_))
+                                            && let B::B::BIdentifier(id) = decl.binding.data
+                                            && ((end == 0 && value.is_empty())
+                                                || !c.graph.symbol(id.r#ref).is_hoisted())
                                         {
                                             // ie `const main = class { static main() {} }` => `var main = class { static main() {} }`
                                             hoist.decls.push(G::Decl {
@@ -766,18 +763,32 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     // is sometimes not generated.
                     debug_assert!(!ast.wrapper_ref.is_empty()); // js_parser's needsWrapperRef thought wrapper was not needed
 
-                    // "__esm(() => { ... })"
-                    let esm_args = bun_ast::ExprNodeList::from_slice(&[Expr::init(
-                        E::Arrow {
-                            is_async,
-                            body: G::FnBody {
-                                stmts: inner_stmts,
-                                loc: bun_ast::Loc::EMPTY,
-                            },
+                    let body = G::FnBody {
+                        stmts: inner_stmts,
+                        loc: bun_ast::Loc::EMPTY,
+                    };
+                    let closure = if c.options.profiler_names {
+                        // "__esm({ 'file.js'() { ... } })"
+                        let mut func = G::Fn {
+                            body,
                             ..Default::default()
-                        },
-                        bun_ast::Loc::EMPTY,
-                    )]);
+                        };
+                        if is_async {
+                            func.flags.insert(G::FnFlags::IsAsync);
+                        }
+                        method_named_after_file(c.options.code_path(&source_ref.path), &func)
+                    } else {
+                        // "__esm(() => { ... })"
+                        Expr::init(
+                            E::Arrow {
+                                is_async,
+                                body,
+                                ..Default::default()
+                            },
+                            bun_ast::Loc::EMPTY,
+                        )
+                    };
+                    let esm_args = bun_ast::ExprNodeList::from_slice(&[closure]);
 
                     // "var init_foo = __esm(...);"
                     let value = Expr::init(
@@ -874,10 +885,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
     let out_stmts: &mut [Stmt] = out_stmts.slice_mut();
 
     if out_stmts.is_empty() {
-        return PrintResult::Result(PrintResultSuccess {
-            code: Box::new([]),
-            source_map: None,
-        });
+        return PrintResult::Result(PrintResultSuccess::default());
     }
 
     c.print_code_for_file_in_chunk_js(
@@ -893,6 +901,24 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
         part_range.source_index,
         source_ref,
         module_info,
+    )
+}
+
+/// "{ 'file.js'() { ... } }"
+fn method_named_after_file(path: &[u8], func: &G::Fn) -> Expr {
+    let loc = bun_ast::Loc::EMPTY;
+    let method = G::Property {
+        key: Some(Expr::init(E::String::init(path), loc)),
+        value: Some(Expr::init(E::Function { func: *func }, loc)),
+        flags: bun_ast::Flags::Property::IsMethod.into(),
+        ..Default::default()
+    };
+    Expr::init(
+        E::Object {
+            properties: bun_alloc::AstAlloc::vec_from_iter([method]),
+            ..Default::default()
+        },
+        loc,
     )
 }
 

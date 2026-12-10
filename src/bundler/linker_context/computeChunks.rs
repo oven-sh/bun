@@ -1,5 +1,4 @@
 use crate::mal_prelude::*;
-use core::sync::atomic::AtomicUsize;
 use std::io::Write as _;
 
 use bun_alloc::Arena; // bumpalo::Bump re-export
@@ -180,6 +179,7 @@ pub(crate) fn compute_chunks<'a>(
                     entry_bits: entry_point_chunk_bits,
                     content: chunk::Content::Css(chunk::CssChunk {
                         imports_in_chunk_in_order: order,
+                        duplicate_rules: Vec::new(),
                     }),
                     output_source_map: SourceMapPieces::init(),
                     flags: make_flags(
@@ -253,12 +253,12 @@ pub(crate) fn compute_chunks<'a>(
                 js_chunks_with_css += 1;
 
                 if !css_chunk_entry.found_existing {
-                    let mut css_files_with_parts_in_chunk: ArrayHashMap<IndexInt, AtomicUsize> =
+                    let mut css_files_with_parts_in_chunk: ArrayHashMap<IndexInt, ()> =
                         ArrayHashMap::new();
                     for entry in order.slice() {
                         if let chunk::CssImportOrderKind::SourceIndex(si) = &entry.kind {
                             css_files_with_parts_in_chunk
-                                .put(si.get(), AtomicUsize::new(0))
+                                .put(si.get(), ())
                                 .expect("oom");
                         }
                     }
@@ -267,6 +267,7 @@ pub(crate) fn compute_chunks<'a>(
                         entry_bits: entry_bits.clone()?,
                         content: chunk::Content::Css(chunk::CssChunk {
                             imports_in_chunk_in_order: order,
+                            duplicate_rules: Vec::new(),
                         }),
                         files_with_parts_in_chunk: css_files_with_parts_in_chunk,
                         output_source_map: SourceMapPieces::init(),
@@ -364,14 +365,11 @@ pub(crate) fn compute_chunks<'a>(
                                 .insert(chunk::Flags::IS_BROWSER_CHUNK_FROM_SERVER_BUILD);
                         }
 
-                        let entry = js_chunk_entry
+                        js_chunk_entry
                             .value_ptr
                             .files_with_parts_in_chunk
-                            .get_or_put(source_index.get() as u32)
+                            .put(source_index.get() as u32, ())
                             .expect("unreachable");
-                        if !entry.found_existing {
-                            *entry.value_ptr = AtomicUsize::new(0); // Initialize byte count to 0
-                        }
                     } else {
                         // Pass a context struct + fn pointer to entry_bits' forEach.
                         struct Handler<'a, 'c> {
@@ -387,13 +385,10 @@ pub(crate) fn compute_chunks<'a>(
                                 return;
                             }
 
-                            let entry = c.chunks[chunk_idx as usize]
+                            c.chunks[chunk_idx as usize]
                                 .files_with_parts_in_chunk
-                                .get_or_put(c.source_id as u32)
+                                .put(c.source_id as u32, ())
                                 .expect("unreachable");
-                            if !entry.found_existing {
-                                *entry.value_ptr = AtomicUsize::new(0); // Initialize byte count to 0
-                            }
                         }
                         let mut handler = Handler {
                             chunks: js_chunks.values_mut(),

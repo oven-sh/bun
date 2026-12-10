@@ -59,6 +59,7 @@ pub(crate) fn find_imported_css_files_in_js_order(
             Frame::Enter(source_index) => source_index,
         };
 
+        let source_index = (this.css_source_index(source_index.get())).unwrap_or(source_index);
         if visited.is_set(source_index.get() as usize) {
             continue;
         }

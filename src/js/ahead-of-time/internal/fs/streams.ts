@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/fs/streams.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 4c73ad1978cefd870065b89eaf36d4c329a29a24f0008fcb06e721058f973a51.
+// Written against that file with the SHA-256 c18a1f757ec34cf602b5e91e4ba8bd35da8d0eb4523f26164d49a09883b163a8.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // fs.ReadStream and fs.WriteStream are lazily loaded to avoid importing 'node:stream' until required
@@ -136,6 +136,8 @@ function takeFileHandleInternals(internals: FileHandleInternals) {
   } = FileHandle.prototype as FileHandle & { fsync?: undefined });
 }
 
+// Two threads that load one module each could both miss the other.
+if (USES_THREADS) require("node:fs/promises");
 const { internals } = fileHandles;
 if (internals) takeFileHandleInternals(internals);
 else fileHandles.whenLoaded = takeFileHandleInternals;
@@ -356,6 +358,9 @@ function ReadStream(
   // HANDLE on those errors. The base constructor below still validates options
   // such as highWaterMark and signal, and a throw there leaks the fd, as in Node.
   if (windowsHandle != null) this.fd = windowsHandleToFd(windowsHandle);
+
+  // That would take a tick of this thread, and another may be the one that reads process.stdin.
+  if (USES_THREADS && this.fd === 0 && this._construct === streamConstruct) this._construct = undefined;
 
   if (StoredReadable === Readable) Readable.$call(this, options);
   else {
@@ -628,7 +633,10 @@ function WriteStream(
   let fastWriter: FileSink | undefined;
   if (fastPath && fd != null) {
     try {
-      fastWriter = Bun.file(fd as number).writer() as FileSink;
+      fastWriter =
+        USES_THREADS && (fd === 1 || fd === 2)
+          ? require("internal/process/shared_stdio").createSink(fd)
+          : (Bun.file(fd as number).writer() as FileSink);
     } catch {
       fastPath = false;
     }

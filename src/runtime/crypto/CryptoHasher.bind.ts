@@ -31,6 +31,7 @@ const digestOf = (newBuffer: "Buffer" | "Uint8Array") =>
 
 export const CryptoHasher = b.class({
   rustPath: "crate::crypto::crypto_hasher::CryptoHasher",
+  threads: "locked",
   construct: {
     ...method,
     args: { algorithm: b.string.utf8, hmacKey: b.bytes({ from: ["string", "buffer"] }).nullable },
@@ -67,6 +68,7 @@ const hash = { ...method, args: { input, output: DigestOutput.optional }, return
 const staticHasher = (name: string) =>
   b.class({
     rustPath: `crate::crypto::crypto_hasher::${name}`,
+    threads: "locked",
     construct: {},
     proto: {
       byteLength: { getter: b.u32 },

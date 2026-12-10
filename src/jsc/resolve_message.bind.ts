@@ -18,6 +18,7 @@ const methods = {
 export const ResolveMessage = b.class({
   ...errorClass,
   rustPath: "crate::ResolveMessage",
+  threads: "locked",
   proto: {
     code: { ...cached, getter: b.any.returning("string", "undefined") },
     column: coordinate,
@@ -37,6 +38,7 @@ export const ResolveMessage = b.class({
 export const BuildMessage = b.class({
   ...errorClass,
   rustPath: "crate::BuildMessage",
+  threads: "locked",
   proto: {
     column: coordinate,
     level,

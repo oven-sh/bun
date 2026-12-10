@@ -503,6 +503,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDOMFormDataPrototypeFunction_forEach, (JSC::JSGlobalO
 
 JSC::JSValue getInternalProperties(JSC::VM& vm, JSGlobalObject* lexicalGlobalObject, JSDOMFormData* castedThis)
 {
+    Bun::NativeLocker locker { castedThis->wrapped() };
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 
     auto& impl = castedThis->wrapped();
@@ -587,6 +588,7 @@ JSC::JSValue getInternalProperties(JSC::VM& vm, JSGlobalObject* lexicalGlobalObj
 size_t JSDOMFormData::estimatedSize(JSCell* cell, JSC::VM& vm)
 {
     auto& wrapped = uncheckedDowncast<JSDOMFormData>(cell)->wrapped();
+    Bun::NativeLocker locker { wrapped };
     return Base::estimatedSize(cell, vm) + wrapped.memoryCost();
 }
 

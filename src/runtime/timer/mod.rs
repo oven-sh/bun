@@ -1,10 +1,8 @@
 //! Timer subsystem: setTimeout/setInterval/setImmediate scheduling and the
 //! event-loop timer heap.
 
-use bun_collections::ArrayHashMap;
 use bun_core::{Timespec, TimespecMockMode};
 use bun_io::heap::HeapNode as _;
-use bun_jsc::JsCell;
 use bun_jsc::virtual_machine::{CancelHotRunTimers, VirtualMachine};
 use bun_threading::Guarded;
 use core::cell::{Cell, UnsafeCell};
@@ -27,6 +25,9 @@ pub(crate) use timeout_object::TimeoutObject;
 #[path = "ImmediateObject.rs"]
 mod immediate_object;
 pub(crate) use immediate_object::ImmediateObject;
+
+mod across_threads;
+use across_threads::TimerIds;
 
 mod js_timer;
 pub(crate) use js_timer::call_catching;
@@ -304,16 +305,19 @@ pub(crate) struct All {
     pub(crate) immediate_ref_count: Cell<i32>,
     pub(crate) event_loop_delay: EventLoopDelayMonitor,
     pub(crate) fake_timers: FakeTimers,
-    /// The timers whose id script has read.
-    ids: JsCell<ArrayHashMap<u64, *const TimeoutObject>>,
+    ids: TimerIds,
     pub(crate) date_header_timer: DateHeaderTimer,
     pub(crate) wtf_timers: Guarded<TimerHeap>,
 }
 
 impl All {
-    pub(crate) fn init() -> Self {
+    pub(crate) fn init(vm: &VirtualMachine) -> Self {
         Self {
-            last_id: Cell::new(1),
+            last_id: Cell::new(if vm.is_js_thread() {
+                TimerIds::BLOCK
+            } else {
+                1
+            }),
             first_id_of_hot_run: Cell::new(0),
             thread_id: std::thread::current().id(),
             timers: TimerHeap::default(),
@@ -326,7 +330,7 @@ impl All {
             immediate_ref_count: Cell::new(0),
             event_loop_delay: EventLoopDelayMonitor::default(),
             fake_timers: FakeTimers::default(),
-            ids: JsCell::default(),
+            ids: TimerIds::new(),
             date_header_timer: DateHeaderTimer::default(),
             wtf_timers: Guarded::init(TimerHeap::default()),
         }
@@ -335,7 +339,10 @@ impl All {
     /// Returns a new timer id. Ids are positive and never repeat, because a 64-bit counter won't wrap.
     #[inline]
     pub(crate) fn next_id(&self) -> u64 {
-        let id = self.last_id.get();
+        let mut id = self.last_id.get();
+        if id.is_multiple_of(TimerIds::BLOCK) && bun_jsc::js_threads::enabled() {
+            id = TimerIds::take_block(id);
+        }
         self.last_id.set(id.wrapping_add(1));
         id
     }

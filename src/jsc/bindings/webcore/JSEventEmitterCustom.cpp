@@ -37,6 +37,7 @@ JSEventEmitter* jsEventEmitterCastFast(VM& vm, JSC::JSGlobalObject* lexicalGloba
     if (thisObject->inherits<JSEventEmitter>())
         return uncheckedDowncast<JSEventEmitter>(thisObject);
 
+    JSC::CellLocker locker { thisObject };
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     auto clientData = WebCore::clientData(vm);
     auto name = clientData->builtinNames()._eventsPublicName();

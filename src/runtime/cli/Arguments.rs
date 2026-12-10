@@ -578,7 +578,10 @@ pub(crate) const AUTO_REQUIREMENT_ROWS: &[RequirementRow] = {
             Long(b"sql-preconnect"),
             RuntimeRequirement::Feature(Feature::Sql),
         ),
-        (Long(b"useJSThreads"), Nothing),
+        (
+            Long(b"useJSThreads"),
+            RuntimeRequirement::Feature(Feature::Threads),
+        ),
         (Long(b"no-addons"), Nothing),
         (Long(b"no-ffi-cc"), Nothing),
         (Long(b"disallow-code-generation-from-strings"), Nothing),
@@ -720,7 +723,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--aot                            Compile JavaScript and TypeScript to machine code at build time. Requires --compile"
         ),
         parse_param!(
-            "--explain <STR>?...              With --aot: list the code that compiled to a slow path and how to fix it, worst first. Other reports: json, guards, guards-json, trim, allocations"
+            "--explain <STR>?...              With --aot: list the code that compiled to a slow path and how to fix it, worst first. Other reports: json, guards, guards-json, trim, allocations, sharing"
         ),
         parse_param!(
             "--aot-huge-heap                  With --aot: remove the 32 GB heap limit per thread. Uses more memory and runs slower"

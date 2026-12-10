@@ -132,7 +132,7 @@ export const obeyed: Record<string, string[]> = {
 
 export const neverEnd = ["--watch", "--hot", "--redis-preconnect"];
 
-export const needRemovedFeatures: Record<string, string[]> = themselves("--sql-preconnect");
+export const needRemovedFeatures: Record<string, string[]> = themselves("--sql-preconnect --useJSThreads");
 export const needTheBunCommandLine: Record<string, string[]> = themselves(
   "--help -h --aot-allow-code-from-disk --debug-aot --expose-internals",
 );

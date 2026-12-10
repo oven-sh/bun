@@ -297,9 +297,9 @@ impl<const SSL: bool, const MUX: bool> AnyRefCounted for RequestContext<SSL, MUX
 }
 
 /// Reports an error that no `error()` handled. The server keeps running, so a
-/// Worker prints it like the main thread does. Its own handler ends the Worker.
+/// Worker or a `Thread` prints it like the main thread does. Its own handler would end it.
 fn report_unhandled_error(vm: &jsc::VirtualMachine, global: &JSGlobalObject, value: JSValue) {
-    if vm.worker_ref().is_some() {
+    if vm.worker_ref().is_some() || vm.is_js_thread() {
         jsc::VirtualMachine::default_on_unhandled_rejection(vm, global, value);
     } else {
         (vm.on_unhandled_rejection.get())(vm, global, value);
@@ -520,6 +520,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         resp.on_aborted(Self::on_close, self.as_ctx_ptr());
     }
 
+    #[inline]
+    pub(crate) fn take_cookies(&self) -> Option<CookieMapRef> {
+        let request = jsc::js_threads::enabled().then(|| self.request()).flatten();
+        let _locker = request.map(|it| it.head_lock.lock());
+        self.cookies.replace(None)
+    }
+
     pub(crate) fn set_cookies(&self, cookie_map: Option<&CookieMap>) {
         // `new_ref` takes a ref for storage. Replacing drops (and so unrefs)
         // the old one.
@@ -623,6 +630,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     }
 
     fn render_missing_invalid_response(&self, value: JSValue) {
+        if let Some(server) = self.try_server()
+            && let global = server.global_this()
+            && let Err(error) = crate::webcore::body::refuse_if_of_another_thread(global, value)
+        {
+            return self.run_error_handler(global.take_exception(error));
+        }
         let inspect_error = self
             .try_server()
             .and_then(|server| print_invalid_response_error(server.global_this(), value));
@@ -1392,7 +1405,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         }
 
         if let Some(request) = this.request() {
-            request.request_context.set(AnyRequestContext::NULL);
+            request.leave_context();
             this.request_weakref.set(request::WeakRef::EMPTY);
         }
         // if signal is not aborted, abort the signal
@@ -1474,13 +1487,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // The stream ref itself is errored and released by `end_request_streaming()` below.
         self.detach_request_body_producer();
 
-        // Releases the ref taken in `set_cookies` (via `CookieMapRef::drop`).
-        drop(self.cookies.replace(None));
-
         if let Some(request) = self.request() {
-            request.request_context.set(AnyRequestContext::NULL);
+            request.leave_context();
             self.request_weakref.set(request::WeakRef::EMPTY);
         }
+
+        // Releases the ref taken in `set_cookies` (via `CookieMapRef::drop`).
+        drop(self.cookies.replace(None));
 
         // if signal is not aborted, abort the signal
         if let Some(signal) = self.signal.take()
@@ -2303,7 +2316,6 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     return;
                 }
                 if let Some(content_length) = headers.fast_get(jsc::HTTPHeaderName::ContentLength) {
-                    // Parse before renderMetadata(), which derefs the FetchHeaders and frees the borrowed StringImpl.
                     let content_length_str = content_length.to_utf8();
                     let len = HTTP::parse_content_length_strict(content_length_str.slice());
                     drop(content_length_str);
@@ -3179,7 +3191,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                     let s = response
                         .get_init_headers()?
                         .fast_get(jsc::HTTPHeaderName::ContentLength)?
-                        .to_utf8();
+                        .into_utf8();
                     HTTP::parse_content_length_strict(s.slice())
                 })
                 .flatten();
@@ -3495,7 +3507,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             self.do_write_status(status);
         }
 
-        if let Some(cookies) = self.cookies.replace(None) {
+        if let Some(cookies) = self.take_cookies() {
             let server = self.server();
             let global_this = server.global_this();
             let resp = self.resp.get().expect("infallible: resp bound");

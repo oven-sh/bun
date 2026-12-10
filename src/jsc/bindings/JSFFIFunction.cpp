@@ -25,11 +25,13 @@
 
 #include "root.h"
 #include "JSFFIFunction.h"
+#include "SharedNative.h"
 
 #include <JavaScriptCore/JSArray.h>
 #include <JavaScriptCore/JSCJSValueInlines.h>
 #include <JavaScriptCore/StackVisitor.h>
 #include <JavaScriptCore/VM.h>
+#include <JavaScriptCore/VMGroup.h>
 #include "GeneratedFfi.h"
 #include "ZigGlobalObject.h"
 
@@ -103,7 +105,8 @@ extern "C" bool Bun__FFI__closeFunctions(Zig::GlobalObject* globalObject, JSC::E
     }
 
     auto& vm = JSC::getVM(globalObject);
-    bool isRunning = false;
+    // The stacks of other threads cannot be walked.
+    bool isRunning = JSC::threadsEnabled() && vm.group()->hasThreads();
     JSC::StackVisitor::visit(vm.topCallFrame, vm, [&](JSC::StackVisitor& visitor) -> WTF::IterationStatus {
         JSC::CalleeBits callee = visitor->callee();
         if (!callee.isCell() || !callee.asCell())
@@ -158,6 +161,9 @@ JSFFIFunction* JSFFIFunction::create(VM& vm, Zig::GlobalObject* globalObject, un
 JSC_DEFINE_HOST_FUNCTION(JSFFIFunction::trampoline, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     const auto* function = uncheckedDowncast<JSFFIFunction>(callFrame->jsCallee());
+    // The data of a function from cc() is its library's napi_env, if that has one.
+    if (function->dataPtr && Bun::throwIfSpawnedThread(globalObject, "Node-API"_s)) [[unlikely]]
+        return {};
     return function->function()(globalObject, callFrame);
 }
 

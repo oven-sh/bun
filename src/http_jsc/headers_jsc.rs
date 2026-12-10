@@ -29,6 +29,7 @@ pub fn from_fetch_headers(
     fetch_headers: Option<&FetchHeaders>,
     body_content_type: Option<&[u8]>,
 ) -> JsResult<Headers> {
+    let _locker = fetch_headers.and_then(FetchHeaders::lock);
     let (fetch_header_count, buf_len_before_content_type) =
         match fetch_headers.map(FetchHeaders::count) {
             None => (0, 0),

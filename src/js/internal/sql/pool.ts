@@ -438,6 +438,7 @@ async function createPooledConnectionHandle<ConnectionHandle extends NativeConne
   login.otherPassword ??= options.adapter === "postgres" && prepared !== password;
 
   try {
+    if (USES_THREADS) adapter.setNativeCallbacks();
     return adapter.createNativeConnection(
       hostname,
       Number(port),
@@ -490,6 +491,8 @@ abstract class BaseSQLAdapter<ConnectionHandle extends NativeConnection, QueryHa
   public readonly supportsReservedConnections = true;
 
   abstract readonly createNativeConnection: NativeCreateConnection<ConnectionHandle>;
+  /** The native side keeps them for each thread. */
+  abstract readonly setNativeCallbacks: () => void;
   protected abstract readonly createNativeQuery: NativeCreateQuery<QueryHandle>;
   abstract readonly ErrorClass: new (message: string, options: { code: string }) => Error;
   /// ERR_POSTGRES_ or ERR_MYSQL_

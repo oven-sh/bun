@@ -100,6 +100,7 @@ size_t JSDOMURL::estimatedSize(JSC::JSCell* cell, JSC::VM& vm)
 {
     auto* thisObject = uncheckedDowncast<JSDOMURL>(cell);
     auto& wrapped = thisObject->wrapped();
+    Bun::NativeLocker locker { wrapped };
     return Base::estimatedSize(cell, vm) + wrapped.memoryCost();
 }
 
@@ -676,6 +677,7 @@ JSC_DEFINE_HOST_FUNCTION(jsDOMURLPrototypeFunction_inspectCustom, (JSGlobalObjec
         return JSValue::encode(thisValue);
 
     auto& impl = thisObject->wrapped();
+    Bun::NativeLocker locker { impl };
     JSObject* data = constructEmptyObject(lexicalGlobalObject);
     Bun::putDirectNamed(vm, data, "href"_s, jsString(vm, impl.href().string()));
     Bun::putDirectNamed(vm, data, "origin"_s, jsString(vm, impl.origin()));
@@ -789,7 +791,7 @@ void JSDOMURL::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     Base::visitChildren(thisObject, visitor);
     visitor.append(thisObject->m_searchParams);
     visitor.append(thisObject->m_href);
-    visitor.reportExtraMemoryVisited(thisObject->protectedWrapped()->memoryCostForGC());
+    visitor.reportExtraMemoryVisited(thisObject->wrapped().memoryCostForGC());
 }
 
 DEFINE_VISIT_CHILDREN(JSDOMURL);

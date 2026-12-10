@@ -35,6 +35,7 @@ static JSC_DECLARE_CUSTOM_GETTER(jsJSBunRequestGetCookies);
 static JSC_DECLARE_HOST_FUNCTION(jsJSBunRequestClone);
 
 extern "C" void Bun__JSRequest__calculateEstimatedByteSize(void* requestPtr);
+extern "C" void Request__prepareForThreads(JSBunRequest*, JSC::JSGlobalObject*);
 
 static const HashTableValue JSBunRequestPrototypeValues[] = {
     { "params"_s, static_cast<unsigned>(JSC::PropertyAttribute::CustomAccessor | JSC::PropertyAttribute::ReadOnly | JSC::PropertyAttribute::DontDelete), NoIntrinsic, { HashTableValue::GetterSetterType, jsJSBunRequestGetParams, nullptr } },
@@ -50,6 +51,8 @@ JSBunRequest* JSBunRequest::create(JSC::VM& vm, JSC::Structure* structure, void*
 
     JSBunRequest* ptr = new (NotNull, JSC::allocateCell<JSBunRequest>(vm)) JSBunRequest(vm, structure, sinkPtr, params);
     ptr->finishCreation(vm);
+    if (JSC::threadsEnabled()) [[unlikely]]
+        Request__prepareForThreads(ptr, structure->globalObject());
     return ptr;
 }
 
@@ -120,6 +123,7 @@ JSBunRequest* JSBunRequest::clone(JSC::VM& vm, JSGlobalObject* globalObject)
     if (auto* cookiesObject = cookies()) {
         if (auto* wrapper = dynamicDowncast<JSCookieMap>(cookiesObject)) {
             auto cookieMap = wrapper->protectedWrapped();
+            Bun::NativeLocker locker { cookieMap.get() };
             auto cookieMapClone = cookieMap->clone();
             auto cookies = WebCore::toJSNewlyCreated(globalObject, uncheckedDowncast<JSDOMGlobalObject>(globalObject), WTF::move(cookieMapClone));
             clone->setCookies(cookies.getObject());
@@ -207,6 +211,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsJSBunRequestGetParams, (JSC::JSGlobalObject * globalO
     if (!request)
         return JSValue::encode(jsUndefined());
 
+    JSC::CellLocker threadLocker { request };
     auto* params = request->params();
     if (!params) {
         auto* prototype = defaultGlobalObject(globalObject)->m_JSBunRequestParamsPrototype.get(globalObject);
@@ -224,6 +229,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsJSBunRequestGetCookies, (JSC::JSGlobalObject * global
     if (!request)
         return JSValue::encode(jsUndefined());
 
+    JSC::CellLocker threadLocker { request };
     auto* cookies = request->cookies();
     if (!cookies) {
         auto& vm = globalObject->vm();
@@ -235,6 +241,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsJSBunRequestGetCookies, (JSC::JSGlobalObject * global
         if (!headers) return JSValue::encode(jsUndefined());
 
         auto& fetchHeaders = headers->wrapped();
+        Bun::NativeLocker locker { fetchHeaders };
 
         auto cookieHeader = fetchHeaders.internalHeaders().get(HTTPHeaderName::Cookie);
 
@@ -269,6 +276,9 @@ JSC_DEFINE_HOST_FUNCTION(jsJSBunRequestClone, (JSC::JSGlobalObject * globalObjec
         return {};
     }
 
+    if (Bindgen::belongsToAnotherThread(request)) [[unlikely]]
+        RELEASE_AND_RETURN(throwScope, Bindgen::throwBelongsToAnotherThread(globalObject, request));
+
     auto clone = request->clone(vm, globalObject);
     RETURN_IF_EXCEPTION(throwScope, {});
     return JSValue::encode(clone);
@@ -284,6 +294,7 @@ Structure* createJSBunRequestStructure(JSC::VM& vm, Zig::GlobalObject* globalObj
 extern "C" EncodedJSValue Bun__getParamsIfBunRequest(JSC::EncodedJSValue thisValue)
 {
     if (auto* request = dynamicDowncast<JSBunRequest>(JSValue::decode(thisValue))) {
+        JSC::CellLocker threadLocker { request };
         auto* params = request->params();
         if (!params) {
             return JSValue::encode(jsUndefined());

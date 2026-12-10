@@ -156,6 +156,7 @@ extern "C" EncodedJSValue JSC__JSArray__tryCreateOfImmediates(JSGlobalObject* gl
 
 extern "C" EncodedJSValue JSC__JSArray__tryCopy(JSArray* source, JSGlobalObject* globalObject)
 {
+    CellLocker locker { source };
     if (hasAnyArrayStorage(source->indexingType()) || !hasIndexedProperties(source->indexingType()))
         return {};
     return JSValue::encode(tryCreateArray(globalObject, source->indexingType(), source->length(), [&](std::span<uint64_t> elements) {

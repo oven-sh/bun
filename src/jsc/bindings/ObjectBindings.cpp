@@ -15,6 +15,7 @@
 #include <JavaScriptCore/PropertySlot.h>
 #include <JavaScriptCore/SymbolObject.h>
 #include <JavaScriptCore/JSGlobalObject.h>
+#include <JavaScriptCore/ThreadRestriction.h>
 
 namespace Bun {
 
@@ -168,6 +169,11 @@ extern "C" PropertyNameArray* JSC__JSObject__ownEnumerableNames(JSObject* object
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     PropertyNameArrayBuilder found(vm, PropertyNameMode::Strings, PrivateSymbolMode::Exclude);
+    if (isRestrictedToThread(object)) [[unlikely]] {
+        // Throws on another thread. The names of an array are not listed through its method table.
+        object->isExtensible(globalObject);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+    }
     if (skipsElementsOfArray && object->inherits<JSArray>())
         object->getOwnNonIndexPropertyNames(globalObject, found, DontEnumPropertiesMode::Exclude);
     else
@@ -294,8 +300,9 @@ extern "C" EncodedJSValue JSC__GetterSetter__callGetter(GetterSetter* accessor, 
 // For an array, a Map or a Set.
 extern "C" bool JSC__JSObject__mayHaveEnumerableNames(JSObject* collection)
 {
+    SharedCellLocker locker { collection };
     Structure* structure = collection->structure();
-    if (structure->maxOffset() != invalidOffset || structure->hasNonReifiedStaticProperties())
+    if (structure->maxOffset() != invalidOffset || structure->hasNonReifiedStaticProperties() || isRestrictedToThread(collection))
         return true;
     return collection->type() != ArrayType && (collection->type() == DerivedArrayType || hasIndexedProperties(structure->indexingType()));
 }
@@ -317,12 +324,17 @@ static NEVER_INLINE EncodedJSValue elementInAnyStorage(JSObject* object, uint32_
 
 extern "C" EncodedJSValue JSC__JSObject__directElement(JSObject* object, uint32_t index)
 {
+    SharedCellLocker locker { object };
     if (hasContiguous(object->indexingType()) && index < object->butterfly()->publicLength()) [[likely]]
         return JSValue::encode(object->butterfly()->contiguous().atUnsafe(index).get());
     return elementInAnyStorage(object, index);
 }
 
-extern "C" bool JSC__JSObject__hasElements(JSObject* object) { return hasIndexedProperties(object->indexingType()) && object->canHaveExistingOwnIndexedProperties(); }
+extern "C" bool JSC__JSObject__hasElements(JSObject* object)
+{
+    SharedCellLocker locker { object };
+    return hasIndexedProperties(object->indexingType()) && object->canHaveExistingOwnIndexedProperties();
+}
 
 extern "C" uint32_t JSC__JSObject__endOfDenseElements(JSObject* object) { return std::min(object->getArrayLength(), object->getVectorLength()); }
 
@@ -330,6 +342,7 @@ static SparseArrayValueMap* sparseMapOf(JSObject* object) { return hasAnyArraySt
 
 extern "C" uint32_t JSC__JSObject__sparseElementCount(JSObject* object)
 {
+    SharedCellLocker locker { object };
     SparseArrayValueMap* map = sparseMapOf(object);
     return map ? map->size() : 0;
 }
@@ -349,6 +362,7 @@ extern "C" uint32_t JSC__JSObject__copySparseIndices(JSObject* object, bool only
 // No index from `index` up to the result has an element.
 extern "C" uint32_t JSC__JSArray__skipHoles(JSArray* array, uint32_t index, uint32_t end)
 {
+    SharedCellLocker locker { array };
     for (unsigned endOfVector = std::min(end, array->getVectorLength()); index < endOfVector; ++index) {
         if (array->tryGetIndexQuickly(index))
             return index;

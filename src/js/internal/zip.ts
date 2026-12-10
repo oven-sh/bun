@@ -151,9 +151,14 @@ function isTooLong(text: string) {
 }
 
 let unclosedFiles: FinalizationRegistry<number> | undefined;
+if (USES_THREADS) unclosedFiles = new FinalizationRegistry(closeUnclosedFile);
+
+function closeUnclosedFile(fd: number) {
+  $pokePromiseAsHandled(binding.close(fd));
+}
 
 function closeWhenCollected(owner: object, fd: number) {
-  unclosedFiles ??= new FinalizationRegistry(fd => $pokePromiseAsHandled(binding.close(fd)));
+  unclosedFiles ??= new FinalizationRegistry(closeUnclosedFile);
   unclosedFiles.register(owner, fd, owner);
 }
 

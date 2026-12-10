@@ -1263,6 +1263,7 @@ class WebSocket extends EventEmitter {
   }
 
   close(code?: number, data?: string | Uint8Array): void {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A WebSocket");
     if (this.readyState === CLOSED) return;
     if (this.readyState === CONNECTING) {
       const msg = "WebSocket was closed before the connection was established";
@@ -1307,6 +1308,7 @@ class WebSocket extends EventEmitter {
   }
 
   pause(): void {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A WebSocket");
     if (this.readyState === CONNECTING || this.readyState === CLOSED) {
       return;
     }
@@ -1317,14 +1319,17 @@ class WebSocket extends EventEmitter {
   }
 
   ping(data?: any, mask?: boolean | SendCallback, cb?: SendCallback): void {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A WebSocket");
     sendControl(this, 0x09, data, mask, cb);
   }
 
   pong(data?: any, mask?: boolean | SendCallback, cb?: SendCallback): void {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A WebSocket");
     sendControl(this, 0x0a, data, mask, cb);
   }
 
   resume(): void {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A WebSocket");
     if (this.readyState === CONNECTING || this.readyState === CLOSED) {
       return;
     }
@@ -1335,6 +1340,7 @@ class WebSocket extends EventEmitter {
   }
 
   send(data: any, options?: SendOptions | SendCallback, cb?: SendCallback): void {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A WebSocket");
     if (this.readyState === CONNECTING) {
       throw new Error("WebSocket is not open: readyState 0 (CONNECTING)");
     }
@@ -1409,6 +1415,7 @@ class WebSocket extends EventEmitter {
   }
 
   terminate(): void {
+    if (USES_THREADS) require("internal/threads").checkOwner(this, "A WebSocket");
     if (this.readyState === CLOSED) return;
     if (this.readyState === CONNECTING) {
       const msg = "WebSocket was closed before the connection was established";

@@ -2024,6 +2024,8 @@ impl<'a> Resolver<'a> {
         }
 
         if check_package {
+            // `--external x` also covers `node:x` after a "browser" map key matched it as written.
+            let mut bare_external_name: Option<&[u8]> = None;
             if self.opts.polyfill_node_globals {
                 let had_node_prefix = import_path.starts_with(b"node:");
                 let import_path_without_node_prefix: &[u8] = if had_node_prefix {
@@ -2032,24 +2034,33 @@ impl<'a> Resolver<'a> {
                     import_path
                 };
 
-                // The importer's package.json "browser" map wins over the builtin
-                // polyfill. The lookup uses the bare name so it matches the same
-                // spellings the polyfill table below does.
-                let browser_map_overrides_builtin = self.care_about_browser_field
-                    && matches!(self.dir_info_cached(source_dir), Ok(Some(info))
-                    if info
-                        .get_enclosing_browser_scope()
-                        .is_some_and(|scope| {
-                            self.check_browser_map::<{ BrowserMapPathKind::PackagePath }>(
-                                scope,
-                                &path_of_specifier(import_path_without_node_prefix, kind),
-                            )
+                // The importer's "browser" map wins over the builtin: the key as written, then the bare key.
+                let browser_map_name = if self.care_about_browser_field
+                    && let Ok(Some(info)) = self.dir_info_cached(source_dir)
+                    && let Some(scope) = info.get_enclosing_browser_scope()
+                {
+                    let mut has_key = |name: &[u8]| {
+                        self.check_browser_map::<{ BrowserMapPathKind::PackagePath }>(
+                            scope,
+                            &path_of_specifier(name, kind),
+                        )
                             .is_some()
-                        }));
+                    };
+                    if had_node_prefix && has_key(import_path) {
+                        bare_external_name = Some(import_path_without_node_prefix);
+                        Some(import_path)
+                    } else if has_key(import_path_without_node_prefix) {
+                        Some(import_path_without_node_prefix)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
 
-                if browser_map_overrides_builtin {
-                    // check_package_path re-runs this lookup; give it the bare name.
-                    import_path = import_path_without_node_prefix;
+                if let Some(name) = browser_map_name {
+                    // `--external` and check_package_path, which re-runs this lookup, use this name.
+                    import_path = name;
                 } else {
                     result.jsx = self.opts.jsx.clone();
 
@@ -2101,7 +2112,10 @@ impl<'a> Resolver<'a> {
 
             // Check for external packages first
             if !kind.is_entry_point()
-                && let Some(query) = self.opts.external.package_of(import_path)
+                && let Some(query) = [Some(import_path), bare_external_name]
+                    .into_iter()
+                    .flatten()
+                    .find_map(|name| self.opts.external.package_of(name))
             {
                 if let Some(debug) = self.debug_logs.as_mut() {
                     debug.add_note_fmt(format_args!(

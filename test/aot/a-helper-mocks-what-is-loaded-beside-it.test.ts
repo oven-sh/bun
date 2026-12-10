@@ -78,3 +78,55 @@ test("what a file throws doesn't come out of the call that mocks it", async () =
   expect(heardIn(compiled.stdout)).toEqual(heardIn(plain.stdout));
   expect(compiled.exitCode).toBe(plain.exitCode);
 });
+
+// The helper mocks a file that another import of the test file imports. The load hasn't requested that file by then.
+const imported = {
+  "an import": [`import { rate } from "./api.FILE";\nexport const get = () => rate();\n`, ["after"]],
+  "an import a file deeper": [`export { get } from "./deeper.ts";\n`, ["after"]],
+  "a require()": [`const api = require("./api.FILE");\nexport const get = () => api.rate();\n`, ["after", "before"]],
+} as const;
+
+for (const [file, body] of [
+  ["cjs", `console.log("HEARD api runs");\nexports.rate = () => "real";\n`],
+  ["ts", `console.log("HEARD api runs");\nexport const rate = () => "real";\n`],
+] as const) {
+  for (const [name, [text, orders]] of Object.entries(imported)) {
+    // Which of the two fetches ends first isn't settled where the one before the helper imports the file.
+    for (const order of orders) {
+      test(`${name} of api.${file}, ${order} the helper`, async () => {
+        const imports = [`import { ready } from "./helper.cjs";`, `import { get } from "./app.ts";`];
+        if (order === "before") imports.reverse();
+        const { plain, compiled } = await both(
+          {
+            [`api.${file}`]: body,
+            "app.ts": text.replace("FILE", file),
+            "deeper.ts": `import { rate } from "./api.${file}";\nexport const get = () => rate();\n`,
+            "helper.cjs": `const { mock } = require("bun:test");\nmock.module("./api.${file}", () => ({ rate: () => "mock" }));\nconsole.log("HEARD mocked");\nexports.ready = true;\n`,
+            "a.test.ts": `import { test } from "bun:test";\n${imports.join("\n")}\ntest("a", () => console.log("HEARD", ready, get()));\n`,
+          },
+          ["./a.test.ts"],
+        );
+        const expected = ["HEARD mocked", "HEARD true mock"];
+        expect(heardIn(plain.stdout)).toEqual(expected);
+        expect(heardIn(compiled.stdout)).toEqual(expected);
+        expect(compiled.exitCode).toBe(0);
+      });
+    }
+  }
+}
+
+test("a CommonJS file that the test file imports before the helper", async () => {
+  const { plain, compiled } = await both(
+    {
+      "api.cjs": `console.log("HEARD api runs");\nexports.rate = () => "real";\n`,
+      "app.ts": `import { rate } from "./api.cjs";\nexport const get = () => rate();\n`,
+      "helper.cjs": `const { mock } = require("bun:test");\nmock.module("./api.cjs", () => ({ rate: () => "mock" }));\nconsole.log("HEARD mocked");\nexports.ready = true;\n`,
+      "a.test.ts": `import { test } from "bun:test";\nimport { rate } from "./api.cjs";\nimport { ready } from "./helper.cjs";\nimport { get } from "./app.ts";\ntest("a", () => console.log("HEARD", ready, rate(), get()));\n`,
+    },
+    ["./a.test.ts"],
+  );
+  const expected = ["HEARD api runs", "HEARD mocked", "HEARD true mock mock"];
+  expect(heardIn(plain.stdout)).toEqual(expected);
+  expect(heardIn(compiled.stdout)).toEqual(expected);
+  expect(compiled.exitCode).toBe(0);
+});

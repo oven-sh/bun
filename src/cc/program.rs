@@ -1,9 +1,10 @@
 use crate::asm::is_assembly;
+use crate::decl::{Direction, When};
 use crate::entries::Engine;
 use crate::features::{self, Features};
 use crate::ir::{AGG, F64, FN_ASM, FnIr, I8, I32, Ir, labels_of_asm};
 use crate::lex::{KindOfText, Text, tidy};
-use crate::link::{G_FUNC, G_OF_OBJECT, G_POINTED_TO, Link, hash};
+use crate::link::{Call, G_FUNC, G_OF_OBJECT, G_POINTED_TO, Link, Rules, hash};
 use crate::object::{Place, Surroundings};
 use crate::pp::{File, OWN_HEADERS};
 use crate::target::{Arch, System, Target};
@@ -13,15 +14,15 @@ use crate::types::*;
 use crate::unit::{MOST_BYTES_OF_TEXT, Tu};
 use crate::util::{UVec, lossy};
 use crate::{arm64, inline, stmt, tier, x64};
-use bun_sort::SortByNumber;
 use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Where the text of a file is appended.
 pub struct Sink<'a> {
     text: &'a mut Vec<u8>,
     is_from_stream: &'a AtomicBool,
+    most: usize,
 }
 
 impl<'a> Sink<'a> {
@@ -29,7 +30,13 @@ impl<'a> Sink<'a> {
         Sink {
             text,
             is_from_stream,
+            most: MOST_BYTES_OF_TEXT,
         }
+    }
+
+    pub(crate) fn of_at_most(self, bytes: usize) -> Sink<'a> {
+        let most = self.most.min(bytes);
+        Sink { most, ..self }
     }
 
     /// There is no reading it again.
@@ -39,7 +46,7 @@ impl<'a> Sink<'a> {
 
     /// None if the file is too large. Leaves room for what follows it, for whose sake the text is not to move.
     pub fn with_room(self, bytes: usize) -> Option<&'a mut Vec<u8>> {
-        if bytes > MOST_BYTES_OF_TEXT {
+        if bytes > self.most {
             return None;
         }
         if self.text.capacity() - self.text.len() < bytes + 4096 {
@@ -50,7 +57,7 @@ impl<'a> Sink<'a> {
 
     /// For a file that does not tell its size. `read` returns zero at the end. False if it fails, or does not come to an end.
     pub fn fill(self, mut read: impl FnMut(&mut [u8]) -> Option<usize>) -> bool {
-        let (mut piece, most) = ([0; 1 << 14], self.text.len() + MOST_BYTES_OF_TEXT / 4);
+        let (mut piece, most) = ([0; 1 << 14], self.text.len() + self.most / 4);
         while self.text.len() <= most
             && let Some(n) = read(&mut piece)
         {
@@ -124,8 +131,10 @@ pub struct Diagnostic {
 }
 
 /// It takes longer, and is hardly ever called for.
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Clone)]
 pub(crate) enum Remedy {
+    /// The units and the names.
+    Weaken(Vec<(u32, Vec<u8>)>),
     OptimizeToLink,
     ExpandWhatIsSkipped,
 }
@@ -191,6 +200,12 @@ pub struct Options {
     pub library_dirs: Vec<Vec<u8>>,
     pub system_library_dirs: Vec<Vec<u8>>,
     pub libraries: Vec<Library>,
+    pub(crate) libraries_of_flags: Vec<LibraryOfFlags>,
+    /// The paths of archives of which all members count.
+    pub(crate) whole_archives: Vec<Vec<u8>>,
+    /// As if something used them.
+    pub(crate) names_to_find: Vec<Vec<u8>>,
+    pub(crate) rules_for_linking: Rules,
     pub(crate) predefined: Vec<(&'static [u8], Option<&'static [u8]>)>,
     /// The directives for which `-D` and `-U`, `-imacros`, and `-include` stand.
     pub(crate) definitions: Vec<u8>,
@@ -235,6 +250,8 @@ pub struct Options {
     pub sysroot: Option<Vec<u8>>,
     /// For `address_of`. The caller is told of every error, so nothing is left for later.
     pub asked_for: Vec<Vec<u8>>,
+    /// So `main` may be in a library.
+    pub is_program: bool,
     /// Where the counter of every function starts, whatever its size.
     pub optimizes_after: Option<u32>,
     pub waits_for_optimizer: bool,
@@ -243,6 +260,8 @@ pub struct Options {
     /// The braces in the text of a function need not pair up.
     pub(crate) expands_what_is_skipped: bool,
     pub(crate) former_error: Option<Diagnostic>,
+    /// Whose definitions come ahead of what says so, with their units.
+    pub(crate) weak_names: Vec<(u32, Vec<u8>)>,
     /// For `Export::entry`.
     pub entries_for: Option<Engine>,
 }
@@ -269,6 +288,9 @@ impl Options {
             _ => is_assembly(path).then_some(Language::AssemblyWithMacros),
         })
     }
+    pub fn names_libraries(&self) -> bool {
+        !self.libraries.is_empty() || !self.libraries_of_flags.is_empty()
+    }
     pub(crate) fn kind_of_text(&self, path: &[u8]) -> KindOfText {
         match self.language_of(path) {
             Some(Language::Assembly) => KindOfText::Assembly,
@@ -278,7 +300,8 @@ impl Options {
     }
     /// False if another attempt would end the same way.
     pub fn change_after(&mut self, error: &Diagnostic) -> bool {
-        match error.remedy {
+        match &error.remedy {
+            Some(Remedy::Weaken(names)) => self.weak_names.clone_from(names),
             Some(Remedy::OptimizeToLink) => self.needs_optimizer_to_link = true,
             Some(Remedy::ExpandWhatIsSkipped) => {
                 self.expands_what_is_skipped = true;
@@ -296,6 +319,15 @@ impl Options {
 pub struct Library {
     pub name: Vec<u8>,
     pub is_required: bool,
+}
+
+/// It may be missing.
+#[derive(Clone)]
+pub(crate) struct LibraryOfFlags {
+    pub(crate) name: Vec<u8>,
+    pub(crate) is_whole: bool,
+    /// The path of the next file, if there is one.
+    pub(crate) ahead_of: Option<Vec<u8>>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -365,11 +397,14 @@ impl Interface {
     }
 
     pub fn entry_point(&self, target: Target) -> Option<&Export> {
-        let names: &[&[u8]] = match target.system {
-            System::Windows => &[b"main", b"wmain", b"WinMain", b"wWinMain"],
-            _ => &[b"main"],
-        };
-        names.iter().find_map(|name| self.export(name))
+        (names_of_entry_points(target).iter()).find_map(|name| self.export(name))
+    }
+}
+
+fn names_of_entry_points(target: Target) -> &'static [&'static [u8]] {
+    match target.system {
+        System::Windows => &[b"main", b"wmain", b"WinMain", b"wWinMain"],
+        _ => &[b"main"],
     }
 }
 
@@ -410,7 +445,8 @@ pub(crate) struct Global {
     pub(crate) has_traps: bool,
     pub(crate) has_wide_vectors: bool,
     assumed: Vec<(u32, Assumed)>,
-    has_assumed_wrongly: bool,
+    pub(crate) has_assumed_wrongly: bool,
+    pub(crate) weakened_late: Vec<(u32, Vec<u8>)>,
     /// A packed structure may have some.
     pub(crate) misplaces_vectors: bool,
     pub(crate) intrinsics: Option<crate::intrinsic::Index>,
@@ -457,6 +493,15 @@ pub(crate) struct Generators {
 }
 
 impl Global {
+    fn link_with_libraries_ahead_of(&mut self, path: Option<&[u8]>) {
+        for it in &self.options.libraries_of_flags {
+            if it.ahead_of.as_deref() == path {
+                self.link.objects.takes_all = it.is_whole;
+                self.link.link_with(&it.name, None);
+            }
+        }
+        self.link.objects.takes_all = false;
+    }
     pub(crate) fn optimizes_ahead(&self) -> bool {
         !self.link.runs_here()
     }
@@ -656,6 +701,7 @@ impl Compiler {
         search.of_frameworks.clone_from(&o.framework_dirs);
         search.of_system.clone_from(&o.system_library_dirs);
         search.prefers_archives = o.prefers_archives;
+        g.link.rules = o.rules_for_linking;
         if o.target.arch == Arch::X64 {
             g.generators.x64.place_constants(&mut g.link);
         }
@@ -666,7 +712,9 @@ impl Compiler {
             let text;
             let (path, before) = (source.path, g.bytes_read);
             let could_not_read = || format!("could not read \"{}\"", lossy(path));
+            g.link_with_libraries_ahead_of(Some(path));
             if g.options.language_of(path).is_none() {
+                g.link.objects.takes_all = g.options.whole_archives.iter().any(|it| it == path);
                 let bytes = source.contents.map(<[u8]>::to_vec);
                 let bytes = bytes.or_else(|| g.link.read_file(path));
                 match g.link.add_file(path, bytes.ok_or_else(could_not_read)?) {
@@ -677,9 +725,9 @@ impl Compiler {
             }
             let file = g.open_source(source).ok_or_else(could_not_read)?;
             g.open_parts_of(file);
-            g.link.objects.units_ahead += 1;
-            files.push((file, (g.bytes_read - before) as u32));
+            files.push((file, (g.bytes_read - before) as u32, g.link.next_position()));
         }
+        g.link_with_libraries_ahead_of(None);
         for Library { name, is_required } in &g.options.libraries {
             if !g.link.link_with(name, None) && *is_required {
                 return Err(format!("could not load the library \"{}\"", lossy(name)).into());
@@ -707,9 +755,10 @@ impl Compiler {
         for i in 0.. {
             let tu = &mut compiler.tu;
             for path in core::mem::take(&mut tu.g.link.objects.to_assemble) {
-                files.extend(tu.g.open_file(&path).map(|file| (file, 0)));
+                let file = tu.g.open_file(&path);
+                files.extend(file.map(|file| (file, 0, tu.g.link.next_position())));
             }
-            let Some(&(file, bytes)) = files.get(i) else {
+            let Some(&(file, bytes, position)) = files.get(i) else {
                 break;
             };
             if i != 0 {
@@ -717,6 +766,7 @@ impl Compiler {
                 let before = core::mem::replace(tu, Tu::new(g, ir, bytes));
                 tu.g.tus[i - 1] = Some(before);
             }
+            (tu.position, tu.g.link.position) = (position, position);
             tu.start_main(file);
             let result = match tu.g.options.language_of(&tu.g.files[file as usize].path) {
                 None | Some(Language::C) => tu.translation_unit(),
@@ -894,6 +944,9 @@ impl Tu {
                 || error.message.ends_with(" has to be constant");
             error.remedy = match is_missing {
                 _ if g.link.has_read_stream.load(Relaxed) => None,
+                _ if !g.weakened_late.is_empty() => Some(Remedy::Weaken(
+                    [&g.options.weak_names[..], &g.weakened_late].concat(),
+                )),
                 true if g.options.needs_optimizer_to_link || g.optimizes_ahead() => None,
                 true => Some(Remedy::OptimizeToLink),
                 false if g.options.expands_what_is_skipped || error.path.is_empty() => None,
@@ -903,13 +956,17 @@ impl Tu {
         })
     }
     fn choose_among_weak_definitions(&mut self) {
+        self.g.link.objects.has_chosen_among_weak = true;
         for it in core::mem::take(&mut self.g.link.provisional) {
             if self.g.link.defines(it.of) {
                 continue;
             }
             self.g.link.alias(it.of, it.stand_in);
-            if self.g.link.syms[it.of].fl & G_FUNC != 0 {
-                let ty = self.unit(it.tu).syms[it.sym].ty;
+            if it.sym == 0 {
+                continue;
+            }
+            let (unit, ty) = (self.unit(it.tu), self.unit(it.tu).syms[it.sym].ty);
+            if unit.kind(ty) == KFUNC {
                 self.g.exported.push([it.of, it.tu, ty]);
             }
         }
@@ -919,6 +976,18 @@ impl Tu {
         let find = |from: usize| Some(from + bun_highway::memmem(&self.g.text[from..], name)?);
         self.g.files.iter().any(|it| it.path.ends_with(header))
             && find(0).and_then(|at| find(at + 1)).is_some()
+    }
+    /// If what nothing uses names what is missing.
+    fn drop_exports_but(&mut self, asked_for: &[u32]) {
+        if self.g.link.rules.drops_what_is_unused && self.g.options.needs_optimizer_to_link {
+            let all = core::mem::take(&mut self.g.exported);
+            let (l, names) = (&self.g.link, names_of_entry_points(self.g.options.target));
+            let is_kept =
+                |it: &&[u32; 3]| asked_for.contains(&it[0]) || names.contains(&l.name(it[0]));
+            let kept = all.all().iter().filter(is_kept);
+            kept.for_each(|&it| self.g.exported.push(it));
+            self.g.to_check.clear();
+        }
     }
     fn export_main_of_object(&mut self) {
         let main = self.g.link.global(b"main", true);
@@ -933,13 +1002,29 @@ impl Tu {
         }
     }
     pub(crate) fn called_from_outside(&self) -> Vec<u32> {
-        let l = &self.g.link;
-        let listed = [&l.ctors, &l.dtors].into_iter().flatten().map(|it| it.1);
+        let listed = self.g.link.calls.iter().flatten().map(|it| it.of);
         let exported = self.g.exported.all().iter().map(|it| it[0]);
         listed.chain(exported).collect()
     }
     fn link_program(self: &mut Box<Tu>) -> Res<Interface> {
         self.g.link.add_given_objects();
+        let asked_for: Vec<u32> = (self.g.options.asked_for.iter())
+            .map(|name| self.g.link.global(name, false))
+            .collect();
+        self.drop_exports_but(&asked_for);
+        let (mut roots, mut is_read) = (self.called_from_outside(), BTreeSet::new());
+        let to_find = self.g.options.names_to_find.iter();
+        roots.extend(to_find.map(|it| self.g.link.global(it, false)));
+        let (l, names) = (
+            &mut self.g.link,
+            names_of_entry_points(self.g.options.target),
+        );
+        let mut known = names.iter().map(|it| l.find_global(it, hash(it)));
+        if self.g.options.is_program && !known.any(|it| it != 0 && l.defines(it)) {
+            roots.push(l.global(b"main", true));
+        }
+        roots.extend(asked_for.iter().chain(&self.g.may_define_labels));
+        self.take_members_for_what_is_used(roots, &mut is_read)?;
         self.g.link.place_common();
         self.choose_among_weak_definitions();
         self.check_what_has_been_assumed()?;
@@ -950,7 +1035,8 @@ impl Tu {
             || self.g.link.may_walk_through_sets(&self.g.text)
         {
             self.check_what_has_been_named()?;
-            self.g.link.take_members_for_what_has_been_named();
+            self.take_members_for_what_is_used(self.called_from_outside(), &mut is_read)?;
+            self.g.link.place_common();
             let first_unused = self.g.link.syms.n();
             self.g.has_traps |= self.g.link.global(b"feenableexcept", true) < first_unused;
         }
@@ -973,16 +1059,11 @@ impl Tu {
                 self.compile_if_skipped(f)?;
             }
         }
-        let asked_for: Vec<u32> = (self.g.options.asked_for.iter())
-            .map(|name| self.g.link.global(name, false))
-            .collect();
         for &g in &asked_for {
             self.g.link.define_ahead_of_host(g);
         }
-        let is_complete = !self.g.lazy
-            || !self.g.link.runs_here()
-            || self.g.options.needs_optimizer_to_link
-            || self.g.link.objects.may_add_constructors();
+        let is_complete =
+            !self.g.lazy || !self.g.link.runs_here() || self.g.options.needs_optimizer_to_link;
         self.g.lazy &= !is_complete;
         if is_complete {
             let mut roots = self.called_from_outside();
@@ -1002,32 +1083,33 @@ impl Tu {
             self.compile_what_is_used()?;
             self.check_what_is_unused()?;
             self.compile_what_is_used()?;
-            self.finish_linking()?;
         }
+        self.finish_linking()?;
         let l = &mut self.g.link;
         l.register_frames_of_objects();
-        let lists = [&l.ctors, &l.dtors, &l.callbacks_for_threads].map(|noted| {
-            let mut noted = noted.clone();
-            noted.sort_by_number(|&(priority, _)| priority);
-            let functions = noted.into_iter().map(|(_, f)| f);
-            functions.filter(|&f| l.defines(f)).collect::<Vec<_>>()
-        });
-        lists.iter().flatten().for_each(|&f| l.want(f));
+        let lists =
+            [When::AtStart, When::AtEnd, When::ForEachThread].map(|it| l.calls_in_order(it));
+        l.objects.are_calls_listed = true;
+        lists.iter().flatten().for_each(|it| l.want(it.of));
         if is_complete {
             self.compile_what_is_used()?;
         }
         self.finish_linking()?;
         let [constructors, destructors, callbacks_for_threads] = lists.map(|functions| {
             let (l, mut all) = (&mut self.g.link, Vec::new());
-            for f in functions {
-                let address = l.final_address(f);
-                if l.syms[f].fl & G_FUNC != 0 {
+            for Call { of, turn, .. } in functions {
+                let address = l.final_address(of);
+                if l.syms[of].fl & G_FUNC != 0 {
                     all.push(address as usize);
                     continue;
                 }
-                for at in (0..l.syms[f].size & !7).step_by(8) {
+                let first = all.len();
+                for at in (0..l.syms[of].size & !7).step_by(8) {
                     let listed = l.function_listed_at((address - l.base) as u32 + at);
                     all.extend(listed.map(|it| it as usize));
+                }
+                if turn.direction != Direction::AsListed {
+                    all[first..].reverse();
                 }
             }
             all

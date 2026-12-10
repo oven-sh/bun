@@ -2748,3 +2748,332 @@ int main(void) {
   for (const int *volatile p = &first; p < &last; p++) sum += *p;
   printf("%d\n", sum);
 }
+//// linux: the address of a function that assembly names first
+//// 1000 1000
+#include <stdio.h>
+void names_it(void) {
+#ifdef __x86_64__
+  __asm__ volatile("call helper" ::: "memory");
+#else
+  __asm__ volatile("bl helper" ::: "memory");
+#endif
+}
+__attribute__((noinline)) int helper(int x) { return x + 1; }
+int (*volatile saved)(int) = helper;
+__attribute__((noinline)) int same(void) { return saved == helper; }
+int main(void) {
+  int s = 0, eq = 0;
+  for (int i = 0; i < 1000; i++) s = saved(s);
+  for (int i = 0; i < 1000; i++) eq += same();
+  printf("%d %d\n", s, eq);
+}
+//// glibc: the address of a resolver
+//// 5 300000
+#include <stdio.h>
+int f(void) __attribute__((ifunc("resolve")));
+static int impl(void) { return 5; }
+int n;
+int (*resolve(void))(void) { n++; return impl; }
+int (*(*volatile saved)(void))(void) = resolve;
+__attribute__((noinline)) int same(void) { return saved == resolve; }
+int main(void) { int eq = 0; for (int i = 0; i < 300000; i++) { resolve(); eq += same(); } printf("%d %d\n", f(), eq); return 0; }
+//// linux small: a constructor that is declared in a block
+//// init|main 1
+#include <stdio.h>
+int (*p)(const char *) = puts;
+static void init(void);
+void f(void) { extern void init(void) __attribute__((constructor)); }
+static void init(void) { puts("init"); }
+int main(void) { printf("main %d\n", p != 0); }
+//// all: constructors in the order of their definitions
+//// a|b
+#include <stdio.h>
+static void b(void) __attribute__((constructor));
+static void a(void) __attribute__((constructor));
+static void a(void) { puts("a"); }
+static void b(void) { puts("b"); }
+int main(void) { return 0; }
+//// linux: an alias and labels that seem to go round in circles
+//// 7
+int printf(const char *, ...);
+int b(void);
+int a(void) __attribute__((alias("b")));
+int b(void) __asm__("a");
+int c(void) __asm__("b");
+int c(void) { return 7; }
+int main(void) { printf("%d\n", b()); }
+//// linux: aliases go by labels
+//// 1 2
+int printf(const char *, ...);
+int real(void) __asm__("f"), f(void) __asm__("real");
+int real(void) { return 1; } int f(void) { return 2; }
+int x(void) __attribute__((alias("f"))), y(void) __attribute__((alias("real")));
+int main(void) { printf("%d %d\n", x(), y()); }
+//// linux: an alias of a static function that follows
+//// 5
+#include <stdio.h>
+int a(void) __attribute__((alias("later")));
+static int later(void) { return 5; }
+int main(void) { printf("%d\n", a()); return 0; }
+//// linux: an alias of a static function with a label
+//// 5
+#include <stdio.h>
+static int real(void) __asm__("impl");
+static int real(void) { return 5; }
+int a(void) __attribute__((alias("impl")));
+int main(void) { printf("%d\n", a()); return 0; }
+//// linux: a weak reference to a static function
+//// 5
+#include <stdio.h>
+static int g(void) { return 5; }
+static int a(void) __attribute__((weakref("g")));
+int main(void) { printf("%d\n", a()); return 0; }
+//// linux: a weak reference to a weak reference
+//// 5
+#include <stdio.h>
+int c(void) { return 5; }
+static int b(void) __attribute__((weakref("c")));
+static int a(void) __attribute__((weakref("b")));
+int main(void) { printf("%d\n", a()); return 0; }
+//// linux: an alias of a static variable that follows
+//// 5
+#include <stdio.h>
+extern int v __attribute__((alias("w")));
+static int w = 5;
+int a(void) { return v; }
+int main(void) { printf("%d\n", a()); return 0; }
+//// linux: #pragma weak goes by labels
+//// 5
+#include <stdio.h>
+int foo(void) __asm__("bar"); int foo(void) { return 5; }
+#pragma weak a = bar
+int a(void);
+int main(void) { printf("%d\n", a()); return 0; }
+//// glibc: a resolver with a label
+//// 5
+#include <stdio.h>
+static int impl(void) { return 5; }
+static int (*res(void))(void) __asm__("resolver");
+static int (*res(void))(void) { return impl; }
+int a(void) __attribute__((ifunc("resolver")));
+int main(void) { printf("%d\n", a()); return 0; }
+//// linux: a name for a part of a weak variable
+//// 5
+#include <stdio.h>
+__attribute__((weak)) int v[2] = {1, 5};
+__asm__(".globl second\n.set second, v + 4");
+extern int second;
+int a(void) { return second; }
+int main(void) { printf("%d\n", a()); return 0; }
+//// linux: .ctors from the last one to the first
+//// c|b|a
+#include <stdio.h>
+static void a(void) { puts("a"); }
+static void b(void) { puts("b"); }
+static void c(void) { puts("c"); }
+__attribute__((section(".ctors"), used, aligned(8))) static void (*p[3])(void) = { a, b, c };
+int main(void) { return 0; }
+//// glibc: resolvers run ahead of everything
+//// early 5|5
+#include <stdio.h>
+static int impl(void) { return 5; }
+static int (*resolve(void))(void) { return impl; }
+int f(void) __attribute__((ifunc("resolve")));
+static void early(void) { printf("early %d\n", f()); }
+__attribute__((section(".preinit_array"), used)) static void (*p)(void) = early;
+int main(void) { printf("%d\n", f()); return 0; }
+//// linux: the order of .init_array
+//// pre|0|200|70000|named
+#include <stdio.h>
+static void a(void) { puts("named"); }
+static void b(void) { puts("70000"); }
+static void c(void) { puts("200"); }
+static void d(void) { puts("pre"); }
+static void e(void) { puts("0"); }
+__attribute__((section(".init_array.foo"), used)) static void (*p)(void) = a;
+__attribute__((section(".init_array.70000"), used)) static void (*q)(void) = b;
+__attribute__((section(".init_array.200"), used)) static void (*r)(void) = c;
+__attribute__((section(".init_array.0"), used)) static void (*t)(void) = e;
+__attribute__((section(".preinit_array"), used)) static void (*s)(void) = d;
+int main(void) { return 0; }
+//// linux: .init
+//// 12
+#include <stdio.h>
+int x;
+void setup(void) { x = x * 10 + 1; }
+__attribute__((constructor(101))) static void later(void) { x = x * 10 + 2; }
+#ifdef __x86_64__
+__asm__(".section .init,\"ax\"\ncall setup\n.text");
+#else
+__asm__(".section .init,\"ax\"\nbl setup\n.text");
+#endif
+int main(void) { printf("%d\n", x); return 0; }
+//// linux: flags in the name of a section
+//// init|4
+#include <stdio.h>
+__attribute__((section("mybss,\"aw\",@nobits#"))) int z[4];
+extern int __start_mybss[], __stop_mybss[];
+static void hi(void) { puts("init"); }
+__attribute__((section(".init_array,\"aw\",@init_array#"), used)) static void (*p)(void) = hi;
+int main(void) {
+#ifndef NOSET
+ printf("%d\n", (int)(__stop_mybss - __start_mybss));
+#endif
+ }
+//// linux: a section and its start in a block
+//// 7
+int printf(const char *, ...);
+int f(void) { static int t __attribute__((section("labs"), used)) = 7; extern int __start_labs[]; return __start_labs[0]; }
+int main(void) { printf("%d\n", f()); }
+//// linux: an array without a size in a section
+//// 5 1 2
+#include <stdio.h>
+extern int __start_s[], __stop_s[];
+char pad __attribute__((section("s"))) = 1;
+int a __attribute__((section("s")));
+int a __attribute__((section("s"), aligned(64))) = 5;
+int t[] __attribute__((section("u")));
+int u2 __attribute__((section("u"))) = 1;
+extern int __start_u[], __stop_u[];
+int main(void) { printf("%d %d %d\n", a, (int)((char *)__stop_s - (char *)__start_s) > 0, (int)(__stop_u - __start_u)); }
+//// linux: assembly from a macro adds a constructor
+//// init|init|main 3
+#include <stdio.h>
+void hello(void) { puts("init"); }
+int hot(int x) { __asm__ volatile(".pushsection .init_array,\"aw\"\n.balign 8\n.quad hello\n.popsection"); return x + 1; }
+#define A __asm__ volatile(".pushsection .init_array,\"aw\"\n.balign 8\n.quad hello\n.popsection")
+void viamacro(void) { A; }
+int main(void) { int s = 0; for (int i = 0; i < 3; i++) s = ((int (*volatile)(int)){hot})(s); printf("main %d\n", s); return 0; }
+//// linux: a name for what lies ahead of a variable
+//// 1
+#include <stdio.h>
+int v[4] = {1, 2, 3, 4};
+__asm__(".globl one_based\n.set one_based, v - 4");
+extern int one_based[];
+int main(int c, char **a) { printf("%d\n", one_based[c]); }
+//// glibc x64: an older version of a function
+//// null 22
+#include <stdio.h>
+#include <stdlib.h>
+#include <errno.h>
+__asm__(".symver realpath, realpath@GLIBC_2.2.5");
+int main(void) { errno = 0; char *p = realpath("/", 0); printf("%s %d\n", p ? p : "null", errno); return 0; }
+//// glibc x64: what only has an older version
+//// No such file or directory
+#include <stdio.h>
+extern const char *const old_errlist[];
+__asm__(".symver old_errlist, sys_errlist@GLIBC_2.12");
+int main(void) { printf("%s\n", old_errlist[2]); return 0; }
+//// linux: notes are loaded
+//// 77
+#include <stdio.h>
+__asm__(".section .note.mine,\"a\",%note\n.p2align 2\nnoted: .long 77\n.text");
+extern const volatile int noted;
+int main(void) { printf("%d\n", noted); }
+//// linux arm64: instructions that do not get far
+//// 10 11 12 99 102
+#include <stdio.h>
+int zero(void) { return 10; }
+int one(void) { return 11; }
+int two(void) { return 12; }
+int pick(long), get(long);
+__asm__(".text\npick: cbz x0, zero\ntbnz x0, #1, two\ncmp x0, #1\nb.eq one\nmov x0, #99\nret\n"
+        "get: adr x1, table\nldr w0, [x1, x0, lsl #2]\nldr w2, last\nadd w0, w0, w2\nret\n"
+        ".section .rodata\n.p2align 2\ntable: .word 1, 2, 3\nlast: .word 100\n.text");
+int main(void) { printf("%d %d %d %d %d\n", pick(0), pick(1), pick(2), pick(4), get(1)); }
+//// macos: constructors by the type of their section
+//// 111
+#include <stdio.h>
+static int v;
+static void i(void) { v += 1; }
+static void j(void) { v += 10; }
+static void k(void) { v += 100; }
+__attribute__((section("__DATA, __mod_init_func"), used)) static void (*p)(void) = i;
+__attribute__((section("__DATA,__my_init,mod_init_funcs"), used)) static void (*q)(void) = j;
+__attribute__((section("__DATA_CONST,__mod_init_func,mod_init_funcs"), used)) static void (*r)(void) = k;
+int main(void) { printf("%d\n", v); }
+//// windows: constructors by the name of their section
+//// abcdefg
+#include <stdio.h>
+static void a(void) { putchar('a'); }
+static void c(void) { putchar('c'); }
+static void e(void) { putchar('e'); }
+static void g(void) { putchar('g'); }
+#pragma section(".CRT$XCB", read)
+#pragma section(".CRT$XCD", read)
+#pragma section(".CRT$XCT", read)
+#pragma section(".CRT$XCV", read)
+__declspec(allocate(".CRT$XCV")) void (*pg)(void) = g;
+__declspec(allocate(".CRT$XCT")) void (*pe)(void) = e;
+__declspec(allocate(".CRT$XCD")) void (*pc)(void) = c;
+__declspec(allocate(".CRT$XCB")) void (*pa)(void) = a;
+__attribute__((constructor)) static void f(void) { putchar('f'); }
+__attribute__((constructor(400))) static void d(void) { putchar('d'); }
+__attribute__((constructor(300))) static void b(void) { putchar('b'); }
+int main(void) { return 0; }
+//// linux: static functions wrap those of their names
+//// 0 3|wrapped x
+int printf(const char *, ...);
+extern int real(void) __asm__("getpagesize");
+static inline __attribute__((always_inline)) int getpagesize(void) { return real() & 1; }
+extern int real_puts(const char *) __asm__("puts");
+static int puts(const char *s) { printf("wrapped "); return real_puts(s); }
+__attribute__((used)) static int kept(void) { return 3; }
+extern int other(void) __asm__("kept");
+int main(void) { printf("%d %d\n", getpagesize(), other()); puts("x"); }
+//// linux: a file finds the labels of its assembly
+//// 26000 3 4
+#include <stdio.h>
+#ifdef __x86_64__
+#define RETURNS(n) "movl $" #n ", %eax\nret\n"
+#define CALL(f, r) __asm__ volatile("call " #f : "=a"(r)::"memory")
+#else
+#define RETURNS(n) "mov w0, #" #n "\nret\n"
+#define CALL(f, r) __asm__ volatile("bl " #f "\nmov %w0, w0" : "=r"(r)::"memory", "x0", "x30")
+#endif
+__asm__(".text\none: " RETURNS(1) "two: " RETURNS(2) "three: " RETURNS(3) "four: " RETURNS(4) "five: " RETURNS(5));
+__attribute__((noinline)) static int ahead(void) { extern int two(void), five(void); return two() * 10 + five(); }
+int one(void), two(void), three(void), four(void), other(void) __asm__("three");
+static int weak(void) __attribute__((weakref("four")));
+__attribute__((noinline)) static int called(void) { int r; CALL(one, r); return r; }
+int main(void) {
+  long all = 0;
+  for (int i = 0; i < 1000; i++) all += called() + ahead();
+  printf("%ld %d %d\n", all, other(), weak ? weak() : -1);
+}
+//// linux: .weak for what C declares
+//// 0 0
+#include <stdio.h>
+void listed(void), pointed_to(void);
+__asm__(".weak listed, pointed_to\n.data\n.p2align 3\n.globl slot\nslot: .quad listed\n.text");
+extern void *slot;
+void (*volatile p)(void) = pointed_to;
+int main(void) { printf("%d %d\n", slot != 0, p != 0); }
+//// linux: a constructor that is inline at first
+//// init|main
+#include <stdio.h>
+inline __attribute__((constructor)) void init(void) { puts("init"); }
+extern void init(void);
+int main(void){ puts("main"); return 0; }
+//// linux x64: a short jump to a weak label
+//// 3
+#include <stdio.h>
+__asm__(".text\n.weak impl_w\n.set impl_w, impl_l\nimpl_l: movl $3,%eax\nret\n.globl go\ngo: xorl %ecx,%ecx\njrcxz impl_w\nmovl $1,%eax\nret");
+int go(void);
+int main(void){ printf("%d\n", go()); }
+//// linux arm64: short branches to labels close by
+//// 1 2
+#include <stdio.h>
+__asm__(".text\n.globl pick, near, table\npick: tbnz x0, #1, near\nldr xzr, table\nmov w0, #1\nret\nnear: mov w0, #2\nret\n"
+        ".p2align 3\ntable: .quad 0\n.space 40000");
+int pick(long);
+int main(void) { printf("%d %d\n", pick(0), pick(2)); }
+//// linux arm64: b.cc
+//// 1 0 0
+#include <stdio.h>
+static int below(unsigned long a, unsigned long b) {
+  int r;
+  __asm__("mov %w0, #1\n cmp %1, %2\n b.cc 1f\n mov %w0, #0\n1:" : "=&r"(r) : "r"(a), "r"(b) : "cc");
+  return r;
+}
+int main(void) { printf("%d %d %d\n", below(1, 2), below(2, 2), below(3, 2)); }

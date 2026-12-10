@@ -113,7 +113,7 @@ src/cc/asm/arm64.rs says what the letters mean. Of the forms that fit, the first
 = >26
  b:14000000 bl:94000000
 = >19
- b.cc:54000000 bc.cc:54000010
+ b.*:54000000 bc.*:54000010
 = Rd >19
  cbz:34000000 cbnz:35000000
 = Zd #bit >14

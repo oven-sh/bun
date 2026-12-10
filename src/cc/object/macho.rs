@@ -1,5 +1,4 @@
 use super::*;
-use std::collections::BTreeSet;
 
 const LC_SYMTAB: u32 = 2;
 const LC_SEGMENT_64: u32 = 0x19;
@@ -88,9 +87,9 @@ fn read_relocations(
                 follows_subtraction = true;
                 (if is_long { Subtract64 } else { Subtract32 }, false, 0)
             }
-            (Arch::X64, 1 | 6..=8) => (Distance32, false, stored - 4),
-            (Arch::X64, 2) => (Branch32, false, stored - 4),
-            (Arch::X64, 3 | 4) => (Near32, true, stored - 4),
+            (Arch::X64, 1 | 6..=8) => (Distance32, false, stored.wrapping_sub(4)),
+            (Arch::X64, 2) => (Branch32, false, stored.wrapping_sub(4)),
+            (Arch::X64, 3 | 4) => (Near32, true, stored.wrapping_sub(4)),
             (Arch::Arm64, 2) => (Branch26, false, addend),
             (Arch::Arm64, 3) => (Page21, false, addend),
             (Arch::Arm64, 4) => (OffsetInPage, false, addend),
@@ -128,13 +127,14 @@ fn read_relocations(
 
 fn read_symbol<'a>(it: Bytes<'a>, names: Bytes<'a>, all: &[Loaded<'_>]) -> Option<Symbol<'a>> {
     const N_STAB: u8 = 0xe0;
+    const N_PEXT: u8 = 0x10;
     const N_EXT: u8 = 1;
     const N_ABS: u8 = 2;
     const N_SECT: u8 = 0xe;
     const N_WEAK_REF_OR_DEF: u16 = 0xc0;
     let (kind, more, value) = (it.u8(4)?, it.u16(6)?, it.u64(8)?);
     let name = names.string(it.u32(0)? as u64)?;
-    let is_common = kind == N_EXT && value != 0;
+    let is_common = kind & !N_PEXT == N_EXT && value != 0;
     Some(Symbol {
         name: name.strip_prefix(b"_").unwrap_or(name),
         binding: if kind & N_STAB != 0 || kind & N_EXT == 0 {
@@ -190,7 +190,11 @@ pub(super) fn read(bytes: &[u8], arch: Arch) -> Result<Object<'_>, Unreadable> {
                     let word = |at| it.u32(at).unwrap_or(0);
                     let (size, flags) = (it.u64(40).sound()?, word(64));
                     object.sections.push(Section {
-                        name: [segment, b",", name].concat(),
+                        name: match flags & 0xff {
+                            9 => b"__DATA,__mod_init_func".to_vec(),
+                            10 => b"__DATA,__mod_term_func".to_vec(),
+                            _ => [segment, b",", name].concat(),
+                        },
                         contents: contents_of(segment, name, flags),
                         bytes: match ZEROS.contains(&(flags & 0xff)) {
                             true => &[],
@@ -216,7 +220,12 @@ pub(super) fn read(bytes: &[u8], arch: Arch) -> Result<Object<'_>, Unreadable> {
         let names = Bytes(file.part(word(16)?, word(20)?).sound()?);
         let (mut of_c, mut others) = (BTreeSet::new(), Vec::new());
         for it in file.records(word(8)?, word(12)?, 16).sound()? {
+            const N_INDR: u8 = 0xa;
             let symbol = read_symbol(it, names, &loaded).sound()?;
+            if it.u8(4).sound()? & 0xee == N_INDR {
+                let to = names.string(it.u64(8).sound()?).sound()?;
+                (object.alternates).push([symbol.name, to.strip_prefix(b"_").unwrap_or(to)]);
+            }
             if symbol.binding != Binding::Local && matches!(symbol.place, Place::In { .. }) {
                 match names.u8(it.u32(0).sound()? as u64) {
                     Some(b'_') => drop(of_c.insert(symbol.name)),

@@ -1,7 +1,8 @@
 //! From the name of a library to its file.
 use crate::asm::is_assembly;
 use crate::link::{Link, hash};
-use crate::object::{FileKind, kind_of};
+use crate::object::{FileKind, kind_of, own_name};
+use crate::pp::directory_of;
 use crate::target::{Arch, System};
 use crate::util::lossy;
 use bun_sort::SharedSort;
@@ -55,18 +56,64 @@ fn names_of_files(name: &[u8], system: System) -> Option<Names> {
         });
     }
     let file = name.strip_prefix(b":").unwrap_or(name);
-    if file.ends_with(b".a") || file.ends_with(b".o") || is_assembly(file) {
-        let (shared, archives) = (b"\n".to_vec(), vec![file.to_vec()]);
-        return Some(Names { shared, archives });
-    }
     let extension: &[u8] = match system {
         System::MacOs => b".dylib",
         _ => b".so",
     };
+    let after = bun_highway::memmem(file, extension).map(|at| &file[at + extension.len()..]);
+    let is_shared = after.is_some_and(|it| it.iter().all(|c| c.is_ascii_digit() || *c == b'.'));
+    if file != name && is_shared {
+        let (shared, archives) = (file.to_vec(), Vec::new());
+        return Some(Names { shared, archives });
+    }
+    let mut archives = vec![file.to_vec()];
+    if file.ends_with(b".a") || file.ends_with(b".o") || is_assembly(file) || file != name {
+        archives.extend((file == name).then(|| with(b"lib", name, b".a")));
+        let shared = b"\n".to_vec();
+        return Some(Names { shared, archives });
+    }
     (!name.ends_with(b".framework")).then(|| Names {
         shared: with(b"lib", name, extension),
         archives: vec![with(b"lib", name, b".a")],
     })
+}
+
+/// For which a `.tbd` file stands.
+fn library_in_stub(text: &[u8]) -> Option<&[u8]> {
+    const KEY: &[u8] = b"install-name:";
+    let at = bun_highway::memmem(text.strip_prefix(b"---")?, KEY)?;
+    let rest = &text[3 + at + KEY.len()..];
+    let name = rest[..bun_highway::index_of_char(rest, b'\n')?].trim_ascii();
+    let unquoted = name.strip_prefix(b"'").and_then(|it| it.strip_suffix(b"'"));
+    Some(unquoted.unwrap_or(name))
+}
+
+/// That a script for the linker names in place of a library. None if it says more than that.
+fn files_in_script(mut text: &[u8]) -> Option<Vec<&[u8]>> {
+    let (mut files, mut names_files) = (Vec::new(), None);
+    loop {
+        text = text.trim_ascii_start();
+        let is_part = |c: &&u8| !matches!(c, 0..=b' ' | b'(' | b')' | b',');
+        let (word, rest) = text.split_at(text.iter().take_while(is_part).count());
+        if let Some(comment) = text.strip_prefix(b"/*") {
+            text = &comment[bun_highway::memmem(comment, b"*/")? + 2..];
+        } else if word.is_empty() {
+            let Some(rest) = text.get(1..) else {
+                return names_files.map(|_| files);
+            };
+            text = rest;
+        } else if rest.trim_ascii_start().starts_with(b"(") {
+            names_files = Some(match word {
+                b"INPUT" | b"GROUP" | b"AS_NEEDED" => true,
+                b"OUTPUT_FORMAT" => false,
+                _ => return None,
+            });
+            text = rest;
+        } else {
+            files.extend(names_files?.then_some(word));
+            text = rest;
+        }
+    }
 }
 
 pub(crate) fn inside(directory: &[u8], file: &[u8]) -> Vec<u8> {
@@ -95,8 +142,8 @@ impl Link {
         }
         match kind {
             FileKind::Object => {
-                let units_ahead = self.objects.units_ahead;
-                (self.objects.given).push(([path.to_vec(), bytes], units_ahead));
+                let position = self.next_position();
+                (self.objects.given).push(([path.to_vec(), bytes], position));
             }
             FileKind::Archive => self.add_archive(path, bytes),
             FileKind::SharedLibrary => {
@@ -110,10 +157,63 @@ impl Link {
                     let path = lossy(path);
                     self.fail(format!("could not load the library \"{path}\""));
                 }
+                self.note_shared_library(path);
             }
+            FileKind::Text if self.follow_script(path, &bytes) => {}
             FileKind::Text => return Err(bytes),
         }
         Ok(())
+    }
+
+    /// False if it is none.
+    fn follow_script(&mut self, path: &[u8], text: &[u8]) -> bool {
+        if let Some(library) = library_in_stub(text) {
+            self.link_with_shared(library, &[]);
+            return true;
+        }
+        let Some(files) = files_in_script(text).filter(|_| self.target.is_linux()) else {
+            return false;
+        };
+        self.objects.files.push((path.to_vec(), hash(text)));
+        for file in files {
+            let file = file.strip_prefix(b"=").unwrap_or(file);
+            let name =
+                (file.strip_prefix(b"-l")).map_or_else(|| [b":", file].concat(), <[u8]>::to_vec);
+            (self.objects.libraries).push([name, directory_of(path).to_vec()]);
+        }
+        true
+    }
+
+    /// `path` has the usual name for it.
+    fn link_with_shared_at(
+        &mut self,
+        path: &[u8],
+        library: &[u8],
+        first: &[&[u8]],
+        search: &Search,
+    ) -> bool {
+        const MOST_BYTES_OF_SCRIPT: usize = 4096;
+        let text = self.read_file_of_at_most(path, MOST_BYTES_OF_SCRIPT);
+        if !self.target.is_linux() {
+            return self.link_with_shared(library, first);
+        } else if text.is_some_and(|it| self.follow_script(path, &it)) {
+            return true;
+        }
+        // Where the program is going to run, there may be no file of the other name.
+        let bytes = (!self.runs_here()).then(|| self.read_file(path)).flatten();
+        let (directory, file) = path.split_at(directory_of(path).len());
+        let name = bytes.as_deref().and_then(own_name);
+        let name = name.filter(|it| self.exists(&[directory, it].concat()));
+        let needs_directory = !directory_of(library).is_empty()
+            && (self.runs_here() || !self.is_of_system(directory, search));
+        let is_loaded = match needs_directory {
+            true => self.link_with_shared(library, first),
+            false => self.link_with_shared(&[b":", name.unwrap_or(file)].concat(), first),
+        };
+        if is_loaded {
+            self.note_shared_library(path);
+        }
+        is_loaded
     }
 
     fn add_file_at(&mut self, path: &[u8]) -> bool {
@@ -125,6 +225,16 @@ impl Link {
         bytes.is_some_and(|bytes| self.add_file(path, bytes).is_ok())
     }
 
+    /// One for another platform does not count.
+    fn add_file_unless_foreign(&mut self, path: &[u8]) -> bool {
+        match self.read_file(path).filter(|_| !is_assembly(path)) {
+            Some(bytes) => {
+                !self.is_archive_for_another_platform(&bytes) && self.add_file(path, bytes).is_ok()
+            }
+            None => self.add_file_at(path),
+        }
+    }
+
     /// False if there is none. It may not be needed.
     pub(crate) fn link_with(&mut self, library: &[u8], beside: Option<&[u8]>) -> bool {
         if let Some(known) = self.search.known.iter().find(|it| it.0 == library) {
@@ -134,13 +244,11 @@ impl Link {
         let is_found = self.look_for(library, beside, &search);
         self.search = search;
         self.search.known.push((library.to_vec(), is_found));
+        self.link_with_what_objects_name();
         is_found
     }
 
     fn look_for(&mut self, library: &[u8], beside: Option<&[u8]>, search: &Search) -> bool {
-        if is_part_of_c_library(library) {
-            return true;
-        }
         let first = match library.ends_with(b".framework") {
             true => &search.of_frameworks,
             false => &search.first,
@@ -150,19 +258,31 @@ impl Link {
             return self.link_with_shared(library, &first);
         };
         for directory in &first {
-            if !search.prefers_archives && self.exists(&inside(directory, &shared)) {
-                return self.link_with_shared(library, &first);
+            if is_part_of_c_library(library) && self.is_of_system(directory, search) {
+                continue;
             }
-            if let Some(path) = self.find(&archives, &[directory]) {
-                return self.add_file_at(&path);
+            let path = inside(directory, &shared);
+            if (!search.prefers_archives || archives.is_empty()) && self.exists(&path) {
+                return self.link_with_shared_at(&path, library, &first, search);
+            }
+            if let Some(path) = self.find(&archives, &[directory])
+                && self.add_file_unless_foreign(&path)
+            {
+                return true;
             }
         }
+        if is_part_of_c_library(library) {
+            return true;
+        }
+        let shared_of_system = self.find(&[shared], &search.of_system);
         let Some(of_system) = self.find(&archives, &search.of_system) else {
-            let is_only_an_archive =
-                matches!(library, b"backtrace" | b"gcc" | b"gcc_eh" | b"supc++");
-            return match is_only_an_archive.then(|| self.file_of_gcc(&archives[0])) {
-                Some(Some(path)) => self.add_file_at(&path),
-                _ => self.link_with_shared(library, &first),
+            let is_only_an_archive = library.ends_with(b".a")
+                || matches!(library, b"backtrace" | b"gcc" | b"gcc_eh" | b"supc++");
+            let of_gcc = is_only_an_archive.then(|| self.file_of_gcc(&archives[0]));
+            return match (of_gcc.flatten(), shared_of_system) {
+                (Some(path), _) => self.add_file_at(&path),
+                (None, Some(path)) => self.link_with_shared_at(&path, library, &first, search),
+                (None, None) => self.link_with_shared(library, &first),
             };
         };
         if self.target.follows_microsoft() {
@@ -173,10 +293,26 @@ impl Link {
             self.add_archive_as_last_resort(of_system);
             return true;
         }
-        if !search.prefers_archives && self.find(&[shared], &search.of_system).is_some() {
-            return self.link_with_shared(library, &first);
+        match shared_of_system.filter(|_| !search.prefers_archives) {
+            Some(path) => self.link_with_shared_at(&path, library, &first, search),
+            None => self.add_file_at(&of_system),
         }
-        self.add_file_at(&of_system)
+    }
+
+    /// As far as it tells from having the C library.
+    fn is_of_system(&self, directory: &[u8], search: &Search) -> bool {
+        let files: [&[u8]; 4] = [b"libc.so", b"libc.a", b"libc.tbd", b"libc.so.6"];
+        files.iter().any(|it| self.exists(&inside(directory, it)))
+            || (search.of_system.iter()).any(|it| self.host.is_same_file(it, directory))
+    }
+
+    /// False if there is nothing more.
+    pub(crate) fn link_with_rest_of_c_library(&mut self, missing: u32) -> bool {
+        let name = b":libmvec.so.1";
+        self.target.system == System::LinuxGnu
+            && self.name(missing).starts_with(b"_ZGV")
+            && !self.libraries.iter().any(|it| it == name)
+            && self.link_with_shared(name, &[])
     }
 
     /// With their paths.
@@ -237,10 +373,9 @@ impl Link {
         paths.find(|it| self.exists(it))
     }
 
-    /// False if the host has nothing more to offer for it.
-    pub(crate) fn link_with_library_of_compiler(&mut self) -> bool {
+    pub(crate) fn add_archives_of_compiler(&mut self) {
         match self.target.system {
-            System::MacOs => false,
+            System::MacOs => {}
             System::Windows => {
                 let mut directories = self.search.of_system.clone();
                 directories.extend(self.directory_of_visual_studio());
@@ -249,14 +384,14 @@ impl Link {
                         self.add_archive_as_last_resort(path);
                     }
                 }
-                false
             }
             System::LinuxGnu | System::LinuxMusl => {
                 if let Some(path) = self.file_of_gcc(b"libgcc.a") {
                     self.add_archive_as_last_resort(path);
                 }
-                self.link_with_shared(b":libgcc_s.so.1", &[]);
-                true
+                let rest = self.find(&[b"libc_nonshared.a".to_vec()], &self.search.of_system);
+                rest.into_iter()
+                    .for_each(|it| self.add_archive_as_last_resort(it));
             }
         }
     }

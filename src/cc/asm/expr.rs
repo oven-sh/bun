@@ -1,5 +1,6 @@
 use super::text::{Lower, Text};
 use super::{Assembler, Meaning, Res};
+use crate::object::Binding;
 use crate::target::System;
 use crate::types::Steps;
 use crate::util::lossy;
@@ -261,6 +262,16 @@ impl Assembler {
         self.simplify(value, 0, &mut Steps::new())
     }
 
+    /// The same, but that another object may take the place of what is weak.
+    pub(super) fn resolve_use(&self, value: Value) -> Value {
+        let resolved = self.resolve(value);
+        let is_weak = self.symbols[value.plus as usize].binding == Binding::Weak;
+        match is_weak && value.minus == 0 && resolved.known().is_none() {
+            true => value,
+            false => resolved,
+        }
+    }
+
     fn simplify(&self, mut value: Value, level: u32, steps: &mut Steps) -> Value {
         if let Some(it) = self.meaning_of(value.plus, level, steps) {
             let part = if it.part == Part::All {
@@ -353,7 +364,7 @@ impl Assembler {
         } else {
             self.symbol(name)
         };
-        let value = self.resolve(Value::of_symbol(symbol));
+        let value = self.resolve_use(Value::of_symbol(symbol));
         self.part_behind(t, value)
     }
 

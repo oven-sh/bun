@@ -1,3 +1,4 @@
+use crate::a64::NO_OPERATION;
 use crate::link::*;
 use crate::target::Arch;
 use crate::util::lossy;
@@ -26,12 +27,17 @@ pub(crate) enum Kind {
     Page21,
     OffsetInPage,
     OffsetInTable,
+    /// These three are about the table of the words that hold addresses.
+    PlaceInTable32,
+    PlaceInTable64,
+    FromTable64,
 }
 
 impl Kind {
     pub(super) fn bytes(self) -> u64 {
         match self {
             Kind::Address64 | Kind::Distance64 | Kind::Add64 | Kind::Subtract64 => 8,
+            Kind::PlaceInTable64 | Kind::FromTable64 => 8,
             _ => 4,
         }
     }
@@ -45,7 +51,7 @@ impl Kind {
             Kind::Distance64 => Depends::Distance64,
             Kind::Page21 => Depends::Page21,
             Kind::Offset32 | Kind::Add32 => Depends::Add32,
-            Kind::Add64 => Depends::Add64,
+            Kind::Add64 | Kind::FromTable64 => Depends::Add64,
             Kind::Subtract32 => Depends::Subtract32,
             Kind::Subtract64 => Depends::Subtract64,
             _ => return None,
@@ -126,6 +132,55 @@ impl Link {
         true
     }
 
+    pub(super) fn needs_no_detour(&self, it: Relocation) -> bool {
+        if it.symbol == 0 {
+            return area_near(it.addend) == Some(CODE);
+        }
+        let s = &self.syms[self.aliased(it.symbol)];
+        let target = (s.addr.wrapping_sub(self.base) as i64).wrapping_add(it.addend);
+        let bits = if it.kind == Kind::Branch14 { 15 } else { 20 };
+        s.fl & (G_DEFINED | G_OF_OBJECT | G_YIELDS) == G_DEFINED | G_OF_OBJECT
+            && area_near(target) == Some(CODE)
+            && (-1 << bits..1 << bits).contains(&(target - it.at as i64))
+    }
+
+    /// For an instruction that does not get far. False if it is none that can make one.
+    pub(super) fn make_short_detour(&mut self, it: Relocation) -> bool {
+        const JUMP: u32 = 0x1400_0000;
+        let instruction = u32::from_le_bytes(self.read_array(it.at));
+        let (register, is_load) = (instruction & 31, instruction & 0x3f00_0000 == 0x1800_0000);
+        if it.kind != Kind::Near21 && instruction & 0x3b00_0000 != 0x1800_0000 {
+            let detour = self.bump(CODE, 4, 4);
+            self.write(detour, &JUMP.to_le_bytes());
+            self.relocate_later(detour, Kind::Branch26, it.symbol, it.addend);
+            self.relocate_later(it.at, it.kind, 0, detour as i64);
+            return true;
+        }
+        // ldr w, ldr x, ldrsw
+        let load = match instruction >> 30 {
+            _ if register == 31 => return false,
+            _ if it.kind == Kind::Near21 => NO_OPERATION,
+            0 if is_load => 0xb940_0000 | register << 5 | register,
+            1 if is_load => 0xf940_0000 | register << 5 | register,
+            2 if is_load => 0xb980_0000 | register << 5 | register,
+            _ => return false,
+        };
+        let detour = self.bump(CODE, 16, 4);
+        let (page, rest) = (
+            0x9000_0000 | register,
+            0x9100_0000 | register << 5 | register,
+        );
+        for (at, word) in (detour..).step_by(4).zip([page, rest, load, JUMP]) {
+            self.write(at, &word.to_le_bytes());
+        }
+        self.write(it.at, &JUMP.to_le_bytes());
+        self.relocate_later(detour, Kind::Page21, it.symbol, it.addend);
+        self.relocate_later(detour + 4, Kind::OffsetInPage, it.symbol, it.addend);
+        self.relocate_later(detour + 12, Kind::Branch26, 0, it.at as i64 + 4);
+        self.relocate_later(it.at, Kind::Branch26, 0, detour as i64);
+        true
+    }
+
     /// False if the target is out of reach.
     fn apply(&mut self, it: Relocation) -> bool {
         let Relocation { at, kind, .. } = it;
@@ -142,8 +197,14 @@ impl Link {
             true => self.area_meant(it.symbol, offset, it.addend),
             false => ORIGIN,
         };
-        let names_handler = kind == Kind::Offset32 && !is_near;
-        let mut is_branch = names_handler || matches!(kind, Kind::Branch32 | Kind::Branch26);
+        let names_handler = matches!(kind, Kind::Offset32 | Kind::FromTable64) && !is_near;
+        // Variables are reached through `__imp_`.
+        let names_import = matches!(kind, Kind::Page21 | Kind::OffsetInPage)
+            && !is_near
+            && !self.runs_here()
+            && self.target.follows_microsoft();
+        let mut is_branch =
+            names_handler || names_import || matches!(kind, Kind::Branch32 | Kind::Branch26);
         if kind == Kind::Operand32 && !is_near {
             let [ahead] = self.read_array(at - 1);
             if ahead & 0xc7 == 5 {
@@ -180,7 +241,8 @@ impl Link {
         );
         match kind {
             Kind::Address32 | Kind::Address64 => return false,
-            Kind::Offset32 => self.write(at, &(target as u32).to_le_bytes()),
+            Kind::Offset32 | Kind::PlaceInTable32 => self.write(at, &(target as u32).to_le_bytes()),
+            Kind::PlaceInTable64 => self.write(at, &target.to_le_bytes()),
             Kind::Distance64 => self.write(at, &distance.to_le_bytes()),
             Kind::Distance32 | Kind::Near32 | Kind::Operand32 | Kind::Branch32 => {
                 self.write(at, &(distance as i32).to_le_bytes());
@@ -193,10 +255,10 @@ impl Link {
                 };
                 self.write(at, &new.to_le_bytes());
             }
-            Kind::Add64 | Kind::Subtract64 => {
+            Kind::Add64 | Kind::Subtract64 | Kind::FromTable64 => {
                 let new = match kind {
-                    Kind::Add64 => old64(self).wrapping_add(target as u64),
-                    _ => old64(self).wrapping_sub(target as u64),
+                    Kind::Subtract64 => old64(self).wrapping_sub(target as u64),
+                    _ => old64(self).wrapping_add(target as u64),
                 };
                 self.write(at, &new.to_le_bytes());
             }

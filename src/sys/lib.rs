@@ -5015,13 +5015,27 @@ impl DynLib {
     ///
     /// SAFETY: as [`Self::open_with_flags`].
     pub unsafe fn open(path: &[u8]) -> core::result::Result<Self, bun_errno::SystemErrno> {
+        // SAFETY: the caller's contract.
+        unsafe { Self::open_path(path, RTLD::LAZY) }
+    }
+    /// The same with `RTLD_GLOBAL`.
+    ///
+    /// SAFETY: as [`Self::open_with_flags`].
+    pub unsafe fn open_global(path: &[u8]) -> core::result::Result<Self, bun_errno::SystemErrno> {
+        // SAFETY: the caller's contract.
+        unsafe { Self::open_path(path, RTLD::LAZY | RTLD::GLOBAL) }
+    }
+    unsafe fn open_path(
+        path: &[u8],
+        flags: i32,
+    ) -> core::result::Result<Self, bun_errno::SystemErrno> {
         // The loader copies the name to the stack.
         if path.len() >= bun_paths::MAX_PATH_BYTES {
             return Err(bun_errno::SystemErrno::ENAMETOOLONG);
         }
         let path = bun_paths::Path::from(path);
         // SAFETY: the caller's contract.
-        unsafe { Self::open_with_flags(&path, RTLD::LAZY) }.ok_or(bun_errno::SystemErrno::ENOENT)
+        unsafe { Self::open_with_flags(&path, flags) }.ok_or(bun_errno::SystemErrno::ENOENT)
     }
     /// `dlopen(filename, flags)`. Windows → `LoadLibraryExW` (UTF-8 → UTF-16).
     ///
@@ -5108,12 +5122,14 @@ impl Drop for DynLib {
 pub mod RTLD {
     pub const LAZY: i32 = libc::RTLD_LAZY;
     pub const LOCAL: i32 = libc::RTLD_LOCAL;
+    pub const GLOBAL: i32 = libc::RTLD_GLOBAL;
 }
 #[cfg(windows)]
 pub mod RTLD {
     // Windows `LoadLibrary` ignores these; provided so cross-platform call
     // sites compile. Values match POSIX so any bitmask logic stays inert.
     pub const LAZY: i32 = 0x1;
+    pub const GLOBAL: i32 = 0x100;
 }
 
 // ── open helpers (posix arms) ──

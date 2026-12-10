@@ -205,6 +205,13 @@ pub(crate) struct Tu {
     /// What `#pragma weak` and `#pragma redefine_extname` have said.
     pub(crate) weak_names: Vec<u32>,
     pub(crate) weak_aliases: Vec<[u32; 2]>,
+    /// What is defined, and the name of what it stands for.
+    pub(crate) aliases: Vec<[u32; 2]>,
+    pub(crate) weak_references: BTreeMap<u32, u32>,
+    /// By the name of the function. None once it has been noted.
+    pub(crate) calls_announced: BTreeMap<(u32, decl::When), Option<decl::Turn>>,
+    /// Among the files of the program.
+    pub(crate) position: u32,
     pub(crate) external_names: Vec<[u32; 2]>,
     pub(crate) variants_of_incomplete: Vec<(Ty, u32)>,
     pub(crate) features: features::State,
@@ -343,6 +350,10 @@ impl Tu {
             declared_inline: Vec::new(),
             weak_names: Vec::new(),
             weak_aliases: Vec::new(),
+            aliases: Vec::new(),
+            weak_references: BTreeMap::new(),
+            calls_announced: BTreeMap::new(),
+            position: 0,
             external_names: Vec::new(),
             variants_of_incomplete: Vec::new(),
             realigned: Vec::new(),
@@ -472,6 +483,7 @@ impl Tu {
             std::mem::swap(&mut self.ir, &mut other.ir);
             self.g.tus[before as usize] = Some(other);
         }
+        self.g.link.position = self.position;
         before
     }
     pub(crate) fn unit(&self, index: u32) -> &Tu {

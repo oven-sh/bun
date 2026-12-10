@@ -377,6 +377,10 @@ describe.skipIf(!isSupported).concurrent("import", () => {
   test("what a large file never calls may have errors, though it is to be inlined", async () => {
     const source = `
       #include <ctype.h>
+      #if __has_include(<pthread.h>)
+      #include <pthread.h>
+      #endif
+      int never__start_it(int x) { return x.ctors; }
       static inline __attribute__((always_inline)) int rare(int x) { return nowhere; }
       int main(int argc, char **argv) { return argc > 5 ? rare(argc) : 7; }${Buffer.alloc(1 << 20, "\n")}`;
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 7 });

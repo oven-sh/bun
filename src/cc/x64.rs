@@ -416,13 +416,18 @@ pub(crate) fn write_bridge_from_windows(l: &mut Link, slot: u32, align: u32) -> 
     l.note_distance(at + behind_call - 4, Depends::Distance32, slot);
     at
 }
-/// `lea rdi, argument; jmp [slot]`
+/// `lea rdi, argument; mov rax, slot; test rax, rax; jz end; jmp rax; end: ret`
 pub(crate) fn write_jump_with_argument(l: &mut Link, argument: u32, slot: u32) -> u32 {
-    let at = l.bump(CODE, 8, 8);
-    l.write(at, &[0x90, 0x48, 0x8d, 0x3d]);
-    l.write(at + 4, &argument.wrapping_sub(at + 8).to_le_bytes());
-    l.note_distance(at + 4, Depends::Distance32, argument);
-    write_jump_through(l, CODE, slot);
+    let at = l.bump(CODE, 22, 8);
+    for (at, start, to) in [
+        (at, [0x48, 0x8d, 0x3d], argument),
+        (at + 7, [0x48, 0x8b, 5], slot),
+    ] {
+        l.write(at, &start);
+        l.write(at + 3, &to.wrapping_sub(at + 7).to_le_bytes());
+        l.note_distance(at + 3, Depends::Distance32, to);
+    }
+    l.write(at + 14, &[0x48, 0x85, 0xc0, 0x74, 2, 0xff, 0xe0, 0xc3]);
     at
 }
 /// `movabs r11, context; jmp [rip]`
@@ -2738,7 +2743,7 @@ impl<'a> Gen<'a> {
         if self.n(d.a).op == LADDR && self.var(self.n(d.a).a).fl & V_SAME != 0 {
             return;
         }
-        if d.c > 64 {
+        if d.c > MOST_COPIED_IN_PLACE {
             self.pass_pair(d.a, d.b);
             self.mov_imm(self.rules.arguments[2], d.c as i64, I32, false);
             let g = self.link.global(b"memcpy", true);
@@ -2765,7 +2770,7 @@ impl<'a> Gen<'a> {
         self.release(from);
     }
     fn zero(&mut self, d: &Node) {
-        if d.c > 128 {
+        if d.c > MOST_FILLED_IN_PLACE {
             let arguments = self.rules.arguments;
             self.into(d.a, arguments[0]);
             self.release(reg(arguments[0]));

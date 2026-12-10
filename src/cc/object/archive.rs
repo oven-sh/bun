@@ -23,6 +23,13 @@ pub(crate) struct Archive {
     /// By hash. Among equals, in the order of the file.
     index: Vec<Entry>,
     taken: Vec<usize>,
+    pub(super) position: u32,
+    /// Then it makes no difference when a member is taken.
+    pub(super) only_names_libraries: bool,
+    pub(super) is_whole: bool,
+    first_member: usize,
+    /// Of a thin one: where the headers of the members are, and where their copies.
+    copies: Vec<[usize; 2]>,
 }
 
 struct Member<'a> {
@@ -142,15 +149,29 @@ fn read_index_of_bsd(bytes: &[u8], within: Range<usize>, width: u64) -> Option<V
         .map(|pair| {
             let at = names.checked_add(number(pair, 0)?)?;
             let text = table.string(at)?;
-            let skipped = text.starts_with(b"_") as usize;
             let start = within.start + at as usize;
             Some(Entry {
-                hash: hash(&text[skipped..]),
-                name: start + skipped..start + text.len(),
+                hash: hash(text),
+                name: start..start + text.len(),
                 member: number(pair, width)? as usize,
             })
         })
         .collect()
+}
+
+/// The contents of the members.
+pub(super) fn all_but_tables(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut at = MAGIC.len();
+    let all = core::iter::from_fn(move || {
+        let it = member_at(bytes, at)?;
+        at = it.contents.end.next_multiple_of(2);
+        Some(it)
+    });
+    let is_table = |name: &[u8]| {
+        matches!(name, b"/" | b"//" | b"/SYM64/" | [b'/', b'<', ..])
+            || name.starts_with(b"__.SYMDEF")
+    };
+    (all.filter(move |it| !is_table(it.name))).map(|it| &bytes[it.contents])
 }
 
 impl Archive {
@@ -176,7 +197,9 @@ impl Archive {
             Err(_) => at,
         };
         let (mut index, mut long_names, mut at) = (None, 0..0, MAGIC.len());
+        let mut first_member = bytes.len();
         while at < bytes.len() && copy_of(at) != usize::MAX {
+            let start = at;
             let Member { name, contents } = member_at(&bytes, copy_of(at)).sound()?;
             at = contents.end.next_multiple_of(2);
             let found = match name {
@@ -191,7 +214,10 @@ impl Archive {
                     continue;
                 }
                 [b'/', b'<', ..] => continue,
-                _ if index.is_some() => break,
+                _ if index.is_some() => {
+                    first_member = start;
+                    break;
+                }
                 _ => return Err(Unreadable::Unsupported("no index of symbols".into())),
             };
             index = Some(found.sound()?);
@@ -200,30 +226,32 @@ impl Archive {
         index
             .iter_mut()
             .for_each(|it| it.member = copy_of(it.member));
-        for it in index.iter_mut().filter(|_| target.is_linux()) {
-            if let (plain, Version::Default) = Version::of(&bytes[it.name.clone()]) {
+        for it in &mut index {
+            let name = &bytes[it.name.clone()];
+            if let Some(rest) = name.strip_prefix(target.prefix_of_labels()) {
+                (it.hash, it.name.start) = (hash(rest), it.name.end - rest.len());
+            }
+            if target.is_linux()
+                && let (plain, Version::Default) = Version::of(name)
+            {
                 (it.hash, it.name.end) = (hash(plain), it.name.start + plain.len());
             }
         }
         index.sort_by_number(|it| it.hash);
         Ok(Archive {
             path: path.to_vec(),
+            only_names_libraries: target.system == System::Windows
+                && copies.is_empty()
+                && all_but_tables(&bytes).all(super::coff::is_about_imports),
             bytes,
             long_names,
             index,
             taken: Vec::new(),
+            position: 0,
+            is_whole: false,
+            first_member,
+            copies,
         })
-    }
-
-    pub(super) fn has_constructors(&self) -> bool {
-        let names: [&[u8]; 5] = [
-            b"init_array",
-            b".ctors",
-            b"__mod_init_func",
-            b".CRT$X",
-            b"_personality",
-        ];
-        names.iter().any(|name| self.mentions(name))
     }
 
     pub(super) fn mentions(&self, name: &[u8]) -> bool {
@@ -235,21 +263,57 @@ impl Archive {
         [&self.path[..], b"(", name, b")"].concat()
     }
 
-    /// The path of the archive and, unless it is damaged, what to call the member and its contents.
-    pub(super) fn take_member_with(
-        &mut self,
-        symbol: &[u8],
-    ) -> Option<(&[u8], Option<(Vec<u8>, &[u8])>)> {
+    pub(super) fn entries_in_order(&self) -> Vec<usize> {
+        let mut all: Vec<usize> = (0..self.index.len()).collect();
+        all.sort_by_number(|&it| self.index[it].name.start);
+        all
+    }
+
+    /// With its hash.
+    pub(super) fn name_of(&self, entry: usize) -> (&[u8], u32) {
+        let it = &self.index[entry];
+        (&self.bytes[it.name.clone()], it.hash)
+    }
+
+    pub(super) fn member_with(&self, symbol: &[u8]) -> Option<usize> {
         let hash = hash(symbol);
         let first = self.index.partition_point(|it| it.hash < hash);
-        let mut same = self.index[first..].iter().take_while(|it| it.hash == hash);
-        let at = same
-            .find(|it| self.bytes[it.name.clone()] == *symbol)?
-            .member;
-        let place = self.taken.binary_search(&at).err()?;
-        self.taken.insert(place, at);
+        let mut same = (first..self.index.len()).take_while(|&it| self.index[it].hash == hash);
+        Some(self.member_of(same.find(|&it| self.name_of(it).0 == symbol)?))
+    }
+
+    pub(super) fn member_of(&self, entry: usize) -> usize {
+        self.index[entry].member
+    }
+
+    /// Those that define nothing too.
+    pub(super) fn members(&self) -> Vec<usize> {
+        if !self.copies.is_empty() {
+            return self.copies.iter().map(|it| it[1]).collect();
+        }
+        let (mut all, mut at) = (Vec::new(), self.first_member);
+        while at < self.bytes.len() {
+            all.push(at);
+            at = member_at(&self.bytes, at)
+                .map_or(usize::MAX, |it| it.contents.end.next_multiple_of(2));
+        }
+        all
+    }
+
+    pub(super) fn is_taken(&self, member: usize) -> bool {
+        self.taken.binary_search(&member).is_ok()
+    }
+
+    pub(super) fn contents_of(&self, member: usize) -> Option<&[u8]> {
+        Some(&self.bytes[member_at(&self.bytes, member)?.contents])
+    }
+
+    /// The path of the archive and, unless it is damaged, what to call the member and its contents.
+    pub(super) fn take(&mut self, at: usize) -> (&[u8], Option<(Vec<u8>, &[u8])>) {
+        self.taken
+            .insert(self.taken.partition_point(|&it| it < at), at);
         let member = member_at(&self.bytes, at);
         let member = member.map(|it| (self.describe(it.name), &self.bytes[it.contents]));
-        Some((&self.path, member))
+        (&self.path, member)
     }
 }

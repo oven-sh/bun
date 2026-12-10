@@ -2,12 +2,12 @@
 use super::{Assembled, Contents};
 use crate::decl::Section;
 use crate::link::{
-    AREAS, ASIDE, BSS, DATA, G_DEFINED, G_FUNC, G_IMPORT, G_LOCAL, G_OF_OBJECT, LITERALS, Link,
-    SLOTS, area_of,
+    AREAS, ASIDE, BSS, CODE, DATA, G_DEFINED, G_FUNC, G_IMPORT, G_OF_OBJECT, LITERALS, Link, SLOTS,
+    area_of,
 };
 use crate::target::System;
 use crate::util::lossy;
-use bun_sort::SharedSort;
+use bun_sort::{SharedSort, SortByNumber};
 use std::collections::BTreeMap;
 
 /// It waits in `ASIDE` until all are known.
@@ -16,6 +16,8 @@ struct Member {
     at: u32,
     size: u32,
     align: u32,
+    position: u32,
+    is_code: bool,
 }
 
 #[derive(Default)]
@@ -84,17 +86,59 @@ impl Link {
         u16::try_from(number).map_or(section, Section::OfSet)
     }
 
+    fn is_known_as_set(&self, set: &[u8]) -> bool {
+        (self.sets.names.iter()).any(|it| match self.target.system {
+            System::Windows => without_order(it) == without_order(set),
+            _ => it == set,
+        })
+    }
+
     /// But for Linux, compilers give such names to all that they make.
-    fn is_set_in_object(&self, name: &[u8], contents: Contents) -> bool {
-        let is_known = |set: Vec<u8>| {
-            let is_same = |it: &Vec<u8>| match self.target.system {
-                System::Windows => without_order(it) == without_order(&set),
-                _ => *it == set,
-            };
-            self.target.is_linux() || self.sets.names.iter().any(is_same)
+    fn is_of_compilers(&self, set: &[u8]) -> bool {
+        const OF_COMPILERS: &str = " .bss .data .edata .rdata .rsrc .rtc .text .voltbl .xdata __DATA$__bss __DATA$__cfstring \
+            __DATA$__common __DATA$__const __DATA$__data __DATA_CONST$__const __TEXT$__const __TEXT$__cstring \
+            __TEXT$__gcc_except_tab __TEXT$__literal16 __TEXT$__literal4 __TEXT$__literal8 __TEXT$__ustring ";
+        let stem = match self.target.system {
+            System::Windows => without_order(set),
+            _ => set,
         };
-        matches!(contents, Contents::Constants | Contents::Data)
-            && self.name_of_set(name).is_some_and(is_known)
+        bun_highway::memmem(OF_COMPILERS.as_bytes(), &[b" ", stem, b" "].concat()).is_some()
+    }
+
+    fn is_set_in_object(&self, name: &[u8], contents: Contents) -> bool {
+        let is_one = |set: Vec<u8>| !self.is_of_compilers(&set) || self.is_known_as_set(&set);
+        (matches!(contents, Contents::Constants | Contents::Data)
+            || (contents == Contents::Code && self.target.is_linux()))
+            && matches!(Section::named(name), Section::Other)
+            && self.name_of_set(name).is_some_and(is_one)
+    }
+
+    fn names_bounds_of(&self, set: &[u8]) -> Option<bool> {
+        let prefixes = self.prefixes_of_bounds()?;
+        Some(
+            prefixes
+                .iter()
+                .any(|it| self.has_global(&[it, set].concat())),
+        )
+    }
+
+    /// A section of an object that has found no place in a set.
+    pub(super) fn note_if_left_out(&mut self, name: &[u8], contents: Contents) {
+        let set = self.name_of_set(name);
+        let Some(set) = set.filter(|_| self.is_set_in_object(name, contents)) else {
+            return;
+        };
+        if let Section::OfSet(set) = self.section_named(name) {
+            let g = self.local(name, false);
+            self.sets.left_out.push((set, g));
+        } else if (self.names_bounds_of(&set))
+            .unwrap_or_else(|| self.is_known_as_set(&set) && !self.is_of_compilers(&set))
+        {
+            self.fail(format!(
+                "unsupported: what adds to the section \"{}\" has turned out late to be needed",
+                lossy(name)
+            ));
+        }
     }
 
     pub(super) fn section_of_object(&mut self, name: &[u8], contents: Contents) -> Section {
@@ -105,7 +149,13 @@ impl Link {
     }
 
     pub(crate) fn would_add_to_set(&self, code: &Assembled) -> bool {
-        (code.sections.iter()).any(|it| self.is_set_in_object(&it.name, it.contents))
+        code.sections.iter().any(|it| {
+            self.is_set_in_object(&it.name, it.contents)
+                || matches!(
+                    Section::named(&it.name),
+                    Section::OfCalls(_) | Section::PartOfCall(_)
+                )
+        })
     }
 
     /// For an object that is about to be defined.
@@ -128,13 +178,15 @@ impl Link {
     }
 
     /// It is the latest in `ASIDE`.
-    pub(crate) fn add_to_set(&mut self, set: u16, at: u32, size: u32, align: u32) {
+    pub(crate) fn add_to_set(&mut self, set: u16, at: u32, size: u32, align: u32, is_code: bool) {
         self.bump(ASIDE, 1, 1);
         self.sets.members.push(Member {
             set,
             at,
             size,
             align,
+            position: self.position,
+            is_code,
         });
     }
 
@@ -161,16 +213,6 @@ impl Link {
             || self.objects.archives.iter().any(|it| it.mentions(end))
     }
 
-    pub(crate) fn take_members_for_what_has_been_named(&mut self) {
-        let mut g = 1;
-        while g < self.syms.n() && !self.objects.archives.is_empty() {
-            if self.syms[g].fl & G_LOCAL == 0 && self.syms[g].alias == 0 {
-                self.define_ahead_of_host(g);
-            }
-            g += 1;
-        }
-    }
-
     /// The bounds of a set, if they are named, and a function. Sorted.
     pub(crate) fn functions_between_bounds(&mut self) -> Vec<[u32; 3]> {
         let mut all = Vec::new();
@@ -180,6 +222,9 @@ impl Link {
             };
             let names = prefixes.map(|it| [it, &self.sets.names[set as usize]].concat());
             if names.iter().any(|it| self.has_global(it)) {
+                if self.sets.members.iter().any(|it| it.set == set) {
+                    self.refuse_section_to(g);
+                }
                 let [start, end] = names.map(|it| self.global(&it, false));
                 all.push([start, end, self.aliased(g)]);
             }
@@ -192,13 +237,11 @@ impl Link {
     pub(crate) fn gather_sets(&mut self) {
         self.sets.are_gathered = true;
         let (names, members) = (
-            core::mem::take(&mut self.sets.names),
+            self.sets.names.clone(),
             core::mem::take(&mut self.sets.members),
         );
         for (set, g) in core::mem::take(&mut self.sets.left_out) {
-            let (name, prefixes) = (&names[set as usize][..], self.prefixes_of_bounds());
-            let is_named = |it: &&[u8]| self.has_global(&[it, name].concat());
-            if prefixes.is_none_or(|it| it.iter().any(is_named)) {
+            if self.names_bounds_of(&names[set as usize]) != Some(false) {
                 let name = lossy(self.name(g));
                 self.fail(format!(
                     "unsupported: \"{name}\" is too large for its section, or has first been defined without it"
@@ -210,21 +253,25 @@ impl Link {
         }
         let name = |i: usize| &names[members[i].set as usize][..];
         let mut order: Vec<usize> = (0..members.len()).collect();
-        order.shared_sort_by_key(|&i| name(i));
+        order.shared_sort_by_key(|&i| (name(i), members[i].position));
         let mut places = vec![0; members.len()];
         for set in order.chunk_by(|&a, &b| name(a) == name(b)) {
             let align = set.iter().fold(8, |most, &i| members[i].align.max(most));
-            self.bump(DATA, 0, align as u64);
+            let area = match set.iter().any(|&i| members[i].is_code) {
+                true => CODE,
+                false => DATA,
+            };
+            self.bump(area, 0, align as u64);
             for &i in set {
                 let it = &members[i];
-                places[i] = self.bump(DATA, it.size as u64, it.align as u64);
+                places[i] = self.bump(area, it.size as u64, it.align as u64);
                 if self.error.is_some() {
                     return;
                 }
                 self.copy(it.at, places[i], it.size as usize);
             }
             let bounds = self.prefixes_of_bounds().into_iter().flatten();
-            for (bound, at) in bounds.zip([places[set[0]], self.top[DATA]]) {
+            for (bound, at) in bounds.zip([places[set[0]], self.top[area]]) {
                 let g = self.global(&[bound, name(set[0])].concat(), false);
                 self.define_as_bound(g, at);
             }
@@ -244,8 +291,10 @@ impl Link {
         }
         let noted = (self.absolute.all_mut().iter_mut())
             .chain(self.pending.all_mut().iter_mut().map(|it| &mut it[0]))
-            .chain(self.objects.relocations.iter_mut().map(|it| &mut it.at));
+            .chain(self.objects.relocations.iter_mut().map(|it| &mut it.at))
+            .chain(&mut self.objects.starts_of_code);
         noted.for_each(|at| *at = moved(*at).unwrap_or(*at));
+        self.objects.starts_of_code.sort_numbers();
         self.empty_aside();
     }
 
@@ -303,6 +352,13 @@ impl Link {
                 }
             }
             b"__executable_start" => AREAS[LITERALS],
+            // They have been called by then, or are going to be.
+            b"__preinit_array_start"
+            | b"__preinit_array_end"
+            | b"__init_array_start"
+            | b"__init_array_end"
+            | b"__fini_array_start"
+            | b"__fini_array_end" => AREAS[DATA],
             b"etext" | b"_etext" | b"__etext" | b"data_start" | b"__data_start" => AREAS[DATA],
             b"edata" | b"_edata" | b"__bss_start" => AREAS[BSS],
             b"end" | b"_end" => {

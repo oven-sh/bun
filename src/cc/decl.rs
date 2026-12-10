@@ -24,7 +24,7 @@ attrs! {
     AT_NEON_VECTOR "neon_vector_type", AT_NEON_POLYVECTOR "neon_polyvector_type", AT_TARGET "target", AT_OPTIMIZE "optimize", AT_OPTNONE "optnone", AT_TRANSPARENT "transparent_union",
     AT_TWICE "returns_twice", AT_GNU_INLINE "gnu_inline", "unused", AT_USED "used", "fallthrough", "format", AT_COLD "cold", "hot",
     "may_alias", "visibility", "deprecated", "pure", "nonnull", "warn_unused_result", AT_MS_STRUCT "ms_struct", AT_GCC_STRUCT "gcc_struct",
-    AT_MUSTTAIL "musttail", AT_KEEPS_FRAME "disable_tail_calls", AT_HAS_TO_RETURN "not_tail_called", AT_NAKED "naked", AT_COPY "copy", AT_SECTION "section",
+    AT_MUSTTAIL "musttail", AT_KEEPS_FRAME "disable_tail_calls", AT_HAS_TO_RETURN "not_tail_called", AT_NAKED "naked", AT_COPY "copy", AT_COMMON "common", AT_NOCOMMON "nocommon", AT_SECTION "section",
     AT_SSO "scalar_storage_order", AT_KEEPS_ALL "no_caller_saved_registers", AT_INTERRUPT "interrupt", AT_IFUNC "ifunc", AT_SYMVER "symver", AT_MS_ABI "ms_abi", AT_SYSV_ABI "sysv_abi",
     AT_ALIGN "align", AT_THREAD "thread", AT_SELECTANY "selectany", AT_PTR32 "ptr32", AT_NEEDS_AVX "needs_avx", AT_ALLOCATE "allocate", AT_WEAK_IMPORT "weak_import",
     AT_PRESERVE_MOST "preserve_most", AT_PRESERVE_ALL "preserve_all", AT_VECTOR_PCS "aarch64_vector_pcs", AT_SVE_PCS "aarch64_sve_pcs",
@@ -32,10 +32,10 @@ attrs! {
     AT_PATCHABLE "patchable_function_entry",
 }
 /// What a program does is the same without them.
-static HINTS: &str = " access alloc_align alloc_size artificial assume assume_aligned common const counted_by designated_init error externally_visible \
+static HINTS: &str = " access alloc_align alloc_size artificial assume assume_aligned const counted_by designated_init error externally_visible \
     fd_arg fd_arg_read fd_arg_write flatten format_arg leaf malloc no_address_safety_analysis no_icf no_instrument_function \
     no_profile_instrument_function no_reorder no_sanitize no_sanitize_address no_sanitize_coverage no_sanitize_memory no_sanitize_thread no_sanitize_undefined \
-    no_split_stack no_stack_protector nocf_check noclone nocommon nonstring noplt nothrow null_terminated_string_arg retain returns_nonnull sentinel simd \
+    no_split_stack no_stack_protector nocf_check noclone nonstring noplt nothrow null_terminated_string_arg retain returns_nonnull sentinel simd \
     strict_flex_array target_clones tls_model unavailable uninitialized warn_if_not_aligned warning ";
 const _: () = assert!(
     crate::pp::SPECIALS.len() < ATTR0 as usize
@@ -101,50 +101,155 @@ pub(crate) struct Attr {
     /// One more than those of a constructor and of a destructor.
     priorities: [Option<NonZeroU32>; 2],
     called: Called,
+    is_common: Option<bool>,
 }
 /// Only those make a difference in which the system finds functions to call, or the program what it has put there.
 #[derive(Copy, Clone)]
 pub(crate) enum Section {
     Other,
     OfCode,
-    OfConstructors(u16),
-    OfDestructors(u16),
-    OfCallbacksForThreads(u16),
+    OfCalls(Turn),
+    /// Code without a beginning and an end.
+    PartOfCall(Turn),
     OfSet(u16),
+}
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum When {
+    AtStart,
+    /// From the last one to the first.
+    AtEnd,
+    ForEachThread,
+}
+#[derive(Copy, Clone, PartialEq)]
+pub(crate) enum Direction {
+    AsListed,
+    BackwardsInEachFile,
+    Backwards,
+}
+#[derive(Copy, Clone)]
+pub(crate) struct Turn {
+    pub(crate) when: When,
+    pub(crate) order: u32,
+    pub(crate) direction: Direction,
+}
+pub(crate) const SECTION_OF_RESOLVERS: &str = ".preinit_array.0";
+impl Turn {
+    const FIRST_WITH_PRIORITY: u32 = 3;
+    pub(crate) fn new(when: When, order: u32) -> Turn {
+        Turn {
+            when,
+            order,
+            direction: Direction::AsListed,
+        }
+    }
+    /// By what follows `.CRT$X`, in the order of the alphabet.
+    fn for_microsoft(kind: u8, rest: &[u8]) -> Option<Turn> {
+        let letter = |at: usize| rest.get(at).map_or(0, |&it| it as u32 & 127);
+        let digits = (1..6).map(|at| letter(at).wrapping_sub(b'0' as u32));
+        let behind = match rest.get(1) {
+            None => 0,
+            Some(b'0'..=b'9') => 1 + digits.fold(0, |n, it| n * 10 + if it < 10 { it } else { 0 }),
+            Some(_) => 1 << 17 | letter(1) << 7 | letter(2),
+        };
+        let order = (matches!(kind, b'C' | b'T') as u32) << 30 | letter(0) << 23 | behind;
+        Some(match kind {
+            b'I' | b'C' => Turn::new(When::AtStart, order),
+            b'L' => Turn::new(When::ForEachThread, order),
+            b'P' | b'T' => Turn {
+                when: When::AtEnd,
+                order: !order >> 1,
+                direction: Direction::Backwards,
+            },
+            _ => return None,
+        })
+    }
+    fn for_attribute(when: When, priority: Option<u32>, system: System) -> Turn {
+        let priority = priority.filter(|&it| it != 65535);
+        if (system, when) == (System::Windows, When::AtStart) {
+            let rest = match priority {
+                None => "U".into(),
+                Some(200) => "C".into(),
+                Some(400) => "L".into(),
+                Some(it @ ..200) => format!("A{it:05}"),
+                Some(it @ ..400) => format!("C{it:05}"),
+                Some(it) => format!("T{it:05}"),
+            };
+            return Turn::for_microsoft(b'C', rest.as_bytes()).expect("is a kind");
+        }
+        let first = match system {
+            System::Windows => 1 << 31,
+            _ => Turn::FIRST_WITH_PRIORITY,
+        };
+        Turn::new(when, priority.map_or(u32::MAX, |it| first + it))
+    }
+    fn for_array(name: &[u8], when: When, array: &[u8], older: &[u8]) -> Option<Turn> {
+        let (rest, direction) = match name.strip_prefix(array) {
+            Some(rest) => (rest, Direction::AsListed),
+            None => (name.strip_prefix(older)?, Direction::BackwardsInEachFile),
+        };
+        let number = |digits: &[u8]| core::str::from_utf8(digits).ok()?.parse::<u32>().ok();
+        let order = match (rest, direction) {
+            ([], _) => Some(u32::MAX),
+            ([b'.', digits @ ..], Direction::AsListed) => number(digits),
+            ([b'.', digits @ ..], _) => number(digits).map(|it| 65535u32.saturating_sub(it)),
+            _ => return None,
+        };
+        Some(Turn {
+            when,
+            order: order.map_or(u32::MAX - 1, |it| {
+                it.saturating_add(Turn::FIRST_WITH_PRIORITY)
+            }),
+            direction,
+        })
+    }
+}
+/// For a section of that type.
+pub(crate) fn usual_name_on_macos(kind: &[u8]) -> Option<&'static [u8]> {
+    match kind {
+        b"mod_init_funcs" => Some(b"__DATA,__mod_init_func"),
+        b"mod_term_funcs" => Some(b"__DATA,__mod_term_func"),
+        _ => None,
+    }
+}
+/// Without what only tells the assembler about the section.
+fn name_of_section(text: &[u8], system: System) -> Vec<u8> {
+    let parts = text.chunk_by(|&a, &b| a != b',' && b != b',');
+    let parts = Vec::from_iter(parts.filter(|it| *it != b",").map(<[u8]>::trim_ascii));
+    match (system, &parts[..]) {
+        (System::Windows, _) | (_, []) => text.to_vec(),
+        (System::MacOs, [segment, name, rest @ ..]) => {
+            let usual = rest.first().and_then(|it| usual_name_on_macos(it));
+            usual.map_or_else(|| [segment, &b","[..], name].concat(), <[u8]>::to_vec)
+        }
+        (_, [name, ..]) => name.to_vec(),
+    }
 }
 impl Section {
     pub(crate) fn named(name: &[u8]) -> Section {
-        use Section::*;
-        let number = |digits: &[u8]| core::str::from_utf8(digits).ok()?.parse::<u16>().ok();
-        let priority =
-            |array: &[u8], older: &[u8]| match (name.strip_prefix(array), name.strip_prefix(older))
-            {
-                (Some([]), _) | (_, Some([])) => Some(u16::MAX),
-                (Some([b'.', digits @ ..]), _) => number(digits),
-                (_, Some([b'.', digits @ ..])) => number(digits).map(|it| !it),
-                _ => None,
-            };
-        match *name {
-            [b'.', b'C', b'R', b'T', b'$', b'X', kind, order, ..] => match (kind, order) {
-                (b'I', _) => OfConstructors(0),
-                (b'C', ..b'U') => OfConstructors(1),
-                (b'C', _) => OfConstructors(u16::MAX),
-                (b'P', _) => OfDestructors(1),
-                (b'T', _) => OfDestructors(0),
-                (b'L', _) => OfCallbacksForThreads(order as u16),
-                _ => Other,
-            },
-            [b'.', b't', b'e', b'x', b't'] | [b'.', b't', b'e', b'x', b't', b'.' | b'#', ..] => {
-                OfCode
+        use {Section::*, When::*};
+        let turn = match *name {
+            [b'.', b'C', b'R', b'T', b'$', b'X', kind, ref rest @ ..] => {
+                Turn::for_microsoft(kind, rest)
             }
-            _ if matches!(name.strip_prefix(b"__TEXT,__text"), Some([] | [b',', ..])) => OfCode,
-            _ if name == b".preinit_array" => OfConstructors(0),
-            _ if name.starts_with(b"__DATA,__mod_init_func") => OfConstructors(u16::MAX),
-            _ if name.starts_with(b"__DATA,__mod_term_func") => OfDestructors(u16::MAX),
-            _ => (priority(b".init_array", b".ctors").map(OfConstructors))
-                .or_else(|| priority(b".fini_array", b".dtors").map(OfDestructors))
-                .unwrap_or(Other),
-        }
+            [b'.', b't', b'e', b'x', b't'] | [b'.', b't', b'e', b'x', b't', b'.' | b'#', ..] => {
+                return OfCode;
+            }
+            _ if name == b"__TEXT,__text" => return OfCode,
+            _ if name == SECTION_OF_RESOLVERS.as_bytes() => Some(Turn::new(AtStart, 0)),
+            _ if name == b".preinit_array" => Some(Turn::new(AtStart, 1)),
+            _ if name.ends_with(b",__mod_init_func") => Some(Turn::new(AtStart, u32::MAX)),
+            _ if name.ends_with(b",__mod_term_func") => Some(Turn::new(AtEnd, u32::MAX)),
+            [b'.', b'i', b'n', b'i', b't'] => return PartOfCall(Turn::new(AtStart, 2)),
+            [b'.', b'f', b'i', b'n', b'i'] => {
+                return PartOfCall(Turn {
+                    direction: Direction::Backwards,
+                    ..Turn::new(AtEnd, 1)
+                });
+            }
+            _ => Turn::for_array(name, AtStart, b".init_array", b".ctors")
+                .or_else(|| Turn::for_array(name, AtEnd, b".fini_array", b".dtors")),
+        };
+        turn.map_or(Other, OfCalls)
     }
 }
 #[derive(Copy, Clone)]
@@ -393,6 +498,7 @@ impl Tu {
             AT_GNU_INLINE => at.fl |= A_GNU_INLINE,
             AT_USED => at.fl |= A_USED,
             AT_COLD => at.fl |= A_COLD,
+            AT_COMMON | AT_NOCOMMON => at.is_common = Some(sp == AT_COMMON),
             AT_ALIAS => {
                 self.expect(LP)?;
                 at.alias = self.string_ident()?;
@@ -421,6 +527,7 @@ impl Tu {
                 let mut name = Vec::new();
                 self.string_bytes(&mut name)?;
                 name.pop();
+                let name = name_of_section(&name, self.g.options.target.system);
                 at.section = Some(self.g.link.section_named(&name));
                 self.expect(RP)?;
             }
@@ -1636,10 +1743,10 @@ impl Tu {
             } else {
                 new.size < 0
             };
-            self.syms[s].fl |= fl & !((self.depth != 0) as u8 * SF_SAW_EXTERN);
             if fl & SF_WEAK != 0 {
                 self.weaken_symbol(s);
             }
+            self.syms[s].fl |= fl & !((self.depth != 0) as u8 * SF_SAW_EXTERN);
             if self.depth == 0 {
                 let may_get_length = old.kind == KARRAY && old.size < 0;
                 if !may_get_length && (keep || self.says_all_of(self.syms[s].ty, ty)) {
@@ -1699,34 +1806,130 @@ impl Tu {
         let (label, has_label) = (name, name != d.ident);
         let size = self.t(d.ty).size;
         let size = if size >> 32 == 0 { size as u32 } else { 0 };
+        let mut or_else = None;
+        if d.fl & SF_STATIC == 0 && (has_label || self.statics_by_label.contains_key(&label)) {
+            or_else = self.static_called(label);
+            if let Some(g) = or_else.filter(|_| d.fl & SF_WEAK != 0 || !self.may_vanish(label)) {
+                self.syms[s].v = g;
+                return g;
+            }
+        }
         let name = self.idents[name].name(&self.long_names);
         let l = &mut self.g.link;
-        let g = if d.fl & SF_STATIC != 0 {
-            l.local(name, is_fn)
-        } else if let Some(&g) = self.statics_by_label.get(&label).filter(|_| has_label) {
-            self.syms[s].v = g;
-            return g;
-        } else {
-            l.global(name, is_fn)
+        let g = match d.fl & SF_STATIC {
+            0 => l.global(name, is_fn),
+            _ => l.local(name, is_fn),
         };
         l.syms[g].returns_twice |=
             is_fn && (d.fl & SF_TWICE != 0 || crate::builtin::returns_twice(name));
         l.syms[g].declared_size = size;
+        let it = &mut l.syms[g];
         if is_fn {
-            l.syms[g].align = (l.syms[g].align).max(self.g.options.alignment_of_functions);
+            it.align = it.align.max(self.g.options.alignment_of_functions);
+            it.fl |= (it.fl & (G_DEFINED | G_IMPORT) == 0) as u16 * G_FUNC;
         }
-        if d.fl & SF_WEAK != 0 && l.syms[g].fl & G_DEFINED == 0 {
-            l.syms[g].fl |= G_WEAK;
+        if d.fl & SF_WEAK == 0 {
+            it.firm_names = it.firm_names.saturating_add(1);
+        } else if it.fl & G_DEFINED == 0 {
+            it.fl |= G_WEAK;
         }
         self.syms[s].v = g;
         if has_label {
             self.meant_by_labels.insert(g);
         }
-        if self.g.bodies[d.body].is_only_for_calls {
+        if let Some(other) = or_else {
+            l.objects.alternates.push([g, other]);
+            l.want(other);
+        }
+        if d.fl & SF_INLINE_ONLY != 0 && self.g.bodies[d.body].for_calls != 0 {
             self.keep_inline_definition_in_reserve(s);
         } else if d.body != 0 {
             (self.g.link).set_body(g, d.body, d.fl & SF_INLINE_ONLY != 0);
         }
+        g
+    }
+    fn at_file_scope(&self, name: u32) -> u32 {
+        let mut s = self.idents[name].sym;
+        while self.syms[s].depth != 0 {
+            s = self.syms[s].prev;
+        }
+        s
+    }
+    /// With linkage, and without a label.
+    pub(crate) fn declared_as(&self, name: u32) -> Option<u32> {
+        let s = self.at_file_scope(name);
+        (matches!(self.syms[s].kind, SY_GLOBAL | SY_TLS) && self.syms[s].val == 0).then_some(s)
+    }
+    #[cold]
+    fn static_called(&mut self, label: u32) -> Option<u32> {
+        if let Some(&g) = self.statics_by_label.get(&label) {
+            return Some(g);
+        }
+        let s = (self.declared_as(label)).filter(|&s| self.syms[s].fl & SF_STATIC != 0)?;
+        let g = self.gsym_of(s);
+        self.g.link.syms[g].fl |= G_POINTED_TO;
+        Some(g)
+    }
+    /// By being inlined, so that it can wrap the function of its name.
+    fn may_vanish(&mut self, label: u32) -> bool {
+        let is_small = |it: Sym| it.fl & SF_NOINLINE == 0 && self.kind(it.ty) == KFUNC;
+        !self.statics_by_label.contains_key(&label)
+            && (self.declared_as(label)).is_some_and(|it| is_small(self.syms[it]))
+    }
+    /// Even if another unit has one that counts for more.
+    pub(crate) fn own_definition_called(&mut self, label: u32, is_fn: bool) -> u32 {
+        let g = match (self.static_called(label), self.declared_as(label)) {
+            (Some(g), _) => return g,
+            (None, Some(s)) => self.gsym_of(s),
+            (None, None) => (self.g.link).global(self.idents[label].name(&self.long_names), is_fn),
+        };
+        let mut all = self.g.link.provisional.iter();
+        (all.rfind(|it| [it.of, it.tu] == [g, self.index])).map_or(g, |it| it.stand_in)
+    }
+    /// For a label in assembly that other units cannot see.
+    pub(crate) fn keep_to_unit(&mut self, label: u32) -> u32 {
+        let declared = self
+            .declared_as(label)
+            .filter(|&s| self.syms[s].kind == SY_GLOBAL);
+        let g = match declared {
+            Some(s) => self.keep_declared_to_unit(s),
+            None => {
+                let (name, l) = (self.idents[label].name(&self.long_names), &mut self.g.link);
+                let named = l.find_global(name, hash(name));
+                if named >= self.first_symbol && !l.needs_no_host(named) {
+                    l.free_name_of(named);
+                    named
+                } else {
+                    l.symbol_of_unit(name, self.index)
+                }
+            }
+        };
+        *self.statics_by_label.entry(label).or_insert(g)
+    }
+    fn keep_declared_to_unit(&mut self, s: u32) -> u32 {
+        let (mut all, mut same) = (Vec::new(), s);
+        while self.syms[same].kind == SY_GLOBAL && self.syms[same].val == 0 {
+            all.push(same);
+            same = self.syms[same].prev;
+        }
+        let is_new = all.iter().all(|&it| self.syms[it].v == 0);
+        let mut g = self.gsym_of(s);
+        let l = &mut self.g.link;
+        if l.syms[g].fl & G_LOCAL != 0 {
+        } else if g >= self.first_symbol && !l.defines(g) {
+            l.free_name_of(g);
+        } else if is_new {
+            let (name, was) = (l.name(g).to_vec(), l.syms[g]);
+            l.syms[g].firm_names = was.firm_names.saturating_sub(1);
+            g = l.local(&name, self.types[self.syms[s].ty >> 2].kind == KFUNC);
+        } else if g < self.first_symbol {
+            let name = lossy(l.name(g));
+            l.fail(format!(
+                "unsupported: \"{name}\" has been taken for that of another file"
+            ));
+            self.g.has_assumed_wrongly = true;
+        }
+        all.into_iter().for_each(|it| self.syms[it].v = g);
         g
     }
     /// The name may have been used, if only by `typeof`. The first label counts.
@@ -1749,7 +1952,7 @@ impl Tu {
             return Ok(());
         }
         let is_defined = match self.kind(ty) {
-            KFUNC => (self.g.exported.all().iter()).any(|it| it[..2] == [v, self.index]),
+            KFUNC => self.has_defined_function(s),
             _ => fl & SF_HAS_STORAGE != 0,
         };
         let l = &mut self.g.link;
@@ -1939,12 +2142,8 @@ impl Tu {
             None => self.constants_in(ty).filter(|_| section.is_none()),
         };
         if !matches!(initializer, Initializer::Absent) {
-            let l = &mut self.g.link;
-            match section.unwrap_or(self.section) {
-                Section::Other | Section::OfCode | Section::OfSet(_) => {}
-                Section::OfConstructors(priority) => l.ctors.push((priority, g)),
-                Section::OfDestructors(priority) => l.dtors.push((priority, g)),
-                Section::OfCallbacksForThreads(order) => l.callbacks_for_threads.push((order, g)),
+            if let Section::OfCalls(turn) = section.unwrap_or(self.section) {
+                self.g.link.note_call(turn, g);
             }
             if self.g.link.syms[g].fl & G_INIT != 0 {
                 return self.redefinition(self.syms[s].ident);
@@ -1971,8 +2170,13 @@ impl Tu {
                 return self.err_about("incomplete type", ty);
             }
             self.tentative.push(s);
-        } else if self.g.options.common && self.syms[s].fl & SF_STATIC == 0 && !is_in_set {
-            self.g.link.common.push((g, t.size as u64, align));
+            self.sections_declared.extend(section.map(|it| (g, it)));
+        } else if at.is_common.unwrap_or(self.g.options.common)
+            && self.syms[s].fl & SF_STATIC == 0
+            && self.syms[s].kind != SY_TLS
+            && section.is_none()
+        {
+            self.g.link.add_common(g, t.size as u64, align);
         } else if !(self.g.link).place_unless_placed(
             g,
             t.size as u64,
@@ -1990,7 +2194,8 @@ impl Tu {
         }
         let l = &mut self.g.link;
         if let Some(set) = set.filter(|_| l.defines(g)) {
-            l.add_to_set(set, (l.syms[g].addr - l.base) as u32, l.syms[g].size, align);
+            let at = (l.syms[g].addr - l.base) as u32;
+            l.add_to_set(set, at, l.syms[g].size, align, false);
         }
         let s = &mut l.syms[g];
         s.align = declared;
@@ -2007,34 +2212,62 @@ impl Tu {
             self.weaken_symbol(s);
         }
     }
-    fn weaken_symbol(&mut self, s: u32) {
+    pub(crate) fn weaken_symbol(&mut self, s: u32) {
+        let (Sym { v: g, fl, .. }, l) = (self.syms[s], &mut self.g.link);
         self.syms[s].fl |= SF_WEAK;
-        let (g, l) = (self.syms[s].v, &mut self.g.link);
+        if g != 0 && fl & SF_WEAK == 0 && l.syms[g].firm_names != u8::MAX {
+            l.syms[g].firm_names = l.syms[g].firm_names.saturating_sub(1);
+        }
         if g != 0 && !l.defines(g) {
             l.syms[g].fl |= G_WEAK;
-        }
-    }
-    pub(crate) fn define_weak_aliases(&mut self) {
-        for [name, other] in core::mem::take(&mut self.weak_aliases) {
-            let sym = self.idents[other].sym;
-            if self.syms[sym].kind == SY_GLOBAL {
-                let (stand_in, tu) = (self.gsym_of(sym), self.index);
-                let is_fn = self.kind(self.syms[sym].ty) == KFUNC;
-                let name = self.idents[name].name(&self.long_names);
-                let of = self.g.link.global(name, is_fn);
-                self.g.link.provisional.push(Provisional {
-                    of,
-                    stand_in,
-                    tu,
-                    sym,
-                });
+        } else if g != 0 && fl & (SF_WEAK | SF_STATIC) == 0 {
+            let it = (self.index, self.name(self.syms[s].ident).to_vec());
+            if !self.g.options.weak_names.contains(&it) {
+                self.g.weakened_late.push(it);
             }
         }
+    }
+    pub(crate) fn weaken_ahead(&mut self) {
+        for i in 0..self.g.options.weak_names.len() {
+            let (unit, name) = self.g.options.weak_names[i].clone();
+            if unit == self.index {
+                let name = self.intern_str(&name);
+                self.weak_names.push(name);
+            }
+        }
+    }
+    /// They go by the names that the assembler would see, once it has seen all.
+    pub(crate) fn define_aliases(&mut self) {
+        for [name, other] in core::mem::take(&mut self.weak_aliases) {
+            let Some(sym) = self.declared_as(other).or_else(|| self.declared_as(name)) else {
+                continue;
+            };
+            let is_fn = self.kind(self.syms[sym].ty) == KFUNC;
+            let stand_in = self.own_definition_called(other, is_fn);
+            let (name, l) = (self.idents[name].name(&self.long_names), &mut self.g.link);
+            let of = l.global(name, is_fn);
+            l.syms[of].fl |= G_PROVISIONAL;
+            l.add_provisional(of, stand_in, self.index, sym);
+        }
+        for [sym, label] in core::mem::take(&mut self.aliases) {
+            let Sym { v, ty, .. } = self.syms[sym];
+            let to = self.own_definition_called(label, self.kind(ty) == KFUNC);
+            self.g.link.alias(v, to);
+        }
+    }
+    fn is_tolerated_double(&mut self, s: u32) -> bool {
+        if !self.g.link.rules.tolerates_doubles
+            || self.syms[s].fl & (SF_STATIC | SF_HAS_STORAGE) != 0
+        {
+            return false;
+        }
+        let g = self.gsym_of(s);
+        self.g.link.syms[g].fl & G_INIT != 0 && !self.has_defined_function(s)
     }
     /// What is defined in place of a weak symbol.
     fn stand_in_if_weak(&mut self, s: u32) -> u32 {
         let d = self.syms[s];
-        if d.fl & (SF_WEAK | SF_STATIC) != SF_WEAK {
+        if d.fl & (SF_WEAK | SF_STATIC) != SF_WEAK && !self.is_tolerated_double(s) {
             return s;
         }
         let (of, tu) = (self.gsym_of(s), self.index);
@@ -2054,12 +2287,7 @@ impl Tu {
             // Programs count on that to keep what is handed to it from being left out.
             self.pass_features_on(s, sym, crate::features::OPAQUE);
         }
-        self.g.link.provisional.push(Provisional {
-            of,
-            stand_in,
-            tu,
-            sym,
-        });
+        self.g.link.add_provisional(of, stand_in, tu, sym);
         sym
     }
     /// However often a function is read, it has the same objects, but for those that lead to its labels.
@@ -2188,10 +2416,15 @@ impl Tu {
                 } else {
                     self.t(t.base).size
                 };
+                if t.size < 0 && self.sections_declared.contains_key(&g) {
+                    self.syms[s].ty = self.array_of(t.base, 1)? | self.syms[s].ty & 3;
+                    self.define_object(s, &Attr::default(), Initializer::Absent)?;
+                    continue;
+                }
                 let l = &mut self.g.link;
                 let align = t.align.max(l.syms[g].align).max(16);
                 if self.g.options.common && self.syms[s].fl & SF_STATIC == 0 {
-                    l.common.push((g, size as u64, align));
+                    l.add_common(g, size as u64, align);
                 } else {
                     l.place(g, size as u64, align as u64, 0, Holds::ZerosSoFar);
                 }
@@ -2239,7 +2472,9 @@ impl Tu {
                 self.declare_global_register(name, ty, at.asm_name)?;
             } else if at.fl & A_WEAKREF != 0 && at.alias != 0 {
                 let sym = self.declare_global(name, ty, K_EXTERN, SF_WEAK);
-                self.syms[sym].val = at.alias as i64;
+                let to = *self.weak_references.get(&at.alias).unwrap_or(&at.alias);
+                self.weak_references.insert(name, to);
+                self.syms[sym].val = to as i64;
             } else if !self.only_announces_intrinsic(name) {
                 let fl = self.sym_flags(name, &at, s.storage);
                 let is_fn = self.kind(ty) == KFUNC;
@@ -2281,26 +2516,25 @@ impl Tu {
                 }
                 if at.alias != 0 {
                     let g = self.gsym_of(sym);
-                    let target = self.idents[at.alias].sym;
-                    let to = if matches!(self.syms[target].kind, SY_GLOBAL | SY_TLS) {
-                        self.gsym_of(target)
-                    } else {
-                        self.g
-                            .link
-                            .global(self.idents[at.alias].name(&self.long_names), is_fn)
-                    };
                     let stand_in = self.stand_in_if_weak(sym);
                     if is_fn && self.syms[stand_in].fl & SF_STATIC == 0 {
                         self.g.exported.push([g, self.index, ty]);
                     }
-                    self.g.link.alias(self.syms[stand_in].v, to);
+                    self.aliases.push([stand_in, at.alias]);
                 } else if is_fn {
                     self.note_attributes_of_function(sym, &at);
                     if self.tok.k() == LC {
-                        let sym = self.stand_in_if_weak(sym);
-                        return self.function_definition(sym, ty, s.storage, &at);
+                        let stand_in = self.stand_in_if_weak(sym);
+                        self.function_definition(stand_in, ty, s.storage, &at)?;
+                        if self.g.bodies[self.syms[sym].body].for_calls == 0 {
+                            self.note_calls_of(sym);
+                        }
+                        return Ok(());
                     } else if self.syms[sym].fl & SF_INLINE_ONLY != 0 && fl & SF_SAW_EXTERN != 0 {
                         self.make_inline_definition_external(sym);
+                        if self.syms[sym].fl & SF_INLINE_ONLY == 0 {
+                            self.note_calls_of(sym);
+                        }
                     }
                 } else {
                     let initializer = self.begin_initializer(read)?;
@@ -2339,19 +2573,50 @@ impl Tu {
             let g = self.gsym_of(sym);
             self.g.link.syms[g].called = at.called;
         }
-        if at.fl & (A_CONSTRUCTOR | A_DESTRUCTOR) != 0 {
+        let Sym { fl, val, ident, .. } = self.syms[sym];
+        if at.fl & A_USED != 0 && fl & SF_STATIC != 0 && val == 0 {
             let g = self.gsym_of(sym);
-            let l = &mut self.g.link;
-            let lists = [(A_CONSTRUCTOR, &mut l.ctors), (A_DESTRUCTOR, &mut l.dtors)];
-            for ((kind, noted), priority) in lists.into_iter().zip(at.priorities) {
-                if at.fl & kind != 0 && !noted.iter().any(|it| it.1 == g) {
-                    noted.push((priority.map_or(u16::MAX, |it| (it.get() - 1) as u16), g));
+            self.g.link.syms[g].fl |= G_POINTED_TO;
+            self.statics_by_label.insert(ident, g);
+        }
+        if at.fl & (A_CONSTRUCTOR | A_DESTRUCTOR) != 0 {
+            let kinds = [(A_CONSTRUCTOR, When::AtStart), (A_DESTRUCTOR, When::AtEnd)];
+            for ((kind, when), priority) in kinds.into_iter().zip(at.priorities) {
+                if at.fl & kind != 0 {
+                    let (priority, target) =
+                        (priority.map(|it| it.get() - 1), self.g.options.target);
+                    let turn = Turn::for_attribute(when, priority, target.system);
+                    let key = (self.syms[sym].ident, when);
+                    self.calls_announced.entry(key).or_insert(Some(turn));
                 }
+            }
+            if self.has_defined_function(sym) {
+                self.note_calls_of(sym);
             }
         }
         self.g.has_always_inline |= at.fl & A_ALWAYS_INLINE != 0;
         self.syms[sym].fl |= ((at.fl & A_ALWAYS_INLINE != 0) as u8 * SF_ALWAYS_INLINE)
             | ((at.fl & A_NOINLINE != 0) as u8 * SF_NOINLINE);
+    }
+    fn has_defined_function(&self, sym: u32) -> bool {
+        let (Sym { v, fl, body, .. }, l) = (self.syms[sym], &self.g.link);
+        match fl & SF_STATIC {
+            0 => {
+                (self.g.exported.all().iter()).any(|it| it[..2] == [v, self.index])
+                    || (l.provisional.iter()).any(|it| [it.of, it.tu] == [v, self.index])
+            }
+            _ => body != 0 || (v != 0 && l.defines(v)),
+        }
+    }
+    /// Of a function that this unit defines.
+    fn note_calls_of(&mut self, sym: u32) {
+        for when in [When::AtStart, When::AtEnd] {
+            let announced = self.calls_announced.get_mut(&(self.syms[sym].ident, when));
+            if let Some(turn) = announced.and_then(Option::take) {
+                let g = self.gsym_of(sym);
+                self.g.link.note_call(turn, g);
+            }
+        }
     }
     #[cold]
     fn old_parameters(&mut self, f: Ty) -> Res {

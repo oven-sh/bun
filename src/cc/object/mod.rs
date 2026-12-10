@@ -7,8 +7,9 @@ mod far;
 mod macho;
 mod relocation;
 mod sets;
+mod shared;
 
-use crate::decl::Section as Purpose;
+use crate::decl::{Section as Purpose, Turn, When};
 use crate::link::*;
 use crate::pp::directory_of;
 use crate::target::{Arch, System, Target};
@@ -20,6 +21,8 @@ use bun_sort::{SharedSort, SortByNumber};
 pub(crate) use relocation::Kind;
 use relocation::Relocation;
 pub(crate) use sets::Sets;
+pub(crate) use shared::own_name;
+use std::collections::BTreeSet;
 
 /// Little-endian numbers that may lie beyond the end.
 #[derive(Copy, Clone)]
@@ -88,6 +91,21 @@ impl Version {
     }
 }
 
+/// Of a symbol that is not to have the latest version.
+pub fn name_and_version(symbol: &[u8]) -> Option<[&[u8]; 2]> {
+    match Version::of(symbol) {
+        (name, Version::Other) => Some([name, &symbol[name.len() + 1..]]),
+        (_, Version::Default) => None,
+    }
+}
+
+/// Of a symbol that a library for Windows may have without a name.
+pub fn name_and_number_and_library(symbol: &[u8]) -> Option<(&[u8], u16, &[u8])> {
+    let (name, rest) = symbol.split_at(bun_highway::index_of_char(symbol, b'#')?);
+    let (number, library) = rest[1..].split_at(bun_highway::index_of_char(&rest[1..], b'#')?);
+    Some((name, lossy(number).parse().ok()?, &library[1..]))
+}
+
 struct Section<'a> {
     name: Vec<u8>,
     contents: Contents,
@@ -116,6 +134,7 @@ pub(crate) enum Place {
     OrElse(usize),
     /// The symbol with this index, which is a lower one.
     SameAs(usize, i64),
+    SameAsInProgram(u32, i64),
     /// A symbol of the program, and what to add to its address.
     InProgram(u32, u32),
     /// These two are told by the function in which assembly lies.
@@ -154,6 +173,24 @@ struct Object<'a> {
     /// The first name stands for the second, if nothing defines it.
     alternates: Vec<[&'a [u8]; 2]>,
     known_as: &'a [(usize, u32)],
+    /// Of what is common.
+    alignments: Vec<(&'a [u8], u32)>,
+    /// The name by which its archive has a member that goes with it.
+    leads_to: Option<&'a [u8]>,
+    /// A name that the library may only know as this number.
+    number_in_library: Option<(&'a [u8], u16)>,
+}
+
+impl Object<'_> {
+    /// With a value, and not weak.
+    fn has_variable(&self, name: &[u8]) -> bool {
+        self.symbols.iter().any(|it| {
+            matches!(it.place, Place::In { section, .. }
+                if self.sections.get(section).is_some_and(|it| it.contents != Contents::Code))
+                && it.binding == Binding::Global
+                && it.name == name
+        })
+    }
 }
 
 enum Unreadable {
@@ -174,6 +211,10 @@ impl<T> OrDamaged<T> for Option<T> {
 
 fn unsupported_relocation<T>(number: u32) -> Result<T, Unreadable> {
     Err(Unreadable::Unsupported(format!("relocation {number}")))
+}
+
+fn far_from_its_section(name: &[u8]) -> Unreadable {
+    Unreadable::Unsupported(format!("\"{}\" so far from its section", lossy(name)))
 }
 
 fn unsupported_thread_local<T>() -> Result<T, Unreadable> {
@@ -229,6 +270,7 @@ enum Resolved {
     At(u32, i64),
     Number(u64),
     Dropped,
+    NotLoaded,
     ForEachThread,
 }
 
@@ -239,12 +281,17 @@ pub(crate) struct State {
     /// Asked if the host has no answer.
     last_resort: Vec<Archive>,
     unopened: Vec<Vec<u8>>,
+    shared: Vec<shared::Shared>,
     has_any: bool,
+    has_archives_of_compiler: bool,
     has_library_of_compiler: bool,
     groups: Vec<Vec<u8>>,
     /// Weak definitions in COFF.
     defaults: Vec<[u32; 2]>,
-    alternates: Vec<[u32; 2]>,
+    pub(crate) alternates: Vec<[u32; 2]>,
+    /// Unless the program names them.
+    pub(crate) left_to_host: BTreeSet<u32>,
+    pub(crate) are_calls_listed: bool,
     relocations: Vec<Relocation>,
     /// Where they lie, and their size.
     functions: Vec<[u32; 2]>,
@@ -252,11 +299,18 @@ pub(crate) struct State {
     handles_exceptions: bool,
     /// Places at which an instruction starts, in ascending order.
     starts_of_code: Vec<u32>,
+    /// More of them.
+    decoded: BTreeSet<u32>,
+    pub(crate) has_chosen_among_weak: bool,
+    /// From the archives that are added now.
+    pub(crate) takes_all: bool,
+    /// A name, and the same or another one with a version.
+    versions: Vec<[u32; 2]>,
     /// By symbol.
     ways_to_functions: Vec<u32>,
     /// That objects name, and the directories of the objects.
     pub(crate) libraries: Vec<[Vec<u8>; 2]>,
-    /// The paths and the contents of those that wait for the end of the text, and their `units_ahead`.
+    /// The paths and the contents of those that wait for the end of the text, and their positions.
     pub(crate) given: Vec<([Vec<u8>; 2], u32)>,
     /// The same for what has been assembled outside of functions.
     pub(crate) assembled: Vec<(Vec<u8>, Assembled, u32)>,
@@ -264,8 +318,6 @@ pub(crate) struct State {
     pub(crate) to_assemble: Vec<Vec<u8>>,
     /// That the program has named, with the hashes of their contents.
     pub(crate) files: Vec<(Vec<u8>, u32)>,
-    /// How many translation units have been named ahead of the object.
-    pub(crate) units_ahead: u32,
 }
 
 impl State {
@@ -275,9 +327,11 @@ impl State {
                 && self.unopened.is_empty()
                 && self.last_resort.is_empty())
     }
-    /// Those have to run at the start, by when it has to be known which members are needed.
-    pub(crate) fn may_add_constructors(&self) -> bool {
-        self.archives.iter().any(Archive::has_constructors)
+    pub(crate) fn has_members_to_take(&self) -> bool {
+        self.archives.iter().any(|it| !it.only_names_libraries)
+    }
+    pub(crate) fn offer(&self, name: &[u8]) -> bool {
+        (self.archives.iter()).any(|it| it.member_with(name).is_some())
     }
 }
 
@@ -293,16 +347,16 @@ impl Link {
         });
     }
 
-    fn add_object(&mut self, name: &[u8], path: &[u8], bytes: &[u8]) {
+    /// Returns to what it leads.
+    fn add_object(&mut self, name: &[u8], path: &[u8], bytes: &[u8]) -> Option<Vec<u8>> {
         self.objects.has_any = true;
         let result = read(bytes, self.target).and_then(|object| {
             self.place_object(&object, None)?;
+            let next = object.leads_to.map(<[u8]>::to_vec);
             self.note_libraries_of(object, path);
-            Ok(())
+            Ok(next)
         });
-        if let Err(problem) = result {
-            self.explain(name, problem);
-        }
+        result.map_err(|it| self.explain(name, it)).ok()?
     }
 
     pub(crate) fn follow_directives(&mut self, text: &[u8], path: &[u8]) {
@@ -318,6 +372,17 @@ impl Link {
             let pair = [name, to].map(|it| self.global(it, false));
             self.objects.alternates.push(pair);
         }
+        if let (Some((name, number)), [library]) = (object.number_in_library, &object.libraries[..])
+        {
+            let with_number = [name, format!("#{number}#").as_bytes(), library].concat();
+            let pair = [name, &with_number].map(|it| self.global(it, false));
+            self.objects.alternates.push(pair);
+        }
+    }
+
+    pub(crate) fn note_version(&mut self, [name, with_version]: &[Vec<u8>; 2]) {
+        let pair = [name, with_version].map(|it| self.global(it, false));
+        self.objects.versions.push(pair);
     }
 
     fn note_libraries_of(&mut self, object: Object<'_>, path: &[u8]) {
@@ -327,14 +392,22 @@ impl Link {
     }
 
     pub(crate) fn add_given_objects(&mut self) {
-        for (path, it, units_ahead) in core::mem::take(&mut self.objects.assembled) {
-            self.objects.units_ahead = units_ahead;
-            self.place_assembled(&path, &it, None);
+        let before = self.position;
+        let mut assembled = core::mem::take(&mut self.objects.assembled);
+        assembled.reverse();
+        let given = core::mem::take(&mut self.objects.given).into_iter();
+        for next in given.map(Some).chain([None]) {
+            let end = next.as_ref().map_or(u32::MAX, |it| it.1);
+            while let Some((path, it, position)) = assembled.pop_if(|it| it.2 < end) {
+                self.position = position;
+                self.place_assembled(&path, &it, None);
+            }
+            if let Some(([path, bytes], position)) = next {
+                self.position = position;
+                self.add_object(&path, &path, &bytes);
+            }
         }
-        for ([path, bytes], units_ahead) in core::mem::take(&mut self.objects.given) {
-            self.objects.units_ahead = units_ahead;
-            self.add_object(&path, &path, &bytes);
-        }
+        self.position = before;
         self.link_with_what_objects_name();
     }
 
@@ -344,7 +417,9 @@ impl Link {
             (self.objects.files).push((member.to_vec(), crate::link::hash(&bytes)));
             Some(bytes)
         });
-        archive.map_err(|it| self.explain(path, it)).ok()
+        let mut archive = archive.map_err(|it| self.explain(path, it)).ok()?;
+        (archive.position, archive.is_whole) = (self.next_position(), self.objects.takes_all);
+        Some(archive)
     }
 
     pub(crate) fn add_archive(&mut self, path: &[u8], bytes: Vec<u8>) {
@@ -359,16 +434,85 @@ impl Link {
     /// Returns whether one has it. It may have told no more than the library that defines it.
     fn take_member(&mut self, g: u32, from: fn(&mut State) -> &mut Vec<Archive>) -> bool {
         let mut archives = core::mem::take(from(&mut self.objects));
-        let found = (archives.iter_mut()).find_map(|it| it.take_member_with(self.name(g)));
+        let found = archives.iter_mut().find_map(|it| {
+            let member = it
+                .member_with(self.name(g))
+                .filter(|&at| !it.is_taken(at))?;
+            (!self.is_in_shared_library_ahead_of(it.position, self.name(g))).then_some((it, member))
+        });
         let is_found = found.is_some();
-        match found {
-            Some((path, Some((name, bytes)))) => self.add_object(&name, path, bytes),
-            Some((path, None)) => self.explain(path, Unreadable::Damaged),
-            None => {}
+        if let Some((archive, member)) = found {
+            self.add_member(archive, member);
         }
         self.place_common();
         *from(&mut self.objects) = archives;
         is_found
+    }
+
+    fn add_member(&mut self, archive: &mut Archive, member: usize) {
+        let before = core::mem::replace(&mut self.position, archive.position);
+        let mut next = Some(member);
+        while let Some(member) = next.take().filter(|&it| !archive.is_taken(it)) {
+            match archive.take(member) {
+                (path, Some((name, bytes))) => {
+                    let name = self.add_object(&name, path, bytes);
+                    next = name.and_then(|it| archive.member_with(&it));
+                }
+                (path, None) => self.explain(path, Unreadable::Damaged),
+            }
+        }
+        self.position = before;
+    }
+
+    fn needs_member(&self, archive: &Archive, entry: usize) -> bool {
+        let (name, hash) = archive.name_of(entry);
+        let (g, member) = (self.find_global(name, hash), archive.member_of(entry));
+        let s = &self.syms[g];
+        if g == 0 || self.needs_no_host(g) || archive.is_taken(member) {
+            return false;
+        } else if !s.is_common {
+            return s.is_used
+                && s.fl & (G_PROVISIONAL | G_IMPORT) == 0
+                && self.is_worth_a_search(g)
+                && !self.objects.defaults.iter().any(|it| it[0] == g)
+                && !self.is_in_shared_library_ahead_of(archive.position, name);
+        }
+        let member = archive
+            .contents_of(member)
+            .filter(|_| self.target.is_linux());
+        let member = member.and_then(|it| read(it, self.target).ok());
+        member.is_some_and(|it| it.has_variable(name))
+    }
+
+    /// That of GNU ld, which goes through an archive until it has no more to offer.
+    pub(crate) fn take_members_in_order(&mut self) {
+        for &[g, to] in &self.objects.defaults {
+            self.syms[to].is_used |= self.syms[g].is_used && !self.defines(g);
+        }
+        let (mut i, mut without_any) = (0, 0);
+        while without_any < self.objects.archives.len() && self.error.is_none() {
+            let mut archives = core::mem::take(&mut self.objects.archives);
+            let (archive, mut has_taken) = (&mut archives[i], false);
+            self.read_shared_libraries_ahead_of(archive.position);
+            if core::mem::take(&mut archive.is_whole) {
+                (archive.members().into_iter()).for_each(|it| self.add_member(archive, it));
+                has_taken = true;
+            }
+            for entry in archive.entries_in_order() {
+                if !archive.only_names_libraries && self.needs_member(archive, entry) {
+                    self.add_member(archive, archive.member_of(entry));
+                    has_taken = true;
+                }
+            }
+            self.objects.archives = archives;
+            self.link_with_what_objects_name();
+            if has_taken {
+                without_any = 0;
+            } else {
+                without_any += 1;
+                i = (i + 1) % self.objects.archives.len();
+            }
+        }
     }
 
     pub(crate) fn define_ahead_of_host(&mut self, g: u32) {
@@ -376,8 +520,20 @@ impl Link {
             return;
         }
         if let Some(&[_, to]) = self.objects.defaults.iter().find(|it| it[0] == g) {
-            self.alias(g, to);
-        } else if !self.may_be_null(g) && self.take_member(g, |it| &mut it.archives) {
+            return self.alias(g, to);
+        }
+        let calls = |l: &Link| l.calls.each_ref().map(Vec::len);
+        let before = calls(self);
+        if self.is_worth_a_search(g)
+            && (self.syms[g].is_used || !self.objects.left_to_host.contains(&g))
+            && self.take_member(g, |it| &mut it.archives)
+        {
+            if self.objects.are_calls_listed && calls(self) != before {
+                let name = lossy(self.name(g));
+                self.fail(format!(
+                    "unsupported: \"{name}\" has constructors, and has turned out late to be needed"
+                ));
+            }
             self.link_with_what_objects_name();
             self.define_ahead_of_host(g);
         }
@@ -389,10 +545,20 @@ impl Link {
     }
 
     pub(crate) fn define_as_last_resort(&mut self, g: u32) -> bool {
-        let has_more = !self.may_be_null(g)
-            && (self.objects.has_any || self.is_about_unwinding(g))
-            && !core::mem::replace(&mut self.objects.has_library_of_compiler, true)
-            && self.link_with_library_of_compiler();
+        let may_help = self.objects.has_any || self.is_about_unwinding(g);
+        if self.is_worth_a_search(g)
+            && (may_help || (self.target.is_linux() && self.knows_what_is_missing()))
+            && !core::mem::replace(&mut self.objects.has_archives_of_compiler, true)
+        {
+            self.add_archives_of_compiler();
+        }
+        let has_more = self.is_worth_a_search(g)
+            && may_help
+            && self.target.is_linux()
+            && !core::mem::replace(&mut self.objects.has_library_of_compiler, true);
+        if has_more {
+            self.link_with_shared(b":libgcc_s.so.1", &[]);
+        }
         for path in core::mem::take(&mut self.objects.unopened) {
             let archive = self.read_file(&path);
             let archive = archive.and_then(|bytes| self.open_archive(&path, bytes));
@@ -402,15 +568,48 @@ impl Link {
             self.alias(g, to);
             return true;
         }
-        if self.may_be_null(g) || self.take_member(g, |it| &mut it.last_resort) {
-            return !self.may_be_null(g);
+        if !self.is_worth_a_search(g) {
+            return false;
         }
-        let inline = self.inline_definitions.iter().find(|it| it[0] == g);
-        match inline.filter(|it| self.knows_what_is_missing() && self.defines(it[1])) {
-            Some(&[_, to]) => self.alias(g, to),
-            None => return has_more,
+        self.take_member(g, |it| &mut it.last_resort)
+            || (self.knows_what_is_missing() && self.fall_back_on_inline_definition(g, |_| true))
+            || has_more
+            || self.link_with_rest_of_c_library(g)
+    }
+
+    /// The program's own definitions have none.
+    pub(crate) fn go_by_version(&mut self, g: u32) {
+        if self.needs_no_host(g) || !self.target.is_linux() {
+            return;
         }
-        true
+        if let Some(&[_, to]) = self.objects.versions.iter().find(|it| it[0] == g) {
+            self.syms[to].fl |= self.syms[g].fl & (G_FUNC | G_WEAK);
+            self.alias(g, to);
+        } else if let (plain, Version::Other) = Version::of(self.name(g)) {
+            let plain = self.find_global(plain, crate::link::hash(plain));
+            if plain != 0 && self.defines(plain) {
+                self.alias(g, plain);
+            }
+        }
+    }
+
+    pub(crate) fn is_archive_for_another_platform(&self, bytes: &[u8]) -> bool {
+        let is_foreign = |it| matches!(read(it, self.target), Err(Unreadable::ForAnotherPlatform));
+        let mut all = archive::all_but_tables(bytes).peekable();
+        bytes.starts_with(archive::MAGIC) && all.peek().is_some() && all.all(is_foreign)
+    }
+
+    pub(crate) fn fall_back_on_inline_definition(
+        &mut self,
+        g: u32,
+        will_do: fn(&InlineDefinition) -> bool,
+    ) -> bool {
+        let mut all = self.inline_definitions.iter();
+        let found = all.find(|it| it.of == g && will_do(it) && self.defines(it.copy));
+        found
+            .map(|it| it.copy)
+            .map(|to| self.alias(g, to))
+            .is_some()
     }
 
     /// `__imp_f` holds the address of `f`. The others are copies of what does not change once the process has started.
@@ -457,8 +656,29 @@ impl Link {
         self.define_at(g, at, true);
     }
 
+    fn place_part_of_call(&mut self, section: &Section<'_>, align: u64, turn: Turn) -> u32 {
+        // sub rsp, 8; add rsp, 8; ret
+        let of_x64: [&[u8]; 2] = [b"\x48\x83\xec\x08", b"\x48\x83\xc4\x08\xc3"];
+        // stp x29, x30, [sp, #-16]!; ldp x29, x30, [sp], #16; ret
+        let of_arm64: [&[u8]; 2] = [b"\xfd\x7b\xbf\xa9", b"\xfd\x7b\xc1\xa8\xc0\x03\x5f\xd6"];
+        let [start, end] = match self.target.arch {
+            Arch::X64 => of_x64,
+            Arch::Arm64 => of_arm64,
+        };
+        let ahead = align.max(4);
+        let size = section.size.saturating_add(ahead + end.len() as u64);
+        let at = self.bump(CODE, size, ahead) + ahead as u32;
+        if self.error.is_none() {
+            self.write(at - 4, &[start, section.bytes, end].concat());
+            let g = self.local(b"", true);
+            self.define_at(g, at - 4, true);
+            self.note_call(turn, g);
+        }
+        at
+    }
+
     fn place_section(&mut self, section: &Section<'_>) -> Result<u32, Unreadable> {
-        const LARGEST_ALIGNMENT: u64 = 1 << 21;
+        const LARGEST_ALIGNMENT: u64 = 1 << 28;
         let align = section.align.max(1);
         if !align.is_power_of_two() || align > LARGEST_ALIGNMENT {
             return Err(Unreadable::Damaged);
@@ -470,10 +690,17 @@ impl Link {
                 .any(|it| it.kind == Kind::Address64)
         };
         let purpose = self.section_of_object(&section.name, section.contents);
+        let is_code = section.contents == Contents::Code;
         let set = match purpose {
             Purpose::OfSet(set) if self.has_room_in_sets(section.size, align) => Some(set),
+            Purpose::PartOfCall(turn) if is_code && section.bytes.len() as u64 == section.size => {
+                return Ok(self.place_part_of_call(section, align, turn));
+            }
             _ => None,
         };
+        if set.is_none() {
+            self.note_if_left_out(&section.name, section.contents);
+        }
         let area = match section.contents {
             _ if set.is_some() => ASIDE,
             Contents::Code => CODE,
@@ -489,24 +716,13 @@ impl Link {
         }
         self.write(at, section.bytes);
         if let Some(set) = set {
-            self.add_to_set(set, at, section.size as u32, align as u32);
+            self.add_to_set(set, at, section.size as u32, align as u32, is_code);
         }
-        let list = match purpose {
-            Purpose::Other | Purpose::OfCode | Purpose::OfSet(_) => None,
-            Purpose::OfConstructors(priority) => Some((priority, 0)),
-            Purpose::OfDestructors(priority) => Some((priority, 1)),
-            Purpose::OfCallbacksForThreads(order) => Some((order, 2)),
-        };
-        if let Some((priority, list)) = list {
+        if let Purpose::OfCalls(turn) = purpose {
             let g = self.local(b"", false);
             self.define_at(g, at, false);
             self.syms[g].size = section.size as u32;
-            let lists = [
-                &mut self.ctors,
-                &mut self.dtors,
-                &mut self.callbacks_for_threads,
-            ];
-            lists[list].push((priority, g));
+            self.note_call(turn, g);
         }
         if section.contents == Contents::Functions {
             self.objects.functions.push([at, section.size as u32]);
@@ -542,6 +758,7 @@ impl Link {
             }
             Place::InProgram(g, offset) => {
                 self.note_use_from_outside(g);
+                self.syms[g].is_used = true;
                 return Ok(Resolved::At(g, offset as i64));
             }
             Place::SameAs(other, more) => {
@@ -549,11 +766,11 @@ impl Link {
                     Resolved::At(to, offset) => Resolved::At(to, offset.wrapping_add(more)),
                     what => what,
                 };
-                if !is_local {
-                    let g = self.global(symbol.name, false);
-                    self.define_as(g, what, false);
-                }
-                return Ok(what);
+                return Ok(self.equate(symbol, what));
+            }
+            Place::SameAsInProgram(g, more) => {
+                self.note_use_from_outside(g);
+                return Ok(self.equate(symbol, Resolved::At(g, more)));
             }
             Place::In { section, offset } => (section, offset),
             place => {
@@ -568,15 +785,19 @@ impl Link {
                 self.objects.handles_exceptions |= symbol.name.starts_with(b"_Unwind_")
                     || bun_highway::memmem(symbol.name, b"_personality").is_some();
                 match (place, or_else) {
-                    (Place::Common { size, align }, _) => self.common.push((g, size, align.max(1))),
+                    (Place::Common { size, align }, _) => self.add_common(g, size, align.max(1)),
                     (_, Some(other)) if !is_weak => {
                         let to = self.global(other.name, false);
                         self.objects.defaults.push([g, to]);
                     }
-                    _ if !is_weak => self.syms[g].fl &= !G_WEAK,
+                    _ if !is_weak => {
+                        let s = &mut self.syms[g];
+                        (s.fl, s.firm_names) = (s.fl & !G_WEAK, u8::MAX);
+                    }
                     _ if g == first_unused => self.syms[g].fl |= G_WEAK,
                     _ => {}
                 }
+                self.syms[g].is_used = true;
                 return Ok(Resolved::At(g, 0));
             }
         };
@@ -584,16 +805,19 @@ impl Link {
         if within.contents == Contents::ForEachThread {
             return Ok(Resolved::ForEachThread);
         }
-        if offset > within.size {
-            return Err(Unreadable::Damaged);
-        }
         let is_code = within.contents == Contents::Code;
-        let at = places[section].map(|start| start + offset as u32);
-        if is_code {
+        let at = places[section].map(|start| start.wrapping_add(offset as u32));
+        if offset > within.size {
+            let is_near = offset.wrapping_add(MARGIN as u64) < within.size + 2 * MARGIN as u64;
+            if !is_near || places[section].is_some_and(|it| area_of(it) == ASIDE) {
+                return Err(far_from_its_section(symbol.name));
+            }
+        } else if is_code {
             self.objects.starts_of_code.extend(at);
         }
         if is_local {
             return Ok(match at {
+                None if within.contents == Contents::Ignored => Resolved::NotLoaded,
                 Some(at) if area_of(at) == ASIDE => Resolved::At(self.symbol_at(at), 0),
                 Some(at) => Resolved::At(0, at as i64),
                 None => Resolved::Dropped,
@@ -605,7 +829,7 @@ impl Link {
         }
         let yields = is_weak || within.group.is_some();
         let fl = self.syms[g].fl;
-        let is_ahead = |it: &Provisional| it.of == g && it.tu < self.objects.units_ahead;
+        let is_ahead = |it: &Provisional| it.of == g && it.position <= self.position;
         let comes_late = yields && fl & G_PROVISIONAL != 0 && self.provisional.iter().any(is_ahead);
         if let Some(at) = at.filter(|_| !comes_late) {
             if !self.defines(g) || (fl & G_YIELDS != 0 && !yields && !self.sealed) {
@@ -614,11 +838,29 @@ impl Link {
                     self.define_at(g, at, is_code);
                     self.syms[g].fl |= if yields { G_YIELDS } else { 0 };
                 }
-            } else if !yields && fl & (G_YIELDS | G_INIT) == G_INIT {
+            } else if !yields && fl & (G_YIELDS | G_INIT) == G_INIT && !self.rules.tolerates_doubles
+            {
                 self.fail(format!("\"{}\" is defined twice", lossy(symbol.name)));
             }
         }
         Ok(Resolved::At(g, 0))
+    }
+
+    fn equate(&mut self, symbol: &Symbol<'_>, what: Resolved) -> Resolved {
+        if symbol.binding == Binding::Local {
+            return what;
+        }
+        let g = self.global(symbol.name, false);
+        match what {
+            _ if symbol.binding == Binding::Global => self.define_as(g, what, false),
+            Resolved::At(to @ 1.., 0) if !self.objects.has_chosen_among_weak => {
+                self.syms[g].fl |= G_PROVISIONAL;
+                self.add_provisional(g, to, u32::MAX, 0);
+                return Resolved::At(g, 0);
+            }
+            _ => self.define_as(g, what, false),
+        }
+        what
     }
 
     fn note_use_from_outside(&mut self, g: u32) {
@@ -644,7 +886,15 @@ impl Link {
                 }
                 to = self.aliased(to);
                 if self.syms[to].fl & (G_DEFINED | G_FUNC) == G_DEFINED {
-                    let at = (self.syms[to].addr - self.base).wrapping_add_signed(offset);
+                    let from = (self.syms[to].addr - self.base) as i64;
+                    let at = from.wrapping_add(offset);
+                    let is_inside = (offset as u64) <= self.syms[to].size as u64;
+                    if area_near(at) != area_near(from)
+                        || (area_near(at) == Some(ASIDE) && !is_inside)
+                    {
+                        let name = self.name(g).to_vec();
+                        return self.explain(b"asm", far_from_its_section(&name));
+                    }
                     self.define_at(g, at as u32, false);
                     self.syms[to].has_neighbours = true;
                 }
@@ -729,7 +979,7 @@ impl Link {
             match *resolved.get(symbol).sound()? {
                 Resolved::At(g, addend) => self.pointer_for_object(word, g, addend),
                 Resolved::Number(number) => self.write(word, &number.to_le_bytes()),
-                Resolved::Dropped => {}
+                Resolved::Dropped | Resolved::NotLoaded => {}
                 Resolved::ForEachThread => return unsupported_thread_local(),
             }
         }
@@ -743,10 +993,9 @@ impl Link {
                 let mut to = *resolved.get(it.symbol).sound()?;
                 if it.is_indirect {
                     let index = with_word.partition_point(|&other| other < it.symbol) as i64;
-                    let from = if kind == Kind::OffsetInTable {
-                        0
-                    } else {
-                        table
+                    let from = match kind {
+                        Kind::OffsetInTable | Kind::PlaceInTable32 | Kind::PlaceInTable64 => 0,
+                        _ => table,
                     };
                     to = Resolved::At(0, from as i64 + index * 8);
                 } else if object.symbols[it.symbol].name == b"_GLOBAL_OFFSET_TABLE_" {
@@ -766,12 +1015,25 @@ impl Link {
                     }
                     Resolved::At(symbol, more) => {
                         self.want(symbol);
-                        self.objects.relocations.push(Relocation {
+                        let it = Relocation {
                             at,
                             kind,
                             symbol,
                             addend: it.addend.wrapping_add(more),
-                        });
+                        };
+                        if kind == Kind::FromTable64 {
+                            self.write(at, &[0; 8]);
+                            self.relocate_later(at, Kind::Subtract64, 0, table as i64);
+                        }
+                        let is_short =
+                            matches!(kind, Kind::Branch19 | Kind::Branch14 | Kind::Near21);
+                        if !is_short
+                            || area_of(at) != CODE
+                            || self.needs_no_detour(it)
+                            || !self.make_short_detour(it)
+                        {
+                            self.objects.relocations.push(it);
+                        }
                     }
                     Resolved::Number(number)
                         if matches!(kind, Kind::Address32 | Kind::Address64) =>
@@ -783,6 +1045,10 @@ impl Link {
                         return Err(Unreadable::Unsupported("absolute symbols".into()));
                     }
                     Resolved::Dropped => {}
+                    Resolved::NotLoaded => {
+                        let what = "an address in a section that is not loaded";
+                        return Err(Unreadable::Unsupported(what.into()));
+                    }
                     Resolved::ForEachThread => return unsupported_thread_local(),
                 }
             }
@@ -802,12 +1068,15 @@ impl Link {
 
     /// Adds constructors and destructors that tell the library that unwinds the stack.
     pub(crate) fn register_frames_of_objects(&mut self) {
-        if !self.objects.handles_exceptions || self.objects.frames.is_empty() {
+        let is_needed = self.objects.handles_exceptions;
+        if (!is_needed && self.libraries.is_empty()) || self.objects.frames.is_empty() {
             return;
         }
         let names: [&[u8]; 2] = [b"__register_frame", b"__deregister_frame"];
         for (i, name) in names.into_iter().enumerate() {
+            let first_unused = self.syms.n();
             let function = self.global(name, true);
+            self.syms[function].fl |= (!is_needed && function == first_unused) as u16 * G_WEAK;
             let slot = self.slot(function);
             for j in 0..self.objects.frames.len() {
                 let frames = self.objects.frames[j];
@@ -817,7 +1086,9 @@ impl Link {
                 };
                 let g = self.local(b"", true);
                 self.define_at(g, at, true);
-                [&mut self.ctors, &mut self.dtors][i].insert(0, (0, g));
+                let turn = Turn::new([When::AtStart, When::AtEnd][i], 0);
+                let (position, of) = (0, g);
+                self.calls[i].push(Call { turn, position, of });
             }
         }
     }

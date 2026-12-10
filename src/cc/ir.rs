@@ -208,6 +208,9 @@ pub(crate) const A_COPY: u32 = 3 << 28;
 /// Times the size of what takes one or two bytes on the stack.
 pub(crate) const A_BYTE: u32 = 1 << 26;
 pub(crate) const A_OFFSET: u32 = A_BYTE - 1;
+/// The baseline has the C library deal with more bytes.
+pub(crate) const MOST_COPIED_IN_PLACE: u32 = 64;
+pub(crate) const MOST_FILLED_IN_PLACE: u32 = 128;
 // Of a call, in `x`.
 pub(crate) const CALL_VARARG: u8 = 1;
 pub(crate) const CALL_TWICE: u8 = 2;
@@ -362,6 +365,28 @@ impl Ir {
         let nodes = self.nodes.all().iter();
         let named = nodes.filter(|d| d.op == GADDR || (d.op == CALL && d.x & CALL_DIRECT != 0));
         named.map(|d| d.a)
+    }
+    /// Not by what has been dropped.
+    pub(crate) fn symbols_used(&self) -> Vec<u32> {
+        let (mut left, mut used) = (Vec::new(), Vec::new());
+        let mut is_seen = vec![false; self.nodes.n() as usize];
+        for s in self.stmts.all() {
+            match s.op {
+                S_NOP | S_LABEL | S_JMP | S_SCOPE => {}
+                S_RET2 => left.extend([s.a, s.b]),
+                _ => left.push(s.a),
+            }
+        }
+        while let Some(n) = left.pop() {
+            let d = self.nodes[n];
+            if !core::mem::replace(&mut is_seen[n as usize], true) {
+                if d.op == GADDR || (d.op == CALL && d.x & CALL_DIRECT != 0) {
+                    used.push(d.a);
+                }
+                crate::inline::each_child!(d, self.extra, |c| left.push(c));
+            }
+        }
+        used
     }
     /// All others have their own, for interpreters tell from an address which label it is.
     pub(crate) fn find_labels_that_share_addresses(&mut self) {

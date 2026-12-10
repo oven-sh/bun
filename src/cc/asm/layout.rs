@@ -91,15 +91,16 @@ impl Assembler {
 
     /// To what no other object can take the place of.
     pub(super) fn distance_from(&self, at: Place, to: Value) -> Option<i64> {
-        let target = &self.symbols[to.plus as usize];
-        let Meaning::Label(target_at) = target.meaning else {
+        let is_weak = self.symbols[to.plus as usize].binding == Binding::Weak;
+        self.distance_at_present(at, to).filter(|_| !is_weak)
+    }
+
+    fn distance_at_present(&self, at: Place, to: Value) -> Option<i64> {
+        let Meaning::Label(target_at) = self.symbols[to.plus as usize].meaning else {
             return None;
         };
         let [from, there] = [at, target_at].map(|it| self.first_and_offset(it));
-        (to.minus == 0
-            && to.part == Part::All
-            && target.binding != Binding::Weak
-            && from.0 == there.0)
+        (to.minus == 0 && to.part == Part::All && from.0 == there.0)
             .then(|| to.number.wrapping_add(there.1 as i64 - from.1 as i64))
     }
 
@@ -167,7 +168,7 @@ impl Assembler {
     fn size_of_gap(&self, at: Place, gap: &Gap) -> u64 {
         match gap.filling {
             Filling::Alignment { .. } => gap.size as u64,
-            Filling::Jump { condition, to } => match self.distance_from(at, self.resolve(to)) {
+            Filling::Jump { condition, to } => match self.distance_from(at, self.resolve_use(to)) {
                 Some(distance) if gap.size == 2 && fits(distance.wrapping_sub(2), 8) => 2,
                 _ => 5 + condition.is_some() as u64,
             },
@@ -386,7 +387,7 @@ impl Assembler {
 
     fn fill_in(&self, blank: &Blank, into: &mut Output) -> Res {
         let (section, offset) = self.first_and_offset(blank.at);
-        let mut value = self.resolve(blank.value);
+        let mut value = self.resolve_use(blank.value);
         let mut field = blank.field;
         if field == Field::NumberOrAddress && value.known().is_none() {
             x64::load_address(
@@ -414,9 +415,11 @@ impl Assembler {
                 false => Err(format!("{number} does not fit")),
             }
         };
-        let distance = self
-            .distance_from(blank.at, value)
-            .map(|it| it.wrapping_sub(behind));
+        let distance = match field {
+            Field::Branch8 => self.distance_at_present(blank.at, self.resolve(value)),
+            _ => self.distance_from(blank.at, value),
+        };
+        let distance = distance.map(|it| it.wrapping_sub(behind));
         let (mut kind, mut is_indirect) = match (field, value.known(), distance) {
             (Field::Bytes(size), Some(number), _) => return write(into, number, size as usize),
             (Field::Operand32 { .. } | Field::NumberOrAddress, Some(number), _) => {
@@ -541,6 +544,7 @@ impl Assembler {
             index_of: vec![0; self.symbols.len()],
         };
         output.object.libraries = core::mem::take(&mut self.libraries);
+        output.object.versions = core::mem::take(&mut self.versions);
         output.object.alternates = core::mem::take(&mut self.alternates);
         for (i, it) in self.sections.iter().enumerate() {
             output.object.sections.push(OwnSection {
@@ -586,6 +590,7 @@ impl Assembler {
                         let value = self.resolve(Value::of_symbol(symbol));
                         value.known().is_some() || (value.minus == 0 && value.plus != symbol)
                     }
+                    Meaning::Unknown => self.within != Within::File && it.binding == Binding::Weak,
                     _ => false,
                 };
             if is_for_c || (it.binding != Binding::Local && !matches!(it.meaning, Meaning::Unknown))

@@ -2,7 +2,7 @@
 use super::constraint::Set;
 use super::macros::Macro;
 use super::{Assembler, Shared, Within};
-use crate::decl::{A_NAKED, Attr};
+use crate::decl::{A_NAKED, Attr, SECTION_OF_RESOLVERS};
 use crate::lex::*;
 use crate::object::{Assembled, Binding, Contents, OwnSymbol, Place};
 use crate::pp::{At, M_OBJ, directory_of};
@@ -96,19 +96,25 @@ impl Tu {
         to.read(text, &mut |name| read_file(g, file, name))
     }
 
-    fn declared_at_file_scope(&mut self, name: &[u8]) -> Option<u32> {
-        let id = name
-            .iter()
-            .all(|&c| is_id(c))
-            .then(|| self.intern_str(name))?;
-        let mut s = self.idents[id].sym;
-        while self.syms[s].depth != 0 {
-            s = self.syms[s].prev;
-        }
-        (self.syms[s].kind == SY_GLOBAL && self.syms[s].val == 0).then_some(s)
+    fn as_identifier(&mut self, name: &[u8]) -> Option<u32> {
+        (name.iter().all(|&c| is_id(c))).then(|| self.intern_str(name))
     }
 
-    fn connect_with_c(&mut self, it: &mut Assembled) {
+    fn declared_at_file_scope(&mut self, name: &[u8]) -> Option<u32> {
+        let id = self.as_identifier(name)?;
+        (self.declared_as(id)).filter(|&s| self.syms[s].kind == SY_GLOBAL)
+    }
+
+    fn connect_with_c(&mut self, it: &mut Assembled, within: Within) {
+        for i in 0..it.symbols.len() {
+            if let Place::SameAs(other, more) = it.symbols[i].place
+                && let Some(s) = self.declared_at_file_scope(&it.symbols[other].name)
+            {
+                let Sym { ident, ty, .. } = self.syms[s];
+                let g = self.own_definition_called(ident, self.kind(ty) == KFUNC);
+                it.symbols[i].place = Place::SameAsInProgram(g, more);
+            }
+        }
         for (i, symbol) in it.symbols.iter_mut().enumerate() {
             if !symbol.may_be_named_elsewhere() {
                 continue;
@@ -122,15 +128,31 @@ impl Tu {
                 }
                 (Place::Undefined, None) if symbol.binding != Binding::Weak => {
                     let g = self.g.link.local_or_global(&symbol.name, self.index);
+                    self.g.link.syms[g].is_used = true;
                     symbol.place = Place::InProgram(g, 0);
                     if !self.g.link.sealed {
                         self.asm.undeclared.push((symbol.name.clone(), g));
                     }
                 }
-                (Place::In { .. } | Place::SameAs(..), _) if symbol.binding == Binding::Local => {
+                (Place::In { .. } | Place::SameAs(..) | Place::SameAsInProgram(..), _)
+                    if symbol.binding == Binding::Local =>
+                {
                     it.known_as
                         .push((i, self.g.link.symbol_of_unit(&symbol.name, self.index)));
-                    it.known_as.extend(declared.map(|s| (i, self.gsym_of(s))));
+                    let g = match within {
+                        Within::Function => declared.map(|s| self.gsym_of(s)),
+                        _ => (self.as_identifier(&symbol.name)).map(|it| self.keep_to_unit(it)),
+                    };
+                    it.known_as.extend(g.map(|g| (i, g)));
+                }
+                (Place::Undefined, Some(s)) => {
+                    let g = self.gsym_of(s);
+                    self.g.link.syms[g].is_used = true;
+                    if self.g.link.syms[g].fl & crate::link::G_LOCAL != 0 {
+                        symbol.place = Place::InProgram(g, 0);
+                    } else if symbol.binding == Binding::Weak && !self.g.link.defines(g) {
+                        self.weaken_symbol(s);
+                    }
                 }
                 (Place::Absolute(_), Some(s)) => it.known_as.push((i, self.gsym_of(s))),
                 (Place::In { section, .. }, Some(s)) => {
@@ -176,7 +198,7 @@ impl Tu {
         let result = self.feed(&mut it, text).and_then(|()| it.finish());
         self.asm.shared = it.shared;
         let mut assembled = result?;
-        self.connect_with_c(&mut assembled);
+        self.connect_with_c(&mut assembled, Within::Function);
         Ok(assembled)
     }
 
@@ -223,7 +245,9 @@ impl Tu {
                     bl \"{resolver}\"\nadrp x1,1f\nstr x0,[x1,:lo12:1f]\nldp x29,x30,[sp],#48\nret\n"
                 ),
             };
-            text += ".data\n.p2align 3\n1:.quad 0\n.section .preinit_array,\"aw\"\n.p2align 3\n.quad 2b\n";
+            text += &format!(
+                ".data\n.p2align 3\n1:.quad 0\n.section {SECTION_OF_RESOLVERS},\"aw\"\n.p2align 3\n.quad 2b\n"
+            );
         }
         let mut it = Assembler::new(target, Within::Unit);
         it.origin = self.place_in_text();
@@ -240,14 +264,14 @@ impl Tu {
         };
         match self.asm.is_file_of_assembly {
             true => self.export_what_c_declares(&assembled),
-            false => self.connect_with_c(&mut assembled),
+            false => self.connect_with_c(&mut assembled, Within::Unit),
         }
         let path = self.g.files[self.main as usize].path.clone();
         self.g
             .link
             .objects
             .assembled
-            .push((path, assembled, self.index));
+            .push((path, assembled, self.position));
         Ok(())
     }
 

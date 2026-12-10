@@ -4,7 +4,7 @@ use crate::features::{
 };
 use crate::float::Format;
 use crate::library::is_part_of_c_library;
-use crate::program::{Diagnostic, Language, Library, Options};
+use crate::program::{Diagnostic, Language, LibraryOfFlags, Options};
 use crate::target::{Convention, Target};
 use crate::util::lossy;
 
@@ -82,20 +82,13 @@ const UNSUPPORTED: &[&[u8]] = &[
 ];
 /// Behind the first hyphen or two.
 const UNSUPPORTED_BY_LINKER: &[&[u8]] = &[
-    b"T",
-    b"all_load",
-    b"defsym",
-    b"e",
-    b"entry",
-    b"fini",
-    b"force_load",
-    b"init",
-    b"script",
-    b"u",
-    b"undefined",
-    b"whole-archive",
-    b"wrap",
+    b"defsym", b"e", b"entry", b"fini", b"init", b"script", b"wrap",
 ];
+/// Which may look like the name of a library.
+const IGNORED_BY_LINKER_WITH_NEXT: &str = " F I Map P R audit auxiliary bundle_loader depaudit dependency-file dependency_info \
+    dylib_file dylib_install_name dylinker_install_name dynamic-linker dynamic-list exclude-libs f filter final_output h install_name \
+    just-symbols lto_library map o object_path_lto out-implib output plugin plugin-opt rpath rpath-link soname sub_library \
+    version-script ";
 
 const NOT_IN_ANY_STANDARD: &str = " _exit alloca bcmp bzero drem execl execle execlp execv execve execvp ffs ffsl ffsll finite fork gamma gettext \
     htonl htons index isascii j0 j1 jn memalign mempcpy memrchr ntohl ntohs posix_memalign pow10 rawmemchr rindex scalb significand sincos \
@@ -104,6 +97,10 @@ const SINCE_C99: &str = " _Exit acosh asinh atanh atoll cbrt cimag conj copysign
     lgamma llabs llrint llround log1p log2 logb lrint lround nearbyint nextafter remainder remquo rint round scalbln scalbn snprintf \
     strtof strtoll strtoull tgamma trunc vsnprintf ";
 const SINCE_C23: &str = " exp10 roundeven strdup strndup ";
+
+fn is_listed(names: &str, name: &[u8]) -> bool {
+    bun_highway::memmem(names.as_bytes(), &[b" ", name, b" "].concat()).is_some()
+}
 
 fn split_at_equals(text: &[u8]) -> Option<[&[u8]; 2]> {
     let at = bun_highway::index_of_char(text, b'=')?;
@@ -121,6 +118,20 @@ fn add_directive(to: &mut Vec<u8>, parts: &[&[u8]]) {
     to.extend(line.take_while(|c| !matches!(c, b'\n' | 0)));
     // A backslash is not to join the next line.
     to.extend(b"/**/\n");
+}
+
+fn is_name_of_library_or_object(name: &[u8]) -> bool {
+    let version = (name.iter().rev()).take_while(|&&c| c.is_ascii_digit() || c == b'.');
+    let ends: [&[u8]; 4] = [b".a", b".o", b".obj", b".tbd"];
+    ends.iter().any(|it| name.ends_with(it))
+        || name[..name.len() - version.count()].ends_with(b".so")
+}
+
+/// In small letters, and its value.
+fn option_of_microsoft(word: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+    let rest = word.strip_prefix(b"/")?;
+    let (name, value) = rest.split_at(rest.iter().take_while(|c| c.is_ascii_alphabetic()).count());
+    Some((name.to_ascii_lowercase(), value.strip_prefix(b":")?))
 }
 
 fn unsupported(flag: &[u8]) -> Diagnostic {
@@ -197,14 +208,9 @@ impl Options {
         text
     }
 
-    fn link_if_found(&mut self, name: Vec<u8>) {
-        let is_required = false;
-        self.libraries.push(Library { name, is_required });
-    }
-
     /// Returns the words that are no flags.
     pub fn take_flags(&mut self, text: &[u8]) -> Result<Vec<Vec<u8>>, Diagnostic> {
-        let (mut files, mut for_linker, mut for_assembler) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut for_linker, mut for_assembler) = (Vec::new(), Vec::new());
         let mut rest = words(text);
         rest.reverse();
         while let Some(mut word) = rest.pop() {
@@ -225,7 +231,11 @@ impl Options {
                 flag if IGNORED.contains(&flag) => {}
                 flag if IGNORED_WITH_NEXT.contains(&flag) => drop(value(b"")?),
                 b"-ansi" => self.take_standard(b"c90"),
-                b"-framework" => self.link_if_found([&value(b"")?[..], b".framework"].concat()),
+                b"-framework" => for_linker.extend([word.clone(), value(b"")?]),
+                b"-u" | b"-z" | b"-undefined" | b"-force_load" => {
+                    for_linker.extend([word.clone(), value(b"")?]);
+                }
+                b"-all_load" | b"-dead_strip" => for_linker.push(word.clone()),
                 b"-Xlinker" => for_linker.push(value(b"")?),
                 b"-Xassembler" => for_assembler.push(value(b"")?),
                 b"-Xpreprocessor" => {}
@@ -310,14 +320,13 @@ impl Options {
                     }
                 }
                 _ => {
-                    self.languages.push((word.clone(), self.language));
-                    files.push(word);
+                    for_linker.push([&[0], &word[..]].concat());
+                    self.languages.push((word, self.language));
                 }
             }
         }
         self.take_flags_of_assembler(&for_assembler)?;
-        files.extend(self.take_flags_of_linker(&for_linker)?);
-        Ok(files)
+        self.take_flags_of_linker(for_linker)
     }
 
     fn supports(&self, flag: &[u8]) -> bool {
@@ -369,39 +378,104 @@ impl Options {
         Ok(())
     }
 
-    /// Returns the files among them.
-    fn take_flags_of_linker(&mut self, words: &[Vec<u8>]) -> Result<Vec<Vec<u8>>, Diagnostic> {
-        let (mut files, mut takes_archives, mut before) = (Vec::new(), false, &b""[..]);
-        for (i, word) in words.iter().enumerate() {
-            let next = words.get(i + 1).cloned().unwrap_or_default();
+    /// Returns the files among them. Those that are no flags for the linker have a zero ahead of them.
+    fn take_flags_of_linker(&mut self, words: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>, Diagnostic> {
+        let (mut files, mut pushed) = (Vec::new(), Vec::new());
+        let (mut takes_archives, mut is_whole) = (false, false);
+        let mut words = words.into_iter();
+        while let Some(word) = words.next() {
             let name = (word.strip_prefix(b"--")).or_else(|| word.strip_prefix(b"-"));
             let name = name.unwrap_or_default();
-            let name = &name[..bun_highway::index_of_char(name, b'=').unwrap_or(name.len())];
-            match &word[..] {
-                b"-undefined" => {}
-                _ if UNSUPPORTED_BY_LINKER.contains(&name) => return Err(unsupported(word)),
-                b"-framework" => self.link_if_found([&next[..], b".framework"].concat()),
-                b"-Bstatic" | b"-dn" | b"-non_shared" | b"-static" => takes_archives = true,
-                b"-Bdynamic" | b"-dy" | b"-call_shared" => takes_archives = false,
-                b"-L" => self.library_dirs.push(next),
-                [b'-', b'l', name @ ..] => {
-                    let name = if name.is_empty() { &next } else { name };
-                    let is_plain = !name.starts_with(b":") && !is_part_of_c_library(name);
-                    self.link_if_found(match takes_archives && is_plain {
-                        true => [b":lib", name, b".a"].concat(),
-                        false => name.to_vec(),
-                    });
+            let (name, attached) = match split_at_equals(name) {
+                Some([name, value]) => (name, Some(value.to_vec())),
+                None => (name, None),
+            };
+            let mut value = || {
+                attached
+                    .clone()
+                    .or_else(|| words.next())
+                    .unwrap_or_default()
+            };
+            let rules = &mut self.rules_for_linking;
+            let (mut library, mut file, mut is_all_taken) = (None, None, is_whole);
+            match name {
+                b"undefined" if !word.starts_with(b"--") => {
+                    rules.tolerates_missing = value() != b"error";
                 }
-                [b'-', b'L', directory @ ..] => self.library_dirs.push(directory.to_vec()),
-                [b'-', ..] => {}
-                [.., b'.', b'a' | b'o'] | [.., b'.', b's', b'o']
-                    if !matches!(before, b"-h" | b"-o" | b"-soname" | b"--out-implib") =>
-                {
-                    files.push(word.clone());
+                [b'T', ..] => return Err(unsupported(&word)),
+                _ if UNSUPPORTED_BY_LINKER.contains(&name) => return Err(unsupported(&word)),
+                _ if is_listed(IGNORED_BY_LINKER_WITH_NEXT, name) => drop(value()),
+                b"framework" => library = Some([&value()[..], b".framework"].concat()),
+                b"Bstatic" | b"dn" | b"non_shared" | b"static" => takes_archives = true,
+                b"Bdynamic" | b"dy" | b"call_shared" => takes_archives = false,
+                b"whole-archive" | b"all_load" => is_whole = true,
+                b"no-whole-archive" | b"noall_load" => is_whole = false,
+                b"force_load" => (file, is_all_taken) = (Some(value()), true),
+                b"push-state" => pushed.push((takes_archives, is_whole)),
+                b"pop-state" => (takes_archives, is_whole) = pushed.pop().unwrap_or_default(),
+                b"allow-multiple-definition" => rules.tolerates_doubles = true,
+                b"gc-sections" | b"dead_strip" => rules.drops_what_is_unused = true,
+                b"no-gc-sections" => rules.drops_what_is_unused = false,
+                b"noinhibit-exec" | b"warn-unresolved-symbols" => rules.tolerates_missing = true,
+                b"unresolved-symbols" => {
+                    rules.tolerates_missing =
+                        matches!(&value()[..], b"ignore-all" | b"ignore-in-object-files");
                 }
-                _ => {}
+                b"b" | b"format" => match value() {
+                    it if it == b"binary" => return Err(unsupported(&word)),
+                    _ => {}
+                },
+                b"z" => match &value()[..] {
+                    b"muldefs" => rules.tolerates_doubles = true,
+                    b"undefs" => rules.tolerates_missing = true,
+                    b"execstack" => return Err(unsupported(b"-z execstack")),
+                    _ => {}
+                },
+                b"u" | b"undefined" | b"require-defined" => {
+                    let (name, prefix) = (value(), self.target.prefix_of_labels());
+                    (self.names_to_find).push(name.strip_prefix(prefix).unwrap_or(&name).to_vec());
+                }
+                b"L" | b"library-path" => self.library_dirs.push(value()),
+                b"l" | b"library" => library = Some(value()),
+                _ => match &word[..] {
+                    [b'-', b'l', name @ ..] => library = Some(name.to_vec()),
+                    [b'-', b'L', directory @ ..] => self.library_dirs.push(directory.to_vec()),
+                    [b'-', ..] => {}
+                    [0, path @ ..] => file = Some(path.to_vec()),
+                    _ if let Some((name, value)) = option_of_microsoft(&word) => match &name[..] {
+                        b"defaultlib" => library = Some(value.to_vec()),
+                        b"include" => self.names_to_find.push(value.to_vec()),
+                        b"libpath" => self.library_dirs.push(value.to_vec()),
+                        b"wholearchive" => (library, is_all_taken) = (Some(value.to_vec()), true),
+                        _ => {}
+                    },
+                    // They need not be where the name says.
+                    _ if word.ends_with(b".lib") || word.ends_with(b".dylib") => {
+                        library = Some(word.clone());
+                    }
+                    _ if is_name_of_library_or_object(&word) => file = Some(word.clone()),
+                    _ => {}
+                },
             }
-            before = word;
+            if let Some(name) = library {
+                let is_plain = !name.starts_with(b":") && !is_part_of_c_library(&name);
+                self.libraries_of_flags.push(LibraryOfFlags {
+                    name: match takes_archives && is_plain {
+                        true => [b":lib", &name[..], b".a"].concat(),
+                        false => name,
+                    },
+                    is_whole: is_all_taken,
+                    ahead_of: None,
+                });
+            }
+            if let Some(path) = file {
+                let latest = self.libraries_of_flags.iter_mut().rev();
+                (latest.take_while(|it| it.ahead_of.is_none()))
+                    .for_each(|it| it.ahead_of = Some(path.clone()));
+                self.whole_archives
+                    .extend(is_all_taken.then(|| path.clone()));
+                files.push(path);
+            }
         }
         Ok(files)
     }
@@ -528,10 +602,7 @@ impl Options {
             [twin @ .., b'f' | b'l'] => twin,
             _ => name,
         };
-        let is_among = |names: &str| {
-            let has = |it: &[u8]| bun_highway::memmem(names.as_bytes(), &[b" ", it, b" "].concat());
-            has(name).or_else(|| has(twin)).is_some()
-        };
+        let is_among = |names| is_listed(names, name) || is_listed(names, twin);
         is_among(NOT_IN_ANY_STANDARD)
             || (self.is_c90 && is_among(SINCE_C99))
             || (!self.is_c23 && is_among(SINCE_C23))

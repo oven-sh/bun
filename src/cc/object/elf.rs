@@ -3,17 +3,20 @@ use super::*;
 const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
 const SHT_RELA: u32 = 4;
+const SHT_NOTE: u32 = 7;
 const SHT_NOBITS: u32 = 8;
 const SHT_REL: u32 = 9;
 const SHT_INIT_ARRAY: u32 = 14;
 const SHT_PREINIT_ARRAY: u32 = 16;
 const SHT_GROUP: u32 = 17;
 const SHT_SYMTAB_SHNDX: u32 = 18;
+const SHT_CREL: u32 = 0x4000_0014;
 const SHT_X86_64_UNWIND: u32 = 0x7000_0001;
 const SHF_WRITE: u64 = 1;
 const SHF_ALLOC: u64 = 2;
 const SHF_EXECINSTR: u64 = 4;
 const SHF_TLS: u64 = 0x400;
+const SHN_X86_64_LCOMMON: u16 = 0xff02;
 const SHN_ABS: u16 = 0xfff1;
 const SHN_COMMON: u16 = 0xfff2;
 const SHN_XINDEX: u16 = 0xffff;
@@ -51,9 +54,14 @@ fn kind_of(number: u32, arch: Arch) -> Result<Option<(Kind, bool)>, Unreadable> 
         (Arch::X64, 1) | (Arch::Arm64, 257) => (Address64, false),
         (Arch::X64, 2) => (Distance32, false),
         (Arch::X64, 4) => (Branch32, false),
+        (Arch::X64, 3) => (PlaceInTable32, true),
         (Arch::X64, 9 | 41..=43) | (Arch::Arm64, 315) => (Near32, true),
+        (Arch::X64, 25 | 31) => (FromTable64, false),
+        (Arch::X64, 26) => (Near32, false),
+        (Arch::X64, 27 | 30) => (PlaceInTable64, true),
+        (Arch::X64, 28) => (Distance64, true),
         (Arch::X64, 10 | 11) | (Arch::Arm64, 258) => (Address32, false),
-        (Arch::X64, 24) | (Arch::Arm64, 260) => (Distance64, false),
+        (Arch::X64, 24 | 29) | (Arch::Arm64, 260) => (Distance64, false),
         (Arch::X64, 16..=23 | 34..=36 | 44 | 45) | (Arch::Arm64, 512..=573) => {
             return unsupported_thread_local();
         }
@@ -76,7 +84,8 @@ fn contents_of(header: &Header, name: &[u8]) -> Contents {
     let has = |flag| header.flags & flag != 0;
     let is_loaded = matches!(
         header.kind,
-        SHT_PROGBITS | SHT_NOBITS | SHT_INIT_ARRAY..=SHT_PREINIT_ARRAY | SHT_X86_64_UNWIND
+        SHT_PROGBITS | SHT_NOTE | SHT_NOBITS | SHT_INIT_ARRAY
+            ..=SHT_PREINIT_ARRAY | SHT_X86_64_UNWIND
     );
     if !has(SHF_ALLOC) || !is_loaded || name == b".sframe" {
         Contents::Ignored
@@ -93,10 +102,14 @@ fn contents_of(header: &Header, name: &[u8]) -> Contents {
     }
 }
 
+pub(super) fn is_for(bytes: &[u8], arch: Arch) -> bool {
+    let machine = if arch == Arch::X64 { 62 } else { 183 };
+    bytes.starts_with(b"\x7fELF\x02\x01") && Bytes(bytes).u16(18) == Some(machine)
+}
+
 pub(super) fn read(bytes: &[u8], arch: Arch) -> Result<Object<'_>, Unreadable> {
     let file = Bytes(bytes);
-    let machine = if arch == Arch::X64 { 62 } else { 183 };
-    if !bytes.starts_with(b"\x7fELF\x02\x01") || file.u16(18) != Some(machine) {
+    if !is_for(bytes, arch) {
         return Err(Unreadable::ForAnotherPlatform);
     }
     let table = file.u64(40).sound()?;
@@ -119,6 +132,9 @@ pub(super) fn read(bytes: &[u8], arch: Arch) -> Result<Object<'_>, Unreadable> {
     for it in &headers {
         let name = names.string(it.name as u64).sound()?;
         let contents = contents_of(it, name);
+        if name == b".note.GNU-stack" && it.flags & SHF_EXECINSTR != 0 {
+            return Err(Unreadable::Unsupported("code on the stack".into()));
+        }
         let has_bytes = contents != Contents::Ignored && it.kind != SHT_NOBITS;
         object.sections.push(Section {
             name: name.to_vec(),
@@ -145,7 +161,7 @@ pub(super) fn read(bytes: &[u8], arch: Arch) -> Result<Object<'_>, Unreadable> {
             let place = match it.u16(6).sound()? {
                 0 => Place::Undefined,
                 SHN_ABS => Place::Absolute(value),
-                SHN_COMMON => Place::Common {
+                SHN_COMMON | SHN_X86_64_LCOMMON => Place::Common {
                     size: it.u64(16).sound()?,
                     align: Some(value as u32)
                         .filter(|it| it.is_power_of_two())
@@ -164,8 +180,8 @@ pub(super) fn read(bytes: &[u8], arch: Arch) -> Result<Object<'_>, Unreadable> {
             }
             let name = names.string(it.u32(0).sound()? as u64).sound()?;
             object.symbols.push(Symbol {
-                name: match (Version::of(name), place) {
-                    ((plain, Version::Default), _) | ((plain, _), Place::Undefined) => plain,
+                name: match Version::of(name) {
+                    (plain, Version::Default) => plain,
                     _ => name,
                 },
                 binding: match info >> 4 {
@@ -181,10 +197,20 @@ pub(super) fn read(bytes: &[u8], arch: Arch) -> Result<Object<'_>, Unreadable> {
         return Err(Unreadable::Unsupported("code for -flto".into()));
     }
 
+    let mut bytes_left = bytes.len() as u64;
     for it in &headers {
         if it.kind == SHT_GROUP {
             const GRP_COMDAT: u32 = 1;
-            let name = object.symbols.get(it.info as usize).sound()?.name;
+            let name = match *object.symbols.get(it.info as usize).sound()? {
+                Symbol {
+                    name: b"",
+                    place: Place::In { section, .. },
+                    ..
+                } => names
+                    .string(headers.get(section).sound()?.name as u64)
+                    .sound()?,
+                Symbol { name, .. } => name,
+            };
             let mut words = file.records(it.offset, it.size / 4, 4).sound()?;
             if words.next().and_then(|it| it.u32(0)) == Some(GRP_COMDAT) && !name.is_empty() {
                 for member in words {
@@ -192,14 +218,15 @@ pub(super) fn read(bytes: &[u8], arch: Arch) -> Result<Object<'_>, Unreadable> {
                     object.sections.get_mut(member).sound()?.group = Some(name);
                 }
             }
-        } else if it.kind == SHT_RELA || it.kind == SHT_REL {
+        } else if matches!(it.kind, SHT_RELA | SHT_REL | SHT_CREL) {
             let section = object.sections.get_mut(it.info as usize).sound()?;
             if section.contents == Contents::Ignored {
                 continue;
             }
-            if it.kind == SHT_REL {
-                return Err(Unreadable::Damaged);
+            if it.kind != SHT_RELA {
+                return Err(Unreadable::Unsupported("this kind of relocations".into()));
             }
+            bytes_left = bytes_left.checked_sub(it.size).sound()?;
             for entry in file.records(it.offset, it.size / 24, 24).sound()? {
                 let info = entry.u64(8).sound()?;
                 if let Some((kind, is_indirect)) = kind_of(info as u32, arch)? {

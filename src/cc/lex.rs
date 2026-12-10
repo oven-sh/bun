@@ -344,31 +344,33 @@ pub(crate) const COUNTER: u8 = 1;
 pub(crate) const SET: u8 = 2;
 pub(crate) const MASK_OF_TRAPS: u8 = 4;
 /// What matters in text that is skipped, and where it has the bytes that `RARE` lists.
-const WORDS: [(u8, &[u8], usize); 15] = [
+const WORDS: [(u8, &[u8], usize); 17] = [
     (COUNTER, b"__COUNTER__", 8),
     (COUNTER, b"\"pop_macro", 2),
     (COUNTER, b"(pop_macro", 2),
+    (SET, b"__start_", 5),
     (SET, b"__stop_", 4),
+    (SET, b"section$start$", 7),
     (SET, b"section$end$", 7),
-    (SET, b"\".CRT$X", 0),
-    (SET, b"\".ctors", 0),
-    (SET, b"\".dtors", 0),
-    (SET, b"\".fini_array", 0),
-    (SET, b"\".init_array", 0),
-    (SET, b"\".preinit_array", 0),
+    (SET, b".CRT$X", 0),
+    (SET, b".ctors", 0),
+    (SET, b".dtors", 0),
+    (SET, b".fini_array", 5),
+    (SET, b".init_array", 5),
+    (SET, b".preinit_array", 8),
     (SET, b",__mod_init_func", 0),
     (SET, b",__mod_term_func", 0),
     (MASK_OF_TRAPS, b"ldmxcsr", 2),
     (MASK_OF_TRAPS, b"xrstor", 0),
 ];
 static RARE: Triples = Triples::new(&[
-    [b"R", b"_", b"_"],
-    [b"o", b"p", b"_"],
-    [b"$", b"e", b"n"],
+    [b"R,", b"_", b"_"],
+    [b"or", b"pt", b"_"],
+    [b"$", b"es", b"nt"],
     [b"mMxX", b"xXrR", b"cCsS"],
     [b"\0\r", b"", b""],
-    [b"\"", b".", b"Ccdfip"],
-    [b",", b"_", b"_"],
+    [b".", b"Ccd", b"Rt"],
+    [b"_", b"a", b"r"],
     [b"\\", b" \t\r\n\x0b\x0c", b""],
 ]);
 #[derive(Copy, Clone, PartialEq)]
@@ -421,6 +423,17 @@ fn end_of_raw_string_around(text: &[u8], mut from: usize, at: usize) -> Result<u
     }
     Err(at)
 }
+fn meaning_of_word_around(text: &[u8], at: usize) -> u8 {
+    let is_here = |&&(_, word, ahead): &&(u8, &[u8], usize)| {
+        let (before, rest) = text.split_at(at.saturating_sub(ahead));
+        let ends_another = || matches!(*before, [.., a, b] if is_id(b) && a != b'\\');
+        rest[0].eq_ignore_ascii_case(&word[0])
+            && (rest.get(..word.len())).is_some_and(|it| it.eq_ignore_ascii_case(word))
+            && !(matches!(word[0], b'_' | b'.') && ends_another())
+            && !rest.starts_with(b"__start_routine") // a parameter in <pthread.h>
+    };
+    (WORDS.iter().filter(is_here)).fold(0, |all, it| all | it.0)
+}
 fn join_lines(text: &mut Vec<u8>, start: usize, kind: KindOfText) -> u8 {
     let has_mark = text[start..].starts_with(b"\xef\xbb\xbf");
     let (mut from, mut to) = (start + 3 * has_mark as usize, start);
@@ -439,10 +452,7 @@ fn join_lines(text: &mut Vec<u8>, start: usize, kind: KindOfText) -> u8 {
             _ => {}
         }
         let Some(end) = end_of_splice(text, at).filter(|_| kind != KindOfText::Assembly) else {
-            for (meaning, word, ahead) in WORDS {
-                let here = text[at.saturating_sub(ahead)..].get(..word.len());
-                mentioned |= meaning * here.is_some_and(|it| it.eq_ignore_ascii_case(word)) as u8;
-            }
+            mentioned |= meaning_of_word_around(text, at);
             continue;
         };
         if at != from && end < text.len() && belongs_to(&text[from..at], text[end]) {

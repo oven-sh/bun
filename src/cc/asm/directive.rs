@@ -2,6 +2,7 @@ use super::expr::{Operator, Part, Value, parse_number};
 use super::macros::Block;
 use super::text::{Lower, Text};
 use super::*;
+use crate::decl::usual_name_on_macos;
 use crate::object::Version;
 
 fn has(flags: &[u8], flag: u8) -> bool {
@@ -167,6 +168,9 @@ impl Assembler {
                 usual.0 = Contents::Code;
             }
             usual.1 |= kind == b"zerofill";
+            if let Some(usual) = usual_name_on_macos(kind) {
+                name = usual.to_vec();
+            }
             t.take(usize::MAX);
             self.switch_to(&name, b"", 0, usual);
             return Ok(());
@@ -182,7 +186,7 @@ impl Assembler {
             let on_windows = self.target.system == System::Windows;
             let is_loaded = match on_windows {
                 true => !has(flags, b'n') && !has(flags, b'D') && !has(flags, b'i'),
-                false => has(flags, b'a') && !name.starts_with(b".note"),
+                false => has(flags, b'a'),
             };
             let of_contents = t.item();
             let contents = match kind.0 {
@@ -226,16 +230,17 @@ impl Assembler {
     fn name_version(&mut self, t: &mut Text<'_>) -> Res {
         let name = t.name()?;
         t.expect(b',')?;
-        let (plain, version) = Version::of(t.item());
+        let whole = t.item();
+        let (plain, version) = Version::of(whole);
         t.0 = &[];
         match version {
-            _ if plain == name => {}
+            Version::Default if plain == name => {}
             Version::Default => {
                 let (alias, value) = (self.symbol(plain), Value::of_symbol(self.symbol(name)));
                 let it = &mut self.symbols[alias as usize];
                 (it.binding, it.meaning) = (Binding::Global, Meaning::Equal(value));
             }
-            Version::Other => self.alternates.push([name, plain].map(<[u8]>::to_vec)),
+            Version::Other => self.versions.push([name, whole].map(<[u8]>::to_vec)),
         }
         Ok(())
     }

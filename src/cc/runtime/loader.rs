@@ -77,6 +77,37 @@ fn of_system(name: &CStr) -> *const c_void {
     unsafe { libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr()) }
 }
 
+/// Unless something has taken the place of all of them.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) fn with_version(latest: u64, name: &[u8], version: &[u8]) -> u64 {
+    let [name, version] = [name, version].map(|it| [it, b"\0"].concat());
+    let library_at = |address: u64| {
+        let mut info = core::mem::MaybeUninit::<libc::Dl_info>::zeroed();
+        // SAFETY: it is writable, and pointers may be null.
+        unsafe {
+            libc::dladdr(address as *const c_void, info.as_mut_ptr());
+            info.assume_init().dli_fbase
+        }
+    };
+    // SAFETY: both are terminated.
+    let found = unsafe {
+        libc::dlvsym(
+            libc::RTLD_DEFAULT,
+            name.as_ptr().cast(),
+            version.as_ptr().cast(),
+        )
+    } as u64;
+    match found != 0 && (latest == 0 || library_at(found) == library_at(latest)) {
+        true => found,
+        false => latest,
+    }
+}
+
+#[cfg(all(target_os = "linux", not(target_env = "gnu")))]
+pub(crate) fn with_version(latest: u64, _: &[u8], _: &[u8]) -> u64 {
+    latest
+}
+
 /// The loader knows neither the program nor its symbols, so that all others come next.
 unsafe extern "C" fn dlsym(library: *mut c_void, name: *const c_char) -> *const c_void {
     if ![libc::RTLD_DEFAULT, libc::RTLD_NEXT].contains(&library) {

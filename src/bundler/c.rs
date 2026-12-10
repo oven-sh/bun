@@ -219,7 +219,7 @@ pub mod compiler {
             let directories: Vec<&[u8]> = directories.iter().map(|it| it.as_bytes()).collect();
             let found = open_library(library, &directories, |path| {
                 // SAFETY: none to give. The program that asks for it is about to run anyway.
-                unsafe { DynLib::open(path) }.ok()
+                unsafe { DynLib::open_global(path) }.ok()
             });
             let is_found = found.is_some();
             self.libraries.lock().extend(found.map(DynLib::leak));
@@ -544,6 +544,7 @@ pub mod compiler {
         tell_crash_handler();
         let (contents, mut for_c) = (Some(contents), Options::new(target));
         for_c.leaves_out_names = options.minify_identifiers;
+        for_c.is_program = role != Role::Library;
         if role == Role::Library && callers == Callers::AreCompiledAhead {
             for_c.entries_for = Some(__bun_runtime_engine_for_c());
         }

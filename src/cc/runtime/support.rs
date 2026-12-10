@@ -187,6 +187,17 @@ pub(crate) type Lookup<'a> = &'a dyn Fn(&CStr) -> *const c_void;
 pub(crate) fn resolve(symbol: Lookup<'_>, name: &[u8]) -> u64 {
     #[cfg(unix)]
     let _kept = crate::loader::ErrorKept::begin();
+    #[cfg(target_os = "linux")]
+    if let Some([name, version]) = bun_cc::name_and_version(name) {
+        return crate::loader::with_version(resolve(symbol, name), name, version);
+    }
+    #[cfg(windows)]
+    if let Some((name, number, library)) = bun_cc::name_and_number_and_library(name) {
+        return match crate::c_library::symbol_with_number(library, number) as u64 {
+            0 => resolve(symbol, name),
+            address => address,
+        };
+    }
     let own = match name {
         b"__bun_cc_thread_local" => thread_local as *const (),
         b"__bun_cc_setjmp" => cpu::builtin_setjmp as *const (),

@@ -173,7 +173,7 @@ fn read_forms(name: &[u8], into: &mut Vec<Form>) {
     if into.len() != first {
         return;
     }
-    let branches: [[&[u8]; 2]; 3] = [[b"b.", b"b.cc"], [b"bc.", b"bc.cc"], [b"b", b"b.cc"]];
+    let branches: [[&[u8]; 2]; 3] = [[b"b.", b"b.*"], [b"bc.", b"bc.*"], [b"b", b"b.*"]];
     let branch = branches
         .into_iter()
         .find_map(|[start, entry]| Some((entry, condition(name.strip_prefix(start)?)?)));
@@ -1282,7 +1282,7 @@ impl Assembler {
                     ..
                 } = operand
                 {
-                    *value = self.resolve(*value);
+                    *value = self.resolve_use(*value);
                 }
             }
             let bits = self

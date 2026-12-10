@@ -674,6 +674,9 @@ impl Tu {
                 {
                     meant = l.aliased(meant);
                 }
+                if meant != g {
+                    l.want(meant);
+                }
                 if l.syms[g].body == 0 || l.syms[g].fl & G_DEFINED != 0 {
                     continue;
                 }

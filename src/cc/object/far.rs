@@ -98,6 +98,7 @@ fn decode(code: &[u8; 2 * LONGEST]) -> Option<Instruction> {
         (0, 0xb8..=0xbf) if is_wide => 8,
         (0, 0xb8..=0xbf) => word,
         (0, 0xc2 | 0xca) => 2,
+        (1, 0x78) if skipped == 1 && matches!(code[0], 0x66 | 0xf2) => 2,
         (0, 0xc8) => 3,
         (0, 0xe8 | 0xe9) | (1, 0x80..=0x8f) | (10, _) => 4,
         (0, 0xf6) => tests as usize,
@@ -118,10 +119,12 @@ fn decode(code: &[u8; 2 * LONGEST]) -> Option<Instruction> {
 impl Link {
     fn instruction_around(&mut self, at: u32) -> Option<(u32, [u8; 2 * LONGEST], Instruction)> {
         let starts = &self.objects.starts_of_code;
-        let mut start = *starts[..starts.partition_point(|&it| it <= at)].last()?;
+        let known = starts[..starts.partition_point(|&it| it <= at)].last();
+        let mut start = *known.max(self.objects.decoded.range(..=at).next_back())?;
         loop {
             let code = self.read_array(start);
             let it = decode(&code)?;
+            self.objects.decoded.insert(start);
             if start + it.len as u32 > at {
                 let is_displacement = start + it.operands_at as u32 + 1 == at
                     && it.operands_at + 5 <= it.len
@@ -129,6 +132,12 @@ impl Link {
                 return is_displacement.then_some((start, code, it));
             }
             start += it.len as u32;
+            // What it jumps over may be data.
+            if let [0x70..=0x7f | 0xeb, distance @ ..0x80, ..] = code
+                && start + distance as u32 <= at
+            {
+                start += distance as u32;
+            }
         }
     }
 

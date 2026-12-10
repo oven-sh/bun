@@ -1956,22 +1956,21 @@ impl Tu {
             self.g.bodies[b].head = self.keep_head();
             self.syms[sym].body = b;
             self.g.bodies[b].is_only_for_calls = is_only_for_calls;
-            if !is_only_for_calls && (s.v != 0 || self.syms[sym].fl & SF_STATIC == 0) {
+            let is_inline_only = self.syms[sym].fl & SF_INLINE_ONLY != 0;
+            let is_external =
+                !is_inline_only || (!gnu && self.g.options.target.follows_microsoft());
+            if is_external && (s.v != 0 || self.syms[sym].fl & SF_STATIC == 0) {
                 let g = self.gsym_of(sym);
-                self.g
-                    .link
-                    .set_body(g, b, self.syms[sym].fl & SF_INLINE_ONLY != 0);
+                self.g.link.set_body(g, b, is_inline_only);
             }
             self.look_for_asm(b, inline);
-            if self.syms[sym].fl & SF_INLINE_ONLY != 0
-                && (gnu || !self.g.options.target.follows_microsoft())
-            {
+            if !is_external {
                 let copy = self.g.bodies.add(self.g.bodies[b]);
                 self.g.bodies[copy].original = b;
                 let g = (self.g.link).local(self.idents[s.ident].name(&self.long_names), true);
                 self.g.link.set_body(g, copy, false);
                 self.g.bodies[b].for_calls = g;
-                if is_only_for_calls && s.v != 0 {
+                if s.v != 0 {
                     self.keep_inline_definition_in_reserve(sym);
                 } else if is_only_for_calls && self.syms[s.prev].kind == SY_GLOBAL {
                     self.gsym_of(sym);
@@ -2034,9 +2033,14 @@ impl Tu {
     }
     /// For where nothing else defines the name.
     pub(crate) fn keep_inline_definition_in_reserve(&mut self, sym: u32) {
-        let (Sym { v, body, fl, .. }, l) = (self.syms[sym], &mut self.g.link);
-        if fl & SF_ALWAYS_INLINE != 0 {
-            (l.inline_definitions).push([v, self.g.bodies[body].for_calls]);
+        let Sym { v, body, fl, .. } = self.syms[sym];
+        let (b, l) = (&self.g.bodies[body], &mut self.g.link);
+        if !b.is_only_for_calls || fl & SF_ALWAYS_INLINE != 0 {
+            l.inline_definitions.push(InlineDefinition {
+                of: v,
+                copy: b.for_calls,
+                may_be_external: !b.is_only_for_calls,
+            });
         }
     }
     /// Another definition takes its place, for the calls ahead of it too.
@@ -2056,8 +2060,9 @@ impl Tu {
     }
     /// By a declaration behind it.
     pub(crate) fn make_inline_definition_external(&mut self, sym: u32) {
-        let Sym { v, body, ty, .. } = self.syms[sym];
+        let Sym { body, ty, .. } = self.syms[sym];
         if self.g.bodies[body].for_calls != 0 && !self.g.bodies[body].is_only_for_calls {
+            let v = self.gsym_of(sym);
             self.syms[sym].fl &= !SF_INLINE_ONLY;
             self.g.link.set_body(v, body, false);
             self.g.link.syms[v].fl |= G_INIT;
@@ -2142,7 +2147,12 @@ impl Tu {
     /// In code that may turn out to be dead.
     pub(crate) fn has_address_of_what_is_missing(&mut self) -> bool {
         let (l, mut nodes) = (&mut self.g.link, self.ir.nodes.all().iter());
-        nodes.any(|d| d.op == GADDR && d.a != 0 && l.is_missing(d.a) && !l.may_be_null(d.a))
+        let looks_it_up = l.objects.has_members_to_take();
+        let mut is_missing = |g| g != 0 && l.is_missing(g) && !l.may_be_null(g);
+        match looks_it_up {
+            true => self.ir.symbols_used().into_iter().any(is_missing),
+            false => nodes.any(|d| d.op == GADDR && is_missing(d.a)),
+        }
     }
     /// Remembers where a body starts and moves on to its `}`.
     fn skip_body(&mut self, sym: u32, ty: Ty) -> Res<u32> {
@@ -2333,16 +2343,14 @@ impl Tu {
     }
     /// Errors count even where nothing calls the function.
     pub(crate) fn check_what_is_unused(&mut self) -> Res {
-        let l = &self.g.link;
-        let before = [&l.ctors, &l.dtors, &l.callbacks_for_threads].map(Vec::len);
+        let before = self.g.link.calls.each_ref().map(Vec::len);
         for body in core::mem::take(&mut self.g.to_check) {
             if self.g.bodies[body].state & crate::inline::B_READ == 0 {
                 self.check_body(body)?;
             }
         }
-        let l = &mut self.g.link;
-        let lists = [&mut l.ctors, &mut l.dtors, &mut l.callbacks_for_threads];
-        (lists.into_iter().zip(before)).for_each(|(it, length)| it.truncate(length));
+        let lists = self.g.link.calls.iter_mut();
+        lists.zip(before).for_each(|(it, len)| it.truncate(len));
         Ok(())
     }
     /// The labels that it defines may be what is missing.
@@ -2368,6 +2376,29 @@ impl Tu {
         }
         self.end_late(outer);
         Ok(is_found)
+    }
+    /// Of a function that only makes sense within another one.
+    pub(crate) fn symbols_mentioned_in(&mut self, b: &Body) -> Res<Vec<u32>> {
+        self.turn_into(b.tu);
+        let (outer, mut depth, mut all) = (self.begin_late(b)?, 1, Vec::new());
+        while depth != 0 {
+            let before = self.tok;
+            self.next()?;
+            depth += (self.tok.k() == LC) as i32 - (self.tok.k() == RC) as i32;
+            if self.tok.k() == IDENT && !matches!(before.k(), DOT | ARROW) {
+                let s = self.idents[self.tok.v()].sym;
+                all.extend((self.syms[s].kind == SY_GLOBAL).then(|| self.gsym_of(s)));
+            } else if (before.k(), self.tok.k()) == (IDENT, LP) && self.idents[before.v()].sym == 0
+            {
+                let (name, l) = (
+                    self.idents[before.v()].name(&self.long_names),
+                    &mut self.g.link,
+                );
+                all.extend(l.objects.offer(name).then(|| l.global(name, true)));
+            }
+        }
+        self.end_late(outer);
+        Ok(all)
     }
     /// So that all objects are there.
     pub(crate) fn check_what_has_been_named(&mut self) -> Res {
@@ -2400,6 +2431,7 @@ impl Tu {
         Ok(f.flags)
     }
     pub(crate) fn translation_unit(&mut self) -> Res {
+        self.weaken_ahead();
         self.next()?;
         let mark = self.intern_str(b"__bun_cc_macros_only");
         let is_at_mark = |it: &Tu| it.tok.k() == IDENT && it.tok.v() == mark;
@@ -2415,7 +2447,7 @@ impl Tu {
             self.external_declaration()?;
         }
         self.finish_tentative()?;
-        self.define_weak_aliases();
+        self.define_aliases();
         self.finish_asm_at_file_scope()
     }
 }

@@ -7,6 +7,7 @@ use core::sync::atomic::{AtomicPtr, Ordering::Relaxed};
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetModuleHandleA(name: *const c_char) -> *mut c_void;
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     fn LoadLibraryExA(name: *const c_char, reserved: usize, flags: u32) -> *mut c_void;
     fn GetProcAddress(library: *mut c_void, name: *const c_char) -> *const c_void;
@@ -80,6 +81,18 @@ pub fn extent_of_executable() -> core::ops::Range<usize> {
 pub fn symbol_of_c_library(name: &CStr) -> *const c_void {
     // SAFETY: a library that stays, and a terminated name.
     unsafe { GetProcAddress(library(0), name.as_ptr()) }
+}
+
+/// Of a library that has been loaded.
+pub(crate) fn symbol_with_number(library: &[u8], number: u16) -> *const c_void {
+    let library = [library, b"\0"].concat();
+    // SAFETY: a terminated name, and a number that is too low to be taken for the address of one.
+    unsafe {
+        match GetModuleHandleA(library.as_ptr().cast()) {
+            missing if missing.is_null() => null(),
+            library => GetProcAddress(library, core::ptr::without_provenance(number as usize)),
+        }
+    }
 }
 
 /// What the executable exports, and the libraries that programs are linked with as a rule.

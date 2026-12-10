@@ -142,11 +142,15 @@ pub(crate) fn write_jump_through(l: &mut Link, area: usize, slot: u32) -> u32 {
     l.note_distance(at, Depends::Page21, slot);
     at
 }
+/// Unless the slot holds zero.
 pub(crate) fn write_jump_with_argument(l: &mut Link, argument: u32, slot: u32) -> u32 {
-    let at = l.bump(CODE, 8, 4);
+    let at = l.bump(CODE, 28, 4);
     write_code(l, at, &address_in(0, at, argument));
     l.note_distance(at, Depends::Page21, argument);
-    write_jump_through(l, CODE, slot);
+    write_code(l, at + 8, &word_in(X16, at + 8, slot));
+    l.note_distance(at + 8, Depends::Page21, slot);
+    // cbz x16, end; br x16; end: ret
+    write_code(l, at + 16, &[0xb400_0050, 0xd61f_0200, 0xd65f_03c0]);
     at
 }
 /// `ldr x16, context; stp x16, x17, [sp, #-16]!; ldr x16, to; br x16`
@@ -2030,7 +2034,7 @@ impl<'a> Gen<'a> {
         if x.op == LADDR && self.var(x.a).fl & V_SAME != 0 {
             return;
         }
-        if d.c > 64 {
+        if d.c > MOST_COPIED_IN_PLACE {
             self.pass_pair(d.a, d.b, X0);
             self.mov_imm(I32, X0 + 2, d.c as i64);
             return self.call_helper("memcpy");
@@ -2053,7 +2057,7 @@ impl<'a> Gen<'a> {
         self.release(from.base);
     }
     fn zero(&mut self, d: &Node) {
-        if d.c > 128 {
+        if d.c > MOST_FILLED_IN_PLACE {
             self.into(d.a, X0);
             self.mov_imm(I32, X0 + 1, 0);
             self.mov_imm(I32, X0 + 2, d.c as i64);

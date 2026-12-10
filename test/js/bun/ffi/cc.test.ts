@@ -1314,6 +1314,51 @@ describe("several files", () => {
     expect(call(files, () => ({}))).toBe(2);
   });
 
+  it.skipIf(!isLinux).each([
+    [
+      "the labels of their assembly",
+      'asm(".data\\ng: .long 1\\n.text"); extern int g; int h(void); int f(void) { return g * 10 + h(); }',
+      "int g = 2; int h(void) { return g; }",
+      12,
+    ],
+    [
+      "what a declaration takes for a constructor",
+      "int n; __attribute__((constructor)) void g(void); int f(void) { return n; }",
+      "extern int n; void g(void) { n++; }",
+      0,
+    ],
+    [
+      "the call of a weak constructor",
+      `int n; ${weak} __attribute__((constructor)) void g(void) { n++; } int f(void) { return n; }`,
+      `extern int n; ${weak} __attribute__((constructor)) void g(void) { n++; }`,
+      2,
+    ],
+  ])("keep to themselves %s", (_, a, b, expected) => {
+    expect(call({ "a.c": a, "b.c": b }, () => ({}))).toBe(expected);
+    expect(call({ "a.c": b, "b.c": a }, () => ({}))).toBe(expected);
+  });
+
+  it.each([
+    [
+      "--allow-multiple-definition",
+      "int g(void) { return 1; } int f(void) { return g(); }",
+      "int g(void) { return 2; }",
+    ],
+    ["--unresolved-symbols=ignore-all", "int g(void), no; int f(void) { return no ? g() : 1; }", ""],
+    ["--gc-sections", "int f(void) { return 1; }", "int g(void); int unused(void) { return g(); }"],
+  ])("follow %s", (flag, a, b) => {
+    expect(() => call({ "a.c": a, "b.c": b }, () => ({}))).toThrow();
+    expect(call({ "a.c": a, "b.c": b }, () => ({ flags: "-Wl," + flag }))).toBe(1);
+  });
+
+  it("report an error behind a late #pragma weak", () => {
+    const files = {
+      "a.c": "int g(void) { return 0; }",
+      "b.c": "int f(void) { g();\n#pragma weak g\nreturn missing; }",
+    };
+    expect(() => call(files, () => ({}))).toThrow("missing is not declared");
+  });
+
   it("are compiled at once, however large", () => {
     const files = { "a.c": "int f(void) { return missing; }", "b.c": Buffer.alloc(1 << 20, "\n").toString() };
     expect(() => call(files, () => ({}))).toThrow("missing is not declared");
@@ -1581,6 +1626,7 @@ describe.skipIf(!compiler || !archiver)("what another compiler has made", () => 
     ]);
     await run(archiver!, "rcs", "libsome.a", "a.o", "b.o", "unused.o", "names.o");
     if (!isLinux) return;
+    if (!isArm64) await run(compiler!, "-O1", "-w", "-fPIC", "-mcmodel=large", "-c", "a.c", "-o", "large.o");
     const ofSet = ["walks", "member", "versioned", "unwanted"];
     await Promise.all(ofSet.map(name => run(compiler!, "-O1", "-fPIC", "-c", name + ".c", "-o", name + ".o")));
     await run(archiver!, "rcs", "libset.a", ...ofSet.map(name => name + ".o"));
@@ -1603,6 +1649,7 @@ describe.skipIf(!compiler || !archiver)("what another compiler has made", () => 
     [["source.c"], () => ({ flags: ["-L", dir, "-lsome", "-static"] })],
     [["source.c"], () => ({ flags: `-Wl,-L,${dir},-lsome` })],
     [["pragma.c"], () => ({})],
+    ...(isLinux && !isArm64 ? [[["source.c", "large.o", "b.o"], () => ({})] as [string[], () => {}]] : []),
     ...(isLinux ? ["libthin.a", "libouter.a"] : []).map(it => [["source.c", it], () => ({})] as [string[], () => {}]),
   ])("is linked with %j", (files, options) => {
     const { symbols, close } = link(files, options());
@@ -1719,6 +1766,192 @@ describe.skipIf(!compiler || !archiver)("what another compiler has made", () => 
         link(["changed.o"], {}, "from_b").close();
       } catch {}
     }
+  });
+});
+
+describe.skipIf(!isLinux || !compiler || !archiver)("the rules of a linker", () => {
+  const start = "__attribute__((constructor)) static void start(void)";
+  const sum = `extern int __start_set[], __stop_set[];
+    static int sum(void) { int all = 0; for (int *it = __start_set; it < __stop_set; it++) all += *it; return all; }`;
+  const adds = (n: number) => `static int own __attribute__((used, section("set"))) = ${n};`;
+  // What another compiler makes into NAME.o, libNAME.a and libNAME.so, what is left as NAME.c, and by flags the result.
+  const cases: Record<string, [string, string, Record<string, number>]> = {
+    replaces: [
+      "int optional(void) { return 5; } int hook(void) { return 2; } int x = 3; int g(void) { return hook() * 10 + x; }",
+      `int optional(void) __attribute__((weak)), x, g(void); __attribute__((weak)) int hook(void) { return 1; }
+       int f(void) { return (optional ? optional() : 9) * 10000 + hook() * 1000 + x * 100 + g(); }`,
+      { "-fcommon c a": 52323 },
+    ],
+    enlarges: [
+      "int x[100]; void g(void) { for (int i = 0; i < 100; i++) x[i] = 1; }",
+      "int x[1], behind[8]; void g(void); int f(void) { g(); return x[0] + behind[0] + behind[7]; }",
+      { "-fcommon c a": 1, "-fcommon c o": 1 },
+    ],
+    common: [
+      "int x = 5; int g(void) { return x; }",
+      "int x __attribute__((common)), g(void); int f(void) { return x * 10 + g(); }",
+      { "c o": 55, "o c": 55 },
+    ],
+    weakref: [
+      "int g(void) { return 22; }",
+      'int g(void); static int h(void) __attribute__((weakref("g"))); int f(void) { return (h != 0) * 100 + g(); }',
+      { "c a": 122 },
+    ],
+    declares: [
+      "static int n; __attribute__((constructor)) void g(void) { n++; } int h(void) { return n; }",
+      "__attribute__((constructor)) void g(void); int h(void); int f(void) { return h(); }",
+      { "c o": 1, "c a": 1 },
+    ],
+    inlines: [
+      "int g(void) { return 2; } int h(void) { return g(); }",
+      "int h(void); inline int g(void) { return 1; } int (*volatile p)(void) = g; int f(void) { return p() * 10 + h(); }",
+      { "c o": 22, "c a": 22 },
+    ],
+    order: [
+      `extern int order; ${start} { order = order * 10 + 1; }`,
+      `int order; ${start} { order = order * 10 + 2; } int f(void) { return order; }`,
+      { "o c": 12, "c o": 21, "c a": 2, "c -Wl,--whole-archive a -Wl,--no-whole-archive": 21 },
+    ],
+    named: [
+      `extern int n; int wanted; ${start} { n = 1; }`,
+      "int n; int f(void) { return n; }",
+      { "c a": 0, "-u wanted c a": 1, "c a -Wl,--undefined=wanted": 1 },
+    ],
+    code: [
+      `extern char __start_code[], __stop_code[];
+       __attribute__((section("code"), noinline)) int g(void) { return 1; }
+       int has(void *it) { return (char *)it >= __start_code && (char *)it < __stop_code; }`,
+      "int g(void), has(void *); int f(void) { return has(g) * 10 + has(f); }",
+      { "c o": 10 },
+    ],
+    hidden: [
+      `${adds(10)} void *memcpy(void *to, const void *from, __SIZE_TYPE__ n) {
+         for (char *volatile it = to; n--; it++) *it = ((char *)from)[it - (char *)to];
+         return to; }`,
+      `${sum} ${adds(1)} struct { char it[10000]; } x, y; int f(void) { x = y; return sum(); }`,
+      {},
+    ],
+    unused: [
+      `${adds(10)} int g(void) { return 0; }`,
+      `${sum} ${adds(1)} int g(void); static inline int h(void) { return g(); } int f(void) { return sum() + sizeof g(); }`,
+      { "c a": 5 },
+    ],
+    unwinds: [
+      `#include <unwind.h>
+       void __register_frame(void *); void add(void *it) { __register_frame(it); }
+       static _Unwind_Reason_Code step(struct _Unwind_Context *context, void *n) { ++*(int *)n; return _URC_NO_REASON; }
+       int depth(void) { int n = 0; _Unwind_Backtrace(step, &n); return n; }`,
+      "int depth(void); int f(void) { return depth() > 0; }",
+      { "c o -l:libgcc_s.so.1": 1 },
+    ],
+    both: [
+      "#ifdef SHARED\nint of_both(void) { return 1; }\n#else\nint of_both(void) { return 2; }\n#endif",
+      "int of_both(void); int f(void) { return of_both(); }",
+      {
+        "c so a": 1,
+        "c a so": 2,
+        "c -Wl,--push-state,-Bstatic -lboth -Wl,--pop-state": 2,
+        "c -l:libboth.a": 2,
+        "c -Wl,--library=:libboth.a": 2,
+        "c -linput": 2,
+        "c -lgroup": 2,
+        "c -ltext": 2,
+        "c -l:made/../libboth.so": 1,
+        "c -Wl,-Map,a.so.map,--version-script,b.so,/implib:c.lib a": 2,
+      },
+    ],
+    needless: [
+      "void absent(void); void *memset(void *to) { absent(); return to; } int main(void) { absent(); }",
+      "int f(void) { return 1; }",
+      { "c a": 1 },
+    ],
+    former: [
+      `#ifdef SHARED
+       int older(void) { return 1; } asm(".symver older, versioned_once@V1");
+       #else
+       int versioned_once(void) { return 2; }
+       #endif`,
+      "int versioned_once(void); int f(void) { return versioned_once(); }",
+      isMusl ? {} : { "c so a": 2 },
+    ],
+    global: [
+      "int of_global;",
+      `void *dlsym(void *, const char *); extern int of_global; int f(void) { return dlsym(0, "of_global") == &of_global; }`,
+      { "c so": 1 },
+    ],
+    versions: [
+      `int newer(void) { return 2; } asm(".symver newer, versioned@@V2");
+       int older(void) { return 1; } asm(".symver older, versioned@V1");`,
+      `int versioned(void), old(void); asm(".symver old, versioned@V1"); int f(void) { return versioned() * 10 + old(); }`,
+      isMusl ? {} : { "c so": 21 },
+    ],
+  };
+  let files: ReturnType<typeof tempDir>, dir: string;
+  const run = async (...cmd: string[]) => {
+    await using proc = Bun.spawn({ cmd, cwd: dir, env: bunEnv, stdio: ["ignore", "inherit", "inherit"] });
+    expect(await proc.exited).toBe(0);
+  };
+  beforeAll(async () => {
+    const names = Object.keys(cases);
+    const large = Buffer.alloc(1 << 20, "\n");
+    files = tempDir("bun-ffi-cc-linker", {
+      ...Object.fromEntries(names.map(name => [name + ".c", cases[name][1]])),
+      ...Object.fromEntries(names.map(name => [`made/${name}.c`, cases[name][0]])),
+      "libinput.so": "/* GNU ld script */\nINPUT(-l:libboth.a)\n",
+      "libgroup.a": "OUTPUT_FORMAT(elf64-little)\nGROUP ( both.o AS_NEEDED ( libnamed.a ) )\n",
+      "empty.c": "",
+      "versions.map": "V1 { global: versioned*; }; V2 { global: versioned; local: *; } V1;",
+      "made/ends.c": `int puts(const char *); __attribute__((destructor)) static void end(void) { puts("end"); } int g;`,
+      "made/main.c": "int g(void); int main(void) { return g(); }",
+      "ends.c": `#pragma comment(lib, "ends")\nextern int g; int main(void) { return g; }${large}`,
+      "large.c": `#pragma comment(lib, "hidden")\n#include "hidden.c"\nint main(void) { return f(); }${large}`,
+      "inlined.c": `#pragma comment(lib, "declares")
+        int h(void); static inline __attribute__((always_inline)) int wraps(void) { return h(); }
+        int main(void) { return wraps(); }${large}`,
+      "library.c": `#pragma comment(lib, "needless")\nint f(void) { return 1; }`,
+      "imports.js": `import { f } from "./library.c"; process.exitCode = f();`,
+      "main.c": `#pragma comment(lib, "main")\nint g(void) { return 7; }`,
+    });
+    dir = String(files);
+    const all = [...names, "ends", "main"];
+    const shared = (name: string, ...more: string[]) =>
+      run(compiler!, "-DSHARED", "-fPIC", "-shared", `made/${name}.c`, "-o", `lib${name}.so`, ...more);
+    await Promise.all([
+      run(compiler!, "-O1", "-w", "-fPIC", "-fcommon", "-fno-builtin", "-c", ...all.map(name => `made/${name}.c`)),
+      shared("both"),
+      shared("global"),
+      ...["versions", "former"].map(name => shared(name, "-Wl,--version-script=versions.map")),
+    ]);
+    await Promise.all(all.map(name => run(archiver!, "rcs", `lib${name}.a`, name + ".o")));
+    await run(archiver!, "rcs", "libtext.a", "versions.map", "both.o");
+  });
+  afterAll(() => files[Symbol.dispose]());
+
+  it.each(Object.entries(cases).flatMap(([name, it]) => Object.entries(it[2]).map(each => [name, ...each] as const)))(
+    "%s: %s",
+    (name, words, expected) => {
+      const made = { c: name + ".c", o: name + ".o", a: `lib${name}.a`, so: `lib${name}.so` };
+      const flags = words.split(" ").map(it => (it in made ? path.join(dir, made[it]) : it));
+      const { symbols, close } = cc({
+        source: path.join(dir, "empty.c"),
+        flags: ["-L" + dir, ...flags],
+        symbols: { f: { returns: "int" } },
+      });
+      expect(symbols.f()).toBe(expected);
+      close();
+    },
+  );
+
+  it.concurrent.each([
+    ["ends.c", "end\n", 0],
+    ["main.c", "", 7],
+    ["large.c", "", 11],
+    ["inlined.c", "", 1],
+    ["imports.js", "", 1],
+  ])("hold for the program %s", async (name, stdout, exitCode) => {
+    await using proc = Bun.spawn({ cmd: [bunExe(), name], cwd: dir, env: bunEnv, stderr: "inherit" });
+    expect(await proc.stdout.text()).toBe(stdout);
+    expect(await proc.exited).toBe(exitCode);
   });
 });
 

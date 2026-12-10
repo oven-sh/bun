@@ -20,7 +20,7 @@ text ── lex.rs, pp.rs ── decl.rs, stmt.rs, expr.rs, init.rs ── IR of
 - **One pass, no syntax tree.** The parser checks types and writes the IR (`ir.rs`): a list of statements, whose expressions are trees, and variables that know their scope and how often they are used. The IR of a function is dropped once its code is written.
 - **The baseline** (`x64.rs`, `arm64.rs`) selects instructions over the trees. `frame.rs` gives the most used variables registers, scope by scope.
 - **The platform is a value** (`target.rs`), so code can be built for any of them. `abi.rs` has the calling conventions: the IR names the register or the place on the stack of each argument, and the code generators follow it. The headers of the C library have to be installed, see `Target::directories_of_headers`, or be named in `C_INCLUDE_PATH`.
-- **No object files.** `link.rs` places code and data where they run, in one reservation, so that everything is within reach of a 32-bit displacement. What the program does not define comes from the `Host`, or from what other compilers have made: `object/` reads ELF, Mach-O, COFF and archives, and `library.rs` finds them.
+- **No object files.** `link.rs` places code and data where they run, in one reservation, so that everything is within reach of a 32-bit displacement. What the program does not define comes from the `Host`, or from what other compilers have made: `object/` reads ELF, Mach-O, COFF and archives, and `library.rs` finds them. Which members of an archive are taken has to be known ahead of all else, so a program that is linked with one is read as far as it is reached.
 - **Sections only count where something is looked for in them**: the lists of constructors, and sets that have names for their bounds, like `__start_x` (`object/sets.rs`). The optimizer reaches the members of a set through a pointer about which it knows nothing. Functions in a set are left to the baseline.
 - **The assembler** (`asm/`) reads the language of GNU `as`: `asm` in C, `.s` and `.S`. `x64.txt` and `arm64.txt` list the instructions. What it makes is linked like an object file. `statement.rs` chooses the registers of the operands while the function is parsed, and ties variables to them in a scope of their own. For the optimizing code generator, `late.rs` leaves the choice to it.
 - **Patterns** (`asm/pattern.rs`) are lines of assembly with holes for the operands. The node `INSN` names one, and either code generator has it assembled once it knows the registers. That is all they know about vectors (`vector/`), numbers of 16 bits (`half.rs`) and intrinsics.
@@ -89,11 +89,12 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - `_Complex __int128`, `__builtin_apply`, `restrict` as a part of types, and `preserve_most` and its like for functions that other compilers' code calls.
 - More than 718 MB of variables that are zero at first.
 - `-mstackrealign` and `-fstack-clash-protection`, which are ignored. `-ffast-math` does nothing but define its macros.
-- In a file that is compiled function by function: `__COUNTER__` that is made with `##`.
+- In a file that is compiled function by function: `__COUNTER__` that is made with `##`, and constructors that only the body of a function declares, or whose section has a name that a macro makes.
 - FreeBSD and Android.
 - More than one file and flags (`flags.rs`) but for `cc()`.
 - In assembly: SVE and SME, `__asm { }`, addresses in 32 bits, and `.cfi_*`, which is ignored.
 - In object files and assembly: thread-local variables, indirect functions, and exceptions on macOS.
+- Of a linker: scripts but for lists of files, `--wrap`, `-rpath`, code on the stack, thread-local variables of shared libraries, and sets with code of both the program and object files.
 - In the optimizer: `restrict`, unrolling of loops with many turns, and `asm` that jumps to labels, aligns, or names a symbol in its text.
 - Rounding modes and exceptions for what the processor cannot compute, like `_Float128`.
 - Debug information, and unwind information but on Windows.

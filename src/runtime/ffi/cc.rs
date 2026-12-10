@@ -230,7 +230,7 @@ mod platform {
         }
         let names = functions.iter().map(|it| it.base_name.as_bytes().to_vec());
         options.asked_for = names.collect();
-        if !options.libraries.is_empty() {
+        if options.names_libraries() {
             throw_if_disabled(global)?;
         }
 

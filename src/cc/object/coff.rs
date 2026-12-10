@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::BTreeMap;
 
 const CODE: u32 = 0x20;
 const ZEROS: u32 = 0x80;
@@ -13,20 +14,60 @@ const STATIC: u8 = 3;
 const WEAK_EXTERNAL: u8 = 105;
 const ASSOCIATIVE: u8 = 5;
 
+pub(super) fn is_about_imports(bytes: &[u8]) -> bool {
+    let file = Bytes(bytes);
+    let sections = || file.records(20 + file.u16(16)? as u64, file.u16(2)? as u64, 40);
+    bytes.starts_with(&[0, 0, 0xff, 0xff, 0, 0])
+        || sections().is_some_and(|mut all| all.any(|it| it.0.starts_with(b".idata$")))
+}
+
 /// Tells which library has a symbol.
 fn read_import(file: Bytes<'_>) -> Option<Object<'_>> {
+    const ORDINAL: u16 = 0;
+    const NO_PREFIX: u16 = 2;
+    const UNDECORATE: u16 = 3;
     const EXPORT_AS: u16 = 4;
     let name = file.string(20)?;
     let library = file.string(21 + name.len() as u64)?;
     let mut object = Object::default();
     object.libraries.push(library.to_vec());
-    if file.u16(18)? >> 2 & 7 == EXPORT_AS {
-        let exported = file.string(22 + (name.len() + library.len()) as u64)?;
-        object
-            .alternates
-            .extend((exported != name).then_some([name, exported]));
-    }
+    let bare = match name {
+        [b'?' | b'@' | b'_', rest @ ..] => rest,
+        _ => name,
+    };
+    let exported = match file.u16(18)? >> 2 & 7 {
+        ORDINAL => {
+            object.number_in_library = Some((name, file.u16(16)?));
+            name
+        }
+        NO_PREFIX => bare,
+        UNDECORATE => &bare[..bun_highway::index_of_char(bare, b'@').unwrap_or(bare.len())],
+        EXPORT_AS => file.string(22 + (name.len() + library.len()) as u64)?,
+        _ => name,
+    };
+    (object.alternates).extend((exported != name).then_some([name, exported]));
     Some(object)
+}
+
+/// GNU tools have an object for each symbol. It names one that names one with the name of the library.
+fn as_import<'a>(object: &Object<'a>) -> Object<'a> {
+    let bytes_of = |name: &[u8]| {
+        let found = object.sections.iter().find(|it| it.name == name);
+        found.map_or(&b""[..], |it| it.bytes)
+    };
+    let mut import = Object::default();
+    let is_global = |it: &&Symbol<'_>| it.binding != Binding::Local;
+    for &Symbol { name, place, .. } in object.symbols.iter().filter(is_global) {
+        if let Place::Undefined = place {
+            import.leads_to = Some(name);
+        } else if let Some(name) = name.strip_prefix(b"__imp_") {
+            let exported = bytes_of(b".idata$6").get(2..).map_or(name, up_to_zero);
+            (import.alternates).extend((exported != name).then_some([name, exported]));
+        } else if name.ends_with(b"_iname") {
+            (import.libraries).push(up_to_zero(bytes_of(b".idata$7")).to_vec());
+        }
+    }
+    import
 }
 
 pub(super) fn read_directives<'a>(mut text: &'a [u8], object: &mut Object<'a>) {
@@ -45,6 +86,12 @@ pub(super) fn read_directives<'a>(mut text: &'a [u8], object: &mut Object<'a>) {
             && let Some(at) = bun_highway::index_of_char(names, b'=')
         {
             object.alternates.push([&names[..at], &names[at + 1..]]);
+        } else if let Some(rest) = value(b"aligncomm:")
+            && let Some(at) = bun_highway::last_index_of_char(rest, b',')
+            && let Ok(power @ ..29) = lossy(&rest[at + 1..]).parse::<u32>()
+        {
+            let name = (rest[..at].strip_prefix(b"\"")).and_then(|it| it.strip_suffix(b"\""));
+            (object.alignments).push((name.unwrap_or(&rest[..at]), 1 << power));
         }
     }
 }
@@ -231,7 +278,8 @@ pub(super) fn read(bytes: &[u8], arch: Arch) -> Result<Object<'_>, Unreadable> {
             }
             0 if value != 0 => Place::Common {
                 size: value,
-                align: value.next_power_of_two().min(32) as u32,
+                align: (object.alignments.iter().find(|it| it.0 == name))
+                    .map_or_else(|| value.min(32).next_power_of_two() as u32, |it| it.1),
             },
             -1 => Place::Absolute(value),
             ..=0 => Place::Undefined,
@@ -273,8 +321,28 @@ pub(super) fn read(bytes: &[u8], arch: Arch) -> Result<Object<'_>, Unreadable> {
             place: Place::Undefined,
         }));
     }
+    // MinGW tells by the name what belongs to a function.
+    let mut functions = BTreeMap::new();
+    for (i, it) in object.sections.iter().enumerate() {
+        functions.extend(it.name.strip_prefix(b".text$").map(|name| (name, i)));
+    }
+    for (i, it) in object.sections.iter().enumerate() {
+        let starts: [&[u8]; 2] = [b".pdata$", b".xdata$"];
+        let name = starts.iter().find_map(|start| it.name.strip_prefix(*start));
+        let function = name.and_then(|it| functions.get(it));
+        associated.extend(
+            function
+                .filter(|_| awaits_name_of_group[i])
+                .map(|&it| [i, it]),
+        );
+    }
     for [section, with] in associated {
         object.sections[section].group = object.sections.get(with).sound()?.group;
     }
-    Ok(object)
+    let is_import = object.sections.iter().any(|it| it.name == b".idata$5");
+    Ok(if is_import {
+        as_import(&object)
+    } else {
+        object
+    })
 }

@@ -285,6 +285,12 @@ impl Tu {
             KI128 | KU128 => [all[first], all[first + 1]] = [CL_INT; 2],
             KSOFT if t.mt == V128 => [all[first], all[first + 1]] = [CL_SSE, CL_SSE_UP],
             KFLOAT | KDOUBLE | KSOFT => all[first] = CL_SSE,
+            KVECTOR if t.mt == AGG && t.size == 16 => {
+                [all[first], all[first + 1]] = match self.g.options.target.is_linux() {
+                    true => [CL_SSE, CL_SSE_UP],
+                    false => [CL_INT; 2],
+                }
+            }
             KVECTOR if t.mt == AGG && t.fl & TF_AS_FEATURES_ALLOW == 0 => return [CL_MEM; 8],
             KVECTOR if self.is_value_on_stack(ty) => return [CL_MEM; 8],
             KVECTOR if self.type_in_calls(ty) >= F32 => {

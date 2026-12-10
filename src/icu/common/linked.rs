@@ -83,11 +83,13 @@ fn expand(package: Package<'static>, item: usize) -> Result<&'static [u8], UErro
     Ok(slice_as_bytes(units))
 }
 
-/// Returns zeros that are never freed. Perf: the allocator has other pages for each size, and the first write to a page is slow.
+/// Perf: the allocator has other pages for each size, and the first write to a page is slow.
+static SPARE: Mutex<&'static mut [u16]> = Mutex::new(&mut []);
+
+/// Returns zeros that are never freed.
 fn reserve(count: usize) -> Result<&'static mut [u16], UErrorCode> {
     /// Tests can refuse each allocation, and ASAN knows where it ends.
-    const BLOCK: usize = if cfg!(debug_assertions) { 1 } else { 8192 };
-    static SPARE: Mutex<&'static mut [u16]> = Mutex::new(&mut []);
+    const BLOCK: usize = if cfg!(debug_assertions) { 1 } else { 1 << 15 };
     check_oom()?;
     let mut spare = SPARE.lock();
     if spare.len() < count {
@@ -159,6 +161,10 @@ impl Text {
     fn new(bundles: Bundles<'static>, index: usize, tree: usize) -> Result<Box<Self>, UErrorCode> {
         let locale = bundles.locales().get(index);
         let record = bundles.record(locale, tree);
+        // Perf: ICU4C's package is slow to open such a bundle and quick to read from it, so this is the time for page faults.
+        if tree > 0 && record.chunks() > 4 {
+            (SPARE.lock().iter_mut().step_by(2048).take(3)).for_each(|unit| *unit = 0);
+        }
         let mut images = try_with_capacity(record.chunks())?;
         images.resize_with(record.chunks(), OnceUnits::default);
         let schema = bundles.schema(tree);

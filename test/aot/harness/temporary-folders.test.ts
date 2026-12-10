@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isMacOS, isWindows, nodeExeAtLeast, tempDir, unprivilegedSpawnOptions } from "harness";
+import { bunEnv, bunExe, isMacOS, isWindows, nodeExe, tempDir, unprivilegedSpawnOptions } from "harness";
 import { appendFileSync, chmodSync, existsSync, readdirSync, symlinkSync, utimesSync } from "node:fs";
 import { basename, join } from "node:path";
+import { without } from "./capabilities";
 
 const program = (end: string) => `
   import { mkdtempSync, writeFileSync } from "node:fs";
@@ -171,9 +172,7 @@ test.concurrent.skipIf(isWindows)(
   },
 );
 
-const node = nodeExeAtLeast("24.2.0");
-
-test.concurrent.skipIf(isWindows || !node)(
+test.concurrent.skipIf(isWindows || !!without("Node.js 24.2 or newer"))(
   "the runner of the tests, asked to stop, removes the folder of the file under way",
   async () => {
     // The file never runs: this text runs before it in the process that the runner starts for it, and ends with the runner or
@@ -189,7 +188,7 @@ test.concurrent.skipIf(isWindows || !node)(
     });
     await using runner = Bun.spawn({
       cmd: [
-        node!,
+        nodeExe()!,
         join(import.meta.dir, "..", "..", "..", "scripts", "runner.node.ts"),
         "--quiet",
         `--exec-path=${bunExe()}`,
@@ -210,7 +209,9 @@ test.concurrent.skipIf(isWindows || !node)(
       stderr: "inherit",
     });
     const printed = printedBy(runner.stdout);
-    const [, folder = ""] = /waits in (.*)\n/.exec(await printed.until(text => /waits in .*\n/.test(text))) ?? [];
+    const untilItWaits = await printed.until(text => /waits in .*\n/.test(text));
+    expect(untilItWaits).toMatch(/waits in .*buntmp-.*\n/);
+    const [, folder] = /waits in (.*)\n/.exec(untilItWaits)!;
     expect(existsSync(join(folder, "node_modules"))).toBe(true);
     runner.kill("SIGTERM");
     const [said, exitCode] = await Promise.all([printed.atTheEnd(), runner.exited]);

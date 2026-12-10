@@ -57,6 +57,8 @@ declare const WARNINGS_LOAD_NODE_EVENTS: boolean;
 declare const CAN_LOAD_NODE_PATH: boolean;
 /** True in an executable that was compiled ahead of time, false in `bun run`. Only for a choice between two ways that a program cannot tell apart. */
 declare const IS_COMPILED_AHEAD_OF_TIME: boolean;
+/** Whether `new Thread()` exists, so that several threads may be running this code on the same module. A constant in what was compiled ahead of time. See `internal/threads`. */
+declare const USES_THREADS: boolean;
 /** Calls `callee`. A compiled executable never inlines the call. Only a compiled executable has it: use it behind `IS_COMPILED_AHEAD_OF_TIME`. */
 declare function $callNoInline<This, Arguments extends unknown[], Result>(
   callee: (this: This, ...args: Arguments) => Result,

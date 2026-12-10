@@ -229,6 +229,7 @@ pub mod os {
 pub mod code_generation;
 pub mod env_var;
 pub mod feature_flags;
+pub mod js_threads;
 pub use code_generation::{
     CODE_GENERATION_FROM_STRINGS_DISALLOWED_BY_BUILD, CodeGenerationFromStrings,
     code_generation_from_strings, code_generation_from_strings_by_flags,

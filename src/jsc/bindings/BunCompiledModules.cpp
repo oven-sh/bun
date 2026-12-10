@@ -2024,7 +2024,7 @@ static JSValue createModuleNotFoundError(JSGlobalObject* realm, const String& sp
 
 static bool hasQueuedTicks(JSGlobalObject* globalObject)
 {
-    auto* queue = defaultGlobalObject(globalObject)->m_nextTickQueue.get();
+    auto* queue = Bun::JSNextTickQueue::ofCurrentThread(defaultGlobalObject(globalObject));
     return queue && !queue->isEmpty();
 }
 

@@ -335,7 +335,11 @@ extern "C" bool Bun__isOptionThatCompiledCodeDoesNotTake(const char* entry)
 }
 #endif
 
+extern "C" bool Bun__AOT__programUsesThreads();
+
 static_assert(!JSC::HelperThreadPool::countsEnteredVMs, "Bun's JavaScriptCore keeps no count of entered VMs: see HelperThreadPool.h");
+
+extern "C" bool Bun__JSThreads__areRequested();
 
 extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(FfiSlice<char>), bool evalMode, bool oneShotStartup, bool shortLivedGlobals, bool runsCompiledCode, bool locksBuiltins, bool isCompiler)
 {
@@ -402,6 +406,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
             JSC::Options::useImportDefer() = true;
             JSC::Options::useTemporal() = true;
             JSC::Options::useAOT() = runsCompiledCode;
+            JSC::Options::useJSThreads() = Bun__JSThreads__areRequested();
             // Upstream enabled Wasm Memory64 by default (0d0080ea539d); keep
             // it off in Bun while upstream stabilises it.
             // BUN_JSC_useWasmMemory64=1 re-enables it for opt-in testing.
@@ -467,6 +472,9 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
                 s_samplingProfilerDirectory = directory;
                 JSC::Options::samplingProfilerPath() = nullptr;
             }
+            // After the loop: compiled code runs the way it was compiled, whatever the environment says.
+            if (runsCompiledCode)
+                JSC::Options::useJSThreads() = Bun__AOT__programUsesThreads();
             // After the loop: the environment does not change the code a release build of Bun compiles ahead of time.
             if (isCompiler)
                 Bun::discardBackEndOptionsOfEnvironment();
@@ -601,7 +609,7 @@ static void checkIfNextTickWasCalledDuringMicrotask(JSC::VM& vm)
         vm.requestMicrotaskTickCallback();
     if (!drainsNextTickQueue)
         return;
-    if (auto queue = globalObject->m_nextTickQueue.get())
+    if (auto queue = JSNextTickQueue::ofCurrentThread(globalObject))
         queue->drain(vm, globalObject);
 }
 
@@ -1538,6 +1546,11 @@ void GlobalObject::destroy(JSCell* cell)
 WebCore::ScriptExecutionContext* GlobalObject::scriptExecutionContext() const
 {
     return m_scriptExecutionContext.ptr();
+}
+
+void* GlobalObject::bunVMOfCurrentThread() const
+{
+    return WebCore::clientData(vm())->bunVM;
 }
 
 WebCore::ScriptExecutionContext* GlobalObject::currentScriptExecutionContext()
@@ -3434,6 +3447,7 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
     staticGlobals.append(GlobalPropertyInfo(builtinNames.processBindingConstantsPrivateName(), this->processBindingConstants(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
     staticGlobals.append(GlobalPropertyInfo(builtinNames.requireMapPrivateName(), this->requireMap(), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly | 0));
     staticGlobals.append(GlobalPropertyInfo(builtinNames.nativesPrivateName(), NativeGlobals::create(vm, this), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
+    staticGlobals.append(GlobalPropertyInfo(builtinNames.usesThreadsPrivateName(), jsBoolean(JSC::threadsEnabled()), PropertyAttribute::DontDelete | PropertyAttribute::ReadOnly));
     addStaticGlobals(staticGlobals.mutableSpan());
 
     // TODO: most/all of these private properties can be made as static globals.
@@ -3614,7 +3628,7 @@ uint8_t GlobalObject::drainMicrotasks()
     };
 
     // Scheduled ticks run first, and processTicksAndRejections runs the microtasks after them.
-    auto* nextTickQueue = this->m_nextTickQueue.get();
+    auto* nextTickQueue = JSNextTickQueue::ofCurrentThread(this);
     if (nextTickQueue && !nextTickQueue->isEmpty()) {
         nextTickQueue->drain(vm, this);
         if (auto result = endedByException())
@@ -3626,7 +3640,7 @@ uint8_t GlobalObject::drainMicrotasks()
         return *result;
 
     // A microtask can schedule a tick, and it can create the queue.
-    nextTickQueue = this->m_nextTickQueue.get();
+    nextTickQueue = JSNextTickQueue::ofCurrentThread(this);
     if (nextTickQueue && !nextTickQueue->isEmpty()) {
         nextTickQueue->drain(vm, this);
         if (auto result = endedByException())
@@ -3817,6 +3831,16 @@ extern "C" void Bun__deleteEventLoopTask(WebCore::EventLoopTask* task)
 }
 
 extern "C" void Bun__handleRejectedPromise(Zig::GlobalObject* JSGlobalObject, JSC::JSPromise* promise, JSC::EncodedJSValue rejectionOwner);
+
+size_t GlobalObject::holdRejectedPromises()
+{
+    return m_aboutToBeNotifiedRejectedPromises.hold(this);
+}
+
+void GlobalObject::releaseRejectedPromises(size_t mark)
+{
+    m_aboutToBeNotifiedRejectedPromises.release(this, mark);
+}
 
 void GlobalObject::handleRejectedPromises()
 {
@@ -5052,7 +5076,7 @@ void GlobalObject::prepareForDestruction()
     // runs 'exit' handlers and nothing after them (Node), and a worker's stop phase dispatches
     // close events, not stale microtasks. Anything the stop phase itself queues drains with it.
     vm.defaultMicrotaskQueue().clear();
-    if (auto* nextTickQueue = m_nextTickQueue.get())
+    if (auto* nextTickQueue = JSNextTickQueue::ofCurrentThread(this))
         nextTickQueue->discard(vm);
 
     // Tell cross-thread posters not to bother from here (what still lands is queued and released

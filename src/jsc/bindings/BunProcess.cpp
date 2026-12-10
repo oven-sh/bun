@@ -5765,10 +5765,11 @@ JSValue Process::constructNextTickFn(JSC::VM& vm, Zig::GlobalObject* globalObjec
     }
 
     JSNextTickQueue* nextTickQueueObject;
-    if (!globalObject->m_nextTickQueue) {
+    if (JSC::CellLocker locker { this }; !globalObject->m_nextTickQueue) {
         nextTickQueueObject = JSNextTickQueue::create(globalObject);
         globalObject->m_nextTickQueue.set(vm, globalObject, nextTickQueueObject);
-        Bun__didCreateNextTickQueue(&vm);
+        if (!vm.isThreadVM())
+            Bun__didCreateNextTickQueue(&vm);
     } else {
         nextTickQueueObject = globalObject->m_nextTickQueue.get();
     }

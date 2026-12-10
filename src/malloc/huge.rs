@@ -56,6 +56,7 @@ pub(crate) fn allocate(
     shard: &Shard,
     size: usize,
     align: usize,
+    zero: bool,
     is_profiled: bool,
 ) -> Option<Block> {
     if size > MAX_SIZE || align > MAX_SIZE {
@@ -72,6 +73,12 @@ pub(crate) fn allocate(
     let claim = match align {
         ..=SLICE => arena::claim(source, slices, slices, size <= UNIT)?,
         _ => arena::claim_aligned(source, slices, align)?,
+    };
+    let is_ordinary = matches!(source, Source::Shared | Source::Domain(_));
+    // The block begins less than a unit into the claim.
+    let claim = match zero && is_ordinary && slices > 1 && !cfg!(bun_asan) {
+        true => arena::zeroed(claim, size + UNIT, align),
+        false => claim,
     };
     // Buffers that all start on a system page compete for the same cache sets.
     let colors = match source {

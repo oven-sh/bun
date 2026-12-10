@@ -2,9 +2,9 @@
 
 use core::sync::atomic::AtomicU64;
 
-use crate::arena::Contents;
+use crate::arena::{self, Contents, Span};
 use crate::cell::Plain;
-use crate::class::{self, SLAB_CLASSES, SLICE_SHIFT, unit_shift};
+use crate::class::{self, RUN_CLASSES, SLAB_CLASSES, SLICE_SHIFT, unit_shift};
 use crate::list::List;
 use crate::page::{Found, Page};
 use crate::shard::{Block, Shard};
@@ -16,6 +16,8 @@ const CONTINUES: usize = 2;
 const RESIDENT: usize = 3;
 const NONZERO: usize = 4;
 const EXISTS: usize = 5;
+/// Whole slices, and only on Windows.
+const DECOMMITTED: usize = 6;
 
 /// Pages are listed by their longest free run. The last bin has the empty pages that are kept.
 pub(crate) const BINS: usize = bin_of(LONGEST) + 2;
@@ -131,8 +133,9 @@ impl Runs {
         words[STARTS].set(words[STARTS].get() & !starts);
     }
 
+    /// The block begins at one of the units in `aligned`.
     #[inline(always)]
-    fn carve(self, length: usize) -> Option<Block> {
+    fn carve(self, length: usize, aligned: u64) -> Option<Block> {
         self.page.merge_all();
         let words = self.words();
         let (starts, continues, resident) = (
@@ -141,13 +144,13 @@ impl Runs {
             words[RESIDENT].get(),
         );
         let free = words[EXISTS].get() & !(starts | continues);
-        let mut unit = bits::first(free)?;
+        let mut unit = bits::first(free & aligned)?;
         if class::fixed_length(self.class.into()).is_some() {
             let cells = free & fixed_starts(length);
             unit = bits::first(cells & resident).or_else(|| bits::first(cells))?;
         } else if (((free & resident) >> unit).trailing_ones() as usize) < length {
-            let fits = Some(bits::run_starts(free, length)).filter(|&it| it != 0)?;
-            unit = bits::first(bits::run_starts(free & resident, length))
+            let fits = Some(bits::run_starts(free, length) & aligned).filter(|&it| it != 0)?;
+            unit = bits::first(bits::run_starts(free & resident, length) & aligned)
                 .or_else(|| bits::first(fits))?;
         }
         let first = 1u64 << unit;
@@ -155,6 +158,7 @@ impl Runs {
             first.wrapping_shl(length as u32).wrapping_sub(first),
             unit << self.shift(),
         );
+        self.commit(mask)?;
         let address = self.page.start() + offset;
         let nonzero = words[NONZERO].get();
         words[STARTS].set(starts | first);
@@ -186,7 +190,8 @@ impl Runs {
         let old = bits::range(unit + 1, unit + (found.size >> shift));
         let new = bits::range(unit + 1, unit + length);
         let fits =
-            new & !old & (!words[EXISTS].get() | words[STARTS].get() | words[CONTINUES].get()) == 0;
+            new & !old & (!words[EXISTS].get() | words[STARTS].get() | words[CONTINUES].get()) == 0
+                && self.commit(new).is_some();
         if fits {
             words[CONTINUES].set((words[CONTINUES].get() & !old) | new);
             words[RESIDENT].set(words[RESIDENT].get() | new);
@@ -209,12 +214,58 @@ impl Runs {
         bits::touched_groups(self.words()[RESIDENT].get(), per_page) & !self.occupied()
     }
 
-    pub(crate) fn did_discard(self, units: u64, is_zero: bool) {
+    pub(crate) fn did_discard(self, units: u64, zeroed: u64) {
         let words = self.words();
         words[RESIDENT].set(words[RESIDENT].get() & !units);
-        if is_zero {
-            words[NONZERO].set(words[NONZERO].get() & !units);
+        words[NONZERO].set(words[NONZERO].get() & !zeroed);
+    }
+
+    fn units_per_slice(self) -> usize {
+        1 << (SLICE_SHIFT - self.shift())
+    }
+
+    /// Each run of `units`, which are whole slices.
+    fn spans(self, units: u64) -> impl Iterator<Item = (Span, u64)> {
+        bits::runs(units).map(move |run| {
+            let start = self.page.start() + (run.start << self.shift());
+            let slices = run.len() / self.units_per_slice();
+            (Span { start, slices }, bits::range(run.start, run.end))
+        })
+    }
+
+    /// None of an empty page, which `Spares` may keep as it is.
+    pub(crate) fn committed_free_slices(self) -> impl Iterator<Item = (Span, u64)> {
+        let free = match self.occupied() {
+            0 => 0,
+            occupied => self.words()[EXISTS].get() & !occupied & !self.words()[DECOMMITTED].get(),
+        };
+        self.spans(bits::whole_groups(free, self.units_per_slice()))
+    }
+
+    pub(crate) fn did_decommit(self, units: u64) {
+        self.did_discard(units, units);
+        self.words()[DECOMMITTED].set(self.words()[DECOMMITTED].get() | units);
+    }
+
+    #[inline(always)]
+    fn commit(self, units: u64) -> Option<()> {
+        (!cfg!(windows) || units & self.words()[DECOMMITTED].get() == 0 || self.recommit(units))
+            .then_some(())
+    }
+
+    /// If the system refuses, the page gives up its decommitted slices, so that no search stops at them again.
+    #[cold]
+    fn recommit(self, units: u64) -> bool {
+        let (decommitted, exists) = (&self.words()[DECOMMITTED], &self.words()[EXISTS]);
+        let touched = !bits::whole_groups(!units, self.units_per_slice());
+        for (span, units) in self.spans(touched & decommitted.get()) {
+            if !arena::recommit(span) {
+                exists.set(exists.get() & !decommitted.get());
+                return false;
+            }
+            decommitted.set(decommitted.get() & !units);
         }
+        true
     }
 
     pub(crate) fn contents(self) -> Contents {
@@ -242,26 +293,47 @@ pub(crate) fn allocate(shard: &Shard, class: usize, size: usize) -> Option<Block
     };
     let block = loop {
         let current = cursor.page.get_relaxed();
-        match current.and_then(|page| Runs::of(page, class).carve(length)) {
+        match current.and_then(|page| Runs::of(page, class).carve(length, !0)) {
             Some(block) => break block,
             None => next_page(shard, class, length)?,
         }
     };
-    cursor.offered.set(cursor.offered.get() + 1);
-    shard.did_allocate_large(class, length << shift);
+    did_allocate(shard, class, length);
     Some(block)
 }
 
+/// When no slice is left, the gaps between larger blocks may still hold this one.
+#[cold]
 #[inline(never)]
-fn next_page(shard: &Shard, class: usize, length: usize) -> Option<()> {
-    if class > SLAB_CLASSES {
-        os::tls::get().allocated_buffers.set(true);
-    }
+pub(crate) fn allocate_in_gap(shard: &Shard, size: usize, align: usize) -> Option<Block> {
+    // Not the classes of a fixed length: an address of a typed heap is for blocks of one size.
+    (class::of(size, 1).max(SLAB_CLASSES)..SLAB_CLASSES + RUN_CLASSES).find_map(|class| {
+        let shift = unit_shift(class);
+        let (length, step) = (size.div_ceil(1 << shift), align.div_ceil(1 << shift));
+        let aligned = !0 / bits::below(step);
+        let carve =
+            || Runs::of(shard.cursor(class).page.get_relaxed()?, class).carve(length, aligned);
+        let block =
+            carve().or_else(|| switch_page(shard, class, length, aligned).then(carve)?)?;
+        did_allocate(shard, class, length);
+        Some(block)
+    })
+}
+
+#[inline(always)]
+fn did_allocate(shard: &Shard, class: usize, length: usize) {
+    let offered = &shard.cursor(class).offered;
+    offered.set(offered.get() + 1);
+    shard.did_allocate_large(class, length << unit_shift(class));
+}
+
+#[inline(always)]
+fn switch_page(shard: &Shard, class: usize, length: usize, aligned: u64) -> bool {
     let fits = |page: &'static Page| {
         let free = page.word(EXISTS).get() & !Runs::of(page, class).occupied();
         match class::fixed_length(class) {
             Some(length) => free & fixed_starts(length) != 0,
-            None => bits::run_starts(free, length) != 0,
+            None => bits::run_starts(free, length) & aligned != 0,
         }
     };
     let bins = match class::fixed_length(class) {
@@ -269,7 +341,15 @@ fn next_page(shard: &Shard, class: usize, length: usize) -> Option<()> {
         None => bin_of(length)..BINS,
     };
     let lists = bins.map(|bin| List::of_runs(class, bin));
-    if shard.switch_page(class, lists, fits).is_some() {
+    shard.switch_page(class, lists, fits).is_some()
+}
+
+#[inline(never)]
+fn next_page(shard: &Shard, class: usize, length: usize) -> Option<()> {
+    if class > SLAB_CLASSES {
+        os::tls::get().allocated_buffers.set(true);
+    }
+    if switch_page(shard, class, length, !0) {
         return Some(());
     }
     let per_slice = 1 << (SLICE_SHIFT - unit_shift(class));

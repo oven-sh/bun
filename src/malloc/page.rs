@@ -76,7 +76,9 @@ impl Page {
         let slab = SLABS.get(class);
         let order = bitmap::order_for(class);
         let last = span.start + if class == HUGE { 0 } else { span.size() - 1 };
-        let record = |address| map::find_or_add(address, heap.arena.get().is_none());
+        let may_get_slabs = class != HUGE || arena::containing(span.start).is_some();
+        let wants_direct = may_get_slabs && heap.arena.get().is_none();
+        let record = |address| map::find_or_add(address, wants_direct);
         let page =
             (last < arena::ADDRESS_LIMIT && record(last).is_some()).then(|| record(span.start));
         let Some(page) = page.flatten().filter(|page| page.get_bitmap(order)) else {
@@ -417,13 +419,32 @@ impl Page {
             os::page_size().div_ceil(unit_size),
         )) {
             // SAFETY: the units are whole system pages without a live block, and the caller keeps it that way.
-            let is_zero = unsafe {
-                arena::discard(self.start() + run.start * unit_size, run.len() * unit_size)
+            let (cleared, is_zero) = unsafe {
+                let start = self.start() + run.start * unit_size;
+                let cleared = match self.kind() {
+                    Kind::Runs(_) => arena::clear_before_purge(start, run.len(), unit_size),
+                    _ => 0,
+                };
+                (
+                    cleared << run.start,
+                    arena::discard(start, run.len() * unit_size),
+                )
             };
             let units = bits::range(run.start, run.end);
             match self.kind() {
-                Kind::Runs(runs) => runs.did_discard(units, is_zero),
+                Kind::Runs(runs) => runs.did_discard(units, if is_zero { units } else { cleared }),
                 _ => self.resident().set(self.resident().get() & !units),
+            }
+        }
+        // There discarded memory still counts against the commit limit.
+        if cfg!(windows)
+            && let Kind::Runs(runs) = self.kind()
+        {
+            for (span, units) in runs.committed_free_slices() {
+                // SAFETY: the slices hold no block, and `runs` is told.
+                if unsafe { arena::decommit(span) } {
+                    runs.did_decommit(units);
+                }
             }
         }
     }

@@ -176,6 +176,7 @@ impl Heap {
             }
         }
         let shard = SHARDS.take()?;
+        shard.slices_filled.set(0);
         let _guard = self.lock.lock();
         shard.next_of_heap.set(self.others.get());
         self.others.set(Some(shard));
@@ -186,16 +187,6 @@ impl Heap {
     fn check_alive(&self) {
         if !self.is_alive.get() {
             misuse(Misuse::DeadHeap, ptr::from_ref(self).addr());
-        }
-    }
-
-    /// Releases this thread's empty pages.
-    pub(crate) fn collect(&'static self, force: bool) {
-        let me = os::tls::get();
-        if me.is_started() {
-            me.read_inbox();
-            self.find_shard(me).inspect(|shard| shard.collect(force));
-            me.spares.release_all();
         }
     }
 

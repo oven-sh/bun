@@ -51,7 +51,7 @@ pub(crate) fn allocate(
     };
     shard.sample_due.set(shard.sample_due.get() & !bit);
     if unsampled == 0
-        && let Some(block) = allocate_sampled(shard, size, align)
+        && let Some(block) = allocate_sampled(shard, size, align, zero)
     {
         return Some(block);
     }
@@ -63,13 +63,13 @@ pub(crate) fn allocate(
     Some(block)
 }
 
-fn allocate_sampled(shard: &'static Shard, size: usize, align: usize) -> Option<Block> {
+fn allocate_sampled(shard: &'static Shard, size: usize, align: usize, zero: bool) -> Option<Block> {
     // It would be a block of another size than those that its address is for.
     if shard.heap().typed.get().is_some() {
         return None;
     }
     if profile::is_on() {
-        return huge::allocate(shard, size, align, true);
+        return huge::allocate(shard, size, align, zero, true);
     }
     // A guarded block is in no arena.
     if domain::ENABLED {

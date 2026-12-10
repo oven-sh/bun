@@ -454,6 +454,29 @@ fn at_the_limit_nothing_crosses_and_afterwards_all_can_go_on() {
 }
 
 #[test]
+fn a_full_typed_heap_uses_no_gap_between_larger_blocks() {
+    alone(
+        "a_full_typed_heap_uses_no_gap_between_larger_blocks",
+        || {
+            let status = in_child(|| {
+                let heap = mi_heap_new_typed(5).unwrap();
+                let large: Vec<_> = (0..64).map(|_| mi_heap_malloc(heap, 32 * KIB)).collect();
+                large.iter().step_by(2).for_each(|&it| free(it));
+                limit_address_space(mapped_bytes() + 64 * MIB);
+                std::iter::repeat_with(|| mi_heap_malloc(heap, 8 * KIB))
+                    .take_while(|it| !it.is_null())
+                    .all(|small| {
+                        large
+                            .iter()
+                            .all(|it| small.addr().wrapping_sub(it.addr()) >= 32 * KIB)
+                    })
+            });
+            assert_eq!(status, 0);
+        },
+    );
+}
+
+#[test]
 fn a_full_domain_leaves_room_for_the_others() {
     alone("a_full_domain_leaves_room_for_the_others", || {
         let cases = [(1, 1), (4, 1), (4, 2), (32, 3)].into_iter();

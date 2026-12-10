@@ -20,7 +20,7 @@ use bun_sema::import_sites::{
 };
 use bun_sema::program::{FileId, Files};
 use bun_sema::resolve::ExternalKind;
-use bun_sema::util::FxHashMap;
+use bun_sema::util::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 
 use crate::builtins::id::{BuiltinId, RuntimeModule};
@@ -2519,15 +2519,19 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             strings.push(self.file.intern_atom(spelled.spelling));
             arms.push(self.create_block());
         }
-        let otherwise = self.create_block();
+        let mut otherwise = self.create_block();
         let done = self.create_block();
         let mut edges: Vec<Edge<'static>> = arms.iter().map(|&arm| Edge::to(arm)).collect();
+        let names = spelled_modules.iter();
+        let names = names.map(|it| self.file.queries.atom_bytes(it.spelling).to_vec());
+        let mut cases: Vec<(Vec<u8>, BlockId)> = names.zip(arms.iter().copied()).collect();
         let spelled = match self.file.is_path_from_own_directory(node) {
             true => {
                 let joined = (self.file).find_paths_joined_out_of_own_directory(spelled_modules);
                 for (path, candidate) in joined {
                     strings.push(self.file.intern_bytes(&path));
                     edges.push(Edge::to(arms[candidate]));
+                    cases.push((path, arms[candidate]));
                 }
                 self.emit_path_from_own_directory(specifier)
             }
@@ -2535,6 +2539,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         };
         self.builder
             .switch_string(spelled, &strings, &edges, Edge::to(otherwise));
+        if modules_of_every_value.is_none() && !known_of_name.all_names_are_known {
+            otherwise = self.switch_on_normalized_path(otherwise, spelled, cases);
+        }
 
         for (spelled, &arm) in spelled_modules.iter().zip(&arms) {
             self.continue_in(arm);
@@ -2554,6 +2561,54 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
         self.continue_in(done);
         self.builder.read_variable(result)
+    }
+
+    /// `"./plugins/" + name`, where the name is `./a` or `/a`. Returns the block for a name that is still none of the cases.
+    fn switch_on_normalized_path(
+        &mut self,
+        missed: BlockId,
+        name: ValueId,
+        mut cases: Vec<(Vec<u8>, BlockId)>,
+    ) -> BlockId {
+        // With a NUL at the end of each segment no two matches overlap, so no loop is needed. A name that has a NUL of its own keeps one.
+        const REPLACEMENTS: [[&[u8]; 2]; 4] = [
+            [b"/", b"\0/"],
+            [b"/.\0", b""],
+            [b"/\0", b""],
+            [b"\0/", b"/"],
+        ];
+        // The "exports" of a package may refuse such segments.
+        cases.retain(|(path, _)| matches!(path.first(), Some(b'.' | b'/')));
+        if cases.is_empty() {
+            return missed;
+        }
+        let mut seen = FxHashSet::default();
+        let mut strings: Vec<StringId> = Vec::with_capacity(cases.len());
+        let mut edges: Vec<Edge<'static>> = Vec::with_capacity(cases.len());
+        for (mut path, arm) in cases {
+            for [from, to] in REPLACEMENTS {
+                path = bun_core::strings::replace_owned(&path, from, to);
+            }
+            let text = self.file.intern_bytes(&path);
+            if seen.insert(path) {
+                strings.push(text);
+                edges.push(Edge::to(arm));
+            }
+        }
+
+        let (of_text, otherwise) = (self.create_block(), self.create_block());
+        self.continue_in(missed);
+        let is_text = self.builder.type_test(name, TypeTable::STRING);
+        (self.builder).branch(is_text, Edge::to(of_text), Edge::to(otherwise));
+        self.continue_in(of_text);
+        let replace_all = self.emit_builtin_itself(BuiltinId::StringPrototypeReplaceAll);
+        let mut path = name;
+        for texts in REPLACEMENTS {
+            let arguments = texts.map(|text| self.emit_text(text));
+            path = call::emit_call(self, replace_all, Some(path), &arguments);
+        }
+        (self.builder).switch_string(path, &strings, &edges, Edge::to(otherwise));
+        otherwise
     }
 
     fn emit_load_of_candidate(&mut self, load: ComputedLoad, spelled: &SpelledModule) -> ValueId {

@@ -458,6 +458,68 @@ fn an_allocation_that_fails_is_tried_again_after_a_collection() {
 }
 
 #[test]
+fn the_gaps_in_a_full_arena_hold_smaller_blocks() {
+    let (arena, _) = exclusive_arena(4 * MIB);
+    with_heap(Some(arena), |heap| {
+        let allocate = |size, align| {
+            let p = mi_heap_malloc_aligned(heap, size, align);
+            assert!(p.addr().is_multiple_of(align));
+            (!p.is_null()).then(|| Block::mark(p, size))
+        };
+        let sizes = [20_000, 40_000, 60_000].into_iter().cycle();
+        let mut blocks: Vec<_> = sizes.map_while(|size| allocate(size, 16)).collect();
+        blocks.extend(core::iter::from_fn(|| allocate(16_000, 16 * KIB)));
+        let mut is_freed = [false, true, true].into_iter().cycle();
+        (blocks.extract_if(.., |_| is_freed.next().unwrap())).for_each(Block::free);
+        let kept = blocks.len();
+        blocks.extend(core::iter::from_fn(|| allocate(16_000, 16 * KIB)));
+        assert!((blocks.len() - kept) * 16 * KIB > 2 * MIB);
+        blocks.into_iter().for_each(Block::free);
+    });
+}
+
+#[test]
+fn blocks_stay_intact_in_an_arena_that_is_mostly_full() {
+    let (arena, _) = exclusive_arena(MIB);
+    let mut random = Random(1);
+    for _ in 0..if cfg!(miri) { 2 } else { 300 } {
+        with_heap(Some(arena), |heap| {
+            let mut blocks = Vec::<Block>::new();
+            for _ in 0..200 {
+                let size = [4, 16, 20, 64, 64, 64, 100, 256][random.below(8)] * KIB - 100;
+                let align = 1 << random.below(17).saturating_sub(random.below(16));
+                let p = mi_heap_malloc_aligned(heap, size, align);
+                assert!(p.addr().is_multiple_of(align));
+                blocks.extend((!p.is_null()).then(|| Block::mark(p, size)));
+                if p.is_null() {
+                    (blocks.drain(random.below(blocks.len())..)).for_each(Block::free);
+                }
+            }
+            blocks.into_iter().for_each(Block::free);
+        });
+    }
+}
+
+#[test]
+#[cfg(not(miri))]
+fn a_busy_thread_does_not_hold_the_pages_that_it_refilled() {
+    let (arena, _) = exclusive_arena(128 * MIB);
+    for size in [8000, 120_000] {
+        with_heap(Some(arena), |heap| {
+            let allocate = |size| AtomicPtr::new(mi_heap_malloc(heap, size));
+            let mut blocks: Vec<_> = (0..96 * MIB / size).map(|_| allocate(size)).collect();
+            (blocks.iter().step_by(2)).for_each(|p| free(p.load(Relaxed)));
+            (blocks.iter_mut().step_by(2)).for_each(|p| *p = allocate(size));
+            let has_room = || {
+                blocks.iter().for_each(|p| free(p.load(Relaxed)));
+                (0..64).all(|_| !mi_heap_malloc(heap, 1_000_000).is_null())
+            };
+            assert!(thread::scope(|scope| scope.spawn(has_room).join().unwrap()));
+        });
+    }
+}
+
+#[test]
 fn one_large_block_of_a_slab_is_reused_after_another_thread_freed_it() {
     with_heap(None, |heap| {
         let allocate = |_| mi_heap_malloc(heap, 16_000);
@@ -772,6 +834,88 @@ mod system {
     use super::*;
 
     #[test]
+    #[cfg(target_env = "gnu")]
+    fn a_fork_waits_for_a_thread_that_allocates_with_a_stream_locked() {
+        unsafe extern "C" {
+            fn flockfile(stream: *mut libc::FILE);
+            fn funlockfile(stream: *mut libc::FILE);
+        }
+        // Too short a pause only makes this pass for no reason.
+        let pause = || thread::sleep(core::time::Duration::from_millis(100));
+        free(mi_malloc(8));
+        // SAFETY: the stream is open while it is used, and the child exits at once.
+        thread::scope(|scope| unsafe {
+            let stream = libc::tmpfile();
+            flockfile(stream);
+            scope.spawn(|| libc::fflush(ptr::null_mut()));
+            pause();
+            scope.spawn(|| match libc::fork() {
+                0 => libc::_exit(0),
+                child => libc::waitpid(child, ptr::null_mut(), 0),
+            });
+            pause();
+            with_heap(None, |heap| assert!(!mi_heap_malloc(heap, 8).is_null()));
+            funlockfile(stream);
+        });
+    }
+
+    /// systemd's `SystemCallFilter=@system-service` kills a process that calls it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn nothing_calls_mincore() {
+        use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_LD, BPF_RET};
+        // SAFETY: a null filter is refused, with EFAULT if filters can be installed.
+        unsafe {
+            libc::prctl(
+                libc::PR_SET_SECCOMP,
+                libc::SECCOMP_MODE_FILTER as usize,
+                0usize,
+            )
+        };
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EFAULT) {
+            return;
+        }
+        let step = |code: u32, jf, k| libc::sock_filter {
+            code: code as u16,
+            jt: 0,
+            jf,
+            k,
+        };
+        let mut filter = [
+            step(BPF_LD | BPF_ABS, 0, 0),
+            step(BPF_JMP | BPF_JEQ, 1, libc::SYS_mincore as u32),
+            step(BPF_RET, 0, libc::SECCOMP_RET_KILL_PROCESS),
+            step(BPF_RET, 0, libc::SECCOMP_RET_ALLOW),
+        ];
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        free(mi_malloc(8));
+        let mut status = -1;
+        // SAFETY: the pointers outlive the calls, and the child exits without unwinding.
+        unsafe {
+            let child = libc::fork();
+            if child == 0 {
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize);
+                let failed = libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER as usize,
+                    &raw const program,
+                );
+                for size in SIZES.into_iter().chain(SIZES) {
+                    free(mi_heap_zalloc_aligned(mi_heap_main(), size, 16));
+                }
+                mi_on_thread_idle();
+                mi_collect(true);
+                libc::_exit(failed);
+            }
+            libc::waitpid(child, &raw mut status, 0);
+        }
+        assert_eq!(status, 0);
+    }
+
+    #[test]
     fn a_forked_child_can_use_what_other_threads_were_using() {
         // The first allocation of the process registers the fork handlers.
         free(mi_malloc(8));
@@ -948,4 +1092,40 @@ mod system {
             assert!(count_resident(&freed) < freed.len() / 3);
         });
     }
+}
+
+#[test]
+#[cfg(all(windows, not(miri)))]
+fn the_gaps_between_large_blocks_are_decommitted_and_reused() {
+    unsafe extern "system" {
+        safe fn VirtualQuery(address: usize, info: &mut [u64; 6], size: usize) -> usize;
+    }
+    const MEM_COMMIT: u32 = 0x1000;
+    const SIZE: usize = 200 * KIB;
+    let is_committed = |p: &&*mut c_void| {
+        let mut info = [0; 6];
+        VirtualQuery(p.addr() + SIZE / 2, &mut info, 48);
+        info[4] as u32 == MEM_COMMIT
+    };
+    let heap = mi_heap_new().unwrap();
+    let filled = |_| {
+        let p = mi_heap_zalloc_aligned(heap, SIZE, 16);
+        // SAFETY: the block has that size.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(p.cast::<u8>(), SIZE) };
+        assert!(bytes.iter().all(|&it| it == 0));
+        bytes.fill(1);
+        p
+    };
+    let blocks: Vec<_> = (0..256).map(filled).collect();
+    let freed: Vec<_> = blocks.chunks(3).flat_map(|it| &it[1..]).copied().collect();
+    freed.iter().for_each(|&p| free(p));
+    let deadline = std::time::Instant::now() + core::time::Duration::from_secs(10);
+    while freed.iter().filter(is_committed).count() > freed.len() / 2 {
+        assert!(std::time::Instant::now() < deadline);
+        mi_on_thread_idle();
+        thread::yield_now();
+    }
+    (0..256).for_each(|it| _ = filled(it));
+    // SAFETY: its blocks are not used again.
+    unsafe { mi_heap_destroy(heap) };
 }

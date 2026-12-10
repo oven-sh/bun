@@ -119,7 +119,7 @@ fn write_digests(vm: &VirtualMachine, graph: &'static bun_standalone_graph::Grap
     if let Err(err) = write_replacing(path, lines.concat().as_bytes()) {
         bun_core::Output::err(
             err,
-            "failed to write the bytecode digests to <b>{}<r>",
+            bun_core::pretty_str!(stderr, "failed to write the bytecode digests to <b>{}<r>"),
             (bstr::BStr::new(path),),
         );
     }
@@ -241,7 +241,11 @@ fn write_order_file(graph: &'static bun_standalone_graph::Graph) {
             bytecode_order::write_names_of(&mut out, name, names.as_ref());
         }
         if let Err(err) = write_replacing(path, &out) {
-            bun_core::Output::err(err, "failed to write <b>{}<r>", (bstr::BStr::new(path),));
+            bun_core::Output::err(
+                err,
+                bun_core::pretty_str!(stderr, "failed to write <b>{}<r>"),
+                (bstr::BStr::new(path),),
+            );
         }
     }
     for (name, names) in module_names.iter().zip(&names) {
@@ -333,7 +337,7 @@ fn write_order_file(graph: &'static bun_standalone_graph::Graph) {
     if let Err(err) = write_replacing(path, &context.text) {
         bun_core::Output::err(
             err,
-            "failed to write the bytecode order file <b>{}<r>",
+            bun_core::pretty_str!(stderr, "failed to write the bytecode order file <b>{}<r>"),
             (bstr::BStr::new(path),),
         );
     }

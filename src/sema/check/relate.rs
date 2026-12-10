@@ -3148,6 +3148,9 @@ impl<'p, 's> Checker<'p, 's> {
             self.cut_short_again();
             return known;
         }
+        if let Some(undecided) = self.take_undecided(sym) {
+            return undecided;
+        }
         // Only a thread that isn't measuring claims or waits. See `commit::Claims` for why.
         let mut has_claim = false;
         if self.task.commits() && !self.in_variance_computation && !measures_again {
@@ -3157,6 +3160,9 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 VarianceClaim::Mine => has_claim = true,
                 VarianceClaim::Unclaimed => {}
+            }
+            if !has_claim && let Some(undecided) = self.take_undecided(sym) {
+                return undecided;
             }
         }
         let before = self.sharing_blockers();
@@ -3273,11 +3279,38 @@ impl<'p, 's> Checker<'p, 's> {
     /// Call when a measurement takes the variances of `sym` from another task. If that measured them in a cycle, it has
     /// compared marker types with variances that weren't final. A measurement that finds those comparisons can get another
     /// result.
+    ///
+    /// A recheck would get here again, until another task has measured what this one was measuring.
     #[cold]
     #[inline(never)]
-    fn discard_task_if_measured_in_cycle(&self, sym: Sym) {
-        if self.p.variances_of_cycles.lock().contains(&sym) {
-            self.task.discard_unless_first(|| false);
+    fn discard_task_if_measured_in_cycle(&mut self, sym: Sym) {
+        if self.task.was_discarded() || !self.p.variances_of_cycles.lock().contains(&sym) {
+            return;
+        }
+        self.task.discard_unless_first(|| false);
+        if self.task.was_discarded() {
+            self.undecided_variances = Vec::from_iter(self.variances_in_progress.first().copied());
+        }
+    }
+
+    /// The variances of `sym` that another task has measured, if a file before the visited one decides them. The task is
+    /// discarded then, so it only needs some variances to get to its next statement with.
+    fn take_undecided(&mut self, sym: Sym) -> Option<&'s [u8]> {
+        if !self.task.commits() || self.task.decides_variances() {
+            return None;
+        }
+        let variances = self.p.undecided_variances_of(sym)?;
+        self.discard_until_decided(sym);
+        self.variances_taken_of_cycles.insert(sym, variances);
+        Some(variances)
+    }
+
+    /// Discards the task until another one has decided the variances of `sym`.
+    #[cold]
+    fn discard_until_decided(&mut self, sym: Sym) {
+        if !self.task.was_discarded() {
+            self.task.discard_until_recheck();
+            self.undecided_variances = vec![sym];
         }
     }
 
@@ -3379,6 +3412,10 @@ impl<'p, 's> Checker<'p, 's> {
         };
         if is_decided_elsewhere && reason == Some(NotShared::Notes) && !self.task.was_discarded() {
             self.task.note_unshared_variances();
+            if depends_on_entry {
+                self.p.note_undecided_variances(&self.variances_measured);
+                self.discard_until_decided(sym);
+            }
         }
         if reason == Some(NotShared::Notes) && self.has_uncommitted_measurement_cycle {
             self.note_variances_awaiting_commit();
@@ -4980,7 +5017,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.comparisons_of_deeply_nested_types += 1;
             return Ternary::MAYBE;
         }
-        if self.is_stack_low() {
+        if self.is_stack_low() || self.rejects_comparison() {
             r.overflow = true;
             return Ternary::FALSE;
         }
@@ -5177,11 +5214,14 @@ impl<'p, 's> Checker<'p, 's> {
         self.comparisons_waiting_for_returns.push(waiting);
         let ty = self.non_circular_return_type_of_signature(sig);
         r.maybe_keys = (self.comparisons_waiting_for_returns.pop()).unwrap_or_default();
+        if !self.replaced_any_return_comparisons.is_empty() {
+            self.forget_any_return_comparisons(&r.maybe_keys);
+        }
         ty
     }
 
-    /// `relation.set(key, entry)` for a comparison that read `any` for a return type another comparison waits for. Nothing
-    /// replaces the entry, unless that one compares the same types. It's only valid for the task, which began there.
+    /// `relation.set(key, entry)` for a comparison that read `any` for a return type another comparison waits for. If that
+    /// one compares the same types, it replaces the entry. It's only valid for the task, which began there.
     #[cold]
     #[inline(never)]
     fn keep_any_return_comparison(&mut self, key: Key, result: Ternary, propagating: u8) {
@@ -5190,17 +5230,39 @@ impl<'p, 's> Checker<'p, 's> {
             _ if result.holds() => return,
             _ => FAILED,
         };
-        if !(self.comparisons_waiting_for_returns.iter()).any(|keys| keys.contains(&key)) {
-            let entries = &mut self.relations_of_this_task;
-            entries.entry(key).or_insert(entry | propagating);
+        self.insert_relation_of_this_task(key, entry | propagating);
+    }
+
+    fn insert_relation_of_this_task(&mut self, key: Key, entry: u8) {
+        let entries = &mut self.relations_of_this_task;
+        let count = entries.len();
+        entries.entry(key).or_insert(entry);
+        if entries.len() != count
+            && (self.comparisons_waiting_for_returns.iter()).any(|keys| keys.contains(&key))
+        {
+            self.replaced_any_return_comparisons.push(key);
         }
+    }
+
+    /// `waiting` have the return type they waited for, so what was stored for them until then no longer holds.
+    #[cold]
+    #[inline(never)]
+    fn forget_any_return_comparisons(&mut self, waiting: &[Key]) {
+        let entries = &mut self.relations_of_this_task;
+        self.replaced_any_return_comparisons.retain(|key| {
+            let is_replaced = waiting.contains(key);
+            if is_replaced {
+                entries.remove(key);
+            }
+            !is_replaced
+        });
     }
 
     /// `relation.set(key, entry)` for a key that has no entry.
     fn insert_relation(&mut self, key: Key, entry: u8, stored: Stored) {
         self.relation_sizes[usize::from(key.2 & 0xf)] += 1;
         if self.stores_relations_per_task {
-            self.relations_of_this_task.entry(key).or_insert(entry);
+            self.insert_relation_of_this_task(key, entry);
             return;
         }
         // A task that finds a comparison of marker types doesn't measure the variances that it's part of. So they're
@@ -5407,7 +5469,12 @@ impl<'p, 's> Checker<'p, 's> {
     /// is a conditional type that was pushed later and that `last`, a conditional type too, isn't built from. No
     /// declaration names it. The comparison made it after `last`, as `Exclude<A, 3>` for the constraint of
     /// `Exclude<Exclude<A, 2>, 3>`.
-    fn is_at_least_as_new(&self, t: TypeId, last: TypeId, stacks: [&[(TypeId, u32)]; 2]) -> bool {
+    fn is_at_least_as_new(
+        &mut self,
+        t: TypeId,
+        last: TypeId,
+        stacks: [&[(TypeId, u32)]; 2],
+    ) -> bool {
         let pushed = |t: TypeId| {
             let first = |stack: &[(TypeId, u32)]| Some(stack.iter().find(|it| it.0 == t)?.1);
             stacks.into_iter().filter_map(first).min()
@@ -5420,9 +5487,19 @@ impl<'p, 's> Checker<'p, 's> {
                     matches!(self.data(t), TypeData::Cond { .. })
                         && matches!(self.data(last), TypeData::Cond { .. })
                         && pushed(t) > pushed(last)
-                        && !self.types().is_built_from(last, t)
+                        && !self.is_conditional_type_built_from(last, t)
                 }
             }
+    }
+
+    /// `Types::is_built_from`. Every comparison asks it about the same types on the stacks again.
+    fn is_conditional_type_built_from(&mut self, whole: TypeId, part: TypeId) -> bool {
+        if let Some(&known) = self.conditional_types_built_from.get(&(whole, part)) {
+            return known;
+        }
+        let is_built_from = self.types().is_built_from(whole, part);
+        (self.conditional_types_built_from).insert((whole, part), is_built_from);
+        is_built_from
     }
 
     /// Remembers what `normalized` has made of the deferred reference `t`, for `is_among_declared_aliases`.
@@ -5854,13 +5931,19 @@ impl<'p, 's> Checker<'p, 's> {
         state: u8,
     ) -> Ternary {
         if !self.is_intersection(source) {
-            return self.properties_related_to::<REPORT>(
+            // A mapped type over a type parameter that extends an array type has that array's properties.
+            let properties = is_mapped_kind(self.data(source))
+                .then(|| self.apparent_type(source))
+                .filter(|&apparent| apparent != source);
+            return self.properties_related_to_ex::<REPORT>(
                 r,
                 source,
+                properties,
                 target,
                 &[],
                 optionals_only,
                 state,
+                &mut None,
             );
         }
         let apparent = self.apparent_type(source);

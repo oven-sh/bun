@@ -172,8 +172,15 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let base = self.lower_member_base(access, object, exit);
             return Callee::without_key(self.emit_private_get(base, access), Some(base), name);
         }
+        let is_given_namespace = self.file.passes_namespace_to(access);
+        if is_given_namespace && self.file.is_awaited_import(object) {
+            return self.lower_ordinary_member_callee(access, exit, name);
+        }
         if let Some(function) = self.lower_namespace_member(access) {
-            let this = self.lower_namespace_receiver(object);
+            let this = match is_given_namespace {
+                true => self.lower_namespace_receiver(object),
+                false => self.builder.undefined(),
+            };
             return Callee::without_key(function, Some(this), name);
         }
         if let Some((function, this)) = self.lower_member_behind_getters(access) {
@@ -375,6 +382,9 @@ impl FileLowering<'_, '_, '_, '_> {
         let inner = self.skip_type_syntax(expression);
         if let Some(written) = self.written_name_of_hoisted_import(inner) {
             path.extend_from_slice(written);
+            return path.len() <= LONGEST_PATH;
+        }
+        if self.append_short_name_of_export(inner, path) {
             return path.len() <= LONGEST_PATH;
         }
         let wraps = match hir[inner].kind {

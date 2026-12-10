@@ -19,6 +19,7 @@ use bun_sema::util::SharedSort;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 
+use self::module_reads::{ModuleRead, find_module_reads};
 use super::program_reach::{TOP_LEVEL, find_parent_past_casts, is_only_read};
 use crate::builtins::id::BuiltinId;
 use crate::builtins::table::{self};
@@ -36,6 +37,7 @@ use crate::modules::{Candidates, ModuleGraph, ModuleRef, SiteAnswer};
 
 #[cfg(test)]
 mod known_regions_tests;
+mod module_reads;
 mod while_loading;
 pub(crate) use while_loading::{LoadInput, ReachWhileLoading};
 
@@ -1362,6 +1364,10 @@ impl<'a, 's> Walk<'a, 's> {
         for &function in &uses.functions {
             self.reach_function(function);
         }
+        if !uses.receivers.is_empty() && !self.reads_imports_by_name {
+            let exposed = RuntimeUses::of_exposed(&uses.receivers, self.input.platform);
+            self.reach_uses(&exposed);
+        }
     }
 
     fn reach_named_imports(
@@ -1375,35 +1381,11 @@ impl<'a, 's> Walk<'a, 's> {
         if !self.reads_imports_by_name {
             return read_by_name;
         }
-        let hir = application.hir(file);
-        for site in application.analysis(file).import_sites {
-            let Some(SiteAnswer::Module(ModuleRef::Runtime(module))) =
-                graph.find_site_answer(file, site.kind)
-            else {
-                continue;
-            };
-            let names: Option<SmallVec<[&str; 8]>> = match site.kind {
-                ImportSiteKind::Import(import)
-                    if hir[import].default.is_none()
-                        && hir[import].namespace.is_none()
-                        && hir[import].named.iter().any(|it| !hir[it].type_only) =>
-                {
-                    let read = hir[import].named.iter().filter(|&it| !hir[it].type_only);
-                    read.map(|it| {
-                        core::str::from_utf8(application.atoms.bytes(hir[it].imported)).ok()
-                    })
-                    .collect()
-                }
-                ImportSiteKind::ExportFrom(export)
-                    if !hir[export].type_only
-                        && hir[export].items.iter().any(|it| !hir[it].type_only) =>
-                {
-                    let read = hir[export].items.iter().filter(|&it| !hir[it].type_only);
-                    read.map(|it| core::str::from_utf8(application.atoms.bytes(hir[it].local)).ok())
-                        .collect()
-                }
-                _ => None,
-            };
+        for ModuleRead { module, names } in find_module_reads(application, graph, file) {
+            let names: Option<SmallVec<[&str; 8]>> = names.and_then(|names| {
+                let text_of = |name: Atom| core::str::from_utf8(application.atoms.bytes(name)).ok();
+                names.into_iter().map(text_of).collect()
+            });
             match names {
                 Some(mut names) => {
                     names.shared_sort();

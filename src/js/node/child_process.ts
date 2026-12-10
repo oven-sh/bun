@@ -681,6 +681,10 @@ function spawnSync(file, args, options?): SpawnSyncResult {
 
   return result;
 }
+const moduleToForkInExecutable: (path: string) => string | undefined = $bindgen(
+  "node_util_binding.bind.ts",
+  "moduleToForkInExecutable",
+);
 const etimedoutErrorCode: () => number = $bindgen("node_util_binding.bind.ts", "etimedoutErrorCode");
 const enobufsErrorCode: () => number = $bindgen("node_util_binding.bind.ts", "enobufsErrorCode");
 
@@ -835,7 +839,18 @@ function fork(modulePath, args: string[] | Record<string, unknown> | null = [], 
     }
   }
 
-  args = [...execArgv, modulePath, ...(args as string[])];
+  const env = options.env || process.env;
+  // With BUN_BE_BUN=1 an executable is `bun`, which takes the path of a file.
+  const ownModule =
+    typeof modulePath === "string" && options.execPath === process.execPath && !env.BUN_BE_BUN
+      ? moduleToForkInExecutable(modulePath)
+      : undefined;
+  if (ownModule) {
+    args = ["--bun-fork=" + ownModule, ...(args as string[])];
+  } else {
+    if (ownModule === "") options.env = { ...env, BUN_BE_BUN: "1" };
+    args = [...execArgv, modulePath, ...(args as string[])];
+  }
 
   if (typeof options.stdio === "string") {
     options.stdio = stdioStringToArray(options.stdio, "ipc");

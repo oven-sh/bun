@@ -1603,4 +1603,30 @@ module.exports = folder => fs.readdirSync(folder).length;
     },
     120_000,
   );
+
+  test("a file that is loaded where a variable holds no other name", async () => {
+    using dir = tempDir("aot-load-of-variable-or-path", {
+      "app/main.mjs": `import path from "node:path";
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+let file;
+if (process.env.AOT_TEST_OTHER_FILE) file = "./other.mjs";
+let data;
+if (process.env.AOT_TEST_OTHER_FILE) data = "./other.json";
+console.log((await import(file ?? path.join(import.meta.dirname, "a.mjs"))).default);
+console.log((await import(file || path.resolve(import.meta.dirname, "b.mjs"))).default);
+console.log((await import(file ? file : \`\${import.meta.dirname}/c.mjs\`)).default);
+console.log((await import(path.join(file ?? import.meta.dirname, "d.mjs"))).default);
+console.log(require(data ?? path.join(import.meta.dirname, "e.json")).name);
+`,
+      ...Object.fromEntries([..."abcd"].map(name => [`app/${name}.mjs`, `export default "${name}";\n`])),
+      "app/e.json": `{ "name": "e" }`,
+      "app/other.mjs": `export default "other";\n`,
+      "app/other.json": `{ "name": "other" }`,
+    });
+    const { plain, built, compiled } = await bothWaysIn(String(dir), "app", "./main.mjs");
+    expect(plain).toEqual({ stdout: "a\nb\nc\nd\ne\n", stderr: "", exitCode: 0 });
+    expect(compiled).toEqual(plain);
+    expect(warnings(built)).toEqual([]);
+  }, 120_000);
 });

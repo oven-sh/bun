@@ -125,7 +125,11 @@ pub(crate) fn can_be_laid_anew(pe: &[u8]) -> bool {
     read_headers(pe).is_ok_and(|headers| {
         check(pe, &headers).is_ok()
             && create_new_sections(&headers, &[]).is_ok()
-            && compute_size_of_headers(&headers, headers.sections.len()).is_ok()
+            && compute_size_of_headers(
+                &headers,
+                headers.sections.len() + slots_kept_for_a_program(&headers.sections),
+            )
+            .is_ok()
     })
 }
 
@@ -141,11 +145,11 @@ pub(crate) fn remove_ranges(
     result
 }
 
-/// Lays the data of the sections anew, behind a table that has a free slot. The table ends in front of the address of the first section.
-pub(crate) fn make_room_for_a_section_header(file: &mut PEFile) -> Result<(), Error> {
+/// Lays the data of the sections anew, behind a table that has that many free slots. The table ends in front of the address of the first section.
+pub(crate) fn make_room_for_section_headers(file: &mut PEFile, count: usize) -> Result<(), Error> {
     let headers = read_checked_headers(file)?;
     let new_sections = create_new_sections(&headers, &[])?;
-    write_sections(file, &headers, new_sections)
+    write_sections_behind_table(file, &headers, new_sections, count)
 }
 
 /// The holes that an earlier cut has left are zeros in the file again, each in the section that it was cut out of, and their slots
@@ -187,9 +191,20 @@ fn read_checked_headers(file: &mut PEFile) -> Result<Headers, Error> {
 fn write_sections(
     file: &mut PEFile,
     headers: &Headers,
-    mut new_sections: Vec<NewSection>,
+    new_sections: Vec<NewSection>,
 ) -> Result<(), Error> {
-    let mut bytes = write_image(&file.data, headers, &mut new_sections)?;
+    let free_slots = slots_kept_for_a_program(&headers.sections);
+    write_sections_behind_table(file, headers, new_sections, free_slots)
+}
+
+fn write_sections_behind_table(
+    file: &mut PEFile,
+    headers: &Headers,
+    mut new_sections: Vec<NewSection>,
+    free_slots: usize,
+) -> Result<(), Error> {
+    let size_of_headers = compute_size_of_headers(headers, new_sections.len() + free_slots)?;
+    let mut bytes = write_image(&file.data, headers, &mut new_sections, size_of_headers)?;
     update_debug_directory(&mut bytes, headers, &new_sections)?;
     file.data = bytes;
     file.num_sections = new_sections.len() as u16;
@@ -788,15 +803,10 @@ fn count_free_slots(headers: &Headers, section_count: usize) -> usize {
 
 // The section of a program takes the place of the one that is there.
 fn slots_kept_for_a_program(sections: &[SectionHeader]) -> usize {
-    usize::from(
-        !sections
-            .iter()
-            .any(|section| section.name == pe::BUN_SECTION_NAME),
-    )
+    usize::from(!sections.iter().any(pe::is_payload_section))
 }
 
-fn compute_size_of_headers(headers: &Headers, section_count: usize) -> Result<u32, Error> {
-    let slot_count = section_count + slots_kept_for_a_program(&headers.sections);
+fn compute_size_of_headers(headers: &Headers, slot_count: usize) -> Result<u32, Error> {
     let table_size = size_of::<SectionHeader>() * slot_count;
     let table_end = to_u32((headers.layout.section_headers_offset + table_size) as u64)?;
     let size_of_headers = align_up_u32(table_end, headers.optional.file_alignment)?
@@ -830,10 +840,10 @@ fn write_image(
     pe: &[u8],
     headers: &Headers,
     new_sections: &mut [NewSection],
+    size_of_headers: u32,
 ) -> Result<Vec<u8>, Error> {
     let layout = headers.layout;
     let file_alignment = headers.optional.file_alignment;
-    let size_of_headers = compute_size_of_headers(headers, new_sections.len())?;
     let file_size = assign_raw_data_pointers(new_sections, size_of_headers, file_alignment)?;
 
     let mut bytes = vec![0u8; file_size as usize];

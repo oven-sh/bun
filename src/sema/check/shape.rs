@@ -1923,8 +1923,9 @@ impl<'p, 's> Checker<'p, 's> {
                 Some((resolved, MapperId::IDENTITY))
             }
             TypeData::Tuple { flags, .. } => {
-                self.count_instantiation_of_tuple_base_type(flags);
-
+                if !self.tuples_with_known_length.contains(&ty) {
+                    self.count_instantiation_of_tuple_base_type(flags, 1);
+                }
                 self.tuple_members(ty, ty)
             }
             // Its properties. See `structured_members`.
@@ -3242,7 +3243,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let Some(members) = members else { return };
         // Nothing that uses them is kept, and in a long chain of base types they'd take gigabytes.
-        if self.waits_for_last_round() {
+        if self.rejects_every_query() {
             return;
         }
         let mapper = members.mapper;
@@ -5315,6 +5316,40 @@ impl<'p, 's> Checker<'p, 's> {
         }
     }
 
+    /// `createTupleTargetType`: the type of `length` in a tuple type.
+    fn length_of_elements(&mut self, flags: &[ElemFlags]) -> TypeId {
+        let fixed = Self::fixed_length(flags);
+        if fixed != flags.len() {
+            return TypeId::NUMBER;
+        }
+        // The minimum length is the number of required elements, regardless of their positions.
+        let min = flags
+            .iter()
+            .filter(|f| f.contains(ElemFlags::REQUIRED))
+            .count();
+        let lengths: SmallVec<[TypeId; 4]> = (min..=fixed)
+            .map(|n| self.number_literal(n as f64, false))
+            .collect();
+        self.union(&lengths)
+    }
+
+    /// The type of `length` in `ty`, if that's a tuple type whose members aren't known. A type that counts requests the
+    /// length of one tuple type after another, and their members would take time and memory.
+    pub(super) fn type_of_tuple_length(&mut self, ty: TypeId) -> Option<TypeId> {
+        let TypeData::Tuple { flags, .. } = self.data(ty) else {
+            return None;
+        };
+        if !self.unresolved_members.is_empty() || self.p.members.get(&self.task, &ty).is_some() {
+            return None;
+        }
+        // Types that count reach the limit where they do in TypeScript if the index infos aren't included, and earlier if they
+        // are.
+        if self.tuples_with_known_length.insert(ty) {
+            self.count_instantiation_of_tuple_base_type(flags, 0);
+        }
+        Some(self.length_of_elements(flags))
+    }
+
     /// `createTupleTargetType`, and the members `resolveObjectTypeMembers` inherits from `Array`,
     /// in which `this` is the tuple, or the type that represents it.
     fn build_tuple_shape(
@@ -5360,20 +5395,7 @@ impl<'p, 's> Checker<'p, 's> {
                 name_type: TypeId::UNRESOLVED,
             });
         }
-        let length = if fixed == flags.len() {
-            // `createTupleTargetType`: the minimum length is the number of required elements,
-            // regardless of their positions.
-            let min = flags
-                .iter()
-                .filter(|f| f.contains(ElemFlags::REQUIRED))
-                .count();
-            let lengths: SmallVec<[TypeId; 4]> = (min..=fixed)
-                .map(|n| self.number_literal(n as f64, false))
-                .collect();
-            self.union(&lengths)
-        } else {
-            TypeId::NUMBER
-        };
+        let length = self.length_of_elements(flags);
         b.add(Prop {
             name: known::length,
             flags: if readonly {
@@ -6476,7 +6498,7 @@ impl<'p, 's> Checker<'p, 's> {
             if !INSTANTIATES_FUNCTIONS && self.skip_instantiation_of_function(base, mapper) {
                 return base;
             }
-            self.type_of_instantiated_symbol(base, mapper)
+            self.type_of_instantiated_symbol(prop.name, base, mapper)
         } else {
             base
         };
@@ -8670,7 +8692,11 @@ impl<'p, 's> Checker<'p, 's> {
             for &member in members.iter() {
                 if self.is_instantiable(member) {
                     let apparent = self.apparent_type(member);
-                    has_union |= self.is_union(apparent);
+                    let is_union = self.is_union(apparent);
+                    has_union |= is_union;
+                    if !is_union && matches!(self.data(member), TypeData::Cond { .. }) {
+                        self.members(apparent);
+                    }
                 }
             }
             // A union's properties are created when they're listed, each with the types of the properties it combines,

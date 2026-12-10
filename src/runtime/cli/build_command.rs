@@ -1173,29 +1173,34 @@ impl BuildCommand {
                 writer.splat_byte_all(b' ', 2)?;
 
                 if Output::enable_ansi_colors_stdout() {
-                    writer.write_all(&Output::pretty_fmt::<true>(match f.output_kind {
-                        options::OutputKind::EntryPoint => "<blue>",
-                        options::OutputKind::Chunk => "<cyan>",
+                    let color = match f.output_kind {
+                        options::OutputKind::EntryPoint => bun_core::pretty_fmt!("<blue>", true),
+                        options::OutputKind::Chunk => bun_core::pretty_fmt!("<cyan>", true),
                         options::OutputKind::Asset
                             if super::compile_command::is_declaration_file(f) =>
                         {
-                            "<d>"
+                            bun_core::pretty_fmt!("<d>", true)
                         }
                         options::OutputKind::Asset if super::compile_command::is_typed_file(f) => {
-                            "<d>"
+                            bun_core::pretty_fmt!("<d>", true)
                         }
-                        options::OutputKind::Asset => "<magenta>",
-                        options::OutputKind::Sourcemap => "<d>",
-                        options::OutputKind::Bytecode => "<d>",
+                        options::OutputKind::Asset => bun_core::pretty_fmt!("<magenta>", true),
+                        options::OutputKind::Sourcemap => bun_core::pretty_fmt!("<d>", true),
+                        options::OutputKind::Bytecode => bun_core::pretty_fmt!("<d>", true),
                         options::OutputKind::ModuleInfo
                         | options::OutputKind::BuiltinBytecode
                         | options::OutputKind::BytecodeStringTable
                         | options::OutputKind::BytecodePayload
                         | options::OutputKind::ModuleInfoStringTable
-                        | options::OutputKind::PrelinkedModuleGraph => "<d>",
+                        | options::OutputKind::PrelinkedModuleGraph => {
+                            bun_core::pretty_fmt!("<d>", true)
+                        }
                         options::OutputKind::MetafileJson
-                        | options::OutputKind::MetafileMarkdown => "<green>",
-                    }))?;
+                        | options::OutputKind::MetafileMarkdown => {
+                            bun_core::pretty_fmt!("<green>", true)
+                        }
+                    };
+                    writer.write_all(color.as_bytes())?;
                 }
 
                 writer.write_all(rel_path)?;
@@ -1207,7 +1212,7 @@ impl BuildCommand {
                         _ => usize::MAX,
                     };
                     if f.size > warn_threshold {
-                        writer.write_all(&Output::pretty_fmt::<true>("<yellow>"))?;
+                        writer.write_all(bun_core::pretty_fmt!("<yellow>", true).as_bytes())?;
                     } else {
                         writer.write_all(b"\x1b[0m")?;
                     }

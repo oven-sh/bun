@@ -706,6 +706,7 @@ fn names_paths(analysis: &FileAnalysis<'_>) -> bool {
         || !analysis.patterns_ruled_out.is_empty()
         || !analysis.reads_below_working_folder.is_empty()
         || !analysis.named_paths.is_empty()
+        || !analysis.kept_paths.is_empty()
 }
 
 fn warn_about_unembedded_reads(
@@ -944,8 +945,79 @@ fn warn_about_unembedded_reads(
             }
         }
     }
+    warn_about_kept_paths(
+        diagnostics,
+        view,
+        graph,
+        left_out,
+        project_root,
+        provider,
+        &files_that_name_paths,
+        &folders_entered,
+    );
     if lists_files {
         named_files.describe(diagnostics, view, project_root, provider, noted);
+    }
+}
+
+/// Files that the project names for later, where some function of the program reads a path that isn't known:
+/// `const file = path.join(import.meta.dirname, "a.txt"); read(isShort ? file : other)`.
+#[allow(clippy::too_many_arguments)] // what its caller has
+fn warn_about_kept_paths(
+    diagnostics: &mut Diagnostics,
+    view: ProgramView<'_, '_>,
+    graph: &ModuleGraph,
+    left_out: &LeftOutCode,
+    project_root: &[u8],
+    provider: &dyn SourceProvider,
+    files_that_name_paths: &[FileId],
+    folders_entered: &[Vec<u8>],
+) {
+    let files = view.files();
+    let mut kept: Vec<(FileId, ExprId, Vec<u8>)> = Vec::new();
+    for &file in files_that_name_paths {
+        let analysis = files.analysis(file);
+        let module = files.module(file).file_name();
+        for &(operand, path) in analysis.kept_paths {
+            let path = from_argument(parent_directory(module), files.atoms.bytes(path));
+            if files.by_path.get(&path).is_none()
+                && provider.is_own_module_of_project(to_native(module))
+                && provider.is_embeddable_only_by_asset(to_native(module), to_native(&path))
+                && !is_in_left_out_code(files, left_out, file, operand)
+            {
+                kept.push((file, operand, path));
+            }
+        }
+    }
+    let reads_unknown_path = |file: FileId| {
+        let analysis = files.analysis(file);
+        !analysis.unknown_path_reads.is_empty() || !analysis.reading_functions.is_empty()
+    };
+    if kept.is_empty()
+        || !files
+            .compiled_files()
+            .iter()
+            .any(|&it| reads_unknown_path(it))
+    {
+        return;
+    }
+    let mut known: FxHashSet<Vec<u8>> = collect_paths_created(files).into_iter().collect();
+    for &file in files_that_name_paths {
+        let reads = list_file_reads(files, graph, folders_entered, file);
+        known.extend(reads.into_iter().map(|it| it.path));
+        let folder = parent_directory(files.module(file).file_name());
+        let passed = files.analysis(file).named_paths.iter();
+        let passed = passed.filter(|it| it.is_needed_on_disk || it.is_passed_to_package);
+        known.extend(passed.map(|it| from_argument(folder, files.atoms.bytes(it.path))));
+    }
+    for (file, operand, path) in kept {
+        if !known.insert(path.clone()) {
+            continue;
+        }
+        let span = Span::of_node(files.hir(file), file, NodeData::Expr(operand));
+        let name = compute_display_path(project_root, to_native(&path));
+        let warning = Diagnostic::new(Code::NamedPathNotEmbedded, Some(span), &[&name]);
+        diagnostics.add(Some(view), warning);
     }
 }
 
@@ -1740,6 +1812,9 @@ impl Build<'_> {
                     admits_inspector: self.options.aot.admits_inspector,
                     isolates_code_from_disk: self.options.aot.isolates_code_from_disk,
                     mocks_any_module: contents.mocks_any_module || contents.stores_loader_functions,
+                    calls_pass_namespaces: self.options.load.runs_tests
+                        || self.options.aot.runs_in_place
+                        || contents.mocks_any_module,
                     makes_executable: !self.options.load.runs_tests
                         && !self.options.aot.runs_in_place,
                     files_started_by_runner: &files_started_by_runner,
@@ -1791,6 +1866,9 @@ impl Build<'_> {
                 finish_modules(&mut graph, &reached, &left_out.files);
                 if reached.stores_loader_function {
                     graph.set_computed_names_ask_loader_functions();
+                }
+                if let Some(functions) = &reached.functions_given_namespaces {
+                    graph.set_functions_given_namespaces(functions.clone());
                 }
                 steps.end_with(|| format!("{project_name}: finish modules"));
                 if !self.options.load.runs_tests {

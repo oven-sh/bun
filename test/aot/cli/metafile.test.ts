@@ -334,6 +334,26 @@ import("./client/late").then(it => it.late());
   );
 
   test(
+    "--splitting: an import() of an HTML page names its file",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-metafile-split-page", {
+          "main.ts": `import page from "./page.html";\nconsole.log(typeof page);\n`,
+          "page.html": `<script type="module" src="./app.ts"></script>\n`,
+          "app.ts": `import("./late").then(it => console.log(it.late));\n`,
+          "late.ts": `export const late = 1;\n`,
+        });
+        const folder = String(dir);
+        const flags = ["--compile", "--aot", "--splitting", "--metafile=aot.json"];
+        built(await bun(folder, "build", ...flags, "--outfile", "app", "main.ts"));
+        expect(read(join(folder, "aot.json")).inputs["app.ts"].imports).toEqual([
+          { path: "late.ts", kind: "dynamic-import", original: "./late" },
+        ]);
+      }),
+    buildLimit,
+  );
+
+  test(
     "the import of an HTML page has the kind that the build without --aot gives it",
     () =>
       slot(async () => {

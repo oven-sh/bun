@@ -572,7 +572,7 @@ impl PEFile {
 
     /// Adds the payload, behind its length, as the last section. `code`: where it holds compiled code. The pages that do
     /// are a section of their own then, and executable; in a file whose table of sections has no room for that, the one
-    /// section is. On x64 the code gets unwind information too, where the exception directory has room for a row.
+    /// section is. On x64 the code gets unwind information too.
     pub fn add_bun_section(
         &mut self,
         data_to_embed: &[u8],
@@ -615,15 +615,14 @@ impl PEFile {
         };
         let code = code.filter(|code| !code.is_empty() && code.end <= data_to_embed.len() as u64);
         let row = match code {
-            Some(code) => crate::pe_unwind::RoomForRow::find(&self.data)?.zip(Some(code)),
+            Some(code) => crate::pe_unwind::NewRow::plan(&self.data)?.zip(Some(code)),
             None => None,
         };
         let record_offset = align_up_u32(payload_len, 4)?;
         let mut size = payload_len;
-        if row.is_some() {
-            size = record_offset
-                .checked_add(crate::pe_unwind::RECORD.len() as u32)
-                .ok_or(Error::Overflow)?;
+        if let Some((row, _)) = &row {
+            let row_size = u32::try_from(row.size()).map_err(|_| Error::Overflow)?;
+            size = record_offset.checked_add(row_size).ok_or(Error::Overflow)?;
             if let Some(last) = payload_sections.last_mut() {
                 last.range.end = size;
             }
@@ -689,12 +688,12 @@ impl PEFile {
         // 9. Update headers
         self.get_pe_header_mut()?.number_of_sections = self.num_sections;
 
-        if let Some((room, code)) = row {
-            let record = &mut self.data[new_raw_usize + record_offset as usize..];
-            record[..crate::pe_unwind::RECORD.len()].copy_from_slice(&crate::pe_unwind::RECORD);
+        if let Some((row, code)) = row {
             let address_of = |offset: u64| new_va + 8 + offset as u32;
             let code = address_of(code.start)..address_of(code.end);
-            room.write(&mut self.data, code, new_va + record_offset)?;
+            let end = new_va + record_offset;
+            let end_in_file = new_raw_usize + record_offset as usize;
+            row.write(&mut self.data, code, end, end_in_file)?;
         }
 
         let opt_after = self.get_optional_header_mut()?;
@@ -710,6 +709,15 @@ impl PEFile {
         // 10. Recompute checksum (recommended)
         self.recompute_pe_checksum()?;
         Ok(())
+    }
+
+    /// Returns whether the file has changed.
+    pub fn write_payload_row(&mut self, row: &crate::pe_unwind::PayloadRow) -> Result<bool, Error> {
+        let has_changed = row.write(&mut self.data)?;
+        if has_changed {
+            self.recompute_pe_checksum()?;
+        }
+        Ok(has_changed)
     }
 
     /// Set the Windows subsystem field in the optional header. Does not recompute the checksum.

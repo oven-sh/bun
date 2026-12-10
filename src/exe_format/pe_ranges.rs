@@ -23,7 +23,7 @@ const IMAGE_SCN_CNT_UNINITIALIZED_DATA: u32 = 0x0000_0080;
 const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 const IMAGE_FILE_MACHINE_ARM64: u16 = 0xaa64;
-const IMAGE_DIRECTORY_ENTRY_EXCEPTION: usize = 3;
+pub(crate) const IMAGE_DIRECTORY_ENTRY_EXCEPTION: usize = 3;
 const IMAGE_DIRECTORY_ENTRY_SECURITY: usize = 4;
 const IMAGE_DIRECTORY_ENTRY_BASERELOC: usize = 5;
 const IMAGE_DIRECTORY_ENTRY_DEBUG: usize = 6;
@@ -32,7 +32,7 @@ const DEBUG_ENTRY_SIZE_OF_DATA: usize = 16;
 const DEBUG_ENTRY_ADDRESS_OF_RAW_DATA: usize = 20;
 const DEBUG_ENTRY_POINTER_TO_RAW_DATA: usize = 24;
 const RELOCATION_BLOCK_HEADER_SIZE: usize = 8;
-const AMD64_FUNCTION_ENTRY_SIZE: usize = 12;
+pub(crate) const AMD64_FUNCTION_ENTRY_SIZE: usize = 12;
 const ARM64_FUNCTION_ENTRY_SIZE: usize = 8;
 const ARM64_PACKED_RECORD_FLAGS: u32 = 3;
 
@@ -55,9 +55,9 @@ struct RelocationBlock {
 }
 
 /// What the exception directory names: for each function, ascending, where it begins and how it is unwound.
-struct FunctionTable {
-    file_range: Range<usize>,
-    architecture: Architecture,
+pub(crate) struct FunctionTable {
+    pub(crate) file_range: Range<usize>,
+    pub(crate) architecture: Architecture,
 }
 
 pub(crate) fn architecture(pe: &[u8]) -> Result<Architecture, Error> {
@@ -236,7 +236,7 @@ fn to_u32(value: u64) -> Result<u32, pe::Error> {
     u32::try_from(value).map_err(|_| pe::Error::Overflow)
 }
 
-fn effective_virtual_size(section: &SectionHeader) -> u32 {
+pub(crate) fn effective_virtual_size(section: &SectionHeader) -> u32 {
     if section.virtual_size == 0 {
         section.size_of_raw_data
     } else {
@@ -675,7 +675,7 @@ fn function_entry_size(architecture: Architecture) -> usize {
     }
 }
 
-fn find_function_table(headers: &Headers) -> Result<Option<FunctionTable>, pe::Error> {
+pub(crate) fn find_function_table(headers: &Headers) -> Result<Option<FunctionTable>, pe::Error> {
     let directory = find_directory(headers, IMAGE_DIRECTORY_ENTRY_EXCEPTION);
     let (Some(directory), Ok(architecture)) = (directory, architecture_of(headers)) else {
         return Ok(None);

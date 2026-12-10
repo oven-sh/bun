@@ -16,6 +16,8 @@ use bun_core::unfinished_file::UnfinishedFile;
 use bun_core::{Environment, Output};
 use bun_core::{String as BunString, StringPointer, ZStr};
 use bun_exe_format::mapped_file::FileBytes;
+#[cfg(windows)]
+use bun_exe_format::pe_unwind::PayloadRow;
 use bun_exe_format::{macho as bun_macho, pe as bun_pe};
 use bun_options_types::bundle_enums::{Format, WindowsOptions};
 pub use bun_options_types::standalone_path::is_bun_standalone_file_path;
@@ -3059,6 +3061,28 @@ fn place_of_image(
     }
 }
 
+/// Resources that have grown move the sections behind them.
+#[cfg(windows)]
+fn write_unwind_row(executable: &path::Path, row: &PayloadRow) -> bool {
+    let read = || {
+        let bytes = bun_sys::File::read_from(Fd::cwd(), executable.as_bytes()).ok()?;
+        bun_pe::PEFile::init(&bytes).ok()
+    };
+    let Some(mut file) = read() else {
+        return false;
+    };
+    match file.write_payload_row(row) {
+        Ok(true) => {}
+        unchanged => return unchanged.is_ok(),
+    }
+    bun_sys::File::openat(Fd::cwd(), executable.as_bytes(), bun_sys::O::WRONLY, 0).is_ok_and(
+        |output| {
+            let mut writer = bun_sys::FileWriter(output.fd());
+            file.write(&mut writer).is_ok()
+        },
+    )
+}
+
 /// In `root_dir`, or absolute where that's the working directory, which may change while the executable is written.
 fn output_path(root_dir: Fd, outfile: &[u8]) -> bun_sys::Result<path::Path> {
     // Off Windows the caller has opened its folder as `root_dir`.
@@ -3240,6 +3264,9 @@ pub fn to_executable(
             || windows_options.copyright.is_some()
         {
             // The file has been moved to dest_path
+            let unwind_row = bun_sys::File::read_from(Fd::cwd(), output_path.as_bytes())
+                .ok()
+                .and_then(|bytes| PayloadRow::find(&bytes));
             if let Err(e) = windows::rescle::set_windows_metadata(
                 &dest_w,
                 windows_options.icon.as_deref(),
@@ -3252,6 +3279,12 @@ pub fn to_executable(
                 return Ok(CompileResult::fail_fmt(format_args!(
                     "Failed to set Windows metadata: {}",
                     e
+                )));
+            }
+            if unwind_row.is_some_and(|row| !write_unwind_row(&output_path, &row)) {
+                return Ok(CompileResult::fail_fmt(format_args!(
+                    "Failed to update the unwind information of {}",
+                    bstr::BStr::new(output_path.as_bytes())
                 )));
             }
         }

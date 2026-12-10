@@ -21,7 +21,7 @@ pub mod macho_types;
 pub mod mapped_file;
 pub mod pe;
 pub mod pe_ranges;
-mod pe_unwind;
+pub mod pe_unwind;
 pub mod section;
 
 pub use error::{Error, Result};

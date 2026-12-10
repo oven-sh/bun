@@ -790,6 +790,10 @@ impl<'s> Program<'s> {
         let mut table = claims.table.lock();
         {
             let mut serial = self.serial_variances.lock();
+            // If another task has measured one of them differently, those that depend on it are different too.
+            let conflicts =
+                |&(sym, own): &(Sym, &[u8])| serial.get(&sym).is_some_and(|it| *it != own);
+            let may_share = may_share && !measured.iter().any(conflicts);
             for &(sym, variances) in measured {
                 match serial.get(&sym) {
                     Some(&first) if first == variances => {}
@@ -974,13 +978,16 @@ impl<'s> Checker<'_, 's> {
         let hidden_since = numbers.hidden_since.lock().get(&file.0).copied();
         let (ranks, began) = (numbers.ranks.lock(), numbers.began.lock());
         let seen = ranks.len().min(view.snapshot_of(file) as usize + 1);
-        let is_found = |commit: u32| {
-            (commit as usize + 1..seen).any(|at| {
-                may_reach(ranks[at]) && hidden_since.is_none_or(|hidden| began[at] <= hidden)
-            })
+        let is_reached = |at: usize| {
+            may_reach(ranks[at]) && hidden_since.is_none_or(|hidden| began[at] <= hidden)
         };
-        let found = noted.iter().filter(|&&(_, commit)| is_found(commit));
-        found.map(|it| it.0).collect()
+        let first = noted.values().map(|&commit| commit as usize + 1).min();
+        let mut later = first.unwrap_or(seen)..seen;
+        let Some(last) = later.rfind(|&at| is_reached(at)) else {
+            return Vec::new();
+        };
+        let found = noted.iter().filter(|it| (*it.1 as usize) < last);
+        found.map(|it| *it.0).collect()
     }
 
     /// True if no task can report another error in a type of `file`, which only `file` and the files that import it can
@@ -1191,6 +1198,7 @@ impl<'s> Checker<'_, 's> {
                 self.instantiations_up_to_a_limit.clear();
                 self.mapped_constraints_up_to_a_limit.clear();
                 self.members_up_to_a_limit.clear();
+                self.property_types_up_to_a_limit.clear();
                 let hits = self.instantiation_limit_hits;
                 self.instantiate(ty, mapper);
                 self.instantiations_spent_on_refused += u64::from(self.instantiation_count);
@@ -1217,6 +1225,7 @@ impl<'s> Checker<'_, 's> {
         self.instantiations_up_to_a_limit.clear();
         self.mapped_constraints_up_to_a_limit.clear();
         self.members_up_to_a_limit.clear();
+        self.property_types_up_to_a_limit.clear();
         match has_computed {
             true => RefusedInstantiations::Computed,
             false => RefusedInstantiations::StillRefused,
@@ -1427,8 +1436,9 @@ impl<'s> Checker<'_, 's> {
         }
         if !self.nodes_deferred_in_earlier_files.is_empty() {
             let mut noted = p.nodes_deferred_by_later_files.lock();
-            for (file, e) in self.nodes_deferred_in_earlier_files.drain(..) {
-                noted.entry(file).or_default().push((e, number));
+            for (file, e) in self.nodes_deferred_in_earlier_files.drain() {
+                let first = noted.entry(file).or_default().entry(e).or_insert(number);
+                *first = number.min(*first);
             }
         }
         p.commits.numbers.ranks.lock().push(rank);
@@ -1492,9 +1502,11 @@ impl<'s> Checker<'_, 's> {
 }
 
 impl<'p, 's> Checker<'p, 's> {
-    /// Drops the checker after `end_task_after_commits`. Returns what `Program::checker_reusing` can reuse.
-    pub fn into_spare(self: Box<Self>) -> Box<Spare<'s>> {
-        let mut spare = Box::new(Spare {
+    /// Drops the checker, except for what another one can reuse. It's a lot of code, and whatever drops one where it goes out of
+    /// scope has a copy.
+    #[inline(never)]
+    fn take_apart(self: Box<Self>) -> Box<Spare<'s>> {
+        Box::new(Spare {
             task: self.task,
             task_facts: self.task_facts,
             simplified: self.simplified,
@@ -1505,7 +1517,17 @@ impl<'p, 's> Checker<'p, 's> {
             apparent_types_of_intersections: self.apparent_types_of_intersections,
             aot_answers: self.aot_answers,
             spare_of_probes: self.spare_of_probes,
-        });
+        })
+    }
+
+    /// Drops the checker.
+    pub fn end(self: Box<Self>) {
+        drop(self.take_apart());
+    }
+
+    /// Drops the checker after `end_task_after_commits`. Returns what `Program::checker_reusing` can reuse.
+    pub fn into_spare(self: Box<Self>) -> Box<Spare<'s>> {
+        let mut spare = self.take_apart();
         spare.task_facts.clear();
         spare.simplified.iter_mut().for_each(|map| map.clear());
         spare.reduced_unions.clear();
@@ -1588,12 +1610,13 @@ mod tests {
 
     #[test]
     fn sorted_keys_find_members() {
-        let held: Vec<(u32, u64)> = (0..1000).map(|at| (at % 7, u64::from(at) * 3)).collect();
+        const KEYS: u32 = if cfg!(miri) { 100 } else { 1000 };
+        let held: Vec<(u32, u64)> = (0..KEYS).map(|at| (at % 7, u64::from(at) * 3)).collect();
         let keys = SortedKeys::new(held.clone());
         for key in with_hashes(held) {
             assert!(keys.contain_any(&[key]));
         }
-        let absent: Vec<(u32, u64)> = (0..1000)
+        let absent: Vec<(u32, u64)> = (0..KEYS)
             .map(|at| (at % 7, u64::from(at) * 3 + 1))
             .collect();
         assert!(!keys.contain_any(&with_hashes(absent)));
@@ -1603,10 +1626,12 @@ mod tests {
 
     #[test]
     fn filter_rejects_absent_keys() {
-        let hashes = |from: u32| (from..from + 4096).map(|at| KeyFilter::hash(&[at % 9, at, 1]));
-        let filter = KeyFilter::new(4096, hashes(0));
+        const KEYS: usize = if cfg!(miri) { 512 } else { 4096 };
+        let hashes =
+            |from: u32| (from..from + KEYS as u32).map(|at| KeyFilter::hash(&[at % 9, at, 1]));
+        let filter = KeyFilter::new(KEYS, hashes(0));
         assert!(hashes(0).all(|hash| filter.may_hold(hash)));
         let accepted = hashes(100_000).filter(|&hash| filter.may_hold(hash));
-        assert!(accepted.count() < 4096 / 16);
+        assert!(accepted.count() < KEYS / 16);
     }
 }

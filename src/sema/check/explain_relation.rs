@@ -735,7 +735,7 @@ impl<'p, 's> Checker<'p, 's> {
         let (mut has_heritage_clause, mut extends_entity_name, mut has_members) =
             (false, true, false);
         for &(file, decl) in self.files().decls_of(target).iter() {
-            let hir = self.hir(file);
+            let hir = &self.trees_of_any_file(file).hir;
             match decl {
                 Decl::Class(c) => {
                     let class = &hir[c];

@@ -432,6 +432,16 @@ impl Host for Virtual<'_> {
     ) -> bun_sema::hir::File<'s> {
         self.disk.parse(arena, path, text, atoms, options)
     }
+    fn parse_head<'s>(
+        &self,
+        arena: &'s bun_sema::session::Arena,
+        path: &[u8],
+        text: &[u8],
+        atoms: &bun_sema::atom::Interner<'s>,
+        options: bun_sema::resolve::ParseOptions,
+    ) -> Option<bun_sema::hir::File<'s>> {
+        self.disk.parse_head(arena, path, text, atoms, options)
+    }
     fn parse_package_json(&self, arena: &bun_sema::session::Arena, text: &[u8]) -> Option<Json> {
         self.disk.parse_package_json(arena, text)
     }
@@ -1835,7 +1845,7 @@ fn run_one(
     declarations.retain(|it| !blocked.contains(&&it.2[..]));
     // `newCompilationResult`: in the order of the inputs, then "any unhandled outputs, ordered by
     // unit name".
-    declarations.shared_sort_by(|a, b| match (a.1, b.1) {
+    declarations.shared_sort_by_as_go(|a, b| match (a.1, b.1) {
         (true, true) => a.0.cmp(&b.0),
         (false, false) => a.2.cmp(&b.2),
         (a_is_found, _) => (!a_is_found).cmp(&a_is_found),
@@ -2357,7 +2367,7 @@ pub fn run(suite: &Suite, setup: &Setup) -> Vec<Outcome> {
         }
     });
     let mut outcomes = std::mem::take(&mut *outcomes.lock());
-    outcomes.shared_sort_by(|a, b| a.name.cmp(&b.name));
+    outcomes.shared_sort_by_as_go(|a, b| a.name.cmp(&b.name));
     outcomes
 }
 

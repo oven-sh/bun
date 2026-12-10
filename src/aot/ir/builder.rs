@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use core::ops::Range;
 
 use super::entry_parameters::EntryPosition;
@@ -108,7 +109,7 @@ impl TargetsByBlock {
             self.terminators.push((first_target, first as u32));
             let blocks = targets.iter().map(|target| target.block);
             self.places.extend(blocks.zip(first_target..));
-            self.places[first..].sort_unstable();
+            self.places[first..].sort_numbers();
         }
     }
 

@@ -2547,7 +2547,7 @@ mod posix_impl {
             })?;
             attributes.push((name.to_vec(), value));
         }
-        attributes.sort_unstable();
+        bun_sort::index_sort::sort_slice(&mut attributes);
         Ok(attributes)
     }
     pub fn ftruncate(fd: Fd, len: i64) -> Maybe<()> {

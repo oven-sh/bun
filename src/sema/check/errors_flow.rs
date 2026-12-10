@@ -144,6 +144,21 @@ impl Checker<'_, '_> {
         self.maybe_void(t) || self.is_any(t) || t.is_undefined()
     }
 
+    /// `functionHasImplicitReturn` in `checkAllCodePathsInNonVoidFunctionReturnOrThrow` for a function without a return type.
+    /// It checks the callees of the calls in comma expressions (`getEffectsSignature`), but not of other calls.
+    pub(super) fn check_calls_in_comma_expressions(&mut self, file: FileId, func: FnId) {
+        let bound = self.bound(file);
+        if !bound.has_calls_in_comma_expressions {
+            return;
+        }
+        let end = bound.fns[func.idx()].end;
+        if end.is_some() && end != UNREACHABLE {
+            let outer = self.checking_end_of.replace((file, func));
+            self.is_reachable(file, end);
+            self.checking_end_of = outer;
+        }
+    }
+
     /// `checkAllCodePathsInNonVoidFunctionReturnOrThrow`
     pub(super) fn check_all_code_paths_in_non_void_function_return_or_throw(
         &mut self,
@@ -197,6 +212,7 @@ impl Checker<'_, '_> {
         } else if self.module_options(file).no_implicit_returns {
             None
         } else {
+            self.check_calls_in_comma_expressions(file, func);
             return;
         };
         if let Some(t) = declared

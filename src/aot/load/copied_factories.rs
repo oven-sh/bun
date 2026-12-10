@@ -14,6 +14,7 @@ use bun_sema::hir::{
 };
 use bun_sema::resolve::TreeChange;
 use bun_sema::session::Arena;
+use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use std::cell::OnceCell;
@@ -164,7 +165,7 @@ impl Finder<'_, '_> {
             let mut all: Vec<(u32, u32)> = expressions
                 .map(|(index, it)| (it.pos, index as u32))
                 .collect();
-            all.sort_unstable();
+            all.sort_numbers();
             all
         });
         let first = all.partition_point(|it| it.0 < start);
@@ -824,7 +825,7 @@ fn find_called_factories<'s>(
     for stored in factories.values_mut().filter(|stored| stored.len() > 1) {
         let named = named.get_or_insert_with(|| finder.find_named_symbols());
         stored.retain(|&mut factory| !finder.is_in_unnamed_function(factory, named));
-        stored.sort_unstable_by_key(|&factory| hir[factory].start);
+        stored.sort_by_number(|&factory| hir[factory].start);
     }
     if factories.is_empty() {
         return Vec::new();

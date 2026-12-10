@@ -1,5 +1,6 @@
 //! Builds prefix codes, and describes them in the stream (RFC 7932 section 3).
 
+use bun_sort::SortByNumber;
 use core::hint::select_unpredictable;
 
 use bun_highway::brotli::{LEAF_SLACK, sort_leaves};
@@ -291,7 +292,7 @@ fn sort(unsorted: &[u64], count: usize, sorted: &mut [u64]) {
     if count > MAX_FOR_KERNEL || !sort_leaves(unsorted, count, sorted) {
         let sorted = &mut sorted[..count];
         sorted.copy_from_slice(&unsorted[..count]);
-        sorted.sort_unstable();
+        sorted.sort_numbers();
     }
 }
 

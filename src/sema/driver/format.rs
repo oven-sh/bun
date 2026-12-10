@@ -252,7 +252,7 @@ fn count_by_file<'a>(
         by_file[at].1 += 1;
     }
     // The sort is stable, so the projects stay in build order.
-    by_file.shared_sort_by(|a, b| a.0.path.cmp(&b.0.path));
+    by_file.shared_sort_by_as_go(|a, b| a.0.path.cmp(&b.0.path));
     by_file
 }
 
@@ -698,7 +698,7 @@ pub fn write_slowest_files(out: &mut Vec<u8>, report: &Report, style: &Style) {
         *time_of.entry(path).or_default() += *time;
     }
     let mut slowest: Vec<(&[u8], Duration)> = time_of.into_iter().collect();
-    slowest.shared_sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    slowest.shared_sort_by_as_go(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     slowest.truncate(SHOWN);
     if slowest.is_empty() {
         return;

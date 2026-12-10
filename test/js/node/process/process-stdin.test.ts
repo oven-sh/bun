@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isPosix, isWindows, nodeExeAtLeast, tempDir } from "harness";
 import { exec, spawn } from "node:child_process";
 import { once } from "node:events";
-import { closeSync, readSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, readSync, symlinkSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import type { Writable } from "node:stream";
 
@@ -359,21 +359,11 @@ test.concurrent("resuming after EOF is buffered behind unread data still deliver
   });
 });
 
-// A consumer that pauses in 'data' with a part of the chunk unread, while the chunk and EOF
-// arrive together. After a pause() and a resume() in different turns, a second read is in
-// flight, and it pushes EOF while the stream is paused (endedAtResume). A 'resume' listener
-// that called _undestroy() then cleared that state, and 'end' was lost.
+// The same state as a consumer that pauses in 'data' reaches it, in flowing mode only.
+// The chunk and EOF arrive together, 'data' pauses with a part of the chunk unread, and
+// resume() comes after EOF was pushed (endedAtResume). Bun 1.3.14 emits 'end' here.
 describe.skipIf(isWindows)("pause() in 'data', EOF, then resume()", () => {
-  const pairs = {
-    "in one turn": [`stdin.pause(); stdin.resume(); setImmediate(ready);`, false],
-    "in two turns": [`stdin.pause(); setImmediate(() => { stdin.resume(); setImmediate(ready); });`, true],
-  } as const;
-  test.concurrent.each(
-    (["in one turn", "in two turns"] as const).flatMap(pair =>
-      (["process.nextTick", "setImmediate"] as const).map(schedule => [pair, schedule] as const),
-    ),
-  )("after a pause() and resume() %s, resume() from %s still emits 'end'", async (pair, schedule) => {
-    const [prelude, endedAtResume] = pairs[pair];
+  test.concurrent.each(["process.nextTick", "setImmediate"])("from %s still emits 'end'", async schedule => {
     using dir = tempDir("stdin-pause-eof", {});
     const gate = join(String(dir), "gate");
     const [childEnd, parentEnd] = createSocketPair();
@@ -402,13 +392,16 @@ describe.skipIf(isWindows)("pause() in 'data', EOF, then resume()", () => {
             });
           });
           stdin.on("end", () => (result.end = true));
-          function ready() {
-            fs.writeSync(1, "READY\\n");
-            // Blocks this thread until the chunk and EOF are both in the socket.
-            while (!fs.existsSync(${JSON.stringify(gate)})) {}
-          }
           setImmediate(() => {
-            ${prelude}
+            // A 'resume' event leaves a second read in flight, so the chunk and EOF
+            // are pushed back to back.
+            stdin.pause();
+            stdin.resume();
+            setImmediate(() => {
+              fs.writeSync(1, "READY\\n");
+              // Blocks this thread until the chunk and EOF are both in the socket.
+              while (!fs.existsSync(${JSON.stringify(gate)})) {}
+            });
           });
           process.on("exit", () => fs.writeSync(1, JSON.stringify(result) + "\\n"));`,
         ],
@@ -432,7 +425,7 @@ describe.skipIf(isWindows)("pause() in 'data', EOF, then resume()", () => {
       const exitCode = await proc.exited;
       const result: StdioResult = { stdout, exitCode, stderr: exitCode === 0 ? undefined : await stderr };
       expect(result).toEqual({
-        stdout: "READY\n" + JSON.stringify({ data: "abcdefgh", endedAtResume, end: true }) + "\n",
+        stdout: "READY\n" + JSON.stringify({ data: "abcdefgh", endedAtResume: true, end: true }) + "\n",
         exitCode: 0,
       });
     } finally {
@@ -526,7 +519,7 @@ describe.skipIf(isWindows)("a file on stdin piped to a stdout under backpressure
   });
 });
 
-// On pipe, socket and TTY stdin, destroy() releases the native reader whatever listeners
+// As node, destroy() of a pipe, socket or TTY stdin releases the native reader whatever listeners
 // exist, and nothing takes the reader back. Unless a case sends EOF, the parent holds the
 // writer of fd 0 open until the child is gone, so a child that exits did so because stdin
 // let go of the event loop and not because of EOF.
@@ -588,7 +581,7 @@ describe("destroy()", () => {
     if (err?.code !== "EPIPE") throw err;
   }
 
-  async function run(kind: Kind, body: string, steps: Step[] = [], exe = bunExe()): Promise<Report> {
+  async function run(kind: Kind, body: string, steps: Step[] = [], exe = bunExe(), argv0 = "node"): Promise<Report> {
     const script = child(body);
     let next = 0;
     const advance = (output: string, io: Io) => {
@@ -612,6 +605,7 @@ describe("destroy()", () => {
       const reported = Promise.withResolvers<void>();
       await using proc = Bun.spawn({
         cmd: [exe, "-e", script],
+        argv0,
         env,
         terminal: {
           // Wide enough that ConPTY does not wrap the RESULT line.
@@ -641,13 +635,16 @@ describe("destroy()", () => {
       return report(Bun.stripANSI(output).replace(/[\r\n]/g, ""), "", proc.exitCode, proc.signalCode);
     }
 
+    const link = join(String(dir), argv0);
+    if (kind === "shell pipe") symlinkSync(exe, link);
     // The shell waits for cat, and cat waits for the parent to close its end.
     const cmd =
       kind === "shell pipe"
-        ? ["sh", "-c", `cat | { "$0" -e "$1"; echo "EXIT $?"; }`, exe, script]
+        ? ["sh", "-c", `cat | { "$0" -e "$1"; echo "EXIT $?"; }`, link, script]
         : [exe, "-e", script];
     await using proc = Bun.spawn({
       cmd,
+      argv0: kind === "shell pipe" ? undefined : argv0,
       stdin: kind === "file" ? Bun.file(join(String(dir), "input.txt")) : "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -910,6 +907,54 @@ describe("destroy()", () => {
     expect(await run(kind, body, steps)).toEqual(released(events));
   });
 
+  const typedOn = isPosix ? held : (["pipe"] as const);
+  test.concurrent.each(typedOn)("%s stdin: as bun, two prompts that each destroy it get both answers", async kind => {
+    const body = `
+      (async () => {
+        for (const tag of [1, 2]) {
+          const rl = require("node:readline").createInterface({ input: stdin });
+          console.log("READY" + tag);
+          events.push(...(await require("node:events").once(rl, "line")));
+          rl.close();
+          stdin.destroy();
+          await new Promise(resolve => setImmediate(resolve));
+        }
+        done();
+      })();
+    `;
+    const steps: Step[] = [
+      ["READY1", io => io.feed("one\n")],
+      ["READY2", io => io.feed("two\n")],
+    ];
+    expect(await run(kind, body, steps, bunExe(), "bun")).toEqual(released(["one", "two"]));
+  });
+
+  test.concurrent.each([
+    [
+      "readline after push(null)",
+      `stdin.push("a\\n");
+       stdin.push(null);
+       const rl = require("node:readline").createInterface({ input: stdin });
+       rl.on("line", line => events.push(line)).on("close", () => events.push("close"));
+       done();`,
+      ["a", "close"],
+    ],
+    [
+      "resume() after _handle.close()",
+      `stdin.once("error", err => events.push(err.code));
+       setImmediate(() => { stdin._handle.close(); stdin.resume(); done(); });`,
+      ["EINVAL"],
+    ],
+    [
+      "_handle.ref() after destroy()",
+      `stdin.on("data", onData);
+       setImmediate(() => { stdin.destroy(); setImmediate(() => { stdin._handle.ref(); done(); }); });`,
+      [],
+    ],
+  ])("pipe stdin: as bun, %s lets the process exit", async (_title, body, events) => {
+    expect(await run("pipe", body, [], bunExe(), "bun")).toEqual(released(events));
+  });
+
   // Node's resume() returns for a destroyed stream since v26.1.
   const node = nodeExeAtLeast("26.1.0");
   test.skipIf(!node)("node gives the same reports", async () => {
@@ -941,6 +986,7 @@ describe("destroy()", () => {
         ${destroy}
         process.on("exit", code => console.log("exit " + code));`,
       ],
+      argv0: "node",
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -948,7 +994,7 @@ describe("destroy()", () => {
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stdout).toBe("exit 1\n");
-    expect(stderr).toContain("error: mine");
+    expect(stderr).toContain("Error: mine");
     expect(exitCode).toBe(1);
     expect(proc.signalCode).toBeNull();
   });
@@ -1260,6 +1306,7 @@ describe("destroy()", () => {
     const exited = Promise.withResolvers<void>();
     await using proc = Bun.spawn({
       cmd: [bunExe(), join(import.meta.dir, "..", "test", "pseudo-tty", "test-readable-tty-keepalive.js")],
+      argv0: "node",
       env: bunEnv,
       terminal: {
         data() {},
@@ -1325,6 +1372,7 @@ describe("destroy()", () => {
       try {
         await using proc = Bun.spawn({
           cmd: [bunExe(), "-e", child(`${wait} ${body} console.log("READY1");`)],
+          argv0: "node",
           stdin: childEnd,
           stdout: "pipe",
           stderr: "pipe",

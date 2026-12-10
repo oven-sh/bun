@@ -11,6 +11,7 @@
 #include "DLHandleMap.h"
 #include "WebCoreJSBuiltins.h"
 #include "v8/node.h"
+#include "SharedNative.h"
 
 // Include the CMake-generated dependency versions header
 #include "bun_dependency_versions.h"
@@ -491,6 +492,8 @@ using Library = std::unique_ptr<std::remove_pointer_t<Bun::DLHandleMap::DLHandle
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((minsize)), (JSC::JSGlobalObject * globalObject_, JSC::CallFrame* callFrame))
 {
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(NativeAddons, Process_functionDlopen);
+    if (Bun::throwIfSpawnedThread(globalObject_, "A native addon"_s)) [[unlikely]]
+        return {};
     Zig::GlobalObject* globalObject = static_cast<Zig::GlobalObject*>(globalObject_);
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     auto& vm = JSC::getVM(globalObject);
@@ -1045,6 +1048,8 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionHRTimeBigInt, (JSC::JSGlobalObject * gl
 
 JSC_DEFINE_HOST_FUNCTION(Process_functionChdir, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
+    if (Bun::throwIfSpawnedThread(globalObject, "process.chdir()"_s)) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -1061,6 +1066,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionChdir, (JSC::JSGlobalObject * globalObj
     auto* processObject = defaultGlobalObject(globalObject)->processObject();
     // Node clears its cwd cache on chdir (does_own_process_state.js) and lets
     // the next process.cwd() re-query the OS - do not re-populate it here.
+    JSC::CellLocker locker { processObject };
     processObject->clearCachedCwd();
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(result));
 }
@@ -1632,13 +1638,14 @@ static int listenerCountForSignal(EventEmitter& eventEmitter, const Identifier& 
     return listenerCount;
 }
 
-static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& eventName, bool isAdded)
+// `isLate`: another thread made the change, and there can have been more since.
+static void updateSourcesOfEvents(EventEmitter& eventEmitter, const Identifier& eventName, bool isAdded, bool isLate)
 {
     if (Bun__isMainThreadVM()) {
         if (eventName == "memoryPressure") {
             auto* global = eventEmitter.scriptExecutionContext()->globalObject();
             if (isAdded) {
-                if (eventEmitter.listenerCount(eventName) == 1) {
+                if (isLate || eventEmitter.listenerCount(eventName) == 1) {
                     Bun__MemoryPressure__install(global);
                 }
             } else if (eventEmitter.listenerCount(eventName) == 0) {
@@ -1659,7 +1666,7 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
             auto totalListenerCount = messageListenerCount + disconnectListenerCount;
             if (isAdded) {
                 if (Bun__GlobalObject__hasIPC(global)
-                    && totalListenerCount == 1) {
+                    && (isLate ? totalListenerCount >= 1 : totalListenerCount == 1)) {
                     JSC::callRemovable<Bun::Feature::Ipc, JSC::RemovedFeatureStub::ReturnDefault, Bun__ensureProcessIPCInitialized>(global);
                     Bun__refChannelUnlessOverridden(global);
                     global->processObject()->releaseChannelEvents();
@@ -1724,6 +1731,23 @@ static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& e
             }
         }
     }
+}
+
+static void onDidChangeListeners(EventEmitter& eventEmitter, const Identifier& eventName, bool isAdded)
+{
+    if (!Bun::isSpawnedThread(defaultGlobalObject()->vm())) [[likely]]
+        return updateSourcesOfEvents(eventEmitter, eventName, isAdded, false);
+
+    const String& name = eventName.string();
+    if (eventName.isSymbol() || !(name.startsWith("SIG"_s) || name == "message"_s || name == "disconnect"_s || name == "memoryPressure"_s))
+        return;
+    Bun::postToThreadOf(defaultGlobalObject(), [name = name.isolatedCopy()] {
+        auto* globalObject = defaultGlobalObject();
+        EventEmitter& eventEmitter = globalObject->processObject()->wrapped();
+        Identifier eventName = Identifier::fromString(globalObject->vm(), name);
+        Bun::NativeLocker locker { eventEmitter };
+        updateSourcesOfEvents(eventEmitter, eventName, eventEmitter.listenerCount(eventName), true);
+    });
 }
 
 Process::~Process()
@@ -5090,7 +5114,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionCpuUsage, (JSC::JSGlobalObject * global
             JSValue userValue;
             JSValue systemValue;
 
-            if (comparator->structureID() == cpuUsageStructure->id()) [[likely]] {
+            if (comparator->structureID() == cpuUsageStructure->id() && !JSC::threadsEnabled()) [[likely]] {
                 userValue = comparator->getDirect(0);
                 systemValue = comparator->getDirect(1);
             } else {
@@ -5916,6 +5940,7 @@ JSValue getCachedCwd(JSC::JSGlobalObject* globalObject)
         return cached;
     }
 
+    JSC::CellLocker locker { processObject };
     auto cwd = Bun__Process__getCwd(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     JSString* cwdStr = uncheckedDowncast<JSString>(JSValue::decode(cwd));

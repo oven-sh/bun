@@ -102,6 +102,7 @@ private:
         bool canUseFastPath = false;
         JSC::Structure* structure = nullptr;
 
+        JSC::SharedCellLocker locker { object };
         switch (object->type()) {
         case ObjectType:
         case FinalObjectType: {

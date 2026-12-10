@@ -95,6 +95,8 @@ static thread_local ThreadState* stateOfThisThread;
 class ThreadHost final : public ThreadScheduler::Client {
     void willStartThread(VM& vm, JSGlobalObject*) final
     {
+        // It belongs to the context of the thread that makes it, which has to be the one that lasts.
+        defaultGlobalObject(vm)->processObject();
         const void* group = Bun__JSThreads__willStartThread(WebCore::clientData(vm)->bunVM);
         if (!m_group)
             m_group = group;

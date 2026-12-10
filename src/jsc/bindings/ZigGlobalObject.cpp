@@ -49,6 +49,7 @@
 #include "JavaScriptCore/JSModuleNamespaceObject.h"
 #include "JavaScriptCore/JSModuleNamespaceObjectInlines.h"
 #include "JavaScriptCore/JSModuleRecord.h"
+#include "SharedNative.h"
 #include <wtf/BitVector.h>
 #include "JavaScriptCore/JSNativeStdFunction.h"
 #include "JavaScriptCore/JSIteratorPrototype.h"
@@ -1616,9 +1617,8 @@ JSC_DEFINE_CUSTOM_GETTER(errorConstructorPrepareStackTraceGetter,
         JSC::PropertyName))
 {
     Zig::GlobalObject* thisObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
-    if (thisObject->m_errorConstructorPrepareStackTraceValue) {
-        return JSValue::encode(thisObject->m_errorConstructorPrepareStackTraceValue.get());
-    }
+    if (JSValue value = thisObject->m_errorConstructorPrepareStackTraceValue.get())
+        return JSValue::encode(value);
 
     return JSValue::encode(thisObject->m_errorConstructorPrepareStackTraceInternalValue.get(thisObject));
 }
@@ -2268,6 +2268,8 @@ JSC_DEFINE_HOST_FUNCTION(jsBunPokePromiseAsHandled, (JSGlobalObject*, CallFrame*
 // isReadableStream()/isWritableStream() first, so the argument is always one of the two.
 JSC_DEFINE_HOST_FUNCTION(jsWebStreamClosedPromise, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfStreamOfOtherThread(globalObject, callFrame->argument(0))) [[unlikely]]
+        return {};
     JSValue streamValue = callFrame->argument(0);
     if (auto* readable = dynamicDowncast<WebCore::JSReadableStream>(streamValue))
         return JSValue::encode(Bun::WebStreams::webStreamClosedPromise(globalObject, readable));
@@ -2283,6 +2285,8 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamClosedPromise, (JSGlobalObject * globalObjec
 // never sets kControllerErrorFunction on one), so the throw below is reachable, not dead code.
 JSC_DEFINE_HOST_FUNCTION(jsWebStreamControllerError, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfStreamOfOtherThread(globalObject, callFrame->argument(0))) [[unlikely]]
+        return {};
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
     JSValue streamValue = callFrame->argument(0);
     JSValue error = callFrame->argument(1);
@@ -3367,6 +3371,7 @@ JSC::JSObject* GlobalObject::processEnvObject()
     JSObject* env = Bun::createEnvironmentVariablesMap(this);
     RETURN_IF_EXCEPTION(scope, nullptr);
     // The Windows builtin can run user code that reads process.env and builds it first.
+    JSC::CellLocker locker { this };
     if (JSObject* existing = m_processEnvObject.get())
         return existing;
     m_processEnvObject.set(vm, this, env);
@@ -5180,6 +5185,7 @@ void GlobalObject::addDerivedRealm(JSC::JSGlobalObject* realm)
 {
     if (!isBunTest)
         return;
+    JSC::CellLocker locker { this };
     if (m_derivedRealms.size() == m_derivedRealms.capacity())
         m_derivedRealms.removeAllMatching([](auto& derived) { return !derived; });
     m_derivedRealms.append(JSC::Weak<JSC::JSGlobalObject>(realm));

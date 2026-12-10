@@ -29,6 +29,7 @@
 #pragma once
 
 #include "ExceptionOr.h"
+#include "SharedNative.h"
 #include "HTTPHeaderMap.h"
 #include <variant>
 #include <wtf/HashTraits.h>
@@ -40,7 +41,7 @@ class ScriptExecutionContext;
 
 DECLARE_ALLOCATOR_WITH_HEAP_IDENTIFIER(FetchHeaders);
 
-class FetchHeaders : public RefCounted<FetchHeaders> {
+class FetchHeaders : public Bun::SharedNative<FetchHeaders> {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED_WITH_HEAP_IDENTIFIER(FetchHeaders, FetchHeaders);
 
 public:
@@ -48,7 +49,11 @@ public:
     static ExceptionOr<Ref<FetchHeaders>> create(std::optional<Init>&&);
 
     static Ref<FetchHeaders> create(HTTPHeaderMap&& headers = {}) { return adoptRef(*new FetchHeaders { WTF::move(headers) }); }
-    static Ref<FetchHeaders> create(const FetchHeaders& headers) { return adoptRef(*new FetchHeaders { headers }); }
+    static Ref<FetchHeaders> create(const FetchHeaders& headers)
+    {
+        Bun::NativeLocker locker { headers };
+        return adoptRef(*new FetchHeaders { headers });
+    }
 
     ExceptionOr<void> append(const String& name, const String& value);
     ExceptionOr<void> remove(const StringView);
@@ -88,6 +93,7 @@ public:
         Iterator(FetchHeaders&, bool lowerCaseKeys);
         Iterator(Iterator&&) = default;
         std::optional<KeyValuePair<String, String>> next();
+        const FetchHeaders& target() const { return m_headers.get(); }
 
         // Points into the headers: valid until they change or nextEntry() is called again.
         struct Entry {
@@ -170,7 +176,7 @@ inline FetchHeaders::FetchHeaders(HTTPHeaderMap&& headers)
 }
 
 inline FetchHeaders::FetchHeaders(const FetchHeaders& other)
-    : RefCounted<FetchHeaders>()
+    : Bun::SharedNative<FetchHeaders>()
     , m_bodyFacts(other.m_bodyFacts)
     , m_headers(other.internalHeaders())
 {

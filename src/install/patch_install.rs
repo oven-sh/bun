@@ -296,7 +296,10 @@ impl PatchTask {
                         let _ = calc_hash.logger.print(Output::error_writer());
                     } else {
                         Output::err_generic(
-                            "Failed to calculate hash for patch <b>{}<r>",
+                            bun_core::pretty_str!(
+                                stderr,
+                                "Failed to calculate hash for patch <b>{}<r>"
+                            ),
                             format_args!("{}", BStr::new(&calc_hash.patchfile_path)),
                         );
                     }

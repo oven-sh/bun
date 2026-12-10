@@ -512,5 +512,59 @@ describe("buildRustGraph + unitManifest", () => {
     const flagged = buildRustGraph(planWith(["-Ctarget-cpu=native"]), "/build/rust-target/shim").units[0];
     expect(flagged.hash).not.toBe(plain.hash);
     expect(flagged.symbolHash).toBe(plain.symbolHash);
+    expect(flagged.cargoHash).toBe(plain.cargoHash);
+  });
+
+  const unitsOf = (plan: RustPlan) => buildRustGraph(plan, "/build/rust-target/shim").units;
+  const on = (index: number, name: string) => ({ index, extern_crate_name: name, public: false, noprelude: false });
+  /** What can change underneath `my-bin`. */
+  const underneath: [string, (units: UnitGraphUnit[]) => void][] = [
+    ["a dependency is taken away", units => (units[1].dependencies = [])],
+    ["a dependency gets a feature", units => (units[0].features = ["extra"])],
+    [
+      "a build script is added",
+      units => {
+        const target = { ...units[1].target, kind: ["custom-build"], name: "build-script-build" };
+        units.push(
+          { ...units[1], target, platform: null, dependencies: [] },
+          { ...units[1], target, mode: "run-custom-build", dependencies: [on(2, "build_script_build")] },
+        );
+        units[1].dependencies.push(on(3, "build_script_build"));
+      },
+    ],
+  ];
+
+  test.each(underneath)("a crate keeps its symbols, and no file name or cache, when %s", (_, change) => {
+    const binOf = (plan: RustPlan) => {
+      plan.unitGraph.units[1].profile = { ...profile, incremental: true };
+      const graph = buildRustGraph(plan, "/build/rust-target/shim");
+      const bin = graph.units[1];
+      const { args } = unitManifest(context(graph), bin) as RustcUnitManifest;
+      expect(args).toContain(`incremental=${join(targetDir, "incremental", bin.cargoHash)}`);
+      return bin;
+    };
+    const changed = planWith([]);
+    change(changed.unitGraph.units);
+    const [before, after] = [binOf(planWith([])), binOf(changed)];
+    expect(after.symbolHash).toBe(before.symbolHash);
+    expect(after.hash).not.toBe(before.hash);
+    expect(after.cargoHash).not.toBe(before.cargoHash);
+  });
+
+  test("builds of one crate that can meet in a rustc have their own symbols", () => {
+    const plan = planWith([]);
+    const { units } = plan.unitGraph;
+    const newer = { ...registry, id: registry.id.replace("1.2.3", "2.0.0"), version: "2.0.0" };
+    plan.packages[newer.id] = newer;
+    const before = unitsOf(plan)[0].symbolHash;
+    units.push(
+      { ...units[0], is_std: true },
+      { ...units[0], platform: null },
+      { ...units[0], pkg_id: newer.id },
+      { ...units[0], features: ["extra"] },
+    );
+    expect(unitsOf(plan)[0].symbolHash).toBe(before);
+    units.push({ ...units[0], dependencies: [on(4, "newer")] });
+    expect(new Set(unitsOf(plan).map(unit => unit.symbolHash)).size).toBe(units.length);
   });
 });

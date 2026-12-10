@@ -1221,6 +1221,13 @@ impl<'p, 's> Checker<'p, 's> {
                 let ty = self.contextual_property(object, name);
                 return Some(ty.unwrap_or(TypeId::ANY));
             }
+            if name == known::length
+                && access_expression.is_none()
+                && !access_flags.contains(AccessFlags::WRITING)
+                && let Some(length) = self.type_of_tuple_length(object)
+            {
+                return Some(length);
+            }
             if let Some((prop, mapper)) = self.get_property_of_type(holder, name) {
                 if !access_flags.contains(AccessFlags::WRITING) {
                     let prop_type = self.type_of_prop(prop, mapper);

@@ -118,12 +118,17 @@ impl PackageManagerCommand {
         // use [foo] for multiple arguments or flags for foo.
         // use <bar> to emphasize 'bar'
 
-        let intro_text = r"
+        let intro_text = bun_core::pretty_str!(
+            stdout,
+            r"
 <b>Usage<r>: <b><green>bun pm<r> <cyan>[flags]<r> <blue>[\<command\>]<r>
 
   Run package manager utilities.
-";
-        let outro_text = r"
+"
+        );
+        let outro_text = bun_core::pretty_str!(
+            stdout,
+            r"
 <b>Commands:<r>
 
   <b><green>bun pm<r> <blue>scan<r>                 scan all packages in lockfile for security vulnerabilities
@@ -184,13 +189,10 @@ impl PackageManagerCommand {
   <b><green>bun pm<r> <blue>default-trusted<r>      print the default trusted dependencies list
 
 Learn more about these at <magenta>https://bun.com/docs/cli/pm<r>.
-";
+"
+        );
 
-        #[allow(clippy::disallowed_methods)]
-        // help-text consts contain <tag> markup that must be tag-walked
-        Output::pretty(format_args!("{}", intro_text));
-        #[allow(clippy::disallowed_methods)]
-        Output::pretty(format_args!("{}", outro_text));
+        Output::print(format_args!("{intro_text}{outro_text}"));
         Output::flush();
     }
 }

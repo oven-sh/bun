@@ -40,6 +40,7 @@ struct Sweep {
     is_parked: bool,
     ends_epoch: bool,
     left_something: bool,
+    kept_orphan: bool,
 }
 
 /// On `thread`, or while it is kept from running. Returns false if a later sweep would give back more.
@@ -51,6 +52,7 @@ pub(crate) fn run(thread: &'static Thread, is_busy: bool, should_stop: &dyn Fn()
         is_parked: !core::ptr::eq(thread, os::tls::get()),
         ends_epoch: now >= thread.next_epoch_at.get(),
         left_something: false,
+        kept_orphan: false,
     };
     let _guard = thread.lock.lock();
     BYTES_KEPT.fetch_sub(thread.bytes_kept.swap(0, Relaxed), Relaxed);
@@ -71,7 +73,10 @@ pub(crate) fn run(thread: &'static Thread, is_busy: bool, should_stop: &dyn Fn()
     if sweep.ends_epoch {
         thread.next_epoch_at.set(now + interval());
     }
-    !sweep.left_something
+    // Only once for the orphans of others, since a busy thread keeps making recent ones.
+    let looks_again = sweep.kept_orphan && !thread.looks_again.get();
+    thread.looks_again.set(looks_again);
+    !(sweep.left_something || looks_again)
 }
 
 fn count_epoch(thread: &Thread) {
@@ -128,6 +133,7 @@ impl Sweep {
     fn keeps_orphan(&mut self, page: &Page) -> bool {
         let is_kept = self.is_too_recent(page);
         self.left_something |= is_kept && orphans::was_left_by(page, self.thread);
+        self.kept_orphan |= is_kept;
         is_kept
     }
 

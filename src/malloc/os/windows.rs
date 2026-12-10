@@ -295,11 +295,14 @@ pub(crate) unsafe fn protect(start: usize, size: usize) -> bool {
     unsafe { VirtualFree(at(start), size, MEM_DECOMMIT) != 0 }
 }
 
-pub(crate) fn avoid_huge_pages(_start: usize, _size: usize) {}
-
 pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {}
 
 pub(crate) fn populate(_start: usize, _size: usize) {}
+
+/// Takes all of them to be.
+pub(crate) fn resident_units(_start: usize, count: usize, _unit: usize) -> u64 {
+    crate::bits::below(count)
+}
 
 /// The range stays accessible.
 pub(crate) unsafe fn discard(start: usize, size: usize) -> Purged {

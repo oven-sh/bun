@@ -12,6 +12,9 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::*;
 
+/// Until the system needs the memory, and then it holds zeros.
+pub(crate) const PURGE_KEEPS_CONTENTS: bool = cfg!(all(target_os = "macos", not(miri)));
+
 /// What memory holds after the system took it back.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Purged {

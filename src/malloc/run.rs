@@ -4,7 +4,7 @@ use core::sync::atomic::AtomicU64;
 
 use crate::arena::Contents;
 use crate::cell::Plain;
-use crate::class::{SLAB_CLASSES, SLICE_SHIFT, unit_shift};
+use crate::class::{self, CLASSES, SLAB_CLASSES, SLICE_SHIFT, unit_shift};
 use crate::list::List;
 use crate::page::{Found, Page};
 use crate::shard::{Block, Shard};
@@ -116,8 +116,9 @@ impl Runs {
         words[STARTS].set(words[STARTS].get() & !starts);
     }
 
+    /// The block begins at one of the units in `aligned`.
     #[inline(always)]
-    fn carve(self, length: usize) -> Option<Block> {
+    fn carve(self, length: usize, aligned: u64) -> Option<Block> {
         self.page.merge_all();
         let words = self.words();
         let (starts, continues, resident) = (
@@ -126,10 +127,10 @@ impl Runs {
             words[RESIDENT].get(),
         );
         let free = words[EXISTS].get() & !(starts | continues);
-        let mut unit = bits::first(free)?;
+        let mut unit = bits::first(free & aligned)?;
         if (((free & resident) >> unit).trailing_ones() as usize) < length {
-            let fits = Some(bits::run_starts(free, length)).filter(|&it| it != 0)?;
-            unit = bits::first(bits::run_starts(free & resident, length))
+            let fits = Some(bits::run_starts(free, length) & aligned).filter(|&it| it != 0)?;
+            unit = bits::first(bits::run_starts(free & resident, length) & aligned)
                 .or_else(|| bits::first(fits))?;
         }
         let first = 1u64 << unit;
@@ -186,12 +187,10 @@ impl Runs {
         self.words()[RESIDENT].get() & !self.occupied()
     }
 
-    pub(crate) fn did_discard(self, units: u64, is_zero: bool) {
+    pub(crate) fn did_discard(self, units: u64, zeroed: u64) {
         let words = self.words();
         words[RESIDENT].set(words[RESIDENT].get() & !units);
-        if is_zero {
-            words[NONZERO].set(words[NONZERO].get() & !units);
-        }
+        words[NONZERO].set(words[NONZERO].get() & !zeroed);
     }
 
     pub(crate) fn contents(self) -> Contents {
@@ -216,14 +215,47 @@ pub(crate) fn allocate(shard: &Shard, class: usize, size: usize) -> Option<Block
     let length = (size.saturating_sub(1) >> shift) + 1;
     let block = loop {
         let current = cursor.page.get_relaxed();
-        match current.and_then(|page| Runs::of(page, class).carve(length)) {
+        match current.and_then(|page| Runs::of(page, class).carve(length, !0)) {
             Some(block) => break block,
             None => next_page(shard, class, length)?,
         }
     };
-    cursor.offered.set(cursor.offered.get() + 1);
-    shard.did_allocate_large(class, length << shift);
+    did_allocate(shard, class, length);
     Some(block)
+}
+
+/// When no slice is left, the gaps between larger blocks may still hold this one.
+#[cold]
+#[inline(never)]
+pub(crate) fn allocate_in_gap(shard: &Shard, size: usize, align: usize) -> Option<Block> {
+    (class::of(size, 1).max(SLAB_CLASSES)..CLASSES).find_map(|class| {
+        let shift = unit_shift(class);
+        let (length, step) = (size.div_ceil(1 << shift), align.div_ceil(1 << shift));
+        let aligned = !0 / bits::below(step);
+        let carve =
+            || Runs::of(shard.cursor(class).page.get_relaxed()?, class).carve(length, aligned);
+        let block =
+            carve().or_else(|| switch_page(shard, class, length, aligned).then(carve)?)?;
+        did_allocate(shard, class, length);
+        Some(block)
+    })
+}
+
+#[inline(always)]
+fn did_allocate(shard: &Shard, class: usize, length: usize) {
+    let offered = &shard.cursor(class).offered;
+    offered.set(offered.get() + 1);
+    shard.did_allocate_large(class, length << unit_shift(class));
+}
+
+#[inline(always)]
+fn switch_page(shard: &Shard, class: usize, length: usize, aligned: u64) -> bool {
+    let fits = |page: &'static Page| {
+        let free = page.word(EXISTS).get() & !Runs::of(page, class).occupied();
+        bits::run_starts(free, length) & aligned != 0
+    };
+    let lists = (bin_of(length)..BINS).map(|bin| List::of_runs(class, bin));
+    shard.switch_page(class, lists, fits).is_some()
 }
 
 #[inline(never)]
@@ -231,12 +263,7 @@ fn next_page(shard: &Shard, class: usize, length: usize) -> Option<()> {
     if class > SLAB_CLASSES {
         os::tls::get().allocated_buffers.set(true);
     }
-    let fits = |page: &'static Page| {
-        let free = page.word(EXISTS).get() & !Runs::of(page, class).occupied();
-        bits::run_starts(free, length) != 0
-    };
-    let lists = (bin_of(length)..BINS).map(|bin| List::of_runs(class, bin));
-    if shard.switch_page(class, lists, fits).is_some() {
+    if switch_page(shard, class, length, !0) {
         return Some(());
     }
     let per_slice = 1 << (SLICE_SHIFT - unit_shift(class));

@@ -326,7 +326,12 @@ pub fn mi_heap_allocated_bytes(heap: &'static Heap) -> usize {
 /// Releases the calling thread's empty pages. With `force`, gives the system all free slices at once.
 #[unsafe(no_mangle)]
 pub extern "C" fn mi_heap_collect(heap: &'static Heap, force: bool) {
-    heap.collect(force);
+    let me = os::tls::get();
+    if me.is_started() {
+        me.read_inbox();
+        heap.find_shard(me).inspect(|shard| shard.collect(force));
+        me.spares.release_all();
+    }
     match force {
         true => arena::purge(true),
         false => scavenger::purge_if_nobody_else_will(),
@@ -423,7 +428,7 @@ pub fn mi_is_read_from_environment(name: &[u8]) -> bool {
 }
 
 /// For a program that collects garbage when such an arena is refused memory. From now on it does not wait for
-/// memory, nor take the last of what is committed and free, which the collector needs.
+/// memory, nor take the last of what can be committed, which the collector needs.
 #[unsafe(no_mangle)]
 extern "C" fn mi_let_exclusive_arenas_fail() {
     arena::EXCLUSIVE_ONES_MAY_FAIL.set(true);

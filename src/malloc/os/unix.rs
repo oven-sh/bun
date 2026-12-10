@@ -64,6 +64,13 @@ unsafe fn system_call(number: libc::c_long, [a, b, c, d]: [usize; 4]) -> isize {
     result
 }
 
+#[cfg(target_env = "gnu")]
+unsafe extern "C" {
+    pub(crate) safe fn _IO_list_lock();
+    pub(crate) safe fn _IO_list_unlock();
+    pub(crate) safe fn _IO_list_resetlock();
+}
+
 pub(crate) fn init() {
     // SAFETY: no preconditions.
     PAGE_SIZE.set(unsafe {
@@ -190,7 +197,9 @@ pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {
         all(any(target_os = "linux", target_os = "android"), not(miri)) => {
             let start = map(hint, size, protection, libc::MAP_NORESERVE)?;
             if !Opt::AllowThp.is_on() {
-                avoid_huge_pages(start, size);
+                // For this range only, so that child processes keep the system's policy.
+                // SAFETY: this advice does not change what the memory holds.
+                unsafe { advise(start, size, libc::MADV_NOHUGEPAGE) };
             }
             Some(start)
         }
@@ -259,15 +268,6 @@ unsafe fn advise(start: usize, size: usize, advice: c_int) -> bool {
     !cfg!(miri) && unsafe { libc::madvise(at(start), size, advice) } == 0
 }
 
-/// For this range only, so that child processes keep the system's policy.
-pub(crate) fn avoid_huge_pages(_start: usize, _size: usize) {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    // SAFETY: this advice does not change what the memory holds.
-    unsafe {
-        advise(_start, _size, libc::MADV_NOHUGEPAGE)
-    };
-}
-
 pub(crate) fn prefer_huge_pages(_start: usize, _size: usize) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     // SAFETY: this advice does not change what the memory holds.
@@ -285,6 +285,23 @@ pub(crate) fn populate(start: usize, size: usize) {
     if WORKS.get() && !unsafe { advise(start, size, MADV_POPULATE_WRITE) } {
         WORKS.set(false);
     }
+}
+
+/// A bit for each of `count` units that is resident as a whole. Only a hint. They are 4 MiB at most.
+pub(crate) fn resident_units(start: usize, count: usize, unit: usize) -> u64 {
+    if cfg!(miri) {
+        return 0;
+    }
+    let _errno = keep_errno();
+    let (mut pages, page) = ([0u8; 1024], page_size());
+    let pages = &mut pages[..(count * unit).div_ceil(page)];
+    // SAFETY: there is a byte for each page of the range.
+    unsafe { libc::mincore(at(start), count * unit, pages.as_mut_ptr().cast()) };
+    let is_resident = |index: &usize| {
+        let pages = &pages[index * unit / page..((index + 1) * unit).div_ceil(page)];
+        pages.iter().all(|it| it & 1 != 0)
+    };
+    (0..count).filter(is_resident).map(|index| 1 << index).sum()
 }
 
 /// The range stays accessible.

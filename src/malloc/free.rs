@@ -23,11 +23,11 @@ pub(crate) struct Local {
 impl Local {
     #[inline(always)]
     pub(crate) fn find(address: usize) -> Option<Local> {
-        let page = map::guess(address);
-        if !(page.thread.is(os::tls::get()) && page.is_record_of(address)) {
+        let is_own = |page: &&Page| page.thread.is(os::tls::get()) && page.is_record_of(address);
+        let Some(page) = map::guess(address).filter(is_own) else {
             core::hint::cold_path();
             return None;
-        }
+        };
         let Some(index) = class::divide(address as u16, page.reciprocal.get()) else {
             core::hint::cold_path();
             return None;
@@ -175,7 +175,7 @@ fn did_free_remotely(page: &'static Page, heap: &'static Heap, list: List) {
 /// Makes an orphan this thread's, so that the rest of its blocks are freed without atomic operations.
 #[inline]
 fn take_over(page: &'static Page, kind: Kind, heap: &'static Heap) -> Option<&'static Shard> {
-    let me = Thread::current_unless_ended()?;
+    let me = Thread::current_for_free()?;
     let shard = heap.find_shard_quickly(me)?;
     let was_mine = orphans::was_left_by(page, me);
     if !was_mine {

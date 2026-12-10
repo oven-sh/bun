@@ -458,6 +458,68 @@ fn an_allocation_that_fails_is_tried_again_after_a_collection() {
 }
 
 #[test]
+fn the_gaps_in_a_full_arena_hold_smaller_blocks() {
+    let (arena, _) = exclusive_arena(4 * MIB);
+    with_heap(Some(arena), |heap| {
+        let allocate = |size, align| {
+            let p = mi_heap_malloc_aligned(heap, size, align);
+            assert!(p.addr().is_multiple_of(align));
+            (!p.is_null()).then(|| Block::mark(p, size))
+        };
+        let sizes = [20_000, 40_000, 60_000].into_iter().cycle();
+        let mut blocks: Vec<_> = sizes.map_while(|size| allocate(size, 16)).collect();
+        blocks.extend(core::iter::from_fn(|| allocate(16_000, 16 * KIB)));
+        let mut is_freed = [false, true, true].into_iter().cycle();
+        (blocks.extract_if(.., |_| is_freed.next().unwrap())).for_each(Block::free);
+        let kept = blocks.len();
+        blocks.extend(core::iter::from_fn(|| allocate(16_000, 16 * KIB)));
+        assert!((blocks.len() - kept) * 16 * KIB > 2 * MIB);
+        blocks.into_iter().for_each(Block::free);
+    });
+}
+
+#[test]
+fn blocks_stay_intact_in_an_arena_that_is_mostly_full() {
+    let (arena, _) = exclusive_arena(MIB);
+    let mut random = Random(1);
+    for _ in 0..if cfg!(miri) { 2 } else { 300 } {
+        with_heap(Some(arena), |heap| {
+            let mut blocks = Vec::<Block>::new();
+            for _ in 0..200 {
+                let size = [4, 16, 20, 64, 64, 64, 100, 256][random.below(8)] * KIB - 100;
+                let align = 1 << random.below(17).saturating_sub(random.below(16));
+                let p = mi_heap_malloc_aligned(heap, size, align);
+                assert!(p.addr().is_multiple_of(align));
+                blocks.extend((!p.is_null()).then(|| Block::mark(p, size)));
+                if p.is_null() {
+                    (blocks.drain(random.below(blocks.len())..)).for_each(Block::free);
+                }
+            }
+            blocks.into_iter().for_each(Block::free);
+        });
+    }
+}
+
+#[test]
+#[cfg(not(miri))]
+fn a_busy_thread_does_not_hold_the_pages_that_it_refilled() {
+    let (arena, _) = exclusive_arena(128 * MIB);
+    for size in [8000, 120_000] {
+        with_heap(Some(arena), |heap| {
+            let allocate = |size| AtomicPtr::new(mi_heap_malloc(heap, size));
+            let mut blocks: Vec<_> = (0..96 * MIB / size).map(|_| allocate(size)).collect();
+            (blocks.iter().step_by(2)).for_each(|p| free(p.load(Relaxed)));
+            (blocks.iter_mut().step_by(2)).for_each(|p| *p = allocate(size));
+            let has_room = || {
+                blocks.iter().for_each(|p| free(p.load(Relaxed)));
+                (0..64).all(|_| !mi_heap_malloc(heap, 1_000_000).is_null())
+            };
+            assert!(thread::scope(|scope| scope.spawn(has_room).join().unwrap()));
+        });
+    }
+}
+
+#[test]
 fn one_large_block_of_a_slab_is_reused_after_another_thread_freed_it() {
     with_heap(None, |heap| {
         let allocate = |_| mi_heap_malloc(heap, 16_000);
@@ -770,6 +832,32 @@ mod misuse {
 #[cfg(all(unix, not(miri)))]
 mod system {
     use super::*;
+
+    #[test]
+    #[cfg(target_env = "gnu")]
+    fn a_fork_waits_for_a_thread_that_allocates_with_a_stream_locked() {
+        unsafe extern "C" {
+            fn flockfile(stream: *mut libc::FILE);
+            fn funlockfile(stream: *mut libc::FILE);
+        }
+        // Too short a pause only makes this pass for no reason.
+        let pause = || thread::sleep(core::time::Duration::from_millis(100));
+        free(mi_malloc(8));
+        // SAFETY: the stream is open while it is used, and the child exits at once.
+        thread::scope(|scope| unsafe {
+            let stream = libc::tmpfile();
+            flockfile(stream);
+            scope.spawn(|| libc::fflush(ptr::null_mut()));
+            pause();
+            scope.spawn(|| match libc::fork() {
+                0 => libc::_exit(0),
+                child => libc::waitpid(child, ptr::null_mut(), 0),
+            });
+            pause();
+            with_heap(None, |heap| assert!(!mi_heap_malloc(heap, 8).is_null()));
+            funlockfile(stream);
+        });
+    }
 
     #[test]
     fn a_forked_child_can_use_what_other_threads_were_using() {

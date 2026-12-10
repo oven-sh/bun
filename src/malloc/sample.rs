@@ -65,7 +65,7 @@ pub(crate) fn allocate(
 
 fn allocate_sampled(shard: &'static Shard, size: usize, align: usize) -> Option<Block> {
     if profile::is_on() {
-        return huge::allocate(shard, size, align, true);
+        return huge::allocate(shard, size, align, false, true);
     }
     let sizes = Opt::GuardedMin.amount()..=Opt::GuardedMax.amount();
     if !sizes.contains(&size) || align > os::page_size() || shard.heap().arena.get().is_some() {

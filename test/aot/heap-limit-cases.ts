@@ -161,6 +161,11 @@ parentPort!.postMessage("done");
 `,
 };
 
+const chainOfObjects = `type Link = { next: Link | null; a: number; b: number; c: number; d: number; e: number };
+function chain(length: number): Link | null {
+  return length ? { next: chain(length - 1), a: 1, b: 2, c: 3, d: 4, e: 5 } : null;
+}`;
+
 // Where the kernel hands a core to a program it starts that program whatever the limit is, but for a limit of one byte.
 const withoutCoreDump = (cmd: string[]) =>
   isWindows
@@ -2614,6 +2619,65 @@ for (let round = 0; round < 2000; round++) {
 console.log("afterward");
 `),
       240_000,
+    );
+
+    inPart(test.skipIf(isASAN))(
+      "small objects fit where a program dropped large ones",
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          "program.ts": `${chainOfObjects}
+const large: (bigint | null)[] = [];
+try {
+  for (let i = 0; ; i++) large.push(BigInt(i + 1) << BigInt(160_000 * (1 + (i % 3))));
+} catch {}
+for (let i = 0; i < large.length; i++) if (i % 3) large[i] = null;
+Bun.gc(true);
+console.log(Array.from({ length: 500 }, () => chain(400)).length, large.length > 500);
+`,
+        });
+        const cwd = String(folder);
+        expect(await run([await build(cwd)], cwd, smallHeap)).toEqual({
+          stdout: "500 true\n",
+          stderr: "",
+          exitCode: 0,
+        });
+      },
+      120_000,
+    );
+
+    inPart(test.skipIf(!isWindows || isArm64))(
+      "a program at the memory limit of its job collects garbage and goes on",
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          // It keeps 100 MB, and grows to five times that without a limit.
+          "program.ts": `${chainOfObjects}
+const ring: (Link | null)[] = Array.from({ length: 4000 }, () => null);
+for (let i = 0; i < ring.length * 12; i++) ring[i % ring.length] = chain(400);
+console.log(ring.filter(Boolean).length);
+`,
+          "job.mjs": `import { dlopen } from "bun:ffi";
+const { CreateJobObjectA, SetInformationJobObject, AssignProcessToJobObject } = dlopen("kernel32.dll", {
+  CreateJobObjectA: { args: ["u64", "u64"], returns: "u64" },
+  SetInformationJobObject: { args: ["u64", "i32", "ptr", "u32"], returns: "i32" },
+  AssignProcessToJobObject: { args: ["u64", "i64"], returns: "i32" },
+}).symbols;
+const JobObjectExtendedLimitInformation = 9, JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x100;
+const job = CreateJobObjectA(0, 0), limits = Buffer.alloc(144);
+limits.writeUInt32LE(JOB_OBJECT_LIMIT_PROCESS_MEMORY, 16);
+limits.writeBigUInt64LE(320n << 20n, 112);
+if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, limits, limits.length)) throw new Error("no limit");
+if (!AssignProcessToJobObject(job, -1)) throw new Error("no job");
+process.exit(Bun.spawnSync(process.argv.slice(2), { stdio: ["ignore", "inherit", "inherit"] }).exitCode);
+`,
+        });
+        const cwd = String(folder);
+        expect(await run([bunExe(), "job.mjs", await build(cwd)], cwd)).toEqual({
+          stdout: "4000\n",
+          stderr: "",
+          exitCode: 0,
+        });
+      },
+      120_000,
     );
 
     const case9 = together("9", sixWorkersOneAfterTheOther);

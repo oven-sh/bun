@@ -51969,6 +51969,10 @@
     "default": 1900,
     "asan": 7600
   },
+  "aot/sums-with-either-side-text.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
   "aot/the-driver-of-generated-programs-judges-what-waits.test.ts": {
     "default": 30500,
     "asan": 33200

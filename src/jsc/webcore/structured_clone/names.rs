@@ -7,7 +7,7 @@ use super::format::{Aligned, Text, pack};
 use super::{Failure, Result};
 use crate::bindgen::{DirectValue, JsHeap, JsLocal, JsScope, OrdinaryElements};
 use crate::js_final_object::OwnProperty;
-use crate::js_object::SparseIndices;
+use crate::js_object::{PropertyNameArray, SparseIndices};
 use crate::{JSCompiledObject, JSFinalObject, JSObject, MarkedList};
 
 /// Property names.
@@ -17,6 +17,7 @@ pub(super) struct Names {
     pub(super) indices: Vec<u32>,
     characters: Vec<u8>,
     long: Vec<WTFString>,
+    found: Vec<PropertyNameArray>,
 }
 
 #[derive(Clone, Copy)]
@@ -40,6 +41,7 @@ pub(super) struct Mark {
     pub(super) indices: u32,
     characters: u32,
     long: u32,
+    found: u32,
 }
 
 impl Mark {
@@ -49,6 +51,7 @@ impl Mark {
         indices: u32::MAX,
         characters: u32::MAX,
         long: u32::MAX,
+        found: u32::MAX,
     };
 }
 
@@ -136,7 +139,13 @@ impl Names {
             indices: self.indices.len() as u32,
             characters: self.characters.len() as u32,
             long: self.long.len() as u32,
+            found: self.found.len() as u32,
         }
+    }
+
+    #[inline]
+    pub(super) fn has_atoms_since(&self, mark: Mark) -> bool {
+        self.long.len() > mark.long as usize || self.found.len() > mark.found as usize
     }
 
     #[inline]
@@ -145,6 +154,7 @@ impl Names {
         self.indices.truncate(to.indices as usize);
         self.characters.truncate(to.characters as usize);
         self.long.truncate(to.long as usize);
+        self.found.truncate(to.found as usize);
     }
 
     #[inline]
@@ -153,6 +163,7 @@ impl Names {
         self.indices.clear();
         self.characters.clear();
         self.long.clear();
+        self.found.clear();
     }
 
     #[inline]
@@ -199,9 +210,24 @@ impl Names {
         object: JsLocal<'a, JSObject>,
     ) -> Result<Range<u32>> {
         let (start, found) = (self.entries.len(), object.own_enumerable_names(cx)?);
-        let all = found.names().iter();
-        let long = (self.adder()).add(all.map(|&name| OwnProperty { name, slot: -1 }));
+        let all = found.names().iter().zip(0..i32::MAX);
+        let long = (self.adder()).add(all.map(|(&name, slot)| OwnProperty { name, slot }));
+        if self.entries.len() > start {
+            self.found.push(found);
+        }
         Ok(self.added_since(start, long))
+    }
+
+    /// `name` is from the call of [`add_names_of`](Self::add_names_of) after `before`.
+    pub(super) fn get_found_property<'a>(
+        &self,
+        cx: &mut JsScope<'a>,
+        object: JsLocal<'a, JSObject>,
+        before: Mark,
+        name: &Name,
+    ) -> Result<Option<JsLocal<'a>>> {
+        let atom = self.found[before.found as usize].names()[name.slot as usize];
+        object.get_own_by_impl(cx, atom).map_err(Failure::from)
     }
 
     pub(super) fn add_indices_of(&mut self, object: JsLocal<'_, JSFinalObject>) -> Result<()> {

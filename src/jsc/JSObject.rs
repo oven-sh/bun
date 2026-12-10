@@ -9,7 +9,7 @@ use crate::{
 };
 use bun_alloc::{AllocError, WTFStringImplStruct};
 use bun_core::ffi::FfiSlice;
-use bun_core::{EncodedSlice, String as BunString};
+use bun_core::{EncodedSlice, String as BunString, WTFString};
 
 unsafe extern "C" {
     // safe: read-only `const unsigned` exported by C++ (link-time constant).
@@ -169,6 +169,16 @@ impl PropertyNameArray {
     }
 }
 
+/// `JSC::Identifier`
+#[repr(transparent)]
+pub struct Identifier(WTFString);
+
+impl Identifier {
+    pub fn new(heap: &JsHeap<'_>, name: EncodedSlice<'_>) -> Self {
+        JSC__Identifier__create(heap, &name)
+    }
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy)]
 pub enum Enumerable {
@@ -302,6 +312,13 @@ unsafe extern "C" {
         object: JsLocal<'_, Fresh<'_, Fillable>>,
         heap: &JsHeap<'_>,
         name: &EncodedSlice<'_>,
+        value: JsLocal<'_>,
+    ) -> bool;
+    safe fn JSC__Identifier__create(heap: &JsHeap<'_>, name: &EncodedSlice<'_>) -> Identifier;
+    safe fn JSC__JSObject__putDirectByIdentifier(
+        object: JsLocal<'_, Fresh<'_, Fillable>>,
+        heap: &JsHeap<'_>,
+        name: &Identifier,
         value: JsLocal<'_>,
     ) -> bool;
     safe fn JSC__JSObject__putDirectNamedBy(
@@ -591,6 +608,16 @@ impl<'a> JsLocal<'a, Fresh<'_, Fillable>> {
         value: JsLocal<'a>,
     ) -> JsResult<()> {
         heap.false_is_throw(|| JSC__JSObject__putDirectMayBeIndex(self, heap, &name, value))
+    }
+
+    #[inline]
+    pub fn put_by_identifier(
+        self,
+        heap: &JsHeap<'a>,
+        name: &Identifier,
+        value: JsLocal<'a>,
+    ) -> JsResult<()> {
+        heap.false_is_throw(|| JSC__JSObject__putDirectByIdentifier(self, heap, name, value))
     }
 
     /// As [`put`](Self::put). `name` is made an atom once, however many objects have it.

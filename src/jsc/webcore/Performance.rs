@@ -75,11 +75,15 @@ impl Buffer {
         (self.by_name.find(hash(atom), is_for(atom))).map_or(&[], |it| it)
     }
 
-    fn clear(&mut self, name: Option<Name<'_>>) {
-        let Some(atom) = name.map(Name::atom) else {
-            *self = Self::default();
-            return;
-        };
+    fn clear(this: &RefCell<Self>, name: Option<Name<'_>>) {
+        match name {
+            Some(name) => this.borrow_mut().remove(name.atom()),
+            // Not during a borrow: to release a name can run the finalizer of an addon.
+            None => drop(this.take()),
+        }
+    }
+
+    fn remove(&mut self, atom: usize) {
         if let Ok(found) = self.by_name.find_entry(hash(atom), is_for(atom)) {
             for it in found.remove().0.iter().rev() {
                 self.in_order.remove(it.id);
@@ -382,7 +386,7 @@ impl Performance {
     }
 
     pub(crate) fn clear_marks(&self, name: Option<Name<'_>>) {
-        self.marks.borrow_mut().clear(name);
+        Buffer::clear(&self.marks, name);
     }
 
     pub(crate) fn measure<'a>(
@@ -437,7 +441,7 @@ impl Performance {
     }
 
     pub(crate) fn clear_measures(&self, name: Option<Name<'_>>) {
-        self.measures.borrow_mut().clear(name);
+        Buffer::clear(&self.measures, name);
     }
 }
 

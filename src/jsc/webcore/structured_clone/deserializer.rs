@@ -16,6 +16,7 @@ use crate::error_instance::ErrorParts;
 use crate::js_array::ArrayStorage;
 use crate::js_array_buffer::ArrayBufferContents;
 use crate::js_final_object::{DictionaryNames, InlineSlots, Shape};
+use crate::js_object::Identifier;
 use crate::js_string::RacyText;
 use crate::webcore::DOMException;
 use crate::webcore_types::serializable;
@@ -34,6 +35,8 @@ pub(super) struct Envelope<'m, 'a> {
 pub(super) struct Scratch {
     strings: Vec<Pooled>,
     copied_names: CopiedNames,
+    /// As `strings`, for the names that have been put one by one.
+    identifiers: Vec<Option<Identifier>>,
     frames: Vec<Frame>,
     /// A stack of indices in `strings`.
     names: Vec<u32>,
@@ -55,6 +58,7 @@ impl Scratch {
         }
         self.strings.clear();
         self.copied_names.length = 0;
+        self.identifiers.clear();
         self.frames.clear();
         self.names.clear();
         self.name_lists.clear();
@@ -67,6 +71,7 @@ impl Scratch {
     fn free(&mut self) {
         self.strings = Vec::new();
         self.copied_names = CopiedNames::default();
+        self.identifiers = Vec::new();
         self.frames = Vec::new();
         self.names = Vec::new();
         self.name_lists = NameLists::default();
@@ -799,6 +804,10 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
     /// A guess.
     #[inline]
     fn is_at_index_name(&self) -> bool {
+        if let Some(index) = self.peek_pooled_name(self.input) {
+            let name = self.scratch.strings.get(index as usize);
+            return name.is_some_and(|&it| may_be_index(self.scratch.copied_names.text(it)));
+        }
         match self.input.rest.first().map(u128::to_le_bytes) {
             Some([length @ 1..=10, 0, 0, 0x80, name @ ..]) if name[0].is_ascii_digit() => {
                 may_be_index(Text::new(&name[..length.into()], true))
@@ -1087,13 +1096,35 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
         value: JsLocal<'a>,
     ) -> Result<()> {
         self.heap.check_before_allocating()?;
-        let text = self.text(name);
-        if text.bytes.len() <= MAX_SHORT_NAME {
-            let mut room = Aligned::new();
-            return Ok(object.put(self.heap, text.aligned_in(&mut room), value)?);
+        match self.scratch.identifiers.get(name as usize) {
+            Some(Some(name)) => Ok(object.put_by_identifier(self.heap, name, value)?),
+            _ => self.put_property_without_identifier(object, name, value),
         }
-        let name = self.pooled_string(name)?;
-        Ok(object.put_named_by(self.heap, name, value)?)
+    }
+
+    #[inline(never)]
+    fn put_property_without_identifier(
+        &mut self,
+        object: JsLocal<'a, Fresh<'h, Fillable>>,
+        name: u32,
+        value: JsLocal<'a>,
+    ) -> Result<()> {
+        let text = self.text(name);
+        if text.bytes.len() > MAX_SHORT_NAME {
+            let name = self.pooled_string(name)?;
+            return Ok(object.put_named_by(self.heap, name, value)?);
+        }
+        let (is_index, mut room) = (may_be_index(text), Aligned::new());
+        let text = text.aligned_in(&mut room);
+        if is_index {
+            return Ok(object.put(self.heap, text, value)?);
+        }
+        let identifier = Identifier::new(self.heap, text);
+        let (all, count) = (&mut self.scratch.identifiers, self.scratch.strings.len());
+        (all.try_reserve(count - all.len())).map_err(|_| Failure::OutOfMemory)?;
+        all.resize_with(count, || None);
+        let identifier = all[name as usize].insert(identifier);
+        Ok(object.put_by_identifier(self.heap, identifier, value)?)
     }
 
     #[inline(never)]

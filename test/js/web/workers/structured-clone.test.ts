@@ -2342,6 +2342,51 @@ describe("deserialize() of objects that no serializer writes", () => {
       expect([...clone(map).keys()]).toEqual([...map.keys()]);
     });
 
+    test("collections with names in one another", () => {
+      const kinds = [() => [1], () => new Map([[1, 2]]), () => new Set([1]), () => []];
+      let value: any = 0;
+      for (let i = 0; i < 60; i++) {
+        const unnamed = Object.defineProperty([i], "hidden", { value: 1 });
+        value = Object.assign(kinds[i % 4](), { ["a" + i]: i, unnamed, inner: value, same: i, ["z" + (i % 7)]: -i });
+      }
+      expect(() => clone([value, Object.assign([], { a: Object.assign([], { b: () => {} }) })])).toThrow();
+      let result = clone(value);
+      for (; value; value = value.inner, result = result.inner) {
+        expect(Object.entries({ ...result, inner: 0 })).toEqual(Object.entries({ ...value, inner: 0 }));
+      }
+      expect(result).toBe(0);
+    });
+
+    test("a getter that changes the names of the array that it is in", () => {
+      const array: any = [1];
+      const change = () => {
+        delete array.gone;
+        array.changed = Object.assign([2], { x: 3 });
+        array.added = 4;
+        return Object.assign([5], { y: 6 });
+      };
+      Object.assign(lazy("g", change, array), { gone: 1, changed: 1, kept: 7 });
+      const result = clone({ array, after: 8 });
+      expect(Object.keys(result.array)).toEqual(["0", "g", "changed", "kept"]);
+      expect([result.array.g.y, result.array.changed.x, result.array.kept, result.after]).toEqual([6, 3, 7, 8]);
+    });
+
+    test("names that objects share when they are filled one by one", () => {
+      const make = (i: number) => {
+        const object: any = { 0: i, 7: "same", same: i, "\u4e2d": i, "": i, "007": i, 4294967295: i };
+        return Object.assign(object, { self: object, last: "self" });
+      };
+      const value = [
+        "last",
+        "\u4e2d",
+        ...Array.from({ length: 300 }, (_, i) => Object.assign(make(i), { ["n" + i]: i })),
+      ];
+      const result = clone(value);
+      expect(result).toEqual(value);
+      expect(result.slice(2).map((it: any) => Object.keys(it))).toEqual(value.slice(2).map(it => Object.keys(it)));
+      expect(result.slice(2).every((it: any) => it.self === it)).toBe(true);
+    });
+
     test("the last indices of an array", () => {
       const array: unknown[] = [, 2];
       array[0xfffffffc] = "w";

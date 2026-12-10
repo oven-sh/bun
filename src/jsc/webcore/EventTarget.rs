@@ -169,15 +169,13 @@ impl Listeners {
         Some((id, listener.slot, listener.flags))
     }
 
-    /// It is in none of the groups before `first`.
-    fn remove(&self, first: usize, id: u64) -> Option<Listener> {
+    /// It is in none of the groups before `first`. With its group, if that is empty now.
+    fn remove(&self, first: usize, id: u64) -> Option<(Option<Group>, Listener)> {
         let mut groups = self.groups.borrow_mut();
         let (index, removed) = (groups.iter_mut().enumerate().skip(first))
             .find_map(|(index, group)| Some((index, group.listeners.remove(id)?)))?;
-        if groups[index].listeners.is_empty() {
-            groups.remove(index);
-        }
-        Some(removed)
+        let is_empty = groups[index].listeners.is_empty();
+        Some((is_empty.then(|| groups.remove(index)), removed))
     }
 }
 
@@ -368,7 +366,8 @@ impl EventTarget {
     }
 
     fn remove_from<'a>(&self, this: Target<'a>, heap: &JsHeap<'a>, group: usize, id: u64) {
-        if let Some(removed) = self.listeners.get().and_then(|it| it.remove(group, id)) {
+        // To release the name of the group can run the finalizer of an addon, so that comes last.
+        if let Some((_group, removed)) = self.listeners.get().and_then(|it| it.remove(group, id)) {
             Self::release(this, heap, removed.slot);
             self.did_change(this, heap, Change::Removed);
         }

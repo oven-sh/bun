@@ -181,7 +181,7 @@ impl From<SerializeFor> for Purpose {
 /// How deep the graph is followed on the native stack at a time.
 const MAX_NESTED_CALLS: u32 = 16;
 
-/// In bytes. A message shares such a string with the sender, where it can no longer become an atom.
+/// `minBytesOfSharedString`. A message shares such a string with the sender, where it can no longer become an atom.
 const LONG_STRING: usize = 256;
 /// How many cheap steps there are between two looks at whether to stop.
 const STEPS_PER_POLL: u32 = 1 << 16;

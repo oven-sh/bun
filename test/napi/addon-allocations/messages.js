@@ -12,17 +12,20 @@ const places = [
   [it => new Set([it]), it => [...it][0]],
 ];
 
+// From 256 bytes on a message shares what it can.
+const lengths = [127, 128, 255, 256, 4096];
+
 function send() {
-  for (let round = 0; round < 20; round++) {
+  for (let round = 0; round < 100; round++) {
     for (const [make] of places) {
-      port1.postMessage(make(addon.createExternalLatin1String(4096)));
-      port1.postMessage(make(addon.createExternalUTF16String(4096)));
+      port1.postMessage(make(addon.createExternalLatin1String(lengths[round % 5])));
+      port1.postMessage(make(addon.createExternalUTF16String(lengths[round % 5])));
     }
   }
 }
 
 send();
-const received = Array.from({ length: 200 }, (_, i) => places[(i >> 1) % 5][1](receiveMessageOnPort(port2).message));
+const received = Array.from({ length: 1000 }, (_, i) => places[(i >> 1) % 5][1](receiveMessageOnPort(port2).message));
 
 // Other strings are shared as ever.
 const text = new TextDecoder().decode(Buffer.alloc(4 << 20, "\u00e9"));
@@ -36,7 +39,7 @@ for (let i = 0; i < 50 && addon.countBlocksOnLoan() > 0; i++) {
 }
 console.log(
   JSON.stringify({
-    intact: received.filter(it => /^[a-z]{4096}$/.test(it)).length,
+    intact: received.filter((it, i) => /^[a-z]+$/.test(it) && it.length === lengths[((i / 10) | 0) % 5]).length,
     blocksOnLoan: addon.countBlocksOnLoan(),
     grownMiB,
   }),

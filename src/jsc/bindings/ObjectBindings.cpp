@@ -186,7 +186,7 @@ extern "C" FfiSlice<const StringImpl*> JSC__PropertyNameArray__names(PropertyNam
 
 extern "C" void JSC__PropertyNameArray__deref(PropertyNameArray* names) { names->deref(); }
 
-static EncodedJSValue getOwnProperty(JSObject* object, JSGlobalObject* globalObject, const Identifier& name)
+static EncodedJSValue getOwnProperty(JSObject* object, JSGlobalObject* globalObject, PropertyName name)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     PropertySlot slot(object, PropertySlot::InternalMethodType::Get);
@@ -204,6 +204,8 @@ extern "C" EncodedJSValue JSC__JSObject__getOwnProperty(JSObject* object, JSGlob
 
 extern "C" EncodedJSValue JSC__JSObject__getOwnPropertyByImpl(JSObject* object, JSGlobalObject* globalObject, StringImpl& name)
 {
+    if (name.isAtom()) [[likely]]
+        return getOwnProperty(object, globalObject, static_cast<AtomStringImpl*>(&name));
     return getOwnProperty(object, globalObject, Identifier::fromString(globalObject->vm(), String(name)));
 }
 
@@ -377,6 +379,18 @@ extern "C" bool JSC__JSObject__putDirectMayBeIndex(JSObject* object, JSGlobalObj
     return !scope.exception();
 }
 
+extern "C" StringImpl* JSC__Identifier__create(JSGlobalObject* globalObject, const EncodedSlice& name)
+{
+    return toIdentifier(globalObject->vm(), name, NameIs::Rare).releaseImpl().leakRef();
+}
+
+extern "C" bool JSC__JSObject__putDirectByIdentifier(JSObject* object, JSGlobalObject* globalObject, const Identifier& name, EncodedJSValue value)
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    object->putDirectMayBeIndex(globalObject, name, JSValue::decode(value));
+    return !scope.exception();
+}
+
 extern "C" bool JSC__JSObject__putDirectNamedBy(JSObject* object, JSGlobalObject* globalObject, JSString* name, EncodedJSValue value)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
@@ -385,7 +399,7 @@ extern "C" bool JSC__JSObject__putDirectNamedBy(JSObject* object, JSGlobalObject
     // toIdentifier() lets go of the last string that it was asked about, which can run the finalizer of an addon.
     auto atom = name->toAtomString(globalObject);
     RETURN_IF_EXCEPTION(scope, false);
-    object->putDirectMayBeIndex(globalObject, Identifier::fromString(globalObject->vm(), Ref { *atom.data }), JSValue::decode(value));
+    object->putDirectMayBeIndex(globalObject, atom.data, JSValue::decode(value));
     return !scope.exception();
 }
 

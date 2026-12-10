@@ -150,7 +150,7 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
       const result = await run("messages.js", [], { ...env, ADDON: addon });
       expect(result).toEqual({ stdout: expect.any(String), stderr: "", exitCode: 0, signalCode: null });
       const report = JSON.parse(result.stdout.split("\n")[0]);
-      expect(report.intact).toBe(200);
+      expect(report.intact).toBe(1000);
       expect(report.blocksOnLoan).toBeLessThan(10);
       // Copies take 100.
       expect(report.grownMiB).toBeLessThan(isASAN || isDebug ? 70 : 50);
@@ -172,6 +172,15 @@ describe.skipIf(isWindows || !compiler)("a native addon's allocations", () => {
       expect(result).toEqual({ stdout: expect.any(String), stderr: "", exitCode: 0, signalCode: null });
       expect(JSON.parse(result.stdout.split("\n")[0])).toEqual({ interrupted: 0, kept: 0 });
     });
+
+    test.concurrent.each(["clearMarks", "clearMeasures", "abort", "clone"])(
+      "the finalizer of an external string can use what has released it: %s",
+      async way => {
+        const result = await run("reentry.js", [way], { ...env, ADDON: addon });
+        expect(result).toEqual({ stdout: expect.any(String), stderr: "", exitCode: 0, signalCode: null });
+        expect(result.stdout.split("\n")[0]).toBe("3");
+      },
+    );
 
     // AddressSanitizer sees the allocations of the engine if Malloc is set.
     test.skipIf(!isASAN)("the environment is there for the last finalizer of an external string", async () => {

@@ -452,6 +452,7 @@ enum Source {
     SlotsOfStructure(u32),
     SlotsOfObject,
     Held,
+    Found,
     Lookup {
         list: u8,
     },
@@ -462,7 +463,7 @@ impl Source {
     fn list(self) -> usize {
         match self {
             Self::SlotsOfStructure(_) => OF_KNOWN,
-            Self::SlotsOfObject | Self::Held => TEMPORARY,
+            Self::SlotsOfObject | Self::Held | Self::Found => TEMPORARY,
             Self::Lookup { list } => list.into(),
         }
     }
@@ -1478,14 +1479,16 @@ impl<'a> Serializer<'_, 'a> {
 
     fn looked_up(&mut self, object: JsLocal<'a, JSObject>, before: Lengths) -> Result<Members> {
         let names = self.lists.names[TEMPORARY].add_names_of(self.world.script()?, object)?;
-        let list = TEMPORARY as u8;
-        Ok(self.properties_since(before, names, Source::Lookup { list }))
+        Ok(self.properties_since(before, names, Source::Found))
     }
 
     /// JavaScript may have changed `object` since its properties were listed.
     #[cold]
     fn revalidate(&self, object: JsLocal<'a, JSObject>, properties: &mut Properties) {
         properties.epoch = self.world.epoch;
+        if let Source::Found = properties.source {
+            return;
+        }
         if let Source::SlotsOfStructure(known) = properties.source
             && let Kind::FinalObject(object) = Kind::of(object)
             && self.lists.known.list[known as usize].id == object.structure_id()
@@ -1529,8 +1532,14 @@ impl<'a> Serializer<'_, 'a> {
                     Kind::of(accessor.call_getter(self.world.script()?, object)?)
                 }
                 Kind::Empty | Kind::CustomAccessor => {
-                    let names = &self.lists.names[list];
-                    match names.get_own_property(self.world.script()?, object, &name)? {
+                    let (names, cx) = (&self.lists.names[list], self.world.script()?);
+                    let value = match left.source {
+                        Source::Found => {
+                            names.get_found_property(cx, object, left.lengths_before.names, &name)
+                        }
+                        _ => names.get_own_property(cx, object, &name),
+                    };
+                    match value? {
                         Some(value) => Kind::of(value),
                         None if left.is_shaped => {
                             self.out.writer.u8(tag::ABSENT);
@@ -1549,6 +1558,10 @@ impl<'a> Serializer<'_, 'a> {
             }
         }
         let before = left.lengths_before;
+        // To release the name of a deleted property can run the finalizer of an addon.
+        if self.lists.names[TEMPORARY].has_atoms_since(before.names) {
+            self.world.script()?;
+        }
         self.lists.names[TEMPORARY].rewind(before.names);
         self.held.truncate(before.held as usize);
         self.close_object(left.is_shaped)

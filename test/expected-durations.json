@@ -51829,6 +51829,10 @@
     "default": 7600,
     "asan": 11300
   },
+  "aot/callbacks-with-captures-beside-waits.test.ts": {
+    "default": 2000,
+    "asan": 8000
+  },
   "aot/code-for-foreign-calls-is-in-an-executable-that-can-use-it.test.ts": {
     "default": 6200,
     "asan": 18700

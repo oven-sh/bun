@@ -1175,7 +1175,9 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
             let likely = input.len().saturating_mul(32).max(LONG_OUTPUT_LEN);
             let max = max.min(likely.max(stream.context.announced_len(input)));
             stream.swap_memory();
-            result = bun_core::js_threads::blocking_on([input], |[input]| stream.context.do_all_work(input, &mut out.0, max));
+            result = bun_core::js_threads::blocking_on([input], |[input]| {
+                stream.context.do_all_work(input, &mut out.0, max)
+            });
             stream.swap_memory();
         }
         stream.context.free_state();

@@ -150,19 +150,17 @@ pub fn handle_handled_promise(global: &JSGlobalObject, promise: &JSPromise) {
 
 // HOST_EXPORT(Bun__setTLSRejectUnauthorizedValue, c)
 pub fn set_tls_reject_unauthorized_value(value: i32) {
-    VirtualMachine::get()
-        .set_tls_reject_unauthorized(Some(value != 0));
+    VirtualMachine::get().set_tls_reject_unauthorized(Some(value != 0));
 }
 
 // HOST_EXPORT(Bun__setVerboseFetchValue, c)
 pub fn set_verbose_fetch_value(value: i32) {
     use bun_http::HTTPVerboseLevel;
-    VirtualMachine::get()
-        .set_verbose_fetch(Some(match value {
-            1 => HTTPVerboseLevel::Headers as u8,
-            2 => HTTPVerboseLevel::Curl as u8,
-            _ => HTTPVerboseLevel::None as u8,
-        }));
+    VirtualMachine::get().set_verbose_fetch(Some(match value {
+        1 => HTTPVerboseLevel::Headers as u8,
+        2 => HTTPVerboseLevel::Curl as u8,
+        _ => HTTPVerboseLevel::None as u8,
+    }));
 }
 
 // `Bun__{add,remove}BakeSourceProviderSourceMap` /

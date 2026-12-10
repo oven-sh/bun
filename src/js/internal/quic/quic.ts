@@ -802,7 +802,7 @@ process.on("exit", () => {
  * @returns {void}
  */
 
-setCallbacks({
+const nativeCallbacks = {
   /**
    * Called when the QuicEndpoint C++ handle has closed and we need to finish
    * cleaning up the JS side.
@@ -1073,7 +1073,8 @@ setCallbacks({
     debug("stream want trailers callback", this[kOwner]);
     this[kOwner]![kTrailers]();
   },
-});
+};
+setCallbacks(nativeCallbacks);
 
 function assertPrivateSymbol(privateSymbol) {
   if (privateSymbol !== kPrivateConstructor) {
@@ -4586,6 +4587,8 @@ class QuicEndpoint {
    */
   constructor(config: EndpointOptions = kEmptyObject) {
     const options = this.#processEndpointOptions(config);
+    // The native side keeps them for each thread.
+    if (USES_THREADS) setCallbacks(nativeCallbacks);
     this.#handle = new Endpoint_(options);
     this.#handle![kOwner] = this;
     const inner = this.#inner;

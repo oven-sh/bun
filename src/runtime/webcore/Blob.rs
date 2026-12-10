@@ -4029,7 +4029,9 @@ fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
         let decoded = str.to_utf8();
         let mut remain = decoded.slice();
         while !remain.is_empty() {
-            match bun_core::js_threads::blocking_on([remain], |[remain]| bun_sys::write(file.fd(), remain)) {
+            match bun_core::js_threads::blocking_on([remain], |[remain]| {
+                bun_sys::write(file.fd(), remain)
+            }) {
                 bun_sys::Result::Ok(res) => {
                     written.set(written.get() + res);
                     remain = &remain[res..];
@@ -4099,7 +4101,9 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
 
     let mut remain = bytes;
     while !remain.is_empty() {
-        match bun_core::js_threads::blocking_on([remain], |[remain]| bun_sys::write(file.fd(), remain)) {
+        match bun_core::js_threads::blocking_on([remain], |[remain]| {
+            bun_sys::write(file.fd(), remain)
+        }) {
             bun_sys::Result::Ok(res) => {
                 written += res;
                 remain = &remain[res..];

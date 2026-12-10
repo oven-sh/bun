@@ -80,11 +80,14 @@ impl SpawnSyncEventLoop {
         // Set up the loop's internal data to point to this isolated event loop
         event_loop.as_handle().set_as_parent_of(loop_);
         // A loop that knows the VM gives up the heap while it waits, which other threads need in order to collect.
-        loop_.internal_loop_data.jsc_vm.set(if bun_core::js_threads::enabled() {
-            core::ptr::from_ref(vm.jsc_vm()).cast()
-        } else {
-            core::ptr::null()
-        });
+        loop_
+            .internal_loop_data
+            .jsc_vm
+            .set(if bun_core::js_threads::enabled() {
+                core::ptr::from_ref(vm.jsc_vm()).cast()
+            } else {
+                core::ptr::null()
+            });
         Some(this)
     }
 

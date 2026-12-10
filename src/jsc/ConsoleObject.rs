@@ -97,7 +97,10 @@ impl ConsoleState {
     }
 
     fn add_indent(&self, by: i16) {
-        self.open_groups.update(Ordering::Relaxed, Ordering::Relaxed, |open| open.saturating_add_signed(by));
+        self.open_groups
+            .update(Ordering::Relaxed, Ordering::Relaxed, |open| {
+                open.saturating_add_signed(by)
+            });
     }
 }
 
@@ -135,7 +138,11 @@ impl ConsoleObject {
 
     fn begin_message(&self, use_stderr: bool) -> Message<'_> {
         Message {
-            stream: if use_stderr { &self.error_writer } else { &self.writer },
+            stream: if use_stderr {
+                &self.error_writer
+            } else {
+                &self.writer
+            },
             use_stderr,
             lock: (!js_threads::enabled()).then(|| ConsoleStreamLock::acquire(use_stderr)),
             collected: Vec::new(),
@@ -501,7 +508,8 @@ fn print_message(
         MessageType::StartGroup | MessageType::StartGroupCollapsed
     );
     let state = ConsoleState::get();
-    let _indent_guard = is_start_group.then(|| scopeguard::guard(state, |state| state.add_indent(1)));
+    let _indent_guard =
+        is_start_group.then(|| scopeguard::guard(state, |state| state.add_indent(1)));
 
     if is_start_group && vals.is_empty() {
         // No label prints nothing, so return before the before-print hook of
@@ -5719,10 +5727,7 @@ pub(crate) extern "C" fn Bun__ConsoleObject__count(
 
 #[unsafe(no_mangle)]
 #[crate::host_call]
-pub(crate) extern "C" fn Bun__ConsoleObject__countReset(
-    _: &JSGlobalObject,
-    label: &BunString,
-) {
+pub(crate) extern "C" fn Bun__ConsoleObject__countReset(_: &JSGlobalObject, label: &BunString) {
     let hash = bun_wyhash::hash(&label.to_utf8());
     // we don't delete it because deleting is implemented via tombstoning
     if let Some(v) = ConsoleState::get().counts.lock().get_mut(&hash) {
@@ -5760,7 +5765,11 @@ pub(crate) extern "C" fn Bun__ConsoleObject__timeEnd(global: &JSGlobalObject, la
     let slice: &[u8] = &utf8;
     let id = bun_wyhash::hash(slice);
     // Replace the slot with `None`, returning the previous value.
-    let Some(prev) = ConsoleState::get().timers.lock().get_mut(&id).map(Option::take)
+    let Some(prev) = ConsoleState::get()
+        .timers
+        .lock()
+        .get_mut(&id)
+        .map(Option::take)
     else {
         return;
     };

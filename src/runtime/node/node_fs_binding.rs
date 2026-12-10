@@ -57,7 +57,9 @@ fn run_sync_with<R: FsReturn, A: FsArgument>(
 }
 
 fn lends_buffer(arguments: &[JSValue]) -> bool {
-    (arguments.iter()).any(|value| value.is_cell() && (value.js_type().is_array_buffer_like() || value.js_type().is_array()))
+    (arguments.iter()).any(|value| {
+        value.is_cell() && (value.js_type().is_array_buffer_like() || value.js_type().is_array())
+    })
 }
 
 /// `Bindings(FunctionEnum).runSync`.
@@ -219,7 +221,9 @@ impl Binding {
 
     /// `callSync(.cp)`.
     pub(crate) fn cp_sync(&self, cx: &mut JsScope<'_>, args: &[JsLocal<'_>]) -> JsResult<JSValue> {
-        run_sync_with::<(), args::Cp<'static>>(cx, args, |node_fs, args| node_fs.cp(args, Flavor::Sync))
+        run_sync_with::<(), args::Cp<'static>>(cx, args, |node_fs, args| {
+            node_fs.cp(args, Flavor::Sync)
+        })
     }
 
     /// `callAsync(.readdir)` — `args.recursive` selects
@@ -272,8 +276,7 @@ impl Binding {
 
         let watch_args = fs::Watcher::Arguments::from_js(&cx, &mut slice)?;
 
-        match NodeFS::watch(watch_args)
-        {
+        match NodeFS::watch(watch_args) {
             Err(ref err) => Err(global.throw_value(err.to_js(global))),
             Ok(res) => Ok(res),
         }
@@ -291,8 +294,7 @@ impl Binding {
 
         let wf_args = fs::StatWatcher::Arguments::from_js(&cx, &mut slice)?;
 
-        match NodeFS::watch_file(wf_args)
-        {
+        match NodeFS::watch_file(wf_args) {
             Err(ref err) => Err(global.throw_value(err.to_js(global))),
             Ok(res) => Ok(res),
         }
@@ -383,9 +385,7 @@ impl Binding {
         cx: &mut JsScope<'_>,
         args: &[JsLocal<'_>],
     ) -> JsResult<JSValue> {
-        run_sync::<ret::Readdir, args::Readdir<'static>, { NodeFSFunctionEnum::Readdir }>(
-            cx, args,
-        )
+        run_sync::<ret::Readdir, args::Readdir<'static>, { NodeFSFunctionEnum::Readdir }>(cx, args)
     }
     // pub const statfs = callAsync(.statfs);
     // pub const statfsSync = callSync(.statfs);

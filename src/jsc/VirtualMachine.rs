@@ -3714,7 +3714,9 @@ impl VirtualMachine {
     /// Whether TLS certificate verification is enforced, from the cached override or the env loader.
     pub fn get_tls_reject_unauthorized(&self) -> bool {
         let setting = &self.realm_state().tls_reject_unauthorized;
-        setting.catch_up(&self.applied_settings.tls_reject_unauthorized, |value| self.default_tls_reject_unauthorized.set(value));
+        setting.catch_up(&self.applied_settings.tls_reject_unauthorized, |value| {
+            self.default_tls_reject_unauthorized.set(value)
+        });
         if let Some(v) = self.default_tls_reject_unauthorized.get() {
             return v;
         }
@@ -3779,7 +3781,9 @@ impl VirtualMachine {
     pub fn get_verbose_fetch(&self) -> bun_http::HTTPVerboseLevel {
         use bun_http::HTTPVerboseLevel as L;
         let setting = &self.realm_state().verbose_fetch;
-        setting.catch_up(&self.applied_settings.verbose_fetch, |value| self.default_verbose_fetch.set(value));
+        setting.catch_up(&self.applied_settings.verbose_fetch, |value| {
+            self.default_verbose_fetch.set(value)
+        });
         if let Some(v) = self.default_verbose_fetch.get() {
             // Note: field is `Option<u8>` until the b2-cycle widens it;
             // map ordinals back.

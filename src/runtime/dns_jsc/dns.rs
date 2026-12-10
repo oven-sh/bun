@@ -81,7 +81,9 @@ fn global_resolver(global_this: &JSGlobalObject) -> &'static RefPtr<Resolver> {
         RefPtr::new(Resolver::setup(vm, None, options))
     });
     let setting = &vm.realm_state().dns_servers;
-    setting.catch_up(&vm.applied_settings.dns_servers, |servers| resolver.replace_servers(&servers.unwrap_or_default()));
+    setting.catch_up(&vm.applied_settings.dns_servers, |servers| {
+        resolver.replace_servers(&servers.unwrap_or_default())
+    });
     resolver
 }
 

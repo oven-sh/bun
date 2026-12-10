@@ -1448,11 +1448,14 @@ pub(crate) fn published_files(
             }
             BinType::Dir if kind == bun_sys::FileKind::Directory => {
                 if let Some(bin_dir) = open_dir_if_present(root_dir, &bin.path) {
+                    // `is_excluded` removes `depth - 1` components from a path to anchor the patterns
+                    // of an ignore file.
+                    let depth = strings::count_char(bin.path.as_bytes(), b'/') + 2;
                     iterate_project_tree(
                         &mut pack_queue,
                         &[],
                         None,
-                        DirInfo(bin_dir, bin.path.as_bytes().into(), 2),
+                        DirInfo(bin_dir, bin.path.as_bytes().into(), depth),
                         (root_path, 0),
                         log_level,
                     )?;

@@ -199,10 +199,12 @@ function pipelineImpl(streams, callback, opts?) {
   let finishCount = 0;
 
   function finish(err) {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(finish, err)) return;
     finishImpl(err, --finishCount === 0);
   }
 
   function finishOnlyHandleError(err) {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(finishOnlyHandleError, err)) return;
     finishImpl(err, false);
   }
 

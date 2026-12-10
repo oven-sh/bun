@@ -201,6 +201,17 @@ describe("the event loop of a thread", () => {
   );
 
   prints(
+    "has the realm's Bun.main",
+    `Bun.main = "a";
+     console.log(new Thread(() => (Bun.main += "b")).join(), Bun.main);`,
+    ["ab ab"],
+    { env: { BUN_DESTRUCT_VM_ON_EXIT: "1" } },
+  );
+
+  const evaluated = `new Thread(() => console.log(process._eval));`;
+  prints("has the source of -e", "", [evaluated], { args: ["--useJSThreads", "-e", evaluated] });
+
+  prints(
     "isMainThread tells a Worker from the main realm, whichever thread asks first",
     `console.log(...new Thread(() => [Bun.isMainThread, require("node:worker_threads").isMainThread, require("node:worker_threads").threadId]).join());`,
     ["true true 0"],
@@ -357,6 +368,17 @@ describe.each([
      process.exit(6);`,
     ["exit 6"],
     { env, exitCode: 6 },
+  );
+
+  prints(
+    "does not lose what a running thread has written",
+    `${gate}
+     const written = gate();
+     new Thread(() => { console.log("console"); process.stdout.write("stdout"); written.open(); for (;;); });
+     written.wait();
+     process.exit();`,
+    ["console", "stdout"],
+    { env },
   );
 
   prints(

@@ -204,6 +204,10 @@ fn detach_buffers<'a>(
 ) -> Result<()> {
     for (buffer, place) in buffers_in(list).zip(attachments) {
         let contents = buffer.try_transfer_contents(cx);
+        // By another thread.
+        if contents.is_none() && buffer.is_detached() {
+            return Err(Failure::BufferDetachedMeanwhile);
+        }
         *place = Attachment::Buffer(contents.ok_or(Failure::Unspecified)?);
     }
     Ok(())

@@ -310,6 +310,7 @@ pub struct ResolvedBuiltins {
     process_reaches_code_on_its_prototypes: bool,
     inspects_prototype_chain_of_process: bool,
     thread_globals: ThreadGlobals,
+    mentions_that_observe_threads: Box<[Option<ExprId>]>,
     method_that_hands_out_global_object_may_come_out: bool,
     tables_of_loaders_written: Box<[ExprId]>,
     unlocked: OnceLock<Arc<[u32]>>,
@@ -533,6 +534,11 @@ impl ResolvedBuiltins {
 
     pub fn thread_globals(&self) -> ThreadGlobals {
         self.thread_globals
+    }
+
+    /// `None` stands for a key of a pattern.
+    pub fn mentions_that_observe_threads(&self) -> &[Option<ExprId>] {
+        &self.mentions_that_observe_threads
     }
 
     pub fn method_that_hands_out_global_object_may_come_out(&self) -> bool {

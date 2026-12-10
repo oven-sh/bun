@@ -131,6 +131,19 @@ const scenarios: Record<string, () => unknown> = {
     return [...moved.subarray(0, 3)];
   },
 
+  "path changes after it is validated"() {
+    fs.writeFileSync("a", "truncated");
+    fs.writeFileSync("ab", "whole");
+    const path = Buffer.from("ab");
+    const options = {
+      get encoding() {
+        new Thread(() => (path[1] = 0)).join();
+        return "utf8" as const;
+      },
+    };
+    return fs.readFileSync(path, options);
+  },
+
   "readSync into WebAssembly memory"() {
     fs.writeFileSync("file", "abc");
     const bytes = new Uint8Array(new WebAssembly.Memory({ initial: 1 }).buffer);
@@ -193,6 +206,12 @@ const scenarios: Record<string, () => unknown> = {
       const post = async (n: number) => (await fetch(url, { method: "POST", body: `${i}${n}` })).text();
       return (await Promise.all(range(3).map(n => here(post(n))))).join();
     });
+  },
+
+  async "location of another thread's server"() {
+    using server = serve(() => new Response());
+    const location = () => `${server.url} ${server.hostname} ${server.port}`;
+    return (await onThreads(location)).map(seen => seen.replaceAll(`${server.port}`, "PORT"));
   },
 
   async "a server on each thread, over shared state"() {

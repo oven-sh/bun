@@ -90,6 +90,8 @@ pub(crate) struct Response {
     init: JsCell<Init>,
     url: JsCell<BunString>,
     redirected: Cell<bool>,
+    /// Only script has it, and its body is no stream. `sharedWhile` in `docs/project/bindgen.mdx`.
+    pub(crate) is_shared: Cell<bool>,
     /// The JS wrapper, fetch (so a discarded JS Response can still resolve
     /// its body) and HTMLRewriter each hold a ref.
     ref_count: Cell<u32>,
@@ -116,6 +118,7 @@ impl Default for Response {
             redirected: Cell::new(false),
             ref_count: Cell::new(1),
             weak_ptr_data: WeakPtrData::EMPTY,
+            is_shared: Cell::new(false),
             js_ref: JsCell::new(JsRef::empty()),
             reported_estimated_size: Cell::new(0),
             abort_listener: OnceCell::new(),
@@ -341,7 +344,51 @@ impl Response {
 
     /// The wrapper adopts the ref.
     pub(crate) fn to_js(self: RefPtr<Self>, global_object: &JSGlobalObject) -> JSValue {
+        self.leave_to_script();
         self.wrap(global_object).to_js()
+    }
+
+    /// For a caller that gives its ref to a new wrapper.
+    fn leave_to_script(&self) {
+        self.is_shared.set(
+            bun_jsc::js_threads::enabled()
+                && self.ref_count.get() == 1
+                && self.abort_listener.get().is_none()
+                && !matches!(self.get_body_value(), BodyValue::Locked(_)),
+        );
+    }
+
+    /// If `value` is a `Response` that another thread shares, one of this thread that has taken its body.
+    #[inline]
+    pub(crate) fn adopt(global: &JSGlobalObject, value: JSValue) -> JSValue {
+        if value.belongs_to_another_thread() {
+            Self::adopt_from_another_thread(global, value).unwrap_or(value)
+        } else {
+            value
+        }
+    }
+
+    #[cold]
+    fn adopt_from_another_thread(global: &JSGlobalObject, value: JSValue) -> Option<JSValue> {
+        // SAFETY: this is what `clone()` and `blob()` do.
+        let other = unsafe { js::from_js_of_any_thread(&value) }?;
+        let init = match other.init.get().clone(global) {
+            Ok(init) => init,
+            Err(error) => return Some(global.take_error(error)),
+        };
+        let body = match other.get_body_value() {
+            BodyValue::Null => BodyValue::Null,
+            BodyValue::Empty => BodyValue::Empty,
+            body => core::mem::replace(body, BodyValue::Used),
+        };
+        let response = Response {
+            body: Body::new(body),
+            init: JsCell::new(init),
+            url: JsCell::new(other.url.get().clone()),
+            redirected: other.redirected.clone(),
+            ..Default::default()
+        };
+        Some(RefPtr::new(response).to_js(global))
     }
 
     /// As `to_js`, for code that goes on to use the struct.
@@ -602,6 +649,18 @@ impl Response {
         let cx = cx.js_thread();
         let global_this = cx.global();
         self.throw_if_body_unusable(global_this)?;
+        // To clone a file can turn it into a stream.
+        if self.is_shared.get()
+            && matches!(self.get_body_value(), BodyValue::Blob(blob) if blob.needs_to_read_file() || blob.is_s3())
+        {
+            if this_value.to_js().belongs_to_another_thread() {
+                return Err(bun_jsc::js_threads::throw_concurrent_access_error(
+                    global_this,
+                    "This Response belongs to another thread",
+                ));
+            }
+            self.is_shared.set(false);
+        }
         let cloned = self.clone(&cx)?;
 
         let js_wrapper = cloned.to_js(global_this);
@@ -810,6 +869,7 @@ impl Response {
         init: JsLocal<'a>,
     ) -> JsResult<JsWrapper<'a, Self>> {
         let response = Self::construct_into(cx.global(), body.to_js(), init.to_js())?;
+        response.leave_to_script();
         let this_value = structure.create(&cx.heap, response);
         this_value.set_js_ref_weak();
         Self::wrapped_by(this_value).check_body_stream_ref(cx.global());

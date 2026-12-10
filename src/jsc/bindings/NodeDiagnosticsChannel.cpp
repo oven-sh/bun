@@ -67,7 +67,7 @@ JSC_DEFINE_HOST_FUNCTION(jsObservePromise, (JSGlobalObject * globalObject, CallF
     promise->markAsHandled();
     promise->performPromiseThenExported(vm, globalObject, callFrame->argument(2), callFrame->argument(3), jsUndefined());
     if (!wasHandled)
-        promise->setFlags(promise->flags() & ~JSPromise::isHandledFlag);
+        promise->markAsUnhandled();
     return JSValue::encode(jsBoolean(true));
 }
 

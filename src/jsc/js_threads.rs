@@ -52,6 +52,11 @@ pub struct Locker<'a> {
 }
 
 impl Locker<'_> {
+    pub const NONE: Self = Self {
+        word: None,
+        _lock: PhantomData,
+    };
+
     /// `JSC::CellLocker`. Does nothing if the value is not a cell.
     #[inline]
     pub fn cell(value: JSValue) -> Self {
@@ -119,8 +124,10 @@ pub fn is_in_heap_of_this_thread(value: JSValue) -> bool {
 /// Only if threads are [`enabled`].
 #[cold]
 pub fn throw_concurrent_access_error(global: &JSGlobalObject, message: &str) -> JsError {
+    global.throw_value(create_concurrent_access_error(global, message))
+}
+
+pub(crate) fn create_concurrent_access_error(global: &JSGlobalObject, message: &str) -> JSValue {
     let message = bun_core::String::clone_utf8(message.as_bytes());
-    global.throw_value(Bun__JSThreads__createConcurrentAccessError(
-        global, &message,
-    ))
+    Bun__JSThreads__createConcurrentAccessError(global, &message)
 }

@@ -1,6 +1,6 @@
 //! https://html.spec.whatwg.org/multipage/workers.html#the-global-scope
 
-use core::cell::Cell;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::event::{Event, EventType};
 use super::event_target::{Change, EventTarget, Overrides, Target};
@@ -9,11 +9,11 @@ use crate::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result
 use crate::generated_bindgen::event::EventName;
 use crate::generated_bindgen::event_target::{OptionsToAdd, OptionsToRemove};
 use crate::generated_bindgen::global_scope::js_GlobalScope as js;
-use crate::{JSObject, Stopped, WeakDomContext};
+use crate::{JSObject, Stopped, WeakDomContext, js_threads};
 
 #[derive(Default)]
 pub struct GlobalScope {
-    has_entry_settled: Cell<bool>,
+    has_entry_settled: AtomicBool,
 }
 
 type Object<'a> = JsWrapper<'a, GlobalScope>;
@@ -37,6 +37,7 @@ impl GlobalScope {
     }
 
     fn of<'a>(heap: &JsHeap<'a>) -> Object<'a> {
+        let _locker = js_threads::Locker::cell(heap.global_object_value().to_js());
         Self::existing(heap).unwrap_or_else(|| {
             let this = Self::default().into_js(heap);
             heap.set_global_scope_object(this.as_value());
@@ -49,15 +50,30 @@ impl GlobalScope {
     /// `None` if it has never had a listener.
     pub(super) fn existing_target<'a>(heap: &JsHeap<'a>) -> Option<Target<'a>> {
         js::event_target(Self::existing(heap)?, heap)
+            .filter(|it| !it.to_js().belongs_to_another_thread())
     }
 
-    pub(super) fn target<'a>(heap: &JsHeap<'a>) -> Target<'a> {
+    /// `None` on a `Thread`: the events of a realm are for the thread that has made it.
+    pub(super) fn target<'a>(heap: &JsHeap<'a>) -> Option<Target<'a>> {
+        if heap
+            .global_object_value()
+            .to_js()
+            .belongs_to_another_thread()
+        {
+            return None;
+        }
         let this = Self::of(heap);
-        js::event_target(this, heap).unwrap_or_else(|| {
+        js::event_target(this, heap).or_else(|| {
             let target = EventTarget::new(WeakDomContext::of_realm(heap), &OVERRIDES);
             let target = target.into_js(heap);
             js::set_event_target(this, heap, target);
-            target
+            Some(target)
+        })
+    }
+
+    fn target_or_throw<'a>(heap: &JsHeap<'a>) -> Result<'a, Target<'a>> {
+        Self::target(heap).ok_or_else(|| {
+            heap.concurrent_access_error("The events of globalThis belong to another thread")
         })
     }
 
@@ -71,7 +87,12 @@ impl GlobalScope {
     }
 
     pub(crate) fn set_onmessage<'a>(heap: &JsHeap<'a>, value: JsLocal<'a>) -> Result<'a, ()> {
-        EventTarget::set_event_handler(Self::target(heap), heap, EventName::Message, value)
+        EventTarget::set_event_handler(
+            Self::target_or_throw(heap)?,
+            heap,
+            EventName::Message,
+            value,
+        )
     }
 
     pub(crate) fn onerror<'a>(heap: &JsHeap<'a>) -> JsLocal<'a> {
@@ -79,7 +100,7 @@ impl GlobalScope {
     }
 
     pub(crate) fn set_onerror<'a>(heap: &JsHeap<'a>, value: JsLocal<'a>) -> Result<'a, ()> {
-        EventTarget::set_event_handler(Self::target(heap), heap, EventName::Error, value)
+        EventTarget::set_event_handler(Self::target_or_throw(heap)?, heap, EventName::Error, value)
     }
 
     pub(super) fn remove_all_event_listeners(heap: &JsHeap<'_>) {
@@ -119,7 +140,10 @@ impl GlobalScope {
     /// As in Node, `parentPort` delivers nothing while the module that handles its messages is loading.
     pub(super) fn holds_back<'a>(heap: &JsHeap<'a>, port: JsWrapper<'a, MessagePortRef>) -> bool {
         Self::existing(heap).is_some_and(|this| {
-            !this.payload_guard().has_entry_settled.get()
+            !this
+                .payload_guard()
+                .has_entry_settled
+                .load(Ordering::Relaxed)
                 && js::parent_port(this, heap).is_some_and(|it| it.to_js() == port.to_js())
         })
     }
@@ -127,8 +151,12 @@ impl GlobalScope {
     /// The entry module of the worker has been evaluated, or has failed. What it has thrown is dropped.
     pub(crate) fn entry_settled(cx: &mut JsScope<'_>) -> core::result::Result<(), Stopped> {
         let (heap, this) = (&cx.heap, Self::of(&cx.heap));
-        this.payload_guard().has_entry_settled.set(true);
-        if let Some(port) = js::parent_port(this, heap) {
+        this.payload_guard()
+            .has_entry_settled
+            .store(true, Ordering::Relaxed);
+        if let Some(port) = js::parent_port(this, heap)
+            && !port.to_js().belongs_to_another_thread()
+        {
             port.payload_guard().start_if_held_back(port, heap);
         }
         let Some(hook) = js::entry_evaluated_hook(this, heap) else {
@@ -158,7 +186,7 @@ pub(crate) fn add_event_listener<'a>(
     let Some(listener) = listener else {
         return Ok(());
     };
-    let target = GlobalScope::target(heap);
+    let target = GlobalScope::target_or_throw(heap)?;
     (target.payload_guard()).add_with_options(target, heap, kind, listener, options)
 }
 
@@ -177,6 +205,6 @@ pub(crate) fn dispatch_event<'a>(
     cx: &mut JsScope<'a>,
     event: JsWrapper<'a, Event>,
 ) -> Result<'a, bool> {
-    let target = GlobalScope::target(&cx.heap);
+    let target = GlobalScope::target_or_throw(&cx.heap)?;
     target.payload_guard().dispatch_event(target, cx, event)
 }

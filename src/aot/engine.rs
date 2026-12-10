@@ -223,6 +223,14 @@ impl EngineOptions {
         self.record.excluded_code |= ExcludedCode::CODE_OUTSIDE_IMAGE;
     }
 
+    pub fn admits_js_threads(&self) -> bool {
+        self.record.admitted_code.contains(AdmittedCode::THREADS)
+    }
+
+    pub fn admit_js_threads(&mut self) {
+        self.record.admitted_code |= AdmittedCode::THREADS;
+    }
+
     /// The record as the engine gets it, to be written behind a program that goes to a file: which code is left out is no part of the
     /// program, and whoever compiles the file again is to compile what this build compiled. The number of threads is left out: it
     /// changes nothing in what is compiled, and builds that differ in it alone write the same file.

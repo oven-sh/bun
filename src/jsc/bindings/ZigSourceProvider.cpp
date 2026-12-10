@@ -430,11 +430,7 @@ bool hasStringTooLongForBytecodeCache(JSC::VM& vm, const JSC::SourceCode& source
     if (provider.sourceURLDirective().length() >= limit || provider.sourceMappingURLDirective().length() >= limit)
         return true;
     // Every other string in the unlinked code is a parser identifier, so it's in the atom table.
-    for (auto& atom : vm.atomStringTable()->table()) {
-        if (atom->length() >= limit)
-            return true;
-    }
-    return false;
+    return vm.atomStringTable()->lengthOfLongestAtom() >= limit;
 }
 
 // bun:internal-for-testing: whether the source of a function knows where its lines start. Before anything asked for a

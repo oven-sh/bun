@@ -935,6 +935,7 @@ impl<'a> Build<'a> {
             in_parallel: &in_parallel,
         });
         steps.end("contents of the program");
+        self.uses_js_threads |= contents.uses_threads;
         self.files_of_guesses = match options.aot.checks_only || options.load.runs_tests {
             true => Vec::new(),
             false => {
@@ -1164,6 +1165,7 @@ impl<'a> Build<'a> {
                         || contents.loads_by_unknown_name
                         || roots.loads_path,
                     takes_first_texts: options.aot.takes_first_texts,
+                    uses_threads: self.uses_js_threads,
                 },
             ),
             code: CodeOptions {

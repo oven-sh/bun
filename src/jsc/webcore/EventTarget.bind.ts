@@ -93,10 +93,10 @@ export const AbortSignal = b.class({
   memoryCost: true,
   internalFields: { reason: b.any },
   proto: {
-    aborted: { getter: b.bool, pure: true },
-    reason: { getter: b.any, capability: "heap" },
+    aborted: { getter: b.bool, pure: true, threads: "any" },
+    reason: { getter: b.any, capability: "heap", passThis: true, threads: "any" },
     onabort: eventHandler,
-    throwIfAborted: { capability: "heap", throws: true },
+    throwIfAborted: { capability: "heap", throws: true, passThis: true, threads: "any" },
   },
   static: {
     abort: { args: { reason: b.any }, returns: b.instance(() => AbortSignal), length: 0, capability: "heap" },
@@ -109,8 +109,9 @@ export const AbortSignal = b.class({
     any: { args: { signals: b.any }, returns: b.instance(() => AbortSignal), ...js },
   },
   calledFromCpp: {
+    createStandIn: { returns: b.any, capability: "heap", passThis: true, threads: "any" },
     isAborted: { returns: b.bool, rustName: "get_aborted" },
-    abortReason: { returns: b.any, capability: "heap", rustName: "get_reason" },
+    abortReason: { returns: b.any, capability: "heap", passThis: true, rustName: "get_reason", threads: "any" },
     /** It returns the `id`, which is not 0. */
     addAbortAlgorithm: { args: { algorithm: b.any }, returns: b.any, capability: "heap", throws: true, passThis: true },
     removeAbortAlgorithm: { args: { id: b.f64 }, capability: "heap", passThis: true },
@@ -123,14 +124,14 @@ export const AbortController = b.class({
   outlivesFeature: true,
   construct: { capability: "heap", passStructure: true, fresh: true },
   proto: {
-    signal: { getter: b.instance(() => AbortSignal), capability: "heap", passThis: true },
-    abort: { args: { reason: b.any }, length: 0, passThis: true, ...js },
+    signal: { getter: b.instance(() => AbortSignal), capability: "heap", passThis: true, threads: "any" },
+    abort: { args: { reason: b.any }, length: 0, passThis: true, ...js, threads: "any" },
   },
   internalFields: { signal: b.instance(() => AbortSignal) },
   calledFromCpp: {
     createForStream: { static: true, returns: b.any, capability: "heap" },
-    abortForStream: { args: { reason: b.any }, capability: "js", throws: true, passThis: true },
-    signal: { returns: b.any, capability: "heap", passThis: true, rustName: "get_signal" },
+    abortForStream: { args: { reason: b.any }, capability: "js", throws: true, passThis: true, threads: "any" },
+    signal: { returns: b.any, capability: "heap", passThis: true, rustName: "get_signal", threads: "any" },
   },
 });
 

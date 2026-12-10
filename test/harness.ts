@@ -148,7 +148,7 @@ for (let key in bunEnv) {
     delete bunEnv[key];
   }
 
-  if (key.startsWith("BUN_DEBUG_") && key !== "BUN_DEBUG_QUIET_LOGS") {
+  if (key.startsWith("BUN_DEBUG_") && key !== "BUN_DEBUG_QUIET_LOGS" && key !== "BUN_DEBUG_TEST_AOT_THREADS") {
     delete ciEnv[key];
     delete bunEnv[key];
   }

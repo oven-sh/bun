@@ -295,7 +295,7 @@ JSC_DEFINE_HOST_FUNCTION(AOT__TextDecoder__decode, (JSC::JSGlobalObject * global
     auto* view = dynamicDowncast<JSC::JSUint8Array>(callFrame->argument(0));
     bool removesByteOrderMark = false;
     bool replacesInvalidBytes = false;
-    if (decoder && view && Bun::hasFixedUnsharedBytes(view) && callFrame->argument(1).isUndefinedOrNull() && TextDecoder__startsUTF8(decoder->payload(), &removesByteOrderMark, &replacesInvalidBytes)) [[likely]] {
+    if (decoder && view && !JSC::threadsEnabled() && Bun::hasFixedUnsharedBytes(view) && callFrame->argument(1).isUndefinedOrNull() && TextDecoder__startsUTF8(decoder->payload(), &removesByteOrderMark, &replacesInvalidBytes)) [[likely]] {
         std::span<const uint8_t> bytes { view->typedVector(), view->length() };
         constexpr std::array<uint8_t, 3> byteOrderMark { 0xef, 0xbb, 0xbf };
         if (removesByteOrderMark && bytes.size() >= byteOrderMark.size() && !memcmp(bytes.data(), byteOrderMark.data(), byteOrderMark.size()))

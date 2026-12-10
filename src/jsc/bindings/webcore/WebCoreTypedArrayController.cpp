@@ -68,6 +68,9 @@ bool WebCoreTypedArrayController::JSArrayBufferOwner::isReachableFromOpaqueRoots
 
 JSC::WeakHandleOwner::FinalizeResult WebCoreTypedArrayController::JSArrayBufferOwner::finalize(JSC::Handle<JSC::Unknown> handle, void*)
 {
+    // Another thread may be dropping the last reference to the buffer.
+    if (JSC::threadsEnabled()) [[unlikely]]
+        return FinalizeResult::KeepImpl;
     auto& wrapper = *static_cast<JSC::JSArrayBuffer*>(handle.slot()->asCell());
     weakClear(wrapper.impl()->m_wrapper, &wrapper);
     return FinalizeResult::KeepImpl;

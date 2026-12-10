@@ -46,6 +46,11 @@ extern "C" void Bun__JSThreads__leaveBlocking(uint64_t token)
     errno = error;
 }
 
+extern "C" void Bun__JSThreads__runBlocking(void* function, void (*call)(void*))
+{
+    BlockingScope::run(WhileBlocked::ChangeAnything, [&] { call(function); });
+}
+
 extern "C" ThreadLocks::Word* Bun__JSThreads__lockCell(EncodedJSValue encodedValue, bool shared)
 {
     JSValue value = JSValue::decode(encodedValue);

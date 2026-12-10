@@ -101,13 +101,16 @@ impl Shard {
     }
 
     #[inline(always)]
-    pub(crate) fn allocate(&self, size: usize, align: usize) -> Option<Block> {
+    pub(crate) fn allocate(&self, size: usize, align: usize, zero: bool) -> Option<Block> {
         let class = class::of(size, align);
         match SLABS.get(class) {
             Some(&slab) => {
                 let cursor = self.cursor(class);
                 if cursor.remaining() == 0 {
-                    slab::refill(self, class, slab)?;
+                    // Zeros may never be touched, nor the end of a buffer. The garbage collector's blocks are aligned.
+                    let is_touched =
+                        !zero && (size <= class::UNIT || align == class::MAX_SLAB_BLOCK);
+                    slab::refill(self, class, slab, is_touched)?;
                 }
                 let (address, is_zero) = cursor.pop::<true>()?;
                 Block::new(address, if is_zero { 0 } else { slab.size() })
@@ -246,11 +249,9 @@ impl Shard {
     #[inline]
     pub(crate) fn return_borrowed(&self, last: &'static Page) {
         const KEPT: usize = 1;
-        let is_own = self
-            .thread
-            .get_relaxed()
-            .is_some_and(|it| last.thread.is(it))
-            && self.heap.is(last.heap());
+        // In this order: this thread's page in another heap can be destroyed, and its record reused, at any time.
+        let is_own = self.heap.is(last.heap())
+            && (self.thread.get_relaxed()).is_some_and(|it| last.thread.is(it));
         if !(is_own && last.is_borrowed.get()) {
             return;
         }

@@ -128,6 +128,30 @@ A callback passed to `.then()`, or the code after an `await`, runs on the thread
 
 The promises from `asyncJoin()`, `asyncHold()`, `asyncWait()` and `Atomics.waitAsync()` always settle on the thread that asked for them.
 
+## Files, network and processes
+
+Every thread can read files, call `fetch()`, start servers, open sockets and spawn processes. The callbacks and promises of that work run on the thread that started it. On Linux, threads can serve one port over shared state:
+
+```ts
+const stats = { requests: 0 };
+
+for (let i = 0; i < 4; i++) {
+  new Thread(() => {
+    Bun.serve({
+      port: 3000,
+      reusePort: true,
+      fetch: () => Response.json(Atomics.add(stats, "requests", 1)),
+    });
+  });
+}
+```
+
+A server, socket, `Subprocess`, `FileSink`, shell command or `new RedisClient()` is kept to the thread that created it. Other threads can read a server's `url`, `hostname` and `port`. `Bun.redis` opens one connection for each thread that uses it.
+
+`console` messages from different threads don't interleave. All threads share the counters, timers and groups of `console`.
+
+`process.send()` serializes the message at once, and the main thread's event loop sends it and calls the callback. Only the main thread can pass a handle.
+
 ## Requests, blobs and signals
 
 Any thread can use a `Blob`, `File`, `Bun.file()`, `TextDecoder`, `URLPattern`, `Bun.Glob`, `Bun.CryptoHasher`, `Bun.Archive` or `Bun.S3Client`, and can read an `Event`. An `EventTarget`, `WebSocket`, `MessagePort`, `Worker`, `HTMLRewriter` or `Bun.Transpiler` is kept to the thread that created it. Each thread has its own `performance` marks and measures.

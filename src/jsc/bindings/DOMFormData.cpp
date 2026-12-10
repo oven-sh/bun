@@ -66,9 +66,10 @@ Ref<DOMFormData> DOMFormData::copy() const
     copy->m_items = m_items;
     for (auto& item : copy->m_items) {
         if (auto* blob = std::get_if<RefPtr<Blob>>(&item.data)) {
-            String fileName = (*blob)->fileName();
-            *blob = Blob::create(static_cast<void*>((*blob)->impl()));
-            (*blob)->setFileName(WTF::move(fileName));
+            Ref original = **blob;
+            Bun::NativeLocker blobLocker { original.get() };
+            *blob = Blob::create(static_cast<void*>(original->impl()));
+            (*blob)->setFileName(original->fileName());
         }
     }
     return copy;

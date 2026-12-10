@@ -69,7 +69,8 @@ fn do_send_err(
 
 struct MessageOfThread(IPC::SendHandle);
 
-// SAFETY: it has no handle, and any thread of the realm may unprotect its callback.
+// SAFETY: it has no handle, and any thread of the realm may unprotect its callback. Only the main
+// thread takes one out of the queue, while it runs script. What is left at teardown is never dropped.
 unsafe impl Send for MessageOfThread {}
 
 /// What `Thread`s have passed to `process.send()`. Only the main thread has the channel.

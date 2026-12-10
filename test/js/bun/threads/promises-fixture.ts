@@ -128,7 +128,7 @@ const scenarios: Record<string, () => unknown> = {
     const threads = range(2).map(
       () =>
         new Thread(() => {
-          for (let last = null; !shared.done;) {
+          for (let last: Promise<unknown> | null = null; !shared.done;) {
             if (shared.promise === last) continue;
             last = shared.promise!;
             for (let i = 0; i < 20; i++) {

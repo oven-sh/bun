@@ -5,6 +5,7 @@
 #include "JSMockFunction.h"
 #include "ZigGlobalObject.h"
 #include "headers.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/IdentifierInlines.h>
 #include <JavaScriptCore/JSMapInlines.h>
 #include <JavaScriptCore/JSMapIterator.h>
@@ -144,6 +145,8 @@ static void stubGlobal(Zig::GlobalObject* globalObject, JSValue key, JSValue val
 
 JSC_DEFINE_HOST_FUNCTION(jsViStubGlobal, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (throwIfSpawnedThread(lexicalGlobalObject, "vi.stubGlobal()"_s)) [[unlikely]]
+        return {};
     auto scope = DECLARE_THROW_SCOPE(getVM(lexicalGlobalObject));
     stubGlobal(defaultGlobalObject(lexicalGlobalObject), callFrame->argument(0), callFrame->argument(1));
     RETURN_IF_EXCEPTION(scope, {});
@@ -152,6 +155,8 @@ JSC_DEFINE_HOST_FUNCTION(jsViStubGlobal, (JSGlobalObject * lexicalGlobalObject, 
 
 JSC_DEFINE_HOST_FUNCTION(jsViUnstubAllGlobals, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (throwIfSpawnedThread(lexicalGlobalObject, "vi.unstubAllGlobals()"_s)) [[unlikely]]
+        return {};
     auto scope = DECLARE_THROW_SCOPE(getVM(lexicalGlobalObject));
     unstubAllGlobals(defaultGlobalObject(lexicalGlobalObject));
     RETURN_IF_EXCEPTION(scope, {});
@@ -252,6 +257,8 @@ __attribute__((minsize)) static void stubEnv(Zig::GlobalObject* globalObject, JS
 
 JSC_DEFINE_HOST_FUNCTION(jsViStubEnv, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (throwIfSpawnedThread(lexicalGlobalObject, "vi.stubEnv()"_s)) [[unlikely]]
+        return {};
     auto scope = DECLARE_THROW_SCOPE(getVM(lexicalGlobalObject));
     stubEnv(defaultGlobalObject(lexicalGlobalObject), callFrame->argument(0), callFrame->argument(1));
     RETURN_IF_EXCEPTION(scope, {});
@@ -260,6 +267,8 @@ JSC_DEFINE_HOST_FUNCTION(jsViStubEnv, (JSGlobalObject * lexicalGlobalObject, Cal
 
 JSC_DEFINE_HOST_FUNCTION(jsViUnstubAllEnvs, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (throwIfSpawnedThread(lexicalGlobalObject, "vi.unstubAllEnvs()"_s)) [[unlikely]]
+        return {};
     auto scope = DECLARE_THROW_SCOPE(getVM(lexicalGlobalObject));
     unstubAllEnvs(defaultGlobalObject(lexicalGlobalObject));
     RETURN_IF_EXCEPTION(scope, {});

@@ -5,9 +5,9 @@ import { bunEnv, bunExe, isASAN } from "harness";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { hasGuardedPages, isHardened, locksEnvironment } from "./hardened";
+import { hasHardenedMalloc } from "./hardened-malloc";
 import { namesOfSections } from "./harness/commands";
 import { unsupported } from "./harness/compiler";
-import { hasHardenedMalloc } from "./hardened-malloc";
 
 const { EXPECTED_PLATFORM_PROFILE: profile, EXPECTED_PLATFORM_CANARY: canary } = process.env;
 

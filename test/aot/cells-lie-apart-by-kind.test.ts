@@ -4,8 +4,8 @@ import { expect } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 import { join } from "node:path";
 import { locksEnvironment } from "./hardened";
-import { run } from "./harness/run";
 import { hasHardenedMalloc } from "./hardened-malloc";
+import { run } from "./harness/run";
 import { test } from "./supported";
 
 const env = { ...bunEnv, BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: "1" };

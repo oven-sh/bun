@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isGlibc, tempDir } from "harness";
-import { run } from "../../aot/harness/run";
 import { hasHardenedMalloc } from "../../aot/hardened-malloc";
+import { run } from "../../aot/harness/run";
 
 const tsconfig = JSON.stringify({
   compilerOptions: { strict: true, noEmit: true, target: "esnext", module: "preserve" },

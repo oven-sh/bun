@@ -1315,23 +1315,7 @@ pub mod ws2_32 {
         let mut data = core::mem::MaybeUninit::uninit();
         // SAFETY: `data` is a valid out-param. Racing threads each add a reference, which is never released.
         let rc = unsafe { WSAStartup(WINSOCK_VERSION, data.as_mut_ptr()) };
-        if rc == 0 {
-            load_provider(AF_INET);
-            load_provider(AF_INET6);
-        }
         IS_STARTED.store(rc == 0, Ordering::Release);
-    }
-
-    /// Otherwise the first socket of the family loads its service provider, on whichever thread opens it.
-    fn load_provider(family: c_int) {
-        let flags = WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT;
-        // SAFETY: no protocol info is passed in, and the socket is closed once.
-        unsafe {
-            let socket = WSASocketW(family, SOCK_STREAM, 0, core::ptr::null(), 0, flags);
-            if socket != INVALID_SOCKET {
-                closesocket(socket);
-            }
-        }
     }
 
     // `ws2tcpip.h`

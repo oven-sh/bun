@@ -773,9 +773,6 @@ impl HttpThread {
     pub fn schedule(requests: impl IntoIterator<Item = Box<AsyncHttp<'static>>>) {
         let mut any = false;
         for http in requests {
-            // The service providers are loaded on this thread and not on the HTTP thread.
-            #[cfg(windows)]
-            bun_sys::windows::ws2_32::ensure_started();
             INBOX.tasks.push(http);
             any = true;
         }

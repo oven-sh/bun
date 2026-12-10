@@ -6,7 +6,6 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use bun_windows_sys::Win32Error;
 use bun_windows_sys::kernel32::{PAGE_READWRITE, SetLastError};
-use bun_windows_sys::ws2_32;
 
 /// If set, `GetProcAddress` does not find the wait completion packet functions.
 pub(crate) const NO_WAIT_PACKETS_ENV: &str = "BUN_IOCP_TEST_NO_WAIT_PACKETS";
@@ -41,8 +40,6 @@ pub(crate) fn intercept(
     call: Call,
     interceptor: impl FnMut(&[usize]) -> Option<usize> + 'static,
 ) -> InterceptGuard {
-    // Starting Winsock makes some of these calls itself.
-    ws2_32::ensure_started();
     INTERCEPTORS.with_borrow_mut(|interceptors| interceptors.push((call, Box::new(interceptor))));
     InterceptGuard(call)
 }
@@ -152,6 +149,7 @@ define_calls! {
         NtCancelIoFileEx(a b c)
         NtDeviceIoControlFile(a b c d e f g h i j)
         NtRemoveIoCompletionEx(a b c d e f)
+        NtSetInformationFile(a b c d e)
         NtSetIoCompletion(a b c d e)
         OpenThread(a b c)
         SetFileCompletionNotificationModes(a b)

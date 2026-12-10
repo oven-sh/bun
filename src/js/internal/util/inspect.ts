@@ -1392,7 +1392,7 @@ function formatRaw(ctx: Context, value, recurseTimes: number, typedArray?: boole
   // Otherwise it would not possible to identify all types properly.
   if (SymbolIterator in value || constructor === null) {
     noIterator = false;
-    if ($isJSArray(value)) {
+    if (USES_THREADS ? $isArray(value) : $isJSArray(value)) {
       // Only set the constructor for non ordinary ("Array [...]") arrays.
       const prefix =
         constructor !== "Array" || tag !== "" ? getPrefix(constructor, tag, "Array", `(${value.length})`) : "";

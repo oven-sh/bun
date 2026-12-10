@@ -4422,7 +4422,7 @@ export class ClassType extends NamedType {
     return this.refCounted;
   }
   get tryConvertThrows(): boolean {
-    return false;
+    return this.threads === "owner" || this.threads === "claimed";
   }
   get nullRepresentation() {
     return "pointer" as const;

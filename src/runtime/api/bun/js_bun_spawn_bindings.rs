@@ -749,6 +749,8 @@ fn spawn_maybe_sync(
                     }
                     // Check if it's an existing Terminal object
                     terminal_slot = terminal_val;
+                    terminal_slot
+                        .refuse_if_of_another_thread(cx.global(), terminal_body::js::is_instance)?;
                     if let Some(term) = terminal_body::js::from_js(&terminal_slot) {
                         if term.is_closed() {
                             return Err(cx

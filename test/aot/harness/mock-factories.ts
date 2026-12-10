@@ -56,7 +56,8 @@ async function said(dir: string, ...flags: string[]) {
     // With it a compiled run says that it hands on one program, and of how many test files.
     ...(isCompiled && { BUN_DEBUG_TEST_AOT_WORDS: "TestRunSaysItsForm" }),
   };
-  // The workers hold nearly all the memory of a run: what they hold counts as the run's own, and is held to the limit of ./memory-limit.ts.
+  // The workers hold nearly all the memory of a run. On Linux what they hold counts as the run's own, and is held to the limit of ./memory-limit.ts. Elsewhere the harness finds
+  // no children of a process (processesBelow() there), and the run is watched without its workers.
   const hasWorkers = true;
   const command = [bunExe(), "test", ...flags, ...inWorkers, "./t"];
   const { stdout, stderr, exitCode } = await run(command, dir, env, undefined, hasWorkers);

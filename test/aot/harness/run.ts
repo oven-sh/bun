@@ -8,7 +8,8 @@ const { watch } = endAtMemoryLimitTogether();
 
 /**
  * Runs a command to completion. With `limit`, kills it after that many milliseconds and returns what it printed so far.
- * `hasChildren`: the memory of what the command starts counts as its own, as that of the workers of `bun test --parallel`.
+ * `hasChildren`: the memory of what the command starts counts as its own, as that of the workers of `bun test --parallel`. That holds on Linux:
+ * elsewhere `processesBelow()` of ./memory-limit.ts finds no children, and the command is watched alone.
  */
 export async function run(
   cmd: string[],

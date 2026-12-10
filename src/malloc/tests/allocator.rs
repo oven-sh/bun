@@ -1082,3 +1082,39 @@ mod system {
         });
     }
 }
+
+#[test]
+#[cfg(all(windows, not(miri)))]
+fn the_gaps_between_large_blocks_are_decommitted_and_reused() {
+    unsafe extern "system" {
+        safe fn VirtualQuery(address: usize, info: &mut [u64; 6], size: usize) -> usize;
+    }
+    const MEM_COMMIT: u32 = 0x1000;
+    const SIZE: usize = 200 * KIB;
+    let is_committed = |p: &&*mut c_void| {
+        let mut info = [0; 6];
+        VirtualQuery(p.addr() + SIZE / 2, &mut info, 48);
+        info[4] as u32 == MEM_COMMIT
+    };
+    let heap = mi_heap_new().unwrap();
+    let filled = |_| {
+        let p = mi_heap_zalloc_aligned(heap, SIZE, 16);
+        // SAFETY: the block has that size.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(p.cast::<u8>(), SIZE) };
+        assert!(bytes.iter().all(|&it| it == 0));
+        bytes.fill(1);
+        p
+    };
+    let blocks: Vec<_> = (0..256).map(filled).collect();
+    let freed: Vec<_> = blocks.chunks(3).flat_map(|it| &it[1..]).copied().collect();
+    freed.iter().for_each(|&p| free(p));
+    let deadline = std::time::Instant::now() + core::time::Duration::from_secs(10);
+    while freed.iter().filter(is_committed).count() > freed.len() / 2 {
+        assert!(std::time::Instant::now() < deadline);
+        mi_on_thread_idle();
+        thread::yield_now();
+    }
+    (0..256).for_each(|it| _ = filled(it));
+    // SAFETY: its blocks are not used again.
+    unsafe { mi_heap_destroy(heap) };
+}

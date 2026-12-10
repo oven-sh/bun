@@ -113,9 +113,12 @@ fn free_elsewhere(address: usize, page: &'static Page, index: u16) {
         page.release_if_empty();
         return;
     }
-    if page.list().is_of_orphans()
-        && let Some(shard) = take_over(page, kind, heap)
-    {
+    let interest = page
+        .list()
+        .is_of_orphans()
+        .then(|| take_over(page, kind, heap))
+        .flatten();
+    if let Some(Interest::Taken(shard)) = interest {
         match kind {
             Kind::Runs(runs) => runs.free(bit),
             _ => bitmap[word].set(bitmap[word].get() & !bit),
@@ -136,7 +139,9 @@ fn free_elsewhere(address: usize, page: &'static Page, index: u16) {
     let may_move = match kind {
         _ if matches!(list, List::NONE | List::HELD | List::CURRENT) => false,
         Kind::Slab(slab) => {
-            slab_may_move(page, slab, list, word, bitmap[word].get() & !(freed | bit))
+            let used = bitmap[word].get() & !(freed | bit);
+            let is_put_off = interest.is_some() && is_adopted_for_one_block(slab) && used != 0;
+            !is_put_off && slab_may_move(page, slab, list, word, used)
         }
         _ => true,
     };
@@ -172,9 +177,21 @@ fn did_free_remotely(page: &'static Page, heap: &'static Heap, list: List) {
     }
 }
 
+enum Interest {
+    Taken(&'static Shard),
+    /// The slab is the shard's `last_foreign`.
+    Noted,
+}
+
+/// Such an orphan is only listed once the thread that frees in it moves on, or it would be adopted after every free.
+#[inline]
+fn is_adopted_for_one_block(slab: Slab) -> bool {
+    orphans::blocks_worth_adopting(slab) == 1
+}
+
 /// Makes an orphan this thread's, so that the rest of its blocks are freed without atomic operations.
 #[inline]
-fn take_over(page: &'static Page, kind: Kind, heap: &'static Heap) -> Option<&'static Shard> {
+fn take_over(page: &'static Page, kind: Kind, heap: &'static Heap) -> Option<Interest> {
     let me = Thread::current_for_free()?;
     let shard = heap.find_shard_quickly(me)?;
     let was_mine = orphans::was_left_by(page, me);
@@ -183,11 +200,17 @@ fn take_over(page: &'static Page, kind: Kind, heap: &'static Heap) -> Option<&'s
         let last = &shard.last_foreign[page.class()];
         let streak = &shard.streaks[page.class()];
         if !last.is(page) {
-            last.get_relaxed()
-                .inspect(|last| shard.return_borrowed(last));
+            if let Some(last) = last.get_relaxed() {
+                match last.published_list() {
+                    list if list.is_of_orphans() && is_adopted_for_one_block(slab) => {
+                        did_free_remotely(last, heap, list)
+                    }
+                    _ => shard.return_borrowed(last),
+                }
+            }
             last.set_relaxed(Some(page));
             streak.set(0);
-            return None;
+            return Some(Interest::Noted);
         }
         streak.set(streak.get().saturating_add(1));
         // A thread that still allocates would miss the free blocks, so it takes more of a sign that the page will empty.
@@ -202,5 +225,5 @@ fn take_over(page: &'static Page, kind: Kind, heap: &'static Heap) -> Option<&'s
     }
     page.is_borrowed.set(!was_mine);
     shard.adopt(page);
-    Some(shard)
+    Some(Interest::Taken(shard))
 }

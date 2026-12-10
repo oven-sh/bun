@@ -4,7 +4,7 @@ use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering::SeqCst;
 
 use crate::cell::Plain;
-use crate::class::SLABS;
+use crate::class::{SLABS, Slab};
 use crate::heap::Heap;
 use crate::list::{List, Ring};
 use crate::lock::Lock;
@@ -38,14 +38,19 @@ fn place(heap: &'static Heap, index: usize) -> (&'static Lock, &'static Ring) {
     }
 }
 
+/// Adopting takes a lock that all threads share, so it has to bring several blocks, or an eighth of the slab.
+#[inline]
+pub(crate) fn blocks_worth_adopting(slab: Slab) -> usize {
+    (slab.count() / 8).clamp(1, 3)
+}
+
 /// From what `Page::destination` returns.
 #[inline]
 fn list_for(page: &Page, (list, used): (List, usize)) -> List {
-    // Adopting takes a lock that all threads share, so it has to bring several blocks, or an eighth of the slab.
     let is_worth_adopting = list != List::FULL
         && SLABS
             .get(page.class())
-            .is_none_or(|it| used + (it.count() / 8).clamp(1, 3) <= it.count());
+            .is_none_or(|&it| used + blocks_worth_adopting(it) <= it.count());
     match is_worth_adopting {
         true => list.for_orphans(),
         false if page.heap().is_main() => List::LOOSE,

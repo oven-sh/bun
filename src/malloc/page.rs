@@ -406,6 +406,17 @@ impl Page {
                 _ => self.resident().set(self.resident().get() & !units),
             }
         }
+        // There discarded memory still counts against the commit limit.
+        if cfg!(windows)
+            && let Kind::Runs(runs) = self.kind()
+        {
+            for (span, units) in runs.committed_free_slices() {
+                // SAFETY: the slices hold no block, and `runs` is told.
+                if unsafe { arena::decommit(span) } {
+                    runs.did_decommit(units);
+                }
+            }
+        }
     }
 
     /// A slab is one area. Any other block is an area by itself.

@@ -1,5 +1,7 @@
 //! System calls. This crate is below `bun_sys`, and nothing here may allocate while a lock is held.
 
+#[cfg(any(windows, all(test, not(miri))))]
+mod patience;
 pub(crate) mod tls;
 
 #[cfg(unix)]

@@ -427,8 +427,8 @@ pub fn mi_is_read_from_environment(name: &[u8]) -> bool {
     crate::options::is_read_from_environment(name)
 }
 
-/// For a program that collects garbage when such an arena is refused memory. From now on it does not wait for
-/// memory, nor take the last of what can be committed, which the collector needs.
+/// For a program that collects garbage when such an arena is refused memory. From now on it does not take
+/// the last of what can be committed, which the collector needs.
 #[unsafe(no_mangle)]
 extern "C" fn mi_let_exclusive_arenas_fail() {
     arena::EXCLUSIVE_ONES_MAY_FAIL.set(true);

@@ -2,7 +2,7 @@
 
 use core::sync::atomic::AtomicU64;
 
-use crate::arena::Contents;
+use crate::arena::{self, Contents, Span};
 use crate::cell::Plain;
 use crate::class::{self, CLASSES, SLAB_CLASSES, SLICE_SHIFT, unit_shift};
 use crate::list::List;
@@ -16,6 +16,8 @@ const CONTINUES: usize = 2;
 const RESIDENT: usize = 3;
 const NONZERO: usize = 4;
 const EXISTS: usize = 5;
+/// Whole slices, and only on Windows.
+const DECOMMITTED: usize = 6;
 
 /// Pages are listed by their longest free run. The last bin has the empty pages that are kept.
 pub(crate) const BINS: usize = 6;
@@ -138,6 +140,7 @@ impl Runs {
             first.wrapping_shl(length as u32).wrapping_sub(first),
             unit << self.shift(),
         );
+        self.commit(mask)?;
         let address = self.page.start() + offset;
         let nonzero = words[NONZERO].get();
         words[STARTS].set(starts | first);
@@ -165,7 +168,8 @@ impl Runs {
         let old = bits::range(unit + 1, unit + (found.size >> shift));
         let new = bits::range(unit + 1, unit + length);
         let fits =
-            new & !old & (!words[EXISTS].get() | words[STARTS].get() | words[CONTINUES].get()) == 0;
+            new & !old & (!words[EXISTS].get() | words[STARTS].get() | words[CONTINUES].get()) == 0
+                && self.commit(new).is_some();
         if fits {
             words[CONTINUES].set((words[CONTINUES].get() & !old) | new);
             words[RESIDENT].set(words[RESIDENT].get() | new);
@@ -191,6 +195,54 @@ impl Runs {
         let words = self.words();
         words[RESIDENT].set(words[RESIDENT].get() & !units);
         words[NONZERO].set(words[NONZERO].get() & !zeroed);
+    }
+
+    fn units_per_slice(self) -> usize {
+        1 << (SLICE_SHIFT - self.shift())
+    }
+
+    /// Each run of `units`, which are whole slices.
+    fn spans(self, units: u64) -> impl Iterator<Item = (Span, u64)> {
+        bits::runs(units).map(move |run| {
+            let start = self.page.start() + (run.start << self.shift());
+            let slices = run.len() / self.units_per_slice();
+            (Span { start, slices }, bits::range(run.start, run.end))
+        })
+    }
+
+    /// None of an empty page, which `Spares` may keep as it is.
+    pub(crate) fn committed_free_slices(self) -> impl Iterator<Item = (Span, u64)> {
+        let free = match self.occupied() {
+            0 => 0,
+            occupied => self.words()[EXISTS].get() & !occupied & !self.words()[DECOMMITTED].get(),
+        };
+        self.spans(bits::whole_groups(free, self.units_per_slice()))
+    }
+
+    pub(crate) fn did_decommit(self, units: u64) {
+        self.did_discard(units, units);
+        self.words()[DECOMMITTED].set(self.words()[DECOMMITTED].get() | units);
+    }
+
+    #[inline(always)]
+    fn commit(self, units: u64) -> Option<()> {
+        (!cfg!(windows) || units & self.words()[DECOMMITTED].get() == 0 || self.recommit(units))
+            .then_some(())
+    }
+
+    /// If the system refuses, the page gives up its decommitted slices, so that no search stops at them again.
+    #[cold]
+    fn recommit(self, units: u64) -> bool {
+        let (decommitted, exists) = (&self.words()[DECOMMITTED], &self.words()[EXISTS]);
+        let touched = !bits::whole_groups(!units, self.units_per_slice());
+        for (span, units) in self.spans(touched & decommitted.get()) {
+            if !arena::recommit(span) {
+                exists.set(exists.get() & !decommitted.get());
+                return false;
+            }
+            decommitted.set(decommitted.get() & !units);
+        }
+        true
     }
 
     pub(crate) fn contents(self) -> Contents {

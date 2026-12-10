@@ -1,11 +1,12 @@
 use core::ffi::{CStr, c_char, c_int, c_void};
 use core::ptr::{self, with_exposed_provenance_mut as at};
 use core::sync::atomic::Ordering::Relaxed;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32};
+use core::sync::atomic::{AtomicPtr, AtomicU32};
 
+use super::patience::Patience;
 use super::{ProcessInfo, Purged};
-use crate::cell::Plain;
 use crate::options::Opt;
+use crate::stats;
 use crate::thread::Thread;
 
 type Handle = isize;
@@ -47,7 +48,6 @@ unsafe extern "system" {
     safe fn GetCurrentThreadId() -> u32;
     safe fn GetLastError() -> u32;
     safe fn SetLastError(error: u32);
-    safe fn Sleep(milliseconds: u32);
     safe fn QueryPerformanceCounter(count: &mut u64) -> i32;
     safe fn QueryPerformanceFrequency(per_second: &mut u64) -> i32;
     safe fn CreateThread(
@@ -199,38 +199,27 @@ fn allocate(start: usize, size: usize, kind: u32) -> Option<usize> {
 
 /// `kind` must not discard anything.
 fn allocate_or_wait(start: usize, size: usize, kind: u32, may_wait: bool) -> Option<usize> {
-    /// A wait was in vain, and nothing was committed since.
-    static GAVE_UP: AtomicBool = AtomicBool::new(false);
+    static PATIENCE: Patience = Patience::new();
     /// ERROR_NOT_ENOUGH_MEMORY, ERROR_COMMITMENT_MINIMUM, ERROR_PAGEFILE_QUOTA and ERROR_COMMITMENT_LIMIT.
     const fn is_out_of_memory(error: u32) -> bool {
         matches!(error, 8 | 635 | 1454 | 1455)
     }
     let _error = keep_last_error();
-    // Windows refuses to commit while it grows the page file: https://github.com/microsoft/mimalloc/issues/894
-    let mut patience = match kind & (MEM_COMMIT | MEM_LARGE_PAGES) {
-        MEM_COMMIT if may_wait && size <= 4 << 30 && !GAVE_UP.get() => {
-            Opt::RetryOnOom.amount().min(2000) as u32
-        }
+    let milliseconds = match kind & (MEM_COMMIT | MEM_LARGE_PAGES) {
+        MEM_COMMIT if may_wait && size <= 4 << 30 => Opt::RetryOnOom.amount().min(2000) as u64,
         _ => 0,
     };
-    loop {
-        // SAFETY: reserving and committing change no memory that is in use.
-        let result = unsafe { VirtualAlloc(at(start), size, kind, PAGE_READWRITE) };
-        if !result.is_null() {
-            if kind & MEM_COMMIT != 0 {
-                GAVE_UP.set(false);
-            }
-            return Some(result.expose_provenance());
-        }
-        if patience == 0 || !is_out_of_memory(GetLastError()) {
-            return None;
-        }
-        Sleep(patience.min(50));
-        patience = patience.saturating_sub(50);
-        if patience == 0 {
-            GAVE_UP.set(true);
-        }
-    }
+    let more = if kind & MEM_COMMIT == 0 { 0 } else { size };
+    PATIENCE.retry(
+        stats::COMMITTED.current().saturating_add(more),
+        milliseconds,
+        || {
+            // SAFETY: reserving and committing change no memory that is in use.
+            let result = unsafe { VirtualAlloc(at(start), size, kind, PAGE_READWRITE) };
+            let address = (!result.is_null()).then(|| result.expose_provenance());
+            (address.is_some() || !is_out_of_memory(GetLastError())).then_some(address)
+        },
+    )?
 }
 
 pub(crate) fn reserve(hint: usize, size: usize, commit: bool) -> Option<usize> {

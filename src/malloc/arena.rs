@@ -553,13 +553,20 @@ impl Arena {
         (self.groups[part.group].commit_changed.get() ^ at_first) & part.mask
     }
 
+    fn did_decommit(&self, group: usize, mask: u64) {
+        match self.starts_uncommitted {
+            true => clear_bits(&self.groups[group].commit_changed, mask),
+            false => set_bits(&self.groups[group].commit_changed, mask),
+        }
+    }
+
     /// Commits slices that the caller took, and a few after them to save the next calls.
     #[cold]
     fn commit(&self, index: usize, count: usize) -> bool {
         let ahead = self.free_from(index + count, COMMIT_AHEAD);
         let ahead = ahead * usize::from(self.try_take(index + count, ahead));
         let is_done = (ahead != 0 && self.commit_exactly(index, count + ahead, false))
-            || self.commit_exactly(index, count, !self.may_fail());
+            || self.commit_exactly(index, count, true);
         self.put_back(index + count, ahead);
         is_done
     }
@@ -567,7 +574,7 @@ impl Arena {
     #[expect(unsafe_code)]
     fn commit_exactly(&self, index: usize, count: usize, may_wait: bool) -> bool {
         let (start, size) = (self.start + index * SLICE, count * SLICE);
-        if self.may_fail() && !leaves_room_to_collect(size) {
+        if self.may_fail() && !leaves_room_to_collect(size, may_wait) {
             return false;
         }
         stats::COMMIT_CALLS.fetch_add(1, Relaxed);
@@ -678,7 +685,7 @@ impl Arena {
             clear_bits(&group.stale, cleared);
             #[cfg(windows)]
             if purged == os::Purged::Decommitted {
-                group.commit_changed.fetch_xor(mask, Relaxed);
+                self.did_decommit(index, mask);
             }
             stats::did_purge(size);
         }
@@ -735,7 +742,7 @@ fn commits_eagerly() -> bool {
 
 /// Whether the system would commit `size` bytes, and then a 32nd of the memory in use for the garbage collector.
 #[expect(unsafe_code)]
-fn leaves_room_to_collect(size: usize) -> bool {
+fn leaves_room_to_collect(size: usize, may_wait: bool) -> bool {
     /// How much more can be committed without asking again.
     static CREDIT: AtomicUsize = AtomicUsize::new(0);
     let spend = |credit: usize| credit.checked_sub(size);
@@ -749,7 +756,7 @@ fn leaves_room_to_collect(size: usize) -> bool {
     };
     // SAFETY: the mapping was just made.
     let is_granted = unsafe {
-        let is_granted = os::commit(start, size, false);
+        let is_granted = os::commit(start, size, may_wait);
         os::release(start, size);
         is_granted
     };
@@ -896,6 +903,28 @@ pub(crate) fn extend(span: Span, more: usize) -> bool {
             && arena.try_take(index, more)
             && arena.prepare(index, more).is_some()
     })
+}
+
+/// For slices of a page that stays. If this returns true, they hold zeros after `recommit`.
+///
+/// # Safety
+/// The slices must hold no block, and get none before `recommit`.
+#[expect(unsafe_code)]
+pub(crate) unsafe fn decommit(span: Span) -> bool {
+    let arena = containing(span.start).filter(|it| !it.is_pinned && Opt::PurgeDecommits.is_on());
+    arena.is_some_and(|arena| {
+        // SAFETY: caller contract.
+        let is_done = unsafe { os::protect(span.start, span.size()) };
+        for part in parts(arena.index_of(span.start), span.slices).filter(|_| is_done) {
+            arena.did_decommit(part.group, part.mask);
+        }
+        is_done
+    })
+}
+
+pub(crate) fn recommit(span: Span) -> bool {
+    containing(span.start)
+        .is_some_and(|it| it.commit_exactly(it.index_of(span.start), span.slices, true))
 }
 
 /// Where a purge keeps the contents, clears those of `count` units that are resident. Otherwise `calloc` would have to,

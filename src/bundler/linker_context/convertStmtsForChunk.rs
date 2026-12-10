@@ -279,9 +279,17 @@ pub(crate) fn convert_stmts_for_chunk(
                                     },
                                     stmt.loc,
                                 );
+                                // Where this file cannot wait, the other file only starts. This
+                                // file is read from the statement's namespace symbol, which keeps
+                                // `source_index` out of the loop for the other statements.
+                                debug_assert_eq!(s.namespace_ref.source_index(), source_index);
+                                let waits = flag.is_async_or_has_async_dependency
+                                    && c.graph.meta.items_flags()
+                                        [s.namespace_ref.source_index() as usize]
+                                        .can_await_at_top_level();
                                 stmts.inside_wrapper_prefix.append_dependency_in_order(
                                     init_call,
-                                    flag.is_async_or_has_async_dependency,
+                                    waits,
                                     c.promise_all_runtime_ref,
                                 )?;
                             }

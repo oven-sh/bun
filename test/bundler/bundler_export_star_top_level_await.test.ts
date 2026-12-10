@@ -123,4 +123,39 @@ describe("bundler", () => {
     target: "bun",
     run: { stdout: "a starts\nc\nb starts\nb ends\na ends\nmid\na 1 1" },
   });
+
+  // A `__commonJS` closure is a plain function and cannot wait. `export * from` only starts the file there.
+  itBundled("export-star/CommonJSFileStartsTheFileWithoutWaiting", {
+    files: {
+      "/entry.js": `
+        import c from "./c.js";
+        console.log(c.own);
+        console.log((await import("./a.js")).a);
+      `,
+      // `Object.keys(exports)` keeps the file CommonJS.
+      "/c.js": `export * from "./a.js"; exports.own = "c"; Object.keys(exports);`,
+      "/a.js": `console.log("a starts"); ${awaits("a")}`,
+    },
+    format: "esm",
+    target: "bun",
+    run: { stdout: "a starts\nc\na" },
+  });
+
+  // On this import cycle the linker does not mark `s.js` as a file that waits, so its closure is not async.
+  itBundled("export-star/FileInAClosureThatIsNotAsyncStartsTheFileWithoutWaiting", {
+    files: {
+      "/entry.js": `
+        const m = await import("./p.js");
+        console.log(m.p());
+      `,
+      "/p.js": `import { q } from "./q.js"; import { t } from "./t.js"; export const p = () => q() + t;`,
+      "/q.js": `import { s } from "./s.js"; import { r } from "./r.js"; export const q = () => s() + r();`,
+      "/r.js": `import { p } from "./p.js"; export const r = () => "r"; export const viaP = () => p;`,
+      "/s.js": `export * from "./q.js"; export const s = () => "s";`,
+      "/t.js": awaits("t"),
+    },
+    format: "esm",
+    target: "bun",
+    run: { stdout: "srt" },
+  });
 });

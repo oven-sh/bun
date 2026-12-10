@@ -2857,34 +2857,6 @@ impl<'a> Resolver<'a> {
                                         }
                                     }
 
-                                    // if they hid "package.json" from "exports", still allow importing it.
-                                    if esm.subpath == b"./package.json" {
-                                        *out = MatchResult {
-                                            // NOTE: PackageJSON.source.path is bun_paths::fs::Path<'static>; convert
-                                            // to the resolver's interned crate::fs::Path<'static> via its text.
-                                            path_pair: PathPair {
-                                                primary: Path::init(package_json.source.path.text),
-                                                secondary: None,
-                                            },
-                                            dirname_fd: pkg_dir_info.get_file_descriptor(),
-                                            file_fd: FD::INVALID,
-                                            // `Path.isNodeModule()` checks
-                                            // `lastIndexOf(name.dir, SEP++"node_modules"++SEP)`, i.e. a
-                                            // separator-bounded directory component on `name.dir` (not a
-                                            // bare substring of the full text). `bun_paths::fs::Path<'static>`
-                                            // doesn't carry that method, so re-derive via the resolver's
-                                            // `Path` (already done one line up for `path_pair.primary`).
-                                            is_node_module: Path::init(
-                                                package_json.source.path.text,
-                                            )
-                                            .is_node_module(),
-                                            package_json: Some(package_json),
-                                            dir_info: Some(dir_info),
-                                            ..Default::default()
-                                        };
-                                        return MatchStatus::Success;
-                                    }
-
                                     return MatchStatus::NotFound;
                                 }
                             }
@@ -3330,28 +3302,6 @@ impl<'a> Resolver<'a> {
                                             out.is_node_module = true;
                                             return MatchStatus::Success;
                                         }
-                                    }
-
-                                    // if they hid "package.json" from "exports", still allow importing it.
-                                    if esm.subpath == b"./package.json" {
-                                        *out = MatchResult {
-                                            path_pair: PathPair {
-                                                primary: Fs::Path::init(
-                                                    package_json.source.path.text,
-                                                ),
-                                                secondary: None,
-                                            },
-                                            dirname_fd: pkg_dir_info.get_file_descriptor(),
-                                            file_fd: FD::INVALID,
-                                            is_node_module: package_json
-                                                .source
-                                                .path
-                                                .is_node_module(),
-                                            package_json: Some(package_json),
-                                            dir_info: Some(dir_info),
-                                            ..Default::default()
-                                        };
-                                        return MatchStatus::Success;
                                     }
 
                                     return MatchStatus::NotFound;
@@ -5083,8 +5033,7 @@ impl<'a> Resolver<'a> {
         out: &mut MatchResult,
     ) -> MatchStatus {
         // Lookup + listing fd in one critical section (see `DirInfo::get_entry`
-        // for the rewrite this guards against); the fd gate matches
-        // `DirInfo::get_file_descriptor`.
+        // for the rewrite this guards against).
         let looked_up = {
             let _entries_lock = self.rfs_ref().entries_mutex.lock_guard();
             dir_info

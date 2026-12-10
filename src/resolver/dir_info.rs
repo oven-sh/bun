@@ -1,7 +1,5 @@
 use bun_alloc as allocators;
 use bun_core::Generation;
-use bun_core::feature_flags as FeatureFlags;
-use bun_sys::Fd;
 
 use crate::fs;
 use crate::package_json::PackageJSON;
@@ -91,14 +89,6 @@ impl DirInfo {
     #[inline]
     pub(crate) fn is_inside_node_modules(&self) -> bool {
         self.flags.contains(Flags::InsideNodeModules)
-    }
-
-    pub(crate) fn get_file_descriptor(&self) -> Fd {
-        if FeatureFlags::STORE_FILE_DESCRIPTORS {
-            // Scalar field read; see `get_entries_const` for the contract.
-            return self.get_entries_const().map_or(Fd::INVALID, |e| e.fd);
-        }
-        Fd::INVALID
     }
 
     /// Generation-checked listing accessor for call sites that already hold

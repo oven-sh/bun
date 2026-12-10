@@ -223,11 +223,12 @@ Subpath exports and conditional exports work together.
 }
 ```
 
-As in Node.js, specifying any subpath in the `"exports"` map prevents other subpaths from being importable. You can only import files that are explicitly exported. Given the preceding `package.json`:
+As in Node.js, specifying any subpath in the `"exports"` map prevents other subpaths from being importable. You can only import files that are explicitly exported, and this includes `package.json`. Given the preceding `package.json`:
 
 ```ts index.ts icon="/icons/typescript.svg"
 import stuff from "foo"; // this works
 import stuff from "foo/index.mjs"; // this doesn't
+import pkg from "foo/package.json"; // neither does this
 ```
 
 <Note>

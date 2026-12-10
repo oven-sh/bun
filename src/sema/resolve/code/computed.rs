@@ -419,7 +419,6 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
         exports: &ExportsEntry<'h>,
         name: &[u8],
     ) -> Result<(), ComputedUnknown> {
-        self.try_specifier(&[name, b"/package.json"].concat())?;
         let map = match *exports {
             ExportsEntry::Map(map) => map,
             _ => return Ok(()),

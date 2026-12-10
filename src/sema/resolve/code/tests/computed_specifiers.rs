@@ -254,7 +254,7 @@ fn start_of_package_name_lists_installed_packages_that_begin_so() {
         ("/p/node_modules/@my/app-linux-x64/app.node", ""),
         ("/p/node_modules/@my/other/index.js", ""),
     ]);
-    let darwin = "/p/node_modules/app-darwin-arm64/lib/app.js, /p/node_modules/app-darwin-arm64/lib/extra.js, /p/node_modules/app-darwin-arm64/package.json";
+    let darwin = "/p/node_modules/app-darwin-arm64/lib/app.js, /p/node_modules/app-darwin-arm64/lib/extra.js";
     let linux =
         "/p/node_modules/app-linux-x64/app.node, /p/node_modules/app-linux-x64/package.json";
     assert_eq!(
@@ -319,7 +319,7 @@ fn package_with_exports_lists_exported_files_only() {
     ];
     let host = installed_package(manifest, &names);
     let features = "/p/node_modules/pkg/lib/features/x.js, /p/node_modules/pkg/lib/features/y.js";
-    let all = format!("/p/node_modules/pkg/lib/a.js, {features}, {MANIFEST}");
+    let all = format!("/p/node_modules/pkg/lib/a.js, {features}");
     assert_eq!(import_pattern(&host, "pkg/", ""), all);
     assert_eq!(import_pattern(&host, "pkg/features/", ""), features);
     assert_eq!(import_pattern(&host, "pkg/hidden/", ""), NO_CANDIDATE);
@@ -350,10 +350,7 @@ fn self_reference_lists_own_exports() {
         ("/p/y.ts", ""),
     ];
     let host = MemoryHost::new(&files);
-    assert_eq!(
-        import_pattern(&host, "app/", ""),
-        "/p/package.json, /p/x.ts"
-    );
+    assert_eq!(import_pattern(&host, "app/", ""), "/p/x.ts");
 }
 
 #[test]

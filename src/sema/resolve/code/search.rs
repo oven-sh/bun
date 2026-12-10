@@ -588,9 +588,6 @@ impl<H: Host + ?Sized> PlainSearch<'_, H> {
         {
             return file;
         }
-        if subpath == b"./package.json" {
-            return found_file(inside(directory, b"package.json"));
-        }
         failure
     }
 

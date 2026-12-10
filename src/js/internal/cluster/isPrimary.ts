@@ -4,7 +4,8 @@ let child: $BunModules["internal/cluster/child"] | undefined;
 function loadChild(): $BunModules["internal/cluster/child"] {
   if (child !== undefined) return child;
   if (CAN_BE_CLUSTER_WORKER) {
-    if (USES_THREADS) require("internal/threads").checkNotSpawned("Joining a cluster");
+    if (USES_THREADS)
+      require("internal/threads").checkNotSpawned("In a cluster worker that has not loaded it yet, node:cluster");
     child = require("internal/cluster/child");
     if (Bun.isMainThread && process.argv[1] && process.env.NODE_UNIQUE_ID) {
       child._setupWorker();

@@ -2,6 +2,7 @@
 #include "InternalThreads.h"
 
 #include "JSNextTickQueue.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/VMGroup.h>
 #include <JavaScriptCore/VMTrapsInlines.h>
@@ -19,7 +20,13 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsOnSpawnedThread, (JSGlobalObject * globalOb
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsOfAnotherThread, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     JSValue value = callFrame->argument(0);
-    return JSValue::encode(jsBoolean(value.isObject() && &value.asCell()->owningVM() != &globalObject->vm()));
+    return JSValue::encode(jsBoolean(value.isObject() && isOfOtherThread(globalObject->vm(), value.asCell())));
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionCallOnThreadOf, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    callOnThreadOf(asObject(callFrame->argument(0)), globalObject, asObject(callFrame->argument(1)), jsUndefined(), jsUndefined());
+    return encodedJSUndefined();
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionThrowConcurrentAccessError, (JSGlobalObject * globalObject, CallFrame* callFrame))

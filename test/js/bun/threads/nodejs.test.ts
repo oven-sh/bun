@@ -50,6 +50,61 @@ function testCases(command: () => string[]) {
 
 describe("bun --useJSThreads", () => {
   testCases(() => [bunExe(), "--useJSThreads", fixture]);
+
+  test.concurrent("a thread is the first to load node:worker_threads, and a thread of its Worker prints", async () => {
+    const files = {
+      "main.js": `
+        new Thread(() => {
+          const { Worker, isMainThread, threadId } = require("node:worker_threads");
+          console.log(isMainThread, threadId);
+          new Worker("./worker.js");
+        });`,
+      "worker.js": `
+        console.log("before");
+        new Thread(() => {
+          console.log("joined");
+          process.stdout.write(new TextEncoder().encode("bytes\\n"), () => console.log("callback"));
+        }).join();
+        console.log("after");
+        new Thread(() => console.log("not joined"));`,
+    };
+    expect(await run([bunExe(), "--useJSThreads", "main.js"], files)).toEqual({
+      ...silent,
+      stdout: "true 0\nbefore\njoined\nbytes\ncallback\nafter\nnot joined\n",
+    });
+  });
+
+  test.concurrent("node:cluster is the main thread's", async () => {
+    const files = {
+      "main.js": `
+        const assert = require("node:assert");
+        const refused = call => new Thread(() => assert.throws(call, ConcurrentAccessError)).join();
+        if (process.env.NODE_UNIQUE_ID) refused(() => require("node:cluster"));
+        const cluster = require("node:cluster");
+        if (cluster.isPrimary) {
+          refused(() => cluster.fork());
+          cluster.fork().on("exit", code => console.log("exit", String(code)));
+        } else {
+          for (const name of ["node:net", "node:http"]) {
+            new Thread(async () => {
+              const listen = async options => {
+                const server = require(name).createServer().listen(options);
+                await require("node:events").once(server, "listening");
+                server.close();
+              };
+              await assert.rejects(listen({ port: 0 }), ConcurrentAccessError);
+              await listen({ port: 0, exclusive: true });
+              console.log(name);
+            }).join().then(() => {});
+          }
+          cluster.worker.disconnect();
+        }`,
+    };
+    expect(await run([bunExe(), "--useJSThreads", "main.js"], files)).toEqual({
+      ...silent,
+      stdout: "node:net\nnode:http\nexit 0\n",
+    });
+  });
 });
 
 describe("bun compile", () => {

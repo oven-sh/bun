@@ -384,6 +384,17 @@ export default b.declarations(
     implementation: b.hostCall,
   }),
   b.static(cpp("InternalThreads.cpp", "jsFunctionIsOfAnotherThread"), { ...testsKindOfCell, reads: externalState }),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionCallOnThreadOf"), {
+    args: { object: b.any, callback: b.any },
+    returns: b.undefined,
+    capability: "heap",
+    uses: {
+      object: b.inspected,
+      callback: [b.retained, b.called({ times: "Later", this: b.undefined, args: [], result: "Escapes" })],
+    },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsFunctionLockForBuiltinModule"), locksOrUnlocks),
   b.static(cpp("InternalThreads.cpp", "jsFunctionUnlockForBuiltinModule"), locksOrUnlocks),
   b.static(cpp("InternalThreads.cpp", "jsFunctionThrowConcurrentAccessError"), {

@@ -554,6 +554,10 @@ async function run(scope: Scope, callback: TransactionCallback) {
   } catch (error) {
     scope.failure = { error };
   }
+  // Another thread has settled what the callback awaited.
+  if (USES_THREADS && require("internal/threads").isOfAnotherThread(scope)) {
+    await { then: (resolve: () => void) => require("internal/threads").callOnThreadOf(scope, resolve) };
+  }
   if (!isIdle(scope)) {
     const copies = abandonCopies(scope, scope);
     if (copies.length > 0) {

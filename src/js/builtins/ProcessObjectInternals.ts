@@ -120,6 +120,7 @@ export function getNodeWorkerStdioStream(process: typeof globalThis.process, fd:
     return ports.stdin ? stdio.makePortReadable(ports.stdin, true) : stdio.makeEndedReadable();
   }
   const stream = stdio.makePortWritable(fd === 1 ? ports.stdout : ports.stderr);
+  if (USES_THREADS) require("internal/process/shared_stdio").forwardWrites(stream);
   // A synchronous exit leaves no loop turn for the reader's ack; complete the parked
   // writev so buffered chunks are posted before the thread goes away (node's flushSync).
   process.on("exit", stream[stdio.kFlushSync]);

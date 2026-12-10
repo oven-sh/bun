@@ -8,6 +8,12 @@ const isOfAnotherThread: (value: unknown) => boolean = $newCppFunction(
   "jsFunctionIsOfAnotherThread",
   1,
 );
+/** In a task of its event loop. */
+const callOnThreadOf: (object: object, callback: () => void) => void = $newCppFunction(
+  "InternalThreads.cpp",
+  "jsFunctionCallOnThreadOf",
+  2,
+);
 const throwConcurrentAccessError: (message: string) => never = $newCppFunction(
   "InternalThreads.cpp",
   "jsFunctionThrowConcurrentAccessError",
@@ -109,12 +115,13 @@ function exemptFromOwnerCheck(object: object): void {
 }
 
 function checkNotSpawned(what: string): void {
-  if (onSpawnedThread()) throwConcurrentAccessError(`${what} is not available in a Thread`);
+  if (onSpawnedThread()) throwConcurrentAccessError(`${what} can only be used on the main thread`);
 }
 
 export default {
   onSpawnedThread,
   isOfAnotherThread,
+  callOnThreadOf,
   spawnedThread,
   ofThread,
   perThread,

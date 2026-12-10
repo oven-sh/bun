@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 36e7af127a115f477f690bffaa1890d5824466f0d4ccb2768bd8142ead20adbd.
+// Written against that file with the SHA-256 f4ec5faa11dd6c71eb648e977e457a2a75c11bccca5a2d6b5d6882b0c8baa429.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -144,6 +144,7 @@ export function getNodeWorkerStdioStream(process: NodeJS.Process, fd: number, po
     return ports.stdin ? stdio.makePortReadable(ports.stdin, true) : stdio.makeEndedReadable();
   }
   const stream = stdio.makePortWritable(fd === 1 ? ports.stdout : ports.stderr);
+  if (USES_THREADS) require("internal/process/shared_stdio").forwardWrites(stream);
   // A synchronous exit leaves no loop turn for the reader's ack; complete the parked
   // writev so buffered chunks are posted before the thread goes away (node's flushSync).
   process.on("exit", stream[stdio.kFlushSync]);

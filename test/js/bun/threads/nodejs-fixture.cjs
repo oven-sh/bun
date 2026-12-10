@@ -450,6 +450,19 @@ const cases = {
     });
   },
 
+  async "a transaction whose callback ends on another thread is committed"() {
+    const sql = new Bun.SQL(":memory:");
+    const { promise, resolve } = Promise.withResolvers();
+    const id = await sql.begin(async transaction => {
+      await transaction`CREATE TABLE made AS SELECT 1 AS one`;
+      setImmediate(() => new Thread(resolve));
+      await promise;
+      return Thread.current.id;
+    });
+    assert.notStrictEqual(id, 0);
+    assert.deepStrictEqual([...(await sql`SELECT one FROM made`)], [{ one: 1 }]);
+  },
+
   async "an SQL client refuses other threads, and each has its own Bun.sql"() {
     const sql = new Bun.SQL(":memory:");
     refusesOtherThreads(

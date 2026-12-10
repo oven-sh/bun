@@ -82,6 +82,16 @@ const cases: Record<string, Case> = {
     env: nodePath,
     prints: "node_modules\n",
   },
+  '"exports" of a package in NODE_PATH': {
+    files: {
+      ...printsLib,
+      "elsewhere/lib/package.json": manifest({ exports: "./exported.js", main: "./main.js" }),
+      "elsewhere/lib/exported.js": says("exports"),
+      "elsewhere/lib/main.js": says("main"),
+    },
+    env: nodePath,
+    prints: "exports\n",
+  },
   "a linked folder": { ...linked, prints: "beside the folder\n" },
   "the main fields of a target": { files: twoMainFields, prints: "main\n" },
   "--main-fields": { files: twoMainFields, flags: ["--main-fields", "special"], prints: "special\n" },

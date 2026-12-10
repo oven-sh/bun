@@ -320,7 +320,11 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
             }
         }
         for node_path in &resolver.code_options().node_paths {
-            self.walk_below(node_path, b"", SpecifierForm::Path)?;
+            // The resolver reads "exports" in a `NODE_PATH` entry only for a name with no version.
+            match installed_name(name) == written_package_name(name) {
+                true => self.add_installed_candidates(node_path, name)?,
+                false => self.walk_below(node_path, b"", SpecifierForm::Path)?,
+            }
         }
         Ok(())
     }
@@ -362,21 +366,26 @@ impl<'a, 'h> CandidateSearch<'a, 'h> {
             let Some(node_modules) = resolver.find_node_modules(ancestor) else {
                 continue;
             };
-            for name in self.list_installed_names(&node_modules) {
-                let manifest = resolver.code_manifest(&join_unrooted(&node_modules, &name));
-                if let Some(manifest) = manifest
-                    && let Some(exports) = &manifest.exports
-                {
-                    self.try_specifier(&name)?;
-                    self.add_exported_candidates(manifest, exports, &name)?;
-                }
-            }
-            self.walk_below(&node_modules, b"", SpecifierForm::Path)?;
+            self.add_candidates_of_packages_in(&node_modules)?;
         }
         for node_path in &resolver.code_options().node_paths {
-            self.walk_below(node_path, b"", SpecifierForm::Path)?;
+            self.add_candidates_of_packages_in(node_path)?;
         }
         Ok(())
+    }
+
+    /// `folder` is a `node_modules` folder or a `NODE_PATH` entry.
+    fn add_candidates_of_packages_in(&mut self, folder: &[u8]) -> Result<(), ComputedUnknown> {
+        for name in self.list_installed_names(folder) {
+            let manifest = self.resolver.code_manifest(&join_unrooted(folder, &name));
+            if let Some(manifest) = manifest
+                && let Some(exports) = &manifest.exports
+            {
+                self.try_specifier(&name)?;
+                self.add_exported_candidates(manifest, exports, &name)?;
+            }
+        }
+        self.walk_below(folder, b"", SpecifierForm::Path)
     }
 
     fn list_installed_names(&self, node_modules: &[u8]) -> Vec<Vec<u8>> {

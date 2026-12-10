@@ -29,7 +29,13 @@ function exportingPackageFiles(name: string): DirectoryTree {
 
 function globalDirectoryFiles(): DirectoryTree {
   return {
-    "global-a/with-exports/package.json": JSON.stringify({ exports: { ".": "./exported.js" }, main: "./main.js" }),
+    "global-a/with-exports/package.json": JSON.stringify({
+      exports: { ".": "./exported.js", "./named": "./lib/named.js" },
+      main: "./main.js",
+    }),
+    "global-a/only-exports/package.json": JSON.stringify({
+      exports: { ".": "./entry.js", "./by-kind": { import: "./esm.mjs", require: "./cjs.cjs" } },
+    }),
     ...emptyFiles([
       "global-a/only-a/index.js",
       "global-a/both/index.js",
@@ -44,6 +50,11 @@ function globalDirectoryFiles(): DirectoryTree {
       "global-a/with-exports/exported.js",
       "global-a/with-exports/main.js",
       "global-a/with-exports/hidden.js",
+      "global-a/with-exports/lib/named.js",
+      "global-b/with-exports/hidden.js",
+      "global-a/only-exports/entry.js",
+      "global-a/only-exports/esm.mjs",
+      "global-a/only-exports/cjs.cjs",
     ]),
   };
 }
@@ -137,9 +148,14 @@ const cases: ResolutionCase[] = [
       "@scope/pkg": "global-a/@scope/pkg/index.js",
       // The extension order outside node_modules.
       "pair": "global-a/pair.ts",
-      // "exports" is not read in a NODE_PATH directory.
-      "with-exports": "global-a/with-exports/main.js",
-      "with-exports/hidden": "global-a/with-exports/hidden.js",
+      // "exports" is read in a NODE_PATH directory, as it is below node_modules.
+      "with-exports": "global-a/with-exports/exported.js",
+      "with-exports/named": "global-a/with-exports/lib/named.js",
+      "with-exports/package.json": "global-a/with-exports/package.json",
+      "only-exports": "global-a/only-exports/entry.js",
+      "only-exports/by-kind": ["global-a/only-exports/esm.mjs", "global-a/only-exports/cjs.cjs"],
+      // "exports" in global-a does not have it. That ends the search before global-b.
+      "with-exports/hidden": null,
       // A relative entry starts at the working directory, which is the root.
       "only-c": "global-c/only-c/index.js",
       "nowhere": null,

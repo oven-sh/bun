@@ -446,6 +446,33 @@ impl CodeOptions {
     }
 }
 
+/// What the resolver finds by "exports" of the package that the specifier names in `node_path`, a `NODE_PATH` entry. `None` where no package with "exports" is there: the resolver goes on to the file or the folder of that name.
+#[cfg(test)]
+pub(super) fn find_in_exports_of_node_path_package<H: Host + ?Sized>(
+    host: &H,
+    search: &FileSearch<'_>,
+    node_path: &[u8],
+) -> Option<FoundCode> {
+    let (name, subpath) = parse_package_specifier(search.specifier)?;
+    // A name with a version is not the name of a folder in a `NODE_PATH` entry.
+    if written_package_name(search.specifier) != Some(name) {
+        return None;
+    }
+    let plain = PlainSearch {
+        host,
+        parse_manifest: H::parse_package_json,
+        orders: &BUN_RUN.extension_orders,
+        kind: search.kind,
+        prefers_module_field: search.prefers_module_field,
+        holds: &|condition| BUN_RUN.matches_condition(condition, search.kind),
+        arena: OnceCell::new(),
+    };
+    let directory = join_unrooted(node_path, name);
+    let manifest = plain.read_manifest(&directory)?;
+    let exports = plain.read_exports(&manifest)?;
+    Some(plain.find_in_exports(&directory, &exports, &subpath))
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum KeyKind {
     Exact,

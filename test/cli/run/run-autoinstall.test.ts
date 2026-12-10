@@ -743,6 +743,62 @@ describe.concurrent("auto-install reads the project's package.json as `bun insta
     expect(exitCode).toBe(0);
   });
 
+  // The same answers as for a package below node_modules.
+  test('"exports" of the folder on disk', async () => {
+    using registry = fixtureRegistry();
+    using dir = tempDir("autoinstall-local-exports", {
+      "local/package.json": JSON.stringify({
+        name: "no-deps",
+        version: "7.0.0",
+        exports: {
+          ".": "./main.js",
+          "./sub": "./lib/sub.js",
+          "./by-kind": { import: "./esm.mjs", require: "./cjs.cjs" },
+        },
+      }),
+      "local/main.js": `module.exports = "main.js";\n`,
+      "local/lib/sub.js": `module.exports = "lib/sub.js";\n`,
+      "local/esm.mjs": `export default "esm.mjs";\n`,
+      "local/cjs.cjs": `module.exports = "cjs.cjs";\n`,
+      "local/hidden.js": `module.exports = "hidden.js";\n`,
+      "package.json": JSON.stringify({ name: "app", dependencies: { "no-deps": "file:./local" } }),
+      "index.mjs": `
+        import { createRequire } from "node:module";
+        const require = createRequire(import.meta.url);
+        const attempt = async load => {
+          try {
+            const loaded = await load();
+            return typeof loaded === "string" ? loaded : loaded.name;
+          } catch (error) {
+            return error.code;
+          }
+        };
+        const loaded = {};
+        for (const specifier of JSON.parse(process.argv[2])) {
+          loaded[specifier] = [
+            await attempt(async () => (await import(specifier)).default),
+            await attempt(() => require(specifier)),
+          ];
+        }
+        console.log(JSON.stringify(loaded));
+      `,
+      "bunfig.toml": registry.bunfig,
+    });
+    const expected = {
+      "no-deps": ["main.js", "main.js"],
+      "no-deps/sub": ["lib/sub.js", "lib/sub.js"],
+      "no-deps/sub.js": ["lib/sub.js", "lib/sub.js"],
+      "no-deps/by-kind": ["esm.mjs", "cjs.cjs"],
+      "no-deps/package.json": ["no-deps", "no-deps"],
+      "no-deps/hidden.js": ["ERR_MODULE_NOT_FOUND", "MODULE_NOT_FOUND"],
+    };
+
+    const { stdout, exitCode } = await runAutoInstall(String(dir), "index.mjs", JSON.stringify(Object.keys(expected)));
+    expect(JSON.parse(stdout)).toEqual(expected);
+    expect(registry.requests).toEqual([]);
+    expect(exitCode).toBe(0);
+  });
+
   // The registry's copy is loaded, as without the rule.
   describe.each(["overrides", "resolutions"])("%s with file: is ignored", field => {
     const files = (bunfig: string) => ({

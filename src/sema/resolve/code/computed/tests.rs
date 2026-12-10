@@ -500,3 +500,115 @@ fn packages_in_node_path_are_listed() {
         ""
     );
 }
+
+fn node_path_candidates(
+    host: &MemoryHost,
+    node_paths: &[&str],
+    prefix: &str,
+    suffix: &str,
+) -> String {
+    let options = CodeOptions {
+        node_paths: node_paths.iter().map(|it| it.as_bytes().to_vec()).collect(),
+        ..CodeOptions::bun_run(b"/p")
+    };
+    let pattern = ComputedPattern {
+        importer: "/p/main.ts",
+        prefix,
+        suffix,
+        kind: Import,
+    };
+    resolve_computed_with(host, &options, pattern)
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn package_in_node_path_is_listed_through_its_exports() {
+    let host = MemoryHost::new(&[
+        ("/p/main.ts", ""),
+        (
+            "/global/pkg/package.json",
+            r#"{ "exports": { ".": "./lib/root.js", "./alias": "./lib/target.js" } }"#,
+        ),
+        ("/global/pkg/lib/root.js", ""),
+        ("/global/pkg/lib/target.js", ""),
+        ("/global/pkg/plain.js", ""),
+    ])
+    .node_path("/global");
+    let candidates = |prefix, suffix| node_path_candidates(&host, &["/global"], prefix, suffix);
+    assert_eq!(candidates("pkg/al", ""), "/global/pkg/lib/target.js");
+    assert_eq!(candidates("pk", "/alias"), "/global/pkg/lib/target.js");
+    assert_eq!(candidates("pk", "g"), "/global/pkg/lib/root.js");
+    // "exports" does not have these two.
+    assert_eq!(candidates("pkg/pl", ""), "");
+    assert_eq!(candidates("pkg/lib/", ""), "");
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn pattern_in_exports_of_package_in_node_path_lists_its_files() {
+    let host = MemoryHost::new(&[
+        ("/p/main.ts", ""),
+        (
+            "/global/pkg/package.json",
+            r#"{ "exports": { "./icons/*": "./dist/icons/*" } }"#,
+        ),
+        ("/global/pkg/dist/icons/x.js", ""),
+        ("/global/pkg/dist/icons/y.js", ""),
+        ("/global/pkg/dist/other.js", ""),
+    ])
+    .node_path("/global");
+    assert_eq!(
+        node_path_candidates(&host, &["/global"], "pkg/icons/", ""),
+        "/global/pkg/dist/icons/x.js, /global/pkg/dist/icons/y.js"
+    );
+    assert_eq!(
+        node_path_candidates(&host, &["/global"], "pkg/dist/", ""),
+        ""
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn exports_of_package_in_node_path_end_search_in_later_entries() {
+    let host = || {
+        MemoryHost::new(&[
+            ("/p/main.ts", ""),
+            (
+                "/first/pkg/package.json",
+                r#"{ "exports": { "./named": "./named.js" } }"#,
+            ),
+            ("/first/pkg/named.js", ""),
+            ("/second/pkg/hidden.js", ""),
+            ("/second/pkg/named.js", ""),
+        ])
+    };
+    let both = host().node_path("/first").node_path("/second");
+    assert_eq!(
+        node_path_candidates(&both, &["/first", "/second"], "pkg/", ""),
+        "/first/pkg/named.js, /first/pkg/package.json"
+    );
+    let second = host().node_path("/second");
+    assert_eq!(
+        node_path_candidates(&second, &["/second"], "pkg/", ""),
+        "/second/pkg/hidden.js, /second/pkg/named.js"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn name_with_version_in_node_path_is_the_name_of_a_folder() {
+    let host = MemoryHost::new(&[
+        ("/p/main.ts", ""),
+        (
+            "/global/pkg/package.json",
+            r#"{ "exports": { "./named": "./named.js" } }"#,
+        ),
+        ("/global/pkg/named.js", ""),
+        ("/global/pkg@1/plain.js", ""),
+    ])
+    .node_path("/global");
+    assert_eq!(
+        node_path_candidates(&host, &["/global"], "pkg@1/", ""),
+        "/global/pkg@1/plain.js"
+    );
+}

@@ -269,6 +269,8 @@ NODE_PATH=./packages:./lib bun run src/index.js  # Unix/macOS
 NODE_PATH="./packages;./lib" bun run src/index.js  # Windows
 ```
 
+A package in a `NODE_PATH` directory resolves the same way as a package in `node_modules`. If its `package.json` has `"exports"`, Bun resolves the package through `"exports"`. An import of a file that `"exports"` does not list fails, and Bun does not look in the remaining `NODE_PATH` directories.
+
 ### Custom conditions
 
 The `--conditions` flag specifies the conditions to use when resolving packages from `package.json` `"exports"`.

@@ -482,6 +482,149 @@ describe("NODE_PATH test", () => {
     expect(exitCode).toBe(0);
     expect(stdout.toString().trim()).toBe("NODE_PATH from lib works");
   });
+
+  // https://github.com/oven-sh/bun/issues/50371
+  describe.concurrent('a package with "exports"', () => {
+    const commonJS = (...paths: string[]) =>
+      Object.fromEntries(paths.map(path => [path, `module.exports = ${JSON.stringify(path)};`]));
+    const files = (): DirectoryTree => ({
+      "first/exports-pkg/package.json": JSON.stringify({
+        name: "exports-pkg",
+        exports: {
+          ".": "./lib/index.js",
+          "./api/types": "./lib/types.js",
+          "./by-kind": { import: "./lib/esm.mjs", require: "./lib/cjs.cjs" },
+        },
+      }),
+      "first/exports-pkg/lib/esm.mjs": `export default "first/exports-pkg/lib/esm.mjs";`,
+      "first/@scope/pkg/package.json": JSON.stringify({ name: "@scope/pkg", exports: "./entry.js" }),
+      "first/main-pkg/package.json": JSON.stringify({ name: "main-pkg", main: "./lib/index.js" }),
+      "second/second-pkg/package.json": JSON.stringify({
+        name: "second-pkg",
+        exports: { "./named": "./lib/named.js" },
+      }),
+      ...commonJS(
+        "first/exports-pkg/lib/index.js",
+        "first/exports-pkg/lib/types.js",
+        "first/exports-pkg/lib/cjs.cjs",
+        "first/exports-pkg/lib/hidden.js",
+        // "exports" does not have this file. It has "./api/types" as another file.
+        "first/exports-pkg/api/types.js",
+        "first/exports-pkg@1.0.0/index.js",
+        "first/@scope/pkg/entry.js",
+        "first/main-pkg/lib/index.js",
+        "first/main-pkg/lib/deep.js",
+        "first/no-manifest/index.js",
+        "first/bare-file.js",
+        "second/exports-pkg/lib/second-only.js",
+        "second/second-pkg/lib/named.js",
+      ),
+      "app/load.mjs": `
+        import { createRequire } from "node:module";
+        const require = createRequire(import.meta.url);
+        const attempt = async load => {
+          try {
+            return await load();
+          } catch (error) {
+            return error.code;
+          }
+        };
+        const loaded = {};
+        for (const specifier of JSON.parse(process.argv[2])) {
+          loaded[specifier] = [
+            await attempt(async () => (await import(specifier)).default),
+            await attempt(() => require(specifier)),
+          ];
+        }
+        console.log(JSON.stringify(loaded));
+      `,
+      "app/resolve.mjs": `
+        import { createRequire } from "node:module";
+        import { join, relative, sep } from "node:path";
+        import { fileURLToPath } from "node:url";
+        const require = createRequire(import.meta.url);
+        const root = join(import.meta.dirname, "..");
+        const specifier = process.argv[2];
+        const resolved = {
+          "import.meta.resolve": fileURLToPath(import.meta.resolve(specifier)),
+          "Bun.resolveSync": Bun.resolveSync(specifier, import.meta.dirname),
+          "require.resolve": require.resolve(specifier),
+          "require.resolve paths": require.resolve(specifier, { paths: [root] }),
+          "createRequire": createRequire(join(root, "elsewhere.js")).resolve(specifier),
+        };
+        for (const name in resolved) resolved[name] = relative(root, resolved[name]).split(sep).join("/");
+        console.log(JSON.stringify(resolved));
+      `,
+      "app/entry.mjs": `
+        import types from "exports-pkg/api/types";
+        console.log(types);
+      `,
+    });
+    const nodePath = (dir: string) => [join(dir, "first"), join(dir, "second")].join(isWindows ? ";" : ":");
+    const notFound = ["ERR_MODULE_NOT_FOUND", "MODULE_NOT_FOUND"];
+    const both = (path: string) => [path, path];
+
+    it("is resolved through it by import and require", async () => {
+      using dir = tempDir("node-path-exports", files());
+      const expected = {
+        "exports-pkg": both("first/exports-pkg/lib/index.js"),
+        "exports-pkg/api/types": both("first/exports-pkg/lib/types.js"),
+        "exports-pkg/by-kind": ["first/exports-pkg/lib/esm.mjs", "first/exports-pkg/lib/cjs.cjs"],
+        "@scope/pkg": both("first/@scope/pkg/entry.js"),
+        "second-pkg/named": both("second/second-pkg/lib/named.js"),
+        // "exports" does not have these, as below node_modules.
+        "exports-pkg/lib/hidden.js": notFound,
+        "second-pkg": notFound,
+        // The package in the first entry ends the search. The second entry has this file.
+        "exports-pkg/lib/second-only.js": notFound,
+        // These have no "exports".
+        "main-pkg": both("first/main-pkg/lib/index.js"),
+        "main-pkg/lib/deep.js": both("first/main-pkg/lib/deep.js"),
+        "no-manifest": both("first/no-manifest/index.js"),
+        "bare-file": both("first/bare-file.js"),
+        "bare-file.js": both("first/bare-file.js"),
+        // A name with a version is the name of a folder.
+        "exports-pkg@1.0.0": both("first/exports-pkg@1.0.0/index.js"),
+      };
+      const result = await bunRun(
+        ["--no-install", join(String(dir), "app", "load.mjs"), JSON.stringify(Object.keys(expected))],
+        { NODE_PATH: nodePath(String(dir)) },
+      );
+      expect(result.stderr).toBe("");
+      expect(JSON.parse(result.stdout)).toEqual(expected);
+      expect(result.exitCode).toBe(0);
+    });
+
+    it.each([
+      ["exports-pkg/api/types", "first/exports-pkg/lib/types.js"],
+      ["exports-pkg/package.json", "first/exports-pkg/package.json"],
+    ])("is resolved through it by each way to resolve %s", async (specifier, path) => {
+      using dir = tempDir("node-path-exports-resolve", files());
+      const result = await bunRun(["--no-install", join(String(dir), "app", "resolve.mjs"), specifier], {
+        NODE_PATH: nodePath(String(dir)),
+      });
+      expect(result.stderr).toBe("");
+      expect(JSON.parse(result.stdout)).toEqual({
+        "import.meta.resolve": path,
+        "Bun.resolveSync": path,
+        "require.resolve": path,
+        "require.resolve paths": path,
+        "createRequire": path,
+      });
+      expect(result.exitCode).toBe(0);
+    });
+
+    it("is resolved through it by bun build", async () => {
+      using dir = tempDir("node-path-exports-build", files());
+      const result = await bunRun(["build", "--target=bun", join(String(dir), "app", "entry.mjs")], {
+        NODE_PATH: nodePath(String(dir)),
+      });
+      expect(result.stderr).toBe("");
+      expect(result.stdout).toContain(`"first/exports-pkg/lib/types.js"`);
+      expect(result.stdout).not.toContain(`"first/exports-pkg/api/types.js"`);
+      expect(result.exitCode).toBe(0);
+    });
+  });
 });
 
 it("can resolve with source directories that do not exist", () => {
@@ -2916,6 +3059,38 @@ test.concurrent.each([
   expect(result).toSpawn(expected);
   expect(requests).toEqual([]);
 });
+
+test.concurrent.each([
+  ["exports-only", "exported"],
+  ["exports-only/sub", "exported sub"],
+  ["exports-only/hidden.js", "not found"],
+])(
+  'auto-install does not ask for what "exports" of a package in NODE_PATH makes of %s',
+  async (specifier, expected) => {
+    const requests: string[] = [];
+    using registry = Bun.serve({
+      port: 0,
+      fetch(request) {
+        requests.push(new URL(request.url).pathname);
+        return new Response(null, { status: 404 });
+      },
+    });
+    using dir = autoInstallTempDir("resolve-node-path-exports", {
+      "global/exports-only/package.json": JSON.stringify({ exports: { ".": "./entry.js", "./sub": "./lib/sub.js" } }),
+      "global/exports-only/entry.js": `module.exports = "exported";`,
+      "global/exports-only/lib/sub.js": `module.exports = "exported sub";`,
+      "global/exports-only/hidden.js": `module.exports = "hidden";`,
+      "entry.js": `try { console.log(require(${JSON.stringify(specifier)})); } catch { console.log("not found"); }`,
+    });
+    const result = await bunRun(join(String(dir), "entry.js"), {
+      BUN_CONFIG_REGISTRY: registry.url.href,
+      BUN_INSTALL_CACHE_DIR: join(String(dir), ".cache"),
+      NODE_PATH: join(String(dir), "global"),
+    });
+    expect(result).toSpawn(expected);
+    expect(requests).toEqual([]);
+  },
+);
 
 test.concurrent.skipIf(isWindows).each([
   ["bun a\\b.js", ["a\\b.js"]],

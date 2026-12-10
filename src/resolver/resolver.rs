@@ -2780,139 +2780,15 @@ impl<'a> Resolver<'a> {
                                 _ => this.opts.extension_order.kind(kind, true),
                             };
 
-                            if let Some(package_json) = pkg_dir_info.package_json {
-                                if let Some(exports_map) = package_json.exports.as_ref() {
-                                    // The condition set is determined by the kind of import
-                                    // NOTE: keeping a single
-                                    // `ESModule` (which holds `&mut self.debug_logs`) alive across a
-                                    // `&mut self` call is aliased-&mut UB. Build a fresh short-lived
-                                    // `ESModule` per `resolve` call so its borrow ends before
-                                    // `self.handle_esm_resolution` re-borrows `self`.
-                                    // Resolve against the path "/", then join it with the absolute
-                                    // directory path. This is done because ESM package resolution uses
-                                    // URLs while our path resolution uses file system paths. We don't
-                                    // want problems due to Windows paths, which are very unlike URL
-                                    // paths. We also want to avoid any "%" characters in the absolute
-                                    // directory path accidentally being interpreted as URL escapes.
-                                    {
-                                        let esm_resolution = ESModule {
-                                            conditions: match kind {
-                                                ast::ImportKind::Require
-                                                | ast::ImportKind::RequireResolve => {
-                                                    &this.opts.conditions.require
-                                                }
-                                                ast::ImportKind::At
-                                                | ast::ImportKind::AtConditional => {
-                                                    &this.opts.conditions.style
-                                                }
-                                                _ => &this.opts.conditions.import,
-                                            },
-                                            debug_logs: this.debug_logs.as_mut(),
-                                            stack_check: StackCheck::init(),
-                                        }
-                                        .resolve(b"/", esm.subpath, &exports_map.root);
-                                        // ESModule temporary dropped here; `self` is unborrowed.
-
-                                        if this
-                                            .handle_esm_resolution(
-                                                esm_resolution,
-                                                abs_package_path,
-                                                kind,
-                                                package_json,
-                                                esm.subpath,
-                                                out,
-                                            )
-                                            .is_success()
-                                        {
-                                            out.is_node_module = true;
-                                            return MatchStatus::Success;
-                                        }
-                                    }
-
-                                    // Some popular packages forget to include the extension in their
-                                    // exports map, so we try again without the extension.
-                                    //
-                                    // This is useful for browser-like environments
-                                    // where you want a file extension in the URL
-                                    // pathname by convention. Vite does this.
-                                    //
-                                    // React is an example of a package that doesn't include file extensions.
-                                    // {
-                                    //     "exports": {
-                                    //         ".": "./index.js",
-                                    //         "./jsx-runtime": "./jsx-runtime.js",
-                                    //     }
-                                    // }
-                                    //
-                                    // We limit this behavior just to ".js" files.
-                                    let extname = bun_paths::extension(esm.subpath);
-                                    if extname == b".js" && esm.subpath.len() > 3 {
-                                        let esm_resolution = ESModule {
-                                            conditions: match kind {
-                                                ast::ImportKind::Require
-                                                | ast::ImportKind::RequireResolve => {
-                                                    &this.opts.conditions.require
-                                                }
-                                                ast::ImportKind::At
-                                                | ast::ImportKind::AtConditional => {
-                                                    &this.opts.conditions.style
-                                                }
-                                                _ => &this.opts.conditions.import,
-                                            },
-                                            debug_logs: this.debug_logs.as_mut(),
-                                            stack_check: StackCheck::init(),
-                                        }
-                                        .resolve(
-                                            b"/",
-                                            &esm.subpath[0..esm.subpath.len() - 3],
-                                            &exports_map.root,
-                                        );
-                                        if this
-                                            .handle_esm_resolution(
-                                                esm_resolution,
-                                                abs_package_path,
-                                                kind,
-                                                package_json,
-                                                esm.subpath,
-                                                out,
-                                            )
-                                            .is_success()
-                                        {
-                                            out.is_node_module = true;
-                                            return MatchStatus::Success;
-                                        }
-                                    }
-
-                                    // if they hid "package.json" from "exports", still allow importing it.
-                                    if esm.subpath == b"./package.json" {
-                                        *out = MatchResult {
-                                            // NOTE: PackageJSON.source.path is bun_paths::fs::Path<'static>; convert
-                                            // to the resolver's interned crate::fs::Path<'static> via its text.
-                                            path_pair: PathPair {
-                                                primary: Path::init(package_json.source.path.text),
-                                                secondary: None,
-                                            },
-                                            dirname_fd: pkg_dir_info.get_file_descriptor(),
-                                            file_fd: FD::INVALID,
-                                            // `Path.isNodeModule()` checks
-                                            // `lastIndexOf(name.dir, SEP++"node_modules"++SEP)`, i.e. a
-                                            // separator-bounded directory component on `name.dir` (not a
-                                            // bare substring of the full text). `bun_paths::fs::Path<'static>`
-                                            // doesn't carry that method, so re-derive via the resolver's
-                                            // `Path` (already done one line up for `path_pair.primary`).
-                                            is_node_module: Path::init(
-                                                package_json.source.path.text,
-                                            )
-                                            .is_node_module(),
-                                            package_json: Some(package_json),
-                                            dir_info: Some(dir_info),
-                                            ..Default::default()
-                                        };
-                                        return MatchStatus::Success;
-                                    }
-
-                                    return MatchStatus::NotFound;
-                                }
+                            if let Some(status) = this.resolve_from_package_exports(
+                                esm.subpath,
+                                abs_package_path,
+                                pkg_dir_info,
+                                dir_info,
+                                kind,
+                                out,
+                            ) {
+                                return status;
                             }
                         }
                     }
@@ -2951,6 +2827,13 @@ impl<'a> Resolver<'a> {
             for path in node_path.split(|&b| b == delim).filter(|s| !s.is_empty()) {
                 let cwd = bun_core::top_level_dir();
                 let path = bun_sys::typed_spelling(cwd, path, from_portable_rooted);
+                // `name@version` is not the name of a folder here. It is left to auto-install.
+                if let Some(esm) = esm_.as_ref().filter(|esm| esm.version.is_empty())
+                    && let Some(status) =
+                        this.resolve_from_node_path_exports(&path, esm, source_dir_info, kind, out)
+                {
+                    return status;
+                }
                 let Some(abs_path) = abs_path_in(bufs!(node_modules_check), &[&path, as_path])
                 else {
                     continue;
@@ -3278,110 +3161,15 @@ impl<'a> Resolver<'a> {
                 match package_dir_info {
                     Ok(dir_info_to_use_) => {
                         if let Some(pkg_dir_info) = dir_info_to_use_ {
-                            let abs_package_path = pkg_dir_info.abs_path;
-                            if let Some(package_json) = pkg_dir_info.package_json {
-                                if let Some(exports_map) = package_json.exports.as_ref() {
-                                    // The condition set is determined by the kind of import
-                                    // NOTE: reshaped for borrowck — see identical note above.
-                                    // Resolve against the path "/", then join it with the absolute
-                                    // directory path. This is done because ESM package resolution uses
-                                    // URLs while our path resolution uses file system paths. We don't
-                                    // want problems due to Windows paths, which are very unlike URL
-                                    // paths. We also want to avoid any "%" characters in the absolute
-                                    // directory path accidentally being interpreted as URL escapes.
-                                    {
-                                        let esm_resolution = ESModule {
-                                            conditions: match kind {
-                                                ast::ImportKind::Require
-                                                | ast::ImportKind::RequireResolve => {
-                                                    &this.opts.conditions.require
-                                                }
-                                                _ => &this.opts.conditions.import,
-                                            },
-                                            debug_logs: this.debug_logs.as_mut(),
-                                            stack_check: StackCheck::init(),
-                                        }
-                                        .resolve(b"/", esm.subpath, &exports_map.root);
-
-                                        if this
-                                            .handle_esm_resolution(
-                                                esm_resolution,
-                                                abs_package_path,
-                                                kind,
-                                                package_json,
-                                                esm.subpath,
-                                                out,
-                                            )
-                                            .is_success()
-                                        {
-                                            out.is_node_module = true;
-                                            return MatchStatus::Success;
-                                        }
-                                    }
-
-                                    // Some popular packages forget to include the extension in their
-                                    // exports map, so we try again without the extension.
-                                    // (same comment as above)
-                                    //
-                                    // We limit this behavior just to ".js" files.
-                                    let extname = bun_paths::extension(esm.subpath);
-                                    if extname == b".js" && esm.subpath.len() > 3 {
-                                        let esm_resolution = ESModule {
-                                            conditions: match kind {
-                                                ast::ImportKind::Require
-                                                | ast::ImportKind::RequireResolve => {
-                                                    &this.opts.conditions.require
-                                                }
-                                                _ => &this.opts.conditions.import,
-                                            },
-                                            debug_logs: this.debug_logs.as_mut(),
-                                            stack_check: StackCheck::init(),
-                                        }
-                                        .resolve(
-                                            b"/",
-                                            &esm.subpath[0..esm.subpath.len() - 3],
-                                            &exports_map.root,
-                                        );
-                                        if this
-                                            .handle_esm_resolution(
-                                                esm_resolution,
-                                                abs_package_path,
-                                                kind,
-                                                package_json,
-                                                esm.subpath,
-                                                out,
-                                            )
-                                            .is_success()
-                                        {
-                                            out.is_node_module = true;
-                                            return MatchStatus::Success;
-                                        }
-                                    }
-
-                                    // if they hid "package.json" from "exports", still allow importing it.
-                                    if esm.subpath == b"./package.json" {
-                                        *out = MatchResult {
-                                            path_pair: PathPair {
-                                                primary: Fs::Path::init(
-                                                    package_json.source.path.text,
-                                                ),
-                                                secondary: None,
-                                            },
-                                            dirname_fd: pkg_dir_info.get_file_descriptor(),
-                                            file_fd: FD::INVALID,
-                                            is_node_module: package_json
-                                                .source
-                                                .path
-                                                .is_node_module(),
-                                            package_json: Some(package_json),
-                                            dir_info: Some(dir_info),
-                                            ..Default::default()
-                                        };
-                                        return MatchStatus::Success;
-                                    }
-
-                                    return MatchStatus::NotFound;
-                                }
+                            if let Some(status) = this.resolve_from_package_exports(
+                                esm.subpath,
+                                pkg_dir_info.abs_path,
+                                pkg_dir_info,
+                                dir_info,
+                                kind,
+                                out,
+                            ) {
+                                return status;
                             }
 
                             let Some(abs_path) = abs_path_in(
@@ -3641,6 +3429,146 @@ impl<'a> Resolver<'a> {
 
         // NOTE: the non-root path is genuinely unimplemented; this is not a stub.
         unreachable!("TODO: implement enqueueDependencyToResolve for non-root packages")
+    }
+
+    /// Resolves `subpath` through the "exports" of the package in `pkg_dir_info`.
+    ///
+    /// `None` means that the package has no "exports", so the caller looks for the file itself.
+    /// `Some(MatchStatus::NotFound)` means that "exports" does not have `subpath`. That ends the
+    /// search: the caller must not look in another directory.
+    #[inline]
+    fn resolve_from_package_exports(
+        &mut self,
+        subpath: &[u8],
+        abs_package_path: &[u8],
+        pkg_dir_info: DirInfoRef,
+        importer_dir_info: DirInfoRef,
+        kind: ast::ImportKind,
+        out: &mut MatchResult,
+    ) -> Option<MatchStatus> {
+        let package_json = pkg_dir_info.package_json?;
+        let exports_map = package_json.exports.as_ref()?;
+
+        // Some popular packages forget to include the extension in their
+        // exports map, so we try again without the extension.
+        //
+        // This is useful for browser-like environments
+        // where you want a file extension in the URL
+        // pathname by convention. Vite does this.
+        //
+        // React is an example of a package that doesn't include file extensions.
+        // {
+        //     "exports": {
+        //         ".": "./index.js",
+        //         "./jsx-runtime": "./jsx-runtime.js",
+        //     }
+        // }
+        //
+        // We limit this behavior just to ".js" files.
+        let without_js = (bun_paths::extension(subpath) == b".js" && subpath.len() > 3)
+            .then(|| &subpath[..subpath.len() - 3]);
+
+        for key in core::iter::once(subpath).chain(without_js) {
+            // Resolve against the path "/", then join it with the absolute
+            // directory path. This is done because ESM package resolution uses
+            // URLs while our path resolution uses file system paths. We don't
+            // want problems due to Windows paths, which are very unlike URL
+            // paths. We also want to avoid any "%" characters in the absolute
+            // directory path accidentally being interpreted as URL escapes.
+            //
+            // The `ESModule` holds `&mut self.debug_logs`, so it must be dropped
+            // before `handle_esm_resolution` borrows `self` again.
+            let esm_resolution = ESModule {
+                // The condition set is determined by the kind of import
+                conditions: match kind {
+                    ast::ImportKind::Require | ast::ImportKind::RequireResolve => {
+                        &self.opts.conditions.require
+                    }
+                    ast::ImportKind::At | ast::ImportKind::AtConditional => {
+                        &self.opts.conditions.style
+                    }
+                    _ => &self.opts.conditions.import,
+                },
+                debug_logs: self.debug_logs.as_mut(),
+                stack_check: StackCheck::init(),
+            }
+            .resolve(b"/", key, &exports_map.root);
+
+            if self
+                .handle_esm_resolution(
+                    esm_resolution,
+                    abs_package_path,
+                    kind,
+                    package_json,
+                    subpath,
+                    out,
+                )
+                .is_success()
+            {
+                out.is_node_module = true;
+                return Some(MatchStatus::Success);
+            }
+        }
+
+        // if they hid "package.json" from "exports", still allow importing it.
+        if subpath == b"./package.json" {
+            let path = Path::init(package_json.source.path.text);
+            *out = MatchResult {
+                is_node_module: path.is_node_module(),
+                path_pair: PathPair {
+                    primary: path,
+                    secondary: None,
+                },
+                dirname_fd: pkg_dir_info.get_file_descriptor(),
+                file_fd: FD::INVALID,
+                package_json: Some(package_json),
+                dir_info: Some(importer_dir_info),
+                ..Default::default()
+            };
+            return Some(MatchStatus::Success);
+        }
+
+        Some(MatchStatus::NotFound)
+    }
+
+    /// Resolves `esm` through the "exports" of the package of that name in `node_path`, a
+    /// `NODE_PATH` entry. `None` means that no package with "exports" is there.
+    #[cold]
+    #[inline(never)]
+    fn resolve_from_node_path_exports(
+        &mut self,
+        node_path: &[u8],
+        esm: &crate::package_json::Package<'_>,
+        importer_dir_info: DirInfoRef,
+        kind: ast::ImportKind,
+        out: &mut MatchResult,
+    ) -> Option<MatchStatus> {
+        let abs_package_path: &[u8] =
+            abs_path_in(bufs!(esm_absolute_package_path), &[node_path, esm.name])?;
+        // `dir_info_cached` does not remember ENOTDIR. Without this check it opens a file of
+        // this name (`NODE_PATH/name.js` for `require("name.js")`) on every resolve.
+        let parent = bun_paths::dirname(abs_package_path)?;
+        let parent_dir_info = self.dir_info_cached(parent).ok().flatten()?;
+        let entry =
+            parent_dir_info.get_entry(self.generation, bun_paths::basename(abs_package_path))?;
+        if entry.entry().kind(self.rfs_ref(), self.store_fd) != Fs::file_system::EntryKind::Dir {
+            return None;
+        }
+        let pkg_dir_info = self.dir_info_cached(abs_package_path).ok().flatten()?;
+        if let Some(debug) = self.debug_logs.as_mut() {
+            debug.add_note_fmt(format_args!(
+                "Checking for \"exports\" of the package in the NODE_PATH directory \"{}\"",
+                bstr::BStr::new(abs_package_path)
+            ));
+        }
+        self.resolve_from_package_exports(
+            esm.subpath,
+            abs_package_path,
+            pkg_dir_info,
+            importer_dir_info,
+            kind,
+            out,
+        )
     }
 
     fn handle_esm_resolution(

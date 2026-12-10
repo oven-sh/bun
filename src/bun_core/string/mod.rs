@@ -557,7 +557,7 @@ impl String {
     }
     /// Make a WTF-backed impl safe to hand to any number of threads/VMs:
     /// isolated if it was an atom/symbol/substring, pre-hashed, and never
-    /// atomized in place; hand it out with `clone()`.
+    /// atomized in place; hand it out with `clone()`. An addon's external string has to be copied first.
     pub fn make_thread_shareable(&mut self) {
         if self.tag == Tag::WTFStringImpl {
             BunString__makeThreadShareable(self)

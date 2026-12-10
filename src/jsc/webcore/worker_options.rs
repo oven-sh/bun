@@ -26,12 +26,12 @@ fn try_push<T>(list: &mut Vec<T>, item: T) -> JsResult<()> {
     Ok(())
 }
 
-fn share(cx: &JsScope<'_>, string: &WTFStringImplStruct) -> JsResult<SharedString> {
-    Ok(cx.heap.try_share_string(string).ok_or(AllocError)?)
+fn share(string: &WTFStringImplStruct) -> JsResult<SharedString> {
+    Ok(SharedString::try_copy(string).ok_or(AllocError)?)
 }
 
 fn share_value<'a>(cx: &JsScope<'a>, string: JsLocal<'a, JSString>) -> JsResult<SharedString> {
-    share(cx, &*string.resolve(&cx.heap)?)
+    share(&*string.resolve(&cx.heap)?)
 }
 
 fn read_preloads<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, Vec<BunString>> {
@@ -60,7 +60,7 @@ fn read_env<'a>(
     let (keys, mut variables) = (env.keys(cx)?, Vec::new());
     for name in keys.names() {
         let value = env.get_by_impl(cx, name)?.to_string(cx)?;
-        try_push(&mut variables, [share(cx, name)?, share_value(cx, value)?])?;
+        try_push(&mut variables, [share(name)?, share_value(cx, value)?])?;
     }
     Ok(variables)
 }

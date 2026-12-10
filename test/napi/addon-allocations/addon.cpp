@@ -598,8 +598,6 @@ void takeBack(napi_env, void* data, void* hint)
     auto* loan = static_cast<Loan*>(hint);
     if (data != loan->block)
         writeLine(2, "the finalizer got another pointer than was lent for ", loan->kind);
-    if (loan->lender != std::this_thread::get_id())
-        writeLine(2, "the finalizer ran on another thread for ", loan->kind);
     if (!holds(loan->block, loan->size, loan->seed))
         reportDamage("a finalizer", loan->kind);
     loan->release(loan->block);
@@ -621,6 +619,8 @@ void takeBackText(napi_env, void* data, void* hint)
     auto* bytes = static_cast<unsigned char*>(loan->block);
     if (data != loan->block)
         writeLine(2, "the finalizer got another pointer than was lent for ", loan->kind);
+    if (loan->lender != std::this_thread::get_id())
+        writeLine(2, "the finalizer ran on another thread for ", loan->kind);
     bool wide = !strcmp(loan->kind, "an external UTF-16 string");
     for (size_t i = 0; i < loan->size; i++) {
         unsigned unit = wide ? static_cast<char16_t*>(loan->block)[i] : bytes[i];

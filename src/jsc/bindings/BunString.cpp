@@ -967,18 +967,20 @@ extern "C" uint32_t WTFStringImpl__hash(const WTF::StringImpl& string) { return 
 
 static std::span<const uint8_t> bytesOf(const WTF::StringImpl& string) { return string.is8Bit() ? asBytes(string.span8()) : asBytes(string.span16()); }
 
-// The finalizer of an addon runs on the thread of its environment.
-extern "C" bool WTFStringImpl__belongsToThreadOf(const WTF::StringImpl& string, JSC::JSGlobalObject* globalObject)
-{
-    return !WTFStringImpl__isThreadIsolated(&string) || (string.isExternal() && WebCore::clientData(globalObject->vm())->charactersOfAddons->contains(bytesOf(string).data()));
-}
-
-extern "C" WTF::StringImpl* WTFStringImpl__tryShare(WTF::StringImpl& string, JSC::JSGlobalObject* globalObject)
+extern "C" WTF::StringImpl* WTFStringImpl__shareInPlace(WTF::StringImpl& string, JSC::JSGlobalObject* globalObject)
 {
     // A shorter one is likely to become a name, which what is shared cannot do in place.
     constexpr size_t minBytesToShare = 256;
-    if (bytesOf(string).size() >= minBytesToShare && !WTFStringImpl__belongsToThreadOf(string, globalObject))
-        return &Bun::makeThreadShareable(string).leakRef();
+    if (bytesOf(string).size() < minBytesToShare || !WTFStringImpl__isThreadIsolated(&string))
+        return nullptr;
+    // The finalizer of an addon runs on the thread of its environment.
+    if (string.isExternal() && WebCore::clientData(globalObject->vm())->charactersOfAddons->contains(bytesOf(string).data()))
+        return nullptr;
+    return &Bun::makeThreadShareable(string).leakRef();
+}
+
+extern "C" WTF::StringImpl* WTFStringImpl__tryCopyToShare(const WTF::StringImpl& string)
+{
     RefPtr copy = Bun::tryCopyCharacters(bytesOf(string), string.is8Bit());
     return copy ? &Bun::makeThreadShareable(*copy).leakRef() : nullptr;
 }

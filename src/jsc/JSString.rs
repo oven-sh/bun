@@ -336,11 +336,7 @@ unsafe extern "C" {
         string: JsLocal<'_, JSString>,
         heap: &'h JsHeap<'_>,
     ) -> Option<&'h WTFStringImplStruct>;
-    safe fn WTFStringImpl__belongsToThreadOf(
-        string: &WTFStringImplStruct,
-        heap: &JsHeap<'_>,
-    ) -> bool;
-    safe fn WTFStringImpl__tryShare(
+    safe fn WTFStringImpl__shareInPlace(
         string: &WTFStringImplStruct,
         heap: &JsHeap<'_>,
     ) -> Option<SharedString>;
@@ -487,16 +483,16 @@ impl<'a> JsHeap<'a> {
         })
     }
 
-    /// It takes a copy to share it with another thread.
+    /// `None` if another thread has to get a copy.
     #[inline]
-    pub fn is_bound_to_thread(&self, string: &WTFStringImplStruct) -> bool {
-        WTFStringImpl__belongsToThreadOf(string, self)
+    pub fn share_string_in_place(&self, string: &WTFStringImplStruct) -> Option<SharedString> {
+        WTFStringImpl__shareInPlace(string, self)
     }
 
     /// `None` if there is no memory for a copy.
     #[inline]
     pub fn try_share_string(&self, string: &WTFStringImplStruct) -> Option<SharedString> {
-        WTFStringImpl__tryShare(string, self)
+        (self.share_string_in_place(string)).or_else(|| SharedString::try_copy(string))
     }
 
     #[inline]

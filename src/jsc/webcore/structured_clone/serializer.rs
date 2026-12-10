@@ -973,8 +973,8 @@ impl<'a> Output<'_, 'a> {
 
     /// Its characters are only read the first time.
     fn attach_string(&mut self, heap: &JsHeap<'a>, string: &WTFStringImplStruct) -> u32 {
-        if !heap.is_bound_to_thread(string) {
-            return self.attach_shared(heap.try_share_string(string));
+        if let shared @ Some(_) = heap.share_string_in_place(string) {
+            return self.attach_shared(shared);
         }
         if let Some(number) = self.strings.long.find_or_push(address_of(string)) {
             let place = self.strings.long_places[number as usize];
@@ -982,24 +982,20 @@ impl<'a> Output<'_, 'a> {
             return self.attach_shared(again);
         }
         self.strings.retained.push(string.into());
-        let copy = self.copy_for_next_attachment(heap, string);
+        let copy = self.copy_for_next_attachment(string);
         let place = self.attach_shared(copy);
         self.strings.long_places.push(place);
         place
     }
 
     #[inline(never)]
-    fn copy_for_next_attachment(
-        &mut self,
-        heap: &JsHeap<'a>,
-        string: &WTFStringImplStruct,
-    ) -> Option<SharedString> {
+    fn copy_for_next_attachment(&mut self, string: &WTFStringImplStruct) -> Option<SharedString> {
         let (strings, writer, attachments) =
             (&mut *self.strings, &mut self.writer, &*self.attachments);
         if writer.has_failed {
             return None;
         }
-        let copy = heap.try_share_string(string)?;
+        let copy = SharedString::try_copy(string)?;
         if strings.copies.is_full() {
             let items = (strings.copied.iter()).map(|&(hash, place)| (Hash::of_hash(hash), place));
             strings.copies.grow(strings.copied.len(), items);

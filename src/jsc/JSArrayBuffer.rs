@@ -17,7 +17,7 @@ bun_opaque::owned_handle! {
     pub ArrayBufferContents(RawArrayBufferContents) => JSC__ArrayBufferContents__delete;
 }
 
-// SAFETY: it belongs to no VM, and any thread can free it: the buffer of an addon is marked as untransferable, and who gives `bun:ffi` a pointer answers for it. What takes a `&RawArrayBufferContents` only reads it.
+// SAFETY: it belongs to no VM, and any thread can free it: who takes the memory of an addon out of its untransferable buffer, or gives `bun:ffi` a pointer, answers for it. What takes a `&RawArrayBufferContents` only reads it.
 unsafe impl Send for ArrayBufferContents {}
 // SAFETY: as above.
 unsafe impl Sync for ArrayBufferContents {}

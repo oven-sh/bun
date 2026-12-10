@@ -301,7 +301,6 @@ impl Mailbox {
         mut message: BunString,
         error: JsLocal<'a>,
     ) -> Completion {
-        message = message.thread_isolated_copy();
         message.make_thread_shareable();
         let dispatched = dispatch_error_at_global_scope(cx, &message, error);
         let (value, cloned) = match kind {

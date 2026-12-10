@@ -41,6 +41,7 @@ pub(crate) fn allocate(
     shard: &'static Shard,
     size: usize,
     align: usize,
+    zero: bool,
 ) -> Option<Block> {
     let class = class::of(size, align);
     let bit = 1 << class;
@@ -54,7 +55,7 @@ pub(crate) fn allocate(
     {
         return Some(block);
     }
-    let block = shard.allocate(size, align)?;
+    let block = shard.allocate(size, align, zero)?;
     if class < SLABS.len() && unsampled <= shard.cursor(class).remaining() {
         shard.cursor(class).limit(unsampled.saturating_sub(1));
         (shard.sample_due).set(shard.sample_due.get() | if unsampled > 0 { bit } else { 0 });

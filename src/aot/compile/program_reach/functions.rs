@@ -234,7 +234,6 @@ impl FileScan<'_, '_> {
             Interest::TestedBinding(_)
             | Interest::CalledBinding(..)
             | Interest::CalledOffNamespace(..)
-            | Interest::CalledOffLoaded { .. }
             | Interest::Evaluation(_)
             | Interest::Require { .. }
             | Interest::AnswerOfLoader(_)
@@ -296,9 +295,6 @@ impl FileScan<'_, '_> {
             | Interest::TestedBinding(defined)
             | Interest::CalledBinding(defined, _)
             | Interest::CalledOffNamespace(defined, _)
-            | Interest::CalledOffLoaded {
-                function: defined, ..
-            }
             | Interest::KnownMember(defined)
             | Interest::KnownVariable(defined)
             | Interest::Lookup(defined)

@@ -41,11 +41,11 @@ fn place(heap: &'static Heap, index: usize) -> (&'static Lock, &'static Ring) {
 /// From what `Page::destination` returns.
 #[inline]
 fn list_for(page: &Page, (list, used): (List, usize)) -> List {
-    // Adopting takes a lock that all threads share, so it has to bring several blocks.
+    // Adopting takes a lock that all threads share, so it has to bring several blocks, or an eighth of the slab.
     let is_worth_adopting = list != List::FULL
         && SLABS
             .get(page.class())
-            .is_none_or(|it| used + (it.count() / 2).min(3) <= it.count());
+            .is_none_or(|it| used + (it.count() / 8).clamp(1, 3) <= it.count());
     match is_worth_adopting {
         true => list.for_orphans(),
         false if page.heap().is_main() => List::LOOSE,

@@ -803,6 +803,19 @@ pub fn write_summary(out: &mut Vec<u8>, report: &Report, style: &Style) {
         );
     }
     let errors = report.error_count();
+    let skipped = report.files_with_no_check.min(report.files_checked);
+    let files_checked = report.files_checked - skipped;
+    let only_skipped =
+        skipped > 0 && files_checked == 0 && errors == 0 && report.incomplete.is_empty();
+    let skipped_files = plural(skipped, b"file", b"files");
+    if skipped > 0 && !only_skipped {
+        pretty!(
+            out,
+            style.color,
+            "<blue>note<r><d>:<r> Skipped type checking {} because noCheck is on.\n",
+            skipped_files
+        );
+    }
     let took = bun_core::output::Elapsed {
         colors: style.color,
         ms: (report.load_time + report.check_time).as_secs_f64() * 1000.0,
@@ -812,7 +825,17 @@ pub fn write_summary(out: &mut Vec<u8>, report: &Report, style: &Style) {
         0 => BString::default(),
         n => alloc_print!(" across {}", plural(n, b"project", b"projects")),
     };
-    let checked = plural(report.files_checked, b"file", b"files");
+    if only_skipped {
+        pretty!(
+            out,
+            style.color,
+            "Skipped type checking {} because noCheck is on. No syntax errors.<d>{}<r>\n",
+            skipped_files,
+            took
+        );
+        return;
+    }
+    let checked = plural(files_checked, b"file", b"files");
     if errors == 0 && !report.incomplete.is_empty() {
         pretty!(
             out,

@@ -2784,7 +2784,22 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     }
                 }
 
-                let needs_promise_all = async_import_count >= 2;
+                let calls_wrapper_beside = || {
+                    let records =
+                        self.graph.ast.items_import_records()[source_index as usize].as_slice();
+                    let stars =
+                        &self.graph.ast.items_export_star_import_records()[source_index as usize];
+                    stars.iter().any(|&star| {
+                        let other = records[star as usize].source_index;
+                        other.is_valid() && {
+                            let other_flags = self.graph.meta.items_flags()[other.get() as usize];
+                            other_flags.wrap == WrapKind::Esm
+                                && !other_flags.is_async_or_has_async_dependency
+                        }
+                    })
+                };
+                let needs_promise_all =
+                    async_import_count >= 2 || (async_import_count == 1 && calls_wrapper_beside());
 
                 let esm_parts: &[u32] = if wrapper_ref.is_valid()
                     && self.options.output_format != Format::InternalBakeDev
@@ -4501,6 +4516,36 @@ impl InsideWrapperPrefix {
         );
         self.sync_dependencies_end += 1;
         Ok(())
+    }
+
+    /// Behind the statements that are there already. What only starts beside an async dependency stands in its list.
+    pub(crate) fn append_dependency_in_order(
+        &mut self,
+        call_expr: Expr,
+        is_async: bool,
+        promise_all_ref: Ref,
+    ) -> Result<(), AllocError> {
+        let dependencies = self.sync_dependencies_end + usize::from(self.has_async_dependency);
+        if self.stmts.len() == dependencies {
+            return if is_async || self.has_async_dependency {
+                self.append_async_dependency(call_expr, promise_all_ref)
+            } else {
+                self.append_sync_dependency(call_expr)
+            };
+        }
+        let loc = call_expr.loc;
+        let value = if is_async {
+            Expr::init(E::Await { value: call_expr }, loc)
+        } else {
+            call_expr
+        };
+        self.append_non_dependency(Stmt::alloc(
+            S::SExpr {
+                value,
+                ..Default::default()
+            },
+            loc,
+        ))
     }
 
     fn append_async_dependency(

@@ -2,6 +2,7 @@
 // No special 16KB alignment needed like macOS code signing
 
 use core::mem::size_of;
+use core::ops::Range;
 
 // New error types for PE manipulation
 #[derive(thiserror::Error, strum::IntoStaticStr, Debug, Copy, Clone, Eq, PartialEq)]
@@ -159,6 +160,7 @@ const DOS_SIGNATURE: u16 = 0x5A4D; // "MZ"
 const OPTIONAL_HEADER_MAGIC_64: u16 = 0x020B;
 
 // Section characteristics
+const IMAGE_SCN_CNT_CODE: u32 = 0x0000_0020;
 const IMAGE_SCN_CNT_INITIALIZED_DATA: u32 = 0x0000_0040;
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
 const IMAGE_SCN_MEM_READ: u32 = 0x4000_0000;
@@ -171,6 +173,72 @@ pub const IMAGE_SUBSYSTEM_WINDOWS_GUI: u16 = 2;
 
 // Section name constant for exact comparison
 pub(crate) const BUN_SECTION_NAME: [u8; 8] = [b'.', b'b', b'u', b'n', 0, 0, 0, 0];
+// A payload with compiled code: the pages that hold the code, and the data in front of them and behind them, without a gap.
+const BUN_DATA_SECTION_NAME: [u8; 8] = *b".bundata";
+const BUN_CODE_SECTION_NAME: [u8; 8] = *b".buncode";
+
+pub(crate) fn is_payload_section(section: &SectionHeader) -> bool {
+    [
+        BUN_SECTION_NAME,
+        BUN_DATA_SECTION_NAME,
+        BUN_CODE_SECTION_NAME,
+    ]
+    .contains(&section.name)
+}
+
+/// The sections of the payload, among the headers. A `.bun` section is all of one.
+fn find_payload_sections(sections: &[SectionHeader]) -> Option<Range<usize>> {
+    let first = sections.iter().position(is_payload_section)?;
+    if sections[first].name == BUN_SECTION_NAME {
+        return Some(first..first + 1);
+    }
+    let continues = |(previous, next): &(&SectionHeader, &SectionHeader)| {
+        let end = previous.virtual_address.checked_add(previous.virtual_size);
+        is_payload_section(next) && end == Some(next.virtual_address)
+    };
+    let pairs = sections[first..].iter().zip(&sections[first + 1..]);
+    Some(first..first + 1 + pairs.take_while(continues).count())
+}
+
+struct PayloadSection {
+    name: [u8; 8],
+    characteristics: u32,
+    /// Relative to the start of the payload's first section.
+    range: Range<u32>,
+}
+
+impl PayloadSection {
+    fn whole(size: u32, holds_code: bool) -> PayloadSection {
+        PayloadSection {
+            name: BUN_SECTION_NAME,
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA
+                | IMAGE_SCN_MEM_READ
+                | if holds_code { IMAGE_SCN_MEM_EXECUTE } else { 0 },
+            range: 0..size,
+        }
+    }
+
+    fn split_at_code(size: u32, code: Range<u32>) -> Vec<PayloadSection> {
+        let data = |range: Range<u32>| PayloadSection {
+            name: BUN_DATA_SECTION_NAME,
+            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ,
+            range,
+        };
+        let sections = [
+            data(0..code.start),
+            PayloadSection {
+                name: BUN_CODE_SECTION_NAME,
+                characteristics: IMAGE_SCN_CNT_CODE | IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_EXECUTE,
+                range: code.clone(),
+            },
+            data(code.end..size),
+        ];
+        sections
+            .into_iter()
+            .filter(|section| !section.range.is_empty())
+            .collect()
+    }
+}
 
 fn view_at<T: bun_core::Pod>(buf: &[u8], off: usize) -> Result<&T, Error> {
     const { assert!(align_of::<T>() == 1) };
@@ -438,34 +506,30 @@ impl PEFile {
         Ok(())
     }
 
-    /// `add_bun_section` puts the section behind every other one in the headers, in the file and in memory. Where
+    /// `add_bun_section` puts the payload behind every other section in the headers, in the file and in memory. Where
     /// something has been put behind it since, it stays and the file is refused.
     fn remove_bun_section(&mut self) -> Result<(), Error> {
         let sections = self.get_section_headers()?;
-        // Compare all 8 bytes exactly
-        let is_bun_section = |section: &SectionHeader| section.name[0..8] == BUN_SECTION_NAME;
-        let Some(position) = sections.iter().position(is_bun_section) else {
+        let Some(payload) = find_payload_sections(sections) else {
             return Ok(());
         };
-        let (raw_start, address) = (
-            sections[position].pointer_to_raw_data,
-            sections[position].virtual_address,
-        );
+        let first = &sections[payload.start];
+        let (raw_start, address) = (first.pointer_to_raw_data, first.virtual_address);
         let is_in_front = |section: &SectionHeader| {
             let raw_end =
                 u64::from(section.pointer_to_raw_data) + u64::from(section.size_of_raw_data);
             raw_end <= u64::from(raw_start) && section.virtual_address < address
         };
         let is_last =
-            position + 1 == sections.len() && sections[..position].iter().all(is_in_front);
+            payload.end == sections.len() && sections[..payload.start].iter().all(is_in_front);
         if !is_last || raw_start as usize > self.data.len() {
             return Err(Error::SectionExists);
         }
         self.data.truncate(raw_start as usize);
-        let header_start = self.section_headers_offset + size_of::<SectionHeader>() * position;
-        self.data[header_start..header_start + size_of::<SectionHeader>()].fill(0);
-        self.get_pe_header_mut()?.number_of_sections -= 1;
-        self.num_sections -= 1;
+        let header_start = self.section_headers_offset + size_of::<SectionHeader>() * payload.start;
+        self.data[header_start..][..size_of::<SectionHeader>() * payload.len()].fill(0);
+        self.num_sections -= payload.len() as u16;
+        self.get_pe_header_mut()?.number_of_sections = self.num_sections;
         Ok(())
     }
 
@@ -480,8 +544,38 @@ impl PEFile {
             .fold(end_of_file, u32::min))
     }
 
-    /// Add a new section to the PE file for storing Bun module data
-    pub fn add_bun_section(&mut self, data_to_embed: &[u8], holds_code: bool) -> Result<(), Error> {
+    /// SizeOfHeaders with that many more sections. Where the data of the first section begins right behind the table, all
+    /// data moves back.
+    fn make_room_for_section_headers(&mut self, count: usize) -> Result<u32, Error> {
+        let section_count = self.num_sections as usize + count;
+        if section_count > 96 {
+            // PE limit
+            return Err(Error::TooManySections);
+        }
+        let file_alignment = self.get_optional_header_mut()?.file_alignment;
+        let headers_end = self.section_headers_offset + size_of::<SectionHeader>() * section_count;
+        let size_of_headers = align_up_u32(
+            u32::try_from(headers_end).expect("int cast"),
+            file_alignment,
+        )?;
+        if size_of_headers > self.first_raw_data()? {
+            crate::pe_ranges::make_room_for_section_headers(self, count)
+                .map_err(|_| Error::InsufficientHeaderSpace)?;
+        }
+        match size_of_headers <= self.first_raw_data()? {
+            true => Ok(size_of_headers),
+            false => Err(Error::InsufficientHeaderSpace),
+        }
+    }
+
+    /// Adds the payload, behind its length, as the last section. `code`: where it holds compiled code. The pages that do
+    /// are a section of their own then, and executable; in a file whose table of sections has no room for that, the one
+    /// section is.
+    pub fn add_bun_section(
+        &mut self,
+        data_to_embed: &[u8],
+        code: Option<Range<u64>>,
+    ) -> Result<(), Error> {
         // 1. Strip Authenticode (before any addition)
         self.strip_authenticode()?;
 
@@ -492,29 +586,31 @@ impl PEFile {
         // 3. A template that is itself a compiled executable gives up its payload
         self.remove_bun_section()?;
 
-        // Check if we can add another section
-        if self.num_sections >= 96 {
-            // PE limit
-            return Err(Error::TooManySections);
+        // Check for overflow before adding 8
+        if data_to_embed.len() > (u32::MAX - 8) as usize {
+            return Err(Error::Overflow);
         }
+        let payload_len = u32::try_from(data_to_embed.len() + 8).expect("int cast"); // 8 for LE length prefix
 
-        // 4. Compute header slack requirement
-        let new_headers_end = self.section_headers_offset
-            + size_of::<SectionHeader>() * (self.num_sections as usize + 1);
-        let new_size_of_headers = align_up_u32(
-            u32::try_from(new_headers_end).expect("int cast"),
-            file_alignment,
-        )?;
-
-        // Where the data of the first section begins right behind the table, all data moves back.
-        if new_size_of_headers > self.first_raw_data()? {
-            crate::pe_ranges::make_room_for_a_section_header(self)
-                .map_err(|_| Error::InsufficientHeaderSpace)?;
+        // 4. Choose the sections and make room for their headers
+        let mut payload_sections = vec![PayloadSection::whole(payload_len, code.is_some())];
+        if let Some(code) = code {
+            let pages = crate::pages_of_code(&code, payload_len.into(), section_alignment.into());
+            let pages = pages.start as u32..pages.end as u32;
+            // A payload begins with data: its length.
+            if pages.start > 0 && !pages.is_empty() {
+                payload_sections = PayloadSection::split_at_code(payload_len, pages);
+            }
         }
-        let first_raw = self.first_raw_data()?;
-        if new_size_of_headers > first_raw {
-            return Err(Error::InsufficientHeaderSpace);
-        }
+        let new_size_of_headers = match self.make_room_for_section_headers(payload_sections.len()) {
+            Err(Error::InsufficientHeaderSpace | Error::TooManySections)
+                if payload_sections.len() > 1 =>
+            {
+                payload_sections = vec![PayloadSection::whole(payload_len, true)];
+                self.make_room_for_section_headers(1)?
+            }
+            result => result?,
+        };
         let section_headers = self.get_section_headers()?;
 
         // 5. Placement calculations
@@ -534,11 +630,6 @@ impl PEFile {
             }
         }
 
-        // Check for overflow before adding 8
-        if data_to_embed.len() > (u32::MAX - 8) as usize {
-            return Err(Error::Overflow);
-        }
-        let payload_len = u32::try_from(data_to_embed.len() + 8).expect("int cast"); // 8 for LE length prefix
         let raw_size = align_up_u32(payload_len, file_alignment)?;
         let new_va = align_up_u32(last_va_end, section_alignment)?;
         let new_raw = align_up_u32(last_file_end, file_alignment)?;
@@ -548,29 +639,26 @@ impl PEFile {
         self.data.resize(new_file_size, 0);
         self.data[new_raw as usize..new_file_size].fill(0);
 
-        // 7. Write the new SectionHeader by byte copy
-        let sh = SectionHeader {
-            name: [b'.', b'b', b'u', b'n', 0, 0, 0, 0],
-            virtual_size: payload_len,
-            virtual_address: new_va,
-            size_of_raw_data: raw_size,
-            pointer_to_raw_data: new_raw,
-            pointer_to_relocations: 0,
-            pointer_to_line_numbers: 0,
-            number_of_relocations: 0,
-            number_of_line_numbers: 0,
-            characteristics: IMAGE_SCN_CNT_INITIALIZED_DATA
-                | IMAGE_SCN_MEM_READ
-                | if holds_code { IMAGE_SCN_MEM_EXECUTE } else { 0 },
-        };
-
-        let new_sh_off =
-            self.section_headers_offset + size_of::<SectionHeader>() * self.num_sections as usize;
-        // Bounds check against first_raw (not file length)
-        if new_sh_off + size_of::<SectionHeader>() > first_raw as usize {
-            return Err(Error::InsufficientHeaderSpace);
+        // 7. Write the new SectionHeaders by byte copy
+        for section in &payload_sections {
+            let range = &section.range;
+            let sh = SectionHeader {
+                name: section.name,
+                virtual_size: range.end - range.start,
+                virtual_address: new_va + range.start,
+                size_of_raw_data: align_up_u32(range.end - range.start, file_alignment)?,
+                pointer_to_raw_data: new_raw + range.start,
+                pointer_to_relocations: 0,
+                pointer_to_line_numbers: 0,
+                number_of_relocations: 0,
+                number_of_line_numbers: 0,
+                characteristics: section.characteristics,
+            };
+            let new_sh_off = self.section_headers_offset
+                + size_of::<SectionHeader>() * self.num_sections as usize;
+            crate::write_struct(&mut self.data[new_sh_off..], &sh);
+            self.num_sections += 1;
         }
-        crate::write_struct(&mut self.data[new_sh_off..], &sh);
 
         // 8. Write payload
         // At data[new_raw ..]: write u64 LE length prefix, then data
@@ -581,13 +669,12 @@ impl PEFile {
             .copy_from_slice(data_to_embed);
 
         // 9. Update headers
-        self.get_pe_header_mut()?.number_of_sections += 1;
-        self.num_sections += 1;
+        self.get_pe_header_mut()?.number_of_sections = self.num_sections;
 
         let opt_after = self.get_optional_header_mut()?;
         opt_after.size_of_headers = new_size_of_headers.max(opt_after.size_of_headers);
         // Calculate size_of_image: aligned end of last section
-        let section_va_end = new_va + sh.virtual_size;
+        let section_va_end = new_va + payload_len;
         opt_after.size_of_image = align_up_u32(section_va_end, opt_after.section_alignment)?;
 
         // Security directory must be zero (signature invalidated by change)
@@ -664,7 +751,7 @@ mod tests {
         let bytes = toy_pe(Architecture::X86_64);
         let with_payload = |template: &[u8], payload: &[u8]| {
             let mut file = PEFile::init(template).unwrap();
-            file.add_bun_section(payload, false).unwrap();
+            file.add_bun_section(payload, None).unwrap();
             file.data
         };
         let small = with_payload(&bytes, b"small");
@@ -678,17 +765,17 @@ mod tests {
     #[test]
     fn a_payload_with_a_section_behind_it_is_refused() {
         let mut file = PEFile::init(&toy_pe(Architecture::X86_64)).unwrap();
-        file.add_bun_section(b"first", false).unwrap();
+        file.add_bun_section(b"first", None).unwrap();
         let mut bytes = file.data;
         edit_section(&mut bytes, 7, |section| section.name = *b".other\0\0");
         let mut file = PEFile::init(&bytes).unwrap();
-        file.add_bun_section(b"second", false).unwrap();
+        file.add_bun_section(b"second", None).unwrap();
         let mut bytes = file.data;
         edit_section(&mut bytes, 7, |section| section.name = BUN_SECTION_NAME);
         edit_section(&mut bytes, 8, |section| section.name = *b".other\0\0");
         let mut file = PEFile::init(&bytes).unwrap();
         assert_eq!(
-            file.add_bun_section(b"third", false).err(),
+            file.add_bun_section(b"third", None).err(),
             Some(SectionExists)
         );
     }

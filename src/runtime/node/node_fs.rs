@@ -2227,8 +2227,7 @@ mod _async_tasks {
     pub(crate) struct AsyncReaddirRecursiveTask {
         pub(crate) tag: ret::ReaddirTag,
         pub(crate) encoding: Encoding,
-        /// [`args::Readdir::follow_symlinks`].
-        pub(crate) follow_symlinks: bool,
+        pub(crate) dir_symlinks: args::DirSymlinks,
         pub(crate) subtask_count: AtomicUsize,
 
         /// Set once `pending_err` is. From then on `enqueue` schedules nothing
@@ -2399,7 +2398,7 @@ mod _async_tasks {
                 AsyncReaddirRecursiveTask {
                     tag,
                     encoding,
-                    follow_symlinks: args.follow_symlinks,
+                    dir_symlinks: args.dir_symlinks,
                     subtask_count: AtomicUsize::new(1),
                     has_error: AtomicBool::new(false),
                     root_path,
@@ -3377,15 +3376,22 @@ pub(crate) mod args {
         }
     }
 
+    /// What a recursive walk does with a symlink to a directory.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum DirSymlinks {
+        /// Every `fs.readdir`: the walk enters it.
+        Enter,
+        /// node's `Dir` recurses on `dirent.isDirectory()`: the walk lists it and stops.
+        List,
+    }
+
     pub(crate) struct Readdir<'a> {
         pub path: PathLike<'a>,
         pub(crate) encoding: Encoding,
         pub(crate) with_file_types: bool,
         pub(crate) recursive: bool,
-        /// Whether a recursive walk enters a symlink to a directory. Every `fs.readdir` does. node's `Dir` recurses on
-        /// `dirent.isDirectory()`, which lists the symlink and stops. No argument of JavaScript sets it: the binding
-        /// does, for `Dir`.
-        pub(crate) follow_symlinks: bool,
+        /// No argument of JavaScript sets it: the binding does, for `Dir`.
+        pub(crate) dir_symlinks: DirSymlinks,
     }
     impl Readdir<'_> {
         pub(crate) fn tag(&self) -> ret::ReaddirTag {
@@ -3436,7 +3442,7 @@ pub(crate) mod args {
                 encoding,
                 with_file_types,
                 recursive,
-                follow_symlinks: true,
+                dir_symlinks: DirSymlinks::Enter,
             })
         }
     }
@@ -5932,10 +5938,10 @@ impl NodeFS {
 
     /// Whether a recursive walk opens an entry of this kind. A symlink may lead to a directory or not: the open tells.
     #[inline]
-    fn readdir_descends(kind: sys::FileKind, follow_symlinks: bool) -> bool {
+    fn readdir_descends(kind: sys::FileKind, dir_symlinks: args::DirSymlinks) -> bool {
         match kind {
             sys::FileKind::Directory => true,
-            sys::FileKind::SymLink => follow_symlinks,
+            sys::FileKind::SymLink => dir_symlinks == args::DirSymlinks::Enter,
             _ => false,
         }
     }
@@ -5987,7 +5993,7 @@ impl NodeFS {
             }
         };
 
-        let follow_symlinks = async_task.follow_symlinks;
+        let dir_symlinks = async_task.dir_symlinks;
         let mut iterator = DirIterator::iterate(dir.fd());
         let below_root = if is_root { b"" } else { basename.as_bytes() };
         let mut dirent_path = BunString::EMPTY;
@@ -6012,10 +6018,10 @@ impl NodeFS {
 
             'enqueue: {
                 match current.kind {
-                    // A directory for sure, or a symlink that is followed. The symlink might lead to a directory
+                    // A directory for sure, or a symlink that the walk enters. The symlink might lead to a directory
                     // or might not. If it does not, the open fails with ENOTDIR and the walk skips it.
                     kind @ (sys::FileKind::SymLink | sys::FileKind::Directory)
-                        if Self::readdir_descends(kind, follow_symlinks) =>
+                        if Self::readdir_descends(kind, dir_symlinks) =>
                     {
                         // if the name is too long, we can't enqueue it regardless
                         // the operating system would just return ENAMETOOLONG
@@ -6039,7 +6045,7 @@ impl NodeFS {
                             Ok(st) => {
                                 let real_kind = sys::kind_from_mode(st.st_mode as Mode);
                                 effective_kind = real_kind;
-                                if Self::readdir_descends(real_kind, follow_symlinks) {
+                                if Self::readdir_descends(real_kind, dir_symlinks) {
                                     async_task.enqueue(name_to_copy_z);
                                 }
                             }
@@ -6089,7 +6095,7 @@ impl NodeFS {
             .map_err(|err| err.with_path(args.path.slice()))?;
 
         let mut entry_path = Path::new();
-        let follow_symlinks = args.follow_symlinks;
+        let dir_symlinks = args.dir_symlinks;
 
         while let Some(item) = stack.pop_front() {
             let is_root = first_is_root && item.is_empty();
@@ -6131,10 +6137,10 @@ impl NodeFS {
 
                 'enqueue: {
                     match current.kind {
-                        // A directory for sure, or a symlink that is followed. The symlink might lead to a directory
+                        // A directory for sure, or a symlink that the walk enters. The symlink might lead to a directory
                         // or might not. If it does not, the open fails with ENOTDIR and the walk skips it.
                         kind @ (sys::FileKind::SymLink | sys::FileKind::Directory)
-                            if Self::readdir_descends(kind, follow_symlinks) =>
+                            if Self::readdir_descends(kind, dir_symlinks) =>
                         {
                             if utf8_name.len() + 1 + name_to_copy.len() > paths::MAX_PATH_BYTES {
                                 break 'enqueue;
@@ -6156,7 +6162,7 @@ impl NodeFS {
                                 Ok(st) => {
                                     let real_kind = sys::kind_from_mode(st.st_mode as Mode);
                                     effective_kind = real_kind;
-                                    if Self::readdir_descends(real_kind, follow_symlinks) {
+                                    if Self::readdir_descends(real_kind, dir_symlinks) {
                                         let mut owned = Vec::with_capacity(name_to_copy.len() + 1);
                                         owned.extend_from_slice(name_to_copy);
                                         owned.push(0);

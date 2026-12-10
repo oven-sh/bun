@@ -245,7 +245,7 @@ impl Binding {
     /// `callAsync(.readdir)` — `args.recursive` selects
     /// `AsyncReaddirRecursiveTask` instead of the generic `AsyncFSTask`.
     pub(crate) fn readdir(&self, cx: &mut JsScope<'_>, args: &[JsLocal<'_>]) -> JsResult<JSValue> {
-        self.run_readdir(cx, args, AsyncArm::Promise, true)
+        self.run_readdir(cx, args, AsyncArm::Promise, args::DirSymlinks::Enter)
     }
 
     /// `readdir` for `Dir.read`: a recursive walk lists a symlink to a directory and does not enter it.
@@ -254,7 +254,7 @@ impl Binding {
         cx: &mut JsScope<'_>,
         args: &[JsLocal<'_>],
     ) -> JsResult<JSValue> {
-        self.run_readdir(cx, args, AsyncArm::Promise, false)
+        self.run_readdir(cx, args, AsyncArm::Promise, args::DirSymlinks::List)
     }
 
     pub(crate) fn readdir_cb(
@@ -262,7 +262,7 @@ impl Binding {
         cx: &mut JsScope<'_>,
         args: &[JsLocal<'_>],
     ) -> JsResult<JSValue> {
-        self.run_readdir(cx, args, AsyncArm::Callback, true)
+        self.run_readdir(cx, args, AsyncArm::Callback, args::DirSymlinks::Enter)
     }
 
     fn run_readdir(
@@ -270,7 +270,7 @@ impl Binding {
         cx: &mut JsScope<'_>,
         args: &[JsLocal<'_>],
         arm: AsyncArm,
-        follow_symlinks: bool,
+        dir_symlinks: args::DirSymlinks,
     ) -> JsResult<JSValue> {
         let cx = cx.js_thread();
         let global = cx.global();
@@ -281,7 +281,7 @@ impl Binding {
                 return reject_before_schedule(global, callback, error);
             }
         };
-        rd_args.follow_symlinks = follow_symlinks;
+        rd_args.dir_symlinks = dir_symlinks;
         let vm: &VirtualMachine = global.bun_vm();
         // /$bunfs/ is in-memory; readdir_inner handles it (recursive included).
         let is_bunfs = bun_standalone_graph::Graph::get_ref()
@@ -434,7 +434,7 @@ impl Binding {
         args: &[JsLocal<'_>],
     ) -> JsResult<JSValue> {
         run_sync_with::<ret::Readdir, args::Readdir<'static>>(cx, args, |args| {
-            args.follow_symlinks = false;
+            args.dir_symlinks = args::DirSymlinks::List;
             self.node_fs.with_mut(|nfs| {
                 NodeFS::dispatch::<_, _, { NodeFSFunctionEnum::Readdir }>(nfs, args, Flavor::Sync)
             })

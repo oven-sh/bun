@@ -212,6 +212,7 @@ async function opendir(dir: string, options?) {
 // ERR_INVALID_STATE (DEP0137 end-of-life) when collected without close().
 // Mirror that with a FinalizationRegistry so dropped handles don't leak fds.
 let fileHandleRegistry: FinalizationRegistry<{ fd: number; path: string | undefined }> | undefined;
+if (USES_THREADS) fileHandleRegistry = new FinalizationRegistry(onFileHandleCollected);
 function onFileHandleCollected(held: { fd: number; path: string | undefined }) {
   try {
     fs.closeSync(held.fd);
@@ -496,6 +497,56 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
   } = exports;
   let isArrayBufferView: ((value: unknown) => value is ArrayBufferView) | undefined;
 
+  function beginClose(handle: FileHandle, fd: number) {
+    fileHandleRegistry?.unregister(handle);
+
+    if (--handle[kRefs] === 0) {
+      handle[kFd] = -1;
+      handle[kClosePromise] = PromisePrototypeFinally.$call(close(fd), () => {
+        handle[kClosePromise] = undefined;
+      });
+    } else {
+      handle[kClosePromise] = PromisePrototypeFinally.$call(
+        new Promise((resolve, reject) => {
+          handle[kCloseResolve] = resolve;
+          handle[kCloseReject] = reject;
+        }),
+        () => {
+          handle[kClosePromise] = undefined;
+          handle[kCloseReject] = undefined;
+          handle[kCloseResolve] = undefined;
+        },
+      );
+    }
+  }
+
+  function closeSharedHandle(handle: FileHandle) {
+    const { lock, unlock } = require("internal/threads");
+    lock(handle);
+    try {
+      if (handle[kFd] === -1 || handle[kClosePromise]) return handle[kClosePromise] ?? undefined;
+      beginClose(handle, handle[kFd]);
+    } finally {
+      unlock(handle);
+    }
+    handle.emit("close");
+    return handle[kClosePromise] ?? undefined;
+  }
+
+  /** Answers the descriptor as it was. The handle is closed once it has no reference. */
+  function addRefsOfSharedHandle(handle: FileHandle, count: number) {
+    const { lock, unlock } = require("internal/threads");
+    lock(handle);
+    try {
+      const fd = handle[kFd];
+      const isLast = (handle[kRefs] += count) === 0;
+      if (isLast) handle[kFd] = -1;
+      return { fd, isLast };
+    } finally {
+      unlock(handle);
+    }
+  }
+
   // Partially taken from https://github.com/nodejs/node/blob/c25878d370/lib/internal/fs/promises.js#L148
   // These functions await the result so that errors propagate correctly with
   // async stack traces and so that the ref counting is correct.
@@ -543,7 +594,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       }
 
       try {
-        this[kRef]();
+        this[kRef]("writeFile");
         return await writeFile(fd, data, { encoding, flush, flag: this[kFlag] });
       } finally {
         this[kUnref]();
@@ -555,7 +606,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("fchmod", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("fchmod");
         return await fchmod(fd, mode);
       } finally {
         this[kUnref]();
@@ -567,7 +618,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("fchown", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("fchown");
         return await fchown(fd, uid, gid);
       } finally {
         this[kUnref]();
@@ -579,7 +630,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("fdatasync", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("fdatasync");
         return await fdatasync(fd);
       } finally {
         this[kUnref]();
@@ -591,7 +642,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("fsync", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("fsync");
         return await fsync(fd);
       } finally {
         this[kUnref]();
@@ -633,7 +684,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       length ??= buffer?.byteLength - offset;
 
       try {
-        this[kRef]();
+        this[kRef]("read");
         const bytesRead = await read(fd, buffer, offset, length, position);
         return { buffer, bytesRead };
       } finally {
@@ -646,7 +697,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("readv", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("readv");
         return await readv(fd, buffers, position);
       } finally {
         this[kUnref]();
@@ -658,7 +709,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("readFile", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("readFile");
         return await readFile(fd, options);
       } finally {
         this[kUnref]();
@@ -678,7 +729,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("fstat", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("fstat");
         return await fstat(fd, options);
       } finally {
         this[kUnref]();
@@ -690,7 +741,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("ftruncate", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("ftruncate");
         return await ftruncate(fd, len);
       } finally {
         this[kUnref]();
@@ -702,7 +753,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("futimes", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("futimes");
         return await futimes(fd, atime, mtime);
       } finally {
         this[kUnref]();
@@ -741,7 +792,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         validateEncoding(buffer, length);
       }
       try {
-        this[kRef]();
+        this[kRef]("write");
         return {
           buffer,
           bytesWritten: await write(fd, buffer, offset, length, position),
@@ -756,7 +807,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       throwEBADFIfNecessary("writev", fd);
 
       try {
-        this[kRef]();
+        this[kRef]("writev");
         return await writev(fd, buffers, position);
       } finally {
         this[kUnref]();
@@ -781,7 +832,7 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       }
 
       try {
-        this[kRef]();
+        this[kRef]("writeFile");
         return await writeFile(fd, data, {
           encoding,
           flag: this[kFlag],
@@ -802,29 +853,11 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
         return this[kClosePromise];
       }
 
-      fileHandleRegistry?.unregister(this);
+      if (USES_THREADS) return closeSharedHandle(this);
 
-      if (--this[kRefs] === 0) {
-        this[kFd] = -1;
-        this[kClosePromise] = PromisePrototypeFinally.$call(close(fd), () => {
-          this[kClosePromise] = undefined;
-        });
-      } else {
-        this[kClosePromise] = PromisePrototypeFinally.$call(
-          new Promise((resolve, reject) => {
-            this[kCloseResolve] = resolve;
-            this[kCloseReject] = reject;
-          }),
-          () => {
-            this[kClosePromise] = undefined;
-            this[kCloseReject] = undefined;
-            this[kCloseResolve] = undefined;
-          },
-        );
-      }
-
+      beginClose(this, fd);
       this.emit("close");
-      return this[kClosePromise];
+      return this[kClosePromise]!;
     }
 
     async [SymbolAsyncDispose]() {
@@ -1623,11 +1656,22 @@ function asyncWrap(fn: (...args: any[]) => Promise<unknown>, name: string) {
       }
     }
 
-    [kRef]() {
+    [kRef](syscall?: string) {
+      if (USES_THREADS) {
+        const { fd } = addRefsOfSharedHandle(this, 1);
+        // Another thread may have closed the descriptor that the caller has read.
+        if (syscall !== undefined) throwEBADFIfNecessary(syscall, fd);
+        return;
+      }
       this[kRefs]++;
     }
 
     [kUnref]() {
+      if (USES_THREADS) {
+        const { fd, isLast } = addRefsOfSharedHandle(this, -1);
+        if (isLast && fd !== -1) close(fd).$then(this[kCloseResolve], this[kCloseReject]);
+        return;
+      }
       if (--this[kRefs] === 0) {
         // Close the captured fd directly: this.close() would see kFd === -1
         // and short-circuit without ever closing the descriptor, leaking it

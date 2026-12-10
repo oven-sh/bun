@@ -35,7 +35,26 @@ ALWAYS_INLINE bool useOnThisThread(T*& object)
     return usable;
 }
 
+// `owned_form` in src/jsc/bindgen/threads.rs.
+using OwnedForm = JSC::EncodedJSValue(void* wrapped, JSC::EncodedJSValue wrapper, bool claims);
+
+// useOnThisThread() for a "claimed" class. The caller holds the lock of the object.
+template<typename T>
+ALWAYS_INLINE bool useClaimable(T*& object, OwnedForm ownedForm, bool claims)
+{
+    if (!JSC::threadsEnabled()) [[likely]]
+        return true;
+    JSC::JSValue owned = JSC::JSValue::decode(ownedForm(object->wrapped(), JSC::JSValue::encode(object), claims));
+    if (!owned)
+        return true;
+    object = static_cast<T*>(owned.asCell());
+    return !belongsToAnotherThreadSlow(object);
+}
+
 JSC::EncodedJSValue throwBelongsToAnotherThread(JSC::JSGlobalObject*, const JSC::JSCell*);
+
+// The thread of the cell makes the call. This thread stays alive for the promise, and settles it.
+JSC::EncodedJSValue forwardToOwningThread(JSC::JSGlobalObject*, JSC::JSCell*, JSC::CallFrame*);
 
 // Null if it is no instance. If it is another thread's, this also throws.
 template<typename JSClass>

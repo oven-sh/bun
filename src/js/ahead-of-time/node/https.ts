@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/https.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 287dedc8aa48d60346cbb0c0becfead2491695c90409e38e73018f1d0598cbc0.
+// Written against that file with the SHA-256 d62c8ceb89342c7e07a54b885b01dd12b942a17b39e3a7178359623b6db059ef.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:https"
@@ -414,6 +414,12 @@ function Agent(options): void {
     map: {},
     list: [],
   };
+  if (USES_THREADS)
+    Object.$defineProperty(
+      this,
+      "_sessionCache",
+      require("internal/threads").perThread(() => ({ map: {}, list: [] })),
+    );
 }
 $toClass(Agent, "Agent", http.Agent);
 Agent.prototype.createConnection = createConnection;
@@ -434,7 +440,12 @@ function poolKeyPart(value: unknown): unknown {
   if (pem != null) return poolKeyPart(pem);
   // Any other object (a Blob, a BunFile) has no contents to read here: key it by identity.
   let id = WeakMapPrototypeGet.$call(poolKeyObjectIds, value);
-  if (id === undefined) WeakMapPrototypeSet.$call(poolKeyObjectIds, value, (id = ++poolKeyObjectCount));
+  if (id === undefined)
+    WeakMapPrototypeSet.$call(
+      poolKeyObjectIds,
+      value,
+      (id = USES_THREADS ? require("internal/threads").exclusively(() => ++poolKeyObjectCount) : ++poolKeyObjectCount),
+    );
   return `[object #${id}]`;
 }
 

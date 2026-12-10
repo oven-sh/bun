@@ -402,6 +402,7 @@ Writable.prototype.pipe = function () {
 };
 
 function _write(stream, chunk, encoding, cb?) {
+  if (USES_THREADS) require("internal/threads").checkOwner(stream, "A stream");
   const state = stream._writableState;
 
   if (cb == null || typeof cb !== "function") {
@@ -464,6 +465,7 @@ Writable.prototype.write = function (chunk, encoding, cb) {
 };
 
 Writable.prototype.cork = function () {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
   const state = this._writableState;
 
   state[kState] |= kCorked;
@@ -471,6 +473,7 @@ Writable.prototype.cork = function () {
 };
 
 Writable.prototype.uncork = function () {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
   const state = this._writableState;
 
   if (state.corked) {
@@ -560,6 +563,7 @@ function onwriteError(stream, state, er, cb) {
 }
 
 function onwrite(stream, er) {
+  if (USES_THREADS) require("internal/threads").checkOwner(stream, "A stream");
   const state = stream._writableState;
 
   if ((state[kState] & kExpectWriteCb) === 0) {
@@ -756,6 +760,7 @@ Writable.prototype._write = function (chunk, encoding, cb) {
 Writable.prototype._writev = null;
 
 Writable.prototype.end = function (chunk, encoding, cb) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
   const state = this._writableState;
 
   if (typeof chunk === "function") {
@@ -835,6 +840,7 @@ function needFinish(state) {
 }
 
 function onFinish(stream, state, err) {
+  if (USES_THREADS) require("internal/threads").checkOwner(stream, "A stream");
   if ((state[kState] & kPrefinished) !== 0) {
     errorOrDestroy(stream, err ?? $ERR_MULTIPLE_CALLBACK());
     return;
@@ -1067,6 +1073,7 @@ ObjectDefineProperties(Writable.prototype, {
 
 const destroy = destroyImpl.destroy;
 Writable.prototype.destroy = function (err, cb) {
+  if (USES_THREADS) require("internal/threads").checkOwner(this, "A stream");
   const state = this._writableState;
 
   // Invoke pending callbacks.

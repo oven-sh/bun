@@ -970,6 +970,7 @@ impl<'a> Build<'a> {
             serves_unseen_code,
             loads_code_from_disk: options.aot.loads_code_from_disk,
             has_file_that_asks_for_it: host.has_file_that_asks_for_what_unseen_code_finds(),
+            uses_threads: self.uses_js_threads,
         };
         let roots = collect_runtime_roots(
             files,

@@ -83,7 +83,24 @@ pub(crate) struct Request {
     reported_estimated_size: Cell<usize>,
 }
 
-// A `#[repr(C)]` 4-byte struct for direct
+/// <https://fetch.spec.whatwg.org/#requestcredentials>
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub(crate) enum Credentials {
+    Omit,
+    SameOrigin,
+    Include,
+}
+
+bun_core::comptime_string_map! {
+    static CREDENTIALS: Credentials = {
+        b"omit" => Credentials::Omit,
+        b"same-origin" => Credentials::SameOrigin,
+        b"include" => Credentials::Include,
+    };
+}
+
+// A `#[repr(C)]` 5-byte struct for direct
 // field access — `Request` is only ever passed to C++ by **pointer**, so the absolute size is
 // not ABI-locked. `#[repr(C)]` + `assert_ffi_layout!` make the layout
 // deterministic and grep-discoverable.
@@ -94,9 +111,10 @@ pub(crate) struct Flags {
     pub(crate) cache: FetchCacheMode,
     pub(crate) mode: FetchRequestMode,
     pub(crate) https: bool,
+    pub(crate) credentials: Credentials,
 }
 
-bun_core::assert_ffi_layout!(Flags, 4, 1; redirect @ 0, cache @ 1, mode @ 2, https @ 3);
+bun_core::assert_ffi_layout!(Flags, 5, 1; redirect @ 0, cache @ 1, mode @ 2, https @ 3, credentials @ 4);
 
 impl Default for Flags {
     fn default() -> Self {
@@ -105,6 +123,7 @@ impl Default for Flags {
             cache: FetchCacheMode::Default,
             mode: FetchRequestMode::Cors,
             https: false,
+            credentials: Credentials::SameOrigin,
         }
     }
 }
@@ -564,7 +583,12 @@ impl Request {
     }
 
     pub(crate) fn get_credentials(&self, cx: &mut JsScope<'_>) -> JSValue {
-        cx.global().common_strings().include()
+        match self.flags.credentials {
+            Credentials::Omit => bun_jsc::CommonString::FetchOmit,
+            Credentials::SameOrigin => bun_jsc::CommonString::FetchSameOrigin,
+            Credentials::Include => bun_jsc::CommonString::FetchInclude,
+        }
+        .to_js(cx.global())
     }
 
     pub(crate) fn get_destination(&self, cx: &mut JsScope<'_>) -> JSValue {
@@ -833,6 +857,23 @@ impl<'a> Pristine<'a> {
     }
 }
 
+/// Reads `credentials` as the Web IDL enum that it is: `null` is a value, and no value of the enum.
+fn credentials_member(global: &JSGlobalObject, object: JSValue) -> JsResult<Option<Credentials>> {
+    let Some(value) =
+        object.get_common_string(global, bun_jsc::CommonString::FetchOptionCredentials)?
+    else {
+        return Ok(None);
+    };
+    let given = BunString::from_js(value, global)?.into_utf8();
+    match CREDENTIALS.get(given.slice()) {
+        Some(&credentials) => Ok(Some(credentials)),
+        None => Err(global.throw_invalid_arguments(format_args!(
+            "credentials must be one of 'omit', 'same-origin' or 'include', got {}",
+            bun_fmt::quote(given.slice())
+        ))),
+    }
+}
+
 /// Returns a copy of the body, or `None` if there is none left to copy.
 fn copy_body<T: BodyMixin>(owner: &T, cx: &bun_jsc::JsThread<'_>) -> JsResult<Option<BodyValue>> {
     match owner.get_body_value() {
@@ -1007,6 +1048,12 @@ impl Request {
             _ => object.get_optional_enum::<FetchCacheMode>(global, "cache"),
         })? {
             flags.cache = cache;
+        }
+        if let Some(credentials) = sources.object_member(|object| match Pristine::of(&object) {
+            Pristine::Request(request) => Ok(Some(request.flags.credentials)),
+            _ => credentials_member(global, object),
+        })? {
+            flags.credentials = credentials;
         }
         if let Some(mode) = sources.object_member(|object| match Pristine::of(&object) {
             Pristine::Request(request) => Ok(Some(request.flags.mode)),

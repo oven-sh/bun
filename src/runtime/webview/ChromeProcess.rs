@@ -269,10 +269,10 @@ pub(crate) struct ReapedProfile {
 impl ReapedProfile {
     pub(crate) fn delete(&self) {
         let _walk = self.walk.lock_guard();
-        if !self.deleted.load(Ordering::Relaxed)
+        if !self.deleted.load(Ordering::SeqCst)
             && Dir::borrow(&Fd::cwd()).delete_tree(&self.path).is_ok()
         {
-            self.deleted.store(true, Ordering::Release);
+            self.deleted.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -285,7 +285,7 @@ fn delete_off_thread(profile: TempProfile) {
         deleted: AtomicBool::new(false),
     });
     reaped_profiles().with_taken(|profiles| {
-        profiles.retain(|profile| !profile.deleted.load(Ordering::Acquire));
+        profiles.retain(|profile| !profile.deleted.load(Ordering::SeqCst));
         profiles.push(Arc::clone(&reaped));
     });
     handle_oom(WorkPool::go(reaped, |reaped: Arc<ReapedProfile>| {
@@ -574,10 +574,9 @@ fn spawn(
         // (chromium.js:293).
         //
         // Exactly one --user-data-dir is passed, wherever it stands: the caller's, or else a temporary one. With none, Chrome locks the default profile.
-        let argv_names_profile = extra_argv.iter().any(|arg| {
-            let arg = arg.to_cstr().to_bytes();
-            arg == b"--user-data-dir" || arg.starts_with(b"--user-data-dir=")
-        });
+        let argv_names_profile = extra_argv
+            .iter()
+            .any(|arg| is_user_data_dir_switch(arg.to_cstr().to_bytes()));
         let profile = if user_data_dir.is_none() && !argv_names_profile {
             Some(make_temp_profile()?)
         } else {
@@ -668,6 +667,19 @@ fn spawn(
 
         endpoints.attach(spawned.to_process_handle(event_loop), profile)
     }
+}
+
+/// Chrome's command line takes a switch with `--` or `-`, and on Windows with `/` too.
+fn is_user_data_dir_switch(arg: &[u8]) -> bool {
+    let prefixes: &[&[u8]] = if cfg!(windows) {
+        &[b"--", b"-", b"/"]
+    } else {
+        &[b"--", b"-"]
+    };
+    prefixes
+        .iter()
+        .find_map(|prefix| arg.strip_prefix(*prefix))
+        .is_some_and(|name| name == b"user-data-dir" || name.starts_with(b"user-data-dir="))
 }
 
 /// A fresh directory in the temp directory, deleted with the Chrome that it is for.

@@ -14,11 +14,12 @@ const REPLIES = 4;
 
 // The profile directory the runtime hands us (`--user-data-dir=<dir>`). The
 // runtime puts its flag before the script, so it lands in execArgv; a
-// `backend.argv` one comes after the script and lands in argv. A real browser
-// fills the directory; one file is enough for a deletion to have to be recursive.
+// `backend.argv` one comes after the script and lands in argv, and Chrome takes
+// it with one dash too. A real browser fills the directory; one file is enough
+// for a deletion to have to be recursive.
 const userDataDir = [...process.execArgv, ...process.argv]
-  .find(a => a.startsWith("--user-data-dir="))
-  ?.slice("--user-data-dir=".length);
+  .map(a => /^--?user-data-dir=(.*)$/s.exec(a)?.[1])
+  .find(dir => dir !== undefined);
 if (userDataDir) writeFileSync(join(userDataDir, "Local State"), "{}");
 
 // `--profile-files=<n>`: as many files as a used profile has, in directories

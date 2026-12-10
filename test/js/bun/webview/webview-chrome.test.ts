@@ -1292,7 +1292,7 @@ async function profileLeftBy(script: string) {
       bunExe(),
       "-e",
       `
-      import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+      import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
       import { join } from "node:path";
       const profiles = () => readdirSync(process.env.BUN_TMPDIR).filter(name => name.endsWith(".bun-chrome"));
       // Chrome refuses to start as root without --no-sandbox.
@@ -1338,13 +1338,20 @@ deletesProfile("chrome: an exit while the reaped browser's profile is being dele
       if (i % 100 === 0) mkdirSync(dir, { recursive: true });
       writeFileSync(join(dir, String(i)), "");
     }
-    const left = () => existsSync(used) ? readdirSync(used).length : 0;
+    // The directory can go between two looks at it.
+    const left = () => {
+      try {
+        return readdirSync(used).length;
+      } catch {
+        return 0;
+      }
+    };
     Bun.WebView.closeAll();
-    while (left() === 100) await Bun.sleep(1);
-    console.log(whileRunning);
+    for (const deadline = Date.now() + 10_000; left() === 100 && Date.now() < deadline; ) await Bun.sleep(1);
+    console.log(whileRunning, left() < 100 ? "deletion began" : "deletion did not begin");
     process.exit(0);
   `);
-  expect(left).toEqual({ stdout: "1", afterExit: [], stderr: "", exitCode: 0 });
+  expect(left).toEqual({ stdout: "1 deletion began", afterExit: [], stderr: "", exitCode: 0 });
 });
 
 // No browser involved: the constructor refuses before it would spawn one. The

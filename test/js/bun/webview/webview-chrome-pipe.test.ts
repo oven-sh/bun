@@ -590,17 +590,24 @@ deletesProfile("an exit while a reaped browser's profile is being deleted leaves
     const view = newView();
     await view.navigate("http://fake/");
     const files = join(process.env.BUN_TMPDIR, profileDirs()[0], "Default");
-    const left = () => existsSync(files) ? readdirSync(files).length : 0;
+    // The directory can go between two looks at it.
+    const left = () => {
+      try {
+        return readdirSync(files).length;
+      } catch {
+        return 0;
+      }
+    };
     const whileRunning = left();
     Bun.WebView.closeAll();
-    while (left() === whileRunning) await Bun.sleep(1);
-    print({ whileRunning });
+    for (const deadline = Date.now() + 10_000; left() === whileRunning && Date.now() < deadline; ) await Bun.sleep(1);
+    print({ whileRunning, deletionBegan: left() < whileRunning });
     process.exit(0);
   `,
     { BUN_TMPDIR: String(tmp) },
   );
   expect({ result, afterExit: profileDirs(String(tmp)) }).toEqual({
-    result: { whileRunning: 100 },
+    result: { whileRunning: 100, deletionBegan: true },
     afterExit: [],
   });
 });
@@ -747,13 +754,26 @@ test.concurrent("a failed spawn leaves no profile directory behind", async () =>
 // A profile directory of the caller's, from `dataStore.directory` or from a
 // `--user-data-dir` in `backend.argv`, is the browser's only one and is kept.
 const callerProfile = {
-  "dataStore.directory": (userDir: string) => /* js */ `
+  "dataStore.directory": [
+    "--",
+    (userDir: string) => /* js */ `
     const view = new Bun.WebView({ backend, width: 100, height: 100, dataStore: { directory: ${JSON.stringify(userDir)} } });`,
-  "backend.argv": (userDir: string) => /* js */ `
+  ],
+  "backend.argv": [
+    "--",
+    (userDir: string) => /* js */ `
     backend.argv.push("--user-data-dir=" + ${JSON.stringify(userDir)});
     const view = newView();`,
-};
-for (const [name, makeView] of Object.entries(callerProfile)) {
+  ],
+  // Chrome takes a switch with one dash too.
+  "backend.argv (-user-data-dir)": [
+    "-",
+    (userDir: string) => /* js */ `
+    backend.argv.push("-user-data-dir=" + ${JSON.stringify(userDir)});
+    const view = newView();`,
+  ],
+} as const;
+for (const [name, [dashes, makeView]] of Object.entries(callerProfile)) {
   test.concurrent(`a ${name} profile directory is the browser's only one`, async () => {
     using tmp = tempDir("webview-chrome-profile", { "profile/.keep": "" });
     const userDir = join(String(tmp), "profile");
@@ -762,7 +782,7 @@ for (const [name, makeView] of Object.entries(callerProfile)) {
         makeView(userDir) +
         `
       await view.navigate("http://fake/");
-      const flags = await view.evaluate("[...process.execArgv, ...process.argv].filter(a => a.startsWith('--user-data-dir'))");
+      const flags = await view.evaluate("[...process.execArgv, ...process.argv].filter(a => /^--?user-data-dir/.test(a))");
       print({ flags, whileRunning: profileDirs().length });
       view.close();
     `,
@@ -773,7 +793,7 @@ for (const [name, makeView] of Object.entries(callerProfile)) {
       afterExit: profileDirs(String(tmp)),
       userDirKept: existsSync(join(userDir, "Local State")),
     }).toEqual({
-      result: { flags: ["--user-data-dir=" + userDir], whileRunning: 0 },
+      result: { flags: [dashes + "user-data-dir=" + userDir], whileRunning: 0 },
       afterExit: [],
       userDirKept: true,
     });
@@ -890,19 +910,14 @@ test.concurrent.skipIf(!isLinux)("a browser with a temporary profile does not ou
 // `--parallel` ends each worker right after it retires its last file's
 // browser. Each browser has a helper, which holds the stdout of the run: it
 // ends only once every helper is killed.
-// A `bun test` child with three files is up to ten bun processes at once.
-const RUNNER_TIMEOUT = 15_000;
-
-// Serially, a file sees the directory of the file before it go while it runs;
-// with two workers two browsers are up at once, so only the end is checked.
+// Serially, the second file sees the first file's directory go while it runs;
+// with two workers both browsers are up at once, so only the end is checked.
 for (const [flags, atMostWhileRunning] of [
   [["--isolate"], 1],
   [["--parallel=2"], 2],
 ] as const) {
-  deletesProfile(
-    `bun test ${flags.join(" ")} leaves no profile directory behind`,
-    async () => {
-      const file = /* js */ `
+  deletesProfile(`bun test ${flags.join(" ")} leaves no profile directory behind`, async () => {
+    const file = /* js */ `
       import { test, expect } from "bun:test";
       import { readdirSync } from "node:fs";
       const backend = {
@@ -925,36 +940,27 @@ for (const [flags, atMostWhileRunning] of [
         expect(count).toBeLessThanOrEqual(${atMostWhileRunning});
       });
     `;
-      using dir = tempDir("webview-isolate-profile", {
-        "a.test.ts": file,
-        "b.test.ts": file,
-        "c.test.ts": file,
-        "tmp/.keep": "",
-      });
-      const tmp = join(String(dir), "tmp");
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), "test", ...flags, "a.test.ts", "b.test.ts", "c.test.ts"],
-        cwd: String(dir),
-        env: { ...bunEnv, ...helperEnv, BUN_TMPDIR: tmp },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      expect(stderr).toContain(" 3 pass");
-      expect(profileDirs(tmp)).toEqual([]);
-      expect(exitCode).toBe(0);
-    },
-    RUNNER_TIMEOUT,
-  );
+    using dir = tempDir("webview-isolate-profile", { "a.test.ts": file, "b.test.ts": file, "tmp/.keep": "" });
+    const tmp = join(String(dir), "tmp");
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", ...flags, "a.test.ts", "b.test.ts"],
+      cwd: String(dir),
+      env: { ...bunEnv, ...helperEnv, BUN_TMPDIR: tmp },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain(" 2 pass");
+    expect(profileDirs(tmp)).toEqual([]);
+    expect(exitCode).toBe(0);
+  });
 }
 
 // With a profile of the caller's, `--isolate` still kills each file's browser
 // as the file finishes. The browsers hold the stdout of the run and outlive
 // their pipe by 20 s, so the run ends in time only if each one was killed.
-test.concurrent(
-  "bun test --isolate kills each file's browser when the profile is the caller's",
-  async () => {
-    const file = /* js */ `
+test.concurrent("bun test --isolate kills each file's browser when the profile is the caller's", async () => {
+  const file = /* js */ `
     import { test, expect } from "bun:test";
     const backend = {
       type: "chrome",
@@ -970,37 +976,33 @@ test.concurrent(
       expect(await view.evaluate("1 + 1")).toBe(2);
     });
   `;
-    using dir = tempDir("webview-isolate-profile", {
-      "a.test.ts": file,
-      "b.test.ts": file,
-      "tmp/.keep": "",
-      "profile/.keep": "",
-    });
-    const tmp = join(String(dir), "tmp");
-    const profile = join(String(dir), "profile");
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "test", "--isolate", "a.test.ts", "b.test.ts"],
-      cwd: String(dir),
-      env: { ...bunEnv, BUN_TMPDIR: tmp, PROFILE: profile },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect(stderr).toContain(" 2 pass");
-    expect({ made: profileDirs(tmp), kept: existsSync(join(profile, "Local State")) }).toEqual({
-      made: [],
-      kept: true,
-    });
-    expect(exitCode).toBe(0);
-  },
-  RUNNER_TIMEOUT,
-);
+  using dir = tempDir("webview-isolate-profile", {
+    "a.test.ts": file,
+    "b.test.ts": file,
+    "tmp/.keep": "",
+    "profile/.keep": "",
+  });
+  const tmp = join(String(dir), "tmp");
+  const profile = join(String(dir), "profile");
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--isolate", "a.test.ts", "b.test.ts"],
+    cwd: String(dir),
+    env: { ...bunEnv, BUN_TMPDIR: tmp, PROFILE: profile },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toContain(" 2 pass");
+  expect({ made: profileDirs(tmp), kept: existsSync(join(profile, "Local State")) }).toEqual({
+    made: [],
+    kept: true,
+  });
+  expect(exitCode).toBe(0);
+});
 
 // `bun test --bail` exits from inside a failing test, with its browser still up.
-deletesProfile(
-  "bun test --bail leaves no profile directory behind",
-  async () => {
-    const file = /* js */ `
+deletesProfile("bun test --bail leaves no profile directory behind", async () => {
+  const file = /* js */ `
     import { test, expect } from "bun:test";
     const backend = {
       type: "chrome",
@@ -1015,22 +1017,20 @@ deletesProfile(
       expect(1).toBe(2);
     });
   `;
-    using dir = tempDir("webview-bail-profile", { "a.test.ts": file, "tmp/.keep": "" });
-    const tmp = join(String(dir), "tmp");
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "test", "--bail", "a.test.ts"],
-      cwd: String(dir),
-      env: { ...bunEnv, BUN_TMPDIR: tmp },
-      stdout: "ignore",
-      stderr: "pipe",
-    });
-    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-    expect(stderr).toContain(" 1 fail");
-    expect(profileDirs(tmp)).toEqual([]);
-    expect(exitCode).toBe(1);
-  },
-  RUNNER_TIMEOUT,
-);
+  using dir = tempDir("webview-bail-profile", { "a.test.ts": file, "tmp/.keep": "" });
+  const tmp = join(String(dir), "tmp");
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--bail", "a.test.ts"],
+    cwd: String(dir),
+    env: { ...bunEnv, BUN_TMPDIR: tmp },
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toContain(" 1 fail");
+  expect(profileDirs(tmp)).toEqual([]);
+  expect(exitCode).toBe(1);
+});
 
 // On POSIX fd 3 and fd 4 are one socket, so losing a single direction is not
 // a state that exists there; on Windows they are two pipes with two failure

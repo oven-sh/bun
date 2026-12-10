@@ -303,14 +303,32 @@ fn huge_blocks_do_not_leave_any_number_of_arenas_behind() {
 fn a_block_outside_the_arenas_is_not_copied_for_each_slice_that_it_grows() {
     in_own_process(|| {
         Opt::ArenaMaxObjectSize.set(4096);
-        let (mut block, mut moves) = (mi_malloc(32 * MIB), 0);
-        for size in (32 * MIB..36 * MIB).step_by(SLICE) {
-            // SAFETY: the block is live, and only the new one is used.
-            let new = unsafe { mi_realloc(block, size) };
+        assert_few_moves_to_double(64 * MIB);
+    });
+}
+
+#[test]
+fn a_profiled_block_is_not_copied_for_each_slice_that_it_grows() {
+    in_own_process(|| {
+        // SAFETY: the only other thread waits for this one.
+        unsafe { std::env::set_var("MIMALLOC_PROFILE", "/dev/null/unwritten") };
+        assert_few_moves_to_double(4 * MIB);
+    });
+}
+
+fn assert_few_moves_to_double(from: usize) {
+    let (mut block, mut moves) = (mi_malloc(from), 0);
+    for size in (from..2 * from).step_by(SLICE) {
+        // SAFETY: the block is live and has `size` bytes, and only the new one is used.
+        unsafe {
+            block.cast::<u8>().add(size - 1).write(1);
+            let new = mi_realloc(block, size + SLICE);
+            assert!(!new.is_null() && new.cast::<u8>().add(size - 1).read() == 1);
             moves += usize::from(core::mem::replace(&mut block, new) != new);
         }
-        assert!(!block.is_null() && moves <= 1, "{moves} moves");
-    });
+        assert!(moves < 8, "{moves} moves to {size} bytes");
+    }
+    assert_ne!(moves, 0);
 }
 
 #[test]
@@ -318,6 +336,7 @@ fn a_block_outside_the_arenas_does_without_room_to_grow_at_a_limit() {
     in_own_process(|| {
         Opt::ArenaMaxObjectSize.set(4096);
         free(&allocate(1, 16));
+        let block = at(allocate_untouched(1, 32 * MIB)[0]);
         let sizes = std::fs::read_to_string("/proc/self/statm").unwrap();
         let pages: usize = sizes
             .split_ascii_whitespace()
@@ -332,7 +351,8 @@ fn a_block_outside_the_arenas_does_without_room_to_grow_at_a_limit() {
         };
         // SAFETY: the pointer outlives the call.
         let result = unsafe { libc::setrlimit(libc::RLIMIT_AS, &raw const limit) };
-        assert!(result == 0 && !mi_malloc(33 * MIB).is_null());
+        // SAFETY: the block is live, and not used again.
+        assert!(result == 0 && !unsafe { mi_realloc(block, 33 * MIB) }.is_null());
     });
 }
 

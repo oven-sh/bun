@@ -95,6 +95,14 @@ pub(crate) fn discard<T: Discardable>(records: &'static [T]) {
     }
 }
 
+/// Makes a record that may have been discarded count as the process's memory again.
+pub(crate) fn reuse<T: Discardable>(record: &'static T) {
+    let (address, page) = (core::ptr::from_ref(record).addr(), os::page_size());
+    let start = address / page * page;
+    let end = (address + size_of::<T>()).next_multiple_of(page);
+    os::reuse(start, end - start);
+}
+
 /// # Safety
 /// Every field must be an atomic of which zero is a value.
 pub(crate) unsafe trait Discardable {}

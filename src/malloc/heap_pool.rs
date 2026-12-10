@@ -41,6 +41,9 @@ pub(crate) fn take() -> Option<&'static Heap> {
     }
     let batch = WITH_ROOM.get()?;
     let index = bits::first(!batch.used.get())?;
+    if batch.unpurged.get() & (1 << index) == 0 {
+        meta::reuse(&batch.heaps[index]);
+    }
     batch.used.set(batch.used.get() | (1 << index));
     batch.unpurged.set(batch.unpurged.get() | (1 << index));
     if batch.used.get() == ALL {

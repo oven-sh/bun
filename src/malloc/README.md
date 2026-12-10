@@ -63,6 +63,10 @@ A purge of many slices also discards their bitmaps and page records. They stay m
 zeros. So do the records of destroyed heaps (`heap_pool.rs`). Those of threads and of further shards are only kept for reuse.
 
 Arenas are never unmapped. Once they cover 64 GiB, a block of 32 MiB or more that fits in none gets a mapping of its own.
+No block grows in place there or under the profiler, so `realloc` gives a huge one up to an eighth of room.
+
+macOS counts purged memory again as it is touched (`os::discard_unread`), unless `purge_delay` is 0. It does not count
+discarded bitmaps and page records again.
 
 ## Running out of address space
 

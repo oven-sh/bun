@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize};
 
 use super::{ProcessInfo, Purged};
 use crate::cell::Plain;
-use crate::lock::Lock;
+use crate::lock::{Guard, Lock};
 use crate::options::Opt;
 use crate::thread::Thread;
 
@@ -316,22 +316,47 @@ pub(crate) unsafe fn discard(start: usize, size: usize) -> Purged {
     }
 }
 
+/// On macOS, a discarded page that is written again does not count as the process's memory until this is called.
+/// It charges the pages that are mapped, touched or not.
+pub(crate) fn reuse(_start: usize, _size: usize) {
+    #[cfg(target_os = "macos")]
+    // SAFETY: this advice does not change what the memory holds.
+    unsafe {
+        advise(_start, _size, libc::MADV_FREE_REUSE)
+    };
+}
+
+#[cfg(target_os = "macos")]
+fn is_unmodified(page: usize) -> bool {
+    let _errno = keep_errno();
+    let mut state = 0;
+    // SAFETY: there is a byte for the one page.
+    let result = unsafe { libc::mincore(at(page), 1, &raw mut state) };
+    result == 0 && c_int::from(state) & libc::MINCORE_MODIFIED == 0
+}
+
 /// `protect` splits a map entry, and macOS may ignore another thread's advice until it is whole again.
 pub(crate) static DISCARD_LOCK: Lock = Lock::new();
 
+/// `None` if `discard_unread` is not to unmap. Without a delay, as before the process ends, every `free` would wait here.
+fn lock_for_unmapping() -> Option<Guard<'static>> {
+    let is_possible = cfg!(all(target_os = "macos", not(miri), not(bun_asan)));
+    (is_possible && Opt::PurgeDelay.get() != 0).then(|| DISCARD_LOCK.lock())
+}
+
 /// Like `discard`, but the range may fault until this returns.
 pub(crate) unsafe fn discard_unread(start: usize, size: usize) -> Purged {
-    let _guard = cfg!(target_os = "macos").then(|| DISCARD_LOCK.lock());
+    let _guard = lock_for_unmapping();
     // SAFETY: the caller can do without the contents, and nothing uses the range.
     unsafe {
         let purged = discard(start, size);
-        // Until `MADV_FREE_REUSE`, a page that is written again does not count as the process's memory.
-        // That advice charges the pages that are mapped, touched or not, so they are unmapped first.
+        // Unmapped, the pages count again as they are touched. But if the one that `discard` wrote is still modified,
+        // the advice was ignored, and unmapping would hide the pages from the count and from later advice.
         #[cfg(target_os = "macos")]
-        if protect(start, size) {
+        if _guard.is_some() && is_unmodified(start) && protect(start, size) {
             // The range just had this access, and macOS has no commit limit.
             assert!(commit(start, size, true), "malloc: cannot restore access");
-            advise(start, size, libc::MADV_FREE_REUSE);
+            reuse(start, size);
         }
         purged
     }
@@ -339,12 +364,15 @@ pub(crate) unsafe fn discard_unread(start: usize, size: usize) -> Purged {
 
 /// Unless `at_once`, the system takes the memory when it needs it.
 pub(crate) unsafe fn purge(start: usize, size: usize, at_once: bool) -> Purged {
-    // SAFETY: the caller can do without the contents.
+    // SAFETY: the caller can do without the contents, and nothing uses the range.
     unsafe {
-        match !at_once && advise(start, size, libc::MADV_FREE) {
-            true => Purged::Undefined,
-            false => discard_unread(start, size),
+        if !at_once {
+            let _guard = lock_for_unmapping();
+            if advise(start, size, libc::MADV_FREE) {
+                return Purged::Undefined;
+            }
         }
+        discard_unread(start, size)
     }
 }
 

@@ -845,7 +845,7 @@ pub(crate) fn claim(
 ) -> Option<Claim> {
     let is_too_large = least > 64 && least * SLICE > Opt::ArenaMaxObjectSize.amount();
     if only.is_none() && (is_too_large || Opt::DisallowArenaAlloc.is_on()) {
-        return map_with_room(least);
+        return map(least, SLICE);
     }
     let first = if may_stay_empty {
         Want::Sparse
@@ -858,7 +858,7 @@ pub(crate) fn claim(
     match taken.or_else(|| search_again_or_grow(only, least)) {
         Some((arena, (index, slices))) => arena.prepare(index, slices),
         None if only.is_some() => None,
-        None => map_with_room(least),
+        None => map(least, SLICE),
     }
 }
 
@@ -905,15 +905,6 @@ fn map(slices: usize, align: usize) -> Option<Claim> {
     stats::did_map(slices * SLICE);
     stats::COMMITTED.add(slices * SLICE);
     Some(Claim::untouched(Span { start, slices }))
-}
-
-/// Such a span cannot be extended, so a vast block that grows would otherwise be copied for every slice.
-#[cold]
-fn map_with_room(slices: usize) -> Option<Claim> {
-    let with_room = slices.next_multiple_of(GROUP / SLICE);
-    let claim =
-        (slices * SLICE >= VAST_BLOCK && with_room != slices).then(|| map(with_room, SLICE));
-    claim.flatten().or_else(|| map(slices, SLICE))
 }
 
 /// A span that is in no arena and that faults after `accessible` bytes, a multiple of the page size.
@@ -974,7 +965,7 @@ pub(crate) unsafe fn release(span: Span, contents: Contents) {
 /// Gives the system part of a claimed span, which is still accessible afterwards. Returns whether it holds zeros now.
 ///
 /// # Safety
-/// The range must be whole system pages whose contents nothing needs.
+/// The range must be whole system pages whose contents nothing needs, and that nothing accesses meanwhile.
 #[expect(unsafe_code)]
 pub(crate) unsafe fn discard(start: usize, size: usize) -> bool {
     if containing(start).is_some_and(|arena| arena.is_pinned) {

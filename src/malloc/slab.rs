@@ -11,6 +11,8 @@ use crate::shard::Shard;
 use crate::{bits, cpu, os};
 
 const ALL_UNITS: u64 = bits::below(SLICE / UNIT);
+// `next_page` opens the units of the first block, and a light slice has to have them.
+const _: () = assert!(bits::below(class::MAX_SLAB_BLOCK / UNIT) <= LIGHT_UNITS);
 
 pub(crate) static ORDER_KEY: AtomicU64 = AtomicU64::new(0);
 
@@ -197,17 +199,40 @@ impl Cursor {
     /// Moves to the next word of the page that has free blocks.
     #[inline(always)]
     fn advance(&self, page: &'static Page, slab: Slab, has_other_page: bool) -> bool {
-        let mut from = self.next_word.get() as usize;
-        if has_other_page && from * 64 >= slab.count() {
+        if has_other_page && self.next_word.get() as usize * 64 >= slab.count() {
             return false;
         }
+        let open = self.open.get();
+        match open & open.wrapping_add(1) {
+            0 => self.search::<false>(page, slab, has_other_page),
+            _ => self.search_between_holes(page, slab, has_other_page),
+        }
+    }
+
+    #[inline(never)]
+    fn search_between_holes(&self, page: &'static Page, slab: Slab, has_other_page: bool) -> bool {
+        self.search::<true>(page, slab, has_other_page)
+    }
+
+    /// A hole is a closed unit before an open one. Only a sweep makes them.
+    #[inline(always)]
+    fn search<const HOLES: bool>(
+        &self,
+        page: &'static Page,
+        slab: Slab,
+        has_other_page: bool,
+    ) -> bool {
+        let (mut from, words) = (self.next_word.get() as usize, page.words());
         loop {
             let open = u64::from(self.open.get());
-            let end = slab.block_at(bits::width(open) * UNIT);
-            let holes = || {
-                let units = bits::runs(open ^ bits::below(bits::width(open)));
-                units.map(|it| blocks_touching(slab, it.start, it.end))
+            let (end, closed) = match HOLES {
+                true => (
+                    slab.block_at(bits::width(open) * UNIT),
+                    open ^ bits::below(bits::width(open)),
+                ),
+                false => (self.before_closed.get() as usize, 0),
             };
+            let holes = || bits::runs(closed).map(|it| blocks_touching(slab, it.start, it.end));
             for index in from..end.div_ceil(64) {
                 if page.has_remote.get() {
                     page.merge(index);
@@ -217,7 +242,7 @@ impl Cursor {
                     usable
                         & !bits::range(it.start.saturating_sub(first), it.end.saturating_sub(first))
                 });
-                if self.take_word(page, page.word(index), index, usable) {
+                if self.take_word(page, &words[index], index, usable) {
                     return true;
                 }
             }
@@ -287,10 +312,11 @@ fn next_page(shard: &Shard, class: usize, slab: Slab, is_touched: bool) -> Optio
     let filled = cursor.pages_added.get();
     let (page, contents) = shard.add_page(class, 1, 1)?;
     let is_all_open = filled >= 4 || (filled > 0 && contents.resident != 0 && !contents.is_light);
-    cursor.set_open(slab, if is_all_open { !0 } else { 0 });
+    let first_block = bits::below(slab.size().div_ceil(UNIT));
+    cursor.set_open(slab, if is_all_open { !0 } else { first_block as u16 });
     page.resident().set(match contents {
         _ if is_all_open => ALL_UNITS,
-        _ if contents.resident == 0 => 0,
+        _ if contents.resident == 0 => first_block,
         _ if contents.is_light => LIGHT_UNITS,
         _ => ALL_UNITS,
     });

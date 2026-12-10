@@ -218,8 +218,33 @@ pub fn mi_good_size(size: usize) -> usize {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub extern "C" fn mi_is_in_heap_region(p: *const c_void) -> bool {
+    is_in_heap_region(p)
+}
+
+#[inline(always)]
+fn is_in_heap_region(p: *const c_void) -> bool {
     Page::containing(p.addr()).is_some()
         || arena::containing(p.addr()).is_some_and(|it| it.is_in_use(p.addr()))
+}
+
+/// `mi_free` if `mi_is_in_heap_region`, in one call. Any other block that is not null goes to `free_other`.
+///
+/// # Safety
+/// `p` must be null, a live block, or one that `free_other` can take.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn mi_free_or_else(
+    p: *mut c_void,
+    free_other: unsafe extern "C" fn(*mut c_void),
+) {
+    // SAFETY: caller contract.
+    unsafe {
+        if is_in_heap_region(p) {
+            inlined::free(p)
+        } else if !p.is_null() {
+            free_other(p)
+        }
+    }
 }
 
 #[unsafe(no_mangle)]

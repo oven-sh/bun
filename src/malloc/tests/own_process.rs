@@ -117,6 +117,68 @@ fn a_gap_is_reused_behind_a_page_with_a_shorter_one() {
     });
 }
 
+#[cfg(not(bun_asan))]
+fn page_faults_of(body: impl FnOnce()) -> usize {
+    let so_far = || {
+        let mut usage = core::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: `usage` is writable, and all zeros is an `rusage`.
+        unsafe {
+            assert_eq!(libc::getrusage(libc::RUSAGE_THREAD, usage.as_mut_ptr()), 0);
+            usage.assume_init().ru_minflt as usize
+        }
+    };
+    // Leaves out the faults of the first allocation.
+    allocate(1, KIB);
+    let before = so_far();
+    body();
+    so_far() - before
+}
+
+// ASAN's shadow memory has page faults of its own.
+#[test]
+#[cfg(not(bun_asan))]
+fn an_unused_heap_touches_one_system_page() {
+    in_own_process(|| {
+        let faults = page_faults_of(|| {
+            for heap in [(); 1000].map(|()| mi_heap_new().unwrap()) {
+                // SAFETY: it has no block.
+                unsafe { mi_heap_destroy(heap) };
+            }
+        });
+        assert!(faults < 1300, "{faults}");
+    });
+}
+
+// These builds write to each block.
+#[test]
+#[cfg(not(any(bun_asan, bun_debug)))]
+fn a_new_page_record_faults_once() {
+    in_own_process(|| {
+        // The records of 4 MiB take 4 KiB.
+        let faults =
+            page_faults_of(|| (0..200).for_each(|_| assert!(!mi_malloc(4 * MIB).is_null())));
+        assert!(faults < 350, "{faults}");
+    });
+}
+
+#[test]
+fn a_swept_slab_is_filled_where_it_is_resident_first() {
+    in_own_process(|| {
+        let system_page = |address: usize| address / page_size();
+        let mut blocks = allocate(SLICE / 256, 256);
+        let kept = one_of_each_slab(&mut blocks, SLICE / 2)[0];
+        free(&blocks);
+        mi_on_thread_idle();
+        let (mut near, holes): (Vec<_>, Vec<_>) =
+            (blocks.iter()).partition(|&&it| system_page(it) == system_page(kept));
+        assert_eq!(count_resident(&holes), 0);
+        let mut again = allocate(near.len(), 256);
+        near.sort_unstable();
+        again.sort_unstable();
+        assert_eq!(again, near);
+    });
+}
+
 #[test]
 fn a_slab_that_two_threads_emptied_is_reused_for_another_size() {
     in_own_process(|| {

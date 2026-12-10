@@ -130,7 +130,16 @@ pub(crate) fn allocate<const ZERO: bool>(heap: Target, size: usize, align: usize
         });
     }
     core::hint::cold_path();
-    allocate_slowly(size, ZERO, heap, align, collect_and_retry)
+    match !ZERO && size > MAX_SLAB_BLOCK && align == 1 {
+        true => allocate_large(size, heap),
+        false => allocate_slowly(size, ZERO, heap, align, collect_and_retry),
+    }
+}
+
+/// `allocate_slowly` for the arguments of `malloc`, as constants.
+#[inline(never)]
+fn allocate_large(size: usize, heap: Target) -> *mut c_void {
+    try_allocate(size, false, heap, 1).unwrap_or_else(|| collect_and_retry(size, false, heap, 1))
 }
 
 #[inline(never)]
@@ -158,20 +167,21 @@ fn allocate_slowly(
     align: usize,
     on_failure: fn(usize, bool, Target, usize) -> *mut c_void,
 ) -> *mut c_void {
-    let block = Thread::current().and_then(|me| {
-        if me.inbox.is_pressing() {
-            me.read_inbox();
-        }
-        let shard = heap.map_or(Some(&me.main), |heap| heap.shard(me))?;
-        let size = size.checked_add(TRAILER)?;
-        match sample::RATE.get() {
-            0 => shard.allocate(size, align, zero),
-            _ => sample::allocate(me, shard, size, align, zero),
-        }
-    });
-    let Some(block) = block else {
-        return on_failure(size, zero, heap, align);
-    };
+    try_allocate(size, zero, heap, align).unwrap_or_else(|| on_failure(size, zero, heap, align))
+}
+
+#[inline(always)]
+fn try_allocate(size: usize, zero: bool, heap: Target, align: usize) -> Option<*mut c_void> {
+    let me = Thread::current()?;
+    if me.inbox.is_pressing() {
+        me.read_inbox();
+    }
+    let shard = heap.map_or(Some(&me.main), |heap| heap.shard(me))?;
+    let with_trailer = size.checked_add(TRAILER)?;
+    let block = match sample::RATE.get() {
+        0 => shard.allocate(with_trailer, align, zero),
+        _ => sample::allocate(me, shard, with_trailer, align, zero),
+    }?;
     let address = block.address.get();
     // SAFETY: the block was just allocated, for at least `size + TRAILER` bytes.
     unsafe {
@@ -184,7 +194,7 @@ fn allocate_slowly(
             at::<u8>(address).write_bytes(UNINITIALIZED, size);
         }
     }
-    at(address)
+    Some(at(address))
 }
 
 #[cold]

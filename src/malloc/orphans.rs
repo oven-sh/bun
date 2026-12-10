@@ -15,6 +15,8 @@ use crate::thread::Thread;
 /// The orphans of one list, by `Page::is_swept`. Every thread's sweep goes through those that are not.
 type Rings = [Ring; 2];
 
+/// The rings are last, so that an unused heap does not touch their memory. The lock has no line in common with `Heap`.
+#[repr(C, align(64))]
 pub(crate) struct Orphans {
     pub(crate) lock: Lock,
     /// Spares a small heap from looking at the rings.
@@ -157,17 +159,21 @@ fn take(ring: &Ring, page: &'static Page) -> &'static Page {
     page
 }
 
-/// Gets hold of the first orphan that a shard would have on `list`, if it `fits`.
+/// Gets hold of the first orphan that a shard would have on one of `lists`, if it `fits`.
 #[inline]
 pub(crate) fn hold_first(
     heap: &'static Heap,
-    list: List,
+    mut lists: impl Iterator<Item = List>,
     fits: impl Fn(&'static Page) -> bool,
 ) -> Option<&'static Page> {
-    let (lock, rings) = place(heap, list.index_in_shard()?);
-    let has_any = heap.orphans.were_any.get() && rings.iter().any(|ring| ring.len() > 0);
-    let _guard = has_any.then(|| lock.lock())?;
-    (rings.iter()).find_map(|ring| Some(take(ring, ring.first().filter(|&page| fits(page))?)))
+    if !heap.orphans.were_any.get() {
+        return None;
+    }
+    lists.find_map(|list| {
+        let (lock, rings) = place(heap, list.index_in_shard()?);
+        let _guard = (rings[0].len() | rings[1].len() != 0).then(|| lock.lock())?;
+        (rings.iter()).find_map(|ring| Some(take(ring, ring.first().filter(|&page| fits(page))?)))
+    })
 }
 
 /// Holds each orphan with free blocks that is not swept and `is_wanted` for a call of `work`.

@@ -3,7 +3,7 @@
 use core::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize};
 
 use crate::cell::{Link, Plain};
-use crate::class::SLABS;
+use crate::class::{HUGE, SLAB_CLASSES, SLABS};
 use crate::lock::Lock;
 use crate::meta::{self, Record};
 use crate::{bits, os};
@@ -134,8 +134,21 @@ static SHELVES: [Link<Shelf>; ORDERS] = [const { Link::none() }; ORDERS];
 
 #[inline]
 pub(crate) fn order_for(class: usize) -> u8 {
-    let needed = 2 + SLABS.get(class).map_or(8, |slab| slab.words());
-    LENGTHS.iter().filter(|&&length| length < needed).count() as u8
+    static ORDER_OF_CLASS: [u8; HUGE + 1] = {
+        let (mut orders, mut class) = ([0; _], 0);
+        while class <= HUGE {
+            let words = match class {
+                ..SLAB_CLASSES => SLABS[class].words(),
+                _ => 8,
+            };
+            while LENGTHS[orders[class] as usize] < 2 + words {
+                orders[class] += 1;
+            }
+            class += 1;
+        }
+        orders
+    };
+    ORDER_OF_CLASS[class]
 }
 
 /// A thread's unused bitmaps, which it trades with the shelves several at a time.
@@ -151,6 +164,7 @@ const TRADED: usize = 8;
 
 impl Stash {
     /// All zeros.
+    #[inline(never)]
     pub(crate) fn take(&self, order: u8) -> Option<&'static Bitmap> {
         let (count, slots) = (&self.counts[order as usize], &self.bitmaps[order as usize]);
         if count.get() == 0 {
@@ -185,6 +199,7 @@ impl Stash {
         (self.chunk.get()?.0[start..].first_chunk()).inspect(|it| count_use(it, 1))
     }
 
+    #[inline(never)]
     pub(crate) fn put(&self, bitmap: &'static Bitmap, order: u8) {
         let (count, slots) = (&self.counts[order as usize], &self.bitmaps[order as usize]);
         if count.get() as usize == slots.len() {

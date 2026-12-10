@@ -161,6 +161,29 @@ static void twoHeaps()
     }
 }
 
+static void manyHeaps(size_t count, size_t blocks)
+{
+    std::vector<Heap*> all(count);
+    for (auto& heap : all) {
+        heap = mi_heap_new();
+        for (size_t i = 0; i < blocks; i++)
+            touch(mi_heap_malloc(heap, 48));
+    }
+    std::for_each(all.begin(), all.end(), mi_heap_destroy);
+}
+
+static void sharedHeap()
+{
+    Heap* heap = mi_heap_new();
+    onThreads(8, [&](unsigned) {
+        std::vector<void*> blocks(1000);
+        for (int round = 0; round < 3000; round++) {
+            std::generate(blocks.begin(), blocks.end(), [&] { return touch(mi_heap_malloc(heap, 256)); });
+            std::for_each(blocks.begin(), blocks.end(), mi_free);
+        }
+    });
+}
+
 // After Larson and Krishnan: each thread replaces blocks that an ended thread left it.
 static void larson(unsigned threads)
 {
@@ -330,6 +353,8 @@ static const std::pair<const char*, void (*)()> workloads[] = {
     { "heap-tiny", [] { heaps(20, 100'000); } },
     { "heap-parse", [] { heaps(20'000, 1000); } },
     { "heap-alternating", twoHeaps },
+    { "heap-many", [] { manyHeaps(10'000, 10); } },
+    { "heap-many-unused", [] { manyHeaps(10'000, 0); } },
     { "phases", phases },
     { "idle-small", [] { survivors(2'000'000, 4, 9, 200); } },
     { "idle-medium", [] { survivors(50'000, 9, 16, 20); } },
@@ -340,6 +365,7 @@ static const std::pair<const char*, void (*)()> workloads[] = {
     { "mt-heap-tiny", [] { onThreads(16, [](unsigned i) { heaps(20, 10'000, i); }); } },
     { "mt-heap-parse", [] { onThreads(16, [](unsigned i) { heaps(20'000, 400, i); }); } },
     { "mt-heap-buffers", [] { onThreads(8, heapsWithBuffers); } },
+    { "mt-heap-shared", sharedHeap },
     { "mt-hand-over", handOver },
     { "mt-shared-pages", sharedPages },
     { "mt-larson", [] { larson(16); } },

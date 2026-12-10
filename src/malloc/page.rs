@@ -72,12 +72,13 @@ impl Page {
         let record = |address| map::find_or_add(address, heap.arena.get().is_none());
         let page =
             (last < arena::ADDRESS_LIMIT && record(last).is_some()).then(|| record(span.start));
-        let Some(page) = page.flatten().filter(|page| page.get_bitmap(order)) else {
+        // A store comes first: a load from an untouched system page would make it fault twice.
+        let page = (page.flatten()).inspect(|page| page.slice.set((span.start / SLICE) as u32));
+        let Some(page) = page.filter(|page| page.get_bitmap(order)) else {
             // SAFETY: the caller claimed the span, and no block of it is live.
             unsafe { arena::release(span, Contents::WRITTEN) };
             return None;
         };
-        page.slice.set((span.start / SLICE) as u32);
         page.slices
             .set(if class == HUGE { 1 } else { span.slices as u8 });
         page.class.set(class as u8);

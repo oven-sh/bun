@@ -8,7 +8,7 @@ use crate::class::{SLAB_CLASSES, SLICE_SHIFT, unit_shift};
 use crate::list::List;
 use crate::page::{Found, Page};
 use crate::shard::{Block, Shard};
-use crate::{bits, map, os};
+use crate::{bitmap, bits, map, os};
 
 /// The words of the bitmap, a bit for each unit.
 const STARTS: usize = 1;
@@ -40,6 +40,7 @@ const fn bin_of(length: usize) -> usize {
 #[derive(Clone, Copy)]
 pub(crate) struct Runs {
     page: &'static Page,
+    words: &'static bitmap::Words,
     class: u8,
 }
 
@@ -48,13 +49,14 @@ impl Runs {
     pub(crate) fn of(page: &'static Page, class: usize) -> Runs {
         Runs {
             page,
+            words: page.words(),
             class: class as u8,
         }
     }
 
     #[inline(always)]
     fn words(self) -> &'static [AtomicU64] {
-        &self.page.words()[..8]
+        &self.words[..8]
     }
 
     #[inline(always)]
@@ -68,6 +70,9 @@ impl Runs {
 
     #[inline(always)]
     fn occupied(self) -> u64 {
+        if !self.page.has_remote.get() {
+            return self.words()[STARTS].get() | self.words()[CONTINUES].get();
+        }
         let (words, used) = (self.words(), self.page.used(STARTS));
         used | without(words[CONTINUES].get(), words[STARTS].get() & !used)
     }

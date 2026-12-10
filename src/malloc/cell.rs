@@ -32,6 +32,10 @@ macro_rules! plain {
 plain!(AtomicBool => bool, AtomicU8 => u8, AtomicU16 => u16, AtomicU32 => u32);
 plain!(AtomicU64 => u64, AtomicUsize => usize, AtomicIsize => isize);
 
+/// In a `repr(C)` record, keeps the fields before and after it in different cache lines.
+#[repr(align(64))]
+pub(crate) struct NewCacheLine;
+
 /// An atomic `Option<&'static T>`.
 pub(crate) struct Link<T>(AtomicPtr<T>);
 

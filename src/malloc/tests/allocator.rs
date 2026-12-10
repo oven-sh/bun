@@ -542,6 +542,43 @@ fn a_huge_block_grows_and_shrinks_where_it_is() {
 }
 
 #[test]
+fn only_a_block_of_another_allocator_is_passed_on() {
+    unsafe extern "C" fn count(calls: *mut c_void) {
+        assert!(!calls.is_null() && !mi_is_in_heap_region(calls));
+        // SAFETY: it is `calls` below.
+        unsafe { *calls.cast::<u32>() += 1 };
+    }
+    // SAFETY: each block is null or live.
+    let free = |p| unsafe { mi_free_or_else(p, count) };
+    let mut calls = 0u32;
+    free(ptr::null_mut());
+    free((&raw mut calls).cast());
+    assert_eq!(calls, 1);
+    with_heap(None, |heap| {
+        for size in SIZES {
+            free(mi_heap_malloc(heap, size));
+            let p = AtomicPtr::new(mi_heap_malloc(heap, size));
+            thread::scope(|scope| scope.spawn(|| free(p.into_inner())).join().unwrap());
+            assert_eq!(mi_heap_allocated_bytes(heap), 0);
+        }
+    });
+}
+
+#[test]
+fn a_reused_heap_finds_its_pages_wherever_they_are() {
+    let (arena, _) = exclusive_arena(4 * MIB);
+    // One page is current. Filled ones are orphans, and a free puts one on a list.
+    for (count, freed) in [(1, 0), (40, 1), (0, 0), (40, 0), (1, 0), (40, 1)] {
+        with_heap(Some(arena), |heap| {
+            let blocks: Vec<_> = (0..count).map(|_| mi_heap_malloc(heap, 4000)).collect();
+            blocks[..freed].iter().copied().for_each(free);
+            assert_eq!(mi_heap_allocated_bytes(heap), (count - freed) * 4 * KIB);
+        });
+        assert!(is_all_free(arena, 4 * MIB));
+    }
+}
+
+#[test]
 fn knows_its_own_memory() {
     let other = Box::new(0u8);
     assert!(!mi_is_in_heap_region(ptr::from_ref(&*other).cast()));

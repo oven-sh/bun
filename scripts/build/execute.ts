@@ -939,8 +939,8 @@ function killTrees(commands: Iterable<ChildProcess>, signal: NodeJS.Signals, sig
   const bit = 1 << (constants.signals[signal] - 1);
   const wouldFork = ({ pid, state, threads, blocked }: Listed) =>
     signal !== "SIGKILL" && state !== "Z" && threads <= 1 && (blocked & bit) !== 0 && !blockers.has(pid);
-  // The build's own clock is the log's, which a test moves by hand.
-  const deadline = process.hrtime.bigint() + BigInt(signal === "SIGKILL" ? STOP_MS_TO_KILL : STOP_MS) * 1_000_000n;
+  // By the clock of the log, as for ECHO_MS.
+  const deadline = performance.now() + (signal === "SIGKILL" ? STOP_MS_TO_KILL : STOP_MS);
   const nothing = new Int32Array(new SharedArrayBuffer(4));
   try {
     // Stopped, they start nothing behind the back of the search. One that is in fork() finishes that before it
@@ -1000,7 +1000,7 @@ function killTrees(commands: Iterable<ChildProcess>, signal: NodeJS.Signals, sig
         } else count++;
       }
       if (stopped && wereStopped) break;
-      if (process.hrtime.bigint() > deadline) break;
+      if (performance.now() > deadline) break;
       // They need the processor to come to their stop.
       idle = pids.size > known || count > most ? 0 : idle + 1;
       most = Math.max(most, count);

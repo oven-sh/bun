@@ -1116,21 +1116,29 @@ describe.concurrent("how commands run", () => {
     },
   );
 
-  // Neither is in fork(). The one that sleeps is taken as it is at once, and the other after the time it is given
-  // to stop. Each takes the signal when it is pending.
-  test.skipIf(!isLinux || !Bun.which("perl")).each([
-    ["sleeps", true],
-    ["runs", false],
-  ])(
-    "a process that %s with the signal blocked gets it in the end",
-    async (_, asleep) => {
+  // It is not in fork(): libc does not sleep in there. It is taken as it is, and takes the signal when it is pending.
+  test.skipIf(!isLinux || !Bun.which("perl"))(
+    "a process that sleeps with the signal blocked is not waited for",
+    async () => {
       const heard = `if (text.includes("started")) signal("SIGTERM");`;
-      expect(await signalled(blocksSignals("SIGTERM", asleep, "POSIX::nice(19);"), heard)).toEqual({
+      expect(await signalled(blocksSignals("SIGTERM", true, ""), heard)).toEqual({
         said: "[ar] started\nbuild stopped: interrupted by SIGTERM.\nlistening: 0\n",
         exitCode: 143,
       });
     },
-    30_000,
+  );
+
+  // It could be in fork(), so it has the time that any process has to come to its stop. The build's clock, which
+  // stands still in these tests, here moves with each look at it.
+  test.skipIf(!isLinux || !Bun.which("perl"))(
+    "a process that runs on with the signal blocked gets it when its time is up",
+    async () => {
+      const heard = `if (text.includes("started")) { performance.now = () => (now += 500); signal("SIGTERM"); }`;
+      expect(await signalled(blocksSignals("SIGTERM", false, ""), heard)).toEqual({
+        said: "[ar] started\nbuild stopped: interrupted by SIGTERM.\nlistening: 0\n",
+        exitCode: 143,
+      });
+    },
   );
 
   test.skipIf(isWindows)("SIGINT to the build alone stops a command that ignores it", async () => {

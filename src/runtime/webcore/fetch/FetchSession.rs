@@ -194,6 +194,7 @@ pub(crate) struct SessionHold(RefPtr<FetchSession>);
 
 impl SessionHold {
     pub(crate) fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<SessionHold> {
+        value.refuse_if_of_another_thread(global, js::is_instance)?;
         let Some(session) = js::ref_from_js(value) else {
             return Err(global.throw_invalid_arguments(format_args!(
                 "fetch: 'session' must be a Bun.FetchSession"

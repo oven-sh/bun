@@ -104,7 +104,7 @@ const cases = {
     };
     await onThread(() => {
       for (const [name, value] of Object.entries(values)) {
-        assert.match(Bun.inspect(value), new RegExp(name));
+        same(Bun.inspect(value).split(" ")[0], name);
         same(typeof inspect(value), "string");
       }
     });

@@ -542,6 +542,7 @@ JSC_DEFINE_CUSTOM_SETTER(jsCookiePrototypeSetter_value, (JSGlobalObject * lexica
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
+    JSC::EnsureStillAliveScope keepThisAlive { JSValue::decode(thisValue) };
     auto* thisObject = dynamicDowncast<JSCookie>(JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]]
         return throwThisTypeError(*lexicalGlobalObject, throwScope, "Cookie"_s, "value"_s);
@@ -567,6 +568,7 @@ JSC_DEFINE_CUSTOM_SETTER(jsCookiePrototypeSetter_domain, (JSGlobalObject * lexic
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
+    JSC::EnsureStillAliveScope keepThisAlive { JSValue::decode(thisValue) };
     auto* thisObject = dynamicDowncast<JSCookie>(JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]]
         return throwThisTypeError(*lexicalGlobalObject, throwScope, "Cookie"_s, "domain"_s);
@@ -592,6 +594,7 @@ JSC_DEFINE_CUSTOM_SETTER(jsCookiePrototypeSetter_path, (JSGlobalObject * lexical
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
+    JSC::EnsureStillAliveScope keepThisAlive { JSValue::decode(thisValue) };
     auto* thisObject = dynamicDowncast<JSCookie>(JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]]
         return throwThisTypeError(*lexicalGlobalObject, throwScope, "Cookie"_s, "path"_s);
@@ -629,6 +632,7 @@ JSC_DEFINE_CUSTOM_SETTER(jsCookiePrototypeSetter_expires, (JSGlobalObject * lexi
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
+    JSC::EnsureStillAliveScope keepThisAlive { JSValue::decode(thisValue) };
     auto* thisObject = dynamicDowncast<JSCookie>(JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]]
         return throwThisTypeError(*lexicalGlobalObject, throwScope, "Cookie"_s, "expires"_s);
@@ -681,6 +685,7 @@ JSC_DEFINE_CUSTOM_SETTER(jsCookiePrototypeSetter_sameSite, (JSGlobalObject * lex
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
+    JSC::EnsureStillAliveScope keepThisAlive { JSValue::decode(thisValue) };
     auto* thisObject = dynamicDowncast<JSCookie>(JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]]
         return throwThisTypeError(*lexicalGlobalObject, throwScope, "Cookie"_s, "sameSite"_s);
@@ -750,6 +755,7 @@ JSC_DEFINE_CUSTOM_SETTER(jsCookiePrototypeSetter_maxAge, (JSGlobalObject * lexic
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
+    JSC::EnsureStillAliveScope keepThisAlive { JSValue::decode(thisValue) };
     auto* thisObject = dynamicDowncast<JSCookie>(JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]]
         return throwThisTypeError(*lexicalGlobalObject, throwScope, "Cookie"_s, "maxAge"_s);

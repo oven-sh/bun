@@ -38,6 +38,7 @@ public:
     static bool set(JSC::JSGlobalObject& lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue encodedValue, JSC::PropertyName attributeName)
     {
         auto throwScope = DECLARE_THROW_SCOPE(JSC::getVM(&lexicalGlobalObject));
+        JSC::EnsureStillAliveScope keepThisAlive { JSC::JSValue::decode(thisValue) };
 
         auto* thisObject = castThisValue<JSClass>(lexicalGlobalObject, JSC::JSValue::decode(thisValue));
         if (!thisObject) [[unlikely]] {

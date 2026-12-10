@@ -10,6 +10,11 @@ bun build <entry points>
   Set <code>NODE_ENV=production</code> and enable minification
 </ParamField>
 
+<ParamField path="--tsconfig-raw" type="string">
+  Use this JSON in place of every <code>tsconfig.json</code>. Paths in it are relative to the working directory.{" "}
+  <code>--check</code> and <code>--dts</code> do not read it, and <code>--aot</code> does not support it
+</ParamField>
+
 <ParamField path="--bytecode" type="boolean">
   Use a bytecode cache when compiling
 </ParamField>
@@ -72,6 +77,23 @@ bun build <entry points>
   Add a footer to the output (e.g. <code>// built with bun!</code>)
 </ParamField>
 
+<ParamField path="--allow-overwrite" type="boolean">
+  Allow output files to overwrite input files
+</ParamField>
+
+<ParamField path="--legal-comments" type="string">
+  Where to put license comments. One of <code>none</code>, <code>inline</code>, <code>eof</code>, <code>linked</code>,
+  or <code>external</code>
+</ParamField>
+
+<ParamField path="--line-limit" type="number">
+  Break lines soon after they reach this many bytes
+</ParamField>
+
+<ParamField path="--abs-paths" type="string">
+  Where to use absolute paths. A comma-separated list of <code>code</code>, <code>log</code>, and <code>metafile</code>
+</ParamField>
+
 <ParamField path="--format" type="string" default="esm">
   Module format of the output bundle. One of <code>esm</code>, <code>cjs</code>, or <code>iife</code>. Defaults to{" "}
   <code>cjs</code> when <code>--bytecode</code> is used.
@@ -132,6 +154,10 @@ bun build <entry points>
   How to treat dependencies: <code>external</code> or <code>bundle</code>
 </ParamField>
 
+<ParamField path="--preserve-symlinks" type="boolean">
+  Resolve the imports of a symlinked file from where the link is
+</ParamField>
+
 <ParamField path="--no-bundle" type="boolean">
   Transpile only — do not bundle
 </ParamField>
@@ -141,6 +167,15 @@ bun build <entry points>
 </ParamField>
 
 ### Minification & Optimization
+
+<ParamField path="--tree-shaking" type="string">
+  Remove unused top-level code: <code>true</code> or <code>false</code>. Defaults to <code>true</code> unless{" "}
+  <code>--no-bundle</code> is used
+</ParamField>
+
+<ParamField path="--drop-labels" type="string">
+  Remove statements with these labels, e.g. <code>--drop-labels=DEV,TEST</code>
+</ParamField>
 
 <ParamField path="--emit-dce-annotations" type="boolean" default="true">
   Re-emit Dead Code Elimination annotations. Disabled when <code>--minify-whitespace</code> is used

@@ -379,15 +379,13 @@ TypeError: null is not an object (evaluating 'null.c')   --no-compile-function-s
 
 These differences are rare, and most of them come without a warning.
 
-| In your program                                           | `bun run`                               | An executable                        |
-| --------------------------------------------------------- | --------------------------------------- | ------------------------------------ |
-| Reading a `const` before its declaration runs             | Can return the value                    | Throws a `ReferenceError`            |
-| `{ function inner() {} }` in sloppy-mode CommonJS         | `inner` stays inside the block          | `inner` is visible after the block   |
-| `fn.caller` and `fn.arguments`, outside strict mode       | The caller and the arguments            | `null`                               |
-| `useDefineForClassFields`                                 | From the working directory's `tsconfig` | From the `tsconfig` nearest the file |
-| `require("./notes.txt")`                                  | An object with the text as `default`    | The text                             |
-| `export { default } from "./a.txt" with { type: "json" }` | Ignores the `type`                      | Parses the file as JSON              |
-| `import()` in an ES module that `require()` loads         | Runs during the `require()`             | Runs after it returns, as in Node.js |
+| In your program                                     | `bun run`                               | An executable                        |
+| --------------------------------------------------- | --------------------------------------- | ------------------------------------ |
+| Reading a `const` before its declaration runs       | Can return the value                    | Throws a `ReferenceError`            |
+| `fn.caller` and `fn.arguments`, outside strict mode | The caller and the arguments            | `null`                               |
+| `useDefineForClassFields`                           | From the working directory's `tsconfig` | From the `tsconfig` nearest the file |
+| `require("./notes.txt")`                            | An object with the text as `default`    | The text                             |
+| `import()` in an ES module that `require()` loads   | Runs during the `require()`             | Runs after it returns, as in Node.js |
 
 ## Not supported
 

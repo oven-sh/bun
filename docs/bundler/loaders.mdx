@@ -17,7 +17,11 @@ To specify a loader explicitly, use the `'type'` import attribute.
 import my_toml from "./my_file" with { type: "toml" };
 // or with dynamic imports
 const { default: my_toml } = await import("./my_file", { with: { type: "toml" } });
+// or with re-exports
+export { default as config } from "./my_file" with { type: "toml" };
 ```
+
+An import that is not bundled keeps its attributes in the output. Bun prints the deprecated `assert` keyword as `with`. On a static import, a `type` that only Bun understands, such as `"toml"` or `"file"`, stays only with `target: "bun"`.
 
 <Note>
   With TypeScript 7.1 or newer, `@types/bun` types these imports from the `type` attribute: a `type: "text"` import is a
@@ -319,6 +323,72 @@ export default "Hello, world!";
 
 ---
 
+### `binary`
+
+**Binary loader.** Used for `with { type: "bytes" }`.
+
+The default export is a `Uint8Array` of the file's contents. The bundler inlines the bytes into the bundle as base64.
+
+```js
+import bytes from "./image.png" with { type: "bytes" };
+console.log(bytes); // => Uint8Array(1024) [ 137, 80, 78, 71, ... ]
+```
+
+---
+
+### `base64`
+
+**Base64 loader.** Bundler only.
+
+The default export is the file's contents as a base64 string. In CSS, `url()` gets a base64 `data:` URL.
+
+---
+
+### `dataurl`
+
+**Data URL loader.** Bundler only.
+
+The default export is a `data:` URL of the file, percent-encoded or in base64, whichever is shorter. In CSS, `url()` gets the same URL, whatever the size of the file.
+
+```bash terminal icon="terminal"
+bun build ./index.ts --loader .svg:dataurl
+```
+
+---
+
+### `empty`
+
+**Empty loader.**
+
+Bun treats the file as empty, which leaves a type of file out of a bundle. The default export is `{}`. In CSS, Bun removes an `@import` of the file, and `url()` gets the empty URL `data:,`.
+
+```bash terminal icon="terminal"
+bun build ./server.ts --loader .css:empty
+```
+
+---
+
+### `copy`
+
+**Copy loader.** Bundler only. Not supported by the development server or with `--aot`.
+
+Bun copies the file to `outdir` and points the import at the copy. Unlike with the [`file`](#file) loader, the import stays in the output, and `url()` in CSS never inlines the file. An entrypoint with this loader is copied as it is.
+
+<CodeGroup>
+
+```js Input
+// bun build ./index.js --outdir ./out --loader .json:copy
+import data from "./data.json" with { type: "json" };
+```
+
+```js Output
+import data from "./data-7h3k2m9x.json" with { type: "json" };
+```
+
+</CodeGroup>
+
+---
+
 ### `napi`
 
 **Native addon loader.** Default for `.node`.
@@ -459,6 +529,30 @@ During bundling, Bun combines all imported CSS files into a single `.css` file i
 
 ---
 
+### `local-css`
+
+**CSS modules loader.**
+
+Loads a file of any name as a [CSS module](/bundler/css#css-modules), as the `css` loader does with a `.module.css` file. Names are local to the file unless you mark them with `:global`.
+
+```bash
+bun build ./index.ts --outdir out --loader .css:local-css
+```
+
+---
+
+### `global-css`
+
+**Global CSS modules loader.**
+
+Like `local-css`, but names stay as written unless you mark them with `:local`.
+
+```bash
+bun build ./index.ts --outdir out --loader .module.css:global-css
+```
+
+---
+
 ### `sh`
 
 **Bun Shell loader.** Default for `.sh` files.
@@ -473,7 +567,7 @@ bun run ./script.sh
 
 ### `file`
 
-**File loader.** Default for all unrecognized file types.
+**File loader.** Default for all unrecognized file types. The exception is `require()` of a text file with no extension in `node_modules`, which loads it as JavaScript, like Node.js does.
 
 The file loader resolves the import as a path/URL to the imported file. It's commonly used for referencing media or font assets.
 

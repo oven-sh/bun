@@ -16,6 +16,7 @@ Plugins register callbacks that run at various points in the lifecycle of a bund
 - `onLoad()`: Run before the bundler loads a module
 - `onBeforeParse()`: Run zero-copy native addons in the parser thread before the bundler parses a file
 - `onEnd()`: Run after the bundle is complete
+- `onDispose()`: Run when the plugin is no longer used
 
 ## Reference
 
@@ -44,7 +45,27 @@ type PluginBuilder = {
 };
 
 type Loader =
-  "js" | "jsx" | "ts" | "tsx" | "json" | "jsonc" | "toml" | "yaml" | "file" | "napi" | "wasm" | "text" | "css" | "html";
+  | "js"
+  | "jsx"
+  | "ts"
+  | "tsx"
+  | "json"
+  | "jsonc"
+  | "toml"
+  | "yaml"
+  | "file"
+  | "napi"
+  | "wasm"
+  | "text"
+  | "base64"
+  | "dataurl"
+  | "binary"
+  | "empty"
+  | "copy"
+  | "local-css"
+  | "global-css"
+  | "css"
+  | "html";
 ```
 
 ## Usage
@@ -348,6 +369,60 @@ const result = await Bun.build({
   ],
 });
 ```
+
+### onDispose
+
+```ts
+onDispose(callback: () => void): void;
+```
+
+Registers a callback that runs once `Bun.build()` has finished and every `onEnd` callback has settled, whether or not the build succeeded. Use it to release what the plugin holds, such as a child process.
+
+### Errors and warnings
+
+An `onStart`, `onResolve`, `onLoad` or `onEnd` callback can return `errors` and `warnings`. Bun adds them to the build's `logs`, and any error fails the build. After an error from `onStart`, Bun bundles nothing. By the time of `onEnd`, Bun has already written the output files.
+
+```ts
+build.onLoad({ filter: /\.lang$/ }, args => ({
+  errors: [{ text: "Unexpected token", location: { file: args.path, line: 1, column: 0 } }],
+}));
+```
+
+### Import attributes
+
+`onResolve` and `onLoad` callbacks get the attributes of the import as `args.with`, so a plugin can give them its own meaning.
+
+```ts
+// import sheet from "./app.css" with { type: "css" };
+build.onResolve({ filter: /\.css$/ }, args => {
+  if (args.with.type !== "css") return;
+  return { path: Bun.resolveSync(args.path, args.resolveDir), namespace: "sheet" };
+});
+
+build.onLoad({ filter: /./, namespace: "sheet" }, async args => {
+  const css = JSON.stringify(await Bun.file(args.path).text());
+  return {
+    contents: `const sheet = new CSSStyleSheet(); sheet.replaceSync(${css}); export default sheet;`,
+    loader: "js",
+  };
+});
+```
+
+`onLoad` runs once for each set of attributes that a file is imported with. A `type` that names the file's own loader does not count: a file imported both with and without one is a single module, and `onLoad` does not get that `type`. To keep the two apart, return a `namespace` from `onResolve`, as above. In the development server and with `--aot`, `onLoad` runs once for the file.
+
+### resolve
+
+`build.resolve(path, options)` resolves a path as the build would: with the `onResolve` callbacks first, then with Bun's resolver and the build's options. Call it while an `onResolve` or `onLoad` callback is running.
+
+```ts
+build.onResolve({ filter: /^react$/ }, async ({ kind, importer, resolveDir }) => {
+  const result = await build.resolve("preact/compat", { kind, importer, resolveDir });
+  if (result.errors.length > 0) return { errors: result.errors };
+  return { path: result.path, sideEffects: result.sideEffects };
+});
+```
+
+The options are the arguments of an `onResolve` callback, and `kind` is required. If your own filter matches `path`, pass `pluginData` so that the callback can tell the nested call apart. In a build that has both server and browser files, Bun resolves for the target of the calling callback. From an event listener, pass `importer` to resolve for the target of that file.
 
 ## Native plugins
 

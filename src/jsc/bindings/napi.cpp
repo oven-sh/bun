@@ -1475,7 +1475,11 @@ static napi_status createExternalString(napi_env env, Char* str, size_t length, 
         NAPI_LOG("external string finalizer");
         if (finalize_callback)
             charactersOfAddons->remove(str);
-        env->doFinalizer(finalize_callback, str, hint);
+        // A cache of the engine can have the last reference, and lets go of it in the middle of a call.
+        if (Bun__VmHandle__scriptAllowed(env->vmHandle()) && !env->inGC())
+            Bun__napi_enqueue_finalizer(env.ptr(), finalize_callback, str, hint);
+        else
+            env->doFinalizer(finalize_callback, str, hint);
     });
 
     JSString* out = JSC::jsString(JSC::getVM(globalObject), WTF::String(WTF::move(impl)));

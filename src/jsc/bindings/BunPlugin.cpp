@@ -4492,7 +4492,8 @@ static Vector<JSC::AOT::ModuleID, 2> otherFormsToMock(Zig::GlobalObject* globalO
 {
     auto forms = JSC::AOT::importAttributeVariants(globalObject, specifier);
     auto file = forms.isEmpty() ? std::nullopt : Bun::findMockedModule(specifier);
-    if (file && JSC::AOT::isDataFile(*file) && !JSC::AOT::hasStartedLoading(globalObject, *file) && !forms.contains(*file))
+    // An import() that has begun gets the file.
+    if (file && JSC::AOT::isDataFile(*file) && !JSC::AOT::hasStartedLoading(globalObject, *file) && !forms.contains(*file) && !JSC::AOT::isAwaitedByPendingImport(globalObject, *file))
         forms.append(*file);
     return forms;
 }

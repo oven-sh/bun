@@ -45,8 +45,8 @@ impl ShellWork for ShellGlobTask {
             Err(e) => self.err = Some(ShellGlobErr::Unknown(e)),
         }
         // The event loop thread drops this task. It must not free the walker's copy of each match.
-        this.walker.matched_paths.clear_and_free();
-        sort_glob_matches(&mut this.result);
+        self.walker.matched_paths.clear_and_free();
+        sort_glob_matches(&mut self.result);
     }
     fn run_from_main_thread(&mut self, interp: &mut Interpreter) -> Yield {
         crate::shell::states::expansion::Expansion::on_glob_walk_done(

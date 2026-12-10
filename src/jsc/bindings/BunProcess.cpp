@@ -3686,7 +3686,10 @@ __attribute__((minsize)) static String writeReport(VM& vm, Zig::GlobalObject* gl
         Bun::Permission::check(globalObject, Bun::Permission::Scope::FileSystemWrite, pathString);
         RETURN_IF_EXCEPTION(scope, {});
         auto path = makeUTF8CString(pathString);
-        if (int error = Bun__Node__writeFile(byteCast<uint8_t>(path.span()).data(), path.length(), byteCast<uint8_t>(contents->span()).data(), contents->length())) {
+        // These two are links, which Bun__Node__writeFile() refuses.
+        if (pathString == "/dev/stdout"_s || pathString == "/dev/stderr"_s)
+            writeToStandardDescriptor(pathString == "/dev/stdout"_s ? 1 : 2, byteCast<char>(contents->span()));
+        else if (int error = Bun__Node__writeFile(byteCast<uint8_t>(path.span()).data(), path.length(), byteCast<uint8_t>(contents->span()).data(), contents->length())) {
             print(makeString("\nFailed to open Node.js report file: "_s, fileName, directory.isEmpty() ? ""_s : " directory: "_s, directory, " (errno: "_s, error, ")\n"_s));
             return emptyString();
         }

@@ -17,17 +17,67 @@ import { run } from "./run";
 const product = <Row extends readonly (readonly string[])[]>(...rows: Row): string[][] =>
   rows.reduce<string[][]>((found, row) => found.flatMap(head => row.map(next => [...head, next])), [[]]);
 
-async function said(dir: string, ...flagsAndFiles: string[]) {
-  // A thread that reads the texts may come behind what a case waits for: plain Bun then has two answers.
-  const oneThread = flagsAndFiles.includes("--aot") ? "0" : "1";
-  const env = { ...bunEnv, NO_COLOR: "1", BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER: oneThread };
-  const { stdout, stderr } = await run([bunExe(), "test", ...flagsAndFiles], dir, env);
-  const lines = new Map<string, string>();
-  for (const line of (stdout + "\n" + stderr).split("\n")) {
-    const found = line.match(/^\| (\S+): (.*)$/);
-    if (found) lines.set(found[1], found[2]);
+// Where a test file that mocked ends, `bun test` goes through the modules of every test file that its process has run (evictModulesAndTheirImporters() in src/jsc/bindings/BunPlugin.cpp): the more
+// test files a process has run, the longer the next one takes. So a run deals its test files to eight workers, from the first file on. A worker keeps one realm for its files, as a run of one
+// process does. The compiled run is still one build, of every test file: its workers take no work away, they share it out.
+const inWorkers = ["--parallel=8", "--no-isolate", "--parallel-delay=0"];
+
+// How many cases give each answer under `bun test`. A number that changes is a change of what `bun test` does where two factories run at once.
+const howManyGiveEachAnswer = {
+  helper: {
+    "first | second with first": 301,
+    "first | second with real first": 130,
+    "first | second with real first ahead of the gate": 42,
+    "first | second with over saw first": 4,
+    "first | second with over saw real first": 14,
+    "first | second threw TypeError": 10,
+    "threw the first factory fails | second with threw the first factory fails": 61,
+    "threw the first factory fails | second with real first": 41,
+  },
+  test: {
+    "first | second with first": 314,
+    "first | second with real first": 113,
+    "first | second with real first ahead of the gate": 42,
+    "first | second with over saw first": 6,
+    "first | second with over saw real first": 12,
+    "first | second threw TypeError": 14,
+    "threw the first factory fails | second with threw the first factory fails": 65,
+    "threw the first factory fails | second with real first": 37,
+  },
+};
+
+async function said(dir: string, ...flags: string[]) {
+  const isCompiled = flags.includes("--aot");
+  const env = {
+    ...bunEnv,
+    NO_COLOR: "1",
+    // A thread that reads the texts may come behind what a case waits for: plain Bun then has two answers.
+    BUN_FEATURE_FLAG_DISABLE_ASYNC_TRANSPILER: isCompiled ? "0" : "1",
+    // With it a compiled run says that it hands on one program, and of how many test files.
+    ...(isCompiled && { BUN_DEBUG_TEST_AOT_WORDS: "TestRunSaysItsForm" }),
+  };
+  // The workers hold nearly all the memory of a run: what they hold counts as the run's own, and is held to the limit of ./memory-limit.ts.
+  const hasWorkers = true;
+  const command = [bunExe(), "test", ...flags, ...inWorkers, "./t"];
+  const { stdout, stderr, exitCode } = await run(command, dir, env, undefined, hasWorkers);
+  // What a run that did not end well says beside the answers, the passes and the names of the test files.
+  if (exitCode !== 0) {
+    const beside = stderr.split("\n").filter(line => !/^(\| |\(pass\) |t\/|$)/.test(line));
+    console.error(`bun ${command.slice(1).join(" ")} ended with ${exitCode}:\n${beside.slice(-200).join("\n")}`);
   }
-  return lines;
+  // A run with workers hands on what they print by its own standard error.
+  const lines = [...(stdout + "\n" + stderr).matchAll(/^\| (\S+): (.*)$/gm)];
+  const count = (found: RegExp) => Number(found.exec(stderr)?.[1]);
+  return {
+    answers: new Map(lines.map(([, name, answer]) => [name, answer])),
+    ran: {
+      lines: lines.length,
+      pass: count(/^ *(\d+) pass$/m),
+      fail: count(/^ *(\d+) fail$/m),
+      exitCode,
+      ...(isCompiled && { compiled: count(/^AOT test run \| one program \| test files (\d+)$/m) }),
+    },
+  };
 }
 
 /** The cases whose second factory is written there: the test or the helper. */
@@ -160,12 +210,27 @@ ${asks === "package" ? `  const settled = await Promise.race([second.then(() => 
 
   const dir = tempDir("aot-mock-factories", files);
   afterAll(() => dir[Symbol.dispose]());
+  // The limit is for a debug build on few processors: the case takes 139 s on two and 277 s on one, and the default there is 270 s (./default-timeout.ts).
   test("what each case prints", async () => {
-    const [plain, compiled] = await Promise.all([said(String(dir), "./t"), said(String(dir), "--aot", "./t")]);
-    expect(plain.size).toBe(numberOfCases);
-    const report = [...plain]
-      .filter(([name, expected]) => compiled.get(name) !== expected)
-      .map(([name, expected]) => `${name}: ${expected} > ${compiled.get(name) ?? "nothing"}`);
+    // One after the other: with its workers each run keeps the processors busy by itself, and at once the two would only hold more memory.
+    const [plain, compiled] = [await said(String(dir)), await said(String(dir), "--aot")];
+    expect(plain.answers.size).toBe(numberOfCases);
+    // The import of the test gives what the first factory ends with, whatever the second factory finds.
+    const ofTheTest = (name: string) => (name.endsWith("-fails") ? "threw the first factory fails" : "first");
+    const givenAnother = [...plain.answers].filter(([name, all]) => !all.startsWith(`${ofTheTest(name)} | second `));
+    expect(givenAnother).toEqual([]);
+    const report = [...plain.answers]
+      .filter(([name, expected]) => compiled.answers.get(name) !== expected)
+      .map(([name, expected]) => `${name}: ${expected} > ${compiled.answers.get(name) ?? "nothing"}`);
     expect(report).toEqual([]);
+    const howMany: Record<string, number> = {};
+    for (const answer of plain.answers.values()) howMany[answer] = (howMany[answer] ?? 0) + 1;
+    expect(howMany).toEqual(howManyGiveEachAnswer[placeOfSecondFactory]);
+    // Every test file ran once and passed, the compiled ones as one program, and no run ended with an error of its own or by a signal.
+    const whole = { lines: numberOfCases, pass: numberOfCases, fail: 0, exitCode: 0 };
+    expect({ plain: plain.ran, compiled: compiled.ran }).toEqual({
+      plain: whole,
+      compiled: { ...whole, compiled: numberOfCases },
+    });
   }, 600_000);
 }

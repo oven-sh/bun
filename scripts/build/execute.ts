@@ -468,7 +468,7 @@ export async function build(
     if (options.explain) progress.print(`explain: ${graph.description(task.edge)}: ${task.expected}\n`);
     const { queue } = pools.get(task.edge.pool)!;
     let lo = 0;
-    for (let hi = queue.length; lo < hi; ) {
+    for (let hi = queue.length; lo < hi;) {
       const mid = (lo + hi) >> 1;
       if (before(task, queue[mid]!)) lo = mid + 1;
       else hi = mid;
@@ -934,7 +934,7 @@ function killTrees(commands: Iterable<ChildProcess>, signal: NodeJS.Signals, sig
   try {
     // Stopped, they start nothing behind the back of the search. One that is in fork() finishes that before it
     // stops, so the last search begins after all were seen stopped. Each has the processor to wait for first.
-    for (let stopped = false, most = 0, idle = 0; ; ) {
+    for (let stopped = false, most = 0, idle = 0; ;) {
       const wereStopped = stopped;
       for (const pid of pids) {
         if (onward.has(pid)) continue;

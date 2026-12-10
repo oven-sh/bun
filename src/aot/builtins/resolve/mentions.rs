@@ -1351,6 +1351,7 @@ impl Resolver<'_, '_> {
                 }
                 let Some(member) = self.find_named_member(holder, name) else {
                     self.note_name_that_tests_may_lay_above(holder.path.id, name);
+                    self.note_thread_global_in_pattern(holder.path.id, name);
                     continue;
                 };
                 self.mention(member.id);

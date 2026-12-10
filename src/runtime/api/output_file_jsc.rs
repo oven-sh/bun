@@ -23,10 +23,10 @@ use crate::webcore::blob::store::{Bytes, Data, StoreExt as _};
 use crate::webcore::blob::{BlobContentType, SizeType as BlobSizeType, Store as BlobStore};
 
 #[inline]
-fn init_blob_with_mime(bytes: Box<[u8]>, mime: MimeType, global_this: &JSGlobalObject) -> Blob {
+fn init_blob_with_mime(bytes: Box<[u8]>, mime: &MimeType, global_this: &JSGlobalObject) -> Blob {
     Blob {
         size: Cell::new(bytes.len() as BlobSizeType),
-        content_type: JsCell::new(BlobContentType::from_mime(&mime)),
+        content_type: JsCell::new(BlobContentType::from_mime(mime)),
         store: JsCell::new((!bytes.is_empty()).then(|| {
             let data = Data::Bytes(Bytes::init(bytes.into_vec()));
             RefPtr::new(BlobStore::new(data))
@@ -86,7 +86,7 @@ impl OutputFileJsc for OutputFile {
                 .to_js(global_object)
             }
             OutputFileValue::Buffer { bytes } => {
-                let blob = init_blob_with_mime(bytes, mime, global_object);
+                let blob = init_blob_with_mime(bytes, &mime, global_object);
 
                 let path: Box<[u8]> = match owned_pathname {
                     Some(p) => Box::from(p),
@@ -133,7 +133,7 @@ impl OutputFileJsc for OutputFile {
                 )?;
                 Ok(Blob::init_with_store(file_blob, global_this))
             }
-            OutputFileValue::Buffer { bytes } => Ok(init_blob_with_mime(bytes, mime, global_this)),
+            OutputFileValue::Buffer { bytes } => Ok(init_blob_with_mime(bytes, &mime, global_this)),
             OutputFileValue::Noop => {
                 // SAFETY: filtered out by the early-out match above.
                 unreachable!()

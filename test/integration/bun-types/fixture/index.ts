@@ -333,6 +333,11 @@ Bun.fetch.preconnect("bun.sh");
 
 new Uint8Array().toBase64();
 
+expectType(new Uint8Array(8).setFromBase64("aGVsbG8=")).is<{ read: number; written: number }>();
+new Uint8Array(8).setFromBase64("aGVsbG8=", { alphabet: "base64url", lastChunkHandling: "strict" });
+// @ts-expect-error The second parameter is the options object. There is no offset.
+new Uint8Array(8).setFromBase64("aGVsbG8=", 2);
+
 Bun.fetch("", {
   proxy: "",
   s3: {
@@ -472,3 +477,10 @@ controller.signal.addEventListener("abort", event => {
 controller.signal.removeEventListener("abort", event => {
   expectType(event).is<Event>();
 });
+
+expectType(Bun.escapeHTML(42n)).is<string>();
+// @ts-expect-error symbols cannot be converted to strings
+Bun.escapeHTML(Symbol.iterator);
+
+// @ts-expect-error - a ShellPromise has no `stdin`; a command takes its stdin from a `<` redirect
+Bun.$`cat`.stdin;

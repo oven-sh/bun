@@ -666,7 +666,7 @@ declare module "bun" {
           chromeDevToolsAutomaticWorkspaceFolders?: boolean;
         };
 
-    type HTTPMethod = "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS";
+    type HTTPMethod = "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS" | "CONNECT" | "TRACE";
 
     type Handler<Req extends Request, S, Res> = (request: Req, server: S) => MaybePromise<Res>;
 
@@ -951,13 +951,13 @@ declare module "bun" {
        *
        * @default false
        */
-      reusePort?: boolean;
+      reusePort?: boolean | undefined;
 
       /**
        * Whether the `IPV6_V6ONLY` flag should be set.
        * @default false
        */
-      ipv6Only?: boolean;
+      ipv6Only?: boolean | undefined;
 
       /**
        * Also listen for HTTP/3 (QUIC) on the same port. Requires {@link tls}.
@@ -1311,6 +1311,9 @@ declare module "bun" {
 
     /**
      * The hostname the server is listening on. Does not include the port.
+     *
+     * When no `hostname` option was given, the server listens on all
+     * interfaces and this is `"localhost"`.
      *
      * This is `undefined` when the server is listening on a unix socket.
      *

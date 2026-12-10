@@ -360,3 +360,19 @@ expectType<Bun.SQL.ContextCallbackResult<unknown>>;
 declare const aSqlInstance: Bun.SQL;
 expectType(aSqlInstance.options.host).is<string | undefined>(); // property exists in postgres/mysql/mariadb options
 expectType(aSqlInstance.options.safeIntegers).is<boolean | undefined>(); // property exits in sqlite options
+
+{
+  // A transaction that returns queries resolves to their results: the runtime awaits each element of the array.
+  // Not destructured: a binding pattern makes `const T` a mutable tuple, which resolved to results before too.
+  const results = await sql.begin(async tx => [tx<[1]>`INSERT`, tx<{ id: number }[]>`UPDATE`]);
+  expectType(results).is<readonly [[1] & Bun.SQL.ResultMetadata, { id: number }[] & Bun.SQL.ResultMetadata]>();
+  expectType(results[0].count).is<number>();
+  // A transaction that returns a result resolves to the result itself.
+  expectType(await sql.begin(async tx => await tx<any[]>`SELECT 1`)).is<any[] & Bun.SQL.ResultMetadata>();
+  expectType(await sql.begin(async tx => await tx<{ id: number }[]>`SELECT 1`)).is<
+    { id: number }[] & Bun.SQL.ResultMetadata
+  >();
+  await sql.begin(async tx => {
+    expectType(await tx.savepoint(async sp => await sp<any[]>`SELECT 1`)).is<any[] & Bun.SQL.ResultMetadata>();
+  });
+}

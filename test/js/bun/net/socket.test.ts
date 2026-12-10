@@ -78,7 +78,7 @@ describe.concurrent("socket", () => {
         data,
         connectError,
       },
-    } as any).then(
+    }).then(
       () => null,
       error => errorShape(error),
     );
@@ -112,7 +112,7 @@ describe.concurrent("socket", () => {
             close,
             data,
           },
-        } as any);
+        });
         Bun.gc(true);
         // The peer end is already closed, so the adopted fd reads EOF and closes.
         await closed.promise;
@@ -1262,7 +1262,7 @@ it.concurrent.skipIf(isWindows)(
           close,
           data,
         },
-      } as any);
+      });
       Bun.gc(true);
       await opened.promise;
       closeSync(client);

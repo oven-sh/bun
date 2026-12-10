@@ -2585,13 +2585,26 @@ pub(crate) fn inject(
                     }
                 },
             };
-            if let Err(e) = prepare_for_native_code(&mut template, anywhere.is_some()) {
-                bun_core::pretty_errorln!("Error making room for compiled C code: {}", e);
-                return None;
+            let prepare = |template: &mut FileBytes, is_wanted: bool| {
+                let result = prepare_for_native_code(template, is_wanted);
+                if let Err(e) = &result {
+                    bun_core::pretty_errorln!("Error making room for compiled C code: {}", e);
+                }
+                result.ok()
+            };
+            // No cut takes the room of segments that are there.
+            let holds_room = anywhere.is_none()
+                && additions.others_may_add_native_code()
+                && prepare_for_native_code(&mut template, true).is_ok();
+            if !holds_room {
+                prepare(&mut template, anywhere.is_some())?;
             }
             let symbols = additions.symbols;
             if !additions.edit_template(&mut template) {
                 return None;
+            }
+            if holds_room {
+                prepare(&mut template, false)?;
             }
             let mut macho_file = match bun_macho::MachoFile::over(template) {
                 Ok(f) => f,

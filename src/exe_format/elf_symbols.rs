@@ -475,6 +475,7 @@ pub fn symbols_tail(
     mut read: impl FnMut(u64, &mut [u8]) -> bool,
     table: &[u8],
     image_offset: u64,
+    native_code_address: Option<u64>,
 ) -> Option<SymbolsTail> {
     let mut header = [0u8; size_of::<Elf64_Ehdr>()];
     if !read(0, &mut header) || validate_elf64_le(&header).is_err() {
@@ -514,7 +515,11 @@ pub fn symbols_tail(
     let count = symbols.len();
     let symbol_names = symbols.names;
     let code = symbols.code_address(bun_address, image_offset)?;
-    let code_bytes = symbols.code_size as u64;
+    // Native code need not have a frame pointer.
+    let code_bytes = match native_code_address {
+        Some(address) => address.saturating_sub(code),
+        None => symbols.code_size as u64,
+    };
 
     let symtab_size = SYMBOL_ENTRY_SIZE * (count + 1);
     let own_size = own_symbols
@@ -704,7 +709,7 @@ pub(crate) mod tests {
 
     fn create_tail(elf: &[u8], table: &[u8]) -> Option<SymbolsTail> {
         let read = |offset: u64, out: &mut [u8]| read_at(elf, offset, out);
-        symbols_tail(elf.len() as u64, read, table, IMAGE_OFFSET)
+        symbols_tail(elf.len() as u64, read, table, IMAGE_OFFSET, None)
     }
 
     fn append_symbols(elf: &[u8], table: &[u8]) -> Option<Vec<u8>> {
@@ -1084,7 +1089,7 @@ pub(crate) mod tests {
                 read_count += 1;
                 read_count - 1 != failing_read && read_at(&elf, offset, out)
             };
-            symbols_tail(elf.len() as u64, read, &table, IMAGE_OFFSET)
+            symbols_tail(elf.len() as u64, read, &table, IMAGE_OFFSET, None)
         };
         for failing_read in 0..3 {
             assert!(create_tail_with_failing_read(failing_read).is_none());

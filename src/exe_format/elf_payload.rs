@@ -8,7 +8,8 @@ use crate::elf::{
     SHF_TLS, SHT_NOBITS, read_ehdr, validate_elf64_le, write_u64_le,
 };
 use crate::elf_program_headers::{
-    PAYLOAD_SEGMENT_COUNT, PT_BUN_PAYLOAD, PT_NULL, find_reserved_segment,
+    PAYLOAD_SEGMENT_COUNT, PT_BUN_PAYLOAD, SEGMENT_COUNT_WITHOUT_NATIVE_CODE, find_payload_headers,
+    find_reserved_segment,
 };
 use crate::mapped_file::{ReadOnce, TemplateBytes};
 use crate::native_code::{NativeCode, offset_behind_payload};
@@ -306,9 +307,7 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
         let aligned_size = align_up(content_size, page_size);
 
         let place = match self.find_payload_span(ehdr, &bun_section, page_size)? {
-            Some((header_index, span)) => {
-                self.place_over_span(ehdr, header_index, span, aligned_size)?
-            }
+            Some((headers, span)) => self.place_over_span(ehdr, headers, span, aligned_size)?,
             None => self.place_on_linked_segments(ehdr, &bun_section, aligned_size, page_size)?,
         };
         let PayloadPlace {
@@ -327,6 +326,10 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
                     && code.end <= native_at
             });
         let has_code = code_in_section.is_some() || native.is_some();
+        let segment_count = match native {
+            Some(_) => PAYLOAD_SEGMENT_COUNT,
+            None => SEGMENT_COUNT_WITHOUT_NATIVE_CODE,
+        };
         let header_write = |index: usize, header: Elf64_Phdr| ProgramHeaderWrite {
             file_offset: ehdr.e_phoff + (index * size_of::<Elf64_Phdr>()) as u64,
             header,
@@ -337,7 +340,7 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
             let linked_size = mapping.address - mapping.header.p_vaddr;
             if linked_size == 0 {
                 spare_headers.start = mapping.header_index;
-            } else if spare_headers.len() >= PAYLOAD_SEGMENT_COUNT {
+            } else if spare_headers.len() >= segment_count {
                 let linked = Elf64_Phdr {
                     p_filesz: linked_size,
                     p_memsz: linked_size,
@@ -361,7 +364,7 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
             .clone()
             .map(|index| header_write(index, Elf64_Phdr::ZEROED))
             .collect();
-        if has_code && has_own_segment && spare_headers.len() >= PAYLOAD_SEGMENT_COUNT {
+        if has_code && has_own_segment && spare_headers.len() >= segment_count {
             let pieces = mapping.split(code_in_section.as_ref(), native, native_at);
             for (write, header) in header_writes.iter_mut().zip(pieces) {
                 write.header = header;
@@ -467,13 +470,13 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
         })
     }
 
-    /// The header that spans a payload with compiled code from an earlier build (`split`), and its index.
+    /// The header that spans a payload with compiled code from an earlier build (`split`), and where it and its pieces are.
     fn find_payload_span(
         &self,
         ehdr: Elf64_Ehdr,
         bun_section: &BunSectionInfo,
         page_size: u64,
-    ) -> Result<Option<(usize, Elf64_Phdr)>, ElfError> {
+    ) -> Result<Option<(Range<usize>, Elf64_Phdr)>, ElfError> {
         let phdr_size = size_of::<Elf64_Phdr>();
         let headers: Vec<Elf64_Phdr> = usize::try_from(ehdr.e_phoff)
             .ok()
@@ -486,45 +489,29 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
             .chunks_exact(phdr_size)
             .map(read_struct::<Elf64_Phdr>)
             .collect();
-        let Some(header_index) = headers
-            .iter()
-            .position(|header| header.p_type == PT_BUN_PAYLOAD)
-        else {
+        let Some(of_payload) = find_payload_headers(&headers) else {
             return Ok(None);
         };
-        let span = headers[header_index];
-        let span_end = span
-            .p_vaddr
+        let span = headers[of_payload.start];
+        span.p_vaddr
             .checked_add(span.p_memsz)
             .ok_or(ElfError::InvalidElfFile)?;
-        let pieces = header_index + 1..header_index + PAYLOAD_SEGMENT_COUNT;
-        let is_piece = |header: &Elf64_Phdr| {
-            header.p_type == PT_NULL
-                || (header.p_type == PT_LOAD
-                    && header.p_vaddr >= span.p_vaddr
-                    && header
-                        .p_vaddr
-                        .checked_add(header.p_filesz)
-                        .is_some_and(|end| end <= span_end))
-        };
         let spans_section = span.p_vaddr == bun_section.vaddr
             && span.p_offset == bun_section.file_offset
             && span.p_filesz == span.p_memsz
             && bun_section.size.checked_next_multiple_of(page_size) == Some(span.p_filesz);
-        let is_followed_by_pieces = headers
-            .get(pieces.clone())
-            .is_some_and(|pieces| pieces.iter().all(is_piece));
+        let is_followed_by_pieces = of_payload.len() >= SEGMENT_COUNT_WITHOUT_NATIVE_CODE;
         // Nothing is mapped past the payload, so a longer one runs into no other mapping.
         let is_highest = headers.iter().enumerate().all(|(index, header)| {
             header.p_type != PT_LOAD
-                || pieces.contains(&index)
+                || of_payload.contains(&index)
                 || header
                     .p_vaddr
                     .checked_add(header.p_memsz)
                     .is_some_and(|end| end <= span.p_vaddr)
         });
         match spans_section && is_followed_by_pieces && is_highest {
-            true => Ok(Some((header_index, span))),
+            true => Ok(Some((of_payload, span))),
             false => Err(ElfError::BunSectionAlreadyWritten),
         }
     }
@@ -533,7 +520,7 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
     fn place_over_span(
         &self,
         ehdr: Elf64_Ehdr,
-        header_index: usize,
+        spare_headers: Range<usize>,
         span: Elf64_Phdr,
         aligned_size: u64,
     ) -> Result<PayloadPlace, ElfError> {
@@ -553,10 +540,10 @@ impl<D: core::ops::DerefMut<Target = [u8]>> ElfFile<D> {
             mapping: PayloadMapping {
                 address: span.p_vaddr,
                 file_offset: span.p_offset,
-                header_index,
+                header_index: spare_headers.start,
                 header,
             },
-            spare_headers: header_index..header_index + PAYLOAD_SEGMENT_COUNT,
+            spare_headers,
             tail,
         })
     }
@@ -827,6 +814,7 @@ mod tests {
 
     use super::*;
     use crate::cut_model::{CutCapacity, RemovableBytes};
+    use crate::elf_program_headers::ProgramHeaderTable;
     use crate::elf_ranges::tests::{HEADERS_WITH_ONE_CUT, limit_header_room, toy_elf};
     use crate::elf_ranges::{cut_model, remove_ranges, reserve_payload_segments};
     use crate::image::{AddressRange, Architecture, ImageEditor, ImageError};
@@ -1249,6 +1237,54 @@ mod tests {
             assert!(write(&alone, Some(code)) == both);
             let plain = write_in_pieces(&template, &payload).0.unwrap();
             assert!(write_in_pieces(&both, &payload).0.unwrap() == plain);
+        }
+    }
+
+    /// As a build has left it that has known of no native code.
+    fn without_headers_for_native_code(elf: &[u8], first: usize) -> Vec<u8> {
+        let mut elf = elf.to_vec();
+        let mut table = ProgramHeaderTable::read(&elf, &read_ehdr(&elf)).unwrap();
+        let spare = first + SEGMENT_COUNT_WITHOUT_NATIVE_CODE..first + PAYLOAD_SEGMENT_COUNT;
+        table.headers.drain(spare);
+        table.write(&mut elf).unwrap();
+        elf
+    }
+
+    #[test]
+    fn fewer_headers_do_for_a_payload_without_native_code() {
+        for architecture in ARCHITECTURES {
+            let mut template = template(architecture);
+            assert_eq!(reserve_payload_segments(&mut template), Ok(true));
+            let page = page_size(&template);
+            let (payload, code) = (create_payload(4 * page), page - 8..3 * page - 8);
+            let native = NativeCode {
+                bytes: &payload,
+                code: page,
+                data: 3 * page,
+                end: 9 * page,
+            };
+            let first = find_reserved_segment(&template).unwrap().header_index;
+            let written = write_with_code(&template, &payload, code.clone());
+            for full in [&template, &written] {
+                let mut old = without_headers_for_native_code(full, first);
+                let again = write_with_code(&old, &payload, code.clone());
+                assert!(again == without_headers_for_native_code(&written, first));
+
+                let mut copy = old.clone();
+                let elf = ElfFile::over(TemplateBytes::Kept(&mut copy)).unwrap();
+                let pieces = elf.bun_section_in_pieces(&[&payload], None, Some(native));
+                let whole = concatenate(pieces.unwrap());
+                let (_, segment) = *load_segments(&whole).last().unwrap();
+                assert_eq!(segment.p_vaddr, find_section(&whole, b".bun").sh_addr);
+
+                let (mut trimmed, mut expected) = (old.clone(), full.clone());
+                remove_text_pages(&mut trimmed);
+                remove_text_pages(&mut expected);
+                assert!(trimmed == expected);
+
+                assert_eq!(reserve_payload_segments(&mut old), Ok(true));
+                assert!(old == *full);
+            }
         }
     }
 

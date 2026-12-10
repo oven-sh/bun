@@ -425,9 +425,15 @@ fn write_pieces<'a>(
     Ok((size, size - bytes_kept))
 }
 
-fn append_elf_symbols(file: &bun_sys::File, size: u64, symbols: ImageSymbols<'_>) -> bool {
+fn append_elf_symbols(
+    file: &bun_sys::File,
+    size: u64,
+    symbols: ImageSymbols<'_>,
+    native_code_address: Option<u64>,
+) -> bool {
     let read_at = |offset: u64, out: &mut [u8]| matches!(file.pread_all(out, offset), Ok(count) if count == out.len());
-    let Some(tail) = symbols_tail(size, read_at, symbols.table, symbols.image_offset) else {
+    let (table, image_offset) = (symbols.table, symbols.image_offset);
+    let Some(tail) = symbols_tail(size, read_at, table, image_offset, native_code_address) else {
         return false;
     };
     tail.write(|offset, bytes| file.pwrite_all(bytes, offset as i64).is_ok())
@@ -469,18 +475,12 @@ pub(crate) fn write_elf(
     let mut elf = ElfFile::over(template).map_err(Template)?;
     elf.normalize_interpreter();
     let (length, page) = (payload.len() as u64, elf.segment_alignment());
-    let native = match payload.native.is_empty() {
+    let native_code_address = match payload.native.is_empty() {
         true => None,
-        false => {
-            let address = elf.native_code_address(length).map_err(Elf)?;
-            Some(
-                payload
-                    .native
-                    .place(address, page, &[])
-                    .map_err(NativeCode)?,
-            )
-        }
+        false => Some(elf.native_code_address(length).map_err(Elf)?),
     };
+    let native = native_code_address.map(|address| payload.native.place(address, page, &[]));
+    let native = native.transpose().map_err(NativeCode)?;
     let made_for = payload.address_of_image_outside_graph();
     if let Some(image) = payload.image_range() {
         // An image that is written for its address shares its pages with the file: nothing is written to them at start.
@@ -500,7 +500,7 @@ pub(crate) fn write_elf(
     }
     let (size, _) = written?;
     let has_symbols = symbols.is_some_and(|symbols| match &native {
-        None => append_elf_symbols(file, size, symbols),
+        None => append_elf_symbols(file, size, symbols, None),
         Some(native) => (native.symbol_table(Some(symbols), length, page)).is_some_and(|table| {
             let (table, image_offset) = (&table[..], 0);
             append_elf_symbols(
@@ -510,6 +510,7 @@ pub(crate) fn write_elf(
                     table,
                     image_offset,
                 },
+                native_code_address,
             )
         }),
     });

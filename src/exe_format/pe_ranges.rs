@@ -167,12 +167,15 @@ pub(crate) fn make_room_behind_section(
 }
 
 /// Ahead of a cut: takes out the `NativeCode` of an earlier build. With `keeps_slots` there are sections in its place, so that no cut
-/// takes their slots.
+/// takes their slots, if there are as many.
 pub fn prepare_for_native_code(pe: &mut Vec<u8>, keeps_slots: bool) -> Result<(), Error> {
     let layout = PEFile::layout_of(pe)?;
     let mut file = PEFile::from_layout(core::mem::take(pe), layout);
     let result = match keeps_slots {
-        true => file.add_sections_for_native_code(),
+        true => match file.add_sections_for_native_code() {
+            Err(pe::Error::InsufficientHeaderSpace | pe::Error::TooManySections) => Ok(()),
+            result => result,
+        },
         false => file.remove_native_code(),
     };
     *pe = core::mem::take(&mut file.data);

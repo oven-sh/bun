@@ -6,7 +6,7 @@ use core::ops::Range;
 
 use crate::image::Architecture;
 use crate::native_code::NativeCode;
-use crate::pe_ranges::{find_function_table, read_headers};
+use crate::pe_ranges::{effective_virtual_size, find_function_table, read_headers};
 use crate::pe_unwind::RECORD;
 use bun_sort::SortByNumber;
 
@@ -630,7 +630,8 @@ impl PEFile {
                 && last.name == name
                 && front.iter().all(|section| lies_in_front(section, &last))
             {
-                let (position, size) = (front.len(), last.size_of_raw_data.min(last.virtual_size));
+                let size = last.size_of_raw_data.min(effective_virtual_size(&last));
+                let position = front.len();
                 let bytes = (self.data.get(last.pointer_to_raw_data as usize..))
                     .and_then(|rest| rest.get(..size as usize));
                 taken.insert(0, (last, bytes.ok_or(Error::OutOfBounds)?.to_vec()));
@@ -664,7 +665,7 @@ impl PEFile {
             let section = PayloadSection {
                 name: old.name,
                 characteristics: old.characteristics,
-                range: 0..old.virtual_size,
+                range: 0..effective_virtual_size(&old),
             };
             let new = self.append_sections(&[section], [&bytes, &[]], bytes.len() as u32)?;
             let by = new.address.wrapping_sub(old.virtual_address);

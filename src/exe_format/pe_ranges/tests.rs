@@ -1816,6 +1816,36 @@ fn slots_for_native_code_outlast_a_program_without_any() {
 }
 
 #[test]
+fn slots_that_are_not_there_are_not_kept() {
+    let template = toy_with_sections(94, 2 * PAGE);
+    let mut prepared = template.clone();
+    prepare_for_native_code(&mut prepared, true).unwrap();
+    assert!(
+        write_program(&prepared, b"payload", None) == write_program(&template, b"payload", None)
+    );
+}
+
+#[test]
+fn last_section_without_virtual_size_moves_behind_native_code() {
+    let template = toy_with_exception_directory(IMAGE_FILE_MACHINE_AMD64, 3);
+    let (file, mut edited) = (PEFile::init(&template).unwrap(), template.clone());
+    let last = *headers(&template).sections.last().unwrap();
+    let header =
+        file.section_headers_offset + size_of::<SectionHeader>() * (file.num_sections as usize - 1);
+    let without = SectionHeader {
+        virtual_size: 0,
+        ..last
+    };
+    crate::write_struct(&mut edited[header..], &without);
+    let written = with_native_code(&edited, b"payload", None);
+    let moved = *headers(&written).sections.last().unwrap();
+    assert_eq!(
+        (moved.name, { moved.size_of_raw_data }),
+        (last.name, { last.size_of_raw_data })
+    );
+}
+
+#[test]
 fn native_code_follows_a_payload_with_code_and_has_its_row() {
     // The payload ends with its page, and one of the tables does.
     let (payload, code) = (vec![7; 7 * PAGE as usize - 8], pages_of_payload(2, 5));

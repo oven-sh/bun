@@ -876,6 +876,27 @@ fn cuts_leave_room_for_the_segments_of_code() {
 }
 
 #[test]
+fn empty_segments_hold_the_room_for_native_code() {
+    for architecture in [Architecture::X86_64, Architecture::Aarch64] {
+        let template = toy_macho(architecture);
+        let mut held = template.clone();
+        prepare_for_native_code(&mut held, true).unwrap();
+        assert!(cut_model(&held).max_cuts() + 3 <= cut_model(&template).max_cuts());
+        remove_ranges(&mut held, &[cut(3, 5)]).unwrap();
+        prepare_for_native_code(&mut held, false).unwrap();
+
+        let mut expected = template.clone();
+        remove_ranges(&mut expected, &[cut(3, 5)]).unwrap();
+        let program = create_program(4);
+        let [held, expected] = [held, expected].map(|it| write_program(&it, &program, None));
+        assert_eq!(read_segment_names(&held), read_segment_names(&expected));
+        assert!(read_payload(&held) == read_payload(&expected));
+        assert_eq!(unchanged_contents(&held), unchanged_contents(&expected));
+        assert_ad_hoc_signature(&held);
+    }
+}
+
+#[test]
 fn executable_with_code_is_a_template() {
     let (large, small) = (create_program(9), create_program(4));
     for architecture in [Architecture::X86_64, Architecture::Aarch64] {
@@ -1161,6 +1182,8 @@ fn native_code_follows_a_payload_that_is_split() {
         assert_eq!(read_payload(&without).0, program);
         let plain = write(&template, None);
         assert_eq!(segments(&write(&plain, Some(native))), expected);
+        let longer = [&template[..], b"what no segment holds"].concat();
+        assert!(write(&longer, Some(native)) == both);
     }
 }
 

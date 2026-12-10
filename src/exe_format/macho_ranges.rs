@@ -343,6 +343,12 @@ pub fn prepare_for_native_code(
     if !had_them && !is_wanted {
         return Ok(());
     }
+    let parsed = parse(macho)?;
+    let linkedit = &parsed.segments[parsed.linkedit].command;
+    let linkedit_end = linkedit.fileoff.saturating_add(linkedit.filesize);
+    if linkedit_end < macho.len() as u64 {
+        macho.truncate(linkedit_end as usize);
+    }
     join_payload(macho, OldSignature::Kept)?;
     let parsed = parse(macho)?;
     let old_count = if had_them { NATIVE_SEGMENTS.len() } else { 0 };

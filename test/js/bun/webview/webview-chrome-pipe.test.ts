@@ -10,7 +10,8 @@
 // scenario prints one JSON value; `outcome()` turns a promise into
 // { resolved } or { rejected: message }.
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
+import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 const fixture = join(import.meta.dir, "fake-chrome-fixture.ts");
@@ -38,10 +39,10 @@ const prelude = /* js */ `
   const big = ${BIG};
 `;
 
-async function runScenario(body: string): Promise<unknown> {
+async function runScenario(body: string, env: Record<string, string | undefined> = {}): Promise<unknown> {
   await using proc = Bun.spawn({
     cmd: [bunExe(), "-e", prelude + body],
-    env: bunEnv,
+    env: { ...bunEnv, ...env },
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -500,6 +501,536 @@ test.concurrent("bun test --isolate retires the transport with the file that spa
   expect(stderr).toContain(" 2 pass");
   expect(exitCode).toBe(0);
 });
+
+// Without `dataStore.directory` the runtime makes a `--user-data-dir` under
+// the temp dir (BUN_TMPDIR here) for the browser it spawns. That directory
+// goes with the browser: when the browser is gone while bun keeps running
+// (`closeAll()`, a crash, `bun test --isolate` moving on), and at process exit
+// for a browser still up then (the usual case: `close()` leaves it running).
+// Not on Windows: the helpers of a browser that has just ended still hold
+// files of the profile open there, so the directory stays.
+const deletesProfile = isWindows ? test.todo : test.concurrent;
+const profileDirs = (dir: string) => readdirSync(dir).filter(name => name.endsWith(".bun-chrome"));
+
+// Runs in the scenario: the profile directories under BUN_TMPDIR, and a wait for there to be none.
+const profileProbe = /* js */ `
+  import { existsSync, readdirSync, readFileSync } from "node:fs";
+  import { join } from "node:path";
+  const profileDirs = () => readdirSync(process.env.BUN_TMPDIR).filter(name => name.endsWith(".bun-chrome"));
+  const untilNoProfileDirs = async () => {
+    for (const deadline = Date.now() + 10_000; profileDirs().length && Date.now() < deadline; ) await Bun.sleep(10);
+    return profileDirs();
+  };
+`;
+
+deletesProfile("the temporary profile directory is deleted at process exit", async () => {
+  using tmp = tempDir("webview-chrome-profile", {});
+  const result = await runScenario(
+    profileProbe +
+      `
+    const view = newView();
+    await view.navigate("http://fake/");
+    print({ whileRunning: profileDirs().length });
+    view.close();
+  `,
+    { BUN_TMPDIR: String(tmp) },
+  );
+  expect({ result, afterExit: profileDirs(String(tmp)) }).toEqual({
+    result: { whileRunning: 1 },
+    afterExit: [],
+  });
+});
+
+deletesProfile("the temporary profile directory is deleted once closeAll() has reaped its browser", async () => {
+  using tmp = tempDir("webview-chrome-profile", {});
+  const result = await runScenario(
+    profileProbe +
+      `
+    const view = newView();
+    await view.navigate("http://fake/");
+    const whileRunning = profileDirs().length;
+    Bun.WebView.closeAll();
+    print({ whileRunning, afterCloseAll: await untilNoProfileDirs() });
+  `,
+    { BUN_TMPDIR: String(tmp) },
+  );
+  expect({ result, afterExit: profileDirs(String(tmp)) }).toEqual({
+    result: { whileRunning: 1, afterCloseAll: [] },
+    afterExit: [],
+  });
+});
+
+deletesProfile("the temporary profile directory is deleted once a browser that died by itself is reaped", async () => {
+  using tmp = tempDir("webview-chrome-profile", {});
+  const result = await runScenario(
+    profileProbe +
+      `
+    const view = newView();
+    await view.navigate("http://fake/");
+    const whileRunning = profileDirs().length;
+    await outcome(view.evaluate("__fake_exit(0)"));
+    print({ whileRunning, afterDeath: await untilNoProfileDirs() });
+  `,
+    { BUN_TMPDIR: String(tmp) },
+  );
+  expect({ result, afterExit: profileDirs(String(tmp)) }).toEqual({
+    result: { whileRunning: 1, afterDeath: [] },
+    afterExit: [],
+  });
+});
+
+// After the reap a thread of the work pool deletes the profile. An exit at that
+// moment waits for that deletion instead of leaving half of the profile.
+deletesProfile("an exit while a reaped browser's profile is being deleted leaves nothing", async () => {
+  using tmp = tempDir("webview-chrome-profile", {});
+  const result = await runScenario(
+    profileProbe +
+      `
+    backend.argv.push("--profile-files=10000");
+    const view = newView();
+    await view.navigate("http://fake/");
+    const files = join(process.env.BUN_TMPDIR, profileDirs()[0], "Default");
+    const left = () => existsSync(files) ? readdirSync(files).length : 0;
+    const whileRunning = left();
+    Bun.WebView.closeAll();
+    while (left() === whileRunning) await Bun.sleep(1);
+    print({ whileRunning });
+    process.exit(0);
+  `,
+    { BUN_TMPDIR: String(tmp) },
+  );
+  expect({ result, afterExit: profileDirs(String(tmp)) }).toEqual({
+    result: { whileRunning: 100 },
+    afterExit: [],
+  });
+});
+
+// Two ways out delete the profile of a browser that is still up: the exit
+// callback, and the teardown of the VM that the sanitizer lanes ask for with
+// BUN_DESTRUCT_VM_ON_EXIT. Without the teardown the leak check reports the
+// timer that a scenario polls with, so that child opts out of the check.
+const exitArms = {
+  "the exit callback": {
+    BUN_DESTRUCT_VM_ON_EXIT: "0",
+    ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=0"].filter(Boolean).join(":"),
+  },
+  "the teardown of the VM": { BUN_DESTRUCT_VM_ON_EXIT: "1" },
+};
+for (const [arm, env] of Object.entries(exitArms)) {
+  deletesProfile(`${arm} deletes the profile of a browser that is up, or not reaped yet`, async () => {
+    using tmp = tempDir("webview-chrome-profile", { "up/.keep": "", "unreaped/.keep": "" });
+    const run = (dir: string, end: string) =>
+      runScenario(
+        profileProbe +
+          `
+        const view = newView();
+        await view.navigate("http://fake/");
+        print({ whileRunning: profileDirs().length });
+        ${end}
+      `,
+        { ...env, BUN_TMPDIR: join(String(tmp), dir) },
+      );
+    expect({
+      up: await run("up", "view.close();"),
+      unreaped: await run("unreaped", "Bun.WebView.closeAll();"),
+      afterExit: [...profileDirs(join(String(tmp), "up")), ...profileDirs(join(String(tmp), "unreaped"))],
+    }).toEqual({ up: { whileRunning: 1 }, unreaped: { whileRunning: 1 }, afterExit: [] });
+  });
+}
+
+// The temp dir can be a relative path. The directory that the runtime made is
+// the one it deletes, also after the working directory has changed.
+deletesProfile("a relative temp dir and a later process.chdir() delete the same directory", async () => {
+  using tmp = tempDir("webview-chrome-profile", { "tmp/.keep": "", "elsewhere/.keep": "" });
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      prelude +
+        `
+      const { readdirSync } = require("node:fs");
+      const view = newView();
+      await view.navigate("http://fake/");
+      print({ whileRunning: readdirSync("tmp").filter(name => name.endsWith(".bun-chrome")).length });
+      process.chdir("elsewhere");
+      view.close();
+    `,
+    ],
+    cwd: String(tmp),
+    env: { ...bunEnv, BUN_TMPDIR: "tmp" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), stderr, afterExit: profileDirs(join(String(tmp), "tmp")), exitCode }).toEqual({
+    stdout: JSON.stringify({ whileRunning: 1 }),
+    stderr: "",
+    afterExit: [],
+    exitCode: 0,
+  });
+});
+
+// A real browser's helper processes outlive the browser process by a moment
+// and write to the profile on their way out (the network service flushes its
+// cache index). The fake's `--helper` does the same and then stays for a
+// minute, so the directory only stays gone if the helper is killed with the
+// browser. The helper holds the scenario's stdout, so runScenario returns only
+// once the helper is killed; a helper left alive hangs it. BUN_FEATURE_FLAG_NO_ORPHANS,
+// which the sanitizer lanes set, would have the kernel kill the helper with its parent.
+const helperEnv = { BUN_FEATURE_FLAG_NO_ORPHANS: undefined };
+const helperScenarios = {
+  "process exit": [
+    /* js */ `
+    print({ whileRunning });
+    view.close();`,
+    { whileRunning: 1 },
+  ],
+  "process.exit()": [
+    /* js */ `
+    print({ whileRunning });
+    process.exit(0);`,
+    { whileRunning: 1 },
+  ],
+  "closeAll()": [
+    /* js */ `
+    Bun.WebView.closeAll();
+    print({ whileRunning, afterCloseAll: await untilNoProfileDirs() });`,
+    { whileRunning: 1, afterCloseAll: [] },
+  ],
+  "closeAll() and an exit before the reap": [
+    /* js */ `
+    Bun.WebView.closeAll();
+    print({ whileRunning });`,
+    { whileRunning: 1 },
+  ],
+  "the browser dying by itself": [
+    /* js */ `
+    await outcome(view.evaluate("__fake_exit(0)"));
+    print({ whileRunning, afterDeath: await untilNoProfileDirs() });`,
+    { whileRunning: 1, afterDeath: [] },
+  ],
+} as const;
+for (const [name, [body, expected]] of Object.entries(helperScenarios)) {
+  deletesProfile(`a helper that outlives the browser is killed with it on ${name}`, async () => {
+    using tmp = tempDir("webview-chrome-profile", {});
+    const result = await runScenario(
+      profileProbe +
+        `
+    backend.stdout = "inherit";
+    backend.argv.push("--helper");
+    const view = newView();
+    await view.navigate("http://fake/");
+    const whileRunning = profileDirs().length;
+  ` +
+        body,
+      { ...helperEnv, BUN_TMPDIR: String(tmp) },
+    );
+    expect({ result, afterExit: profileDirs(String(tmp)) }).toEqual({ result: expected, afterExit: [] });
+  });
+}
+
+// A spawn that fails after the directory was made (here: no such binary) takes it with it.
+test.concurrent("a failed spawn leaves no profile directory behind", async () => {
+  using tmp = tempDir("webview-chrome-profile", {});
+  const result = await runScenario(
+    profileProbe +
+      `
+    backend.path = ${JSON.stringify(join(String(tmp), "no-such-browser"))};
+    const failed = await outcome(Promise.resolve().then(() => newView()));
+    print({ failed, afterFailure: profileDirs() });
+  `,
+    { BUN_TMPDIR: String(tmp) },
+  );
+  expect(result).toEqual({ failed: { rejected: expect.stringContaining("Failed to spawn Chrome") }, afterFailure: [] });
+});
+
+// A profile directory of the caller's, from `dataStore.directory` or from a
+// `--user-data-dir` in `backend.argv`, is the browser's only one and is kept.
+const callerProfile = {
+  "dataStore.directory": (userDir: string) => /* js */ `
+    const view = new Bun.WebView({ backend, width: 100, height: 100, dataStore: { directory: ${JSON.stringify(userDir)} } });`,
+  "backend.argv": (userDir: string) => /* js */ `
+    backend.argv.push("--user-data-dir=" + ${JSON.stringify(userDir)});
+    const view = newView();`,
+};
+for (const [name, makeView] of Object.entries(callerProfile)) {
+  test.concurrent(`a ${name} profile directory is the browser's only one`, async () => {
+    using tmp = tempDir("webview-chrome-profile", { "profile/.keep": "" });
+    const userDir = join(String(tmp), "profile");
+    const result = await runScenario(
+      profileProbe +
+        makeView(userDir) +
+        `
+      await view.navigate("http://fake/");
+      const flags = await view.evaluate("[...process.execArgv, ...process.argv].filter(a => a.startsWith('--user-data-dir'))");
+      print({ flags, whileRunning: profileDirs().length });
+      view.close();
+    `,
+      { BUN_TMPDIR: String(tmp) },
+    );
+    expect({
+      result,
+      afterExit: profileDirs(String(tmp)),
+      userDirKept: existsSync(join(userDir, "Local State")),
+    }).toEqual({
+      result: { flags: ["--user-data-dir=" + userDir], whileRunning: 0 },
+      afterExit: [],
+      userDirKept: true,
+    });
+  });
+
+  // With a profile of the caller's, closeAll() kills the browser process only,
+  // as before: a helper finishes what it was writing for the page. On Windows
+  // the fake's helper ends with the fake, so there is nothing to see there.
+  test.concurrent.skipIf(isWindows)(`closeAll() leaves the helpers of a ${name} profile to finish`, async () => {
+    using tmp = tempDir("webview-chrome-profile", { "profile/.keep": "" });
+    const userDir = join(String(tmp), "profile");
+    const result = await runScenario(
+      profileProbe +
+        `
+      backend.argv.push("--helper");` +
+        makeView(userDir) +
+        `
+      await view.navigate("http://fake/");
+      const helper = await view.evaluate("__fake_helper_pid()");
+      const pending = outcome(view.evaluate("__fake_no_reply()"));
+      Bun.WebView.closeAll();
+      const closed = await pending;
+      const index = ${JSON.stringify(join(userDir, "Cache", "Cache_Data", "index"))};
+      for (const deadline = Date.now() + 10_000; !existsSync(index) && Date.now() < deadline; ) await Bun.sleep(10);
+      const written = existsSync(index) && readFileSync(index, "utf8");
+      process.kill(helper, "SIGKILL");
+      print({ closed, written });
+    `,
+      { ...helperEnv, BUN_TMPDIR: String(tmp) },
+    );
+    expect({ result, userDirKept: existsSync(join(userDir, "Local State")) }).toEqual({
+      result: { closed: transportLost, written: "late" },
+      userDirKept: true,
+    });
+  });
+}
+
+// A browser with a temporary profile leads a session of its own, so that one
+// kill takes its helpers too. A browser with the caller's profile stays in
+// bun's process group. /proc is how the scenario reads the group and session.
+test.concurrent.skipIf(!isLinux)("only a browser with a temporary profile leaves bun's process group", async () => {
+  using tmp = tempDir("webview-chrome-profile", { "profile/.keep": "" });
+  const ids = /* js */ `
+    import { readFileSync } from "node:fs";
+    const ids = pid => {
+      const [pgrp, session] = readFileSync("/proc/" + pid + "/stat", "utf8").split(") ").pop().split(" ").slice(2, 4).map(Number);
+      return { pgrp, session };
+    };
+  `;
+  const run = (options: string) =>
+    runScenario(
+      ids +
+        `
+      const view = new Bun.WebView({ backend, width: 100, height: 100, ${options} });
+      await view.navigate("http://fake/");
+      const browser = await view.evaluate("process.pid");
+      const theirs = ids(browser), ours = ids(process.pid);
+      print({ leadsSession: theirs.session === browser, leadsGroup: theirs.pgrp === browser, inOurGroup: theirs.pgrp === ours.pgrp });
+      view.close();
+    `,
+      { BUN_TMPDIR: String(tmp) },
+    );
+  expect({
+    temporary: await run(""),
+    callers: await run(`dataStore: { directory: ${JSON.stringify(join(String(tmp), "profile"))} }`),
+  }).toEqual({
+    temporary: { leadsSession: true, leadsGroup: true, inOurGroup: false },
+    callers: { leadsSession: false, leadsGroup: false, inOurGroup: true },
+  });
+});
+
+// Outside bun's process group, a browser that does not act on the EOF of its
+// pipe (here: for 20 s) would outlive a bun that is killed. On Linux the kernel
+// kills it with the thread that spawned it.
+test.concurrent.skipIf(!isLinux)("a browser with a temporary profile does not outlive a killed bun", async () => {
+  using tmp = tempDir("webview-chrome-profile", {});
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      prelude +
+        `
+      backend.argv.push("--exit-delay=20000");
+      const view = newView();
+      await view.navigate("http://fake/");
+      print(await view.evaluate("process.pid"));
+      await new Promise(() => {});
+    `,
+    ],
+    env: { ...bunEnv, BUN_TMPDIR: String(tmp) },
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const reader = proc.stdout.getReader();
+  const browser = Number(new TextDecoder().decode((await reader.read()).value));
+  expect(browser).toBeGreaterThan(0);
+  const alive = () => {
+    try {
+      process.kill(browser, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  expect(alive()).toBe(true);
+  proc.kill("SIGKILL");
+  await proc.exited;
+  for (const deadline = Date.now() + 10_000; alive() && Date.now() < deadline;) await Bun.sleep(10);
+  expect(alive()).toBe(false);
+});
+
+// `bun test --isolate` retires each file's browser as the file finishes, so
+// its profile directory goes at that point, or at exit if the run ends first.
+// `--parallel` ends each worker right after it retires its last file's
+// browser. Each browser has a helper, which holds the stdout of the run: it
+// ends only once every helper is killed.
+// A `bun test` child with three files is up to ten bun processes at once.
+const RUNNER_TIMEOUT = 15_000;
+
+// Serially, a file sees the directory of the file before it go while it runs;
+// with two workers two browsers are up at once, so only the end is checked.
+for (const [flags, atMostWhileRunning] of [
+  [["--isolate"], 1],
+  [["--parallel=2"], 2],
+] as const) {
+  deletesProfile(
+    `bun test ${flags.join(" ")} leaves no profile directory behind`,
+    async () => {
+      const file = /* js */ `
+      import { test, expect } from "bun:test";
+      import { readdirSync } from "node:fs";
+      const backend = {
+        type: "chrome",
+        url: false,
+        path: ${JSON.stringify(bunExe())},
+        argv: [${JSON.stringify(fixture)}, "--exit-delay=20000", "--helper"],
+        stdout: "inherit",
+        stderr: "inherit",
+      };
+      const profileDirs = () => readdirSync(process.env.BUN_TMPDIR).filter(name => name.endsWith(".bun-chrome"));
+      test("opens a view", async () => {
+        const view = new Bun.WebView({ backend, width: 100, height: 100 });
+        await view.navigate("http://fake/" + import.meta.file);
+        let count = profileDirs().length;
+        for (const deadline = Date.now() + 10_000; count > ${atMostWhileRunning} && Date.now() < deadline; ) {
+          await Bun.sleep(10);
+          count = profileDirs().length;
+        }
+        expect(count).toBeLessThanOrEqual(${atMostWhileRunning});
+      });
+    `;
+      using dir = tempDir("webview-isolate-profile", {
+        "a.test.ts": file,
+        "b.test.ts": file,
+        "c.test.ts": file,
+        "tmp/.keep": "",
+      });
+      const tmp = join(String(dir), "tmp");
+      await using proc = Bun.spawn({
+        cmd: [bunExe(), "test", ...flags, "a.test.ts", "b.test.ts", "c.test.ts"],
+        cwd: String(dir),
+        env: { ...bunEnv, ...helperEnv, BUN_TMPDIR: tmp },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(stderr).toContain(" 3 pass");
+      expect(profileDirs(tmp)).toEqual([]);
+      expect(exitCode).toBe(0);
+    },
+    RUNNER_TIMEOUT,
+  );
+}
+
+// With a profile of the caller's, `--isolate` still kills each file's browser
+// as the file finishes. The browsers hold the stdout of the run and outlive
+// their pipe by 20 s, so the run ends in time only if each one was killed.
+test.concurrent(
+  "bun test --isolate kills each file's browser when the profile is the caller's",
+  async () => {
+    const file = /* js */ `
+    import { test, expect } from "bun:test";
+    const backend = {
+      type: "chrome",
+      url: false,
+      path: ${JSON.stringify(bunExe())},
+      argv: [${JSON.stringify(fixture)}, "--exit-delay=20000"],
+      stdout: "inherit",
+      stderr: "inherit",
+    };
+    test("opens a view", async () => {
+      const view = new Bun.WebView({ backend, width: 100, height: 100, dataStore: { directory: process.env.PROFILE } });
+      await view.navigate("http://fake/" + import.meta.file);
+      expect(await view.evaluate("1 + 1")).toBe(2);
+    });
+  `;
+    using dir = tempDir("webview-isolate-profile", {
+      "a.test.ts": file,
+      "b.test.ts": file,
+      "tmp/.keep": "",
+      "profile/.keep": "",
+    });
+    const tmp = join(String(dir), "tmp");
+    const profile = join(String(dir), "profile");
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--isolate", "a.test.ts", "b.test.ts"],
+      cwd: String(dir),
+      env: { ...bunEnv, BUN_TMPDIR: tmp, PROFILE: profile },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain(" 2 pass");
+    expect({ made: profileDirs(tmp), kept: existsSync(join(profile, "Local State")) }).toEqual({
+      made: [],
+      kept: true,
+    });
+    expect(exitCode).toBe(0);
+  },
+  RUNNER_TIMEOUT,
+);
+
+// `bun test --bail` exits from inside a failing test, with its browser still up.
+deletesProfile(
+  "bun test --bail leaves no profile directory behind",
+  async () => {
+    const file = /* js */ `
+    import { test, expect } from "bun:test";
+    const backend = {
+      type: "chrome",
+      url: false,
+      path: ${JSON.stringify(bunExe())},
+      argv: [${JSON.stringify(fixture)}, "--exit-delay=20000"],
+      stderr: "inherit",
+    };
+    test("opens a view and fails", async () => {
+      const view = new Bun.WebView({ backend, width: 100, height: 100 });
+      await view.navigate("http://fake/");
+      expect(1).toBe(2);
+    });
+  `;
+    using dir = tempDir("webview-bail-profile", { "a.test.ts": file, "tmp/.keep": "" });
+    const tmp = join(String(dir), "tmp");
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--bail", "a.test.ts"],
+      cwd: String(dir),
+      env: { ...bunEnv, BUN_TMPDIR: tmp },
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain(" 1 fail");
+    expect(profileDirs(tmp)).toEqual([]);
+    expect(exitCode).toBe(1);
+  },
+  RUNNER_TIMEOUT,
+);
 
 // On POSIX fd 3 and fd 4 are one socket, so losing a single direction is not
 // a state that exists there; on Windows they are two pipes with two failure

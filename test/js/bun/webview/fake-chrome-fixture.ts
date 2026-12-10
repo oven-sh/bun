@@ -6,10 +6,56 @@
 // evaluate() and screenshot(). evaluate() runs the expression in this
 // process, which is how the tests move chosen payloads across the pipes and
 // how they make the fake browser misbehave on cue (the __fake_* globals).
-import { closeSync, readSync, writeSync } from "node:fs";
+import { closeSync, mkdirSync, readSync, writeFileSync, writeSync } from "node:fs";
+import { join } from "node:path";
 
 const COMMANDS = 3;
 const REPLIES = 4;
+
+// The profile directory the runtime hands us (`--user-data-dir=<dir>`). The
+// runtime puts its flag before the script, so it lands in execArgv; a
+// `backend.argv` one comes after the script and lands in argv. A real browser
+// fills the directory; one file is enough for a deletion to have to be recursive.
+const userDataDir = [...process.execArgv, ...process.argv]
+  .find(a => a.startsWith("--user-data-dir="))
+  ?.slice("--user-data-dir=".length);
+if (userDataDir) writeFileSync(join(userDataDir, "Local State"), "{}");
+
+// `--profile-files=<n>`: as many files as a used profile has, in directories
+// of 100, so that a deletion of the profile takes a while.
+const profileFiles = Number(
+  process.argv.find(a => a.startsWith("--profile-files="))?.slice("--profile-files=".length) ?? 0,
+);
+for (let i = 0; userDataDir && i < profileFiles; i++) {
+  const dir = join(userDataDir, "Default", String(Math.floor(i / 100)));
+  if (i % 100 === 0) mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, String(i)), "");
+}
+
+// `--helper`: a child that outlives us, the way Chrome's network service
+// outlives the browser process and writes to the profile on its way out. It
+// writes once we are gone (it reads EOF on the pipe we hold). A real helper
+// then exits by itself. This one stays for a minute, longer than any test
+// waits, and it holds our stdout: a reader of that pipe sees EOF only once the
+// helper has been killed, which makes a kill that misses it visible.
+let helper: Bun.Subprocess | undefined;
+if (userDataDir && process.argv.includes("--helper")) {
+  const cacheDir = join(userDataDir, "Cache", "Cache_Data");
+  helper = Bun.spawn({
+    cmd: [
+      process.execPath,
+      "-e",
+      `await Bun.stdin.text();
+       const fs = require("node:fs");
+       fs.mkdirSync(${JSON.stringify(cacheDir)}, { recursive: true });
+       fs.writeFileSync(${JSON.stringify(join(cacheDir, "index"))}, "late");
+       setTimeout(() => {}, 60_000);`,
+    ],
+    stdin: "pipe",
+    stdout: "inherit",
+    stderr: "ignore",
+  });
+}
 
 // Same bytes as SCREENSHOT_BYTES in the test file.
 const screenshot = Buffer.alloc(100_000);
@@ -54,6 +100,9 @@ let commandsClosed = false;
 Object.assign(globalThis, {
   __fake_exit(code: number): never {
     process.exit(code);
+  },
+  __fake_helper_pid() {
+    return helper?.pid;
   },
   // The command gets no reply, ever.
   __fake_no_reply() {

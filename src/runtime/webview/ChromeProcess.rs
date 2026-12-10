@@ -21,12 +21,11 @@
 use core::ffi::CStr;
 #[cfg(windows)]
 use core::sync::atomic::AtomicU32;
-use core::sync::atomic::{AtomicI32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::io::Write as _;
+use std::sync::Arc;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use bun_core::ZStr;
-use bun_core::{self, CStrList, CStrRef, ZBox, env_var, getenv_z, strings, zstr};
+use bun_core::{self, CStrList, CStrRef, ZBox, ZStr, env_var, getenv_z, handle_oom, strings, zstr};
 #[cfg(windows)]
 use bun_io::{
     BufferedReader, IoEvent, Owner, Pipe, PollTag, ReadResult, StreamingWriter, WriteHandler,
@@ -39,7 +38,9 @@ use bun_paths::{self, Path};
 use bun_ptr::{AliasableBox, CellExt as _};
 use bun_spawn::SpawnResultExt as _;
 use bun_spawn::{self, EventLoopHandle, ProcessExit, ProcessHandle, SpawnOptions, Status, Stdio};
-use bun_sys::{self, Fd, File};
+use bun_sys::{self, DeleteTreeOnDrop, Dir, Fd, File};
+use bun_threading::Mutex;
+use bun_threading::work_pool::WorkPool;
 use bun_which::which;
 
 declare_scope!(Chrome, hidden);
@@ -50,7 +51,12 @@ pub(crate) struct ChromeProcess {
     retired: bool,
     #[cfg(windows)]
     pipes: WindowsPipes,
+    /// The `--user-data-dir` that Bun made for this Chrome, deleted after `Drop` has killed. `None` on Windows.
+    profile: Option<TempProfile>,
 }
+
+/// Armed at the `mkdir`, so that no return after it leaves the directory behind.
+type TempProfile = DeleteTreeOnDrop<ZBox>;
 
 /// Our ends of the two pipes.
 #[cfg(windows)]
@@ -67,7 +73,13 @@ fn unreaped() -> &'static super::Unreaped<ChromeProcess> {
     &crate::jsc_hooks::runtime_state().browsers.chrome
 }
 
+/// The temporary profiles of reaped Chromes that are not deleted yet.
+fn reaped_profiles() -> &'static core::cell::Cell<Vec<Arc<ReapedProfile>>> {
+    &crate::jsc_hooks::runtime_state().browsers.chrome_profiles
+}
+
 /// Of the Chrome that C++ talks to, which is the newest of the main thread. 0: none.
+/// Negative: the process group of a Chrome that leads a session of its own.
 static PID: AtomicI32 = AtomicI32::new(0);
 
 /// The pid killed by id, since `Process` only reports the signal of its own `kill`.
@@ -82,6 +94,7 @@ static GENERATION: AtomicU32 = AtomicU32::new(0);
 /// renderer/gpu/utility children (the "process model" zygote tree) — tracked
 /// by Chrome's own ProcessSingleton, they exit when the browser process
 /// dies. SIGKILL here takes the browser process, the zygote tree follows.
+/// With a temporary profile it takes the whole session, see `PID`: a helper on its way out writes to the profile.
 /// The C++ side doesn't touch JS state; EVFILT_PROC → Bun__Chrome__died →
 /// rejectAllAndMarkDead handles promise rejection on the next loop tick.
 #[unsafe(no_mangle)]
@@ -123,7 +136,18 @@ extern "C" fn Bun__Chrome__retire() {
             GENERATION.fetch_add(1, Ordering::Relaxed);
             chrome.pipes.close();
         }
-        let _ = chrome.process.kill(9);
+        chrome.kill();
+    });
+}
+
+/// `dispatch_on_exit` only kills, and the loop does not run again to reap.
+#[cfg(unix)]
+extern "C" fn release_at_exit() {
+    bun_removable_features::removable_body_behind_value!(WebView, {
+        // `None` off the main JS thread, and after a VM teardown, which has released the same entries.
+        if let Some(state) = crate::jsc_hooks::try_runtime_state() {
+            state.browsers.release_chrome();
+        }
     });
 }
 
@@ -181,9 +205,15 @@ bun_spawn::link_impl_ProcessExit! {
 impl ChromeProcess {
     fn on_exit(this: *mut ChromeProcess, status: &Status) {
         scoped_log!(Chrome, "chrome exited: {}", status);
-        let Some(chrome) = super::remove(unreaped(), this) else {
+        let Some(mut chrome) = super::remove(unreaped(), this) else {
             return;
         };
+        if let Some(profile) = chrome.profile.take() {
+            // It may have ended by itself, with its helpers still running. An empty group gives ESRCH.
+            #[cfg(unix)]
+            bun_spawn::ffi::kill(-chrome.process.pid, libc::SIGKILL);
+            delete_off_thread(profile);
+        }
         if chrome.retired {
             return;
         }
@@ -202,6 +232,65 @@ impl ChromeProcess {
             unsafe { Bun__Chrome__died(signo) };
         }
     }
+
+    /// SIGKILL, of the whole session if the profile is a temporary one.
+    fn kill(&self) {
+        #[cfg(unix)]
+        if self.profile.is_some() {
+            // Once reaped, the pid may be another process's.
+            if !self.process.has_exited() {
+                bun_spawn::ffi::kill(-self.process.pid, libc::SIGKILL);
+            }
+            return;
+        }
+        let _ = self.process.kill(9);
+    }
+}
+
+impl Drop for ChromeProcess {
+    /// Not reaped: a failed attach, the exit of the program, or the teardown of the VM.
+    fn drop(&mut self) {
+        if self.profile.is_some() {
+            // No wait before `profile` deletes the tree: what is killed does not write again.
+            self.kill();
+        }
+    }
+}
+
+/// The temporary profile of a reaped Chrome. The work pool deletes it, or the exit of the program if that comes first.
+pub(crate) struct ReapedProfile {
+    path: ZBox,
+    /// Held for a whole walk of the tree: a second walk at the same time fails on what the first removes.
+    walk: Mutex,
+    /// Set once a walk has removed the tree.
+    deleted: AtomicBool,
+}
+
+impl ReapedProfile {
+    pub(crate) fn delete(&self) {
+        let _walk = self.walk.lock_guard();
+        if !self.deleted.load(Ordering::Relaxed)
+            && Dir::borrow(&Fd::cwd()).delete_tree(&self.path).is_ok()
+        {
+            self.deleted.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// The reap runs on the JS thread, and a profile is hundreds of files.
+fn delete_off_thread(profile: TempProfile) {
+    let reaped = Arc::new(ReapedProfile {
+        path: profile.keep(),
+        walk: Mutex::new(),
+        deleted: AtomicBool::new(false),
+    });
+    reaped_profiles().with_taken(|profiles| {
+        profiles.retain(|profile| !profile.deleted.load(Ordering::Acquire));
+        profiles.push(Arc::clone(&reaped));
+    });
+    handle_oom(WorkPool::go(reaped, |reaped: Arc<ReapedProfile>| {
+        reaped.delete()
+    }));
 }
 
 /// On Windows `is_executable_file_path` only looks at the extension.
@@ -484,36 +573,28 @@ fn spawn(
         // full-Chrome-only switch). Playwright passes plain --headless
         // (chromium.js:293).
         //
-        // --user-data-dir MUST precede --remote-debugging-pipe in argv. Chrome's
-        // CommandLine::Init stops at the first -- after argv[0] on some builds;
-        // order-insensitive on most, but --user-data-dir-first is the defensive
-        // layout every headless harness uses. Without it, ProcessSingleton locks
-        // the default profile (~/Library/Application Support/Google/Chrome) and
-        // aborts if a real Chrome is already running.
-        let data_dir: ZBox = if let Some(d) = user_data_dir {
-            let d = d.to_bytes();
-            let mut v = Vec::with_capacity(16 + d.len());
-            v.extend_from_slice(b"--user-data-dir=");
-            v.extend_from_slice(d);
-            ZBox::from_vec(v)
+        // Exactly one --user-data-dir is passed, wherever it stands: the caller's, or else a temporary one. With none, Chrome locks the default profile.
+        let argv_names_profile = extra_argv.iter().any(|arg| {
+            let arg = arg.to_cstr().to_bytes();
+            arg == b"--user-data-dir" || arg.starts_with(b"--user-data-dir=")
+        });
+        let profile = if user_data_dir.is_none() && !argv_names_profile {
+            Some(make_temp_profile()?)
         } else {
-            let mut name_buf = [0u8; 64];
-            let name = bun_paths::fs::FileSystem::tmpname(
-                b"bun-chrome",
-                &mut name_buf,
-                bun_core::fast_random(),
-            )?;
-            let dir = Path::join(&[bun_resolver::fs::RealFS::tmpdir_path(), name.as_bytes()]);
-            bun_sys::mkdir(&dir, 0o700)?;
-            let mut v = Vec::with_capacity(16 + dir.len());
-            v.extend_from_slice(b"--user-data-dir=");
-            v.extend_from_slice(&dir[..]);
-            ZBox::from_vec(v)
+            None
         };
+        let data_dir: Option<ZBox> = user_data_dir
+            .map(CStr::to_bytes)
+            .or_else(|| profile.as_deref().map(ZStr::as_bytes))
+            .map(|dir| {
+                let mut v = Vec::with_capacity(16 + dir.len());
+                v.extend_from_slice(b"--user-data-dir=");
+                v.extend_from_slice(dir);
+                ZBox::from_vec(v)
+            });
 
         let mut argv: Vec<Option<CStrRef<'_>>> = vec![
             Some(chrome.as_zstr().into()),
-            Some(data_dir.as_zstr().into()),
             Some(c"--remote-debugging-pipe".into()),
             Some(c"--headless".into()),
             Some(c"--no-first-run".into()),
@@ -543,6 +624,9 @@ fn spawn(
         // CString Vector — lives until Bun__Chrome__ensure returns, after which
         // posix_spawn has copied argv into the child.
         argv.extend(extra_argv.iter().copied().map(Some));
+        if let Some(data_dir) = &data_dir {
+            argv.insert(1, Some(data_dir.as_zstr().into()));
+        }
         let argv = CStrList::from_unterminated(&mut argv);
 
         let env = vm.env_loader().map.to_envp();
@@ -561,6 +645,12 @@ fn spawn(
             },
             extra_fds: endpoints.child_fds(), // dup2'd to child fd 3 and 4, in order
             argv0: argv.first(),
+            // A session of its own, so that one kill takes the helpers too. Not for a profile of the caller.
+            #[cfg(unix)]
+            detached: profile.is_some(),
+            // Out of Bun's process group, a Chrome that does not act on the EOF of its pipe would outlive a killed Bun.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            linux_pdeathsig: profile.is_some().then_some(libc::SIGKILL as u8),
             ..SpawnOptions::default()
         };
 
@@ -569,8 +659,33 @@ fn spawn(
         // Keeping our copies of the child's ends would mask Chrome's death (no EOF).
         endpoints.close_child_ends();
 
-        endpoints.attach(spawned.to_process_handle(event_loop))
+        // Windows: the helpers of a Chrome that has just ended still hold files of the profile, so it stays, as before.
+        #[cfg(windows)]
+        let profile = profile.and_then(|made| {
+            made.keep();
+            None
+        });
+
+        endpoints.attach(spawned.to_process_handle(event_loop), profile)
     }
+}
+
+/// A fresh directory in the temp directory, deleted with the Chrome that it is for.
+fn make_temp_profile() -> crate::Result<TempProfile> {
+    let mut name_buf = [0u8; 64];
+    let name =
+        bun_paths::fs::FileSystem::tmpname(b"bun-chrome", &mut name_buf, bun_core::fast_random())?;
+    // Absolute: a relative temp directory names another place after a `process.chdir()`.
+    let dir = Path::resolve(&[
+        Path::from_top_level_dir().as_bytes(),
+        bun_resolver::fs::RealFS::tmpdir_path(),
+        name.as_bytes(),
+    ]);
+    bun_sys::mkdir(&dir, 0o700)?;
+    let profile = DeleteTreeOnDrop::new(Fd::cwd(), dir.to_zbox());
+    #[cfg(unix)]
+    bun_core::add_exit_callback(release_at_exit);
+    Ok(profile)
 }
 
 // Implemented in ChromeBackend.cpp. Rejects all pending CDP promises.
@@ -616,10 +731,16 @@ impl Endpoints {
     }
 
     /// Publishes the singleton and returns our fd for C++ to adopt.
-    fn attach(self, process: ProcessHandle) -> crate::Result<i32> {
+    fn attach(self, process: ProcessHandle, profile: Option<TempProfile>) -> crate::Result<i32> {
+        let kill_target = if profile.is_some() {
+            -process.pid
+        } else {
+            process.pid
+        };
         let chrome = AliasableBox::new(ChromeProcess {
             process,
             retired: false,
+            profile,
         });
         let process = &chrome.process;
         // SAFETY: `chrome` owns `process`, whose `Drop` detaches the handler.
@@ -633,7 +754,7 @@ impl Endpoints {
         // fd 3 EOFs → DevToolsPipeHandler::Shutdown → exit. dispatchOnExit
         // also SIGKILLs via Bun__Chrome__kill.
         process.disable_keeping_event_loop_alive();
-        PID.store(process.pid, Ordering::Relaxed);
+        PID.store(kill_target, Ordering::Relaxed);
         unreaped().with_taken(|unreaped| unreaped.push(chrome));
 
         debug_assert!(self.child.is_none());
@@ -683,7 +804,7 @@ impl Endpoints {
     }
 
     /// Moves our ends into a [`ChromeProcess`], starts reading replies, and publishes it.
-    fn attach(self, process: ProcessHandle) -> crate::Result<i32> {
+    fn attach(self, process: ProcessHandle, profile: Option<TempProfile>) -> crate::Result<i32> {
         let generation = GENERATION.load(Ordering::Relaxed).wrapping_add(1);
         let chrome = AliasableBox::new(ChromeProcess {
             process,
@@ -693,6 +814,7 @@ impl Endpoints {
                 cmd: StreamingWriter::default(),
                 generation,
             },
+            profile,
         });
         let self_ptr = chrome.as_ptr();
         let process = &chrome.process;

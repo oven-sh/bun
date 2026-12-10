@@ -86,10 +86,6 @@ public:
         this->m_cell = JSC::Weak<JSC::JSObject>(object, getWeakRefOwner(kind), ctx);
     }
 
-    WeakRef()
-    {
-    }
-
     JSC::Weak<JSC::JSObject> m_cell;
 };
 

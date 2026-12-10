@@ -4,7 +4,7 @@ use super::program_reach::LeftOutCode;
 use crate::load::sources::parsed_source;
 use bun_sema::bind::{FnOwner, MemberOwner, Parent};
 use bun_sema::check::aot::FunctionRef;
-use bun_sema::hir::{ExprId, MemberId};
+use bun_sema::hir::ExprId;
 use bun_sema::program::{FileId, Files};
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -34,15 +34,18 @@ pub(super) fn kept_code_can_observe_threads(files: &Files<'_>, left_out: &LeftOu
 
 fn is_left_out(files: &Files<'_>, left_out: &LeftOutCode, file: FileId, mention: ExprId) -> bool {
     let (bound, declarations) = (files.bound(file), &left_out.declarations);
-    let around_member = |member: MemberId| match bound.member_owner[member.idx()] {
-        MemberOwner::Class(class) => bound.class_owner[class.idx()].to_parent(),
-        _ => Parent::None,
-    };
+    // Of a declaration that is left out, the heritage of a class may still be checked, and an alias may be used.
+    let mut is_in_body = false;
     let mut node = Parent::Expr(mention);
     loop {
+        is_in_body |= matches!(node, Parent::FnBody(_) | Parent::MemberInit(_));
         node = match node {
-            Parent::Stmt(it) if declarations.is_statement_left_out(file, it) => return true,
-            Parent::VarInit(it) if declarations.is_declarator_left_out(file, it) => return true,
+            Parent::Stmt(it) if is_in_body && declarations.is_statement_left_out(file, it) => {
+                return true;
+            }
+            Parent::VarInit(it) if is_in_body && declarations.is_declarator_left_out(file, it) => {
+                return true;
+            }
             Parent::FnBody(function)
                 if left_out.functions.contains(&FunctionRef { file, function }) =>
             {
@@ -54,12 +57,18 @@ fn is_left_out(files: &Files<'_>, left_out: &LeftOutCode, file: FileId, mention:
             Parent::Case(case) => Parent::Stmt(bound.case_stmt[case.idx()]),
             Parent::Prop(property) => Parent::Expr(bound.prop_owner[property.idx()]),
             Parent::ParamDefault(parameter) => Parent::FnBody(bound.param_fn[parameter.idx()]),
-            Parent::MemberInit(member) => around_member(member),
             Parent::ClassExtends(class) => bound.class_owner[class.idx()].to_parent(),
+            Parent::MemberInit(member) => match bound.member_owner[member.idx()] {
+                MemberOwner::Class(class) if declarations.is_class_left_out(file, class) => {
+                    return true;
+                }
+                MemberOwner::Class(class) => bound.class_owner[class.idx()].to_parent(),
+                _ => return false,
+            },
             Parent::FnBody(function) => match bound.fns[function.idx()].owner {
                 FnOwner::Expr(expression) => Parent::Expr(expression),
                 FnOwner::Stmt(statement) => Parent::Stmt(statement),
-                FnOwner::Member(member) => around_member(member),
+                FnOwner::Member(member) => Parent::MemberInit(member),
                 FnOwner::None | FnOwner::Type(_) => return false,
             },
             _ => return false,

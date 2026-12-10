@@ -53,6 +53,7 @@ describe("has threads", () => {
     `if (typeof Thread === "function") new Thread(() => {}).join();`,
     `import { Pool } from "pool"; new Pool().run(() => {});`,
     `import { count } from "pool"; count({ n: 0 });`,
+    `import "pool"; const A = Atomics; A.add({ n: 0 }, "n", 1);`,
   ])("%s", async main => expect(await hasThreads(main)).toBe(true));
 
   test.concurrent.each<Options>([
@@ -84,9 +85,10 @@ describe("has no threads", () => {
 });
 
 test.concurrent.each([
-  [["--aot", "plain.js"], "false"],
-  [["--aot", "--useJSThreads", "plain.js"], "true"],
-  [["--aot", "threads.js"], "true"],
+  [["--debug-aot", "plain.js"], "false"],
+  [["--debug-aot", "--useJSThreads", "plain.js"], "true"],
+  [["--debug-aot", "threads.js"], "true"],
+  [["--aot", "--useJSThreads", "threads.js"], "true"],
   [["test", "--aot", "./threads.test.js"], "3"],
 ])("bun %j", (words, expected) =>
   slot(async () => {

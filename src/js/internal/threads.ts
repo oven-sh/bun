@@ -100,7 +100,7 @@ function exclusively<T>(fn: () => T): T {
 
 /** For what goes on working from an event loop, where no Lock of the program can cover it. */
 function checkOwner(object: unknown, what: string): void {
-  if (isOfAnotherThread(object) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, object))
+  if (isOfAnotherThread(object) && !WeakMapPrototypeGet.$call(objectsOfEveryThread, object as object))
     throwConcurrentAccessError(`${what} can only be used by the thread that created it`);
 }
 

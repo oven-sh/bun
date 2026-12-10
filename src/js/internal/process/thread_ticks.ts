@@ -28,6 +28,7 @@ function processTicksAndRejections(): void {
 
 function runInitHooks(shown: QueuedTick["shown"]): void {
   const asyncId = asyncHooksTick.newAsyncId();
+  // In one step, since another thread may disable a hook.
   const hooks = asyncHooksTick.tickInitHooks.slice();
   for (let i = 0; i < hooks.length; i++) {
     try {
@@ -60,4 +61,4 @@ function queueTick(callback: TickCallback, args: unknown[] | undefined): void {
 
 export type { QueuedTick };
 
-export default { queueTick };
+export default { queueTick, runInitHooks };

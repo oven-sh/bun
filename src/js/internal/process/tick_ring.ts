@@ -184,11 +184,14 @@ function pushWithList(cb: TickCallback, args: unknown[], frame: Frame): void {
 
 function pushWithInitHooks(cb: TickCallback, args: unknown[] | undefined, frame: Frame): void {
   const tock = newTickObject(cb, args, frame);
+  if (USES_THREADS) {
+    require("internal/process/thread_ticks").runInitHooks(tock);
+    return pushTickObject(tock);
+  }
   const asyncId = asyncHooksTick.newAsyncId();
-  const enabled = USES_THREADS ? tickInitHooks.slice() : tickInitHooks;
-  const count = enabled.length;
+  const count = tickInitHooks.length;
   const hooks = $newArrayWithSize<(typeof tickInitHooks)[number]>(count);
-  for (let i = 0; i < count; i++) $putByValDirect(hooks, i, enabled[i]);
+  for (let i = 0; i < count; i++) $putByValDirect(hooks, i, tickInitHooks[i]);
   for (let i = 0; i < count; i++) {
     try {
       hooks[i](asyncId, "TickObject", 0, tock);
@@ -214,11 +217,14 @@ function start(process: NodeJS.Process, marker: any, processTicksAndRejections: 
 function pushInsideNextTick(cb: TickCallback, args: unknown[] | undefined, frame: Frame): void {
   ("has no frames");
   const tock = newTickObject(cb, args, frame);
+  if (USES_THREADS) {
+    require("internal/process/thread_ticks").runInitHooks(tock);
+    return pushTickObject(tock);
+  }
   const asyncId = asyncHooksTick.newAsyncId();
-  const enabled = USES_THREADS ? tickInitHooks.slice() : tickInitHooks;
-  const count = enabled.length;
+  const count = tickInitHooks.length;
   const hooks = $newArrayWithSize<(typeof tickInitHooks)[number]>(count);
-  for (let i = 0; i < count; i++) $putByValDirect(hooks, i, enabled[i]);
+  for (let i = 0; i < count; i++) $putByValDirect(hooks, i, tickInitHooks[i]);
   for (let i = 0; i < count; i++) {
     try {
       hooks[i](asyncId, "TickObject", 0, tock);

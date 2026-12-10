@@ -605,7 +605,7 @@ interface CallSiteObject {
   column: number;
 }
 
-function prepareCallSites(_err: Error, callSites: NodeJS.CallSite[]) {
+function prepareCallSites(_err: Error | undefined, callSites: NodeJS.CallSite[]) {
   const result: CallSiteObject[] = [];
   for (let i = 0; i < callSites.length; i++) {
     const callSite = callSites[i];

@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/internal/process/tick_ring.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 dfc6c7350a93e9495feffa51c70792a6c3d7f774d9faeea1aac8c857f997e17f.
+// Written against that file with the SHA-256 97704255c541bbc0bc2609f0c9f3994793464ae728ec69a63f10885179ced224.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // The ticks that wait are in a ring of nodes, from `ring.read` up to `ring.write`, which is always free.
@@ -188,19 +188,19 @@ function pushWithList(cb: TickCallback, args: unknown[], frame: Frame): void {
 
 function pushWithInitHooks(cb: TickCallback, args: unknown[] | undefined, frame: Frame): void {
   const tock = newTickObject(cb, args, frame);
+  if (USES_THREADS) {
+    require("internal/process/thread_ticks").runInitHooks(tock);
+    return pushTickObject(tock);
+  }
   const asyncId = asyncHooksTick.newAsyncId();
   const count = tickInitHooks.length;
   const hooks =
-    IS_COMPILED_AHEAD_OF_TIME && (CAN_REPLACE_BUILT_INS || USES_THREADS)
+    IS_COMPILED_AHEAD_OF_TIME && CAN_REPLACE_BUILT_INS
       ? tickInitHooks.slice()
       : $newArrayWithSize<(typeof tickInitHooks)[number]>(count);
-  if (!(IS_COMPILED_AHEAD_OF_TIME && (CAN_REPLACE_BUILT_INS || USES_THREADS)))
+  if (!(IS_COMPILED_AHEAD_OF_TIME && CAN_REPLACE_BUILT_INS))
     for (let i = 0; i < count; i++) $putByValDirect(hooks, i, tickInitHooks[i]);
-  for (
-    let i = 0;
-    i < (IS_COMPILED_AHEAD_OF_TIME && (CAN_REPLACE_BUILT_INS || USES_THREADS) ? hooks.length : count);
-    i++
-  ) {
+  for (let i = 0; i < (IS_COMPILED_AHEAD_OF_TIME && CAN_REPLACE_BUILT_INS ? hooks.length : count); i++) {
     try {
       hooks[i](asyncId, "TickObject", 0, tock);
     } catch (err: any) {
@@ -225,19 +225,19 @@ function start(process: NodeJS.Process, marker: any, processTicksAndRejections: 
 function pushInsideNextTick(cb: TickCallback, args: unknown[] | undefined, frame: Frame): void {
   ("has no frames");
   const tock = newTickObject(cb, args, frame);
+  if (USES_THREADS) {
+    require("internal/process/thread_ticks").runInitHooks(tock);
+    return pushTickObject(tock);
+  }
   const asyncId = asyncHooksTick.newAsyncId();
   const count = tickInitHooks.length;
   const hooks =
-    IS_COMPILED_AHEAD_OF_TIME && (CAN_REPLACE_BUILT_INS || USES_THREADS)
+    IS_COMPILED_AHEAD_OF_TIME && CAN_REPLACE_BUILT_INS
       ? tickInitHooks.slice()
       : $newArrayWithSize<(typeof tickInitHooks)[number]>(count);
-  if (!(IS_COMPILED_AHEAD_OF_TIME && (CAN_REPLACE_BUILT_INS || USES_THREADS)))
+  if (!(IS_COMPILED_AHEAD_OF_TIME && CAN_REPLACE_BUILT_INS))
     for (let i = 0; i < count; i++) $putByValDirect(hooks, i, tickInitHooks[i]);
-  for (
-    let i = 0;
-    i < (IS_COMPILED_AHEAD_OF_TIME && (CAN_REPLACE_BUILT_INS || USES_THREADS) ? hooks.length : count);
-    i++
-  ) {
+  for (let i = 0; i < (IS_COMPILED_AHEAD_OF_TIME && CAN_REPLACE_BUILT_INS ? hooks.length : count); i++) {
     try {
       hooks[i](asyncId, "TickObject", 0, tock);
     } catch (err: any) {

@@ -87,7 +87,7 @@ impl Suspended {
         let _ = writeln!(out, ":{}", self.line);
         let mut shown = line.len().min(MAX_LINE_LENGTH);
         // Not inside of a character.
-        while line.get(shown).is_some_and(|byte| byte & 0xC0 == 0x80) {
+        while shown > 0 && line.get(shown).is_some_and(|byte| byte & 0xC0 == 0x80) {
             shown -= 1;
         }
         out.extend_from_slice(&line[..shown]);

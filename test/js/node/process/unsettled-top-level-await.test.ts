@@ -11,7 +11,11 @@ import { endChildren, spawn } from "../../../cli/children";
 
 type Result = { stdout: string; stderr: string; exitCode: number | null; signalCode: string | null };
 
-async function run(files: Record<string, string>, args: string[], env: Record<string, string> = {}): Promise<Result> {
+async function run(
+  files: Record<string, string | Buffer>,
+  args: string[],
+  env: Record<string, string> = {},
+): Promise<Result> {
   using dir = tempDir("unsettled-tla", files);
   return await spawned([bunExe(), ...args], String(dir), env);
 }
@@ -482,6 +486,23 @@ describe.concurrent("the warning names each stalled await", () => {
       exitCode: 13,
       signalCode: null,
     });
+  });
+
+  test("a long line is not cut inside of a character", async () => {
+    // Byte 1024 is the second one of an `é`.
+    const source = `${dead} /*${Buffer.alloc(1000, "é").toString()}*/`;
+    const shown = new TextDecoder().decode(Buffer.from(source).subarray(0, 1023));
+    expect(Buffer.from(source)[1024] & 0xc0).toBe(0x80);
+    const { stderr, exitCode } = await run({ "entry.mjs": source + "\n" }, ["entry.mjs"]);
+    expect(stderr).toBe(`Warning: Detected unsettled top-level await at file://<dir>/entry.mjs:1\n${shown}\n^\n\n`);
+    expect(exitCode).toBe(13);
+  });
+
+  test("a long line that is not UTF-8 is cut too", async () => {
+    const source = Buffer.concat([Buffer.from("/*\n"), Buffer.alloc(2000, 0xb0), Buffer.from(`*/ ${dead}\n`)]);
+    const { stderr, exitCode } = await run({ "entry.mjs": source }, ["entry.mjs"]);
+    expect(stderr).toStartWith("Warning: Detected unsettled top-level await at file://<dir>/entry.mjs:2\n");
+    expect(exitCode).toBe(13);
   });
 
   // Nothing is suspended on an await here: a plugin never answers for the module that the entry imports.

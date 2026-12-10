@@ -240,6 +240,7 @@ pub fn load_run_bun(cmd: CommandTag, ctx: Context<'_>) {
         Ok(())
     };
     let said = ctx.log.msgs.len();
+    let loaded_bunfig = ctx.debug.loaded_bunfig;
     let _ = load_bunfig(
         cmd,
         ConfigFile::Project,
@@ -249,6 +250,8 @@ pub fn load_run_bun(cmd: CommandTag, ctx: Context<'_>) {
         Counts::OnlyForTheTool,
     );
     forget_messages(ctx.log, said);
+    // The tool that runs in this process reads the rest of it.
+    ctx.debug.loaded_bunfig = loaded_bunfig;
     ctx.debug.run_in_bun_config = run_in_bun;
 }
 

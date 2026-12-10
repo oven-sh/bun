@@ -842,7 +842,9 @@ function fork(modulePath, args: string[] | Record<string, unknown> | null = [], 
   const env = options.env || process.env;
   // With BUN_BE_BUN=1 an executable is `bun`, which takes the path of a file.
   const ownModule =
-    options.execPath === process.execPath && !env.BUN_BE_BUN ? moduleToForkInExecutable(modulePath) : undefined;
+    typeof modulePath === "string" && options.execPath === process.execPath && !env.BUN_BE_BUN
+      ? moduleToForkInExecutable(modulePath)
+      : undefined;
   if (ownModule) {
     args = ["--bun-fork=" + ownModule, ...(args as string[])];
   } else {

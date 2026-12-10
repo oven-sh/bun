@@ -3,6 +3,7 @@
 
 #include "helpers.h"
 #include "JSEnvironmentVariableMap.h"
+#include <JavaScriptCore/VMGroup.h>
 
 #include <JavaScriptCore/AOTHost.h>
 #include <JavaScriptCore/JSObject.h>
@@ -64,6 +65,8 @@ void resetDateCachesAfterTimeZoneChange(JSC::VM& vm)
     // The shared DateCache reset and the per-instance gregorian-cache
     // invalidation must always travel together; callers use this pair.
     WTF::timeZoneDidChange();
+    if (vm.group() && vm.group()->hasThreads()) [[unlikely]]
+        return vm.clearForTimeZoneChange();
     vm.dateCache.clearForTimeZoneChange();
     invalidateLiveDateInstanceCaches(vm);
 }

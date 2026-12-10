@@ -32,6 +32,7 @@
 #include "headers.h"
 
 #include "BunClientData.h"
+#include "BunJSThreads.h"
 #include "StructureProperties.h"
 #include "GCDefferalContext.h"
 #include "WebCoreJSBuiltins.h"
@@ -7242,12 +7243,14 @@ bool Bun::takeTerminationOutsideScript(JSC::VM& vm, JSC::TopExceptionScope& scop
         return false;
     // Every termination that unwinds past the outermost script frame is the VM's stop (node:vm withdraws its own
     // beneath script), and the stop closed the gate before firing the trap.
-    ASSERT(!WebCore::clientData(vm)->scriptAllowed());
+    ASSERT(!WebCore::clientData(vm)->scriptAllowed() || vm.isThreadVM());
     scope.clearException();
     // Thrown by a trap check out here, no VM entry exit will reset this for JSC (VM::executeEntryScopeServicesOnExit).
     if (vm.hasTerminationRequest() && !vm.traps().needHandling(JSC::VMTraps::NeedTermination))
         vm.clearHasTerminationRequest();
     vm.setExecutionForbidden();
+    if (JSC::threadsEnabled())
+        Bun__JSThreads__didStopRunningScript(WebCore::clientData(vm)->bunVM);
     return true;
 }
 

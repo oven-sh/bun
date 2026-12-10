@@ -955,15 +955,14 @@ extern "C" fn Bun__Process__getStdinFdType(vm: &VirtualMachine, fd: i32) -> Stdi
 pub(crate) fn set_tls_default_ciphers(heap: &JsHeap<'_>, ciphers: &[u8]) {
     // SAFETY: only the VM is taken from it.
     let global_this = unsafe { heap.global() };
-    global_this
-        .bun_vm()
-        .rare_data()
-        .set_tls_default_ciphers(ciphers);
+    let vm = global_this.bun_vm();
+    vm.change_realm_settings(|| vm.rare_data().set_tls_default_ciphers(ciphers));
 }
 
 pub(crate) fn get_tls_default_ciphers<'a>(heap: &JsHeap<'a>) -> &'a [u8] {
     // SAFETY: only the VM is taken from it.
     let global_this = unsafe { heap.global() };
+    global_this.bun_vm().take_realm_settings();
     let rare = global_this.bun_vm().rare_data();
     match rare.tls_default_ciphers() {
         Some(c) => c,
@@ -972,16 +971,15 @@ pub(crate) fn get_tls_default_ciphers<'a>(heap: &JsHeap<'a>) -> &'a [u8] {
 }
 
 pub fn get_default_ca() -> Option<&'static [Box<[u8]>]> {
-    VirtualMachine::get().tls_default_ca()
+    let vm = VirtualMachine::get();
+    vm.take_realm_settings();
+    vm.tls_default_ca()
 }
 
 pub fn set_default_ca(certs: Vec<bun_core::Utf8Bytes<'static>>) {
-    VirtualMachine::get().rare_data().set_tls_default_ca(
-        certs
-            .into_iter()
-            .map(|cert| cert.into_vec().into())
-            .collect(),
-    );
+    let certs = certs.into_iter().map(|it| it.into_vec().into()).collect();
+    let vm = VirtualMachine::get();
+    vm.change_realm_settings(|| vm.rare_data().set_tls_default_ca(certs));
 }
 
 // ──────────────────────────────────────────────────────────────────────────

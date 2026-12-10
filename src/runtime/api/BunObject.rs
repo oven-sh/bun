@@ -1476,6 +1476,10 @@ pub(crate) mod environment_variables {
         value: &BunString,
     ) {
         let vm = global_object.bun_vm();
+        vm.change_realm_settings(|| set_proxy_env_value(vm, name, value));
+    }
+
+    fn set_proxy_env_value(vm: &VirtualMachine, name: &BunString, value: &BunString) {
         let name_slice = name.to_utf8();
 
         // Synchronize the slot swap + env.map.put against a concurrently

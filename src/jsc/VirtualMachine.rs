@@ -114,6 +114,8 @@ pub struct InitOptions {
     /// Forwarded as `mini_mode` to `Zig__GlobalObject__create`. For the
     /// main-thread path this is `smol`; for workers it is an option of the constructor.
     pub mini_mode: bool,
+    /// The VM is for a thread of this group, and gets its global object later.
+    pub js_thread_of: Option<std::sync::Arc<crate::js_threads::Group>>,
 }
 
 impl Default for InitOptions {
@@ -132,6 +134,7 @@ impl Default for InitOptions {
             worker_kind: None,
             context_id: None,
             mini_mode: false,
+            js_thread_of: None,
         }
     }
 }
@@ -262,7 +265,7 @@ pub struct VirtualMachine {
     // stored as the enum's `u8` repr.
     pub(crate) default_verbose_fetch: core::cell::Cell<Option<u8>>,
 
-    pub source_mappings: SavedSourceMap,
+    pub source_mappings: std::sync::Arc<SavedSourceMap>,
 
     pub has_loaded: Cell<bool>,
     /// The current entry load reached module evaluation: the root's graph is
@@ -354,7 +357,10 @@ pub struct VirtualMachine {
 
     pub gc_controller: crate::GarbageCollectionController,
     /// The `WebWorker` whose thread this VM runs on (`None` on the main thread).
-    worker: OnceCell<std::sync::Arc<crate::web_worker::WebWorker>>,
+    pub(crate) worker: OnceCell<std::sync::Arc<crate::web_worker::WebWorker>>,
+    pub(crate) is_js_thread: bool,
+    pub(crate) js_thread_group: OnceCell<std::sync::Arc<crate::js_threads::Group>>,
+    pub(crate) realm_settings_version: Cell<u32>,
     /// Workers created on this thread and not yet released by it. Parent-thread
     /// only: the constructor inserts, `WorkerThread::release` removes,
     /// `teardown` takes the rest for `join_child_workers`.
@@ -731,9 +737,23 @@ pub fn is_smol_mode() -> bool {
     IS_SMOL_MODE.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// `process.exitCode`, which the threads of a realm share.
+#[derive(Clone, Default)]
+pub struct ExitCode(std::sync::Arc<core::sync::atomic::AtomicU8>);
+
+impl ExitCode {
+    pub fn get(&self) -> u8 {
+        self.0.load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set(&self, code: u8) {
+        self.0.store(code, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[derive(Default)]
 pub struct ExitHandler {
-    pub exit_code: Cell<u8>,
+    pub exit_code: ExitCode,
     /// `bun test` sets this at the end of a run unless `node:test` APIs were used: jest and vitest never fire a test file's `process.on('exit')` listeners.
     pub skip_exit_listeners: Cell<bool>,
     /// `process.exit()`, a fatal error or the end of a `bun test` run, as opposed to the event loop running dry.
@@ -809,7 +829,7 @@ impl ExitHandler {
         if vm.script_allowed() && !vm.exit_handler.skip_exit_listeners.get() {
             Process__dispatchOnExit(vm.global(), exit_code);
         }
-        if vm.worker.get().is_none() {
+        if vm.is_main_thread() {
             Bun__WebView__closeAllForTermination();
         }
     }
@@ -1426,7 +1446,7 @@ impl VirtualMachine {
     }
 
     pub(crate) fn is_main_thread(&self) -> bool {
-        self.worker.get().is_none()
+        self.worker.get().is_none() && !self.is_js_thread
     }
 
     pub fn is_inspector_enabled(&self) -> bool {
@@ -1980,14 +2000,8 @@ impl VirtualMachine {
 
         ExitHandler::dispatch_on_exit(self);
 
-        // process.exit() never reaches drain_microtasks; flush AutoFlusher sinks here.
-        if !self.is_inside_deferred_task_queue.get() {
-            let _inside = self.is_inside_deferred_task_queue.raise_for_scope();
-            self.event_loop().deferred_tasks.run();
-        }
-
-        // The loop won't tick again, so flush now.
-        uws::Loop::get().flush_pending_writes();
+        self.terminate_js_threads();
+        self.flush_before_exit();
 
         self.is_shutting_down.set(true);
 
@@ -2142,6 +2156,10 @@ impl VirtualMachine {
     unsafe fn teardown(&self, kind: Teardown) -> bool {
         let hooks = runtime_hooks();
 
+        if kind != Teardown::JsThread {
+            self.shut_down_js_threads();
+        }
+
         // ---- A. no more script; stop phase ------------------------------------
         // The user's last word was the exit handlers (`on_exit`, before this).
         // Everything below closes natively and dispatches nothing into JS —
@@ -2151,7 +2169,7 @@ impl VirtualMachine {
         // a sweep just closed.
         self.forbid_script();
         #[cfg(windows)]
-        if matches!(kind, Teardown::Worker) {
+        if kind != Teardown::MainThreadExit {
             self.uws_loop().port().set_thread_exiting();
         }
         Zig__GlobalObject__prepareForDestruction(self.global());
@@ -2226,17 +2244,28 @@ impl VirtualMachine {
         // ---- C. JSC VM -------------------------------------------------------
         // Windows can still wait in D.
         #[cfg(not(windows))]
-        if let Some(worker) = self.worker_ref() {
+        if kind == Teardown::Worker
+            && let Some(worker) = self.worker_ref()
+        {
             worker.will_wait_for_nothing_more();
         }
         self.event_loop.release_without_global();
         match kind {
             Teardown::Worker => WebWorker__teardownJSCVM(self.global()),
+            Teardown::JsThread => return true,
             Teardown::MainThreadExit => {
                 Zig__GlobalObject__destructOnExit(self.global());
                 VMHolder::set_cached_global_object(Some(core::ptr::null_mut()));
             }
         }
+        // SAFETY: fn contract.
+        unsafe { self.finish_teardown(kind) };
+        true
+    }
+
+    /// # Safety
+    /// [`teardown`](Self::teardown) has run and the JSC VM is destroyed.
+    unsafe fn finish_teardown(&self, kind: Teardown) {
         // Finalizers just closed the sockets only they owned; `us_socket_close`
         // queues onto `loop->data.closed_head`, normally freed on the next tick.
         // SAFETY: teardown holds no socket, and does not return to an event that called `process.exit()`.
@@ -2244,7 +2273,7 @@ impl VirtualMachine {
         teardown_log!("teardown: JSC VM destroyed");
 
         // ---- D. loops (worker; main exits the process instead) ----------------
-        if matches!(kind, Teardown::Worker) {
+        if kind != Teardown::MainThreadExit {
             // Whatever B/C unref'd through the concurrent counter, folded now.
             self.event_loop().apply_concurrent_ref_delta();
             if let Some(rare) = self.rare_data.get() {
@@ -2256,7 +2285,58 @@ impl VirtualMachine {
             unsafe { bun_uws::free_thread_loop() };
             teardown_log!("teardown: loops closed");
         }
-        true
+    }
+
+    pub(crate) fn flush_before_exit(&self) {
+        // process.exit() never reaches drain_microtasks; flush AutoFlusher sinks here.
+        if !self.is_inside_deferred_task_queue.get() {
+            let _inside = self.is_inside_deferred_task_queue.raise_for_scope();
+            self.event_loop().deferred_tasks.run();
+        }
+
+        // The loop won't tick again, so flush now.
+        uws::Loop::get().flush_pending_writes();
+    }
+
+    /// Returns whether that left the event loop something to do.
+    pub(crate) fn close_what_js_thread_left_open(&self) -> bool {
+        self.flush_before_exit();
+        {
+            let _scope = self.event_loop().enter_scope();
+            let _ = self.stop_context_handles(crate::StopReason::Disposed);
+            self.close_test_file_sockets();
+        }
+        crate::web_worker::join_child_workers(&self.child_workers.take());
+        if self.is_event_loop_alive_despite_errors() {
+            return true;
+        }
+        if let Some(hooks) = runtime_hooks() {
+            (hooks.cancel_timers)(self, None);
+        }
+        false
+    }
+
+    /// The teardown of a thread's VM, up to where JavaScriptCore destroys its own.
+    pub(crate) fn stop_js_thread(&self) {
+        debug_assert!(self.is_js_thread);
+        self.flush_before_exit();
+        self.is_shutting_down.set(true);
+        self.handle.stop();
+        self.run_cleanup_hooks();
+        self.has_run_cleanup_hooks.set(true);
+        // SAFETY: this thread's VM, which is shutting down. The realm's exit handlers are the root's.
+        unsafe { self.teardown(Teardown::JsThread) };
+    }
+
+    /// # Safety
+    /// `this` is this thread's VM, [`stop_js_thread`](Self::stop_js_thread) has run and the JSC VM is destroyed.
+    pub(crate) unsafe fn free_js_thread(this: *mut Self) {
+        // SAFETY: fn contract.
+        unsafe {
+            (*this).finish_teardown(Teardown::JsThread);
+            bun_core::heap::destroy(this);
+        }
+        VM.set(None);
     }
 }
 
@@ -2298,7 +2378,7 @@ impl VirtualMachine {
         });
         // The exiting main thread leaves its pipes, consoles and files for the OS to close.
         #[cfg(windows)]
-        if matches!(kind, Teardown::Worker) {
+        if kind != Teardown::MainThreadExit {
             self.uws_loop().port().stop_exit_handlers();
         }
         let _ = kind;
@@ -2417,6 +2497,7 @@ impl GraphContextStopAndFree {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Teardown {
     Worker,
+    JsThread,
     MainThreadExit,
 }
 
@@ -2761,8 +2842,11 @@ impl VirtualMachine {
     ) -> crate::CrateResult<&'static VirtualMachine> {
         jsc::mark_binding();
 
-        let origin_timer = std::time::Instant::now();
-        let origin_timestamp = get_origin_timestamp();
+        let group = opts.js_thread_of.clone();
+        // SAFETY: only fields that never change are read.
+        let root = group.as_deref().map(|group| unsafe { group.root() });
+        let origin_timer = root.map_or_else(std::time::Instant::now, |root| root.origin_timer);
+        let origin_timestamp = root.map_or_else(get_origin_timestamp, |root| root.origin_timestamp);
 
         let console = crate::console_object::ConsoleObject::new(
             bun_core::Output::raw_error_writer(),
@@ -2834,10 +2918,17 @@ impl VirtualMachine {
             is_shutting_down: Cell::new(false),
             has_run_cleanup_hooks: Cell::new(false),
             is_main_thread: Cell::new(opts.is_main_thread),
-            exit_handler: Default::default(),
+            exit_handler: ExitHandler {
+                exit_code: root
+                    .map_or_else(Default::default, |it| it.exit_handler.exit_code.clone()),
+                skip_exit_listeners: Cell::new(false),
+                requested: Cell::new(false),
+            },
             default_tls_reject_unauthorized: Cell::new(None),
             default_verbose_fetch: Cell::new(None),
-            source_mappings: Default::default(),
+            source_mappings: root.map_or_else(Default::default, |it| {
+                std::sync::Arc::clone(&it.source_mappings)
+            }),
             has_loaded: Cell::new(false),
             entry_evaluation_started: Cell::new(false),
             had_errors: Cell::new(false),
@@ -2854,7 +2945,7 @@ impl VirtualMachine {
             #[cfg(not(windows))]
             has_file_polls_to_free: Cell::new(false),
             remap_stack_frames_mutex: bun_threading::Mutex::new(),
-            argv: opts.argv,
+            argv: root.map_or(opts.argv, |root| root.argv),
             origin_timer,
             origin_timestamp,
             overridden_performance_now: Cell::new(None),
@@ -2886,6 +2977,9 @@ impl VirtualMachine {
             structured_clone_scratch: Default::default(),
             gc_controller: Default::default(),
             worker: OnceCell::new(),
+            is_js_thread: root.is_some(),
+            js_thread_group: group.clone().map_or_else(OnceCell::new, OnceCell::from),
+            realm_settings_version: Cell::new(0),
             child_workers: JsCell::default(),
             jobs: JsCell::default(),
             handle: crate::VmHandle::new(this.as_ptr()),
@@ -2940,6 +3034,9 @@ impl VirtualMachine {
 
         // JSGlobalObject creation. `ensure_waker()` must run before the FFI.
         vm.event_loop.ensure_waker();
+        if vm.is_js_thread {
+            return Ok(vm);
+        }
         if opts.is_main_thread {
             if let Some(graph) = standalone_module_graph() {
                 crate::compiled_program::use_image(graph);
@@ -2948,24 +3045,7 @@ impl VirtualMachine {
         let worker_kind = opts.worker_kind.map_or(0, |it| it as u8);
         let global =
             Zig__GlobalObject__create(context_id, opts.mini_mode, opts.eval_mode, worker_kind);
-        // Sets the bound for a thread that skipped it at start (`configure_thread_no_js`).
-        bun_core::StackCheck::configure_thread();
-        vm.global.0.set(global);
-        vm.event_loop.copy_global_from(vm);
-        // SAFETY: freshly created; live until teardown or an isolation swap.
-        let global_ref = unsafe { &*global };
-        vm.root_context.bind(crate::ContextId::from_raw(
-            DomContext::of_realm(JsHeap::from_global(global_ref)).identifier(),
-        ));
-        let jsc_vm = global_ref.vm().as_mut_ptr();
-        vm.jsc_vm.0.set(jsc_vm);
-        VMHolder::set_cached_global_object(Some(global));
-
-        // `uws.Loop.get().internal_loop_data.jsc_vm
-        // = vm.jsc_vm` — must run AFTER `jsc_vm` is set so C/uws callbacks can
-        // recover the JSC VM via `internal_loop_data`.
-        let uws_loop = uws::Loop::get();
-        uws_loop.internal_loop_data.jsc_vm.set(jsc_vm.cast());
+        vm.attach_global(global);
 
         // `ParentDeathWatchdog` install for the main thread.
         // Must run AFTER `ensure_waker()` (above) has set `event_loop_handle`,
@@ -2993,6 +3073,32 @@ impl VirtualMachine {
         Ok(vm)
     }
 
+    pub(crate) fn attach_global(&self, global: *mut JSGlobalObject) {
+        // Sets the bound for a thread that skipped it at start (`configure_thread_no_js`).
+        bun_core::StackCheck::configure_thread();
+        self.global.0.set(global);
+        self.event_loop.copy_global_from(self);
+        // SAFETY: freshly created; live until teardown or an isolation swap.
+        let global_ref = unsafe { &*global };
+        self.root_context.bind(crate::ContextId::from_raw(
+            DomContext::of_realm(JsHeap::from_global(global_ref)).identifier(),
+        ));
+        let jsc_vm = global_ref.vm().as_mut_ptr();
+        self.jsc_vm.0.set(jsc_vm);
+        VMHolder::set_cached_global_object(Some(global));
+
+        // `uws.Loop.get().internal_loop_data.jsc_vm
+        // = vm.jsc_vm` — must run AFTER `jsc_vm` is set so C/uws callbacks can
+        // recover the JSC VM via `internal_loop_data`.
+        let uws_loop = uws::Loop::get();
+        uws_loop.internal_loop_data.jsc_vm.set(jsc_vm.cast());
+        if self.is_js_thread
+            && let Some(graph) = standalone_module_graph()
+        {
+            self.install_bytecode_string_table(graph);
+        }
+    }
+
     /// The path of the entry module, `None` when there is none (see `main` field doc).
     ///
     /// # Safety (callers)
@@ -3010,6 +3116,10 @@ impl VirtualMachine {
     /// outlives this VM (BACKREF — see `main` field doc).
     #[inline]
     pub fn set_main(&self, path: Option<&[u8]>) {
+        self.change_realm_settings(|| self.set_main_of_this_thread(path));
+    }
+
+    pub(crate) fn set_main_of_this_thread(&self, path: Option<&[u8]>) {
         self.main.set(path.map(bun_ptr::RawSlice::new));
         self.main_hash
             .set(path.map_or(0, bun_watcher::Watcher::get_hash));
@@ -3711,6 +3821,7 @@ impl VirtualMachine {
 
     /// Whether TLS certificate verification is enforced, from the cached override or the env loader.
     pub fn get_tls_reject_unauthorized(&self) -> bool {
+        self.take_realm_flags();
         if let Some(v) = self.default_tls_reject_unauthorized.get() {
             return v;
         }
@@ -3771,6 +3882,7 @@ impl VirtualMachine {
     /// Verbose fetch logging level, from the cached override or `BUN_CONFIG_VERBOSE_FETCH`.
     pub fn get_verbose_fetch(&self) -> bun_http::HTTPVerboseLevel {
         use bun_http::HTTPVerboseLevel as L;
+        self.take_realm_flags();
         if let Some(v) = self.default_verbose_fetch.get() {
             // Note: field is `Option<u8>` until the b2-cycle widens it;
             // map ordinals back.
@@ -5341,13 +5453,15 @@ impl VirtualMachine {
     /// env map that seeds the next global's `process.env`. Put each back to
     /// its startup state so a file's write does not reach the files after it.
     fn undo_process_env_side_effects(&self) {
-        self.default_tls_reject_unauthorized.set(None);
-        self.default_verbose_fetch.set(None);
         self.restore_test_time_zone();
-        if let Some(snapshot) = self.test_isolation_state.proxy_env.get() {
-            let mut slots = self.proxy_env_storage.lock();
-            slots.restore(&mut self.transpiler.get().env_mut().map, snapshot);
-        }
+        self.change_realm_settings(|| {
+            self.default_tls_reject_unauthorized.set(None);
+            self.default_verbose_fetch.set(None);
+            if let Some(snapshot) = self.test_isolation_state.proxy_env.get() {
+                let mut slots = self.proxy_env_storage.lock();
+                slots.restore(&mut self.transpiler.get().env_mut().map, snapshot);
+            }
+        });
     }
 
     /// Goes back to the time zone `bun test` started with. `delete process.env.TZ` in a test does this too.

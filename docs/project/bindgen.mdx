@@ -737,6 +737,7 @@ is collected, make the class [`refCounted`](#refcounted).
 | `overridesToJS`  | with `refCounted`: `impl JsClass` is not generated; write it by hand with `js_Name::to_js`     |
 | `forBind`        | the receiver of every member is [a function bound to an instance](#forbind)                    |
 | `protoCaller`    | the method that [calls every native function of `proto`](#protocaller)                         |
+| `threads` | [which threads](#threads) may use an instance |
 | `rustTraits`     | traits to bring into scope, for members that are trait methods                                 |
 | `rustTarget`     | the `Deref` target of the struct, whose methods implement the members                          |
 | `prototypeBase`  | `"Error"`: the prototype inherits from `Error.prototype`, and its `name` is the class's        |
@@ -1117,6 +1118,36 @@ change once the object is created, or atomics: if the size changes, keep it in a
 
 When the size grows, the member that grew it calls `heap.report_extra_memory(this, grown)`, like
 `JSWebAssemblyMemory::growSuccessCallback` in WebKit. Objects that grow without saying so pile up once they are dropped.
+
+### Threads
+
+With [`new Thread`](/runtime/threads), any thread can get hold of an instance. An instance belongs to the thread that
+allocated its object, which is also the one that finalizes it. `threads` says who else may use the struct. Without
+`--useJSThreads` it has no effect.
+
+| `threads` | Who may use the struct | What a cast such as `as_class_ref` gives |
+| - | - | - |
+| `"owner"` (default) | its own thread. Another gets a `ConcurrentAccessError`, for `this` and for an argument | `None` on another thread |
+| `"locked"` | one thread at a time: a member holds the lock of the object. The struct is `Send` | a guard that holds the lock |
+| `"any"` | all threads at once. The struct is `Sync` | a guard |
+| `"claimed"` | as `"locked"` until a thread claims it, then as `"owner"` of that thread. See `threads::Claimable` | a guard, and the cast claims it. `None` if too late |
+
+Keep the default for a class that has to do with an event loop, or that holds an `Rc` or another count that is not atomic.
+`JsCell` passes for `Send` and `Sync`, so the compiler does not check what is in one.
+
+A method or getter can have a `threads` of its own: `"any"` for a getter of what never changes, or `"owner"` for the one
+method that arms a timer. Any thread can read an `internalField` property, and a getter whose `cache` is filled.
+
+- The lock is let go while JavaScript runs, so it protects as much as being the only thread would.
+  `threads::without_locks` lets go of it for long work that no longer needs the struct.
+- An argument is not locked. Take it `.withValue` and use `js_threads::Locker::cell`.
+- Where `None` from a cast would make the value pass for something else, call `value.refuse_if_of_another_thread(..)` first.
+- Hand-written C++ that uses `wrapped()` takes a `JSC::CellLocker` or asks `belongsToAnotherThread()` itself.
+
+An `"owner"` member of a `"claimed"` class claims the instance. A `"forwarded"` one returns a promise: if another thread has
+the instance, that thread makes the call from its event loop. A thread that claims what another has allocated moves the
+contents into an instance of its own, the _stand-in_, which takes the place of `this` from then on. `AbortSignal` and
+`Performance` have a stand-in on each thread that uses them.
 
 ### `ownClocks`
 

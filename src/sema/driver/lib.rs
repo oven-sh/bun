@@ -2333,6 +2333,7 @@ fn check_provided(request: &Request, provided: host::Provided, then: &mut dyn Fn
     disk.scripts_of_page = provided.scripts_of_page;
     disk.keeps_byte_order_marks = provided.keeps_byte_order_marks;
     disk.ends_the_process = provided.ends_the_process;
+    disk.build_files = provided.build_files;
     let mut _fitted = None;
     let _allowed = match (provided.ends_the_process, request.threads) {
         (true, _) => None,
@@ -3416,6 +3417,7 @@ fn check_project_of(
         }
     };
     let is_case_sensitive = disk.is_case_sensitive();
+    project.options.build_files.clone_from(&disk.build_files);
     let named = target.named.map(|(extent, named)| {
         let adds_files = !request.plan_options.only_globals
             // Without a configuration file they are the project.

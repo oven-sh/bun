@@ -312,10 +312,7 @@ pub(crate) fn of_this_machine() -> Features {
         "aes", "bf16", "dotprod", "fcma", "fhm" "fp16fml", "fp16", "frintts", "i8mm", "jsconv" "jscvt", "lse", "rcpc", "rdm", "sha2", "sha3", "sm4");
     #[cfg(target_arch = "x86_64")]
     let all = {
-        use std::arch::x86_64::__cpuid_count;
-        let of_leaf_7 = (__cpuid_count(0, 0).eax >= 7).then(|| __cpuid_count(7, 0));
-        let [b, c] = of_leaf_7.map_or([0; 2], |it| [it.ebx, it.ecx]);
-        let extended = __cpuid_count(0x8000_0001, 0).ecx;
+        let [[_, b, c, _], [_, _, extended, _]] = [7, 0x8000_0001].map(bun_highway::cpuid);
         let with_avx = extended * std::arch::is_x86_feature_detected!("avx") as u32;
         let more = [
             (b, 0, "fsgsbase"),

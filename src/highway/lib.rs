@@ -217,6 +217,9 @@ unsafe extern "C" {
 
     safe fn highway_classify_c(text: &[u8; 65], solid: &mut u64, goes_on: &mut u64);
 
+    #[cfg(target_arch = "x86_64")]
+    safe fn highway_cpuid(leaf: u32, registers: &mut [u32; 4]);
+
     fn highway_png_unfilter(
         filter_type: u8,
         bpp: usize,
@@ -661,6 +664,14 @@ pub fn classify_c(text: &[u8; 65]) -> (u64, u64) {
     highway_classify_c(text, &mut solid, &mut goes_on);
     debug_assert_eq!((solid, goes_on), scalar_classify_c(text));
     (solid, goes_on)
+}
+
+/// EAX, EBX, ECX and EDX, or zeros if the processor does not have that leaf.
+#[cfg(target_arch = "x86_64")]
+pub fn cpuid(leaf: u32) -> [u32; 4] {
+    let mut registers = [0; 4];
+    highway_cpuid(leaf, &mut registers);
+    registers
 }
 
 pub fn scalar_classify_c(text: &[u8; 65]) -> (u64, u64) {

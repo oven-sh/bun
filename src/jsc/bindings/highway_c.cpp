@@ -11,6 +11,9 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#if HWY_ARCH_X86_64
+#include <cpuid.h>
+#endif
 
 HWY_BEFORE_NAMESPACE();
 namespace bun {
@@ -89,6 +92,13 @@ extern "C" __attribute__((always_inline)) void highway_classify_c(const uint8_t*
 {
     HWY_STATIC_DISPATCH(ClassifyCImpl)(text, solid, goesOn);
 }
+
+#if HWY_ARCH_X86_64
+extern "C" void highway_cpuid(uint32_t leaf, uint32_t* registers)
+{
+    __get_cpuid_count(leaf, 0, registers, registers + 1, registers + 2, registers + 3);
+}
+#endif
 
 } // namespace bun
 #endif

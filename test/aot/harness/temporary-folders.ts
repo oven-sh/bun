@@ -12,12 +12,13 @@ import {
   readFileSync,
   readdirSync,
   readlinkSync,
+  realpathSync,
   rmSync,
   statSync,
   writeSync,
 } from "node:fs";
 import { constants } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 
 const nameOfLists = "bun-test-temporary-folders";
 // A process may still read what a child of its has made and left.
@@ -48,6 +49,36 @@ function namespaceOfProcesses(): string {
   }
 }
 
+/** Removes the folders that `list` names in `temporary`. Answers whether none of them is left. */
+function removeFoldersOf(list: string, temporary: string): boolean {
+  let isNoneLeft = true;
+  // A line spells the directory as its process did, and two processes may reach one directory under two names: on macOS
+  // /tmp is a link to /private/tmp.
+  let spelling = temporary;
+  let isTemporary = true;
+  for (const line of readFileSync(list, "utf8").split("\n")) {
+    if (!line) continue;
+    const directory = dirname(line);
+    if (directory !== spelling) {
+      spelling = directory;
+      try {
+        isTemporary = realpathSync.native(directory) === realpathSync.native(temporary);
+      } catch {
+        isTemporary = false;
+      }
+    }
+    const name = basename(line);
+    if (!isTemporary || name === "" || name === "." || name === ".." || name === nameOfLists) continue;
+    try {
+      rmSync(join(temporary, name), { recursive: true, force: true });
+    } catch {
+      // It belongs to another user, or a directory in it has lost its permissions.
+      isNoneLeft = false;
+    }
+  }
+  return isNoneLeft;
+}
+
 function removeFoldersOfDeadProcesses(lists: string, namespace: string) {
   for (const name of readdirSync(lists)) {
     try {
@@ -55,12 +86,10 @@ function removeFoldersOfDeadProcesses(lists: string, namespace: string) {
       const [pid, start, itsNamespace] = name.split("-");
       if (itsNamespace !== namespace || Date.now() - statSync(list).mtimeMs < graceOfDeadProcess) continue;
       if (startOf(Number(pid)) === start) continue;
-      for (const folder of readFileSync(list, "utf8").split("\n")) {
-        if (folder && dirname(folder) === dirname(lists)) rmSync(folder, { recursive: true, force: true });
-      }
-      rmSync(list, { force: true });
+      // The list is all that names the folders: it stays for the next process while one of them is left.
+      if (removeFoldersOf(list, dirname(lists))) rmSync(list, { force: true });
     } catch {
-      // Another process is removing the same, or the folder belongs to another user.
+      // Another process is removing the same, or the list belongs to another user.
     }
   }
 }
@@ -96,16 +125,27 @@ function forgetListsOfRemovedFolders() {
   }
 }
 
-function removeOwnFolders() {
+/**
+ * Removes the folders that this process has made and that are still there. Answers those that are gone, and those that are
+ * left with the error of each. removeOwnFoldersWhenStopped() calls it at the exit. A program that answers signals itself, as
+ * scripts/runner.node.ts does, calls it in a listener of "exit" that it sets before its first folder.
+ */
+export function removeOwnFolders() {
+  const removed: string[] = [];
+  const left: [folder: string, error: unknown][] = [];
   for (const { folders } of listsOfThisProcess.values()) {
     for (const folder of folders) {
+      if (!existsSync(folder)) continue;
       try {
         rmSync(folder, { recursive: true, force: true, maxRetries: 2 });
-      } catch {
+        removed.push(folder);
+      } catch (error) {
         // A child that is still running writes into it. The next process removes what is left.
+        left.push([folder, error]);
       }
     }
   }
+  return { removed, left };
 }
 
 let removesOwnFoldersWhenStopped = false;

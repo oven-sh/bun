@@ -685,6 +685,9 @@ describe("fs.watch", () => {
       expect(err.path).toBe(filepath);
       expect(err.code).toBe("EACCES");
       expect(err.syscall).toBe("watch");
+    } finally {
+      // Nothing removes the folder of this file while its owner may not read a directory in it.
+      fs.chmodSync(filepath, 0o700);
     }
   });
 

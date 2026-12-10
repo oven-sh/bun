@@ -15,6 +15,11 @@ test/bundler/bundler_compile.test.ts
 test/bundler/bundler_compile_embedded.test.ts
 test/bundler/bundler_compile_imports.test.ts
 
+# a missing check in JSC::AOT::Modules::showStoresToReloadedImporters, whose callers check
+test/aot/a-mock-of-a-built-in-module-that-an-earlier-test-file-spied-on.test.ts
+test/aot/a-spy-on-a-built-in-module-is-read-by-what-is-first-imported-after-a-reset.test.ts
+test/aot/a-spy-on-a-built-in-module-is-read-by-what-is-imported-after-a-reset.test.ts
+
 # 3rd party napi
 test/js/third_party/prisma/prisma.test.ts
 test/js/third_party/remix/remix.test.ts

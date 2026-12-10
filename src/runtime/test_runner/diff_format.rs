@@ -10,14 +10,15 @@ use super::pretty_format::{FormatOptions, JestPrettyFormat, MessageLevel};
 /// Renders a Jest-style diff of two already-formatted values. Formatting a JS value runs user code
 /// (getters, Proxy traps) and can throw, so it happens up front in [`DiffFormatter::new`], never
 /// inside `Display::fmt`.
-pub struct DiffFormatter<'a> {
+pub(crate) struct DiffFormatter<'a> {
     pub(crate) received_string: Cow<'a, [u8]>,
     pub(crate) expected_string: Cow<'a, [u8]>,
     pub(crate) not: bool,
 }
 
 impl<'a> DiffFormatter<'a> {
-    pub fn new(
+    #[optimize(size)]
+    pub(crate) fn new(
         global_this: &JSGlobalObject,
         received: JSValue,
         expected: JSValue,
@@ -54,7 +55,7 @@ impl<'a> DiffFormatter<'a> {
         })
     }
 
-    pub fn from_strings(received: &'a [u8], expected: &'a [u8], not: bool) -> Self {
+    pub(crate) fn from_strings(received: &'a [u8], expected: &'a [u8], not: bool) -> Self {
         DiffFormatter {
             received_string: Cow::Borrowed(received),
             expected_string: Cow::Borrowed(expected),
@@ -74,6 +75,7 @@ fn trim_one_newline(mut buf: Vec<u8>) -> Vec<u8> {
 }
 
 impl<'a> fmt::Display for DiffFormatter<'a> {
+    #[optimize(size)]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let diff_config =
             DiffConfig::default(Output::is_ai_agent(), Output::enable_ansi_colors_stderr());
@@ -95,19 +97,8 @@ impl<'a> fmt::Display for DiffFormatter<'a> {
 /// type and `bun_bundler_jsc` is a lower-tier crate that cannot depend on it;
 /// the `extern "C"` symbol resolves the same at link time regardless of which
 /// crate defines it.
-#[unsafe(no_mangle)]
-extern "C" fn zig__renderDiff(
-    expected_ptr: *const core::ffi::c_char,
-    expected_len: usize,
-    received_ptr: *const core::ffi::c_char,
-    received_len: usize,
-) {
-    // SAFETY: caller (BunAnalyzeTranspiledModule.cpp) passes a valid UTF-8 buffer
-    // of length `expected_len` that outlives this call.
-    let expected = unsafe { bun_core::ffi::slice(expected_ptr.cast::<u8>(), expected_len) };
-    // SAFETY: caller (BunAnalyzeTranspiledModule.cpp) passes a valid UTF-8 buffer
-    // of length `received_len` that outlives this call.
-    let received = unsafe { bun_core::ffi::slice(received_ptr.cast::<u8>(), received_len) };
+// HOST_EXPORT(zig__renderDiff, c)
+pub(crate) fn render_diff(expected: &[u8], received: &[u8]) {
     let formatter = DiffFormatter::from_strings(received, expected, false);
     let _ = bun_core::output::error_writer().print(format_args!("DIFF:\n{}\n", formatter));
 }

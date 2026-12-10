@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDirWithFiles } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, isLinux, isWindows, tempDirWithFiles } from "harness";
+import { closeSync, openSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
 
@@ -45,7 +46,7 @@ test("Response with streaming body can be cloned", async () => {
 
 test("Request with large streaming body can be cloned", async () => {
   let largeData = "x".repeat(1024 * 1024); // 1MB of data
-  let chunks = [];
+  let chunks: string[] = [];
   for (let chunkSize = 1024; chunkSize <= 1024 * 1024; chunkSize *= 2) {
     chunks.push(largeData.slice(0, chunkSize));
   }
@@ -71,7 +72,7 @@ test("Request with large streaming body can be cloned", async () => {
 
 test("Request with large streaming body can be cloned (pull)", async () => {
   let largeData = "x".repeat(1024 * 1024); // 1MB of data
-  let chunks = [];
+  let chunks: string[] = [];
   for (let chunkSize = 1024; chunkSize <= 1024 * 1024; chunkSize *= 2) {
     chunks.push(largeData.slice(0, chunkSize));
   }
@@ -522,9 +523,7 @@ test("ReadableStream with mixed content (starting with ArrayBuffer) can be conve
   expect(text).toContain("Здравствуй, мир!");
 });
 
-// The tee behind Request/Response.clone() enqueues the same chunk object into both
-// branches (cloneForBranch2 = false, matching Node and browsers). The cloned branch
-// must not hold a copy of the chunk at all.
+// On purpose, and unlike the spec: a copy of each chunk costs the size of the body for each clone.
 test.each(["Request", "Response"])(
   "%s.clone(): the cloned branch receives the same chunk object, not a copy",
   async kind => {
@@ -551,6 +550,65 @@ test.each(["Request", "Response"])(
   },
 );
 
+describe("the bodies of a clone chain share each chunk", () => {
+  const chunk = new Uint8Array([1, 2, 3]);
+  const makeStream = () =>
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+  const readers: [string, (stream: ReadableStream) => Promise<Uint8Array>][] = [
+    ["reader.read()", async stream => (await stream.getReader().read()).value],
+    [
+      "for await",
+      async stream => {
+        for await (const chunk of stream) return chunk;
+        throw new Error("The stream had no chunk.");
+      },
+    ],
+    [
+      "pipeTo()",
+      async stream => {
+        const chunks: Uint8Array[] = [];
+        await stream.pipeTo(new WritableStream({ write: chunk => void chunks.push(chunk) }));
+        return chunks[0];
+      },
+    ],
+    ["reader.readMany()", async stream => (await (stream.getReader() as any).readMany()).value[0]],
+    ["Bun.readableStreamToArray()", async stream => (await Bun.readableStreamToArray(stream))[0]],
+    ["tee()", async stream => (await stream.tee()[1].getReader().read()).value],
+  ];
+  test.each(readers)("%s", async (_, readFirstChunk) => {
+    const original = new Request("https://example.com", { method: "POST", body: makeStream() });
+    const clone = original.clone();
+    const bodies = [original, clone, clone.clone(), new Request("https://example.com/other", original)];
+    const chunks = await Promise.all(bodies.map(({ body }) => readFirstChunk(body!)));
+    expect(chunks.map(it => it === chunk)).toEqual([true, true, true, true]);
+  });
+
+  test("a chunk that isn't bytes is passed through", async () => {
+    const chunks = ["text", { a: 1 }, () => {}];
+    const clone = new Response(
+      new ReadableStream({
+        start(controller) {
+          for (const chunk of chunks) controller.enqueue(chunk);
+          controller.close();
+        },
+      }),
+    ).clone();
+    const values = await Bun.readableStreamToArray(clone.body!);
+    expect(values.length).toBe(3);
+    for (let i = 0; i < chunks.length; i++) expect(values[i]).toBe(chunks[i]);
+  });
+
+  test("like the branches of ReadableStream.prototype.tee()", async () => {
+    const [a, b] = makeStream().tee();
+    expect((await b.getReader().read()).value).toBe((await a.getReader().read()).value);
+  });
+});
+
 test("fetch().clone(): chunks buffered for the unread clone share the original branch's buffers", async () => {
   const total = 8 * 1024 * 1024;
   const chunk = new Uint8Array(64 * 1024).fill(42);
@@ -573,8 +631,6 @@ test("fetch().clone(): chunks buffered for the unread clone share the original b
   const response = await fetch(server.url);
   const clone = response.clone();
 
-  // Drain both branches in lockstep: the clone must receive the exact same chunk
-  // object the original branch does (no per-chunk copy).
   const r0 = response.body!.getReader();
   const r1 = clone.body!.getReader();
   let bytes = 0;
@@ -667,6 +723,14 @@ test("new Request(request) with a locked stream body throws a catchable TypeErro
     stderr: "",
     exitCode: 0,
   });
+});
+
+test("new Request(request) has a used body while a reader holds the body of a request made from a string", async () => {
+  const source = new Request("http://example.com/", { method: "POST", body: "body" });
+  source.body!.getReader();
+  const copy = new Request(source);
+  expect(copy.bodyUsed).toBe(true);
+  expect(await copy.text().catch(error => error)).toBeInstanceOf(TypeError);
 });
 
 // https://fetch.spec.whatwg.org/#dom-request-clone (step 1)
@@ -865,6 +929,35 @@ describe("clone() throws when the body is disturbed or locked", () => {
   });
 });
 
+// hono's app.mount() copies the request with `new Request(url, request)`, also after a middleware has read the body.
+test("a copy of a used Request has its method and headers and an empty body", async () => {
+  const used = new Request("http://example.com/sub/x", { method: "POST", body: "once", headers: { "x-a": "1" } });
+  await used.text();
+  for (const copy of [new Request("http://example.com/x", used), new Request(used)]) {
+    expect([copy.method, copy.headers.get("x-a"), copy.bodyUsed, await copy.text()]).toEqual(["POST", "1", false, ""]);
+  }
+  expect(new Request("http://example.com/x", used).url).toBe("http://example.com/x");
+
+  await using server = Bun.serve({
+    port: 0,
+    fetch: async req => new Response(`${req.method} ${JSON.stringify(await req.text())}`),
+  });
+  const sent = new Request(server.url as any, { method: "POST", body: "once" });
+  await sent.text();
+  expect(await (await server.fetch(sent)).text()).toBe('POST ""');
+});
+
+test("new Request(request, init) copies an empty body instead of sharing the stream", async () => {
+  const source = new Request("http://example.com/", { method: "POST", body: "" });
+  const copy = new Request(source, {});
+  expect(copy.body).not.toBe(source.body);
+  expect(await Promise.all([source.text(), copy.text()])).toEqual(["", ""]);
+
+  const response = new Response("");
+  const fromResponse = new Request("http://example.com/", response);
+  expect(await Promise.all([response.text(), fromResponse.text()])).toEqual(["", ""]);
+});
+
 // https://fetch.spec.whatwg.org/#concept-body-clone: clone() tees the body
 // stream and *replaces* this's body stream with one tee branch. If `.body`
 // was observed before the clone, the original's `.body` must become a fresh
@@ -885,7 +978,7 @@ describe.concurrent("clone() after `.body` was observed returns a fresh tee bran
     expect(before.locked).toBe(false);
     expect(target.bodyUsed).toBe(false);
 
-    const cloned = target.clone();
+    const cloned = target.clone() as Request | Response;
     const after = target.body!;
 
     // Spec: .body is a new tee branch; the pre-clone stream is the tee
@@ -968,7 +1061,6 @@ describe.concurrent("clone() after `.body` was observed returns a fresh tee bran
               controller.close();
             },
           }),
-          // @ts-expect-error duplex
           duplex: "half",
         }),
     ],
@@ -1042,7 +1134,6 @@ test("new Request(src, init) with a user ReadableStream body: both derived and s
         controller.close();
       },
     });
-  // @ts-expect-error duplex
   const make = () => new Request("http://example.com/", { method: "POST", body: stream(), duplex: "half" });
   const bytes = async (r: Request | Response) => [...new Uint8Array(await r.arrayBuffer())];
 
@@ -1053,7 +1144,7 @@ test("new Request(src, init) with a user ReadableStream body: both derived and s
   // Bun extension: a Response as the second argument contributes its body via
   // the sibling Response-source branch in construct_into.
   const responseSrc = new Response(stream());
-  // @ts-expect-error Bun accepts a Response as init
+  // Bun accepts a Response as init
   const fromResponse = new Request("http://example.com/", responseSrc);
   expect({
     twoArg: { derived: await bytes(twoArg), src: await bytes(twoArgSrc) },
@@ -1121,7 +1212,9 @@ describe("clone() of a body over an unread native stream keeps the Blob behind i
     await using server = Bun.serve({
       port: 0,
       fetch: req =>
-        new URL(req.url).pathname === "/clone" ? new Response(file().stream()).clone() : new Response(file().stream()),
+        new URL(req.url).pathname === "/clone"
+          ? (new Response(file().stream()).clone() as Response)
+          : new Response(file().stream()),
     });
     const results: Record<string, [string | null, string]> = {};
     for (const path of ["/direct", "/clone"]) {
@@ -1138,7 +1231,7 @@ describe("clone() of a body over an unread native stream keeps the Blob behind i
   // them. A body over such a store is read as one stream and teed instead,
   // whether it was given as a stream or as the Blob itself, and both bodies
   // see the whole input.
-  async function cloneInChild(bodyExpr: string, args: string[] = []) {
+  async function cloneInChild(bodyExpr: string, fifo?: string) {
     await using proc = Bun.spawn({
       cmd: [
         bunExe(),
@@ -1147,17 +1240,20 @@ describe("clone() of a body over an unread native stream keeps the Blob behind i
          const c = r.clone();
          const [a, b] = await Promise.all([r.text(), c.text()]);
          console.log(JSON.stringify([a, b]));`,
-        ...args,
+        ...(fifo ? [fifo] : []),
       ],
       env: bunEnv,
-      stdin: "pipe",
+      // A child that reads the FIFO never reads stdin and can exit before a write to it, which is EPIPE.
+      stdin: fifo ? "ignore" : "pipe",
       stdout: "pipe",
       stderr: "pipe",
     });
-    proc.stdin.write("hello ");
-    await proc.stdin.flush();
-    proc.stdin.write("world");
-    await proc.stdin.end();
+    if (proc.stdin) {
+      proc.stdin.write("hello ");
+      await proc.stdin.flush();
+      proc.stdin.write("world");
+      await proc.stdin.end();
+    }
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     return { stdout: stdout.trim(), stderr, exitCode };
   }
@@ -1171,6 +1267,18 @@ describe("clone() of a body over an unread native stream keeps the Blob behind i
     expect(await cloneInChild("Bun.stdin")).toEqual(bothBodiesReadStdin);
   });
 
+  // Reads of one fd share its offset, so the second Blob would start where the first one ended.
+  test("a body over a regular file given by file descriptor is teed, not duped", async () => {
+    const fd = openSync(join(tempDirWithFiles("body-clone-fd", { "a.txt": "hello world" }), "a.txt"), "r");
+    try {
+      const original = new Response(Bun.file(fd));
+      const clone = original.clone();
+      expect(await Promise.all([original.text(), clone.text()])).toEqual(["hello world", "hello world"]);
+    } finally {
+      closeSync(fd);
+    }
+  });
+
   // The same store kind reached by path: stat says it is not a regular file.
   test.skipIf(isWindows)("a body over a FIFO opened by path is still teed", async () => {
     const fifo = join(tempDirWithFiles("body-clone-fifo", {}), "body.fifo");
@@ -1180,8 +1288,161 @@ describe("clone() of a body over an unread native stream keeps the Blob behind i
       stdout: "ignore",
       stderr: "inherit",
     });
-    expect(await cloneInChild("Bun.file(process.argv.at(-1)).stream()", [fifo])).toEqual(bothBodiesReadStdin);
+    expect(await cloneInChild("Bun.file(process.argv.at(-1)).stream()", fifo)).toEqual(bothBodiesReadStdin);
     expect(await writer.exited).toBe(0);
+  });
+
+  test.skipIf(isWindows)("a body over a FIFO given by path as the Blob itself is teed, not duped", async () => {
+    const fifo = join(tempDirWithFiles("body-clone-fifo-blob", {}), "body.fifo");
+    expect(Bun.spawnSync({ cmd: ["mkfifo", fifo] }).exitCode).toBe(0);
+    await using writer = Bun.spawn({
+      cmd: ["sh", "-c", `printf 'hello world' > "$1"`, "sh", fifo],
+      stdout: "ignore",
+      stderr: "inherit",
+    });
+    expect(await cloneInChild("Bun.file(process.argv.at(-1))", fifo)).toEqual(bothBodiesReadStdin);
+    expect(await writer.exited).toBe(0);
+  });
+
+  // The body shares its store with the Bun.file() it was made from. A stat cached
+  // there is what `size`, `lastModified`, `exists()` and a later `.body` answer from.
+  describe("clone() of a Bun.file() body does not change what the Bun.file() answers", () => {
+    const post = (body: Bun.BunFile) => new Request("http://example.com/", { method: "POST", body });
+    const cloners: Array<[string, (file: Bun.BunFile) => unknown]> = [
+      ["Response.clone()", file => new Response(file).clone()],
+      ["Request.clone()", file => post(file).clone()],
+      ["new Request(request)", file => new Request(post(file))],
+      ["new Request(request, init)", file => new Request(post(file), { headers: { "x-test": "1" } })],
+      // Bun takes a Response as init and clones its body.
+      ["new Request(url, response)", file => new Request("http://example.com/", new Response(file))],
+    ];
+
+    async function afterClone<T>(
+      clone: (file: Bun.BunFile) => unknown,
+      change: (path: string) => void,
+      read: (file: Bun.BunFile) => T | Promise<T>,
+    ) {
+      const path = join(tempDirWithFiles("body-clone-answers", { "log.txt": "12345" }), "log.txt");
+      const file = Bun.file(path);
+      clone(file);
+      change(path);
+      return await read(file);
+    }
+    const grow = (path: string) => writeFileSync(path, "123456789");
+
+    test.each(cloners)("%s: size and a later body see a file that grew", async (_, clone) => {
+      expect({
+        size: await afterClone(clone, grow, file => file.size),
+        body: await afterClone(clone, grow, file => Bun.readableStreamToText(new Response(file).body!)),
+      }).toEqual({ size: 9, body: "123456789" });
+    });
+
+    test("lastModified and exists() see a file that changed", async () => {
+      const clone = cloners[0][1];
+      const mtime = new Date("2033-05-18T03:33:20.000Z");
+      expect({
+        lastModified: await afterClone(
+          clone,
+          path => utimesSync(path, mtime, mtime),
+          file => file.lastModified,
+        ),
+        exists: await afterClone(clone, unlinkSync, file => file.exists()),
+      }).toEqual({ lastModified: mtime.getTime(), exists: false });
+    });
+
+    test("both bodies see a file that grew", async () => {
+      const path = join(tempDirWithFiles("body-clone-grew", { "log.txt": "12345" }), "log.txt");
+      const original = new Response(Bun.file(path));
+      const clone = original.clone();
+      grow(path);
+      expect(await Promise.all([original.body, clone.body].map(body => Bun.readableStreamToText(body!)))).toEqual([
+        "123456789",
+        "123456789",
+      ]);
+    });
+
+    test("exists() sees a file that was created before the clone", async () => {
+      const path = join(tempDirWithFiles("body-clone-created", {}), "later.txt");
+      const file = Bun.file(path);
+      expect(await file.exists()).toBe(false);
+      writeFileSync(path, "12345");
+      new Response(file).clone();
+      expect(await file.exists()).toBe(true);
+    });
+
+    test("the size console.log prints for the clone", () => {
+      const sizeOf = (change: (path: string) => void, body: (file: Bun.BunFile) => Blob) => {
+        const path = join(tempDirWithFiles("body-clone-label", { "log.txt": "12345" }), "log.txt");
+        const clone = new Response(body(Bun.file(path))).clone();
+        change(path);
+        return [Bun.inspect(clone), Bun.inspect(clone)].map(printed => printed.split("\n")[0]).join(" ");
+      };
+      expect({
+        whole: sizeOf(
+          () => {},
+          file => file,
+        ),
+        slice: sizeOf(
+          () => {},
+          file => file.slice(1, 4),
+        ),
+        grew: sizeOf(grow, file => file),
+        deleted: sizeOf(unlinkSync, file => file),
+      }).toEqual({
+        whole: "Response (5 bytes) { Response (5 bytes) {",
+        slice: "Response (3 bytes) { Response (3 bytes) {",
+        grew: "Response (9 bytes) { Response (9 bytes) {",
+        deleted: "Response { Response {",
+      });
+    });
+
+    // procfs reports `st_size == 0` for a file that has content, so with that stat cached all three read "".
+    test.skipIf(!isLinux)("a procfs file is read whole", async () => {
+      const file = Bun.file("/proc/sys/kernel/ostype");
+      const original = new Response(file);
+      const clone = original.clone();
+      expect({
+        original: await original.text(),
+        clone: await clone.text(),
+        file: await file.text(),
+      }).toEqual({ original: "Linux\n", clone: "Linux\n", file: "Linux\n" });
+    });
+  });
+
+  // No bytes to compete for: it is duped like a regular file, and each body fails when it is read.
+  describe("clone() of a body that cannot be read does not throw", () => {
+    const sizeRead = (file: Bun.BunFile) => (file.size, file);
+    const directory = () => tempDirWithFiles("body-clone-dir", {});
+
+    async function codes(file: Bun.BunFile) {
+      const original = new Response(file);
+      const clone = original.clone();
+      const results = await Promise.allSettled([original.text(), clone.text()]);
+      return results.map(result => (result.status === "rejected" ? result.reason?.code : result.status));
+    }
+
+    test("a directory by path", async () => {
+      expect({
+        fresh: await codes(Bun.file(directory())),
+        sizeRead: await codes(sizeRead(Bun.file(directory()))),
+      }).toEqual({ fresh: ["EISDIR", "EISDIR"], sizeRead: ["EISDIR", "EISDIR"] });
+    });
+
+    test("a directory by file descriptor", async () => {
+      const fd = openSync(directory(), "r");
+      try {
+        expect({
+          fresh: await codes(Bun.file(fd)),
+          sizeRead: await codes(sizeRead(Bun.file(fd))),
+        }).toEqual({ fresh: ["EISDIR", "EISDIR"], sizeRead: ["EISDIR", "EISDIR"] });
+      } finally {
+        closeSync(fd);
+      }
+    });
+
+    test("a file descriptor that is not open", async () => {
+      expect(await codes(Bun.file(1_000_000))).toEqual(["EBADF", "EBADF"]);
+    });
   });
 });
 
@@ -1235,9 +1496,7 @@ test("Blob type from a consumed Response keeps the original content-type after c
 });
 
 describe("Response.clone() of a stream body shares chunk references between tee branches", () => {
-  // Node, Chrome, and Firefox enqueue the same chunk object into both tee branches when cloning
-  // a body (cloneForBranch2 = false). Deep-copying every chunk per branch turns an N-deep clone
-  // chain into O(N * body bytes) of retained memory.
+  // Deep-copying every chunk per branch turns an N-deep clone chain into O(N * body bytes) of retained memory.
   test("deep clone chain does not retain O(depth * bytes)", async () => {
     // A 4 MB streaming body cloned 50 deep previously retained ~50 separate copies of every
     // 64 KB chunk (~200 MB). With shared chunk references only one copy of the body bytes is
@@ -1372,7 +1631,7 @@ describe("Bun.serve: clone() of an incoming request whose body nobody reads", ()
     let data = "";
     const socket = await Bun.connect({
       hostname: "127.0.0.1",
-      port: server.port,
+      port: server.port!,
       socket: {
         data(_socket, chunk) {
           data += chunk.toString();
@@ -1467,7 +1726,7 @@ describe("clone() of a body that fails mid-stream", () => {
         return new Response("handler threw", { status: 500 });
       },
     });
-    const client = net.connect(server.port, "127.0.0.1");
+    const client = net.connect(server.port!, "127.0.0.1");
     try {
       client.on("error", () => {});
       client.write(

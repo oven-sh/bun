@@ -46,13 +46,15 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createWriteStream, existsSync, readFileSync } from "node:fs";
+import { closeSync, createWriteStream, existsSync, openSync, readFileSync, readSync, readdirSync } from "node:fs";
 import { chmod, copyFile, cp, lstat, mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { ReadableStream as NodeWebReadable } from "node:stream/web";
+import { locations } from "./ci-images/spec.ts";
 import { BuildError, assert, describeError } from "./error.ts";
+import { formatElapsed } from "./tty.ts";
 
 // On Windows, prefer the OS-shipped bsdtar. Git-for-Windows / MSYS put GNU tar
 // earlier in PATH, and GNU tar parses `C:\...` as an rsh `host:path` spec
@@ -65,13 +67,13 @@ const tarExe =
 
 /**
  * Read-only prefetch cache baked into CI images by `scripts/prefetch-deps.ts`
- * (run from bootstrap.{sh,ps1} at image-bake time). When set, downloads check
+ * (run by the `prefetch` tool of ci-images/spec.ts at image-bake time). When set, downloads check
  * here first and copy on hit instead of hitting the network.
  *
  * Layout:
  *   <prefetchDir>/by-url/<sha256(url)[:32]>   raw downloaded bytes (any URL)
  *   <prefetchDir>/extracted/<basename(dest)>/ pre-extracted prebuilt trees
- *                                             (.identity inside)
+ *                                             (stamps inside: `stampPrebuilt`)
  *
  * Both are content-addressed — a dep version bump changes the URL/identity, so
  * stale prefetch entries are simply not found and the build falls through to
@@ -87,7 +89,8 @@ const tarExe =
 export const prefetchDir: string | undefined = (() => {
   const env = process.env.BUN_BUILD_PREFETCH_DIR;
   if (env) return env;
-  const wellKnown = process.platform === "win32" ? "C:\\bun-prefetch" : "/opt/bun-prefetch";
+  // Where a CI image's bake put them.
+  const wellKnown = process.platform === "win32" ? locations.prefetch.windows : locations.prefetch.linux;
   return existsSync(wellKnown) ? wellKnown : undefined;
 })();
 
@@ -103,18 +106,17 @@ export function prefetchPathForUrl(url: string, dir = prefetchDir): string | und
 }
 
 /**
- * If `prefetchDir/extracted/<basename(dest)>/<stampFile>` matches `expected`,
+ * If `prefetchDir/extracted/<basename(dest)>/` has the stamps asked for,
  * copy that tree to `dest` and return true. Used by fetchPrebuilt to
  * skip download+extract entirely when the image has the right version baked.
  *
  * Recursive copy (not symlink) so the per-build cacheDir stays self-contained
  * and writable; the prefetch tree may be read-only.
  */
-export async function tryPrefetchExtracted(dest: string, stampFile: string, expected: string): Promise<boolean> {
+async function tryPrefetchExtracted(dest: string, identity: string, sha256: string | undefined): Promise<boolean> {
   if (prefetchDir === undefined) return false;
   const src = resolve(prefetchDir, "extracted", basename(dest));
-  const stamp = resolve(src, stampFile);
-  if (!existsSync(stamp) || readFileSync(stamp, "utf8").trim() !== expected) return false;
+  if (!prebuiltIsCurrent(src, identity, sha256)) return false;
   console.log(`using prefetch cache: ${src}`);
   // Stage-then-rename so an interrupted copy doesn't leave a stamped-but-
   // incomplete tree at dest (same publish discipline as fetchPrebuilt).
@@ -166,27 +168,31 @@ export const downloadRetry: RetryPolicy = {
  * Checks `prefetchDir/by-url/` first — on a CI image with a warm prefetch
  * cache the network is never touched for matching URLs.
  *
- * @param logPrefix Unused: under ninja, stream.ts already prefixes every line
- *   with the dep name.
  * @param retry Tests pass a schedule with no backoff to drive the full
  *   attempt count without sleeping through it.
  */
 export async function downloadWithRetry(
   url: string,
   dest: string,
-  logPrefix: string,
   retry: RetryPolicy = downloadRetry,
+  /** What the file must hash to (lowercase hex). Other bytes never land at `dest`. */
+  sha256?: string,
 ): Promise<void> {
   const prefetched = prefetchPathForUrl(url);
   if (prefetched !== undefined && existsSync(prefetched)) {
-    console.log(`using prefetch cache: ${prefetched}`);
     await mkdir(resolve(dest, ".."), { recursive: true });
     // Same temp-then-rename atomicity as the network path below — an
     // interrupted copy must not leave a partial file claiming to be complete.
     const tmp = `${dest}.${process.pid}.partial`;
     await copyFile(prefetched, tmp);
-    await rename(tmp, dest);
-    return;
+    if (sha256 === undefined || sha256OfFile(tmp) === sha256) {
+      console.log(`using prefetch cache: ${prefetched}`);
+      await rename(tmp, dest);
+      return;
+    }
+    // The cache is keyed by URL: it has the old bytes of a file that was published and pinned again since the bake.
+    console.log(`ignoring ${prefetched}: its sha256 is not ${sha256}`);
+    await rm(tmp, { force: true });
   }
 
   const maxAttempts = retry.attempts;
@@ -215,6 +221,15 @@ export async function downloadWithRetry(
       // Cast: DOM ReadableStream vs node:stream/web ReadableStream — same
       // shape at runtime, different TS lib declarations.
       await pipeline(Readable.fromWeb(res.body as unknown as NodeWebReadable), createWriteStream(tmpPath));
+      if (sha256 !== undefined) {
+        const actual = sha256OfFile(tmpPath);
+        if (actual !== sha256) {
+          permanent = true;
+          throw new BuildError(`${url}: sha256 is ${actual}, expected ${sha256}`, {
+            hint: "The server sent something other than the pinned file. Find out why before changing the pin",
+          });
+        }
+      }
       await rename(tmpPath, dest);
       return;
     } catch (err) {
@@ -226,7 +241,7 @@ export async function downloadWithRetry(
     }
   }
 
-  // 4xx: throw the status error directly — wrapping it in "after N attempts"
+  // 4xx or a wrong sha256: throw that error directly — wrapping it in "after N attempts"
   // is misleading (we only made one), and callers (prefetch-deps.ts) need to
   // distinguish 404 from transient failures by message.
   if (permanent) throw lastError;
@@ -237,6 +252,99 @@ export async function downloadWithRetry(
   });
 }
 
+/** Lowercase hex. Read in pieces: a WebKit tarball can be over a gigabyte (and see "Streaming to disk" above). */
+export function sha256OfFile(file: string): string {
+  const hash = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(1 << 20);
+  const descriptor = openSync(file, "r");
+  try {
+    for (let read; (read = readSync(descriptor, buffer, 0, buffer.length, null)) > 0;) {
+      hash.update(buffer.subarray(0, read));
+    }
+  } finally {
+    closeSync(descriptor);
+  }
+  return hash.digest("hex");
+}
+
+/** Throws unless `file`'s sha256 is `expected` (lowercase hex). */
+export function checkSha256(file: string, expected: string): void {
+  const actual = sha256OfFile(file);
+  if (actual !== expected) throw new BuildError(`${basename(file)}: sha256 is ${actual}, expected ${expected}`);
+}
+
+/**
+ * The sha256 of what `sha256sum` prints for the files under `root`, sorted by path. Modes are left out: Windows has
+ * none. The `update-<name>.yml` workflows compute the same with `find`, `sort` and `sha256sum`.
+ */
+export function sha256OfTree(root: string): string {
+  const files = (directory: string): string[] =>
+    readdirSync(resolve(root, directory), { withFileTypes: true }).flatMap(entry => {
+      const path = directory + entry.name;
+      // A line break could spell out the lines of other files, and the rest is not unpacked the same everywhere.
+      assert(/^[ -[\]-~]+$/.test(path), `${JSON.stringify(path)} has a backslash or what is not printable ASCII in it`);
+      if (entry.isDirectory()) return files(`${path}/`);
+      assert(entry.isFile(), `${path} is neither a file nor a directory`);
+      return path;
+    });
+  const hash = createHash("sha256");
+  for (const path of files("").sort()) hash.update(`${sha256OfFile(resolve(root, path))}  ${path}\n`);
+  return hash.digest("hex");
+}
+
+export function githubArchiveUrl(repo: string, commit: string): string {
+  return `https://github.com/${repo}/archive/${commit}.tar.gz`;
+}
+
+/**
+ * Replaces `dest` by what the archive of a commit holds. If that is not the pinned files, the archive is deleted: its
+ * cache is shared with checkouts that do not check. GitHub makes the archive when it is asked for one and does not
+ * promise the same bytes each time, so the pin is of the files (`sha256OfTree`).
+ */
+export async function unpackGithubArchive(tarball: string, dest: string, sha256: string): Promise<void> {
+  await rm(dest, { recursive: true, force: true });
+  await mkdir(dest, { recursive: true });
+  await extractTarGz(tarball, dest);
+  try {
+    const actual = sha256OfTree(dest);
+    assert(actual === sha256, `${basename(tarball)}: the sha256 of its files is ${actual}, expected ${sha256}`, {
+      hint: "If you changed the commit, that is its pin. If not, find out why before changing the pin",
+    });
+  } catch (error) {
+    await rm(tarball, { force: true });
+    throw error;
+  }
+}
+
+/**
+ * The sha256 that `sums` has for `url`. `sums` is a file in the format of `sha256sum`, whose names are the ends of
+ * URLs (`<release tag>/<asset>`).
+ */
+export function pinnedSha256(sums: string, url: string): string | undefined {
+  for (const line of readFileSync(sums, "utf8").split("\n")) {
+    const match = /^([0-9a-f]{64})  (\S+)\r?$/.exec(line);
+    if (match !== null && url.endsWith(`/${match[2]}`)) return match[1];
+  }
+  return undefined;
+}
+
+/**
+ * `.identity` says what the tree is, `.sha256` which pin its tarball was checked against. Two files, because checkouts
+ * share the cache: one that has no pin for this identity has to take a checked tree as it is, not replace it.
+ */
+export async function stampPrebuilt(tree: string, identity: string, sha256: string | undefined): Promise<void> {
+  // The tarball may have brought one: it does not get to vouch for itself.
+  await rm(resolve(tree, ".sha256"), { recursive: true, force: true });
+  if (sha256 !== undefined) await writeFile(resolve(tree, ".sha256"), sha256 + "\n");
+  await writeFile(resolve(tree, ".identity"), identity + "\n");
+}
+
+export function prebuiltIsCurrent(tree: string, identity: string, sha256: string | undefined): boolean {
+  const holds = (stamp: string, value: string) =>
+    existsSync(resolve(tree, stamp)) && readFileSync(resolve(tree, stamp), "utf8").trim() === value;
+  return holds(".identity", identity) && (sha256 === undefined || holds(".sha256", sha256));
+}
+
 /**
  * Extract a .tar.gz archive with mtime normalization.
  *
@@ -244,11 +352,8 @@ export async function downloadWithRetry(
  * have one: `<repo>-<commit>/`).
  *
  * `-m` sets extracted mtimes to NOW instead of the archive's stored mtimes.
- * This is CRITICAL for correct incremental builds: tarballs store commit-time
- * mtimes (e.g. 2023), so re-fetching at a new commit gives headers 2024-ish
- * mtimes — older than any .o we built yesterday. Downstream ninja staleness
- * checks miss the change entirely. With -m, everything extracted is "now",
- * so any .o built BEFORE this extraction is correctly stale.
+ * The build tells a changed file by its mtime and size, and two archives can
+ * store the same ones for different bytes.
  *
  * @param stripComponents How many top-level dirs to strip. 1 for github
  *   archives. 0 for tarballs that are already flat (e.g. prebuilt WebKit
@@ -345,7 +450,7 @@ function prebuiltDownloadError(name: string, url: string, cause: unknown): Error
  *
  * Generic mechanism for the `{ kind: "prebuilt" }` Source variant. Download a
  * tarball with pre-compiled libraries, extract to `dest/`, write `.identity`
- * stamp. On next fetch, if stamp matches, skip download (restat prunes).
+ * stamp. On next fetch, if stamp matches, skip download.
  *
  * Tarball layout assumption: single top-level directory. We extract to a
  * staging dir, hoist the single child into `dest/`. Matches GitHub release
@@ -354,6 +459,8 @@ function prebuiltDownloadError(name: string, url: string, cause: unknown): Error
  * `dest/` (no hoist).
  *
  * @param identity Written to `dest/.identity`. Changing it triggers re-download.
+ * @param sha256 What the tarball must hash to. It is not unpacked otherwise. A
+ *   tree that was not checked against it is fetched again.
  * @param rmPaths Paths (relative to `dest/`) to delete after extraction.
  *   Used to remove conflicting headers (WebKit's unicode/, nodejs's openssl/).
  *   Deleted via fs.rm — no shell, cross-platform.
@@ -363,24 +470,29 @@ export async function fetchPrebuilt(
   url: string,
   dest: string,
   identity: string,
+  sha256: string | undefined,
   rmPaths: string[] = [],
 ): Promise<void> {
   const stampPath = resolve(dest, ".identity");
 
   // ─── Short-circuit: already at this identity? ───
+  if (prebuiltIsCurrent(dest, identity, sha256)) {
+    return;
+  }
   if (existsSync(stampPath)) {
     const existing = readFileSync(stampPath, "utf8").trim();
-    if (existing === identity) {
-      console.log(`up to date`);
-      return; // restat no-op
-    }
-    console.log(`identity changed (was ${existing.slice(0, 16)}, now ${identity.slice(0, 16)}), re-fetching`);
+    console.log(
+      existing === identity
+        ? `not checked against the pinned sha256, re-fetching`
+        : `identity changed (was ${existing.slice(0, 16)}, now ${identity.slice(0, 16)}), re-fetching`,
+    );
   }
 
   // ─── Prefetch cache: pre-extracted tree with matching identity? ───
-  if (await tryPrefetchExtracted(dest, ".identity", identity)) return;
+  if (await tryPrefetchExtracted(dest, identity, sha256)) return;
 
-  console.log(`fetching ${url}`);
+  console.log(`fetching ${url}${sha256 === undefined ? " (no pinned sha256 to check it against)" : ""}`);
+  const started = performance.now();
 
   // Process-unique temp paths so concurrent builds (shared cacheDir across
   // checkouts) can't stomp each other's download/extraction.
@@ -391,7 +503,7 @@ export async function fetchPrebuilt(
   await mkdir(destParent, { recursive: true });
   const tarballPath = `${dest}${suffix}.tar.gz`;
   try {
-    await downloadWithRetry(url, tarballPath, name);
+    await downloadWithRetry(url, tarballPath, downloadRetry, sha256);
   } catch (err) {
     throw prebuiltDownloadError(name, url, err);
   }
@@ -420,7 +532,7 @@ export async function fetchPrebuilt(
     for (const p of rmPaths) {
       await rm(resolve(hoistFrom, p), { recursive: true, force: true });
     }
-    await writeFile(resolve(hoistFrom, ".identity"), identity + "\n");
+    await stampPrebuilt(hoistFrom, identity, sha256);
 
     // ─── Publish ───
     // Directory rename can't overwrite on any platform, so rm first. If a
@@ -430,15 +542,14 @@ export async function fetchPrebuilt(
       await rm(dest, { recursive: true, force: true });
       await rename(hoistFrom, dest);
     } catch (err) {
-      const landed = existsSync(stampPath) ? readFileSync(stampPath, "utf8").trim() : undefined;
-      if (landed === identity) {
+      if (prebuiltIsCurrent(dest, identity, sha256)) {
         console.log(`up to date (concurrent fetch won)`);
         return;
       }
       throw err;
     }
 
-    console.log(`extracted to ${dest}`);
+    console.log(`extracted to ${dest} (${formatElapsed(performance.now() - started)})`);
   } finally {
     await rm(stagingDir, { recursive: true, force: true });
     await rm(tarballPath, { force: true });

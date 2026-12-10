@@ -1,0 +1,404 @@
+// `--metafile` and `--metafile-md` with `--aot`: the file has the format that `bun build --metafile` writes, and its inputs are
+// those of the same build without `--aot`. What differs is written down here, each with its reason.
+import { expect } from "bun:test";
+import { readFileSync } from "fs";
+import { bunEnv, bunExe, isWindows, tempDirWithBunTypes as tempDir } from "harness";
+import { join } from "path";
+import { built, slot, spawned } from "../harness/commands";
+import { describe, test } from "../supported";
+
+const env = { ...bunEnv, NO_COLOR: "1" };
+const bun = (cwd: string, ...args: string[]) => spawned([bunExe(), ...args], cwd, env);
+const executable = (folder: string, name: string) => join(folder, isWindows ? name + ".exe" : name);
+const buildLimit = 300_000;
+
+interface Import {
+  path: string;
+  kind: string;
+  external?: boolean;
+  original?: string;
+  with?: { type: string };
+}
+interface Metafile {
+  inputs: Record<string, { bytes: number; imports: Import[]; format?: string }>;
+  outputs: Record<
+    string,
+    {
+      bytes: number;
+      inputs: Record<string, { bytesInOutput: number }>;
+      imports: Import[];
+      exports: string[];
+      inlinedStrings?: string[];
+      entryPoint?: string;
+    }
+  >;
+}
+
+const program = {
+  "main.ts": `import { escape } from "node:querystring";
+import { sep } from "path";
+import settings from "./settings.json";
+import { twice } from "./lib/twice";
+import note from "./note.txt" with { type: "text" };
+import { viaBarrel } from "kit";
+export * from "./lib/names";
+const old = require("./lib/old.cjs");
+const late = await import("./lib/late");
+const worker = new Worker(new URL("./worker.ts", import.meta.url).href);
+const answer = await new Promise(resolve => (worker.onmessage = event => resolve(event.data)));
+worker.terminate();
+console.log(
+  twice(settings.count), old.name, late.late(), answer, note.trim(), viaBarrel(), typeof escape, sep.length,
+  require.resolve("./lib/old.cjs").endsWith("old.cjs"),
+);
+`,
+  "worker.ts": `import { twice } from "./lib/twice";\npostMessage("worker" + twice(2));\n`,
+  "settings.json": `{ "count": 21, "unused": "x" }\n`,
+  "note.txt": "a note\n",
+  "lib/twice.ts": `export function twice(n: number): number {\n  return n * 2;\n}\n`,
+  "lib/names.ts": `export const first = "first";\nexport const second = "second";\n`,
+  "lib/old.cjs": `exports.name = "old";\nexports.separator = require("node:path").sep;\n`,
+  "lib/late.ts": `import { twice } from "./twice";\nexport function late(): string {\n  return "late" + twice(1);\n}\n`,
+  "node_modules/kit/package.json": `{ "name": "kit", "version": "1.0.0", "type": "module", "main": "./index.js", "sideEffects": false }\n`,
+  "node_modules/kit/index.js": `export { viaBarrel } from "./behind-the-barrel.js";\nexport { other } from "./other.js";\n`,
+  "node_modules/kit/index.d.ts": `export function viaBarrel(): string;\nexport function other(): string;\n`,
+  "node_modules/kit/behind-the-barrel.js": `export function viaBarrel() {\n  return "barrel";\n}\n`,
+  "node_modules/kit/other.js": `export function other() {\n  return "other";\n}\n`,
+};
+const behindTheBarrel = "node_modules/kit/behind-the-barrel.js";
+const printed = "42 old late2 worker4 a note barrel function 1 true\n";
+
+const read = (path: string): Metafile => JSON.parse(readFileSync(path, "utf8"));
+const line = (it: Import) =>
+  [it.kind, it.path, it.external ? "external" : "", it.original ?? "", it.with?.type ?? ""].join(" ").trimEnd();
+
+/** What a tool that reads a metafile does: from the entry points, over every import that is not external. */
+function walk(metafile: Metafile, from: string[]) {
+  const reached = new Set<string>();
+  const pending = [...from];
+  while (pending.length > 0) {
+    const path = pending.pop()!;
+    if (reached.has(path)) continue;
+    reached.add(path);
+    for (const it of metafile.inputs[path].imports) if (!it.external) pending.push(it.path);
+  }
+  return [...reached].sort();
+}
+
+describe.concurrent("--metafile with --aot", () => {
+  test(
+    "lists the modules and the imports that the build without --aot lists",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-metafile", program);
+        const folder = String(dir);
+        const build = (...flags: string[]) => bun(folder, "build", "--compile", ...flags, "main.ts", "worker.ts");
+        built(await build("--metafile=plain.json", "--outfile", "plain/app"));
+        built(await build("--aot", "--metafile=aot.json", "--metafile-md=notes/aot.md", "--outfile", "aot/app"));
+
+        const ran = await spawned([executable(join(folder, "aot"), "app")], folder, env);
+        expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({ stdout: printed, exitCode: 0 });
+
+        const [plain, aot] = [read(join(folder, "plain.json")), read(join(folder, "aot.json"))];
+        expect(Object.keys(aot.inputs).sort()).toEqual(Object.keys(plain.inputs).sort());
+        // Nothing reads what it exports, and the package says that it has no side effects.
+        expect(Object.keys(aot.inputs)).not.toContain("node_modules/kit/other.js");
+
+        for (const [path, input] of Object.entries(aot.inputs)) {
+          const expected = plain.inputs[path];
+          expect({ path, format: input.format }).toEqual({ path, format: expected.format });
+          // The bundler says 0 for a file that it loads as text.
+          if (path !== "note.txt") expect({ path, bytes: input.bytes }).toEqual({ path, bytes: expected.bytes });
+          const imports = expected.imports
+            // The bundler's own helpers.
+            .filter(it => it.path !== "bun:wrap")
+            // The bundler lists the import of a file that it leaves out, as external where it has not resolved it.
+            .filter(it => (it.external ? !it.path.startsWith(".") : it.path in plain.inputs));
+          expect({ path, imports: input.imports.map(line).sort() }).toEqual({
+            path,
+            imports: imports.map(line).sort(),
+          });
+        }
+        expect(aot.inputs["note.txt"].bytes).toBe(program["note.txt"].length);
+        expect(aot.inputs["main.ts"].imports.map(line)).toEqual([
+          "import-statement querystring external node:querystring",
+          "import-statement path external",
+          "import-statement settings.json  ./settings.json json",
+          "import-statement lib/twice.ts  ./lib/twice",
+          "import-statement note.txt  ./note.txt text",
+          "import-statement node_modules/kit/index.js  kit",
+          "import-statement lib/names.ts  ./lib/names",
+          "require-call lib/old.cjs  ./lib/old.cjs",
+          "dynamic-import lib/late.ts  ./lib/late",
+          "require-resolve lib/old.cjs  ./lib/old.cjs",
+        ]);
+
+        // Nothing is bundled: the one output is the executable, whichever number of entry points the build has.
+        // It is listed by the name of the file that was written. The build without --aot lists the name that --outfile has.
+        const app = isWindows ? "./app.exe" : "./app";
+        expect(Object.keys(plain.outputs).sort()).toEqual(["./app", "./worker.js"]);
+        expect(Object.keys(aot.outputs)).toEqual([app]);
+        const output = aot.outputs[app];
+        expect({ ...output, bytes: 0, inputs: Object.keys(output.inputs).sort() }).toEqual({
+          bytes: 0,
+          inputs: Object.keys(aot.inputs).sort(),
+          imports: [],
+          exports: plain.outputs["./app"].exports,
+          // The strings in the machine code of the executable.
+          inlinedStrings: expect.any(Array),
+          entryPoint: "main.ts",
+        });
+        expect(output.exports).toEqual(["first", "second"]);
+        const codeBytes = Object.values(output.inputs).map(it => it.bytesInOutput);
+        expect(output.inputs["main.ts"].bytesInOutput).toBeGreaterThan(0);
+        expect(output.inputs["lib/late.ts"].bytesInOutput).toBeGreaterThan(0);
+        expect(codeBytes.every(bytes => Number.isInteger(bytes) && bytes >= 0)).toBe(true);
+        expect(output.bytes).toBeGreaterThan(codeBytes.reduce((sum, bytes) => sum + bytes, 0));
+
+        expect(walk(aot, ["main.ts", "worker.ts"])).toEqual(Object.keys(aot.inputs).sort());
+
+        const markdown = readFileSync(join(folder, "notes", "aot.md"), "utf8");
+        expect(markdown).toContain("# Bundle Analysis Report");
+        expect(markdown).toContain(behindTheBarrel);
+      }),
+    buildLimit,
+  );
+
+  test(
+    "the executable is the one that the build without --metafile writes",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-metafile-same-executable", {
+          "main.ts": `import { twice } from "./twice";\nconsole.log(twice(21));\n`,
+          "twice.ts": program["lib/twice.ts"],
+        });
+        const folder = String(dir);
+        const hash = async (outdir: string, ...flags: string[]) => {
+          built(await bun(folder, "build", "--compile", "--aot", ...flags, "main.ts", "--outfile", outdir + "/app"));
+          return new Bun.CryptoHasher("sha256")
+            .update(readFileSync(executable(join(folder, outdir), "app")))
+            .digest("hex");
+        };
+        expect(await hash("with", "--metafile=meta.json")).toBe(await hash("without"));
+      }),
+    buildLimit,
+  );
+
+  test(
+    "what the program finds when it runs is external, and what it never loads is not listed",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-metafile-external", {
+          "main.ts": `/// <reference path="./marked-external.d.ts" />
+import type { Shape } from "./shape";
+import { unused } from "./unused";
+import * as marked from "marked-external";
+import test from "node:test";
+let missing: unknown;
+try {
+  missing = require("./not-there");
+} catch {}
+const shape: Shape = { name: process.argv[2] ?? "b" };
+const chosen = require("./chosen/" + shape.name + ".ts");
+console.log(typeof marked, typeof test, typeof missing, chosen.name, import.meta.resolve("./resolved.ts").endsWith("resolved.ts"));
+`,
+          "marked-external.d.ts": `declare module "marked-external";\n`,
+          "shape.ts": `export interface Shape {\n  name: string;\n}\n`,
+          "unused.ts": `export const unused = 1;\n`,
+          "resolved.ts": `export const resolved = 1;\n`,
+          "chosen/a.ts": `export const name = "a";\n`,
+          "chosen/b.ts": `export const name = "b";\n`,
+        });
+        const folder = String(dir);
+        built(
+          await bun(
+            // Only the metafile is read. An executable that loads code at run time would hold every built-in module.
+            ...[folder, "build", "--compile", "--aot", "--no-builtin-modules", "--external", "marked-external"],
+            ...["--metafile=meta.json", "main.ts", "--outfile", "app"],
+          ),
+        );
+        const metafile = read(join(folder, "meta.json"));
+        expect(Object.keys(metafile.inputs).sort()).toEqual(["chosen/a.ts", "chosen/b.ts", "main.ts", "resolved.ts"]);
+        expect(metafile.inputs["main.ts"].imports.map(line).sort()).toEqual([
+          "import-statement marked-external external",
+          "import-statement node:test external",
+          "require-call ./not-there external",
+          "require-call chosen/a.ts  ./chosen/a.ts",
+          "require-call chosen/b.ts  ./chosen/b.ts",
+          "require-resolve resolved.ts  ./resolved.ts",
+        ]);
+      }),
+    buildLimit,
+  );
+
+  // A parser makes objects with the members of the type that is written over what it returns.
+  test(
+    "lists a file that is read for its types alone if names out of it are in the executable",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-metafile-types", {
+          "main.ts": `import type { Reply } from "kit";
+import type { Answer } from "./answer";
+import type { Other } from "./other";
+function count(other: Other): number {
+  return other.count ?? 0;
+}
+const answer = JSON.parse(process.argv[2] ?? '{"id":1}') as Answer;
+const replies = JSON.parse(process.argv[3] ?? '[{"ok":true}]') as Reply[];
+console.log(answer.id, replies[0].ok, count({ count: 2 }));
+`,
+          "answer.ts": `import type { Column } from "./column";
+export interface Answer extends Record<Column, string> {
+  id: number;
+  okapi?: { tapir: number };
+}
+`,
+          "column.ts": `export type Column = "serval" | "caracal";\n`,
+          "other.ts": `export interface Other {\n  count?: number;\n  quokka?: string;\n}\n`,
+          "node_modules/kit/package.json": `{ "name": "kit", "version": "1.0.0", "types": "./index.d.ts" }\n`,
+          "node_modules/kit/index.d.ts": `export * from "./reply";\n`,
+          "node_modules/kit/reply.d.ts": `export interface Reply {\n  ok: boolean;\n  binturong: string;\n}\n`,
+        });
+        const folder = String(dir);
+        built(await bun(folder, "build", "--compile", "--aot", "--metafile=meta.json", "main.ts", "--outfile", "app"));
+        const file = readFileSync(executable(folder, "app"));
+        const names = ["okapi", "tapir", "serval", "caracal", "binturong", "quokka"];
+        expect(names.filter(name => file.includes(name))).toEqual(names.slice(0, -1));
+
+        const { inputs, outputs } = read(join(folder, "meta.json"));
+        const listed = ["answer.ts", "column.ts", "main.ts", "node_modules/kit/reply.d.ts"];
+        expect(Object.keys(inputs).sort()).toEqual(listed);
+        expect(Object.values(outputs).map(output => Object.keys(output.inputs).sort())).toEqual([listed]);
+        expect(inputs["column.ts"]).toEqual({ bytes: 43, imports: [] });
+
+        const ran = await spawned([executable(folder, "app")], folder, env);
+        expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({ stdout: "1 true 2\n", exitCode: 0 });
+      }),
+    buildLimit,
+  );
+
+  test(
+    "lists the files of an HTML page that the build without --aot lists",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-metafile-files-of-a-page", {
+          "main.ts": `import page from "./page.html";
+import { shared } from "./shared";
+import second from "./second.html";
+console.log(typeof page, typeof second, shared(1));
+`,
+          "shared.ts": `import { deep } from "./deep";\nexport function shared(n: number) {\n  return deep(n) + 1;\n}\n`,
+          "deep.ts": `export function deep(n: number) {\n  return n * 2;\n}\n`,
+          "page.html": `<!doctype html><html><head><link rel="stylesheet" href="./style.css"><script type="module" src="./app.ts"></script></head><body><img src="./logo.svg"></body></html>\n`,
+          "second.html": `<!doctype html><html><head><script type="module" src="./app.ts"></script></head><body></body></html>\n`,
+          "style.css": `@import "./base.css";\nbody {\n  background: url("./large.png");\n}\n`,
+          "base.css": `p {\n  color: red;\n}\n`,
+          "large.png": Buffer.alloc(200_000, "png").toString(),
+          "logo.svg": `<svg xmlns="http://www.w3.org/2000/svg"></svg>\n`,
+          "app.ts": `import { helper } from "./client/helper";
+import settings from "./settings.json";
+import { shared } from "./shared";
+console.log(shared(2), helper(), settings.count);
+import("./client/late").then(it => it.late());
+`,
+          "settings.json": program["settings.json"],
+          "client/helper.ts": `export function helper() {\n  return 1;\n}\n`,
+          "client/late.ts": `export function late() {\n  console.log("late");\n}\n`,
+        });
+        const folder = String(dir);
+        const build = (...flags: string[]) => bun(folder, "build", "--compile", ...flags, "main.ts");
+        built(await build("--metafile=plain.json", "--outfile", "plain/app"));
+        built(await build("--aot", "--metafile=aot.json", "--outfile", "aot/app"));
+        // The build without --aot lists a file twice that a page and the program share. The last one stays.
+        const [plain, aot] = [read(join(folder, "plain.json")), read(join(folder, "aot.json"))];
+        const imports = ({ inputs }: Metafile) =>
+          Object.fromEntries(Object.entries(inputs).map(([path, it]) => [path, it.imports.map(line).sort()]));
+        expect(imports(aot)).toEqual(imports(plain));
+        expect(Object.keys(aot.inputs)).toContain("client/late.ts");
+        // The bundler says 0 for a file that it copies.
+        expect(aot.inputs["large.png"]).toEqual({ bytes: 200_000, imports: [] });
+        const copied = ["large.png", "logo.svg"];
+        for (const [path, { bytes, format }] of Object.entries(aot.inputs)) {
+          const expected = plain.inputs[path];
+          expect({ path, format }).toEqual({ path, format: expected.format });
+          if (!copied.includes(path)) expect({ path, bytes }).toEqual({ path, bytes: expected.bytes });
+        }
+        const [output] = Object.values(aot.outputs);
+        expect(Object.keys(output.inputs).sort()).toEqual(Object.keys(aot.inputs).sort());
+        for (const path of ["app.ts", "base.css", "client/helper.ts", "client/late.ts", "style.css"]) {
+          expect({ path, hasBytes: output.inputs[path].bytesInOutput > 0 }).toEqual({ path, hasBytes: true });
+        }
+        expect(walk(aot, ["main.ts"])).toEqual(Object.keys(aot.inputs).sort());
+      }),
+    buildLimit,
+  );
+
+  test(
+    "the import of an HTML page has the kind that the build without --aot gives it",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-metafile-html", {
+          "main.ts": `import page from "./page.html";\nconsole.log(typeof page);\n`,
+          "page.html": `<!doctype html><html><head><title>made up</title></head><body><p>made up</p></body></html>\n`,
+        });
+        const folder = String(dir);
+        const build = (...flags: string[]) => bun(folder, "build", "--compile", ...flags, "main.ts");
+        built(await build("--metafile=plain.json", "--outfile", "plain/app"));
+        built(await build("--aot", "--metafile=aot.json", "--outfile", "aot/app"));
+        const kinds = (name: string) =>
+          read(join(folder, name)).inputs["main.ts"].imports.map(it => it.kind + " " + it.path);
+        expect({ aot: kinds("aot.json"), plain: kinds("plain.json") }).toEqual({
+          aot: ["html_manifest page.html"],
+          plain: ["html_manifest page.html"],
+        });
+      }),
+    buildLimit,
+  );
+
+  test(
+    "Bun.build",
+    () =>
+      slot(async () => {
+        using dir = tempDir("aot-metafile-api", {
+          ...program,
+          "main.ts": program["main.ts"].replace(/^.*\bworker\b.*\n/gm, "").replace(" answer,", ""),
+          "build.ts": `const entrypoints = ["./main.ts"];
+const inResult = await Bun.build({ entrypoints, metafile: true, compile: { outfile: "./first/app", aot: true } });
+const inFiles = await Bun.build({
+  entrypoints,
+  outdir: "./second",
+  metafile: { json: "meta/build.json", markdown: "meta/build.md" },
+  compile: { outfile: "app", aot: true },
+});
+process.stdout.write(
+  JSON.stringify({
+    success: [inResult.success, inFiles.success],
+    outputs: [inResult.outputs.length, inFiles.outputs.length],
+    inResult: inResult.metafile,
+    inFiles: inFiles.metafile,
+  }),
+);
+`,
+        });
+        const folder = String(dir);
+        const build = await bun(folder, "build.ts");
+        expect({ stderr: build.stderr, exitCode: build.exitCode }).toEqual({ stderr: expect.any(String), exitCode: 0 });
+        const result = JSON.parse(build.stdout);
+        expect({ ...result, inResult: undefined, inFiles: undefined }).toEqual({
+          success: [true, true],
+          outputs: [1, 1],
+        });
+        const metafile: Metafile = result.inResult;
+        expect(walk(metafile, ["main.ts"])).toEqual(Object.keys(metafile.inputs).sort());
+        expect(Object.keys(metafile.inputs)).toContain(behindTheBarrel);
+        expect(Object.values(metafile.outputs).map(output => output.entryPoint)).toEqual(["main.ts"]);
+
+        expect(result.inFiles.inputs).toEqual(metafile.inputs);
+        expect(read(join(folder, "second", "meta", "build.json")).inputs).toEqual(metafile.inputs);
+        expect(readFileSync(join(folder, "second", "meta", "build.md"), "utf8")).toStartWith(
+          "# Bundle Analysis Report",
+        );
+      }),
+    buildLimit,
+  );
+});

@@ -124,7 +124,7 @@ const rejectedBeforeBegin = [
   {
     name: "beginDistributed() with an invalid name",
     begin: (reserved: Bun.ReservedSQL) => reserved.beginDistributed("bad'name", async () => "unreachable"),
-    message: "This adapter doesn't support distributed transactions.",
+    message: "Distributed transaction name cannot contain single quotes.",
   },
 ];
 
@@ -416,7 +416,7 @@ describe.each(adapters)("$adapter", ({ adapter, mockServer, beginCommand }) => {
             await reserved.unsafe("SELECT 'still reserved'");
             reserved.release();
             await sql.close();
-            console.log(JSON.stringify({ handled, reported }));
+            process.on("exit", () => console.log(JSON.stringify({ handled, reported })));
           `,
         ],
         env: bunEnv,

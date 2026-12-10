@@ -1,0 +1,20 @@
+[package]
+name = "bun_lint_eslint"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+bun_sort.workspace = true
+bun_lint.workspace = true
+bun_lint_oxlint.workspace = true
+bun_core.workspace = true
+bun_glob.workspace = true
+bstr.workspace = true
+smallvec.workspace = true
+rustc-hash.workspace = true
+
+[lints]
+workspace = true

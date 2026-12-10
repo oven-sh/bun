@@ -6,16 +6,6 @@
 using namespace JSC;
 using namespace Bun;
 
-extern "C" JSBigInt* JSC__JSBigInt__fromJS(EncodedJSValue encodedValue)
-{
-    JSValue value = JSValue::decode(encodedValue);
-    ASSERT(!value.isEmpty());
-    if (auto* bigInt = dynamicDowncast<JSBigInt>(value)) {
-        return bigInt;
-    }
-    return nullptr;
-}
-
 extern "C" int8_t JSC__JSBigInt__orderDouble(JSBigInt* bigInt, double num)
 {
     ASSERT(!std::isnan(num));
@@ -78,5 +68,5 @@ extern "C" BunString JSC__JSBigInt__toString(JSBigInt* bigInt, JSGlobalObject* g
     String result = bigInt->toString(globalObject, 10);
     RETURN_IF_EXCEPTION(scope, {});
 
-    return toStringRef(result);
+    return toStringRef(result).leak();
 }

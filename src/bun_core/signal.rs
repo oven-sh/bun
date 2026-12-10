@@ -39,6 +39,34 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+/// The signals by which a person or another process ends this one, if it lets them.
+const INTERRUPTIONS: [c_int; 5] = [
+    libc::SIGINT,
+    libc::SIGTERM,
+    libc::SIGQUIT,
+    libc::SIGHUP,
+    libc::SIGXCPU,
+];
+
+/// Only replaces `from`: a signal that the program handles or ignores stays as it is.
+///
+/// # Safety
+/// The kernel may call `to` at any time.
+pub unsafe fn replace_interruption_handlers(from: sighandler_t, to: sighandler_t) {
+    for signal in INTERRUPTIONS {
+        let mut current = CurrentAction::default();
+        if sigaction(signal, None, Some(&mut current)) != 0 || current.handler() != from {
+            continue;
+        }
+        let mut action: libc::sigaction = crate::ffi::zeroed();
+        action.sa_sigaction = to;
+        action.sa_flags = libc::SA_RESTART;
+        sigemptyset(&mut action.sa_mask);
+        // SAFETY: both point to valid memory.
+        unsafe { libc::sigaction(signal, &raw const action, core::ptr::null_mut()) };
+    }
+}
+
 /// Skips the signals that libc keeps for itself, as glibc does since 2.34. Async-signal-safe.
 pub fn raise(sig: c_int) {
     #[cfg(any(target_env = "gnu", target_os = "android"))]

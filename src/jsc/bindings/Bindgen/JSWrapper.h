@@ -32,6 +32,18 @@ struct InheritsTraits {
     }
 };
 
+// For a class whose instances have a type that no other cell has.
+template<typename To, uint8_t type>
+struct InheritsByTypeTraits {
+    static constexpr std::optional<JSC::JSTypeRange> typeRange { { static_cast<JSC::JSType>(type), static_cast<JSC::JSType>(type) } };
+
+    template<typename From>
+    static inline bool inherits(From* from)
+    {
+        return JSC::JSCastingHelpers::inheritsJSTypeImpl<To>(from, *typeRange);
+    }
+};
+
 // The bound `this` of `value` as a `T`, or null if `value` is not a function bound to one.
 template<typename T>
 inline T* boundThisAs(JSC::JSValue value)
@@ -51,6 +63,15 @@ inline JSC::GCClient::IsoSubspace* subspaceForClass(JSC::VM& vm, unsigned classI
 
 // Reports a field that holds a cell to a heap snapshot, as a property of that name.
 void analyzeInternalField(JSC::JSCell*, JSC::HeapAnalyzer&, JSC::JSValue field, WTF::ASCIILiteral name);
+// And what it holds, which it does not report itself.
+void analyzeInternalField(JSC::JSCell*, JSC::HeapAnalyzer&, JSC::JSCellButterfly* field, WTF::ASCIILiteral name);
+
+// What the JIT takes for SpecDoubleReal: a double even if it is an integer, and not NaN.
+inline JSC::EncodedJSValue encodeRealNumber(double number)
+{
+    RELEASE_ASSERT(number == number);
+    return JSC::JSValue::encode(JSC::jsDoubleNumber(number));
+}
 
 // The constructor object of every generated class that has one.
 class JSClassConstructor final : public JSC::InternalFunction {

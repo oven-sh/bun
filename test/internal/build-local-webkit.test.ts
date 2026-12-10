@@ -426,8 +426,7 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     expect(group("bmalloc")).toEqual({
       // Heap.cpp is listed twice; cmake compiles it once.
       sources: ["bmalloc/bmalloc/Heap.cpp", "bmalloc/libpas/as_cxx.c", "bmalloc/libpas/pas.c"],
-      // The mimalloc bun links, not WebKit's vendored copy.
-      includes: ["B/", "bmalloc/", "bmalloc/bmalloc", "vendor/mimalloc/include"],
+      includes: ["B/", "bmalloc/", "bmalloc/bmalloc", "bmalloc/mimalloc/mimalloc/include"],
     });
     expect(spec.groups!.find(g => g.name === "bmalloc")!.sources[1]).toMatchObject({ lang: "cxx" });
     // No Objective-C++: nothing in the JSCOnly port refers to it.
@@ -560,7 +559,7 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     for (const name of Object.keys(headers)) if (name.includes("unified-sources")) delete headers[name];
     expect(headers).toEqual({
       "bmalloc/Headers/bmalloc/bmalloc.h": "bmalloc/bmalloc/bmalloc.h",
-      "bmalloc/Headers/bmalloc/mimalloc.h": "vendor/mimalloc/include/mimalloc.h",
+      "bmalloc/Headers/bmalloc/mimalloc.h": "bmalloc/mimalloc/mimalloc/include/mimalloc.h",
       "bmalloc/Headers/bmalloc/pas_private.h": "bmalloc/libpas/pas_private.h",
       "JavaScriptCore/Headers/JavaScriptCore/JSBase.h": "JSC/API/JSBase.h",
       "JavaScriptCore/PrivateHeaders/JavaScriptCore/Bytecodes.h": "B/JavaScriptCore/DerivedSources/Bytecodes.h",
@@ -769,7 +768,7 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
     using local = checkOut({}, checkout);
     const { cfg, short } = local;
     const programs = jscPrograms(cfg);
-    // Each defines what mimalloc calls when memory runs out, which Bun's run time defines for Bun.
+    // Each defines what the allocator calls when memory runs out, which Bun's run time defines for Bun.
     const isOutOfMemoryHook = (source: string) => source.endsWith("OutOfMemory.cpp");
     for (const { name, sources } of programs) {
       expect(sources.filter(isOutOfMemoryHook).map(short)).toEqual([`B/programs/${name}/OutOfMemory.cpp`]);
@@ -834,13 +833,7 @@ describe.skipIf(Bun.which(python) === null)("the graph of a checkout", () => {
           sources.map(short).filter(source => source.endsWith("ICUData.cpp")),
           rustCrates,
         ]),
-      ).toEqual(
-        ["jsc", "testaot"].map(name => [
-          name,
-          [`B/programs/${name}/ICUData.cpp`],
-          ["bun_icu_data", "bun_global_allocator"],
-        ]),
-      );
+      ).toEqual(["jsc", "testaot"].map(name => [name, [`B/programs/${name}/ICUData.cpp`], ["bun_icu_data"]]));
     } finally {
       if (saved === undefined) delete process.env.BUN_ICU_ROOT;
       else process.env.BUN_ICU_ROOT = saved;

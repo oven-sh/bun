@@ -3,6 +3,7 @@
 use super::aot::enum_constants::{
     ALL_RUN_TIME_INPUTS, READS_OTHER_FILE_OR_VARIABLE, run_time_inputs_of_operator,
 };
+use super::errors_aliases::SpecifierSite;
 use super::errors_enums_names::{Location, is_ambient_enum, is_declared_before_use};
 use super::errors_names_and_exports::fully_qualified_name_of;
 use super::*;
@@ -1279,8 +1280,12 @@ impl<'p, 's> Checker<'p, 's> {
             return MapperId::IDENTITY;
         }
         // `getObjectTypeInstantiation`, `getTypeFromConditionalTypeNode`: the type a generic alias
-        // refers to depends on all of them, referenced or not.
-        if self.is_body_of_generic_alias(file, scope, node) {
+        // refers to depends on all of them, referenced or not. That of a type query has no alias.
+        let is_type_query = matches!(
+            self.hir(file)[node].kind,
+            TypeNodeKind::Typeof { .. } | TypeNodeKind::Import { .. }
+        );
+        if !is_type_query && self.is_body_of_generic_alias(file, scope, node) {
             return self.identity_mapper(file, scope);
         }
         let mut mentioned = Mentioned {
@@ -1746,7 +1751,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// declarations of a class, an interface or an alias, in order of first occurrence. Those with
     /// the same name are one type parameter.
     pub fn type_params_of_symbol(&self, sym: Sym) -> List<'p, TypeId> {
-        List::Own(self.local_type_params_of_symbol(sym).into_vec())
+        List::from(self.local_type_params_of_symbol(sym).into_vec())
     }
 
     /// Same, for callers that only read them.
@@ -1873,10 +1878,10 @@ impl<'p, 's> Checker<'p, 's> {
             return List::Permanent(all);
         }
         let others = all.iter().copied();
-        List::Own(
+        List::from(
             others
                 .filter(|&p| !matches!(self.data(p), TypeData::ThisParam(_)))
-                .collect(),
+                .collect::<Vec<_>>(),
         )
     }
 
@@ -1894,7 +1899,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return List::Permanent(self.type_arguments(declared));
             }
         }
-        List::Own(self.local_type_params_of_symbol(sym).into_vec())
+        List::from(self.local_type_params_of_symbol(sym).into_vec())
     }
 
     pub(super) fn type_param_decl(&self, param: TypeId) -> Option<(FileId, &'p TypeParam)> {
@@ -2490,14 +2495,24 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[inline(never)]
     fn resolve_declared_type(&mut self, sym: Sym) -> TypeId {
+        let evaluations = self.evaluations.len();
+        if self.awaits_evaluations
+            && self.files().flags(sym).contains(SymFlags::TYPE_ALIAS)
+            && self.waits_for_evaluation(Query::Declared(sym), sym.file)
+            && let Some((known, _)) = self.p.declared_types.get(&self.task, &sym)
+        {
+            return known;
+        }
         loop {
             let ty = self.resolve_declared_type_once(sym);
             if self.unwind_to != self.stack.len()
                 || !self.retry_too_deep_query(Query::Declared(sym))
             {
+                self.evaluated(evaluations);
                 return ty;
             }
             if let Some((known, _)) = self.p.declared_types.get(&self.task, &sym) {
+                self.evaluated(evaluations);
                 return known;
             }
         }
@@ -3307,7 +3322,7 @@ impl<'p, 's> Checker<'p, 's> {
         if self.types().is_from_type_node(ty) {
             return;
         }
-        if !ty.is_local() {
+        if self.keeps_flags_of_first_request(ty) {
             if !self.files.is_compile_build() {
                 return;
             }
@@ -3349,10 +3364,16 @@ impl<'p, 's> Checker<'p, 's> {
         let ty = (self.types()).as_first_request(FirstRequest::FROM_TYPE_NODE, || {
             self.deferred_type_reference(reference, alias)
         });
-        if ty.is_local() || self.files.is_compile_build() {
+        if !self.keeps_flags_of_first_request(ty) || self.files.is_compile_build() {
             self.types().mark_from_type_node(ty, first_new_type_id);
         }
         ty
+    }
+
+    /// True for a published type, and for one that is only task-local because of `keep_bodies_private`.
+    fn keeps_flags_of_first_request(&self, ty: TypeId) -> bool {
+        !ty.is_local()
+            || (self.task.file).is_some_and(|file| self.task.own.has_private_bodies(file))
     }
 
     /// `core.Map(node.Elements(), c.getTypeFromTypeNode)` for a tuple type node.
@@ -3709,11 +3730,12 @@ impl<'p, 's> Checker<'p, 's> {
             let mut uses = hir.specifier_uses.iter();
             if reports_errors
                 && hir.is_js
-                && let Some(used) = uses.find(|it| it.spec == spec && range.contains(&it.pos))
+                && let Some(&used) = uses.find(|it| it.spec == spec && range.contains(&it.pos))
             {
-                self.note_error_in(file);
-                if self.keep_unreached_jsdoc_until_checked(file, used.pos) {
-                    self.note_error_met_in_later_file(file, used.pos);
+                if self.unchecked_jsdoc_types(file).contain(used.pos) {
+                    self.resolve_external_module(file, used, SpecifierSite::default());
+                } else {
+                    self.note_error_in(file);
                 }
             }
             return None;
@@ -3795,7 +3817,7 @@ impl<'p, 's> Checker<'p, 's> {
         // `resolveEntityName` resolves an alias to the first symbol in the chain that has a type meaning.
         let files = self.files();
         let mut target = match files.flags(found).contains(SymFlags::ALIAS) {
-            true => files.resolve_alias_as_with(found, SymFlags::TYPE, self)?,
+            true => files.resolve_alias_as_with(found, SymFlags::TYPE, &mut &mut *self)?,
             false => found,
         };
         if !files.flags(target).intersects(SymFlags::TYPE)
@@ -4702,7 +4724,7 @@ impl<'p, 's> Checker<'p, 's> {
                 // It isn't final until the function is checked, so it isn't cached.
                 return match self.takes_context(*file, *func) {
                     Some(owner) if self.is_context_sensitive(*file, owner) => {
-                        List::Own(self.adopted_type_params(sig))
+                        List::from(self.adopted_type_params(sig))
                     }
                     _ => List::default(),
                 };
@@ -4719,7 +4741,7 @@ impl<'p, 's> Checker<'p, 's> {
             let cached = (self.p.sig_type_params).insert_ref(&self.task, sig, params, stored);
             return List::Permanent(cached.1);
         }
-        List::Own(params)
+        List::from(params)
     }
 
     #[inline(never)]
@@ -4861,7 +4883,7 @@ impl<'p, 's> Checker<'p, 's> {
             List::Permanent(params)
                 if (params.iter()).any(|param| param.ty == TypeId::UNRESOLVED) =>
             {
-                List::Own(params.to_vec())
+                List::from(params.to_vec())
             }
             params => params,
         }
@@ -5223,7 +5245,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let cached = (self.p.sig_params).insert_ref(&self.task, sig, params.into(), stored);
                 self.cached_sig_params(sig, cached.1)
             }
-            _ => List::Own(params.to_vec()),
+            _ => List::from(params.to_vec()),
         }
     }
 

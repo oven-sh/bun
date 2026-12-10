@@ -743,7 +743,7 @@ const commonJS: [string, string[], string[]][] = [
 
 const serverKinds: [string, string, string][] = [
   ["", "%HTTPServer%", "false"],
-  ["-in-development", "%DebugHTTPServer%", "true"],
+  ["-in-development", "%HTTPServer%", "true"],
 ];
 
 function serverPrograms(): Program[] {

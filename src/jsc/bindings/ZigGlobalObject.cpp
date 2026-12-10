@@ -5,7 +5,6 @@
 #include "BunModuleRegistry.h"
 #include "BuiltinModuleKeys.h"
 #include "IsolatedModuleCache.h"
-#include "MessagePort.h"
 #include "helpers.h"
 #include "JavaScriptCore/AOTHost.h"
 #include "JavaScriptCore/ArgList.h"
@@ -69,9 +68,9 @@
 #include "JavaScriptCore/StackFrame.h"
 #include "JavaScriptCore/StackVisitor.h"
 #include "JavaScriptCore/VM.h"
-#include "AddEventListenerOptions.h"
 #include "AsyncContextFrame.h"
 #include "BunClientData.h"
+#include "bun_malloc.h"
 #include "BunObject.h"
 #include "GeneratedBlob.h"
 #include "GeneratedBunObject.h"
@@ -86,8 +85,12 @@
 #include "BunProcess.h"
 #include "BunSecureContextCache.h"
 #include "NodeV8.h"
-#include "ProcessIdentifier.h"
-#include "GlobalEventScope.h"
+#include "GeneratedGlobalScope.h"
+#include "GeneratedPerformance.h"
+#include "GeneratedMessagePort.h"
+#include "GeneratedStructuredClone.h"
+#include "GeneratedWebSocket.h"
+#include "GeneratedWorker.h"
 #include "CallSite.h"
 #include "CallSitePrototype.h"
 #include "FormatStackTraceForJS.h"
@@ -100,48 +103,31 @@
 #include "ImportMetaObject.h"
 #include <wtf/SetForScope.h>
 #include "JS2Native.h"
-#include "JSAbortAlgorithm.h"
-#include "JSAbortController.h"
-#include "JSAbortSignal.h"
 #include "streams/JSCompressionStream.h"
 #include "streams/JSDecompressionStream.h"
-#include "JSBroadcastChannel.h"
 #include "JSBuffer.h"
 #include "streams/JSByteLengthQueuingStrategy.h"
-#include "JSCloseEvent.h"
 #include "JSCommonJSExtensions.h"
 #include "streams/JSCountQueuingStrategy.h"
-#include "JSCustomEvent.h"
 #include "JSDOMConvertBase.h"
 #include "JSDOMConvertUnion.h"
-#include "JSDOMException.h"
+#include "GeneratedDOMException.h"
+#include "GeneratedEvent.h"
+#include "GeneratedEventTarget.h"
 #include "JSDOMGuardedObject.h"
 #include "JSDOMFile.h"
 #include "JSDOMFormData.h"
 #include "JSDOMOperation.h"
 #include "JSDOMURL.h"
 #include "JSEnvironmentVariableMap.h"
-#include "JSErrorEvent.h"
-#include "JSEvent.h"
 #include "JSEventEmitter.h"
-#include "JSEventListener.h"
-#include "JSEventTarget.h"
 #include "JSFetchHeaders.h"
 #include "JSFFIFunction.h"
 #include "JSFFICString.h"
 #include "webcore/JSMIMEParams.h"
 #include "webcore/JSMIMEType.h"
-#include "JSMessageChannel.h"
-#include "JSMessageEvent.h"
-#include "JSMessagePort.h"
 #include "JSNextTickQueue.h"
 #include "JSSocketHandlers.h"
-#include "JSPerformance.h"
-#include "JSPerformanceEntry.h"
-#include "JSPerformanceMark.h"
-#include "JSPerformanceMeasure.h"
-#include "JSPerformanceObserver.h"
-#include "JSPerformanceObserverEntryList.h"
 #include "streams/JSReadableByteStreamController.h"
 #include "streams/JSReadableStream.h"
 #include "streams/JSReadableStreamBYOBReader.h"
@@ -164,8 +150,6 @@
 #include "JSURLSearchParams.h"
 #include "JSWasmStreamingCompiler.h"
 #include <JavaScriptCore/WebAssemblyCompileOptions.h>
-#include "JSWebSocket.h"
-#include "JSWorker.h"
 #include "streams/JSWritableStream.h"
 #include "streams/JSWritableStreamDefaultController.h"
 #include "streams/JSWritableStreamDefaultWriter.h"
@@ -181,13 +165,10 @@
 #include "NodeHTTP.h"
 #include "NodeDiagnosticsChannel.h"
 #include "NodeVM.h"
-#include "Performance.h"
 #include "ProcessBindingConstants.h"
 #include "ProcessBindingTTYWrap.h"
 #include "streams/BunStreamConsumers.h"
 #include "streams/WebStreamsInternals.h"
-#include "SerializedScriptValue.h"
-#include "StructuredClone.h"
 #include "WebCoreJSBuiltins.h"
 #include "webcrypto/JSCryptoKey.h"
 #include "webcrypto/JSSubtleCrypto.h"
@@ -198,11 +179,9 @@
 #include "ErrorCode.h"
 #include "v8/shim/GlobalInternals.h"
 #include "EventLoopTask.h"
+#include "SharedEnvStore.h"
 #include "NodeModuleModule.h"
 #include <JavaScriptCore/JSCBytecodeCacheVersion.h>
-#include "JSPerformanceServerTiming.h"
-#include "JSPerformanceResourceTiming.h"
-#include "JSPerformanceTiming.h"
 #include "JSX509Certificate.h"
 #include "JSSign.h"
 #include "JSVerify.h"
@@ -309,10 +288,6 @@ void discardBackEndOptionsOfEnvironment();
 }
 
 extern "C" [[noreturn]] void Bun__outOfMemory();
-#if OS(LINUX)
-// Declared in mimalloc's internal headers, and compiled as C++ here. mimalloc reads vm.overcommit_memory when it starts.
-bool _mi_os_has_overcommit(void);
-#endif
 extern "C" void* Bun__getVM();
 extern "C" void WebWorker__endForExhaustedHeap(void* bunVM);
 
@@ -387,7 +362,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
 #endif
         JSC::MarkedBlockCage::setExhaustionHandler(Bun__outOfMemory);
 #if OS(LINUX)
-        JSC::MarkedBlockCage::setCommitsOnDemand(!_mi_os_has_overcommit());
+        JSC::MarkedBlockCage::setCommitsOnDemand(!mi_os_has_overcommit());
 #endif
         JSC::MarkedBlockCage::setLastReserveHandler([](JSC::VM&) { WebWorker__endForExhaustedHeap(Bun__getVM()); });
         JSC::initialize([&] {
@@ -420,6 +395,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
             // JSC's allocation-budgeted pacing is now the primary eden driver; engage it sooner (GarbageCollectionController.rs).
             JSC::Options::largeHeapSize() = 8 * 1024 * 1024;
             JSC::Options::useAsyncStackTrace() = true;
+            JSC::Options::useAwaitDictionary() = true;
             JSC::Options::useExplicitResourceManagement() = true;
             JSC::Options::useImportDefer() = true;
             JSC::Options::useTemporal() = true;
@@ -725,7 +701,7 @@ const JSC::GlobalObjectMethodTable& methodTableOfProgram(int32_t executionContex
     return Zig::GlobalObject::globalObjectMethodTable();
 }
 
-extern "C" JSC::JSGlobalObject* Zig__GlobalObject__create(int32_t executionContextId, bool miniMode, bool evalMode, void* worker_ptr)
+extern "C" JSC::JSGlobalObject* Zig__GlobalObject__create(int32_t executionContextId, bool miniMode, bool evalMode, WorkerKind workerKind)
 {
     auto heapSize = miniMode ? JSC::HeapType::Small : JSC::HeapType::Large;
     RefPtr<JSC::VM> vmPtr = JSC::VM::tryCreate(heapSize);
@@ -767,7 +743,7 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__create(int32_t executionConte
     // Every JS VM's RunLoop should use Bun's RunLoop implementation
     ASSERT(vmPtr->runLoop().kind() == WTF::RunLoop::Kind::Bun);
 
-    WebCore::JSVMClientData::create(&vm, Bun__getVM(), static_cast<WebCore::WorkerMessagingProxy*>(worker_ptr));
+    WebCore::JSVMClientData::create(&vm, Bun__getVM(), workerKind);
 
     const auto createGlobalObject = [&]() -> Zig::GlobalObject* {
         if (executionContextId == contextOfMacros || executionContextId > 1) [[unlikely]] {
@@ -826,72 +802,16 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__create(int32_t executionConte
     vm.setOnComputeErrorInfoJSValue(computeErrorInfoWrapperToJSValue);
     vm.setComputeLineColumnWithSourcemap(computeLineColumnWithSourcemap);
 
-    if (executionContextId > -1) {
-        const auto initializeWorker = [&](WebCore::WorkerMessagingProxy& worker) -> void {
-            auto& options = worker.options();
-
-            if (options.env.has_value()) {
-                auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-                HashMap<String, String> map = *std::exchange(options.env, std::nullopt);
-                auto size = map.size();
-
-                // In theory, a GC could happen before we finish putting all the properties on the object.
-                // So we use a MarkedArgumentBuffer to ensure that the strings are not collected and we immediately put them on the object.
-                MarkedArgumentBuffer strings;
-                strings.ensureCapacity(size);
-                for (const auto& value : map.values()) {
-                    strings.append(jsString(vm, value));
-                }
-
-#if OS(WINDOWS)
-                JSC::JSObject* env = size
-                    ? JSC::constructEmptyObject(globalObject, globalObject->objectPrototype(), size >= JSFinalObject::maxInlineCapacity ? JSFinalObject::maxInlineCapacity : size)
-                    : JSC::constructEmptyObject(globalObject);
-#else
-                // Same exotic object as the main thread so writes inside the
-                // worker coerce to string, reject symbol keys, and validate
-                // defineProperty like Node's EnvSetter/EnvDefiner.
-                auto* envStructure = Bun::JSEnvironmentVariableMap::createStructure(vm, globalObject, globalObject->objectPrototype());
-                auto* env = Bun::JSEnvironmentVariableMap::create(vm, envStructure);
-#endif
-                size_t i = 0;
-                for (auto k : map) {
-                    // Numeric env keys hit putDirectIndex → defineOwnProperty (declares a
-                    // ThrowScope). Seeded values are JSStrings, so this throws only on OOM
-                    // or under a termination already requested for this starting worker.
-#if OS(WINDOWS)
-                    env->putDirectMayBeIndex(globalObject, JSC::Identifier::fromString(vm, WTF::move(k.key)), strings.at(i++));
-#else
-                    env->putInitialValue(globalObject, JSC::Identifier::fromString(vm, WTF::move(k.key)), strings.at(i++));
-#endif
-                    if (scope.exception()) [[unlikely]]
-                        break;
-                }
-                globalObject->m_processEnvObject.set(vm, globalObject, env);
-            } else if (options.sharedEnvStore) {
-                // worker_threads SHARE_ENV: join the env tree the spawning thread
-                // resolved. Consumed like options.env, and published on the context
-                // before the view, which resolves its store through the context.
-                RefPtr<Bun::SharedEnvStore> store = std::exchange(options.sharedEnvStore, nullptr);
-                globalObject->scriptExecutionContext()->setSharedEnvStore(*store);
-                globalObject->m_processEnvObject.set(vm, globalObject, Bun::createSharedEnvironmentVariablesMap(globalObject).getObject());
-            }
-
-            // Ensure that the TerminationException singleton is constructed. Workers need this so
-            // that we can request their termination from another thread. For the main thread, we
-            // can delay this until we are actually requesting termination (until and unless we ever
-            // do need to request termination from another thread).
-            //
-            // Execution is forbidden by the exit path (GlobalObject::forbidExecution), not by any
-            // TerminationException: node:vm {timeout} and breakOnSigint terminate transiently and the
-            // worker keeps running afterwards.
-            vm.ensureTerminationException();
-        };
-
-        if (auto* worker = static_cast<WebCore::WorkerMessagingProxy*>(worker_ptr)) {
-            initializeWorker(*worker);
-        }
-    }
+    // Ensure that the TerminationException singleton is constructed. Workers need this so
+    // that we can request their termination from another thread. For the main thread, we
+    // can delay this until we are actually requesting termination (until and unless we ever
+    // do need to request termination from another thread).
+    //
+    // Execution is forbidden by the exit path (GlobalObject::forbidExecution), not by any
+    // TerminationException: node:vm {timeout} and breakOnSigint terminate transiently and the
+    // worker keeps running afterwards.
+    if (workerKind != WorkerKind::None)
+        vm.ensureTerminationException();
 
     return globalObject;
 }
@@ -919,14 +839,12 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__createForTestIsolation(Zig::G
     // The old global's workers, ports, channels and sockets were stopped by the runtime
     // (Zig__GlobalObject__stopActiveDOMObjectsForTestIsolation) before its sweeps and before this.
     auto* oldContext = oldGlobal->scriptExecutionContext();
-    ASSERT(oldContext->activeDOMObjectsAreStopped());
+    ASSERT(oldContext->isStopped());
 
     // The new global must inherit the old one's ScriptExecutionContext identifier so that
     // `Bun.isMainThread` (identifier == 1) and cross-thread task dispatch keep working.
     // Move the old context to a fresh identifier first to free the slot.
-    const auto inheritedId = oldContext->identifier();
-    oldContext->removeFromContextsMap();
-    oldContext->regenerateIdentifier();
+    const auto inheritedId = oldContext->giveUpIdentifier();
 
     auto* structure = Zig::GlobalObject::createStructure(vm);
     if (!structure) [[unlikely]] {
@@ -948,11 +866,11 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__createForTestIsolation(Zig::G
     // new global and adopt the refs before unprotecting the old one.
     globalObject->adoptNapiEnvsForTestIsolation(oldGlobal);
 
-    // The swap replaces this thread's ScriptExecutionContext. If the thread had
+    // If the thread had
     // joined a worker_threads SHARE_ENV tree, carry it over (store + the
     // write-through process.env) so it doesn't silently leave the tree.
-    if (auto* sharedEnvStore = oldContext->sharedEnvStore()) {
-        globalObject->scriptExecutionContext()->setSharedEnvStore(*sharedEnvStore);
+    if (oldGlobal->m_sharedEnvStore) {
+        globalObject->m_sharedEnvStore = oldGlobal->m_sharedEnvStore;
         globalObject->m_processEnvObject.set(vm, globalObject, Bun::createSharedEnvironmentVariablesMap(globalObject).getObject());
     }
 
@@ -1408,19 +1326,6 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * lexicalGlob
         return JSC::JSValue::encode(WebCore::JS##ConstructorName::getConstructor(lexicalGlobalObject->vm(), uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject))); \
     }
 
-String GlobalObject::defaultAgentClusterID()
-{
-    return makeString(WebCore::Process::identifier().toUInt64(), "-default"_s);
-}
-
-String GlobalObject::agentClusterID() const
-{
-    // TODO: workers
-    // if (is<SharedWorkerGlobalScope>(scriptExecutionContext()))
-    //     return makeString(WProcess::identifier().toUInt64(), "-sharedworker");
-    return defaultAgentClusterID();
-}
-
 namespace Zig {
 
 using namespace WebCore;
@@ -1601,11 +1506,9 @@ GlobalObject::GlobalObject(JSC::VM& vm, JSC::Structure* structure, const JSC::Gl
     , m_constructors(makeUnique<WebCore::DOMConstructors>())
     , m_world(static_cast<JSVMClientData*>(vm.clientData)->normalWorld())
     , m_builtinInternalFunctions(makeUnique<WebCore::JSBuiltinInternalFunctions>(vm))
-    , globalEventScope(Bun::GlobalEventScope::create())
-    , m_scriptExecutionContext(adoptRef(*new WebCore::ScriptExecutionContext(&vm, this)))
+    , m_scriptExecutionContext(WebCore::ScriptExecutionContext::createForRealm(this, 1))
 {
     mockModule = Bun::JSMockModule::create(this);
-    globalEventScope->m_context = m_scriptExecutionContext.ptr();
 }
 
 GlobalObject::GlobalObject(JSC::VM& vm, JSC::Structure* structure, WebCore::ScriptExecutionContextIdentifier contextId, const JSC::GlobalObjectMethodTable* methodTable)
@@ -1614,16 +1517,13 @@ GlobalObject::GlobalObject(JSC::VM& vm, JSC::Structure* structure, WebCore::Scri
     , m_constructors(makeUnique<WebCore::DOMConstructors>())
     , m_world(static_cast<JSVMClientData*>(vm.clientData)->normalWorld())
     , m_builtinInternalFunctions(makeUnique<WebCore::JSBuiltinInternalFunctions>(vm))
-    , globalEventScope(Bun::GlobalEventScope::create())
-    , m_scriptExecutionContext(adoptRef(*new WebCore::ScriptExecutionContext(&vm, this, contextId)))
+    , m_scriptExecutionContext(WebCore::ScriptExecutionContext::createForRealm(this, contextId))
 {
     mockModule = Bun::JSMockModule::create(this);
-    globalEventScope->m_context = m_scriptExecutionContext.ptr();
 }
 
 GlobalObject::~GlobalObject()
 {
-    static_assert(OBJECT_OFFSETOF(GlobalObject, m_scriptExecutionContext) + sizeof(m_scriptExecutionContext) + alignof(GlobalObject) > sizeof(GlobalObject), "must be the last member");
     m_scriptExecutionContext->globalObjectDestroyed();
 }
 
@@ -1716,52 +1616,62 @@ static Zig::GlobalObject* globalObjectForEventHandler(JSC::JSGlobalObject* lexic
     return defaultGlobalObject(lexicalGlobalObject);
 }
 
-JSC_DEFINE_CUSTOM_GETTER(globalOnMessage,
-    (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue,
-        JSC::PropertyName))
+using Bun::Bindgen::Generated::JSGlobalScope;
+
+JSC_DEFINE_CUSTOM_GETTER(globalOnMessage, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
 {
-    Zig::GlobalObject* thisObject = globalObjectForEventHandler(lexicalGlobalObject, thisValue);
-    return JSValue::encode(eventHandlerAttribute(thisObject->eventTarget(), eventNames().messageEvent, thisObject->world()));
+    return JSValue::encode(JSGlobalScope::onmessage(globalObjectForEventHandler(lexicalGlobalObject, thisValue)));
 }
 
-JSC_DEFINE_CUSTOM_GETTER(globalOnError,
-    (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue,
-        JSC::PropertyName))
+JSC_DEFINE_CUSTOM_GETTER(globalOnError, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::PropertyName))
 {
-    Zig::GlobalObject* thisObject = globalObjectForEventHandler(lexicalGlobalObject, thisValue);
-    return JSValue::encode(eventHandlerAttribute(thisObject->eventTarget(), eventNames().errorEvent, thisObject->world()));
+    return JSValue::encode(JSGlobalScope::onerror(globalObjectForEventHandler(lexicalGlobalObject, thisValue)));
 }
 
-JSC_DEFINE_CUSTOM_SETTER(setGlobalOnMessage,
-    (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue,
-        JSC::EncodedJSValue encodedValue, JSC::PropertyName property))
+JSC_DEFINE_CUSTOM_SETTER(setGlobalOnMessage, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName))
 {
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    JSValue value = JSValue::decode(encodedValue);
-    auto* thisObject = globalObjectForEventHandler(lexicalGlobalObject, thisValue);
-    setEventHandlerAttribute<JSEventListener>(thisObject->eventTarget(), eventNames().messageEvent, value, *thisObject);
-    vm.writeBarrier(thisObject, value);
-    ensureStillAliveHere(value);
+    JSGlobalScope::setOnmessage(globalObjectForEventHandler(lexicalGlobalObject, thisValue), JSValue::decode(value));
     return true;
 }
 
-JSC_DEFINE_CUSTOM_SETTER(setGlobalOnError,
-    (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue,
-        JSC::EncodedJSValue encodedValue, JSC::PropertyName property))
+JSC_DEFINE_CUSTOM_SETTER(setGlobalOnError, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, JSC::EncodedJSValue value, JSC::PropertyName))
 {
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    JSValue value = JSValue::decode(encodedValue);
-    auto* thisObject = globalObjectForEventHandler(lexicalGlobalObject, thisValue);
-    setEventHandlerAttribute<JSEventListener>(thisObject->eventTarget(), eventNames().errorEvent, value, *thisObject);
-    vm.writeBarrier(thisObject, value);
-    ensureStillAliveHere(value);
+    JSGlobalScope::setOnerror(globalObjectForEventHandler(lexicalGlobalObject, thisValue), JSValue::decode(value));
     return true;
 }
 
-WebCore::EventTarget& GlobalObject::eventTarget()
+extern "C" EncodedJSValue Zig__GlobalObject__performanceObject(JSGlobalObject* lexicalGlobalObject)
 {
-    return globalEventScope;
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    return JSValue::encode(globalObject->m_performanceObject.getInitializedOnMainThread(globalObject));
 }
+
+extern "C" EncodedJSValue Zig__GlobalObject__globalScope(JSGlobalObject* globalObject) { return JSValue::encode(defaultGlobalObject(globalObject)->m_globalScope.get()); }
+
+extern "C" void Zig__GlobalObject__setGlobalScope(JSGlobalObject* lexicalGlobalObject, JSObject* globalScope)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    globalObject->m_globalScope.set(globalObject->vm(), globalObject, globalScope);
+}
+
+extern "C" Zig::GlobalObject* Zig__GlobalObject__fromReceiver(JSGlobalObject* lexicalGlobalObject, EncodedJSValue encodedReceiver)
+{
+    JSValue receiver = JSValue::decode(encodedReceiver).toThis(lexicalGlobalObject, ECMAMode::strict());
+    if (receiver.isUndefinedOrNull())
+        return dynamicDowncast<Zig::GlobalObject>(lexicalGlobalObject);
+    auto* proxy = dynamicDowncast<JSGlobalProxy>(receiver);
+    return proxy && proxy->target() ? dynamicDowncast<Zig::GlobalObject>(proxy->target()) : nullptr;
+}
+
+extern "C" Zig::GlobalObject* Zig__GlobalObject__fromValue(EncodedJSValue value) { return dynamicDowncast<Zig::GlobalObject>(JSValue::decode(value)); }
+
+extern "C" void JSC__AOT__noteGlobalObjectStoodInForReceiverOfEvents(JSGlobalObject* globalObject)
+{
+    if (globalObject->vm().hasCompiledCode()) [[unlikely]]
+        AOT::noteGlobalObjectStoodInForReceiverOfEvents(globalObject);
+}
+
+extern "C" EncodedJSValue Zig__GlobalObject__utilInspectFunction(JSGlobalObject* globalObject) { return JSValue::encode(defaultGlobalObject(globalObject)->utilInspectFunction()); }
 
 JSC_DEFINE_CUSTOM_GETTER(JSBuffer_getter,
     (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue,
@@ -1770,38 +1680,24 @@ JSC_DEFINE_CUSTOM_GETTER(JSBuffer_getter,
     return JSC::JSValue::encode(uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject)->JSBufferConstructor());
 }
 
+JSC_DEFINE_CUSTOM_GETTER(AbortSignal_getter,
+    (JSC::JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue,
+        JSC::PropertyName))
+{
+    return JSC::JSValue::encode(Bun::Bindgen::Generated::JSAbortSignal::getConstructor(lexicalGlobalObject->vm(), lexicalGlobalObject));
+}
+
 // This macro defines the getter needed for ZigGlobalObject.lut.h
 // "<ClassName>ConstructorCallback" is a PropertyCallback
 // it also defines "<ClassName>_getter" which is the getter for a JSC::CustomGetterSetter
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(AbortController);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(AbortSignal);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(BroadcastChannel);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ByteLengthQueuingStrategy)
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CloseEvent);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CompressionStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CountQueuingStrategy)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CryptoKey);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(CustomEvent);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(DecompressionStream);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(DOMException);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(DOMFormData);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(DOMURL);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ErrorEvent);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(Event);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(EventTarget);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(FetchHeaders);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(MessageChannel);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(MessageEvent);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(MessagePort);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(Performance);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(PerformanceEntry);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(PerformanceMark);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(PerformanceMeasure);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(PerformanceObserver);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(PerformanceObserverEntryList)
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(PerformanceResourceTiming)
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(PerformanceServerTiming)
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(PerformanceTiming)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableByteStreamController)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStream)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(ReadableStreamBYOBReader)
@@ -1815,8 +1711,6 @@ WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TextDecoderStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TransformStream)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(TransformStreamDefaultController)
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(URLSearchParams);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(WebSocket);
-WEBCORE_GENERATED_CONSTRUCTOR_GETTER(Worker);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(WritableStream);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(WritableStreamDefaultController);
 WEBCORE_GENERATED_CONSTRUCTOR_GETTER(WritableStreamDefaultWriter);
@@ -2187,84 +2081,6 @@ JSC_DEFINE_HOST_FUNCTION(functionCreateUninitializedArrayBuffer,
     RELEASE_AND_RETURN(scope, JSValue::encode(JSC::JSArrayBuffer::create(globalObject->vm(), globalObject->arrayBufferStructure(JSC::ArrayBufferSharingMode::Default), WTF::move(arrayBuffer))));
 }
 
-static inline JSC::EncodedJSValue jsFunctionAddEventListenerBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, Zig::GlobalObject* castedThis)
-{
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    auto throwScope = DECLARE_THROW_SCOPE(vm);
-    UNUSED_PARAM(throwScope);
-    UNUSED_PARAM(callFrame);
-    auto& impl = castedThis->globalEventScope;
-    if (callFrame->argumentCount() < 2) [[unlikely]]
-        return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
-    EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
-    auto type = convert<IDLAtomStringAdaptor<IDLDOMString>>(*lexicalGlobalObject, argument0.value());
-    RETURN_IF_EXCEPTION(throwScope, {});
-    EnsureStillAliveScope argument1 = callFrame->uncheckedArgument(1);
-    auto listener = convert<IDLNullable<IDLEventListener<JSEventListener>>>(*lexicalGlobalObject, argument1.value(), *castedThis, [](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { throwArgumentMustBeObjectError(lexicalGlobalObject, scope, 1, "listener"_s, "EventTarget"_s, "addEventListener"_s); });
-    RETURN_IF_EXCEPTION(throwScope, {});
-    EnsureStillAliveScope argument2 = callFrame->argument(2);
-    auto options = argument2.value().isUndefined() ? false : convert<IDLUnion<IDLDictionary<AddEventListenerOptions>, IDLBoolean>>(*lexicalGlobalObject, argument2.value());
-    RETURN_IF_EXCEPTION(throwScope, {});
-    auto result = JSValue::encode(WebCore::toJS<IDLUndefined>(*lexicalGlobalObject, throwScope, [&]() -> decltype(auto) { return impl->addEventListenerForBindings(WTF::move(type), WTF::move(listener), WTF::move(options)); }));
-    RETURN_IF_EXCEPTION(throwScope, {});
-    vm.writeBarrier(&static_cast<JSObject&>(*castedThis), argument1.value());
-    return result;
-}
-
-JSC_DEFINE_HOST_FUNCTION(jsFunctionAddEventListener, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
-{
-    return jsFunctionAddEventListenerBody(lexicalGlobalObject, callFrame, dynamicDowncast<Zig::GlobalObject>(lexicalGlobalObject));
-}
-
-static inline JSC::EncodedJSValue jsFunctionRemoveEventListenerBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, Zig::GlobalObject* castedThis)
-{
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    auto throwScope = DECLARE_THROW_SCOPE(vm);
-    UNUSED_PARAM(throwScope);
-    UNUSED_PARAM(callFrame);
-    auto& impl = castedThis->globalEventScope;
-    if (callFrame->argumentCount() < 2) [[unlikely]]
-        return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
-    EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
-    auto type = convert<IDLAtomStringAdaptor<IDLDOMString>>(*lexicalGlobalObject, argument0.value());
-    RETURN_IF_EXCEPTION(throwScope, {});
-    EnsureStillAliveScope argument1 = callFrame->uncheckedArgument(1);
-    auto listener = convert<IDLNullable<IDLEventListener<JSEventListener>>>(*lexicalGlobalObject, argument1.value(), *castedThis, [](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { throwArgumentMustBeObjectError(lexicalGlobalObject, scope, 1, "listener"_s, "EventTarget"_s, "removeEventListener"_s); });
-    RETURN_IF_EXCEPTION(throwScope, {});
-    EnsureStillAliveScope argument2 = callFrame->argument(2);
-    auto options = argument2.value().isUndefined() ? false : convert<IDLUnion<IDLDictionary<EventListenerOptions>, IDLBoolean>>(*lexicalGlobalObject, argument2.value());
-    RETURN_IF_EXCEPTION(throwScope, {});
-    auto result = JSValue::encode(WebCore::toJS<IDLUndefined>(*lexicalGlobalObject, throwScope, [&]() -> decltype(auto) { return impl->removeEventListenerForBindings(WTF::move(type), WTF::move(listener), WTF::move(options)); }));
-    RETURN_IF_EXCEPTION(throwScope, {});
-    vm.writeBarrier(&static_cast<JSObject&>(*castedThis), argument1.value());
-    return result;
-}
-
-JSC_DEFINE_HOST_FUNCTION(jsFunctionRemoveEventListener, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
-{
-    return jsFunctionRemoveEventListenerBody(lexicalGlobalObject, callFrame, dynamicDowncast<Zig::GlobalObject>(lexicalGlobalObject));
-}
-
-static inline JSC::EncodedJSValue jsFunctionDispatchEventBody(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callFrame, Zig::GlobalObject* castedThis)
-{
-    auto& vm = JSC::getVM(lexicalGlobalObject);
-    auto throwScope = DECLARE_THROW_SCOPE(vm);
-    UNUSED_PARAM(throwScope);
-    UNUSED_PARAM(callFrame);
-    auto& impl = castedThis->globalEventScope;
-    if (callFrame->argumentCount() < 1) [[unlikely]]
-        return throwVMError(lexicalGlobalObject, throwScope, createNotEnoughArgumentsError(lexicalGlobalObject));
-    EnsureStillAliveScope argument0 = callFrame->uncheckedArgument(0);
-    auto event = convert<IDLInterface<Event>>(*lexicalGlobalObject, argument0.value(), [](JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope) { throwArgumentTypeError(lexicalGlobalObject, scope, 0, "event"_s, "EventTarget"_s, "dispatchEvent"_s, "Event"_s); });
-    RETURN_IF_EXCEPTION(throwScope, {});
-    RELEASE_AND_RETURN(throwScope, JSValue::encode(WebCore::toJS<IDLBoolean>(*lexicalGlobalObject, throwScope, impl->dispatchEventForBindings(*event))));
-}
-
-JSC_DEFINE_HOST_FUNCTION(jsFunctionDispatchEvent, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
-{
-    return jsFunctionDispatchEventBody(lexicalGlobalObject, callFrame, dynamicDowncast<Zig::GlobalObject>(lexicalGlobalObject));
-}
-
 JSC_DEFINE_CUSTOM_GETTER(getterSubtleCrypto, (JSGlobalObject * lexicalGlobalObject, EncodedJSValue thisValue, PropertyName attributeName))
 {
     // Node brand-checks the receiver: Crypto.prototype.subtle on anything but
@@ -2326,7 +2142,6 @@ JSC_DEFINE_HOST_FUNCTION(functionNavigatorGetHardwareConcurrency, (JSC::JSGlobal
 
 JSC_DECLARE_HOST_FUNCTION(makeGetterTypeErrorForBuiltins);
 JSC_DECLARE_HOST_FUNCTION(makeDOMExceptionForBuiltins);
-JSC_DECLARE_HOST_FUNCTION(isAbortSignal);
 JSC_DECLARE_HOST_FUNCTION(jsBunPeekPromiseStatus);
 JSC_DECLARE_HOST_FUNCTION(jsBunPeekPromiseSettledValue);
 JSC_DECLARE_HOST_FUNCTION(jsBunPokePromiseAsHandled);
@@ -2374,41 +2189,6 @@ JSC_DEFINE_HOST_FUNCTION(makeDOMExceptionForBuiltins, (JSGlobalObject * globalOb
     EXCEPTION_ASSERT(!scope.exception() || vm.hasPendingTerminationException());
 
     return JSValue::encode(value);
-}
-
-JSC_DEFINE_HOST_FUNCTION(addAbortAlgorithmToSignal, (JSGlobalObject * globalObject, CallFrame* callFrame))
-{
-    ASSERT(callFrame);
-    ASSERT(callFrame->argumentCount() == 2);
-
-    auto& vm = JSC::getVM(globalObject);
-    auto* abortSignal = dynamicDowncast<JSAbortSignal>(callFrame->uncheckedArgument(0));
-    if (!abortSignal) [[unlikely]]
-        return JSValue::encode(JSValue(JSC::JSValue::JSFalse));
-
-    Ref<AbortAlgorithm> abortAlgorithm = JSAbortAlgorithm::create(vm, callFrame->uncheckedArgument(1).getObject());
-
-    auto algorithmIdentifier = AbortSignal::addAbortAlgorithmToSignal(abortSignal->wrapped(), WTF::move(abortAlgorithm));
-    return JSValue::encode(JSC::jsNumber(algorithmIdentifier));
-}
-
-JSC_DEFINE_HOST_FUNCTION(removeAbortAlgorithmFromSignal, (JSGlobalObject*, CallFrame* callFrame))
-{
-    ASSERT(callFrame);
-    ASSERT(callFrame->argumentCount() == 2);
-
-    auto* abortSignal = dynamicDowncast<JSAbortSignal>(callFrame->uncheckedArgument(0));
-    if (!abortSignal) [[unlikely]]
-        return JSValue::encode(JSValue(JSC::JSValue::JSFalse));
-
-    AbortSignal::removeAbortAlgorithmFromSignal(abortSignal->wrapped(), callFrame->uncheckedArgument(1).asUInt32());
-    return JSValue::encode(JSC::jsUndefined());
-}
-
-JSC_DEFINE_HOST_FUNCTION(isAbortSignal, (JSGlobalObject*, CallFrame* callFrame))
-{
-    ASSERT(callFrame->argumentCount() == 1);
-    return JSValue::encode(jsBoolean(callFrame->uncheckedArgument(0).inherits<JSAbortSignal>()));
 }
 
 // JSPromise lost its JSInternalFieldObjectImpl<2> layout in WebKit, so the
@@ -3129,8 +2909,7 @@ void GlobalObject::finishCreation(VM& vm)
              init.set(toJSNewlyCreated(init.owner, &global, SubtleCrypto::create(global.scriptExecutionContext())).getObject());
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_performanceObject), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
-             auto* globalObject = static_cast<Zig::GlobalObject*>(init.owner);
-             init.set(toJS(init.owner, globalObject, globalObject->performance().get()).getObject());
+             init.set(asObject(Bun::Bindgen::Generated::JSPerformance::createForRealm(init.owner)));
          } },
         { OBJECT_OFFSETOF(GlobalObject, m_requireFunctionUnbound), [](const LazyProperty<JSGlobalObject, JSObject>::Initializer& init) {
              init.set(
@@ -3622,9 +3401,6 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
     static constexpr PrivateFunction privateFunctions[] = {
         { BuiltinName::k_makeGetterTypeError, 2, makeGetterTypeErrorForBuiltins },
         { BuiltinName::k_makeDOMException, 2, makeDOMExceptionForBuiltins },
-        { BuiltinName::k_addAbortAlgorithmToSignal, 2, addAbortAlgorithmToSignal },
-        { BuiltinName::k_removeAbortAlgorithmFromSignal, 2, removeAbortAlgorithmFromSignal },
-        { BuiltinName::k_isAbortSignal, 1, isAbortSignal },
         { BuiltinName::k_peekPromiseStatus, 1, jsBunPeekPromiseStatus },
         { BuiltinName::k_peekPromiseSettledValue, 1, jsBunPeekPromiseSettledValue },
         { BuiltinName::k_pokePromiseAsHandled, 1, jsBunPokePromiseAsHandled },
@@ -4037,14 +3813,6 @@ extern "C" void Bun__deleteEventLoopTask(WebCore::EventLoopTask* task)
     delete task;
 }
 
-RefPtr<Performance> GlobalObject::performance()
-{
-    if (!m_performance)
-        m_performance = Performance::create(this->scriptExecutionContext());
-
-    return m_performance;
-}
-
 extern "C" void Bun__handleRejectedPromise(Zig::GlobalObject* JSGlobalObject, JSC::JSPromise* promise, JSC::EncodedJSValue rejectionOwner);
 
 void GlobalObject::handleRejectedPromises()
@@ -4090,12 +3858,7 @@ void GlobalObject::visitAdditionalChildrenInGCThread(Visitor& visitor)
     GlobalObject* thisObject = this;
     ASSERT_GC_OBJECT_INHERITS(thisObject, info());
 
-    thisObject->globalEventScope->visitJSEventListeners(visitor);
-
     thisObject->m_aboutToBeNotifiedRejectedPromises.visit(thisObject, visitor);
-
-    ScriptExecutionContext* context = thisObject->scriptExecutionContext();
-    visitor.addOpaqueRoot(context);
 }
 
 DEFINE_VISIT_ADDITIONAL_CHILDREN_IN_GC_THREAD(GlobalObject);
@@ -5275,29 +5038,7 @@ void GlobalObject::adoptNapiEnvsForTestIsolation(GlobalObject* oldGlobal)
     m_napiEnvs.appendVector(std::exchange(oldGlobal->m_napiEnvs, {}));
 }
 
-void GlobalObject::setNodeWorkerEnvironmentData(JSMap* data) { m_nodeWorkerEnvironmentData.set(vm(), this, data); }
-void GlobalObject::setNodeWorkerStdioPorts(JSObject* ports) { m_nodeWorkerStdioPorts.set(vm(), this, ports); }
-void GlobalObject::setNodeWorkerEntryEvaluatedHook(JSObject* hook)
-{
-    if (hook)
-        m_nodeWorkerEntryEvaluatedHook.set(vm(), this, hook);
-    else
-        m_nodeWorkerEntryEvaluatedHook.clear();
-}
-
 extern "C" void Bun__InspectorConnection__disconnectAllOnExit(Zig::GlobalObject*);
-
-void GlobalObject::setNodeParentPort(WebCore::MessagePort* port)
-{
-    m_nodeParentPort = port;
-}
-
-void GlobalObject::nodeWorkerEntryDidSettle()
-{
-    m_nodeWorkerEntrySettled = true;
-    if (m_nodeParentPort)
-        m_nodeParentPort->entrySettled();
-}
 
 void GlobalObject::prepareForDestruction()
 {
@@ -5317,10 +5058,10 @@ void GlobalObject::prepareForDestruction()
     context->markTerminating();
     WebCore::clientData(vm)->deferredWorkTimer.markShuttingDown();
 
-    // WorkerOrWorkletGlobalScope::prepareForDestruction(): stop every ActiveDOMObject (workers are
+    // WorkerOrWorkletGlobalScope::prepareForDestruction(): stop every active object (workers are
     // asked to terminate, ports/channels/sockets close without dispatching) and strip listeners,
     // while script can still run.
-    context->prepareForDestruction();
+    context->prepareForDestruction(this);
 }
 
 void GlobalObject::clearDOMGuardedObjects()
@@ -5348,7 +5089,7 @@ void GlobalObject::forbidExecution()
 
     // WorkerOrWorkletScriptController::forbidExecution() + scheduleExecutionTermination(): no script
     // past this point. executionForbidden is what the native→JS boundary (Bun__JSValue__call,
-    // JSEventListener via isJSExecutionForbidden) and JSC's microtask drain consult; the
+    // event listeners via isJSExecutionForbidden) and JSC's microtask drain consult; the
     // termination request unwinds anything JSC enters internally, which needs the exception
     // object to exist (a main-thread VM never materialized it before this).
     vm.ensureTerminationException();
@@ -5408,7 +5149,7 @@ static void stopActiveDOMObjectsOfDerivedRealms(Zig::GlobalObject* globalObject)
     for (size_t i = 0; i < globalObject->m_derivedRealms.size(); ++i) {
         JSC::Strong<JSC::JSGlobalObject> derived(vm, globalObject->m_derivedRealms[i].get());
         if (auto* shadowRealm = dynamicDowncast<Zig::GlobalObject>(derived.get()))
-            shadowRealm->scriptExecutionContext()->prepareForDestruction();
+            shadowRealm->scriptExecutionContext()->prepareForDestruction(shadowRealm);
     }
 }
 
@@ -5417,7 +5158,7 @@ static void stopActiveDOMObjectsOfDerivedRealms(Zig::GlobalObject* globalObject)
 extern "C" void Zig__GlobalObject__stopActiveDOMObjectsForTestIsolation(Zig::GlobalObject* globalObject)
 {
     Bun::retireWebViewsForTestIsolation(globalObject);
-    globalObject->scriptExecutionContext()->prepareForDestruction();
+    globalObject->scriptExecutionContext()->prepareForDestruction(globalObject);
     stopActiveDOMObjectsOfDerivedRealms(globalObject);
 }
 
@@ -5456,14 +5197,13 @@ extern "C" void Zig__GlobalObject__destructOnExit(Zig::GlobalObject* globalObjec
 {
     BUN_BEGIN_REMOVABLE_ENTRY_POINT(Worker, Abort, void)
     auto& vm = JSC::getVM(globalObject);
-    ASSERT(globalObject->scriptExecutionContext()->activeDOMObjectsAreStopped());
+    ASSERT(globalObject->scriptExecutionContext()->isStopped());
     vm.entryScope = nullptr;
     Ref context = *globalObject->scriptExecutionContext();
     Ref<WTF::RunLoop> runLoop = vm.runLoop();
 
     Bun__InspectorConnection__disconnectAllOnExit(globalObject);
-    // Deferred promises / callbacks (DOMGuardedObject) hold JSC::Weak handles and observe the
-    // context; the context outlives ~VM here, so their handles are cleared now, with the heap
+    // Deferred promises (DOMGuardedObject) hold JSC::Weak handles, which are cleared with the heap
     // alive — WebCore's ~WorkerOrWorkletScriptController does the same right before its VM goes.
     globalObject->clearDOMGuardedObjects();
     gcUnprotect(globalObject);
@@ -5471,15 +5211,21 @@ extern "C" void Zig__GlobalObject__destructOnExit(Zig::GlobalObject* globalObjec
 
     destroyVM(vm);
     runLoop->threadWillExit();
-    // `context` is released here, after ~VM: contextDestroyed() reaches observers at a defined
-    // point on this thread instead of from inside a GC destructor.
+    // `context` is released here, after ~VM, instead of from inside a GC destructor.
     BUN_END_REMOVABLE_ENTRY_POINT
+}
+
+// As Node runs its worker bootstrap before user code.
+extern "C" void Bun__loadNodeWorkerThreadsModule(JSC::JSGlobalObject* lexicalGlobalObject)
+{
+    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
+    BUN_LOAD_INTERNAL_MODULE(globalObject, NodeWorkerThreads, "native:Bindgen:Worker.bind.ts:nodeWorkerConstructor");
 }
 
 extern "C" void WebWorker__teardownJSCVM(Zig::GlobalObject* globalObject)
 {
     auto& vm = JSC::getVM(globalObject);
-    ASSERT(globalObject->scriptExecutionContext()->activeDOMObjectsAreStopped());
+    ASSERT(globalObject->scriptExecutionContext()->isStopped());
     Ref context = *globalObject->scriptExecutionContext();
 
     vm.deleteAllCode(JSC::DeleteAllCodeEffort::PreventCollectionAndDeleteAllCode);

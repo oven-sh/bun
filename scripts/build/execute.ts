@@ -34,6 +34,8 @@ export interface BuildOptions {
   progress: Progress;
 }
 
+type Halves = [a: number, b: number];
+
 interface File {
   id: number;
   path: string;
@@ -47,6 +49,8 @@ interface File {
   /** Two halves of a hash of the path, the mtime and the size; for a phony, the sum of its inputs'. */
   a: number;
   b: number;
+  /** `a` and `b` once the mtime has lost its fraction of a second. Only a command that runs asks for it. */
+  truncated: Halves | undefined;
   /** Its producer is done with it. */
   ready: boolean;
   waiting: Task[];
@@ -142,6 +146,7 @@ export async function build(
       isDirectory: false,
       a: 0,
       b: 0,
+      truncated: undefined,
       ready: false,
       waiting: [],
       writer: undefined,
@@ -161,6 +166,7 @@ export async function build(
     file.seen = epoch;
     if (file.producer?.rule === "phony") {
       [file.a, file.b] = sum(tasks.get(file.producer)!.reads);
+      file.truncated = undefined;
       return file;
     }
     let stat: Stats | undefined;
@@ -177,14 +183,23 @@ export async function build(
     const size = stat?.size ?? -1;
     if (mtime !== file.mtime || size !== file.size) {
       file.isDirectory = stat?.isDirectory() === true;
-      const state = file.isDirectory ? entriesOf(file).join("\n") : `${mtime} ${size}`;
-      const digest = hash("sha1", `${state} ${file.path}`, "buffer");
       file.mtime = mtime;
       file.size = size;
-      file.a = digest.readInt32LE(0);
-      file.b = digest.readInt32LE(4);
+      [file.a, file.b] = halves(file, file.isDirectory ? entriesOf(file).join("\n") : `${mtime} ${size}`);
+      file.truncated = undefined;
     }
     return file;
+  }
+
+  function halves(file: File, state: string): Halves {
+    const digest = hash("sha1", `${state} ${file.path}`, "buffer");
+    return [digest.readInt32LE(0), digest.readInt32LE(4)];
+  }
+
+  function truncated(file: File): Halves {
+    if (file.producer?.rule === "phony") return sumTruncated(tasks.get(file.producer)!.reads);
+    if (file.isDirectory) return [file.a, file.b];
+    return halves(file, `${Math.floor(file.mtime / 1000) * 1000} ${file.size}`);
   }
 
   /** What was added to a directory or taken from it counts, not an editor's swap file or what the build writes. */
@@ -200,11 +215,20 @@ export async function build(
     }
   }
 
-  function sum(list: File[], [a, b] = [0, 0]): [number, number] {
+  function sum(list: File[], [a, b]: Halves = [0, 0]): Halves {
     for (const file of list) {
       look(file);
       a = (a + file.a) | 0;
       b = (b + file.b) | 0;
+    }
+    return [a, b];
+  }
+
+  function sumTruncated(list: File[], [a, b]: Halves = [0, 0]): Halves {
+    for (const file of list) {
+      look(file).truncated ??= truncated(file);
+      a = (a + file.truncated![0]) | 0;
+      b = (b + file.truncated![1]) | 0;
     }
     return [a, b];
   }
@@ -243,8 +267,10 @@ export async function build(
     const discovered = ran.discovered.map(fileById);
     const gone = task.outputs.find(missing) ?? discovered.find(missing);
     if (gone !== undefined) return `${name(gone)} is missing`;
-    if (ran.wrote !== undefined && ran.wrote !== sum(task.outputs).join()) return "something else wrote its output";
-    if (sum(discovered, sum(task.reads)).join() === ran.inputs) return undefined;
+    if (ran.wrote !== undefined && ![ran.wrote, ran.wroteTruncated].includes(sum(task.outputs).join())) {
+      return "something else wrote its output";
+    }
+    if ([ran.inputs, ran.inputsTruncated].includes(sum(discovered, sum(task.reads)).join())) return undefined;
     const newer = (file: File) => file.mtime >= ran.build + ran.start;
     const changed = task.reads.find(newer) ?? discovered.find(newer);
     return changed !== undefined
@@ -542,6 +568,7 @@ export async function build(
 
     const hashOfCommand = commandHash(task);
     const reads = sum(task.reads);
+    const readsTruncated = sumTruncated(task.reads);
     task.startedOn = reads.join();
     const saysWhatItRead = edge.depfile !== undefined || rule.showIncludes === true;
     const isCompiler = saysWhatItRead && rule.reportsReads !== true;
@@ -601,6 +628,8 @@ export async function build(
         inputs: discovered.some(raced) ? undefined : sum(discovered, reads).join(),
         discovered: ids(discovered),
         wrote: isCompiler ? sum(task.outputs).join() : undefined,
+        inputsTruncated: sumTruncated(discovered, readsTruncated).join(),
+        wroteTruncated: isCompiler ? sumTruncated(task.outputs).join() : undefined,
         build: log.build,
         start: startedAt,
         end: log.now(),

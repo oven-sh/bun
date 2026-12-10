@@ -57,7 +57,7 @@ impl CodeOptions {
     pub fn bun_run(working_directory: &[u8]) -> CodeOptions {
         let mut options = CodeOptions {
             working_directory: working_directory.to_vec(),
-            conditions: byte_strings(&["bun", "node", "node-addons"]),
+            conditions: byte_strings(&["bun", "node", "module-sync", "node-addons"]),
             custom_conditions: Vec::new(),
             prefers_module_field: false,
             extension_orders: ExtensionOrders::bun_run(),
@@ -178,7 +178,14 @@ mod tests {
         let mut without_aot = options.clone();
         without_aot.remove_condition(AOT_CONDITION);
         for kind in [EntryPoint, Import, Require] {
-            for condition in ["default", "bun", "node", "node-addons", "aot"] {
+            for condition in [
+                "default",
+                "bun",
+                "node",
+                "module-sync",
+                "node-addons",
+                "aot",
+            ] {
                 assert!(is_match(&options, condition, kind), "{condition}");
             }
             for condition in ["browser", "module", "types"] {
@@ -195,7 +202,7 @@ mod tests {
         for condition in ["worker", "bun", "worker"] {
             options.add_custom_condition(condition.as_bytes());
         }
-        let all = byte_strings(&["bun", "node", "node-addons", "aot", "worker"]);
+        let all = byte_strings(&["bun", "node", "module-sync", "node-addons", "aot", "worker"]);
         assert_eq!(options.conditions, all);
         let custom = byte_strings(&["aot", "worker", "bun"]);
         assert_eq!(options.custom_conditions, custom);

@@ -138,7 +138,7 @@ name = "bun_alloc"
 version = "0.0.0"
 dependencies = [
  "bun_dispatch",
- "bun_mimalloc_sys",
+ "bun_malloc",
  "bun_wyhash",
  "libc",
 ]
@@ -170,6 +170,7 @@ dependencies = [
  "bun_collections",
  "bun_core",
  "bun_glob",
+ "bun_hash",
  "bun_js_parser",
  "bun_options_types",
  "bun_paths",
@@ -186,7 +187,6 @@ dependencies = [
  "bun_trim",
  "bun_zstd",
  "hashbrown 0.15.5",
- "rustc-hash",
  "smallvec",
 ]
 
@@ -441,12 +441,12 @@ dependencies = [
  "allocator-api2",
  "bun_alloc",
  "bun_core",
+ "bun_hash",
  "bun_ptr",
  "bun_sort",
  "bun_wyhash",
  "hashbrown 0.15.5",
  "paste",
- "rustc-hash",
  "scopeguard",
  "smallvec",
 ]
@@ -694,6 +694,7 @@ dependencies = [
  "bun_collections",
  "bun_core",
  "bun_glob",
+ "bun_hash",
  "bun_highway",
  "bun_lint",
  "bun_md",
@@ -701,7 +702,6 @@ dependencies = [
  "bun_sema",
  "bun_semver",
  "bun_threading",
- "rustc-hash",
  "smallvec",
 ]
 
@@ -732,7 +732,7 @@ dependencies = [
 name = "bun_global_allocator"
 version = "0.0.0"
 dependencies = [
- "bun_alloc",
+ "bun_malloc",
 ]
 
 [[package]]
@@ -740,6 +740,7 @@ name = "bun_hash"
 version = "0.0.0"
 dependencies = [
  "bun_highway",
+ "rustc-hash",
 ]
 
 [[package]]
@@ -813,27 +814,10 @@ dependencies = [
 name = "bun_http_jsc"
 version = "0.0.0"
 dependencies = [
- "bstr",
- "bun_alloc",
- "bun_analytics",
- "bun_base64",
- "bun_boringssl",
- "bun_collections",
  "bun_core",
- "bun_highway",
  "bun_http",
- "bun_http1",
  "bun_http_types",
- "bun_io",
  "bun_jsc",
- "bun_opaque",
- "bun_ptr",
- "bun_uws",
- "bun_uws_sys",
- "bun_websocket",
- "bun_zlib",
- "strum",
- "thiserror",
 ]
 
 [[package]]
@@ -1002,6 +986,7 @@ dependencies = [
  "bun_core",
  "bun_dispatch",
  "bun_errno",
+ "bun_hash",
  "bun_iocp",
  "bun_ptr",
  "bun_spawn_sys",
@@ -1010,7 +995,6 @@ dependencies = [
  "bun_uws_sys",
  "enumset",
  "libc",
- "rustc-hash",
  "strum",
  "thiserror",
 ]
@@ -1191,6 +1175,7 @@ dependencies = [
  "bun_collections",
  "bun_core",
  "bun_glob",
+ "bun_hash",
  "bun_node_path",
  "bun_parsers",
  "bun_paths",
@@ -1200,7 +1185,6 @@ dependencies = [
  "bun_wyhash",
  "bun_yarr",
  "bun_zstd",
- "rustc-hash",
  "smallvec",
 ]
 
@@ -1257,10 +1241,10 @@ dependencies = [
  "bstr",
  "bun_core",
  "bun_glob",
+ "bun_hash",
  "bun_lint",
  "bun_lint_oxlint",
  "bun_sort",
- "rustc-hash",
  "smallvec",
 ]
 
@@ -1284,10 +1268,10 @@ name = "bun_lint_jest"
 version = "0.0.0"
 dependencies = [
  "bun_core",
+ "bun_hash",
  "bun_lint",
  "bun_lint_oxlint",
  "bun_sort",
- "rustc-hash",
  "smallvec",
 ]
 
@@ -1297,9 +1281,9 @@ version = "0.0.0"
 dependencies = [
  "bun_alloc",
  "bun_core",
+ "bun_hash",
  "bun_lint",
  "bun_parsers",
- "rustc-hash",
 ]
 
 [[package]]
@@ -1308,8 +1292,8 @@ version = "0.0.0"
 dependencies = [
  "bun_core",
  "bun_format",
+ "bun_hash",
  "bun_lint",
- "rustc-hash",
 ]
 
 [[package]]
@@ -1318,8 +1302,8 @@ version = "0.0.0"
 dependencies = [
  "bun_core",
  "bun_glob",
+ "bun_hash",
  "bun_lint",
- "rustc-hash",
  "smallvec",
 ]
 
@@ -1330,12 +1314,12 @@ dependencies = [
  "bstr",
  "bun_core",
  "bun_glob",
+ "bun_hash",
  "bun_lint",
  "bun_lint_oxlint",
  "bun_semver",
  "bun_sort",
  "bun_text_diff",
- "rustc-hash",
  "smallvec",
 ]
 
@@ -1346,11 +1330,11 @@ dependencies = [
  "bstr",
  "bun_core",
  "bun_glob",
+ "bun_hash",
  "bun_lint",
  "bun_lint_oxlint",
  "bun_lint_react_compiler",
  "bun_semver",
- "rustc-hash",
  "smallvec",
 ]
 
@@ -1361,13 +1345,13 @@ dependencies = [
  "bun_alloc",
  "bun_ast",
  "bun_core",
+ "bun_hash",
  "bun_lint",
  "bun_react_compiler",
  "bun_sema",
  "bun_sema_parser",
  "bun_sema_standalone",
  "bun_sort",
- "rustc-hash",
 ]
 
 [[package]]
@@ -1376,9 +1360,9 @@ version = "0.0.0"
 dependencies = [
  "bstr",
  "bun_core",
+ "bun_hash",
  "bun_lint",
  "bun_lint_eslint",
- "rustc-hash",
  "smallvec",
 ]
 
@@ -1388,9 +1372,9 @@ version = "0.0.0"
 dependencies = [
  "bstr",
  "bun_core",
+ "bun_hash",
  "bun_lint",
  "bun_lint_oxlint",
- "rustc-hash",
  "smallvec",
 ]
 
@@ -1404,6 +1388,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bun_malloc"
+version = "0.0.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "bun_md"
 version = "0.0.0"
 dependencies = [
@@ -1414,13 +1405,6 @@ dependencies = [
  "bun_sys",
  "bun_url",
  "strum",
-]
-
-[[package]]
-name = "bun_mimalloc_sys"
-version = "0.0.0"
-dependencies = [
- "bun_opaque",
 ]
 
 [[package]]
@@ -1585,11 +1569,11 @@ dependencies = [
  "bun_ast",
  "bun_collections",
  "bun_core",
+ "bun_hash",
  "bun_removable_features",
  "bun_sort",
  "bun_threading",
  "enumset",
- "rustc-hash",
  "smallvec",
 ]
 
@@ -1829,6 +1813,7 @@ dependencies = [
  "bun_alloc",
  "bun_collections",
  "bun_core",
+ "bun_hash",
  "bun_paths",
  "bun_sema_standalone",
  "bun_sort",
@@ -1836,7 +1821,6 @@ dependencies = [
  "bun_wyhash",
  "bun_zstd",
  "hashbrown 0.15.5",
- "rustc-hash",
  "smallvec",
 ]
 

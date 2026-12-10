@@ -78,6 +78,7 @@ pub struct Fragment {
     pub written_keys: Vec<PropertyKeyId>,
     pub read_keys: Vec<PropertyKeyId>,
     pub keys_laid_by_descriptors: Vec<PropertyKeyId>,
+    pub keys_written_by_parsers: Vec<PropertyKeyId>,
     pub variables: Vec<(VariableId, Variable)>,
     pub eval_scopes: Vec<(EvalScopeId, EvalScope)>,
     pub data: Vec<(DataId, Data)>,
@@ -291,6 +292,7 @@ pub(crate) struct FragmentBuilder {
     written_keys: Vec<PropertyKeyId>,
     read_keys: Vec<PropertyKeyId>,
     keys_laid_by_descriptors: Vec<PropertyKeyId>,
+    keys_written_by_parsers: Vec<PropertyKeyId>,
     variables: Vec<(VariableId, Variable)>,
     eval_scope_count: u32,
     eval_scopes: Vec<(EvalScopeId, EvalScope)>,
@@ -351,6 +353,7 @@ impl FragmentBuilder {
             written_keys: Vec::new(),
             read_keys: Vec::new(),
             keys_laid_by_descriptors: Vec::new(),
+            keys_written_by_parsers: Vec::new(),
             variables: Vec::new(),
             eval_scope_count: tables.eval_scope_count,
             eval_scopes: Vec::new(),
@@ -565,6 +568,11 @@ impl FragmentBuilder {
 
     pub(crate) fn note_key_laid_by_descriptor(&mut self, key: PropertyKeyId) {
         self.keys_laid_by_descriptors.push(key);
+    }
+
+    /// An object that a parser makes has it, if the text says so.
+    pub(crate) fn note_key_written_by_parser(&mut self, key: PropertyKeyId) {
+        self.keys_written_by_parsers.push(key);
     }
 
     pub(crate) fn note_read(&mut self, key: PropertyKeyId) {
@@ -810,6 +818,9 @@ impl FragmentBuilder {
         for key in part.keys_laid_by_descriptors {
             self.note_key_laid_by_descriptor(key_of(key));
         }
+        for key in part.keys_written_by_parsers {
+            self.note_key_written_by_parser(key_of(key));
+        }
         for (id, mut variable) in part.variables {
             let id = new_id(&ids.variables, id);
             if !self.is_variable_defined(id) {
@@ -903,6 +914,8 @@ impl FragmentBuilder {
         self.read_keys.shrink_to_fit();
         self.keys_laid_by_descriptors.sort_numbers();
         self.keys_laid_by_descriptors.dedup();
+        self.keys_written_by_parsers.sort_numbers();
+        self.keys_written_by_parsers.dedup();
 
         let tables = Box::new(UnitTables {
             strings: self.strings,
@@ -944,6 +957,7 @@ impl FragmentBuilder {
             written_keys: self.written_keys,
             read_keys: self.read_keys,
             keys_laid_by_descriptors: self.keys_laid_by_descriptors,
+            keys_written_by_parsers: self.keys_written_by_parsers,
             variables: self.variables,
             eval_scopes: self.eval_scopes,
             data: self.data,

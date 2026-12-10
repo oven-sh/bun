@@ -261,12 +261,16 @@ fn read<'a>(
 impl Message {
     #[inline]
     pub(crate) fn empty() -> Self {
-        let few = [0; Bytes::FEW];
+        #[cfg(not(bun_hardened_malloc))]
+        let bytes = Bytes::Few([0; Bytes::FEW]);
         #[cfg(bun_hardened_malloc)]
-        let few = Box::new(few);
+        let bytes = bun_core::vec::try_zeroed::<u8>(Bytes::FEW)
+            .ok()
+            .and_then(|few| few.try_into().ok())
+            .map_or(Bytes::Many(Vec::new()), Bytes::Few);
         Self {
             attachments: Attachments::new(),
-            bytes: Bytes::Few(few),
+            bytes,
         }
     }
 
@@ -280,6 +284,10 @@ impl Message {
         transfer_list: TransferList<'_, 'a>,
     ) -> Result<()> {
         let (attachments, bytes) = (&mut self.attachments, &mut self.bytes);
+        // `empty` found no memory.
+        if cfg!(bun_hardened_malloc) && bytes.as_slice().is_empty() {
+            return Err(Failure::OutOfMemory);
+        }
         if purpose.leaves_memory() || transfer_list.is_some() {
             return self.serialize_and_transfer(cx, value, purpose, transfer_list);
         }

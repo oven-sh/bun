@@ -284,6 +284,23 @@ describe.concurrent("the heap of ArrayBuffer bytes", () => {
     },
   );
 
+  test.skipIf(!hasRangeInRelease)("when there is no room for more bytes, posting a small message throws", async () => {
+    const script = `
+      const { port1, port2 } = new MessageChannel();
+      port1.postMessage(0);
+      const held = [];
+      for (let size = 2 ** 28; size >= 64; size /= 2) try { for (;;) held.push(new ArrayBuffer(size)); } catch {}
+      let caught;
+      try { for (let i = 0; i < 20_000; i++) port1.postMessage(i); } catch (error) { caught = error.name; }
+      held.length = 0;
+      Bun.gc(true);
+      port1.postMessage(0);
+      port2.close();
+      console.log(JSON.stringify({ caught }));
+    `;
+    expect(await run(script, { before: underLimit(4 * 1024) })).toEqual(prints({ caught: "RangeError" }));
+  });
+
   test.skipIf(!hasRangeInRelease)("buffers leave room for strings when no file descriptor is left", async () => {
     const script = `
       const { openSync } = require("fs");

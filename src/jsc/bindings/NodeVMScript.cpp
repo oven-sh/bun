@@ -309,7 +309,7 @@ void NodeVMScript::destroy(JSCell* cell)
 
 static JSC::EncodedJSValue runInContext(NodeVMGlobalObject* globalObject, NodeVMScript* script, JSValue optionsArg, bool allowStringInPlaceOfOptions = false)
 {
-    if (globalObject->hasOwnMicrotaskQueue() && Bun::throwIfOfAnotherThread(globalObject, globalObject)) [[unlikely]]
+    if (globalObject->hasOwnMicrotaskQueue() && Bun::throwIfOfAnotherThread(defaultGlobalObject(globalObject), globalObject)) [[unlikely]]
         return {};
     VM& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);

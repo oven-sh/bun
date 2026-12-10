@@ -436,7 +436,9 @@ JSC::JSValue FetchHeadersIteratorBase::next(JSC::JSGlobalObject& lexicalGlobalOb
 {
     auto& vm = JSC::getVM(&lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+    JSC::CellLocker iteratorLocker { this };
     if (m_iterator) {
+        Bun::NativeLocker locker { m_iterator->target() };
         if (auto* entry = m_iterator->nextEntry()) {
             JSC::JSValue result;
             switch (m_kind) {
@@ -453,6 +455,7 @@ JSC::JSValue FetchHeadersIteratorBase::next(JSC::JSGlobalObject& lexicalGlobalOb
             }
             return createIteratorResultObject(&lexicalGlobalObject, result, false);
         }
+        locker.unlockEarly();
         m_iterator = std::nullopt;
     }
     return createIteratorResultObject(&lexicalGlobalObject, JSC::jsUndefined(), true);

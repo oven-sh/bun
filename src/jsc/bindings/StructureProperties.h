@@ -15,6 +15,7 @@ inline bool listsOwnProperties(JSC::Structure* structure)
         return true;
     return structure->isUncacheableDictionary()
         && structure->typeInfo().type() == JSC::FinalObjectType
+        && !structure->typeInfo().overridesGetOwnPropertySlot()
         && !JSC::hasIndexedProperties(structure->indexingType())
         && !structure->hasAnyKindOfGetterSetterProperties()
         && !structure->hasUnderscoreProtoPropertyExcludingOriginalProto();

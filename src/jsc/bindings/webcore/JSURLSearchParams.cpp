@@ -210,6 +210,7 @@ JSC_DEFINE_HOST_FUNCTION(jsURLSearchParamsPrototypeFunction_inspectCustom, (JSGl
     };
 
     auto& impl = thisObject->wrapped();
+    Bun::NativeLocker locker { impl };
     auto iter = impl.createIterator();
     Vector<String> output;
     size_t totalLength = 0;
@@ -516,6 +517,7 @@ static void putIntoObject(JSC::VM& vm, JSC::JSGlobalObject* lexicalGlobalObject,
 
 JSC::JSValue getInternalProperties(JSC::VM& vm, JSC::JSGlobalObject* lexicalGlobalObject, JSURLSearchParams* castedThis)
 {
+    Bun::NativeLocker locker { castedThis->wrapped() };
     auto& impl = castedThis->wrapped();
     auto iter = impl.createIterator();
     auto throwScope = DECLARE_THROW_SCOPE(vm);
@@ -665,6 +667,7 @@ size_t JSURLSearchParams::estimatedSize(JSC::JSCell* cell, JSC::VM& vm)
 {
     auto* thisObject = uncheckedDowncast<JSURLSearchParams>(cell);
     auto& wrapped = thisObject->wrapped();
+    Bun::NativeLocker locker { wrapped };
     return Base::estimatedSize(cell, vm) + wrapped.memoryCost();
 }
 }

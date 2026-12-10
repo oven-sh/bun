@@ -19,6 +19,7 @@
 #include "WebStreamsInspectCustom.h"
 #include "WebStreamsInternals.h"
 #include "ZigGlobalObject.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/Error.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSPromise.h>
@@ -187,6 +188,8 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSWritableStreamDefaultW
     auto* constructor = uncheckedDowncast<JSWritableStreamDefaultWriterConstructor>(callFrame->jsCallee());
 
     auto* stream = dynamicDowncast<JSWritableStream>(callFrame->argument(0));
+    if (Bun::throwIfStreamOfOtherThread(lexicalGlobalObject, stream)) [[unlikely]]
+        return {};
     if (!stream)
         return throwVMTypeError(lexicalGlobalObject, scope, "WritableStreamDefaultWriter constructor requires a WritableStream as its first argument"_s);
 
@@ -220,7 +223,7 @@ JSC_DEFINE_HOST_FUNCTION(jsWritableStreamDefaultWriterPrototype_inspectCustom, (
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue thisValue = callFrame->thisValue().toThis(lexicalGlobalObject, JSC::ECMAMode::strict());
     auto* thisObject = dynamicDowncast<JSWritableStreamDefaultWriter>(thisValue);
-    if (!thisObject) [[unlikely]]
+    if (!thisObject || Bun::isOfOtherThread(thisObject->vm(), thisObject)) [[unlikely]]
         return JSValue::encode(thisValue);
     JSObject* data = constructEmptyObject(lexicalGlobalObject);
     Bun::putDirectNamed(vm, data, "stream"_s, thisObject->m_stream.get() ? JSValue(thisObject->m_stream.get()) : jsUndefined());
@@ -319,6 +322,8 @@ void JSWritableStreamDefaultWriter::analyzeHeap(JSCell* cell, HeapAnalyzer& anal
 
 JSC_DEFINE_CUSTOM_GETTER(jsWritableStreamDefaultWriterPrototypeGetter_closed, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName))
 {
+    if (Bun::throwIfStreamOfOtherThread(lexicalGlobalObject, JSValue::decode(thisValue))) [[unlikely]]
+        return {};
     const auto* writer = dynamicDowncast<JSWritableStreamDefaultWriter>(JSValue::decode(thisValue));
     if (!writer) [[unlikely]]
         return JSValue::encode(promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "The 'closed' getter can only be used on a WritableStreamDefaultWriter"_s)));
@@ -327,6 +332,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsWritableStreamDefaultWriterPrototypeGetter_closed, (J
 
 JSC_DEFINE_CUSTOM_GETTER(jsWritableStreamDefaultWriterPrototypeGetter_desiredSize, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName))
 {
+    if (Bun::throwIfStreamOfOtherThread(lexicalGlobalObject, JSValue::decode(thisValue))) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* writer = dynamicDowncast<JSWritableStreamDefaultWriter>(JSValue::decode(thisValue));
@@ -342,6 +349,8 @@ JSC_DEFINE_CUSTOM_GETTER(jsWritableStreamDefaultWriterPrototypeGetter_desiredSiz
 
 JSC_DEFINE_CUSTOM_GETTER(jsWritableStreamDefaultWriterPrototypeGetter_ready, (JSGlobalObject * lexicalGlobalObject, JSC::EncodedJSValue thisValue, PropertyName))
 {
+    if (Bun::throwIfStreamOfOtherThread(lexicalGlobalObject, JSValue::decode(thisValue))) [[unlikely]]
+        return {};
     auto* writer = dynamicDowncast<JSWritableStreamDefaultWriter>(JSValue::decode(thisValue));
     if (!writer) [[unlikely]]
         return JSValue::encode(promiseRejectedWith(lexicalGlobalObject, createTypeError(lexicalGlobalObject, "The 'ready' getter can only be used on a WritableStreamDefaultWriter"_s)));
@@ -365,6 +374,8 @@ JSPromise* JSWritableStreamDefaultWriter::readyPromise(JSGlobalObject* globalObj
 
 JSC_DEFINE_HOST_FUNCTION(jsWritableStreamDefaultWriterPrototypeFunction_abort, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfStreamOfOtherThread(lexicalGlobalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* writer = dynamicDowncast<JSWritableStreamDefaultWriter>(callFrame->thisValue());
@@ -379,6 +390,8 @@ JSC_DEFINE_HOST_FUNCTION(jsWritableStreamDefaultWriterPrototypeFunction_abort, (
 
 JSC_DEFINE_HOST_FUNCTION(jsWritableStreamDefaultWriterPrototypeFunction_close, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfStreamOfOtherThread(lexicalGlobalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* writer = dynamicDowncast<JSWritableStreamDefaultWriter>(callFrame->thisValue());
@@ -396,6 +409,8 @@ JSC_DEFINE_HOST_FUNCTION(jsWritableStreamDefaultWriterPrototypeFunction_close, (
 
 JSC_DEFINE_HOST_FUNCTION(jsWritableStreamDefaultWriterPrototypeFunction_releaseLock, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfStreamOfOtherThread(lexicalGlobalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* writer = dynamicDowncast<JSWritableStreamDefaultWriter>(callFrame->thisValue());
@@ -412,6 +427,8 @@ JSC_DEFINE_HOST_FUNCTION(jsWritableStreamDefaultWriterPrototypeFunction_releaseL
 
 JSC_DEFINE_HOST_FUNCTION(jsWritableStreamDefaultWriterPrototypeFunction_write, (JSGlobalObject * lexicalGlobalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfStreamOfOtherThread(lexicalGlobalObject, callFrame->thisValue())) [[unlikely]]
+        return {};
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto* writer = dynamicDowncast<JSWritableStreamDefaultWriter>(callFrame->thisValue());

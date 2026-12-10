@@ -24,6 +24,7 @@
 #pragma once
 
 #include "JSDOMCastThisValue.h"
+#include "SharedNative.h"
 #include "JSDOMExceptionHandling.h"
 
 namespace WebCore {
@@ -60,6 +61,7 @@ public:
         ASSERT_GC_OBJECT_INHERITS(thisObject, JSClass::info());
 
         // FIXME: We should refactor the binding generated code to use references for lexicalGlobalObject and thisObject.
+        [[maybe_unused]] auto locker = Bun::lockWrapped(*thisObject);
         RELEASE_AND_RETURN(throwScope, (operation(&lexicalGlobalObject, &callFrame, thisObject)));
     }
 

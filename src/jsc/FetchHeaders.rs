@@ -1,3 +1,4 @@
+use crate::js_threads::{self, Locker, SharedStateLock};
 use crate::webcore_types::BodyFacts;
 use crate::{JSGlobalObject, JSValue, JsResult, WrapperGuard, host_fn};
 use bun_core::ffi::FfiSlice;
@@ -49,7 +50,8 @@ unsafe extern "C" {
     ) -> HeadersRef;
     safe fn WebCore__FetchHeaders__createFromUWS(arg1: &bun_uws::Request) -> HeadersRef;
     fn WebCore__FetchHeaders__deref(arg0: *mut FetchHeaders);
-    safe fn WebCore__FetchHeaders__fastGet_(arg0: &FetchHeaders, arg1: u8, arg2: &mut EncodedSlice);
+    safe fn WebCore__FetchHeaders__fastGet_(arg0: &FetchHeaders, arg1: u8) -> BunString;
+    safe fn WebCore__FetchHeaders__threadLock(arg0: &FetchHeaders) -> &SharedStateLock;
     safe fn WebCore__FetchHeaders__fastHas_(arg0: &FetchHeaders, arg1: u8) -> bool;
     safe fn WebCore__FetchHeaders__fastRemove_(arg0: &mut FetchHeaders, arg1: u8);
     safe fn WebCore__FetchHeaders__bodyFacts(arg0: &FetchHeaders) -> u8;
@@ -57,9 +59,8 @@ unsafe extern "C" {
     safe fn WebCore__FetchHeaders__get_(
         arg0: &FetchHeaders,
         arg1: &EncodedSlice,
-        arg2: &mut EncodedSlice,
-        arg3: &JSGlobalObject,
-    );
+        arg2: &JSGlobalObject,
+    ) -> BunString;
     safe fn WebCore__FetchHeaders__isEmpty(arg0: &FetchHeaders) -> bool;
     safe fn WebCore__FetchHeaders__toJS(arg0: &FetchHeaders, arg1: &JSGlobalObject) -> JSValue;
     safe fn WebCore__FetchHeaders__toUWSResponse<'r>(
@@ -216,48 +217,28 @@ impl FetchHeaders {
         })
     }
 
-    pub(crate) fn get_(
-        &self,
-        name_: &EncodedSlice,
-        out: &mut EncodedSlice,
-        global: &JSGlobalObject,
-    ) {
-        WebCore__FetchHeaders__get_(self, name_, out, global)
+    pub fn get(&self, name_: &[u8], global: &JSGlobalObject) -> Option<BunString> {
+        let value = WebCore__FetchHeaders__get_(self, &EncodedSlice::latin1(name_), global);
+        (!value.is_empty()).then_some(value)
     }
 
-    pub fn get(&self, name_: &[u8], global: &JSGlobalObject) -> Option<EncodedSlice<'_>> {
-        let mut out = EncodedSlice::EMPTY;
-        self.get_(&EncodedSlice::latin1(name_), &mut out, global);
-        if !out.is_empty() {
-            // Returns the EncodedSlice view (borrows C++-owned header
-            // storage); caller may `.slice()` it. Returning `&[u8]` directly
-            // would borrow the local `out`, not the underlying buffer.
-            return Some(out);
-        }
-
-        None
+    /// Keeps other threads from changing the headers between two calls.
+    #[inline]
+    pub fn lock(&self) -> Option<Locker<'_>> {
+        js_threads::enabled().then(|| WebCore__FetchHeaders__threadLock(self).lock())
     }
 
     pub fn fast_has(&self, name_: HTTPHeaderName) -> bool {
         self.fast_has_(name_ as u8)
     }
 
-    pub fn fast_get(&self, name_: HTTPHeaderName) -> Option<EncodedSlice<'_>> {
-        let mut str = EncodedSlice::EMPTY;
-        self.fast_get_(name_ as u8, &mut str);
-        if str.is_empty() {
-            return None;
-        }
-
-        Some(str)
+    pub fn fast_get(&self, name_: HTTPHeaderName) -> Option<BunString> {
+        let value = WebCore__FetchHeaders__fastGet_(self, name_ as u8);
+        (!value.is_empty()).then_some(value)
     }
 
     pub fn fast_has_(&self, name_: u8) -> bool {
         WebCore__FetchHeaders__fastHas_(self, name_)
-    }
-
-    pub(crate) fn fast_get_(&self, name_: u8, str: &mut EncodedSlice) {
-        WebCore__FetchHeaders__fastGet_(self, name_, str)
     }
 
     pub fn fast_remove(&mut self, header: HTTPHeaderName) {

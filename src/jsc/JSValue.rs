@@ -8,7 +8,7 @@
 
 use core::ffi::c_void;
 use core::marker::PhantomData;
-use core::mem::{ManuallyDrop, MaybeUninit};
+use core::mem::MaybeUninit;
 
 use crate::array_buffer::MarkedArrayBuffer_deallocator;
 use crate::bindgen::{IntoError as _, JsHeap, JsLocal, JsScope};
@@ -876,12 +876,14 @@ impl JSValue {
     /// Whether [`as_class_ref`](Self::as_class_ref) is `Some`. Does not keep the value alive.
     #[inline]
     pub fn is<T: JsClass>(self) -> bool {
-        ManuallyDrop::new(T::from_js(&self)).is_some()
+        T::from_js(&self).map(WrapperGuard::into_ptr).is_some()
     }
     /// Whether [`as_direct`](Self::as_direct) is `Some`. Does not keep the value alive.
     #[inline]
     pub fn is_direct<T: JsClass>(self) -> bool {
-        ManuallyDrop::new(T::from_js_direct(&self)).is_some()
+        T::from_js_direct(&self)
+            .map(WrapperGuard::into_ptr)
+            .is_some()
     }
     /// Dispatches via [`JsClass::from_js_direct`], so subclasses are *not* matched.
     #[inline]

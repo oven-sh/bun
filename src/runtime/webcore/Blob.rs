@@ -597,6 +597,9 @@ impl BlobExt for Blob {
         global_this: &JSGlobalObject,
         form_data: &jsc::DOMFormData,
     ) -> bun_sys::Result<Blob> {
+        let snapshot = form_data.snapshot();
+        let form_data = snapshot.as_deref().unwrap_or(form_data);
+
         // "----WebKitFormBoundary" (22 bytes) + 32 lowercase-hex chars of a fresh UUID.
         const BOUNDARY_PREFIX: &[u8; 22] = b"----WebKitFormBoundary";
         let mut boundary_buf = [0u8; BOUNDARY_PREFIX.len() + 32];

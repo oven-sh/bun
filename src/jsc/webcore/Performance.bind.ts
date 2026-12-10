@@ -214,7 +214,7 @@ export const Performance = b.class({
   internalFields: { timing: b.instance(() => PerformanceTiming) },
   ownClocks: ["now"],
   proto: {
-    timeOrigin: { getter: b.f64 },
+    timeOrigin: { getter: b.f64, threads: "any" },
     timing: { getter: b.instance(() => PerformanceTiming), capability: "heap", passThis: true },
     onresourcetimingbufferfull: { getter: b.any, setter: true, ...withThis },
     toJSON: { returns: b.any, checksTermination: true, rustName: "to_json", ...withThis },

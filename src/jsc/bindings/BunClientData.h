@@ -92,6 +92,7 @@ class VersionSqlite3;
 namespace Bun {
 class StrongRootBlock;
 struct IsolatedInternalModule;
+struct BindingsOfThread;
 struct ThreadState;
 
 // JSC measures the live size of the heap at the end of each collection, but only
@@ -273,6 +274,7 @@ public:
     void* bunVM;
     // Null but in the VM of a thread that `new Thread` started.
     Bun::ThreadState* threadState { nullptr };
+    std::unique_ptr<Bun::BindingsOfThread> bindingsOfThread;
     // A count on the Rust VmHandle for this VM: what any *other* thread uses to post work / ref the loop (never bunVM).
     RefPtr<const ::BunVmHandleRef> vmHandle;
     // vmHandle's state byte (Bun__VmHandle__stateAddress): the per-callback "may run script" test is one load.

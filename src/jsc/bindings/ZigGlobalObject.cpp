@@ -49,6 +49,7 @@
 #include "JavaScriptCore/JSModuleNamespaceObject.h"
 #include "JavaScriptCore/JSModuleNamespaceObjectInlines.h"
 #include "JavaScriptCore/JSModuleRecord.h"
+#include "SharedNative.h"
 #include <wtf/BitVector.h>
 #include "JavaScriptCore/JSNativeStdFunction.h"
 #include "JavaScriptCore/JSIteratorPrototype.h"
@@ -1616,9 +1617,8 @@ JSC_DEFINE_CUSTOM_GETTER(errorConstructorPrepareStackTraceGetter,
         JSC::PropertyName))
 {
     Zig::GlobalObject* thisObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
-    if (thisObject->m_errorConstructorPrepareStackTraceValue) {
-        return JSValue::encode(thisObject->m_errorConstructorPrepareStackTraceValue.get());
-    }
+    if (JSValue value = thisObject->m_errorConstructorPrepareStackTraceValue.get())
+        return JSValue::encode(value);
 
     return JSValue::encode(thisObject->m_errorConstructorPrepareStackTraceInternalValue.get(thisObject));
 }
@@ -2268,6 +2268,8 @@ JSC_DEFINE_HOST_FUNCTION(jsBunPokePromiseAsHandled, (JSGlobalObject*, CallFrame*
 // isReadableStream()/isWritableStream() first, so the argument is always one of the two.
 JSC_DEFINE_HOST_FUNCTION(jsWebStreamClosedPromise, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfStreamOfOtherThread(globalObject, callFrame->argument(0))) [[unlikely]]
+        return {};
     JSValue streamValue = callFrame->argument(0);
     if (auto* readable = dynamicDowncast<WebCore::JSReadableStream>(streamValue))
         return JSValue::encode(Bun::WebStreams::webStreamClosedPromise(globalObject, readable));
@@ -2283,6 +2285,8 @@ JSC_DEFINE_HOST_FUNCTION(jsWebStreamClosedPromise, (JSGlobalObject * globalObjec
 // never sets kControllerErrorFunction on one), so the throw below is reachable, not dead code.
 JSC_DEFINE_HOST_FUNCTION(jsWebStreamControllerError, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    if (Bun::throwIfStreamOfOtherThread(globalObject, callFrame->argument(0))) [[unlikely]]
+        return {};
     auto scope = DECLARE_THROW_SCOPE(getVM(globalObject));
     JSValue streamValue = callFrame->argument(0);
     JSValue error = callFrame->argument(1);
@@ -2466,7 +2470,8 @@ void GlobalObject::finishCreation(VM& vm)
     Base::finishCreation(vm);
     ASSERT(inherits(info()));
 
-    setConsoleClient(WebCore::clientData(vm)->consoleClient());
+    // Every thread of the realm uses it, and it outlives them.
+    setConsoleClient(WeakPtr<JSC::ConsoleClient> { WebCore::clientData(vm)->consoleClient(), EnableWeakPtrThreadingAssertions::No });
 
     if (Bun::codeGenerationFromStrings() != Bun::CodeGenerationFromStrings::Allowed) [[unlikely]]
         setEvalEnabled(false, Bun::codeGenerationFromStringsDisallowedMessage());
@@ -3366,6 +3371,7 @@ JSC::JSObject* GlobalObject::processEnvObject()
     JSObject* env = Bun::createEnvironmentVariablesMap(this);
     RETURN_IF_EXCEPTION(scope, nullptr);
     // The Windows builtin can run user code that reads process.env and builds it first.
+    JSC::CellLocker locker { this };
     if (JSObject* existing = m_processEnvObject.get())
         return existing;
     m_processEnvObject.set(vm, this, env);
@@ -3795,16 +3801,6 @@ void GlobalObject::visitChildrenImpl(JSCell* cell, Visitor& visitor)
     FOR_EACH_GLOBALOBJECT_GC_MEMBER(VISIT_GLOBALOBJECT_GC_MEMBER)
 #undef VISIT_GLOBALOBJECT_GC_MEMBER
 
-    // This runs on a concurrent GC helper thread. Fetch the VM through the
-    // visitor (its collector's heap, guaranteed alive for the duration of
-    // marking) rather than thisObject->vm() which
-    // dereferences JSGlobalObject::m_vm and can read stale bytes if the cell
-    // was picked up via conservative scan mid-recycle (see the
-    // visitGlobalObjectMember(unique_ptr) guard above for the same window).
-    // A stale m_vm surfaces as a SEGV in TypeCastTraits<JSVMClientData>::isType
-    // when downcast<> calls the virtual isWebCoreJSClientData() on garbage.
-    WebCore::clientData(visitor.collector().heap().vm())->httpHeaderIdentifiers().template visit<Visitor>(visitor);
-
     thisObject->visitAdditionalChildrenInGCThread<Visitor>(visitor);
 }
 
@@ -3884,7 +3880,8 @@ void GlobalObject::handleRejectedPromises()
             if (promise->isHandled())
                 continue;
             // From here on a handler on this promise is late: promiseRejectionTracker(Handle) owes it 'rejectionHandled'.
-            m_aboutToBeNotifiedRejectedPromises.markReported(this, promise);
+            if (!m_aboutToBeNotifiedRejectedPromises.markReported(this, promise))
+                continue;
 
             Bun__handleRejectedPromise(this, promise, JSValue::encode(rejectionOwners.at(i)));
             if (auto ex = scope.exception()) {
@@ -5188,6 +5185,7 @@ void GlobalObject::addDerivedRealm(JSC::JSGlobalObject* realm)
 {
     if (!isBunTest)
         return;
+    JSC::CellLocker locker { this };
     if (m_derivedRealms.size() == m_derivedRealms.capacity())
         m_derivedRealms.removeAllMatching([](auto& derived) { return !derived; });
     m_derivedRealms.append(JSC::Weak<JSC::JSGlobalObject>(realm));

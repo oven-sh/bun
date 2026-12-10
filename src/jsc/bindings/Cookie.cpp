@@ -169,6 +169,7 @@ bool Cookie::isExpired() const
 
 ExceptionOr<String> Cookie::toString(JSC::VM& vm) const
 {
+    Bun::NativeLocker locker { *this };
     StringBuilder builder(OverflowPolicy::RecordOverflow);
     appendTo(vm, builder);
     if (builder.hasOverflowed() || Bun::exceedsStringLimit(builder.length())) [[unlikely]]

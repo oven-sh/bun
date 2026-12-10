@@ -370,8 +370,12 @@ Ref<WTF::StringImpl> makeThreadShareable(WTF::StringImpl& impl)
     if (!impl.isStatic()) {
         impl.hash();
         // Already set means other threads may hold this impl, and there is nothing to write.
-        if (impl.canBecomeAtom())
+        if (!impl.canBecomeAtom())
+            return impl;
+        if (!JSC::threadsEnabled())
             impl.setNeverAtomize();
+        else if (!impl.trySetNeverAtomize())
+            return threadShareableCopy(impl);
     }
     return impl;
 }
@@ -973,7 +977,7 @@ extern "C" WTF::StringImpl* WTFStringImpl__shareInPlace(WTF::StringImpl& string,
 {
     if (bytesOf(string).size() < Bun::minBytesOfSharedString || !WTFStringImpl__isThreadIsolated(&string))
         return nullptr;
-    if (string.isExternal() && WebCore::clientData(globalObject->vm())->charactersOfAddons->contains(bytesOf(string).data()))
+    if (string.isExternal() && (JSC::threadsEnabled() || WebCore::clientData(globalObject->vm())->charactersOfAddons->contains(bytesOf(string).data())))
         return nullptr;
     return &Bun::makeThreadShareable(string).leakRef();
 }

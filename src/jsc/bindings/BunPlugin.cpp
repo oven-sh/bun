@@ -5811,11 +5811,12 @@ static bool isBelowOriginal(Zig::GlobalObject* globalObject, const auto& factory
 static JSC::JSPromise* waitForPatch(Zig::GlobalObject* globalObject, JSC::JSPromise* patched)
 {
     auto& vm = JSC::getVM(globalObject);
+    JSC::CellLocker threadLocker { patched };
     bool wasHandled = patched->isHandled();
     auto* settled = JSC::JSPromise::create(vm, globalObject->promiseStructure());
     patched->performPromiseThen(vm, globalObject, JSC::jsUndefined(), JSC::jsUndefined(), settled);
     if (!wasHandled)
-        patched->setFlags(patched->flags() & ~JSC::JSPromise::isHandledFlag);
+        patched->markAsUnhandled();
     return settled;
 }
 

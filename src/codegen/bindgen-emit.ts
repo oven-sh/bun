@@ -1323,8 +1323,6 @@ function cppEnterReceiver(
   const unless = (condition: string) => `    if (${condition}) [[unlikely]]\n        ${refuse}\n`;
   const lock = "    JSC::CellLocker threadLocker { thisObject };\n";
   if (type.threads === "claimed") {
-    if (threads === "forwarded")
-      refuse = "RELEASE_AND_RETURN(scope, Bun::Bindgen::forwardToOwningThread(globalObject, thisObject, callFrame));";
     return lock + unless(`!Bun::Bindgen::useClaimable(thisObject, ${threads === "owner"})`);
   }
   assert(threads !== "forwarded", `${type.name}: only a "claimed" class has "forwarded" members`);
@@ -1349,6 +1347,12 @@ function cppMethod(type: ClassType, declared: FunctionDefinition): string {
       })
     : declared;
   const { standInForThis, receiver, threads } = fn.signatures[0] as Method;
+  const onAnotherThread =
+    threads === "forwarded"
+      ? `RELEASE_AND_RETURN(scope, Bun::Bindgen::forwardToOwningThread(globalObject, thisObject, ${host}));`
+      : fn.name === "@@inspectCustom"
+        ? "return JSC::JSValue::encode(thisObject);"
+        : undefined;
   const leadingTypes = isStaticFunction(fn)
     ? []
     : receiver === "value"
@@ -1381,7 +1385,7 @@ ${standIn ? `    if (!thisObject) [[unlikely]]\n        thisObject = ${standIn}(
                 ? `return WebCore::throwThisTypeError(*globalObject, scope, ${asciiLiteral(type.name)}, ${asciiLiteral(fn.name)});`
                 : `RELEASE_AND_RETURN(scope, Bun::throwInvalidThisCallError(globalObject, callFrame, ${asciiLiteral(type.name)}));`
         }
-${cppEnterReceiver(type, threads, fn.name === "@@inspectCustom" ? "return JSC::JSValue::encode(thisObject);" : undefined)}${throughCaller ? "    auto allArguments = Bun::Bindgen::variadicArguments(callFrame, 0);\n" : ""}`,
+${cppEnterReceiver(type, threads, onAnotherThread)}${throughCaller ? "    auto allArguments = Bun::Bindgen::variadicArguments(callFrame, 0);\n" : ""}`,
   "",
   throughCaller ? ["JSC::JSValue::encode(callFrame->jsCallee())", toExtern("allArguments")] : [],
 )}

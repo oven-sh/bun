@@ -6703,8 +6703,7 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
         if (importsOriginal)
             JSC::AOT::didRequireOwnOriginal(globalObject, *loaded.compiledModule);
         bool wasOriginalRunForStatement = JSC::AOT::wasOriginalRunForStatement(globalObject, *loaded.compiledModule);
-        bool isESPackage = isInNodeModules(specifier) && JSC::AOT::isESModule(*loaded.compiledModule);
-        isPreviousMockKeyEmpty = !isESPackage && JSC::AOT::tryEvictRequirerOfOriginal(globalObject, *loaded.compiledModule);
+        isPreviousMockKeyEmpty = JSC::AOT::tryEvictRequirerOfOriginal(globalObject, *loaded.compiledModule);
         RETURN_IF_EXCEPTION(scope, {});
         if (isPreviousMockKeyEmpty && wasOriginalRunForStatement) {
             previous->earlyOriginalLoad.clear();
@@ -6712,8 +6711,8 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
             RETURN_IF_EXCEPTION(scope, {});
         }
         didEvictPreloadMock = isPreviousMockKeyEmpty && importsOriginal;
-        // A package stays under its key, and what imports it is loaded again.
-        if (importsOriginal && !didEvictPreloadMock && (isESPackage || !JSC::AOT::isESModule(*loaded.compiledModule)) && !JSC::AOT::isDataFile(*loaded.compiledModule)) {
+        // A CommonJS package stays under its key, and what imports it is loaded again.
+        if (importsOriginal && !didEvictPreloadMock && !JSC::AOT::isESModule(*loaded.compiledModule) && !JSC::AOT::isDataFile(*loaded.compiledModule)) {
             JSC::AOT::releaseImporters(globalObject, *loaded.compiledModule);
             RETURN_IF_EXCEPTION(scope, {});
         }

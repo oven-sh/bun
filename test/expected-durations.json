@@ -48,10 +48,6 @@
     "default": 5000,
     "asan": 14000
   },
-  "aot/an-es-package-that-a-preload-mocked-through-its-original.test.ts": {
-    "default": 5000,
-    "asan": 14000
-  },
   "aot/an-import-of-a-data-file-that-had-begun-before-its-mock.test.ts": {
     "default": 5000,
     "asan": 14000

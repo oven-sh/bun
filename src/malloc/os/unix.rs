@@ -288,10 +288,8 @@ pub(crate) fn populate(start: usize, size: usize) {
 }
 
 /// A bit for each of `count` units that is resident as a whole. Only a hint. They are 4 MiB at most.
+/// Not for Linux: `mincore` is outside systemd's `@system-service`, and that filter kills.
 pub(crate) fn resident_units(start: usize, count: usize, unit: usize) -> u64 {
-    if cfg!(miri) {
-        return 0;
-    }
     let _errno = keep_errno();
     let (mut pages, page) = ([0u8; 1024], page_size());
     let pages = &mut pages[..(count * unit).div_ceil(page)];

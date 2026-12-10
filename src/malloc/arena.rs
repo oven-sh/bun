@@ -935,10 +935,8 @@ pub(crate) fn zeroed(claim: Claim, size: usize, align: usize) -> Claim {
     };
     // A dirty slice may never have been touched. It may also be swapped out, so this does not show that it holds zeros.
     let absent = |it: Span| it.slices - bits::count(os::resident_units(it.start, it.slices, SLICE));
-    let is_mostly_absent =
-        !arena.is_pinned && nonzero_spans().map(absent).sum::<usize>() > slices / 2;
-    if is_mostly_absent
-        && os::PURGE_KEEPS_CONTENTS
+    if os::PURGE_KEEPS_CONTENTS
+        && nonzero_spans().map(absent).sum::<usize>() > slices / 2
         && let Some(mapped) = map(slices, align.max(SLICE))
     {
         let clean = |it: Part| bits::count(!arena.groups[it.group].dirty.get() & it.mask);
@@ -949,11 +947,7 @@ pub(crate) fn zeroed(claim: Claim, size: usize, align: usize) -> Claim {
     for span in nonzero_spans() {
         let wanted = (claim.span.start + size).saturating_sub(span.start);
         // SAFETY: the span is in the claim, which holds no block yet.
-        unsafe {
-            if !is_mostly_absent || os::discard(span.start, span.size()) == os::Purged::Undefined {
-                at::<u8>(span.start).write_bytes(0, span.size().min(wanted));
-            }
-        }
+        unsafe { os::clear(span.start, span.size().min(wanted)) };
     }
     Claim {
         nonzero_slices: 0,

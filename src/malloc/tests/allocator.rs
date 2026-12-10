@@ -859,6 +859,51 @@ mod system {
         });
     }
 
+    /// systemd's `SystemCallFilter=@system-service` kills a process that calls it.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn nothing_calls_mincore() {
+        use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_LD, BPF_RET};
+        let step = |code: u32, jf, k| libc::sock_filter {
+            code: code as u16,
+            jt: 0,
+            jf,
+            k,
+        };
+        let mut filter = [
+            step(BPF_LD | BPF_ABS, 0, 0),
+            step(BPF_JMP | BPF_JEQ, 1, libc::SYS_mincore as u32),
+            step(BPF_RET, 0, libc::SECCOMP_RET_KILL_PROCESS),
+            step(BPF_RET, 0, libc::SECCOMP_RET_ALLOW),
+        ];
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_mut_ptr(),
+        };
+        free(mi_malloc(8));
+        let mut status = -1;
+        // SAFETY: the pointers outlive the calls, and the child exits without unwinding.
+        unsafe {
+            let child = libc::fork();
+            if child == 0 {
+                libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize);
+                let failed = libc::prctl(
+                    libc::PR_SET_SECCOMP,
+                    libc::SECCOMP_MODE_FILTER as usize,
+                    &raw const program,
+                );
+                for size in SIZES.into_iter().chain(SIZES) {
+                    free(mi_heap_zalloc_aligned(mi_heap_main(), size, 16));
+                }
+                mi_on_thread_idle();
+                mi_collect(true);
+                libc::_exit(failed);
+            }
+            libc::waitpid(child, &raw mut status, 0);
+        }
+        assert_eq!(status, 0);
+    }
+
     #[test]
     fn a_forked_child_can_use_what_other_threads_were_using() {
         // The first allocation of the process registers the fork handlers.

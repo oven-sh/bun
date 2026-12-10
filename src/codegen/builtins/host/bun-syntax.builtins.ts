@@ -167,4 +167,5 @@ export default b.declarations(
   prefixedBuiltins.flatMap(name => b.prefixedGlobal(name, builtin(name))),
   b.prefixedGlobal("undefined", { intrinsic: "Undefined" }),
   b.prefixedGlobal("Infinity", { intrinsic: "Double", value: Infinity }),
+  b.prefixedGlobal("USES_THREADS", { intrinsic: "UsesThreads" }),
 );

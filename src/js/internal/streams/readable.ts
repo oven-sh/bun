@@ -987,6 +987,7 @@ Readable.prototype.pipe = function (dest, pipeOpts) {
   dest.once("finish", onfinish);
 
   function unpipe() {
+    if (USES_THREADS && require("internal/threads").leavesCallToItsThread(unpipe)) return;
     $debug("unpipe");
     src.unpipe(dest);
   }

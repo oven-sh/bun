@@ -119,14 +119,6 @@ const kGCProfilerStartTime = Symbol("kGCProfilerStartTime");
 // leave its native session open for the life of the VM; the registry releases
 // it when the wrapper is collected, matching node's BaseObject finalizer.
 let gcProfilerRegistry: FinalizationRegistry<number> | undefined;
-function newGCProfilerRegistry() {
-  return new FinalizationRegistry<number>(discardGCProfiler);
-}
-function getGCProfilerRegistry() {
-  return USES_THREADS
-    ? require("internal/threads").ofThread(newGCProfilerRegistry)
-    : (gcProfilerRegistry ??= newGCProfilerRegistry());
-}
 
 class GCProfiler {
   constructor() {
@@ -135,20 +127,18 @@ class GCProfiler {
   }
 
   start() {
-    if (USES_THREADS) require("internal/threads").checkOwner(this, "A GCProfiler");
     if (this[kGCProfilerSession] !== null) return;
     this[kGCProfilerStartTime] = DateNow();
     const id = startGCProfiler();
     this[kGCProfilerSession] = id;
-    getGCProfilerRegistry().register(this, id, this);
+    (gcProfilerRegistry ??= new FinalizationRegistry(discardGCProfiler)).register(this, id, this);
   }
 
   stop() {
-    if (USES_THREADS) require("internal/threads").checkOwner(this, "A GCProfiler");
     const session = this[kGCProfilerSession];
     if (session === null) return undefined;
     this[kGCProfilerSession] = null;
-    getGCProfilerRegistry().unregister(this);
+    gcProfilerRegistry!.unregister(this);
 
     const events = stopGCProfiler(session);
     const statistics = [];

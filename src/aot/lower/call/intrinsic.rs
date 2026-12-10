@@ -144,6 +144,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             Intrinsic::Int(value) => Ok(self.builder.integer(value)),
             Intrinsic::Bool(value) => Ok(self.builder.boolean(value)),
             Intrinsic::Double(value) => Ok(self.builder.double(value)),
+            Intrinsic::UsesThreads => {
+                Ok(self.builder.boolean(self.file.inputs.options.uses_threads))
+            }
             Intrinsic::PrivateGlobal | Intrinsic::ReplaceablePrivateGlobal => {
                 let ExprKind::Ident(atom) = self.file.hir[expression].kind else {
                     return Err((expression, Misuse::Position));

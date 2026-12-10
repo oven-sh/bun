@@ -208,7 +208,7 @@ pub(crate) mod js_bundler {
                 ignore_dce_annotations: false,
                 preserve_symlinks: false,
                 emit_dce_annotations: None,
-                deprecated_namespace_object_setters: true,
+                deprecated_namespace_object_setters: false,
                 tree_shaking: options::TreeShaking::WhenBundling,
                 names: Names::default(),
                 external: StringSet::default(),

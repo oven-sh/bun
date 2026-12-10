@@ -952,7 +952,8 @@ function expectBundled(
               footer && `--footer="${footer}"`,
               ignoreDCEAnnotations && `--ignore-dce-annotations`,
               emitDCEAnnotations && `--emit-dce-annotations`,
-              deprecatedNamespaceObjectSetters === false && `--no-deprecated-namespace-object-setters`,
+              deprecatedNamespaceObjectSetters !== undefined &&
+                `--${deprecatedNamespaceObjectSetters ? "" : "no-"}deprecated-namespace-object-setters`,
               // inject && inject.map(x => ["--inject", path.join(root, x)]),
               legalComments && `--legal-comments=${legalComments}`,
               lineLimit && `--line-limit=${lineLimit}`,

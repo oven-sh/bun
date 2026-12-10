@@ -76,6 +76,10 @@
     "default": 2500,
     "asan": 10000
   },
+  "aot/the-end-of-a-mock-over-a-preloads-mock-that-throws.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/transpiler-parity-5.test.ts": {
     "default": 17000,
     "asan": 68000

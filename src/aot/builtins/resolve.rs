@@ -12,6 +12,7 @@ mod runtime_dialect;
 mod stores_behind_tests;
 #[cfg(test)]
 mod tests;
+mod threads;
 mod unnamed_uses;
 mod written_members;
 
@@ -20,6 +21,7 @@ pub use self::module_cache::{KeyOfModuleCache, is_module_cache, is_table_of_load
 pub use self::module_values::commonjs_variable_builtin;
 pub use self::resolver::FileFacts;
 pub use self::runtime_dialect::set_natives;
+pub use self::threads::ThreadGlobals;
 pub use self::unnamed_uses::can_lay_key_that_native_code_asks_of_process;
 use super::names::BuiltinNames;
 use super::runtime_uses::RuntimeUses;
@@ -307,6 +309,7 @@ pub struct ResolvedBuiltins {
     stores_loader_functions: bool,
     process_reaches_code_on_its_prototypes: bool,
     inspects_prototype_chain_of_process: bool,
+    thread_globals: ThreadGlobals,
     method_that_hands_out_global_object_may_come_out: bool,
     tables_of_loaders_written: Box<[ExprId]>,
     unlocked: OnceLock<Arc<[u32]>>,
@@ -526,6 +529,10 @@ impl ResolvedBuiltins {
 
     pub fn inspects_prototype_chain_of_process(&self) -> bool {
         self.inspects_prototype_chain_of_process
+    }
+
+    pub fn thread_globals(&self) -> ThreadGlobals {
+        self.thread_globals
     }
 
     pub fn method_that_hands_out_global_object_may_come_out(&self) -> bool {

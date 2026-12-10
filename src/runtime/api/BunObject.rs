@@ -1949,10 +1949,9 @@ mod stdio_stores {
             Ok(stat) => stat.st_mode as bun_sys::Mode,
             Err(_) => 0,
         };
-        RefPtr::new(Store::new(
-            Data::File(FileStore::init_stdio(fd, is_atty, mode)),
-            bun_http_types::MimeType::NONE,
-        ))
+        RefPtr::new(Store::new(Data::File(FileStore::init_stdio(
+            fd, is_atty, mode,
+        ))))
     }
 
     fn make_blob(

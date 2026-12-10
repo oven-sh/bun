@@ -383,13 +383,28 @@ impl Blob {
     /// New view onto the same store, +1 ref.
     #[inline]
     pub fn dupe(&self) -> Blob {
+        self.dupe_with(
+            self.content_type.get().clone(),
+            self.content_type_was_set.get(),
+        )
+    }
+
+    /// New view onto the same store, +1 ref, with no type. A part gives `new Blob(parts)` its
+    /// bytes, and `options.type` gives the type.
+    #[inline]
+    pub fn dupe_without_type(&self) -> Blob {
+        self.dupe_with(BlobContentType::default(), false)
+    }
+
+    #[inline]
+    fn dupe_with(&self, content_type: BlobContentType, content_type_was_set: bool) -> Blob {
         Blob {
             reported_estimated_size: Cell::new(self.reported_estimated_size.get()),
             size: Cell::new(self.size.get()),
             offset: Cell::new(self.offset.get()),
             store: JsCell::new(self.store.get().clone()),
-            content_type: JsCell::new(self.content_type.get().clone()),
-            content_type_was_set: Cell::new(self.content_type_was_set.get()),
+            content_type: JsCell::new(content_type),
+            content_type_was_set: Cell::new(content_type_was_set),
             charset: Cell::new(self.charset.get()),
             is_jsdom_file: Cell::new(self.is_jsdom_file.get()),
             body_facts: Cell::new(self.body_facts.get()),
@@ -429,6 +444,19 @@ impl Blob {
             store::Data::File(file) => Some(&file.mime_type.value),
             store::Data::S3(s3) => Some(&s3.mime_type.value),
             store::Data::Bytes(_) => None,
+        }
+    }
+
+    /// True when the bytes are a file: a `Bun.file()` path or descriptor, an S3 key, or a file
+    /// embedded by `bun build --compile`. The type of such a Blob comes from that file.
+    #[inline]
+    pub fn store_is_a_file(&self) -> bool {
+        match self.store.get().as_deref().map(|store| &store.data) {
+            Some(store::Data::File(_) | store::Data::S3(_)) => true,
+            Some(store::Data::Bytes(bytes)) => {
+                bun_options_types::standalone_path::is_bun_standalone_file_path(&bytes.stored_name)
+            }
+            None => false,
         }
     }
 
@@ -520,7 +548,6 @@ pub mod store {
     #[derive(bun_ptr::ThreadSafeRefCounted)]
     pub struct Store {
         pub data: Data,
-        pub mime_type: MimeType,
         ref_count: bun_ptr::ThreadSafeRefCount<Store>,
         pub is_all_ascii: IsAllAscii,
     }
@@ -601,7 +628,7 @@ pub mod store {
         /// What `Storage::Mapped` maps, if it can be mapped again for a copy-on-write clone.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         memfd: Option<bun_sys::File>,
-        /// Used by standalone module graph and the `File` constructor.
+        /// The path of a file that `bun build --compile` embedded. A structured clone carries it too.
         pub stored_name: Box<[u8]>,
     }
 
@@ -849,10 +876,9 @@ pub mod store {
 
     impl Store {
         #[inline]
-        pub fn new(data: Data, mime_type: MimeType) -> Store {
+        pub fn new(data: Data) -> Store {
             Store {
                 data,
-                mime_type,
                 ref_count: bun_ptr::ThreadSafeRefCount::init(),
                 is_all_ascii: IsAllAscii::default(),
             }
@@ -861,10 +887,7 @@ pub mod store {
         /// Takes ownership of
         /// `bytes`. Returns a +1-ref heap `Store`.
         pub fn init(bytes: Vec<u8>) -> RefPtr<Store> {
-            RefPtr::new(Store::new(
-                Data::Bytes(Bytes::init(bytes)),
-                bun_http_types::MimeType::NONE,
-            ))
+            RefPtr::new(Store::new(Data::Bytes(Bytes::init(bytes))))
         }
 
         pub fn get_path(&self) -> Option<&[u8]> {

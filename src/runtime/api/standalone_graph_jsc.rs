@@ -21,7 +21,7 @@ fn template_blob(
     *file.cached_blob.get_or_init(|| {
         let mut bytes = Bytes::init_static(file.utf8_contents());
         bytes.stored_name = file.name.to_vec().into_boxed_slice();
-        let mut store = Store::new(Data::Bytes(bytes), MimeType::NONE);
+        let store = Store::new(Data::Bytes(bytes));
         let blob = Blob::default();
         if let Some(mime) = MimeType::by_extension_no_default(strings::trim_leading_char(
             bun_paths::extension(file.name),
@@ -30,7 +30,6 @@ fn template_blob(
             blob.content_type
                 .set(crate::webcore::blob::BlobContentType::from_mime(&mime));
             blob.content_type_was_set.set(true);
-            store.mime_type = mime;
         }
         let store = RefPtr::new(store);
         blob.size.set(store.size());

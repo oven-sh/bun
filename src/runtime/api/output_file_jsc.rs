@@ -29,7 +29,7 @@ fn init_blob_with_mime(bytes: Box<[u8]>, mime: MimeType, global_this: &JSGlobalO
         content_type: JsCell::new(BlobContentType::from_mime(&mime)),
         store: JsCell::new((!bytes.is_empty()).then(|| {
             let data = Data::Bytes(Bytes::init(bytes.into_vec()));
-            RefPtr::new(BlobStore::new(data, mime))
+            RefPtr::new(BlobStore::new(data))
         })),
         ..Blob::init_empty(global_this)
     }

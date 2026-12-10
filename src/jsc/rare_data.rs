@@ -920,10 +920,7 @@ impl RareData {
                 Stdio::StdOut => Output::stdout_descriptor_type() == terminal,
                 Stdio::StdErr => Output::stderr_descriptor_type() == terminal,
             };
-            let store = RefPtr::new(Store::new(
-                Data::File(File::init_stdio(fd, is_atty, mode)),
-                bun_http_types::MimeType::NONE,
-            ));
+            let store = RefPtr::new(Store::new(Data::File(File::init_stdio(fd, is_atty, mode))));
             StdioStore { store, mode }
         })
     }

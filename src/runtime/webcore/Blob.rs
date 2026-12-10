@@ -574,8 +574,8 @@ impl BlobExt for Blob {
     ) -> Blob {
         let mut converter = URLSearchParamsConverter { buf: Vec::new() };
         search_params.to_string(&mut converter, URLSearchParamsConverter::convert);
-        let store = RefPtr::new(Store::new(
-            store::Data::Bytes(store::Bytes::init(converter.buf)),
+        let blob = Blob::init_with_store(Store::init(converter.buf), global_this);
+        blob.content_type.set(BlobContentType::from(
             bun_http_types::MimeType::Compact::from(
                 // The bare tag, *without* `;charset=UTF-8` (charset promotion is
                 // Compact::to_mime_type's job, applied when read).
@@ -585,10 +585,6 @@ impl BlobExt for Blob {
             )
             .to_mime_type(),
         ));
-        let content_type = BlobContentType::from_mime(&store.mime_type);
-
-        let blob = Blob::init_with_store(store, global_this);
-        blob.content_type.set(content_type);
         blob.content_type_was_set.set(true);
         blob
     }
@@ -1372,10 +1368,11 @@ impl BlobExt for Blob {
     }
 
     fn get_mime_type_or_content_type(&self) -> Option<MimeType> {
-        if self.content_type_was_set.get() {
-            return Some(MimeType::init(self.content_type_slice()));
+        let content_type = self.content_type_slice();
+        if content_type.is_empty() {
+            return None;
         }
-        self.store().map(|s| s.mime_type.clone())
+        Some(MimeType::init(content_type))
     }
 
     fn get_type(&self, cx: &mut JsScope<'_>) -> JSValue {
@@ -1383,9 +1380,6 @@ impl BlobExt for Blob {
         let ct = self.content_type.get().given();
         if !ct.is_empty() {
             return EncodedSlice::latin1(ct).to_js(global_this);
-        }
-        if let Some(store) = self.store.get() {
-            return EncodedSlice::latin1(&store.mime_type.value).to_js(global_this);
         }
         JSValue::js_empty_string(global_this)
     }
@@ -1752,10 +1746,7 @@ impl BlobExt for Blob {
         {
             if memfd::should_use(bytes_) {
                 if let Ok(result) = memfd::create(bytes_) {
-                    let store = RefPtr::new(Store::new(
-                        store::Data::Bytes(result),
-                        bun_http_types::MimeType::NONE,
-                    ));
+                    let store = RefPtr::new(Store::new(store::Data::Bytes(result)));
                     let blob = Blob::init_with_store(store, global_this);
                     if was_string && blob.content_type_slice().is_empty() {
                         blob.content_type
@@ -2125,7 +2116,18 @@ impl BlobExt for Blob {
                                 };
                                 return Ok(_blob);
                             } else {
-                                return Ok(blob.dupe());
+                                // https://w3c.github.io/FileAPI/#constructorBlob: `options.type` gives the
+                                // new Blob its type, not a part. A part that is a file keeps that file's.
+                                return Ok(
+                                    if REQUIRE_ARRAY
+                                        && !blob.content_type.get().is_empty()
+                                        && !blob.store_is_a_file()
+                                    {
+                                        blob.dupe_without_type()
+                                    } else {
+                                        blob.dupe()
+                                    },
+                                );
                             }
                         } else if let Some(artifact) =
                             top_value.as_class_ref::<crate::api::BuildArtifact>()
@@ -4556,10 +4558,7 @@ pub(crate) unsafe extern "C" fn Blob__fromMmapWithType(
             let bytes = NonNull::slice_from_raw_parts(NonNull::new_unchecked(ptr), len);
             store::Bytes::from_mapping(bun_sys::Mmap::from_raw(bytes))
         };
-        let store = RefPtr::new(Store::new(
-            store::Data::Bytes(bytes),
-            bun_http_types::MimeType::NONE,
-        ));
+        let store = RefPtr::new(Store::new(store::Data::Bytes(bytes)));
         let blob = Blob::init_with_store(store, global_this);
         let mime_slice = mime.to_cstr().to_bytes();
         if !mime_slice.is_empty() {

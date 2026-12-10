@@ -23,11 +23,11 @@ import { isMainThread, parentPort, threadId, Worker, workerData } from "node:wor
 
 const randomFrom = state => limit => ((state = (Math.imul(state, 1103515245) + 12345) >>> 0) >>> 8) % limit;
 
-// mimalloc takes 8 KB from the system when a size runs out. The call that this falls on is 10 µs slower.
+// The call in which a size of block reaches a new page has a page fault more. malloc does not touch a zeroed block.
 if (process.env.HEAP && process.versions.bun) {
   const [random, kept] = [randomFrom(Number(process.env.HEAP) + threadId), (globalThis.kept = [])];
   for (let size = 8; size <= 4096; size += Math.max(8, size >> 3)) {
-    for (let left = random(16384); (left -= size) > 0;) kept.push(new ArrayBuffer(size));
+    for (let left = random(16384); (left -= size) > 0;) kept.push(new Uint8Array(new ArrayBuffer(size)).fill(1));
   }
 }
 

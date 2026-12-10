@@ -147,7 +147,13 @@ impl Writer<'_, '_> {
             JsxCallee::Factory | JsxCallee::Import(JsxImport::CreateElement)
         );
         let in_front = self.written_in_front.get(&expression).copied();
-        let (in_front, start) = in_front.unwrap_or(("", hir[expression].pos));
+        let (in_front, start) = in_front.unwrap_or_else(|| {
+            let start = hir[expression].pos;
+            let follows_keyword = hir.text[..start as usize]
+                .last()
+                .is_some_and(u8::is_ascii_lowercase);
+            (if follows_keyword { " " } else { "" }, start)
+        });
         let mut head = [in_front.as_bytes(), &self.write_callee(callee), b"("].concat();
         let end_of_tag = match element.tag.some() {
             None => {

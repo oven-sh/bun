@@ -12,28 +12,31 @@ use crate::meta::Record;
 use crate::page::Page;
 use crate::thread::Thread;
 
+/// The orphans of one list, by `Page::is_swept`. Every thread's sweep goes through those that are not.
+type Rings = [Ring; 2];
+
 pub(crate) struct Orphans {
     pub(crate) lock: Lock,
     /// Spares a small heap from looking at the rings.
     pub(crate) were_any: AtomicBool,
-    pub(crate) rings: [Ring; List::IN_SHARD],
+    pub(crate) rings: [Rings; List::IN_SHARD],
 }
 
 #[repr(align(64))]
 pub(crate) struct LockedRing {
     pub(crate) lock: Lock,
-    ring: Ring,
+    rings: Rings,
 }
 
 impl Record for LockedRing {}
 
-/// All threads use the main heap, so in place of `Orphans` it has a lock for each ring.
+/// All threads use the main heap, so in place of `Orphans` it has a lock for each list.
 pub(crate) static OF_MAIN_HEAP: [LockedRing; List::IN_SHARD] = [LockedRing::ZERO; _];
 
 #[inline]
-fn place(heap: &'static Heap, index: usize) -> (&'static Lock, &'static Ring) {
+fn place(heap: &'static Heap, index: usize) -> (&'static Lock, &'static Rings) {
     match heap.is_main() {
-        true => (&OF_MAIN_HEAP[index].lock, &OF_MAIN_HEAP[index].ring),
+        true => (&OF_MAIN_HEAP[index].lock, &OF_MAIN_HEAP[index].rings),
         false => (&heap.orphans.lock, &heap.orphans.rings[index]),
     }
 }
@@ -73,6 +76,11 @@ pub(crate) fn abandon_for_good(page: &'static Page) {
     abandon_for_now(page, FOR_GOOD);
 }
 
+/// For an orphan that the caller got hold of. Who left it stays the same.
+pub(crate) fn put_back(page: &'static Page) {
+    abandon_for_now(page, page.countdown().get() as u32);
+}
+
 /// The thread with that number takes the page back if it frees in it.
 pub(crate) fn abandon_for_now(page: &'static Page, thread_number: u32) {
     let heap = page.heap();
@@ -85,8 +93,10 @@ pub(crate) fn abandon_for_now(page: &'static Page, thread_number: u32) {
         let Some(list) = page.release_if_empty().map(|it| list_for(page, it)) else {
             return;
         };
+        let is_swept = page.is_swept.get();
         let guard = list.index_in_orphans().map(|index| {
-            let (lock, ring) = place(heap, index);
+            let (lock, rings) = place(heap, index);
+            let ring = &rings[usize::from(is_swept)];
             let guard = lock.lock();
             ring.push(page);
             page.orphan_ring.set_relaxed(Some(ring));
@@ -97,7 +107,8 @@ pub(crate) fn abandon_for_now(page: &'static Page, thread_number: u32) {
         });
         page.publish_list(list);
         drop(guard);
-        if !(page.has_remote.load(SeqCst) && has_outgrown(page, list) && hold(page, heap)) {
+        let must_move = page.has_remote.load(SeqCst) && (is_swept || has_outgrown(page, list));
+        if !(must_move && hold(page, heap)) {
             return;
         }
     }
@@ -122,11 +133,11 @@ pub(crate) fn hold(page: &'static Page, heap: &'static Heap) -> bool {
     let Some(index) = page.published_list().index_in_orphans() else {
         return false;
     };
-    let (lock, ring) = place(heap, index);
+    let (lock, rings) = place(heap, index);
     let _guard = lock.lock();
-    if !page.orphan_ring.is(ring) {
+    let Some(ring) = rings.iter().find(|ring| page.orphan_ring.is(ring)) else {
         return false;
-    }
+    };
     take(ring, page);
     true
 }
@@ -147,12 +158,13 @@ pub(crate) fn hold_first(
     list: List,
     fits: impl Fn(&'static Page) -> bool,
 ) -> Option<&'static Page> {
-    let (lock, ring) = place(heap, list.index_in_shard()?);
-    let _guard = (heap.orphans.were_any.get() && ring.len() > 0).then(|| lock.lock())?;
-    Some(take(ring, ring.first().filter(|&page| fits(page))?))
+    let (lock, rings) = place(heap, list.index_in_shard()?);
+    let has_any = heap.orphans.were_any.get() && rings.iter().any(|ring| ring.len() > 0);
+    let _guard = has_any.then(|| lock.lock())?;
+    (rings.iter()).find_map(|ring| Some(take(ring, ring.first().filter(|&page| fits(page))?)))
 }
 
-/// Holds each orphan with free blocks that `is_wanted` for a call of `work`.
+/// Holds each orphan with free blocks that is not swept and `is_wanted` for a call of `work`.
 pub(crate) fn for_each(
     heap: &'static Heap,
     should_stop: &dyn Fn() -> bool,
@@ -160,7 +172,7 @@ pub(crate) fn for_each(
     work: fn(&'static Page),
 ) {
     for index in (1..List::IN_SHARD).take_while(|_| heap.orphans.were_any.get()) {
-        let (lock, ring) = place(heap, index);
+        let (lock, [ring, _]) = place(heap, index);
         for _ in (0..ring.len()).take_while(|_| !should_stop()) {
             let guard = lock.lock();
             if let Some(page) = ring.rotate().filter(|page| is_wanted(page)) {
@@ -168,7 +180,7 @@ pub(crate) fn for_each(
                 drop(guard);
                 page.merge_all();
                 work(page);
-                abandon_for_now(page, page.countdown().get() as u32);
+                put_back(page);
             }
         }
     }

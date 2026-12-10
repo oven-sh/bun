@@ -60,7 +60,7 @@ pub(crate) fn run(thread: &'static Thread, is_busy: bool, should_stop: &dyn Fn()
         shard.retire_cursors();
         let pages = shard.pages_to_sweep().take_while(|_| !should_stop());
         pages.for_each(|page| sweep.page(shard, page));
-        let is_due = |page: &Page| has_changed(page) && !sweep.keeps_orphan(page);
+        let is_due = |page: &Page| !sweep.keeps_orphan(page);
         orphans::for_each(shard.heap(), should_stop, is_due, punch_holes);
     }
     thread.spares.release_all();
@@ -114,7 +114,9 @@ impl Sweep {
         // The next local free files the page, which clears `is_swept`.
         page.countdown().set(1);
         if page.has_remote.get() {
+            // This clears it too, and a remote free in a slab only asks for another sweep while it is set.
             shard.file(page);
+            self.left_something = true;
         }
     }
 

@@ -8,7 +8,7 @@ use crate::cell::{Link, Plain};
 use crate::heap::{HEAPS, Heap, MAIN};
 use crate::inbox::Inbox;
 use crate::list::List;
-use crate::lock::Lock;
+use crate::lock::{self, Lock};
 use crate::meta::{Pool, PoolLinks, Pooled, Record};
 use crate::options::{self, Opt};
 use crate::page::Page;
@@ -16,11 +16,14 @@ use crate::shard::Shard;
 use crate::spares::Spares;
 use crate::{arena, map, os, sample, scavenger, slab, stats, sweep};
 
+/// Linux's `PID_MAX_LIMIT`.
+const MOST_THREADS: u32 = 1 << 22;
+
 #[repr(C)]
 pub(crate) struct Thread {
     /// Of the main heap.
     pub(crate) main: Shard,
-    /// From 1.
+    /// Modulo `MOST_THREADS`, that of the record, from 1.
     pub(crate) number: AtomicU32,
     pub(crate) park: AtomicU32,
     pub(crate) spares: Spares,
@@ -149,6 +152,9 @@ impl Thread {
         sweep::forget(self);
         stats::THREADS.sub(1);
         os::tls::set(&ENDED);
+        // Otherwise the record's next thread would take this one's orphans for its own.
+        self.number
+            .set((self.number.get() + MOST_THREADS) % lock::NUMBER_LIMIT);
         THREADS.put(self);
     }
 

@@ -162,7 +162,13 @@ impl ArrayBuffer {
     /// Returns true if another thread can write to the bytes (`SharedArrayBuffer`, `new Thread`) or JS
     /// that runs during the call can unmap them with `resize()`.
     pub fn can_change_under_borrow(&self) -> bool {
-        self.shared || self.resizable || bun_core::js_threads::enabled()
+        self.has_racy_bytes() || self.resizable
+    }
+
+    /// Whether two passes over the bytes can see different values.
+    #[inline]
+    pub fn has_racy_bytes(&self) -> bool {
+        self.shared || bun_core::js_threads::enabled()
     }
 
     /// Returns a private copy of the bytes, or `None` if allocation fails. Never inlined, so the

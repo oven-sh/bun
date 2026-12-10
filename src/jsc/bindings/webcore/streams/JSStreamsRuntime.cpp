@@ -20,7 +20,6 @@
 #include "WebCoreJSClientData.h"
 #include "ZigGlobalObject.h"
 #include "SharedNative.h"
-#include <JavaScriptCore/JSNativeStdFunction.h>
 
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/LazyPropertyInlines.h>
@@ -65,19 +64,29 @@ static constexpr size_t boundHandlerCount = 0 FOR_EACH_WEB_STREAMS_BOUND_HANDLER
 #undef WEB_STREAMS_COUNT_HANDLER
 
 // A stream's state belongs to one thread, but a reaction is called on the thread that settles the promise.
-static EncodedJSValue callHandlerOnThreadOfStream(size_t index, JSGlobalObject* globalObject, CallFrame* callFrame)
+static NEVER_INLINE EncodedJSValue callHandlerOnThreadOfStream(size_t index, JSGlobalObject* globalObject, CallFrame* callFrame)
 {
     using Handler = JSStreamsRuntime::Handler;
     bool isReaction = index < reactionHandlerCount;
     JSValue context = callFrame->argument(isReaction ? 1 : 0);
     auto handler = static_cast<Handler>(index);
-    bool contextIsState = context.isCell() && index < reactionHandlerCount + boundHandlerCount && handler != Handler::onReadableStreamToFormDataFulfilled;
+    bool contextIsState = context.isCell() && !context.isString();
     if (!contextIsState || !Bun::isOfOtherThread(globalObject->vm(), context.asCell()))
         return handlerTable[index].function(globalObject, callFrame);
-    if (!isReaction && handler != Handler::boundPipeAbortAlgorithm && Bun::throwIfStreamOfOtherThread(globalObject, context.asCell()))
+    if (!isReaction && handler != Handler::boundPipeAbortAlgorithm && Bun::throwIfStreamOfOtherThread(globalObject, context))
         return {};
-    return JSValue::encode(Bun::callOnThreadOf(context.asCell(), globalObject, callFrame->jsCallee(), callFrame->argument(0), callFrame->argument(1)));
+    return Bun::repeatCallOnThreadOf(context.asCell(), globalObject, callFrame);
 }
+
+template<size_t index>
+static EncodedJSValue JSC_HOST_CALL_ATTRIBUTES handlerWithThreads(JSGlobalObject* globalObject, CallFrame* callFrame)
+{
+    return callHandlerOnThreadOfStream(index, globalObject, callFrame);
+}
+
+static constexpr auto handlersWithThreads = []<size_t... index>(std::index_sequence<index...>) {
+    return std::array { &handlerWithThreads<index>... };
+}(std::make_index_sequence<reactionHandlerCount + boundHandlerCount>());
 
 void JSStreamsRuntime::initialize(Zig::GlobalObject* globalObject)
 {
@@ -91,14 +100,9 @@ void JSStreamsRuntime::initialize(Zig::GlobalObject* globalObject)
             size_t i = &init.property - self->m_handlers;
             ASSERT(i < std::size(self->m_handlers));
             auto& entry = handlerTable[i];
-            if (threadsEnabled()) [[unlikely]] {
-                init.set(JSNativeStdFunction::create(init.vm, init.owner, 2, String(entry.name), [i](JSGlobalObject* globalObject, CallFrame* callFrame) {
-                    return callHandlerOnThreadOfStream(i, globalObject, callFrame);
-                }));
-                return;
-            }
+            NativeFunction function = threadsEnabled() && i < handlersWithThreads.size() ? NativeFunction(handlersWithThreads[i]) : NativeFunction(entry.function);
             init.set(JSFunction::create(init.vm, init.owner, 2, String(entry.name),
-                entry.function, ImplementationVisibility::Private));
+                function, ImplementationVisibility::Private));
         });
     }
 

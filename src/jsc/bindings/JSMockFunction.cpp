@@ -3043,6 +3043,7 @@ enum class SpyAccess : uint8_t {
 
 __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callframe, bool isVitest)
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -3367,12 +3368,12 @@ BUN_DEFINE_HOST_FUNCTION(JSMock__jsSpyOn, (JSC::JSGlobalObject * globalObject, J
 
 JSC_DEFINE_HOST_FUNCTION(jsVitestSpyOn, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
-    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     return spyOn(globalObject, callframe, true);
 }
 
 static JSC::EncodedJSValue mockFn(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame* callframe, bool isVitest)
 {
+    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     auto& vm = JSC::getVM(lexicalGlobalObject);
     auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
@@ -3407,7 +3408,6 @@ BUN_DEFINE_HOST_FUNCTION(JSMock__jsMockFn, (JSC::JSGlobalObject * globalObject, 
 
 JSC_DEFINE_HOST_FUNCTION(jsVitestFn, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
-    JSC::SharedStateLocker mocksLocker { lockOfMocks };
     return mockFn(globalObject, callframe, true);
 }
 

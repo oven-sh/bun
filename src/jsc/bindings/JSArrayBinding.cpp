@@ -30,7 +30,7 @@ enum class VectorKind : uint8_t {
 extern "C" VectorKind JSC__JSArray__vector(JSArray* array, FfiSlice<uint64_t>& elements)
 {
     IndexingType type = array->indexingType();
-    if ((!hasInt32(type) && !hasDouble(type) && !hasContiguous(type)) || threadsEnabled())
+    if (!hasInt32(type) && !hasDouble(type) && !hasContiguous(type))
         return VectorKind::Other;
     elements = { std::bit_cast<const uint64_t*>(array->butterfly()->contiguous().data()), array->length() };
     return hasContiguous(type) ? VectorKind::Contiguous : hasInt32(type) ? VectorKind::Int32

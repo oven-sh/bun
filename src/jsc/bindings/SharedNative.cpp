@@ -3,6 +3,7 @@
 #include "BindingsOfThread.h"
 #include "EventLoopTask.h"
 #include <JavaScriptCore/InternalFieldTuple.h>
+#include <JavaScriptCore/JSBoundFunction.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSWeakMapInlines.h>
 #include <JavaScriptCore/StrongInlines.h>
@@ -35,7 +36,7 @@ bool hasSpawnedThreadsSlow()
 
 bool throwIfOfOtherThreadSlow(JSC::JSGlobalObject* globalObject, JSC::JSValue value, ASCIILiteral what)
 {
-    return value && value.isObject() && isOfOtherThread(globalObject->vm(), value.asCell()) && throwConcurrentAccess(globalObject, what, "by the thread that created it"_s);
+    return value && value.isCell() && !value.isString() && !value.isSymbol() && !value.isHeapBigInt() && isOfOtherThread(globalObject->vm(), value.asCell()) && throwConcurrentAccess(globalObject, what, "by the thread that created it"_s);
 }
 
 bool throwIfSpawnedThreadSlow(JSC::JSGlobalObject* globalObject, ASCIILiteral what)
@@ -48,18 +49,21 @@ void postToThreadOf(JSC::JSCell* cell, WTF::Function<void()>&& task)
     Bun__VmHandle__postTask(WebCore::clientData(cell->owningVM())->vmHandle.get(), new WebCore::EventLoopTask(WTF::move(task)));
 }
 
-JSC::JSValue callOnThreadOf(JSC::JSCell* cell, JSC::JSGlobalObject* globalObject, JSC::JSObject* function, JSC::JSValue first, JSC::JSValue second)
+JSC::EncodedJSValue repeatCallOnThreadOf(JSC::JSCell* cell, JSC::JSGlobalObject* globalObject, JSC::CallFrame* callFrame)
 {
     JSC::VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* call = JSC::JSBoundFunction::create(vm, globalObject, callFrame->jsCallee(), callFrame->thisValue(), JSC::ArgList(callFrame), 0, JSC::jsEmptyString(vm), JSC::makeSource(emptyString(), JSC::SourceOrigin(), JSC::SourceTaintedOrigin::Untainted));
+    RETURN_IF_EXCEPTION(scope, {});
+    // As a reaction it keeps the async context.
     auto* arrival = JSC::JSPromise::create(vm, globalObject->promiseStructure());
     auto* result = JSC::JSPromise::create(vm, globalObject->promiseStructure());
-    arrival->performPromiseThenWithContext(vm, globalObject, function, JSC::jsUndefined(), result, second);
-    // The handles are the other thread's, because they live as long as its task.
-    JSC::VM& owner = cell->owningVM();
-    postToThreadOf(cell, [arrival = JSC::Strong<JSC::JSPromise>(owner, arrival), first = JSC::Strong<JSC::Unknown>(owner, first)] {
-        arrival->fulfill(arrival->vm(), first.get());
+    arrival->performPromiseThenWithContext(vm, globalObject, call, JSC::jsUndefined(), result, JSC::jsUndefined());
+    RETURN_IF_EXCEPTION(scope, {});
+    postToThreadOf(cell, [arrival = JSC::Strong<JSC::JSPromise>(vm, arrival)] {
+        arrival.get()->fulfill(arrival->vm(), JSC::jsUndefined());
     });
-    return result;
+    return JSC::JSValue::encode(result);
 }
 
 JSC::JSCell* standInOnThisThreadSlow(JSC::JSGlobalObject* globalObject, JSC::JSCell* cell)

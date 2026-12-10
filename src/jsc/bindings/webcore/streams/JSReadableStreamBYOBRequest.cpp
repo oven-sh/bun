@@ -59,7 +59,7 @@ JSC_DEFINE_HOST_FUNCTION(jsReadableStreamBYOBRequestPrototype_inspectCustom, (JS
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSValue thisValue = callFrame->thisValue().toThis(lexicalGlobalObject, JSC::ECMAMode::strict());
     auto* thisObject = dynamicDowncast<JSReadableStreamBYOBRequest>(thisValue);
-    if (!thisObject) [[unlikely]]
+    if (!thisObject || Bun::isOfOtherThread(thisObject->vm(), thisObject)) [[unlikely]]
         return JSValue::encode(thisValue);
     JSObject* data = constructEmptyObject(lexicalGlobalObject);
     Bun::putDirectNamed(vm, data, "view"_s, thisObject->m_view.get() ? JSValue(thisObject->m_view.get()) : jsNull());

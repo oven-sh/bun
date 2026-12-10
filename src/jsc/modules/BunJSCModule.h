@@ -148,6 +148,7 @@ JSC_DEFINE_HOST_FUNCTION(functionStartRemoteDebugger,
 JSC_DECLARE_HOST_FUNCTION(functionDescribe);
 JSC_DEFINE_HOST_FUNCTION(functionDescribe, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    JSC::SharedCellLocker locker { JSC::objectToLock(callFrame->argument(0)) };
     VM& vm = globalObject->vm();
     if (callFrame->argumentCount() < 1)
         return JSValue::encode(jsUndefined());
@@ -884,6 +885,7 @@ JSC_DEFINE_HOST_FUNCTION(functionCodeCoverageForFile,
 
 JSC_DEFINE_HOST_FUNCTION(functionEstimateDirectMemoryUsageOf, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    JSC::SharedCellLocker locker { JSC::objectToLock(callFrame->argument(0)) };
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     JSValue value = callFrame->argument(0);
     if (value.isCell()) {

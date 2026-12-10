@@ -90,7 +90,7 @@ ALWAYS_INLINE bool hasRacyBytes(Buffer* buffer)
 bool throwIfOfOtherThreadSlow(JSC::JSGlobalObject*, JSC::JSValue, ASCIILiteral what);
 bool throwIfSpawnedThreadSlow(JSC::JSGlobalObject*, ASCIILiteral what);
 
-// These return true if they have thrown a ConcurrentAccessError. What is no object, or empty, belongs to every thread.
+// These return true if they have thrown a ConcurrentAccessError. A primitive, or the empty value, belongs to every thread.
 [[nodiscard]] ALWAYS_INLINE bool throwIfOfOtherThread(JSC::JSGlobalObject* globalObject, JSC::JSValue value, ASCIILiteral what)
 {
     return JSC::threadsEnabled() && throwIfOfOtherThreadSlow(globalObject, value, what);
@@ -108,8 +108,8 @@ bool throwIfSpawnedThreadSlow(JSC::JSGlobalObject*, ASCIILiteral what);
 
 void postToThreadOf(JSC::JSCell*, WTF::Function<void()>&&);
 
-// Calls the function in a task of the thread that made the cell. Gives a promise for the result.
-JSC::JSValue callOnThreadOf(JSC::JSCell*, JSC::JSGlobalObject*, JSC::JSObject* function, JSC::JSValue first, JSC::JSValue second);
+// Makes the same call again, from a task of the thread that made the cell. Gives a promise for the result.
+JSC::EncodedJSValue repeatCallOnThreadOf(JSC::JSCell*, JSC::JSGlobalObject*, JSC::CallFrame*);
 
 // A finalizer runs on the thread whose heap has the cell. For a cell of another thread this gives one of this thread's, which
 // dies with it.

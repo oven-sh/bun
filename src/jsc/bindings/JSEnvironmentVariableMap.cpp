@@ -171,7 +171,6 @@ static void applyTLSRejectEnvValue(JSGlobalObject* globalObject, JSC::JSString* 
 
 bool JSEnvironmentVariableMap::put(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, JSValue value, PutPropertySlot& slot)
 {
-    JSC::CellLocker locker { cell };
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 
@@ -210,6 +209,7 @@ bool JSEnvironmentVariableMap::put(JSCell* cell, JSGlobalObject* globalObject, P
     // PutById: a dictionary after 512 properties, not 128.
     PutPropertySlot ownSlot(cell, slot.isStrictMode(), PutPropertySlot::PutById);
     auto* thisObject = static_cast<JSEnvironmentVariableMap*>(cell);
+    JSC::CellLocker locker { cell };
 
     // Node's RealEnvStore::Set name-matches TZ on every write, so delete-then-set still
     // updates Date caches. putDirect bypasses the accessor so the side effect fires once.
@@ -1006,6 +1006,7 @@ static RefPtr<SharedEnvStore> ensureSharedEnvStoreForWorker(Zig::GlobalObject* g
         store->set(String(key.impl()), str);
     }
 
+    JSC::CellLocker locker { globalObject };
     // Enumerating or reading process.env can run user JS (an accessor, or Windows'
     // Proxy traps) that spawns a SHARE_ENV worker and founds the tree first. Defer
     // to it instead of overwriting its store and re-swapping process.env.

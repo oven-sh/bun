@@ -816,6 +816,16 @@ test("constructor options are type- and range-checked", () => {
   expect(ctor({ backend: spawn, height: NaN })).toBe(
     `ERR_OUT_OF_RANGE: The value of "height" is out of range. It must be >= 1 && <= 16384. Received NaN`,
   );
+  // One past each limit throws. The limits themselves pass: validation moves on to the next option.
+  expect(ctor({ backend: spawn, width: 16385 })).toBe(
+    `ERR_OUT_OF_RANGE: The value of "width" is out of range. It must be >= 1 && <= 16384. Received 16385`,
+  );
+  expect(ctor({ backend: spawn, height: 0 })).toBe(
+    `ERR_OUT_OF_RANGE: The value of "height" is out of range. It must be >= 1 && <= 16384. Received 0`,
+  );
+  const nextOption = `ERR_INVALID_ARG_TYPE: The "options.headless" property must be of type boolean.`;
+  expect(ctor({ backend: spawn, width: 16384, height: 1, headless: "no" })).toStartWith(nextOption);
+  expect(ctor({ backend: spawn, width: 1, height: 16384, headless: "no" })).toStartWith(nextOption);
   expect(ctor({ backend: spawn, width: "100" })).toBe(
     `ERR_INVALID_ARG_TYPE: The "width" argument must be of type number. Received type string ('100')`,
   );
@@ -947,6 +957,21 @@ it("chrome: method arguments are type- and range-checked", async () => {
   expect(code(() => v.resize(800, 0.5))).toBe(
     `ERR_OUT_OF_RANGE: The value of "height" is out of range. It must be >= 1 && <= 16384. Received 0.5`,
   );
+  // One past each limit throws. The limits themselves are used below, with the accepted shapes.
+  expect(code(() => v.resize(16385, 100))).toBe(
+    `ERR_OUT_OF_RANGE: The value of "width" is out of range. It must be >= 1 && <= 16384. Received 16385`,
+  );
+  expect(code(() => v.resize(100, 0))).toBe(
+    `ERR_OUT_OF_RANGE: The value of "height" is out of range. It must be >= 1 && <= 16384. Received 0`,
+  );
+  expect(code(() => v.click("#a", { timeout: 2 ** 32 }))).toStartWith(
+    `ERR_OUT_OF_RANGE: The value of "options.timeout" is out of range.`,
+  );
+  expect(code(() => v.click("#a", { clickCount: 0 }))).toBe(
+    `ERR_OUT_OF_RANGE: The value of "options.clickCount" is out of range. It must be >= 1 && <= 3. Received 0`,
+  );
+  expect(code(() => v.scroll(2147483521, 0))).toStartWith(`ERR_OUT_OF_RANGE: The value of "dx" is out of range.`);
+  expect(code(() => v.scroll(0, -2147483521))).toStartWith(`ERR_OUT_OF_RANGE: The value of "dy" is out of range.`);
 
   expect(code(() => v.click("#a", { timeout: "300" }))).toBe(
     `ERR_INVALID_ARG_TYPE: The "options.timeout" property must be of type number. Received type string ('300')`,
@@ -1008,6 +1033,17 @@ it("chrome: method arguments are type- and range-checked", async () => {
   await view.click("#a", { button: "left", modifiers: ["Shift", "meta"], clickCount: 2, timeout: 1000.5 });
   await view.click(1, 2);
   await view.scrollTo("#a", { block: "nearest", timeout: 500 });
+  // Each limit itself is accepted.
+  await view.click("#a", { clickCount: 1, timeout: 2 ** 32 - 1 });
+  await view.click("#a", { clickCount: 3 });
+  // With no time to wait the click can time out; a value out of range would have thrown instead.
+  await view.click("#a", { timeout: 0 }).catch(() => {});
+  await view.scroll(2147483520, 0);
+  await view.scroll(0, -2147483520);
+  await view.resize(16384, 1);
+  expect(await view.evaluate("[innerWidth, innerHeight]")).toEqual([16384, 1]);
+  await view.resize(1, 16384);
+  expect(await view.evaluate("[innerWidth, innerHeight]")).toEqual([1, 16384]);
   await view.resize(300.9, 250.5);
   expect(await view.evaluate("[innerWidth, innerHeight]")).toEqual([300, 250]);
 });

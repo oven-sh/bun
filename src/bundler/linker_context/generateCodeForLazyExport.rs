@@ -230,18 +230,18 @@ pub(crate) fn generate_code_for_lazy_export(
                     }
 
                     let alloc = this.arena();
-                    let name: &[u8] = bun_core::handle_oom(key_str.flattened(alloc).string(alloc));
+                    let alias: &[u8] = bun_core::handle_oom(key_str.flattened(alloc).string(alloc));
 
                     // Unlike esbuild, not always: a split `import("./en.json")` would have every key twice.
-                    let local_name = if js_lexer::is_identifier(name) {
-                        name
+                    let local_name = if js_lexer::is_identifier(alias) {
+                        alias
                     } else if this.graph.meta.items_flags()[source_index as usize].needs_string_exports
                         // An export name cannot have a lone surrogate.
-                        && key_str.eql_bytes(name)
-                        && bun_core::strings::is_valid_utf8(name)
+                        && key_str.eql_bytes(alias)
+                        && bun_core::strings::is_valid_utf8(alias)
                     {
                         alloc.alloc_slice_copy(
-                            bun_core::fmt::fmt_identifier(name).to_string().as_bytes(),
+                            bun_core::fmt::fmt_identifier(alias).to_string().as_bytes(),
                         )
                     } else {
                         continue;
@@ -262,7 +262,7 @@ pub(crate) fn generate_code_for_lazy_export(
                         source_index,
                         module_ref,
                         local_name,
-                        name,
+                        alias,
                     )?;
                     let new_stmts: &mut [Stmt] =
                         alloc.alloc_slice_fill_iter(core::iter::once(Stmt::alloc(

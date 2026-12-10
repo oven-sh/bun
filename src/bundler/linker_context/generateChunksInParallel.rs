@@ -1451,12 +1451,12 @@ fn check_overwritten_inputs(
         return Ok(());
     };
     let is_inlined = c.options.compile_mode.is_standalone_html();
-    let chunks = (chunks.iter())
+    let chunks = &mut (chunks.iter())
         .filter(|chunk| !is_inlined || matches!(chunk.content, crate::chunk::Content::Html))
         .map(|chunk| &*chunk.final_rel_path);
     let sources = c.parse_graph().input_files.items_source();
     let kinds = c.graph.files.items_entry_point_kind();
-    let inputs = c.graph.reachable_files.iter().filter_map(|index| {
+    let inputs = &mut c.graph.reachable_files.iter().filter_map(|index| {
         let path = &sources[index.get() as usize].path;
         let is_in_memory = (c.bundle.file_map).is_some_and(|files| files.contains(path.text));
         let is_stub = c.css_source_index(index.get()).is_some();

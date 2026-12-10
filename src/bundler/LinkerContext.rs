@@ -880,7 +880,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         let sources = self.parse_graph().input_files.items_source();
         let quoted_contents = self.graph.files.items_quoted_source_contents();
         results.generate_source_map(
-            |source_index| DataForSourceMap {
+            &|source_index| DataForSourceMap {
                 path: &sources[source_index as usize].path,
                 quoted_contents: quoted_contents[source_index as usize].as_deref(),
                 input_source_map: self.input_source_map(source_index),

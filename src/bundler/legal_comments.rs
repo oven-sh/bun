@@ -42,7 +42,10 @@ impl<'a> LegalCommentList<'a> {
         path: &bun_paths::fs::Path<'a>,
         comments: impl Iterator<Item = &'a [u8]>,
     ) {
-        let comments: Vec<&[u8]> = unique(comments).collect();
+        self.add_unique(path, unique(comments).collect());
+    }
+
+    fn add_unique(&mut self, path: &bun_paths::fs::Path<'a>, comments: Vec<&'a [u8]>) {
         if comments.is_empty() {
             return;
         }

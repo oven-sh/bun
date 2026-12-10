@@ -910,8 +910,8 @@ fn for_each_edge(
     mut each: impl FnMut(u32, bool, Edge),
 ) {
     let records = c.graph.ast.items_import_records()[source_index as usize].as_slice();
-    let css = &c.parse_graph().css_asts;
     if c.parse_graph().input_files.items_loader()[source_index as usize] == Loader::Html {
+        let css = &c.parse_graph().css_asts;
         // An HTML file has no parts; every record counts.
         for record in records {
             if record.source_index.is_valid() && css[record.source_index.get() as usize].is_none() {

@@ -28,8 +28,8 @@ pub(crate) fn check<'a>(
     log: &Log,
     options: &BundleOptions<'_>,
     output_dir: &[u8],
-    outputs: impl Iterator<Item = &'a [u8]>,
-    inputs: impl Iterator<Item = Input<'a>>,
+    outputs: &mut dyn Iterator<Item = &'a [u8]>,
+    inputs: &mut dyn Iterator<Item = Input<'a>>,
 ) -> crate::Result<()> {
     if options.output.allow_overwrite {
         return Ok(());
@@ -54,12 +54,12 @@ pub(crate) fn check<'a>(
     let mut overwrites_stylesheet = false;
     let mut writes_next_to_entry_point = false;
     for input in inputs {
-        let dir = bun_paths::dirname_or_root(input.path);
+        let parent = bun_paths::dirname_or_root(input.path);
         writes_next_to_entry_point |=
-            input.is_entry_point && bun_paths::strip_prefix(dir, &output_dir) == Some(b"");
+            input.is_entry_point && bun_paths::strip_prefix(parent, &output_dir) == Some(b"");
 
         // Saves a `stat` of every "index.js".
-        if (!is_in_package(dir) || is_in_package(&output_dir))
+        if (!is_in_package(parent) || is_in_package(&output_dir))
             && let Some(outputs) =
                 existing.get(&bun_paths::basename(input.path).to_ascii_lowercase())
             && let Some(file) = identity(input.path)

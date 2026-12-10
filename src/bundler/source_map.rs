@@ -80,7 +80,7 @@ impl<'r> CompileResultsForSourceMap<'r> {
 
     pub(crate) fn generate_source_map<'d>(
         &self,
-        data_for_source_map: impl Fn(u32) -> DataForSourceMap<'d>,
+        data_for_source_map: &dyn Fn(u32) -> DataForSourceMap<'d>,
         options: SourceMapOptions<'_>,
     ) -> crate::Result<SourceMapPieces> {
         let _trace = bun_core::perf::trace("Bundler.generateSourceMapForChunk");

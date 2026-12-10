@@ -1081,13 +1081,13 @@ describe.concurrent("--no-bundle with --outdir", () => {
   test.each([
     ["base64", `export default "QUJD";\n`],
     ["dataurl", `export default "data:application/octet-stream,ABC";\n`],
-    ["binary", `export default Uint8Array.fromBase64("QUJD");\n`],
+    ["binary --target=bun", `export default Uint8Array.fromBase64("QUJD");\n`],
     ["empty", ""],
     ["copy", "ABC"],
   ])("the %s loader", async (loader, expected) => {
-    using dir = tempDir("no-bundle-" + loader, { "entry.bin": "ABC" });
+    using dir = tempDir("no-bundle-loader", { "entry.bin": "ABC" });
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "build", "--no-bundle", "--loader", ".bin:" + loader, "./entry.bin"],
+      cmd: [bunExe(), "build", "--no-bundle", "--loader", ...`.bin:${loader}`.split(" "), "./entry.bin"],
       env: bunEnv,
       cwd: String(dir),
       stdout: "pipe",
@@ -1095,6 +1095,23 @@ describe.concurrent("--no-bundle with --outdir", () => {
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect({ stdout, stderr, exitCode }).toEqual({ stdout: expected, stderr: "", exitCode: 0 });
+  });
+
+  test.each(["browser", "node"])("the binary loader does not need Uint8Array.fromBase64 for %s", async target => {
+    using dir = tempDir("no-bundle-binary", { "entry.bin": Buffer.from([0, 65, 128, 255]) });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--no-bundle", "--target", target, "--loader", ".bin:binary", "./entry.bin"],
+      env: bunEnv,
+      cwd: String(dir),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+
+    const evaluate = new Function("Uint8Array", "atob", stdout.replace("export default", "return"));
+    const withoutMethod = Object.assign(class extends Uint8Array {}, { fromBase64: undefined });
+    expect([...evaluate(Uint8Array)]).toEqual([0, 65, 128, 255]);
+    expect([...evaluate(withoutMethod, atob)]).toEqual([0, 65, 128, 255]);
   });
 
   test("does not escape --outdir when an entry point is outside --root", async () => {

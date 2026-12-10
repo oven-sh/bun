@@ -118,7 +118,12 @@ pub(crate) fn get_ast(
 }
 
 /// The output of `--no-bundle`.
-pub(crate) fn transform(loader: Loader, path: &[u8], contents: Vec<u8>) -> Vec<u8> {
+pub(crate) fn transform(
+    loader: Loader,
+    target: bun_ast::Target,
+    path: &[u8],
+    contents: Vec<u8>,
+) -> Vec<u8> {
     let encoded = match loader {
         Loader::Empty => return Vec::new(),
         Loader::Copy => return contents,
@@ -126,7 +131,16 @@ pub(crate) fn transform(loader: Loader, path: &[u8], contents: Vec<u8>) -> Vec<u
     };
     let quoted = bun_core::fmt::format_json_string_utf8(&encoded, Default::default());
     match loader {
-        Loader::Binary => format!("export default {FROM_BASE64}({quoted});\n"),
+        Loader::Binary if target.is_bun() => format!("export default {FROM_BASE64}({quoted});\n"),
+        Loader::Binary => format!(
+            "export default ((base64) => {{
+  if ({FROM_BASE64}) return {FROM_BASE64}(base64);
+  var text = atob(base64), bytes = new Uint8Array(text.length);
+  for (var i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
+  return bytes;
+}})({quoted});
+"
+        ),
         _ => format!("export default {quoted};\n"),
     }
     .into_bytes()

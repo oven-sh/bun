@@ -2222,8 +2222,8 @@ impl<'a> Transpiler<'a> {
         self.reject_duplicate_output_paths()?;
         if let Some(dir) = self.options.destination_dir(false) {
             let files = self.output_files.iter();
-            let outputs = files.clone().map(|file| &*file.dest_path);
-            let inputs = files.map(|file| crate::overwrite::Input {
+            let outputs = &mut files.clone().map(|file| &*file.dest_path);
+            let inputs = &mut files.map(|file| crate::overwrite::Input {
                 path: &file.src_path,
                 is_entry_point: true,
                 is_loaded_by_plugin: false,
@@ -2524,7 +2524,12 @@ impl<'a> Transpiler<'a> {
                     }
                 };
                 info.input_bytes = contents.len();
-                let bytes = crate::encoded_file::transform(loader, file_path_text, contents);
+                let bytes = crate::encoded_file::transform(
+                    loader,
+                    self.options.target,
+                    file_path_text,
+                    contents,
+                );
                 output_file.value = crate::output_file::Value::Buffer {
                     bytes: bytes.into(),
                 };

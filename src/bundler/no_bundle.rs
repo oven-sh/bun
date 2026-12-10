@@ -206,7 +206,7 @@ pub(crate) fn post_process(
             .destination_dir(false)
             .map(|dir| Path::from_parts(&[dir, bun_paths::dirname_or_root(&file.dest_path)]));
         let mut pieces = results.generate_source_map(
-            |_| DataForSourceMap {
+            &|_| DataForSourceMap {
                 path: &path,
                 quoted_contents: Some(&info.quoted_contents),
                 input_source_map: info.input_source_map.as_ref(),

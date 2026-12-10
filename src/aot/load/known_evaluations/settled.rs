@@ -954,7 +954,7 @@ impl Settler<'_, '_> {
                 let index = self.expression(index)?;
                 match self.to_key(&index) {
                     Some(key) => self.property(&object, &key),
-                    None => Value::Unknown,
+                    None => self.unknown_property(&object),
                 }
             }
             ExprKind::Call(call) => {
@@ -1078,8 +1078,29 @@ impl Settler<'_, '_> {
         Some(object)
     }
 
-    fn property(&self, object: &Value, key: &[u8]) -> Value {
+    /// It may be any value that the object holds, or call a getter that the program has added to arrays.
+    fn unknown_property(&mut self, object: &Value) -> Value {
         match object {
+            Value::Object(id) if self.objects[id.0].is_array => self.lose(object),
+            Value::Object(id) => {
+                for (_, value) in self.objects[id.0].properties.clone() {
+                    self.lose(&value);
+                }
+            }
+            _ => {}
+        }
+        Value::Unknown
+    }
+
+    fn property(&mut self, object: &Value, key: &[u8]) -> Value {
+        match object {
+            Value::Object(id)
+                if self.objects[id.0].is_array
+                    && key != b"length"
+                    && Object::index_of_key(key).is_none() =>
+            {
+                self.unknown_property(object)
+            }
             Value::Object(id) => self.objects[id.0].get(key),
             Value::String(text) if text.is_ascii() && key == b"length" => {
                 Value::Number(text.len() as f64)

@@ -275,8 +275,6 @@ const _readFile = fs.readFile.bind(fs);
 const _writeFile = fs.writeFile.bind(fs);
 const _appendFile = fs.appendFile.bind(fs);
 
-type TailParameters<F> = F extends (first: any, ...rest: infer Rest) => any ? Rest : never;
-
 // The native call takes the number alone. A collected handle closes it.
 async function withHandle(fn, handle, args) {
   try {
@@ -287,28 +285,27 @@ async function withHandle(fn, handle, args) {
   }
 }
 
-function appendFileTo(fdOrPath, ...args: TailParameters<typeof _appendFile>) {
-  if (isCustomIterable(args[0])) return writeFileAsyncIterator(fdOrPath, args[0], args[1], "a", undefined);
-  return request(_appendFile(fdOrPath, ...args));
+function appendFileTo(fdOrPath, data, options) {
+  if (isCustomIterable(data)) return writeFileAsyncIterator(fdOrPath, data, options, "a", undefined);
+  return request(_appendFile(fdOrPath, data, options));
 }
 
-function readFileFrom(fdOrPath, ...args: TailParameters<typeof _readFile>) {
-  return request(_readFile(fdOrPath, ...args));
+function readFileFrom(fdOrPath, options) {
+  return request(_readFile(fdOrPath, options));
 }
 
-async function readFileInNextTurn(fileHandleOrFd, isHandle: boolean, args: TailParameters<typeof _readFile>) {
+async function readFileInNextTurn(fileHandleOrFd, isHandle: boolean, options) {
   await new Promise(resolve => setImmediate(resolve));
-  return isHandle ? withHandle(readFileFrom, fileHandleOrFd, args) : readFileFrom(fileHandleOrFd, ...args);
+  return isHandle ? withHandle(readFileFrom, fileHandleOrFd, [options]) : readFileFrom(fileHandleOrFd, options);
 }
 
-function writeFileTo(fdOrPath, ...args: TailParameters<typeof _writeFile>) {
-  if (isCustomIterable(args[0])) {
+function writeFileTo(fdOrPath, data, options) {
+  if (isCustomIterable(data)) {
     $debug("fs.promises.writeFile async iterator slow path!");
     // Node accepts an arbitrary async iterator here
-    // @ts-expect-error
-    return writeFileAsyncIterator(fdOrPath, ...args);
+    return writeFileAsyncIterator(fdOrPath, data, options, undefined, undefined);
   }
-  return request(_writeFile(fdOrPath, ...args));
+  return request(_writeFile(fdOrPath, data, options));
 }
 
 // Argument validation must run at the first .next(), not at call time: Node's
@@ -360,9 +357,11 @@ const lstatNamingResource = async function (path, options?) {
 
 const exports = {
   access: asyncWrap(fs.access, "access"),
-  appendFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _appendFile>) {
-    if (fileHandleOrFdOrPath?.[kFd] !== undefined) return withHandle(appendFileTo, fileHandleOrFdOrPath, args);
-    return appendFileTo(fileHandleOrFdOrPath, ...args);
+  appendFile: async function (fileHandleOrFdOrPath, data, options) {
+    if (fileHandleOrFdOrPath?.[kFd] !== undefined) {
+      return withHandle(appendFileTo, fileHandleOrFdOrPath, [data, options]);
+    }
+    return appendFileTo(fileHandleOrFdOrPath, data, options);
   },
   close: asyncWrap(fs.close, "close"),
   copyFile: asyncWrap(fs.copyFile, "copyFile"),
@@ -420,18 +419,19 @@ const exports = {
   read: asyncWrap(fs.read, "read"),
   write: asyncWrap(fs.write, "write"),
   readdir: asyncWrap(fs.readdir, "readdir"),
-  readFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _readFile>) {
+  readFile: async function (fileHandleOrFdOrPath, options) {
     const isHandle = fileHandleOrFdOrPath?.[kFd] !== undefined;
-    if ((isHandle || typeof fileHandleOrFdOrPath === "number") && (args[0] as any)?.signal?.aborted === false) {
+    if ((isHandle || typeof fileHandleOrFdOrPath === "number") && options?.signal?.aborted === false) {
       // Node asks for the size first, so what aborts in this turn of the event loop comes before the read.
-      return readFileInNextTurn(fileHandleOrFdOrPath, isHandle, args);
+      return readFileInNextTurn(fileHandleOrFdOrPath, isHandle, options);
     }
-    if (isHandle) return withHandle(readFileFrom, fileHandleOrFdOrPath, args);
-    return readFileFrom(fileHandleOrFdOrPath, ...args);
+    if (isHandle) return withHandle(readFileFrom, fileHandleOrFdOrPath, [options]);
+    return readFileFrom(fileHandleOrFdOrPath, options);
   },
-  writeFile: async function (fileHandleOrFdOrPath, ...args: TailParameters<typeof _writeFile>) {
-    if (fileHandleOrFdOrPath?.[kFd] !== undefined) return withHandle(writeFileTo, fileHandleOrFdOrPath, args);
-    return writeFileTo(fileHandleOrFdOrPath, ...args);
+  writeFile: async function (fileHandleOrFdOrPath, data, options) {
+    if (fileHandleOrFdOrPath?.[kFd] !== undefined)
+      return withHandle(writeFileTo, fileHandleOrFdOrPath, [data, options]);
+    return writeFileTo(fileHandleOrFdOrPath, data, options);
   },
   readlink: asyncWrap(fs.readlink, "readlink"),
   realpath: asyncWrap(fs.realpathNative, "realpath"),

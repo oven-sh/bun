@@ -203,6 +203,7 @@ struct WarningOptions {
 extern "C" void Bun__writeProfilesBeforeSelfKill(bool signalEndsProcess);
 #if !OS(WINDOWS)
 extern "C" void onExitSignal(int);
+extern "C" [[noreturn]] void Bun__raiseDefaultAction(int);
 #endif
 extern "C" int32_t bun_stdio_tty[3];
 BUN_DECLARE_FFI_DELETER(DlOpenAction, CrashHandler__endDlOpenAction);
@@ -335,7 +336,8 @@ __attribute__((minsize)) static JSValue constructVersions(VM& vm, JSObject* proc
         { "openssl", "1.1.0" },
         // Not linked: src/http1/message parses in its place.
         { "llhttp", "9.4.2" },
-        { "mimalloc", BUN_VERSION_MIMALLOC },
+        // Not linked: src/malloc has its interface.
+        { "mimalloc", "3.6.0" },
         { "uwebsockets", BUN_VERSION_UWS },
         { "webkit", BUN_VERSION_WEBKIT },
         { "zig", BUN_VERSION_ZIG },
@@ -2532,6 +2534,17 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionAbort, (JSGlobalObject * globalObject, 
     abortWithBacktraces(Bun__pretendsToBeNode ? globalObject : nullptr);
 }
 
+static JSObject* createErrnoException(JSGlobalObject* globalObject, const String& message, const String& code, ASCIILiteral syscall, int err)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto& names = WebCore::builtinNames(vm);
+    auto* error = JSC::createError(globalObject, message);
+    error->putDirect(vm, names.errnoPublicName(), jsNumber(err), 0);
+    error->putDirect(vm, names.codePublicName(), jsString(vm, code), 0);
+    error->putDirect(vm, names.syscallPublicName(), jsString(vm, String(syscall)), 0);
+    return error;
+}
+
 #if !OS(WINDOWS)
 #if OS(LINUX) || OS(FREEBSD)
 extern "C" ssize_t bun_close_range(unsigned int start, unsigned int end, unsigned int flags);
@@ -2878,12 +2891,8 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionExecve, __attribute__((
 
     // Match Node's ErrnoException: a plain Error with errno/code/syscall/path.
     auto errName = String::fromLatin1(Bun__errnoName(savedErrno));
-    auto& names = WebCore::builtinNames(vm);
-    auto* error = JSC::createError(globalObject, makeString(errName, ", "_s, String::fromLatin1(strerror(savedErrno)), " '"_s, execPath, "'"_s));
-    error->putDirect(vm, names.errnoPublicName(), jsNumber(savedErrno), 0);
-    error->putDirect(vm, names.codePublicName(), jsString(vm, errName), 0);
-    error->putDirect(vm, names.syscallPublicName(), jsString(vm, String("execve"_s)), 0);
-    error->putDirect(vm, names.pathPublicName(), jsString(vm, execPath), 0);
+    auto* error = createErrnoException(globalObject, makeString(errName, ", "_s, String::fromLatin1(strerror(savedErrno)), " '"_s, execPath, "'"_s), errName, "execve"_s, savedErrno);
+    error->putDirect(vm, WebCore::builtinNames(vm).pathPublicName(), jsString(vm, execPath), 0);
     scope.throwException(globalObject, error);
     return {};
 #endif
@@ -5403,14 +5412,8 @@ static constexpr ASCIILiteral credentialIdTypes[] = { "number"_s, "string"_s };
 // node::ErrnoException
 static void throwErrnoException(JSC::ThrowScope& scope, JSGlobalObject* globalObject, ASCIILiteral syscall, int err)
 {
-    auto& vm = JSC::getVM(globalObject);
-    auto& names = WebCore::builtinNames(vm);
     auto code = String::fromLatin1(Bun__errnoName(err));
-    auto* error = JSC::createError(globalObject, makeString(code, ", "_s, String::fromLatin1(strerror(err))));
-    error->putDirect(vm, names.errnoPublicName(), jsNumber(err), 0);
-    error->putDirect(vm, names.codePublicName(), jsString(vm, code), 0);
-    error->putDirect(vm, names.syscallPublicName(), jsString(vm, String(syscall)), 0);
-    scope.throwException(globalObject, error);
+    scope.throwException(globalObject, createErrnoException(globalObject, makeString(code, ", "_s, String::fromLatin1(strerror(err))), code, syscall, err));
 }
 
 static JSValue maybe_uid_by_name(JSC::ThrowScope& throwScope, JSGlobalObject* globalObject, JSValue value)
@@ -6716,33 +6719,33 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionEntriesOfWeakMap, (JSGlobalObject * globalObj
     return JSValue::encode(JSC::constructArray(globalObject, static_cast<ArrayAllocationProfile*>(nullptr), entries));
 }
 
+// Lazy property builder: exceptions must not propagate into
+// reifyStaticProperty, which performs no exception check.
+static NEVER_INLINE JSValue undefinedAfterReport(TopExceptionScope& scope, JSGlobalObject* globalObject, JSC::Exception* exception)
+{
+    (void)scope.tryClearException();
+    Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSC::jsUndefined();
+}
+
 JSC::JSArray* createModuleLoadList(Zig::GlobalObject*);
 
 static JSValue constructModuleLoadList(VM& vm, JSObject* processObject)
 {
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     JSC::JSArray* list = createModuleLoadList(defaultGlobalObject(processObject->globalObject()));
-    if (auto* exception = scope.exception()) [[unlikely]] {
-        (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(processObject->globalObject(), exception);
-        RETURN_IF_EXCEPTION(scope, {});
-        return JSC::jsUndefined();
-    }
+    if (auto* exception = scope.exception()) [[unlikely]]
+        return undefinedAfterReport(scope, processObject->globalObject(), exception);
     return list;
 }
 
 static JSValue Process_stubEmptyArray(VM& vm, JSObject* processObject)
 {
-    // Lazy property builder: exceptions must not propagate into
-    // reifyStaticProperty, which performs no exception check.
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     JSC::JSArray* array = JSC::constructEmptyArray(processObject->globalObject(), nullptr);
-    if (auto* exception = scope.exception()) [[unlikely]] {
-        (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(processObject->globalObject(), exception);
-        RETURN_IF_EXCEPTION(scope, {});
-        return JSC::jsUndefined();
-    }
+    if (auto* exception = scope.exception()) [[unlikely]]
+        return undefinedAfterReport(scope, processObject->globalObject(), exception);
     return array;
 }
 
@@ -6967,38 +6970,24 @@ extern "C" void Bun__Process__queueNextTick2(GlobalObject* globalObject, Encoded
 // return require.cache.get(Bun.main)
 static JSValue constructMainModuleProperty(VM& vm, JSObject* processObject)
 {
-    // Lazy property builder: exceptions must not propagate into
-    // reifyStaticProperty, which performs no exception check.
     auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
     auto* globalObject = defaultGlobalObject(processObject->globalObject());
     // No file of an ahead-of-time executable is in the require map.
     if (Bun::hasCompiledModules()) {
         JSValue mainModule = Bun::mainModuleOfExecutable(globalObject);
-        if (auto* exception = scope.exception()) [[unlikely]] {
-            (void)scope.tryClearException();
-            Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
-            RETURN_IF_EXCEPTION(scope, {});
-            return JSC::jsUndefined();
-        }
+        if (auto* exception = scope.exception()) [[unlikely]]
+            return undefinedAfterReport(scope, globalObject, exception);
         return mainModule;
     }
     auto* bun = globalObject->bunObject();
     auto& builtinNames = Bun::builtinNames(vm);
     JSValue mainValue = bun->get(globalObject, builtinNames.mainPublicName());
-    if (auto* exception = scope.exception()) [[unlikely]] {
-        (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
-        RETURN_IF_EXCEPTION(scope, {});
-        return JSC::jsUndefined();
-    }
+    if (auto* exception = scope.exception()) [[unlikely]]
+        return undefinedAfterReport(scope, globalObject, exception);
     auto* requireMap = globalObject->requireMap();
     JSValue mainModule = requireMap->get(globalObject, mainValue);
-    if (auto* exception = scope.exception()) [[unlikely]] {
-        (void)scope.tryClearException();
-        Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, exception);
-        RETURN_IF_EXCEPTION(scope, {});
-        return JSC::jsUndefined();
-    }
+    if (auto* exception = scope.exception()) [[unlikely]]
+        return undefinedAfterReport(scope, globalObject, exception);
     return mainModule;
 }
 
@@ -7318,12 +7307,12 @@ static bool selfSentSignalEndsProcess(int pid, int ownPid, int signal)
     sigset_t blocked;
     if (pthread_sigmask(SIG_SETMASK, nullptr, &blocked) || sigismember(&blocked, signal))
         return false;
-    // The default action, or Bun's own handler for SIGINT and SIGTERM when stdio is a terminal, which restores the
-    // terminal and raises the signal again with the default action.
+    // The default action, or one of Bun's own handlers, which raise the signal again with the default action: one restores
+    // the terminal first, and one is there since a build wrote an executable.
     struct sigaction current;
     if (sigaction(signal, nullptr, &current) || (current.sa_flags & SA_SIGINFO))
         return false;
-    return current.sa_handler == SIG_DFL || current.sa_handler == onExitSignal;
+    return current.sa_handler == SIG_DFL || current.sa_handler == onExitSignal || current.sa_handler == Bun__raiseDefaultAction;
 #endif
 }
 
@@ -7423,18 +7412,13 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionKill, __attribute__((mi
     auto err = result.toInt32(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     if (err) {
-        auto& names = WebCore::builtinNames(vm);
 #if OS(WINDOWS)
         const char* name = Bun__errnoName(err);
 #else
         const char* name = Bun__errnoName(-err);
 #endif
         auto code = name ? String::fromLatin1(name) : makeString("Unknown system error "_s, err);
-        auto* error = JSC::createError(globalObject, makeString("kill "_s, code));
-        error->putDirect(vm, names.errnoPublicName(), jsNumber(err), 0);
-        error->putDirect(vm, names.codePublicName(), jsString(vm, code), 0);
-        error->putDirect(vm, names.syscallPublicName(), jsString(vm, String("kill"_s)), 0);
-        scope.throwException(globalObject, error);
+        scope.throwException(globalObject, createErrnoException(globalObject, makeString("kill "_s, code), code, "kill"_s, err));
         return {};
     }
 

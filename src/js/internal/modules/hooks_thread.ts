@@ -399,12 +399,8 @@ function setUpThread({ lock, port, loaders }: ThreadData) {
 }
 
 function start(loaders: string[]) {
-  const { getOptionValue, startedAsNode } = require("internal/options");
-  const { execArgv } = process;
-  // `--preload` is for the main thread.
-  let preloads: string[] = getOptionValue("--require").filter(
-    preload => !execArgv.includes(`--preload=${preload}`) && execArgv[execArgv.indexOf(preload) - 1] !== "--preload",
-  );
+  const { getOptionValue, startedAsNode, withoutPreloadsOfMainThread } = require("internal/options");
+  let preloads = withoutPreloadsOfMainThread(getOptionValue("--require"));
   if (loaders.length > 0) {
     const requireFromCWD = require("node:module").createRequire(getCWDURL());
     for (let i = 0; i < preloads.length; i++) {

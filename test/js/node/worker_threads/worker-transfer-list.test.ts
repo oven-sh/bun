@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunRun } from "harness";
 import { once } from "node:events";
 import http2 from "node:http2";
 import net from "node:net";
@@ -104,6 +104,5 @@ test("a net.Server keeps the socket that it has taken if receiving it throws", a
       port1.close();
       net.connect(port, "127.0.0.1").setEncoding("utf8").on("data", console.log);
     });`;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], env: bunEnv, stderr: "inherit" });
-  expect(await Promise.all([proc.stdout.text(), proc.exited])).toEqual(["thrown\na\n", 0]);
+  expect(await bunRun(["-e", source])).toSpawn("thrown\na");
 });

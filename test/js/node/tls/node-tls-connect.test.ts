@@ -7603,21 +7603,13 @@ it("unref() of a TLSSocket over a TLSSocket lets the process exit", async () => 
     ),
   );
   await once(outer.listen(0, "127.0.0.1"), "listening");
-  await using proc = Bun.spawn({
-    cmd: [
-      bunExe(),
-      "-e",
-      `const tls = require("node:tls");
-       const socket = tls.connect({ host: "127.0.0.1", port: ${(outer.address() as AddressInfo).port}, rejectUnauthorized: false }, () => {
-         const inner = tls.connect({ socket, rejectUnauthorized: false });
-         inner.once("data", data => (console.log(String(data)), inner.unref()));
-       });`,
-    ],
-    env: bunEnv,
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "hello\n", stderr: "", exitCode: 0 });
+  const source = `
+    const tls = require("node:tls");
+    const socket = tls.connect({ host: "127.0.0.1", port: ${(outer.address() as AddressInfo).port}, rejectUnauthorized: false }, () => {
+      const inner = tls.connect({ socket, rejectUnauthorized: false });
+      inner.once("data", data => (console.log(String(data)), inner.unref()));
+    });`;
+  expect(await bunRun(["-e", source])).toSpawn("hello");
 });
 
 it.each(["client", "server"])("what a %s writes until the event loop turns leaves as one record", async writer => {

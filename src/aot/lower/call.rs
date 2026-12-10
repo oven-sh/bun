@@ -299,7 +299,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.convert_arguments(call, &mut values);
         let id = function::declare_source_function(self.file, function, None);
         self.set_position(self.file.call_position(site));
-        self.quote_if_next_fails(call);
+        self.quote_call_if_callee_fails(call, site);
         let arguments = EntryArguments {
             this: None,
             new_target: None,
@@ -560,7 +560,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         };
         let expected = self.find_expected_result(call);
         self.set_position(self.file.call_position(site));
-        self.quote_if_next_fails(call);
+        self.quote_call_if_callee_fails(call, site);
         match tail {
             Tail::No => {
                 let value =

@@ -58,9 +58,6 @@ export function getStdioWriteStream(
         callback();
       },
     });
-    stream.fd = fd;
-    stream._isStdio = true;
-    return [stream, undefined];
   } else {
     const fs = require("node:fs");
     stream = new fs.WriteStream(null, { autoClose: false, fd, $fastPath: true });
@@ -102,7 +99,7 @@ export function getStdioWriteStream(
   stream.fd = fd;
 
   // Node's is a TTY, a Pipe or a TCP. Command-line tools call setBlocking(true) before native code writes to the descriptor.
-  if (isTTY || fdType !== BunProcessStdinFdType.file) {
+  if (isTTY || (fdType !== BunProcessStdinFdType.file && fdType !== BunProcessStdinFdType.closed)) {
     const setStdioBlocking = $bindgen("node_process.bind.ts", "setStdioBlocking");
     let hasRef = true;
     stream._handle = {

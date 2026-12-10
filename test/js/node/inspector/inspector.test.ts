@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, isWindows, tempDir } from "harness";
 import { on, once } from "node:events";
 import inspector from "node:inspector";
 import { join } from "node:path";
@@ -769,6 +769,8 @@ test("Session errors carry Node's ERR_INSPECTOR_* codes and post() validates its
   );
   expect(() => session.post("Nonexistent.domain")).not.toThrow();
   expect(session.post("Nonexistent.domain")).toBeUndefined();
+  expect(session.post("Runtime.enable")).toBeUndefined();
+  expect(session.post("Runtime.disable")).toBeUndefined();
   session.post("Network.enable");
   expect(session.post("Network.getResponseBody", { requestId: "nope" })).toBeUndefined();
   expect(session.post("Network.getRequestPostData", { requestId: "nope" })).toBeUndefined();
@@ -781,11 +783,15 @@ test("Session errors carry Node's ERR_INSPECTOR_* codes and post() validates its
     expect(bodyErr.code).toBe("ERR_INSPECTOR_COMMAND");
   }
   session.post("Network.disable");
-  const { promise: errPromise, resolve: resolveErr } = Promise.withResolvers<any>();
-  session.post("Nonexistent.domain", err => resolveErr(err));
-  const unknownErr = await errPromise;
-  expect(unknownErr).toBeInstanceOf(Error);
-  expect(unknownErr.code).toBe("ERR_INSPECTOR_COMMAND");
+  expect(session.post("NodeWorker.enable", { waitForDebuggerOnStart: false })).toBeUndefined();
+  for (const method of ["Nonexistent.domain", "NodeWorker.noSuchMethod"]) {
+    const { promise, resolve } = Promise.withResolvers<any>();
+    session.post(method, resolve);
+    const unknownErr = await promise;
+    expect(unknownErr).toBeInstanceOf(Error);
+    expect(unknownErr.code).toBe("ERR_INSPECTOR_COMMAND");
+    expect(unknownErr.message).toBe(`Inspector error -32601: '${method}' wasn't found`);
+  }
   session.disconnect();
 
   // connectToMainThread() throws ERR_INSPECTOR_NOT_WORKER on the main thread.
@@ -1498,22 +1504,6 @@ test("a by-URL breakpoint set before its script parses is re-resolved through th
   expect([...new Set(resolvedAt)]).toEqual([10]);
 }, 30_000);
 
-test("Session.post matches node's return and throw contract", async () => {
-  const session = new inspector.Session();
-  session.connect();
-  try {
-    expect(session.post("Runtime.enable")).toBeUndefined();
-    expect(() => session.post("NodeWorker.enable", { waitForDebuggerOnStart: false })).not.toThrow();
-    const { promise, resolve } = Promise.withResolvers<any>();
-    session.post("NodeWorker.noSuchMethod", err => resolve(err));
-    const err = await promise;
-    expect(err?.code).toBe("ERR_INSPECTOR_COMMAND");
-    expect(session.post("Runtime.disable")).toBeUndefined();
-  } finally {
-    session.disconnect();
-  }
-});
-
 async function stdoutOf(source: string) {
   await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], env: inspectorChildEnv, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -1794,10 +1784,7 @@ test("a session with the main thread that enabled nothing leaves the debugger of
       }
     `,
   });
-  await using proc = Bun.spawn({ cmd: [bunExe(), "index.js"], env: bunEnv, cwd: String(dir), stderr: "inherit" });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(stdout).toBe("paused\nresumed\n");
-  expect(exitCode).toBe(0);
+  expect(await bunRun(join(String(dir), "index.js"))).toSpawn("paused\nresumed");
 });
 
 test("each session that enables the debugger hears of a script once", async () => {
@@ -1815,10 +1802,7 @@ test("each session that enables the debugger hears of a script once", async () =
       console.log(JSON.stringify(counts));
     `,
   });
-  await using proc = Bun.spawn({ cmd: [bunExe(), "index.js"], env: bunEnv, cwd: String(dir), stderr: "inherit" });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(stdout).toBe("[1,1]\n");
-  expect(exitCode).toBe(0);
+  expect(await bunRun(join(String(dir), "index.js"))).toSpawn("[1,1]");
 });
 
 test("a WebSocket client gets the Network domain with --experimental-network-inspection", async () => {

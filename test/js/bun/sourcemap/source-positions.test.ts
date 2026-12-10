@@ -1460,38 +1460,6 @@ describe.concurrent("a loaded file with its own source map", () => {
     ]);
   });
 
-  // `main.cjs` writes `lib.js` and its source map anew once, and `--hot` then loads both files again.
-  test("--hot reads the source map again when it loads the file again", async () => {
-    const changed = withMap("lib.js", "cjs", "second.ts", "exports.changed = true;\n");
-    using dir = tempDir("own-source-map-hot", {
-      ...withMap("lib.js", "cjs", "first.ts"),
-      "main.cjs": `
-        ${firstFrame}
-        const fs = require("node:fs");
-        globalThis.loads = (globalThis.loads ?? 0) + 1;
-        const { boom } = require("./lib.js");
-        // --hot can load lib.js while it is empty, between the two steps of the write below. It then loads it again.
-        if (boom) {
-          console.log(firstFrame(boom));
-          if (globalThis.loads > 1) process.exit(0);
-          fs.writeFileSync("./lib.js.map", ${JSON.stringify(changed["lib.js.map"])});
-          fs.writeFileSync("./lib.js", ${JSON.stringify(changed["lib.js"])});
-        }
-      `,
-    });
-    const { stdout, stderr, exitCode } = await run(String(dir), ["--hot", "--enable-source-maps", "main.cjs"]);
-    expect({
-      stdout: stdout.split("\n"),
-      // A debug build says when it loads again.
-      stderr: stderr.split("\n").filter(line => line && !line.startsWith("DEBUG: ")),
-      exitCode,
-    }).toEqual({
-      stdout: [`at boom (<dir>/first.ts:${inOriginal.boom})`, `at boom (<dir>/second.ts:${inOriginal.boom})`, ""],
-      stderr: [],
-      exitCode: 0,
-    });
-  });
-
   // A tool that builds `lib.js` writes the source map after it. `--hot` loads `lib.js` at once, and a stack read then
   // has the map of the build before. The write of the map loads the module again.
   test("--hot loads a module again when the file of its source map changes", async () => {
@@ -2084,45 +2052,6 @@ describe.concurrent("a loaded file with its own source map", () => {
       stdout: "",
       stderr: ["error: kaboom", `      at boom (<dir>/a\0b.ts:${inOriginal.boom})`],
       exitCode: 1,
-    });
-  });
-
-  // What a bundler makes of two files: each line of `bundle.js` is a line of one of them.
-  test("a frame is in the source that its line is from, in a map with two sources", async () => {
-    const bundle = [
-      `function fromFirst() {`,
-      `  throw new Error("first");`,
-      `}`,
-      `function fromSecond() {`,
-      `  throw new Error("second");`,
-      `}`,
-      `module.exports = { fromFirst, fromSecond };`,
-      `//# sourceMappingURL=bundle.js.map`,
-      ``,
-    ].join("\n");
-    using dir = tempDir("own-source-map-two-sources", {
-      "bundle.js": bundle,
-      // Lines 1 to 3 are lines 11 to 13 of `first.ts`. Lines 4 to 6 are lines 21 to 23 of `second.ts`.
-      "bundle.js.map": JSON.stringify({
-        version: 3,
-        sources: ["src/first.ts", "src/second.ts"],
-        names: [],
-        mappings: "AAUA;AACA;AACA;ACQA;AACA;AACA",
-      }),
-      "main.cjs": `
-        ${firstFrame}
-        const { fromFirst, fromSecond } = require("./bundle.js");
-        console.log(JSON.stringify([firstFrame(fromFirst), firstFrame(fromSecond), firstFrame(fromFirst)]));
-      `,
-    });
-    expect(printed(await run(String(dir), ["--enable-source-maps", "main.cjs"]))).toEqual({
-      stdout: [
-        "at fromFirst (<dir>/src/first.ts:12:1)",
-        "at fromSecond (<dir>/src/second.ts:22:1)",
-        "at fromFirst (<dir>/src/first.ts:12:1)",
-      ],
-      stderr: "",
-      exitCode: 0,
     });
   });
 

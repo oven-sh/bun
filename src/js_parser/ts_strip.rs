@@ -561,7 +561,7 @@ pub(crate) fn tokens_of(
     tokens
 }
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     #[inline]
     pub fn ts_strip_active(&self) -> bool {
         self.ts_strip.is_some()

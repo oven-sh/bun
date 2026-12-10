@@ -570,79 +570,39 @@ void WorkerMessagingProxy::postErrorToWorkerObject(Zig::GlobalObject& workerGlob
     }
 }
 
-void WorkerMessagingProxy::postOutOfMemoryErrorToWorkerObject()
+void WorkerMessagingProxy::postThreadErrorToWorkerObject(ThreadError error, String&& reason)
 {
-    ScriptExecutionContext::postTaskTo(m_loaderContextIdentifier, [protectedThis = Ref { *this }](ScriptExecutionContext& context) {
-        RefPtr workerObject = protectedThis->m_workerObject;
-        if (!workerObject)
-            return;
-        String limit = JSC::describeLimitOfMarkedBlockCage();
-        ErrorEvent::Init init;
-        switch (protectedThis->m_options.kind) {
-        case WorkerOptions::Kind::Web:
-            init.message = makeString("RangeError: Out of memory: "_s, limit);
-            break;
-        case WorkerOptions::Kind::Node:
-            init.error = JSC::createOutOfMemoryError(context.globalObject(), limit);
-            break;
-        }
-        workerObject->dispatchEvent(ErrorEvent::create(eventNames().errorEvent, init, EventIsTrusted::Yes));
-    });
-}
-
-void WorkerMessagingProxy::postHeapSizeLimitErrorToWorkerObject()
-{
-    ScriptExecutionContext::postTaskTo(m_loaderContextIdentifier, [protectedThis = Ref { *this }](ScriptExecutionContext& context) {
-        RefPtr workerObject = protectedThis->m_workerObject;
-        if (!workerObject)
-            return;
-        constexpr auto message = "Worker terminated due to reaching memory limit: JS heap out of memory"_s;
-        ErrorEvent::Init init;
-        switch (protectedThis->m_options.kind) {
-        case WorkerOptions::Kind::Web:
-            init.message = makeString("RangeError: "_s, message);
-            break;
-        case WorkerOptions::Kind::Node:
-            init.error = Bun::createError(context.globalObject(), Bun::ErrorCode::ERR_WORKER_OUT_OF_MEMORY, message);
-            break;
-        }
-        workerObject->dispatchEvent(ErrorEvent::create(eventNames().errorEvent, init, EventIsTrusted::Yes));
-    });
-}
-
-void WorkerMessagingProxy::postFailedToStartErrorToWorkerObject()
-{
-    ScriptExecutionContext::postTaskTo(m_loaderContextIdentifier, [protectedThis = Ref { *this }](ScriptExecutionContext& context) {
+    ScriptExecutionContext::postTaskTo(m_loaderContextIdentifier, [protectedThis = Ref { *this }, error, reason = WTF::move(reason).isolatedCopy()](ScriptExecutionContext& context) {
         RefPtr workerObject = protectedThis->m_workerObject;
         if (!workerObject)
             return;
         ErrorEvent::Init init;
-        switch (protectedThis->m_options.kind) {
-        case WorkerOptions::Kind::Web:
-            init.message = "TypeError: Failed to spawn worker thread"_s;
+        auto report = [&](ASCIILiteral nameForWeb, const String& message, JSC::JSObject* (*createForNode)(JSC::JSGlobalObject*, const String&)) {
+            switch (protectedThis->m_options.kind) {
+            case WorkerOptions::Kind::Web:
+                init.message = makeString(nameForWeb, ": "_s, message);
+                break;
+            case WorkerOptions::Kind::Node:
+                init.error = createForNode(context.globalObject(), message);
+                break;
+            }
+        };
+        switch (error) {
+        case ThreadError::OutOfMemory:
+            report("RangeError: Out of memory"_s, JSC::describeLimitOfMarkedBlockCage(), JSC::createOutOfMemoryError);
             break;
-        case WorkerOptions::Kind::Node:
-            init.error = JSC::createTypeError(context.globalObject(), "Failed to spawn worker thread"_s);
+        case ThreadError::HeapSizeLimit:
+            report("RangeError"_s, "Worker terminated due to reaching memory limit: JS heap out of memory"_s, [](auto* globalObject, auto& message) {
+                return Bun::createError(globalObject, Bun::ErrorCode::ERR_WORKER_OUT_OF_MEMORY, message);
+            });
             break;
-        }
-        workerObject->dispatchEvent(ErrorEvent::create(eventNames().errorEvent, init, EventIsTrusted::Yes));
-    });
-}
-
-void WorkerMessagingProxy::postInitFailedErrorToWorkerObject(String&& reason)
-{
-    ScriptExecutionContext::postTaskTo(m_loaderContextIdentifier, [protectedThis = Ref { *this }, reason = WTF::move(reason).isolatedCopy()](ScriptExecutionContext& context) {
-        RefPtr workerObject = protectedThis->m_workerObject;
-        if (!workerObject)
-            return;
-        String message = makeString("Worker initialization failure: "_s, reason);
-        ErrorEvent::Init init;
-        switch (protectedThis->m_options.kind) {
-        case WorkerOptions::Kind::Web:
-            init.message = makeString("Error: "_s, message);
+        case ThreadError::FailedToStart:
+            report("TypeError"_s, "Failed to spawn worker thread"_s, JSC::createTypeError);
             break;
-        case WorkerOptions::Kind::Node:
-            init.error = Bun::createError(context.globalObject(), Bun::ErrorCode::ERR_WORKER_INIT_FAILED, message);
+        case ThreadError::InitFailed:
+            report("Error"_s, makeString("Worker initialization failure: "_s, reason), [](auto* globalObject, auto& message) {
+                return Bun::createError(globalObject, Bun::ErrorCode::ERR_WORKER_INIT_FAILED, message);
+            });
             break;
         }
         workerObject->dispatchEvent(ErrorEvent::create(eventNames().errorEvent, init, EventIsTrusted::Yes));

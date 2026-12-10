@@ -164,24 +164,11 @@ JSC_DEFINE_HOST_FUNCTION(constructDirent, (JSC::JSGlobalObject * globalObject, J
     JSValue type = callFrame->argument(1);
     JSValue path = callFrame->argument(2);
 
-    auto* zigGlobalObject = defaultGlobalObject(globalObject);
-    Structure* structure = zigGlobalObject->m_JSDirentClassStructure.get(zigGlobalObject);
-    auto* originalStructure = structure;
-    JSValue newTarget = callFrame->newTarget();
-    if (zigGlobalObject->m_JSDirentClassStructure.constructor(zigGlobalObject) != newTarget) [[unlikely]] {
-        if (!newTarget) {
-            throwTypeError(globalObject, scope, "Class constructor Dirent cannot be invoked without 'new'"_s);
-            return {};
-        }
-
-        auto* functionGlobalObject = defaultGlobalObject(getFunctionRealm(globalObject, newTarget.getObject()));
-        RETURN_IF_EXCEPTION(scope, {});
-        structure = InternalFunction::createSubclassStructure(globalObject, newTarget.getObject(), functionGlobalObject->m_JSDirentClassStructure.get(functionGlobalObject));
-        RETURN_IF_EXCEPTION(scope, {});
-    }
+    Structure* structure = structureForNewTarget(globalObject, callFrame->newTarget(), &Zig::GlobalObject::m_JSDirentClassStructure);
+    RETURN_IF_EXCEPTION(scope, {});
 
     auto* object = JSC::JSFinalObject::create(vm, structure);
-    if (structure->id() != originalStructure->id()) {
+    if (structure != getStructure(defaultGlobalObject(globalObject))) {
         object->putDirect(vm, vm.propertyNames->name, name, 0);
         object->putDirect(vm, Bun::builtinNames(vm).pathPublicName(), path, 0);
         object->putDirect(vm, Bun::builtinNames(vm).dataPrivateName(), type, 0);

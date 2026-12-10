@@ -149,10 +149,7 @@ impl Denials {
     }
 
     pub(crate) fn throw(&self, global: &JSGlobalObject) -> JsResult<()> {
-        match self.report(global)? {
-            Some(error) => Err(global.throw_value(error)),
-            None => Ok(()),
-        }
+        self.0.iter().try_for_each(|denial| denial.throw(global))
     }
 }
 

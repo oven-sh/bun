@@ -1,6 +1,6 @@
 // The parts of https://github.com/nodejs/node/blob/v26.12.1/lib/internal/main/worker_thread.js that come before the script.
 const { messageTypes } = require("internal/worker/io");
-const { getOptionValue } = require("internal/options");
+const { getOptionValue, withoutPreloadsOfMainThread } = require("internal/options");
 const { validateInt32 } = require("internal/validators");
 
 const binding = $cpp("Worker.cpp", "createNodeWorkerBootstrapBinding") as {
@@ -49,14 +49,11 @@ function postError(error: unknown) {
   );
 }
 
-// `--preload` and the preloads of `bun test` are for the main thread.
+// The preloads of `bun test` are for the main thread.
 function getPreloads(): string[] {
   const preloads = [...getOptionValue("--require"), ...getOptionValue("--import")];
   if (preloads.length === 0 || isBunTest()) return [];
-  const { execArgv } = process;
-  return preloads.filter(
-    preload => !execArgv.includes(`--preload=${preload}`) && execArgv[execArgv.indexOf(preload) - 1] !== "--preload",
-  );
+  return withoutPreloadsOfMainThread(preloads);
 }
 
 function trackUnmanagedFds() {

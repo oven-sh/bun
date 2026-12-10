@@ -2415,7 +2415,6 @@ JSC_HOST_CALL_ATTRIBUTES EncodedJSValue JSDatabaseSyncConstructor::construct(JSG
 {
     auto& vm = getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    auto* zigGlobal = defaultGlobalObject(globalObject);
 
     WTF::String location;
     if (!validateDatabasePath(globalObject, scope, callFrame->argument(0), location)) {
@@ -2497,14 +2496,8 @@ JSC_HOST_CALL_ATTRIBUTES EncodedJSValue JSDatabaseSyncConstructor::construct(JSG
         }
     }
 
-    Structure* structure = zigGlobal->m_JSDatabaseSyncClassStructure.get(zigGlobal);
-    JSValue newTarget = callFrame->newTarget();
-    if (zigGlobal->m_JSDatabaseSyncClassStructure.constructor(zigGlobal) != newTarget) [[unlikely]] {
-        auto* functionGlobalObject = defaultGlobalObject(getFunctionRealm(globalObject, newTarget.getObject()));
-        RETURN_IF_EXCEPTION(scope, {});
-        structure = InternalFunction::createSubclassStructure(globalObject, newTarget.getObject(), functionGlobalObject->m_JSDatabaseSyncClassStructure.get(functionGlobalObject));
-        RETURN_IF_EXCEPTION(scope, {});
-    }
+    Structure* structure = structureForNewTarget(globalObject, callFrame->newTarget(), &Zig::GlobalObject::m_JSDatabaseSyncClassStructure);
+    RETURN_IF_EXCEPTION(scope, {});
     auto* db = JSDatabaseSync::create(vm, structure, std::move(location), std::move(config));
 
     // Node attaches Symbol.for('sqlite-type') → 'node:sqlite' to every

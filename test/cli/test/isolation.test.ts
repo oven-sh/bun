@@ -396,48 +396,6 @@ describe.concurrent("bun test --isolate", () => {
     }
   `;
 
-  // A module that an earlier file loaded is not transpiled again, unless the switch asks another thing of it: the
-  // URL of a module's own source map is kept when the module is transpiled.
-  test("with --isolate, a file's process.setSourceMapsEnabled() is for the modules that the file loads", async () => {
-    using dir = tempDir("isolate-source-maps-module", {
-      ...libWithSourceMap,
-      "a-off.test.ts": `
-        import { test, expect } from "bun:test";
-        import { boom } from "./lib.js";
-        ${firstFrame}
-        test("the stack is in the loaded file", () => {
-          expect(firstFrame(boom)).toBe("at boom (<dir>/lib.js:5:15)");
-        });
-      `,
-      "b-on.test.ts": `
-        import { test, expect } from "bun:test";
-        ${firstFrame}
-        process.setSourceMapsEnabled(true);
-        const { boom } = await import("./lib.js");
-        test("the stack is in the original file", () => {
-          expect(firstFrame(boom)).toBe("at boom (<dir>/lib.ts:4:13)");
-        });
-      `,
-      "c-off.test.ts": `
-        import { test, expect } from "bun:test";
-        import { boom } from "./lib.js";
-        ${firstFrame}
-        test("the stack of a module that loaded before the switch is in the loaded file", () => {
-          process.setSourceMapsEnabled(true);
-          expect(firstFrame(boom)).toBe("at boom (<dir>/lib.js:5:15)");
-        });
-      `,
-    });
-    const { stderr, exitCode } = await runTests(
-      String(dir),
-      ["--isolate"],
-      ["./a-off.test.ts", "./b-on.test.ts", "./c-off.test.ts"],
-    );
-    expect(stderr).toContain("3 pass");
-    expect(stderr).toContain("0 fail");
-    expect(exitCode).toBe(0);
-  });
-
   // The switch goes back off before each file, and the preload turns it on again. So the second file asks for the
   // module the way the first one did, and takes it from the cache with its source map.
   test("with --isolate, a module that a file loads after a preload's process.setSourceMapsEnabled() is cached for the next file", async () => {

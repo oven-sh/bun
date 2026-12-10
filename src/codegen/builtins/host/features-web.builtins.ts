@@ -176,7 +176,7 @@ export default b.declarations(
   extendAll(["Bodies", "FsStats"], "Blob.prototype.stat"),
   extendAll(["Bodies", "FileSink"], "Blob.prototype.writer", "console.write"),
 
-  extendAll(serverFeatures, "%DebugHTTPSServer%", "%DebugHTTPServer%", "%HTTPSServer%", "%HTTPServer%", "Bun.serve"),
+  extendAll(serverFeatures, "%HTTPSServer%", "%HTTPServer%", "Bun.serve"),
   extendAll(["Bodies"], "%ServerWebSocket%", "Blob.prototype.image", "Bun.Archive", "Bun.Image"),
   extendAll(["Bodies", "WebStreams"], "Bun.build"),
   extendAll(["Bodies", ...usesWhen(b.whenOperandStartsWith("path", "s3://"), "HttpClient")], "Bun.file"),

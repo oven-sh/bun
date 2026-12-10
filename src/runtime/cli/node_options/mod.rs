@@ -763,9 +763,6 @@ fn process_exec_argv() -> Vec<&'static [u8]> {
     exec_argv_words(&process_argv())
 }
 
-/// Whether `bun` reads `NODE_OPTIONS` also where it is not started as `node`.
-const BUN_READS_ENVIRONMENT: bool = true;
-
 /// Reads `NODE_OPTIONS` and the files the command line names, unless the process `only_launches`
 /// others. Returns the flags to parse before those of the command line, each one word.
 #[inline]
@@ -775,7 +772,7 @@ pub(crate) fn load(only_launches: impl FnOnce() -> bool) -> &'static [&'static [
     if IGNORES_ENVIRONMENT.load(Ordering::Relaxed) {
         return &[];
     }
-    let variable = (env_var::NODE_OPTIONS.get()).filter(|_| BUN_READS_ENVIRONMENT || is_node());
+    let variable = env_var::NODE_OPTIONS.get();
     let names_file = argv.iter().skip(1).any(|word| {
         let word = word.as_bytes();
         word.starts_with(b"--env-file") || config_file::is_flag(word)

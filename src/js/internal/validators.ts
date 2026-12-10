@@ -85,6 +85,11 @@ function validateStringWithoutNullBytes(value: unknown, name: string): void {
   }
 }
 
+function validateStringArray(value: string[], name: string): void {
+  if (!$isArray(value)) throw $ERR_INVALID_ARG_TYPE(name, "Array", value);
+  for (let i = 0; i < value.length; i++) validateString(value[i], `${name}[${i}]`);
+}
+
 function validateFunction(value: unknown, name: string): void {
   if (typeof value !== "function") throw $ERR_INVALID_ARG_TYPE(name, "function", value);
 }
@@ -208,6 +213,8 @@ export default {
   ) => void,
   /** `(value, name)` */
   validateString,
+  /** `(value, name)` */
+  validateStringArray,
   /** `(value, name)` */
   validateStringWithoutNullBytes,
   /** `(number, name)` */

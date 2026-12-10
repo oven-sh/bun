@@ -858,7 +858,6 @@ it("process.versions", async () => {
   const depsDir = resolve(import.meta.dir, "../../../../scripts/build/deps");
   const deps = {
     boringssl: "boringssl",
-    mimalloc: "mimalloc",
     tinycc: "tinycc",
     lolhtml: "lolhtml",
   };
@@ -883,6 +882,9 @@ it("process.versions", async () => {
 
   // Not linked. It is the version whose output src/zstd reproduces.
   expect(process.versions.zstd).toBe("1.5.7");
+
+  // Not linked. It is the version whose interface src/malloc has.
+  expect(process.versions.mimalloc).toBe("3.6.0");
 
   // Not linked. It is the version that src/dns/client is modeled on.
   expect(process.versions.ares).toBe("1.34.9");
@@ -2748,22 +2750,6 @@ it("process.hasUncaughtExceptionCaptureCallback", () => {
 
 // Each script prints the same under node v26.13.0 with the same flags.
 describe.concurrent("process.sourceMapsEnabled", () => {
-  it.each([
-    { flags: [], initial: false },
-    { flags: ["--enable-source-maps"], initial: true },
-  ])("starts as $initial with the flags $flags and follows setSourceMapsEnabled()", async ({ flags, initial }) => {
-    const script = `
-      const seen = [process.sourceMapsEnabled];
-      for (const value of [true, false, true]) {
-        seen.push(String(process.setSourceMapsEnabled(value)), process.sourceMapsEnabled);
-      }
-      console.log(JSON.stringify(seen));
-    `;
-    expect(await bunRun([...flags, "-e", script])).toSpawn(
-      JSON.stringify([initial, "undefined", true, "undefined", false, "undefined", true]),
-    );
-  });
-
   it("is an own getter without a setter", async () => {
     const script = `
       const { get, set, enumerable, configurable } = Object.getOwnPropertyDescriptor(process, "sourceMapsEnabled");

@@ -127,16 +127,10 @@ describe("rejectGarbageAfterEnd: true", () => {
         await assertFails(decoder, Buffer.concat([a, Buffer.from([1])]), reject, trailingJunk);
       });
 
-      test("refuses bytes that are not a compressed stream", async () => {
-        await assertFails(decoder, Buffer.concat([a, junk]), reject, trailingJunk);
-      });
-
-      test("refuses zero padding", async () => {
-        await assertFails(decoder, Buffer.concat([a, zeros]), reject, trailingJunk);
-      });
-
-      test(decoder.frames ? "refuses bytes after a second frame" : "refuses a second compressed stream", async () => {
-        await assertFails(decoder, Buffer.concat([a, second]), reject, trailingJunk);
+      test(`refuses other bytes, zero padding and ${decoder.frames ? "bytes after a second frame" : "a second stream"}`, async () => {
+        for (const trailing of [junk, zeros, second]) {
+          await assertFails(decoder, Buffer.concat([a, trailing]), reject, trailingJunk);
+        }
       });
 
       test("refuses trailing input after output that fills the chunk exactly", async () => {

@@ -14,8 +14,6 @@ function isTypeScriptError(error: any) {
   return error.code === "ERR_INVALID_TYPESCRIPT_SYNTAX" || error.code === "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX";
 }
 
-const commonJSGlobalIsMissing = new RegExp("^(require|module|exports|__filename|__dirname) is not defined$");
-
 function evalModule(source: string, print: boolean, mayBeTypeScript: boolean) {
   const path = Bun.main.slice(0, Bun.main.lastIndexOf("[")) + "[eval1]";
   if (print) throw $ERR_EVAL_ESM_CANNOT_PRINT("--print cannot be used with ESM input");
@@ -34,12 +32,11 @@ function evalModule(source: string, print: boolean, mayBeTypeScript: boolean) {
   }
   const { evaluateModule } = $cpp("Worker.cpp", "createNodeWorkerBootstrapBinding") as any;
   return evaluateModule(path, source).$then(undefined, (error: any) => {
-    if (error instanceof ReferenceError && commonJSGlobalIsMissing.test(error.message)) {
+    const reworded = require("internal/util/syntax_error").messageInModuleScope(error);
+    if (reworded !== undefined) {
       const { message, stack } = error;
-      error.message += message.startsWith("require ")
-        ? " in ES module scope, you can use import instead"
-        : " in ES module scope";
-      error.stack = stack!.replace(message, () => error.message);
+      error.message = reworded;
+      error.stack = stack.replace(message, () => reworded);
     }
     throw error;
   });

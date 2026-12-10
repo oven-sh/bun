@@ -856,6 +856,47 @@ impl<'a, 's> KnownObjects<'a, 's> {
     }
 
     fn find_data_value(&self, file: FileId, access: ExprId) -> Option<(Sym, Constant)> {
+        let (object, value) = self.find_data_at(file, access)?;
+        match Decision::of_data(value) {
+            Decision::Constant(value) => Some((object, value)),
+            _ => None,
+        }
+    }
+
+    /// The array or the object that the initializer of a variable in a data file reads off the file's object.
+    pub(crate) fn find_data_member(
+        &self,
+        file: FileId,
+        initializer: ExprId,
+    ) -> Option<(Sym, &'s DataValue<'s>)> {
+        if !self.is_data_module(file) {
+            return None;
+        }
+        let (object, value) = self.find_data_at(file, initializer)?;
+        matches!(value, DataValue::Array(_) | DataValue::Object(_)).then_some((object, value))
+    }
+
+    /// The object that `variable` holds a member of, if `variable` may hold it without the object.
+    pub(crate) fn find_object_with_data_member(&self, variable: Sym) -> Option<Sym> {
+        if !self.is_data_module(variable.file) || self.may_be_replaced(variable) {
+            return None;
+        }
+        let object = self.find_data_object(variable.file)?;
+        let (hir, bound) = (
+            self.files.hir(variable.file),
+            self.files.bound(variable.file),
+        );
+        let BindingInitializer::Expression(initializer) =
+            bound.binding_initializer(hir, variable.id)
+        else {
+            return None;
+        };
+        self.find_data_member(variable.file, initializer)
+            .is_some_and(|member| member.0 == object)
+            .then_some(object)
+    }
+
+    fn find_data_at(&self, file: FileId, access: ExprId) -> Option<(Sym, &'s DataValue<'s>)> {
         let row = self.find_row(file)?;
         if row.interop.kind != ModuleKind::Data && row.imports.is_empty() {
             return None;
@@ -899,9 +940,6 @@ impl<'a, 's> KnownObjects<'a, 's> {
             }
             value = &entries.iter().rfind(|entry| entry.0 == name)?.1;
         }
-        let Decision::Constant(value) = Decision::of_data(value) else {
-            return None;
-        };
         is_plain_read(hir, bound, access).then_some((object, value))
     }
 

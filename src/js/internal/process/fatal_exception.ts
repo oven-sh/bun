@@ -32,6 +32,10 @@ function readSource(url: string, isInFile: boolean): string | undefined {
 
 const lineTerminator = new RegExp("\\r\\n|[\\n\\r\\u2028\\u2029]");
 
+function lineOf(source: string | undefined, line: number) {
+  return source?.split(lineTerminator, line)[line - 1];
+}
+
 function arrowMessage(url: string, line: number, column: number, length: number, text: string | undefined) {
   if (text === undefined || text.includes("node-do-not-add-exception-line")) return;
   const header = `${url}:${line}\n${text}\n`;
@@ -51,7 +55,7 @@ function arrowMessageOfFrame(frame: Frame) {
   }
   const source = frame.isAsWritten ? undefined : readSource(url, frame.isInFile);
   if (source === undefined) return arrowMessage(url, line, frame.columnInLineText!, 1, frame.lineText);
-  return arrowMessage(url, line, column, 1, source.split(lineTerminator, line)[line - 1]);
+  return arrowMessage(url, line, column, 1, lineOf(source, line));
 }
 
 /** What a module that Bun's parser refuses throws. */
@@ -183,7 +187,7 @@ function textOfFatalException(error: any, frames: Frame[] = [], isDecorated: boo
 }
 
 function textOfUnsettledAwait(url: string, line: number, column: number) {
-  const text = readSource(url, true)?.split(lineTerminator, line)[line - 1];
+  const text = lineOf(readSource(url, true), line);
   if (url.endsWith("]")) {
     url = require("node:url").pathToFileURL(require("node:path").dirname(url)).href + "/[eval1]";
   }
@@ -191,4 +195,4 @@ function textOfUnsettledAwait(url: string, line: number, column: number) {
   return arrow === undefined ? `${url}:${line}\n` : `${arrow}\n\n\n`;
 }
 
-export default { readSource, textOfFatalException, asSyntaxError, textOfUnsettledAwait };
+export default { lineOf, readSource, textOfFatalException, asSyntaxError, textOfUnsettledAwait };

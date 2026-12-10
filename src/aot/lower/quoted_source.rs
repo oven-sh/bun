@@ -3,24 +3,27 @@ use bun_core::identifier::is_identifier;
 use bun_core::printer::write_pre_quoted_string;
 use bun_core::strings::{CodepointIterator, Cursor, Encoding, index_of, index_of_char_usize};
 use bun_sema::atom::{Atom, known};
-use bun_sema::bind::{FnOwner, Parent, PatParent};
+use bun_sema::bind::{Binding, FnOwner, InitialState, Parent, PatParent};
 use bun_sema::fold::{Constant, FoldedValue};
 use bun_sema::hir::{
-    BinOp, Call, Chain, ExprFlags, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, NameKind, PatId,
-    PatKind, PropId, PropKey, PropKind, StmtId, StmtKind, UnOp, VarDeclId, VarKind, end_of_expr,
-    start_of,
+    BinOp, Call, Chain, ExprFlags, ExprId, ExprKind, Flags, FnBody, FnId, FnKind, NameKind,
+    NodeData, PatId, PatKind, PropId, PropKey, PropKind, StmtId, StmtKind, UnOp, VarDeclId,
+    VarKind, end_of_expr, start_of,
 };
+use bun_sema::program::{FileId, Sym};
 use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
 use std::cell::Cell;
 
 use super::expression::is_link_in_brackets;
 use super::{FileLowering, FunctionLowering};
 use crate::ir::generated::QuotedSource;
+use crate::load::SourceKind;
 use crate::load::hoisted_mocks::is_namespace_of_hoisted_import;
 use crate::load::objects_created_below::{is_created_below, written_name_of_prototype};
 use crate::load::test_runner_names::{skip_to_written_use, written_name_of_local};
+use crate::modules::ImportBinding;
 
 #[derive(Default)]
 pub(in crate::lower) struct QuotedSources {
@@ -31,6 +34,7 @@ pub(in crate::lower) struct QuotedSources {
     quoted: Vec<QuotedSource>,
     quoted_in_parts: Vec<QuotedSource>,
     line: Cell<Option<(usize, usize)>>,
+    fails_after_tail_call: FxHashMap<(FileId, FnId), bool>,
 }
 
 pub(in crate::lower) struct QuotedInPart {
@@ -1377,6 +1381,107 @@ impl<'a, 'c, 'p, 's> FileLowering<'a, 'c, 'p, 's> {
         !self.inputs.options.obfuscates && self.inputs.options.embeds_function_source
     }
 
+    /// Returns false if the callee is always a function that the program declares. Such a call fails only inside the function, so no error quotes the call.
+    fn may_callee_fail(&mut self, call: Call) -> bool {
+        let Some(function) = self.find_declared_callee(self.file, call) else {
+            return true;
+        };
+        if let Some(&fails) = self.quoted_sources.fails_after_tail_call.get(&function) {
+            return fails;
+        }
+        let fails = self.may_fail_after_tail_call(function);
+        let found = &mut self.quoted_sources.fails_after_tail_call;
+        found.insert(function, fails);
+        fails
+    }
+
+    /// A strict function that ends in a call leaves the stack before it. If what it calls fails, the message quotes the call of the
+    /// function itself.
+    fn may_fail_after_tail_call(&self, function: (FileId, FnId)) -> bool {
+        const MAX_FUNCTIONS: usize = 32;
+        let files = self.queries.files();
+        let mut functions: SmallVec<[(FileId, FnId); 8]> = smallvec![function];
+        let mut index = 0;
+        while let Some(&(file, function)) = functions.get(index) {
+            index += 1;
+            let (hir, bound) = (files.hir(file), files.bound(file));
+            let written = hir[function];
+            if !written.is_strict || written.flags.intersects(Flags::ASYNC | Flags::GENERATOR) {
+                continue;
+            }
+            let mut ends: SmallVec<[ExprId; 8]> = match written.body {
+                FnBody::Expr(body) => smallvec![body],
+                FnBody::Block(_) => bound
+                    .ids(bound.fns[function.idx()].returns)
+                    .filter_map(|statement| match hir[statement].kind {
+                        StmtKind::Return(value) => value.some(),
+                        _ => None,
+                    })
+                    .collect(),
+                FnBody::None => return true,
+            };
+            while let Some(end) = ends.pop() {
+                let end = hir.skip_type_assertions(end);
+                let call = match hir[end].kind {
+                    ExprKind::Call(call) => hir[call],
+                    ExprKind::TaggedTemplate(_) => return true,
+                    ExprKind::Cond { branches, .. } => {
+                        let branches = hir.branches(branches);
+                        ends.extend([branches.yes, branches.no]);
+                        continue;
+                    }
+                    ExprKind::Binary {
+                        op: BinOp::And | BinOp::Or | BinOp::Nullish | BinOp::Comma,
+                        right,
+                        ..
+                    } => {
+                        ends.push(right);
+                        continue;
+                    }
+                    _ => continue,
+                };
+                match self.find_declared_callee(file, call) {
+                    Some(callee) if functions.contains(&callee) => {}
+                    Some(callee) if functions.len() < MAX_FUNCTIONS => functions.push(callee),
+                    _ => return true,
+                }
+            }
+        }
+        false
+    }
+
+    fn find_declared_callee(&self, file: FileId, call: Call) -> Option<(FileId, FnId)> {
+        let files = self.queries.files();
+        let (hir, bound) = (files.hir(file), files.bound(file));
+        let callee = hir.skip_type_assertions(call.callee);
+        let (ExprKind::Ident(_), Binding::Symbol(named)) =
+            (hir[callee].kind, bound.binding(callee))
+        else {
+            return None;
+        };
+        let modules = self.inputs.modules;
+        let variable = match modules.import_binding(file, named) {
+            ImportBinding::Local => Sym { file, id: named },
+            ImportBinding::Variable(variable) => variable,
+            _ => return None,
+        };
+        let mut arguments = hir.ids(call.args);
+        let is_known = !arguments.any(|it| matches!(hir[it].kind, ExprKind::Spread(_)))
+            && bound.dynamic_lookup_scope(NodeData::Expr(callee)).is_none()
+            && self.inputs.sources.kind(variable.file) == SourceKind::Program
+            && !modules.is_replaceable(variable);
+        let (hir, bound) = (files.hir(variable.file), files.bound(variable.file));
+        if !is_known
+            || !bound.is_stable_binding(variable.id)
+            || bound.initial_state(variable.id) == InitialState::Undefined
+        {
+            return None;
+        }
+        let function = bound.binding_initializer(hir, variable.id).function(hir)?;
+        let has_body = !matches!(hir[function].body, FnBody::None);
+        has_body.then_some((variable.file, function))
+    }
+
     fn quote_known_evaluation_at(&mut self, position: u32, expression: ExprId) {
         let (written, own) = (self.hir[expression], &mut self.quoted_sources);
         let text = &self.hir.text[written.pos as usize..written.end as usize];
@@ -1589,6 +1694,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if self.file.should_quote_source() {
             let position = self.position();
             self.file.quote_at(position, expression);
+        }
+    }
+
+    pub(in crate::lower) fn quote_call_if_callee_fails(&mut self, call: ExprId, site: Call) {
+        if self.file.should_quote_source() && self.file.may_callee_fail(site) {
+            self.quote_if_next_fails(call);
         }
     }
 

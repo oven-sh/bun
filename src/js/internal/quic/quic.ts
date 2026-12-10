@@ -5407,30 +5407,7 @@ function processTlsOptions(tls, forServer) {
     if (!ArrayIsArray(certificateCompression)) {
       throw $ERR_INVALID_ARG_TYPE("options.certificateCompression", "Array", certificateCompression);
     }
-    if (certificateCompression.length > 3) {
-      throw $ERR_INVALID_ARG_VALUE(
-        "options.certificateCompression",
-        certificateCompression,
-        "can specify at most 3 algorithms",
-      );
-    }
-    let packed = certificateCompression.length;
-    for (let i = 0; i < certificateCompression.length; i++) {
-      const algoName = certificateCompression[i];
-      let id;
-      if (algoName === "zlib") id = 1;
-      else if (algoName === "brotli") id = 2;
-      else if (algoName === "zstd") id = 3;
-      else {
-        throw $ERR_INVALID_ARG_VALUE(
-          `options.certificateCompression[${i}]`,
-          algoName,
-          "must be 'zlib', 'brotli', or 'zstd'",
-        );
-      }
-      packed |= id << (8 * (i + 1));
-    }
-    packedCertificateCompression = packed;
+    packedCertificateCompression = require("internal/tls").packCertificateCompression(certificateCompression);
   }
 
   let encodedAlpn;

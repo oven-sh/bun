@@ -1,5 +1,4 @@
 // Ported from Node.js v26.12.1 lib/internal/errors/error_source.js
-const kLineTerminator = new RegExp("\\r\\n|[\\n\\r\\u2028\\u2029]");
 const kIdentifierPart = new RegExp("[\\p{ID_Continue}$]", "u");
 const sourceOfCallTo: (
   fn: Function,
@@ -75,9 +74,9 @@ function getSourceExpressionOfCallTo(fn: Function): string | undefined {
     let start = columnInLineText - 1;
     while (start > 0 && kIdentifierPart.test(lineText[start - 1])) start--;
     const followsParenthesis = lineText[start] === "(" && lineText[start - 1] === ")";
-    const source = url && require("internal/process/fatal_exception").readSource(url, isInFile);
-    if (source)
-      return getFirstExpression(source.split(kLineTerminator, line)[line - 1], column - 1, followsParenthesis);
+    const { lineOf, readSource } = require("internal/process/fatal_exception");
+    const source = url && readSource(url, isInFile);
+    if (source) return getFirstExpression(lineOf(source, line)!, column - 1, followsParenthesis);
     if (!isInFile) return getFirstExpression(lineText, start, followsParenthesis);
   } catch {}
 }

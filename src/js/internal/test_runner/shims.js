@@ -4,7 +4,6 @@ const { emitExperimentalWarning, kEmptyObject, once, reportUncaughtException } =
 const { getCLIOptionsInfo, getOptionValue, getOptionsAsFlagsFromBinding } = require("internal/options");
 const { isURL } = require("internal/url");
 const { isNativeError, isUint8Array } = require("node:util/types");
-const { validateArray } = validators;
 
 const ObjectDefineProperty = Object.defineProperty;
 const ErrorCaptureStackTrace = Error.captureStackTrace;
@@ -125,14 +124,7 @@ function debuglog(section, callback) {
   return require("node:util").debuglog(section, callback);
 }
 
-// ---- internal/validators, internal/fs/utils
-
-function validateStringArray(value, name) {
-  validateArray(value, name);
-  for (let i = 0; i < value.length; ++i) {
-    if (typeof value[i] !== "string") throw $ERR_INVALID_ARG_TYPE(`${name}[${i}]`, "string", value[i]);
-  }
-}
+// ---- internal/fs/utils
 
 function validatePath(path, name = "path") {
   if (typeof path !== "string" && !isUint8Array(path)) {
@@ -141,12 +133,6 @@ function validatePath(path, name = "path") {
   if (path.includes(typeof path === "string" ? "\u0000" : 0)) {
     throw $ERR_INVALID_ARG_VALUE(name, path, "must be a string, Uint8Array, or URL without null bytes");
   }
-}
-
-function getValidatedPath(fileURLOrPath, name = "path") {
-  const path = isURL(fileURLOrPath) ? fileURLToPath(fileURLOrPath) : fileURLOrPath;
-  validatePath(path, name);
-  return path;
 }
 
 // ---- module loading
@@ -190,7 +176,7 @@ export default {
   getCallerLocation,
   getOptionValue,
   getOptionsAsFlagsFromBinding,
-  getValidatedPath,
+  getValidatedPath: validators.getValidatedFsPath,
   inspectWithNoCustomRetry,
   exitWithFatalError,
   isBunTest: $bindgen("jest.bind.ts", "isBunTest"),
@@ -204,5 +190,4 @@ export default {
   pathToFileURL,
   reportUncaughtException,
   validatePath,
-  validateStringArray,
 };

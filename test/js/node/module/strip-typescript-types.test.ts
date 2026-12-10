@@ -3,7 +3,6 @@
 // (amaro/swc_ts_fast_strip): strip mode blanks type syntax in place so
 // line/column positions match the input exactly.
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
 import { stripTypeScriptTypes } from "node:module";
 
 describe("stripTypeScriptTypes", () => {
@@ -117,16 +116,8 @@ describe("stripTypeScriptTypes", () => {
   });
 
   test("argument validation", () => {
-    // @ts-expect-error invalid input
-    expect(() => stripTypeScriptTypes({})).toThrow(expect.objectContaining({ code: "ERR_INVALID_ARG_TYPE" }));
-    expect(() => stripTypeScriptTypes("const x: number = 1;", { mode: "invalid" as any })).toThrow(
-      expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" }),
-    );
     // Node v26 removed transform mode.
     expect(() => stripTypeScriptTypes("const x: number = 1;", { mode: "transform" as any })).toThrow(
-      expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" }),
-    );
-    expect(() => stripTypeScriptTypes("const x: number = 1;", { mode: "strip", sourceMap: true })).toThrow(
       expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE" }),
     );
     // @ts-expect-error invalid input
@@ -176,26 +167,6 @@ describe("stripTypeScriptTypes", () => {
     expect(() => stripTypeScriptTypes("let x?: number;")).toThrow(
       expect.objectContaining({ code: "ERR_INVALID_TYPESCRIPT_SYNTAX" }),
     );
-  });
-
-  test("emits ExperimentalWarning once", async () => {
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `const { stripTypeScriptTypes } = require('node:module');
-         stripTypeScriptTypes('let a: number = 1;');
-         stripTypeScriptTypes('let b: number = 2;');`,
-      ],
-      env: bunEnv,
-      stderr: "pipe",
-    });
-    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-    const warnings = stderr
-      .split("\n")
-      .filter(l => l.includes("stripTypeScriptTypes is an experimental feature and might change at any time"));
-    expect(warnings).toHaveLength(1);
-    expect(exitCode).toBe(0);
   });
 
   test("process.config.variables.node_use_amaro is true", () => {

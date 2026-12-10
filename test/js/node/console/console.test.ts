@@ -90,21 +90,21 @@ test("console._stderr", () => {
   });
 });
 
+async function run(source: string, argv0 = "node", env = {}) {
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "-e", source],
+    argv0,
+    env: { ...bunEnv, ...env },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+
 // Node's global console writes through the live process.stdout.write and
 // process.stderr.write, so a replaced `write` sees every message.
 describe.concurrent("as node, the global console writes through a replaced process.stdout.write", () => {
-  async function run(source: string, argv0 = "node") {
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "-e", source],
-      argv0,
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    return { stdout, stderr, exitCode };
-  }
-
   test("every entry point reaches the replaced write once, as one string", async () => {
     const { stdout, stderr, exitCode } = await run(`
       const out = [], err = [];
@@ -267,29 +267,20 @@ describe.concurrent("as node, the global console writes through a replaced proce
   });
 
   test("console.clear and console.count reach the replaced write", async () => {
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `
-          const out = [], err = [];
-          const ew = process.stderr.write;
-          process.stdout.write = function (chunk) { out.push(chunk); return true; };
-          process.stderr.write = function (chunk) { err.push(chunk); return true; };
-          console.clear();
-          process.stdout.isTTY = true;
-          console.clear();
-          console.count("c");
-          process.stderr.write = ew;
-          process.stderr.write(JSON.stringify({ out, err }));
-        `,
-      ],
-      argv0: "node",
-      env: { ...bunEnv, NO_COLOR: undefined, FORCE_COLOR: "1", TERM: "xterm" },
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const source = `
+      const out = [], err = [];
+      const ew = process.stderr.write;
+      process.stdout.write = function (chunk) { out.push(chunk); return true; };
+      process.stderr.write = function (chunk) { err.push(chunk); return true; };
+      console.clear();
+      process.stdout.isTTY = true;
+      console.clear();
+      console.count("c");
+      process.stderr.write = ew;
+      process.stderr.write(JSON.stringify({ out, err }));
+    `;
+    const env = { NO_COLOR: undefined, FORCE_COLOR: "1", TERM: "xterm" };
+    const { stdout, stderr, exitCode } = await run(source, "node", env);
     expect(stdout).toBe("");
     expect(JSON.parse(stderr)).toEqual({
       out: ["\x1b[1;1H", "\x1b[0J", "c: 1\n"],
@@ -361,22 +352,14 @@ describe.concurrent("as node, the global console writes through a replaced proce
 
 describe.concurrent("as bun, the global console writes to the descriptor", () => {
   test("whatever process.stdout.write and console._stdout are", async () => {
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `process.stdout.write = text => console.log("[x]", text);
-        process.stdout.write("a");
-        console.log("b");
-        console._stdout = { write() {} };
-        console.log("c");`,
-      ],
-      env: bunEnv,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "[x] a\nb\nc\n", stderr: "", exitCode: 0 });
+    const source = `
+      process.stdout.write = text => console.log("[x]", text);
+      process.stdout.write("a");
+      console.log("b");
+      console._stdout = { write() {} };
+      console.log("c");
+    `;
+    expect(await run(source, "bun")).toEqual({ stdout: "[x] a\nb\nc\n", stderr: "", exitCode: 0 });
   });
 
   test.skipIf(isWindows)("all of the output reaches a slow reader before process.exit()", async () => {

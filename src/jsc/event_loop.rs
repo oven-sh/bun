@@ -70,7 +70,7 @@ pub struct EventLoop {
     immediate_tasks: Cell<Vec<QueuedImmediate>>,
     next_immediate_tasks: Cell<Vec<QueuedImmediate>>,
     /// Node's `Environment::SetImmediate`: ahead of `immediate_tasks`. Unlike there, one that is set during the phase does not wait for the poll.
-    native_immediates: Cell<VecDeque<QueuedImmediate>>,
+    native_immediates: Cell<VecDeque<crate::Strong>>,
     /// Tasks that asked to run on the *next* loop iteration — after I/O and
     /// timers have had a turn — rather than in the current drain, which runs
     /// until the queue is empty (a task that re-posts itself there never lets
@@ -1022,8 +1022,8 @@ impl EventLoop {
     /// immediate's keep-alive on this loop, so the loop must still exist.
     fn release_pending_immediates(&self) {
         drop(self.next_immediate_tasks.take());
-        let native = self.native_immediates.take();
-        for task in self.immediate_tasks.take().into_iter().chain(native) {
+        drop(self.native_immediates.take());
+        for task in self.immediate_tasks.take() {
             __bun_cancel_pending_immediate(task);
         }
     }
@@ -1042,10 +1042,12 @@ impl EventLoop {
         self.immediate_tasks.len() + self.native_immediate_count()
     }
 
-    /// See [`EventLoop::native_immediates`]. `task` is as for [`enqueue_immediate_task`](Self::enqueue_immediate_task).
-    pub fn enqueue_native_immediate(&self, task: QueuedImmediate) {
+    /// See [`EventLoop::native_immediates`]. `callback` is of a built-in module.
+    pub fn enqueue_native_immediate(&self, callback: JSValue, global: &JSGlobalObject) {
+        let callback = callback.with_async_context_if_needed(global);
+        let callback = crate::Strong::create(callback, global);
         // SAFETY: `push_back` only allocates.
-        unsafe { &mut *self.native_immediates.as_ptr() }.push_back(task);
+        unsafe { &mut *self.native_immediates.as_ptr() }.push_back(callback);
     }
 
     fn native_immediate_count(&self) -> usize {
@@ -1054,10 +1056,17 @@ impl EventLoop {
     }
 
     fn run_native_immediates(&self, vm: &VirtualMachine) {
-        // SAFETY: the borrow ends before the task runs.
-        while let Some(task) = unsafe { &mut *self.native_immediates.as_ptr() }.pop_front() {
-            let exception_thrown = __bun_run_immediate_task(task, vm);
-            if self.defers_checkpoint.take() || exception_thrown {
+        // SAFETY: the borrow ends before the callback runs.
+        while let Some(callback) = unsafe { &mut *self.native_immediates.as_ptr() }.pop_front() {
+            let context = crate::ContextId::NONE;
+            self.run_callback(
+                context,
+                callback.get(),
+                vm.global(),
+                JSValue::UNDEFINED,
+                &[],
+            );
+            if self.defers_checkpoint.take() {
                 let _ = self.maybe_drain_microtasks();
             }
         }

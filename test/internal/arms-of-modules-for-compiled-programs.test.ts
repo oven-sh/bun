@@ -370,6 +370,10 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
     ["if (!IS_COMPILED_AHEAD_OF_TIME) linkHook(name, createConsoleHook);", unpublishedChannels],
     ["if (!IS_COMPILED_AHEAD_OF_TIME) linkModuleRequire();", unpublishedChannels],
     ["if (!IS_COMPILED_AHEAD_OF_TIME) linkModuleImport();", unpublishedChannels],
+    [
+      "if (IS_COMPILED_AHEAD_OF_TIME) {",
+      "parallel/diagnostics-channels/what-a-tracing-channel-says-of-its-subscribers.mjs",
+    ],
   ],
   "bun/ffi.ts": [
     [

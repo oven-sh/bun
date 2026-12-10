@@ -19,7 +19,7 @@ class VFSWatcher extends EventEmitter {
   #path;
   #interval;
   #timer = null;
-  #lastStats;
+  #lastStats = null;
   #closed = false;
   #persistent;
   #recursive;

@@ -2,13 +2,7 @@
 // and its dependency lib/internal/priority_queue.js.
 // API reference: https://nodejs.org/api/test.html#class-mocktimers
 
-const {
-  validateAbortSignal,
-  validateNumber,
-  validateString,
-  validateArray,
-  validateUint32,
-} = require("internal/validators");
+const { validateAbortSignal, validateNumber, validateStringArray, validateUint32 } = require("internal/validators");
 const { addAbortListener } = require("internal/abort_listener");
 
 const nodeTimers = require("node:timers");
@@ -31,13 +25,6 @@ const FunctionPrototypeToString = Function.prototype.toString;
 const TIMEOUT_MAX = 2 ** 31 - 1;
 
 const PriorityQueue = require("internal/priority_queue");
-
-function validateStringArray(value: string[], name: string) {
-  validateArray(value, name);
-  for (let i = 0; i < value.length; i++) {
-    validateString(value[i], `${name}[${i}]`);
-  }
-}
 
 // Internal reference to the MockTimers class inside MockDate
 let kMock: symbol;

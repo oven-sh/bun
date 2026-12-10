@@ -25,24 +25,13 @@ fn raw_str(s: &'static [u8]) -> js_ast::StoreStr {
 impl<'a> ImportScanner<'a> {
     // Only the parser P is handled here — the bundler scans imports via its own
     // path and does not go through this function.
-    pub(crate) fn scan<
-        'p,
-        const TYPESCRIPT: bool,
-        const SCAN_ONLY: bool,
-        const HOT_MODULE_RELOADING_TRANSFORMATIONS: bool,
-    >(
-        p: &mut P<'p, '_, TYPESCRIPT, SCAN_ONLY>,
+    pub(crate) fn scan<'p, const TYPESCRIPT: bool>(
+        p: &mut P<'p, '_, TYPESCRIPT>,
         stmts: &'a mut [Stmt],
         will_transform_to_common_js: bool,
-        // Const generics can't gate a param type on a const, so use Option and
-        // debug-assert presence matches the const.
         mut hot_module_reloading_context: Option<&mut ConvertESMExportsForHmr>,
     ) -> Result<ImportScanner<'a>, crate::Error> {
-        debug_assert_eq!(
-            HOT_MODULE_RELOADING_TRANSFORMATIONS,
-            hot_module_reloading_context.is_some()
-        );
-
+        let is_hot_module_reloading = hot_module_reloading_context.is_some();
         let mut scanner = ImportScanner::default();
         let mut stmts_end: usize = 0;
         // `arena` (p.arena) dropped — see §Allocators (AST crate).
@@ -703,7 +692,7 @@ impl<'a> ImportScanner<'a> {
                     // exports.default =
                     // But only if it's anonymous
                     // This monomorphization is the parser `P` only (see fn-level TODO).
-                    if !HOT_MODULE_RELOADING_TRANSFORMATIONS && will_transform_to_common_js {
+                    if !is_hot_module_reloading && will_transform_to_common_js {
                         let expr = core::mem::take(&mut st.value).to_expr();
                         // Arena allocation that persists in the AST.
                         let export_default_args = p.arena.alloc_slice_fill_default::<Expr>(2);
@@ -760,7 +749,7 @@ impl<'a> ImportScanner<'a> {
                         p.import_records.items_mut()[st.import_record_index as usize]
                             .flags
                             .insert(import_record::Flags::CONTAINS_IMPORT_STAR);
-                    } else if !HOT_MODULE_RELOADING_TRANSFORMATIONS {
+                    } else if !is_hot_module_reloading {
                         // "export * from 'path'"
                         // (HMR lowering may merge the statement: `convert_stmt` lists the record it keeps)
                         p.export_star_import_records.push(st.import_record_index);
@@ -813,18 +802,15 @@ impl<'a> ImportScanner<'a> {
                 _ => {}
             }
 
-            if HOT_MODULE_RELOADING_TRANSFORMATIONS {
-                hot_module_reloading_context
-                    .as_mut()
-                    .unwrap()
-                    .convert_stmt(p, stmt)?;
+            if let Some(context) = &mut hot_module_reloading_context {
+                context.convert_stmt(p, stmt)?;
             } else {
                 stmts[stmts_end] = stmt;
                 stmts_end += 1;
             }
         }
 
-        if !HOT_MODULE_RELOADING_TRANSFORMATIONS {
+        if !is_hot_module_reloading {
             scanner.stmts = &mut stmts[0..stmts_end];
         }
 

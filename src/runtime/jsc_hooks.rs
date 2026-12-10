@@ -2102,7 +2102,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 .unwrap_or_else(|| Box::new(bun_alloc::Arena::new()));
             // Captured before `arena` moves into `arena_guard` (the Box
             // interior is address-stable across the move).
-            let arena_heap: *mut bun_alloc::mimalloc::Heap = arena.heap_ptr();
+            let arena_heap = arena.heap_ptr();
             let give_back_arena = Cell::new(true);
             // Note: a scopeguard so `?`-early-returns still run the cleanup.
             let arena_guard = scopeguard::guard(

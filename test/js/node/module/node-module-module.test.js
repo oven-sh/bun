@@ -748,42 +748,10 @@ console.log("survived", require("./late.js"));`,
     expect(exitCode).toBe(0);
   });
 
-  test.concurrent("hooks get the name of a builtin module as it is written", async () => {
-    using dir = tempDir("hooks-builtin-name", {
-      "hooks.cjs": `require("node:module").registerHooks({
-        resolve(specifier, context, next) {
-          if (specifier === "node:own") return { url: "node:os", shortCircuit: true };
-          if (specifier.includes("path")) console.log(specifier);
-          return next(specifier, context);
-        },
-      });`,
-      "main.mjs": `import "path"; import "node:path/posix"; import os from "node:own"; console.log(typeof os.EOL);`,
-    });
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "--bun", "node", "--require", "./hooks.cjs", "main.mjs"],
-      env: bunEnv,
-      cwd: String(dir),
-      stderr: "inherit",
-    });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout).toBe("path\nnode:path/posix\nstring\n");
-    expect(exitCode).toBe(0);
-  });
-
   test.concurrent("a Worker has the builtin modules of its own flags", async () => {
-    await using proc = Bun.spawn({
-      cmd: [
-        bunExe(),
-        "-e",
-        `const code = 'const m = require("node:module"); console.log(m.isBuiltin("stream/iter"), m.builtinModules.includes("zlib/iter"))';
-         new (require("node:worker_threads").Worker)(code, { eval: true, execArgv: ["--experimental-stream-iter"] }).on("exit", () => eval(code));`,
-      ],
-      env: bunEnv,
-      stderr: "inherit",
-    });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout).toBe("true true\nfalse false\n");
-    expect(exitCode).toBe(0);
+    const script = `const code = 'const m = require("node:module"); console.log(m.isBuiltin("stream/iter"), m.builtinModules.includes("zlib/iter"))';
+      new (require("node:worker_threads").Worker)(code, { eval: true, execArgv: ["--experimental-stream-iter"] }).on("exit", () => eval(code));`;
+    expect(await bunRun(["-e", script])).toSpawn("true true\nfalse false");
   });
 
   test("Module.wrap", () => {
@@ -1956,6 +1924,24 @@ describe.concurrent("errors and flags of Node's loader", () => {
     const script = `console.log([].polyfilled, Object.isFrozen(Array.prototype))`;
     expect(await run(files, "--no-warnings", "--frozen-intrinsics", "-r", "./polyfill.cjs", "-e", script)).toEqual({
       stdout: "1 true",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test("hooks get the name of a builtin module as it is written", async () => {
+    const files = {
+      "hooks.cjs": `require("node:module").registerHooks({
+        resolve(specifier, context, next) {
+          if (specifier === "node:own") return { url: "node:os", shortCircuit: true };
+          if (specifier.includes("path")) console.log(specifier);
+          return next(specifier, context);
+        },
+      });`,
+      "main.mjs": `import "path"; import "node:path/posix"; import os from "node:own"; console.log(typeof os.EOL);`,
+    };
+    expect(await run(files, "--bun", "node", "--require", "./hooks.cjs", "main.mjs")).toEqual({
+      stdout: "path\nnode:path/posix\nstring",
       stderr: "",
       exitCode: 0,
     });

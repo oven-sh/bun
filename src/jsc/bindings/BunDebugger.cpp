@@ -2070,15 +2070,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_postNodeInspectorControl, (JSGlobalObject * 
     String message = callFrame->argument(0).toWTFString(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
 
-    Ref protectedState = nodeInspectorState(threadContextOf(globalObject));
-    auto& state = protectedState.get();
-    {
-        Locker<Lock> locker(state.lock);
-        if (!state.serverStarted || state.url.isEmpty())
-            return JSValue::encode(jsBoolean(false));
-    }
-
-    return JSValue::encode(jsBoolean(postNodeInspectorControlMessage(state, message)));
+    bool didPost = isNodeInspectorListening(globalObject) && postNodeInspectorControlMessage(nodeInspectorState(threadContextOf(globalObject)), message);
+    return JSValue::encode(jsBoolean(didPost));
 }
 
 // node:inspector.close(): synchronous — blocks until the debugger thread acknowledges the server
@@ -2100,9 +2093,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunction_closeNodeInspector, (JSGlobalObject * global
         state.serverStarted = false;
     }
 
-    auto controlMessage = JSON::Object::create();
-    controlMessage->setString("type"_s, "close"_s);
-    if (!postNodeInspectorControlMessage(state, controlMessage->toJSONString())) {
+    if (!postNodeInspectorControlMessage(state, "{\"type\":\"close\"}"_s)) {
         // No debugger thread to acknowledge; nothing is listening either.
         Locker<Lock> locker(state.lock);
         state.serverStarted = true;

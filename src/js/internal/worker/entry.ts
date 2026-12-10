@@ -2,13 +2,11 @@
 // and what it calls of lib/internal/process/execution.js.
 const { evaluateModule, evaluateScript, getScript } = require("internal/worker/bootstrap");
 const { getOptionValue } = require("internal/options");
-const { compileAroundGlobalsOfBun, rewordSyntaxError } = require("internal/util/syntax_error");
+const { compileAroundGlobalsOfBun, messageInModuleScope, rewordSyntaxError } = require("internal/util/syntax_error");
 const path = require("node:path");
 
 const mimeTypeOfDataURL = $bindgen("node_util_binding.bind.ts", "mimeTypeOfDataURL");
 const bodyOfDataURL = $bindgen("node_util_binding.bind.ts", "bodyOfDataURL");
-
-const commonJSGlobalIsMissing = new RegExp("^(require|module|exports|__filename|__dirname) is not defined$");
 
 function stripTypes(source: string): string {
   return require("internal/modules/typescript").stripTypeScriptModuleTypes(source, "[eval]");
@@ -26,13 +24,9 @@ function compileScript(filename: string, source: string, importModuleDynamically
 
 function runModule(key: string, source: string, url?: string) {
   return evaluateModule(key, source, url).$then(undefined, (error: any) => {
-    if (error instanceof SyntaxError) {
-      rewordSyntaxError(error);
-    } else if (error instanceof ReferenceError && commonJSGlobalIsMissing.test(error.message)) {
-      error.message += error.message.startsWith("require ")
-        ? " in ES module scope, you can use import instead"
-        : " in ES module scope";
-    }
+    if (error instanceof SyntaxError) rewordSyntaxError(error);
+    const message = messageInModuleScope(error);
+    if (message !== undefined) error.message = message;
     throw error;
   });
 }

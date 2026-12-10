@@ -123,7 +123,7 @@ impl Context {
             ssl::SSL_CTX_set_alpn_select_cb(&ssl_ctx, Some(on_alpn), ptr::null_mut());
             ssl::SSL_CTX_set_min_proto_version(raw, ffi::DTLS1_2_VERSION) == 1
                 && ssl::SSL_CTX_set_max_proto_version(raw, ffi::DTLS1_2_VERSION) == 1
-                && ffi::us_ssl_ctx_set_verify_signature_algorithms(raw) == 1
+                && crate::node::quic::tls::us_ssl_ctx_set_verify_signature_algorithms(raw) == 1
                 && ffi::X509_VERIFY_PARAM_set_flags(
                     ssl::SSL_CTX_get0_param(raw),
                     ffi::X509_V_FLAG_IGNORE_EXPIRED_TRUST_ANCHORS,
@@ -284,7 +284,7 @@ impl Context {
             for pem in certificates {
                 self.trust(pem, false);
             }
-        } else if let Some(store) = ffi::us_get_shared_default_ca_store() {
+        } else if let Some(store) = bun_uws_sys::ssl::us_get_shared_default_ca_store() {
             ffi::SSL_CTX_set_cert_store(self.ssl_ctx(), store);
             self.shares_store.set(true);
             self.add_to_id(
@@ -501,7 +501,7 @@ extern "C" fn on_servername(ssl: &mut SSL, _alert: &mut c_int, _: *mut c_void) -
     let id = chain_id(&session.context().id(), b'n', &identity.id.get());
     // SAFETY: both are live, `ssl` takes its own reference to the context and copies the id.
     let selected = unsafe {
-        !ffi::SSL_set_SSL_CTX(ffi::raw(ssl), identity.ssl_ctx.as_ptr()).is_null()
+        !ssl::SSL_set_SSL_CTX(ffi::raw(ssl), identity.ssl_ctx.as_ptr()).is_null()
             && ssl::SSL_set_session_id_context(ffi::raw(ssl), id.as_ptr(), id.len()) == 1
     };
     session.selected.set(Some(identity));
@@ -593,15 +593,15 @@ fn verify_chain(store: &X509_STORE_CTX, purpose: c_int) -> c_int {
 }
 
 fn verify_chain_at_any_time(like: &X509_STORE_CTX, leaf: &X509, purpose: c_int) -> c_int {
-    let Some(store) = ffi::X509_STORE_CTX_new() else {
+    let Some(store) = ssl::X509_STORE_CTX_new() else {
         return ffi::X509_V_ERR_UNSPECIFIED;
     };
     // SAFETY: what `store` points to is held by `like`, which outlives it. The parameters are those of live contexts.
     let ready = unsafe {
-        ffi::X509_STORE_CTX_init(
+        ssl::X509_STORE_CTX_init(
             &store,
             ffi::X509_STORE_CTX_get0_store(like),
-            leaf,
+            Some(leaf),
             ffi::X509_STORE_CTX_get0_untrusted(like),
         ) == 1
             && ffi::X509_VERIFY_PARAM_set1(

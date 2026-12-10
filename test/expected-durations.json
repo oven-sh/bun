@@ -4834,6 +4834,10 @@
     "windows": 100,
     "windows-aarch64": 100
   },
+  "aot/build-scaling/machine-code-check.test.ts": {
+    "default": 5000,
+    "asan": 700
+  },
   "aot/build-scaling/build-scaling-6.test.ts": {
     "default": 72000,
     "asan": 718,

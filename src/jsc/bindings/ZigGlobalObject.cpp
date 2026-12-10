@@ -337,6 +337,8 @@ extern "C" bool Bun__isOptionThatCompiledCodeDoesNotTake(const char* entry)
 
 static_assert(!JSC::HelperThreadPool::countsEnteredVMs, "Bun's JavaScriptCore keeps no count of entered VMs: see HelperThreadPool.h");
 
+extern "C" bool Bun__JSThreads__areRequested();
+
 extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(FfiSlice<char>), bool evalMode, bool oneShotStartup, bool shortLivedGlobals, bool runsCompiledCode, bool locksBuiltins, bool isCompiler)
 {
     static std::once_flag jsc_init_flag;
@@ -402,6 +404,7 @@ extern "C" void JSCInitialize(const char* envp[], size_t envc, void (*onCrash)(F
             JSC::Options::useImportDefer() = true;
             JSC::Options::useTemporal() = true;
             JSC::Options::useAOT() = runsCompiledCode;
+            JSC::Options::useJSThreads() = Bun__JSThreads__areRequested();
             // Upstream enabled Wasm Memory64 by default (0d0080ea539d); keep
             // it off in Bun while upstream stabilises it.
             // BUN_JSC_useWasmMemory64=1 re-enables it for opt-in testing.
@@ -1538,6 +1541,11 @@ void GlobalObject::destroy(JSCell* cell)
 WebCore::ScriptExecutionContext* GlobalObject::scriptExecutionContext() const
 {
     return m_scriptExecutionContext.ptr();
+}
+
+void* GlobalObject::bunVMOfCurrentThread() const
+{
+    return WebCore::clientData(vm())->bunVM;
 }
 
 WebCore::ScriptExecutionContext* GlobalObject::currentScriptExecutionContext()
@@ -3817,6 +3825,16 @@ extern "C" void Bun__deleteEventLoopTask(WebCore::EventLoopTask* task)
 }
 
 extern "C" void Bun__handleRejectedPromise(Zig::GlobalObject* JSGlobalObject, JSC::JSPromise* promise, JSC::EncodedJSValue rejectionOwner);
+
+size_t GlobalObject::holdRejectedPromises()
+{
+    return m_aboutToBeNotifiedRejectedPromises.hold(this);
+}
+
+void GlobalObject::releaseRejectedPromises(size_t mark)
+{
+    m_aboutToBeNotifiedRejectedPromises.release(this, mark);
+}
 
 void GlobalObject::handleRejectedPromises()
 {

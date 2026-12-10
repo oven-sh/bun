@@ -22,16 +22,30 @@ async function collectGarbage() {
 // across an await. So a registry that is only registered with is kept here.
 const registries = [];
 
+// A word on the stack that looks like an address keeps what lies there, and any cell of a context keeps all of it.
+// A snapshot has no such word. It has what else can hold a context: a path from a root, or a callback that was
+// marked ahead of it (the ids are in that order), so before any of its code was.
+class Sandbox {}
+function holderOfSandbox() {
+  const { nodes, nodeClassNames, roots, labels } = require("bun:jsc").generateHeapSnapshotForDebugging();
+  let sandbox;
+  for (let i = 0; i < nodes.length; i += 7) if (nodeClassNames[nodes[i + 2]] === "Sandbox") sandbox = nodes[i];
+  for (let i = 0; i < roots.length; i += 3)
+    if (labels[roots[i + 2]] === "node:vm code is alive" && roots[i] < sandbox) return "its callback";
+  const { Heap } = require("harness");
+  return new Heap({ followers: false }).pathsTo("Sandbox")[0];
+}
+
 const N = 20;
 async function countAlive(build) {
   let finalized = 0;
   const registry = new FinalizationRegistry(() => finalized++);
   registries.push(registry);
-  for (let i = 0; i < N; i++) registry.register(await build(i), undefined);
+  for (let i = 0; i < N; i++) registry.register(await build(vm.createContext(new Sandbox())), undefined);
   // The most recently used context stays alive until another one is used.
   vm.runInContext("1", vm.createContext({}));
   await collect(() => finalized === N);
-  return N - finalized;
+  return N - finalized === 1 && globalThis.Bun ? (holderOfSandbox() ?? 0) : N - finalized;
 }
 
 function kindOf(referrer) {
@@ -71,22 +85,19 @@ const inContextHook = c => vm.runInContext("() => { throw new Error('no import')
 const scenarios = {
   // The callback reaches its context, and code compiled with it is left on that context.
   "leak-script": async () => ({
-    alive: await countAlive(() => {
-      const c = vm.createContext({});
+    alive: await countAlive(c => {
       vm.runInContext("globalThis.f = () => 1", c, { importModuleDynamically: inContextHook(c) });
       return c;
     }),
   }),
   "leak-compileFunction": async () => ({
-    alive: await countAlive(() => {
-      const c = vm.createContext({});
+    alive: await countAlive(c => {
       c.f = vm.compileFunction("return 1", [], { parsingContext: c, importModuleDynamically: inContextHook(c) });
       return c;
     }),
   }),
   "leak-module": async () => ({
-    alive: await countAlive(async () => {
-      const c = vm.createContext({});
+    alive: await countAlive(async c => {
       await evaluated(
         new vm.SourceTextModule("globalThis.f = () => 1", { context: c, importModuleDynamically: inContextHook(c) }),
       );

@@ -51921,6 +51921,10 @@
     "default": 3500,
     "asan": 14000
   },
+  "aot/remainders-of-bigints-beside-waits.test.ts": {
+    "default": 2500,
+    "asan": 10000
+  },
   "aot/run-time-checks-accept-programs-that-are-right.test.ts": {
     "default": 14500,
     "asan": 58000

@@ -52729,6 +52729,10 @@
     "default": 3100,
     "asan": 13600
   },
+  "aot/the-values-of-steps-and-lists-are-those-of-plain-bun.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
   "aot/three-layers-agree.test.ts": {
     "default": 10100,
     "asan": 74800

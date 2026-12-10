@@ -631,6 +631,9 @@ const JSC::ClassInfo JSBunInspectorConnection::s_info = { "BunInspectorConnectio
 
 extern "C" unsigned int Bun__createJSDebugger(Zig::GlobalObject* globalObject)
 {
+    if (auto* group = globalObject->vm().group())
+        group->generatesCodeForDebugger.store(true);
+
     {
         Locker<Lock> locker(inspectorConnectionsLock);
         if (inspectorConnections == nullptr) {

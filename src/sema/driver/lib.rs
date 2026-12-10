@@ -1382,6 +1382,8 @@ pub struct PlanOptions {
     pub type_root_of_last_resort: Option<&'static [u8]>,
     /// `Options::declarations_of_last_resort`. The caller provides the file (`Provided::already_read`).
     pub declarations_of_last_resort: Option<&'static [u8]>,
+    /// `THREAD_DECLARATIONS_PATH` is a root. The caller provides the file (`Provided::already_read`).
+    pub has_thread_declarations: bool,
     /// `Options::takes_aot_sources_last`, unless the project itself names the condition "aot".
     pub takes_aot_sources_last: bool,
     /// `useSourceOfProjectReferenceRedirect`, as in an editor: an import that leads into a referenced project reads its
@@ -5224,6 +5226,9 @@ fn check_named_files(
         }
         let mut is_kept = is_kept.iter();
         (project.files).retain(|_| is_kept.next().is_some_and(|it| it.load(Ordering::Relaxed)));
+    }
+    if request.plan_options.has_thread_declarations {
+        (project.files).push(bun_sema::program::THREAD_DECLARATIONS_PATH.to_vec());
     }
     if let Some(path) = request.plan_options.declarations_of_last_resort {
         project.options.declarations_of_last_resort = path.to_vec();

@@ -88,7 +88,7 @@ void JSNextTickQueue::drain(JSC::VM& vm, JSC::JSGlobalObject* globalObject)
     // exception as it was thrown and the tick's async context still current. It is reported here,
     // inside that context; then the async context is put back to what each tick is entered from
     // (the one current now), and the call is made again for the ticks queued after it.
-    auto* asyncContextData = globalObject->m_asyncContextData.get();
+    auto* asyncContextData = globalObject->asyncContextData();
     JSValue asyncContextBetweenTicks = asyncContextData->getInternalField(0);
     for (;;) {
         RETURN_IF_EXCEPTION(scope, );

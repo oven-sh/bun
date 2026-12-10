@@ -219,7 +219,7 @@ static bool deliverToOnError(Zig::GlobalObject* globalObject, JSModuleGraph* gra
         // What the handler lets escape is its own error, wherever inside it that was thrown: it goes on
         // to the handler's owner and does not come back here (an onError that re-enters its graph with
         // `run()` and throws there would otherwise be handed its own throw, without end).
-        thrown->setAsyncContext(vm, globalObject->m_asyncContextData.get()->getInternalField(0));
+        thrown->setAsyncContext(vm, globalObject->asyncContextData()->getInternalField(0));
         Zig::GlobalObject::reportUncaughtExceptionAtEventLoop(globalObject, thrown);
     }
     return true;
@@ -258,7 +258,7 @@ extern "C" bool Bun__ModuleGraph__handleUncaughtException(JSGlobalObject* lexica
         asyncContext = exception->asyncContext();
     }
     if (!asyncContext)
-        asyncContext = globalObject->m_asyncContextData.get()->getInternalField(0);
+        asyncContext = globalObject->asyncContextData()->getInternalField(0);
     return deliverToOnError(globalObject, moduleGraphOfFrame(globalObject, asyncContext, nullptr), error, "uncaughtException"_s);
 }
 
@@ -328,7 +328,7 @@ JSModuleGraph* currentModuleGraph(Zig::GlobalObject* globalObject)
 {
     if (!globalObject->hasModuleGraphs())
         return nullptr;
-    return moduleGraphOfFrame(globalObject, globalObject->m_asyncContextData.get()->getInternalField(0));
+    return moduleGraphOfFrame(globalObject, globalObject->asyncContextData()->getInternalField(0));
 }
 
 JSObject* currentModuleGraphFrame(Zig::GlobalObject* globalObject)
@@ -336,7 +336,7 @@ JSObject* currentModuleGraphFrame(Zig::GlobalObject* globalObject)
     if (!globalObject->hasModuleGraphs())
         return nullptr;
     JSObject* enteredWith = nullptr;
-    moduleGraphOfFrame(globalObject, globalObject->m_asyncContextData.get()->getInternalField(0), &enteredWith);
+    moduleGraphOfFrame(globalObject, globalObject->asyncContextData()->getInternalField(0), &enteredWith);
     return enteredWith;
 }
 
@@ -453,7 +453,7 @@ static JSValue makeContextCurrent(Zig::GlobalObject* globalObject, JSModuleGraph
 {
     if (currentModuleGraph(globalObject) == graph)
         return {};
-    auto* asyncContextData = globalObject->m_asyncContextData.get();
+    auto* asyncContextData = globalObject->asyncContextData();
     JSValue previous = asyncContextData->getInternalField(0);
     // From the top of the event loop: the frame the graph's loader runs its modules in.
     JSValue frame = graph && previous.isUndefinedOrNull() ? graph->loader()->asyncContext() : JSValue();
@@ -469,7 +469,7 @@ extern "C" uint32_t Bun__VirtualMachine__replaceEnteredContext(void* bunVM, uint
 
 ErrorHandlerContextScope::ErrorHandlerContextScope(Zig::GlobalObject* globalObject, JSModuleGraph* owner)
     : m_globalObject(globalObject)
-    , m_previous(globalObject->m_asyncContextData.get()->getInternalField(0))
+    , m_previous(globalObject->asyncContextData()->getInternalField(0))
     , m_previousEntered(Bun__VirtualMachine__replaceEnteredContext(globalObject->bunVM(), (owner ? owner->context() : *globalObject->scriptExecutionContext()).identifier()))
 {
     makeContextCurrent(globalObject, owner);
@@ -478,7 +478,7 @@ ErrorHandlerContextScope::ErrorHandlerContextScope(Zig::GlobalObject* globalObje
 ErrorHandlerContextScope::~ErrorHandlerContextScope()
 {
     Bun__VirtualMachine__replaceEnteredContext(m_globalObject->bunVM(), m_previousEntered);
-    m_globalObject->m_asyncContextData.get()->putInternalField(m_globalObject->vm(), 0, m_previous);
+    m_globalObject->asyncContextData()->putInternalField(m_globalObject->vm(), 0, m_previous);
 }
 
 // As makeContextCurrent, for native code coming from the event loop: what it entered is what a
@@ -487,7 +487,7 @@ static JSValue enterContext(Zig::GlobalObject* globalObject, JSModuleGraph* grap
 {
     JSValue previous = makeContextCurrent(globalObject, graph);
     if (previous)
-        noteEnteredFromEventLoop(globalObject, globalObject->m_asyncContextData.get()->getInternalField(0));
+        noteEnteredFromEventLoop(globalObject, globalObject->asyncContextData()->getInternalField(0));
     return previous;
 }
 
@@ -507,7 +507,7 @@ ModuleGraphContextScope::ModuleGraphContextScope(Zig::GlobalObject* globalObject
 
 static void leaveModuleGraphContext(Zig::GlobalObject* globalObject, JSValue previous)
 {
-    globalObject->m_asyncContextData.get()->putInternalField(globalObject->vm(), 0, previous);
+    globalObject->asyncContextData()->putInternalField(globalObject->vm(), 0, previous);
     noteEnteredFromEventLoop(globalObject, previous);
 }
 

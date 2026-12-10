@@ -1764,7 +1764,7 @@ JSC_DEFINE_HOST_FUNCTION(functionQueueMicrotask,
     RETURN_IF_EXCEPTION(scope, {});
 
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    JSC::JSValue asyncContext = globalObject->m_asyncContextData.get()->getInternalField(0);
+    JSC::JSValue asyncContext = globalObject->asyncContextData()->getInternalField(0);
 #if ASSERT_ENABLED
     ASSERT_WITH_MESSAGE(!callback.isEmpty(), "Invalid microtask callback");
 #endif
@@ -3602,7 +3602,7 @@ uint8_t GlobalObject::drainMicrotasks()
     // AsyncLocalStorage frame it installed with enterWith() must not leak into
     // the next one (everything queued runs under the frame it captured).
     if (!vm.entryScope)
-        m_asyncContextData.get()->putInternalField(vm, 0, m_moduleGraphs ? Bun::moduleGraphAsyncContextAtEventLoop(this) : jsUndefined());
+        asyncContextData()->putInternalField(vm, 0, m_moduleGraphs ? Bun::moduleGraphAsyncContextAtEventLoop(this) : jsUndefined());
 
     // The result of the checkpoint when an exception ends it.
     auto endedByException = [&]() -> std::optional<uint8_t> {

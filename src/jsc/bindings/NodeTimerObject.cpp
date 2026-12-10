@@ -27,7 +27,7 @@ static bool call(JSGlobalObject* globalObject, JSValue timerObject, JSValue call
 
     if (auto* wrapper = dynamicDowncast<AsyncContextFrame>(callbackValue)) {
         callbackValue = wrapper->callback.get();
-        asyncContextData = globalObject->m_asyncContextData.get();
+        asyncContextData = globalObject->asyncContextData();
         restoreAsyncContext = asyncContextData->getInternalField(0);
         asyncContextData->putInternalField(vm, 0, wrapper->context.get());
     }

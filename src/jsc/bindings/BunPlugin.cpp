@@ -1434,7 +1434,7 @@ static Vector<JSObject*, 2> factoriesInAsyncContext(Zig::GlobalObject* globalObj
     auto& vm = JSC::getVM(globalObject);
     auto& names = WebCore::builtinNames(vm);
     Vector<JSObject*, 2> factories;
-    for (JSObject* frame = globalObject->m_asyncContextData.get()->getInternalField(0).getObject(); frame;) {
+    for (JSObject* frame = globalObject->asyncContextData()->getInternalField(0).getObject(); frame;) {
         JSValue storage = frame->getDirect(vm, names.storagePublicName());
         if (storage && storage.inherits<JSModuleMock>())
             factories.append(asObject(storage));
@@ -1455,7 +1455,7 @@ static JSValue asyncContextAroundFactoryOf(Zig::GlobalObject* globalObject, JSMo
 {
     auto& vm = JSC::getVM(globalObject);
     auto& names = WebCore::builtinNames(vm);
-    JSValue context = globalObject->m_asyncContextData.get()->getInternalField(0);
+    JSValue context = globalObject->asyncContextData()->getInternalField(0);
     for (JSObject* frame = context.getObject(); frame;) {
         JSValue previous = frame->getDirect(vm, names.prevPublicName());
         if (frame->getDirect(vm, names.storagePublicName()) == JSValue(mock))
@@ -1994,7 +1994,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionModuleMockImportOriginal, (JSC::JSGlobalObjec
     RETURN_IF_EXCEPTION(scope, {});
 #if ENABLE(AOT)
     // Compiled bodies run inside this call. In `bun test` loader jobs run them, outside the factory's frame.
-    auto* asyncContext = defaultGlobalObject(lexicalGlobalObject)->m_asyncContextData.get();
+    auto* asyncContext = defaultGlobalObject(lexicalGlobalObject)->asyncContextData();
     JSValue factoryContext = asyncContext->getInternalField(0);
     if (JSC::getVM(lexicalGlobalObject).hasCompiledCode())
         asyncContext->putInternalField(JSC::getVM(lexicalGlobalObject), 0, asyncContextAroundFactoryOf(defaultGlobalObject(lexicalGlobalObject), mock));
@@ -2183,7 +2183,7 @@ __attribute__((minsize)) JSValue JSModuleMock::callFactory(Zig::GlobalObject* gl
         // The context survives the factory's awaits, so an import() it makes later can still be traced back to it.
         Bun::beginTrackingAsyncContexts(globalObject);
         RETURN_IF_EXCEPTION(scope, {});
-        auto* asyncContext = globalObject->m_asyncContextData.get();
+        auto* asyncContext = globalObject->asyncContextData();
         JSValue previous = asyncContext->getInternalField(0);
         asyncContext->putInternalField(vm, 0, Bun::createAsyncContextFrame(globalObject, this, previous));
         JSValue result = JSC::profiledCall(globalObject, ProfilingReason::API, factoryValue, JSC::getCallData(factoryValue), JSC::jsUndefined(), arguments);
@@ -7579,7 +7579,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionImportActualModule, (JSC::JSGlobalObject * le
         bool mayBeKept = isKeptUnderMockOfHook(globalObject, mock, specifier.key);
         // As in jsFunctionModuleMockImportOriginal(), if the mock's own factory imports by name.
         if (auto factories = factoriesInAsyncContext(globalObject); vm.hasCompiledCode() && !factories.isEmpty() && factories[0] == mock) {
-            auto* asyncContext = globalObject->m_asyncContextData.get();
+            auto* asyncContext = globalObject->asyncContextData();
             JSValue factoryContext = asyncContext->getInternalField(0);
             asyncContext->putInternalField(vm, 0, asyncContextAroundFactoryOf(globalObject, mock));
             JSC::JSPromise* original = importOriginalModule(globalObject, mock, true, callerPath(vm, callframe));

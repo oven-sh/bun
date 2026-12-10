@@ -112,7 +112,7 @@ static void registerPipeReaction(JSGlobalObject* globalObject, JSPromise* promis
 // carrying the current async context, without allocating a promise.
 static void queuePipeReactionJob(JSC::VM& vm, JSGlobalObject* globalObject, JSFunction* handler, JSValue value, JSValue context)
 {
-    JSValue asyncContext = globalObject->m_asyncContextData.get()->getInternalField(0);
+    JSValue asyncContext = globalObject->asyncContextData()->getInternalField(0);
     if (asyncContext.isEmpty())
         asyncContext = jsUndefined();
     QueuedTask task { nullptr, InternalMicrotask::BunPerformMicrotaskJob, 0, globalObject, handler, asyncContext, value, context };

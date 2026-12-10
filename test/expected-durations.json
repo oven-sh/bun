@@ -24,6 +24,10 @@
     "default": 5000,
     "asan": 14000
   },
+  "aot/a-mocked-file-and-a-mocked-file-that-it-imports.test.ts": {
+    "default": 5000,
+    "asan": 14000
+  },
   "aot/a-preloads-mock-after-its-hook-mocked-a-test-files-mock.test.ts": {
     "default": 5000,
     "asan": 14000

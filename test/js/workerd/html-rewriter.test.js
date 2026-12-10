@@ -1164,10 +1164,10 @@ describe("HTMLRewriter", () => {
         stderr: "pipe",
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      // The rewrite itself succeeds; the detached rejection is reported and
-      // takes the process down.
+      // The detached rejection is reported and takes the process down at once,
+      // before the rewrite is done.
       expect({ stdout: stdout.trim(), reported: stderr.includes("detached"), exitCode }).toEqual({
-        stdout: "BODY:<p>ok</p>",
+        stdout: "",
         reported: true,
         exitCode: 1,
       });

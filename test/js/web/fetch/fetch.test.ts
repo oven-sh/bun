@@ -2780,11 +2780,13 @@ describe("fetch should allow duplex", () => {
     const fixture = `
       const net = require("node:net");
       const { Readable } = require("node:stream");
-      const srv = net.createServer(s => s.on("data", () => {}));
-      await new Promise(r => srv.listen(0, "127.0.0.1", r));
       const chunk = Buffer.alloc(16 * 1024, 0x47);
       const rd = new Readable({ read() { this.push(chunk); } });
-      setTimeout(() => rd.destroy(new Error("upstream went away")), 50);
+      const srv = net.createServer(s => {
+        s.once("data", () => setTimeout(() => rd.destroy(new Error("upstream went away")), 50));
+        s.on("data", () => {});
+      });
+      await new Promise(r => srv.listen(0, "127.0.0.1", r));
       let ticks = 0;
       const iv = setInterval(() => { ticks++ }, 25);
       try {

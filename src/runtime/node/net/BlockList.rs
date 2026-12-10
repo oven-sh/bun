@@ -118,12 +118,7 @@ impl BlockList {
         prefix: JsLocal<'_>,
         family: JsLocal<'_>,
     ) -> JsResult<()> {
-        self.add_subnet_from(
-            cx.global(),
-            network.to_js(),
-            prefix.to_js(),
-            family.to_js(),
-        )
+        self.add_subnet_from(cx.global(), network.to_js(), prefix.to_js(), family.to_js())
     }
 
     fn add_subnet_from(

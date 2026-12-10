@@ -18,7 +18,11 @@ async function both(files: Record<string, string>, args: string[]) {
 for (const first of ["nothing", "the package", "its importer"]) {
   for (const mock of ["vi.doMock", "vi.mock"]) {
     test(`${mock}() over the preload's mock of a package, after a test file that loaded ${first}`, async () => {
-      const load = { "nothing": "", "the package": `await import("lib");`, "its importer": `await import("./user.ts");` }[first];
+      const load = {
+        "nothing": "",
+        "the package": `await import("lib");`,
+        "its importer": `await import("./user.ts");`,
+      }[first];
       const { plain, compiled } = await both(
         {
           "setup.ts": `import { vi } from "bun:test";

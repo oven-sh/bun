@@ -90,6 +90,12 @@ impl<'a> Schema<'a> {
         }
     }
 
+    /// Otherwise records are read with models, and with the records of other locales.
+    pub fn is_all_squeezed(self) -> bool {
+        let mut chunks = self.hosts()..self.hosts() + self.0.index_at(1);
+        chunks.all(|part| self.chunk(part).is_squeezed())
+    }
+
     #[inline]
     pub(crate) fn has_only_strings(self, Node(container): Node) -> bool {
         self.0.at(container.into()) & Node::HAS_ONLY_STRINGS != 0

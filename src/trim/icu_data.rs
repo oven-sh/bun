@@ -124,8 +124,9 @@ fn find_read_items(package: Package, flags: &[u32]) -> Option<Vec<bool>> {
         return Some(is_read);
     }
     let bundles = Bundles(package);
-    for index in 0..bundles.locales().count() {
-        for column in FIRST_TREE_COLUMN..FIRST_TREE_COLUMN + TREES.len() {
+    for tree in (0..TREES.len()).filter(|&tree| !bundles.schema(tree).is_all_squeezed()) {
+        let column = FIRST_TREE_COLUMN + tree;
+        for index in 0..bundles.locales().count() {
             let own = package.cell(bundles.locales().get(index).unit, column);
             if *flags.get(own)? != 0 || package.item(own).is_empty() {
                 continue;
@@ -144,7 +145,8 @@ fn find_read_items(package: Package, flags: &[u32]) -> Option<Vec<bool>> {
 pub(crate) mod tests {
     use bun_icu_format::bundles::MAX_LEVELS;
     use bun_icu_format::locales::{Link, Locale};
-    use bun_icu_format::package::LOCALES;
+    use bun_icu_format::package::{FIRST_SCHEMA, LOCALES};
+    use bun_icu_format::schema::Chunk;
 
     use super::*;
 
@@ -181,9 +183,10 @@ pub(crate) mod tests {
         assemble(&filled(0, sizes).collect::<Vec<_>>(), 0..0)
     }
 
-    const FIRST_CELL: usize = LOCALES + 1;
+    const FIRST_CELL: usize = FIRST_SCHEMA + TREES.len();
+    const SQUEEZED_TREE: usize = 3;
 
-    /// Has a unit for each locale, whose cells have three bytes each, and then one more item.
+    /// Has a unit for each locale, whose cells have three bytes each, and then one more item. Each tree has two chunks.
     fn package_of_locales(references: &[usize]) -> Vec<u8> {
         let mut locales = (references.len() as u16).to_le_bytes().to_vec();
         for (unit, &reference) in references.iter().enumerate() {
@@ -198,6 +201,12 @@ pub(crate) mod tests {
         }
         let cells = FIRST_CELL..FIRST_CELL + references.len() * COLUMNS;
         let mut items = vec![Vec::new(), locales];
+        items.resize(FIRST_SCHEMA, Vec::new());
+        items.extend((0..TREES.len()).map(|tree| {
+            let second = if tree == SQUEEZED_TREE { 4 } else { 5 };
+            let words = [0, 2, 4, second, Chunk::IS_SQUEEZED, 1];
+            words.into_iter().flat_map(u16::to_le_bytes).collect()
+        }));
         items.extend(filled(cells.start, &vec![3; cells.len()]));
         items.extend(filled(cells.end, &[16]));
         assemble(&items, cells)
@@ -267,6 +276,7 @@ pub(crate) mod tests {
         };
         let items = [HEADER_SIZE, ALIGNMENT, LOCALES, Locale::WORDS, MAX_LEVELS];
         let columns = [MODEL_COLUMN, FIRST_TREE_COLUMN, COLUMNS];
+        assert_eq!((FIRST_SCHEMA, Chunk::IS_SQUEEZED), (4, 1 << 15));
         let bits = [locale.pack(), REMOVED, TOMBSTONED];
         assert_eq!((&MAGIC, items), (b"BICU", [12, 4, 1, 4, 3]));
         assert_eq!(columns, [0, 1, 7]);
@@ -322,10 +332,11 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn languages_that_a_retained_one_refers_to_keep_their_bytes() {
+    fn languages_that_a_retained_one_refers_to_keep_what_it_copies_from() {
         let package = package_of_locales(&[0, 0, 1, 0]);
         let tombstoned = [cell(0, 0)..cell(2, 0), cell(3, 0)..cell(4, 0)];
-        let expected: Vec<_> = tombstoned[1].clone().collect();
+        let squeezed = [0, 1].map(|unit| cell(unit, FIRST_TREE_COLUMN + SQUEEZED_TREE));
+        let expected: Vec<_> = squeezed.into_iter().chain(tombstoned[1].clone()).collect();
         assert_eq!(emptied(&package, &[], &tombstoned), expected);
     }
 

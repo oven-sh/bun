@@ -184,7 +184,6 @@ const MAJOR: [&str; 8] = ["AUD", "CAD", "CHF", "CNY", "EUR", "GBP", "JPY", "USD"
 /// The code that reads these does little else, so it has no time to win back.
 fn is_squeezed(tree: &str, path: &[&str]) -> bool {
     match (tree, path) {
-        ("", ["calendar", _, "availableFormats" | "intervalFormats", ..] | [.., "dn"]) => false,
         ("curr", ["Currencies" | "CurrencyPlurals", code]) => MAJOR.contains(code),
         ("lang", [_]) => true,
         _ => matches!(tree, "" | "curr" | "unit"),
@@ -256,51 +255,12 @@ fn has_key(tree: &str, path: &[&str]) -> bool {
 fn class_of(tree: &str, path: &[&str], share: usize) -> String {
     let share = ["rare", "some", "many", "most"][share];
     let parts: &[&str] = match (tree, path) {
-        ("", &["calendar", calendar, table]) => &[table, &(calendar == "gregorian").to_string()],
-        (
-            "",
-            &[
-                "calendar",
-                _,
-                table @ ("availableFormats" | "intervalFormats"),
-                _,
-            ],
-        ) => &[table, share],
-        ("", &["calendar", _, "intervalFormats", _, _]) => &["interval"],
-        ("", &["calendar", _, "eras", width, _]) => &["era", width],
-        ("", &["calendar", _, "dayPeriod", _, _, period]) => &["period", period],
-        (
-            "",
-            &[
-                "calendar",
-                _,
-                table @ ("appendItems" | "dayOfMonthNames" | "monthPatterns"),
-                ..,
-            ],
-        ) => &[table, "part"],
-        ("", ["calendar", _, rest @ ..]) => rest,
-        ("", &["fields", field, part]) => &[part, split_once(field, b'-').map_or("", |it| it.1)],
-        ("", &["fields", _, "relative", offset]) => &["relative", offset],
-        ("", &["fields", field, _, _, form]) => &[
-            "relative",
-            form,
-            split_once(field, b'-').map_or("", |it| it.1),
-        ],
-        ("", ["fields", _, rest @ ..]) => rest,
-        ("", &["listPattern", _, part]) => &["list", part],
-        ("", &["NumberElements", _, style, _, _]) => &[style, "power", share],
-        ("", &["NumberElements", _, style, _, _, form]) => &[style, form],
-        ("", ["NumberElements", _, rest @ ..]) => rest,
-        ("", &[table, ..]) => &[table, "part"],
         ("curr", &[table, _]) if table != "CurrencyUnitPatterns" => &[table, share],
         ("curr", &[table, _, ref rest @ ..]) if table != "CurrencyUnitPatterns" => {
             &[table, &rest.join("/")]
         }
         ("lang" | "region", &[table, _]) => &[table, share],
         ("lang", &[table, _, _]) => &[table],
-        ("unit", &[table, _, _]) => &[table, share],
-        ("unit", &[table, _, _, "case", ..]) => &[table, "case"],
-        ("unit", &[table, _, _, form]) => &[table, form],
         ("zone", &[_, zone, ref rest @ ..]) => {
             let kind = split_once(zone, b':').map_or("format", |it| match it.0 {
                 "meta" => "meta",

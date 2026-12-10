@@ -50,7 +50,7 @@ and nothing twice.
 
 | What                                | Form                                                              | Expanded                |
 | ----------------------------------- | ----------------------------------------------------------------- | ----------------------- |
-| Long lists of names, date skeletons | Pieces from a table of the language, copies from a similar one    | In chunks of about 1 KB |
+| Long lists of names                 | Pieces from a table of the language, copies from a similar one    | In chunks of about 1 KB |
 | Other text of locales               | Literal bytes and copies                                          | In chunks of about 1 KB |
 | The root order and the Korean one   | A trie, as in ICU4C                                               | No, but for rare Han    |
 | Other collation data                | Runs of weights, and for each tailoring what it changes           | 32 code points          |
@@ -70,7 +70,7 @@ has not been read, after another call has read from the same list. ICU4C has pai
 lists in the second form takes about 4 MB.
 
 `--trim` removes items (`src/trim/icu_data.rs`, `scripts/build/trim/icu-data.ts`), so files share an item only if they are
-removed together. It keeps the items of each language from which a kept one copies, up to 43 KB each.
+removed together. It keeps the long lists of each language from which a kept one copies, up to 21 KB each.
 
 ## Data from files
 

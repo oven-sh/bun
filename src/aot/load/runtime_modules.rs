@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use bun_ast::Target;
 use bun_builtin_sources::{Archive, Manifest, PartSeenByEveryFile, VIRTUAL_ROOT};
 use bun_core::strings;
-use bun_resolve_builtins::HardcodedModule::BUN_ALIASES;
+use bun_resolve_builtins::HardcodedModule::{BUN_ALIASES, FALLBACK_ALIASES};
 use bun_resolve_builtins::{Alias, Cfg, Module};
 use bun_sema::program::HostModuleId;
 use bun_sema::resolve::{HostResolution, ancestors, parent_directory};
@@ -66,6 +66,8 @@ pub(crate) struct RuntimeModules {
     paths: Vec<Vec<u8>>,
     directories: FxHashMap<Vec<u8>, DirectoryEntries>,
     public_specifiers: Vec<(HostModuleId, &'static [u8])>,
+    /// Names of packages, each with the module that stands in for it where no copy of the package is installed (`Alias::fallback`).
+    names_stood_in_for: Vec<(HostModuleId, &'static [u8])>,
 }
 
 const PACKAGE_JSON: &[u8] = br#"{"name":"bun-runtime-modules"}"#;
@@ -89,6 +91,10 @@ impl RuntimeModules {
             public_specifiers: match omits_builtin_modules {
                 true => Vec::new(),
                 false => collect_public_specifiers(archive.manifest()),
+            },
+            names_stood_in_for: match omits_builtin_modules {
+                true => Vec::new(),
+                false => collect_names_stood_in_for(archive.manifest()),
             },
         }
     }
@@ -201,6 +207,18 @@ impl RuntimeModules {
         after > 0 && position < part.seen[after - 1].1
     }
 
+    /// `resolve_module` for a name that the program hands to a loader where it runs. Whether a copy of a package is installed
+    /// there is not known here, so the module that stands in for the package (`Alias::fallback`) is one that the name may load.
+    pub(crate) fn resolve_module_that_name_may_load(
+        &self,
+        name: &[u8],
+    ) -> Option<RuntimeResolution> {
+        self.resolve_module(name, b"").or_else(|| {
+            let stand_in = Alias::fallback(name, Target::Bun)?;
+            self.resolve_module(stand_in.path.as_bytes(), b"")
+        })
+    }
+
     pub(crate) fn resolve_module(
         &self,
         specifier: &[u8],
@@ -252,13 +270,16 @@ impl RuntimeModules {
             .map(|&(_, specifier)| specifier)
     }
 
+    /// The modules that a name of this shape may load where the program runs.
     pub(crate) fn find_modules(&self, prefix: &[u8], suffix: &[u8]) -> Vec<HostModuleId> {
-        let matches = self.public_specifiers.iter().filter(|(_, specifier)| {
+        let names = (self.public_specifiers.iter()).chain(&self.names_stood_in_for);
+        let matches = names.filter(|(_, specifier)| {
             specifier.len() >= prefix.len() + suffix.len()
                 && specifier.starts_with(prefix)
                 && specifier.ends_with(suffix)
         });
         let mut modules: Vec<HostModuleId> = matches.map(|&(module, _)| module).collect();
+        modules.shared_sort_unstable();
         modules.dedup();
         modules
     }
@@ -367,19 +388,26 @@ fn is_module_of_own_tests(specifier: &[u8], aliases: Cfg) -> bool {
     )
 }
 
+/// The module that a load of `specifier` may get where the program runs. Whether a copy of a package is installed there is not
+/// known here, so this names the module that stands in for the package too (`Alias::fallback`).
 pub(crate) fn find_module_named(specifier: &[u8]) -> Option<RuntimeModule> {
     let specifier = Alias::bun_prefixed_builtin(specifier).unwrap_or(specifier);
-    let alias = Alias::get(specifier, Target::Bun, Cfg::default())?;
+    let alias = Alias::get(specifier, Target::Bun, Cfg::default())
+        .or_else(|| Alias::fallback(specifier, Target::Bun))?;
     table::module_by_specifier(alias.path.as_bytes())
 }
 
 fn resolve_alias(manifest: &Manifest, specifier: &[u8], aliases: Cfg) -> Option<RuntimeResolution> {
     let specifier = Alias::bun_prefixed_builtin(specifier).unwrap_or(specifier);
     let alias = Alias::get(specifier, Target::Bun, aliases)?;
-    Some(match manifest.module_by_specifier(alias.path.as_bytes()) {
+    Some(resolution_of_alias(manifest, alias))
+}
+
+fn resolution_of_alias(manifest: &Manifest, alias: Alias) -> RuntimeResolution {
+    match manifest.module_by_specifier(alias.path.as_bytes()) {
         Some(id) => RuntimeResolution::Module(HostModuleId(id)),
         None => RuntimeResolution::HostValue,
-    })
+    }
 }
 
 fn is_public(module: HostModuleId) -> bool {
@@ -403,6 +431,17 @@ fn collect_public_specifiers(manifest: &Manifest) -> Vec<(HostModuleId, &'static
     }
     specifiers.shared_sort_unstable();
     specifiers
+}
+
+fn collect_names_stood_in_for(manifest: &Manifest) -> Vec<(HostModuleId, &'static [u8])> {
+    let names = FALLBACK_ALIASES.iter();
+    let named = names.filter_map(
+        |&(name, alias)| match resolution_of_alias(manifest, alias) {
+            RuntimeResolution::Module(module) if is_public(module) => Some((module, name)),
+            RuntimeResolution::Module(_) | RuntimeResolution::HostValue => None,
+        },
+    );
+    named.collect()
 }
 
 fn leave_blank(text: &mut [u8]) {
@@ -770,6 +809,11 @@ mod tests {
         assert!(every_module.is_sorted_by(|a, b| a < b));
         let ws = host_module_id(RuntimeModule::Ws);
         assert_eq!(runtime.find_modules(b"ws/lib/", b""), [ws]);
+        // The name of the package, which no program is sure to get the module of the library for, and the two names of that module.
+        let undici = host_module_id(RuntimeModule::InternalUndici);
+        assert_eq!(runtime.find_modules(b"und", b"ici"), [undici]);
+        assert_eq!(runtime.find_modules(b"", b"undici"), [undici]);
+        assert!(!runtime.public_specifiers().any(|name| name == b"undici"));
         let util = host_module_id(RuntimeModule::NodeUtil);
         assert_eq!(runtime.find_modules(b"node:sy", b""), [util]);
         assert!(runtime.find_modules(b"node:fs", b"fs").is_empty());

@@ -434,7 +434,8 @@ const modules = [
   "_http_server",
   "http2",
   "process",
-  "undici",
+  // Bun's builtin undici. The bare name is the package in test/node_modules.
+  "next/dist/compiled/undici",
   "timers",
   "punycode",
   "trace_events",

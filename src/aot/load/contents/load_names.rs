@@ -2,7 +2,7 @@ use std::cell::OnceCell;
 use std::sync::OnceLock;
 
 use bun_ast::Target;
-use bun_resolve_builtins::HardcodedModule::BUN_ALIASES;
+use bun_resolve_builtins::HardcodedModule::{BUN_ALIASES, FALLBACK_ALIASES};
 use bun_resolve_builtins::{Alias, Cfg};
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{
@@ -136,8 +136,12 @@ pub(crate) enum PathAlone {
 const NAMES_OF_TEST_RUNNERS: [&[u8]; 2] = [b"@jest/globals", b"vitest"];
 
 fn may_library_module_begin_with(start: &[u8]) -> bool {
-    let names = BUN_ALIASES.iter().copied().flatten().map(|entry| entry.0);
-    let mut names = names.chain(NAMES_OF_TEST_RUNNERS);
+    let names = BUN_ALIASES
+        .iter()
+        .copied()
+        .flatten()
+        .chain(FALLBACK_ALIASES);
+    let mut names = names.map(|entry| entry.0).chain(NAMES_OF_TEST_RUNNERS);
     names.any(|name| name.starts_with(start))
 }
 
@@ -302,7 +306,10 @@ pub(crate) fn find_library_modules_that_unknown_names_may_stand_for(
 }
 
 pub(crate) fn find_entry_that_require_looks_for(name: &[u8]) -> Option<(&[u8], RuntimeModule)> {
-    let path = Alias::get(name, Target::Bun, Cfg::default())?
+    // Where no copy of a package is installed, `require` of its name looks for the module that stands in for it.
+    let alias = Alias::get(name, Target::Bun, Cfg::default());
+    let path = alias
+        .or_else(|| Alias::fallback(name, Target::Bun))?
         .path
         .as_bytes();
     let key = match path.starts_with(b"node:") {
@@ -443,7 +450,8 @@ fn load_argument_of(kind: ImportSiteKind) -> Option<LoadArgument> {
 }
 
 fn find_module(input: &ScanInput<'_>, atoms: &Interner<'_>, name: Atom) -> Option<RuntimeModule> {
-    match input.runtime_modules.resolve_module(atoms.bytes(name), b"") {
+    let runtime_modules = &input.runtime_modules;
+    match runtime_modules.resolve_module_that_name_may_load(atoms.bytes(name)) {
         Some(RuntimeResolution::Module(module)) => RuntimeModule::from_registry_id(module.0),
         Some(RuntimeResolution::HostValue) | None => None,
     }
@@ -1315,7 +1323,8 @@ impl ContentsScan<'_, '_> {
             if is_key && is_one_word(name) {
                 continue;
             }
-            let found = self.input.runtime_modules.resolve_module(name, b"");
+            let runtime_modules = &self.input.runtime_modules;
+            let found = runtime_modules.resolve_module_that_name_may_load(name);
             let Some(RuntimeResolution::Module(module)) = found else {
                 continue;
             };

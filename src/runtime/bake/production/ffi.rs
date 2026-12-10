@@ -133,6 +133,12 @@ extern "C" fn BakeProdResolve(
     let referrer = a_str.to_utf8();
 
     if resolver::is_package_path(specifier.slice()) {
+        // The bundle keeps this import as written where there was no copy of the package to bundle.
+        if let Some(alias) =
+            bun_resolve_builtins::Alias::fallback(specifier.slice(), bun_ast::Target::Bun)
+        {
+            return BunString::static_(alias.path.as_bytes());
+        }
         let _ = global.throw(format_args!(
             "Non-relative import {} from {} are not allowed in production assets. This is a bug in Bun's bundler",
             bun_core::fmt::quote(specifier.slice()),

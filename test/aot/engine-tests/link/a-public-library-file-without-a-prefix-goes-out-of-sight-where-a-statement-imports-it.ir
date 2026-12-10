@@ -1,4 +1,4 @@
-# import { util } from "undici";  util("a");        and somewhere: require.cache["undici"].exports
+# import { util } from "internal:undici";  util("a");        and somewhere: require.cache["internal:undici"].exports
 # The control of a-public-library-file-that-only-written-requests-name-stays-in-sight.ir: once an import statement has reached a library file whose name begins with neither node: nor bun:,
 # require.cache lists it (Modules::isListedOnceStatementReaches()) and hands out what it gives to whoever reads the entry. No operation of the program names the file there, so the statement itself sends it out.
 # LIBRARY: own
@@ -10,7 +10,7 @@
 layout L0 module=m1 fields=[{key="fetch" declared={type=anything} flags=[IsRequired]}, {key="util" declared={type=anything} flags=[IsRequired]}]
 variable g0 name="util" module=m1 declared={type=anything}
 module m0 path="main.js" displayPath="main.js" body=f0 requests=[{target=m1 completes=true}]
-module m1 path="undici" displayPath="undici" kind=RuntimeSource exportRule=RuntimeModule requireResult=DefaultExport runtimeModule=Undici body=f1 syntheticExports=[{name="util" variable=g0 isKnownMember=true}]
+module m1 path="internal:undici" displayPath="internal:undici" kind=RuntimeSource exportRule=RuntimeModule requireResult=DefaultExport runtimeModule=InternalUndici body=f1 syntheticExports=[{name="util" variable=g0 isKnownMember=true}]
 entry module=m0
 function f0 module=m0 kind=Module thisType={type=anything} results=[{type=anything}] {
   b0():

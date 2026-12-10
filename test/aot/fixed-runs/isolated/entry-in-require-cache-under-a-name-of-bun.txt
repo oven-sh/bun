@@ -17,14 +17,14 @@ test("an entry under one of Bun's own names", async () => {
   const entry = { exports: { fake: "sqlite" } };
   require.cache["bun:sqlite"] = entry;
   require.cache.ws = { exports: { fake: "ws" } };
-  require.cache[require.resolve("undici")] = { exports: { fake: "undici" } };
+  require.cache[require.resolve("node-fetch")] = { exports: { fake: "node-fetch" } };
   console.log("| CASE stored:", require("bun:sqlite") === entry.exports, required.seen());
   console.log("| CASE imports:", typeof Database, typeof (await import("bun:sqlite")).Database);
   const name = "bun:sqlite";
   console.log("| CASE by a name:", require(name).fake, import.meta.require("bun:sqlite").fake);
   delete require.cache["bun:sqlite"];
   delete require.cache.ws;
-  delete require.cache.undici;
+  delete require.cache["node-fetch"];
   console.log("| CASE deleted:", typeof require("bun:sqlite").Database, required.seen());
   require.cache.bun = { exports: { fake: "bun" } };
   console.log("| CASE bun:", require("bun").fake, typeof require("bun").file);
@@ -32,6 +32,6 @@ test("an entry under one of Bun's own names", async () => {
 #### package.json
 {}
 #### src/required.cjs
-exports.seen = () => [require("bun:sqlite").fake, require("ws").fake, require("undici").fake].join();
+exports.seen = () => [require("bun:sqlite").fake, require("ws").fake, require("node-fetch").fake].join();
 #### tsconfig.json
 {}

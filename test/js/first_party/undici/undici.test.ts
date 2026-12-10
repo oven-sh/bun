@@ -1,8 +1,21 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { autoInstallTempDir, bunEnv, bunExe, tempDir } from "harness";
 import diagnosticsChannel from "node:diagnostics_channel";
+import { builtinModules, createRequire, isBuiltin } from "node:module";
+import { join } from "node:path";
 import { Readable } from "node:stream";
-// @ts-ignore undici 5's types don't declare ping()
-import { ping, request, errors as undiciErrors, fetch as undiciFetch, WebSocket as UndiciWebSocket } from "undici";
+import { pathToFileURL } from "node:url";
+// The package: test/node_modules has undici 5.20.0.
+import * as installed from "undici";
+// Bun's builtin module. The bare name is the package in test/node_modules; this name is the builtin wherever it is imported.
+// @ts-ignore no types
+import {
+  ping,
+  request,
+  errors as undiciErrors,
+  fetch as undiciFetch,
+  WebSocket as UndiciWebSocket,
+} from "next/dist/compiled/undici";
 
 import { createServer } from "../../../http-test-server";
 
@@ -751,6 +764,269 @@ describe.concurrent("WebSocket ping", () => {
       expect(() => ping(ws, Buffer.alloc(125))).not.toThrow();
     } finally {
       ws.close();
+    }
+  });
+});
+
+// `undici` names the package where the importer resolves a copy of it, as in Node.js, and Bun's builtin module where it
+// resolves none. https://github.com/oven-sh/bun/issues/50390
+describe("the name undici", () => {
+  async function run(cwd: string, args: string[], env: Record<string, string> = {}) {
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), ...args],
+      cwd,
+      env: { ...bunEnv, ...env },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout: stdout.trim().split(/\r?\n/), stderr, exitCode };
+  }
+
+  const packageThatSays = (marker: string) => ({
+    "package.json": JSON.stringify({ name: "undici", version: "99.0.0", main: "index.js" }),
+    "index.js": `module.exports = { marker: ${JSON.stringify(marker)} };`,
+  });
+
+  describe("with a copy installed", () => {
+    // miniflare reaches workerd this way.
+    it("fetch() sends the request through the dispatcher that it is given", async () => {
+      const serve = (name: string) =>
+        Bun.serve({
+          port: 0,
+          hostname: "127.0.0.1",
+          fetch: request => new Response(`${name} server, ${new URL(request.url).pathname}`),
+        });
+      await using written = serve("written");
+      await using other = serve("other");
+      const agent = new installed.Agent();
+      let calls = 0;
+      class ToTheOtherServer extends installed.Dispatcher {
+        dispatch(options: any, handler: any) {
+          calls++;
+          if (String(options.origin) === written.url.origin) options.origin = other.url.origin;
+          return agent.dispatch(options, handler);
+        }
+      }
+      try {
+        const response = await installed.fetch(written.url.origin + "/hello", { dispatcher: new ToTheOtherServer() });
+        expect({ status: response.status, body: await response.text(), calls }).toEqual({
+          status: 200,
+          body: "other server, /hello",
+          calls: 1,
+        });
+      } finally {
+        await agent.close();
+      }
+    });
+
+    it("import, import() and require() load the same module", async () => {
+      const byImport = await import("undici");
+      expect(byImport.Agent).toBe(installed.Agent);
+      expect(require("undici").Agent).toBe(installed.Agent);
+      expect(createRequire(import.meta.url)("undici").Agent).toBe(installed.Agent);
+      expect(typeof installed.Agent.prototype.dispatch).toBe("function");
+    });
+
+    it("resolves to the file of the package", () => {
+      const file = require.resolve("undici");
+      expect(file).toEndWith(join("node_modules", "undici", "index.js"));
+      expect({
+        importMeta: import.meta.resolve("undici"),
+        resolveSync: Bun.resolveSync("undici", import.meta.dir),
+        paths: require.resolve("undici", { paths: [import.meta.dir] }),
+        created: createRequire(import.meta.url).resolve("undici"),
+      }).toEqual({
+        importMeta: pathToFileURL(file).href,
+        resolveSync: file,
+        paths: file,
+        created: file,
+      });
+    });
+
+    it("is not the name of a builtin module", () => {
+      expect({
+        isBuiltin: isBuiltin("undici"),
+        listed: builtinModules.includes("undici"),
+        getBuiltinModule: process.getBuiltinModule("undici"),
+        lookupPaths: Array.isArray(require.resolve.paths("undici")),
+      }).toEqual({ isBuiltin: false, listed: false, getBuiltinModule: undefined, lookupPaths: true });
+    });
+
+    it("next/dist/compiled/undici is Bun's builtin module", async () => {
+      const builtin = require("next/dist/compiled/undici");
+      expect(require.resolve("next/dist/compiled/undici")).toBe("internal:undici");
+      expect(builtin.Response).toBe(Response);
+      expect(builtin.Agent).not.toBe(installed.Agent);
+      expect((await import("next/dist/compiled/undici")).Agent).toBe(builtin.Agent);
+    });
+
+    it.concurrent("each importer loads the copy that it resolves", async () => {
+      using dir = tempDir("undici-per-importer", {
+        "node_modules/undici": packageThatSays("of the project"),
+        "node_modules/nests/node_modules/undici": packageThatSays("of nests"),
+        "node_modules/nests/index.js": `module.exports = require("undici").marker;`,
+        "node_modules/shares/index.js": `module.exports = require("undici").marker;`,
+        "main.mjs": `
+          import { marker } from "undici";
+          import nests from "nests";
+          import shares from "shares";
+          console.log([marker, nests, shares, (await import("undici")).marker].join());
+        `,
+      });
+      expect(await run(String(dir), ["main.mjs"])).toEqual({
+        stdout: ["of the project,of nests,of the project,of the project"],
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    it.concurrent('"imports" of package.json that names it loads the package', async () => {
+      using dir = tempDir("undici-imports-installed", {
+        "package.json": JSON.stringify({ name: "app", imports: { "#http": "undici" } }),
+        "node_modules/undici": packageThatSays("installed"),
+        "main.mjs": `
+          import http from "#http";
+          console.log(http.marker, require("#http") === http);
+        `,
+      });
+      expect(await run(String(dir), ["main.mjs"])).toEqual({ stdout: ["installed true"], stderr: "", exitCode: 0 });
+    });
+
+    it.concurrent("an onResolve plugin is asked for it", async () => {
+      using dir = tempDir("undici-plugin", {
+        "node_modules/undici": packageThatSays("installed"),
+        "other.js": `module.exports = { marker: "of the plugin" };`,
+        "main.mjs": `
+          Bun.plugin({
+            name: "replaces undici",
+            setup(build) {
+              build.onResolve({ filter: /^undici$/ }, () => ({ path: import.meta.dir + "/other.js" }));
+            },
+          });
+          console.log((await import("undici")).marker, require("undici").marker);
+        `,
+      });
+      expect(await run(String(dir), ["main.mjs"])).toEqual({
+        stdout: ["of the plugin of the plugin"],
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    it.concurrent("BUN_FEATURE_FLAG_DISABLE_INSTALLED_UNDICI=1 loads Bun's builtin module", async () => {
+      using dir = tempDir("undici-flag", {
+        "node_modules/undici": packageThatSays("installed"),
+        "main.mjs": `
+          import * as undici from "undici";
+          const builtin = require("next/dist/compiled/undici");
+          console.log(undici.Agent === builtin.Agent, require("undici") === builtin, require.resolve("undici"));
+        `,
+      });
+      expect(await run(String(dir), ["main.mjs"], { BUN_FEATURE_FLAG_DISABLE_INSTALLED_UNDICI: "1" })).toEqual({
+        stdout: ["true true internal:undici"],
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+  });
+
+  describe("with no copy installed", () => {
+    it.concurrent("is Bun's builtin module", async () => {
+      using dir = tempDir("undici-builtin", {
+        "main.cjs": `
+          const undici = require("undici");
+          const key = require.resolve("undici");
+          console.log(key, undici === require("next/dist/compiled/undici"), require(key) === undici, undici.Response === Response);
+        `,
+        "main.mjs": `
+          import undici, { request } from "undici";
+          const byImport = await import("undici");
+          console.log(import.meta.resolve("undici"), Bun.resolveSync("undici", import.meta.dir), byImport.request === request, require("undici") === undici);
+        `,
+      });
+      expect(await run(String(dir), ["main.cjs"])).toEqual({
+        stdout: ["internal:undici true true true"],
+        stderr: "",
+        exitCode: 0,
+      });
+      expect(await run(String(dir), ["main.mjs"])).toEqual({
+        stdout: ["internal:undici internal:undici true true"],
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    it.concurrent("the importer that resolves a copy loads it, and the others load the builtin", async () => {
+      using dir = tempDir("undici-nested-alone", {
+        "node_modules/nests/node_modules/undici": packageThatSays("of nests"),
+        "node_modules/nests/index.js": `module.exports = require("undici").marker;`,
+        "main.cjs": `console.log(require.resolve("undici"), require("nests"));`,
+      });
+      expect(await run(String(dir), ["main.cjs"])).toEqual({
+        stdout: ["internal:undici of nests"],
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    it.concurrent('"imports" of package.json that names it loads the builtin', async () => {
+      using dir = tempDir("undici-imports-builtin", {
+        "package.json": JSON.stringify({ name: "app", imports: { "#http": "undici" } }),
+        "main.mjs": `
+          import http from "#http";
+          console.log(import.meta.resolve("#http"), http === require("next/dist/compiled/undici"));
+        `,
+      });
+      expect(await run(String(dir), ["main.mjs"])).toEqual({
+        stdout: ["internal:undici true"],
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    // A folder with no node_modules above it: there `bun run` installs what a program imports and the project does not have.
+    for (const install of ["--install=auto", "--install=fallback", "--install=force"]) {
+      it.concurrent(`${install} downloads nothing for it`, async () => {
+        const requests: string[] = [];
+        await using registry = Bun.serve({
+          port: 0,
+          hostname: "127.0.0.1",
+          fetch(request) {
+            requests.push(new URL(request.url).pathname);
+            return new Response("not found", { status: 404 });
+          },
+        });
+        using dir = autoInstallTempDir("undici-no-install", {
+          "bunfig.toml": `[install]\nregistry = "http://127.0.0.1:${registry.port}/"\n`,
+          "main.cjs": `
+            console.log(require.resolve("undici"), typeof require("undici").request);
+            try {
+              require("a-package-that-is-not-there");
+            } catch (error) {
+              console.log(error.code);
+            }
+          `,
+        });
+        const cache = { BUN_INSTALL_CACHE_DIR: join(String(dir), ".bun-cache") };
+        const { stdout, exitCode } = await run(String(dir), [install, "main.cjs"], cache);
+        expect({ stdout, exitCode }).toEqual({ stdout: ["internal:undici function", "MODULE_NOT_FOUND"], exitCode: 0 });
+        // The registry is asked for the other package, so it would have been asked for this one.
+        expect([...new Set(requests)]).toEqual(["/a-package-that-is-not-there"]);
+      });
+    }
+
+    // `bun undici` names a script or a file, and never a module.
+    for (const args of [["undici"], ["run", "undici"]]) {
+      it.concurrent(`\`bun ${args.join(" ")}\` does not run the builtin`, async () => {
+        using dir = tempDir("undici-entry", { "package.json": JSON.stringify({ name: "app" }) });
+        const missing = await run(String(dir), args);
+        expect(missing.stderr).toContain('Script not found "undici"');
+        expect(missing.exitCode).toBe(1);
+
+        await Bun.write(join(String(dir), "undici.js"), `console.log("the file");`);
+        expect(await run(String(dir), args)).toEqual({ stdout: ["the file"], stderr: "", exitCode: 0 });
+      });
     }
   });
 });

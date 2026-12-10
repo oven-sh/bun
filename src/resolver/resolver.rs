@@ -1622,10 +1622,47 @@ impl<'a> Resolver<'a> {
                 ResultUnion::Failure(e)
             }
             ResultUnion::NotFound => {
+                if let Some(builtin) = this.builtin_in_place_of_package(import_path, kind) {
+                    let _ = this.flush_debug_logs(FlushMode::Success);
+                    return ResultUnion::Success(Result {
+                        import_kind: kind,
+                        path_pair: PathPair {
+                            primary: builtin,
+                            secondary: None,
+                        },
+                        module_type: options::ModuleType::Cjs,
+                        primary_side_effects_data: SideEffects::NoSideEffectsPureData,
+                        // An executable holds the answer: where it runs, another project's copy is not its own.
+                        flags: match this.opts.compile {
+                            true => ResultFlags::IS_EXTERNAL | ResultFlags::REWRITE_IMPORT_PATH,
+                            false => ResultFlags::IS_EXTERNAL,
+                        },
+                        ..Default::default()
+                    });
+                }
                 let _ = this.flush_debug_logs(FlushMode::Fail);
                 ResultUnion::NotFound
             }
         }
+    }
+
+    /// The builtin module that `import "undici"` gets where no copy of the package resolves (`HardcodedAlias::fallback`).
+    /// An entry point or a CSS rule names a file.
+    #[cold]
+    fn builtin_in_place_of_package(
+        &self,
+        import_path: &[u8],
+        kind: ast::ImportKind,
+    ) -> Option<Path> {
+        let alias = HardcodedAlias::fallback(import_path, self.opts.target)?;
+        matches!(
+            kind,
+            ast::ImportKind::Stmt
+                | ast::ImportKind::Require
+                | ast::ImportKind::Dynamic
+                | ast::ImportKind::RequireResolve
+        )
+        .then(|| Path::init(alias.path.as_bytes()))
     }
 
     pub fn resolve<'r>(
@@ -2726,7 +2763,9 @@ impl<'a> Resolver<'a> {
 
         let source_dir_info = dir_info;
         let mut any_node_modules_folder = false;
-        let use_node_module_resolver = global_cache != GlobalCache::force;
+        // A builtin stands in for the package (`HardcodedAlias::fallback`) only where no copy is installed, so look.
+        let use_node_module_resolver = global_cache != GlobalCache::force
+            || HardcodedAlias::fallback(import_path, this.opts.target).is_some();
 
         // Then check for the package in any enclosing "node_modules" directories
         // or in the package root directory if it's a self-reference
@@ -2980,6 +3019,8 @@ impl<'a> Resolver<'a> {
             && strings::is_npm_package_name(esm_ref.name)
             // `require("a/b\\c")` misses what the project has under `a/b/c`.
             && (cfg!(windows) || !strings::contains_char(as_path, b'\\'))
+            // A builtin stands in for this package: nothing is downloaded.
+            && HardcodedAlias::fallback(import_path, this.opts.target).is_none()
         {
             let esm = esm_ref.with_auto_version();
             'load_module_from_cache: {
@@ -4870,7 +4911,7 @@ impl<'a> Resolver<'a> {
                 }
             }
 
-            return this.load_node_modules(
+            let status = this.load_node_modules(
                 &esm_resolution.path,
                 kind,
                 dir_info,
@@ -4878,6 +4919,20 @@ impl<'a> Resolver<'a> {
                 WrittenIn::ImportsField,
                 out,
             );
+            if matches!(status, MatchStatus::NotFound)
+                && let Some(builtin) = this.builtin_in_place_of_package(&esm_resolution.path, kind)
+            {
+                *out = MatchResult {
+                    path_pair: PathPair {
+                        primary: builtin,
+                        secondary: None,
+                    },
+                    is_external: true,
+                    ..Default::default()
+                };
+                return MatchStatus::Success;
+            }
+            return status;
         }
 
         this.handle_esm_resolution(

@@ -22,7 +22,8 @@ it("undici", () => {
     globalThis.URLSearchParams =
       42 as any;
 
-  const undici = require("undici");
+  // Bun's builtin module. The bare name is the package in test/node_modules.
+  const undici = require("next/dist/compiled/undici");
   expect(undici).toBeDefined();
   expect(undici.Response).toBe(Response);
   expect(undici.Request).toBe(Request);

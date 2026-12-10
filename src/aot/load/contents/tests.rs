@@ -2184,14 +2184,15 @@ fn load_says_whether_the_build_knows_its_name() {
 
 #[test]
 fn unknown_name_load_keeps_library_modules_written_as_values() {
-    let writes = r#"console.log({ kind: "node:dgram" }, `zlib`, "node:dgram");
+    // "undici" is the name of a package. Where the program runs without a copy of it, the name loads the module of the library.
+    let writes = r#"console.log({ kind: "node:dgram" }, `zlib`, "node:dgram", "undici");
 export const os = { os: 1 }.os;"#;
     for (loads, are_held) in [("require(process.argv[2]);", true), ("", false)] {
         let main = format!("import \"./writes.ts\";\n{loads}\n");
         let project = executable(&[("main.ts", &main), ("writes.ts", writes)]);
         load(&project, |loaded| {
             let files = files_of(loaded);
-            let mut written = [NodeDgram, NodeZlib];
+            let mut written = [NodeDgram, NodeZlib, RuntimeModule::InternalUndici];
             written.sort_unstable_by_key(|module| module.registry_id());
             let names = &contents_of(files, "writes.ts").names;
             assert_eq!(names.written_as_values, written);

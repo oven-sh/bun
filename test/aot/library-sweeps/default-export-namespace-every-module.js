@@ -69,7 +69,7 @@ import default65, * as namespace65 from "node:vm";
 import default66, * as namespace66 from "node:wasi";
 import default67, * as namespace67 from "node:worker_threads";
 import default68, * as namespace68 from "node:zlib";
-import default69, * as namespace69 from "undici";
+import default69, * as namespace69 from "internal:undici";
 import default70, * as namespace70 from "utf-8-validate";
 import default71, * as namespace71 from "ws";
 
@@ -160,6 +160,6 @@ describe("node:vm", default65, namespace65, namespace65.default, require("node:v
 describe("node:wasi", default66, namespace66, namespace66.default, require("node:wasi"), await import("node:wasi"));
 describe("node:worker_threads", default67, namespace67, namespace67.default, require("node:worker_threads"), await import("node:worker_threads"));
 describe("node:zlib", default68, namespace68, namespace68.default, require("node:zlib"), await import("node:zlib"));
-describe("undici", default69, namespace69, namespace69.default, require("undici"), await import("undici"));
+describe("internal:undici", default69, namespace69, namespace69.default, require("internal:undici"), await import("internal:undici"));
 describe("utf-8-validate", default70, namespace70, namespace70.default, require("utf-8-validate"), await import("utf-8-validate"));
 describe("ws", default71, namespace71, namespace71.default, require("ws"), await import("ws"));

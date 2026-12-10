@@ -22,7 +22,8 @@ const named = [
   "bun:ffi",
   "bun:jsc",
   "bun:sqlite",
-  "undici",
+  // Bun's own undici. The bare name is the package in test/node_modules.
+  "next/dist/compiled/undici",
   "ws",
 ];
 const modules = [...new Set(named)].filter(name => !leftOut.has(name)).sort();

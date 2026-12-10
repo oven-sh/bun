@@ -24,7 +24,11 @@ export const helperModules: { id: number; path: string; specifier: string; sourc
   },
 ];
 
-const thirdPartySpecifiers: Record<string, string> = { "thirdparty/vercel_fetch.js": "@vercel/fetch" };
+const thirdPartySpecifiers: Record<string, string> = {
+  "thirdparty/vercel_fetch.js": "@vercel/fetch",
+  // "undici" names the package: an installed copy of it wins (HardcodedModule.rs `Alias::fallback`).
+  "thirdparty/undici.ts": "internal:undici",
+};
 
 export function specifierOf(file: string): string | undefined {
   if (file === "internal-for-testing.ts") return "bun:internal-for-testing";

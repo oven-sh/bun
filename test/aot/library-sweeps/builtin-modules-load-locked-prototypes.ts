@@ -10,7 +10,7 @@ import * as performanceHooks from "node:perf_hooks";
 // @ts-ignore
 import nodeFetch, { Headers as NodeFetchHeaders, Request as NodeFetchRequest, Response as NodeFetchResponse } from "node-fetch";
 // @ts-ignore
-import * as undici from "undici";
+import * as undici from "next/dist/compiled/undici";
 
 const lines: string[] = [];
 const say = (label: string, value: unknown) => lines.push(label + ": " + JSON.stringify(value));

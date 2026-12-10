@@ -377,6 +377,63 @@ error: Hello World`,
       },
     },
   });
+  // `undici` names the package where a copy of it is installed, and Bun's builtin module where none is.
+  const undiciThatSays = (marker: string) => ({
+    "/node_modules/undici/package.json": JSON.stringify({ name: "undici", version: "99.0.0", main: "index.js" }),
+    "/node_modules/undici/index.js": `module.exports = { marker: ${JSON.stringify(marker)} };`,
+  });
+  itBundled("bun/UndiciIsBundledWhereItIsInstalled", {
+    target: "bun",
+    files: {
+      "/entry.js": /* js */ `
+        import { marker } from "undici";
+        console.log(marker, require("undici").marker);
+      `,
+      ...undiciThatSays("bundled"),
+    },
+    runtimeFiles: undiciThatSays("found where the bundle runs"),
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js")).not.toContain(`"undici"`);
+    },
+    run: { stdout: "bundled bundled" },
+  });
+  itBundled("bun/UndiciIsLeftToRunTimeWhereItIsNotInstalled", {
+    target: "bun",
+    files: {
+      "/entry.js": /* js */ `
+        import { request } from "undici";
+        console.log(typeof request, require.resolve("undici"));
+      `,
+    },
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js")).toContain(`from "undici"`);
+    },
+    run: { stdout: "function internal:undici" },
+  });
+  itBundled("bun/UndiciLeftToRunTimeIsTheCopyInstalledThere", {
+    target: "bun",
+    files: {
+      "/entry.js": /* js */ `
+        import { marker } from "undici";
+        console.log(marker);
+      `,
+    },
+    runtimeFiles: undiciThatSays("found where the bundle runs"),
+    run: { stdout: "found where the bundle runs" },
+  });
+  // An executable holds the answer: the copy of a project that it runs in is not its own.
+  itBundled("bun/UndiciInExecutableIsBuiltinWhereItIsNotInstalled", {
+    backend: "cli",
+    compile: true,
+    files: {
+      "/entry.js": /* js */ `
+        const undici = require("undici");
+        console.log(typeof undici.request, undici.marker, require.resolve("undici"));
+      `,
+    },
+    runtimeFiles: undiciThatSays("found where the executable runs"),
+    run: { setCwd: true, stdout: "function undefined internal:undici" },
+  });
   if (Bun.version.startsWith("1.4") || Bun.version.startsWith("1.3") || Bun.version.startsWith("1.2")) {
     for (const backend of ["api", "cli"] as const) {
       itBundled("bun/ExportsConditionsDevelopment" + backend.toUpperCase(), {

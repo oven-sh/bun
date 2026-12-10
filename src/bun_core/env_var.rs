@@ -297,6 +297,8 @@ pub mod feature_flag {
     // it faults instead.
     new_feature_flag!(pub BUN_FEATURE_FLAG_DISABLE_EPOLL_PWAIT2, "BUN_FEATURE_FLAG_DISABLE_EPOLL_PWAIT2", {});
     new_feature_flag!(pub BUN_FEATURE_FLAG_DISABLE_INSTALL_INDEX, "BUN_FEATURE_FLAG_DISABLE_INSTALL_INDEX", {});
+    // `undici` is Bun's builtin module even where the package is installed, as before Bun 1.5.
+    new_feature_flag!(pub BUN_FEATURE_FLAG_DISABLE_INSTALLED_UNDICI, "BUN_FEATURE_FLAG_DISABLE_INSTALLED_UNDICI", {});
     // Disable streaming tarball extraction in `bun install`. When disabled,
     // the whole .tgz is buffered in memory before being decompressed and
     // extracted. Useful for bisecting streaming-specific bugs.

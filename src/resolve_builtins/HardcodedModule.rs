@@ -121,7 +121,7 @@ pub enum HardcodedModule {
     NodeWorkerThreads,
     #[strum(serialize = "node:punycode")]
     NodePunycode,
-    #[strum(serialize = "undici")]
+    #[strum(serialize = "internal:undici")]
     Undici,
     #[strum(serialize = "ws")]
     Ws,
@@ -300,7 +300,7 @@ bun_core::comptime_string_map! {
 
         b"node-fetch" => HardcodedModule::NodeFetch,
         b"isomorphic-fetch" => HardcodedModule::IsomorphicFetch,
-        b"undici" => HardcodedModule::Undici,
+        b"internal:undici" => HardcodedModule::Undici,
         b"ws" => HardcodedModule::Ws,
         b"@vercel/fetch" => HardcodedModule::VercelFetch,
         b"utf-8-validate" => HardcodedModule::Utf8Validate,
@@ -750,7 +750,8 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
     entry!("@vercel/fetch"),
     entry!("isomorphic-fetch"),
     entry!("node-fetch"),
-    entry!("undici"),
+    // The key of the module that `FALLBACK_ALIASES` answers "undici" with.
+    entry!("internal:undici"),
     entry!("utf-8-validate"),
     entry!("ws"),
     (
@@ -797,7 +798,7 @@ const BUN_EXTRA_ALIAS_KVS: &[AliasKv] = &[
     (
         b"next/dist/compiled/undici",
         Alias {
-            path: zstr!("undici"),
+            path: zstr!("internal:undici"),
             tag: import_record::Tag::Builtin,
             node_builtin: false,
             node_only_prefix: false,
@@ -916,12 +917,38 @@ fn build_alias_map(tables: &[&[AliasKv]]) -> bun_collections::HashMap<&'static [
     map
 }
 
+/// Packages that a builtin stands in for where the importer resolves no copy of them (`Alias::fallback`).
+/// They are no rows of the tables above: a copy in `node_modules` wins, as in Node.js.
+pub const FALLBACK_ALIASES: &[AliasKv] = &[(
+    b"undici",
+    Alias {
+        path: zstr!("internal:undici"),
+        tag: import_record::Tag::Builtin,
+        node_builtin: false,
+        node_only_prefix: false,
+    },
+)];
+
+/// `BUN_FEATURE_FLAG_DISABLE_INSTALLED_UNDICI=1` is Bun 1.4's rule: "undici" is the builtin, whatever is installed.
+/// It makes the name a row of the table once, so that no lookup reads the flag.
+fn build_bun_alias_map(tables: &[&[AliasKv]]) -> bun_collections::HashMap<&'static [u8], Alias> {
+    let mut map = build_alias_map(tables);
+    if bun_core::env_var::feature_flag::BUN_FEATURE_FLAG_DISABLE_INSTALLED_UNDICI::get()
+        .unwrap_or(false)
+    {
+        for (name, alias) in FALLBACK_ALIASES {
+            map.insert(*name, *alias);
+        }
+    }
+    map
+}
+
 static NODE_ALIAS_MAP: std::sync::LazyLock<bun_collections::HashMap<&'static [u8], Alias>> =
     std::sync::LazyLock::new(|| build_alias_map(NODE_ALIASES));
 static BUN_ALIAS_MAP: std::sync::LazyLock<bun_collections::HashMap<&'static [u8], Alias>> =
-    std::sync::LazyLock::new(|| build_alias_map(BUN_ALIASES));
+    std::sync::LazyLock::new(|| build_bun_alias_map(BUN_ALIASES));
 static BUN_TEST_ALIAS_MAP: std::sync::LazyLock<bun_collections::HashMap<&'static [u8], Alias>> =
-    std::sync::LazyLock::new(|| build_alias_map(BUN_TEST_ALIASES));
+    std::sync::LazyLock::new(|| build_bun_alias_map(BUN_TEST_ALIASES));
 
 #[inline]
 fn lookup(
@@ -939,6 +966,15 @@ pub struct Cfg {
 impl Alias {
     pub fn has(name: &[u8], target: Target, cfg: Cfg) -> bool {
         Self::get(name, target, cfg).is_some()
+    }
+
+    /// The builtin that stands in for the package `name` where the importer resolves no copy of it.
+    pub fn fallback(name: &[u8], target: Target) -> Option<Alias> {
+        if !target.is_bun() {
+            return None;
+        }
+        let mut stand_ins = FALLBACK_ALIASES.iter();
+        stand_ins.find(|entry| entry.0 == name).map(|entry| entry.1)
     }
 
     pub fn get(name: &[u8], target: Target, cfg: Cfg) -> Option<Alias> {

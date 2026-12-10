@@ -320,8 +320,9 @@ describe("fetch() releases a string body when it ends before it queues a request
     ["Bun.fetch", `Bun.fetch(${refused})`],
     ["FetchSession.fetch", `session.fetch(${refused})`, `const session = new Bun.FetchSession();`],
     ["node-fetch", `nodeFetch(${refused})`, `const nodeFetch = require("node-fetch");`],
-    ["undici fetch", `undici.fetch(${refused})`, `const undici = require("undici");`],
-    ["undici request", `undici.request(${refused})`, `const undici = require("undici");`],
+    // Bun's builtin module: the bare name is the package in test/node_modules.
+    ["undici fetch", `undici.fetch(${refused})`, `const undici = require("next/dist/compiled/undici");`],
+    ["undici request", `undici.request(${refused})`, `const undici = require("next/dist/compiled/undici");`],
     ["String object body", `fetch("ftp://127.0.0.1:1/", { method: "POST", body: new String(body) })`],
     ["Request that carries the body", `fetch(new Request(${refused}))`],
     ["init object as the first argument", `fetch({ url: "ftp://127.0.0.1:1/", method: "POST", body })`],

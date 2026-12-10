@@ -10,7 +10,7 @@ use bun_jsc::bindgen::JsScope;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_paths::to_native_in_place;
 use bun_resolve_builtins::Alias;
-use bun_resolve_builtins::HardcodedModule::BUN_ALIASES;
+use bun_resolve_builtins::HardcodedModule::{BUN_ALIASES, FALLBACK_ALIASES};
 use bun_sema::atom::{Atom, Interner};
 use bun_sema::check::aot::FileOrigin;
 use bun_sema::fold::{
@@ -183,14 +183,22 @@ impl CodeHost for DiskWithBuiltinModules {
     }
 
     fn find_runtime_modules(&self, prefix: &[u8], suffix: &[u8]) -> Vec<HostResolution> {
-        let specifiers = BUN_ALIASES.iter().copied().flatten().map(|entry| entry.0);
-        specifiers
-            .filter(|specifier| {
+        // A computed name may spell a package that a builtin stands in for, and that one is under the name of the builtin.
+        let rows = BUN_ALIASES
+            .iter()
+            .copied()
+            .flatten()
+            .map(|entry| (entry.0, entry.0));
+        let stand_ins = FALLBACK_ALIASES
+            .iter()
+            .map(|entry| (entry.0, entry.1.path.as_bytes()));
+        rows.chain(stand_ins)
+            .filter(|(specifier, _)| {
                 specifier.len() >= prefix.len() + suffix.len()
                     && specifier.starts_with(prefix)
                     && specifier.ends_with(suffix)
             })
-            .map(|specifier| self.resolve_runtime_module(specifier))
+            .map(|(_, name)| self.resolve_runtime_module(name))
             .filter(|resolution| *resolution != HostResolution::Unclaimed)
             .collect()
     }

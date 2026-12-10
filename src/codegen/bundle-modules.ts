@@ -270,10 +270,18 @@ function idToPublicSpecifierOrEnumName(id: string) {
     return "bun:" + id.slice(4).replaceAll(".", "/");
   } else if (id.startsWith("internal/")) {
     return "internal:" + id.slice(9).replaceAll(".", "/");
+  } else if (id === "thirdparty/undici") {
+    // Not the package's name: that one resolves to an installed copy first (HardcodedModule.rs `Alias::fallback`).
+    return "internal:undici";
   } else if (id.startsWith("thirdparty/")) {
     return id.slice(11).replaceAll(".", "/");
   }
   return idToEnumName(id);
+}
+
+/** What a stack trace or an error message calls the module with this key. */
+function nameInMessages(key: string) {
+  return key === "internal:undici" ? "undici" : key;
 }
 
 const functions = await bundleBuiltinFunctions({ ...options, ...macros, requireTransformer });
@@ -386,7 +394,7 @@ let blobDataOffset: number;
   }
   const records: number[] = [];
   for (const id of jsModules) {
-    const name = push(idToPublicSpecifierOrEnumName(id) + "\0");
+    const name = push(nameInMessages(idToPublicSpecifierOrEnumName(id)) + "\0");
     const url = push("builtin://" + id.replace(/\.[mc]?[tj]s$/, "").replace(/[^a-zA-Z0-9]+/g, "/") + "\0");
     const { offset: codeOffset, length: codeLength } = code.get(id)!;
     records.push(name.offset, name.length - 1, url.offset, url.length - 1, codeOffset, codeLength);
@@ -512,6 +520,7 @@ static constexpr std::optional<JSC::RemovableFeature> moduleFeatures[${moduleLis
 static constexpr char publicModuleNames[] =
   ${jsModules
     .map(id => idToPublicSpecifierOrEnumName(id))
+    .map(nameInMessages)
     .map(name => JSON.stringify(name.startsWith("internal:") ? "" : name).slice(0, -1) + '\\0"')
     .join("\n  ")};
 

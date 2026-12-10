@@ -695,7 +695,7 @@ test.concurrent("built-in modules do not load node:diagnostics_channel", async (
         const loaded = () => internals.internalModulesCompiledFromSource() + internals.internalModulesLoadedFromBytecode();
         for (const name of ["child_process", "dgram", "http", "http2", "https", "net", "test", "tls", "worker_threads"])
           require("node:" + name);
-        require("undici");
+        require("next/dist/compiled/undici");
         require("node:http").ClientRequest;
         require("node:dgram").createSocket("udp4").close();
         const before = loaded();

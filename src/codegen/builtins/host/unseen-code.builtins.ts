@@ -196,6 +196,7 @@ const moduleNamespaces = [
   "bun:sqlite",
   "bun:test",
   "bun:test/vitest",
+  "internal:undici",
   "node:_http_agent",
   "node:_http_client",
   "node:_http_common",
@@ -256,7 +257,6 @@ const moduleNamespaces = [
   "node:util/types",
   "node:wasi",
   "node:zlib",
-  "undici",
   "utf-8-validate",
   "ws",
 ];

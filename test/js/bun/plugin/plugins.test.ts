@@ -2451,7 +2451,7 @@ describe.concurrent("onResolve is called for a specifier with no extension and n
         import { sleep } from "bun";
         console.log("loaded");
         require("os"); await import("path");
-        console.log(["fs", "fs/promises", "ws", "undici", "bun", "node:fs", "bun:jsc"].map(name => require.resolve(name)).join());
+        console.log(["fs", "fs/promises", "ws", "node-fetch", "bun", "node:fs", "bun:jsc"].map(name => require.resolve(name)).join());
         await import("node:os"); require("bun:jsc");
         console.log(import.meta.resolve("path"), Bun.resolveSync("zlib", import.meta.dir));
         console.log(require("dep-pkg"));
@@ -2462,7 +2462,7 @@ describe.concurrent("onResolve is called for a specifier with no extension and n
       // slice(1) skips the onResolve call for the entry point.
       stdout: [
         "loaded",
-        "fs,fs/promises,ws,undici,bun,node:fs,bun:jsc",
+        "fs,fs/promises,ws,node-fetch,bun,node:fs,bun:jsc",
         "node:path node:zlib",
         "onResolve dep-pkg",
         "dep-pkg",

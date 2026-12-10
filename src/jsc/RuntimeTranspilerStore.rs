@@ -748,6 +748,12 @@ impl TranspilerJob {
                 if replacement.node_builtin && import_record.kind == bun_ast::ImportKind::Dynamic {
                     continue;
                 }
+                // An environment variable alone makes this name a builtin (`build_bun_alias_map`). The cache outlives it.
+                if HardcodedAlias::fallback(import_record.path.text, transpiler.options.target)
+                    .is_some()
+                {
+                    continue;
+                }
                 import_record.path.text = replacement.path.as_bytes();
                 import_record.tag = replacement.tag;
                 import_record

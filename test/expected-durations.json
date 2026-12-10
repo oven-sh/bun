@@ -51795,6 +51795,10 @@
     "default": 3000,
     "asan": 12000
   },
+  "aot/a-default-and-a-choice-behind-it.test.ts": {
+    "default": 1700,
+    "asan": 6800
+  },
   "aot/a-program-that-a-signal-ends-is-judged-at-once.test.ts": {
     "default": 5800,
     "asan": 37700,

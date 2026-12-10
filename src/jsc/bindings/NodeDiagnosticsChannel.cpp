@@ -193,7 +193,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__webSocketDiagnostics
 extern "C" [[ZIG_EXPORT(nothrow)]] JSC::EncodedJSValue Bun__currentAsyncLocalStores(JSC::JSGlobalObject* lexicalGlobalObject)
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    return JSValue::encode(asyncContextWithoutModuleGraphs(globalObject, globalObject->m_asyncContextData.get()->getInternalField(0)));
+    return JSValue::encode(asyncContextWithoutModuleGraphs(globalObject, globalObject->asyncContextData()->getInternalField(0)));
 }
 
 // Returns the map, a new one if `maybeMap` is none.

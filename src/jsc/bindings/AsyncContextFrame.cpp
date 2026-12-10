@@ -38,7 +38,7 @@ JSC::Structure* AsyncContextFrame::createStructure(JSC::VM& vm, JSC::JSGlobalObj
 
 JSValue AsyncContextFrame::withAsyncContextIfNeeded(JSGlobalObject* globalObject, JSValue callback)
 {
-    JSValue context = globalObject->m_asyncContextData.get()->getInternalField(0);
+    JSValue context = globalObject->asyncContextData()->getInternalField(0);
 
     // If there is no async context, do not snapshot the callback.
     if (context.isUndefined()) {
@@ -70,7 +70,7 @@ JSValue AsyncContextFrame::withGraphContextIfNeeded(JSGlobalObject* globalObject
 
 static void setCurrentAsyncContext(JSGlobalObject* globalObject, JSValue asyncContext)
 {
-    globalObject->m_asyncContextData.get()->putInternalField(globalObject->vm(), 0, asyncContext);
+    globalObject->asyncContextData()->putInternalField(globalObject->vm(), 0, asyncContext);
     // A nested ModuleGraphContextScope records the context it restores on exit. Record ours too, or that entry goes stale.
     if (auto* zigGlobalObject = dynamicDowncast<Zig::GlobalObject>(globalObject))
         Bun::noteEnteredFromEventLoop(zigGlobalObject, asyncContext);
@@ -78,7 +78,7 @@ static void setCurrentAsyncContext(JSGlobalObject* globalObject, JSValue asyncCo
 
 extern "C" EncodedJSValue Bun__AsyncContext__enter(JSGlobalObject* globalObject, EncodedJSValue snapshot)
 {
-    auto previous = JSValue::encode(globalObject->m_asyncContextData.get()->getInternalField(0));
+    auto previous = JSValue::encode(globalObject->asyncContextData()->getInternalField(0));
     if (snapshot != previous)
         setCurrentAsyncContext(globalObject, JSValue::decode(snapshot));
     return previous;
@@ -144,7 +144,7 @@ extern "C" JSC::EncodedJSValue AsyncContextFrame__withAsyncContextIfNeeded(JSGlo
 
 extern "C" JSC::EncodedJSValue AsyncContextFrame__withAsyncContext(JSGlobalObject* globalObject, JSC::EncodedJSValue callback)
 {
-    return JSValue::encode(AsyncContextFrame::create(globalObject, JSValue::decode(callback), globalObject->m_asyncContextData.get()->getInternalField(0)));
+    return JSValue::encode(AsyncContextFrame::create(globalObject, JSValue::decode(callback), globalObject->asyncContextData()->getInternalField(0)));
 }
 
 extern "C" JSC::EncodedJSValue AsyncContextFrame__withGraphContextIfNeeded(JSGlobalObject* globalObject, JSC::EncodedJSValue callback)
@@ -181,7 +181,7 @@ extern "C" bool AsyncContextFrame__isOfStoppedGraph(JSGlobalObject* globalObject
         if (Bun::shouldDropCallbackOfStoppedModuleGraph(defaultGlobalObject(global), wrapper->context.get())) [[unlikely]] \
             return jsUndefined();                                                                                          \
         functionObject = uncheckedDowncast<JSC::JSObject>(wrapper->callback.get());                                        \
-        asyncContextData = global->m_asyncContextData.get();                                                               \
+        asyncContextData = global->asyncContextData();                                                               \
         restoreAsyncContext = asyncContextData->getInternalField(0);                                                       \
         asyncContextData->putInternalField(vm, 0, wrapper->context.get());                                                 \
     }                                                                                                                      \

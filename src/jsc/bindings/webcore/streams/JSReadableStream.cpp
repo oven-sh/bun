@@ -398,7 +398,7 @@ void JSReadableStream::finishCreation(VM& vm)
     Base::finishCreation(vm);
     ASSERT(inherits(info()));
     // Bun snapshots the ambient AsyncContext at construction; source callbacks restore it.
-    if (auto* asyncContextData = globalObject()->m_asyncContextData.get())
+    if (auto* asyncContextData = globalObject()->asyncContextData())
         m_asyncContext.set(vm, this, asyncContextData->getInternalField(0));
 }
 

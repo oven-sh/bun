@@ -80,7 +80,7 @@ void didFinishMicrotaskThatMayHaveBegunWithoutAsyncContextTracking(VM& vm, Zig::
         return;
     takeEntriesThatReturned(vm, entries->sinceFirstConstructor);
     if (takeEntriesThatReturned(vm, entries->sinceFirstFrame))
-        globalObject->m_asyncContextData->putInternalField(vm, 0, jsUndefined());
+        globalObject->asyncContextData()->putInternalField(vm, 0, jsUndefined());
     if (entries->sinceFirstConstructor.isEmpty() && entries->sinceFirstFrame.isEmpty())
         entriesWithoutTracking = nullptr;
 }

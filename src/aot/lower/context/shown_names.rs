@@ -24,6 +24,7 @@ pub(super) struct ShownNames {
     scopes_around_evals: Vec<ScopeId>,
     short_binding_names: Vec<Option<StringId>>,
     short_function_names: Option<FxHashMap<SymbolId, Option<StringId>>>,
+    symbols_of_copied_factories: Option<FxHashMap<u32, SymbolId>>,
     pub(super) written_function_names: Vec<u8>,
     pub(super) private_names: FxHashMap<(FileId, PrivateNameId), StringId>,
 }
@@ -243,10 +244,55 @@ impl FileLowering<'_, '_, '_, '_> {
         (!self.reads_own_name(value, own_name)).then_some(key)
     }
 
+    fn find_position_of_declaration(&self, symbol: SymbolId) -> Option<u32> {
+        let hir = self.hir;
+        let mut declarations = self.bound.symbol(symbol).decls.iter();
+        declarations.find_map(|&it| match it {
+            Decl::Var(pat) | Decl::Param(pat) | Decl::Require(pat) => Some(hir[pat].pos),
+            Decl::Fn(function) => Some(hir[function].start),
+            Decl::Class(class) => Some(hir[class].start),
+            _ => None,
+        })
+    }
+
+    /// What is declared in a copy of a factory has the name that it has in the factory.
+    fn find_symbol_outside_copies(&mut self, symbol: SymbolId) -> SymbolId {
+        let hir = self.hir;
+        if hir.copied_factories.is_empty() {
+            return symbol;
+        }
+        let Some(position) = self.find_position_of_declaration(symbol) else {
+            return symbol;
+        };
+        let written = hir.written_position(position);
+        if written == position {
+            return symbol;
+        }
+        let mut written_symbols = self.shown_names.symbols_of_copied_factories.take();
+        let symbols = written_symbols.get_or_insert_with(|| {
+            let symbols = (0..self.bound.symbols.len() as u32).map(SymbolId);
+            let with_position = |it| Some((self.find_position_of_declaration(it)?, it));
+            symbols
+                .filter_map(with_position)
+                .filter(|&(position, _)| hir.is_in_factory_with_copies(position))
+                .collect()
+        });
+        let found = symbols.get(&written).copied().unwrap_or(symbol);
+        self.shown_names.symbols_of_copied_factories = written_symbols;
+        found
+    }
+
     pub(crate) fn short_function_name(&mut self, binding: Binding) -> Option<StringId> {
         let names = self.shown_names.short_function_names.as_ref()?;
         let symbol = self.find_shortened_symbol(binding)?;
         if let Some(&name) = names.get(&symbol) {
+            return name;
+        }
+        let written_symbol = self.find_symbol_outside_copies(symbol);
+        if written_symbol != symbol {
+            let name = self.short_function_name(Binding::Symbol(written_symbol));
+            let names = self.shown_names.short_function_names.as_mut()?;
+            names.insert(symbol, name);
             return name;
         }
         let shows_names = !self.inputs.options.obfuscates;

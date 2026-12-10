@@ -54,6 +54,7 @@ fn lowering_options(embeds_function_source: bool) -> LoweringOptions {
         reparses_function_sources: embeds_function_source,
         removable: Default::default(),
         minifies_identifiers: false,
+        minifies_whitespace: false,
         obfuscates: false,
         counts_executions: false,
         runs_tests: false,
@@ -659,6 +660,7 @@ keep(Declared, Implicit, Stored, Assigned, Defaulted, Asserted, Plain, Undecorat
 ";
     let options = LoweringOptions {
         minifies_identifiers: true,
+        minifies_whitespace: false,
         ..lowering_options(false)
     };
     let fragment = take_only_file(lower_program(&[("main.ts", source)], options)).fragment;
@@ -694,4 +696,26 @@ keep(Declared, Implicit, Stored, Assigned, Defaulted, Asserted, Plain, Undecorat
     for name in ["Plain", "Undecorated"] {
         assert!(!is_function_named(name), "{name}");
     }
+}
+
+#[test]
+fn file_keeps_the_text_of_its_functions_once() {
+    let text_kept = |text: &str| {
+        let mut options = lowering_options(true);
+        options.minifies_whitespace = true;
+        let lowered = lower_program(&[("a.ts", text)], options);
+        let types = take_only_file(lowered).fragment.module.erased_type_ranges;
+        let types = types.expect("the functions keep their text");
+        let mut kept = vec![0; types.kept_len(text.len())];
+        types.remove_from(text.as_bytes(), &mut kept);
+        String::from_utf8(kept).unwrap()
+    };
+    let plain = "export function shown() { return 1; }\n";
+    assert_eq!(text_kept(plain), "function shown(){return 1}");
+    let decorated = format!(
+        "{plain}export function marked(of: unknown) {{ @log class Held {{}} return [of, Held]; }}\n\
+        function log(it: unknown) {{}}\nconsole.log(shown, marked);\n"
+    );
+    let kept = text_kept(&decorated);
+    assert_eq!(kept.matches("return 1").count(), 1, "{kept}");
 }

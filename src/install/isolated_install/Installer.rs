@@ -309,7 +309,7 @@ impl<'a> Installer<'a> {
             // No waiting entry — still surface the error so it isn't lost.
             let string_buf = self.lockfile().buffers.string_bytes.as_slice();
             Output::err_generic(
-                "failed to download <b>{}@{}<r>: {}\n  <d>{}<r>",
+                bun_core::pretty_str!(stderr, "failed to download <b>{}@{}<r>: {}\n  <d>{}<r>"),
                 (
                     bun_core::fmt::escape_control_chars(name),
                     bun_core::fmt::for_terminal(
@@ -452,7 +452,7 @@ impl<'a> Installer<'a> {
             }
             TaskError::Download { err, url } => {
                 Output::err_generic(
-                    "failed to download <b>{}@{}<r>: {}\n  <d>{}<r>",
+                    bun_core::pretty_str!(stderr, "failed to download <b>{}@{}<r>: {}\n  <d>{}<r>"),
                     (
                         &pkg_name,
                         &pkg_res_fmt,
@@ -1339,7 +1339,10 @@ impl Task {
             Err(err) => {
                 if !manager.options.log_level.is_silent() {
                     Output::err_generic(
-                        "failed to fill lifecycle scripts for <b>{}<r>: {}",
+                        bun_core::pretty_str!(
+                            stderr,
+                            "failed to fill lifecycle scripts for <b>{}<r>: {}"
+                        ),
                         (bstr::BStr::new(dep_name), err.name()),
                     );
                     Output::flush();

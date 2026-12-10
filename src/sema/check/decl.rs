@@ -2495,14 +2495,24 @@ impl<'p, 's> Checker<'p, 's> {
 
     #[inline(never)]
     fn resolve_declared_type(&mut self, sym: Sym) -> TypeId {
+        let evaluations = self.evaluations.len();
+        if self.awaits_evaluations
+            && self.files().flags(sym).contains(SymFlags::TYPE_ALIAS)
+            && self.waits_for_evaluation(Query::Declared(sym), sym.file)
+            && let Some((known, _)) = self.p.declared_types.get(&self.task, &sym)
+        {
+            return known;
+        }
         loop {
             let ty = self.resolve_declared_type_once(sym);
             if self.unwind_to != self.stack.len()
                 || !self.retry_too_deep_query(Query::Declared(sym))
             {
+                self.evaluated(evaluations);
                 return ty;
             }
             if let Some((known, _)) = self.p.declared_types.get(&self.task, &sym) {
+                self.evaluated(evaluations);
                 return known;
             }
         }

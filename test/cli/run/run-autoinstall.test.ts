@@ -133,6 +133,29 @@ async function runAutoInstallWithEnv(env: Record<string, string>, cwd: string, .
   return { stdout, stderr, exitCode };
 }
 
+test.concurrent.skipIf(!isLinux)("auto-install closes the directories of the packages it resolves", async () => {
+  using registry = fixtureRegistry();
+  using dir = tempDir("autoinstall-close-dirs", {
+    "index.js": `
+      const { readdirSync, readlinkSync } = require("fs");
+      require("no-deps");
+      require("is-even");
+      const open = readdirSync("/proc/self/fd").flatMap(fd => {
+        try {
+          return [readlinkSync("/proc/self/fd/" + fd)];
+        } catch {
+          return [];
+        }
+      });
+      console.log(open.filter(path => /\\/(no-deps|is-even|is-odd)@/.test(path)));
+    `,
+    "bunfig.toml": registry.bunfig,
+  });
+  const { stdout, stderr, exitCode } = await runAutoInstall(String(dir), "--install=force", "index.js");
+  expect({ stdout, stderr }).toEqual({ stdout: "[]\n", stderr: "" });
+  expect(exitCode).toBe(0);
+});
+
 const printNoDepsVersion = `console.log(require("no-deps").version);\n`;
 
 test.skipIf(isWindows)("auto-install works when HOME contains a backslash", async () => {

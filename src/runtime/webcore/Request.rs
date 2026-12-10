@@ -14,7 +14,7 @@ use crate::webcore::fetch::request_init::{self, HeadersInit, InitSources};
 use crate::webcore::jsc::{HTTPHeaderName, JSGlobalObject, JSValue, JsError, JsRef, JsResult};
 use crate::webcore::{AbortSignal, Blob, CookieMap, FetchHeaders, ReadableStream, Response};
 use bun_alloc::AllocError;
-use bun_core::{Output, fmt as bun_fmt};
+use bun_core::fmt as bun_fmt;
 use bun_core::{String as BunString, StringView, strings};
 use bun_http_jsc::fetch_enums_jsc::{
     fetch_cache_mode_to_js, fetch_redirect_to_js, fetch_request_mode_to_js,
@@ -464,9 +464,7 @@ impl Request {
             let mut formatter = bun_jsc::IndentScope::new(&mut *formatter);
 
             formatter.write_indent(writer)?;
-            writer.write_str(
-                Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>method<d>:<r> \"").as_ref(),
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>method<d>:<r> \"")?;
 
             // Wire-form token (e.g. "M-SEARCH"), not the Rust Debug variant identifier.
             write!(writer, "{}", bstr::BStr::new(self.method.as_bytes()))?;
@@ -477,19 +475,9 @@ impl Request {
             writer.write_str("\n")?;
 
             formatter.write_indent(writer)?;
-            writer
-                .write_str(Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>url<d>:<r> ").as_ref())?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>url<d>:<r> ")?;
             self.ensure_url().map_err(|_| core::fmt::Error)?;
-            write!(
-                writer,
-                "{}",
-                format_args!(
-                    "{}{}{}",
-                    Output::pretty_fmt::<ENABLE_ANSI_COLORS>("\"<b>"),
-                    self.url.get(),
-                    Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>\""),
-                )
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "\"<b>{}<r>\"", self.url.get())?;
             formatter
                 .print_comma::<_, ENABLE_ANSI_COLORS>(writer)
                 .expect("unreachable");
@@ -497,9 +485,7 @@ impl Request {
 
             if params_object.is_cell() {
                 formatter.write_indent(writer)?;
-                writer.write_str(
-                    Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>params<d>:<r> ").as_ref(),
-                )?;
+                bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>params<d>:<r> ")?;
                 formatter
                     .print_as::<_, ENABLE_ANSI_COLORS>(
                         bun_jsc::FormatTag::Private,
@@ -515,9 +501,7 @@ impl Request {
             }
 
             formatter.write_indent(writer)?;
-            writer.write_str(
-                Output::pretty_fmt::<ENABLE_ANSI_COLORS>("<r>headers<d>:<r> ").as_ref(),
-            )?;
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>headers<d>:<r> ")?;
             let headers_js = self
                 .ensure_fetch_headers(formatter.global_this())
                 .map_err(js_err)?

@@ -1103,47 +1103,7 @@ mod scratch {
 }
 pub(crate) use scratch::temp_hostname;
 
-// ── ALPN offer enum ─────────────────────────────────────────────────────
-// bun_boringssl doesn't expose an ALPN-offer enum, so
-// one is defined locally next to `configure_http_client_with_alpn`.
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub enum AlpnOffer {
-    H1,
-    H2Only,
-    H1OrH2,
-}
-
-/// Sets SNI (when `hostname` is non-empty), the legacy-server-connect option,
-/// the ALPN protocol list for `offer`, and enables SCT/OCSP stapling. Called
-/// before a TLS socket's first handshake. It must run even when the hostname is an
-/// IP literal (with empty SNI) so ALPN is still advertised.
-pub fn configure_http_client_with_alpn(
-    ssl: &boringssl::c::SSL,
-    hostname: Option<bun_core::CStrRef<'_>>,
-    offer: AlpnOffer,
-) {
-    if let Some(hostname) = hostname.filter(|hostname| !hostname.to_cstr().is_empty()) {
-        boringssl::c::SSL_set_tlsext_host_name(ssl, hostname);
-    }
-    boringssl::c::SSL_clear_options(ssl, boringssl::c::SSL_OP_LEGACY_SERVER_CONNECT);
-    boringssl::c::SSL_set_options(ssl, boringssl::c::SSL_OP_LEGACY_SERVER_CONNECT);
-
-    const ALPN_H1: &[u8] = &[8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1'];
-    const ALPN_H2: &[u8] = &[2, b'h', b'2'];
-    const ALPN_H2_H1: &[u8] = &[
-        2, b'h', b'2', 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1',
-    ];
-    let alpns: &'static [u8] = match offer {
-        AlpnOffer::H1 => ALPN_H1,
-        AlpnOffer::H1OrH2 => ALPN_H2_H1,
-        AlpnOffer::H2Only => ALPN_H2,
-    };
-    let accepted = ssl.set_alpn_protos(alpns);
-    debug_assert!(accepted);
-
-    boringssl::c::SSL_enable_signed_cert_timestamps(ssl);
-    boringssl::c::SSL_enable_ocsp_stapling(ssl);
-}
+pub use bun_boringssl::{AlpnOffer, configure_http_client_with_alpn};
 
 // ── EntryList column accessors ──────────────────────────────────────────
 use bun_http_types::ETag::HeaderEntryColumns;
@@ -3481,8 +3441,15 @@ impl<'a> HTTPClient<'a> {
         socket: HttpSocket<IS_SSL>,
     ) -> ControlFlow<NextStep> {
         bun_core::scoped_log!(fetch, "closeAndFail: {:?}", err);
-        if cfg!(target_os = "macos") && self.state.original_request_body.len() > 0 {
+        let has_body = self.state.original_request_body.len() > 0;
+        if cfg!(target_os = "macos") && has_body {
             GenHttpContext::<IS_SSL>::fail_socket(socket);
+        } else if matches!(err, crate::Error::Aborted)
+            && has_body
+            && self.is_request_fully_sent()
+            && self.proxy_tunnel.is_none()
+        {
+            GenHttpContext::<IS_SSL>::terminate_socket_after_fin(socket);
         } else {
             GenHttpContext::<IS_SSL>::terminate_socket(socket);
         }

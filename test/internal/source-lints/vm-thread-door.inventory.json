@@ -177,6 +177,11 @@
       "FSEventsLoop"
     ]
   },
+  "src/runtime/node/histogram.rs": {
+    "unsafe impl Sync": [
+      "Histogram"
+    ]
+  },
   "src/runtime/node/memory_pressure.rs": {
     "thread spawn": 1
   },

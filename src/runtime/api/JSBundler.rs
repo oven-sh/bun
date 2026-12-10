@@ -2203,6 +2203,7 @@ pub(crate) mod js_bundler {
         mut this: Box<Load>,
         source_code_value: JSValue,
         loader_as_int: JSValue,
+        resolve_dir_value: JSValue,
     ) {
         jsc::mark_binding();
         // As `onResolveAsync`: the request's one answer.
@@ -2213,15 +2214,18 @@ pub(crate) mod js_bundler {
         } else {
             let loader = api::Loader::from_raw(loader_as_int.as_int32() as u8);
             let plugin = bv2_plugin(this.bv2);
-            this.value = match crate::node::StringOrBuffer::from_js_to_owned_slice(
-                plugin.global_object(),
-                source_code_value,
-            ) {
-                Ok(source_code) => LoadValue::Success(LoadSuccess {
+            let global = plugin.global_object();
+            let contents =
+                crate::node::StringOrBuffer::from_js_to_owned_slice(global, source_code_value);
+            let loaded = contents
+                .and_then(|contents| Ok((contents, resolve_dir_value.to_bun_string(global)?)));
+            this.value = match loaded {
+                Ok((source_code, resolve_dir)) => LoadValue::Success(LoadSuccess {
                     loader: bun_ast::Loader::from_api(loader),
                     source_code: source_code.into(),
+                    resolve_dir: resolve_dir.to_owned_slice().into_boxed_slice(),
                 }),
-                // Flattening a `contents` string can still throw.
+                // Flattening a `contents` or `resolveDir` string can still throw.
                 Err(err) => {
                     let exception = plugin.global_object().take_exception(err);
                     LoadValue::Err(plugin_msg_from_js(
@@ -2237,7 +2241,7 @@ pub(crate) mod js_bundler {
     }
 
     /// Opaque FFI handle for the C++ `JSBundlerPlugin`. The opaque type and
-    /// `has_any_matches` (the one method `bun_bundler` needs) live in the
+    /// filter matchers (`has_load_matches`, `has_resolve_matches`) that `bun_bundler` needs live in the
     /// lower-tier crate; JSC-aware methods are added here via `PluginJscExt`.
     pub(crate) use bun_bundler::bundle_v2::api::JSBundler::Plugin;
 

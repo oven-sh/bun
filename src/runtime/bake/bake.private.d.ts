@@ -52,7 +52,8 @@ declare type UnloadedESM = [
   deps: EncodedDependencyArray,
   exportKeys: string[],
   starImports: Id[],
-  load: (mod: import("./hmr-module").HMRModule) => Promise<void>,
+  /** Declares the module, and returns its body if it has one. The body returns a promise if `isAsync`. */
+  load: (mod: import("./hmr-module").HMRModule) => (() => Promise<void> | void) | void,
   isAsync: boolean,
 ];
 declare type EncodedDependencyArray = (string | number)[];

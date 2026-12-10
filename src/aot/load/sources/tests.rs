@@ -69,6 +69,7 @@ impl SourceProvider for TestPlugins {
             contents: Cow::Borrowed(TEXT_OF_PLUGIN_MODULE),
             loader: Loader::Js,
             is_from_plugin: true,
+            resolve_dir: None,
         })
     }
 

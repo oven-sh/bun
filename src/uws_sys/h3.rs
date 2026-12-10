@@ -7,6 +7,7 @@ use core::ffi::{c_int, c_void};
 use core::net::{IpAddr, SocketAddr};
 use core::ptr::{self, NonNull};
 
+use crate::app::ListenError;
 use crate::response::{
     CorkCallback, CorkContext, OnDataCallback, State, WriteResult, on_aborted_or_timeout_thunk,
     on_data_thunk, on_writable_thunk,
@@ -303,10 +304,15 @@ impl Endpoint {
         host: Option<CStrRef<'_>>,
         port: u16,
         options: i32,
-    ) -> Option<&ListenSocket> {
-        let socket = c::uws_h3_app_listen_with_config(self.app()?, host, port, options)?;
+    ) -> Result<&ListenSocket, ListenError> {
+        let mut failure = ListenError::default();
+        let ListenError { error, dns_error } = &mut failure;
+        let socket = self.app().and_then(|app| {
+            c::uws_h3_app_listen_with_config(app, host, port, options, error, dns_error)
+        });
+        let socket = socket.ok_or(failure)?;
         self.listener.0.set(Some(socket.into()));
-        Some(socket)
+        Ok(socket)
     }
 
     pub fn stop(&self, abrupt: bool) {
@@ -422,6 +428,8 @@ mod c {
             host: Option<CStrRef<'_>>,
             port: u16,
             options: i32,
+            error: &mut c_int,
+            dns_error: &mut c_int,
         ) -> Option<&'a ListenSocket>;
         pub(super) safe fn uws_h3_listen_socket_port(ls: &ListenSocket) -> i32;
         pub(super) safe fn uws_h3_listen_socket_local_address(

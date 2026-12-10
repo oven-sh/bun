@@ -74,6 +74,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let mut value: Expr = Expr::EMPTY;
         for decl in decls {
+            if decl.value.is_some() || mode == RelocateVarsMode::ForInOrForOf {
+                p.note_nested_var_assignment(&decl.binding);
+            }
             let binding =
                 Binding::to_expr(&decl.binding, p.arena, p, Self::wrap_identifier_hoisting);
             if let Some(decl_value) = decl.value {
@@ -99,6 +102,74 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 value.loc,
             )),
             ok: true,
+        }
+    }
+
+    /// Dev server: a `var` in a nested statement assigns the top-level `var` of that name.
+    pub(crate) fn note_nested_var_assignment(&mut self, binding: &Binding) {
+        if !self.options.features.hot_module_reloading {
+            return;
+        }
+        match binding.data {
+            js_ast::b::B::BMissing(_) => {}
+            js_ast::b::B::BIdentifier(id) => {
+                Self::record_assignment(&mut self.symbols, id.r#ref);
+            }
+            js_ast::b::B::BArray(array) => {
+                for item in array.items.iter() {
+                    self.note_nested_var_assignment(&item.binding);
+                }
+            }
+            js_ast::b::B::BObject(object) => {
+                for item in object.properties.iter() {
+                    self.note_nested_var_assignment(&item.value);
+                }
+            }
+        }
+    }
+
+    /// Dev server, native `using x = v`: `using tmp = v; var x = tmp;`, as the functions outside the body closure read `x`.
+    pub(crate) fn alias_top_level_using(
+        &mut self,
+        stmts: &mut bun_alloc::ArenaVec<'a, js_ast::Stmt>,
+        data: &S::Local,
+        loc: bun_ast::Loc,
+    ) {
+        for decl in data.decls.slice() {
+            let js_ast::b::B::BIdentifier(id) = decl.binding.data else {
+                unreachable!("a `using` declaration binds identifiers")
+            };
+            let name = self.symbols[id.r#ref.inner_index() as usize].original_name;
+            let resource = self.generate_temp_ref(Some(name));
+            bun_core::handle_oom(self.declared_symbols.append(js_ast::DeclaredSymbol {
+                ref_: resource,
+                is_top_level: true,
+            }));
+            self.record_usage(resource);
+            let resource_binding =
+                self.b(js_ast::b::Identifier { r#ref: resource }, decl.binding.loc);
+            stmts.push(self.s(
+                S::Local {
+                    kind: data.kind,
+                    decls: G::DeclList::init_one(G::Decl {
+                        binding: resource_binding,
+                        value: decl.value,
+                    }),
+                    ..Default::default()
+                },
+                loc,
+            ));
+            stmts.push(self.s(
+                S::Local {
+                    kind: js_ast::s::Kind::KVar,
+                    decls: G::DeclList::init_one(G::Decl {
+                        binding: decl.binding,
+                        value: Some(Expr::init_identifier(resource, decl.binding.loc)),
+                    }),
+                    ..Default::default()
+                },
+                loc,
+            ));
         }
     }
 

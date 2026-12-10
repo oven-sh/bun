@@ -1,7 +1,7 @@
 use bun_aot::load::source_provider::{
     Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
 };
-use bun_ast::{Kind, Loader, Log, Msg, Range};
+use bun_ast::{Kind, Loader, Log, Msg};
 use bun_ptr::detach_lifetime;
 use bun_sema::util::{FxHashMap, ShardedMap, SharedSort};
 use bun_threading::{Condvar, Guarded};
@@ -14,6 +14,7 @@ use crate::DeferredBatchTask::DeferredBatch;
 use crate::bun_fs as Fs;
 use crate::bundle_v2::api::JSBundler::{
     Load, LoadOwner, LoadValue, MiniImportRecord, Plugin, Resolve, ResolveOwner, ResolveValue,
+    importer_namespace_for_plugins,
 };
 use crate::bundle_v2::dispatch::CompletionHandle;
 use crate::options::Target;
@@ -220,26 +221,32 @@ impl PluginRequests {
         request: &ResolveRequest<'_>,
         log: &mut Log,
     ) -> Result<Resolution, Failed> {
-        if !self.has_resolve_plugin(request.specifier) {
+        let importer_namespace = importer_namespace_for_plugins(
+            request.importer.namespace,
+            request.is_importer_from_plugin,
+        );
+        if !self.has_resolve_plugin(importer_namespace, request.specifier) {
             return Ok(Resolution::NotHandled);
         }
 
         let told_path = self.told_path(request.importer);
         // SAFETY: this thread waits below for the answer, after which nothing reads the record.
-        let (source_file, specifier) = unsafe {
+        let (source_file, resolve_dir, importer_namespace, specifier) = unsafe {
             (
                 detach_lifetime(&told_path),
+                detach_lifetime(request.resolve_dir.unwrap_or_default()),
+                detach_lifetime(importer_namespace),
                 detach_lifetime(request.specifier),
             )
         };
         let record = MiniImportRecord {
             kind: request.kind,
             source_file,
-            namespace: FILE_NAMESPACE,
+            resolve_dir,
+            importer_namespace,
             specifier,
             importer_source_index: u32::MAX,
             import_record_index: 0,
-            range: Range::NONE,
             original_target: Target::Bun,
             loader: None,
         };
@@ -262,12 +269,15 @@ impl PluginRequests {
     }
 
     // The filters are matched one thread at a time.
-    fn has_resolve_plugin(&self, specifier: &[u8]) -> bool {
+    fn has_resolve_plugin(&self, importer_namespace: &[u8], specifier: &[u8]) -> bool {
+        // `specifiers_matched` is for the importers that are files. Elsewhere a filter with a namespace can match.
+        if importer_namespace != FILE_NAMESPACE {
+            return (self.plugins()).has_resolve_matches(importer_namespace, specifier);
+        }
         if let Some(&is_matched) = self.specifiers_matched.get_ref(specifier) {
             return is_matched;
         }
-        let path = Fs::Path::init_with_namespace(specifier, FILE_NAMESPACE);
-        let is_matched = self.plugins().has_any_matches(&path, false);
+        let is_matched = (self.plugins()).has_resolve_matches(FILE_NAMESPACE, specifier);
         *self
             .specifiers_matched
             .insert_ref(specifier.to_vec(), is_matched)
@@ -288,12 +298,12 @@ impl PluginRequests {
         let told_path = self.told_path(module);
         let path = Fs::Path::init_with_namespace(&told_path, module.namespace);
         if module.namespace != FILE_NAMESPACE {
-            return self.plugins().has_any_matches(&path, true);
+            return self.plugins().has_load_matches(&path);
         }
         if let Some(&is_matched) = self.files_matched.get_ref(module.path) {
             return is_matched;
         }
-        let is_matched = self.plugins().has_any_matches(&path, true);
+        let is_matched = self.plugins().has_load_matches(&path);
         *self
             .files_matched
             .insert_ref(module.path.to_vec(), is_matched)
@@ -469,6 +479,7 @@ fn loaded_from_value(
             contents: Cow::Owned(success.source_code.into_vec()),
             loader: success.loader,
             is_from_plugin: true,
+            resolve_dir: (!success.resolve_dir.is_empty()).then_some(success.resolve_dir),
         }),
         LoadValue::NoMatch => Ok(Loaded::from_file(read_file(), default_loader)),
         LoadValue::Err(message) => {
@@ -531,7 +542,7 @@ mod tests {
     fn is_file_source(loaded: &Result<Loaded, Failed>) -> bool {
         matches!(
             loaded,
-            Ok(Loaded::Source { contents, loader: Loader::Ts, is_from_plugin: false })
+            Ok(Loaded::Source { contents, loader: Loader::Ts, is_from_plugin: false, .. })
                 if &**contents == b"from file"
         )
     }
@@ -675,6 +686,7 @@ mod tests {
         let value = LoadValue::Success(LoadSuccess {
             source_code: Box::from(&b"from plugin"[..]),
             loader: Loader::Json,
+            resolve_dir: Box::default(),
         });
         let loaded = loaded_from_value(
             value,
@@ -684,7 +696,7 @@ mod tests {
         );
         assert!(matches!(
             loaded,
-            Ok(Loaded::Source { contents, loader: Loader::Json, is_from_plugin: true })
+            Ok(Loaded::Source { contents, loader: Loader::Json, is_from_plugin: true, .. })
                 if &*contents == b"from plugin"
         ));
     }

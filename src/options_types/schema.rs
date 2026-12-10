@@ -47,6 +47,28 @@ pub mod api {
             __ComptimeStringMap_UNHANDLED_REJECTIONS_MAP(());
     }
 
+    /// `allowedHosts`: the dev server's `Host` check, from bunfig or `Bun.serve()`.
+    #[derive(Clone, Debug, Default)]
+    pub enum AllowedHosts {
+        /// Only `localhost`, `*.localhost`, IP literals, and the bound `hostname`.
+        #[default]
+        BuiltIn,
+        /// Hostnames without a port. A leading `.` also matches every subdomain.
+        List(Vec<Box<[u8]>>),
+        /// `allowedHosts = true`: every `Host` header is accepted.
+        Any,
+    }
+
+    impl AllowedHosts {
+        /// Rejects `""`, `"."`, and entries with a scheme, port, path, or glob. A `Host` header has the `xn--` form of a name that is not ASCII.
+        pub fn is_valid_entry(entry: &[u8]) -> bool {
+            !entry.is_empty()
+                && entry != b"."
+                && entry.is_ascii()
+                && bun_core::strings::index_of_any(entry, b":/?#*\t\r\n ").is_none()
+        }
+    }
+
     /// The CLI/bunfig-populated option bag that `BundleOptions::from_api`
     /// projects into bundler options.
     ///
@@ -122,6 +144,8 @@ pub mod api {
         pub serve_splitting: bool,
         pub serve_public_path: Option<Box<[u8]>>,
         pub serve_hmr: Option<bool>,
+        /// `[serve.static] allowedHosts = ["mybox.local"]` or `= true`
+        pub serve_allowed_hosts: AllowedHosts,
         pub serve_define: Option<StringMap>,
         pub serve_sourcemap: Option<SourceMapMode>,
 

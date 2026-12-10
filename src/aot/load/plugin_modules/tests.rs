@@ -84,6 +84,7 @@ fn plugin_source(text: &'static [u8]) -> Loaded {
         contents: Cow::Borrowed(text),
         loader: Loader::Json,
         is_from_plugin: true,
+        resolve_dir: None,
     }
 }
 
@@ -389,6 +390,7 @@ fn plain_file_gone_on_later_read_is_missing() {
                 contents: Cow::Borrowed(b"let a"),
                 loader: request.default_loader,
                 is_from_plugin: false,
+                resolve_dir: None,
             })
         },
         ..TestProvider::default()
@@ -576,6 +578,7 @@ fn asset_deferred_after_finished_reads_gets_code_and_loader_of_plugin() {
         contents: Cow::Borrowed(b"export default 1;"),
         loader: Loader::Js,
         is_from_plugin: true,
+        resolve_dir: None,
     };
     *provider.deferred_answers.lock() = vec![answer_for_file(asset, Ok(code))];
     let read = plugins.read(asset, Loader::File);

@@ -169,6 +169,7 @@ impl SourceProvider for EmbedsWhatPluginMakes {
                 contents: Cow::Borrowed(TEXT_MADE_BY_PLUGIN),
                 loader: Loader::File,
                 is_from_plugin: true,
+                resolve_dir: None,
             }),
             false => EmbedsFiles.load(request, log),
         }

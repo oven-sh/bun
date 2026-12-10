@@ -7023,7 +7023,10 @@ pub(crate) mod __gated_printer {
                 let mut had_any_stars = false;
                 for &star in ast.export_star_import_records {
                     let record = self.import_record(star as usize);
-                    if record.path.is_disabled {
+                    // The runtime defines names from this list, so not for a module the barrel optimization left out.
+                    if record.path.is_disabled
+                        || record.flags.contains(ImportRecordFlags::IS_UNUSED)
+                    {
                         continue;
                     }
                     had_any_stars = true;
@@ -7039,10 +7042,7 @@ pub(crate) mod __gated_printer {
                 }
                 self.print(b"], ");
 
-                // Print the code
-                if ast.has_top_level_await {
-                    self.print(b"async");
-                }
+                // Print the closure that declares the module and returns its body.
                 self.print_fn_args(
                     Some(func.open_parens_loc),
                     slice_of(func.args),
@@ -7051,7 +7051,29 @@ pub(crate) mod __gated_printer {
                 );
                 self.print(b" => {\n");
                 self.indent();
-                self.print_block_body(slice_of(func.body.stmts));
+                let body = body_stmts.last().and_then(|last| match last.data {
+                    StmtData::SReturn(st) => st
+                        .value
+                        .filter(|value| matches!(value.data, ExprData::EArrow(_))),
+                    _ => None,
+                });
+                if let Some(body) = body {
+                    self.print_block_body(&body_stmts[..body_stmts.len() - 1]);
+                    self.print_semicolon_if_needed();
+                    self.print_indent();
+                    // The first statement of the body is the nearest source position for this line.
+                    if let ExprData::EArrow(arrow) = body.data
+                        && let Some(first) = slice_of(arrow.body.stmts).first()
+                    {
+                        self.add_source_mapping(first.loc);
+                    }
+                    self.print(b"return ");
+                    // In parentheses, so that V8 compiles the body with this closure and does not parse it twice.
+                    self.print_expr(body, Level::Assign, ExprFlag::none());
+                    self.print_semicolon_after_statement();
+                } else {
+                    self.print_block_body(body_stmts);
+                }
                 self.unindent();
                 self.print_indent();
                 self.print(b"}, ");

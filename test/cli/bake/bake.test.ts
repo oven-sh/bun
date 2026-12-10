@@ -1,6 +1,6 @@
 import type { Subprocess } from "bun";
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, normalizeBunSnapshot, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, normalizeBunSnapshot, tempDir, tls } from "harness";
 import { rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -17,7 +17,7 @@ async function getServerUrl(proc: Subprocess<"ignore", "pipe", "pipe">) {
   let text = "";
   for await (const chunk of proc.stdout) {
     text += decoder.decode(chunk, { stream: true });
-    const url = text.match(/url: (http:\/\/\S+)/)?.[1];
+    const url = text.match(/url: (https?:\/\/\S+)/)?.[1];
     if (url) return url;
   }
   throw new Error("No server URL in stdout:\n" + text + "\nstderr:\n" + (await proc.stderr.text()));
@@ -83,6 +83,24 @@ test.concurrent("bun bake takes a flag's value as the next argument", async () =
 
   expect(new URL(url).hostname).toBe("localhost");
   expect(await get(url, "/")).toStartWith("200 ");
+});
+
+test.concurrent("bun bake tries the next port when the UDP port of an HTTP/3 export is taken", async () => {
+  const hostname = "127.0.0.1";
+  const udp = await Bun.udpSocket({ hostname, port: 0 });
+  try {
+    using dir = tempDir("bake-command-udp-taken", {
+      "app/server.ts": `export default { tls: ${JSON.stringify(tls)}, http3: true, fetch: () => new Response("x") };`,
+    });
+
+    await using proc = spawnBake(String(dir), ["bake", "--host", hostname, "--port", String(udp.port)]);
+    const url = new URL(await getServerUrl(proc));
+
+    expect(url.hostname).toBe(hostname);
+    expect(Number(url.port)).toBeWithin(udp.port + 1, udp.port + 6);
+  } finally {
+    udp.close();
+  }
 });
 
 test.concurrent("bun bake --check serves a project with no type errors", async () => {
@@ -635,6 +653,27 @@ test.concurrent.each(["hostname", "host"])("bun bake uses Bun.serve options from
 
   expect(new URL(url).hostname).toBe("127.0.0.1");
   expect(await get(url, "/")).toBe("500 from the error option");
+});
+
+test.concurrent("bun bake uses development.allowedHosts from the export", async () => {
+  using dir = tempDir("bake-command-allowed-hosts", {
+    "app/pages/index.html": page,
+    "app/server.ts": `
+      export default {
+        development: { allowedHosts: ["mybox.local"] },
+      };
+    `,
+  });
+
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+
+  const allowed = await fetch(url, { headers: { Host: "mybox.local" } });
+  expect(await allowed.text()).toContain("<html>");
+  expect(allowed.status).toBe(200);
+  const blocked = await fetch(url, { headers: { Host: "rebound-host.example" } });
+  expect(await blocked.text()).toContain("development.allowedHosts");
+  expect(blocked.status).toBe(403);
 });
 
 test.concurrent("bun bake accepts a frozen export of app/server.ts", async () => {

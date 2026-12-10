@@ -120,6 +120,7 @@ impl SourceProvider for ScriptedProvider {
             contents: Cow::Borrowed(text),
             loader,
             is_from_plugin: true,
+            resolve_dir: None,
         })
     }
 
@@ -132,6 +133,7 @@ impl SourceProvider for ScriptedProvider {
             contents: Cow::Borrowed(text),
             loader,
             is_from_plugin: true,
+            resolve_dir: None,
         };
         let answers = [
             (NEVER_LOADED, Loaded::NotFound),

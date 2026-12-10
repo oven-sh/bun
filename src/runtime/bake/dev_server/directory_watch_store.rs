@@ -109,7 +109,11 @@ impl DevServer {
 
         match loader {
             Loader::Tsx | Loader::Ts | Loader::Jsx | Loader::Js => {
-                if !(specifier.starts_with(b"./") || specifier.starts_with(b"../")) {
+                if !(specifier.starts_with(b"./")
+                    || specifier.starts_with(b"../")
+                    // From the `resolveDir` of an onLoad callback.
+                    || bun_paths::is_absolute(specifier))
+                {
                     return Ok(());
                 }
             }

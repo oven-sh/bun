@@ -8,6 +8,7 @@ import { once } from "node:events";
 import type { SocketAddress } from "node:net";
 import { connect, QuicEndpoint, type SessionOptions } from "node:quic";
 import { connect as connectTLS } from "node:tls";
+import { getSystemErrorName } from "node:util";
 import { join } from "path";
 import { isRefused } from "../../../_util/until-refused";
 import { frames, tamperingRelay } from "../../node/quic/tampering-relay";
@@ -258,8 +259,10 @@ test("the TCP port is released if the UDP port is taken", async () => {
         try {
           Bun.serve({ hostname, port, tls: ${JSON.stringify(tls)}, http3: true, fetch });
         } catch (error) {
-          if (error.code === "EADDRINUSE") continue;
+          // The TCP port is taken too.
+          if (error.syscall === "listen") continue;
           console.log(error.message.replace(port, "N"));
+          console.log(error.code, error.syscall, error.errno < 0, error.address, error.port === port);
         }
         const server = Bun.serve({ hostname, port, fetch });
         console.log(await (await globalThis.fetch(server.url)).text());
@@ -276,7 +279,7 @@ test("the TCP port is released if the UDP port is taken", async () => {
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, exitCode }, stderr).toEqual({
-    stdout: "Failed to listen on UDP port N for HTTP/3\nok\n",
+    stdout: "Failed to listen on UDP port N for HTTP/3\nEADDRINUSE bind true 127.0.0.1 true\nok\n",
     exitCode: 0,
   });
 });
@@ -536,6 +539,106 @@ describe.concurrent("Bun.serve HTTP/3", () => {
     });
   });
 
+  test("a taken UDP port throws the error of the bind", async () => {
+    const hostname = "127.0.0.1";
+    const udp = await Bun.udpSocket({ hostname, port: 0 });
+    try {
+      let error: any;
+      try {
+        Bun.serve({ hostname, port: udp.port, tls, http3: true, http1: false, fetch: () => new Response("x") }).stop(
+          true,
+        );
+      } catch (e) {
+        error = e;
+      }
+      const { name, code, syscall, address, port, message } = error ?? {};
+      expect({ name, code, syscall, address, port, message }).toEqual({
+        name: "Error",
+        code: "EADDRINUSE",
+        syscall: "bind",
+        address: hostname,
+        port: udp.port,
+        message: `Failed to listen on UDP port ${udp.port} for HTTP/3`,
+      });
+      expect(getSystemErrorName(error.errno)).toBe("EADDRINUSE");
+    } finally {
+      udp.close();
+    }
+  });
+
+  // getaddrinfo() rejects the literal without a lookup. Only the Linux resolvers are known to do so.
+  test.skipIf(!isLinux)("an IPv6 literal whose zone names no interface throws EINVAL for the UDP bind", () => {
+    const hostname = "fe80::1%nosuchif0";
+    let error: any;
+    try {
+      Bun.serve({ hostname, port: 0, tls, http3: true, http1: false, fetch: () => new Response("x") }).stop(true);
+    } catch (e) {
+      error = e;
+    }
+    const { name, code, errno, syscall, address, port, message } = error ?? {};
+    expect({ name, code, errno, syscall, address, port, message }).toEqual({
+      name: "Error",
+      code: "EINVAL",
+      errno: -22,
+      syscall: "bind",
+      address: hostname,
+      port: 0,
+      message: "Failed to listen on UDP port 0 for HTTP/3",
+    });
+  });
+
+  // At the limit the lookup of a name fails, with the cause in errno. Only the Linux resolvers are known to do so.
+  test.skipIf(!isLinux)("a lookup that fails at the descriptor limit throws EMFILE for the UDP bind", async () => {
+    using dir = tempDir("serve-http3-emfile", {
+      "serve.js": /* js */ `
+        const fs = require("fs");
+        const tls = ${JSON.stringify(tls)};
+        const fetch = () => new Response("x");
+        const serve = options => Bun.serve({ port: 0, fetch, ...options }).stop(true);
+        // Loads what the calls below need while descriptors are free.
+        serve({ hostname: "127.0.0.1", tls, http3: true });
+        const held = [];
+        try {
+          for (;;) held.push(fs.openSync(process.execPath, "r"));
+        } catch (e) {
+          if (e.code !== "EMFILE") throw e;
+        }
+        const out = {};
+        for (const [name, options] of [["tcp", {}], ["udp", { tls, http3: true, http1: false }]]) {
+          try {
+            serve({ hostname: "localhost", ...options });
+            out[name] = "listening";
+          } catch ({ code, syscall, address, message }) {
+            out[name] = { code, syscall, address, message };
+          }
+        }
+        for (const fd of held) fs.closeSync(fd);
+        console.log(JSON.stringify(out));
+      `,
+    });
+    await using proc = Bun.spawn({
+      cmd: ["/bin/sh", "-c", 'ulimit -n 128 && exec "$@"', "sh", bunExe(), "serve.js"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout: stdout && JSON.parse(stdout), stderr, exitCode }).toEqual({
+      stdout: {
+        tcp: { code: "EMFILE", syscall: "listen", address: "localhost", message: expect.any(String) },
+        udp: {
+          code: "EMFILE",
+          syscall: "bind",
+          address: "localhost",
+          message: "Failed to listen on UDP port 0 for HTTP/3",
+        },
+      },
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
   test("validation: http3 without tls throws", async () => {
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", "Bun.serve({ port: 0, http3: true, fetch: () => new Response('x') })"],
@@ -699,7 +802,7 @@ describe.concurrent("Bun.serve HTTP/3", () => {
             } catch (e) {
               error = e;
             }
-            if (error?.code === "EADDRINUSE" && attempt < 5) {
+            if (error?.syscall === "listen" && attempt < 5) {
               udp.close();
               continue;
             }
@@ -1645,8 +1748,8 @@ describe.concurrent("Bun.serve HTTP/3 lifecycle", () => {
   );
 
   // B: server.stop() (graceful) sends GOAWAY and lets in-flight H3 requests
-  // finish before the engine tears down. lsquic_engine_cooldown drops mini
-  // (still-handshaking) conns immediately, so we wait until the server has
+  // finish before the engine tears down. A connection whose handshake is
+  // still in flight at stop() is refused, so we wait until the server has
   // actually entered every handler before stopping — no arbitrary sleep.
   test.serial("graceful stop: in-flight H3 requests complete after server.stop()", async () => {
     const script = `
@@ -1677,7 +1780,7 @@ describe.concurrent("Bun.serve HTTP/3 lifecycle", () => {
       const N = 4;
       const inflight = Array.from({ length: N }, () => fetchH3(port, "/slow").then(r => r.text()));
       // Poll until the server has entered all N handlers (handshakes promoted),
-      // then it's safe to cooldown — drop_all_mini_conns won't bite.
+      // then it's safe to stop: no connection is left for it to refuse.
       while (true) {
         const r = await fetchH3(port, "/inflight").then(r => r.text());
         if (Number(r) >= N) break;
@@ -1685,7 +1788,7 @@ describe.concurrent("Bun.serve HTTP/3 lifecycle", () => {
       send("stop");
       const results = await Promise.all(inflight);
       for (const r of results) expect(r).toBe("late");
-      // New connection during drain is rejected (engine cooling down).
+      // A new connection is refused during the drain, and gets no answer after it.
       await expect(fetchH3(port, "/", { signal: AbortSignal.timeout(DEAD_PORT_ABORT_MS) })).rejects.toThrow();
       send("exit");
     });
@@ -3207,6 +3310,238 @@ describe("Bun.serve HTTP/3 stop()", () => {
     } finally {
       server.stop(true);
     }
+  });
+
+  // A draining listener still owns its UDP port, so the kernel refuses nothing
+  // for it. A client that gets no answer waits out its own handshake timeout.
+  describe("while a connection still drains", () => {
+    /** A server with one request in its handler, so that a graceful stop() keeps the UDP socket open. */
+    async function holdOneRequest({ stopInHandler = false, http1 = false } = {}) {
+      const inHandler = Promise.withResolvers<void>();
+      const proceed = Promise.withResolvers<void>();
+      const server = Bun.serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        tls,
+        http3: true,
+        http1,
+        async fetch() {
+          if (stopInHandler) server.stop();
+          inHandler.resolve();
+          await proceed.promise;
+          return new Response("held");
+        },
+      });
+      // A server that is stopping has no port to report.
+      const port = server.port!;
+      const session = new Bun.FetchSession();
+      // A test that fails leaves the request to the stop(true) of the dispose.
+      const held = fetchH3(port, "/", { session } as RequestInit).then(
+        res => res.text(),
+        err => err.code,
+      );
+      await inHandler.promise;
+      return {
+        server,
+        port,
+        /** Ends the held request. The drain then ends too. */
+        async finish() {
+          proceed.resolve();
+          return { held: await held, stopped: await server.stop().then(() => "fulfilled") };
+        },
+        [Symbol.dispose]() {
+          session[Symbol.dispose]();
+          server.stop(true);
+        },
+      };
+    }
+
+    // fetch() reports a refusal and its own handshake timeout with the same code.
+    // A node:quic session reports the code of the CONNECTION_CLOSE it got, and
+    // without one its idle timeout (0x128 from lsquic).
+    const connectionRefused = { code: "ERR_QUIC_TRANSPORT_ERROR", errorCode: 2n };
+    async function closeOfNewConnection(port: number) {
+      const endpoint = new QuicEndpoint();
+      const client = await connect(`127.0.0.1:${port}`, {
+        endpoint,
+        servername: "localhost",
+        verifyPeer: "manual",
+        transportParams: { maxIdleTimeout: 3 },
+        onerror() {},
+      } as SessionOptions);
+      client.opened.catch(() => {});
+      return {
+        closed: client.closed
+          .then(
+            () => "no error",
+            (err: Error & { code?: string; errorCode?: bigint }) => ({ code: err.code, errorCode: err.errorCode }),
+          )
+          .finally(() => endpoint.close()),
+      };
+    }
+
+    /** Relays one client's datagrams to `serverPort`. With `holdBack` it keeps what the server sends until release(). */
+    async function relayTo(serverPort: number, holdBack = false) {
+      let heldBack: Buffer[] | undefined = holdBack ? [] : undefined;
+      let clientPort = 0;
+      const serverAnswered = Promise.withResolvers<void>();
+      const socket = await Bun.udpSocket({
+        hostname: "127.0.0.1",
+        socket: {
+          data(socket, bytes, port) {
+            if (port !== serverPort) {
+              clientPort = port;
+              socket.send(bytes, serverPort, "127.0.0.1");
+              return;
+            }
+            relay.fromServer++;
+            serverAnswered.resolve();
+            if (heldBack) heldBack.push(Buffer.from(bytes));
+            else socket.send(bytes, clientPort, "127.0.0.1");
+          },
+        },
+      });
+      const relay = {
+        port: socket.port,
+        fromServer: 0,
+        serverAnswered: serverAnswered.promise,
+        release() {
+          for (const bytes of heldBack!) socket.send(bytes, clientPort, "127.0.0.1");
+          heldBack = undefined;
+        },
+        [Symbol.dispose]: () => socket.close(),
+      };
+      return relay;
+    }
+
+    test.each([
+      ["after the handler", false],
+      ["in the handler", true],
+    ])("refuses a new connection, stop() called %s", async (_where, stopInHandler) => {
+      using drain = await holdOneRequest({ stopInHandler });
+      const stopped = drain.server.stop();
+      const { closed } = await closeOfNewConnection(drain.port);
+      expect({ closed: await closed, stopped: Bun.peek.status(stopped) }).toEqual({
+        closed: connectionRefused,
+        stopped: "pending",
+      });
+      expect(await drain.finish()).toEqual({ held: "held", stopped: "fulfilled" });
+    });
+
+    test("refuses a connection whose handshake was in flight at stop()", async () => {
+      using drain = await holdOneRequest();
+      let stopped: Promise<void>;
+      {
+        using relay = await relayTo(drain.port, true);
+        const { closed } = await closeOfNewConnection(relay.port);
+        await relay.serverAnswered;
+        stopped = drain.server.stop();
+        relay.release();
+        expect({ closed: await closed, stopped: Bun.peek.status(stopped) }).toEqual({
+          closed: connectionRefused,
+          stopped: "pending",
+        });
+      }
+      expect(await drain.finish()).toEqual({ held: "held", stopped: "fulfilled" });
+    });
+
+    // The server in the report: HTTP/1.1 and HTTP/3 on one port number.
+    test("fails a new fetch() right away, over QUIC as over TCP", async () => {
+      using drain = await holdOneRequest({ http1: true });
+      drain.server.stop();
+      const codeOf = (response: Promise<Response>) =>
+        response.then(
+          res => res.status,
+          err => err.code,
+        );
+      {
+        using relay = await relayTo(drain.port);
+        using fresh = new Bun.FetchSession();
+        expect({
+          tcp: await codeOf(
+            fetch(`https://127.0.0.1:${drain.port}/`, { protocol: "http1.1", tls: { rejectUnauthorized: false } }),
+          ),
+          quic: await codeOf(fetchH3(relay.port, "/", { session: fresh } as RequestInit)),
+          // Without an answer, fetch() gives the same code once its handshake has timed out.
+          answered: relay.fromServer > 0,
+        }).toEqual({ tcp: "ECONNREFUSED", quic: "HTTP3HandshakeFailed", answered: true });
+      }
+      expect(await drain.finish()).toEqual({ held: "held", stopped: "fulfilled" });
+    });
+
+    test("answers a version it doesn't have with Version Negotiation", async () => {
+      using drain = await holdOneRequest();
+      drain.server.stop();
+      const reply = Promise.withResolvers<Buffer>();
+      const probe = await Bun.udpSocket({
+        hostname: "127.0.0.1",
+        socket: { data: (_socket, bytes) => reply.resolve(Buffer.from(bytes)) },
+      });
+      try {
+        // RFC 9000 section 17.2: a long header, padded to the least size of a first packet.
+        const [version, destination, source] = [randomBytes(4), randomBytes(8), randomBytes(8)];
+        const packet = Buffer.alloc(1200);
+        packet.set([0xc0, ...version, 8, ...destination, 8, ...source]);
+        probe.send(packet, drain.port, "127.0.0.1");
+        const bytes = await reply.promise;
+        // RFC 9000 section 17.2.1: version 0, and the two connection IDs the other way round.
+        expect({
+          longHeader: bytes[0] >> 7,
+          version: bytes.readUInt32BE(1),
+          destination: bytes.toString("hex", 6, 6 + bytes[5]),
+          source: bytes.toString("hex", 15, 15 + bytes[14]),
+        }).toEqual({
+          longHeader: 1,
+          version: 0,
+          destination: source.toString("hex"),
+          source: destination.toString("hex"),
+        });
+      } finally {
+        probe.close();
+      }
+      expect(await drain.finish()).toEqual({ held: "held", stopped: "fulfilled" });
+    });
+
+    // No process.exit() in the script: a refused connection that held the loop would keep the process alive.
+    test("the connections it refuses don't hold the drain or the process", async () => {
+      const script = `
+        const proceed = Promise.withResolvers();
+        const server = Bun.serve({
+          port: 0, hostname: "127.0.0.1", tls: ${JSON.stringify(tls)}, http3: true, http1: false,
+          async fetch() {
+            console.error("HELD");
+            await proceed.promise;
+            return new Response("held");
+          },
+        });
+        console.error("PORT=" + server.port);
+        ${STDIN_HELPERS}
+        readStdin(line => {
+          if (line.includes("stop")) {
+            server.stop().then(() => console.error("STOPPED"));
+            console.error("DRAINING");
+          }
+          if (line.includes("proceed")) proceed.resolve();
+        });
+      `;
+      await withCustomServer(script, async (port, send, waitForStderr) => {
+        using session = new Bun.FetchSession();
+        const held = fetchH3(port, "/", { session } as RequestInit).then(
+          res => res.text(),
+          err => err.code,
+        );
+        await waitForStderr(/HELD/);
+        send("stop");
+        await waitForStderr(/DRAINING/);
+        const refused = await Promise.all(Array.from({ length: 4 }, () => closeOfNewConnection(port)));
+        expect(await Promise.all(refused.map(connection => connection.closed))).toEqual(
+          Array(4).fill(connectionRefused),
+        );
+        send("proceed");
+        expect(await held).toBe("held");
+        await waitForStderr(/STOPPED/);
+      });
+    });
   });
 
   // The event loop closes a UDP socket whose receive fails. Its connections can't

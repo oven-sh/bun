@@ -704,6 +704,7 @@ impl SourceProvider for CollidingPluginModule {
             contents: Cow::Borrowed(b"export {};"),
             loader: Loader::Js,
             is_from_plugin: true,
+            resolve_dir: None,
         })
     }
 
@@ -895,6 +896,7 @@ impl SourceProvider for AssetPlugin {
             contents: Cow::Borrowed(b"export default 1;"),
             loader: self.answers_with,
             is_from_plugin: true,
+            resolve_dir: None,
         })
     }
 

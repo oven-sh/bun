@@ -8560,11 +8560,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .expect("hot_module_reloading parse always has at least one part");
             let mut hmr_transform_ctx = ConvertESMExportsForHmr {
                 last_part,
-                is_in_node_modules: self.source.path.is_node_module(),
                 imports_seen: Default::default(),
-                export_star_props: Vec::new(),
-                export_props: Vec::new(),
+                exports: Vec::new(),
                 stmts: Vec::new(),
+                namespace_ref: Ref::NONE,
             };
             hmr_transform_ctx.stmts.reserve({
                 // get a estimate on how many statements there are going to be

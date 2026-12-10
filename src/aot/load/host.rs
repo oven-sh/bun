@@ -556,6 +556,9 @@ impl<'a> LoadHost<'a> {
 
     pub(crate) fn directory_of<'p>(&self, path: &'p [u8]) -> Cow<'p, [u8]> {
         let working_directory = &self.input.options.code.working_directory;
+        if let Some(directory) = self.plugins.resolve_dir(path) {
+            return Cow::Owned(directory);
+        }
         match (self.plugins).directory_of_virtual_module(path, working_directory) {
             Some(directory) => Cow::Owned(directory),
             None => Cow::Borrowed(parent_directory(path)),

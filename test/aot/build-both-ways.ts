@@ -110,7 +110,7 @@ function sharedBuildScript(cases: Case[]) {
     onResolve(constraints: any, callback: any) {
       build.onResolve(within(constraints), (args: any) => {
         if (!isOwn(args.importer)) return undefined;
-        const result = callback({ ...args, importer: bare(args.importer) });
+        const result = callback({ ...args, importer: bare(args.importer), namespace: args.namespace.endsWith("-" + name) ? args.namespace.slice(0, -mark.length) : args.namespace });
         return typeof result?.then === "function" ? result.then(answer) : answer(result);
       });
       return this;

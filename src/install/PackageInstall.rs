@@ -201,9 +201,9 @@ impl InstallResult {
             && !failure.file.is_empty()
         {
             bun_core::pretty_errorln!(
-                "<r><red>{}<r>: copying file {}",
-                failure.err.name(),
-                bun_core::fmt::EscapeControlChars(bstr::BStr::new(&failure.file))
+                "<r><red>error<r>: could not copy {}: {}",
+                bun_core::fmt::EscapeControlChars(bstr::BStr::new(&failure.file)),
+                failure.err.name()
             );
         }
         self
@@ -1160,11 +1160,11 @@ impl<'a> PackageInstall<'a> {
             return None;
         }
 
-        let mut log = bun_ast::Log::init();
+        let log = bun_ast::Log::init();
 
         initialize_store();
 
-        let mut package_json_checker = bun_json::PackageJSONVersionChecker::init(source, &mut log);
+        let mut package_json_checker = bun_json::PackageJSONVersionChecker::init(source, &log);
         if package_json_checker.parse().is_err() || package_json_checker.has_errors() {
             return None;
         }

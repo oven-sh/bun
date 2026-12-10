@@ -562,7 +562,8 @@ test("a connection that is kept back for a cancelled text is given out again whe
   await using _ = await sql.reserve();
   const cancelled: any = sql.unsafe("select pg_sleep(60)").simple().execute();
   const adapter = cancelled[Object.getOwnPropertySymbols(cancelled).find(symbol => symbol.description === "adapter")!];
-  const inTransaction = () => adapter.connections.map((pooled: any) => pooled.connection.inTransaction);
+  // Whichever connection came up first is the reserved one.
+  const inTransaction = () => adapter.connections.map((pooled: any) => pooled.connection.inTransaction).sort();
   await server.asleep;
   const behind = settled(sql.unsafe("select 2").simple().execute());
   const seen = [inTransaction()];
@@ -1097,6 +1098,28 @@ describe.concurrent("cancel()", () => {
       connections: 1,
     });
   });
+});
+
+test("process.exit() from the code of a parameter sends the queries that are ahead of it", async () => {
+  await using server = await cancelServer();
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const sql = new Bun.SQL(process.env.URL, { max: 1 });
+       const select = toString => sql\`select \${{ toString }}::text as v\`.execute();
+       await Promise.all([select(() => "first"), select(() => process.exit(0))]);`,
+    ],
+    // Closes the socket. Windows resets the ones that a process leaves open, which drops what the server hasn't read.
+    env: { ...bunEnv, URL: server.url, BUN_DESTRUCT_VM_ON_EXIT: "1" },
+    stdio: ["ignore", "inherit", "inherit"],
+  });
+  await server.batch(1);
+  const closed = once(server.sockets[0], "close");
+  server.reply(...described(1), pgReadyForQuery());
+  await closed;
+  expect(server.messages).toBe("PDSBES");
+  expect(await proc.exited).toBe(0);
 });
 
 test("the native query handle refuses a second run()", async () => {

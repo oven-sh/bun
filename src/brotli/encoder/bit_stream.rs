@@ -44,12 +44,6 @@ pub(super) fn write_header(writer: &mut BitWriter, kind: MetaBlockKind, length: 
     }
 }
 
-/// One block type of each category, no distance parameters and no contexts.
-pub(super) fn write_plain_header(writer: &mut BitWriter, kind: MetaBlockKind, length: usize) {
-    write_header(writer, kind, length);
-    writer.write(13, 0);
-}
-
 pub(super) fn write_uncompressed(writer: &mut BitWriter, parts: [&[u8]; 2]) {
     write_header(
         writer,

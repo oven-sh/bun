@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, isGlibc } from "harness";
 import { join } from "node:path";
 
 test("the table of flags for shell completions lists every --aot flag of bun build", async () => {
@@ -9,7 +9,7 @@ test("the table of flags for shell completions lists every --aot flag of bun bui
     ...new Set(
       [
         ...(help + errors).matchAll(
-          /^\s+--(aot[a-z-]*|dts|explain|no-compile-function-source|compile-in-place|compile-inspector|obfuscate|trim(?:-locales)?)(?![a-z-])/gm,
+          /^\s+--(aot[a-z-]*|dts|library|explain|no-compile-function-source|compile-in-place|compile-inspector|obfuscate|trim(?:-locales)?)(?![a-z-])/gm,
         ),
       ].map(match => match[1]),
     ),
@@ -24,7 +24,7 @@ test("the table of flags for shell completions lists every --aot flag of bun bui
 });
 
 test.each([
-  ["bun.bash", /(?<=[ "])--([\w-]+)(?=[ "])/g],
+  ["bun.bash", /(?<=^ +compile\)\r?\n.*[ "])--([\w-]+)(?=[ "])/gm],
   ["bun.fish", / -l "([\w-]+)"/g],
   ["bun.zsh", /'--([\w-]+)\[/g],
 ])("%s offers every --aot flag of bun compile", async (file, offeredFlag) => {
@@ -41,5 +41,30 @@ test.each([
   const offered = new Set([...completions.matchAll(offeredFlag)].map(match => match[1]));
   expect(inHelp.filter(name => !offered.has(name))).toEqual([]);
   expect(completions).not.toContain("aot-log-type-mismatches");
+  expect(exitCode).toBe(0);
+});
+
+test.concurrent("bun.bash offers every flag of bun build", async () => {
+  await using build = Bun.spawn({ cmd: [bunExe(), "build", "--help"], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+  const [help, errors, exitCode] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
+  const inHelp = [...(help + errors).matchAll(/^\s+(?:-\w, )?(--(?!debug-)[a-z-]+)/gm)].map(match => match[1]);
+  expect(inHelp).toEqual(expect.arrayContaining(["--library", "--external", "--watch"]));
+  const shared = ["--define", "--loader", "--tsconfig-override", "--env-file", "--main-fields", "--jsx-runtime"];
+  const completions = await Bun.file(join(import.meta.dir, "..", "..", "completions", "bun.bash")).text();
+  const offered = completions.match(/^\s+build\)\r?\n.* -W "(.*?)"/m)![1].split(" ");
+  expect([...inHelp, ...shared].filter(name => !offered.includes(name))).toEqual([]);
+  expect(exitCode).toBe(0);
+});
+
+// The bash of macOS has no associative arrays, and Alpine comes without bash.
+test.concurrent.skipIf(!isGlibc).each(["build", "compile"])("bun.bash completes the word %s", async word => {
+  const script = `source "$0"; COMP_WORDS=(bun ${word}); COMP_CWORD=1; _bun_completions; echo "\${COMPREPLY[*]}"`;
+  await using bash = Bun.spawn({
+    cmd: ["bash", "-c", script, join(import.meta.dir, "..", "..", "completions", "bun.bash")],
+    env: bunEnv,
+    stdout: "pipe",
+  });
+  const [stdout, exitCode] = await Promise.all([bash.stdout.text(), bash.exited]);
+  expect(stdout.trim().split(" ")).toContain(word);
   expect(exitCode).toBe(0);
 });

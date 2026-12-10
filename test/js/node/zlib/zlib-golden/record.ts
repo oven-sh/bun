@@ -5,7 +5,8 @@
 //   bun bd record.ts --accept [new-cases.json]
 //
 // The results for damaged streams are those of 52cf8bebe, which had zlib-ng 2.3.3. So the first form is the one to add
-// such cases with. The second records the code under test, which the results of compressing are from.
+// such cases with. The second records the code under test, which the results of compressing are from,
+// and those of three streams that go beyond the window in their header, which that build refused.
 //
 // new-cases.json replaces the cases. It is a `Cases` of observe.ts, in which a result may be empty.
 import { fixture, library, loadCases, nameOf, observeDamaged, observeDeflate, WRONG, type Cases } from "./observe";

@@ -75,8 +75,7 @@ describe("HTMLRewriter", () => {
   // A handler that only settles once the event loop turns (setImmediate /
   // setTimeout / I/O) suspends the rewrite: `transform()` returns the
   // Response immediately and the failure surfaces on its body, exactly like
-  // Cloudflare's HTMLRewriter. It can no longer throw synchronously, because
-  // HTMLRewriter no longer nests the event loop inside `transform()`.
+  // Cloudflare's HTMLRewriter.
   it("fast async error inside element handler rejects the body", async () => {
     const res = new HTMLRewriter()
       .on("div", {
@@ -286,7 +285,7 @@ describe("HTMLRewriter", () => {
   });
 
   // Async content handlers suspend the lol-html rewrite until their promise
-  // settles, instead of spinning a nested event loop inside `transform()`.
+  // settles.
   // The rewritable unit is moved onto the heap for the duration of the
   // `await`, so post-`await` mutations still land on the element that gets
   // serialized, and handlers stay strictly one-at-a-time.
@@ -1144,13 +1143,8 @@ describe("HTMLRewriter", () => {
     });
 
     // A rejection from a Promise a handler creates but neither returns nor
-    // awaits is the user's to handle. Main's nested event loop hijacked it into
-    // `transform()`'s synchronous throw (swallowing unrelated rejections with
-    // exit 0); now it reaches the process-global unhandledRejection path.
-    //
-    // Fixture note: it has to be a real-await handler on a Response. A sync
-    // handler on a string input behaves the same pre- and post-PR, so that
-    // shape pins nothing.
+    // awaits is the user's to handle: it reaches the process-global
+    // unhandledRejection path.
     it("a detached rejection inside a handler reaches unhandledRejection", async () => {
       await using proc = Bun.spawn({
         cmd: [
@@ -1171,7 +1165,7 @@ describe("HTMLRewriter", () => {
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       // The rewrite itself succeeds; the detached rejection is reported and
-      // takes the process down, rather than being captured by transform().
+      // takes the process down.
       expect({ stdout: stdout.trim(), reported: stderr.includes("detached"), exitCode }).toEqual({
         stdout: "BODY:<p>ok</p>",
         reported: true,
@@ -2054,6 +2048,102 @@ it("#3334 regression", async () => {
     expect(result).toEqual("<div>new</div>");
   }
   Bun.gc(true);
+});
+
+// None of these inputs has a header list yet: nothing passed `headers`, and nothing has read `.headers`.
+// The last column is the `type` of blob(). A Blob keeps what the program gave it until reading .body moves its type to the header list.
+describe.each([
+  ["a Bun.file()", "", dir => new Response(Bun.file(join(dir, "page.html"))), "text/html;charset=utf-8"],
+  // This one is still being rewritten when transform() returns.
+  [
+    "a Bun.file() that takes many reads",
+    Buffer.alloc(1024 * 1024, "x").toString(),
+    dir => new Response(Bun.file(join(dir, "page.html"))),
+    "text/html;charset=utf-8",
+  ],
+  ["a Blob with a type", "", () => new Response(new Blob(["<p>hi</p>"], { type: "text/html" })), "text/html"],
+  [
+    "a Blob with a type, after .body was read",
+    "",
+    () => {
+      const response = new Response(new Blob(["<p>hi</p>"], { type: "text/html" }));
+      response.body;
+      return response;
+    },
+    "text/html;charset=utf-8",
+  ],
+])("transform(response) keeps the Content-Type that %s implies", (_, filler, input, typeOfBlob) => {
+  const make = () => {
+    const dir = tempDir("rewriter-content-type", { "page.html": "<p>hi</p>" + filler });
+    const transform = () =>
+      new HTMLRewriter()
+        .on("p", {
+          element(element) {
+            element.setAttribute("x", "1");
+          },
+        })
+        .transform(input(String(dir)));
+    return { transform, [Symbol.dispose]: () => dir[Symbol.dispose]() };
+  };
+  const expected = { type: "text/html;charset=utf-8", rewritten: true };
+  const isRewritten = body => body === '<p x="1">hi</p>' + filler;
+
+  it("in .headers", async () => {
+    using made = make();
+    const output = made.transform();
+    const type = output.headers.get("content-type");
+    expect({ type, rewritten: isRewritten(await output.text()) }).toEqual(expected);
+  });
+
+  it("in the response that Bun.serve sends", async () => {
+    using made = make();
+    await using server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: made.transform });
+    const response = await fetch(server.url);
+    const type = response.headers.get("content-type");
+    expect({ type, rewritten: isRewritten(await response.text()) }).toEqual(expected);
+  });
+
+  it("as the type of blob()", async () => {
+    using made = make();
+    const blob = await made.transform().blob();
+    expect({ type: blob.type, rewritten: isRewritten(await blob.text()) }).toEqual({ ...expected, type: typeOfBlob });
+  });
+
+  it("in a clone", async () => {
+    using made = make();
+    const clone = made.transform().clone();
+    const type = clone.headers.get("content-type");
+    expect({ type, rewritten: isRewritten(await clone.text()) }).toEqual(expected);
+  });
+});
+
+it.each([
+  ["set", headers => headers.set("content-type", "text/x-mine"), "text/x-mine"],
+  ["deleted", headers => headers.delete("content-type"), null],
+])("transform(response) goes by the input's header list if the program %s its Content-Type", async (_, edit, type) => {
+  using dir = tempDir("rewriter-content-type", { "page.html": "<p>hi</p>" });
+  const transform = (handlers = {}) => {
+    const input = new Response(Bun.file(join(String(dir), "page.html")));
+    edit(input.headers);
+    return new HTMLRewriter().on("p", handlers).transform(input);
+  };
+  await using server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    routes: { "/over": () => transform(), "/streamed": () => transform({ element: setImmediatePromise }) },
+  });
+  const sent = async route => (await fetch(server.url + route)).headers.get("content-type");
+  expect({
+    inHeaders: transform().headers.get("content-type"),
+    over: await sent("over"),
+    streamed: await sent("streamed"),
+    ofBlob: (await transform().blob()).type,
+  }).toEqual({
+    inHeaders: type,
+    over: type ?? "application/octet-stream",
+    streamed: type,
+    ofBlob: type ?? "text/plain;charset=utf-8",
+  });
 });
 
 it("#3489", async () => {
@@ -3519,7 +3609,7 @@ describe("invalid arguments throw instead of returning an error value", () => {
       e => e,
     );
     expect(err).toBeInstanceOf(TypeError);
-    expect(err.message).toBe("Expected a function");
+    expect(err.message).toBe("element.onEndTag() expects a function");
   });
 });
 
@@ -3566,7 +3656,11 @@ it("a missing argument is treated as undefined", () => {
     code: "ERR_INVALID_ARG_TYPE",
     message: "Expected string",
   });
-  expect(missing["element.onEndTag()"]).toEqual({ name: "TypeError", code: undefined, message: "Expected a function" });
+  expect(missing["element.onEndTag()"]).toEqual({
+    name: "TypeError",
+    code: undefined,
+    message: "element.onEndTag() expects a function",
+  });
   expect(missing["detached.onEndTag()"]).toEqual({ returned: null });
 });
 
@@ -3809,6 +3903,62 @@ describe("GC pressure mid-rewrite", () => {
     });
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
     expect(stdout).toBe("iteration 0 saw 5\niteration 1 saw 5\niteration 2 saw 5\ndone\n");
+    expect(exitCode).toBe(0);
+  });
+
+  it("pull() stops the server while the rewritten response drains", async () => {
+    const fixture = /* js */ `
+      const chunk = new TextEncoder().encode("<p>" + Buffer.alloc(256 * 1024, "x") + "</p>");
+      let pulls = 0, isArmed = false;
+      const server = Bun.serve({
+        port: 0,
+        fetch() {
+          const pull = controller => {
+            pulls++;
+            if (isArmed) {
+              isArmed = false;
+              server.stop(true);
+              Bun.gc(true);
+              console.log("stopped");
+            }
+            controller.enqueue(chunk);
+          };
+          const input = new Response(new ReadableStream({ pull }, { highWaterMark: 0 }));
+          return new HTMLRewriter().on("p", { element() {} }).transform(input);
+        },
+      });
+      const closed = Promise.withResolvers();
+      const socket = await Bun.connect({
+        hostname: "127.0.0.1",
+        port: server.port,
+        socket: {
+          open(socket) {
+            socket.write("GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n");
+            socket.pause();
+          },
+          data() {},
+          close: closed.resolve,
+        },
+      });
+      // Wait until the socket buffers are full and pull() is no longer called.
+      for (let idle = 0, seen = 0; idle < 50; idle = seen > 0 && seen === pulls ? idle + 1 : 0) {
+        if (pulls > 2000) throw new Error("no backpressure");
+        seen = pulls;
+        await new Promise(setImmediate);
+      }
+      isArmed = true;
+      socket.resume();
+      await closed.promise;
+      console.log("closed");
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", fixture],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout).toBe("stopped\nclosed\n");
     expect(exitCode).toBe(0);
   });
 

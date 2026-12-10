@@ -192,6 +192,13 @@ export function featuresThatKeep(address: number, removed: readonly FeatureName[
   return range && table!.sets[range.set]!.map(nameOf).filter(name => !removed.includes(name));
 }
 
+// How many bytes of this Bun leave with `removed` while every other feature stays.
+export function bytesThatLeaveWith(removed: readonly FeatureName[]): number {
+  return (table?.ranges ?? [])
+    .filter(({ set }) => table!.sets[set]!.every(index => removed.includes(nameOf(index))))
+    .reduce((sum, { start, end }) => sum + end - start, 0);
+}
+
 // Where the bytes that go with `feature` are in this Bun, given the features that were removed from an executable.
 export function describeBytesRemovedWith(feature: FeatureName, removedIndexes: readonly number[]): string {
   if (table === undefined) return "this Bun has no trim table";
@@ -270,4 +277,4 @@ export function removedOnlyWith(name: string): string[] {
   return chosen.slice(1).map(each => each.name);
 }
 
-declare("a Bun that trims", () => (canTrim ? undefined : "this build of Bun doesn't support --trim"));
+declare("--trim support", () => (canTrim ? undefined : "this build of Bun doesn't support --trim"));

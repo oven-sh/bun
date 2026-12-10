@@ -69,7 +69,7 @@ pub(crate) struct ContextLut {
 }
 
 impl ContextLut {
-    pub(crate) const ZEROS: Self = Self {
+    const ZEROS: Self = Self {
         last: [0; 256],
         second_last: [0; 256],
     };
@@ -89,14 +89,6 @@ impl ContextLut {
             i += 1;
         }
         lut
-    }
-
-    /// What `byte` adds to the context of the next literal, and to that of the one after it.
-    #[inline(always)]
-    #[allow(clippy::indexing_slicing)] // A `u8` into 256 entries.
-    pub(crate) fn parts(&self, byte: u8) -> [u8; 2] {
-        let byte = usize::from(byte);
-        [self.last[byte], self.second_last[byte]]
     }
 
     pub(crate) const fn tables(mode: ContextMode) -> [[u8; 256]; 2] {

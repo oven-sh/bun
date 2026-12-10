@@ -13,24 +13,33 @@
  * in milliseconds; the schedule's real timing is asserted separately.
  */
 import { describe, expect, spyOn, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo } from "node:net";
 import { dirname, join } from "node:path";
 
 import { pins } from "../../scripts/build/ci-images/spec.ts";
 import type { Config } from "../../scripts/build/config.ts";
+import { nodejsHeaders } from "../../scripts/build/deps/nodejs-headers.ts";
 import {
   checkSha256,
   downloadRetry,
   downloadWithRetry,
   fetchPrebuilt,
+  githubArchiveUrl,
   pinnedSha256,
   prefetchPathForUrl,
+  sha256OfTree,
   type RetryPolicy,
 } from "../../scripts/build/download.ts";
 import { BuildError, describeError } from "../../scripts/build/error.ts";
-import { ensureWindowsSysroot, XWIN_VERSION } from "../../scripts/build/winsysroot.ts";
+import {
+  ensureWindowsSysroot,
+  UCRT_SERVICING_SHA256,
+  UCRT_SERVICING_VERSION,
+  ucrtServicingLibDir,
+  XWIN_VERSION,
+} from "../../scripts/build/winsysroot.ts";
 
 const BODY = "tarball bytes";
 
@@ -110,7 +119,7 @@ test("a download that fails on every attempt but the last still succeeds", async
   await using server = await fakeServer(Array(downloadRetry.attempts - 1).fill("drop"));
   const dest = join(String(dir), "dep.tar.gz");
 
-  const { lines } = await withLogCaptured(() => downloadWithRetry(server.url, dest, "dep", noBackoff));
+  const { lines } = await withLogCaptured(() => downloadWithRetry(server.url, dest, noBackoff));
 
   expect(readFileSync(dest, "utf8")).toBe(BODY);
   expect(server.requests).toBe(downloadRetry.attempts);
@@ -122,7 +131,7 @@ test("429 is retried, and the retry line says what failed", async () => {
   await using server = await fakeServer(["429 Too Many Requests"]);
   const dest = join(String(dir), "dep.tar.gz");
 
-  const { lines } = await withLogCaptured(() => downloadWithRetry(server.url, dest, "dep", noBackoff));
+  const { lines } = await withLogCaptured(() => downloadWithRetry(server.url, dest, noBackoff));
 
   expect(readFileSync(dest, "utf8")).toBe(BODY);
   expect(server.requests).toBe(2);
@@ -134,9 +143,7 @@ test("404 is not retried and is thrown as-is (prefetch-deps.ts matches on the me
   await using server = await fakeServer(["404 Not Found"]);
   const dest = join(String(dir), "dep.tar.gz");
 
-  const { result: err, lines } = await withLogCaptured(() =>
-    rejection(downloadWithRetry(server.url, dest, "dep", noBackoff)),
-  );
+  const { result: err, lines } = await withLogCaptured(() => rejection(downloadWithRetry(server.url, dest, noBackoff)));
 
   expect(err).toBeInstanceOf(BuildError);
   expect((err as BuildError).message).toBe(`HTTP 404 Not Found for ${server.url}`);
@@ -150,9 +157,7 @@ test("giving up reports the attempt count and the failure that ended it", async 
   await using server = await fakeServer([], { dropForever: true });
   const dest = join(String(dir), "dep.tar.gz");
 
-  const { result, lines } = await withLogCaptured(() =>
-    rejection(downloadWithRetry(server.url, dest, "dep", noBackoff)),
-  );
+  const { result, lines } = await withLogCaptured(() => rejection(downloadWithRetry(server.url, dest, noBackoff)));
   const err = result as BuildError;
 
   expect(err).toBeInstanceOf(BuildError);
@@ -233,13 +238,13 @@ test("a download whose sha256 is not the pinned one is neither kept nor retried"
   const dest = join(String(dir), "dep.tar.gz");
   const other = sha256Of("other bytes");
 
-  const err = await rejection(downloadWithRetry(server.url, dest, "dep", noBackoff, undefined, other));
+  const err = await rejection(downloadWithRetry(server.url, dest, noBackoff, other));
 
   expect((err as BuildError).message).toBe(`${server.url}: sha256 is ${sha256Of(BODY)}, expected ${other}`);
   expect(server.requests).toBe(1);
   expect(readdirSync(String(dir))).toEqual([]);
 
-  await downloadWithRetry(server.url, dest, "dep", noBackoff, undefined, sha256Of(BODY));
+  await downloadWithRetry(server.url, dest, noBackoff, sha256Of(BODY));
   expect(readFileSync(dest, "utf8")).toBe(BODY);
 });
 
@@ -296,16 +301,17 @@ describe("prebuilt tarballs", () => {
         withLogCaptured(() =>
           fetchPrebuilt("WebKit", server.url.href + TARBALL, dest, "tag", pinned && sha256Of(pinned)),
         ),
-      /** The command ninja runs. */
-      async fetch(pinned: Record<string, Uint8Array> | undefined, { generatorsOnly = false } = {}) {
+      /** The command the build runs. */
+      async fetch(pinned: Record<string, Uint8Array> | string | undefined, { generatorsOnly = false } = {}) {
         const sums = join(String(dir), "webkit.sha256");
-        const lines = Object.entries(pinned ?? {}).map(([path, bytes]) => `${sha256Of(bytes)}  ${path}\n`);
-        write(sums, lines.join(""));
+        const listed = Object.entries(typeof pinned === "object" ? pinned : {});
+        write(sums, listed.map(([path, bytes]) => `${sha256Of(bytes)}  ${path}\n`).join(""));
         await using proc = Bun.spawn({
           cmd: [
             bunExe(),
             join(import.meta.dir, "../../scripts/build/fetch-cli.ts"),
-            ...["prebuilt", "WebKit", server.url.href + TARBALL, dest, "tag", pinned ? sums : "-"],
+            ...["prebuilt", "WebKit", server.url.href + TARBALL, dest, "tag"],
+            typeof pinned === "object" ? sums : (pinned ?? "-"),
           ],
           env: {
             ...bunEnv,
@@ -373,6 +379,21 @@ describe("prebuilt tarballs", () => {
       exitCode: 1,
     });
     expect(r.unpacked()).toBeUndefined();
+  });
+
+  test.concurrent("the pin can be the sha256 itself", async () => {
+    const [good, evil] = await Promise.all([archive("good"), archive("evil")]);
+    const assets = { [TARBALL]: evil };
+    await using r = release(assets);
+
+    expect(await r.fetch(sha256Of(good))).toEqual({
+      error: `error: ${r.url(TARBALL)}: sha256 is ${sha256Of(evil)}, expected ${sha256Of(good)}`,
+      exitCode: 1,
+    });
+    expect(r.unpacked()).toBeUndefined();
+    assets[TARBALL] = good;
+    expect(await r.fetch(sha256Of(good))).toEqual(ok);
+    expect(r.unpacked()).toBe("good");
   });
 
   test.concurrent("does not download a tarball that has no pin", async () => {
@@ -456,6 +477,126 @@ describe("prebuilt tarballs", () => {
 });
 
 /** What ensureWindowsSysroot() reads of a CI build for Windows on `host`, with no sysroot on the machine. */
+describe("archives of a commit", () => {
+  const [repo, commit] = ["owner/dep", Buffer.alloc(40, "c").toString()];
+  const files = { "a.c": "a\n", "a/b.c": "b\n", "a-b.c": "" };
+  // sha256sum's lines, sorted by path.
+  const pin = sha256Of(`${sha256Of("")}  a-b.c\n${sha256Of("a\n")}  a.c\n${sha256Of("b\n")}  a/b.c\n`);
+  const archive = (files: Record<string, string>, top = `dep-${commit}`, level = 6) =>
+    new Bun.Archive(Object.fromEntries(Object.entries(files).map(([path, text]) => [`${top}/${path}`, text])), {
+      compress: "gzip",
+      level,
+    }).bytes();
+
+  /** The command the build runs, with the download served from the prefetch directory. */
+  async function fetchDep(bytes: Uint8Array, tree: Record<string, string> = {}, patches: string[] = []) {
+    using dir = tempDir("build-dep-sha256", tree);
+    const at = (path: string) => join(String(dir), path);
+    const prefetched = prefetchPathForUrl(githubArchiveUrl(repo, commit), at("prefetch"))!;
+    mkdirSync(dirname(prefetched), { recursive: true });
+    writeFileSync(prefetched, bytes);
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        join(import.meta.dir, "../../scripts/build/fetch-cli.ts"),
+        ...["dep", "dep", repo, commit, pin, at("vendor/dep"), at("cache"), ...patches.map(at)],
+      ],
+      env: { ...bunEnv, BUN_BUILD_PREFETCH_DIR: at("prefetch") },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    const vendor = existsSync(at("vendor")) ? [...new Bun.Glob("**").scanSync({ cwd: at("vendor"), dot: true })] : [];
+    return {
+      error: stderr.split("\n")[0].replace(/[0-9a-f]{16,}/g, hex => (hex === pin ? "<pin>" : "<hex>")),
+      vendor: Object.fromEntries(
+        vendor
+          .filter(path => !path.endsWith(".ref"))
+          .map(path => [
+            path.replaceAll("\\", "/"),
+            readFileSync(join(at("vendor"), path), "utf8").replaceAll("\r", ""),
+          ]),
+      ),
+      stamped: existsSync(at("vendor/dep/.ref")),
+      cached: readdirSync(at("cache")).length,
+      exitCode,
+    };
+  }
+  const unpacked = { "dep/a.c": "a\n", "dep/a/b.c": "b\n", "dep/a-b.c": "" };
+  const ok = { error: "", vendor: unpacked, stamped: true, cached: 1, exitCode: 0 };
+  const refused = (error: string, vendor = {}) => ({ error, vendor, stamped: false, cached: 0, exitCode: 1 });
+  const mismatch = "error: dep-<hex>.tar.gz: the sha256 of its files is <hex>, expected <pin>";
+
+  test.concurrent("unpacks the pinned files over what was there", async () => {
+    expect(await fetchDep(await archive(files), { "vendor/dep/old.c": "old" })).toEqual(ok);
+  });
+
+  test.concurrent("the pin holds however GitHub packs the files", async () => {
+    const reversed = Object.fromEntries(Object.entries(files).reverse());
+    expect(await fetchDep(await archive(reversed, "renamed", 1))).toEqual(ok);
+  });
+
+  test.concurrent("the pin is of the files before they are patched", async () => {
+    const patch = "--- a/a.c\n+++ b/a.c\n@@ -1 +1 @@\n-a\n+patched\n";
+    expect(await fetchDep(await archive(files), { "fix.patch": patch }, ["fix.patch"])).toEqual({
+      ...ok,
+      vendor: { ...unpacked, "dep/a.c": "patched\n" },
+    });
+  });
+
+  test.concurrent.each([
+    ["a changed file", { ...files, "a.c": "evil\n" }],
+    ["an added file", { ...files, "build.rs": "" }],
+    ["an added stamp", { ...files, ".ref": "" }],
+    ["a missing file", { "a.c": "a\n", "a/b.c": "b\n" }],
+    ["a renamed file", { "a.c": "a\n", "a/c.c": "b\n", "a-b.c": "" }],
+    ["swapped files", { ...files, "a.c": "b\n", "a/b.c": "a\n" }],
+  ])("refuses %s, and leaves none of the archive behind", async (_, other) => {
+    expect(await fetchDep(await archive(other), { "vendor/dep/old.c": "old" })).toEqual(
+      refused(mismatch, { "dep/old.c": "old" }),
+    );
+  });
+
+  test.concurrent("keeps an archive that tar fails on, which a full disk makes of any", async () => {
+    const result = await fetchDep((await archive(files)).subarray(0, 40), { "vendor/dep/old.c": "old" });
+    expect(result).toEqual({ ...refused(result.error, { "dep/old.c": "old" }), cached: 1 });
+    expect(result.error).toStartWith("error: tar extract");
+  });
+
+  test.concurrent("removes what a killed fetch left, and not what a running one is writing", async () => {
+    const nobody = 2 ** 31 - 1;
+    const kept = { [`dep.${process.pid}.staging/a.c`]: "", [`other.${nobody}.staging/a.c`]: "" };
+    const tree = { ...kept, [`dep.${nobody}.staging/a.c`]: "" };
+    expect(
+      await fetchDep(await archive(files), Object.fromEntries(Object.keys(tree).map(path => [`vendor/${path}`, ""]))),
+    ).toEqual({ ...ok, vendor: { ...unpacked, ...kept } });
+  });
+
+  test.skipIf(isWindows).each([`a-b.c\n${sha256Of("a\n")}  a.c`, "a\\b.c", "é.c"])("refuses the name %j", name => {
+    using dir = tempDir("build-tree-sha256", { [name]: "", "a/b.c": "b\n" });
+    expect(() => sha256OfTree(String(dir))).toThrow("has a backslash or what is not printable ASCII in it");
+  });
+
+  test.skipIf(isWindows)("a symbolic link is refused, to a file or to a directory", () => {
+    for (const [link, target] of [
+      ["a.c", "../outside/a.c"],
+      ["a", "../outside"],
+    ]) {
+      using dir = tempDir("build-tree-sha256", { "outside/a.c": "a\n", "tree/a-b.c": "" });
+      symlinkSync(target, join(String(dir), "tree", link));
+      expect(() => sha256OfTree(join(String(dir), "tree"))).toThrow(`${link} is neither a file nor a directory`);
+    }
+  });
+});
+
+test("the headers of the pinned Node.js are pinned, and those of another are not", () => {
+  const pinOf = (nodejsVersion: string) => {
+    const source = nodejsHeaders.source({ nodejsVersion, cacheDir: "cache" } as Config);
+    return source.kind === "prebuilt" ? source.sha256 : source.kind;
+  };
+  expect([pinOf(pins.nodejs.version), pinOf("1.2.3")]).toEqual([pins.nodejs.sha256.headers, undefined]);
+});
+
 function windowsCrossConfig(root: string, host: Pick<Config["host"], "os" | "arch">) {
   return {
     windows: true,
@@ -496,6 +637,33 @@ test("an xwin archive whose sha256 is not the pinned one is not unpacked", async
   expect(stderr).toContain(`expected ${pins.windowsSysroot.xwinSha256.x64}`);
   expect(readdirSync(cfg.cacheDir)).toEqual([]);
   expect(exitCode).not.toBe(0);
+});
+
+test.each([
+  ["x64", "x64"],
+  ["aarch64", "arm64"],
+] as const)("a UCRT package for %s whose sha256 is not the pinned one is not unpacked", async (arch, msArch) => {
+  using dir = tempDir("build-ucrt-sha256", {
+    "sysroot/Windows Kits/10/Include/um.h": "",
+    [`sysroot/Windows Kits/10/Lib/10/um/${msArch}/kernel32.Lib`]: "",
+    "sysroot/VC/Tools/MSVC/14/include/vcruntime.h": "",
+    [`cache/ucrt-servicing-${UCRT_SERVICING_VERSION}/${msArch}/libucrt.lib`]: "unpacked unchecked",
+    [`cache/ucrt-servicing-${UCRT_SERVICING_VERSION}/${msArch}/ucrt.lib`]: "unpacked unchecked",
+  });
+  const cfg = { ...windowsCrossConfig(String(dir), { os: "linux", arch: "x64" }), arch } as Config;
+  const fetched = spyOn(globalThis, "fetch").mockResolvedValue(new Response(BODY));
+  try {
+    const { result } = await withLogCaptured(() => rejection(ensureWindowsSysroot(cfg)));
+    const pkg = `microsoft.windows.sdk.cpp.${msArch}`;
+    expect((result as Error).message).toBe(
+      `https://api.nuget.org/v3-flatcontainer/${pkg}/${UCRT_SERVICING_VERSION}/${pkg}.${UCRT_SERVICING_VERSION}.nupkg: ` +
+        `sha256 is ${sha256Of(BODY)}, expected ${UCRT_SERVICING_SHA256[arch]}`,
+    );
+    expect(existsSync(ucrtServicingLibDir(cfg)!)).toBe(false);
+    expect(readdirSync(`${ucrtServicingLibDir(cfg)}-staging`)).toEqual([]);
+  } finally {
+    fetched.mockRestore();
+  }
 });
 
 test("a host xwin has no release for is told so", async () => {

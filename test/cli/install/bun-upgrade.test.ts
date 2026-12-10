@@ -17,7 +17,9 @@ import {
 } from "harness";
 import { readdirSync, statSync } from "node:fs";
 import { copyFile, link, mkdir, realpath, writeFile } from "node:fs/promises";
+import { crc32, deflateRawSync } from "node:zlib";
 import { basename, join } from "path";
+import { build, field, u16, u32 } from "../../js/bun/archive-zip/zip";
 const { openTempDirWithoutSharingDelete, closeTempDirHandle } = upgrade_test_helpers;
 
 // The asset `bun upgrade` picks for the target this test runs on, and the
@@ -27,10 +29,8 @@ const releaseArch = process.arch === "arm64" ? "aarch64" : "x64";
 const releaseFolder = `bun-${releaseOs}-${releaseArch}${isMusl ? "-musl" : ""}`;
 const releaseAsset = `${releaseFolder}.zip`;
 
-// Last line `bun upgrade` prints when the downloaded archive is not a zip. On
-// POSIX `unzip` rejects it; on Windows Expand-Archive's failure is only noticed
-// when the executable it should have produced is missing.
-const unpackFailure = isWindows ? "error: Failed to verify Bun (code: ENOENT)\n" : "Unzip failed (exit code: 9)\n";
+// Last line `bun upgrade` prints when the downloaded archive is not a zip.
+const unpackFailure = "error: Failed to unzip the download: no end of central directory record found\n";
 
 // `bun upgrade` swaps out the executable it runs as, so the release flows run a
 // stand-in in a temp dir instead of bunExe() itself. A hard link is enough: the
@@ -91,8 +91,6 @@ function allAssetNames(profile = false) {
 }
 
 // Build a minimal ZIP archive with a single stored (uncompressed) entry.
-// `unzip -o` on POSIX restores the mode from the Unix external-attrs field;
-// Expand-Archive on Windows ignores it.
 function makeZipStored(entryName: string, data: Buffer, unixMode: number): Buffer {
   const nameBytes = Buffer.from(entryName, "utf8");
   const crc = Bun.hash.crc32(data);
@@ -167,7 +165,7 @@ function makeZipStored(entryName: string, data: Buffer, unixMode: number): Buffe
 
 // Write a release zip for the current target that, once unpacked, yields an
 // executable at the path `bun upgrade` verifies. On POSIX a shell script is
-// enough because `unzip` preserves the mode bits; on Windows the verify step
+// enough because the mode bits are preserved; on Windows the verify step
 // spawns `bun.exe` directly, so the archive has to carry a real PE image.
 async function writeFakeReleaseZip(outPath: string, version: string): Promise<void> {
   if (isWindows) {
@@ -470,8 +468,7 @@ it.concurrent("recreates the staging directory in the temp dir instead of reusin
 
   // Nothing that existed in the staging directory before the upgrade started
   // may survive into the directory the new binary is unpacked and verified in.
-  // The failed unpack leaves nothing behind either: bun removes its own
-  // download (bun.zip) again.
+  // The failed unpack leaves nothing behind either.
   expect(readdirSync(join(stagingRootPath, "9.9.9"))).toEqual([]);
 
   if (!isWindows) {
@@ -505,6 +502,69 @@ it.concurrent.skipIf(isWindows)("removes what it unpacked when the new executabl
   const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
   expect(stderr).toEndWith("error: Failed to verify Bun (code: EACCES)\n");
   expect(readdirSync(String(stagingRoot))).toEqual([]);
+  expect(exitCode).toBe(1);
+});
+
+// The stand-in for the new executable is a shell script.
+it.concurrent.skipIf(isWindows)("unpacks the release without a program in PATH, whatever the umask is", async () => {
+  using dir = tempDir("bun-upgrade-no-path", { install: {}, staging: {}, empty: {} });
+  const script = fakeReleaseScript("9.9.9") + Buffer.alloc(4096, "# padding\n").toString();
+  const zipPath = join(String(dir), "release.zip");
+  // As `ditto` writes them, which packs the releases for macOS.
+  const times = [u32(1.7e9), u32(1.7e9)];
+  const extra = field(0x5855, ...times);
+  const deferred = { crc32: 0, size: 0, compressedSize: 0, extra: field(0x5855, ...times, u16(501), u16(20)) };
+  const folder = (name: string) => ({ name, mode: 0o40755, flags: 0, extra });
+  const file = (name: string, data: string, mode: number) => {
+    const sizes = [0x08074b50, crc32(data), deflateRawSync(data).length, data.length];
+    return { name, data, mode, method: 8, flags: 8, extra, local: deferred, behind: Buffer.concat(sizes.map(u32)) };
+  };
+  const release = build([
+    folder(`${releaseFolder}/`),
+    file(`${releaseFolder}/bun`, script, 0o100755),
+    folder("__MACOSX/"),
+    folder(`__MACOSX/${releaseFolder}/`),
+    file(`__MACOSX/${releaseFolder}/._bun`, "attributes", 0o100644),
+  ]);
+  const [execPath] = await Promise.all([installStandIn(join(String(dir), "install")), writeFile(zipPath, release)]);
+  using server = startReleaseServer({ tagName: "bun-v9.9.9", zipPath });
+
+  await using proc = Bun.spawn({
+    cmd: ["/bin/sh", "-c", 'umask 077 && exec "$0" upgrade --stable', execPath],
+    cwd: String(dir),
+    stdout: null,
+    stdin: "pipe",
+    stderr: "pipe",
+    env: { ...server.env, BUN_TMPDIR: join(String(dir), "staging"), PATH: join(String(dir), "empty") },
+  });
+
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toContain("Welcome to Bun v9.9.9!");
+  expect(await Bun.file(execPath).text()).toBe(script);
+  expect(statSync(execPath).mode & 0o777).toBe(0o755);
+  expect(exitCode).toBe(0);
+});
+
+it.concurrent("installs nothing from a release whose contents do not match their CRC-32", async () => {
+  const exe = `${releaseFolder}/${isWindows ? "bun.exe" : "bun"}`;
+  const zip = makeZipStored(exe, Buffer.from(fakeReleaseScript("9.9.9")), 0o755);
+  zip[30 + exe.length] ^= 1;
+  using download = tempDir("bun-upgrade-download", { "release.zip": zip });
+  using stagingRoot = tempDir("bun-upgrade-damaged", {});
+  using server = startReleaseServer({ tagName: "bun-v9.9.9", zipPath: join(String(download), "release.zip") });
+
+  await using proc = Bun.spawn({
+    cmd: [standInExe, "upgrade", "--stable"],
+    cwd: standInDir,
+    stdout: null,
+    stdin: "pipe",
+    stderr: "pipe",
+    env: { ...server.env, BUN_TMPDIR: String(stagingRoot) },
+  });
+
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toEndWith(`error: Failed to unzip the download: entry "${exe}" failed CRC-32 verification\n`);
+  expect(readdirSync(join(String(stagingRoot), "9.9.9"))).toEqual([]);
   expect(exitCode).toBe(1);
 });
 

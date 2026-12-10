@@ -25,6 +25,12 @@ function getTempFile() {
   return join(tmpdir.path, `fastutf8stream-${process.pid}-${Date.now()}-${fileCounter++}.log`);
 }
 
+// Bun: upstream leaves this to the thread pool, where it races with flushSync().
+function write(...args) {
+  const callback = args.pop();
+  setImmediate(callback, null, writeSync(...args));
+}
+
 runTests(false);
 runTests(true);
 
@@ -53,6 +59,7 @@ function runTests(sync) {
   let reportEagain = true;
 
   const fsOverride = {
+    write,
     writeSync: common.mustCall((...args) => {
       if (reportEagain) {
         reportEagain = false;

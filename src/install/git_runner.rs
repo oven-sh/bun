@@ -1,5 +1,6 @@
 //! Runs the install's `git` commands as child processes on the install thread's event loop.
 
+use bun_sort::SharedSort;
 use core::cell::Cell;
 use core::ffi::CStr;
 use core::sync::atomic::Ordering;
@@ -110,7 +111,7 @@ impl Finalize {
             .git_finalize
             .take()
             .expect("a clone or checkout task carries its finalize step");
-        let log = &mut task.log;
+        let log = &task.log;
         let result = match (finalize, &mut task.job) {
             (Finalize::Repo, Job::GitClone { .. }) => Ok(()),
             (Finalize::PublishRepo(staging, url, replaces), Job::GitClone { request }) => {
@@ -139,7 +140,7 @@ impl Finalize {
 /// Strips the fresh checkout in `staging`, moves it into the cache, and reads its `package.json`.
 fn finish_checkout(
     req: &Task::GitCheckoutRequest,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     staging: CacheStaging,
     tree: &[u8],
 ) -> Result<ExtractData, Error> {
@@ -203,7 +204,7 @@ fn copy_linked_files(checkout: &bun_sys::Dir, tree: &[u8]) -> bun_sys::Maybe<()>
         .filter_map(|entry| strings::split_once_char(entry, b'\t'))
         .map(|(head, path)| (path, &head[..head.len().min(LINK.len())]))
         .collect();
-    entries.sort_unstable();
+    entries.shared_sort();
 
     // Read every symlink's target before replacing any, because a symlink can point to another
     // symlink. `None` marks an entry that is not a symlink, or one that git wrote no file for.
@@ -388,7 +389,7 @@ pub(crate) fn bundles_dependencies(package_dir: &bun_sys::Dir) -> bool {
         return false;
     };
     let source = bun_ast::Source::init_path_string("package.json", &contents[..]);
-    crate::bun_json::ParsedJson::parse_package_json(&source, &mut bun_ast::Log::init()).is_ok_and(
+    crate::bun_json::ParsedJson::parse_package_json(&source, &bun_ast::Log::init()).is_ok_and(
         |parsed| {
             let root = &parsed.root;
             // Either `true` or a non-empty list of names. `as_array` returns `None` for `[]`.
@@ -410,7 +411,7 @@ pub(crate) fn read_package_json_in(package_dir: &bun_sys::Dir) -> bun_sys::Maybe
 /// `json` is the result of `read_package_json_in` for the checkout in the cache.
 fn read_package_json(
     req: &Task::GitCheckoutRequest,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     json: bun_sys::Maybe<Vec<u8>>,
 ) -> Result<ExtractData, Error> {
     let name = req.name.slice();
@@ -432,7 +433,7 @@ fn read_package_json(
                 None,
                 bun_ast::Loc::EMPTY,
                 format_args!(
-                    "\"package.json\" for \"{}\" failed to open: {}",
+                    "could not open the package.json of \"{}\": {}",
                     for_terminal(BStr::new(name)),
                     BStr::new(err.name())
                 ),
@@ -497,7 +498,7 @@ impl CacheStaging {
     /// already exists and passes `is_complete`.
     fn publish(
         self,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         name: &[u8],
         folder_name: &[u8],
         is_complete: &dyn Fn(&bun_sys::Dir) -> bool,
@@ -511,7 +512,7 @@ impl CacheStaging {
                     None,
                     bun_ast::Loc::EMPTY,
                     format_args!(
-                        "moving \"{}\" to cache dir failed: {}",
+                        "could not move \"{}\" to the cache directory: {}",
                         for_terminal(BStr::new(name)),
                         err
                     ),
@@ -694,7 +695,7 @@ fn has_no_links(dir: &bun_sys::Dir) -> bool {
 fn finish_clone(
     id: Task::Id,
     req: &Task::GitCloneRequest,
-    log: &mut bun_ast::Log,
+    log: &bun_ast::Log,
     staging: CacheStaging,
     url: &[u8],
     replaces: bool,
@@ -837,7 +838,7 @@ impl GitSubprocess {
 
     fn log_failure(&self, args: core::fmt::Arguments<'_>) {
         let is_required = self.is_required();
-        let log = &mut self.task().log;
+        let log = &self.task().log;
         if is_required {
             log.add_error_fmt(None, bun_ast::Loc::EMPTY, args);
         } else {
@@ -1449,7 +1450,8 @@ impl GitSubprocess {
 bun_spawn::link_impl_ProcessExit! {
     InstallGit for GitSubprocess => |this| {
         // SAFETY: `this` is the live runner installed via `set_exit_owner`.
-        on_process_exit(status, rusage) =>
-            RefPtr::init_ref(this).on_process_exit(status, rusage),
+        on_process_exit(status, rusage) => bun_removable_features::removable_body_behind_value!(Install, {
+            RefPtr::init_ref(this).on_process_exit(status, rusage)
+        }),
     }
 }

@@ -13,6 +13,7 @@ mod kept_frames_tests;
 mod known_members;
 mod link_lookups;
 mod module_set;
+mod names_of_import_calls;
 mod names_of_mocks;
 mod namespace_members;
 mod order;
@@ -52,10 +53,12 @@ pub use graph::ModuleGraph;
 pub use instances::InstanceLayout;
 pub use interop::{ImportPhase, Interop, ModuleKind, RequireResult, SyntheticExportRule};
 pub(crate) use known_members::{KnownMemberValues, KnownObjects, Validity, is_enum};
+pub(crate) use names_of_import_calls::{find_function_of_promise, find_method_of_promise};
 pub use plan::{Member, ModuleRef, Shape, Site, View};
 pub use reexport_paths::{PathStep, ReexportPath};
 pub use referents::{Library, LinkedProject, find_name_stored_as_module_exports};
 pub use requests::Spelling;
+pub(crate) use requests::find_type_attribute;
 pub(crate) use spelled_files::{directory_of, find_files_that_unknown_names_may_require};
 pub(crate) use test_replacements::asks_for_original_beside_mock;
 pub use unlinked_files::UnlinkedFiles;
@@ -783,8 +786,13 @@ fn bind_scanned_modules(
             evaluating_sites,
             unread_sites: imports.unread_sites,
             destructured_holders: imports.destructured_holders,
+            patterns_of_import_calls: imports.patterns_of_import_calls,
+            members_of_import_calls: imports.members_of_import_calls,
+            owners_behind_import_calls: imports.owners_behind_import_calls,
             holders: imports.holders,
             holders_by_call: OnceLock::new(),
+            names_of_dynamic_stars: OnceLock::new(),
+            requests_by_target: OnceLock::new(),
             answer_members: imports.answer_members,
             names_read_on_answers: imports.names_read_on_answers,
             exports,

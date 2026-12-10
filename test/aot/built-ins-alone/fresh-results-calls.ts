@@ -307,11 +307,17 @@ export const calls: Record<string, string[]> = {
   "native:Bindgen:pack_command.bind.ts:readTarball": [
     `import { readTarball } from "bun:internal-for-testing";\n${temporary}\nawait Bun.write(folder + "/a.tgz", await new Bun.Archive({ "package/package.json": "{}" }, { compress: "gzip" }).bytes());\nreadTarball(folder + "/a.tgz")`,
   ],
+  "native:Bindgen:node_tls_binding.bind.ts:getDefaultCA": [
+    'import { getCACertificates, setDefaultCACertificates } from "node:tls";\nsetDefaultCACertificates(getCACertificates("default"));\ngetCACertificates("default")',
+  ],
   "native:NewCppFunction:NodeTLS.cpp:getBundledRootCertificates": [
     'import { getCACertificates } from "node:tls";\nconst list = getCACertificates("bundled");\nlist',
   ],
   "native:NewCppFunction:NodeTLS.cpp:getExtraCACertificates": [
     'import { getCACertificates } from "node:tls";\nconst list = getCACertificates("extra");\nlist',
+  ],
+  "native:NewCppFunction:NodeTLS.cpp:getOpenSSLDefaultCertificates": [
+    'import { getCACertificates } from "node:tls";\nconst list = getCACertificates("default");\nlist',
   ],
   "native:NewCppFunction:NodeTLS.cpp:getSystemCACertificates": [
     'import { getCACertificates } from "node:tls";\nconst list = getCACertificates("system");\nlist',
@@ -566,7 +572,6 @@ const ofTheCompiler = "the compiler puts it in the place of other calls: only co
 const ofOneModule = (module: string) => `only ${module} holds it, and hands it to nobody`;
 const withCertificate =
   "it takes a server with a certificate; the native code that makes the object is the one of a server without";
-const withAssertions = "no server is of this class in a build without assertions";
 const alwaysThrows = "the constructor throws whatever it is given";
 
 /** Rows that are not called, by what their paths look like. */
@@ -632,10 +637,12 @@ export const notCalled: Record<string, string> = {
   "%CompilerHelpers%.plainQueryValues": ofTheCompiler,
   "%CompilerHelpers%.toSortedByDifference": ofTheCompiler,
   "%CompilerHelpers%.toSortedByReversedDifference": ofTheCompiler,
+  "native:Bindgen:WebSocket.bind.ts:remoteAddress": ofOneModule("ws"),
   "native:Bindgen:ffi.bind.ts:linkLibrary": ofOneModule("bun:ffi"),
   "native:Bindgen:ffi.bind.ts:openLibrary": ofOneModule("bun:ffi"),
   "native:Bindgen:ffi.bind.ts:printSource": ofOneModule("bun:ffi"),
   "native:Bindgen:node_fs_binding.bind.ts:binding": ofOneModule("internal/fs/binding"),
+  "native:Bindgen:node_tls_binding.bind.ts:getDefaultCACertificateTypes": ofOneModule("node:tls"),
   "native:Bindgen:node_util_binding.bind.ts:diffNumbers": ofOneModule("internal/util/diff"),
   "native:Bindgen:node_util_binding.bind.ts:extractedSplitNewLinesFastPathStringsOnly":
     ofOneModule("internal/util/inspect"),
@@ -648,6 +655,7 @@ export const notCalled: Record<string, string> = {
     "native code hands it to a function of builtins/stdio, which hands it to nobody",
   "native:NewCppFunction:NodeTLS.cpp:parseCACertificates": ofOneModule("node:tls"),
   "native:NewCppFunction:UtilInspect.cpp:jsFunctionGetOwnNonIndexProperties": ofOneModule("internal/util/inspect"),
+  "%ZipIndex%.prototype.names": ofOneModule("internal/zip"),
   "%NpmJscNpmManifestTestHelpers%.parseManifest": "it reads a manifest that `bun install` has stored",
   "node:module.findSourceMap": "it answers undefined for every file that was tried",
   "Bun.secrets.delete": "it writes to the store of secrets of the operating system",
@@ -655,19 +663,12 @@ export const notCalled: Record<string, string> = {
   "Bun.secrets.set": "it writes to the store of secrets of the operating system",
   "process.nextTick > Array": "the list goes to a function of internal/process/task_queues, which hands it to nobody",
   ...Object.fromEntries(
-    ["ServerWebSocket", "Request", "BunRequest", "ArrayBuffer Blob Buffer Uint8Array"].flatMap(classes => [
-      [`%HTTPSServer%.prototype.reload > ${classes}`, withCertificate],
-      [`%DebugHTTPSServer%.prototype.reload > ${classes}`, withAssertions],
-      [`%DebugHTTPServer%.prototype.reload > ${classes}`, withAssertions],
+    ["ServerWebSocket", "Request", "BunRequest", "ArrayBuffer Blob Buffer Uint8Array"].map(classes => [
+      `%HTTPSServer%.prototype.reload > ${classes}`,
+      withCertificate,
     ]),
   ),
   "%HTTPSServer%.prototype.address": withCertificate,
-  "%DebugHTTPSServer%.prototype.address": withAssertions,
-  "%DebugHTTPServer%.prototype.address": withAssertions,
   "%HTTPSServer%.prototype.requestIP": withCertificate,
-  "%DebugHTTPSServer%.prototype.requestIP": withAssertions,
-  "%DebugHTTPServer%.prototype.requestIP": withAssertions,
   "%HTTPSServer%.prototype.fetch > Request": withCertificate,
-  "%DebugHTTPSServer%.prototype.fetch > Request": withAssertions,
-  "%DebugHTTPServer%.prototype.fetch > Request": withAssertions,
 };

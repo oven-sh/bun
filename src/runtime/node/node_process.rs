@@ -40,12 +40,8 @@ extern "C" fn get_exec_path(global_object: &JSGlobalObject) -> JSValue {
     EncodedSlice::from_bytes(out.as_bytes()).to_js(global_object)
 }
 
-/// A worker's `argv`/`execArgv` strings live in its parent-thread
-/// `WorkerOptions`; the worker thread gets its own copy (the parent may
-/// atomize its impls), and an empty one is spelled as `BunString::EMPTY`.
-pub(crate) fn worker_option_string(wtf: bun_core::WTFStringImpl) -> bun_core::String {
-    // SAFETY: non-null impl borrowed from the live `WorkerOptions`.
-    let imp = unsafe { &*wtf };
+/// A copy of an entry of a worker's `argv` or `execArgv`, which can become an atom.
+pub(crate) fn worker_option_string(imp: &bun_core::SharedString) -> bun_core::String {
     if imp.length() == 0 {
         bun_core::String::EMPTY
     } else if imp.is_8bit() {
@@ -140,21 +136,9 @@ pub(crate) extern "C" fn Bun__Node__getRedirectWarnings() -> bun_core::String {
 
 /// Appends the bytes to the file at `path`, which it creates where there is none, as `fs.appendFileSync` does.
 /// False where a step fails.
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn Bun__Node__appendToFile(
-    path: *const u8,
-    path_len: usize,
-    bytes: *const u8,
-    len: usize,
-) -> bool {
+// HOST_EXPORT(Bun__Node__appendToFile, c)
+pub(crate) fn append_to_file(path: &[u8], bytes: &[u8]) -> bool {
     use bun_sys::{File, O};
-    // SAFETY: the caller passes two live spans, which nothing writes to during the call.
-    let (path, bytes) = unsafe {
-        (
-            core::slice::from_raw_parts(path, path_len),
-            core::slice::from_raw_parts(bytes, len),
-        )
-    };
     match File::openat(
         bun_sys::Fd::cwd(),
         path,
@@ -276,7 +260,7 @@ mod _impl {
             // was explicitly overridden for the worker?
             if let Some(exec_argv) = worker.exec_argv() {
                 let array =
-                    JSValue::create_array_from_iter(global_object, exec_argv.iter(), |&wtf| {
+                    JSValue::create_array_from_iter(global_object, exec_argv.iter(), |wtf| {
                         super::worker_option_string(wtf).into_js(global_object)
                     })?;
                 // `=strict` is the process's and no Worker runs without it, so a Worker reads it
@@ -305,10 +289,7 @@ mod _impl {
             .standalone_module_graph
             .filter(|_| !crate::cli::run_compiled::runs_compiled_code())
         {
-            // `standalone_module_graph` is the lower-crate trait object
-            // (`&'static dyn bun_resolver::StandaloneModuleGraph`); the field we
-            // need is exposed via the trait so no downcast is required.
-            let compile_exec_argv = graph.compile_exec_argv();
+            let compile_exec_argv = graph.compile_exec_argv;
             let bun_options_argc = bun_core::bun_options_argc();
             if !compile_exec_argv.is_empty() || bun_options_argc > 0 {
                 let mut args = Vec::<BunString>::new();
@@ -459,12 +440,7 @@ mod _impl {
         }
 
         if let Some(worker) = worker {
-            args_list.extend(
-                worker
-                    .argv()
-                    .iter()
-                    .map(|&arg| super::worker_option_string(arg)),
-            );
+            args_list.extend(worker.argv().iter().map(super::worker_option_string));
         } else {
             for arg in vm.argv {
                 // https://github.com/yargs/yargs/blob/adb0d11e02c613af3d9427b3028cc192703a3869/lib/utils/process-argv.ts#L1

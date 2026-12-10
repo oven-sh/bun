@@ -6,9 +6,10 @@ import { bunEnv, bunExe, isLinux, tempDir, tls } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import net from "node:net";
 import nodeTls from "node:tls";
-import { promisify } from "node:util";
+import { inspect, promisify } from "node:util";
 import zlib from "node:zlib";
 import { join } from "path";
+import { Lifetimes } from "./module-graph-lifetimes";
 
 const fixtureDirs: string[] = [];
 function fixture(files: Record<string, string>): string {
@@ -412,33 +413,54 @@ describe.concurrent("ModuleGraph: what a graph opens is the graph's", () => {
       fetch: (req, server) => (server.upgrade(req) ? undefined : new Response("no", { status: 400 })),
       websocket: { message: (ws, message) => void ws.send(message), close: () => void serverClosed++ },
     });
-    // Once `keepAlive` is emptied nothing of the graph is referenced but the socket its code made.
-    const connect = async (keepAlive: object[]): Promise<WebSocket> => {
-      const graph = new Bun.ModuleGraph();
-      keepAlive.push(graph);
-      const app = await graph.import(join(dir, "ws.mjs"));
-      return graph.run(() => app.connect(server.port));
-    };
-    const collectedAndClosed = (ws: WebSocket) =>
-      until(() => {
-        Bun.gc(true);
-        return ws.readyState === WebSocket.CLOSED;
+    const lifetimes = new Lifetimes();
+    const names: string[] = [];
+    const ofCollected = new Set<WebSocket>();
+    const registry = new FinalizationRegistry<WebSocket>(ws => ofCollected.add(ws));
+    // Once `keepAlive` is emptied nothing of a graph is referenced but the socket its code made.
+    const connect = async (keepAlive: object[]): Promise<WebSocket[]> => {
+      const graphs = Array.from({ length: 8 }, () => new Bun.ModuleGraph());
+      keepAlive.push(...graphs);
+      const apps = await Promise.all(graphs.map(graph => graph.import(join(dir, "ws.mjs"))));
+      return graphs.map((graph, i) => {
+        const ws = graph.run(() => apps[i].connect(server.port));
+        registry.register(graph, ws);
+        names.push(`graph ${names.length}`);
+        lifetimes.track(names.at(-1)!, graph);
+        return ws;
       });
+    };
+    // No collection is sure to free one graph, but nothing in the heap may hold any of them.
+    const collectedAndClosed = async (sockets: WebSocket[]) => {
+      const collected = await until(() => {
+        Bun.gc(true);
+        const collected = sockets.filter(ws => ofCollected.has(ws));
+        return collected.length > sockets.length / 2 && collected;
+      });
+      expect(await lifetimes.stillAlive(...names)).toEqual([]);
+      await until(() => [...ofCollected].every(ws => ws.readyState === WebSocket.CLOSED));
+      return (collected as WebSocket[]).length;
+    };
 
     // Collected while the socket is open: it is closed from the event loop, and the server sees it.
     const keepAlive: object[] = [];
     const open = await connect(keepAlive);
     try {
-      await new Promise<void>((resolve, reject) => {
-        open.onopen = () => resolve();
-        open.onerror = open.onclose = () => reject(new Error("closed before it opened"));
-      });
-      open.onerror = open.onclose = null;
+      await Promise.all(
+        open.map(
+          ws =>
+            new Promise<void>((resolve, reject) => {
+              ws.onopen = () => resolve();
+              ws.onerror = ws.onclose = () => reject(new Error("closed before it opened"));
+            }),
+        ),
+      );
+      for (const ws of open) ws.onopen = ws.onerror = ws.onclose = null;
       keepAlive.length = 0;
-      await collectedAndClosed(open);
-      await until(() => serverClosed === 1);
+      const closed = await collectedAndClosed(open);
+      await until(() => serverClosed >= closed);
     } finally {
-      open.close();
+      for (const ws of open) ws.close();
     }
 
     // Collected in the same turn the socket started connecting: closed mid-handshake.
@@ -446,7 +468,7 @@ describe.concurrent("ModuleGraph: what a graph opens is the graph's", () => {
     try {
       await collectedAndClosed(connecting);
     } finally {
-      connecting.close();
+      for (const ws of connecting) ws.close();
     }
   });
 
@@ -648,6 +670,32 @@ describe.concurrent("ModuleGraph: what a graph opens is the graph's", () => {
       dialed: "pending",
       bound: "pending",
       lateClients: 0,
+    });
+  });
+
+  test("native functions call the host back in the turn in which it disposes the graph that it waited for", async () => {
+    const graph = new Bun.ModuleGraph();
+    await graph.run(() => fs.promises.readFile(import.meta.path));
+    graph.dispose();
+
+    let isThenCalled = false;
+    const target = new EventTarget();
+    target.addEventListener("a", () => ({ then: () => (isThenCalled = true) }));
+    target.dispatchEvent(new Event("a"));
+    const buffer = new ArrayBuffer(1);
+    structuredClone(buffer, { transfer: new Set([buffer]) as any });
+    const channel = new BroadcastChannel("module-graph-io");
+    channel.close();
+    expect({
+      isThenCalled,
+      byteLength: buffer.byteLength,
+      mark: inspect(new (PerformanceMark as any)("m", { startTime: 1 }), { breakLength: Infinity }),
+      channel: inspect(channel),
+    }).toEqual({
+      isThenCalled: true,
+      byteLength: 0,
+      mark: "PerformanceMark { name: 'm', entryType: 'mark', startTime: 1, duration: 0, detail: null }",
+      channel: "BroadcastChannel { name: 'module-graph-io', active: false }",
     });
   });
 

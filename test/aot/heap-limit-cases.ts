@@ -161,6 +161,39 @@ parentPort!.postMessage("done");
 `,
 };
 
+const chainOfObjects = `type Link = { next: Link | null; a: number; b: number; c: number; d: number; e: number };
+function chain(length: number): Link | null {
+  return length ? { next: chain(length - 1), a: 1, b: 2, c: 3, d: 4, e: 5 } : null;
+}`;
+
+const inJobOf320MB = `import { dlopen } from "bun:ffi";
+const { CreateJobObjectA, SetInformationJobObject, QueryInformationJobObject, AssignProcessToJobObject } = dlopen("kernel32.dll", {
+  CreateJobObjectA: { args: ["u64", "u64"], returns: "u64" },
+  SetInformationJobObject: { args: ["u64", "i32", "ptr", "u32"], returns: "i32" },
+  QueryInformationJobObject: { args: ["u64", "i32", "ptr", "u32", "u64"], returns: "i32" },
+  AssignProcessToJobObject: { args: ["u64", "i64"], returns: "i32" },
+}).symbols;
+const JobObjectExtendedLimitInformation = 9, JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x100;
+const job = CreateJobObjectA(0, 0), limits = Buffer.alloc(144);
+limits.writeUInt32LE(JOB_OBJECT_LIMIT_PROCESS_MEMORY, 16);
+limits.writeBigUInt64LE(320n << 20n, 112);
+if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, limits, limits.length)) throw new Error("no limit");
+if (!AssignProcessToJobObject(job, -1)) throw new Error("no job");
+const child = Bun.spawn([process.argv[2]], { stdio: ["ignore", "inherit", "inherit"] });
+if (process.argv[3] === "lifted") {
+  const peak = () => {
+    if (!QueryInformationJobObject(job, JobObjectExtendedLimitInformation, limits, limits.length, 0)) throw new Error("no peak");
+    return limits.readBigUInt64LE(128);
+  };
+  while (child.exitCode === null && peak() < 304n << 20n) await Bun.sleep(5);
+  // How long memory is refused.
+  await Bun.sleep(500);
+  limits.writeBigUInt64LE(4n << 30n, 112);
+  if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, limits, limits.length)) throw new Error("not lifted");
+}
+process.exit(await child.exited);
+`;
+
 // Where the kernel hands a core to a program it starts that program whatever the limit is, but for a limit of one byte.
 const withoutCoreDump = (cmd: string[]) =>
   isWindows
@@ -876,8 +909,16 @@ function fill_besideWhatTheCatchReads(): string {
   }
   return "never";
 }
+// A block with a survivor stays with its size class, so the pair in front of the try always finds a free cell.
+const survivors: unknown[] = ((globalThis as any).survivors = []);
+function fillWithRoomForPairs(): string {
+  for (let i = 0; i < 100_000; i++) slots[i] = { first: i, second: 0 };
+  for (let i = 0; i < 100_000; i += 100) survivors.push(slots[i]);
+  slots.fill(null);
+  return fill_besideWhatTheCatchReads();
+}
 const answers: string[] = [];
-const all: Record<string, () => string> = { instances: fill_instances, instancesOfHeir: fill_instancesOfHeir, closures: fill_closures, closuresOfTwo: fill_closuresOfTwo, lists: fill_lists, listsOfLists: fill_listsOfLists, texts: fill_texts, templates: fill_templates, spreads: fill_spreads, listSpreads: fill_listSpreads, bigints: fill_bigints, generators: fill_generators, asyncResults: fill_asyncResults, rests: fill_rests, holes: fill_holes, created: fill_created, regexps: fill_regexps, wide: fill_wide, boundMethods: fill_boundMethods, weak: fill_weak, proxies: fill_proxies, mapsOfPairs: fill_mapsOfPairs, views: fill_views, substrings: fill_substrings, numbersAsText: fill_numbersAsText, classes: fill_classes, getters: fill_getters, symbolsFor: fill_symbolsFor, boundConstructs: fill_boundConstructs, proxyConstructs: fill_proxyConstructs, heirsOfError: fill_heirsOfError, heirsOfMap: fill_heirsOfMap, copiesWithOneMore: fill_copiesWithOneMore, changedOnOneWay: fill_changedOnOneWay, holders: fill_holders, besideWhatTheCatchReads: fill_besideWhatTheCatchReads };
+const all: Record<string, () => string> = { instances: fill_instances, instancesOfHeir: fill_instancesOfHeir, closures: fill_closures, closuresOfTwo: fill_closuresOfTwo, lists: fill_lists, listsOfLists: fill_listsOfLists, texts: fill_texts, templates: fill_templates, spreads: fill_spreads, listSpreads: fill_listSpreads, bigints: fill_bigints, generators: fill_generators, asyncResults: fill_asyncResults, rests: fill_rests, holes: fill_holes, created: fill_created, regexps: fill_regexps, wide: fill_wide, boundMethods: fill_boundMethods, weak: fill_weak, proxies: fill_proxies, mapsOfPairs: fill_mapsOfPairs, views: fill_views, substrings: fill_substrings, numbersAsText: fill_numbersAsText, classes: fill_classes, getters: fill_getters, symbolsFor: fill_symbolsFor, boundConstructs: fill_boundConstructs, proxyConstructs: fill_proxyConstructs, heirsOfError: fill_heirsOfError, heirsOfMap: fill_heirsOfMap, copiesWithOneMore: fill_copiesWithOneMore, changedOnOneWay: fill_changedOnOneWay, holders: fill_holders, besideWhatTheCatchReads: fillWithRoomForPairs };
 for (const name of Object.keys(all)) {
   const fill = all[name];
   let answer = "";
@@ -1417,6 +1458,43 @@ attempt("a small copy afterward", () => structuredClone([1, { a: 2 }]));
         expect({ stdout, stderr, exitCode }).toEqual({
           stdout:
             "a text RangeError Out of memory\na text and a reviver RangeError Out of memory\ncopies RangeError Out of memory\na small text afterward finished 3\na small copy afterward finished 2\n",
+          stderr: "",
+          exitCode: 0,
+        });
+      },
+      120_000,
+    );
+
+    inPart(test.skipIf(runsOutOfRoomEarly))(
+      "one message with more values without members than fit is a RangeError",
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          "program.ts": `import { deserialize, serialize } from "bun:jsc";
+function attempt(what: string, copy: () => unknown) {
+  const all: unknown[] = [];
+  try {
+    for (let i = 0; i < 12; i++) all.push(copy());
+    console.log(what, "finished");
+  } catch (error) {
+    all.length = 0;
+    console.log(what, (error as Error).name);
+  }
+}
+function both(what: string, count: number, make: (i: number) => unknown) {
+  const part: unknown[] = [];
+  for (let i = 0; i < count; i++) part.push(make(i));
+  const bytes = serialize(part);
+  attempt(what + " from bytes", () => deserialize(bytes));
+  attempt(what + " in a set", () => structuredClone(new Set(part)));
+}
+both("dates", 200_000, i => new Date(i));
+both("views", 100_000, () => new Uint8Array(8));
+both("strings", 400_000, i => "s" + i);
+`,
+        });
+        const { stdout, stderr, exitCode } = await run([await build(String(folder))], String(folder), smallHeap);
+        expect({ stdout: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
+          stdout: ["dates", "views", "strings"].flatMap(it => [`${it} from bytes RangeError`, `${it} in a set RangeError`]),
           stderr: "",
           exitCode: 0,
         });
@@ -2282,7 +2360,8 @@ const taken: unknown[] = [];
 for (let size = 64 * 1024 * 1024; size >= 64 * 1024; size /= 2) {
   try { for (;;) taken.push(new Uint8Array(size)); } catch {}
 }
-for (let size = 16 * 1024 * 1024; size >= 512; size /= 2) {
+// Shorter strings would use up what malloc keeps for small blocks, and the first buffer needs one for its weak handle.
+for (let size = 16 * 1024 * 1024; size >= 16 * 1024; size /= 2) {
   for (const eighths of [14, 12, 10, 8]) {
     try { for (;;) taken.push("x".repeat((size / 8) * eighths)); } catch {}
   }
@@ -2299,7 +2378,6 @@ console.log("caught", caught, made > 0);
 `,
         });
         await build(String(folder));
-        // Which allocation meets the limit first depends on the limit. At 3 GB it was often the ArrayBuffer's own C++ object.
         for (const limit of [1048576, 2097152, 3145728])
           await expectWithAddressSpaceUsedUp(limit, String(folder), "caught RangeError true\n");
       },
@@ -2606,6 +2684,72 @@ for (let round = 0; round < 2000; round++) {
 console.log("afterward");
 `),
       240_000,
+    );
+
+    inPart(test.skipIf(isASAN))(
+      "small objects fit where a program dropped large ones",
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          "program.ts": `${chainOfObjects}
+const large: (bigint | null)[] = [];
+try {
+  for (let i = 0; ; i++) large.push(BigInt(i + 1) << BigInt(160_000 * (1 + (i % 3))));
+} catch {}
+for (let i = 0; i < large.length; i++) if (i % 3) large[i] = null;
+Bun.gc(true);
+console.log(Array.from({ length: 500 }, () => chain(400)).length, large.length > 500);
+`,
+        });
+        const cwd = String(folder);
+        expect(await run([await build(cwd)], cwd, smallHeap)).toEqual({
+          stdout: "500 true\n",
+          stderr: "",
+          exitCode: 0,
+        });
+      },
+      120_000,
+    );
+
+    inPart(test.skipIf(!isWindows || isArm64))(
+      "a program at the memory limit of its job collects garbage and goes on",
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          // It keeps 100 MB, and grows to five times that without a limit.
+          "program.ts": `${chainOfObjects}
+const ring: (Link | null)[] = Array.from({ length: 4000 }, () => null);
+for (let i = 0; i < ring.length * 12; i++) ring[i % ring.length] = chain(400);
+console.log(ring.filter(Boolean).length);
+`,
+          "job.mjs": inJobOf320MB,
+        });
+        const cwd = String(folder);
+        expect(await run([bunExe(), "job.mjs", await build(cwd)], cwd)).toEqual({
+          stdout: "4000\n",
+          stderr: "",
+          exitCode: 0,
+        });
+      },
+      120_000,
+    );
+
+    // As Windows does while it grows the page file.
+    inPart(test.skipIf(!isWindows || isArm64))(
+      "a program without garbage goes on when memory is refused for half a second",
+      async () => {
+        using folder = tempDir("aot-heap-limit", {
+          "program.ts": `${chainOfObjects}
+console.log(Array.from({ length: 16000 }, () => chain(400)).length);
+`,
+          "job.mjs": inJobOf320MB,
+        });
+        const cwd = String(folder);
+        expect(await run([bunExe(), "job.mjs", await build(cwd), "lifted"], cwd)).toEqual({
+          stdout: "16000\n",
+          stderr: "",
+          exitCode: 0,
+        });
+      },
+      120_000,
     );
 
     const case9 = together("9", sixWorkersOneAfterTheOther);

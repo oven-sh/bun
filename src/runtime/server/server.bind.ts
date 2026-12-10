@@ -1,8 +1,24 @@
 import * as b from "../../codegen/bindgen-lib.ts";
+import { Request } from "../webcore/response.bind.ts";
 
 export const ServerProtocol = b.enumeration(["http", "https"]);
 
-/** What `Bun.serve` returns. There is one class for each `NewServer<SSL, DEBUG>`. */
+/** The options of `Bun.serve` that are `ToBoolean` of a property. `ServerConfig::from_js` reads them between `app` and `maxRequestBodySize`. */
+export const ServeSwitches = b.dictionary(
+  {
+    reusePort: b.bool.loose.optional,
+    ipv6Only: b.bool.loose.default(false),
+    http3: b.bool.loose.default(false),
+    http2: b.bool.loose.default(false),
+    http1: b.bool.loose.default(true),
+  },
+  { fromJS: true, allowArray: true },
+);
+
+/** What only `node:http` passes, next to `onNodeHTTPRequest`. */
+export const NodeHTTPServeOptions = b.dictionary({ fd: b.i32.optional }, { fromJS: true, allowArray: true });
+
+/** What `Bun.serve` returns. There is one class for each `NewServer<SSL>`. */
 function server(name: string) {
   return b.class({
     rustPath: `crate::server::${name}`,
@@ -18,7 +34,8 @@ function server(name: string) {
       "onError",
       "onNodeHTTPRequest",
       "onClientError",
-      "onConnection",
+      "socketHandlers",
+      "socketData",
       "wsOnOpen",
       "wsOnMessage",
       "wsOnClose",
@@ -63,7 +80,8 @@ function server(name: string) {
         length: 2,
       },
       requestIP: {
-        args: { request: b.any },
+        args: { request: Request },
+        expected: { request: "server.requestIP() expects a Request object" },
         returns: b.any.returning("object", "null"),
         capability: "js",
         throws: true,
@@ -82,7 +100,6 @@ function server(name: string) {
       },
       timeout: {
         args: { request: b.any, seconds: b.any },
-        returns: b.any.returning("undefined", "null"),
         capability: "heap",
         throws: true,
       },
@@ -101,9 +118,7 @@ function server(name: string) {
 }
 
 export const HTTPServer = server("HTTPServer");
-export const DebugHTTPServer = server("DebugHTTPServer");
 export const HTTPSServer = server("HTTPSServer");
-export const DebugHTTPSServer = server("DebugHTTPSServer");
 
 /** The type binary messages, pings and pongs are delivered as. */
 export const BinaryType = b.enumeration([

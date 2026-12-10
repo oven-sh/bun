@@ -82,6 +82,7 @@ use crate::paths;
 use crate::rule::{Frameworks, Meta, Plugin};
 use crate::runner::RuleEntry;
 use bun_glob::Candidate;
+use bun_sort::SortByNumber;
 use cache::Cache;
 pub use eslintrc::{Eslint8, LegacyFailure, LegacyFile, LegacyKind, LegacyOptions, LoadLegacy};
 pub use flat::{ConfigError, LoadLocatedPlugin, NamedPlugin};
@@ -562,7 +563,7 @@ impl Heads {
             }
         };
         let mut extensions: Vec<u64> = elements().flat_map(extensions_of).copied().collect();
-        extensions.sort_unstable();
+        extensions.sort_numbers();
         extensions.dedup();
         let by_extension = extensions.iter().map(|&it| (it, for_extension(Some(it))));
         heads.by_extension = by_extension.collect();

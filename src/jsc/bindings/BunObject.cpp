@@ -12,7 +12,7 @@
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSBase.h>
 #include <JavaScriptCore/BuiltinNames.h>
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "WebCoreJSClientData.h"
 #include <JavaScriptCore/JSFunction.h>
 #include <JavaScriptCore/InternalFunction.h>
@@ -32,7 +32,6 @@
 #include "WebCoreJSBuiltins.h"
 #include <JavaScriptCore/JSObject.h>
 #include "Exception.h"
-#include "JSDOMException.h"
 #include "JSDOMConvert.h"
 #include "wtf/Compiler.h"
 #include "PathInlines.h"
@@ -135,7 +134,7 @@ JSC::EncodedJSValue flattenArrayOfBuffersIntoArrayBufferOrUint8Array(JSGlobalObj
 
     auto array = dynamicDowncast<JSC::JSArray>(arrayValue);
     if (!array) [[unlikely]] {
-        throwTypeError(lexicalGlobalObject, throwScope, "Argument must be an array"_s);
+        throwTypeError(lexicalGlobalObject, throwScope, "Bun.concatArrayBuffers() expects an array of ArrayBuffers and typed arrays"_s);
         return {};
     }
 
@@ -194,7 +193,7 @@ JSC::EncodedJSValue flattenArrayOfBuffersIntoArrayBufferOrUint8Array(JSGlobalObj
             any_buffer = true;
             byteLength += impl->byteLength();
         } else {
-            throwTypeError(lexicalGlobalObject, throwScope, "Expected TypedArray"_s);
+            throwTypeError(lexicalGlobalObject, throwScope, "Expected an ArrayBuffer or a typed array"_s);
             return {};
         }
     }
@@ -267,7 +266,7 @@ JSC_DEFINE_HOST_FUNCTION(functionConcatTypedArrays, (JSGlobalObject * globalObje
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 
     if (callFrame->argumentCount() < 1) [[unlikely]] {
-        throwTypeError(globalObject, throwScope, "Expected at least one argument"_s);
+        throwTypeError(globalObject, throwScope, "Bun.concatArrayBuffers() expects an array of ArrayBuffers and typed arrays"_s);
         return {};
     }
 
@@ -278,7 +277,7 @@ JSC_DEFINE_HOST_FUNCTION(functionConcatTypedArrays, (JSGlobalObject * globalObje
     if (!arg1.isUndefined() && arg1.isNumber()) {
         double number = arg1.asNumber();
         if (std::isnan(number) || number < 0) {
-            throwRangeError(globalObject, throwScope, "Maximum length must be >= 0"_s);
+            throwRangeError(globalObject, throwScope, "Bun.concatArrayBuffers() expects maxLength to be a number >= 0"_s);
             return {};
         }
         if (!std::isinf(number)) {
@@ -414,8 +413,8 @@ static JSValue createBunShell(VM& vm, Zig::GlobalObject* globalObject)
         return {};
     }
 
-    bunShell->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "braces"_s), 1, Bun::Bindgen::Generated::BunObject::jsBraces, ImplementationVisibility::Public, NoIntrinsic, JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly | 0);
-    bunShell->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "escape"_s), 1, Bun::Bindgen::Generated::BunObject::jsShellEscape, ImplementationVisibility::Public, NoIntrinsic, JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly | 0);
+    bunShell->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "braces"_s), 1, JSC::removableFunction<Bun::Feature::Shell, JSC::RemovedFeatureStub::Throw, Bun::Bindgen::Generated::BunObject::jsBraces>(), ImplementationVisibility::Public, NoIntrinsic, JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly | 0);
+    bunShell->putDirectNativeFunction(vm, globalObject, Identifier::fromString(vm, "escape"_s), 1, JSC::removableFunction<Bun::Feature::Shell, JSC::RemovedFeatureStub::Throw, Bun::Bindgen::Generated::BunObject::jsShellEscape>(), ImplementationVisibility::Public, NoIntrinsic, JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly | 0);
     bunShell->putDirect(vm, JSC::Identifier::fromString(vm, "ShellError"_s), ShellError.getObject(), JSC::PropertyAttribute::DontDelete | JSC::PropertyAttribute::ReadOnly | 0);
 
     return bunShell;
@@ -763,7 +762,7 @@ JSC_DEFINE_HOST_FUNCTION(functionBunSleep,
 
     if (!millisecondsValue.isNumber()) {
         auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
-        JSC::throwTypeError(globalObject, scope, "sleep expects a number (milliseconds)"_s);
+        JSC::throwTypeError(globalObject, scope, "Bun.sleep() expects a number of milliseconds or a Date"_s);
         return {};
     }
 
@@ -780,7 +779,7 @@ JSC_DEFINE_HOST_FUNCTION(functionBunDeepEquals, (JSGlobalObject * globalObject, 
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     if (callFrame->argumentCount() < 2) {
-        throwTypeError(globalObject, scope, "Expected 2 values to compare"_s);
+        throwTypeError(globalObject, scope, "Bun.deepEquals() expects 2 values to compare"_s);
         return {};
     }
 
@@ -817,7 +816,7 @@ JSC_DEFINE_HOST_FUNCTION(functionBunDeepMatch, (JSGlobalObject * globalObject, J
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     if (callFrame->argumentCount() < 2) {
-        throwTypeError(globalObject, scope, "Expected 2 values to compare"_s);
+        throwTypeError(globalObject, scope, "Bun.deepMatch() expects 2 values to compare"_s);
         return {};
     }
 
@@ -825,7 +824,7 @@ JSC_DEFINE_HOST_FUNCTION(functionBunDeepMatch, (JSGlobalObject * globalObject, J
     JSC::JSValue object = callFrame->uncheckedArgument(1);
 
     if (!subset.isObject() || !object.isObject()) {
-        throwTypeError(globalObject, scope, "Expected 2 objects to match"_s);
+        throwTypeError(globalObject, scope, "Bun.deepMatch() expects 2 objects to compare"_s);
         return {};
     }
 
@@ -893,7 +892,7 @@ JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshot, (JSC::JSGlobalObject * gl
             } else if (str == "jsc"_s) {
                 // do nothing
             } else {
-                throwTypeError(globalObject, throwScope, "Expected 'v8' or 'jsc' or undefined"_s);
+                throwTypeError(globalObject, throwScope, "Bun.generateHeapSnapshot() expects \"jsc\", \"v8\" or undefined as its first argument"_s);
                 return {};
             }
         }
@@ -908,7 +907,7 @@ JSC_DEFINE_HOST_FUNCTION(functionGenerateHeapSnapshot, (JSC::JSGlobalObject * gl
                 if (str == "arraybuffer"_s) {
                     useArrayBuffer = true;
                 } else {
-                    throwTypeError(globalObject, throwScope, "Expected 'arraybuffer' or undefined as second argument"_s);
+                    throwTypeError(globalObject, throwScope, "Bun.generateHeapSnapshot(\"v8\") expects \"arraybuffer\" or undefined as its second argument"_s);
                     return {};
                 }
             }

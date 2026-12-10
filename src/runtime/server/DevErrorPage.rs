@@ -4,7 +4,7 @@
 
 use std::io::Write as _;
 
-use bun_ast::{Kind, Location, Log, Metadata, Msg};
+use bun_ast::{Kind, Location, Metadata, Msg};
 use bun_core::fmt::{JSONFormatterUTF8Options, format_json_string_utf8, substitute_named};
 use bun_core::strings;
 use bun_jsc::exception_list::{JsException, StackTrace};
@@ -17,7 +17,7 @@ pub(crate) struct DevErrorPage<'a> {
     pub cwd: &'a [u8],
     pub exceptions: &'a [JsException],
     /// Build/resolve errors logged while handling the request.
-    pub log: Option<&'a Log>,
+    pub msgs: &'a [Msg],
 }
 
 impl DevErrorPage<'_> {
@@ -71,12 +71,8 @@ impl DevErrorPage<'_> {
 
         // `Log.errors` / `Log.warnings` don't count messages added via
         // `add_msg`, which is how build/resolve errors reach this log.
-        let msgs: &[Msg] = match self.log {
-            Some(log) => &log.msgs,
-            None => &[],
-        };
         let (mut errors, mut warnings) = (0u32, 0u32);
-        for msg in msgs {
+        for msg in self.msgs {
             errors += (msg.kind == Kind::Err) as u32;
             warnings += (msg.kind == Kind::Warn) as u32;
         }
@@ -85,7 +81,7 @@ impl DevErrorPage<'_> {
             "],\"build\":{{\"errors\":{errors},\"warnings\":{warnings},\"msgs\":["
         )
         .unwrap();
-        for (i, msg) in msgs.iter().enumerate() {
+        for (i, msg) in self.msgs.iter().enumerate() {
             if i > 0 {
                 w.push(b',');
             }
@@ -120,7 +116,7 @@ fn write_stack_trace(w: &mut Vec<u8>, stack: &StackTrace) {
             w.push(b',');
         }
         write!(w, "{{\"line\":{},\"text\":", source_line.line + 1).unwrap();
-        write_string(w, &source_line.text);
+        write_source_line(w, &source_line.text);
         w.push(b'}');
     }
     w.extend_from_slice(b"]}");
@@ -171,7 +167,7 @@ fn write_message_data(w: &mut Vec<u8>, text: &[u8], location: Option<&Location>)
         w.extend_from_slice(b",\"namespace\":");
         write_string(w, &location.namespace);
         w.extend_from_slice(b",\"line_text\":");
-        write_string(w, location.line_text.as_deref().unwrap_or(b""));
+        write_source_line(w, location.line_text.as_deref().unwrap_or(b""));
         write!(
             w,
             ",\"line\":{},\"column\":{},\"offset\":{}}}",
@@ -180,6 +176,20 @@ fn write_message_data(w: &mut Vec<u8>, text: &[u8], location: Option<&Location>)
         .unwrap();
     }
     w.push(b'}');
+}
+
+/// Same cap as `MAX_LINE_LENGTH` in the terminal error printer, so the page doesn't carry a whole minified bundle.
+const MAX_SOURCE_LINE_LENGTH: usize = 1024;
+
+fn write_source_line(w: &mut Vec<u8>, text: &[u8]) {
+    if text.len() <= MAX_SOURCE_LINE_LENGTH {
+        return write_string(w, text);
+    }
+    let mut end = MAX_SOURCE_LINE_LENGTH;
+    while end > 0 && !strings::is_utf8_char_boundary(text[end]) {
+        end -= 1;
+    }
+    write_string(w, &[&text[..end], "…".as_bytes()].concat());
 }
 
 fn write_string(w: &mut Vec<u8>, bytes: &[u8]) {

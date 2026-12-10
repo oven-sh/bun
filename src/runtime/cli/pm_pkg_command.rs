@@ -94,17 +94,13 @@ impl PmPkgCommand {
     }
 
     fn print_help() {
-        #[allow(clippy::disallowed_methods)]
-        // help-text const contains <tag> markup that must be tag-walked
-        Output::prettyln(format_args!(
-            "{}",
-            const_format::concatcp!(
-                "<r><b>bun pm pkg<r> <d>v",
-                Global::package_json_version_with_sha,
-                "<r>"
-            )
-        ));
-        const HELP_TEXT: &str = r#"  Manage data in package.json
+        bun_core::prettyln!(
+            "<r><b>bun pm pkg<r> <d>v{}<r>",
+            Global::package_json_version_with_sha
+        );
+        let help = bun_core::pretty_str!(
+            stdout,
+            r#"  Manage data in package.json
 
 <b>Subcommands<r>:
   <cyan>get<r> <blue>[key ...]<r>          Get values from package.json
@@ -126,10 +122,9 @@ impl PmPkgCommand {
   <d>$<r> <b><green>bun pm pkg<r> <cyan>fix<r>
 
 <b>More info<r>: <magenta>https://bun.com/docs/cli/pm#pkg<r>
-"#;
-        #[allow(clippy::disallowed_methods)]
-        // help-text const contains <tag> markup and literal JSON braces
-        Output::pretty(format_args!("{}", HELP_TEXT));
+"#
+        );
+        Output::print(format_args!("{help}"));
         Output::flush();
     }
 
@@ -160,8 +155,7 @@ impl PmPkgCommand {
         };
 
         let source = Source::init_path_string(&path[..], &contents[..]);
-        // SAFETY: CLI dispatch is single-threaded; no other borrow of `ctx.log` is live.
-        let log: &mut Log = unsafe { ctx.log_mut() };
+        let log = ctx.log;
         let result = match json::parse_package_json_utf8_with_opts(
             json::JSONOptions {
                 json_warn_duplicate_keys: false,
@@ -248,7 +242,10 @@ impl PmPkgCommand {
     ) -> Result<(), Error> {
         if args.is_empty() {
             Output::err_generic(
-                "<blue>bun pm pkg set<r> expects a key=value pair of args",
+                bun_core::pretty_str!(
+                    stderr,
+                    "<blue>bun pm pkg set<r> expects a key=value pair of args"
+                ),
                 (),
             );
             Global::exit(1);
@@ -295,7 +292,10 @@ impl PmPkgCommand {
         cwd: &[u8],
     ) -> Result<(), Error> {
         if args.is_empty() {
-            Output::err_generic("<blue>bun pm pkg <b>delete<r> expects key args", ());
+            Output::err_generic(
+                bun_core::pretty_str!(stderr, "<blue>bun pm pkg <b>delete<r> expects key args"),
+                (),
+            );
             Global::exit(1);
         }
 
@@ -594,16 +594,17 @@ impl PmPkgCommand {
 
         let source = Source::init_path_string(key, data);
         let mut log = Log::init();
-        match json::parse_utf8_impl::<true>(&source, &mut log, cli_arena()) {
+        match json::parse_utf8_impl::<true>(&source, &log, cli_arena()) {
             Ok(expr) if Self::has_only_json_literals(expr, data) => expr,
             _ => {
                 let reason: &[u8] = log
                     .msgs
+                    .get_mut()
                     .iter()
                     .find(|msg| msg.kind == bun_ast::Kind::Err)
                     .map_or(b"Syntax Error", |msg| &msg.data.text);
                 Output::err_generic(
-                    "Invalid JSON value for <b>\"{s}\"<r>: {s}",
+                    bun_core::pretty_str!(stderr, "Invalid JSON value for <b>\"{s}\"<r>: {s}"),
                     (bstr::BStr::new(key), bstr::BStr::new(reason)),
                 );
                 bun_core::note!(

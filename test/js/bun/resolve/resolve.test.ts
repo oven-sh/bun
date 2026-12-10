@@ -959,7 +959,7 @@ describe.concurrent("an absolute specifier about as long as a path buffer", () =
         ${specifiers}
         const { success, logs } = await Bun.build({ entrypoints: specifiers, throw: false });
         const notFound = specifiers.filter(specifier =>
-          logs.some(log => log.message === 'ModuleNotFound resolving "' + specifier + '" (entry point)'),
+          logs.some(log => log.message === 'Could not find the entry point "' + specifier + '"'),
         );
         console.log(success, notFound.length === specifiers.length);
       `,
@@ -2358,7 +2358,7 @@ it.skipIf(isWindows)("does not find a file whose folder fits a path buffer and w
         () => require(folder),
         () => new Bun.FileSystemRouter({ dir: root, style: "nextjs" }),
       ]) {
-        try { load(); console.log("loaded"); } catch (e) { console.log(e.code ?? e.message.slice(0, 27)); }
+        try { load(); console.log("loaded"); } catch (e) { console.log(e.code ?? e.message.slice(e.message.lastIndexOf(": ") + 2)); }
       }`,
     ],
     env: bunEnv,
@@ -2367,7 +2367,7 @@ it.skipIf(isWindows)("does not find a file whose folder fits a path buffer and w
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect(stdout).toBe("MODULE_NOT_FOUND\nMODULE_NOT_FOUND\nENAMETOOLONG opening route:\n");
+  expect(stdout).toBe("MODULE_NOT_FOUND\nMODULE_NOT_FOUND\nthe path is too long (ENAMETOOLONG)\n");
   expect(exitCode).toBe(0);
 });
 

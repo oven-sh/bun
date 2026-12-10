@@ -128,7 +128,13 @@ impl Checker<'_, '_> {
         {
             self.reported.extend_from_slice(reported);
         }
-        let called = if is_new {
+        let was_any = resolved.sig.is_none()
+            && (self.p.accesses_of_any_in_cycles)
+                .get(&self.task, &(file, data.callee))
+                .is_some();
+        let called = if was_any {
+            TypeId::ANY
+        } else if is_new {
             self.type_of_expr(file, data.callee)
         } else {
             self.chain_receiver(file, data.callee, data.chain).0
@@ -173,6 +179,8 @@ impl Checker<'_, '_> {
                 call_sigs.len(),
                 construct_sigs.len(),
             ) {
+                // It may have been resolved in a cycle, where the callee had another type.
+                self.report_call_resolution(file, e);
                 if has_type_args && !self.is_error_type(called) {
                     let node_start = self.start_inside_parentheses(file, e);
                     self.error_at(
@@ -219,6 +227,7 @@ impl Checker<'_, '_> {
             return;
         }
         if self.is_any(apparent) {
+            self.report_call_resolution(file, e);
             if has_type_args {
                 let node_start = self.start_inside_parentheses(file, e);
                 self.error_at(
@@ -308,6 +317,25 @@ impl Checker<'_, '_> {
     pub(super) fn is_silent_never_signature(&mut self, file: FileId, e: ExprId) -> bool {
         let resolved = self.resolved_signature(file, e);
         resolved.sig.is_none() && resolved.ret == TypeId::SILENT_NEVER
+    }
+
+    /// `getResolvedSignature(node) == unknownSignature`, if `e` is a call of `super`: no constructor of the base class
+    /// accepts as many type arguments as the `extends` clause has, and `resolveCall` returned before checking any argument.
+    pub(super) fn is_super_call_without_candidates(
+        &mut self,
+        file: FileId,
+        e: ExprId,
+        callee: ExprId,
+    ) -> bool {
+        let hir = self.hir(file);
+        callee.is_some()
+            && matches!(hir[callee].kind, ExprKind::Super)
+            && matches!(hir[e].kind, ExprKind::Call(_))
+            && self.resolved_signature(file, e).sig.is_none()
+            && {
+                let called = self.type_of_expr(file, callee);
+                !self.is_any(called)
+            }
     }
 
     /// `invocationError`. `head` is the head message that `resolveDecorator` chains on top of `invocationErrorDetails`,
@@ -795,9 +823,11 @@ impl Checker<'_, '_> {
             _ => None,
         };
         if let Some(&last) = s.candidates_for_argument_error.last() {
-            let from = self.reported.len();
-            self.is_signature_applicable(s, last, Relation::Assignable, CheckMode::empty(), true);
-            let reported = self.take_reported_from(from);
+            let mut from = usize::MAX;
+            let (relation, check_mode) = (Relation::Assignable, CheckMode::empty());
+            self.is_signature_applicable(s, last, relation, check_mode, Some(&mut from));
+            // `addDiagnostic` already has the errors in the arguments.
+            let reported = self.take_reported_from(from.min(self.reported.len()));
             let is_overloaded = s.candidates_for_argument_error.len() > 1;
             let related = if reported.is_empty() {
                 Vec::new()
@@ -924,13 +954,15 @@ impl Checker<'_, '_> {
     }
 
     /// `isSignatureApplicable`. If something couldn't be determined the result is true, except in the subtype pass.
+    /// `report` is `diagnosticOutput`: it's set to the index in `self.reported` of the first error about `sig`, which
+    /// follows the errors in the arguments.
     pub(super) fn is_signature_applicable(
         &mut self,
         s: &CallState<'_>,
         sig: SigId,
         relation: Relation,
         check_mode: CheckMode,
-        report: bool,
+        report: Option<&mut usize>,
     ) -> bool {
         if let CallLike::Jsx(_) = s.node {
             return self.check_applicable_signature_for_jsx_call_like_element(
@@ -948,7 +980,7 @@ impl Checker<'_, '_> {
         // A decorator's arguments are synthetic (`createSyntheticExpression`), so an error about one is reported at the
         // decorator expression.
         let decorator = match node {
-            CallLike::Decorator(_) if report => Some(self.decorator_position(file, e)),
+            CallLike::Decorator(_) if report.is_some() => Some(self.decorator_position(file, e)),
             _ => None,
         };
         if let Some(expected) = self.sig_this_type(sig)
@@ -957,12 +989,14 @@ impl Checker<'_, '_> {
         {
             let actual = self.this_argument_type(file, this_arg);
             if !self.related(actual, expected, relation) {
-                if report {
+                if let Some(from) = report {
+                    *from = self.reported.len();
                     let at = match (this_arg, decorator) {
                         (None, Some(decorator_span)) => {
                             (file, decorator_span.at_sign, decorator_span.end)
                         }
-                        _ => self.span_of_parenthesized_expr(file, this_arg.unwrap_or(e)),
+                        (None, None) => self.span_of_expr(file, e),
+                        (Some(this_arg), _) => self.span_of_parenthesized_expr(file, this_arg),
                     };
                     // 2684, or a more specific error.
                     self.report_this_not_assignable(actual, expected, at);
@@ -985,14 +1019,17 @@ impl Checker<'_, '_> {
             }
             // `getTypeAtPosition(signature, i)`: a cycle through a parameter's type is found here, but not for a
             // parameter after the first argument that fails.
-            if is_open {
+            if is_open && !self.requests_each_parameter(&params) {
                 params = self.sig_params_up_to(sig, i + 1);
             }
             let Some(expected) = self.param_type_asked_at(sig, &params, i) else {
                 continue;
             };
             let actual = match arg {
-                Arg::Expr(x) if s.checks_arguments_once => {
+                Arg::Expr(x)
+                    if s.checks_arguments_once
+                        && !(is_open && self.is_type_of_parameter_unassigned(&params, i)) =>
+                {
                     self.cached_arg_type_for_param(file, x, expected)
                 }
                 _ => self.check_argument(file, arg, expected, None, check_mode),
@@ -1007,7 +1044,7 @@ impl Checker<'_, '_> {
                 continue;
             }
             self.note_parameter_types_resolved(sig, &params, i + 1);
-            if report {
+            if let Some(from) = report {
                 let check_node = self.effective_check_node(file, node);
                 let error_node = match decorator {
                     Some(decorator_span) => (file, decorator_span.start, decorator_span.end),
@@ -1040,6 +1077,7 @@ impl Checker<'_, '_> {
                         Some(&mut diagnostics),
                     );
                 }
+                *from = self.reported.len();
                 self.reported.extend(diagnostics);
                 let error_span = self.span_of_parenthesized_expr(file, node);
                 self.maybe_add_missing_await_info(error_span, actual, expected, reported);
@@ -1050,7 +1088,7 @@ impl Checker<'_, '_> {
         if let Some(rest) = rest {
             let actual = self.spread_argument_type(file, args, count, rest, None, check_mode);
             if !self.related(actual, rest, relation) {
-                if report {
+                if let Some(from) = report {
                     let (at, end) = match decorator {
                         Some(decorator_span) if count == args.len() => {
                             (decorator_span.at_sign, decorator_span.end)
@@ -1074,6 +1112,7 @@ impl Checker<'_, '_> {
                         },
                     };
                     let reported = self.reported.len();
+                    *from = reported;
                     self.check_assignable_with_end(file, actual, rest, at, end, ExprId::NONE, 2345);
                     self.maybe_add_missing_await_info((file, at, end), actual, rest, reported);
                 }

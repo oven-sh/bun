@@ -94,8 +94,7 @@ FUZZ_HASH=all bun ../../scripts/fuzz-compression/mutate.ts plain-guard/deflate '
 
 ## Known deviations from the C libraries
 
-- zlib: none, if it is built with `INFLATE_STRICT`, which refuses distances
-  beyond the window in the header. Input left after an error is not compared.
+- zlib: none. Input left after an error is not compared.
 - Brotli: a call that fails may write a few bytes less, and report -10 for -9.
   Input left after an error is not compared. -17 is as in 1.2. There, 1.1 may
   hang, which shows as a timeout in `ProcessCommands`.

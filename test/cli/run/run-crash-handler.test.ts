@@ -131,14 +131,11 @@ console.log(descend(process.argv.length + 9));
   });
 
   // This is how a failed authentication ends without FEAT_FPAC. A hardened build authenticates here itself.
-  test.if(!!without("a hardened build"))(
-    "a return that faults names the place, and gives no address away",
-    async () => {
-      const { stderr, frames } = await crashed("returned to");
-      expect(frames).toEqual(callers);
-      expect(stderr).toMatch(/ x30=code\+0x\w+ sp=stack\+0x0 pc=code\+0x\w+$/m);
-    },
-  );
+  test.if(!!without("hardened build"))("a return that faults names the place, and gives no address away", async () => {
+    const { stderr, frames } = await crashed("returned to");
+    expect(frames).toEqual(callers);
+    expect(stderr).toMatch(/ x30=code\+0x\w+ sp=stack\+0x0 pc=code\+0x\w+$/m);
+  });
 });
 
 // `crash()` resets fatal-signal dispositions to SIG_DFL before re-raising so
@@ -843,6 +840,36 @@ describe("automatic crash reporter", () => {
       expect(sent).toBe(true);
     });
   }
+
+  // The allocator has one that waits for its locks, which another thread may never release.
+  test.if(isGlibc)("runs no fork handler", async () => {
+    const reported = Promise.withResolvers<string>();
+    using server = Bun.serve({
+      port: 0,
+      fetch(request) {
+        reported.resolve(request.url);
+        return new Response("printed by curl");
+      },
+    });
+    const script = `
+      import { dlopen, JSCallback } from "bun:ffi";
+      import { crash_handler } from "bun:internal-for-testing";
+      import { writeSync } from "node:fs";
+      const libc = dlopen("libc.so.6", { __register_atfork: { args: ["ptr", "ptr", "ptr", "ptr"], returns: "i32" } });
+      const handler = new JSCallback(() => writeSync(1, "fork handler"), {});
+      libc.symbols.__register_atfork(handler.ptr, null, null, null);
+      crash_handler.panic();
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: { ...bunEnv, BUN_CRASH_REPORT_URL: server.url.toString() },
+      stderr: "pipe",
+    });
+    const [stdout, stderr] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain(server.url.toString());
+    expect(stdout).toBe("");
+    expect(await reported.promise).toEndWith("/ack");
+  });
 });
 
 test.if(isWindows)(

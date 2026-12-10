@@ -149,6 +149,8 @@ class State:
         self.node.count += 1
         return BitVec(f"{self.node.prefix}/{self.node.count}/{what}", bits)
 
+    compares_bits = False
+
     def bits_of_float(self, float_):
         """SMT-LIB only has the opposite."""
         bits = self.fresh("float", float_.ebits() + float_.sbits())

@@ -91,7 +91,8 @@ impl Checker<'_, '_> {
         let is_object =
             self.flags(right_type) & (tf::NON_PRIMITIVE | tf::INSTANTIABLE_NON_PRIMITIVE) != 0
                 || self.is_assignable(right_type, TypeId::OBJECT);
-        if right_type.is_never() || !is_object {
+        // `implicitNeverType`, the type of an element of `[]`, isn't `neverType`.
+        if right_type == TypeId::NEVER || !is_object {
             self.error_at(
                 self.span_of_parenthesized_expr(file, expr),
                 2407,
@@ -426,11 +427,11 @@ impl Checker<'_, '_> {
             self.has_default_value(file, property.value),
         );
         let element_type = self
-            .indexed_access_of_binding_element(
-                object_literal_type,
-                expr_type,
+            .indexed_access_of_property_in_pattern(
+                (object_literal_type, expr_type),
                 access_flags,
                 AccessNode::Name(name),
+                (file, key),
             )
             .unwrap_or(TypeId::ERROR);
         let ty = self.narrow_destructured_assignment(file, property.value, None, element_type);

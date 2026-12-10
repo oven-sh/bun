@@ -8,7 +8,7 @@ import { test } from "./supported";
 // the error for those of `left-out` says to pass them. The paths come out of the environment of the run: a path that the text of
 // the package spells, or begins, the build finds by itself.
 const cure = (file: string) =>
-  ` (entry point). It isn't in this executable, which only runs code that was compiled into it. If it is a file of your project, pass ${file} to bun compile as another entry point.`;
+  `. It isn't in this executable, which only runs code that was compiled into it. If it is a file of your project, pass ${file} to bun compile as another entry point.`;
 
 const startsWorkers = `import * as threads from "node:worker_threads";
 export const starts = {
@@ -56,7 +56,7 @@ process.exit(0);
   })());
 
 test.each([
-  ["Worker", "web.js", "BuildMessage: ModuleNotFound resolving "],
+  ["Worker", "web.js", "BuildMessage: Could not find the entry point "],
   ["threads.Worker", "node.js", "MODULE_NOT_FOUND Cannot find module "],
 ])("new %s(new URL(.., import.meta.url)) in a package", async (constructor, file, asPlain) => {
   const [said, ...more] = (await whatTheProgramSaw()).filter(line => line.startsWith(`SEEN left-out ${constructor} `));

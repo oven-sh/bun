@@ -46,7 +46,7 @@ pub fn is_idle(handle: HANDLE) -> bool {
 pub enum Kind {
     Synchronous,
     Overlapped,
-    /// `GetFileType` also reports `FILE_TYPE_PIPE` for sockets.
+    /// A socket, for which `GetFileType` also reports `FILE_TYPE_PIPE`, or a client end that the server has disconnected.
     NotAPipe,
 }
 

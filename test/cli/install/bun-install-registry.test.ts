@@ -20,6 +20,8 @@ import {
   assertManifestsPopulated,
   bunEnv,
   bunExe,
+  githubTarball,
+  hostedGitRepository,
   isDebug,
   isFlaky,
   isLinux,
@@ -464,7 +466,7 @@ describe.concurrent("certificate authority", () => {
     const out = await stdout.text();
     expect(out).not.toContain("no-deps");
     const err = await stderr.text();
-    expect(err).toContain(`HTTPThread: could not find CA file: '${join(packageDir, "does-not-exist")}'`);
+    expect(err).toContain(`error: could not find the CA file '${join(packageDir, "does-not-exist")}'`);
     expect(await exited).toBe(1);
   });
 
@@ -481,7 +483,7 @@ describe.concurrent("certificate authority", () => {
     const out = await stdout.text();
     expect(out).not.toContain("no-deps");
     const err = await stderr.text();
-    expect(err).toContain(`HTTPThread: could not find CA file: '/does/not/exist'`);
+    expect(err).toContain(`error: could not find the CA file '/does/not/exist'`);
     expect(await exited).toBe(1);
   });
 
@@ -520,7 +522,7 @@ describe.concurrent("certificate authority", () => {
 
     test("non-existent --cafile that fits the buffer exactly", async () => {
       const { err, exitCode, joined } = await install(0, "--cafile");
-      expect(err).toContain(`HTTPThread: could not find CA file: '${joined}'`);
+      expect(err).toContain(`error: could not find the CA file '${joined}'`);
       expect(exitCode).toBe(1);
     });
 
@@ -530,7 +532,7 @@ describe.concurrent("certificate authority", () => {
       ["cafile from bunfig that is one byte past the buffer", 1, "bunfig"],
     ] as const)("non-existent %s", async (_, delta, from) => {
       const { err, exitCode, cafile } = await install(delta, from);
-      expect(err).toContain(`HTTPThread: could not find CA file: '${cafile}'`);
+      expect(err).toContain(`error: could not find the CA file '${cafile}'`);
       expect(exitCode).toBe(1);
     });
   });
@@ -568,7 +570,7 @@ describe.concurrent("certificate authority", () => {
     const out = await stdout.text();
     expect(out).not.toContain("no-deps");
     const err = await stderr.text();
-    expect(err).toContain(`HTTPThread: could not find CA file: '/does/not/exist'`);
+    expect(err).toContain(`error: could not find the CA file '/does/not/exist'`);
     expect(await exited).toBe(1);
   });
 
@@ -608,7 +610,7 @@ describe.concurrent("certificate authority", () => {
     const out = await stdout.text();
     expect(out).not.toContain("no-deps");
     const err = await stderr.text();
-    expect(err).toContain(`HTTPThread: could not find CA file: '${join(packageDir, "does-not-exist")}'`);
+    expect(err).toContain(`error: could not find the CA file '${join(packageDir, "does-not-exist")}'`);
     expect(await exited).toBe(1);
   });
   test("invalid cafile", async () => {
@@ -646,7 +648,9 @@ ljelkjwelkgjw;lekj;lkejflkj
     const out = await stdout.text();
     expect(out).not.toContain("no-deps");
     const err = await stderr.text();
-    expect(err).toContain(`HTTPThread: invalid CA file: '${join(packageDir, "invalid-cafile")}'`);
+    expect(err).toContain(
+      `error: could not load the CA file '${join(packageDir, "invalid-cafile")}': it can't be read, or it holds no valid PEM certificate`,
+    );
     expect(await exited).toBe(1);
   });
   test("invalid --ca", async () => {
@@ -672,7 +676,7 @@ ljelkjwelkgjw;lekj;lkejflkj
     const out = await stdout.text();
     expect(out).not.toContain("no-deps");
     const err = await stderr.text();
-    expect(err).toContain("HTTPThread: the CA is invalid");
+    expect(err).toContain('error: the "ca" setting holds no valid certificate');
     expect(await exited).toBe(1);
   });
 });
@@ -2093,43 +2097,45 @@ describe.concurrent("bundledDependencies", () => {
     });
 
     test(`(${textLockfile ? "bun.lock" : "bun.lockb"}) git dependencies`, async () => {
-      const { packageDir, packageJson, env } = await setupTest();
-      await Promise.all([
-        write(
-          packageJson,
-          JSON.stringify({
-            name: "bundled-git",
-            dependencies: {
-              // bundledDependencies: ["zod"],
-              "install-test1": "dylan-conway/bundled-install-test#7824752",
-              // bundledDependencies: true,
-              "install-test2": "git+ssh://git@github.com/dylan-conway/bundled-install-test#1301309",
-            },
-          }),
-        ),
-        // Both git packages depend on `zod`, which the local registry does not have: even though it is
-        // bundled, bun still resolves it, so this test has to use the default registry.
-        write(
-          join(packageDir, "bunfig.toml"),
-          Bun.TOML.stringify({
-            install: {
-              cache: join(packageDir, ".bun-cache"),
-              saveTextLockfile: false,
-            },
-          }),
-        ),
-      ]);
+      const { packageDir, packageJson, env: baseEnv } = await setupTest();
+      const files = (bundledDependencies: true | string[]) => ({
+        "package.json": JSON.stringify({
+          name: "bundled-install-test",
+          dependencies: { "no-deps": "1.0.0" },
+          bundledDependencies,
+        }),
+        "node_modules/no-deps/package.json": JSON.stringify({ name: "no-deps", version: "1.0.0", bundled: true }),
+      });
+      const tarball = await githubTarball("owner-bundled-install-test-7824752", files(["no-deps"]));
+      using github = Bun.serve({
+        port: 0,
+        routes: { "/repos/owner/bundled-install-test/tarball/7824752": () => new Response(tarball) },
+      });
+      using repository = await hostedGitRepository(["https://github.com/owner/bundled-install-test"], files(true));
+      const gitConfig = Object.entries(repository.env).filter(([key]) => key.startsWith("GIT_"));
+      const env = { ...baseEnv, ...Object.fromEntries(gitConfig), GITHUB_API_URL: github.url.origin };
+      await write(
+        packageJson,
+        JSON.stringify({
+          name: "bundled-git",
+          dependencies: {
+            "install-test1": "owner/bundled-install-test#7824752",
+            "install-test2": `git+ssh://git@github.com/owner/bundled-install-test#${repository.sha.slice(0, 7)}`,
+          },
+        }),
+      );
 
       await installSavingLockfile(packageDir, env, textLockfile);
 
       async function check() {
+        const bundled = { name: "no-deps", version: "1.0.0", bundled: true };
         expect(
           await Promise.all([
-            exists(join(packageDir, "node_modules", "zod", "package.json")),
-            exists(join(packageDir, "node_modules", "install-test1", "node_modules", "zod", "package.json")),
-            exists(join(packageDir, "node_modules", "install-test2", "node_modules", "zod", "package.json")),
+            exists(join(packageDir, "node_modules", "no-deps", "package.json")),
+            file(join(packageDir, "node_modules", "install-test1", "node_modules", "no-deps", "package.json")).json(),
+            file(join(packageDir, "node_modules", "install-test2", "node_modules", "no-deps", "package.json")).json(),
           ]),
-        ).toEqual([false, true, true]);
+        ).toEqual([false, bundled, bundled]);
       }
 
       await check();
@@ -3292,8 +3298,8 @@ test.concurrent("manifest cache will invalidate when registry changes", async ()
       JSON.stringify({
         name: "foo",
         dependencies: {
-          // is-number exists in our custom registry and in npm. Switching the registry should invalidate
-          // the manifest cache, the package could be a completely different package.
+          // Switching the registry should invalidate the manifest cache, the package could be a completely
+          // different package.
           "is-number": "2.0.0",
         },
       }),
@@ -3302,14 +3308,12 @@ test.concurrent("manifest cache will invalidate when registry changes", async ()
 
   // first install this package from registry
   await runBunInstall(env, packageDir);
-  const lockfile = await parseLockfile(packageDir);
-  for (const pkg of Object.values(lockfile.packages) as any) {
-    if (pkg.tag === "npm") {
-      expect(pkg.resolution.resolved).toContain(`http://localhost:${port}`);
-    }
-  }
+  expect(parseLockfile(packageDir).packages[1].resolution.resolved).toBe(
+    `http://localhost:${port}/is-number/-/is-number-2.0.0.tgz`,
+  );
 
-  // now use default registry
+  // now use another registry
+  using other = new TestRegistry().start();
   await Promise.all([
     rm(join(packageDir, "node_modules"), { force: true, recursive: true }),
     rm(join(packageDir, "bun.lockb"), { force: true }),
@@ -3318,18 +3322,17 @@ test.concurrent("manifest cache will invalidate when registry changes", async ()
       Bun.TOML.stringify({
         install: {
           cache: cacheDir,
+          registry: `http://localhost:${other.port}`,
+          saveTextLockfile: false,
         },
       }),
     ),
   ]);
 
   await runBunInstall(env, packageDir);
-  const npmLockfile = await parseLockfile(packageDir);
-  for (const pkg of Object.values(npmLockfile.packages) as any) {
-    if (pkg.tag === "npm") {
-      expect(pkg.resolution.resolved).not.toContain(`http://localhost:${port}`);
-    }
-  }
+  expect(parseLockfile(packageDir).packages[1].resolution.resolved).toBe(
+    `http://localhost:${other.port}/is-number/-/is-number-2.0.0.tgz`,
+  );
 });
 
 test.concurrent("dependency from root satisfies range from dependency", async () => {
@@ -5203,7 +5206,7 @@ describe.concurrent("binaries", () => {
       });
       const shortened = await shorten();
 
-      expect(err).toContain("error: failed to link bin due to error ENAMETOOLONG");
+      expect(err).toContain("error: failed to link the package's bin: ENAMETOOLONG");
       expect(out).not.toContain("Success!");
       // The package itself was registered. Only its bin is missing.
       expect(await exists(join(shortened, "node_modules", "has-bin", "package.json"))).toBeTrue();
@@ -5541,7 +5544,7 @@ describe.concurrent("binaries", () => {
           "bin",
         );
         ({ err, exitCode } = await link(farBinDir));
-        expect(err).toContain("error: failed to link bin due to error ENAMETOOLONG");
+        expect(err).toContain("error: failed to link the package's bin: ENAMETOOLONG");
         expect(exitCode).toBe(1);
         expect(await readdirSorted(farBinDir)).toEqual([]);
       } finally {
@@ -5624,7 +5627,7 @@ describe.concurrent("binaries", () => {
       // The package is registered before its bins are linked, so the failed link
       // still leaves something for `bun unlink` to remove.
       ({ err, exitCode } = await run(["link"], { cwd: join(packageDir, "long-dir-bin"), env: globalEnv }));
-      expect(err).toContain("error: failed to link bin due to error ENAMETOOLONG");
+      expect(err).toContain("error: failed to link the package's bin: ENAMETOOLONG");
       expect(exitCode).toBe(1);
 
       ({ out, exitCode } = await run(["unlink"], { cwd: join(packageDir, "long-dir-bin"), env: globalEnv }));
@@ -7341,7 +7344,8 @@ describe.concurrent("hoisting", async () => {
     async function peerWarningLines(dir: string, ...args: string[]) {
       const tmp = join(dir, ".bun-tmp");
       await using proc = spawn({
-        cmd: [bunExe(), "install", "--linker", linker, ...args],
+        // With --verbose the other backends print from other threads, on Windows into the middle of a warning.
+        cmd: [bunExe(), "install", "--linker", linker, "--backend", "copyfile", ...args],
         cwd: dir,
         stdout: "ignore",
         stderr: "pipe",
@@ -7350,10 +7354,10 @@ describe.concurrent("hoisting", async () => {
       const [err, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
       expect(err).not.toContain("error:");
       expect(exitCode).toBe(0);
-      // With --verbose, other threads can write between the label, the text and the end of the line.
-      const texts = err.match(/incorrect peer dependency .*? requires "[^"]*"/g) ?? [];
-      expect(err.match(/^warn/gm)?.length ?? 0).toBeGreaterThanOrEqual(texts.length);
-      return texts.map(text => "warn: " + text).sort();
+      return err
+        .split(/\r?\n/)
+        .filter(line => line.includes("incorrect peer dependency"))
+        .sort();
     }
 
     /** The version of `name` that is loaded from the real directory of `from`, each resolved from the one before. */

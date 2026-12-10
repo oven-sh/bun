@@ -48,9 +48,6 @@ impl BuildCommand {
             ..Default::default()
         });
         let log = ctx.log;
-        // SAFETY: `ctx.log` is a long-lived `*mut Log` set up during CLI init
-        // and never freed for the duration of the command body.
-        let log_ref: &mut bun_ast::Log = unsafe { &mut *log };
         let user_requested_browser_target =
             ctx.args.target.is_some() && ctx.args.target.unwrap() == api::Target::Browser;
         if ctx.bundler_options.compile || ctx.bundler_options.bytecode {
@@ -204,8 +201,8 @@ impl BuildCommand {
                 entry_points: &mut entry_points.map(|path| &**path),
                 sources: &mut core::iter::empty(),
             };
-            if !type_check(checked, log_ref) {
-                log_ref.print(Output::error_writer())?;
+            if !type_check(checked, log) {
+                log.print(Output::error_writer())?;
                 Output::flush();
                 exit_or_watch(1, ctx.debug.hot_reload == HotReload::Watch);
             }
@@ -482,9 +479,9 @@ impl BuildCommand {
                 Ok(d) => bun_sys::Dir { fd: d },
                 Err(err) => {
                     bun_core::pretty_errorln!(
-                        "<r><red>{}<r> opening root directory {}",
-                        bstr::BStr::new(err.name()),
+                        "<r><red>error<r><d>:<r> could not open the root directory {}: {}",
                         bun_fmt::quote(path),
+                        bstr::BStr::new(err.name()),
                     );
                     Global::exit(1);
                 }
@@ -494,9 +491,9 @@ impl BuildCommand {
                 Ok(p) => p,
                 Err(err) => {
                     bun_core::pretty_errorln!(
-                        "<r><red>{}<r> resolving root directory {}",
-                        bstr::BStr::new(err.name()),
+                        "<r><red>error<r><d>:<r> could not resolve the root directory {}: {}",
                         bun_fmt::quote(path),
+                        bstr::BStr::new(err.name()),
                     );
                     Global::exit(1);
                 }
@@ -521,7 +518,7 @@ impl BuildCommand {
         }
 
         this_transpiler.configure_defines()?;
-        this_transpiler.configure_linker();
+        this_transpiler.configure_from_tsconfig();
 
         // After configure_defines(): downloading the target reads proxy/TLS settings from the loaded env.
         this_transpiler.options.compile_target_builtins = if ctx.bundler_options.compile
@@ -618,10 +615,10 @@ impl BuildCommand {
                 this_transpiler.resolver.opts.allow_runtime = false;
 
                 // TODO: refactor this .transform function
-                let result = this_transpiler.transform(ctx.log, ctx.args.clone())?;
+                let result = this_transpiler.transform(ctx.args.clone())?;
 
-                if log_ref.has_errors() {
-                    log_ref.print(Output::error_writer())?;
+                if log.has_errors() {
+                    log.print(Output::error_writer())?;
 
                     if !result.errors.is_empty() || result.output_files.is_empty() {
                         Output::flush();
@@ -666,8 +663,8 @@ impl BuildCommand {
             ) {
                 Ok(r) => r,
                 Err(err) => {
-                    if !log_ref.msgs.is_empty() {
-                        log_ref.print(Output::error_writer())?;
+                    if !log.msgs.is_empty() {
+                        log.print(Output::error_writer())?;
                     } else {
                         write!(Output::error_writer(), "error: {}", err.name())?;
                     }
@@ -781,7 +778,7 @@ impl BuildCommand {
                 exit_or_watch(1, ctx.debug.hot_reload == HotReload::Watch);
             }
             if let Some(option) = skips_typed_files_for {
-                crate::cli::check_command::warn_about_skipped_typed_files(option, log_ref);
+                crate::cli::check_command::warn_about_skipped_typed_files(option, log);
             }
         }
 
@@ -797,7 +794,7 @@ impl BuildCommand {
                 writes_package_json: ctx.bundler_options.library,
             };
             compiler_options =
-                super::compile_command::add_typed_files(&request, log_ref, &mut output_files);
+                super::compile_command::add_typed_files(&request, log, &mut output_files);
         }
 
         if ctx.bundler_options.library {
@@ -805,7 +802,7 @@ impl BuildCommand {
                 ctx,
                 src_root_dir,
                 &compiler_options,
-                log_ref,
+                log,
                 &mut output_files,
             );
         }
@@ -930,7 +927,7 @@ impl BuildCommand {
                     );
                     if let Err(failure) = checked {
                         super::compile_command::exit_with_failure(
-                            log_ref,
+                            log,
                             super::compile_command::RequestOrigin::CompileCommand,
                             compile_target,
                             &failure,
@@ -969,7 +966,7 @@ impl BuildCommand {
                 ) {
                     Ok(plan) => plan,
                     Err(failure) => super::compile_command::exit_with_failure(
-                        log_ref,
+                        log,
                         super::compile_command::RequestOrigin::BuildFlag,
                         compile_target,
                         &failure,
@@ -1127,7 +1124,7 @@ impl BuildCommand {
                 break 'dump;
             }
 
-            if log_ref.errors == 0 {
+            if log.errors.get() == 0 {
                 if opt_transform_only {
                     bun_core::prettyln!(
                         "<green>Transpiled file in {}ms<r>",
@@ -1176,29 +1173,34 @@ impl BuildCommand {
                 writer.splat_byte_all(b' ', 2)?;
 
                 if Output::enable_ansi_colors_stdout() {
-                    writer.write_all(&Output::pretty_fmt::<true>(match f.output_kind {
-                        options::OutputKind::EntryPoint => "<blue>",
-                        options::OutputKind::Chunk => "<cyan>",
+                    let color = match f.output_kind {
+                        options::OutputKind::EntryPoint => bun_core::pretty_fmt!("<blue>", true),
+                        options::OutputKind::Chunk => bun_core::pretty_fmt!("<cyan>", true),
                         options::OutputKind::Asset
                             if super::compile_command::is_declaration_file(f) =>
                         {
-                            "<d>"
+                            bun_core::pretty_fmt!("<d>", true)
                         }
                         options::OutputKind::Asset if super::compile_command::is_typed_file(f) => {
-                            "<d>"
+                            bun_core::pretty_fmt!("<d>", true)
                         }
-                        options::OutputKind::Asset => "<magenta>",
-                        options::OutputKind::Sourcemap => "<d>",
-                        options::OutputKind::Bytecode => "<d>",
+                        options::OutputKind::Asset => bun_core::pretty_fmt!("<magenta>", true),
+                        options::OutputKind::Sourcemap => bun_core::pretty_fmt!("<d>", true),
+                        options::OutputKind::Bytecode => bun_core::pretty_fmt!("<d>", true),
                         options::OutputKind::ModuleInfo
                         | options::OutputKind::BuiltinBytecode
                         | options::OutputKind::BytecodeStringTable
                         | options::OutputKind::BytecodePayload
                         | options::OutputKind::ModuleInfoStringTable
-                        | options::OutputKind::PrelinkedModuleGraph => "<d>",
+                        | options::OutputKind::PrelinkedModuleGraph => {
+                            bun_core::pretty_fmt!("<d>", true)
+                        }
                         options::OutputKind::MetafileJson
-                        | options::OutputKind::MetafileMarkdown => "<green>",
-                    }))?;
+                        | options::OutputKind::MetafileMarkdown => {
+                            bun_core::pretty_fmt!("<green>", true)
+                        }
+                    };
+                    writer.write_all(color.as_bytes())?;
                 }
 
                 writer.write_all(rel_path)?;
@@ -1210,7 +1212,7 @@ impl BuildCommand {
                         _ => usize::MAX,
                     };
                     if f.size > warn_threshold {
-                        writer.write_all(&Output::pretty_fmt::<true>("<yellow>"))?;
+                        writer.write_all(bun_core::pretty_fmt!("<yellow>", true).as_bytes())?;
                     } else {
                         writer.write_all(b"\x1b[0m")?;
                     }
@@ -1267,7 +1269,7 @@ impl BuildCommand {
             Output::flush();
         }
 
-        log_ref.print(Output::error_writer())?;
+        log.print(Output::error_writer())?;
         exit_or_watch(
             if had_err { 1 } else { 0 },
             ctx.debug.hot_reload == HotReload::Watch,

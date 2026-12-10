@@ -1,10 +1,11 @@
+use core::ffi::c_void;
 use core::sync::atomic::Ordering;
 use std::collections::BTreeSet;
 
 use bun_aot::ir::generated::{AdmittedCode, ImageVerdict};
-use bun_core::ffi::FfiSlice;
 #[cfg(bun_locked_environment)]
-use bun_core::{CStrRef, ZBox};
+use bun_core::CStrRef;
+use bun_core::ffi::FfiSlice;
 use bun_exe_format::identity::{HostDescription, IdentityError, find_process_identity};
 use bun_options_types::standalone_path::is_bun_standalone_file_path;
 use bun_resolver::StandaloneModuleGraph;
@@ -27,6 +28,10 @@ struct Bytes {
     ptr: *const u8,
     len: usize,
 }
+
+type PathCallback<'a> = dyn FnMut(&[u8]) -> bool + 'a;
+type CountedFileCallback<'a> = dyn FnMut(&[u8], &[u64]) + 'a;
+type FirstLoadCallback<'a> = dyn FnMut(&[u8], bool) + 'a;
 
 #[repr(C)]
 struct ImageFileArgument {
@@ -59,20 +64,23 @@ unsafe extern "C" {
         directory_of_importer: &bun_core::String,
     ) -> bool;
     safe fn Bun__AOT__entryPointIsCommonJS(global: &JSGlobalObject) -> bool;
+    #[expect(improper_ctypes, reason = "C++ only passes `context` back to `each`")]
     fn Bun__AOT__forEachFilePathStartingWith(
         start: FfiSlice<'_>,
-        context: *mut core::ffi::c_void,
-        each: unsafe extern "C" fn(*mut core::ffi::c_void, Bytes) -> bool,
+        context: &mut &mut PathCallback<'_>,
+        each: extern "C" fn(&mut &mut PathCallback<'_>, FfiSlice<'_>) -> bool,
     );
+    #[expect(improper_ctypes, reason = "C++ only passes `context` back to `each`")]
     fn Bun__AOT__forEachCountedFile(
         vm: &crate::VM,
-        context: *mut core::ffi::c_void,
-        each: unsafe extern "C" fn(*mut core::ffi::c_void, Bytes, *const u64, usize),
+        context: &mut &mut CountedFileCallback<'_>,
+        each: extern "C" fn(&mut &mut CountedFileCallback<'_>, FfiSlice<'_>, FfiSlice<'_, u64>),
     );
+    #[expect(improper_ctypes, reason = "C++ only passes `context` back to `each`")]
     fn Bun__AOT__forEachFirstLoad(
         vm: &crate::VM,
-        context: *mut core::ffi::c_void,
-        each: unsafe extern "C" fn(*mut core::ffi::c_void, Bytes, bool),
+        context: &mut &mut FirstLoadCallback<'_>,
+        each: extern "C" fn(&mut &mut FirstLoadCallback<'_>, FfiSlice<'_>, bool),
     );
     safe fn Bun__AOT__noteFirstLoadInEarlierProcess(
         global: &JSGlobalObject,
@@ -104,8 +112,6 @@ unsafe extern "C" {
 unsafe extern "C" {
     /// ZigGlobalObject.cpp
     safe fn Bun__isOptionThatCompiledCodeDoesNotTake(entry: CStrRef<'_>) -> bool;
-    /// mimalloc, compiled with MI_GETENV_ALLOWED (scripts/build/deps/mimalloc.ts)
-    safe fn mi_is_read_from_environment(name_in_lower_case: CStrRef<'_>) -> bool;
 }
 
 /// The program that this thread runs.
@@ -247,10 +253,8 @@ pub extern "C" fn Bun__AOT__pathOfDefaultForm(path: &bun_core::String) -> bun_co
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn Bun__AOT__computeFileStamp(path: *const u8, length: usize) -> u64 {
-    // SAFETY: the caller hands `length` readable bytes at `path`. No zero byte is asked for behind them.
-    let path = unsafe { core::slice::from_raw_parts(path, length) };
+// HOST_EXPORT(Bun__AOT__computeFileStamp, c)
+pub fn compute_file_stamp(path: &[u8]) -> u64 {
     let stat = |file: &[u8]| bun_sys::stat(&bun_core::ZBox::from_bytes(file)).ok();
     // What an import attribute makes of a file is written when the file is. The build stamps it so: src/aot/compile/link_stage.rs.
     let stat_file_of_form = || stat(bun_aot::module_keys::path_without_form(path)?);
@@ -475,68 +479,46 @@ fn find_module_path(path: &[u8]) -> Option<&'static [u8]> {
     Some(kept)
 }
 
-fn for_each_module_path_starting_with(start: &[u8], mut each: &mut dyn FnMut(&[u8]) -> bool) {
-    unsafe extern "C" fn call(context: *mut core::ffi::c_void, path: Bytes) -> bool {
-        // SAFETY: `context` is the `each` below, which outlives the walk, and `path` is readable during the call.
-        unsafe {
-            let each = &mut *context.cast::<&mut dyn FnMut(&[u8]) -> bool>();
-            each(core::slice::from_raw_parts(path.ptr, path.len))
-        }
+fn for_each_module_path_starting_with(start: &[u8], mut each: &mut PathCallback<'_>) {
+    extern "C" fn call(each: &mut &mut PathCallback<'_>, path: FfiSlice<'_>) -> bool {
+        each(path.as_slice())
     }
-    let context = (&raw mut each).cast::<core::ffi::c_void>();
-    // SAFETY: `start` and `context` outlive the call, which keeps neither.
-    unsafe { Bun__AOT__forEachFilePathStartingWith(FfiSlice::new(start), context, call) };
+    // SAFETY: the call stores neither `start` nor `each`.
+    unsafe { Bun__AOT__forEachFilePathStartingWith(FfiSlice::new(start), &mut each, call) };
 }
 
 /// The files that have run in a program built for `bun test --aot --coverage`: what the build said of each, and how often its places ran, by
 /// the build's numbers. A place past the end has not run.
-pub fn for_each_counted_file(global: &JSGlobalObject, mut each: &mut dyn FnMut(&[u8], &[u64])) {
-    unsafe extern "C" fn call(
-        context: *mut core::ffi::c_void,
-        description: Bytes,
-        counts: *const u64,
-        count: usize,
+pub fn for_each_counted_file(global: &JSGlobalObject, mut each: &mut CountedFileCallback<'_>) {
+    extern "C" fn call(
+        each: &mut &mut CountedFileCallback<'_>,
+        description: FfiSlice<'_>,
+        counts: FfiSlice<'_, u64>,
     ) {
-        // SAFETY: `context` is the `each` below, which outlives the walk. `description` and `counts` are readable during the call.
-        unsafe {
-            let each = &mut *context.cast::<&mut dyn FnMut(&[u8], &[u64])>();
-            let counts = match count {
-                0 => &[][..],
-                _ => core::slice::from_raw_parts(counts, count),
-            };
-            each(
-                core::slice::from_raw_parts(description.ptr, description.len),
-                counts,
-            )
-        }
+        each(description.as_slice(), counts.as_slice())
     }
     if compiled_program().is_none() {
         return;
     }
-    let context = (&raw mut each).cast::<core::ffi::c_void>();
-    // SAFETY: the VM is that of this thread, and `context` outlives the call, which does not keep it.
-    unsafe { Bun__AOT__forEachCountedFile(global.vm(), context, call) };
+    // SAFETY: the VM is that of this thread, and the call does not store `each`.
+    unsafe { Bun__AOT__forEachCountedFile(global.vm(), &mut each, call) };
 }
 
 /// `Bun__AOT__isLoadedSynchronously`: the first load of a CommonJS file decides for every realm of the process, as the text that
 /// `bun test --isolate` keeps does. The files that have been asked about, in this process or in one that handed them on.
-pub fn for_each_first_load(global: &JSGlobalObject, mut each: &mut dyn FnMut(&[u8], bool)) {
-    unsafe extern "C" fn call(context: *mut core::ffi::c_void, path: Bytes, was_synchronous: bool) {
-        // SAFETY: `context` is the `each` below, which outlives the walk. `path` is readable during the call.
-        unsafe {
-            let each = &mut *context.cast::<&mut dyn FnMut(&[u8], bool)>();
-            each(
-                core::slice::from_raw_parts(path.ptr, path.len),
-                was_synchronous,
-            )
-        }
+pub fn for_each_first_load(global: &JSGlobalObject, mut each: &mut FirstLoadCallback<'_>) {
+    extern "C" fn call(
+        each: &mut &mut FirstLoadCallback<'_>,
+        path: FfiSlice<'_>,
+        was_synchronous: bool,
+    ) {
+        each(path.as_slice(), was_synchronous)
     }
     if compiled_program().is_none() {
         return;
     }
-    let context = (&raw mut each).cast::<core::ffi::c_void>();
-    // SAFETY: the VM is that of this thread, and `context` outlives the call, which does not keep it.
-    unsafe { Bun__AOT__forEachFirstLoad(global.vm(), context, call) };
+    // SAFETY: the VM is that of this thread, and the call does not store `each`.
+    unsafe { Bun__AOT__forEachFirstLoad(global.vm(), &mut each, call) };
 }
 
 /// What `for_each_first_load` named in the process that ran the test files before those of this one.
@@ -900,8 +882,7 @@ fn is_never_read(entry: CStrRef<'_>, name: &[u8]) -> bool {
         .get(..9)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"mimalloc_"))
     {
-        let name = ZBox::from_vec(name.to_ascii_lowercase());
-        return !mi_is_read_from_environment(name.as_zstr().into());
+        return !bun_alloc::mimalloc::mi_is_read_from_environment(name);
     }
     bun_core::is_never_read(name) || Bun__isOptionThatCompiledCodeDoesNotTake(entry)
 }
@@ -948,8 +929,8 @@ fn use_image_on_this_thread(program: &'static CompiledProgram) {
         descriptor: file.descriptor,
         offset: file.offset,
     });
-    // SAFETY: the image is part of the `'static` graph, which is never unmapped. `file` and
-    // `identity` outlive the call.
+    // SAFETY: the image is part of the `'static` graph, which stays mapped (its code may move and
+    // leave zeros behind). `file` and `identity` outlive the call.
     let raw_verdict = unsafe {
         Bun__AOT__useImage(
             image_of(program),
@@ -1037,15 +1018,72 @@ pub extern "C" fn Bun__AOT__allowsCodeFromDisk() -> bool {
     program_of_executable().is_some_and(|program| program.allows_code_from_disk)
 }
 
+unsafe extern "C" {
+    /// False: there is no room. `pages` may stay null.
+    safe fn Bun__AOT__tryReservePagesForNewThread(
+        pages: &mut *mut c_void,
+        threads_are_ending: bool,
+    ) -> bool;
+    fn Bun__AOT__releasePagesForNewThread(pages: *mut c_void);
+    fn Bun__AOT__adoptPagesForNewThread(pages: *mut c_void);
+    safe fn Bun__AOT__releaseUnusedPagesOfThread();
+    safe fn Bun__AOT__didStartThread();
+}
+
+/// The address space for the tables of a thread that has not started. Null if it needs none.
+pub(crate) struct ReservedPages(*mut c_void);
+
+// SAFETY: it is address space that nothing uses before a thread adopts it.
+unsafe impl Send for ReservedPages {}
+
+impl ReservedPages {
+    pub(crate) fn try_new(threads_are_ending: bool) -> Option<Self> {
+        let mut pages = core::ptr::null_mut();
+        Bun__AOT__tryReservePagesForNewThread(&mut pages, threads_are_ending).then(|| Self(pages))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_null()
+    }
+
+    pub(crate) fn adopt(self) -> PagesOfThread {
+        // SAFETY: what was reserved, which `self` gives up.
+        unsafe { Bun__AOT__adoptPagesForNewThread(core::mem::ManuallyDrop::new(self).0) };
+        PagesOfThread(core::marker::PhantomData)
+    }
+}
+
+impl Drop for ReservedPages {
+    fn drop(&mut self) {
+        // SAFETY: as in `adopt`.
+        unsafe { Bun__AOT__releasePagesForNewThread(self.0) };
+    }
+}
+
+/// What the current thread has not used of the pages that it adopted.
+#[must_use]
+pub(crate) struct PagesOfThread(core::marker::PhantomData<*const ()>);
+
+impl Drop for PagesOfThread {
+    fn drop(&mut self) {
+        Bun__AOT__releaseUnusedPagesOfThread();
+        did_start_thread();
+    }
+}
+
+pub(crate) fn did_start_thread() {
+    Bun__AOT__didStartThread();
+}
+
 /// On the thread of a Worker that starts from text, before its VM is created. Nothing where this Bun runs nothing but compiled code.
 pub(crate) fn use_no_image_on_this_thread(specifier: &[u8]) {
-    // SAFETY: the only caller, `WebWorker::start_vm`, calls this before the thread has a VM.
+    // SAFETY: the only caller, `WebWorker::run`, calls this before the thread has a VM.
     if unsafe { Bun__AOT__useNoImageOnThisThread(FfiSlice::new(specifier)) } {
         bun_core::run_no_compiled_program_on_this_thread();
     }
 }
 
-pub(crate) fn use_image(graph: &'static dyn StandaloneModuleGraph) {
+pub(crate) fn use_image(graph: &'static bun_standalone_graph::Graph) {
     static ONCE: std::sync::Once = std::sync::Once::new();
     let Some(program) = graph.compiled_program() else {
         return;
@@ -1184,7 +1222,7 @@ fn sentence_of(verdict: ImageVerdict) -> Option<&'static str> {
         ImageVerdict::NotAnImage => "the file is corrupt (bad header)",
         ImageVerdict::Truncated => "the file is truncated. Copy or download it again",
         ImageVerdict::Misaligned => "the code isn't page-aligned. Something modified the executable after it was built",
-        ImageVerdict::LowPagesAccessible => "it needs the lowest pages of the address space to be unmapped, and this system maps them",
+        ImageVerdict::LowPagesAccessible => "it needs the lowest pages of the address space to be unmapped, and this system maps them or doesn't let a program ask",
         ImageVerdict::NoCode => "it contains no code",
         ImageVerdict::CannotMapCode => "its code could not be mapped as executable memory",
         ImageVerdict::NeedsCellCage => "it needs a reserved address range for the JavaScript heap, and this process doesn't have one. Rebuild with --aot-huge-heap to remove the heap limit",
@@ -1193,7 +1231,7 @@ fn sentence_of(verdict: ImageVerdict) -> Option<&'static str> {
         ImageVerdict::StampMismatch => "the compiler that built it doesn't match the runtime in this executable. Rebuild it",
         ImageVerdict::IdentityMismatch => "it was built for a different build of Bun than the one in this executable. Rebuild it",
         #[cfg(not(bun_refuses_execute_only_start))]
-        ImageVerdict::CodeAtFixedAddress => "its code can't be placed at a random address here, and it doesn't run at a fixed one. The system refuses to map the file as executable memory and to move the loaded code with mremap (Linux 5.13 or later)",
+        ImageVerdict::CodeAtFixedAddress => "its code can't be placed at a random address here, and it doesn't run at a fixed one. The system refuses to map the file as executable memory and to move the loaded code with mremap",
         #[cfg(bun_refuses_execute_only_start)]
         ImageVerdict::CodeAtFixedAddress => "its code can't be placed at a random address here, and it doesn't run at a fixed one. The system refuses to map the file as executable memory",
         ImageVerdict::OutsideItsSegments => "its header names code or data outside the segments the executable loads them in. Something modified the executable after it was built",
@@ -1248,9 +1286,6 @@ mod tests {
             None
         }
         fn base_public_path_with_default_suffix(&self) -> &'static [u8] {
-            b""
-        }
-        fn compile_exec_argv(&self) -> &[u8] {
             b""
         }
         fn compiled_program(&self) -> Option<&CompiledProgram> {

@@ -22,7 +22,7 @@ import {
   overridesDarwinAllocator,
   replacedLibcAllocationSymbols,
   replacedOperatorNewSymbols,
-} from "./deps/mimalloc.ts";
+} from "./darwin-allocator.ts";
 import { definesLibcFunctions, libcFunctionsScriptPath, rustLtoInLink, versionScriptPath } from "./flags.ts";
 
 export type BinaryFormat = "elf" | "macho" | "pe";
@@ -107,7 +107,7 @@ export interface BinaryExpectations {
   /**
    * Allowed static initializers (`*` wildcards over the symbol each
    * .init_array / __init_offsets entry points at). Ours is a codebase with
-   * none of its own; the runtime's (mimalloc, libstdc++'s locale tables,
+   * none of its own; the runtime's (libstdc++'s locale tables,
    * crt) are listed. Undefined = not checkable on this format (PE).
    *
    * Not a list to grow: an initializer from bun/JSC/WTF code is a bug
@@ -232,8 +232,7 @@ function runtimeInitializers(cfg: Config): string[] {
   const musl = cfg.linux && cfg.abi === "musl";
   const android = cfg.linux && cfg.abi === "android";
 
-  // mimalloc's process attach hook: every target.
-  const initializers = ["_ZL17mi_process_attachv"];
+  const initializers: string[] = [];
   if (gnu || musl) {
     // crtbegin.o (GCC's crt objects).
     initializers.push("frame_dummy");

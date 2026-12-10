@@ -10,7 +10,9 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { basename, join } from "node:path";
 
@@ -33,17 +35,20 @@ function stdoutWaiter(proc: Subprocess<"ignore", "pipe", any>) {
   };
 }
 
+/** One write. `Bun.write()` writes and then truncates, which can be a second restart, or one that reads half of each. */
+function save(path: string, contents: string) {
+  writeFileSync(path, contents.padEnd(statSync(path).size), { flag: "r+" });
+}
+
 for (const dir of ["dir", "©️"]) {
   it(`should watch files${dir === "dir" ? "" : " (non-ascii path)"}`, async () => {
     const cwd = join(tmpdirSync(), dir);
     const path = join(cwd, "watchee.js");
 
-    const updateFile = async (i: number) => {
-      await Bun.write(path, `console.log(${i}, __dirname);`);
-    };
+    const source = (i: number) => `console.log(${i}, __dirname);`;
 
     let i = 0;
-    await updateFile(i);
+    await Bun.write(path, source(i));
     await Bun.sleep(1000);
     watchee = spawn({
       cwd,
@@ -59,7 +64,7 @@ for (const dir of ["dir", "©️"]) {
       var str = new TextDecoder().decode(line);
       expect(str).toContain(`${i} ${cwd}`);
       i++;
-      await updateFile(i);
+      save(path, source(i));
     }
     rmSync(path);
   }, 10000);
@@ -88,7 +93,7 @@ it.skipIf(isWindows)(
 process.on("SIGTERM", () => {
   require("fs").writeFileSync("second-listener-ran.txt", "hello");
 });
-console.log("started");
+setImmediate(() => console.log("started"));
 setInterval(() => {}, 1000);
 `,
     });
@@ -120,7 +125,7 @@ setInterval(() => {}, 1000);
           if (starts === 1 && !touched) {
             touched = true;
             // First boot seen: touch the file to trigger the kill-signal reload.
-            await Bun.write(path, (await Bun.file(path).text()) + "\n// touched");
+            save(path, (await Bun.file(path).text()) + "\n// touched");
           }
         }
       }
@@ -179,7 +184,7 @@ for (;;) spawnThreadsForTesting(1000, fd, 2);
     const reloads = 8;
     await waitForStarts(1);
     for (let i = 1; i <= reloads; i++) {
-      await Bun.write(path, (await Bun.file(path).text()) + `// touch ${i}\n`);
+      save(path, (await Bun.file(path).text()) + `// touch ${i}\n`);
       await waitForStarts(i + 1);
     }
     reader.releaseLock();
@@ -322,7 +327,7 @@ it.skipIf(isWindows)("--watch reports an error when its executable was deleted",
   release();
 
   rmSync(exe);
-  await Bun.write(join(String(dir), "app", "entry.js"), `console.log("iter second");`);
+  save(join(String(dir), "app", "entry.js"), `console.log("iter second");`);
 
   expect(await stderr).toContain(`error: Failed to reload "${exe}`);
   expect(await stderr).toContain(`ENOENT (execve)`);
@@ -353,7 +358,7 @@ it.skipIf(!isWindows)("--watch reports an error when its executable was renamed"
     release();
 
     renameSync(exe, exe + ".renamed");
-    await Bun.write(join(String(dir), "app", "entry.js"), `console.log("iter second");`);
+    save(join(String(dir), "app", "entry.js"), `console.log("iter second");`);
 
     expect((await stderr).replaceAll("\r\n", "\n")).toBe(`error: Failed to start "${exe}": ENOENT (CreateProcessW)\n`);
     expect(await proc.exited).toBe(1);
@@ -380,7 +385,7 @@ for (const [how, statement] of [
             spawnSync("kill", ["-TERM", String(process.pid)]);
             ${statement}
           });
-          console.log("ready");
+          setImmediate(() => console.log("ready"));
           setInterval(() => {}, 1000);
         `,
       });
@@ -395,7 +400,7 @@ for (const [how, statement] of [
       const { waitFor, release, output } = stdoutWaiter(proc);
       await waitFor("ready\n");
       const path = join(String(dir), "script.js");
-      await Bun.write(path, readFileSync(path, "utf8") + "\n");
+      save(path, readFileSync(path, "utf8") + "\n");
       await waitFor("ready\nready\n").catch(() => proc.exited);
       release();
       expect({ output: output(), signalCode: proc.signalCode }).toEqual({ output: "ready\n", signalCode: "SIGTERM" });
@@ -412,7 +417,7 @@ for (const [how, statement] of [
             process.kill(process.pid, "SIGTERM");
             ${statement}
           });
-          console.log("ready");
+          setImmediate(() => console.log("ready"));
           setInterval(() => {}, 1000);
         `,
       });
@@ -427,7 +432,7 @@ for (const [how, statement] of [
       const { waitFor, release } = stdoutWaiter(proc);
       await waitFor("ready\n");
       const path = join(String(dir), "script.js");
-      await Bun.write(path, readFileSync(path, "utf8") + "\n");
+      save(path, readFileSync(path, "utf8") + "\n");
       await waitFor("ready\nready\n");
       release();
     },
@@ -438,7 +443,7 @@ it.skipIf(isWindows)("a SIGTERM whose listener has run does not stop the next re
   using dir = tempDir("watch-sigterm-seen", {
     "script.js": `
       process.on("SIGTERM", () => setImmediate(() => console.log("seen")));
-      console.log("ready");
+      setImmediate(() => console.log("ready"));
       setInterval(() => {}, 1000);
     `,
   });
@@ -455,7 +460,7 @@ it.skipIf(isWindows)("a SIGTERM whose listener has run does not stop the next re
   proc.kill("SIGTERM");
   await waitFor("ready\nseen\n");
   const path = join(String(dir), "script.js");
-  await Bun.write(path, readFileSync(path, "utf8") + "\n");
+  save(path, readFileSync(path, "utf8") + "\n");
   await waitFor("ready\nseen\nready\n");
   release();
 });
@@ -487,7 +492,7 @@ for (const killSignal of ["SIGINT", "SIGTERM"]) {
         await waitFor("ready\n");
         if (sender === "another process") proc.kill("SIGTERM");
         const path = join(String(dir), "script.js");
-        await Bun.write(path, readFileSync(path, "utf8") + "\n");
+        save(path, readFileSync(path, "utf8") + "\n");
         await waitFor("ready\nready\n").catch(() => proc.exited);
         release();
         expect({ output: output(), signalCode: proc.signalCode }).toEqual(
@@ -531,7 +536,7 @@ it("--watch forces a restart when the kill-signal listener thread is stuck in sy
   const { waitFor, release } = stdoutWaiter(watchee);
 
   await waitFor("iter first");
-  await Bun.write(
+  save(
     join(String(dir), "busy.js"),
     `process.on("SIGTERM", () => {});
      console.log("iter second");
@@ -556,7 +561,7 @@ it("--watch forces a restart when the kill-signal handler itself never returns",
         while (Date.now() < end) {}
         process.exit(1);
       });
-      console.log("iter first");
+      setImmediate(() => console.log("iter first"));
       setInterval(() => {}, 1000);
     `,
   });
@@ -572,7 +577,7 @@ it("--watch forces a restart when the kill-signal handler itself never returns",
   const { waitFor, release } = stdoutWaiter(watchee);
 
   await waitFor("iter first");
-  await Bun.write(
+  save(
     join(String(dir), "busy.js"),
     `console.log("iter second");
      process.exit(0);`,
@@ -616,7 +621,7 @@ it("--watch forced restart clears the terminal when colors are enabled", async (
   const { waitFor, release, output } = stdoutWaiter(proc);
 
   await waitFor("iter first");
-  await Bun.write(
+  save(
     join(String(dir), "busy.js"),
     `process.on("SIGTERM", () => {});
      console.log("iter second");
@@ -657,7 +662,7 @@ it("NODE_COMPILE_CACHE persists across a --watch reload", async () => {
   const { waitFor, release } = stdoutWaiter(watchee);
 
   await waitFor("iter first");
-  await Bun.write(join(String(dir), "app.js"), `require("./dep.js"); console.log("iter second");`);
+  save(join(String(dir), "app.js"), `require("./dep.js"); console.log("iter second");`);
   await waitFor("iter second");
 
   release();
@@ -696,7 +701,7 @@ it.skipIf(isWindows)(
     while (!messages.includes("iter first") && Date.now() < deadline) await Bun.sleep(10);
     expect(messages).toContain("iter first");
 
-    await Bun.write(join(String(dir), "app.js"), `process.send?.("iter second");`);
+    save(join(String(dir), "app.js"), `process.send?.("iter second");`);
     while (!messages.includes("iter second") && Date.now() < deadline) await Bun.sleep(10);
     expect(messages).toContain("iter second");
 
@@ -848,7 +853,7 @@ it.skipIf(isWindows || (isMacOS && !Bun.which("lsof")))(
     const before = (await watchedFds(watchee.pid, cwd)).get("/")!.length;
 
     for (let i = 2; i <= 3; i++) {
-      await Bun.write(join(cwd, "dep.ts"), `export const x = ${i};`);
+      save(join(cwd, "dep.ts"), `export const x = ${i};`);
       await out.waitFor(`started ${i}`);
     }
     const after = (await watchedFds(watchee.pid, cwd)).get("/")!.length;

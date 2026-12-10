@@ -140,6 +140,7 @@ const constructorOf = (path: string) =>
 /** The default export of `src/js/internal/fs/binding.ts`. */
 export const NodeJSFS = b.class({
   rustPath: "crate::node::node_fs_binding::Binding",
+  threads: "any",
   types: [table.exactType("$Node.NodeJSFS"), table.exactType("$Bindgen.NodeJSFS")],
   proto: Object.fromEntries(
     [

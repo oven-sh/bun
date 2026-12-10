@@ -203,11 +203,13 @@ function toRemoteObject(arg: unknown): object {
 // that logs cannot re-enter the console hook. We emit synchronously, so a
 // guard is needed: console calls made from inside a listener run the
 // original method but are not re-emitted.
-let emittingConsoleAPI = false;
+const newConsoleAPIState = () => ({ isEmitting: false });
+const consoleAPIState = newConsoleAPIState();
 
 function emitConsoleAPICalled(type: string, args: unknown[]) {
-  if (emittingConsoleAPI) return;
-  emittingConsoleAPI = true;
+  const consoleAPI = USES_THREADS ? require("internal/threads").ofThread(newConsoleAPIState) : consoleAPIState;
+  if (consoleAPI.isEmitting) return;
+  consoleAPI.isEmitting = true;
   try {
     const timestamp = DateNow();
     for (const session of runtimeEnabledSessions) {
@@ -245,7 +247,7 @@ function emitConsoleAPICalled(type: string, args: unknown[]) {
       }
     }
   } finally {
-    emittingConsoleAPI = false;
+    consoleAPI.isEmitting = false;
   }
 }
 

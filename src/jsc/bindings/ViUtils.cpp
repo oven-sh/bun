@@ -341,7 +341,7 @@ static void reactAheadOfProgram(VM& vm, JSGlobalObject* globalObject, JSPromise*
     bool wasHandled = import->isHandled();
     import->performPromiseThenWithContext(vm, globalObject, didSettle, didSettle, jsUndefined(), promise);
     if (!wasHandled)
-        import->setFlags(import->flags() & ~JSPromise::isHandledFlag);
+        import->markAsUnhandled();
     // Another thread may have settled it.
     if (import->status() != JSPromise::Status::Pending)
         return;

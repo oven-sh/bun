@@ -42,7 +42,7 @@ static NEVER_INLINE void collectAsyncStackFramesFromPromiseWithCompiledCode(JSC:
 
     auto getAwaitingAsyncFunction = [&](JSC::JSPromise* p) -> JSC::JSCell* {
         for (unsigned hops = 0; p && hops < 32; hops++) {
-            JSC::CellLocker threadLocker { p };
+            JSC::SharedCellLocker threadLocker { p };
             if (p->status() != JSC::JSPromise::Status::Pending)
                 return nullptr;
             switch (p->inlineReactionKind()) {
@@ -143,7 +143,7 @@ static void collectAsyncStackFramesFromPromise(JSC::VM& vm, JSC::JSCell* owner, 
     //    attached, headed at payloadCell().
     auto getAwaitingGenerator = [&](JSC::JSPromise* p) -> JSC::JSAsyncFunctionGenerator* {
         for (unsigned hops = 0; p && hops < 32; hops++) {
-            JSC::CellLocker threadLocker { p };
+            JSC::SharedCellLocker threadLocker { p };
             if (p->status() != JSC::JSPromise::Status::Pending)
                 return nullptr;
             switch (p->inlineReactionKind()) {
@@ -249,6 +249,7 @@ extern "C" void Bun__attachAsyncStackFromPromise(JSC::JSGlobalObject* globalObje
     auto* instance = dynamicDowncast<JSC::ErrorInstance>(JSC::JSValue::decode(errorValue));
     if (!instance || !promise)
         return;
+    JSC::CellLocker locker { instance };
 
     // Don't overwrite an existing stack trace. User-provided errors (e.g. via
     // StreamError.JSValue or Body.ValueError.JSValue) may already have a
@@ -266,5 +267,6 @@ extern "C" void Bun__attachAsyncStackFromPromise(JSC::JSGlobalObject* globalObje
 extern "C" bool Bun__preferAsyncStackFromPromise(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue errorValue, JSC::JSPromise* promise)
 {
     auto* instance = dynamicDowncast<JSC::ErrorInstance>(JSC::JSValue::decode(errorValue));
+    JSC::CellLocker locker { instance };
     return instance && !instance->hasMaterializedErrorInfo() && setAsyncStackFrames(globalObject, instance, promise);
 }

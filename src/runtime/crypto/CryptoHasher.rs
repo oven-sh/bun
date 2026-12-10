@@ -428,13 +428,13 @@ impl CryptoHasher {
 
 pub(crate) struct CryptoHasherZig {
     pub(crate) algorithm: evp::Algorithm,
-    pub(crate) state: Box<dyn Any>,
+    pub(crate) state: Box<dyn Any + Send>,
     pub(crate) digest_length: u8,
 }
 
 /// Trait for the non-BoringSSL hash algorithms used by `CryptoHasherZig`.
 /// Implemented for each algo in `zig_crypto_algos` below.
-trait ZigHashAlgo: Default + Clone + 'static {
+trait ZigHashAlgo: Default + Clone + Send + 'static {
     const ALGORITHM: evp::Algorithm;
     /// Shake128→16, Shake256→32, else the algorithm's digest length.
     const DIGEST_LENGTH: u8;

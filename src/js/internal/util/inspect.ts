@@ -316,7 +316,6 @@ const keyStrRegExp = /^[a-zA-Z_][a-zA-Z_0-9]*$/;
 const numberRegExp = /^(0|[1-9][0-9]*)$/;
 
 const coreModuleRegExp = /^ {4}at (?:[^/\\(]+ \(|)node:(.+):\d+:\d+\)?$/;
-const nodeModulesRegExp = /[/\\]node_modules[/\\](.+?)(?=[/\\])/g;
 
 const classRegExp = /^(\s+[^(]*?)\s*{/;
 const stripCommentsRegExp = /(\/\/.*?\n)|(\/\*(.|\n)*?\*\/)/g;
@@ -1084,16 +1083,17 @@ let wellKnownPrototypes:
 let wellKnownFunction: FunctionConstructor;
 const ObjectPrototypeIsPrototypeOf = IS_COMPILED_AHEAD_OF_TIME ? Object.prototype.isPrototypeOf : undefined;
 function initializeWellKnownPrototypes() {
-  wellKnownPrototypes = new SafeMap();
-  wellKnownPrototypes.set(Array.prototype, { name: "Array", constructor: Array });
-  wellKnownPrototypes.set(ArrayBuffer.prototype, { name: "ArrayBuffer", constructor: ArrayBuffer });
-  wellKnownPrototypes.set(Function.prototype, { name: "Function", constructor: undefined });
+  const prototypes = new SafeMap();
+  prototypes.set(Array.prototype, { name: "Array", constructor: Array });
+  prototypes.set(ArrayBuffer.prototype, { name: "ArrayBuffer", constructor: ArrayBuffer });
+  prototypes.set(Function.prototype, { name: "Function", constructor: undefined });
   // Compiled, Function itself is kept nowhere: whoever prints an object would hold an evaluator. `obj` is Function.prototype where its record is found.
   if (!IS_COMPILED_AHEAD_OF_TIME) wellKnownFunction = Function;
-  wellKnownPrototypes.set(Map.prototype, { name: "Map", constructor: Map });
-  wellKnownPrototypes.set(Object.prototype, { name: "Object", constructor: Object });
-  wellKnownPrototypes.set(Set.prototype, { name: "Set", constructor: Set });
-  // wellKnownPrototypes.set(TypedArray.prototype, { name: "TypedArray", constructor: TypedArray });
+  prototypes.set(Map.prototype, { name: "Map", constructor: Map });
+  prototypes.set(Object.prototype, { name: "Object", constructor: Object });
+  prototypes.set(Set.prototype, { name: "Set", constructor: Set });
+  // prototypes.set(TypedArray.prototype, { name: "TypedArray", constructor: TypedArray });
+  wellKnownPrototypes = prototypes;
 }
 
 function getConstructorName(obj, ctx: Context, recurseTimes: number, protoProps?: string[]): string | null {
@@ -1898,6 +1898,7 @@ function removeDuplicateErrorKeys(ctx: Context, keys: Key[], err: Error, stack: 
 }
 
 function markNodeModules(ctx: Context, line: string) {
+  const nodeModulesRegExp = /[/\\]node_modules[/\\](.+?)(?=[/\\])/g;
   let tempLine = "";
   let nodeModule: RegExpExecArray | null;
   let pos = 0;

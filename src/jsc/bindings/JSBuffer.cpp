@@ -21,6 +21,7 @@
 #include "ExtendedDOMClientIsoSubspaces.h"
 #include "ExtendedDOMIsoSubspaces.h"
 #include "IDLTypes.h"
+#include "SharedNative.h"
 // #include "JSBlob.h"
 #include "JSDOMAttribute.h"
 #include "JSDOMBinding.h"
@@ -2183,7 +2184,7 @@ JSC::EncodedJSValue jsBufferToString(JSC::JSGlobalObject* lexicalGlobalObject, T
     }
 
     auto bytes = castedThis->span().subspan(offset, length);
-    if (castedThis->isShared() && encoding == BufferEncodingType::utf8) [[unlikely]] {
+    if (Bun::hasRacyBytes(castedThis) && encoding == BufferEncodingType::utf8) [[unlikely]] {
         auto copy = Bun::copySharedBytes(lexicalGlobalObject, scope, bytes);
         RETURN_IF_EXCEPTION(scope, {});
         return jsBufferToStringFromBytes(lexicalGlobalObject, scope, copy.span(), encoding);
@@ -2291,7 +2292,7 @@ static JSC::EncodedJSValue jsBufferPrototypeFunction_sliceBody(JSC::JSGlobalObje
         return {};
     }
 
-    RefPtr<ArrayBuffer> buffer = castedThis->possiblySharedBuffer();
+    ArrayBuffer* buffer = castedThis->possiblySharedBuffer();
     if (!buffer) {
         throwOutOfMemoryError(globalObject, throwScope);
         return {};
@@ -2299,7 +2300,7 @@ static JSC::EncodedJSValue jsBufferPrototypeFunction_sliceBody(JSC::JSGlobalObje
 
     if (castedThis->isResizableOrGrowableShared()) {
         auto* subclassStructure = globalObject->JSResizableOrGrowableSharedBufferSubclassStructure();
-        auto* uint8Array = JSC::JSUint8Array::create(lexicalGlobalObject, subclassStructure, WTF::move(buffer), byteOffset + startOffset, newLength);
+        auto* uint8Array = JSC::JSUint8Array::createOnLiveBuffer(lexicalGlobalObject, subclassStructure, buffer, byteOffset + startOffset, newLength);
         RETURN_IF_EXCEPTION(throwScope, {});
         if (!uint8Array) [[unlikely]] {
             throwOutOfMemoryError(globalObject, throwScope);
@@ -2309,7 +2310,7 @@ static JSC::EncodedJSValue jsBufferPrototypeFunction_sliceBody(JSC::JSGlobalObje
     }
 
     auto* subclassStructure = globalObject->JSBufferSubclassStructure();
-    auto* uint8Array = JSC::JSUint8Array::create(lexicalGlobalObject, subclassStructure, WTF::move(buffer), byteOffset + startOffset, newLength);
+    auto* uint8Array = JSC::JSUint8Array::createOnLiveBuffer(lexicalGlobalObject, subclassStructure, buffer, byteOffset + startOffset, newLength);
     RETURN_IF_EXCEPTION(throwScope, {});
     if (!uint8Array) [[unlikely]] {
         throwOutOfMemoryError(globalObject, throwScope);
@@ -3869,7 +3870,8 @@ EncodedJSValue constructBufferFromArrayBuffer(JSC::ThrowScope& throwScope, JSGlo
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
 
     auto* jsBuffer = uncheckedDowncast<JSC::JSArrayBuffer>(arrayBufferValue.asCell());
-    RefPtr<ArrayBuffer> buffer = jsBuffer->impl();
+    JSC::EnsureStillAliveScope keepAlive { jsBuffer };
+    ArrayBuffer* buffer = jsBuffer->impl();
     if (buffer->isDetached()) {
         return throwVMTypeError(globalObject, throwScope, "Buffer is detached"_s);
     }
@@ -3911,7 +3913,7 @@ EncodedJSValue constructBufferFromArrayBuffer(JSC::ThrowScope& throwScope, JSGlo
         // Node only returns a length-tracking Buffer when no explicit length is given.
         std::optional<size_t> viewLength;
         if (!lengthValue.isUndefined()) viewLength = length;
-        auto* uint8Array = JSC::JSUint8Array::create(lexicalGlobalObject, subclassStructure, WTF::move(buffer), offset, viewLength);
+        auto* uint8Array = JSC::JSUint8Array::createOnLiveBuffer(lexicalGlobalObject, subclassStructure, buffer, offset, viewLength);
         RETURN_IF_EXCEPTION(throwScope, {});
         if (!uint8Array) [[unlikely]] {
             throwOutOfMemoryError(globalObject, throwScope);
@@ -3920,7 +3922,7 @@ EncodedJSValue constructBufferFromArrayBuffer(JSC::ThrowScope& throwScope, JSGlo
         RELEASE_AND_RETURN(throwScope, JSC::JSValue::encode(uint8Array));
     }
     auto* subclassStructure = globalObject->JSBufferSubclassStructure();
-    auto* uint8Array = JSC::JSUint8Array::create(lexicalGlobalObject, subclassStructure, WTF::move(buffer), offset, length);
+    auto* uint8Array = JSC::JSUint8Array::createOnLiveBuffer(lexicalGlobalObject, subclassStructure, buffer, offset, length);
     RETURN_IF_EXCEPTION(throwScope, {});
     if (!uint8Array) [[unlikely]] {
         throwOutOfMemoryError(globalObject, throwScope);

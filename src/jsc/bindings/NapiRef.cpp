@@ -17,7 +17,7 @@ void NapiRef::ref()
     ++refCount;
     if (refCount == 1) {
         auto& vm = globalObject.get()->vm();
-        strongRef.set(vm, weakValueRef.get());
+        strongRef.set(vm, Bun::cellOfStandIn(weakValueRef.get()));
 
         // We should not clear the weakValueRef here because we need to keep it if we call NapiRef::unref()
         // so we can call the finalizer

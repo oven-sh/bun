@@ -31,6 +31,7 @@
 #pragma once
 
 #include "ExceptionOr.h"
+#include "SharedNative.h"
 #include <variant>
 #include <wtf/RefCounted.h>
 #include <wtf/text/WTFString.h>
@@ -44,7 +45,7 @@ class HTMLElement;
 class HTMLFormElement;
 DECLARE_ALLOCATOR_WITH_HEAP_IDENTIFIER(DOMFormData);
 
-class DOMFormData : public RefCounted<DOMFormData> {
+class DOMFormData : public Bun::SharedNative<DOMFormData> {
     WTF_DEPRECATED_MAKE_FAST_ALLOCATED_WITH_HEAP_IDENTIFIER(DOMFormData, DOMFormData);
 
 public:
@@ -56,6 +57,7 @@ public:
     };
 
     static Ref<DOMFormData> create();
+    Ref<DOMFormData> copy() const;
     static ExceptionOr<Ref<DOMFormData>> create(StringView urlEncodedString);
 
     const Vector<Item>& items() const { return m_items; }
@@ -76,6 +78,7 @@ public:
     public:
         explicit Iterator(DOMFormData&);
         std::optional<KeyValuePair<String, FormDataEntryValue>> next();
+        const DOMFormData& target() const { return m_target.get(); }
 
     private:
         Ref<DOMFormData> m_target;

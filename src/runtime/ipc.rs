@@ -1755,6 +1755,20 @@ impl SendQueue {
         SerializeAndSendResult::Success
     }
 
+    /// For a message that another thread has serialized.
+    pub(crate) fn send_serialized(
+        this: Option<&Self>,
+        global: &JSGlobalObject,
+        message: SendHandle,
+    ) -> JsResult<()> {
+        let Some(this) = this.filter(|this| this.is_connected()) else {
+            return message.call_back(global, Some(broken_pipe_error(global)));
+        };
+        this.queue.with_mut(|queue| queue.push_back(message));
+        this.continue_send(global, ContinueSendReason::NewMessageAppended);
+        Ok(())
+    }
+
     fn debug_log_message_queue(&self) {
         if !cfg!(debug_assertions) {
             return;

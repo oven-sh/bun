@@ -15,6 +15,7 @@
 
 #include "JSSQLStatement.h"
 #include "GeneratedDomContext.h"
+#include "SharedNative.h"
 #include <JavaScriptCore/JSObjectInlines.h>
 #include <JavaScriptCore/MathCommon.h>
 #include <limits>
@@ -138,6 +139,8 @@ static constexpr unsigned int DEFAULT_SQLITE_PREPARE_FLAGS = SQLITE_PREPARE_PERS
 static constexpr int MAX_SQLITE_PREPARE_FLAG = SQLITE_PREPARE_PERSISTENT | SQLITE_PREPARE_NORMALIZE | SQLITE_PREPARE_NO_VTAB;
 
 #define CHECK_THIS                                                                                               \
+    if (Bun::throwIfOfOtherThread(lexicalGlobalObject, castedThis, "A Statement"_s)) [[unlikely]]                \
+        return {};                                                                                               \
     if (!castedThis) [[unlikely]] {                                                                              \
         throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "Expected SQLStatement"_s)); \
         return {};                                                                                               \
@@ -525,6 +528,8 @@ static VersionSqlite3* databaseForHandle(JSC::JSGlobalObject* lexicalGlobalObjec
         throwException(lexicalGlobalObject, scope, createError(lexicalGlobalObject, "Invalid database handle"_s));
         return nullptr;
     }
+    if (Bun::throwIfOfOtherThread(lexicalGlobalObject, database, "A Database"_s)) [[unlikely]]
+        return nullptr;
     CHECK_NOT_BUSY(&database->record())
     return &database->record();
 }
@@ -1019,7 +1024,7 @@ private:
 
         // Only a read off the fast path can run script, which can mutate `target`.
         Structure* structure = target->structure();
-        bool canUseFastPath = target->canUseFastGetOwnProperty(*structure);
+        bool canUseFastPath = !JSC::threadsEnabled() && target->canUseFastGetOwnProperty(*structure);
 
         // The own property `name`, or `index` when `name` is null. Empty when there is none.
         const auto& ownProperty = [&](const Identifier& name, uint32_t index) -> JSC::JSValue {
@@ -1042,7 +1047,7 @@ private:
             if (!checkStillAlive())
                 return {};
             structure = target->structure();
-            canUseFastPath = target->canUseFastGetOwnProperty(*structure);
+            canUseFastPath = !JSC::threadsEnabled() && target->canUseFastGetOwnProperty(*structure);
             return value;
         };
 

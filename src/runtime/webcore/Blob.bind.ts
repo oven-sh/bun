@@ -10,6 +10,7 @@ const unlink = { ...method, args: { options: b.any }, length: 0 } as const;
 
 export const Blob = b.class({
   rustPath: "bun_jsc::webcore_types::RefCountedBlob",
+  threads: "locked",
   refCounted: true,
   final: false,
   overridesToJS: true,

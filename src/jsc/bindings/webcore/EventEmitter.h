@@ -6,6 +6,7 @@
 #include "ExceptionOr.h"
 #include "ContextDestructionObserver.h"
 #include "ScriptWrappable.h"
+#include "SharedNative.h"
 #include <memory>
 #include <variant>
 #include <wtf/Forward.h>
@@ -32,7 +33,7 @@ public:
     bool isFiringEventListeners { false };
 };
 
-class EventEmitter final : public ScriptWrappable, public CanMakeWeakPtr<EventEmitter>, public RefCounted<EventEmitter>, public ContextDestructionObserver {
+class EventEmitter final : public ScriptWrappable, public CanMakeWeakPtr<EventEmitter>, public Bun::SharedNative<EventEmitter>, public ContextDestructionObserver {
     WTF_MAKE_TZONE_ALLOCATED(EventEmitter);
 
 public:
@@ -40,8 +41,8 @@ public:
     WEBCORE_EXPORT ~EventEmitter() = default;
 
     // ContextDestructionObserver.
-    void ref() const final { RefCounted::ref(); }
-    void deref() const final { RefCounted::deref(); }
+    void ref() const final { SharedNative::ref(); }
+    void deref() const final { SharedNative::deref(); }
     USING_CAN_MAKE_WEAKPTR(CanMakeWeakPtr<EventEmitter>);
 
     ScriptExecutionContext* scriptExecutionContext() const { return ContextDestructionObserver::scriptExecutionContext(); };
@@ -82,6 +83,7 @@ public:
 
     void setThisObject(JSC::JSValue thisObject)
     {
+        Bun::NativeLocker locker { *this };
         m_thisObject.clear();
 
         if (thisObject.isCell()) {
@@ -124,12 +126,14 @@ inline bool EventEmitter::isFiringEventListeners() const
 
 inline bool EventEmitter::hasEventListeners() const
 {
+    Bun::NativeLocker locker { *this };
     auto* data = eventTargetData();
     return data && !data->eventListenerMap.isEmpty();
 }
 
 inline bool EventEmitter::hasEventListeners(const Identifier& eventType) const
 {
+    Bun::NativeLocker locker { *this };
     auto* data = eventTargetData();
     return data && data->eventListenerMap.contains(eventType);
 }

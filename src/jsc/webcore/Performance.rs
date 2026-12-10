@@ -171,7 +171,7 @@ fn unless_negative<'a>(heap: &JsHeap<'a>, time: f64) -> Result<'a, f64> {
 
 impl Performance {
     pub(super) fn of<'a>(heap: &JsHeap<'a>) -> Option<Object<'a>> {
-        heap.performance_object().as_wrapper()
+        JsLocal::new(heap, heap.performance_object().to_js().or_stand_in()).as_wrapper()
     }
 
     pub(super) fn with_entries<R>(

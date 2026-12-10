@@ -49,25 +49,11 @@ pub(crate) fn on_internal_message_child<'a>(
     callback: JsLocal<'a>,
 ) -> JsResult<()> {
     bun_output::scoped_log!(IPC, "onInternalMessageChild");
-    listen_as_child(cx.global(), worker.to_js(), callback.to_js())
-}
-
-fn listen_as_child(global: &JSGlobalObject, worker: JSValue, callback: JSValue) -> JsResult<()> {
-    if global.bun_vm().is_js_thread() {
-        let pair = JSValue::create_array_from_slice(global, &[worker, callback])?;
-        post_to_root(global, pair, |global, pair| {
-            listen_as_child(
-                global,
-                pair.get_index(global, 0)?,
-                pair.get_index(global, 1)?,
-            )
-        });
-        return Ok(());
-    }
+    let global = cx.global();
     let singleton = child_singleton();
     // TODO: we should not create two jsc.Strong.Optional here. If absolutely necessary, a single Array. should be all we use.
-    singleton.worker = StrongOptional::create(worker, global);
-    singleton.cb = StrongOptional::create(callback, global);
+    singleton.worker = StrongOptional::create(worker.to_js(), global);
+    singleton.cb = StrongOptional::create(callback.to_js(), global);
     for message in core::mem::take(&mut singleton.messages) {
         if let Some(message) = message.get() {
             handle_internal_message_child(global, message, JSValue::NULL)?;
@@ -343,12 +329,6 @@ pub(crate) fn unref_channel_unless_overridden(global: &JSGlobalObject) {
 
 pub(crate) fn channel_ignore_one_disconnect_event_listener() {
     let vm = VirtualMachine::get();
-    if vm.is_js_thread() {
-        return post_to_root(vm.global(), JSValue::UNDEFINED, |_, _| {
-            channel_ignore_one_disconnect_event_listener();
-            Ok(())
-        });
-    }
     vm.channel_ref_should_ignore_one_disconnect_event_listener
         .set(true);
 }

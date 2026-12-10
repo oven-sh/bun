@@ -253,11 +253,6 @@
       "ShellTask"
     ]
   },
-  "src/runtime/socket/SocketAddress.rs": {
-    "unsafe impl Sync": [
-      "SocketAddress"
-    ]
-  },
   "src/runtime/webcore/blob/fd_job.rs": {
     "unsafe impl Waiter": [
       "Parked"

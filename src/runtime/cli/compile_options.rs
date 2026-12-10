@@ -717,6 +717,9 @@ pub(crate) fn apply_developer_word<'a>(
             };
             options.check_order = order.ok().filter(is_permutation).ok_or(invalid)?;
         }
+        "testing" if text == b"Threads" => {
+            add_engine_word(key, b"admit=Threads".to_vec(), options)?;
+        }
         "testing" if text == b"TypeErrorsWarn" => options.type_errors_warn = true,
         "testing" if text == b"IsolatedCodeFromDisk" => {
             if !options.loads_code_from_disk || options.runs_in_place {

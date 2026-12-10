@@ -1128,7 +1128,7 @@ test("a worker that has exited refuses the requests of a disposed graph", async 
   const graph = new Bun.ModuleGraph();
   const requests = graph.run(() => {
     graph.dispose();
-    return [worker.getHeapStatistics(), worker.stopCpuProfileInternal(1)];
+    return [worker.getHeapStatistics(), worker.stopCpuProfileInternal()];
   });
   expect(requests.map(Bun.peek.status)).toEqual(["rejected", "rejected"]);
   expect(await Promise.all(requests.map(request => request.catch((error: any) => error.code)))).toEqual([

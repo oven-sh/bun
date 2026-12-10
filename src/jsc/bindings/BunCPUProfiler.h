@@ -19,11 +19,11 @@ static constexpr size_t maximumSimultaneousCPUProfiles = 100;
 
 static constexpr uint32_t noCPUProfileSampleLimit = std::numeric_limits<uint32_t>::max();
 
-// Returns what to pass to stopCPUProfiler(). Never 0.
-uint32_t startCPUProfiler(JSC::VM&, uint32_t intervalMicroseconds, uint32_t sampleLimit = noCPUProfileSampleLimit);
+// Returns what to pass to stopInspectorCPUProfile(). Never 0.
+uint32_t startInspectorCPUProfile(JSC::VM&, uint32_t intervalMicroseconds);
 
 // Returns JSON, or a null string if there is no such profile.
-WTF::String stopCPUProfiler(JSC::VM&, uint32_t id);
+WTF::String stopInspectorCPUProfile(JSC::VM&, uint32_t id);
 
 // The samples in the order of time. GC has to stay deferred: nothing marks the cells of its stack traces.
 class SampleTimeline {

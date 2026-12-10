@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/worker_threads.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 ee0698bdd144b1eea038f414fec5445902244901fbeee2515d3d226db4ac3c37.
+// Written against that file with the SHA-256 f6ef004a70ed9d29ccd87475a5c5eabd2ed19bdb0d5c09c7585a04908d7e0ffd.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 declare const self: EventTarget & {
@@ -1167,11 +1167,11 @@ class Worker extends EventEmitter {
       const { sampleInterval, maxBufferSize } = options;
       if (sampleInterval !== undefined) {
         validateNumber(sampleInterval, "options.sampleInterval", 0, 0x7fffffff / 1000);
-        if (sampleInterval > 0) intervalMicroseconds = Math.max(1, Math.floor(sampleInterval * 1000));
+        if (sampleInterval > 0) intervalMicroseconds = (sampleInterval * 1000) >>> 0 || 1;
       }
       if (maxBufferSize !== undefined) {
         validateNumber(maxBufferSize, "options.maxBufferSize", 1, 0xffffffff);
-        sampleLimit = Math.floor(maxBufferSize);
+        sampleLimit = maxBufferSize >>> 0;
       }
     }
     return this.#worker.startCpuProfileInternal(intervalMicroseconds, sampleLimit).then(id => {

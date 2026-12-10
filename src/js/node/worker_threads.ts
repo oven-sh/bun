@@ -1128,11 +1128,11 @@ class Worker extends EventEmitter {
       const { sampleInterval, maxBufferSize } = options;
       if (sampleInterval !== undefined) {
         validateNumber(sampleInterval, "options.sampleInterval", 0, 0x7fffffff / 1000);
-        if (sampleInterval > 0) intervalMicroseconds = Math.max(1, Math.floor(sampleInterval * 1000));
+        if (sampleInterval > 0) intervalMicroseconds = (sampleInterval * 1000) >>> 0 || 1;
       }
       if (maxBufferSize !== undefined) {
         validateNumber(maxBufferSize, "options.maxBufferSize", 1, 0xffffffff);
-        sampleLimit = Math.floor(maxBufferSize);
+        sampleLimit = maxBufferSize >>> 0;
       }
     }
     return this.#worker.startCpuProfileInternal(intervalMicroseconds, sampleLimit).then(id => {

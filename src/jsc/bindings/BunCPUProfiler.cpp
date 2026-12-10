@@ -1003,35 +1003,47 @@ static void stopCPUProfiler(JSC::VM& vm, std::unique_ptr<RunningCPUProfile> prof
     }
 }
 
-uint32_t startCPUProfiler(JSC::VM& vm, uint32_t intervalMicroseconds, uint32_t sampleLimit)
+using CPUProfiles = WebCore::JSVMClientData::CPUProfiles;
+
+static uint32_t startCPUProfile(JSC::VM& vm, CPUProfiles& profiles, uint32_t intervalMicroseconds, uint32_t sampleLimit)
 {
-    auto* clientData = WebCore::clientData(vm);
-    uint32_t id = ++clientData->lastCPUProfileId;
-    clientData->cpuProfiles.add(id, makeUnique<RunningCPUProfile>(vm, intervalMicroseconds, sampleLimit));
+    uint32_t id = ++WebCore::clientData(vm)->lastCPUProfileId;
+    profiles.add(id, makeUnique<RunningCPUProfile>(vm, intervalMicroseconds, sampleLimit));
     return id;
 }
 
-WTF::String stopCPUProfiler(JSC::VM& vm, uint32_t id)
+static WTF::String stopCPUProfile(JSC::VM& vm, CPUProfiles& profiles, uint32_t id)
 {
-    auto& profiles = WebCore::clientData(vm)->cpuProfiles;
     WTF::String json;
-    if (profiles.isValidKey(id))
-        stopCPUProfiler(vm, profiles.take(id), &json, nullptr);
+    stopCPUProfiler(vm, profiles.take(id), &json, nullptr);
     return json;
+}
+
+uint32_t startInspectorCPUProfile(JSC::VM& vm, uint32_t intervalMicroseconds)
+{
+    return startCPUProfile(vm, WebCore::clientData(vm)->inspectorCPUProfiles, intervalMicroseconds, noCPUProfileSampleLimit);
+}
+
+WTF::String stopInspectorCPUProfile(JSC::VM& vm, uint32_t id)
+{
+    return stopCPUProfile(vm, WebCore::clientData(vm)->inspectorCPUProfiles, id);
 }
 
 } // namespace Bun
 
 extern "C" uint32_t Bun__startCPUProfileOfWorker(JSC::VM* vm, uint32_t intervalMicroseconds, uint32_t sampleLimit)
 {
-    if (WebCore::clientData(*vm)->cpuProfiles.size() >= Bun::maximumSimultaneousCPUProfiles)
+    JSC::JSLockHolder locker(*vm);
+    auto& profiles = WebCore::clientData(*vm)->cpuProfilesStartedByParent;
+    if (profiles.size() >= Bun::maximumSimultaneousCPUProfiles)
         return 0;
-    return Bun::startCPUProfiler(*vm, intervalMicroseconds, sampleLimit);
+    return Bun::startCPUProfile(*vm, profiles, intervalMicroseconds, sampleLimit);
 }
 
 extern "C" BunString Bun__stopCPUProfileOfWorker(JSC::VM* vm, uint32_t id)
 {
-    return Bun::toStringRef(Bun::stopCPUProfiler(*vm, id)).leak();
+    JSC::JSLockHolder locker(*vm);
+    return Bun::toStringRef(Bun::stopCPUProfile(*vm, WebCore::clientData(*vm)->cpuProfilesStartedByParent, id)).leak();
 }
 
 extern "C" void Bun__startCPUProfiler(JSC::VM* vm, uint32_t intervalMicroseconds)

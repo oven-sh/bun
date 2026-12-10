@@ -314,7 +314,9 @@ public:
     Vector<Bun::IsolatedInternalModule> isolationInternalModules;
 
     std::unique_ptr<Bun::RunningCPUProfile> commandLineCPUProfile;
-    WTF::HashMap<uint32_t, std::unique_ptr<Bun::RunningCPUProfile>> cpuProfiles;
+    using CPUProfiles = WTF::HashMap<uint32_t, std::unique_ptr<Bun::RunningCPUProfile>>;
+    CPUProfiles inspectorCPUProfiles;
+    CPUProfiles cpuProfilesStartedByParent;
     uint32_t lastCPUProfileId { 0 };
 
     void reconcileWeakReferencesAtGCEnd(JSC::VM&, JSC::CollectionScope) final;

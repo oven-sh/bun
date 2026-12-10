@@ -1136,8 +1136,18 @@ test("each handle of startCpuProfile() has a profile and an interval of its own"
   }
 });
 
-test("startCpuProfile() allows 100 profiles at a time", async () => {
-  const worker = new Worker("setInterval(() => {}, 1e6)", { eval: true });
+const workerThatProfilesItself = `
+  const session = new (require("node:inspector").Session)();
+  session.connect();
+  session.post("Profiler.enable");
+  session.post("Profiler.start");
+  onmessage = () => session.post("Profiler.stop", (error, result) => postMessage(error?.message ?? typeof result.profile));`;
+
+test.each([
+  ["", "setInterval(() => {}, 1e6)"],
+  [", beside those of the worker's inspector sessions", workerThatProfilesItself],
+])("startCpuProfile() allows 100 profiles at a time%s", async (_, source) => {
+  const worker = new Worker(source, { eval: true });
   const start = () => worker.startCpuProfile({ sampleInterval: 60_000 });
   try {
     const handles = await Promise.all(Array.from({ length: 100 }, start));
@@ -1151,6 +1161,34 @@ test("startCpuProfile() allows 100 profiles at a time", async () => {
   } finally {
     await worker.terminate();
   }
+});
+
+test("the parent cannot stop a profile that it has not started", async () => {
+  const worker: any = new globalThis.Worker(URL.createObjectURL(new Blob([workerThatProfilesItself])));
+  try {
+    const own = await worker.startCpuProfileInternal();
+    const profiles = await Promise.all(
+      [undefined, own - 1, 0xffffffff, own].map(id => worker.stopCpuProfileInternal(id)),
+    );
+    expect(profiles.map(profile => JSON.parse(profile).nodes[0]?.id)).toEqual([undefined, undefined, undefined, 1]);
+    worker.postMessage("stop");
+    expect((await once(worker, "message"))[0].data).toBe("object");
+  } finally {
+    worker.terminate();
+  }
+});
+
+test("startCpuProfile() does not call what script has put on Math", async () => {
+  await using worker = new Worker("setInterval(() => {}, 1e6)", { eval: true });
+  const { floor, max } = Math;
+  let started;
+  try {
+    Math.floor = Math.max = () => 0.5;
+    started = worker.startCpuProfile({ sampleInterval: 60_000.5, maxBufferSize: 1.5 });
+  } finally {
+    Object.assign(Math, { floor, max });
+  }
+  expect(JSON.parse(await (await started).stop())).toHaveProperty("nodes");
 });
 
 test("startCpuProfile() lists the first maxBufferSize samples and counts all of them", async () => {

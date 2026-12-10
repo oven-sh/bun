@@ -77,7 +77,7 @@ pub(crate) fn get_exec_argv(global: &JSGlobalObject) -> JsResult<JSValue> {
 
 // @190n: this may need to be noreturn
 #[unsafe(export_name = "Bun__Process__exit")]
-pub(crate) extern "C" fn exit(global_object: &JSGlobalObject, code: u8) {
+pub(crate) extern "C" fn exit(global_object: &JSGlobalObject, code: i32) {
     let vm = global_object.bun_vm();
     vm.exit_handler.exit_code.set(code);
     if let Some(worker) = vm.worker_ref() {

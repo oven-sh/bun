@@ -348,6 +348,17 @@ describe("web worker", () => {
     });
   });
 
+  // CloseEvent.code is an unsigned short: it has the low 16 bits of the worker's exit code, not the low 8.
+  test.each([
+    [3010, 3010],
+    [-1, 65535],
+    [65536, 0],
+  ])("'close' of a worker that ran process.exit(%d) has the code %d", async (exitCode, code) => {
+    const worker = new Worker(URL.createObjectURL(new Blob([`process.exit(${exitCode})`])));
+    const [event] = await once(worker, "close");
+    expect({ code: event.code, wasClean: event.wasClean }).toEqual({ code, wasClean: false });
+  });
+
   describe("worker event", () => {
     test("is fired with the right object", () => {
       const { promise, resolve } = Promise.withResolvers();

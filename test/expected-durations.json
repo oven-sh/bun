@@ -51849,6 +51849,10 @@
     "default": 6000,
     "asan": 12000
   },
+  "aot/functions-called-through-an-alias-and-by-name.test.ts": {
+    "default": 3400,
+    "asan": 13600
+  },
   "aot/joins-with-equal-arms.test.ts": {
     "default": 1800,
     "asan": 7200

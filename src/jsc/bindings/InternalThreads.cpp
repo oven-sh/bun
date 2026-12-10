@@ -4,6 +4,8 @@
 #include "JSNextTickQueue.h"
 #include "SharedNative.h"
 #include <JavaScriptCore/InternalFieldTuple.h>
+#include <JavaScriptCore/JSPromise.h>
+#include <JavaScriptCore/StrongInlines.h>
 #include <JavaScriptCore/VMGroup.h>
 #include <JavaScriptCore/VMTrapsInlines.h>
 #include <wtf/RecursiveLockAdapter.h>
@@ -25,7 +27,12 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsOfAnotherThread, (JSGlobalObject * globalOb
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionCallOnThreadOf, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    callOnThreadOf(asObject(callFrame->argument(0)), globalObject, asObject(callFrame->argument(1)), jsUndefined(), jsUndefined());
+    VM& vm = globalObject->vm();
+    auto* arrival = JSPromise::create(vm, globalObject->promiseStructure());
+    arrival->performPromiseThenWithContext(vm, globalObject, callFrame->argument(1), jsUndefined(), JSPromise::create(vm, globalObject->promiseStructure()), jsUndefined());
+    postToThreadOf(asObject(callFrame->argument(0)), [arrival = Strong<JSPromise>(vm, arrival)] {
+        arrival.get()->fulfill(arrival->vm(), jsUndefined());
+    });
     return encodedJSUndefined();
 }
 

@@ -390,7 +390,16 @@ export default b.declarations(
     capability: "heap",
     uses: {
       object: b.inspected,
-      callback: [b.retained, b.called({ times: "Later", this: b.undefined, args: [], result: "Escapes" })],
+      callback: [
+        b.retained,
+        b.called({
+          afterwards: "TouchesOnlyWhatRowNames",
+          times: "Later",
+          this: b.undefined,
+          args: [],
+          result: "Escapes",
+        }),
+      ],
     },
     writes: externalState,
     implementation: b.hostCall,

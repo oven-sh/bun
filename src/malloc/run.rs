@@ -4,7 +4,7 @@ use core::sync::atomic::AtomicU64;
 
 use crate::arena::Contents;
 use crate::cell::Plain;
-use crate::class::{SLAB_CLASSES, SLICE_SHIFT, unit_shift};
+use crate::class::{SLAB_CLASSES, SLICE, SLICE_SHIFT, unit_shift};
 use crate::list::List;
 use crate::page::{Found, Page};
 use crate::shard::{Block, Shard};
@@ -103,6 +103,16 @@ impl Runs {
             None => List::FULL,
             Some(length) => List::of_runs(self.class.into(), bin_of(length.min(LONGEST))),
         })
+    }
+
+    /// For the `list` that `destination` returned: only a block that is here for its alignment could use what is free, and
+    /// a sweep would give back at most a slice and an eighth of the page.
+    #[inline]
+    pub(crate) fn has_only_scraps(self, list: List) -> bool {
+        list == List::of_runs(self.class.into(), bin_of(0)) && {
+            let idle = bits::count(self.idle_units());
+            idle << self.shift() <= SLICE && idle <= bits::count(self.words()[EXISTS].get()) / 8
+        }
     }
 
     #[inline(always)]

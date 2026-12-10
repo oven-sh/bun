@@ -249,7 +249,9 @@ static LAST_RESORT: Link<Arena> = Link::none();
 pub(crate) static GROW_LOCK: Lock = Lock::new();
 pub(crate) static PURGE_LOCK: Lock = Lock::new();
 /// See `mi_let_exclusive_arenas_fail`.
-pub(crate) static EXCLUSIVE_ONES_MAY_FAIL: AtomicBool = AtomicBool::new(false);
+pub(crate) static ON_LOW_MEMORY: Link<extern "C" fn() -> bool> = Link::none();
+/// Slices committed while memory was low. As many are purged once they are free, or each collection would start later.
+static OVERDRAWN: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn all() -> impl Iterator<Item = &'static Arena> {
     core::iter::successors(FIRST.get(), |arena| arena.next.get())
@@ -419,7 +421,7 @@ impl Arena {
     }
 
     fn may_fail(&self) -> bool {
-        self.is_exclusive && EXCLUSIVE_ONES_MAY_FAIL.get()
+        self.is_exclusive && ON_LOW_MEMORY.get().is_some()
     }
 
     pub(crate) fn is_in_use(&self, address: usize) -> bool {
@@ -651,10 +653,19 @@ impl Arena {
             if Opt::PurgeDelay.get() == 0 && !self.is_pinned {
                 self.purge_taken(part.group, group.unpurged() & part.mask);
                 bitmap::purge();
+            } else if self.may_fail() && self.repays(bits::count(part.mask)) {
+                self.purge_taken(part.group, group.unpurged() & part.mask);
             }
         }
         stats::COMMITTED.sub(clean * SLICE);
         self.put_back(index, span.slices);
+    }
+
+    fn repays(&self, slices: usize) -> bool {
+        let repay = |owed: usize| (owed != 0).then(|| owed.saturating_sub(slices));
+        !self.is_pinned
+            && Opt::PurgeDelay.get() >= 0
+            && OVERDRAWN.try_update(Relaxed, Relaxed, repay).is_ok()
     }
 
     /// `mask` has unpurged slices that the caller took and that hold no block.
@@ -740,8 +751,19 @@ fn commits_eagerly() -> bool {
     }
 }
 
-/// Whether the system would commit `size` bytes, and then a 32nd of the memory in use for the garbage collector.
+/// `None` without the address space to find out.
 #[expect(unsafe_code)]
+fn would_commit(size: usize, may_wait: bool) -> Option<bool> {
+    // SAFETY: the mapping was just made.
+    os::reserve(0, size, false).map(|start| unsafe {
+        let is_granted = os::commit(start, size, may_wait);
+        os::release(start, size);
+        is_granted
+    })
+}
+
+/// Whether the system would commit `size` bytes, and then a 32nd of the memory in use for the garbage collector.
+/// Memory is low from a 16th on.
 fn leaves_room_to_collect(size: usize, may_wait: bool) -> bool {
     /// How much more can be committed without asking again.
     static CREDIT: AtomicUsize = AtomicUsize::new(0);
@@ -750,17 +772,23 @@ fn leaves_room_to_collect(size: usize, may_wait: bool) -> bool {
         return true;
     }
     let credit = (stats::COMMITTED.current() / 64).next_multiple_of(SLICE);
-    let size = size + 3 * credit;
-    let Some(start) = os::reserve(0, size, false) else {
+    let Some(is_plenty) = would_commit(size + 4 * credit, false) else {
         return true;
     };
-    // SAFETY: the mapping was just made.
-    let is_granted = unsafe {
-        let is_granted = os::commit(start, size, may_wait);
-        os::release(start, size);
-        is_granted
-    };
+    if is_plenty {
+        CREDIT.set(credit);
+        OVERDRAWN.set(0);
+        return true;
+    }
+    // This credit also spaces out the collections.
+    let (reserve, credit) = (2 * credit, credit / 2);
+    let is_granted = would_commit(size + reserve + credit, may_wait) != Some(false)
+        && ON_LOW_MEMORY.get().is_some_and(|call| call());
     CREDIT.set(if is_granted { credit } else { 0 });
+    // Elsewhere a purge gives no commit back.
+    if cfg!(windows) && is_granted {
+        OVERDRAWN.fetch_add((size + credit) / SLICE, Relaxed);
+    }
     is_granted
 }
 

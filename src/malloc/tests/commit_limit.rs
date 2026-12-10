@@ -1,12 +1,21 @@
 //! A process of its own, since the limit is the whole process's. `RLIMIT_DATA` counts what is writable.
 #![cfg(all(target_os = "linux", not(miri)))]
 
+use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
 use bun_malloc::*;
 
 const MIB: usize = 1 << 20;
 
 unsafe extern "C" {
-    safe fn mi_let_exclusive_arenas_fail();
+    safe fn mi_let_exclusive_arenas_fail(on_low_memory: &'static extern "C" fn() -> bool);
+}
+
+static IS_NEEDED: AtomicBool = AtomicBool::new(false);
+static ON_LOW_MEMORY: extern "C" fn() -> bool = on_low_memory;
+
+extern "C" fn on_low_memory() -> bool {
+    IS_NEEDED.load(Relaxed)
 }
 
 fn set_limit(bytes: libc::rlim_t) {
@@ -37,9 +46,12 @@ fn what_is_left_at_the_limit_can_be_used() {
         mi_manage_os_memory_ex(start, size, false, false, true, -1, true, &mut arena);
     }
     set_limit(512 << 20);
-    mi_let_exclusive_arenas_fail();
+    mi_let_exclusive_arenas_fail(&ON_LOW_MEMORY);
     let collector = mi_heap_new().unwrap();
-    let objects = fill(mi_heap_new_in_arena(arena).unwrap(), 16_000);
+    let heap = mi_heap_new_in_arena(arena).unwrap();
+    let objects = fill(heap, 16_000);
+    IS_NEEDED.store(true, Relaxed);
+    let after_warning = fill(heap, 16_000);
     let left = fill(collector, 1_000_000) + fill(collector, 20_000);
     // SAFETY: its blocks are not used.
     unsafe { mi_heap_destroy(collector) };
@@ -48,6 +60,7 @@ fn what_is_left_at_the_limit_can_be_used() {
     // A panic needs memory.
     set_limit(2 << 30);
     assert!(objects > 400 * MIB);
+    assert!(after_warning > 2 * MIB, "{after_warning}");
     assert!(left > 8 * MIB, "{left}");
     assert!(reused > left * 3 / 4, "{reused} of {left}");
 }

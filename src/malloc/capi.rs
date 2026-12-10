@@ -7,7 +7,6 @@ use core::ptr;
 
 use crate::arena::{self, Traits};
 use crate::block::{self, EINVAL, ENOMEM, Target};
-use crate::cell::Plain;
 use crate::heap::MAIN;
 use crate::options::{Opt, Source};
 use crate::page::Page;
@@ -427,11 +426,12 @@ pub fn mi_is_read_from_environment(name: &[u8]) -> bool {
     crate::options::is_read_from_environment(name)
 }
 
-/// For a program that collects garbage when such an arena is refused memory. From now on it does not take
-/// the last of what can be committed, which the collector needs.
+/// For a program that collects garbage in such arenas. From now on they do not take the last of what can be committed,
+/// which the collector needs. Shortly before that, commits call `on_low_memory`, which must not allocate.
+/// If it returns false, the calling thread can do without the memory and is refused at once.
 #[unsafe(no_mangle)]
-extern "C" fn mi_let_exclusive_arenas_fail() {
-    arena::EXCLUSIVE_ONES_MAY_FAIL.set(true);
+extern "C" fn mi_let_exclusive_arenas_fail(on_low_memory: &'static extern "C" fn() -> bool) {
+    arena::ON_LOW_MEMORY.set(Some(on_low_memory));
 }
 
 #[unsafe(no_mangle)]

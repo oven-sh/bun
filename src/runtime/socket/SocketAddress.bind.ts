@@ -4,17 +4,18 @@ import * as table from "../../codegen/builtins/lib.ts";
 /** `net.SocketAddress`. */
 export const SocketAddress = b.class({
   rustPath: "crate::socket::SocketAddress",
+  threads: "any",
   configurable: true,
   enumerable: false,
   types: [table.exactType("$Node.SocketAddress"), table.exactType("$Bindgen.SocketAddress")],
   construct: { args: { options: b.any }, capability: "js", throws: true, length: 0 },
   proto: {
-    address: { getter: b.any.returning("string"), cache: true, capability: "js", throws: true },
+    address: { getter: b.any.returning("string"), cache: true, capability: "js", throws: true, threads: "locked" },
     addrfamily: { getter: b.u16, configurable: false, pure: true },
     family: { getter: b.string.local, cache: true, capability: "heap" },
     flowlabel: { getter: b.u32, pure: true },
     port: { getter: b.u16, pure: true },
-    toJSON: { returns: b.any.returning("object"), capability: "js", throws: true },
+    toJSON: { returns: b.any.returning("object"), capability: "js", throws: true, threads: "locked" },
   },
   static: {
     /** `false` for an instance of a subclass. */

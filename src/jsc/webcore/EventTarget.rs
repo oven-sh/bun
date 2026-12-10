@@ -529,7 +529,7 @@ impl EventTarget {
     }
 
     pub(crate) fn global_scope_for<'a>(heap: &JsHeap<'a>, this: JsLocal<'a>) -> Option<Target<'a>> {
-        Some(GlobalScope::target(heap.realm_of_global_receiver(this)?))
+        GlobalScope::target(heap.realm_of_global_receiver(this)?)
     }
 
     /// An event answers its target.
@@ -656,10 +656,10 @@ impl EventTarget {
     ) -> Result<'a, JsLocal<'a>> {
         let this = match heap.realm_of_global_object(value) {
             Some(realm) => GlobalScope::target(realm),
-            None => match value.as_wrapper::<Self>() {
-                Some(this) => this,
-                None => return Ok(JsLocal::UNDEFINED),
-            },
+            None => value.as_wrapper::<Self>(),
+        };
+        let Some(this) = this else {
+            return Ok(JsLocal::UNDEFINED);
         };
         let target = this.payload_guard();
         let listeners = target.listeners.get();
@@ -816,6 +816,7 @@ pub(crate) fn get_event_listeners<'a>(
     kind: EventType<'a>,
 ) -> Result<'a, JsLocal<'a, JSArray>> {
     let heap = &cx.heap;
+    let target = JsLocal::new(&cx.heap, target.to_js().or_stand_in());
     let Some(this) = target.as_wrapper::<EventTarget>() else {
         return Err(heap.error_with_code(
             ErrorCode::INVALID_ARG_TYPE,
@@ -840,6 +841,7 @@ pub(crate) fn count_event_listeners<'a>(
     target: JsLocal<'a>,
     kind: JsLocal<'a>,
 ) -> JsResult<Option<u32>> {
+    let target = JsLocal::new(&cx.heap, target.to_js().or_stand_in());
     let Some(this) = target.as_wrapper::<EventTarget>() else {
         return Ok(None);
     };
